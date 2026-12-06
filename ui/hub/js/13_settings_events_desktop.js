@@ -1,21 +1,25 @@
-$('settings-btn').onclick = () => openSettingsModal('providers');
-$('board-settings-btn').onclick = () => openSettingsModal('providers');
+$('settings-btn').onclick = () => openSettingsModal('roles');
+$('board-settings-btn').onclick = () => openSettingsModal('roles');
 $('close-settings').onclick = closeSettingsModal;
 $('settings-close-foot').onclick = closeSettingsModal;
 $('settings-modal').onclick = e => { if (e.target === $('settings-modal')) closeSettingsModal(); };
 $('settings-apply-smart').onclick = applySmartDefaults;
 $('settings-save-global').onclick = saveGlobalSettings;
+$('settings-discard').onclick = discardRoutingChanges;
 document.querySelectorAll('.settings-tabs [data-stab]').forEach(btn => {
   btn.onclick = () => setSettingsTab(btn.dataset.stab);
 });
 
-$('spane-providers').addEventListener('click', async e => {
+// Accounts and Tools: sign-in, API keys, and which models each tool offers.
+async function onSetupPaneClick(e) {
   if (e.target.closest('#refresh-providers-btn')) {
-    await Promise.all([
-      loadSecrets(),
-      loadProviders({ autoOpenIfNoneReady: false })
-    ]);
-    toast('Provider probes refreshed');
+    await Promise.all([loadSecrets(), loadProviders({ autoOpenIfNoneReady: false })]);
+    toast('Checked your tools again');
+    return;
+  }
+  const gotoBtn = e.target.closest('[data-goto-tab]');
+  if (gotoBtn) {
+    setSettingsTab(gotoBtn.dataset.gotoTab);
     return;
   }
   const loginBtn = e.target.closest('[data-provider-login]');
@@ -36,13 +40,31 @@ $('spane-providers').addEventListener('click', async e => {
     }
     return;
   }
+  const pickBtn = e.target.closest('[data-pick-models]');
+  if (pickBtn) {
+    const tool = pickBtn.dataset.pickModels;
+    if (openModelPickers.has(tool)) openModelPickers.delete(tool);
+    else openModelPickers.add(tool);
+    renderRoutingTabs();
+    return;
+  }
+  const allBtn = e.target.closest('[data-offer-all], [data-offer-none]');
+  if (allBtn && routingDraft) {
+    const tool = allBtn.dataset.offerAll || allBtn.dataset.offerNone;
+    const shown = filteredToolModels(tool).map(m => m.id);
+    const cur = new Set(((routingDraft.tools[tool] || {}).models) || []);
+    shown.forEach(id => (allBtn.dataset.offerAll ? cur.add(id) : cur.delete(id)));
+    routingDraft.tools[tool] = { models: [...cur] };
+    markRoutingDirty();
+    renderRoutingTabs();
+    return;
+  }
   const saveBtn = e.target.closest('[data-secret-save]');
   if (saveBtn) {
     const key = saveBtn.dataset.secretSave;
     const row = saveBtn.closest('[data-secret-row]');
     const input = row && row.querySelector('[data-secret-input]');
-    const val = input ? input.value : '';
-    const ok = await saveSecretKey(key, val);
+    const ok = await saveSecretKey(key, input ? input.value : '');
     if (ok && input) input.value = '';
     return;
   }
@@ -51,41 +73,68 @@ $('spane-providers').addEventListener('click', async e => {
     await deleteSecretKey(delBtn.dataset.secretDelete);
     return;
   }
-  if (e.target.closest('#custom-secret-save')) {
-    const keyInput = $('custom-secret-key');
-    const valInput = $('custom-secret-val');
-    const key = keyInput ? keyInput.value.trim().toUpperCase() : '';
-    const val = valInput ? valInput.value : '';
-    const ok = await saveSecretKey(key, val);
-    if (ok) {
-      if (keyInput) keyInput.value = '';
-      if (valInput) valInput.value = '';
-    }
-  }
-});
+  if (e.target.closest('#custom-secret-save')) await saveNewSecretKey();
+}
 
-$('spane-providers').addEventListener('keydown', async e => {
+async function saveNewSecretKey() {
+  const which = $('add-secret-which');
+  const keyInput = $('custom-secret-key');
+  const valInput = $('custom-secret-val');
+  const key = (which && which.value) || (keyInput ? keyInput.value.trim().toUpperCase() : '');
+  const ok = await saveSecretKey(key, valInput ? valInput.value : '');
+  if (ok) {
+    if (keyInput) keyInput.value = '';
+    if (valInput) valInput.value = '';
+  }
+}
+
+async function onSetupPaneKeydown(e) {
   if (e.key !== 'Enter') return;
   const secretInput = e.target.closest('[data-secret-input]');
   if (secretInput) {
     e.preventDefault();
-    const key = secretInput.dataset.secretInput;
-    const ok = await saveSecretKey(key, secretInput.value);
+    const ok = await saveSecretKey(secretInput.dataset.secretInput, secretInput.value);
     if (ok) secretInput.value = '';
     return;
   }
   if (e.target.id === 'custom-secret-key' || e.target.id === 'custom-secret-val') {
     e.preventDefault();
-    const keyInput = $('custom-secret-key');
-    const valInput = $('custom-secret-val');
-    const key = keyInput ? keyInput.value.trim().toUpperCase() : '';
-    const val = valInput ? valInput.value : '';
-    const ok = await saveSecretKey(key, val);
-    if (ok) {
-      if (keyInput) keyInput.value = '';
-      if (valInput) valInput.value = '';
-    }
+    await saveNewSecretKey();
   }
+}
+
+for (const id of ['spane-accounts', 'spane-tools']) {
+  $(id).addEventListener('click', onSetupPaneClick);
+  $(id).addEventListener('keydown', onSetupPaneKeydown);
+}
+
+$('spane-accounts').addEventListener('change', e => {
+  if (e.target.id !== 'add-secret-which') return;
+  const keyInput = $('custom-secret-key');
+  if (keyInput) keyInput.hidden = !!e.target.value;
+});
+
+$('spane-tools').addEventListener('input', e => {
+  const filter = e.target.closest('[data-mfilter]');
+  if (!filter) return;
+  const tool = filter.dataset.mfilter;
+  modelFilters[tool] = filter.value;
+  const list = $(`rt-mlist-${tool}`);
+  if (list) list.innerHTML = modelCheckboxesHtml(tool);
+});
+
+$('spane-tools').addEventListener('change', e => {
+  const box = e.target.closest('[data-offer]');
+  if (!box || !routingDraft) return;
+  const tool = box.dataset.offer;
+  const cur = new Set(((routingDraft.tools[tool] || {}).models) || []);
+  if (box.checked) cur.add(box.value);
+  else cur.delete(box.value);
+  routingDraft.tools[tool] = { models: [...cur] };
+  markRoutingDirty();
+  // Only the count changes; keep the list (and the filter's focus) as it is.
+  const count = $(`rt-count-${tool}`);
+  if (count) count.textContent = modelCountText(tool);
 });
 
 $('spane-remote').addEventListener('click', async e => {
@@ -191,72 +240,95 @@ $('spane-diagnostics').addEventListener('click', async e => {
   }
 });
 
-$('spane-routing').addEventListener('input', e => {
-  const search = e.target.closest('[data-role-search]');
-  if (search) {
-    const roleKey = search.dataset.roleSearch;
-    roleSearch[roleKey] = search.value;
-    const listEl = $(`picker-list-${roleKey}`);
-    if (listEl) listEl.innerHTML = renderRolePickerOptions(roleKey);
-    return;
-  }
-  const field = e.target.closest('[data-role-field]');
-  if (field) {
-    const roleKey = field.dataset.roleKey;
-    const prop = field.dataset.roleField;
-    const target = cloneTarget(getDraftRoleTarget(roleKey));
-    if (prop === 'command') target.command = parseCommandInput(field.value);
-    else if (prop === 'reasoning_effort') {
-      if (field.value) target.reasoning_effort = field.value;
-      else delete target.reasoning_effort;
-    } else target[prop] = field.value;
-    setDraftRoleTarget(roleKey, target);
-    return;
-  }
-  if (e.target.id === 'failover-chain-input' && routingDraft) {
-    routingDraft.failover.chain = e.target.value.split(',').map(s => s.trim()).filter(Boolean);
-  }
+// Roles: the entry a control edits is the role's own target (data-fi -1) or one of its backups.
+function routingEntry(el) {
+  if (!routingDraft) return null;
+  const rk = el.dataset.rk;
+  const t = rk === 'defaults' ? routingDraft.defaults : routingDraft.roles[rk];
+  if (!t) return null;
+  const fi = Number(el.dataset.fi);
+  return { rk, fi, t, entry: fi < 0 ? t : (t.fallbacks || [])[fi] };
+}
+
+// Re-render the Roles tab and put keyboard focus back on the control that was used.
+function rerenderRoles(el) {
+  const sel = el && el.dataset.rk != null
+    ? `[data-rk="${CSS.escape(el.dataset.rk)}"][data-fi="${el.dataset.fi}"]${el.dataset.f ? `[data-f="${el.dataset.f}"]` : ''}`
+    : null;
+  renderRoutingTabs();
+  const again = sel && document.querySelector(`#spane-roles ${sel}`);
+  if (again) again.focus();
+}
+
+$('spane-roles').addEventListener('change', e => {
+  const el = e.target.closest('select[data-f]');
+  const at = el && routingEntry(el);
+  if (!at || !at.entry) return;
+  const { entry } = at;
+  const v = el.value;
+  if (el.dataset.f === 'tool') applyTool(entry, v);
+  else if (el.dataset.f === 'model') applyModel(entry, v);
+  else if (el.dataset.f === 'billing') { if (v) entry.billing = v; else delete entry.billing; }
+  else if (el.dataset.f === 'effort') { if (v) entry.reasoning_effort = v; else delete entry.reasoning_effort; }
+  if (at.fi < 0) delete smokeResults[at.rk];
+  markRoutingDirty();
+  rerenderRoles(el);
 });
 
-$('spane-routing').addEventListener('change', e => {
-  const field = e.target.closest('select[data-role-field="reasoning_effort"]');
-  if (!field) return;
-  const roleKey = field.dataset.roleKey;
-  const target = cloneTarget(getDraftRoleTarget(roleKey));
-  if (field.value) target.reasoning_effort = field.value;
-  else delete target.reasoning_effort;
-  setDraftRoleTarget(roleKey, target);
-});
-
-$('spane-routing').addEventListener('click', async e => {
-  if (e.target.closest('#routing-apply-smart')) {
-    applySmartDefaults();
+$('spane-roles').addEventListener('click', async e => {
+  if (!routingDraft) return;
+  const btn = e.target.closest('button');
+  if (!btn) return;
+  const d = btn.dataset;
+  if ('addRoleToggle' in d) {
+    addRoleMenuOpen = !addRoleMenuOpen;
+  } else if (d.addRole) {
+    // Start from what the role runs on now, so adding it changes nothing until it is edited.
+    routingDraft.roles[d.addRole] = cloneTarget(effectiveRoleTarget(d.addRole));
+    addRoleMenuOpen = false;
+    markRoutingDirty();
+  } else if (d.removeRole) {
+    delete routingDraft.roles[d.removeRole];
+    delete smokeResults[d.removeRole];
+    openFallbacks.delete(d.removeRole);
+    markRoutingDirty();
+  } else if (d.fbToggle) {
+    if (openFallbacks.has(d.fbToggle)) openFallbacks.delete(d.fbToggle);
+    else openFallbacks.add(d.fbToggle);
+  } else if (d.fbOwn) {
+    const t = getDraftRoleTarget(d.fbOwn);
+    const seed = sharedBackups(t);
+    if (!seed.length) {
+      const copy = cloneTarget(t);
+      delete copy.fallbacks;
+      seed.push(copy);
+    }
+    t.fallbacks = seed;
+    markRoutingDirty();
+  } else if (d.fbAdd) {
+    const t = getDraftRoleTarget(d.fbAdd);
+    const last = cloneTarget((t.fallbacks || []).slice(-1)[0] || t);
+    delete last.fallbacks;
+    t.fallbacks = [...(t.fallbacks || []), last];
+    markRoutingDirty();
+  } else if (d.fbMove || 'fbRemove' in d) {
+    const at = routingEntry(btn);
+    if (!at || !at.entry) return;
+    const list = at.t.fallbacks;
+    if ('fbRemove' in d) list.splice(at.fi, 1);
+    else {
+      const to = at.fi + Number(d.fbMove);
+      [list[at.fi], list[to]] = [list[to], list[at.fi]];
+    }
+    if (!list.length) delete at.t.fallbacks;
+    markRoutingDirty();
+  } else if (d.testRole) {
+    await runRoleSmokeTest(d.testRole);
+    return;
+  } else {
     return;
   }
-  const testBtn = e.target.closest('[data-test-role]');
-  if (testBtn) {
-    await runRoleSmokeTest(testBtn.dataset.testRole);
-    return;
-  }
-  const pick = e.target.closest('[data-pick-role]');
-  if (pick) {
-    const roleKey = pick.dataset.pickRole;
-    const prev = getDraftRoleTarget(roleKey);
-    let cmd = [];
-    try { cmd = JSON.parse(pick.dataset.pickCommand || '[]'); } catch (_) {}
-    const nextTarget = {
-      driver: pick.dataset.pickDriver || 'acp',
-      provider: pick.dataset.pickProvider || '',
-      model: pick.dataset.pickModel || '',
-      command: Array.isArray(cmd) ? cmd : []
-    };
-    if (prev && prev.reasoning_effort) nextTarget.reasoning_effort = prev.reasoning_effort;
-    if (prev && Array.isArray(prev.fallbacks) && prev.fallbacks.length) nextTarget.fallbacks = prev.fallbacks;
-    if (prev && prev.billing && prev.driver === nextTarget.driver) nextTarget.billing = prev.billing;
-    setDraftRoleTarget(roleKey, nextTarget);
-    delete smokeResults[roleKey];
-    renderRoutingTab();
-  }
+  rerenderRoles(btn);
 });
 
 document.addEventListener('keydown', e => {

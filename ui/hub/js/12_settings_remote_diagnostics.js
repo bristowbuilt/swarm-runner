@@ -419,22 +419,27 @@ async function triggerSystemRestart(force = false) {
 
 function applySmartDefaults() {
   if (!providerCatalog || !providerCatalog.recommended_config) {
-    toast('Provider probes still loading — try Refresh Probes first.', 'err');
+    toast('Still checking your tools. Try again in a moment.', 'err');
     return;
   }
   initRoutingDraft(providerCatalog.recommended_config);
+  markRoutingDirty();
   smokeResults = {};
-  setSettingsTab('routing');
-  renderRoutingTab();
-  toast('Applied smart defaults — click Save Global Settings to persist.');
+  setSettingsTab('roles');
+  toast('Recommended setup filled in. Click Save to keep it.');
+}
+
+function discardRoutingChanges() {
+  routingDirty = false;
+  initRoutingDraft((modelsSettings && (modelsSettings.global_config || modelsSettings.effective_config)) || (providerCatalog && providerCatalog.recommended_config));
+  smokeResults = {};
+  renderRoutingTabs();
 }
 
 async function runRoleSmokeTest(roleKey) {
   const target = getDraftRoleTarget(roleKey);
   smokeResults[roleKey] = { loading: true };
-  const slot = $(`smoke-slot-${roleKey}`);
-  if (slot) slot.innerHTML = renderSmokeBadge(roleKey);
-
+  renderRoutingTabs();
   const r = await apiFetch('/api/providers/test', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -442,7 +447,8 @@ async function runRoleSmokeTest(roleKey) {
       driver: target.driver,
       provider: target.provider,
       model: target.model,
-      command: target.command || []
+      command: target.command || [],
+      billing: target.billing || null
     })
   });
   if (!r) {
@@ -453,8 +459,7 @@ async function runRoleSmokeTest(roleKey) {
     const errText = await r.text();
     smokeResults[roleKey] = { ok: false, latency_ms: 0, output: '', error: errText || `HTTP ${r.status}` };
   }
-  const updatedSlot = $(`smoke-slot-${roleKey}`);
-  if (updatedSlot) updatedSlot.innerHTML = renderSmokeBadge(roleKey);
+  renderRoutingTabs();
 }
 
 async function saveGlobalSettings() {
@@ -462,18 +467,17 @@ async function saveGlobalSettings() {
     toast('Nothing to save yet.', 'err');
     return;
   }
+  const roles = {};
+  for (const [k, v] of Object.entries(routingDraft.roles)) roles[k] = cloneTarget(v);
+  const tools = {};
+  for (const [k, v] of Object.entries(routingDraft.tools || {})) {
+    if (v && Array.isArray(v.models) && v.models.length) tools[k] = { models: v.models.slice() };
+  }
   const payload = {
     defaults: cloneTarget(routingDraft.defaults),
-    roles: {
-      ...routingDraft.roles,
-      advisor: cloneTarget(routingDraft.roles.advisor || routingDraft.defaults),
-      reviewer: cloneTarget(routingDraft.roles.reviewer || routingDraft.defaults),
-      'visual-critic': cloneTarget(routingDraft.roles['visual-critic'] || routingDraft.roles.reviewer || routingDraft.defaults)
-    },
-    failover: {
-      chain: (routingDraft.failover && routingDraft.failover.chain) || []
-    },
-    tools: routingDraft.tools || {}
+    roles,
+    failover: { chain: routingDraft.failover.chain.slice() },
+    tools
   };
   const r = await apiFetch('/api/settings/models', {
     method: 'PUT',
@@ -482,8 +486,8 @@ async function saveGlobalSettings() {
   });
   if (!r) return;
   if (r.ok) {
-    const saved = await r.json();
-    toast(`Saved global settings to ${saved.global_path}`);
+    toast('Saved. New runs use these settings.');
+    routingDirty = false;
     await loadModelsSettings();
   } else {
     toast(await r.text(), 'err');

@@ -3,9 +3,9 @@
 // =========================================================
 const PROVIDER_HINTS = {
   omp: 'bun install -g @oh-my-pi/omp && omp login',
-  claude: 'claude auth login  (or save ANTHROPIC_API_KEY below)',
+  claude: 'claude auth login  (or save an Anthropic API key on the Accounts tab)',
   antigravity: 'swarm-runner auth antigravity',
-  codex: 'codex login  (or save OPENAI_API_KEY below)',
+  codex: 'npm install -g @openai/codex && codex login',
   pi: 'npm install -g @mariozechner/pi-coding-agent',
   opencode: 'brew install opencode && opencode auth'
 };
@@ -28,26 +28,23 @@ const SECRET_KEY_LABELS = {
   DEEPSEEK_API_KEY: 'DeepSeek (OpenCode / Pi / ACP)'
 };
 
-const ROUTING_ROLES = [
-  { key: 'advisor', title: 'Advisor', subtitle: 'Read-only codebase planner, interviewer & brief drafter (roles.advisor)' },
-  { key: 'coordinator', title: 'Coordinator', subtitle: 'Fast swarm orchestrator & router (roles.coordinator)' },
-  { key: 'defaults', title: 'Builders (Defaults)', subtitle: 'Default implementation & vertical-slice builder harness (defaults)' },
-  { key: 'spec-author', title: 'Spec Author', subtitle: 'Full-Scope PDD invariants & proof author (roles.spec-author)' },
-  { key: 'reviewer', title: 'Reviewers & QA', subtitle: 'Independent verification & audit harness (roles.reviewer)' },
-  { key: 'visual-critic', title: 'Visual Critic', subtitle: 'Real-browser visual QA loop harness (roles.visual-critic)' },
-  { key: 'scout', title: 'Scouts', subtitle: 'Read-only code mappers; they need file listing and search tools (roles.scout)' },
-  { key: 'mechanic', title: 'Mechanic', subtitle: 'Surgical quick-tweak worktree runner (roles.mechanic)' }
+const ROUTING_TABS = new Set(['roles', 'accounts', 'tools']);
+
+// The roles the Roles tab can set, in the order it lists them. Titles come from ROLE_PLAIN_INFO.
+const ROUTING_ROLE_KEYS = [
+  'advisor', 'coordinator', 'spec-author', 'spec-challenger', 'builder', 'tester', 'reviewer',
+  'seam-reviewer', 'challenger', 'qa', 'visual-critic', 'mechanic', 'helper', 'scout'
 ];
 
+// An unset role follows this role when it is set, else Default (`ModelsConfig::resolve`).
+const ROLE_FOLLOWS = { advisor: 'coordinator', 'seam-reviewer': 'reviewer', qa: 'reviewer', mechanic: 'builder' };
+
+// Effort used when a role leaves it on Auto (`default_reasoning_effort_for_role`).
 const REASONING_EFFORT_DEFAULTS = {
-  advisor: 'medium',
-  coordinator: 'low',
-  defaults: 'high',
-  'spec-author': 'high',
-  reviewer: 'high',
-  'visual-critic': 'medium',
-  scout: 'medium',
-  mechanic: 'low'
+  advisor: 'medium', coordinator: 'low', mechanic: 'low', helper: 'low',
+  scout: 'medium', 'visual-critic': 'medium', qa: 'medium', tester: 'medium',
+  'spec-challenger': 'medium', challenger: 'medium',
+  'spec-author': 'high', reviewer: 'high', 'seam-reviewer': 'high', builder: 'high'
 };
 
 let providerCatalog = null;
@@ -67,10 +64,10 @@ let selfUpdateState = {
   pollTimer: null,
   expectedOldSha: null
 };
-let settingsTab = 'providers';
+let settingsTab = 'roles';
 let setupAutoOpened = false;
 let routingDraft = null;
-let roleSearch = { advisor: '', defaults: '', reviewer: '' };
+let routingDirty = false;
 let smokeResults = {};
 let providerLoginStates = {};
 let secretBusyKeys = new Set();
@@ -94,7 +91,6 @@ function cloneTarget(t) {
   };
   const effort = (t && (t.reasoning_effort || t.effort)) || '';
   if (effort) out.reasoning_effort = effort;
-  // Not editable on this screen yet, but kept so a save never erases them.
   if (t && t.billing) out.billing = t.billing;
   if (t && Array.isArray(t.fallbacks) && t.fallbacks.length) out.fallbacks = t.fallbacks.map(cloneTarget);
   return out;
@@ -102,86 +98,53 @@ function cloneTarget(t) {
 
 function initRoutingDraft(cfg) {
   if (!cfg) return;
-  const roles = cfg.roles || {};
-  const defaults = cloneTarget(cfg.defaults);
-  const advisor = cloneTarget(roles.advisor || roles.coordinator || defaults);
-  const reviewer = cloneTarget(roles.reviewer || roles['visual-critic'] || defaults);
-  const extraRoles = {};
-  for (const [k, v] of Object.entries(roles)) {
-    if (k !== 'advisor' && k !== 'reviewer' && k !== 'visual-critic') {
-      extraRoles[k] = cloneTarget(v);
-    }
+  const roles = {};
+  for (const [k, v] of Object.entries(cfg.roles || {})) roles[k] = cloneTarget(v);
+  const tools = {};
+  for (const [k, v] of Object.entries(cfg.tools || {})) {
+    tools[k] = { models: Array.isArray(v && v.models) ? v.models.slice() : [] };
   }
   routingDraft = {
-    defaults,
-    roles: {
-      ...extraRoles,
-      advisor,
-      reviewer,
-      'visual-critic': cloneTarget(roles['visual-critic'] || reviewer)
-    },
-    failover: {
-      chain: Array.isArray(cfg.failover && cfg.failover.chain) ? cfg.failover.chain.slice() : []
-    },
-    tools: cfg.tools || {}
+    defaults: cloneTarget(cfg.defaults),
+    roles,
+    failover: { chain: Array.isArray(cfg.failover && cfg.failover.chain) ? cfg.failover.chain.slice() : [] },
+    tools
   };
+  routingDirty = false;
+  updateSettingsFootMeta();
 }
 
-function getDraftRoleTarget(roleKey) {
+function ensureRoutingDraft() {
   if (!routingDraft) {
     initRoutingDraft((modelsSettings && (modelsSettings.global_config || modelsSettings.effective_config)) || (providerCatalog && providerCatalog.recommended_config));
   }
-  if (!routingDraft) return cloneTarget(null);
+  return routingDraft;
+}
+
+// The draft target a role key edits: 'defaults' or a set role.
+function getDraftRoleTarget(roleKey) {
+  if (!ensureRoutingDraft()) return cloneTarget(null);
   if (roleKey === 'defaults') return routingDraft.defaults;
   return routingDraft.roles[roleKey] || routingDraft.defaults;
 }
 
-function setDraftRoleTarget(roleKey, target) {
-  if (!routingDraft) initRoutingDraft(providerCatalog && providerCatalog.recommended_config);
-  if (!routingDraft) return;
-  const clean = cloneTarget(target);
-  if (roleKey === 'defaults') {
-    routingDraft.defaults = clean;
-  } else if (roleKey === 'reviewer') {
-    routingDraft.roles.reviewer = clean;
-    routingDraft.roles['visual-critic'] = cloneTarget(clean);
-  } else {
-    routingDraft.roles[roleKey] = clean;
-  }
+// What a role runs on when nothing is edited: its own target, the role it follows, or Default.
+function effectiveRoleTarget(roleKey) {
+  if (!ensureRoutingDraft()) return cloneTarget(null);
+  if (roleKey === 'defaults') return routingDraft.defaults;
+  const follows = ROLE_FOLLOWS[roleKey];
+  return routingDraft.roles[roleKey] || (follows && routingDraft.roles[follows]) || routingDraft.defaults;
 }
 
-function parseCommandInput(raw) {
-  const trimmed = String(raw || '').trim();
-  if (!trimmed) return [];
-  if (trimmed.startsWith('[')) {
-    try {
-      const parsed = JSON.parse(trimmed);
-      if (Array.isArray(parsed)) return parsed.map(x => String(x).trim()).filter(Boolean);
-    } catch (_) {}
-  }
-  return trimmed.split(/\s+/).filter(Boolean);
+function markRoutingDirty() {
+  routingDirty = true;
+  updateSettingsFootMeta();
 }
 
-function allDiscoveredModels() {
-  if (!providerCatalog || !Array.isArray(providerCatalog.providers)) return [];
-  const out = [];
-  for (const p of providerCatalog.providers) {
-    for (const m of (p.models || [])) {
-      out.push({
-        id: m.id,
-        label: m.label || m.id,
-        provider: m.provider || p.id,
-        driver: m.driver || p.driver,
-        command: Array.isArray(m.command) ? m.command : [],
-        context_window: m.context_window,
-        note: m.note,
-        providerLabel: p.label,
-        providerReady: !!p.ready,
-        providerInstalled: !!p.installed
-      });
-    }
-  }
-  return out;
+function updateSettingsFootMeta() {
+  const meta = $('settings-foot-meta');
+  if (!meta) return;
+  meta.textContent = routingDirty ? 'You have unsaved changes' : '';
 }
 
 function updateSettingsReadinessIndicators() {
@@ -193,7 +156,7 @@ function updateSettingsReadinessIndicators() {
   if (providerCatalog.any_ready) {
     dot.className = 'dot ok';
     pill.className = 'pill ok';
-    pill.textContent = `${readyCount} / ${totalCount} ready`;
+    pill.textContent = `${readyCount} of ${totalCount} tools ready`;
   } else {
     dot.className = 'dot warn';
     pill.className = 'pill warn';
@@ -209,10 +172,11 @@ function setSettingsTab(tab) {
   document.querySelectorAll('.settings-pane').forEach(p => {
     p.classList.toggle('active', p.id === 'spane-' + tab);
   });
-  if (tab === 'providers') renderProvidersTab();
-  if (tab === 'routing') {
+  const actions = $('settings-routing-actions');
+  if (actions) actions.hidden = !ROUTING_TABS.has(tab);
+  if (ROUTING_TABS.has(tab)) {
     if (!modelsSettings) loadModelsSettings();
-    else renderRoutingTab();
+    renderRoutingTabs();
   }
   if (tab === 'integrations' && typeof loadIntegrationsSettings === 'function') {
     loadIntegrationsSettings();
@@ -227,7 +191,7 @@ function setSettingsTab(tab) {
   }
 }
 
-function openSettingsModal(tab = 'providers') {
+function openSettingsModal(tab = 'roles') {
   $('settings-modal').classList.add('open');
   setSettingsTab(tab);
   if (!providerCatalog) loadProviders({ autoOpenIfNoneReady: false });
@@ -316,9 +280,7 @@ async function loadSecrets() {
   if (!r || !r.ok) return;
   const data = await r.json();
   secretSummaries = Array.isArray(data && data.secrets) ? data.secrets : [];
-  if ($('settings-modal').classList.contains('open') && settingsTab === 'providers') {
-    renderProvidersTab();
-  }
+  renderRoutingTabs();
 }
 
 async function saveSecretKey(key, value) {
@@ -333,7 +295,7 @@ async function saveSecretKey(key, value) {
     return false;
   }
   secretBusyKeys.add(trimmedKey);
-  renderProvidersTab();
+  renderRoutingTabs();
   try {
     const r = await apiFetch('/api/settings/secrets', {
       method: 'PUT',
@@ -358,9 +320,7 @@ async function saveSecretKey(key, value) {
     }
   } finally {
     secretBusyKeys.delete(trimmedKey);
-    if ($('settings-modal').classList.contains('open') && settingsTab === 'providers') {
-      renderProvidersTab();
-    }
+    renderRoutingTabs();
   }
 }
 
@@ -368,7 +328,7 @@ async function deleteSecretKey(key) {
   const trimmedKey = String(key || '').trim();
   if (!trimmedKey) return;
   secretBusyKeys.add(trimmedKey);
-  renderProvidersTab();
+  renderRoutingTabs();
   try {
     const r = await apiFetch(`/api/settings/secrets/${encodeURIComponent(trimmedKey)}`, {
       method: 'DELETE'
@@ -387,9 +347,7 @@ async function deleteSecretKey(key) {
     }
   } finally {
     secretBusyKeys.delete(trimmedKey);
-    if ($('settings-modal').classList.contains('open') && settingsTab === 'providers') {
-      renderProvidersTab();
-    }
+    renderRoutingTabs();
   }
 }
 
@@ -397,7 +355,7 @@ async function triggerProviderLogin(providerId) {
   const id = String(providerId || '').trim().toLowerCase();
   if (!id) return;
   providerLoginStates[id] = { loading: true, status: 'starting', instructions: `Starting ${id} sign-in…`, output: '', auth_url: null, ready: false };
-  renderProvidersTab();
+  renderRoutingTabs();
 
   const r = await apiFetch(`/api/providers/${encodeURIComponent(id)}/login`, {
     method: 'POST'
@@ -434,16 +392,10 @@ async function triggerProviderLogin(providerId) {
     };
     toast(errText || `Login failed for ${id}`, 'err');
   }
-  if ($('settings-modal').classList.contains('open') && settingsTab === 'providers') {
-    renderProvidersTab();
-  }
+  renderRoutingTabs();
 }
 
 async function loadProviders({ autoOpenIfNoneReady = false } = {}) {
-  const pane = $('spane-providers');
-  if (!providerCatalog && $('settings-modal').classList.contains('open')) {
-    pane.innerHTML = '<div class="empty-state"><p>Probing installed harnesses…</p></div>';
-  }
   const r = await apiFetch('/api/providers');
   if (!r || !r.ok) return;
   providerCatalog = await r.json();
@@ -453,12 +405,9 @@ async function loadProviders({ autoOpenIfNoneReady = false } = {}) {
   }
   if (autoOpenIfNoneReady && !setupAutoOpened && !providerCatalog.any_ready) {
     setupAutoOpened = true;
-    openSettingsModal('providers');
+    openSettingsModal('tools');
   }
-  if ($('settings-modal').classList.contains('open')) {
-    renderProvidersTab();
-    if (settingsTab === 'routing') renderRoutingTab();
-  }
+  renderRoutingTabs();
 }
 
 async function loadModelsSettings() {
@@ -466,11 +415,8 @@ async function loadModelsSettings() {
   const r = await apiFetch(`/api/settings/models${qs}`);
   if (!r || !r.ok) return;
   modelsSettings = await r.json();
-  initRoutingDraft(modelsSettings.global_config || modelsSettings.effective_config);
-  $('settings-foot-meta').textContent = `source: ${modelsSettings.source} · ${modelsSettings.global_path}`;
-  if ($('settings-modal').classList.contains('open') && settingsTab === 'routing') {
-    renderRoutingTab();
-  }
+  if (!routingDirty) initRoutingDraft(modelsSettings.global_config || modelsSettings.effective_config);
+  renderRoutingTabs();
 }
 
 function updateSettingsBehindBadge() {

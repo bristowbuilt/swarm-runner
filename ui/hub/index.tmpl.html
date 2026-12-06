@@ -256,15 +256,17 @@
       <button type="button" class="btn sm" id="close-settings" data-action="close-settings">Close</button>
     </div>
     <nav class="settings-tabs" role="tablist">
-      <button type="button" class="tab-btn active" data-stab="providers">Providers &amp; Accounts</button>
-      <button type="button" class="tab-btn" data-stab="routing">Model Routing</button>
+      <button type="button" class="tab-btn active" data-stab="roles">Roles</button>
+      <button type="button" class="tab-btn" data-stab="accounts">Accounts</button>
+      <button type="button" class="tab-btn" data-stab="tools">Tools</button>
       <button type="button" class="tab-btn" data-stab="integrations">Integrations</button>
       <button type="button" class="tab-btn" data-stab="remote">Remote Access</button>
       <button type="button" class="tab-btn" data-stab="diagnostics">Diagnostics &amp; Daemon</button>
     </nav>
     <div class="settings-body">
-      <section class="settings-pane active" id="spane-providers"></section>
-      <section class="settings-pane" id="spane-routing"></section>
+      <section class="settings-pane active" id="spane-roles"></section>
+      <section class="settings-pane" id="spane-accounts"></section>
+      <section class="settings-pane" id="spane-tools"></section>
       <section class="settings-pane" id="spane-integrations"></section>
       <section class="settings-pane" id="spane-remote"></section>
       <section class="settings-pane" id="spane-diagnostics"></section>
@@ -272,8 +274,11 @@
     <div class="settings-foot">
       <span id="settings-foot-meta" style="font-size:11.5px;color:var(--mut);font-family:var(--mono)"></span>
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-        <button type="button" class="btn sm" id="settings-apply-smart">Apply Smart Defaults</button>
-        <button type="button" class="btn primary sm" id="settings-save-global">Save Global Settings</button>
+        <span id="settings-routing-actions" style="display:contents">
+          <button type="button" class="btn sm" id="settings-apply-smart">Use recommended setup</button>
+          <button type="button" class="btn sm" id="settings-discard">Discard changes</button>
+          <button type="button" class="btn primary sm" id="settings-save-global">Save</button>
+        </span>
         <button type="button" class="btn sm" id="settings-close-foot">Close</button>
       </div>
     </div>
