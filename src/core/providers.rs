@@ -108,7 +108,9 @@ pub struct ToolSettings {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Billing {
-    /// The tool's own sign-in (Claude, `ChatGPT`, Google). Vendor API keys are kept from it.
+    /// The tool's own sign-in. Enforced for Claude Code and Codex only (their vendor API keys
+    /// are kept from them); pi, omp and opencode still receive saved keys and choose for
+    /// themselves, and Antigravity never gets Google keys.
     Subscription,
     /// A saved API key, billed per use.
     ApiKey,
@@ -272,6 +274,8 @@ impl ModelsConfig {
             model.clone_into(&mut entry.model);
             // The legacy chain only ever switched the model, so effort stays the role's own.
             entry.reasoning_effort = role_target.reasoning_effort;
+            // Nor did it change who pays: never move a subscription role onto a key.
+            entry.billing = role_target.billing;
             entry.fallbacks.clear();
             chain.push(entry);
         }
@@ -293,30 +297,44 @@ impl ModelsConfig {
             .find(|t| t.model == model)
     }
 
-    /// Validates that `defaults`, every role and every fallback name a non-empty `driver` and a
-    /// `model` that can belong to that tool, and that fallbacks have no fallbacks of their own.
+    /// Validates that `defaults`, every role and every fallback name a non-empty `driver` and
+    /// `model`, and that fallbacks have no fallbacks of their own. Run on every load, so it
+    /// must never refuse a file older versions accepted; see [`Self::validate_for_save`].
     pub fn validate(&self) -> Result<(), String> {
+        self.check(false)
+    }
+
+    /// [`Self::validate`], plus refusing a model its tool cannot run. Only for saving, so a
+    /// file an older version wrote (e.g. a Bedrock ARN on Claude Code) still loads.
+    pub fn validate_for_save(&self) -> Result<(), String> {
+        self.check(true)
+    }
+
+    fn check(&self, models: bool) -> Result<(), String> {
         std::iter::once(("defaults".to_owned(), &self.defaults))
             .chain(self.roles.iter().map(|(n, t)| (format!("roles.{n}"), t)))
             .try_for_each(|(at, target)| {
-                validate_target(&at, target)?;
+                validate_target(&at, target, models)?;
                 target.fallbacks.iter().enumerate().try_for_each(|(i, f)| {
                     let at = format!("{at}.fallbacks[{i}]");
                     if !f.fallbacks.is_empty() {
                         return Err(format!("{at} must not have fallbacks of its own"));
                     }
-                    validate_target(&at, f)
+                    validate_target(&at, f, models)
                 })
             })
     }
 }
 
-fn validate_target(at: &str, target: &RoleModelTarget) -> Result<(), String> {
+fn validate_target(at: &str, target: &RoleModelTarget, models: bool) -> Result<(), String> {
     if target.driver.trim().is_empty() {
         return Err(format!("{at}.driver must not be empty"));
     }
     if target.model.trim().is_empty() {
         return Err(format!("{at}.model must not be empty"));
+    }
+    if !models {
+        return Ok(());
     }
     model_fits_driver(&target.driver, &target.model).map_err(|e| format!("{at}: {e}"))
 }
@@ -326,7 +344,11 @@ fn validate_target(at: &str, target: &RoleModelTarget) -> Result<(), String> {
 /// certainly another tool's. pi, omp and opencode accept both forms (a bare id uses their
 /// default provider), and codex and Antigravity ids have no shape worth guessing at.
 pub fn model_fits_driver(driver: &str, model: &str) -> Result<(), String> {
-    if driver == ProviderId::Claude.default_driver() && model.contains('/') {
+    // Bedrock inference-profile ARNs contain `/` but are Claude models.
+    if driver == ProviderId::Claude.default_driver()
+        && model.contains('/')
+        && !model.starts_with("arn:")
+    {
         return Err(format!(
             "model '{model}' is not a Claude model; Claude Code runs models such as opus or sonnet"
         ));

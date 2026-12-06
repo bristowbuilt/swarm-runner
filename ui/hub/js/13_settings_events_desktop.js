@@ -251,6 +251,8 @@ $('spane-routing').addEventListener('click', async e => {
       command: Array.isArray(cmd) ? cmd : []
     };
     if (prev && prev.reasoning_effort) nextTarget.reasoning_effort = prev.reasoning_effort;
+    if (prev && Array.isArray(prev.fallbacks) && prev.fallbacks.length) nextTarget.fallbacks = prev.fallbacks;
+    if (prev && prev.billing && prev.driver === nextTarget.driver) nextTarget.billing = prev.billing;
     setDraftRoleTarget(roleKey, nextTarget);
     delete smokeResults[roleKey];
     renderRoutingTab();

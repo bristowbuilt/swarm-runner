@@ -472,7 +472,8 @@ async function saveGlobalSettings() {
     },
     failover: {
       chain: (routingDraft.failover && routingDraft.failover.chain) || []
-    }
+    },
+    tools: routingDraft.tools || {}
   };
   const r = await apiFetch('/api/settings/models', {
     method: 'PUT',

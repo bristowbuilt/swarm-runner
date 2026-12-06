@@ -139,7 +139,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         &self,
         cfg: ModelsConfig,
     ) -> Result<SaveModelsSettingsResponse, HubError> {
-        cfg.validate().map_err(CoreError::InvalidConfig)?;
+        cfg.validate_for_save().map_err(CoreError::InvalidConfig)?;
         let saved_path = save_global_models_config(&self.hub_home, &cfg)?;
         self.emit(HubEvent::SettingsUpdated);
         Ok(SaveModelsSettingsResponse {

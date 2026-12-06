@@ -94,6 +94,9 @@ function cloneTarget(t) {
   };
   const effort = (t && (t.reasoning_effort || t.effort)) || '';
   if (effort) out.reasoning_effort = effort;
+  // Not editable on this screen yet, but kept so a save never erases them.
+  if (t && t.billing) out.billing = t.billing;
+  if (t && Array.isArray(t.fallbacks) && t.fallbacks.length) out.fallbacks = t.fallbacks.map(cloneTarget);
   return out;
 }
 
@@ -119,7 +122,8 @@ function initRoutingDraft(cfg) {
     },
     failover: {
       chain: Array.isArray(cfg.failover && cfg.failover.chain) ? cfg.failover.chain.slice() : []
-    }
+    },
+    tools: cfg.tools || {}
   };
 }
 

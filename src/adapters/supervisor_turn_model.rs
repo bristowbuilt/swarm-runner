@@ -66,8 +66,13 @@ impl TurnModel {
     /// model on the board. Returns that model, or `None` when the list is used up, the member
     /// runs a model off the list, or the board refuses the switch.
     pub(super) fn fail_over(&mut self, broker: &SwarmBroker, name: &MemberName) -> Option<String> {
-        let next = self.pos? + 1;
-        let entry = self.chain.get(next)?.clone();
+        // With a CLI `--driver` override, entries for other tools can't run; skip them.
+        let next = (self.pos? + 1..self.chain.len()).find(|&i| {
+            self.driver_override
+                .as_ref()
+                .is_none_or(|d| *d == self.chain[i].driver)
+        })?;
+        let entry = self.chain[next].clone();
         broker.switch_model(name, None, &entry.model).ok()?;
         self.pos = Some(next);
         self.current.clone_from(&entry.model);
@@ -88,6 +93,9 @@ impl TurnModel {
         self.pos.map(|i| self.chain[i].clone()).or_else(|| {
             let mut t = cfg.configured_target(role_target, &self.current)?.clone();
             t.reasoning_effort = None;
+            // Another role's target: keep this role's billing, so a switch never moves a
+            // subscription role onto a key.
+            t.billing = role_target.billing;
             Some(t)
         })
     }

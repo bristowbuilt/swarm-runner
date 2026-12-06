@@ -371,12 +371,21 @@ fn validation_rejects_a_model_its_tool_cannot_run() {
     let mut bad = cfg.defaults.clone();
     bad.model = "deepseek/deepseek-v4-pro".to_owned();
     cfg.roles.insert("reviewer".to_owned(), bad.clone());
-    assert!(cfg.validate().unwrap_err().contains("roles.reviewer"));
+    assert!(
+        cfg.validate_for_save()
+            .unwrap_err()
+            .contains("roles.reviewer")
+    );
+    // Loading never refuses a file an older version accepted.
+    assert!(cfg.validate().is_ok());
+    let mut arn = cfg.defaults.clone();
+    arn.model = "arn:aws:bedrock:us-east-1:1:inference-profile/claude".to_owned();
+    assert!(crate::core::providers::model_fits_driver(&arn.driver, &arn.model).is_ok());
 
     cfg.roles.remove("reviewer");
     cfg.defaults.fallbacks = vec![bad];
     assert!(
-        cfg.validate()
+        cfg.validate_for_save()
             .unwrap_err()
             .contains("defaults.fallbacks[0]")
     );
@@ -384,7 +393,11 @@ fn validation_rejects_a_model_its_tool_cannot_run() {
     let mut nested = cfg.defaults.clone();
     nested.fallbacks = vec![cfg.roles["coordinator"].clone()];
     cfg.defaults.fallbacks = vec![nested];
-    assert!(cfg.validate().unwrap_err().contains("fallbacks of its own"));
+    assert!(
+        cfg.validate_for_save()
+            .unwrap_err()
+            .contains("fallbacks of its own")
+    );
 }
 
 #[test]
@@ -586,4 +599,18 @@ proptest! {
             }
         }
     }
+}
+
+#[test]
+fn the_legacy_chain_never_moves_a_subscription_role_onto_a_key() {
+    let mut cfg = ModelsConfig::default();
+    cfg.defaults.model = "sonnet".to_owned();
+    cfg.defaults.billing = Some(Billing::ApiKey);
+    let mut builder = cfg.defaults.clone();
+    builder.model = "opus".to_owned();
+    builder.billing = Some(Billing::Subscription);
+    cfg.failover.chain = vec!["opus".to_owned(), "sonnet".to_owned()];
+    let chain = cfg.fallback_chain(&builder);
+    assert_eq!(chain[1].model, "sonnet");
+    assert_eq!(chain[1].billing, Some(Billing::Subscription));
 }
