@@ -291,6 +291,32 @@ or signed in, and they do not read or write your hub home. Tests that look for i
 rerun themselves with an empty home folder and stand-in programs (`tests/it/isolated.rs`).
 Some tests run the Hub's JavaScript and a Playwright stand-in, so they need Node.js on `PATH`.
 
+## Releasing
+
+1. Set the new version in `Cargo.toml`, `desktop/Cargo.toml` and `desktop/tauri.conf.json`,
+   and refresh both lock files (`cargo check` at the root and in `desktop/`).
+2. Optionally rehearse: `gh workflow run release.yml --ref main` builds everything and
+   publishes nothing.
+3. Push a tag `v<version>`. `.github/workflows/release.yml` builds, signs and notarizes the
+   macOS app, and publishes the release. Every installed app then offers the update.
+4. Update the Homebrew cask by hand: in `Casks/swarm-runner.rb`, set `version` and the two
+   `sha256` values to the `.dmg` lines of the release's `SHA256SUMS.txt`. Check it before
+   pushing, from a temporary tap of your checkout:
+
+   ```sh
+   brew tap local/swarm-runner "$PWD"
+   brew trust local/swarm-runner
+   brew audit --cask --online --strict local/swarm-runner/swarm-runner
+   brew untap local/swarm-runner
+   ```
+
+   Until this is pushed, `brew install` keeps installing the previous release.
+
+Signing uses six repository secrets: `APPLE_SIGNING_IDENTITY`, `APPLE_CERTIFICATE_P12`,
+`APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD`. If any is
+missing, the release still builds, with an unsigned macOS app, and its notes say so. The
+Developer ID certificate expires on 2028-01-05.
+
 ## Licence
 
 MIT. See [`LICENSE`](LICENSE).
