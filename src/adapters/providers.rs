@@ -382,7 +382,7 @@ async fn probe_pi(vault_env: &BTreeMap<String, String>) -> DiscoveredProvider {
 
     let probe = run_bounded_command(&pi_bin, &["--list-models"], vault_env).await;
     let probed_models = match &probe {
-        ProbeOutput::Success(stdout) => parse_plain_model_list(stdout, "pi", "pi", &[]),
+        ProbeOutput::Success(stdout) => parse_pi_model_list(stdout),
         ProbeOutput::Failed(_) | ProbeOutput::TimedOut => Vec::new(),
     };
 
@@ -544,6 +544,65 @@ async fn run_bounded_command(
         Ok(Err(err)) => ProbeOutput::Failed(redact_with_env_map(vault_env, &err.to_string())),
         Err(_) => ProbeOutput::TimedOut,
     }
+}
+
+fn parse_context_tokens(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    if let Some(num) = s.strip_suffix(['K', 'k']) {
+        return num.parse::<u64>().ok()?.checked_mul(1_000);
+    }
+    if let Some(num) = s.strip_suffix(['M', 'm']) {
+        return num.parse::<u64>().ok()?.checked_mul(1_000_000);
+    }
+    s.parse::<u64>().ok()
+}
+
+fn parse_pi_model_list(stdout: &str) -> Vec<DiscoveredModel> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        let lower = line.to_ascii_lowercase();
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with("---")
+            || line.starts_with("===")
+            || lower.starts_with("provider")
+            || lower.starts_with("available models")
+        {
+            continue;
+        }
+        let mut cols = line.split_whitespace();
+        let Some(first) = cols.next().map(|t| t.trim_matches(['-', '*', ',', ';'])) else {
+            continue;
+        };
+        if first.is_empty() || first.len() > 160 {
+            continue;
+        }
+        let (id, label, context_window) = if let Some(model) = cols.next() {
+            let ctx = cols.next().and_then(parse_context_tokens);
+            (
+                format!("{first}/{model}"),
+                format!("{model} ({first})"),
+                ctx,
+            )
+        } else {
+            (first.to_owned(), first.to_owned(), None)
+        };
+        if seen.insert(id.clone()) {
+            out.push(DiscoveredModel {
+                id,
+                label,
+                provider: "pi".to_owned(),
+                driver: "pi".to_owned(),
+                command: Vec::new(),
+                context_window,
+                note: None,
+            });
+        }
+    }
+    out
 }
 
 fn parse_plain_model_list(
@@ -728,5 +787,31 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].id, "claude-sonnet-4-5");
         assert_eq!(parsed[1].id, "gpt-5.4");
+    }
+
+    #[test]
+    fn parse_pi_model_list_parses_table_context_and_dedups() {
+        let raw = "\
+# pi models
+provider   model               context  max-out  thinking  images
+---------  ------------------  -------  -------  --------  ------
+anthropic  claude-opus-4-7     1M       128K     yes       yes
+anthropic  claude-sonnet-4-6   200K     64K      yes       yes
+anthropic  claude-opus-4-7     1M       128K     yes       yes
+deepseek   deepseek-v4-pro     1M       384K     yes       no
+solo-model
+";
+        let parsed = parse_pi_model_list(raw);
+        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed[0].id, "anthropic/claude-opus-4-7");
+        assert_eq!(parsed[0].label, "claude-opus-4-7 (anthropic)");
+        assert_eq!(parsed[0].context_window, Some(1_000_000));
+        assert_eq!(parsed[1].id, "anthropic/claude-sonnet-4-6");
+        assert_eq!(parsed[1].context_window, Some(200_000));
+        assert_eq!(parsed[2].id, "deepseek/deepseek-v4-pro");
+        assert_eq!(parsed[2].label, "deepseek-v4-pro (deepseek)");
+        assert_eq!(parsed[3].id, "solo-model");
+        assert_eq!(parsed[3].label, "solo-model");
+        assert_eq!(parsed[3].context_window, None);
     }
 }
