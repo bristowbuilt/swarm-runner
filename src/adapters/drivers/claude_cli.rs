@@ -132,8 +132,88 @@ fn resolve_claude_binary(acp_command: &[String]) -> (String, Vec<String>) {
     ("claude".to_owned(), Vec::new())
 }
 
+/// Environment variables that make Claude Code bill an API key instead of a subscription.
+const CLAUDE_API_KEY_VARS: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"];
+
+/// How Claude Code signs in when no API key is in its environment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaudeLogin {
+    /// A Claude subscription (`claude.ai` sign-in), with its plan when Claude Code reports one.
+    Subscription(Option<String>),
+    /// Not signed in to a subscription, or Claude Code could not be asked.
+    NoSubscription,
+}
+
+/// Reads the JSON `claude auth status` prints.
+pub fn parse_claude_auth_status(stdout: &str) -> ClaudeLogin {
+    let Ok(status) = serde_json::from_str::<Value>(stdout) else {
+        return ClaudeLogin::NoSubscription;
+    };
+    if status["loggedIn"] == true && status["authMethod"] == "claude.ai" {
+        ClaudeLogin::Subscription(status["subscriptionType"].as_str().map(str::to_owned))
+    } else {
+        ClaudeLogin::NoSubscription
+    }
+}
+
+/// Asks `program auth status` how Claude Code signs in, with any API key hidden from it.
+/// The answer is kept for a minute, so a run of turns asks once.
+pub fn claude_login(program: &str) -> ClaudeLogin {
+    static CACHE: std::sync::Mutex<Option<(std::time::Instant, String, ClaudeLogin)>> =
+        std::sync::Mutex::new(None);
+    const FRESH: std::time::Duration = std::time::Duration::from_secs(60);
+    if let Ok(cache) = CACHE.lock()
+        && let Some((at, cached_program, login)) = cache.as_ref()
+        && cached_program == program
+        && at.elapsed() < FRESH
+    {
+        return login.clone();
+    }
+    let login = ask_claude_auth_status(program);
+    if let Ok(mut cache) = CACHE.lock() {
+        *cache = Some((std::time::Instant::now(), program.to_owned(), login.clone()));
+    }
+    login
+}
+
+fn ask_claude_auth_status(program: &str) -> ClaudeLogin {
+    use std::io::Read;
+    let mut command = std::process::Command::new(program);
+    command
+        .args(["auth", "status"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for key in CLAUDE_API_KEY_VARS {
+        command.env_remove(key);
+    }
+    let Ok(mut child) = command.spawn() else {
+        return ClaudeLogin::NoSubscription;
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return ClaudeLogin::NoSubscription;
+            }
+        }
+    }
+    let mut stdout = String::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = pipe.read_to_string(&mut stdout);
+    }
+    parse_claude_auth_status(&stdout)
+}
+
 fn build_claude_command(req: &TurnRequest, mcp_config_path: &Path, hub_home: &Path) -> Command {
     let (program, prefix_args) = resolve_claude_binary(&req.acp_command);
+    let subscription = matches!(claude_login(&program), ClaudeLogin::Subscription(_));
     let mut cmd = Command::new(program);
     cmd.args(prefix_args)
         .current_dir(&req.cwd)
@@ -183,6 +263,14 @@ fn build_claude_command(req: &TurnRequest, mcp_config_path: &Path, hub_home: &Pa
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     apply_vault_env_tokio(&mut cmd, hub_home);
+    // With an API key in its environment Claude Code bills that key, even when it is signed
+    // in to a subscription. A saved key is often there for other tools (pi, omp), so a
+    // subscription wins and the key is used only when Claude Code has no subscription.
+    if subscription {
+        for key in CLAUDE_API_KEY_VARS {
+            cmd.env_remove(key);
+        }
+    }
     worktree_cache::apply_build_cache_env_tokio(&mut cmd, None, &req.cwd);
     cmd
 }
@@ -327,10 +415,11 @@ pub fn compose_claude_user_prompt(user_message: &str, attachments: &[TurnAttachm
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "unit tests assert invariants directly")]
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::build_claude_command;
+    use super::{ClaudeLogin, build_claude_command, parse_claude_auth_status};
     use crate::adapters::drivers::TurnRequest;
     use crate::core::types::{MemberName, RoleId};
 
@@ -338,10 +427,10 @@ mod tests {
         args_as(RoleId::Coordinator, false, resume)
     }
 
-    fn args_as(role: RoleId, read_only: bool, resume: Option<&str>) -> Vec<String> {
-        let req = TurnRequest {
+    fn base_request() -> TurnRequest {
+        TurnRequest {
             member: MemberName::coordinator(),
-            role,
+            role: RoleId::Coordinator,
             driver: "claude".to_owned(),
             model: "opus".to_owned(),
             acp_command: Vec::new(),
@@ -352,18 +441,84 @@ mod tests {
             attachments: Vec::new(),
             mcp_url: String::new(),
             mcp_token: String::new(),
-            resume_session_id: resume.map(ToOwned::to_owned),
+            resume_session_id: None,
             fork_session: false,
-            read_only,
+            read_only: false,
             keep_warm: false,
             reasoning_effort: None,
             activity_tx: None,
+        }
+    }
+
+    fn args_as(role: RoleId, read_only: bool, resume: Option<&str>) -> Vec<String> {
+        let req = TurnRequest {
+            role,
+            read_only,
+            resume_session_id: resume.map(ToOwned::to_owned),
+            ..base_request()
         };
         build_claude_command(&req, Path::new("/tmp/mcp.json"), Path::new("/tmp/hub"))
             .as_std()
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn auth_status_tells_a_subscription_from_an_api_key() {
+        assert_eq!(
+            parse_claude_auth_status(
+                r#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}"#
+            ),
+            ClaudeLogin::Subscription(Some("max".to_owned()))
+        );
+        for other in [
+            r#"{"loggedIn":true,"authMethod":"api_key","apiKeySource":"ANTHROPIC_API_KEY"}"#,
+            r#"{"loggedIn":false}"#,
+            "not json",
+        ] {
+            assert_eq!(parse_claude_auth_status(other), ClaudeLogin::NoSubscription);
+        }
+    }
+
+    /// A stand-in `claude` that answers `auth status` with `status_json`.
+    #[cfg(unix)]
+    fn fake_claude(dir: &Path, name: &str, status_json: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\nprintf '%s' '{status_json}'\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    #[cfg(unix)]
+    fn removes_api_key(program: String) -> bool {
+        let req = TurnRequest {
+            acp_command: vec![program],
+            ..base_request()
+        };
+        build_claude_command(&req, Path::new("/tmp/mcp.json"), Path::new("/tmp/hub"))
+            .as_std()
+            .get_envs()
+            .any(|(key, value)| key == "ANTHROPIC_API_KEY" && value.is_none())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_subscription_keeps_the_api_key_out_of_claude_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let subscribed = fake_claude(
+            dir.path(),
+            "claude-sub",
+            r#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}"#,
+        );
+        let key_only = fake_claude(
+            dir.path(),
+            "claude-key",
+            r#"{"loggedIn":true,"authMethod":"api_key"}"#,
+        );
+        assert!(removes_api_key(subscribed));
+        assert!(!removes_api_key(key_only));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use crate::adapters::config::{
     ConfigError, default_hub_home, load_global_models_config, load_repo_models_config,
 };
 use crate::adapters::drivers::acp::{antigravity_auth_ready, discover_antigravity_acp_command};
+use crate::adapters::drivers::claude_cli::{ClaudeLogin, claude_login};
 use crate::adapters::secrets::{apply_env_map_tokio, load_secret_env_map, redact_with_env_map};
 use crate::core::providers::{
     DiscoveredModel, DiscoveredProvider, ModelsConfig, ModelsConfigSource, ProviderCatalog,
@@ -239,10 +240,26 @@ fn probe_claude(vault_env: &BTreeMap<String, String>) -> DiscoveredProvider {
     ];
 
     let detail = match (&bin, auth_ready) {
-        (Some(path), true) => format!("ready via {}", path.display()),
+        (Some(path), true) => match claude_login(&path.to_string_lossy()) {
+            ClaudeLogin::Subscription(plan) => format!(
+                "ready via {} · runs on your Claude {}subscription, not an API key",
+                path.display(),
+                plan.map(|p| format!("{} ", capitalize(&p)))
+                    .unwrap_or_default()
+            ),
+            ClaudeLogin::NoSubscription
+                if env_or_vault_non_empty("ANTHROPIC_API_KEY", vault_env) =>
+            {
+                format!(
+                    "ready via {} · runs on ANTHROPIC_API_KEY, billed per use (no Claude subscription signed in)",
+                    path.display()
+                )
+            }
+            ClaudeLogin::NoSubscription => format!("ready via {}", path.display()),
+        },
         (Some(path), false) => {
             format!(
-                "installed at {} — run `claude` login or set ANTHROPIC_API_KEY",
+                "installed at {} — run `claude auth login` or set ANTHROPIC_API_KEY",
                 path.display()
             )
         }
@@ -664,6 +681,13 @@ fn env_or_vault_non_empty(key: &str, vault_env: &BTreeMap<String, String>) -> bo
 
 fn file_non_empty(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+fn capitalize(word: &str) -> String {
+    let mut chars = word.chars();
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
 }
 
 fn claude_auth_ready(vault_env: &BTreeMap<String, String>) -> bool {
