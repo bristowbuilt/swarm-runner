@@ -261,6 +261,22 @@ function renderUpdatePillHtml(u) {
   return `<span class="pill acc">${esc(label)}</span>`;
 }
 
+// The way to install a newer release: a button to its page and what to do there. The app
+// cannot replace itself, so this says how to. `platform` is empty outside the desktop app,
+// where the Mac app's steps would not apply.
+function renderUpdateDownloadHtml(u, platform) {
+  if (!u || !u.update_available || !u.latest_version) return '';
+  const url = safeReleaseUrl(u.release_url);
+  if (!url) return '';
+  const how = /Mac/i.test(String(platform || ''))
+    ? 'On the release page, download the <code>.dmg</code> for your Mac, open it, and drag Swarm Runner into Applications to replace this copy. Installed with Homebrew? Run <code>brew upgrade --cask swarm-runner</code> instead.'
+    : 'On the release page, download the app or installer for your system.';
+  return `<div class="update-download">
+      <a class="btn primary sm" href="${esc(url)}" target="_blank" rel="noopener noreferrer">Download ${esc(formatVersionTag(u.latest_version))} ↗</a>
+      <span class="update-download-help">${how} Then quit Swarm Runner and open it again.</span>
+    </div>`;
+}
+
 function renderSettingsUpdateSlot() {
   const slot = $('settings-update-slot');
   if (!slot) return;
