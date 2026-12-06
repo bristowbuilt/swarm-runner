@@ -593,16 +593,15 @@ fn parse_pi_model_list(output: &str) -> Vec<DiscoveredModel> {
         if first.is_empty() || first.len() > 160 {
             continue;
         }
-        let (id, label, context_window) = if let Some(model) = cols.next() {
-            let ctx = cols.next().and_then(parse_context_tokens);
-            (
-                format!("{first}/{model}"),
-                format!("{model} ({first})"),
-                ctx,
-            )
-        } else {
-            (first.to_owned(), first.to_owned(), None)
+        // A row names a provider and a model; anything shorter is not a row of the table.
+        let Some(model) = cols.next() else {
+            continue;
         };
+        let (id, label, context_window) = (
+            format!("{first}/{model}"),
+            format!("{model} ({first})"),
+            cols.next().and_then(parse_context_tokens),
+        );
         if seen.insert(id.clone()) {
             out.push(DiscoveredModel {
                 id,
@@ -815,7 +814,7 @@ deepseek   deepseek-v4-pro     1M       384K     yes       no
 solo-model
 ";
         let parsed = parse_pi_model_list(raw);
-        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed.len(), 3);
         assert_eq!(parsed[0].id, "anthropic/claude-opus-4-7");
         assert_eq!(parsed[0].label, "claude-opus-4-7 (anthropic)");
         assert_eq!(parsed[0].context_window, Some(1_000_000));
@@ -823,9 +822,6 @@ solo-model
         assert_eq!(parsed[1].context_window, Some(200_000));
         assert_eq!(parsed[2].id, "deepseek/deepseek-v4-pro");
         assert_eq!(parsed[2].label, "deepseek-v4-pro (deepseek)");
-        assert_eq!(parsed[3].id, "solo-model");
-        assert_eq!(parsed[3].label, "solo-model");
-        assert_eq!(parsed[3].context_window, None);
     }
 
     #[test]
