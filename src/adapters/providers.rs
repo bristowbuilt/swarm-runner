@@ -361,7 +361,17 @@ fn probe_codex(vault_env: &BTreeMap<String, String>) -> DiscoveredProvider {
     ];
 
     let detail = match (bin_label, auth_ready) {
-        (Some(path), true) => format!("ready via {}", path.display()),
+        (Some(path), true) => match codex_login(vault_env) {
+            Some(CodexLogin::ChatGpt) => format!(
+                "ready via {} · runs on your ChatGPT subscription",
+                path.display()
+            ),
+            Some(CodexLogin::ApiKey) => format!(
+                "ready via {} · runs on OPENAI_API_KEY, billed per use (not signed in with ChatGPT)",
+                path.display()
+            ),
+            None => format!("ready via {}", path.display()),
+        },
         (Some(path), false) => {
             format!(
                 "installed at {} — run `codex login` or set OPENAI_API_KEY",
@@ -729,6 +739,46 @@ fn codex_auth_ready(vault_env: &BTreeMap<String, String>) -> bool {
     file_non_empty(&home.join(".codex/auth.json"))
 }
 
+/// How Codex signs in, as far as its files and the saved keys tell.
+#[derive(Debug, PartialEq, Eq)]
+enum CodexLogin {
+    ChatGpt,
+    ApiKey,
+}
+
+/// `codex login` signs in with `ChatGPT`; with no `ChatGPT` sign-in, a key in `auth.json` or in the
+/// environment / vault is what Codex runs on. `None` when it cannot tell.
+fn codex_login(vault_env: &BTreeMap<String, String>) -> Option<CodexLogin> {
+    let from_file = home_dir()
+        .and_then(|home| std::fs::read_to_string(home.join(".codex/auth.json")).ok())
+        .and_then(|raw| parse_codex_auth_json(&raw));
+    from_file.or_else(|| {
+        env_or_vault_non_empty("OPENAI_API_KEY", vault_env).then_some(CodexLogin::ApiKey)
+    })
+}
+
+/// Reads `~/.codex/auth.json`: its `auth_mode` when it has one, else `ChatGPT` tokens mean a
+/// `ChatGPT` sign-in and a bare `OPENAI_API_KEY` means a key. `None` if it says neither.
+fn parse_codex_auth_json(raw: &str) -> Option<CodexLogin> {
+    let auth = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    match auth["auth_mode"]
+        .as_str()
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some(mode) if mode.starts_with("chatgpt") => return Some(CodexLogin::ChatGpt),
+        Some("apikey" | "api_key") => return Some(CodexLogin::ApiKey),
+        _ => {}
+    }
+    if auth["tokens"].is_object() {
+        return Some(CodexLogin::ChatGpt);
+    }
+    auth["OPENAI_API_KEY"]
+        .as_str()
+        .is_some_and(|k| !k.trim().is_empty())
+        .then_some(CodexLogin::ApiKey)
+}
+
 fn pi_auth_ready(vault_env: &BTreeMap<String, String>) -> bool {
     if env_or_vault_non_empty("ANTHROPIC_API_KEY", vault_env)
         || env_or_vault_non_empty("OPENAI_API_KEY", vault_env)
@@ -815,6 +865,30 @@ fn is_executable_file(path: &Path) -> bool {
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_codex_auth_json_tells_chatgpt_from_api_key() {
+        let chatgpt = r#"{"OPENAI_API_KEY":null,"tokens":{"id_token":"x","access_token":"y"},"last_refresh":"2026-01-01T00:00:00Z"}"#;
+        assert_eq!(parse_codex_auth_json(chatgpt), Some(CodexLogin::ChatGpt));
+        // An older ChatGPT sign-in also stored a key it was given; the tokens still win.
+        let chatgpt_with_key = r#"{"OPENAI_API_KEY":"sk-x","tokens":{"id_token":"x"}}"#;
+        assert_eq!(
+            parse_codex_auth_json(chatgpt_with_key),
+            Some(CodexLogin::ChatGpt)
+        );
+        let key = r#"{"OPENAI_API_KEY":"sk-x","tokens":null}"#;
+        assert_eq!(parse_codex_auth_json(key), Some(CodexLogin::ApiKey));
+        let mode_key =
+            r#"{"auth_mode":"apikey","OPENAI_API_KEY":"sk-x","tokens":{"id_token":"x"}}"#;
+        assert_eq!(parse_codex_auth_json(mode_key), Some(CodexLogin::ApiKey));
+        let mode_chatgpt = r#"{"auth_mode":"chatgpt","OPENAI_API_KEY":null}"#;
+        assert_eq!(
+            parse_codex_auth_json(mode_chatgpt),
+            Some(CodexLogin::ChatGpt)
+        );
+        assert_eq!(parse_codex_auth_json(r#"{"OPENAI_API_KEY":"  "}"#), None);
+        assert_eq!(parse_codex_auth_json("not json"), None);
+    }
 
     #[test]
     fn parse_plain_model_list_extracts_unique_model_tokens() {

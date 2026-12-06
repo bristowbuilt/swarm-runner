@@ -49,6 +49,7 @@ const REASONING_EFFORT_DEFAULTS = {
 
 let providerCatalog = null;
 let modelsSettings = null;
+let modelsSettingsError = null;
 let secretSummaries = null;
 let remoteSettings = null;
 let latestPairingGrant = null;
@@ -71,6 +72,8 @@ let routingDirty = false;
 let smokeResults = {};
 let providerLoginStates = {};
 let secretBusyKeys = new Set();
+// Half-typed API key fields on the Accounts tab, so a re-render keeps them.
+let secretDrafts = {};
 
 function isSafeAuthUrl(raw) {
   if (!raw || typeof raw !== 'string') return false;
@@ -114,10 +117,17 @@ function initRoutingDraft(cfg) {
   updateSettingsFootMeta();
 }
 
+// What Save would overwrite: the global file, or, with none, what projects without their own
+// file run on. The open project's own file is never it. Null until the saved settings load.
+function savedRoutingConfig() {
+  if (!modelsSettings) return null;
+  if (modelsSettings.global_config) return modelsSettings.global_config;
+  if (modelsSettings.source === 'repo') return providerCatalog ? providerCatalog.recommended_config : null;
+  return modelsSettings.effective_config;
+}
+
 function ensureRoutingDraft() {
-  if (!routingDraft) {
-    initRoutingDraft((modelsSettings && (modelsSettings.global_config || modelsSettings.effective_config)) || (providerCatalog && providerCatalog.recommended_config));
-  }
+  if (!routingDraft) initRoutingDraft(savedRoutingConfig());
   return routingDraft;
 }
 
@@ -145,6 +155,8 @@ function updateSettingsFootMeta() {
   const meta = $('settings-foot-meta');
   if (!meta) return;
   meta.textContent = routingDirty ? 'You have unsaved changes' : '';
+  const save = $('settings-save-global');
+  if (save) save.disabled = !modelsSettings || !routingDraft;
 }
 
 function updateSettingsReadinessIndicators() {
@@ -174,10 +186,7 @@ function setSettingsTab(tab) {
   });
   const actions = $('settings-routing-actions');
   if (actions) actions.hidden = !ROUTING_TABS.has(tab);
-  if (ROUTING_TABS.has(tab)) {
-    if (!modelsSettings) loadModelsSettings();
-    renderRoutingTabs();
-  }
+  if (ROUTING_TABS.has(tab)) renderRoutingTabs();
   if (tab === 'integrations' && typeof loadIntegrationsSettings === 'function') {
     loadIntegrationsSettings();
   }
@@ -193,10 +202,11 @@ function setSettingsTab(tab) {
 
 function openSettingsModal(tab = 'roles') {
   $('settings-modal').classList.add('open');
+  updateSettingsFootMeta();
   setSettingsTab(tab);
   if (!providerCatalog) loadProviders({ autoOpenIfNoneReady: false });
   if (!secretSummaries) loadSecrets();
-  if (!modelsSettings) loadModelsSettings();
+  loadModelsSettings();
   if (!updateCheck) loadUpdateCheck();
   if (!remoteSettings) loadRemoteSettings();
   if (tab === 'diagnostics') loadDiagnostics();
@@ -400,9 +410,6 @@ async function loadProviders({ autoOpenIfNoneReady = false } = {}) {
   if (!r || !r.ok) return;
   providerCatalog = await r.json();
   updateSettingsReadinessIndicators();
-  if (!routingDraft && providerCatalog.recommended_config) {
-    initRoutingDraft(providerCatalog.recommended_config);
-  }
   if (autoOpenIfNoneReady && !setupAutoOpened && !providerCatalog.any_ready) {
     setupAutoOpened = true;
     openSettingsModal('tools');
@@ -413,9 +420,19 @@ async function loadProviders({ autoOpenIfNoneReady = false } = {}) {
 async function loadModelsSettings() {
   const qs = selectedRepoId ? `?repo_id=${encodeURIComponent(selectedRepoId)}` : '';
   const r = await apiFetch(`/api/settings/models${qs}`);
-  if (!r || !r.ok) return;
-  modelsSettings = await r.json();
-  if (!routingDirty) initRoutingDraft(modelsSettings.global_config || modelsSettings.effective_config);
+  if (r && r.ok) {
+    modelsSettings = await r.json();
+    modelsSettingsError = null;
+  } else {
+    // Without the saved settings there is nothing safe to show or save.
+    modelsSettings = null;
+    modelsSettingsError = r ? ((await r.text()).trim() || `HTTP ${r.status}`) : 'The Hub did not answer.';
+  }
+  if (!routingDirty) {
+    routingDraft = null;
+    ensureRoutingDraft();
+  }
+  updateSettingsFootMeta();
   renderRoutingTabs();
 }
 

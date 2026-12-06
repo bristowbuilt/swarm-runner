@@ -7,6 +7,7 @@ const TOOL_NAMES = {
 
 // How each tool can be paid for. Only `enforced` tools are made to follow the choice; the
 // others are given the saved keys and pick for themselves (`Billing` in src/core/providers.rs).
+// On Automatic, only a tool's sign-in check can say which it uses; without that, the tool decides.
 const TOOL_PAY = {
   claude: { sub: 'Claude subscription', key: true, enforced: true },
   codex: { sub: 'ChatGPT subscription', key: true, enforced: true },
@@ -39,14 +40,16 @@ function toolName(id) {
   return TOOL_NAMES[id] || (providerById(id) || {}).label || id;
 }
 
-// Which tool runs a target. Older files may leave `provider` empty, so fall back on the driver.
+// Which tool runs a target. Older files may leave `provider` empty, so fall back on the driver
+// and command. An ACP command Swarm Runner does not know is named by its program.
 function toolOf(t) {
   if (TOOL_PAY[t.provider]) return t.provider;
   if (t.driver === 'claude' || t.driver === 'codex' || t.driver === 'pi') return t.driver;
   const cmd = (t.command || []).join(' ');
   if (/opencode/.test(cmd)) return 'opencode';
   if (/\bomp\b|\/omp /.test(cmd)) return 'omp';
-  return 'antigravity';
+  if (t.provider) return t.provider;
+  return t.command && t.command.length ? String(t.command[0]).split('/').pop() : 'antigravity';
 }
 
 function roleTitle(key) {
@@ -113,21 +116,27 @@ function keyLabel(key) {
   return key ? `${keyName(key)} API key` : 'a saved API key';
 }
 
-// The probe says so when Claude Code runs on a subscription ("runs on your Claude Max subscription").
-function claudeSubscription() {
-  const p = providerById('claude');
-  const m = p && p.ready && /runs on your (Claude [^,·]*?)\s*subscription/i.exec(p.detail || '');
-  return m ? `${m[1]} subscription` : null;
+// What the sign-in check found for Claude Code and Codex: { sub: 'Claude Max subscription' } when
+// it runs on a subscription, { key: true } when only on an API key, null when it cannot tell.
+function probedPay(tool) {
+  const p = providerById(tool);
+  if (!p || !p.ready || !TOOL_PAY[tool] || !TOOL_PAY[tool].enforced) return null;
+  const m = /runs on your (.+?)\s*subscription/i.exec(p.detail || '');
+  if (m) return { sub: `${m[1]} subscription` };
+  return /billed per use/i.test(p.detail || '') ? { key: true } : null;
 }
 
-// Who pays for a target: { id, kind: 'sub' | 'key', label }. Automatic follows what the tool does.
+// Who pays for a target: { id, kind: 'sub' | 'key' | 'auto', label }. Automatic follows what the
+// tool's sign-in check found; when it found nothing, kind is 'auto': the tool decides.
 function payerOf(t) {
   const tool = toolOf(t);
   const pay = TOOL_PAY[tool] || {};
+  const probed = probedPay(tool);
   let kind = t.billing === 'subscription' ? 'sub' : t.billing === 'api_key' ? 'key' : '';
-  if (!kind) kind = pay.sub && !(tool === 'claude' && !claudeSubscription()) ? 'sub' : 'key';
+  if (!kind) kind = probed ? (probed.sub ? 'sub' : 'key') : pay.sub && !pay.key ? 'sub' : 'auto';
+  if (kind === 'auto') return { id: `auto:${tool}`, kind, label: `however ${toolName(tool)} decides` };
   if (kind === 'sub') {
-    const label = (tool === 'claude' && claudeSubscription()) || pay.sub || `${toolName(tool)}'s own sign-in`;
+    const label = (probed && probed.sub) || pay.sub || `${toolName(tool)}'s own sign-in`;
     return { id: `sub:${tool}`, kind, label };
   }
   const key = apiKeyFor(tool, t.model);
@@ -192,8 +201,9 @@ function targetFieldsHtml(roleKey, fi, t, withEffort) {
   const providers = (providerCatalog && providerCatalog.providers) || [];
   let toolOpts = providers.map(p => {
     const sel = p.id === tool;
-    const note = !p.installed ? ' (not installed)' : !p.ready ? ' (needs sign-in)' : '';
-    return `<option value="${esc(p.id)}"${sel ? ' selected' : ''}${!p.installed && !sel ? ' disabled' : ''}>${esc(toolName(p.id) + note)}</option>`;
+    const noModels = !(p.models || []).length;
+    const note = !p.installed ? ' (not installed)' : noModels ? ' (no models found)' : !p.ready ? ' (needs sign-in)' : '';
+    return `<option value="${esc(p.id)}"${sel ? ' selected' : ''}${(!p.installed || noModels) && !sel ? ' disabled' : ''}>${esc(toolName(p.id) + note)}</option>`;
   }).join('');
   if (!providers.some(p => p.id === tool)) toolOpts = `<option value="${esc(tool)}" selected>${esc(toolName(tool))}</option>` + toolOpts;
   const payOpts = payOptions(t).map(([v, l]) => `<option value="${v}"${(t.billing || '') === v ? ' selected' : ''}>${esc(l)}</option>`).join('');
@@ -217,7 +227,7 @@ function smokeResultHtml(roleKey) {
   if (res.loading) return '<span class="rt-res">testing…</span>';
   if (res.ok) return `<span class="rt-res ok">✓ answered in ${esc((res.latency_ms / 1000).toFixed(1))} s</span>`;
   const err = String(res.error || 'unknown error');
-  return `<span class="rt-res bad" title="${esc(err)}">✗ ${esc(err)}</span>`;
+  return `<span class="rt-res bad">✗ ${esc(err)}</span>`;
 }
 
 function fallbacksHtml(roleKey, t) {
@@ -256,7 +266,8 @@ function roleRowHtml(roleKey) {
   const tool = toolOf(t);
   const payer = payerOf(t);
   const enforced = (TOOL_PAY[tool] || {}).enforced;
-  const billedPill = payer.kind === 'key' ? '<span class="pill warn">billed per use</span>' : '<span class="pill ok">subscription</span>';
+  const billedPill = payer.kind === 'key' ? '<span class="pill warn">billed per use</span>'
+    : payer.kind === 'sub' ? '<span class="pill ok">subscription</span>' : '<span class="pill mut">tool decides</span>';
   const payNote = enforced || !t.billing ? '' : ` <span class="rt-muted">(${esc(toolName(tool))} picks how to pay on its own; this is a note for you)</span>`;
   const fbCount = (t.fallbacks || []).length;
   return `<div class="rt-role${roleKey === 'defaults' ? ' default' : ''}">
@@ -266,7 +277,7 @@ function roleRowHtml(roleKey) {
     </div>
     <div class="rt-grid">${targetFieldsHtml(roleKey, -1, t, true)}</div>
     <div class="rt-sum">
-      <span>Runs <b>${esc(modelLabel(tool, t.model))}</b> in ${esc(toolName(tool))}, paid by <b>${esc(payer.label)}</b>${t.billing ? '' : ' (automatic)'}${payNote}</span>
+      <span>Runs <b>${esc(modelLabel(tool, t.model))}</b> in ${esc(toolName(tool))}, paid ${payer.kind === 'auto' ? '' : 'by '}<b>${esc(payer.label)}</b>${t.billing ? '' : ' (automatic)'}${payNote}</span>
       <span class="rt-btns">
         <button type="button" class="btn sm" data-fb-toggle="${esc(roleKey)}" aria-expanded="${openFallbacks.has(roleKey)}">If it can’t run…${fbCount ? ` (${fbCount})` : ''}</button>
         <button type="button" class="btn sm" data-test-role="${esc(roleKey)}">Test</button>
@@ -277,10 +288,18 @@ function roleRowHtml(roleKey) {
   </div>`;
 }
 
+// Shown on Roles, Accounts and Tools until the tools and the saved settings have both loaded.
+function routingNotReadyHtml(what) {
+  if (!routingDraft && modelsSettingsError) {
+    return `<div class="setup-callout"><strong>Could not load your model settings.</strong> Nothing can be changed or saved here until they load. The Hub said: <span class="rt-mono">${esc(modelsSettingsError)}</span></div>`;
+  }
+  return `<div class="empty-state"><p>${providerCatalog ? 'Loading your saved settings…' : what}</p></div>`;
+}
+
 function renderRolesTab() {
   const pane = $('spane-roles');
   if (!providerCatalog || !ensureRoutingDraft()) {
-    pane.innerHTML = '<div class="empty-state"><p>Checking your tools…</p></div>';
+    pane.innerHTML = routingNotReadyHtml('Checking your tools…');
     return;
   }
   const unset = ROUTING_ROLE_KEYS.filter(k => !routingDraft.roles[k]);
@@ -359,14 +378,16 @@ function signInButtonHtml(p, again) {
 function renderAccountsTab() {
   const pane = $('spane-accounts');
   if (!providerCatalog || !ensureRoutingDraft()) {
-    pane.innerHTML = '<div class="empty-state"><p>Checking your accounts…</p></div>';
+    pane.innerHTML = routingNotReadyHtml('Checking your accounts…');
     return;
   }
   const used = payerUsage();
   const subs = Object.keys(TOOL_PAY).filter(id => TOOL_PAY[id].sub).map(id => {
     const p = providerById(id);
-    const signedIn = id === 'claude' ? !!claudeSubscription() : !!(p && p.ready);
-    const title = (id === 'claude' && claudeSubscription()) || TOOL_PAY[id].sub;
+    const probed = probedPay(id);
+    // Claude Code and Codex can be ready on an API key alone; only their sign-in check counts.
+    const signedIn = TOOL_PAY[id].enforced ? !!(probed && probed.sub) : !!(p && p.ready);
+    const title = (probed && probed.sub) || TOOL_PAY[id].sub;
     let sub;
     let right;
     if (!p || !p.installed) {
@@ -398,7 +419,7 @@ function renderAccountsTab() {
         <div class="rt-card-sub"><span class="rt-mono">${esc(s.key)}</span>${esc(works)} · ${esc(usedByText(used, `key:${s.key}`))}</div></div>
       <span class="pill mut">${esc(s.masked_hint || 'saved')}</span>
       <div class="secret-row-controls rt-full">
-        <input type="password" class="input mono" autocomplete="off" spellcheck="false" placeholder="Paste a new key to replace it…" data-secret-input="${esc(s.key)}" ${busy ? 'disabled' : ''}>
+        <input type="password" class="input mono" autocomplete="off" spellcheck="false" placeholder="Paste a new key to replace it…" data-secret-input="${esc(s.key)}" value="${esc(secretDrafts['row:' + s.key] || '')}" ${busy ? 'disabled' : ''}>
         <button type="button" class="btn sm" data-secret-save="${esc(s.key)}" ${busy ? 'disabled' : ''}>${busy ? 'Saving…' : 'Replace'}</button>
         <button type="button" class="btn sm danger" data-secret-delete="${esc(s.key)}" ${busy ? 'disabled' : ''}>Remove</button>
       </div>
@@ -415,26 +436,32 @@ function renderAccountsTab() {
         <div class="rt-card-sub"><span class="rt-mono">${esc(key)}</span> · not saved, but ${esc(usedByText(used, `key:${key}`))}</div></div>
       <span class="pill warn">not saved</span>
       <div class="secret-row-controls rt-full">
-        <input type="password" class="input mono" autocomplete="off" spellcheck="false" placeholder="Paste the key…" data-secret-input="${esc(key)}" ${busy ? 'disabled' : ''}>
+        <input type="password" class="input mono" autocomplete="off" spellcheck="false" placeholder="Paste the key…" data-secret-input="${esc(key)}" value="${esc(secretDrafts['row:' + key] || '')}" ${busy ? 'disabled' : ''}>
         <button type="button" class="btn sm primary" data-secret-save="${esc(key)}" ${busy ? 'disabled' : ''}>${busy ? 'Saving…' : 'Save'}</button>
       </div>
     </div>`;
   }).join('');
   const unsavedStandard = STANDARD_SECRET_KEYS.filter(k => !saved.some(s => s.key === k) && !missing.includes(k));
+  const which = 'which' in secretDrafts && (secretDrafts.which === '' || unsavedStandard.includes(secretDrafts.which))
+    ? secretDrafts.which
+    : (unsavedStandard[0] || '');
   const addCard = `<div class="rt-card">
     <div><div class="rt-card-title">Add an API key</div>
       <div class="rt-card-sub">Its models then appear under the tools that can use it.</div></div>
     <div class="secret-row-controls rt-full">
       <select class="input rt-select rt-key-pick" id="add-secret-which">
-        ${unsavedStandard.map(k => `<option value="${esc(k)}">${esc(keyLabel(k))}</option>`).join('')}
-        <option value="">Another service…</option>
+        ${unsavedStandard.map(k => `<option value="${esc(k)}"${k === which ? ' selected' : ''}>${esc(keyLabel(k))}</option>`).join('')}
+        <option value=""${which ? '' : ' selected'}>Another service…</option>
       </select>
-      <input type="text" class="input mono" id="custom-secret-key" autocomplete="off" spellcheck="false" placeholder="Its name, e.g. MISTRAL_API_KEY" ${unsavedStandard.length ? 'hidden' : ''}>
-      <input type="password" class="input mono" id="custom-secret-val" autocomplete="off" spellcheck="false" placeholder="Paste the key…">
+      <input type="text" class="input mono" id="custom-secret-key" autocomplete="off" spellcheck="false" placeholder="Its name, e.g. MISTRAL_API_KEY" value="${esc(secretDrafts.customKey || '')}" ${which ? 'hidden' : ''}>
+      <input type="password" class="input mono" id="custom-secret-val" autocomplete="off" spellcheck="false" placeholder="Paste the key…" value="${esc(secretDrafts.customVal || '')}">
       <button type="button" class="btn sm primary" id="custom-secret-save">+ Add key</button>
     </div>
   </div>`;
 
+  // Re-rendering replaces the inputs; put the cursor back where it was.
+  const f = document.activeElement;
+  const refocus = f && pane.contains(f) ? (f.id ? `#${f.id}` : f.dataset.secretInput ? `[data-secret-input="${CSS.escape(f.dataset.secretInput)}"]` : '') : '';
   pane.innerHTML = `
     <p class="rt-hint">Where the money comes from. Subscriptions are signed in through a tool; API keys are kept in Swarm Runner (never in your projects).</p>
     <div class="rt-sec">Subscriptions</div>
@@ -443,6 +470,8 @@ function renderAccountsTab() {
     ${keyCards || (missingCards ? '' : '<p class="rt-muted" style="margin:0">No API keys saved yet.</p>')}
     ${missingCards}
     ${addCard}`;
+  const again = refocus && pane.querySelector(refocus);
+  if (again) again.focus();
 }
 
 // The probe detail without file paths: "ready via /usr/bin/claude · runs on …" -> "Runs on …".
@@ -481,7 +510,7 @@ function modelCountText(tool) {
 function renderToolsTab() {
   const pane = $('spane-tools');
   if (!providerCatalog || !ensureRoutingDraft()) {
-    pane.innerHTML = '<div class="empty-state"><p>Checking your tools…</p></div>';
+    pane.innerHTML = routingNotReadyHtml('Checking your tools…');
     return;
   }
   const providers = providerCatalog.providers || [];

@@ -431,7 +431,9 @@ function applySmartDefaults() {
 
 function discardRoutingChanges() {
   routingDirty = false;
-  initRoutingDraft((modelsSettings && (modelsSettings.global_config || modelsSettings.effective_config)) || (providerCatalog && providerCatalog.recommended_config));
+  routingDraft = null;
+  ensureRoutingDraft();
+  updateSettingsFootMeta();
   smokeResults = {};
   renderRoutingTabs();
 }
@@ -463,8 +465,8 @@ async function runRoleSmokeTest(roleKey) {
 }
 
 async function saveGlobalSettings() {
-  if (!routingDraft) {
-    toast('Nothing to save yet.', 'err');
+  if (!modelsSettings || !routingDraft) {
+    toast('Your saved settings have not loaded yet, so there is nothing safe to save.', 'err');
     return;
   }
   const roles = {};

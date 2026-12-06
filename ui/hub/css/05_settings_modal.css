@@ -234,7 +234,7 @@
 .rt-btns { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .rt-res { font-size: 11.5px; font-family: var(--mono); color: var(--mut); max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rt-res.ok { color: var(--ok); }
-.rt-res.bad { color: var(--bad); }
+.rt-res.bad { color: var(--bad); white-space: normal; overflow-wrap: anywhere; max-width: 100%; }
 .rt-fb { border-top: 1px dashed var(--bd-strong); padding-top: 10px; display: flex; flex-direction: column; gap: 8px; font-size: 12px; color: var(--fg-soft); }
 .rt-fb-row { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; gap: 8px; align-items: end; }
 .rt-fb-row > .rt-step { padding-bottom: 9px; }

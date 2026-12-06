@@ -64,8 +64,7 @@ async function onSetupPaneClick(e) {
     const key = saveBtn.dataset.secretSave;
     const row = saveBtn.closest('[data-secret-row]');
     const input = row && row.querySelector('[data-secret-input]');
-    const ok = await saveSecretKey(key, input ? input.value : '');
-    if (ok && input) input.value = '';
+    if (await saveSecretKey(key, input ? input.value : '')) clearSecretDrafts(`row:${key}`);
     return;
   }
   const delBtn = e.target.closest('[data-secret-delete]');
@@ -81,11 +80,13 @@ async function saveNewSecretKey() {
   const keyInput = $('custom-secret-key');
   const valInput = $('custom-secret-val');
   const key = (which && which.value) || (keyInput ? keyInput.value.trim().toUpperCase() : '');
-  const ok = await saveSecretKey(key, valInput ? valInput.value : '');
-  if (ok) {
-    if (keyInput) keyInput.value = '';
-    if (valInput) valInput.value = '';
-  }
+  if (await saveSecretKey(key, valInput ? valInput.value : '')) clearSecretDrafts('which', 'customKey', 'customVal');
+}
+
+// After a key is saved, forget what was typed for it and show the emptied fields.
+function clearSecretDrafts(...names) {
+  for (const n of names) delete secretDrafts[n];
+  renderRoutingTabs();
 }
 
 async function onSetupPaneKeydown(e) {
@@ -93,8 +94,8 @@ async function onSetupPaneKeydown(e) {
   const secretInput = e.target.closest('[data-secret-input]');
   if (secretInput) {
     e.preventDefault();
-    const ok = await saveSecretKey(secretInput.dataset.secretInput, secretInput.value);
-    if (ok) secretInput.value = '';
+    const key = secretInput.dataset.secretInput;
+    if (await saveSecretKey(key, secretInput.value)) clearSecretDrafts(`row:${key}`);
     return;
   }
   if (e.target.id === 'custom-secret-key' || e.target.id === 'custom-secret-val') {
@@ -110,8 +111,17 @@ for (const id of ['spane-accounts', 'spane-tools']) {
 
 $('spane-accounts').addEventListener('change', e => {
   if (e.target.id !== 'add-secret-which') return;
+  secretDrafts.which = e.target.value;
   const keyInput = $('custom-secret-key');
   if (keyInput) keyInput.hidden = !!e.target.value;
+});
+
+// Remember what is typed into the key fields, so a re-render (say, a background refresh) keeps it.
+$('spane-accounts').addEventListener('input', e => {
+  const t = e.target;
+  if (t.dataset.secretInput) secretDrafts[`row:${t.dataset.secretInput}`] = t.value;
+  else if (t.id === 'custom-secret-key') secretDrafts.customKey = t.value;
+  else if (t.id === 'custom-secret-val') secretDrafts.customVal = t.value;
 });
 
 $('spane-tools').addEventListener('input', e => {
