@@ -8,7 +8,8 @@ work on one task with checks between them.
 
 ## What you need
 
-- Rust 1.85 or newer (the crate uses edition 2024), with `cargo`.
+- To build from source: Rust 1.85 or newer (the crate uses edition 2024), with `cargo`. The
+  macOS app needs no Rust.
 - `git` 2.38 or newer, and a POSIX shell (`sh`). The built-in checks are shell scripts.
 - At least one agent command-line tool from the table below, installed and signed in. Every
   agent turn spends your own subscription usage or API credit with that tool. A run starts
@@ -28,7 +29,9 @@ work on one task with checks between them.
 
 When swarm-runner looks for installed tools, and when it runs as a macOS login service, it
 searches your `PATH`, then `~/.bun/bin`, `~/.cargo/bin`, `~/.local/bin`, `/opt/homebrew/bin`,
-`/opt/homebrew/sbin`, `/usr/local/bin`, `/usr/bin` and `/bin`. When you start it from a
+`/opt/homebrew/sbin`, `/usr/local/bin`, `/usr/bin` and `/bin`. An app opened from Finder is
+given a bare `PATH`, so the macOS app first asks your login shell for the `PATH` your terminal
+has (it runs `$SHELL -ilc`, so your shell's startup files run once). When you start it from a
 terminal, `claude`, `codex` and `pi` are run from your `PATH` unless you set `command` in
 `models.toml`. Antigravity is the exception: `agy` must be on your `PATH`, or a copy installed
 by the T3 Code app under `~/.t3/tools/antigravity-acp/` is used. swarm-runner keeps its own
@@ -38,6 +41,20 @@ when you run that command; it never changes that folder). API keys can also be s
 Hub's settings; they are stored in the hub home folder.
 
 ## Install and first run
+
+**The macOS app.** Download `Swarm-Runner-<version>-arm64.dmg` (Apple Silicon) or
+`Swarm-Runner-<version>-x86_64.dmg` (Intel) from the
+[latest release](https://github.com/bristowbuilt/swarm-runner/releases/latest), open it, and
+drag Swarm Runner into Applications. It needs macOS 11 or newer. It is signed with a Developer
+ID and notarized by Apple.
+
+The app shows the Hub in its own window. **Setup & Settings** lists the agent tools it found,
+and opens by itself while none is ready. Once one is, add a repository with **+ Add**. Settings
+also shows when a newer release is out. The program inside the app is the command-line tool
+too: where this guide says `swarm-runner`, run
+`"/Applications/Swarm Runner.app/Contents/MacOS/swarm-runner-desktop"`.
+
+**From source.**
 
 ```sh
 git clone https://github.com/bristowbuilt/swarm-runner.git
@@ -237,9 +254,10 @@ role file, for example, holds the working rules for every mode.
 
 ## Status and known limits
 
-- Version 0.1.0. It is young.
-- It is developed on macOS. `service` uses macOS `launchd` and works only there. The desktop
-  app in `desktop/` is not covered by this guide. Linux and Windows are untested.
+- Version 0.1.1. It is young.
+- It is developed and tested on macOS. `service` uses macOS `launchd` and works only there.
+  Releases also carry Linux and Windows builds of the app. They are built automatically and
+  nobody has run them yet.
 - The merge queue does not run checks on the merged result. The finish gate's full check on the
   final `HEAD` is what catches two changes that pass alone and fail together.
 - Merges from all runs in one Hub wait on one lock.

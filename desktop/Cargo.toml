@@ -2,7 +2,7 @@
 
 [package]
 name = "swarm-runner-desktop"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Native Tauri v2 desktop shell for swarm-runner Hub"

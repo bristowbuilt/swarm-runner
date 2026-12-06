@@ -55,12 +55,38 @@ const HEADLESS_CLI_FIRST_ARGS: &[&str] = &[
     "board",
     "mcp-serve",
     "render-prompt",
+    "visual-qa",
+    "impact",
+    "pair",
+    "gc",
     "help",
     "--help",
     "-h",
     "--version",
     "-V",
 ];
+
+/// The app's program is the command-line tool too. A subcommand missing from the list in
+/// `classify_desktop_launch` opens the app window instead of running.
+#[test]
+fn every_cli_subcommand_runs_headless_from_the_desktop_binary() {
+    use clap::CommandFactory;
+
+    let cli = swarm_runner::cli::Cli::command();
+    let names: Vec<&str> = cli.get_subcommands().map(clap::Command::get_name).collect();
+    assert!(names.contains(&"gc") && names.contains(&"ui"), "{names:?}");
+    for name in names {
+        assert_eq!(
+            classify_desktop_launch(&[name.to_owned()]),
+            DesktopLaunchMode::HeadlessCli,
+            "`{name}` would open the app window instead of running"
+        );
+        assert!(
+            is_known_headless_first_arg(name),
+            "add `{name}` to this file's list too"
+        );
+    }
+}
 
 fn is_known_headless_first_arg(arg: &str) -> bool {
     HEADLESS_CLI_FIRST_ARGS.contains(&arg)

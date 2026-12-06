@@ -33,7 +33,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -93,7 +93,7 @@ jobs:
           security delete-keychain "${{ steps.import-cert.outputs.keychain }}" || true
 
       - name: Upload macOS DMG artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: macos-${{ matrix.arch }}-dmg
           path: |
@@ -117,7 +117,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Linux system dependencies
         if: matrix.platform == 'ubuntu-22.04'
@@ -143,7 +143,7 @@ jobs:
           projectPath: desktop
 
       - name: Upload desktop bundle artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: |
@@ -162,10 +162,10 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: release-assets
           merge-multiple: true
@@ -195,7 +195,7 @@ jobs:
           cat SHA256SUMS.txt
 
       - name: Upload combined release bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: swarm-runner-release-bundle
           path: release-flat/*
@@ -205,21 +205,28 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The same secrets scripts/release-macos.sh needs to sign and notarize.
+          MACOS_NOTARIZED: ${{ secrets.APPLE_SIGNING_IDENTITY != '' && secrets.APPLE_CERTIFICATE_P12 != '' && secrets.APPLE_CERTIFICATE_PASSWORD != '' && secrets.APPLE_ID != '' && secrets.APPLE_TEAM_ID != '' && secrets.APPLE_APP_PASSWORD != '' }}
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           NOTES_FILE="$RUNNER_TEMP/release-notes.md"
           cat >"$NOTES_FILE" <<'EOF'
-          Standalone desktop release for **Swarm Runner** (self-contained — no `cargo-tauri` or separate CLI install required).
+          **Swarm Runner** as a desktop app. The app holds the Hub and the command-line tool, so nothing else needs building. You still need `git` and at least one agent tool, installed and signed in (see the README).
 
-          - **macOS (Apple Silicon & Intel):** Download `Swarm-Runner-<version>-arm64.dmg` or `Swarm-Runner-<version>-x86_64.dmg`, open it, and drag **Swarm Runner.app** into **Applications**.
-          - **Linux:** Download the `.AppImage` or `.deb` package.
-          - **Windows:** Download the `.msi` or `.exe` installer.
-          - Verify all downloads against `SHA256SUMS.txt`.
+          - **macOS (Apple Silicon and Intel):** download `Swarm-Runner-<version>-arm64.dmg` or `Swarm-Runner-<version>-x86_64.dmg`, open it, and drag **Swarm Runner** into **Applications**.
+          - **Linux and Windows:** the `.AppImage`, `.deb`, `.msi` and `.exe` files are built automatically and nobody has run them yet. Expect rough edges.
+          - Check a download against `SHA256SUMS.txt`.
 
-          > **Unsigned macOS Beta Builds:** If this release was built without Apple Developer notarization secrets, right-click **Swarm Runner.app** -> **Open**, or run:
+          EOF
+          if [ "$MACOS_NOTARIZED" = "true" ]; then
+            printf '%s\n' 'The macOS app is signed with a Developer ID and notarized by Apple.' >>"$NOTES_FILE"
+          else
+            cat >>"$NOTES_FILE" <<'EOF'
+          > **The macOS app in this release is not signed.** macOS will refuse to open it. Try to open it once, then allow it under **System Settings → Privacy & Security** (**Open Anyway**), or run:
           > `xattr -dr com.apple.quarantine "/Applications/Swarm Runner.app"`
           EOF
+          fi
           shopt -s nullglob
           assets=(release-flat/*.dmg release-flat/*.sha256 release-flat/*.AppImage release-flat/*.deb release-flat/*.msi release-flat/*.exe release-flat/SHA256SUMS.txt)
           if gh release view "$TAG" >/dev/null 2>&1; then

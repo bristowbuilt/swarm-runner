@@ -175,6 +175,8 @@ if command -v ditto >/dev/null 2>&1; then
 else
   cp -R "$APP_BUNDLE" "$INSTALL_DEST"
 fi
+# macOS lists every app bundle it finds, so the build copy would show up as a second Swarm Runner.
+rm -rf "$APP_BUNDLE"
 
 LAUNCH_AGENT_PLIST="${HOME:-}/Library/LaunchAgents/dev.swarm-runner.hub.plist"
 INSTALLED_BIN="$INSTALL_DEST/Contents/MacOS/$BINARY_NAME"

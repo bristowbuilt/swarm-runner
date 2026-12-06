@@ -73,8 +73,8 @@ pub fn classify_desktop_launch(args: &[String]) -> DesktopLaunchMode {
     match args.first().map(String::as_str) {
         Some(
             "mcp-stdio" | "ui" | "service" | "check" | "doctor" | "status" | "auth" | "run"
-            | "resume" | "board" | "mcp-serve" | "render-prompt" | "help" | "--help" | "-h"
-            | "--version" | "-V",
+            | "resume" | "board" | "mcp-serve" | "render-prompt" | "visual-qa" | "impact" | "pair"
+            | "gc" | "help" | "--help" | "-h" | "--version" | "-V",
         ) => DesktopLaunchMode::HeadlessCli,
         _ => DesktopLaunchMode::Gui,
     }

@@ -1,6 +1,6 @@
 [package]
 name = "swarm-runner"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.85"
 description = "Standalone swarm runtime: a team of AI coding agents on a shared message board, with first-class Proof-Driven Development (PDD) and composable Roles/Profiles/Jigs."
