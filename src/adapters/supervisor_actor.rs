@@ -19,7 +19,7 @@ use turn_recovery::{PendingRetry, TurnRecoveryPolicy, await_turn_with_idle_timeo
 
 #[path = "supervisor_turn_model.rs"]
 mod turn_model;
-use turn_model::{TurnModel, member_model};
+use turn_model::{TurnModel, TurnTarget, member_model};
 
 /// Default debounce window collapsing rapid back-to-back board mentions into a single turn.
 const DEFAULT_MENTION_DEBOUNCE_MS: u64 = 1200;
@@ -101,12 +101,6 @@ async fn run_member_loop_with_policy<E: TurnExecutor>(
         ctx.model.clone(),
         member_model(&ctx.broker, &ctx.name),
     );
-    let reasoning_effort = Some(
-        ctx.broker
-            .models_config()
-            .effective_reasoning_effort(ctx.role),
-    );
-
     let mut session_id = match &ctx.fork_from {
         Some(src) => ctx.sessions.lock().await.get(src).cloned(),
         None => None,
@@ -161,14 +155,12 @@ async fn run_member_loop_with_policy<E: TurnExecutor>(
             &executor,
             &ctx,
             policy.idle_timeout,
-            &target.driver,
+            &target,
             &turn_model.current,
-            &target.command,
             &system_prompt,
             &user_message,
             session_id.clone(),
             fork_next,
-            reasoning_effort,
         )
         .await;
         sync_member_cursor(&ctx.broker, &ctx.name, &mut cursor);
@@ -218,9 +210,11 @@ async fn run_member_loop_with_policy<E: TurnExecutor>(
                 turn_retries = 0;
                 let quota = matches!(err, ProviderError::QuotaExhausted { .. });
                 let resend = pending.message(&err);
-                if let Some(retry_msg) = handle_turn_error(&executor, &ctx, err, resend).await {
-                    // Quota failover stored the next model, which `next_turn` picks up with its
-                    // driver. `retry` stays so a further failure still knows the original.
+                if let Some(retry_msg) =
+                    handle_turn_error(&executor, &ctx, &mut turn_model, err, resend).await
+                {
+                    // Quota failover moved `turn_model` to the next fallback (tool, model and
+                    // billing). `retry` stays so a further failure still knows the original.
                     pending_message = Some(retry_msg);
                 } else if ctx.name.is_coordinator()
                     && !quota
@@ -278,6 +272,7 @@ async fn wait_before_retry<E: TurnExecutor>(
 async fn handle_turn_error<E: TurnExecutor>(
     executor: &Arc<E>,
     ctx: &ActorSpawn,
+    turn_model: &mut TurnModel,
     err: ProviderError,
     user_message: String,
 ) -> Option<String> {
@@ -285,7 +280,8 @@ async fn handle_turn_error<E: TurnExecutor>(
         .release_worker(ctx.broker.run_dir(), &ctx.name)
         .await;
     if let ProviderError::QuotaExhausted { model, .. } = err {
-        return handle_quota_failover(&ctx.broker, &ctx.name, &model).map(|_| user_message);
+        return handle_quota_failover(&ctx.broker, &ctx.name, turn_model, &model)
+            .map(|_| user_message);
     }
     let msg = err.to_string();
     let _ = ctx
@@ -366,14 +362,12 @@ async fn execute_member_turn<E: TurnExecutor>(
     executor: &Arc<E>,
     ctx: &ActorSpawn,
     idle_timeout: Duration,
-    driver: &str,
+    target: &TurnTarget,
     current_model: &str,
-    acp_command: &[String],
     system_prompt: &str,
     user_message: &str,
     session_id: Option<String>,
     fork_session: bool,
-    reasoning_effort: Option<crate::core::reasoning::ReasoningEffort>,
 ) -> (
     Result<crate::adapters::drivers::TurnOutcome, ProviderError>,
     bool,
@@ -406,9 +400,10 @@ async fn execute_member_turn<E: TurnExecutor>(
     let req = TurnRequest {
         member: ctx.name.clone(),
         role: ctx.role,
-        driver: driver.to_owned(),
+        driver: target.driver.clone(),
         model: current_model.to_owned(),
-        acp_command: acp_command.to_vec(),
+        acp_command: target.command.clone(),
+        billing: target.billing,
         cwd: ctx.workspace_path.clone(),
         run_dir: ctx.broker.run_dir().to_path_buf(),
         system_prompt: system_prompt.to_owned(),
@@ -420,7 +415,7 @@ async fn execute_member_turn<E: TurnExecutor>(
         fork_session,
         read_only: ctx.role == RoleId::Scout,
         keep_warm: true,
-        reasoning_effort,
+        reasoning_effort: Some(target.reasoning_effort),
         activity_tx: Some(activity_tx),
     };
 
@@ -517,15 +512,20 @@ fn sync_member_cursor(broker: &SwarmBroker, name: &MemberName, cursor: &mut Seq)
     }
 }
 
-fn handle_quota_failover(broker: &SwarmBroker, name: &MemberName, model: &str) -> Option<String> {
+/// Moves the member to the next entry in its role's fallback list (tool, model and billing),
+/// else asks the coordinator for a switch.
+fn handle_quota_failover(
+    broker: &SwarmBroker,
+    name: &MemberName,
+    turn_model: &mut TurnModel,
+    model: &str,
+) -> Option<String> {
     let _ = broker.set_member_state(
         name,
         MemberState::Waiting,
         Some(format!("quota exhausted on {model}")),
     );
-    if let Some(next_model) = broker.models_config().next_failover_model(model)
-        && broker.switch_model(name, None, &next_model).is_ok()
-    {
+    if let Some(next_model) = turn_model.fail_over(broker, name) {
         return Some(next_model);
     }
     let _ = broker.post_message(

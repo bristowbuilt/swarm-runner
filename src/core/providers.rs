@@ -87,8 +87,33 @@ pub struct ModelsConfig {
     pub defaults: RoleModelTarget,
     #[serde(default)]
     pub roles: BTreeMap<String, RoleModelTarget>,
+    /// Legacy model-name chain, used as the fallback list of every role that sets no
+    /// `fallbacks` of its own.
     #[serde(default)]
     pub failover: FailoverConfig,
+    /// Per tool (`claude`, `pi`, ...), the models the owner offers in role Model menus. Empty or
+    /// missing means all. Pure data for the UI; nothing enforces it at run time.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tools: BTreeMap<String, ToolSettings>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ToolSettings {
+    #[serde(default)]
+    pub models: Vec<String>,
+}
+
+/// How a role pays for its model. Unset means automatic: Claude Code uses the subscription
+/// when one is signed in and a saved API key otherwise; other tools use whatever they find.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Billing {
+    /// The tool's own sign-in. Enforced for Claude Code and Codex only (their vendor API keys
+    /// are kept from them); pi, omp and opencode still receive saved keys and choose for
+    /// themselves, and Antigravity never gets Google keys.
+    Subscription,
+    /// A saved API key, billed per use.
+    ApiKey,
 }
 
 impl Default for ModelsConfig {
@@ -100,6 +125,8 @@ impl Default for ModelsConfig {
             model: "opus".to_owned(),
             command: Vec::new(),
             reasoning_effort: Some(ReasoningEffort::High),
+            billing: None,
+            fallbacks: Vec::new(),
         };
         let defaults = RoleModelTarget {
             driver: "acp".to_owned(),
@@ -107,6 +134,8 @@ impl Default for ModelsConfig {
             model: "neon".to_owned(),
             command: Vec::new(),
             reasoning_effort: None,
+            billing: None,
+            fallbacks: Vec::new(),
         };
         roles.insert("reviewer".to_owned(), opus_reviewer.clone());
         roles.insert("seam-reviewer".to_owned(), opus_reviewer.clone());
@@ -139,6 +168,7 @@ impl Default for ModelsConfig {
             failover: FailoverConfig {
                 chain: vec!["neon".to_owned(), "opus".to_owned(), "sonnet".to_owned()],
             },
+            tools: BTreeMap::new(),
         }
     }
 }
@@ -155,6 +185,13 @@ pub struct RoleModelTarget {
     /// Optional per-role reasoning effort (`low`, `medium`, `high`, `xhigh`).
     #[serde(default, alias = "effort", skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Subscription or API key; unset is automatic (see [`Billing`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing: Option<Billing>,
+    /// Complete targets tried in order when this one runs out of quota. A fallback entry has no
+    /// fallbacks of its own (`validate` rejects that). Empty: the legacy `[failover] chain`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fallbacks: Vec<Self>,
 }
 
 impl RoleModelTarget {
@@ -214,37 +251,109 @@ impl ModelsConfig {
             .unwrap_or_else(default_advisor_reasoning_effort)
     }
 
-    /// Returns the next model in `failover.chain` after `current_model`.
-    ///
-    /// Returns `None` if `current_model` is at the end of the chain or absent from it
-    /// (for example, a role pinned to a different harness/provider), so callers escalate
-    /// instead of switching to a model belonging to another driver.
-    pub fn next_failover_model(&self, current_model: &str) -> Option<String> {
-        let pos = self.failover.chain.iter().position(|m| m == current_model);
-        match pos {
-            Some(i) => self.failover.chain.get(i + 1).cloned(),
-            None => None,
+    /// `role_target` followed by the targets it falls back to on quota exhaustion. A target with
+    /// no `fallbacks` uses the legacy `[failover] chain` instead: each model maps to the
+    /// configured target that names it (`role_target` first, then the defaults and the other
+    /// roles), and a model no target names keeps the previous entry's tool. The legacy chain
+    /// need not contain the role's own model; a member on a model absent from the list has
+    /// nothing to fail over to.
+    pub fn fallback_chain(&self, role_target: &RoleModelTarget) -> Vec<RoleModelTarget> {
+        if !role_target.fallbacks.is_empty() {
+            return std::iter::once(role_target)
+                .chain(&role_target.fallbacks)
+                .cloned()
+                .collect();
         }
+        let mut chain: Vec<RoleModelTarget> = Vec::new();
+        for model in &self.failover.chain {
+            let mut entry = self
+                .configured_target(role_target, model)
+                .or_else(|| chain.last())
+                .unwrap_or(role_target)
+                .clone();
+            model.clone_into(&mut entry.model);
+            // The legacy chain only ever switched the model, so effort stays the role's own.
+            entry.reasoning_effort = role_target.reasoning_effort;
+            // Nor did it change who pays: never move a subscription role onto a key.
+            entry.billing = role_target.billing;
+            entry.fallbacks.clear();
+            chain.push(entry);
+        }
+        chain
     }
 
-    /// Validates that `defaults` and every configured role specify non-empty `driver` and `model`.
-    pub fn validate(&self) -> Result<(), String> {
-        if self.defaults.driver.trim().is_empty() {
-            return Err("defaults.driver must not be empty".to_owned());
-        }
-        if self.defaults.model.trim().is_empty() {
-            return Err("defaults.model must not be empty".to_owned());
-        }
-        for (role_name, target) in &self.roles {
-            if target.driver.trim().is_empty() {
-                return Err(format!("roles.{role_name}.driver must not be empty"));
-            }
-            if target.model.trim().is_empty() {
-                return Err(format!("roles.{role_name}.model must not be empty"));
-            }
-        }
-        Ok(())
+    /// The configured target that runs `model`: `role_target` and its fallbacks first, then the
+    /// defaults and the other roles, so a switch to a model such as `opus` runs on the tool
+    /// configured for it.
+    pub fn configured_target<'a>(
+        &'a self,
+        role_target: &'a RoleModelTarget,
+        model: &str,
+    ) -> Option<&'a RoleModelTarget> {
+        std::iter::once(role_target)
+            .chain(&role_target.fallbacks)
+            .chain(std::iter::once(&self.defaults))
+            .chain(self.roles.values())
+            .find(|t| t.model == model)
     }
+
+    /// Validates that `defaults`, every role and every fallback name a non-empty `driver` and
+    /// `model`, and that fallbacks have no fallbacks of their own. Run on every load, so it
+    /// must never refuse a file older versions accepted; see [`Self::validate_for_save`].
+    pub fn validate(&self) -> Result<(), String> {
+        self.check(false)
+    }
+
+    /// [`Self::validate`], plus refusing a model its tool cannot run. Only for saving, so a
+    /// file an older version wrote (e.g. a Bedrock ARN on Claude Code) still loads.
+    pub fn validate_for_save(&self) -> Result<(), String> {
+        self.check(true)
+    }
+
+    fn check(&self, models: bool) -> Result<(), String> {
+        std::iter::once(("defaults".to_owned(), &self.defaults))
+            .chain(self.roles.iter().map(|(n, t)| (format!("roles.{n}"), t)))
+            .try_for_each(|(at, target)| {
+                validate_target(&at, target, models)?;
+                target.fallbacks.iter().enumerate().try_for_each(|(i, f)| {
+                    let at = format!("{at}.fallbacks[{i}]");
+                    if !f.fallbacks.is_empty() {
+                        return Err(format!("{at} must not have fallbacks of its own"));
+                    }
+                    validate_target(&at, f, models)
+                })
+            })
+    }
+}
+
+fn validate_target(at: &str, target: &RoleModelTarget, models: bool) -> Result<(), String> {
+    if target.driver.trim().is_empty() {
+        return Err(format!("{at}.driver must not be empty"));
+    }
+    if target.model.trim().is_empty() {
+        return Err(format!("{at}.model must not be empty"));
+    }
+    if !models {
+        return Ok(());
+    }
+    model_fits_driver(&target.driver, &target.model).map_err(|e| format!("{at}: {e}"))
+}
+
+/// Refuses a model its tool cannot run. Deliberately small: only Claude Code is checked, since
+/// it runs Anthropic models only and a `vendor/model` id (as pi, omp and opencode use) is
+/// certainly another tool's. pi, omp and opencode accept both forms (a bare id uses their
+/// default provider), and codex and Antigravity ids have no shape worth guessing at.
+pub fn model_fits_driver(driver: &str, model: &str) -> Result<(), String> {
+    // Bedrock inference-profile ARNs contain `/` but are Claude models.
+    if driver == ProviderId::Claude.default_driver()
+        && model.contains('/')
+        && !model.starts_with("arn:")
+    {
+        return Err(format!(
+            "model '{model}' is not a Claude model; Claude Code runs models such as opus or sonnet"
+        ));
+    }
+    Ok(())
 }
 
 /// Source tier that won when resolving the effective `ModelsConfig`.
@@ -810,6 +919,7 @@ fn recommend_models_config_from_providers(providers: &[DiscoveredProvider]) -> M
             failover: FailoverConfig {
                 chain: failover_chain,
             },
+            tools: BTreeMap::new(),
         };
     }
 
@@ -831,6 +941,7 @@ fn recommend_models_config_from_providers(providers: &[DiscoveredProvider]) -> M
         failover: FailoverConfig {
             chain: failover_chain,
         },
+        tools: BTreeMap::new(),
     }
 }
 
@@ -944,6 +1055,8 @@ fn pick_primary_target(provider: &DiscoveredProvider) -> RoleModelTarget {
             model: chosen.id.clone(),
             command,
             reasoning_effort: None,
+            billing: None,
+            fallbacks: Vec::new(),
         };
     }
 
@@ -953,6 +1066,8 @@ fn pick_primary_target(provider: &DiscoveredProvider) -> RoleModelTarget {
         model: provider.id.fallback_model().to_owned(),
         command: provider.id.default_command(),
         reasoning_effort: None,
+        billing: None,
+        fallbacks: Vec::new(),
     }
 }
 

@@ -433,6 +433,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             driver: model_cfg.driver.clone(),
             model: model_cfg.model.clone(),
             acp_command: model_cfg.command.clone(),
+            billing: model_cfg.billing,
             cwd: wt_dir.to_path_buf(),
             run_dir: mech_root.to_path_buf(),
             system_prompt: system_prompt.to_owned(),

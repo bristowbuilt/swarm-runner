@@ -349,6 +349,8 @@ mod tests {
             model: model.to_owned(),
             command: Vec::new(),
             reasoning_effort: None,
+            billing: None,
+            fallbacks: Vec::new(),
         }
     }
 
@@ -360,6 +362,7 @@ mod tests {
             defaults: target("  ", "codex", "gpt-5"),
             roles: BTreeMap::new(),
             failover: FailoverConfig::default(),
+            tools: std::collections::BTreeMap::new(),
         };
         let err = save_global_models_config(&hub_home, &bad);
         assert!(matches!(err, Err(ConfigError::Invalid { .. })));
@@ -380,6 +383,7 @@ mod tests {
             failover: FailoverConfig {
                 chain: vec!["sonnet".to_owned(), "gpt-5.4".to_owned()],
             },
+            tools: std::collections::BTreeMap::new(),
         };
 
         let saved_path = save_global_models_config(&hub_home, &cfg).expect("save global");
@@ -407,6 +411,7 @@ mod tests {
             defaults: target("acp", "omp", "auto-model"),
             roles: BTreeMap::new(),
             failover: FailoverConfig::default(),
+            tools: std::collections::BTreeMap::new(),
         };
 
         // 1. Neither repo nor global -> Auto
@@ -422,6 +427,7 @@ mod tests {
             defaults: target("codex", "codex", "gpt-5.4"),
             roles: global_roles,
             failover: FailoverConfig::default(),
+            tools: std::collections::BTreeMap::new(),
         };
         save_global_models_config(&hub_home, &global_cfg).expect("save global");
 
@@ -435,6 +441,7 @@ mod tests {
             defaults: target("pi", "pi", "repo-only-model"),
             roles: BTreeMap::new(),
             failover: FailoverConfig::default(),
+            tools: std::collections::BTreeMap::new(),
         };
         fs::write(
             repo.join(".swarm/models.toml"),

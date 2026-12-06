@@ -1004,6 +1004,7 @@ mod tests {
             driver: "acp".to_owned(),
             model: "neon".to_owned(),
             acp_command,
+            billing: None,
             cwd: PathBuf::from("/tmp"),
             run_dir: PathBuf::from("/tmp"),
             system_prompt: String::new(),

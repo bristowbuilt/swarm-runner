@@ -1,21 +1,29 @@
-//! Which model, driver and provider command a member's next turn runs on, across coordinator
-//! `switch_model` calls, quota failover and CLI `--model` / `--driver` overrides.
+//! Which model, driver, provider command and billing a member's next turn runs on, across
+//! coordinator `switch_model` calls, quota failover and CLI `--model` / `--driver` overrides.
 
 use crate::adapters::broker::SwarmBroker;
-use crate::core::providers::{ModelsConfig, RoleModelTarget};
+use crate::core::providers::{Billing, ModelsConfig, RoleModelTarget};
+use crate::core::reasoning::ReasoningEffort;
 use crate::core::types::{MemberName, RoleId};
 
-/// Driver and command one turn runs on.
+/// Driver, command, billing and effort one turn runs on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TurnTarget {
     pub(super) driver: String,
     pub(super) command: Vec<String>,
+    pub(super) billing: Option<Billing>,
+    pub(super) reasoning_effort: ReasoningEffort,
 }
 
 pub(super) struct TurnModel {
     driver_override: Option<String>,
     pub(super) current: String,
     last_stored: Option<String>,
+    /// The role's target and the targets it falls back to, in order.
+    chain: Vec<RoleModelTarget>,
+    /// Where `current` sits in `chain`; `None` when the member runs a model off the list.
+    pos: Option<usize>,
+    role_effort: ReasoningEffort,
     target: TurnTarget,
     last_used: Option<TurnTarget>,
 }
@@ -30,20 +38,66 @@ impl TurnModel {
         model: String,
         stored: Option<String>,
     ) -> Self {
+        let role_target = cfg.resolve(role);
+        let role_effort = cfg.effective_reasoning_effort(role);
         let mut this = Self {
             driver_override,
             current: model,
             last_stored: stored,
+            chain: cfg.fallback_chain(&role_target),
+            pos: None,
+            role_effort,
             target: TurnTarget {
                 driver: String::new(),
                 command: Vec::new(),
+                billing: None,
+                reasoning_effort: role_effort,
             },
             last_used: None,
         };
-        let role_target = cfg.resolve(role);
-        let start = configured_target(cfg, &role_target, &this.current).unwrap_or(&role_target);
-        this.target = this.target_from(start);
+        let start = this
+            .lookup(cfg, &role_target)
+            .unwrap_or_else(|| role_target.clone());
+        this.target = this.target_from(&start);
         this
+    }
+
+    /// Moves to the entry after the current one in the role's fallback list, recording its
+    /// model on the board. Returns that model, or `None` when the list is used up, the member
+    /// runs a model off the list, or the board refuses the switch.
+    pub(super) fn fail_over(&mut self, broker: &SwarmBroker, name: &MemberName) -> Option<String> {
+        // With a CLI `--driver` override, entries for other tools can't run; skip them.
+        let next = (self.pos? + 1..self.chain.len()).find(|&i| {
+            self.driver_override
+                .as_ref()
+                .is_none_or(|d| *d == self.chain[i].driver)
+        })?;
+        let entry = self.chain[next].clone();
+        broker.switch_model(name, None, &entry.model).ok()?;
+        self.pos = Some(next);
+        self.current.clone_from(&entry.model);
+        self.last_stored = Some(entry.model.clone());
+        self.target = self.target_from(&entry);
+        Some(entry.model)
+    }
+
+    /// The target for `current`: its place in the role's fallback list, else any configured
+    /// target naming it (on the role's own effort, as that target is another role's). Also
+    /// records that place.
+    fn lookup(
+        &mut self,
+        cfg: &ModelsConfig,
+        role_target: &RoleModelTarget,
+    ) -> Option<RoleModelTarget> {
+        self.pos = self.chain.iter().position(|t| t.model == self.current);
+        self.pos.map(|i| self.chain[i].clone()).or_else(|| {
+            let mut t = cfg.configured_target(role_target, &self.current)?.clone();
+            t.reasoning_effort = None;
+            // Another role's target: keep this role's billing, so a switch never moves a
+            // subscription role onto a key.
+            t.billing = role_target.billing;
+            Some(t)
+        })
     }
 
     /// Picks up model switches made by the coordinator or by quota failover. Only a change in
@@ -65,9 +119,8 @@ impl TurnModel {
             {
                 self.current = model;
                 let cfg = broker.models_config();
-                let role_target = cfg.resolve(role);
-                if let Some(t) = configured_target(cfg, &role_target, &self.current) {
-                    self.target = self.target_from(t);
+                if let Some(t) = self.lookup(cfg, &cfg.resolve(role)) {
+                    self.target = self.target_from(&t);
                 }
             }
             self.last_stored = stored;
@@ -84,19 +137,21 @@ impl TurnModel {
     /// its driver is the overridden one, since another driver's command would run a different
     /// harness.
     fn target_from(&self, t: &RoleModelTarget) -> TurnTarget {
+        let own = || TurnTarget {
+            driver: t.driver.clone(),
+            command: t.command.clone(),
+            billing: t.billing,
+            reasoning_effort: t.reasoning_effort.unwrap_or(self.role_effort),
+        };
         match &self.driver_override {
-            None => TurnTarget {
-                driver: t.driver.clone(),
-                command: t.command.clone(),
-            },
-            Some(driver) if *driver == t.driver => TurnTarget {
-                driver: driver.clone(),
-                command: t.command.clone(),
-            },
+            None => own(),
+            Some(driver) if *driver == t.driver => own(),
             Some(driver) if *driver == self.target.driver => self.target.clone(),
             Some(driver) => TurnTarget {
                 driver: driver.clone(),
                 command: Vec::new(),
+                billing: None,
+                reasoning_effort: self.role_effort,
             },
         }
     }
@@ -109,17 +164,4 @@ pub(super) fn member_model(broker: &SwarmBroker, name: &MemberName) -> Option<St
         .into_iter()
         .find(|m| &m.name == name)
         .map(|m| m.model)
-}
-
-/// The configured target that runs `model`: the role's own target first, then the defaults and
-/// other roles, so a failover model such as `opus` runs on the driver configured for it.
-fn configured_target<'a>(
-    cfg: &'a ModelsConfig,
-    role_target: &'a RoleModelTarget,
-    model: &str,
-) -> Option<&'a RoleModelTarget> {
-    std::iter::once(role_target)
-        .chain(std::iter::once(&cfg.defaults))
-        .chain(cfg.roles.values())
-        .find(|t| t.model == model)
 }

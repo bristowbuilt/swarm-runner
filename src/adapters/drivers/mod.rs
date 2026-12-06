@@ -14,6 +14,7 @@ use crate::adapters::drivers::claude_cli::ClaudeCliDriver;
 use crate::adapters::drivers::codex_cli::CodexCliDriver;
 use crate::adapters::drivers::pi_rpc::PiRpcDriver;
 use crate::adapters::provider::ProviderError;
+use crate::core::providers::Billing;
 use crate::core::reasoning::ReasoningEffort;
 use crate::core::types::{MemberName, RoleId};
 
@@ -41,6 +42,8 @@ pub struct TurnRequest {
     pub driver: String,
     pub model: String,
     pub acp_command: Vec<String>,
+    /// Subscription or API key for this turn; `None` is automatic.
+    pub billing: Option<Billing>,
     pub cwd: PathBuf,
     pub run_dir: PathBuf,
     pub system_prompt: String,

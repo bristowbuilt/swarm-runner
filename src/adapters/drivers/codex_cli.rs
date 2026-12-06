@@ -15,6 +15,7 @@ use crate::adapters::provider::ProviderError;
 use crate::adapters::secrets::{apply_vault_env_tokio, redact_with_vault_secrets};
 use crate::adapters::worktree_cache;
 use crate::core::advisor::{AttachmentPromptMeta, format_attachment_context};
+use crate::core::providers::Billing;
 
 /// Headless `OpenAI` Codex CLI driver (`codex exec --json`).
 /// Supports read-only vs workspace-write sandboxing, session resume (`codex exec resume`),
@@ -91,6 +92,7 @@ impl CodexCliDriver {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         apply_vault_env_tokio(&mut cmd, &hub_home);
+        strip_keys_for_subscription(&mut cmd, req.billing);
         worktree_cache::apply_build_cache_env_tokio(&mut cmd, None, &req.cwd);
 
         let mut child = cmd.spawn().map_err(|err| ProviderError::SpawnFailed {
@@ -168,6 +170,14 @@ impl CodexCliDriver {
             final_text: stream.final_text.trim().to_owned(),
             quota_exhausted: false,
         })
+    }
+}
+
+/// A role on the subscription runs on the `ChatGPT` sign-in, never a saved `OpenAI` key. API key
+/// and automatic keep the key, as before.
+fn strip_keys_for_subscription(cmd: &mut Command, billing: Option<Billing>) {
+    if billing == Some(Billing::Subscription) {
+        cmd.env_remove("OPENAI_API_KEY").env_remove("CODEX_API_KEY");
     }
 }
 

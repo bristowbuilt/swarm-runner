@@ -778,6 +778,7 @@ mod tests {
             driver: "pi".to_owned(),
             model: "anthropic/claude-sonnet-4".to_owned(),
             acp_command: Vec::new(),
+            billing: None,
             cwd: PathBuf::from("/tmp/repo"),
             run_dir: PathBuf::from("/tmp/run"),
             system_prompt: "You are an advisor.".to_owned(),

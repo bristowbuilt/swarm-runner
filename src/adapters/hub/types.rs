@@ -290,6 +290,9 @@ pub struct ProviderSmokeTestRequest {
     pub model: String,
     #[serde(default)]
     pub command: Vec<String>,
+    /// Test on the subscription or the API key, as a role set that way would run.
+    #[serde(default)]
+    pub billing: Option<crate::core::providers::Billing>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

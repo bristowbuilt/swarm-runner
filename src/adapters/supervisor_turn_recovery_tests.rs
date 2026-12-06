@@ -14,7 +14,7 @@ use crate::adapters::drivers::{
     ActivityEvent, BoxTurnFuture, BoxUnitFuture, TurnExecutor, TurnOutcome, TurnRequest,
 };
 use crate::adapters::provider::ProviderError;
-use crate::core::providers::{ModelsConfig, RoleModelTarget};
+use crate::core::providers::{Billing, ModelsConfig, RoleModelTarget};
 use crate::core::types::{MemberName, MemberState, RoleId, Seq, WorkspaceMode};
 
 const TEST_POLICY: TurnRecoveryPolicy = TurnRecoveryPolicy {
@@ -52,6 +52,7 @@ struct Seen {
     command: Vec<String>,
     message: String,
     resume: Option<String>,
+    billing: Option<Billing>,
 }
 
 /// Fake executor that plays `steps` in order; once they run out every turn posts `[done]`.
@@ -115,6 +116,7 @@ impl TurnExecutor for ScriptedExecutor {
             command: req.acp_command.clone(),
             message: req.user_message.clone(),
             resume: req.resume_session_id.clone(),
+            billing: req.billing,
         });
         let step = self.steps.lock().unwrap().pop_front();
         let member = req.member.to_string();
@@ -462,6 +464,108 @@ async fn quota_exhaustion_fails_over_to_next_model_on_its_own_driver() {
     assert_eq!(builder_record(&broker, &added.name).model, "opus");
 }
 
+/// A builder on Claude Code's subscription that falls back to the same model on the API key,
+/// then to pi.
+fn per_role_fallback_config() -> ModelsConfig {
+    let target = |driver: &str, model: &str, billing| RoleModelTarget {
+        driver: driver.to_owned(),
+        provider: driver.to_owned(),
+        model: model.to_owned(),
+        command: Vec::new(),
+        reasoning_effort: None,
+        billing,
+        fallbacks: Vec::new(),
+    };
+    let mut builder = target("claude", "opus", Some(Billing::Subscription));
+    builder.fallbacks = vec![
+        target("claude", "opus", Some(Billing::ApiKey)),
+        target("pi", "deepseek/deepseek-v4-pro", None),
+    ];
+    let mut cfg = ModelsConfig::default();
+    cfg.roles.insert("builder".to_owned(), builder);
+    cfg
+}
+
+#[tokio::test]
+async fn quota_exhaustion_walks_the_role_fallback_list_with_tool_and_billing() {
+    let tmp = TempDir::new().unwrap();
+    let broker = open_broker_with(&tmp, per_role_fallback_config());
+    let added = add_builder(&broker);
+    assert_eq!(added.model, "opus");
+    // Each entry is retried 3 times before moving on; the role's list replaces the global chain.
+    let executor = Arc::new(ScriptedExecutor::new(
+        &broker,
+        (0..8).map(|_| Step::QuotaExhausted).collect(),
+    ));
+
+    run_builder_until(&broker, &executor, &added, || {
+        posts_containing(&broker, "[done] finished") > 0
+    })
+    .await;
+
+    let models: Vec<String> = executor
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(model, _)| model.clone())
+        .collect();
+    let mut runs: Vec<(String, String, Option<Billing>)> = executor
+        .seen()
+        .into_iter()
+        .zip(models)
+        .map(|(seen, model)| (model, seen.driver, seen.billing))
+        .collect();
+    runs.dedup();
+    assert_eq!(
+        runs,
+        vec![
+            (
+                "opus".to_owned(),
+                "claude".to_owned(),
+                Some(Billing::Subscription)
+            ),
+            (
+                "opus".to_owned(),
+                "claude".to_owned(),
+                Some(Billing::ApiKey)
+            ),
+            ("deepseek/deepseek-v4-pro".to_owned(), "pi".to_owned(), None),
+        ]
+    );
+    assert_eq!(
+        builder_record(&broker, &added.name).model,
+        "deepseek/deepseek-v4-pro"
+    );
+    assert_eq!(posts_containing(&broker, "[quota]"), 0);
+}
+
+#[test]
+fn the_coordinator_cannot_switch_a_member_to_a_model_its_tool_cannot_run() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = per_role_fallback_config();
+    cfg.roles.get_mut("builder").unwrap().fallbacks.clear();
+    let broker = open_broker_with(&tmp, cfg);
+    let added = add_builder(&broker);
+    broker
+        .set_member_state(&added.name, MemberState::Waiting, None)
+        .unwrap();
+    let err = broker
+        .switch_model(
+            &MemberName::coordinator(),
+            Some("builder-1"),
+            "openai/gpt-5",
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not a Claude model"), "{err}");
+    assert_eq!(builder_record(&broker, &added.name).model, "opus");
+    // A model a configured target names on another tool is still allowed: it runs there.
+    broker
+        .switch_model(&MemberName::coordinator(), Some("builder-1"), "neon")
+        .unwrap();
+}
+
 #[tokio::test]
 async fn brief_quota_error_retries_on_the_same_model_without_failover() {
     let tmp = TempDir::new().unwrap();
@@ -741,6 +845,8 @@ async fn switching_to_another_harness_on_the_same_driver_drops_the_session() {
             model: "neon".to_owned(),
             command: vec!["agy".to_owned(), "acp".to_owned()],
             reasoning_effort: None,
+            billing: None,
+            fallbacks: Vec::new(),
         },
     );
     cfg.roles.insert(
@@ -751,6 +857,8 @@ async fn switching_to_another_harness_on_the_same_driver_drops_the_session() {
             model: "gemini-pro".to_owned(),
             command: vec!["gemini".to_owned(), "--experimental-acp".to_owned()],
             reasoning_effort: None,
+            billing: None,
+            fallbacks: Vec::new(),
         },
     );
     let broker = open_broker_with(&tmp, cfg);
@@ -971,6 +1079,8 @@ mod driver_override {
             model: model.to_owned(),
             command: command.iter().map(|&c| c.to_owned()).collect(),
             reasoning_effort: None,
+            billing: None,
+            fallbacks: Vec::new(),
         }
     }
 

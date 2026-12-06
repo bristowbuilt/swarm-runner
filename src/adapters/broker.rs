@@ -23,6 +23,7 @@ use crate::core::policy::{
     authorize_add_worker, authorize_kill, authorize_model_switch, authorize_set_plan,
     authorize_set_title, validate_owned_paths,
 };
+use crate::core::providers::model_fits_driver;
 use crate::core::types::{
     ChannelName, MemberName, MemberState, ProofTier, RoleId, Seq, SwarmPlan, WakeMode,
     WorkflowMode, WorkspaceMode,
@@ -709,6 +710,20 @@ impl SwarmBroker {
             .get_member(&name)?
             .ok_or_else(|| CoreError::MemberNotFound { name: name.clone() })?;
         authorize_model_switch(actor, &target)?;
+        // The model runs on the tool a configured target names it on, else the role's own tool.
+        let role_target = self.models_config.resolve(target.role);
+        let driver = self
+            .models_config
+            .configured_target(&role_target, trimmed_model)
+            .unwrap_or(&role_target)
+            .driver
+            .clone();
+        model_fits_driver(&driver, trimmed_model).map_err(|e| {
+            CoreError::InvalidConfig(format!(
+                "cannot switch @{} to '{trimmed_model}' on {driver}: {e}",
+                target.name
+            ))
+        })?;
         trimmed_model.clone_into(&mut target.model);
         target.last_error = None;
         guard.update_member(&target)?;
@@ -1156,6 +1171,8 @@ mod tests {
             model: m.to_owned(),
             command: Vec::new(),
             reasoning_effort: None,
+            billing: None,
+            fallbacks: Vec::new(),
         };
         let global_cfg = ModelsConfig {
             defaults: tgt("codex", "global-builder-gpt5"),
@@ -1163,6 +1180,7 @@ mod tests {
             failover: FailoverConfig {
                 chain: vec!["global-builder-gpt5".to_owned(), "o3".to_owned()],
             },
+            tools: std::collections::BTreeMap::new(),
         };
         save_global_models_config(&hub_home, &global_cfg).expect("save global models");
 

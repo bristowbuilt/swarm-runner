@@ -242,17 +242,162 @@ fn recommend_models_config_failover_chain_never_mixes_harnesses() {
     assert_eq!(rec.failover.chain, vec!["neon".to_owned()]);
 }
 
+/// The shape of the owner's own `models.toml` before per-role fallbacks and billing existed.
+const OWNER_FILE: &str = r#"
+[defaults]
+driver = "claude"
+provider = "claude"
+model = "opus"
+effort = "medium"
+
+[roles.advisor]
+driver = "claude"
+provider = "claude"
+model = "opus"
+
+[roles.coordinator]
+driver = "pi"
+provider = "pi"
+model = "deepseek/deepseek-v4-flash"
+
+[roles.reviewer]
+driver = "claude"
+provider = "claude"
+model = "opus"
+effort = "high"
+
+[roles.scout]
+driver = "pi"
+provider = "pi"
+model = "deepseek/deepseek-v4-pro"
+
+[roles.visual-critic]
+driver = "claude"
+provider = "claude"
+model = "sonnet"
+
+[failover]
+chain = ["neon", "opus", "sonnet"]
+"#;
+
+fn models(chain: &[RoleModelTarget]) -> Vec<(&str, &str)> {
+    chain
+        .iter()
+        .map(|t| (t.driver.as_str(), t.model.as_str()))
+        .collect()
+}
+
 #[test]
-fn next_failover_model_advances_in_chain_and_returns_none_when_absent() {
-    let mut cfg = ModelsConfig::default();
-    cfg.failover.chain = vec!["neon".to_owned(), "pro".to_owned()];
+fn an_old_file_loads_and_resolves_as_before() {
+    let cfg: ModelsConfig = toml::from_str(OWNER_FILE).unwrap();
+    cfg.validate().unwrap();
+    assert!(cfg.tools.is_empty());
+    let coordinator = cfg.resolve(RoleId::Coordinator);
+    assert_eq!(
+        (coordinator.driver.as_str(), coordinator.model.as_str()),
+        ("pi", "deepseek/deepseek-v4-flash")
+    );
+    assert_eq!(coordinator.billing, None);
+    assert_eq!(cfg.resolve(RoleId::Builder), cfg.defaults);
+    assert_eq!(
+        cfg.effective_reasoning_effort(RoleId::Builder),
+        ReasoningEffort::Medium
+    );
 
-    assert_eq!(cfg.next_failover_model("neon").as_deref(), Some("pro"));
-    assert_eq!(cfg.next_failover_model("pro"), None);
-    assert_eq!(cfg.next_failover_model("opus"), None);
+    // The legacy chain is every role's fallback list. `neon` is named by no target, so it keeps
+    // the role's own tool; `opus` and `sonnet` run where a target names them.
+    let builder_chain = cfg.fallback_chain(&cfg.resolve(RoleId::Builder));
+    assert_eq!(
+        models(&builder_chain),
+        [("claude", "neon"), ("claude", "opus"), ("claude", "sonnet")]
+    );
+    // A coordinator on a model off the chain has nothing to fail over to (as before).
+    let coordinator_chain = cfg.fallback_chain(&coordinator);
+    assert!(
+        !coordinator_chain
+            .iter()
+            .any(|t| t.model == coordinator.model)
+    );
 
-    cfg.failover.chain.clear();
-    assert_eq!(cfg.next_failover_model("neon"), None);
+    // Saving it back writes no new keys.
+    let saved = toml::to_string(&cfg).unwrap();
+    assert!(!saved.contains("billing") && !saved.contains("fallbacks") && !saved.contains("tools"));
+}
+
+#[test]
+fn per_role_billing_fallbacks_and_offered_models_load() {
+    let cfg: ModelsConfig = toml::from_str(
+        r#"
+[defaults]
+driver = "claude"
+provider = "claude"
+model = "opus"
+billing = "subscription"
+fallbacks = [
+  { driver = "claude", provider = "claude", model = "opus", billing = "api_key" },
+  { driver = "pi", provider = "pi", model = "deepseek/deepseek-v4-pro", effort = "low" },
+]
+
+[failover]
+chain = ["neon", "opus"]
+
+[tools.pi]
+models = ["deepseek/deepseek-v4-pro", "deepseek/deepseek-v4-flash"]
+"#,
+    )
+    .unwrap();
+    cfg.validate().unwrap();
+    assert_eq!(cfg.tools["pi"].models.len(), 2);
+    let chain = cfg.fallback_chain(&cfg.resolve(RoleId::Builder));
+    assert_eq!(
+        models(&chain),
+        [
+            ("claude", "opus"),
+            ("claude", "opus"),
+            ("pi", "deepseek/deepseek-v4-pro")
+        ]
+    );
+    assert_eq!(chain[0].billing, Some(Billing::Subscription));
+    assert_eq!(chain[1].billing, Some(Billing::ApiKey));
+    assert_eq!(chain[2].reasoning_effort, Some(ReasoningEffort::Low));
+
+    let again: ModelsConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+    assert_eq!(again, cfg);
+}
+
+#[test]
+fn validation_rejects_a_model_its_tool_cannot_run() {
+    let mut cfg: ModelsConfig = toml::from_str(OWNER_FILE).unwrap();
+    let mut bad = cfg.defaults.clone();
+    bad.model = "deepseek/deepseek-v4-pro".to_owned();
+    cfg.roles.insert("reviewer".to_owned(), bad.clone());
+    assert!(
+        cfg.validate_for_save()
+            .unwrap_err()
+            .contains("roles.reviewer")
+    );
+    // Loading never refuses a file an older version accepted.
+    assert!(cfg.validate().is_ok());
+    let mut arn = cfg.defaults.clone();
+    arn.model = "arn:aws:bedrock:us-east-1:1:inference-profile/claude".to_owned();
+    assert!(crate::core::providers::model_fits_driver(&arn.driver, &arn.model).is_ok());
+
+    cfg.roles.remove("reviewer");
+    cfg.defaults.fallbacks = vec![bad];
+    assert!(
+        cfg.validate_for_save()
+            .unwrap_err()
+            .contains("defaults.fallbacks[0]")
+    );
+
+    let mut nested = cfg.defaults.clone();
+    nested.fallbacks = vec![cfg.roles["coordinator"].clone()];
+    cfg.defaults.fallbacks = vec![nested];
+    assert!(
+        cfg.validate_for_save()
+            .unwrap_err()
+            .contains("fallbacks of its own")
+    );
 }
 
 #[test]
@@ -266,6 +411,8 @@ fn resolve_advisor_precedence_advisor_over_coordinator_over_defaults() {
         model: "sonnet".to_owned(),
         command: Vec::new(),
         reasoning_effort: None,
+        billing: None,
+        fallbacks: Vec::new(),
     };
     cfg.roles.insert("coordinator".to_owned(), coord.clone());
     assert_eq!(cfg.resolve_advisor(), coord);
@@ -276,6 +423,8 @@ fn resolve_advisor_precedence_advisor_over_coordinator_over_defaults() {
         model: "gpt-5.4".to_owned(),
         command: vec!["codex-acp".to_owned()],
         reasoning_effort: None,
+        billing: None,
+        fallbacks: Vec::new(),
     };
     cfg.roles.insert("advisor".to_owned(), advisor.clone());
     assert_eq!(cfg.resolve_advisor(), advisor);
@@ -302,6 +451,8 @@ fn models_config_validate_rejects_empty_driver_or_model() {
             model: "\t".to_owned(),
             command: Vec::new(),
             reasoning_effort: None,
+            billing: None,
+            fallbacks: Vec::new(),
         },
     );
     assert!(cfg.validate().is_err());
@@ -448,4 +599,18 @@ proptest! {
             }
         }
     }
+}
+
+#[test]
+fn the_legacy_chain_never_moves_a_subscription_role_onto_a_key() {
+    let mut cfg = ModelsConfig::default();
+    cfg.defaults.model = "sonnet".to_owned();
+    cfg.defaults.billing = Some(Billing::ApiKey);
+    let mut builder = cfg.defaults.clone();
+    builder.model = "opus".to_owned();
+    builder.billing = Some(Billing::Subscription);
+    cfg.failover.chain = vec!["opus".to_owned(), "sonnet".to_owned()];
+    let chain = cfg.fallback_chain(&builder);
+    assert_eq!(chain[1].model, "sonnet");
+    assert_eq!(chain[1].billing, Some(Billing::Subscription));
 }
