@@ -225,6 +225,7 @@ function renderDiagnosticsTab() {
           ${updateBadgeHtml}
         </div>
       </div>
+      ${renderUpdateDownloadHtml(u, navigator.platform || navigator.userAgent)}
     </div>
     <div class="section-card">
       <div class="section-head">

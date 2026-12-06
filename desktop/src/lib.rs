@@ -224,6 +224,34 @@ impl HubSession {
     }
 }
 
+/// Whether a link the Hub asked to open in a new window may go to the system browser: web
+/// pages only, never `file:` or other schemes.
+fn is_web_link(url: &tauri::Url) -> bool {
+    matches!(url.scheme(), "https" | "http")
+}
+
+/// Opens a web link in the user's default browser. The app's own window does not open new
+/// windows, so without this every `target="_blank"` link in the Hub (release page, sign-in
+/// URL, GitHub, Linear) did nothing.
+fn open_in_browser(url: &tauri::Url) {
+    if !is_web_link(url) {
+        warn!("not opening non-web link {url}");
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    let mut command = std::process::Command::new("/usr/bin/open");
+    #[cfg(target_os = "windows")]
+    let mut command = std::process::Command::new("explorer");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut command = std::process::Command::new("xdg-open");
+    match command.arg(url.as_str()).spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || child.wait());
+        }
+        Err(err) => warn!("failed to open {url} in the browser: {err}"),
+    }
+}
+
 /// Native OS directory picker invoked by `ui/hub.html` via `window.__TAURI__.core.invoke('pick_repo_folder')`.
 #[tauri::command]
 #[allow(
@@ -1174,6 +1202,23 @@ pub fn run() -> Result<(), String> {
             }
         })
         .setup(|app| {
+            // Built here rather than from tauri.conf.json alone, to send new-window links to
+            // the browser.
+            let main_window = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|window| window.label == MAIN_WINDOW_LABEL)
+                .cloned()
+                .ok_or("tauri.conf.json has no main window")?;
+            tauri::WebviewWindowBuilder::from_config(app.handle(), &main_window)?
+                .on_new_window(|url, _features| {
+                    open_in_browser(&url);
+                    tauri::webview::NewWindowResponse::Deny
+                })
+                .build()?;
+
             let app_handle = app.handle().clone();
             let initial_summary = {
                 let shared = app.state::<SharedDesktopState>();
@@ -1223,6 +1268,19 @@ fn handle_macos_reopen(app: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_web_links_go_to_the_browser() {
+        let web = |s: &str| s.parse::<tauri::Url>().map(|url| super::is_web_link(&url));
+        assert_eq!(
+            web("https://github.com/bristowbuilt/swarm-runner/releases/tag/v0.1.1"),
+            Ok(true)
+        );
+        assert_eq!(web("http://127.0.0.1:7742/"), Ok(true));
+        assert_eq!(web("file:///etc/passwd"), Ok(false));
+        assert_eq!(web("javascript:alert(1)"), Ok(false));
+        assert_eq!(web("smb://host/share"), Ok(false));
+    }
+
     use std::net::SocketAddr;
     use std::path::PathBuf;
     use std::process::Command;

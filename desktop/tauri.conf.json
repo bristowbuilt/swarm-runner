@@ -10,6 +10,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "Swarm Runner",
         "width": 1360,
         "height": 860,
