@@ -155,7 +155,7 @@ async fn probe_omp(vault_env: &BTreeMap<String, String>) -> DiscoveredProvider {
     );
 
     let mut models = match &models_res {
-        ProbeOutput::Success(stdout) => parse_omp_models_json(stdout),
+        ProbeOutput::Success(stdout, _) => parse_omp_models_json(stdout),
         ProbeOutput::Failed(_) | ProbeOutput::TimedOut => Vec::new(),
     };
     for model in &mut models {
@@ -164,11 +164,11 @@ async fn probe_omp(vault_env: &BTreeMap<String, String>) -> DiscoveredProvider {
     }
 
     let accounts = match &usage_res {
-        ProbeOutput::Success(stdout) => parse_omp_usage_json(stdout),
+        ProbeOutput::Success(stdout, _) => parse_omp_usage_json(stdout),
         ProbeOutput::Failed(_) | ProbeOutput::TimedOut => Vec::new(),
     };
 
-    let healthy_models = matches!(models_res, ProbeOutput::Success(_));
+    let healthy_models = matches!(models_res, ProbeOutput::Success(..));
     let ready = !models.is_empty() || !accounts.is_empty() || healthy_models;
 
     let detail = if ready {
@@ -187,7 +187,7 @@ async fn probe_omp(vault_env: &BTreeMap<String, String>) -> DiscoveredProvider {
                     omp_bin.display()
                 )
             }
-            ProbeOutput::Success(_) => format!("omp installed at {}", omp_bin.display()),
+            ProbeOutput::Success(..) => format!("omp installed at {}", omp_bin.display()),
         }
     };
 
@@ -399,7 +399,8 @@ async fn probe_pi(vault_env: &BTreeMap<String, String>) -> DiscoveredProvider {
 
     let probe = run_bounded_command(&pi_bin, &["--list-models"], vault_env).await;
     let probed_models = match &probe {
-        ProbeOutput::Success(stdout) => parse_pi_model_list(stdout),
+        // pi prints its model table to standard error, and nothing to standard output.
+        ProbeOutput::Success(stdout, stderr) => parse_pi_model_list(&format!("{stdout}\n{stderr}")),
         ProbeOutput::Failed(_) | ProbeOutput::TimedOut => Vec::new(),
     };
 
@@ -451,7 +452,9 @@ async fn probe_opencode(vault_env: &BTreeMap<String, String>) -> DiscoveredProvi
     ];
     let probe = run_bounded_command(&opencode_bin, &["models"], vault_env).await;
     let probed_models = match &probe {
-        ProbeOutput::Success(stdout) => parse_plain_model_list(stdout, "opencode", "acp", &acp_cmd),
+        ProbeOutput::Success(stdout, _) => {
+            parse_plain_model_list(stdout, "opencode", "acp", &acp_cmd)
+        }
         ProbeOutput::Failed(_) | ProbeOutput::TimedOut => Vec::new(),
     };
 
@@ -520,7 +523,8 @@ fn opencode_fallback_models(acp_cmd: &[String]) -> Vec<DiscoveredModel> {
 
 #[derive(Debug)]
 enum ProbeOutput {
-    Success(String),
+    /// Standard output, then standard error.
+    Success(String, String),
     Failed(String),
     TimedOut,
 }
@@ -545,9 +549,10 @@ async fn run_bounded_command(
     apply_env_map_tokio(&mut cmd, vault_env, &[]);
 
     match tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await {
-        Ok(Ok(out)) if out.status.success() => {
-            ProbeOutput::Success(String::from_utf8_lossy(&out.stdout).into_owned())
-        }
+        Ok(Ok(out)) if out.status.success() => ProbeOutput::Success(
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        ),
         Ok(Ok(out)) => {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
             let code = out.status.code().unwrap_or(1);
@@ -565,29 +570,37 @@ async fn run_bounded_command(
 
 fn parse_context_tokens(raw: &str) -> Option<u64> {
     let s = raw.trim();
-    if let Some(num) = s.strip_suffix(['K', 'k']) {
-        return num.parse::<u64>().ok()?.checked_mul(1_000);
-    }
-    if let Some(num) = s.strip_suffix(['M', 'm']) {
-        return num.parse::<u64>().ok()?.checked_mul(1_000_000);
-    }
-    s.parse::<u64>().ok()
+    let (num, scale) = if let Some(n) = s.strip_suffix(['K', 'k']) {
+        (n, 1_000.0)
+    } else if let Some(n) = s.strip_suffix(['M', 'm']) {
+        (n, 1_000_000.0)
+    } else {
+        (s, 1.0)
+    };
+    let tokens = num.parse::<f64>().ok()? * scale;
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "checked finite and in range just above"
+    )]
+    (tokens.is_finite() && (0.0..1e15).contains(&tokens)).then(|| tokens.round() as u64)
 }
 
-fn parse_pi_model_list(stdout: &str) -> Vec<DiscoveredModel> {
+/// Reads the table `pi --list-models` prints (`provider  model  context …`). Only rows under
+/// that header count: with no provider signed in, pi prints a message and file paths instead.
+fn parse_pi_model_list(output: &str) -> Vec<DiscoveredModel> {
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
+    let mut in_table = false;
 
-    for raw_line in stdout.lines() {
+    for raw_line in output.lines() {
         let line = raw_line.trim();
-        let lower = line.to_ascii_lowercase();
-        if line.is_empty()
-            || line.starts_with('#')
-            || line.starts_with("---")
-            || line.starts_with("===")
-            || lower.starts_with("provider")
-            || lower.starts_with("available models")
-        {
+        let mut words = line.split_whitespace().map(str::to_ascii_lowercase);
+        if words.next().as_deref() == Some("provider") && words.next().as_deref() == Some("model") {
+            in_table = true;
+            continue;
+        }
+        if !in_table || line.is_empty() || line.starts_with("---") || line.starts_with("===") {
             continue;
         }
         let mut cols = line.split_whitespace();
@@ -597,16 +610,15 @@ fn parse_pi_model_list(stdout: &str) -> Vec<DiscoveredModel> {
         if first.is_empty() || first.len() > 160 {
             continue;
         }
-        let (id, label, context_window) = if let Some(model) = cols.next() {
-            let ctx = cols.next().and_then(parse_context_tokens);
-            (
-                format!("{first}/{model}"),
-                format!("{model} ({first})"),
-                ctx,
-            )
-        } else {
-            (first.to_owned(), first.to_owned(), None)
+        // A row names a provider and a model; anything shorter is not a row of the table.
+        let Some(model) = cols.next() else {
+            continue;
         };
+        let (id, label, context_window) = (
+            format!("{first}/{model}"),
+            format!("{model} ({first})"),
+            cols.next().and_then(parse_context_tokens),
+        );
         if seen.insert(id.clone()) {
             out.push(DiscoveredModel {
                 id,
@@ -826,7 +838,7 @@ deepseek   deepseek-v4-pro     1M       384K     yes       no
 solo-model
 ";
         let parsed = parse_pi_model_list(raw);
-        assert_eq!(parsed.len(), 4);
+        assert_eq!(parsed.len(), 3);
         assert_eq!(parsed[0].id, "anthropic/claude-opus-4-7");
         assert_eq!(parsed[0].label, "claude-opus-4-7 (anthropic)");
         assert_eq!(parsed[0].context_window, Some(1_000_000));
@@ -834,8 +846,18 @@ solo-model
         assert_eq!(parsed[1].context_window, Some(200_000));
         assert_eq!(parsed[2].id, "deepseek/deepseek-v4-pro");
         assert_eq!(parsed[2].label, "deepseek-v4-pro (deepseek)");
-        assert_eq!(parsed[3].id, "solo-model");
-        assert_eq!(parsed[3].label, "solo-model");
-        assert_eq!(parsed[3].context_window, None);
+    }
+
+    #[test]
+    fn parse_pi_model_list_ignores_the_not_signed_in_message() {
+        let raw =
+            "No models available. Use /login to log into a provider via OAuth or API key. See:
+  /usr/lib/node_modules/@mariozechner/pi-coding-agent/docs/providers.md
+  /usr/lib/node_modules/@mariozechner/pi-coding-agent/docs/models.md
+";
+        assert_eq!(parse_pi_model_list(raw).len(), 0);
+        assert_eq!(parse_context_tokens("1.05M"), Some(1_050_000));
+        assert_eq!(parse_context_tokens("8.2K"), Some(8_200));
+        assert_eq!(parse_context_tokens("yes"), None);
     }
 }

@@ -553,6 +553,79 @@ async fn design_broker(tmp: &TempDir, mode: WorkflowMode) -> (Arc<SwarmBroker>, 
 }
 
 #[tokio::test]
+async fn a_worker_shows_the_owner_screenshot_files_it_already_made() {
+    let client = reqwest::Client::new();
+    let tmp = TempDir::new().unwrap();
+    let (broker, url, tok) = design_broker(&tmp, WorkflowMode::DesignIteration).await;
+    // The app lives outside the run, as a design run's separate project folder does.
+    let shots = tmp.path().join("other-app/design/screenshots");
+    std::fs::create_dir_all(&shots).unwrap();
+    for name in ["01-sign-in.png", "02-athlete-list.png"] {
+        std::fs::write(shots.join(name), b"\x89PNG fake").unwrap();
+    }
+    std::fs::write(shots.join("notes.txt"), "not an image").unwrap();
+    let args = |images: Value| json!({ "title": "The 27 screens: do these look right?", "summary": "First look.", "images": images });
+
+    let before = posts(&broker).len();
+    for (bad, why) in [
+        (json!([shots.join("notes.txt")]), "is not a .png"),
+        (json!(["design/screenshots/01-sign-in.png"]), "full path"),
+        (json!([]), "non-empty list"),
+    ] {
+        let res = mcp(&client, &url, &tok, "request_design_check", args(bad)).await;
+        assert_eq!(res["isError"], json!(true), "{res}");
+        assert!(
+            res["content"][0]["text"].as_str().unwrap().contains(why),
+            "{res}"
+        );
+    }
+    let mut both = args(json!([shots.join("01-sign-in.png")]));
+    both["url"] = json!("http://127.0.0.1:5173");
+    let res = mcp(&client, &url, &tok, "request_design_check", both).await;
+    assert!(
+        res["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not both"),
+        "{res}"
+    );
+    assert_eq!(
+        posts(&broker).len(),
+        before,
+        "a refused check posts nothing"
+    );
+
+    let res = mcp(
+        &client,
+        &url,
+        &tok,
+        "request_design_check",
+        args(json!([
+            { "path": shots.join("01-sign-in.png"), "caption": "Coach sign-in" },
+            shots.join("02-athlete-list.png")
+        ])),
+    )
+    .await;
+    assert_eq!(res["isError"], json!(false), "{res}");
+    assert_eq!(res["structuredContent"]["round"], json!(1));
+
+    let post = posts(&broker).into_iter().last().unwrap();
+    let shown = post.signals.screenshots;
+    assert_eq!(shown.len(), 2);
+    assert_eq!(shown[0].caption, "Coach sign-in");
+    assert_eq!(shown[1].caption, "02 athlete list");
+    for shot in &shown {
+        // The owner is shown copies inside the run, never the worker's own files.
+        assert!(
+            shot.path.starts_with(&*broker.run_dir().to_string_lossy()),
+            "{}",
+            shot.path
+        );
+        assert_eq!(std::fs::read(&shot.path).unwrap(), b"\x89PNG fake");
+    }
+}
+
+#[tokio::test]
 async fn refused_outside_a_design_run_and_capture_failure_raises_nothing() {
     let client = reqwest::Client::new();
 
