@@ -569,7 +569,7 @@ async fn a_worker_shows_the_owner_screenshot_files_it_already_made() {
     let before = posts(&broker).len();
     for (bad, why) in [
         (json!([shots.join("notes.txt")]), "is not a .png"),
-        (json!(["design/screenshots/01-sign-in.png"]), "image 1"),
+        (json!(["design/screenshots/01-sign-in.png"]), "full path"),
         (json!([]), "non-empty list"),
     ] {
         let res = mcp(&client, &url, &tok, "request_design_check", args(bad)).await;

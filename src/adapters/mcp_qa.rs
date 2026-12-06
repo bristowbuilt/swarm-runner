@@ -141,9 +141,9 @@ pub(super) async fn handle_run_visual_qa(
     )
     .map_err(|e| e.to_string())?;
 
+    let project_dir = super::mcp_escalate::project_dir_arg(args)?;
     let target_cwd = match args.get("member").and_then(Value::as_str) {
-        _ if args.get("project_dir").is_some() => super::mcp_escalate::project_dir_arg(args)?
-            .unwrap_or_else(|| broker.repo_root().to_path_buf()),
+        _ if let Some(dir) = project_dir => dir,
         Some(raw) if !raw.trim().is_empty() => {
             let target = MemberName::parse_any(raw).map_err(|e| e.to_string())?;
             broker

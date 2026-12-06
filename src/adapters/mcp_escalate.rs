@@ -142,6 +142,7 @@ pub(super) async fn handle_request_design_check(
 }
 
 /// Most images one design check shows the owner.
+const MAX_DESIGN_CHECK_IMAGE_BYTES: u64 = 20 * 1024 * 1024;
 const MAX_DESIGN_CHECK_IMAGES: usize = 40;
 
 /// Copies the images a worker names into this check's own folder, so the owner sees copies the
@@ -170,6 +171,12 @@ fn copy_images_for_owner(images: &Value, out_dir: &std::path::Path) -> Result<Ve
             _ => ("", None),
         };
         let source = std::path::Path::new(path.trim());
+        if !source.is_absolute() {
+            return Err(format!(
+                "image {} ({path}) must be given by its full path",
+                idx + 1
+            ));
+        }
         let real = std::fs::canonicalize(source)
             .map_err(|e| format!("image {} ({path}): {e}", idx + 1))?;
         let as_flag = ScreenshotFlag {
@@ -181,6 +188,9 @@ fn copy_images_for_owner(images: &Value, out_dir: &std::path::Path) -> Result<Ve
                 "image {} ({path}) is not a .png, .jpg, .gif or .webp file given by its full path",
                 idx + 1
             ));
+        }
+        if real.metadata().map_or(0, |m| m.len()) > MAX_DESIGN_CHECK_IMAGE_BYTES {
+            return Err(format!("image {} ({path}) is over 20 MB", idx + 1));
         }
         // Named by position only: a file name could carry a `|` or a newline into the post.
         let ext = real
