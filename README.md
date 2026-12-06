@@ -54,6 +54,14 @@ also shows when a newer release is out. The program inside the app is the comman
 too: where this guide says `swarm-runner`, run
 `"/Applications/Swarm Runner.app/Contents/MacOS/swarm-runner-desktop"`.
 
+**With Homebrew.** This installs the same app and puts `swarm-runner` on your `PATH`:
+
+```sh
+brew tap bristowbuilt/swarm-runner https://github.com/bristowbuilt/swarm-runner
+brew trust bristowbuilt/swarm-runner
+brew install --cask swarm-runner
+```
+
 **From source.**
 
 ```sh
