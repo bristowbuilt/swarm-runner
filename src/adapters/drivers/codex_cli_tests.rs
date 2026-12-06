@@ -19,6 +19,7 @@ fn sample_req() -> TurnRequest {
         driver: "codex".to_owned(),
         model: "gpt-5".to_owned(),
         acp_command: Vec::new(),
+        billing: None,
         cwd: PathBuf::from("/tmp/repo"),
         run_dir: PathBuf::from("/tmp/run"),
         system_prompt: "You are an advisor.".to_owned(),

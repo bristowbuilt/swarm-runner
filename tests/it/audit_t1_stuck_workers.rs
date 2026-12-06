@@ -325,6 +325,7 @@ fn driver_req(tmp: &TempDir, script: String, resume: Option<&str>) -> TurnReques
         driver: String::new(),
         model: String::new(),
         acp_command: vec!["sh".to_owned(), "-c".to_owned(), script],
+        billing: None,
         cwd: tmp.path().to_path_buf(),
         run_dir: tmp.path().join("run"),
         system_prompt: "ROLE-PROMPT".to_owned(),

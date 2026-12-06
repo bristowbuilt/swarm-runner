@@ -354,6 +354,7 @@ fn inv_t3_2_hub_public_reexports_compile_and_runtime_compatibility() {
         provider: "claude".to_owned(),
         model: "claude-sonnet".to_owned(),
         command: Vec::new(),
+        billing: None,
     };
     assert_eq!(smoke_req.driver, "claude");
     let incoming = IncomingAttachment {

@@ -16,6 +16,7 @@ use crate::adapters::provider::ProviderError;
 use crate::adapters::secrets::{apply_vault_env_tokio, redact_with_vault_secrets};
 use crate::adapters::worktree_cache;
 use crate::core::advisor::{AttachmentPromptMeta, format_attachment_context};
+use crate::core::providers::Billing;
 
 /// Headless Claude Code CLI driver (`claude -p --output-format stream-json --mcp-config ...`).
 /// Gives every worker full workspace tools + our scoped 4-tool board MCP server, and preserves
@@ -59,11 +60,16 @@ impl ClaudeCliDriver {
             )?;
 
         let (program, prefix_args) = resolve_claude_binary(&req.acp_command);
+        let billing = req.billing;
         let keep_api_key = tokio::task::spawn_blocking(move || {
-            claude_login(&program, &prefix_args) == Some(ClaudeLogin::NoSubscription)
+            claude_keeps_api_key(billing, || claude_login(&program, &prefix_args))
         })
         .await
-        .unwrap_or(false);
+        .unwrap_or(Ok(false))
+        .map_err(|reason| ProviderError::SpawnFailed {
+            member: req.member.to_string(),
+            reason,
+        })?;
         let mut child = build_claude_command(&req, &mcp_config_path, &hub_home, keep_api_key)
             .spawn()
             .map_err(|err| ProviderError::SpawnFailed {
@@ -218,6 +224,29 @@ fn ask_claude_auth_status(program: &str, prefix_args: &[String]) -> Option<Claud
     let mut stdout = String::new();
     child.stdout.take()?.read_to_string(&mut stdout).ok()?;
     parse_claude_auth_status(&stdout)
+}
+
+/// Whether a saved API key reaches Claude Code, from the role's billing and, when that needs it,
+/// how Claude Code signs in. API key: always. Subscription: never, and it is an error when
+/// Claude Code says no subscription is signed in (no quiet switch to per-use billing). Unset:
+/// only when Claude Code says no subscription is signed in.
+fn claude_keeps_api_key(
+    billing: Option<Billing>,
+    login: impl FnOnce() -> Option<ClaudeLogin>,
+) -> Result<bool, String> {
+    if billing == Some(Billing::ApiKey) {
+        return Ok(true);
+    }
+    let no_subscription = login() == Some(ClaudeLogin::NoSubscription);
+    if billing == Some(Billing::Subscription) && no_subscription {
+        return Err(
+            "this role is set to run on your Claude subscription, but Claude Code is \
+                    not signed in to one. Run `claude auth login`, or set the role's billing \
+                    to API key."
+                .to_owned(),
+        );
+    }
+    Ok(billing.is_none() && no_subscription)
 }
 
 /// `keep_api_key`: Claude Code said no subscription is signed in, so a saved key is what it
@@ -450,6 +479,7 @@ mod tests {
             driver: "claude".to_owned(),
             model: "opus".to_owned(),
             acp_command: Vec::new(),
+            billing: None,
             cwd: PathBuf::from("/tmp"),
             run_dir: PathBuf::from("/tmp"),
             system_prompt: "ROLE-PROMPT".to_owned(),
@@ -521,6 +551,32 @@ mod tests {
     fn the_api_key_reaches_claude_code_only_without_a_subscription() {
         assert!(removes_api_key(false));
         assert!(!removes_api_key(true));
+    }
+
+    #[test]
+    fn a_role_billing_choice_decides_whether_the_key_is_kept() {
+        use super::claude_keeps_api_key;
+        use crate::core::providers::Billing::{ApiKey, Subscription};
+        let sub = || Some(ClaudeLogin::Subscription(None));
+        let none = || Some(ClaudeLogin::NoSubscription);
+        let unknown = || None;
+        // API key: kept, without asking Claude Code.
+        assert_eq!(
+            claude_keeps_api_key(Some(ApiKey), || unreachable!("not asked")),
+            Ok(true)
+        );
+        // Subscription: never kept; not signed in is a plain error, not a quiet key.
+        assert_eq!(claude_keeps_api_key(Some(Subscription), sub), Ok(false));
+        assert_eq!(claude_keeps_api_key(Some(Subscription), unknown), Ok(false));
+        let err = claude_keeps_api_key(Some(Subscription), none).unwrap_err();
+        assert!(
+            err.contains("claude auth login") && err.contains("API key"),
+            "{err}"
+        );
+        // Unset: PR #5's automatic rule.
+        assert_eq!(claude_keeps_api_key(None, sub), Ok(false));
+        assert_eq!(claude_keeps_api_key(None, unknown), Ok(false));
+        assert_eq!(claude_keeps_api_key(None, none), Ok(true));
     }
 
     /// A stand-in `claude` answering `auth status`, run through `sh` so no file is executed.

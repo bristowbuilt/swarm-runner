@@ -427,6 +427,7 @@ async fn driver_env_injection_reaches_all_drivers_and_preserves_antigravity_isol
         driver: driver.to_owned(),
         model: String::new(),
         acp_command: cmd,
+        billing: None,
         cwd: tmp.path().to_path_buf(),
         run_dir: run_dir.clone(),
         system_prompt: String::new(),
@@ -598,6 +599,7 @@ fi
             provider: "codex".to_owned(),
             model: "gpt-5".to_owned(),
             command: vec!["sh".to_owned(), "-c".to_owned(), codex_check.to_owned()],
+            billing: None,
         })
         .await
         .expect("smoke test with bound executor");
@@ -613,6 +615,7 @@ fi
         driver: driver.to_owned(),
         model: String::new(),
         acp_command: vec!["sh".to_owned(), "-c".to_owned(), script.to_owned()],
+        billing: None,
         cwd: tmp.path().to_path_buf(),
         run_dir: run_dir.clone(),
         system_prompt: String::new(),

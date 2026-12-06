@@ -242,6 +242,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             driver: model_cfg.driver,
             model: model_cfg.model,
             acp_command: model_cfg.command,
+            billing: model_cfg.billing,
             cwd: repo_path.clone(),
             run_dir: repo_path.join(".swarm"),
             system_prompt,

@@ -136,6 +136,7 @@ async fn reasoning_effort_wired_to_claude_codex_and_pi_drivers() {
         driver: driver.to_owned(),
         model: "gpt-5.4".to_owned(),
         acp_command: Vec::new(),
+        billing: None,
         cwd: tmp.path().to_path_buf(),
         run_dir: run_dir.clone(),
         system_prompt: String::new(),
@@ -217,6 +218,8 @@ async fn hub_settings_api_and_ui_expose_per_role_reasoning_effort() {
             model: "neon".to_owned(),
             command: Vec::new(),
             reasoning_effort: Some(ReasoningEffort::High),
+            billing: None,
+            fallbacks: Vec::new(),
         },
         roles: BTreeMap::from([
             (
@@ -227,6 +230,8 @@ async fn hub_settings_api_and_ui_expose_per_role_reasoning_effort() {
                     model: "sonnet".to_owned(),
                     command: Vec::new(),
                     reasoning_effort: Some(ReasoningEffort::Low),
+                    billing: None,
+                    fallbacks: Vec::new(),
                 },
             ),
             (
@@ -237,12 +242,15 @@ async fn hub_settings_api_and_ui_expose_per_role_reasoning_effort() {
                     model: "opus".to_owned(),
                     command: Vec::new(),
                     reasoning_effort: Some(ReasoningEffort::Xhigh),
+                    billing: None,
+                    fallbacks: Vec::new(),
                 },
             ),
         ]),
         failover: FailoverConfig {
             chain: vec!["neon".to_owned()],
         },
+        tools: std::collections::BTreeMap::new(),
     };
 
     let mut put_req = Request::builder()

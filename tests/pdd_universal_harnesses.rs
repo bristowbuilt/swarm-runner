@@ -267,6 +267,8 @@ fn target_spec(driver: &str, provider: &str, model: &str, cmd: &[&str]) -> RoleM
         model: model.to_owned(),
         command: cmd.iter().map(|s| (*s).to_owned()).collect(),
         reasoning_effort: None,
+        billing: None,
+        fallbacks: Vec::new(),
     }
 }
 fn assert_models_config_eq(actual: &ModelsConfig, expected: &ModelsConfig) {
@@ -1170,6 +1172,7 @@ async fn inv_u5_global_model_settings_and_diagnostics_apis() {
         failover: FailoverConfig {
             chain: vec!["repo-b-default".to_owned()],
         },
+        tools: std::collections::BTreeMap::new(),
     };
     fs::write(
         h.repo_b.join(".swarm/models.toml"),
@@ -1239,6 +1242,7 @@ async fn inv_u5_global_model_settings_and_diagnostics_apis() {
         failover: FailoverConfig {
             chain: vec!["sonnet-builder".to_owned(), "opus".to_owned()],
         },
+        tools: std::collections::BTreeMap::new(),
     };
 
     let put_ok = h
@@ -1503,9 +1507,12 @@ async fn resolve_effective_models_config_prefers_repo_then_global_then_auto() {
             model: m.to_owned(),
             command: Vec::new(),
             reasoning_effort: None,
+            billing: None,
+            fallbacks: Vec::new(),
         },
         roles: BTreeMap::new(),
         failover: FailoverConfig::default(),
+        tools: std::collections::BTreeMap::new(),
     };
 
     // 2. Global exists -> Global

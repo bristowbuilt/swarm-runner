@@ -1569,8 +1569,8 @@ proptest! {
             provider: "claude".to_owned(),
             model: m.to_owned(),
             command: Vec::new(),
-            reasoning_effort: None,
-        };
+            reasoning_effort: None, billing: None, fallbacks: Vec::new(),
+};
         let mut roles = BTreeMap::new();
         if has_reviewer {
             roles.insert("reviewer".to_owned(), mk(&reviewer_model));
@@ -1582,8 +1582,8 @@ proptest! {
         let cfg = ModelsConfig {
             defaults: mk(&default_model),
             roles,
-            failover: FailoverConfig::default(),
-        };
+            failover: FailoverConfig::default(), tools: std::collections::BTreeMap::new(),
+};
 
         let resolved = cfg.resolve(RoleId::SeamReviewer);
         let expected = if has_seam {
