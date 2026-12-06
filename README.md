@@ -168,8 +168,8 @@ The proof tier (`none`, `contract`, `stateful` (default), `formal`) decides how 
 swarm-runner reads these files. None is required.
 
 **Model setting.** The first one found wins as a whole file; files are not merged:
-`<repo>/.swarm/models.toml`, then `<repo>/models.toml`, then `<hub home>/models.toml` (the Hub's
-"Save Global Settings" writes this one). With none, it picks models from the tools it finds
+`<repo>/.swarm/models.toml`, then `<repo>/models.toml`, then `<hub home>/models.toml` (the Hub Settings window
+**Save** button writes this one). With none, it picks models from the tools it finds
 installed and signed in. If it finds none, the first agent fails to start and posts an error on
 the board.
 

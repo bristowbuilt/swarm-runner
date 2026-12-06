@@ -47,6 +47,7 @@ const WORKFLOW_MODE_GUIDE = {
 };
 
 const ROLE_PLAIN_INFO = {
+  advisor: { title: 'Advisor', doing: 'chatting with you and planning the work' },
   coordinator: { title: 'Team Lead', doing: 'coordinating the team and tracking quality gates' },
   'spec-author': { title: 'Spec Writer', doing: 'writing upfront rules across logic, APIs, and UI flows' },
   'spec-challenger': { title: 'Spec Tester', doing: 'stress-testing the specs so weak tests cannot slip through' },

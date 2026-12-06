@@ -206,7 +206,7 @@ $('mobile-drawer-btn').onclick = () => {
 $('mobile-drawer-backdrop').onclick = closeMobileDrawer;
 $('mobile-settings-btn').onclick = () => {
   closeMobileDrawer();
-  openSettingsModal('providers');
+  openSettingsModal('roles');
 };
 $('mobile-bottom-nav').addEventListener('click', async e => {
   const btn = e.target.closest('[data-mnav]');
