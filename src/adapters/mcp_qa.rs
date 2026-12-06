@@ -142,6 +142,8 @@ pub(super) async fn handle_run_visual_qa(
     .map_err(|e| e.to_string())?;
 
     let target_cwd = match args.get("member").and_then(Value::as_str) {
+        _ if args.get("project_dir").is_some() => super::mcp_escalate::project_dir_arg(args)?
+            .unwrap_or_else(|| broker.repo_root().to_path_buf()),
         Some(raw) if !raw.trim().is_empty() => {
             let target = MemberName::parse_any(raw).map_err(|e| e.to_string())?;
             broker
@@ -240,6 +242,7 @@ pub(super) fn run_visual_qa_tool_descriptor() -> Value {
                 "url": { "type": "string" },
                 "out_dir": { "type": "string" },
                 "member": { "type": "string", "description": "Optional worker name whose worktree should be used as cwd." },
+                "project_dir": { "type": "string", "description": "Optional full path of the app's folder when it lives outside the worktrees; used as cwd (its Playwright is found there) instead of `member`." },
                 "start_command": { "type": "string", "description": "Optional shell command to boot the app/server in cwd before testing (auto-killed on exit)." },
                 "ready_timeout_secs": { "type": "integer", "minimum": 2, "maximum": 120 },
                 "steps": {
