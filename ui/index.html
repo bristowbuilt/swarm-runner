@@ -1,0 +1,1225 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>swarm-runner — Command Center</title>
+<style>
+:root {
+  --bg: #f4f6fa;
+  --bg-elev: #ffffff;
+  --card: #ffffff;
+  --card-alt: #f8fafc;
+  --bd: #dce3ee;
+  --bd-strong: #c3cedf;
+  --fg: #0f172a;
+  --fg-soft: #334155;
+  --mut: #64748b;
+  --acc: #2563eb;
+  --acc-soft: rgba(37, 99, 235, 0.11);
+  --ok: #059669;
+  --ok-soft: rgba(5, 150, 105, 0.12);
+  --warn: #b45309;
+  --warn-soft: rgba(217, 119, 6, 0.13);
+  --bad: #dc2626;
+  --bad-soft: rgba(220, 38, 38, 0.12);
+  --purple: #7c3aed;
+  --purple-soft: rgba(124, 58, 237, 0.12);
+  --shadow: 0 1px 2px rgba(15, 23, 42, 0.05);
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0b0f17;
+    --bg-elev: #111726;
+    --card: #151c2c;
+    --card-alt: #1a2336;
+    --bd: #253149;
+    --bd-strong: #364766;
+    --fg: #eef2f8;
+    --fg-soft: #cbd5e1;
+    --mut: #8b9bb4;
+    --acc: #60a5fa;
+    --acc-soft: rgba(96, 165, 250, 0.15);
+    --ok: #34d399;
+    --ok-soft: rgba(52, 211, 153, 0.15);
+    --warn: #fbbf24;
+    --warn-soft: rgba(251, 191, 36, 0.15);
+    --bad: #f87171;
+    --bad-soft: rgba(248, 113, 113, 0.15);
+    --purple: #c084fc;
+    --purple-soft: rgba(192, 132, 252, 0.15);
+    --shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0b0f17;
+  --bg-elev: #111726;
+  --card: #151c2c;
+  --card-alt: #1a2336;
+  --bd: #253149;
+  --bd-strong: #364766;
+  --fg: #eef2f8;
+  --fg-soft: #cbd5e1;
+  --mut: #8b9bb4;
+  --acc: #60a5fa;
+  --acc-soft: rgba(96, 165, 250, 0.15);
+  --ok: #34d399;
+  --ok-soft: rgba(52, 211, 153, 0.15);
+  --warn: #fbbf24;
+  --warn-soft: rgba(251, 191, 36, 0.15);
+  --bad: #f87171;
+  --bad-soft: rgba(248, 113, 113, 0.15);
+  --purple: #c084fc;
+  --purple-soft: rgba(192, 132, 252, 0.15);
+  --shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  max-width: 100%;
+  overflow-x: hidden;
+  background: var(--bg);
+  color: var(--fg);
+  font: 13.5px/1.5 var(--sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+header.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 20;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 14px;
+  padding: 10px 18px;
+  background: var(--bg-elev);
+  border-bottom: 1px solid var(--bd);
+  box-shadow: var(--shadow);
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.brand-mark {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--acc);
+  box-shadow: 0 0 0 4px var(--acc-soft);
+  flex: none;
+}
+header.topbar h1 {
+  margin: 0;
+  font-size: 15.5px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.topbar-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pill, .badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+.pill-neutral { background: var(--card-alt); color: var(--fg-soft); border-color: var(--bd); }
+.pill-live { background: var(--ok-soft); color: var(--ok); border-color: rgba(52, 211, 153, 0.35); }
+.pill-warn { background: var(--warn-soft); color: var(--warn); border-color: rgba(251, 191, 36, 0.35); }
+.pill-bad { background: var(--bad-soft); color: var(--bad); border-color: rgba(248, 113, 113, 0.35); }
+.pill-acc { background: var(--acc-soft); color: var(--acc); border-color: rgba(96, 165, 250, 0.35); }
+.pill-purple { background: var(--purple-soft); color: var(--purple); border-color: rgba(192, 132, 252, 0.35); }
+
+.dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+
+.signal-done { background: var(--ok-soft); color: var(--ok); border-color: rgba(52, 211, 153, 0.35); font-family: var(--mono); }
+.signal-stall { background: var(--warn-soft); color: var(--warn); border-color: rgba(251, 191, 36, 0.4); font-family: var(--mono); }
+.signal-quota { background: var(--bad-soft); color: var(--bad); border-color: rgba(248, 113, 113, 0.4); font-family: var(--mono); }
+
+.state-working { background: var(--acc-soft); color: var(--acc); border-color: rgba(96, 165, 250, 0.35); }
+.state-waiting { background: var(--ok-soft); color: var(--ok); border-color: rgba(52, 211, 153, 0.35); }
+.state-stopped { background: var(--warn-soft); color: var(--warn); border-color: rgba(251, 191, 36, 0.35); }
+.state-killed { background: var(--bad-soft); color: var(--bad); border-color: rgba(248, 113, 113, 0.35); }
+
+#toast {
+  display: none;
+  margin: 10px 18px 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  border: 1px solid var(--bd);
+  background: var(--card);
+}
+#toast.show { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+#toast.ok { border-color: var(--ok); color: var(--ok); background: var(--ok-soft); }
+#toast.err { border-color: var(--bad); color: var(--bad); background: var(--bad-soft); }
+
+main.grid {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 14px;
+  padding: 14px 18px 28px;
+  max-width: 1680px;
+  margin: 0 auto;
+}
+
+section.panel {
+  background: var(--card);
+  border: 1px solid var(--bd);
+  border-radius: 10px;
+  padding: 14px;
+  min-width: 0;
+  box-shadow: var(--shadow);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.panel-head h2 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--mut);
+}
+.panel-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+section[data-panel="overview"] { grid-column: span 12; }
+section[data-panel="board"] { grid-column: span 7; }
+section[data-panel="transcript"] { grid-column: span 5; }
+section[data-panel="roster"] { grid-column: span 12; }
+section[data-panel="pdd"] { grid-column: span 7; }
+section[data-panel="screenshots"] { grid-column: span 5; }
+
+.meta { color: var(--mut); font-size: 12px; }
+.mono { font-family: var(--mono); }
+
+input, select, button, textarea {
+  font: inherit;
+  color: var(--fg);
+  background: var(--bg);
+  border: 1px solid var(--bd);
+  border-radius: 6px;
+  padding: 5px 9px;
+  min-width: 0;
+}
+input:focus, select:focus, button:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 1px;
+}
+button {
+  cursor: pointer;
+  font-weight: 600;
+  font-size: 12px;
+  background: var(--card-alt);
+  transition: border-color 0.15s, background 0.15s, opacity 0.15s;
+}
+button:hover:not(:disabled) {
+  border-color: var(--acc);
+  color: var(--acc);
+}
+button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.btn-primary {
+  background: var(--acc);
+  border-color: var(--acc);
+  color: #fff;
+}
+.btn-primary:hover:not(:disabled) {
+  color: #fff;
+  filter: brightness(1.08);
+}
+.btn-danger {
+  color: var(--bad);
+  border-color: rgba(248, 113, 113, 0.4);
+  background: var(--bad-soft);
+}
+.btn-danger:hover:not(:disabled) {
+  border-color: var(--bad);
+  color: var(--bad);
+}
+.btn-sm { padding: 3px 8px; font-size: 11.5px; }
+
+/* Overview */
+.overview-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+.goal-block { flex: 1 1 320px; min-width: 0; }
+.goal-title {
+  margin: 0;
+  font-size: 17px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+}
+.goal-line {
+  margin: 3px 0 0;
+  color: var(--fg-soft);
+  font-size: 13px;
+}
+.summary-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.threads-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 10px;
+}
+.thread-card {
+  background: var(--card-alt);
+  border: 1px solid var(--bd);
+  border-radius: 8px;
+  padding: 10px 12px;
+  min-width: 0;
+}
+.thread-card h3 {
+  margin: 0 0 2px;
+  font-size: 13.5px;
+  font-weight: 700;
+}
+.thread-card .thread-goal {
+  font-size: 12px;
+  color: var(--mut);
+  margin-bottom: 6px;
+}
+.thread-tasks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.thread-tasks li {
+  display: flex;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--fg-soft);
+  align-items: baseline;
+}
+.task-id {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--acc);
+  background: var(--acc-soft);
+  padding: 0 5px;
+  border-radius: 4px;
+  flex: none;
+}
+
+/* Message Board */
+#log {
+  height: 360px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  border: 1px solid var(--bd);
+  border-radius: 8px;
+  padding: 8px;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.post {
+  background: var(--card);
+  border: 1px solid var(--bd);
+  border-radius: 8px;
+  padding: 8px 10px;
+  min-width: 0;
+}
+.post-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.seq-badge {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--acc);
+  background: var(--acc-soft);
+  padding: 1px 6px;
+  border-radius: 5px;
+}
+.post-sender {
+  font-weight: 700;
+  font-size: 12.5px;
+  color: var(--fg);
+}
+.post-chan {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--mut);
+}
+.post-body {
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 13px;
+  color: var(--fg-soft);
+}
+.at {
+  background: var(--warn-soft);
+  color: var(--warn);
+  font-weight: 600;
+  border-radius: 4px;
+  padding: 0 4px;
+}
+.seq-ref {
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--acc);
+  font-weight: 600;
+}
+form#composer {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+form#composer input { flex: 1 1 auto; }
+
+/* Activity Transcript Drawer */
+#transcript-feed {
+  height: 360px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  border: 1px solid var(--bd);
+  border-radius: 8px;
+  padding: 8px;
+  background: var(--bg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.act-row {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr);
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--card);
+  border: 1px solid var(--bd);
+  font-size: 12.5px;
+}
+.act-ts {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--mut);
+  white-space: nowrap;
+}
+.act-kind {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--purple-soft);
+  color: var(--purple);
+  text-transform: lowercase;
+}
+.act-kind-tool, .act-kind-edit { background: var(--acc-soft); color: var(--acc); }
+.act-kind-shell { background: var(--warn-soft); color: var(--warn); }
+.act-kind-thought { background: var(--purple-soft); color: var(--purple); }
+.act-kind-error { background: var(--bad-soft); color: var(--bad); }
+.act-summary {
+  word-break: break-word;
+  color: var(--fg-soft);
+}
+
+/* Roster */
+.table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--bd);
+  border-radius: 8px;
+}
+table.roster-table {
+  border-collapse: collapse;
+  width: 100%;
+  min-width: 720px;
+}
+table.roster-table th, table.roster-table td {
+  border-bottom: 1px solid var(--bd);
+  padding: 8px 10px;
+  text-align: left;
+  vertical-align: middle;
+}
+table.roster-table th {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--mut);
+  background: var(--card-alt);
+}
+table.roster-table tr:last-child td { border-bottom: none; }
+table.roster-table tbody tr {
+  cursor: pointer;
+  transition: background 0.12s;
+}
+table.roster-table tbody tr:hover { background: var(--card-alt); }
+table.roster-table tbody tr.selected {
+  background: var(--acc-soft);
+}
+.model-control {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 210px;
+}
+.model-control input {
+  flex: 1 1 130px;
+  padding: 3px 7px;
+  font-size: 12px;
+  font-family: var(--mono);
+}
+.row-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+.activity-snippet {
+  max-width: 260px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: block;
+}
+
+/* PDD */
+.pdd-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.pdd-card {
+  background: var(--card-alt);
+  border: 1px solid var(--bd);
+  border-radius: 8px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pdd-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.pdd-id {
+  font-weight: 700;
+  font-family: var(--mono);
+  font-size: 13px;
+}
+.inv-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--fg-soft);
+}
+.inv-list li { margin-bottom: 2px; }
+.ok { color: var(--ok); font-weight: 600; }
+.bad { color: var(--bad); font-weight: 600; }
+
+/* Screenshots */
+#shots {
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+#shots figure {
+  margin: 0;
+  flex: 0 0 210px;
+  background: var(--card-alt);
+  border: 1px solid var(--bd);
+  border-radius: 8px;
+  padding: 6px;
+}
+#shots img {
+  width: 100%;
+  height: 126px;
+  object-fit: cover;
+  border: 1px solid var(--bd);
+  border-radius: 5px;
+  display: block;
+}
+figcaption {
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--fg-soft);
+  word-break: break-word;
+}
+
+.empty-state {
+  padding: 18px;
+  text-align: center;
+  color: var(--mut);
+  font-size: 12.5px;
+  border: 1px dashed var(--bd);
+  border-radius: 8px;
+}
+
+@media (max-width: 960px) {
+  main.grid { padding: 10px 12px 24px; gap: 12px; }
+  section[data-panel="overview"],
+  section[data-panel="board"],
+  section[data-panel="transcript"],
+  section[data-panel="roster"],
+  section[data-panel="pdd"],
+  section[data-panel="screenshots"] {
+    grid-column: span 12;
+  }
+  header.topbar { padding: 10px 12px; }
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true"></span>
+    <h1 id="title">swarm-runner</h1>
+  </div>
+  <div class="topbar-right">
+    <span id="stall-badge" class="pill pill-neutral">checking…</span>
+    <span id="conn" class="pill pill-warn"><span class="dot"></span><span>connecting…</span></span>
+    <button id="refresh-btn" type="button" class="btn-sm">Refresh</button>
+    <button id="theme" type="button" class="btn-sm">Theme</button>
+  </div>
+</header>
+
+<div id="toast" role="status" aria-live="polite"></div>
+
+<main class="grid">
+  <section class="panel" data-panel="overview">
+    <div class="panel-head">
+      <h2>Overview &amp; Plan</h2>
+      <div id="worker-summary" class="summary-pills"></div>
+    </div>
+    <div id="overview"><div class="empty-state">Awaiting coordinator plan (<code>swarm{action:"plan"}</code>)…</div></div>
+  </section>
+
+  <section class="panel" data-panel="board">
+    <div class="panel-head">
+      <h2>Message Board</h2>
+      <div class="panel-tools">
+        <label class="meta" for="chan">Channel</label>
+        <select id="chan" aria-label="Filter channel"></select>
+        <span id="post-count" class="pill pill-neutral">0 posts</span>
+      </div>
+    </div>
+    <div id="log" role="log" aria-live="polite"></div>
+    <form id="composer">
+      <input id="text" placeholder="Post as owner… use @name to wake a worker" autocomplete="off">
+      <button type="submit" class="btn-primary">Send</button>
+    </form>
+  </section>
+
+  <section class="panel" data-panel="transcript">
+    <div class="panel-head">
+      <h2>Worker Activity Transcript</h2>
+      <div class="panel-tools">
+        <select id="transcript-member" aria-label="Select worker transcript"></select>
+        <span id="transcript-count" class="pill pill-neutral">0/50</span>
+      </div>
+    </div>
+    <div id="transcript-feed" role="log" aria-live="polite"></div>
+  </section>
+
+  <section class="panel" data-panel="roster">
+    <div class="panel-head">
+      <h2>Worker Roster &amp; Live Controls</h2>
+      <span class="meta">Click any member row to inspect its live activity transcript</span>
+    </div>
+    <div class="table-wrap">
+      <table class="roster-table" id="roster"></table>
+    </div>
+  </section>
+
+  <section class="panel" data-panel="pdd">
+    <div class="panel-head">
+      <h2>PDD Specs &amp; Sign-Off</h2>
+      <span id="pdd-count" class="pill pill-neutral">0 specs</span>
+    </div>
+    <div id="pdd" class="pdd-list"></div>
+  </section>
+
+  <section class="panel" data-panel="screenshots">
+    <div class="panel-head">
+      <h2>Visual QA Screenshots</h2>
+      <span id="shots-count" class="pill pill-neutral">0 flagged</span>
+    </div>
+    <div id="shots"></div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+}[c]));
+
+const MAX_ACTIVITY = 50;
+
+let snap = { title: null, stall: null, members: [], channels: [], posts: [], pdd_specs: [], activity: {} };
+let currentPlan = null;
+let selectedMember = null;
+const modelDrafts = {};
+let toastTimer = null;
+
+// Theme persistence
+const root = document.documentElement;
+try {
+  const saved = localStorage.getItem('swarm-theme');
+  if (saved === 'dark' || saved === 'light') root.dataset.theme = saved;
+} catch (_) {}
+function updateThemeLabel() {
+  const isDark = root.dataset.theme
+    ? root.dataset.theme === 'dark'
+    : matchMedia('(prefers-color-scheme: dark)').matches;
+  $('theme').textContent = isDark ? 'Light Mode' : 'Dark Mode';
+}
+updateThemeLabel();
+$('theme').onclick = () => {
+  const isDark = root.dataset.theme
+    ? root.dataset.theme === 'dark'
+    : matchMedia('(prefers-color-scheme: dark)').matches;
+  const next = isDark ? 'light' : 'dark';
+  root.dataset.theme = next;
+  try { localStorage.setItem('swarm-theme', next); } catch (_) {}
+  updateThemeLabel();
+};
+
+function showToast(msg, kind) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.className = 'show ' + (kind === 'err' ? 'err' : 'ok');
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.className = ''; }, 4500);
+}
+
+function setConn(state) {
+  const el = $('conn');
+  if (state === 'live') {
+    el.className = 'pill pill-live';
+    el.innerHTML = '<span class="dot"></span><span>live</span>';
+  } else {
+    el.className = 'pill pill-warn';
+    el.innerHTML = '<span class="dot"></span><span>' + esc(state) + '</span>';
+  }
+}
+
+function stallLabel(stall) {
+  if (!stall) return { text: 'healthy', cls: 'pill-neutral' };
+  if (typeof stall === 'string') {
+    const low = stall.toLowerCase();
+    if (low.includes('completed')) return { text: 'completed', cls: 'pill-live' };
+    if (low.includes('healthy') || low.includes('no_workers')) return { text: stall.replace(/_/g, ' '), cls: 'pill-live' };
+    return { text: stall.replace(/_/g, ' '), cls: 'pill-warn' };
+  }
+  const key = stall.kind || stall.status || Object.keys(stall)[0] || 'active';
+  const low = String(key).toLowerCase();
+  if (low.includes('completed') || low.includes('healthy') || low.includes('noworkers') || low.includes('no_workers')) {
+    return { text: String(key).replace(/_/g, ' '), cls: 'pill-live' };
+  }
+  return { text: 'stall: ' + String(key).replace(/_/g, ' '), cls: 'pill-warn' };
+}
+
+function detectSignals(post) {
+  const tags = [];
+  const sig = post.signals || {};
+  const text = String(post.text || '');
+  const hasDone = Boolean(sig.done || sig.is_done || /(^|\s)\[done\]/i.test(text));
+  const hasStall = Boolean(sig.stall || sig.is_stall || /(^|\s)\[stall\]/i.test(text));
+  const hasQuota = Boolean(sig.quota || sig.is_quota || /(^|\s)\[quota\]/i.test(text));
+  if (hasDone) tags.push('<span class="pill badge signal-done">[done]</span>');
+  if (hasStall) tags.push('<span class="pill badge signal-stall">[stall]</span>');
+  if (hasQuota) tags.push('<span class="pill badge signal-quota">[quota]</span>');
+  return tags.join('');
+}
+
+function fmtBody(text) {
+  return esc(text)
+    .replace(/\[(done|stall|quota)\]/gi, (_, tag) => {
+      const k = tag.toLowerCase();
+      return `<span class="pill badge signal-${k}">[${k}]</span>`;
+    })
+    .replace(/(^|\s)(@[\w#-]+)/g, '$1<span class="at">$2</span>')
+    .replace(/(^|\s)(#\d+)\b/g, '$1<span class="seq-ref">$2</span>');
+}
+
+function renderSummary() {
+  const counts = { working: 0, waiting: 0, stopped: 0, killed: 0 };
+  for (const m of snap.members || []) {
+    if (counts[m.state] !== undefined) counts[m.state] += 1;
+  }
+  $('worker-summary').innerHTML = [
+    `<span class="pill state-working"><span class="dot"></span>${counts.working} working</span>`,
+    `<span class="pill state-waiting">${counts.waiting} waiting</span>`,
+    `<span class="pill state-stopped">${counts.stopped} stopped</span>`,
+    `<span class="pill state-killed">${counts.killed} killed</span>`
+  ].join('');
+
+  const sb = stallLabel(snap.stall);
+  const stEl = $('stall-badge');
+  stEl.className = 'pill ' + sb.cls;
+  stEl.textContent = sb.text;
+}
+
+function renderPlan(p) {
+  currentPlan = p;
+  if (!p || !p.goal) {
+    $('overview').innerHTML = '<div class="empty-state">Awaiting coordinator plan (<code>swarm{action:"plan"}</code>)…</div>';
+    return;
+  }
+  const tasks = p.tasks || {};
+  const threads = p.threads || [];
+  const threadsHtml = threads.length
+    ? '<div class="threads-grid">' + threads.map(t => {
+        const items = (t.tasks || []).map(id =>
+          `<li><span class="task-id">${esc(id)}</span><span>${esc(tasks[id] || '')}</span></li>`
+        ).join('');
+        return `<article class="thread-card">
+          <h3>${esc(t.title)}</h3>
+          <div class="thread-goal">${esc(t.goal)}</div>
+          <ul class="thread-tasks">${items || '<li class="meta">no tasks listed</li>'}</ul>
+        </article>`;
+      }).join('') + '</div>'
+    : '<div class="meta">No threads defined yet.</div>';
+
+  $('overview').innerHTML = `
+    <div class="overview-top">
+      <div class="goal-block">
+        <h3 class="goal-title">${esc(p.goal.title)}</h3>
+        <p class="goal-line">${esc(p.goal.line)}</p>
+      </div>
+      <span class="pill pill-acc">${threads.length} thread${threads.length === 1 ? '' : 's'} · ${Object.keys(tasks).length} task${Object.keys(tasks).length === 1 ? '' : 's'}</span>
+    </div>
+    <div style="margin-top:10px">${threadsHtml}</div>
+  `;
+}
+
+function postHtml(p) {
+  const ts = String(p.timestamp_utc || '').slice(11, 19);
+  return `<article class="post">
+    <div class="post-head">
+      <span class="seq-badge">#${esc(p.seq)}</span>
+      <span class="post-sender">@${esc(p.sender)}</span>
+      <span class="post-chan">[${esc(p.channel)}]</span>
+      <span class="meta mono">${esc(ts)}</span>
+      ${detectSignals(p)}
+    </div>
+    <div class="post-body">${fmtBody(p.text)}</div>
+  </article>`;
+}
+
+function renderChans() {
+  const cur = $('chan').value;
+  $('chan').innerHTML = '<option value="">all channels</option>' +
+    (snap.channels || []).map(c => `<option value="${esc(c.name)}">#${esc(c.name)}</option>`).join('');
+  $('chan').value = cur;
+}
+
+function renderLog() {
+  const c = $('chan').value;
+  const log = $('log');
+  const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 28;
+  const filtered = (snap.posts || []).filter(p => !c || p.channel === c);
+  $('post-count').textContent = `${filtered.length} post${filtered.length === 1 ? '' : 's'}`;
+  log.innerHTML = filtered.length
+    ? filtered.map(postHtml).join('')
+    : '<div class="empty-state">No board posts yet.</div>';
+  if (atBottom) log.scrollTop = log.scrollHeight;
+}
+
+function latestActivityText(memberName) {
+  const list = (snap.activity && snap.activity[memberName]) || [];
+  if (!list.length) return '';
+  const last = list[list.length - 1];
+  return `${last.kind}: ${last.summary}`;
+}
+
+function ensureSelectedMember() {
+  const names = new Set((snap.members || []).map(m => m.name));
+  for (const k of Object.keys(snap.activity || {})) names.add(k);
+  const ordered = Array.from(names);
+  if (!selectedMember || !names.has(selectedMember)) {
+    selectedMember = ordered.find(n => n !== 'coordinator') || ordered[0] || null;
+  }
+  const sel = $('transcript-member');
+  sel.innerHTML = ordered.length
+    ? ordered.map(n => `<option value="${esc(n)}">@${esc(n)}</option>`).join('')
+    : '<option value="">no workers</option>';
+  if (selectedMember) sel.value = selectedMember;
+}
+
+function renderTranscript() {
+  ensureSelectedMember();
+  const feed = $('transcript-feed');
+  if (!selectedMember) {
+    $('transcript-count').textContent = '0/50';
+    feed.innerHTML = '<div class="empty-state">Select a member to view live activity.</div>';
+    return;
+  }
+  const entries = (snap.activity && snap.activity[selectedMember]) || [];
+  $('transcript-count').textContent = `${entries.length}/${MAX_ACTIVITY}`;
+  const atBottom = feed.scrollTop + feed.clientHeight >= feed.scrollHeight - 28;
+  feed.innerHTML = entries.length
+    ? entries.map(e => {
+        const ts = String(e.timestamp_utc || '').slice(11, 19);
+        const kLow = String(e.kind || 'event').toLowerCase().replace(/[^a-z0-9_-]/g, '');
+        return `<div class="act-row">
+          <span class="act-ts">${esc(ts)}</span>
+          <span class="act-kind act-kind-${esc(kLow)}">${esc(e.kind)}</span>
+          <span class="act-summary">${esc(e.summary)}</span>
+        </div>`;
+      }).join('')
+    : `<div class="empty-state">No activity recorded yet for @${esc(selectedMember)}.</div>`;
+  if (atBottom) feed.scrollTop = feed.scrollHeight;
+}
+
+function renderRoster() {
+  ensureSelectedMember();
+  const rows = (snap.members || []).map(m => {
+    const isCoord = m.name === 'coordinator';
+    const isKilled = m.state === 'killed';
+    const isWorking = m.state === 'working';
+    const killDisabled = isCoord || isKilled;
+    const modelDisabled = isWorking || isKilled;
+    const draft = modelDrafts[m.name] !== undefined ? modelDrafts[m.name] : (m.model || '');
+    const selClass = m.name === selectedMember ? 'selected' : '';
+    const latest = latestActivityText(m.name);
+
+    return `<tr class="${selClass}" data-member="${esc(m.name)}">
+      <td><strong>@${esc(m.name)}</strong></td>
+      <td><span class="pill pill-neutral">${esc(m.role)}</span></td>
+      <td><span class="pill state-${esc(m.state)}">${esc(m.state)}</span></td>
+      <td>
+        <div class="model-control">
+          <input type="text" class="model-input" data-model-for="${esc(m.name)}" value="${esc(draft)}" ${modelDisabled ? 'disabled' : ''} placeholder="model id" aria-label="Model for ${esc(m.name)}">
+          <button type="button" class="btn-sm" data-action="model" data-worker="${esc(m.name)}" ${modelDisabled ? 'disabled' : ''}>Switch</button>
+        </div>
+      </td>
+      <td><span class="meta activity-snippet" data-activity-cell="${esc(m.name)}" title="${esc(latest)}">${esc(latest || '—')}</span></td>
+      <td>
+        <div class="row-actions">
+          <button type="button" class="btn-sm" data-action="inspect" data-worker="${esc(m.name)}">Transcript</button>
+          <button type="button" class="btn-sm btn-danger" data-action="kill" data-worker="${esc(m.name)}" ${killDisabled ? 'disabled' : ''}>Kill</button>
+        </div>
+      </td>
+    </tr>`;
+  }).join('');
+
+  $('roster').innerHTML = `<thead><tr>
+    <th>Member</th><th>Role</th><th>State</th><th>Model</th><th>Latest Activity</th><th>Controls</th>
+  </tr></thead><tbody>${rows || '<tr><td colspan="6" class="meta">No members registered</td></tr>'}</tbody>`;
+}
+
+function renderPdd() {
+  const specs = snap.pdd_specs || [];
+  $('pdd-count').textContent = `${specs.length} spec${specs.length === 1 ? '' : 's'}`;
+  if (!specs.length) {
+    $('pdd').innerHTML = '<div class="empty-state">No PDD specs submitted yet.</div>';
+    return;
+  }
+  $('pdd').innerHTML = specs.map(s => {
+    const signOffHtml = s.sign_off
+      ? `<span class="pill pill-live">✓ ${esc(s.sign_off.approver)} (${esc(s.sign_off.mode)})</span>`
+      : `<button type="button" class="btn-primary btn-sm" data-action="approve" data-spec="${esc(s.spec_id)}">Approve Invariants</button>`;
+
+    const lockHtml = s.locked_commit
+      ? `<span class="pill pill-purple mono">locked ${esc(s.locked_commit.slice(0, 8))}</span>`
+      : '<span class="pill pill-neutral">unlocked</span>';
+
+    const invs = (s.invariants_summary || []).length
+      ? '<ul class="inv-list">' + s.invariants_summary.map(i => `<li>${esc(i)}</li>`).join('') + '</ul>'
+      : '<div class="meta">No invariant summary recorded.</div>';
+
+    return `<article class="pdd-card">
+      <div class="pdd-top">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span class="pdd-id">${esc(s.spec_id)}</span>
+          ${s.tier ? `<span class="pill pill-acc">${esc(s.tier)}</span>` : ''}
+          ${lockHtml}
+        </div>
+        <div>${signOffHtml}</div>
+      </div>
+      ${invs}
+    </article>`;
+  }).join('');
+}
+
+function renderShots() {
+  const out = [];
+  for (const p of snap.posts || []) {
+    const list = (p.signals && p.signals.screenshots) || [];
+    list.forEach((f, i) => {
+      const shotUrl = BASE + `/api/screenshot/${esc(p.seq)}/${i}`;
+      out.push(`<figure>
+        <a href="${shotUrl}" target="_blank" rel="noopener">
+          <img loading="lazy" src="${shotUrl}" alt="${esc(f.caption)}">
+        </a>
+        <figcaption><span class="mono">#${esc(p.seq)}</span> <strong>@${esc(p.sender)}</strong>: ${esc(f.caption)}</figcaption>
+      </figure>`);
+    });
+  }
+  $('shots-count').textContent = `${out.length} flagged`;
+  $('shots').innerHTML = out.join('') || '<div class="empty-state" style="width:100%">No screenshots flagged yet.</div>';
+}
+
+const BASE = location.pathname.replace(/\/+$/, '');
+
+window.addEventListener('message', e => {
+  if (e.data && e.data.type === 'swarm_theme' && (e.data.theme === 'dark' || e.data.theme === 'light')) {
+    document.documentElement.setAttribute('data-theme', e.data.theme);
+  }
+});
+
+function renderAll() {
+  $('title').textContent = snap.title || 'swarm-runner';
+  renderSummary();
+  renderChans();
+  renderLog();
+  renderRoster();
+  renderTranscript();
+  renderPdd();
+  renderShots();
+}
+
+async function refresh() {
+  try {
+    const r = await fetch(BASE + '/board');
+    if (!r.ok) return;
+    snap = await r.json();
+    if (!snap.activity) snap.activity = {};
+    renderAll();
+  } catch (_) {}
+}
+
+async function fetchPlan() {
+  try {
+    const r = await fetch(BASE + '/api/plan');
+    if (!r.ok) return;
+    renderPlan(await r.json());
+  } catch (_) {}
+}
+
+async function killWorker(name) {
+  try {
+    const r = await fetch(BASE + '/api/workers/kill', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name })
+    });
+    if (r.ok) {
+      showToast(`Killed @${name}`, 'ok');
+      refresh();
+    } else {
+      showToast(`Kill failed for @${name}: ${await r.text()}`, 'err');
+    }
+  } catch (err) {
+    showToast(`Kill request error: ${err}`, 'err');
+  }
+}
+
+async function switchWorkerModel(name, model) {
+  if (!model || !model.trim()) {
+    showToast('Model name must not be empty', 'err');
+    return;
+  }
+  try {
+    const r = await fetch(BASE + '/api/workers/model', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name, model: model.trim() })
+    });
+    if (r.ok) {
+      delete modelDrafts[name];
+      showToast(`Switched @${name} to ${model.trim()}`, 'ok');
+      refresh();
+    } else {
+      showToast(`Model switch failed for @${name}: ${await r.text()}`, 'err');
+    }
+  } catch (err) {
+    showToast(`Model switch error: ${err}`, 'err');
+  }
+}
+
+$('refresh-btn').onclick = () => { refresh(); fetchPlan(); };
+$('chan').onchange = renderLog;
+$('transcript-member').onchange = () => {
+  selectedMember = $('transcript-member').value || null;
+  renderRoster();
+  renderTranscript();
+};
+
+$('composer').onsubmit = async e => {
+  e.preventDefault();
+  const text = $('text').value;
+  if (!text.trim()) return;
+  const r = await fetch(BASE + '/api/human/post', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ text, channel: $('chan').value || undefined })
+  });
+  if (r.ok) {
+    $('text').value = '';
+  } else {
+    showToast(`Post failed: ${await r.text()}`, 'err');
+  }
+};
+
+$('roster').addEventListener('input', e => {
+  const inp = e.target.closest('input[data-model-for]');
+  if (inp) modelDrafts[inp.dataset.modelFor] = inp.value;
+});
+
+$('roster').addEventListener('click', e => {
+  const killBtn = e.target.closest('button[data-action="kill"]');
+  if (killBtn) {
+    e.stopPropagation();
+    killWorker(killBtn.dataset.worker);
+    return;
+  }
+  const modelBtn = e.target.closest('button[data-action="model"]');
+  if (modelBtn) {
+    e.stopPropagation();
+    const name = modelBtn.dataset.worker;
+    const row = modelBtn.closest('tr');
+    const inp = row && row.querySelector('input[data-model-for]');
+    switchWorkerModel(name, inp ? inp.value : '');
+    return;
+  }
+  const inspectBtn = e.target.closest('button[data-action="inspect"]');
+  if (inspectBtn) {
+    e.stopPropagation();
+    selectedMember = inspectBtn.dataset.worker;
+    renderRoster();
+    renderTranscript();
+    return;
+  }
+  if (e.target.closest('input, button')) return;
+  const row = e.target.closest('tr[data-member]');
+  if (row) {
+    selectedMember = row.dataset.member;
+    renderRoster();
+    renderTranscript();
+  }
+});
+
+$('pdd').addEventListener('click', async e => {
+  const btn = e.target.closest('[data-action="approve"]');
+  if (!btn) return;
+  const r = await fetch(BASE + '/api/pdd/approve', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ spec_id: btn.dataset.spec })
+  });
+  if (r.ok) {
+    showToast(`Approved invariants for ${btn.dataset.spec}`, 'ok');
+    refresh();
+  } else {
+    showToast(`Approve failed: ${await r.text()}`, 'err');
+  }
+});
+
+function appendLiveActivity(member, kind, summary) {
+  if (!snap.activity) snap.activity = {};
+  const list = snap.activity[member] || (snap.activity[member] = []);
+  list.push({ kind, summary, timestamp_utc: new Date().toISOString() });
+  while (list.length > MAX_ACTIVITY) list.shift();
+  const cell = document.querySelector(`[data-activity-cell="${CSS.escape(member)}"]`);
+  if (cell) {
+    const txt = `${kind}: ${summary}`;
+    cell.textContent = txt;
+    cell.title = txt;
+  }
+  if (!selectedMember) {
+    selectedMember = member;
+    ensureSelectedMember();
+  }
+  if (selectedMember === member) renderTranscript();
+}
+
+function connect() {
+  const ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + BASE + '/ws');
+  ws.onopen = () => { setConn('live'); refresh(); fetchPlan(); };
+  ws.onclose = () => { setConn('reconnecting…'); setTimeout(connect, 2000); };
+  ws.onmessage = m => {
+    let ev;
+    try { ev = JSON.parse(m.data); } catch (_) { return; }
+    if (ev.type === 'worker_activity') {
+      appendLiveActivity(ev.member, ev.kind, ev.summary);
+      return;
+    }
+    if (ev.type === 'plan_updated') {
+      renderPlan(ev.plan);
+      return;
+    }
+    if (ev.type === 'post_created') {
+      if (!snap.posts.some(p => p.seq === ev.post.seq)) snap.posts.push(ev.post);
+      renderLog();
+      renderShots();
+      return;
+    }
+    refresh();
+  };
+}
+
+refresh();
+fetchPlan();
+connect();
+</script>
+</body>
+</html>

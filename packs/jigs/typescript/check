@@ -1,0 +1,214 @@
+#!/bin/sh
+# TypeScript/Web jig check [--mode fast|full] [--base <sha>] <dir>
+# Exit codes: 0 = pass, 1 = code/type/lint/test failure, 2 = missing tool or invalid args.
+set -u
+
+base=""
+mode="${SWARM_CHECK_MODE:-full}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --base)
+      if [ "$#" -lt 2 ]; then
+        echo "usage: check [--mode fast|full] [--base <sha>] <dir>"
+        exit 2
+      fi
+      base="$2"
+      shift 2
+      ;;
+    --base=*)
+      base="${1#--base=}"
+      shift
+      ;;
+    --mode)
+      if [ "$#" -lt 2 ]; then
+        echo "usage: check [--mode fast|full] [--base <sha>] <dir>"
+        exit 2
+      fi
+      mode="$2"
+      shift 2
+      ;;
+    --mode=*)
+      mode="${1#--mode=}"
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+case "$mode" in
+  fast|full) ;;
+  *)
+    echo "typescript jig: invalid --mode '$mode' (expected 'fast' or 'full')"
+    exit 2
+    ;;
+esac
+
+dir="${1:-.}"
+
+if [ ! -d "$dir" ]; then
+  echo "typescript jig: target directory '$dir' does not exist"
+  exit 2
+fi
+dir=$(cd "$dir" && pwd)
+
+if [ -n "$base" ]; then
+  if ! git -C "$dir" rev-parse --verify "${base}^{commit}" >/dev/null 2>&1; then
+    echo "typescript jig: --base '$base' does not resolve"
+    exit 2
+  fi
+fi
+
+# Auto-detect package manager from lockfiles, falling back to PATH / npm.
+if [ -f "$dir/bun.lockb" ] || [ -f "$dir/bun.lock" ]; then
+  pm="bun"
+elif [ -f "$dir/pnpm-lock.yaml" ]; then
+  pm="pnpm"
+elif [ -f "$dir/yarn.lock" ]; then
+  pm="yarn"
+elif command -v npm >/dev/null 2>&1; then
+  pm="npm"
+elif command -v bun >/dev/null 2>&1; then
+  pm="bun"
+elif command -v pnpm >/dev/null 2>&1; then
+  pm="pnpm"
+elif command -v yarn >/dev/null 2>&1; then
+  pm="yarn"
+else
+  pm="npm"
+fi
+
+if ! command -v "$pm" >/dev/null 2>&1; then
+  echo "typescript jig: missing required package manager '$pm'"
+  exit 2
+fi
+
+has_pkg_script() {
+  script_name="$1"
+  pkg_file="$dir/package.json"
+  if [ ! -f "$pkg_file" ]; then
+    return 1
+  fi
+  if command -v node >/dev/null 2>&1; then
+    node -e '
+      const fs = require("fs");
+      try {
+        const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+        const val = pkg && pkg.scripts && pkg.scripts[process.argv[2]];
+        process.exit(typeof val === "string" && val.trim().length > 0 ? 0 : 1);
+      } catch (_) {
+        process.exit(1);
+      }
+    ' "$pkg_file" "$script_name" >/dev/null 2>&1
+    return $?
+  fi
+  if command -v bun >/dev/null 2>&1; then
+    bun -e '
+      const fs = require("fs");
+      try {
+        const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+        const val = pkg && pkg.scripts && pkg.scripts[process.argv[2]];
+        process.exit(typeof val === "string" && val.trim().length > 0 ? 0 : 1);
+      } catch (_) {
+        process.exit(1);
+      }
+    ' "$pkg_file" "$script_name" >/dev/null 2>&1
+    return $?
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        pkg = json.load(fh)
+    val = (pkg.get("scripts") or {}).get(sys.argv[2])
+    sys.exit(0 if isinstance(val, str) and val.strip() else 1)
+except Exception:
+    sys.exit(1)
+' "$pkg_file" "$script_name" >/dev/null 2>&1
+    return $?
+  fi
+  grep -Eq "\"${script_name}\"[[:space:]]*:[[:space:]]*\"[^\"]+\"" "$pkg_file"
+}
+
+failed=""
+
+run_step() {
+  label="$1"
+  shift
+  if ! out=$(cd "$dir" && CI=true "$@" 2>&1 </dev/null); then
+    echo "typescript jig: ${label} failed:"
+    printf '%s\n' "$out" | tail -n 40
+    failed=1
+  fi
+}
+
+# 1 + 2. Run independent Typecheck and Lint steps in parallel when both exist.
+tmp_dir=$(mktemp -d 2>/dev/null || mktemp -d -t swarm_ts_jig)
+trap 'rm -rf "$tmp_dir"' EXIT
+
+tc_label=""
+tc_pid=""
+if has_pkg_script "typecheck"; then
+  tc_label="${pm} run typecheck"
+  (cd "$dir" && CI=true "$pm" run typecheck >"$tmp_dir/tc.out" 2>&1 </dev/null) &
+  tc_pid=$!
+elif has_pkg_script "type-check"; then
+  tc_label="${pm} run type-check"
+  (cd "$dir" && CI=true "$pm" run type-check >"$tmp_dir/tc.out" 2>&1 </dev/null) &
+  tc_pid=$!
+elif [ -f "$dir/tsconfig.json" ]; then
+  if [ -x "$dir/node_modules/.bin/tsc" ]; then
+    tc_label="tsc --noEmit"
+    (cd "$dir" && CI=true "$dir/node_modules/.bin/tsc" --noEmit >"$tmp_dir/tc.out" 2>&1 </dev/null) &
+    tc_pid=$!
+  elif command -v tsc >/dev/null 2>&1; then
+    tc_label="tsc --noEmit"
+    (cd "$dir" && CI=true tsc --noEmit >"$tmp_dir/tc.out" 2>&1 </dev/null) &
+    tc_pid=$!
+  fi
+fi
+
+lint_pid=""
+if has_pkg_script "lint"; then
+  (cd "$dir" && CI=true "$pm" run lint >"$tmp_dir/lint.out" 2>&1 </dev/null) &
+  lint_pid=$!
+fi
+
+if [ -n "$tc_pid" ]; then
+  if ! wait "$tc_pid"; then
+    echo "typescript jig: ${tc_label} failed:"
+    tail -n 40 "$tmp_dir/tc.out"
+    failed=1
+  fi
+fi
+
+if [ -n "$lint_pid" ]; then
+  if ! wait "$lint_pid"; then
+    echo "typescript jig: ${pm} run lint failed:"
+    tail -n 40 "$tmp_dir/lint.out"
+    failed=1
+  fi
+fi
+
+if [ "$mode" = "full" ]; then
+  # 3. Test (optional project script)
+  if has_pkg_script "test"; then
+    run_step "${pm} run test" "$pm" run test
+  fi
+
+  # 4. Build (optional project script — catches bundler/SSR/asset breakages missed by tsc --noEmit)
+  if has_pkg_script "build"; then
+    run_step "${pm} run build" "$pm" run build
+  fi
+fi
+
+if [ -n "$failed" ]; then
+  exit 1
+fi
+exit 0

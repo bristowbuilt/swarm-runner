@@ -1,0 +1,474 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use chrono::Utc;
+use tokio::sync::watch;
+use uuid::Uuid;
+
+use crate::adapters::broker::SwarmBroker;
+use crate::adapters::drivers::TurnExecutor;
+use crate::adapters::hub::SwarmHub;
+use crate::adapters::hub::store::AdvisorStore;
+use crate::adapters::hub::types::{
+    ActiveSwarm, HubError, HubEvent, RegisteredRepo, RunRecord, truncate_chars,
+};
+use crate::core::advisor::{
+    BriefProposal, BriefStatus, compose_swarm_goal, validate_brief_proposal,
+};
+use crate::core::campaign::{
+    MAX_CAMPAIGN_TICKETS, MIN_CAMPAIGN_TICKETS, ValidatedCampaign, validate_and_build_campaign,
+};
+use crate::core::error::CoreError;
+use crate::core::linear::SwarmLifecycleEvent;
+use crate::core::types::{
+    CampaignTrack, CampaignTrackStatus, MemberName, PlanGoal, PlanThread, ProofTier, SwarmPlan,
+};
+
+impl<E: TurnExecutor + 'static> SwarmHub<E> {
+    /// Launches a swarm directly from a Brief Preview card (supporting inline edits to
+    /// `title`, `goal`, and `proof_tier`). Enforces at most 1 active swarm per repo while
+    /// allowing unlimited concurrent repos.
+    pub fn launch_brief(
+        self: &Arc<Self>,
+        repo_id: &str,
+        brief_id: &str,
+        title_override: Option<String>,
+        goal_override: Option<String>,
+        proof_tier_override: Option<ProofTier>,
+    ) -> Result<RunRecord, HubError> {
+        let (repo, store) = self.open_store(repo_id)?;
+        let brief = store.get_brief_proposal(brief_id)?;
+        let title = title_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(brief.title);
+        let goal = goal_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(brief.goal);
+        let proof_tier = proof_tier_override.unwrap_or(brief.proof_tier);
+        validate_brief_proposal(&title, &goal)?;
+
+        let synthesized_goal = compose_swarm_goal(&title, &goal, &brief.locked_decisions);
+        let rec = self.launch_swarm_direct_with_mode(
+            repo_id,
+            &repo,
+            &title,
+            &synthesized_goal,
+            proof_tier,
+            brief.workflow_mode,
+        )?;
+
+        let updated =
+            store.update_brief_launched(brief_id, &title, &goal, proof_tier, &rec.run_id)?;
+        super::github_pr::attach_run_to_brief_issue_link(&store, brief_id, &rec.run_id);
+        self.emit(HubEvent::BriefUpdated {
+            repo_id: repo_id.to_owned(),
+            brief: updated,
+        });
+        spawn_linear_launch_sync(
+            Arc::clone(self),
+            repo_id.to_owned(),
+            rec.run_id.clone(),
+            title,
+            vec![brief_id.to_owned()],
+            "Swarm launched from brief.",
+        );
+        Ok(rec)
+    }
+
+    /// Launches a validated multi-ticket campaign atomically from 2..=16 pending brief proposals
+    /// under a single active swarm run.
+    pub fn launch_brief_group(
+        self: &Arc<Self>,
+        repo_id: &str,
+        brief_ids: &[String],
+        title_override: Option<String>,
+        depends_on: Option<BTreeMap<String, Vec<String>>>,
+    ) -> Result<RunRecord, HubError> {
+        let (repo, store) = self.open_store(repo_id)?;
+        // Hold the active-swarm guard across validation and launch so self-update mutual exclusion
+        // and max-1 active swarm per repo are mechanically enforced with zero TOCTOU race.
+        let active_guard = self.acquire_launch_slot(repo_id, &repo.name)?;
+
+        let briefs = validate_and_load_campaign_briefs(&store, brief_ids)?;
+        let clean_title = title_override.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        });
+        let deps_map = depends_on.unwrap_or_default();
+        let campaign = validate_and_build_campaign(&briefs, clean_title.as_deref(), &deps_map)?;
+
+        self.finish_campaign_launch(repo_id, &repo, &store, active_guard, &briefs, &campaign)
+    }
+
+    pub(in crate::adapters::hub) fn finish_campaign_launch(
+        self: &Arc<Self>,
+        repo_id: &str,
+        repo: &RegisteredRepo,
+        store: &AdvisorStore,
+        mut active_guard: std::sync::MutexGuard<'_, HashMap<String, ActiveSwarm>>,
+        briefs: &[BriefProposal],
+        campaign: &ValidatedCampaign,
+    ) -> Result<RunRecord, HubError> {
+        if self.is_update_in_progress() {
+            return Err(HubError::SelfUpdateConflict(
+                "cannot launch or resume a swarm while a self-update is in progress".to_owned(),
+            ));
+        }
+        let run_id = format!(
+            "run-{}-{}",
+            Utc::now().format("%Y%m%d-%H%M%S"),
+            &Uuid::new_v4().to_string()[..4]
+        );
+        let repo_path = PathBuf::from(&repo.path);
+        let run_dir = repo_path.join(".swarm/runs").join(&run_id);
+        let workflow_mode = campaign.workflow_mode();
+
+        let setup_res: Result<(Arc<SwarmBroker>, String, RunRecord, Vec<BriefProposal>), HubError> =
+            (|| {
+                let (broker, coord_token) =
+                    SwarmBroker::open_for_hub(repo_path.clone(), run_dir.clone(), &self.hub_home)?;
+                broker.set_proof_tier(campaign.proof_tier)?;
+                broker.set_workflow_mode(workflow_mode)?;
+                let coordinator = MemberName::coordinator();
+                broker.set_title(&coordinator, &campaign.title)?;
+                for ticket in &campaign.tickets {
+                    broker.create_channel(&coordinator, &ticket.channel, &ticket.title)?;
+                }
+                broker.set_tickets(&campaign.run_tickets())?;
+                let initial_plan = build_campaign_initial_plan(campaign);
+                broker.set_plan(&coordinator, initial_plan)?;
+                let broker = Arc::new(broker);
+
+                let started_at_utc = Utc::now().to_rfc3339();
+                let gh_binding = store.get_repo_integrations().ok().and_then(|c| c.github);
+                let effective_goal = super::github_pr::augment_goal_for_pr_per_swarm(
+                    &campaign.composed_goal,
+                    gh_binding.as_ref(),
+                    &run_id,
+                    &campaign.title,
+                );
+                let rec = RunRecord {
+                    run_id: run_id.clone(),
+                    title: campaign.title.clone(),
+                    goal: effective_goal,
+                    run_dir: run_dir.to_string_lossy().into_owned(),
+                    proof_tier: campaign.proof_tier,
+                    workflow_mode,
+                    status: "running".to_owned(),
+                    started_at_utc,
+                    finished_at_utc: None,
+                    summary: String::new(),
+                };
+                let updated_briefs = store.record_campaign_launch(&rec, briefs)?;
+                for brief in briefs {
+                    super::github_pr::attach_run_to_brief_issue_link(store, &brief.id, &run_id);
+                }
+                Ok((broker, coord_token, rec, updated_briefs))
+            })();
+
+        let (broker, coord_token, rec, updated_briefs) = setup_res.inspect_err(|_| {
+            let _ = fs::remove_dir_all(&run_dir);
+        })?;
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        active_guard.insert(
+            repo_id.to_owned(),
+            ActiveSwarm {
+                run_id: rec.run_id.clone(),
+                title: rec.title.clone(),
+                broker: Arc::clone(&broker),
+                shutdown_tx,
+                started_at_utc: rec.started_at_utc.clone(),
+            },
+        );
+        drop(active_guard);
+
+        for brief in updated_briefs {
+            self.emit(HubEvent::BriefUpdated {
+                repo_id: repo_id.to_owned(),
+                brief,
+            });
+        }
+        self.emit(HubEvent::SwarmStatusChanged {
+            repo_id: repo_id.to_owned(),
+            run_id: rec.run_id.clone(),
+            status: "running".to_owned(),
+        });
+        self.emit(HubEvent::ReposUpdated);
+
+        self.spawn_swarm_lifecycle(
+            repo_id.to_owned(),
+            rec.clone(),
+            broker,
+            coord_token,
+            shutdown_rx,
+            false,
+        );
+        let brief_ids: Vec<String> = briefs.iter().map(|b| b.id.clone()).collect();
+        spawn_linear_launch_sync(
+            Arc::clone(self),
+            repo_id.to_owned(),
+            rec.run_id.clone(),
+            rec.title.clone(),
+            brief_ids,
+            "Batch campaign launched.",
+        );
+        Ok(rec)
+    }
+}
+
+fn spawn_linear_launch_sync<E: TurnExecutor + 'static>(
+    hub: Arc<SwarmHub<E>>,
+    repo_id: String,
+    run_id: String,
+    run_title: String,
+    brief_ids: Vec<String>,
+    summary: &'static str,
+) {
+    tokio::spawn(async move {
+        hub.sync_linear_lifecycle_for_run(
+            &repo_id,
+            &run_id,
+            &run_title,
+            &brief_ids,
+            SwarmLifecycleEvent::Launched,
+            summary,
+        )
+        .await;
+    });
+}
+
+fn validate_and_load_campaign_briefs(
+    store: &AdvisorStore,
+    brief_ids: &[String],
+) -> Result<Vec<BriefProposal>, HubError> {
+    if !(MIN_CAMPAIGN_TICKETS..=MAX_CAMPAIGN_TICKETS).contains(&brief_ids.len()) {
+        return Err(HubError::Core(CoreError::InvalidConfig(format!(
+            "multi-ticket campaign requires {MIN_CAMPAIGN_TICKETS}..={MAX_CAMPAIGN_TICKETS} briefs, got {}",
+            brief_ids.len()
+        ))));
+    }
+    let mut seen = HashSet::with_capacity(brief_ids.len());
+    for raw_id in brief_ids {
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty() {
+            return Err(HubError::Core(CoreError::InvalidConfig(
+                "brief_ids must not contain empty entries".to_owned(),
+            )));
+        }
+        if !seen.insert(trimmed) {
+            return Err(HubError::Core(CoreError::InvalidConfig(format!(
+                "duplicate brief_id '{trimmed}' in campaign launch request"
+            ))));
+        }
+    }
+
+    let mut briefs = Vec::with_capacity(brief_ids.len());
+    for raw_id in brief_ids {
+        briefs.push(store.get_brief_proposal(raw_id.trim())?);
+    }
+    for brief in &briefs {
+        if brief.status != BriefStatus::Pending {
+            return Err(HubError::Core(CoreError::InvalidConfig(format!(
+                "brief '{}' is not pending (status: {:?})",
+                brief.id, brief.status
+            ))));
+        }
+    }
+    Ok(briefs)
+}
+
+fn build_campaign_initial_plan(campaign: &ValidatedCampaign) -> SwarmPlan {
+    let tasks: BTreeMap<String, String> = campaign
+        .tickets
+        .iter()
+        .map(|t| (t.ticket_id.clone(), t.title.clone()))
+        .collect();
+    let threads: Vec<PlanThread> = campaign
+        .tickets
+        .iter()
+        .map(|t| PlanThread {
+            id: t.channel.clone(),
+            title: format!("{}: {}", t.ticket_id.to_ascii_uppercase(), t.title),
+            goal: truncate_chars(t.goal.lines().next().unwrap_or(&t.title), 140),
+            tasks: vec![t.ticket_id.clone()],
+        })
+        .collect();
+    let tracks: Vec<CampaignTrack> = campaign
+        .tickets
+        .iter()
+        .map(|t| CampaignTrack {
+            ticket_id: t.ticket_id.clone(),
+            brief_id: t.brief_id.clone(),
+            title: t.title.clone(),
+            channel: t.channel.clone(),
+            status: CampaignTrackStatus::Spec,
+            workers: Vec::new(),
+            spec_id: Some(t.spec_id.clone()),
+            depends_on: t.depends_on.clone(),
+        })
+        .collect();
+    SwarmPlan {
+        goal: PlanGoal {
+            title: campaign.title.clone(),
+            line: format!("Multi-ticket campaign ({} tickets)", campaign.tickets.len()),
+        },
+        tasks,
+        threads,
+        tracks,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::atomic::Ordering;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::adapters::drivers::{BoxTurnFuture, TurnOutcome, TurnRequest};
+
+    #[derive(Debug, Default)]
+    struct NoopExecutor;
+
+    impl TurnExecutor for NoopExecutor {
+        fn execute_turn(&self, _req: TurnRequest) -> BoxTurnFuture<'_> {
+            Box::pin(async move {
+                Ok(TurnOutcome {
+                    session_id: Some("coord-self-update-test".to_owned()),
+                    final_text: "end_turn".to_owned(),
+                    quota_exhausted: false,
+                })
+            })
+        }
+    }
+
+    fn init_git_repo(dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+        fs::create_dir_all(dir)?;
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "seam-test@local"][..],
+            &["config", "user.name", "Seam Test"][..],
+        ] {
+            let st = Command::new("git").args(args).current_dir(dir).status()?;
+            assert!(st.success());
+        }
+        fs::write(dir.join("README.md"), "# self-update mutex test\n")?;
+        for args in [&["add", "."][..], &["commit", "-q", "-m", "init"][..]] {
+            let st = Command::new("git").args(args).current_dir(dir).status()?;
+            assert!(st.success());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn self_update_in_progress_blocks_all_swarm_launch_and_resume_paths()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let repo_dir = tmp.path().join("repo-mutex");
+        init_git_repo(&repo_dir)?;
+
+        // A saved model setting, so launching does not probe the agent tools installed here.
+        crate::adapters::config::save_global_models_config(
+            &tmp.path().join("hub-home"),
+            &crate::core::providers::ModelsConfig::default(),
+        )?;
+        let hub = Arc::new(SwarmHub::open(
+            tmp.path().join("hub-home"),
+            Arc::new(NoopExecutor),
+        )?);
+        let reg = hub.register_repo(&repo_dir)?;
+
+        // Seed two pending briefs for single-brief & campaign launch checks.
+        let b1 = hub.create_brief_proposal(
+            &reg.id,
+            "Ticket Alpha",
+            "Implement alpha feature",
+            &[],
+            ProofTier::Stateful,
+        )?;
+        let b2 = hub.create_brief_proposal(
+            &reg.id,
+            "Ticket Beta",
+            "Implement beta feature",
+            &[],
+            ProofTier::Stateful,
+        )?;
+
+        // Seed an interrupted run with a real persisted board so resume_run would otherwise succeed.
+        let seed_run_id = "run-interrupted-seed";
+        let seed_run_dir = repo_dir.join(".swarm/runs").join(seed_run_id);
+        let (_seed_broker, _) =
+            SwarmBroker::open_for_hub(repo_dir.clone(), seed_run_dir.clone(), hub.hub_home())?;
+        let store = AdvisorStore::open(&repo_dir)?;
+        store.upsert_run_record(&RunRecord {
+            run_id: seed_run_id.to_owned(),
+            title: "Interrupted Run".to_owned(),
+            goal: "Resume me".to_owned(),
+            run_dir: seed_run_dir.to_string_lossy().into_owned(),
+            proof_tier: ProofTier::Stateful,
+            workflow_mode: crate::core::types::WorkflowMode::Standard,
+            status: "interrupted".to_owned(),
+            started_at_utc: Utc::now().to_rfc3339(),
+            finished_at_utc: Some(Utc::now().to_rfc3339()),
+            summary: "Interrupted for test".to_owned(),
+        })?;
+
+        // Hold the atomic self-update lock and verify every launch/resume entrypoint fails closed.
+        hub.update_in_progress.store(true, Ordering::SeqCst);
+
+        let direct_res =
+            hub.launch_swarm_direct(&reg.id, &reg, "Direct", "Direct goal", ProofTier::Stateful);
+        assert!(
+            matches!(direct_res, Err(HubError::SelfUpdateConflict(_))),
+            "expected SelfUpdateConflict from launch_swarm_direct, got: {direct_res:?}"
+        );
+
+        let brief_res = hub.launch_brief(&reg.id, &b1.id, None, None, None);
+        assert!(
+            matches!(brief_res, Err(HubError::SelfUpdateConflict(_))),
+            "expected SelfUpdateConflict from launch_brief, got: {brief_res:?}"
+        );
+
+        let resume_res = hub.resume_run(&reg.id, seed_run_id);
+        assert!(
+            matches!(resume_res, Err(HubError::SelfUpdateConflict(_))),
+            "expected SelfUpdateConflict from resume_run, got: {resume_res:?}"
+        );
+
+        let campaign_res =
+            hub.launch_brief_group(&reg.id, &[b1.id.clone(), b2.id.clone()], None, None);
+        assert!(
+            matches!(campaign_res, Err(HubError::SelfUpdateConflict(_))),
+            "expected SelfUpdateConflict from launch_brief_group, got: {campaign_res:?}"
+        );
+
+        // Zero side effects while rejected: no active swarm, briefs remain pending, run stays interrupted.
+        assert!(!hub.has_active_swarm(&reg.id));
+        assert_eq!(hub.active_swarm_count(), 0);
+        assert_eq!(
+            store.get_brief_proposal(&b1.id)?.status,
+            BriefStatus::Pending
+        );
+        assert_eq!(
+            store.get_brief_proposal(&b2.id)?.status,
+            BriefStatus::Pending
+        );
+        let runs = store.list_run_records()?;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "interrupted");
+
+        // Releasing the self-update lock restores normal launching cleanly.
+        hub.update_in_progress.store(false, Ordering::SeqCst);
+        let launched =
+            hub.launch_swarm_direct(&reg.id, &reg, "Direct After", "Goal", ProofTier::Stateful)?;
+        assert_eq!(launched.status, "running");
+        assert!(hub.has_active_swarm(&reg.id));
+        hub.stop_active_swarm(&reg.id)?;
+        Ok(())
+    }
+}

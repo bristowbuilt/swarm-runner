@@ -1,0 +1,342 @@
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::adapters::config::{CacheConfig, ProjectConfig};
+use crate::adapters::jigs::{CheckStatus, JigStepReport};
+use crate::adapters::packs_loader::PacksLoader;
+use crate::adapters::worktree_cache;
+use crate::core::check_mode::CheckMode;
+
+/// Default time limit for one check command; a deadlocked test must not hold a worker forever.
+const DEFAULT_CHECK_TIMEOUT_SECS: u64 = 30 * 60;
+/// `exit_code` of a check step that was killed at its time limit (real exit codes are 0..=255).
+pub(crate) const CHECK_TIMED_OUT_EXIT: i32 = -1;
+
+/// Time limit for one check command; `SWARM_CHECK_TIMEOUT_SECS` overrides it (`0` disables).
+pub(crate) fn check_timeout() -> Option<Duration> {
+    let secs = std::env::var("SWARM_CHECK_TIMEOUT_SECS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_CHECK_TIMEOUT_SECS);
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
+
+/// Whether a check gets its own process group, so the time limit can kill everything it started.
+/// Not when a person runs it from a terminal: a process group of its own is outside the
+/// terminal's foreground group, and Ctrl-C would leave the check and its `cargo` running.
+fn check_gets_own_group() -> bool {
+    !std::io::IsTerminal::is_terminal(&std::io::stdin())
+}
+
+/// Like [`Command::output`], but kills the command once `limit` passes and returns `Ok(None)`.
+/// With `own_group` the command runs in its own process group and everything it started is
+/// killed with it; without, only the command itself is.
+fn output_within(
+    cmd: &mut Command,
+    limit: Option<Duration>,
+    own_group: bool,
+) -> std::io::Result<Option<Output>> {
+    let Some(limit) = limit else {
+        return cmd.output().map(Some);
+    };
+    #[cfg(unix)]
+    if own_group {
+        std::os::unix::process::CommandExt::process_group(cmd, 0);
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let deadline = Instant::now() + limit;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(Some(Output {
+                status,
+                stdout: stdout.join().unwrap_or_default(),
+                stderr: stderr.join().unwrap_or_default(),
+            }));
+        }
+        if Instant::now() >= deadline {
+            // Kill the whole group so a test binary started by the script dies with it. The
+            // pipe readers end once it is gone.
+            #[cfg(unix)]
+            if own_group {
+                let _ = Command::new("kill")
+                    .args(["-s", "KILL", "--", &format!("-{}", child.id())])
+                    .status();
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Runs `command` with `sh -c` in `dir`, with the same shared build cache a check gets;
+/// `Ok(None)` when it was killed at `limit`.
+pub(crate) fn run_shell_within_limit(
+    command: &str,
+    dir: &Path,
+    cache: &CacheConfig,
+    limit: Option<Duration>,
+) -> std::io::Result<Option<Output>> {
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c").arg(command).current_dir(dir);
+    worktree_cache::apply_build_cache_env(&mut cmd, Some(cache), dir);
+    output_within(&mut cmd, limit, check_gets_own_group())
+}
+
+fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    })
+}
+
+fn timed_out_step(name: String, limit: Option<Duration>) -> JigStepReport {
+    JigStepReport {
+        name,
+        status: CheckStatus::CodeFailure,
+        exit_code: CHECK_TIMED_OUT_EXIT,
+        output: format!(
+            "check timed out after {}s and was killed (SWARM_CHECK_TIMEOUT_SECS)",
+            limit.unwrap_or_default().as_secs()
+        ),
+    }
+}
+
+/// Executes configured jig scripts (in parallel when multiple jigs are active) and oracle commands
+/// with `SWARM_CHECK_MODE` + `--mode` and optional shared build-cache environment variables.
+pub(super) fn run_configured_jigs(
+    target: &Path,
+    config: &ProjectConfig,
+    packs: &PacksLoader,
+    base_sha: Option<&str>,
+    mode: CheckMode,
+) -> Vec<JigStepReport> {
+    let resolved_jigs: Vec<(&str, PathBuf)> = config
+        .project
+        .jigs
+        .iter()
+        .filter_map(|name| {
+            packs
+                .resolve_jig_check_script(target, &config.oracle.extra_jig_dirs, name)
+                .map(|script| (name.as_str(), script))
+        })
+        .collect();
+
+    let mut steps = if resolved_jigs.len() > 1 {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = resolved_jigs
+                .iter()
+                .map(|(jig_name, script)| {
+                    scope.spawn(move || {
+                        execute_jig_script(jig_name, script, target, base_sha, mode, config)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| JigStepReport {
+                        name: "jig:panic".to_owned(),
+                        status: CheckStatus::CodeFailure,
+                        exit_code: 1,
+                        output: "jig worker thread panicked".to_owned(),
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+    } else {
+        resolved_jigs
+            .iter()
+            .map(|(jig_name, script)| {
+                execute_jig_script(jig_name, script, target, base_sha, mode, config)
+            })
+            .collect()
+    };
+
+    for cmd_str in &config.oracle.extra_checks {
+        steps.push(execute_shell_check("oracle", cmd_str, target, mode, config));
+    }
+
+    steps
+}
+
+fn execute_jig_script(
+    jig_name: &str,
+    script: &Path,
+    target: &Path,
+    base_sha: Option<&str>,
+    mode: CheckMode,
+    config: &ProjectConfig,
+) -> JigStepReport {
+    let mut cmd = Command::new("sh");
+    cmd.arg(script);
+    cmd.arg("--mode").arg(mode.as_str());
+    if let Some(sha) = base_sha {
+        cmd.arg("--base").arg(sha);
+    }
+    cmd.arg(target);
+    cmd.env("SWARM_CHECK_MODE", mode.as_str());
+    worktree_cache::apply_build_cache_env(&mut cmd, Some(&config.cache), target);
+
+    let limit = check_timeout();
+    match output_within(&mut cmd, limit, check_gets_own_group()) {
+        Ok(None) => timed_out_step(format!("jig:{jig_name}"), limit),
+        Ok(Some(out)) => {
+            let code = out.status.code().unwrap_or(1);
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let status = match code {
+                0 => CheckStatus::Pass,
+                2 => CheckStatus::MissingTool,
+                _ => CheckStatus::CodeFailure,
+            };
+            JigStepReport {
+                name: format!("jig:{jig_name}"),
+                status,
+                exit_code: code,
+                output: truncate_lines(&combined, 60),
+            }
+        }
+        Err(err) => JigStepReport {
+            name: format!("jig:{jig_name}"),
+            status: CheckStatus::MissingTool,
+            exit_code: 2,
+            output: format!("failed to launch jig script: {err}"),
+        },
+    }
+}
+
+fn execute_shell_check(
+    label: &str,
+    command: &str,
+    target: &Path,
+    mode: CheckMode,
+    config: &ProjectConfig,
+) -> JigStepReport {
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(command)
+        .current_dir(target)
+        .env("SWARM_CHECK_MODE", mode.as_str());
+    worktree_cache::apply_build_cache_env(&mut cmd, Some(&config.cache), target);
+
+    let limit = check_timeout();
+    match output_within(&mut cmd, limit, check_gets_own_group()) {
+        Ok(None) => timed_out_step(format!("{label}:{command}"), limit),
+        Ok(Some(out)) => {
+            let code = out.status.code().unwrap_or(1);
+            let combined = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let status = match code {
+                0 => CheckStatus::Pass,
+                2 => CheckStatus::MissingTool,
+                _ => CheckStatus::CodeFailure,
+            };
+            JigStepReport {
+                name: format!("{label}:{command}"),
+                status,
+                exit_code: code,
+                output: truncate_lines(&combined, 60),
+            }
+        }
+        Err(err) => JigStepReport {
+            name: format!("{label}:{command}"),
+            status: CheckStatus::MissingTool,
+            exit_code: 2,
+            output: format!("failed to launch command: {err}"),
+        },
+    }
+}
+
+fn truncate_lines(text: &str, max_lines: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= max_lines {
+        return text.trim().to_owned();
+    }
+    format!(
+        "{}\n... ({} more lines)",
+        lines[..max_lines].join("\n"),
+        lines.len() - max_lines
+    )
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used, reason = "unit tests assert invariants directly")]
+mod tests {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use super::output_within;
+
+    #[test]
+    fn check_command_is_killed_at_its_time_limit() {
+        let start = Instant::now();
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("child.pid");
+        let mut cmd = Command::new("sh");
+        // The script starts a child that also outlives the limit; both must go.
+        cmd.args([
+            "-c",
+            "sleep 60 & echo $! > \"$PID_FILE\"; sleep 60; echo finished",
+        ])
+        .env("PID_FILE", &pid_file);
+        let out = output_within(&mut cmd, Some(Duration::from_millis(300)), true).unwrap();
+        assert!(
+            out.is_none(),
+            "a check past its limit is reported as timed out"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "the hung check was killed: {:?}",
+            start.elapsed()
+        );
+        let child = std::fs::read_to_string(&pid_file).unwrap();
+        let child = child.trim();
+        assert!(
+            child.parse::<u32>().is_ok(),
+            "child pid recorded: {child:?}"
+        );
+        let alive = || {
+            Command::new("kill")
+                .args(["-0", child])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        while alive() && start.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!alive(), "the script's own child was killed with it");
+    }
+
+    #[test]
+    fn check_command_within_its_limit_returns_its_output() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo out; echo err >&2; exit 3"]);
+        let out = output_within(&mut cmd, Some(Duration::from_secs(60)), true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "out\n");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "err\n");
+    }
+}

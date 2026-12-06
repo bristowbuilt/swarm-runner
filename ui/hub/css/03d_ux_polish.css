@@ -1,0 +1,185 @@
+/* =========================================================
+   PLAIN-ENGLISH UX POLISH: LIVE STATUS, GATES, MECHANIC CARDS
+   ========================================================= */
+.ux-mode-guide {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft, rgba(128, 128, 148, 0.06));
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.ux-guide-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ux-guide-k {
+  font-weight: 600;
+  font-size: 11.5px;
+  color: var(--acc, #6e8bff);
+  letter-spacing: 0.01em;
+}
+.ux-guide-v {
+  color: var(--fg-soft, var(--fg));
+}
+.ux-guide-v em {
+  color: var(--mut);
+  font-style: normal;
+}
+
+.ux-now-hero {
+  position: relative;
+  overflow: hidden;
+}
+.ux-now-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 6px;
+}
+.ux-now-headline {
+  font-size: 15.5px;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--fg);
+}
+.ux-now-sub {
+  font-size: 13px;
+  color: var(--fg-soft, var(--mut));
+  line-height: 1.45;
+}
+
+.ux-gate-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+}
+.ux-gate-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft, rgba(128, 128, 148, 0.04));
+}
+.ux-gate-ic {
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+  margin-top: 1px;
+}
+.ux-gate-ic.ok {
+  background: rgba(52, 211, 153, 0.16);
+  color: var(--ok, #34d399);
+}
+.ux-gate-ic.pend {
+  background: rgba(110, 139, 255, 0.16);
+  color: var(--acc, #6e8bff);
+}
+.ux-gate-ic.mut {
+  background: rgba(148, 163, 184, 0.14);
+  color: var(--mut);
+}
+.ux-gate-txt {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  flex: 1;
+  min-width: 0;
+}
+.ux-gate-txt strong {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.ux-gate-txt span {
+  font-size: 12px;
+  color: var(--mut);
+  line-height: 1.4;
+}
+.ux-override-note {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--warn, #f59e0b);
+  background: rgba(245, 158, 11, 0.1);
+}
+
+.mechanic-card {
+  border-left: 3px solid var(--acc, #6e8bff);
+}
+.mech-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+}
+.mech-files {
+  display: flex;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.mech-err {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  font-size: 12px;
+  color: var(--bad, #f87171);
+  background: rgba(248, 113, 113, 0.1);
+  white-space: pre-wrap;
+}
+
+.starter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  justify-content: center;
+  margin-top: 14px;
+}
+.starter-chip {
+  padding: 7px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--card, transparent);
+  color: var(--fg);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease;
+}
+.starter-chip:hover {
+  border-color: var(--acc, #6e8bff);
+  background: rgba(110, 139, 255, 0.08);
+}
+
+.k-col-sub {
+  font-size: 11px;
+  color: var(--mut);
+  font-weight: 400;
+  display: block;
+  margin-top: 2px;
+}
+
+.plan-brief-meta-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+@media (max-width: 640px) {
+  .plan-brief-meta-grid {
+    grid-template-columns: 1fr;
+  }
+}

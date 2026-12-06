@@ -1,0 +1,46 @@
+# Project-local swarm-runner configuration (dogfooded on swarm-runner itself).
+[project]
+name = "swarm-runner"
+posture = "greenfield"
+proof_tier = "stateful"
+domains = ["cli-devtools"]
+architecture = "cli-library"
+jigs = ["rust"]
+
+[boundaries]
+# Enforce pure core isolation: core has zero I/O or adapter/cli imports.
+layers = [
+  { name = "core", paths = ["src/core/**"], pure = true },
+  { name = "adapters", paths = ["src/adapters/**"], pure = false },
+  { name = "cli", paths = ["src/cli/**", "src/main.rs"], pure = false },
+]
+allowed_edges = [
+  ["adapters", "core"],
+  ["cli", "adapters"],
+  ["cli", "core"],
+]
+forbidden_edges = [
+  ["core", "adapters"],
+  ["core", "cli"],
+  ["adapters", "cli"],
+]
+forbidden_core_imports = [
+  "std::fs",
+  "std::process",
+  "std::net",
+  "tokio",
+  "axum",
+  "rusqlite",
+]
+
+[ratchet]
+exclude_dirs = ["target", "desktop/target", "desktop/gen", ".git", "packs"]
+
+[blast_radius]
+# Advisory only: files over this size that grow are reported, never failed.
+max_file_lines = 500
+max_files_per_worker = 20
+
+[oracle]
+# Optional read-only hook into protected cqswarm repo (never mutated by swarm-runner).
+# cqswarm_home = "/path/to/teamwork_code_quality_swarm"

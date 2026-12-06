@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>swarm-runner</title>
+<style>
+{{HUB_CSS}}</style>
+</head>
+<body>
+<div class="shell">
+  <div class="mobile-drawer-backdrop" id="mobile-drawer-backdrop"></div>
+  <!-- LEFT CALM 4-STATE SIDEBAR -->
+  <aside class="sidebar" id="sidebar" data-panel="repos">
+    <div class="side-brand">
+      <div class="brand-left">
+        <span class="brand-orb" aria-hidden="true"></span>
+        <span>swarm-runner</span>
+      </div>
+      <button class="btn sm" id="toggle-add-repo" data-action="add-repo">+ Add</button>
+    </div>
+
+    <div class="side-primary">
+      <button class="nav-board active" id="nav-board-btn" data-action="open-board">
+        <span class="nav-board-left"><span>⊞</span><span>All Work</span></span>
+        <span class="pill mut" id="board-count-pill">0</span>
+      </button>
+    </div>
+
+    <form class="add-repo-form" id="add-repo-form">
+      <button class="btn primary sm" type="button" id="browse-repo-btn" data-action="browse-repo" style="display:none;justify-content:center">Browse…</button>
+      <input class="input mono" id="add-repo-path" placeholder="/path/to/repo or ~/project" required>
+      <div style="display:flex;gap:6px">
+        <button class="btn primary sm" id="submit-add-repo" type="submit" style="flex:1;justify-content:center">Add Repo</button>
+        <button class="btn sm" type="button" id="cancel-add-repo">Cancel</button>
+      </div>
+    </form>
+
+    <div class="repo-list" id="repo-list"></div>
+
+    <div class="side-foot">
+      <span class="pill mut" id="ws-state"><span class="dot ok" id="ws-dot"></span> connecting</span>
+      <div style="display:flex;align-items:center;gap:6px">
+        <button class="btn sm" id="settings-btn" data-action="settings" title="Setup &amp; Settings"><span class="dot" id="settings-dot"></span> Settings<span class="settings-behind-badge" id="settings-behind-badge" style="display:none" title="Local source code is ahead of running build"></span></button>
+        <button class="btn sm" id="theme-btn">Theme</button>
+      </div>
+    </div>
+  </aside>
+
+  <!-- MAIN CANVAS: EITHER KANBAN BOARD ("ALL WORK") OR SINGLE-FOCUS REPO WORKSPACE -->
+  <main class="main">
+    <header class="mobile-topbar" id="mobile-topbar">
+      <div class="mobile-topbar-left">
+        <button type="button" class="btn sm" id="mobile-drawer-btn" aria-label="Open repositories drawer">☰ Repos</button>
+        <span class="mobile-topbar-title" id="mobile-topbar-title">swarm-runner</span>
+      </div>
+      <button type="button" class="btn sm" id="mobile-settings-btn" data-action="mobile-settings">Settings</button>
+    </header>
+    <div class="offline-banner" id="offline-banner">
+      <span>Disconnected from swarm-runner — run <code style="font-family:var(--mono)">swarm-runner ui</code> in your terminal.</span>
+    </div>
+
+    <!-- MODE A: ALL WORK KANBAN BOARD -->
+    <section class="board-view active" id="board-view" data-panel="board">
+      <header class="board-header">
+        <div>
+          <div class="board-title">All Work</div>
+          <div class="board-filters" id="board-filters" style="margin-top:8px"></div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px">
+          <button class="btn" id="board-settings-btn" data-action="open-settings">Setup &amp; Settings</button>
+          <button class="btn primary" id="board-ask-advisor">+ Ask Advisor</button>
+        </div>
+      </header>
+      <div class="board-scroll" id="board-scroll">
+        <div class="kanban-grid" id="kanban-grid"></div>
+      </div>
+      <div class="campaign-bar" id="campaign-bar" role="region" aria-label="Multi-ticket Batch launch dock">
+        <div class="campaign-bar-info">
+          <div class="campaign-bar-top">
+            <span class="campaign-bar-label">Batch</span>
+            <span class="campaign-bar-repo-pill" id="campaign-bar-repo"></span>
+            <span class="campaign-bar-count" id="campaign-bar-count">0 tickets in Batch</span>
+          </div>
+          <span class="campaign-bar-hint" id="campaign-bar-hint"></span>
+        </div>
+        <div class="campaign-bar-actions">
+          <button type="button" class="btn primary campaign-launch-btn" id="campaign-launch-btn" disabled>Launch Batch</button>
+          <button type="button" class="btn campaign-clear-btn" id="campaign-clear-btn">Clear</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- MODE B: CALM SINGLE-FOCUS REPO WORKSPACE -->
+    <section class="repo-view" id="repo-view">
+      <header class="ws-header">
+        <div class="ws-title-wrap">
+          <div class="ws-title">
+            <button class="btn sm ghost" id="back-to-board" title="Back to All Work Board">← Board</button>
+            <span id="active-repo-name">Select a repository</span>
+            <span class="pill mut" id="stage-pill" style="display:none"></span>
+          </div>
+          <div class="ws-sub" id="active-repo-path"></div>
+        </div>
+        <div class="ws-actions">
+          <select class="select" id="run-picker" style="width:auto;max-width:230px;display:none"></select>
+          <button class="btn sm" id="memory-btn" data-action="memory" disabled>Memory</button>
+          <button class="btn sm" id="new-session-btn" data-action="new-session" disabled>New Session</button>
+          <button class="btn danger sm" id="stop-swarm-btn" data-action="stop-swarm" style="display:none">Stop run</button>
+        </div>
+      </header>
+
+      <div class="blocker-banner" id="blocker-banner"></div>
+
+      <nav class="tabs-bar">
+        <div class="tab-list">
+          <button class="tab-btn active" data-tab="advisor">Advisor <span class="pill acc" id="advisor-tab-badge" style="display:none"></span></button>
+          <button class="tab-btn" data-tab="overview">Overview <span class="pill mut" id="overview-tab-badge" style="display:none"></span></button>
+          <button class="tab-btn" data-tab="diff">Diff</button>
+          <button class="tab-btn" data-tab="activity">Activity</button>
+          <button class="tab-btn" data-tab="github">GitHub <span class="pill mut" id="github-tab-badge" style="display:none"></span></button>
+          <button class="tab-btn" data-tab="linear">Linear <span class="pill mut" id="linear-tab-badge" style="display:none"></span></button>
+        </div>
+        <a class="btn sm ghost" id="open-run-tab" target="_blank" rel="noopener" style="display:none">Raw Board ↗</a>
+      </nav>
+
+      <!-- TAB 1: ADVISOR -->
+      <section class="tab-panel active" id="panel-advisor" data-panel="advisor">
+        <div class="drop-overlay" aria-hidden="true">
+          <div class="drop-overlay-card">
+            <div>Drop photos to attach</div>
+            <div class="drop-overlay-sub">PNG, JPEG, WebP, or GIF · max 4 images · 25 MiB each</div>
+          </div>
+        </div>
+        <div class="scroll-col" id="advisor-scroll">
+          <div class="centered" id="chat-feed"></div>
+        </div>
+        <button class="btn primary sm jump-live" id="jump-live-btn">↓ Jump to live</button>
+        <div class="composer-wrap">
+          <form class="composer-inner" id="advisor-form">
+            <div class="att-strip" id="att-strip"></div>
+            <div class="composer-row">
+              <input type="file" id="att-input" accept="image/png,image/jpeg,image/webp,image/gif" multiple style="display:none">
+              <button type="button" class="btn" id="att-btn" title="Attach photos (PNG, JPEG, WebP, GIF)" disabled>Attach</button>
+              <textarea class="textarea" id="advisor-input" placeholder="Ask for a quick tweak (Mechanic), plan a design iteration, or describe a feature… (paste or drop photos)" disabled></textarea>
+              <button class="btn primary" id="advisor-send" type="submit" disabled>Send</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- TAB 2: OVERVIEW -->
+      <section class="tab-panel" id="panel-overview" data-panel="swarm">
+        <div class="scroll-col">
+          <div class="centered" id="overview-content"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: DIFF -->
+      <section class="tab-panel" id="panel-diff">
+        <div class="scroll-col">
+          <div class="centered" id="diff-content"></div>
+        </div>
+      </section>
+
+      <!-- TAB 4: ACTIVITY -->
+      <section class="tab-panel" id="panel-activity">
+        <div class="scroll-col" id="activity-scroll">
+          <div class="centered" id="activity-content"></div>
+        </div>
+        <div class="composer-wrap" id="steer-wrap" style="display:none">
+          <form class="composer-inner" id="steer-form">
+            <div class="composer-row">
+              <input class="input" id="steer-input" placeholder="Steer active swarm (posts as @owner on #main, e.g. @coordinator keep it minimal)…">
+              <button class="btn primary" type="submit">Steer</button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      <!-- TAB 5: GITHUB -->
+      <section class="tab-panel" id="panel-github">
+        <div class="scroll-col">
+          <div class="centered gh-wrap" id="github-content"></div>
+        </div>
+      </section>
+
+      <!-- TAB 6: LINEAR -->
+      <section class="tab-panel" id="panel-linear" data-panel="linear">
+        <div class="linear-workspace" id="linear-workspace"></div>
+      </section>
+    </section>
+
+    <nav class="mobile-bottom-nav" id="mobile-bottom-nav" aria-label="Mobile navigation">
+      <button type="button" class="mobile-nav-btn" data-mnav="repos">Repos</button>
+      <button type="button" class="mobile-nav-btn active" data-mnav="board">Board</button>
+      <button type="button" class="mobile-nav-btn" data-mnav="advisor">Advisor</button>
+      <button type="button" class="mobile-nav-btn" data-mnav="overview">Overview</button>
+    </nav>
+  </main>
+</div>
+
+<!-- MEMORY DRAWER -->
+<div class="drawer-backdrop" id="memory-drawer">
+  <div class="drawer">
+    <div class="drawer-head">
+      <strong>Advisor Memory</strong>
+      <button class="btn sm" id="close-memory">Close</button>
+    </div>
+    <div class="drawer-tabs">
+      <button class="btn sm primary" id="tab-mem-repo">Repo (.swarm/advisor.md)</button>
+      <button class="btn sm" id="tab-mem-user">Global (~/.swarm-runner/user.md)</button>
+    </div>
+    <div class="drawer-body">
+      <textarea class="textarea mono" id="memory-editor"></textarea>
+    </div>
+    <div class="drawer-foot">
+      <span class="pill mut" id="memory-lines">0 / 120 lines</span>
+      <button class="btn primary" id="save-memory">Save Memory</button>
+    </div>
+  </div>
+</div>
+
+<!-- IN-BOARD BRIEF PREVIEW & INTERVIEW DRAWER -->
+<div class="drawer-backdrop" id="plan-drawer" data-modal="plan-drawer" role="dialog" aria-modal="true" aria-labelledby="plan-drawer-title">
+  <div class="drawer plan-drawer">
+    <div class="spectrum-line"></div>
+    <div class="plan-drawer-head" id="plan-drawer-head"></div>
+    <div class="plan-drawer-body" id="plan-drawer-body"></div>
+    <div class="plan-revise-bar" id="plan-revise-bar" style="display:none"></div>
+    <div class="plan-drawer-foot" id="plan-drawer-foot"></div>
+  </div>
+</div>
+
+<!-- FULL-SIZE PHOTO LIGHTBOX -->
+<div class="lightbox" id="lightbox" data-lightbox="true" role="dialog" aria-modal="true">
+  <div class="lightbox-card">
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px">
+      <strong id="lightbox-name" style="font-size:13px"></strong>
+      <button class="btn sm" id="lightbox-close">Close</button>
+    </div>
+    <img class="lightbox-img" id="lightbox-img" alt="Attachment preview">
+  </div>
+</div>
+
+<!-- OLED SETUP & SETTINGS MODAL -->
+<div class="settings-backdrop" id="settings-modal" data-modal="settings" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+  <div class="settings-modal">
+    <div class="spectrum-line"></div>
+    <div class="settings-head">
+      <div class="settings-head-left">
+        <strong id="settings-modal-title" style="font-size:15.5px;letter-spacing:-0.015em">Setup &amp; Settings</strong>
+        <span class="pill mut" id="settings-ready-pill">probing…</span>
+        <span id="settings-update-slot" style="display:none"></span>
+      </div>
+      <button type="button" class="btn sm" id="close-settings" data-action="close-settings">Close</button>
+    </div>
+    <nav class="settings-tabs" role="tablist">
+      <button type="button" class="tab-btn active" data-stab="providers">Providers &amp; Accounts</button>
+      <button type="button" class="tab-btn" data-stab="routing">Model Routing</button>
+      <button type="button" class="tab-btn" data-stab="integrations">Integrations</button>
+      <button type="button" class="tab-btn" data-stab="remote">Remote Access</button>
+      <button type="button" class="tab-btn" data-stab="diagnostics">Diagnostics &amp; Daemon</button>
+    </nav>
+    <div class="settings-body">
+      <section class="settings-pane active" id="spane-providers"></section>
+      <section class="settings-pane" id="spane-routing"></section>
+      <section class="settings-pane" id="spane-integrations"></section>
+      <section class="settings-pane" id="spane-remote"></section>
+      <section class="settings-pane" id="spane-diagnostics"></section>
+    </div>
+    <div class="settings-foot">
+      <span id="settings-foot-meta" style="font-size:11.5px;color:var(--mut);font-family:var(--mono)"></span>
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <button type="button" class="btn sm" id="settings-apply-smart">Apply Smart Defaults</button>
+        <button type="button" class="btn primary sm" id="settings-save-global">Save Global Settings</button>
+        <button type="button" class="btn sm" id="settings-close-foot">Close</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- REMOTE DEVICE PAIRING OVERLAY -->
+<div class="pair-backdrop" id="pair-overlay" data-modal="pair" role="dialog" aria-modal="true" aria-labelledby="pair-overlay-title">
+  <div class="pair-card">
+    <div class="spectrum-line"></div>
+    <form class="pair-body" id="pair-form">
+      <div class="remote-title-wrap">
+        <span class="remote-icon" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2" ry="2"></rect><path d="M7 11V7a5 5 0 0 1 10 0v4"></path></svg>
+        </span>
+        <div>
+          <strong id="pair-overlay-title" style="font-size:15.5px;letter-spacing:-0.015em">Pair This Device</strong>
+          <div style="font-size:12px;color:var(--mut)">Fail-closed remote access requires a one-time pairing token.</div>
+        </div>
+      </div>
+      <div style="font-size:12.5px;color:var(--fg-soft)">
+        Run <code style="font-family:var(--mono);background:var(--code-bg);padding:2px 6px;border-radius:6px">swarm-runner pair</code> on your host Mac or click <strong>Generate Pairing Link</strong> in Settings → Remote Access.
+      </div>
+      <div>
+        <div class="field-label">One-Time Pairing Token</div>
+        <input class="input mono" id="pair-token-input" name="token" autocomplete="one-time-code" placeholder="Paste pairing token…" required>
+      </div>
+      <div class="pair-error" id="pair-error"></div>
+      <button type="submit" class="btn primary" id="pair-submit-btn" style="justify-content:center;width:100%">Pair &amp; Sign In</button>
+    </form>
+  </div>
+</div>
+
+<!-- CONFIRM BEFORE STOP / REMOVE -->
+<div class="pair-backdrop confirm-backdrop" id="confirm-overlay" data-modal="confirm" role="alertdialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-body">
+  <div class="pair-card">
+    <div class="pair-body">
+      <strong id="confirm-title" class="confirm-title"></strong>
+      <div class="confirm-body" id="confirm-body"></div>
+      <div class="confirm-btns">
+        <button type="button" class="btn" id="confirm-cancel"></button>
+        <button type="button" class="btn danger" id="confirm-ok"></button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+{{HUB_JS}}</script>
+</body>
+</html>

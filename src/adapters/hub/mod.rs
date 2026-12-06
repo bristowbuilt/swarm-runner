@@ -1,0 +1,184 @@
+mod advisor;
+mod board;
+#[cfg(test)]
+mod hub_test;
+pub mod lifecycle;
+mod mechanic;
+mod providers;
+mod repos;
+mod self_update;
+mod settings;
+mod store;
+mod types;
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+use crate::adapters::broker::SwarmBroker;
+pub use crate::adapters::config::default_hub_home;
+use crate::adapters::drivers::TurnExecutor;
+use crate::adapters::integrations::IntegrationEndpoints;
+use crate::core::advisor::DEFAULT_USER_MEMORY;
+
+use board::reconcile_interrupted_runs;
+use repos::load_repos_file;
+
+pub use store::AdvisorStore;
+pub use types::{
+    ActiveSwarm, BUILD_GIT_SHA, BUILD_TIME_UTC, ChatAttachment, ChatMessage, DaemonDiagnostics,
+    DeleteSecretResponse, DiagnosticsReport, DiffFileStat, HubBoardCard, HubError, HubEvent,
+    HumanMentionSummary, IncomingAttachment, ModelsSettingsResponse, ProviderLoginResponse,
+    ProviderSmokeTestRequest, ProviderSmokeTestResult, ProvidersSummary, RegisteredRepo,
+    RemoteSettingsUpdateResponse, RepoAttention, RepoDiffSnapshot, RepoListEntry, RepoSnapshot,
+    RunRecord, SaveModelsSettingsResponse, SaveSecretResponse, SelfUpdateStartResponse,
+    StoredAttachment, SystemRestartResponse,
+};
+
+/// Multi-repo persistent Advisor & concurrent Swarm Hub runtime.
+pub struct SwarmHub<E: TurnExecutor + 'static> {
+    hub_home: PathBuf,
+    base_url: RwLock<String>,
+    executor: Arc<E>,
+    repos: Mutex<Vec<RegisteredRepo>>,
+    advisor_tokens: Mutex<HashMap<String, String>>,
+    advisor_busy: Mutex<HashSet<String>>,
+    active_swarms: Mutex<HashMap<String, ActiveSwarm>>,
+    active_logins: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    historical_brokers: Mutex<HashMap<(String, String), Arc<SwarmBroker>>>,
+    update_in_progress: Arc<AtomicBool>,
+    integration_endpoints: RwLock<IntegrationEndpoints>,
+    events_tx: broadcast::Sender<HubEvent>,
+    watchdog_interval: Duration,
+    /// Serializes design-check card syncs and owner answers, so a sync never sees an answer
+    /// half-done. ponytail: one lock for every repo; per-run locks if this ever contends.
+    design_checks_lock: Mutex<()>,
+}
+
+impl<E: TurnExecutor + 'static> std::fmt::Debug for SwarmHub<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SwarmHub")
+            .field("hub_home", &self.hub_home)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<E: TurnExecutor + 'static> SwarmHub<E> {
+    pub fn open(hub_home: PathBuf, executor: Arc<E>) -> Result<Self, HubError> {
+        fs::create_dir_all(&hub_home)?;
+        executor.bind_hub_home(&hub_home);
+        let user_md = hub_home.join("user.md");
+        if !user_md.is_file() {
+            fs::write(&user_md, DEFAULT_USER_MEMORY)?;
+        }
+        let repos = load_repos_file(&hub_home.join("repos.json"))?;
+        reconcile_interrupted_runs(&repos);
+        let mut tokens = HashMap::new();
+        for repo in &repos {
+            tokens.insert(repo.id.clone(), Uuid::new_v4().to_string());
+        }
+        let (events_tx, _) = broadcast::channel(512);
+        Ok(Self {
+            hub_home,
+            base_url: RwLock::new("http://127.0.0.1:7742".to_owned()),
+            executor,
+            repos: Mutex::new(repos),
+            advisor_tokens: Mutex::new(tokens),
+            advisor_busy: Mutex::new(HashSet::new()),
+            active_swarms: Mutex::new(HashMap::new()),
+            active_logins: Mutex::new(HashMap::new()),
+            historical_brokers: Mutex::new(HashMap::new()),
+            update_in_progress: Arc::new(AtomicBool::new(false)),
+            integration_endpoints: RwLock::new(IntegrationEndpoints::from_env()),
+            events_tx,
+            watchdog_interval: Duration::from_secs(180),
+            design_checks_lock: Mutex::new(()),
+        })
+    }
+
+    pub fn hub_home(&self) -> &Path {
+        &self.hub_home
+    }
+
+    pub fn hub_port(&self) -> u16 {
+        let base = self.base_url();
+        base.rsplit_once(':')
+            .and_then(|(_, rest)| rest.split('/').next())
+            .and_then(|p| p.parse::<u16>().ok())
+            .unwrap_or(7742)
+    }
+
+    pub fn set_base_url(&self, base_url: String) {
+        if let Ok(mut guard) = self.base_url.write() {
+            *guard = base_url;
+        }
+    }
+
+    pub fn base_url(&self) -> String {
+        self.base_url
+            .read()
+            .map_or_else(|_| "http://127.0.0.1:7742".to_owned(), |g| g.clone())
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<HubEvent> {
+        self.events_tx.subscribe()
+    }
+
+    pub fn emit(&self, ev: HubEvent) {
+        let _ = self.events_tx.send(ev);
+    }
+
+    pub fn verify_advisor_token(&self, repo_id: &str, token: &str) -> bool {
+        self.advisor_tokens
+            .lock()
+            .ok()
+            .and_then(|map| map.get(repo_id).cloned())
+            .is_some_and(|expected| expected == token)
+    }
+
+    pub fn advisor_token(&self, repo_id: &str) -> Option<String> {
+        self.advisor_tokens
+            .lock()
+            .ok()
+            .and_then(|map| map.get(repo_id).cloned())
+    }
+
+    pub fn has_active_swarm(&self, repo_id: &str) -> bool {
+        self.active_swarms
+            .lock()
+            .is_ok_and(|m| m.contains_key(repo_id))
+    }
+
+    pub fn active_swarm(&self, repo_id: &str) -> Option<ActiveSwarm> {
+        self.active_swarms
+            .lock()
+            .ok()
+            .and_then(|m| m.get(repo_id).cloned())
+    }
+
+    pub fn active_swarm_count(&self) -> usize {
+        self.active_swarms.lock().map_or(0, |m| m.len())
+    }
+
+    pub fn is_update_in_progress(&self) -> bool {
+        self.update_in_progress.load(Ordering::SeqCst)
+    }
+
+    pub fn set_integration_endpoints(&self, endpoints: IntegrationEndpoints) {
+        if let Ok(mut guard) = self.integration_endpoints.write() {
+            *guard = endpoints;
+        }
+    }
+
+    pub fn integration_endpoints(&self) -> IntegrationEndpoints {
+        self.integration_endpoints
+            .read()
+            .map_or_else(|_| IntegrationEndpoints::from_env(), |g| g.clone())
+    }
+}

@@ -1,0 +1,1213 @@
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tokio::sync::{Notify, broadcast};
+
+use crate::adapters::config::{
+    ConfigError, ModelsConfig, ProjectConfig, default_hub_home, load_or_detect_project_config,
+};
+use crate::adapters::git;
+use crate::adapters::packs_loader::PacksLoader;
+use crate::adapters::providers::resolve_effective_models_config_blocking;
+use crate::adapters::store::{BoardStore, ChannelInfo, StoreError};
+use crate::core::board::{BoardPost, MemberRecord, should_wake_member};
+use crate::core::completion::is_independent_qa_role;
+use crate::core::error::CoreError;
+use crate::core::pdd::{InvariantSignOff, PddSpec, SignOffMode, validate_role_separation};
+use crate::core::policy::{
+    authorize_add_worker, authorize_kill, authorize_model_switch, authorize_set_plan,
+    authorize_set_title, validate_owned_paths,
+};
+use crate::core::types::{
+    ChannelName, MemberName, MemberState, ProofTier, RoleId, Seq, SwarmPlan, WakeMode,
+    WorkflowMode, WorkspaceMode,
+};
+
+#[path = "broker_checks.rs"]
+mod broker_checks;
+#[path = "broker_cleanup.rs"]
+mod broker_cleanup;
+#[path = "broker_escalation.rs"]
+mod broker_escalation;
+#[path = "broker_gates.rs"]
+mod broker_gates;
+#[path = "broker_merge.rs"]
+mod broker_merge;
+#[path = "broker_notes.rs"]
+mod broker_notes;
+#[path = "broker_progress.rs"]
+mod broker_progress;
+#[path = "broker_watchdog.rs"]
+mod broker_watchdog;
+pub use broker_cleanup::{RunCleanup, WORKER_BRANCHES_META_KEY, parse_worker_branches};
+pub use broker_escalation::{DesignCheckAnswer, EscalationRequest};
+pub use broker_merge::{MergeReport, MergeStatus, StopReason};
+pub use broker_notes::MAX_NOTES_BYTES;
+pub use broker_progress::{
+    DecisionLink, RunProgress, RunState, Stage, TicketProgress, TicketStatus,
+};
+
+pub const MAX_ACTIVITY_PER_MEMBER: usize = 50;
+
+#[derive(Debug, Error)]
+pub enum BrokerError {
+    #[error(transparent)]
+    Core(#[from] CoreError),
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("git error: {0}")]
+    Git(#[from] git::GitError),
+    #[error("config error: {0}")]
+    Config(#[from] ConfigError),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+    #[error("internal lock poisoned: {0}")]
+    LockPoisoned(String),
+}
+
+/// Bounded per-member activity entry surfaced by `GET /board` for the Web Command Center.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityEntry {
+    pub kind: String,
+    pub summary: String,
+    pub timestamp_utc: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddedWorker {
+    pub name: MemberName,
+    pub role: RoleId,
+    pub brief: String,
+    pub model: String,
+    pub workspace_path: String,
+    pub auth_token: String,
+    pub brief_seq: Seq,
+    pub fork_from: Option<MemberName>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddWorkerParams {
+    pub name: String,
+    pub role: RoleId,
+    pub brief: String,
+    pub model: Option<String>,
+    pub workspace: WorkspaceMode,
+    pub channels: Vec<String>,
+    #[serde(default)]
+    pub fork: Option<String>,
+    #[serde(default)]
+    pub owned_paths: Vec<String>,
+}
+
+/// Live lifecycle & board events broadcast to the supervisor and Web UI.
+#[derive(Debug, Clone)]
+pub enum BrokerEvent {
+    WorkerAdded(AddedWorker),
+    WorkerKilled {
+        name: MemberName,
+    },
+    ModelSwitched {
+        name: MemberName,
+        model: String,
+    },
+    PostCreated(BoardPost),
+    WorkerActivity {
+        member: MemberName,
+        kind: String,
+        summary: String,
+    },
+    PlanUpdated(SwarmPlan),
+    EscalationRequested(EscalationRequest),
+}
+
+/// Event-driven async broker owning the SQLite board, zero-cost `swarm_wait` wakeups,
+/// worktree lifecycle, PDD locks, and the zero-token stall watchdog.
+#[derive(Debug, Clone)]
+pub struct SwarmBroker {
+    store: Arc<Mutex<BoardStore>>,
+    notify: Arc<Notify>,
+    events: broadcast::Sender<BrokerEvent>,
+    activity: Arc<Mutex<BTreeMap<String, VecDeque<ActivityEntry>>>>,
+    watchdog_state: Arc<Mutex<broker_watchdog::WatchdogActivityState>>,
+    repo_root: PathBuf,
+    run_dir: PathBuf,
+    project_config: ProjectConfig,
+    models_config: ModelsConfig,
+    packs: PacksLoader,
+}
+
+impl SwarmBroker {
+    pub fn open(repo_root: PathBuf, run_dir: PathBuf) -> Result<(Self, String), BrokerError> {
+        let hub_home = default_hub_home();
+        Self::open_for_hub(repo_root, run_dir, &hub_home)
+    }
+
+    pub fn open_for_hub(
+        repo_root: PathBuf,
+        run_dir: PathBuf,
+        hub_home: &Path,
+    ) -> Result<(Self, String), BrokerError> {
+        let (models_config, _source) =
+            resolve_effective_models_config_blocking(Some(&repo_root), hub_home)?;
+        Self::open_with_models_config(repo_root, run_dir, models_config)
+    }
+
+    pub fn open_with_models_config(
+        repo_root: PathBuf,
+        run_dir: PathBuf,
+        models_config: ModelsConfig,
+    ) -> Result<(Self, String), BrokerError> {
+        let db_path = run_dir.join("run.db");
+        let store = BoardStore::open(&db_path)?;
+        let project_config = load_or_detect_project_config(&repo_root).unwrap_or_default();
+        let packs = PacksLoader::default_from_env_or_cwd();
+
+        store.set_meta("repo_root", &repo_root.to_string_lossy())?;
+        if store.get_meta("base_sha")?.is_none() {
+            if let Ok(head) = git::head_sha(&repo_root) {
+                store.set_meta("base_sha", &head)?;
+                if let Some(branch) = git::current_branch(&repo_root) {
+                    store.set_meta(broker_merge::BASE_BRANCH_META_KEY, &branch)?;
+                }
+            }
+        }
+        if store.get_meta("proof_tier")?.is_none() {
+            store.set_proof_tier(project_config.project.proof_tier)?;
+        }
+
+        let coord_name = MemberName::coordinator();
+        let coord_token = if store.get_member(&coord_name)?.is_none() {
+            let coord_model = models_config.resolve(RoleId::Coordinator).model;
+            let coord = MemberRecord {
+                name: coord_name,
+                role: RoleId::Coordinator,
+                parent: None,
+                model: coord_model,
+                workspace_mode: WorkspaceMode::Inherit,
+                workspace_path: repo_root.to_string_lossy().to_string(),
+                channels: vec![ChannelName::main()],
+                state: MemberState::Working,
+                wake_mode: WakeMode::Working,
+                wait_since: Seq::ZERO,
+                last_read_seq: Seq::ZERO,
+                last_post_seq: Seq::ZERO,
+                last_error: None,
+                owned_paths: Vec::new(),
+            };
+            store.insert_member(&coord)?
+        } else {
+            store
+                .get_member_auth_token(&coord_name)?
+                .unwrap_or_default()
+        };
+
+        let (events, _) = broadcast::channel(1024);
+        Ok((
+            Self {
+                store: Arc::new(Mutex::new(store)),
+                notify: Arc::new(Notify::new()),
+                events,
+                activity: Arc::new(Mutex::new(BTreeMap::new())),
+                watchdog_state: Arc::new(Mutex::new(
+                    broker_watchdog::WatchdogActivityState::default(),
+                )),
+                repo_root,
+                run_dir,
+                project_config,
+                models_config,
+                packs,
+            },
+            coord_token,
+        ))
+    }
+
+    pub fn open_in_memory(
+        repo_root: PathBuf,
+        run_dir: PathBuf,
+    ) -> Result<(Self, String), BrokerError> {
+        let hub_home = default_hub_home();
+        Self::open_in_memory_for_hub(repo_root, run_dir, &hub_home)
+    }
+
+    pub fn open_in_memory_for_hub(
+        repo_root: PathBuf,
+        run_dir: PathBuf,
+        hub_home: &Path,
+    ) -> Result<(Self, String), BrokerError> {
+        let (models_config, _source) =
+            resolve_effective_models_config_blocking(Some(&repo_root), hub_home)?;
+        Self::open_in_memory_with_models_config(repo_root, run_dir, models_config)
+    }
+
+    pub fn open_in_memory_with_models_config(
+        repo_root: PathBuf,
+        run_dir: PathBuf,
+        models_config: ModelsConfig,
+    ) -> Result<(Self, String), BrokerError> {
+        let store = BoardStore::open_in_memory()?;
+        let project_config = load_or_detect_project_config(&repo_root).unwrap_or_default();
+        let packs = PacksLoader::default_from_env_or_cwd();
+        store.set_proof_tier(project_config.project.proof_tier)?;
+        if let Ok(head) = git::head_sha(&repo_root) {
+            store.set_meta("base_sha", &head)?;
+        }
+        if let Some(branch) = git::current_branch(&repo_root) {
+            store.set_meta(broker_merge::BASE_BRANCH_META_KEY, &branch)?;
+        }
+
+        let coord = MemberRecord {
+            name: MemberName::coordinator(),
+            role: RoleId::Coordinator,
+            parent: None,
+            model: models_config.resolve(RoleId::Coordinator).model,
+            workspace_mode: WorkspaceMode::Inherit,
+            workspace_path: repo_root.to_string_lossy().to_string(),
+            channels: vec![ChannelName::main()],
+            state: MemberState::Working,
+            wake_mode: WakeMode::Working,
+            wait_since: Seq::ZERO,
+            last_read_seq: Seq::ZERO,
+            last_post_seq: Seq::ZERO,
+            last_error: None,
+            owned_paths: Vec::new(),
+        };
+        let coord_token = store.insert_member(&coord)?;
+        let (events, _) = broadcast::channel(1024);
+
+        Ok((
+            Self {
+                store: Arc::new(Mutex::new(store)),
+                notify: Arc::new(Notify::new()),
+                events,
+                activity: Arc::new(Mutex::new(BTreeMap::new())),
+                watchdog_state: Arc::new(Mutex::new(
+                    broker_watchdog::WatchdogActivityState::default(),
+                )),
+                repo_root,
+                run_dir,
+                project_config,
+                models_config,
+                packs,
+            },
+            coord_token,
+        ))
+    }
+
+    pub fn repo_root(&self) -> &Path {
+        &self.repo_root
+    }
+
+    pub fn run_dir(&self) -> &Path {
+        &self.run_dir
+    }
+
+    pub fn project_config(&self) -> &ProjectConfig {
+        &self.project_config
+    }
+
+    pub fn models_config(&self) -> &ModelsConfig {
+        &self.models_config
+    }
+
+    pub fn packs(&self) -> &PacksLoader {
+        &self.packs
+    }
+
+    pub fn set_goal(&self, goal: &str) -> Result<(), BrokerError> {
+        let store = self.lock_store()?;
+        store.set_meta("goal", goal)?;
+        Ok(())
+    }
+
+    pub fn get_goal(&self) -> Result<Option<String>, BrokerError> {
+        let store = self.lock_store()?;
+        Ok(store.get_meta("goal")?)
+    }
+
+    pub fn list_members_with_tokens(&self) -> Result<Vec<(MemberRecord, String)>, BrokerError> {
+        let store = self.lock_store()?;
+        Ok(store.list_members_with_tokens()?)
+    }
+
+    pub fn latest_seq(&self) -> Result<Seq, BrokerError> {
+        let store = self.lock_store()?;
+        Ok(store.latest_seq()?)
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<BrokerEvent> {
+        self.events.subscribe()
+    }
+
+    pub fn emit_activity(&self, member: MemberName, kind: String, summary: String) {
+        self.record_turn_heartbeat(&member);
+        let entry = ActivityEntry {
+            kind: kind.clone(),
+            summary: summary.clone(),
+            timestamp_utc: Utc::now().to_rfc3339(),
+        };
+        if let Ok(mut map) = self.activity.lock() {
+            let ring = map.entry(member.as_str().to_owned()).or_default();
+            while ring.len() >= MAX_ACTIVITY_PER_MEMBER {
+                ring.pop_front();
+            }
+            ring.push_back(entry);
+        }
+        let _ = self.events.send(BrokerEvent::WorkerActivity {
+            member,
+            kind,
+            summary,
+        });
+    }
+
+    pub fn activity_snapshot(&self) -> BTreeMap<String, Vec<ActivityEntry>> {
+        let Ok(map) = self.activity.lock() else {
+            return BTreeMap::new();
+        };
+        map.iter()
+            .map(|(member, entries)| (member.clone(), entries.iter().cloned().collect()))
+            .collect()
+    }
+
+    pub fn set_proof_tier(&self, tier: ProofTier) -> Result<(), BrokerError> {
+        let guard = self.lock_store()?;
+        guard.set_proof_tier(tier)?;
+        Ok(())
+    }
+
+    pub fn set_member_state(
+        &self,
+        name: &MemberName,
+        state: MemberState,
+        last_error: Option<String>,
+    ) -> Result<(), BrokerError> {
+        let guard = self.lock_store()?;
+        let mut member = guard
+            .get_member(name)?
+            .ok_or_else(|| CoreError::MemberNotFound { name: name.clone() })?;
+        if member.state == MemberState::Killed {
+            return Ok(());
+        }
+        member.state = state;
+        member.wake_mode = match state {
+            MemberState::Working => WakeMode::Working,
+            MemberState::Waiting | MemberState::Stopped | MemberState::Killed => WakeMode::Mentions,
+        };
+        member.last_error = last_error;
+        guard.update_member(&member)?;
+        Ok(())
+    }
+
+    pub(super) fn lock_store(&self) -> Result<MutexGuard<'_, BoardStore>, BrokerError> {
+        self.store
+            .lock()
+            .map_err(|err| BrokerError::LockPoisoned(err.to_string()))
+    }
+
+    pub fn resolve_member_by_token(
+        &self,
+        token: &str,
+    ) -> Result<Option<MemberRecord>, BrokerError> {
+        let guard = self.lock_store()?;
+        // A killed member's token stops working with the member.
+        Ok(guard
+            .resolve_member_by_token(token)?
+            .filter(|m| m.state != MemberState::Killed))
+    }
+
+    pub fn set_title(&self, actor: &MemberName, title: &str) -> Result<(), BrokerError> {
+        authorize_set_title(actor)?;
+        let guard = self.lock_store()?;
+        guard.set_meta("title", title.trim())?;
+        Ok(())
+    }
+
+    pub fn get_title(&self) -> Result<Option<String>, BrokerError> {
+        let guard = self.lock_store()?;
+        Ok(guard.get_meta("title")?)
+    }
+
+    /// Coordinator-only update of `<run_dir>/plan.json` via atomic write-and-rename,
+    /// broadcasting `BrokerEvent::PlanUpdated` to connected Web UI clients.
+    pub fn set_plan(&self, actor: &MemberName, plan: SwarmPlan) -> Result<SwarmPlan, BrokerError> {
+        authorize_set_plan(actor)?;
+        let bytes = serde_json::to_vec_pretty(&plan)?;
+        std::fs::create_dir_all(&self.run_dir)?;
+        let tmp_path = self
+            .run_dir
+            .join(format!(".plan.json.{}.tmp", uuid::Uuid::new_v4()));
+        std::fs::write(&tmp_path, bytes)?;
+        let final_path = self.run_dir.join("plan.json");
+        if let Err(err) = std::fs::rename(&tmp_path, &final_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(BrokerError::Io(err));
+        }
+        let _ = self.events.send(BrokerEvent::PlanUpdated(plan.clone()));
+        Ok(plan)
+    }
+
+    pub fn create_channel(
+        &self,
+        actor: &MemberName,
+        name: &str,
+        topic: &str,
+    ) -> Result<ChannelName, BrokerError> {
+        let ch = ChannelName::parse(name)?;
+        let guard = self.lock_store()?;
+        guard.create_channel(&ch, topic, actor)?;
+        Ok(ch)
+    }
+
+    pub fn archive_channel(&self, name: &str) -> Result<ChannelName, BrokerError> {
+        let ch = ChannelName::parse(name)?;
+        if ch.is_main() {
+            return Err(BrokerError::Core(CoreError::InvalidChannelName {
+                name: name.to_owned(),
+                reason: "cannot archive 'main'",
+            }));
+        }
+        let guard = self.lock_store()?;
+        guard.archive_channel(&ch)?;
+        Ok(ch)
+    }
+
+    pub fn list_channels(&self) -> Result<Vec<ChannelInfo>, BrokerError> {
+        let guard = self.lock_store()?;
+        Ok(guard.list_channels()?)
+    }
+
+    /// A scout is read-only; a helper it added could write for it.
+    fn refuse_add_by_scout(&self, actor: &MemberName) -> Result<(), BrokerError> {
+        self.refuse_scout(
+            actor,
+            "swarm.add",
+            "a scout is read-only and cannot add workers; ask the coordinator",
+        )
+    }
+
+    /// Refuses `action` when `actor` is a scout, which is read-only; `reason` says why.
+    pub(crate) fn refuse_scout(
+        &self,
+        actor: &MemberName,
+        action: &'static str,
+        reason: &str,
+    ) -> Result<(), BrokerError> {
+        let actor_role = self.lock_store()?.get_member(actor)?.map(|m| m.role);
+        if actor_role == Some(RoleId::Scout) {
+            return Err(CoreError::PermissionDenied {
+                actor: actor.to_string(),
+                action,
+                reason: reason.to_owned(),
+            }
+            .into());
+        }
+        Ok(())
+    }
+
+    /// Adds a worker, provisions its `workspace: "share"` git worktree if requested, posts its
+    /// public `@name <brief>` on the board, and notifies waiting listeners.
+    pub fn add_worker(
+        &self,
+        actor: &MemberName,
+        params: AddWorkerParams,
+    ) -> Result<AddedWorker, BrokerError> {
+        self.add_worker_on_ticket(actor, params, None)
+    }
+
+    /// As [`Self::add_worker`], putting a builder or verifier on `ticket` (by default the run's
+    /// only ticket). A verifier on a ticket may sign off only that ticket's builders.
+    pub fn add_worker_on_ticket(
+        &self,
+        actor: &MemberName,
+        params: AddWorkerParams,
+        ticket: Option<&str>,
+    ) -> Result<AddedWorker, BrokerError> {
+        let worker_name = MemberName::parse_worker(&params.name)?;
+        let mode = self.get_workflow_mode()?;
+        self.authorize_add_on_ticket(actor, ticket, &worker_name, params.role, mode)?;
+        validate_owned_paths(&params.owned_paths)?;
+        let model = params
+            .model
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or_else(|| self.models_config.resolve(params.role).model);
+
+        let mut parsed_channels = Vec::new();
+        for ch_raw in &params.channels {
+            let ch = ChannelName::parse(ch_raw)?;
+            if !parsed_channels.contains(&ch) {
+                parsed_channels.push(ch);
+            }
+        }
+        if parsed_channels.is_empty() {
+            parsed_channels.push(ChannelName::main());
+        }
+        let primary_channel = parsed_channels[0].clone();
+        let fork_from = match params.fork.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Some(MemberName::parse_any(raw)?),
+            _ => None,
+        };
+
+        // Scouts are read-only and read the main checkout: no worktree, no branch.
+        let workspace = if params.role == RoleId::Scout {
+            WorkspaceMode::Inherit
+        } else {
+            params.workspace
+        };
+        let workspace_path = match workspace {
+            WorkspaceMode::Inherit => self.repo_root.to_string_lossy().to_string(),
+            WorkspaceMode::Share | WorkspaceMode::Branch => {
+                if git::is_git_repo(&self.repo_root) {
+                    let wt_dir = self.run_dir.join("worktrees").join(worker_name.as_str());
+                    let branch = format!(
+                        "swarm/{}-{}",
+                        worker_name.as_str(),
+                        &uuid::Uuid::new_v4().to_string()[..8]
+                    );
+                    let created = git::create_worktree(&self.repo_root, &wt_dir, &branch)?;
+                    // Record the branch at once: run-end cleanup deletes only recorded branches,
+                    // and `swarm-runner gc` uses the record to tie the branch to this run.
+                    broker_cleanup::record_worker_branch(
+                        &*self.lock_store()?,
+                        &worker_name,
+                        &branch,
+                    )?;
+                    created.to_string_lossy().to_string()
+                } else {
+                    self.repo_root.to_string_lossy().to_string()
+                }
+            }
+        };
+
+        let worker_base_sha = git::head_sha(Path::new(&workspace_path))
+            .or_else(|_| git::head_sha(&self.repo_root))
+            .ok();
+
+        let (auth_token, brief_post) = {
+            let guard = self.lock_store()?;
+            for ch in &parsed_channels {
+                guard.create_channel(ch, "", actor)?;
+            }
+            let head = guard.head_seq()?;
+            let record = MemberRecord {
+                name: worker_name.clone(),
+                role: params.role,
+                parent: Some(actor.clone()),
+                model: model.clone(),
+                workspace_mode: workspace,
+                workspace_path: workspace_path.clone(),
+                channels: parsed_channels,
+                state: MemberState::Working,
+                wake_mode: WakeMode::Working,
+                wait_since: head,
+                last_read_seq: head,
+                last_post_seq: Seq::ZERO,
+                last_error: None,
+                owned_paths: params.owned_paths,
+            };
+            let token = guard.insert_member(&record)?;
+            // Read again under this guard so a concurrent add is not lost.
+            let tickets = Self::tickets_with(&guard, mode, ticket, &worker_name, params.role)?;
+            Self::save_tickets_in(&guard, &tickets)?;
+            if let Some(sha) = &worker_base_sha {
+                guard.set_meta(&format!("base_sha:{}", worker_name.as_str()), sha)?;
+            }
+            let brief_text = format!("@{} {}", worker_name, params.brief.trim());
+            let post = guard.append_post(&primary_channel, actor, &brief_text)?;
+            (token, post)
+        };
+
+        let added = AddedWorker {
+            name: worker_name,
+            role: params.role,
+            brief: params.brief,
+            model,
+            workspace_path,
+            auth_token,
+            brief_seq: brief_post.seq,
+            fork_from,
+        };
+
+        let _ = self.events.send(BrokerEvent::PostCreated(brief_post));
+        let _ = self.events.send(BrokerEvent::WorkerAdded(added.clone()));
+        self.notify.notify_waiters();
+
+        Ok(added)
+    }
+
+    /// Refuses an add the mode or caller does not allow, a name already taken, a ticket from
+    /// anyone but the coordinator, and an unknown ticket, before a worktree is made.
+    fn authorize_add_on_ticket(
+        &self,
+        actor: &MemberName,
+        ticket: Option<&str>,
+        worker: &MemberName,
+        role: RoleId,
+        mode: WorkflowMode,
+    ) -> Result<(), BrokerError> {
+        authorize_add_worker(actor, role, mode)?;
+        if self.lock_store()?.get_member(worker)?.is_some() {
+            return Err(CoreError::MemberAlreadyExists {
+                name: worker.clone(),
+            }
+            .into());
+        }
+        self.refuse_add_by_scout(actor)?;
+        if ticket.is_some() && !actor.is_coordinator() {
+            return Err(CoreError::PermissionDenied {
+                actor: actor.to_string(),
+                action: "swarm.add",
+                reason: "only the coordinator puts workers on tickets".to_owned(),
+            }
+            .into());
+        }
+        Self::tickets_with(&*self.lock_store()?, mode, ticket, worker, role)?;
+        Ok(())
+    }
+
+    pub fn kill_worker(&self, actor: &MemberName, target_name: &str) -> Result<(), BrokerError> {
+        let name = MemberName::parse_any(target_name)?;
+        {
+            let guard = self.lock_store()?;
+            let mut target = guard
+                .get_member(&name)?
+                .ok_or_else(|| CoreError::MemberNotFound { name: name.clone() })?;
+            authorize_kill(actor, &target)?;
+            target.state = MemberState::Killed;
+            target.wake_mode = WakeMode::Working;
+            guard.update_member(&target)?;
+        }
+        // The worktree and branch stay until run-end cleanup, once the worker's process is gone.
+        let _ = self.events.send(BrokerEvent::WorkerKilled { name });
+        self.notify.notify_waiters();
+        Ok(())
+    }
+
+    pub fn switch_model(
+        &self,
+        actor: &MemberName,
+        target_name: Option<&str>,
+        new_model: &str,
+    ) -> Result<MemberRecord, BrokerError> {
+        let trimmed_model = new_model.trim();
+        if trimmed_model.is_empty() {
+            return Err(BrokerError::Core(CoreError::InvalidConfig(
+                "model must not be empty".to_owned(),
+            )));
+        }
+        let name = match target_name {
+            Some(raw) if !raw.trim().is_empty() => MemberName::parse_any(raw)?,
+            _ => actor.clone(),
+        };
+        let guard = self.lock_store()?;
+        let mut target = guard
+            .get_member(&name)?
+            .ok_or_else(|| CoreError::MemberNotFound { name: name.clone() })?;
+        authorize_model_switch(actor, &target)?;
+        trimmed_model.clone_into(&mut target.model);
+        target.last_error = None;
+        guard.update_member(&target)?;
+        let _ = self.events.send(BrokerEvent::ModelSwitched {
+            name: target.name.clone(),
+            model: target.model.clone(),
+        });
+        Ok(target)
+    }
+
+    pub fn post_message(
+        &self,
+        sender: &MemberName,
+        channel: Option<&str>,
+        text: &str,
+    ) -> Result<BoardPost, BrokerError> {
+        let post = Self::append_post_locked(&*self.lock_store()?, sender, channel, text)?;
+        self.announce_post(&post);
+        Ok(post)
+    }
+
+    /// `post_message`'s write, for callers that already hold the store guard; follow it with
+    /// [`Self::announce_post`] once the guard is dropped.
+    pub(super) fn append_post_locked(
+        guard: &BoardStore,
+        sender: &MemberName,
+        channel: Option<&str>,
+        text: &str,
+    ) -> Result<BoardPost, BrokerError> {
+        let resolved_channel = match channel {
+            Some(ch) if !ch.trim().is_empty() => ChannelName::parse(ch)?,
+            _ => guard
+                .get_member(sender)?
+                .and_then(|m| m.channels.first().cloned())
+                .unwrap_or_else(ChannelName::main),
+        };
+        let post = guard.append_post(&resolved_channel, sender, text)?;
+
+        // Transparently revive any `stopped` member explicitly addressed by this post.
+        let members = guard.list_members()?;
+        for mut m in members {
+            if m.state == MemberState::Stopped && m.is_addressed_by(&post) {
+                m.state = MemberState::Waiting;
+                guard.update_member(&m)?;
+            }
+        }
+        Ok(post)
+    }
+
+    /// Tells listeners and waiting members about a post already on the board.
+    pub(super) fn announce_post(&self, post: &BoardPost) {
+        let _ = self.events.send(BrokerEvent::PostCreated(post.clone()));
+        self.notify.notify_waiters();
+    }
+
+    pub fn read_board(
+        &self,
+        reader: &MemberName,
+        since: Seq,
+        channel: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<BoardPost>, BrokerError> {
+        let guard = self.lock_store()?;
+        let all = guard.read_posts(since, channel, limit)?;
+        let member = guard.get_member(reader)?;
+
+        let visible: Vec<BoardPost> = match (&member, channel) {
+            (Some(m), None) => all
+                .into_iter()
+                .filter(|p| m.sees_channel(&p.channel) || m.is_addressed_by(p))
+                .collect(),
+            _ => all,
+        };
+
+        if let (Some(mut m), Some(last)) = (member, visible.last()) {
+            if last.seq > m.last_read_seq {
+                m.last_read_seq = last.seq;
+                guard.update_member(&m)?;
+            }
+        }
+        Ok(visible)
+    }
+
+    pub fn list_members(&self) -> Result<Vec<MemberRecord>, BrokerError> {
+        let guard = self.lock_store()?;
+        Ok(guard.list_members()?)
+    }
+
+    /// Zero-cost async `swarm_wait{since, mentions_only}`: returns immediately if a matching post
+    /// already exists past `since`, otherwise parks on `Notify` until a matching post commits
+    /// (or `timeout` elapses).
+    pub async fn swarm_wait(
+        &self,
+        member_name: &MemberName,
+        since: Seq,
+        mentions_only: bool,
+        timeout: Option<Duration>,
+    ) -> Result<Vec<BoardPost>, BrokerError> {
+        let deadline = timeout.map(|d| tokio::time::Instant::now() + d);
+        let mut restore_working_on_timeout = false;
+
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let matching = {
+                let guard = self.lock_store()?;
+                let mut member =
+                    guard
+                        .get_member(member_name)?
+                        .ok_or_else(|| CoreError::MemberNotFound {
+                            name: member_name.clone(),
+                        })?;
+                if member.state == MemberState::Killed {
+                    return Err(BrokerError::Core(CoreError::MemberKilled {
+                        name: member_name.clone(),
+                    }));
+                }
+
+                let candidates = guard.read_posts(since, Some("*"), 500)?;
+                let hits: Vec<BoardPost> = candidates
+                    .into_iter()
+                    .filter(|p| should_wake_member(&member, p, since, mentions_only))
+                    .collect();
+
+                if hits.is_empty() {
+                    if timeout.is_some() && member.state == MemberState::Working {
+                        restore_working_on_timeout = true;
+                    }
+                    member.state = MemberState::Waiting;
+                    member.wake_mode = if mentions_only {
+                        WakeMode::Mentions
+                    } else {
+                        WakeMode::Anything
+                    };
+                    member.wait_since = since;
+                    guard.update_member(&member)?;
+                } else {
+                    member.state = MemberState::Working;
+                    member.wake_mode = WakeMode::Working;
+                    if let Some(last) = hits.last()
+                        && last.seq > member.last_read_seq
+                    {
+                        member.last_read_seq = last.seq;
+                    }
+                    guard.update_member(&member)?;
+                }
+                hits
+            };
+
+            if !matching.is_empty() {
+                return Ok(matching);
+            }
+
+            match deadline {
+                Some(dl) => {
+                    if tokio::time::timeout_at(dl, notified).await.is_err() {
+                        if restore_working_on_timeout {
+                            let _ = self.set_member_state(member_name, MemberState::Working, None);
+                        }
+                        return Ok(Vec::new());
+                    }
+                }
+                None => notified.await,
+            }
+        }
+    }
+
+    // --- First-class Proof-Driven Development (PDD) Operations ---
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one field per spec input from the MCP tool"
+    )]
+    pub fn submit_pdd_spec(
+        &self,
+        author: &MemberName,
+        spec_id: String,
+        invariants_summary: Vec<String>,
+        locked_paths: Vec<String>,
+        tier_override: Option<ProofTier>,
+        test_command: Option<String>,
+        build_command: Option<String>,
+    ) -> Result<PddSpec, BrokerError> {
+        let guard = self.lock_store()?;
+        if guard.get_pdd_spec(&spec_id)?.is_some() {
+            return Err(BrokerError::Core(CoreError::InvalidConfig(format!(
+                "PDD spec '{spec_id}' already exists; submit the revised spec under a new spec_id"
+            ))));
+        }
+        // A caller may ask for a stricter tier than the run's, never a looser one: a spec at
+        // tier `none` locks with no approval.
+        let run_tier = guard.get_proof_tier()?;
+        let tier = tier_override.map_or(run_tier, |t| t.max(run_tier));
+        let non_empty = |c: Option<String>| c.filter(|c| !c.trim().is_empty());
+        let test_command = non_empty(test_command);
+        if tier.requires_pdd() && test_command.is_none() {
+            return Err(BrokerError::Core(CoreError::InvalidConfig(format!(
+                "spec '{spec_id}' was not stored: this proof tier needs a `test_command` that runs the spec's tests, for example \"cargo test --test auth_spec\" (add `build_command` if the project has a build step). The harness runs it at lock, where it must fail against the outlines"
+            ))));
+        }
+        let mut spec = PddSpec::new(
+            spec_id,
+            tier,
+            author.clone(),
+            invariants_summary,
+            locked_paths,
+        );
+        spec.test_command = test_command;
+        spec.build_command = non_empty(build_command);
+        guard.save_pdd_spec(&spec)?;
+        Ok(spec)
+    }
+
+    /// Invariant approval by a swarm member over MCP. The recorded approver is always `actor`,
+    /// who must hold an independent reviewing role (the same roles that may record a run
+    /// sign-off). Human owner (`Interactive`) sign-off reaches the spec only via the Hub's
+    /// `/api/pdd/approve` endpoint, which calls [`Self::approve_invariants`].
+    pub fn approve_invariants_as_member(
+        &self,
+        actor: &MemberName,
+        spec_id: &str,
+    ) -> Result<PddSpec, BrokerError> {
+        let role = self.member_role(actor)?;
+        if !is_independent_qa_role(role) {
+            return Err(BrokerError::Core(CoreError::PermissionDenied {
+                actor: actor.as_str().to_owned(),
+                action: "approve_invariants",
+                reason: format!(
+                    "role '{}' cannot approve spec invariants; an independent qa, reviewer, seam-reviewer, visual-critic, tester, or challenger must",
+                    role.as_str()
+                ),
+            }));
+        }
+        self.approve_invariants(spec_id, SignOffMode::Autonomous, actor.as_str().to_owned())
+    }
+
+    /// Records a sign-off with a trusted approver name; callers must have authenticated it.
+    pub fn approve_invariants(
+        &self,
+        spec_id: &str,
+        mode: SignOffMode,
+        approver: String,
+    ) -> Result<PddSpec, BrokerError> {
+        let guard = self.lock_store()?;
+        let mut spec = guard
+            .get_pdd_spec(spec_id)?
+            .ok_or_else(|| CoreError::PddSpecNotFound {
+                spec_id: spec_id.to_owned(),
+            })?;
+        spec.record_sign_off(InvariantSignOff {
+            mode,
+            approver,
+            approved_at_utc: Utc::now().to_rfc3339(),
+        })?;
+        guard.save_pdd_spec(&spec)?;
+        Ok(spec)
+    }
+
+    pub fn assign_pdd_builder(
+        &self,
+        actor: &MemberName,
+        spec_id: &str,
+        builder: &MemberName,
+    ) -> Result<PddSpec, BrokerError> {
+        if !actor.is_coordinator() {
+            return Err(CoreError::PermissionDenied {
+                actor: actor.to_string(),
+                action: "assign_builder",
+                reason: "only the coordinator assigns builders to specs".to_owned(),
+            }
+            .into());
+        }
+        let guard = self.lock_store()?;
+        let role = guard
+            .get_member(builder)?
+            .ok_or_else(|| CoreError::MemberNotFound {
+                name: builder.clone(),
+            })?
+            .role;
+        validate_role_separation(builder, &[role], RoleId::Builder)?;
+        let mut spec = guard
+            .get_pdd_spec(spec_id)?
+            .ok_or_else(|| CoreError::PddSpecNotFound {
+                spec_id: spec_id.to_owned(),
+            })?;
+        spec.assign_builder(builder.clone())?;
+        guard.save_pdd_spec(&spec)?;
+        Ok(spec)
+    }
+
+    pub fn lock_pdd_spec(
+        &self,
+        actor: &MemberName,
+        spec_id: &str,
+        commit_sha: Option<String>,
+    ) -> Result<PddSpec, BrokerError> {
+        // The store guard is released while the spec's commands run: a build can take minutes
+        // and every board call needs that guard.
+        let spec = lockable_pdd_spec(&*self.lock_store()?, actor, spec_id)?;
+        // Specs stored before `test_command` existed carry none; they lock as they always did.
+        let author_workspace = match spec.test_command {
+            Some(_) => Some(self.live_workspace(
+                actor,
+                &spec.author,
+                "lock_spec",
+                "the spec's tests run in its author's workspace at lock, so submit the spec again from a live workspace",
+            )?),
+            None => None,
+        };
+        // The spec's tests run in the author's workspace, so names such as `HEAD` mean its HEAD.
+        let git_dir = author_workspace.as_deref().unwrap_or(&self.repo_root);
+        let resolved_sha = match commit_sha.filter(|sha| !sha.trim().is_empty()) {
+            // A named commit must be a real one, stored as its id: a symbolic name such as
+            // `HEAD`, or an unknown revision, would leave the locked-path check with nothing
+            // fixed to compare against.
+            Some(sha) if git::is_git_repo(git_dir) => git::resolve_commit_sha(git_dir, sha.trim())?,
+            Some(sha) => sha,
+            None => git::head_sha(git_dir).unwrap_or_else(|_| "HEAD".to_owned()),
+        };
+        // Refuse an unapproved or already-locked spec before spending minutes on its commands.
+        spec.clone().lock(resolved_sha.clone())?;
+        if let Some(workspace) = &author_workspace {
+            broker_gates::check_spec_fails_against_outlines(
+                actor,
+                &self.repo_root,
+                workspace,
+                &resolved_sha,
+                &spec,
+                &self.project_config.cache,
+                crate::adapters::jigs::check_timeout(),
+            )?;
+        }
+        let guard = self.lock_store()?;
+        let mut spec = lockable_pdd_spec(&guard, actor, spec_id)?;
+        spec.lock(resolved_sha)?;
+        guard.save_pdd_spec(&spec)?;
+        Ok(spec)
+    }
+
+    pub fn list_pdd_specs(&self) -> Result<Vec<PddSpec>, BrokerError> {
+        let guard = self.lock_store()?;
+        Ok(guard.list_pdd_specs()?)
+    }
+
+    pub fn member_role(&self, member: &MemberName) -> Result<RoleId, BrokerError> {
+        Ok(self
+            .lock_store()?
+            .get_member(member)?
+            .ok_or_else(|| CoreError::MemberNotFound {
+                name: member.clone(),
+            })?
+            .role)
+    }
+
+    /// `member`'s recorded workspace, where a spec's commands run. Unlike
+    /// [`Self::member_workspace_path`] there is no fallback: running the commands anywhere else
+    /// would check the wrong tree. `hint` says what to do instead.
+    pub(crate) fn live_workspace(
+        &self,
+        actor: &MemberName,
+        member: &MemberName,
+        action: &'static str,
+        hint: &str,
+    ) -> Result<PathBuf, BrokerError> {
+        let recorded = self
+            .lock_store()?
+            .get_member(member)?
+            .map(|m| PathBuf::from(m.workspace_path));
+        match recorded {
+            Some(path) if path.is_dir() => Ok(path),
+            _ => Err(BrokerError::Core(CoreError::PermissionDenied {
+                actor: actor.as_str().to_owned(),
+                action,
+                reason: format!(
+                    "'@{member}' has no workspace directory on this run (was its worktree removed?); {hint}"
+                ),
+            })),
+        }
+    }
+
+    pub fn member_workspace_path(&self, member: &MemberName) -> Result<PathBuf, BrokerError> {
+        let guard = self.lock_store()?;
+        let path = guard
+            .get_member(member)?
+            .map(|m| PathBuf::from(m.workspace_path))
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.repo_root.clone());
+        Ok(path)
+    }
+}
+
+/// Loads `spec_id` for locking, refusing a builder (who must not choose its own commit).
+fn lockable_pdd_spec(
+    guard: &BoardStore,
+    actor: &MemberName,
+    spec_id: &str,
+) -> Result<PddSpec, BrokerError> {
+    let spec = guard
+        .get_pdd_spec(spec_id)?
+        .ok_or_else(|| CoreError::PddSpecNotFound {
+            spec_id: spec_id.to_owned(),
+        })?;
+    let role = guard
+        .get_member(actor)?
+        .ok_or_else(|| CoreError::MemberNotFound {
+            name: actor.clone(),
+        })?
+        .role;
+    if role == RoleId::Builder || spec.assigned_builders.contains(actor) {
+        return Err(BrokerError::Core(CoreError::PermissionDenied {
+            actor: actor.as_str().to_owned(),
+            action: "lock_spec",
+            reason: "a builder cannot choose the commit its spec is locked at".to_owned(),
+        }));
+    }
+    Ok(spec)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "unit tests assert invariants directly"
+)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::adapters::config::save_global_models_config;
+    use crate::core::providers::{FailoverConfig, RoleModelTarget};
+
+    #[test]
+    fn open_for_hub_applies_global_models_config_and_repo_override_and_rejects_malformed() {
+        let tmp = TempDir::new().expect("tempdir");
+        let hub_home = tmp.path().join("hub-home");
+        let repo = tmp.path().join("repo");
+        let run_dir = tmp.path().join("run-1");
+        std::fs::create_dir_all(repo.join(".swarm")).expect("mkdir .swarm");
+        std::fs::create_dir_all(&run_dir).expect("mkdir run");
+
+        let tgt = |d: &str, m: &str| RoleModelTarget {
+            driver: d.to_owned(),
+            provider: d.to_owned(),
+            model: m.to_owned(),
+            command: Vec::new(),
+            reasoning_effort: None,
+        };
+        let global_cfg = ModelsConfig {
+            defaults: tgt("codex", "global-builder-gpt5"),
+            roles: BTreeMap::from([("reviewer".to_owned(), tgt("claude", "global-reviewer-opus"))]),
+            failover: FailoverConfig {
+                chain: vec!["global-builder-gpt5".to_owned(), "o3".to_owned()],
+            },
+        };
+        save_global_models_config(&hub_home, &global_cfg).expect("save global models");
+
+        let (broker, _) =
+            SwarmBroker::open_for_hub(repo.clone(), run_dir, &hub_home).expect("open_for_hub");
+        let b_res = broker.models_config().resolve(RoleId::Builder);
+        assert_eq!(
+            (b_res.model.as_str(), b_res.driver.as_str()),
+            ("global-builder-gpt5", "codex")
+        );
+        assert_eq!(
+            broker.models_config().resolve(RoleId::Reviewer).model,
+            "global-reviewer-opus"
+        );
+        assert_eq!(
+            broker.list_members().expect("members")[0].model,
+            "global-builder-gpt5"
+        );
+
+        let added = broker
+            .add_worker(
+                &MemberName::coordinator(),
+                AddWorkerParams {
+                    name: "rev".to_owned(),
+                    role: RoleId::Reviewer,
+                    brief: "Review changes".to_owned(),
+                    model: None,
+                    workspace: WorkspaceMode::Inherit,
+                    channels: vec!["main".to_owned()],
+                    fork: None,
+                    owned_paths: Vec::new(),
+                },
+            )
+            .expect("add_worker");
+        assert_eq!(added.model, "global-reviewer-opus");
+
+        // Malformed repo `.swarm/models.toml` must fail explicitly instead of silently falling back.
+        std::fs::write(repo.join(".swarm/models.toml"), "[[[broken toml")
+            .expect("write malformed repo models");
+        let bad_run = tmp.path().join("run-2");
+        std::fs::create_dir_all(&bad_run).expect("mkdir bad_run");
+        let err = SwarmBroker::open_for_hub(repo, bad_run, &hub_home);
+        assert!(
+            matches!(err, Err(BrokerError::Config(ConfigError::Parse { .. }))),
+            "expected ConfigError::Parse on malformed repo models.toml, got {err:?}"
+        );
+    }
+}

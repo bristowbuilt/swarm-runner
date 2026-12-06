@@ -1,0 +1,732 @@
+//! Async concurrent, timeout-bounded discovery for universal agent harnesses.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use tokio::process::Command;
+
+use crate::adapters::config::{
+    ConfigError, default_hub_home, load_global_models_config, load_repo_models_config,
+};
+use crate::adapters::drivers::acp::{antigravity_auth_ready, discover_antigravity_acp_command};
+use crate::adapters::secrets::{apply_env_map_tokio, load_secret_env_map, redact_with_env_map};
+use crate::core::providers::{
+    DiscoveredModel, DiscoveredProvider, ModelsConfig, ModelsConfigSource, ProviderCatalog,
+    ProviderId, parse_omp_models_json, parse_omp_usage_json,
+};
+use crate::core::service::augment_daemon_path;
+
+/// Per-subprocess probe timeout so `GET /api/providers` stays fast even if a CLI hangs.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Shared effective `ModelsConfig` resolver used across Hub Settings API, Hub Advisor,
+/// `SwarmBroker`, and CLI commands.
+///
+/// Enforces strict whole-file precedence:
+/// 1. Repo override (`<repo>/.swarm/models.toml` or `<repo>/models.toml`) -> `ModelsConfigSource::Repo`
+/// 2. Global override (`<hub_home>/models.toml`) -> `ModelsConfigSource::Global`
+/// 3. Live provider discovery (`discover_providers().await.recommended_config`) -> `ModelsConfigSource::Auto`
+///
+/// Checks repo and global files synchronously first so explicit configs never pay discovery cost,
+/// and propagates parse/validation errors instead of silently falling back to hardcoded defaults.
+pub async fn resolve_effective_models_config(
+    repo_root: Option<&Path>,
+    hub_home: &Path,
+) -> Result<(ModelsConfig, ModelsConfigSource), ConfigError> {
+    if let Some(repo) = repo_root {
+        if let Some(repo_cfg) = load_repo_models_config(repo)? {
+            return Ok((repo_cfg, ModelsConfigSource::Repo));
+        }
+    }
+    if let Some(global_cfg) = load_global_models_config(hub_home)? {
+        return Ok((global_cfg, ModelsConfigSource::Global));
+    }
+    let catalog = discover_providers_in(hub_home).await;
+    Ok((catalog.recommended_config, ModelsConfigSource::Auto))
+}
+
+/// Synchronous companion to [`resolve_effective_models_config`] for sync constructors such as
+/// `SwarmBroker::open`. Checks repo and global config files synchronously with zero overhead and
+/// only runs `discover_providers_in(hub_home)` on a dedicated helper runtime thread when neither
+/// file exists, making it safe to call from both non-Tokio and current-thread/multi-thread Tokio
+/// contexts.
+pub fn resolve_effective_models_config_blocking(
+    repo_root: Option<&Path>,
+    hub_home: &Path,
+) -> Result<(ModelsConfig, ModelsConfigSource), ConfigError> {
+    if let Some(repo) = repo_root {
+        if let Some(repo_cfg) = load_repo_models_config(repo)? {
+            return Ok((repo_cfg, ModelsConfigSource::Repo));
+        }
+    }
+    if let Some(global_cfg) = load_global_models_config(hub_home)? {
+        return Ok((global_cfg, ModelsConfigSource::Global));
+    }
+
+    let hub_home_owned = hub_home.to_path_buf();
+    let recommended = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()
+            .map(|rt| {
+                rt.block_on(discover_providers_in(&hub_home_owned))
+                    .recommended_config
+            })
+    })
+    .join()
+    .ok()
+    .flatten()
+    .unwrap_or_default();
+
+    Ok((recommended, ModelsConfigSource::Auto))
+}
+
+/// Probes all 6 supported provider harnesses concurrently with bounded per-probe timeouts
+/// using the default hub home (`~/.swarm-runner` / `SWARM_HUB_HOME`) secrets vault and computes
+/// smart default routing recommendations.
+pub async fn discover_providers() -> ProviderCatalog {
+    discover_providers_in(&default_hub_home()).await
+}
+
+/// Probes all 6 supported provider harnesses concurrently with bounded per-probe timeouts,
+/// injecting validated secrets from `<hub_home>/secrets.json` without overwriting explicit
+/// user environment overrides.
+pub async fn discover_providers_in(hub_home: &Path) -> ProviderCatalog {
+    let vault_env = load_secret_env_map(hub_home);
+    let claude_vault = vault_env.clone();
+    let codex_vault = vault_env.clone();
+    let (omp, claude, antigravity, codex, pi, opencode) = tokio::join!(
+        probe_omp(&vault_env),
+        probe_blocking(ProviderId::Claude, move || probe_claude(&claude_vault)),
+        probe_blocking(ProviderId::Antigravity, probe_antigravity),
+        probe_blocking(ProviderId::Codex, move || probe_codex(&codex_vault)),
+        probe_pi(&vault_env),
+        probe_opencode(&vault_env),
+    );
+
+    ProviderCatalog::from_providers(vec![omp, claude, antigravity, codex, pi, opencode])
+}
+
+async fn probe_blocking<F>(id: ProviderId, f: F) -> DiscoveredProvider
+where
+    F: FnOnce() -> DiscoveredProvider + Send + 'static,
+{
+    match tokio::task::spawn_blocking(f).await {
+        Ok(provider) => provider,
+        Err(_) => DiscoveredProvider {
+            id,
+            label: id.as_str().to_owned(),
+            driver: id.default_driver().to_owned(),
+            installed: false,
+            ready: false,
+            detail: "blocking probe task cancelled".to_owned(),
+            models: Vec::new(),
+            accounts: Vec::new(),
+        },
+    }
+}
+
+async fn probe_omp(vault_env: &BTreeMap<String, String>) -> DiscoveredProvider {
+    let mut extras = Vec::new();
+    if let Some(home) = home_dir() {
+        extras.push(home.join(".bun/bin/omp"));
+    }
+    let Some(omp_bin) = find_binary("omp", &extras) else {
+        return DiscoveredProvider {
+            id: ProviderId::Omp,
+            label: "Oh My Pi (omp)".to_owned(),
+            driver: "acp".to_owned(),
+            installed: false,
+            ready: false,
+            detail: "omp binary not found on PATH or ~/.bun/bin/omp".to_owned(),
+            models: Vec::new(),
+            accounts: Vec::new(),
+        };
+    };
+
+    let omp_bin_str = omp_bin.to_string_lossy().into_owned();
+    let (models_res, usage_res) = tokio::join!(
+        run_bounded_command(&omp_bin, &["models", "--json"], vault_env),
+        run_bounded_command(&omp_bin, &["usage", "--json"], vault_env),
+    );
+
+    let mut models = match &models_res {
+        ProbeOutput::Success(stdout) => parse_omp_models_json(stdout),
+        ProbeOutput::Failed(_) | ProbeOutput::TimedOut => Vec::new(),
+    };
+    for model in &mut models {
+        "acp".clone_into(&mut model.driver);
+        model.command = vec![omp_bin_str.clone(), "acp".to_owned()];
+    }
+
+    let accounts = match &usage_res {
+        ProbeOutput::Success(stdout) => parse_omp_usage_json(stdout),
+        ProbeOutput::Failed(_) | ProbeOutput::TimedOut => Vec::new(),
+    };
+
+    let healthy_models = matches!(models_res, ProbeOutput::Success(_));
+    let ready = !models.is_empty() || !accounts.is_empty() || healthy_models;
+
+    let detail = if ready {
+        format!(
+            "{} models, {} usage reports via {}",
+            models.len(),
+            accounts.len(),
+            omp_bin.display()
+        )
+    } else {
+        match models_res {
+            ProbeOutput::TimedOut => format!("omp probe timed out ({})", omp_bin.display()),
+            ProbeOutput::Failed(reason) => {
+                format!(
+                    "omp installed at {} but probe failed: {reason}",
+                    omp_bin.display()
+                )
+            }
+            ProbeOutput::Success(_) => format!("omp installed at {}", omp_bin.display()),
+        }
+    };
+
+    DiscoveredProvider {
+        id: ProviderId::Omp,
+        label: "Oh My Pi (omp)".to_owned(),
+        driver: "acp".to_owned(),
+        installed: true,
+        ready,
+        detail,
+        models,
+        accounts,
+    }
+}
+
+fn probe_claude(vault_env: &BTreeMap<String, String>) -> DiscoveredProvider {
+    let bin = find_binary("claude", &[]);
+    let installed = bin.is_some();
+    let auth_ready = claude_auth_ready(vault_env);
+    let ready = installed && auth_ready;
+
+    let models = vec![
+        DiscoveredModel {
+            id: "opus".to_owned(),
+            label: "Claude Opus".to_owned(),
+            provider: "claude".to_owned(),
+            driver: "claude".to_owned(),
+            command: Vec::new(),
+            context_window: Some(200_000),
+            note: Some("Flagship reasoning & review model".to_owned()),
+        },
+        DiscoveredModel {
+            id: "sonnet".to_owned(),
+            label: "Claude Sonnet".to_owned(),
+            provider: "claude".to_owned(),
+            driver: "claude".to_owned(),
+            command: Vec::new(),
+            context_window: Some(200_000),
+            note: Some("Balanced coding & implementation model".to_owned()),
+        },
+        DiscoveredModel {
+            id: "haiku".to_owned(),
+            label: "Claude Haiku".to_owned(),
+            provider: "claude".to_owned(),
+            driver: "claude".to_owned(),
+            command: Vec::new(),
+            context_window: Some(200_000),
+            note: Some("Fast lightweight model".to_owned()),
+        },
+    ];
+
+    let detail = match (&bin, auth_ready) {
+        (Some(path), true) => format!("ready via {}", path.display()),
+        (Some(path), false) => {
+            format!(
+                "installed at {} — run `claude` login or set ANTHROPIC_API_KEY",
+                path.display()
+            )
+        }
+        (None, _) => "claude CLI not found on PATH".to_owned(),
+    };
+
+    DiscoveredProvider {
+        id: ProviderId::Claude,
+        label: "Claude Code".to_owned(),
+        driver: "claude".to_owned(),
+        installed,
+        ready,
+        detail,
+        models,
+        accounts: Vec::new(),
+    }
+}
+
+fn probe_antigravity() -> DiscoveredProvider {
+    let cmd = discover_antigravity_acp_command();
+    let installed = cmd.is_some();
+    let auth_ready = antigravity_auth_ready();
+    let ready = installed && auth_ready;
+
+    let models = vec![DiscoveredModel {
+        id: "neon".to_owned(),
+        label: "Gemini Neon".to_owned(),
+        provider: "antigravity".to_owned(),
+        driver: "acp".to_owned(),
+        command: Vec::new(),
+        context_window: Some(1_000_000),
+        note: Some("Antigravity ACP default builder model".to_owned()),
+    }];
+
+    let detail = match (cmd.as_deref().and_then(|c| c.first()), auth_ready) {
+        (Some(bin), true) => format!("ready via {bin}"),
+        (Some(bin), false) => {
+            format!("installed ({bin}) — run `swarm-runner auth antigravity`")
+        }
+        (None, _) => "agy / antigravity-acp not found".to_owned(),
+    };
+
+    DiscoveredProvider {
+        id: ProviderId::Antigravity,
+        label: "Antigravity ACP".to_owned(),
+        driver: "acp".to_owned(),
+        installed,
+        ready,
+        detail,
+        models,
+        accounts: Vec::new(),
+    }
+}
+
+fn probe_codex(vault_env: &BTreeMap<String, String>) -> DiscoveredProvider {
+    let codex_bin = find_binary("codex", &[]);
+    let codex_acp_bin = find_binary("codex-acp", &[]);
+    let installed = codex_bin.is_some() || codex_acp_bin.is_some();
+    let auth_ready = codex_auth_ready(vault_env);
+    let ready = installed && auth_ready;
+
+    let (driver, command, bin_label) = if let Some(path) = codex_bin {
+        ("codex".to_owned(), Vec::new(), Some(path))
+    } else if let Some(path) = codex_acp_bin {
+        let cmd = vec![path.to_string_lossy().into_owned()];
+        ("acp".to_owned(), cmd, Some(path))
+    } else {
+        ("codex".to_owned(), Vec::new(), None)
+    };
+
+    let models = vec![
+        DiscoveredModel {
+            id: "gpt-5.4".to_owned(),
+            label: "GPT-5.4".to_owned(),
+            provider: "codex".to_owned(),
+            driver: driver.clone(),
+            command: command.clone(),
+            context_window: Some(272_000),
+            note: Some("Flagship Codex reasoning & coding model".to_owned()),
+        },
+        DiscoveredModel {
+            id: "gpt-5-codex".to_owned(),
+            label: "GPT-5 Codex".to_owned(),
+            provider: "codex".to_owned(),
+            driver: driver.clone(),
+            command: command.clone(),
+            context_window: Some(272_000),
+            note: Some("Codex code-specialized model".to_owned()),
+        },
+        DiscoveredModel {
+            id: "o3".to_owned(),
+            label: "OpenAI o3".to_owned(),
+            provider: "codex".to_owned(),
+            driver: driver.clone(),
+            command,
+            context_window: Some(200_000),
+            note: Some("Deep reasoning model".to_owned()),
+        },
+    ];
+
+    let detail = match (bin_label, auth_ready) {
+        (Some(path), true) => format!("ready via {}", path.display()),
+        (Some(path), false) => {
+            format!(
+                "installed at {} — run `codex login` or set OPENAI_API_KEY",
+                path.display()
+            )
+        }
+        (None, _) => "codex / codex-acp not found on PATH".to_owned(),
+    };
+
+    DiscoveredProvider {
+        id: ProviderId::Codex,
+        label: "OpenAI Codex".to_owned(),
+        driver,
+        installed,
+        ready,
+        detail,
+        models,
+        accounts: Vec::new(),
+    }
+}
+
+async fn probe_pi(vault_env: &BTreeMap<String, String>) -> DiscoveredProvider {
+    let Some(pi_bin) = find_binary("pi", &[]) else {
+        return DiscoveredProvider {
+            id: ProviderId::Pi,
+            label: "Pi Coding Agent".to_owned(),
+            driver: "pi".to_owned(),
+            installed: false,
+            ready: false,
+            detail: "pi CLI not found on PATH".to_owned(),
+            models: pi_fallback_models(),
+            accounts: Vec::new(),
+        };
+    };
+
+    let probe = run_bounded_command(&pi_bin, &["--list-models"], vault_env).await;
+    let probed_models = match &probe {
+        ProbeOutput::Success(stdout) => parse_plain_model_list(stdout, "pi", "pi", &[]),
+        ProbeOutput::Failed(_) | ProbeOutput::TimedOut => Vec::new(),
+    };
+
+    let auth_ready = pi_auth_ready(vault_env) || !probed_models.is_empty();
+    let models = if probed_models.is_empty() {
+        pi_fallback_models()
+    } else {
+        probed_models
+    };
+
+    let detail = if auth_ready {
+        format!("{} models via {}", models.len(), pi_bin.display())
+    } else {
+        format!(
+            "installed at {} — configure ~/.pi/agent/auth.json or provider API key",
+            pi_bin.display()
+        )
+    };
+
+    DiscoveredProvider {
+        id: ProviderId::Pi,
+        label: "Pi Coding Agent".to_owned(),
+        driver: "pi".to_owned(),
+        installed: true,
+        ready: auth_ready,
+        detail,
+        models,
+        accounts: Vec::new(),
+    }
+}
+
+async fn probe_opencode(vault_env: &BTreeMap<String, String>) -> DiscoveredProvider {
+    let Some(opencode_bin) = find_binary("opencode", &[]) else {
+        return DiscoveredProvider {
+            id: ProviderId::Opencode,
+            label: "OpenCode".to_owned(),
+            driver: "acp".to_owned(),
+            installed: false,
+            ready: false,
+            detail: "opencode CLI not found on PATH".to_owned(),
+            models: opencode_fallback_models(&["opencode".to_owned(), "acp".to_owned()]),
+            accounts: Vec::new(),
+        };
+    };
+
+    let acp_cmd = vec![
+        opencode_bin.to_string_lossy().into_owned(),
+        "acp".to_owned(),
+    ];
+    let probe = run_bounded_command(&opencode_bin, &["models"], vault_env).await;
+    let probed_models = match &probe {
+        ProbeOutput::Success(stdout) => parse_plain_model_list(stdout, "opencode", "acp", &acp_cmd),
+        ProbeOutput::Failed(_) | ProbeOutput::TimedOut => Vec::new(),
+    };
+
+    let auth_ready = opencode_auth_ready(vault_env) || !probed_models.is_empty();
+    let models = if probed_models.is_empty() {
+        opencode_fallback_models(&acp_cmd)
+    } else {
+        probed_models
+    };
+
+    let detail = if auth_ready {
+        format!("{} models via {}", models.len(), opencode_bin.display())
+    } else {
+        format!(
+            "installed at {} — configure OpenCode provider credentials",
+            opencode_bin.display()
+        )
+    };
+
+    DiscoveredProvider {
+        id: ProviderId::Opencode,
+        label: "OpenCode".to_owned(),
+        driver: "acp".to_owned(),
+        installed: true,
+        ready: auth_ready,
+        detail,
+        models,
+        accounts: Vec::new(),
+    }
+}
+
+fn pi_fallback_models() -> Vec<DiscoveredModel> {
+    vec![
+        DiscoveredModel {
+            id: "claude-sonnet-4-5".to_owned(),
+            label: "Claude Sonnet 4.5 (Pi)".to_owned(),
+            provider: "pi".to_owned(),
+            driver: "pi".to_owned(),
+            command: Vec::new(),
+            context_window: Some(200_000),
+            note: Some("Fallback Pi model".to_owned()),
+        },
+        DiscoveredModel {
+            id: "gpt-5".to_owned(),
+            label: "GPT-5 (Pi)".to_owned(),
+            provider: "pi".to_owned(),
+            driver: "pi".to_owned(),
+            command: Vec::new(),
+            context_window: Some(200_000),
+            note: Some("Fallback Pi model".to_owned()),
+        },
+    ]
+}
+
+fn opencode_fallback_models(acp_cmd: &[String]) -> Vec<DiscoveredModel> {
+    vec![DiscoveredModel {
+        id: "default".to_owned(),
+        label: "OpenCode Default".to_owned(),
+        provider: "opencode".to_owned(),
+        driver: "acp".to_owned(),
+        command: acp_cmd.to_vec(),
+        context_window: None,
+        note: Some("Default configured OpenCode model".to_owned()),
+    }]
+}
+
+#[derive(Debug)]
+enum ProbeOutput {
+    Success(String),
+    Failed(String),
+    TimedOut,
+}
+
+async fn run_bounded_command(
+    bin: &Path,
+    args: &[&str],
+    vault_env: &BTreeMap<String, String>,
+) -> ProbeOutput {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    if let Some(home) = home_dir() {
+        let current = std::env::var("PATH").unwrap_or_default();
+        let augmented = augment_daemon_path(&current, &home.to_string_lossy());
+        cmd.env("PATH", augmented);
+    }
+    apply_env_map_tokio(&mut cmd, vault_env, &[]);
+
+    match tokio::time::timeout(PROBE_TIMEOUT, cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => {
+            ProbeOutput::Success(String::from_utf8_lossy(&out.stdout).into_owned())
+        }
+        Ok(Ok(out)) => {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            let code = out.status.code().unwrap_or(1);
+            let reason = if stderr.is_empty() {
+                format!("exit code {code}")
+            } else {
+                stderr.lines().next().unwrap_or("non-zero exit").to_owned()
+            };
+            ProbeOutput::Failed(redact_with_env_map(vault_env, &reason))
+        }
+        Ok(Err(err)) => ProbeOutput::Failed(redact_with_env_map(vault_env, &err.to_string())),
+        Err(_) => ProbeOutput::TimedOut,
+    }
+}
+
+fn parse_plain_model_list(
+    stdout: &str,
+    provider: &str,
+    driver: &str,
+    command: &[String],
+) -> Vec<DiscoveredModel> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with("---")
+            || line.starts_with("===")
+            || line.to_ascii_lowercase().starts_with("provider")
+            || line.to_ascii_lowercase().starts_with("available models")
+        {
+            continue;
+        }
+        let token = line
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches(['-', '*', ',', ';']);
+        if token.is_empty() || token.len() > 160 {
+            continue;
+        }
+        if seen.insert(token.to_owned()) {
+            out.push(DiscoveredModel {
+                id: token.to_owned(),
+                label: token.to_owned(),
+                provider: provider.to_owned(),
+                driver: driver.to_owned(),
+                command: command.to_vec(),
+                context_window: None,
+                note: None,
+            });
+        }
+    }
+    out
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+fn env_non_empty(key: &str) -> bool {
+    std::env::var(key).is_ok_and(|v| !v.trim().is_empty())
+}
+
+fn env_or_vault_non_empty(key: &str, vault_env: &BTreeMap<String, String>) -> bool {
+    env_non_empty(key) || vault_env.get(key).is_some_and(|v| !v.trim().is_empty())
+}
+
+fn file_non_empty(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() > 0)
+}
+
+fn claude_auth_ready(vault_env: &BTreeMap<String, String>) -> bool {
+    if env_or_vault_non_empty("ANTHROPIC_API_KEY", vault_env) {
+        return true;
+    }
+    let Some(home) = home_dir() else {
+        return false;
+    };
+    let candidates = [
+        home.join(".claude/.credentials.json"),
+        home.join(".claude/credentials.json"),
+        home.join(".claude/settings.json"),
+        home.join(".claude/.claude.json"),
+        home.join(".claude.json"),
+    ];
+    candidates.iter().any(|p| file_non_empty(p))
+}
+
+fn codex_auth_ready(vault_env: &BTreeMap<String, String>) -> bool {
+    if env_or_vault_non_empty("OPENAI_API_KEY", vault_env) {
+        return true;
+    }
+    let Some(home) = home_dir() else {
+        return false;
+    };
+    file_non_empty(&home.join(".codex/auth.json"))
+}
+
+fn pi_auth_ready(vault_env: &BTreeMap<String, String>) -> bool {
+    if env_or_vault_non_empty("ANTHROPIC_API_KEY", vault_env)
+        || env_or_vault_non_empty("OPENAI_API_KEY", vault_env)
+        || env_or_vault_non_empty("GEMINI_API_KEY", vault_env)
+        || env_or_vault_non_empty("OPENROUTER_API_KEY", vault_env)
+        || env_or_vault_non_empty("DEEPSEEK_API_KEY", vault_env)
+    {
+        return true;
+    }
+    let Some(home) = home_dir() else {
+        return false;
+    };
+    let candidates = [
+        home.join(".pi/agent/auth.json"),
+        home.join(".pi/agent/models.json"),
+    ];
+    candidates.iter().any(|p| file_non_empty(p))
+}
+
+fn opencode_auth_ready(vault_env: &BTreeMap<String, String>) -> bool {
+    if env_or_vault_non_empty("ANTHROPIC_API_KEY", vault_env)
+        || env_or_vault_non_empty("OPENAI_API_KEY", vault_env)
+        || env_or_vault_non_empty("GEMINI_API_KEY", vault_env)
+        || env_or_vault_non_empty("OPENROUTER_API_KEY", vault_env)
+        || env_or_vault_non_empty("DEEPSEEK_API_KEY", vault_env)
+    {
+        return true;
+    }
+    let Some(home) = home_dir() else {
+        return false;
+    };
+    let candidates = [
+        home.join(".local/share/opencode/auth.json"),
+        home.join(".config/opencode/opencode.json"),
+        home.join(".config/opencode/config.json"),
+    ];
+    candidates.iter().any(|p| file_non_empty(p))
+}
+
+/// Locates a provider CLI binary across explicit extra paths and the augmented daemon `PATH`.
+pub fn find_provider_binary(name: &str, extra_candidates: &[PathBuf]) -> Option<PathBuf> {
+    find_binary(name, extra_candidates)
+}
+
+fn find_binary(name: &str, extra_candidates: &[PathBuf]) -> Option<PathBuf> {
+    for cand in extra_candidates {
+        if is_executable_file(cand) {
+            return Some(cand.clone());
+        }
+    }
+
+    let current_path = std::env::var("PATH").unwrap_or_default();
+    let search_path = match home_dir() {
+        Some(home) => augment_daemon_path(&current_path, &home.to_string_lossy()),
+        None => current_path,
+    };
+
+    for dir in std::env::split_paths(&search_path) {
+        let cand = dir.join(name);
+        if is_executable_file(&cand) {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "unit tests assert invariants directly"
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_plain_model_list_extracts_unique_model_tokens() {
+        let raw = "# header\nAvailable models:\nclaude-sonnet-4-5   Anthropic\ngpt-5.4 OpenAI\nclaude-sonnet-4-5 duplicate\n";
+        let parsed = parse_plain_model_list(raw, "pi", "pi", &[]);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "claude-sonnet-4-5");
+        assert_eq!(parsed[1].id, "gpt-5.4");
+    }
+}

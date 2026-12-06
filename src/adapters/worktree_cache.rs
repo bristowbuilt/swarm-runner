@@ -1,0 +1,331 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::adapters::config::CacheConfig;
+
+/// Directories pre-warmed from the root repo into new git worktrees when git-ignored.
+pub const WARM_CACHE_PATHS: &[&str] = &["target", "node_modules", ".next/cache", ".turbo", ".venv"];
+
+const NODE_LOCKFILES: &[&str] = &[
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+    "bun.lockb",
+    "package.json",
+];
+
+const PYTHON_LOCKFILES: &[&str] = &[
+    "uv.lock",
+    "poetry.lock",
+    "Pipfile.lock",
+    "requirements.txt",
+    "pyproject.toml",
+];
+
+const SYMLINK_FALLBACK_PATHS: &[&str] = &["node_modules", ".venv"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WarmCacheStrategy {
+    ApfsClone,
+    SymlinkFallback,
+    Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmCacheOutcome {
+    pub rel_path: &'static str,
+    pub strategy: WarmCacheStrategy,
+}
+
+/// Best-effort cache warming for a newly created git worktree.
+///
+/// On macOS APFS, uses `cp -cR` (Copy-on-Write clone) for `target/`, `node_modules/`,
+/// `.next/cache`, `.turbo`, and `.venv` when present in `repo` and git-ignored.
+/// On non-APFS filesystems (or if `cp -cR` fails), falls back to symlinking `node_modules`
+/// and `.venv` only when lockfiles match identically. Never symlinks `target/`.
+pub fn warm_worktree_caches(repo: &Path, worktree_dir: &Path) -> Vec<WarmCacheOutcome> {
+    warm_worktree_caches_with_mode(repo, worktree_dir, cfg!(target_os = "macos"))
+}
+
+pub fn warm_worktree_caches_with_mode(
+    repo: &Path,
+    worktree_dir: &Path,
+    allow_apfs_clone: bool,
+) -> Vec<WarmCacheOutcome> {
+    let mut outcomes = Vec::with_capacity(WARM_CACHE_PATHS.len());
+    for &rel_path in WARM_CACHE_PATHS {
+        let strategy = warm_single_cache(repo, worktree_dir, rel_path, allow_apfs_clone);
+        outcomes.push(WarmCacheOutcome { rel_path, strategy });
+    }
+    outcomes
+}
+
+/// Returns whether worktree cache warming is enabled by environment and project config.
+pub fn is_worktree_warming_enabled(config: Option<&CacheConfig>) -> bool {
+    if let Ok(raw) = std::env::var("SWARM_WARM_WORKTREES") {
+        let norm = raw.trim().to_ascii_lowercase();
+        if matches!(norm.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+        if matches!(norm.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+    }
+    config.is_none_or(|c| c.warm_worktrees)
+}
+
+/// Unlinks any symlinked cache directories (`node_modules`, `.venv`) inside `worktree_dir`
+/// before worktree removal so root repo caches are never traversed or deleted.
+pub fn unlink_worktree_cache_symlinks(worktree_dir: &Path) {
+    for &rel_path in SYMLINK_FALLBACK_PATHS {
+        let candidate = worktree_dir.join(rel_path);
+        if let Ok(meta) = fs::symlink_metadata(&candidate)
+            && meta.file_type().is_symlink()
+        {
+            let _ = fs::remove_file(&candidate);
+        }
+    }
+}
+
+/// The root-level cache symlinks in `worktree_dir` that [`warm_worktree_caches`] made: an
+/// untracked symlink whose target is exactly the main checkout's own cache directory, at a path
+/// the main checkout ignores. Anything else, including a tracked or differently aimed symlink of
+/// the same name, is the worker's and is not listed.
+pub fn warmer_links(repo: &Path, worktree_dir: &Path) -> Vec<&'static str> {
+    SYMLINK_FALLBACK_PATHS
+        .iter()
+        .copied()
+        .filter(|&rel_path| {
+            let Ok(target) = fs::read_link(worktree_dir.join(rel_path)) else {
+                return false;
+            };
+            fs::canonicalize(repo.join(rel_path)).is_ok_and(|src| src == target)
+                && is_git_ignored(repo, rel_path)
+                && !Command::new("git")
+                    .arg("-C")
+                    .arg(worktree_dir)
+                    .args(["ls-files", "--error-unmatch", "--", rel_path])
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+        })
+        .collect()
+}
+
+/// Computes optional `CARGO_TARGET_DIR` and `RUSTC_WRAPPER` (sccache) environment overrides
+/// without overriding explicit caller environment variables.
+pub fn build_cache_env_overrides(
+    config: Option<&CacheConfig>,
+    repo_root: &Path,
+) -> Vec<(&'static str, String)> {
+    build_cache_env_overrides_with_env(
+        config,
+        repo_root,
+        std::env::var("CARGO_TARGET_DIR").ok().as_deref(),
+        std::env::var("SWARM_CARGO_TARGET_DIR").ok().as_deref(),
+        std::env::var("RUSTC_WRAPPER").ok().as_deref(),
+        std::env::var("SWARM_SCCACHE").ok().as_deref(),
+        find_executable_on_path("sccache").as_deref(),
+    )
+}
+
+pub fn build_cache_env_overrides_with_env(
+    config: Option<&CacheConfig>,
+    repo_root: &Path,
+    existing_cargo_target_dir: Option<&str>,
+    swarm_cargo_target_dir: Option<&str>,
+    existing_rustc_wrapper: Option<&str>,
+    swarm_sccache_env: Option<&str>,
+    sccache_path: Option<&Path>,
+) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+
+    if existing_cargo_target_dir.is_none_or(|v| v.trim().is_empty()) {
+        let configured = swarm_cargo_target_dir
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| config.and_then(|c| c.cargo_target_dir.clone()));
+
+        if let Some(dir) = configured {
+            let resolved = if dir.is_absolute() {
+                dir
+            } else {
+                repo_root.join(dir)
+            };
+            out.push(("CARGO_TARGET_DIR", resolved.to_string_lossy().into_owned()));
+        }
+    }
+
+    if existing_rustc_wrapper.is_none_or(|v| v.trim().is_empty()) {
+        let sccache_enabled = parse_optional_bool(swarm_sccache_env)
+            .or_else(|| config.and_then(|c| c.sccache))
+            .unwrap_or(false);
+        if sccache_enabled && let Some(bin) = sccache_path {
+            out.push(("RUSTC_WRAPPER", bin.to_string_lossy().into_owned()));
+        }
+    }
+
+    out
+}
+
+/// Applies optional build cache environment overrides to a `std::process::Command`.
+pub fn apply_build_cache_env(cmd: &mut Command, config: Option<&CacheConfig>, repo_root: &Path) {
+    for (key, value) in build_cache_env_overrides(config, repo_root) {
+        cmd.env(key, value);
+    }
+}
+
+/// Applies optional build cache environment overrides to a `tokio::process::Command`.
+pub fn apply_build_cache_env_tokio(
+    cmd: &mut tokio::process::Command,
+    config: Option<&CacheConfig>,
+    repo_root: &Path,
+) {
+    for (key, value) in build_cache_env_overrides(config, repo_root) {
+        cmd.env(key, value);
+    }
+}
+
+fn warm_single_cache(
+    repo: &Path,
+    worktree_dir: &Path,
+    rel_path: &'static str,
+    allow_apfs_clone: bool,
+) -> WarmCacheStrategy {
+    let src = repo.join(rel_path);
+    if !src.is_dir() {
+        return WarmCacheStrategy::Skipped;
+    }
+    let dst = worktree_dir.join(rel_path);
+    if dst.exists() || dst.symlink_metadata().is_ok() {
+        return WarmCacheStrategy::Skipped;
+    }
+    if !is_git_ignored(repo, rel_path) {
+        return WarmCacheStrategy::Skipped;
+    }
+
+    let canonical_src = fs::canonicalize(&src).unwrap_or(src);
+
+    if allow_apfs_clone && try_apfs_cow_clone(&canonical_src, &dst) {
+        return WarmCacheStrategy::ApfsClone;
+    }
+
+    if SYMLINK_FALLBACK_PATHS.contains(&rel_path)
+        && lockfiles_match(repo, worktree_dir, rel_path)
+        && try_symlink_dir(&canonical_src, &dst)
+    {
+        return WarmCacheStrategy::SymlinkFallback;
+    }
+
+    WarmCacheStrategy::Skipped
+}
+
+fn is_git_ignored(repo: &Path, rel_path: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["check-ignore", "-q", "--", rel_path])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn try_apfs_cow_clone(src: &Path, dst: &Path) -> bool {
+    let mut created_parent = false;
+    if let Some(parent) = dst.parent()
+        && !parent.exists()
+    {
+        if fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+        created_parent = true;
+    }
+
+    let ok = Command::new("cp")
+        .args(["-cR", "--"])
+        .arg(src)
+        .arg(dst)
+        .status()
+        .is_ok_and(|s| s.success());
+
+    if !ok {
+        let _ = fs::remove_dir_all(dst);
+        if created_parent && let Some(parent) = dst.parent() {
+            let _ = fs::remove_dir(parent);
+        }
+    }
+    ok
+}
+
+fn lockfiles_for_cache(rel_path: &str) -> Option<&'static [&'static str]> {
+    match rel_path {
+        "node_modules" => Some(NODE_LOCKFILES),
+        ".venv" => Some(PYTHON_LOCKFILES),
+        _ => None,
+    }
+}
+
+fn lockfiles_match(repo: &Path, worktree_dir: &Path, rel_path: &str) -> bool {
+    let Some(candidates) = lockfiles_for_cache(rel_path) else {
+        return false;
+    };
+    let mut matched_any = false;
+    for &name in candidates {
+        let repo_file = repo.join(name);
+        let wt_file = worktree_dir.join(name);
+        match (repo_file.is_file(), wt_file.is_file()) {
+            (true, true) => {
+                let Ok(repo_bytes) = fs::read(&repo_file) else {
+                    return false;
+                };
+                let Ok(wt_bytes) = fs::read(&wt_file) else {
+                    return false;
+                };
+                if repo_bytes != wt_bytes {
+                    return false;
+                }
+                matched_any = true;
+            }
+            (false, false) => {}
+            _ => return false,
+        }
+    }
+    matched_any
+}
+
+#[cfg(unix)]
+fn try_symlink_dir(src: &Path, dst: &Path) -> bool {
+    if let Some(parent) = dst.parent()
+        && !parent.exists()
+        && fs::create_dir_all(parent).is_err()
+    {
+        return false;
+    }
+    std::os::unix::fs::symlink(src, dst).is_ok()
+}
+
+#[cfg(not(unix))]
+fn try_symlink_dir(_src: &Path, _dst: &Path) -> bool {
+    false
+}
+
+fn parse_optional_bool(raw: Option<&str>) -> Option<bool> {
+    let norm = raw?.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn find_executable_on_path(binary: &str) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}

@@ -1,0 +1,10 @@
+/target
+/desktop/target
+/desktop/gen/
+/.swarm/runs/
+/.swarm/advisor.db*
+/mutants.out*
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+.DS_Store

@@ -1,0 +1,347 @@
+/* =========================================================
+   PLAIN-ENGLISH DECISION CARDS & CALM ADVISOR TRIAGE BANNER
+   ========================================================= */
+.dc-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.dc-card {
+  border: 1px solid var(--bd-strong);
+  border-radius: var(--radius);
+  background: var(--glow-blue), var(--card);
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+}
+
+.dc-card.advisor-decision-card {
+  border-radius: 16px;
+  padding: 16px 18px;
+  box-shadow: var(--shadow);
+}
+
+.dc-card.is-triaging {
+  border-color: var(--bd);
+  background: var(--glow-blue), var(--card-alt);
+}
+
+.dc-card.is-resolved {
+  border-color: rgba(74, 222, 128, 0.28);
+  background: var(--card);
+}
+
+.dc-card.is-dismissed {
+  opacity: 0.65;
+  background: var(--card);
+  border-color: var(--bd);
+}
+
+.dc-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.dc-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  flex: 1;
+}
+
+.dc-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.dc-title {
+  font-weight: 700;
+  font-size: 14.5px;
+  letter-spacing: -0.015em;
+  color: var(--fg);
+  line-height: 1.35;
+}
+
+.dc-summary {
+  font-size: 13px;
+  color: var(--fg-soft);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.dc-resolution {
+  font-size: 12.5px;
+  color: var(--fg-soft);
+  background: var(--ok-soft);
+  border: 1px solid rgba(74, 222, 128, 0.24);
+  border-radius: var(--radius-sm);
+  padding: 8px 11px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.dc-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
+.dc-opt-chip {
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.dc-opt-chip:hover:not(:disabled):not(.selected) {
+  background: var(--card-hover);
+  border-color: var(--acc);
+}
+
+.dc-opt-chip.is-recommended:not(.selected) {
+  border-color: rgba(74, 222, 128, 0.42);
+}
+
+.dc-opt-chip:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 2px;
+}
+
+.dc-opt-chip:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.dc-reply-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dc-reply-input {
+  flex: 1;
+  min-width: 200px;
+  padding: 7px 11px;
+  font-size: 12.5px;
+  border-radius: var(--radius-sm);
+}
+
+.dc-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.dc-actions-primary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+/* Collapsed Technical Details */
+.dc-tech-details {
+  border: 1px solid var(--bd);
+  border-radius: var(--radius-sm);
+  background: var(--card-alt);
+  padding: 7px 11px;
+  font-size: 12px;
+}
+
+.dc-tech-details summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--mut);
+  user-select: none;
+  list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.dc-tech-details summary::-webkit-details-marker {
+  display: none;
+}
+
+.dc-tech-details summary::before {
+  content: "▸";
+  display: inline-block;
+  font-size: 11px;
+  transition: transform 0.15s ease;
+}
+
+.dc-tech-details[open] summary::before {
+  transform: rotate(90deg);
+}
+
+.dc-tech-details summary:hover {
+  color: var(--fg-soft);
+}
+
+.dc-tech-body {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--bd);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.dc-tech-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.dc-tech-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.dc-tech-label {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--mut);
+}
+
+.dc-tech-text {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--fg-soft);
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.45;
+}
+
+/* Calm Advisor Triaging Status Card */
+.dc-triage-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dc-triage-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--acc);
+  box-shadow: 0 0 0 3px var(--acc-soft);
+  flex-shrink: 0;
+  animation: dc-pulse 2s ease-in-out infinite;
+}
+
+@keyframes dc-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.48; transform: scale(0.88); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .dc-triage-dot {
+    animation: none;
+  }
+}
+
+.dc-triage-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 11px 13px;
+  border-radius: 11px;
+  background: var(--card-alt);
+  border: 1px solid var(--bd);
+}
+
+.dc-triage-sub {
+  font-size: 12.5px;
+  color: var(--fg-soft);
+  line-height: 1.45;
+}
+
+.dc-triage-items {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--bd);
+}
+
+.dc-triage-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+}
+
+.dc-triage-item-note {
+  color: var(--mut);
+  font-size: 12px;
+}
+
+/* Light theme polish */
+:root[data-theme="light"] .dc-card .pill.acc,
+:root[data-theme="light"] .dc-triage-card .pill.acc,
+:root[data-theme="light"] .blocker-banner.calm .pill.acc {
+  color: var(--acc);
+}
+
+:root[data-theme="light"] .dc-card.is-resolved,
+:root[data-theme="light"] .dc-resolution {
+  border-color: rgba(5, 150, 105, 0.25);
+}
+
+:root[data-theme="light"] .dc-opt-chip.is-recommended:not(.selected) {
+  border-color: rgba(5, 150, 105, 0.42);
+}
+
+/* Design check: screenshot strip (cards reuse .shot-card / .shot-cap) */
+.dc-shots {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.dc-shots .shot-card {
+  display: block;
+  color: inherit;
+  text-decoration: none;
+}
+
+/* Whole screenshot inside the thumbnail: a tall phone capture is shrunk, not cut to a slice. */
+.dc-shots .shot-card img {
+  object-fit: contain;
+  background: var(--card-alt);
+}
+
+.dc-foot {
+  font-size: 11.5px;
+  color: var(--mut);
+}
+
+@media (max-width: 560px) {
+  .dc-shots {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+@media (max-width: 640px) {
+  .dc-card {
+    padding: 12px 13px;
+  }
+  .dc-reply-input {
+    min-width: 100%;
+  }
+}

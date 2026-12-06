@@ -1,0 +1,345 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use crate::adapters::broker::{BrokerError, SwarmBroker};
+use crate::adapters::git;
+use crate::adapters::jigs::{
+    CheckStatus, CheckSuiteReport, OwnershipFence, run_check_suite_with_fence_and_mode,
+};
+use crate::core::check_mode::CheckMode;
+use crate::core::checks::normalize_rel_path;
+use crate::core::error::CoreError;
+use crate::core::pdd::PddSpec;
+use crate::core::policy::{authorize_add_owned_paths, validate_owned_paths};
+use crate::core::types::{MemberName, RoleId};
+
+impl SwarmBroker {
+    /// Lets a live member change more files: adds `paths` to its `owned_paths` and posts one
+    /// line saying so, in one transaction. Adding only: narrowing or removing a fence would leave
+    /// earlier check passes standing for files the member no longer owns. The fence reads the
+    /// stored paths on every `run_check`, so the change applies at once, even mid-turn.
+    pub fn add_owned_paths(
+        &self,
+        actor: &MemberName,
+        target_name: &str,
+        paths: Vec<String>,
+    ) -> Result<Vec<String>, BrokerError> {
+        let name = MemberName::parse_any(target_name)?;
+        validate_owned_paths(&paths)?;
+        let (post, owned) = {
+            let guard = self.lock_store()?;
+            guard.atomically(|store| {
+                let mut target = store
+                    .get_member(&name)?
+                    .ok_or_else(|| CoreError::MemberNotFound { name: name.clone() })?;
+                authorize_add_owned_paths(actor, &target)?;
+                if target.owned_paths.is_empty() {
+                    return Err(BrokerError::from(CoreError::InvalidConfig(format!(
+                        "@{name} has no owned_paths, so it may already change any file"
+                    ))));
+                }
+                let mut added = Vec::new();
+                for path in paths {
+                    // Compared and stored as the fence reads them, so `./a` is not a second `a`.
+                    let path = normalize_rel_path(&path);
+                    let owned = &mut target.owned_paths;
+                    if !owned.iter().any(|p| normalize_rel_path(p) == path) {
+                        owned.push(path.clone());
+                        added.push(path);
+                    }
+                }
+                if added.is_empty() {
+                    return Ok((None, target.owned_paths));
+                }
+                store.update_member(&target)?;
+                let line = format!("@{name} may now also change: {}", added.join(", "));
+                let channel = target.channels.first().map(|c| c.as_str().to_owned());
+                let post = Self::append_post_locked(store, actor, channel.as_deref(), &line)?;
+                Ok((Some(post), target.owned_paths))
+            })?
+        };
+        if let Some(post) = &post {
+            self.announce_post(post);
+        }
+        Ok(owned)
+    }
+
+    pub fn run_checks(
+        &self,
+        actor: &MemberName,
+        base_sha: Option<&str>,
+        run_jigs: bool,
+        target_member: Option<&MemberName>,
+    ) -> Result<CheckSuiteReport, BrokerError> {
+        self.run_checks_with_mode(actor, base_sha, run_jigs, target_member, CheckMode::Full)
+    }
+
+    pub fn run_checks_with_mode(
+        &self,
+        actor: &MemberName,
+        base_sha: Option<&str>,
+        run_jigs: bool,
+        target_member: Option<&MemberName>,
+        mode: CheckMode,
+    ) -> Result<CheckSuiteReport, BrokerError> {
+        self.run_checks_with_options(actor, base_sha, run_jigs, target_member, mode, false)
+    }
+
+    /// Runs static checks + jigs in `fast` or `full` mode.
+    ///
+    /// When `mode == CheckMode::Full` and `force == false`, a clean git worktree whose current
+    /// `HEAD` commit already passed `full` checks in this run (with identical `run_jigs`, base SHA,
+    /// owned paths, and locked PDD specs) returns the cached passing report immediately instead of
+    /// re-running the entire test suite redundantly.
+    pub fn run_checks_with_options(
+        &self,
+        actor: &MemberName,
+        base_sha: Option<&str>,
+        run_jigs: bool,
+        target_member: Option<&MemberName>,
+        mode: CheckMode,
+        force: bool,
+    ) -> Result<CheckSuiteReport, BrokerError> {
+        // A passing check counts toward the completion gate; a scout is not an independent checker.
+        self.refuse_scout(
+            actor,
+            "run_check",
+            "a scout is read-only and cannot run or record checks; report what you found with write_notes",
+        )?;
+        let specs = self.list_pdd_specs()?;
+        let effective_member = target_member.unwrap_or(actor);
+        let (target_dir, owned_paths, stored_base_sha) =
+            self.resolve_check_target(actor, effective_member)?;
+        // A builder that rebased onto the root (as the merge queue asks after a conflict) carries
+        // other tickets' merged commits. Its own work starts where its branch leaves the root's
+        // history, not where it was first forked.
+        // ponytail: this fence is early feedback and can be fooled by a crafted history; the
+        // merge queue checks what a merge would really change before it merges.
+        let stored_base_sha = self
+            .fork_point(&target_dir, stored_base_sha.as_deref())
+            .or(stored_base_sha);
+        let fallback_base = (!owned_paths.is_empty())
+            .then_some(stored_base_sha.as_deref())
+            .flatten();
+        let eff_base = base_sha.or(fallback_base);
+
+        // A result is credited to a commit (cached, and counted by the gate whatever workspace
+        // ran it) only when the tree was exactly that commit from the check's start to its end.
+        let commit = self.clean_commit(&target_dir);
+        let cache_key = commit.as_deref().map(|commit| {
+            full_check_cache_key(
+                commit,
+                run_jigs,
+                eff_base,
+                fallback_base,
+                &owned_paths,
+                &specs,
+            )
+        });
+        let head = commit.clone().or_else(|| self.check_head(&target_dir));
+        // A check that skipped the project's own checks is not a full check for the gate,
+        // whatever mode it was asked for.
+        let credited = if run_jigs { mode } else { CheckMode::Fast };
+
+        if mode.is_full()
+            && !force
+            && let Some(cached) = cache_key.as_deref().and_then(|k| self.cached_full_pass(k))
+        {
+            self.record_check_outcome(true, head.as_deref(), credited, true);
+            return Ok(cached);
+        }
+
+        let report = run_check_suite_with_fence_and_mode(
+            &target_dir,
+            self.project_config(),
+            self.packs(),
+            eff_base,
+            &specs,
+            run_jigs,
+            OwnershipFence {
+                owned_paths: &owned_paths,
+                base_sha: stored_base_sha.as_deref(),
+            },
+            mode,
+        );
+        let head_after = self.check_head(&target_dir);
+        if head_after != head {
+            // HEAD moved under the check, so the result is of neither commit: record nothing,
+            // and say so, or the caller would wait on a pass that never counts.
+            let short = |sha: &Option<String>| {
+                let sha = sha.as_deref().unwrap_or("?");
+                sha.get(..8).unwrap_or(sha).to_owned()
+            };
+            return Err(CoreError::InvalidConfig(format!(
+                "the commit in {} changed from {} to {} while the check ran, so its result was not recorded; run the check again once nothing is committing there",
+                target_dir.display(),
+                short(&head),
+                short(&head_after)
+            ))
+            .into());
+        }
+        let passed = report.status == CheckStatus::Pass;
+        let still_clean = commit.is_some() && self.clean_commit(&target_dir) == commit;
+        self.record_check_outcome(passed, head.as_deref(), credited, still_clean);
+        if passed
+            && mode.is_full()
+            && still_clean
+            && let Some(key) = &cache_key
+            && let Ok(encoded) = serde_json::to_string(&report)
+            && let Ok(guard) = self.lock_store()
+        {
+            let _ = guard.set_meta(key, &encoded);
+        }
+        Ok(report)
+    }
+
+    /// Where a worker's own worktree leaves the root's history: the newest commit both hold.
+    /// Never earlier than `stored`, so a root that sits on an older branch for a moment does not
+    /// put commits from before the run into the worker's diff.
+    fn fork_point(&self, dir: &Path, stored: Option<&str>) -> Option<String> {
+        if dir == self.repo_root() {
+            return None;
+        }
+        let root_head = git::head_sha(self.repo_root()).ok()?;
+        let fork = git::merge_base(dir, "HEAD", &root_head)?;
+        stored
+            .is_none_or(|s| git::is_ancestor(dir, s, &fork))
+            .then_some(fork)
+    }
+
+    /// HEAD of the checked directory, else of the repo root (a directory that is not a worktree).
+    fn check_head(&self, dir: &Path) -> Option<String> {
+        git::head_sha(dir)
+            .or_else(|_| git::head_sha(self.repo_root()))
+            .ok()
+    }
+
+    /// The commit `dir` is at when its tree is exactly that commit: nothing uncommitted outside
+    /// `.swarm`, and, in a worker's own worktree, no check override under `.swarm/jigs` that is
+    /// not committed (`git status` hides those when `.swarm` is ignored). Overrides in the repo
+    /// root are the owner's own and are trusted.
+    /// ponytail: this catches work left uncommitted by mistake, not a worker hiding files on
+    /// purpose (a symlinked `.swarm`, `git update-index --assume-unchanged`, a shim in an ignored
+    /// `node_modules/.bin`). A worker has a shell, so its own worktree cannot be made to vouch
+    /// for it; the independent reviewer reading the diff is that defence. Check a clean export
+    /// of the commit in a directory the worker cannot write if that ever has to hold.
+    fn clean_commit(&self, dir: &Path) -> Option<String> {
+        let clean = git::is_git_repo(dir)
+            && is_clean_ignoring_swarm(dir)
+            && (dir == self.repo_root() || !git::has_uncommitted_under(dir, JIG_OVERRIDES));
+        clean.then(|| git::head_sha(dir).ok()).flatten()
+    }
+
+    fn cached_full_pass(&self, cache_key: &str) -> Option<CheckSuiteReport> {
+        let raw = self.lock_store().ok()?.get_meta(cache_key).ok()??;
+        let report: CheckSuiteReport = serde_json::from_str(&raw).ok()?;
+        (report.status == CheckStatus::Pass).then_some(report)
+    }
+
+    fn resolve_check_target(
+        &self,
+        actor: &MemberName,
+        effective_member: &MemberName,
+    ) -> Result<(PathBuf, Vec<String>, Option<String>), BrokerError> {
+        let guard = self.lock_store()?;
+        if effective_member != actor {
+            let actor_rec = guard
+                .get_member(actor)?
+                .ok_or_else(|| CoreError::MemberNotFound {
+                    name: actor.clone(),
+                })?;
+            if !matches!(
+                actor_rec.role,
+                RoleId::Coordinator
+                    | RoleId::Reviewer
+                    | RoleId::SeamReviewer
+                    | RoleId::Qa
+                    | RoleId::VisualCritic
+            ) {
+                return Err(BrokerError::Core(CoreError::PermissionDenied {
+                    actor: actor.as_str().to_owned(),
+                    action: "run_check",
+                    reason: format!(
+                        "role '{}' cannot run checks targeting another member '@{}'",
+                        actor_rec.role.as_str(),
+                        effective_member
+                    ),
+                }));
+            }
+        }
+        let member_rec =
+            guard
+                .get_member(effective_member)?
+                .ok_or_else(|| CoreError::MemberNotFound {
+                    name: effective_member.clone(),
+                })?;
+        let worker_base = guard.get_meta(&format!("base_sha:{}", effective_member.as_str()))?;
+        let run_base = guard.get_meta("base_sha")?;
+        let target = PathBuf::from(&member_rec.workspace_path);
+        let target = if target.is_dir() {
+            target
+        } else {
+            self.repo_root().to_path_buf()
+        };
+        Ok((target, member_rec.owned_paths, worker_base.or(run_base)))
+    }
+}
+
+/// Where a workspace may override a jig's check script.
+pub(super) const JIG_OVERRIDES: &str = ".swarm/jigs";
+
+/// `fence_base` is the base the `owned_paths` fence diffs against, when there is a fence.
+fn full_check_cache_key(
+    commit: &str,
+    run_jigs: bool,
+    base_sha: Option<&str>,
+    fence_base: Option<&str>,
+    owned_paths: &[String],
+    specs: &[PddSpec],
+) -> String {
+    let specs_sig: String = specs
+        .iter()
+        .map(|s| {
+            let locked = s.locked_commit.as_deref().unwrap_or("");
+            format!("{}:{locked}:{}", s.spec_id, s.locked_paths.join(","))
+        })
+        .collect::<Vec<_>>()
+        .join("|");
+    format!(
+        "full_check_cache:{commit}:{run_jigs}:{}:{}:{}:{specs_sig}",
+        base_sha.unwrap_or(""),
+        fence_base.unwrap_or(""),
+        owned_paths.join(","),
+    )
+}
+
+fn is_clean_ignoring_swarm(target_dir: &Path) -> bool {
+    let Ok(out) = Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=normal"])
+        .current_dir(target_dir)
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&out.stdout).lines().all(|line| {
+        let path = line.get(3..).unwrap_or("").trim();
+        path.is_empty() || path == ".swarm" || path.starts_with(".swarm/")
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::full_check_cache_key;
+
+    #[test]
+    fn a_saved_pass_is_not_shared_across_fences_with_different_bases() {
+        let owned = vec!["a.txt".to_owned()];
+        let key =
+            |fence_base| full_check_cache_key("c1", true, Some("c0"), fence_base, &owned, &[]);
+        assert_ne!(key(Some("c0")), key(Some("c1")));
+        assert_eq!(key(Some("c0")), key(Some("c0")));
+    }
+}

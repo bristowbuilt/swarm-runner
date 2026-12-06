@@ -1,0 +1,93 @@
+#!/bin/sh
+# Rust jig check [--mode fast|full] [--base <sha>] <crate-dir>
+# Exit codes: 0 = pass, 1 = code/test/lint failure, 2 = missing tool or invalid args.
+set -u
+
+base=""
+mode="${SWARM_CHECK_MODE:-full}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --base)
+      if [ "$#" -lt 2 ]; then echo "usage: check [--mode fast|full] [--base <sha>] <dir>"; exit 2; fi
+      base="$2"; shift 2 ;;
+    --base=*) base="${1#--base=}"; shift ;;
+    --mode)
+      if [ "$#" -lt 2 ]; then echo "usage: check [--mode fast|full] [--base <sha>] <dir>"; exit 2; fi
+      mode="$2"; shift 2 ;;
+    --mode=*) mode="${1#--mode=}"; shift ;;
+    --) shift; break ;;
+    *) break ;;
+  esac
+done
+
+case "$mode" in
+  fast|full) ;;
+  *)
+    echo "rust jig: invalid --mode '$mode' (expected 'fast' or 'full')"
+    exit 2
+    ;;
+esac
+
+dir="${1:-.}"
+missing=""
+req_tools="cargo rustfmt"
+if [ "$mode" = "full" ]; then
+  req_tools="cargo rustfmt cargo-clippy"
+fi
+for tool in $req_tools; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    missing="$missing $tool"
+  fi
+done
+if [ -n "$missing" ]; then
+  echo "rust jig: missing required tool(s):$missing"
+  exit 2
+fi
+
+if [ -n "$base" ]; then
+  if ! git -C "$dir" rev-parse --verify "${base}^{commit}" >/dev/null 2>&1; then
+    echo "rust jig: --base '$base' does not resolve"
+    exit 2
+  fi
+fi
+
+failed=""
+
+if ! out=$(cd "$dir" && cargo fmt --check 2>&1); then
+  echo "cargo fmt --check failed:"
+  printf '%s\n' "$out" | head -n 30
+  failed=1
+fi
+
+if [ "$mode" = "fast" ]; then
+  if ! out=$(cd "$dir" && cargo check --all-targets --color never 2>&1 </dev/null); then
+    echo "cargo check failed:"
+    printf '%s\n' "$out" | grep -Ev '^ *(Compiling|Checking|Finished|Blocking)' | head -n 40
+    failed=1
+  fi
+else
+  if ! out=$(cd "$dir" && cargo clippy --all-targets -- -D warnings 2>&1); then
+    echo "cargo clippy failed:"
+    printf '%s\n' "$out" | grep -Ev '^ *(Compiling|Checking|Finished|Blocking)' | head -n 40
+    failed=1
+  fi
+
+  if [ "${SWARM_DISABLE_NEXTEST:-0}" != "1" ] && command -v cargo-nextest >/dev/null 2>&1; then
+    if ! out=$(cd "$dir" && cargo nextest run --workspace --no-fail-fast --no-tests=pass --color never 2>&1 </dev/null); then
+      echo "cargo nextest failed:"
+      printf '%s\n' "$out" | grep -Ev '^ *(Compiling|Checking|Finished|Starting|PASS )' | head -n 35
+      failed=1
+    fi
+  else
+    if ! out=$(cd "$dir" && cargo test --workspace --no-fail-fast --quiet --color never 2>&1 </dev/null); then
+      echo "cargo test failed:"
+      printf '%s\n' "$out" | grep -Ev '^[[:space:].]*([0-9]+/[0-9]+)?[[:space:]]*$|^ *(Compiling|Checking|Finished|running )|test result: ok' | head -n 35
+      failed=1
+    fi
+  fi
+fi
+
+if [ -n "$failed" ]; then
+  exit 1
+fi
+exit 0

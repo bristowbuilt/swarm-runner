@@ -1,0 +1,531 @@
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::{Mutex, watch};
+use tokio::task::JoinHandle;
+
+use crate::adapters::broker::{AddedWorker, BrokerError, BrokerEvent, SwarmBroker};
+use crate::adapters::drivers::TurnExecutor;
+use crate::adapters::mcp::build_mcp_router;
+use crate::core::board::BoardPost;
+use crate::core::packs::{compose_coordinator_kickoff_prompt, compose_worker_first_message};
+use crate::core::types::{MemberName, MemberState, ProofTier, RoleId, Seq};
+
+#[path = "supervisor_actor.rs"]
+mod supervisor_actor;
+use supervisor_actor::{
+    ActorSpawn, build_resume_coordinator_prompt, is_terminal_coordinator_done, run_member_loop,
+};
+
+#[derive(Debug, Clone)]
+pub struct RunOptions {
+    pub target: PathBuf,
+    pub run_dir: PathBuf,
+    pub goal: String,
+    pub port: u16,
+    pub driver_override: Option<String>,
+    pub model_override: Option<String>,
+    pub proof_tier_override: Option<ProofTier>,
+    pub watchdog_interval: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResumeOptions {
+    pub target: PathBuf,
+    pub run_dir: PathBuf,
+    pub port: u16,
+    pub driver_override: Option<String>,
+    pub model_override: Option<String>,
+    pub watchdog_interval: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct AttachedRunOptions {
+    pub goal: String,
+    pub mcp_url: String,
+    pub board_url: String,
+    pub coord_token: String,
+    pub driver_override: Option<String>,
+    pub model_override: Option<String>,
+    pub watchdog_interval: Duration,
+    pub resume: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RunSummary {
+    pub completed: bool,
+    pub board_url: String,
+    pub final_post: Option<BoardPost>,
+    pub total_posts: usize,
+    /// What run-end cleanup saved, kept or could not remove, when anything needs telling.
+    pub cleanup_notice: Option<String>,
+}
+
+/// Live multi-agent supervisor:
+/// 1. Hosts the local `axum` MCP board server + zero-token stall watchdog.
+/// 2. Launches `@coordinator` with the user's goal.
+/// 3. Reactively spawns a dedicated Tokio actor for every `swarm{action:"add"}` worker.
+/// 4. Parks idle workers on `swarm_wait` ($0 cost) and resumes their sessions on `@mention` wakeups.
+/// 5. Auto-fails-over models on quota exhaustion and exits cleanly once coordinator posts `[done]`.
+pub struct SwarmSupervisor<E: TurnExecutor + 'static> {
+    executor: Arc<E>,
+}
+
+impl<E: TurnExecutor + 'static> std::fmt::Debug for SwarmSupervisor<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SwarmSupervisor").finish_non_exhaustive()
+    }
+}
+
+impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
+    pub fn new(executor: Arc<E>) -> Self {
+        Self { executor }
+    }
+
+    pub async fn run(&self, opts: RunOptions) -> Result<RunSummary, BrokerError> {
+        let abs_target =
+            std::fs::canonicalize(&opts.target).unwrap_or_else(|_| opts.target.clone());
+        let abs_run_dir = if opts.run_dir.is_absolute() {
+            opts.run_dir.clone()
+        } else {
+            std::env::current_dir()
+                .map_or_else(|_| opts.run_dir.clone(), |cwd| cwd.join(&opts.run_dir))
+        };
+        let (broker, coord_token) = SwarmBroker::open(abs_target.clone(), abs_run_dir)?;
+        if let Some(tier) = opts.proof_tier_override {
+            broker.set_proof_tier(tier)?;
+        }
+        let _ = broker.set_goal(&opts.goal);
+        let broker = Arc::new(broker);
+
+        let app = build_mcp_router(Arc::clone(&broker));
+        let addr = SocketAddr::from(([127, 0, 0, 1], opts.port));
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|err| BrokerError::Store(crate::adapters::store::StoreError::Io(err)))?;
+        let bound_addr = listener
+            .local_addr()
+            .map_err(|err| BrokerError::Store(crate::adapters::store::StoreError::Io(err)))?;
+        let mcp_url = format!("http://{bound_addr}/mcp");
+        let board_url = format!("http://{bound_addr}/board");
+        eprintln!("[swarm-runner] MCP board live at {mcp_url} (snapshot: {board_url})");
+        eprintln!("[swarm-runner] Web UI: http://{bound_addr}/");
+
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let summary = self
+            .run_attached_inner(
+                Arc::clone(&broker),
+                AttachedRunOptions {
+                    goal: opts.goal,
+                    mcp_url,
+                    board_url,
+                    coord_token,
+                    driver_override: opts.driver_override,
+                    model_override: opts.model_override,
+                    watchdog_interval: opts.watchdog_interval,
+                    resume: false,
+                },
+                shutdown_rx,
+                true,
+            )
+            .await;
+
+        let _ = shutdown_tx.send(true);
+        server_handle.abort();
+        Ok(summary)
+    }
+
+    /// Resumes an interrupted standalone swarm run from its persisted `run.db` and worktrees.
+    pub async fn resume(&self, opts: ResumeOptions) -> Result<RunSummary, BrokerError> {
+        let abs_target =
+            std::fs::canonicalize(&opts.target).unwrap_or_else(|_| opts.target.clone());
+        let abs_run_dir = if opts.run_dir.is_absolute() {
+            opts.run_dir.clone()
+        } else {
+            std::env::current_dir()
+                .map_or_else(|_| opts.run_dir.clone(), |cwd| cwd.join(&opts.run_dir))
+        };
+        if !abs_run_dir.join("run.db").is_file() {
+            return Err(BrokerError::Core(
+                crate::core::error::CoreError::InvalidConfig(format!(
+                    "no persisted run.db found in '{}'",
+                    abs_run_dir.display()
+                )),
+            ));
+        }
+        let (broker, coord_token) = SwarmBroker::open(abs_target, abs_run_dir)?;
+        let goal = broker
+            .get_goal()?
+            .unwrap_or_else(|| "Continue the interrupted swarm run from the board.".to_owned());
+        let broker = Arc::new(broker);
+
+        let app = build_mcp_router(Arc::clone(&broker));
+        let addr = SocketAddr::from(([127, 0, 0, 1], opts.port));
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .map_err(|err| BrokerError::Store(crate::adapters::store::StoreError::Io(err)))?;
+        let bound_addr = listener
+            .local_addr()
+            .map_err(|err| BrokerError::Store(crate::adapters::store::StoreError::Io(err)))?;
+        let mcp_url = format!("http://{bound_addr}/mcp");
+        let board_url = format!("http://{bound_addr}/board");
+        eprintln!("[swarm-runner] Resuming swarm — MCP board live at {mcp_url}");
+        eprintln!("[swarm-runner] Web UI: http://{bound_addr}/");
+
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let summary = self
+            .run_attached_inner(
+                Arc::clone(&broker),
+                AttachedRunOptions {
+                    goal,
+                    mcp_url,
+                    board_url,
+                    coord_token,
+                    driver_override: opts.driver_override,
+                    model_override: opts.model_override,
+                    watchdog_interval: opts.watchdog_interval,
+                    resume: true,
+                },
+                shutdown_rx,
+                true,
+            )
+            .await;
+
+        let _ = shutdown_tx.send(true);
+        server_handle.abort();
+        Ok(summary)
+    }
+
+    /// Runs a swarm attached to an existing broker and HTTP/MCP server (used by the multi-repo Hub).
+    /// Exits cleanly on coordinator `[done]` or when `shutdown_rx` becomes `true`.
+    pub async fn run_attached(
+        &self,
+        broker: Arc<SwarmBroker>,
+        opts: AttachedRunOptions,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> RunSummary {
+        self.run_attached_inner(broker, opts, shutdown_rx, false)
+            .await
+    }
+
+    async fn run_attached_inner(
+        &self,
+        broker: Arc<SwarmBroker>,
+        opts: AttachedRunOptions,
+        shutdown_rx: watch::Receiver<bool>,
+        listen_ctrl_c: bool,
+    ) -> RunSummary {
+        let (local_shutdown_tx, local_shutdown_rx) = watch::channel(false);
+        let sessions: Arc<Mutex<HashMap<MemberName, String>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let actor_handles: Arc<Mutex<HashMap<MemberName, JoinHandle<()>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+
+        let mut events = broker.subscribe_events();
+        if opts.resume {
+            self.reattach_existing_workers(
+                &broker,
+                &opts.mcp_url,
+                opts.driver_override.as_deref(),
+                &sessions,
+                &actor_handles,
+                &local_shutdown_rx,
+            )
+            .await;
+        } else {
+            let _ = broker.set_goal(&opts.goal);
+        }
+
+        let coord_handle = self.spawn_coordinator_actor(
+            &broker,
+            &opts.goal,
+            opts.driver_override.as_deref(),
+            opts.model_override.as_deref(),
+            &opts.mcp_url,
+            opts.coord_token,
+            opts.resume,
+            &sessions,
+            local_shutdown_rx.clone(),
+        );
+        actor_handles
+            .lock()
+            .await
+            .insert(MemberName::coordinator(), coord_handle);
+
+        let watchdog_handle = broker.spawn_stall_watchdog(opts.watchdog_interval);
+
+        let final_post = self
+            .drive_event_loop(
+                &broker,
+                &mut events,
+                &actor_handles,
+                &sessions,
+                &opts.mcp_url,
+                opts.driver_override.as_deref(),
+                &local_shutdown_rx,
+                shutdown_rx,
+                listen_ctrl_c,
+            )
+            .await;
+
+        let _ = local_shutdown_tx.send(true);
+        let handles: Vec<_> = actor_handles.lock().await.drain().collect();
+        for (_, h) in &handles {
+            h.abort();
+        }
+        // Wait for each aborted task to be dropped, which kills its agent process, so cleanup
+        // does not save or remove a worktree an agent is still writing to.
+        for (_, h) in handles {
+            let _ = tokio::time::timeout(Duration::from_secs(5), h).await;
+        }
+        watchdog_handle.abort();
+        self.executor.shutdown_run(broker.run_dir()).await;
+
+        let cleanup_notice = final_post
+            .as_ref()
+            .and_then(|_| broker.prune_run_worktrees().notice());
+
+        let total_posts = broker
+            .read_board(&MemberName::coordinator(), Seq::ZERO, Some("*"), 500)
+            .map_or(0, |posts| posts.len());
+
+        RunSummary {
+            completed: final_post.is_some(),
+            board_url: opts.board_url,
+            final_post,
+            total_posts,
+            cleanup_notice,
+        }
+    }
+
+    async fn reattach_existing_workers(
+        &self,
+        broker: &Arc<SwarmBroker>,
+        mcp_url: &str,
+        driver_override: Option<&str>,
+        sessions: &Arc<Mutex<HashMap<MemberName, String>>>,
+        actor_handles: &Arc<Mutex<HashMap<MemberName, JoinHandle<()>>>>,
+        shutdown_rx: &watch::Receiver<bool>,
+    ) {
+        let Ok(members) = broker.list_members_with_tokens() else {
+            return;
+        };
+        for (member, token) in members {
+            if member.name.is_coordinator() || member.state == MemberState::Killed {
+                continue;
+            }
+            if member.state == MemberState::Working {
+                let _ = broker.set_member_state(&member.name, MemberState::Waiting, None);
+            }
+            let workspace_path = if PathBuf::from(&member.workspace_path).is_dir() {
+                PathBuf::from(&member.workspace_path)
+            } else {
+                broker.repo_root().to_path_buf()
+            };
+            let handle = self.spawn_member_actor(ActorSpawn {
+                broker: Arc::clone(broker),
+                name: member.name.clone(),
+                role: member.role,
+                model: member.model,
+                driver_override: driver_override.map(ToOwned::to_owned),
+                workspace_path,
+                mcp_url: mcp_url.to_owned(),
+                mcp_token: token,
+                initial_message: None,
+                initial_cursor: member.last_read_seq,
+                fork_from: None,
+                sessions: Arc::clone(sessions),
+                shutdown_rx: shutdown_rx.clone(),
+            });
+            actor_handles.lock().await.insert(member.name, handle);
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "spawns coordinator actor with explicit broker, goal, overrides, token, resume flag, and shutdown handle"
+    )]
+    fn spawn_coordinator_actor(
+        &self,
+        broker: &Arc<SwarmBroker>,
+        goal: &str,
+        driver_override: Option<&str>,
+        model_override: Option<&str>,
+        mcp_url: &str,
+        coord_token: String,
+        resume: bool,
+        sessions: &Arc<Mutex<HashMap<MemberName, String>>>,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> JoinHandle<()> {
+        let latest = broker.latest_seq().unwrap_or(Seq::ZERO);
+        let workflow_mode = broker.get_workflow_mode().unwrap_or_default();
+        let initial_message = if resume {
+            build_resume_coordinator_prompt(broker, goal, latest)
+        } else {
+            compose_coordinator_kickoff_prompt(workflow_mode, goal)
+        };
+        let initial_cursor = if resume { latest } else { Seq::ZERO };
+
+        self.spawn_member_actor(ActorSpawn {
+            broker: Arc::clone(broker),
+            name: MemberName::coordinator(),
+            role: RoleId::Coordinator,
+            model: model_override.map_or_else(
+                || broker.models_config().resolve(RoleId::Coordinator).model,
+                ToOwned::to_owned,
+            ),
+            driver_override: driver_override.map(ToOwned::to_owned),
+            workspace_path: broker.repo_root().to_path_buf(),
+            mcp_url: mcp_url.to_owned(),
+            mcp_token: coord_token,
+            initial_message: Some(initial_message),
+            initial_cursor,
+            fork_from: None,
+            sessions: Arc::clone(sessions),
+            shutdown_rx,
+        })
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "event loop coordinates broker, actor registry, session table, and shutdown channels"
+    )]
+    async fn drive_event_loop(
+        &self,
+        broker: &Arc<SwarmBroker>,
+        events: &mut tokio::sync::broadcast::Receiver<BrokerEvent>,
+        actor_handles: &Arc<Mutex<HashMap<MemberName, JoinHandle<()>>>>,
+        sessions: &Arc<Mutex<HashMap<MemberName, String>>>,
+        mcp_url: &str,
+        driver_override: Option<&str>,
+        local_shutdown_rx: &watch::Receiver<bool>,
+        mut external_shutdown_rx: watch::Receiver<bool>,
+        listen_ctrl_c: bool,
+    ) -> Option<BoardPost> {
+        loop {
+            if *external_shutdown_rx.borrow() {
+                return None;
+            }
+            tokio::select! {
+                _ = tokio::signal::ctrl_c(), if listen_ctrl_c => {
+                    eprintln!("[swarm-runner] received Ctrl-C, shutting down workers cleanly...");
+                    return None;
+                }
+                changed = external_shutdown_rx.changed() => {
+                    if changed.is_err() || *external_shutdown_rx.borrow() {
+                        return None;
+                    }
+                }
+                ev = events.recv() => {
+                    match ev {
+                        Ok(BrokerEvent::WorkerAdded(added)) => {
+                            let handle = self.spawn_added_worker(
+                                broker,
+                                added,
+                                mcp_url,
+                                driver_override.map(ToOwned::to_owned),
+                                sessions,
+                                local_shutdown_rx.clone(),
+                            );
+                            actor_handles.lock().await.insert(handle.0, handle.1);
+                        }
+                        Ok(BrokerEvent::WorkerKilled { name }) => {
+                            if let Some(h) = actor_handles.lock().await.remove(&name) {
+                                h.abort();
+                            }
+                            self.executor.release_worker(broker.run_dir(), &name).await;
+                        }
+                        Ok(BrokerEvent::PostCreated(post)) => {
+                            eprintln!(
+                                "[board {} {}] @{}: {}",
+                                post.seq,
+                                post.channel,
+                                post.sender,
+                                first_line_preview(&post.text, 140)
+                            );
+                            if is_terminal_coordinator_done(&post) {
+                                return Some(post);
+                            }
+                        }
+                        Ok(BrokerEvent::ModelSwitched { name, model }) => {
+                            eprintln!("[swarm-runner] switched @{name} model -> {model}");
+                        }
+                        Ok(_) => {} // non-lifecycle events (activity, plan, escalation)
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                            tracing::warn!(skipped = n, "supervisor event stream lagged");
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            }
+        }
+    }
+
+    fn spawn_added_worker(
+        &self,
+        broker: &Arc<SwarmBroker>,
+        added: AddedWorker,
+        mcp_url: &str,
+        driver_override: Option<String>,
+        sessions: &Arc<Mutex<HashMap<MemberName, String>>>,
+        shutdown_rx: watch::Receiver<bool>,
+    ) -> (MemberName, JoinHandle<()>) {
+        let name = added.name.clone();
+        let initial_message = worker_first_message(broker, &added);
+        let handle = self.spawn_member_actor(ActorSpawn {
+            broker: Arc::clone(broker),
+            name: added.name,
+            role: added.role,
+            model: added.model,
+            driver_override,
+            workspace_path: PathBuf::from(added.workspace_path),
+            mcp_url: mcp_url.to_owned(),
+            mcp_token: added.auth_token,
+            initial_message: Some(initial_message),
+            initial_cursor: added.brief_seq,
+            fork_from: added.fork_from,
+            sessions: Arc::clone(sessions),
+            shutdown_rx,
+        });
+        (name, handle)
+    }
+
+    fn spawn_member_actor(&self, ctx: ActorSpawn) -> JoinHandle<()> {
+        let executor = Arc::clone(&self.executor);
+        tokio::spawn(async move {
+            run_member_loop(executor, ctx).await;
+        })
+    }
+}
+
+fn worker_first_message(broker: &SwarmBroker, added: &AddedWorker) -> String {
+    // ponytail: a campaign goal holds every ticket; trim it to the worker's own ticket if size hurts.
+    let goal = broker.get_goal().ok().flatten();
+    let project_notes = broker.repo_root().join(".swarm").join("advisor.md");
+    compose_worker_first_message(
+        goal.as_deref(),
+        project_notes.is_file().then_some(project_notes.as_path()),
+        &broker.list_notes(),
+        added.brief_seq,
+        &added.brief,
+    )
+}
+
+fn first_line_preview(text: &str, max_chars: usize) -> String {
+    let first = text.lines().next().unwrap_or("").trim();
+    if first.chars().count() <= max_chars {
+        first.to_owned()
+    } else {
+        let prefix: String = first.chars().take(max_chars.saturating_sub(3)).collect();
+        format!("{prefix}...")
+    }
+}

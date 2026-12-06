@@ -1,0 +1,32 @@
+# Per-role model routing template. Copy to `.swarm/models.toml`.
+# All agents default to Antigravity ACP (`neon`); reviewers and scouts use Claude Code (`opus`).
+#
+# Supported drivers:
+# - `driver = "acp"`    -> generic ACP stdio binary (auto-discovers `agy` / Antigravity ACP if `command` omitted)
+# - `driver = "claude"` -> headless Claude Code CLI (`claude -p --output-format stream-json`)
+
+[defaults]
+driver = "acp"
+provider = "antigravity"
+model = "neon"
+
+[roles.reviewer]
+driver = "claude"
+provider = "claude"
+model = "opus"
+
+[roles.visual-critic]
+driver = "claude"
+provider = "claude"
+model = "opus"
+
+# Scouts list and search folders with file tools; on Antigravity those need a shell, which a
+# scout is not given.
+[roles.scout]
+driver = "claude"
+provider = "claude"
+model = "opus"
+
+[failover]
+# Fallback chain when a model hits quota exhaustion (preserves conversation history).
+chain = ["neon", "opus", "sonnet"]

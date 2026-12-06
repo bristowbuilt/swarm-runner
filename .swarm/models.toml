@@ -1,0 +1,27 @@
+# Per-role model routing:
+# All agents default to Antigravity ACP (`neon`); reviewers and scouts use Claude Code (`opus`).
+
+[defaults]
+driver = "acp"
+provider = "antigravity"
+model = "neon"
+
+[roles.reviewer]
+driver = "claude"
+provider = "claude"
+model = "opus"
+
+[roles.visual-critic]
+driver = "claude"
+provider = "claude"
+model = "opus"
+
+# Scouts list and search folders with file tools; on Antigravity those need a shell, which a
+# scout is not given.
+[roles.scout]
+driver = "claude"
+provider = "claude"
+model = "opus"
+
+[failover]
+chain = ["neon", "opus", "sonnet"]

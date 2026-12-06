@@ -1,0 +1,321 @@
+:root, :root[data-theme="dark"] {
+  --bg: #070709;
+  --bg-elev: #0d0d11;
+  --card: #131318;
+  --card-alt: #1a1a21;
+  --card-hover: #1f1f28;
+  --bd: rgba(255, 255, 255, 0.08);
+  --bd-strong: rgba(255, 255, 255, 0.15);
+  --fg: #ffffff;
+  --fg-soft: #d1d5df;
+  --mut: #868a98;
+  --acc: #3f5efb;
+  --acc-hover: #516eff;
+  --acc-soft: rgba(63, 94, 251, 0.16);
+  --ok: #4ade80;
+  --ok-soft: rgba(74, 222, 128, 0.13);
+  --warn: #fb923c;
+  --warn-soft: rgba(251, 146, 60, 0.14);
+  --bad: #f87171;
+  --bad-soft: rgba(248, 113, 113, 0.14);
+  --spectrum: linear-gradient(90deg, #ff5f6d 0%, #ffc371 28%, #4ade80 54%, #38bdf8 78%, #6366f1 100%);
+  --glow-pink: radial-gradient(circle at 12% 0%, rgba(236, 72, 153, 0.16), transparent 58%);
+  --glow-blue: radial-gradient(circle at 12% 0%, rgba(63, 94, 251, 0.18), transparent 60%);
+  --code-bg: #0b0b0f;
+  --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  --radius: 14px;
+  --radius-sm: 10px;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --sans: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Roboto, sans-serif;
+}
+:root[data-theme="light"] {
+  --bg: #f4f5f8;
+  --bg-elev: #ffffff;
+  --card: #ffffff;
+  --card-alt: #f1f3f7;
+  --card-hover: #e9edf5;
+  --bd: rgba(15, 23, 42, 0.09);
+  --bd-strong: rgba(15, 23, 42, 0.18);
+  --fg: #0b0d14;
+  --fg-soft: #334155;
+  --mut: #64748b;
+  --acc: #3652e8;
+  --acc-hover: #2843d6;
+  --acc-soft: rgba(54, 82, 232, 0.10);
+  --ok: #059669;
+  --ok-soft: rgba(5, 150, 105, 0.12);
+  --warn: #d97706;
+  --warn-soft: rgba(217, 119, 6, 0.12);
+  --bad: #dc2626;
+  --bad-soft: rgba(220, 38, 38, 0.11);
+  --glow-pink: radial-gradient(circle at 12% 0%, rgba(236, 72, 153, 0.08), transparent 58%);
+  --glow-blue: radial-gradient(circle at 12% 0%, rgba(63, 94, 251, 0.08), transparent 60%);
+  --code-bg: #f1f4f9;
+  --shadow: 0 8px 24px rgba(15, 23, 42, 0.07);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+html, body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--fg);
+  font: 13.5px/1.55 var(--sans);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+}
+
+.shell {
+  display: grid;
+  grid-template-columns: 256px minmax(0, 1fr);
+  height: 100%;
+}
+@media (max-width: 840px) {
+  .shell { grid-template-columns: 204px minmax(0, 1fr); }
+}
+
+/* =========================================================
+   CALM OBSIDIAN SIDEBAR
+   ========================================================= */
+.sidebar {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-elev);
+  border-right: 1px solid var(--bd);
+  min-height: 0;
+}
+.side-brand {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 16px 14px 12px;
+}
+.brand-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-weight: 700;
+  font-size: 14.5px;
+  letter-spacing: -0.02em;
+}
+.brand-orb {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: conic-gradient(from 210deg, #ff5f6d, #ffc371, #4ade80, #38bdf8, #3f5efb, #a855f7, #ff5f6d);
+  position: relative;
+  flex-shrink: 0;
+}
+.brand-orb::after {
+  content: "";
+  position: absolute;
+  inset: 4px;
+  border-radius: 50%;
+  background: var(--bg-elev);
+}
+
+.side-primary {
+  padding: 0 10px 10px;
+  border-bottom: 1px solid var(--bd);
+}
+.nav-board {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--bd);
+  background: var(--card);
+  color: var(--fg);
+  font: 600 13px/1 var(--sans);
+  cursor: pointer;
+}
+.nav-board:hover { background: var(--card-hover); border-color: var(--bd-strong); }
+.nav-board.active {
+  background: var(--glow-blue), var(--card-alt);
+  border-color: var(--acc);
+}
+.nav-board-left { display: flex; align-items: center; gap: 8px; }
+
+.add-repo-form {
+  display: none;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--bd);
+  background: var(--card);
+}
+.add-repo-form.open { display: flex; }
+
+.repo-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+.repo-group-label {
+  font-size: 10px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--mut);
+  padding: 0 8px 5px;
+}
+.repo-group-items { display: flex; flex-direction: column; gap: 4px; }
+.repo-item {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  cursor: pointer;
+}
+.repo-item:hover { background: var(--card); }
+.repo-item.active {
+  background: var(--card-alt);
+  border-color: var(--bd-strong);
+}
+.repo-item-main { min-width: 0; flex: 1; }
+.repo-item-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 600;
+  font-size: 13px;
+  letter-spacing: -0.01em;
+}
+.repo-item-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.repo-item-sub {
+  font-size: 11px;
+  color: var(--mut);
+  margin-top: 2px;
+  padding-left: 16px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.repo-del {
+  opacity: 0;
+  border: none;
+  background: transparent;
+  color: var(--mut);
+  cursor: pointer;
+  padding: 1px 6px;
+  border-radius: 6px;
+  font-size: 13px;
+}
+.repo-item:hover .repo-del { opacity: 0.75; }
+.repo-del:hover { color: var(--bad); background: var(--bad-soft); }
+
+.dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; display: inline-block; background: var(--mut); opacity: 0.45; }
+.dot.ok { background: var(--ok); opacity: 1; }
+.dot.warn { background: var(--warn); opacity: 1; }
+.dot.acc { background: var(--acc); opacity: 1; }
+.dot.bad { background: var(--bad); opacity: 1; }
+
+.side-foot {
+  padding: 10px 12px;
+  border-top: 1px solid var(--bd);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+/* =========================================================
+   BUTTONS, PILLS, INPUTS (OBSIDIAN + COBALT PILLS)
+   ========================================================= */
+.btn {
+  appearance: none;
+  border: 1px solid var(--bd);
+  background: var(--card-alt);
+  color: var(--fg);
+  font: 600 12px/1 var(--sans);
+  padding: 8px 13px;
+  border-radius: 999px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  text-decoration: none;
+}
+.btn:hover { background: var(--card-hover); border-color: var(--bd-strong); }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn.primary { background: var(--acc); border-color: var(--acc); color: #fff; }
+.btn.primary:hover { background: var(--acc-hover); border-color: var(--acc-hover); }
+.btn.ok { background: var(--ok); border-color: var(--ok); color: #052e16; }
+.btn.danger { background: var(--bad-soft); border-color: rgba(248,113,113,0.4); color: var(--bad); }
+.btn.sm { padding: 6px 11px; font-size: 11.5px; }
+.btn.ghost { background: transparent; border-color: transparent; color: var(--mut); }
+.btn.ghost:hover { color: var(--fg); background: var(--card-alt); }
+.btn.ghost.active { background: var(--card-alt); border-color: var(--bd-strong); color: var(--fg); }
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-family: var(--mono);
+  white-space: nowrap;
+}
+.pill.ok { background: var(--ok-soft); color: var(--ok); }
+.pill.warn { background: var(--warn-soft); color: var(--warn); }
+.pill.acc { background: var(--acc-soft); color: #8da2ff; }
+.pill.bad { background: var(--bad-soft); color: var(--bad); }
+.pill.mut { background: var(--card-alt); color: var(--mut); border: 1px solid var(--bd); }
+
+.input, .textarea, .select {
+  width: 100%;
+  border: 1px solid var(--bd);
+  background: var(--card-alt);
+  color: var(--fg);
+  border-radius: 12px;
+  padding: 9px 12px;
+  font: 13px/1.45 var(--sans);
+}
+.input.mono, .textarea.mono { font-family: var(--mono); font-size: 12px; }
+.input:focus, .textarea:focus, .select:focus { outline: 2px solid var(--acc-soft); border-color: var(--acc); }
+
+.spectrum-line {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--spectrum);
+}
+
+/* =========================================================
+   MAIN WORKSPACE SHELL (BOARD MODE OR REPO FOCUS MODE)
+   ========================================================= */
+.main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--bg);
+}
+
+.offline-banner {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 22px;
+  background: var(--bad-soft);
+  border-bottom: 1px solid rgba(248,113,113,0.4);
+  color: var(--bad);
+  font-size: 12px;
+  font-weight: 600;
+}
+.offline-banner.active { display: flex; }
+

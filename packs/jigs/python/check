@@ -1,0 +1,231 @@
+#!/bin/sh
+# Python jig check [--mode fast|full] [--base <sha>] <dir>
+# Exit codes: 0 = pass, 1 = code/lint/type/test failure, 2 = missing tool or invalid args.
+set -u
+
+base=""
+mode="${SWARM_CHECK_MODE:-full}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --base)
+      if [ "$#" -lt 2 ]; then
+        echo "usage: check [--mode fast|full] [--base <sha>] <dir>"
+        exit 2
+      fi
+      base="$2"
+      shift 2
+      ;;
+    --base=*)
+      base="${1#--base=}"
+      shift
+      ;;
+    --mode)
+      if [ "$#" -lt 2 ]; then
+        echo "usage: check [--mode fast|full] [--base <sha>] <dir>"
+        exit 2
+      fi
+      mode="$2"
+      shift 2
+      ;;
+    --mode=*)
+      mode="${1#--mode=}"
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+case "$mode" in
+  fast|full) ;;
+  *)
+    echo "python jig: invalid --mode '$mode' (expected 'fast' or 'full')"
+    exit 2
+    ;;
+esac
+
+dir="${1:-.}"
+
+if [ ! -d "$dir" ]; then
+  echo "python jig: target directory '$dir' does not exist"
+  exit 2
+fi
+dir=$(cd "$dir" && pwd)
+
+if [ -n "$base" ]; then
+  if ! git -C "$dir" rev-parse --verify "${base}^{commit}" >/dev/null 2>&1; then
+    echo "python jig: --base '$base' does not resolve"
+    exit 2
+  fi
+fi
+
+venv_bin=""
+if [ -d "$dir/.venv/bin" ]; then
+  venv_bin="$dir/.venv/bin"
+fi
+
+py_bin=""
+if [ -n "$venv_bin" ] && [ -x "$venv_bin/python3" ]; then
+  py_bin="$venv_bin/python3"
+elif [ -n "$venv_bin" ] && [ -x "$venv_bin/python" ]; then
+  py_bin="$venv_bin/python"
+elif command -v python3 >/dev/null 2>&1; then
+  py_bin="python3"
+elif command -v python >/dev/null 2>&1; then
+  py_bin="python"
+fi
+
+has_uv=""
+if command -v uv >/dev/null 2>&1; then
+  has_uv="1"
+fi
+
+if [ -z "$py_bin" ] && [ -z "$has_uv" ]; then
+  echo "python jig: missing required python runtime (.venv/bin/python, uv, or python3)"
+  exit 2
+fi
+
+failed=""
+ran_any=""
+
+# Runs a python tool from .venv/bin, PATH, `python -m <tool>`, or `uv run --offline --no-sync`.
+# Returns 127 when the tool is not available.
+run_py_tool() {
+  tool="$1"
+  allow_empty_pytest="$2"
+  shift 2
+
+  out=""
+  rc=127
+
+  if [ -n "$venv_bin" ] && [ -x "$venv_bin/$tool" ]; then
+    out=$(cd "$dir" && "$venv_bin/$tool" "$@" 2>&1 </dev/null)
+    rc=$?
+  elif command -v "$tool" >/dev/null 2>&1; then
+    out=$(cd "$dir" && "$tool" "$@" 2>&1 </dev/null)
+    rc=$?
+  elif [ -n "$py_bin" ] && "$py_bin" -m "$tool" --version >/dev/null 2>&1; then
+    out=$(cd "$dir" && "$py_bin" -m "$tool" "$@" 2>&1 </dev/null)
+    rc=$?
+  elif [ -n "$has_uv" ] && [ -f "$dir/uv.lock" ] && (cd "$dir" && uv run --offline --no-sync -- "$tool" --version >/dev/null 2>&1); then
+    out=$(cd "$dir" && uv run --offline --no-sync -- "$tool" "$@" 2>&1 </dev/null)
+    rc=$?
+  else
+    return 127
+  fi
+
+  ran_any=1
+  if [ "$rc" -eq 0 ]; then
+    return 0
+  fi
+  if [ "$allow_empty_pytest" = "1" ] && [ "$rc" -eq 5 ]; then
+    return 0
+  fi
+
+  echo "python jig: ${tool} failed (exit ${rc}):"
+  printf '%s\n' "$out" | tail -n 40
+  failed=1
+  return 1
+}
+
+# 1 + 2. Run independent lint (ruff) and static typecheck (mypy/pyright) in parallel.
+tmp_dir=$(mktemp -d 2>/dev/null || mktemp -d -t swarm_py_jig)
+trap 'rm -rf "$tmp_dir"' EXIT
+
+(
+  run_py_tool "ruff" "0" check . >"$tmp_dir/ruff.out" 2>&1
+  rc=$?
+  echo "$rc" >"$tmp_dir/ruff.rc"
+) &
+ruff_pid=$!
+
+(
+  has_mypy_cfg=""
+  if [ -f "$dir/mypy.ini" ] || [ -f "$dir/.mypy.ini" ] || { [ -f "$dir/pyproject.toml" ] && grep -Eq '\[tool\.mypy' "$dir/pyproject.toml"; }; then
+    has_mypy_cfg="1"
+  fi
+  has_pyright_cfg=""
+  if [ -f "$dir/pyrightconfig.json" ] || { [ -f "$dir/pyproject.toml" ] && grep -Eq '\[tool\.pyright' "$dir/pyproject.toml"; }; then
+    has_pyright_cfg="1"
+  fi
+  type_ran=""
+  type_fail=""
+  type_missing=""
+  run_py_tool "mypy" "0" . >"$tmp_dir/type.out" 2>&1
+  rc_mypy=$?
+  if [ "$rc_mypy" -eq 127 ] && [ -n "$has_mypy_cfg" ]; then
+    echo "python jig: mypy config present but mypy is not installed" >>"$tmp_dir/type.out"
+    type_missing=1
+  elif [ "$rc_mypy" -ne 127 ]; then
+    type_ran=1
+    if [ "$rc_mypy" -ne 0 ]; then type_fail=1; fi
+  fi
+  if [ -z "$type_missing" ] && { [ -n "$has_pyright_cfg" ] || [ "$rc_mypy" -eq 127 ]; }; then
+    run_py_tool "pyright" "0" >>"$tmp_dir/type.out" 2>&1
+    rc_pyright=$?
+    if [ "$rc_pyright" -eq 127 ] && [ -n "$has_pyright_cfg" ]; then
+      echo "python jig: pyright config present but pyright is not installed" >>"$tmp_dir/type.out"
+      type_missing=1
+    elif [ "$rc_pyright" -ne 127 ]; then
+      type_ran=1
+      if [ "$rc_pyright" -ne 0 ]; then type_fail=1; fi
+    fi
+  fi
+  echo "${type_ran:-0}:${type_fail:-0}:${type_missing:-0}" >"$tmp_dir/type.state"
+) &
+type_pid=$!
+
+wait "$ruff_pid"
+wait "$type_pid"
+
+rc_ruff=$(cat "$tmp_dir/ruff.rc" 2>/dev/null || echo 127)
+if [ "$rc_ruff" -eq 127 ] && { [ -f "$dir/ruff.toml" ] || [ -f "$dir/.ruff.toml" ]; }; then
+  echo "python jig: ruff config present but ruff is not installed"
+  exit 2
+elif [ "$rc_ruff" -ne 127 ]; then
+  ran_any=1
+  if [ "$rc_ruff" -ne 0 ]; then
+    cat "$tmp_dir/ruff.out"
+    failed=1
+  fi
+fi
+
+type_state=$(cat "$tmp_dir/type.state" 2>/dev/null || echo "0:0:0")
+type_ran=$(printf '%s' "$type_state" | cut -d: -f1)
+type_fail=$(printf '%s' "$type_state" | cut -d: -f2)
+type_missing=$(printf '%s' "$type_state" | cut -d: -f3)
+if [ "$type_missing" = "1" ]; then
+  cat "$tmp_dir/type.out"
+  exit 2
+fi
+if [ "$type_ran" = "1" ]; then
+  ran_any=1
+  if [ "$type_fail" = "1" ]; then
+    cat "$tmp_dir/type.out"
+    failed=1
+  fi
+fi
+
+# 3. Tests with pytest in full mode when available
+if [ "$mode" = "full" ]; then
+  run_py_tool "pytest" "1" -q
+fi
+
+# 4. Fallback syntax check via stdlib compileall if no higher-level tool ran
+if [ -z "$ran_any" ] && [ -n "$py_bin" ]; then
+  if ! out=$(cd "$dir" && "$py_bin" -m compileall -q -x '(^|/)(\.venv|venv|\.git|__pycache__)(/|$)' . 2>&1 </dev/null); then
+    echo "python jig: python compileall syntax check failed:"
+    printf '%s\n' "$out" | tail -n 40
+    failed=1
+  fi
+fi
+
+if [ -n "$failed" ]; then
+  exit 1
+fi
+exit 0

@@ -1,0 +1,496 @@
+//! GitHub REST v3 HTTP adapter and branch push helper.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use reqwest::{Method, StatusCode, header};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use thiserror::Error;
+
+use crate::adapters::integrations::IntegrationEndpoints;
+use crate::adapters::secrets::redact_with_vault_secrets;
+use crate::core::error::CoreError;
+use crate::core::github::{
+    CreateIssueInput, CreatePrInput, GitHubCheckRun, GitHubComment, GitHubIssue, GitHubPrFile,
+    GitHubPrReview, GitHubPullRequest, GitHubWorkflowRun, MergePrInput, SubmitReviewInput,
+    UpdateIssueInput, validate_comment_body, validate_create_issue, validate_create_pr,
+    validate_merge_pr, validate_submit_review, validate_update_issue,
+};
+use crate::core::integrations::{is_valid_github_owner, is_valid_github_repo};
+use crate::core::secrets::redact_text_with_secrets;
+
+const GITHUB_API_VERSION: &str = "2022-11-28";
+const GITHUB_ACCEPT: &str = "application/vnd.github+json";
+const GITHUB_USER_AGENT: &str = "swarm-runner";
+const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+
+type GhRes<T> = Result<T, GitHubError>;
+
+/// Typed error returned by the GitHub REST v3 adapter.
+#[derive(Debug, Error)]
+pub enum GitHubError {
+    #[error("GitHub token must not be empty")]
+    InvalidToken,
+    #[error("{0}")]
+    InvalidInput(String),
+    #[error("GitHub authentication failed (401): {0}")]
+    Unauthorized(String),
+    #[error("GitHub access forbidden (403): {0}")]
+    Forbidden(String),
+    #[error("GitHub resource not found (404): {0}")]
+    NotFound(String),
+    #[error("GitHub rejected request (422): {0}")]
+    Unprocessable(String),
+    #[error("GitHub API error (HTTP {status}): {message}")]
+    Upstream { status: u16, message: String },
+    #[error("GitHub transport error: {0}")]
+    Transport(String),
+    #[error("GitHub response parse error: {0}")]
+    Parse(String),
+    #[error("git push failed: {0}")]
+    GitPush(String),
+}
+
+impl From<CoreError> for GitHubError {
+    fn from(err: CoreError) -> Self {
+        Self::InvalidInput(err.to_string())
+    }
+}
+
+/// Response returned when merging a Pull Request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MergePrResult {
+    pub merged: bool,
+    pub sha: Option<String>,
+    pub message: String,
+}
+
+/// Async GitHub REST v3 client targeting configurable `IntegrationEndpoints`.
+#[derive(Debug, Clone)]
+pub struct GitHubClient {
+    base_url: String,
+    token: String,
+    hub_home: Option<PathBuf>,
+    http: reqwest::Client,
+}
+
+impl GitHubClient {
+    pub fn new(ep: IntegrationEndpoints, token: impl Into<String>) -> GhRes<Self> {
+        let token = token.into().trim().to_owned();
+        if token.is_empty() {
+            return Err(GitHubError::InvalidToken);
+        }
+        let mut base_url = ep.github_api_base;
+        while base_url.ends_with('/') {
+            base_url.pop();
+        }
+        let http = reqwest::Client::builder()
+            .timeout(HTTP_TIMEOUT)
+            .build()
+            .map_err(|e| GitHubError::Transport(e.to_string()))?;
+        Ok(Self {
+            base_url,
+            token,
+            hub_home: None,
+            http,
+        })
+    }
+
+    #[must_use]
+    pub fn with_hub_home(mut self, hub_home: impl Into<PathBuf>) -> Self {
+        self.hub_home = Some(hub_home.into());
+        self
+    }
+
+    fn scrub(&self, raw: &str) -> String {
+        let s = self
+            .hub_home
+            .as_deref()
+            .map_or_else(|| raw.to_owned(), |h| redact_with_vault_secrets(h, raw));
+        redact_text_with_secrets(&s, &[self.token.as_str()])
+    }
+
+    async fn req(
+        &self,
+        m: Method,
+        o: &str,
+        r: &str,
+        suffix: &str,
+        body: Option<Value>,
+    ) -> GhRes<Value> {
+        if !is_valid_github_owner(o) || !is_valid_github_repo(r) {
+            return Err(GitHubError::InvalidInput(format!("invalid repo '{o}/{r}'")));
+        }
+        let url = format!("{}/repos/{o}/{r}{suffix}", self.base_url);
+        let mut req = self
+            .http
+            .request(m, url)
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+            .header(header::ACCEPT, GITHUB_ACCEPT)
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .header(header::USER_AGENT, GITHUB_USER_AGENT);
+        if let Some(payload) = body {
+            req = req.json(&payload);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| GitHubError::Transport(self.scrub(&e.to_string())))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| GitHubError::Transport(self.scrub(&e.to_string())))?;
+        if !status.is_success() {
+            let safe = self.scrub(&extract_error_message(&text));
+            return Err(match status {
+                StatusCode::UNAUTHORIZED => GitHubError::Unauthorized(safe),
+                StatusCode::FORBIDDEN => GitHubError::Forbidden(safe),
+                StatusCode::NOT_FOUND => GitHubError::NotFound(safe),
+                StatusCode::UNPROCESSABLE_ENTITY => GitHubError::Unprocessable(safe),
+                _ => GitHubError::Upstream {
+                    status: status.as_u16(),
+                    message: safe,
+                },
+            });
+        }
+        if text.trim().is_empty() {
+            return Ok(json!({}));
+        }
+        serde_json::from_str(&text).map_err(|e| GitHubError::Parse(self.scrub(&e.to_string())))
+    }
+
+    fn decode<T: DeserializeOwned>(&self, mut v: Value) -> GhRes<T> {
+        normalize_gh_object(&mut v);
+        serde_json::from_value(v).map_err(|e| GitHubError::Parse(self.scrub(&e.to_string())))
+    }
+
+    fn decode_vec<T: DeserializeOwned>(&self, v: Value) -> GhRes<Vec<T>> {
+        let Value::Array(items) = v else {
+            return Err(GitHubError::Parse("expected JSON array".into()));
+        };
+        items.into_iter().map(|i| self.decode(i)).collect()
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        owner: &str,
+        repo: &str,
+        suffix: &str,
+        body: Option<Value>,
+    ) -> GhRes<T> {
+        self.decode(self.req(method, owner, repo, suffix, body).await?)
+    }
+
+    async fn call_vec<T: DeserializeOwned>(&self, o: &str, r: &str, s: &str) -> GhRes<Vec<T>> {
+        self.decode_vec(self.req(Method::GET, o, r, s, None).await?)
+    }
+
+    pub async fn list_issues(&self, o: &str, r: &str, st: Option<&str>) -> GhRes<Vec<GitHubIssue>> {
+        let suffix = format!("/issues?state={}&per_page=50", normalize_state(st)?);
+        let Value::Array(items) = self.req(Method::GET, o, r, &suffix, None).await? else {
+            return Err(GitHubError::Parse("expected JSON array for issues".into()));
+        };
+        items
+            .into_iter()
+            .filter(|i| i.get("pull_request").is_none_or(Value::is_null))
+            .map(|i| self.decode(i))
+            .collect()
+    }
+
+    pub async fn get_issue(&self, o: &str, r: &str, num: u64) -> GhRes<GitHubIssue> {
+        ensure_pos("issue number", num)?;
+        self.call(Method::GET, o, r, &format!("/issues/{num}"), None)
+            .await
+    }
+
+    pub async fn create_issue(
+        &self,
+        o: &str,
+        r: &str,
+        inp: &CreateIssueInput,
+    ) -> GhRes<GitHubIssue> {
+        validate_create_issue(inp)?;
+        let mut body = Map::from_iter([("title".into(), json!(inp.title.trim()))]);
+        opt_insert(&mut body, "body", inp.body.as_deref());
+        if !inp.labels.is_empty() {
+            let ls: Vec<&str> = inp.labels.iter().map(|s| s.trim()).collect();
+            body.insert("labels".into(), json!(ls));
+        }
+        self.call(Method::POST, o, r, "/issues", Some(Value::Object(body)))
+            .await
+    }
+
+    pub async fn update_issue(
+        &self,
+        o: &str,
+        r: &str,
+        inp: &UpdateIssueInput,
+    ) -> GhRes<GitHubIssue> {
+        validate_update_issue(inp)?;
+        let mut body = Map::new();
+        opt_insert(&mut body, "title", inp.title.as_deref());
+        opt_insert(&mut body, "body", inp.body.as_deref());
+        if let Some(s) = inp.state.as_deref() {
+            body.insert("state".into(), json!(s));
+        }
+        if let Some(l) = inp.labels.as_ref() {
+            let ls: Vec<&str> = l.iter().map(|s| s.trim()).collect();
+            body.insert("labels".into(), json!(ls));
+        }
+        let s = format!("/issues/{}", inp.number);
+        self.call(Method::PATCH, o, r, &s, Some(Value::Object(body)))
+            .await
+    }
+
+    pub async fn list_issue_comments(
+        &self,
+        o: &str,
+        r: &str,
+        num: u64,
+    ) -> GhRes<Vec<GitHubComment>> {
+        ensure_pos("issue number", num)?;
+        self.call_vec(o, r, &format!("/issues/{num}/comments?per_page=100"))
+            .await
+    }
+
+    pub async fn create_issue_comment(
+        &self,
+        o: &str,
+        r: &str,
+        num: u64,
+        body: &str,
+    ) -> GhRes<GitHubComment> {
+        ensure_pos("issue number", num)?;
+        validate_comment_body(body)?;
+        let s = format!("/issues/{num}/comments");
+        self.call(Method::POST, o, r, &s, Some(json!({ "body": body.trim() })))
+            .await
+    }
+
+    pub async fn list_pulls(
+        &self,
+        o: &str,
+        r: &str,
+        st: Option<&str>,
+    ) -> GhRes<Vec<GitHubPullRequest>> {
+        let s = format!("/pulls?state={}&per_page=50", normalize_state(st)?);
+        self.call_vec(o, r, &s).await
+    }
+
+    pub async fn get_pull(&self, o: &str, r: &str, num: u64) -> GhRes<GitHubPullRequest> {
+        ensure_pos("pull request number", num)?;
+        self.call(Method::GET, o, r, &format!("/pulls/{num}"), None)
+            .await
+    }
+
+    pub async fn create_pull(
+        &self,
+        o: &str,
+        r: &str,
+        inp: &CreatePrInput,
+    ) -> GhRes<GitHubPullRequest> {
+        validate_create_pr(inp)?;
+        let mut body = Map::from_iter([
+            ("title".into(), json!(inp.title.trim())),
+            ("head".into(), json!(inp.head.trim())),
+            ("base".into(), json!(inp.base.trim())),
+            ("draft".into(), json!(inp.draft)),
+        ]);
+        opt_insert(&mut body, "body", inp.body.as_deref());
+        self.call(Method::POST, o, r, "/pulls", Some(Value::Object(body)))
+            .await
+    }
+
+    pub async fn update_pull(
+        &self,
+        o: &str,
+        r: &str,
+        num: u64,
+        title: Option<&str>,
+        body_text: Option<&str>,
+        state: Option<&str>,
+    ) -> GhRes<GitHubPullRequest> {
+        ensure_pos("pull request number", num)?;
+        let mut body = Map::new();
+        for (k, v) in [("title", title), ("body", body_text)] {
+            if let Some(s) = v {
+                if s.trim().is_empty() {
+                    return Err(GitHubError::InvalidInput(format!(
+                        "PR {k} must not be empty"
+                    )));
+                }
+                body.insert(k.into(), json!(s.trim()));
+            }
+        }
+        if let Some(s) = state {
+            if !matches!(s, "open" | "closed") {
+                return Err(GitHubError::InvalidInput(format!("invalid PR state '{s}'")));
+            }
+            body.insert("state".into(), json!(s));
+        }
+        if body.is_empty() {
+            return Err(GitHubError::InvalidInput(
+                "PR update requires a field".into(),
+            ));
+        }
+        let s = format!("/pulls/{num}");
+        self.call(Method::PATCH, o, r, &s, Some(Value::Object(body)))
+            .await
+    }
+
+    pub async fn list_pull_files(&self, o: &str, r: &str, num: u64) -> GhRes<Vec<GitHubPrFile>> {
+        ensure_pos("pull request number", num)?;
+        self.call_vec(o, r, &format!("/pulls/{num}/files?per_page=100"))
+            .await
+    }
+
+    pub async fn list_pull_reviews(
+        &self,
+        o: &str,
+        r: &str,
+        num: u64,
+    ) -> GhRes<Vec<GitHubPrReview>> {
+        ensure_pos("pull request number", num)?;
+        self.call_vec(o, r, &format!("/pulls/{num}/reviews?per_page=100"))
+            .await
+    }
+
+    pub async fn submit_pull_review(
+        &self,
+        o: &str,
+        r: &str,
+        inp: &SubmitReviewInput,
+    ) -> GhRes<GitHubPrReview> {
+        validate_submit_review(inp)?;
+        let mut body = Map::from_iter([("event".into(), json!(inp.event.as_github_api_event()))]);
+        opt_insert(&mut body, "body", inp.body.as_deref());
+        let s = format!("/pulls/{}/reviews", inp.number);
+        self.call(Method::POST, o, r, &s, Some(Value::Object(body)))
+            .await
+    }
+
+    pub async fn merge_pull(&self, o: &str, r: &str, inp: &MergePrInput) -> GhRes<MergePrResult> {
+        validate_merge_pr(inp)?;
+        let mut body = Map::from_iter([("merge_method".into(), json!(inp.method.as_str()))]);
+        opt_insert(&mut body, "commit_title", inp.commit_title.as_deref());
+        opt_insert(&mut body, "commit_message", inp.commit_message.as_deref());
+        let s = format!("/pulls/{}/merge", inp.number);
+        self.call(Method::PUT, o, r, &s, Some(Value::Object(body)))
+            .await
+    }
+
+    pub async fn list_check_runs(
+        &self,
+        o: &str,
+        r: &str,
+        git_ref: &str,
+    ) -> GhRes<Vec<GitHubCheckRun>> {
+        if git_ref.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let s = format!("/commits/{}/check-runs?per_page=100", git_ref.trim());
+        let mut val = self.req(Method::GET, o, r, &s, None).await?;
+        let arr = val.get_mut("check_runs").map_or(Value::Null, Value::take);
+        self.decode_vec(arr)
+    }
+
+    pub async fn list_workflow_runs(&self, o: &str, r: &str) -> GhRes<Vec<GitHubWorkflowRun>> {
+        let mut val = self
+            .req(Method::GET, o, r, "/actions/runs?per_page=30", None)
+            .await?;
+        let arr = val
+            .get_mut("workflow_runs")
+            .map_or(Value::Null, Value::take);
+        self.decode_vec(arr)
+    }
+
+    pub async fn rerun_workflow(&self, o: &str, r: &str, run_id: u64) -> GhRes<()> {
+        ensure_pos("workflow run id", run_id)?;
+        let s = format!("/actions/runs/{run_id}/rerun");
+        let _ = self.req(Method::POST, o, r, &s, None).await?;
+        Ok(())
+    }
+}
+
+fn normalize_gh_object(v: &mut Value) {
+    let Some(obj) = v.as_object_mut() else {
+        return;
+    };
+    if !obj.contains_key("author") {
+        let login = obj
+            .get("user")
+            .and_then(|u| u.get("login"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+        obj.insert("author".into(), Value::String(login));
+    }
+    if let Some(c) = obj.get("comments").and_then(Value::as_u64) {
+        obj.entry("comments_count").or_insert_with(|| json!(c));
+    }
+    if let Some(Value::Array(raw_labels)) = obj.get("labels")
+        && raw_labels.iter().any(Value::is_object)
+    {
+        let names: Vec<Value> = raw_labels
+            .iter()
+            .filter_map(|l| l.get("name").and_then(Value::as_str))
+            .map(|s| Value::String(s.to_owned()))
+            .collect();
+        obj.insert("labels".into(), Value::Array(names));
+    }
+    if let Some(head) = obj.get("head").and_then(Value::as_object) {
+        let href = head.get("ref").and_then(Value::as_str).unwrap_or_default();
+        let hsha = head.get("sha").and_then(Value::as_str).unwrap_or_default();
+        let (href, hsha) = (href.to_owned(), hsha.to_owned());
+        obj.entry("head_ref").or_insert(Value::String(href));
+        obj.entry("head_sha").or_insert(Value::String(hsha));
+    }
+    if let Some(bref) = obj
+        .get("base")
+        .and_then(|b| b.get("ref"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+    {
+        obj.entry("base_ref").or_insert(Value::String(bref));
+    }
+}
+
+fn opt_insert(map: &mut Map<String, Value>, key: &str, val: Option<&str>) {
+    if let Some(s) = val {
+        map.insert(key.into(), json!(s.trim()));
+    }
+}
+fn ensure_pos(label: &str, id: u64) -> GhRes<()> {
+    if id == 0 {
+        return Err(GitHubError::InvalidInput(format!("{label} must be > 0")));
+    }
+    Ok(())
+}
+fn normalize_state(state: Option<&str>) -> GhRes<&'static str> {
+    match state.unwrap_or("open").trim() {
+        "" | "open" => Ok("open"),
+        "closed" => Ok("closed"),
+        "all" => Ok("all"),
+        other => Err(GitHubError::InvalidInput(format!(
+            "invalid state '{other}'"
+        ))),
+    }
+}
+fn extract_error_message(body: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(body)
+        && let Some(m) = v.get("message").and_then(Value::as_str)
+    {
+        return m.to_owned();
+    }
+    let t = body.trim();
+    if t.is_empty() {
+        "empty upstream error response".to_owned()
+    } else {
+        t.chars().take(240).collect()
+    }
+}
