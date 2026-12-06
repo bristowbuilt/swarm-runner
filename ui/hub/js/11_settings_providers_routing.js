@@ -181,7 +181,11 @@ function renderRolePickerOptions(roleKey) {
   if (!discovered.length) {
     return '<div style="padding:10px;text-align:center;font-size:11.5px;color:var(--mut)">No discovered models match — enter a custom driver &amp; model below.</div>';
   }
-  return discovered.slice(0, 60).map(m => {
+  const shown = 60;
+  const more = discovered.length > shown
+    ? `<div style="padding:8px 10px;font-size:11.5px;color:var(--mut)">Showing ${shown} of ${discovered.length}. Type a name, provider or driver (for example "pi" or "deepseek") to find the rest.</div>`
+    : '';
+  return discovered.slice(0, shown).map(m => {
     const isSel = target.model === m.id && target.driver === m.driver && (target.provider === m.provider || !target.provider);
     const ctx = m.context_window ? `${Math.round(m.context_window / 1000)}k` : '';
     const cmdJson = JSON.stringify(m.command || []);
@@ -201,7 +205,7 @@ function renderRolePickerOptions(roleKey) {
         <span class="pill ${m.providerReady ? 'acc' : 'mut'}">${esc(m.provider)}/${esc(m.driver)}</span>
       </span>
     </button>`;
-  }).join('');
+  }).join('') + more;
 }
 
 function renderSmokeBadge(roleKey) {
