@@ -3,7 +3,7 @@
 // =========================================================
 const PROVIDER_HINTS = {
   omp: 'bun install -g @oh-my-pi/omp && omp login',
-  claude: 'claude login  (or save ANTHROPIC_API_KEY below)',
+  claude: 'claude auth login  (or save ANTHROPIC_API_KEY below)',
   antigravity: 'swarm-runner auth antigravity',
   codex: 'codex login  (or save OPENAI_API_KEY below)',
   pi: 'npm install -g @mariozechner/pi-coding-agent',
