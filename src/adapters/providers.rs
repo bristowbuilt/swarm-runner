@@ -240,14 +240,14 @@ fn probe_claude(vault_env: &BTreeMap<String, String>) -> DiscoveredProvider {
     ];
 
     let detail = match (&bin, auth_ready) {
-        (Some(path), true) => match claude_login(&path.to_string_lossy()) {
-            ClaudeLogin::Subscription(plan) => format!(
+        (Some(path), true) => match claude_login(&path.to_string_lossy(), &[]) {
+            Some(ClaudeLogin::Subscription(plan)) => format!(
                 "ready via {} · runs on your Claude {}subscription, not an API key",
                 path.display(),
                 plan.map(|p| format!("{} ", capitalize(&p)))
                     .unwrap_or_default()
             ),
-            ClaudeLogin::NoSubscription
+            Some(ClaudeLogin::NoSubscription)
                 if env_or_vault_non_empty("ANTHROPIC_API_KEY", vault_env) =>
             {
                 format!(
@@ -255,7 +255,7 @@ fn probe_claude(vault_env: &BTreeMap<String, String>) -> DiscoveredProvider {
                     path.display()
                 )
             }
-            ClaudeLogin::NoSubscription => format!("ready via {}", path.display()),
+            _ => format!("ready via {}", path.display()),
         },
         (Some(path), false) => {
             format!(

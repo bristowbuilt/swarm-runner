@@ -58,7 +58,13 @@ impl ClaudeCliDriver {
                 },
             )?;
 
-        let mut child = build_claude_command(&req, &mcp_config_path, &hub_home)
+        let (program, prefix_args) = resolve_claude_binary(&req.acp_command);
+        let keep_api_key = tokio::task::spawn_blocking(move || {
+            claude_login(&program, &prefix_args) == Some(ClaudeLogin::NoSubscription)
+        })
+        .await
+        .unwrap_or(false);
+        let mut child = build_claude_command(&req, &mcp_config_path, &hub_home, keep_api_key)
             .spawn()
             .map_err(|err| ProviderError::SpawnFailed {
                 member: req.member.to_string(),
@@ -140,46 +146,53 @@ const CLAUDE_API_KEY_VARS: [&str; 2] = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOK
 pub enum ClaudeLogin {
     /// A Claude subscription (`claude.ai` sign-in), with its plan when Claude Code reports one.
     Subscription(Option<String>),
-    /// Not signed in to a subscription, or Claude Code could not be asked.
+    /// Claude Code answered: no subscription is signed in.
     NoSubscription,
 }
 
-/// Reads the JSON `claude auth status` prints.
-pub fn parse_claude_auth_status(stdout: &str) -> ClaudeLogin {
-    let Ok(status) = serde_json::from_str::<Value>(stdout) else {
-        return ClaudeLogin::NoSubscription;
-    };
-    if status["loggedIn"] == true && status["authMethod"] == "claude.ai" {
-        ClaudeLogin::Subscription(status["subscriptionType"].as_str().map(str::to_owned))
-    } else {
-        ClaudeLogin::NoSubscription
-    }
+/// Reads the JSON `claude auth status` prints; `None` if it is not that JSON.
+pub fn parse_claude_auth_status(stdout: &str) -> Option<ClaudeLogin> {
+    let status = serde_json::from_str::<Value>(stdout).ok()?;
+    status.get("loggedIn")?;
+    Some(
+        if status["loggedIn"] == true && status["authMethod"] == "claude.ai" {
+            ClaudeLogin::Subscription(status["subscriptionType"].as_str().map(str::to_owned))
+        } else {
+            ClaudeLogin::NoSubscription
+        },
+    )
 }
 
-/// Asks `program auth status` how Claude Code signs in, with any API key hidden from it.
-/// The answer is kept for a minute, so a run of turns asks once.
-pub fn claude_login(program: &str) -> ClaudeLogin {
-    static CACHE: std::sync::Mutex<Option<(std::time::Instant, String, ClaudeLogin)>> =
-        std::sync::Mutex::new(None);
+/// Asks `program [prefix…] auth status` how Claude Code signs in, with any API key hidden from
+/// it. `None` when it could not be asked or did not answer; that is not remembered. A clear
+/// answer is kept for a minute, so a run of turns asks once.
+pub fn claude_login(program: &str, prefix_args: &[String]) -> Option<ClaudeLogin> {
+    type Cache = std::collections::HashMap<Vec<String>, (std::time::Instant, ClaudeLogin)>;
+    static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
     const FRESH: std::time::Duration = std::time::Duration::from_secs(60);
+    let key: Vec<String> = std::iter::once(program.to_owned())
+        .chain(prefix_args.iter().cloned())
+        .collect();
     if let Ok(cache) = CACHE.lock()
-        && let Some((at, cached_program, login)) = cache.as_ref()
-        && cached_program == program
+        && let Some((at, login)) = cache.as_ref().and_then(|c| c.get(&key))
         && at.elapsed() < FRESH
     {
-        return login.clone();
+        return Some(login.clone());
     }
-    let login = ask_claude_auth_status(program);
+    let login = ask_claude_auth_status(program, prefix_args)?;
     if let Ok(mut cache) = CACHE.lock() {
-        *cache = Some((std::time::Instant::now(), program.to_owned(), login.clone()));
+        cache
+            .get_or_insert_with(Cache::new)
+            .insert(key, (std::time::Instant::now(), login.clone()));
     }
-    login
+    Some(login)
 }
 
-fn ask_claude_auth_status(program: &str) -> ClaudeLogin {
+fn ask_claude_auth_status(program: &str, prefix_args: &[String]) -> Option<ClaudeLogin> {
     use std::io::Read;
     let mut command = std::process::Command::new(program);
     command
+        .args(prefix_args)
         .args(["auth", "status"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -187,33 +200,36 @@ fn ask_claude_auth_status(program: &str) -> ClaudeLogin {
     for key in CLAUDE_API_KEY_VARS {
         command.env_remove(key);
     }
-    let Ok(mut child) = command.spawn() else {
-        return ClaudeLogin::NoSubscription;
-    };
+    let mut child = command.spawn().ok()?;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) if status.success() => break,
             Ok(None) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return ClaudeLogin::NoSubscription;
+                return None;
             }
         }
     }
     let mut stdout = String::new();
-    if let Some(mut pipe) = child.stdout.take() {
-        let _ = pipe.read_to_string(&mut stdout);
-    }
+    child.stdout.take()?.read_to_string(&mut stdout).ok()?;
     parse_claude_auth_status(&stdout)
 }
 
-fn build_claude_command(req: &TurnRequest, mcp_config_path: &Path, hub_home: &Path) -> Command {
+/// `keep_api_key`: Claude Code said no subscription is signed in, so a saved key is what it
+/// runs on. Otherwise (a subscription, or no clear answer) the key is left out, so nothing is
+/// billed per use without that being certain.
+fn build_claude_command(
+    req: &TurnRequest,
+    mcp_config_path: &Path,
+    hub_home: &Path,
+    keep_api_key: bool,
+) -> Command {
     let (program, prefix_args) = resolve_claude_binary(&req.acp_command);
-    let subscription = matches!(claude_login(&program), ClaudeLogin::Subscription(_));
     let mut cmd = Command::new(program);
     cmd.args(prefix_args)
         .current_dir(&req.cwd)
@@ -264,9 +280,9 @@ fn build_claude_command(req: &TurnRequest, mcp_config_path: &Path, hub_home: &Pa
         .kill_on_drop(true);
     apply_vault_env_tokio(&mut cmd, hub_home);
     // With an API key in its environment Claude Code bills that key, even when it is signed
-    // in to a subscription. A saved key is often there for other tools (pi, omp), so a
-    // subscription wins and the key is used only when Claude Code has no subscription.
-    if subscription {
+    // in to a subscription. A saved key is often there for other tools (pi, omp), so the key is
+    // used only when Claude Code has no subscription.
+    if !keep_api_key {
         for key in CLAUDE_API_KEY_VARS {
             cmd.env_remove(key);
         }
@@ -457,11 +473,16 @@ mod tests {
             resume_session_id: resume.map(ToOwned::to_owned),
             ..base_request()
         };
-        build_claude_command(&req, Path::new("/tmp/mcp.json"), Path::new("/tmp/hub"))
-            .as_std()
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect()
+        build_claude_command(
+            &req,
+            Path::new("/tmp/mcp.json"),
+            Path::new("/tmp/hub"),
+            false,
+        )
+        .as_std()
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect()
     }
 
     #[test]
@@ -470,55 +491,56 @@ mod tests {
             parse_claude_auth_status(
                 r#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}"#
             ),
-            ClaudeLogin::Subscription(Some("max".to_owned()))
+            Some(ClaudeLogin::Subscription(Some("max".to_owned())))
         );
         for other in [
             r#"{"loggedIn":true,"authMethod":"api_key","apiKeySource":"ANTHROPIC_API_KEY"}"#,
             r#"{"loggedIn":false}"#,
-            "not json",
         ] {
-            assert_eq!(parse_claude_auth_status(other), ClaudeLogin::NoSubscription);
+            assert_eq!(
+                parse_claude_auth_status(other),
+                Some(ClaudeLogin::NoSubscription)
+            );
         }
+        assert_eq!(parse_claude_auth_status("not json"), None);
     }
 
-    /// A stand-in `claude` that answers `auth status` with `status_json`.
-    #[cfg(unix)]
-    fn fake_claude(dir: &Path, name: &str, status_json: &str) -> String {
-        use std::os::unix::fs::PermissionsExt;
-        let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\nprintf '%s' '{status_json}'\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        path.to_string_lossy().into_owned()
+    fn removes_api_key(keep_api_key: bool) -> bool {
+        build_claude_command(
+            &base_request(),
+            Path::new("/tmp/mcp.json"),
+            Path::new("/tmp/hub"),
+            keep_api_key,
+        )
+        .as_std()
+        .get_envs()
+        .any(|(key, value)| key == "ANTHROPIC_API_KEY" && value.is_none())
     }
 
-    #[cfg(unix)]
-    fn removes_api_key(program: String) -> bool {
-        let req = TurnRequest {
-            acp_command: vec![program],
-            ..base_request()
-        };
-        build_claude_command(&req, Path::new("/tmp/mcp.json"), Path::new("/tmp/hub"))
-            .as_std()
-            .get_envs()
-            .any(|(key, value)| key == "ANTHROPIC_API_KEY" && value.is_none())
+    #[test]
+    fn the_api_key_reaches_claude_code_only_without_a_subscription() {
+        assert!(removes_api_key(false));
+        assert!(!removes_api_key(true));
     }
 
+    /// A stand-in `claude` answering `auth status`, run through `sh` so no file is executed.
     #[cfg(unix)]
     #[test]
-    fn a_subscription_keeps_the_api_key_out_of_claude_code() {
-        let dir = tempfile::tempdir().unwrap();
-        let subscribed = fake_claude(
-            dir.path(),
-            "claude-sub",
-            r#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}"#,
+    fn claude_is_asked_through_its_launcher_and_failures_are_not_answers() {
+        let sub = r#"printf '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}'"#;
+        let ask = |script: &str| {
+            super::claude_login("sh", &["-c".to_owned(), script.to_owned(), "sh".to_owned()])
+        };
+        assert_eq!(
+            ask(sub),
+            Some(ClaudeLogin::Subscription(Some("max".to_owned())))
         );
-        let key_only = fake_claude(
-            dir.path(),
-            "claude-key",
-            r#"{"loggedIn":true,"authMethod":"api_key"}"#,
+        assert_eq!(
+            ask("printf '{\"loggedIn\":false}'"),
+            Some(ClaudeLogin::NoSubscription)
         );
-        assert!(removes_api_key(subscribed));
-        assert!(!removes_api_key(key_only));
+        assert_eq!(ask("exit 3"), None);
+        assert_eq!(ask("printf 'not json'"), None);
     }
 
     #[test]
