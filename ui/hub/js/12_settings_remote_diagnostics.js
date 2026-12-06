@@ -418,8 +418,8 @@ async function triggerSystemRestart(force = false) {
 }
 
 function applySmartDefaults() {
-  if (!providerCatalog || !providerCatalog.recommended_config) {
-    toast('Still checking your tools. Try again in a moment.', 'err');
+  if (!modelsSettings || !providerCatalog || !providerCatalog.recommended_config) {
+    toast('Still loading your settings and tools. Try again in a moment.', 'err');
     return;
   }
   initRoutingDraft(providerCatalog.recommended_config);

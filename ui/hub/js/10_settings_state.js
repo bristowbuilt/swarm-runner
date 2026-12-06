@@ -419,7 +419,9 @@ async function loadProviders({ autoOpenIfNoneReady = false } = {}) {
 
 async function loadModelsSettings() {
   const qs = selectedRepoId ? `?repo_id=${encodeURIComponent(selectedRepoId)}` : '';
-  const r = await apiFetch(`/api/settings/models${qs}`);
+  let r = await apiFetch(`/api/settings/models${qs}`);
+  // A remembered project that was since removed: the global settings still apply.
+  if (qs && r && r.status === 404) r = await apiFetch('/api/settings/models');
   if (r && r.ok) {
     modelsSettings = await r.json();
     modelsSettingsError = null;
@@ -431,6 +433,8 @@ async function loadModelsSettings() {
   if (!routingDirty) {
     routingDraft = null;
     ensureRoutingDraft();
+  } else if (modelsSettingsError) {
+    toast(`Could not reload your model settings, so Save is off: ${modelsSettingsError}`, 'err');
   }
   updateSettingsFootMeta();
   renderRoutingTabs();
