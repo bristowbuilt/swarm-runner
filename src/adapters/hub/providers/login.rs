@@ -54,14 +54,15 @@ pub(super) fn resolve_provider_login_spec(
         "claude" => Ok(ProviderLoginSpec {
             binary: find_provider_binary("claude", &[]),
             bin_label: "claude",
-            args: vec!["login"],
-            install_hint: "claude login (or save ANTHROPIC_API_KEY in API Keys)",
+            // Claude Code 2 dropped `claude login`; it now starts a session named "login".
+            args: vec!["auth", "login"],
+            install_hint: "claude auth login",
         }),
         "codex" => Ok(ProviderLoginSpec {
             binary: find_provider_binary("codex", &[]),
             bin_label: "codex",
             args: vec!["login"],
-            install_hint: "codex login (or save OPENAI_API_KEY in API Keys)",
+            install_hint: "codex login",
         }),
         "pi" | "opencode" => Err(HubError::Core(CoreError::InvalidConfig(format!(
             "provider '{provider_id}' does not support 1-click OAuth login; configure an API key in API Keys instead"
@@ -201,5 +202,24 @@ pub(super) fn build_login_instructions(
             }
             msg
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_login_instructions, resolve_provider_login_spec};
+
+    #[test]
+    fn claude_sign_in_uses_the_current_command_and_says_it_plainly() {
+        let Ok(spec) = resolve_provider_login_spec("claude") else {
+            unreachable!("claude is a known provider");
+        };
+        assert_eq!(spec.args, ["auth", "login"]);
+        let failed =
+            build_login_instructions("claude", "failed", false, None, None, spec.install_hint);
+        assert!(
+            failed.contains("Run `claude auth login` in your terminal"),
+            "{failed}"
+        );
     }
 }
