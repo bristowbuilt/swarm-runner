@@ -460,10 +460,11 @@ async fn inv_c4_hub_pause_hint_subtitle_and_resume_clears_escalation() {
         .iter()
         .find(|c| c.run_id.as_deref() == rid && c.badge == "Paused");
     let sub = &card.expect("paused card").subtitle;
-    let clean = !sub.trim().is_empty() && !sub.contains("[spawn-blocked]");
+    let clean =
+        !sub.trim().is_empty() && !sub.contains("[spawn-blocked]") && sub.contains(LONG_PATH);
     assert!(
         clean && !sub.ends_with('…') && !sub.ends_with("..."),
-        "bad subtitle: {sub:?}"
+        "subtitle must include full resolved path without truncation: {sub:?}"
     );
 
     let snap = SpawnFailureSnapshot {
