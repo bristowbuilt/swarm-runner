@@ -37,6 +37,7 @@ use crate::core::remote_auth::{DEFAULT_PAIR_TTL_SECS, is_loopback_ip};
 mod bind;
 mod check;
 pub mod gc;
+pub mod stop;
 use crate::core::types::{MemberName, ProofTier, RoleId, Seq};
 use crate::core::visual_qa::VisualQaStatus;
 
@@ -233,6 +234,8 @@ pub enum Commands {
     /// A report only: it changes nothing. Each item says whether it looks safe to remove and why;
     /// removing anything is left to you.
     Gc(gc::GcArgs),
+    /// Gracefully stop a running local `swarm-runner ui` Hub instance.
+    Stop(stop::StopArgs),
     /// Manage the persistent macOS `LaunchAgent` daemon for `swarm-runner ui`.
     Service {
         #[command(subcommand)]
@@ -398,6 +401,7 @@ pub async fn run_cli(cli: Cli) -> ExitCode {
             watchdog_secs,
         } => cmd_resume(target, run_dir, driver, model, port, watchdog_secs).await,
         Commands::Service { action } => cmd_service(action).await,
+        Commands::Stop(args) => stop::cmd_stop(&args).await,
         Commands::Gc(args) => gc::cmd_gc(&args),
     }
 }

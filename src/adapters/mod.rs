@@ -31,4 +31,5 @@ pub mod update;
 pub mod visual_qa;
 pub mod visual_qa_interactive;
 pub mod web_ui;
+pub mod win_job;
 pub mod worktree_cache;
