@@ -691,8 +691,41 @@ pub enum SpecCommandOutcome {
 /// Classifies the outcome of a PDD spec command from its exit code (`None` on spawn error or
 /// signal termination) and combined stdout/stderr tail.
 pub fn classify_command_outcome(exit_code: Option<i32>, output_tail: &str) -> SpecCommandOutcome {
-    let _ = (exit_code, output_tail);
-    todo!("implement classify_command_outcome")
+    match exit_code {
+        Some(0) => SpecCommandOutcome::Passed,
+        None => SpecCommandOutcome::CommandNotRunnable {
+            code: None,
+            reason: "command failed to start or terminated without an exit code".to_owned(),
+        },
+        Some(126) => SpecCommandOutcome::CommandNotRunnable {
+            code: Some(126),
+            reason: "command is not executable (exit 126)".to_owned(),
+        },
+        Some(127) => SpecCommandOutcome::CommandNotRunnable {
+            code: Some(127),
+            reason: "command not found (exit 127)".to_owned(),
+        },
+        Some(9009) => SpecCommandOutcome::CommandNotRunnable {
+            code: Some(9009),
+            reason: "command not recognized by cmd.exe (exit 9009)".to_owned(),
+        },
+        Some(code) => {
+            let lower = output_tail.to_ascii_lowercase();
+            if lower.contains("command not found") {
+                SpecCommandOutcome::CommandNotRunnable {
+                    code: Some(code),
+                    reason: format!("shell reported command not found (exit {code})"),
+                }
+            } else if lower.contains("is not recognized as an internal or external command") {
+                SpecCommandOutcome::CommandNotRunnable {
+                    code: Some(code),
+                    reason: format!("cmd.exe reported command not recognized (exit {code})"),
+                }
+            } else {
+                SpecCommandOutcome::TestFailed
+            }
+        }
+    }
 }
 
 /// Returns `(program, args)` for executing a PDD spec command on the target OS.
@@ -702,8 +735,19 @@ pub fn classify_command_outcome(exit_code: Option<i32>, output_tail: &str) -> Sp
 ///   `PATHEXT` resolution (`.exe`/`.cmd`/`.bat`) and paths with spaces work as in a Windows
 ///   terminal.
 pub fn spec_command_program_and_args(command: &str, is_windows: bool) -> (String, Vec<String>) {
-    let _ = (command, is_windows);
-    todo!("implement spec_command_program_and_args")
+    if is_windows {
+        (
+            "cmd.exe".to_owned(),
+            vec![
+                "/d".to_owned(),
+                "/s".to_owned(),
+                "/c".to_owned(),
+                command.to_owned(),
+            ],
+        )
+    } else {
+        ("sh".to_owned(), vec!["-c".to_owned(), command.to_owned()])
+    }
 }
 
 /// Augments a Windows `PATH` for spec command execution, ensuring Node (`<program_files>\nodejs`,
@@ -716,8 +760,28 @@ pub fn augment_windows_spec_path(
     appdata_dir: Option<&str>,
     program_files: Option<&str>,
 ) -> String {
-    let _ = (current_path, home_dir, appdata_dir, program_files);
-    todo!("implement augment_windows_spec_path")
+    let base =
+        crate::core::service::augment_path_for_platform(current_path, home_dir.unwrap_or(""), true);
+    let pf_clean = program_files
+        .map(|s| s.trim().trim_end_matches(['\\', '/']))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(r"C:\Program Files");
+    let mut extras = vec![
+        format!(r"{pf_clean}\nodejs"),
+        format!(r"{pf_clean}\Git\cmd"),
+    ];
+    if let Some(appdata) = appdata_dir
+        .map(|s| s.trim().trim_end_matches(['\\', '/']))
+        .filter(|s| !s.is_empty())
+    {
+        extras.push(format!(r"{appdata}\npm"));
+    }
+    let combined = if base.is_empty() {
+        extras.join(";")
+    } else {
+        format!("{base};{}", extras.join(";"))
+    };
+    crate::core::service::augment_path_for_platform(&combined, "", true)
 }
 
 /// Transparent completion-gate summary surfaced on run progress/summary views so runs closed
@@ -735,8 +799,29 @@ pub struct CompletionSummary {
 
 /// Derives a [`CompletionSummary`] from a run's persisted [`VerificationLedger`].
 pub fn summarize_completion(ledger: &VerificationLedger) -> CompletionSummary {
-    let _ = ledger;
-    todo!("implement summarize_completion")
+    if let Some(reason) = ledger
+        .gate_override_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        return CompletionSummary {
+            gate_overridden: true,
+            gate_override_reason: Some(reason.to_owned()),
+            summary_line: format!("Closed with gate override: {reason}"),
+        };
+    }
+    let summary_line = if ledger.last_check_passed && ledger.qa_sign_offs.iter().any(|s| s.approved)
+    {
+        "All verification gates passed.".to_owned()
+    } else {
+        "Standard verification gates enforced.".to_owned()
+    };
+    CompletionSummary {
+        gate_overridden: false,
+        gate_override_reason: None,
+        summary_line,
+    }
 }
 
 #[cfg(test)]

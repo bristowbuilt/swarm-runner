@@ -14,7 +14,7 @@ use crate::adapters::git;
 use crate::core::board::{BoardPost, MemberRecord, StallDiagnosis, StallReport};
 use crate::core::completion::{
     BuilderTip, CompletionSummary, QaSignOff, VerificationLedger, approved_commits,
-    is_independent_qa_role, latest_word,
+    is_independent_qa_role, latest_word, summarize_completion,
 };
 use crate::core::escalation::{EscalationStatus, SwarmEscalation};
 use crate::core::ticket::{Ticket, ticket_of};
@@ -406,19 +406,16 @@ impl Facts {
         for t in &tickets {
             *counts.entry(t.status.as_str()).or_insert(0) += 1;
         }
+        let completion_summary = summarize_completion(&self.ledger);
         RunProgress {
             tickets,
             counts,
             decisions,
             is_git: self.is_git,
             builders_in_project: false,
-            gate_overridden: false,
-            gate_override_reason: None,
-            completion_summary: CompletionSummary {
-                gate_overridden: false,
-                gate_override_reason: None,
-                summary_line: String::new(),
-            },
+            gate_overridden: completion_summary.gate_overridden,
+            gate_override_reason: completion_summary.gate_override_reason.clone(),
+            completion_summary,
         }
     }
 
