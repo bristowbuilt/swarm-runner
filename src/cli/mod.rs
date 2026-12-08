@@ -31,7 +31,9 @@ use crate::adapters::service::{
 };
 use crate::adapters::supervisor::{ResumeOptions, RunOptions, SwarmSupervisor};
 use crate::adapters::visual_qa::{VisualQaOptions, run_visual_qa};
-use crate::adapters::win_job::{HubPidGuard, HubProcessGroup, wait_for_shutdown_signal};
+use crate::adapters::win_job::{
+    HubProcessGroup, job_object_doctor_check, wait_for_shutdown_signal,
+};
 use crate::core::packs::{PromptInputs, compose_worker_prompt};
 use crate::core::remote_auth::{DEFAULT_PAIR_TTL_SECS, is_loopback_ip};
 
@@ -532,7 +534,11 @@ async fn cmd_doctor(target: &Path, as_json: bool) -> ExitCode {
         eprintln!("error: failed to load config for {}", target.display());
         return ExitCode::from(2);
     };
-    let checks = run_doctor_checks(&config);
+    let mut checks = run_doctor_checks(&config);
+    let process_group = HubProcessGroup::install_kill_on_close();
+    if let Some(job_check) = job_object_doctor_check(process_group.status()) {
+        checks.push(job_check);
+    }
     let (models, models_source) =
         match resolve_effective_models_config(Some(target), &default_hub_home()).await {
             Ok(pair) => pair,
@@ -843,13 +849,6 @@ async fn cmd_ui(
         Err(err) => {
             eprintln!("error: failed to open swarm hub: {err}");
             return ExitCode::from(1);
-        }
-    };
-    let _pid_guard = match HubPidGuard::create(&home, std::process::id()) {
-        Ok(guard) => Some(guard),
-        Err(err) => {
-            tracing::warn!(%err, "failed to write hub.pid");
-            None
         }
     };
     if remote_mode {
