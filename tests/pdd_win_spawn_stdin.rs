@@ -493,16 +493,23 @@ async fn inv_t1_6_windows_cmd_to_exe_shim_spawns_40kb_multiline_stdin_without_os
         tmp.path().join("win_stdin.txt"),
         tmp.path().join("mock_claude.rs"),
     );
-    let mock = format!(
-        "use std::io::Read;\nfn main() {{\n\
-         let a: Vec<String> = std::env::args().skip(1).collect();\n\
-         if a.first().map(String::as_str) == Some(\"auth\") {{ println!(\"{{\\\"loggedIn\\\":true,\\\"authMethod\\\":\\\"claude.ai\\\"}}\"); return; }}\n\
-         let mut b = String::new(); let _ = std::io::stdin().read_to_string(&mut b);\n\
-         let _ = std::fs::write({argv:?}, a.join(\"\\n\")); let _ = std::fs::write({stdin:?}, &b);\n\
-         println!(\"{{\\\"type\\\":\\\"result\\\",\\\"session_id\\\":\\\"w1\\\",\\\"result\\\":\\\"ok\\\"}}\");\n}}\n",
-        argv = argv_file.to_string_lossy(),
-        stdin = stdin_file.to_string_lossy(),
-    );
+    const MOCK_CLAUDE_TEMPLATE: &str = r#"use std::io::{Read, Write};
+fn main() {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    if a.first().map(String::as_str) == Some("auth") {
+        let _ = std::io::stdout().write_all(b"{\"loggedIn\":true,\"authMethod\":\"claude.ai\"}\n");
+        return;
+    }
+    let mut b = String::new();
+    let _ = std::io::stdin().read_to_string(&mut b);
+    let _ = std::fs::write(__ARGV__, a.join("\n"));
+    let _ = std::fs::write(__STDIN__, &b);
+    let _ = std::io::stdout().write_all(b"{\"type\":\"result\",\"session_id\":\"w1\",\"result\":\"ok\"}\n");
+}
+"#;
+    let mock = MOCK_CLAUDE_TEMPLATE
+        .replace("__ARGV__", &format!("{:?}", argv_file.to_string_lossy()))
+        .replace("__STDIN__", &format!("{:?}", stdin_file.to_string_lossy()));
     fs::write(&src, mock).expect("write rs");
     let out = std::process::Command::new("rustc")
         .arg(&src)
