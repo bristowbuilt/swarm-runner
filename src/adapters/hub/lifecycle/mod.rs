@@ -542,6 +542,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
                 e.run_id == run_id
                     && e.design_check.is_none()
                     && e.category == EscalationCategory::UnrecoverableFailure
+                    && e.coordinator_summary.contains("[spawn-blocked]")
             })
             .collect();
 

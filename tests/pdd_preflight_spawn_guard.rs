@@ -467,6 +467,20 @@ async fn inv_c4_hub_pause_hint_subtitle_and_resume_clears_escalation() {
         "subtitle must include full resolved path without truncation: {sub:?}"
     );
 
+    // The owner reads the run's chat summary: plain pause wording, not the board machine text.
+    let summary_msg = store
+        .list_messages(200)
+        .expect("messages")
+        .into_iter()
+        .find(|m| m.card_type.as_deref() == Some("run_summary") && m.card_id.as_deref() == rid)
+        .expect("paused run posts a run_summary chat message");
+    assert!(
+        summary_msg.content.starts_with("Paused — can't start ")
+            && !summary_msg.content.contains("[spawn-blocked]"),
+        "paused chat summary must be plain: {:?}",
+        summary_msg.content
+    );
+
     let snap = SpawnFailureSnapshot {
         member: MemberName::coordinator(),
         program_path: LONG_PATH.to_owned(),
