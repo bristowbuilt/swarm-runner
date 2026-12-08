@@ -316,6 +316,13 @@ mod tests {
             &["check", "--help"][..],
             &["ui", "--port", "7742", "--hub-home", "/tmp/hub"][..],
             &[
+                "ui",
+                "--port",
+                "7742",
+                "--hub-home",
+                r"C:\Users\dev\.swarm-runner",
+            ][..],
+            &[
                 "mcp-stdio",
                 "--url",
                 "http://127.0.0.1:7742/mcp",
