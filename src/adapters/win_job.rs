@@ -1,7 +1,10 @@
 //! Windows `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` process-group guard, Hub PID file lifecycle,
-//! and pure cross-OS graceful stop helpers.
+//! platform shutdown signal handling, and pure cross-OS graceful stop helpers.
 
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 /// Canonical filename for the Hub PID file inside `<hub_home>`.
 pub const HUB_PID_FILENAME: &str = "hub.pid";
@@ -34,6 +37,44 @@ pub enum ProcessGroupStatus {
     FailedOpen(String),
 }
 
+#[cfg(windows)]
+fn format_job_error(err: win32job::JobError) -> String {
+    let label = err.to_string();
+    let io_err = std::io::Error::from(err);
+    format!("{label}: {io_err}")
+}
+
+#[cfg(windows)]
+fn process_lifetime_job() -> &'static Result<win32job::Job, String> {
+    static PROCESS_JOB: std::sync::OnceLock<Result<win32job::Job, String>> =
+        std::sync::OnceLock::new();
+    PROCESS_JOB.get_or_init(|| {
+        let mut info = win32job::ExtendedLimitInfo::new();
+        info.limit_kill_on_job_close();
+        let job = win32job::Job::create_with_limit_info(&info).map_err(|err| {
+            let msg = format!(
+                "create kill-on-close Job Object ({})",
+                format_job_error(err)
+            );
+            tracing::warn!(%msg, "Windows Job Object setup failed open");
+            msg
+        })?;
+        job.assign_current_process().map_err(|err| {
+            let msg = format!(
+                "assign current process to Job Object ({})",
+                format_job_error(err)
+            );
+            tracing::warn!(
+                %msg,
+                "Windows Job Object assignment failed open; continuing without nested job"
+            );
+            msg
+        })?;
+        tracing::info!("installed Windows kill-on-close Job Object for Hub process group");
+        Ok(job)
+    })
+}
+
 /// RAII guard for the Hub's Windows `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` process group.
 ///
 /// - [`HubProcessGroup::install_kill_on_close`] attaches the current Hub process to a
@@ -44,7 +85,9 @@ pub enum ProcessGroupStatus {
 ///   [`HubProcessGroup::assign_child`] so dropping the guard immediately terminates them.
 #[derive(Debug)]
 pub struct HubProcessGroup {
-    _private: (),
+    status: ProcessGroupStatus,
+    #[cfg(windows)]
+    detached_job: Option<win32job::Job>,
 }
 
 impl HubProcessGroup {
@@ -56,7 +99,25 @@ impl HubProcessGroup {
     /// prematurely terminate the calling process; the OS closes the process-lifetime handle on
     /// process exit (including `taskkill /F`), terminating all descendant agent/MCP processes.
     pub fn install_kill_on_close() -> Self {
-        todo!("implement HubProcessGroup::install_kill_on_close")
+        #[cfg(windows)]
+        {
+            match process_lifetime_job() {
+                Ok(_) => Self {
+                    status: ProcessGroupStatus::Active,
+                    detached_job: None,
+                },
+                Err(reason) => Self {
+                    status: ProcessGroupStatus::FailedOpen(reason.clone()),
+                    detached_job: None,
+                },
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {
+                status: ProcessGroupStatus::NotApplicable,
+            }
+        }
     }
 
     /// Creates a detached owned kill-on-close Job Object without assigning the current process.
@@ -65,30 +126,72 @@ impl HubProcessGroup {
     /// the OS to terminate all processes assigned via [`Self::assign_child`]. On non-Windows,
     /// returns an inactive no-op guard.
     pub fn create_detached_kill_on_close() -> Result<Self, WinJobError> {
-        todo!("implement HubProcessGroup::create_detached_kill_on_close")
+        #[cfg(windows)]
+        {
+            let mut info = win32job::ExtendedLimitInfo::new();
+            info.limit_kill_on_job_close();
+            let job = win32job::Job::create_with_limit_info(&info)
+                .map_err(|err| WinJobError::JobSetup(format_job_error(err)))?;
+            Ok(Self {
+                status: ProcessGroupStatus::Active,
+                detached_job: Some(job),
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            Ok(Self {
+                status: ProcessGroupStatus::NotApplicable,
+            })
+        }
     }
 
     /// Assigns a spawned child process to this Job Object (no-op returning `Ok(())` on non-Windows).
-    pub fn assign_child(&self, _child: &std::process::Child) -> Result<(), WinJobError> {
-        todo!("implement HubProcessGroup::assign_child")
+    pub fn assign_child(&self, child: &std::process::Child) -> Result<(), WinJobError> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+
+            let job = if let Some(ref job) = self.detached_job {
+                job
+            } else if matches!(self.status, ProcessGroupStatus::Active) {
+                process_lifetime_job()
+                    .as_ref()
+                    .map_err(|err| WinJobError::AssignProcess(err.clone()))?
+            } else {
+                return Err(WinJobError::AssignProcess(
+                    "process group has no active Windows Job Object".to_owned(),
+                ));
+            };
+            let handle = child.as_raw_handle() as isize;
+            job.assign_process(handle)
+                .map_err(|err| WinJobError::AssignProcess(format_job_error(err)))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = child;
+            Ok(())
+        }
     }
 
     /// Returns the activation status of this process group guard.
     pub fn status(&self) -> &ProcessGroupStatus {
-        todo!("implement HubProcessGroup::status")
+        &self.status
     }
 
     /// Returns `true` when an active OS kill-on-close Job Object is enforcing child termination.
     pub fn is_active(&self) -> bool {
-        todo!("implement HubProcessGroup::is_active")
+        matches!(self.status, ProcessGroupStatus::Active)
     }
 }
 
 impl Drop for HubProcessGroup {
     fn drop(&mut self) {
-        // On Windows, detached Job Objects close their handle on drop (killing assigned children);
-        // process-lifetime guards installed via `install_kill_on_close` keep their static handle
-        // open until OS process termination. No-op on non-Windows.
+        #[cfg(windows)]
+        {
+            // Dropping a detached Job closes its handle immediately so the OS terminates
+            // assigned children. Process-lifetime guards stay alive in `PROCESS_JOB` until exit.
+            drop(self.detached_job.take());
+        }
     }
 }
 
@@ -109,63 +212,99 @@ pub enum StalePidDisposition {
 /// only if `<hub_home>/hub.pid` still records that same PID.
 #[derive(Debug)]
 pub struct HubPidGuard {
-    _private: (),
+    hub_home: PathBuf,
+    pid_path: PathBuf,
+    pid: u32,
 }
 
 impl HubPidGuard {
     /// Writes `pid` to `<hub_home>/hub.pid` and returns a guard that removes it on drop.
-    pub fn create(_hub_home: &Path, _pid: u32) -> Result<Self, WinJobError> {
-        todo!("implement HubPidGuard::create")
+    pub fn create(hub_home: &Path, pid: u32) -> Result<Self, WinJobError> {
+        let pid_path = write_hub_pid(hub_home, pid)?;
+        Ok(Self {
+            hub_home: hub_home.to_path_buf(),
+            pid_path,
+            pid,
+        })
     }
 
     /// Returns the path of the managed `hub.pid` file.
     pub fn path(&self) -> &Path {
-        todo!("implement HubPidGuard::path")
+        &self.pid_path
     }
 
     /// Returns the PID recorded by this guard.
     pub fn pid(&self) -> u32 {
-        todo!("implement HubPidGuard::pid")
+        self.pid
     }
 }
 
 impl Drop for HubPidGuard {
     fn drop(&mut self) {
-        // Builder removes `<hub_home>/hub.pid` if it still matches `self.pid()`.
+        let _ = remove_hub_pid(&self.hub_home, Some(self.pid));
     }
 }
 
+fn validate_pid(pid: u32) -> Result<u32, WinJobError> {
+    if pid == 0 || pid > MAX_VALID_PID {
+        return Err(WinJobError::InvalidPidFile(format!(
+            "PID {pid} is out of valid range 1..={MAX_VALID_PID}"
+        )));
+    }
+    Ok(pid)
+}
+
 /// Pure path helper returning `<hub_home>/hub.pid`.
-pub fn hub_pid_path(_hub_home: &Path) -> PathBuf {
-    todo!("implement hub_pid_path")
+pub fn hub_pid_path(hub_home: &Path) -> PathBuf {
+    hub_home.join(HUB_PID_FILENAME)
 }
 
 /// Pure parser and validator for `hub.pid` file contents.
 ///
 /// Accepts a trimmed base-10 integer in `1..=MAX_VALID_PID` and rejects empty, zero, negative,
 /// signed (`+123`), multi-token, non-digit, or out-of-range values.
-pub fn parse_pid_file_content(_raw: &str) -> Result<u32, WinJobError> {
-    todo!("implement parse_pid_file_content")
+pub fn parse_pid_file_content(raw: &str) -> Result<u32, WinJobError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(WinJobError::InvalidPidFile(format!(
+            "expected unsigned base-10 PID, got {raw:?}"
+        )));
+    }
+    let pid = trimmed.parse::<u32>().map_err(|err| {
+        WinJobError::InvalidPidFile(format!("failed to parse PID {trimmed:?}: {err}"))
+    })?;
+    validate_pid(pid)
 }
 
 /// Pure formatter producing canonical `hub.pid` file contents for a validated PID
 /// (`1..=MAX_VALID_PID`).
-pub fn format_pid_file_content(_pid: u32) -> Result<String, WinJobError> {
-    todo!("implement format_pid_file_content")
+pub fn format_pid_file_content(pid: u32) -> Result<String, WinJobError> {
+    validate_pid(pid)?;
+    Ok(format!("{pid}\n"))
 }
 
 /// Writes `pid` to `<hub_home>/hub.pid`, creating `<hub_home>` if needed.
 /// Rejects invalid PIDs (`0` or `> MAX_VALID_PID`).
-pub fn write_hub_pid(_hub_home: &Path, _pid: u32) -> Result<PathBuf, WinJobError> {
-    todo!("implement write_hub_pid")
+pub fn write_hub_pid(hub_home: &Path, pid: u32) -> Result<PathBuf, WinJobError> {
+    let content = format_pid_file_content(pid)?;
+    fs::create_dir_all(hub_home)?;
+    let path = hub_pid_path(hub_home);
+    fs::write(&path, content)?;
+    Ok(path)
 }
 
 /// Reads and validates `<hub_home>/hub.pid`.
 ///
 /// Returns `Ok(None)` when absent, `Ok(Some(pid))` when valid, or `Err(WinJobError::InvalidPidFile)`
 /// when present with malformed content.
-pub fn read_hub_pid(_hub_home: &Path) -> Result<Option<u32>, WinJobError> {
-    todo!("implement read_hub_pid")
+pub fn read_hub_pid(hub_home: &Path) -> Result<Option<u32>, WinJobError> {
+    let path = hub_pid_path(hub_home);
+    let raw = match fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(WinJobError::Io(err)),
+    };
+    parse_pid_file_content(&raw).map(Some)
 }
 
 /// Removes `<hub_home>/hub.pid` if present.
@@ -173,30 +312,57 @@ pub fn read_hub_pid(_hub_home: &Path) -> Result<Option<u32>, WinJobError> {
 /// When `expected_pid` is `Some(pid)`, only removes the file if its parsed PID equals `pid`
 /// (avoiding clobbering another Hub instance's PID file). Returns `Ok(true)` if removed,
 /// `Ok(false)` if absent or owned by a different PID.
-pub fn remove_hub_pid(_hub_home: &Path, _expected_pid: Option<u32>) -> Result<bool, WinJobError> {
-    todo!("implement remove_hub_pid")
+pub fn remove_hub_pid(hub_home: &Path, expected_pid: Option<u32>) -> Result<bool, WinJobError> {
+    if let Some(expected) = expected_pid {
+        match read_hub_pid(hub_home) {
+            Ok(Some(actual)) if actual == expected => {}
+            Ok(None | Some(_)) | Err(WinJobError::InvalidPidFile(_)) => return Ok(false),
+            Err(err) => return Err(err),
+        }
+    }
+    let path = hub_pid_path(hub_home);
+    match fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(WinJobError::Io(err)),
+    }
 }
 
 /// Inspects `<hub_home>/hub.pid` using `is_pid_alive` and removes stale or malformed PID files.
 pub fn cleanup_stale_pid_file<F>(
-    _hub_home: &Path,
-    _is_pid_alive: F,
+    hub_home: &Path,
+    is_pid_alive: F,
 ) -> Result<StalePidDisposition, WinJobError>
 where
     F: FnOnce(u32) -> bool,
 {
-    todo!("implement cleanup_stale_pid_file")
+    match read_hub_pid(hub_home) {
+        Ok(None) => Ok(StalePidDisposition::Absent),
+        Ok(Some(pid)) => {
+            if is_pid_alive(pid) {
+                Ok(StalePidDisposition::Alive(pid))
+            } else {
+                let _ = remove_hub_pid(hub_home, Some(pid))?;
+                Ok(StalePidDisposition::RemovedStale(pid))
+            }
+        }
+        Err(WinJobError::InvalidPidFile(reason)) => {
+            let _ = remove_hub_pid(hub_home, None)?;
+            Ok(StalePidDisposition::RemovedMalformed(reason))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Pure helper formatting the local Hub health-check URL (`http://127.0.0.1:<port>/health`).
-pub fn format_hub_health_url(_port: u16) -> String {
-    todo!("implement format_hub_health_url")
+pub fn format_hub_health_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/health")
 }
 
 /// Pure helper formatting the local Hub graceful shutdown request URL
 /// (`http://127.0.0.1:<port>/api/system/shutdown`).
-pub fn format_graceful_stop_url(_port: u16) -> String {
-    todo!("implement format_graceful_stop_url")
+pub fn format_graceful_stop_url(port: u16) -> String {
+    format!("http://127.0.0.1:{port}/api/system/shutdown")
 }
 
 /// Pure helper formatting the platform OS stop command `(program, args)` for a validated Hub PID.
@@ -208,9 +374,98 @@ pub fn format_graceful_stop_url(_port: u16) -> String {
 /// - When `is_windows == false`: `("kill", ["-TERM", "<pid>"])` (or `"-KILL"` when `force`).
 /// - Rejects invalid PIDs (`0` or `> MAX_VALID_PID`).
 pub fn format_pid_stop_command(
-    _pid: u32,
-    _force: bool,
-    _is_windows: bool,
+    pid: u32,
+    force: bool,
+    is_windows: bool,
 ) -> Result<(String, Vec<String>), WinJobError> {
-    todo!("implement format_pid_stop_command")
+    validate_pid(pid)?;
+    let pid_str = pid.to_string();
+    if is_windows {
+        let mut args = vec!["/PID".to_owned(), pid_str, "/T".to_owned()];
+        if force {
+            args.push("/F".to_owned());
+        }
+        Ok(("taskkill".to_owned(), args))
+    } else {
+        let signal = if force { "-KILL" } else { "-TERM" };
+        Ok(("kill".to_owned(), vec![signal.to_owned(), pid_str]))
+    }
+}
+
+/// Checks whether a validated OS process ID is currently alive without using `unsafe`.
+pub fn is_pid_alive(pid: u32) -> bool {
+    if validate_pid(pid).is_err() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let Ok(output) = Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if output.status.success() {
+            return true;
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        stderr.contains("Operation not permitted")
+    }
+    #[cfg(windows)]
+    {
+        let Ok(output) = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+            .stdin(Stdio::null())
+            .output()
+        else {
+            return false;
+        };
+        if !output.status.success() {
+            return false;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        stdout.contains(&format!(",\"{pid}\","))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+/// Waits for a platform graceful-shutdown signal (`Ctrl-C` / `SIGTERM` on Unix; `Ctrl-C` /
+/// `Ctrl-Break` on Windows).
+pub async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate()).ok();
+        let ctrl_c = tokio::signal::ctrl_c();
+        if let Some(ref mut sigterm) = term {
+            tokio::select! {
+                _ = ctrl_c => {}
+                _ = sigterm.recv() => {}
+            }
+        } else {
+            let _ = ctrl_c.await;
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut ctrl_break = tokio::signal::windows::ctrl_break().ok();
+        let ctrl_c = tokio::signal::ctrl_c();
+        if let Some(ref mut cb) = ctrl_break {
+            tokio::select! {
+                _ = ctrl_c => {}
+                _ = cb.recv() => {}
+            }
+        } else {
+            let _ = ctrl_c.await;
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
