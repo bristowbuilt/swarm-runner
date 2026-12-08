@@ -1,5 +1,6 @@
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,7 @@ use crate::adapters::config::ProjectConfig;
 use crate::adapters::git;
 use crate::adapters::packs_loader::PacksLoader;
 use crate::adapters::platform::find_executable_in_path;
+use crate::adapters::providers::{evaluate_provider_preflight, run_spawn_preflight};
 use crate::core::check_mode::CheckMode;
 use crate::core::checks::{
     BlastRadiusFootprint, SourceFile, StaticFinding, check_blast_radius_ratchet,
@@ -16,6 +18,7 @@ use crate::core::checks::{
     scan_ratchet_and_deferrals, verify_owned_paths,
 };
 use crate::core::pdd::{PddSpec, verify_locked_spec_unchanged};
+use crate::core::providers::ProviderId;
 
 #[path = "jigs_exec.rs"]
 mod jigs_exec;
@@ -474,32 +477,47 @@ fn is_checked_source_ext(path: &str) -> bool {
     EXTS.iter().any(|ext| path.ends_with(ext))
 }
 
-/// Checks presence of required toolchain & PDD binaries (`doctor`).
+/// Checks presence and launch readiness of required toolchain & PDD binaries (`doctor`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCheck {
     pub tool: String,
     pub available: bool,
     pub required_for: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 pub fn run_doctor_checks(config: &ProjectConfig) -> Vec<ToolCheck> {
+    let claude_program =
+        find_executable_in_path("claude", &[]).or_else(|| find_non_exec_on_path("claude"));
+    let agy_program = crate::adapters::drivers::acp::discover_antigravity_acp_command()
+        .and_then(|cmd| cmd.into_iter().next())
+        .map(PathBuf::from)
+        .or_else(|| find_non_exec_on_path("agy"));
     let mut checks = vec![
         probe_tool("git", "worktrees & locked-spec diff guard"),
         probe_tool("cargo", "rust jig"),
         probe_tool("cargo-clippy", "rust jig lints"),
         probe_tool("rustfmt", "rust jig formatting"),
-        probe_tool("claude", "Claude Code reviewer driver (opus)"),
-        ToolCheck {
-            tool: "antigravity-acp".to_owned(),
-            available: crate::adapters::drivers::acp::discover_antigravity_acp_command().is_some(),
-            required_for: "Antigravity ACP default driver (neon)".to_owned(),
-        },
+        probe_provider_tool_at(
+            "claude",
+            ProviderId::Claude,
+            claude_program.as_deref(),
+            "Claude Code reviewer driver (opus)",
+        ),
+        probe_provider_tool_at(
+            "antigravity-acp",
+            ProviderId::Antigravity,
+            agy_program.as_deref(),
+            "Antigravity ACP default driver (neon)",
+        ),
         ToolCheck {
             tool: "antigravity-auth".to_owned(),
             available: crate::adapters::drivers::acp::antigravity_auth_ready(),
             required_for:
                 "isolated ~/.swarm-runner/antigravity credentials (`swarm-runner auth antigravity`)"
                     .to_owned(),
+            detail: None,
         },
         probe_tool("python3", "python jig / optional cqswarm oracle"),
     ];
@@ -515,11 +533,127 @@ pub fn run_doctor_checks(config: &ProjectConfig) -> Vec<ToolCheck> {
     checks
 }
 
+fn find_non_exec_on_path(name: &str) -> Option<PathBuf> {
+    let raw = std::env::var_os("PATH")?;
+    std::env::split_paths(&raw)
+        .map(|dir| dir.join(name))
+        .find(|cand| cand.is_file())
+}
+
+fn probe_provider_tool_at(
+    tool: &str,
+    provider: ProviderId,
+    program: Option<&Path>,
+    required_for: &str,
+) -> ToolCheck {
+    let Some(path) = program else {
+        return ToolCheck {
+            tool: tool.to_owned(),
+            available: false,
+            required_for: required_for.to_owned(),
+            detail: None,
+        };
+    };
+    let preflight = run_spawn_preflight(provider, path, &BTreeMap::new());
+    let ready_detail = format!("ready via {}", preflight.resolved_path().display());
+    let (available, detail) =
+        evaluate_provider_preflight(provider, true, &preflight, &ready_detail, "");
+    let required_for = if available {
+        required_for.to_owned()
+    } else {
+        format!("{required_for} — {detail}")
+    };
+    ToolCheck {
+        tool: tool.to_owned(),
+        available,
+        required_for,
+        detail: Some(detail),
+    }
+}
+
 fn probe_tool(tool: &str, required_for: &str) -> ToolCheck {
     let available = find_executable_in_path(tool, &[]).is_some();
     ToolCheck {
         tool: tool.to_owned(),
         available,
         required_for: required_for.to_owned(),
+        detail: None,
+    }
+}
+
+#[cfg(all(test, unix))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "unit tests assert doctor spawn-preflight invariants directly"
+)]
+mod doctor_preflight_tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn doctor_preflight_marks_non_executable_claude_unavailable_with_path_and_hint() {
+        let tmp = TempDir::new().expect("tempdir");
+        let non_exec = tmp.path().join("claude");
+        fs::write(&non_exec, "#!/bin/sh\necho ok\n").expect("write");
+        fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+
+        let check = probe_provider_tool_at(
+            "claude",
+            ProviderId::Claude,
+            Some(&non_exec),
+            "Claude Code reviewer driver (opus)",
+        );
+        assert!(!check.available);
+        let path_str = non_exec.to_string_lossy();
+        assert!(
+            check.required_for.contains(path_str.as_ref()),
+            "doctor line must name resolved path: {}",
+            check.required_for
+        );
+        assert!(
+            check.required_for.contains("spawn preflight failed")
+                && check.required_for.contains("Fix:"),
+            "doctor line must include failure reason and fix hint: {}",
+            check.required_for
+        );
+        let detail = check.detail.as_deref().unwrap_or("");
+        assert!(detail.contains(path_str.as_ref()) && detail.contains("Fix:"));
+    }
+
+    #[test]
+    fn doctor_preflight_distinguishes_runnable_from_failing_provider_binary() {
+        let tmp = TempDir::new().expect("tempdir");
+        let runnable = tmp.path().join("claude-ok");
+        fs::write(&runnable, "#!/bin/sh\necho \"claude 1.0.0\"\nexit 0\n").expect("write");
+        fs::set_permissions(&runnable, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        let ok_check = probe_provider_tool_at(
+            "claude",
+            ProviderId::Claude,
+            Some(&runnable),
+            "Claude Code reviewer driver (opus)",
+        );
+        assert!(ok_check.available);
+        assert_eq!(ok_check.required_for, "Claude Code reviewer driver (opus)");
+
+        let failing = tmp.path().join("agy-bad");
+        fs::write(&failing, "#!/bin/sh\necho \"broken binary\" >&2\nexit 1\n").expect("write");
+        fs::set_permissions(&failing, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+        let bad_check = probe_provider_tool_at(
+            "antigravity-acp",
+            ProviderId::Antigravity,
+            Some(&failing),
+            "Antigravity ACP default driver (neon)",
+        );
+        assert!(!bad_check.available);
+        assert!(
+            bad_check
+                .required_for
+                .contains(failing.to_string_lossy().as_ref())
+        );
+        assert!(bad_check.required_for.contains("Fix:"));
     }
 }
