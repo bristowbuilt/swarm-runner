@@ -1,16 +1,9 @@
-//! PDD Layer 1 proof suite for T2: Windows Job Object Kill-On-Close, HTTP-Only Hub Stop,
-//! and Doctor Job-Object Surfacing (`campaign-t2-review-fix-b-3-15-ci-cut-hub`, GitHub #15;
-//! Proof Tier: `Stateful`).
-//! - `INV-WJ1`: `HubProcessGroup::install_kill_on_close` cross-OS idempotence & real Windows
-//!   process-tree kill-on-close proof (child `TerminateProcess` terminates `ping` grandchild).
+//! PDD Layer 1 proof suite for T2 (`campaign-t2-review-fix-b-3-15-ci-cut-hub`, #15; `Stateful`).
+//! - `INV-WJ1`: `install_kill_on_close` idempotence & Windows child `TerminateProcess` -> `ping` kill.
 //! - `INV-WJ2`: Pure loopback health/shutdown URLs and `swarm-runner stop` CLI flag parsing.
-//! - `INV-WJ3`: `swarm-runner stop` is strictly `GET /health` -> `POST /api/system/shutdown` ->
-//!   wait; zero `hub.pid` reads/writes/deletions, unrelated-service guard, graceful shutdown,
-//!   and clear `"this Hub has no stop endpoint"` reporting (never `"Timed out"`) on HTTP 404.
-//! - `INV-WJ4`: `swarm-runner doctor` visibly surfaces Windows Job Object status (including
-//!   `FailedOpen` with its failure reason) in doctor output, not only as a log line.
-//! - `INV-WJ5`: `hub_shutdown_router` fail-closed loopback peer + Host/Origin guard (`403`
-//!   non-loopback/CSRF/rebinding; `2xx` loopback).
+//! - `INV-WJ3`: HTTP-only `swarm-runner stop` (zero `hub.pid` use, 404 -> `"this Hub has no stop endpoint"`).
+//! - `INV-WJ4`: `job_object_doctor_check` surfaces `FailedOpen` in `detail` + `required_for` + `doctor` wiring.
+//! - `INV-WJ5`: `hub_shutdown_router` fail-closed loopback peer + Host/Origin guard.
 
 #![allow(
     clippy::unwrap_used,
@@ -22,11 +15,9 @@
 
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::process::{Command, ExitCode, Stdio};
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::path::Path;
+use std::process::{Command, ExitCode, Output, Stdio};
+use std::sync::{Arc, atomic::AtomicBool, atomic::Ordering};
 use std::time::Duration;
 
 use axum::http::{Request, StatusCode};
@@ -40,6 +31,7 @@ use tower::ServiceExt;
 use swarm_runner::adapters::hub_web::PeerIpOverride;
 use swarm_runner::adapters::win_job::{
     HubProcessGroup, ProcessGroupStatus, format_graceful_stop_url, format_hub_health_url,
+    job_object_doctor_check,
 };
 use swarm_runner::cli::stop::{StopArgs, StopOutcome, cmd_stop, hub_shutdown_router, stop_hub};
 use swarm_runner::cli::{Cli, Commands};
@@ -63,6 +55,15 @@ fn parse_stop_args(raw_argv: &[&str]) -> StopArgs {
 fn stop_args_for_port(port: u16, timeout_secs: u64) -> StopArgs {
     let (p, t) = (port.to_string(), timeout_secs.to_string());
     parse_stop_args(&["swarm-runner", "stop", "--port", &p, "--timeout-secs", &t])
+}
+
+fn run_cli_bin(hub_home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_swarm-runner"))
+        .env("SWARM_HUB_HOME", hub_home)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .expect("run swarm-runner")
 }
 
 async fn spawn_mock_hub(
@@ -135,7 +136,7 @@ fn is_windows_pid_in_tasklist(pid: u32) -> bool {
         .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains(&needle))
 }
 
-fn extract_job_object_json(payload: &serde_json::Value) -> Option<&serde_json::Value> {
+fn find_job_object_tool(payload: &serde_json::Value) -> Option<&serde_json::Value> {
     payload
         .get("tools")
         .and_then(serde_json::Value::as_array)
@@ -145,11 +146,6 @@ fn extract_job_object_json(payload: &serde_json::Value) -> Option<&serde_json::V
                     .and_then(serde_json::Value::as_str)
                     .is_some_and(|t| t.to_ascii_lowercase().contains("job"))
             })
-        })
-        .or_else(|| {
-            ["windows_job_object", "job_object", "process_group"]
-                .into_iter()
-                .find_map(|k| payload.get(k))
         })
 }
 
@@ -265,9 +261,9 @@ fn inv_wj1_windows_install_kill_on_close_kills_grandchild_on_terminate() {
     assert!(gone, "Job Object must kill ping {gc_pid} after child exit");
 }
 
-// --- INV-WJ2 & INV-WJ5: Pure loopback URLs, CLI stop flags, and non-loopback rejection ---
+// --- INV-WJ2, INV-WJ4 (pure seam) & INV-WJ5 (property proofs) ---
 proptest! {
-    #![proptest_config(seeded_config(0x574A_0002_0000_0002, 128))]
+    #![proptest_config(seeded_config(0x574A_0002_0000_0003, 128))]
 
     #[test]
     fn inv_wj2_loopback_urls_and_cli_stop_flags(
@@ -284,6 +280,29 @@ proptest! {
         }
         let parsed = parse_stop_args(&argv);
         prop_assert_eq!((parsed.port, parsed.timeout_secs, parsed.json), (port, timeout_secs, json));
+        let def = parse_stop_args(&["swarm-runner", "stop"]);
+        prop_assert_eq!((def.port, def.timeout_secs, def.json), (7742, 10, false));
+        prop_assert!(Cli::try_parse_from(["swarm-runner", "stop", "--unknown-flag"]).is_err());
+    }
+
+    #[test]
+    fn inv_wj4_job_object_doctor_check_surfaces_arbitrary_failed_open_reasons(
+        reason in "[a-zA-Z0-9][a-zA-Z0-9_ .:()/-]{3,48}",
+    ) {
+        let check = job_object_doctor_check(&ProcessGroupStatus::FailedOpen(reason.clone()))
+            .expect("FailedOpen must emit a doctor ToolCheck row");
+        prop_assert!(!check.available, "FailedOpen must set available == false");
+        prop_assert!(check.tool.to_ascii_lowercase().contains("job"), "tool={:?}", check.tool);
+        prop_assert!(
+            check.detail.as_deref().is_some_and(|d| d.contains(&reason)),
+            "doctor JSON detail must include reason {reason:?}, got {:?}",
+            check.detail
+        );
+        prop_assert!(
+            check.required_for.contains(&reason),
+            "human doctor required_for line must include reason {reason:?}, got {:?}",
+            check.required_for
+        );
     }
 
     #[test]
@@ -299,22 +318,6 @@ proptest! {
     }
 }
 
-#[test]
-fn inv_wj2_cli_stop_defaults_and_unknown_flag_rejection() {
-    let def = parse_stop_args(&["swarm-runner", "stop"]);
-    assert_eq!((def.port, def.timeout_secs, def.json), (7742, 10, false));
-    assert!(Cli::try_parse_from(["swarm-runner", "stop", "--unknown-flag"]).is_err());
-}
-
-fn run_cli_bin(hub_home: &std::path::Path, args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_swarm-runner"))
-        .env("SWARM_HUB_HOME", hub_home)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .expect("run swarm-runner")
-}
-
 // --- INV-WJ3: HTTP-only `swarm-runner stop` (no hub.pid machinery; explicit 404 message) ---
 #[tokio::test]
 async fn inv_wj3_stop_ignores_hub_pid_and_never_uses_pid_machinery() {
@@ -325,13 +328,11 @@ async fn inv_wj3_stop_ignores_hub_pid_and_never_uses_pid_machinery() {
 
     let run_stop_json = |port: u16| -> serde_json::Value {
         let p = port.to_string();
-        let out = run_cli_bin(
-            tmp.path(),
-            &["stop", "--port", &p, "--timeout-secs", "2", "--json"],
-        );
+        let args = ["stop", "--port", &p, "--timeout-secs", "2", "--json"];
+        let out = run_cli_bin(tmp.path(), &args);
         assert!(
             out.status.success(),
-            "stderr={}",
+            "{}",
             String::from_utf8_lossy(&out.stderr)
         );
         serde_json::from_slice(&out.stdout).expect("valid JSON stop report")
@@ -342,10 +343,10 @@ async fn inv_wj3_stop_ignores_hub_pid_and_never_uses_pid_machinery() {
     assert_eq!(rep_absent["port"].as_u64(), Some(u64::from(unused_port)));
     let msg = rep_absent["message"].as_str().unwrap_or("").trim();
     assert_ne!(msg, "");
-    let lower = msg.to_ascii_lowercase();
+    let low = msg.to_ascii_lowercase();
     assert!(
-        !lower.contains("hub.pid") && !lower.contains("pid file"),
-        "got: {msg:?}"
+        !low.contains("hub.pid") && !low.contains("pid file"),
+        "{msg:?}"
     );
 
     let stray_pid = tmp.path().join("hub.pid");
@@ -354,7 +355,7 @@ async fn inv_wj3_stop_ignores_hub_pid_and_never_uses_pid_machinery() {
     assert_eq!(
         rep_stray["outcome"].as_str(),
         Some("not_running"),
-        "got: {rep_stray}"
+        "{rep_stray}"
     );
     assert_eq!(
         fs::read_to_string(&stray_pid).ok().as_deref(),
@@ -365,8 +366,7 @@ async fn inv_wj3_stop_ignores_hub_pid_and_never_uses_pid_machinery() {
     let rep_other = run_stop_json(other_port);
     other_srv.abort();
     assert_eq!(rep_other["outcome"].as_str(), Some("not_running"));
-    assert!(!other_fired.load(Ordering::SeqCst));
-    assert!(stray_pid.exists());
+    assert!(!other_fired.load(Ordering::SeqCst) && stray_pid.exists());
 }
 
 #[tokio::test]
@@ -391,7 +391,7 @@ async fn inv_wj3_stop_live_hub_graceful_and_404_reports_no_stop_endpoint() {
             assert_ne!(
                 rep.outcome,
                 StopOutcome::TimedOut,
-                "404 must not time out: {:?}",
+                "404 timed out: {:?}",
                 rep.message
             );
             rep.message
@@ -408,57 +408,50 @@ async fn inv_wj3_stop_live_hub_graceful_and_404_reports_no_stop_endpoint() {
     legacy_srv.abort();
 }
 
-// --- INV-WJ4: `swarm-runner doctor` visibly surfaces Windows Job Object status (incl. FailedOpen) ---
+// --- INV-WJ4: `job_object_doctor_check` pure seam + `swarm-runner doctor` binary wiring ---
 #[test]
-fn inv_wj4_doctor_surfaces_windows_job_object_status() {
+fn inv_wj4_doctor_job_object_check_and_binary_wiring() {
+    let reason = "assign current process to Job Object (access denied)";
+    let failed = job_object_doctor_check(&ProcessGroupStatus::FailedOpen(reason.to_owned()))
+        .expect("FailedOpen must produce a doctor check");
+    assert!(!failed.available && failed.tool.to_ascii_lowercase().contains("job"));
+    assert!(failed.detail.as_deref().is_some_and(|d| d.contains(reason)));
+    assert!(failed.required_for.contains(reason));
+
+    let active = job_object_doctor_check(&ProcessGroupStatus::Active)
+        .expect("Active must produce an available Windows doctor check");
+    assert!(active.available && active.tool.to_ascii_lowercase().contains("job"));
+    assert!(job_object_doctor_check(&ProcessGroupStatus::NotApplicable).is_none());
+
     let (target_tmp, hub_tmp) = (
         TempDir::new().expect("target"),
         TempDir::new().expect("hub"),
     );
-    let target_str = target_tmp.path().to_string_lossy().into_owned();
-
-    let out = run_cli_bin(
-        hub_tmp.path(),
-        &["doctor", "--target", &target_str, "--json"],
-    );
+    let target_s = target_tmp.path().to_string_lossy().into_owned();
+    let out = run_cli_bin(hub_tmp.path(), &["doctor", "--target", &target_s, "--json"]);
     assert!(
         !out.stdout.is_empty(),
-        "stderr={}",
+        "{}",
         String::from_utf8_lossy(&out.stderr)
     );
     let payload: serde_json::Value = serde_json::from_slice(&out.stdout).expect("doctor JSON");
+    let job_row = find_job_object_tool(&payload);
 
-    let job_entry = extract_job_object_json(&payload).unwrap_or_else(|| {
-        panic!("doctor --json must surface Windows Job Object status; got: {payload}")
-    });
-    let serialized = job_entry.to_string();
-    let avail = job_entry
-        .get("available")
-        .and_then(serde_json::Value::as_bool);
-    match HubProcessGroup::install_kill_on_close().status() {
-        ProcessGroupStatus::Active | ProcessGroupStatus::NotApplicable => {
-            assert_ne!(avail, Some(false), "got: {job_entry}");
-            assert!(
-                !serialized.to_ascii_lowercase().contains("failed"),
-                "got: {job_entry}"
-            );
-        }
-        ProcessGroupStatus::FailedOpen(reason) => {
-            assert_ne!(
-                avail,
-                Some(true),
-                "FailedOpen must not be available: {job_entry}"
-            );
-            assert!(
-                serialized.contains(reason),
-                "missing {reason:?} in {job_entry}"
-            );
-            let text_out = run_cli_bin(hub_tmp.path(), &["doctor", "--target", &target_str]);
-            let text = String::from_utf8_lossy(&text_out.stdout);
-            assert!(
-                text.contains(reason),
-                "doctor text must surface {reason:?}: {text}"
-            );
+    #[cfg(not(windows))]
+    assert!(job_row.is_none(), "non-Windows doctor noise: {job_row:?}");
+
+    #[cfg(windows)]
+    {
+        let row = job_row.unwrap_or_else(|| panic!("Windows doctor missing job row: {payload}"));
+        match HubProcessGroup::install_kill_on_close().status() {
+            ProcessGroupStatus::Active => assert_eq!(row["available"].as_bool(), Some(true)),
+            ProcessGroupStatus::FailedOpen(host_reason) => {
+                assert_eq!(row["available"].as_bool(), Some(false));
+                assert!(row.to_string().contains(host_reason));
+                let text = run_cli_bin(hub_tmp.path(), &["doctor", "--target", &target_s]);
+                assert!(String::from_utf8_lossy(&text.stdout).contains(host_reason));
+            }
+            ProcessGroupStatus::NotApplicable => unreachable!("Windows is not NotApplicable"),
         }
     }
 }
@@ -469,29 +462,27 @@ async fn inv_wj5_shutdown_router_enforces_loopback_only_fail_closed() {
     let denied = (StatusCode::FORBIDDEN, false);
     assert_eq!(post_shutdown(None, None, &[]).await, denied);
     for raw in ["192.168.1.50", "100.64.0.10", "203.0.113.5", "2001:db8::1"] {
-        assert_eq!(
-            post_shutdown(Some(raw.parse().expect("ip")), None, &[]).await,
-            denied
-        );
+        let ip = Some(raw.parse().expect("ip"));
+        assert_eq!(post_shutdown(ip, None, &[]).await, denied);
     }
-    let remote = SocketAddr::from(([192, 168, 1, 99], 54321));
-    assert_eq!(post_shutdown(None, Some(remote), &[]).await, denied);
+    let remote = Some(SocketAddr::from(([192, 168, 1, 99], 54321)));
+    assert_eq!(post_shutdown(None, remote, &[]).await, denied);
 
-    let local = SocketAddr::from(([127, 0, 0, 1], 54321));
+    let local = Some(SocketAddr::from(([127, 0, 0, 1], 54321)));
     for bad in [
         &[("origin", "https://evil.example")][..],
         &[("origin", "null")][..],
         &[("host", "evil.example:7742")][..],
     ] {
-        assert_eq!(post_shutdown(None, Some(local), bad).await, denied);
+        assert_eq!(post_shutdown(None, local, bad).await, denied);
     }
     let ok = [
         ("host", "127.0.0.1:7742"),
         ("origin", "http://127.0.0.1:7742"),
     ];
     for (st, fired) in [
-        post_shutdown(None, Some(local), &[]).await,
-        post_shutdown(None, Some(local), &ok).await,
+        post_shutdown(None, local, &[]).await,
+        post_shutdown(None, local, &ok).await,
         post_shutdown(Some(IpAddr::V6(Ipv6Addr::LOCALHOST)), None, &[]).await,
     ] {
         assert!(st.is_success() && fired);

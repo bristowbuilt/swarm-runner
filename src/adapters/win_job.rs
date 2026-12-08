@@ -515,6 +515,19 @@ pub fn is_swarm_runner_pid(pid: u32) -> bool {
     }
 }
 
+/// Builds an optional `swarm-runner doctor` check row from a [`ProcessGroupStatus`].
+///
+/// - [`ProcessGroupStatus::NotApplicable`]: returns `None` (no non-Windows noise in `doctor`).
+/// - [`ProcessGroupStatus::Active`]: returns `Some(ToolCheck)` with `available: true`.
+/// - [`ProcessGroupStatus::FailedOpen`]: returns `Some(ToolCheck)` with `available: false` and
+///   the failure reason included in both `detail` (`doctor --json`) and `required_for` (human
+///   `doctor` output).
+pub fn job_object_doctor_check(
+    _status: &ProcessGroupStatus,
+) -> Option<crate::adapters::jigs::ToolCheck> {
+    todo!("surface Windows Job Object status in swarm-runner doctor")
+}
+
 /// Waits for a platform graceful-shutdown signal (`Ctrl-C` / `SIGTERM` on Unix; `Ctrl-C` /
 /// `Ctrl-Break` on Windows).
 pub async fn wait_for_shutdown_signal() {
