@@ -62,7 +62,7 @@ fn build_codex_args_read_only_vs_workspace_write_and_mcp_injection() {
             && a.contains("http://127.0.0.1:9000/mcp")
             && a.contains("secret-tok")
     }));
-    assert_eq!(ro_args.last().map(String::as_str), Some("hi"));
+    assert_eq!(ro_args.last().map(String::as_str), Some("-"));
 
     req.read_only = false;
     let rw_args = build_codex_exec_args(&req, None, "build it");
@@ -94,13 +94,14 @@ fn build_codex_args_supports_resume_and_empty_mcp_smoke_turns() {
     assert!(!args.iter().any(|a| a.contains("mcp_servers.swarm")));
     let len = args.len();
     assert_eq!(args[len - 2], "thread-abc-123");
-    assert_eq!(args[len - 1], "follow up");
+    assert_eq!(args[len - 1], "-");
 
     // Forked turns should start a fresh exec session rather than resuming in-place.
     req.fork_session = true;
     let fork_args = build_codex_exec_args(&req, None, "fork prompt");
     assert_eq!(fork_args[0], "exec");
     assert_ne!(fork_args[1], "resume");
+    assert_eq!(fork_args.last().map(String::as_str), Some("-"));
 }
 
 #[test]
@@ -249,21 +250,30 @@ printf '{"type":"item.completed","item":{"id":"i2","type":"agent_message","text"
 }
 
 #[test]
-fn build_codex_args_places_double_dash_before_leading_dash_prompt() {
+fn build_codex_args_places_double_dash_before_stdin_dash_and_keeps_argv_tiny() {
     let mut req = sample_req();
     req.mcp_url.clear();
-    let prompt = "- bullet item\n--help";
-    let args = build_codex_exec_args(&req, None, prompt);
+    let huge_prompt = format!("PROMPT_START\n{}\nPROMPT_END", "x".repeat(64 * 1024));
+    let args = build_codex_exec_args(&req, None, &huge_prompt);
     let len = args.len();
     assert_eq!(args[len - 2], "--");
-    assert_eq!(args[len - 1], prompt);
+    assert_eq!(args[len - 1], "-");
+    let argv_bytes: usize = args.iter().map(String::len).sum();
+    assert!(argv_bytes < 512, "argv grew with prompt: {argv_bytes}");
+    assert!(!args.iter().any(|a| a.contains("PROMPT_START")));
 
     req.resume_session_id = Some("thread-99".to_owned());
-    let resume_args = build_codex_exec_args(&req, None, prompt);
+    let resume_args = build_codex_exec_args(&req, None, &huge_prompt);
     let rlen = resume_args.len();
     assert_eq!(resume_args[rlen - 3], "--");
     assert_eq!(resume_args[rlen - 2], "thread-99");
-    assert_eq!(resume_args[rlen - 1], prompt);
+    assert_eq!(resume_args[rlen - 1], "-");
+    let resume_bytes: usize = resume_args.iter().map(String::len).sum();
+    assert!(
+        resume_bytes < 512,
+        "resume argv grew with prompt: {resume_bytes}"
+    );
+    assert!(!resume_args.iter().any(|a| a.contains("PROMPT_START")));
 }
 
 #[cfg(unix)]

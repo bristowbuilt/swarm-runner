@@ -184,7 +184,8 @@ pub fn parse_claude_auth_status(stdout: &str) -> Option<ClaudeLogin> {
 }
 
 /// Asks `program [prefix…] auth status` how Claude Code signs in, with any API key hidden from
-/// it. `None` when it could not be asked or did not answer; a clear answer is cached for 60s.
+/// it. `None` when it could not be asked or did not answer; that is not remembered. A clear
+/// answer is kept for a minute, so a run of turns asks once.
 pub fn claude_login(program: &str, prefix_args: &[String]) -> Option<ClaudeLogin> {
     type Cache = std::collections::HashMap<Vec<String>, (std::time::Instant, ClaudeLogin)>;
     static CACHE: std::sync::Mutex<Option<Cache>> = std::sync::Mutex::new(None);
@@ -239,6 +240,10 @@ fn ask_claude_auth_status(program: &str, prefix_args: &[String]) -> Option<Claud
     parse_claude_auth_status(&stdout)
 }
 
+/// Whether a saved API key reaches Claude Code, from the role's billing and, when that needs it,
+/// how Claude Code signs in. API key: always. Subscription: never, and it is an error when
+/// Claude Code says no subscription is signed in (no quiet switch to per-use billing). Unset:
+/// only when Claude Code says no subscription is signed in.
 fn claude_keeps_api_key(
     billing: Option<Billing>,
     login: impl FnOnce() -> Option<ClaudeLogin>,
@@ -274,6 +279,10 @@ pub struct PreparedClaudeCommand {
 /// Prepares a bounded-argv Claude CLI command, writing any non-empty `req.system_prompt` to a
 /// scoped file (`--append-system-prompt-file <path>`) and returning the user prompt in
 /// `stdin_payload` so neither prompt is ever placed on argv.
+///
+/// `keep_api_key`: Claude Code said no subscription is signed in, so a saved key is what it runs
+/// on. Otherwise (a subscription, or no clear answer) the key is left out, so nothing is billed
+/// per use without that being certain.
 pub fn prepare_claude_command(
     req: &TurnRequest,
     mcp_config_path: &Path,
@@ -306,8 +315,11 @@ pub fn prepare_claude_command(
         cmd.arg("--effort").arg(effort.claude_flag_value());
     }
     if req.role == RoleId::Scout {
+        // A scout gets only the built-in tools that read and search (`--tools` lists built-ins
+        // and leaves MCP tools alone), so no shell, edits, subagents or worktrees.
         cmd.arg("--tools").arg("Read,Glob,Grep");
     } else if req.read_only {
+        // The Advisor keeps its shell for `git log`-style reads.
         cmd.arg("--disallowedTools")
             .arg("Write,Edit,MultiEdit,NotebookEdit");
     }
@@ -334,6 +346,9 @@ pub fn prepare_claude_command(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     apply_vault_env_tokio(&mut cmd, hub_home);
+    // With an API key in its environment Claude Code bills that key, even when it is signed
+    // in to a subscription. A saved key is often there for other tools (pi, omp), so the key is
+    // used only when Claude Code has no subscription.
     if !keep_api_key {
         for key in CLAUDE_API_KEY_VARS {
             cmd.env_remove(key);
@@ -375,7 +390,7 @@ fn ignore_broken_pipe(res: std::io::Result<()>) -> std::io::Result<bool> {
     }
 }
 
-async fn write_and_close_stdin(
+pub(super) async fn write_and_close_stdin(
     mut stdin: tokio::process::ChildStdin,
     payload: String,
 ) -> std::io::Result<()> {
@@ -446,25 +461,28 @@ fn extract_claude_activity(event: &Value) -> Option<ActivityEvent> {
     let blocks = event
         .pointer("/message/content")
         .and_then(Value::as_array)?;
-    if let Some(name) = blocks.iter().find_map(|b| {
-        (b.get("type").and_then(Value::as_str) == Some("tool_use"))
-            .then(|| b.get("name").and_then(Value::as_str).unwrap_or("tool"))
-    }) {
-        return Some(ActivityEvent {
-            kind: "tool".to_owned(),
-            summary: name.to_owned(),
-        });
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+            let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
+            return Some(ActivityEvent {
+                kind: "tool".to_owned(),
+                summary: name.to_owned(),
+            });
+        }
     }
-    blocks.iter().find_map(|b| {
-        (b.get("type").and_then(Value::as_str) == Some("text"))
-            .then(|| b.get("text").and_then(Value::as_str).map(str::trim))
-            .flatten()
-            .filter(|t| !t.is_empty())
-            .map(|t| ActivityEvent {
-                kind: "output".to_owned(),
-                summary: t.chars().take(80).collect(),
-            })
-    })
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) == Some("text") {
+            let text = block.get("text").and_then(Value::as_str)?.trim();
+            if !text.is_empty() {
+                let preview: String = text.chars().take(80).collect();
+                return Some(ActivityEvent {
+                    kind: "output".to_owned(),
+                    summary: preview,
+                });
+            }
+        }
+    }
+    None
 }
 
 /// Writes a per-worker MCP server configuration invoking `swarm-runner mcp-stdio` with the
@@ -587,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn auth_status_and_billing_key_rules() {
+    fn auth_status_tells_a_subscription_from_an_api_key() {
         assert_eq!(
             parse_claude_auth_status(
                 r#"{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}"#
@@ -604,49 +622,64 @@ mod tests {
             );
         }
         assert_eq!(parse_claude_auth_status("not json"), None);
+    }
 
+    fn removes_api_key(dir: &Path, keep_api_key: bool) -> bool {
+        prepare_claude_command(
+            &req_in(dir, RoleId::Coordinator, false, None),
+            &dir.join("mcp.json"),
+            &dir.join("hub"),
+            keep_api_key,
+        )
+        .expect("prep")
+        .command
+        .as_std()
+        .get_envs()
+        .any(|(key, value)| key == "ANTHROPIC_API_KEY" && value.is_none())
+    }
+
+    #[test]
+    fn the_api_key_reaches_claude_code_only_without_a_subscription() {
+        let tmp = TempDir::new().expect("tempdir");
+        assert!(removes_api_key(tmp.path(), false));
+        assert!(!removes_api_key(tmp.path(), true));
+    }
+
+    #[test]
+    fn a_role_billing_choice_decides_whether_the_key_is_kept() {
         let sub = || Some(ClaudeLogin::Subscription(None));
         let none = || Some(ClaudeLogin::NoSubscription);
+        let unknown = || None;
+        // API key: kept, without asking Claude Code.
         assert_eq!(
             claude_keeps_api_key(Some(ApiKey), || unreachable!("not asked")),
             Ok(true)
         );
+        // Subscription: never kept; not signed in is a plain error, not a quiet key.
         assert_eq!(claude_keeps_api_key(Some(Subscription), sub), Ok(false));
-        assert_eq!(claude_keeps_api_key(Some(Subscription), || None), Ok(false));
+        assert_eq!(claude_keeps_api_key(Some(Subscription), unknown), Ok(false));
         let err = claude_keeps_api_key(Some(Subscription), none).unwrap_err();
-        assert!(err.contains("claude auth login") && err.contains("API key"));
+        assert!(
+            err.contains("claude auth login") && err.contains("API key"),
+            "{err}"
+        );
+        // Unset: PR #5's automatic rule.
         assert_eq!(claude_keeps_api_key(None, sub), Ok(false));
-        assert_eq!(claude_keeps_api_key(None, || None), Ok(false));
+        assert_eq!(claude_keeps_api_key(None, unknown), Ok(false));
         assert_eq!(claude_keeps_api_key(None, none), Ok(true));
-
-        let tmp = TempDir::new().expect("tempdir");
-        let removes_key = |keep: bool| {
-            prepare_claude_command(
-                &req_in(tmp.path(), RoleId::Coordinator, false, None),
-                &tmp.path().join("mcp.json"),
-                &tmp.path().join("hub"),
-                keep,
-            )
-            .expect("prep")
-            .command
-            .as_std()
-            .get_envs()
-            .any(|(k, v)| k == "ANTHROPIC_API_KEY" && v.is_none())
-        };
-        assert!(removes_key(false));
-        assert!(!removes_key(true));
     }
 
+    /// A stand-in `claude` answering `auth status`, run through `sh` so no file is executed.
     #[cfg(unix)]
     #[test]
     fn claude_is_asked_through_its_launcher_and_failures_are_not_answers() {
+        let sub = r#"printf '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}'"#;
         let ask = |script: &str| {
             super::claude_login("sh", &["-c".to_owned(), script.to_owned(), "sh".to_owned()])
         };
-        let sub = r#"printf '{"loggedIn":true,"authMethod":"claude.ai","subscriptionType":"max"}'"#;
         assert_eq!(
             ask(sub),
-            Some(ClaudeLogin::Subscription(Some("max".into())))
+            Some(ClaudeLogin::Subscription(Some("max".to_owned())))
         );
         assert_eq!(
             ask("printf '{\"loggedIn\":false}'"),
@@ -657,7 +690,7 @@ mod tests {
     }
 
     #[test]
-    fn role_prompt_file_and_tool_flags_match_role_and_resume() {
+    fn role_prompt_is_sent_on_new_and_resumed_turns() {
         let tmp = TempDir::new().expect("tempdir");
         for resume in [None, Some("sess-1")] {
             let prep = prep_as(tmp.path(), RoleId::Coordinator, false, resume);
@@ -670,7 +703,11 @@ mod tests {
                 assert!(args.contains(&"--resume".to_owned()));
             }
         }
+    }
 
+    #[test]
+    fn scout_gets_only_read_and_search_tools_while_read_only_advisor_keeps_shell() {
+        let tmp = TempDir::new().expect("tempdir");
         let scout = args_of(&prep_as(tmp.path(), RoleId::Scout, true, None));
         assert_eq!(
             flag_val(&scout, "--tools").as_deref(),

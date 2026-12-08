@@ -7,20 +7,36 @@
 
 use std::path::{Path, PathBuf};
 
-/// `std::fs::canonicalize`, minus the Windows `\\?\C:\` verbatim prefix. `\\?\UNC\` paths are
-/// left alone: they have no plain drive-letter form.
+/// `std::fs::canonicalize`, minus the Windows `\\?\C:\` verbatim disk prefix and mapping
+/// `\\?\UNC\server\share` to `\\server\share`.
 pub fn canonicalize(path: impl AsRef<Path>) -> std::io::Result<PathBuf> {
     std::fs::canonicalize(path).map(strip_verbatim_disk_prefix)
 }
 
-fn strip_verbatim_disk_prefix(path: PathBuf) -> PathBuf {
+/// Strips Windows verbatim prefixes: `\\?\C:\...` -> `C:\...` and `\\?\UNC\server\share` ->
+/// `\\server\share`. Leaves other verbatim namespaces (such as `\\?\Volume{...}`) and Unix paths
+/// untouched.
+pub(crate) fn strip_verbatim_disk_prefix(path: PathBuf) -> PathBuf {
     let Some(s) = path.to_str() else {
         return path;
     };
-    match s.strip_prefix(r"\\?\") {
-        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
-        _ => path,
+    let Some(rest) = s.strip_prefix(r"\\?\") else {
+        return path;
+    };
+    if let Some(unc_rest) = rest
+        .get(..4)
+        .filter(|prefix| prefix.eq_ignore_ascii_case(r"UNC\"))
+        .map(|_| &rest[4..])
+        .filter(|tail| !tail.is_empty())
+    {
+        return PathBuf::from(format!(r"\\{unc_rest}"));
     }
+    if rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return PathBuf::from(rest);
+    }
+    path
 }
 
 /// The program to run `sh -c` scripts with.
@@ -51,15 +67,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strips_only_the_verbatim_disk_prefix() {
+    fn strips_verbatim_disk_and_unc_prefixes() {
         let s = |p: &str| strip_verbatim_disk_prefix(PathBuf::from(p));
         assert_eq!(
             s(r"\\?\C:\Users\me\repo"),
             PathBuf::from(r"C:\Users\me\repo")
         );
+        assert_eq!(s(r"\\?\UNC\server\share"), PathBuf::from(r"\\server\share"));
         assert_eq!(
-            s(r"\\?\UNC\server\share"),
-            PathBuf::from(r"\\?\UNC\server\share")
+            s(r"\\?\UNC\server\share\repo"),
+            PathBuf::from(r"\\server\share\repo")
+        );
+        assert_eq!(
+            s(r"\\?\Volume{1234}\repo"),
+            PathBuf::from(r"\\?\Volume{1234}\repo")
         );
         assert_eq!(s("/Users/me/repo"), PathBuf::from("/Users/me/repo"));
     }

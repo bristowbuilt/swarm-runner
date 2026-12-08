@@ -5,7 +5,9 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use crate::adapters::drivers::TurnExecutor;
-use crate::adapters::platform::{background_std_command, write_file_atomic};
+use crate::adapters::platform::{
+    background_std_command, win_compat::strip_verbatim_disk_prefix, write_file_atomic,
+};
 use crate::core::advisor::{
     DEFAULT_ADVISOR_MEMORY, DEFAULT_USER_MEMORY, MAX_ADVISOR_MEMORY_LINES, MAX_USER_MEMORY_LINES,
     derive_repo_id, validate_memory_update,
@@ -226,14 +228,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
 
     pub fn open_store(&self, repo_id: &str) -> Result<(RegisteredRepo, AdvisorStore), HubError> {
         let repo = self.get_repo(repo_id)?;
-        let repo_path = Path::new(&repo.path);
-        if !repo_path.is_absolute() || !repo_path.is_dir() {
-            return Err(HubError::InvalidPath(format!(
-                "'{}' is not an existing directory",
-                repo_path.display()
-            )));
-        }
-        let store = AdvisorStore::open(repo_path)?;
+        let store = AdvisorStore::open(Path::new(&repo.path))?;
         Ok((repo, store))
     }
 
@@ -265,23 +260,9 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
 }
 
 impl RegisteredRepo {
-    /// Purely strips a Windows `\\?\<drive>:\` verbatim disk prefix while preserving
-    /// `\\?\UNC\...` network paths and Unix paths untouched.
-    pub fn normalize_stored_path(raw: &str) -> String {
-        match raw.strip_prefix(r"\\?\") {
-            Some(rest)
-                if rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-                    && rest.as_bytes().get(1) == Some(&b':') =>
-            {
-                rest.to_owned()
-            }
-            _ => raw.to_owned(),
-        }
-    }
-
-    /// Loads `repos.json`, normalizing any legacy `\\?\<drive>:\` verbatim paths (reusing
-    /// `platform::canonicalize` when the path exists on disk) and persisting the migrated file
-    /// back to disk while preserving every entry's existing `id`.
+    /// Loads `repos.json`, stripping any legacy Windows verbatim prefixes (`\\?\<drive>:\` and
+    /// `\\?\UNC\...`) and persisting the migrated file back to disk while preserving every
+    /// entry's existing `id`. Migration save failures are logged and never fail Hub startup.
     pub fn load_repos_file(path: &Path) -> Result<Vec<Self>, HubError> {
         load_repos_file(path)
     }
@@ -298,15 +279,9 @@ pub(super) fn load_repos_file(path: &Path) -> Result<Vec<RegisteredRepo>, HubErr
     let mut normalized_repos = Vec::with_capacity(parsed.len());
 
     for mut repo in parsed {
-        let stripped = RegisteredRepo::normalize_stored_path(&repo.path);
-        let stripped_path = Path::new(&stripped);
-        let normalized = if stripped_path.is_absolute() && stripped_path.is_dir() {
-            crate::adapters::platform::canonicalize(stripped_path)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or(stripped)
-        } else {
-            stripped
-        };
+        let normalized = strip_verbatim_disk_prefix(PathBuf::from(&repo.path))
+            .to_string_lossy()
+            .into_owned();
         if normalized != repo.path {
             repo.path = normalized;
             migrated = true;
@@ -323,8 +298,12 @@ pub(super) fn load_repos_file(path: &Path) -> Result<Vec<RegisteredRepo>, HubErr
         }
     }
 
-    if migrated {
-        save_repos_file(path, &normalized_repos)?;
+    if migrated && let Err(err) = save_repos_file(path, &normalized_repos) {
+        tracing::warn!(
+            path = %path.display(),
+            error = %err,
+            "failed to persist migrated repos.json; continuing with normalized entries"
+        );
     }
     Ok(normalized_repos)
 }

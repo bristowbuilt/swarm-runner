@@ -15,7 +15,7 @@ use crate::core::service::augment_path_for_platform;
 #[path = "win_cmd_shim.rs"]
 pub mod win_cmd_shim;
 #[path = "win_compat.rs"]
-mod win_compat;
+pub(crate) mod win_compat;
 pub use win_compat::{canonicalize, shell_program};
 
 #[cfg(windows)]

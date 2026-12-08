@@ -32,13 +32,15 @@ pub fn is_windows_batch_script(path: &Path) -> bool {
 }
 
 /// Extracts a `%dp0%` / `%~dp0` Node script (`.js`/`.mjs`/`.cjs`) or native executable (`.exe`)
-/// target from a single `.cmd`/`.bat` shim line, ignoring `REM`/`::` comments, `IF EXIST` guards,
-/// and `SET` assignments.
+/// target from a single `.cmd`/`.bat` shim line, ignoring `REM`/`::` comments, multi-line
+/// `IF EXIST ... (` guard headers, and `SET` assignments while supporting one-line
+/// `@IF EXIST ... (...) ELSE (...)` shims.
 pub fn extract_dp0_target_from_line(line: &str) -> Option<Dp0Target> {
     if is_ignored_batch_line(line) {
         return None;
     }
-    let bytes = line.as_bytes();
+    let scan = strip_one_line_if_condition(line);
+    let bytes = scan.as_bytes();
     let mut i = 0;
     let mut native_exe: Option<Dp0Target> = None;
     while i < bytes.len() {
@@ -47,11 +49,11 @@ pub fn extract_dp0_target_from_line(line: &str) -> Option<Dp0Target> {
             continue;
         }
         let quote_start = i;
-        let Some(rel_end) = line[i + 1..].find('"') else {
+        let Some(rel_end) = scan[i + 1..].find('"') else {
             break;
         };
         let quote_end = i + 1 + rel_end;
-        let inner = &line[i + 1..quote_end];
+        let inner = &scan[i + 1..quote_end];
         i = quote_end + 1;
 
         let Some(rest) = strip_dp0_prefix(inner) else {
@@ -69,14 +71,14 @@ pub fn extract_dp0_target_from_line(line: &str) -> Option<Dp0Target> {
             || ext.eq_ignore_ascii_case("cjs")
         {
             return Some(Dp0Target::NodeScript {
-                flags: extract_node_flags(&line[..quote_start]),
+                flags: extract_node_flags(&scan[..quote_start]),
                 rel_path: rest.to_owned(),
             });
         }
         if ext.eq_ignore_ascii_case("exe") && native_exe.is_none() {
             native_exe = Some(Dp0Target::NativeExe {
                 rel_path: rest.to_owned(),
-                prefix_args: extract_native_prefix_args(&line[quote_end + 1..]),
+                prefix_args: extract_native_prefix_args(&scan[quote_end + 1..]),
             });
         }
     }
@@ -132,19 +134,42 @@ where
     None
 }
 
-fn is_ignored_batch_line(line: &str) -> bool {
+fn leading_batch_keyword(line: &str) -> (&str, &str) {
     let trimmed = line.trim_start();
     let stmt = trimmed.strip_prefix('@').map_or(trimmed, str::trim_start);
-    if stmt.is_empty() || stmt.starts_with("::") {
-        return true;
-    }
     let word_end = stmt
         .find(|c: char| c.is_ascii_whitespace())
         .unwrap_or(stmt.len());
-    let kw = &stmt[..word_end];
-    kw.eq_ignore_ascii_case("rem")
-        || kw.eq_ignore_ascii_case("if")
-        || kw.eq_ignore_ascii_case("set")
+    (stmt, &stmt[..word_end])
+}
+
+fn is_ignored_batch_line(line: &str) -> bool {
+    let (stmt, kw) = leading_batch_keyword(line);
+    if stmt.is_empty() || stmt.starts_with("::") {
+        return true;
+    }
+    if kw.eq_ignore_ascii_case("rem") || kw.eq_ignore_ascii_case("set") {
+        return true;
+    }
+    if kw.eq_ignore_ascii_case("echo")
+        || kw.eq_ignore_ascii_case("setlocal")
+        || kw.eq_ignore_ascii_case("endlocal")
+    {
+        return !stmt.contains('&') && !stmt.contains('|');
+    }
+    // Skip multi-line `IF EXIST ... (` headers that carry no command on the same line,
+    // while allowing one-line `@IF EXIST ... (...) ELSE (...)` shims to unwrap.
+    kw.eq_ignore_ascii_case("if") && stmt.trim_end().ends_with('(')
+}
+
+fn strip_one_line_if_condition(line: &str) -> &str {
+    let (stmt, kw) = leading_batch_keyword(line);
+    if kw.eq_ignore_ascii_case("if")
+        && let Some(paren) = stmt.find('(')
+    {
+        return &stmt[paren + 1..];
+    }
+    line
 }
 
 fn strip_dp0_prefix(inner: &str) -> Option<&str> {
@@ -350,5 +375,50 @@ mod tests {
         });
         assert_eq!(resolved, Some((exe_path, Vec::new())));
         assert!(!node_lookup_called);
+    }
+
+    #[test]
+    fn windows_one_line_if_exist_else_shims_unwrap_cleanly() {
+        let tmp = TempDir::new().expect("tempdir");
+        let npm_dir = tmp.path().join("npm");
+        let js_path = npm_dir.join("node_modules/@openai/codex/bin/codex.js");
+        let exe_path = npm_dir.join("node_modules/@anthropic-ai/claude-code/bin/claude.exe");
+        let node_exe = npm_dir.join("node.exe");
+        fs::create_dir_all(js_path.parent().expect("js parent")).expect("mkdir js");
+        fs::create_dir_all(exe_path.parent().expect("exe parent")).expect("mkdir exe");
+        fs::write(&js_path, "console.log('ok');").expect("write js");
+        fs::write(&exe_path, b"MZ").expect("write exe");
+        fs::write(&node_exe, b"MZ").expect("write node");
+
+        let one_line_js = npm_dir.join("codex-oneline.cmd");
+        fs::write(
+            &one_line_js,
+            "@IF EXIST \"%~dp0\\node.exe\" (\"%~dp0\\node.exe\" --no-warnings \"%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js\" %*) ELSE (node --no-warnings \"%~dp0\\node_modules\\@openai\\codex\\bin\\codex.js\" %*)\r\n",
+        )
+        .expect("write one-line js shim");
+        assert_eq!(
+            resolve_windows_cmd_shim(&one_line_js, || None),
+            Some((
+                node_exe,
+                vec![OsString::from("--no-warnings"), js_path.into_os_string(),]
+            ))
+        );
+
+        let one_line_exe = npm_dir.join("claude-oneline.cmd");
+        fs::write(
+            &one_line_exe,
+            "@IF EXIST \"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\" (\"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\" %*) ELSE (exit /b 1)\r\n",
+        )
+        .expect("write one-line exe shim");
+        assert_eq!(
+            resolve_windows_cmd_shim(&one_line_exe, || None),
+            Some((exe_path, Vec::new()))
+        );
+
+        // Multi-line `IF EXIST ... (` headers still stay ignored.
+        assert_eq!(
+            extract_dp0_target_from_line("IF EXIST \"%dp0%\\node.exe\" ("),
+            None
+        );
     }
 }

@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use crate::adapters::config::{CacheConfig, ProjectConfig};
 use crate::adapters::jigs::{CheckStatus, JigStepReport};
 use crate::adapters::packs_loader::PacksLoader;
+use crate::adapters::platform::win_compat::strip_verbatim_disk_prefix;
 use crate::adapters::worktree_cache;
 use crate::core::check_mode::CheckMode;
 
@@ -88,7 +89,7 @@ pub(crate) fn run_shell_within_limit(
     cache: &CacheConfig,
     limit: Option<Duration>,
 ) -> std::io::Result<Option<Output>> {
-    let dir = JigStepReport::normalize_jig_target_root(dir);
+    let dir = strip_verbatim_disk_prefix(dir.to_path_buf());
     let mut cmd = Command::new(crate::adapters::platform::shell_program());
     cmd.arg("-c").arg(command).current_dir(&dir);
     worktree_cache::apply_build_cache_env(&mut cmd, Some(cache), &dir);
@@ -117,50 +118,15 @@ fn timed_out_step(name: String, limit: Option<Duration>) -> JigStepReport {
     }
 }
 
+fn classify_jig_exit(exit_code: i32) -> CheckStatus {
+    match exit_code {
+        0 => CheckStatus::Pass,
+        2 => CheckStatus::MissingTool,
+        _ => CheckStatus::CodeFailure,
+    }
+}
+
 impl JigStepReport {
-    /// Normalizes a jig target root path by stripping any Windows `\\?\<drive>:\` verbatim
-    /// disk prefix while preserving `\\?\UNC\...` and Unix paths intact.
-    pub fn normalize_jig_target_root(target: &Path) -> PathBuf {
-        let Some(raw) = target.to_str() else {
-            return target.to_path_buf();
-        };
-        match raw.strip_prefix(r"\\?\") {
-            Some(rest)
-                if rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-                    && rest.as_bytes().get(1) == Some(&b':') =>
-            {
-                PathBuf::from(rest)
-            }
-            _ => target.to_path_buf(),
-        }
-    }
-
-    /// Classifies a completed jig process `(exit_code, combined_output)` into [`CheckStatus`],
-    /// reporting root-path / harness faults loudly as [`CheckStatus::CodeFailure`] rather than
-    /// downgrading them to [`CheckStatus::MissingTool`].
-    pub fn classify_jig_exit(exit_code: i32, combined_output: &str) -> CheckStatus {
-        match exit_code {
-            0 => CheckStatus::Pass,
-            2 => {
-                let lower = combined_output.to_ascii_lowercase();
-                let is_harness_fault = lower.contains("target directory")
-                    || lower.contains("does not exist")
-                    || lower.contains("does not resolve")
-                    || lower.contains("invalid --mode")
-                    || lower.contains("usage:");
-                let is_missing_tool = lower.contains("missing required")
-                    || lower.contains("not installed")
-                    || lower.contains("command not found");
-                if is_missing_tool && !is_harness_fault {
-                    CheckStatus::MissingTool
-                } else {
-                    CheckStatus::CodeFailure
-                }
-            }
-            _ => CheckStatus::CodeFailure,
-        }
-    }
-
     /// Classifies a jig spawn failure into a [`JigStepReport`], reporting harness/root-path
     /// faults loudly as [`CheckStatus::CodeFailure`] and reserving [`CheckStatus::MissingTool`]
     /// for genuinely missing shell/tool executables.
@@ -170,7 +136,7 @@ impl JigStepReport {
         err_kind: std::io::ErrorKind,
         err_detail: &str,
     ) -> Self {
-        let normalized = Self::normalize_jig_target_root(target);
+        let normalized = strip_verbatim_disk_prefix(target.to_path_buf());
         if !normalized.is_dir() {
             return Self {
                 name: step_name,
@@ -211,7 +177,7 @@ pub(super) fn run_configured_jigs(
     base_sha: Option<&str>,
     mode: CheckMode,
 ) -> Vec<JigStepReport> {
-    let normalized_target = JigStepReport::normalize_jig_target_root(target);
+    let normalized_target = strip_verbatim_disk_prefix(target.to_path_buf());
     let target = normalized_target.as_path();
     let resolved_jigs: Vec<(&str, PathBuf)> = config
         .project
@@ -271,7 +237,7 @@ fn execute_jig_script(
     config: &ProjectConfig,
 ) -> JigStepReport {
     let step_name = format!("jig:{jig_name}");
-    let target = JigStepReport::normalize_jig_target_root(target);
+    let target = strip_verbatim_disk_prefix(target.to_path_buf());
     if !target.is_dir() {
         return JigStepReport {
             name: step_name,
@@ -306,7 +272,7 @@ fn execute_jig_script(
             );
             JigStepReport {
                 name: step_name,
-                status: JigStepReport::classify_jig_exit(code, &combined),
+                status: classify_jig_exit(code),
                 exit_code: code,
                 output: truncate_lines(&combined, 60),
             }
@@ -325,7 +291,7 @@ fn execute_shell_check(
     config: &ProjectConfig,
 ) -> JigStepReport {
     let step_name = format!("{label}:{command}");
-    let target = JigStepReport::normalize_jig_target_root(target);
+    let target = strip_verbatim_disk_prefix(target.to_path_buf());
     if !target.is_dir() {
         return JigStepReport {
             name: step_name,
@@ -357,7 +323,7 @@ fn execute_shell_check(
             );
             JigStepReport {
                 name: step_name,
-                status: JigStepReport::classify_jig_exit(code, &combined),
+                status: classify_jig_exit(code),
                 exit_code: code,
                 output: truncate_lines(&combined, 60),
             }
