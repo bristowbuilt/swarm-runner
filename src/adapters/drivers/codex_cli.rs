@@ -46,10 +46,10 @@ impl CodexCliDriver {
     }
 
     pub fn bind_hub_home(&self, hub_home: &Path) {
-        if let Ok(mut guard) = self.hub_home.write()
-            && guard.is_none()
-        {
-            *guard = Some(hub_home.to_path_buf());
+        if let Ok(mut guard) = self.hub_home.write() {
+            if guard.is_none() {
+                *guard = Some(hub_home.to_path_buf());
+            }
         }
     }
 
@@ -63,15 +63,6 @@ impl CodexCliDriver {
 
     pub async fn run_turn(&self, req: TurnRequest) -> Result<TurnOutcome, ProviderError> {
         let hub_home = self.effective_hub_home();
-        let member_name = req.member.to_string();
-        let spawn_err = |reason: String| ProviderError::SpawnFailed {
-            member: member_name.clone(),
-            reason,
-        };
-        let transport_err = |reason: String| ProviderError::Transport {
-            member: member_name.clone(),
-            reason,
-        };
         let is_resume = active_resume_session_id(&req).is_some();
         let prompt = compose_codex_prompt(
             &req.system_prompt,
@@ -79,19 +70,20 @@ impl CodexCliDriver {
             &req.attachments,
             is_resume,
         );
+
         let swarm_exe = if req.mcp_url.trim().is_empty() {
             None
         } else {
-            let exe = std::env::current_exe().map_err(|err| {
-                spawn_err(format!(
-                    "cannot locate swarm-runner binary for Codex MCP bridge: {err}"
-                ))
+            let exe = std::env::current_exe().map_err(|err| ProviderError::SpawnFailed {
+                member: req.member.to_string(),
+                reason: format!("cannot locate swarm-runner binary for Codex MCP bridge: {err}"),
             })?;
             Some(exe)
         };
 
         let (program, prefix_args) = resolve_codex_binary(&req.acp_command);
         let exec_args = build_codex_exec_args(&req, swarm_exe.as_deref(), &prompt);
+
         let mut cmd = background_tokio_command(&program);
         cmd.args(prefix_args)
             .args(exec_args)
@@ -104,14 +96,29 @@ impl CodexCliDriver {
         strip_keys_for_subscription(&mut cmd, req.billing);
         worktree_cache::apply_build_cache_env_tokio(&mut cmd, None, &req.cwd);
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|err| spawn_err(format!("failed to spawn `{program}`: {err}")))?;
-        let (Some(stdin), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
-            return Err(transport_err("codex stdio pipe unavailable".to_owned()));
-        };
+        let mut child = cmd.spawn().map_err(|err| ProviderError::SpawnFailed {
+            member: req.member.to_string(),
+            reason: format!("failed to spawn `{program}`: {err}"),
+        })?;
+
+        let stdin = child.stdin.take().ok_or_else(|| ProviderError::Transport {
+            member: req.member.to_string(),
+            reason: "codex stdin pipe unavailable".to_owned(),
+        })?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| ProviderError::Transport {
+                member: req.member.to_string(),
+                reason: "codex stdout pipe unavailable".to_owned(),
+            })?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| ProviderError::Transport {
+                member: req.member.to_string(),
+                reason: "codex stderr pipe unavailable".to_owned(),
+            })?;
 
         let stdin_task = tokio::spawn(super::claude_cli::write_and_close_stdin(stdin, prompt));
         let stderr_task = tokio::spawn(read_all_lines(stderr));
@@ -122,15 +129,15 @@ impl CodexCliDriver {
         )
         .await;
 
-        let status = child
-            .wait()
-            .await
-            .map_err(|err| transport_err(format!("error awaiting codex process: {err}")))?;
+        let status = child.wait().await.map_err(|err| ProviderError::Transport {
+            member: req.member.to_string(),
+            reason: format!("error awaiting codex process: {err}"),
+        })?;
         let stdin_res = stdin_task.await.unwrap_or(Ok(()));
         let stderr_text = stderr_task.await.unwrap_or_default();
 
         finish_codex_turn(
-            &member_name,
+            &req.member.to_string(),
             req.model,
             &hub_home,
             status,
@@ -275,21 +282,18 @@ pub fn build_codex_exec_args(
     if resume_id.is_some() {
         args.push("resume".to_owned());
     }
-    let sandbox = if req.read_only {
-        "read-only"
+    args.push("--json".to_owned());
+    args.push("--skip-git-repo-check".to_owned());
+    args.push("-C".to_owned());
+    args.push(req.cwd.to_string_lossy().into_owned());
+    args.push("--sandbox".to_owned());
+    args.push(if req.read_only {
+        "read-only".to_owned()
     } else {
-        "workspace-write"
-    };
-    args.extend([
-        "--json".to_owned(),
-        "--skip-git-repo-check".to_owned(),
-        "-C".to_owned(),
-        req.cwd.to_string_lossy().into_owned(),
-        "--sandbox".to_owned(),
-        sandbox.to_owned(),
-        "-c".to_owned(),
-        "approval_policy=\"never\"".to_owned(),
-    ]);
+        "workspace-write".to_owned()
+    });
+    args.push("-c".to_owned());
+    args.push("approval_policy=\"never\"".to_owned());
     if let Some(effort) = req.reasoning_effort {
         args.push("-c".to_owned());
         args.push(format!(
