@@ -36,6 +36,30 @@ function providerById(id) {
   return ((providerCatalog && providerCatalog.providers) || []).find(p => p.id === id) || null;
 }
 
+function isSpawnPreflightFailure(p) {
+  return !!(p && p.installed && !p.ready && /spawn preflight failed/i.test(String(p.detail || '')));
+}
+
+function parseSpawnPreflightDetail(detail) {
+  const raw = String(detail || '').trim();
+  const m = /^spawn preflight failed for [^\s(]+\s*\((.+?)\):\s*(.*?)(?:\s*—\s*Fix:\s*(.*))?$/i.exec(raw);
+  if (!m) return { path: '', error: raw, fix: '' };
+  return { path: (m[1] || '').trim(), error: (m[2] || '').trim(), fix: (m[3] || '').trim() };
+}
+
+function spawnPreflightBannerHtml(providers) {
+  const failed = (providers || []).filter(isSpawnPreflightFailure);
+  if (!failed.length) return '';
+  const items = failed.map(p => {
+    const info = parseSpawnPreflightDetail(p.detail);
+    const pathHtml = info.path ? ` <span class="rt-mono">${esc(info.path)}</span>` : '';
+    const errHtml = info.error ? `: ${esc(info.error)}` : '';
+    const fixHtml = info.fix ? `<div style="margin-top:2px">Suggested fix: ${esc(info.fix)}</div>` : '';
+    return `<div style="margin-top:6px"><b>${esc(toolName(p.id))}</b>${pathHtml}${errHtml}${fixHtml}</div>`;
+  }).join('');
+  return `<div class="setup-callout provider-login-box bad" role="alert"><strong>Pre-launch spawn check failed.</strong> Runs using these tools will pause until the executable can launch cleanly:${items}</div>`;
+}
+
 function toolName(id) {
   return TOOL_NAMES[id] || (providerById(id) || {}).label || id;
 }
@@ -202,7 +226,7 @@ function targetFieldsHtml(roleKey, fi, t, withEffort) {
   let toolOpts = providers.map(p => {
     const sel = p.id === tool;
     const noModels = !(p.models || []).length;
-    const note = !p.installed ? ' (not installed)' : noModels ? ' (no models found)' : !p.ready ? ' (needs sign-in)' : '';
+    const note = !p.installed ? ' (not installed)' : noModels ? ' (no models found)' : isSpawnPreflightFailure(p) ? ' (spawn preflight failed)' : !p.ready ? ' (needs sign-in)' : '';
     return `<option value="${esc(p.id)}"${sel ? ' selected' : ''}${(!p.installed || noModels) && !sel ? ' disabled' : ''}>${esc(toolName(p.id) + note)}</option>`;
   }).join('');
   if (!providers.some(p => p.id === tool)) toolOpts = `<option value="${esc(tool)}" selected>${esc(toolName(tool))}</option>` + toolOpts;
@@ -316,8 +340,10 @@ function renderRolesTab() {
   const addMenu = addRoleMenuOpen && unset.length
     ? `<div class="rt-add-menu">${unset.map(k => `<button type="button" class="rt-add-opt" data-add-role="${esc(k)}"><span>${esc(roleTitle(k))}</span><span>${esc(roleDescription(k))}</span></button>`).join('')}</div>`
     : '';
+  const preflightBanner = spawnPreflightBannerHtml(providerCatalog.providers);
   pane.innerHTML = `
     <p class="rt-hint">Each role: pick the <b>tool</b> that runs it, then the <b>model</b>, then <b>who pays</b>. Roles not listed here follow the Default row.</p>
+    ${preflightBanner}
     ${repoNote}
     ${['defaults', ...setRoleKeys()].map(roleRowHtml).join('')}
     <div>

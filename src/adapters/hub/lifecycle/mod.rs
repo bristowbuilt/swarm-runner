@@ -20,9 +20,9 @@ use crate::adapters::hub::types::{
     ActiveSwarm, HubError, HubEvent, RegisteredRepo, RunRecord, lock_hub, truncate_chars,
 };
 use crate::adapters::supervisor::{AttachedRunOptions, SwarmSupervisor};
-use crate::core::board::SpawnFailureSnapshot;
+use crate::core::board::{SpawnFailureSnapshot, format_spawn_blocked_summary};
 use crate::core::error::CoreError;
-use crate::core::escalation::SwarmEscalation;
+use crate::core::escalation::{EscalationCategory, EscalationStatus, SwarmEscalation};
 use crate::core::linear::SwarmLifecycleEvent;
 use crate::core::types::{MemberName, ProofTier, Seq, WorkflowMode};
 
@@ -30,7 +30,7 @@ use crate::core::types::{MemberName, ProofTier, Seq, WorkflowMode};
 #[derive(Debug, serde::Serialize)]
 pub struct RunView {
     pub title: String,
-    /// `running`, `completed`, `stopped`, `interrupted` or `failed`; `unknown` without a record.
+    /// `running`, `completed`, `paused`, `stopped`, `interrupted` or `failed`; `unknown` without a record.
     pub status: String,
     pub live: bool,
     pub elapsed_secs: i64,
@@ -446,8 +446,8 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
 
             // If shutdown_all_swarms already drained this run during daemon shutdown, preserve its
             // `interrupted` record and its worktrees so it can be resumed.
-            let finishing = was_active || summary.completed;
-            let cleanup_notice = if !finishing {
+            let finishing = was_active || summary.completed || summary.spawn_paused.is_some();
+            let cleanup_notice = if !finishing || summary.spawn_paused.is_some() {
                 None
             } else if summary.completed {
                 // The supervisor already cleaned up worktrees and merged branches on completion.
@@ -507,8 +507,73 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         run_id: &str,
         snapshot: &SpawnFailureSnapshot,
     ) -> Result<SwarmEscalation, HubError> {
-        let _ = (repo_id, run_id, snapshot);
-        todo!("T4: deduplicate and persist/promote single AwaitingUser escalation for spawn pause")
+        let (_, store) = self.open_store(repo_id)?;
+        let coord_summary = format_spawn_blocked_summary(snapshot);
+        let coord_details = format!(
+            "Member: {}\nConsecutive spawn failures: {}\nResolved executable: {}\nError: {}",
+            snapshot.member, snapshot.failures, snapshot.program_path, snapshot.error
+        );
+        let user_title = format!(
+            "Run paused: failed to launch {} ({} consecutive spawn failures)",
+            snapshot.member, snapshot.failures
+        );
+        let user_summary = format!(
+            "Swarm paused after {} consecutive process spawn failures.\n\nResolved executable: {}\nError: {}\n\nFix the CLI or PATH in Settings → Tools, then resume the run.",
+            snapshot.failures, snapshot.program_path, snapshot.error
+        );
+
+        let existing: Vec<SwarmEscalation> = store
+            .list_escalations()?
+            .into_iter()
+            .filter(|e| {
+                e.run_id == run_id
+                    && e.design_check.is_none()
+                    && e.category == EscalationCategory::UnrecoverableFailure
+            })
+            .collect();
+
+        if let Some(awaiting) = existing
+            .iter()
+            .find(|e| e.status == EscalationStatus::AwaitingUser)
+        {
+            return Ok(awaiting.clone());
+        }
+
+        if let Some(pending) = existing
+            .iter()
+            .find(|e| e.status == EscalationStatus::PendingAdvisor)
+        {
+            return match self.escalate_to_user(
+                repo_id,
+                &pending.id,
+                &user_title,
+                &user_summary,
+                &[],
+            ) {
+                Ok(promoted) => Ok(promoted),
+                Err(err) => {
+                    let current = store.get_escalation(&pending.id)?;
+                    if current.status == EscalationStatus::AwaitingUser {
+                        Ok(current)
+                    } else {
+                        Err(err)
+                    }
+                }
+            };
+        }
+
+        let created = store.create_escalation(
+            run_id,
+            "main",
+            EscalationCategory::UnrecoverableFailure,
+            &coord_summary,
+            Some(&coord_details),
+        )?;
+        self.emit(HubEvent::EscalationCreated {
+            repo_id: repo_id.to_owned(),
+            escalation: created.clone(),
+        });
+        self.escalate_to_user(repo_id, &created.id, &user_title, &user_summary, &[])
     }
 }
 
@@ -523,13 +588,29 @@ async fn finalize_swarm_run<E: TurnExecutor + 'static>(
 ) {
     let status = if summary.completed {
         "completed"
+    } else if summary.spawn_paused.is_some() {
+        "paused"
     } else {
         "stopped"
     };
-    let mut summary_text = summary.final_post.as_ref().map_or_else(
-        || format!("Swarm {status} ({} board posts).", summary.total_posts),
-        |p| p.text.clone(),
-    );
+    if let Some(ref snap) = summary.spawn_paused
+        && let Err(err) = hub.ensure_spawn_blocked_escalation(&repo_id, &run_id, snap)
+    {
+        tracing::error!(
+            repo_id,
+            run_id,
+            %err,
+            "failed to ensure single Needs You escalation for spawn-paused run"
+        );
+    }
+    let mut summary_text = if let Some(ref snap) = summary.spawn_paused {
+        format_spawn_blocked_summary(snap)
+    } else {
+        summary.final_post.as_ref().map_or_else(
+            || format!("Swarm {status} ({} board posts).", summary.total_posts),
+            |p| p.text.clone(),
+        )
+    };
     if let Some(notice) = cleanup_notice {
         summary_text = format!("{summary_text}\n\n{notice}");
     }
@@ -537,7 +618,9 @@ async fn finalize_swarm_run<E: TurnExecutor + 'static>(
     finished.finished_at_utc = Some(Utc::now().to_rfc3339());
     finished.summary.clone_from(&summary_text);
     let mut linked_pr_url = None;
-    if let Err(err) = hub.dismiss_run_design_checks(&repo_id, &run_id) {
+    if summary.spawn_paused.is_none()
+        && let Err(err) = hub.dismiss_run_design_checks(&repo_id, &run_id)
+    {
         tracing::error!(repo_id, run_id, %err, "failed to close the run's design-check cards");
     }
     if let Ok((_, store)) = hub.open_store(&repo_id) {
@@ -569,6 +652,9 @@ async fn finalize_swarm_run<E: TurnExecutor + 'static>(
         status: status.to_owned(),
     });
     hub.emit(HubEvent::ReposUpdated);
+    if summary.spawn_paused.is_some() {
+        return;
+    }
     let linear_event = if summary.completed {
         let pr_outcome = github_pr::run_post_completion_pr_hook(
             hub,

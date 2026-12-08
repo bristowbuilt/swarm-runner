@@ -263,8 +263,11 @@ pub fn stall_report(
     } else {
         diagnose_all_parked(members, &live, posts)
     };
-    // A finished run has nobody left to nudge.
-    let stuck = if swarm == StallDiagnosis::Completed {
+    // A finished or spawn-blocked run has nobody left to nudge.
+    let stuck = if matches!(
+        swarm,
+        StallDiagnosis::Completed | StallDiagnosis::SpawnBlocked { .. }
+    ) {
         Vec::new()
     } else {
         live.iter()
@@ -291,6 +294,18 @@ fn diagnose_all_parked(
     }) && last_coord_done.seq == head_seq
     {
         return StallDiagnosis::Completed;
+    }
+
+    // A run paused on repeated spawn failures must never downgrade to `NoWorkers` or `GlobalIdle`.
+    if let Some(last_non_stall) = posts.iter().rev().find(|p| !p.signals.is_stall())
+        && let Some(snap) = parse_spawn_blocked_post(&last_non_stall.text)
+    {
+        return StallDiagnosis::SpawnBlocked {
+            member: snap.member,
+            program_path: snap.program_path,
+            error: snap.error,
+            failures: snap.failures,
+        };
     }
 
     if !live.iter().any(|m| !m.name.is_coordinator()) {
@@ -370,8 +385,11 @@ pub enum SpawnFailureAction {
 
 /// Pure threshold classifier for consecutive spawn failures (`threshold` clamps to `>= 1`).
 pub fn classify_spawn_failure_threshold(consecutive: u32, threshold: u32) -> SpawnFailureAction {
-    let _ = (consecutive, threshold);
-    todo!("T4: classify consecutive spawn failures against threshold")
+    if consecutive < threshold.max(1) {
+        SpawnFailureAction::Retryable
+    } else {
+        SpawnFailureAction::PauseAndEscalate
+    }
 }
 
 /// Snapshot of the fatal process spawn failure that paused a run.
@@ -396,8 +414,13 @@ pub struct SpawnFailureTracker {
 
 impl SpawnFailureTracker {
     pub fn new(threshold: u32) -> Self {
-        let _ = threshold;
-        todo!("T4: construct SpawnFailureTracker with threshold clamped to >= 1")
+        Self {
+            threshold: threshold.max(1),
+            consecutive_spawn_failures: 0,
+            per_member_failures: BTreeMap::new(),
+            last_failure: None,
+            escalation_raised: false,
+        }
     }
 
     pub fn with_default_threshold() -> Self {
@@ -405,8 +428,12 @@ impl SpawnFailureTracker {
     }
 
     pub fn record_success(&mut self, member: &MemberName) {
-        let _ = member;
-        todo!("T4: reset consecutive spawn failure count on successful spawn/turn")
+        self.consecutive_spawn_failures = 0;
+        self.per_member_failures.remove(member);
+        if !self.is_blocked() {
+            self.escalation_raised = false;
+            self.last_failure = None;
+        }
     }
 
     pub fn record_spawn_failure(
@@ -415,38 +442,72 @@ impl SpawnFailureTracker {
         program_path: impl Into<String>,
         error: impl Into<String>,
     ) -> SpawnFailureAction {
-        let _ = (member, program_path.into(), error.into());
-        todo!("T4: record spawn failure and classify against threshold")
+        let eff_threshold = self.threshold.max(1);
+        self.consecutive_spawn_failures = self.consecutive_spawn_failures.saturating_add(1);
+        let per_member = self.per_member_failures.entry(member.clone()).or_insert(0);
+        *per_member = per_member.saturating_add(1);
+        let failures = (*per_member).max(self.consecutive_spawn_failures);
+        self.last_failure = Some(SpawnFailureSnapshot {
+            member,
+            program_path: program_path.into(),
+            error: error.into(),
+            failures,
+        });
+        classify_spawn_failure_threshold(failures, eff_threshold)
     }
 
     pub fn consecutive_failures_for(&self, member: &MemberName) -> u32 {
-        let _ = member;
-        todo!("T4: return consecutive spawn failure count for member")
+        self.per_member_failures.get(member).copied().unwrap_or(0)
     }
 
     pub fn is_blocked(&self) -> bool {
-        todo!("T4: return true when spawn failure threshold is reached")
+        let eff = self.threshold.max(1);
+        self.consecutive_spawn_failures >= eff
+            || self.per_member_failures.values().any(|&c| c >= eff)
     }
 
     pub fn blocked_snapshot(&self) -> Option<&SpawnFailureSnapshot> {
-        todo!("T4: return latest spawn failure snapshot while blocked")
+        self.is_blocked()
+            .then_some(self.last_failure.as_ref())
+            .flatten()
     }
 
     pub fn claim_escalation_once(&mut self) -> Option<SpawnFailureSnapshot> {
-        todo!("T4: claim single escalation snapshot per blocked stretch")
+        if self.escalation_raised || !self.is_blocked() {
+            return None;
+        }
+        let snapshot = self.last_failure.clone()?;
+        self.escalation_raised = true;
+        Some(snapshot)
     }
 }
 
+const SPAWN_BLOCKED_MARKER: &str = "[spawn-blocked]";
+
 /// Formats a canonical spawn-blocked summary naming member, failure count, program path, and error.
 pub fn format_spawn_blocked_summary(snapshot: &SpawnFailureSnapshot) -> String {
-    let _ = snapshot;
-    todo!("T4: format canonical spawn-blocked summary")
+    format!(
+        "{SPAWN_BLOCKED_MARKER} Paused after {} consecutive spawn failures for {} (program: {}) — error: {}",
+        snapshot.failures, snapshot.member, snapshot.program_path, snapshot.error
+    )
 }
 
 /// Parses a canonical spawn-blocked summary or escalation post back into a [`SpawnFailureSnapshot`].
 pub fn parse_spawn_blocked_post(text: &str) -> Option<SpawnFailureSnapshot> {
-    let _ = text;
-    todo!("T4: parse spawn-blocked summary or escalation post")
+    let idx = text.find(SPAWN_BLOCKED_MARKER)?;
+    let rest = text[idx + SPAWN_BLOCKED_MARKER.len()..].trim();
+    let rest = rest.strip_prefix("Paused after ")?;
+    let (failures_raw, rest) = rest.split_once(" consecutive spawn failures for ")?;
+    let failures = failures_raw.trim().parse::<u32>().ok()?;
+    let (member_raw, rest) = rest.split_once(" (program: ")?;
+    let member = MemberName::parse_any(member_raw.trim()).ok()?;
+    let (program_path, error) = rest.split_once(") — error: ")?;
+    Some(SpawnFailureSnapshot {
+        member,
+        program_path: program_path.to_owned(),
+        error: error.to_owned(),
+        failures,
+    })
 }
 
 /// Pure deterministic stall detector aware of an in-memory [`SpawnFailureTracker`].
@@ -456,6 +517,13 @@ pub fn diagnose_stall_with_spawn_state(
     recently_active: &BTreeSet<MemberName>,
     spawn_tracker: Option<&SpawnFailureTracker>,
 ) -> StallDiagnosis {
-    let _ = (members, posts, recently_active, spawn_tracker);
-    todo!("T4: diagnose stall with SpawnBlocked never downgraded to GlobalIdle")
+    if let Some(snap) = spawn_tracker.and_then(SpawnFailureTracker::blocked_snapshot) {
+        return StallDiagnosis::SpawnBlocked {
+            member: snap.member.clone(),
+            program_path: snap.program_path.clone(),
+            error: snap.error.clone(),
+            failures: snap.failures,
+        };
+    }
+    diagnose_stall_with_active(members, posts, recently_active)
 }
