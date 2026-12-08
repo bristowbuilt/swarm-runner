@@ -1136,6 +1136,62 @@ fn build_failover_chain(
     chain
 }
 
+/// Expands a Windows CLI binary name into ordered executable filename candidates using `PATHEXT`.
+///
+/// - Trims whitespace; returns an empty `Vec` for empty or whitespace-only names.
+/// - Splits `pathext` on `;`, trims whitespace, skips empty segments, and deduplicates
+///   case-insensitively while preserving first-seen order. Defaults to
+///   `[".EXE", ".CMD", ".BAT", ".COM"]` when `pathext` is `None` or has no valid entries.
+/// - If `name` already ends with one of the effective executable extensions (matched
+///   case-insensitively), returns `[trimmed_name]` without double-appending.
+/// - Otherwise returns `[format!("{trimmed_name}{ext}") for ext in effective_exts]` in order,
+///   omitting the bare extensionless name so Windows lookup never prefers npm bash shims.
+pub fn windows_executable_candidates(name: &str, pathext: Option<&str>) -> Vec<String> {
+    const DEFAULT_PATHEXT: [&str; 4] = [".EXE", ".CMD", ".BAT", ".COM"];
+
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let mut effective_exts: Vec<String> = Vec::new();
+    if let Some(raw_exts) = pathext {
+        for seg in raw_exts.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+            let normalized = if seg.starts_with('.') {
+                seg.to_owned()
+            } else {
+                format!(".{seg}")
+            };
+            if normalized.len() <= 1 {
+                continue;
+            }
+            if !effective_exts
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&normalized))
+            {
+                effective_exts.push(normalized);
+            }
+        }
+    }
+    if effective_exts.is_empty() {
+        effective_exts.extend(DEFAULT_PATHEXT.iter().map(|ext| (*ext).to_owned()));
+    }
+
+    let lower_name = trimmed.to_ascii_lowercase();
+    let already_suffixed = effective_exts.iter().any(|ext| {
+        let lower_ext = ext.to_ascii_lowercase();
+        lower_name.len() > lower_ext.len() && lower_name.ends_with(&lower_ext)
+    });
+    if already_suffixed {
+        return vec![trimmed.to_owned()];
+    }
+
+    effective_exts
+        .into_iter()
+        .map(|ext| format!("{trimmed}{ext}"))
+        .collect()
+}
+
 #[cfg(test)]
 #[path = "providers_tests.rs"]
 mod tests;

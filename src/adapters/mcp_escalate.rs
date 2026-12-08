@@ -119,11 +119,15 @@ pub(super) async fn handle_request_design_check(
         }
     };
     // The owner sees only what this capture wrote: no path (after symlinks) outside its folder.
-    let capture_dir = std::fs::canonicalize(&out_dir).map_err(|e| e.to_string())?;
+    let capture_dir =
+        crate::adapters::platform::canonicalize(&out_dir).map_err(|e| e.to_string())?;
     let outside = screenshot_flags
         .iter()
         .flat_map(|f| parse_post_signals(f).screenshots)
-        .any(|f| std::fs::canonicalize(&f.path).map_or(true, |p| !p.starts_with(&capture_dir)));
+        .any(|f| {
+            crate::adapters::platform::canonicalize(&f.path)
+                .map_or(true, |p| !p.starts_with(&capture_dir))
+        });
     if outside {
         return Err(
             "a screenshot was not inside this capture's folder, so nothing was sent to the owner"
@@ -177,7 +181,7 @@ fn copy_images_for_owner(images: &Value, out_dir: &std::path::Path) -> Result<Ve
                 idx + 1
             ));
         }
-        let real = std::fs::canonicalize(source)
+        let real = crate::adapters::platform::canonicalize(source)
             .map_err(|e| format!("image {} ({path}): {e}", idx + 1))?;
         let as_flag = ScreenshotFlag {
             path: real.to_string_lossy().into_owned(),

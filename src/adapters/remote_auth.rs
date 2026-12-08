@@ -5,7 +5,7 @@
 //! `<hub_home>/remote.json` (default `~/.swarm-runner/remote.json`) with
 //! atomic writes and `0o600` Unix permissions — NEVER inside git repositories.
 
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::net::{IpAddr, UdpSocket};
@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::adapters::platform::atomic_replace_file;
 use crate::core::remote_auth::{PairingTokenRecord, consume_pairing_token, mint_session_token};
 
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1";
@@ -373,6 +374,7 @@ fn read_remote_config_raw(path: &Path) -> Result<RemoteAccessConfig, RemoteAuthE
 fn generate_random_hex_secret() -> String {
     #[cfg(unix)]
     {
+        use std::fmt::Write as _;
         use std::io::Read;
         if let Ok(mut f) = fs::File::open("/dev/urandom") {
             let mut buf = [0u8; 32];
@@ -432,7 +434,7 @@ fn write_remote_config_atomic(
         file.sync_all()?;
         drop(file);
         enforce_owner_only_permissions(&tmp_path)?;
-        fs::rename(&tmp_path, &target)?;
+        atomic_replace_file(&tmp_path, &target)?;
         Ok(())
     })();
 
@@ -473,6 +475,10 @@ fn enforce_owner_only_permissions(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "matches the unix signature; Windows has no mode bits to set"
+)]
 fn enforce_owner_only_permissions(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }

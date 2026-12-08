@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use thiserror::Error;
 
 use crate::adapters::config::load_or_detect_project_config;
+use crate::adapters::platform::background_std_command;
 use crate::adapters::worktree_cache;
 
 #[derive(Debug, Error)]
@@ -403,7 +403,7 @@ pub fn commits_not_covered(
 /// The canonical root of the main checkout of the repository containing `path`, which may be
 /// the main checkout itself, a linked worktree, or a directory inside either.
 pub fn main_worktree_root(path: &Path) -> Result<PathBuf, GitError> {
-    let canonical = std::fs::canonicalize(path)?;
+    let canonical = crate::adapters::platform::canonicalize(path)?;
     let main = list_worktrees(&canonical)?
         .into_iter()
         .next()
@@ -411,7 +411,7 @@ pub fn main_worktree_root(path: &Path) -> Result<PathBuf, GitError> {
             cmd: "git worktree list".to_owned(),
             stderr: "no worktrees listed".to_owned(),
         })?;
-    Ok(std::fs::canonicalize(main.path)?)
+    Ok(crate::adapters::platform::canonicalize(main.path)?)
 }
 
 /// Short name of the branch checked out in `worktree`, or `None` when detached or not a repo.
@@ -697,7 +697,7 @@ fn run_git(repo: &Path, args: &[&str]) -> Result<String, GitError> {
 
 /// [`run_git`] with `env` set for this one command.
 fn run_git_env(repo: &Path, args: &[&str], env: &[(String, String)]) -> Result<String, GitError> {
-    let output = Command::new("git")
+    let output = background_std_command("git")
         .arg("-C")
         .arg(repo)
         .args(args)

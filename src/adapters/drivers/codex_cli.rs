@@ -11,6 +11,7 @@ use crate::adapters::config::default_hub_home;
 use crate::adapters::drivers::{
     ActivityEvent, TurnAttachment, TurnOutcome, TurnRequest, looks_like_quota_error,
 };
+use crate::adapters::platform::background_tokio_command;
 use crate::adapters::provider::ProviderError;
 use crate::adapters::secrets::{apply_vault_env_tokio, redact_with_vault_secrets};
 use crate::adapters::worktree_cache;
@@ -83,7 +84,7 @@ impl CodexCliDriver {
         let (program, prefix_args) = resolve_codex_binary(&req.acp_command);
         let exec_args = build_codex_exec_args(&req, swarm_exe.as_deref(), &prompt);
 
-        let mut cmd = Command::new(&program);
+        let mut cmd = background_tokio_command(&program);
         cmd.args(prefix_args)
             .args(exec_args)
             .current_dir(&req.cwd)

@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check-and-test:
+    name: Build & Test (${{ matrix.label }})
+    runs-on: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Windows
+            platform: windows-latest
+          - label: macOS
+            platform: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Verify Node.js is available for UI syntax checks
+        run: node --version
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            desktop
+
+      - name: Check formatting (root)
+        run: cargo fmt --check
+
+      - name: Check formatting (desktop)
+        run: cargo fmt --manifest-path desktop/Cargo.toml --check
+
+      - name: Clippy (root)
+        if: runner.os != 'Windows'
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Test (root)
+        if: runner.os != 'Windows'
+        run: cargo test
+
+      # ponytail: the integration suite fakes agent tools with `#!/bin/sh` scripts and Unix
+      # permissions, so Windows runs only the library, binaries, unit tests and the Windows
+      # proof suite. Port tests/it to Windows to widen this.
+      - name: Clippy (root, Windows)
+        if: runner.os == 'Windows'
+        run: cargo clippy --lib --bins --test pdd_windows_support -- -D warnings
+
+      - name: Test (root, Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --lib --bins --test pdd_windows_support
+
+      - name: Clippy (desktop)
+        run: cargo clippy --manifest-path desktop/Cargo.toml --all-targets -- -D warnings
+
+      - name: Test (desktop)
+        run: cargo test --manifest-path desktop/Cargo.toml

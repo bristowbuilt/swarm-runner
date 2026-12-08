@@ -405,7 +405,7 @@ fn resolve(path: &Path) -> PathBuf {
     let mut missing = Vec::new();
     let mut current = path;
     loop {
-        if let Ok(canonical) = std::fs::canonicalize(current) {
+        if let Ok(canonical) = crate::adapters::platform::canonicalize(current) {
             return missing
                 .iter()
                 .rev()

@@ -25,6 +25,7 @@ use crate::adapters::drivers::TurnExecutor;
 use crate::adapters::hub::{HubError, IncomingAttachment, ProviderSmokeTestRequest, SwarmHub};
 use crate::adapters::hub_integrations::build_integrations_router;
 use crate::adapters::mcp::build_mcp_router;
+use crate::adapters::platform::user_home_dir;
 use crate::adapters::remote_auth::{RemoteAuthError, now_epoch_secs};
 use crate::adapters::secrets::SecretsError;
 use crate::adapters::ui_override::{hub_page_route, ui_dir_from_env};
@@ -35,6 +36,7 @@ use crate::core::remote_auth::{
     DEFAULT_SESSION_MAX_AGE_SECS, RemoteAuthDecision, authorize_remote_request,
     build_session_cookie_header, is_loopback_ip,
 };
+use crate::core::service::expand_home_tilde;
 use crate::core::types::{ProofTier, WorkflowMode};
 use crate::core::update::UpdateCheckResult;
 use hub_web_escalations::build_escalation_router;
@@ -1096,13 +1098,10 @@ async fn forward_to_run_router<E: TurnExecutor + 'static>(
 }
 
 fn expand_tilde(raw: &str) -> PathBuf {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
+    match user_home_dir() {
+        Some(home) => PathBuf::from(expand_home_tilde(raw, &home.to_string_lossy())),
+        None => PathBuf::from(raw.trim()),
     }
-    PathBuf::from(trimmed)
 }
 
 #[cfg(test)]

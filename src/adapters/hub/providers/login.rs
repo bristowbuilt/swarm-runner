@@ -4,10 +4,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::adapters::hub::types::HubError;
+use crate::adapters::platform::{
+    augment_path_for_current_platform, background_tokio_command, user_home_dir,
+};
 use crate::adapters::providers::find_provider_binary;
 use crate::adapters::secrets::{apply_vault_env_tokio, extract_oauth_url};
 use crate::core::error::CoreError;
-use crate::core::service::augment_daemon_path;
 
 pub(super) const LOGIN_INITIAL_CAPTURE_TIMEOUT: Duration = Duration::from_secs(4);
 pub(super) const LOGIN_URL_GRACE_WINDOW: Duration = Duration::from_millis(400);
@@ -27,10 +29,7 @@ pub(super) fn resolve_provider_login_spec(
     match provider_id {
         "omp" => {
             let mut extras = Vec::new();
-            if let Some(home) = std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|p| !p.as_os_str().is_empty())
-            {
+            if let Some(home) = user_home_dir() {
                 extras.push(home.join(".bun/bin/omp"));
             }
             Ok(ProviderLoginSpec {
@@ -137,22 +136,17 @@ pub(super) fn build_login_command(
     args: &[&str],
     hub_home: &Path,
 ) -> tokio::process::Command {
-    let mut cmd = tokio::process::Command::new(bin_path);
+    let mut cmd = background_tokio_command(bin_path);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    if let Some(home) = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        let current = std::env::var("PATH").unwrap_or_default();
-        cmd.env(
-            "PATH",
-            augment_daemon_path(&current, &home.to_string_lossy()),
-        );
+    let current = std::env::var("PATH").unwrap_or_default();
+    let augmented = augment_path_for_current_platform(&current);
+    if !augmented.is_empty() {
+        cmd.env("PATH", augmented);
     }
     if provider_id != "antigravity" {
         apply_vault_env_tokio(&mut cmd, hub_home);

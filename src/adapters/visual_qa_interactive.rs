@@ -96,7 +96,8 @@ pub async fn run_interactive_qa(
     validate_api_smoke_checks(&options.api_checks)?;
 
     fs::create_dir_all(&options.out_dir)?;
-    let canonical_out = fs::canonicalize(&options.out_dir).unwrap_or(options.out_dir);
+    let canonical_out =
+        crate::adapters::platform::canonicalize(&options.out_dir).unwrap_or(options.out_dir);
 
     let _app_guard = match options
         .start_command
@@ -233,7 +234,7 @@ async fn run_playwright_capture(
 }
 
 fn spawn_app_command(command: &str, cwd: Option<&Path>) -> Result<Child, io::Error> {
-    let mut cmd = Command::new("sh");
+    let mut cmd = Command::new(crate::adapters::platform::shell_program());
     cmd.arg("-c")
         .arg(command)
         .stdin(Stdio::null())

@@ -12,6 +12,9 @@ use crate::adapters::config::default_hub_home;
 use crate::adapters::drivers::{
     ActivityEvent, TurnAttachment, TurnOutcome, TurnRequest, looks_like_quota_error,
 };
+use crate::adapters::platform::{
+    background_tokio_command, find_executable_in_path, resolve_command_for_execution, user_home_dir,
+};
 use crate::adapters::provider::ProviderError;
 use crate::adapters::secrets::{
     apply_vault_env_tokio, apply_vault_env_tokio_filtered, redact_with_vault_secrets,
@@ -166,8 +169,8 @@ pub fn antigravity_profile_dir() -> Option<PathBuf> {
             return Some(PathBuf::from(custom));
         }
     }
-    let home = std::env::var("HOME").ok()?;
-    Some(PathBuf::from(home).join(".swarm-runner/antigravity"))
+    let home = user_home_dir()?;
+    Some(home.join(".swarm-runner/antigravity"))
 }
 
 /// Ensures `~/.swarm-runner/antigravity/antigravity-acp/{settings.json,tmp}` exists.
@@ -175,7 +178,7 @@ pub fn prepare_antigravity_profile() -> std::io::Result<PathBuf> {
     let profile = antigravity_profile_dir().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            "HOME environment variable unset",
+            "user home directory (USERPROFILE/HOME) is unset",
         )
     })?;
     let acp_dir = profile.join("antigravity-acp");
@@ -201,9 +204,9 @@ pub fn antigravity_auth_ready() -> bool {
 /// into `swarm-runner`'s isolated `~/.swarm-runner/antigravity/antigravity-acp/` directory.
 /// Never writes to or modifies `~/.t3/userdata`.
 pub fn import_antigravity_token_from_t3() -> Result<PathBuf, String> {
-    let home =
-        std::env::var("HOME").map_err(|err| format!("HOME environment variable unset: {err}"))?;
-    let providers_dir = PathBuf::from(&home).join(".t3/userdata/providers/antigravity");
+    let home = user_home_dir()
+        .ok_or_else(|| "user home directory (USERPROFILE/HOME) is unset".to_owned())?;
+    let providers_dir = home.join(".t3/userdata/providers/antigravity");
     let entries = fs::read_dir(&providers_dir)
         .map_err(|err| format!("could not read {}: {err}", providers_dir.display()))?;
 
@@ -253,8 +256,9 @@ pub fn run_antigravity_login() -> Result<(), String> {
     let Some((program, args)) = cmd_vec.split_first() else {
         return Err("empty Antigravity command".to_owned());
     };
-    let mut cmd = std::process::Command::new(program);
-    cmd.args(args).arg("--login");
+    let (exec_program, exec_prefix) = resolve_command_for_execution(program.as_ref());
+    let mut cmd = std::process::Command::new(exec_program);
+    cmd.args(exec_prefix).args(args).arg("--login");
     configure_antigravity_std_env(&mut cmd, &profile);
     let status = cmd
         .status()
@@ -273,9 +277,14 @@ pub fn discover_antigravity_acp_command() -> Option<Vec<String>> {
     let profile = prepare_antigravity_profile().ok()?;
     let gemini_str = profile.to_string_lossy().to_string();
 
-    if command_on_path("agy") {
+    if let Some(agy_bin) = find_executable_in_path("agy", &[]) {
+        let program = if cfg!(windows) {
+            agy_bin.to_string_lossy().into_owned()
+        } else {
+            "agy".to_owned()
+        };
         return Some(vec![
-            "agy".to_owned(),
+            program,
             "acp".to_owned(),
             "--gemini-dir".to_owned(),
             gemini_str,
@@ -284,7 +293,7 @@ pub fn discover_antigravity_acp_command() -> Option<Vec<String>> {
         ]);
     }
 
-    let home = std::env::var("HOME").ok().map(PathBuf::from)?;
+    let home = user_home_dir()?;
     let os = match std::env::consts::OS {
         "macos" => "darwin",
         other => other,
@@ -335,7 +344,10 @@ pub fn is_antigravity_acp_command(acp_command: &[String]) -> bool {
         .and_then(|name| name.to_str())
         .unwrap_or(program)
         .to_ascii_lowercase();
-    let stem = basename.strip_suffix(".exe").unwrap_or(&basename);
+    let stem = [".exe", ".cmd", ".bat", ".com"]
+        .iter()
+        .find_map(|ext| basename.strip_suffix(ext))
+        .unwrap_or(&basename);
     matches!(stem, "agy" | "antigravity" | "antigravity-acp")
 }
 
@@ -440,7 +452,7 @@ pub(super) fn spawn_acp_child(
         });
     };
 
-    let mut cmd = Command::new(program);
+    let mut cmd = background_tokio_command(program);
     cmd.args(args)
         .current_dir(&req.cwd)
         .stdin(Stdio::piped())
@@ -490,14 +502,6 @@ fn configure_antigravity_std_env(cmd: &mut std::process::Command, profile: &Path
         .env("SSH_CONNECTION", "127.0.0.1 0 127.0.0.1 0")
         .env("PYTHONUNBUFFERED", "1")
         .env("TMPDIR", &tmp_dir);
-}
-
-fn command_on_path(bin: &str) -> bool {
-    std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("command -v {bin} >/dev/null 2>&1"))
-        .status()
-        .is_ok_and(|s| s.success())
 }
 
 pub(super) async fn initialize_acp_session(

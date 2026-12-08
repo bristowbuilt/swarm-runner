@@ -185,11 +185,11 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             return Err(HubError::AttachmentNotFound(attachment_id.to_owned()));
         }
         let repo_att_dir = self.hub_home.join("attachments").join(&repo.id);
-        let Ok(canonical_dir) = fs::canonicalize(&repo_att_dir) else {
+        let Ok(canonical_dir) = crate::adapters::platform::canonicalize(&repo_att_dir) else {
             return Err(HubError::AttachmentNotFound(attachment_id.to_owned()));
         };
         let candidate = canonical_dir.join(&att.storage_rel_path);
-        let Ok(canonical_file) = fs::canonicalize(&candidate) else {
+        let Ok(canonical_file) = crate::adapters::platform::canonicalize(&candidate) else {
             return Err(HubError::AttachmentNotFound(attachment_id.to_owned()));
         };
         if !canonical_file.starts_with(&canonical_dir) || !canonical_file.is_file() {

@@ -142,6 +142,16 @@ jobs:
         with:
           projectPath: desktop
 
+      - name: Verify Windows MSI and NSIS installers were produced
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $msi = Get-ChildItem -Path desktop/target/release/bundle/msi -Filter *.msi -ErrorAction SilentlyContinue
+          $exe = Get-ChildItem -Path desktop/target/release/bundle/nsis -Filter *.exe -ErrorAction SilentlyContinue
+          if (-not $msi) { Write-Error "Expected Windows .msi installer not found"; exit 1 }
+          if (-not $exe) { Write-Error "Expected Windows .exe (NSIS) installer not found"; exit 1 }
+          Write-Host "Built Windows installers: $($msi.Name -join ', '), $($exe.Name -join ', ')"
+
       - name: Upload desktop bundle artifacts
         uses: actions/upload-artifact@v7
         with:
@@ -215,7 +225,8 @@ jobs:
           **Swarm Runner** as a desktop app. The app holds the Hub and the command-line tool, so nothing else needs building. You still need `git` and at least one agent tool, installed and signed in (see the README).
 
           - **macOS (Apple Silicon and Intel):** download `Swarm-Runner-<version>-arm64.dmg` or `Swarm-Runner-<version>-x86_64.dmg`, open it, and drag **Swarm Runner** into **Applications**.
-          - **Linux and Windows:** the `.AppImage`, `.deb`, `.msi` and `.exe` files are built automatically and nobody has run them yet. Expect rough edges.
+          - **Windows (x64):** download and run the `.msi` or `.exe` installer. The desktop app runs an embedded local Hub over WebView2 and discovers native Windows CLIs (`git`, `claude`, `codex`, `pi`, `opencode`, `gh`, `node`) via `PATH` and `PATHEXT`. Windows installers are currently unsigned, so SmartScreen may ask you to choose **More info → Run anyway**.
+          - **Linux:** `.AppImage` and `.deb` packages are built automatically (experimental).
           - Check a download against `SHA256SUMS.txt`.
 
           EOF

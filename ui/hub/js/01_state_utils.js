@@ -61,12 +61,42 @@ function isDesktopApp() {
   return Boolean(window.__TAURI__ && window.__TAURI__.core && typeof window.__TAURI__.core.invoke === 'function');
 }
 
+function isWindowsClient() {
+  const plat = String((typeof navigator !== 'undefined' && (navigator.platform || navigator.userAgent)) || '');
+  return /Win/i.test(plat);
+}
+
+function isWindowsPath(p) {
+  const s = String(p || '').trim();
+  return /^[a-zA-Z]:[\\/]/.test(s) || /^\\\\[^\\]/.test(s) || /\.exe$/i.test(s);
+}
+
+function isWindowsDiagnostics(d) {
+  const home = String((d && d.hub_home) || '').trim();
+  const bin = String((d && d.binary_path) || '').trim();
+  if (home || bin) {
+    return isWindowsPath(home) || isWindowsPath(bin);
+  }
+  return isWindowsClient();
+}
+
 function syncDesktopUi() {
   const desktop = isDesktopApp();
+  const win = typeof diagnosticsReport !== 'undefined' && diagnosticsReport
+    ? isWindowsDiagnostics(diagnosticsReport)
+    : isWindowsClient();
   const browseBtn = $('browse-repo-btn');
   const submitBtn = $('submit-add-repo');
+  const pathInput = $('add-repo-path');
+  const diagTabBtn = document.querySelector('.settings-tabs [data-stab="diagnostics"]');
   if (browseBtn) browseBtn.style.display = desktop ? 'inline-flex' : 'none';
   if (submitBtn) submitBtn.className = desktop ? 'btn sm' : 'btn primary sm';
+  if (pathInput) {
+    pathInput.placeholder = win ? 'C:\\Users\\you\\project or ~/project' : '/path/to/repo or ~/project';
+  }
+  if (diagTabBtn) {
+    diagTabBtn.textContent = win ? 'Diagnostics' : 'Diagnostics & Daemon';
+  }
 }
 
 function esc(s) {

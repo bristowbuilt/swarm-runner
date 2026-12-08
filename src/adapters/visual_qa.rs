@@ -317,7 +317,8 @@ pub async fn run_visual_qa(options: VisualQaOptions) -> Result<VisualQaReport, V
     let validated_url = validate_visual_qa_url(&options.url)?;
 
     fs::create_dir_all(&options.out_dir)?;
-    let canonical_out = fs::canonicalize(&options.out_dir).unwrap_or(options.out_dir);
+    let canonical_out =
+        crate::adapters::platform::canonicalize(&options.out_dir).unwrap_or(options.out_dir);
 
     let node_program = resolve_node_program(options.node_bin.as_deref());
     let run_id = Uuid::new_v4();

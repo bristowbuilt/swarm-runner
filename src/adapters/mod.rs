@@ -18,6 +18,7 @@ pub mod linear;
 pub mod mcp;
 pub mod mcp_stdio;
 pub mod packs_loader;
+pub mod platform;
 pub mod provider;
 pub mod providers;
 pub mod remote_auth;

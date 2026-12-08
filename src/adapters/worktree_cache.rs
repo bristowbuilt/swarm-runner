@@ -101,7 +101,8 @@ pub fn warmer_links(repo: &Path, worktree_dir: &Path) -> Vec<&'static str> {
             let Ok(target) = fs::read_link(worktree_dir.join(rel_path)) else {
                 return false;
             };
-            fs::canonicalize(repo.join(rel_path)).is_ok_and(|src| src == target)
+            crate::adapters::platform::canonicalize(repo.join(rel_path))
+                .is_ok_and(|src| src == target)
                 && is_git_ignored(repo, rel_path)
                 && !Command::new("git")
                     .arg("-C")
@@ -206,7 +207,7 @@ fn warm_single_cache(
         return WarmCacheStrategy::Skipped;
     }
 
-    let canonical_src = fs::canonicalize(&src).unwrap_or(src);
+    let canonical_src = crate::adapters::platform::canonicalize(&src).unwrap_or(src);
 
     if allow_apfs_clone && try_apfs_cow_clone(&canonical_src, &dst) {
         return WarmCacheStrategy::ApfsClone;

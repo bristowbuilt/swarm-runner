@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::adapters::platform::atomic_replace_file;
+pub use crate::adapters::platform::user_home_dir;
 pub use crate::core::checks::{BlastRadiusConfig, BoundaryConfig, ContractSpec};
 pub use crate::core::providers::{
     FailoverConfig, ModelsConfig, ModelsConfigSource, RoleModelTarget,
@@ -27,7 +29,7 @@ pub enum ConfigError {
     #[error("failed to parse TOML '{path}': {source}")]
     Parse {
         path: PathBuf,
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
     #[error("failed to serialize TOML config: {source}")]
     Serialize { source: toml::ser::Error },
@@ -104,13 +106,10 @@ impl Default for RatchetConfig {
 }
 
 fn default_exclude_dirs() -> Vec<String> {
-    vec![
-        "target".to_owned(),
-        "node_modules".to_owned(),
-        ".git".to_owned(),
-        ".repos".to_owned(),
-        "dist".to_owned(),
-    ]
+    ["target", "node_modules", ".git", ".repos", "dist"]
+        .into_iter()
+        .map(ToOwned::to_owned)
+        .collect()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -169,7 +168,7 @@ pub fn load_or_detect_project_config(target: &Path) -> Result<ProjectConfig, Con
             let mut cfg: ProjectConfig =
                 toml::from_str(&raw).map_err(|source| ConfigError::Parse {
                     path: path.clone(),
-                    source,
+                    source: Box::new(source),
                 })?;
             if cfg.project.jigs.is_empty() {
                 cfg.project.jigs = detect_jigs(target);
@@ -194,9 +193,9 @@ pub fn default_hub_home() -> PathBuf {
             return PathBuf::from(custom);
         }
     }
-    std::env::var("HOME").map_or_else(
-        |_| PathBuf::from(".swarm-runner"),
-        |h| PathBuf::from(h).join(".swarm-runner"),
+    user_home_dir().map_or_else(
+        || PathBuf::from(".swarm-runner"),
+        |h| h.join(".swarm-runner"),
     )
 }
 
@@ -285,7 +284,7 @@ pub fn save_global_models_config(
         });
     }
 
-    if let Err(source) = fs::rename(&tmp_path, &final_path) {
+    if let Err(source) = atomic_replace_file(&tmp_path, &final_path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(ConfigError::Write {
             path: final_path,
@@ -307,7 +306,7 @@ fn read_models_toml(path: &Path) -> Result<ModelsConfig, ConfigError> {
     })?;
     let cfg: ModelsConfig = toml::from_str(&raw).map_err(|source| ConfigError::Parse {
         path: path.to_path_buf(),
-        source,
+        source: Box::new(source),
     })?;
     cfg.validate()
         .map_err(|reason| ConfigError::Invalid { reason })?;
