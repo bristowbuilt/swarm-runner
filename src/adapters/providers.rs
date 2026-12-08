@@ -24,6 +24,9 @@ use crate::core::providers::{
 /// Per-subprocess probe timeout so `GET /api/providers` stays fast even if a CLI hangs.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Dedicated timeout for spawn preflight checks so cold launches do not false-alarm.
+pub const PREFLIGHT_TIMEOUT: Duration = PROBE_TIMEOUT;
+
 /// Shared effective `ModelsConfig` resolver used across Hub Settings API, Hub Advisor,
 /// `SwarmBroker`, and CLI commands.
 ///
@@ -996,6 +999,18 @@ impl SpawnPreflightOutcome {
     }
 }
 
+/// Resolves an actionable spawn-failure fix hint from optional `provider` and `driver` labels,
+/// falling back to a generic reinstall/PATH hint when neither identifies a known provider.
+pub fn resolve_spawn_fix_hint(
+    provider: Option<&str>,
+    driver: Option<&str>,
+    resolved_path: &Path,
+    error: &str,
+) -> String {
+    let _ = (provider, driver, resolved_path, error);
+    todo!("consolidate provider/driver lookup with generic fallback for unknown providers")
+}
+
 /// Derives an actionable fix hint for a provider spawn-preflight error and resolved executable path.
 pub fn spawn_preflight_fix_hint(provider: ProviderId, resolved_path: &Path, error: &str) -> String {
     let lower = error.to_ascii_lowercase();
@@ -1091,6 +1106,9 @@ pub fn evaluate_provider_preflight(
     }
 }
 
+/// User-facing error string when the blocking spawn-preflight task is cancelled.
+pub const PREFLIGHT_CANCELLED_ERROR: &str = "spawn preflight task cancelled";
+
 async fn run_spawn_preflight_async(
     provider: ProviderId,
     program: PathBuf,
@@ -1101,7 +1119,7 @@ async fn run_spawn_preflight_async(
     tokio::task::spawn_blocking(move || run_spawn_preflight(provider, &program, &vault))
         .await
         .unwrap_or_else(|_| {
-            let error = "spawn preflight task cancelled".to_owned();
+            let error = PREFLIGHT_CANCELLED_ERROR.to_owned();
             let fix_hint = spawn_preflight_fix_hint(provider, &fallback_path, &error);
             SpawnPreflightOutcome::Failed {
                 resolved_path: fallback_path,
