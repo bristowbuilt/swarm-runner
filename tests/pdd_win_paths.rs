@@ -312,6 +312,7 @@ fn inv_wp2_load_repos_file_skips_canonicalize_and_survives_readonly_save_failure
     // 2. Non-fatal migration save: read-only Hub dir must still return cleaned repos.
     let ro_dir = tmp.path().join("readonly_hub");
     fs::create_dir_all(&ro_dir).expect("mkdir ro_dir");
+    fs::write(ro_dir.join("user.md"), "# user\n").expect("seed user.md");
     let ro_repos = ro_dir.join("repos.json");
     write_repos_json(
         &ro_repos,
