@@ -27,6 +27,8 @@ use swarm_runner::adapters::remote_auth::{read_remote_config, validate_bind_addr
 use swarm_runner::adapters::service::{
     install_service, install_service_with_bind, restart_service, service_status, uninstall_service,
 };
+use swarm_runner::adapters::win_job::{HubPidGuard, HubProcessGroup, wait_for_shutdown_signal};
+use swarm_runner::cli::stop::hub_shutdown_router;
 use swarm_runner::core::desktop::{
     DEFAULT_HUB_PORT, DaemonMode, DeepLinkTarget, DesktopNotification, HealthProbeOutcome,
     StartupDecision, TraySummary, loopback_base_url, resolve_embedded_endpoint,
@@ -85,20 +87,64 @@ impl EmbeddedServerHandle {
     /// wired to a graceful shutdown channel so real TCP peer IPs (`ConnectInfo<SocketAddr>`) are
     /// always attached for `remote_auth_and_host_guard`.
     pub fn spawn(listener: TcpListener, router: axum::Router) -> Self {
+        Self::spawn_inner(listener, router, None, None)
+    }
+
+    /// Spawns the embedded HTTP server with an additional external shutdown trigger (such as
+    /// `POST /api/system/shutdown`) and callback invoked when that trigger fires.
+    pub fn spawn_with_shutdown<F>(
+        listener: TcpListener,
+        router: axum::Router,
+        shutdown_trigger: Arc<tokio::sync::Notify>,
+        on_trigger: F,
+    ) -> Self
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        Self::spawn_inner(
+            listener,
+            router,
+            Some(shutdown_trigger),
+            Some(Box::new(on_trigger)),
+        )
+    }
+
+    fn spawn_inner(
+        listener: TcpListener,
+        router: axum::Router,
+        shutdown_trigger: Option<Arc<tokio::sync::Notify>>,
+        on_trigger: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Self {
         let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+        let shutdown_tx_for_trigger = shutdown_tx.clone();
         let server_task = tokio::spawn(async move {
             let server = axum::serve(
                 listener,
                 router.into_make_service_with_connect_info::<SocketAddr>(),
             )
             .with_graceful_shutdown(async move {
-                if *shutdown_rx.borrow() {
-                    return;
-                }
-                while shutdown_rx.changed().await.is_ok() {
+                let wait_watch = async {
                     if *shutdown_rx.borrow() {
-                        break;
+                        return;
                     }
+                    while shutdown_rx.changed().await.is_ok() {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                };
+                if let Some(trigger) = shutdown_trigger {
+                    tokio::select! {
+                        () = wait_watch => {}
+                        () = trigger.notified() => {
+                            if let Some(cb) = on_trigger {
+                                cb();
+                            }
+                            let _ = shutdown_tx_for_trigger.send(true);
+                        }
+                    }
+                } else {
+                    wait_watch.await;
                 }
             });
             if let Err(err) = server.await {
@@ -138,12 +184,14 @@ impl EmbeddedServerHandle {
 }
 
 /// Active embedded Hub + HTTP server + monitor tasks that must be torn down together before
-/// handing off port `7742` to `launchd`.
+/// handing off port `7742` to `launchd` or exiting cleanly.
 #[derive(Debug)]
 struct EmbeddedSessionHandle<E: TurnExecutor + 'static = MultiDriverExecutor> {
     hub: Arc<SwarmHub<E>>,
     server: EmbeddedServerHandle,
     monitor_task: Option<tokio::task::JoinHandle<()>>,
+    pid_guard: Option<HubPidGuard>,
+    _process_group: HubProcessGroup,
 }
 
 impl<E: TurnExecutor + 'static> EmbeddedSessionHandle<E> {
@@ -152,6 +200,8 @@ impl<E: TurnExecutor + 'static> EmbeddedSessionHandle<E> {
             hub,
             server,
             monitor_task,
+            pid_guard,
+            _process_group,
         } = self;
         // Stop in-process supervisors/drivers and mark active runs `interrupted` before releasing
         // the port so they never get orphaned against the new launchd daemon (same as CLI shutdown).
@@ -166,7 +216,28 @@ impl<E: TurnExecutor + 'static> EmbeddedSessionHandle<E> {
             monitor.abort();
             let _ = monitor.await;
         }
+        drop(pid_guard);
     }
+}
+
+async fn shutdown_embedded_session(app: &AppHandle) {
+    let shared = app.state::<SharedDesktopState>();
+    let prior_embedded = {
+        let mut slot = shared.embedded_session.lock().await;
+        slot.take()
+    };
+    if let Some(embedded_handle) = prior_embedded {
+        embedded_handle.shutdown().await;
+    }
+}
+
+struct StartedEmbeddedHub {
+    base_url: String,
+    hub: Arc<SwarmHub<MultiDriverExecutor>>,
+    server: EmbeddedServerHandle,
+    pid_guard: Option<HubPidGuard>,
+    process_group: HubProcessGroup,
+    http_shutdown_rx: tokio::sync::oneshot::Receiver<()>,
 }
 
 /// Managed shared state registered on Tauri's application container.
@@ -198,27 +269,22 @@ struct TrayHandles {
 
 /// Active Hub backing session: either attached to a running local daemon or embedded in-process.
 enum HubSession {
-    Attached {
-        base_url: String,
-    },
-    Embedded {
-        base_url: String,
-        hub: Arc<SwarmHub<MultiDriverExecutor>>,
-        server: EmbeddedServerHandle,
-    },
+    Attached { base_url: String },
+    Embedded(StartedEmbeddedHub),
 }
 
 impl HubSession {
     const fn daemon_mode(&self) -> DaemonMode {
         match self {
             Self::Attached { .. } => DaemonMode::Attached,
-            Self::Embedded { .. } => DaemonMode::Embedded,
+            Self::Embedded(_) => DaemonMode::Embedded,
         }
     }
 
     fn base_url(&self) -> &str {
         match self {
-            Self::Attached { base_url } | Self::Embedded { base_url, .. } => base_url,
+            Self::Attached { base_url } => base_url,
+            Self::Embedded(started) => &started.base_url,
         }
     }
 }
@@ -375,24 +441,26 @@ pub async fn wait_for_daemon_health(
     }
 }
 
-async fn start_embedded_hub(
-    preferred_port: u16,
-) -> Result<
-    (
-        String,
-        Arc<SwarmHub<MultiDriverExecutor>>,
-        EmbeddedServerHandle,
-    ),
-    String,
-> {
+async fn start_embedded_hub(preferred_port: u16) -> Result<StartedEmbeddedHub, String> {
+    let process_group = HubProcessGroup::install_kill_on_close();
     let (listener, endpoint) = bind_embedded_listener(preferred_port).await?;
+    let hub_home = default_hub_home();
     let hub = Arc::new(
-        SwarmHub::open(default_hub_home(), Arc::new(MultiDriverExecutor::new()))
+        SwarmHub::open(hub_home.clone(), Arc::new(MultiDriverExecutor::new()))
             .map_err(|err| format!("failed to open embedded SwarmHub: {err}"))?,
     );
+    let pid_guard = match HubPidGuard::create(&hub_home, std::process::id()) {
+        Ok(guard) => Some(guard),
+        Err(err) => {
+            warn!("failed to write embedded hub.pid: {err}");
+            None
+        }
+    };
     let base_url = endpoint.base_url.clone();
     hub.set_base_url(base_url.clone());
-    let router = build_hub_router(Arc::clone(&hub));
+    let shutdown_trigger = Arc::new(tokio::sync::Notify::new());
+    let router = build_hub_router(Arc::clone(&hub))
+        .merge(hub_shutdown_router(Arc::clone(&shutdown_trigger)));
     if endpoint.used_fallback_port {
         warn!(
             preferred_port = endpoint.preferred_port,
@@ -402,8 +470,22 @@ async fn start_embedded_hub(
     } else {
         info!(%base_url, "started embedded SwarmHub server");
     }
-    let server = EmbeddedServerHandle::spawn(listener, router);
-    Ok((base_url, hub, server))
+    let (http_shutdown_tx, http_shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let hub_for_trigger = Arc::clone(&hub);
+    let server =
+        EmbeddedServerHandle::spawn_with_shutdown(listener, router, shutdown_trigger, move || {
+            info!("embedded SwarmHub HTTP shutdown requested; shutting down active swarms");
+            hub_for_trigger.shutdown_all_swarms();
+            let _ = http_shutdown_tx.send(());
+        });
+    Ok(StartedEmbeddedHub {
+        base_url,
+        hub,
+        server,
+        pid_guard,
+        process_group,
+        http_shutdown_rx,
+    })
 }
 
 async fn boot_or_attach_hub(
@@ -417,14 +499,22 @@ async fn boot_or_attach_hub(
             Ok(HubSession::Attached { base_url })
         }
         StartupDecision::Embed { preferred_port } => {
-            let (base_url, hub, server) = start_embedded_hub(preferred_port).await?;
-            Ok(HubSession::Embedded {
-                base_url,
-                hub,
-                server,
-            })
+            let started = start_embedded_hub(preferred_port).await?;
+            Ok(HubSession::Embedded(started))
         }
     }
+}
+
+fn spawn_http_shutdown_watcher(
+    app: AppHandle,
+    http_shutdown_rx: tokio::sync::oneshot::Receiver<()>,
+) {
+    tokio::spawn(async move {
+        if http_shutdown_rx.await.is_ok() {
+            shutdown_embedded_session(&app).await;
+            app.exit(0);
+        }
+    });
 }
 
 async fn bind_embedded_listener(
@@ -647,7 +737,11 @@ fn handle_tray_menu_event(
         }
         MENU_ID_QUIT => {
             info!("explicit Quit selected from tray menu");
-            app.exit(0);
+            let app_clone = app.clone();
+            tauri::async_runtime::spawn(async move {
+                shutdown_embedded_session(&app_clone).await;
+                app_clone.exit(0);
+            });
         }
         _ => {}
     }
@@ -829,7 +923,14 @@ async fn complete_embedded_to_launchd_handoff(
 async fn restore_embedded_after_handoff_failure(app: &AppHandle, item: &CheckMenuItem<tauri::Wry>) {
     let _ = item.set_checked(false);
     match start_embedded_hub(DEFAULT_HUB_PORT).await {
-        Ok((base_url, hub, server)) => {
+        Ok(StartedEmbeddedHub {
+            base_url,
+            hub,
+            server,
+            pid_guard,
+            process_group,
+            http_shutdown_rx,
+        }) => {
             let shared = app.state::<SharedDesktopState>();
             let updated_summary = shared.runtime.lock().map_or_else(
                 |_| swarm_runner::core::desktop::summarize_tray(&[], DaemonMode::Embedded),
@@ -853,7 +954,11 @@ async fn restore_embedded_after_handoff_failure(app: &AppHandle, item: &CheckMen
                 hub,
                 server,
                 monitor_task,
+                pid_guard,
+                _process_group: process_group,
             });
+            drop(slot);
+            spawn_http_shutdown_watcher(app.clone(), http_shutdown_rx);
             if let Err(err) = reload_main_window_url(app, &base_url) {
                 warn!("failed reloading main window onto restored embedded Hub: {err}");
             }
@@ -1162,7 +1267,14 @@ async fn initialize_desktop_session(startup_app: AppHandle, startup_handles: Tra
                 run_attached_monitor(client, base_url, monitor_app, monitor_handles).await;
             });
         }
-        HubSession::Embedded { hub, server, .. } => {
+        HubSession::Embedded(StartedEmbeddedHub {
+            hub,
+            server,
+            pid_guard,
+            process_group,
+            http_shutdown_rx,
+            ..
+        }) => {
             let shutdown_rx = server.subscribe_shutdown();
             let monitor_app = startup_app.clone();
             let monitor_handles = startup_handles.clone();
@@ -1175,7 +1287,11 @@ async fn initialize_desktop_session(startup_app: AppHandle, startup_handles: Tra
                 hub,
                 server,
                 monitor_task: Some(monitor_task),
+                pid_guard,
+                _process_group: process_group,
             });
+            drop(slot);
+            spawn_http_shutdown_watcher(startup_app.clone(), http_shutdown_rx);
         }
     }
 }
@@ -1189,6 +1305,8 @@ pub fn run() -> Result<(), String> {
         )
         .with_writer(std::io::stderr)
         .try_init();
+
+    let _process_group = HubProcessGroup::install_kill_on_close();
 
     let initial_url = loopback_base_url(DEFAULT_HUB_PORT);
     let shared_state = SharedDesktopState::new(DaemonMode::Embedded, initial_url);
@@ -1239,6 +1357,14 @@ pub fn run() -> Result<(), String> {
             let tray_handles = build_tray(&app_handle, &initial_summary)
                 .map_err(|err| -> Box<dyn std::error::Error> { err.into() })?;
             app.manage(tray_handles.clone());
+
+            let signal_app = app_handle.clone();
+            tauri::async_runtime::spawn(async move {
+                wait_for_shutdown_signal().await;
+                info!("desktop shutdown signal received; shutting down embedded Hub");
+                shutdown_embedded_session(&signal_app).await;
+                signal_app.exit(0);
+            });
 
             tauri::async_runtime::spawn(initialize_desktop_session(app_handle, tray_handles));
             Ok(())
@@ -1577,6 +1703,8 @@ mod tests {
             hub: Arc::clone(&hub),
             server,
             monitor_task: Some(monitor_task),
+            pid_guard: None,
+            _process_group: super::HubProcessGroup::install_kill_on_close(),
         };
         session.shutdown().await;
 
@@ -1672,6 +1800,43 @@ mod tests {
 
         std::fs::write(remote_config_path(&hub_home), "{not-valid-json")?;
         assert_eq!(resolve_launchd_bind_override(&hub_home), None);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn embedded_server_stops_cleanly_via_loopback_hub_shutdown_router()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _guard = port_rebind_test_lock().lock().await;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let port = listener.local_addr()?.port();
+        let trigger = Arc::new(tokio::sync::Notify::new());
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let router = Router::new()
+            .route(
+                "/health",
+                get(|| async { Json(json!({ "status": "ok", "service": "swarm-runner-hub" })) }),
+            )
+            .merge(swarm_runner::cli::stop::hub_shutdown_router(Arc::clone(
+                &trigger,
+            )));
+        let server =
+            EmbeddedServerHandle::spawn_with_shutdown(listener, router, trigger, move || {
+                let _ = tx.send(());
+            });
+        let mut shutdown_rx = server.subscribe_shutdown();
+
+        let client = reqwest::Client::builder().no_proxy().build()?;
+        let resp = client
+            .post(format!("http://127.0.0.1:{port}/api/system/shutdown"))
+            .send()
+            .await?;
+        assert!(resp.status().is_success());
+        tokio::time::timeout(Duration::from_secs(2), rx).await??;
+        let _ = tokio::time::timeout(Duration::from_secs(2), shutdown_rx.wait_for(|v| *v)).await?;
+
+        server.shutdown(Duration::from_secs(1)).await;
+        let rebound = TcpListener::bind(("127.0.0.1", port)).await?;
+        drop(rebound);
         Ok(())
     }
 }

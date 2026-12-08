@@ -32,6 +32,9 @@ uuid = { version = "1.16", features = ["v4"] }
 proptest = "1.6"
 tempfile = "3.19"
 
+[target.'cfg(windows)'.dependencies]
+win32job = "2.1"
+
 [lints.rust]
 missing_debug_implementations = "warn"
 redundant_imports = "deny"

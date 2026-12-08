@@ -199,7 +199,7 @@ fn is_loopback_origin(raw: &str) -> bool {
     parse_origin_authority(raw).is_some_and(|auth| is_loopback_authority(&auth))
 }
 
-fn check_loopback_host_and_origin(headers: &HeaderMap) -> Option<Response> {
+pub fn check_loopback_host_and_origin(headers: &HeaderMap) -> Option<Response> {
     for host_val in headers.get_all(header::HOST) {
         let Ok(raw) = host_val.to_str() else {
             return Some((StatusCode::FORBIDDEN, "forbidden host").into_response());
