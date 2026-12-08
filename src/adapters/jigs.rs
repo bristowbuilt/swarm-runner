@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::Path;
+use std::process::Command;
 
 use ignore::WalkBuilder;
 use serde::{Deserialize, Serialize};
@@ -7,7 +8,6 @@ use serde::{Deserialize, Serialize};
 use crate::adapters::config::ProjectConfig;
 use crate::adapters::git;
 use crate::adapters::packs_loader::PacksLoader;
-use crate::adapters::platform::find_executable_in_path;
 use crate::core::check_mode::CheckMode;
 use crate::core::checks::{
     BlastRadiusFootprint, SourceFile, StaticFinding, check_blast_radius_ratchet,
@@ -516,7 +516,11 @@ pub fn run_doctor_checks(config: &ProjectConfig) -> Vec<ToolCheck> {
 }
 
 fn probe_tool(tool: &str, required_for: &str) -> ToolCheck {
-    let available = find_executable_in_path(tool, &[]).is_some();
+    let available = Command::new("sh")
+        .arg("-c")
+        .arg(format!("command -v {tool} >/dev/null 2>&1"))
+        .status()
+        .is_ok_and(|s| s.success());
     ToolCheck {
         tool: tool.to_owned(),
         available,
