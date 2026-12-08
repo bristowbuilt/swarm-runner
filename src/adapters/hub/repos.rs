@@ -226,7 +226,14 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
 
     pub fn open_store(&self, repo_id: &str) -> Result<(RegisteredRepo, AdvisorStore), HubError> {
         let repo = self.get_repo(repo_id)?;
-        let store = AdvisorStore::open(Path::new(&repo.path))?;
+        let repo_path = Path::new(&repo.path);
+        if !repo_path.is_absolute() || !repo_path.is_dir() {
+            return Err(HubError::InvalidPath(format!(
+                "'{}' is not an existing directory",
+                repo_path.display()
+            )));
+        }
+        let store = AdvisorStore::open(repo_path)?;
         Ok((repo, store))
     }
 
@@ -257,12 +264,69 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
     }
 }
 
+impl RegisteredRepo {
+    /// Purely strips a Windows `\\?\<drive>:\` verbatim disk prefix while preserving
+    /// `\\?\UNC\...` network paths and Unix paths untouched.
+    pub fn normalize_stored_path(raw: &str) -> String {
+        match raw.strip_prefix(r"\\?\") {
+            Some(rest)
+                if rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                    && rest.as_bytes().get(1) == Some(&b':') =>
+            {
+                rest.to_owned()
+            }
+            _ => raw.to_owned(),
+        }
+    }
+
+    /// Loads `repos.json`, normalizing any legacy `\\?\<drive>:\` verbatim paths (reusing
+    /// `platform::canonicalize` when the path exists on disk) and persisting the migrated file
+    /// back to disk while preserving every entry's existing `id`.
+    pub fn load_repos_file(path: &Path) -> Result<Vec<Self>, HubError> {
+        load_repos_file(path)
+    }
+}
+
 pub(super) fn load_repos_file(path: &Path) -> Result<Vec<RegisteredRepo>, HubError> {
     if !path.is_file() {
         return Ok(Vec::new());
     }
     let raw = fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&raw)?)
+    let parsed: Vec<RegisteredRepo> = serde_json::from_str(&raw)?;
+    let mut migrated = false;
+    let mut seen_paths = std::collections::HashSet::new();
+    let mut normalized_repos = Vec::with_capacity(parsed.len());
+
+    for mut repo in parsed {
+        let stripped = RegisteredRepo::normalize_stored_path(&repo.path);
+        let stripped_path = Path::new(&stripped);
+        let normalized = if stripped_path.is_absolute() && stripped_path.is_dir() {
+            crate::adapters::platform::canonicalize(stripped_path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or(stripped)
+        } else {
+            stripped
+        };
+        if normalized != repo.path {
+            repo.path = normalized;
+            migrated = true;
+        }
+        let dedup_key = if cfg!(windows) {
+            repo.path.to_ascii_lowercase()
+        } else {
+            repo.path.clone()
+        };
+        if seen_paths.insert(dedup_key) {
+            normalized_repos.push(repo);
+        } else {
+            migrated = true;
+        }
+    }
+
+    if migrated {
+        save_repos_file(path, &normalized_repos)?;
+    }
+    Ok(normalized_repos)
 }
 
 fn save_repos_file(path: &Path, repos: &[RegisteredRepo]) -> Result<(), HubError> {
@@ -281,4 +345,46 @@ fn run_git_capture(repo_root: &Path, args: &[&str]) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&out.stdout).trim_end().to_owned())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, reason = "unit test assertions fail loudly")]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn load_repos_file_deduplicates_normalized_paths_preserving_first_id() {
+        let tmp = TempDir::new().expect("tempdir");
+        let repos_path = tmp.path().join("repos.json");
+        let seeded = vec![
+            RegisteredRepo {
+                id: "first-legacy-id".to_owned(),
+                name: "app".to_owned(),
+                path: r"\\?\C:\Users\me\repo".to_owned(),
+                added_at_utc: "2026-12-01T00:00:00Z".to_owned(),
+            },
+            RegisteredRepo {
+                id: "second-dup-id".to_owned(),
+                name: "app".to_owned(),
+                path: r"C:\Users\me\repo".to_owned(),
+                added_at_utc: "2026-12-02T00:00:00Z".to_owned(),
+            },
+        ];
+        fs::write(
+            &repos_path,
+            serde_json::to_string_pretty(&seeded).expect("json"),
+        )
+        .expect("write");
+
+        let loaded = RegisteredRepo::load_repos_file(&repos_path).expect("load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "first-legacy-id");
+        assert_eq!(loaded[0].path, r"C:\Users\me\repo");
+
+        let persisted: Vec<RegisteredRepo> =
+            serde_json::from_str(&fs::read_to_string(&repos_path).expect("read")).expect("parse");
+        assert_eq!(persisted, loaded);
+    }
 }

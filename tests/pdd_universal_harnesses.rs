@@ -436,7 +436,8 @@ fn inv_u1_embedded_rust_jig_executes_with_three_way_exit_semantics() {
     assert_eq!(fail_step.status, CheckStatus::CodeFailure);
     assert_eq!(fail_report.status, CheckStatus::CodeFailure);
 
-    // Case C: Invalid --base commit -> jig:rust executes and returns MissingTool/config error (exit 2).
+    // Case C: Invalid --base commit -> jig:rust exits 2 with a harness/arg fault (CodeFailure),
+    // while the overall suite still reports MissingTool via the git-base precheck.
     init_temp_git_repo(&pass_crate);
     let bad_base_report = run_check_suite(
         &pass_crate,
@@ -456,7 +457,7 @@ fn inv_u1_embedded_rust_jig_executes_with_three_way_exit_semantics() {
         "unresolvable --base commit must yield exit 2 from embedded rust jig; output:\n{}",
         bad_base_step.output
     );
-    assert_eq!(bad_base_step.status, CheckStatus::MissingTool);
+    assert_eq!(bad_base_step.status, CheckStatus::CodeFailure);
     assert_eq!(bad_base_report.status, CheckStatus::MissingTool);
 }
 
