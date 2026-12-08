@@ -144,7 +144,7 @@ async fn inv_a5_live_refusal_guards_mutate_nothing_and_allow_merged_overlap() {
         assert_eq!(b.status, expected_status, "{label}: brief status mutated");
     };
 
-    let checks: Vec<(&str, &str, Option<Vec<String>>, BriefStatus, bool)> = vec![
+    let checks = vec![
         (
             "overlap unmerged",
             &overlap_brief.id,
