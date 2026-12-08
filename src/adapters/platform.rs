@@ -42,42 +42,34 @@ fn user_home_dir_from_env(
     homedrive: Option<&OsStr>,
     homepath: Option<&OsStr>,
 ) -> Option<PathBuf> {
-    let non_empty = |val: Option<&OsStr>| -> Option<PathBuf> {
-        let raw = val?;
-        if raw.to_string_lossy().trim().is_empty() {
-            None
-        } else {
-            Some(PathBuf::from(raw))
-        }
+    let non_empty = |val: Option<&OsStr>| {
+        val.filter(|r| !r.to_string_lossy().trim().is_empty())
+            .map(PathBuf::from)
     };
-
-    if is_windows {
-        if let Some(dir) = non_empty(userprofile).or_else(|| non_empty(home)) {
-            return Some(dir);
-        }
-        if let (Some(drive), Some(path)) = (homedrive, homepath) {
-            let mut combined = drive.to_os_string();
-            combined.push(path);
-            if !combined.to_string_lossy().trim().is_empty() {
-                return Some(PathBuf::from(combined));
-            }
-        }
-        None
-    } else {
-        non_empty(home)
+    if !is_windows {
+        return non_empty(home);
     }
+    non_empty(userprofile)
+        .or_else(|| non_empty(home))
+        .or_else(|| {
+            let mut combined = homedrive?.to_os_string();
+            combined.push(homepath?);
+            non_empty(Some(combined.as_os_str()))
+        })
 }
 
-#[cfg(windows)]
 fn windows_env_dir(key: &str) -> Option<PathBuf> {
-    std::env::var_os(key)
-        .filter(|v| !v.to_string_lossy().trim().is_empty())
-        .map(PathBuf::from)
-}
-
-#[cfg(not(windows))]
-fn windows_env_dir(_key: &str) -> Option<PathBuf> {
-    None
+    #[cfg(windows)]
+    {
+        std::env::var_os(key)
+            .filter(|v| !v.to_string_lossy().trim().is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = key;
+        None
+    }
 }
 
 /// Returns `%APPDATA%` on Windows when set and non-empty, or `None` on non-Windows platforms.
@@ -91,57 +83,71 @@ pub fn user_local_appdata_dir() -> Option<PathBuf> {
 }
 
 /// Pure-inputs helper that augments `PATH` for the requested platform, including
-/// `%APPDATA%\npm` in the Windows input `PATH` before calling [`augment_path_for_platform`].
+/// `%APPDATA%\npm`, `C:\Program Files\nodejs`, and `C:\Program Files\Git\cmd` on Windows.
 pub fn augment_path_with_windows_appdata(
     current_path: &str,
     home_dir: Option<&str>,
     appdata_dir: Option<&str>,
     is_windows: bool,
 ) -> String {
-    if is_windows {
-        let mut effective = current_path.to_owned();
-        if let Some(appdata) = appdata_dir.map(str::trim).filter(|s| !s.is_empty()) {
-            let npm_dir = format!(r"{}\npm", appdata.trim_end_matches(['\\', '/']));
-            if !effective.trim().is_empty() {
-                effective.push(';');
-            }
-            effective.push_str(&npm_dir);
-        }
-        augment_path_for_platform(&effective, home_dir.unwrap_or(""), true)
-    } else {
-        match home_dir.map(str::trim).filter(|s| !s.is_empty()) {
+    if !is_windows {
+        return match home_dir.map(str::trim).filter(|s| !s.is_empty()) {
             Some(home) => augment_path_for_platform(current_path, home, false),
             None => current_path.to_owned(),
-        }
+        };
     }
+    let mut parts: Vec<String> = Vec::new();
+    if !current_path.trim().is_empty() {
+        parts.push(current_path.to_owned());
+    }
+    if let Some(appdata) = appdata_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!(r"{}\npm", appdata.trim_end_matches(['\\', '/'])));
+    }
+    parts.push(r"C:\Program Files\nodejs".to_owned());
+    parts.push(r"C:\Program Files\Git\cmd".to_owned());
+    augment_path_for_platform(&parts.join(";"), home_dir.unwrap_or(""), true)
 }
 
 /// Augments `current_path` for the host OS using [`user_home_dir`] and (on Windows)
-/// `%APPDATA%\npm`.
+/// `%APPDATA%\npm`, Node, and Git directories.
 pub fn augment_path_for_current_platform(current_path: &str) -> String {
-    let home = user_home_dir();
-    let appdata = user_appdata_dir();
-    let home_str = home.as_ref().map(|p| p.to_string_lossy());
-    let appdata_str = appdata.as_ref().map(|p| p.to_string_lossy());
+    let (home, appdata) = (user_home_dir(), user_appdata_dir());
     augment_path_with_windows_appdata(
         current_path,
-        home_str.as_deref(),
-        appdata_str.as_deref(),
+        home.as_ref().map(|p| p.to_string_lossy()).as_deref(),
+        appdata.as_ref().map(|p| p.to_string_lossy()).as_deref(),
         cfg!(windows),
     )
 }
 
-/// Returns true when `path` is a regular executable file on this platform.
-#[cfg(unix)]
-pub fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+/// Applies augmented Windows `PATH` (Node, Git, npm, Cargo, Bun) and default `PATHEXT` to `cmd`.
+pub fn apply_windows_shell_env(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC";
+        let path = augment_path_for_current_platform(&std::env::var("PATH").unwrap_or_default());
+        if !path.is_empty() {
+            cmd.env("PATH", path);
+        }
+        if std::env::var_os("PATHEXT").is_none_or(|v| v.to_string_lossy().trim().is_empty()) {
+            cmd.env("PATHEXT", DEFAULT_PATHEXT);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
 }
 
-/// Returns true when `path` is a regular file on non-Unix platforms.
-#[cfg(not(unix))]
+/// Returns true when `path` is a regular executable file on this platform.
 pub fn is_executable_file(path: &Path) -> bool {
-    path.is_file()
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
 }
 
 /// Searches `dirs` for an executable matching `name`, expanding Windows `PATHEXT` when `is_windows`.
@@ -405,55 +411,49 @@ mod tests {
 
     #[test]
     fn user_home_dir_prefers_userprofile_on_windows_and_home_on_unix() {
-        let s = |v: &'static str| Some(OsStr::new(v));
-        assert_eq!(
-            user_home_dir_from_env(true, s(r"C:\Users\alice"), s("/home/alice"), None, None),
-            Some(PathBuf::from(r"C:\Users\alice"))
-        );
-        assert_eq!(
-            user_home_dir_from_env(true, s("   "), s(r"C:\Users\bob"), None, None),
-            Some(PathBuf::from(r"C:\Users\bob"))
-        );
-        assert_eq!(
-            user_home_dir_from_env(true, None, None, s("C:"), s(r"\Users\carol")),
-            Some(PathBuf::from(r"C:\Users\carol"))
-        );
-        assert_eq!(
-            user_home_dir_from_env(false, s(r"C:\Users\ignored"), s("/Users/alice"), None, None),
-            Some(PathBuf::from("/Users/alice"))
-        );
+        let os = |v: &'static str| Some(OsStr::new(v));
+        let ok = |win, up, home, drv, path, exp| {
+            let got = user_home_dir_from_env(win, up, home, drv, path);
+            assert_eq!(got, Some(PathBuf::from(exp)));
+        };
+        let (alice, bob, carol) = (r"C:\Users\alice", r"C:\Users\bob", r"C:\Users\carol");
+        let unix = "/Users/alice";
+        ok(true, os(alice), os("/home/alice"), None, None, alice);
+        ok(true, os("   "), os(bob), None, None, bob);
+        ok(true, None, None, os("C:"), os(r"\Users\carol"), carol);
+        ok(false, os(r"C:\Users\ignored"), os(unix), None, None, unix);
     }
 
     #[test]
     fn augment_path_with_windows_appdata_appends_npm_without_duplicates() {
-        let out = augment_path_with_windows_appdata(
-            r"C:\Program Files\Git\cmd;C:\Windows\Temp\junk",
-            Some(r"C:\Users\alice"),
-            Some(r"C:\Users\alice\AppData\Roaming\"),
-            true,
+        let h = Some(r"C:\Users\alice");
+        let app = Some(r"C:\Users\alice\AppData\Roaming\");
+        let (npm, git) = (
+            r"C:\Users\alice\AppData\Roaming\npm",
+            r"C:\Program Files\Git\cmd",
         );
+        let raw = r"C:\Program Files\Git\cmd;C:\Windows\Temp\junk";
+        let out = augment_path_with_windows_appdata(raw, h, app, true);
         let parts: Vec<&str> = out.split(';').collect();
-        assert_eq!(parts[0], r"C:\Program Files\Git\cmd");
-        assert_eq!(parts[1], r"C:\Users\alice\AppData\Roaming\npm");
-        for expected in [
+        assert_eq!((parts[0], parts[1]), (git, npm));
+        for exp in [
+            r"C:\Program Files\nodejs",
             r"C:\Users\alice\.bun\bin",
             r"C:\Users\alice\.cargo\bin",
             r"C:\Users\alice\.local\bin",
         ] {
-            assert!(parts.contains(&expected));
+            assert!(parts.contains(&exp));
         }
-
-        let dedup = augment_path_with_windows_appdata(
-            r"c:\users\alice\appdata\roaming\npm;C:\Tools\bin",
-            Some(r"C:\Users\alice"),
-            Some(r"C:\Users\alice\AppData\Roaming"),
-            true,
+        let dup = r"c:\users\alice\appdata\roaming\npm;C:\Tools\bin";
+        let app2 = Some(r"C:\Users\alice\AppData\Roaming");
+        let dedup = augment_path_with_windows_appdata(dup, h, app2, true);
+        assert_eq!(
+            dedup
+                .split(';')
+                .filter(|p| p.eq_ignore_ascii_case(npm))
+                .count(),
+            1
         );
-        let hits = dedup
-            .split(';')
-            .filter(|p| p.eq_ignore_ascii_case(r"C:\Users\alice\AppData\Roaming\npm"))
-            .count();
-        assert_eq!(hits, 1);
     }
 
     #[test]
@@ -461,22 +461,23 @@ mod tests {
         let tmp = TempDir::new().expect("tempdir");
         let dir = tmp.path().join("npm");
         fs::create_dir_all(&dir).expect("mkdir npm");
-        fs::write(dir.join("codex"), "#!/bin/sh\n").expect("write bash shim");
-        fs::write(dir.join("codex.cmd"), "@echo off\r\n").expect("write cmd shim");
-        fs::write(dir.join("claude.exe"), "MZ").expect("write exe");
-        fs::write(dir.join("tool.CMD"), "@echo off\r\n").expect("write uppercase cmd");
-
+        for (n, b) in [
+            ("codex", "#!/bin/sh\n"),
+            ("codex.cmd", "@echo off\r\n"),
+            ("claude.exe", "MZ"),
+            ("tool.CMD", "@echo off\r\n"),
+        ] {
+            fs::write(dir.join(n), b).expect("write");
+        }
         let dirs = std::slice::from_ref(&dir);
+        let find = |n, ext| find_executable_in_dirs(n, dirs, ext, true);
         assert_eq!(
-            find_executable_in_dirs("codex", dirs, Some(".exe;.cmd;.bat"), true),
+            find("codex", Some(".exe;.cmd;.bat")),
             Some(dir.join("codex.cmd"))
         );
+        assert_eq!(find("tool", None), Some(dir.join("tool.CMD")));
         assert_eq!(
-            find_executable_in_dirs("tool", dirs, None, true),
-            Some(dir.join("tool.CMD"))
-        );
-        assert_eq!(
-            find_executable_in_dirs("claude", dirs, Some(".exe;.cmd"), true),
+            find("claude", Some(".exe;.cmd")),
             Some(dir.join("claude.exe"))
         );
     }
@@ -490,9 +491,8 @@ mod tests {
             write_file_atomic(&target, payload.as_bytes()).expect("atomic write");
             assert_eq!(fs::read_to_string(&target).expect("read"), payload);
         }
-        let files: Vec<String> = fs::read_dir(tmp.path())
-            .expect("readdir")
-            .flatten()
+        let rd = fs::read_dir(tmp.path()).expect("readdir").flatten();
+        let files: Vec<_> = rd
             .filter_map(|e| e.file_name().into_string().ok())
             .collect();
         assert_eq!(files, vec!["repos.json".to_owned()]);

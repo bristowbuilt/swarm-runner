@@ -313,6 +313,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         "running".clone_into(&mut rec.status);
         rec.finished_at_utc = None;
         store.upsert_run_record(&rec)?;
+        self.dismiss_spawn_blocked_escalations(repo_id, run_id, &store);
 
         active_guard.insert(
             repo_id.to_owned(),
@@ -509,17 +510,22 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
     ) -> Result<SwarmEscalation, HubError> {
         let (_, store) = self.open_store(repo_id)?;
         let coord_summary = format_spawn_blocked_summary(snapshot);
+        let fix_hint = crate::adapters::providers::spawn_preflight_fix_hint(
+            infer_provider_from_path(&snapshot.program_path),
+            std::path::Path::new(&snapshot.program_path),
+            &snapshot.error,
+        );
         let coord_details = format!(
-            "Member: {}\nConsecutive spawn failures: {}\nResolved executable: {}\nError: {}",
-            snapshot.member, snapshot.failures, snapshot.program_path, snapshot.error
+            "Member: {}\nConsecutive spawn failures: {}\nResolved executable: {}\nError: {}\nSuggested fix: {}",
+            snapshot.member, snapshot.failures, snapshot.program_path, snapshot.error, fix_hint
         );
         let user_title = format!(
             "Run paused: failed to launch {} ({} consecutive spawn failures)",
             snapshot.member, snapshot.failures
         );
         let user_summary = format!(
-            "Swarm paused after {} consecutive process spawn failures.\n\nResolved executable: {}\nError: {}\n\nFix the CLI or PATH in Settings → Tools, then resume the run.",
-            snapshot.failures, snapshot.program_path, snapshot.error
+            "Swarm paused after {} consecutive process spawn failures.\n\nResolved executable: {}\nError: {}\nSuggested fix: {}\n\nFix the tool or PATH in Settings → Tools, then resume the run.",
+            snapshot.failures, snapshot.program_path, snapshot.error, fix_hint
         );
 
         let existing: Vec<SwarmEscalation> = store
@@ -574,6 +580,52 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             escalation: created.clone(),
         });
         self.escalate_to_user(repo_id, &created.id, &user_title, &user_summary, &[])
+    }
+
+    fn dismiss_spawn_blocked_escalations(&self, repo_id: &str, run_id: &str, store: &AdvisorStore) {
+        let Ok(escalations) = store.list_escalations() else {
+            return;
+        };
+        for esc in escalations {
+            if esc.run_id == run_id
+                && esc.design_check.is_none()
+                && esc.category == EscalationCategory::UnrecoverableFailure
+                && matches!(
+                    esc.status,
+                    EscalationStatus::AwaitingUser | EscalationStatus::PendingAdvisor
+                )
+                && esc.coordinator_summary.contains("[spawn-blocked]")
+                && let Ok(updated) = store
+                    .dismiss_escalation(&esc.id, Some("Run resumed after resolving launch issue."))
+            {
+                self.emit(HubEvent::EscalationUpdated {
+                    repo_id: repo_id.to_owned(),
+                    escalation: updated,
+                });
+            }
+        }
+    }
+}
+
+fn infer_provider_from_path(program_path: &str) -> crate::core::providers::ProviderId {
+    use crate::core::providers::ProviderId;
+    let lower = std::path::Path::new(program_path)
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or(program_path)
+        .to_ascii_lowercase();
+    if lower.contains("claude") {
+        ProviderId::Claude
+    } else if lower.contains("codex") {
+        ProviderId::Codex
+    } else if lower.contains("opencode") {
+        ProviderId::Opencode
+    } else if lower.contains("omp") {
+        ProviderId::Omp
+    } else if lower == "pi" || lower.starts_with("pi.") {
+        ProviderId::Pi
+    } else {
+        ProviderId::Antigravity
     }
 }
 

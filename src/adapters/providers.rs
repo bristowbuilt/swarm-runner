@@ -1082,7 +1082,7 @@ pub fn evaluate_provider_preflight(
         } => (
             false,
             format!(
-                "spawn preflight failed for {} ({}): {} — Fix: {}",
+                "can't start {} ({}): {} — Fix: {}",
                 provider.as_str(),
                 resolved_path.display(),
                 error.trim(),
@@ -1138,21 +1138,61 @@ fn preflight_failed(
     }
 }
 
+const PREFLIGHT_DRAIN_GRACE: Duration = Duration::from_millis(200);
+const PREFLIGHT_DRAIN_MAX_BYTES: usize = 16 * 1024;
+
+fn spawn_pipe_drain<R: Read + Send + 'static>(
+    pipe: Option<R>,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(mut reader) = pipe {
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let mut total = 0usize;
+            while total < PREFLIGHT_DRAIN_MAX_BYTES {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let keep = n.min(PREFLIGHT_DRAIN_MAX_BYTES - total);
+                        total += keep;
+                        if tx.send(buf[..keep].to_vec()).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+    rx
+}
+
+fn collect_pipe_within(rx: &std::sync::mpsc::Receiver<Vec<u8>>, deadline: Instant) -> String {
+    let mut out = Vec::new();
+    while out.len() < PREFLIGHT_DRAIN_MAX_BYTES {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match rx.recv_timeout(remaining) {
+            Ok(chunk) => out.extend_from_slice(&chunk),
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 fn read_preflight_exit_error(
-    child: &mut std::process::Child,
+    stderr_rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+    stdout_rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+    drain_deadline: Instant,
     status: std::process::ExitStatus,
     vault_env: &BTreeMap<String, String>,
 ) -> String {
-    let mut stderr_buf = String::new();
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = stderr.read_to_string(&mut stderr_buf);
-    }
-    let mut stdout_buf = String::new();
-    if stderr_buf.trim().is_empty()
-        && let Some(mut stdout) = child.stdout.take()
-    {
-        let _ = stdout.read_to_string(&mut stdout_buf);
-    }
+    let stderr_buf = collect_pipe_within(stderr_rx, drain_deadline);
+    let stdout_buf = if stderr_buf.trim().is_empty() {
+        collect_pipe_within(stdout_rx, drain_deadline)
+    } else {
+        String::new()
+    };
     let first_line = stderr_buf
         .lines()
         .chain(stdout_buf.lines())
@@ -1174,6 +1214,8 @@ fn wait_for_preflight_child(
     mut child: std::process::Child,
     vault_env: &BTreeMap<String, String>,
 ) -> SpawnPreflightOutcome {
+    let stderr_rx = spawn_pipe_drain(child.stderr.take());
+    let stdout_rx = spawn_pipe_drain(child.stdout.take());
     let deadline = Instant::now() + PROBE_TIMEOUT;
     loop {
         match child.try_wait() {
@@ -1183,17 +1225,21 @@ fn wait_for_preflight_child(
                 };
             }
             Ok(Some(status)) => {
-                let error = read_preflight_exit_error(&mut child, status, vault_env);
+                let drain_deadline = (Instant::now() + PREFLIGHT_DRAIN_GRACE).min(deadline);
+                let error = read_preflight_exit_error(
+                    &stderr_rx,
+                    &stdout_rx,
+                    drain_deadline,
+                    status,
+                    vault_env,
+                );
                 return preflight_failed(provider, exec_program, error);
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let error = format!(
-                        "spawn preflight timed out after {}s",
-                        PROBE_TIMEOUT.as_secs()
-                    );
+                    let error = format!("timed out after {}s", PROBE_TIMEOUT.as_secs());
                     return preflight_failed(provider, exec_program, error);
                 }
                 std::thread::sleep(Duration::from_millis(15));

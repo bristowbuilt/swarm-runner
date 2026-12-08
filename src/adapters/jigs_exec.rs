@@ -91,6 +91,8 @@ pub(crate) fn run_shell_within_limit(
     let dir = JigStepReport::normalize_jig_target_root(dir);
     let mut cmd = Command::new(crate::adapters::platform::shell_program());
     cmd.arg("-c").arg(command).current_dir(&dir);
+    crate::adapters::platform::apply_windows_shell_env(&mut cmd);
+    crate::adapters::platform::configure_background_command(&mut cmd);
     worktree_cache::apply_build_cache_env(&mut cmd, Some(cache), &dir);
     output_within(&mut cmd, limit, check_gets_own_group())
 }

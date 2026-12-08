@@ -675,28 +675,27 @@ fn collect_l3_gaps(specs: &[PddSpec], min_kill: Option<u8>) -> Vec<String> {
 /// Classification of running a PDD spec `build_command` or `test_command`.
 ///
 /// Separates genuine test/build failures (`TestFailed`) from non-runnable commands
-/// (`CommandNotRunnable`, such as exit `126`/`127`/`9009`, spawn errors, or shell
-/// command-not-found diagnostics) so missing tools or typos never pass `lock_spec`
+/// (`CommandNotRunnable`, such as exit `126`/`127`/`9009` or Windows `cmd.exe`
+/// command-not-recognized output) so missing tools or typos never pass `lock_spec`
 /// as proof that tests fail against outlines.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SpecCommandOutcome {
     /// Command ran and exited with status `0`.
     Passed,
-    /// Command ran and exited non-zero without indicating a missing or non-runnable command.
+    /// Command ran and exited non-zero (or was terminated by a signal) without indicating
+    /// a missing or non-runnable command.
     TestFailed,
-    /// Command could not execute (spawn failure, exit 126/127/9009, or shell not-found output).
+    /// Command could not execute (exit 126/127/9009 or Windows `cmd.exe` not-recognized output).
     CommandNotRunnable { code: Option<i32>, reason: String },
 }
 
-/// Classifies the outcome of a PDD spec command from its exit code (`None` on spawn error or
-/// signal termination) and combined stdout/stderr tail.
+/// Classifies the outcome of a PDD spec command from its exit code (`None` on signal
+/// termination; real spawn `Err` is handled before calling this function) and combined
+/// stdout/stderr tail.
 pub fn classify_command_outcome(exit_code: Option<i32>, output_tail: &str) -> SpecCommandOutcome {
     match exit_code {
         Some(0) => SpecCommandOutcome::Passed,
-        None => SpecCommandOutcome::CommandNotRunnable {
-            code: None,
-            reason: "command failed to start or terminated without an exit code".to_owned(),
-        },
+        None => SpecCommandOutcome::TestFailed,
         Some(126) => SpecCommandOutcome::CommandNotRunnable {
             code: Some(126),
             reason: "command is not executable (exit 126)".to_owned(),
@@ -710,13 +709,10 @@ pub fn classify_command_outcome(exit_code: Option<i32>, output_tail: &str) -> Sp
             reason: "command not recognized by cmd.exe (exit 9009)".to_owned(),
         },
         Some(code) => {
-            let lower = output_tail.to_ascii_lowercase();
-            if lower.contains("command not found") {
-                SpecCommandOutcome::CommandNotRunnable {
-                    code: Some(code),
-                    reason: format!("shell reported command not found (exit {code})"),
-                }
-            } else if lower.contains("is not recognized as an internal or external command") {
+            if output_tail
+                .to_ascii_lowercase()
+                .contains("is not recognized as an internal or external command")
+            {
                 SpecCommandOutcome::CommandNotRunnable {
                     code: Some(code),
                     reason: format!("cmd.exe reported command not recognized (exit {code})"),
@@ -725,102 +721,6 @@ pub fn classify_command_outcome(exit_code: Option<i32>, output_tail: &str) -> Sp
                 SpecCommandOutcome::TestFailed
             }
         }
-    }
-}
-
-/// Returns `(program, args)` for executing a PDD spec command on the target OS.
-///
-/// - Unix (`is_windows == false`): `("sh", ["-c", command])`.
-/// - Windows (`is_windows == true`): `("cmd.exe", ["/d", "/s", "/c", command])` so native
-///   `PATHEXT` resolution (`.exe`/`.cmd`/`.bat`) and paths with spaces work as in a Windows
-///   terminal.
-pub fn spec_command_program_and_args(command: &str, is_windows: bool) -> (String, Vec<String>) {
-    if is_windows {
-        (
-            "cmd.exe".to_owned(),
-            vec![
-                "/d".to_owned(),
-                "/s".to_owned(),
-                "/c".to_owned(),
-                command.to_owned(),
-            ],
-        )
-    } else {
-        ("sh".to_owned(), vec!["-c".to_owned(), command.to_owned()])
-    }
-}
-
-/// Augments a Windows `PATH` for spec command execution, ensuring Node (`<program_files>\nodejs`,
-/// defaulting to `C:\Program Files\nodejs`), Git (`<program_files>\Git\cmd`), npm (`<appdata>\npm`),
-/// Cargo (`<home>\.cargo\bin`), Bun (`<home>\.bun\bin`), and local (`<home>\.local\bin`) entries
-/// are present, deduplicated case-insensitively, separated by `;`, and idempotent.
-pub fn augment_windows_spec_path(
-    current_path: &str,
-    home_dir: Option<&str>,
-    appdata_dir: Option<&str>,
-    program_files: Option<&str>,
-) -> String {
-    let base =
-        crate::core::service::augment_path_for_platform(current_path, home_dir.unwrap_or(""), true);
-    let pf_clean = program_files
-        .map(|s| s.trim().trim_end_matches(['\\', '/']))
-        .filter(|s| !s.is_empty())
-        .unwrap_or(r"C:\Program Files");
-    let mut extras = vec![
-        format!(r"{pf_clean}\nodejs"),
-        format!(r"{pf_clean}\Git\cmd"),
-    ];
-    if let Some(appdata) = appdata_dir
-        .map(|s| s.trim().trim_end_matches(['\\', '/']))
-        .filter(|s| !s.is_empty())
-    {
-        extras.push(format!(r"{appdata}\npm"));
-    }
-    let combined = if base.is_empty() {
-        extras.join(";")
-    } else {
-        format!("{base};{}", extras.join(";"))
-    };
-    crate::core::service::augment_path_for_platform(&combined, "", true)
-}
-
-/// Transparent completion-gate summary surfaced on run progress/summary views so runs closed
-/// via `[gate-override: ...]` are never indistinguishable from clean gate passes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CompletionSummary {
-    /// True when the completion ledger records a non-empty `gate_override_reason`.
-    pub gate_overridden: bool,
-    /// Trimmed override justification recorded on the ledger, if any.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub gate_override_reason: Option<String>,
-    /// Human-readable one-line summary flagging any gate override and its reason.
-    pub summary_line: String,
-}
-
-/// Derives a [`CompletionSummary`] from a run's persisted [`VerificationLedger`].
-pub fn summarize_completion(ledger: &VerificationLedger) -> CompletionSummary {
-    if let Some(reason) = ledger
-        .gate_override_reason
-        .as_deref()
-        .map(str::trim)
-        .filter(|r| !r.is_empty())
-    {
-        return CompletionSummary {
-            gate_overridden: true,
-            gate_override_reason: Some(reason.to_owned()),
-            summary_line: format!("Closed with gate override: {reason}"),
-        };
-    }
-    let summary_line = if ledger.last_check_passed && ledger.qa_sign_offs.iter().any(|s| s.approved)
-    {
-        "All verification gates passed.".to_owned()
-    } else {
-        "Standard verification gates enforced.".to_owned()
-    };
-    CompletionSummary {
-        gate_overridden: false,
-        gate_override_reason: None,
-        summary_line,
     }
 }
 

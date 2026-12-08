@@ -615,8 +615,7 @@ mod doctor_preflight_tests {
             check.required_for
         );
         assert!(
-            check.required_for.contains("spawn preflight failed")
-                && check.required_for.contains("Fix:"),
+            check.required_for.contains("can't start") && check.required_for.contains("Fix:"),
             "doctor line must include failure reason and fix hint: {}",
             check.required_for
         );
