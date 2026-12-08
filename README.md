@@ -91,6 +91,7 @@ Commands (each has `--help`):
 | Command | What it does |
 | --- | --- |
 | `ui` | Start the Hub (default port 7742) |
+| `stop` | Ask a running local Hub to shut down cleanly (default port 7742) |
 | `run` | Start one run from the terminal |
 | `resume` | Resume an interrupted run from its run folder |
 | `status` | Show a run's board, members and checks |
@@ -120,8 +121,13 @@ In the Hub you:
 For a small change (at most eight files) the Advisor can send a Mechanic instead of a full
 run. It works in its own worktree, runs the checks, merges, and can be undone from the Hub.
 
-Stopping the Hub marks its active runs as interrupted. Their worktrees are kept and the runs
-can be resumed.
+Stopping the Hub cleanly (`swarm-runner stop`, `Ctrl-C`, `SIGTERM`, or tray **Quit** in the
+desktop app) shuts down active swarms and marks those runs as interrupted; their worktrees are
+kept and the runs can be resumed. On Windows, the Hub runs inside a kill-on-close Job Object so
+descendant agent processes exit automatically if the Hub is forcibly terminated, and
+`swarm-runner stop` requests a clean shutdown over loopback HTTP. On macOS, `launchd` only
+restarts the installed `service` after a crash, so a clean `swarm-runner stop` will stay stopped
+until you run `swarm-runner service restart`.
 
 ## How a run works
 
