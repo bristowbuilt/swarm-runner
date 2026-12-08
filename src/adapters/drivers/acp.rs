@@ -270,6 +270,39 @@ pub fn run_antigravity_login() -> Result<(), String> {
     }
 }
 
+/// Maps Rust `std::env::consts::{OS, ARCH}` values to T3 Code's Node-style platform directory
+/// name under `~/.t3/tools/antigravity-acp/` (for example `windows` + `x86_64` -> `win32-x64`).
+pub fn t3_antigravity_platform_dir(_os: &str, _arch: &str) -> String {
+    todo!(
+        "map OS/arch to T3 Node-style platform directory (win32-x64, win32-arm64, darwin-*, linux-*)"
+    )
+}
+
+/// Pure helper returning the managed Antigravity ACP locations searched under `home` for
+/// `(os, arch)`, using T3 Code's Node-style platform directory naming.
+pub fn antigravity_search_paths(_home: &Path, _os: &str, _arch: &str) -> Vec<PathBuf> {
+    todo!("return managed Antigravity ACP search paths under home for (os, arch)")
+}
+
+/// Pure helper formatting a user-actionable diagnostic when Antigravity ACP cannot be found,
+/// naming `PATH` and every searched managed path rather than repeating `swarm-runner auth`.
+pub fn format_antigravity_not_found_detail(_home: Option<&Path>, _os: &str, _arch: &str) -> String {
+    todo!("format Antigravity not-found detail with searched paths")
+}
+
+/// Discovers a managed T3 Code Antigravity ACP binary under `home` for explicit `(os, arch)`
+/// and builds the launch command with `--gemini-dir <profile>`.
+pub fn discover_antigravity_acp_command_in(
+    _home: &Path,
+    _profile: &Path,
+    _os: &str,
+    _arch: &str,
+) -> Option<Vec<String>> {
+    todo!(
+        "discover managed Antigravity ACP binary (agy.exe/agy/antigravity) under home for (os, arch)"
+    )
+}
+
 /// Discovers `agy` on `PATH` or the read-only installed Antigravity ACP executable under
 /// `~/.t3/tools/antigravity-acp/<os>-<arch>/`, always using an isolated `--gemini-dir` under
 /// `~/.swarm-runner/antigravity`.

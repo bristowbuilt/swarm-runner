@@ -116,6 +116,33 @@ fn timed_out_step(name: String, limit: Option<Duration>) -> JigStepReport {
     }
 }
 
+impl JigStepReport {
+    /// Normalizes a jig target root path by stripping any Windows `\\?\<drive>:\` verbatim
+    /// disk prefix while preserving `\\?\UNC\...` and Unix paths intact.
+    pub fn normalize_jig_target_root(_target: &Path) -> PathBuf {
+        todo!("strip verbatim disk prefix from jig target root")
+    }
+
+    /// Classifies a completed jig process `(exit_code, combined_output)` into [`CheckStatus`],
+    /// reporting root-path / harness faults loudly as [`CheckStatus::CodeFailure`] rather than
+    /// downgrading them to [`CheckStatus::MissingTool`].
+    pub fn classify_jig_exit(_exit_code: i32, _combined_output: &str) -> CheckStatus {
+        todo!("distinguish genuine missing tool from harness/root-path fault")
+    }
+
+    /// Classifies a jig spawn failure into a [`JigStepReport`], reporting harness/root-path
+    /// faults loudly as [`CheckStatus::CodeFailure`] and reserving [`CheckStatus::MissingTool`]
+    /// for genuinely missing shell/tool executables.
+    pub fn from_jig_launch_error(
+        _step_name: String,
+        _target: &Path,
+        _err_kind: std::io::ErrorKind,
+        _err_detail: &str,
+    ) -> Self {
+        todo!("distinguish genuine missing shell tool from harness/root-path launch fault")
+    }
+}
+
 /// Executes configured jig scripts (in parallel when multiple jigs are active) and oracle commands
 /// with `SWARM_CHECK_MODE` + `--mode` and optional shared build-cache environment variables.
 pub(super) fn run_configured_jigs(

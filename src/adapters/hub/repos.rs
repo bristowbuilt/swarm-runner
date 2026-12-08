@@ -257,6 +257,21 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
     }
 }
 
+impl RegisteredRepo {
+    /// Purely strips a Windows `\\?\<drive>:\` verbatim disk prefix while preserving
+    /// `\\?\UNC\...` network paths and Unix paths untouched.
+    pub fn normalize_stored_path(_raw: &str) -> String {
+        todo!("strip verbatim disk prefix while preserving UNC and Unix paths")
+    }
+
+    /// Loads `repos.json`, normalizing any legacy `\\?\<drive>:\` verbatim paths (reusing
+    /// `platform::canonicalize` when the path exists on disk) and persisting the migrated file
+    /// back to disk while preserving every entry's existing `id`.
+    pub fn load_repos_file(path: &Path) -> Result<Vec<Self>, HubError> {
+        load_repos_file(path)
+    }
+}
+
 pub(super) fn load_repos_file(path: &Path) -> Result<Vec<RegisteredRepo>, HubError> {
     if !path.is_file() {
         return Ok(Vec::new());
