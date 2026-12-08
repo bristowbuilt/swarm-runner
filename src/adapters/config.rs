@@ -29,7 +29,7 @@ pub enum ConfigError {
     #[error("failed to parse TOML '{path}': {source}")]
     Parse {
         path: PathBuf,
-        source: toml::de::Error,
+        source: Box<toml::de::Error>,
     },
     #[error("failed to serialize TOML config: {source}")]
     Serialize { source: toml::ser::Error },
@@ -168,7 +168,7 @@ pub fn load_or_detect_project_config(target: &Path) -> Result<ProjectConfig, Con
             let mut cfg: ProjectConfig =
                 toml::from_str(&raw).map_err(|source| ConfigError::Parse {
                     path: path.clone(),
-                    source,
+                    source: Box::new(source),
                 })?;
             if cfg.project.jigs.is_empty() {
                 cfg.project.jigs = detect_jigs(target);
@@ -306,7 +306,7 @@ fn read_models_toml(path: &Path) -> Result<ModelsConfig, ConfigError> {
     })?;
     let cfg: ModelsConfig = toml::from_str(&raw).map_err(|source| ConfigError::Parse {
         path: path.to_path_buf(),
-        source,
+        source: Box::new(source),
     })?;
     cfg.validate()
         .map_err(|reason| ConfigError::Invalid { reason })?;

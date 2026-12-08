@@ -329,6 +329,10 @@ fn enforce_owner_only_permissions(path: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "matches the unix signature; Windows has no mode bits to set"
+)]
 fn enforce_owner_only_permissions(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
