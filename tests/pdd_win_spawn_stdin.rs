@@ -28,9 +28,9 @@ use tempfile::TempDir;
 use swarm_runner::adapters::drivers::claude_cli::{
     ClaudeCliDriver, compose_claude_user_prompt, prepare_claude_command,
 };
-use swarm_runner::adapters::drivers::codex_cli::{
-    CodexCliDriver, build_codex_exec_args, compose_codex_prompt,
-};
+use swarm_runner::adapters::drivers::codex_cli::build_codex_exec_args;
+#[cfg(unix)]
+use swarm_runner::adapters::drivers::codex_cli::{CodexCliDriver, compose_codex_prompt};
 use swarm_runner::adapters::drivers::{TurnAttachment, TurnRequest};
 use swarm_runner::adapters::platform::format_spawn_error;
 use swarm_runner::adapters::platform::win_cmd_shim::{
@@ -451,6 +451,10 @@ async fn inv_t1_5_spawn_errors_name_resolved_path_and_preserve_os_errors() {
 #[cfg(windows)]
 #[tokio::test]
 async fn inv_t1_6_windows_cmd_to_exe_shim_spawns_40kb_multiline_stdin_without_os_206() {
+    const MOCK: &str = "use std::io::{Read,Write};fn main(){let a:Vec<String>=std::env::args().skip(1).collect();\
+if a.first().map(String::as_str)==Some(\"auth\"){let _=std::io::stdout().write_all(b\"{\\\"loggedIn\\\":true,\\\"authMethod\\\":\\\"claude.ai\\\"}\\n\");return;}\
+let mut b=String::new();let _=std::io::stdin().read_to_string(&mut b);let _=std::fs::write(__A__,a.join(\"\\n\"));\
+let _=std::fs::write(__S__,&b);let _=std::io::stdout().write_all(b\"{\\\"type\\\":\\\"result\\\",\\\"session_id\\\":\\\"w1\\\",\\\"result\\\":\\\"ok\\\"}\\n\");}";
     use swarm_runner::adapters::platform::{background_std_command, resolve_command_for_execution};
     let tmp = TempDir::new().expect("tempdir");
     let d = tmp.path();
@@ -458,10 +462,6 @@ async fn inv_t1_6_windows_cmd_to_exe_shim_spawns_40kb_multiline_stdin_without_os
     let exe = npm.join("node_modules/@anthropic-ai/claude-code/bin/claude.exe");
     fs::create_dir_all(exe.parent().expect("parent")).expect("mkdir");
     let (af, sf, src) = (d.join("a.txt"), d.join("s.txt"), d.join("m.rs"));
-    const MOCK: &str = "use std::io::{Read,Write};fn main(){let a:Vec<String>=std::env::args().skip(1).collect();\
-if a.first().map(String::as_str)==Some(\"auth\"){let _=std::io::stdout().write_all(b\"{\\\"loggedIn\\\":true,\\\"authMethod\\\":\\\"claude.ai\\\"}\\n\");return;}\
-let mut b=String::new();let _=std::io::stdin().read_to_string(&mut b);let _=std::fs::write(__A__,a.join(\"\\n\"));\
-let _=std::fs::write(__S__,&b);let _=std::io::stdout().write_all(b\"{\\\"type\\\":\\\"result\\\",\\\"session_id\\\":\\\"w1\\\",\\\"result\\\":\\\"ok\\\"}\\n\");}";
     let code = MOCK
         .replace("__A__", &format!("{:?}", af.to_string_lossy()))
         .replace("__S__", &format!("{:?}", sf.to_string_lossy()));
