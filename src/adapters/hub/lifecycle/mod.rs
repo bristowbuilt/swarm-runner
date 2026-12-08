@@ -9,7 +9,6 @@ use std::sync::{Arc, MutexGuard};
 
 use chrono::Utc;
 use tokio::sync::watch;
-use uuid::Uuid;
 
 use crate::adapters::broker::{RunProgress, RunState, SwarmBroker};
 use crate::adapters::config::load_effective_models_config;
@@ -17,14 +16,14 @@ use crate::adapters::drivers::TurnExecutor;
 use crate::adapters::hub::SwarmHub;
 use crate::adapters::hub::store::AdvisorStore;
 use crate::adapters::hub::types::{
-    ActiveSwarm, HubError, HubEvent, RegisteredRepo, RunRecord, lock_hub, truncate_chars,
+    ActiveSwarm, HubError, HubEvent, RunRecord, lock_hub, truncate_chars,
 };
 use crate::adapters::supervisor::{AttachedRunOptions, SwarmSupervisor};
 use crate::core::board::{SpawnFailureSnapshot, format_spawn_blocked_summary};
 use crate::core::error::CoreError;
 use crate::core::escalation::{EscalationCategory, EscalationStatus, SwarmEscalation};
 use crate::core::linear::SwarmLifecycleEvent;
-use crate::core::types::{MemberName, ProofTier, Seq, WorkflowMode};
+use crate::core::types::{MemberName, Seq};
 
 /// What the run view shows: the run, how long it has run, and its progress per ticket.
 #[derive(Debug, serde::Serialize)]
@@ -173,101 +172,6 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             return Err(HubError::SwarmAlreadyActive(repo_name.to_owned()));
         }
         Ok(active_guard)
-    }
-
-    pub fn launch_swarm_direct(
-        self: &Arc<Self>,
-        repo_id: &str,
-        repo: &RegisteredRepo,
-        title: &str,
-        goal: &str,
-        proof_tier: ProofTier,
-    ) -> Result<RunRecord, HubError> {
-        self.launch_swarm_direct_with_mode(
-            repo_id,
-            repo,
-            title,
-            goal,
-            proof_tier,
-            WorkflowMode::Standard,
-        )
-    }
-
-    pub fn launch_swarm_direct_with_mode(
-        self: &Arc<Self>,
-        repo_id: &str,
-        repo: &RegisteredRepo,
-        title: &str,
-        goal: &str,
-        proof_tier: ProofTier,
-        workflow_mode: WorkflowMode,
-    ) -> Result<RunRecord, HubError> {
-        // Mechanically enforce mutual exclusion with self-update and at most 1 active swarm per repo.
-        let mut active_guard = self.acquire_launch_slot(repo_id, &repo.name)?;
-
-        let run_id = format!(
-            "run-{}-{}",
-            Utc::now().format("%Y%m%d-%H%M%S"),
-            &Uuid::new_v4().to_string()[..4]
-        );
-        let repo_path = PathBuf::from(&repo.path);
-        let run_dir = repo_path.join(".swarm/runs").join(&run_id);
-        let (broker, coord_token) =
-            SwarmBroker::open_for_hub(repo_path.clone(), run_dir.clone(), &self.hub_home)?;
-        broker.set_proof_tier(proof_tier)?;
-        broker.set_workflow_mode(workflow_mode)?;
-        let _ = broker.set_title(&MemberName::coordinator(), title);
-        let broker = Arc::new(broker);
-
-        let store = AdvisorStore::open(&repo_path)?;
-        let gh_binding = store.get_repo_integrations().ok().and_then(|c| c.github);
-        let effective_goal =
-            github_pr::augment_goal_for_pr_per_swarm(goal, gh_binding.as_ref(), &run_id, title);
-
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let started_at_utc = Utc::now().to_rfc3339();
-        let rec = RunRecord {
-            run_id: run_id.clone(),
-            title: title.to_owned(),
-            goal: effective_goal,
-            run_dir: run_dir.to_string_lossy().into_owned(),
-            proof_tier,
-            workflow_mode,
-            status: "running".to_owned(),
-            started_at_utc: started_at_utc.clone(),
-            finished_at_utc: None,
-            summary: String::new(),
-        };
-        store.upsert_run_record(&rec)?;
-
-        active_guard.insert(
-            repo_id.to_owned(),
-            ActiveSwarm {
-                run_id: run_id.clone(),
-                title: title.to_owned(),
-                broker: Arc::clone(&broker),
-                shutdown_tx,
-                started_at_utc,
-            },
-        );
-        drop(active_guard);
-
-        self.emit(HubEvent::SwarmStatusChanged {
-            repo_id: repo_id.to_owned(),
-            run_id: run_id.clone(),
-            status: "running".to_owned(),
-        });
-        self.emit(HubEvent::ReposUpdated);
-
-        self.spawn_swarm_lifecycle(
-            repo_id.to_owned(),
-            rec.clone(),
-            broker,
-            coord_token,
-            shutdown_rx,
-            false,
-        );
-        Ok(rec)
     }
 
     /// Resumes an interrupted swarm run from its persisted `run.db` and worktrees. Completed and

@@ -519,8 +519,11 @@ async fn hub_stop_saves_uncommitted_edit_and_new_file_on_worker_branch() {
         .unwrap(),
     );
     let reg = hub.register_repo(&repo).unwrap();
+    let brief = hub
+        .create_brief_proposal(&reg.id, "stop test", "do nothing", &[], ProofTier::None)
+        .unwrap();
     let run = hub
-        .launch_swarm_direct(&reg.id, &reg, "stop test", "do nothing", ProofTier::None)
+        .launch_brief(&reg.id, &brief.id, None, None, None)
         .unwrap();
     let broker = hub.resolve_run_broker(&reg.id, &run.run_id).unwrap();
     let (wt, branch) = add_share_worker(&broker, "alpha");

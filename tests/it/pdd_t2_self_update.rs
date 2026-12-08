@@ -668,14 +668,17 @@ async fn inv_t2_3_health_and_diagnostics_expose_build_fingerprint_and_self_updat
     // 3. Stateful consistency: launching an active swarm increments `self_update.active_swarms`
     //    and shutting it down returns `active_swarms` to 0.
     let reg = hub.register_repo(&repo_dir).expect("register repo");
-    let _run = hub
-        .launch_swarm_direct(
+    let diag_brief = hub
+        .create_brief_proposal(
             &reg.id,
-            &reg,
             "T2 Diagnostics Active Swarm",
             "Verify self_update.active_swarms reflects live swarms",
+            &[],
             ProofTier::Contract,
         )
+        .expect("create brief");
+    let _run = hub
+        .launch_brief(&reg.id, &diag_brief.id, None, None, None)
         .expect("launch active swarm");
 
     let diag_active_resp = router
@@ -745,14 +748,17 @@ async fn inv_t2_4_remote_auth_and_active_swarm_guards_on_system_endpoints() {
         .expect("open SwarmHub"),
     );
     let reg = hub.register_repo(&repo_dir).expect("register repo");
-    let _run = hub
-        .launch_swarm_direct(
+    let guard_brief = hub
+        .create_brief_proposal(
             &reg.id,
-            &reg,
             "T2 Guard Swarm",
             "Keep a live swarm active to verify fail-closed 409/401 guards",
+            &[],
             ProofTier::Contract,
         )
+        .expect("create brief");
+    let _run = hub
+        .launch_brief(&reg.id, &guard_brief.id, None, None, None)
         .expect("launch active swarm");
 
     let router = build_hub_router(Arc::clone(&hub));

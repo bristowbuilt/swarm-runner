@@ -416,8 +416,11 @@ async fn inv_c4_hub_pause_hint_subtitle_and_resume_clears_escalation() {
     let hub = Arc::new(SwarmHub::open(hub_home, Arc::clone(&exec)).expect("hub"));
     let reg = hub.register_repo(&repo_dir).expect("reg");
     let tier = ProofTier::Stateful;
+    let brief = hub
+        .create_brief_proposal(&reg.id, "Guard", "Verify", &[], tier)
+        .expect("brief");
     let rec = hub
-        .launch_swarm_direct(&reg.id, &reg, "Guard", "Verify", tier)
+        .launch_brief(&reg.id, &brief.id, None, None, None)
         .expect("launch");
 
     let store = AdvisorStore::open(&repo_dir).expect("store");

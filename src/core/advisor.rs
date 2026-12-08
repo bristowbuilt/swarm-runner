@@ -260,25 +260,6 @@ pub fn validate_brief_proposal(title: &str, goal: &str) -> Result<(), CoreError>
     Ok(())
 }
 
-/// Synthesizes the self-contained goal passed to a fresh Swarm Coordinator so no decisions
-/// agreed in the Advisor chat are lost in translation.
-pub fn compose_swarm_goal(title: &str, goal: &str, locked_decisions: &[String]) -> String {
-    let mut out = format!("# {}\n\n{}", title.trim(), goal.trim());
-    let clean: Vec<&str> = locked_decisions
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if !clean.is_empty() {
-        out.push_str("\n\n## Locked Decisions (Honor Strictly)\n");
-        for item in clean {
-            let _ = writeln!(out, "- {item}");
-        }
-    }
-    out
-}
-
 /// Deterministic URL-safe repository identifier derived from a canonical path (`<slug>-<hash8>`).
 pub fn derive_repo_id(canonical_path: &str) -> String {
     let base_name = canonical_path

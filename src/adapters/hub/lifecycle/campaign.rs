@@ -14,11 +14,10 @@ use crate::adapters::hub::store::AdvisorStore;
 use crate::adapters::hub::types::{
     ActiveSwarm, HubError, HubEvent, RegisteredRepo, RunRecord, truncate_chars,
 };
-use crate::core::advisor::{
-    BriefProposal, BriefStatus, compose_swarm_goal, validate_brief_proposal,
-};
+use crate::core::advisor::{BriefProposal, BriefStatus, validate_brief_proposal};
 use crate::core::campaign::{
-    MAX_CAMPAIGN_TICKETS, MIN_CAMPAIGN_TICKETS, ValidatedCampaign, validate_and_build_campaign,
+    CampaignTicket, MAX_CAMPAIGN_TICKETS, MIN_CAMPAIGN_TICKETS, ValidatedCampaign,
+    validate_and_build_campaign,
 };
 use crate::core::error::CoreError;
 use crate::core::linear::SwarmLifecycleEvent;
@@ -27,9 +26,8 @@ use crate::core::types::{
 };
 
 impl<E: TurnExecutor + 'static> SwarmHub<E> {
-    /// Launches a swarm directly from a Brief Preview card (supporting inline edits to
-    /// `title`, `goal`, and `proof_tier`). Enforces at most 1 active swarm per repo while
-    /// allowing unlimited concurrent repos.
+    /// Launches a single brief as a Batch of 1 (supporting inline edits to `title`, `goal`, and
+    /// `proof_tier`). Enforces at most 1 active swarm per repo while allowing unlimited concurrent repos.
     pub fn launch_brief(
         self: &Arc<Self>,
         repo_id: &str,
@@ -39,45 +37,31 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         proof_tier_override: Option<ProofTier>,
     ) -> Result<RunRecord, HubError> {
         let (repo, store) = self.open_store(repo_id)?;
-        let brief = store.get_brief_proposal(brief_id)?;
-        let title = title_override
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(brief.title);
-        let goal = goal_override
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(brief.goal);
-        let proof_tier = proof_tier_override.unwrap_or(brief.proof_tier);
-        validate_brief_proposal(&title, &goal)?;
+        let active_guard = self.acquire_launch_slot(repo_id, &repo.name)?;
+        let mut brief = store.get_brief_proposal(brief_id)?;
+        if brief.status != BriefStatus::Pending {
+            return Err(HubError::Core(CoreError::InvalidConfig(format!(
+                "brief '{}' is not pending (status: {:?})",
+                brief.id, brief.status
+            ))));
+        }
+        if let Some(title) = title_override.filter(|s| !s.trim().is_empty()) {
+            title.trim().clone_into(&mut brief.title);
+        }
+        if let Some(goal) = goal_override.filter(|s| !s.trim().is_empty()) {
+            goal.trim().clone_into(&mut brief.goal);
+        }
+        if let Some(proof_tier) = proof_tier_override {
+            brief.proof_tier = proof_tier;
+        }
+        validate_brief_proposal(&brief.title, &brief.goal)?;
 
-        let synthesized_goal = compose_swarm_goal(&title, &goal, &brief.locked_decisions);
-        let rec = self.launch_swarm_direct_with_mode(
-            repo_id,
-            &repo,
-            &title,
-            &synthesized_goal,
-            proof_tier,
-            brief.workflow_mode,
-        )?;
-
-        let updated =
-            store.update_brief_launched(brief_id, &title, &goal, proof_tier, &rec.run_id)?;
-        super::github_pr::attach_run_to_brief_issue_link(&store, brief_id, &rec.run_id);
-        self.emit(HubEvent::BriefUpdated {
-            repo_id: repo_id.to_owned(),
-            brief: updated,
-        });
-        spawn_linear_launch_sync(
-            Arc::clone(self),
-            repo_id.to_owned(),
-            rec.run_id.clone(),
-            title,
-            vec![brief_id.to_owned()],
-            "Swarm launched from brief.",
-        );
-        Ok(rec)
+        let briefs = [brief];
+        let campaign = validate_and_build_campaign(&briefs, None, &BTreeMap::new())?;
+        self.finish_campaign_launch(repo_id, &repo, &store, active_guard, &briefs, &campaign)
     }
 
-    /// Launches a validated multi-ticket campaign atomically from 2..=16 pending brief proposals
+    /// Launches a validated Batch campaign atomically from 1..=16 pending brief proposals
     /// under a single active swarm run.
     pub fn launch_brief_group(
         self: &Arc<Self>,
@@ -122,7 +106,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             &Uuid::new_v4().to_string()[..4]
         );
         let repo_path = PathBuf::from(&repo.path);
-        let run_dir = repo_path.join(".swarm/runs").join(&run_id);
+        let run_dir = repo_path.join(".swarm").join("runs").join(&run_id);
         let workflow_mode = campaign.workflow_mode();
 
         let setup_res: Result<(Arc<SwarmBroker>, String, RunRecord, Vec<BriefProposal>), HubError> =
@@ -246,7 +230,7 @@ fn validate_and_load_campaign_briefs(
 ) -> Result<Vec<BriefProposal>, HubError> {
     if !(MIN_CAMPAIGN_TICKETS..=MAX_CAMPAIGN_TICKETS).contains(&brief_ids.len()) {
         return Err(HubError::Core(CoreError::InvalidConfig(format!(
-            "multi-ticket campaign requires {MIN_CAMPAIGN_TICKETS}..={MAX_CAMPAIGN_TICKETS} briefs, got {}",
+            "Batch campaign requires {MIN_CAMPAIGN_TICKETS}..={MAX_CAMPAIGN_TICKETS} briefs, got {}",
             brief_ids.len()
         ))));
     }
@@ -280,45 +264,65 @@ fn validate_and_load_campaign_briefs(
     Ok(briefs)
 }
 
+/// Builds the `plan.json` thread and track entries for a single campaign ticket.
+pub(in crate::adapters::hub) fn build_plan_entries_for_ticket(
+    ticket: &CampaignTicket,
+) -> (PlanThread, CampaignTrack) {
+    let thread = PlanThread {
+        id: ticket.channel.clone(),
+        title: format!(
+            "{}: {}",
+            ticket.ticket_id.to_ascii_uppercase(),
+            ticket.title
+        ),
+        goal: truncate_chars(ticket.goal.lines().next().unwrap_or(&ticket.title), 140),
+        tasks: vec![ticket.ticket_id.clone()],
+    };
+    let track = CampaignTrack {
+        ticket_id: ticket.ticket_id.clone(),
+        brief_id: ticket.brief_id.clone(),
+        title: ticket.title.clone(),
+        channel: ticket.channel.clone(),
+        status: CampaignTrackStatus::Spec,
+        workers: Vec::new(),
+        spec_id: Some(ticket.spec_id.clone()),
+        depends_on: ticket.depends_on.clone(),
+    };
+    (thread, track)
+}
+
+/// Appends a single ticket's task, thread, and track entries into `plan` and refreshes its summary line.
+pub(in crate::adapters::hub) fn append_ticket_to_plan(
+    plan: &mut SwarmPlan,
+    ticket: &CampaignTicket,
+) {
+    let (thread, track) = build_plan_entries_for_ticket(ticket);
+    plan.tasks
+        .insert(ticket.ticket_id.clone(), ticket.title.clone());
+    plan.threads.push(thread);
+    plan.tracks.push(track);
+    let n = plan.tracks.len();
+    plan.goal.line = if n == 1 {
+        "Batch (1 ticket)".to_owned()
+    } else {
+        format!("Batch ({n} tickets)")
+    };
+}
+
 fn build_campaign_initial_plan(campaign: &ValidatedCampaign) -> SwarmPlan {
-    let tasks: BTreeMap<String, String> = campaign
-        .tickets
-        .iter()
-        .map(|t| (t.ticket_id.clone(), t.title.clone()))
-        .collect();
-    let threads: Vec<PlanThread> = campaign
-        .tickets
-        .iter()
-        .map(|t| PlanThread {
-            id: t.channel.clone(),
-            title: format!("{}: {}", t.ticket_id.to_ascii_uppercase(), t.title),
-            goal: truncate_chars(t.goal.lines().next().unwrap_or(&t.title), 140),
-            tasks: vec![t.ticket_id.clone()],
-        })
-        .collect();
-    let tracks: Vec<CampaignTrack> = campaign
-        .tickets
-        .iter()
-        .map(|t| CampaignTrack {
-            ticket_id: t.ticket_id.clone(),
-            brief_id: t.brief_id.clone(),
-            title: t.title.clone(),
-            channel: t.channel.clone(),
-            status: CampaignTrackStatus::Spec,
-            workers: Vec::new(),
-            spec_id: Some(t.spec_id.clone()),
-            depends_on: t.depends_on.clone(),
-        })
-        .collect();
-    SwarmPlan {
+    let mut plan = SwarmPlan {
         goal: PlanGoal {
             title: campaign.title.clone(),
-            line: format!("Multi-ticket campaign ({} tickets)", campaign.tickets.len()),
+            line: String::new(),
         },
-        tasks,
-        threads,
-        tracks,
+        tasks: BTreeMap::new(),
+        threads: Vec::with_capacity(campaign.tickets.len()),
+        tracks: Vec::with_capacity(campaign.tickets.len()),
+    };
+    for ticket in &campaign.tickets {
+        append_ticket_to_plan(&mut plan, ticket);
     }
+    plan
 }
 
 #[cfg(test)]
@@ -401,7 +405,7 @@ mod tests {
 
         // Seed an interrupted run with a real persisted board so resume_run would otherwise succeed.
         let seed_run_id = "run-interrupted-seed";
-        let seed_run_dir = repo_dir.join(".swarm/runs").join(seed_run_id);
+        let seed_run_dir = repo_dir.join(".swarm").join("runs").join(seed_run_id);
         let (_seed_broker, _) =
             SwarmBroker::open_for_hub(repo_dir.clone(), seed_run_dir.clone(), hub.hub_home())?;
         let store = AdvisorStore::open(&repo_dir)?;
@@ -420,13 +424,6 @@ mod tests {
 
         // Hold the atomic self-update lock and verify every launch/resume entrypoint fails closed.
         hub.update_in_progress.store(true, Ordering::SeqCst);
-
-        let direct_res =
-            hub.launch_swarm_direct(&reg.id, &reg, "Direct", "Direct goal", ProofTier::Stateful);
-        assert!(
-            matches!(direct_res, Err(HubError::SelfUpdateConflict(_))),
-            "expected SelfUpdateConflict from launch_swarm_direct, got: {direct_res:?}"
-        );
 
         let brief_res = hub.launch_brief(&reg.id, &b1.id, None, None, None);
         assert!(
@@ -464,8 +461,7 @@ mod tests {
 
         // Releasing the self-update lock restores normal launching cleanly.
         hub.update_in_progress.store(false, Ordering::SeqCst);
-        let launched =
-            hub.launch_swarm_direct(&reg.id, &reg, "Direct After", "Goal", ProofTier::Stateful)?;
+        let launched = hub.launch_brief(&reg.id, &b1.id, None, None, None)?;
         assert_eq!(launched.status, "running");
         assert!(hub.has_active_swarm(&reg.id));
         hub.stop_active_swarm(&reg.id)?;

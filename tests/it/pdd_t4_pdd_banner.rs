@@ -458,17 +458,20 @@ impl T4HubHarness {
         let repo_val: Value = resp.json().await.expect("repo json");
         let repo_id = repo_val["id"].as_str().expect("repo id").to_owned();
 
-        let repo = self.hub.get_repo(&repo_id).expect("get_repo");
-        let rec = self
+        let brief = self
             .hub
-            .launch_swarm_direct(
+            .create_brief_proposal(
                 &repo_id,
-                &repo,
                 title,
                 "Execute PDD T4 verification scenario",
+                &[],
                 ProofTier::Stateful,
             )
-            .expect("launch_swarm_direct");
+            .expect("create brief");
+        let rec = self
+            .hub
+            .launch_brief(&repo_id, &brief.id, None, None, None)
+            .expect("launch_brief");
 
         // Wait for coordinator to complete its initial turn and park in Waiting.
         wait_until(Duration::from_secs(5), || async {

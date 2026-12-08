@@ -259,7 +259,10 @@ async fn mechanic_refuses_with_guidance_while_a_swarm_runs() {
     init_repo(&repo);
     let (hub, exec) = hub_with(&tmp, MechanicExec::default());
     let reg = hub.register_repo(&repo).unwrap();
-    hub.launch_swarm_direct(&reg.id, &reg, "Swarm", "Do work", ProofTier::None)
+    let brief = hub
+        .create_brief_proposal(&reg.id, "Swarm", "Do work", &[], ProofTier::None)
+        .expect("brief");
+    hub.launch_brief(&reg.id, &brief.id, None, None, None)
         .expect("launch");
     assert!(hub.has_active_swarm(&reg.id));
 

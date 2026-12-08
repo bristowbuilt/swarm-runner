@@ -1351,11 +1351,6 @@ mod tests {
                 StatusCode::BAD_REQUEST,
             ),
             (
-                "1 brief -> 400",
-                json!({ "brief_ids": [pending[0].id] }),
-                StatusCode::BAD_REQUEST,
-            ),
-            (
                 "17 briefs -> 400",
                 json!({ "brief_ids": pending.iter().map(|b| &b.id).collect::<Vec<_>>() }),
                 StatusCode::BAD_REQUEST,
