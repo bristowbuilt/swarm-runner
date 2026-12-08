@@ -1,4 +1,5 @@
 mod campaign;
+mod campaign_append;
 mod escalations;
 pub mod github_pr;
 mod linear_sync;

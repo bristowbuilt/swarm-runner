@@ -32,13 +32,13 @@ use repos::load_repos_file;
 
 pub use store::AdvisorStore;
 pub use types::{
-    ActiveSwarm, BUILD_GIT_SHA, BUILD_TIME_UTC, ChatAttachment, ChatMessage, DaemonDiagnostics,
-    DeleteSecretResponse, DiagnosticsReport, DiffFileStat, HubBoardCard, HubError, HubEvent,
-    HumanMentionSummary, IncomingAttachment, ModelsSettingsResponse, ProviderLoginResponse,
-    ProviderSmokeTestRequest, ProviderSmokeTestResult, ProvidersSummary, RegisteredRepo,
-    RemoteSettingsUpdateResponse, RepoAttention, RepoDiffSnapshot, RepoListEntry, RepoSnapshot,
-    RunRecord, SaveModelsSettingsResponse, SaveSecretResponse, SelfUpdateStartResponse,
-    StoredAttachment, SystemRestartResponse,
+    ActiveSwarm, AddedBatchTicket, BUILD_GIT_SHA, BUILD_TIME_UTC, ChatAttachment, ChatMessage,
+    DaemonDiagnostics, DeleteSecretResponse, DiagnosticsReport, DiffFileStat, HubBoardCard,
+    HubError, HubEvent, HumanMentionSummary, IncomingAttachment, ModelsSettingsResponse,
+    ProviderLoginResponse, ProviderSmokeTestRequest, ProviderSmokeTestResult, ProvidersSummary,
+    RegisteredRepo, RemoteSettingsUpdateResponse, RepoAttention, RepoDiffSnapshot, RepoListEntry,
+    RepoSnapshot, RunRecord, SaveModelsSettingsResponse, SaveSecretResponse,
+    SelfUpdateStartResponse, StoredAttachment, SystemRestartResponse,
 };
 
 /// Multi-repo persistent Advisor & concurrent Swarm Hub runtime.

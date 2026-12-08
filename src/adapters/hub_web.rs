@@ -523,7 +523,8 @@ fn hub_err_response(err: &HubError) -> Response {
         | HubError::EscalationNotFound(_) => StatusCode::NOT_FOUND,
         HubError::SwarmAlreadyActive(_)
         | HubError::AdvisorBusy(_)
-        | HubError::SelfUpdateConflict(_) => StatusCode::CONFLICT,
+        | HubError::SelfUpdateConflict(_)
+        | HubError::BatchAddConflict(_) => StatusCode::CONFLICT,
         HubError::Core(_)
         | HubError::SelfUpdateInvalid(_)
         | HubError::InvalidPath(_)

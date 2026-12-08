@@ -114,6 +114,12 @@ impl SwarmBroker {
         Self::save_tickets_in(&*self.lock_store()?, tickets)
     }
 
+    /// Atomically appends a single ticket to the run's stored tickets under the store lock so
+    /// concurrent worker ticket transitions (`builders`, `reviewers`, `merged_sha`) are preserved.
+    pub fn append_ticket(&self, _ticket: Ticket) -> Result<Vec<Ticket>, BrokerError> {
+        todo!("atomically append ticket to stored run tickets under store lock")
+    }
+
     pub(super) fn save_tickets_in(
         store: &BoardStore,
         tickets: &[Ticket],

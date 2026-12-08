@@ -3,6 +3,15 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+#[path = "campaign_append.rs"]
+mod campaign_append;
+
+pub use campaign_append::{
+    AddTicketRefusal, BatchRunPhase, ExistingTicketContext, RunningBatchContext,
+    extract_brief_owned_paths, format_mid_run_ticket_notice, paths_overlap,
+    validate_add_ticket_to_batch,
+};
+
 use crate::core::advisor::BriefProposal;
 use crate::core::error::CoreError;
 use crate::core::ticket::Ticket;
