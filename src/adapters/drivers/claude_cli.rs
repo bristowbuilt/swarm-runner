@@ -377,15 +377,18 @@ fn write_system_prompt_file(
     Ok(path)
 }
 
+fn is_broken_pipe(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(109 | 232)) {
+        return true;
+    }
+    err.kind() == ErrorKind::BrokenPipe
+}
+
 fn ignore_broken_pipe(res: std::io::Result<()>) -> std::io::Result<bool> {
     match res {
         Ok(()) => Ok(true),
-        Err(err)
-            if err.kind() == ErrorKind::BrokenPipe
-                || matches!(err.raw_os_error(), Some(109 | 232)) =>
-        {
-            Ok(false)
-        }
+        Err(err) if is_broken_pipe(&err) => Ok(false),
         Err(err) => Err(err),
     }
 }

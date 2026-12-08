@@ -25,7 +25,7 @@ use crate::core::providers::{
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Dedicated timeout for spawn preflight checks so cold launches do not false-alarm.
-pub const PREFLIGHT_TIMEOUT: Duration = PROBE_TIMEOUT;
+pub const PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Shared effective `ModelsConfig` resolver used across Hub Settings API, Hub Advisor,
 /// `SwarmBroker`, and CLI commands.
@@ -999,23 +999,20 @@ impl SpawnPreflightOutcome {
     }
 }
 
-/// Resolves an actionable spawn-failure fix hint from optional `provider` and `driver` labels,
-/// falling back to a generic reinstall/PATH hint when neither identifies a known provider.
-pub fn resolve_spawn_fix_hint(
-    provider: Option<&str>,
-    driver: Option<&str>,
-    resolved_path: &Path,
-    error: &str,
-) -> String {
-    let _ = (provider, driver, resolved_path, error);
-    todo!("consolidate provider/driver lookup with generic fallback for unknown providers")
+/// Resolves a known [`ProviderId`] from optional `provider` and `driver` labels (checking
+/// `provider` first, then `driver`). Returns `None` for unknown or generic `acp` configurations.
+pub fn resolve_provider_id(provider: Option<&str>, driver: Option<&str>) -> Option<ProviderId> {
+    let by_id = |raw: &str| {
+        let trimmed = raw.trim();
+        ProviderId::ALL
+            .into_iter()
+            .find(|p| p.as_str().eq_ignore_ascii_case(trimmed))
+    };
+    provider.and_then(by_id).or_else(|| driver.and_then(by_id))
 }
 
-/// Derives an actionable fix hint for a provider spawn-preflight error and resolved executable path.
-pub fn spawn_preflight_fix_hint(provider: ProviderId, resolved_path: &Path, error: &str) -> String {
-    let lower = error.to_ascii_lowercase();
-    let path_str = resolved_path.display();
-    let install_hint = match provider {
+fn provider_install_hint(provider: ProviderId) -> &'static str {
+    match provider {
         ProviderId::Claude => {
             "reinstall Claude Code (`npm i -g @anthropic-ai/claude-code` or native installer)"
         }
@@ -1026,7 +1023,14 @@ pub fn spawn_preflight_fix_hint(provider: ProviderId, resolved_path: &Path, erro
         ProviderId::Omp => "reinstall omp (`~/.bun/bin/omp`)",
         ProviderId::Pi => "reinstall Pi (`npm i -g @mariozechner/pi-coding-agent`)",
         ProviderId::Opencode => "reinstall OpenCode CLI",
-    };
+    }
+}
+
+const GENERIC_INSTALL_HINT: &str = "reinstall this tool or check its command in Settings → Tools";
+
+fn format_spawn_fix_hint(install_hint: &str, resolved_path: &Path, error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    let path_str = resolved_path.display();
 
     if lower.contains("batch file arguments") || lower.contains("invalidinput") {
         format!(
@@ -1062,11 +1066,29 @@ pub fn spawn_preflight_fix_hint(provider: ProviderId, resolved_path: &Path, erro
         )
     } else if lower.contains("timed out") {
         format!(
-            "`{path_str}` timed out during launch preflight; run it manually in a terminal to clear prompts or updates."
+            "`{path_str}` timed out while checking it starts; run it manually in a terminal to clear prompts or updates."
         )
     } else {
         format!("Verify `{path_str}` launches cleanly in a terminal, or {install_hint}.")
     }
+}
+
+/// Resolves an actionable spawn-failure fix hint from optional `provider` and `driver` labels,
+/// falling back to a generic reinstall/PATH hint when neither identifies a known provider.
+pub fn resolve_spawn_fix_hint(
+    provider: Option<&str>,
+    driver: Option<&str>,
+    resolved_path: &Path,
+    error: &str,
+) -> String {
+    let install_hint =
+        resolve_provider_id(provider, driver).map_or(GENERIC_INSTALL_HINT, provider_install_hint);
+    format_spawn_fix_hint(install_hint, resolved_path, error)
+}
+
+/// Derives an actionable fix hint for a provider spawn-preflight error and resolved executable path.
+pub fn spawn_preflight_fix_hint(provider: ProviderId, resolved_path: &Path, error: &str) -> String {
+    format_spawn_fix_hint(provider_install_hint(provider), resolved_path, error)
 }
 
 /// Combines authentication status and spawn preflight outcome into honest `(ready, detail)`.
@@ -1107,7 +1129,7 @@ pub fn evaluate_provider_preflight(
 }
 
 /// User-facing error string when the blocking spawn-preflight task is cancelled.
-pub const PREFLIGHT_CANCELLED_ERROR: &str = "spawn preflight task cancelled";
+pub const PREFLIGHT_CANCELLED_ERROR: &str = "couldn't check this tool";
 
 async fn run_spawn_preflight_async(
     provider: ProviderId,
@@ -1204,7 +1226,7 @@ fn wait_for_preflight_child(
 ) -> SpawnPreflightOutcome {
     let stderr_handle = crate::adapters::jigs::drain(child.stderr.take());
     let stdout_handle = crate::adapters::jigs::drain(child.stdout.take());
-    let deadline = Instant::now() + PROBE_TIMEOUT;
+    let deadline = Instant::now() + PREFLIGHT_TIMEOUT;
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => {
@@ -1227,7 +1249,7 @@ fn wait_for_preflight_child(
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let error = format!("timed out after {}s", PROBE_TIMEOUT.as_secs());
+                    let error = format!("timed out after {}s", PREFLIGHT_TIMEOUT.as_secs());
                     return preflight_failed(provider, exec_program, error);
                 }
                 std::thread::sleep(Duration::from_millis(15));
@@ -1394,5 +1416,33 @@ solo-model
         assert!(opencode.contains(&home.join(".local/share/opencode/auth.json")));
         assert!(opencode.contains(&appdata.join("opencode/auth.json")));
         assert!(opencode.contains(&local.join("opencode/auth.json")));
+    }
+
+    #[test]
+    fn resolve_spawn_fix_hint_uses_generic_fallback_for_unknown_acp_and_opencode() {
+        let bin = PathBuf::from("opt").join("tools").join("opencode");
+        let bin_str = bin.display().to_string();
+
+        let unknown = resolve_spawn_fix_hint(Some("custom-acp"), Some("acp"), &bin, "not found");
+        assert!(unknown.contains(&bin_str), "{unknown}");
+        assert!(
+            !unknown.to_ascii_lowercase().contains("antigravity"),
+            "{unknown}"
+        );
+        assert!(unknown.contains("Settings → Tools"), "{unknown}");
+
+        let bare_acp = resolve_spawn_fix_hint(None, Some("acp"), &bin, "permission denied");
+        assert!(bare_acp.contains(&bin_str), "{bare_acp}");
+        assert!(
+            !bare_acp.to_ascii_lowercase().contains("antigravity"),
+            "{bare_acp}"
+        );
+
+        let opencode = resolve_spawn_fix_hint(Some("opencode"), Some("acp"), &bin, "not found");
+        assert!(opencode.contains("OpenCode"), "{opencode}");
+        assert!(
+            !opencode.to_ascii_lowercase().contains("antigravity"),
+            "{opencode}"
+        );
     }
 }

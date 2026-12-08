@@ -442,10 +442,14 @@ impl Facts {
         let (status, reason) = if stage == Stage::Done {
             (TicketStatus::Done, None)
         } else if !self.run.live {
-            let why = if self.run.status == "interrupted" {
-                "The run was interrupted before this ticket was finished; you can resume it"
-            } else {
-                "The run ended before this ticket was finished"
+            let why = match self.run.status.as_str() {
+                "interrupted" => {
+                    "The run was interrupted before this ticket was finished; you can resume it"
+                }
+                "paused" => {
+                    "The run is paused because a tool couldn't start; fix it in Settings → Tools, then resume"
+                }
+                _ => "The run ended before this ticket was finished",
             };
             (TicketStatus::Stopped, Some(why.to_owned()))
         } else if needs_you {

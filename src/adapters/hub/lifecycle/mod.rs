@@ -510,22 +510,29 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
     ) -> Result<SwarmEscalation, HubError> {
         let (_, store) = self.open_store(repo_id)?;
         let coord_summary = format_spawn_blocked_summary(snapshot);
-        let fix_hint = crate::adapters::providers::spawn_preflight_fix_hint(
-            self.member_provider_id(repo_id, run_id, &snapshot.member),
+        let target = self.member_target(repo_id, run_id, &snapshot.member);
+        let provider = target.as_ref().map(|t| t.provider.as_str());
+        let driver = target.as_ref().map(|t| t.driver.as_str());
+        let fix_hint = crate::adapters::providers::resolve_spawn_fix_hint(
+            provider,
+            driver,
             std::path::Path::new(&snapshot.program_path),
             &snapshot.error,
         );
+        let tool_label = spawn_tool_label(provider, driver, &snapshot.program_path);
         let coord_details = format!(
             "Member: {}\nConsecutive spawn failures: {}\nResolved executable: {}\nError: {}\nSuggested fix: {}",
             snapshot.member, snapshot.failures, snapshot.program_path, snapshot.error, fix_hint
         );
-        let user_title = format!(
-            "Run paused: failed to launch {} ({} consecutive spawn failures)",
-            snapshot.member, snapshot.failures
-        );
+        let user_title = format!("Paused — can't start {tool_label}");
+        let attempts = if snapshot.failures == 1 {
+            "1 time".to_owned()
+        } else {
+            format!("{} times in a row", snapshot.failures)
+        };
         let user_summary = format!(
-            "Swarm paused after {} consecutive process spawn failures.\n\nResolved executable: {}\nError: {}\nSuggested fix: {}\n\nFix the tool or PATH in Settings → Tools, then resume the run.",
-            snapshot.failures, snapshot.program_path, snapshot.error, fix_hint
+            "Couldn't start {} {attempts}.\n\nTool path: {}\nError: {}\nSuggested fix: {}\n\nFix the tool or PATH in Settings → Tools, then resume the run.",
+            snapshot.member, snapshot.program_path, snapshot.error, fix_hint
         );
 
         let existing: Vec<SwarmEscalation> = store
@@ -605,16 +612,15 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             }
         }
     }
-    fn member_provider_id(
+    fn member_target(
         &self,
         repo_id: &str,
         run_id: &str,
         member: &MemberName,
-    ) -> crate::core::providers::ProviderId {
-        use crate::core::providers::ProviderId;
+    ) -> Option<crate::core::providers::RoleModelTarget> {
         use crate::core::types::RoleId;
 
-        let target = self.resolve_run_broker(repo_id, run_id).ok().map(|broker| {
+        self.resolve_run_broker(repo_id, run_id).ok().map(|broker| {
             let cfg = broker.models_config();
             let rec = broker
                 .list_members()
@@ -625,17 +631,38 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             rec.as_ref()
                 .and_then(|m| cfg.configured_target(&role_target, &m.model).cloned())
                 .unwrap_or(role_target)
-        });
-        let by_id = |raw: &str| {
-            ProviderId::ALL
-                .into_iter()
-                .find(|p| p.as_str().eq_ignore_ascii_case(raw.trim()))
-        };
-        target
-            .as_ref()
-            .and_then(|t| by_id(&t.provider).or_else(|| by_id(&t.driver)))
-            .unwrap_or(ProviderId::Antigravity)
+        })
     }
+}
+
+fn spawn_tool_label(provider: Option<&str>, driver: Option<&str>, program_path: &str) -> String {
+    use crate::core::providers::ProviderId;
+
+    if let Some(id) = crate::adapters::providers::resolve_provider_id(provider, driver) {
+        return match id {
+            ProviderId::Claude => "Claude Code",
+            ProviderId::Codex => "Codex",
+            ProviderId::Antigravity => "Antigravity",
+            ProviderId::Omp => "omp",
+            ProviderId::Pi => "Pi",
+            ProviderId::Opencode => "OpenCode",
+        }
+        .to_owned();
+    }
+    if let Some(name) = std::path::Path::new(program_path)
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return name.to_owned();
+    }
+    provider
+        .or(driver)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("this tool")
+        .to_owned()
 }
 
 async fn finalize_swarm_run<E: TurnExecutor + 'static>(

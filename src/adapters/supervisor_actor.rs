@@ -230,6 +230,7 @@ async fn run_member_loop_inner<E: TurnExecutor>(
                                 let summary = format_spawn_blocked_summary(&snap);
                                 let details = turn_recovery::format_spawn_escalation_details(
                                     &snap,
+                                    Some(&target.provider),
                                     &target.driver,
                                 );
                                 let _ = ctx.broker.set_member_state(

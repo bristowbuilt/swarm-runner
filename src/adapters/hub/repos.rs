@@ -259,15 +259,6 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
     }
 }
 
-impl RegisteredRepo {
-    /// Loads `repos.json`, stripping any legacy Windows verbatim prefixes (`\\?\<drive>:\` and
-    /// `\\?\UNC\...`) and persisting the migrated file back to disk while preserving every
-    /// entry's existing `id`. Migration save failures are logged and never fail Hub startup.
-    pub fn load_repos_file(path: &Path) -> Result<Vec<Self>, HubError> {
-        load_repos_file(path)
-    }
-}
-
 pub(super) fn load_repos_file(path: &Path) -> Result<Vec<RegisteredRepo>, HubError> {
     if !path.is_file() {
         return Ok(Vec::new());
@@ -357,7 +348,7 @@ mod tests {
         )
         .expect("write");
 
-        let loaded = RegisteredRepo::load_repos_file(&repos_path).expect("load");
+        let loaded = load_repos_file(&repos_path).expect("load");
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].id, "first-legacy-id");
         assert_eq!(loaded[0].path, r"C:\Users\me\repo");

@@ -1,12 +1,12 @@
 //! PDD Layer 1 proof suite for T1 (`campaign-t1-review-fix-a-3-10-11-12-18-co`), Proof Tier: `Stateful`.
 //! - `INV-WP1`: Antigravity T3 `win32-*` platform mapping, `agy.exe`/`agy` lookup, and
 //!   not-found diagnostics naming `PATH` and managed location (never repeating `auth`).
-//! - `INV-WP2`: `RegisteredRepo::load_repos_file` strips both `\\?\<drive>:\` -> `<drive>:\`
+//! - `INV-WP2`: `load_repos_file` (via `SwarmHub::open`) strips both `\\?\<drive>:\` -> `<drive>:\`
 //!   and `\\?\UNC\server\share` -> `\\server\share`, skips load-time `canonicalize`,
 //!   preserves `id`s, persists atomically, and never fails Hub startup when migration save fails.
-//! - `INV-WP3`: Jig pre-spawn check & `from_jig_launch_error` normalize verbatim drive/UNC roots
-//!   and report missing target roots as `CodeFailure`; jig exit codes classify cleanly as
-//!   `0 -> Pass`, `2 -> MissingTool`, `else -> CodeFailure`.
+//! - `INV-WP3`: Jig pre-spawn check normalizes verbatim drive/UNC roots and reports missing target
+//!   roots as `CodeFailure`; `from_jig_launch_error` maps `NotFound` -> `MissingTool` and other
+//!   launch errors -> `CodeFailure`; jig exit codes classify `0 -> Pass`, `2 -> MissingTool`, else `CodeFailure`.
 //! - `INV-WP4` (`#[cfg(windows)]`): Native Windows canonicalize, repo migration (drive + UNC),
 //!   `agy.exe` lookup, and live jig execution with a `\\?\<drive>:\...` target path.
 
@@ -217,12 +217,24 @@ fn inv_wp1_discover_antigravity_locates_win32_x64_and_arm64_binaries() {
 
 // INV-WP2: Verbatim Drive + UNC Normalization, Non-Fatal Save & No Load-Time Canonicalize (#18)
 
+fn open_hub_repos(hub_home: &Path, ids: &[&str]) -> Vec<RegisteredRepo> {
+    let hub = SwarmHub::open(hub_home.to_path_buf(), Arc::new(MultiDriverExecutor::new()))
+        .expect("SwarmHub::open");
+    ids.iter()
+        .map(|id| hub.get_repo(id).expect("get_repo"))
+        .collect()
+}
+
 #[test]
 fn inv_wp2_load_repos_file_strips_drive_and_unc_verbatim_prefixes_proptest() {
     let tmp = TempDir::new().expect("tempdir");
     let repos_path = tmp.path().join("repos.json");
-    let empty = RegisteredRepo::load_repos_file(&repos_path).expect("missing ok");
-    assert_eq!(empty, Vec::new());
+    let empty_hub = SwarmHub::open(
+        tmp.path().to_path_buf(),
+        Arc::new(MultiDriverExecutor::new()),
+    )
+    .expect("missing repos.json ok");
+    assert!(empty_hub.list_repos().expect("list_repos").is_empty());
 
     let seeded = vec![
         sample_repo("legacy-win-id-1234", "app", r"\\?\C:\Users\me\repo"),
@@ -231,35 +243,28 @@ fn inv_wp2_load_repos_file_strips_drive_and_unc_verbatim_prefixes_proptest() {
     ];
     write_repos_json(&repos_path, &seeded);
 
-    let loaded = RegisteredRepo::load_repos_file(&repos_path).expect("load_repos_file");
     let expected = vec![
         sample_repo("legacy-win-id-1234", "app", r"C:\Users\me\repo"),
         sample_repo("unc-id-5678", "share", r"\\server\share\repo"),
         sample_repo("unix-id-9012", "mac-app", "/Users/me/repo"),
     ];
-    assert_eq!(loaded, expected);
+    let got = open_hub_repos(
+        tmp.path(),
+        &["legacy-win-id-1234", "unc-id-5678", "unix-id-9012"],
+    );
+    assert_eq!(got, expected);
 
     let disk_raw = fs::read_to_string(&repos_path).expect("read migrated repos.json");
     assert!(!disk_raw.contains(r"\\?\C:") && !disk_raw.contains(r"\\?\UNC\"));
     let disk_parsed: Vec<RegisteredRepo> = serde_json::from_str(&disk_raw).expect("parse disk");
     assert_eq!(disk_parsed, expected);
-    let files: Vec<String> = fs::read_dir(tmp.path())
+    let mut files: Vec<String> = fs::read_dir(tmp.path())
         .expect("readdir")
         .flatten()
         .filter_map(|e| e.file_name().into_string().ok())
         .collect();
-    assert_eq!(files, vec!["repos.json".to_owned()]);
-
-    let hub = SwarmHub::open(
-        tmp.path().to_path_buf(),
-        Arc::new(MultiDriverExecutor::new()),
-    )
-    .expect("SwarmHub::open");
-    let got: Vec<_> = expected
-        .iter()
-        .map(|e| hub.get_repo(&e.id).expect("get_repo"))
-        .collect();
-    assert_eq!(got, expected);
+    files.sort();
+    assert_eq!(files, vec!["repos.json".to_owned(), "user.md".to_owned()]);
 
     let mut runner = proptest::test_runner::TestRunner::new(seeded_config(0x2026_0018));
     runner
@@ -280,12 +285,12 @@ fn inv_wp2_load_repos_file_strips_drive_and_unc_verbatim_prefixes_proptest() {
                     sample_repo("id-x", "x", &unix),
                 ];
                 write_repos_json(&p_file, &items);
-                let first = RegisteredRepo::load_repos_file(&p_file).expect("first load");
+                let ids = ["id-d", "id-u", "id-x"];
+                let first = open_hub_repos(p_tmp.path(), &ids);
                 prop_assert_eq!(&first[0].path, &plain_drive);
                 prop_assert_eq!(&first[1].path, &plain_unc);
                 prop_assert_eq!(&first[2].path, &unix);
-                let second = RegisteredRepo::load_repos_file(&p_file).expect("reload");
-                prop_assert_eq!(second, first);
+                prop_assert_eq!(open_hub_repos(p_tmp.path(), &ids), first);
                 Ok(())
             },
         )
@@ -303,12 +308,15 @@ fn inv_wp2_load_repos_file_skips_canonicalize_and_survives_readonly_save_failure
     let (real_repo, link_repo) = (tmp.path().join("real_repo"), tmp.path().join("link_repo"));
     fs::create_dir_all(&real_repo).expect("mkdir real_repo");
     symlink(&real_repo, &link_repo).expect("symlink repo");
-    let sym_json = tmp.path().join("sym_repos.json");
+    let sym_home = tmp.path().join("sym_hub");
+    fs::create_dir_all(&sym_home).expect("mkdir sym_hub");
+    let sym_json = sym_home.join("repos.json");
     let link_str = link_repo.to_string_lossy().into_owned();
     write_repos_json(&sym_json, &[sample_repo("sym-1", "sym", &link_str)]);
-    let loaded_sym = RegisteredRepo::load_repos_file(&sym_json).expect("load symlink repo");
+    let sym_hub = SwarmHub::open(sym_home, Arc::new(MultiDriverExecutor::new())).expect("sym hub");
     assert_eq!(
-        loaded_sym[0].path, link_str,
+        sym_hub.get_repo("sym-1").expect("sym-1").path,
+        link_str,
         "must not canonicalize at load"
     );
 
@@ -326,14 +334,10 @@ fn inv_wp2_load_repos_file_skips_canonicalize_and_survives_readonly_save_failure
     );
     fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).expect("chmod 0555");
     let can_write = fs::write(ro_dir.join(".probe"), b"x").is_ok();
-    let load_res = RegisteredRepo::load_repos_file(&ro_repos);
     let hub_res = SwarmHub::open(ro_dir.clone(), Arc::new(MultiDriverExecutor::new()));
     fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).expect("restore 0755");
 
     if !can_write {
-        let cleaned = load_res.expect("failed migration save must return cleaned repos");
-        assert_eq!(cleaned[0].path, r"C:\Users\me\repo");
-        assert_eq!(cleaned[1].path, r"\\server\share\repo");
         let hub = hub_res.expect("SwarmHub::open must not fail on migration save error");
         assert_eq!(
             hub.get_repo("ro-win").expect("ro-win").path,
@@ -351,8 +355,6 @@ fn inv_wp2_load_repos_file_skips_canonicalize_and_survives_readonly_save_failure
 #[test]
 fn inv_wp3_launch_error_normalizes_drive_and_unc_roots_and_surfaces_faults() {
     let tmp = TempDir::new().expect("tempdir");
-    let missing_dir = tmp.path().join("does-not-exist");
-    let missing_s = missing_dir.display().to_string();
     let chk = |dir: &Path, kind, detail, want, needle: &str| {
         let rep = JigStepReport::from_jig_launch_error("jig:ts".to_owned(), dir, kind, detail);
         assert_eq!(rep.status, want, "{rep:?}");
@@ -367,7 +369,6 @@ fn inv_wp3_launch_error_normalizes_drive_and_unc_roots_and_surfaces_faults() {
         CheckStatus::MissingTool,
         ErrorKind::NotFound,
     );
-    chk(&missing_dir, nf, "No such file", cf, &missing_s);
     chk(
         tmp.path(),
         ErrorKind::PermissionDenied,
@@ -378,14 +379,25 @@ fn inv_wp3_launch_error_normalizes_drive_and_unc_roots_and_surfaces_faults() {
     chk(tmp.path(), nf, "sh not found", mt, "sh not found");
 
     let drive = Path::new(r"\\?\C:\nonexistent-swarm-test\repo");
-    let drep = chk(drive, nf, "missing", cf, r"C:\nonexistent-swarm-test\repo");
-    assert!(!drep.output.contains(r"\\?\"), "{drep:?}");
+    let drep = run_fast_jig(drive, "typescript", Vec::new());
+    assert_eq!(drep.status, cf, "{drep:?}");
+    let dstep = drep.jig_steps.first().expect("drive jig step");
+    assert!(
+        dstep.output.contains(r"C:\nonexistent-swarm-test\repo") && !dstep.output.contains(r"\\?\"),
+        "{dstep:?}"
+    );
 
     #[cfg(unix)]
     {
         let unc = Path::new(r"\\?\UNC\nonexistent-server\share\repo");
-        let urep = chk(unc, nf, "missing", cf, r"\\nonexistent-server\share\repo");
-        assert!(!urep.output.contains(r"\\?\UNC\"), "{urep:?}");
+        let urep = run_fast_jig(unc, "typescript", Vec::new());
+        assert_eq!(urep.status, cf, "{urep:?}");
+        let ustep = urep.jig_steps.first().expect("unc jig step");
+        assert!(
+            ustep.output.contains(r"\\nonexistent-server\share\repo")
+                && !ustep.output.contains(r"\\?\UNC\"),
+            "{ustep:?}"
+        );
     }
 }
 
@@ -451,14 +463,11 @@ fn inv_wp4_windows_canonicalize_migration_antigravity_and_jig_root() {
         ],
     );
 
-    let migrated = RegisteredRepo::load_repos_file(&repos_json).expect("load_repos_file");
-    let expected = [
-        sample_repo("legacy-win-id-ci", "win_repo", &canonical_str),
-        sample_repo("legacy-unc-id-ci", "win_unc", r"\\server\share\repo"),
-    ];
-    assert_eq!(migrated, expected);
-
     let hub = SwarmHub::open(hub_home, Arc::new(MultiDriverExecutor::new())).expect("open hub");
+    assert_eq!(
+        hub.get_repo("legacy-win-id-ci").expect("win").path,
+        canonical_str
+    );
     assert_eq!(
         hub.register_repo(&repo_dir).expect("register").id,
         "legacy-win-id-ci"

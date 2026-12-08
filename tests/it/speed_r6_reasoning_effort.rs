@@ -153,8 +153,7 @@ async fn reasoning_effort_wired_to_claude_codex_and_pi_drivers() {
     };
 
     // 1. Codex CLI args include `-c model_reasoning_effort="xhigh"`.
-    let codex_args =
-        build_codex_exec_args(&base_req("codex", Some(ReasoningEffort::Xhigh)), None, "hi");
+    let codex_args = build_codex_exec_args(&base_req("codex", Some(ReasoningEffort::Xhigh)), None);
     assert!(
         codex_args
             .iter()

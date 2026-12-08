@@ -44,6 +44,29 @@ function renderBlockerBanner() {
   if (att && !att.active_run_id && att.interrupted_run_id) {
     const run = (repoSnap.runs || []).find(r => r.run_id === att.interrupted_run_id);
     const label = (run && run.title) || att.interrupted_run_id;
+    const isPaused = att.stage === 'paused' || Boolean(run && run.status === 'paused');
+    if (isPaused) {
+      const summary = String((run && run.summary) || '');
+      const runEsc = (repoSnap.escalations || []).find(
+        e => e && e.run_id === att.interrupted_run_id && e.user_title && e.user_title.startsWith("Paused — can't start ")
+      );
+      const progMatch = /\(program:\s*([^)]+)\)/.exec(summary);
+      const rawProg = progMatch ? progMatch[1].trim() : '';
+      const toolName = rawProg ? (rawProg.split(/[\\/]/).pop() || rawProg) : 'this tool';
+      const heading = (runEsc && runEsc.user_title) || `Paused — can't start ${toolName}`;
+      const failMatch = /Paused after (\d+) consecutive spawn failures for ([^\s(]+)/i.exec(summary);
+      const subText = failMatch
+        ? `Couldn't start ${failMatch[2]} ${Number(failMatch[1]) === 1 ? '1 time' : `${failMatch[1]} times in a row`}. Fix the tool in Settings → Tools, then resume.`
+        : `${label} · Fix the tool in Settings → Tools, then resume.`;
+      el.className = 'blocker-banner show';
+      el.innerHTML = `
+      <div>
+        <strong>${esc(heading)}</strong>
+        <div class="blocker-sub" style="margin-top:2px">${esc(subText)}</div>
+      </div>
+      <button class="btn primary sm" data-resume-run="${esc(att.interrupted_run_id)}">Resume Swarm</button>`;
+      return;
+    }
     el.className = 'blocker-banner show';
     el.innerHTML = `
       <div>

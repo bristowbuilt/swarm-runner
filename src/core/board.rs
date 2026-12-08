@@ -257,7 +257,7 @@ pub fn stall_report(
         diagnose_all_parked(members, &live, posts)
     };
     // A finished run has nobody left to nudge.
-    let stuck = if matches!(swarm, StallDiagnosis::Completed) {
+    let stuck = if swarm == StallDiagnosis::Completed {
         Vec::new()
     } else {
         live.iter()

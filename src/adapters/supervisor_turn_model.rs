@@ -6,9 +6,10 @@ use crate::core::providers::{Billing, ModelsConfig, RoleModelTarget};
 use crate::core::reasoning::ReasoningEffort;
 use crate::core::types::{MemberName, RoleId};
 
-/// Driver, command, billing and effort one turn runs on.
+/// Provider, driver, command, billing and effort one turn runs on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TurnTarget {
+    pub(super) provider: String,
     pub(super) driver: String,
     pub(super) command: Vec<String>,
     pub(super) billing: Option<Billing>,
@@ -48,6 +49,7 @@ impl TurnModel {
             pos: None,
             role_effort,
             target: TurnTarget {
+                provider: String::new(),
                 driver: String::new(),
                 command: Vec::new(),
                 billing: None,
@@ -138,6 +140,7 @@ impl TurnModel {
     /// harness.
     fn target_from(&self, t: &RoleModelTarget) -> TurnTarget {
         let own = || TurnTarget {
+            provider: t.provider.clone(),
             driver: t.driver.clone(),
             command: t.command.clone(),
             billing: t.billing,
@@ -148,6 +151,7 @@ impl TurnModel {
             Some(driver) if *driver == t.driver => own(),
             Some(driver) if *driver == self.target.driver => self.target.clone(),
             Some(driver) => TurnTarget {
+                provider: String::new(),
                 driver: driver.clone(),
                 command: Vec::new(),
                 billing: None,

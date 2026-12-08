@@ -225,7 +225,7 @@ async fn first_message_carries_goal_notes_and_assignment_and_scouts_run_read_onl
 
     // Same read-only switch the drivers already have.
     assert!(
-        build_codex_exec_args(&scout, None, "p")
+        build_codex_exec_args(&scout, None)
             .windows(2)
             .any(|w| w == ["--sandbox", "read-only"])
     );
