@@ -392,6 +392,59 @@ pub fn format_pid_stop_command(
     }
 }
 
+/// Pure predicate checking whether an OS process image name/path belongs to `swarm-runner`.
+pub fn is_swarm_runner_image_name(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let basename = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let lower = basename.to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    matches!(
+        stem,
+        "swarm-runner" | "swarm-runner-desktop" | "swarm-runner-de"
+    )
+}
+
+/// Pure parser extracting the Windows `tasklist /FO CSV /NH` image name for `pid`.
+pub fn parse_windows_tasklist_csv_image(stdout: &str, pid: u32) -> Option<String> {
+    let pid_str = pid.to_string();
+    for line in stdout.lines() {
+        let Some(rest) = line.trim().strip_prefix('"') else {
+            continue;
+        };
+        let Some(end_img) = rest.find('"') else {
+            continue;
+        };
+        let image = &rest[..end_img];
+        let Some(after_comma) = rest.get(end_img + 1..).and_then(|s| s.strip_prefix(",\"")) else {
+            continue;
+        };
+        let Some(end_pid) = after_comma.find('"') else {
+            continue;
+        };
+        if after_comma[..end_pid] == pid_str {
+            return Some(image.to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn windows_pid_image(pid: u32) -> Option<String> {
+    let output = Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_windows_tasklist_csv_image(&stdout, pid)
+}
+
 /// Checks whether a validated OS process ID is currently alive without using `unsafe`.
 pub fn is_pid_alive(pid: u32) -> bool {
     if validate_pid(pid).is_err() {
@@ -415,9 +468,30 @@ pub fn is_pid_alive(pid: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        let Ok(output) = Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        windows_pid_image(pid).is_some()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+/// Checks whether `pid` is currently alive AND belongs to a `swarm-runner` process image.
+///
+/// Prevents `swarm-runner stop` from signalling an unrelated process that reused a stale PID.
+pub fn is_swarm_runner_pid(pid: u32) -> bool {
+    if validate_pid(pid).is_err() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        if !is_pid_alive(pid) {
+            return false;
+        }
+        let Ok(output) = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "comm="])
             .stdin(Stdio::null())
+            .stderr(Stdio::null())
             .output()
         else {
             return false;
@@ -426,7 +500,14 @@ pub fn is_pid_alive(pid: u32) -> bool {
             return false;
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
-        stdout.contains(&format!(",\"{pid}\","))
+        stdout
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .is_some_and(is_swarm_runner_image_name)
+    }
+    #[cfg(windows)]
+    {
+        windows_pid_image(pid).is_some_and(|image| is_swarm_runner_image_name(&image))
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -467,5 +548,57 @@ pub async fn wait_for_shutdown_signal() {
     #[cfg(not(any(unix, windows)))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn swarm_runner_image_name_matches_expected_binaries_only() {
+        for ok in [
+            "swarm-runner",
+            "/usr/local/bin/swarm-runner",
+            "swarm-runner.exe",
+            "C:\\Program Files\\Swarm Runner\\Swarm-Runner.EXE",
+            "swarm-runner-desktop",
+            "/Applications/Swarm Runner.app/Contents/MacOS/swarm-runner-desktop",
+            "swarm-runner-desktop.exe",
+            "swarm-runner-de",
+        ] {
+            assert!(is_swarm_runner_image_name(ok), "expected match for {ok:?}");
+        }
+        for bad in [
+            "",
+            "   ",
+            "sleep",
+            "/bin/sleep",
+            "cmd.exe",
+            "node.exe",
+            "swarm-runner-other",
+        ] {
+            assert!(
+                !is_swarm_runner_image_name(bad),
+                "expected rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_windows_tasklist_csv_image_extracts_matching_pid() {
+        let csv = "\"swarm-runner.exe\",\"4242\",\"Console\",\"1\",\"12,340 K\"\r\n";
+        assert_eq!(
+            parse_windows_tasklist_csv_image(csv, 4242).as_deref(),
+            Some("swarm-runner.exe")
+        );
+        assert_eq!(parse_windows_tasklist_csv_image(csv, 9999), None);
+        assert_eq!(
+            parse_windows_tasklist_csv_image(
+                "INFO: No tasks are running which match the specified criteria.\r\n",
+                4242
+            ),
+            None
+        );
     }
 }

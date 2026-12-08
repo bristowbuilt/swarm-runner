@@ -377,7 +377,7 @@ impl NotificationTracker {
         let new_state = match status {
             "running" => RepoAttentionState::Running,
             "completed" => RepoAttentionState::Completed,
-            "interrupted" => RepoAttentionState::Interrupted,
+            "interrupted" | "paused" => RepoAttentionState::Interrupted,
             "stopped" => RepoAttentionState::Idle,
             _ => return None,
         };
@@ -471,7 +471,9 @@ pub fn classify_repo_state(snap: &RepoStatusSnapshot) -> RepoAttentionState {
         )
     {
         RepoAttentionState::Running
-    } else if snap.stage == "interrupted" || snap.interrupted_run_id.is_some() {
+    } else if matches!(snap.stage.as_str(), "interrupted" | "paused")
+        || snap.interrupted_run_id.is_some()
+    {
         RepoAttentionState::Interrupted
     } else if snap.stage == "completed"
         || (snap.stage == "ready" && snap.completed_run_id.is_some())
@@ -842,5 +844,36 @@ mod tests {
             parse_deep_link_fragment("#desktop?repo=alpha&tab=overview&run=bad%2"),
             None
         );
+    }
+
+    #[test]
+    fn paused_stage_and_status_map_to_interrupted_attention_state() {
+        use super::{
+            DesktopNotification, NotificationKind, NotificationTracker, RepoAttentionState,
+            RepoStatusSnapshot, classify_repo_state,
+        };
+
+        let snap = RepoStatusSnapshot {
+            repo_id: "repo-1".to_owned(),
+            repo_name: "Repo One".to_owned(),
+            stage: "paused".to_owned(),
+            active_run_id: None,
+            interrupted_run_id: Some("run-paused-1".to_owned()),
+            completed_run_id: None,
+            pending_pdd_approvals: 0,
+            pending_human_mentions: 0,
+        };
+        assert_eq!(classify_repo_state(&snap), RepoAttentionState::Interrupted);
+
+        let mut tracker = NotificationTracker::new();
+        let notif =
+            tracker.ingest_swarm_status_event("repo-1", "Repo One", "run-paused-1", "paused");
+        assert!(matches!(
+            notif,
+            Some(DesktopNotification {
+                kind: NotificationKind::Interrupted,
+                ..
+            })
+        ));
     }
 }

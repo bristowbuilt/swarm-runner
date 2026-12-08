@@ -67,24 +67,23 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
                 let done = runs.first().is_some_and(|r| r.status == "completed");
                 let interrupted = runs
                     .iter()
-                    .find(|r| r.status == "interrupted")
-                    .map(|r| r.run_id.clone());
+                    .find(|r| is_resumable_run_status(&r.status))
+                    .map(|r| (r.run_id.clone(), r.status.clone()));
                 let escalations = store.list_escalations().unwrap_or_default();
                 (ints, briefs, done, interrupted, escalations)
             });
+        let (interrupted_run_id, resumable_status) = match interrupted_run_id {
+            Some((id, status)) => (Some(id), Some(status)),
+            None => (None, None),
+        };
 
         let Some(active) = self.active_swarm(repo_id) else {
-            let stage = if interrupted_run_id.is_some() {
-                "interrupted"
-            } else if pending_interviews > 0 {
-                "needs_interview"
-            } else if pending_briefs > 0 {
-                "brief_ready"
-            } else if latest_completed {
-                "ready"
-            } else {
-                "idle"
-            };
+            let stage = derive_inactive_stage(
+                resumable_status.as_deref(),
+                pending_interviews,
+                pending_briefs,
+                latest_completed,
+            );
             return RepoAttention {
                 active_run_id: None,
                 interrupted_run_id,
@@ -172,6 +171,29 @@ fn count_specs_needing_human_signoff(
             })
         })
         .count()
+}
+
+fn derive_inactive_stage(
+    resumable_status: Option<&str>,
+    pending_interviews: usize,
+    pending_briefs: usize,
+    latest_completed: bool,
+) -> &'static str {
+    if let Some(status) = resumable_status {
+        if status == "paused" {
+            "paused"
+        } else {
+            "interrupted"
+        }
+    } else if pending_interviews > 0 {
+        "needs_interview"
+    } else if pending_briefs > 0 {
+        "brief_ready"
+    } else if latest_completed {
+        "ready"
+    } else {
+        "idle"
+    }
 }
 
 fn derive_active_stage(
@@ -389,6 +411,10 @@ pub(super) fn reconcile_interrupted_runs(repos: &[RegisteredRepo]) {
     }
 }
 
+fn is_resumable_run_status(status: &str) -> bool {
+    matches!(status, "interrupted" | "paused")
+}
+
 fn collect_interrupted_run_cards(
     repo: &RegisteredRepo,
     store: &AdvisorStore,
@@ -400,8 +426,19 @@ fn collect_interrupted_run_cards(
     };
     for run in runs
         .into_iter()
-        .filter(|r| r.status == "interrupted" && Some(r.run_id.as_str()) != active_run_id)
+        .filter(|r| is_resumable_run_status(&r.status) && Some(r.run_id.as_str()) != active_run_id)
     {
+        let is_paused = run.status == "paused";
+        let subtitle = if is_paused {
+            if run.summary.trim().is_empty() {
+                "Paused — fix the CLI or PATH, then click to resume.".to_owned()
+            } else {
+                truncate_chars(run.summary.lines().next().unwrap_or(""), 120)
+            }
+        } else {
+            "Interrupted by restart — board & worktrees preserved. Click to resume.".to_owned()
+        };
+        let badge = if is_paused { "Paused" } else { "Interrupted" };
         cards.push(HubBoardCard {
             id: run.run_id.clone(),
             column: "needs_you".to_owned(),
@@ -413,9 +450,8 @@ fn collect_interrupted_run_cards(
             } else {
                 run.title
             },
-            subtitle: "Interrupted by restart — board & worktrees preserved. Click to resume."
-                .to_owned(),
-            badge: "Interrupted".to_owned(),
+            subtitle,
+            badge: badge.to_owned(),
             target_tab: "overview".to_owned(),
             run_id: Some(run.run_id),
             brief: None,
@@ -438,7 +474,7 @@ fn collect_done_run_cards(
     merge_discovered_disk_runs(Path::new(&repo.path), &mut runs);
     for run in runs
         .into_iter()
-        .filter(|r| r.status != "interrupted" && Some(r.run_id.as_str()) != active_run_id)
+        .filter(|r| !is_resumable_run_status(&r.status) && Some(r.run_id.as_str()) != active_run_id)
         .take(4)
     {
         let summary_line = if run.summary.trim().is_empty() {
@@ -470,5 +506,80 @@ fn collect_done_run_cards(
             escalation: None,
             timestamp_utc: run.finished_at_utc.unwrap_or(run.started_at_utc),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::adapters::drivers::{BoxTurnFuture, TurnOutcome, TurnRequest};
+    use crate::adapters::hub::types::RunRecord;
+    use crate::core::types::{ProofTier, WorkflowMode};
+
+    #[derive(Debug, Default)]
+    struct NoopExecutor;
+
+    impl TurnExecutor for NoopExecutor {
+        fn execute_turn(&self, _req: TurnRequest) -> BoxTurnFuture<'_> {
+            Box::pin(async move {
+                Ok(TurnOutcome {
+                    session_id: None,
+                    final_text: String::new(),
+                    quota_exhausted: false,
+                })
+            })
+        }
+    }
+
+    #[test]
+    fn paused_run_is_reported_as_resumable_in_repo_attention_and_needs_you_board()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = TempDir::new()?;
+        let repo_dir = tmp.path().join("repo-paused");
+        std::fs::create_dir_all(&repo_dir)?;
+        let hub = SwarmHub::open(tmp.path().join("hub-home"), Arc::new(NoopExecutor))?;
+        let reg = hub.register_repo(&repo_dir)?;
+
+        let store = AdvisorStore::open(&repo_dir)?;
+        store.upsert_run_record(&RunRecord {
+            run_id: "run-spawn-paused".to_owned(),
+            title: "Blocked Run".to_owned(),
+            goal: "Verify paused run is resumable".to_owned(),
+            run_dir: repo_dir
+                .join(".swarm/runs/run-spawn-paused")
+                .to_string_lossy()
+                .into_owned(),
+            proof_tier: ProofTier::Stateful,
+            workflow_mode: WorkflowMode::Standard,
+            status: "paused".to_owned(),
+            started_at_utc: Utc::now().to_rfc3339(),
+            finished_at_utc: Some(Utc::now().to_rfc3339()),
+            summary: "Spawn failed 3x for /usr/local/bin/claude".to_owned(),
+        })?;
+
+        let att = hub.repo_attention(&reg.id);
+        assert_eq!(att.active_run_id, None);
+        assert_eq!(att.interrupted_run_id.as_deref(), Some("run-spawn-paused"));
+        assert_eq!(att.stage, "paused");
+
+        let cards = hub.list_board_cards()?;
+        let needs_you: Vec<_> = cards
+            .iter()
+            .filter(|c| c.column == "needs_you" && c.run_id.as_deref() == Some("run-spawn-paused"))
+            .collect();
+        assert_eq!(needs_you.len(), 1);
+        assert_eq!(needs_you[0].kind, "interrupted_run");
+        assert_eq!(needs_you[0].badge, "Paused");
+        assert!(
+            !cards
+                .iter()
+                .any(|c| c.column == "done" && c.run_id.as_deref() == Some("run-spawn-paused")),
+            "paused run must not be filed under done"
+        );
+        Ok(())
     }
 }

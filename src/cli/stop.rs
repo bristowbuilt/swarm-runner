@@ -20,7 +20,7 @@ use crate::adapters::hub::default_hub_home;
 use crate::adapters::hub_web::{PeerIpOverride, check_loopback_host_and_origin};
 use crate::adapters::win_job::{
     StalePidDisposition, cleanup_stale_pid_file, format_graceful_stop_url, format_hub_health_url,
-    format_pid_stop_command, hub_pid_path, is_pid_alive, read_hub_pid, remove_hub_pid,
+    format_pid_stop_command, hub_pid_path, is_swarm_runner_pid, read_hub_pid, remove_hub_pid,
 };
 use crate::core::remote_auth::is_loopback_ip;
 
@@ -177,7 +177,7 @@ async fn wait_until_unreachable(client: &reqwest::Client, port: u16, timeout: Du
 async fn wait_until_pid_exits(pid: u32, timeout: Duration) -> bool {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        if !is_pid_alive(pid) {
+        if !is_swarm_runner_pid(pid) {
             return true;
         }
         let now = tokio::time::Instant::now();
@@ -190,6 +190,9 @@ async fn wait_until_pid_exits(pid: u32, timeout: Duration) -> bool {
 }
 
 async fn run_pid_stop_command(pid: u32, force: bool) -> Result<(), String> {
+    if !is_swarm_runner_pid(pid) {
+        return Ok(());
+    }
     let (program, args) =
         format_pid_stop_command(pid, force, cfg!(windows)).map_err(|err| err.to_string())?;
     let status = tokio::process::Command::new(&program)
@@ -200,7 +203,7 @@ async fn run_pid_stop_command(pid: u32, force: bool) -> Result<(), String> {
         .status()
         .await
         .map_err(|err| format!("failed to run `{program}` for PID {pid}: {err}"))?;
-    if !status.success() && is_pid_alive(pid) {
+    if !status.success() && is_swarm_runner_pid(pid) {
         return Err(format!(
             "`{program}` exited with status {status} while stopping PID {pid}"
         ));
@@ -285,7 +288,7 @@ async fn stop_live_hub(
 
     if post_accepted && wait_until_unreachable(client, args.port, timeout).await {
         if let Some(p) = pid
-            && !is_pid_alive(p)
+            && !is_swarm_runner_pid(p)
         {
             let _ = remove_hub_pid(hub_home, Some(p));
         }
@@ -300,14 +303,14 @@ async fn stop_live_hub(
 
     if !post_accepted
         && let Some(p) = pid
-        && is_pid_alive(p)
+        && is_swarm_runner_pid(p)
     {
         return stop_via_pid(hub_home, args.port, p, timeout, args.force).await;
     }
 
     if args.force
         && let Some(p) = pid
-        && is_pid_alive(p)
+        && is_swarm_runner_pid(p)
     {
         run_pid_stop_command(p, true).await?;
         if wait_until_pid_exits(p, FORCE_WAIT_TIMEOUT).await {
@@ -359,7 +362,7 @@ pub async fn stop_hub(args: &StopArgs) -> Result<StopReport, String> {
         return stop_live_hub(&client, args, &hub_home).await;
     }
 
-    let disposition = cleanup_stale_pid_file(&hub_home, is_pid_alive).map_err(|err| {
+    let disposition = cleanup_stale_pid_file(&hub_home, is_swarm_runner_pid).map_err(|err| {
         format!(
             "failed to inspect {}: {err}",
             hub_pid_path(&hub_home).display()
@@ -450,5 +453,67 @@ pub async fn cmd_stop(args: &StopArgs) -> ExitCode {
             eprintln!("error: {err}");
             ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::adapters::win_job::write_hub_pid;
+
+    struct ChildGuard(std::process::Child);
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_treats_reused_unrelated_pid_as_stale_without_signalling()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::TempDir::new()?;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        drop(listener);
+
+        let (prog, args): (&str, &[&str]) = if cfg!(windows) {
+            ("ping", &["-n", "60", "127.0.0.1"])
+        } else {
+            ("sleep", &["60"])
+        };
+        let child = std::process::Command::new(prog)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let mut guard = ChildGuard(child);
+        let decoy_pid = guard.0.id();
+
+        write_hub_pid(tmp.path(), decoy_pid)?;
+
+        let report = stop_hub(&StopArgs {
+            port,
+            hub_home: Some(tmp.path().to_path_buf()),
+            timeout_secs: 2,
+            force: true,
+            json: false,
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+
+        assert_eq!(report.outcome, StopOutcome::CleanedStalePid);
+        assert_eq!(report.pid, Some(decoy_pid));
+        assert!(
+            !hub_pid_path(tmp.path()).exists(),
+            "stale hub.pid pointing to an unrelated process must be removed"
+        );
+        assert!(
+            guard.0.try_wait()?.is_none(),
+            "unrelated decoy process (PID {decoy_pid}) must NOT be signalled or terminated"
+        );
+        Ok(())
     }
 }
