@@ -2,23 +2,90 @@
 //!
 //! Rust's `std::process::Command` invokes `.cmd`/`.bat` scripts through `cmd.exe /c` and rejects
 //! arguments containing `\r` or `\n` with `InvalidInput` (CVE-2024-24576). Unwrapping npm-style
-//! shims directly to `(node.exe, [flags..., script.js])` spawns Node via `CreateProcessW` so
-//! multi-line prompts survive intact.
+//! shims directly to `(target.exe, [prefix_args...])` or `(node.exe, [flags..., script.js])`
+//! spawns the underlying binary via `CreateProcessW` so multi-line arguments survive intact.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Target extracted from a Windows npm/yarn/pnpm `.cmd`/`.bat` shim line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dp0Target {
+    /// A Node.js script entrypoint (`.js`/`.mjs`/`.cjs`) with optional leading Node flags.
+    NodeScript {
+        flags: Vec<String>,
+        rel_path: String,
+    },
+    /// A native Windows executable (`.exe`) invoked directly without `cmd.exe` or Node.
+    NativeExe {
+        rel_path: String,
+        prefix_args: Vec<String>,
+    },
+}
+
 /// Returns true when `path` has a Windows batch script extension (`.cmd` or `.bat`).
-pub(super) fn is_windows_batch_script(path: &Path) -> bool {
+pub fn is_windows_batch_script(path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
 }
 
-/// If `shim_path` is a Windows npm/yarn/pnpm `.cmd`/`.bat` shim launching a `.js`/`.mjs`/`.cjs`
-/// entrypoint via Node, resolves it directly to `(node_executable, [flags..., script_path])`.
-pub(super) fn resolve_windows_cmd_shim<F>(
+/// Extracts a `%dp0%` / `%~dp0` Node script (`.js`/`.mjs`/`.cjs`) or native executable (`.exe`)
+/// target from a single `.cmd`/`.bat` shim line, ignoring `REM`/`::` comments, `IF EXIST` guards,
+/// and `SET` assignments.
+pub fn extract_dp0_target_from_line(line: &str) -> Option<Dp0Target> {
+    if is_ignored_batch_line(line) {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut native_exe: Option<Dp0Target> = None;
+    while i < bytes.len() {
+        if bytes[i] != b'"' {
+            i += 1;
+            continue;
+        }
+        let quote_start = i;
+        let Some(rel_end) = line[i + 1..].find('"') else {
+            break;
+        };
+        let quote_end = i + 1 + rel_end;
+        let inner = &line[i + 1..quote_end];
+        i = quote_end + 1;
+
+        let Some(rest) = strip_dp0_prefix(inner) else {
+            continue;
+        };
+        if rest.is_empty() || rest.contains('%') || rest.contains('"') {
+            continue;
+        }
+        let basename = rest.rsplit(['\\', '/']).next().unwrap_or(rest);
+        let Some(ext) = Path::new(basename).extension().and_then(OsStr::to_str) else {
+            continue;
+        };
+        if ext.eq_ignore_ascii_case("js")
+            || ext.eq_ignore_ascii_case("mjs")
+            || ext.eq_ignore_ascii_case("cjs")
+        {
+            return Some(Dp0Target::NodeScript {
+                flags: extract_node_flags(&line[..quote_start]),
+                rel_path: rest.to_owned(),
+            });
+        }
+        if ext.eq_ignore_ascii_case("exe") && native_exe.is_none() {
+            native_exe = Some(Dp0Target::NativeExe {
+                rel_path: rest.to_owned(),
+                prefix_args: extract_native_prefix_args(&line[quote_end + 1..]),
+            });
+        }
+    }
+    native_exe
+}
+
+/// If `shim_path` is a Windows npm/yarn/pnpm `.cmd`/`.bat` shim launching either a native `.exe`
+/// or a `.js`/`.mjs`/`.cjs` entrypoint via Node, resolves it directly to `(program, prefix_args)`.
+pub fn resolve_windows_cmd_shim<F>(
     shim_path: &Path,
     find_node: F,
 ) -> Option<(PathBuf, Vec<OsString>)>
@@ -30,99 +97,111 @@ where
         return None;
     }
     let contents = fs::read_to_string(shim_path).ok()?;
-    let prefix_args = parse_windows_npm_shim_args(shim_path, &contents)?;
-    let shim_dir = shim_path.parent()?;
-    let local_node = shim_dir.join("node.exe");
-    let node_exe = if local_node.is_file() {
-        local_node
-    } else {
-        find_node().unwrap_or_else(|| PathBuf::from("node"))
-    };
-    Some((node_exe, prefix_args))
-}
-
-fn parse_windows_npm_shim_args(shim_path: &Path, contents: &str) -> Option<Vec<OsString>> {
     let shim_dir = shim_path.parent()?;
     for line in contents.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("::")
-            || trimmed
-                .get(..4)
-                .is_some_and(|p| p.eq_ignore_ascii_case("rem "))
-        {
-            continue;
-        }
-        let Some((flags, rel)) = extract_dp0_js_from_line(line) else {
+        let Some(target) = extract_dp0_target_from_line(line) else {
             continue;
         };
-        let mut script_path = shim_dir.to_path_buf();
-        for seg in rel
-            .trim_start_matches(['\\', '/'])
-            .split(['\\', '/'])
-            .filter(|s| !s.is_empty())
-        {
-            script_path.push(seg);
-        }
-        if script_path.is_file() {
-            let mut args: Vec<OsString> = flags.into_iter().map(OsString::from).collect();
-            args.push(script_path.into_os_string());
-            return Some(args);
+        match target {
+            Dp0Target::NativeExe {
+                rel_path,
+                prefix_args,
+            } => {
+                let exe_path = join_dp0_rel_path(shim_dir, &rel_path);
+                if exe_path.is_file() {
+                    let args = prefix_args.into_iter().map(OsString::from).collect();
+                    return Some((exe_path, args));
+                }
+            }
+            Dp0Target::NodeScript { flags, rel_path } => {
+                let script_path = join_dp0_rel_path(shim_dir, &rel_path);
+                if script_path.is_file() {
+                    let local_node = shim_dir.join("node.exe");
+                    let node_exe = if local_node.is_file() {
+                        local_node
+                    } else {
+                        find_node().unwrap_or_else(|| PathBuf::from("node"))
+                    };
+                    let mut args: Vec<OsString> = flags.into_iter().map(OsString::from).collect();
+                    args.push(script_path.into_os_string());
+                    return Some((node_exe, args));
+                }
+            }
         }
     }
     None
 }
 
-fn extract_dp0_js_from_line(line: &str) -> Option<(Vec<String>, String)> {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'"' {
-            i += 1;
-            continue;
-        }
-        let quote_start = i;
-        let Some(rel_end) = line[i + 1..].find('"') else {
-            break;
-        };
-        let inner = &line[i + 1..i + 1 + rel_end];
-        i = i + 1 + rel_end + 1;
-
-        let lower = inner.to_ascii_lowercase();
-        let rest = if lower.starts_with("%dp0%") || lower.starts_with("%~dp0") {
-            &inner[5..]
-        } else {
-            continue;
-        };
-        if rest.is_empty() || rest.contains('%') || rest.contains('"') {
-            continue;
-        }
-        let basename = rest.rsplit(['\\', '/']).next().unwrap_or(rest);
-        let is_js = Path::new(basename)
-            .extension()
-            .and_then(OsStr::to_str)
-            .is_some_and(|ext| {
-                ext.eq_ignore_ascii_case("js")
-                    || ext.eq_ignore_ascii_case("mjs")
-                    || ext.eq_ignore_ascii_case("cjs")
-            });
-        if !is_js {
-            continue;
-        }
-        let mut flags: Vec<String> = line[..quote_start]
-            .split_whitespace()
-            .rev()
-            .take_while(|tok| {
-                tok.starts_with('-')
-                    && tok.bytes().all(|b| {
-                        b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=' | b'.')
-                    })
-            })
-            .map(ToOwned::to_owned)
-            .collect();
-        flags.reverse();
-        return Some((flags, rest.to_owned()));
+fn is_ignored_batch_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let stmt = trimmed.strip_prefix('@').map_or(trimmed, str::trim_start);
+    if stmt.is_empty() || stmt.starts_with("::") {
+        return true;
     }
-    None
+    let word_end = stmt
+        .find(|c: char| c.is_ascii_whitespace())
+        .unwrap_or(stmt.len());
+    let kw = &stmt[..word_end];
+    kw.eq_ignore_ascii_case("rem")
+        || kw.eq_ignore_ascii_case("if")
+        || kw.eq_ignore_ascii_case("set")
+}
+
+fn strip_dp0_prefix(inner: &str) -> Option<&str> {
+    let prefix = inner.get(..5)?;
+    if prefix.eq_ignore_ascii_case("%dp0%") || prefix.eq_ignore_ascii_case("%~dp0") {
+        Some(&inner[5..])
+    } else {
+        None
+    }
+}
+
+fn join_dp0_rel_path(shim_dir: &Path, rel: &str) -> PathBuf {
+    let mut path = shim_dir.to_path_buf();
+    for seg in rel
+        .trim_start_matches(['\\', '/'])
+        .split(['\\', '/'])
+        .filter(|s| !s.is_empty())
+    {
+        path.push(seg);
+    }
+    path
+}
+
+fn extract_node_flags(before_quote: &str) -> Vec<String> {
+    let mut flags: Vec<String> = before_quote
+        .split_whitespace()
+        .rev()
+        .take_while(|tok| {
+            tok.starts_with('-')
+                && tok
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'=' | b'.'))
+        })
+        .map(ToOwned::to_owned)
+        .collect();
+    flags.reverse();
+    flags
+}
+
+fn extract_native_prefix_args(after_quote: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    for tok in after_quote.split_whitespace() {
+        if tok == "%*"
+            || tok.contains('%')
+            || tok.starts_with('&')
+            || tok.starts_with('|')
+            || tok.starts_with(')')
+            || tok.contains('>')
+        {
+            break;
+        }
+        let cleaned = tok.trim_matches('"');
+        if !cleaned.is_empty() {
+            args.push(cleaned.to_owned());
+        }
+    }
+    args
 }
 
 #[cfg(test)]
@@ -235,5 +314,41 @@ mod tests {
                 vec!["--append-system-prompt".to_owned(), multiline.to_owned()]
             );
         }
+    }
+
+    #[test]
+    fn windows_claude_exe_cmd_shim_unwraps_directly_without_node() {
+        const REAL_CLAUDE_CMD_SHIM: &str = "@ECHO off\r\nGOTO start\r\n:find_dp0\r\n\
+            SET dp0=%~dp0\r\nEXIT /b\r\n:start\r\nSETLOCAL\r\nCALL :find_dp0\r\n\
+            endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & \
+            \"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\" %*\r\n";
+
+        let tmp = TempDir::new().expect("tempdir");
+        let npm_dir = tmp.path().join("npm");
+        let exe_path = npm_dir.join(
+            [
+                "node_modules",
+                "@anthropic-ai",
+                "claude-code",
+                "bin",
+                "claude.exe",
+            ]
+            .iter()
+            .collect::<PathBuf>(),
+        );
+        fs::create_dir_all(exe_path.parent().expect("parent")).expect("mkdir exe dir");
+        fs::write(&exe_path, b"MZ").expect("write claude.exe");
+        fs::write(npm_dir.join("node.exe"), b"MZ").expect("write sibling node.exe");
+
+        let claude_cmd = npm_dir.join("claude.cmd");
+        fs::write(&claude_cmd, REAL_CLAUDE_CMD_SHIM).expect("write claude.cmd");
+
+        let mut node_lookup_called = false;
+        let resolved = resolve_windows_cmd_shim(&claude_cmd, || {
+            node_lookup_called = true;
+            Some(PathBuf::from("node.exe"))
+        });
+        assert_eq!(resolved, Some((exe_path, Vec::new())));
+        assert!(!node_lookup_called);
     }
 }
