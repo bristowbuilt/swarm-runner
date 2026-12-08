@@ -15,6 +15,9 @@ use crate::core::service::augment_path_for_platform;
 #[cfg(any(windows, test))]
 #[path = "win_cmd_shim.rs"]
 mod win_cmd_shim;
+#[path = "win_compat.rs"]
+mod win_compat;
+pub use win_compat::{canonicalize, shell_program};
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;

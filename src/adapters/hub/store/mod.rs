@@ -36,8 +36,8 @@ impl AdvisorStore {
     pub fn open(repo_root: &Path) -> Result<Self, HubError> {
         let swarm_dir = repo_root.join(".swarm");
         fs::create_dir_all(&swarm_dir)?;
-        let canonical_root =
-            fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+        let canonical_root = crate::adapters::platform::canonicalize(repo_root)
+            .unwrap_or_else(|_| repo_root.to_path_buf());
         let repo_id = derive_repo_id(&canonical_root.to_string_lossy());
         let db_path = swarm_dir.join("advisor.db");
         let conn = Connection::open(db_path)?;

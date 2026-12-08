@@ -26,7 +26,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
                 path.display()
             )));
         }
-        let canonical = fs::canonicalize(path)?;
+        let canonical = crate::adapters::platform::canonicalize(path)?;
         let path_str = canonical.to_string_lossy().into_owned();
         let id = derive_repo_id(&path_str);
         let name = canonical

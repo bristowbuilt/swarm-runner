@@ -413,7 +413,7 @@ pub fn write_mcp_config(
 ) -> std::io::Result<PathBuf> {
     let dir = run_dir.join("mcp");
     fs::create_dir_all(&dir)?;
-    let abs_dir = fs::canonicalize(&dir)?;
+    let abs_dir = crate::adapters::platform::canonicalize(&dir)?;
     let exe = std::env::current_exe()?;
     let cfg = json!({
         "mcpServers": {

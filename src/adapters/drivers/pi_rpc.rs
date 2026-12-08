@@ -343,7 +343,7 @@ pub fn write_pi_mcp_extension(
 ) -> std::io::Result<PathBuf> {
     let dir = run_dir.join("mcp").join(member.as_str());
     fs::create_dir_all(&dir)?;
-    let abs_dir = fs::canonicalize(&dir)?;
+    let abs_dir = crate::adapters::platform::canonicalize(&dir)?;
     let path = abs_dir.join("swarm-board-ext.mjs");
     fs::write(&path, render_pi_mcp_extension(mcp_url, mcp_token))?;
     Ok(path)

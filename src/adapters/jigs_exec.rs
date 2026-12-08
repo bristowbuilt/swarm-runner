@@ -88,7 +88,7 @@ pub(crate) fn run_shell_within_limit(
     cache: &CacheConfig,
     limit: Option<Duration>,
 ) -> std::io::Result<Option<Output>> {
-    let mut cmd = Command::new("sh");
+    let mut cmd = Command::new(crate::adapters::platform::shell_program());
     cmd.arg("-c").arg(command).current_dir(dir);
     worktree_cache::apply_build_cache_env(&mut cmd, Some(cache), dir);
     output_within(&mut cmd, limit, check_gets_own_group())
@@ -182,7 +182,7 @@ fn execute_jig_script(
     mode: CheckMode,
     config: &ProjectConfig,
 ) -> JigStepReport {
-    let mut cmd = Command::new("sh");
+    let mut cmd = Command::new(crate::adapters::platform::shell_program());
     cmd.arg(script);
     cmd.arg("--mode").arg(mode.as_str());
     if let Some(sha) = base_sha {
@@ -230,7 +230,7 @@ fn execute_shell_check(
     mode: CheckMode,
     config: &ProjectConfig,
 ) -> JigStepReport {
-    let mut cmd = Command::new("sh");
+    let mut cmd = Command::new(crate::adapters::platform::shell_program());
     cmd.arg("-c")
         .arg(command)
         .current_dir(target)
@@ -293,7 +293,7 @@ mod tests {
         let start = Instant::now();
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("child.pid");
-        let mut cmd = Command::new("sh");
+        let mut cmd = Command::new(crate::adapters::platform::shell_program());
         // The script starts a child that also outlives the limit; both must go.
         cmd.args([
             "-c",
@@ -332,7 +332,7 @@ mod tests {
 
     #[test]
     fn check_command_within_its_limit_returns_its_output() {
-        let mut cmd = Command::new("sh");
+        let mut cmd = Command::new(crate::adapters::platform::shell_program());
         cmd.args(["-c", "echo out; echo err >&2; exit 3"]);
         let out = output_within(&mut cmd, Some(Duration::from_secs(60)), true)
             .unwrap()

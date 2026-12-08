@@ -224,18 +224,23 @@ fn detect_source_dir(repo_paths: &[PathBuf]) -> Option<PathBuf> {
         }
         let candidate = PathBuf::from(trimmed);
         return is_swarm_runner_checkout(&candidate)
-            .then(|| fs::canonicalize(&candidate).unwrap_or(candidate));
+            .then(|| crate::adapters::platform::canonicalize(&candidate).unwrap_or(candidate));
     }
 
     for repo_path in repo_paths {
         if is_swarm_runner_checkout(repo_path) {
-            return Some(fs::canonicalize(repo_path).unwrap_or_else(|_| repo_path.clone()));
+            return Some(
+                crate::adapters::platform::canonicalize(repo_path)
+                    .unwrap_or_else(|_| repo_path.clone()),
+            );
         }
     }
 
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     if is_swarm_runner_checkout(&manifest_dir) {
-        return Some(fs::canonicalize(&manifest_dir).unwrap_or(manifest_dir));
+        return Some(
+            crate::adapters::platform::canonicalize(&manifest_dir).unwrap_or(manifest_dir),
+        );
     }
 
     None

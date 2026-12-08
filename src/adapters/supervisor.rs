@@ -86,8 +86,8 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
     }
 
     pub async fn run(&self, opts: RunOptions) -> Result<RunSummary, BrokerError> {
-        let abs_target =
-            std::fs::canonicalize(&opts.target).unwrap_or_else(|_| opts.target.clone());
+        let abs_target = crate::adapters::platform::canonicalize(&opts.target)
+            .unwrap_or_else(|_| opts.target.clone());
         let abs_run_dir = if opts.run_dir.is_absolute() {
             opts.run_dir.clone()
         } else {
@@ -143,8 +143,8 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
 
     /// Resumes an interrupted standalone swarm run from its persisted `run.db` and worktrees.
     pub async fn resume(&self, opts: ResumeOptions) -> Result<RunSummary, BrokerError> {
-        let abs_target =
-            std::fs::canonicalize(&opts.target).unwrap_or_else(|_| opts.target.clone());
+        let abs_target = crate::adapters::platform::canonicalize(&opts.target)
+            .unwrap_or_else(|_| opts.target.clone());
         let abs_run_dir = if opts.run_dir.is_absolute() {
             opts.run_dir.clone()
         } else {
