@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::adapters::platform::atomic_replace_file;
 use crate::core::error::CoreError;
 use crate::core::secrets::{
     SecretSummary, build_secret_summaries, mask_secret_value, redact_text_with_secrets,
@@ -287,7 +288,7 @@ fn write_vault_file_atomic(hub_home: &Path, vault: &SecretsVaultFile) -> Result<
         file.sync_all()?;
         drop(file);
         enforce_owner_only_permissions(&tmp_path)?;
-        fs::rename(&tmp_path, &target)?;
+        atomic_replace_file(&tmp_path, &target)?;
         Ok(())
     })();
 

@@ -1,9 +1,9 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use thiserror::Error;
 
 use crate::adapters::config::load_or_detect_project_config;
+use crate::adapters::platform::background_std_command;
 use crate::adapters::worktree_cache;
 
 #[derive(Debug, Error)]
@@ -697,7 +697,7 @@ fn run_git(repo: &Path, args: &[&str]) -> Result<String, GitError> {
 
 /// [`run_git`] with `env` set for this one command.
 fn run_git_env(repo: &Path, args: &[&str], env: &[(String, String)]) -> Result<String, GitError> {
-    let output = Command::new("git")
+    let output = background_std_command("git")
         .arg("-C")
         .arg(repo)
         .args(args)

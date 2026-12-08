@@ -12,6 +12,7 @@ use crate::adapters::config::default_hub_home;
 use crate::adapters::drivers::{
     ActivityEvent, TurnAttachment, TurnOutcome, TurnRequest, looks_like_quota_error,
 };
+use crate::adapters::platform::{background_std_command, background_tokio_command};
 use crate::adapters::provider::ProviderError;
 use crate::adapters::secrets::{apply_vault_env_tokio, redact_with_vault_secrets};
 use crate::adapters::worktree_cache;
@@ -196,7 +197,7 @@ pub fn claude_login(program: &str, prefix_args: &[String]) -> Option<ClaudeLogin
 
 fn ask_claude_auth_status(program: &str, prefix_args: &[String]) -> Option<ClaudeLogin> {
     use std::io::Read;
-    let mut command = std::process::Command::new(program);
+    let mut command = background_std_command(program);
     command
         .args(prefix_args)
         .args(["auth", "status"])
@@ -259,7 +260,7 @@ fn build_claude_command(
     keep_api_key: bool,
 ) -> Command {
     let (program, prefix_args) = resolve_claude_binary(&req.acp_command);
-    let mut cmd = Command::new(program);
+    let mut cmd = background_tokio_command(program);
     cmd.args(prefix_args)
         .current_dir(&req.cwd)
         .arg("-p")

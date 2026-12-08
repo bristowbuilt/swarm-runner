@@ -5,6 +5,7 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use crate::adapters::drivers::TurnExecutor;
+use crate::adapters::platform::{background_std_command, write_file_atomic};
 use crate::core::advisor::{
     DEFAULT_ADVISOR_MEMORY, DEFAULT_USER_MEMORY, MAX_ADVISOR_MEMORY_LINES, MAX_USER_MEMORY_LINES,
     derive_repo_id, validate_memory_update,
@@ -266,12 +267,12 @@ pub(super) fn load_repos_file(path: &Path) -> Result<Vec<RegisteredRepo>, HubErr
 
 fn save_repos_file(path: &Path, repos: &[RegisteredRepo]) -> Result<(), HubError> {
     let encoded = serde_json::to_string_pretty(repos)?;
-    fs::write(path, encoded)?;
+    write_file_atomic(path, encoded.as_bytes())?;
     Ok(())
 }
 
 fn run_git_capture(repo_root: &Path, args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("git")
+    let out = background_std_command("git")
         .args(args)
         .current_dir(repo_root)
         .output()

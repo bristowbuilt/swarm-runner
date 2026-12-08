@@ -45,6 +45,8 @@ fn output_within(
     if own_group {
         std::os::unix::process::CommandExt::process_group(cmd, 0);
     }
+    #[cfg(not(unix))]
+    let _ = own_group;
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

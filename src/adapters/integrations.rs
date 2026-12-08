@@ -7,9 +7,9 @@ use std::time::Duration;
 use reqwest::header;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::process::Command as AsyncCommand;
 use tokio::time::timeout;
 
+use crate::adapters::platform::{background_std_command, background_tokio_command};
 use crate::adapters::providers::find_provider_binary;
 use crate::adapters::secrets::{load_secret_env_map, redact_with_vault_secrets};
 use crate::core::integrations::{
@@ -172,7 +172,7 @@ pub fn is_gh_cli_installed() -> bool {
 
 /// Detects `(owner, repo)` from `git remote get-url origin` in `repo_root`.
 pub fn detect_github_origin(repo_root: &Path) -> Option<(String, String)> {
-    let out = std::process::Command::new("git")
+    let out = background_std_command("git")
         .args(["remote", "get-url", "origin"])
         .current_dir(repo_root)
         .output()
@@ -397,7 +397,7 @@ fn parse_linear_graphql_response(
 
 async fn read_gh_cli_token() -> Option<String> {
     let gh_bin = find_provider_binary("gh", &[])?;
-    let mut cmd = AsyncCommand::new(gh_bin);
+    let mut cmd = background_tokio_command(&gh_bin);
     cmd.args(["auth", "token"]).kill_on_drop(true);
     let output = timeout(GH_CLI_TIMEOUT, cmd.output()).await.ok()?.ok()?;
     if !output.status.success() {

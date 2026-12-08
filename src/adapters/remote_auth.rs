@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::adapters::platform::atomic_replace_file;
 use crate::core::remote_auth::{PairingTokenRecord, consume_pairing_token, mint_session_token};
 
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1";
@@ -432,7 +433,7 @@ fn write_remote_config_atomic(
         file.sync_all()?;
         drop(file);
         enforce_owner_only_permissions(&tmp_path)?;
-        fs::rename(&tmp_path, &target)?;
+        atomic_replace_file(&tmp_path, &target)?;
         Ok(())
     })();
 

@@ -118,6 +118,19 @@ pub fn augment_daemon_path(current_path: &str, home_dir: &str) -> String {
     entries.join(":")
 }
 
+fn is_transient_windows_path_entry(entry: &str) -> bool {
+    let norm = entry.trim().replace('/', "\\").to_ascii_lowercase();
+    let trimmed = norm.trim_end_matches('\\');
+    let matches_dir = |needle: &str| {
+        trimmed.ends_with(needle)
+            || trimmed.contains(&format!("{needle}\\"))
+            || trimmed == needle.trim_start_matches('\\')
+    };
+    trimmed.contains(".t3\\userdata")
+        || matches_dir("\\appdata\\local\\temp")
+        || matches_dir("\\windows\\temp")
+}
+
 /// Cross-platform daemon/tool `PATH` augmentation.
 ///
 /// - When `is_windows == false`, preserves the exact Unix contract of [`augment_daemon_path`]
@@ -128,12 +141,43 @@ pub fn augment_daemon_path(current_path: &str, home_dir: &str) -> String {
 ///   deduplicates entries case-insensitively while preserving first-seen order and casing, and
 ///   appends standard Windows user tool directories (`<home>\.bun\bin`, `<home>\.cargo\bin`,
 ///   `<home>\.local\bin`) when `home_dir` is non-empty.
-pub fn augment_path_for_platform(
-    _current_path: &str,
-    _home_dir: &str,
-    _is_windows: bool,
-) -> String {
-    String::new()
+pub fn augment_path_for_platform(current_path: &str, home_dir: &str, is_windows: bool) -> String {
+    if !is_windows {
+        return augment_daemon_path(current_path, home_dir);
+    }
+
+    let mut entries: Vec<String> = Vec::new();
+    for segment in current_path
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !is_transient_windows_path_entry(s))
+    {
+        if !entries
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(segment))
+        {
+            entries.push(segment.to_owned());
+        }
+    }
+
+    let clean_home = home_dir.trim().trim_end_matches(['\\', '/']);
+    if !clean_home.is_empty() {
+        let extras = [
+            format!(r"{clean_home}\.bun\bin"),
+            format!(r"{clean_home}\.cargo\bin"),
+            format!(r"{clean_home}\.local\bin"),
+        ];
+        for extra in extras {
+            if !entries
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&extra))
+            {
+                entries.push(extra);
+            }
+        }
+    }
+
+    entries.join(";")
 }
 
 /// Expands a leading `~`, `~/...`, or `~\...` against `home`, leaving absolute Windows
@@ -143,8 +187,39 @@ pub fn augment_path_for_platform(
 /// `raw.trim()`. Strips redundant trailing separators from `home` before joining so no double
 /// separator is introduced, using `\` when `home` is a Windows-style path (contains `\` or drive
 /// prefix) and `/` otherwise.
-pub fn expand_home_tilde(_raw: &str, _home: &str) -> String {
-    String::new()
+pub fn expand_home_tilde(raw: &str, home: &str) -> String {
+    let trimmed = raw.trim();
+    let clean_home = home.trim().trim_end_matches(['\\', '/']);
+    if clean_home.is_empty() {
+        return trimmed.to_owned();
+    }
+
+    let is_windows_home = clean_home.contains('\\')
+        || (clean_home.len() >= 2
+            && clean_home.as_bytes()[0].is_ascii_alphabetic()
+            && clean_home.as_bytes()[1] == b':');
+
+    if trimmed == "~" {
+        return clean_home.to_owned();
+    }
+
+    if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix(r"~\"))
+    {
+        let clean_rest = rest.trim_start_matches(['/', '\\']);
+        if clean_rest.is_empty() {
+            return clean_home.to_owned();
+        }
+        if is_windows_home {
+            let normalized = clean_rest.replace('/', "\\");
+            return format!(r"{clean_home}\{normalized}");
+        }
+        let normalized = clean_rest.replace('\\', "/");
+        return format!("{clean_home}/{normalized}");
+    }
+
+    trimmed.to_owned()
 }
 
 /// Renders a valid macOS `launchd` property list (`~/Library/LaunchAgents/<label>.plist`)

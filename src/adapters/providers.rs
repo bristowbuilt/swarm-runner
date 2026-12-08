@@ -5,19 +5,20 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::process::Command;
-
 use crate::adapters::config::{
     ConfigError, default_hub_home, load_global_models_config, load_repo_models_config,
 };
 use crate::adapters::drivers::acp::{antigravity_auth_ready, discover_antigravity_acp_command};
 use crate::adapters::drivers::claude_cli::{ClaudeLogin, claude_login};
+use crate::adapters::platform::{
+    augment_path_for_current_platform, background_tokio_command, find_executable_in_path,
+    user_appdata_dir, user_home_dir, user_local_appdata_dir,
+};
 use crate::adapters::secrets::{apply_env_map_tokio, load_secret_env_map, redact_with_env_map};
 use crate::core::providers::{
     DiscoveredModel, DiscoveredProvider, ModelsConfig, ModelsConfigSource, ProviderCatalog,
     ProviderId, parse_omp_models_json, parse_omp_usage_json,
 };
-use crate::core::service::augment_daemon_path;
 
 /// Per-subprocess probe timeout so `GET /api/providers` stays fast even if a CLI hangs.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -544,16 +545,16 @@ async fn run_bounded_command(
     args: &[&str],
     vault_env: &BTreeMap<String, String>,
 ) -> ProbeOutput {
-    let mut cmd = Command::new(bin);
+    let mut cmd = background_tokio_command(bin);
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
 
-    if let Some(home) = home_dir() {
-        let current = std::env::var("PATH").unwrap_or_default();
-        let augmented = augment_daemon_path(&current, &home.to_string_lossy());
+    let current = std::env::var("PATH").unwrap_or_default();
+    let augmented = augment_path_for_current_platform(&current);
+    if !augmented.is_empty() {
         cmd.env("PATH", augmented);
     }
     apply_env_map_tokio(&mut cmd, vault_env, &[]);
@@ -688,9 +689,7 @@ fn parse_plain_model_list(
 }
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|p| !p.as_os_str().is_empty())
+    user_home_dir()
 }
 
 fn env_non_empty(key: &str) -> bool {
@@ -712,31 +711,74 @@ fn capitalize(word: &str) -> String {
     })
 }
 
+fn claude_auth_paths(home: Option<&Path>, appdata: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(h) = home {
+        candidates.extend([
+            h.join(".claude/.credentials.json"),
+            h.join(".claude/credentials.json"),
+            h.join(".claude/settings.json"),
+            h.join(".claude/.claude.json"),
+            h.join(".claude.json"),
+        ]);
+    }
+    if let Some(a) = appdata {
+        candidates.extend([
+            a.join("Claude/credentials.json"),
+            a.join("Claude/.credentials.json"),
+            a.join("claude/credentials.json"),
+            a.join("claude/settings.json"),
+        ]);
+    }
+    candidates
+}
+
 fn claude_auth_ready(vault_env: &BTreeMap<String, String>) -> bool {
     if env_or_vault_non_empty("ANTHROPIC_API_KEY", vault_env) {
         return true;
     }
-    let Some(home) = home_dir() else {
-        return false;
-    };
-    let candidates = [
-        home.join(".claude/.credentials.json"),
-        home.join(".claude/credentials.json"),
-        home.join(".claude/settings.json"),
-        home.join(".claude/.claude.json"),
-        home.join(".claude.json"),
-    ];
-    candidates.iter().any(|p| file_non_empty(p))
+    let home = home_dir();
+    let appdata = user_appdata_dir();
+    claude_auth_paths(home.as_deref(), appdata.as_deref())
+        .iter()
+        .any(|p| file_non_empty(p))
+}
+
+fn codex_auth_paths(
+    home: Option<&Path>,
+    appdata: Option<&Path>,
+    codex_home: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(ch) = codex_home {
+        candidates.push(ch.join("auth.json"));
+    }
+    if let Some(h) = home {
+        candidates.push(h.join(".codex/auth.json"));
+    }
+    if let Some(a) = appdata {
+        candidates.push(a.join("codex/auth.json"));
+        candidates.push(a.join("Codex/auth.json"));
+    }
+    candidates
+}
+
+fn codex_home_dir() -> Option<PathBuf> {
+    std::env::var_os("CODEX_HOME")
+        .filter(|v| !v.to_string_lossy().trim().is_empty())
+        .map(PathBuf::from)
 }
 
 fn codex_auth_ready(vault_env: &BTreeMap<String, String>) -> bool {
     if env_or_vault_non_empty("OPENAI_API_KEY", vault_env) {
         return true;
     }
-    let Some(home) = home_dir() else {
-        return false;
-    };
-    file_non_empty(&home.join(".codex/auth.json"))
+    let home = home_dir();
+    let appdata = user_appdata_dir();
+    let codex_home = codex_home_dir();
+    codex_auth_paths(home.as_deref(), appdata.as_deref(), codex_home.as_deref())
+        .iter()
+        .any(|p| file_non_empty(p))
 }
 
 /// How Codex signs in, as far as its files and the saved keys tell.
@@ -749,9 +791,15 @@ enum CodexLogin {
 /// `codex login` signs in with `ChatGPT`; with no `ChatGPT` sign-in, a key in `auth.json` or in the
 /// environment / vault is what Codex runs on. `None` when it cannot tell.
 fn codex_login(vault_env: &BTreeMap<String, String>) -> Option<CodexLogin> {
-    let from_file = home_dir()
-        .and_then(|home| std::fs::read_to_string(home.join(".codex/auth.json")).ok())
-        .and_then(|raw| parse_codex_auth_json(&raw));
+    let home = home_dir();
+    let appdata = user_appdata_dir();
+    let codex_home = codex_home_dir();
+    let from_file = codex_auth_paths(home.as_deref(), appdata.as_deref(), codex_home.as_deref())
+        .into_iter()
+        .find_map(|path| {
+            let raw = std::fs::read_to_string(path).ok()?;
+            parse_codex_auth_json(&raw)
+        });
     from_file.or_else(|| {
         env_or_vault_non_empty("OPENAI_API_KEY", vault_env).then_some(CodexLogin::ApiKey)
     })
@@ -779,6 +827,20 @@ fn parse_codex_auth_json(raw: &str) -> Option<CodexLogin> {
         .then_some(CodexLogin::ApiKey)
 }
 
+fn pi_auth_paths(home: Option<&Path>, appdata: Option<&Path>) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(h) = home {
+        candidates.extend([
+            h.join(".pi/agent/auth.json"),
+            h.join(".pi/agent/models.json"),
+        ]);
+    }
+    if let Some(a) = appdata {
+        candidates.extend([a.join("pi/agent/auth.json"), a.join("pi/agent/models.json")]);
+    }
+    candidates
+}
+
 fn pi_auth_ready(vault_env: &BTreeMap<String, String>) -> bool {
     if env_or_vault_non_empty("ANTHROPIC_API_KEY", vault_env)
         || env_or_vault_non_empty("OPENAI_API_KEY", vault_env)
@@ -788,14 +850,37 @@ fn pi_auth_ready(vault_env: &BTreeMap<String, String>) -> bool {
     {
         return true;
     }
-    let Some(home) = home_dir() else {
-        return false;
-    };
-    let candidates = [
-        home.join(".pi/agent/auth.json"),
-        home.join(".pi/agent/models.json"),
-    ];
-    candidates.iter().any(|p| file_non_empty(p))
+    let home = home_dir();
+    let appdata = user_appdata_dir();
+    pi_auth_paths(home.as_deref(), appdata.as_deref())
+        .iter()
+        .any(|p| file_non_empty(p))
+}
+
+fn opencode_auth_paths(
+    home: Option<&Path>,
+    appdata: Option<&Path>,
+    local_appdata: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(h) = home {
+        candidates.extend([
+            h.join(".local/share/opencode/auth.json"),
+            h.join(".config/opencode/opencode.json"),
+            h.join(".config/opencode/config.json"),
+        ]);
+    }
+    if let Some(a) = appdata {
+        candidates.extend([
+            a.join("opencode/auth.json"),
+            a.join("opencode/opencode.json"),
+            a.join("opencode/config.json"),
+        ]);
+    }
+    if let Some(la) = local_appdata {
+        candidates.push(la.join("opencode/auth.json"));
+    }
+    candidates
 }
 
 fn opencode_auth_ready(vault_env: &BTreeMap<String, String>) -> bool {
@@ -807,15 +892,16 @@ fn opencode_auth_ready(vault_env: &BTreeMap<String, String>) -> bool {
     {
         return true;
     }
-    let Some(home) = home_dir() else {
-        return false;
-    };
-    let candidates = [
-        home.join(".local/share/opencode/auth.json"),
-        home.join(".config/opencode/opencode.json"),
-        home.join(".config/opencode/config.json"),
-    ];
-    candidates.iter().any(|p| file_non_empty(p))
+    let home = home_dir();
+    let appdata = user_appdata_dir();
+    let local_appdata = user_local_appdata_dir();
+    opencode_auth_paths(
+        home.as_deref(),
+        appdata.as_deref(),
+        local_appdata.as_deref(),
+    )
+    .iter()
+    .any(|p| file_non_empty(p))
 }
 
 /// Locates a provider CLI binary across explicit extra paths and the augmented daemon `PATH`.
@@ -824,37 +910,7 @@ pub fn find_provider_binary(name: &str, extra_candidates: &[PathBuf]) -> Option<
 }
 
 fn find_binary(name: &str, extra_candidates: &[PathBuf]) -> Option<PathBuf> {
-    for cand in extra_candidates {
-        if is_executable_file(cand) {
-            return Some(cand.clone());
-        }
-    }
-
-    let current_path = std::env::var("PATH").unwrap_or_default();
-    let search_path = match home_dir() {
-        Some(home) => augment_daemon_path(&current_path, &home.to_string_lossy()),
-        None => current_path,
-    };
-
-    for dir in std::env::split_paths(&search_path) {
-        let cand = dir.join(name);
-        if is_executable_file(&cand) {
-            return Some(cand);
-        }
-    }
-    None
-}
-
-#[cfg(unix)]
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-}
-
-#[cfg(not(unix))]
-fn is_executable_file(path: &Path) -> bool {
-    path.is_file()
+    find_executable_in_path(name, extra_candidates)
 }
 
 #[cfg(test)]
@@ -933,5 +989,29 @@ solo-model
         assert_eq!(parse_context_tokens("1.05M"), Some(1_050_000));
         assert_eq!(parse_context_tokens("8.2K"), Some(8_200));
         assert_eq!(parse_context_tokens("yes"), None);
+    }
+
+    #[test]
+    fn windows_auth_paths_include_userprofile_and_appdata_candidates() {
+        let home = Path::new("/win/users/alice");
+        let appdata = Path::new("/win/users/alice/AppData/Roaming");
+        let local = Path::new("/win/users/alice/AppData/Local");
+
+        let claude = claude_auth_paths(Some(home), Some(appdata));
+        assert!(claude.contains(&home.join(".claude/.credentials.json")));
+        assert!(claude.contains(&appdata.join("Claude/credentials.json")));
+
+        let codex = codex_auth_paths(Some(home), Some(appdata), None);
+        assert!(codex.contains(&home.join(".codex/auth.json")));
+        assert!(codex.contains(&appdata.join("codex/auth.json")));
+
+        let pi = pi_auth_paths(Some(home), Some(appdata));
+        assert!(pi.contains(&home.join(".pi/agent/auth.json")));
+        assert!(pi.contains(&appdata.join("pi/agent/auth.json")));
+
+        let opencode = opencode_auth_paths(Some(home), Some(appdata), Some(local));
+        assert!(opencode.contains(&home.join(".local/share/opencode/auth.json")));
+        assert!(opencode.contains(&appdata.join("opencode/auth.json")));
+        assert!(opencode.contains(&local.join("opencode/auth.json")));
     }
 }

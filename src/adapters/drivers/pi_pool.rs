@@ -7,7 +7,6 @@ use std::time::Instant;
 
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::Command;
 use tokio::sync::Mutex;
 
 use crate::adapters::drivers::acp::{effective_max_warm_workers, effective_warm_idle_ttl};
@@ -17,6 +16,7 @@ use crate::adapters::drivers::pi_rpc::{
     send_pi_command, write_pi_mcp_extension,
 };
 use crate::adapters::drivers::{TurnOutcome, TurnRequest};
+use crate::adapters::platform::background_tokio_command;
 use crate::adapters::provider::ProviderError;
 use crate::adapters::secrets::apply_vault_env_tokio;
 use crate::adapters::worktree_cache;
@@ -309,7 +309,7 @@ fn spawn_pi_worker(req: &TurnRequest, hub_home: &Path) -> Result<WarmPiWorker, P
     let (program, prefix_args) = resolve_pi_binary(&req.acp_command);
     let rpc_args = build_pi_rpc_args(req, ext_path.as_deref());
 
-    let mut cmd = Command::new(&program);
+    let mut cmd = background_tokio_command(&program);
     cmd.args(prefix_args)
         .args(rpc_args)
         .current_dir(&req.cwd)
