@@ -1136,6 +1136,20 @@ fn build_failover_chain(
     chain
 }
 
+/// Expands a Windows CLI binary name into ordered executable filename candidates using `PATHEXT`.
+///
+/// - Trims whitespace; returns an empty `Vec` for empty or whitespace-only names.
+/// - Splits `pathext` on `;`, trims whitespace, skips empty segments, and deduplicates
+///   case-insensitively while preserving first-seen order. Defaults to
+///   `[".EXE", ".CMD", ".BAT", ".COM"]` when `pathext` is `None` or has no valid entries.
+/// - If `name` already ends with one of the effective executable extensions (matched
+///   case-insensitively), returns `[trimmed_name]` without double-appending.
+/// - Otherwise returns `[format!("{trimmed_name}{ext}") for ext in effective_exts]` in order,
+///   omitting the bare extensionless name so Windows lookup never prefers npm bash shims.
+pub fn windows_executable_candidates(_name: &str, _pathext: Option<&str>) -> Vec<String> {
+    Vec::new()
+}
+
 #[cfg(test)]
 #[path = "providers_tests.rs"]
 mod tests;

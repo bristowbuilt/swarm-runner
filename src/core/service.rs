@@ -118,6 +118,35 @@ pub fn augment_daemon_path(current_path: &str, home_dir: &str) -> String {
     entries.join(":")
 }
 
+/// Cross-platform daemon/tool `PATH` augmentation.
+///
+/// - When `is_windows == false`, preserves the exact Unix contract of [`augment_daemon_path`]
+///   (`:` delimiter, strips Unix transient dirs, appends standard Unix user/Homebrew/system dirs).
+/// - When `is_windows == true`, splits and joins on `;` (preserving `C:\...` drive letters),
+///   strips Windows transient temp directories (`\AppData\Local\Temp`, `\Windows\Temp`,
+///   `.t3\userdata` / `.t3/userdata`, matched case-insensitively at path-segment boundaries),
+///   deduplicates entries case-insensitively while preserving first-seen order and casing, and
+///   appends standard Windows user tool directories (`<home>\.bun\bin`, `<home>\.cargo\bin`,
+///   `<home>\.local\bin`) when `home_dir` is non-empty.
+pub fn augment_path_for_platform(
+    _current_path: &str,
+    _home_dir: &str,
+    _is_windows: bool,
+) -> String {
+    String::new()
+}
+
+/// Expands a leading `~`, `~/...`, or `~\...` against `home`, leaving absolute Windows
+/// (`C:\...`, `\\server\...`), Unix (`/path`), other-user (`~bob/...`), and relative paths intact.
+///
+/// Trims surrounding whitespace on `raw`. When `home` is empty or whitespace-only, returns
+/// `raw.trim()`. Strips redundant trailing separators from `home` before joining so no double
+/// separator is introduced, using `\` when `home` is a Windows-style path (contains `\` or drive
+/// prefix) and `/` otherwise.
+pub fn expand_home_tilde(_raw: &str, _home: &str) -> String {
+    String::new()
+}
+
 /// Renders a valid macOS `launchd` property list (`~/Library/LaunchAgents/<label>.plist`)
 /// with `RunAtLoad = true`, `KeepAlive = { SuccessfulExit = false }` (restart only after a
 /// crash or non-zero exit), and a 2-second crash throttle.
