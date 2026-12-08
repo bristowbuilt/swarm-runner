@@ -13,7 +13,7 @@ use crate::adapters::drivers::{
     ActivityEvent, TurnAttachment, TurnOutcome, TurnRequest, looks_like_quota_error,
 };
 use crate::adapters::platform::{
-    background_tokio_command, find_executable_in_path, resolve_program_for_execution, user_home_dir,
+    background_tokio_command, find_executable_in_path, resolve_command_for_execution, user_home_dir,
 };
 use crate::adapters::provider::ProviderError;
 use crate::adapters::secrets::{
@@ -256,8 +256,9 @@ pub fn run_antigravity_login() -> Result<(), String> {
     let Some((program, args)) = cmd_vec.split_first() else {
         return Err("empty Antigravity command".to_owned());
     };
-    let mut cmd = std::process::Command::new(resolve_program_for_execution(program.as_ref()));
-    cmd.args(args).arg("--login");
+    let (exec_program, exec_prefix) = resolve_command_for_execution(program.as_ref());
+    let mut cmd = std::process::Command::new(exec_program);
+    cmd.args(exec_prefix).args(args).arg("--login");
     configure_antigravity_std_env(&mut cmd, &profile);
     let status = cmd
         .status()
