@@ -1,7 +1,6 @@
 //! Async concurrent, timeout-bounded discovery for universal agent harnesses.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -1082,7 +1081,7 @@ pub fn evaluate_provider_preflight(
         } => (
             false,
             format!(
-                "spawn preflight failed for {} ({}): {} — Fix: {}",
+                "can't start {} ({}): {} — Fix: {}",
                 provider.as_str(),
                 resolved_path.display(),
                 error.trim(),
@@ -1138,21 +1137,32 @@ fn preflight_failed(
     }
 }
 
+const PREFLIGHT_DRAIN_GRACE: Duration = Duration::from_millis(200);
+
+fn join_pipe_within(handle: std::thread::JoinHandle<Vec<u8>>, deadline: Instant) -> String {
+    while !handle.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if handle.is_finished() {
+        String::from_utf8_lossy(&handle.join().unwrap_or_default()).into_owned()
+    } else {
+        String::new()
+    }
+}
+
 fn read_preflight_exit_error(
-    child: &mut std::process::Child,
+    stderr_handle: std::thread::JoinHandle<Vec<u8>>,
+    stdout_handle: std::thread::JoinHandle<Vec<u8>>,
+    drain_deadline: Instant,
     status: std::process::ExitStatus,
     vault_env: &BTreeMap<String, String>,
 ) -> String {
-    let mut stderr_buf = String::new();
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = stderr.read_to_string(&mut stderr_buf);
-    }
-    let mut stdout_buf = String::new();
-    if stderr_buf.trim().is_empty()
-        && let Some(mut stdout) = child.stdout.take()
-    {
-        let _ = stdout.read_to_string(&mut stdout_buf);
-    }
+    let stderr_buf = join_pipe_within(stderr_handle, drain_deadline);
+    let stdout_buf = if stderr_buf.trim().is_empty() {
+        join_pipe_within(stdout_handle, drain_deadline)
+    } else {
+        String::new()
+    };
     let first_line = stderr_buf
         .lines()
         .chain(stdout_buf.lines())
@@ -1174,6 +1184,8 @@ fn wait_for_preflight_child(
     mut child: std::process::Child,
     vault_env: &BTreeMap<String, String>,
 ) -> SpawnPreflightOutcome {
+    let stderr_handle = crate::adapters::jigs::drain(child.stderr.take());
+    let stdout_handle = crate::adapters::jigs::drain(child.stdout.take());
     let deadline = Instant::now() + PROBE_TIMEOUT;
     loop {
         match child.try_wait() {
@@ -1183,17 +1195,21 @@ fn wait_for_preflight_child(
                 };
             }
             Ok(Some(status)) => {
-                let error = read_preflight_exit_error(&mut child, status, vault_env);
+                let drain_deadline = (Instant::now() + PREFLIGHT_DRAIN_GRACE).min(deadline);
+                let error = read_preflight_exit_error(
+                    stderr_handle,
+                    stdout_handle,
+                    drain_deadline,
+                    status,
+                    vault_env,
+                );
                 return preflight_failed(provider, exec_program, error);
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let error = format!(
-                        "spawn preflight timed out after {}s",
-                        PROBE_TIMEOUT.as_secs()
-                    );
+                    let error = format!("timed out after {}s", PROBE_TIMEOUT.as_secs());
                     return preflight_failed(provider, exec_program, error);
                 }
                 std::thread::sleep(Duration::from_millis(15));

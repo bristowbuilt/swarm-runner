@@ -88,7 +88,7 @@ impl CodexCliDriver {
         cmd.args(prefix_args)
             .args(exec_args)
             .current_dir(&req.cwd)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
@@ -101,6 +101,10 @@ impl CodexCliDriver {
             reason: format!("failed to spawn `{program}`: {err}"),
         })?;
 
+        let stdin = child.stdin.take().ok_or_else(|| ProviderError::Transport {
+            member: req.member.to_string(),
+            reason: "codex stdin pipe unavailable".to_owned(),
+        })?;
         let stdout = child
             .stdout
             .take()
@@ -116,6 +120,7 @@ impl CodexCliDriver {
                 reason: "codex stderr pipe unavailable".to_owned(),
             })?;
 
+        let stdin_task = tokio::spawn(super::claude_cli::write_and_close_stdin(stdin, prompt));
         let stderr_task = tokio::spawn(read_all_lines(stderr));
         let stream = consume_codex_stream(
             stdout,
@@ -128,50 +133,72 @@ impl CodexCliDriver {
             member: req.member.to_string(),
             reason: format!("error awaiting codex process: {err}"),
         })?;
+        let stdin_res = stdin_task.await.unwrap_or(Ok(()));
         let stderr_text = stderr_task.await.unwrap_or_default();
 
-        let failed_or_empty = !status.success() || stream.final_text.trim().is_empty();
-
-        if failed_or_empty
-            && (stream.quota_exhausted
-                || looks_like_quota_error(&stderr_text)
-                || looks_like_quota_error(&stream.final_text))
-        {
-            return Err(ProviderError::QuotaExhausted {
-                member: req.member.to_string(),
-                model: req.model,
-            });
-        }
-
-        if let Some(err_msg) = stream.error_message {
-            if failed_or_empty {
-                let scrubbed = redact_with_vault_secrets(&hub_home, &err_msg);
-                return Err(ProviderError::Transport {
-                    member: req.member.to_string(),
-                    reason: format!("codex error: {scrubbed}"),
-                });
-            }
-        }
-
-        if !status.success() {
-            let detail = if stderr_text.trim().is_empty() {
-                stream.final_text.trim()
-            } else {
-                stderr_text.trim()
-            };
-            let scrubbed = redact_with_vault_secrets(&hub_home, detail);
-            return Err(ProviderError::Transport {
-                member: req.member.to_string(),
-                reason: format!("codex exited with {status}: {scrubbed}"),
-            });
-        }
-
-        Ok(TurnOutcome {
-            session_id: stream.session_id,
-            final_text: stream.final_text.trim().to_owned(),
-            quota_exhausted: false,
-        })
+        finish_codex_turn(
+            &req.member.to_string(),
+            req.model,
+            &hub_home,
+            status,
+            stdin_res,
+            &stderr_text,
+            stream,
+        )
     }
+}
+
+fn finish_codex_turn(
+    member_name: &str,
+    model: String,
+    hub_home: &Path,
+    status: std::process::ExitStatus,
+    stdin_res: std::io::Result<()>,
+    stderr_text: &str,
+    stream: CodexStreamResult,
+) -> Result<TurnOutcome, ProviderError> {
+    let transport_err = |reason: String| ProviderError::Transport {
+        member: member_name.to_owned(),
+        reason,
+    };
+    let failed_or_empty = !status.success() || stream.final_text.trim().is_empty();
+    if failed_or_empty
+        && (stream.quota_exhausted
+            || looks_like_quota_error(stderr_text)
+            || looks_like_quota_error(&stream.final_text))
+    {
+        return Err(ProviderError::QuotaExhausted {
+            member: member_name.to_owned(),
+            model,
+        });
+    }
+    if let Some(err_msg) = stream.error_message
+        && failed_or_empty
+    {
+        let scrubbed = redact_with_vault_secrets(hub_home, &err_msg);
+        return Err(transport_err(format!("codex error: {scrubbed}")));
+    }
+    if !status.success() {
+        let detail = if stderr_text.trim().is_empty() {
+            stream.final_text.trim()
+        } else {
+            stderr_text.trim()
+        };
+        let scrubbed = redact_with_vault_secrets(hub_home, detail);
+        return Err(transport_err(format!(
+            "codex exited with {status}: {scrubbed}"
+        )));
+    }
+    if let Err(err) = stdin_res {
+        return Err(transport_err(format!(
+            "failed writing prompt to codex stdin: {err}"
+        )));
+    }
+    Ok(TurnOutcome {
+        session_id: stream.session_id,
+        final_text: stream.final_text.trim().to_owned(),
+        quota_exhausted: false,
+    })
 }
 
 /// A role on the subscription runs on the `ChatGPT` sign-in, never a saved `OpenAI` key. API key
@@ -241,11 +268,13 @@ pub fn compose_codex_prompt(
     }
 }
 
-/// Builds the full CLI argument vector for `codex exec --json` (or `codex exec resume --json`).
+/// Builds the full CLI argument vector for `codex exec --json` (or `codex exec resume --json`),
+/// passing `-` as the prompt argument so the prompt payload is delivered over stdin with bounded
+/// argv (avoiding Windows `os error 206` on long prompts).
 pub fn build_codex_exec_args(
     req: &TurnRequest,
     swarm_runner_exe: Option<&Path>,
-    prompt: &str,
+    _prompt: &str,
 ) -> Vec<String> {
     let resume_id = active_resume_session_id(req);
     let mut args = Vec::with_capacity(20);
@@ -303,7 +332,7 @@ pub fn build_codex_exec_args(
     if let Some(sid) = resume_id {
         args.push(sid.to_owned());
     }
-    args.push(prompt.to_owned());
+    args.push("-".to_owned());
     args
 }
 

@@ -191,7 +191,7 @@ function renderToolsTab() {
   const preflightBanner = spawnPreflightBannerHtml(providers);
   const cards = providers.map(p => {
     const preflightFailed = isSpawnPreflightFailure(p);
-    const state = p.ready ? 'Ready' : preflightFailed ? 'Spawn preflight failed' : p.installed ? 'Needs sign-in' : 'Not installed';
+    const state = p.ready ? 'Ready' : preflightFailed ? "Can't start this tool" : p.installed ? 'Needs sign-in' : 'Not installed';
     const detail = preflightFailed ? '' : plainToolDetail(p);
     const n = (p.models || []).length;
     const pickerOpen = openModelPickers.has(p.id);
@@ -208,7 +208,7 @@ function renderToolsTab() {
     if (preflightFailed) {
       const info = parseSpawnPreflightDetail(p.detail);
       preflightWarning = `<div class="provider-login-box bad rt-full" role="alert">
-        <div><strong>Spawn preflight failed</strong>${info.path ? ` · <span class="rt-mono">${esc(info.path)}</span>` : ''}</div>
+        <div><strong>Can't start this tool</strong>${info.path ? ` · <span class="rt-mono">${esc(info.path)}</span>` : ''}</div>
         ${info.error ? `<div style="margin-top:4px">${esc(info.error)}</div>` : ''}
         ${info.fix ? `<div style="margin-top:4px">Suggested fix: ${esc(info.fix)}</div>` : ''}
       </div>`;

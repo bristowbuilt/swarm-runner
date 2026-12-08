@@ -291,19 +291,17 @@ pub fn t3_antigravity_platform_dir(os: &str, arch: &str) -> String {
     format!("{mapped_os}-{mapped_arch}")
 }
 
-/// Pure helper returning the managed Antigravity ACP locations searched under `home` for
+/// Pure helper returning the managed Antigravity ACP location searched under `home` for
 /// `(os, arch)`, using T3 Code's Node-style platform directory naming.
-pub fn antigravity_search_paths(home: &Path, os: &str, arch: &str) -> Vec<PathBuf> {
-    vec![
-        home.join(".t3")
-            .join("tools")
-            .join("antigravity-acp")
-            .join(t3_antigravity_platform_dir(os, arch)),
-    ]
+fn antigravity_search_path(home: &Path, os: &str, arch: &str) -> PathBuf {
+    home.join(".t3")
+        .join("tools")
+        .join("antigravity-acp")
+        .join(t3_antigravity_platform_dir(os, arch))
 }
 
 /// Pure helper formatting a user-actionable diagnostic when Antigravity ACP cannot be found,
-/// naming `PATH` and every searched managed path rather than repeating `swarm-runner auth`.
+/// naming `PATH` and the searched managed path rather than repeating `swarm-runner auth`.
 pub fn format_antigravity_not_found_detail(home: Option<&Path>, os: &str, arch: &str) -> String {
     let bin_hint = if os == "windows" {
         "`agy.exe`/`agy`"
@@ -312,13 +310,10 @@ pub fn format_antigravity_not_found_detail(home: Option<&Path>, os: &str, arch: 
     };
     match home {
         Some(home_dir) => {
-            let searched = antigravity_search_paths(home_dir, os, arch)
-                .into_iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let searched = antigravity_search_path(home_dir, os, arch);
             format!(
-                "Antigravity ACP binary not found (searched PATH for {bin_hint} and managed paths: {searched}); install Antigravity ACP or set `command = [\"<binary>\", ...]` in .swarm/models.toml"
+                "Antigravity ACP binary not found (searched PATH for {bin_hint} and managed path: {}); install Antigravity ACP or set `command = [\"<binary>\", ...]` in .swarm/models.toml",
+                searched.display()
             )
         }
         None => format!(
@@ -341,34 +336,26 @@ pub fn discover_antigravity_acp_command_in(
         &["antigravity", "agy"]
     };
     let gemini_str = profile.to_string_lossy().into_owned();
-    for base in antigravity_search_paths(home, os, arch) {
-        let Ok(active_raw) = fs::read_to_string(base.join("active.json")) else {
-            continue;
-        };
-        let Ok(active_json) = serde_json::from_str::<Value>(&active_raw) else {
-            continue;
-        };
-        let Some(release_id) = active_json
-            .get("releaseId")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
-        let ver_dir = base.join("versions").join(release_id);
-        for bin_name in bin_candidates {
-            let bin_path = ver_dir.join(bin_name);
-            if bin_path.is_file() {
-                return Some(vec![
-                    bin_path.to_string_lossy().into_owned(),
-                    "acp".to_owned(),
-                    "--gemini-dir".to_owned(),
-                    gemini_str,
-                    "--app-data-dir".to_owned(),
-                    "antigravity-acp".to_owned(),
-                ]);
-            }
+    let base = antigravity_search_path(home, os, arch);
+    let active_raw = fs::read_to_string(base.join("active.json")).ok()?;
+    let active_json: Value = serde_json::from_str(&active_raw).ok()?;
+    let release_id = active_json
+        .get("releaseId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let ver_dir = base.join("versions").join(release_id);
+    for bin_name in bin_candidates {
+        let bin_path = ver_dir.join(bin_name);
+        if bin_path.is_file() {
+            return Some(vec![
+                bin_path.to_string_lossy().into_owned(),
+                "acp".to_owned(),
+                "--gemini-dir".to_owned(),
+                gemini_str,
+                "--app-data-dir".to_owned(),
+                "antigravity-acp".to_owned(),
+            ]);
         }
     }
     None
