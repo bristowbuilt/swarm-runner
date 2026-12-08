@@ -88,9 +88,10 @@ pub(crate) fn run_shell_within_limit(
     cache: &CacheConfig,
     limit: Option<Duration>,
 ) -> std::io::Result<Option<Output>> {
+    let dir = JigStepReport::normalize_jig_target_root(dir);
     let mut cmd = Command::new(crate::adapters::platform::shell_program());
-    cmd.arg("-c").arg(command).current_dir(dir);
-    worktree_cache::apply_build_cache_env(&mut cmd, Some(cache), dir);
+    cmd.arg("-c").arg(command).current_dir(&dir);
+    worktree_cache::apply_build_cache_env(&mut cmd, Some(cache), &dir);
     output_within(&mut cmd, limit, check_gets_own_group())
 }
 
@@ -119,27 +120,85 @@ fn timed_out_step(name: String, limit: Option<Duration>) -> JigStepReport {
 impl JigStepReport {
     /// Normalizes a jig target root path by stripping any Windows `\\?\<drive>:\` verbatim
     /// disk prefix while preserving `\\?\UNC\...` and Unix paths intact.
-    pub fn normalize_jig_target_root(_target: &Path) -> PathBuf {
-        todo!("strip verbatim disk prefix from jig target root")
+    pub fn normalize_jig_target_root(target: &Path) -> PathBuf {
+        let Some(raw) = target.to_str() else {
+            return target.to_path_buf();
+        };
+        match raw.strip_prefix(r"\\?\") {
+            Some(rest)
+                if rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                    && rest.as_bytes().get(1) == Some(&b':') =>
+            {
+                PathBuf::from(rest)
+            }
+            _ => target.to_path_buf(),
+        }
     }
 
     /// Classifies a completed jig process `(exit_code, combined_output)` into [`CheckStatus`],
     /// reporting root-path / harness faults loudly as [`CheckStatus::CodeFailure`] rather than
     /// downgrading them to [`CheckStatus::MissingTool`].
-    pub fn classify_jig_exit(_exit_code: i32, _combined_output: &str) -> CheckStatus {
-        todo!("distinguish genuine missing tool from harness/root-path fault")
+    pub fn classify_jig_exit(exit_code: i32, combined_output: &str) -> CheckStatus {
+        match exit_code {
+            0 => CheckStatus::Pass,
+            2 => {
+                let lower = combined_output.to_ascii_lowercase();
+                let is_harness_fault = lower.contains("target directory")
+                    || lower.contains("does not exist")
+                    || lower.contains("does not resolve")
+                    || lower.contains("invalid --mode")
+                    || lower.contains("usage:");
+                let is_missing_tool = lower.contains("missing required")
+                    || lower.contains("not installed")
+                    || lower.contains("command not found");
+                if is_missing_tool && !is_harness_fault {
+                    CheckStatus::MissingTool
+                } else {
+                    CheckStatus::CodeFailure
+                }
+            }
+            _ => CheckStatus::CodeFailure,
+        }
     }
 
     /// Classifies a jig spawn failure into a [`JigStepReport`], reporting harness/root-path
     /// faults loudly as [`CheckStatus::CodeFailure`] and reserving [`CheckStatus::MissingTool`]
     /// for genuinely missing shell/tool executables.
     pub fn from_jig_launch_error(
-        _step_name: String,
-        _target: &Path,
-        _err_kind: std::io::ErrorKind,
-        _err_detail: &str,
+        step_name: String,
+        target: &Path,
+        err_kind: std::io::ErrorKind,
+        err_detail: &str,
     ) -> Self {
-        todo!("distinguish genuine missing shell tool from harness/root-path launch fault")
+        let normalized = Self::normalize_jig_target_root(target);
+        if !normalized.is_dir() {
+            return Self {
+                name: step_name,
+                status: CheckStatus::CodeFailure,
+                exit_code: 1,
+                output: format!(
+                    "jig harness fault: target directory '{}' does not exist or is not accessible ({err_detail})",
+                    normalized.display()
+                ),
+            };
+        }
+        if err_kind == std::io::ErrorKind::NotFound {
+            return Self {
+                name: step_name,
+                status: CheckStatus::MissingTool,
+                exit_code: 2,
+                output: format!("failed to launch jig shell/tool: {err_detail}"),
+            };
+        }
+        Self {
+            name: step_name,
+            status: CheckStatus::CodeFailure,
+            exit_code: 1,
+            output: format!(
+                "jig harness launch fault for '{}': {err_detail}",
+                normalized.display()
+            ),
+        }
     }
 }
 
@@ -152,6 +211,8 @@ pub(super) fn run_configured_jigs(
     base_sha: Option<&str>,
     mode: CheckMode,
 ) -> Vec<JigStepReport> {
+    let normalized_target = JigStepReport::normalize_jig_target_root(target);
+    let target = normalized_target.as_path();
     let resolved_jigs: Vec<(&str, PathBuf)> = config
         .project
         .jigs
@@ -209,19 +270,33 @@ fn execute_jig_script(
     mode: CheckMode,
     config: &ProjectConfig,
 ) -> JigStepReport {
+    let step_name = format!("jig:{jig_name}");
+    let target = JigStepReport::normalize_jig_target_root(target);
+    if !target.is_dir() {
+        return JigStepReport {
+            name: step_name,
+            status: CheckStatus::CodeFailure,
+            exit_code: 1,
+            output: format!(
+                "jig harness fault: target directory '{}' does not exist",
+                target.display()
+            ),
+        };
+    }
+
     let mut cmd = Command::new(crate::adapters::platform::shell_program());
     cmd.arg(script);
     cmd.arg("--mode").arg(mode.as_str());
     if let Some(sha) = base_sha {
         cmd.arg("--base").arg(sha);
     }
-    cmd.arg(target);
+    cmd.arg(&target);
     cmd.env("SWARM_CHECK_MODE", mode.as_str());
-    worktree_cache::apply_build_cache_env(&mut cmd, Some(&config.cache), target);
+    worktree_cache::apply_build_cache_env(&mut cmd, Some(&config.cache), &target);
 
     let limit = check_timeout();
     match output_within(&mut cmd, limit, check_gets_own_group()) {
-        Ok(None) => timed_out_step(format!("jig:{jig_name}"), limit),
+        Ok(None) => timed_out_step(step_name, limit),
         Ok(Some(out)) => {
             let code = out.status.code().unwrap_or(1);
             let combined = format!(
@@ -229,24 +304,16 @@ fn execute_jig_script(
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
-            let status = match code {
-                0 => CheckStatus::Pass,
-                2 => CheckStatus::MissingTool,
-                _ => CheckStatus::CodeFailure,
-            };
             JigStepReport {
-                name: format!("jig:{jig_name}"),
-                status,
+                name: step_name,
+                status: JigStepReport::classify_jig_exit(code, &combined),
                 exit_code: code,
                 output: truncate_lines(&combined, 60),
             }
         }
-        Err(err) => JigStepReport {
-            name: format!("jig:{jig_name}"),
-            status: CheckStatus::MissingTool,
-            exit_code: 2,
-            output: format!("failed to launch jig script: {err}"),
-        },
+        Err(err) => {
+            JigStepReport::from_jig_launch_error(step_name, &target, err.kind(), &err.to_string())
+        }
     }
 }
 
@@ -257,16 +324,30 @@ fn execute_shell_check(
     mode: CheckMode,
     config: &ProjectConfig,
 ) -> JigStepReport {
+    let step_name = format!("{label}:{command}");
+    let target = JigStepReport::normalize_jig_target_root(target);
+    if !target.is_dir() {
+        return JigStepReport {
+            name: step_name,
+            status: CheckStatus::CodeFailure,
+            exit_code: 1,
+            output: format!(
+                "jig harness fault: target directory '{}' does not exist",
+                target.display()
+            ),
+        };
+    }
+
     let mut cmd = Command::new(crate::adapters::platform::shell_program());
     cmd.arg("-c")
         .arg(command)
-        .current_dir(target)
+        .current_dir(&target)
         .env("SWARM_CHECK_MODE", mode.as_str());
-    worktree_cache::apply_build_cache_env(&mut cmd, Some(&config.cache), target);
+    worktree_cache::apply_build_cache_env(&mut cmd, Some(&config.cache), &target);
 
     let limit = check_timeout();
     match output_within(&mut cmd, limit, check_gets_own_group()) {
-        Ok(None) => timed_out_step(format!("{label}:{command}"), limit),
+        Ok(None) => timed_out_step(step_name, limit),
         Ok(Some(out)) => {
             let code = out.status.code().unwrap_or(1);
             let combined = format!(
@@ -274,24 +355,16 @@ fn execute_shell_check(
                 String::from_utf8_lossy(&out.stdout),
                 String::from_utf8_lossy(&out.stderr)
             );
-            let status = match code {
-                0 => CheckStatus::Pass,
-                2 => CheckStatus::MissingTool,
-                _ => CheckStatus::CodeFailure,
-            };
             JigStepReport {
-                name: format!("{label}:{command}"),
-                status,
+                name: step_name,
+                status: JigStepReport::classify_jig_exit(code, &combined),
                 exit_code: code,
                 output: truncate_lines(&combined, 60),
             }
         }
-        Err(err) => JigStepReport {
-            name: format!("{label}:{command}"),
-            status: CheckStatus::MissingTool,
-            exit_code: 2,
-            output: format!("failed to launch command: {err}"),
-        },
+        Err(err) => {
+            JigStepReport::from_jig_launch_error(step_name, &target, err.kind(), &err.to_string())
+        }
     }
 }
 

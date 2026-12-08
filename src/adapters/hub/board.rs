@@ -355,6 +355,9 @@ fn build_active_swarm_card(
 pub(super) fn reconcile_interrupted_runs(repos: &[RegisteredRepo]) {
     for repo in repos {
         let repo_path = PathBuf::from(&repo.path);
+        if !repo_path.is_absolute() || !repo_path.join(".swarm").is_dir() {
+            continue;
+        }
         let Ok(store) = AdvisorStore::open(&repo_path) else {
             continue;
         };

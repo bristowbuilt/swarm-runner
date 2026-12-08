@@ -251,8 +251,13 @@ pub fn import_antigravity_token_from_t3() -> Result<PathBuf, String> {
 /// Runs interactive `antigravity acp --login` against `swarm-runner`'s isolated profile.
 pub fn run_antigravity_login() -> Result<(), String> {
     let profile = prepare_antigravity_profile().map_err(|e| e.to_string())?;
-    let cmd_vec = discover_antigravity_acp_command()
-        .ok_or_else(|| "Antigravity ACP binary not found".to_owned())?;
+    let cmd_vec = discover_antigravity_acp_command().ok_or_else(|| {
+        format_antigravity_not_found_detail(
+            user_home_dir().as_deref(),
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+        )
+    })?;
     let Some((program, args)) = cmd_vec.split_first() else {
         return Err("empty Antigravity command".to_owned());
     };
@@ -272,44 +277,108 @@ pub fn run_antigravity_login() -> Result<(), String> {
 
 /// Maps Rust `std::env::consts::{OS, ARCH}` values to T3 Code's Node-style platform directory
 /// name under `~/.t3/tools/antigravity-acp/` (for example `windows` + `x86_64` -> `win32-x64`).
-pub fn t3_antigravity_platform_dir(_os: &str, _arch: &str) -> String {
-    todo!(
-        "map OS/arch to T3 Node-style platform directory (win32-x64, win32-arm64, darwin-*, linux-*)"
-    )
+pub fn t3_antigravity_platform_dir(os: &str, arch: &str) -> String {
+    let mapped_os = match os {
+        "windows" => "win32",
+        "macos" => "darwin",
+        other => other,
+    };
+    let mapped_arch = match arch {
+        "x86_64" => "x64",
+        "aarch64" => "arm64",
+        other => other,
+    };
+    format!("{mapped_os}-{mapped_arch}")
 }
 
 /// Pure helper returning the managed Antigravity ACP locations searched under `home` for
 /// `(os, arch)`, using T3 Code's Node-style platform directory naming.
-pub fn antigravity_search_paths(_home: &Path, _os: &str, _arch: &str) -> Vec<PathBuf> {
-    todo!("return managed Antigravity ACP search paths under home for (os, arch)")
+pub fn antigravity_search_paths(home: &Path, os: &str, arch: &str) -> Vec<PathBuf> {
+    vec![
+        home.join(".t3")
+            .join("tools")
+            .join("antigravity-acp")
+            .join(t3_antigravity_platform_dir(os, arch)),
+    ]
 }
 
 /// Pure helper formatting a user-actionable diagnostic when Antigravity ACP cannot be found,
 /// naming `PATH` and every searched managed path rather than repeating `swarm-runner auth`.
-pub fn format_antigravity_not_found_detail(_home: Option<&Path>, _os: &str, _arch: &str) -> String {
-    todo!("format Antigravity not-found detail with searched paths")
+pub fn format_antigravity_not_found_detail(home: Option<&Path>, os: &str, arch: &str) -> String {
+    let bin_hint = if os == "windows" {
+        "`agy.exe`/`agy`"
+    } else {
+        "`agy`/`antigravity`"
+    };
+    match home {
+        Some(home_dir) => {
+            let searched = antigravity_search_paths(home_dir, os, arch)
+                .into_iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "Antigravity ACP binary not found (searched PATH for {bin_hint} and managed paths: {searched}); install Antigravity ACP or set `command = [\"<binary>\", ...]` in .swarm/models.toml"
+            )
+        }
+        None => format!(
+            "Antigravity ACP binary not found (searched PATH for {bin_hint}; user home directory is unset so managed T3 tools paths could not be checked); install Antigravity ACP or set `command = [\"<binary>\", ...]` in .swarm/models.toml"
+        ),
+    }
 }
 
 /// Discovers a managed T3 Code Antigravity ACP binary under `home` for explicit `(os, arch)`
 /// and builds the launch command with `--gemini-dir <profile>`.
 pub fn discover_antigravity_acp_command_in(
-    _home: &Path,
-    _profile: &Path,
-    _os: &str,
-    _arch: &str,
+    home: &Path,
+    profile: &Path,
+    os: &str,
+    arch: &str,
 ) -> Option<Vec<String>> {
-    todo!(
-        "discover managed Antigravity ACP binary (agy.exe/agy/antigravity) under home for (os, arch)"
-    )
+    let bin_candidates: &[&str] = if os == "windows" {
+        &["agy.exe", "agy"]
+    } else {
+        &["antigravity", "agy"]
+    };
+    let gemini_str = profile.to_string_lossy().into_owned();
+    for base in antigravity_search_paths(home, os, arch) {
+        let Ok(active_raw) = fs::read_to_string(base.join("active.json")) else {
+            continue;
+        };
+        let Ok(active_json) = serde_json::from_str::<Value>(&active_raw) else {
+            continue;
+        };
+        let Some(release_id) = active_json
+            .get("releaseId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let ver_dir = base.join("versions").join(release_id);
+        for bin_name in bin_candidates {
+            let bin_path = ver_dir.join(bin_name);
+            if bin_path.is_file() {
+                return Some(vec![
+                    bin_path.to_string_lossy().into_owned(),
+                    "acp".to_owned(),
+                    "--gemini-dir".to_owned(),
+                    gemini_str,
+                    "--app-data-dir".to_owned(),
+                    "antigravity-acp".to_owned(),
+                ]);
+            }
+        }
+    }
+    None
 }
 
 /// Discovers `agy` on `PATH` or the read-only installed Antigravity ACP executable under
-/// `~/.t3/tools/antigravity-acp/<os>-<arch>/`, always using an isolated `--gemini-dir` under
+/// `~/.t3/tools/antigravity-acp/<platform>/`, always using an isolated `--gemini-dir` under
 /// `~/.swarm-runner/antigravity`.
 pub fn discover_antigravity_acp_command() -> Option<Vec<String>> {
     let profile = prepare_antigravity_profile().ok()?;
-    let gemini_str = profile.to_string_lossy().to_string();
-
     if let Some(agy_bin) = find_executable_in_path("agy", &[]) {
         let program = if cfg!(windows) {
             agy_bin.to_string_lossy().into_owned()
@@ -320,45 +389,18 @@ pub fn discover_antigravity_acp_command() -> Option<Vec<String>> {
             program,
             "acp".to_owned(),
             "--gemini-dir".to_owned(),
-            gemini_str,
+            profile.to_string_lossy().into_owned(),
             "--app-data-dir".to_owned(),
             "antigravity-acp".to_owned(),
         ]);
     }
-
     let home = user_home_dir()?;
-    let os = match std::env::consts::OS {
-        "macos" => "darwin",
-        other => other,
-    };
-    let arch = match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        "x86_64" => "x64",
-        other => other,
-    };
-    let base = home
-        .join(".t3/tools/antigravity-acp")
-        .join(format!("{os}-{arch}"));
-    let active_raw = fs::read_to_string(base.join("active.json")).ok()?;
-    let active_json: Value = serde_json::from_str(&active_raw).ok()?;
-    let release_id = active_json.get("releaseId").and_then(Value::as_str)?;
-    let bin_name = if cfg!(windows) {
-        "agy.exe"
-    } else {
-        "antigravity"
-    };
-    let bin_path = base.join("versions").join(release_id).join(bin_name);
-    if bin_path.is_file() {
-        return Some(vec![
-            bin_path.to_string_lossy().to_string(),
-            "acp".to_owned(),
-            "--gemini-dir".to_owned(),
-            gemini_str,
-            "--app-data-dir".to_owned(),
-            "antigravity-acp".to_owned(),
-        ]);
-    }
-    None
+    discover_antigravity_acp_command_in(
+        &home,
+        &profile,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
 }
 
 /// Returns true when the ACP command targets Antigravity (empty auto-discovered default,
@@ -472,7 +514,11 @@ pub(super) fn spawn_acp_child(
     let resolved = if auto_discover_antigravity {
         discover_antigravity_acp_command().ok_or_else(|| ProviderError::SpawnFailed {
             member: req.member.to_string(),
-            reason: "ACP binary not found (`agy` not on PATH and no managed Antigravity ACP binary discovered); set `command = [\"<binary>\", ...]` in .swarm/models.toml".to_owned(),
+            reason: format_antigravity_not_found_detail(
+                user_home_dir().as_deref(),
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+            ),
         })?
     } else {
         req.acp_command.clone()
