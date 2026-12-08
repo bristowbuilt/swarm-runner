@@ -59,11 +59,14 @@ pub struct StopReport {
 /// the server's graceful-shutdown future.
 ///
 /// Security invariant (`INV-WJ6`): because this router is merged alongside `build_hub_router`,
-/// it enforces its own fail-closed loopback peer check using `PeerIpOverride` or
-/// `ConnectInfo<SocketAddr>` with `crate::core::remote_auth::is_loopback_ip`:
-/// - Any non-loopback peer (LAN, Tailscale, public IP) or missing peer info MUST return
+/// it enforces its own fail-closed loopback peer check (`PeerIpOverride` or `ConnectInfo<SocketAddr>`
+/// with `crate::core::remote_auth::is_loopback_ip`) AND the same loopback `Host`/`Origin` rule as
+/// `hub_web::check_loopback_host_and_origin`:
+/// - Missing peer metadata, any non-loopback peer (LAN, Tailscale, public IP), any non-loopback
+///   `Host` (DNS rebinding), or any non-loopback/`null` `Origin` (browser CSRF) MUST return
 ///   `403 Forbidden` without firing `trigger`.
-/// - A loopback peer (`127.0.0.1` / `::1`) fires `trigger` and returns `2xx` JSON.
+/// - A loopback peer (`127.0.0.1` / `::1`) with absent or loopback `Host`/`Origin` headers fires
+///   `trigger` and returns `2xx` JSON.
 pub fn hub_shutdown_router(_trigger: Arc<tokio::sync::Notify>) -> axum::Router {
     todo!("implement hub_shutdown_router")
 }

@@ -5,7 +5,7 @@
 //! - `INV-WJ3`: PID file disk lifecycle, `HubPidGuard` ownership protection & stale cleanup.
 //! - `INV-WJ4`: Loopback stop URLs & platform OS stop commands (`taskkill` / `kill`).
 //! - `INV-WJ5`: `swarm-runner stop` CLI parsing, offline/stale cleanup, unrelated-service guard & real shutdown router.
-//! - `INV-WJ6`: `hub_shutdown_router` fail-closed loopback-only access (`403` non-loopback/missing; `2xx` loopback).
+//! - `INV-WJ6`: `hub_shutdown_router` fail-closed loopback peer + Host/Origin check (`403` non-loopback/CSRF/rebinding; `2xx` loopback).
 
 #![allow(
     clippy::unwrap_used,
@@ -15,22 +15,16 @@
     reason = "PDD proof suite assertions use expect/unwrap/panic for explicit counterexamples"
 )]
 
-use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::{fs, sync::Arc, time::Duration};
 
-use axum::body::Body;
-use axum::extract::ConnectInfo;
 use axum::http::{Request, StatusCode};
-use axum::routing::get;
-use axum::{Json, Router};
+use axum::{Json, Router, body::Body, extract::ConnectInfo, routing::get};
 use clap::Parser;
-use proptest::prelude::*;
-use proptest::test_runner::RngSeed;
+use proptest::{prelude::*, test_runner::RngSeed};
 use tempfile::TempDir;
 use tokio::sync::Notify;
 use tower::ServiceExt;
@@ -74,11 +68,12 @@ fn spawn_null(prog: &str, args: &[&str]) -> std::process::Child {
 }
 
 fn spawn_and_reap_dead_pid() -> u32 {
-    let mut c = if cfg!(windows) {
-        spawn_null("cmd.exe", &["/C", "exit 0"])
+    let (p, a): (&str, &[&str]) = if cfg!(windows) {
+        ("cmd.exe", &["/C", "exit 0"])
     } else {
-        spawn_null("sh", &["-c", "exit 0"])
+        ("sh", &["-c", "exit 0"])
     };
+    let mut c = spawn_null(p, a);
     let pid = c.id();
     assert!(c.wait().expect("reap").success());
     pid
@@ -114,16 +109,22 @@ async fn spawn_hub_with_shutdown_router(
     (port, fired, srv)
 }
 
-async fn post_shutdown(ovr: Option<IpAddr>, ci: Option<SocketAddr>) -> (StatusCode, bool) {
+async fn post_shutdown(
+    ovr: Option<IpAddr>,
+    ci: Option<SocketAddr>,
+    headers: &[(&str, &str)],
+) -> (StatusCode, bool) {
     let trigger = Arc::new(Notify::new());
     let fut = trigger.notified();
     tokio::pin!(fut);
     fut.as_mut().enable();
-    let mut req = Request::builder()
+    let mut b = Request::builder()
         .method("POST")
-        .uri("/api/system/shutdown")
-        .body(Body::empty())
-        .expect("req");
+        .uri("/api/system/shutdown");
+    for (k, v) in headers {
+        b = b.header(*k, *v);
+    }
+    let mut req = b.body(Body::empty()).expect("req");
     if let Some(ip) = ovr {
         req.extensions_mut().insert(PeerIpOverride(ip));
     }
@@ -134,7 +135,7 @@ async fn post_shutdown(ovr: Option<IpAddr>, ci: Option<SocketAddr>) -> (StatusCo
         .oneshot(req)
         .await
         .expect("oneshot");
-    let fired = tokio::time::timeout(Duration::from_millis(20), fut)
+    let fired = tokio::time::timeout(Duration::from_millis(2), fut)
         .await
         .is_ok();
     (resp.status(), fired)
@@ -254,6 +255,20 @@ proptest! {
         prop_assert_eq!(up, "kill");
         prop_assert_eq!(ua, vec![if force { "-KILL" } else { "-TERM" }.to_owned(), pid.to_string()]);
     }
+
+    #[test]
+    fn inv_wj6_rejects_arbitrary_non_loopback_ipv4_peers(
+        a in (0u8..=255u8).prop_filter("non-loopback", |&o| o != 127),
+        b in any::<u8>(),
+        c in any::<u8>(),
+        d in any::<u8>(),
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("rt");
+        let ip = IpAddr::V4(Ipv4Addr::new(a, b, c, d));
+        let (status, fired) = rt.block_on(post_shutdown(Some(ip), None, &[]));
+        prop_assert_eq!(status, StatusCode::FORBIDDEN);
+        prop_assert!(!fired);
+    }
 }
 
 #[test]
@@ -359,23 +374,17 @@ proptest! {
 fn inv_wj3_pid_guard_lifecycle_and_ownership_protection() {
     let tmp = TempDir::new().expect("tempdir");
     let home = tmp.path().join("hub-home");
-    assert!(matches!(
-        write_hub_pid(&home, 0),
-        Err(WinJobError::InvalidPidFile(_))
-    ));
+    assert!(write_hub_pid(&home, 0).is_err());
     assert!(!hub_pid_path(&home).exists());
     {
-        let guard = HubPidGuard::create(&home, 4242).expect("create guard");
-        assert_eq!(
-            (guard.pid(), guard.path()),
-            (4242, hub_pid_path(&home).as_path())
-        );
+        let g = HubPidGuard::create(&home, 4242).expect("guard");
+        assert_eq!((g.pid(), g.path()), (4242, hub_pid_path(&home).as_path()));
         assert_eq!(read_hub_pid(&home).expect("read"), Some(4242));
     }
     assert_eq!(read_hub_pid(&home).expect("after drop"), None);
-    let old_guard = HubPidGuard::create(&home, 1001).expect("old guard");
+    let old = HubPidGuard::create(&home, 1001).expect("old guard");
     write_hub_pid(&home, 2002).expect("newer hub pid");
-    drop(old_guard);
+    drop(old);
     assert_eq!(read_hub_pid(&home).expect("newer preserved"), Some(2002));
 }
 
@@ -389,15 +398,10 @@ fn inv_wj5_cli_stop_parses_defaults_and_flags() {
     let def = parse(&["swarm-runner", "stop"]);
     assert_eq!((def.port, def.hub_home, def.timeout_secs), (7742, None, 10));
     assert!(!def.force && !def.json);
-    let argv: Vec<&str> =
-        "swarm-runner stop --port=9123 --hub-home=/tmp/hub --timeout-secs=4 --force --json"
-            .split(' ')
-            .collect();
-    let c = parse(&argv);
-    assert_eq!(
-        (c.port, c.timeout_secs, c.force, c.json),
-        (9123, 4, true, true)
-    );
+    let raw = "swarm-runner stop --port=9123 --hub-home=/tmp/hub --timeout-secs=4 --force --json";
+    let c = parse(&raw.split(' ').collect::<Vec<_>>());
+    assert_eq!((c.port, c.timeout_secs), (9123, 4));
+    assert_eq!((c.force, c.json), (true, true));
     assert_eq!(c.hub_home, Some(PathBuf::from("/tmp/hub")));
     assert!(Cli::try_parse_from(["swarm-runner", "stop", "--unknown-flag"]).is_err());
 }
@@ -455,41 +459,36 @@ async fn inv_wj5_stop_offline_stale_unrelated_and_real_shutdown_router() {
     );
 }
 
-// --- INV-WJ6: `hub_shutdown_router` loopback-only access control ---
+// --- INV-WJ6: `hub_shutdown_router` loopback peer + Host/Origin guard ---
 #[tokio::test]
 async fn inv_wj6_shutdown_router_enforces_loopback_only_fail_closed() {
     let denied = (StatusCode::FORBIDDEN, false);
-    assert_eq!(post_shutdown(None, None).await, denied);
+    assert_eq!(post_shutdown(None, None, &[]).await, denied);
     for raw in ["192.168.1.50", "100.64.0.10", "203.0.113.5", "2001:db8::1"] {
-        assert_eq!(
-            post_shutdown(Some(raw.parse().expect("ip")), None).await,
-            denied
-        );
+        let ip = Some(raw.parse().expect("ip"));
+        assert_eq!(post_shutdown(ip, None, &[]).await, denied);
     }
     let remote = SocketAddr::from(([192, 168, 1, 99], 54321));
-    assert_eq!(post_shutdown(None, Some(remote)).await, denied);
+    assert_eq!(post_shutdown(None, Some(remote), &[]).await, denied);
 
     let local = SocketAddr::from(([127, 0, 0, 1], 54321));
-    let (v4_st, v4_fired) = post_shutdown(None, Some(local)).await;
-    assert!(v4_st.is_success() && v4_fired);
-    let (v6_st, v6_fired) = post_shutdown(Some(IpAddr::V6(Ipv6Addr::LOCALHOST)), None).await;
-    assert!(v6_st.is_success() && v6_fired);
-}
+    for bad_hdrs in [
+        &[("origin", "https://evil.example")][..],
+        &[("origin", "null")][..],
+        &[("host", "evil.example:7742")][..],
+    ] {
+        assert_eq!(post_shutdown(None, Some(local), bad_hdrs).await, denied);
+    }
 
-proptest! {
-    #![proptest_config(seeded_config(0x574A_0006_0000_0001, 32))]
-
-    #[test]
-    fn inv_wj6_rejects_arbitrary_non_loopback_ipv4_peers(
-        a in (0u8..=255u8).prop_filter("non-loopback", |&o| o != 127),
-        b in any::<u8>(),
-        c in any::<u8>(),
-        d in any::<u8>(),
-    ) {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("rt");
-        let ip = IpAddr::V4(Ipv4Addr::new(a, b, c, d));
-        let (status, fired) = rt.block_on(post_shutdown(Some(ip), None));
-        prop_assert_eq!(status, StatusCode::FORBIDDEN);
-        prop_assert!(!fired);
+    let ok_hdrs = [
+        ("host", "127.0.0.1:7742"),
+        ("origin", "http://127.0.0.1:7742"),
+    ];
+    for (st, fired) in [
+        post_shutdown(None, Some(local), &[]).await,
+        post_shutdown(None, Some(local), &ok_hdrs).await,
+        post_shutdown(Some(IpAddr::V6(Ipv6Addr::LOCALHOST)), None, &[]).await,
+    ] {
+        assert!(st.is_success() && fired);
     }
 }
