@@ -13,8 +13,8 @@ use crate::adapters::broker::{BrokerError, MergeReport, SwarmBroker};
 use crate::adapters::git;
 use crate::core::board::{BoardPost, MemberRecord, StallDiagnosis, StallReport};
 use crate::core::completion::{
-    BuilderTip, QaSignOff, VerificationLedger, approved_commits, is_independent_qa_role,
-    latest_word,
+    BuilderTip, CompletionSummary, QaSignOff, VerificationLedger, approved_commits,
+    is_independent_qa_role, latest_word, summarize_completion,
 };
 use crate::core::escalation::{EscalationStatus, SwarmEscalation};
 use crate::core::ticket::{Ticket, ticket_of};
@@ -121,6 +121,13 @@ pub struct RunProgress {
     pub is_git: bool,
     /// A live builder works directly in the project folder: its unfinished changes are there.
     pub builders_in_project: bool,
+    /// True when the run closed via an explicit completion-gate override rather than a clean pass.
+    pub gate_overridden: bool,
+    /// The completion-gate override reason recorded on the ledger, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gate_override_reason: Option<String>,
+    /// Transparent completion-gate summary derived from the verification ledger.
+    pub completion_summary: CompletionSummary,
 }
 
 /// How the run stands, from its run record.
@@ -399,12 +406,16 @@ impl Facts {
         for t in &tickets {
             *counts.entry(t.status.as_str()).or_insert(0) += 1;
         }
+        let completion_summary = summarize_completion(&self.ledger);
         RunProgress {
             tickets,
             counts,
             decisions,
             is_git: self.is_git,
             builders_in_project: false,
+            gate_overridden: completion_summary.gate_overridden,
+            gate_override_reason: completion_summary.gate_override_reason.clone(),
+            completion_summary,
         }
     }
 
