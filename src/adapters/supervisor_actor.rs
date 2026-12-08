@@ -9,12 +9,14 @@ use tokio::sync::{Mutex, watch};
 use crate::adapters::broker::SwarmBroker;
 use crate::adapters::drivers::{ActivityEvent, TurnExecutor, TurnRequest};
 use crate::adapters::provider::ProviderError;
-use crate::core::board::BoardPost;
+use crate::core::board::{BoardPost, SpawnFailureAction, format_spawn_blocked_summary};
+use crate::core::escalation::EscalationCategory;
 use crate::core::packs::{PromptInputs, compose_worker_prompt};
 use crate::core::types::{MemberName, MemberState, RoleId, Seq};
 
 #[path = "supervisor_turn_recovery.rs"]
 mod turn_recovery;
+pub(super) use turn_recovery::SpawnGuard;
 use turn_recovery::{PendingRetry, TurnRecoveryPolicy, await_turn_with_idle_timeout};
 
 #[path = "supervisor_turn_model.rs"]
@@ -80,18 +82,35 @@ fn effective_max_auto_continues() -> u8 {
     .unwrap_or(DEFAULT_MAX_AUTO_CONTINUES)
 }
 
-pub(super) async fn run_member_loop<E: TurnExecutor>(executor: Arc<E>, ctx: ActorSpawn) {
-    run_member_loop_with_policy(executor, ctx, TurnRecoveryPolicy::from_env()).await;
+pub(super) async fn run_member_loop<E: TurnExecutor>(
+    executor: Arc<E>,
+    ctx: ActorSpawn,
+    spawn_guard: Option<Arc<SpawnGuard>>,
+) {
+    run_member_loop_inner(executor, ctx, TurnRecoveryPolicy::from_env(), spawn_guard).await;
+}
+
+#[allow(
+    dead_code,
+    reason = "entry point used by supervisor_turn_recovery_tests"
+)]
+async fn run_member_loop_with_policy<E: TurnExecutor>(
+    executor: Arc<E>,
+    ctx: ActorSpawn,
+    policy: TurnRecoveryPolicy,
+) {
+    run_member_loop_inner(executor, ctx, policy, None).await;
 }
 
 #[allow(
     clippy::too_many_lines,
     reason = "one actor turn loop that reads top to bottom: wake, pick model, run turn, recover"
 )]
-async fn run_member_loop_with_policy<E: TurnExecutor>(
+async fn run_member_loop_inner<E: TurnExecutor>(
     executor: Arc<E>,
     mut ctx: ActorSpawn,
     policy: TurnRecoveryPolicy,
+    spawn_guard: Option<Arc<SpawnGuard>>,
 ) {
     let system_prompt = build_member_system_prompt(&ctx.broker, &ctx.name, ctx.role);
     let mut turn_model = TurnModel::new(
@@ -117,7 +136,7 @@ async fn run_member_loop_with_policy<E: TurnExecutor>(
     let mut coordinator_self_wakes: u8 = 0;
 
     loop {
-        if *ctx.shutdown_rx.borrow() {
+        if *ctx.shutdown_rx.borrow() || spawn_guard.as_ref().is_some_and(|g| g.is_blocked()) {
             break;
         }
         let Some(user_message) = pending_message.take() else {
@@ -167,6 +186,9 @@ async fn run_member_loop_with_policy<E: TurnExecutor>(
 
         match turn_res {
             Ok(outcome) => {
+                if let Some(guard) = &spawn_guard {
+                    guard.record_success(&ctx.name);
+                }
                 fork_next = false;
                 turn_retries = 0;
                 retry = None;
@@ -193,6 +215,51 @@ async fn run_member_loop_with_policy<E: TurnExecutor>(
                 .await;
             }
             Err(err) => {
+                if let ProviderError::SpawnFailed { ref reason, .. } = err {
+                    if let Some(guard) = &spawn_guard {
+                        let (action, claimed) = guard.record_spawn_failure(
+                            ctx.name.clone(),
+                            &target.driver,
+                            &target.command,
+                            reason,
+                        );
+                        if action == SpawnFailureAction::PauseAndEscalate {
+                            executor
+                                .release_worker(ctx.broker.run_dir(), &ctx.name)
+                                .await;
+                            if let Some(snap) = claimed {
+                                let summary = format_spawn_blocked_summary(&snap);
+                                let details = turn_recovery::format_spawn_escalation_details(
+                                    &snap,
+                                    &target.driver,
+                                );
+                                let _ = ctx.broker.set_member_state(
+                                    &ctx.name,
+                                    MemberState::Waiting,
+                                    Some(summary.clone()),
+                                );
+                                let _ = ctx.broker.request_escalation(
+                                    &MemberName::coordinator(),
+                                    EscalationCategory::UnrecoverableFailure,
+                                    &summary,
+                                    Some(&details),
+                                    Some("main"),
+                                );
+                                guard.signal_paused(snap);
+                            } else {
+                                let _ = ctx.broker.set_member_state(
+                                    &ctx.name,
+                                    MemberState::Waiting,
+                                    Some(err.to_string()),
+                                );
+                            }
+                            break;
+                        }
+                    }
+                } else if let Some(guard) = &spawn_guard {
+                    // Process spawned successfully before hitting a transport/quota error.
+                    guard.record_success(&ctx.name);
+                }
                 // Did this attempt already act? Any heartbeat (tool call, streamed output, MCP
                 // call) or board post since the turn began means a blind resend could repeat
                 // side effects such as commits, posts or `add_worker` calls.

@@ -1,11 +1,18 @@
 //! Turn-level recovery for worker actors: an idle timeout that ends hung provider turns, and
 //! bounded retries for transient turn errors before the coordinator is asked to step in.
 
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use tokio::sync::watch;
 
 use crate::adapters::broker::SwarmBroker;
 use crate::adapters::drivers::{looks_like_quota_error, looks_like_rate_limit};
 use crate::adapters::provider::ProviderError;
+use crate::adapters::providers::{find_provider_binary, spawn_preflight_fix_hint};
+use crate::core::board::{SpawnFailureAction, SpawnFailureSnapshot, SpawnFailureTracker};
+use crate::core::providers::ProviderId;
 use crate::core::types::MemberName;
 
 /// A turn that produces no activity heartbeat for this long is treated as hung. Drivers only
@@ -165,6 +172,144 @@ pub(super) async fn await_turn_with_idle_timeout<F: Future>(
             () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
         }
     }
+}
+
+/// Run-wide 3-strike spawn-failure guard shared across all member actors in a supervisor run.
+pub(in crate::adapters::supervisor) struct SpawnGuard {
+    tracker: Mutex<SpawnFailureTracker>,
+    pause_tx: watch::Sender<Option<SpawnFailureSnapshot>>,
+}
+
+impl SpawnGuard {
+    pub(in crate::adapters::supervisor) fn new()
+    -> (Arc<Self>, watch::Receiver<Option<SpawnFailureSnapshot>>) {
+        let (pause_tx, pause_rx) = watch::channel(None);
+        (
+            Arc::new(Self {
+                tracker: Mutex::new(SpawnFailureTracker::with_default_threshold()),
+                pause_tx,
+            }),
+            pause_rx,
+        )
+    }
+
+    pub(super) fn record_success(&self, member: &MemberName) {
+        if let Ok(mut tracker) = self.tracker.lock() {
+            tracker.record_success(member);
+        }
+    }
+
+    pub(super) fn is_blocked(&self) -> bool {
+        self.tracker
+            .lock()
+            .is_ok_and(|tracker| tracker.is_blocked())
+    }
+
+    pub(super) fn record_spawn_failure(
+        &self,
+        member: MemberName,
+        driver: &str,
+        command: &[String],
+        reason: &str,
+    ) -> (SpawnFailureAction, Option<SpawnFailureSnapshot>) {
+        let (program_path, error) = extract_spawn_failure_details(reason, driver, command);
+        match self.tracker.lock() {
+            Ok(mut tracker) => {
+                let action = tracker.record_spawn_failure(member, program_path, error);
+                let claimed = if action == SpawnFailureAction::PauseAndEscalate {
+                    tracker.claim_escalation_once()
+                } else {
+                    None
+                };
+                (action, claimed)
+            }
+            Err(_) => (SpawnFailureAction::Retryable, None),
+        }
+    }
+
+    pub(super) fn signal_paused(&self, snapshot: SpawnFailureSnapshot) {
+        let _ = self.pause_tx.send(Some(snapshot));
+    }
+}
+
+/// Extracts `(resolved_program_path, clean_error)` from a `ProviderError::SpawnFailed` reason.
+pub(super) fn extract_spawn_failure_details(
+    reason: &str,
+    driver: &str,
+    command: &[String],
+) -> (String, String) {
+    let trimmed = reason.trim();
+    if let Some(idx) = trimmed.find("(resolved: ") {
+        let after = &trimmed[idx + "(resolved: ".len()..];
+        if let Some(end) = after.find("): ").or_else(|| after.rfind(')')) {
+            let path = after[..end].trim();
+            if !path.is_empty() {
+                let err_tail = after[end + 1..]
+                    .trim()
+                    .strip_prefix(':')
+                    .map_or(trimmed, str::trim);
+                let err = if err_tail.is_empty() {
+                    trimmed
+                } else {
+                    err_tail
+                };
+                return (path.to_owned(), err.to_owned());
+            }
+        }
+    }
+    if let Some((_, after_spawn)) = trimmed.split_once("failed to spawn ")
+        && let Some(start) = after_spawn.find('`')
+        && let Some(end_rel) = after_spawn[start + 1..].find('`')
+    {
+        let prog = after_spawn[start + 1..start + 1 + end_rel].trim();
+        if !prog.is_empty() {
+            let resolved = find_provider_binary(prog, &[])
+                .map_or_else(|| prog.to_owned(), |p| p.display().to_string());
+            let err_tail = after_spawn[start + 1 + end_rel + 1..]
+                .trim()
+                .strip_prefix(':')
+                .map_or(trimmed, str::trim);
+            let err = if err_tail.is_empty() {
+                trimmed
+            } else {
+                err_tail
+            };
+            return (resolved, err.to_owned());
+        }
+    }
+    let fallback_program = command
+        .first()
+        .filter(|c| !c.trim().is_empty())
+        .cloned()
+        .or_else(|| find_provider_binary(driver, &[]).map(|p| p.display().to_string()))
+        .unwrap_or_else(|| driver.to_owned());
+    (fallback_program, trimmed.to_owned())
+}
+
+fn provider_id_for_driver(driver: &str) -> ProviderId {
+    match driver.to_ascii_lowercase().as_str() {
+        "claude" => ProviderId::Claude,
+        "codex" => ProviderId::Codex,
+        "pi" => ProviderId::Pi,
+        "omp" => ProviderId::Omp,
+        "opencode" => ProviderId::Opencode,
+        _ => ProviderId::Antigravity,
+    }
+}
+
+pub(super) fn format_spawn_escalation_details(
+    snapshot: &SpawnFailureSnapshot,
+    driver: &str,
+) -> String {
+    let hint = spawn_preflight_fix_hint(
+        provider_id_for_driver(driver),
+        Path::new(&snapshot.program_path),
+        &snapshot.error,
+    );
+    format!(
+        "Member: {}\nConsecutive spawn failures: {}\nResolved executable: {}\nError: {}\nSuggested fix: {}",
+        snapshot.member, snapshot.failures, snapshot.program_path, snapshot.error, hint
+    )
 }
 
 #[cfg(test)]
