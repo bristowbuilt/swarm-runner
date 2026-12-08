@@ -511,7 +511,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         let (_, store) = self.open_store(repo_id)?;
         let coord_summary = format_spawn_blocked_summary(snapshot);
         let fix_hint = crate::adapters::providers::spawn_preflight_fix_hint(
-            infer_provider_from_path(&snapshot.program_path),
+            self.member_provider_id(repo_id, run_id, &snapshot.member),
             std::path::Path::new(&snapshot.program_path),
             &snapshot.error,
         );
@@ -605,27 +605,36 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             }
         }
     }
-}
+    fn member_provider_id(
+        &self,
+        repo_id: &str,
+        run_id: &str,
+        member: &MemberName,
+    ) -> crate::core::providers::ProviderId {
+        use crate::core::providers::ProviderId;
+        use crate::core::types::RoleId;
 
-fn infer_provider_from_path(program_path: &str) -> crate::core::providers::ProviderId {
-    use crate::core::providers::ProviderId;
-    let lower = std::path::Path::new(program_path)
-        .file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .unwrap_or(program_path)
-        .to_ascii_lowercase();
-    if lower.contains("claude") {
-        ProviderId::Claude
-    } else if lower.contains("codex") {
-        ProviderId::Codex
-    } else if lower.contains("opencode") {
-        ProviderId::Opencode
-    } else if lower.contains("omp") {
-        ProviderId::Omp
-    } else if lower == "pi" || lower.starts_with("pi.") {
-        ProviderId::Pi
-    } else {
-        ProviderId::Antigravity
+        let target = self.resolve_run_broker(repo_id, run_id).ok().map(|broker| {
+            let cfg = broker.models_config();
+            let rec = broker
+                .list_members()
+                .ok()
+                .and_then(|ms| ms.into_iter().find(|m| &m.name == member));
+            let role = rec.as_ref().map_or(RoleId::Coordinator, |m| m.role);
+            let role_target = cfg.resolve(role);
+            rec.as_ref()
+                .and_then(|m| cfg.configured_target(&role_target, &m.model).cloned())
+                .unwrap_or(role_target)
+        });
+        let by_id = |raw: &str| {
+            ProviderId::ALL
+                .into_iter()
+                .find(|p| p.as_str().eq_ignore_ascii_case(raw.trim()))
+        };
+        target
+            .as_ref()
+            .and_then(|t| by_id(&t.provider).or_else(|| by_id(&t.driver)))
+            .unwrap_or(ProviderId::Antigravity)
     }
 }
 

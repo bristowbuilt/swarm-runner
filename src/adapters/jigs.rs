@@ -22,7 +22,7 @@ use crate::core::providers::ProviderId;
 
 #[path = "jigs_exec.rs"]
 mod jigs_exec;
-pub(crate) use jigs_exec::{CHECK_TIMED_OUT_EXIT, check_timeout, run_shell_within_limit};
+pub(crate) use jigs_exec::{CHECK_TIMED_OUT_EXIT, check_timeout, drain, run_shell_within_limit};
 
 /// Wurkshop-compatible 3-way exit semantics:
 /// `Pass` (0), `CodeFailure` (1 — agent fixes), `MissingTool` (2 — escalate to owner).

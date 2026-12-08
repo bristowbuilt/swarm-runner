@@ -1,7 +1,6 @@
 //! Async concurrent, timeout-bounded discovery for universal agent harnesses.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -1139,57 +1138,28 @@ fn preflight_failed(
 }
 
 const PREFLIGHT_DRAIN_GRACE: Duration = Duration::from_millis(200);
-const PREFLIGHT_DRAIN_MAX_BYTES: usize = 16 * 1024;
 
-fn spawn_pipe_drain<R: Read + Send + 'static>(
-    pipe: Option<R>,
-) -> std::sync::mpsc::Receiver<Vec<u8>> {
-    let (tx, rx) = std::sync::mpsc::channel();
-    if let Some(mut reader) = pipe {
-        std::thread::spawn(move || {
-            let mut buf = [0u8; 4096];
-            let mut total = 0usize;
-            while total < PREFLIGHT_DRAIN_MAX_BYTES {
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        let keep = n.min(PREFLIGHT_DRAIN_MAX_BYTES - total);
-                        total += keep;
-                        if tx.send(buf[..keep].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
+fn join_pipe_within(handle: std::thread::JoinHandle<Vec<u8>>, deadline: Instant) -> String {
+    while !handle.is_finished() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
     }
-    rx
-}
-
-fn collect_pipe_within(rx: &std::sync::mpsc::Receiver<Vec<u8>>, deadline: Instant) -> String {
-    let mut out = Vec::new();
-    while out.len() < PREFLIGHT_DRAIN_MAX_BYTES {
-        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            break;
-        };
-        match rx.recv_timeout(remaining) {
-            Ok(chunk) => out.extend_from_slice(&chunk),
-            Err(_) => break,
-        }
+    if handle.is_finished() {
+        String::from_utf8_lossy(&handle.join().unwrap_or_default()).into_owned()
+    } else {
+        String::new()
     }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn read_preflight_exit_error(
-    stderr_rx: &std::sync::mpsc::Receiver<Vec<u8>>,
-    stdout_rx: &std::sync::mpsc::Receiver<Vec<u8>>,
+    stderr_handle: std::thread::JoinHandle<Vec<u8>>,
+    stdout_handle: std::thread::JoinHandle<Vec<u8>>,
     drain_deadline: Instant,
     status: std::process::ExitStatus,
     vault_env: &BTreeMap<String, String>,
 ) -> String {
-    let stderr_buf = collect_pipe_within(stderr_rx, drain_deadline);
+    let stderr_buf = join_pipe_within(stderr_handle, drain_deadline);
     let stdout_buf = if stderr_buf.trim().is_empty() {
-        collect_pipe_within(stdout_rx, drain_deadline)
+        join_pipe_within(stdout_handle, drain_deadline)
     } else {
         String::new()
     };
@@ -1214,8 +1184,8 @@ fn wait_for_preflight_child(
     mut child: std::process::Child,
     vault_env: &BTreeMap<String, String>,
 ) -> SpawnPreflightOutcome {
-    let stderr_rx = spawn_pipe_drain(child.stderr.take());
-    let stdout_rx = spawn_pipe_drain(child.stdout.take());
+    let stderr_handle = crate::adapters::jigs::drain(child.stderr.take());
+    let stdout_handle = crate::adapters::jigs::drain(child.stdout.take());
     let deadline = Instant::now() + PROBE_TIMEOUT;
     loop {
         match child.try_wait() {
@@ -1227,8 +1197,8 @@ fn wait_for_preflight_child(
             Ok(Some(status)) => {
                 let drain_deadline = (Instant::now() + PREFLIGHT_DRAIN_GRACE).min(deadline);
                 let error = read_preflight_exit_error(
-                    &stderr_rx,
-                    &stdout_rx,
+                    stderr_handle,
+                    stdout_handle,
                     drain_deadline,
                     status,
                     vault_env,
