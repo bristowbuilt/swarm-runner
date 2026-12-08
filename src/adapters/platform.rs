@@ -267,7 +267,7 @@ fn windows_fallback_dirs(already_searched: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// Resolves a CLI program name or path for execution, returning `(program, prefix_args)`.
-/// On Windows, resolves via `PATHEXT` and unwraps npm `.cmd`/`.bat` shims to `node <script.js>`.
+/// On Windows, resolves via `PATHEXT` and unwraps npm `.cmd`/`.bat` shims to `.exe` or `node <script>`.
 #[cfg(not(windows))]
 pub fn resolve_command_for_execution(program: &OsStr) -> (PathBuf, Vec<OsString>) {
     (PathBuf::from(program), Vec::new())
@@ -306,8 +306,10 @@ pub fn configure_background_tokio_command(
 /// Formats a spawn failure message naming both `program` and `resolved_path`
 /// (`failed to spawn <program> (resolved: <path>): <err>`) without masking OS error details.
 pub fn format_spawn_error(program: &str, resolved_path: &Path, err: &std::io::Error) -> String {
-    let _ = (program, resolved_path, err);
-    todo!("format spawn error with resolved executable path")
+    format!(
+        "failed to spawn {program} (resolved: {}): {err}",
+        resolved_path.display()
+    )
 }
 
 /// Builds a background `std::process::Command` with Windows `PATHEXT`/`.cmd`/`.bat` shim
