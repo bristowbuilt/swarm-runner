@@ -665,6 +665,32 @@ fn spawn_tool_label(provider: Option<&str>, driver: Option<&str>, program_path: 
         .to_owned()
 }
 
+/// Raises the single Needs You item for a spawn-paused run and returns its plain wording for the
+/// Advisor chat. `finished.summary` keeps the machine-readable `[spawn-blocked]` text that the
+/// banner and board subtitle parse.
+fn paused_chat_message<E: TurnExecutor + 'static>(
+    hub: &Arc<SwarmHub<E>>,
+    repo_id: &str,
+    run_id: &str,
+    snap: &SpawnFailureSnapshot,
+) -> Option<String> {
+    match hub.ensure_spawn_blocked_escalation(repo_id, run_id, snap) {
+        Ok(esc) => esc
+            .user_title
+            .zip(esc.user_summary)
+            .map(|(t, s)| format!("{t}\n\n{s}")),
+        Err(err) => {
+            tracing::error!(
+                repo_id,
+                run_id,
+                %err,
+                "failed to ensure single Needs You escalation for spawn-paused run"
+            );
+            None
+        }
+    }
+}
+
 async fn finalize_swarm_run<E: TurnExecutor + 'static>(
     hub: &Arc<SwarmHub<E>>,
     repo_id: String,
@@ -681,16 +707,10 @@ async fn finalize_swarm_run<E: TurnExecutor + 'static>(
     } else {
         "stopped"
     };
-    if let Some(ref snap) = summary.spawn_paused
-        && let Err(err) = hub.ensure_spawn_blocked_escalation(&repo_id, &run_id, snap)
-    {
-        tracing::error!(
-            repo_id,
-            run_id,
-            %err,
-            "failed to ensure single Needs You escalation for spawn-paused run"
-        );
-    }
+    let paused_chat = summary
+        .spawn_paused
+        .as_ref()
+        .and_then(|snap| paused_chat_message(hub, &repo_id, &run_id, snap));
     let mut summary_text = if let Some(ref snap) = summary.spawn_paused {
         format_spawn_blocked_summary(snap)
     } else {
@@ -721,10 +741,12 @@ async fn finalize_swarm_run<E: TurnExecutor + 'static>(
             .filter(|u| !u.trim().is_empty());
         if let Ok(msg) = store.append_message(
             "system",
-            &format!(
-                "Swarm `{run_id}` ({status}):\n\n{}",
-                truncate_chars(&summary_text, 1200)
-            ),
+            &paused_chat.unwrap_or_else(|| {
+                format!(
+                    "Swarm `{run_id}` ({status}):\n\n{}",
+                    truncate_chars(&summary_text, 1200)
+                )
+            }),
             Some("run_summary"),
             Some(&run_id),
         ) {

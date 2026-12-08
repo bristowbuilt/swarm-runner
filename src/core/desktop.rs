@@ -214,6 +214,7 @@ pub enum NotificationKind {
     NeedsSignoff,
     NeedsHuman,
     Interrupted,
+    Paused,
     Completed,
 }
 
@@ -224,6 +225,7 @@ impl NotificationKind {
             Self::NeedsSignoff => "needs_signoff",
             Self::NeedsHuman => "needs_human",
             Self::Interrupted => "interrupted",
+            Self::Paused => "paused",
             Self::Completed => "completed",
         }
     }
@@ -343,7 +345,9 @@ impl NotificationTracker {
                 }
                 (Some(kind), None) => match kind {
                     NotificationKind::NeedsSignoff | NotificationKind::NeedsHuman => Some(kind),
-                    NotificationKind::Interrupted | NotificationKind::Completed => None,
+                    NotificationKind::Interrupted
+                    | NotificationKind::Paused
+                    | NotificationKind::Completed => None,
                 },
                 (None, _) => None,
             };
@@ -353,7 +357,7 @@ impl NotificationTracker {
 
             if let Some(kind) = should_emit {
                 emitted.push(build_notification(
-                    kind,
+                    paused_if(kind, repo.stage == "paused"),
                     &repo.repo_id,
                     &repo.repo_name,
                     new_run,
@@ -393,7 +397,12 @@ impl NotificationTracker {
         if is_duplicate {
             None
         } else {
-            Some(build_notification(kind, repo_id, repo_name, norm_run))
+            Some(build_notification(
+                paused_if(kind, status == "paused"),
+                repo_id,
+                repo_name,
+                norm_run,
+            ))
         }
     }
 }
@@ -532,6 +541,7 @@ pub fn deep_link_for_notification(
     let tab = match kind {
         NotificationKind::NeedsSignoff
         | NotificationKind::Interrupted
+        | NotificationKind::Paused
         | NotificationKind::Completed => NavigationTab::Overview,
         NotificationKind::NeedsHuman => NavigationTab::Activity,
     };
@@ -630,6 +640,15 @@ const fn notification_kind_for_state(state: RepoAttentionState) -> Option<Notifi
     }
 }
 
+/// A paused run shares the interrupted attention state but gets its own wording.
+const fn paused_if(kind: NotificationKind, paused: bool) -> NotificationKind {
+    if paused && matches!(kind, NotificationKind::Interrupted) {
+        NotificationKind::Paused
+    } else {
+        kind
+    }
+}
+
 fn build_notification(
     kind: NotificationKind,
     repo_id: &str,
@@ -656,6 +675,17 @@ fn build_notification(
             run_id.as_deref().map_or_else(
                 || "Swarm run was interrupted. Click to inspect or resume.".to_owned(),
                 |run| format!("Run {run} was interrupted; board and worktrees are preserved."),
+            ),
+        ),
+        NotificationKind::Paused => (
+            format!("{repo_name} — Paused"),
+            run_id.as_deref().map_or_else(
+                || "A tool couldn't start. Fix it in Settings → Tools, then resume.".to_owned(),
+                |run| {
+                    format!(
+                        "Run {run} is paused because a tool couldn't start. Fix it in Settings → Tools, then resume."
+                    )
+                },
             ),
         ),
         NotificationKind::Completed => (
@@ -871,9 +901,10 @@ mod tests {
         assert!(matches!(
             notif,
             Some(DesktopNotification {
-                kind: NotificationKind::Interrupted,
+                kind: NotificationKind::Paused,
+                ref title,
                 ..
-            })
+            }) if title == "Repo One — Paused"
         ));
     }
 }
