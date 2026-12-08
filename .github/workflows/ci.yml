@@ -52,10 +52,23 @@ jobs:
         run: cargo fmt --manifest-path desktop/Cargo.toml --check
 
       - name: Clippy (root)
+        if: runner.os != 'Windows'
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Test (root)
+        if: runner.os != 'Windows'
         run: cargo test
+
+      # ponytail: the integration suite fakes agent tools with `#!/bin/sh` scripts and Unix
+      # permissions, so Windows runs only the library, binaries, unit tests and the Windows
+      # proof suite. Port tests/it to Windows to widen this.
+      - name: Clippy (root, Windows)
+        if: runner.os == 'Windows'
+        run: cargo clippy --lib --bins --test pdd_windows_support -- -D warnings
+
+      - name: Test (root, Windows)
+        if: runner.os == 'Windows'
+        run: cargo test --lib --bins --test pdd_windows_support
 
       - name: Clippy (desktop)
         run: cargo clippy --manifest-path desktop/Cargo.toml --all-targets -- -D warnings
