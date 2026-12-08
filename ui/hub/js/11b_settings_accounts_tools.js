@@ -188,9 +188,11 @@ function renderToolsTab() {
     return;
   }
   const providers = providerCatalog.providers || [];
+  const preflightBanner = spawnPreflightBannerHtml(providers);
   const cards = providers.map(p => {
-    const state = p.ready ? 'Ready' : p.installed ? 'Needs sign-in' : 'Not installed';
-    const detail = plainToolDetail(p);
+    const preflightFailed = isSpawnPreflightFailure(p);
+    const state = p.ready ? 'Ready' : preflightFailed ? 'Spawn preflight failed' : p.installed ? 'Needs sign-in' : 'Not installed';
+    const detail = preflightFailed ? '' : plainToolDetail(p);
     const n = (p.models || []).length;
     const pickerOpen = openModelPickers.has(p.id);
     const picker = pickerOpen ? `<div class="rt-models">
@@ -202,16 +204,26 @@ function renderToolsTab() {
         <span class="rt-muted">Ticked models appear in the role menus. With nothing ticked, all of them do. All and None act on the models the filter shows.</span>
         <div class="rt-mlist" id="rt-mlist-${esc(p.id)}">${modelCheckboxesHtml(p.id)}</div>
       </div>` : '';
-    const hint = !p.ready && PROVIDER_HINTS[p.id]
+    let preflightWarning = '';
+    if (preflightFailed) {
+      const info = parseSpawnPreflightDetail(p.detail);
+      preflightWarning = `<div class="provider-login-box bad rt-full" role="alert">
+        <div><strong>Spawn preflight failed</strong>${info.path ? ` · <span class="rt-mono">${esc(info.path)}</span>` : ''}</div>
+        ${info.error ? `<div style="margin-top:4px">${esc(info.error)}</div>` : ''}
+        ${info.fix ? `<div style="margin-top:4px">Suggested fix: ${esc(info.fix)}</div>` : ''}
+      </div>`;
+    }
+    const hint = !p.ready && !preflightFailed && PROVIDER_HINTS[p.id]
       ? `<div class="provider-hint rt-full">To set it up, run in a terminal: ${esc(PROVIDER_HINTS[p.id])}</div>`
       : '';
     return `<div class="rt-card">
-      <div><div class="rt-card-title"><span class="dot ${p.ready ? 'ok' : p.installed ? 'warn' : ''}"></span>${esc(toolName(p.id))}</div>
+      <div><div class="rt-card-title"><span class="dot ${p.ready ? 'ok' : preflightFailed ? 'bad' : p.installed ? 'warn' : ''}"></span>${esc(toolName(p.id))}</div>
         <div class="rt-card-sub">${esc([state, detail].filter(Boolean).join(' · '))}${p.installed ? ` · <span id="rt-count-${esc(p.id)}">${esc(modelCountText(p.id))}</span>` : ''}</div></div>
       <span class="rt-btns">
         ${p.installed && n > 1 ? `<button type="button" class="btn sm" data-pick-models="${esc(p.id)}" aria-expanded="${pickerOpen}">Choose models</button>` : ''}
         ${signInButtonHtml(p, p.ready)}
       </span>
+      ${preflightWarning}
       ${hint}
       ${renderProviderLoginBox(p.id) ? `<div class="rt-full">${renderProviderLoginBox(p.id)}</div>` : ''}
       ${picker}
@@ -222,6 +234,7 @@ function renderToolsTab() {
       <p class="rt-hint">The programs that run a role. Sign in here, and use <b>Choose models</b> to decide which of a tool’s models appear in the role menus.</p>
       <button type="button" class="btn sm" id="refresh-providers-btn">Check again</button>
     </div>
+    ${preflightBanner}
     ${providerCatalog.any_ready ? '' : '<div class="setup-callout"><strong>No tool is ready yet.</strong> Sign in to one below, or save an API key on the Accounts tab, then click <strong>Check again</strong>.</div>'}
     ${cards}`;
 }

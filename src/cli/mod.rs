@@ -31,12 +31,14 @@ use crate::adapters::service::{
 };
 use crate::adapters::supervisor::{ResumeOptions, RunOptions, SwarmSupervisor};
 use crate::adapters::visual_qa::{VisualQaOptions, run_visual_qa};
+use crate::adapters::win_job::{HubPidGuard, HubProcessGroup, wait_for_shutdown_signal};
 use crate::core::packs::{PromptInputs, compose_worker_prompt};
 use crate::core::remote_auth::{DEFAULT_PAIR_TTL_SECS, is_loopback_ip};
 
 mod bind;
 mod check;
 pub mod gc;
+pub mod stop;
 use crate::core::types::{MemberName, ProofTier, RoleId, Seq};
 use crate::core::visual_qa::VisualQaStatus;
 
@@ -233,6 +235,8 @@ pub enum Commands {
     /// A report only: it changes nothing. Each item says whether it looks safe to remove and why;
     /// removing anything is left to you.
     Gc(gc::GcArgs),
+    /// Gracefully stop a running local `swarm-runner ui` Hub instance.
+    Stop(stop::StopArgs),
     /// Manage the persistent macOS `LaunchAgent` daemon for `swarm-runner ui`.
     Service {
         #[command(subcommand)]
@@ -398,6 +402,7 @@ pub async fn run_cli(cli: Cli) -> ExitCode {
             watchdog_secs,
         } => cmd_resume(target, run_dir, driver, model, port, watchdog_secs).await,
         Commands::Service { action } => cmd_service(action).await,
+        Commands::Stop(args) => stop::cmd_stop(&args).await,
         Commands::Gc(args) => gc::cmd_gc(&args),
     }
 }
@@ -829,6 +834,8 @@ async fn cmd_ui(
         Err(err) => return bind::exit_after_bind_failure(addr, &err).await,
     };
 
+    let _process_group = HubProcessGroup::install_kill_on_close();
+
     let home = hub_home.unwrap_or_else(default_hub_home);
     let executor = Arc::new(MultiDriverExecutor::new());
     let hub = match SwarmHub::open(home.clone(), executor) {
@@ -836,6 +843,13 @@ async fn cmd_ui(
         Err(err) => {
             eprintln!("error: failed to open swarm hub: {err}");
             return ExitCode::from(1);
+        }
+    };
+    let _pid_guard = match HubPidGuard::create(&home, std::process::id()) {
+        Ok(guard) => Some(guard),
+        Err(err) => {
+            tracing::warn!(%err, "failed to write hub.pid");
+            None
         }
     };
     if remote_mode {
@@ -864,7 +878,9 @@ async fn cmd_ui(
     let base_url = format_local_base_url(bound);
     hub.set_base_url(base_url.clone());
 
-    let app = build_hub_router(Arc::clone(&hub));
+    let shutdown_trigger = Arc::new(tokio::sync::Notify::new());
+    let app = build_hub_router(Arc::clone(&hub))
+        .merge(stop::hub_shutdown_router(Arc::clone(&shutdown_trigger)));
     println!("swarm-runner Hub UI live at {base_url}/ (bound {bound})");
     if remote_mode {
         let lan_ip = detect_lan_or_tailscale_ip();
@@ -886,8 +902,14 @@ async fn cmd_ui(
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {
-        wait_for_shutdown_signal().await;
-        eprintln!("[swarm-runner] shutdown signal received; preserving active runs...");
+        tokio::select! {
+            () = wait_for_shutdown_signal() => {
+                eprintln!("[swarm-runner] shutdown signal received; preserving active runs...");
+            }
+            () = shutdown_trigger.notified() => {
+                eprintln!("[swarm-runner] graceful shutdown requested; preserving active runs...");
+            }
+        }
         shutdown_hub.shutdown_all_swarms();
     });
     if let Err(err) = server.await {
@@ -950,27 +972,6 @@ fn cmd_pair(hub_home: Option<PathBuf>, port: u16, ttl_secs: u64, as_json: bool) 
         "  Warn:   Bind your LAN/Tailscale IP directly (`--remote` or `--bind <ip>`); do not use a localhost reverse proxy (e.g. tailscale serve, Caddy, ngrok), which appears as loopback and bypasses pairing auth."
     );
     ExitCode::SUCCESS
-}
-
-async fn wait_for_shutdown_signal() {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
-        let mut term = signal(SignalKind::terminate()).ok();
-        let ctrl_c = tokio::signal::ctrl_c();
-        if let Some(ref mut sigterm) = term {
-            tokio::select! {
-                _ = ctrl_c => {}
-                _ = sigterm.recv() => {}
-            }
-        } else {
-            let _ = ctrl_c.await;
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }
 
 async fn cmd_resume(

@@ -10,14 +10,15 @@ use tokio::task::JoinHandle;
 use crate::adapters::broker::{AddedWorker, BrokerError, BrokerEvent, SwarmBroker};
 use crate::adapters::drivers::TurnExecutor;
 use crate::adapters::mcp::build_mcp_router;
-use crate::core::board::BoardPost;
+use crate::core::board::{BoardPost, SpawnFailureSnapshot};
 use crate::core::packs::{compose_coordinator_kickoff_prompt, compose_worker_first_message};
 use crate::core::types::{MemberName, MemberState, ProofTier, RoleId, Seq};
 
 #[path = "supervisor_actor.rs"]
 mod supervisor_actor;
 use supervisor_actor::{
-    ActorSpawn, build_resume_coordinator_prompt, is_terminal_coordinator_done, run_member_loop,
+    ActorSpawn, SpawnGuard, build_resume_coordinator_prompt, is_terminal_coordinator_done,
+    run_member_loop,
 };
 
 #[derive(Debug, Clone)]
@@ -62,6 +63,8 @@ pub struct RunSummary {
     pub total_posts: usize,
     /// What run-end cleanup saved, kept or could not remove, when anything needs telling.
     pub cleanup_notice: Option<String>,
+    /// Populated when the run paused after consecutive process spawn failures (`>= 3`).
+    pub spawn_paused: Option<SpawnFailureSnapshot>,
 }
 
 /// Live multi-agent supervisor:
@@ -225,6 +228,7 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
         listen_ctrl_c: bool,
     ) -> RunSummary {
         let (local_shutdown_tx, local_shutdown_rx) = watch::channel(false);
+        let (spawn_guard, pause_rx) = SpawnGuard::new();
         let sessions: Arc<Mutex<HashMap<MemberName, String>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let actor_handles: Arc<Mutex<HashMap<MemberName, JoinHandle<()>>>> =
@@ -239,6 +243,7 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
                 &sessions,
                 &actor_handles,
                 &local_shutdown_rx,
+                &spawn_guard,
             )
             .await;
         } else {
@@ -255,6 +260,7 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
             opts.resume,
             &sessions,
             local_shutdown_rx.clone(),
+            Arc::clone(&spawn_guard),
         );
         actor_handles
             .lock()
@@ -263,7 +269,7 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
 
         let watchdog_handle = broker.spawn_stall_watchdog(opts.watchdog_interval);
 
-        let final_post = self
+        let (final_post, spawn_paused) = self
             .drive_event_loop(
                 &broker,
                 &mut events,
@@ -273,6 +279,8 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
                 opts.driver_override.as_deref(),
                 &local_shutdown_rx,
                 shutdown_rx,
+                &spawn_guard,
+                pause_rx,
                 listen_ctrl_c,
             )
             .await;
@@ -304,9 +312,14 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
             final_post,
             total_posts,
             cleanup_notice,
+            spawn_paused,
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "reattaches persisted worker actors with explicit broker, session map, shutdown and spawn guard"
+    )]
     async fn reattach_existing_workers(
         &self,
         broker: &Arc<SwarmBroker>,
@@ -315,6 +328,7 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
         sessions: &Arc<Mutex<HashMap<MemberName, String>>>,
         actor_handles: &Arc<Mutex<HashMap<MemberName, JoinHandle<()>>>>,
         shutdown_rx: &watch::Receiver<bool>,
+        spawn_guard: &Arc<SpawnGuard>,
     ) {
         let Ok(members) = broker.list_members_with_tokens() else {
             return;
@@ -331,28 +345,31 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
             } else {
                 broker.repo_root().to_path_buf()
             };
-            let handle = self.spawn_member_actor(ActorSpawn {
-                broker: Arc::clone(broker),
-                name: member.name.clone(),
-                role: member.role,
-                model: member.model,
-                driver_override: driver_override.map(ToOwned::to_owned),
-                workspace_path,
-                mcp_url: mcp_url.to_owned(),
-                mcp_token: token,
-                initial_message: None,
-                initial_cursor: member.last_read_seq,
-                fork_from: None,
-                sessions: Arc::clone(sessions),
-                shutdown_rx: shutdown_rx.clone(),
-            });
+            let handle = self.spawn_member_actor(
+                ActorSpawn {
+                    broker: Arc::clone(broker),
+                    name: member.name.clone(),
+                    role: member.role,
+                    model: member.model,
+                    driver_override: driver_override.map(ToOwned::to_owned),
+                    workspace_path,
+                    mcp_url: mcp_url.to_owned(),
+                    mcp_token: token,
+                    initial_message: None,
+                    initial_cursor: member.last_read_seq,
+                    fork_from: None,
+                    sessions: Arc::clone(sessions),
+                    shutdown_rx: shutdown_rx.clone(),
+                },
+                Arc::clone(spawn_guard),
+            );
             actor_handles.lock().await.insert(member.name, handle);
         }
     }
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "spawns coordinator actor with explicit broker, goal, overrides, token, resume flag, and shutdown handle"
+        reason = "spawns coordinator actor with explicit broker, goal, overrides, token, resume flag, shutdown and spawn guard"
     )]
     fn spawn_coordinator_actor(
         &self,
@@ -365,6 +382,7 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
         resume: bool,
         sessions: &Arc<Mutex<HashMap<MemberName, String>>>,
         shutdown_rx: watch::Receiver<bool>,
+        spawn_guard: Arc<SpawnGuard>,
     ) -> JoinHandle<()> {
         let latest = broker.latest_seq().unwrap_or(Seq::ZERO);
         let workflow_mode = broker.get_workflow_mode().unwrap_or_default();
@@ -375,29 +393,32 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
         };
         let initial_cursor = if resume { latest } else { Seq::ZERO };
 
-        self.spawn_member_actor(ActorSpawn {
-            broker: Arc::clone(broker),
-            name: MemberName::coordinator(),
-            role: RoleId::Coordinator,
-            model: model_override.map_or_else(
-                || broker.models_config().resolve(RoleId::Coordinator).model,
-                ToOwned::to_owned,
-            ),
-            driver_override: driver_override.map(ToOwned::to_owned),
-            workspace_path: broker.repo_root().to_path_buf(),
-            mcp_url: mcp_url.to_owned(),
-            mcp_token: coord_token,
-            initial_message: Some(initial_message),
-            initial_cursor,
-            fork_from: None,
-            sessions: Arc::clone(sessions),
-            shutdown_rx,
-        })
+        self.spawn_member_actor(
+            ActorSpawn {
+                broker: Arc::clone(broker),
+                name: MemberName::coordinator(),
+                role: RoleId::Coordinator,
+                model: model_override.map_or_else(
+                    || broker.models_config().resolve(RoleId::Coordinator).model,
+                    ToOwned::to_owned,
+                ),
+                driver_override: driver_override.map(ToOwned::to_owned),
+                workspace_path: broker.repo_root().to_path_buf(),
+                mcp_url: mcp_url.to_owned(),
+                mcp_token: coord_token,
+                initial_message: Some(initial_message),
+                initial_cursor,
+                fork_from: None,
+                sessions: Arc::clone(sessions),
+                shutdown_rx,
+            },
+            spawn_guard,
+        )
     }
 
     #[allow(
         clippy::too_many_arguments,
-        reason = "event loop coordinates broker, actor registry, session table, and shutdown channels"
+        reason = "event loop coordinates broker, actor registry, session table, shutdown and spawn-pause channels"
     )]
     async fn drive_event_loop(
         &self,
@@ -409,20 +430,37 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
         driver_override: Option<&str>,
         local_shutdown_rx: &watch::Receiver<bool>,
         mut external_shutdown_rx: watch::Receiver<bool>,
+        spawn_guard: &Arc<SpawnGuard>,
+        mut pause_rx: watch::Receiver<Option<SpawnFailureSnapshot>>,
         listen_ctrl_c: bool,
-    ) -> Option<BoardPost> {
+    ) -> (Option<BoardPost>, Option<SpawnFailureSnapshot>) {
         loop {
+            if let Some(snap) = pause_rx.borrow().clone() {
+                return (None, Some(snap));
+            }
             if *external_shutdown_rx.borrow() {
-                return None;
+                return (None, None);
             }
             tokio::select! {
                 _ = tokio::signal::ctrl_c(), if listen_ctrl_c => {
                     eprintln!("[swarm-runner] received Ctrl-C, shutting down workers cleanly...");
-                    return None;
+                    return (None, None);
+                }
+                changed = pause_rx.changed() => {
+                    if let Some(snap) = pause_rx.borrow().clone() {
+                        eprintln!(
+                            "[swarm-runner] paused run after {} consecutive spawn failures ({}): {}",
+                            snap.failures, snap.program_path, snap.error
+                        );
+                        return (None, Some(snap));
+                    }
+                    if changed.is_err() {
+                        return (None, None);
+                    }
                 }
                 changed = external_shutdown_rx.changed() => {
                     if changed.is_err() || *external_shutdown_rx.borrow() {
-                        return None;
+                        return (None, None);
                     }
                 }
                 ev = events.recv() => {
@@ -435,6 +473,7 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
                                 driver_override.map(ToOwned::to_owned),
                                 sessions,
                                 local_shutdown_rx.clone(),
+                                Arc::clone(spawn_guard),
                             );
                             actor_handles.lock().await.insert(handle.0, handle.1);
                         }
@@ -453,7 +492,7 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
                                 first_line_preview(&post.text, 140)
                             );
                             if is_terminal_coordinator_done(&post) {
-                                return Some(post);
+                                return (Some(post), None);
                             }
                         }
                         Ok(BrokerEvent::ModelSwitched { name, model }) => {
@@ -463,13 +502,17 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             tracing::warn!(skipped = n, "supervisor event stream lagged");
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return (None, None),
                     }
                 }
             }
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "spawns newly added worker actor with explicit broker, metadata, session map, shutdown and spawn guard"
+    )]
     fn spawn_added_worker(
         &self,
         broker: &Arc<SwarmBroker>,
@@ -478,31 +521,35 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
         driver_override: Option<String>,
         sessions: &Arc<Mutex<HashMap<MemberName, String>>>,
         shutdown_rx: watch::Receiver<bool>,
+        spawn_guard: Arc<SpawnGuard>,
     ) -> (MemberName, JoinHandle<()>) {
         let name = added.name.clone();
         let initial_message = worker_first_message(broker, &added);
-        let handle = self.spawn_member_actor(ActorSpawn {
-            broker: Arc::clone(broker),
-            name: added.name,
-            role: added.role,
-            model: added.model,
-            driver_override,
-            workspace_path: PathBuf::from(added.workspace_path),
-            mcp_url: mcp_url.to_owned(),
-            mcp_token: added.auth_token,
-            initial_message: Some(initial_message),
-            initial_cursor: added.brief_seq,
-            fork_from: added.fork_from,
-            sessions: Arc::clone(sessions),
-            shutdown_rx,
-        });
+        let handle = self.spawn_member_actor(
+            ActorSpawn {
+                broker: Arc::clone(broker),
+                name: added.name,
+                role: added.role,
+                model: added.model,
+                driver_override,
+                workspace_path: PathBuf::from(added.workspace_path),
+                mcp_url: mcp_url.to_owned(),
+                mcp_token: added.auth_token,
+                initial_message: Some(initial_message),
+                initial_cursor: added.brief_seq,
+                fork_from: added.fork_from,
+                sessions: Arc::clone(sessions),
+                shutdown_rx,
+            },
+            spawn_guard,
+        );
         (name, handle)
     }
 
-    fn spawn_member_actor(&self, ctx: ActorSpawn) -> JoinHandle<()> {
+    fn spawn_member_actor(&self, ctx: ActorSpawn, spawn_guard: Arc<SpawnGuard>) -> JoinHandle<()> {
         let executor = Arc::clone(&self.executor);
         tokio::spawn(async move {
-            run_member_loop(executor, ctx).await;
+            run_member_loop(executor, ctx, Some(spawn_guard)).await;
         })
     }
 }

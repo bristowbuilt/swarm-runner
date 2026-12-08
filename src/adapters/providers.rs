@@ -1,9 +1,10 @@
 //! Async concurrent, timeout-bounded discovery for universal agent harnesses.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::adapters::config::{
     ConfigError, default_hub_home, load_global_models_config, load_repo_models_config,
@@ -11,8 +12,9 @@ use crate::adapters::config::{
 use crate::adapters::drivers::acp::{antigravity_auth_ready, discover_antigravity_acp_command};
 use crate::adapters::drivers::claude_cli::{ClaudeLogin, claude_login};
 use crate::adapters::platform::{
-    augment_path_for_current_platform, background_tokio_command, find_executable_in_path,
-    user_appdata_dir, user_home_dir, user_local_appdata_dir,
+    augment_path_for_current_platform, background_tokio_command, configure_background_command,
+    find_executable_in_path, resolve_command_for_execution, user_appdata_dir, user_home_dir,
+    user_local_appdata_dir,
 };
 use crate::adapters::secrets::{apply_env_map_tokio, load_secret_env_map, redact_with_env_map};
 use crate::core::providers::{
@@ -170,27 +172,38 @@ async fn probe_omp(vault_env: &BTreeMap<String, String>) -> DiscoveredProvider {
     };
 
     let healthy_models = matches!(models_res, ProbeOutput::Success(..));
-    let ready = !models.is_empty() || !accounts.is_empty() || healthy_models;
-
-    let detail = if ready {
-        format!(
-            "{} models, {} usage reports via {}",
-            models.len(),
-            accounts.len(),
-            omp_bin.display()
-        )
-    } else {
-        match models_res {
-            ProbeOutput::TimedOut => format!("omp probe timed out ({})", omp_bin.display()),
-            ProbeOutput::Failed(reason) => {
-                format!(
-                    "omp installed at {} but probe failed: {reason}",
-                    omp_bin.display()
-                )
-            }
-            ProbeOutput::Success(..) => format!("omp installed at {}", omp_bin.display()),
+    let auth_ready = !models.is_empty() || !accounts.is_empty() || healthy_models;
+    let preflight = if healthy_models {
+        SpawnPreflightOutcome::Ready {
+            resolved_path: omp_bin.clone(),
         }
+    } else {
+        run_spawn_preflight_async(ProviderId::Omp, omp_bin.clone(), vault_env).await
     };
+
+    let ready_detail = format!(
+        "{} models, {} usage reports via {}",
+        models.len(),
+        accounts.len(),
+        omp_bin.display()
+    );
+    let unauth_detail = match models_res {
+        ProbeOutput::TimedOut => format!("omp probe timed out ({})", omp_bin.display()),
+        ProbeOutput::Failed(reason) => {
+            format!(
+                "omp installed at {} but probe failed: {reason}",
+                omp_bin.display()
+            )
+        }
+        ProbeOutput::Success(..) => format!("omp installed at {}", omp_bin.display()),
+    };
+    let (ready, detail) = evaluate_provider_preflight(
+        ProviderId::Omp,
+        auth_ready,
+        &preflight,
+        &ready_detail,
+        &unauth_detail,
+    );
 
     DiscoveredProvider {
         id: ProviderId::Omp,
@@ -208,7 +221,6 @@ fn probe_claude(vault_env: &BTreeMap<String, String>) -> DiscoveredProvider {
     let bin = find_binary("claude", &[]);
     let installed = bin.is_some();
     let auth_ready = claude_auth_ready(vault_env);
-    let ready = installed && auth_ready;
 
     let models = vec![
         DiscoveredModel {
@@ -240,31 +252,43 @@ fn probe_claude(vault_env: &BTreeMap<String, String>) -> DiscoveredProvider {
         },
     ];
 
-    let detail = match (&bin, auth_ready) {
-        (Some(path), true) => match claude_login(&path.to_string_lossy(), &[]) {
-            Some(ClaudeLogin::Subscription(plan)) => format!(
-                "ready via {} · runs on your Claude {}subscription, not an API key",
-                path.display(),
-                plan.map(|p| format!("{} ", capitalize(&p)))
-                    .unwrap_or_default()
-            ),
-            Some(ClaudeLogin::NoSubscription)
-                if env_or_vault_non_empty("ANTHROPIC_API_KEY", vault_env) =>
-            {
-                format!(
-                    "ready via {} · runs on ANTHROPIC_API_KEY, billed per use (no Claude subscription signed in)",
-                    path.display()
-                )
-            }
-            _ => format!("ready via {}", path.display()),
-        },
-        (Some(path), false) => {
-            format!(
+    let (ready, detail) = match &bin {
+        Some(path) => {
+            let preflight = run_spawn_preflight(ProviderId::Claude, path, vault_env);
+            let ready_detail = if auth_ready && preflight.is_ready() {
+                match claude_login(&path.to_string_lossy(), &[]) {
+                    Some(ClaudeLogin::Subscription(plan)) => format!(
+                        "ready via {} · runs on your Claude {}subscription, not an API key",
+                        path.display(),
+                        plan.map(|p| format!("{} ", capitalize(&p)))
+                            .unwrap_or_default()
+                    ),
+                    Some(ClaudeLogin::NoSubscription)
+                        if env_or_vault_non_empty("ANTHROPIC_API_KEY", vault_env) =>
+                    {
+                        format!(
+                            "ready via {} · runs on ANTHROPIC_API_KEY, billed per use (no Claude subscription signed in)",
+                            path.display()
+                        )
+                    }
+                    _ => format!("ready via {}", path.display()),
+                }
+            } else {
+                format!("ready via {}", path.display())
+            };
+            let unauth_detail = format!(
                 "installed at {} — run `claude auth login` or set ANTHROPIC_API_KEY",
                 path.display()
+            );
+            evaluate_provider_preflight(
+                ProviderId::Claude,
+                auth_ready,
+                &preflight,
+                &ready_detail,
+                &unauth_detail,
             )
         }
-        (None, _) => "claude CLI not found on PATH".to_owned(),
+        None => (false, "claude CLI not found on PATH".to_owned()),
     };
 
     DiscoveredProvider {
@@ -283,7 +307,6 @@ fn probe_antigravity() -> DiscoveredProvider {
     let cmd = discover_antigravity_acp_command();
     let installed = cmd.is_some();
     let auth_ready = antigravity_auth_ready();
-    let ready = installed && auth_ready;
 
     let models = vec![DiscoveredModel {
         id: "neon".to_owned(),
@@ -295,12 +318,19 @@ fn probe_antigravity() -> DiscoveredProvider {
         note: Some("Antigravity ACP default builder model".to_owned()),
     }];
 
-    let detail = match (cmd.as_deref().and_then(|c| c.first()), auth_ready) {
-        (Some(bin), true) => format!("ready via {bin}"),
-        (Some(bin), false) => {
-            format!("installed ({bin}) — run `swarm-runner auth antigravity`")
+    let (ready, detail) = match cmd.as_deref().and_then(|c| c.first()) {
+        Some(bin) => {
+            let preflight =
+                run_spawn_preflight(ProviderId::Antigravity, Path::new(bin), &BTreeMap::new());
+            evaluate_provider_preflight(
+                ProviderId::Antigravity,
+                auth_ready,
+                &preflight,
+                &format!("ready via {bin}"),
+                &format!("installed ({bin}) — run `swarm-runner auth antigravity`"),
+            )
         }
-        (None, _) => "agy / antigravity-acp not found".to_owned(),
+        None => (false, "agy / antigravity-acp not found".to_owned()),
     };
 
     DiscoveredProvider {
@@ -320,7 +350,6 @@ fn probe_codex(vault_env: &BTreeMap<String, String>) -> DiscoveredProvider {
     let codex_acp_bin = find_binary("codex-acp", &[]);
     let installed = codex_bin.is_some() || codex_acp_bin.is_some();
     let auth_ready = codex_auth_ready(vault_env);
-    let ready = installed && auth_ready;
 
     let (driver, command, bin_label) = if let Some(path) = codex_bin {
         ("codex".to_owned(), Vec::new(), Some(path))
@@ -361,25 +390,33 @@ fn probe_codex(vault_env: &BTreeMap<String, String>) -> DiscoveredProvider {
         },
     ];
 
-    let detail = match (bin_label, auth_ready) {
-        (Some(path), true) => match codex_login(vault_env) {
-            Some(CodexLogin::ChatGpt) => format!(
-                "ready via {} · runs on your ChatGPT subscription",
-                path.display()
-            ),
-            Some(CodexLogin::ApiKey) => format!(
-                "ready via {} · runs on OPENAI_API_KEY, billed per use (not signed in with ChatGPT)",
-                path.display()
-            ),
-            None => format!("ready via {}", path.display()),
-        },
-        (Some(path), false) => {
-            format!(
+    let (ready, detail) = match bin_label {
+        Some(path) => {
+            let preflight = run_spawn_preflight(ProviderId::Codex, &path, vault_env);
+            let ready_detail = match codex_login(vault_env) {
+                Some(CodexLogin::ChatGpt) => format!(
+                    "ready via {} · runs on your ChatGPT subscription",
+                    path.display()
+                ),
+                Some(CodexLogin::ApiKey) => format!(
+                    "ready via {} · runs on OPENAI_API_KEY, billed per use (not signed in with ChatGPT)",
+                    path.display()
+                ),
+                None => format!("ready via {}", path.display()),
+            };
+            let unauth_detail = format!(
                 "installed at {} — run `codex login` or set OPENAI_API_KEY",
                 path.display()
+            );
+            evaluate_provider_preflight(
+                ProviderId::Codex,
+                auth_ready,
+                &preflight,
+                &ready_detail,
+                &unauth_detail,
             )
         }
-        (None, _) => "codex / codex-acp not found on PATH".to_owned(),
+        None => (false, "codex / codex-acp not found on PATH".to_owned()),
     };
 
     DiscoveredProvider {
@@ -409,12 +446,20 @@ async fn probe_pi(vault_env: &BTreeMap<String, String>) -> DiscoveredProvider {
     };
 
     let probe = run_bounded_command(&pi_bin, &["--list-models"], vault_env).await;
+    let probe_ok = matches!(probe, ProbeOutput::Success(..));
     let probed_models = match &probe {
         // pi prints its model table to standard error, and nothing to standard output.
         ProbeOutput::Success(stdout, stderr) => parse_pi_model_list(&format!("{stdout}\n{stderr}")),
         ProbeOutput::Failed(_) | ProbeOutput::TimedOut => Vec::new(),
     };
 
+    let preflight = if probe_ok {
+        SpawnPreflightOutcome::Ready {
+            resolved_path: pi_bin.clone(),
+        }
+    } else {
+        run_spawn_preflight_async(ProviderId::Pi, pi_bin.clone(), vault_env).await
+    };
     let auth_ready = pi_auth_ready(vault_env) || !probed_models.is_empty();
     let models = if probed_models.is_empty() {
         pi_fallback_models()
@@ -422,21 +467,25 @@ async fn probe_pi(vault_env: &BTreeMap<String, String>) -> DiscoveredProvider {
         probed_models
     };
 
-    let detail = if auth_ready {
-        format!("{} models via {}", models.len(), pi_bin.display())
-    } else {
-        format!(
-            "installed at {} — configure ~/.pi/agent/auth.json or provider API key",
-            pi_bin.display()
-        )
-    };
+    let ready_detail = format!("{} models via {}", models.len(), pi_bin.display());
+    let unauth_detail = format!(
+        "installed at {} — configure ~/.pi/agent/auth.json or provider API key",
+        pi_bin.display()
+    );
+    let (ready, detail) = evaluate_provider_preflight(
+        ProviderId::Pi,
+        auth_ready,
+        &preflight,
+        &ready_detail,
+        &unauth_detail,
+    );
 
     DiscoveredProvider {
         id: ProviderId::Pi,
         label: "Pi Coding Agent".to_owned(),
         driver: "pi".to_owned(),
         installed: true,
-        ready: auth_ready,
+        ready,
         detail,
         models,
         accounts: Vec::new(),
@@ -462,6 +511,7 @@ async fn probe_opencode(vault_env: &BTreeMap<String, String>) -> DiscoveredProvi
         "acp".to_owned(),
     ];
     let probe = run_bounded_command(&opencode_bin, &["models"], vault_env).await;
+    let probe_ok = matches!(probe, ProbeOutput::Success(..));
     let probed_models = match &probe {
         ProbeOutput::Success(stdout, _) => {
             parse_plain_model_list(stdout, "opencode", "acp", &acp_cmd)
@@ -469,6 +519,13 @@ async fn probe_opencode(vault_env: &BTreeMap<String, String>) -> DiscoveredProvi
         ProbeOutput::Failed(_) | ProbeOutput::TimedOut => Vec::new(),
     };
 
+    let preflight = if probe_ok {
+        SpawnPreflightOutcome::Ready {
+            resolved_path: opencode_bin.clone(),
+        }
+    } else {
+        run_spawn_preflight_async(ProviderId::Opencode, opencode_bin.clone(), vault_env).await
+    };
     let auth_ready = opencode_auth_ready(vault_env) || !probed_models.is_empty();
     let models = if probed_models.is_empty() {
         opencode_fallback_models(&acp_cmd)
@@ -476,21 +533,25 @@ async fn probe_opencode(vault_env: &BTreeMap<String, String>) -> DiscoveredProvi
         probed_models
     };
 
-    let detail = if auth_ready {
-        format!("{} models via {}", models.len(), opencode_bin.display())
-    } else {
-        format!(
-            "installed at {} — configure OpenCode provider credentials",
-            opencode_bin.display()
-        )
-    };
+    let ready_detail = format!("{} models via {}", models.len(), opencode_bin.display());
+    let unauth_detail = format!(
+        "installed at {} — configure OpenCode provider credentials",
+        opencode_bin.display()
+    );
+    let (ready, detail) = evaluate_provider_preflight(
+        ProviderId::Opencode,
+        auth_ready,
+        &preflight,
+        &ready_detail,
+        &unauth_detail,
+    );
 
     DiscoveredProvider {
         id: ProviderId::Opencode,
         label: "OpenCode".to_owned(),
         driver: "acp".to_owned(),
         installed: true,
-        ready: auth_ready,
+        ready,
         detail,
         models,
         accounts: Vec::new(),
@@ -907,6 +968,292 @@ fn opencode_auth_ready(vault_env: &BTreeMap<String, String>) -> bool {
 /// Locates a provider CLI binary across explicit extra paths and the augmented daemon `PATH`.
 pub fn find_provider_binary(name: &str, extra_candidates: &[PathBuf]) -> Option<PathBuf> {
     find_binary(name, extra_candidates)
+}
+
+/// Result of a bounded-timeout spawn preflight against a resolved provider executable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpawnPreflightOutcome {
+    /// The resolved executable launched cleanly with the worker-shaped probe.
+    Ready { resolved_path: PathBuf },
+    /// Launching the resolved executable failed.
+    Failed {
+        resolved_path: PathBuf,
+        error: String,
+        fix_hint: String,
+    },
+}
+
+impl SpawnPreflightOutcome {
+    /// Whether the spawn preflight succeeded.
+    pub const fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+
+    /// The resolved executable path checked by preflight.
+    pub fn resolved_path(&self) -> &Path {
+        match self {
+            Self::Ready { resolved_path } | Self::Failed { resolved_path, .. } => resolved_path,
+        }
+    }
+}
+
+/// Derives an actionable fix hint for a provider spawn-preflight error and resolved executable path.
+pub fn spawn_preflight_fix_hint(provider: ProviderId, resolved_path: &Path, error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    let path_str = resolved_path.display();
+    let install_hint = match provider {
+        ProviderId::Claude => {
+            "reinstall Claude Code (`npm i -g @anthropic-ai/claude-code` or native installer)"
+        }
+        ProviderId::Codex => "reinstall Codex CLI (`npm i -g @openai/codex`)",
+        ProviderId::Antigravity => {
+            "reinstall Antigravity ACP or run `swarm-runner auth antigravity`"
+        }
+        ProviderId::Omp => "reinstall omp (`~/.bun/bin/omp`)",
+        ProviderId::Pi => "reinstall Pi (`npm i -g @mariozechner/pi-coding-agent`)",
+        ProviderId::Opencode => "reinstall OpenCode CLI",
+    };
+
+    if lower.contains("batch file arguments") || lower.contains("invalidinput") {
+        format!(
+            "Windows `.cmd`/`.bat` shim at `{path_str}` rejected multi-line arguments; point PATH to the native `.exe` or {install_hint}."
+        )
+    } else if lower.contains("os error 206") || lower.contains("filename or extension is too long")
+    {
+        format!(
+            "Windows command line limit hit while launching `{path_str}`; upgrade Swarm Runner / CLI to use stdin prompts or shorten PATH."
+        )
+    } else if lower.contains("os error 193")
+        || lower.contains("not a valid win32 application")
+        || lower.contains("exec format error")
+    {
+        format!(
+            "`{path_str}` is not a runnable native executable for this OS (e.g. a shell shim on Windows or corrupt binary); fix PATH order or {install_hint}."
+        )
+    } else if lower.contains("no such file")
+        || lower.contains("os error 2")
+        || lower.contains("cannot find the file")
+        || lower.contains("not found")
+    {
+        format!(
+            "`{path_str}` (or the target referenced by its shim) does not exist; update PATH or {install_hint}."
+        )
+    } else if lower.contains("permission denied")
+        || lower.contains("os error 13")
+        || lower.contains("access is denied")
+        || lower.contains("os error 5")
+    {
+        format!(
+            "`{path_str}` is not executable (permission denied); grant execute permission (`chmod +x` on Unix or unblock in Windows security) or {install_hint}."
+        )
+    } else if lower.contains("timed out") {
+        format!(
+            "`{path_str}` timed out during launch preflight; run it manually in a terminal to clear prompts or updates."
+        )
+    } else {
+        format!("Verify `{path_str}` launches cleanly in a terminal, or {install_hint}.")
+    }
+}
+
+/// Combines authentication status and spawn preflight outcome into honest `(ready, detail)`.
+///
+/// Reports `ready == true` ONLY when both `auth_ready` and `preflight.is_ready()` are `true`.
+/// On preflight failure, reports `ready == false` and names the resolved executable path, error,
+/// and actionable fix hint in `detail`.
+pub fn evaluate_provider_preflight(
+    provider: ProviderId,
+    auth_ready: bool,
+    preflight: &SpawnPreflightOutcome,
+    ready_detail: &str,
+    unauthenticated_detail: &str,
+) -> (bool, String) {
+    match preflight {
+        SpawnPreflightOutcome::Ready { .. } => {
+            if auth_ready {
+                (true, ready_detail.to_owned())
+            } else {
+                (false, unauthenticated_detail.to_owned())
+            }
+        }
+        SpawnPreflightOutcome::Failed {
+            resolved_path,
+            error,
+            fix_hint,
+        } => (
+            false,
+            format!(
+                "spawn preflight failed for {} ({}): {} — Fix: {}",
+                provider.as_str(),
+                resolved_path.display(),
+                error.trim(),
+                fix_hint.trim(),
+            ),
+        ),
+    }
+}
+
+async fn run_spawn_preflight_async(
+    provider: ProviderId,
+    program: PathBuf,
+    vault_env: &BTreeMap<String, String>,
+) -> SpawnPreflightOutcome {
+    let vault = vault_env.clone();
+    let fallback_path = program.clone();
+    tokio::task::spawn_blocking(move || run_spawn_preflight(provider, &program, &vault))
+        .await
+        .unwrap_or_else(|_| {
+            let error = "spawn preflight task cancelled".to_owned();
+            let fix_hint = spawn_preflight_fix_hint(provider, &fallback_path, &error);
+            SpawnPreflightOutcome::Failed {
+                resolved_path: fallback_path,
+                error,
+                fix_hint,
+            }
+        })
+}
+
+fn preflight_probe_args(provider: ProviderId) -> &'static [&'static str] {
+    match provider {
+        // Multi-line argument exercises the exact Windows `.cmd` CVE-2024-24576 boundary without
+        // burning tokens: `--version` exits 0 immediately when the binary is runnable.
+        ProviderId::Claude => &["--append-system-prompt", "preflight\nprobe", "--version"],
+        ProviderId::Codex
+        | ProviderId::Antigravity
+        | ProviderId::Omp
+        | ProviderId::Pi
+        | ProviderId::Opencode => &["--version"],
+    }
+}
+
+fn preflight_failed(
+    provider: ProviderId,
+    resolved_path: PathBuf,
+    error: String,
+) -> SpawnPreflightOutcome {
+    let fix_hint = spawn_preflight_fix_hint(provider, &resolved_path, &error);
+    SpawnPreflightOutcome::Failed {
+        resolved_path,
+        error,
+        fix_hint,
+    }
+}
+
+fn read_preflight_exit_error(
+    child: &mut std::process::Child,
+    status: std::process::ExitStatus,
+    vault_env: &BTreeMap<String, String>,
+) -> String {
+    let mut stderr_buf = String::new();
+    if let Some(mut stderr) = child.stderr.take() {
+        let _ = stderr.read_to_string(&mut stderr_buf);
+    }
+    let mut stdout_buf = String::new();
+    if stderr_buf.trim().is_empty()
+        && let Some(mut stdout) = child.stdout.take()
+    {
+        let _ = stdout.read_to_string(&mut stdout_buf);
+    }
+    let first_line = stderr_buf
+        .lines()
+        .chain(stdout_buf.lines())
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let code = status.code().unwrap_or(1);
+    let raw_err = if first_line.is_empty() {
+        format!("exited with code {code}")
+    } else {
+        format!("exited with code {code}: {first_line}")
+    };
+    redact_with_env_map(vault_env, &raw_err)
+}
+
+fn wait_for_preflight_child(
+    provider: ProviderId,
+    exec_program: PathBuf,
+    mut child: std::process::Child,
+    vault_env: &BTreeMap<String, String>,
+) -> SpawnPreflightOutcome {
+    let deadline = Instant::now() + PROBE_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                return SpawnPreflightOutcome::Ready {
+                    resolved_path: exec_program,
+                };
+            }
+            Ok(Some(status)) => {
+                let error = read_preflight_exit_error(&mut child, status, vault_env);
+                return preflight_failed(provider, exec_program, error);
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let error = format!(
+                        "spawn preflight timed out after {}s",
+                        PROBE_TIMEOUT.as_secs()
+                    );
+                    return preflight_failed(provider, exec_program, error);
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let error = redact_with_env_map(vault_env, &err.to_string());
+                return preflight_failed(provider, exec_program, error);
+            }
+        }
+    }
+}
+
+/// Runs a bounded-timeout spawn preflight against `program` using a real worker-shaped
+/// (multi-line / non-token-burning) probe so Settings and `doctor` report Ready honestly.
+pub fn run_spawn_preflight(
+    provider: ProviderId,
+    program: &Path,
+    vault_env: &BTreeMap<String, String>,
+) -> SpawnPreflightOutcome {
+    let initial_path = if program.is_absolute() || program.components().count() > 1 {
+        program.to_path_buf()
+    } else {
+        program
+            .to_str()
+            .and_then(|name| find_binary(name, &[]))
+            .unwrap_or_else(|| program.to_path_buf())
+    };
+    let (exec_program, prefix_args) = resolve_command_for_execution(initial_path.as_os_str());
+    if exec_program.as_os_str().is_empty() {
+        return preflight_failed(provider, exec_program, "empty executable path".to_owned());
+    }
+
+    let mut cmd = std::process::Command::new(&exec_program);
+    cmd.args(&prefix_args)
+        .args(preflight_probe_args(provider))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    configure_background_command(&mut cmd);
+
+    let current_path = std::env::var("PATH").unwrap_or_default();
+    let augmented = augment_path_for_current_platform(&current_path);
+    if !augmented.is_empty() {
+        cmd.env("PATH", augmented);
+    }
+    for (key, val) in vault_env {
+        if std::env::var_os(key).is_none() {
+            cmd.env(key, val);
+        }
+    }
+
+    match cmd.spawn() {
+        Ok(child) => wait_for_preflight_child(provider, exec_program, child, vault_env),
+        Err(err) => {
+            let error = redact_with_env_map(vault_env, &err.to_string());
+            preflight_failed(provider, exec_program, error)
+        }
+    }
 }
 
 fn find_binary(name: &str, extra_candidates: &[PathBuf]) -> Option<PathBuf> {

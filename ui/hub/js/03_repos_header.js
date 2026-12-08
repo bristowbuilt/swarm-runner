@@ -4,6 +4,7 @@
 function stageLabel(att) {
   const s = (att && att.stage) || 'idle';
   if (s === 'interrupted') return 'Interrupted · click Resume';
+  if (s === 'paused') return 'Paused · click Resume';
   if (s === 'needs_signoff') return 'Approve PDD spec';
   if (s === 'needs_human') return 'Waiting on @human';
   if (s === 'needs_interview') return 'Answer interview';
@@ -19,7 +20,7 @@ function stageLabel(att) {
 
 function bucketFor(att) {
   const s = (att && att.stage) || 'idle';
-  if (s === 'interrupted' || s === 'needs_signoff' || s === 'needs_human' || s === 'needs_interview' || s === 'brief_ready') return 'need';
+  if (s === 'interrupted' || s === 'paused' || s === 'needs_signoff' || s === 'needs_human' || s === 'needs_interview' || s === 'brief_ready') return 'need';
   if (att && att.active_run_id) return 'run';
   return 'idle';
 }
