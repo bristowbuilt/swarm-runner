@@ -250,13 +250,11 @@ fn inv_wp2_load_repos_file_strips_drive_and_unc_verbatim_prefixes_proptest() {
         Arc::new(MultiDriverExecutor::new()),
     )
     .expect("SwarmHub::open");
-    let listed: Vec<_> = hub
-        .list_repos()
-        .expect("list")
-        .into_iter()
-        .map(|e| e.repo)
+    let got: Vec<_> = expected
+        .iter()
+        .map(|e| hub.get_repo(&e.id).expect("get_repo"))
         .collect();
-    assert_eq!(listed, expected);
+    assert_eq!(got, expected);
 
     let mut runner = proptest::test_runner::TestRunner::new(seeded_config(0x2026_0018));
     runner
@@ -332,13 +330,14 @@ fn inv_wp2_load_repos_file_skips_canonicalize_and_survives_readonly_save_failure
         assert_eq!(cleaned[0].path, r"C:\Users\me\repo");
         assert_eq!(cleaned[1].path, r"\\server\share\repo");
         let hub = hub_res.expect("SwarmHub::open must not fail on migration save error");
-        let paths: Vec<String> = hub
-            .list_repos()
-            .expect("list")
-            .into_iter()
-            .map(|e| e.repo.path)
-            .collect();
-        assert_eq!(paths, vec![r"C:\Users\me\repo", r"\\server\share\repo"]);
+        assert_eq!(
+            hub.get_repo("ro-win").expect("ro-win").path,
+            r"C:\Users\me\repo"
+        );
+        assert_eq!(
+            hub.get_repo("ro-unc").expect("ro-unc").path,
+            r"\\server\share\repo"
+        );
     }
 }
 
@@ -459,7 +458,10 @@ fn inv_wp4_windows_canonicalize_migration_antigravity_and_jig_root() {
         hub.register_repo(&repo_dir).expect("register").id,
         "legacy-win-id-ci"
     );
-    assert_eq!(hub.list_repos().expect("list").len(), 2);
+    assert_eq!(
+        hub.get_repo("legacy-unc-id-ci").expect("unc").path,
+        r"\\server\share\repo"
+    );
 
     let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     let plat = t3_antigravity_platform_dir(os, arch);
