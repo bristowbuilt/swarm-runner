@@ -40,6 +40,11 @@ use swarm_runner::adapters::jigs::{
 use swarm_runner::adapters::packs_loader::PacksLoader;
 use swarm_runner::core::check_mode::CheckMode;
 
+/// Join a `/`-separated relative path one component at a time, so Windows gets `\` separators.
+fn join_rel(base: &Path, rel: &str) -> PathBuf {
+    rel.split('/').fold(base.to_path_buf(), |p, c| p.join(c))
+}
+
 fn drive_rel_strategy() -> impl Strategy<Value = (char, String)> {
     let drive = prop::sample::select(vec!['C', 'D', 'E', 'Z', 'c', 'd']);
     let rel = prop::collection::vec("[A-Za-z0-9._-]{1,12}", 1..5).prop_map(|v| v.join("\\"));
@@ -62,7 +67,7 @@ fn seeded_config(seed: u64) -> ProptestConfig {
 }
 
 fn seed_t3_antigravity(home: &Path, platform: &str, release_id: &str, bin: &str) -> PathBuf {
-    let base = home.join(".t3/tools/antigravity-acp").join(platform);
+    let base = join_rel(home, ".t3/tools/antigravity-acp").join(platform);
     let ver = base.join("versions").join(release_id);
     fs::create_dir_all(&ver).expect("mkdir t3 version");
     let active = format!(r#"{{"releaseId":"{release_id}"}}"#);
@@ -155,7 +160,7 @@ fn inv_wp1_t3_platform_dir_concrete_and_proptest() {
 #[test]
 fn inv_wp1_not_found_detail_names_searched_location() {
     let home = PathBuf::from("/fake/home/alice");
-    let managed = home.join(".t3/tools/antigravity-acp/win32-x64");
+    let managed = join_rel(&home, ".t3/tools/antigravity-acp/win32-x64");
     let managed_s = managed.display().to_string();
     let detail = format_antigravity_not_found_detail(Some(&home), "windows", "x86_64");
     assert!(detail.contains("PATH"), "must mention PATH: {detail}");
@@ -204,7 +209,7 @@ fn inv_wp1_discover_antigravity_locates_win32_x64_and_arm64_binaries() {
         assert_eq!(found[0], bin_path.to_string_lossy());
     }
 
-    let active = home.join(".t3/tools/antigravity-acp/win32-x64/active.json");
+    let active = join_rel(&home, ".t3/tools/antigravity-acp/win32-x64/active.json");
     fs::write(&active, "{bad-json").expect("corrupt active.json");
     let bad = discover_antigravity_acp_command_in(&home, &profile, "windows", "x86_64");
     assert_eq!(bad, None);

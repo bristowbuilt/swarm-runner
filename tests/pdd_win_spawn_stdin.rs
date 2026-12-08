@@ -59,6 +59,11 @@ const ONE_LINE_IF_EXE_SHIM: &str = "@IF EXIST \
 \"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\" \
 (\"%~dp0\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe\" %*) ELSE (exit /b 1)\r\n";
 
+/// Join a `/`-separated relative path one component at a time, so Windows gets `\` separators.
+fn join_rel(base: &Path, rel: &str) -> PathBuf {
+    rel.split('/').fold(base.to_path_buf(), |p, c| p.join(c))
+}
+
 fn cmdline_len(cmd: &std::process::Command) -> usize {
     let args: usize = cmd.get_args().map(|a| a.to_string_lossy().len() + 3).sum();
     cmd.get_program().to_string_lossy().len() + args
@@ -120,8 +125,11 @@ fn sh_dump_cmd(argv: &Path, stdin: &Path, jsonl: &str, bin: &str) -> Vec<String>
 fn inv_t1_1_and_2_exe_js_and_one_line_if_exist_shims_unwrap_cleanly() {
     let tmp = TempDir::new().expect("tempdir");
     let npm = tmp.path().join("npm");
-    let exe = npm.join("node_modules/@anthropic-ai/claude-code/bin/claude.exe");
-    let js = npm.join("node_modules/@openai/codex/bin/codex.js");
+    let exe = join_rel(
+        &npm,
+        "node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+    );
+    let js = join_rel(&npm, "node_modules/@openai/codex/bin/codex.js");
     let node = npm.join("node.exe");
     write_file(&exe, b"MZ");
     write_file(&js, b"console.log('ok');");
@@ -459,7 +467,10 @@ let _=std::fs::write(__S__,&b);let _=std::io::stdout().write_all(b\"{\\\"type\\\
     let tmp = TempDir::new().expect("tempdir");
     let d = tmp.path();
     let npm = d.join("npm");
-    let exe = npm.join("node_modules/@anthropic-ai/claude-code/bin/claude.exe");
+    let exe = join_rel(
+        &npm,
+        "node_modules/@anthropic-ai/claude-code/bin/claude.exe",
+    );
     fs::create_dir_all(exe.parent().expect("parent")).expect("mkdir");
     let (af, sf, src) = (d.join("a.txt"), d.join("s.txt"), d.join("m.rs"));
     let code = MOCK

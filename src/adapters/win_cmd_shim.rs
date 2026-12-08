@@ -381,8 +381,19 @@ mod tests {
     fn windows_one_line_if_exist_else_shims_unwrap_cleanly() {
         let tmp = TempDir::new().expect("tempdir");
         let npm_dir = tmp.path().join("npm");
-        let js_path = npm_dir.join("node_modules/@openai/codex/bin/codex.js");
-        let exe_path = npm_dir.join("node_modules/@anthropic-ai/claude-code/bin/claude.exe");
+        // Build with join per component: Windows reports `\` separators, not `/`.
+        let js_path = ["node_modules", "@openai", "codex", "bin", "codex.js"]
+            .iter()
+            .fold(npm_dir.clone(), |p, c| p.join(c));
+        let exe_path = [
+            "node_modules",
+            "@anthropic-ai",
+            "claude-code",
+            "bin",
+            "claude.exe",
+        ]
+        .iter()
+        .fold(npm_dir.clone(), |p, c| p.join(c));
         let node_exe = npm_dir.join("node.exe");
         fs::create_dir_all(js_path.parent().expect("js parent")).expect("mkdir js");
         fs::create_dir_all(exe_path.parent().expect("exe parent")).expect("mkdir exe");
