@@ -141,7 +141,11 @@ mod tests {
     fn windows_npm_cmd_shim_unwraps_to_node_and_preserves_multiline_args() {
         let tmp = TempDir::new().expect("tempdir");
         let npm_dir = tmp.path().join("npm");
-        let js_path = npm_dir.join("node_modules/@openai/codex/bin/codex.js");
+        let js_path = npm_dir.join(
+            ["node_modules", "@openai", "codex", "bin", "codex.js"]
+                .iter()
+                .collect::<PathBuf>(),
+        );
         fs::create_dir_all(js_path.parent().expect("parent")).expect("mkdir js dir");
         fs::write(
             &js_path,

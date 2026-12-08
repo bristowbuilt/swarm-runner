@@ -407,8 +407,11 @@ mod tests {
             path: p.into(),
             caption: "c".into(),
         };
-        assert!(f("/tmp/a.PNG").is_servable_image());
-        assert!(f("/tmp/a.webp").is_servable_image());
+        let tmp = std::env::temp_dir();
+        for good in ["a.PNG", "a.webp"] {
+            let path = tmp.join(good);
+            assert!(f(&path.to_string_lossy()).is_servable_image(), "{good}");
+        }
         for bad in [
             "a.png",
             "/tmp/../a.png",
