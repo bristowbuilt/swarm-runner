@@ -10,7 +10,7 @@ use tokio::task::JoinHandle;
 use crate::adapters::broker::{AddedWorker, BrokerError, BrokerEvent, SwarmBroker};
 use crate::adapters::drivers::TurnExecutor;
 use crate::adapters::mcp::build_mcp_router;
-use crate::core::board::BoardPost;
+use crate::core::board::{BoardPost, SpawnFailureSnapshot};
 use crate::core::packs::{compose_coordinator_kickoff_prompt, compose_worker_first_message};
 use crate::core::types::{MemberName, MemberState, ProofTier, RoleId, Seq};
 
@@ -62,6 +62,8 @@ pub struct RunSummary {
     pub total_posts: usize,
     /// What run-end cleanup saved, kept or could not remove, when anything needs telling.
     pub cleanup_notice: Option<String>,
+    /// Populated when the run paused after consecutive process spawn failures (`>= 3`).
+    pub spawn_paused: Option<SpawnFailureSnapshot>,
 }
 
 /// Live multi-agent supervisor:
@@ -304,6 +306,7 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
             final_post,
             total_posts,
             cleanup_notice,
+            spawn_paused: None,
         }
     }
 

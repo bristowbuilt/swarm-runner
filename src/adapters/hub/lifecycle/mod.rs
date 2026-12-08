@@ -20,7 +20,9 @@ use crate::adapters::hub::types::{
     ActiveSwarm, HubError, HubEvent, RegisteredRepo, RunRecord, lock_hub, truncate_chars,
 };
 use crate::adapters::supervisor::{AttachedRunOptions, SwarmSupervisor};
+use crate::core::board::SpawnFailureSnapshot;
 use crate::core::error::CoreError;
+use crate::core::escalation::SwarmEscalation;
 use crate::core::linear::SwarmLifecycleEvent;
 use crate::core::types::{MemberName, ProofTier, Seq, WorkflowMode};
 
@@ -494,6 +496,19 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         let owner = MemberName::parse_any("owner")?;
         let post = active.broker.post_message(&owner, Some("main"), message)?;
         Ok(post.seq)
+    }
+
+    /// Ensures exactly one `AwaitingUser` ("Needs You") escalation exists for `run_id` when a
+    /// swarm run pauses after consecutive process spawn failures, deduplicating against any
+    /// existing escalation for this run and quoting both the exact error and resolved program path.
+    pub fn ensure_spawn_blocked_escalation(
+        &self,
+        repo_id: &str,
+        run_id: &str,
+        snapshot: &SpawnFailureSnapshot,
+    ) -> Result<SwarmEscalation, HubError> {
+        let _ = (repo_id, run_id, snapshot);
+        todo!("T4: deduplicate and persist/promote single AwaitingUser escalation for spawn pause")
     }
 }
 

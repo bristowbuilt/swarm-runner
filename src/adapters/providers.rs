@@ -909,6 +909,72 @@ pub fn find_provider_binary(name: &str, extra_candidates: &[PathBuf]) -> Option<
     find_binary(name, extra_candidates)
 }
 
+/// Result of a bounded-timeout spawn preflight against a resolved provider executable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpawnPreflightOutcome {
+    /// The resolved executable launched cleanly with the worker-shaped probe.
+    Ready { resolved_path: PathBuf },
+    /// Launching the resolved executable failed.
+    Failed {
+        resolved_path: PathBuf,
+        error: String,
+        fix_hint: String,
+    },
+}
+
+impl SpawnPreflightOutcome {
+    /// Whether the spawn preflight succeeded.
+    pub const fn is_ready(&self) -> bool {
+        matches!(self, Self::Ready { .. })
+    }
+
+    /// The resolved executable path checked by preflight.
+    pub fn resolved_path(&self) -> &Path {
+        match self {
+            Self::Ready { resolved_path } | Self::Failed { resolved_path, .. } => resolved_path,
+        }
+    }
+}
+
+/// Derives an actionable fix hint for a provider spawn-preflight error and resolved executable path.
+pub fn spawn_preflight_fix_hint(provider: ProviderId, resolved_path: &Path, error: &str) -> String {
+    let _ = (provider, resolved_path, error);
+    todo!("T4: derive actionable fix hint for provider spawn preflight failure")
+}
+
+/// Combines authentication status and spawn preflight outcome into honest `(ready, detail)`.
+///
+/// Reports `ready == true` ONLY when both `auth_ready` and `preflight.is_ready()` are `true`.
+/// On preflight failure, reports `ready == false` and names the resolved executable path, error,
+/// and actionable fix hint in `detail`.
+pub fn evaluate_provider_preflight(
+    provider: ProviderId,
+    auth_ready: bool,
+    preflight: &SpawnPreflightOutcome,
+    ready_detail: &str,
+    unauthenticated_detail: &str,
+) -> (bool, String) {
+    let _ = (
+        provider,
+        auth_ready,
+        preflight,
+        ready_detail,
+        unauthenticated_detail,
+    );
+    todo!("T4: evaluate honest provider readiness and detail from auth and spawn preflight")
+}
+
+/// Runs a bounded-timeout spawn preflight against `program` using a real worker-shaped
+/// (multi-line / non-token-burning) probe so Settings and `doctor` report Ready honestly.
+pub fn run_spawn_preflight(
+    provider: ProviderId,
+    program: &Path,
+    vault_env: &BTreeMap<String, String>,
+) -> SpawnPreflightOutcome {
+    let _ = (provider, program, vault_env);
+    todo!("T4: run bounded-timeout spawn preflight against resolved program path")
+}
+
 fn find_binary(name: &str, extra_candidates: &[PathBuf]) -> Option<PathBuf> {
     find_executable_in_path(name, extra_candidates)
 }

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -166,6 +166,13 @@ pub enum StallDiagnosis {
     },
     /// Coordinator has unread posts past its `last_read_seq` while everyone is idle.
     CoordinatorUnread { unread_seqs: Vec<Seq> },
+    /// Run paused after consecutive process spawn failures; never misreported as `GlobalIdle`.
+    SpawnBlocked {
+        member: MemberName,
+        program_path: String,
+        error: String,
+        failures: u32,
+    },
     /// Everyone is waiting/stopped with no `[done]` and no obvious single unanswered mention.
     GlobalIdle { head_seq: Seq },
 }
@@ -347,4 +354,108 @@ fn is_informational_ack(text: &str) -> bool {
         || stripped.starts_with("ack.")
         || stripped.starts_with("fyi ")
         || stripped.starts_with("fyi:")
+}
+
+/// Default consecutive process spawn failures before pausing the run and raising one `Needs You`.
+pub const DEFAULT_SPAWN_FAILURE_PAUSE_THRESHOLD: u32 = 3;
+
+/// Decision produced after observing consecutive process spawn failures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpawnFailureAction {
+    /// Below the threshold; another launch attempt is permitted.
+    Retryable,
+    /// Reached or exceeded the threshold; pause the run and escalate once.
+    PauseAndEscalate,
+}
+
+/// Pure threshold classifier for consecutive spawn failures (`threshold` clamps to `>= 1`).
+pub fn classify_spawn_failure_threshold(consecutive: u32, threshold: u32) -> SpawnFailureAction {
+    let _ = (consecutive, threshold);
+    todo!("T4: classify consecutive spawn failures against threshold")
+}
+
+/// Snapshot of the fatal process spawn failure that paused a run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnFailureSnapshot {
+    pub member: MemberName,
+    pub program_path: String,
+    pub error: String,
+    pub failures: u32,
+}
+
+/// Pure run-level tracker for consecutive process spawn failures (both run-wide and per-member).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnFailureTracker {
+    pub threshold: u32,
+    pub consecutive_spawn_failures: u32,
+    #[serde(default)]
+    pub per_member_failures: BTreeMap<MemberName, u32>,
+    pub last_failure: Option<SpawnFailureSnapshot>,
+    pub escalation_raised: bool,
+}
+
+impl SpawnFailureTracker {
+    pub fn new(threshold: u32) -> Self {
+        let _ = threshold;
+        todo!("T4: construct SpawnFailureTracker with threshold clamped to >= 1")
+    }
+
+    pub fn with_default_threshold() -> Self {
+        Self::new(DEFAULT_SPAWN_FAILURE_PAUSE_THRESHOLD)
+    }
+
+    pub fn record_success(&mut self, member: &MemberName) {
+        let _ = member;
+        todo!("T4: reset consecutive spawn failure count on successful spawn/turn")
+    }
+
+    pub fn record_spawn_failure(
+        &mut self,
+        member: MemberName,
+        program_path: impl Into<String>,
+        error: impl Into<String>,
+    ) -> SpawnFailureAction {
+        let _ = (member, program_path.into(), error.into());
+        todo!("T4: record spawn failure and classify against threshold")
+    }
+
+    pub fn consecutive_failures_for(&self, member: &MemberName) -> u32 {
+        let _ = member;
+        todo!("T4: return consecutive spawn failure count for member")
+    }
+
+    pub fn is_blocked(&self) -> bool {
+        todo!("T4: return true when spawn failure threshold is reached")
+    }
+
+    pub fn blocked_snapshot(&self) -> Option<&SpawnFailureSnapshot> {
+        todo!("T4: return latest spawn failure snapshot while blocked")
+    }
+
+    pub fn claim_escalation_once(&mut self) -> Option<SpawnFailureSnapshot> {
+        todo!("T4: claim single escalation snapshot per blocked stretch")
+    }
+}
+
+/// Formats a canonical spawn-blocked summary naming member, failure count, program path, and error.
+pub fn format_spawn_blocked_summary(snapshot: &SpawnFailureSnapshot) -> String {
+    let _ = snapshot;
+    todo!("T4: format canonical spawn-blocked summary")
+}
+
+/// Parses a canonical spawn-blocked summary or escalation post back into a [`SpawnFailureSnapshot`].
+pub fn parse_spawn_blocked_post(text: &str) -> Option<SpawnFailureSnapshot> {
+    let _ = text;
+    todo!("T4: parse spawn-blocked summary or escalation post")
+}
+
+/// Pure deterministic stall detector aware of an in-memory [`SpawnFailureTracker`].
+pub fn diagnose_stall_with_spawn_state(
+    members: &[MemberRecord],
+    posts: &[BoardPost],
+    recently_active: &BTreeSet<MemberName>,
+    spawn_tracker: Option<&SpawnFailureTracker>,
+) -> StallDiagnosis {
+    let _ = (members, posts, recently_active, spawn_tracker);
+    todo!("T4: diagnose stall with SpawnBlocked never downgraded to GlobalIdle")
 }
