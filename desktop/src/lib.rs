@@ -11,6 +11,7 @@
 //!   `NotificationTracker`, and click-to-focus deep-link navigation (`focus_and_navigate` +
 //!   `swarm:navigate` event + `window.__swarmDesktopNavigate`).
 
+pub mod platform;
 pub mod state;
 
 use std::net::SocketAddr;
@@ -34,7 +35,7 @@ use swarm_runner::core::desktop::{
 use swarm_runner::core::remote_auth::is_loopback_ip;
 use tauri::image::Image;
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tauri::tray::{TrayIcon, TrayIconBuilder};
 use tauri::{AppHandle, Emitter, Manager, WebviewWindow, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
@@ -43,9 +44,16 @@ use tokio::sync::broadcast::error::RecvError;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tracing::{error, info, warn};
 
+use crate::platform::{
+    MENU_ID_OPEN, MENU_ID_OPEN_ALERT, MENU_ID_QUIT, MENU_ID_RESTART_DAEMON, MENU_ID_START_AT_LOGIN,
+    MENU_ID_STATUS, TrayMenuSpec, should_focus_window_on_tray_event, tray_icon_bytes_for_platform,
+    tray_menu_spec,
+};
+#[cfg(target_os = "macos")]
+use crate::state::format_macos_tray_title;
 use crate::state::{
     BoardApiResponse, DesktopRuntimeState, ReposApiResponse, build_navigate_js_script,
-    format_macos_tray_title, parse_hub_ws_event, ws_url_from_base,
+    parse_hub_ws_event, ws_url_from_base,
 };
 
 /// Main window label matching `desktop/tauri.conf.json`.
@@ -64,15 +72,6 @@ const WS_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 const EMBEDDED_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
 const LAUNCHD_HEALTH_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const LAUNCHD_HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(150);
-
-const MENU_ID_STATUS: &str = "status";
-const MENU_ID_OPEN: &str = "open_window";
-const MENU_ID_OPEN_ALERT: &str = "open_latest_alert";
-const MENU_ID_START_AT_LOGIN: &str = "start_at_login";
-const MENU_ID_RESTART_DAEMON: &str = "restart_daemon";
-const MENU_ID_QUIT: &str = "quit";
-
-const TRAY_TEMPLATE_PNG: &[u8] = include_bytes!("../icons/tray-template@2x.png");
 
 /// Graceful shutdown handle for an in-process embedded HTTP server (`axum::serve`).
 #[derive(Debug)]
@@ -194,7 +193,7 @@ struct TrayHandles {
     tray: TrayIcon,
     status_item: MenuItem<tauri::Wry>,
     alert_item: MenuItem<tauri::Wry>,
-    start_at_login_item: CheckMenuItem<tauri::Wry>,
+    start_at_login_item: Option<CheckMenuItem<tauri::Wry>>,
 }
 
 /// Active Hub backing session: either attached to a running local daemon or embedded in-process.
@@ -456,7 +455,18 @@ async fn bind_embedded_listener(
     Ok((fallback, outcome))
 }
 
-fn build_tray(app: &AppHandle, initial_summary: &TraySummary) -> Result<TrayHandles, String> {
+type TrayMenuBundle = (
+    Menu<tauri::Wry>,
+    MenuItem<tauri::Wry>,
+    MenuItem<tauri::Wry>,
+    Option<CheckMenuItem<tauri::Wry>>,
+);
+
+fn build_tray_menu(
+    app: &AppHandle,
+    initial_summary: &TraySummary,
+    spec: TrayMenuSpec,
+) -> Result<TrayMenuBundle, String> {
     let status_item = MenuItem::with_id(
         app,
         MENU_ID_STATUS,
@@ -475,85 +485,84 @@ fn build_tray(app: &AppHandle, initial_summary: &TraySummary) -> Result<TrayHand
         None::<&str>,
     )
     .map_err(|err| format!("failed to create alert menu item: {err}"))?;
-
     let sep1 = PredefinedMenuItem::separator(app)
         .map_err(|err| format!("failed to create tray separator: {err}"))?;
 
-    let (login_label, login_enabled) = if cfg!(target_os = "macos") {
-        ("Start at Login (launchd)", true)
-    } else {
-        ("Start at Login (macOS only)", false)
-    };
-    let start_at_login_item = CheckMenuItem::with_id(
-        app,
-        MENU_ID_START_AT_LOGIN,
-        login_label,
-        login_enabled,
-        false,
-        None::<&str>,
-    )
-    .map_err(|err| format!("failed to create login check item: {err}"))?;
+    let start_at_login_item = spec
+        .start_at_login_label
+        .map(|label| {
+            CheckMenuItem::with_id(
+                app,
+                MENU_ID_START_AT_LOGIN,
+                label,
+                spec.show_start_at_login,
+                false,
+                None::<&str>,
+            )
+            .map_err(|err| format!("failed to create login check item: {err}"))
+        })
+        .transpose()?;
 
     let restart_item = MenuItem::with_id(
         app,
         MENU_ID_RESTART_DAEMON,
-        "Restart Daemon",
+        spec.reload_or_restart_label,
         true,
         None::<&str>,
     )
     .map_err(|err| format!("failed to create restart menu item: {err}"))?;
-
     let sep2 = PredefinedMenuItem::separator(app)
         .map_err(|err| format!("failed to create tray separator: {err}"))?;
-
     let quit_item = MenuItem::with_id(app, MENU_ID_QUIT, "Quit", true, None::<&str>)
         .map_err(|err| format!("failed to create quit menu item: {err}"))?;
 
-    let menu = Menu::with_items(
-        app,
-        &[
-            &status_item,
-            &open_item,
-            &alert_item,
-            &sep1,
-            &start_at_login_item,
-            &restart_item,
-            &sep2,
-            &quit_item,
-        ],
-    )
-    .map_err(|err| format!("failed to construct tray menu: {err}"))?;
+    let mut items: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> =
+        vec![&status_item, &open_item, &alert_item, &sep1];
+    if let Some(ref login_item) = start_at_login_item {
+        items.push(login_item);
+    }
+    items.extend([
+        &restart_item as &dyn tauri::menu::IsMenuItem<tauri::Wry>,
+        &sep2,
+        &quit_item,
+    ]);
 
-    let tray_icon = Image::from_bytes(TRAY_TEMPLATE_PNG)
+    let menu = Menu::with_items(app, &items)
+        .map_err(|err| format!("failed to construct tray menu: {err}"))?;
+    Ok((menu, status_item, alert_item, start_at_login_item))
+}
+
+fn build_tray(app: &AppHandle, initial_summary: &TraySummary) -> Result<TrayHandles, String> {
+    let spec = tray_menu_spec(cfg!(target_os = "macos"));
+    let (menu, status_item, alert_item, start_at_login_item) =
+        build_tray_menu(app, initial_summary, spec)?;
+
+    let tray_icon = Image::from_bytes(tray_icon_bytes_for_platform(cfg!(target_os = "macos")))
         .map_err(|err| format!("failed to decode tray icon PNG: {err}"))?;
 
     let login_item_for_menu = start_at_login_item.clone();
-    let mut builder = TrayIconBuilder::with_id(TRAY_ID)
+    let builder = TrayIconBuilder::with_id(TRAY_ID)
         .icon(tray_icon)
         .tooltip(&initial_summary.status_header)
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(move |app_handle, event| {
-            handle_tray_menu_event(app_handle, event.id().as_ref(), &login_item_for_menu);
+            handle_tray_menu_event(
+                app_handle,
+                event.id().as_ref(),
+                login_item_for_menu.as_ref(),
+            );
         })
         .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Click {
-                button: MouseButton::Left,
-                button_state: MouseButtonState::Up,
-                ..
-            } = event
+            if should_focus_window_on_tray_event(&event)
+                && let Err(err) = show_and_focus_main_window(tray.app_handle())
             {
-                let app_handle = tray.app_handle();
-                if let Err(err) = show_and_focus_main_window(app_handle) {
-                    warn!("tray left-click failed to show window: {err}");
-                }
+                warn!("tray click failed to show window: {err}");
             }
         });
 
     #[cfg(target_os = "macos")]
-    {
-        builder = builder.icon_as_template(true);
-    }
+    let builder = builder.icon_as_template(spec.use_template_icon);
 
     let tray = builder
         .build(app)
@@ -570,7 +579,7 @@ fn build_tray(app: &AppHandle, initial_summary: &TraySummary) -> Result<TrayHand
 fn handle_tray_menu_event(
     app: &AppHandle,
     menu_id: &str,
-    start_at_login_item: &CheckMenuItem<tauri::Wry>,
+    start_at_login_item: Option<&CheckMenuItem<tauri::Wry>>,
 ) {
     match menu_id {
         MENU_ID_OPEN => {
@@ -596,6 +605,9 @@ fn handle_tray_menu_event(
             if !cfg!(target_os = "macos") {
                 return;
             }
+            let Some(start_at_login_item) = start_at_login_item else {
+                return;
+            };
             let desired_checked = start_at_login_item.is_checked().unwrap_or(false);
             let item = start_at_login_item.clone();
             let app_clone = app.clone();
@@ -611,30 +623,25 @@ fn handle_tray_menu_event(
             );
             let app_clone = app.clone();
             tauri::async_runtime::spawn(async move {
-                match mode {
-                    DaemonMode::Attached => {
-                        let restart_res = tokio::task::spawn_blocking(restart_service).await;
-                        match restart_res {
-                            Ok(Ok(pid)) => {
-                                info!(?pid, "restarted launchd swarm-runner-hub daemon");
-                                tokio::time::sleep(Duration::from_millis(600)).await;
-                                if let Err(err) = navigate_main_window(&app_clone, &base_url) {
-                                    warn!("failed reloading WebView after daemon restart: {err}");
-                                }
-                            }
-                            Ok(Err(err)) => {
-                                warn!("launchd daemon restart failed: {err}");
-                            }
-                            Err(err) => {
-                                warn!("launchd restart task failed: {err}");
+                if cfg!(target_os = "macos") && mode == DaemonMode::Attached {
+                    let restart_res = tokio::task::spawn_blocking(restart_service).await;
+                    match restart_res {
+                        Ok(Ok(pid)) => {
+                            info!(?pid, "restarted launchd swarm-runner-hub daemon");
+                            tokio::time::sleep(Duration::from_millis(600)).await;
+                            if let Err(err) = navigate_main_window(&app_clone, &base_url) {
+                                warn!("failed reloading WebView after daemon restart: {err}");
                             }
                         }
-                    }
-                    DaemonMode::Embedded => {
-                        if let Err(err) = navigate_main_window(&app_clone, &base_url) {
-                            warn!("failed reloading embedded Hub view: {err}");
+                        Ok(Err(err)) => {
+                            warn!("launchd daemon restart failed: {err}");
+                        }
+                        Err(err) => {
+                            warn!("launchd restart task failed: {err}");
                         }
                     }
+                } else if let Err(err) = navigate_main_window(&app_clone, &base_url) {
+                    warn!("failed reloading Hub view: {err}");
                 }
             });
         }
@@ -900,10 +907,11 @@ async fn sync_start_at_login_checkbox(handles: &TrayHandles) {
     if !cfg!(target_os = "macos") {
         return;
     }
+    let Some(ref start_at_login_item) = handles.start_at_login_item else {
+        return;
+    };
     if let Ok(status) = service_status(DEFAULT_HUB_PORT, None).await {
-        let _ = handles
-            .start_at_login_item
-            .set_checked(status.plist_installed);
+        let _ = start_at_login_item.set_checked(status.plist_installed);
     }
 }
 
@@ -1301,7 +1309,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::{
-        EmbeddedServerHandle, EmbeddedSessionHandle, TRAY_TEMPLATE_PNG, bind_embedded_listener,
+        EmbeddedServerHandle, EmbeddedSessionHandle, bind_embedded_listener,
         probe_local_hub_health, resolve_launchd_bind_override, wait_for_daemon_health,
     };
 
@@ -1325,16 +1333,6 @@ mod tests {
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn tray_template_icon_decodes_cleanly() {
-        let img = tauri::image::Image::from_bytes(TRAY_TEMPLATE_PNG);
-        assert!(img.is_ok(), "tray template PNG must decode cleanly");
-        if let Ok(decoded) = img {
-            assert_eq!(decoded.width(), 44);
-            assert_eq!(decoded.height(), 44);
         }
     }
 
