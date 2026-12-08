@@ -4,7 +4,8 @@
 //! - `INV-WJ2`: PID path, formatting, strict parsing (`1..=MAX_VALID_PID`), malformed rejection.
 //! - `INV-WJ3`: PID file disk lifecycle, `HubPidGuard` ownership protection & stale cleanup.
 //! - `INV-WJ4`: Loopback stop URLs & platform OS stop commands (`taskkill` / `kill`).
-//! - `INV-WJ5`: `swarm-runner stop` CLI parsing, offline/stale cleanup, unrelated-service guard & live stop.
+//! - `INV-WJ5`: `swarm-runner stop` CLI parsing, offline/stale cleanup, unrelated-service guard & real shutdown router.
+//! - `INV-WJ6`: `hub_shutdown_router` fail-closed loopback-only access (`403` non-loopback/missing; `2xx` loopback).
 
 #![allow(
     clippy::unwrap_used,
@@ -15,25 +16,33 @@
 )]
 
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
-use axum::routing::{get, post};
+use axum::body::Body;
+use axum::extract::ConnectInfo;
+use axum::http::{Request, StatusCode};
+use axum::routing::get;
 use axum::{Json, Router};
 use clap::Parser;
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 use tempfile::TempDir;
+use tokio::sync::Notify;
+use tower::ServiceExt;
 
+use swarm_runner::adapters::hub_web::PeerIpOverride;
 use swarm_runner::adapters::win_job::{
     HUB_PID_FILENAME, HubPidGuard, HubProcessGroup, MAX_VALID_PID, ProcessGroupStatus,
     StalePidDisposition, WinJobError, cleanup_stale_pid_file, format_graceful_stop_url,
     format_hub_health_url, format_pid_file_content, format_pid_stop_command, hub_pid_path,
     parse_pid_file_content, read_hub_pid, remove_hub_pid, write_hub_pid,
 };
-use swarm_runner::cli::stop::{StopArgs, StopOutcome, cmd_stop, stop_hub};
+use swarm_runner::cli::stop::{StopArgs, StopOutcome, cmd_stop, hub_shutdown_router, stop_hub};
 use swarm_runner::cli::{Cli, Commands};
 
 fn seeded_config(seed: u64, cases: u32) -> ProptestConfig {
@@ -43,11 +52,6 @@ fn seeded_config(seed: u64, cases: u32) -> ProptestConfig {
         failure_persistence: None,
         ..ProptestConfig::default()
     }
-}
-
-fn unused_loopback_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    l.local_addr().expect("ephemeral local addr").port()
 }
 
 fn stop_args(port: u16, hub_home: &Path, timeout_secs: u64) -> StopArgs {
@@ -66,7 +70,7 @@ fn spawn_null(prog: &str, args: &[&str]) -> std::process::Child {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .expect("spawn child")
+        .expect("spawn")
 }
 
 fn spawn_and_reap_dead_pid() -> u32 {
@@ -80,13 +84,11 @@ fn spawn_and_reap_dead_pid() -> u32 {
     pid
 }
 
-async fn spawn_mock_server(
+async fn spawn_hub_with_shutdown_router(
     service: &'static str,
-    exit_on_shutdown: bool,
 ) -> (u16, Arc<AtomicBool>, tokio::task::JoinHandle<()>) {
-    let (tx, mut rx) = tokio::sync::watch::channel(false);
-    let hit = Arc::new(AtomicBool::new(false));
-    let hit_c = Arc::clone(&hit);
+    let trigger = Arc::new(Notify::new());
+    let fired = Arc::new(AtomicBool::new(false));
     let app =
         Router::new()
             .route(
@@ -95,35 +97,50 @@ async fn spawn_mock_server(
                     Json(serde_json::json!({"status": "ok", "service": service}))
                 }),
             )
-            .route(
-                "/api/system/shutdown",
-                post(move || {
-                    let (tx, h) = (tx.clone(), Arc::clone(&hit_c));
-                    async move {
-                        h.store(true, Ordering::SeqCst);
-                        if exit_on_shutdown {
-                            let _ = tx.send(true);
-                        }
-                        Json(serde_json::json!({"status": "shutting_down"}))
-                    }
-                }),
-            );
+            .merge(hub_shutdown_router(Arc::clone(&trigger)));
     let l = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
-        .expect("bind mock");
-    let port = l.local_addr().expect("mock addr").port();
+        .expect("bind");
+    let port = l.local_addr().expect("addr").port();
+    let fired_c = Arc::clone(&fired);
     let srv = tokio::spawn(async move {
-        let _ = axum::serve(l, app)
-            .with_graceful_shutdown(
-                async move { while rx.changed().await.is_ok() && !*rx.borrow() {} },
-            )
+        let _ = axum::serve(l, app.into_make_service_with_connect_info::<SocketAddr>())
+            .with_graceful_shutdown(async move {
+                trigger.notified().await;
+                fired_c.store(true, Ordering::SeqCst);
+            })
             .await;
     });
-    (port, hit, srv)
+    (port, fired, srv)
+}
+
+async fn post_shutdown(ovr: Option<IpAddr>, ci: Option<SocketAddr>) -> (StatusCode, bool) {
+    let trigger = Arc::new(Notify::new());
+    let fut = trigger.notified();
+    tokio::pin!(fut);
+    fut.as_mut().enable();
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/api/system/shutdown")
+        .body(Body::empty())
+        .expect("req");
+    if let Some(ip) = ovr {
+        req.extensions_mut().insert(PeerIpOverride(ip));
+    }
+    if let Some(addr) = ci {
+        req.extensions_mut().insert(ConnectInfo(addr));
+    }
+    let resp = hub_shutdown_router(Arc::clone(&trigger))
+        .oneshot(req)
+        .await
+        .expect("oneshot");
+    let fired = tokio::time::timeout(Duration::from_millis(20), fut)
+        .await
+        .is_ok();
+    (resp.status(), fired)
 }
 
 // --- INV-WJ1: HubProcessGroup cross-OS & Windows kill-on-close lifecycle ---
-
 #[test]
 fn inv_wj1_process_group_cross_os_lifecycle() {
     let first = HubProcessGroup::install_kill_on_close();
@@ -163,7 +180,7 @@ fn inv_wj1_process_group_cross_os_lifecycle() {
 #[cfg(windows)]
 #[test]
 fn inv_wj1_windows_job_object_terminates_assigned_child_on_drop() {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     let group = HubProcessGroup::create_detached_kill_on_close().expect("create Windows Job");
     assert!(group.is_active());
@@ -191,8 +208,7 @@ fn inv_wj1_windows_job_object_terminates_assigned_child_on_drop() {
     assert!(exited.is_some(), "Windows must kill child on Job close");
 }
 
-// --- INV-WJ2: PID path, strict parsing, formatting & round-trip ---
-
+// --- INV-WJ2 & INV-WJ4: Pure PID parsing/formatting & stop URL/command invariants ---
 proptest! {
     #![proptest_config(seeded_config(0x574A_0002_0000_0001, 128))]
 
@@ -207,56 +223,54 @@ proptest! {
         let pid_path = hub_pid_path(&home);
         prop_assert_eq!(pid_path.parent(), Some(home.as_path()));
         prop_assert_eq!(pid_path.file_name().and_then(|n| n.to_str()), Some(HUB_PID_FILENAME));
-
         let formatted = format_pid_file_content(pid).expect("format valid PID");
         prop_assert_eq!(parse_pid_file_content(&formatted).expect("parse formatted"), pid);
-        prop_assert_eq!(
-            parse_pid_file_content(&format!("{lead_ws}{pid}{trail_ws}")).expect("parse padded"),
-            pid
-        );
+        prop_assert_eq!(parse_pid_file_content(&format!("{lead_ws}{pid}{trail_ws}")).expect("parse"), pid);
     }
 
     #[test]
     fn inv_wj2_out_of_range_pids_are_rejected(high_pid in (MAX_VALID_PID + 1)..=u32::MAX) {
         prop_assert!(matches!(format_pid_file_content(0), Err(WinJobError::InvalidPidFile(_))));
         prop_assert!(matches!(format_pid_file_content(high_pid), Err(WinJobError::InvalidPidFile(_))));
-        prop_assert!(matches!(
-            parse_pid_file_content(&high_pid.to_string()),
-            Err(WinJobError::InvalidPidFile(_))
-        ));
+        prop_assert!(matches!(parse_pid_file_content(&high_pid.to_string()), Err(WinJobError::InvalidPidFile(_))));
+    }
+
+    #[test]
+    fn inv_wj4_loopback_urls_and_platform_stop_commands(
+        port in 1u16..=u16::MAX,
+        pid in 1u32..=MAX_VALID_PID,
+        force in any::<bool>(),
+    ) {
+        prop_assert_eq!(format_hub_health_url(port), format!("http://127.0.0.1:{port}/health"));
+        prop_assert_eq!(format_graceful_stop_url(port), format!("http://127.0.0.1:{port}/api/system/shutdown"));
+
+        let (wp, wa) = format_pid_stop_command(pid, force, true).expect("win cmd");
+        prop_assert_eq!(wp, "taskkill");
+        prop_assert!(wa.windows(2).any(|w| w[0] == "/PID" && w[1] == pid.to_string()));
+        prop_assert!(wa.iter().any(|a| a == "/T"));
+        prop_assert_eq!(wa.iter().any(|a| a == "/F"), force);
+
+        let (up, ua) = format_pid_stop_command(pid, force, false).expect("unix cmd");
+        prop_assert_eq!(up, "kill");
+        prop_assert_eq!(ua, vec![if force { "-KILL" } else { "-TERM" }.to_owned(), pid.to_string()]);
     }
 }
 
 #[test]
-fn inv_wj2_rejects_malformed_pid_inputs() {
-    let bad: &[&str] = &[
-        "",
-        "   ",
-        "\n\t\r\n",
-        "0",
-        "0\n",
-        "000",
-        "-1",
-        "-42",
-        "+123",
-        "abc",
-        "123abc",
-        "123 456",
-        "123\n456",
-        "123; rm -rf /",
-        "99999999999999999999",
-    ];
-    for raw in bad {
-        let res = parse_pid_file_content(raw);
-        assert!(
-            matches!(res, Err(WinJobError::InvalidPidFile(_))),
-            "{raw:?}"
-        );
+fn inv_wj2_and_wj4_reject_invalid_pids() {
+    let bad = "||   |\n\t\r\n|0|0\n|000|-1|-42|+123|abc|123abc|123 456|123\n456|123; rm -rf /|99999999999999999999";
+    for raw in bad.split('|') {
+        assert!(parse_pid_file_content(raw).is_err(), "{raw:?}");
+    }
+    for invalid in [0, MAX_VALID_PID + 1, u32::MAX] {
+        for (is_win, force) in [(false, false), (false, true), (true, false), (true, true)] {
+            let res = format_pid_stop_command(invalid, force, is_win);
+            assert!(matches!(res, Err(WinJobError::InvalidPidFile(_))));
+        }
     }
 }
 
 // --- INV-WJ3: PID file disk lifecycle, guard ownership & stale cleanup ---
-
 #[derive(Debug, Clone)]
 enum PidOp {
     Write(u32),
@@ -350,64 +364,22 @@ fn inv_wj3_pid_guard_lifecycle_and_ownership_protection() {
         Err(WinJobError::InvalidPidFile(_))
     ));
     assert!(!hub_pid_path(&home).exists());
-
     {
         let guard = HubPidGuard::create(&home, 4242).expect("create guard");
-        assert_eq!(guard.pid(), 4242);
-        assert_eq!(guard.path(), hub_pid_path(&home).as_path());
+        assert_eq!(
+            (guard.pid(), guard.path()),
+            (4242, hub_pid_path(&home).as_path())
+        );
         assert_eq!(read_hub_pid(&home).expect("read"), Some(4242));
     }
     assert_eq!(read_hub_pid(&home).expect("after drop"), None);
-
     let old_guard = HubPidGuard::create(&home, 1001).expect("old guard");
     write_hub_pid(&home, 2002).expect("newer hub pid");
     drop(old_guard);
     assert_eq!(read_hub_pid(&home).expect("newer preserved"), Some(2002));
 }
 
-// --- INV-WJ4: Pure graceful stop URL & OS stop command formatting ---
-
-proptest! {
-    #![proptest_config(seeded_config(0x574A_0004_0000_0001, 128))]
-
-    #[test]
-    fn inv_wj4_loopback_urls_and_platform_stop_commands(
-        port in 1u16..=u16::MAX,
-        pid in 1u32..=MAX_VALID_PID,
-        force in any::<bool>(),
-    ) {
-        prop_assert_eq!(format_hub_health_url(port), format!("http://127.0.0.1:{port}/health"));
-        prop_assert_eq!(
-            format_graceful_stop_url(port),
-            format!("http://127.0.0.1:{port}/api/system/shutdown")
-        );
-
-        let (wp, wa) = format_pid_stop_command(pid, force, true).expect("win cmd");
-        prop_assert_eq!(wp, "taskkill");
-        prop_assert!(wa.windows(2).any(|w| w[0] == "/PID" && w[1] == pid.to_string()));
-        prop_assert!(wa.iter().any(|a| a == "/T"));
-        prop_assert_eq!(wa.iter().any(|a| a == "/F"), force);
-
-        let (up, ua) = format_pid_stop_command(pid, force, false).expect("unix cmd");
-        prop_assert_eq!(up, "kill");
-        prop_assert_eq!(ua, vec![if force { "-KILL" } else { "-TERM" }.to_owned(), pid.to_string()]);
-    }
-}
-
-#[test]
-fn inv_wj4_stop_command_rejects_invalid_pids() {
-    for invalid in [0, MAX_VALID_PID + 1, u32::MAX] {
-        for (is_win, force) in [(false, false), (false, true), (true, false), (true, true)] {
-            assert!(matches!(
-                format_pid_stop_command(invalid, force, is_win),
-                Err(WinJobError::InvalidPidFile(_))
-            ));
-        }
-    }
-}
-
-// --- INV-WJ5: `swarm-runner stop` CLI parsing, offline & graceful stop ---
-
+// --- INV-WJ5: `swarm-runner stop` CLI parsing, offline & real shutdown stop ---
 #[test]
 fn inv_wj5_cli_stop_parses_defaults_and_flags() {
     let parse = |argv: &[&str]| match Cli::try_parse_from(argv).expect("parse stop").command {
@@ -417,72 +389,107 @@ fn inv_wj5_cli_stop_parses_defaults_and_flags() {
     let def = parse(&["swarm-runner", "stop"]);
     assert_eq!((def.port, def.hub_home, def.timeout_secs), (7742, None, 10));
     assert!(!def.force && !def.json);
-    let custom = parse(&[
-        "swarm-runner",
-        "stop",
-        "--port=9123",
-        "--hub-home=/tmp/custom-hub",
-        "--timeout-secs=4",
-        "--force",
-        "--json",
-    ]);
-    assert_eq!(custom.port, 9123);
-    assert_eq!(custom.hub_home, Some(PathBuf::from("/tmp/custom-hub")));
+    let argv: Vec<&str> =
+        "swarm-runner stop --port=9123 --hub-home=/tmp/hub --timeout-secs=4 --force --json"
+            .split(' ')
+            .collect();
+    let c = parse(&argv);
     assert_eq!(
-        (custom.timeout_secs, custom.force, custom.json),
-        (4, true, true)
+        (c.port, c.timeout_secs, c.force, c.json),
+        (9123, 4, true, true)
     );
+    assert_eq!(c.hub_home, Some(PathBuf::from("/tmp/hub")));
     assert!(Cli::try_parse_from(["swarm-runner", "stop", "--unknown-flag"]).is_err());
 }
 
 #[tokio::test]
-async fn inv_wj5_stop_offline_and_stale_pid_cleanup() {
+async fn inv_wj5_stop_offline_stale_unrelated_and_real_shutdown_router() {
     let tmp = TempDir::new().expect("tempdir");
-    let port = unused_loopback_port();
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = l.local_addr().expect("addr").port();
+    drop(l);
     let args = stop_args(port, tmp.path(), 2);
 
-    // Offline with no PID file: reports NotRunning with clear message & exits 0.
-    let report = stop_hub(&args).await.expect("offline stop_hub");
-    assert_eq!(report.outcome, StopOutcome::NotRunning);
-    assert_eq!(report.port, port);
-    assert_eq!(report.pid, None);
-    assert_ne!(report.message.trim(), "");
+    let rep = stop_hub(&args).await.expect("offline");
+    assert_eq!(
+        (rep.outcome, rep.port, rep.pid),
+        (StopOutcome::NotRunning, port, None)
+    );
+    assert_ne!(rep.message.trim(), "");
     assert_eq!(cmd_stop(&args).await, ExitCode::SUCCESS);
 
-    // Malformed hub.pid is cleaned up and reported as CleanedStalePid.
-    fs::write(hub_pid_path(tmp.path()), "corrupt-pid\n").expect("write corrupt");
+    fs::write(hub_pid_path(tmp.path()), "corrupt-pid\n").expect("corrupt");
     assert_eq!(
-        stop_hub(&args).await.expect("clean corrupt").outcome,
+        stop_hub(&args).await.expect("corrupt").outcome,
         StopOutcome::CleanedStalePid
     );
     assert!(!hub_pid_path(tmp.path()).exists());
 
-    // Dead PID file is cleaned up and reported as CleanedStalePid.
-    write_hub_pid(tmp.path(), spawn_and_reap_dead_pid()).expect("write dead pid");
+    write_hub_pid(tmp.path(), spawn_and_reap_dead_pid()).expect("dead pid");
     assert_eq!(
-        stop_hub(&args).await.expect("clean dead").outcome,
+        stop_hub(&args).await.expect("dead").outcome,
         StopOutcome::CleanedStalePid
     );
     assert!(!hub_pid_path(tmp.path()).exists());
+
+    let (op, of, os) = spawn_hub_with_shutdown_router("other-app").await;
+    let or = stop_hub(&stop_args(op, tmp.path(), 2))
+        .await
+        .expect("non-hub");
+    assert_eq!(
+        (or.outcome, of.load(Ordering::SeqCst)),
+        (StopOutcome::NotRunning, false)
+    );
+    os.abort();
+
+    let (hp, hf, hs) = spawn_hub_with_shutdown_router("swarm-runner-hub").await;
+    let hr = stop_hub(&stop_args(hp, tmp.path(), 5))
+        .await
+        .expect("live hub");
+    let _ = tokio::time::timeout(Duration::from_secs(3), hs)
+        .await
+        .expect("hub exited");
+    assert_eq!(
+        (hr.outcome, hf.load(Ordering::SeqCst)),
+        (StopOutcome::StoppedGracefully, true)
+    );
 }
 
+// --- INV-WJ6: `hub_shutdown_router` loopback-only access control ---
 #[tokio::test]
-async fn inv_wj5_stop_ignores_unrelated_service_and_stops_live_hub() {
-    let tmp = TempDir::new().expect("tempdir");
+async fn inv_wj6_shutdown_router_enforces_loopback_only_fail_closed() {
+    let denied = (StatusCode::FORBIDDEN, false);
+    assert_eq!(post_shutdown(None, None).await, denied);
+    for raw in ["192.168.1.50", "100.64.0.10", "203.0.113.5", "2001:db8::1"] {
+        assert_eq!(
+            post_shutdown(Some(raw.parse().expect("ip")), None).await,
+            denied
+        );
+    }
+    let remote = SocketAddr::from(([192, 168, 1, 99], 54321));
+    assert_eq!(post_shutdown(None, Some(remote)).await, denied);
 
-    let (other_port, other_hit, other_srv) = spawn_mock_server("other-app", false).await;
-    let other_rep = stop_hub(&stop_args(other_port, tmp.path(), 2))
-        .await
-        .expect("stop non-hub");
-    assert_eq!(other_rep.outcome, StopOutcome::NotRunning);
-    assert!(!other_hit.load(Ordering::SeqCst));
-    other_srv.abort();
+    let local = SocketAddr::from(([127, 0, 0, 1], 54321));
+    let (v4_st, v4_fired) = post_shutdown(None, Some(local)).await;
+    assert!(v4_st.is_success() && v4_fired);
+    let (v6_st, v6_fired) = post_shutdown(Some(IpAddr::V6(Ipv6Addr::LOCALHOST)), None).await;
+    assert!(v6_st.is_success() && v6_fired);
+}
 
-    let (hub_port, hub_hit, hub_srv) = spawn_mock_server("swarm-runner-hub", true).await;
-    let hub_rep = stop_hub(&stop_args(hub_port, tmp.path(), 5))
-        .await
-        .expect("stop live hub");
-    assert!(hub_hit.load(Ordering::SeqCst));
-    assert_eq!(hub_rep.outcome, StopOutcome::StoppedGracefully);
-    let _ = hub_srv.await;
+proptest! {
+    #![proptest_config(seeded_config(0x574A_0006_0000_0001, 32))]
+
+    #[test]
+    fn inv_wj6_rejects_arbitrary_non_loopback_ipv4_peers(
+        a in (0u8..=255u8).prop_filter("non-loopback", |&o| o != 127),
+        b in any::<u8>(),
+        c in any::<u8>(),
+        d in any::<u8>(),
+    ) {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().expect("rt");
+        let ip = IpAddr::V4(Ipv4Addr::new(a, b, c, d));
+        let (status, fired) = rt.block_on(post_shutdown(Some(ip), None));
+        prop_assert_eq!(status, StatusCode::FORBIDDEN);
+        prop_assert!(!fired);
+    }
 }

@@ -202,6 +202,9 @@ pub fn format_graceful_stop_url(_port: u16) -> String {
 /// Pure helper formatting the platform OS stop command `(program, args)` for a validated Hub PID.
 ///
 /// - When `is_windows == true`: `("taskkill", ["/PID", "<pid>", "/T"])` (plus `"/F"` when `force`).
+///   Note: on Windows, `taskkill` without `/F` sends `WM_CLOSE`, which a windowless console Hub
+///   ignores, so the loopback HTTP shutdown route (`POST /api/system/shutdown`) or `--force` is
+///   the real stop path on Windows.
 /// - When `is_windows == false`: `("kill", ["-TERM", "<pid>"])` (or `"-KILL"` when `force`).
 /// - Rejects invalid PIDs (`0` or `> MAX_VALID_PID`).
 pub fn format_pid_stop_command(

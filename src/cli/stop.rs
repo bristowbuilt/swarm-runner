@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use serde::Serialize;
 
@@ -51,6 +52,20 @@ pub struct StopReport {
     pub hub_home: PathBuf,
     pub pid: Option<u32>,
     pub message: String,
+}
+
+/// Builds the loopback-only `POST /api/system/shutdown` router merged by `swarm-runner ui`
+/// (`src/cli/mod.rs`) and the desktop embedded Hub (`desktop/src/lib.rs`), feeding `trigger` into
+/// the server's graceful-shutdown future.
+///
+/// Security invariant (`INV-WJ6`): because this router is merged alongside `build_hub_router`,
+/// it enforces its own fail-closed loopback peer check using `PeerIpOverride` or
+/// `ConnectInfo<SocketAddr>` with `crate::core::remote_auth::is_loopback_ip`:
+/// - Any non-loopback peer (LAN, Tailscale, public IP) or missing peer info MUST return
+///   `403 Forbidden` without firing `trigger`.
+/// - A loopback peer (`127.0.0.1` / `::1`) fires `trigger` and returns `2xx` JSON.
+pub fn hub_shutdown_router(_trigger: Arc<tokio::sync::Notify>) -> axum::Router {
+    todo!("implement hub_shutdown_router")
 }
 
 /// Executes the Hub stop workflow against `args` and returns a structured [`StopReport`].
