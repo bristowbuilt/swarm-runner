@@ -9,16 +9,38 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Target extracted from a Windows npm/yarn/pnpm `.cmd`/`.bat` shim line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dp0Target {
+    /// A Node.js script entrypoint (`.js`/`.mjs`/`.cjs`) with optional leading Node flags.
+    NodeScript {
+        flags: Vec<String>,
+        rel_path: String,
+    },
+    /// A native Windows executable (`.exe`) invoked directly without `cmd.exe` or Node.
+    NativeExe {
+        rel_path: String,
+        prefix_args: Vec<String>,
+    },
+}
+
 /// Returns true when `path` has a Windows batch script extension (`.cmd` or `.bat`).
-pub(super) fn is_windows_batch_script(path: &Path) -> bool {
+pub fn is_windows_batch_script(path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
 }
 
-/// If `shim_path` is a Windows npm/yarn/pnpm `.cmd`/`.bat` shim launching a `.js`/`.mjs`/`.cjs`
-/// entrypoint via Node, resolves it directly to `(node_executable, [flags..., script_path])`.
-pub(super) fn resolve_windows_cmd_shim<F>(
+/// Extracts a `%dp0%` / `%~dp0` Node script (`.js`/`.mjs`/`.cjs`) or native executable (`.exe`)
+/// target from a single `.cmd`/`.bat` shim line, ignoring `REM`/`::` comments and `IF EXIST`
+/// guards.
+pub fn extract_dp0_target_from_line(_line: &str) -> Option<Dp0Target> {
+    todo!("extract %dp0% / %~dp0 .exe or .js/.mjs/.cjs target from Windows cmd shim line")
+}
+
+/// If `shim_path` is a Windows npm/yarn/pnpm `.cmd`/`.bat` shim launching either a native `.exe`
+/// or a `.js`/`.mjs`/`.cjs` entrypoint via Node, resolves it directly to `(program, prefix_args)`.
+pub fn resolve_windows_cmd_shim<F>(
     shim_path: &Path,
     find_node: F,
 ) -> Option<(PathBuf, Vec<OsString>)>

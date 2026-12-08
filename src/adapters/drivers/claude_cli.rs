@@ -250,6 +250,32 @@ fn claude_keeps_api_key(
     Ok(billing.is_none() && no_subscription)
 }
 
+/// Prepared Claude CLI invocation with bounded argv, resolved executable path, and stdin payload.
+#[derive(Debug)]
+pub struct PreparedClaudeCommand {
+    /// Configured `tokio::process::Command` with piped stdin and bounded argv (`< 2 KB`).
+    pub command: Command,
+    /// Exact executable path resolved for spawning (used in spawn-failure diagnostics).
+    pub resolved_program: PathBuf,
+    /// Prompt payload to write to the child's stdin before flushing and closing stdin.
+    pub stdin_payload: String,
+    /// Optional scoped file containing `req.system_prompt` passed via `--append-system-prompt-file`.
+    pub system_prompt_file: Option<PathBuf>,
+}
+
+/// Prepares a bounded-argv Claude CLI command, writing any non-empty `req.system_prompt` to a
+/// scoped file (`--append-system-prompt-file <path>`) or folding it into stdin and returning the
+/// user prompt in `stdin_payload` so neither prompt is ever placed on argv.
+pub fn prepare_claude_command(
+    req: &TurnRequest,
+    mcp_config_path: &Path,
+    hub_home: &Path,
+    keep_api_key: bool,
+) -> std::io::Result<PreparedClaudeCommand> {
+    let _ = (req, mcp_config_path, hub_home, keep_api_key);
+    todo!("build bounded-argv Claude command with system-prompt file and stdin payload")
+}
+
 /// `keep_api_key`: Claude Code said no subscription is signed in, so a saved key is what it
 /// runs on. Otherwise (a subscription, or no clear answer) the key is left out, so nothing is
 /// billed per use without that being certain.

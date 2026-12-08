@@ -12,9 +12,8 @@ use uuid::Uuid;
 use crate::core::providers::windows_executable_candidates;
 use crate::core::service::augment_path_for_platform;
 
-#[cfg(any(windows, test))]
 #[path = "win_cmd_shim.rs"]
-mod win_cmd_shim;
+pub mod win_cmd_shim;
 #[path = "win_compat.rs"]
 mod win_compat;
 pub use win_compat::{canonicalize, shell_program};
@@ -302,6 +301,13 @@ pub fn configure_background_tokio_command(
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
+}
+
+/// Formats a spawn failure message naming both `program` and `resolved_path`
+/// (`failed to spawn <program> (resolved: <path>): <err>`) without masking OS error details.
+pub fn format_spawn_error(program: &str, resolved_path: &Path, err: &std::io::Error) -> String {
+    let _ = (program, resolved_path, err);
+    todo!("format spawn error with resolved executable path")
 }
 
 /// Builds a background `std::process::Command` with Windows `PATHEXT`/`.cmd`/`.bat` shim
