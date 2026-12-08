@@ -475,6 +475,7 @@ async function loadDiagnostics({ silent = false } = {}) {
     }
   }
   updateSettingsBehindBadge();
+  syncDesktopUi();
   if ($('settings-modal').classList.contains('open') && settingsTab === 'diagnostics') {
     renderDiagnosticsTab();
   }

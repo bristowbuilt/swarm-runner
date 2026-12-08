@@ -6,7 +6,10 @@ function renderRemoteTab() {
     return;
   }
   const rs = remoteSettings;
-  const isWin = isWindowsClient() || /^[a-zA-Z]:[\\/]/.test(String(rs.config_path || ''));
+  const cfgPath = String(rs.config_path || '').trim();
+  const isWin = cfgPath
+    ? isWindowsPath(cfgPath)
+    : (diagnosticsReport ? isWindowsDiagnostics(diagnosticsReport) : isWindowsClient());
   const enabled = Boolean(rs.enabled);
   const modeLabel = enabled ? 'remote enabled' : 'localhost only';
   const modeCls = enabled ? 'ok' : 'mut';
@@ -185,7 +188,7 @@ function renderDiagnosticsTab() {
     : (su.desktop_app_installed ? 'Swarm Runner.app installed' : 'CLI daemon only');
   const buildActionsHtml = isWin
     ? `<div class="self-update-actions">
-        <span style="font-size:12px;color:var(--fg-soft)">Embedded Hub runs in-process over WebView2. Use the tray icon to reload or quit Swarm Runner.</span>
+        <span style="font-size:12px;color:var(--fg-soft)">${isDesktopApp() ? 'Embedded Hub runs in-process over WebView2. Use the tray icon to reload or quit Swarm Runner.' : 'Embedded Hub runs in-process on the Windows host (no background service required). Restart Swarm Runner on the host to apply updates.'}</span>
       </div>`
     : `<div class="self-update-actions">
         <button type="button" class="btn primary sm" id="system-update-restart-btn" ${updateDisabledReason ? `disabled title="${esc(updateDisabledReason)}"` : ''}>${selfUpdateState.running ? 'Updating…' : 'Update &amp; Restart'}</button>

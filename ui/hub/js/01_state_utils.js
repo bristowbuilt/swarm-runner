@@ -66,16 +66,25 @@ function isWindowsClient() {
   return /Win/i.test(plat);
 }
 
+function isWindowsPath(p) {
+  const s = String(p || '').trim();
+  return /^[a-zA-Z]:[\\/]/.test(s) || /^\\\\[^\\]/.test(s) || /\.exe$/i.test(s);
+}
+
 function isWindowsDiagnostics(d) {
-  if (isWindowsClient()) return true;
-  const home = String((d && d.hub_home) || '');
-  const bin = String((d && d.binary_path) || '');
-  return /^[a-zA-Z]:[\\/]/.test(home) || /^[a-zA-Z]:[\\/]/.test(bin) || /\.exe$/i.test(bin);
+  const home = String((d && d.hub_home) || '').trim();
+  const bin = String((d && d.binary_path) || '').trim();
+  if (home || bin) {
+    return isWindowsPath(home) || isWindowsPath(bin);
+  }
+  return isWindowsClient();
 }
 
 function syncDesktopUi() {
   const desktop = isDesktopApp();
-  const win = isWindowsClient();
+  const win = typeof diagnosticsReport !== 'undefined' && diagnosticsReport
+    ? isWindowsDiagnostics(diagnosticsReport)
+    : isWindowsClient();
   const browseBtn = $('browse-repo-btn');
   const submitBtn = $('submit-add-repo');
   const pathInput = $('add-repo-path');
