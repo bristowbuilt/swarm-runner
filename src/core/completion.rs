@@ -672,6 +672,73 @@ fn collect_l3_gaps(specs: &[PddSpec], min_kill: Option<u8>) -> Vec<String> {
         .collect()
 }
 
+/// Classification of running a PDD spec `build_command` or `test_command`.
+///
+/// Separates genuine test/build failures (`TestFailed`) from non-runnable commands
+/// (`CommandNotRunnable`, such as exit `126`/`127`/`9009`, spawn errors, or shell
+/// command-not-found diagnostics) so missing tools or typos never pass `lock_spec`
+/// as proof that tests fail against outlines.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SpecCommandOutcome {
+    /// Command ran and exited with status `0`.
+    Passed,
+    /// Command ran and exited non-zero without indicating a missing or non-runnable command.
+    TestFailed,
+    /// Command could not execute (spawn failure, exit 126/127/9009, or shell not-found output).
+    CommandNotRunnable { code: Option<i32>, reason: String },
+}
+
+/// Classifies the outcome of a PDD spec command from its exit code (`None` on spawn error or
+/// signal termination) and combined stdout/stderr tail.
+pub fn classify_command_outcome(exit_code: Option<i32>, output_tail: &str) -> SpecCommandOutcome {
+    let _ = (exit_code, output_tail);
+    todo!("implement classify_command_outcome")
+}
+
+/// Returns `(program, args)` for executing a PDD spec command on the target OS.
+///
+/// - Unix (`is_windows == false`): `("sh", ["-c", command])`.
+/// - Windows (`is_windows == true`): `("cmd.exe", ["/d", "/s", "/c", command])` so native
+///   `PATHEXT` resolution (`.exe`/`.cmd`/`.bat`) and paths with spaces work as in a Windows
+///   terminal.
+pub fn spec_command_program_and_args(command: &str, is_windows: bool) -> (String, Vec<String>) {
+    let _ = (command, is_windows);
+    todo!("implement spec_command_program_and_args")
+}
+
+/// Augments a Windows `PATH` for spec command execution, ensuring Node (`<program_files>\nodejs`,
+/// defaulting to `C:\Program Files\nodejs`), Git (`<program_files>\Git\cmd`), npm (`<appdata>\npm`),
+/// Cargo (`<home>\.cargo\bin`), Bun (`<home>\.bun\bin`), and local (`<home>\.local\bin`) entries
+/// are present, deduplicated case-insensitively, separated by `;`, and idempotent.
+pub fn augment_windows_spec_path(
+    current_path: &str,
+    home_dir: Option<&str>,
+    appdata_dir: Option<&str>,
+    program_files: Option<&str>,
+) -> String {
+    let _ = (current_path, home_dir, appdata_dir, program_files);
+    todo!("implement augment_windows_spec_path")
+}
+
+/// Transparent completion-gate summary surfaced on run progress/summary views so runs closed
+/// via `[gate-override: ...]` are never indistinguishable from clean gate passes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionSummary {
+    /// True when the completion ledger records a non-empty `gate_override_reason`.
+    pub gate_overridden: bool,
+    /// Trimmed override justification recorded on the ledger, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_override_reason: Option<String>,
+    /// Human-readable one-line summary flagging any gate override and its reason.
+    pub summary_line: String,
+}
+
+/// Derives a [`CompletionSummary`] from a run's persisted [`VerificationLedger`].
+pub fn summarize_completion(ledger: &VerificationLedger) -> CompletionSummary {
+    let _ = ledger;
+    todo!("implement summarize_completion")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
