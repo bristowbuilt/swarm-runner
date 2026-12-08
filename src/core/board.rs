@@ -166,13 +166,6 @@ pub enum StallDiagnosis {
     },
     /// Coordinator has unread posts past its `last_read_seq` while everyone is idle.
     CoordinatorUnread { unread_seqs: Vec<Seq> },
-    /// Run paused after consecutive process spawn failures; never misreported as `GlobalIdle`.
-    SpawnBlocked {
-        member: MemberName,
-        program_path: String,
-        error: String,
-        failures: u32,
-    },
     /// Everyone is waiting/stopped with no `[done]` and no obvious single unanswered mention.
     GlobalIdle { head_seq: Seq },
 }
@@ -263,11 +256,8 @@ pub fn stall_report(
     } else {
         diagnose_all_parked(members, &live, posts)
     };
-    // A finished or spawn-blocked run has nobody left to nudge.
-    let stuck = if matches!(
-        swarm,
-        StallDiagnosis::Completed | StallDiagnosis::SpawnBlocked { .. }
-    ) {
+    // A finished run has nobody left to nudge.
+    let stuck = if matches!(swarm, StallDiagnosis::Completed) {
         Vec::new()
     } else {
         live.iter()
@@ -294,18 +284,6 @@ fn diagnose_all_parked(
     }) && last_coord_done.seq == head_seq
     {
         return StallDiagnosis::Completed;
-    }
-
-    // A run paused on repeated spawn failures must never downgrade to `NoWorkers` or `GlobalIdle`.
-    if let Some(last_non_stall) = posts.iter().rev().find(|p| !p.signals.is_stall())
-        && let Some(snap) = parse_spawn_blocked_post(&last_non_stall.text)
-    {
-        return StallDiagnosis::SpawnBlocked {
-            member: snap.member,
-            program_path: snap.program_path,
-            error: snap.error,
-            failures: snap.failures,
-        };
     }
 
     if !live.iter().any(|m| !m.name.is_coordinator()) {
@@ -456,20 +434,10 @@ impl SpawnFailureTracker {
         classify_spawn_failure_threshold(failures, eff_threshold)
     }
 
-    pub fn consecutive_failures_for(&self, member: &MemberName) -> u32 {
-        self.per_member_failures.get(member).copied().unwrap_or(0)
-    }
-
     pub fn is_blocked(&self) -> bool {
         let eff = self.threshold.max(1);
         self.consecutive_spawn_failures >= eff
             || self.per_member_failures.values().any(|&c| c >= eff)
-    }
-
-    pub fn blocked_snapshot(&self) -> Option<&SpawnFailureSnapshot> {
-        self.is_blocked()
-            .then_some(self.last_failure.as_ref())
-            .flatten()
     }
 
     pub fn claim_escalation_once(&mut self) -> Option<SpawnFailureSnapshot> {
@@ -490,40 +458,4 @@ pub fn format_spawn_blocked_summary(snapshot: &SpawnFailureSnapshot) -> String {
         "{SPAWN_BLOCKED_MARKER} Paused after {} consecutive spawn failures for {} (program: {}) — error: {}",
         snapshot.failures, snapshot.member, snapshot.program_path, snapshot.error
     )
-}
-
-/// Parses a canonical spawn-blocked summary or escalation post back into a [`SpawnFailureSnapshot`].
-pub fn parse_spawn_blocked_post(text: &str) -> Option<SpawnFailureSnapshot> {
-    let idx = text.find(SPAWN_BLOCKED_MARKER)?;
-    let rest = text[idx + SPAWN_BLOCKED_MARKER.len()..].trim();
-    let rest = rest.strip_prefix("Paused after ")?;
-    let (failures_raw, rest) = rest.split_once(" consecutive spawn failures for ")?;
-    let failures = failures_raw.trim().parse::<u32>().ok()?;
-    let (member_raw, rest) = rest.split_once(" (program: ")?;
-    let member = MemberName::parse_any(member_raw.trim()).ok()?;
-    let (program_path, error) = rest.split_once(") — error: ")?;
-    Some(SpawnFailureSnapshot {
-        member,
-        program_path: program_path.to_owned(),
-        error: error.to_owned(),
-        failures,
-    })
-}
-
-/// Pure deterministic stall detector aware of an in-memory [`SpawnFailureTracker`].
-pub fn diagnose_stall_with_spawn_state(
-    members: &[MemberRecord],
-    posts: &[BoardPost],
-    recently_active: &BTreeSet<MemberName>,
-    spawn_tracker: Option<&SpawnFailureTracker>,
-) -> StallDiagnosis {
-    if let Some(snap) = spawn_tracker.and_then(SpawnFailureTracker::blocked_snapshot) {
-        return StallDiagnosis::SpawnBlocked {
-            member: snap.member.clone(),
-            program_path: snap.program_path.clone(),
-            error: snap.error.clone(),
-            failures: snap.failures,
-        };
-    }
-    diagnose_stall_with_active(members, posts, recently_active)
 }

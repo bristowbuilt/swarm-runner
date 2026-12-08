@@ -415,6 +415,24 @@ fn is_resumable_run_status(status: &str) -> bool {
     matches!(status, "interrupted" | "paused")
 }
 
+fn format_paused_run_subtitle(summary: &str) -> String {
+    let line = summary.lines().next().unwrap_or("").trim();
+    if line.is_empty() {
+        return "Paused — fix the tool or PATH, then click to resume.".to_owned();
+    }
+    let stripped = line.strip_prefix("[spawn-blocked]").map_or(line, str::trim);
+    if let Some((_, rest)) = stripped.split_once("(program: ")
+        && let Some((program_path, err)) = rest.split_once(") — error: ")
+    {
+        return format!(
+            "Paused — can't start {} ({})",
+            program_path.trim(),
+            err.trim()
+        );
+    }
+    stripped.to_owned()
+}
+
 fn collect_interrupted_run_cards(
     repo: &RegisteredRepo,
     store: &AdvisorStore,
@@ -430,11 +448,7 @@ fn collect_interrupted_run_cards(
     {
         let is_paused = run.status == "paused";
         let subtitle = if is_paused {
-            if run.summary.trim().is_empty() {
-                "Paused — fix the CLI or PATH, then click to resume.".to_owned()
-            } else {
-                truncate_chars(run.summary.lines().next().unwrap_or(""), 120)
-            }
+            format_paused_run_subtitle(&run.summary)
         } else {
             "Interrupted by restart — board & worktrees preserved. Click to resume.".to_owned()
         };

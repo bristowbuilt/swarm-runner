@@ -92,11 +92,13 @@ pub(crate) fn run_shell_within_limit(
     let dir = strip_verbatim_disk_prefix(dir.to_path_buf());
     let mut cmd = Command::new(crate::adapters::platform::shell_program());
     cmd.arg("-c").arg(command).current_dir(&dir);
+    crate::adapters::platform::apply_windows_shell_env(&mut cmd);
+    crate::adapters::platform::configure_background_command(&mut cmd);
     worktree_cache::apply_build_cache_env(&mut cmd, Some(cache), &dir);
     output_within(&mut cmd, limit, check_gets_own_group())
 }
 
-fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
+pub(crate) fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
     std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut pipe) = pipe {

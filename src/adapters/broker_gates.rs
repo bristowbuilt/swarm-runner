@@ -14,8 +14,7 @@ use crate::core::check_mode::CheckMode;
 use crate::core::completion::{
     BuilderTip, CompletionGateContext, CompletionGateResult, PddVerificationUpdate, QaSignOff,
     SpecCommandOutcome, VerificationLedger, apply_pdd_verification, approved_commits,
-    augment_windows_spec_path, classify_command_outcome, evaluate_completion_gate,
-    is_independent_qa_role, spec_command_program_and_args,
+    classify_command_outcome, evaluate_completion_gate, is_independent_qa_role,
 };
 use crate::core::error::CoreError;
 use crate::core::mentions::parse_post_signals;
@@ -757,109 +756,16 @@ fn is_ui_file(path: &str) -> bool {
 /// Most of a command's output a refusal quotes; enough to show the failing lines.
 const OUTPUT_TAIL_BYTES: usize = 3000;
 
-fn drain_pipe<R: std::io::Read + Send + 'static>(
-    pipe: Option<R>,
-) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    })
-}
-
-/// Runs `command` natively via `cmd.exe /d /s /c` on Windows with an augmented `PATH` (Node, npm,
-/// Git, Cargo, Bun) and `CommandExt::raw_arg` so quoted paths containing spaces work verbatim.
-fn run_windows_spec_within_limit(
-    command: &str,
-    dir: &Path,
-    cache: &CacheConfig,
-    limit: Option<Duration>,
-) -> std::io::Result<Option<std::process::Output>> {
-    use std::process::{Command, Output, Stdio};
-    use std::time::Instant;
-
-    let (program, args) = spec_command_program_and_args(command, true);
-    let cwd = crate::adapters::platform::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
-    let mut cmd = Command::new(&program);
-    if let Some((_, flags)) = args.split_last() {
-        cmd.args(flags);
-    }
-    // Wrap in outer quotes so `cmd.exe /d /s /c` strips the outer pair and executes `command`
-    // verbatim without Rust's standard `\"` escaping corrupting quoted paths with spaces.
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::raw_arg(&mut cmd, format!("\"{command}\""));
-    #[cfg(not(windows))]
-    cmd.arg(command);
-    cmd.current_dir(&cwd);
-
-    let current_path = std::env::var("PATH").unwrap_or_default();
-    let home = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .ok();
-    let appdata = std::env::var("APPDATA").ok();
-    let program_files = std::env::var("ProgramFiles")
-        .or_else(|_| std::env::var("PROGRAMFILES"))
-        .ok();
-    let augmented_path = augment_windows_spec_path(
-        &current_path,
-        home.as_deref(),
-        appdata.as_deref(),
-        program_files.as_deref(),
-    );
-    cmd.env("PATH", augmented_path);
-    if std::env::var_os("PATHEXT").is_none_or(|v| v.to_string_lossy().trim().is_empty()) {
-        cmd.env(
-            "PATHEXT",
-            ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC",
-        );
-    }
-    worktree_cache::apply_build_cache_env(&mut cmd, Some(cache), &cwd);
-    crate::adapters::platform::configure_background_command(&mut cmd);
-
-    let Some(limit) = limit else {
-        return cmd.output().map(Some);
-    };
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let stdout = drain_pipe(child.stdout.take());
-    let stderr = drain_pipe(child.stderr.take());
-    let deadline = Instant::now() + limit;
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(Some(Output {
-                status,
-                stdout: stdout.join().unwrap_or_default(),
-                stderr: stderr.join().unwrap_or_default(),
-            }));
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(None);
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// Exit code (`None` on signal termination) and output tail of `command` run in `workspace`;
-/// `Err` with a reason when it could not start or was stopped at `limit`.
+/// Exit code (`None` on signal termination) and output tail of `command` run in `workspace` via
+/// the single `sh` runner; `Err` with `"command could not run ..."` when spawning fails (mapped
+/// before [`classify_command_outcome`]) or when stopped at `limit`.
 fn run_spec_command(
     command: &str,
     workspace: &Path,
     cache: &CacheConfig,
     limit: Option<Duration>,
 ) -> Result<(Option<i32>, String), String> {
-    let raw = if cfg!(windows) {
-        run_windows_spec_within_limit(command, workspace, cache, limit)
-    } else {
-        run_shell_within_limit(command, workspace, cache, limit)
-    };
-    let out = raw
+    let out = run_shell_within_limit(command, workspace, cache, limit)
         .map_err(|e| format!("command could not run (`{command}`): {e}"))?
         .ok_or_else(|| {
             format!(

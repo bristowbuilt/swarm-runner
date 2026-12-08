@@ -22,7 +22,7 @@ use crate::core::providers::ProviderId;
 
 #[path = "jigs_exec.rs"]
 mod jigs_exec;
-pub(crate) use jigs_exec::{CHECK_TIMED_OUT_EXIT, check_timeout, run_shell_within_limit};
+pub(crate) use jigs_exec::{CHECK_TIMED_OUT_EXIT, check_timeout, drain, run_shell_within_limit};
 
 /// Wurkshop-compatible 3-way exit semantics:
 /// `Pass` (0), `CodeFailure` (1 — agent fixes), `MissingTool` (2 — escalate to owner).
@@ -615,8 +615,7 @@ mod doctor_preflight_tests {
             check.required_for
         );
         assert!(
-            check.required_for.contains("spawn preflight failed")
-                && check.required_for.contains("Fix:"),
+            check.required_for.contains("can't start") && check.required_for.contains("Fix:"),
             "doctor line must include failure reason and fix hint: {}",
             check.required_for
         );

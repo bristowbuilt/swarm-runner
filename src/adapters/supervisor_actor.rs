@@ -10,7 +10,6 @@ use crate::adapters::broker::SwarmBroker;
 use crate::adapters::drivers::{ActivityEvent, TurnExecutor, TurnRequest};
 use crate::adapters::provider::ProviderError;
 use crate::core::board::{BoardPost, SpawnFailureAction, format_spawn_blocked_summary};
-use crate::core::escalation::EscalationCategory;
 use crate::core::packs::{PromptInputs, compose_worker_prompt};
 use crate::core::types::{MemberName, MemberState, RoleId, Seq};
 
@@ -238,12 +237,10 @@ async fn run_member_loop_inner<E: TurnExecutor>(
                                     MemberState::Waiting,
                                     Some(summary.clone()),
                                 );
-                                let _ = ctx.broker.request_escalation(
+                                let _ = ctx.broker.post_message(
                                     &MemberName::coordinator(),
-                                    EscalationCategory::UnrecoverableFailure,
-                                    &summary,
-                                    Some(&details),
                                     Some("main"),
+                                    &format!("{summary}\n{details}"),
                                 );
                                 guard.signal_paused(snap);
                             } else {

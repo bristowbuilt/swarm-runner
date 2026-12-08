@@ -91,44 +91,78 @@ pub fn user_local_appdata_dir() -> Option<PathBuf> {
 }
 
 /// Pure-inputs helper that augments `PATH` for the requested platform, including
-/// `%APPDATA%\npm` in the Windows input `PATH` before calling [`augment_path_for_platform`].
+/// `%APPDATA%\npm`, Node (`<ProgramFiles>\nodejs`), and Git (`<ProgramFiles>\Git\cmd`) on Windows.
 pub fn augment_path_with_windows_appdata(
     current_path: &str,
     home_dir: Option<&str>,
     appdata_dir: Option<&str>,
     is_windows: bool,
 ) -> String {
-    if is_windows {
-        let mut effective = current_path.to_owned();
-        if let Some(appdata) = appdata_dir.map(str::trim).filter(|s| !s.is_empty()) {
-            let npm_dir = format!(r"{}\npm", appdata.trim_end_matches(['\\', '/']));
-            if !effective.trim().is_empty() {
-                effective.push(';');
-            }
-            effective.push_str(&npm_dir);
-        }
-        augment_path_for_platform(&effective, home_dir.unwrap_or(""), true)
-    } else {
-        match home_dir.map(str::trim).filter(|s| !s.is_empty()) {
+    augment_path_with_windows_dirs(current_path, home_dir, appdata_dir, None, is_windows)
+}
+
+fn augment_path_with_windows_dirs(
+    current_path: &str,
+    home_dir: Option<&str>,
+    appdata_dir: Option<&str>,
+    program_files: Option<&str>,
+    is_windows: bool,
+) -> String {
+    if !is_windows {
+        return match home_dir.map(str::trim).filter(|s| !s.is_empty()) {
             Some(home) => augment_path_for_platform(current_path, home, false),
             None => current_path.to_owned(),
-        }
+        };
     }
+    let pf = program_files
+        .map(|s| s.trim().trim_end_matches(['\\', '/']))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(r"C:\Program Files");
+    let mut parts: Vec<String> = Vec::new();
+    if !current_path.trim().is_empty() {
+        parts.push(current_path.to_owned());
+    }
+    if let Some(appdata) = appdata_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!(r"{}\npm", appdata.trim_end_matches(['\\', '/'])));
+    }
+    parts.push(format!(r"{pf}\nodejs"));
+    parts.push(format!(r"{pf}\Git\cmd"));
+    augment_path_for_platform(&parts.join(";"), home_dir.unwrap_or(""), true)
 }
 
 /// Augments `current_path` for the host OS using [`user_home_dir`] and (on Windows)
-/// `%APPDATA%\npm`.
+/// `%APPDATA%\npm` and `%ProgramFiles%` (Node, Git).
 pub fn augment_path_for_current_platform(current_path: &str) -> String {
     let home = user_home_dir();
     let appdata = user_appdata_dir();
+    let pf = windows_env_dir("ProgramFiles").or_else(|| windows_env_dir("PROGRAMFILES"));
     let home_str = home.as_ref().map(|p| p.to_string_lossy());
     let appdata_str = appdata.as_ref().map(|p| p.to_string_lossy());
-    augment_path_with_windows_appdata(
+    let pf_str = pf.as_ref().map(|p| p.to_string_lossy());
+    augment_path_with_windows_dirs(
         current_path,
         home_str.as_deref(),
         appdata_str.as_deref(),
+        pf_str.as_deref(),
         cfg!(windows),
     )
+}
+
+/// Applies augmented Windows `PATH` (Node, Git, npm, Cargo, Bun) and default `PATHEXT` to `cmd`.
+pub fn apply_windows_shell_env(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC";
+        let path = augment_path_for_current_platform(&std::env::var("PATH").unwrap_or_default());
+        if !path.is_empty() {
+            cmd.env("PATH", path);
+        }
+        if std::env::var_os("PATHEXT").is_none_or(|v| v.to_string_lossy().trim().is_empty()) {
+            cmd.env("PATHEXT", DEFAULT_PATHEXT);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
 }
 
 /// Returns true when `path` is a regular executable file on this platform.
