@@ -116,8 +116,22 @@ impl SwarmBroker {
 
     /// Atomically appends a single ticket to the run's stored tickets under the store lock so
     /// concurrent worker ticket transitions (`builders`, `reviewers`, `merged_sha`) are preserved.
-    pub fn append_ticket(&self, _ticket: Ticket) -> Result<Vec<Ticket>, BrokerError> {
-        todo!("atomically append ticket to stored run tickets under store lock")
+    pub fn append_ticket(&self, ticket: Ticket) -> Result<Vec<Ticket>, BrokerError> {
+        let guard = self.lock_store()?;
+        let mode = match guard.get_meta(WORKFLOW_MODE_META_KEY)? {
+            Some(raw) => serde_json::from_str(&raw).unwrap_or(WorkflowMode::Standard),
+            None => WorkflowMode::Standard,
+        };
+        let mut tickets = Self::tickets_in(&guard, mode)?;
+        if tickets.iter().any(|existing| existing.id == ticket.id) {
+            return Err(BrokerError::Core(CoreError::InvalidConfig(format!(
+                "ticket '{}' already exists in this run",
+                ticket.id
+            ))));
+        }
+        tickets.push(ticket);
+        Self::save_tickets_in(&guard, &tickets)?;
+        Ok(tickets)
     }
 
     pub(super) fn save_tickets_in(

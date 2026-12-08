@@ -203,7 +203,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
     }
 }
 
-fn spawn_linear_launch_sync<E: TurnExecutor + 'static>(
+pub(super) fn spawn_linear_launch_sync<E: TurnExecutor + 'static>(
     hub: Arc<SwarmHub<E>>,
     repo_id: String,
     run_id: String,
@@ -211,6 +211,9 @@ fn spawn_linear_launch_sync<E: TurnExecutor + 'static>(
     brief_ids: Vec<String>,
     summary: &'static str,
 ) {
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
     tokio::spawn(async move {
         hub.sync_linear_lifecycle_for_run(
             &repo_id,

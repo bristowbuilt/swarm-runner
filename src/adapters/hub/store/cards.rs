@@ -294,6 +294,25 @@ impl AdvisorStore {
         Ok(brief)
     }
 
+    pub fn mark_brief_launched(
+        &self,
+        brief_id: &str,
+        run_id: &str,
+    ) -> Result<BriefProposal, HubError> {
+        let mut brief = self.get_brief_proposal(brief_id)?;
+        brief.status = BriefStatus::Launched;
+        brief.launched_run_id = Some(run_id.to_owned());
+        let status_str = serde_json::to_string(&brief.status)?;
+        let changed = self.conn.execute(
+            "UPDATE brief_proposals SET status = ?1, launched_run_id = ?2 WHERE id = ?3",
+            params![status_str, run_id, brief_id],
+        )?;
+        if changed == 0 {
+            return Err(HubError::BriefNotFound(brief_id.to_owned()));
+        }
+        Ok(brief)
+    }
+
     pub fn dismiss_brief(&self, brief_id: &str) -> Result<BriefProposal, HubError> {
         let mut brief = self.get_brief_proposal(brief_id)?;
         if !can_dismiss_brief(brief.status) {

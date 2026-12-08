@@ -107,6 +107,7 @@ async fn handle_advisor_tool_call<E: TurnExecutor + 'static>(
         "escalate_to_user" => advisor_mcp_escalations::tool_escalate_to_user(hub, repo_id, &args),
         "raise_decision" => advisor_mcp_escalations::tool_raise_decision(hub, repo_id, &args),
         "swarm_control" => tool_swarm_control(hub, repo_id, &args),
+        "add_ticket_to_batch" => tool_add_ticket_to_batch(hub, repo_id, &args),
         "impact_scan" => tool_impact_scan(hub, repo_id, &args),
         "dispatch_mechanic" => {
             advisor_mcp_mechanic::tool_dispatch_mechanic(hub, repo_id, &args).await
@@ -459,6 +460,46 @@ fn tool_swarm_control<E: TurnExecutor + 'static>(
     }
 }
 
+fn tool_add_ticket_to_batch<E: TurnExecutor + 'static>(
+    hub: &Arc<SwarmHub<E>>,
+    repo_id: &str,
+    args: &Value,
+) -> Result<Value, HubError> {
+    let brief_id = args
+        .get("brief_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| HubError::BatchAddInvalid("missing 'brief_id' argument".to_owned()))?;
+    let depends_on = match args.get("depends_on") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) => {
+            let mut deps = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(s) = item.as_str() else {
+                    return Err(HubError::BatchAddInvalid(
+                        "'depends_on' entries must be strings".to_owned(),
+                    ));
+                };
+                deps.push(s.to_owned());
+            }
+            Some(deps)
+        }
+        Some(_) => {
+            return Err(HubError::BatchAddInvalid(
+                "'depends_on' must be an array of strings".to_owned(),
+            ));
+        }
+    };
+    let Some(active) = hub.active_swarm(repo_id) else {
+        return Err(HubError::BatchAddConflict(
+            "No batch is currently running for this repository, so this brief cannot be added mid-run. You can queue it for the next run or launch it directly.".to_owned(),
+        ));
+    };
+    let added = hub.add_ticket_to_running_batch(repo_id, &active.run_id, brief_id, depends_on)?;
+    Ok(serde_json::to_value(added)?)
+}
+
 fn tool_impact_scan<E: TurnExecutor + 'static>(
     hub: &Arc<SwarmHub<E>>,
     repo_id: &str,
@@ -575,12 +616,32 @@ pub fn advisor_tool_definitions() -> Value {
                 "required": ["action"]
             }
         },
+        add_ticket_to_batch_tool_definition(),
         impact_scan_tool_definition(),
         advisor_mcp_integrations::integrations_status_tool_definition()
     ]));
     let with_mech = advisor_mcp_mechanic::append_mechanic_tool_definitions(base);
     let with_gh = advisor_mcp_github::append_github_tool_definitions(with_mech);
     advisor_mcp_linear::append_linear_tool_definitions(with_gh)
+}
+
+fn add_ticket_to_batch_tool_definition() -> Value {
+    json!({
+        "name": "add_ticket_to_batch",
+        "description": "Append a compatible pending brief proposal as a new ticket to this repository's currently running Batch mid-run (or return a plain-words refusal offering to queue for the next run).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "brief_id": { "type": "string", "description": "Pending brief proposal ID to append to the running Batch." },
+                "depends_on": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional existing ticket IDs (e.g. 't1') or brief IDs in the running Batch that this ticket waits on before merging."
+                }
+            },
+            "required": ["brief_id"]
+        }
+    })
 }
 
 fn impact_scan_tool_definition() -> Value {

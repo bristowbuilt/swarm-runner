@@ -526,6 +526,7 @@ fn hub_err_response(err: &HubError) -> Response {
         | HubError::SelfUpdateConflict(_)
         | HubError::BatchAddConflict(_) => StatusCode::CONFLICT,
         HubError::Core(_)
+        | HubError::BatchAddInvalid(_)
         | HubError::SelfUpdateInvalid(_)
         | HubError::InvalidPath(_)
         | HubError::Json(_)
@@ -781,6 +782,25 @@ fn run_routes<E: TurnExecutor + 'static>() -> Router<Arc<SwarmHub<E>>> {
             "/api/repos/{repo_id}/runs/{run_id}/resume",
             post(resume_run::<E>),
         )
+        .route(
+            "/api/repos/{repo_id}/runs/{run_id}/tickets",
+            post(add_run_ticket::<E>),
+        )
+}
+
+#[derive(Deserialize)]
+struct AddRunTicketReq {
+    brief_id: String,
+    #[serde(default)]
+    depends_on: Option<Vec<String>>,
+}
+
+async fn add_run_ticket<E: TurnExecutor + 'static>(
+    State(hub): State<Arc<SwarmHub<E>>>,
+    Path((repo_id, run_id)): Path<(String, String)>,
+    Json(body): Json<AddRunTicketReq>,
+) -> Response {
+    json_or_err(hub.add_ticket_to_running_batch(&repo_id, &run_id, &body.brief_id, body.depends_on))
 }
 
 async fn run_progress<E: TurnExecutor + 'static>(

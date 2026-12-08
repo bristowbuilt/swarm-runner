@@ -81,6 +81,9 @@ pub enum HubError {
     #[error("{0}")]
     BatchAddConflict(String),
 
+    #[error("{0}")]
+    BatchAddInvalid(String),
+
     #[error("self-update unavailable: {0}")]
     SelfUpdateInvalid(String),
 
