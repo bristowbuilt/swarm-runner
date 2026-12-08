@@ -5,7 +5,7 @@
 //! `<hub_home>/remote.json` (default `~/.swarm-runner/remote.json`) with
 //! atomic writes and `0o600` Unix permissions — NEVER inside git repositories.
 
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::fs;
 use std::io::Write;
 use std::net::{IpAddr, UdpSocket};
@@ -374,6 +374,7 @@ fn read_remote_config_raw(path: &Path) -> Result<RemoteAccessConfig, RemoteAuthE
 fn generate_random_hex_secret() -> String {
     #[cfg(unix)]
     {
+        use std::fmt::Write as _;
         use std::io::Read;
         if let Ok(mut f) = fs::File::open("/dev/urandom") {
             let mut buf = [0u8; 32];
