@@ -446,13 +446,13 @@ fn inv_g5_run_progress_surfaces_gate_override_reason() {
 #[cfg(windows)]
 #[test]
 fn windows_spec_runner_executes_cmd_shim_and_npm_without_127() {
+    const PASS_SHIM: &str = "@echo off\r\necho shim-ok\r\nexit /b 0\r\n";
     let fix = setup_broker();
     let (coord, qa) = (MemberName::coordinator(), member("qa-1"));
-    fs::write(
-        fix.repo.join("pass-shim.cmd"),
-        "@echo off\r\necho shim-ok\r\nexit /b 0\r\n",
-    )
-    .expect("pass-shim.cmd");
+    let spaced_dir = fix.repo.join("tool dir");
+    fs::create_dir_all(&spaced_dir).expect("mkdir tool dir");
+    fs::write(fix.repo.join("pass-shim.cmd"), PASS_SHIM).expect("pass-shim.cmd");
+    fs::write(spaced_dir.join("pass-shim.cmd"), PASS_SHIM).expect("spaced pass-shim.cmd");
     fs::write(
         fix.repo.join("fail-shim.cmd"),
         "@echo off\r\necho assertion failed\r\nexit /b 1\r\n",
@@ -471,6 +471,7 @@ fn windows_spec_runner_executes_cmd_shim_and_npm_without_127() {
 
     for (id, cmd) in [
         ("win-pass-shim", "pass-shim.cmd"),
+        ("win-quoted-space-shim", r#""tool dir\pass-shim.cmd""#),
         ("win-npm-version", "npm --version"),
     ] {
         submit_and_approve(&fix, id, cmd, None);
