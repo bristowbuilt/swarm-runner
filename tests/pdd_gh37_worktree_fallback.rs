@@ -1408,15 +1408,15 @@ async fn inv7_unsafe_fallback_head_refuses_push_and_fails_loudly_with_decision_c
     // --- Subcase C: Dirty working tree also refuses push and raises loud failure + card ---
     let run_b = "run-gh37-dirty";
     let title_b = "Dirty tree test";
-    let run_b_dir = repo_dir.join(".swarm/runs").join(run_b);
+    let second_run_dir = repo_dir.join(".swarm/runs").join(run_b);
     let (broker_b, _) = SwarmBroker::open_with_models_config(
         repo_dir.clone(),
-        run_b_dir.clone(),
+        second_run_dir.clone(),
         ModelsConfig::default(),
     )
     .expect("open broker B");
     store
-        .upsert_run_record(&make_run_record(run_b, title_b, &run_b_dir))
+        .upsert_run_record(&make_run_record(run_b, title_b, &second_run_dir))
         .expect("upsert run B");
     broker_b
         .set_inherit_workspace_consent(true)
