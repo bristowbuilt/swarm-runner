@@ -1,3 +1,5 @@
+// Uses Unix-only APIs (std::os::unix); Windows runs the suites CI lists for it.
+#![cfg(unix)]
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
