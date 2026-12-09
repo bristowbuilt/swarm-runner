@@ -5,7 +5,7 @@ description: "Formally verify swarm-runner's Milestone 1 + 2 completion verifica
 
 # Formal Verification: swarm-runner Completion Gates
 
-**Sync commit:** `a51e424`
+**Sync commit:** `8774adb`
 **Tool:** TLA+ with TLC (`tlc2.TLC`, verified on TLC 2.19 / Java 21) — chosen because the highest-cost bugs in `swarm-runner`'s verification gate are state-order interleavings: late commits landing on `HEAD` after earlier checks passed, later failing/unclean re-runs superseding earlier passing evidence, missing Step-4 safety proofs on whole-run sign-offs, unclean pack teardowns or process leaks slipping past `Stateful`/`Formal`, or unfalsified TLA+ models closing a `Formal` run.
 **Model files (this directory):**
 - `SwarmVerificationGates.tla` — TLA+ state machine grounded in `src/core/{types,check_mode,completion,verify_pack,formal}.rs` and `src/adapters/broker_gates.rs`
@@ -27,7 +27,7 @@ Read every TLC result with the `/statechart` skill so invariant violations appea
 
 ## Code Coverage Map
 
-Every variable, action, and invariant in `SwarmVerificationGates.tla` corresponds to concrete code at sync commit `a51e424`:
+Every variable, action, and invariant in `SwarmVerificationGates.tla` corresponds to concrete code at sync commit `8774adb`:
 
 | Repo File | Lines / Symbols | TLA+ Mapping |
 | --- | --- | --- |
@@ -57,7 +57,7 @@ Every variable, action, and invariant in `SwarmVerificationGates.tla` correspond
 ### 1. Check whether your change touches covered files
 
 ```sh
-git diff a51e424..HEAD -- \
+git diff 8774adb..HEAD -- \
   src/core/types.rs \
   src/core/check_mode.rs \
   src/core/completion.rs \
