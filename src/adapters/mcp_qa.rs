@@ -208,12 +208,12 @@ pub(super) async fn handle_run_visual_qa(
 pub(super) fn pdd_tool_descriptor() -> Value {
     json!({
         "name": "pdd",
-        "description": "PDD spec lock, L1-L3 verification stack, and independent QA sign-off (submit_spec, approve_invariants, assign_builder, lock_spec, record_verification, record_signoff, status). `submit_spec` needs `test_command` (the command that runs the spec's tests, e.g. `cargo test --test auth_spec`) unless the tier is `none`, plus `build_command` when the project has a build step. A spec locks once an independent reviewer approves its invariants (`approve_invariants` records the caller as approver; the spec author, builder and coordinator cannot approve) and, at `lock_spec`, the harness runs the commands in the author's workspace at that commit: the build must pass and the tests must FAIL, or the lock is refused as hollow. `record_verification` with `l1:\"pass\"` runs the same commands where the built work is (the workspace of `member` if given, else of the spec's one assigned builder, else the caller's): both must exit 0 or the pass is refused. `mutation_kill_rate_pct` is only checked when the project opts into mutation testing. Whole-run `record_signoff` on Contract, Stateful, or Formal proof tiers requires at least one executed Step-4 blast-radius safety proof (`safety_proofs` entry with `proof_step: 4` and `exit_code: 0`).",
+        "description": "PDD spec lock, L1-L3 verification stack, and independent QA sign-off (submit_spec, approve_invariants, assign_builder, lock_spec, withdraw_spec, record_verification, record_signoff, status). `submit_spec` needs `test_command` (the command that runs the spec's tests, e.g. `cargo test --test auth_spec`) unless the tier is `none`, plus `build_command` when the project has a build step. Calling `submit_spec` on an existing unlocked `spec_id` revises it in place (clearing any prior `sign_off`); `supersedes` atomically removes prior unlocked drafts; `withdraw_spec` removes an unlocked draft. Locked specs are immutable and cannot be modified, superseded, or withdrawn. A spec locks once an independent reviewer approves its invariants (`approve_invariants` records the caller as approver; the spec author, builder and coordinator cannot approve) and, at `lock_spec`, the harness runs the commands in the author's workspace at that commit: the build must pass and the tests must FAIL, or the lock is refused as hollow. `record_verification` with `l1:\"pass\"` runs the same commands where the built work is (the workspace of `member` if given, else of the spec's one assigned builder, else the caller's): both must exit 0 or the pass is refused. `mutation_kill_rate_pct` is only checked when the project opts into mutation testing. Whole-run `record_signoff` on Contract, Stateful, or Formal proof tiers requires at least one executed Step-4 blast-radius safety proof (`safety_proofs` entry with `proof_step: 4` and `exit_code: 0`).",
         "inputSchema": {
             "type": "object",
             "required": ["action"],
             "properties": {
-                "action": { "type": "string", "enum": ["submit_spec", "approve_invariants", "assign_builder", "lock_spec", "record_verification", "record_signoff", "status"] },
+                "action": { "type": "string", "enum": ["submit_spec", "approve_invariants", "assign_builder", "lock_spec", "withdraw_spec", "record_verification", "record_signoff", "status"] },
                 "spec_id": { "type": "string" },
                 "evidence": { "type": "string" },
                 "builder": { "type": "string" },
@@ -222,6 +222,7 @@ pub(super) fn pdd_tool_descriptor() -> Value {
                 "commit_sha": { "type": "string" },
                 "invariants": { "type": "array", "items": { "type": "string" } },
                 "locked_paths": { "type": "array", "items": { "type": "string" } },
+                "supersedes": { "type": "array", "items": { "type": "string" }, "description": "submit_spec: optional spec_id(s) of prior unlocked draft specs superseded and atomically removed by this submission (locked specs can never be superseded)." },
                 "tier": { "type": "string" },
                 "test_command": { "type": "string", "description": "submit_spec: shell command that runs the spec's tests; must fail at lock, before implementation." },
                 "build_command": { "type": "string", "description": "submit_spec: optional shell command that builds the spec and outlines; must pass at lock." },

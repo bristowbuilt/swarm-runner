@@ -99,7 +99,7 @@ pub(super) fn handle_run_formal_check(
 pub(super) fn run_verification_pack_tool_descriptor() -> Value {
     json!({
         "name": "run_verification_pack",
-        "description": "Run a persistent repository-local verification pack (`.swarm/verify/<pack>/ctl`: doctor, optional seed, verify target, teardown, process-leak and git-clean checks) and record the result in the verification ledger for the Stateful/Formal completion gate. Only an independent verifier (qa, visual-critic, tester, reviewer, seam-reviewer, formal-verifier or challenger) may run it.",
+        "description": "Run a persistent repository-local verification pack (`.swarm/verify/<pack>/ctl`: doctor, optional seed, verify target, teardown, process-leak and git-clean checks) and record the result in the verification ledger for the Stateful/Formal completion gate. Parses `summary.json` entries from `features` (preferred) or `steps` (arrays or objects, reading `id`/`name`/`slug` and `passed`, `ok`, or `status` matching `pass`/`passed`/`ok`). Only an independent verifier (qa, visual-critic, tester, reviewer, seam-reviewer, formal-verifier or challenger) may run it.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -127,7 +127,7 @@ pub(super) fn run_verification_pack_tool_descriptor() -> Value {
 pub(super) fn run_formal_check_tool_descriptor() -> Value {
     json!({
         "name": "run_formal_check",
-        "description": "Run TLA+/TLC model checking with statechart Mermaid export and optional falsification check (`broken_spec_path` or `broken_spec_content`), recording the result in the verification ledger for the Formal proof-tier completion gate. Only an independent verifier (qa, visual-critic, tester, reviewer, seam-reviewer, formal-verifier or challenger) may run it.",
+        "description": "Run TLA+/TLC model checking with statechart Mermaid export and optional falsification check (`broken_spec_path` or `broken_spec_content`), recording the result in the verification ledger for the Formal proof-tier completion gate. Optional `.view.mjs` files must use strict named-only ESM exports (`export function state(vars)`, `export function step(action, from, to)`, optional `export function group(vars)`, `export const colors`, `export const title`; never `export default`, which exits 2). When a clean TLC pass exceeds statechart's 500-distinct-state chart budget and omits `chart.mmd`, the verbatim `report.md` is preserved and a bounded summary Mermaid chart is generated automatically. Only an independent verifier (qa, visual-critic, tester, reviewer, seam-reviewer, formal-verifier or challenger) may run it.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -141,7 +141,7 @@ pub(super) fn run_formal_check_tool_descriptor() -> Value {
                 },
                 "view_path": {
                     "type": "string",
-                    "description": "Optional repo-relative path to a TLC statechart view file."
+                    "description": "Optional repo-relative path to a TLC statechart `.view.mjs` file. Must use strict named-only ESM exports (`export function state(vars)`, `export function step(action, from, to)`, optional `export function group(vars)`, `export const colors`, `export const title`); never `export default` (rejected with exit 2)."
                 },
                 "broken_spec_path": {
                     "type": "string",

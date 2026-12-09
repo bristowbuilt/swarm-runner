@@ -65,7 +65,13 @@ pub enum FormalError {
 
 use FormalError as E;
 type ExecOut = (bool, Option<i32>, String);
-type PassOut = (TlcParsedStats, String, PathBuf, Option<PathBuf>);
+type PassOut = (
+    TlcParsedStats,
+    String,
+    PathBuf,
+    Option<PathBuf>,
+    Option<String>,
+);
 type SpecIn<'a> = (&'a Path, &'a Path, Option<&'a Path>, &'a str);
 type FalsifyIn<'a> = (&'a Path, &'a Path, Option<&'a Path>, Option<&'a str>);
 type PathPair = (String, PathBuf);
@@ -195,24 +201,25 @@ fn run_formal_with_tc(o: FormalCheckOptions, tc: &FormalToolchain) -> Result<For
     let fc = b_cfg.as_ref().map_or(&*cfg, |x| &*x.1);
     let sc = tc.statechart.as_deref();
     let bb = ne(o.broken_spec_content.as_deref());
-    let ((st, chart, cp, rp), (falsified, falsification_detail)) = if bb.is_some() || bp.is_some() {
-        std::thread::scope(|scope| {
-            let p_handle = scope.spawn(|| run_passing(&ctx, sc, (&spec, &cfg, vp, &slug)));
-            let f_handle = scope.spawn(|| run_falsify(&ctx, (&spec, fc, bp, bb)));
-            let pass_res = p_handle
-                .join()
-                .unwrap_or_else(|_| Err(E::VerificationFailed("passing thread panicked".into())))?;
-            let fal_res = f_handle.join().unwrap_or_else(|_| {
-                Err(E::FalsificationFailed("falsify thread panicked".into()))
-            })?;
-            Ok::<_, E>((pass_res, fal_res))
-        })?
-    } else {
-        (
-            run_passing(&ctx, sc, (&spec, &cfg, vp, &slug))?,
-            (false, None),
-        )
-    };
+    let ((st, chart, cp, rp, report_md), (falsified, falsification_detail)) =
+        if bb.is_some() || bp.is_some() {
+            std::thread::scope(|scope| {
+                let p_handle = scope.spawn(|| run_passing(&ctx, sc, (&spec, &cfg, vp, &slug)));
+                let f_handle = scope.spawn(|| run_falsify(&ctx, (&spec, fc, bp, bb)));
+                let pass_res = p_handle.join().unwrap_or_else(|_| {
+                    Err(E::VerificationFailed("passing thread panicked".into()))
+                })?;
+                let fal_res = f_handle.join().unwrap_or_else(|_| {
+                    Err(E::FalsificationFailed("falsify thread panicked".into()))
+                })?;
+                Ok::<_, E>((pass_res, fal_res))
+            })?
+        } else {
+            (
+                run_passing(&ctx, sc, (&spec, &cfg, vp, &slug))?,
+                (false, None),
+            )
+        };
     Ok(FormalCheckRun {
         spec_path: spec_rel,
         cfg_path: cfg_rel,
@@ -227,6 +234,7 @@ fn run_formal_with_tc(o: FormalCheckOptions, tc: &FormalToolchain) -> Result<For
         falsification_detail,
         chart_mmd_path: Some(cp.display().to_string()),
         report_path: rp.map(|p| p.display().to_string()),
+        report_md,
         chart_mmd: Some(chart),
         recorded_at_utc: Utc::now().to_rfc3339(),
         runner: o.runner,
@@ -234,12 +242,11 @@ fn run_formal_with_tc(o: FormalCheckOptions, tc: &FormalToolchain) -> Result<For
 }
 
 fn run_passing(c: &Ctx<'_>, sc: Option<&Path>, s: SpecIn<'_>) -> Result<PassOut, E> {
-    let (ok, code, txt, cp, rp) = if let Some(sc_bin) = sc {
+    let (ok, code, raw, txt, cp, rp) = if let Some(sc_bin) = sc {
         let dir = c.3.join("statechart");
         fs::create_dir_all(&dir)?;
         let mut cmd = Command::new(sc_bin);
-        cmd.arg(s.0).arg("--config").arg(s.1);
-        cmd.arg("--out").arg(&dir);
+        cmd.arg(s.0).arg("--config").arg(s.1).arg("--out").arg(&dir);
         cmd.current_dir(c.2).env("JAVA", c.0).env("TLA2TOOLS", c.1);
         if let Some(v) = s.2 {
             cmd.arg("--view").arg(v);
@@ -248,41 +255,71 @@ fn run_passing(c: &Ctx<'_>, sc: Option<&Path>, s: SpecIn<'_>) -> Result<PassOut,
         let tf = dir.join("tlc.out");
         let txt = fs::read_to_string(&tf).unwrap_or_else(|_| {
             let _ = fs::write(&tf, &raw);
-            raw
+            raw.clone()
         });
         let (cp, rp) = (dir.join("chart.mmd"), dir.join("report.md"));
-        (ok, code, txt, cp, rp.is_file().then_some(rp))
+        (ok, code, raw, txt, cp, rp.is_file().then_some(rp))
     } else {
         let meta = new_tmp("swarm-formal-meta", Some(c.2))?;
         let dot = c.3.join("graph.dot");
-        let (ok, code, txt) = run_tlc(c, &meta.0, s.1, s.0, Some(&dot))?;
-        fs::write(c.3.join("tlc.out"), &txt)?;
+        let (ok, code, raw) = run_tlc(c, &meta.0, s.1, s.0, Some(&dot))?;
+        fs::write(c.3.join("tlc.out"), &raw)?;
         let dot_s = fs::read_to_string(&dot).unwrap_or_default();
         let (cp, rp) = (c.3.join("chart.mmd"), c.3.join("report.md"));
         fs::write(&cp, cf::dot_to_mermaid_statechart(&dot_s, Some(s.3)))?;
-        (ok, code, txt, cp, Some(rp))
+        (ok, code, raw.clone(), raw, cp, Some(rp))
     };
+    let mut report_md = rp
+        .as_ref()
+        .filter(|p| p.is_file())
+        .and_then(|p| fs::read_to_string(p).ok());
     let mut st = cf::parse_tlc_output(&txt);
-    if let (0, Some(p)) = (st.distinct_states, &rp) {
-        let r = cf::parse_tlc_output(&fs::read_to_string(p).unwrap_or_default());
+    if let (0, Some(md)) = (st.distinct_states, report_md.as_deref()) {
+        let r = cf::parse_tlc_output(md);
         if r.distinct_states > 0 {
             (st.distinct_states, st.states_generated) = (r.distinct_states, r.states_generated);
+        } else if let Some(d) = cf::parse_report_distinct_states(md) {
+            st.distinct_states = d;
         }
     }
     let vf = E::VerificationFailed;
     if !ok || st.errors > 0 || (sc.is_none() && !st.completed_no_error) {
-        let m = st.syntax_or_semantic_error.or(st.violation_summary);
-        return Err(vf(format!("TLC ({code:?}): {}", m.unwrap_or_default())));
+        let tool = if sc.is_some() { "statechart" } else { "TLC" };
+        let msg = cf::format_formal_failure(tool, code, &st, &raw, &txt, report_md.as_deref());
+        return Err(vf(msg));
     }
-    let chart = fs::read_to_string(&cp).map_err(|e| vf(format!("chart: {e}")))?;
-    if chart.trim().is_empty() {
+    let existing = fs::read_to_string(&cp)
+        .ok()
+        .filter(|m| !m.trim().is_empty());
+    let chart = if let Some(mmd) = existing {
+        mmd
+    } else if sc.is_some() {
+        if st.distinct_states > 0 {
+            let summary = cf::bounded_summary_mermaid_statechart(s.3, &st, report_md.as_deref());
+            fs::write(&cp, &summary)?;
+            summary
+        } else {
+            let detail = report_md
+                .as_deref()
+                .and_then(|m| cf::bounded_diagnostic_excerpt(m, 12, 800))
+                .or_else(|| cf::bounded_diagnostic_excerpt(&raw, 12, 800));
+            let suf = detail.map_or_else(String::new, |d| format!(": {d}"));
+            return Err(vf(format!(
+                "statechart exited 0 without producing chart.mmd or TLC state counts{suf}"
+            )));
+        }
+    } else {
         return Err(vf("empty chart.mmd".into()));
-    }
+    };
     if let (None, Some(p)) = (sc, &rp) {
-        let (g, d) = (st.states_generated, st.distinct_states);
-        fs::write(p, format!("# TLC {}\n{g} gen, {d} distinct\n", s.3))?;
+        let md = format!(
+            "# TLC {}\n{} gen, {} distinct\n",
+            s.3, st.states_generated, st.distinct_states
+        );
+        fs::write(p, &md)?;
+        report_md = Some(md);
     }
-    Ok((st, chart, cp, rp))
+    Ok((st, chart, cp, rp, report_md))
 }
 
 fn run_falsify(c: &Ctx<'_>, (sp, cfg, bp, bb): FalsifyIn<'_>) -> Result<(bool, Option<String>), E> {
@@ -396,9 +433,13 @@ fn exec_timeout(cmd: &mut Command, s: &'static str, t: Option<Duration>) -> Resu
     if t.is_some() {
         std::os::unix::process::CommandExt::process_group(cmd, 0);
     }
-    let mut ch = cmd
-        .spawn()
-        .map_err(|e| E::VerificationFailed(format!("spawn {s}: {e}")))?;
+    let mut ch = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            E::MissingTool(s)
+        } else {
+            E::VerificationFailed(format!("spawn {s}: {e}"))
+        }
+    })?;
     let dl = t.map(|d| Instant::now() + d);
     let mut sleep_ms = 1u64;
     let st = loop {
@@ -429,45 +470,58 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    #[test]
-    fn toolchain_traversal_and_real_falsification() {
-        let tmp = tempfile::TempDir::new().expect("tmp");
-        let hub = tmp.path().join("hub");
-        let mk = |p: PathBuf, b: &str, x: bool| {
-            fs::create_dir_all(p.parent().unwrap()).unwrap();
-            fs::write(&p, b).unwrap();
-            if x {
-                fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
-            }
-            p
-        };
-        let hj = mk(hub.join("tools/jdk/bin/java"), "#!/bin/sh\n", true);
-        let hjar = mk(hub.join("tools/tla2tools.jar"), "jar", false);
-        let hsc = mk(hub.join("tools/statechart"), "#!/bin/sh\n", true);
-        let tc = resolve_tc(&hub, &[None, None, None], None, false);
-        let want = [Some(hj), Some(hjar.clone()), Some(hsc)];
-        assert_eq!([tc.java, tc.tla2tools, tc.statechart], want);
-        let ej = mk(tmp.path().join("env-java"), "#!/bin/sh\n", true);
-        let ev = [Some(ej.display().to_string()), None, None];
-        assert_eq!(resolve_tc(&hub, &ev, None, false).java, Some(ej));
-        let (repo, run_dir) = (tmp.path().join("repo"), tmp.path().join("run"));
+    const MOCK_JAVA_SH: &str = "#!/bin/sh\ndot=\"\"; spec=\"\"\nwhile [ $# -gt 0 ]; do [ \"$1\" = \"dot\" ] && dot=\"$2\" && shift 2 || { spec=\"$1\"; shift; }; done\ngrep -q SYNTAX_ERR \"$spec\" && { echo '*** Errors: 1'; echo 'Parse Error'; exit 12; }\ngrep -q BROKEN_INV \"$spec\" && { echo 'Error: Invariant Safety is violated.'; echo '10 states generated, 4 distinct states found'; exit 12; }\n[ -n \"$dot\" ] && printf 'digraph G {\\n 1 -> 2 [label=\"Go\"];\\n}\\n' > \"$dot\"\necho 'Model checking completed. No error has been found.'\necho '12 states generated, 5 distinct states found'\n";
+
+    fn mk(p: PathBuf, b: &str, x: bool) -> PathBuf {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, b).unwrap();
+        if x {
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        p
+    }
+
+    fn base_fixture(tmp: &Path) -> (FormalCheckOptions, FormalToolchain) {
+        let (hub, repo, run_dir) = (tmp.join("hub"), tmp.join("repo"), tmp.join("run"));
         let sd = repo.join("specs");
         mk(sd.join("Lock.tla"), "---- MODULE Lock ----\n====", false);
         mk(sd.join("Lock.cfg"), "INIT Init\nNEXT Next\n", false);
-        let sh = "#!/bin/sh\ndot=\"\"; spec=\"\"\nwhile [ $# -gt 0 ]; do [ \"$1\" = \"dot\" ] && dot=\"$2\" && shift 2 || { spec=\"$1\"; shift; }; done\ngrep -q SYNTAX_ERR \"$spec\" && { echo '*** Errors: 1'; echo 'Parse Error'; exit 12; }\ngrep -q BROKEN_INV \"$spec\" && { echo 'Error: Invariant Safety is violated.'; echo '10 states generated, 4 distinct states found'; exit 12; }\n[ -n \"$dot\" ] && printf 'digraph G {\\n 1 -> 2 [label=\"Go\"];\\n}\\n' > \"$dot\"\necho 'Model checking completed. No error has been found.'\necho '12 states generated, 5 distinct states found'\n";
-        let mock = mk(tmp.path().join("mock-java"), sh, true);
-        let mut mtc = FormalToolchain::default();
-        (mtc.java, mtc.tla2tools) = (Some(mock), Some(hjar));
-        let mut o = FormalCheckOptions {
+        let jar = mk(hub.join("tools/tla2tools.jar"), "jar", false);
+        let java = mk(tmp.join("mock-java"), MOCK_JAVA_SH, true);
+        let tc = FormalToolchain {
+            java: Some(java),
+            tla2tools: Some(jar),
+            statechart: None,
+        };
+        let opts = FormalCheckOptions {
             repo_root: repo,
             run_dir,
             hub_home: hub,
-            spec_path: "../x.tla".into(),
+            spec_path: "specs/Lock.tla".into(),
             cfg_path: "specs/Lock.cfg".into(),
             runner: Some("formal-verifier".into()),
             ..Default::default()
         };
+        (opts, tc)
+    }
+
+    #[test]
+    fn toolchain_traversal_and_real_falsification() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let (mut o, mtc) = base_fixture(tmp.path());
+        let hub = o.hub_home.clone();
+        let hj = mk(hub.join("tools/jdk/bin/java"), "#!/bin/sh\n", true);
+        let hsc = mk(hub.join("tools/statechart"), "#!/bin/sh\n", true);
+        let tc = resolve_tc(&hub, &[None, None, None], None, false);
+        assert_eq!(
+            [tc.java, tc.tla2tools, tc.statechart],
+            [Some(hj), mtc.tla2tools.clone(), Some(hsc)]
+        );
+        let ej = mk(tmp.path().join("env-java"), "#!/bin/sh\n", true);
+        let ev = [Some(ej.display().to_string()), None, None];
+        assert_eq!(resolve_tc(&hub, &ev, None, false).java, Some(ej));
         let r = |x| run_formal_with_tc(x, &mtc);
+        o.spec_path = "../x.tla".into();
         assert!(matches!(r(o.clone()), Err(E::InvalidInput(_))));
         o.spec_path = "specs/Lock.tla".into();
         o.broken_spec_content = Some("SYNTAX_ERR".into());
@@ -476,5 +530,43 @@ mod tests {
         let ok = r(o).expect("ok");
         assert!(ok.is_passing() && ok.distinct_states == 5 && ok.arrow_count == 1);
         assert_eq!(ok.states_generated, 12);
+        assert!(
+            ok.report_md
+                .as_deref()
+                .is_some_and(|m| m.contains("5 distinct"))
+        );
+    }
+
+    #[test]
+    fn statechart_diagnostics_missing_tool_and_budget_fallback() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let (mut o, mut tc) = base_fixture(tmp.path());
+        mk(
+            o.repo_root.join("specs/Lock.view.mjs"),
+            "export default {};\n",
+            false,
+        );
+        o.view_path = Some("specs/Lock.view.mjs".into());
+        let bad = "#!/bin/sh\necho 'The view exports default, which the command does not read. Export only state, step, group, colors and title.' >&2\nexit 2\n";
+        tc.statechart = Some(mk(tmp.path().join("bad-sc"), bad, true));
+        assert!(matches!(
+            run_formal_with_tc(o.clone(), &tc),
+            Err(E::VerificationFailed(m)) if m.contains("statechart failed (exit 2") && m.contains("exports default")
+        ));
+        tc.statechart = Some(tmp.path().join("does-not-exist-statechart"));
+        assert!(matches!(
+            run_formal_with_tc(o.clone(), &tc),
+            Err(E::MissingTool("statechart"))
+        ));
+        let rpt = "# Lock\nTLC reached 753 states, more than the chart budget of 500, so the command wrote no chart.mmd.\n";
+        let ok_sc = format!(
+            "#!/bin/sh\nout=\"\"\nwhile [ $# -gt 0 ]; do [ \"$1\" = \"--out\" ] && out=\"$2\" && shift 2 || shift; done\nprintf '%s' '{rpt}' > \"$out/report.md\"\nexit 0\n"
+        );
+        tc.statechart = Some(mk(tmp.path().join("ok-sc"), &ok_sc, true));
+        o.broken_spec_content = Some("BROKEN_INV".into());
+        let run = run_formal_with_tc(o, &tc).expect("over-budget pass");
+        assert!(
+            run.is_passing() && run.distinct_states == 753 && run.report_md.as_deref() == Some(rpt)
+        );
     }
 }

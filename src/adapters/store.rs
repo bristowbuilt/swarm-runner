@@ -593,4 +593,11 @@ impl BoardStore {
         }
         Ok(out)
     }
+
+    pub fn delete_pdd_spec(&self, spec_id: &str) -> Result<bool, StoreError> {
+        let rows = self
+            .conn
+            .execute("DELETE FROM pdd_specs WHERE spec_id = ?1", params![spec_id])?;
+        Ok(rows > 0)
+    }
 }
