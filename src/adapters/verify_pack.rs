@@ -1,5 +1,6 @@
 //! Discovery and isolated lifecycle execution for `.swarm/verify/<pack>/ctl` verification packs.
 
+#[cfg(unix)]
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -292,8 +293,14 @@ fn run_ctl(
     Ok((ok, tag, format!("{o}\n{e}")))
 }
 
+#[cfg(not(unix))]
+fn alive_pids(_dir: &Path) -> u32 {
+    0
+}
+
+#[cfg(unix)]
 fn alive_pids(dir: &Path) -> u32 {
-    let (mut alive, mut stack) = (BTreeSet::new(), vec![dir.to_path_buf()]);
+    let (mut alive, mut stack) = (BTreeSet::<u32>::new(), vec![dir.to_path_buf()]);
     while let Some(d) = stack.pop() {
         let Ok(rd) = fs::read_dir(d) else { continue };
         for p in rd.flatten().map(|e| e.path()) {
@@ -306,7 +313,6 @@ fn alive_pids(dir: &Path) -> u32 {
             }
             let raw = fs::read_to_string(&p).unwrap_or_default();
             for pid in raw.split_whitespace().filter_map(|t| t.parse::<u32>().ok()) {
-                #[cfg(unix)]
                 if pid > 1 {
                     let mut c = Command::new("kill");
                     c.args(["-0", &pid.to_string()]);
@@ -315,8 +321,6 @@ fn alive_pids(dir: &Path) -> u32 {
                         alive.insert(pid);
                     }
                 }
-                #[cfg(not(unix))]
-                let _ = pid;
             }
         }
     }
