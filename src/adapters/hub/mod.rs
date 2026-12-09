@@ -59,8 +59,6 @@ pub struct SwarmHub<E: TurnExecutor + 'static> {
     /// Serializes design-check card syncs and owner answers, so a sync never sees an answer
     /// half-done. ponytail: one lock for every repo; per-run locks if this ever contends.
     design_checks_lock: Mutex<()>,
-    /// Per-repo mutex serializing mid-run batch ticket additions from phase check through append.
-    batch_add_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl<E: TurnExecutor + 'static> std::fmt::Debug for SwarmHub<E> {
@@ -101,19 +99,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             events_tx,
             watchdog_interval: Duration::from_secs(180),
             design_checks_lock: Mutex::new(()),
-            batch_add_locks: Mutex::new(HashMap::new()),
         })
-    }
-
-    pub(in crate::adapters::hub) fn batch_add_lock(
-        &self,
-        repo_id: &str,
-    ) -> Result<Arc<Mutex<()>>, HubError> {
-        let mut map = types::lock_hub(&self.batch_add_locks)?;
-        Ok(Arc::clone(
-            map.entry(repo_id.to_owned())
-                .or_insert_with(|| Arc::new(Mutex::new(()))),
-        ))
     }
 
     pub fn hub_home(&self) -> &Path {

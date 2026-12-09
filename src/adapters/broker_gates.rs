@@ -692,6 +692,9 @@ impl SwarmBroker {
             return self.post_message(sender, channel, text);
         }
 
+        // Hold the batch lifecycle lock across gate evaluation and posting so a mid-run
+        // ticket add cannot interleave between checking tickets and posting `[done]`.
+        let _lifecycle_guard = self.lock_batch_lifecycle()?;
         let gate = self.evaluate_completion_gate(override_gate_reason)?;
         if !gate.passed {
             let reasons: Vec<String> = gate

@@ -250,3 +250,124 @@ async fn inv_a4_add_ticket_mid_run_updates_broker_plan_store_notice_and_merges_i
     assert!(after[0].merged_sha.is_none() && after[2].merged_sha.is_some());
     h.stop_and_wait(&repo_id).await;
 }
+
+#[test]
+fn inv_a4_batch_lifecycle_lock_serializes_done_gate_and_plan_writes() {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+    use swarm_runner::core::types::{PlanGoal, SwarmPlan};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let (repo_dir, run_dir) = (tmp.path().join("repo-lock"), tmp.path().join("run-lock"));
+    init_git_repo(&repo_dir);
+
+    let (broker, _) =
+        SwarmBroker::open_in_memory_with_models_config(repo_dir, run_dir, ModelsConfig::default())
+            .expect("open broker");
+    broker
+        .set_workflow_mode(WorkflowMode::QuickFix)
+        .expect("mode");
+    broker.set_proof_tier(ProofTier::None).expect("tier");
+    broker
+        .set_tickets(&[Ticket::new("t1", "Alpha", WorkflowMode::QuickFix, vec![])])
+        .expect("seed t1");
+    let w1 = add_worker(
+        &broker,
+        "builder-t1",
+        RoleId::Builder,
+        "main",
+        vec![],
+        Some("t1"),
+    );
+    add_worker(
+        &broker,
+        "rev-t1",
+        RoleId::Reviewer,
+        "main",
+        vec![],
+        Some("t1"),
+    );
+    let wt1 = PathBuf::from(&w1.workspace_path);
+    std::fs::create_dir_all(wt1.join("src")).expect("mkdir src");
+    std::fs::write(wt1.join("src").join("a.txt"), "a\n").expect("write");
+    git(&wt1, &["add", "."]);
+    git(&wt1, &["commit", "-q", "-m", "feat: a"]);
+    broker
+        .record_signoff_and_merge(
+            &MemberName::parse_worker("rev-t1").expect("r1"),
+            Some(&MemberName::parse_worker("builder-t1").expect("b1")),
+            false,
+            true,
+            "ok",
+            "",
+            vec![],
+        )
+        .expect("merge t1");
+
+    // Hold the broker's batch lifecycle lock, simulating an in-flight mid-run add.
+    let broker = Arc::new(broker);
+    let guard = broker.lock_batch_lifecycle().expect("acquire lock");
+    let done_finished = Arc::new(AtomicBool::new(false));
+    let plan_finished = Arc::new(AtomicBool::new(false));
+
+    let (b_done, f_done) = (Arc::clone(&broker), Arc::clone(&done_finished));
+    let done_handle = std::thread::spawn(move || {
+        let res = b_done.post_message_with_gate(
+            &MemberName::coordinator(),
+            Some("main"),
+            "[done] Shipped.",
+            None,
+        );
+        f_done.store(true, Ordering::SeqCst);
+        res
+    });
+
+    let (b_plan, f_plan) = (Arc::clone(&broker), Arc::clone(&plan_finished));
+    let plan_handle = std::thread::spawn(move || {
+        let plan = SwarmPlan {
+            goal: PlanGoal {
+                title: "Updated".to_owned(),
+                line: "Batch (2 tickets)".to_owned(),
+            },
+            tasks: BTreeMap::new(),
+            threads: Vec::new(),
+            tracks: Vec::new(),
+        };
+        let res = b_plan.set_plan(&MemberName::coordinator(), plan);
+        f_plan.store(true, Ordering::SeqCst);
+        res
+    });
+
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(
+        !done_finished.load(Ordering::SeqCst),
+        "terminal [done] must wait for batch_lifecycle_lock"
+    );
+    assert!(
+        !plan_finished.load(Ordering::SeqCst),
+        "coordinator set_plan must wait for batch_lifecycle_lock"
+    );
+
+    // Append t2 before releasing the lock: waiting [done] must see t2 and be refused.
+    broker
+        .append_ticket(Ticket::new("t2", "Added", WorkflowMode::QuickFix, vec![]))
+        .expect("append t2");
+    drop(guard);
+
+    let done_err = done_handle
+        .join()
+        .expect("join done")
+        .expect_err("[done] must be refused once t2 was appended under the lock");
+    assert!(
+        done_err
+            .to_string()
+            .contains("ticket t2 was added but never started"),
+        "unexpected done error: {done_err}"
+    );
+    plan_handle
+        .join()
+        .expect("join plan")
+        .expect("plan write must succeed once lock releases");
+}

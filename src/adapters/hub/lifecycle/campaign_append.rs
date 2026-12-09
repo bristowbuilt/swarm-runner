@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 
 use crate::adapters::broker::SwarmBroker;
 use crate::adapters::drivers::TurnExecutor;
 use crate::adapters::hub::SwarmHub;
 use crate::adapters::hub::store::AdvisorStore;
-use crate::adapters::hub::types::{ActiveSwarm, AddedBatchTicket, HubError, HubEvent, lock_hub};
+use crate::adapters::hub::types::{ActiveSwarm, AddedBatchTicket, HubError, HubEvent};
 use crate::core::advisor::BriefProposal;
 use crate::core::board::MemberRecord;
 use crate::core::campaign::{
@@ -29,13 +29,11 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         brief_id: &str,
         depends_on: Option<Vec<String>>,
     ) -> Result<AddedBatchTicket, HubError> {
-        let repo_lock = self.batch_add_lock(repo_id)?;
-        let _add_guard = lock_hub(&repo_lock)?;
-
         let (_repo, store) = self.open_store(repo_id)?;
         let active = self.resolve_live_batch_for_append(repo_id, run_id, &store)?;
-        let brief = store.get_brief_proposal(brief_id)?;
         let broker = Arc::clone(&active.broker);
+        let lifecycle_guard = broker.lock_batch_lifecycle()?;
+        let brief = store.get_brief_proposal(brief_id)?;
 
         let live_tickets = broker.stored_tickets()?;
         if live_tickets.is_empty() {
@@ -81,7 +79,9 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             &live_tickets,
             existing_plan.as_ref(),
             &campaign_ticket,
+            &lifecycle_guard,
         )?;
+        drop(lifecycle_guard);
 
         self.emit(HubEvent::BriefUpdated {
             repo_id: repo_id.to_owned(),
@@ -141,6 +141,7 @@ fn persist_added_ticket(
     live_tickets: &[Ticket],
     existing_plan: Option<&SwarmPlan>,
     campaign_ticket: &CampaignTicket,
+    lifecycle_guard: &MutexGuard<'_, ()>,
 ) -> Result<(Vec<Ticket>, BriefProposal, Seq), HubError> {
     let broker = &active.broker;
     let coordinator = MemberName::coordinator();
@@ -160,11 +161,11 @@ fn persist_added_ticket(
         tracks: Vec::new(),
     });
     super::campaign::append_ticket_to_plan(&mut plan, campaign_ticket);
-    broker.set_plan(&coordinator, plan)?;
+    broker.set_plan_with_lock(&coordinator, plan, lifecycle_guard)?;
 
     let rollback_plan = || {
         if let Some(prev) = existing_plan {
-            let _ = broker.set_plan(&coordinator, prev.clone());
+            let _ = broker.set_plan_with_lock(&coordinator, prev.clone(), lifecycle_guard);
         } else {
             let _ = fs::remove_file(broker.run_dir().join("plan.json"));
         }
