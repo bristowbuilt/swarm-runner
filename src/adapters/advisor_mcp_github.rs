@@ -9,8 +9,9 @@ use crate::adapters::drivers::TurnExecutor;
 use crate::adapters::github::GitHubClient;
 use crate::adapters::hub::{HubError, SwarmHub};
 use crate::adapters::hub_integrations::effective_repo_integrations;
-use crate::adapters::integrations::resolve_github_token;
+use crate::adapters::integrations::resolve_github_token_for_repo;
 use crate::core::github::summarize_ci_checks;
+use crate::core::github_scope::repo_github_token_secret_key;
 
 pub(super) async fn handle_github_tool<E: TurnExecutor + 'static>(
     hub: &Arc<SwarmHub<E>>,
@@ -23,12 +24,15 @@ pub(super) async fn handle_github_tool<E: TurnExecutor + 'static>(
     let binding = cfg.github.ok_or_else(|| {
         HubError::InvalidPath("GitHub repository binding is not configured".to_owned())
     })?;
-    let (token, _src) = resolve_github_token(hub.hub_home())
+    let resolved = resolve_github_token_for_repo(hub.hub_home(), Some(repo_id))
         .await
         .ok_or_else(|| HubError::InvalidPath("GitHub token is not configured".to_owned()))?;
-    let client = GitHubClient::new(hub.integration_endpoints(), token)
+    let project_key = repo_github_token_secret_key(repo_id);
+    let client = GitHubClient::new(hub.integration_endpoints(), resolved.token.clone())
         .map_err(|e| HubError::InvalidPath(e.to_string()))?
-        .with_hub_home(hub.hub_home());
+        .with_hub_home(hub.hub_home())
+        .with_token_origin(resolved.origin())
+        .with_project_token_key(project_key);
 
     let (owner, gh_repo) = (&binding.owner, &binding.repo);
     match name {

@@ -1,11 +1,11 @@
-//! GitHub & Linear integration adapters: token resolution (Vault -> Env -> bounded `gh CLI`),
-//! safe auth summaries, git origin detection, injectable endpoints, and connection testers.
+//! GitHub & Linear integration adapters: token resolution (Project Vault -> Hub Vault -> Env -> bounded `gh CLI`),
+//! safe auth summaries, git origin detection, injectable endpoints, capability probing, and connection testers.
 
 use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
-use reqwest::header;
+use reqwest::{Method, header};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::time::timeout;
@@ -13,9 +13,13 @@ use tokio::time::timeout;
 use crate::adapters::platform::{background_std_command, background_tokio_command};
 use crate::adapters::providers::find_provider_binary;
 use crate::adapters::secrets::{load_secret_env_map, redact_with_vault_secrets};
-use crate::core::github_scope::{GitHubRepoProbeResult, GitHubTokenOrigin};
+use crate::core::github_scope::{
+    CapabilityStatus, GitHubPermission, GitHubRepoProbeResult, GitHubTokenOrigin, RepoProbeSignals,
+    evaluate_github_repo_probe, parse_oauth_scopes_header, repo_github_token_secret_key,
+};
 use crate::core::integrations::{
-    IntegrationAuthSummary, TokenSource, parse_github_remote_url, resolve_token_precedence,
+    IntegrationAuthSummary, TokenSource, is_valid_github_owner, is_valid_github_repo,
+    parse_github_remote_url, resolve_token_precedence,
 };
 use crate::core::secrets::{mask_secret_value, redact_text_with_secrets};
 
@@ -24,6 +28,8 @@ pub const LINEAR_API_URL_ENV: &str = "SWARM_LINEAR_API_URL";
 
 const DEFAULT_GITHUB_API_BASE: &str = "https://api.github.com";
 const DEFAULT_LINEAR_API_URL: &str = "https://api.linear.app/graphql";
+const GITHUB_API_VERSION: &str = "2022-11-28";
+const GITHUB_ACCEPT: &str = "application/vnd.github+json";
 const GH_CLI_TIMEOUT: Duration = Duration::from_secs(2);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -57,15 +63,16 @@ impl IntegrationEndpoints {
     }
 
     pub fn from_env() -> Self {
-        let gh = std::env::var(GITHUB_API_BASE_ENV)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_GITHUB_API_BASE.to_owned());
-        let lin = std::env::var(LINEAR_API_URL_ENV)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_LINEAR_API_URL.to_owned());
-        Self::new(gh, lin)
+        let env_or = |k, def: &str| {
+            std::env::var(k)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| def.to_owned())
+        };
+        Self::new(
+            env_or(GITHUB_API_BASE_ENV, DEFAULT_GITHUB_API_BASE),
+            env_or(LINEAR_API_URL_ENV, DEFAULT_LINEAR_API_URL),
+        )
     }
 }
 
@@ -154,49 +161,246 @@ pub struct LinearTestResult {
 
 /// Resolves the active GitHub token with strict precedence:
 /// Vault (`GITHUB_TOKEN`) -> Env (`GITHUB_TOKEN`) -> bounded 2s `gh auth token` fallback.
-/// Never panics if `gh` is absent, fails, or times out.
 pub async fn resolve_github_token(hub_home: &Path) -> Option<(String, TokenSource)> {
-    let vault_map = load_secret_env_map(hub_home);
-    let vault = vault_map.get("GITHUB_TOKEN").map(String::as_str);
-    let env = std::env::var("GITHUB_TOKEN").ok();
+    resolve_github_token_for_repo(hub_home, None)
+        .await
+        .map(|r| (r.token, r.source))
+}
 
-    if let Some(found) = resolve_token_precedence(vault, env.as_deref(), None) {
-        return Some(found);
-    }
-
-    let gh_cli = read_gh_cli_token().await;
-    resolve_token_precedence(vault, env.as_deref(), gh_cli.as_deref())
+fn make_resolved(
+    raw: &str,
+    source: TokenSource,
+    key: Option<String>,
+) -> Option<ResolvedGitHubToken> {
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| ResolvedGitHubToken {
+        token: trimmed.to_owned(),
+        source,
+        secret_key: key,
+        masked_hint: mask_secret_value(trimmed),
+    })
 }
 
 /// Resolves the active GitHub token for a specific repository:
 /// Project Vault (`repo_github_token_secret_key(repo_id)`) -> Hub Vault (`GITHUB_TOKEN`)
 /// -> Env (`GITHUB_TOKEN`) -> bounded 2s `gh auth token` fallback.
-#[allow(
-    clippy::todo,
-    clippy::unused_async,
-    reason = "PDD spec outline; builder implements per-project token resolution"
-)]
 pub async fn resolve_github_token_for_repo(
-    _hub_home: &Path,
-    _repo_id: Option<&str>,
+    hub_home: &Path,
+    repo_id: Option<&str>,
 ) -> Option<ResolvedGitHubToken> {
-    todo!("resolve per-project vault token override before Hub-wide GITHUB_TOKEN fallback")
+    let vault_map = load_secret_env_map(hub_home);
+    if let Some(rid) = repo_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let proj_key = repo_github_token_secret_key(rid);
+        if let Some(found) = vault_map
+            .get(&proj_key)
+            .and_then(|v| make_resolved(v, TokenSource::Vault, Some(proj_key)))
+        {
+            return Some(found);
+        }
+    }
+    if let Some(found) = vault_map
+        .get("GITHUB_TOKEN")
+        .and_then(|v| make_resolved(v, TokenSource::Vault, Some("GITHUB_TOKEN".to_owned())))
+    {
+        return Some(found);
+    }
+    if let Ok(env_val) = std::env::var("GITHUB_TOKEN")
+        && let Some(found) =
+            make_resolved(&env_val, TokenSource::Env, Some("GITHUB_TOKEN".to_owned()))
+    {
+        return Some(found);
+    }
+    read_gh_cli_token()
+        .await
+        .and_then(|t| make_resolved(&t, TokenSource::GhCli, None))
+}
+
+/// Borrowed parameters for a non-mutating GitHub repository capability probe.
+pub(crate) struct RepoProbeTarget<'a> {
+    pub base_url: &'a str,
+    pub token: &'a str,
+    pub hub_home: Option<&'a Path>,
+    pub origin: &'a GitHubTokenOrigin,
+    pub project_token_key: Option<&'a str>,
+    pub owner: &'a str,
+    pub repo: &'a str,
+}
+
+async fn send_probe_req(
+    http: &reqwest::Client,
+    target: &RepoProbeTarget<'_>,
+    method: Method,
+    suffix: &str,
+    body: Option<Value>,
+) -> Result<reqwest::Response, reqwest::Error> {
+    let url = format!(
+        "{}/repos/{}/{}{suffix}",
+        target.base_url.trim_end_matches('/'),
+        target.owner,
+        target.repo
+    );
+    let mut req = http
+        .request(method, url)
+        .header(header::AUTHORIZATION, format!("Bearer {}", target.token))
+        .header(header::ACCEPT, GITHUB_ACCEPT)
+        .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+        .header(header::USER_AGENT, "swarm-runner");
+    if let Some(payload) = body {
+        req = req.json(&payload);
+    }
+    req.send().await
+}
+
+/// Shared non-mutating repository capability probe over an existing `reqwest::Client`.
+pub(crate) async fn probe_repo_permissions_http(
+    http: &reqwest::Client,
+    target: &RepoProbeTarget<'_>,
+) -> GitHubRepoProbeResult {
+    let scrub = |raw: &str| {
+        let s = target
+            .hub_home
+            .map_or_else(|| raw.to_owned(), |h| redact_with_vault_secrets(h, raw));
+        redact_text_with_secrets(&s, &[target.token])
+    };
+    let mut signals = RepoProbeSignals {
+        owner: target.owner.to_owned(),
+        repo: target.repo.to_owned(),
+        origin: target.origin.clone(),
+        project_token_key: target.project_token_key.map(ToOwned::to_owned),
+        ..RepoProbeSignals::default()
+    };
+    if !is_valid_github_owner(target.owner) || !is_valid_github_repo(target.repo) {
+        signals.repo_status = 400;
+        signals.upstream_error = Some(format!("invalid repo '{}/{}'", target.owner, target.repo));
+        return evaluate_github_repo_probe(&signals);
+    }
+    let resp = match send_probe_req(http, target, Method::GET, "", None).await {
+        Ok(r) => r,
+        Err(err) => {
+            signals.repo_status = 0;
+            signals.upstream_error = Some(scrub(&err.to_string()));
+            return evaluate_github_repo_probe(&signals);
+        }
+    };
+    let status = resp.status().as_u16();
+    signals.repo_status = status;
+    signals.oauth_scopes = resp
+        .headers()
+        .get("x-oauth-scopes")
+        .and_then(|v| v.to_str().ok())
+        .map(parse_oauth_scopes_header);
+    let body_text = resp.text().await.unwrap_or_default();
+    if status != 200 {
+        let raw_msg = serde_json::from_str::<Value>(&body_text)
+            .ok()
+            .and_then(|v| {
+                v.get("message")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| body_text.trim().chars().take(240).collect());
+        signals.upstream_error = Some(scrub(&raw_msg));
+        return evaluate_github_repo_probe(&signals);
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(&body_text) {
+        signals.repo_private = val.get("private").and_then(Value::as_bool);
+        signals.perm_pull = val.pointer("/permissions/pull").and_then(Value::as_bool);
+        signals.perm_push = val.pointer("/permissions/push").and_then(Value::as_bool);
+    }
+    let status_of = |m: Method, sfx: &'static str, b: Option<Value>| async move {
+        send_probe_req(http, target, m, sfx, b)
+            .await
+            .ok()
+            .map(|r| r.status().as_u16())
+    };
+    let (ir, pr, iw, pw) = tokio::join!(
+        status_of(Method::GET, "/issues?per_page=1", None),
+        status_of(Method::GET, "/pulls?per_page=1", None),
+        status_of(Method::POST, "/issues", Some(json!({}))),
+        status_of(Method::POST, "/pulls", Some(json!({}))),
+    );
+    signals.issues_read_status = ir;
+    signals.pulls_read_status = pr;
+    signals.issues_write_status = iw;
+    signals.pulls_write_status = pw;
+    evaluate_github_repo_probe(&signals)
 }
 
 /// Probes the resolved GitHub token's capabilities against `owner/repo`.
-#[allow(
-    clippy::todo,
-    clippy::unused_async,
-    reason = "PDD spec outline; builder implements repo permission probe adapter"
-)]
 pub async fn probe_github_repo_permissions(
-    _hub_home: &Path,
-    _endpoints: &IntegrationEndpoints,
-    _repo_id: Option<&str>,
-    _owner: &str,
-    _repo: &str,
+    hub_home: &Path,
+    endpoints: &IntegrationEndpoints,
+    repo_id: Option<&str>,
+    owner: &str,
+    repo: &str,
 ) -> GitHubRepoProbeResult {
-    todo!("resolve token for repo and probe repository permissions against endpoints")
+    let project_key = repo_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(repo_github_token_secret_key);
+    let Some(resolved) = resolve_github_token_for_repo(hub_home, repo_id).await else {
+        let missing = vec![
+            GitHubPermission::ContentsRead,
+            GitHubPermission::ContentsWrite,
+            GitHubPermission::IssuesRead,
+            GitHubPermission::IssuesWrite,
+            GitHubPermission::PullRequestsRead,
+            GitHubPermission::PullRequestsWrite,
+        ];
+        let labels = missing
+            .iter()
+            .map(|p| p.display_name().to_owned())
+            .collect();
+        let hint = project_key.as_deref().map_or_else(
+            || "GITHUB_TOKEN".to_owned(),
+            |k| format!("`{k}` (or Hub-wide `GITHUB_TOKEN`)"),
+        );
+        return GitHubRepoProbeResult {
+            ok: false,
+            owner: owner.to_owned(),
+            repo: repo.to_owned(),
+            source: TokenSource::None,
+            secret_key: None,
+            masked_hint: None,
+            repo_accessible: false,
+            can_read_repo: CapabilityStatus::Denied,
+            can_read_issues: CapabilityStatus::Denied,
+            can_write_issues: CapabilityStatus::Denied,
+            can_push: CapabilityStatus::Denied,
+            can_open_pr: CapabilityStatus::Denied,
+            missing_permissions: missing,
+            missing_permission_labels: labels,
+            summary: Some(format!("No GitHub token configured for {owner}/{repo}")),
+            error: Some(format!(
+                "No GitHub token configured for `{owner}/{repo}`. Save {hint} in Settings -> Secrets or sign in with gh CLI."
+            )),
+        };
+    };
+    let origin = resolved.origin();
+    let http = match build_http_client() {
+        Ok(c) => c,
+        Err(err) => {
+            return evaluate_github_repo_probe(&RepoProbeSignals {
+                owner: owner.to_owned(),
+                repo: repo.to_owned(),
+                origin,
+                project_token_key: project_key,
+                repo_status: 0,
+                upstream_error: Some(scrub_error(hub_home, &resolved.token, &err)),
+                ..RepoProbeSignals::default()
+            });
+        }
+    };
+    let target = RepoProbeTarget {
+        base_url: &endpoints.github_api_base,
+        token: &resolved.token,
+        hub_home: Some(hub_home),
+        origin: &origin,
+        project_token_key: project_key.as_deref(),
+        owner,
+        repo,
+    };
+    probe_repo_permissions_http(&http, &target).await
 }
 
 /// Resolves the active Linear API key with strict precedence:
@@ -210,26 +414,26 @@ pub fn resolve_linear_token(hub_home: &Path) -> Option<(String, TokenSource)> {
 
 /// Builds a safe, non-secret auth status summary for GitHub.
 pub async fn github_auth_summary(hub_home: &Path) -> IntegrationAuthSummary {
-    match resolve_github_token(hub_home).await {
-        Some((token, source)) => IntegrationAuthSummary {
+    resolve_github_token(hub_home).await.map_or_else(
+        IntegrationAuthSummary::default,
+        |(token, source)| IntegrationAuthSummary {
             configured: true,
             source,
             masked_hint: Some(mask_secret_value(&token)),
         },
-        None => IntegrationAuthSummary::default(),
-    }
+    )
 }
 
 /// Builds a safe, non-secret auth status summary for Linear.
 pub fn linear_auth_summary(hub_home: &Path) -> IntegrationAuthSummary {
-    match resolve_linear_token(hub_home) {
-        Some((token, source)) => IntegrationAuthSummary {
+    resolve_linear_token(hub_home).map_or_else(
+        IntegrationAuthSummary::default,
+        |(token, source)| IntegrationAuthSummary {
             configured: true,
             source,
             masked_hint: Some(mask_secret_value(&token)),
         },
-        None => IntegrationAuthSummary::default(),
-    }
+    )
 }
 
 /// Returns true if a `gh` executable is discoverable via the shared provider binary resolver.
@@ -244,11 +448,9 @@ pub fn detect_github_origin(repo_root: &Path) -> Option<(String, String)> {
         .current_dir(repo_root)
         .output()
         .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let url = String::from_utf8_lossy(&out.stdout);
-    parse_github_remote_url(url.trim())
+    out.status
+        .success()
+        .then(|| parse_github_remote_url(String::from_utf8_lossy(&out.stdout).trim()))?
 }
 
 impl GitHubTestResult {
@@ -281,13 +483,24 @@ pub async fn test_github_connection(
     hub_home: &Path,
     endpoints: &IntegrationEndpoints,
 ) -> GitHubTestResult {
-    let Some((token, source)) = resolve_github_token(hub_home).await else {
+    test_github_connection_for_repo(hub_home, endpoints, None, None).await
+}
+
+/// Tests GitHub authentication (resolving a per-project token override when `repo_id`
+/// is supplied) and optionally attaches a repository capability probe for `target_repo`.
+pub async fn test_github_connection_for_repo(
+    hub_home: &Path,
+    endpoints: &IntegrationEndpoints,
+    repo_id: Option<&str>,
+    target_repo: Option<(&str, &str)>,
+) -> GitHubTestResult {
+    let Some(resolved) = resolve_github_token_for_repo(hub_home, repo_id).await else {
         return GitHubTestResult::err(
             TokenSource::None,
-            "No GitHub token configured (save GITHUB_TOKEN in vault, set env, or sign in with gh CLI)"
-                .to_owned(),
+            "No GitHub token configured (save GITHUB_TOKEN in vault, set env, or sign in with gh CLI)".to_owned(),
         );
     };
+    let (token, source) = (resolved.token, resolved.source);
     let client = match build_http_client() {
         Ok(c) => c,
         Err(err) => return GitHubTestResult::err(source, scrub_error(hub_home, &token, &err)),
@@ -297,7 +510,7 @@ pub async fn test_github_connection(
         .get(&url)
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::USER_AGENT, "swarm-runner")
-        .header(header::ACCEPT, "application/vnd.github+json")
+        .header(header::ACCEPT, GITHUB_ACCEPT)
         .send()
         .await
     {
@@ -308,7 +521,14 @@ pub async fn test_github_connection(
     };
     let status = resp.status();
     let body_text = resp.text().await.unwrap_or_default();
-    parse_github_user_response(hub_home, &token, source, status, &body_text)
+    let mut res = parse_github_user_response(hub_home, &token, source, status, &body_text);
+    if res.ok
+        && let Some((owner, repo)) = target_repo
+    {
+        res.repo_probe =
+            Some(probe_github_repo_permissions(hub_home, endpoints, repo_id, owner, repo).await);
+    }
+    res
 }
 
 fn parse_github_user_response(
@@ -362,8 +582,7 @@ fn parse_github_user_response(
     }
 }
 
-/// Tests Linear authentication against `{linear_api_url}` (GraphQL `viewer` + `teams`)
-/// and redacts any leaked secrets from error messages.
+/// Tests Linear authentication against `{linear_api_url}` (GraphQL `viewer` + `teams`).
 pub async fn test_linear_connection(
     hub_home: &Path,
     endpoints: &IntegrationEndpoints,
@@ -424,7 +643,7 @@ fn parse_linear_graphql_response(
     if let Some(gql_err) = extract_linear_error(Some(&val)) {
         return LinearTestResult::err(source, scrub_error(hub_home, token, &gql_err));
     }
-    let viewer = val.pointer("/data/viewer").and_then(|v| {
+    let Some(viewer) = val.pointer("/data/viewer").and_then(|v| {
         Some(LinearViewer {
             id: v.get("id")?.as_str()?.to_owned(),
             name: v.get("name")?.as_str()?.to_owned(),
@@ -433,8 +652,7 @@ fn parse_linear_graphql_response(
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
         })
-    });
-    let Some(viewer) = viewer else {
+    }) else {
         return LinearTestResult::err(
             source,
             "Linear API response did not include authenticated viewer".to_owned(),
@@ -469,11 +687,11 @@ async fn read_gh_cli_token() -> Option<String> {
     let mut cmd = background_tokio_command(&gh_bin);
     cmd.args(["auth", "token"]).kill_on_drop(true);
     let output = timeout(GH_CLI_TIMEOUT, cmd.output()).await.ok()?.ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let token = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if token.is_empty() { None } else { Some(token) }
+    let token = output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())?;
+    (!token.is_empty()).then_some(token)
 }
 
 fn build_http_client() -> Result<reqwest::Client, String> {
@@ -484,19 +702,15 @@ fn build_http_client() -> Result<reqwest::Client, String> {
 }
 
 fn extract_linear_error(val: Option<&Value>) -> Option<String> {
-    let errors = val?.get("errors")?.as_array()?;
-    let msgs: Vec<&str> = errors
+    let msgs: Vec<&str> = val?
+        .get("errors")?
+        .as_array()?
         .iter()
         .filter_map(|e| e.get("message").and_then(Value::as_str))
         .collect();
-    if msgs.is_empty() {
-        None
-    } else {
-        Some(msgs.join("; "))
-    }
+    (!msgs.is_empty()).then(|| msgs.join("; "))
 }
 
 fn scrub_error(hub_home: &Path, active_token: &str, raw: &str) -> String {
-    let vault_scrubbed = redact_with_vault_secrets(hub_home, raw);
-    redact_text_with_secrets(&vault_scrubbed, &[active_token])
+    redact_text_with_secrets(&redact_with_vault_secrets(hub_home, raw), &[active_token])
 }

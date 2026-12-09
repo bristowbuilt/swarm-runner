@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
-use crate::adapters::integrations::IntegrationEndpoints;
+use crate::adapters::integrations::{
+    IntegrationEndpoints, RepoProbeTarget, probe_repo_permissions_http,
+};
 use crate::adapters::secrets::redact_with_vault_secrets;
 use crate::core::error::CoreError;
 use crate::core::github::{
@@ -18,7 +20,10 @@ use crate::core::github::{
     UpdateIssueInput, validate_comment_body, validate_create_issue, validate_create_pr,
     validate_merge_pr, validate_submit_review, validate_update_issue,
 };
-use crate::core::github_scope::{GitHubRepoProbeResult, GitHubTokenOrigin};
+use crate::core::github_scope::{
+    GitHubRepoProbeResult, GitHubTokenOrigin, format_forbidden_scope_error,
+    format_repo_not_found_scope_error,
+};
 use crate::core::integrations::{TokenSource, is_valid_github_owner, is_valid_github_repo};
 use crate::core::secrets::{mask_secret_value, redact_text_with_secrets};
 
@@ -144,17 +149,14 @@ impl GitHubClient {
         redact_text_with_secrets(&s, &[self.token.as_str()])
     }
 
-    async fn req(
+    async fn send_raw(
         &self,
         m: Method,
         o: &str,
         r: &str,
         suffix: &str,
         body: Option<Value>,
-    ) -> GhRes<Value> {
-        if !is_valid_github_owner(o) || !is_valid_github_repo(r) {
-            return Err(GitHubError::InvalidInput(format!("invalid repo '{o}/{r}'")));
-        }
+    ) -> GhRes<reqwest::Response> {
         let url = format!("{}/repos/{o}/{r}{suffix}", self.base_url);
         let mut req = self
             .http
@@ -166,11 +168,33 @@ impl GitHubClient {
         if let Some(payload) = body {
             req = req.json(&payload);
         }
-        let resp = req
-            .send()
+        req.send()
             .await
-            .map_err(|e| GitHubError::Transport(self.scrub(&e.to_string())))?;
+            .map_err(|e| GitHubError::Transport(self.scrub(&e.to_string())))
+    }
+
+    async fn is_repo_root_not_found(&self, o: &str, r: &str) -> bool {
+        self.send_raw(Method::GET, o, r, "", None)
+            .await
+            .is_ok_and(|resp| resp.status() == StatusCode::NOT_FOUND)
+    }
+
+    async fn req(
+        &self,
+        m: Method,
+        o: &str,
+        r: &str,
+        suffix: &str,
+        body: Option<Value>,
+    ) -> GhRes<Value> {
+        if !is_valid_github_owner(o) || !is_valid_github_repo(r) {
+            return Err(GitHubError::InvalidInput(format!("invalid repo '{o}/{r}'")));
+        }
+        let method_name = m.as_str().to_owned();
+        let resp = self.send_raw(m, o, r, suffix, body).await?;
         let status = resp.status();
+        let accepted = header_str(&resp, "x-accepted-github-permissions");
+        let scopes = header_str(&resp, "x-oauth-scopes");
         let text = resp
             .text()
             .await
@@ -179,8 +203,33 @@ impl GitHubClient {
             let safe = self.scrub(&extract_error_message(&text));
             return Err(match status {
                 StatusCode::UNAUTHORIZED => GitHubError::Unauthorized(safe),
-                StatusCode::FORBIDDEN => GitHubError::Forbidden(safe),
-                StatusCode::NOT_FOUND => GitHubError::NotFound(safe),
+                StatusCode::FORBIDDEN => {
+                    let msg = format_forbidden_scope_error(
+                        &method_name,
+                        suffix,
+                        o,
+                        r,
+                        &self.token_origin,
+                        accepted.as_deref(),
+                        scopes.as_deref(),
+                        &safe,
+                    );
+                    GitHubError::Forbidden(self.scrub(&msg))
+                }
+                StatusCode::NOT_FOUND => {
+                    if suffix.is_empty() || self.is_repo_root_not_found(o, r).await {
+                        let msg = format_repo_not_found_scope_error(
+                            o,
+                            r,
+                            &self.token_origin,
+                            self.project_token_key.as_deref(),
+                            &safe,
+                        );
+                        GitHubError::NotFound(self.scrub(&msg))
+                    } else {
+                        GitHubError::NotFound(safe)
+                    }
+                }
                 StatusCode::UNPROCESSABLE_ENTITY => GitHubError::Unprocessable(safe),
                 _ => GitHubError::Upstream {
                     status: status.as_u16(),
@@ -208,13 +257,13 @@ impl GitHubClient {
 
     async fn call<T: DeserializeOwned>(
         &self,
-        method: Method,
-        owner: &str,
-        repo: &str,
-        suffix: &str,
+        m: Method,
+        o: &str,
+        r: &str,
+        s: &str,
         body: Option<Value>,
     ) -> GhRes<T> {
-        self.decode(self.req(method, owner, repo, suffix, body).await?)
+        self.decode(self.req(m, o, r, s, body).await?)
     }
 
     async fn call_vec<T: DeserializeOwned>(&self, o: &str, r: &str, s: &str) -> GhRes<Vec<T>> {
@@ -222,8 +271,8 @@ impl GitHubClient {
     }
 
     pub async fn list_issues(&self, o: &str, r: &str, st: Option<&str>) -> GhRes<Vec<GitHubIssue>> {
-        let suffix = format!("/issues?state={}&per_page=50", normalize_state(st)?);
-        let Value::Array(items) = self.req(Method::GET, o, r, &suffix, None).await? else {
+        let s = format!("/issues?state={}&per_page=50", normalize_state(st)?);
+        let Value::Array(items) = self.req(Method::GET, o, r, &s, None).await? else {
             return Err(GitHubError::Parse("expected JSON array for issues".into()));
         };
         items
@@ -273,9 +322,14 @@ impl GitHubClient {
             let ls: Vec<&str> = l.iter().map(|s| s.trim()).collect();
             body.insert("labels".into(), json!(ls));
         }
-        let s = format!("/issues/{}", inp.number);
-        self.call(Method::PATCH, o, r, &s, Some(Value::Object(body)))
-            .await
+        self.call(
+            Method::PATCH,
+            o,
+            r,
+            &format!("/issues/{}", inp.number),
+            Some(Value::Object(body)),
+        )
+        .await
     }
 
     pub async fn list_issue_comments(
@@ -298,9 +352,14 @@ impl GitHubClient {
     ) -> GhRes<GitHubComment> {
         ensure_pos("issue number", num)?;
         validate_comment_body(body)?;
-        let s = format!("/issues/{num}/comments");
-        self.call(Method::POST, o, r, &s, Some(json!({ "body": body.trim() })))
-            .await
+        self.call(
+            Method::POST,
+            o,
+            r,
+            &format!("/issues/{num}/comments"),
+            Some(json!({ "body": body.trim() })),
+        )
+        .await
     }
 
     pub async fn list_pulls(
@@ -369,9 +428,14 @@ impl GitHubClient {
                 "PR update requires a field".into(),
             ));
         }
-        let s = format!("/pulls/{num}");
-        self.call(Method::PATCH, o, r, &s, Some(Value::Object(body)))
-            .await
+        self.call(
+            Method::PATCH,
+            o,
+            r,
+            &format!("/pulls/{num}"),
+            Some(Value::Object(body)),
+        )
+        .await
     }
 
     pub async fn list_pull_files(&self, o: &str, r: &str, num: u64) -> GhRes<Vec<GitHubPrFile>> {
@@ -400,9 +464,14 @@ impl GitHubClient {
         validate_submit_review(inp)?;
         let mut body = Map::from_iter([("event".into(), json!(inp.event.as_github_api_event()))]);
         opt_insert(&mut body, "body", inp.body.as_deref());
-        let s = format!("/pulls/{}/reviews", inp.number);
-        self.call(Method::POST, o, r, &s, Some(Value::Object(body)))
-            .await
+        self.call(
+            Method::POST,
+            o,
+            r,
+            &format!("/pulls/{}/reviews", inp.number),
+            Some(Value::Object(body)),
+        )
+        .await
     }
 
     pub async fn merge_pull(&self, o: &str, r: &str, inp: &MergePrInput) -> GhRes<MergePrResult> {
@@ -410,9 +479,14 @@ impl GitHubClient {
         let mut body = Map::from_iter([("merge_method".into(), json!(inp.method.as_str()))]);
         opt_insert(&mut body, "commit_title", inp.commit_title.as_deref());
         opt_insert(&mut body, "commit_message", inp.commit_message.as_deref());
-        let s = format!("/pulls/{}/merge", inp.number);
-        self.call(Method::PUT, o, r, &s, Some(Value::Object(body)))
-            .await
+        self.call(
+            Method::PUT,
+            o,
+            r,
+            &format!("/pulls/{}/merge", inp.number),
+            Some(Value::Object(body)),
+        )
+        .await
     }
 
     pub async fn list_check_runs(
@@ -442,21 +516,30 @@ impl GitHubClient {
 
     pub async fn rerun_workflow(&self, o: &str, r: &str, run_id: u64) -> GhRes<()> {
         ensure_pos("workflow run id", run_id)?;
-        let s = format!("/actions/runs/{run_id}/rerun");
-        let _ = self.req(Method::POST, o, r, &s, None).await?;
+        let _ = self
+            .req(
+                Method::POST,
+                o,
+                r,
+                &format!("/actions/runs/{run_id}/rerun"),
+                None,
+            )
+            .await?;
         Ok(())
     }
 
-    /// Probes the resolved token's repository capabilities (read repo, read/write issues,
-    /// push / `Contents: write`, and open PR / `Pull requests: write`) without mutating state.
-    #[allow(
-        clippy::todo,
-        clippy::unused_async,
-        reason = "PDD spec outline; builder implements repository capability probe"
-    )]
-    pub async fn probe_repo_permissions(&self, _o: &str, _r: &str) -> GitHubRepoProbeResult {
-        let _ = (&self.token_origin, &self.project_token_key);
-        todo!("probe repository visibility, issues, push, and PR permissions")
+    /// Probes the resolved token's repository capabilities without mutating state.
+    pub async fn probe_repo_permissions(&self, o: &str, r: &str) -> GitHubRepoProbeResult {
+        let target = RepoProbeTarget {
+            base_url: &self.base_url,
+            token: &self.token,
+            hub_home: self.hub_home.as_deref(),
+            origin: &self.token_origin,
+            project_token_key: self.project_token_key.as_deref(),
+            owner: o,
+            repo: r,
+        };
+        probe_repo_permissions_http(&self.http, &target).await
     }
 }
 
@@ -487,9 +570,16 @@ fn normalize_gh_object(v: &mut Value) {
         obj.insert("labels".into(), Value::Array(names));
     }
     if let Some(head) = obj.get("head").and_then(Value::as_object) {
-        let href = head.get("ref").and_then(Value::as_str).unwrap_or_default();
-        let hsha = head.get("sha").and_then(Value::as_str).unwrap_or_default();
-        let (href, hsha) = (href.to_owned(), hsha.to_owned());
+        let href = head
+            .get("ref")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let hsha = head
+            .get("sha")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
         obj.entry("head_ref").or_insert(Value::String(href));
         obj.entry("head_sha").or_insert(Value::String(hsha));
     }
@@ -523,6 +613,12 @@ fn normalize_state(state: Option<&str>) -> GhRes<&'static str> {
             "invalid state '{other}'"
         ))),
     }
+}
+fn header_str(resp: &reqwest::Response, name: &str) -> Option<String> {
+    resp.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned)
 }
 fn extract_error_message(body: &str) -> String {
     if let Ok(v) = serde_json::from_str::<Value>(body)

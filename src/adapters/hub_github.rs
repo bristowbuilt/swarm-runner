@@ -20,7 +20,7 @@ use crate::adapters::github::{GitHubClient, GitHubError};
 use crate::adapters::hub::lifecycle::github_pr::push_branch_to_origin;
 use crate::adapters::hub::{AdvisorStore, HubError, HubEvent, RegisteredRepo, SwarmHub};
 use crate::adapters::hub_integrations::effective_repo_integrations;
-use crate::adapters::integrations::resolve_github_token;
+use crate::adapters::integrations::resolve_github_token_for_repo;
 use crate::adapters::platform::background_tokio_command;
 use crate::core::error::CoreError;
 use crate::core::github::{
@@ -28,6 +28,7 @@ use crate::core::github::{
     summarize_ci_checks, validate_comment_body, validate_create_issue, validate_create_pr,
     validate_merge_pr, validate_safe_branch_name, validate_submit_review, validate_update_issue,
 };
+use crate::core::github_scope::repo_github_token_secret_key;
 use crate::core::integrations::{
     ExternalIssueLink, GitHubRepoBinding, IntegrationProvider, format_issue_brief_prompt,
 };
@@ -103,6 +104,9 @@ impl ApiErr {
     fn new(status: StatusCode, msg: &str) -> Self {
         Self(status, msg.to_owned())
     }
+    fn precond(msg: &str) -> Self {
+        Self(StatusCode::PRECONDITION_FAILED, msg.to_owned())
+    }
 }
 impl From<CoreError> for ApiErr {
     fn from(e: CoreError) -> Self {
@@ -129,11 +133,7 @@ impl From<GitHubError> for ApiErr {
             GitHubError::Forbidden(_) => StatusCode::FORBIDDEN,
             GitHubError::NotFound(_) => StatusCode::NOT_FOUND,
             GitHubError::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            GitHubError::Unauthorized(_)
-            | GitHubError::Upstream { .. }
-            | GitHubError::Transport(_)
-            | GitHubError::Parse(_)
-            | GitHubError::GitPush(_) => StatusCode::BAD_GATEWAY,
+            _ => StatusCode::BAD_GATEWAY,
         };
         Self::new(sc, &e.to_string())
     }
@@ -154,25 +154,25 @@ async fn resolve_ctx<E: TurnExecutor + 'static>(
     let (repo, store) = hub.open_store(repo_id)?;
     let cfg = effective_repo_integrations(&repo, &store)?;
     let binding = cfg.github.ok_or_else(|| {
-        ApiErr::new(
-            StatusCode::PRECONDITION_FAILED,
-            "GitHub repository binding is not configured for this repository",
-        )
+        ApiErr::precond("GitHub repository binding is not configured for this repository")
     })?;
-    let (token, _) = resolve_github_token(hub.hub_home()).await.ok_or_else(|| {
-        ApiErr::new(
-            StatusCode::PRECONDITION_FAILED,
-            "GitHub token is not configured (save GITHUB_TOKEN in Settings -> Integrations)",
-        )
-    })?;
-    let client = GitHubClient::new(hub.integration_endpoints(), token.clone())?
-        .with_hub_home(hub.hub_home());
+    let resolved = resolve_github_token_for_repo(hub.hub_home(), Some(repo_id))
+        .await
+        .ok_or_else(|| {
+            ApiErr::precond(
+                "GitHub token is not configured (save GITHUB_TOKEN in Settings -> Integrations)",
+            )
+        })?;
+    let client = GitHubClient::new(hub.integration_endpoints(), resolved.token.clone())?
+        .with_hub_home(hub.hub_home())
+        .with_token_origin(resolved.origin())
+        .with_project_token_key(repo_github_token_secret_key(repo_id));
     Ok(GitHubCtx {
         repo,
         store,
         binding,
         client,
-        token,
+        token: resolved.token,
     })
 }
 
