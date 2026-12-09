@@ -72,8 +72,8 @@ fn broker_in_mode(tmp: &TempDir, mode: WorkflowMode) -> SwarmBroker {
 #[test]
 fn mode_table_lists_roles_and_gates_per_mode() {
     use RoleId::{
-        Builder, Challenger, Helper, Qa, Reviewer, Scout, SeamReviewer, SpecAuthor, SpecChallenger,
-        Tester, VisualCritic,
+        Builder, Challenger, FormalVerifier, Helper, Qa, Reviewer, Scout, SeamReviewer, SpecAuthor,
+        SpecChallenger, Tester, VisualCritic,
     };
     assert_eq!(
         WorkflowMode::Standard.allowed_roles(),
@@ -88,6 +88,7 @@ fn mode_table_lists_roles_and_gates_per_mode() {
             Challenger,
             VisualCritic,
             Qa,
+            FormalVerifier,
             Helper
         ]
     );

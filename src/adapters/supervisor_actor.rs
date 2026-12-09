@@ -605,20 +605,24 @@ fn build_member_system_prompt(broker: &SwarmBroker, name: &MemberName, role: Rol
     let cfg = broker.project_config();
     let packs = broker.packs();
     let repo = broker.repo_root();
+    let proof_tier = broker.get_proof_tier().unwrap_or(cfg.project.proof_tier);
+    let workflow_mode = broker.get_workflow_mode().unwrap_or_default();
     let persona = packs.load_role_persona(repo, role);
     let profiles = packs.load_profile_hints(
         repo,
         &cfg.project.domains,
         cfg.project.architecture.as_deref(),
     );
+    let principles = packs.load_principles_for_role(repo, role, workflow_mode, proof_tier);
     let jigs = packs.load_jig_hints(repo, &cfg.project.jigs);
     compose_worker_prompt(&PromptInputs {
         member_name: name,
         role,
-        proof_tier: broker.get_proof_tier().unwrap_or(cfg.project.proof_tier),
-        workflow_mode: broker.get_workflow_mode().unwrap_or_default(),
+        proof_tier,
+        workflow_mode,
         role_persona: &persona,
         profile_hints: &profiles,
+        principles: &principles,
         jig_hints: &jigs,
         brief: "",
     })

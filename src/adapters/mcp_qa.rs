@@ -6,7 +6,7 @@ use crate::adapters::broker::SwarmBroker;
 use crate::adapters::visual_qa::resolve_visual_qa_out_dir;
 use crate::adapters::visual_qa_interactive::{InteractiveQaOptions, run_interactive_qa};
 use crate::core::check_mode::CheckMode;
-use crate::core::completion::{PddVerificationUpdate, is_independent_qa_role};
+use crate::core::completion::{PddVerificationUpdate, SafetyProof, is_independent_qa_role};
 use crate::core::pdd::LayerStatus;
 use crate::core::qa::{ApiSmokeCheck, VisualQaStep};
 use crate::core::types::MemberName;
@@ -91,9 +91,14 @@ pub(super) fn handle_pdd_record_signoff(
         _ => None,
     };
     let whole_run = args.get("whole_run").and_then(Value::as_bool) == Some(true);
+    let safety_proofs: Vec<SafetyProof> = match args.get("safety_proofs") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(v) => serde_json::from_value(v.clone())
+            .map_err(|e| format!("invalid 'safety_proofs': {e}"))?,
+    };
     // An approval runs the full check on the signed worktree, which can take minutes.
     let (signoff, merge) = super::off_the_async_threads(|| {
-        broker.record_signoff_and_merge(
+        broker.record_signoff_with_proofs(
             actor,
             member.as_ref(),
             whole_run,
@@ -101,6 +106,7 @@ pub(super) fn handle_pdd_record_signoff(
             summary,
             evidence,
             checks_run,
+            safety_proofs,
         )
     })
     .map_err(|e| e.to_string())?;
@@ -126,7 +132,7 @@ pub(super) async fn handle_run_visual_qa(
     let role = broker.member_role(actor).map_err(|e| e.to_string())?;
     if !is_independent_qa_role(role) {
         return Err(format!(
-            "role '{}' cannot run visual QA for the completion gate; a qa, visual-critic, tester, reviewer, seam-reviewer or challenger must run it",
+            "role '{}' cannot run visual QA for the completion gate; a qa, visual-critic, tester, reviewer, seam-reviewer, formal-verifier or challenger must run it",
             role.as_str()
         ));
     }
@@ -202,7 +208,7 @@ pub(super) async fn handle_run_visual_qa(
 pub(super) fn pdd_tool_descriptor() -> Value {
     json!({
         "name": "pdd",
-        "description": "PDD spec lock, L1-L3 verification stack, and independent QA sign-off (submit_spec, approve_invariants, assign_builder, lock_spec, record_verification, record_signoff, status). `submit_spec` needs `test_command` (the command that runs the spec's tests, e.g. `cargo test --test auth_spec`) unless the tier is `none`, plus `build_command` when the project has a build step. A spec locks once an independent reviewer approves its invariants (`approve_invariants` records the caller as approver; the spec author, builder and coordinator cannot approve) and, at `lock_spec`, the harness runs the commands in the author's workspace at that commit: the build must pass and the tests must FAIL, or the lock is refused as hollow. `record_verification` with `l1:\"pass\"` runs the same commands where the built work is (the workspace of `member` if given, else of the spec's one assigned builder, else the caller's): both must exit 0 or the pass is refused. `mutation_kill_rate_pct` is only checked when the project opts into mutation testing.",
+        "description": "PDD spec lock, L1-L3 verification stack, and independent QA sign-off (submit_spec, approve_invariants, assign_builder, lock_spec, record_verification, record_signoff, status). `submit_spec` needs `test_command` (the command that runs the spec's tests, e.g. `cargo test --test auth_spec`) unless the tier is `none`, plus `build_command` when the project has a build step. A spec locks once an independent reviewer approves its invariants (`approve_invariants` records the caller as approver; the spec author, builder and coordinator cannot approve) and, at `lock_spec`, the harness runs the commands in the author's workspace at that commit: the build must pass and the tests must FAIL, or the lock is refused as hollow. `record_verification` with `l1:\"pass\"` runs the same commands where the built work is (the workspace of `member` if given, else of the spec's one assigned builder, else the caller's): both must exit 0 or the pass is refused. `mutation_kill_rate_pct` is only checked when the project opts into mutation testing. Whole-run `record_signoff` on Contract, Stateful, or Formal proof tiers requires at least one executed Step-4 blast-radius safety proof (`safety_proofs` entry with `proof_step: 4` and `exit_code: 0`).",
         "inputSchema": {
             "type": "object",
             "required": ["action"],
@@ -225,7 +231,27 @@ pub(super) fn pdd_tool_descriptor() -> Value {
                 "mutation_kill_rate_pct": { "type": "integer", "minimum": 0, "maximum": 100 },
                 "approved": { "type": "boolean" },
                 "summary": { "type": "string" },
-                "checks_run": { "type": "array", "items": { "type": "string" } }
+                "checks_run": { "type": "array", "items": { "type": "string" } },
+                "safety_proofs": safety_proofs_schema()
+            }
+        }
+    })
+}
+
+fn safety_proofs_schema() -> Value {
+    json!({
+        "type": "array",
+        "description": "record_signoff: executed blast-radius safety proofs (Contract/Stateful/Formal whole-run approval requires at least one Step-4 proof with exit_code 0).",
+        "items": {
+            "type": "object",
+            "required": ["surface", "safety_fact", "proof_step", "command", "exit_code", "observed"],
+            "properties": {
+                "surface": { "type": "string", "description": "System surface or boundary proved." },
+                "safety_fact": { "type": "string", "description": "Concrete safety fact or invariant verified." },
+                "proof_step": { "type": "integer", "minimum": 1, "maximum": 4, "description": "Blast-radius proof step (1..=4; Step 4 required on Contract/Stateful/Formal whole-run approval)." },
+                "command": { "type": "string", "description": "Exact command executed to prove the safety fact." },
+                "exit_code": { "type": "integer", "description": "Observed process exit code (0 for passing proof)." },
+                "observed": { "type": "string", "description": "Observed output or verification evidence." }
             }
         }
     })
@@ -234,7 +260,7 @@ pub(super) fn pdd_tool_descriptor() -> Value {
 pub(super) fn run_visual_qa_tool_descriptor() -> Value {
     json!({
         "name": "run_visual_qa",
-        "description": "Run Full-Scope Interactive + Visual + Live-App QA in headless Playwright Chromium across desktop (1440x900) and mobile (390x844) light/dark views, with optional worktree targeting (`member`), app boot (`start_command`), scripted UI `steps`, and HTTP `api_checks`. Fails on console/page/network 4xx-5xx errors, broken images, overflow, CLS > 0.05, or failed steps/APIs. Only an independent checker (qa, visual-critic, tester, reviewer, seam-reviewer or challenger) may run it; the coordinator, builders and spec authors are refused.",
+        "description": "Run Full-Scope Interactive + Visual + Live-App QA in headless Playwright Chromium across desktop (1440x900) and mobile (390x844) light/dark views, with optional worktree targeting (`member`), app boot (`start_command`), scripted UI `steps`, and HTTP `api_checks`. Fails on console/page/network 4xx-5xx errors, broken images, overflow, CLS > 0.05, or failed steps/APIs. Only an independent checker (qa, visual-critic, tester, reviewer, seam-reviewer, formal-verifier or challenger) may run it; the coordinator, builders and spec authors are refused.",
         "inputSchema": {
             "type": "object",
             "required": ["url"],

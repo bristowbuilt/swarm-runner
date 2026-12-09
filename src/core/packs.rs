@@ -3,6 +3,43 @@ use std::path::{Path, PathBuf};
 
 use crate::core::types::{MemberName, ProofTier, RoleId, Seq, WorkflowMode};
 
+/// Built-in craft playbook names loaded from `packs/principles/<name>.md`.
+pub const BUILTIN_PRINCIPLE_NAMES: &[&str] = &[
+    "prove-it-works",
+    "build-the-lever",
+    "blast-radius",
+    "verification-lever",
+];
+
+/// Returns the targeted craft playbook names for `(role, workflow_mode, proof_tier)`.
+pub const fn principle_names_for_role(
+    role: RoleId,
+    workflow_mode: WorkflowMode,
+    proof_tier: ProofTier,
+) -> &'static [&'static str] {
+    if matches!(workflow_mode, WorkflowMode::QuickFix) || matches!(proof_tier, ProofTier::None) {
+        return &[];
+    }
+    match role {
+        RoleId::Scout | RoleId::Mechanic | RoleId::Helper => &[],
+        RoleId::Coordinator | RoleId::Qa | RoleId::VisualCritic => {
+            if matches!(proof_tier, ProofTier::Stateful | ProofTier::Formal) {
+                &["prove-it-works", "verification-lever"]
+            } else {
+                &["prove-it-works"]
+            }
+        }
+        RoleId::Builder | RoleId::Tester | RoleId::SpecAuthor => {
+            &["prove-it-works", "build-the-lever"]
+        }
+        RoleId::SeamReviewer
+        | RoleId::Reviewer
+        | RoleId::Challenger
+        | RoleId::SpecChallenger
+        | RoleId::FormalVerifier => &["prove-it-works", "blast-radius"],
+    }
+}
+
 /// Lean prompt bundle assembled for a worker (~1-2 pages of pure craft + board physics, zero forms).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PromptInputs<'a> {
@@ -12,6 +49,7 @@ pub struct PromptInputs<'a> {
     pub workflow_mode: WorkflowMode,
     pub role_persona: &'a str,
     pub profile_hints: &'a [String],
+    pub principles: &'a [String],
     pub jig_hints: &'a [String],
     pub brief: &'a str,
 }
@@ -81,6 +119,13 @@ pub fn compose_worker_prompt(inputs: &PromptInputs<'_>) -> String {
         sections.push(format!(
             "## Project conventions\n\n{}",
             inputs.profile_hints.join("\n\n")
+        ));
+    }
+
+    if !inputs.principles.is_empty() && inputs.role != RoleId::Scout {
+        sections.push(format!(
+            "## Craft playbooks\n\n{}",
+            inputs.principles.join("\n\n")
         ));
     }
 
@@ -178,6 +223,7 @@ mod tests {
             workflow_mode: WorkflowMode::Standard,
             role_persona: "persona",
             profile_hints: &[],
+            principles: &[],
             jig_hints: &jig,
             brief: "",
         })
@@ -192,6 +238,119 @@ mod tests {
         let builder = prompt_for(RoleId::Builder);
         assert!(builder.contains("run_check{mode:\"full\"}"), "{builder}");
         assert!(!builder.contains("You are read-only"), "{builder}");
+    }
+
+    #[test]
+    fn principle_routing_excludes_quick_fix_none_and_scout() {
+        let empty: &[&str] = &[];
+        assert_eq!(
+            principle_names_for_role(RoleId::Builder, WorkflowMode::QuickFix, ProofTier::Stateful),
+            empty
+        );
+        assert_eq!(
+            principle_names_for_role(RoleId::Qa, WorkflowMode::QuickFix, ProofTier::Formal),
+            empty
+        );
+        assert_eq!(
+            principle_names_for_role(RoleId::Builder, WorkflowMode::Standard, ProofTier::None),
+            empty
+        );
+        assert_eq!(
+            principle_names_for_role(RoleId::Scout, WorkflowMode::Standard, ProofTier::Formal),
+            empty
+        );
+        assert_eq!(
+            principle_names_for_role(
+                RoleId::Mechanic,
+                WorkflowMode::Standard,
+                ProofTier::Stateful
+            ),
+            empty
+        );
+        assert_eq!(
+            principle_names_for_role(RoleId::Helper, WorkflowMode::Standard, ProofTier::Stateful),
+            empty
+        );
+    }
+
+    #[test]
+    fn principle_routing_assigns_targeted_sets_per_role() {
+        assert_eq!(
+            principle_names_for_role(RoleId::Builder, WorkflowMode::Standard, ProofTier::Contract),
+            &["prove-it-works", "build-the-lever"]
+        );
+        assert_eq!(
+            principle_names_for_role(
+                RoleId::SeamReviewer,
+                WorkflowMode::Standard,
+                ProofTier::Stateful
+            ),
+            &["prove-it-works", "blast-radius"]
+        );
+        assert_eq!(
+            principle_names_for_role(
+                RoleId::FormalVerifier,
+                WorkflowMode::Standard,
+                ProofTier::Formal
+            ),
+            &["prove-it-works", "blast-radius"]
+        );
+        assert_eq!(
+            principle_names_for_role(RoleId::Qa, WorkflowMode::Standard, ProofTier::Contract),
+            &["prove-it-works"]
+        );
+        assert_eq!(
+            principle_names_for_role(RoleId::Qa, WorkflowMode::Standard, ProofTier::Stateful),
+            &["prove-it-works", "verification-lever"]
+        );
+        assert_eq!(
+            principle_names_for_role(
+                RoleId::Coordinator,
+                WorkflowMode::Standard,
+                ProofTier::Formal
+            ),
+            &["prove-it-works", "verification-lever"]
+        );
+    }
+
+    #[test]
+    fn craft_playbooks_render_after_profile_hints_and_never_for_scout() {
+        let name = MemberName::parse_any("worker-1").unwrap_or_else(|_| MemberName::coordinator());
+        let profile = vec!["profile hint".to_owned()];
+        let principles = vec!["playbook A".to_owned(), "playbook B".to_owned()];
+        let jig = vec!["jig hint".to_owned()];
+
+        let builder = compose_worker_prompt(&PromptInputs {
+            member_name: &name,
+            role: RoleId::Builder,
+            proof_tier: ProofTier::Stateful,
+            workflow_mode: WorkflowMode::Standard,
+            role_persona: "persona",
+            profile_hints: &profile,
+            principles: &principles,
+            jig_hints: &jig,
+            brief: "task",
+        });
+        let prof_idx = builder.find("## Project conventions").unwrap_or(usize::MAX);
+        let play_idx = builder.find("## Craft playbooks").unwrap_or(usize::MAX);
+        let jig_idx = builder
+            .find("## Checks for this project")
+            .unwrap_or(usize::MAX);
+        assert!(prof_idx < play_idx && play_idx < jig_idx, "{builder}");
+        assert!(builder.contains("playbook A\n\nplaybook B"), "{builder}");
+
+        let scout = compose_worker_prompt(&PromptInputs {
+            member_name: &name,
+            role: RoleId::Scout,
+            proof_tier: ProofTier::Stateful,
+            workflow_mode: WorkflowMode::Standard,
+            role_persona: "persona",
+            profile_hints: &profile,
+            principles: &principles,
+            jig_hints: &jig,
+            brief: "task",
+        });
+        assert!(!scout.contains("## Craft playbooks"), "{scout}");
     }
 
     #[test]

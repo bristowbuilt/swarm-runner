@@ -2,8 +2,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::check_mode::{CheckGateVerdict, CheckMode, evaluate_full_check_verdict};
 use crate::core::error::CoreError;
+use crate::core::formal::{FormalCheckRun, evaluate_formal_runs};
 use crate::core::pdd::{LayerStatus, PddSpec};
 use crate::core::types::{MemberName, ProofTier, RoleId, WorkflowMode};
+use crate::core::verify_pack::{VerificationPackRun, evaluate_pack_runs};
 
 /// Pure update payload for recording Layer 1–3 verification evidence on a [`PddSpec`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -60,6 +62,56 @@ pub fn apply_pdd_verification(
     Ok(())
 }
 
+/// Executed blast-radius safety proof attached to an independent QA / reviewer sign-off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafetyProof {
+    pub surface: String,
+    pub safety_fact: String,
+    pub proof_step: u8,
+    pub command: String,
+    pub exit_code: i32,
+    pub observed: String,
+}
+
+/// Validates every safety proof entry (`proof_step` in `1..=4` and required text fields non-empty).
+pub fn validate_safety_proofs(proofs: &[SafetyProof]) -> Result<(), CoreError> {
+    for (idx, p) in proofs.iter().enumerate() {
+        if !(1..=4).contains(&p.proof_step) {
+            return Err(CoreError::InvalidConfig(format!(
+                "safety_proofs[{idx}].proof_step must be 1..=4 (got {})",
+                p.proof_step
+            )));
+        }
+        for (field, val) in [
+            ("surface", p.surface.as_str()),
+            ("safety_fact", p.safety_fact.as_str()),
+            ("command", p.command.as_str()),
+            ("observed", p.observed.as_str()),
+        ] {
+            if val.trim().is_empty() {
+                return Err(CoreError::InvalidConfig(format!(
+                    "safety_proofs[{idx}].{field} must not be empty"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Returns true when at least one valid Step-4 safety proof exited with code `0`.
+pub fn has_passing_step4_proof(proofs: &[SafetyProof]) -> bool {
+    proofs.iter().any(is_passing_step4_proof)
+}
+
+fn is_passing_step4_proof(p: &SafetyProof) -> bool {
+    p.proof_step == 4
+        && p.exit_code == 0
+        && !p.surface.trim().is_empty()
+        && !p.safety_fact.trim().is_empty()
+        && !p.command.trim().is_empty()
+        && !p.observed.trim().is_empty()
+}
+
 /// Independent verifier or QA sign-off recorded on a swarm run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QaSignOff {
@@ -81,6 +133,8 @@ pub struct QaSignOff {
     /// The commit the broker read and checked; `None` outside a git repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub safety_proofs: Vec<SafetyProof>,
 }
 
 /// Persisted run-level verification evidence accumulated by broker tools (`run_check`,
@@ -110,6 +164,10 @@ pub struct VerificationLedger {
     /// Merge commits the merge queue made on the repo root's branch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queue_merges: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verification_packs: Vec<VerificationPackRun>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub formal_checks: Vec<FormalCheckRun>,
 }
 
 /// Structured blocker explaining why a coordinator `[done]` attempt was rejected.
@@ -185,6 +243,8 @@ pub struct CompletionGateContext<'a> {
     /// Commits in `base_sha..HEAD` that no standing approval covers and the merge queue did not
     /// make (see [`approved_commits`]); empty outside a git repository.
     pub unreviewed_commits: &'a [String],
+    /// Repository-local `.swarm/verify/<name>/ctl` verification packs discovered on disk.
+    pub discovered_verification_packs: &'a [String],
 }
 
 /// Returns true if `role` is an independent verifier/QA role allowed to sign off on builds.
@@ -194,6 +254,7 @@ pub const fn is_independent_qa_role(role: RoleId) -> bool {
         RoleId::Reviewer
             | RoleId::SeamReviewer
             | RoleId::Qa
+            | RoleId::FormalVerifier
             | RoleId::VisualCritic
             | RoleId::Tester
             | RoleId::Challenger
@@ -233,6 +294,8 @@ pub fn evaluate_completion_gate(ctx: &CompletionGateContext<'_>) -> CompletionGa
         push_lightweight_spec_check(ctx, &mut checks);
     }
     evaluate_visual_gate(ctx, &mut blockers, &mut checks);
+    evaluate_verification_pack_gate(ctx, &mut blockers, &mut checks);
+    evaluate_formal_gate(ctx, &mut blockers, &mut checks);
     evaluate_signoff_gate(ctx, &mut blockers, &mut checks);
     evaluate_unreviewed_commits(ctx, &mut blockers);
 
@@ -447,6 +510,120 @@ fn evaluate_unreviewed_commits(ctx: &CompletionGateContext<'_>, blockers: &mut V
     });
 }
 
+fn evaluate_verification_pack_gate(
+    ctx: &CompletionGateContext<'_>,
+    blockers: &mut Vec<GateBlocker>,
+    checks: &mut Vec<GateCheckView>,
+) {
+    if !(ctx.workflow_mode.gates().pdd_specs && ctx.proof_tier >= ProofTier::Stateful) {
+        return;
+    }
+    if ctx.discovered_verification_packs.is_empty() {
+        checks.push(GateCheckView {
+            id: "verification_packs".to_owned(),
+            label: "Persistent Verification Packs".to_owned(),
+            status: "not_required".to_owned(),
+            detail: "No `.swarm/verify/*/ctl` verification packs discovered.".to_owned(),
+        });
+        return;
+    }
+    let status = evaluate_pack_runs(
+        ctx.discovered_verification_packs,
+        &ctx.ledger.verification_packs,
+        ctx.current_head_sha,
+    );
+    if status.passed {
+        checks.push(GateCheckView {
+            id: "verification_packs".to_owned(),
+            label: "Persistent Verification Packs".to_owned(),
+            status: "pass".to_owned(),
+            detail: status.detail,
+        });
+    } else {
+        checks.push(GateCheckView {
+            id: "verification_packs".to_owned(),
+            label: "Persistent Verification Packs".to_owned(),
+            status: "pending".to_owned(),
+            detail: status.detail.clone(),
+        });
+        blockers.push(GateBlocker {
+            code: "verification_pack_required".to_owned(),
+            title: "Persistent verification pack gate not satisfied".to_owned(),
+            detail: status.detail,
+        });
+    }
+}
+
+fn evaluate_formal_gate(
+    ctx: &CompletionGateContext<'_>,
+    blockers: &mut Vec<GateBlocker>,
+    checks: &mut Vec<GateCheckView>,
+) {
+    if !(ctx.workflow_mode.gates().pdd_specs && ctx.proof_tier == ProofTier::Formal) {
+        return;
+    }
+    let status = evaluate_formal_runs(&ctx.ledger.formal_checks, ctx.current_head_sha);
+    if status.passed {
+        checks.push(GateCheckView {
+            id: "formal_verification".to_owned(),
+            label: "Formal TLA+/TLC Model Check".to_owned(),
+            status: "pass".to_owned(),
+            detail: status.detail,
+        });
+    } else {
+        checks.push(GateCheckView {
+            id: "formal_verification".to_owned(),
+            label: "Formal TLA+/TLC Model Check".to_owned(),
+            status: "pending".to_owned(),
+            detail: status.detail.clone(),
+        });
+        blockers.push(GateBlocker {
+            code: "formal_verification_required".to_owned(),
+            title: "Formal TLA+/TLC verification not satisfied".to_owned(),
+            detail: status.detail,
+        });
+    }
+}
+
+fn evaluate_step4_safety_proofs(
+    ctx: &CompletionGateContext<'_>,
+    signoff: &QaSignOff,
+    blockers: &mut Vec<GateBlocker>,
+    checks: &mut Vec<GateCheckView>,
+) {
+    if ctx.workflow_mode == WorkflowMode::QuickFix || ctx.proof_tier < ProofTier::Contract {
+        return;
+    }
+    if has_passing_step4_proof(&signoff.safety_proofs) {
+        let count = signoff
+            .safety_proofs
+            .iter()
+            .filter(|p| is_passing_step4_proof(p))
+            .count();
+        checks.push(GateCheckView {
+            id: "safety_proofs".to_owned(),
+            label: "Step-4 Blast-Radius Safety Proofs".to_owned(),
+            status: "pass".to_owned(),
+            detail: format!(
+                "{count} passing Step-4 blast-radius safety proof(s) verified on HEAD."
+            ),
+        });
+    } else {
+        let detail = "Whole-run approval on Contract/Stateful/Formal proof tiers requires at least one executed Step-4 blast-radius safety proof (`proof_step: 4`, `exit_code: 0`) attached to `record_signoff`.".to_owned();
+        checks.push(GateCheckView {
+            id: "safety_proofs".to_owned(),
+            label: "Step-4 Blast-Radius Safety Proofs".to_owned(),
+            status: "pending".to_owned(),
+            detail: detail.clone(),
+        });
+        blockers.push(GateBlocker {
+            code: "safety_proof_required".to_owned(),
+            title: "Step-4 blast-radius safety proof missing".to_owned(),
+            detail,
+        });
+    }
+}
+
 fn evaluate_signoff_gate(
     ctx: &CompletionGateContext<'_>,
     blockers: &mut Vec<GateBlocker>,
@@ -480,6 +657,7 @@ fn evaluate_signoff_gate(
                 ),
                 checks,
             );
+            evaluate_step4_safety_proofs(ctx, s, blockers, checks);
             return;
         }
         Some(s) if s.approved => {}
@@ -778,11 +956,300 @@ mod tests {
             override_reason: None,
             min_mutation_kill_rate: tier.min_mutation_kill_rate().filter(|_| mutation_testing),
             unreviewed_commits: &[],
+            discovered_verification_packs: &[],
         });
         result
             .blockers
             .iter()
             .any(|b| b.code == "pdd_l3_unverified")
+    }
+
+    fn base_ctx<'a>(
+        mode: WorkflowMode,
+        tier: ProofTier,
+        head: Option<&'a str>,
+        specs: &'a [PddSpec],
+        ledger: &'a VerificationLedger,
+        packs: &'a [String],
+    ) -> CompletionGateContext<'a> {
+        CompletionGateContext {
+            workflow_mode: mode,
+            proof_tier: tier,
+            current_head_sha: head,
+            changed_files_count: 1,
+            has_builders: true,
+            builders: &[],
+            tickets: 1,
+            specs,
+            ledger,
+            frontend_ui_active: false,
+            ui_files_changed: false,
+            override_reason: None,
+            min_mutation_kill_rate: None,
+            unreviewed_commits: &[],
+            discovered_verification_packs: packs,
+        }
+    }
+
+    fn step4_proof(exit_code: i32) -> SafetyProof {
+        SafetyProof {
+            surface: "completion gate".to_owned(),
+            safety_fact: "rejects unverified closure".to_owned(),
+            proof_step: 4,
+            command: "cargo test completion".to_owned(),
+            exit_code,
+            observed: "all assertions passed".to_owned(),
+        }
+    }
+
+    fn whole_run_signoff(head: &str, safety_proofs: Vec<SafetyProof>) -> QaSignOff {
+        QaSignOff {
+            verifier: MemberName::parse_any("qa").unwrap_or_else(|_| unreachable!()),
+            role: RoleId::Qa,
+            approved: true,
+            summary: "verified".to_owned(),
+            evidence: String::new(),
+            checks_run: Vec::new(),
+            recorded_at_utc: "2026-12-08T00:00:00Z".to_owned(),
+            ticket: None,
+            builder: None,
+            commit_sha: Some(head.to_owned()),
+            safety_proofs,
+        }
+    }
+
+    #[test]
+    fn validates_safety_proofs_and_enforces_step4_gate() {
+        assert!(validate_safety_proofs(&[step4_proof(0)]).is_ok());
+        let mut bad_step = step4_proof(0);
+        bad_step.proof_step = 5;
+        assert!(validate_safety_proofs(&[bad_step]).is_err());
+        let mut bad_field = step4_proof(0);
+        bad_field.command = "   ".to_owned();
+        assert!(validate_safety_proofs(&[bad_field]).is_err());
+        assert!(!has_passing_step4_proof(&[step4_proof(1)]));
+        assert!(has_passing_step4_proof(&[step4_proof(0)]));
+
+        let mut ledger = VerificationLedger::default();
+        ledger
+            .qa_sign_offs
+            .push(whole_run_signoff("h1", Vec::new()));
+
+        let blocked = evaluate_completion_gate(&base_ctx(
+            WorkflowMode::Standard,
+            ProofTier::Contract,
+            Some("h1"),
+            &[],
+            &ledger,
+            &[],
+        ));
+        assert!(
+            blocked
+                .blockers
+                .iter()
+                .any(|b| b.code == "safety_proof_required")
+        );
+        assert!(
+            !blocked
+                .blockers
+                .iter()
+                .any(|b| b.code == "independent_signoff_required")
+        );
+        assert!(
+            blocked
+                .checks
+                .iter()
+                .any(|c| c.id == "qa_signoff" && c.status == "pass")
+        );
+        assert!(
+            blocked
+                .checks
+                .iter()
+                .any(|c| c.id == "safety_proofs" && c.status == "pending")
+        );
+
+        let qf = evaluate_completion_gate(&base_ctx(
+            WorkflowMode::QuickFix,
+            ProofTier::Stateful,
+            Some("h1"),
+            &[],
+            &ledger,
+            &[],
+        ));
+        assert!(
+            !qf.blockers
+                .iter()
+                .any(|b| b.code == "safety_proof_required")
+        );
+
+        let none_tier = evaluate_completion_gate(&base_ctx(
+            WorkflowMode::Standard,
+            ProofTier::None,
+            Some("h1"),
+            &[],
+            &ledger,
+            &[],
+        ));
+        assert!(
+            !none_tier
+                .blockers
+                .iter()
+                .any(|b| b.code == "safety_proof_required")
+        );
+
+        ledger
+            .qa_sign_offs
+            .push(whole_run_signoff("h1", vec![step4_proof(0)]));
+        let ok = evaluate_completion_gate(&base_ctx(
+            WorkflowMode::Standard,
+            ProofTier::Stateful,
+            Some("h1"),
+            &[],
+            &ledger,
+            &[],
+        ));
+        assert!(
+            !ok.blockers
+                .iter()
+                .any(|b| b.code == "safety_proof_required")
+        );
+        assert!(
+            ok.checks
+                .iter()
+                .any(|c| c.id == "safety_proofs" && c.status == "pass")
+        );
+    }
+
+    #[test]
+    fn enforces_verification_pack_gate() {
+        let packs = vec!["api".to_owned()];
+        let mut ledger = VerificationLedger::default();
+
+        let no_packs = evaluate_completion_gate(&base_ctx(
+            WorkflowMode::Standard,
+            ProofTier::Stateful,
+            Some("h1"),
+            &[],
+            &ledger,
+            &[],
+        ));
+        assert!(
+            no_packs
+                .checks
+                .iter()
+                .any(|c| c.id == "verification_packs" && c.status == "not_required")
+        );
+
+        let missing_pack = evaluate_completion_gate(&base_ctx(
+            WorkflowMode::Standard,
+            ProofTier::Stateful,
+            Some("h1"),
+            &[],
+            &ledger,
+            &packs,
+        ));
+        assert!(
+            missing_pack
+                .blockers
+                .iter()
+                .any(|b| b.code == "verification_pack_required")
+        );
+
+        ledger.verification_packs.push(VerificationPackRun {
+            pack_name: "api".to_owned(),
+            target: "all".to_owned(),
+            head_sha: Some("h1".to_owned()),
+            passed: true,
+            doctor_passed: true,
+            teardown_clean: true,
+            git_clean: true,
+            leaked_processes: 0,
+            evidence_dir: "out".to_owned(),
+            features: Vec::new(),
+            summary: "ok".to_owned(),
+            recorded_at_utc: "2026-12-08T00:00:00Z".to_owned(),
+            runner: Some("qa".to_owned()),
+        });
+        let pass_pack = evaluate_completion_gate(&base_ctx(
+            WorkflowMode::Standard,
+            ProofTier::Stateful,
+            Some("h1"),
+            &[],
+            &ledger,
+            &packs,
+        ));
+        assert!(
+            !pass_pack
+                .blockers
+                .iter()
+                .any(|b| b.code == "verification_pack_required")
+        );
+        assert!(
+            pass_pack
+                .checks
+                .iter()
+                .any(|c| c.id == "verification_packs" && c.status == "pass")
+        );
+    }
+
+    #[test]
+    fn enforces_formal_verification_gate() {
+        let packs = vec!["api".to_owned()];
+        let mut ledger = VerificationLedger::default();
+        let missing_formal = evaluate_completion_gate(&base_ctx(
+            WorkflowMode::Standard,
+            ProofTier::Formal,
+            Some("h1"),
+            &[],
+            &ledger,
+            &packs,
+        ));
+        assert!(
+            missing_formal
+                .blockers
+                .iter()
+                .any(|b| b.code == "formal_verification_required")
+        );
+
+        ledger.formal_checks.push(FormalCheckRun {
+            spec_path: "specs/Lock.tla".to_owned(),
+            cfg_path: "specs/Lock.cfg".to_owned(),
+            view_path: None,
+            sync_commit_sha: Some("abc1234".to_owned()),
+            head_sha: Some("h1".to_owned()),
+            distinct_states: 10,
+            states_generated: 20,
+            arrow_count: 2,
+            errors: 0,
+            falsified: true,
+            falsification_detail: None,
+            chart_mmd_path: Some("specs/Lock.mmd".to_owned()),
+            report_path: None,
+            chart_mmd: Some("stateDiagram-v2\n a --> b".to_owned()),
+            recorded_at_utc: "2026-12-08T00:00:00Z".to_owned(),
+            runner: Some("formal-verifier".to_owned()),
+        });
+        let pass_formal = evaluate_completion_gate(&base_ctx(
+            WorkflowMode::Standard,
+            ProofTier::Formal,
+            Some("h1"),
+            &[],
+            &ledger,
+            &packs,
+        ));
+        assert!(
+            !pass_formal
+                .blockers
+                .iter()
+                .any(|b| b.code == "formal_verification_required")
+        );
+        assert!(
+            pass_formal
+                .checks
+                .iter()
+                .any(|c| c.id == "formal_verification" && c.status == "pass")
+        );
+        assert!(is_independent_qa_role(RoleId::FormalVerifier));
     }
 
     #[test]

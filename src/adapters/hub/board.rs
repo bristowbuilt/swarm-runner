@@ -211,8 +211,10 @@ fn derive_active_stage(
         return "needs_human";
     }
     let has_active_reviewer = members.iter().any(|m| {
-        matches!(m.role, RoleId::Reviewer | RoleId::VisualCritic | RoleId::Qa)
-            && m.state == crate::core::types::MemberState::Working
+        matches!(
+            m.role,
+            RoleId::Reviewer | RoleId::FormalVerifier | RoleId::VisualCritic | RoleId::Qa
+        ) && m.state == crate::core::types::MemberState::Working
     });
     if has_active_reviewer {
         return "reviewing";
@@ -231,10 +233,12 @@ fn derive_active_stage(
     if has_spec_worker || specs.iter().any(|s| !s.is_locked()) {
         return "spec";
     }
-    if members
-        .iter()
-        .any(|m| matches!(m.role, RoleId::Reviewer | RoleId::VisualCritic | RoleId::Qa))
-    {
+    if members.iter().any(|m| {
+        matches!(
+            m.role,
+            RoleId::Reviewer | RoleId::FormalVerifier | RoleId::VisualCritic | RoleId::Qa
+        )
+    }) {
         return "reviewing";
     }
     if members

@@ -530,6 +530,20 @@ pub fn run_doctor_checks(config: &ProjectConfig) -> Vec<ToolCheck> {
     if config.project.jigs.iter().any(|j| j == "typescript") {
         checks.push(probe_tool("node", "typescript jig & Playwright Visual QA"));
     }
+    for status in
+        crate::adapters::formal::probe_formal_tools(&crate::adapters::config::default_hub_home())
+    {
+        let required_for = match (&status.detail, status.available) {
+            (Some(detail), false) => format!("{} — {detail}", status.required_for),
+            _ => status.required_for.to_owned(),
+        };
+        checks.push(ToolCheck {
+            tool: status.tool.to_owned(),
+            available: status.available,
+            required_for,
+            detail: status.detail,
+        });
+    }
     checks
 }
 

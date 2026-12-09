@@ -149,7 +149,7 @@ function renderOverview(teamOnly) {
 
   // The decisions sit in their own box so a refresh never takes away a text box being typed in.
   if (!el.querySelector('[data-rv-decisions]')) {
-    el.innerHTML = '<div data-rv-head></div><div data-rv-decisions></div><div data-rv-tickets></div><div data-rv-team></div>';
+    el.innerHTML = '<div data-rv-head></div><div data-rv-decisions></div><div data-rv-tickets></div><div data-rv-verification></div><div data-rv-team></div>';
     teamOnly = false;
   }
   if (!teamOnly) {
@@ -157,6 +157,12 @@ function renderOverview(teamOnly) {
     el.querySelector('[data-rv-head]').innerHTML = renderRunHead(p);
     renderRunDecisionsInto(el.querySelector('[data-rv-decisions]'), p);
     el.querySelector('[data-rv-tickets]').innerHTML = renderRunTickets(p);
+    const vfBox = el.querySelector('[data-rv-verification]');
+    if (vfBox) {
+      vfBox.innerHTML = typeof renderVerificationSection === 'function'
+        ? renderVerificationSection(runBoard)
+        : '';
+    }
   }
   el.querySelector('[data-rv-team]').innerHTML = `
     <details class="rv-more"${rvMoreOpen ? ' open' : ''}>

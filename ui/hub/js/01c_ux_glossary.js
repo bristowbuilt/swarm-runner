@@ -59,6 +59,7 @@ const ROLE_PLAIN_INFO = {
   tester: { title: 'Test Writer', doing: 'adding automated behavioral and edge-case tests' },
   challenger: { title: 'Adversarial Tester', doing: 'probing edge cases and trying to break the build' },
   mechanic: { title: 'Mechanic', doing: 'applying and verifying a quick surgical tweak' },
+  'formal-verifier': { title: 'Formal Verifier', doing: 'model-checking invariants with TLC & statecharts' },
   helper: { title: 'Helper', doing: 'assisting with research and focused tasks' },
   scout: { title: 'Scout', doing: 'reading the code to answer one question, without changing anything' }
 };
@@ -82,6 +83,8 @@ function translateActivityLine(member, act) {
   const raw = String(act.summary || '');
   const lower = raw.toLowerCase();
   if (lower.includes('run_visual_qa')) return `${info.title} is running live Chromium visual & click-through QA…`;
+  if (lower.includes('run_verification_pack')) return `${info.title} is running live verification pack…`;
+  if (lower.includes('run_formal_check')) return `${info.title} is running TLA+/TLC formal verification…`;
   if (lower.includes('run_check')) return `${info.title} is running build, lint, boundary & test checks…`;
   if (lower.includes('impact_scan')) return `${info.title} is scanning affected files and callers…`;
   if (lower.includes('pdd')) return `${info.title} is updating spec & verification records…`;
@@ -119,6 +122,7 @@ const ROLE_SHORT_NAME = {
   'visual-critic': 'Design checker',
   qa: 'Tester',
   mechanic: 'Mechanic',
+  'formal-verifier': 'Formal verifier',
   helper: 'Helper',
   scout: 'Scout'
 };

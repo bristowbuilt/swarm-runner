@@ -4,7 +4,8 @@ use std::sync::OnceLock;
 
 use uuid::Uuid;
 
-use crate::core::types::RoleId;
+use crate::core::packs::{BUILTIN_PRINCIPLE_NAMES, principle_names_for_role};
+use crate::core::types::{ProofTier, RoleId, WorkflowMode};
 
 // =========================================================================
 // Embedded Built-In Packs (Tier 3 fallback when neither repo nor disk packs exist)
@@ -13,6 +14,7 @@ use crate::core::types::RoleId;
 const EMBEDDED_ROLE_BUILDER: &str = include_str!("../../packs/roles/builder.md");
 const EMBEDDED_ROLE_CHALLENGER: &str = include_str!("../../packs/roles/challenger.md");
 const EMBEDDED_ROLE_COORDINATOR: &str = include_str!("../../packs/roles/coordinator.md");
+const EMBEDDED_ROLE_FORMAL_VERIFIER: &str = include_str!("../../packs/roles/formal-verifier.md");
 const EMBEDDED_ROLE_MECHANIC: &str = include_str!("../../packs/roles/mechanic.md");
 const EMBEDDED_ROLE_QA: &str = include_str!("../../packs/roles/qa.md");
 const EMBEDDED_ROLE_REVIEWER: &str = include_str!("../../packs/roles/reviewer.md");
@@ -22,6 +24,15 @@ const EMBEDDED_ROLE_SPEC_AUTHOR: &str = include_str!("../../packs/roles/spec-aut
 const EMBEDDED_ROLE_SPEC_CHALLENGER: &str = include_str!("../../packs/roles/spec-challenger.md");
 const EMBEDDED_ROLE_TESTER: &str = include_str!("../../packs/roles/tester.md");
 const EMBEDDED_ROLE_VISUAL_CRITIC: &str = include_str!("../../packs/roles/visual-critic.md");
+
+const EMBEDDED_PRINCIPLE_PROVE_IT_WORKS: &str =
+    include_str!("../../packs/principles/prove-it-works.md");
+const EMBEDDED_PRINCIPLE_BUILD_THE_LEVER: &str =
+    include_str!("../../packs/principles/build-the-lever.md");
+const EMBEDDED_PRINCIPLE_BLAST_RADIUS: &str =
+    include_str!("../../packs/principles/blast-radius.md");
+const EMBEDDED_PRINCIPLE_VERIFICATION_LEVER: &str =
+    include_str!("../../packs/principles/verification-lever.md");
 
 const EMBEDDED_ARCH_CLI_LIBRARY: &str =
     include_str!("../../packs/profiles/architectures/cli-library.md");
@@ -46,6 +57,7 @@ fn embedded_role_persona(role: RoleId) -> Option<&'static str> {
         RoleId::Builder => Some(EMBEDDED_ROLE_BUILDER),
         RoleId::Challenger => Some(EMBEDDED_ROLE_CHALLENGER),
         RoleId::Coordinator => Some(EMBEDDED_ROLE_COORDINATOR),
+        RoleId::FormalVerifier => Some(EMBEDDED_ROLE_FORMAL_VERIFIER),
         RoleId::Mechanic => Some(EMBEDDED_ROLE_MECHANIC),
         RoleId::Qa => Some(EMBEDDED_ROLE_QA),
         RoleId::Reviewer => Some(EMBEDDED_ROLE_REVIEWER),
@@ -56,6 +68,16 @@ fn embedded_role_persona(role: RoleId) -> Option<&'static str> {
         RoleId::Tester => Some(EMBEDDED_ROLE_TESTER),
         RoleId::VisualCritic => Some(EMBEDDED_ROLE_VISUAL_CRITIC),
         RoleId::Helper => None,
+    }
+}
+
+fn embedded_principle(name: &str) -> Option<&'static str> {
+    match name {
+        "prove-it-works" => Some(EMBEDDED_PRINCIPLE_PROVE_IT_WORKS),
+        "build-the-lever" => Some(EMBEDDED_PRINCIPLE_BUILD_THE_LEVER),
+        "blast-radius" => Some(EMBEDDED_PRINCIPLE_BLAST_RADIUS),
+        "verification-lever" => Some(EMBEDDED_PRINCIPLE_VERIFICATION_LEVER),
+        _ => None,
     }
 }
 
@@ -124,13 +146,14 @@ impl PacksLoader {
         Self::new(PathBuf::from("packs"))
     }
 
-    /// Returns `true` iff every compiled-in role persona, profile, jig hint, and executable
-    /// jig check script is present and non-empty.
+    /// Returns `true` iff every compiled-in role persona, principle playbook, profile, jig hint,
+    /// and executable jig check script is present and non-empty.
     pub fn verify_embedded_packs_available() -> bool {
         let roles_ok = [
             RoleId::Builder,
             RoleId::Challenger,
             RoleId::Coordinator,
+            RoleId::FormalVerifier,
             RoleId::Mechanic,
             RoleId::Qa,
             RoleId::Reviewer,
@@ -143,6 +166,10 @@ impl PacksLoader {
         ]
         .into_iter()
         .all(|role| embedded_role_persona(role).is_some_and(|s| !s.trim().is_empty()));
+
+        let principles_ok = BUILTIN_PRINCIPLE_NAMES
+            .iter()
+            .all(|name| embedded_principle(name).is_some_and(|s| !s.trim().is_empty()));
 
         let profiles_ok = [
             ("architectures", "cli-library"),
@@ -161,7 +188,42 @@ impl PacksLoader {
             .into_iter()
             .all(|jig| embedded_jig_check_script(jig).is_some_and(|s| !s.trim().is_empty()));
 
-        roles_ok && profiles_ok && jig_hints_ok && jig_scripts_ok
+        roles_ok && principles_ok && profiles_ok && jig_hints_ok && jig_scripts_ok
+    }
+
+    /// Loads a craft principle playbook with 3-tier precedence:
+    /// 1. `<target>/.swarm/principles/<name>.md`
+    /// 2. `<self.packs_root>/principles/<name>.md`
+    /// 3. Embedded built-in principle
+    pub fn load_principle(&self, target: &Path, name: &str) -> Option<String> {
+        if !is_safe_name(name) {
+            return None;
+        }
+        let file = format!("{name}.md");
+        let candidates = [
+            target.join(".swarm/principles").join(&file),
+            self.packs_root.join("principles").join(&file),
+        ];
+        for path in candidates {
+            if let Ok(content) = fs::read_to_string(&path) {
+                return Some(content);
+            }
+        }
+        embedded_principle(name).map(ToOwned::to_owned)
+    }
+
+    /// Resolves all targeted craft playbooks for `(role, workflow_mode, proof_tier)`.
+    pub fn load_principles_for_role(
+        &self,
+        target: &Path,
+        role: RoleId,
+        workflow_mode: WorkflowMode,
+        proof_tier: ProofTier,
+    ) -> Vec<String> {
+        principle_names_for_role(role, workflow_mode, proof_tier)
+            .iter()
+            .filter_map(|name| self.load_principle(target, name))
+            .collect()
     }
 
     pub fn load_role_persona(&self, target: &Path, role: RoleId) -> String {
@@ -421,6 +483,97 @@ mod tests {
     #[test]
     fn verify_embedded_packs_available_returns_true() {
         assert!(PacksLoader::verify_embedded_packs_available());
+    }
+
+    #[test]
+    fn principle_loading_respects_three_tier_precedence_and_rejects_traversal() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let target = tmp.path().join("target-repo");
+        let packs_root = tmp.path().join("packs-root");
+        fs::create_dir_all(&target).expect("mkdir target");
+        fs::create_dir_all(&packs_root).expect("mkdir packs_root");
+
+        // Tier 3: embedded fallback when neither repo nor packs_root has the file.
+        let loader = PacksLoader::new(packs_root.clone());
+        let embedded = loader
+            .load_principle(&target, "prove-it-works")
+            .expect("embedded prove-it-works principle");
+        assert!(embedded.contains("Prove It Works"));
+
+        // Path traversal and unknown names are rejected.
+        assert!(
+            loader
+                .load_principle(&target, "../prove-it-works")
+                .is_none()
+        );
+        assert!(loader.load_principle(&target, "a/b").is_none());
+        assert!(
+            loader
+                .load_principle(&target, "nonexistent-principle")
+                .is_none()
+        );
+
+        // Tier 2: packs_root overrides embedded.
+        let packs_principles = packs_root.join("principles");
+        fs::create_dir_all(&packs_principles).expect("mkdir packs principles");
+        let disk_override = "# Disk Override Principle\n";
+        fs::write(packs_principles.join("prove-it-works.md"), disk_override)
+            .expect("write disk override");
+        assert_eq!(
+            loader.load_principle(&target, "prove-it-works").as_deref(),
+            Some(disk_override)
+        );
+
+        // Tier 1: repo `.swarm/principles/` overrides packs_root and embedded.
+        let repo_principles = target.join(".swarm/principles");
+        fs::create_dir_all(&repo_principles).expect("mkdir repo principles");
+        let repo_override = "# Repo Override Principle\n";
+        fs::write(repo_principles.join("prove-it-works.md"), repo_override)
+            .expect("write repo override");
+        assert_eq!(
+            loader.load_principle(&target, "prove-it-works").as_deref(),
+            Some(repo_override)
+        );
+    }
+
+    #[test]
+    fn load_principles_for_role_and_formal_verifier_embedded_persona() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let target = tmp.path().join("target-repo");
+        fs::create_dir_all(&target).expect("mkdir target");
+        let loader = PacksLoader::new(tmp.path().join("missing-packs"));
+
+        let persona = loader.load_role_persona(&target, RoleId::FormalVerifier);
+        assert!(persona.contains("Formal Verifier"));
+        assert!(persona.contains("run_formal_check"));
+
+        let quick_fix = loader.load_principles_for_role(
+            &target,
+            RoleId::Builder,
+            WorkflowMode::QuickFix,
+            ProofTier::Stateful,
+        );
+        assert_eq!(quick_fix, Vec::<String>::new());
+
+        let qa_stateful = loader.load_principles_for_role(
+            &target,
+            RoleId::Qa,
+            WorkflowMode::Standard,
+            ProofTier::Stateful,
+        );
+        assert_eq!(qa_stateful.len(), 2);
+        assert!(qa_stateful[0].contains("Prove It Works"));
+        assert!(qa_stateful[1].contains("Verification Lever"));
+
+        let seam_contract = loader.load_principles_for_role(
+            &target,
+            RoleId::SeamReviewer,
+            WorkflowMode::Standard,
+            ProofTier::Contract,
+        );
+        assert_eq!(seam_contract.len(), 2);
+        assert!(seam_contract[0].contains("Prove It Works"));
+        assert!(seam_contract[1].contains("Blast Radius"));
     }
 
     #[test]

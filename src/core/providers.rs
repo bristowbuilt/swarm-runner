@@ -217,7 +217,9 @@ impl ModelsConfig {
         self.roles
             .get(role.as_str())
             .or_else(|| match role {
-                RoleId::SeamReviewer | RoleId::Qa => self.roles.get("reviewer"),
+                RoleId::SeamReviewer | RoleId::Qa | RoleId::FormalVerifier => {
+                    self.roles.get("reviewer")
+                }
                 RoleId::Mechanic => self.roles.get("builder"),
                 _ => None,
             })

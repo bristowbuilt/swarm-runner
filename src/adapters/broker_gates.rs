@@ -13,14 +13,17 @@ use crate::core::board::{BoardPost, MemberRecord};
 use crate::core::check_mode::CheckMode;
 use crate::core::completion::{
     BuilderTip, CompletionGateContext, CompletionGateResult, PddVerificationUpdate, QaSignOff,
-    SpecCommandOutcome, TicketGateStatus, VerificationLedger, apply_pdd_verification,
-    approved_commits, classify_command_outcome, evaluate_completion_gate, is_independent_qa_role,
+    SafetyProof, SpecCommandOutcome, TicketGateStatus, VerificationLedger,
+    apply_pdd_verification, approved_commits, classify_command_outcome, evaluate_completion_gate,
+    is_independent_qa_role, validate_safety_proofs,
 };
 use crate::core::error::CoreError;
+use crate::core::formal::FormalCheckRun;
 use crate::core::mentions::parse_post_signals;
 use crate::core::pdd::{LayerStatus, PddSpec};
 use crate::core::ticket::{IMPLICIT_TICKET_ID, Ticket, assign_member, may_sign, ticket_of};
 use crate::core::types::{MemberName, MemberState, ProofTier, RoleId, Seq, WorkflowMode};
+use crate::core::verify_pack::VerificationPackRun;
 
 const LEDGER_META_KEY: &str = "verification_ledger";
 const TICKETS_META_KEY: &str = "tickets";
@@ -364,16 +367,57 @@ impl SwarmBroker {
         evidence: &str,
         checks_run: Vec<String>,
     ) -> Result<(QaSignOff, Option<MergeReport>), BrokerError> {
+        self.record_signoff_with_proofs(
+            actor,
+            member,
+            whole_run,
+            approved,
+            summary,
+            evidence,
+            checks_run,
+            Vec::new(),
+        )
+    }
+
+    /// As [`Self::record_signoff_and_merge`], attaching validated blast-radius [`SafetyProof`]
+    /// records to the persisted [`QaSignOff`].
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the sign-off's fields plus attached safety proofs as the tool takes them"
+    )]
+    pub fn record_signoff_with_proofs(
+        &self,
+        actor: &MemberName,
+        member: Option<&MemberName>,
+        whole_run: bool,
+        approved: bool,
+        summary: &str,
+        evidence: &str,
+        checks_run: Vec<String>,
+        safety_proofs: Vec<SafetyProof>,
+    ) -> Result<(QaSignOff, Option<MergeReport>), BrokerError> {
         if summary.trim().is_empty() {
             return Err(BrokerError::Core(CoreError::InvalidConfig(
                 "QA sign-off summary must not be empty".to_owned(),
             )));
         }
+        validate_safety_proofs(&safety_proofs)?;
+        let safety_proofs: Vec<SafetyProof> = safety_proofs
+            .into_iter()
+            .map(|p| SafetyProof {
+                surface: p.surface.trim().to_owned(),
+                safety_fact: p.safety_fact.trim().to_owned(),
+                proof_step: p.proof_step,
+                command: p.command.trim().to_owned(),
+                exit_code: p.exit_code,
+                observed: p.observed.trim().to_owned(),
+            })
+            .collect();
         let refuse = |reason: String| signoff_refused(actor, reason);
         let actor_role = self.member_role(actor)?;
         if !is_independent_qa_role(actor_role) {
             return Err(refuse(format!(
-                "role '{}' cannot record independent QA sign-off; must be qa, reviewer, seam-reviewer, visual-critic, tester, or challenger",
+                "role '{}' cannot record independent QA sign-off; must be qa, reviewer, seam-reviewer, formal-verifier, visual-critic, tester, or challenger",
                 actor_role.as_str()
             )));
         }
@@ -413,6 +457,7 @@ impl SwarmBroker {
                 .map(|t| t.id.clone()),
             builder,
             commit_sha: commit,
+            safety_proofs,
         };
         self.update_verification_ledger(|ledger| ledger.qa_sign_offs.push(signoff.clone()))?;
         // A merge that fails or waits never fails the sign-off. A whole-run approval makes no
@@ -421,6 +466,27 @@ impl SwarmBroker {
             .then(|| self.merge_ready().ok())
             .flatten();
         Ok((signoff, merged))
+    }
+
+    /// Appends a persistent verification pack run to the ledger, retaining the newest 32 entries.
+    pub fn record_verification_pack_run(
+        &self,
+        run: VerificationPackRun,
+    ) -> Result<(), BrokerError> {
+        self.update_verification_ledger(|ledger| {
+            ledger.verification_packs.push(run);
+            let extra = ledger.verification_packs.len().saturating_sub(32);
+            ledger.verification_packs.drain(..extra);
+        })
+    }
+
+    /// Appends a formal TLA+/TLC model-check run to the ledger, retaining the newest 32 entries.
+    pub fn record_formal_check_run(&self, run: FormalCheckRun) -> Result<(), BrokerError> {
+        self.update_verification_ledger(|ledger| {
+            ledger.formal_checks.push(run);
+            let extra = ledger.formal_checks.len().saturating_sub(32);
+            ledger.formal_checks.drain(..extra);
+        })
     }
 
     /// An approval in a builder's own worktree is of a commit: nothing uncommitted before the
@@ -620,6 +686,11 @@ impl SwarmBroker {
             .iter()
             .any(|d| d.eq_ignore_ascii_case("frontend-ui"));
         let ui_files_changed = changed_files.iter().any(|p| is_ui_file(p));
+        let pack_names: Vec<String> =
+            crate::adapters::verify_pack::discover_verification_packs(self.repo_root())
+                .into_iter()
+                .map(|p| p.name)
+                .collect();
 
         let tickets: Vec<TicketGateStatus> = self
             .get_tickets()?
@@ -647,6 +718,7 @@ impl SwarmBroker {
                 .min_mutation_kill_rate()
                 .filter(|_| self.project_config().project.mutation_testing),
             unreviewed_commits: &unreviewed,
+            discovered_verification_packs: &pack_names,
         }))
     }
 

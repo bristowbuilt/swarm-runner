@@ -253,6 +253,7 @@ impl SwarmBroker {
                 RoleId::Coordinator
                     | RoleId::Reviewer
                     | RoleId::SeamReviewer
+                    | RoleId::FormalVerifier
                     | RoleId::Qa
                     | RoleId::VisualCritic
             ) {
