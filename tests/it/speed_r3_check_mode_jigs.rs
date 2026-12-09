@@ -71,9 +71,6 @@ fn done_gate_rejects_fast_only_check_and_requires_full_check_on_head() {
     broker
         .set_workflow_mode(WorkflowMode::QuickFix)
         .expect("quick_fix");
-    broker
-        .set_inherit_workspace_consent(true)
-        .expect("inherit consent");
 
     broker
         .add_worker(

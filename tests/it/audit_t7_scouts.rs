@@ -262,7 +262,6 @@ async fn resumed_member_does_not_get_the_first_message_again() {
     let tmp = TempDir::new().unwrap();
     let (hub, rec, repo_id, run_id, _) = launch(&tmp).await;
     let broker = hub.active_swarm(&repo_id).unwrap().broker;
-    broker.set_inherit_workspace_consent(true).unwrap();
     broker
         .add_worker(
             &MemberName::coordinator(),
@@ -502,7 +501,6 @@ fn scouts_only_in_standard_and_only_from_the_coordinator() {
     }
     let tmp = TempDir::new().unwrap();
     let broker = broker_in_mode(&tmp, WorkflowMode::Standard);
-    broker.set_inherit_workspace_consent(true).unwrap();
     broker
         .add_worker(
             &MemberName::coordinator(),

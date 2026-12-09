@@ -1437,7 +1437,6 @@ fn a_killed_builder_is_never_merged() {
 #[test]
 fn a_builder_in_the_repository_root_has_nothing_to_merge() {
     let r = run(WorkflowMode::QuickFix);
-    r.broker.set_inherit_workspace_consent(true).unwrap();
     r.add_in("b1", RoleId::Builder, None, WorkspaceMode::Inherit);
     r.add("rev", RoleId::Reviewer, None);
     std::fs::write(r.repo.join("fix.txt"), "fixed\n").unwrap();

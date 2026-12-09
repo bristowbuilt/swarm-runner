@@ -74,9 +74,6 @@ fn hard_completion_gate_blocks_unverified_done_and_passes_when_verified() {
     broker
         .set_workflow_mode(WorkflowMode::Standard)
         .expect("mode");
-    broker
-        .set_inherit_workspace_consent(true)
-        .expect("inherit consent");
 
     let coord = MemberName::coordinator();
     for (name, role) in [
@@ -233,9 +230,6 @@ fn mutation_opt_in_from_swarm_toml_requires_kill_rate_at_tier_threshold() {
     broker
         .set_workflow_mode(WorkflowMode::Standard)
         .expect("mode");
-    broker
-        .set_inherit_workspace_consent(true)
-        .expect("inherit consent");
     let coord = MemberName::coordinator();
     for (name, role) in [
         ("spec-auth", RoleId::SpecAuthor),
@@ -339,9 +333,6 @@ fn design_iteration_requires_visual_qa_and_supports_audited_override() {
         .set_workflow_mode(WorkflowMode::DesignIteration)
         .expect("mode");
     broker.set_proof_tier(ProofTier::None).expect("tier");
-    broker
-        .set_inherit_workspace_consent(true)
-        .expect("inherit consent");
 
     let coord = MemberName::coordinator();
     for (name, role) in [

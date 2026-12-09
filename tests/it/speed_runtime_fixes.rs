@@ -343,9 +343,6 @@ fn clean_commit_full_check_cache_reuses_pass_for_qa_and_invalidates_on_dirty_or_
     let (broker, _tok) =
         SwarmBroker::open_with_models_config(repo.clone(), run_dir, ModelsConfig::default())
             .expect("open broker");
-    broker
-        .set_inherit_workspace_consent(true)
-        .expect("inherit consent");
     let coord = MemberName::coordinator();
 
     broker

@@ -67,9 +67,6 @@ fn broker_in_mode(tmp: &TempDir, mode: WorkflowMode) -> SwarmBroker {
     .expect("broker");
     broker.set_workflow_mode(mode).expect("mode");
     broker
-        .set_inherit_workspace_consent(true)
-        .expect("inherit consent");
-    broker
 }
 
 #[test]
@@ -353,9 +350,6 @@ async fn mcp_add_rejects_unknown_or_missing_role() {
         );
     }
     // A worker is told what a worker may add, not the coordinator's list.
-    broker
-        .set_inherit_workspace_consent(true)
-        .expect("inherit consent");
     let worker = broker
         .add_worker(
             &MemberName::coordinator(),
