@@ -345,6 +345,26 @@ async function mcpInitialize(mcpUrl, token) {
   return res;
 }
 
+async function mcpToolsList(mcpUrl, token) {
+  const res = await fetchJson(`${mcpUrl}/mcp`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/list',
+      params: {},
+    }),
+  });
+  if (res.status !== 200 || !res.json || !res.json.result) {
+    throw new Error(`MCP tools/list HTTP ${res.status}: ${res.text.slice(0, 400)}`);
+  }
+  return Array.isArray(res.json.result.tools) ? res.json.result.tools : [];
+}
+
 function readMemberTokens(runDir) {
   const dbPath = path.join(runDir, 'run.db');
   const out = mustRunSync('sqlite3', [
@@ -454,7 +474,11 @@ case "$c" in
   verify)
     if [ "$m" = "fail" ]; then exit 1; fi
     mkdir -p "$e"
-    printf '{"passed":true,"features":[{"id":"auth-flow","passed":true,"checks":4,"detail":"live smoke pack ok"}]}\\n' > "$e/summary.json"
+    if [ "$m" = "steps" ]; then
+      printf '{"passed":true,"steps":[{"name":"step-a","ok":true,"checks":2},{"slug":"step-b","status":"ok","detail":"steps fallback ok"}]}\n' > "$e/summary.json"
+    else
+      printf '{"passed":true,"features":[{"id":"auth-flow","passed":true,"checks":4,"detail":"live smoke pack ok"}]}\n' > "$e/summary.json"
+    fi
     ;;
   down)
     echo "down" > "${downMarker}"
@@ -512,12 +536,37 @@ esac
   ].join('\n');
   const gateCfg = 'INIT Init\nNEXT Next\nINVARIANT Safety\n';
   const gateView = 'export const state = ({ x }) => (x === 0 ? "ReadyState" : x === 1 ? "ActiveState" : "DoneState");\n';
+  const gateBadView = 'export default { state: () => "Bad" };\n';
+  const gateOver500Tla = [
+    '---- MODULE GateOver500 ----',
+    'EXTENDS Naturals',
+    'VARIABLE x',
+    'Init == x = 0',
+    'Next == x\' = (x + 1) % 505',
+    'Safety == x < 505',
+    '====',
+    '',
+  ].join('\n');
+  const gateOver500BrokenTla = [
+    '---- MODULE GateOver500Broken ----',
+    'EXTENDS Naturals',
+    'VARIABLE x',
+    'Init == x = 0',
+    'Next == x\' = x + 200',
+    'Safety == x < 505',
+    '====',
+    '',
+  ].join('\n');
 
   writeFileEnsure(path.join(demoRepo, '.swarm/formal/Gate.tla'), gateTla);
   writeFileEnsure(path.join(demoRepo, '.swarm/formal/Gate.cfg'), gateCfg);
   writeFileEnsure(path.join(demoRepo, '.swarm/formal/Gate.view.mjs'), gateView);
   writeFileEnsure(path.join(demoRepo, '.swarm/formal/GateBroken.tla'), gateBrokenTla);
   writeFileEnsure(path.join(demoRepo, '.swarm/formal/GateSyntax.tla'), gateSyntaxTla);
+  writeFileEnsure(path.join(demoRepo, '.swarm/formal/GateBadView.view.mjs'), gateBadView);
+  writeFileEnsure(path.join(demoRepo, '.swarm/formal/GateOver500.tla'), gateOver500Tla);
+  writeFileEnsure(path.join(demoRepo, '.swarm/formal/GateOver500.cfg'), gateCfg);
+  writeFileEnsure(path.join(demoRepo, '.swarm/formal/GateOver500Broken.tla'), gateOver500BrokenTla);
 
   git(demoRepo, ['init', '-q']);
   git(demoRepo, ['add', '.']);
@@ -891,6 +940,11 @@ async function verify01CraftPlaybooks(state, _seed, evDir) {
     t3Out.includes('## Craft playbooks') && t3Out.includes('Prove It Works') && t3Out.includes('Build the Lever'),
     'Embedded Tier-3 prove-it-works + build-the-lever loaded for builder/contract'
   );
+  record(
+    'tier3_prove_it_works_view_contract',
+    t3Out.includes('export default'),
+    'Embedded Tier-3 prove-it-works documents strict named-only .view.mjs exports (never export default)'
+  );
 
   // 2. Tier-2 packs_root override wins over embedded Tier 3
   const tier2Packs = path.join(work, 'tier2-packs');
@@ -926,6 +980,11 @@ async function verify01CraftPlaybooks(state, _seed, evDir) {
     qaStatefulOut.includes('Prove It Works') && qaStatefulOut.includes('Verification Lever'),
     'qa on stateful receives prove-it-works + verification-lever'
   );
+  record(
+    'tier3_verification_lever_steps_contract',
+    qaStatefulOut.includes('"steps"'),
+    'Embedded Tier-3 verification-lever documents canonical "features" and "steps" summary.json schema'
+  );
 
   const repoFormal = mkRepo('repo-formal', 'formal');
   const fvFormalOut = render(repoFormal, 'formal-verifier', emptyPacks);
@@ -933,6 +992,26 @@ async function verify01CraftPlaybooks(state, _seed, evDir) {
     'formal_verifier_receives_blast_radius',
     fvFormalOut.includes('Prove It Works') && fvFormalOut.includes('Blast Radius'),
     'formal-verifier on formal receives prove-it-works + blast-radius'
+  );
+  record(
+    'tier3_formal_verifier_persona_contract',
+    fvFormalOut.includes('workspace: "inherit"') && fvFormalOut.includes('export default') && fvFormalOut.includes('500'),
+    'Embedded Tier-3 formal-verifier role requires workspace: "inherit", named-only .view.mjs, and 500-state budget notes'
+  );
+
+  const coordFormalOut = render(repoFormal, 'coordinator', emptyPacks);
+  const specAuthFormalOut = render(repoFormal, 'spec-author', emptyPacks);
+  record(
+    'tier3_coordinator_and_spec_author_contracts',
+    coordFormalOut.includes('seam-reviewer')
+      && coordFormalOut.includes('formal-verifier')
+      && coordFormalOut.includes('Never assign `.swarm/formal/**` to `@builder`')
+      && coordFormalOut.includes('withdraw_spec')
+      && coordFormalOut.includes('Verification Lever')
+      && specAuthFormalOut.includes('supersedes')
+      && specAuthFormalOut.includes('withdraw_spec')
+      && specAuthFormalOut.includes('Build the Lever'),
+    'Embedded Tier-3 coordinator and spec-author roles document formal role spawning and unlocked PDD draft lifecycle'
   );
 
   // 5. ProofTier::None, Scout, Mechanic exclusion
@@ -1008,8 +1087,22 @@ async function verify02Step4SafetyProofs(state, seed, evDir) {
   fs.mkdirSync(outDir, { recursive: true });
   const { mcpUrl, coordinatorToken } = state;
   const qaToken = seed.tokens['qa-1'];
+  const saToken = seed.tokens['spec-auth'];
+  const revToken = seed.tokens['rev-1'];
+  const bldToken = seed.tokens['builder-1'];
   const checks = [];
   const record = (name, ok, detail) => checks.push({ name, ok: Boolean(ok), detail });
+
+  // 0. tools/list exposes PDD supersedes & withdraw_spec
+  const tools02 = await mcpToolsList(mcpUrl, saToken);
+  const pddTool = tools02.find((t) => t.name === 'pdd') || {};
+  const pddProps = (pddTool.inputSchema && pddTool.inputSchema.properties) || {};
+  const pddActions = (pddProps.action && pddProps.action.enum) || [];
+  record(
+    'pdd_tools_list_exposes_supersedes_and_withdraw',
+    pddActions.includes('withdraw_spec') && Boolean(pddProps.supersedes),
+    `hasWithdraw=${pddActions.includes('withdraw_spec')} hasSupersedes=${Boolean(pddProps.supersedes)}`
+  );
 
   const mkProof = (step, exitCode, overrides = {}) => ({
     surface: 'completion-gate',
@@ -1061,6 +1154,7 @@ async function verify02Step4SafetyProofs(state, seed, evDir) {
     ['step3_exit0', [mkProof(3, 0)]],
   ];
   const blockingTranscripts = [];
+  let capturedHintOk = false;
   for (const [label, proofs] of blockingCases) {
     const sr = await mcpCall(mcpUrl, qaToken, 'pdd', {
       action: 'record_signoff',
@@ -1071,7 +1165,16 @@ async function verify02Step4SafetyProofs(state, seed, evDir) {
     });
     const board = (await fetchJson(`${mcpUrl}/board`)).json;
     const blockers = (board.completion_gate && board.completion_gate.blockers) || [];
-    const hasBlocker = blockers.some((b) => b.code === 'safety_proof_required');
+    const safetyBlocker = blockers.find((b) => b.code === 'safety_proof_required');
+    const hasBlocker = Boolean(safetyBlocker);
+    if (label === 'empty_proofs') {
+      const sDetail = (safetyBlocker && safetyBlocker.detail) || '';
+      const formalBlocker = blockers.find((b) => b.code === 'formal_verification_required');
+      const fDetail = (formalBlocker && formalBlocker.detail) || '';
+      const formalHintOk = !formalBlocker
+        || (fDetail.includes('@formal-verifier') && fDetail.includes('.swarm/formal/**') && fDetail.includes('export default'));
+      capturedHintOk = sDetail.includes('@seam-reviewer') && sDetail.includes('impact_scan') && formalHintOk;
+    }
     const doneTry = await mcpCall(mcpUrl, coordinatorToken, 'post_message', {
       channel: 'main',
       text: `[done] attempt under ${label}`,
@@ -1084,6 +1187,7 @@ async function verify02Step4SafetyProofs(state, seed, evDir) {
       `signoffOk=${!sr.isError} hasBlocker=${hasBlocker} doneRefused=${doneRefused}`
     );
   }
+  record('gate_blocker_remediation_hints', capturedHintOk, `hintsOk=${capturedHintOk}`);
 
   // 3. Valid Step-4 proof (proof_step: 4, exit_code: 0) clears safety_proof_required
   const validProof = mkProof(4, 0);
@@ -1162,6 +1266,91 @@ async function verify02Step4SafetyProofs(state, seed, evDir) {
     `resetBlocked=${resetBlocked} restoreOk=${!restoreOkSign.isError}`
   );
 
+  // 5. Unlocked PDD draft lifecycle: in-place revision clears sign_off, supersedes, withdraw_spec, role guards & locked s1 immutability
+  const draft1Sub = await mcpCall(mcpUrl, saToken, 'pdd', {
+    action: 'submit_spec',
+    spec_id: 'draft-1',
+    invariants: ['R1'],
+    test_command: 'false',
+  });
+  const boardDraft1 = (await fetchJson(`${mcpUrl}/board`)).json;
+  const draftBlocker = ((boardDraft1.completion_gate && boardDraft1.completion_gate.blockers) || [])
+    .find((b) => b.code === 'pdd_spec_unlocked');
+  const draftHintOk = Boolean(draftBlocker && draftBlocker.detail)
+    && draftBlocker.detail.includes('submit_spec')
+    && draftBlocker.detail.includes('supersedes')
+    && draftBlocker.detail.includes('withdraw_spec');
+  const draft1App = await mcpCall(mcpUrl, revToken, 'pdd', {
+    action: 'approve_invariants',
+    spec_id: 'draft-1',
+  });
+  const draft1Rev = await mcpCall(mcpUrl, saToken, 'pdd', {
+    action: 'submit_spec',
+    spec_id: 'draft-1',
+    invariants: ['R1', 'R2'],
+    test_command: 'false',
+  });
+  const revClearsSignOff = Boolean(draft1Rev.data && draft1Rev.data.sign_off === null);
+  record(
+    'unlocked_spec_revise_in_place_clears_signoff',
+    !draft1Sub.isError && draftHintOk && !draft1App.isError && !draft1Rev.isError && revClearsSignOff,
+    `hintOk=${draftHintOk} revClearsSignOff=${revClearsSignOff}`
+  );
+
+  const draft2Sup = await mcpCall(mcpUrl, saToken, 'pdd', {
+    action: 'submit_spec',
+    spec_id: 'draft-2',
+    invariants: ['R1', 'R2', 'R3'],
+    test_command: 'false',
+    supersedes: ['draft-1'],
+  });
+  const boardAfterSup = (await fetchJson(`${mcpUrl}/board`)).json;
+  const supIds = (boardAfterSup.pdd_specs || []).map((s) => s.spec_id);
+  const supOk = !draft2Sup.isError && !supIds.includes('draft-1') && supIds.includes('draft-2');
+  const bldWithdrawTry = await mcpCall(mcpUrl, bldToken, 'pdd', { action: 'withdraw_spec', spec_id: 'draft-2' });
+  const revWithdrawTry = await mcpCall(mcpUrl, revToken, 'pdd', { action: 'withdraw_spec', spec_id: 'draft-2' });
+  const saWithdraw = await mcpCall(mcpUrl, saToken, 'pdd', { action: 'withdraw_spec', spec_id: 'draft-2' });
+  const boardAfterWd = (await fetchJson(`${mcpUrl}/board`)).json;
+  const wdCleared = !saWithdraw.isError
+    && !(boardAfterWd.pdd_specs || []).some((s) => s.spec_id === 'draft-2')
+    && !((boardAfterWd.completion_gate && boardAfterWd.completion_gate.blockers) || [])
+      .some((b) => b.code === 'pdd_spec_unlocked');
+  record(
+    'unlocked_spec_supersedes_and_withdraw_and_role_guard',
+    supOk && bldWithdrawTry.isError === true && revWithdrawTry.isError === true && wdCleared,
+    `supOk=${supOk} bldErr=${bldWithdrawTry.isError} revErr=${revWithdrawTry.isError} wdCleared=${wdCleared}`
+  );
+
+  const immAttempts = [];
+  for (const actorTok of [saToken, coordinatorToken]) {
+    immAttempts.push(await mcpCall(mcpUrl, actorTok, 'pdd', {
+      action: 'submit_spec',
+      spec_id: 's1',
+      invariants: ['tamper'],
+      test_command: 'true',
+    }));
+    immAttempts.push(await mcpCall(mcpUrl, actorTok, 'pdd', {
+      action: 'submit_spec',
+      spec_id: 's1-bad',
+      invariants: ['tamper'],
+      test_command: 'false',
+      supersedes: ['s1'],
+    }));
+    immAttempts.push(await mcpCall(mcpUrl, actorTok, 'pdd', {
+      action: 'withdraw_spec',
+      spec_id: 's1',
+    }));
+  }
+  const boardAfterImm = (await fetchJson(`${mcpUrl}/board`)).json;
+  const immSpecs = boardAfterImm.pdd_specs || [];
+  const s1LockedIntact = immSpecs.some((s) => s.spec_id === 's1' && Boolean(s.locked_commit))
+    && !immSpecs.some((s) => s.spec_id === 's1-bad');
+  record(
+    'locked_spec_immutable_under_revise_supersede_withdraw',
+    immAttempts.every((r) => r.isError === true) && s1LockedIntact,
+    `allRejected=${immAttempts.every((r) => r.isError === true)} s1LockedIntact=${s1LockedIntact}`
+  );
+
   const passed = checks.every((c) => c.ok);
   writeFileEnsure(
     path.join(outDir, 'step4-signoff-proof.json'),
@@ -1203,6 +1392,15 @@ async function verify03VerificationPackRunner(state, seed, evDir) {
 
   const checks = [];
   const record = (name, ok, detail) => checks.push({ name, ok: Boolean(ok), detail });
+
+  // 0. MCP tools/list documents "steps" summary.json fallback
+  const tools03 = await mcpToolsList(mcpUrl, qaToken);
+  const packTool = tools03.find((t) => t.name === 'run_verification_pack') || {};
+  record(
+    'mcp_tools_list_documents_steps_fallback',
+    String(packTool.description || '').includes('steps'),
+    `hasStepsDesc=${String(packTool.description || '').includes('steps')}`
+  );
 
   // 1. Unsafe pack / target rejection
   for (const [label, args] of [
@@ -1331,6 +1529,28 @@ async function verify03VerificationPackRunner(state, seed, evDir) {
     `passed=${fdd.passed} leaked=${fdd.leaked_processes} elapsedMs=${elapsedMs}`
   );
 
+  // 9. Fix 2: summary.json "steps" fallback parsing (name/slug + ok/status:"ok")
+  fs.writeFileSync(modeFile, 'steps', 'utf8');
+  const stepsRun = await mcpCall(mcpUrl, qaToken, 'run_verification_pack', { pack: 'smoke-pack', target: 'all' });
+  fs.writeFileSync(modeFile, 'ok', 'utf8');
+  const sd = stepsRun.data || {};
+  const sdFeats = Array.isArray(sd.features) ? sd.features : [];
+  const stepsOk = !stepsRun.isError
+    && sd.passed === true
+    && sdFeats.length === 2
+    && sdFeats[0].id === 'step-a'
+    && sdFeats[0].passed === true
+    && sdFeats[0].checks === 2
+    && sdFeats[1].id === 'step-b'
+    && sdFeats[1].passed === true
+    && sdFeats[1].detail === 'steps fallback ok'
+    && String(sd.summary || '').includes('features=2/2');
+  record(
+    'steps_summary_fallback_parses_features',
+    stepsOk,
+    `passed=${sd.passed} features=${sdFeats.map((f) => `${f.id}:${f.passed}`).join(',')} summary=${String(sd.summary || '')}`
+  );
+
   const passed = checks.every((c) => c.ok);
   writeFileEnsure(
     path.join(outDir, 'pack-runner-proof.json'),
@@ -1391,6 +1611,45 @@ async function verify04FormalVerifierAndTlc(state, seed, evDir) {
     `exit=${docRes.status} java=${hasJava} tla2tools=${hasTla} statechart=${hasStatechart} (optional)`
   );
 
+  const nativeEnv = { ...process.env };
+  delete nativeEnv.JAVA;
+  delete nativeEnv.TLA2TOOLS;
+  delete nativeEnv.STATECHART_BIN;
+  delete nativeEnv.SWARM_HUB_HOME;
+  const nativeDocRes = runSync(state.binary, ['doctor', '--json', '--target', demoRepo], {
+    cwd: state.stateDir,
+    env: nativeEnv,
+  });
+  let nativeDocJson = null;
+  try {
+    nativeDocJson = JSON.parse(nativeDocRes.stdout);
+  } catch {
+    nativeDocJson = null;
+  }
+  const nativeTools = (nativeDocJson && Array.isArray(nativeDocJson.tools)) ? nativeDocJson.tools : [];
+  const nativeAvail = (name) => nativeTools.some((t) => t.tool === name && t.available === true);
+  const nativeJava = nativeAvail('java');
+  const nativeTla = nativeAvail('tla2tools');
+  const nativeSc = nativeAvail('statechart');
+  record(
+    'doctor_json_native_auto_resolution',
+    nativeDocRes.status === 0
+      && (!hasJava || !hasTla || Boolean(process.env.JAVA || process.env.TLA2TOOLS) || (nativeJava && nativeTla)),
+    `exit=${nativeDocRes.status} nativeJava=${nativeJava} nativeTla=${nativeTla} nativeStatechart=${nativeSc}`
+  );
+
+  const tools04 = await mcpToolsList(mcpUrl, fvToken);
+  const formalTool = tools04.find((t) => t.name === 'run_formal_check') || {};
+  const formalDesc = String(formalTool.description || '');
+  const viewPropDesc = String((((formalTool.inputSchema || {}).properties || {}).view_path || {}).description || '');
+  record(
+    'mcp_tools_list_documents_view_contract_and_budget',
+    formalDesc.includes('export default')
+      && formalDesc.includes('500-distinct-state')
+      && viewPropDesc.includes('export default'),
+    `hasDescContract=${formalDesc.includes('export default') && formalDesc.includes('500-distinct-state')} hasViewContract=${viewPropDesc.includes('export default')}`
+  );
+
   // 2. Role rules: fv-1 is formal-verifier; builder & scout refused; path traversal refused
   const boardPre = (await fetchJson(`${mcpUrl}/board`)).json;
   const fvMember = (boardPre.members || []).find((m) => m.name === 'fv-1');
@@ -1434,6 +1693,44 @@ async function verify04FormalVerifierAndTlc(state, seed, evDir) {
     });
     record('reject_syntax_error_falsification', synTry.isError === true, synTry.text.slice(0, 160));
 
+    // 3b. Bad .view.mjs (`export default`) failure diagnostics vs MissingTool & >500-state budget fallback (when statechart is installed)
+    if (hasStatechart) {
+      const badViewRes = await mcpCall(mcpUrl, fvToken, 'run_formal_check', {
+        spec_path: '.swarm/formal/Gate.tla',
+        cfg_path: '.swarm/formal/Gate.cfg',
+        view_path: '.swarm/formal/GateBadView.view.mjs',
+      });
+      const badViewOk = badViewRes.isError === true
+        && badViewRes.text.includes('statechart failed (exit 2; tool ran, not missing binary)')
+        && badViewRes.text.includes('exports default')
+        && !badViewRes.text.includes('missing required formal tool');
+      record('bad_view_export_default_diagnoses_cleanly', badViewOk, badViewRes.text.slice(0, 180));
+
+      const o500Res = await mcpCall(mcpUrl, fvToken, 'run_formal_check', {
+        spec_path: '.swarm/formal/GateOver500.tla',
+        cfg_path: '.swarm/formal/GateOver500.cfg',
+        view_path: '.swarm/formal/Gate.view.mjs',
+        broken_spec_path: '.swarm/formal/GateOver500Broken.tla',
+      });
+      const o5 = o500Res.data || {};
+      const o5Ok = !o500Res.isError
+        && o5.errors === 0
+        && o5.distinct_states === 505
+        && o5.falsified === true
+        && o5.arrow_count === 4
+        && typeof o5.report_md === 'string'
+        && o5.report_md.includes('505')
+        && o5.report_md.includes('500')
+        && typeof o5.chart_mmd === 'string'
+        && o5.chart_mmd.includes('stateDiagram-v2')
+        && o5.chart_mmd.includes('505 distinct');
+      record(
+        'over_500_state_budget_preserves_report_and_bounded_chart',
+        o5Ok,
+        `distinct=${o5.distinct_states} arrows=${o5.arrow_count} hasReportMd=${typeof o5.report_md === 'string'}`
+      );
+    }
+
     // 4. Real TLC model check + statechart + broken_spec_path falsification
     const fcRes = await mcpCall(mcpUrl, fvToken, 'run_formal_check', {
       spec_path: '.swarm/formal/Gate.tla',
@@ -1457,6 +1754,8 @@ async function verify04FormalVerifierAndTlc(state, seed, evDir) {
         && Boolean(fc.falsification_detail)
         && fc.sync_commit_sha === demoFirstSha
         && Boolean(fc.chart_mmd && fc.chart_mmd.trim().length > 0)
+        && typeof fc.report_md === 'string'
+        && fc.report_md.trim().length > 0
         && chartFileOk
         && reportFileOk,
       `errors=${fc.errors} distinct=${fc.distinct_states} arrows=${fc.arrow_count} falsified=${fc.falsified} sync=${fc.sync_commit_sha}`
@@ -1602,7 +1901,13 @@ async function verify05BoardAndHubUi(state, seed, evDir) {
   const hasPack = Array.isArray(board.verification_packs)
     && board.verification_packs.some((p) => p.pack_name === 'smoke-pack' && p.passed === true && Array.isArray(p.features) && p.features.some((f) => f.id === 'auth-flow'));
   const formalWithChart = (board.formal_checks || []).find(
-    (f) => f.errors === 0 && f.distinct_states > 0 && f.falsified === true && typeof f.chart_mmd === 'string' && f.chart_mmd.trim().length > 0
+    (f) => f.errors === 0
+      && f.distinct_states > 0
+      && f.falsified === true
+      && typeof f.chart_mmd === 'string'
+      && f.chart_mmd.trim().length > 0
+      && typeof f.report_md === 'string'
+      && f.report_md.trim().length > 0
   );
   record('board_has_safety_proofs', hasSafety, `count=${(board.safety_proofs || []).length}`);
   record('board_has_verification_packs', hasPack, `count=${(board.verification_packs || []).length}`);
@@ -1625,10 +1930,19 @@ async function verify05BoardAndHubUi(state, seed, evDir) {
     `forbiddenHits=${JSON.stringify(forbiddenHits)} externalTags=${externalTags} unexpanded=${unexpandedPlaceholder} hasVfHooks=${hasVfHooks}`
   );
 
-  // 3. Live Board UI GET <mcpUrl>/ returns 200 text/html
+  // 3. Live Board UI GET <mcpUrl>/ returns 200 text/html and stays INV-A7 clean
   const boardPage = await fetchJson(`${mcpUrl}/`);
   const bct = (boardPage.headers.get('content-type') || '').toLowerCase();
+  const boardHtml = boardPage.text || '';
+  const boardLower = boardHtml.toLowerCase();
+  const boardForbidden = INV_A7_FORBIDDEN.filter((lit) => boardLower.includes(lit));
+  const boardExternalTags = boardLower.includes('<link rel="stylesheet"') || boardLower.includes('<script src=');
   record('mcp_board_ui_returns_html_200', boardPage.status === 200 && bct.startsWith('text/html'), `HTTP ${boardPage.status} ct=${bct}`);
+  record(
+    'mcp_board_ui_inv_a7_clean',
+    boardForbidden.length === 0 && !boardExternalTags,
+    `boardForbidden=${JSON.stringify(boardForbidden)} externalTags=${boardExternalTags}`
+  );
 
   // 4. Evaluate real ui/hub/js/06c_verification_panel.js renderVerificationSection() against live /board JSON
   const uiJsDir = path.join(repoRoot, 'ui/hub/js');
@@ -1712,6 +2026,78 @@ async function verify05BoardAndHubUi(state, seed, evDir) {
     && emptyChartHtml.includes('>Failed<')
     && !emptyChartHtml.includes('>Passed<');
   record('rendered_panel_fails_zero_states_and_empty_chart', negativePillOk, `negativePillOk=${negativePillOk}`);
+
+  const stepsPackLive = (board.verification_packs || []).find(
+    (p) => p.pack_name === 'smoke-pack' && Array.isArray(p.features) && p.features.some((f) => f.id === 'step-a') && p.features.some((f) => f.id === 'step-b')
+  ) || {
+    pack_name: 'smoke-pack',
+    target: 'all',
+    passed: true,
+    doctor_passed: true,
+    teardown_clean: true,
+    git_clean: true,
+    leaked_processes: 0,
+    evidence_dir: '/tmp/synthetic-steps-ev',
+    features: [
+      { id: 'step-a', passed: true, checks: 2, detail: null },
+      { id: 'step-b', passed: true, checks: 1, detail: 'steps fallback ok' },
+    ],
+  };
+  const over500FormalLive = (board.formal_checks || []).find(
+    (f) => f.distinct_states === 505 && typeof f.chart_mmd === 'string'
+  ) || {
+    spec_path: '.swarm/formal/GateOver500.tla',
+    cfg_path: '.swarm/formal/GateOver500.cfg',
+    sync_commit_sha: 'abc1234',
+    distinct_states: 505,
+    states_generated: 1010,
+    arrow_count: 4,
+    errors: 0,
+    falsified: true,
+    chart_mmd: [
+      '---',
+      'title: GateOver500 (TLC summary)',
+      '---',
+      'stateDiagram-v2',
+      '  init: Init',
+      '  running: Explored (505 distinct; 1010 generated)',
+      '  verified: All invariants hold',
+      '  done: Complete',
+      '  [*] --> init',
+      '  init --> running',
+      '  running --> verified',
+      '  verified --> done',
+    ].join('\n'),
+  };
+  const comboHtml = vm.runInContext(
+    'renderVerificationSection(__COMBO_BOARD__)',
+    Object.assign(ctx, {
+      __COMBO_BOARD__: {
+        verification_packs: [stepsPackLive],
+        formal_checks: [over500FormalLive],
+      },
+    })
+  );
+  const comboOk = comboHtml.includes('<svg class="vf-svg"')
+    && comboHtml.includes('>Passed<')
+    && comboHtml.includes('vf-tone-ok')
+    && comboHtml.includes('505 distinct')
+    && !comboHtml.includes('vf-tone-bad')
+    && comboHtml.includes('vf-feature-list')
+    && comboHtml.includes('step-a')
+    && comboHtml.includes('step-b');
+  record('rendered_panel_steps_pack_and_over500_summary', comboOk, `comboOk=${comboOk}`);
+
+  const bannerJsPath = path.join(uiJsDir, '04_blocker_banner.js');
+  Object.assign(ctx, { $: stubEl, wireDecisionCardActions: () => {} });
+  vm.runInContext(fs.readFileSync(bannerJsPath, 'utf8'), ctx, { filename: bannerJsPath });
+  const pendingSpecOk = vm.runInContext(
+    'isPendingPddSpec({ locked_commit: null, sign_off: null }) === true'
+    + ' && isPendingPddSpec({ locked_commit: null, sign_off: { approver: "rev-1" } }) === false'
+    + ' && isPendingPddSpec({ locked_commit: "abc1234", sign_off: null }) === false',
+    ctx
+  );
+  record('blocker_banner_pending_pdd_spec_transitions', pendingSpecOk, `pendingSpecOk=${pendingSpecOk}`);
 
   const passed = checks.every((c) => c.ok);
   writeFileEnsure(

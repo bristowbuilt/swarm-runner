@@ -8,7 +8,7 @@ This directory is the maintained source for verifying the user-facing verificati
 - Launch an isolated stack with `.swarm/verify/swarm-runner-verification/ctl up --state-dir "$STATE_DIR"`.
 - Seed live MCP swarm state with `.swarm/verify/swarm-runner-verification/ctl seed --state-dir "$STATE_DIR"`.
 - Run `.swarm/verify/swarm-runner-verification/ctl doctor --state-dir "$STATE_DIR"` and require exit code `0` with matching `gitRev`, live PIDs, and `200` health responses on both `mcp-serve` and `ui`.
-- For Feature `04` (real TLC model checking), ensure `JAVA`, `TLA2TOOLS`, and `STATECHART_BIN` are resolvable (set via environment or default host tool paths).
+- For Feature `04` (real TLC model checking), ensure `JAVA` and `TLA2TOOLS` (plus optional `STATECHART_BIN`, with built-in TLC `-dump dot` fallback when absent) are resolvable (via environment or default `~/.swarm-runner/tools/` paths).
 - Never point two concurrent runs at the same `--state-dir` and never place `--state-dir` inside the repository worktree.
 
 ## Driving conventions
@@ -37,8 +37,8 @@ Each feature file begins with an H1 title and one paragraph describing the user-
 
 ## Features
 
-- [01 Craft playbooks](./01-craft-playbooks.md) covers 3-tier playbook resolution, role/proof-tier prompt composition via `swarm-runner render-prompt`, and `QuickFix`/`None`/`Scout`/`Mechanic`/`Helper` exclusion.
-- [02 Step-4 safety proofs](./02-step4-safety-proofs.md) covers `pdd{action:"record_signoff"}` Step-4 validation, fail-closed `safety_proof_required` blocking, standing multi-verifier preservation & rejection reset (`QuickFix` exempt), and gate clearance.
-- [03 Verification pack runner](./03-verification-pack-runner.md) covers `run_verification_pack` lifecycle execution, security guards, stale `summary.json` clearing, daemon-FD non-hang, isolated `--state-dir`, surviving `--evidence-dir`, `git_clean`, unconditional `down`, and `0` leaked processes.
-- [04 Formal verifier and TLC](./04-formal-verifier-and-tlc.md) covers `doctor --json` formal tool probes (optional `statechart` w/ DOT fallback), `formal-verifier` role separation & `whole_run` signoff, concurrent TLC model checking, Mermaid export, and broken-variant falsification.
-- [05 Board and Hub UI](./05-board-and-hub-ui.md) covers live `GET /board` verification fields, live Hub UI `GET /` `INV-A7` compliance, and `renderVerificationSection` inline `<svg>`, `Passed`/`Failed` pill gating, Step-4 table, and pack feature rendering.
+- [01 Craft playbooks](./01-craft-playbooks.md) covers 3-tier role/playbook resolution, role/proof-tier prompt composition (including embedded `coordinator`, `formal-verifier`, `spec-author`, and `prove-it-works`/`verification-lever` contracts) via `swarm-runner render-prompt`, and `QuickFix`/`None`/`Scout`/`Mechanic`/`Helper` exclusion.
+- [02 Step-4 safety proofs](./02-step4-safety-proofs.md) covers `pdd{action:"record_signoff"}` Step-4 validation, fail-closed `safety_proof_required` blocking, role/draft gate remediation hints, standing multi-verifier preservation & rejection reset (`QuickFix` exempt), unlocked PDD revision/`supersedes`/`withdraw_spec`, and locked-spec immutability.
+- [03 Verification pack runner](./03-verification-pack-runner.md) covers `run_verification_pack` lifecycle execution, `summary.json` `"features"` and `"steps"` fallback parsing, security guards, stale `summary.json` clearing, daemon-FD non-hang, isolated `--state-dir`, surviving `--evidence-dir`, `git_clean`, unconditional `down`, and `0` leaked processes.
+- [04 Formal verifier and TLC](./04-formal-verifier-and-tlc.md) covers `doctor --json` formal tool probes (including native `~/.swarm-runner/tools/` auto-resolution and optional `statechart`), `formal-verifier` role separation & `whole_run` signoff, bad `.view.mjs` diagnostics vs `MissingTool`, >500-state `report_md` + bounded chart fallback, concurrent TLC checking, and broken-variant falsification.
+- [05 Board and Hub UI](./05-board-and-hub-ui.md) covers live `GET /board` verification fields (`report_md`, `steps`-parsed packs, `pdd_specs`), live Hub UI `GET /` and Board `GET /` `INV-A7` compliance, `renderVerificationSection` inline `<svg>` (`>500`-state summary + `Passed`/`Failed` pills, Step-4 table, pack feature list), and `04_blocker_banner.js` pending-PDD helpers.
