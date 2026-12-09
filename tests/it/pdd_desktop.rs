@@ -729,7 +729,9 @@ impl OracleTracker {
                 }
                 (Some(kind), None) => match kind {
                     NotificationKind::NeedsSignoff | NotificationKind::NeedsHuman => Some(kind),
-                    NotificationKind::Interrupted | NotificationKind::Completed => None,
+                    NotificationKind::Interrupted
+                    | NotificationKind::Paused
+                    | NotificationKind::Completed => None,
                 },
                 (None, _) => None,
             };
@@ -1083,6 +1085,7 @@ fn arb_notification_kind() -> impl Strategy<Value = NotificationKind> {
         Just(NotificationKind::NeedsSignoff),
         Just(NotificationKind::NeedsHuman),
         Just(NotificationKind::Interrupted),
+        Just(NotificationKind::Paused),
         Just(NotificationKind::Completed),
     ]
 }
@@ -1123,6 +1126,7 @@ proptest! {
         let expected_tab = match kind {
             NotificationKind::NeedsSignoff
             | NotificationKind::Interrupted
+            | NotificationKind::Paused
             | NotificationKind::Completed => NavigationTab::Overview,
             NotificationKind::NeedsHuman => NavigationTab::Activity,
         };

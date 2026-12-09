@@ -40,7 +40,7 @@ fn sample_req() -> TurnRequest {
 fn build_codex_args_read_only_vs_workspace_write_and_mcp_injection() {
     let mut req = sample_req();
     req.read_only = true;
-    let ro_args = build_codex_exec_args(&req, Some(Path::new("/usr/local/bin/swarm-runner")), "hi");
+    let ro_args = build_codex_exec_args(&req, Some(Path::new("/usr/local/bin/swarm-runner")));
     assert_eq!(ro_args[0], "exec");
     assert!(ro_args.contains(&"--json".to_owned()));
     assert!(ro_args.windows(2).any(|w| w == ["-C", "/tmp/repo"]));
@@ -65,7 +65,7 @@ fn build_codex_args_read_only_vs_workspace_write_and_mcp_injection() {
     assert_eq!(ro_args.last().map(String::as_str), Some("-"));
 
     req.read_only = false;
-    let rw_args = build_codex_exec_args(&req, None, "build it");
+    let rw_args = build_codex_exec_args(&req, None);
     assert!(
         rw_args
             .windows(2)
@@ -87,7 +87,7 @@ fn build_codex_args_supports_resume_and_empty_mcp_smoke_turns() {
     req.read_only = true;
     req.resume_session_id = Some("thread-abc-123".to_owned());
 
-    let args = build_codex_exec_args(&req, None, "follow up");
+    let args = build_codex_exec_args(&req, None);
     assert_eq!(args[0], "exec");
     assert_eq!(args[1], "resume");
     assert!(!args.contains(&"--model".to_owned()));
@@ -98,7 +98,7 @@ fn build_codex_args_supports_resume_and_empty_mcp_smoke_turns() {
 
     // Forked turns should start a fresh exec session rather than resuming in-place.
     req.fork_session = true;
-    let fork_args = build_codex_exec_args(&req, None, "fork prompt");
+    let fork_args = build_codex_exec_args(&req, None);
     assert_eq!(fork_args[0], "exec");
     assert_ne!(fork_args[1], "resume");
     assert_eq!(fork_args.last().map(String::as_str), Some("-"));
@@ -253,8 +253,8 @@ printf '{"type":"item.completed","item":{"id":"i2","type":"agent_message","text"
 fn build_codex_args_places_double_dash_before_stdin_dash_and_keeps_argv_tiny() {
     let mut req = sample_req();
     req.mcp_url.clear();
-    let huge_prompt = format!("PROMPT_START\n{}\nPROMPT_END", "x".repeat(64 * 1024));
-    let args = build_codex_exec_args(&req, None, &huge_prompt);
+    req.user_message = format!("PROMPT_START\n{}\nPROMPT_END", "x".repeat(64 * 1024));
+    let args = build_codex_exec_args(&req, None);
     let len = args.len();
     assert_eq!(args[len - 2], "--");
     assert_eq!(args[len - 1], "-");
@@ -263,7 +263,7 @@ fn build_codex_args_places_double_dash_before_stdin_dash_and_keeps_argv_tiny() {
     assert!(!args.iter().any(|a| a.contains("PROMPT_START")));
 
     req.resume_session_id = Some("thread-99".to_owned());
-    let resume_args = build_codex_exec_args(&req, None, &huge_prompt);
+    let resume_args = build_codex_exec_args(&req, None);
     let rlen = resume_args.len();
     assert_eq!(resume_args[rlen - 3], "--");
     assert_eq!(resume_args[rlen - 2], "thread-99");

@@ -277,7 +277,7 @@ proptest! {
         let prompt = format!("CODEX_PROMPT_TAG_{}", unit.repeat(repeat_n));
         let mut req = coord_req(tmp.path(), "", &prompt);
         req.driver = "codex".to_owned(); req.model = "gpt-5".to_owned(); req.resume_session_id = resume.clone();
-        let args = build_codex_exec_args(&req, None, &prompt);
+        let args = build_codex_exec_args(&req, None);
         let argv_bytes: usize = args.iter().map(|a| a.len() + 3).sum();
         prop_assert!(argv_bytes < MAX_ARGV_BYTES, "argv too large: {argv_bytes}");
         prop_assert!(!args.iter().any(|a| a.contains("CODEX_PROMPT_TAG_")));

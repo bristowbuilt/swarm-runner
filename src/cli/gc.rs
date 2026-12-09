@@ -125,20 +125,25 @@ struct Reporter<'a> {
     out: GcReport,
 }
 
+fn run_status_protection(run_id: &str, status: Option<&str>) -> Option<String> {
+    match status {
+        Some("completed" | "stopped") => None,
+        Some("running") => Some(format!("run {run_id} is running")),
+        Some("interrupted") => Some(format!("run {run_id} was interrupted and can be resumed")),
+        Some("paused") => Some(format!("run {run_id} is paused and can be resumed")),
+        Some(other) => Some(format!(
+            "run {run_id} has Hub status '{other}', which gc does not recognise"
+        )),
+        None => Some(format!(
+            "run {run_id} has no Hub record, so gc cannot tell whether it is still running"
+        )),
+    }
+}
+
 impl Reporter<'_> {
     /// Why a run's leftovers must stay, or `None` when the run has ended.
     fn protection(&self, run_id: &str) -> Option<String> {
-        match self.states.get(run_id).map(String::as_str) {
-            Some("completed" | "stopped") => None,
-            Some("running") => Some(format!("run {run_id} is running")),
-            Some("interrupted") => Some(format!("run {run_id} was interrupted and can be resumed")),
-            Some(other) => Some(format!(
-                "run {run_id} has Hub status '{other}', which gc does not recognise"
-            )),
-            None => Some(format!(
-                "run {run_id} has no Hub record, so gc cannot tell whether it is still running"
-            )),
-        }
+        run_status_protection(run_id, self.states.get(run_id).map(String::as_str))
     }
 
     fn report_worktrees(&mut self) -> Result<(), String> {
@@ -463,5 +468,23 @@ pub fn cmd_gc(args: &GcArgs) -> std::process::ExitCode {
             eprintln!("error: {e}");
             std::process::ExitCode::from(1)
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, reason = "unit test assertions fail loudly")]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protection_treats_paused_like_interrupted() {
+        for status in ["paused", "interrupted"] {
+            let why = run_status_protection("run-1", Some(status)).expect("resumable protected");
+            assert!(
+                why.contains("can be resumed") && !why.contains("recognise"),
+                "{status}: {why}"
+            );
+        }
+        assert!(run_status_protection("run-1", Some("completed")).is_none());
     }
 }

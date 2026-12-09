@@ -10,9 +10,8 @@ use tokio::sync::watch;
 use crate::adapters::broker::SwarmBroker;
 use crate::adapters::drivers::{looks_like_quota_error, looks_like_rate_limit};
 use crate::adapters::provider::ProviderError;
-use crate::adapters::providers::{find_provider_binary, spawn_preflight_fix_hint};
+use crate::adapters::providers::{find_provider_binary, resolve_spawn_fix_hint};
 use crate::core::board::{SpawnFailureAction, SpawnFailureSnapshot, SpawnFailureTracker};
-use crate::core::providers::ProviderId;
 use crate::core::types::MemberName;
 
 /// A turn that produces no activity heartbeat for this long is treated as hung. Drivers only
@@ -286,23 +285,14 @@ pub(super) fn extract_spawn_failure_details(
     (fallback_program, trimmed.to_owned())
 }
 
-fn provider_id_for_driver(driver: &str) -> ProviderId {
-    match driver.to_ascii_lowercase().as_str() {
-        "claude" => ProviderId::Claude,
-        "codex" => ProviderId::Codex,
-        "pi" => ProviderId::Pi,
-        "omp" => ProviderId::Omp,
-        "opencode" => ProviderId::Opencode,
-        _ => ProviderId::Antigravity,
-    }
-}
-
 pub(super) fn format_spawn_escalation_details(
     snapshot: &SpawnFailureSnapshot,
+    provider: Option<&str>,
     driver: &str,
 ) -> String {
-    let hint = spawn_preflight_fix_hint(
-        provider_id_for_driver(driver),
+    let hint = resolve_spawn_fix_hint(
+        provider,
+        Some(driver),
         Path::new(&snapshot.program_path),
         &snapshot.error,
     );

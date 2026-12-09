@@ -138,18 +138,6 @@ impl JigStepReport {
         err_kind: std::io::ErrorKind,
         err_detail: &str,
     ) -> Self {
-        let normalized = strip_verbatim_disk_prefix(target.to_path_buf());
-        if !normalized.is_dir() {
-            return Self {
-                name: step_name,
-                status: CheckStatus::CodeFailure,
-                exit_code: 1,
-                output: format!(
-                    "jig harness fault: target directory '{}' does not exist or is not accessible ({err_detail})",
-                    normalized.display()
-                ),
-            };
-        }
         if err_kind == std::io::ErrorKind::NotFound {
             return Self {
                 name: step_name,
@@ -164,7 +152,7 @@ impl JigStepReport {
             exit_code: 1,
             output: format!(
                 "jig harness launch fault for '{}': {err_detail}",
-                normalized.display()
+                target.display()
             ),
         }
     }
@@ -181,6 +169,24 @@ pub(super) fn run_configured_jigs(
 ) -> Vec<JigStepReport> {
     let normalized_target = strip_verbatim_disk_prefix(target.to_path_buf());
     let target = normalized_target.as_path();
+    if !target.is_dir()
+        && (!config.project.jigs.is_empty() || !config.oracle.extra_checks.is_empty())
+    {
+        let name = config
+            .project
+            .jigs
+            .first()
+            .map_or_else(|| "oracle".to_owned(), |j| format!("jig:{j}"));
+        return vec![JigStepReport {
+            name,
+            status: CheckStatus::CodeFailure,
+            exit_code: 1,
+            output: format!(
+                "jig harness fault: target directory '{}' does not exist",
+                target.display()
+            ),
+        }];
+    }
     let resolved_jigs: Vec<(&str, PathBuf)> = config
         .project
         .jigs
@@ -239,18 +245,6 @@ fn execute_jig_script(
     config: &ProjectConfig,
 ) -> JigStepReport {
     let step_name = format!("jig:{jig_name}");
-    let target = strip_verbatim_disk_prefix(target.to_path_buf());
-    if !target.is_dir() {
-        return JigStepReport {
-            name: step_name,
-            status: CheckStatus::CodeFailure,
-            exit_code: 1,
-            output: format!(
-                "jig harness fault: target directory '{}' does not exist",
-                target.display()
-            ),
-        };
-    }
 
     let mut cmd = Command::new(crate::adapters::platform::shell_program());
     cmd.arg(script);
@@ -258,9 +252,9 @@ fn execute_jig_script(
     if let Some(sha) = base_sha {
         cmd.arg("--base").arg(sha);
     }
-    cmd.arg(&target);
+    cmd.arg(target);
     cmd.env("SWARM_CHECK_MODE", mode.as_str());
-    worktree_cache::apply_build_cache_env(&mut cmd, Some(&config.cache), &target);
+    worktree_cache::apply_build_cache_env(&mut cmd, Some(&config.cache), target);
 
     let limit = check_timeout();
     match output_within(&mut cmd, limit, check_gets_own_group()) {
@@ -280,7 +274,7 @@ fn execute_jig_script(
             }
         }
         Err(err) => {
-            JigStepReport::from_jig_launch_error(step_name, &target, err.kind(), &err.to_string())
+            JigStepReport::from_jig_launch_error(step_name, target, err.kind(), &err.to_string())
         }
     }
 }
@@ -293,25 +287,13 @@ fn execute_shell_check(
     config: &ProjectConfig,
 ) -> JigStepReport {
     let step_name = format!("{label}:{command}");
-    let target = strip_verbatim_disk_prefix(target.to_path_buf());
-    if !target.is_dir() {
-        return JigStepReport {
-            name: step_name,
-            status: CheckStatus::CodeFailure,
-            exit_code: 1,
-            output: format!(
-                "jig harness fault: target directory '{}' does not exist",
-                target.display()
-            ),
-        };
-    }
 
     let mut cmd = Command::new(crate::adapters::platform::shell_program());
     cmd.arg("-c")
         .arg(command)
-        .current_dir(&target)
+        .current_dir(target)
         .env("SWARM_CHECK_MODE", mode.as_str());
-    worktree_cache::apply_build_cache_env(&mut cmd, Some(&config.cache), &target);
+    worktree_cache::apply_build_cache_env(&mut cmd, Some(&config.cache), target);
 
     let limit = check_timeout();
     match output_within(&mut cmd, limit, check_gets_own_group()) {
@@ -331,7 +313,7 @@ fn execute_shell_check(
             }
         }
         Err(err) => {
-            JigStepReport::from_jig_launch_error(step_name, &target, err.kind(), &err.to_string())
+            JigStepReport::from_jig_launch_error(step_name, target, err.kind(), &err.to_string())
         }
     }
 }

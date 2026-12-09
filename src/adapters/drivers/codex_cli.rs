@@ -82,7 +82,7 @@ impl CodexCliDriver {
         };
 
         let (program, prefix_args) = resolve_codex_binary(&req.acp_command);
-        let exec_args = build_codex_exec_args(&req, swarm_exe.as_deref(), &prompt);
+        let exec_args = build_codex_exec_args(&req, swarm_exe.as_deref());
 
         let mut cmd = background_tokio_command(&program);
         cmd.args(prefix_args)
@@ -271,11 +271,7 @@ pub fn compose_codex_prompt(
 /// Builds the full CLI argument vector for `codex exec --json` (or `codex exec resume --json`),
 /// passing `-` as the prompt argument so the prompt payload is delivered over stdin with bounded
 /// argv (avoiding Windows `os error 206` on long prompts).
-pub fn build_codex_exec_args(
-    req: &TurnRequest,
-    swarm_runner_exe: Option<&Path>,
-    _prompt: &str,
-) -> Vec<String> {
+pub fn build_codex_exec_args(req: &TurnRequest, swarm_runner_exe: Option<&Path>) -> Vec<String> {
     let resume_id = active_resume_session_id(req);
     let mut args = Vec::with_capacity(20);
     args.push("exec".to_owned());

@@ -377,6 +377,9 @@ fn build_active_swarm_card(
 pub(super) fn reconcile_interrupted_runs(repos: &[RegisteredRepo]) {
     for repo in repos {
         let repo_path = PathBuf::from(&repo.path);
+        // `AdvisorStore::open` creates `<repo>/.swarm`; skip missing repos and non-absolute
+        // paths (such as synthetic Windows paths opened on Unix in `tests/pdd_win_paths.rs`) so
+        // startup never materializes ghost `.swarm` directories.
         if !repo_path.is_absolute() || !repo_path.join(".swarm").is_dir() {
             continue;
         }
