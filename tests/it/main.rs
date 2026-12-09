@@ -1,3 +1,5 @@
+// Uses Unix-only APIs (std::os::unix); Windows runs the suites CI lists for it.
+#![cfg(unix)]
 //! All integration tests, compiled as one test binary (one link step instead of one per file).
 //!
 //! Add a test file here as `tests/it/<name>.rs` and declare it below; a file that is not declared
