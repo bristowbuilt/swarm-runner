@@ -3,9 +3,9 @@ use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Serialize};
 
-use super::{CampaignTicket, MAX_CAMPAIGN_TICKETS, build_ticket_channel};
+use super::{CampaignTicket, MAX_CAMPAIGN_TICKETS, build_ticket_channel, proof_tier_label};
 use crate::core::advisor::{BriefProposal, BriefStatus};
-use crate::core::pdd::matches_simple_glob;
+use crate::core::path_overlap::{extract_brief_owned_paths, normalize_owned_path, paths_overlap};
 use crate::core::types::{ChannelName, ProofTier, WorkflowMode};
 
 /// Lifecycle phase of a running Batch relevant to mid-run ticket additions.
@@ -136,8 +136,8 @@ impl AddTicketRefusal {
                 run_tier,
             } => format!(
                 "This brief requires the '{}' proof tier, which does not fit the running batch's '{}' proof tier. {QUEUE_HINT}",
-                tier_str(*brief_tier),
-                tier_str(*run_tier)
+                proof_tier_label(*brief_tier),
+                proof_tier_label(*run_tier)
             ),
             Self::OwnedPathOverlap {
                 conflicting_ticket_id: tid,
@@ -183,51 +183,6 @@ impl fmt::Display for AddTicketRefusal {
 }
 
 impl std::error::Error for AddTicketRefusal {}
-
-/// Extracts normalized repo-relative file/glob paths referenced in a brief's `goal` and
-/// `locked_decisions`, ignoring URLs, absolute `/api/...` routes, `..` traversal, and prose ratios.
-// ponytail: BriefProposal has no dedicated `owned_paths` field yet, so guard 4 extracts paths/globs
-// mentioned in `goal` and `locked_decisions`; a brief that names no files cannot trigger an overlap.
-pub fn extract_brief_owned_paths(brief: &BriefProposal) -> Vec<String> {
-    let mut out = Vec::new();
-    for text in std::iter::once(brief.goal.as_str())
-        .chain(brief.locked_decisions.iter().map(String::as_str))
-    {
-        for raw in text.split_whitespace() {
-            if let Some(norm) = extract_repo_path_token(raw)
-                && !out.contains(&norm)
-            {
-                out.push(norm);
-            }
-        }
-    }
-    out
-}
-
-/// Returns `true` when two repo-relative file paths or glob patterns overlap.
-pub fn paths_overlap(a: &str, b: &str) -> bool {
-    let (na, nb) = (normalize_owned_path(a), normalize_owned_path(b));
-    if na.is_empty() || nb.is_empty() {
-        return false;
-    }
-    if na == nb || matches_simple_glob(&na, &nb) || matches_simple_glob(&nb, &na) {
-        return true;
-    }
-    let (segs_a, segs_b) = (pattern_segments(&na), pattern_segments(&nb));
-    wildcard_overlap(
-        &segs_a,
-        &segs_b,
-        |s| *s == "**",
-        |sa, sb| {
-            wildcard_overlap(
-                sa.as_bytes(),
-                sb.as_bytes(),
-                |c| *c == b'*',
-                |ca, cb| *ca == b'?' || *cb == b'?' || ca == cb,
-            )
-        },
-    )
-}
 
 /// Validates a candidate `BriefProposal` + optional `depends_on` (accepting existing `ticket_id` or
 /// `brief_id` entries) against a running Batch's live state, enforcing all 5 refusal guards and
@@ -327,7 +282,7 @@ pub fn format_mid_run_ticket_notice(ticket: &CampaignTicket) -> String {
         bid = ticket.brief_id,
         ch = ticket.channel,
         spec = ticket.spec_id,
-        tier = tier_str(ticket.proof_tier),
+        tier = proof_tier_label(ticket.proof_tier),
         mode = ticket.workflow_mode.as_str(),
         goal = ticket.goal.trim(),
     );
@@ -455,108 +410,4 @@ fn build_collision_free_channel(
     Err(AddTicketRefusal::InvalidBrief {
         reason: format!("could not allocate a unique channel name for ticket '{ticket_id}'"),
     })
-}
-
-fn normalize_owned_path(raw: &str) -> String {
-    let mut norm = raw.trim().replace('\\', "/");
-    while let Some(rest) = norm.strip_prefix("./") {
-        norm = rest.to_owned();
-    }
-    norm
-}
-
-fn extract_repo_path_token(raw: &str) -> Option<String> {
-    let mut tok = raw.trim_start_matches(['`', '\'', '"', '(', '[', '<', '{']);
-    loop {
-        let next =
-            tok.trim_end_matches(['`', '\'', '"', ')', ']', '>', '}', ',', ';', ':', '!', '?']);
-        let next = if next.ends_with('.') && !next.ends_with("..") {
-            &next[..next.len() - 1]
-        } else {
-            next
-        };
-        if next.len() == tok.len() {
-            break;
-        }
-        tok = next;
-    }
-    if tok.is_empty()
-        || tok.contains("://")
-        || tok.starts_with(['/', '\\'])
-        || tok.contains("..")
-        || tok.contains("//")
-        || tok
-            .chars()
-            .any(|c| matches!(c, '{' | '}' | '?' | '#' | '@' | ':'))
-    {
-        return None;
-    }
-    let norm = normalize_owned_path(tok);
-    let trailing_slash = norm.ends_with('/');
-    let segs: Vec<&str> = norm.trim_end_matches('/').split('/').collect();
-    if !norm.contains('/')
-        || !segs.first()?.chars().any(|c| c.is_ascii_alphabetic())
-        || !segs.iter().all(|s| {
-            !s.is_empty()
-                && *s != "."
-                && *s != ".."
-                && s.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '*'))
-        })
-    {
-        return None;
-    }
-    let has_ext = segs.last()?.rsplit_once('.').is_some_and(|(stem, ext)| {
-        !stem.is_empty()
-            && (1..=10).contains(&ext.len())
-            && ext.chars().all(|c| c.is_ascii_alphanumeric())
-    });
-    (trailing_slash || norm.contains('*') || has_ext).then_some(norm)
-}
-
-fn pattern_segments(pattern: &str) -> Vec<&str> {
-    if let Some(dir) = pattern.strip_suffix('/') {
-        let mut segs: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
-        segs.push("**");
-        segs
-    } else {
-        pattern.split('/').filter(|s| !s.is_empty()).collect()
-    }
-}
-
-fn wildcard_overlap<T>(
-    a: &[T],
-    b: &[T],
-    is_wild: impl Fn(&T) -> bool,
-    eq_elem: impl Fn(&T, &T) -> bool,
-) -> bool {
-    let (m, n) = (a.len(), b.len());
-    let mut dp = vec![vec![false; n + 1]; m + 1];
-    dp[m][n] = true;
-    for i in (0..=m).rev() {
-        for j in (0..=n).rev() {
-            let mut ok = dp[i][j];
-            if i < m && is_wild(&a[i]) {
-                ok = ok || dp[i + 1][j] || (j < n && dp[i][j + 1]);
-            }
-            if j < n && is_wild(&b[j]) {
-                ok = ok || dp[i][j + 1] || (i < m && dp[i + 1][j]);
-            }
-            if !ok && i < m && j < n && !is_wild(&a[i]) && !is_wild(&b[j]) && eq_elem(&a[i], &b[j])
-            {
-                ok = dp[i + 1][j + 1];
-            }
-            dp[i][j] = ok;
-        }
-    }
-    dp[0][0]
-}
-
-const fn tier_str(tier: ProofTier) -> &'static str {
-    match tier {
-        ProofTier::None => "none",
-        ProofTier::Contract => "contract",
-        ProofTier::Stateful => "stateful",
-        ProofTier::Formal => "formal",
-    }
 }

@@ -14,6 +14,7 @@ pub mod linear;
 pub mod mechanic;
 pub mod mentions;
 pub mod packs;
+pub mod path_overlap;
 pub mod pdd;
 pub mod policy;
 pub mod providers;

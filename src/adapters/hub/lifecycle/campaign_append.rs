@@ -29,21 +29,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         depends_on: Option<Vec<String>>,
     ) -> Result<AddedBatchTicket, HubError> {
         let (_repo, store) = self.open_store(repo_id)?;
-        let active = match self.active_swarm(repo_id) {
-            Some(a) if a.run_id == run_id => a,
-            _ => {
-                let known_run = store.list_run_records()?.iter().any(|r| r.run_id == run_id)
-                    || self.resolve_run_broker(repo_id, run_id).is_ok();
-                if !known_run {
-                    return Err(HubError::RunNotFound(run_id.to_owned()));
-                }
-                let refusal = AddTicketRefusal::RunInFinalReviewOrLater {
-                    phase: BatchRunPhase::ClosingOrEnded,
-                };
-                return Err(HubError::BatchAddConflict(refusal.plain_words_message()));
-            }
-        };
-
+        let active = self.resolve_live_batch_for_append(repo_id, run_id, &store)?;
         let brief = store.get_brief_proposal(brief_id)?;
         let broker = Arc::clone(&active.broker);
 
@@ -81,12 +67,22 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             })?;
 
         let coordinator = MemberName::coordinator();
+        let updated_tickets = broker
+            .append_ticket(campaign_ticket.to_run_ticket())
+            .map_err(|err| match err {
+                crate::adapters::broker::BrokerError::Core(
+                    crate::core::error::CoreError::InvalidConfig(_),
+                ) => HubError::BatchAddConflict(
+                    "Another ticket was just added to this running batch at the same time; retry adding this brief or queue it for the next run instead."
+                        .to_owned(),
+                ),
+                other => HubError::Broker(other),
+            })?;
         broker.create_channel(
             &coordinator,
             &campaign_ticket.channel,
             &campaign_ticket.title,
         )?;
-        let updated_tickets = broker.append_ticket(campaign_ticket.to_run_ticket())?;
 
         let mut plan = existing_plan.unwrap_or_else(|| SwarmPlan {
             goal: PlanGoal {
@@ -133,6 +129,28 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             notice_seq: post.seq,
             ticket_count: updated_tickets.len(),
         })
+    }
+
+    fn resolve_live_batch_for_append(
+        &self,
+        repo_id: &str,
+        run_id: &str,
+        store: &AdvisorStore,
+    ) -> Result<ActiveSwarm, HubError> {
+        match self.active_swarm(repo_id) {
+            Some(active) if active.run_id == run_id => Ok(active),
+            _ => {
+                let known_run = store.list_run_records()?.iter().any(|r| r.run_id == run_id)
+                    || self.resolve_run_broker(repo_id, run_id).is_ok();
+                if !known_run {
+                    return Err(HubError::RunNotFound(run_id.to_owned()));
+                }
+                let refusal = AddTicketRefusal::RunInFinalReviewOrLater {
+                    phase: BatchRunPhase::ClosingOrEnded,
+                };
+                Err(HubError::BatchAddConflict(refusal.plain_words_message()))
+            }
+        }
     }
 }
 
