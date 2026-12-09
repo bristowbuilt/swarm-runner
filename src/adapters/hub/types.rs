@@ -158,6 +158,8 @@ pub struct AddedBatchTicket {
     pub depends_on: Vec<String>,
     pub notice_seq: crate::core::types::Seq,
     pub ticket_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlap_notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -7,20 +7,21 @@ use crate::adapters::broker::SwarmBroker;
 use crate::adapters::drivers::TurnExecutor;
 use crate::adapters::hub::SwarmHub;
 use crate::adapters::hub::store::AdvisorStore;
-use crate::adapters::hub::types::{ActiveSwarm, AddedBatchTicket, HubError, HubEvent};
+use crate::adapters::hub::types::{ActiveSwarm, AddedBatchTicket, HubError, HubEvent, lock_hub};
+use crate::core::advisor::BriefProposal;
 use crate::core::board::MemberRecord;
 use crate::core::campaign::{
-    AddTicketRefusal, BatchRunPhase, ExistingTicketContext, RunningBatchContext,
+    AddTicketRefusal, BatchRunPhase, CampaignTicket, ExistingTicketContext, RunningBatchContext,
     extract_brief_owned_paths, format_mid_run_ticket_notice, validate_add_ticket_to_batch,
 };
 use crate::core::completion::is_independent_qa_role;
 use crate::core::ticket::{Ticket, ticket_of};
-use crate::core::types::{MemberName, MemberState, PlanGoal, RoleId, Seq, SwarmPlan};
+use crate::core::types::{MemberName, MemberState, PlanGoal, RoleId, Seq, SwarmPlan, WorkflowMode};
 
 impl<E: TurnExecutor + 'static> SwarmHub<E> {
     /// Appends a pending brief proposal as a new ticket (`t<N+1>`) to an already-running Batch,
-    /// enforcing all mid-run refusal guards with zero side effects on refusal and reusing the
-    /// launch-time per-ticket broker/plan/store/board steps on success.
+    /// serialized per repo from phase check through plan/broker persistence so concurrent adds
+    /// cannot interleave, drop `plan.json` tracks, or leave orphan tickets.
     pub fn add_ticket_to_running_batch(
         self: &Arc<Self>,
         repo_id: &str,
@@ -28,25 +29,30 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         brief_id: &str,
         depends_on: Option<Vec<String>>,
     ) -> Result<AddedBatchTicket, HubError> {
+        let repo_lock = self.batch_add_lock(repo_id)?;
+        let _add_guard = lock_hub(&repo_lock)?;
+
         let (_repo, store) = self.open_store(repo_id)?;
         let active = self.resolve_live_batch_for_append(repo_id, run_id, &store)?;
         let brief = store.get_brief_proposal(brief_id)?;
         let broker = Arc::clone(&active.broker);
 
+        let live_tickets = broker.stored_tickets()?;
+        if live_tickets.is_empty() {
+            return Err(HubError::BatchAddConflict(
+                "This run predates Batches; launch it after this run finishes.".to_owned(),
+            ));
+        }
+
         let proof_tier = broker.get_proof_tier()?;
         let workflow_mode = broker.get_workflow_mode()?;
-        let live_tickets = broker.get_tickets()?;
         let members = broker.list_members()?;
-        let channels = broker.list_channels()?;
-        let existing_plan = load_existing_plan(broker.run_dir());
-        let phase = detect_live_batch_phase(&active, &broker, &live_tickets, &members)?;
+        let existing_plan = load_existing_plan(broker.run_dir())?;
+        let phase =
+            detect_live_batch_phase(&active, &broker, workflow_mode, &live_tickets, &members)?;
 
         let existing_tickets =
             build_existing_ticket_contexts(&store, &live_tickets, &members, existing_plan.as_ref());
-        let existing_channels = channels
-            .into_iter()
-            .map(|c| c.name.as_str().to_owned())
-            .collect();
 
         let ctx = RunningBatchContext {
             run_id: run_id.to_owned(),
@@ -54,11 +60,10 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             workflow_mode,
             phase,
             existing_tickets,
-            existing_channels,
         };
         let raw_deps = depends_on.unwrap_or_default();
         let campaign_ticket =
-            validate_add_ticket_to_batch(&ctx, &brief, &raw_deps, &[]).map_err(|refusal| {
+            validate_add_ticket_to_batch(&ctx, &brief, &raw_deps).map_err(|refusal| {
                 if refusal.is_conflict() {
                     HubError::BatchAddConflict(refusal.plain_words_message())
                 } else {
@@ -66,42 +71,17 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
                 }
             })?;
 
-        let coordinator = MemberName::coordinator();
-        let updated_tickets = broker
-            .append_ticket(campaign_ticket.to_run_ticket())
-            .map_err(|err| match err {
-                crate::adapters::broker::BrokerError::Core(
-                    crate::core::error::CoreError::InvalidConfig(_),
-                ) => HubError::BatchAddConflict(
-                    "Another ticket was just added to this running batch at the same time; retry adding this brief or queue it for the next run instead."
-                        .to_owned(),
-                ),
-                other => HubError::Broker(other),
-            })?;
-        broker.create_channel(
-            &coordinator,
-            &campaign_ticket.channel,
-            &campaign_ticket.title,
+        let overlap_notice = extract_brief_owned_paths(&brief)
+            .is_empty()
+            .then(|| "no files detected, overlap not checked".to_owned());
+
+        let (updated_tickets, updated_brief, post_seq) = persist_added_ticket(
+            &active,
+            &store,
+            &live_tickets,
+            existing_plan.as_ref(),
+            &campaign_ticket,
         )?;
-
-        let mut plan = existing_plan.unwrap_or_else(|| SwarmPlan {
-            goal: PlanGoal {
-                title: active.title.clone(),
-                line: String::new(),
-            },
-            tasks: BTreeMap::new(),
-            threads: Vec::new(),
-            tracks: Vec::new(),
-        });
-        super::campaign::append_ticket_to_plan(&mut plan, &campaign_ticket);
-        broker.set_plan(&coordinator, plan)?;
-
-        let updated_brief = store.mark_brief_launched(&brief.id, run_id)?;
-        super::github_pr::attach_run_to_brief_issue_link(&store, &brief.id, run_id);
-
-        let owner = MemberName::parse_any("owner")?;
-        let notice = format_mid_run_ticket_notice(&campaign_ticket);
-        let post = broker.post_message(&owner, Some("main"), &notice)?;
 
         self.emit(HubEvent::BriefUpdated {
             repo_id: repo_id.to_owned(),
@@ -126,8 +106,9 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             channel: campaign_ticket.channel,
             spec_id: campaign_ticket.spec_id,
             depends_on: campaign_ticket.depends_on,
-            notice_seq: post.seq,
+            notice_seq: post_seq,
             ticket_count: updated_tickets.len(),
+            overlap_notice,
         })
     }
 
@@ -154,25 +135,96 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
     }
 }
 
-fn load_existing_plan(run_dir: &Path) -> Option<SwarmPlan> {
-    let raw = fs::read(run_dir.join("plan.json")).ok()?;
-    serde_json::from_slice(&raw).ok()
+fn persist_added_ticket(
+    active: &ActiveSwarm,
+    store: &AdvisorStore,
+    live_tickets: &[Ticket],
+    existing_plan: Option<&SwarmPlan>,
+    campaign_ticket: &CampaignTicket,
+) -> Result<(Vec<Ticket>, BriefProposal, Seq), HubError> {
+    let broker = &active.broker;
+    let coordinator = MemberName::coordinator();
+    broker.create_channel(
+        &coordinator,
+        &campaign_ticket.channel,
+        &campaign_ticket.title,
+    )?;
+
+    let mut plan = existing_plan.cloned().unwrap_or_else(|| SwarmPlan {
+        goal: PlanGoal {
+            title: active.title.clone(),
+            line: String::new(),
+        },
+        tasks: BTreeMap::new(),
+        threads: Vec::new(),
+        tracks: Vec::new(),
+    });
+    super::campaign::append_ticket_to_plan(&mut plan, campaign_ticket);
+    broker.set_plan(&coordinator, plan)?;
+
+    let rollback_plan = || {
+        if let Some(prev) = existing_plan {
+            let _ = broker.set_plan(&coordinator, prev.clone());
+        } else {
+            let _ = fs::remove_file(broker.run_dir().join("plan.json"));
+        }
+    };
+
+    let updated_tickets = broker
+        .append_ticket(campaign_ticket.to_run_ticket())
+        .map_err(|err| {
+            rollback_plan();
+            match err {
+                crate::adapters::broker::BrokerError::Core(
+                    crate::core::error::CoreError::InvalidConfig(_),
+                ) => HubError::BatchAddConflict(
+                    "Another ticket was just added to this running batch at the same time; retry adding this brief or launch it after this run finishes."
+                        .to_owned(),
+                ),
+                other => HubError::Broker(other),
+            }
+        })?;
+
+    let updated_brief = match store.mark_brief_launched(&campaign_ticket.brief_id, &active.run_id) {
+        Ok(b) => b,
+        Err(err) => {
+            let _ = broker.set_tickets(live_tickets);
+            rollback_plan();
+            return Err(err);
+        }
+    };
+    super::github_pr::attach_run_to_brief_issue_link(
+        store,
+        &campaign_ticket.brief_id,
+        &active.run_id,
+    );
+
+    let owner = MemberName::parse_any("owner")?;
+    let notice = format_mid_run_ticket_notice(campaign_ticket);
+    let post = broker.post_message(&owner, Some("main"), &notice)?;
+    Ok((updated_tickets, updated_brief, post.seq))
+}
+
+fn load_existing_plan(run_dir: &Path) -> Result<Option<SwarmPlan>, HubError> {
+    match fs::read(run_dir.join("plan.json")) {
+        Ok(raw) => serde_json::from_slice(&raw).map(Some).map_err(|err| {
+            HubError::BatchAddConflict(format!(
+                "Cannot add a ticket because plan.json could not be parsed ({err}); fix plan.json or launch it after this run finishes."
+            ))
+        }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(HubError::Io(err)),
+    }
 }
 
 fn detect_live_batch_phase(
     active: &ActiveSwarm,
     broker: &SwarmBroker,
+    workflow_mode: WorkflowMode,
     tickets: &[Ticket],
     members: &[MemberRecord],
 ) -> Result<BatchRunPhase, HubError> {
-    if *active.shutdown_tx.borrow() {
-        return Ok(BatchRunPhase::ClosingOrEnded);
-    }
-    let main_posts = broker.read_board(&MemberName::coordinator(), Seq::ZERO, Some("main"), 500)?;
-    if main_posts
-        .iter()
-        .any(|p| p.sender.is_coordinator() && p.signals.is_done())
-    {
+    if *active.shutdown_tx.borrow() || broker.has_coordinator_done()? {
         return Ok(BatchRunPhase::ClosingOrEnded);
     }
     let has_whole_run_reviewer = members.iter().any(|m| {
@@ -182,9 +234,18 @@ fn detect_live_batch_phase(
         if m.role == RoleId::SeamReviewer {
             return true;
         }
-        tickets.len() >= 2
-            && is_independent_qa_role(m.role)
-            && ticket_of(tickets, &m.name).is_none()
+        if !is_independent_qa_role(m.role) {
+            return false;
+        }
+        if ticket_of(tickets, &m.name).is_none() {
+            return true;
+        }
+        tickets.len() == 1
+            && matches!(
+                workflow_mode,
+                WorkflowMode::QuickFix | WorkflowMode::DesignIteration
+            )
+            && matches!(m.role, RoleId::Reviewer | RoleId::Qa)
     });
     if has_whole_run_reviewer {
         return Ok(BatchRunPhase::FinalReview);

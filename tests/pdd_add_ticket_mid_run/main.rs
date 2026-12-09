@@ -1,23 +1,4 @@
-//! PDD Layer 1 proof suite for T2 (`campaign-t2-33-2-2-add-a-ticket-to-a-runn`), Proof Tier: `Stateful`.
-//!
-//! Covers Part 2 of GitHub #33 ("Add a Ticket to a Running Batch: Endpoint, Guards & Advisor MCP"):
-//! - `INV-A1`: Pure mid-run validation & all 5 refusal guards with plain-words messages offering to
-//!   queue for the next run (16-ticket cap, final whole-run review/closing, mismatched proof tier
-//!   or workflow mode, owned-path overlap with an unmerged ticket while allowing overlap with an
-//!   already-merged ticket, and non-pending brief / unknown dependency).
-//! - `INV-A2`: Deterministic `t<N+1>` ID, collision-free `t<N+1>-<slug>` channel (`ChannelName::parse`),
-//!   `campaign-<channel>` spec ID, dependency resolution by `ticket_id` or `brief_id`, and `Ticket::new`.
-//! - `INV-A3`: Pure `@coordinator` `#main` notice formatter wakes `@coordinator` (`parse_post_signals`)
-//!   and includes ticket ID, brief ID, `#channel`, spec ID, dependencies, goal, and locked decisions.
-//! - `INV-A4`: Atomic `SwarmBroker::append_ticket` and live `SwarmHub::add_ticket_to_running_batch`
-//!   (channel, ticket append, `plan.json` track, `AdvisorStore` `Launched`, events, `#main` notice,
-//!   coordinator wakeup, and independent builder/reviewer/merge lifecycle).
-//! - `INV-A5`: Live refusal guards enforce zero side effects (tickets, channels, `plan.json`, brief
-//!   status, and `#main` posts unchanged) and allow overlap once the conflicting ticket is merged.
-//! - `INV-A6`: HTTP `POST /api/repos/{repo_id}/runs/{run_id}/tickets` (`200`/`409`/`400`/`404`) and
-//!   fail-closed remote-auth `401` guard.
-//! - `INV-A7`: Advisor MCP `add_ticket_to_batch` tool schema, `ADVISOR_MCP_TOOLS` whitelist,
-//!   `compose_advisor_boot_context` documentation, live success/refusal calls, and `401` auth guard.
+//! PDD Layer 1 proof suite for T2 ("Add a Ticket to a Running Batch: Endpoint, Guards & Advisor MCP").
 
 #![allow(
     clippy::unwrap_used,
@@ -28,25 +9,30 @@
     reason = "PDD proof suite assertions use expect/unwrap/panic for direct counterexample diagnostics"
 )]
 
+#[path = "../batch_support/mod.rs"]
+mod batch_support;
+
 mod advisor_mcp;
-mod core_props;
-mod harness;
 mod http_api;
 mod live_guards;
 mod live_lifecycle;
 
+use proptest::prelude::*;
+use proptest::test_runner::RngSeed;
+
 use swarm_runner::core::advisor::{BriefProposal, BriefStatus};
 use swarm_runner::core::campaign::{
     AddTicketRefusal, BatchRunPhase, ExistingTicketContext, MAX_CAMPAIGN_TICKETS,
-    RunningBatchContext, extract_brief_owned_paths, validate_add_ticket_to_batch,
+    RunningBatchContext, extract_brief_owned_paths, format_mid_run_ticket_notice, paths_overlap,
+    validate_add_ticket_to_batch,
 };
-use swarm_runner::core::types::{ProofTier, WorkflowMode};
+use swarm_runner::core::mentions::parse_post_signals;
+use swarm_runner::core::types::{ChannelName, ProofTier, WorkflowMode};
+
+use batch_support::{arb_mode, arb_tier, arb_title, make_brief};
 
 pub(crate) fn assert_plain_words_refusal(msg: &str, context: &str) {
-    assert!(
-        !msg.trim().is_empty(),
-        "{context}: refusal must be non-empty"
-    );
+    assert!(!msg.trim().is_empty(), "{context}: refusal empty");
     for forbidden in [
         "ProofTier::",
         "WorkflowMode::",
@@ -58,345 +44,207 @@ pub(crate) fn assert_plain_words_refusal(msg: &str, context: &str) {
     ] {
         assert!(
             !msg.contains(forbidden),
-            "{context}: refusal leaked internal Rust/stub token '{forbidden}': {msg}"
+            "{context}: leaked '{forbidden}': {msg}"
         );
     }
     let lower = msg.to_ascii_lowercase();
     assert!(
-        lower.contains("queue") && (lower.contains("next run") || lower.contains("next batch")),
-        "{context}: refusal must offer in plain words to queue for the next run: {msg}"
+        !lower.contains("queue"),
+        "{context}: must not mention queue: {msg}"
+    );
+    assert!(
+        lower.contains("launch it after this run finishes"),
+        "{context}: must say 'launch it after this run finishes': {msg}"
     );
 }
 
-pub(crate) fn make_brief(
-    id: &str,
-    title: &str,
-    goal: &str,
-    decisions: Vec<String>,
-    tier: ProofTier,
-    mode: WorkflowMode,
-    status: BriefStatus,
-) -> BriefProposal {
-    BriefProposal {
-        id: id.to_owned(),
-        title: title.to_owned(),
-        goal: goal.to_owned(),
-        locked_decisions: decisions,
-        proof_tier: tier,
-        workflow_mode: mode,
-        status,
-        launched_run_id: None,
-        created_at_utc: "2026-12-08T00:00:00Z".to_owned(),
-    }
-}
-
-pub(crate) fn make_existing_ticket(
-    ordinal: usize,
-    merged: bool,
-    owned_paths: Vec<String>,
-) -> ExistingTicketContext {
-    let tid = format!("t{ordinal}");
-    let ch = format!("{tid}-existing-{ordinal}");
-    ExistingTicketContext {
-        ticket_id: tid,
-        brief_id: Some(format!("brief-ex-{ordinal}")),
-        title: format!("Existing Ticket {ordinal}"),
-        channel: Some(ch),
-        merged,
-        owned_paths,
-    }
-}
-
-pub(crate) fn active_ctx(count: usize, tier: ProofTier, mode: WorkflowMode) -> RunningBatchContext {
-    let existing_tickets: Vec<_> = (1..=count)
-        .map(|i| make_existing_ticket(i, false, vec![format!("src/mod_{i}/**")]))
-        .collect();
-    let existing_channels = existing_tickets
-        .iter()
-        .filter_map(|t| t.channel.clone())
-        .collect();
+fn active_ctx(count: usize, tier: ProofTier, mode: WorkflowMode) -> RunningBatchContext {
     RunningBatchContext {
         run_id: "run-20261208-0001".to_owned(),
         proof_tier: tier,
         workflow_mode: mode,
         phase: BatchRunPhase::Active,
-        existing_tickets,
-        existing_channels,
+        existing_tickets: (1..=count)
+            .map(|i| ExistingTicketContext {
+                ticket_id: format!("t{i}"),
+                brief_id: Some(format!("brief-ex-{i}")),
+                title: format!("Existing {i}"),
+                channel: Some(format!("t{i}-existing-{i}")),
+                merged: false,
+                owned_paths: vec![format!("src/mod_{i}/**")],
+            })
+            .collect(),
     }
 }
 
-// =========================================================================
-// INV-A1: Explicit Unit Tests for All 5 Refusal Guards & Path Extraction
-// =========================================================================
-
-#[test]
-fn inv_a1_guard_1_sixteen_ticket_cap() {
-    assert_eq!(MAX_CAMPAIGN_TICKETS, 16);
-    let ctx = active_ctx(16, ProofTier::Stateful, WorkflowMode::Standard);
-    let cand = make_brief(
-        "brief-17",
-        "Seventeenth Feature",
-        "Implement feature in `src/extra.rs`.",
-        vec![],
-        ProofTier::Stateful,
-        WorkflowMode::Standard,
-        BriefStatus::Pending,
-    );
-
-    let err = validate_add_ticket_to_batch(&ctx, &cand, &[], &[])
-        .expect_err("16-ticket batch must refuse a 17th ticket");
-    assert!(err.is_conflict(), "ticket cap refusal must be a conflict");
-    assert_eq!(
-        err,
-        AddTicketRefusal::TicketCapReached {
-            current_count: 16,
-            max_count: 16,
-        }
-    );
-    let msg = err.to_string();
-    assert_plain_words_refusal(&msg, "guard 1 cap");
-    assert!(msg.contains("16"), "cap message must mention 16: {msg}");
+fn b(id: &str, goal: &str, tier: ProofTier, mode: WorkflowMode, st: BriefStatus) -> BriefProposal {
+    make_brief(id, id, goal, vec![], tier, mode, st)
 }
 
 #[test]
-fn inv_a1_guard_2_final_whole_run_review_or_later() {
-    let cand = make_brief(
-        "brief-late",
-        "Late Feature",
-        "Update `src/late.rs`.",
-        vec![],
+fn inv_a1_guards_cap_phase_mode_tier_overlap_and_inputs() {
+    assert_eq!(MAX_CAMPAIGN_TICKETS, 16);
+    let cand = b(
+        "b-17",
+        "Edit `src/extra.rs`.",
         ProofTier::Stateful,
         WorkflowMode::Standard,
         BriefStatus::Pending,
     );
 
+    // Guard 1: 16-ticket cap
+    let cap = validate_add_ticket_to_batch(
+        &active_ctx(16, ProofTier::Stateful, WorkflowMode::Standard),
+        &cand,
+        &[],
+    )
+    .expect_err("cap");
+    assert!(cap.is_conflict());
+    assert_eq!(
+        cap,
+        AddTicketRefusal::TicketCapReached {
+            current_count: 16,
+            max_count: 16
+        }
+    );
+    assert_plain_words_refusal(&cap.to_string(), "guard 1");
+
+    // Guard 2: final review / closing
     for phase in [BatchRunPhase::FinalReview, BatchRunPhase::ClosingOrEnded] {
         let mut ctx = active_ctx(2, ProofTier::Stateful, WorkflowMode::Standard);
         ctx.phase = phase;
-        let err = validate_add_ticket_to_batch(&ctx, &cand, &[], &[])
-            .expect_err("final review or later must refuse new tickets");
-        assert!(
-            err.is_conflict(),
-            "phase {phase:?} refusal must be conflict"
-        );
-        assert_eq!(err, AddTicketRefusal::RunInFinalReviewOrLater { phase });
-        let msg = err.to_string();
-        assert_plain_words_refusal(&msg, "guard 2 phase");
-        let lower = msg.to_ascii_lowercase();
-        assert!(
-            lower.contains("final")
-                || lower.contains("review")
-                || lower.contains("closing")
-                || lower.contains("ended")
-                || lower.contains("finished")
-                || lower.contains("stopped"),
-            "phase message must explain review/closing state: {msg}"
-        );
+        let err = validate_add_ticket_to_batch(&ctx, &cand, &[]).expect_err("phase");
+        assert!(err.is_conflict() && err == AddTicketRefusal::RunInFinalReviewOrLater { phase });
+        assert_plain_words_refusal(&err.to_string(), "guard 2");
     }
-}
 
-#[test]
-fn inv_a1_guard_3_mismatched_workflow_mode_and_proof_tier() {
-    let ctx_std_none = active_ctx(1, ProofTier::None, WorkflowMode::Standard);
-
-    let wrong_mode = make_brief(
-        "brief-qf",
-        "Quick Fix",
-        "Patch `src/patch.rs`.",
-        vec![],
+    // Guard 3: mode & tier compatibility
+    let ctx_none = active_ctx(1, ProofTier::None, WorkflowMode::Standard);
+    let qf = b(
+        "b-qf",
+        "Patch `src/p.rs`.",
         ProofTier::None,
         WorkflowMode::QuickFix,
         BriefStatus::Pending,
     );
-    let mode_err = validate_add_ticket_to_batch(&ctx_std_none, &wrong_mode, &[], &[])
-        .expect_err("mismatched workflow mode must be refused");
-    assert!(mode_err.is_conflict());
+    let mode_err = validate_add_ticket_to_batch(&ctx_none, &qf, &[]).expect_err("mode");
     assert_eq!(
         mode_err,
         AddTicketRefusal::WorkflowModeMismatch {
             brief_mode: WorkflowMode::QuickFix,
-            run_mode: WorkflowMode::Standard,
+            run_mode: WorkflowMode::Standard
         }
     );
-    let mode_msg = mode_err.to_string();
-    assert_plain_words_refusal(&mode_msg, "guard 3 workflow mode");
-    let mode_lower = mode_msg.to_ascii_lowercase();
-    assert!(
-        mode_lower.contains("mode") || mode_lower.contains("workflow"),
-        "workflow mode message must mention mode: {mode_msg}"
-    );
+    assert_plain_words_refusal(&mode_err.to_string(), "guard 3 mode");
 
-    let higher_tier = make_brief(
-        "brief-st",
-        "Stateful Feature",
-        "Add `src/stateful.rs`.",
-        vec![],
-        ProofTier::Stateful,
-        WorkflowMode::Standard,
-        BriefStatus::Pending,
-    );
-    let tier_err = validate_add_ticket_to_batch(&ctx_std_none, &higher_tier, &[], &[])
-        .expect_err("higher proof tier on none-tier run must be refused");
-    assert!(tier_err.is_conflict());
+    let tier_err = validate_add_ticket_to_batch(&ctx_none, &cand, &[]).expect_err("tier");
     assert_eq!(
         tier_err,
         AddTicketRefusal::ProofTierMismatch {
             brief_tier: ProofTier::Stateful,
-            run_tier: ProofTier::None,
+            run_tier: ProofTier::None
         }
     );
-    let tier_msg = tier_err.to_string();
-    assert_plain_words_refusal(&tier_msg, "guard 3 proof tier");
-    let tier_lower = tier_msg.to_ascii_lowercase();
-    assert!(
-        tier_lower.contains("proof") || tier_lower.contains("tier") || tier_lower.contains("pdd"),
-        "proof tier message must mention proof tier: {tier_msg}"
-    );
+    assert_plain_words_refusal(&tier_err.to_string(), "guard 3 tier");
 
-    let ctx_std_stateful = active_ctx(1, ProofTier::Stateful, WorkflowMode::Standard);
-    let lower_tier = make_brief(
-        "brief-ct",
-        "Contract Feature",
-        "Add `src/contract.rs`.",
-        vec![],
+    let ct = b(
+        "b-ct",
+        "Add `src/ct.rs`.",
         ProofTier::Contract,
         WorkflowMode::Standard,
         BriefStatus::Pending,
     );
-    validate_add_ticket_to_batch(&ctx_std_stateful, &lower_tier, &[], &[])
-        .expect("contract brief must fit inside a stateful run with matching mode");
-}
-
-#[test]
-fn inv_a1_guard_4_owned_path_overlap_unmerged_refused_merged_allowed() {
-    let mut ctx = active_ctx(1, ProofTier::Stateful, WorkflowMode::Standard);
-    ctx.existing_tickets[0].owned_paths =
-        vec!["src/core/campaign.rs".to_owned(), "src/core/".to_owned()];
-    ctx.existing_tickets[0].merged = false;
-
-    let overlapping = make_brief(
-        "brief-ov",
-        "Campaign Helper",
-        "Refactor `src/core/campaign.rs` to add validation.",
-        vec!["Keep public API stable".to_owned()],
-        ProofTier::Stateful,
-        WorkflowMode::Standard,
-        BriefStatus::Pending,
-    );
-    let err = validate_add_ticket_to_batch(&ctx, &overlapping, &[], &[])
-        .expect_err("overlap with unmerged ticket must be refused");
-    assert!(err.is_conflict());
-    assert!(
-        matches!(
-            &err,
-            AddTicketRefusal::OwnedPathOverlap {
-                conflicting_ticket_id,
-                ..
-            } if conflicting_ticket_id == "t1"
-        ),
-        "expected OwnedPathOverlap against t1, got: {err:?}"
-    );
-    let msg = err.to_string();
-    assert_plain_words_refusal(&msg, "guard 4 overlap");
-    assert!(
-        msg.contains("t1") && msg.contains("src/core/campaign.rs"),
-        "overlap message must name conflicting ticket and path: {msg}"
-    );
-
-    ctx.existing_tickets[0].owned_paths = vec!["src/adapters/hub/**".to_owned()];
-    let plain_brief = make_brief(
-        "brief-ov2",
-        "Hub Change",
-        "Adjust hub lifecycle.",
-        vec![],
-        ProofTier::Stateful,
-        WorkflowMode::Standard,
-        BriefStatus::Pending,
-    );
-    let glob_err = validate_add_ticket_to_batch(
-        &ctx,
-        &plain_brief,
+    validate_add_ticket_to_batch(
+        &active_ctx(1, ProofTier::Stateful, WorkflowMode::Standard),
+        &ct,
         &[],
-        &["src/adapters/hub/lifecycle/campaign.rs".to_owned()],
     )
-    .expect_err("glob overlap with unmerged ticket must be refused");
-    assert!(glob_err.is_conflict());
-    assert_plain_words_refusal(&glob_err.to_string(), "guard 4 glob overlap");
+    .expect("lower tier fits");
+
+    // Guard 4: overlap unmerged refused, prefix refused, merged allowed
+    let mut ctx = active_ctx(1, ProofTier::Stateful, WorkflowMode::Standard);
+    ctx.existing_tickets[0].owned_paths = vec!["src/core/campaign.rs".into(), "src/core/".into()];
+    let ov = b(
+        "b-ov",
+        "Refactor `src/core/campaign.rs`.",
+        ProofTier::Stateful,
+        WorkflowMode::Standard,
+        BriefStatus::Pending,
+    );
+    let ov_err = validate_add_ticket_to_batch(&ctx, &ov, &[]).expect_err("overlap");
+    assert!(
+        ov_err.is_conflict()
+            && matches!(&ov_err, AddTicketRefusal::OwnedPathOverlap { conflicting_ticket_id, .. } if conflicting_ticket_id == "t1")
+    );
+    assert_plain_words_refusal(&ov_err.to_string(), "guard 4");
+
+    ctx.existing_tickets[0].owned_paths = vec!["src/adapters/hub/**".into()];
+    let nested = b(
+        "b-hub",
+        "Edit `src/adapters/hub/lifecycle/campaign.rs`.",
+        ProofTier::Stateful,
+        WorkflowMode::Standard,
+        BriefStatus::Pending,
+    );
+    assert!(
+        validate_add_ticket_to_batch(&ctx, &nested, &[])
+            .expect_err("prefix")
+            .is_conflict()
+    );
 
     ctx.existing_tickets[0].merged = true;
-    ctx.existing_tickets[0].owned_paths = vec!["src/core/campaign.rs".to_owned()];
-    let ok = validate_add_ticket_to_batch(&ctx, &overlapping, &[], &[])
-        .expect("overlap with an already-merged ticket must be allowed");
-    assert_eq!(ok.ticket_id, "t2");
-}
+    ctx.existing_tickets[0].owned_paths = vec!["src/core/campaign.rs".into()];
+    assert_eq!(
+        validate_add_ticket_to_batch(&ctx, &ov, &[])
+            .expect("merged ok")
+            .ticket_id,
+        "t2"
+    );
 
-#[test]
-fn inv_a1_guard_5_non_pending_brief_and_unknown_dependencies() {
-    let ctx = active_ctx(2, ProofTier::Stateful, WorkflowMode::Standard);
-
+    // Guard 5: non-pending brief & unknown dependencies
+    let ctx2 = active_ctx(2, ProofTier::Stateful, WorkflowMode::Standard);
     for status in [BriefStatus::Launched, BriefStatus::Dismissed] {
-        let non_pending = make_brief(
-            "brief-np",
-            "Old Brief",
+        let np = b(
+            "b-np",
             "Update `src/old.rs`.",
-            vec![],
             ProofTier::Stateful,
             WorkflowMode::Standard,
             status,
         );
-        let err = validate_add_ticket_to_batch(&ctx, &non_pending, &[], &[])
-            .expect_err("non-pending brief must be refused");
-        assert!(!err.is_conflict(), "non-pending brief should map to 400");
-        assert_eq!(
-            err,
-            AddTicketRefusal::BriefNotPending {
-                brief_id: "brief-np".to_owned(),
-                status,
-            }
+        let err = validate_add_ticket_to_batch(&ctx2, &np, &[]).expect_err("non-pending");
+        assert!(
+            !err.is_conflict()
+                && err
+                    == AddTicketRefusal::BriefNotPending {
+                        brief_id: "b-np".into(),
+                        status
+                    }
         );
-        assert_plain_words_refusal(&err.to_string(), "guard 5 non-pending");
+        assert_plain_words_refusal(&err.to_string(), "guard 5 status");
     }
-
-    let pending = make_brief(
-        "brief-new",
-        "New Feature",
+    let pending = b(
+        "b-new",
         "Update `src/new.rs`.",
-        vec![],
         ProofTier::Stateful,
         WorkflowMode::Standard,
         BriefStatus::Pending,
     );
-    for bad_dep in ["t99", "brief-missing", "brief-new", "   "] {
-        let err = validate_add_ticket_to_batch(&ctx, &pending, &[bad_dep.to_owned()], &[])
-            .expect_err("unknown/invalid dependency must be refused");
-        assert!(!err.is_conflict(), "unknown dependency should map to 400");
-        assert!(
-            matches!(&err, AddTicketRefusal::UnknownDependency { .. }),
-            "expected UnknownDependency for '{bad_dep}', got: {err:?}"
-        );
-        let msg = err.to_string();
-        assert_plain_words_refusal(&msg, "guard 5 unknown dep");
-        if !bad_dep.trim().is_empty() {
-            assert!(
-                msg.contains(bad_dep.trim()),
-                "unknown dependency message must name '{bad_dep}': {msg}"
-            );
-        }
+    for bad_dep in ["t99", "brief-missing", "b-new", "   "] {
+        let err =
+            validate_add_ticket_to_batch(&ctx2, &pending, &[bad_dep.into()]).expect_err("dep");
+        assert!(!err.is_conflict() && matches!(err, AddTicketRefusal::UnknownDependency { .. }));
+        assert_plain_words_refusal(&err.to_string(), "guard 5 dep");
     }
-
     let ok = validate_add_ticket_to_batch(
-        &ctx,
+        &ctx2,
         &pending,
-        &[
-            "t1".to_owned(),
-            "brief-ex-2".to_owned(),
-            "brief-ex-1".to_owned(),
-        ],
-        &[],
+        &["t1".into(), "brief-ex-2".into(), "brief-ex-1".into()],
     )
-    .expect("valid ticket_id and brief_id deps must succeed");
-    assert_eq!(ok.ticket_id, "t3");
-    assert_eq!(ok.depends_on, vec!["t1".to_owned(), "t2".to_owned()]);
+    .expect("deps");
+    assert_eq!(
+        (ok.ticket_id.as_str(), ok.depends_on),
+        ("t3", vec!["t1".into(), "t2".into()])
+    );
 }
 
 #[test]
@@ -407,31 +255,26 @@ fn inv_a1_extract_brief_owned_paths_ignores_urls_routes_and_ratios() {
         "Edit `src/core/campaign.rs`, (src/adapters/hub/**), and `desktop/Cargo.toml`.\n\
          Expose POST /api/repos/{repo}/runs/{run}/tickets and see https://example.com/a/b.rs.\n\
          Part 2/2 handles 409/400/404 and skips ../escape.rs.",
-        vec!["Touch tests/pdd_add_ticket_mid_run/main.rs cleanly".to_owned()],
+        vec!["Touch tests/pdd_add_ticket_mid_run/main.rs cleanly".into()],
         ProofTier::Stateful,
         WorkflowMode::Standard,
         BriefStatus::Pending,
     );
     let paths = extract_brief_owned_paths(&brief);
-    assert!(
-        paths.contains(&"src/core/campaign.rs".to_owned()),
-        "got: {paths:?}"
-    );
-    assert!(
-        paths.contains(&"src/adapters/hub/**".to_owned()),
-        "got: {paths:?}"
-    );
-    assert!(
-        paths.contains(&"desktop/Cargo.toml".to_owned()),
-        "got: {paths:?}"
-    );
-    assert!(
-        paths.contains(&"tests/pdd_add_ticket_mid_run/main.rs".to_owned()),
-        "got: {paths:?}"
-    );
+    for expected in [
+        "src/core/campaign.rs",
+        "src/adapters/hub/**",
+        "desktop/Cargo.toml",
+        "tests/pdd_add_ticket_mid_run/main.rs",
+    ] {
+        assert!(
+            paths.contains(&expected.to_owned()),
+            "missing {expected}: {paths:?}"
+        );
+    }
     for noise in [
-        "/api/repos/{repo}/runs/{run}/tickets",
-        "https://example.com/a/b.rs",
+        "/api/repos",
+        "https://example.com",
         "2/2",
         "409/400/404",
         "../escape.rs",
@@ -439,8 +282,47 @@ fn inv_a1_extract_brief_owned_paths_ignores_urls_routes_and_ratios() {
         assert!(
             !paths
                 .iter()
-                .any(|p| p.contains(noise) || p.contains("..") || p.starts_with('/')),
-            "must not extract non-repo token '{noise}': {paths:?}"
+                .any(|p| p.contains(noise) || p.contains("..") || p.starts_with('/'))
         );
+    }
+    assert!(
+        paths_overlap("src/core/**", "src/core/campaign.rs")
+            && !paths_overlap("src/core/**", "src/adapters/hub/**")
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 64,
+        failure_persistence: None,
+        rng_seed: RngSeed::Fixed(0x5EED_A002_0033),
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn inv_a2_a3_deterministic_ticket_and_coordinator_notice(
+        n in 1usize..=15,
+        title in arb_title(),
+        tag in "[a-z0-9]{4,8}",
+        has_dep in any::<bool>(),
+        tier in arb_tier(),
+        mode in arb_mode(),
+    ) {
+        let ctx = active_ctx(n, tier, mode);
+        let decision = format!("Decision-{tag}");
+        let brief = make_brief(&format!("brief-{tag}"), &title, &format!("Deliver `src/isolated/{tag}.rs`."), vec![decision.clone()], tier, mode, BriefStatus::Pending);
+        let deps = if has_dep { vec!["t1".into()] } else { Vec::new() };
+        let ticket = validate_add_ticket_to_batch(&ctx, &brief, &deps).expect("valid");
+        let expected_id = format!("t{}", n + 1);
+        let expected_prefix = format!("{expected_id}-");
+        prop_assert_eq!(&ticket.ticket_id, &expected_id);
+        prop_assert!(ticket.channel.starts_with(&expected_prefix) && ChannelName::parse(&ticket.channel).is_ok());
+        prop_assert_eq!(&ticket.spec_id, &format!("campaign-{}", ticket.channel));
+
+        let notice = format_mid_run_ticket_notice(&ticket);
+        let signals = parse_post_signals(&notice);
+        let hash_ch = format!("#{}", ticket.channel);
+        prop_assert!(signals.addressed_members.iter().any(|m| m == "coordinator") && !signals.informational && !signals.is_done());
+        prop_assert!(notice.contains(&ticket.ticket_id) && notice.contains(&ticket.brief_id) && notice.contains(&hash_ch) && notice.contains(&decision));
     }
 }

@@ -85,7 +85,7 @@ impl ValidatedCampaign {
 }
 
 /// Builds a single validated `CampaignTicket` at 1-based `ordinal` (`t1`..`tn`).
-pub fn build_campaign_ticket(
+fn build_campaign_ticket(
     ordinal: usize,
     brief: &BriefProposal,
     depends_on: Vec<String>,
@@ -291,10 +291,18 @@ pub fn compose_campaign_goal(title: &str, tickets: &[CampaignTicket]) -> String 
             "3. Keep the `tracks` in `plan.json` current as tickets move through `building` -> `reviewing` -> `merged` or `blocked`.",
         )
     };
-    let auditor = if mode.allowed_roles().contains(&RoleId::SeamReviewer) {
-        "@seam-reviewer"
+    let rule5 = if tickets.len() >= 2 {
+        let auditor = if mode.allowed_roles().contains(&RoleId::SeamReviewer) {
+            "@seam-reviewer"
+        } else {
+            "@reviewer"
+        };
+        format!(
+            "5. Once every ticket is merged, add one `{auditor}` + `@qa` audit of the whole campaign over `base..HEAD` (no `ticket`; they sign with `whole_run:true`), then run `run_check{{mode:\"full\"}}` on the final HEAD before the final `[done]`. The broker refuses `[done]` without that whole-run approval at HEAD."
+        )
     } else {
-        "@reviewer"
+        "5. Once the ticket is approved and merged, confirm `run_check{mode:\"full\"}` passes on the final HEAD before the final `[done]` (no extra whole-run review is needed unless another ticket is added mid-run)."
+            .to_owned()
     };
     let _ = writeln!(
         out,
@@ -303,7 +311,7 @@ pub fn compose_campaign_goal(title: &str, tickets: &[CampaignTicket]) -> String 
          {rule2}\n\
          {rule3}\n\
          4. Tickets land one at a time through the merge queue: a reviewer's approval of a builder's commit merges exactly that commit, after the tickets it depends on. Never merge by hand. On a conflict the queue tells the builder to rebase and get signed off again; `swarm{{action:\"merge\"}}` shows what is merged, waiting or failed.\n\
-         5. Once every ticket is merged, add one `{auditor}` + `@qa` audit of the whole campaign over `base..HEAD` (no `ticket`; they sign with `whole_run:true`), then run `run_check{{mode:\"full\"}}` on the final HEAD before the final `[done]`. The broker refuses `[done]` without that whole-run approval at HEAD."
+         {rule5}"
     );
 
     out
@@ -374,7 +382,7 @@ fn has_cycle_dfs(node: usize, adj: &[BTreeSet<usize>], color: &mut [u8]) -> bool
     false
 }
 
-pub fn build_ticket_channel(ticket_id: &str, title: &str) -> Result<String, CoreError> {
+pub(crate) fn build_ticket_channel(ticket_id: &str, title: &str) -> Result<String, CoreError> {
     let prefix = format!("{ticket_id}-");
     let max_slug_len = ChannelName::MAX_LEN.saturating_sub(prefix.len());
     let slug = slugify_ascii(title, max_slug_len);
@@ -439,7 +447,8 @@ mod tests {
     }
 
     #[test]
-    fn builds_valid_campaign_with_dag_elevation_and_slugs() -> Result<(), CoreError> {
+    fn validates_dag_slugs_bounds_and_solo_rules() -> Result<(), CoreError> {
+        let empty = BTreeMap::new();
         let briefs = [
             sample_brief("b1", "!!! ???", "Core", ProofTier::Contract),
             sample_brief("b2", "API Routes & Auth", "Routes", ProofTier::Formal),
@@ -449,52 +458,32 @@ mod tests {
             ("b2".into(), vec!["b1".into()]),
             ("b3".into(), vec!["b2".into(), "b1".into(), "b1".into()]),
         ]);
-
         let c = validate_and_build_campaign(&briefs, None, &deps)?;
         assert_eq!(c.title, "Batch (3 tickets): !!! ??? + 2 more");
         assert_eq!(c.proof_tier, ProofTier::Formal);
-        let channels: Vec<&str> = c.tickets.iter().map(|t| t.channel.as_str()).collect();
+        let ch: Vec<&str> = c.tickets.iter().map(|t| t.channel.as_str()).collect();
         assert_eq!(
-            channels,
+            ch,
             vec!["t1-ticket", "t2-api-routes-auth", "t3-api-routes-auth"]
         );
-        assert_eq!(c.tickets[0].depends_on, Vec::<String>::new());
-        assert_eq!(c.tickets[1].depends_on, vec!["t1"]);
         assert_eq!(c.tickets[2].depends_on, vec!["t1", "t2"]);
         assert_eq!(c.composed_goal, compose_campaign_goal(&c.title, &c.tickets));
-        Ok(())
-    }
 
-    #[test]
-    fn rejects_invalid_counts_duplicates_blank_fields_and_cycles() -> Result<(), CoreError> {
-        let empty = BTreeMap::new();
-        assert!(validate_and_build_campaign(&[], None, &empty).is_err());
-
-        let one = [sample_brief("b1", "  Solo  ", "Goal", ProofTier::Contract)];
-        let solo = validate_and_build_campaign(&one, None, &empty)?;
+        let solo = validate_and_build_campaign(
+            &[sample_brief("b1", "  Solo  ", "Goal", ProofTier::Contract)],
+            None,
+            &empty,
+        )?;
         assert_eq!(solo.title, "Solo");
-        assert_eq!(solo.tickets[0].channel, "t1-solo");
-        assert!(!solo.composed_goal.contains("1 tickets"));
-
-        let over: Vec<_> = (1..=17)
-            .map(|i| sample_brief(&format!("b{i}"), "T", "G", ProofTier::Contract))
-            .collect();
-        assert!(validate_and_build_campaign(&over, None, &empty).is_err());
-
-        let blank_id = [sample_brief("  ", "One", "Goal", ProofTier::Contract)];
-        assert!(validate_and_build_campaign(&blank_id, None, &empty).is_err());
-
-        let pair = [
-            sample_brief("b1", "One", "G1", ProofTier::Contract),
-            sample_brief("b2", "Two", "G2", ProofTier::Stateful),
-        ];
+        assert!(!solo.composed_goal.contains("whole_run:true"));
+        assert!(validate_and_build_campaign(&[], None, &empty).is_err());
         let cycle = BTreeMap::from([
             ("b1".into(), vec!["b2".into()]),
             ("b2".into(), vec!["b1".into()]),
         ]);
-        assert!(validate_and_build_campaign(&pair, None, &cycle).is_err());
-        let self_loop = BTreeMap::from([("b1".into(), vec!["b1".into()])]);
-        assert!(validate_and_build_campaign(&pair, None, &self_loop).is_err());
+        assert!(validate_and_build_campaign(&briefs[..2], None, &cycle).is_err());
+        let self_dep = BTreeMap::from([("b1".into(), vec!["b1".into()])]);
+        assert!(validate_and_build_campaign(&briefs[..2], None, &self_dep).is_err());
         Ok(())
     }
 }

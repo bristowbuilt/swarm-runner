@@ -816,10 +816,17 @@ fn assert_goal_satisfies_inv_c5(goal: &str, title: &str, tickets: &[CampaignTick
         lower.contains("merge queue") && lower.contains("never merge by hand"),
         "composed goal must say tickets land through the merge queue, never by hand"
     );
-    assert!(
-        goal.contains("@seam-reviewer"),
-        "composed goal must document @seam-reviewer whole-campaign audit rule"
-    );
+    if tickets.len() >= 2 {
+        assert!(
+            goal.contains("@seam-reviewer"),
+            "composed goal must document @seam-reviewer whole-campaign audit rule"
+        );
+    } else {
+        assert!(
+            !goal.contains("@seam-reviewer"),
+            "single-brief goal must omit @seam-reviewer whole-campaign audit rule"
+        );
+    }
     assert!(
         lower.contains("tracks") || lower.contains("plan.json"),
         "composed goal must reference live plan.json / tracks updates"

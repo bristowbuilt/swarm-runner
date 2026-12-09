@@ -1,16 +1,13 @@
 use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 
-use serde::{Deserialize, Serialize};
-
 use super::{CampaignTicket, MAX_CAMPAIGN_TICKETS, build_ticket_channel, proof_tier_label};
 use crate::core::advisor::{BriefProposal, BriefStatus};
-use crate::core::path_overlap::{extract_brief_owned_paths, normalize_owned_path, paths_overlap};
-use crate::core::types::{ChannelName, ProofTier, WorkflowMode};
+use crate::core::path_overlap::{extract_brief_owned_paths, paths_overlap};
+use crate::core::types::{ProofTier, WorkflowMode};
 
 /// Lifecycle phase of a running Batch relevant to mid-run ticket additions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BatchRunPhase {
     /// Active ticket work is underway; compatible tickets may still be appended.
     Active,
@@ -21,40 +18,33 @@ pub enum BatchRunPhase {
 }
 
 /// Snapshot of one existing ticket inside a running Batch for mid-run refusal guards.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExistingTicketContext {
     pub ticket_id: String,
-    #[serde(default)]
     pub brief_id: Option<String>,
     pub title: String,
-    #[serde(default)]
     pub channel: Option<String>,
     /// True once the ticket's work is merged into the base branch.
     pub merged: bool,
-    /// Repo-relative owned path globs across builders assigned to this ticket.
-    #[serde(default)]
+    /// Repo-relative owned path prefixes across builders assigned to this ticket.
     pub owned_paths: Vec<String>,
 }
 
 /// Live state of a running Batch validated by [`validate_add_ticket_to_batch`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunningBatchContext {
     pub run_id: String,
     pub proof_tier: ProofTier,
     pub workflow_mode: WorkflowMode,
     pub phase: BatchRunPhase,
     pub existing_tickets: Vec<ExistingTicketContext>,
-    /// Existing channel names on the live broker (used to guarantee collision-free channels).
-    #[serde(default)]
-    pub existing_channels: Vec<String>,
 }
 
 /// Structured refusal reason when a candidate brief cannot be appended to a running Batch.
 ///
 /// Every variant's [`Self::plain_words_message`] (and `Display`) produces a plain-English
-/// explanation naming the cause and noting the option to queue the brief for the next run.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+/// explanation naming the cause and advising the user to launch it after this run finishes.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddTicketRefusal {
     /// Guard 1: The running Batch already has `>= MAX_CAMPAIGN_TICKETS` (16) tickets.
     TicketCapReached {
@@ -90,7 +80,7 @@ pub enum AddTicketRefusal {
     InvalidBrief { reason: String },
 }
 
-const QUEUE_HINT: &str = "You can queue this brief for the next run instead.";
+const LAUNCH_AFTER_HINT: &str = "You can launch it after this run finishes.";
 
 impl AddTicketRefusal {
     /// True when this refusal represents a running-Batch state conflict (`409 Conflict`)
@@ -106,17 +96,17 @@ impl AddTicketRefusal {
         )
     }
 
-    /// Plain-words refusal explanation naming the reason and noting the option to queue for the next run.
+    /// Plain-words refusal explanation naming the reason and advising to launch after this run finishes.
     pub fn plain_words_message(&self) -> String {
         match self {
             Self::TicketCapReached {
                 current_count,
                 max_count,
             } => format!(
-                "This running batch already has {current_count} tickets (the limit is {max_count}), so another ticket cannot be added right now. {QUEUE_HINT}"
+                "This running batch already has {current_count} tickets (the limit is {max_count}), so another ticket cannot be added right now. {LAUNCH_AFTER_HINT}"
             ),
             Self::RunInFinalReviewOrLater { phase } => format!(
-                "This batch is {}, so new tickets cannot be added. {QUEUE_HINT}",
+                "This batch is {}, so new tickets cannot be added. {LAUNCH_AFTER_HINT}",
                 match phase {
                     BatchRunPhase::FinalReview => "already in final whole-run review",
                     BatchRunPhase::ClosingOrEnded => "already closing or has stopped",
@@ -127,7 +117,7 @@ impl AddTicketRefusal {
                 brief_mode,
                 run_mode,
             } => format!(
-                "This brief uses the '{}' workflow mode, which does not match the running batch's '{}' workflow mode. {QUEUE_HINT}",
+                "This brief uses the '{}' workflow mode, which does not match the running batch's '{}' workflow mode. {LAUNCH_AFTER_HINT}",
                 brief_mode.as_str(),
                 run_mode.as_str()
             ),
@@ -135,7 +125,7 @@ impl AddTicketRefusal {
                 brief_tier,
                 run_tier,
             } => format!(
-                "This brief requires the '{}' proof tier, which does not fit the running batch's '{}' proof tier. {QUEUE_HINT}",
+                "This brief requires the '{}' proof tier, which does not fit the running batch's '{}' proof tier. {LAUNCH_AFTER_HINT}",
                 proof_tier_label(*brief_tier),
                 proof_tier_label(*run_tier)
             ),
@@ -144,17 +134,17 @@ impl AddTicketRefusal {
                 conflicting_path: ex,
                 candidate_path: cp,
             } if ex == cp => format!(
-                "This brief touches '{cp}', which overlaps with unmerged ticket {tid}. Wait for {tid} to merge or queue this brief for the next run instead."
+                "This brief touches '{cp}', which overlaps with unmerged ticket {tid}. Wait for {tid} to merge or launch it after this run finishes."
             ),
             Self::OwnedPathOverlap {
                 conflicting_ticket_id: tid,
                 conflicting_path: ex,
                 candidate_path: cp,
             } => format!(
-                "This brief touches '{cp}', which overlaps with '{ex}' owned by unmerged ticket {tid}. Wait for {tid} to merge or queue this brief for the next run instead."
+                "This brief touches '{cp}', which overlaps with '{ex}' owned by unmerged ticket {tid}. Wait for {tid} to merge or launch it after this run finishes."
             ),
             Self::BriefNotPending { brief_id, status } => format!(
-                "Brief '{brief_id}' is already {} and cannot be added to this batch. You can queue a pending brief for the next run instead.",
+                "Brief '{brief_id}' is already {} and cannot be added to this batch. {LAUNCH_AFTER_HINT}",
                 match status {
                     BriefStatus::Pending => "pending",
                     BriefStatus::Launched => "launched",
@@ -162,15 +152,15 @@ impl AddTicketRefusal {
                 }
             ),
             Self::UnknownDependency { dependency } => match dependency.trim() {
-                "" => format!(
-                    "A dependency entry is blank and does not match any ticket in this batch. Fix the dependency or {QUEUE_HINT}"
-                ),
+                "" => "A dependency entry is blank and does not match any ticket in this batch. Fix the dependency or launch it after this run finishes.".to_owned(),
                 dep => format!(
-                    "Dependency '{dep}' does not match any existing ticket in this batch. Fix the dependency or {QUEUE_HINT}"
+                    "Dependency '{dep}' does not match any existing ticket in this batch. Fix the dependency or launch it after this run finishes."
                 ),
             },
             Self::InvalidBrief { reason } => {
-                format!("This brief cannot be added to the running batch: {reason}. {QUEUE_HINT}")
+                format!(
+                    "This brief cannot be added to the running batch: {reason}. {LAUNCH_AFTER_HINT}"
+                )
             }
         }
     }
@@ -182,17 +172,14 @@ impl fmt::Display for AddTicketRefusal {
     }
 }
 
-impl std::error::Error for AddTicketRefusal {}
-
 /// Validates a candidate `BriefProposal` + optional `depends_on` (accepting existing `ticket_id` or
 /// `brief_id` entries) against a running Batch's live state, enforcing all 5 refusal guards and
-/// returning the next deterministic `CampaignTicket` (`t<N+1>`, collision-free `t<N+1>-<slug>`,
-/// and `campaign-<channel>` spec ID).
+/// returning the next deterministic `CampaignTicket` (`t<N+1>`, `t<N+1>-<slug>`, and
+/// `campaign-<channel>` spec ID).
 pub fn validate_add_ticket_to_batch(
     ctx: &RunningBatchContext,
     brief: &BriefProposal,
     depends_on: &[String],
-    candidate_owned_paths: &[String],
 ) -> Result<CampaignTicket, AddTicketRefusal> {
     if ctx.phase != BatchRunPhase::Active {
         return Err(AddTicketRefusal::RunInFinalReviewOrLater { phase: ctx.phase });
@@ -238,10 +225,13 @@ pub fn validate_add_ticket_to_batch(
     }
 
     let resolved_deps = resolve_mid_run_dependencies(ctx, brief_id, depends_on)?;
-    check_unmerged_owned_path_overlaps(ctx, brief, candidate_owned_paths)?;
+    check_unmerged_owned_path_overlaps(ctx, brief)?;
 
     let ticket_id = format!("t{}", next_ticket_ordinal(&ctx.existing_tickets));
-    let channel = build_collision_free_channel(&ticket_id, title, ctx)?;
+    let channel =
+        build_ticket_channel(&ticket_id, title).map_err(|err| AddTicketRefusal::InvalidBrief {
+            reason: err.to_string(),
+        })?;
     let spec_id = format!("campaign-{channel}");
 
     Ok(CampaignTicket {
@@ -312,17 +302,8 @@ pub fn format_mid_run_ticket_notice(ticket: &CampaignTicket) -> String {
 fn check_unmerged_owned_path_overlaps(
     ctx: &RunningBatchContext,
     brief: &BriefProposal,
-    candidate_owned_paths: &[String],
 ) -> Result<(), AddTicketRefusal> {
-    let mut cand_paths = extract_brief_owned_paths(brief);
-    for norm in candidate_owned_paths
-        .iter()
-        .map(|p| normalize_owned_path(p))
-    {
-        if !norm.is_empty() && !cand_paths.contains(&norm) {
-            cand_paths.push(norm);
-        }
-    }
+    let cand_paths = extract_brief_owned_paths(brief);
     for ex in ctx.existing_tickets.iter().filter(|t| !t.merged) {
         for cp in &cand_paths {
             if let Some(ep) = ex.owned_paths.iter().find(|ep| paths_overlap(cp, ep)) {
@@ -373,41 +354,4 @@ fn next_ticket_ordinal(existing: &[ExistingTicketContext]) -> usize {
         .max()
         .unwrap_or(0);
     existing.len().max(max_num) + 1
-}
-
-fn build_collision_free_channel(
-    ticket_id: &str,
-    title: &str,
-    ctx: &RunningBatchContext,
-) -> Result<String, AddTicketRefusal> {
-    let base =
-        build_ticket_channel(ticket_id, title).map_err(|err| AddTicketRefusal::InvalidBrief {
-            reason: err.to_string(),
-        })?;
-    let occupied: BTreeSet<String> = ctx
-        .existing_channels
-        .iter()
-        .map(String::as_str)
-        .chain(
-            ctx.existing_tickets
-                .iter()
-                .filter_map(|t| t.channel.as_deref()),
-        )
-        .map(|c| c.trim().to_ascii_lowercase())
-        .collect();
-    if !occupied.contains(&base) {
-        return Ok(base);
-    }
-    for n in 2usize..=999 {
-        let suffix = format!("-{n}");
-        let max_stem = ChannelName::MAX_LEN.saturating_sub(suffix.len());
-        let stem = base[..base.len().min(max_stem)].trim_end_matches('-');
-        let candidate = format!("{stem}{suffix}");
-        if !occupied.contains(&candidate) && ChannelName::parse(&candidate).is_ok() {
-            return Ok(candidate);
-        }
-    }
-    Err(AddTicketRefusal::InvalidBrief {
-        reason: format!("could not allocate a unique channel name for ticket '{ticket_id}'"),
-    })
 }

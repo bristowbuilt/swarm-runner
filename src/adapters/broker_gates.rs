@@ -13,8 +13,8 @@ use crate::core::board::{BoardPost, MemberRecord};
 use crate::core::check_mode::CheckMode;
 use crate::core::completion::{
     BuilderTip, CompletionGateContext, CompletionGateResult, PddVerificationUpdate, QaSignOff,
-    SpecCommandOutcome, VerificationLedger, apply_pdd_verification, approved_commits,
-    classify_command_outcome, evaluate_completion_gate, is_independent_qa_role,
+    SpecCommandOutcome, TicketGateStatus, VerificationLedger, apply_pdd_verification,
+    approved_commits, classify_command_outcome, evaluate_completion_gate, is_independent_qa_role,
 };
 use crate::core::error::CoreError;
 use crate::core::mentions::parse_post_signals;
@@ -84,6 +84,38 @@ impl SwarmBroker {
     pub fn get_tickets(&self) -> Result<Vec<Ticket>, BrokerError> {
         let mode = self.get_workflow_mode()?;
         Self::tickets_in(&*self.lock_store()?, mode)
+    }
+
+    /// Explicitly stored tickets for this run, or empty for legacy pre-Batch runs.
+    pub fn stored_tickets(&self) -> Result<Vec<Ticket>, BrokerError> {
+        let guard = self.lock_store()?;
+        Ok(match guard.get_meta(TICKETS_META_KEY)? {
+            Some(raw) => serde_json::from_str(&raw)?,
+            None => Vec::new(),
+        })
+    }
+
+    /// Returns `true` if `@coordinator` has posted `[done]` on `#main`, scanning all pages
+    /// without advancing any member's `last_read_seq`.
+    pub fn has_coordinator_done(&self) -> Result<bool, BrokerError> {
+        let guard = self.lock_store()?;
+        let mut since = Seq::ZERO;
+        loop {
+            let page = guard.read_posts(since, Some("main"), 500)?;
+            if page
+                .iter()
+                .any(|p| p.sender.is_coordinator() && p.signals.is_done())
+            {
+                return Ok(true);
+            }
+            let Some(last) = page.last() else {
+                return Ok(false);
+            };
+            if page.len() < 500 {
+                return Ok(false);
+            }
+            since = last.seq;
+        }
     }
 
     pub(super) fn tickets_in(
@@ -589,6 +621,15 @@ impl SwarmBroker {
             .any(|d| d.eq_ignore_ascii_case("frontend-ui"));
         let ui_files_changed = changed_files.iter().any(|p| is_ui_file(p));
 
+        let tickets: Vec<TicketGateStatus> = self
+            .get_tickets()?
+            .into_iter()
+            .map(|t| TicketGateStatus {
+                id: t.id,
+                has_builder: !t.builders.is_empty(),
+                merged: t.merged_sha.is_some(),
+            })
+            .collect();
         Ok(evaluate_completion_gate(&CompletionGateContext {
             workflow_mode,
             proof_tier,
@@ -596,7 +637,7 @@ impl SwarmBroker {
             changed_files_count: changed_files.len(),
             has_builders,
             builders: &builders,
-            tickets: self.get_tickets()?.len(),
+            tickets: &tickets,
             specs: &specs,
             ledger: &ledger,
             frontend_ui_active,

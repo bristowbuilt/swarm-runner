@@ -38,7 +38,7 @@ pub(super) fn tool_add_ticket_to_batch<E: TurnExecutor + 'static>(
     };
     let Some(active) = hub.active_swarm(repo_id) else {
         return Err(HubError::BatchAddConflict(
-            "No batch is currently running for this repository, so this brief cannot be added mid-run. You can queue it for the next run or launch it directly.".to_owned(),
+            "No batch is currently running for this repository, so this brief cannot be added mid-run; launch it directly instead.".to_owned(),
         ));
     };
     let added = hub.add_ticket_to_running_batch(repo_id, &active.run_id, brief_id, depends_on)?;
@@ -48,7 +48,7 @@ pub(super) fn tool_add_ticket_to_batch<E: TurnExecutor + 'static>(
 pub(super) fn add_ticket_to_batch_tool_definition() -> Value {
     json!({
         "name": "add_ticket_to_batch",
-        "description": "Append a compatible pending brief proposal as a new ticket to this repository's currently running Batch mid-run (or return a plain-words refusal offering to queue for the next run).",
+        "description": "Append a compatible pending brief proposal as a new ticket to this repository's currently running Batch mid-run (or return a plain-words refusal explaining why and to launch it after this run finishes).",
         "inputSchema": {
             "type": "object",
             "properties": {
