@@ -1,0 +1,1702 @@
+#!/usr/bin/env node
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const net = require('node:net');
+const vm = require('node:vm');
+const { spawn, spawnSync } = require('node:child_process');
+
+const DEFAULT_STATE_DIR = process.env.SWARM_VERIFY_STATE_DIR || '/tmp/swarm-runner-verify-state';
+const DEFAULT_EVIDENCE_DIR = process.env.SWARM_VERIFY_EVIDENCE_DIR || '/tmp/swarm-runner-verify-evidence';
+
+function findInPath(bin) {
+  const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const d of dirs) {
+    const p = path.join(d, bin);
+    if (isExecutable(p)) return p;
+  }
+  return '';
+}
+
+function firstExistingFile(cands, needExec = false) {
+  for (const p of cands) {
+    if (!p) continue;
+    try {
+      if (needExec ? isExecutable(p) : fs.statSync(p).isFile()) return p;
+    } catch {}
+  }
+  return '';
+}
+
+const FEATURE_LIST = [
+  { num: '01', id: '01-craft-playbooks', fn: verify01CraftPlaybooks },
+  { num: '02', id: '02-step4-safety-proofs', fn: verify02Step4SafetyProofs },
+  { num: '03', id: '03-verification-pack-runner', fn: verify03VerificationPackRunner },
+  { num: '04', id: '04-formal-verifier-and-tlc', fn: verify04FormalVerifierAndTlc },
+  { num: '05', id: '05-board-and-hub-ui', fn: verify05BoardAndHubUi },
+];
+
+const INV_A7_FORBIDDEN = ['http://', 'https://', '@import', 'cdn.'];
+
+function printHelp() {
+  const txt = `swarm-runner-verification ctl — live verification harness for swarm-runner
+
+Usage:
+  ctl up     [--state-dir <dir>]
+  ctl seed   [--state-dir <dir>]
+  ctl doctor [--state-dir <dir>]
+  ctl status [--state-dir <dir>]
+  ctl verify <01..05|slug|all> [--state-dir <dir>] [--evidence-dir <dir>]
+  ctl down   [--state-dir <dir>]
+  ctl help
+
+Targets for verify:
+  all
+  01 | 01-craft-playbooks
+  02 | 02-step4-safety-proofs
+  03 | 03-verification-pack-runner
+  04 | 04-formal-verifier-and-tlc
+  05 | 05-board-and-hub-ui
+
+Environment overrides:
+  SWARM_RUNNER_BIN           Prebuilt swarm-runner binary path
+  SWARM_REPO_ROOT            Repository root override
+  SWARM_VERIFY_STATE_DIR     Default --state-dir
+  SWARM_VERIFY_EVIDENCE_DIR  Default --evidence-dir
+  JAVA / TLA2TOOLS / STATECHART_BIN  Formal verification tool paths
+`;
+  process.stdout.write(txt);
+}
+
+function parseArgs(argv) {
+  const positional = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const tok = argv[i];
+    if (tok.startsWith('--')) {
+      const eq = tok.indexOf('=');
+      if (eq !== -1) {
+        flags[tok.slice(2, eq)] = tok.slice(eq + 1);
+      } else {
+        const key = tok.slice(2);
+        const next = argv[i + 1];
+        if (next !== undefined && !next.startsWith('--')) {
+          flags[key] = next;
+          i += 1;
+        } else {
+          flags[key] = true;
+        }
+      }
+    } else {
+      positional.push(tok);
+    }
+  }
+  return { positional, flags };
+}
+
+function resolveRepoRoot() {
+  if (process.env.SWARM_REPO_ROOT) {
+    return path.resolve(process.env.SWARM_REPO_ROOT);
+  }
+  const fromScript = path.resolve(__dirname, '../../..');
+  if (fs.existsSync(path.join(fromScript, 'Cargo.toml'))) {
+    return fromScript;
+  }
+  const res = spawnSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' });
+  if (res.status === 0) {
+    const top = res.stdout.trim();
+    if (fs.existsSync(path.join(top, 'Cargo.toml'))) {
+      return top;
+    }
+  }
+  return process.cwd();
+}
+
+function isExecutable(p) {
+  try {
+    fs.accessSync(p, fs.constants.X_OK);
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function resolveFormalEnv(extra = {}) {
+  const env = { ...process.env, ...extra };
+  const hubHome = env.SWARM_HUB_HOME || path.join(env.HOME || '', '.swarm-runner');
+  const toolsDir = path.join(hubHome, 'tools');
+  if (!String(env.JAVA || '').trim()) {
+    const j = firstExistingFile([
+      path.join(toolsDir, 'jdk/current/Contents/Home/bin/java'),
+      path.join(toolsDir, 'jdk/bin/java'),
+      path.join(toolsDir, 'java'),
+      findInPath('java'),
+    ], true);
+    if (j) env.JAVA = j;
+  }
+  if (!String(env.TLA2TOOLS || '').trim()) {
+    const jar = firstExistingFile([
+      path.join(toolsDir, 'tla2tools.jar'),
+      '/opt/homebrew/share/tla2tools/tla2tools.jar',
+      '/usr/local/share/tla2tools/tla2tools.jar',
+    ], false);
+    if (jar) env.TLA2TOOLS = jar;
+  }
+  if (!String(env.STATECHART_BIN || '').trim()) {
+    const sc = firstExistingFile([
+      path.join(toolsDir, 'statechart'),
+      path.join(toolsDir, 'statechart/scripts/statechart'),
+      findInPath('statechart'),
+    ], true);
+    if (sc) env.STATECHART_BIN = sc;
+  }
+  return env;
+}
+
+function runSync(cmd, args, opts = {}) {
+  const res = spawnSync(cmd, args, {
+    cwd: opts.cwd,
+    env: opts.env || process.env,
+    encoding: 'utf8',
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  if (res.error) {
+    throw new Error(`Failed to invoke ${cmd}: ${res.error.message}`);
+  }
+  return res;
+}
+
+function mustRunSync(cmd, args, opts = {}) {
+  const res = runSync(cmd, args, opts);
+  if (res.status !== 0) {
+    const detail = ((res.stderr || '') + '\n' + (res.stdout || '')).trim().slice(-2000);
+    throw new Error(`${cmd} ${args.join(' ')} exited ${res.status}: ${detail}`);
+  }
+  return res;
+}
+
+function git(dir, args) {
+  return mustRunSync(
+    'git',
+    ['-c', 'user.name=swarm-verify', '-c', 'user.email=verify@swarm.local', ...args],
+    { cwd: dir }
+  ).stdout.trim();
+}
+
+function gitHeadSha(repoRoot) {
+  const res = runSync('git', ['rev-parse', 'HEAD'], { cwd: repoRoot });
+  return res.status === 0 ? res.stdout.trim() : 'unknown';
+}
+
+function resolveOrBuildBinary(repoRoot) {
+  if (process.env.SWARM_RUNNER_BIN && isExecutable(process.env.SWARM_RUNNER_BIN)) {
+    return path.resolve(process.env.SWARM_RUNNER_BIN);
+  }
+  const targetDir = process.env.CARGO_TARGET_DIR
+    ? path.resolve(process.env.CARGO_TARGET_DIR)
+    : path.join(repoRoot, 'target');
+  const debugBin = path.join(targetDir, 'debug', 'swarm-runner');
+  if (isExecutable(debugBin)) {
+    return debugBin;
+  }
+  mustRunSync('cargo', ['build', '--bin', 'swarm-runner'], { cwd: repoRoot });
+  if (!isExecutable(debugBin)) {
+    throw new Error(`cargo build succeeded but binary missing at ${debugBin}`);
+  }
+  return debugBin;
+}
+
+function assertOutsideRepo(dirPath, repoRoot, label) {
+  const absDir = path.resolve(dirPath);
+  const absRepo = fs.realpathSync(repoRoot);
+  const rel = path.relative(absRepo, absDir);
+  if (rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel))) {
+    throw new Error(`${label} (${absDir}) must be strictly outside repository root (${absRepo})`);
+  }
+}
+
+function getFreePort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = addr && typeof addr === 'object' ? addr.port : 0;
+      srv.close((err) => {
+        if (err) return reject(err);
+        if (!port) return reject(new Error('Failed to allocate ephemeral port'));
+        resolve(port);
+      });
+    });
+  });
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM');
+  }
+}
+
+async function fetchJson(url, opts = {}) {
+  const res = await fetch(url, opts);
+  const text = await res.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    json = null;
+  }
+  return { status: res.status, headers: res.headers, text, json };
+}
+
+async function waitForHealth(url, pid, name, timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastErr = 'no response';
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) {
+      throw new Error(`${name} (pid ${pid}) exited prematurely before becoming healthy`);
+    }
+    try {
+      const r = await fetchJson(url);
+      if (r.status === 200 && r.json && r.json.status === 'ok') {
+        return r.json;
+      }
+      lastErr = `HTTP ${r.status}: ${r.text.slice(0, 200)}`;
+    } catch (err) {
+      lastErr = err.message;
+    }
+    await sleep(150);
+  }
+  throw new Error(`Timed out waiting for ${name} at ${url}: ${lastErr}`);
+}
+
+async function mcpCall(mcpUrl, token, toolName, argsObj = {}, rpcId = 1) {
+  const res = await fetchJson(`${mcpUrl}/mcp`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: rpcId,
+      method: 'tools/call',
+      params: { name: toolName, arguments: argsObj },
+    }),
+  });
+  if (res.status !== 200 || !res.json) {
+    throw new Error(`MCP ${toolName} HTTP ${res.status}: ${res.text.slice(0, 400)}`);
+  }
+  if (res.json.error) {
+    throw new Error(`MCP ${toolName} JSON-RPC error: ${JSON.stringify(res.json.error)}`);
+  }
+  const result = res.json.result || {};
+  return {
+    isError: Boolean(result.isError),
+    text: result.content && result.content[0] ? result.content[0].text : '',
+    data: result.structuredContent !== undefined ? result.structuredContent : null,
+    raw: res.json,
+  };
+}
+
+async function mcpInitialize(mcpUrl, token) {
+  const res = await fetchJson(`${mcpUrl}/mcp`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {},
+    }),
+  });
+  return res;
+}
+
+function readMemberTokens(runDir) {
+  const dbPath = path.join(runDir, 'run.db');
+  const out = mustRunSync('sqlite3', [
+    '-separator', '|',
+    dbPath,
+    'SELECT name, auth_token FROM members;',
+  ]).stdout;
+  const map = {};
+  for (const line of out.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const idx = trimmed.indexOf('|');
+    if (idx > 0) {
+      map[trimmed.slice(0, idx)] = trimmed.slice(idx + 1);
+    }
+  }
+  return map;
+}
+
+function writeFileEnsure(filePath, content, mode) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, content, 'utf8');
+  if (mode !== undefined) {
+    fs.chmodSync(filePath, mode);
+  }
+}
+
+function stateFilePath(stateDir) {
+  return path.join(stateDir, 'state.json');
+}
+
+function seedFilePath(stateDir) {
+  return path.join(stateDir, 'seed.json');
+}
+
+function loadState(stateDir) {
+  const p = stateFilePath(stateDir);
+  if (!fs.existsSync(p)) {
+    throw new Error(`No live state found in ${stateDir}. Run 'ctl up --state-dir ${stateDir}' first.`);
+  }
+  return JSON.parse(fs.readFileSync(p, 'utf8'));
+}
+
+function loadSeed(stateDir) {
+  const p = seedFilePath(stateDir);
+  if (!fs.existsSync(p)) {
+    throw new Error(`No seed state found in ${stateDir}. Run 'ctl seed --state-dir ${stateDir}' first.`);
+  }
+  return JSON.parse(fs.readFileSync(p, 'utf8'));
+}
+
+const MINIMAL_MODELS_TOML = `[defaults]
+driver = "claude"
+provider = "claude"
+model = "opus"
+
+[failover]
+chain = ["opus", "sonnet"]
+`;
+
+function initDemoRepo(demoRepo, stateDir) {
+  fs.mkdirSync(demoRepo, { recursive: true });
+  writeFileEnsure(path.join(demoRepo, 'README.md'), '# Swarm Runner Demo Verification Repo\n');
+  writeFileEnsure(path.join(demoRepo, '.swarm/advisor.md'), '# Demo Verification Repo Advisor Memory\n');
+  writeFileEnsure(
+    path.join(demoRepo, '.swarm/project.toml'),
+    '[project]\nname = "demo-verify"\nproof_tier = "formal"\njigs = []\n'
+  );
+  writeFileEnsure(path.join(demoRepo, '.swarm/models.toml'), MINIMAL_MODELS_TOML);
+
+  // Embedded smoke verification pack controlled by external state-dir files so demo-repo stays git-clean
+  const modeFile = path.join(stateDir, 'smoke-pack-mode');
+  const downMarker = path.join(stateDir, 'smoke-pack-down.marker');
+  const callsCapture = path.join(stateDir, 'smoke-pack-calls.log');
+  const statePathCapture = path.join(stateDir, 'smoke-pack-state-dir.txt');
+  const smokeCtl = `#!/bin/sh
+set -eu
+c="$1"; shift
+t=""; s=""; e=""
+if [ "$c" = "verify" ]; then t="$1"; shift; fi
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --state-dir) s="$2"; shift 2;;
+    --evidence-dir) e="$2"; shift 2;;
+    *) shift;;
+  esac
+done
+if [ -n "$s" ]; then
+  printf '%s\\n' "$s" > "${statePathCapture}"
+  printf '%s\\n' "$c\${t:+ $t}" >> "$s/calls.log"
+fi
+m="$(cat "${modeFile}" 2>/dev/null || echo ok)"
+case "$c" in
+  help) echo "up seed doctor verify down" ;;
+  up|seed|doctor) exit 0 ;;
+  verify)
+    if [ "$m" = "fail" ]; then exit 1; fi
+    mkdir -p "$e"
+    printf '{"passed":true,"features":[{"id":"auth-flow","passed":true,"checks":4,"detail":"live smoke pack ok"}]}\\n' > "$e/summary.json"
+    ;;
+  down)
+    echo "down" > "${downMarker}"
+    if [ -n "$s" ] && [ -f "$s/calls.log" ]; then cp "$s/calls.log" "${callsCapture}"; fi
+    if [ "$m" = "leak" ]; then
+      echo '{"lingeringProcesses":1}'
+    else
+      echo '{"lingeringProcesses":0}'
+    fi
+    ;;
+esac
+`;
+  writeFileEnsure(path.join(demoRepo, '.swarm/verify/smoke-pack/ctl'), smokeCtl, 0o755);
+  writeFileEnsure(
+    path.join(demoRepo, '.swarm/verify/smoke-pack/SKILL.md'),
+    '---\nname: smoke-pack\ndescription: Ephemeral demo verification pack.\n---\n# Smoke Pack\n'
+  );
+  writeFileEnsure(
+    path.join(demoRepo, '.swarm/verify/smoke-pack/features/01-auth-flow.md'),
+    '# Auth flow\n'
+  );
+
+  // Formal TLA+ specs for Feature 04 & Feature 05
+  const gateTla = [
+    '---- MODULE Gate ----',
+    'EXTENDS Naturals',
+    'VARIABLE x',
+    'Init == x = 0',
+    'Next == x\' = (x + 1) % 3',
+    'Safety == x < 3',
+    '====',
+    '',
+  ].join('\n');
+  const gateBrokenTla = [
+    '---- MODULE GateBroken ----',
+    'EXTENDS Naturals',
+    'VARIABLE x',
+    'Init == x = 0',
+    'Next == x\' = x + 1',
+    'Safety == x < 3',
+    '====',
+    '',
+  ].join('\n');
+  const gateSyntaxTla = [
+    '---- MODULE GateSyntax ----',
+    'EXTENDS Naturals',
+    'VARIABLE x',
+    'Init == x = 0 === BROKEN_SYNTAX',
+    '====',
+    '',
+  ].join('\n');
+  const gateCfg = 'INIT Init\nNEXT Next\nINVARIANT Safety\n';
+  const gateView = 'export const state = ({ x }) => (x === 0 ? "ReadyState" : x === 1 ? "ActiveState" : "DoneState");\n';
+
+  writeFileEnsure(path.join(demoRepo, '.swarm/formal/Gate.tla'), gateTla);
+  writeFileEnsure(path.join(demoRepo, '.swarm/formal/Gate.cfg'), gateCfg);
+  writeFileEnsure(path.join(demoRepo, '.swarm/formal/Gate.view.mjs'), gateView);
+  writeFileEnsure(path.join(demoRepo, '.swarm/formal/GateBroken.tla'), gateBrokenTla);
+  writeFileEnsure(path.join(demoRepo, '.swarm/formal/GateSyntax.tla'), gateSyntaxTla);
+
+  git(demoRepo, ['init', '-q']);
+  git(demoRepo, ['add', '.']);
+  git(demoRepo, ['commit', '-q', '-m', 'init demo repo with smoke-pack and formal specs']);
+  const firstSha = git(demoRepo, ['rev-parse', 'HEAD']);
+
+  writeFileEnsure(
+    path.join(demoRepo, '.swarm/formal/SKILL.md'),
+    `# Gate Formal Model\n\n- Sync commit: \`${firstSha}\`\n- Invariant \`Safety\`: state counter stays strictly below 3.\n`
+  );
+  git(demoRepo, ['add', '.swarm/formal/SKILL.md']);
+  git(demoRepo, ['commit', '-q', '-m', 'record formal sync commit']);
+
+  return { firstSha, baseSha: git(demoRepo, ['rev-parse', 'HEAD']) };
+}
+
+function spawnDetachedLogged(bin, args, opts) {
+  const fd = fs.openSync(opts.logPath, 'a');
+  const child = spawn(bin, args, {
+    cwd: opts.cwd,
+    env: opts.env,
+    detached: true,
+    stdio: ['ignore', fd, fd],
+  });
+  child.unref();
+  fs.closeSync(fd);
+  if (!child.pid) {
+    throw new Error(`Failed to spawn ${bin} ${args.join(' ')}`);
+  }
+  return child.pid;
+}
+
+async function cmdUp(stateDir) {
+  const repoRoot = resolveRepoRoot();
+  const absStateDir = path.resolve(stateDir);
+  assertOutsideRepo(absStateDir, repoRoot, '--state-dir');
+
+  if (fs.existsSync(stateFilePath(absStateDir))) {
+    try {
+      const existing = JSON.parse(fs.readFileSync(stateFilePath(absStateDir), 'utf8'));
+      const alive = [existing.mcpPid, existing.hubPid].filter((p) => isPidAlive(p));
+      if (alive.length > 0) {
+        throw new Error(
+          `Refusing to overwrite live verification instance in ${absStateDir} (alive PIDs: ${alive.join(', ')}). Run 'ctl down --state-dir ${absStateDir}' first.`
+        );
+      }
+    } catch (err) {
+      if (err.message.includes('Refusing to overwrite')) throw err;
+    }
+  }
+
+  fs.mkdirSync(absStateDir, { recursive: true });
+  const binary = resolveOrBuildBinary(repoRoot);
+  const gitRev = gitHeadSha(repoRoot);
+
+  const demoRepo = path.join(absStateDir, 'demo-repo');
+  const demoRun = path.join(absStateDir, 'demo-run');
+  const hubHome = path.join(absStateDir, 'hub');
+  fs.mkdirSync(demoRun, { recursive: true });
+  fs.mkdirSync(hubHome, { recursive: true });
+  writeFileEnsure(path.join(hubHome, 'models.toml'), MINIMAL_MODELS_TOML);
+
+  const { firstSha, baseSha } = initDemoRepo(demoRepo, absStateDir);
+
+  const mcpPort = await getFreePort();
+  let hubPort = await getFreePort();
+  while (hubPort === mcpPort) {
+    hubPort = await getFreePort();
+  }
+
+  const env = resolveFormalEnv({
+    SWARM_HUB_HOME: hubHome,
+  });
+
+  const mcpLog = path.join(absStateDir, 'mcp-serve.log');
+  const hubLog = path.join(absStateDir, 'hub-ui.log');
+
+  const mcpPid = spawnDetachedLogged(
+    binary,
+    ['mcp-serve', '--target', demoRepo, '--run-dir', demoRun, '--port', String(mcpPort)],
+    { cwd: absStateDir, env, logPath: mcpLog }
+  );
+  fs.writeFileSync(path.join(absStateDir, 'mcp-serve.pid'), `${mcpPid}\n`, 'utf8');
+
+  const hubPid = spawnDetachedLogged(
+    binary,
+    ['ui', '--hub-home', hubHome, '--port', String(hubPort), '--repo', demoRepo],
+    { cwd: absStateDir, env, logPath: hubLog }
+  );
+  fs.writeFileSync(path.join(absStateDir, 'hub-ui.pid'), `${hubPid}\n`, 'utf8');
+
+  const mcpUrl = `http://127.0.0.1:${mcpPort}`;
+  const hubUrl = `http://127.0.0.1:${hubPort}`;
+
+  try {
+    await waitForHealth(`${mcpUrl}/health`, mcpPid, 'mcp-serve');
+    await waitForHealth(`${hubUrl}/health`, hubPid, 'hub-ui');
+  } catch (err) {
+    // Clean up any half-started daemons so we never leak on failed up
+    for (const pid of [mcpPid, hubPid]) {
+      if (isPidAlive(pid)) {
+        try { process.kill(pid, 'SIGTERM'); } catch {}
+      }
+    }
+    throw err;
+  }
+
+  const tokens = readMemberTokens(demoRun);
+  const coordinatorToken = tokens.coordinator;
+  if (!coordinatorToken) {
+    throw new Error(`Failed to resolve coordinator auth_token from ${demoRun}/run.db`);
+  }
+
+  const initRes = await mcpInitialize(mcpUrl, coordinatorToken);
+  if (initRes.status !== 200 || !initRes.json || !initRes.json.result || initRes.json.result.authenticatedAs !== 'coordinator') {
+    throw new Error(`MCP initialize check failed: HTTP ${initRes.status} ${initRes.text}`);
+  }
+
+  const state = {
+    repoRoot,
+    binary,
+    gitRev,
+    stateDir: absStateDir,
+    demoRepo,
+    demoRun,
+    hubHome,
+    demoFirstSha: firstSha,
+    demoBaseSha: baseSha,
+    mcpPort,
+    mcpUrl,
+    hubPort,
+    hubUrl,
+    mcpPid,
+    hubPid,
+    mcpLog,
+    hubLog,
+    coordinatorToken,
+    startedAtUtc: new Date().toISOString(),
+  };
+  fs.writeFileSync(stateFilePath(absStateDir), JSON.stringify(state, null, 2) + '\n', 'utf8');
+  process.stdout.write(JSON.stringify({
+    status: 'up',
+    mcpUrl,
+    hubUrl,
+    mcpPid,
+    hubPid,
+    gitRev,
+    stateDir: absStateDir,
+  }, null, 2) + '\n');
+}
+
+async function cmdSeed(stateDir) {
+  const absStateDir = path.resolve(stateDir);
+  const state = loadState(absStateDir);
+  const { mcpUrl, coordinatorToken, demoRepo, demoRun } = state;
+
+  const titleRes = await mcpCall(mcpUrl, coordinatorToken, 'swarm', {
+    action: 'title',
+    title: 'Swarm-Runner Live Verification Run',
+  });
+  if (titleRes.isError) throw new Error(`swarm title failed: ${titleRes.text}`);
+
+  const membersToAdd = [
+    { name: 'spec-auth', role: 'spec-author', workspace: 'inherit', brief: 'Author PDD spec s1' },
+    { name: 'rev-1', role: 'reviewer', workspace: 'inherit', brief: 'Review PDD invariants and builder commits' },
+    { name: 'builder-1', role: 'builder', workspace: 'share', brief: 'Implement built.txt to satisfy spec s1' },
+    { name: 'qa-1', role: 'qa', workspace: 'inherit', brief: 'Verify checks, Step-4 safety proofs, and verification packs' },
+    { name: 'fv-1', role: 'formal-verifier', workspace: 'inherit', brief: 'Run TLA+/TLC formal check and broken-variant falsification' },
+    { name: 'scout-1', role: 'scout', workspace: 'inherit', brief: 'Read-only codebase exploration' },
+  ];
+
+  const added = {};
+  for (const m of membersToAdd) {
+    const r = await mcpCall(mcpUrl, coordinatorToken, 'swarm', {
+      action: 'add',
+      name: m.name,
+      role: m.role,
+      workspace: m.workspace,
+      brief: m.brief,
+      channels: ['main'],
+    });
+    if (r.isError) throw new Error(`swarm add ${m.name} failed: ${r.text}`);
+    added[m.name] = r.data;
+  }
+
+  const tokens = readMemberTokens(demoRun);
+  for (const m of membersToAdd) {
+    if (!tokens[m.name]) {
+      throw new Error(`Missing bearer token for seeded member ${m.name}`);
+    }
+  }
+
+  // Real PDD spec -> approve -> lock -> builder commit -> independent review & merge -> full check -> L1/L3 pass
+  const submitRes = await mcpCall(mcpUrl, tokens['spec-auth'], 'pdd', {
+    action: 'submit_spec',
+    spec_id: 's1',
+    invariants: ['built.txt exists after implementation'],
+    locked_paths: [],
+    tier: 'formal',
+    test_command: 'test -f built.txt',
+  });
+  if (submitRes.isError) throw new Error(`submit_spec failed: ${submitRes.text}`);
+
+  const approveRes = await mcpCall(mcpUrl, tokens['rev-1'], 'pdd', {
+    action: 'approve_invariants',
+    spec_id: 's1',
+  });
+  if (approveRes.isError) throw new Error(`approve_invariants failed: ${approveRes.text}`);
+
+  const lockRes = await mcpCall(mcpUrl, coordinatorToken, 'pdd', {
+    action: 'lock_spec',
+    spec_id: 's1',
+  });
+  if (lockRes.isError) throw new Error(`lock_spec failed: ${lockRes.text}`);
+
+  const builderWt = added['builder-1'].workspace_path;
+  writeFileEnsure(path.join(builderWt, 'built.txt'), 'verified-implementation\n');
+  git(builderWt, ['add', 'built.txt']);
+  git(builderWt, ['commit', '-q', '-m', 'implement built.txt for spec s1']);
+
+  const bldSign = await mcpCall(mcpUrl, tokens['rev-1'], 'pdd', {
+    action: 'record_signoff',
+    member: 'builder-1',
+    approved: true,
+    summary: 'builder-1 commit verified and merged',
+  });
+  if (bldSign.isError) throw new Error(`builder-1 record_signoff failed: ${bldSign.text}`);
+  if (!fs.existsSync(path.join(demoRepo, 'built.txt'))) {
+    throw new Error('Expected merge queue to merge builder-1 built.txt into demoRepo HEAD');
+  }
+
+  const checkRes = await mcpCall(mcpUrl, tokens['qa-1'], 'run_check', { mode: 'full' });
+  if (checkRes.isError) throw new Error(`run_check full failed: ${checkRes.text}`);
+
+  const verRes = await mcpCall(mcpUrl, tokens['qa-1'], 'pdd', {
+    action: 'record_verification',
+    spec_id: 's1',
+    l1: 'pass',
+    l3: 'pass',
+  });
+  if (verRes.isError) throw new Error(`record_verification failed: ${verRes.text}`);
+
+  const seed = {
+    seededAtUtc: new Date().toISOString(),
+    specId: 's1',
+    demoHeadSha: git(demoRepo, ['rev-parse', 'HEAD']),
+    members: added,
+    tokens,
+  };
+  fs.writeFileSync(seedFilePath(absStateDir), JSON.stringify(seed, null, 2) + '\n', 'utf8');
+  process.stdout.write(JSON.stringify({
+    status: 'seeded',
+    specId: seed.specId,
+    demoHeadSha: seed.demoHeadSha,
+    members: Object.keys(added),
+  }, null, 2) + '\n');
+}
+
+async function cmdDoctor(stateDir) {
+  const absStateDir = path.resolve(stateDir);
+  const checks = [];
+  const addCheck = (name, ok, detail) => checks.push({ name, ok: Boolean(ok), detail });
+
+  if (!fs.existsSync(stateFilePath(absStateDir))) {
+    addCheck('state_json', false, `missing ${stateFilePath(absStateDir)}`);
+    process.stdout.write(JSON.stringify({ ok: false, checks }, null, 2) + '\n');
+    process.exitCode = 1;
+    return;
+  }
+
+  const state = loadState(absStateDir);
+  addCheck('state_json', true, stateFilePath(absStateDir));
+  addCheck('mcp_pid_alive', isPidAlive(state.mcpPid), `pid=${state.mcpPid}`);
+  addCheck('hub_pid_alive', isPidAlive(state.hubPid), `pid=${state.hubPid}`);
+  addCheck('binary_executable', isExecutable(state.binary), state.binary);
+
+  const curRev = gitHeadSha(state.repoRoot);
+  addCheck('git_rev_matches_head', curRev === state.gitRev, `state=${state.gitRev} head=${curRev}`);
+
+  try {
+    const r = await fetchJson(`${state.mcpUrl}/health`);
+    addCheck('mcp_health_200', r.status === 200 && r.json && r.json.status === 'ok', `HTTP ${r.status}`);
+  } catch (err) {
+    addCheck('mcp_health_200', false, err.message);
+  }
+
+  try {
+    const r = await fetchJson(`${state.hubUrl}/health`);
+    addCheck(
+      'hub_health_200',
+      r.status === 200 && r.json && r.json.status === 'ok' && r.json.service === 'swarm-runner-hub',
+      `HTTP ${r.status}`
+    );
+  } catch (err) {
+    addCheck('hub_health_200', false, err.message);
+  }
+
+  try {
+    const r = await mcpInitialize(state.mcpUrl, state.coordinatorToken);
+    addCheck(
+      'mcp_coordinator_auth',
+      r.status === 200 && r.json && r.json.result && r.json.result.authenticatedAs === 'coordinator',
+      `HTTP ${r.status}`
+    );
+  } catch (err) {
+    addCheck('mcp_coordinator_auth', false, err.message);
+  }
+
+  if (fs.existsSync(seedFilePath(absStateDir))) {
+    const seed = loadSeed(absStateDir);
+    try {
+      const r = await mcpInitialize(state.mcpUrl, seed.tokens['qa-1']);
+      addCheck(
+        'seeded_qa_auth',
+        r.status === 200 && r.json && r.json.result && r.json.result.authenticatedAs === 'qa-1',
+        `HTTP ${r.status}`
+      );
+    } catch (err) {
+      addCheck('seeded_qa_auth', false, err.message);
+    }
+  }
+
+  const ok = checks.every((c) => c.ok);
+  process.stdout.write(JSON.stringify({
+    ok,
+    mcpUrl: state.mcpUrl,
+    hubUrl: state.hubUrl,
+    gitRev: state.gitRev,
+    checks,
+  }, null, 2) + '\n');
+  if (!ok) process.exitCode = 1;
+}
+
+// ============================================================================
+// Feature 01: Craft Playbooks
+// ============================================================================
+async function verify01CraftPlaybooks(state, _seed, evDir) {
+  const outDir = path.join(evDir, '01-craft-playbooks');
+  fs.mkdirSync(outDir, { recursive: true });
+  const work = path.join(state.stateDir, 'f01-work');
+  fs.rmSync(work, { recursive: true, force: true });
+  fs.mkdirSync(work, { recursive: true });
+
+  const checks = [];
+  const record = (name, ok, detail) => checks.push({ name, ok: Boolean(ok), detail });
+
+  const mkRepo = (sub, tier) => {
+    const dir = path.join(work, sub);
+    writeFileEnsure(path.join(dir, '.swarm/project.toml'), `[project]\nproof_tier = "${tier}"\njigs = []\n`);
+    return dir;
+  };
+  const render = (target, role, packsOverride) => {
+    const env = { ...process.env };
+    if (packsOverride !== undefined) env.SWARM_RUNNER_PACKS = packsOverride;
+    else delete env.SWARM_RUNNER_PACKS;
+    const res = mustRunSync(
+      state.binary,
+      ['render-prompt', '--target', target, '--role', role, '--name', `${role}-1`, '--brief', 'verify playbooks'],
+      { cwd: work, env }
+    );
+    return res.stdout;
+  };
+
+  // 1. Tier-3 embedded fallback (empty SWARM_RUNNER_PACKS dir, no repo overrides)
+  const emptyPacks = path.join(work, 'empty-packs');
+  fs.mkdirSync(emptyPacks, { recursive: true });
+  const repoContract = mkRepo('repo-contract', 'contract');
+  const t3Out = render(repoContract, 'builder', emptyPacks);
+  record(
+    'tier3_embedded_fallback_builder_contract',
+    t3Out.includes('## Craft playbooks') && t3Out.includes('Prove It Works') && t3Out.includes('Build the Lever'),
+    'Embedded Tier-3 prove-it-works + build-the-lever loaded for builder/contract'
+  );
+
+  // 2. Tier-2 packs_root override wins over embedded Tier 3
+  const tier2Packs = path.join(work, 'tier2-packs');
+  writeFileEnsure(path.join(tier2Packs, 'principles/prove-it-works.md'), '# TIER2_OVERRIDE_SENTINEL\n');
+  const t2Out = render(repoContract, 'builder', tier2Packs);
+  record(
+    'tier2_packs_root_override',
+    t2Out.includes('# TIER2_OVERRIDE_SENTINEL') && t2Out.includes('Build the Lever'),
+    'SWARM_RUNNER_PACKS Tier-2 override beat embedded Tier-3'
+  );
+
+  // 3. Tier-1 repo .swarm/principles/ override wins over Tier 2 and Tier 3
+  writeFileEnsure(path.join(repoContract, '.swarm/principles/prove-it-works.md'), '# TIER1_REPO_OVERRIDE_SENTINEL\n');
+  const t1Out = render(repoContract, 'builder', tier2Packs);
+  record(
+    'tier1_repo_override_wins',
+    t1Out.includes('# TIER1_REPO_OVERRIDE_SENTINEL') && !t1Out.includes('# TIER2_OVERRIDE_SENTINEL'),
+    'Repo .swarm/principles/ Tier-1 override beat Tier-2 and Tier-3'
+  );
+
+  // 4. Role & proof_tier routing: qa contract vs stateful, formal-verifier formal
+  const qaContractOut = render(mkRepo('repo-qa-contract', 'contract'), 'qa', emptyPacks);
+  record(
+    'qa_contract_excludes_verification_lever',
+    qaContractOut.includes('Prove It Works') && !qaContractOut.includes('Verification Lever'),
+    'qa on contract receives prove-it-works only (no verification-lever)'
+  );
+
+  const repoStateful = mkRepo('repo-stateful', 'stateful');
+  const qaStatefulOut = render(repoStateful, 'qa', emptyPacks);
+  record(
+    'qa_stateful_includes_verification_lever',
+    qaStatefulOut.includes('Prove It Works') && qaStatefulOut.includes('Verification Lever'),
+    'qa on stateful receives prove-it-works + verification-lever'
+  );
+
+  const repoFormal = mkRepo('repo-formal', 'formal');
+  const fvFormalOut = render(repoFormal, 'formal-verifier', emptyPacks);
+  record(
+    'formal_verifier_receives_blast_radius',
+    fvFormalOut.includes('Prove It Works') && fvFormalOut.includes('Blast Radius'),
+    'formal-verifier on formal receives prove-it-works + blast-radius'
+  );
+
+  // 5. ProofTier::None, Scout, Mechanic exclusion
+  const repoNone = mkRepo('repo-none', 'none');
+  const noneOut = render(repoNone, 'builder', emptyPacks);
+  record(
+    'proof_tier_none_excluded',
+    !noneOut.includes('## Craft playbooks'),
+    'builder on proof_tier=none has zero Craft playbooks'
+  );
+
+  const scoutOut = render(repoFormal, 'scout', emptyPacks);
+  record(
+    'scout_excluded_and_readonly',
+    !scoutOut.includes('## Craft playbooks') && scoutOut.includes('You are read-only'),
+    'scout on formal has zero Craft playbooks and stays read-only'
+  );
+
+  const mechOut = render(repoStateful, 'mechanic', emptyPacks);
+  record(
+    'mechanic_excluded',
+    !mechOut.includes('## Craft playbooks'),
+    'mechanic on stateful has zero Craft playbooks'
+  );
+
+  // 6. QuickFix exclusion (verified via compiled crate unit test since render-prompt CLI defaults to Standard)
+  const qfRes = runSync(
+    'cargo',
+    ['test', '--lib', 'core::packs::tests::principle_routing_excludes_quick_fix_none_and_scout', '--', '--exact'],
+    { cwd: state.repoRoot }
+  );
+  record(
+    'quick_fix_exclusion_verified',
+    qfRes.status === 0 && qfRes.stdout.includes('1 passed'),
+    `cargo test exit=${qfRes.status}`
+  );
+
+  const passed = checks.every((c) => c.ok);
+  const proof = {
+    feature: '01-craft-playbooks',
+    passed,
+    checksCount: checks.length,
+    checks,
+    samples: {
+      tier1Snippet: t1Out.slice(0, 500),
+      qaStatefulHasVerificationLever: qaStatefulOut.includes('Verification Lever'),
+      scoutHasPlaybooks: scoutOut.includes('## Craft playbooks'),
+    },
+  };
+  writeFileEnsure(path.join(outDir, 'render-prompt-proof.json'), JSON.stringify(proof, null, 2) + '\n');
+  return {
+    id: '01-craft-playbooks',
+    passed,
+    checks: checks.length,
+    detail: passed
+      ? `All ${checks.length} craft playbook precedence, role/tier, and QuickFix/None/Scout exclusion checks passed`
+      : `Failed: ${checks.filter((c) => !c.ok).map((c) => c.name).join(', ')}`,
+  };
+}
+
+// ============================================================================
+// Feature 02: Step-4 Safety Proofs
+// ============================================================================
+async function verify02Step4SafetyProofs(state, seed, evDir) {
+  const outDir = path.join(evDir, '02-step4-safety-proofs');
+  fs.mkdirSync(outDir, { recursive: true });
+  const { mcpUrl, coordinatorToken } = state;
+  const qaToken = seed.tokens['qa-1'];
+  const checks = [];
+  const record = (name, ok, detail) => checks.push({ name, ok: Boolean(ok), detail });
+
+  const mkProof = (step, exitCode, overrides = {}) => ({
+    surface: 'completion-gate',
+    safety_fact: 'Unverified [done] fails closed without Step-4 blast-radius proof',
+    proof_step: step,
+    command: 'swarm-runner check --mode full',
+    exit_code: exitCode,
+    observed: 'verified fail-closed completion gate on live mcp-serve',
+    ...overrides,
+  });
+
+  // 1. Invalid safety_proofs rejected by pdd{action:"record_signoff"}
+  const invalidCases = [
+    ['step_0', mkProof(0, 0)],
+    ['step_5', mkProof(5, 0)],
+    ['blank_surface', mkProof(4, 0, { surface: '   ' })],
+    ['blank_safety_fact', mkProof(4, 0, { safety_fact: '' })],
+    ['blank_command', mkProof(4, 0, { command: ' ' })],
+    ['blank_observed', mkProof(4, 0, { observed: '' })],
+  ];
+  const invalidTranscripts = [];
+  for (const [label, badProof] of invalidCases) {
+    const r = await mcpCall(mcpUrl, qaToken, 'pdd', {
+      action: 'record_signoff',
+      whole_run: true,
+      approved: true,
+      summary: `invalid proof ${label}`,
+      safety_proofs: [badProof],
+    });
+    invalidTranscripts.push({ label, isError: r.isError, text: r.text });
+    record(`reject_invalid_${label}`, r.isError === true, r.text.slice(0, 140));
+  }
+
+  // 2. Empty / non-zero exit / Step-3 proofs block completion gate with safety_proof_required
+  const blockingCases = [
+    ['empty_proofs', []],
+    ['step4_nonzero_exit', [mkProof(4, 1)]],
+    ['step3_exit0', [mkProof(3, 0)]],
+  ];
+  const blockingTranscripts = [];
+  for (const [label, proofs] of blockingCases) {
+    const sr = await mcpCall(mcpUrl, qaToken, 'pdd', {
+      action: 'record_signoff',
+      whole_run: true,
+      approved: true,
+      summary: `blocking case ${label}`,
+      safety_proofs: proofs,
+    });
+    const board = (await fetchJson(`${mcpUrl}/board`)).json;
+    const blockers = (board.completion_gate && board.completion_gate.blockers) || [];
+    const hasBlocker = blockers.some((b) => b.code === 'safety_proof_required');
+    const doneTry = await mcpCall(mcpUrl, coordinatorToken, 'post_message', {
+      channel: 'main',
+      text: `[done] attempt under ${label}`,
+    });
+    const doneRefused = doneTry.isError && doneTry.text.includes('safety_proof_required');
+    blockingTranscripts.push({ label, signoffError: sr.isError, hasBlocker, doneRefused });
+    record(
+      `gate_blocks_${label}`,
+      !sr.isError && hasBlocker && doneRefused,
+      `signoffOk=${!sr.isError} hasBlocker=${hasBlocker} doneRefused=${doneRefused}`
+    );
+  }
+
+  // 3. Valid Step-4 proof (proof_step: 4, exit_code: 0) clears safety_proof_required
+  const validProof = mkProof(4, 0);
+  const okSign = await mcpCall(mcpUrl, qaToken, 'pdd', {
+    action: 'record_signoff',
+    whole_run: true,
+    approved: true,
+    summary: 'Whole-run approved with executed Step-4 safety proof',
+    evidence: 'live mcp-serve gate check',
+    safety_proofs: [validProof],
+  });
+  const boardAfter = (await fetchJson(`${mcpUrl}/board`)).json;
+  const blockersAfter = (boardAfter.completion_gate && boardAfter.completion_gate.blockers) || [];
+  const gateChecksAfter = (boardAfter.completion_gate && boardAfter.completion_gate.checks) || [];
+  const cleared = !blockersAfter.some((b) => b.code === 'safety_proof_required');
+  const checkPassed = gateChecksAfter.some((c) => c.id === 'safety_proofs' && c.status === 'pass');
+  const persisted = Array.isArray(boardAfter.safety_proofs)
+    && boardAfter.safety_proofs.some((p) => p.surface === 'completion-gate' && p.proof_step === 4 && p.exit_code === 0);
+
+  record(
+    'valid_step4_clears_blocker_and_persists',
+    !okSign.isError && cleared && checkPassed && persisted,
+    `signoffOk=${!okSign.isError} cleared=${cleared} checkPassed=${checkPassed} persisted=${persisted}`
+  );
+
+  const passed = checks.every((c) => c.ok);
+  writeFileEnsure(
+    path.join(outDir, 'step4-signoff-proof.json'),
+    JSON.stringify({
+      feature: '02-step4-safety-proofs',
+      passed,
+      checksCount: checks.length,
+      checks,
+      invalidTranscripts,
+      blockingTranscripts,
+      boardSafetyProofsCount: (boardAfter.safety_proofs || []).length,
+    }, null, 2) + '\n'
+  );
+  return {
+    id: '02-step4-safety-proofs',
+    passed,
+    checks: checks.length,
+    detail: passed
+      ? `All ${checks.length} Step-4 validation, safety_proof_required blocking, and clearance checks passed`
+      : `Failed: ${checks.filter((c) => !c.ok).map((c) => c.name).join(', ')}`,
+  };
+}
+
+// ============================================================================
+// Feature 03: Verification Pack Runner
+// ============================================================================
+async function verify03VerificationPackRunner(state, seed, evDir) {
+  const outDir = path.join(evDir, '03-verification-pack-runner');
+  fs.mkdirSync(outDir, { recursive: true });
+  const { mcpUrl, demoRepo, demoRun, stateDir } = state;
+  const qaToken = seed.tokens['qa-1'];
+  const bldToken = seed.tokens['builder-1'];
+  const sctToken = seed.tokens['scout-1'];
+
+  const modeFile = path.join(stateDir, 'smoke-pack-mode');
+  const downMarker = path.join(stateDir, 'smoke-pack-down.marker');
+  const callsCapture = path.join(stateDir, 'smoke-pack-calls.log');
+  const statePathCapture = path.join(stateDir, 'smoke-pack-state-dir.txt');
+
+  const checks = [];
+  const record = (name, ok, detail) => checks.push({ name, ok: Boolean(ok), detail });
+
+  // 1. Unsafe pack / target rejection
+  for (const [label, args] of [
+    ['pack_traversal', { pack: '../evil' }],
+    ['pack_shell_meta', { pack: 'a;id' }],
+    ['target_shell_meta', { pack: 'smoke-pack', target: 'all;rm -rf /' }],
+    ['target_traversal', { pack: 'smoke-pack', target: '../x' }],
+  ]) {
+    const r = await mcpCall(mcpUrl, qaToken, 'run_verification_pack', args);
+    record(`reject_${label}`, r.isError === true, r.text.slice(0, 140));
+  }
+
+  // 2. Role separation: builder & scout cannot run verification packs
+  const bldTry = await mcpCall(mcpUrl, bldToken, 'run_verification_pack', { pack: 'smoke-pack' });
+  record('reject_builder_role', bldTry.isError === true, bldTry.text.slice(0, 140));
+  const sctTry = await mcpCall(mcpUrl, sctToken, 'run_verification_pack', { pack: 'smoke-pack' });
+  record('reject_scout_role', sctTry.isError === true, sctTry.text.slice(0, 140));
+
+  // 3. Unconditional down on verify failure
+  fs.rmSync(downMarker, { force: true });
+  fs.writeFileSync(modeFile, 'fail', 'utf8');
+  const failRun = await mcpCall(mcpUrl, qaToken, 'run_verification_pack', { pack: 'smoke-pack' });
+  const downRanOnFail = fs.existsSync(downMarker);
+  record(
+    'unconditional_down_on_verify_failure',
+    !failRun.isError && failRun.data && failRun.data.passed === false && downRanOnFail,
+    `passed=${failRun.data && failRun.data.passed} downMarker=${downRanOnFail}`
+  );
+
+  // 4. Dirty git tree detection (git_clean == false)
+  fs.writeFileSync(modeFile, 'ok', 'utf8');
+  const dirtyProbe = path.join(demoRepo, 'dirty-probe.txt');
+  fs.writeFileSync(dirtyProbe, 'untracked\n', 'utf8');
+  let dirtyRun;
+  try {
+    dirtyRun = await mcpCall(mcpUrl, qaToken, 'run_verification_pack', { pack: 'smoke-pack' });
+  } finally {
+    fs.rmSync(dirtyProbe, { force: true });
+  }
+  record(
+    'dirty_git_tree_fails_pack',
+    !dirtyRun.isError && dirtyRun.data && dirtyRun.data.git_clean === false && dirtyRun.data.passed === false,
+    `git_clean=${dirtyRun.data && dirtyRun.data.git_clean} passed=${dirtyRun.data && dirtyRun.data.passed}`
+  );
+
+  // 5. Leaked process detection (leaked_processes > 0)
+  fs.writeFileSync(modeFile, 'leak', 'utf8');
+  const leakRun = await mcpCall(mcpUrl, qaToken, 'run_verification_pack', { pack: 'smoke-pack' });
+  record(
+    'leaked_process_fails_pack',
+    !leakRun.isError && leakRun.data && leakRun.data.leaked_processes === 1 && leakRun.data.teardown_clean === false && leakRun.data.passed === false,
+    `leaked=${leakRun.data && leakRun.data.leaked_processes} teardown_clean=${leakRun.data && leakRun.data.teardown_clean}`
+  );
+
+  // 6. Clean passing run: lifecycle order, isolated state-dir, surviving evidence, 0 leaks, git_clean
+  fs.writeFileSync(modeFile, 'ok', 'utf8');
+  fs.rmSync(callsCapture, { force: true });
+  fs.rmSync(statePathCapture, { force: true });
+  const cleanRun = await mcpCall(mcpUrl, qaToken, 'run_verification_pack', { pack: 'smoke-pack', target: 'all' });
+  const d = cleanRun.data || {};
+  const callsLog = fs.existsSync(callsCapture) ? fs.readFileSync(callsCapture, 'utf8') : '';
+  const usedStateDir = fs.existsSync(statePathCapture) ? fs.readFileSync(statePathCapture, 'utf8').trim() : '';
+  const realRepo = fs.realpathSync(demoRepo);
+  const stateOutsideRepo = usedStateDir.length > 0 && !usedStateDir.startsWith(realRepo);
+  const evSummaryExists = Boolean(d.evidence_dir) && fs.existsSync(path.join(d.evidence_dir, 'summary.json'));
+  const evInsideRunDir = Boolean(d.evidence_dir) && d.evidence_dir.startsWith(fs.realpathSync(demoRun));
+
+  record(
+    'clean_pack_pass_and_lifecycle_order',
+    !cleanRun.isError
+      && d.passed === true
+      && d.doctor_passed === true
+      && d.teardown_clean === true
+      && d.git_clean === true
+      && d.leaked_processes === 0
+      && callsLog === 'up\nseed\ndoctor\nverify all\ndown\n',
+    `passed=${d.passed} leaked=${d.leaked_processes} calls=${JSON.stringify(callsLog)}`
+  );
+  record(
+    'isolated_state_and_persisted_evidence',
+    stateOutsideRepo && evSummaryExists && evInsideRunDir
+      && Array.isArray(d.features) && d.features.length === 1 && d.features[0].id === 'auth-flow',
+    `stateOutsideRepo=${stateOutsideRepo} evSummaryExists=${evSummaryExists} features=${d.features && d.features.length}`
+  );
+
+  const board = (await fetchJson(`${mcpUrl}/board`)).json;
+  const packGatePass = ((board.completion_gate && board.completion_gate.checks) || [])
+    .some((c) => c.id === 'verification_packs' && c.status === 'pass');
+  record('board_records_pack_gate_pass', packGatePass, `packGatePass=${packGatePass}`);
+
+  const passed = checks.every((c) => c.ok);
+  writeFileEnsure(
+    path.join(outDir, 'pack-runner-proof.json'),
+    JSON.stringify({
+      feature: '03-verification-pack-runner',
+      passed,
+      checksCount: checks.length,
+      checks,
+      cleanRunResult: d,
+      callsLog,
+      usedStateDir,
+    }, null, 2) + '\n'
+  );
+  return {
+    id: '03-verification-pack-runner',
+    passed,
+    checks: checks.length,
+    detail: passed
+      ? `All ${checks.length} pack runner lifecycle, security, git_clean, unconditional down, and 0-leak checks passed`
+      : `Failed: ${checks.filter((c) => !c.ok).map((c) => c.name).join(', ')}`,
+  };
+}
+
+// ============================================================================
+// Feature 04: Formal Verifier & TLC
+// ============================================================================
+async function verify04FormalVerifierAndTlc(state, seed, evDir) {
+  const outDir = path.join(evDir, '04-formal-verifier-and-tlc');
+  fs.mkdirSync(outDir, { recursive: true });
+  const { mcpUrl, demoRepo, demoRun, hubHome, demoFirstSha, coordinatorToken } = state;
+  const fvToken = seed.tokens['fv-1'];
+  const bldToken = seed.tokens['builder-1'];
+  const sctToken = seed.tokens['scout-1'];
+
+  const checks = [];
+  const record = (name, ok, detail) => checks.push({ name, ok: Boolean(ok), detail });
+
+  // 1. swarm-runner doctor --json detects formal tools (java, tla2tools, statechart)
+  const formalEnv = resolveFormalEnv({ SWARM_HUB_HOME: hubHome });
+  const docRes = runSync(state.binary, ['doctor', '--json', '--target', demoRepo], {
+    cwd: state.stateDir,
+    env: formalEnv,
+  });
+  let docJson = null;
+  try {
+    docJson = JSON.parse(docRes.stdout);
+  } catch {
+    docJson = null;
+  }
+  const tools = (docJson && Array.isArray(docJson.tools)) ? docJson.tools : [];
+  const toolAvail = (name) => tools.some((t) => t.tool === name && t.available === true);
+  const hasJava = toolAvail('java');
+  const hasTla = toolAvail('tla2tools');
+  const hasStatechart = toolAvail('statechart');
+  record(
+    'doctor_json_reports_formal_tools',
+    docRes.status === 0 && hasJava && hasTla && hasStatechart,
+    `exit=${docRes.status} java=${hasJava} tla2tools=${hasTla} statechart=${hasStatechart}`
+  );
+
+  // 2. Role rules: fv-1 is formal-verifier; builder & scout refused; path traversal refused
+  const boardPre = (await fetchJson(`${mcpUrl}/board`)).json;
+  const fvMember = (boardPre.members || []).find((m) => m.name === 'fv-1');
+  record(
+    'formal_verifier_role_registered',
+    Boolean(fvMember && fvMember.role === 'formal-verifier'),
+    `member=${fvMember ? `${fvMember.name}:${fvMember.role}` : 'missing'}`
+  );
+
+  const bldTry = await mcpCall(mcpUrl, bldToken, 'run_formal_check', {
+    spec_path: '.swarm/formal/Gate.tla',
+    cfg_path: '.swarm/formal/Gate.cfg',
+  });
+  record('reject_builder_formal_check', bldTry.isError === true, bldTry.text.slice(0, 140));
+
+  const sctTry = await mcpCall(mcpUrl, sctToken, 'run_formal_check', {
+    spec_path: '.swarm/formal/Gate.tla',
+    cfg_path: '.swarm/formal/Gate.cfg',
+  });
+  record('reject_scout_formal_check', sctTry.isError === true, sctTry.text.slice(0, 140));
+
+  const escTry = await mcpCall(mcpUrl, fvToken, 'run_formal_check', {
+    spec_path: '../escape.tla',
+    cfg_path: '.swarm/formal/Gate.cfg',
+  });
+  record('reject_spec_path_traversal', escTry.isError === true, escTry.text.slice(0, 140));
+
+  // If java or tla2tools is missing on an external machine, record clear diagnostic failure
+  if (!hasJava || !hasTla) {
+    record(
+      'tlc_toolchain_available',
+      false,
+      `Missing formal toolchain (java=${hasJava}, tla2tools=${hasTla}); set JAVA and TLA2TOOLS env vars`
+    );
+  } else {
+    // 3. Broken syntax variant rejected (SANY parse error is not valid falsification)
+    const synTry = await mcpCall(mcpUrl, fvToken, 'run_formal_check', {
+      spec_path: '.swarm/formal/Gate.tla',
+      cfg_path: '.swarm/formal/Gate.cfg',
+      broken_spec_path: '.swarm/formal/GateSyntax.tla',
+    });
+    record('reject_syntax_error_falsification', synTry.isError === true, synTry.text.slice(0, 160));
+
+    // 4. Real TLC model check + statechart + broken_spec_path falsification
+    const fcRes = await mcpCall(mcpUrl, fvToken, 'run_formal_check', {
+      spec_path: '.swarm/formal/Gate.tla',
+      cfg_path: '.swarm/formal/Gate.cfg',
+      view_path: '.swarm/formal/Gate.view.mjs',
+      broken_spec_path: '.swarm/formal/GateBroken.tla',
+    });
+    const fc = fcRes.data || {};
+    const formalRoot = path.join(fs.realpathSync(demoRun), 'formal');
+    const chartFileOk = Boolean(fc.chart_mmd_path) && fs.existsSync(fc.chart_mmd_path) && fc.chart_mmd_path.startsWith(formalRoot);
+    const reportFileOk = Boolean(fc.report_path) && fs.existsSync(fc.report_path) && fc.report_path.startsWith(formalRoot);
+
+    record(
+      'tlc_pass_and_broken_variant_falsified',
+      !fcRes.isError
+        && fc.errors === 0
+        && fc.distinct_states > 0
+        && fc.states_generated > 0
+        && fc.arrow_count > 0
+        && fc.falsified === true
+        && Boolean(fc.falsification_detail)
+        && fc.sync_commit_sha === demoFirstSha
+        && Boolean(fc.chart_mmd && fc.chart_mmd.trim().length > 0)
+        && chartFileOk
+        && reportFileOk,
+      `errors=${fc.errors} distinct=${fc.distinct_states} arrows=${fc.arrow_count} falsified=${fc.falsified} sync=${fc.sync_commit_sha}`
+    );
+
+    if (fc.chart_mmd) {
+      writeFileEnsure(path.join(outDir, 'chart.mmd'), fc.chart_mmd);
+    }
+
+    // 5. Inline broken_spec_content falsification
+    const inlineBroken = [
+      '---- MODULE Gate ----',
+      'EXTENDS Naturals',
+      'VARIABLE x',
+      'Init == x = 0',
+      'Next == x\' = x + 1',
+      'Safety == x < 3',
+      '====',
+      '',
+    ].join('\n');
+    const inlineRes = await mcpCall(mcpUrl, fvToken, 'run_formal_check', {
+      spec_path: '.swarm/formal/Gate.tla',
+      cfg_path: '.swarm/formal/Gate.cfg',
+      broken_spec_content: inlineBroken,
+    });
+    const ic = inlineRes.data || {};
+    record(
+      'inline_broken_spec_content_falsified',
+      !inlineRes.isError && ic.errors === 0 && ic.falsified === true && Boolean(ic.falsification_detail),
+      `errors=${ic.errors} falsified=${ic.falsified}`
+    );
+
+    // 6. Board reflects formal_verification pass (and if all prior gates passed, [done] unlocks!)
+    const boardPost = (await fetchJson(`${mcpUrl}/board`)).json;
+    const formalGatePass = ((boardPost.completion_gate && boardPost.completion_gate.checks) || [])
+      .some((c) => c.id === 'formal_verification' && c.status === 'pass');
+    const noFormalBlocker = !((boardPost.completion_gate && boardPost.completion_gate.blockers) || [])
+      .some((b) => b.code === 'formal_verification_required');
+    record('formal_gate_passes_on_board', formalGatePass && noFormalBlocker, `formalGatePass=${formalGatePass}`);
+
+    if (boardPost.completion_gate && boardPost.completion_gate.passed === true) {
+      const doneOk = await mcpCall(mcpUrl, coordinatorToken, 'post_message', {
+        channel: 'main',
+        text: '[done] all formal, pack, and Step-4 gates satisfied',
+      });
+      record('coordinator_done_unlocks_when_all_gates_pass', !doneOk.isError, doneOk.isError ? doneOk.text : 'terminal [done] accepted');
+    }
+  }
+
+  const passed = checks.every((c) => c.ok);
+  writeFileEnsure(
+    path.join(outDir, 'formal-tlc-proof.json'),
+    JSON.stringify({
+      feature: '04-formal-verifier-and-tlc',
+      passed,
+      checksCount: checks.length,
+      checks,
+      doctorTools: tools.filter((t) => ['java', 'tla2tools', 'statechart'].includes(t.tool)),
+    }, null, 2) + '\n'
+  );
+  return {
+    id: '04-formal-verifier-and-tlc',
+    passed,
+    checks: checks.length,
+    detail: passed
+      ? `All ${checks.length} formal doctor, role separation, TLC passing + broken-variant falsification checks passed`
+      : `Failed: ${checks.filter((c) => !c.ok).map((c) => c.name).join(', ')}`,
+  };
+}
+
+// ============================================================================
+// Feature 05: Board & Hub UI
+// ============================================================================
+async function ensureBoardPopulatedFor05(state, seed) {
+  const { mcpUrl, stateDir } = state;
+  let board = (await fetchJson(`${mcpUrl}/board`)).json;
+  if (!Array.isArray(board.safety_proofs) || board.safety_proofs.length === 0) {
+    await mcpCall(mcpUrl, seed.tokens['qa-1'], 'pdd', {
+      action: 'record_signoff',
+      whole_run: true,
+      approved: true,
+      summary: 'Step-4 proof for board UI check',
+      safety_proofs: [{
+        surface: 'completion-gate',
+        safety_fact: 'Unverified [done] fails closed without Step-4 blast-radius proof',
+        proof_step: 4,
+        command: 'swarm-runner check --mode full',
+        exit_code: 0,
+        observed: 'verified live board population',
+      }],
+    });
+  }
+  if (!Array.isArray(board.verification_packs) || board.verification_packs.length === 0) {
+    fs.writeFileSync(path.join(stateDir, 'smoke-pack-mode'), 'ok', 'utf8');
+    await mcpCall(mcpUrl, seed.tokens['qa-1'], 'run_verification_pack', { pack: 'smoke-pack', target: 'all' });
+  }
+  if (!Array.isArray(board.formal_checks) || board.formal_checks.length === 0) {
+    await mcpCall(mcpUrl, seed.tokens['fv-1'], 'run_formal_check', {
+      spec_path: '.swarm/formal/Gate.tla',
+      cfg_path: '.swarm/formal/Gate.cfg',
+      view_path: '.swarm/formal/Gate.view.mjs',
+      broken_spec_path: '.swarm/formal/GateBroken.tla',
+    });
+  }
+  return (await fetchJson(`${mcpUrl}/board`)).json;
+}
+
+async function verify05BoardAndHubUi(state, seed, evDir) {
+  const outDir = path.join(evDir, '05-board-and-hub-ui');
+  fs.mkdirSync(outDir, { recursive: true });
+  const { mcpUrl, hubUrl, repoRoot } = state;
+
+  const checks = [];
+  const record = (name, ok, detail) => checks.push({ name, ok: Boolean(ok), detail });
+
+  // 1. Live GET /board JSON has safety_proofs, verification_packs, formal_checks + chart_mmd
+  const board = await ensureBoardPopulatedFor05(state, seed);
+  writeFileEnsure(path.join(outDir, 'live-board.json'), JSON.stringify(board, null, 2) + '\n');
+
+  const hasSafety = Array.isArray(board.safety_proofs)
+    && board.safety_proofs.some((p) => p.surface === 'completion-gate' && p.proof_step === 4 && p.exit_code === 0);
+  const hasPack = Array.isArray(board.verification_packs)
+    && board.verification_packs.some((p) => p.pack_name === 'smoke-pack' && p.passed === true && Array.isArray(p.features) && p.features.some((f) => f.id === 'auth-flow'));
+  const formalWithChart = (board.formal_checks || []).find(
+    (f) => f.errors === 0 && f.falsified === true && typeof f.chart_mmd === 'string' && f.chart_mmd.trim().length > 0
+  );
+  record('board_has_safety_proofs', hasSafety, `count=${(board.safety_proofs || []).length}`);
+  record('board_has_verification_packs', hasPack, `count=${(board.verification_packs || []).length}`);
+  record('board_has_formal_checks_and_chart_mmd', Boolean(formalWithChart), `count=${(board.formal_checks || []).length}`);
+
+  // 2. Live Hub UI GET / serves single-file text/html, includes verification panel code, INV-A7 clean
+  const hubPage = await fetchJson(`${hubUrl}/`);
+  const ct = (hubPage.headers.get('content-type') || '').toLowerCase();
+  const hubHtml = hubPage.text || '';
+  const hubLower = hubHtml.toLowerCase();
+  const forbiddenHits = INV_A7_FORBIDDEN.filter((lit) => hubLower.includes(lit));
+  const externalTags = hubLower.includes('<link rel="stylesheet"') || hubLower.includes('<script src=');
+  const unexpandedPlaceholder = /\{\{[A-Z0-9_]+\}\}/.test(hubHtml);
+  const hasVfHooks = hubHtml.includes('renderVerificationSection') && hubHtml.includes('renderMermaidStatechartSvg');
+
+  record('hub_root_returns_html_200', hubPage.status === 200 && ct.startsWith('text/html'), `HTTP ${hubPage.status} ct=${ct}`);
+  record(
+    'hub_html_inv_a7_clean_and_assembled',
+    forbiddenHits.length === 0 && !externalTags && !unexpandedPlaceholder && hasVfHooks,
+    `forbiddenHits=${JSON.stringify(forbiddenHits)} externalTags=${externalTags} unexpanded=${unexpandedPlaceholder} hasVfHooks=${hasVfHooks}`
+  );
+
+  // 3. Live Board UI GET <mcpUrl>/ returns 200 text/html
+  const boardPage = await fetchJson(`${mcpUrl}/`);
+  const bct = (boardPage.headers.get('content-type') || '').toLowerCase();
+  record('mcp_board_ui_returns_html_200', boardPage.status === 200 && bct.startsWith('text/html'), `HTTP ${boardPage.status} ct=${bct}`);
+
+  // 4. Evaluate real ui/hub/js/06c_verification_panel.js renderVerificationSection() against live /board JSON
+  const uiJsDir = path.join(repoRoot, 'ui/hub/js');
+  const stubEl = () => ({
+    classList: { toggle() {}, add() {}, remove() {}, contains() { return false; } },
+    addEventListener() {},
+    setAttribute() {},
+    getAttribute() { return 'dark'; },
+    dataset: {},
+  });
+  const sandbox = {
+    window: {},
+    localStorage: { getItem() { return null; }, setItem() {} },
+    document: {
+      documentElement: stubEl(),
+      getElementById: stubEl,
+      querySelector: stubEl,
+      querySelectorAll: () => [],
+      addEventListener() {},
+    },
+    console,
+  };
+  const ctx = vm.createContext(sandbox);
+  for (const file of ['01_state_utils.js', '01c_ux_glossary.js', '06c_verification_panel.js']) {
+    const full = path.join(uiJsDir, file);
+    vm.runInContext(fs.readFileSync(full, 'utf8'), ctx, { filename: full });
+  }
+  const renderedHtml = vm.runInContext('renderVerificationSection(__LIVE_BOARD__)', Object.assign(ctx, { __LIVE_BOARD__: board }));
+  writeFileEnsure(path.join(outDir, 'rendered-verification-panel.html'), String(renderedHtml || '') + '\n');
+
+  const hasSvg = renderedHtml.includes('<svg class="vf-svg"') && renderedHtml.includes('vf-node') && renderedHtml.includes('vf-edge');
+  const hasFormalUi = renderedHtml.includes('Falsified') && renderedHtml.includes('Gate.tla') && renderedHtml.includes('vf-trace-box');
+  const hasSafetyTable = renderedHtml.includes('vf-proof-table') && renderedHtml.includes('Step 4') && renderedHtml.includes('completion-gate') && renderedHtml.includes('exit 0');
+  const hasPackList = renderedHtml.includes('vf-pack-card') && renderedHtml.includes('smoke-pack') && renderedHtml.includes('vf-feature-list') && renderedHtml.includes('auth-flow') && renderedHtml.includes('4 checks');
+  const renderedLower = renderedHtml.toLowerCase();
+  const renderedInvA7Clean = INV_A7_FORBIDDEN.every((lit) => !renderedLower.includes(lit));
+
+  record('rendered_panel_inline_svg_statechart', hasSvg && hasFormalUi, `hasSvg=${hasSvg} hasFormalUi=${hasFormalUi}`);
+  record('rendered_panel_step4_proof_table', hasSafetyTable, `hasSafetyTable=${hasSafetyTable}`);
+  record('rendered_panel_pack_feature_list', hasPackList, `hasPackList=${hasPackList}`);
+  record('rendered_panel_inv_a7_clean', renderedInvA7Clean, `renderedInvA7Clean=${renderedInvA7Clean}`);
+
+  const passed = checks.every((c) => c.ok);
+  writeFileEnsure(
+    path.join(outDir, 'board-and-hub-ui-proof.json'),
+    JSON.stringify({
+      feature: '05-board-and-hub-ui',
+      passed,
+      checksCount: checks.length,
+      checks,
+      hubHtmlLength: hubHtml.length,
+      renderedHtmlLength: renderedHtml.length,
+    }, null, 2) + '\n'
+  );
+  return {
+    id: '05-board-and-hub-ui',
+    passed,
+    checks: checks.length,
+    detail: passed
+      ? `All ${checks.length} live /board, Hub UI GET /, inline SVG, Step-4 table, pack features, and INV-A7 checks passed`
+      : `Failed: ${checks.filter((c) => !c.ok).map((c) => c.name).join(', ')}`,
+  };
+}
+
+async function cmdVerify(targetRaw, stateDir, evidenceDir) {
+  const absStateDir = path.resolve(stateDir);
+  const absEvDir = path.resolve(evidenceDir);
+  const state = loadState(absStateDir);
+  const seed = loadSeed(absStateDir);
+
+  fs.mkdirSync(absEvDir, { recursive: true });
+
+  const target = String(targetRaw || 'all').trim();
+  let selected;
+  if (target === 'all') {
+    selected = FEATURE_LIST;
+  } else {
+    const match = FEATURE_LIST.find((f) => f.num === target || f.id === target);
+    if (!match) {
+      throw new Error(`Unknown verify target '${target}'. Expected 'all', 01..05, or feature slug.`);
+    }
+    selected = [match];
+  }
+
+  const results = [];
+  for (const feat of selected) {
+    const t0 = Date.now();
+    try {
+      const r = await feat.fn(state, seed, absEvDir);
+      results.push({ ...r, durationMs: Date.now() - t0 });
+    } catch (err) {
+      results.push({
+        id: feat.id,
+        passed: false,
+        checks: 0,
+        detail: `Unhandled error: ${err.message}`,
+        durationMs: Date.now() - t0,
+      });
+    }
+  }
+
+  const allPassed = results.every((r) => r.passed);
+  const summary = {
+    passed: allPassed,
+    target,
+    gitRev: state.gitRev,
+    mcpUrl: state.mcpUrl,
+    hubUrl: state.hubUrl,
+    recordedAtUtc: new Date().toISOString(),
+    features: results,
+  };
+  writeFileEnsure(path.join(absEvDir, 'summary.json'), JSON.stringify(summary, null, 2) + '\n');
+  process.stdout.write(JSON.stringify(summary, null, 2) + '\n');
+  if (!allPassed) process.exitCode = 1;
+}
+
+function collectRecordedPids(absStateDir) {
+  const pids = new Set();
+  const sf = stateFilePath(absStateDir);
+  if (fs.existsSync(sf)) {
+    try {
+      const s = JSON.parse(fs.readFileSync(sf, 'utf8'));
+      for (const p of [s.mcpPid, s.hubPid]) {
+        if (Number.isInteger(p) && p > 1) pids.add(p);
+      }
+    } catch {}
+  }
+  if (fs.existsSync(absStateDir)) {
+    for (const entry of fs.readdirSync(absStateDir)) {
+      if (!entry.endsWith('.pid')) continue;
+      try {
+        const raw = fs.readFileSync(path.join(absStateDir, entry), 'utf8');
+        for (const tok of raw.split(/\s+/)) {
+          const n = Number.parseInt(tok, 10);
+          if (Number.isInteger(n) && n > 1) pids.add(n);
+        }
+      } catch {}
+    }
+  }
+  return Array.from(pids);
+}
+
+async function cmdDown(stateDir) {
+  const absStateDir = path.resolve(stateDir);
+  const pids = collectRecordedPids(absStateDir);
+  const stoppedPids = [];
+
+  for (const pid of pids) {
+    if (isPidAlive(pid)) {
+      try {
+        process.kill(pid, 'SIGTERM');
+      } catch {}
+    }
+  }
+
+  const termDeadline = Date.now() + 3000;
+  while (Date.now() < termDeadline) {
+    if (pids.every((p) => !isPidAlive(p))) break;
+    await sleep(100);
+  }
+
+  for (const pid of pids) {
+    if (isPidAlive(pid)) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {}
+    }
+  }
+
+  const killDeadline = Date.now() + 1500;
+  while (Date.now() < killDeadline) {
+    if (pids.every((p) => !isPidAlive(p))) break;
+    await sleep(100);
+  }
+
+  let lingering = 0;
+  for (const pid of pids) {
+    if (isPidAlive(pid)) lingering += 1;
+    else stoppedPids.push(pid);
+  }
+
+  let stateDirRemoved = false;
+  if (fs.existsSync(absStateDir)) {
+    fs.rmSync(absStateDir, { recursive: true, force: true });
+    stateDirRemoved = !fs.existsSync(absStateDir);
+  }
+
+  const out = {
+    status: 'down',
+    stateDir: absStateDir,
+    stoppedPids,
+    lingeringProcesses: lingering,
+    stateDirRemoved,
+  };
+  process.stdout.write(JSON.stringify(out, null, 2) + '\n');
+  if (lingering > 0) process.exitCode = 1;
+}
+
+async function main() {
+  const { positional, flags } = parseArgs(process.argv.slice(2));
+  const cmd = positional[0] || 'help';
+  const stateDir = flags['state-dir'] || DEFAULT_STATE_DIR;
+  const evidenceDir = flags['evidence-dir'] || DEFAULT_EVIDENCE_DIR;
+
+  switch (cmd) {
+    case 'help':
+    case '--help':
+    case '-h':
+      printHelp();
+      return;
+    case 'up':
+      await cmdUp(stateDir);
+      return;
+    case 'seed':
+      await cmdSeed(stateDir);
+      return;
+    case 'doctor':
+    case 'status':
+      await cmdDoctor(stateDir);
+      return;
+    case 'verify':
+      await cmdVerify(positional[1] || 'all', stateDir, evidenceDir);
+      return;
+    case 'down':
+      await cmdDown(stateDir);
+      return;
+    default:
+      throw new Error(`Unknown subcommand '${cmd}'. Run 'ctl help' for usage.`);
+  }
+}
+
+main().catch((err) => {
+  process.stderr.write(`error: ${err && err.stack ? err.message : String(err)}\n`);
+  process.exit(1);
+});

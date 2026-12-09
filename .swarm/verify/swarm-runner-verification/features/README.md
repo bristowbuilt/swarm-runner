@@ -1,0 +1,44 @@
+# Swarm-Runner verification map
+
+This directory is the maintained source for verifying the user-facing verification and governance features of `swarm-runner`. Read this index before driving the stack, then follow the matching feature file as the recipe.
+
+## Baseline preconditions
+
+- Allocate disposable directories outside the repository root: `STATE_DIR` for ephemeral repos/servers/logs and `EVIDENCE_DIR` for surviving proof artifacts.
+- Launch an isolated stack with `.swarm/verify/swarm-runner-verification/ctl up --state-dir "$STATE_DIR"`.
+- Seed live MCP swarm state with `.swarm/verify/swarm-runner-verification/ctl seed --state-dir "$STATE_DIR"`.
+- Run `.swarm/verify/swarm-runner-verification/ctl doctor --state-dir "$STATE_DIR"` and require exit code `0` with matching `gitRev`, live PIDs, and `200` health responses on both `mcp-serve` and `ui`.
+- For Feature `04` (real TLC model checking), ensure `JAVA`, `TLA2TOOLS`, and `STATECHART_BIN` are resolvable (set via environment or default host tool paths).
+- Never point two concurrent runs at the same `--state-dir` and never place `--state-dir` inside the repository worktree.
+
+## Driving conventions
+
+- Start every recipe from the launched and seeded baseline state unless its preconditions note otherwise.
+- Treat every command in a feature file as literal; keep flags and arguments unchanged.
+- Drive features through `.swarm/verify/swarm-runner-verification/ctl verify <target> --state-dir "$STATE_DIR" --evidence-dir "$EVIDENCE_DIR"`.
+- Always finish with `.swarm/verify/swarm-runner-verification/ctl down --state-dir "$STATE_DIR"` (even after failures) and verify `lingeringProcesses: 0`.
+- Keep `--evidence-dir` outside `--state-dir` so proof artifacts survive `down`.
+
+## Proof and skip reporting
+
+- Capture both the triggering action (CLI invocation or `POST /mcp` JSON-RPC call) and the observable result (`GET /board` JSON, rendered HTML/SVG, files on disk, exit code).
+- Write per-feature proof artifacts under `<evidence-dir>/<feature-slug>/` and aggregate pass/fail counts in `<evidence-dir>/summary.json`.
+- Record the exact feature ID, check count, and failure reason for every unmet precondition; never weaken a check to force a pass.
+- Do not report a skipped check or host-missing formal tool as verified.
+
+## Feature entry contract
+
+Each feature file begins with an H1 title and one paragraph describing the user-visible behavior, followed by exactly four H2 sections in this order:
+
+1. `Sub-features` lists short IDs with one line for each verified behavior.
+2. `How to get to it (user POV)` lists every user entry point.
+3. `Driving it with ctl` starts with `Preconditions:` and pairs each user action with an exact command and observable end state.
+4. `Gotchas` lists operational traps that can invalidate a verification run.
+
+## Features
+
+- [01 Craft playbooks](./01-craft-playbooks.md) covers 3-tier playbook resolution, role/proof-tier prompt composition via `swarm-runner render-prompt`, and `QuickFix`/`None`/`Scout`/`Mechanic` exclusion.
+- [02 Step-4 safety proofs](./02-step4-safety-proofs.md) covers `pdd{action:"record_signoff"}` Step-4 validation, fail-closed `safety_proof_required` blocking, and gate clearance.
+- [03 Verification pack runner](./03-verification-pack-runner.md) covers `run_verification_pack` lifecycle execution, security guards, isolated `--state-dir`, surviving `--evidence-dir`, `git_clean`, unconditional `down`, and `0` leaked processes.
+- [04 Formal verifier and TLC](./04-formal-verifier-and-tlc.md) covers `doctor --json` formal tool probes, `formal-verifier` role separation, real TLC model checking, Mermaid export, and broken-variant falsification.
+- [05 Board and Hub UI](./05-board-and-hub-ui.md) covers live `GET /board` verification fields, live Hub UI `GET /` `INV-A7` compliance, and `renderVerificationSection` inline `<svg>`, Step-4 table, and pack feature rendering.

@@ -1,0 +1,124 @@
+---
+name: verify-swarm-runner
+description: "Verify swarm-runner's verification stack (Craft Playbooks, Step-4 Blast-Radius Safety Proofs, Persistent Verification Pack Runner, Formal Verifier & TLA+/TLC Falsification, and Live Board + Hub UI Verification Panel) against live ephemeral mcp-serve and Hub UI instances using .swarm/verify/swarm-runner-verification/ctl. Use whenever proving swarm-runner changes end-to-end or running the repository verification pack."
+---
+
+# Verify Swarm-Runner
+
+Drive the real `swarm-runner` CLI, live HTTP MCP board server (`swarm-runner mcp-serve`), live Hub Command Center (`swarm-runner ui`), real TLA+/TLC + `statechart` formal verifier, and assembled Hub UI verification panel through the self-contained lever [`ctl`](./ctl).
+
+Read [`features/README.md`](./features/README.md) before driving individual features. Each feature file is self-contained and maps directly to real CLI invocations, JSON-RPC `POST /mcp` calls, `GET /board` snapshots, `GET /` Hub HTML checks, and disk evidence files.
+
+## Surfaces Covered
+
+- **CLI surface:** `swarm-runner render-prompt`, `swarm-runner doctor --json`, `swarm-runner mcp-serve`, and `swarm-runner ui`.
+- **Live HTTP MCP & Board surface:** `POST /mcp` (JSON-RPC 2.0 with per-member Bearer authentication for `swarm`, `pdd`, `run_check`, `run_verification_pack`, `run_formal_check`, `post_message`), `GET /health`, `GET /board`, and `GET /`.
+- **Hub Command Center Web UI surface:** `swarm-runner ui` single-file `GET /` (`INV-A7` clean, zero external URLs/CDNs) and `renderVerificationSection` / `renderMermaidStatechartSvg` inline SVG rendering against live `/board` JSON.
+- **Formal verification toolchain surface:** `java`, `tla2tools.jar` (TLC model checker), and `statechart` Mermaid generator.
+
+## Launch
+
+Start an isolated ephemeral verification stack from the repository root. `ctl up` resolves `SWARM_RUNNER_BIN` or `<repo>/target/debug/swarm-runner` (building via `cargo build --bin swarm-runner` only if missing), allocates two unique ephemeral free TCP ports on `127.0.0.1` (never hardcodes ports), initializes a clean disposable git repo (`demo-repo`), run directory (`demo-run`), and hub home (`hub`) strictly inside `--state-dir`, launches `swarm-runner mcp-serve` and `swarm-runner ui`, waits for `GET /health` `200 {"status":"ok"}` on both, verifies `POST /mcp` `initialize` authentication, and writes PIDs and URLs into `<state-dir>/state.json` and `<state-dir>/*.pid`:
+
+```bash
+STATE_DIR="/tmp/swarm-runner-verify-state-$$"
+EVIDENCE_DIR="/tmp/swarm-runner-verify-evidence-$$"
+
+.swarm/verify/swarm-runner-verification/ctl up --state-dir "$STATE_DIR"
+.swarm/verify/swarm-runner-verification/ctl seed --state-dir "$STATE_DIR"
+```
+
+`seed` populates live MCP state over real `POST /mcp` calls: sets the run title, registers `@spec-auth`, `@rev-1`, `@builder-1` (`workspace: "share"`), `@qa-1`, `@fv-1` (`formal-verifier`), and `@scout-1`, submits/approves/locks PDD spec `s1`, commits `built.txt` in `@builder-1`'s share worktree, records independent `@rev-1` approval (auto-merging into `demo-repo` `HEAD`), runs `run_check{mode:"full"}`, and records L1/L3 verification pass.
+
+Isolation: concurrent runs execute cleanly side-by-side by passing distinct `--state-dir` and `--evidence-dir` paths. `ctl up` refuses to overwrite a live instance in an existing `--state-dir` and refuses any `--state-dir` located inside the repository root.
+
+## Doctor
+
+Run the read-only health check before driving features or whenever an assertion looks off:
+
+```bash
+.swarm/verify/swarm-runner-verification/ctl doctor --state-dir "$STATE_DIR"
+# alias: ctl status --state-dir "$STATE_DIR"
+```
+
+`doctor` verifies without mutating state:
+- `<state-dir>/state.json` exists and parses cleanly
+- Recorded `mcpPid` and `hubPid` are alive
+- `GET <mcpUrl>/health` returns `200 {"status":"ok"}`
+- `GET <hubUrl>/health` returns `200 {"status":"ok","service":"swarm-runner-hub"}`
+- `swarm-runner` binary exists and is executable
+- `state.gitRev` matches current repository `HEAD`
+- `POST <mcpUrl>/mcp` `initialize` authenticates `@coordinator` (and `@qa-1` when seeded)
+
+Exits `0` only when every check passes.
+
+## Drive
+
+Run the complete 5-feature verification suite or any single feature by number or slug:
+
+```bash
+# Run all 5 features end-to-end and write proof artifacts + summary.json into $EVIDENCE_DIR
+.swarm/verify/swarm-runner-verification/ctl verify all \
+  --state-dir "$STATE_DIR" \
+  --evidence-dir "$EVIDENCE_DIR"
+
+# Or drive a single feature by number or full slug
+.swarm/verify/swarm-runner-verification/ctl verify 01 --state-dir "$STATE_DIR" --evidence-dir "$EVIDENCE_DIR"
+.swarm/verify/swarm-runner-verification/ctl verify 04-formal-verifier-and-tlc --state-dir "$STATE_DIR" --evidence-dir "$EVIDENCE_DIR"
+```
+
+### Feature Map
+
+| ID | Feature File | What It Proves |
+| --- | --- | --- |
+| `01` | [`features/01-craft-playbooks.md`](./features/01-craft-playbooks.md) | 3-tier craft playbook resolution (`.swarm/principles/` > `SWARM_RUNNER_PACKS` > embedded), role/proof-tier filtering via `swarm-runner render-prompt`, and `QuickFix`/`None`/`Scout`/`Mechanic` exclusion |
+| `02` | [`features/02-step4-safety-proofs.md`](./features/02-step4-safety-proofs.md) | `pdd{action:"record_signoff"}` Step-4 schema validation, fail-closed `safety_proof_required` completion gate blocking on missing/Step-3/non-zero proofs, and clearance on valid Step-4 `exit_code: 0` proof |
+| `03` | [`features/03-verification-pack-runner.md`](./features/03-verification-pack-runner.md) | `run_verification_pack` lifecycle (`up -> seed -> doctor -> verify all -> down`), path/role security, isolated `--state-dir`, surviving `--evidence-dir`, `git_clean`, unconditional `down` on failure, and `0` leaked processes |
+| `04` | [`features/04-formal-verifier-and-tlc.md`](./features/04-formal-verifier-and-tlc.md) | `swarm-runner doctor --json` formal toolchain probes, `formal-verifier` role separation, `run_formal_check` real TLC model checking + Mermaid export, SANY syntax rejection, and broken-variant falsification (`broken_spec_path` & `broken_spec_content`) |
+| `05` | [`features/05-board-and-hub-ui.md`](./features/05-board-and-hub-ui.md) | Live `GET /board` (`safety_proofs`, `verification_packs`, `formal_checks` + `chart_mmd`), live Hub UI `GET /` `INV-A7` cleanliness, and Node.js `renderVerificationSection` rendering of inline `<svg>`, Step-4 proof table, and pack feature list |
+
+## Evidence
+
+Every `verify` run writes raw, inspectable proof artifacts under `--evidence-dir` (strictly separate from `--state-dir`, surviving `ctl down`):
+
+- `<evidence-dir>/summary.json` — overall `passed` boolean, `gitRev`, `mcpUrl`, `hubUrl`, timestamp, and `features[]` (`id`, `passed`, `checks`, `detail`, `durationMs`) conforming to `parse_verify_summary_json` in `src/core/verify_pack.rs`
+- `<evidence-dir>/01-craft-playbooks/render-prompt-proof.json` — 3-tier override checks, role/tier checks, exclusion checks, and rendered prompt excerpts
+- `<evidence-dir>/02-step4-safety-proofs/step4-signoff-proof.json` — invalid-payload rejection transcripts, `safety_proof_required` blocking transcripts, and cleared gate proof
+- `<evidence-dir>/03-verification-pack-runner/pack-runner-proof.json` — injection/role rejection checks, unconditional `down` proof, dirty git & leaked-process failure proofs, and clean `calls.log` + passing pack run
+- `<evidence-dir>/04-formal-verifier-and-tlc/formal-tlc-proof.json` & `chart.mmd` — `doctor --json` formal tool report, role/path rejections, SANY syntax rejection, TLC state counts, falsification counterexample, and generated Mermaid statechart
+- `<evidence-dir>/05-board-and-hub-ui/board-and-hub-ui-proof.json`, `live-board.json`, & `rendered-verification-panel.html` — live `/board` snapshot, Hub `GET /` `INV-A7` audit, and rendered verification panel HTML with inline `<svg>`
+
+### Proof Standards
+
+- Exercise real binaries, real HTTP endpoints (`POST /mcp`, `GET /board`, `GET /health`, `GET /`), real SQLite persistence (`run.db`), real git worktrees, and real JVM/TLC execution — never internal setters or mocked boundaries.
+- Capture both the triggering request/command and the resulting observable state (HTTP JSON responses, completion gate blockers, persisted files on disk, rendered HTML/SVG).
+- Confirm `<evidence-dir>/summary.json` and per-feature proof files remain intact **after** `ctl down`.
+- Never write scratch state inside the repository worktree (`git status` stays clean).
+
+## Cleanup
+
+Always tear down after every run (including failed runs):
+
+```bash
+.swarm/verify/swarm-runner-verification/ctl down --state-dir "$STATE_DIR"
+```
+
+`down`:
+- Sends `SIGTERM` (with `SIGKILL` fallback) **only** to the exact recorded PIDs from `<state-dir>/state.json` and `<state-dir>/*.pid` (never kills by process name)
+- Confirms `lingeringProcesses: 0` in its JSON stdout (consumed by `parse_leaked_processes` in `src/core/verify_pack.rs`)
+- Removes `<state-dir>` completely while leaving `<evidence-dir>` untouched
+- Exits `0` only when `lingeringProcesses == 0`
+
+## Helpers
+
+| Helper | Path | Subcommands & Options |
+| --- | --- | --- |
+| `ctl` | [`ctl`](./ctl) | `up [--state-dir <dir>]`, `seed [--state-dir <dir>]`, `doctor\|status [--state-dir <dir>]`, `verify <01..05\|slug\|all> [--state-dir <dir>] [--evidence-dir <dir>]`, `down [--state-dir <dir>]`, `help` |
+
+Environment overrides: `SWARM_RUNNER_BIN`, `SWARM_REPO_ROOT`, `SWARM_VERIFY_STATE_DIR`, `SWARM_VERIFY_EVIDENCE_DIR`, `JAVA`, `TLA2TOOLS`, `STATECHART_BIN`.
+
+`ctl` conforms directly to `swarm-runner`'s built-in `run_verification_pack` lifecycle runner (`src/adapters/verify_pack.rs`), so `run_verification_pack{pack:"swarm-runner-verification", target:"all"}` can execute this pack automatically.
+
+## Maintenance
+
+Run `/maintain-verification-skill` whenever craft playbook routing, Step-4 sign-off rules, verification pack contracts, formal verifier CLI/MCP tools, or Hub UI verification panel markup change so `ctl` and `features/01..05` stay synchronized with the codebase.
