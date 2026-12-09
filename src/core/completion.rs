@@ -152,6 +152,14 @@ pub struct BuilderTip {
     pub merged: bool,
 }
 
+/// A ticket's builder/merge status, as the completion gate needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TicketGateStatus {
+    pub id: String,
+    pub has_builder: bool,
+    pub merged: bool,
+}
+
 /// Pure inputs to [`evaluate_completion_gate`].
 #[derive(Debug, Clone)]
 pub struct CompletionGateContext<'a> {
@@ -162,9 +170,10 @@ pub struct CompletionGateContext<'a> {
     pub has_builders: bool,
     /// Every builder; each live one needs its own sign-off unless the whole run has one.
     pub builders: &'a [BuilderTip],
-    /// How many tickets the run has. With more than one, the builders' sign-offs merge their
-    /// work, and the run also needs one approval of the whole of it at HEAD.
-    pub tickets: usize,
+    /// The run's tickets. With more than one, the builders' sign-offs merge their work, and the
+    /// run also needs one approval of the whole of it at HEAD. Any ticket with `!merged && !has_builder`
+    /// blocks `[done]` even if a whole-run approval exists.
+    pub tickets: &'a [TicketGateStatus],
     pub specs: &'a [PddSpec],
     pub ledger: &'a VerificationLedger,
     pub frontend_ui_active: bool,
@@ -454,9 +463,14 @@ fn evaluate_signoff_gate(
             detail,
         });
     };
-    let mut missing = Vec::new();
+    let mut missing: Vec<String> = ctx
+        .tickets
+        .iter()
+        .filter(|t| !t.merged && !t.has_builder)
+        .map(|t| format!("ticket {} was added but never started", t.id))
+        .collect();
     match word(None, ctx.current_head_sha) {
-        Some(s) if s.approved => {
+        Some(s) if s.approved && missing.is_empty() => {
             pass(
                 format!(
                     "Whole run approved at HEAD by @{} ({}): {}",
@@ -468,6 +482,7 @@ fn evaluate_signoff_gate(
             );
             return;
         }
+        Some(s) if s.approved => {}
         // A rejection of the whole run holds whatever each builder's reviewer said.
         Some(s) => missing.push(format!(
             "the whole run (rejected at HEAD by @{}: {})",
@@ -492,7 +507,7 @@ fn evaluate_signoff_gate(
         }
     }
     if missing.is_empty() && !approved.is_empty() {
-        if ctx.tickets <= 1 {
+        if ctx.tickets.len() <= 1 {
             pass(format!("Approved: {}", approved.join(", ")), checks);
             return;
         }
@@ -506,7 +521,7 @@ fn evaluate_signoff_gate(
     } else {
         format!(
             "Each builder's current commit needs an independent approval (`pdd{{action:\"record_signoff\", member:\"<builder>\", approved:true, summary:...}}`) and must be merged into HEAD{} Waiting on: {}",
-            if ctx.tickets > 1 {
+            if ctx.tickets.len() > 1 {
                 "; then, because this run has more than one ticket, a verifier on no ticket must review the whole run over `base..HEAD` and sign it at HEAD with `pdd{action:\"record_signoff\", whole_run:true, approved:true, summary:...}`."
             } else {
                 ", or one whole-run approval at HEAD."
@@ -755,7 +770,7 @@ mod tests {
             changed_files_count: 1,
             has_builders: true,
             builders: &[],
-            tickets: 1,
+            tickets: &[],
             specs: &specs,
             ledger: &ledger,
             frontend_ui_active: false,

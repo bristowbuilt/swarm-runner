@@ -268,11 +268,11 @@ where
 
 #[test]
 fn inv_c1_ticket_count_boundaries_and_duplicates() {
-    assert_eq!(MIN_CAMPAIGN_TICKETS, 2);
+    assert_eq!(MIN_CAMPAIGN_TICKETS, 1);
     assert_eq!(MAX_CAMPAIGN_TICKETS, 16);
     let empty_deps = BTreeMap::new();
 
-    // 0 and 1 briefs rejected
+    // 0 briefs rejected; 1 brief accepted as Batch of 1
     assert!(validate_and_build_campaign(&[], None, &empty_deps).is_err());
     let one = vec![make_brief(
         "b1",
@@ -281,9 +281,12 @@ fn inv_c1_ticket_count_boundaries_and_duplicates() {
         vec![],
         ProofTier::Stateful,
     )];
-    assert!(validate_and_build_campaign(&one, None, &empty_deps).is_err());
+    let solo = validate_and_build_campaign(&one, None, &empty_deps)
+        .expect("1 brief must succeed as Batch of 1");
+    assert_eq!(solo.title, "Solo");
+    assert_eq!(solo.tickets.len(), 1);
 
-    // 2..=16 unique briefs accepted with exact order & field preservation
+    // 1..=16 unique briefs accepted with exact order & field preservation
     for n in MIN_CAMPAIGN_TICKETS..=MAX_CAMPAIGN_TICKETS {
         let briefs: Vec<BriefProposal> = (1..=n)
             .map(|i| {
@@ -297,7 +300,7 @@ fn inv_c1_ticket_count_boundaries_and_duplicates() {
             })
             .collect();
         let campaign = validate_and_build_campaign(&briefs, None, &empty_deps)
-            .expect("2..=16 unique briefs must succeed");
+            .expect("1..=16 unique briefs must succeed");
         assert_eq!(campaign.tickets.len(), n);
         for (idx, ticket) in campaign.tickets.iter().enumerate() {
             let k = idx + 1;
@@ -719,6 +722,7 @@ proptest! {
 
         let expected_title = match override_title.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(custom) => custom.to_owned(),
+            None if briefs.len() == 1 => briefs[0].title.trim().to_owned(),
             None => format!(
                 "Batch ({} tickets): {} + {} more",
                 briefs.len(),
@@ -812,10 +816,17 @@ fn assert_goal_satisfies_inv_c5(goal: &str, title: &str, tickets: &[CampaignTick
         lower.contains("merge queue") && lower.contains("never merge by hand"),
         "composed goal must say tickets land through the merge queue, never by hand"
     );
-    assert!(
-        goal.contains("@seam-reviewer"),
-        "composed goal must document @seam-reviewer whole-campaign audit rule"
-    );
+    if tickets.len() >= 2 {
+        assert!(
+            goal.contains("@seam-reviewer"),
+            "composed goal must document @seam-reviewer whole-campaign audit rule"
+        );
+    } else {
+        assert!(
+            !goal.contains("@seam-reviewer"),
+            "single-brief goal must omit @seam-reviewer whole-campaign audit rule"
+        );
+    }
     assert!(
         lower.contains("tracks") || lower.contains("plan.json"),
         "composed goal must reference live plan.json / tracks updates"
@@ -921,8 +932,12 @@ proptest! {
                 )
             })
             .collect();
-        // Chain t2 -> t1 so every case has at least one dependency edge
-        let deps = BTreeMap::from([(format!("b-{seed_tag}-1"), vec![format!("b-{seed_tag}-0")])]);
+        // Chain t2 -> t1 when n >= 2 so multi-ticket cases always carry a dependency edge
+        let deps = if n >= 2 {
+            BTreeMap::from([(format!("b-{seed_tag}-1"), vec![format!("b-{seed_tag}-0")])])
+        } else {
+            BTreeMap::new()
+        };
         let campaign = validate_and_build_campaign(&briefs, None, &deps).expect("valid campaign");
         let recomposed = compose_campaign_goal(&campaign.title, &campaign.tickets);
         prop_assert_eq!(&campaign.composed_goal, &recomposed);
@@ -1419,11 +1434,6 @@ async fn inv_c7_atomic_launch_group_success_conflict_and_fail_closed_rejections(
             404,
         ),
         ("0 briefs -> 400", json!({ "brief_ids": [] }), 400),
-        (
-            "1 brief -> 400",
-            json!({ "brief_ids": [rb_pending[0].id] }),
-            400,
-        ),
         (
             "17 briefs -> 400",
             json!({ "brief_ids": rb_pending.iter().map(|b| &b.id).collect::<Vec<_>>() }),

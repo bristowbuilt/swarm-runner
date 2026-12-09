@@ -1,3 +1,5 @@
+#[path = "advisor_mcp_batch.rs"]
+mod advisor_mcp_batch;
 #[path = "advisor_mcp_escalations.rs"]
 mod advisor_mcp_escalations;
 #[path = "advisor_mcp_github.rs"]
@@ -107,6 +109,7 @@ async fn handle_advisor_tool_call<E: TurnExecutor + 'static>(
         "escalate_to_user" => advisor_mcp_escalations::tool_escalate_to_user(hub, repo_id, &args),
         "raise_decision" => advisor_mcp_escalations::tool_raise_decision(hub, repo_id, &args),
         "swarm_control" => tool_swarm_control(hub, repo_id, &args),
+        "add_ticket_to_batch" => advisor_mcp_batch::tool_add_ticket_to_batch(hub, repo_id, &args),
         "impact_scan" => tool_impact_scan(hub, repo_id, &args),
         "dispatch_mechanic" => {
             advisor_mcp_mechanic::tool_dispatch_mechanic(hub, repo_id, &args).await
@@ -575,6 +578,7 @@ pub fn advisor_tool_definitions() -> Value {
                 "required": ["action"]
             }
         },
+        advisor_mcp_batch::add_ticket_to_batch_tool_definition(),
         impact_scan_tool_definition(),
         advisor_mcp_integrations::integrations_status_tool_definition()
     ]));

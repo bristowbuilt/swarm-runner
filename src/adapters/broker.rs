@@ -137,6 +137,8 @@ pub struct SwarmBroker {
     events: broadcast::Sender<BrokerEvent>,
     activity: Arc<Mutex<BTreeMap<String, VecDeque<ActivityEntry>>>>,
     watchdog_state: Arc<Mutex<broker_watchdog::WatchdogActivityState>>,
+    /// Serializes mid-run ticket adds, terminal `[done]` gate+post, and `plan.json` writes.
+    batch_lifecycle_lock: Arc<Mutex<()>>,
     repo_root: PathBuf,
     run_dir: PathBuf,
     project_config: ProjectConfig,
@@ -219,6 +221,7 @@ impl SwarmBroker {
                 watchdog_state: Arc::new(Mutex::new(
                     broker_watchdog::WatchdogActivityState::default(),
                 )),
+                batch_lifecycle_lock: Arc::new(Mutex::new(())),
                 repo_root,
                 run_dir,
                 project_config,
@@ -291,6 +294,7 @@ impl SwarmBroker {
                 watchdog_state: Arc::new(Mutex::new(
                     broker_watchdog::WatchdogActivityState::default(),
                 )),
+                batch_lifecycle_lock: Arc::new(Mutex::new(())),
                 repo_root,
                 run_dir,
                 project_config,
@@ -434,9 +438,28 @@ impl SwarmBroker {
         Ok(guard.get_meta("title")?)
     }
 
+    /// Acquires the broker's batch lifecycle mutex, serializing mid-run ticket adds against
+    /// concurrent adds, terminal `[done]` completion gates, and `plan.json` writes.
+    pub fn lock_batch_lifecycle(&self) -> Result<MutexGuard<'_, ()>, BrokerError> {
+        self.batch_lifecycle_lock
+            .lock()
+            .map_err(|err| BrokerError::LockPoisoned(err.to_string()))
+    }
+
     /// Coordinator-only update of `<run_dir>/plan.json` via atomic write-and-rename,
     /// broadcasting `BrokerEvent::PlanUpdated` to connected Web UI clients.
     pub fn set_plan(&self, actor: &MemberName, plan: SwarmPlan) -> Result<SwarmPlan, BrokerError> {
+        let guard = self.lock_batch_lifecycle()?;
+        self.set_plan_with_lock(actor, plan, &guard)
+    }
+
+    /// Same as [`Self::set_plan`] when the caller already holds [`Self::lock_batch_lifecycle`].
+    pub(crate) fn set_plan_with_lock(
+        &self,
+        actor: &MemberName,
+        plan: SwarmPlan,
+        _lifecycle_guard: &MutexGuard<'_, ()>,
+    ) -> Result<SwarmPlan, BrokerError> {
         authorize_set_plan(actor)?;
         let bytes = serde_json::to_vec_pretty(&plan)?;
         std::fs::create_dir_all(&self.run_dir)?;

@@ -153,8 +153,11 @@ async fn launch(
         .expect("hub"),
     );
     let reg = hub.register_repo(&repo).expect("register");
+    let brief = hub
+        .create_brief_proposal(&reg.id, "T7", "launch goal", &[], ProofTier::Stateful)
+        .expect("brief");
     let run = hub
-        .launch_swarm_direct(&reg.id, &reg, "T7", "launch goal", ProofTier::Stateful)
+        .launch_brief(&reg.id, &brief.id, None, None, None)
         .expect("launch");
     // The supervisor stores the goal before the coordinator's first turn; replace it after.
     rec.first_turn_of("coordinator").await;

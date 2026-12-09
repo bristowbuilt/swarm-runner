@@ -460,13 +460,14 @@ async fn resume_run_recovers_pending_advisor_escalations_via_failsafe()
         Arc::new(NoopExecutor),
     )?);
     let reg = hub.register_repo(&repo_dir)?;
-    let rec = hub.launch_swarm_direct(
+    let brief = hub.create_brief_proposal(
         &reg.id,
-        &reg,
         "Resume Escalation Recovery",
         "Verify PendingAdvisor recovery on resume",
+        &[],
         ProofTier::Stateful,
     )?;
+    let rec = hub.launch_brief(&reg.id, &brief.id, None, None, None)?;
     hub.shutdown_all_swarms();
     assert!(!hub.has_active_swarm(&reg.id));
 

@@ -42,12 +42,12 @@ use swarm_runner::adapters::hub_web::build_hub_router;
 use swarm_runner::core::advisor::{
     AttachmentPromptMeta, InterviewAnswer, InterviewOption, InterviewQuestion,
     MAX_ADVISOR_MEMORY_LINES, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_MESSAGE,
-    MAX_USER_MEMORY_LINES, SUPPORTED_IMAGE_MIMES, compose_swarm_goal, decode_base64,
-    derive_repo_id, encode_base64, format_attachment_context, format_interview_answers_message,
-    is_read_only_acp_tool_allowed, mime_to_extension, recommended_interview_answers,
-    sanitize_attachment_filename, sniff_image_mime, validate_advisor_message_submission,
-    validate_attachment_id, validate_brief_proposal, validate_image_attachment,
-    validate_interview_card, validate_memory_update,
+    MAX_USER_MEMORY_LINES, SUPPORTED_IMAGE_MIMES, decode_base64, derive_repo_id, encode_base64,
+    format_attachment_context, format_interview_answers_message, is_read_only_acp_tool_allowed,
+    mime_to_extension, recommended_interview_answers, sanitize_attachment_filename,
+    sniff_image_mime, validate_advisor_message_submission, validate_attachment_id,
+    validate_brief_proposal, validate_image_attachment, validate_interview_card,
+    validate_memory_update,
 };
 use swarm_runner::core::types::ProofTier;
 
@@ -314,11 +314,6 @@ fn inv_a3_interview_validation_and_formatting() {
     assert!(validate_brief_proposal("", "Valid goal").is_err());
     assert!(validate_brief_proposal("Valid title", "   ").is_err());
     assert!(validate_brief_proposal("Valid title", "Valid goal").is_ok());
-
-    let synthesized = compose_swarm_goal("OAuth", "Add OAuth login", &["Use PKCE".to_owned()]);
-    assert!(synthesized.contains("# OAuth"));
-    assert!(synthesized.contains("Add OAuth login"));
-    assert!(synthesized.contains("Use PKCE"));
 
     // Repo ID slug normalization and FNV-1a stability
     let messy = derive_repo_id("/tmp/___My---App__Repo___");

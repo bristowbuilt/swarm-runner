@@ -251,16 +251,22 @@ impl Harness {
     /// Registers the repo and launches a run in `mode`; returns (repo id, run id, broker).
     fn launch(&self, mode: WorkflowMode) -> (String, String, Arc<SwarmBroker>) {
         let repo = self.hub.register_repo(&self.repo_dir).unwrap();
-        let rec = self
+        let brief = self
             .hub
-            .launch_swarm_direct_with_mode(
+            .create_brief_proposal(
                 &repo.id,
-                &repo,
                 "Design loop",
                 "Polish the coach dashboard",
+                &[],
                 ProofTier::Stateful,
-                mode,
             )
+            .unwrap();
+        self.hub
+            .set_brief_workflow_mode(&repo.id, &brief.id, mode)
+            .unwrap();
+        let rec = self
+            .hub
+            .launch_brief(&repo.id, &brief.id, None, None, None)
             .unwrap();
         let broker = self.hub.active_swarm(&repo.id).unwrap().broker;
         (repo.id, rec.run_id, broker)

@@ -74,13 +74,23 @@ impl AdvisorStore {
         let mut updated = Vec::with_capacity(briefs.len());
         for brief in briefs {
             let mut next = brief.clone();
+            brief.title.trim().clone_into(&mut next.title);
+            brief.goal.trim().clone_into(&mut next.goal);
             next.status = BriefStatus::Launched;
             next.launched_run_id = Some(rec.run_id.clone());
+            let brief_tier_str = serde_json::to_string(&next.proof_tier)?;
             let changed = tx.execute(
                 "UPDATE brief_proposals
-                 SET status = ?1, launched_run_id = ?2
-                 WHERE id = ?3",
-                params![launched_status_str, rec.run_id, next.id],
+                 SET title = ?1, goal = ?2, proof_tier = ?3, status = ?4, launched_run_id = ?5
+                 WHERE id = ?6",
+                params![
+                    next.title,
+                    next.goal,
+                    brief_tier_str,
+                    launched_status_str,
+                    rec.run_id,
+                    next.id,
+                ],
             )?;
             if changed == 0 {
                 return Err(HubError::BriefNotFound(next.id));

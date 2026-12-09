@@ -78,6 +78,12 @@ pub enum HubError {
     #[error("self-update conflict: {0}")]
     SelfUpdateConflict(String),
 
+    #[error("{0}")]
+    BatchAddConflict(String),
+
+    #[error("{0}")]
+    BatchAddInvalid(String),
+
     #[error("self-update unavailable: {0}")]
     SelfUpdateInvalid(String),
 
@@ -137,6 +143,23 @@ pub struct RunRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub finished_at_utc: Option<String>,
     pub summary: String,
+}
+
+/// Summary returned when a pending brief is appended to a running Batch mid-run.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AddedBatchTicket {
+    pub run_id: String,
+    pub ticket_id: String,
+    pub brief_id: String,
+    pub title: String,
+    pub channel: String,
+    pub spec_id: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    pub notice_seq: crate::core::types::Seq,
+    pub ticket_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlap_notice: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -3,15 +3,24 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
+#[path = "campaign_append.rs"]
+mod campaign_append;
+
+pub use crate::core::path_overlap::{extract_brief_owned_paths, paths_overlap};
+pub use campaign_append::{
+    AddTicketRefusal, BatchRunPhase, ExistingTicketContext, RunningBatchContext,
+    format_mid_run_ticket_notice, validate_add_ticket_to_batch,
+};
+
 use crate::core::advisor::BriefProposal;
 use crate::core::error::CoreError;
 use crate::core::ticket::Ticket;
 use crate::core::types::{ChannelName, ProofTier, RoleId, WorkflowMode};
 
-/// Minimum number of briefs required to form a multi-ticket campaign.
-pub const MIN_CAMPAIGN_TICKETS: usize = 2;
+/// Minimum number of briefs required to form a Batch campaign.
+pub const MIN_CAMPAIGN_TICKETS: usize = 1;
 
-/// Maximum number of briefs allowed in a single multi-ticket campaign.
+/// Maximum number of briefs allowed in a single Batch campaign.
 pub const MAX_CAMPAIGN_TICKETS: usize = 16;
 
 /// A validated, deterministically indexed ticket inside a multi-ticket campaign.
@@ -40,7 +49,19 @@ pub struct CampaignTicket {
     pub depends_on: Vec<String>,
 }
 
-/// Validated multi-ticket campaign ready for atomic launch by the Hub.
+impl CampaignTicket {
+    /// Converts this campaign ticket into the broker's persisted `Ticket` record.
+    pub fn to_run_ticket(&self) -> Ticket {
+        Ticket::new(
+            &self.ticket_id,
+            &self.title,
+            self.workflow_mode,
+            self.depends_on.clone(),
+        )
+    }
+}
+
+/// Validated Batch campaign (1..=16 tickets) ready for atomic launch by the Hub.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidatedCampaign {
     pub title: String,
@@ -58,16 +79,53 @@ impl ValidatedCampaign {
     pub fn run_tickets(&self) -> Vec<Ticket> {
         self.tickets
             .iter()
-            .map(|t| {
-                Ticket::new(
-                    &t.ticket_id,
-                    &t.title,
-                    t.workflow_mode,
-                    t.depends_on.clone(),
-                )
-            })
+            .map(CampaignTicket::to_run_ticket)
             .collect()
     }
+}
+
+/// Builds a single validated `CampaignTicket` at 1-based `ordinal` (`t1`..`tn`).
+fn build_campaign_ticket(
+    ordinal: usize,
+    brief: &BriefProposal,
+    depends_on: Vec<String>,
+) -> Result<CampaignTicket, CoreError> {
+    if ordinal == 0 {
+        return Err(CoreError::InvalidConfig(
+            "ticket ordinal must be >= 1".into(),
+        ));
+    }
+    let (brief_id, title, goal) = (brief.id.trim(), brief.title.trim(), brief.goal.trim());
+    if brief_id.is_empty() {
+        return Err(CoreError::InvalidConfig(
+            "brief has an empty brief_id".into(),
+        ));
+    }
+    if title.is_empty() {
+        return Err(CoreError::InvalidConfig(format!(
+            "brief '{brief_id}' has an empty title"
+        )));
+    }
+    if goal.is_empty() {
+        return Err(CoreError::InvalidConfig(format!(
+            "brief '{brief_id}' has an empty goal"
+        )));
+    }
+    let ticket_id = format!("t{ordinal}");
+    let channel = build_ticket_channel(&ticket_id, title)?;
+    let spec_id = format!("campaign-{channel}");
+    Ok(CampaignTicket {
+        ticket_id,
+        brief_id: brief_id.to_owned(),
+        title: title.to_owned(),
+        goal: goal.to_owned(),
+        locked_decisions: brief.locked_decisions.clone(),
+        channel,
+        spec_id,
+        proof_tier: brief.proof_tier,
+        workflow_mode: brief.workflow_mode,
+        depends_on,
+    })
 }
 
 /// One run has one mode: the tickets' shared mode, else `standard`.
@@ -109,16 +167,6 @@ pub fn validate_and_build_campaign(
                 "duplicate brief_id '{brief_id}' in campaign"
             )));
         }
-        if brief.title.trim().is_empty() {
-            return Err(CoreError::InvalidConfig(format!(
-                "brief '{brief_id}' has an empty title"
-            )));
-        }
-        if brief.goal.trim().is_empty() {
-            return Err(CoreError::InvalidConfig(format!(
-                "brief '{brief_id}' has an empty goal"
-            )));
-        }
     }
 
     let resolved_adj = validate_dependency_dag(briefs.len(), &brief_to_idx, depends_on)?;
@@ -129,12 +177,6 @@ pub fn validate_and_build_campaign(
 
     let mut tickets = Vec::with_capacity(briefs.len());
     for (idx, brief) in briefs.iter().enumerate() {
-        let ordinal = idx + 1;
-        let ticket_id = format!("t{ordinal}");
-        let trimmed_title = brief.title.trim();
-        let trimmed_goal = brief.goal.trim();
-        let channel = build_ticket_channel(&ticket_id, trimmed_title)?;
-        let spec_id = format!("campaign-{channel}");
         let ticket_deps = resolved_adj
             .get(idx)
             .map(|deps| {
@@ -143,24 +185,13 @@ pub fn validate_and_build_campaign(
                     .collect()
             })
             .unwrap_or_default();
-
-        tickets.push(CampaignTicket {
-            ticket_id,
-            brief_id: brief.id.trim().to_owned(),
-            title: trimmed_title.to_owned(),
-            goal: trimmed_goal.to_owned(),
-            locked_decisions: brief.locked_decisions.clone(),
-            channel,
-            spec_id,
-            proof_tier: brief.proof_tier,
-            workflow_mode: brief.workflow_mode,
-            depends_on: ticket_deps,
-        });
+        tickets.push(build_campaign_ticket(idx + 1, brief, ticket_deps)?);
     }
 
     let first_title = tickets.first().map_or("", |t| t.title.as_str());
     let title = match title_override.map(str::trim).filter(|s| !s.is_empty()) {
         Some(custom) => custom.to_owned(),
+        None if tickets.len() == 1 => first_title.to_owned(),
         None => format!(
             "Batch ({} tickets): {first_title} + {} more",
             tickets.len(),
@@ -178,26 +209,31 @@ pub fn validate_and_build_campaign(
     })
 }
 
-/// Deterministically synthesizes the Coordinator boot goal for a multi-ticket campaign.
+/// Deterministically synthesizes the unified Coordinator boot goal for any Batch run (1..=16 tickets).
 pub fn compose_campaign_goal(title: &str, tickets: &[CampaignTicket]) -> String {
     let clean_title = title.trim();
     // The rules below name only roles and steps the run's mode has.
     let mode = shared_workflow_mode(tickets);
     let specs = mode.gates().pdd_specs;
+    let review = if specs {
+        "PDD verification"
+    } else {
+        "independent review"
+    };
     let mut out = String::new();
-    let _ = writeln!(out, "# Campaign: {clean_title}");
-    let _ = writeln!(out);
-    let _ = writeln!(
-        out,
-        "Coordinate all {} tickets in this run: in parallel, kept separate, with {}, merged into the root's branch one at a time.",
-        tickets.len(),
-        if specs {
-            "PDD verification"
-        } else {
-            "independent review"
-        }
-    );
-    let _ = writeln!(out);
+    let _ = writeln!(out, "# Campaign: {clean_title}\n");
+    if tickets.len() == 1 {
+        let _ = writeln!(
+            out,
+            "Coordinate the 1 ticket in this Batch run: kept in its own worktree, with {review}, merged into the root's branch through the merge queue (additional tickets may be added mid-run in parallel).\n"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Coordinate all {} tickets in this Batch run: in parallel, kept separate, with {review}, merged into the root's branch one at a time.\n",
+            tickets.len()
+        );
+    }
     let _ = writeln!(out, "## Tickets");
 
     for ticket in tickets {
@@ -207,77 +243,75 @@ pub fn compose_campaign_goal(title: &str, tickets: &[CampaignTicket]) -> String 
         } else {
             ticket.depends_on.join(", ")
         };
-        let _ = writeln!(out, "### {display_id} — {}", ticket.title.trim());
         let _ = writeln!(
             out,
-            "- Ticket ID: `{}` (brief_id: `{}`)",
-            ticket.ticket_id, ticket.brief_id
+            "### {display_id} — {}\n\
+             - Ticket ID: `{}` (brief_id: `{}`)\n\
+             - Channel: `#{}`\n\
+             - Spec ID: `{}`\n\
+             - Proof Tier: `{}`\n\
+             - Mode: `{}`\n\
+             - Depends On: {deps}\n\
+             - Goal: {}",
+            ticket.title.trim(),
+            ticket.ticket_id,
+            ticket.brief_id,
+            ticket.channel,
+            ticket.spec_id,
+            proof_tier_label(ticket.proof_tier),
+            ticket.workflow_mode.as_str(),
+            ticket.goal.trim(),
         );
-        let _ = writeln!(out, "- Channel: `#{}`", ticket.channel);
-        let _ = writeln!(out, "- Spec ID: `{}`", ticket.spec_id);
-        let _ = writeln!(
-            out,
-            "- Proof Tier: `{}`",
-            proof_tier_label(ticket.proof_tier)
-        );
-        let _ = writeln!(out, "- Mode: `{}`", ticket.workflow_mode.as_str());
-        let _ = writeln!(out, "- Depends On: {deps}");
-        let _ = writeln!(out, "- Goal: {}", ticket.goal.trim());
 
-        let non_empty_decisions: Vec<&str> = ticket
+        let decisions: Vec<&str> = ticket
             .locked_decisions
             .iter()
-            .map(String::as_str)
-            .map(str::trim)
+            .map(|d| d.trim())
             .filter(|d| !d.is_empty())
             .collect();
-        if non_empty_decisions.is_empty() {
-            let _ = writeln!(out, "- Locked Decisions: none");
+        if decisions.is_empty() {
+            let _ = writeln!(out, "- Locked Decisions: none\n");
         } else {
             let _ = writeln!(out, "- Locked Decisions:");
-            for decision in non_empty_decisions {
+            for decision in decisions {
                 let _ = writeln!(out, "  - {decision}");
             }
+            let _ = writeln!(out);
         }
-        let _ = writeln!(out);
     }
 
-    let _ = writeln!(out, "## Campaign rules");
-    let _ = writeln!(
-        out,
-        "1. Run `impact_scan` across all tickets first and give the builders disjoint `owned_paths`. Add one builder per ticket with `swarm{{action:\"add\", ticket:\"<id>\", ...}}`, in a `workspace:\"share\"` worktree; it owns that ticket's code, tests and rebases (no extra small builders, `integrator` or `test-fixer` workers). Tickets run in parallel, respecting `depends_on`."
-    );
-    if specs {
-        let _ = writeln!(
-            out,
-            "2. Keep each ticket's posts in its channel (`#t1-...` to `#tn-...`). Add one `@reviewer` per ticket with the same `ticket`: it audits that ticket's spec, which locks once it approves (a `@spec-challenger` is optional and never holds up the lock), and it signs off only that ticket's builders."
-        );
-        let _ = writeln!(
-            out,
-            "3. Keep the `tracks` in `plan.json` current as tickets move through `spec` -> `signoff` -> `building` -> `reviewing` -> `merged` or `blocked`."
-        );
+    let (rule2, rule3) = if specs {
+        (
+            "2. Keep each ticket's posts in its channel (`#t1-...` to `#tn-...`). Add one `@reviewer` per ticket with the same `ticket`: it audits that ticket's spec, which locks once it approves (a `@spec-challenger` is optional and never holds up the lock), and it signs off only that ticket's builders.",
+            "3. Keep the `tracks` in `plan.json` current as tickets move through `spec` -> `signoff` -> `building` -> `reviewing` -> `merged` or `blocked`.",
+        )
     } else {
-        let _ = writeln!(
-            out,
-            "2. Keep each ticket's posts in its channel (`#t1-...` to `#tn-...`). This mode has no spec step. Add one `@reviewer` per ticket with the same `ticket`: it reviews and signs off only that ticket's builders."
-        );
-        let _ = writeln!(
-            out,
-            "3. Keep the `tracks` in `plan.json` current as tickets move through `building` -> `reviewing` -> `merged` or `blocked`."
-        );
-    }
-    let _ = writeln!(
-        out,
-        "4. Tickets land one at a time through the merge queue: a reviewer's approval of a builder's commit merges exactly that commit, after the tickets it depends on. Never merge by hand. On a conflict the queue tells the builder to rebase and get signed off again; `swarm{{action:\"merge\"}}` shows what is merged, waiting or failed."
-    );
-    let auditor = if mode.allowed_roles().contains(&RoleId::SeamReviewer) {
-        "@seam-reviewer"
+        (
+            "2. Keep each ticket's posts in its channel (`#t1-...` to `#tn-...`). This mode has no spec step. Add one `@reviewer` per ticket with the same `ticket`: it reviews and signs off only that ticket's builders.",
+            "3. Keep the `tracks` in `plan.json` current as tickets move through `building` -> `reviewing` -> `merged` or `blocked`.",
+        )
+    };
+    let rule5 = if tickets.len() >= 2 {
+        let auditor = if mode.allowed_roles().contains(&RoleId::SeamReviewer) {
+            "@seam-reviewer"
+        } else {
+            "@reviewer"
+        };
+        format!(
+            "5. Once every ticket is merged, add one `{auditor}` + `@qa` audit of the whole campaign over `base..HEAD` (no `ticket`; they sign with `whole_run:true`), then run `run_check{{mode:\"full\"}}` on the final HEAD before the final `[done]`. The broker refuses `[done]` without that whole-run approval at HEAD."
+        )
     } else {
-        "@reviewer"
+        "5. Once the ticket is approved and merged, confirm `run_check{mode:\"full\"}` passes on the final HEAD before the final `[done]` (no extra whole-run review is needed unless another ticket is added mid-run)."
+            .to_owned()
     };
     let _ = writeln!(
         out,
-        "5. Once every ticket is merged, add one `{auditor}` + `@qa` audit of the whole campaign over `base..HEAD` (no `ticket`; they sign with `whole_run:true`), then run `run_check{{mode:\"full\"}}` on the final HEAD before the final `[done]`. The broker refuses `[done]` without that whole-run approval at HEAD."
+        "## Campaign rules\n\
+         1. Run `impact_scan` across all tickets first and give the builders disjoint `owned_paths`. Add one builder per ticket with `swarm{{action:\"add\", ticket:\"<id>\", ...}}`, in a `workspace:\"share\"` worktree; it owns that ticket's code, tests and rebases (no extra small builders, `integrator` or `test-fixer` workers). Tickets run in parallel, respecting `depends_on`.\n\
+         {rule2}\n\
+         {rule3}\n\
+         4. Tickets land one at a time through the merge queue: a reviewer's approval of a builder's commit merges exactly that commit, after the tickets it depends on. Never merge by hand. On a conflict the queue tells the builder to rebase and get signed off again; `swarm{{action:\"merge\"}}` shows what is merged, waiting or failed.\n\
+         {rule5}"
     );
 
     out
@@ -348,7 +382,7 @@ fn has_cycle_dfs(node: usize, adj: &[BTreeSet<usize>], color: &mut [u8]) -> bool
     false
 }
 
-fn build_ticket_channel(ticket_id: &str, title: &str) -> Result<String, CoreError> {
+pub(crate) fn build_ticket_channel(ticket_id: &str, title: &str) -> Result<String, CoreError> {
     let prefix = format!("{ticket_id}-");
     let max_slug_len = ChannelName::MAX_LEN.saturating_sub(prefix.len());
     let slug = slugify_ascii(title, max_slug_len);
@@ -413,67 +447,43 @@ mod tests {
     }
 
     #[test]
-    fn builds_valid_campaign_with_dag_elevation_and_slugs() -> Result<(), CoreError> {
-        let briefs = vec![
-            sample_brief("b1", "!!! ???", "Implement core", ProofTier::Contract),
-            sample_brief(
-                "b2",
-                "API Routes & Auth",
-                "Expose routes",
-                ProofTier::Formal,
-            ),
-            sample_brief("b3", "API Routes & Auth", "Polish UI", ProofTier::None),
+    fn validates_dag_slugs_bounds_and_solo_rules() -> Result<(), CoreError> {
+        let empty = BTreeMap::new();
+        let briefs = [
+            sample_brief("b1", "!!! ???", "Core", ProofTier::Contract),
+            sample_brief("b2", "API Routes & Auth", "Routes", ProofTier::Formal),
+            sample_brief("b3", "API Routes & Auth", "UI", ProofTier::None),
         ];
         let deps = BTreeMap::from([
-            ("b2".to_owned(), vec!["b1".to_owned()]),
-            (
-                "b3".to_owned(),
-                vec!["b2".to_owned(), "b1".to_owned(), "b1".to_owned()],
-            ),
+            ("b2".into(), vec!["b1".into()]),
+            ("b3".into(), vec!["b2".into(), "b1".into(), "b1".into()]),
         ]);
-
-        let campaign = validate_and_build_campaign(&briefs, None, &deps)?;
-        assert_eq!(campaign.title, "Batch (3 tickets): !!! ??? + 2 more");
-        assert_eq!(campaign.proof_tier, ProofTier::Formal);
-        assert_eq!(campaign.tickets.len(), 3);
-        assert_eq!(campaign.tickets[0].channel, "t1-ticket");
-        assert_eq!(campaign.tickets[1].channel, "t2-api-routes-auth");
-        assert_eq!(campaign.tickets[2].channel, "t3-api-routes-auth");
-        assert_eq!(campaign.tickets[0].depends_on, Vec::<String>::new());
-        assert_eq!(campaign.tickets[1].depends_on, vec!["t1"]);
-        assert_eq!(campaign.tickets[2].depends_on, vec!["t1", "t2"]);
+        let c = validate_and_build_campaign(&briefs, None, &deps)?;
+        assert_eq!(c.title, "Batch (3 tickets): !!! ??? + 2 more");
+        assert_eq!(c.proof_tier, ProofTier::Formal);
+        let ch: Vec<&str> = c.tickets.iter().map(|t| t.channel.as_str()).collect();
         assert_eq!(
-            campaign.composed_goal,
-            compose_campaign_goal(&campaign.title, &campaign.tickets)
+            ch,
+            vec!["t1-ticket", "t2-api-routes-auth", "t3-api-routes-auth"]
         );
-        Ok(())
-    }
+        assert_eq!(c.tickets[2].depends_on, vec!["t1", "t2"]);
+        assert_eq!(c.composed_goal, compose_campaign_goal(&c.title, &c.tickets));
 
-    #[test]
-    fn rejects_invalid_counts_duplicates_blank_fields_and_cycles() {
-        let empty = BTreeMap::new();
+        let solo = validate_and_build_campaign(
+            &[sample_brief("b1", "  Solo  ", "Goal", ProofTier::Contract)],
+            None,
+            &empty,
+        )?;
+        assert_eq!(solo.title, "Solo");
+        assert!(!solo.composed_goal.contains("whole_run:true"));
         assert!(validate_and_build_campaign(&[], None, &empty).is_err());
-
-        let one = vec![sample_brief("b1", "One", "Goal", ProofTier::Contract)];
-        assert!(validate_and_build_campaign(&one, None, &empty).is_err());
-
-        let blank_id = vec![
-            sample_brief("  ", "One", "Goal", ProofTier::Contract),
-            sample_brief("b2", "Two", "Goal", ProofTier::Contract),
-        ];
-        assert!(validate_and_build_campaign(&blank_id, None, &empty).is_err());
-
-        let pair = vec![
-            sample_brief("b1", "One", "Goal 1", ProofTier::Contract),
-            sample_brief("b2", "Two", "Goal 2", ProofTier::Stateful),
-        ];
         let cycle = BTreeMap::from([
-            ("b1".to_owned(), vec!["b2".to_owned()]),
-            ("b2".to_owned(), vec!["b1".to_owned()]),
+            ("b1".into(), vec!["b2".into()]),
+            ("b2".into(), vec!["b1".into()]),
         ]);
-        assert!(validate_and_build_campaign(&pair, None, &cycle).is_err());
-
-        let self_loop = BTreeMap::from([("b1".to_owned(), vec!["b1".to_owned()])]);
-        assert!(validate_and_build_campaign(&pair, None, &self_loop).is_err());
+        assert!(validate_and_build_campaign(&briefs[..2], None, &cycle).is_err());
+        let self_dep = BTreeMap::from([("b1".into(), vec!["b1".into()])]);
+        assert!(validate_and_build_campaign(&briefs[..2], None, &self_dep).is_err());
+        Ok(())
     }
 }

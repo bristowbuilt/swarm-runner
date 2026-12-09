@@ -294,35 +294,22 @@ impl AdvisorStore {
         Ok(brief)
     }
 
-    pub fn update_brief_launched(
+    pub fn mark_brief_launched(
         &self,
         brief_id: &str,
-        title: &str,
-        goal: &str,
-        proof_tier: ProofTier,
         run_id: &str,
     ) -> Result<BriefProposal, HubError> {
         let mut brief = self.get_brief_proposal(brief_id)?;
-        title.trim().clone_into(&mut brief.title);
-        goal.trim().clone_into(&mut brief.goal);
-        brief.proof_tier = proof_tier;
         brief.status = BriefStatus::Launched;
         brief.launched_run_id = Some(run_id.to_owned());
-        let tier_str = serde_json::to_string(&proof_tier)?;
         let status_str = serde_json::to_string(&brief.status)?;
-        self.conn.execute(
-            "UPDATE brief_proposals
-             SET title = ?1, goal = ?2, proof_tier = ?3, status = ?4, launched_run_id = ?5
-             WHERE id = ?6",
-            params![
-                brief.title,
-                brief.goal,
-                tier_str,
-                status_str,
-                run_id,
-                brief_id
-            ],
+        let changed = self.conn.execute(
+            "UPDATE brief_proposals SET status = ?1, launched_run_id = ?2 WHERE id = ?3",
+            params![status_str, run_id, brief_id],
         )?;
+        if changed == 0 {
+            return Err(HubError::BriefNotFound(brief_id.to_owned()));
+        }
         Ok(brief)
     }
 
