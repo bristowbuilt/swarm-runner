@@ -270,16 +270,13 @@ fn run_passing(c: &Ctx<'_>, sc: Option<&Path>, s: SpecIn<'_>) -> Result<PassOut,
 }
 
 fn run_falsify(c: &Ctx<'_>, (sp, cfg, bp, bb): FalsifyIn<'_>) -> Result<(bool, Option<String>), E> {
-    let (tmp, target) = match (bb, bp) {
+    let tmp = new_tmp("swarm-formal-falsify", c.2)?;
+    let (target, cfg_use) = match (bb, bp) {
         (None, None) => return Ok((false, None)),
-        (None, Some(p)) => (new_tmp("swarm-formal-falsify", c.2)?, p.to_path_buf()),
-        (Some(body), _) => {
-            let tmp = new_tmp("swarm-formal-falsify", c.2)?;
+        (None, Some(p)) if p.parent() == cfg.parent() => (p.to_path_buf(), cfg.to_path_buf()),
+        (body_opt, path_opt) => {
             let work = tmp.0.join("spec");
             fs::create_dir_all(&work)?;
-            let name = sp
-                .file_name()
-                .ok_or_else(|| E::VerificationFailed("no name".into()))?;
             if let Some(rd) = sp.parent().and_then(|d| fs::read_dir(d).ok()) {
                 for p in rd.flatten().map(|e| e.path()).filter(|p| p != sp) {
                     if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("tla")) {
@@ -287,14 +284,31 @@ fn run_falsify(c: &Ctx<'_>, (sp, cfg, bp, bb): FalsifyIn<'_>) -> Result<(bool, O
                     }
                 }
             }
-            let f = work.join(name);
-            fs::write(&f, body)?;
-            (tmp, f)
+            let cfg_name = cfg
+                .file_name()
+                .ok_or_else(|| E::VerificationFailed("no cfg name".into()))?;
+            let cfg_dest = work.join(cfg_name);
+            fs::copy(cfg, &cfg_dest)?;
+            let src = if body_opt.is_some() {
+                sp
+            } else {
+                path_opt.ok_or_else(|| E::VerificationFailed("no path".into()))?
+            };
+            let name = src
+                .file_name()
+                .ok_or_else(|| E::VerificationFailed("no name".into()))?;
+            let target = work.join(name);
+            if let Some(body) = body_opt {
+                fs::write(&target, body)?;
+            } else {
+                fs::copy(src, &target)?;
+            }
+            (target, cfg_dest)
         }
     };
     let meta = tmp.0.join("meta");
     fs::create_dir_all(&meta)?;
-    let (ok, code, txt) = run_tlc(c, &meta, cfg, &target, None)?;
+    let (ok, code, txt) = run_tlc(c, &meta, &cfg_use, &target, None)?;
     fs::write(c.3.join("falsification.out"), &txt)?;
     let st = cf::parse_tlc_output(&txt);
     let jvm = txt.contains("load main class") || txt.contains("NoClassDefFoundError");
