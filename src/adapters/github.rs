@@ -76,6 +76,7 @@ pub struct GitHubClient {
     token: String,
     hub_home: Option<PathBuf>,
     token_origin: GitHubTokenOrigin,
+    project_token_key: Option<String>,
     http: reqwest::Client,
 }
 
@@ -103,6 +104,7 @@ impl GitHubClient {
                 secret_key: None,
                 masked_hint,
             },
+            project_token_key: None,
             http,
         })
     }
@@ -125,6 +127,12 @@ impl GitHubClient {
     #[must_use]
     pub fn with_token_source(mut self, source: TokenSource) -> Self {
         self.token_origin.source = source;
+        self
+    }
+
+    #[must_use]
+    pub fn with_project_token_key(mut self, key: impl Into<String>) -> Self {
+        self.project_token_key = Some(key.into());
         self
     }
 
@@ -447,7 +455,7 @@ impl GitHubClient {
         reason = "PDD spec outline; builder implements repository capability probe"
     )]
     pub async fn probe_repo_permissions(&self, _o: &str, _r: &str) -> GitHubRepoProbeResult {
-        let _ = &self.token_origin;
+        let _ = (&self.token_origin, &self.project_token_key);
         todo!("probe repository visibility, issues, push, and PR permissions")
     }
 }

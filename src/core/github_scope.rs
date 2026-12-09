@@ -77,6 +77,7 @@ pub struct RepoProbeSignals {
     pub owner: String,
     pub repo: String,
     pub origin: GitHubTokenOrigin,
+    pub project_token_key: Option<String>,
     pub repo_status: u16,
     pub repo_private: Option<bool>,
     pub perm_pull: Option<bool>,
@@ -157,7 +158,8 @@ pub fn required_permission_for_endpoint(_method: &str, _suffix: &str) -> Option<
 }
 
 /// Formats an actionable 404 error when the resolved GitHub token cannot see a
-/// private repository (`owner/repo`), naming the repo and token origin.
+/// private repository (`owner/repo`), naming the repo, token origin, and how to fix it
+/// (grant access or set a per-project token, naming `project_token_key` when known).
 #[allow(
     clippy::todo,
     reason = "PDD spec outline; builder implements private-repo 404 scope error formatting"
@@ -166,9 +168,12 @@ pub fn format_repo_not_found_scope_error(
     _owner: &str,
     _repo: &str,
     _origin: &GitHubTokenOrigin,
+    _project_token_key: Option<&str>,
     _upstream_message: &str,
 ) -> String {
-    todo!("format actionable private-repo 404 error naming owner/repo and token origin")
+    todo!(
+        "format actionable private-repo 404 error naming owner/repo, token origin, grant-access fix, and optional project_token_key"
+    )
 }
 
 /// Formats an actionable 403 error naming the missing GitHub permission(s),

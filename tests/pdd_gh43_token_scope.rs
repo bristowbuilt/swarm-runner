@@ -18,8 +18,11 @@
 //!   `POST /github/pulls`) enforce remote auth, surface scope-aware diagnostics, and never leak
 //!   raw tokens.
 //! - INV-GH43-6: Advisor MCP GitHub tools (`github_list_issues`, `github_get_issue`) surface
-//!   private-repo token-scope 404 diagnostics (naming `<owner>/<repo>` and token origin) and
-//!   succeed once a per-project token grants access.
+//!   private-repo token-scope 404 diagnostics (naming `<owner>/<repo>`, token origin, fix action,
+//!   and per-project secret key) and succeed once a per-project token grants access.
+//! - INV-GH43-7: Settings Integrations UI (`ui/hub/js/14_settings_integrations.js`) passes
+//!   `repo_id` (or probes `/integrations/github/probe`) and renders `missing_permission_labels`
+//!   when permissions are missing.
 
 #![allow(
     clippy::unwrap_used,
@@ -439,7 +442,12 @@ async fn spawn_mock_github() -> (
     (addr, state, handle)
 }
 
-fn assert_explains_private_repo_404(msg: &str, owner_repo: &str, expected_source_word: &str) {
+fn assert_explains_private_repo_404(
+    msg: &str,
+    owner_repo: &str,
+    expected_source_word: &str,
+    expected_project_key: Option<&str>,
+) {
     let lower = msg.to_ascii_lowercase();
     assert!(
         msg.contains(owner_repo),
@@ -450,14 +458,29 @@ fn assert_explains_private_repo_404(msg: &str, owner_repo: &str, expected_source
             && (lower.contains("private")
                 || lower.contains("can't see")
                 || lower.contains("cannot see")
-                || lower.contains("no access")
-                || lower.contains("access")),
+                || lower.contains("no access")),
         "404 error must explain private-repo token visibility instead of plain 'not found', got: {msg}"
     );
     assert!(
         lower.contains(&expected_source_word.to_ascii_lowercase()),
         "404 error must surface token source '{expected_source_word}', got: {msg}"
     );
+    let has_grant_fix =
+        lower.contains("add access") || lower.contains("grant access") || lower.contains("grant");
+    let has_project_token_fix = lower.contains("set a token")
+        || lower.contains("project token")
+        || lower.contains("token for this project")
+        || (lower.contains("set") && lower.contains("token"));
+    assert!(
+        has_grant_fix && has_project_token_fix,
+        "404 error must tell the user how to fix it (add/grant access or set a project token), got: {msg}"
+    );
+    if let Some(key) = expected_project_key {
+        assert!(
+            msg.contains(key),
+            "404 error must name per-project vault secret key '{key}' so the user knows what to set, got: {msg}"
+        );
+    }
 }
 
 #[test]
@@ -575,11 +598,31 @@ proptest! {
         prop_assert!(!desc.trim().is_empty());
         prop_assert!(desc.contains("ghp...9999"));
 
-        let e404 = format_repo_not_found_scope_error(&owner, &repo, &origin, "Not Found");
+        let project_key = repo_github_token_secret_key(&format!("{owner}-{repo}"));
+        let e404 = format_repo_not_found_scope_error(
+            &owner,
+            &repo,
+            &origin,
+            Some(project_key.as_str()),
+            "Not Found",
+        );
+        let e404_lower = e404.to_ascii_lowercase();
         prop_assert!(e404.contains(&slug));
         prop_assert!(e404.contains("404"));
         prop_assert!(e404.contains(&desc));
-        prop_assert!(e404.to_ascii_lowercase().contains("private"));
+        prop_assert!(e404_lower.contains("private"));
+        prop_assert!(e404.contains(&project_key));
+        prop_assert!(
+            e404_lower.contains("add access")
+                || e404_lower.contains("grant access")
+                || e404_lower.contains("grant")
+        );
+        prop_assert!(
+            e404_lower.contains("set a token")
+                || e404_lower.contains("project token")
+                || e404_lower.contains("token for this project")
+                || (e404_lower.contains("set") && e404_lower.contains("token"))
+        );
 
         let e403_pr = format_forbidden_scope_error(
             "POST",
@@ -635,6 +678,7 @@ proptest! {
         } else {
             None
         };
+        let project_key = repo_github_token_secret_key("repo-prop");
         let signals = RepoProbeSignals {
             owner: "acme".to_owned(),
             repo: "private-app".to_owned(),
@@ -643,6 +687,7 @@ proptest! {
                 secret_key: (source != TokenSource::GhCli).then(|| "GITHUB_TOKEN".to_owned()),
                 masked_hint: Some("ghp...1234".to_owned()),
             },
+            project_token_key: Some(project_key.clone()),
             repo_status,
             repo_private: Some(repo_private),
             perm_pull: Some(repo_status == 200),
@@ -681,8 +726,15 @@ proptest! {
             prop_assert_eq!(res.can_open_pr, CapabilityStatus::Denied);
             prop_assert!(res.missing_permissions.contains(&GitHubPermission::ContentsRead));
             let err = res.error.as_deref().unwrap_or("");
+            let err_lower = err.to_ascii_lowercase();
             prop_assert!(err.contains("acme/private-app"));
             prop_assert!(err.contains("404"));
+            prop_assert!(err.contains(&project_key));
+            prop_assert!(
+                err_lower.contains("add access")
+                    || err_lower.contains("grant access")
+                    || err_lower.contains("grant")
+            );
         } else if repo_status == 200 {
             prop_assert!(res.repo_accessible);
             prop_assert_eq!(res.can_read_repo, CapabilityStatus::Allowed);
@@ -721,7 +773,8 @@ async fn inv_gh43_2_client_distinguishes_private_404_real_404_and_pr_403_scope()
     };
     let other_cli = GitHubClient::new(ep.clone(), TOK_OTHER_REPO)
         .unwrap()
-        .with_token_origin(other_origin);
+        .with_token_origin(other_origin)
+        .with_project_token_key("GITHUB_TOKEN_DEMO_PROJ");
 
     let err_list = other_cli
         .list_issues("acme", "private-app", Some("open"))
@@ -730,7 +783,12 @@ async fn inv_gh43_2_client_distinguishes_private_404_real_404_and_pr_403_scope()
     assert!(matches!(err_list, GitHubError::NotFound(_)));
     let list_msg = err_list.to_string();
     assert!(!list_msg.contains(TOK_OTHER_REPO), "raw token leaked!");
-    assert_explains_private_repo_404(&list_msg, "acme/private-app", "vault");
+    assert_explains_private_repo_404(
+        &list_msg,
+        "acme/private-app",
+        "vault",
+        Some("GITHUB_TOKEN_DEMO_PROJ"),
+    );
 
     let err_get = other_cli
         .get_issue("acme", "private-app", 1)
@@ -739,7 +797,12 @@ async fn inv_gh43_2_client_distinguishes_private_404_real_404_and_pr_403_scope()
     assert!(matches!(err_get, GitHubError::NotFound(_)));
     let get_msg = err_get.to_string();
     assert!(!get_msg.contains(TOK_OTHER_REPO), "raw token leaked!");
-    assert_explains_private_repo_404(&get_msg, "acme/private-app", "vault");
+    assert_explains_private_repo_404(
+        &get_msg,
+        "acme/private-app",
+        "vault",
+        Some("GITHUB_TOKEN_DEMO_PROJ"),
+    );
 
     // 2. Token WITH repo access querying non-existent issue #999: must NOT falsely claim token can't see repo.
     let full_origin = GitHubTokenOrigin {
@@ -757,7 +820,10 @@ async fn inv_gh43_2_client_distinguishes_private_404_real_404_and_pr_403_scope()
     assert!(matches!(err_missing_item, GitHubError::NotFound(_)));
     let item_msg = err_missing_item.to_string().to_ascii_lowercase();
     assert!(
-        !item_msg.contains("private repos return 404") && !item_msg.contains("can't see"),
+        !item_msg.contains("private")
+            && !item_msg.contains("can't see")
+            && !item_msg.contains("cannot see")
+            && !item_msg.contains("no access"),
         "genuine missing issue on accessible repo must not claim token can't see repo: {item_msg}"
     );
 
@@ -837,6 +903,7 @@ async fn inv_gh43_3_probe_detects_missing_scopes_without_creating_prs_or_issues(
     let p_other = GitHubClient::new(ep.clone(), TOK_OTHER_REPO)
         .unwrap()
         .with_token_source(TokenSource::Vault)
+        .with_project_token_key("GITHUB_TOKEN_DEMO_PROJ")
         .probe_repo_permissions("acme", "private-app")
         .await;
     assert!(!p_other.ok && !p_other.repo_accessible);
@@ -849,6 +916,7 @@ async fn inv_gh43_3_probe_detects_missing_scopes_without_creating_prs_or_issues(
         p_other.error.as_deref().unwrap_or(""),
         "acme/private-app",
         "vault",
+        Some("GITHUB_TOKEN_DEMO_PROJ"),
     );
 
     // B. Fine-grained read-only PAT: missing Contents: write, Issues: write, Pull requests: write.
@@ -1019,10 +1087,11 @@ async fn inv_gh43_5_6_hub_http_probe_test_pr_errors_and_advisor_mcp() {
     let hub = Arc::new(SwarmHub::open(home.clone(), Arc::new(NoopExec)).unwrap());
     hub.set_integration_endpoints(ep);
     let reg = hub.register_repo(&repo_dir).unwrap();
+    let repo_key = repo_github_token_secret_key(&reg.id);
     let app = build_hub_router(Arc::clone(&hub));
     let lo = HubCli(&app, IpAddr::V4(Ipv4Addr::LOCALHOST), "127.0.0.1:7742");
 
-    // 1. Dedicated repo probe route reports inaccessible private repo (404) with token source.
+    // 1. Dedicated repo probe route reports inaccessible private repo (404) with token source and fix key.
     let probe_url = format!("/api/repos/{}/integrations/github/probe", reg.id);
     let (sc, pv, raw) = lo.req("POST", &probe_url, None, "").await;
     assert_eq!(sc, StatusCode::OK, "probe route failed: {raw}");
@@ -1034,6 +1103,7 @@ async fn inv_gh43_5_6_hub_http_probe_test_pr_errors_and_advisor_mcp() {
         pv["error"].as_str().unwrap_or(""),
         "acme/private-app",
         "vault",
+        Some(repo_key.as_str()),
     );
 
     // 2. Settings `POST /api/settings/integrations/github/test` with `{"repo_id": ...}` attaches `repo_probe`.
@@ -1053,8 +1123,14 @@ async fn inv_gh43_5_6_hub_http_probe_test_pr_errors_and_advisor_mcp() {
     assert_eq!(tv["repo_probe"]["repo_accessible"], json!(false));
     assert_eq!(tv["repo_probe"]["owner"], json!("acme"));
     assert_eq!(tv["repo_probe"]["repo"], json!("private-app"));
+    assert_explains_private_repo_404(
+        tv["repo_probe"]["error"].as_str().unwrap_or(""),
+        "acme/private-app",
+        "vault",
+        Some(repo_key.as_str()),
+    );
 
-    // 3. `/api/repos/{id}/github/issues` returns 404 explaining private-repo token scope, not misleading "Not Found".
+    // 3. `/api/repos/{id}/github/issues` returns 404 explaining private-repo token scope and fix key.
     let issues_url = format!("/api/repos/{}/github/issues", reg.id);
     let (sc, iv, raw) = lo.req("GET", &issues_url, None, "").await;
     assert_eq!(sc, StatusCode::NOT_FOUND, "expected 404: {raw}");
@@ -1063,9 +1139,10 @@ async fn inv_gh43_5_6_hub_http_probe_test_pr_errors_and_advisor_mcp() {
         iv["error"].as_str().unwrap_or(""),
         "acme/private-app",
         "vault",
+        Some(repo_key.as_str()),
     );
 
-    // 4. Advisor MCP `github_list_issues` and `github_get_issue` surface private-repo token-scope 404.
+    // 4. Advisor MCP `github_list_issues` and `github_get_issue` surface private-repo token-scope 404 + fix key.
     let adv_tok = hub.advisor_token(&reg.id).unwrap();
     let mcp_url = format!("/advisor-mcp/{}", reg.id);
     for (tool, args) in [
@@ -1080,7 +1157,7 @@ async fn inv_gh43_5_6_hub_http_probe_test_pr_errors_and_advisor_mcp() {
         assert!(!mraw.contains(TOK_OTHER_REPO), "raw token leaked via MCP!");
         assert_eq!(mv["result"]["isError"], json!(true));
         let txt = mv["result"]["content"][0]["text"].as_str().unwrap_or("");
-        assert_explains_private_repo_404(txt, "acme/private-app", "vault");
+        assert_explains_private_repo_404(txt, "acme/private-app", "vault", Some(repo_key.as_str()));
     }
 
     // 5. Switch Hub token to `TOK_FG_PUSH_NO_PR` (#30): probe names `Pull requests: write`, `POST /pulls` returns 403 naming it.
@@ -1115,7 +1192,6 @@ async fn inv_gh43_5_6_hub_http_probe_test_pr_errors_and_advisor_mcp() {
 
     // 6. Set a per-project token override while Hub-wide token stays broken (`TOK_OTHER_REPO`).
     set_secret(&home, "GITHUB_TOKEN", TOK_OTHER_REPO).unwrap();
-    let repo_key = repo_github_token_secret_key(&reg.id);
     set_secret(&home, &repo_key, TOK_FG_FULL).unwrap();
 
     let (sc, pv3, raw3) = lo.req("POST", &probe_url, None, "").await;
@@ -1162,4 +1238,120 @@ async fn inv_gh43_5_6_hub_http_probe_test_pr_errors_and_advisor_mcp() {
     assert_eq!(sc_rem, StatusCode::UNAUTHORIZED);
 
     srv.abort();
+}
+
+#[test]
+fn inv_gh43_7_settings_ui_sends_repo_id_and_renders_missing_permissions() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let js_path = root.join("ui/hub/js/14_settings_integrations.js");
+    assert!(js_path.is_file(), "missing {}", js_path.display());
+
+    // 1. Valid JS syntax.
+    let syntax = Command::new("node")
+        .arg("--check")
+        .arg(&js_path)
+        .output()
+        .expect("run node --check (node must be on PATH)");
+    assert!(
+        syntax.status.success(),
+        "14_settings_integrations.js failed node --check:\n{}",
+        String::from_utf8_lossy(&syntax.stderr)
+    );
+
+    // 2. Execute Settings Integrations JS behaviorally with mocked Hub API responses:
+    //    - Must send `repo_id` when testing GitHub (or call `/integrations/github/probe`)
+    //    - Must render `missing_permission_labels` into `#spane-integrations`.
+    let harness = r#"
+const fs = require('fs');
+const vm = require('vm');
+const jsPath = process.argv[1];
+const code = fs.readFileSync(jsPath, 'utf8');
+
+const pane = { innerHTML: '', addEventListener() {} };
+const modal = { classList: { contains: () => true } };
+const calls = [];
+const probePayload = {
+  ok: false,
+  owner: 'acme',
+  repo: 'private-app',
+  source: 'vault',
+  secret_key: 'GITHUB_TOKEN',
+  masked_hint: 'ghp...1234',
+  repo_accessible: true,
+  can_read_repo: 'allowed',
+  can_read_issues: 'allowed',
+  can_write_issues: 'denied',
+  can_push: 'denied',
+  can_open_pr: 'denied',
+  missing_permissions: ['contents_write', 'issues_write', 'pull_requests_write'],
+  missing_permission_labels: ['Contents: write', 'Issues: write', 'Pull requests: write'],
+  summary: 'Missing permissions for acme/private-app',
+  error: 'Token lacks Contents: write, Issues: write, Pull requests: write'
+};
+
+global.repos = [{ id: 'repo-gh43', name: 'private-app' }];
+global.selectedRepoId = 'repo-gh43';
+global.settingsTab = 'integrations';
+global.secretBusyKeys = new Set();
+global.$ = (id) => (id === 'spane-integrations' ? pane : id === 'settings-modal' ? modal : null);
+global.esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+global.toast = () => {};
+global.saveSecretKey = async () => true;
+global.deleteSecretKey = async () => true;
+global.apiFetch = async (url, opts = {}) => {
+  calls.push({ url, method: opts.method || 'GET', body: opts.body || '' });
+  if (url === '/api/settings/integrations') {
+    return { ok: true, json: async () => ({ github: { configured: true, source: 'vault', masked_hint: 'ghp...1234' }, linear: { configured: false, source: 'none' }, gh_cli_available: true }) };
+  }
+  if (url === '/api/repos/repo-gh43/integrations') {
+    return { ok: true, json: async () => ({ github: { owner: 'acme', repo: 'private-app', pr_per_swarm: true, draft_pr_default: true, base_branch: 'main', auto_detected: true }, linear: null }) };
+  }
+  if (url === '/api/settings/integrations/github/test') {
+    return { ok: true, json: async () => ({ ok: true, login: 'octo-owner', name: 'Octo', source: 'vault', repo_probe: probePayload }) };
+  }
+  if (url === '/api/repos/repo-gh43/integrations/github/probe') {
+    return { ok: true, json: async () => probePayload };
+  }
+  return { ok: false, status: 404, json: async () => ({ error: 'not mocked' }) };
+};
+
+vm.runInThisContext(code, { filename: jsPath });
+
+(async () => {
+  await loadIntegrationsSettings({ repoId: 'repo-gh43' });
+  await testGitHubIntegration();
+  const sentRepoId = calls.some((c) => {
+    if (c.url === '/api/repos/repo-gh43/integrations/github/probe') return true;
+    if (c.url === '/api/settings/integrations/github/test' && c.body) {
+      try { return JSON.parse(c.body).repo_id === 'repo-gh43'; } catch (_) { return false; }
+    }
+    return false;
+  });
+  const html = pane.innerHTML || '';
+  const missing = ['Contents: write', 'Issues: write', 'Pull requests: write'].filter((lbl) => !html.includes(lbl));
+  if (!sentRepoId) {
+    console.error('SETTINGS_UI_MISSING_REPO_ID_OR_PROBE:', JSON.stringify(calls));
+    process.exit(2);
+  }
+  if (missing.length > 0) {
+    console.error('SETTINGS_UI_MISSING_PERMISSION_LABELS:', JSON.stringify(missing));
+    process.exit(3);
+  }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"#;
+
+    let out = Command::new("node")
+        .args(["-e", harness])
+        .arg(&js_path)
+        .output()
+        .expect("execute Settings Integrations UI harness via node");
+    assert!(
+        out.status.success(),
+        "Settings Integrations UI must send repo_id/probe and render missing_permission_labels:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
 }
