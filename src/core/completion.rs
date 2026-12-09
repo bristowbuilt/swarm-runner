@@ -1004,7 +1004,7 @@ mod tests {
             changed_files_count: 1,
             has_builders: true,
             builders: &[],
-            tickets: 1,
+            tickets: &[],
             specs,
             ledger,
             frontend_ui_active: false,

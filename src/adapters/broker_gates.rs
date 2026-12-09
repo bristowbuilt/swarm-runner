@@ -13,9 +13,9 @@ use crate::core::board::{BoardPost, MemberRecord};
 use crate::core::check_mode::CheckMode;
 use crate::core::completion::{
     BuilderTip, CompletionGateContext, CompletionGateResult, PddVerificationUpdate, QaSignOff,
-    SafetyProof, SpecCommandOutcome, TicketGateStatus, VerificationLedger,
-    apply_pdd_verification, approved_commits, classify_command_outcome, evaluate_completion_gate,
-    is_independent_qa_role, validate_safety_proofs,
+    SafetyProof, SpecCommandOutcome, TicketGateStatus, VerificationLedger, apply_pdd_verification,
+    approved_commits, classify_command_outcome, evaluate_completion_gate, is_independent_qa_role,
+    validate_safety_proofs,
 };
 use crate::core::error::CoreError;
 use crate::core::formal::FormalCheckRun;
