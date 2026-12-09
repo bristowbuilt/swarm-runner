@@ -37,8 +37,8 @@ Each feature file begins with an H1 title and one paragraph describing the user-
 
 ## Features
 
-- [01 Craft playbooks](./01-craft-playbooks.md) covers 3-tier playbook resolution, role/proof-tier prompt composition via `swarm-runner render-prompt`, and `QuickFix`/`None`/`Scout`/`Mechanic` exclusion.
-- [02 Step-4 safety proofs](./02-step4-safety-proofs.md) covers `pdd{action:"record_signoff"}` Step-4 validation, fail-closed `safety_proof_required` blocking, and gate clearance.
-- [03 Verification pack runner](./03-verification-pack-runner.md) covers `run_verification_pack` lifecycle execution, security guards, isolated `--state-dir`, surviving `--evidence-dir`, `git_clean`, unconditional `down`, and `0` leaked processes.
-- [04 Formal verifier and TLC](./04-formal-verifier-and-tlc.md) covers `doctor --json` formal tool probes, `formal-verifier` role separation, real TLC model checking, Mermaid export, and broken-variant falsification.
-- [05 Board and Hub UI](./05-board-and-hub-ui.md) covers live `GET /board` verification fields, live Hub UI `GET /` `INV-A7` compliance, and `renderVerificationSection` inline `<svg>`, Step-4 table, and pack feature rendering.
+- [01 Craft playbooks](./01-craft-playbooks.md) covers 3-tier playbook resolution, role/proof-tier prompt composition via `swarm-runner render-prompt`, and `QuickFix`/`None`/`Scout`/`Mechanic`/`Helper` exclusion.
+- [02 Step-4 safety proofs](./02-step4-safety-proofs.md) covers `pdd{action:"record_signoff"}` Step-4 validation, fail-closed `safety_proof_required` blocking, standing multi-verifier preservation & rejection reset (`QuickFix` exempt), and gate clearance.
+- [03 Verification pack runner](./03-verification-pack-runner.md) covers `run_verification_pack` lifecycle execution, security guards, stale `summary.json` clearing, daemon-FD non-hang, isolated `--state-dir`, surviving `--evidence-dir`, `git_clean`, unconditional `down`, and `0` leaked processes.
+- [04 Formal verifier and TLC](./04-formal-verifier-and-tlc.md) covers `doctor --json` formal tool probes (optional `statechart` w/ DOT fallback), `formal-verifier` role separation & `whole_run` signoff, concurrent TLC model checking, Mermaid export, and broken-variant falsification.
+- [05 Board and Hub UI](./05-board-and-hub-ui.md) covers live `GET /board` verification fields, live Hub UI `GET /` `INV-A7` compliance, and `renderVerificationSection` inline `<svg>`, `Passed`/`Failed` pill gating, Step-4 table, and pack feature rendering.

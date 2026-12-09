@@ -3,12 +3,13 @@
  * Formal TLA+ state machine for swarm-runner's Milestone 1 + 2 completion
  * verification gates in Standard workflow mode (Contract, Stateful, Formal).
  *
- * Grounded in (sync commit c6a6c2b):
+ * Grounded in (sync commit a51e424):
  *   - src/core/types.rs        (ProofTier, WorkflowMode::gates)
  *   - src/core/check_mode.rs   (evaluate_full_check_verdict, CheckGateVerdict)
  *   - src/core/completion.rs   (evaluate_completion_gate, evaluate_check_gate,
  *                               evaluate_pdd_gate, evaluate_verification_pack_gate,
  *                               evaluate_formal_gate, evaluate_signoff_gate,
+ *                               standing_whole_run_safety_proofs,
  *                               evaluate_step4_safety_proofs, has_passing_step4_proof,
  *                               latest_word, MIN_GATE_OVERRIDE_LEN)
  *   - src/core/verify_pack.rs  (VerificationPackRun::satisfies_gate, evaluate_pack_runs)
@@ -139,14 +140,15 @@ RunFullCheck ==
                    formal_head, formal_falsified,
                    override_recorded, closed>>
 
-\* Independent verifier records whole-run approval on HEAD WITHOUT a passing Step-4 safety proof.
-\* Supersedes any earlier sign-off on the same commit via latest_word (completion.rs).
+\* Independent verifier records whole-run approval on HEAD WITHOUT a passing Step-4 safety proof
+\* when no approval currently stands on HEAD; standing Step-4 proofs from an earlier verifier on
+\* HEAD remain intact across subsequent approvals until RejectWholeRun clears them.
 RecordWholeRunNoStep4 ==
     /\ ~closed
     /\ proof_tier \in ActiveTiers
     /\ pdd_ok \in {"locked", "verified"}
     /\ (head = 1 => check_head = 1)
-    /\ ~(signoff_head = head /\ ~signoff_has_step4)
+    /\ signoff_head < head
     /\ signoff_head' = head
     /\ signoff_has_step4' = FALSE
     /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok,
@@ -164,6 +166,20 @@ RecordWholeRunWithStep4 ==
     /\ ~(signoff_head = head /\ signoff_has_step4)
     /\ signoff_head' = head
     /\ signoff_has_step4' = TRUE
+    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok,
+                   pack_head, pack_clean,
+                   formal_head, formal_falsified,
+                   override_recorded, closed>>
+
+\* Independent verifier records a whole-run rejection (approved = FALSE) on HEAD, resetting
+\* prior standing approvals and Step-4 proofs (standing_whole_run_safety_proofs).
+RejectWholeRun ==
+    /\ ~closed
+    /\ proof_tier \in ActiveTiers
+    /\ pdd_ok \in {"locked", "verified"}
+    /\ signoff_head = head
+    /\ signoff_head' = 0
+    /\ signoff_has_step4' = FALSE
     /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok,
                    pack_head, pack_clean,
                    formal_head, formal_falsified,
@@ -292,6 +308,7 @@ Next ==
     \/ RunFullCheck
     \/ RecordWholeRunNoStep4
     \/ RecordWholeRunWithStep4
+    \/ RejectWholeRun
     \/ RunVerifyPackDirtyOrLeak
     \/ RunVerifyPackClean
     \/ RunFormalUnfalsified

@@ -5,7 +5,7 @@ description: "Formally verify swarm-runner's Milestone 1 + 2 completion verifica
 
 # Formal Verification: swarm-runner Completion Gates
 
-**Sync commit:** `c6a6c2b`
+**Sync commit:** `a51e424`
 **Tool:** TLA+ with TLC (`tlc2.TLC`, verified on TLC 2.19 / Java 21) — chosen because the highest-cost bugs in `swarm-runner`'s verification gate are state-order interleavings: late commits landing on `HEAD` after earlier checks passed, later failing/unclean re-runs superseding earlier passing evidence, missing Step-4 safety proofs on whole-run sign-offs, unclean pack teardowns or process leaks slipping past `Stateful`/`Formal`, or unfalsified TLA+ models closing a `Formal` run.
 **Model files (this directory):**
 - `SwarmVerificationGates.tla` — TLA+ state machine grounded in `src/core/{types,check_mode,completion,verify_pack,formal}.rs` and `src/adapters/broker_gates.rs`
@@ -27,7 +27,7 @@ Read every TLC result with the `/statechart` skill so invariant violations appea
 
 ## Code Coverage Map
 
-Every variable, action, and invariant in `SwarmVerificationGates.tla` corresponds to concrete code at sync commit `c6a6c2b`:
+Every variable, action, and invariant in `SwarmVerificationGates.tla` corresponds to concrete code at sync commit `a51e424`:
 
 | Repo File | Lines / Symbols | TLA+ Mapping |
 | --- | --- | --- |
@@ -38,17 +38,18 @@ Every variable, action, and invariant in `SwarmVerificationGates.tla` correspond
 | `src/core/completion.rs` | `L326-L372` (`evaluate_check_gate`), `L446-L458` (`latest_word`) | `check_head = head`, `signoff_head = head`, latest-word superseding |
 | `src/core/completion.rs` | `L504-L546` (`evaluate_verification_pack_gate`) | `NeedsPack => (pack_head = head /\ pack_clean)`, `PackRequiresCleanTeardownAndHead` |
 | `src/core/completion.rs` | `L548-L577` (`evaluate_formal_gate`) | `NeedsFormal => (formal_head = head /\ formal_falsified)`, `FormalRequiresFalsificationAndHead` |
-| `src/core/completion.rs` | `L579-L706` (`evaluate_step4_safety_proofs`, `evaluate_signoff_gate`) | `NeedsStep4 => signoff_has_step4`, `Step4RequiredOnWholeRun` |
-| `src/core/completion.rs` | `L728-L822` (`evaluate_pdd_gate`) | `pdd_ok`, `LockPdd`, `VerifyPdd` |
+| `src/core/completion.rs` | `L582-L602` (`standing_whole_run_safety_proofs`) | Multi-verifier Step-4 preservation across approvals until `RejectWholeRun` |
+| `src/core/completion.rs` | `L604-L731` (`evaluate_step4_safety_proofs`, `evaluate_signoff_gate`) | `NeedsStep4 => signoff_has_step4`, `RejectWholeRun`, `Step4RequiredOnWholeRun` |
+| `src/core/completion.rs` | `L753-L847` (`evaluate_pdd_gate`) | `pdd_ok`, `LockPdd`, `VerifyPdd` |
 | `src/core/verify_pack.rs` | `L32-L61` (`VerificationPackRun::satisfies_gate`), `L191-L226` (`evaluate_pack_runs`) | `pack_head`, `pack_clean`, `RunVerifyPackClean`, `RunVerifyPackDirtyOrLeak` |
 | `src/core/formal.rs` | `L11-L50` (`FormalCheckRun::is_passing`), `L163-L186` (`evaluate_formal_runs`) | `formal_head`, `formal_falsified`, `RunFormalFalsified`, `RunFormalUnfalsified` |
 | `src/adapters/broker_gates.rs` | `L130-L174` (`update_verification_ledger`, `record_check_outcome`) | Atomic ledger update, `RunFullCheck` |
 | `src/adapters/broker_gates.rs` | `L224-L277` (`record_pdd_verification_in`) | `VerifyPdd` |
-| `src/adapters/broker_gates.rs` | `L336-L417` (`record_signoff_with_proofs`) | `RecordWholeRunNoStep4`, `RecordWholeRunWithStep4` |
+| `src/adapters/broker_gates.rs` | `L336-L417` (`record_signoff_with_proofs`) | `RecordWholeRunNoStep4`, `RecordWholeRunWithStep4`, `RejectWholeRun` |
 | `src/adapters/broker_gates.rs` | `L420-L438` (`record_verification_pack_run`, `record_formal_check_run`) | `RunVerifyPack*`, `RunFormal*` |
 | `src/adapters/broker_gates.rs` | `L598-L662` (`SwarmBroker::evaluate_completion_gate`), `L689-L733` (`post_message_with_gate`) | `CloseDone`, `CloseWithOverride`, `override_recorded`, `closed` |
-| `src/adapters/verify_pack.rs` | `L129-L195` (`run_verification_pack`) | Unconditional `down` teardown, `leaked_processes`, `git_clean` backing `pack_clean` |
-| `src/adapters/formal.rs` | `L151-L218` (`run_formal_check`) | TLC + broken-variant falsification + `SKILL.md` sync-commit validation backing `formal_falsified` |
+| `src/adapters/verify_pack.rs` | `L129-L200` (`run_verification_pack`) | Stale `summary.json` clear, temp-file I/O + backoff, unconditional `down`, `leaked_processes`, `git_clean` backing `pack_clean` |
+| `src/adapters/formal.rs` | `L151-L234` (`run_formal_check`) | Concurrent TLC + broken-variant falsification + `SKILL.md` sync-commit validation backing `formal_falsified` |
 | `src/adapters/mcp_verify.rs` | `L15-L46` (`handle_run_verification_pack`), `L70-L97` (`handle_run_formal_check`) | Independent-verifier MCP entry points recording pack and formal runs into the ledger |
 
 ## How to Run
@@ -56,7 +57,7 @@ Every variable, action, and invariant in `SwarmVerificationGates.tla` correspond
 ### 1. Check whether your change touches covered files
 
 ```sh
-git diff c6a6c2b..HEAD -- \
+git diff a51e424..HEAD -- \
   src/core/types.rs \
   src/core/check_mode.rs \
   src/core/completion.rs \
@@ -84,7 +85,7 @@ TLA2TOOLS="${TLA2TOOLS:-tla2tools.jar}"
   .swarm/formal/SwarmVerificationGates.tla
 ```
 
-Expected passing output: `Model checking completed. No error has been found.` (`331` distinct states, `971` states generated, depth `14`, finishes in `< 1s`).
+Expected passing output: `Model checking completed. No error has been found.` (`383` distinct states, `1196` states generated, depth `15`, finishes in `< 1s`).
 
 ### 3. Render the operator chart and shortest bug paths with `/statechart`
 

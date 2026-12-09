@@ -5,13 +5,13 @@ The verification pack runner (`run_verification_pack`) discovers `.swarm/verify/
 ## Sub-features
 
 - `pack-security-and-roles` rejects traversal or shell metacharacters in `pack` and `target`, and blocks non-verifier roles (`builder`, `scout`).
-- `pack-unconditional-down` runs `ctl down` even when `ctl verify` exits non-zero.
-- `pack-hygiene-gates` marks the run failed when `git status` is dirty (`git_clean: false`) or `ctl down` reports leaked processes (`leaked_processes > 0`).
-- `pack-clean-pass` executes `up -> seed -> doctor -> verify all -> down`, keeps `--state-dir` outside the repository, retains `<run_dir>/evidence/<pack>/summary.json`, parses `features[]`, and satisfies the `verification_packs` gate.
+- `pack-unconditional-down` runs `ctl down` even when `ctl doctor` or `ctl verify` exits non-zero, deleting stale `<run_dir>/evidence/<pack>/summary.json` before execution so failed runs return empty `features[]`.
+- `pack-hygiene-gates` marks the run failed when `git status` is dirty (`git_clean: false`) or `ctl down` reports leaked processes (`leaked_processes > 0`), and avoids blocking on daemon-inherited stdout/stderr FDs via temp-file capture and `1ms..=20ms` backoff polling.
+- `pack-clean-pass` executes `up -> seed -> doctor -> verify all -> down`, keeps `--state-dir` outside the repository, retains `<run_dir>/evidence/<pack>/summary.json`, parses `features[]`, and satisfies the `Stateful`/`Formal` `verification_packs` gate (clearing `verification_pack_required`).
 
 ## How to get to it (user POV)
 
-- Call MCP tool `run_verification_pack` with `{pack: "<name>", target: "all"}` as an independent verifier (`@qa`, `@reviewer`, `@formal-verifier`, etc.).
+- Call MCP tool `run_verification_pack` with `{pack: "<name>", target: "all"}` as an independent verifier (`@qa`, `@reviewer`, `@formal-verifier`, etc.). When a single pack exists under `.swarm/verify/`, `pack` (or `pack_name`) may be omitted and `target` defaults to `"all"`.
 - Inspect the returned `VerificationPackRun` JSON and `GET /board` `verification_packs[]` and `completion_gate.checks[id="verification_packs"]`.
 
 ## Driving it with ctl
@@ -20,15 +20,15 @@ Preconditions:
 
 - Live `mcp-serve` is running and seeded (`ctl up` + `ctl seed`) against `demo-repo` containing `.swarm/verify/smoke-pack/ctl`, and `ctl doctor --state-dir "$STATE_DIR"` exits `0`.
 
-- **Run Feature 03 end-to-end.** Execute `.swarm/verify/swarm-runner-verification/ctl verify 03 --state-dir "$STATE_DIR" --evidence-dir "$EVIDENCE_DIR"`. Exit code is `0` and stdout JSON reports `03-verification-pack-runner` with `"passed": true` and `12` checks.
+- **Run Feature 03 end-to-end.** Execute `.swarm/verify/swarm-runner-verification/ctl verify 03 --state-dir "$STATE_DIR" --evidence-dir "$EVIDENCE_DIR"`. Exit code is `0` and stdout JSON reports `03-verification-pack-runner` with `"passed": true` and `14` checks.
 - **Verify input and role guards.** `ctl` sends traversal/shell-injection `pack` and `target` payloads (`../evil`, `a;id`, `all;rm -rf /`, `../x`) as `@qa-1`, plus calls as `@builder-1` and `@scout-1`; all 6 return `isError: true`.
-- **Verify unconditional `down`, dirty git, and process leak detection.** Using external control files in `$STATE_DIR` (keeping `demo-repo` git-clean), `ctl` drives `smoke-pack` through verify failure (confirming `down` marker is written), temporary untracked file (`git_clean: false`), and simulated leak (`leaked_processes: 1`, `teardown_clean: false`).
+- **Verify unconditional `down`, dirty git, process leak detection, stale-summary clearing, and daemon FDs.** Using external control files in `$STATE_DIR` (keeping `demo-repo` git-clean), `ctl` drives `smoke-pack` through verify failure (confirming `down` marker is written), temporary untracked file (`git_clean: false`), simulated leak (`leaked_processes: 1`, `teardown_clean: false`), post-pass `doctor` failure (clearing stale `summary.json`, `features: []`, `down` still runs), and `daemon_fd` (background child inheriting `up` FDs completes without hanging).
 - **Verify clean pass.** `ctl` runs `run_verification_pack{pack:"smoke-pack", target:"all"}` as `@qa-1` and asserts `passed: true`, `doctor_passed: true`, `teardown_clean: true`, `git_clean: true`, `leaked_processes: 0`, exact lifecycle order `up\nseed\ndoctor\nverify all\ndown\n`, isolated `--state-dir` outside `demo-repo`, surviving `summary.json`, and `verification_packs` check `pass` on `GET /board`.
-- **Inspect proof artifact.** Read `$EVIDENCE_DIR/03-verification-pack-runner/pack-runner-proof.json`; all 12 checks report `"ok": true`.
+- **Inspect proof artifact.** Read `$EVIDENCE_DIR/03-verification-pack-runner/pack-runner-proof.json`; all 14 checks report `"ok": true`.
 
 ## Gotchas
 
-- `run_verification_pack` detects `seed` support by invoking `ctl help` and checking for the token `seed`; omitting `seed` from `ctl help` skips seeding unless `seed: true` is passed explicitly.
-- Background processes started inside `ctl up` must redirect `stdout`/`stderr` to log files instead of inheriting pipes; otherwise `run_verification_pack`'s pipe-drain threads wait until timeout.
+- `run_verification_pack` detects `seed` support by invoking `ctl help` and checking for the token `seed` (falling back to scanning `ctl` source lines for `seed)`/`"seed"`/`'seed'` if `ctl help` returns empty/fails); omitting `seed` skips seeding unless `seed: true` is passed explicitly.
+- `run_verification_pack` redirects each step's `stdout`/`stderr` to per-step temp files and polls `try_wait()` with `1ms..=20ms` backoff so daemon-inherited FDs never stall completion; still redirect daemon logs inside `ctl up` to keep step logs concise.
 - Never write pack mode flags or temp files inside the repository root during a clean run, because `check_git_clean` fails the run on any unexpected untracked file.
 - Registering a repository with `swarm-runner ui --repo <path>` creates `.swarm/advisor.md` if missing; commit `.swarm/advisor.md` before running `run_verification_pack` or `git_clean` will report `false`.

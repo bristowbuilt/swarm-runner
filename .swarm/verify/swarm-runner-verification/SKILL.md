@@ -71,11 +71,11 @@ Run the complete 5-feature verification suite or any single feature by number or
 
 | ID | Feature File | What It Proves |
 | --- | --- | --- |
-| `01` | [`features/01-craft-playbooks.md`](./features/01-craft-playbooks.md) | 3-tier craft playbook resolution (`.swarm/principles/` > `SWARM_RUNNER_PACKS` > embedded), role/proof-tier filtering via `swarm-runner render-prompt`, and `QuickFix`/`None`/`Scout`/`Mechanic` exclusion |
-| `02` | [`features/02-step4-safety-proofs.md`](./features/02-step4-safety-proofs.md) | `pdd{action:"record_signoff"}` Step-4 schema validation, fail-closed `safety_proof_required` completion gate blocking on missing/Step-3/non-zero proofs, and clearance on valid Step-4 `exit_code: 0` proof |
-| `03` | [`features/03-verification-pack-runner.md`](./features/03-verification-pack-runner.md) | `run_verification_pack` lifecycle (`up -> seed -> doctor -> verify all -> down`), path/role security, isolated `--state-dir`, surviving `--evidence-dir`, `git_clean`, unconditional `down` on failure, and `0` leaked processes |
-| `04` | [`features/04-formal-verifier-and-tlc.md`](./features/04-formal-verifier-and-tlc.md) | `swarm-runner doctor --json` formal toolchain probes, `formal-verifier` role separation, `run_formal_check` real TLC model checking + Mermaid export, SANY syntax rejection, and broken-variant falsification (`broken_spec_path` & `broken_spec_content`) |
-| `05` | [`features/05-board-and-hub-ui.md`](./features/05-board-and-hub-ui.md) | Live `GET /board` (`safety_proofs`, `verification_packs`, `formal_checks` + `chart_mmd`), live Hub UI `GET /` `INV-A7` cleanliness, and Node.js `renderVerificationSection` rendering of inline `<svg>`, Step-4 proof table, and pack feature list |
+| `01` | [`features/01-craft-playbooks.md`](./features/01-craft-playbooks.md) | 3-tier craft playbook resolution (`.swarm/principles/` > `SWARM_RUNNER_PACKS` > embedded), role/proof-tier filtering via `swarm-runner render-prompt`, and `QuickFix`/`None`/`Scout`/`Mechanic`/`Helper` exclusion |
+| `02` | [`features/02-step4-safety-proofs.md`](./features/02-step4-safety-proofs.md) | `pdd{action:"record_signoff"}` Step-4 schema validation, fail-closed `safety_proof_required` blocking, standing multi-verifier preservation & rejection reset (`QuickFix` exempt), and clearance on Step-4 `exit_code: 0` |
+| `03` | [`features/03-verification-pack-runner.md`](./features/03-verification-pack-runner.md) | `run_verification_pack` lifecycle (`up -> seed -> doctor -> verify all -> down`), path/role security, stale `summary.json` clearing, daemon-FD non-hang, isolated `--state-dir`, surviving `--evidence-dir`, `git_clean`, and `0` leaked processes |
+| `04` | [`features/04-formal-verifier-and-tlc.md`](./features/04-formal-verifier-and-tlc.md) | `swarm-runner doctor --json` formal probes (optional `statechart` w/ DOT fallback), `formal-verifier` role separation + `whole_run` Step-4 signoff, concurrent TLC passing + broken-variant falsification (`broken_spec_path` & `broken_spec_content`), and SANY rejection |
+| `05` | [`features/05-board-and-hub-ui.md`](./features/05-board-and-hub-ui.md) | Live `GET /board` (`safety_proofs`, `verification_packs`, `formal_checks` + `chart_mmd`), live Hub UI `GET /` `INV-A7` cleanliness, and Node.js `renderVerificationSection` inline `<svg>`, `Passed`/`Failed` pill gating, Step-4 table, and pack feature list |
 
 ## Evidence
 
@@ -115,7 +115,7 @@ Always tear down after every run (including failed runs):
 | --- | --- | --- |
 | `ctl` | [`ctl`](./ctl) | `up [--state-dir <dir>]`, `seed [--state-dir <dir>]`, `doctor\|status [--state-dir <dir>]`, `verify <01..05\|slug\|all> [--state-dir <dir>] [--evidence-dir <dir>]`, `down [--state-dir <dir>]`, `help` |
 
-Environment overrides: `SWARM_RUNNER_BIN`, `SWARM_REPO_ROOT`, `SWARM_VERIFY_STATE_DIR`, `SWARM_VERIFY_EVIDENCE_DIR`, `JAVA`, `TLA2TOOLS`, `STATECHART_BIN`.
+Environment overrides: `SWARM_RUNNER_BIN`, `SWARM_REPO_ROOT`, `CARGO_TARGET_DIR`, `SWARM_VERIFY_STATE_DIR`, `SWARM_VERIFY_EVIDENCE_DIR`, `SWARM_VERIFY_PACK_TIMEOUT_SECS`, `SWARM_FORMAL_TIMEOUT_SECS`, `JAVA`, `TLA2TOOLS`, `STATECHART_BIN`.
 
 `ctl` conforms directly to `swarm-runner`'s built-in `run_verification_pack` lifecycle runner (`src/adapters/verify_pack.rs`), so `run_verification_pack{pack:"swarm-runner-verification", target:"all"}` can execute this pack automatically.
 

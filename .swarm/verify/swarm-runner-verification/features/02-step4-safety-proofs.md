@@ -1,12 +1,12 @@
 # Step-4 safety proofs
 
-Step-4 blast-radius safety proofs require an independent verifier to attach at least one executed Step-4 proof (`proof_step: 4`, `exit_code: 0`) to whole-run `pdd{action:"record_signoff"}` before the completion gate allows terminal `[done]` on Contract, Stateful, or Formal tiers.
+Step-4 blast-radius safety proofs require an independent verifier to attach at least one executed Step-4 proof (`proof_step: 4`, `exit_code: 0`) to whole-run `pdd{action:"record_signoff"}` before the completion gate allows terminal `[done]` in `Standard` mode on Contract, Stateful, or Formal tiers (`WorkflowMode::QuickFix` is exempt).
 
 ## Sub-features
 
 - `step4-schema-validation` rejects `safety_proofs` entries with `proof_step` outside `1..=4` or blank `surface`, `safety_fact`, `command`, or `observed` fields.
-- `step4-fail-closed-gate` raises the `safety_proof_required` blocker and refuses coordinator `[done]` when whole-run sign-off has empty proofs, a Step-3 proof, or a Step-4 proof with non-zero `exit_code`.
-- `step4-gate-clearance` clears `safety_proof_required`, marks `completion_gate.checks[id="safety_proofs"]` as `pass`, and persists the proof into `GET /board` `safety_proofs[]` when a valid Step-4 `exit_code: 0` proof is recorded.
+- `step4-fail-closed-gate` raises `safety_proof_required` and refuses coordinator `[done]` when standing whole-run approvals on `HEAD` contain no passing Step-4 proof (empty, Step-3, or non-zero `exit_code`), including after a `whole_run` rejection resets prior proofs.
+- `step4-gate-clearance` clears `safety_proof_required`, marks `completion_gate.checks[id="safety_proofs"]` as `pass`, persists proofs into `GET /board` `safety_proofs[]`, and preserves standing Step-4 proofs via `standing_whole_run_safety_proofs` when another independent verifier subsequently approves `HEAD`.
 
 ## How to get to it (user POV)
 
@@ -18,13 +18,13 @@ Step-4 blast-radius safety proofs require an independent verifier to attach at l
 
 Preconditions:
 
-- Live `mcp-serve` is running and seeded (`ctl up` + `ctl seed`) with `proof_tier = "formal"`, `@qa-1` registered, and `ctl doctor --state-dir "$STATE_DIR"` exiting `0`.
+- Live `mcp-serve` is running and seeded (`ctl up` + `ctl seed`) with `proof_tier = "formal"`, `@qa-1` and `@fv-1` registered, and `ctl doctor --state-dir "$STATE_DIR"` exiting `0`.
 
-- **Run Feature 02 end-to-end.** Execute `.swarm/verify/swarm-runner-verification/ctl verify 02 --state-dir "$STATE_DIR" --evidence-dir "$EVIDENCE_DIR"`. Exit code is `0` and stdout JSON reports `02-step4-safety-proofs` with `"passed": true` and `10` checks.
+- **Run Feature 02 end-to-end.** Execute `.swarm/verify/swarm-runner-verification/ctl verify 02 --state-dir "$STATE_DIR" --evidence-dir "$EVIDENCE_DIR"`. Exit code is `0` and stdout JSON reports `02-step4-safety-proofs` with `"passed": true` and `12` checks.
 - **Test invalid proof rejection.** `ctl` sends six malformed `pdd{action:"record_signoff"}` calls as `@qa-1` (`proof_step: 0`, `proof_step: 5`, and blank `surface`/`safety_fact`/`command`/`observed`). Every call returns MCP `isError: true`.
-- **Test fail-closed blocking.** `ctl` records whole-run sign-offs with `[]`, `[proof_step:4, exit_code:1]`, and `[proof_step:3, exit_code:0]`. After each sign-off, `GET /board` contains blocker `code: "safety_proof_required"`, and `@coordinator` `post_message{text:"[done] ..."}` fails with `safety_proof_required`.
-- **Test valid Step-4 clearance.** `ctl` records whole-run sign-off with `proof_step: 4, exit_code: 0` and non-empty fields. `GET /board` drops `safety_proof_required`, marks `safety_proofs` check `pass`, and exposes the proof in `board.safety_proofs`.
-- **Inspect proof artifact.** Read `$EVIDENCE_DIR/02-step4-safety-proofs/step4-signoff-proof.json`; all 10 checks report `"ok": true`.
+- **Test fail-closed blocking.** After resetting prior standing proofs on `HEAD`, `ctl` records whole-run sign-offs with `[]`, `[proof_step:4, exit_code:1]`, and `[proof_step:3, exit_code:0]`. After each sign-off, `GET /board` contains blocker `code: "safety_proof_required"`, and `@coordinator` `post_message{text:"[done] ..."}` fails with `safety_proof_required`.
+- **Test valid Step-4 clearance & multi-verifier preservation.** `ctl` records whole-run sign-off with `proof_step: 4, exit_code: 0` (clearing `safety_proof_required`), proves `@fv-1` `whole_run: true, approved: true, safety_proofs: []` preserves standing Step-4 proofs on `HEAD`, proves `approved: false` resets them, and restores the valid Step-4 proof.
+- **Inspect proof artifact.** Read `$EVIDENCE_DIR/02-step4-safety-proofs/step4-signoff-proof.json`; all 12 checks report `"ok": true`.
 
 ## Gotchas
 

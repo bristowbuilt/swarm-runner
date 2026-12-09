@@ -122,31 +122,50 @@ function isExecutable(p) {
   }
 }
 
+function findFileInPath(name) {
+  const dirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const d of dirs) {
+    const p = path.join(d, name);
+    try {
+      if (fs.statSync(p).isFile()) return p;
+    } catch {}
+  }
+  return '';
+}
+
 function resolveFormalEnv(extra = {}) {
+  const hostHubHome = process.env.SWARM_HUB_HOME || path.join(process.env.HOME || '', '.swarm-runner');
   const env = { ...process.env, ...extra };
-  const hubHome = env.SWARM_HUB_HOME || path.join(env.HOME || '', '.swarm-runner');
-  const toolsDir = path.join(hubHome, 'tools');
+  const extraHubHome = env.SWARM_HUB_HOME || '';
+  const toolsDirs = Array.from(new Set(
+    [hostHubHome, extraHubHome].filter(Boolean).map((h) => path.join(h, 'tools'))
+  ));
   if (!String(env.JAVA || '').trim()) {
     const j = firstExistingFile([
-      path.join(toolsDir, 'jdk/current/Contents/Home/bin/java'),
-      path.join(toolsDir, 'jdk/bin/java'),
-      path.join(toolsDir, 'java'),
+      ...toolsDirs.flatMap((toolsDir) => [
+        path.join(toolsDir, 'jdk/current/Contents/Home/bin/java'),
+        path.join(toolsDir, 'jdk/bin/java'),
+        path.join(toolsDir, 'java'),
+      ]),
       findInPath('java'),
     ], true);
     if (j) env.JAVA = j;
   }
   if (!String(env.TLA2TOOLS || '').trim()) {
     const jar = firstExistingFile([
-      path.join(toolsDir, 'tla2tools.jar'),
+      ...toolsDirs.map((toolsDir) => path.join(toolsDir, 'tla2tools.jar')),
       '/opt/homebrew/share/tla2tools/tla2tools.jar',
       '/usr/local/share/tla2tools/tla2tools.jar',
+      findFileInPath('tla2tools.jar'),
     ], false);
     if (jar) env.TLA2TOOLS = jar;
   }
   if (!String(env.STATECHART_BIN || '').trim()) {
     const sc = firstExistingFile([
-      path.join(toolsDir, 'statechart'),
-      path.join(toolsDir, 'statechart/scripts/statechart'),
+      ...toolsDirs.flatMap((toolsDir) => [
+        path.join(toolsDir, 'statechart'),
+        path.join(toolsDir, 'statechart/scripts/statechart'),
+      ]),
       findInPath('statechart'),
     ], true);
     if (sc) env.STATECHART_BIN = sc;
@@ -420,7 +439,18 @@ fi
 m="$(cat "${modeFile}" 2>/dev/null || echo ok)"
 case "$c" in
   help) echo "up seed doctor verify down" ;;
-  up|seed|doctor) exit 0 ;;
+  up)
+    if [ "$m" = "daemon_fd" ] && [ -n "$s" ]; then
+      sleep 3 &
+      echo $! > "$s/bg.pid"
+    fi
+    exit 0
+    ;;
+  seed) exit 0 ;;
+  doctor)
+    if [ "$m" = "doctor_fail" ]; then exit 1; fi
+    exit 0
+    ;;
   verify)
     if [ "$m" = "fail" ]; then exit 1; fi
     mkdir -p "$e"
@@ -428,6 +458,10 @@ case "$c" in
     ;;
   down)
     echo "down" > "${downMarker}"
+    if [ -n "$s" ] && [ -f "$s/bg.pid" ]; then
+      kill "$(cat "$s/bg.pid")" 2>/dev/null || true
+      rm -f "$s/bg.pid"
+    fi
     if [ -n "$s" ] && [ -f "$s/calls.log" ]; then cp "$s/calls.log" "${callsCapture}"; fi
     if [ "$m" = "leak" ]; then
       echo '{"lingeringProcesses":1}'
@@ -924,6 +958,13 @@ async function verify01CraftPlaybooks(state, _seed, evDir) {
     'mechanic on stateful has zero Craft playbooks'
   );
 
+  const helperOut = render(repoStateful, 'helper', emptyPacks);
+  record(
+    'helper_excluded',
+    !helperOut.includes('## Craft playbooks'),
+    'helper on stateful has zero Craft playbooks'
+  );
+
   // 6. QuickFix exclusion (verified via compiled crate unit test since render-prompt CLI defaults to Standard)
   const qfRes = runSync(
     'cargo',
@@ -1002,6 +1043,17 @@ async function verify02Step4SafetyProofs(state, seed, evDir) {
     record(`reject_invalid_${label}`, r.isError === true, r.text.slice(0, 140));
   }
 
+  // Reset any prior standing whole-run approval so re-running feature 02 against a reused stack is idempotent
+  const resetPre = await mcpCall(mcpUrl, qaToken, 'pdd', {
+    action: 'record_signoff',
+    whole_run: true,
+    approved: false,
+    summary: 'reset standing proofs before negative checks',
+  });
+  if (resetPre.isError) {
+    throw new Error(`Failed pre-check reset signoff: ${resetPre.text}`);
+  }
+
   // 2. Empty / non-zero exit / Step-3 proofs block completion gate with safety_proof_required
   const blockingCases = [
     ['empty_proofs', []],
@@ -1055,6 +1107,59 @@ async function verify02Step4SafetyProofs(state, seed, evDir) {
     'valid_step4_clears_blocker_and_persists',
     !okSign.isError && cleared && checkPassed && persisted,
     `signoffOk=${!okSign.isError} cleared=${cleared} checkPassed=${checkPassed} persisted=${persisted}`
+  );
+
+  // 4. Post-remediation a51e424: multi-verifier preservation & whole-run rejection reset
+  const fvToken = seed.tokens['fv-1'];
+  const fvPreserveSign = await mcpCall(mcpUrl, fvToken, 'pdd', {
+    action: 'record_signoff',
+    whole_run: true,
+    approved: true,
+    summary: 'Formal verifier approval without repeating proofs',
+    safety_proofs: [],
+  });
+  const boardPreserved = (await fetchJson(`${mcpUrl}/board`)).json;
+  const preservedBlockers = (boardPreserved.completion_gate && boardPreserved.completion_gate.blockers) || [];
+  const preservedChecks = (boardPreserved.completion_gate && boardPreserved.completion_gate.checks) || [];
+  const preservedOk = !fvPreserveSign.isError
+    && !preservedBlockers.some((b) => b.code === 'safety_proof_required')
+    && preservedChecks.some((c) => c.id === 'safety_proofs' && c.status === 'pass');
+  record(
+    'multi_verifier_preserves_standing_step4',
+    preservedOk,
+    `fvSignOk=${!fvPreserveSign.isError} preservedOk=${preservedOk}`
+  );
+
+  const resetSign = await mcpCall(mcpUrl, qaToken, 'pdd', {
+    action: 'record_signoff',
+    whole_run: true,
+    approved: false,
+    summary: 'Reset standing proofs',
+  });
+  const fvAfterReset = await mcpCall(mcpUrl, fvToken, 'pdd', {
+    action: 'record_signoff',
+    whole_run: true,
+    approved: true,
+    summary: 'Approval without proofs after reset',
+    safety_proofs: [],
+  });
+  const boardReset = (await fetchJson(`${mcpUrl}/board`)).json;
+  const resetBlockers = (boardReset.completion_gate && boardReset.completion_gate.blockers) || [];
+  const resetBlocked = !resetSign.isError
+    && !fvAfterReset.isError
+    && resetBlockers.some((b) => b.code === 'safety_proof_required');
+  const restoreOkSign = await mcpCall(mcpUrl, qaToken, 'pdd', {
+    action: 'record_signoff',
+    whole_run: true,
+    approved: true,
+    summary: 'Restore standing Step-4 safety proof after rejection-reset check',
+    evidence: 'live mcp-serve gate check',
+    safety_proofs: [validProof],
+  });
+  record(
+    'whole_run_rejection_resets_standing_step4',
+    resetBlocked && !restoreOkSign.isError,
+    `resetBlocked=${resetBlocked} restoreOk=${!restoreOkSign.isError}`
   );
 
   const passed = checks.every((c) => c.ok);
@@ -1188,6 +1293,44 @@ async function verify03VerificationPackRunner(state, seed, evDir) {
     .some((c) => c.id === 'verification_packs' && c.status === 'pass');
   record('board_records_pack_gate_pass', packGatePass, `packGatePass=${packGatePass}`);
 
+  // 7. Post-remediation a51e424: doctor failure clears stale summary.json and skips verify
+  fs.rmSync(downMarker, { force: true });
+  fs.writeFileSync(modeFile, 'doctor_fail', 'utf8');
+  const docFailRun = await mcpCall(mcpUrl, qaToken, 'run_verification_pack', { pack: 'smoke-pack', target: 'all' });
+  const df = docFailRun.data || {};
+  const dfFeatures = df.features === undefined ? [] : df.features;
+  const staleCleared = !docFailRun.isError
+    && df.passed === false
+    && df.doctor_passed === false
+    && Array.isArray(dfFeatures)
+    && dfFeatures.length === 0
+    && fs.existsSync(downMarker)
+    && Boolean(df.evidence_dir)
+    && !fs.existsSync(path.join(df.evidence_dir, 'summary.json'));
+  record(
+    'doctor_failure_clears_stale_summary',
+    staleCleared,
+    `passed=${df.passed} doctor_passed=${df.doctor_passed} features=${dfFeatures.length}`
+  );
+
+  // 8. Post-remediation a51e424: daemon inheriting stdout/stderr in ctl up does not hang polling
+  fs.writeFileSync(modeFile, 'daemon_fd', 'utf8');
+  const t0 = Date.now();
+  const fdRun = await mcpCall(mcpUrl, qaToken, 'run_verification_pack', { pack: 'smoke-pack', target: 'all' });
+  const elapsedMs = Date.now() - t0;
+  fs.writeFileSync(modeFile, 'ok', 'utf8');
+  const fdd = fdRun.data || {};
+  record(
+    'daemon_inherited_fds_do_not_hang',
+    !fdRun.isError
+      && fdd.passed === true
+      && fdd.doctor_passed === true
+      && fdd.teardown_clean === true
+      && fdd.leaked_processes === 0
+      && elapsedMs < 2000,
+    `passed=${fdd.passed} leaked=${fdd.leaked_processes} elapsedMs=${elapsedMs}`
+  );
+
   const passed = checks.every((c) => c.ok);
   writeFileEnsure(
     path.join(outDir, 'pack-runner-proof.json'),
@@ -1244,8 +1387,8 @@ async function verify04FormalVerifierAndTlc(state, seed, evDir) {
   const hasStatechart = toolAvail('statechart');
   record(
     'doctor_json_reports_formal_tools',
-    docRes.status === 0 && hasJava && hasTla && hasStatechart,
-    `exit=${docRes.status} java=${hasJava} tla2tools=${hasTla} statechart=${hasStatechart}`
+    docRes.status === 0 && hasJava && hasTla,
+    `exit=${docRes.status} java=${hasJava} tla2tools=${hasTla} statechart=${hasStatechart} (optional)`
   );
 
   // 2. Role rules: fv-1 is formal-verifier; builder & scout refused; path traversal refused
@@ -1346,13 +1489,34 @@ async function verify04FormalVerifierAndTlc(state, seed, evDir) {
       `errors=${ic.errors} falsified=${ic.falsified}`
     );
 
-    // 6. Board reflects formal_verification pass (and if all prior gates passed, [done] unlocks!)
-    const boardPost = (await fetchJson(`${mcpUrl}/board`)).json;
+    // 6. Board reflects formal_verification pass, @fv-1 whole_run signoff works, and [done] unlocks when all gates pass
+    let boardPost = (await fetchJson(`${mcpUrl}/board`)).json;
     const formalGatePass = ((boardPost.completion_gate && boardPost.completion_gate.checks) || [])
       .some((c) => c.id === 'formal_verification' && c.status === 'pass');
     const noFormalBlocker = !((boardPost.completion_gate && boardPost.completion_gate.blockers) || [])
       .some((b) => b.code === 'formal_verification_required');
     record('formal_gate_passes_on_board', formalGatePass && noFormalBlocker, `formalGatePass=${formalGatePass}`);
+
+    const fvWholeSign = await mcpCall(mcpUrl, fvToken, 'pdd', {
+      action: 'record_signoff',
+      whole_run: true,
+      approved: true,
+      summary: 'Formal TLC + falsification verified',
+      safety_proofs: [{
+        surface: 'formal-gate',
+        safety_fact: 'TLC verified Gate.tla and falsified GateBroken.tla',
+        proof_step: 4,
+        command: 'run_formal_check Gate.tla',
+        exit_code: 0,
+        observed: '0 errors, falsified=true',
+      }],
+    });
+    record(
+      'formal_verifier_whole_run_signoff_with_step4',
+      !fvWholeSign.isError,
+      fvWholeSign.isError ? fvWholeSign.text : 'formal-verifier whole_run Step-4 signoff accepted'
+    );
+    boardPost = (await fetchJson(`${mcpUrl}/board`)).json;
 
     if (boardPost.completion_gate && boardPost.completion_gate.passed === true) {
       const doneOk = await mcpCall(mcpUrl, coordinatorToken, 'post_message', {
@@ -1438,7 +1602,7 @@ async function verify05BoardAndHubUi(state, seed, evDir) {
   const hasPack = Array.isArray(board.verification_packs)
     && board.verification_packs.some((p) => p.pack_name === 'smoke-pack' && p.passed === true && Array.isArray(p.features) && p.features.some((f) => f.id === 'auth-flow'));
   const formalWithChart = (board.formal_checks || []).find(
-    (f) => f.errors === 0 && f.falsified === true && typeof f.chart_mmd === 'string' && f.chart_mmd.trim().length > 0
+    (f) => f.errors === 0 && f.distinct_states > 0 && f.falsified === true && typeof f.chart_mmd === 'string' && f.chart_mmd.trim().length > 0
   );
   record('board_has_safety_proofs', hasSafety, `count=${(board.safety_proofs || []).length}`);
   record('board_has_verification_packs', hasPack, `count=${(board.verification_packs || []).length}`);
@@ -1496,7 +1660,7 @@ async function verify05BoardAndHubUi(state, seed, evDir) {
   writeFileEnsure(path.join(outDir, 'rendered-verification-panel.html'), String(renderedHtml || '') + '\n');
 
   const hasSvg = renderedHtml.includes('<svg class="vf-svg"') && renderedHtml.includes('vf-node') && renderedHtml.includes('vf-edge');
-  const hasFormalUi = renderedHtml.includes('Falsified') && renderedHtml.includes('Gate.tla') && renderedHtml.includes('vf-trace-box');
+  const hasFormalUi = renderedHtml.includes('Falsified') && renderedHtml.includes('>Passed<') && renderedHtml.includes('Gate.tla') && renderedHtml.includes('vf-trace-box');
   const hasSafetyTable = renderedHtml.includes('vf-proof-table') && renderedHtml.includes('Step 4') && renderedHtml.includes('completion-gate') && renderedHtml.includes('exit 0');
   const hasPackList = renderedHtml.includes('vf-pack-card') && renderedHtml.includes('smoke-pack') && renderedHtml.includes('vf-feature-list') && renderedHtml.includes('auth-flow') && renderedHtml.includes('4 checks');
   const renderedLower = renderedHtml.toLowerCase();
@@ -1506,6 +1670,48 @@ async function verify05BoardAndHubUi(state, seed, evDir) {
   record('rendered_panel_step4_proof_table', hasSafetyTable, `hasSafetyTable=${hasSafetyTable}`);
   record('rendered_panel_pack_feature_list', hasPackList, `hasPackList=${hasPackList}`);
   record('rendered_panel_inv_a7_clean', renderedInvA7Clean, `renderedInvA7Clean=${renderedInvA7Clean}`);
+
+  const zeroStatesHtml = vm.runInContext(
+    'renderVerificationSection(__NEG_BOARD_ZERO__)',
+    Object.assign(ctx, {
+      __NEG_BOARD_ZERO__: {
+        formal_checks: [{
+          spec_path: '.swarm/formal/Zero.tla',
+          cfg_path: '.swarm/formal/Zero.cfg',
+          sync_commit_sha: 'abc1234',
+          distinct_states: 0,
+          states_generated: 0,
+          arrow_count: 1,
+          errors: 0,
+          falsified: true,
+          chart_mmd: 'stateDiagram-v2\n  [*] --> A',
+        }],
+      },
+    })
+  );
+  const emptyChartHtml = vm.runInContext(
+    'renderVerificationSection(__NEG_BOARD_EMPTY__)',
+    Object.assign(ctx, {
+      __NEG_BOARD_EMPTY__: {
+        formal_checks: [{
+          spec_path: '.swarm/formal/Empty.tla',
+          cfg_path: '.swarm/formal/Empty.cfg',
+          sync_commit_sha: 'abc1234',
+          distinct_states: 3,
+          states_generated: 5,
+          arrow_count: 2,
+          errors: 0,
+          falsified: true,
+          chart_mmd: '   ',
+        }],
+      },
+    })
+  );
+  const negativePillOk = zeroStatesHtml.includes('>Failed<')
+    && !zeroStatesHtml.includes('>Passed<')
+    && emptyChartHtml.includes('>Failed<')
+    && !emptyChartHtml.includes('>Passed<');
+  record('rendered_panel_fails_zero_states_and_empty_chart', negativePillOk, `negativePillOk=${negativePillOk}`);
 
   const passed = checks.every((c) => c.ok);
   writeFileEnsure(

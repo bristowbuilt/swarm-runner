@@ -140,6 +140,11 @@ export function step(action, from, to) {
         return "incomplete or unclean re-run supersedes proof";
       }
       return "whole-run sign-off recorded without Step-4 proof";
+    case "RejectWholeRun":
+      if (allGatesSatisfied(from)) {
+        return "incomplete or unclean re-run supersedes proof";
+      }
+      return "whole-run rejection resets standing proofs";
     case "RunVerifyPackDirtyOrLeak":
       if (allGatesSatisfied(from)) {
         return "incomplete or unclean re-run supersedes proof";
