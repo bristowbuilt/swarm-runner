@@ -256,7 +256,7 @@ async fn dispatch_tool_call(
             "swarm_wait" => handle_swarm_wait(broker, actor, &args).await,
             "pdd" => handle_pdd_tool(broker, actor, &args),
             "run_check" => off_the_async_threads(|| mcp_qa::handle_run_check(broker, actor, &args)),
-            "impact_scan" => handle_impact_scan(broker, actor, &args),
+            "impact_scan" => off_the_async_threads(|| handle_impact_scan(broker, actor, &args)),
             "run_visual_qa" => mcp_qa::handle_run_visual_qa(broker, actor, &args).await,
             "run_verification_pack" => off_the_async_threads(|| {
                 mcp_verify::handle_run_verification_pack(broker, actor, &args)

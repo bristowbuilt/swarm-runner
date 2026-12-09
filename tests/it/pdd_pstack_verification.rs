@@ -30,8 +30,6 @@ use swarm_runner::core::providers::ModelsConfig;
 use swarm_runner::core::types::{MemberName, ProofTier, RoleId, WorkflowMode, WorkspaceMode};
 use swarm_runner::core::verify_pack::VerificationPackRun;
 
-const BRAIN: &str = "/Users/georgebristowii/.t3/userdata/providers/antigravity/ac0a3dfd6dddb20962cecff6ee5fe65e19d3923be20e52c5ab52ff877f7e4c32/antigravity-acp/brain";
-
 fn git(dir: &Path, args: &[&str]) -> String {
     let mut cmd = Command::new("git");
     cmd.args(["-c", "user.name=p", "-c", "user.email=p@t.local"])
@@ -318,24 +316,25 @@ async fn verification_pack_e2e_unconditional_teardown_and_security() {
 fn prepare_formal_hub(hub: &Path) -> (PathBuf, PathBuf, PathBuf) {
     use std::os::unix::fs::symlink;
     let t = |p| hub.join("tools").join(p);
-    fs::create_dir_all(t("jdk")).unwrap();
-    let jdk = format!("{BRAIN}/9903da42-575f-4dc7-86ff-a53eb289e2cd/scratch/tools/jdk/current");
-    let jar = format!("{BRAIN}/9903da42-575f-4dc7-86ff-a53eb289e2cd/scratch/tools/tla2tools.jar");
-    let sc = format!(
-        "{BRAIN}/9daf70b7-5707-4d70-b6b8-97bf0217a646/scratch/pstack/skills/statechart/scripts/statechart"
-    );
-    if Path::new(&format!("{jdk}/Contents/Home/bin/java")).is_file() && Path::new(&jar).is_file() {
-        symlink(&jdk, t("jdk/current")).unwrap();
-        symlink(&jar, t("tla2tools.jar")).unwrap();
-        let sd = t("statechart");
-        if !Path::new(&sc).is_file() || symlink(&sc, &sd).is_err() {
-            write_exec(&sd, "#!/bin/sh\nexit 0\n");
+    fs::create_dir_all(t("jdk/bin")).unwrap();
+    let java_env = std::env::var_os("JAVA").map(PathBuf::from);
+    let jar_env = std::env::var_os("TLA2TOOLS").map(PathBuf::from);
+    let sc_env = std::env::var_os("STATECHART_BIN").map(PathBuf::from);
+    if let (Some(jv), Some(jr)) = (
+        java_env.filter(|p| p.is_file()),
+        jar_env.filter(|p| p.is_file()),
+    ) {
+        let (hj, hjar, hsc) = (t("jdk/bin/java"), t("tla2tools.jar"), t("statechart"));
+        symlink(&jv, &hj).unwrap();
+        symlink(&jr, &hjar).unwrap();
+        if sc_env
+            .as_deref()
+            .filter(|p| p.is_file())
+            .is_none_or(|p| symlink(p, &hsc).is_err())
+        {
+            write_exec(&hsc, "#!/bin/sh\nexit 0\n");
         }
-        return (
-            t("jdk/current/Contents/Home/bin/java"),
-            t("tla2tools.jar"),
-            sd,
-        );
+        return (hj, hjar, hsc);
     }
     let (mj, mjar, msc) = (t("jdk/bin/java"), t("tla2tools.jar"), t("mock-statechart"));
     let sh = "#!/bin/sh\nd=\"\"; s=\"\"\nwhile [ $# -gt 0 ]; do [ \"$1\" = dot ] && { d=\"$2\"; shift 2; } || { s=\"$1\"; shift; }; done\ngrep -q BROKEN_SYNTAX \"$s\" && { echo '*** Errors: 1'; echo 'Parse Error'; exit 12; }\ngrep -q 'x + 1' \"$s\" && ! grep -q '% 3' \"$s\" && { echo 'Error: Invariant Safety is violated.'; echo '6 states generated, 4 distinct states found'; exit 12; }\n[ -n \"$d\" ] && printf 'digraph G {\\n 0 [label=\"init\"];\\n 1 [label=\"done\"];\\n 0 -> 1 [label=\"Next\"];\\n}\\n' > \"$d\"\necho 'Model checking completed. No error has been found.'\necho '4 states generated, 3 distinct states found'\n";
@@ -470,7 +469,7 @@ async fn board_snapshot_and_hub_ui_verification_panel_rendering() {
     let bf = tmp.path().join("board.json");
     fs::write(&bf, serde_json::to_string(&board).unwrap()).unwrap();
     let ui = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/hub/js");
-    let js = "const fs=require('fs'),vm=require('vm'),el=()=>({classList:{toggle(){},add(){},remove(){},contains(){return false}},addEventListener(){},setAttribute(){},getAttribute(){return 'dark'},dataset:{}});global.window={};global.localStorage={getItem(){return null},setItem(){}};global.document={documentElement:el(),getElementById:el,querySelector:el,querySelectorAll:()=>[],addEventListener(){}};for(const p of process.argv.slice(1,4))vm.runInThisContext(fs.readFileSync(p,'utf8'),{filename:p});process.stdout.write(renderVerificationSection(JSON.parse(fs.readFileSync(process.argv[4],'utf8'))));";
+    let js = "const fs=require('fs'),vm=require('vm'),el=()=>({classList:{toggle(){},add(){},remove(){},contains(){return false}},addEventListener(){},setAttribute(){},getAttribute(){return 'dark'},dataset:{}});global.window={};global.localStorage={getItem(){return null},setItem(){}};global.document={documentElement:el(),getElementById:el,querySelector:el,querySelectorAll:()=>[],addEventListener(){}};for(const p of process.argv.slice(1,4))vm.runInThisContext(fs.readFileSync(p,'utf8'),{filename:p});const z=renderVerificationSection({formal_checks:[{spec_path:'x.tla',errors:0,distinct_states:0,falsified:true,chart_mmd:'stateDiagram-v2\\na-->b'}]});if(!z.includes('>Failed<')||z.includes('>Passed<'))throw new Error('zero-state badge must be Failed');process.stdout.write(renderVerificationSection(JSON.parse(fs.readFileSync(process.argv[4],'utf8'))));";
     let mut cmd = Command::new("node");
     cmd.args(["-e", js]);
     for f in "01_state_utils.js|01c_ux_glossary.js|06c_verification_panel.js".split('|') {

@@ -585,21 +585,46 @@ fn evaluate_formal_gate(
     }
 }
 
+/// Collects all `safety_proofs` from independent non-builder `whole_run` approvals on `commit`
+/// recorded since the latest `whole_run` rejection on `commit`, so a later verifier (e.g.
+/// `@formal-verifier` after `@seam-reviewer`) does not erase earlier standing Step-4 proofs.
+pub fn standing_whole_run_safety_proofs<'a>(
+    ledger: &'a VerificationLedger,
+    builders: &[BuilderTip],
+    commit: Option<&str>,
+) -> Vec<&'a SafetyProof> {
+    let mut proofs = Vec::new();
+    for s in ledger.qa_sign_offs.iter().rev() {
+        if !(is_independent_qa_role(s.role)
+            && !builders.iter().any(|b| b.name == s.verifier)
+            && s.builder.is_none()
+            && s.commit_sha.as_deref() == commit)
+        {
+            continue;
+        }
+        if !s.approved {
+            break;
+        }
+        proofs.extend(s.safety_proofs.iter());
+    }
+    proofs
+}
+
 fn evaluate_step4_safety_proofs(
     ctx: &CompletionGateContext<'_>,
-    signoff: &QaSignOff,
     blockers: &mut Vec<GateBlocker>,
     checks: &mut Vec<GateCheckView>,
 ) {
     if ctx.workflow_mode == WorkflowMode::QuickFix || ctx.proof_tier < ProofTier::Contract {
         return;
     }
-    if has_passing_step4_proof(&signoff.safety_proofs) {
-        let count = signoff
-            .safety_proofs
-            .iter()
-            .filter(|p| is_passing_step4_proof(p))
-            .count();
+    let standing = standing_whole_run_safety_proofs(ctx.ledger, ctx.builders, ctx.current_head_sha);
+    let count = standing
+        .iter()
+        .copied()
+        .filter(|p| is_passing_step4_proof(p))
+        .count();
+    if count > 0 {
         checks.push(GateCheckView {
             id: "safety_proofs".to_owned(),
             label: "Step-4 Blast-Radius Safety Proofs".to_owned(),
@@ -657,7 +682,7 @@ fn evaluate_signoff_gate(
                 ),
                 checks,
             );
-            evaluate_step4_safety_proofs(ctx, s, blockers, checks);
+            evaluate_step4_safety_proofs(ctx, blockers, checks);
             return;
         }
         Some(s) if s.approved => {}
@@ -1117,6 +1142,54 @@ mod tests {
             ok.checks
                 .iter()
                 .any(|c| c.id == "safety_proofs" && c.status == "pass")
+        );
+    }
+
+    #[test]
+    fn preserves_standing_step4_proofs_until_whole_run_rejection() {
+        let mut ledger = VerificationLedger::default();
+        ledger
+            .qa_sign_offs
+            .push(whole_run_signoff("h1", vec![step4_proof(0)]));
+
+        let mut fv_no_proofs = whole_run_signoff("h1", Vec::new());
+        fv_no_proofs.verifier = MemberName::parse_any("fv-1").unwrap_or_else(|_| unreachable!());
+        fv_no_proofs.role = RoleId::FormalVerifier;
+        ledger.qa_sign_offs.push(fv_no_proofs.clone());
+        let preserved = evaluate_completion_gate(&base_ctx(
+            WorkflowMode::Standard,
+            ProofTier::Formal,
+            Some("h1"),
+            &[],
+            &ledger,
+            &[],
+        ));
+        assert!(
+            !preserved
+                .blockers
+                .iter()
+                .any(|b| b.code == "safety_proof_required"),
+            "subsequent whole_run approval without proofs must preserve earlier standing Step-4 proof"
+        );
+
+        let mut rej = whole_run_signoff("h1", Vec::new());
+        rej.approved = false;
+        ledger.qa_sign_offs.push(rej);
+        ledger.qa_sign_offs.push(fv_no_proofs);
+        let reset = evaluate_completion_gate(&base_ctx(
+            WorkflowMode::Standard,
+            ProofTier::Contract,
+            Some("h1"),
+            &[],
+            &ledger,
+            &[],
+        ));
+        assert!(
+            reset
+                .blockers
+                .iter()
+                .any(|b| b.code == "safety_proof_required"),
+            "rejection on HEAD must reset prior standing Step-4 proofs"
         );
     }
 

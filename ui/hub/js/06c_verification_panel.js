@@ -256,10 +256,11 @@ function vfCollectSafetyProofs(board) {
 function renderFormalChecksGroup(runs) {
   const cards = runs.map(run => {
     const errors = Number(run.errors || 0);
+    const distinctStates = Number(run.distinct_states || 0);
     const falsified = Boolean(run.falsified);
-    const passed = errors === 0 && falsified;
-    const sha = String(run.sync_commit_sha || run.head_sha || '').trim().slice(0, 8);
     const mmd = String(run.chart_mmd || '').trim();
+    const passed = errors === 0 && distinctStates > 0 && falsified && Boolean(mmd);
+    const sha = String(run.sync_commit_sha || run.head_sha || '').trim().slice(0, 8);
     const traceHtml = run.falsification_detail
       ? `<div class="vf-trace-box"><div class="vf-trace-label">Falsification Counterexample</div><pre class="vf-mmd-raw">${vfEsc(run.falsification_detail)}</pre></div>`
       : '';

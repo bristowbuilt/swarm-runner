@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::{env, ffi::OsStr, fs, io::Read, time::Duration, time::Instant};
+use std::{env, ffi::OsStr, fs, time::Duration, time::Instant};
 
 use chrono::Utc;
 use thiserror::Error;
@@ -83,17 +83,17 @@ fn ne(s: Option<&str>) -> Option<&str> {
     s.map(str::trim).filter(|v| !v.is_empty())
 }
 
-fn new_tmp(pfx: &str, repo: &Path) -> Result<TempDir, E> {
+fn new_tmp(pfx: &str, repo: Option<&Path>) -> Result<TempDir, E> {
     let dir = env::temp_dir().join(format!("{pfx}-{}", Uuid::new_v4().simple()));
     fs::create_dir_all(&dir)?;
     #[cfg(unix)]
     fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))?;
     let c = canonicalize(&dir)?;
-    if !c.starts_with(repo) {
-        return Ok(TempDir(c));
+    if repo.is_some_and(|r| c.starts_with(r)) {
+        let _ = fs::remove_dir_all(&c);
+        return Err(E::UnsafePath(c, "temp dir inside repo"));
     }
-    let _ = fs::remove_dir_all(&c);
-    Err(E::UnsafePath(c, "temp dir inside repo"))
+    Ok(TempDir(c))
 }
 
 /// Resolves `java`, `tla2tools.jar`, and optional `statechart` CLI from env, hub tools, and PATH.
@@ -194,9 +194,25 @@ fn run_formal_with_tc(o: FormalCheckOptions, tc: &FormalToolchain) -> Result<For
     let (vp, bp) = (view.as_ref().map(|x| &*x.1), b_spec.as_ref().map(|x| &*x.1));
     let fc = b_cfg.as_ref().map_or(&*cfg, |x| &*x.1);
     let sc = tc.statechart.as_deref();
-    let (st, chart, cp, rp) = run_passing(&ctx, sc, (&spec, &cfg, vp, &slug))?;
     let bb = ne(o.broken_spec_content.as_deref());
-    let (falsified, falsification_detail) = run_falsify(&ctx, (&spec, fc, bp, bb))?;
+    let ((st, chart, cp, rp), (falsified, falsification_detail)) = if bb.is_some() || bp.is_some() {
+        std::thread::scope(|scope| {
+            let p_handle = scope.spawn(|| run_passing(&ctx, sc, (&spec, &cfg, vp, &slug)));
+            let f_handle = scope.spawn(|| run_falsify(&ctx, (&spec, fc, bp, bb)));
+            let pass_res = p_handle
+                .join()
+                .unwrap_or_else(|_| Err(E::VerificationFailed("passing thread panicked".into())))?;
+            let fal_res = f_handle.join().unwrap_or_else(|_| {
+                Err(E::FalsificationFailed("falsify thread panicked".into()))
+            })?;
+            Ok::<_, E>((pass_res, fal_res))
+        })?
+    } else {
+        (
+            run_passing(&ctx, sc, (&spec, &cfg, vp, &slug))?,
+            (false, None),
+        )
+    };
     Ok(FormalCheckRun {
         spec_path: spec_rel,
         cfg_path: cfg_rel,
@@ -237,7 +253,7 @@ fn run_passing(c: &Ctx<'_>, sc: Option<&Path>, s: SpecIn<'_>) -> Result<PassOut,
         let (cp, rp) = (dir.join("chart.mmd"), dir.join("report.md"));
         (ok, code, txt, cp, rp.is_file().then_some(rp))
     } else {
-        let meta = new_tmp("swarm-formal-meta", c.2)?;
+        let meta = new_tmp("swarm-formal-meta", Some(c.2))?;
         let dot = c.3.join("graph.dot");
         let (ok, code, txt) = run_tlc(c, &meta.0, s.1, s.0, Some(&dot))?;
         fs::write(c.3.join("tlc.out"), &txt)?;
@@ -270,7 +286,7 @@ fn run_passing(c: &Ctx<'_>, sc: Option<&Path>, s: SpecIn<'_>) -> Result<PassOut,
 }
 
 fn run_falsify(c: &Ctx<'_>, (sp, cfg, bp, bb): FalsifyIn<'_>) -> Result<(bool, Option<String>), E> {
-    let tmp = new_tmp("swarm-formal-falsify", c.2)?;
+    let tmp = new_tmp("swarm-formal-falsify", Some(c.2))?;
     let (target, cfg_use) = match (bb, bp) {
         (None, None) => return Ok((false, None)),
         (None, Some(p)) if p.parent() == cfg.parent() => (p.to_path_buf(), cfg.to_path_buf()),
@@ -369,16 +385,13 @@ fn resolve_file(raw: &str, xs: &[&str], repo: &Path, run: Option<&Path>) -> Resu
 }
 
 fn exec_timeout(cmd: &mut Command, s: &'static str, t: Option<Duration>) -> Result<ExecOut, E> {
-    fn drain<R: Read + Send + 'static>(p: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
-        std::thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = p.map(|mut r| r.read_to_end(&mut b));
-            b
-        })
-    }
+    let io_dir = new_tmp("swarm-formal-io", None)?;
+    let (out_p, err_p) = (io_dir.0.join("stdout.log"), io_dir.0.join("stderr.log"));
+    let (out_f, err_f) = (fs::File::create(&out_p)?, fs::File::create(&err_p)?);
     platform::configure_background_command(cmd);
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::from(out_f))
+        .stderr(Stdio::from(err_f));
     #[cfg(unix)]
     if t.is_some() {
         std::os::unix::process::CommandExt::process_group(cmd, 0);
@@ -386,8 +399,8 @@ fn exec_timeout(cmd: &mut Command, s: &'static str, t: Option<Duration>) -> Resu
     let mut ch = cmd
         .spawn()
         .map_err(|e| E::VerificationFailed(format!("spawn {s}: {e}")))?;
-    let (oh, eh) = (drain(ch.stdout.take()), drain(ch.stderr.take()));
     let dl = t.map(|d| Instant::now() + d);
+    let mut sleep_ms = 1u64;
     let st = loop {
         if let Some(st) = ch.try_wait()? {
             break st;
@@ -402,10 +415,11 @@ fn exec_timeout(cmd: &mut Command, s: &'static str, t: Option<Duration>) -> Resu
             let _ = ch.wait();
             return Err(E::VerificationFailed(format!("{s} timed out")));
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(sleep_ms));
+        sleep_ms = (sleep_ms * 2).min(20);
     };
-    let (o, e) = (oh.join().unwrap_or_default(), eh.join().unwrap_or_default());
-    let (os, es) = (String::from_utf8_lossy(&o), String::from_utf8_lossy(&e));
+    let os = fs::read_to_string(&out_p).unwrap_or_default();
+    let es = fs::read_to_string(&err_p).unwrap_or_default();
     Ok((st.success(), st.code(), format!("{os}\n{es}")))
 }
 

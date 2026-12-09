@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use std::{env, fs, io::Read};
+use std::{env, fs};
 
 use chrono::Utc;
 use thiserror::Error;
@@ -157,6 +157,7 @@ pub fn run_verification_pack(opts: VerifyPackRunOptions) -> Result<VerificationP
     let do_seed = opts.seed.unwrap_or_else(|| ctl_supports_seed(&ctl, &repo));
     let seed_ok = !do_seed || (up_ok && exec("seed", &["seed", "--state-dir", &st])?.0);
     let doctor_passed = up_ok && seed_ok && exec("doctor", &["doctor", "--state-dir", &st])?.0;
+    let _ = fs::remove_file(ev_dir.join("summary.json"));
     let vargs = ["verify", &target, "--state-dir", &st, "--evidence-dir", &ev];
     let verify_ok = doctor_passed && exec("verify", &vargs)?.0;
     // Teardown always runs unconditionally regardless of earlier step failure or timeout.
@@ -166,8 +167,12 @@ pub fn run_verification_pack(opts: VerifyPackRunOptions) -> Result<VerificationP
         .max(alive_pids(&state.0));
     let teardown_clean = down_ok && leaked_processes == 0;
     let ev_ok = ev_dir.is_dir();
-    let features = fs::read_to_string(ev_dir.join("summary.json"))
-        .map_or_else(|_| Vec::new(), |r| parse_verify_summary_json(&r));
+    let features = if doctor_passed {
+        fs::read_to_string(ev_dir.join("summary.json"))
+            .map_or_else(|_| Vec::new(), |r| parse_verify_summary_json(&r))
+    } else {
+        Vec::new()
+    };
     let git_clean = check_git_clean(&repo);
     let passed =
         up_ok && seed_ok && doctor_passed && verify_ok && teardown_clean && git_clean && ev_ok;
@@ -235,16 +240,6 @@ fn ctl_supports_seed(ctl: &Path, repo: &Path) -> bool {
     fs::read_to_string(ctl).is_ok_and(|s| s.lines().map(str::trim).any(hit))
 }
 
-fn drain<R: Read + Send + 'static>(p: Option<R>) -> std::thread::JoinHandle<Vec<u8>> {
-    std::thread::spawn(move || {
-        let mut b = Vec::new();
-        if let Some(mut r) = p {
-            let _ = r.read_to_end(&mut b);
-        }
-        b
-    })
-}
-
 fn run_ctl(
     ctl: &Path,
     cwd: &Path,
@@ -252,17 +247,21 @@ fn run_ctl(
     args: &[&str],
     limit: Option<Duration>,
 ) -> Result<(bool, String, String), E> {
+    let io_dir = new_state_dir(cwd)?;
+    let (out_p, err_p) = (io_dir.0.join("stdout.log"), io_dir.0.join("stderr.log"));
+    let (out_f, err_f) = (fs::File::create(&out_p)?, fs::File::create(&err_p)?);
     let mut cmd = Command::new(ctl);
     cmd.args(args).current_dir(cwd).stdin(Stdio::null());
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdout(Stdio::from(out_f)).stderr(Stdio::from(err_f));
     platform::configure_background_command(&mut cmd);
     #[cfg(unix)]
     if limit.is_some() {
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     }
     let mut child = cmd.spawn().map_err(|e| E::Spawn(step, e))?;
-    let (oh, eh) = (drain(child.stdout.take()), drain(child.stderr.take()));
+    drop(cmd);
     let dl = limit.map(|d| Instant::now() + d);
+    let mut sleep_ms = 1u64;
     let (st, to) = loop {
         if let Some(s) = child.try_wait()? {
             break (Some(s), false);
@@ -277,7 +276,8 @@ fn run_ctl(
             let _ = child.wait();
             break (None, true);
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(Duration::from_millis(sleep_ms));
+        sleep_ms = (sleep_ms * 2).min(20);
     };
     let ok = !to && st.is_some_and(|s| s.success());
     let tag = if ok {
@@ -287,16 +287,9 @@ fn run_ctl(
     } else {
         format!("exit({})", st.and_then(|s| s.code()).unwrap_or(-1))
     };
-    let (o, e) = (oh.join().unwrap_or_default(), eh.join().unwrap_or_default());
-    Ok((
-        ok,
-        tag,
-        format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&o),
-            String::from_utf8_lossy(&e)
-        ),
-    ))
+    let o = fs::read_to_string(&out_p).unwrap_or_default();
+    let e = fs::read_to_string(&err_p).unwrap_or_default();
+    Ok((ok, tag, format!("{o}\n{e}")))
 }
 
 fn alive_pids(dir: &Path) -> u32 {
@@ -413,5 +406,44 @@ mod tests {
         let bad = run_verification_pack(opts("bad", Some(false))).expect("bad");
         assert!(!bad.passed && !bad.doctor_passed && bad.teardown_clean);
         assert_eq!(fs::read_to_string(&flog).expect("f"), "up\ndoctor\ndown\n");
+    }
+
+    #[test]
+    fn failed_doctor_clears_stale_summary_and_bg_daemon_does_not_hang_io() {
+        let tmp = tempfile::TempDir::new().expect("tmp");
+        let (repo, run_dir) = (tmp.path().join("r"), tmp.path().join("run"));
+        let pack = repo.join(".swarm/verify/stale");
+        fs::create_dir_all(&pack).expect("m");
+        let ctl = pack.join("ctl");
+        fs::write(
+            &ctl,
+            "#!/bin/sh\ncase \"$1\" in\nup) (sleep 5 >/dev/null 2>&1 &) ;;\ndoctor) exit 1 ;;\ndown) echo '{\"lingeringProcesses\":0}' ;;\nesac\n",
+        )
+        .expect("w");
+        fs::set_permissions(&ctl, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let stale_ev = run_dir.join("evidence/stale");
+        fs::create_dir_all(&stale_ev).expect("ev");
+        fs::write(
+            stale_ev.join("summary.json"),
+            r#"{"features":[{"id":"stale-feat","passed":true}]}"#,
+        )
+        .expect("stale");
+        let t0 = Instant::now();
+        let res = run_verification_pack(VerifyPackRunOptions {
+            repo_root: repo,
+            run_dir,
+            pack_name: "stale".to_owned(),
+            target: "all".to_owned(),
+            seed: Some(false),
+            runner: Some("qa".to_owned()),
+        })
+        .expect("run");
+        assert!(!res.passed && !res.doctor_passed);
+        assert_eq!(
+            res.features,
+            Vec::new(),
+            "stale summary.json must be cleared"
+        );
+        assert!(t0.elapsed() < Duration::from_secs(3), "bg fd must not hang");
     }
 }
