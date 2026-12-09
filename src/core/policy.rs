@@ -1,7 +1,7 @@
 use crate::core::board::MemberRecord;
 use crate::core::checks::normalize_rel_path;
 use crate::core::error::CoreError;
-use crate::core::types::{MemberName, MemberState, RoleId, WorkflowMode};
+use crate::core::types::{MemberName, MemberState, RoleId, WorkflowMode, WorkspaceMode};
 
 /// Enforces Antigravity's minimal RBAC physics:
 /// - Coordinator can `title`, `kill` any worker, and `model`-switch any member.
@@ -147,4 +147,79 @@ pub fn validate_owned_paths(paths: &[String]) -> Result<(), CoreError> {
         }
     }
     Ok(())
+}
+
+/// Returns `true` iff `role` edits repository files and must run in an isolated git worktree
+/// unless the owner explicitly consents to `workspace: "inherit"`.
+#[allow(clippy::todo, reason = "PDD spec outline; builder implements")]
+pub fn role_requires_worktree(_role: RoleId) -> bool {
+    todo!("implement role_requires_worktree for GH #37")
+}
+
+/// Enforces that builder/tester roles never silently fall back to `WorkspaceMode::Inherit` in a
+/// git repository without explicit owner consent.
+#[allow(clippy::todo, reason = "PDD spec outline; builder implements")]
+pub fn authorize_workspace_mode(
+    _actor: &MemberName,
+    _role: RoleId,
+    _workspace: WorkspaceMode,
+    _is_git_repo: bool,
+    _inherit_consented: bool,
+) -> Result<(), CoreError> {
+    todo!("implement authorize_workspace_mode for GH #37")
+}
+
+/// Pure inputs describing the checkout state at run completion when evaluating whether
+/// consented-fallback PR-per-swarm may safely branch from `HEAD` and push to `origin`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackPrContext {
+    pub inherit_consented: bool,
+    pub run_start_sha: Option<String>,
+    pub current_head_sha: Option<String>,
+    pub start_is_ancestor_of_head: bool,
+    pub working_tree_dirty: bool,
+    pub current_branch: Option<String>,
+    pub run_base_branch: Option<String>,
+    pub commits_since_start: Vec<String>,
+    pub non_run_commits: Vec<String>,
+}
+
+/// Machine-checkable reason why consented-fallback PR-per-swarm refused to auto-push `HEAD`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FallbackPrUnsafeReason {
+    MissingRunStartSha,
+    MissingHeadSha,
+    DirtyWorkingTree,
+    BranchChangedOrDetached,
+    HeadDivergedFromStart,
+    NoCommitsSinceStart,
+    NonRunCommitsPresent,
+}
+
+/// Pure decision returned by [`evaluate_fallback_pr_safety`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FallbackPrDecision {
+    NotConsented,
+    SafeToBranchAndPush {
+        head_sha: String,
+        commit_count: usize,
+    },
+    Unsafe {
+        reason: FallbackPrUnsafeReason,
+        detail: String,
+    },
+}
+
+/// Evaluates whether a consented-inherit run can safely create `swarm/<run>-<slug>` from `HEAD`
+/// and push it, or must refuse to push and fail loudly with a Decision Card.
+#[allow(clippy::todo, reason = "PDD spec outline; builder implements")]
+pub fn evaluate_fallback_pr_safety(_ctx: &FallbackPrContext) -> FallbackPrDecision {
+    todo!("implement evaluate_fallback_pr_safety for GH #37")
+}
+
+/// Formats the PR body advisory note recommending a merge commit (not squash) when the owner's
+/// local `base_branch` already holds the run's commits.
+#[allow(clippy::todo, reason = "PDD spec outline; builder implements")]
+pub fn format_local_base_merge_advice(_base_branch: &str) -> String {
+    todo!("implement format_local_base_merge_advice for GH #37")
 }

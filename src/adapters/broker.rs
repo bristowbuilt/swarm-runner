@@ -55,6 +55,9 @@ pub use broker_progress::{
 
 pub const MAX_ACTIVITY_PER_MEMBER: usize = 50;
 
+/// Board meta key recording explicit owner consent to run builders/testers in `workspace: "inherit"`.
+pub const WORKTREE_INHERIT_CONSENT_META_KEY: &str = "worktree_inherit_consent";
+
 #[derive(Debug, Error)]
 pub enum BrokerError {
     #[error(transparent)]
@@ -334,6 +337,25 @@ impl SwarmBroker {
     pub fn get_goal(&self) -> Result<Option<String>, BrokerError> {
         let store = self.lock_store()?;
         Ok(store.get_meta("goal")?)
+    }
+
+    /// Returns the starting commit SHA (`base_sha`) recorded when this run was opened.
+    #[allow(clippy::todo, reason = "PDD spec outline; builder implements")]
+    pub fn base_sha(&self) -> Result<Option<String>, BrokerError> {
+        todo!("implement SwarmBroker::base_sha for GH #37")
+    }
+
+    /// Returns `true` iff the owner explicitly consented to running builders/testers in
+    /// `workspace: "inherit"` on this run.
+    #[allow(clippy::todo, reason = "PDD spec outline; builder implements")]
+    pub fn has_inherit_workspace_consent(&self) -> Result<bool, BrokerError> {
+        todo!("implement SwarmBroker::has_inherit_workspace_consent for GH #37")
+    }
+
+    /// Persists the owner's worktree-fallback consent decision in `run.db` metadata.
+    #[allow(clippy::todo, reason = "PDD spec outline; builder implements")]
+    pub fn set_inherit_workspace_consent(&self, _consented: bool) -> Result<(), BrokerError> {
+        todo!("implement SwarmBroker::set_inherit_workspace_consent for GH #37")
     }
 
     pub fn list_members_with_tokens(&self) -> Result<Vec<(MemberRecord, String)>, BrokerError> {

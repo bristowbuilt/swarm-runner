@@ -495,6 +495,34 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         self.escalate_to_user(repo_id, &created.id, &user_title, &user_summary, &[])
     }
 
+    /// Ensures a single `AwaitingUser` Decision Card asking the owner whether builders/testers
+    /// may fall back to `workspace: "inherit"` after git worktree creation failed.
+    #[allow(clippy::todo, reason = "PDD spec outline; builder implements")]
+    pub fn ensure_worktree_fallback_escalation(
+        &self,
+        _repo_id: &str,
+        _run_id: &str,
+        _worktree_error: &str,
+    ) -> Result<SwarmEscalation, HubError> {
+        todo!("implement ensure_worktree_fallback_escalation for GH #37")
+    }
+
+    /// Ensures a single `AwaitingUser` Decision Card when consented-fallback PR-per-swarm cannot
+    /// safely auto-push (e.g., HEAD contains non-run commits or dirty tree), surfacing the manual
+    /// "Push and open PR" action.
+    #[allow(clippy::todo, reason = "PDD spec outline; builder implements")]
+    pub fn ensure_pr_fallback_blocked_escalation(
+        &self,
+        _repo_id: &str,
+        _run_id: &str,
+        _branch: &str,
+        _base: &str,
+        _title: &str,
+        _reason: &str,
+    ) -> Result<SwarmEscalation, HubError> {
+        todo!("implement ensure_pr_fallback_blocked_escalation for GH #37")
+    }
+
     fn dismiss_spawn_blocked_escalations(&self, repo_id: &str, run_id: &str, store: &AdvisorStore) {
         let Ok(escalations) = store.list_escalations() else {
             return;

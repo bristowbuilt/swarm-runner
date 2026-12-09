@@ -204,3 +204,43 @@ pub fn format_coordinator_resolution_post(
         esc.id, actor, clean_res
     )
 }
+
+/// Marker identifying a user-consent Decision Card when git worktree creation fails
+/// and a builder/tester would otherwise fall back to `workspace: "inherit"`.
+pub const WORKTREE_FALLBACK_MARKER: &str = "[worktree-fallback]";
+
+/// Option label granting explicit owner consent to run builders/testers in the main checkout.
+pub const WORKTREE_FALLBACK_APPROVE_OPTION: &str = "Build in my main checkout";
+
+/// Option label declining main-checkout fallback and keeping worktree isolation required.
+pub const WORKTREE_FALLBACK_DENY_OPTION: &str =
+    "Keep worktrees required (do not edit main checkout)";
+
+/// Marker identifying a Decision Card raised when consented-fallback auto-PR cannot safely push.
+pub const PR_FALLBACK_BLOCKED_MARKER: &str = "[pr-fallback-blocked]";
+
+/// Option label on the blocked-PR Decision Card for triggering the manual `POST /push-pr` action.
+pub const PR_FALLBACK_PUSH_OPTION: &str = "Push and open PR";
+
+/// Option label on the blocked-PR Decision Card for skipping the PR for now.
+pub const PR_FALLBACK_SKIP_OPTION: &str = "Skip PR for now";
+
+/// Returns `true` iff `esc` is a worktree-fallback consent Decision Card (must be answered by the
+/// owner, never resolved by the Advisor).
+#[allow(clippy::todo, reason = "PDD spec outline; builder implements")]
+pub fn is_worktree_fallback_escalation(_esc: &SwarmEscalation) -> bool {
+    todo!("implement is_worktree_fallback_escalation for GH #37")
+}
+
+/// Returns `true` iff an owner's resolution text for a worktree-fallback Decision Card explicitly
+/// approves building in the main checkout.
+#[allow(clippy::todo, reason = "PDD spec outline; builder implements")]
+pub fn worktree_fallback_resolution_grants_consent(_resolution: &str) -> bool {
+    todo!("implement worktree_fallback_resolution_grants_consent for GH #37")
+}
+
+/// Returns `true` iff `esc` is a loud failure Decision Card for a blocked fallback PR push.
+#[allow(clippy::todo, reason = "PDD spec outline; builder implements")]
+pub fn is_pr_fallback_blocked_escalation(_esc: &SwarmEscalation) -> bool {
+    todo!("implement is_pr_fallback_blocked_escalation for GH #37")
+}
