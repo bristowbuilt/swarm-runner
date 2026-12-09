@@ -722,20 +722,24 @@ fn cmd_render_prompt(target: &Path, role_raw: &str, name_raw: &str, brief: &str)
         }
     };
     let packs = PacksLoader::default_from_env_or_cwd();
+    let proof_tier = config.project.proof_tier;
+    let workflow_mode = crate::core::types::WorkflowMode::Standard;
     let role_persona = packs.load_role_persona(target, role);
     let profile_hints = packs.load_profile_hints(
         target,
         &config.project.domains,
         config.project.architecture.as_deref(),
     );
+    let principles = packs.load_principles_for_role(target, role, workflow_mode, proof_tier);
     let jig_hints = packs.load_jig_hints(target, &config.project.jigs);
     let rendered = compose_worker_prompt(&PromptInputs {
         member_name: &member_name,
         role,
-        proof_tier: config.project.proof_tier,
-        workflow_mode: crate::core::types::WorkflowMode::Standard,
+        proof_tier,
+        workflow_mode,
         role_persona: &role_persona,
         profile_hints: &profile_hints,
+        principles: &principles,
         jig_hints: &jig_hints,
         brief,
     });

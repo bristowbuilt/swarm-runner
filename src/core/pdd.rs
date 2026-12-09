@@ -249,6 +249,7 @@ pub fn validate_role_separation(
                     | RoleId::Challenger
                     | RoleId::VisualCritic
                     | RoleId::Qa
+                    | RoleId::FormalVerifier
                     | RoleId::Tester
             ) | (
                 RoleId::SpecAuthor
@@ -258,6 +259,7 @@ pub fn validate_role_separation(
                     | RoleId::Challenger
                     | RoleId::VisualCritic
                     | RoleId::Qa
+                    | RoleId::FormalVerifier
                     | RoleId::Tester,
                 RoleId::Builder
             ) | (RoleId::SpecAuthor, RoleId::SpecChallenger)

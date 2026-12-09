@@ -15,6 +15,8 @@ use crate::core::types::{MemberName, ProofTier, RoleId, Seq, SwarmPlan, Workspac
 mod mcp_escalate;
 #[path = "mcp_qa.rs"]
 mod mcp_qa;
+#[path = "mcp_verify.rs"]
+mod mcp_verify;
 
 #[derive(Debug, Clone)]
 pub struct McpAppState {
@@ -108,6 +110,39 @@ async fn board_snapshot_handler(
     let proof_tier = state.broker.get_proof_tier().ok();
     let completion_gate = state.broker.evaluate_completion_gate(None).ok();
     let verification = state.broker.get_verification_ledger().ok();
+    let safety_proofs: Vec<Value> = verification
+        .as_ref()
+        .map(|ledger| {
+            ledger
+                .qa_sign_offs
+                .iter()
+                .flat_map(|s| {
+                    s.safety_proofs.iter().map(move |p| {
+                        json!({
+                            "verifier": &s.verifier,
+                            "role": s.role,
+                            "approved": s.approved,
+                            "builder": &s.builder,
+                            "commit_sha": &s.commit_sha,
+                            "recorded_at_utc": &s.recorded_at_utc,
+                            "surface": &p.surface,
+                            "safety_fact": &p.safety_fact,
+                            "proof_step": p.proof_step,
+                            "command": &p.command,
+                            "exit_code": p.exit_code,
+                            "observed": &p.observed,
+                        })
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let verification_packs = verification
+        .as_ref()
+        .map_or(&[][..], |ledger| ledger.verification_packs.as_slice());
+    let formal_checks = verification
+        .as_ref()
+        .map_or(&[][..], |ledger| ledger.formal_checks.as_slice());
 
     Ok(Json(json!({
         "title": title,
@@ -115,7 +150,10 @@ async fn board_snapshot_handler(
         "workflow_mode": workflow_mode,
         "proof_tier": proof_tier,
         "completion_gate": completion_gate,
-        "verification": verification,
+        "verification": &verification,
+        "safety_proofs": safety_proofs,
+        "verification_packs": verification_packs,
+        "formal_checks": formal_checks,
         "members": members,
         "channels": channels.into_iter().map(|c| json!({
             "name": c.name,
@@ -218,8 +256,14 @@ async fn dispatch_tool_call(
             "swarm_wait" => handle_swarm_wait(broker, actor, &args).await,
             "pdd" => handle_pdd_tool(broker, actor, &args),
             "run_check" => off_the_async_threads(|| mcp_qa::handle_run_check(broker, actor, &args)),
-            "impact_scan" => handle_impact_scan(broker, actor, &args),
+            "impact_scan" => off_the_async_threads(|| handle_impact_scan(broker, actor, &args)),
             "run_visual_qa" => mcp_qa::handle_run_visual_qa(broker, actor, &args).await,
+            "run_verification_pack" => off_the_async_threads(|| {
+                mcp_verify::handle_run_verification_pack(broker, actor, &args)
+            }),
+            "run_formal_check" => {
+                off_the_async_threads(|| mcp_verify::handle_run_formal_check(broker, actor, &args))
+            }
             "escalate" => mcp_escalate::handle_escalate(broker, actor, &args),
             "request_design_check" => {
                 mcp_escalate::handle_request_design_check(broker, actor, &args).await
@@ -492,6 +536,14 @@ fn refuse_scout_tool(
         "run_visual_qa" => (
             "run_visual_qa",
             "a scout is read-only and cannot run commands or record visual QA; ask the coordinator for a QA role",
+        ),
+        "run_verification_pack" => (
+            "run_verification_pack",
+            "a scout is read-only and cannot run or record verification packs; ask the coordinator for a QA or verifier role",
+        ),
+        "run_formal_check" => (
+            "run_formal_check",
+            "a scout is read-only and cannot run or record formal checks; ask the coordinator for a formal-verifier or reviewer role",
         ),
         "request_design_check" => (
             "request_design_check",
@@ -793,6 +845,8 @@ fn tool_descriptors() -> Vec<Value> {
         mcp_qa::run_check_tool_descriptor(),
         impact_scan_tool_descriptor(),
         mcp_qa::run_visual_qa_tool_descriptor(),
+        mcp_verify::run_verification_pack_tool_descriptor(),
+        mcp_verify::run_formal_check_tool_descriptor(),
         mcp_escalate::escalate_tool_descriptor(),
         mcp_escalate::request_design_check_tool_descriptor(),
         json!({
@@ -931,12 +985,52 @@ mod schema_tests {
             "invariants",
             "test_command",
             "build_command",
+            "safety_proofs",
         ] {
             assert!(props.get(key).is_some(), "pdd schema missing {key}");
         }
         // Agents approve as themselves; they cannot name an approver or claim the owner's mode.
         for key in ["mode", "approver"] {
             assert!(props.get(key).is_none(), "pdd schema must not offer {key}");
+        }
+    }
+
+    #[test]
+    fn verification_pack_and_formal_check_schemas_registered() {
+        let tools = tool_descriptors();
+        let pack = tools
+            .iter()
+            .find(|t| t["name"] == "run_verification_pack")
+            .map_or(
+                &serde_json::Value::Null,
+                |t| &t["inputSchema"]["properties"],
+            );
+        for key in ["pack", "pack_name", "target", "seed"] {
+            assert!(
+                pack.get(key).is_some(),
+                "run_verification_pack schema missing {key}"
+            );
+        }
+        let formal = tools
+            .iter()
+            .find(|t| t["name"] == "run_formal_check")
+            .map_or(
+                &serde_json::Value::Null,
+                |t| &t["inputSchema"]["properties"],
+            );
+        for key in [
+            "spec_path",
+            "cfg_path",
+            "view_path",
+            "broken_spec_path",
+            "broken_spec_content",
+            "broken_cfg_path",
+            "sync_commit_sha",
+        ] {
+            assert!(
+                formal.get(key).is_some(),
+                "run_formal_check schema missing {key}"
+            );
         }
     }
 

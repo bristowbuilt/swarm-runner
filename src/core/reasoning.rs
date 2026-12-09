@@ -94,9 +94,11 @@ pub const fn default_reasoning_effort_for_role(role: RoleId) -> ReasoningEffort 
         | RoleId::Tester
         | RoleId::SpecChallenger
         | RoleId::Challenger => ReasoningEffort::Medium,
-        RoleId::SpecAuthor | RoleId::Reviewer | RoleId::SeamReviewer | RoleId::Builder => {
-            ReasoningEffort::High
-        }
+        RoleId::SpecAuthor
+        | RoleId::Reviewer
+        | RoleId::SeamReviewer
+        | RoleId::Builder
+        | RoleId::FormalVerifier => ReasoningEffort::High,
     }
 }
 

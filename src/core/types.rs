@@ -227,6 +227,7 @@ pub enum RoleId {
     Challenger,
     VisualCritic,
     Qa,
+    FormalVerifier,
     Mechanic,
     Helper,
     /// Read-only explorer: answers one question about the code and writes notes.
@@ -246,6 +247,7 @@ impl RoleId {
             Self::Challenger => "challenger",
             Self::VisualCritic => "visual-critic",
             Self::Qa => "qa",
+            Self::FormalVerifier => "formal-verifier",
             Self::Mechanic => "mechanic",
             Self::Helper => "helper",
             Self::Scout => "scout",
@@ -264,6 +266,7 @@ impl RoleId {
             "challenger" => Some(Self::Challenger),
             "visual-critic" | "visual-reviewer" => Some(Self::VisualCritic),
             "qa" | "qa-engineer" | "e2e-qa" => Some(Self::Qa),
+            "formal-verifier" | "formal" | "tla" => Some(Self::FormalVerifier),
             "mechanic" | "tweak" => Some(Self::Mechanic),
             "helper" | "worker" | "explorer" => Some(Self::Helper),
             "scout" => Some(Self::Scout),
@@ -303,8 +306,8 @@ impl WorkflowMode {
     /// Roles that may be added to a run in this mode. The add-worker path enforces it.
     pub const fn allowed_roles(self) -> &'static [RoleId] {
         use RoleId::{
-            Builder, Challenger, Helper, Qa, Reviewer, Scout, SeamReviewer, SpecAuthor,
-            SpecChallenger, Tester, VisualCritic,
+            Builder, Challenger, FormalVerifier, Helper, Qa, Reviewer, Scout, SeamReviewer,
+            SpecAuthor, SpecChallenger, Tester, VisualCritic,
         };
         match self {
             Self::Standard => &[
@@ -318,6 +321,7 @@ impl WorkflowMode {
                 Challenger,
                 VisualCritic,
                 Qa,
+                FormalVerifier,
                 Helper,
             ],
             Self::QuickFix => &[Builder, Reviewer, Qa],
