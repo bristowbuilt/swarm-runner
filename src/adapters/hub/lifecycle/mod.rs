@@ -22,7 +22,12 @@ use crate::adapters::hub::types::{
 use crate::adapters::supervisor::{AttachedRunOptions, SwarmSupervisor};
 use crate::core::board::{SpawnFailureSnapshot, format_spawn_blocked_summary};
 use crate::core::error::CoreError;
-use crate::core::escalation::{EscalationCategory, EscalationStatus, SwarmEscalation};
+use crate::core::escalation::{
+    EscalationCategory, EscalationOption, EscalationStatus, PR_FALLBACK_BLOCKED_MARKER,
+    PR_FALLBACK_PUSH_OPTION, PR_FALLBACK_SKIP_OPTION, SwarmEscalation,
+    WORKTREE_FALLBACK_APPROVE_OPTION, WORKTREE_FALLBACK_DENY_OPTION, WORKTREE_FALLBACK_MARKER,
+    is_pr_fallback_blocked_escalation, is_worktree_fallback_escalation,
+};
 use crate::core::linear::SwarmLifecycleEvent;
 use crate::core::types::{MemberName, Seq};
 
@@ -497,30 +502,164 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
 
     /// Ensures a single `AwaitingUser` Decision Card asking the owner whether builders/testers
     /// may fall back to `workspace: "inherit"` after git worktree creation failed.
-    #[allow(clippy::todo, reason = "PDD spec outline; builder implements")]
     pub fn ensure_worktree_fallback_escalation(
         &self,
-        _repo_id: &str,
-        _run_id: &str,
-        _worktree_error: &str,
+        repo_id: &str,
+        run_id: &str,
+        worktree_error: &str,
     ) -> Result<SwarmEscalation, HubError> {
-        todo!("implement ensure_worktree_fallback_escalation for GH #37")
+        let clean_err = match worktree_error.trim() {
+            "" => "git worktree creation failed",
+            other => other,
+        };
+        let coord_summary = format!(
+            "{WORKTREE_FALLBACK_MARKER} Git worktree creation failed; owner consent required before builders/testers may work in the main checkout."
+        );
+        let coord_details = format!(
+            "Run: {run_id}\nWorktree error: {clean_err}\nBuilders and testers remain blocked from workspace 'inherit' until the owner explicitly approves."
+        );
+        let user_summary = format!(
+            "Git couldn't create an isolated worktree for this run, so builders and testers were stopped before editing your checkout.\n\nError: {clean_err}\n\nChoose whether to allow this run to build directly in your main checkout, or keep worktrees required while you fix the worktree issue."
+        );
+        let options = [
+            EscalationOption {
+                label: WORKTREE_FALLBACK_DENY_OPTION.to_owned(),
+                recommended: true,
+            },
+            EscalationOption {
+                label: WORKTREE_FALLBACK_APPROVE_OPTION.to_owned(),
+                recommended: false,
+            },
+        ];
+        self.ensure_owner_decision_card(
+            repo_id,
+            run_id,
+            is_worktree_fallback_escalation,
+            &coord_summary,
+            &coord_details,
+            "Worktrees failed — build in your main checkout?",
+            &user_summary,
+            &options,
+        )
     }
 
     /// Ensures a single `AwaitingUser` Decision Card when consented-fallback PR-per-swarm cannot
     /// safely auto-push (e.g., HEAD contains non-run commits or dirty tree), surfacing the manual
     /// "Push and open PR" action.
-    #[allow(clippy::todo, reason = "PDD spec outline; builder implements")]
     pub fn ensure_pr_fallback_blocked_escalation(
         &self,
-        _repo_id: &str,
-        _run_id: &str,
-        _branch: &str,
-        _base: &str,
-        _title: &str,
-        _reason: &str,
+        repo_id: &str,
+        run_id: &str,
+        branch: &str,
+        base: &str,
+        title: &str,
+        reason: &str,
     ) -> Result<SwarmEscalation, HubError> {
-        todo!("implement ensure_pr_fallback_blocked_escalation for GH #37")
+        let clean_reason = match reason.trim() {
+            "" => "checkout state was not safe for automatic branch push",
+            other => other,
+        };
+        let clean_title = title.trim();
+        let coord_summary = format!(
+            "{PR_FALLBACK_BLOCKED_MARKER} Automatic PR push blocked for branch `{branch}`: {clean_reason}"
+        );
+        let coord_details = format!(
+            "Run: {run_id}\nTitle: {clean_title}\nTarget branch: {branch}\nBase branch: {base}\nReason: {clean_reason}\nManual action: {PR_FALLBACK_PUSH_OPTION} (POST /push-pr)"
+        );
+        let user_title = if clean_title.is_empty() {
+            "PR not pushed — checkout needs review".to_owned()
+        } else {
+            format!("PR not pushed — {clean_title}")
+        };
+        let user_summary = format!(
+            "Swarm run `{run_id}` finished in consented checkout fallback mode, but automatic PR creation for branch `{branch}` (base `{base}`) was blocked so unrelated changes aren't pushed.\n\nReason: {clean_reason}\n\nInspect your checkout and use \"{PR_FALLBACK_PUSH_OPTION}\" when ready."
+        );
+        let options = [
+            EscalationOption {
+                label: PR_FALLBACK_PUSH_OPTION.to_owned(),
+                recommended: false,
+            },
+            EscalationOption {
+                label: PR_FALLBACK_SKIP_OPTION.to_owned(),
+                recommended: true,
+            },
+        ];
+        self.ensure_owner_decision_card(
+            repo_id,
+            run_id,
+            is_pr_fallback_blocked_escalation,
+            &coord_summary,
+            &coord_details,
+            &user_title,
+            &user_summary,
+            &options,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared deduplicating builder for owner-facing Decision Cards"
+    )]
+    fn ensure_owner_decision_card(
+        &self,
+        repo_id: &str,
+        run_id: &str,
+        matches_card: fn(&SwarmEscalation) -> bool,
+        coord_summary: &str,
+        coord_details: &str,
+        user_title: &str,
+        user_summary: &str,
+        options: &[EscalationOption],
+    ) -> Result<SwarmEscalation, HubError> {
+        let (_, store) = self.open_store(repo_id)?;
+        let existing: Vec<SwarmEscalation> = store
+            .list_escalations()?
+            .into_iter()
+            .filter(|e| e.run_id == run_id && matches_card(e))
+            .collect();
+
+        if let Some(awaiting) = existing
+            .iter()
+            .find(|e| e.status == EscalationStatus::AwaitingUser)
+        {
+            return Ok(awaiting.clone());
+        }
+
+        if let Some(pending) = existing
+            .iter()
+            .find(|e| e.status == EscalationStatus::PendingAdvisor)
+        {
+            return match self.escalate_to_user(
+                repo_id,
+                &pending.id,
+                user_title,
+                user_summary,
+                options,
+            ) {
+                Ok(promoted) => Ok(promoted),
+                Err(err) => {
+                    let current = store.get_escalation(&pending.id)?;
+                    if current.status == EscalationStatus::AwaitingUser {
+                        Ok(current)
+                    } else {
+                        Err(err)
+                    }
+                }
+            };
+        }
+
+        let created = store.create_escalation(
+            run_id,
+            "main",
+            EscalationCategory::ExternalActionRequired,
+            coord_summary,
+            Some(coord_details),
+        )?;
+        self.emit(HubEvent::EscalationCreated {
+            repo_id: repo_id.to_owned(),
+            escalation: created.clone(),
+        });
+        self.escalate_to_user(repo_id, &created.id, user_title, user_summary, options)
     }
 
     fn dismiss_spawn_blocked_escalations(&self, repo_id: &str, run_id: &str, store: &AdvisorStore) {

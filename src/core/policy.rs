@@ -151,22 +151,34 @@ pub fn validate_owned_paths(paths: &[String]) -> Result<(), CoreError> {
 
 /// Returns `true` iff `role` edits repository files and must run in an isolated git worktree
 /// unless the owner explicitly consents to `workspace: "inherit"`.
-#[allow(clippy::todo, reason = "PDD spec outline; builder implements")]
-pub fn role_requires_worktree(_role: RoleId) -> bool {
-    todo!("implement role_requires_worktree for GH #37")
+pub const fn role_requires_worktree(role: RoleId) -> bool {
+    matches!(role, RoleId::Builder | RoleId::Tester)
 }
 
 /// Enforces that builder/tester roles never silently fall back to `WorkspaceMode::Inherit` in a
 /// git repository without explicit owner consent.
-#[allow(clippy::todo, reason = "PDD spec outline; builder implements")]
 pub fn authorize_workspace_mode(
-    _actor: &MemberName,
-    _role: RoleId,
-    _workspace: WorkspaceMode,
-    _is_git_repo: bool,
-    _inherit_consented: bool,
+    actor: &MemberName,
+    role: RoleId,
+    workspace: WorkspaceMode,
+    is_git_repo: bool,
+    inherit_consented: bool,
 ) -> Result<(), CoreError> {
-    todo!("implement authorize_workspace_mode for GH #37")
+    if is_git_repo
+        && workspace == WorkspaceMode::Inherit
+        && role_requires_worktree(role)
+        && !inherit_consented
+    {
+        return Err(CoreError::PermissionDenied {
+            actor: actor.to_string(),
+            action: "swarm.add",
+            reason: format!(
+                "role '{}' requires an isolated git worktree and cannot fall back to workspace 'inherit' without explicit owner consent; an owner Decision Card has been raised — wait for owner approval instead of retrying",
+                role.as_str()
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Pure inputs describing the checkout state at run completion when evaluating whether
@@ -212,14 +224,87 @@ pub enum FallbackPrDecision {
 
 /// Evaluates whether a consented-inherit run can safely create `swarm/<run>-<slug>` from `HEAD`
 /// and push it, or must refuse to push and fail loudly with a Decision Card.
-#[allow(clippy::todo, reason = "PDD spec outline; builder implements")]
-pub fn evaluate_fallback_pr_safety(_ctx: &FallbackPrContext) -> FallbackPrDecision {
-    todo!("implement evaluate_fallback_pr_safety for GH #37")
+pub fn evaluate_fallback_pr_safety(ctx: &FallbackPrContext) -> FallbackPrDecision {
+    if !ctx.inherit_consented {
+        return FallbackPrDecision::NotConsented;
+    }
+    let Some(start_sha) = ctx
+        .run_start_sha
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return FallbackPrDecision::Unsafe {
+            reason: FallbackPrUnsafeReason::MissingRunStartSha,
+            detail: "Run starting commit (base_sha) is missing; cannot isolate the run's commits safely.".to_owned(),
+        };
+    };
+    let Some(head_sha) = ctx
+        .current_head_sha
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return FallbackPrDecision::Unsafe {
+            reason: FallbackPrUnsafeReason::MissingHeadSha,
+            detail: "Current repository HEAD commit could not be resolved.".to_owned(),
+        };
+    };
+    if ctx.working_tree_dirty {
+        return FallbackPrDecision::Unsafe {
+            reason: FallbackPrUnsafeReason::DirtyWorkingTree,
+            detail: "Working tree has uncommitted tracked changes; refusing to branch and push automatically.".to_owned(),
+        };
+    }
+    if ctx.current_branch.is_none()
+        || (ctx.run_base_branch.is_some() && ctx.current_branch != ctx.run_base_branch)
+    {
+        return FallbackPrDecision::Unsafe {
+            reason: FallbackPrUnsafeReason::BranchChangedOrDetached,
+            detail: match (&ctx.current_branch, &ctx.run_base_branch) {
+                (None, _) => {
+                    "Repository HEAD is detached; refusing to auto-branch and push.".to_owned()
+                }
+                (Some(cur), Some(base)) => format!(
+                    "Repository switched from '{base}' to '{cur}' during the run; refusing to auto-branch and push."
+                ),
+                (Some(_), None) => {
+                    "Repository branch state changed; refusing to auto-branch and push.".to_owned()
+                }
+            },
+        };
+    }
+    if !ctx.start_is_ancestor_of_head {
+        return FallbackPrDecision::Unsafe {
+            reason: FallbackPrUnsafeReason::HeadDivergedFromStart,
+            detail: "Current HEAD does not contain the run's starting commit (history diverged or was rewritten).".to_owned(),
+        };
+    }
+    if head_sha == start_sha || ctx.commits_since_start.is_empty() {
+        return FallbackPrDecision::Unsafe {
+            reason: FallbackPrUnsafeReason::NoCommitsSinceStart,
+            detail: "No new commits were found on HEAD since the run started.".to_owned(),
+        };
+    }
+    if !ctx.non_run_commits.is_empty() {
+        return FallbackPrDecision::Unsafe {
+            reason: FallbackPrUnsafeReason::NonRunCommitsPresent,
+            detail: format!(
+                "HEAD contains {} commit(s) outside the run's approved commits; refusing to push unrelated commits automatically.",
+                ctx.non_run_commits.len()
+            ),
+        };
+    }
+    FallbackPrDecision::SafeToBranchAndPush {
+        head_sha: head_sha.to_owned(),
+        commit_count: ctx.commits_since_start.len(),
+    }
 }
 
 /// Formats the PR body advisory note recommending a merge commit (not squash) when the owner's
 /// local `base_branch` already holds the run's commits.
-#[allow(clippy::todo, reason = "PDD spec outline; builder implements")]
-pub fn format_local_base_merge_advice(_base_branch: &str) -> String {
-    todo!("implement format_local_base_merge_advice for GH #37")
+pub fn format_local_base_merge_advice(base_branch: &str) -> String {
+    let base = base_branch.trim();
+    let base = if base.is_empty() { "main" } else { base };
+    format!(
+        "> **Merge advice:** Local `{base}` already holds these commits from consented checkout fallback. Prefer a **merge commit** (avoid squash) when merging this PR so local `{base}` stays aligned with `origin/{base}`."
+    )
 }

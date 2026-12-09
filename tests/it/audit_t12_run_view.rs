@@ -179,6 +179,9 @@ impl Run {
     /// A builder that works directly in the project folder.
     fn add_in_root(&self, worker: &str, ticket: Option<&str>) {
         self.broker
+            .set_inherit_workspace_consent(true)
+            .expect("inherit consent");
+        self.broker
             .add_worker_on_ticket(
                 &MemberName::coordinator(),
                 AddWorkerParams {

@@ -227,20 +227,21 @@ pub const PR_FALLBACK_SKIP_OPTION: &str = "Skip PR for now";
 
 /// Returns `true` iff `esc` is a worktree-fallback consent Decision Card (must be answered by the
 /// owner, never resolved by the Advisor).
-#[allow(clippy::todo, reason = "PDD spec outline; builder implements")]
-pub fn is_worktree_fallback_escalation(_esc: &SwarmEscalation) -> bool {
-    todo!("implement is_worktree_fallback_escalation for GH #37")
+pub fn is_worktree_fallback_escalation(esc: &SwarmEscalation) -> bool {
+    esc.design_check.is_none() && esc.coordinator_summary.contains(WORKTREE_FALLBACK_MARKER)
 }
 
 /// Returns `true` iff an owner's resolution text for a worktree-fallback Decision Card explicitly
 /// approves building in the main checkout.
-#[allow(clippy::todo, reason = "PDD spec outline; builder implements")]
-pub fn worktree_fallback_resolution_grants_consent(_resolution: &str) -> bool {
-    todo!("implement worktree_fallback_resolution_grants_consent for GH #37")
+pub fn worktree_fallback_resolution_grants_consent(resolution: &str) -> bool {
+    let trimmed = resolution.trim();
+    trimmed == WORKTREE_FALLBACK_APPROVE_OPTION
+        || trimmed
+            .strip_prefix(WORKTREE_FALLBACK_APPROVE_OPTION)
+            .is_some_and(|rest| rest.starts_with(" —"))
 }
 
 /// Returns `true` iff `esc` is a loud failure Decision Card for a blocked fallback PR push.
-#[allow(clippy::todo, reason = "PDD spec outline; builder implements")]
-pub fn is_pr_fallback_blocked_escalation(_esc: &SwarmEscalation) -> bool {
-    todo!("implement is_pr_fallback_blocked_escalation for GH #37")
+pub fn is_pr_fallback_blocked_escalation(esc: &SwarmEscalation) -> bool {
+    esc.design_check.is_none() && esc.coordinator_summary.contains(PR_FALLBACK_BLOCKED_MARKER)
 }

@@ -9,6 +9,7 @@ use chrono::Utc;
 use tokio::time::timeout;
 
 use crate::adapters::drivers::TurnExecutor;
+use crate::adapters::git;
 use crate::adapters::github::{GitHubClient, GitHubError};
 use crate::adapters::hub::SwarmHub;
 use crate::adapters::hub::store::AdvisorStore;
@@ -16,10 +17,15 @@ use crate::adapters::hub::types::HubEvent;
 use crate::adapters::integrations::resolve_github_token;
 use crate::adapters::platform::background_tokio_command;
 use crate::adapters::secrets::redact_with_vault_secrets;
+use crate::core::escalation::{PR_FALLBACK_BLOCKED_MARKER, PR_FALLBACK_PUSH_OPTION};
 use crate::core::github::{
     CreatePrInput, build_swarm_pr_body, build_swarm_pr_branch, validate_safe_branch_name,
 };
 use crate::core::integrations::{ExternalIssueLink, GitHubRepoBinding, IntegrationProvider};
+use crate::core::policy::{
+    FallbackPrContext, FallbackPrDecision, evaluate_fallback_pr_safety,
+    format_local_base_merge_advice,
+};
 use crate::core::secrets::redact_text_with_secrets;
 
 const GIT_PUSH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -113,8 +119,16 @@ pub async fn run_post_completion_pr_hook<E: TurnExecutor + 'static>(
         .filter(|s| !s.is_empty())
         .unwrap_or("main")
         .to_owned();
+    let repo_path = Path::new(&repo.path);
     let expected_branch = build_swarm_pr_branch(run_id, title);
-    let branch = resolve_pr_target_branch(Path::new(&repo.path), &expected_branch, &base).await;
+    let branch = resolve_pr_target_branch(repo_path, &expected_branch, &base).await;
+
+    let pending_fallback_branch_sha = match check_consented_fallback_pr(
+        hub, &store, repo_id, repo_path, run_id, &branch, &base, title,
+    ) {
+        Ok(sha) => sha,
+        Err(blocked) => return blocked,
+    };
 
     let Some((token, _source)) = resolve_github_token(hub.hub_home()).await else {
         let notice = format!(
@@ -123,14 +137,18 @@ pub async fn run_post_completion_pr_hook<E: TurnExecutor + 'static>(
         return fail_outcome(hub, &store, repo_id, run_id, branch, notice);
     };
 
-    if let Err(err) = push_branch_to_origin(
-        Path::new(&repo.path),
+    let used_consented_fallback = match materialize_fallback_branch(
+        repo_path,
         &branch,
+        pending_fallback_branch_sha.as_deref(),
         hub.hub_home(),
         &token,
-        false,
-    )
-    .await
+    ) {
+        Ok(used) => used,
+        Err(notice) => return fail_outcome(hub, &store, repo_id, run_id, branch, notice),
+    };
+
+    if let Err(err) = push_branch_to_origin(repo_path, &branch, hub.hub_home(), &token, false).await
     {
         let safe = scrub(hub.hub_home(), &token, &err.to_string());
         let notice = format!(
@@ -146,7 +164,11 @@ pub async fn run_post_completion_pr_hook<E: TurnExecutor + 'static>(
     } else {
         title.trim().to_owned()
     };
-    let pr_body = build_swarm_pr_body(&pr_title, run_id, summary, &issue_numbers);
+    let mut pr_body = build_swarm_pr_body(&pr_title, run_id, summary, &issue_numbers);
+    if used_consented_fallback {
+        pr_body.push_str("\n\n");
+        pr_body.push_str(&format_local_base_merge_advice(&base));
+    }
     let client = match GitHubClient::new(hub.integration_endpoints(), token.clone()) {
         Ok(c) => c.with_hub_home(hub.hub_home()),
         Err(err) => {
@@ -165,25 +187,9 @@ pub async fn run_post_completion_pr_hook<E: TurnExecutor + 'static>(
     };
 
     match create_or_reuse_pull(&client, &binding, &pr_input).await {
-        Ok((pr_number, pr_url, reused)) => {
-            let now = Utc::now().to_rfc3339();
-            for mut link in linked {
-                link.pr_number = Some(pr_number);
-                link.pr_url = Some(pr_url.clone());
-                link.updated_at_utc.clone_from(&now);
-                let _ = store.upsert_external_issue_link(&link);
-            }
-            let verb = if reused { "Updated existing" } else { "Opened" };
-            let notice = format!("{verb} GitHub PR #{pr_number} for branch `{branch}`: {pr_url}");
-            emit_system_notice(hub, &store, repo_id, run_id, "github_pr", &notice);
-            PostCompletionPrOutcome {
-                attempted: true,
-                branch: Some(branch),
-                pr_number: Some(pr_number),
-                pr_url: Some(pr_url),
-                notice: Some(notice),
-            }
-        }
+        Ok((pr_number, pr_url, reused)) => finalize_opened_pr(
+            hub, &store, repo_id, run_id, branch, linked, pr_number, pr_url, reused,
+        ),
         Err(err) => {
             let safe = scrub(hub.hub_home(), &token, &err.to_string());
             let notice = format!(
@@ -192,6 +198,40 @@ pub async fn run_post_completion_pr_hook<E: TurnExecutor + 'static>(
             );
             fail_outcome(hub, &store, repo_id, run_id, branch, notice)
         }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "persists opened PR metadata across linked issues and emits system notice"
+)]
+fn finalize_opened_pr<E: TurnExecutor + 'static>(
+    hub: &Arc<SwarmHub<E>>,
+    store: &AdvisorStore,
+    repo_id: &str,
+    run_id: &str,
+    branch: String,
+    linked: Vec<ExternalIssueLink>,
+    pr_number: u64,
+    pr_url: String,
+    reused: bool,
+) -> PostCompletionPrOutcome {
+    let now = Utc::now().to_rfc3339();
+    for mut link in linked {
+        link.pr_number = Some(pr_number);
+        link.pr_url = Some(pr_url.clone());
+        link.updated_at_utc.clone_from(&now);
+        let _ = store.upsert_external_issue_link(&link);
+    }
+    let verb = if reused { "Updated existing" } else { "Opened" };
+    let notice = format!("{verb} GitHub PR #{pr_number} for branch `{branch}`: {pr_url}");
+    emit_system_notice(hub, store, repo_id, run_id, "github_pr", &notice);
+    PostCompletionPrOutcome {
+        attempted: true,
+        branch: Some(branch),
+        pr_number: Some(pr_number),
+        pr_url: Some(pr_url),
+        notice: Some(notice),
     }
 }
 
@@ -343,6 +383,152 @@ pub async fn push_branch_to_origin(
         )));
     }
     Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "evaluates consented fallback PR safety and records loud failure on unsafe HEAD"
+)]
+fn check_consented_fallback_pr<E: TurnExecutor + 'static>(
+    hub: &Arc<SwarmHub<E>>,
+    store: &AdvisorStore,
+    repo_id: &str,
+    repo_path: &Path,
+    run_id: &str,
+    branch: &str,
+    base: &str,
+    title: &str,
+) -> Result<Option<String>, PostCompletionPrOutcome> {
+    if git::branch_exists(repo_path, branch) {
+        return Ok(None);
+    }
+    let Ok(broker) = hub.resolve_run_broker(repo_id, run_id) else {
+        return Ok(None);
+    };
+    let ctx = build_fallback_pr_context(repo_path, &broker);
+    match evaluate_fallback_pr_safety(&ctx) {
+        FallbackPrDecision::NotConsented => Ok(None),
+        FallbackPrDecision::SafeToBranchAndPush { head_sha, .. } => Ok(Some(head_sha)),
+        FallbackPrDecision::Unsafe { detail, .. } => {
+            let loud_notice = format!(
+                "{PR_FALLBACK_BLOCKED_MARKER} Automatic PR push blocked for branch `{branch}`: {detail} Use \"{PR_FALLBACK_PUSH_OPTION}\" to push and open the PR manually."
+            );
+            append_blocked_pr_to_run_summary(store, run_id, &loud_notice);
+            if let Err(err) = hub.ensure_pr_fallback_blocked_escalation(
+                repo_id, run_id, branch, base, title, &detail,
+            ) {
+                tracing::error!(
+                    repo_id,
+                    run_id,
+                    %err,
+                    "failed to raise blocked-PR Decision Card"
+                );
+            }
+            Err(fail_outcome(
+                hub,
+                store,
+                repo_id,
+                run_id,
+                branch.to_owned(),
+                loud_notice,
+            ))
+        }
+    }
+}
+
+fn materialize_fallback_branch(
+    repo_path: &Path,
+    branch: &str,
+    pending_head_sha: Option<&str>,
+    hub_home: &Path,
+    token: &str,
+) -> Result<bool, String> {
+    let Some(head_sha) = pending_head_sha else {
+        return Ok(false);
+    };
+    validate_safe_branch_name(branch)
+        .map_err(|e| e.to_string())
+        .and_then(|()| {
+            git::create_branch_at(repo_path, branch, head_sha).map_err(|e| e.to_string())
+        })
+        .map_err(|err| {
+            let safe = scrub(hub_home, token, &err);
+            format!(
+                "PR-per-swarm could not create fallback branch `{branch}` at `{head_sha}`: {safe}"
+            )
+        })?;
+    Ok(true)
+}
+
+fn build_fallback_pr_context(
+    repo_path: &Path,
+    broker: &crate::adapters::broker::SwarmBroker,
+) -> FallbackPrContext {
+    let inherit_consented = broker.has_inherit_workspace_consent().unwrap_or(false);
+    if !inherit_consented {
+        return FallbackPrContext {
+            inherit_consented: false,
+            run_start_sha: None,
+            current_head_sha: None,
+            start_is_ancestor_of_head: false,
+            working_tree_dirty: false,
+            current_branch: None,
+            run_base_branch: None,
+            commits_since_start: Vec::new(),
+            non_run_commits: Vec::new(),
+        };
+    }
+    let run_start_sha = broker.base_sha().ok().flatten();
+    let current_head_sha = git::head_sha(repo_path).ok();
+    let start_is_ancestor_of_head = match (run_start_sha.as_deref(), current_head_sha.as_deref()) {
+        (Some(start), Some(head)) if !start.trim().is_empty() && !head.trim().is_empty() => {
+            git::is_ancestor(repo_path, start, head)
+        }
+        _ => false,
+    };
+    let working_tree_dirty = !git::is_working_tree_clean(repo_path).unwrap_or(false);
+    let current_branch = git::current_branch(repo_path);
+    let run_base_branch = broker.base_branch().ok().flatten();
+    let (commits_since_start, non_run_commits) =
+        match (run_start_sha.as_deref(), current_head_sha.as_deref()) {
+            (Some(start), Some(head)) if start_is_ancestor_of_head => {
+                let commits =
+                    git::commits_not_covered(repo_path, start, head, &[]).unwrap_or_default();
+                let non_run = broker
+                    .unapproved_commits_since_base(start, head)
+                    .unwrap_or_else(|_| vec![head.to_owned()]);
+                (commits, non_run)
+            }
+            _ => (Vec::new(), Vec::new()),
+        };
+    FallbackPrContext {
+        inherit_consented,
+        run_start_sha,
+        current_head_sha,
+        start_is_ancestor_of_head,
+        working_tree_dirty,
+        current_branch,
+        run_base_branch,
+        commits_since_start,
+        non_run_commits,
+    }
+}
+
+fn append_blocked_pr_to_run_summary(store: &AdvisorStore, run_id: &str, loud_notice: &str) {
+    let Ok(runs) = store.list_run_records() else {
+        return;
+    };
+    let Some(mut rec) = runs.into_iter().find(|r| r.run_id == run_id) else {
+        return;
+    };
+    if !rec.summary.contains(PR_FALLBACK_BLOCKED_MARKER) {
+        if rec.summary.trim().is_empty() {
+            loud_notice.clone_into(&mut rec.summary);
+        } else {
+            rec.summary = format!("{}\n\n{loud_notice}", rec.summary.trim_end());
+        }
+        let _ = store.upsert_run_record(&rec);
+    }
 }
 
 fn scrub(hub_home: &Path, active_token: &str, raw: &str) -> String {

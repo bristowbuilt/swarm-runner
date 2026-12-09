@@ -9,7 +9,8 @@ use crate::core::error::CoreError;
 use crate::core::escalation::{
     ADVISOR_DECISION_RUN_ID, EscalationCategory, EscalationOption, EscalationStatus,
     SwarmEscalation, can_transition_escalation, format_advisor_triage_prompt,
-    format_coordinator_resolution_post, validate_user_escalation_presentation,
+    format_coordinator_resolution_post, is_worktree_fallback_escalation,
+    validate_user_escalation_presentation, worktree_fallback_resolution_grants_consent,
 };
 use crate::core::types::MemberName;
 
@@ -29,9 +30,15 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             )));
         }
         let (_repo, store) = self.open_store(repo_id)?;
-        if store.get_escalation(escalation_id)?.design_check.is_some() {
+        let existing = store.get_escalation(escalation_id)?;
+        if existing.design_check.is_some() {
             return Err(HubError::Core(CoreError::InvalidConfig(
                 "a design check is the owner's to answer, not the Advisor's".to_owned(),
+            )));
+        }
+        if is_worktree_fallback_escalation(&existing) {
+            return Err(HubError::Core(CoreError::InvalidConfig(
+                "a worktree-fallback consent card requires explicit owner approval and cannot be resolved by the Advisor".to_owned(),
             )));
         }
         let updated = store.resolve_escalation_by_advisor(escalation_id, clean_res)?;
@@ -177,6 +184,12 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
                 &format!("Decision on \"{title}\": {resolved_text}"),
             )?;
         }
+        if is_worktree_fallback_escalation(&existing) {
+            let granted = worktree_fallback_resolution_grants_consent(&resolved_text);
+            if let Ok(broker) = self.resolve_run_broker(repo_id, &existing.run_id) {
+                broker.set_inherit_workspace_consent(granted)?;
+            }
+        }
         let updated = store.resolve_escalation_by_user(escalation_id, &resolved_text)?;
         // The Advisor's turn already put the answer in the chat; a swarm's card still needs both.
         if !advisor_raised {
@@ -220,10 +233,17 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             return self.dismiss_design_check(repo_id, &existing, design_check, note);
         }
         let updated = store.dismiss_escalation(escalation_id, note)?;
-        let guidance = note.map(str::trim).filter(|s| !s.is_empty()).map_or_else(
-            || "User dismissed this escalation — proceed with your best judgment.".to_owned(),
-            |n| format!("User dismissed this escalation ({n}) — proceed with best judgment."),
-        );
+        let guidance = if is_worktree_fallback_escalation(&existing) {
+            note.map(str::trim).filter(|s| !s.is_empty()).map_or_else(
+                || "User dismissed worktree-fallback consent — worktree isolation remains required; do not fall back to workspace 'inherit'.".to_owned(),
+                |n| format!("User dismissed worktree-fallback consent ({n}) — worktree isolation remains required; do not fall back to workspace 'inherit'."),
+            )
+        } else {
+            note.map(str::trim).filter(|s| !s.is_empty()).map_or_else(
+                || "User dismissed this escalation — proceed with your best judgment.".to_owned(),
+                |n| format!("User dismissed this escalation ({n}) — proceed with best judgment."),
+            )
+        };
         self.post_escalation_resolution_to_swarm(repo_id, &updated, &guidance, "owner");
 
         if let Ok(msg) = store.append_message(
