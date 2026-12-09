@@ -28,6 +28,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
 };
+use std::time::Duration;
 
 use axum::{
     Json, Router, extract::State, http::Method, http::StatusCode, http::Uri,
@@ -38,7 +39,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use swarm_runner::adapters::broker::{AddWorkerParams, SwarmBroker};
-use swarm_runner::adapters::config::ModelsConfig;
+use swarm_runner::adapters::config::{ModelsConfig, save_global_models_config};
 use swarm_runner::adapters::drivers::{BoxTurnFuture, TurnExecutor, TurnOutcome, TurnRequest};
 use swarm_runner::adapters::git;
 use swarm_runner::adapters::hub::lifecycle::github_pr::run_post_completion_pr_hook;
@@ -47,9 +48,10 @@ use swarm_runner::adapters::integrations::IntegrationEndpoints;
 use swarm_runner::adapters::secrets::set_secret;
 use swarm_runner::core::error::CoreError;
 use swarm_runner::core::escalation::{
-    EscalationStatus, PR_FALLBACK_PUSH_OPTION, WORKTREE_FALLBACK_APPROVE_OPTION,
-    WORKTREE_FALLBACK_DENY_OPTION, WORKTREE_FALLBACK_MARKER, is_pr_fallback_blocked_escalation,
-    is_worktree_fallback_escalation, worktree_fallback_resolution_grants_consent,
+    EscalationStatus, PR_FALLBACK_BLOCKED_MARKER, PR_FALLBACK_PUSH_OPTION,
+    WORKTREE_FALLBACK_APPROVE_OPTION, WORKTREE_FALLBACK_DENY_OPTION, WORKTREE_FALLBACK_MARKER,
+    is_pr_fallback_blocked_escalation, is_worktree_fallback_escalation,
+    worktree_fallback_resolution_grants_consent,
 };
 use swarm_runner::core::github::build_swarm_pr_branch;
 use swarm_runner::core::integrations::{
@@ -552,6 +554,160 @@ fn inv2_broker_refuses_inherit_builder_and_tester_until_owner_approves_card() {
             worker_params("tester-1", RoleId::Tester, WorkspaceMode::Inherit),
         )
         .expect("Tester with Inherit allowed after explicit owner consent");
+}
+
+#[tokio::test]
+async fn inv2b_live_run_worktree_failure_automatically_raises_owner_decision_card() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home = tmp.path().join("hub");
+    save_global_models_config(&home, &ModelsConfig::default()).expect("save default models");
+    let repo_dir = tmp.path().join("repo");
+    init_git_repo(&repo_dir, None);
+
+    let hub = Arc::new(SwarmHub::open(home, Arc::new(NoopExec)).expect("open hub"));
+    let reg = hub.register_repo(&repo_dir).expect("register repo");
+    let brief = hub
+        .create_brief_proposal(
+            &reg.id,
+            "Live worktree failure test",
+            "Verify worktree failure raises an owner Decision Card automatically.",
+            &[],
+            ProofTier::Stateful,
+        )
+        .expect("create brief");
+    let run = hub
+        .launch_brief(&reg.id, &brief.id, None, None, None)
+        .expect("launch live run");
+    let broker = hub
+        .active_swarm(&reg.id)
+        .expect("active swarm after launch")
+        .broker;
+
+    // Block git worktree creation identically to GH #37.
+    fs::write(repo_dir.join(".git").join("worktrees"), "blocked\n").expect("block .git/worktrees");
+
+    let coord = MemberName::coordinator();
+    // 1. Real Share spawn fails and leaves zero orphan swarm/* branches.
+    let share_err = broker
+        .add_worker(
+            &coord,
+            worker_params("builder-1", RoleId::Builder, WorkspaceMode::Share),
+        )
+        .expect_err("Share worktree add must fail when .git/worktrees is blocked");
+    assert!(
+        !share_err.to_string().trim().is_empty(),
+        "Share failure must return a non-empty error"
+    );
+    let orphan_branches =
+        git::list_local_branches(&repo_dir, "refs/heads/swarm/").expect("list swarm branches");
+    assert!(
+        orphan_branches.is_empty(),
+        "failed Share spawn must leave zero orphan swarm/* branches, found: {orphan_branches:?}"
+    );
+
+    // 2. Coordinator retries with Inherit -> refused with a clear message telling it a decision
+    //    card / owner approval was raised so it waits instead of retrying.
+    let inherit_err = broker
+        .add_worker(
+            &coord,
+            worker_params("builder-1", RoleId::Builder, WorkspaceMode::Inherit),
+        )
+        .expect_err("Inherit Builder add must be refused without owner consent")
+        .to_string();
+    let lower_err = inherit_err.to_ascii_lowercase();
+    assert!(
+        (lower_err.contains("card")
+            || lower_err.contains("decision")
+            || lower_err.contains("escalation"))
+            && (lower_err.contains("owner")
+                || lower_err.contains("user")
+                || lower_err.contains("consent")
+                || lower_err.contains("approv")),
+        "Inherit refusal must tell the coordinator an owner decision card was raised so it waits instead of retrying; got: {inherit_err}"
+    );
+
+    // 3. Without calling `ensure_worktree_fallback_escalation` manually, the live Hub escalation
+    //    listener must automatically persist exactly one AwaitingUser [worktree-fallback] card.
+    let store = AdvisorStore::open(&repo_dir).expect("open advisor store");
+    let mut cards = Vec::new();
+    for _ in 0..80 {
+        cards = store
+            .list_escalations()
+            .expect("list escalations")
+            .into_iter()
+            .filter(|e| e.run_id == run.run_id && is_worktree_fallback_escalation(e))
+            .collect();
+        if !cards.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        cards.len(),
+        1,
+        "live worktree failure + inherit refusal must automatically produce exactly one [worktree-fallback] card without manual Hub calls"
+    );
+    let card = &cards[0];
+    assert_eq!(card.status, EscalationStatus::AwaitingUser);
+    assert!(card.coordinator_summary.contains(WORKTREE_FALLBACK_MARKER));
+    assert!(
+        card.user_title
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty()),
+        "auto-raised card must have a user-facing title"
+    );
+    assert!(
+        card.user_summary
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty()),
+        "auto-raised card must have a user-facing summary"
+    );
+    assert!(
+        card.options
+            .iter()
+            .any(|o| o.label == WORKTREE_FALLBACK_APPROVE_OPTION),
+        "auto-raised card must offer explicit approve option"
+    );
+    assert!(
+        card.options
+            .iter()
+            .any(|o| o.label == WORKTREE_FALLBACK_DENY_OPTION),
+        "auto-raised card must offer explicit deny option"
+    );
+
+    // 4. Advisor cannot bypass; owner approval unlocks Builder Inherit on the live run.
+    assert!(
+        hub.resolve_escalation_by_advisor(
+            &reg.id,
+            &card.id,
+            WORKTREE_FALLBACK_APPROVE_OPTION,
+            None,
+        )
+        .is_err(),
+        "Advisor must not bypass auto-raised worktree-fallback card"
+    );
+    hub.resolve_escalation_by_user(
+        &reg.id,
+        &card.id,
+        None,
+        Some(WORKTREE_FALLBACK_APPROVE_OPTION),
+        None,
+        false,
+    )
+    .expect("owner approves auto-raised worktree-fallback card");
+    assert!(
+        broker
+            .has_inherit_workspace_consent()
+            .expect("live consent")
+    );
+    broker
+        .add_worker(
+            &coord,
+            worker_params("builder-1", RoleId::Builder, WorkspaceMode::Inherit),
+        )
+        .expect("Builder Inherit succeeds once owner approves auto-raised card");
+
+    let _ = hub.stop_active_swarm(&reg.id);
 }
 
 #[test]
@@ -1180,10 +1336,9 @@ async fn inv7_unsafe_fallback_head_refuses_push_and_fails_loudly_with_decision_c
         .find(|r| r.run_id == run_a)
         .expect("run A record");
     assert!(
-        rec_a.summary.len() > "Swarm completed.".len()
-            && (rec_a.summary.to_ascii_lowercase().contains("pr")
-                || rec_a.summary.to_ascii_lowercase().contains("push")),
-        "run summary must loudly report the blocked PR failure: {}",
+        rec_a.summary.contains(PR_FALLBACK_BLOCKED_MARKER)
+            || rec_a.summary.contains(PR_FALLBACK_PUSH_OPTION),
+        "run summary must loudly report the blocked PR failure with marker or manual action: {}",
         rec_a.summary
     );
     let cards_a: Vec<_> = store
@@ -1309,6 +1464,18 @@ async fn inv7_unsafe_fallback_head_refuses_push_and_fails_loudly_with_decision_c
     assert!(
         !check_remote_b.success(),
         "origin must NOT receive branch on dirty tree"
+    );
+    let rec_b = store
+        .list_run_records()
+        .expect("list runs B")
+        .into_iter()
+        .find(|r| r.run_id == run_b)
+        .expect("run B record");
+    assert!(
+        rec_b.summary.contains(PR_FALLBACK_BLOCKED_MARKER)
+            || rec_b.summary.contains(PR_FALLBACK_PUSH_OPTION),
+        "dirty-tree run summary must loudly report the blocked PR failure with marker or manual action: {}",
+        rec_b.summary
     );
     let cards_b: Vec<_> = store
         .list_escalations()
