@@ -723,19 +723,30 @@ impl SwarmBroker {
         if let Err(err) =
             authorize_workspace_mode(actor, role, workspace, is_git, inherit_consented)
         {
-            let detail = self
+            if let Some(detail) = self
                 .lock_store()
                 .ok()
                 .and_then(|s| s.get_meta(LAST_WORKTREE_ERROR_META_KEY).ok().flatten())
-                .unwrap_or_else(|| err.to_string());
-            self.emit_worktree_fallback_event(
-                channel,
-                format!(
-                    "{WORKTREE_FALLBACK_MARKER} Blocked workspace='inherit' for '@{worker_name}' ({}) until owner approves.",
-                    role.as_str()
-                ),
-                detail,
-            );
+                .filter(|s| !s.trim().is_empty())
+            {
+                self.emit_worktree_fallback_event(
+                    channel,
+                    format!(
+                        "{WORKTREE_FALLBACK_MARKER} Blocked workspace='inherit' for '@{worker_name}' ({}) until owner approves.",
+                        role.as_str()
+                    ),
+                    detail,
+                );
+                return Err(CoreError::PermissionDenied {
+                    actor: actor.to_string(),
+                    action: "swarm.add",
+                    reason: format!(
+                        "role '{}' requires an isolated git worktree and cannot fall back to workspace 'inherit' without explicit owner consent; an owner Decision Card has been raised after the worktree failure — wait for owner approval instead of retrying",
+                        role.as_str()
+                    ),
+                }
+                .into());
+            }
             return Err(err.into());
         }
         match workspace {
@@ -751,7 +762,12 @@ impl SwarmBroker {
                     &uuid::Uuid::new_v4().to_string()[..8]
                 );
                 let created = match git::create_worktree(&self.repo_root, &wt_dir, &branch) {
-                    Ok(path) => path,
+                    Ok(path) => {
+                        if let Ok(s) = self.lock_store() {
+                            let _ = s.set_meta(LAST_WORKTREE_ERROR_META_KEY, "");
+                        }
+                        path
+                    }
                     Err(err) => {
                         let err_msg = err.to_string();
                         if role_requires_worktree(role) {

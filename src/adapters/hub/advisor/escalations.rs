@@ -9,7 +9,8 @@ use crate::core::error::CoreError;
 use crate::core::escalation::{
     ADVISOR_DECISION_RUN_ID, EscalationCategory, EscalationOption, EscalationStatus,
     SwarmEscalation, can_transition_escalation, format_advisor_triage_prompt,
-    format_coordinator_resolution_post, is_worktree_fallback_escalation,
+    format_coordinator_resolution_post, is_pr_fallback_blocked_escalation,
+    is_worktree_fallback_escalation, pr_fallback_resolution_requests_push,
     validate_user_escalation_presentation, worktree_fallback_resolution_grants_consent,
 };
 use crate::core::types::MemberName;
@@ -191,6 +192,29 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             }
         }
         let updated = store.resolve_escalation_by_user(escalation_id, &resolved_text)?;
+        if is_pr_fallback_blocked_escalation(&existing)
+            && pr_fallback_resolution_requests_push(&resolved_text)
+        {
+            let hub_clone = Arc::clone(self);
+            let repo_id_owned = repo_id.to_owned();
+            let run_id_owned = existing.run_id.clone();
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(async move {
+                    let _ = crate::adapters::hub::lifecycle::github_pr::push_and_open_pr_for_run(
+                        &hub_clone,
+                        &repo_id_owned,
+                        &run_id_owned,
+                    )
+                    .await;
+                });
+            } else {
+                tracing::warn!(
+                    repo_id,
+                    run_id = %existing.run_id,
+                    "no Tokio runtime active while resolving blocked-PR card; skipping background push-and-open PR"
+                );
+            }
+        }
         // The Advisor's turn already put the answer in the chat; a swarm's card still needs both.
         if !advisor_raised {
             self.post_escalation_resolution_to_swarm(repo_id, &updated, &resolved_text, "owner");

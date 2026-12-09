@@ -245,3 +245,13 @@ pub fn worktree_fallback_resolution_grants_consent(resolution: &str) -> bool {
 pub fn is_pr_fallback_blocked_escalation(esc: &SwarmEscalation) -> bool {
     esc.design_check.is_none() && esc.coordinator_summary.contains(PR_FALLBACK_BLOCKED_MARKER)
 }
+
+/// Returns `true` iff an owner's resolution text for a blocked-PR Decision Card explicitly
+/// selects the manual "Push and open PR" action.
+pub fn pr_fallback_resolution_requests_push(resolution: &str) -> bool {
+    let trimmed = resolution.trim();
+    trimmed == PR_FALLBACK_PUSH_OPTION
+        || trimmed
+            .strip_prefix(PR_FALLBACK_PUSH_OPTION)
+            .is_some_and(|rest| rest.starts_with(" —"))
+}

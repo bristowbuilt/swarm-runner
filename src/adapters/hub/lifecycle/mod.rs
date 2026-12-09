@@ -863,3 +863,157 @@ async fn finalize_swarm_run<E: TurnExecutor + 'static>(
     )
     .await;
 }
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::too_many_lines,
+    reason = "unit tests"
+)]
+mod tests {
+    use std::fs;
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tempfile::TempDir;
+
+    use crate::adapters::broker::AddWorkerParams;
+    use crate::adapters::config::{ModelsConfig, save_global_models_config};
+    use crate::adapters::drivers::{BoxTurnFuture, TurnExecutor, TurnOutcome, TurnRequest};
+    use crate::adapters::hub::{AdvisorStore, SwarmHub};
+    use crate::core::escalation::is_worktree_fallback_escalation;
+    use crate::core::types::{MemberName, ProofTier, RoleId, WorkspaceMode};
+
+    #[derive(Debug, Default)]
+    struct NoopExec;
+
+    impl TurnExecutor for NoopExec {
+        fn execute_turn(&self, _: TurnRequest) -> BoxTurnFuture<'_> {
+            Box::pin(async move {
+                Ok(TurnOutcome {
+                    session_id: None,
+                    final_text: "ok".to_owned(),
+                    quota_exhausted: false,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn healthy_worktree_inherit_refusal_raises_no_false_worktree_fallback_card() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("hub");
+        save_global_models_config(&home, &ModelsConfig::default()).unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "t@t"][..],
+            &["config", "user.name", "T"][..],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&repo_dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        fs::write(repo_dir.join("README.md"), "# healthy\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "."])
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "init"])
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let hub = Arc::new(SwarmHub::open(home, Arc::new(NoopExec)).unwrap());
+        let reg = hub.register_repo(&repo_dir).unwrap();
+        let brief = hub
+            .create_brief_proposal(
+                &reg.id,
+                "Healthy worktrees test",
+                "Verify inherit refusal without worktree failure raises no false card.",
+                &[],
+                ProofTier::Stateful,
+            )
+            .unwrap();
+        let run = hub
+            .launch_brief(&reg.id, &brief.id, None, None, None)
+            .unwrap();
+        let broker = hub.active_swarm(&reg.id).unwrap().broker;
+        let coord = MemberName::coordinator();
+
+        // Coordinator forgets workspace: "share" on a healthy repo -> refused with share guidance,
+        // NOT a bogus "worktrees failed" card.
+        let err = broker
+            .add_worker(
+                &coord,
+                AddWorkerParams {
+                    name: "builder-1".into(),
+                    role: RoleId::Builder,
+                    brief: "build".into(),
+                    model: None,
+                    workspace: WorkspaceMode::Inherit,
+                    channels: vec!["main".into()],
+                    fork: None,
+                    owned_paths: Vec::new(),
+                },
+            )
+            .expect_err("Builder Inherit must be refused without consent")
+            .to_string();
+        assert!(
+            err.contains("workspace: \"share\""),
+            "healthy refusal must tell coordinator to pass workspace:\"share\", got: {err}"
+        );
+        assert!(
+            !err.to_ascii_lowercase().contains("decision card"),
+            "healthy refusal must not claim a decision card was raised: {err}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let store = AdvisorStore::open(&repo_dir).unwrap();
+        let false_cards: Vec<_> = store
+            .list_escalations()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.run_id == run.run_id && is_worktree_fallback_escalation(e))
+            .collect();
+        assert!(
+            false_cards.is_empty(),
+            "healthy worktrees must raise zero [worktree-fallback] cards, found: {false_cards:?}"
+        );
+
+        // Retrying with Share succeeds cleanly.
+        broker
+            .add_worker(
+                &coord,
+                AddWorkerParams {
+                    name: "builder-1".into(),
+                    role: RoleId::Builder,
+                    brief: "build".into(),
+                    model: None,
+                    workspace: WorkspaceMode::Share,
+                    channels: vec!["main".into()],
+                    fork: None,
+                    owned_paths: Vec::new(),
+                },
+            )
+            .expect("Builder Share succeeds on healthy repo");
+
+        let _ = hub.stop_active_swarm(&reg.id);
+    }
+}

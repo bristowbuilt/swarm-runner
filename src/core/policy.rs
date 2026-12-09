@@ -173,7 +173,7 @@ pub fn authorize_workspace_mode(
             actor: actor.to_string(),
             action: "swarm.add",
             reason: format!(
-                "role '{}' requires an isolated git worktree and cannot fall back to workspace 'inherit' without explicit owner consent; an owner Decision Card has been raised — wait for owner approval instead of retrying",
+                "role '{}' requires an isolated git worktree — pass workspace: \"share\" (or \"branch\"); workspace \"inherit\" is refused in a git repository without explicit owner consent",
                 role.as_str()
             ),
         });
