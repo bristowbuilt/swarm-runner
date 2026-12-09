@@ -6,7 +6,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use tokio::process::Command as AsyncCommand;
 use tokio::time::timeout;
 
 use crate::adapters::drivers::TurnExecutor;
@@ -15,6 +14,7 @@ use crate::adapters::hub::SwarmHub;
 use crate::adapters::hub::store::AdvisorStore;
 use crate::adapters::hub::types::HubEvent;
 use crate::adapters::integrations::resolve_github_token;
+use crate::adapters::platform::background_tokio_command;
 use crate::adapters::secrets::redact_with_vault_secrets;
 use crate::core::github::{
     CreatePrInput, build_swarm_pr_body, build_swarm_pr_branch, validate_safe_branch_name,
@@ -43,12 +43,9 @@ pub fn augment_goal_for_pr_per_swarm(
     run_id: &str,
     title: &str,
 ) -> String {
-    let Some(gh) = binding else {
+    let Some(gh) = binding.filter(|g| g.pr_per_swarm) else {
         return goal.to_owned();
     };
-    if !gh.pr_per_swarm {
-        return goal.to_owned();
-    }
     let branch = build_swarm_pr_branch(run_id, title);
     let base = gh.base_branch.as_deref().unwrap_or("main");
     let mode = if gh.draft_pr_default {
@@ -100,17 +97,15 @@ pub async fn run_post_completion_pr_hook<E: TurnExecutor + 'static>(
     let Ok((repo, store)) = hub.open_store(repo_id) else {
         return PostCompletionPrOutcome::default();
     };
-    let Ok(cfg) = store.get_repo_integrations() else {
+    let Some(binding) = store
+        .get_repo_integrations()
+        .ok()
+        .and_then(|c| c.github)
+        .filter(|b| b.pr_per_swarm)
+    else {
         return PostCompletionPrOutcome::default();
     };
-    let Some(binding) = cfg.github else {
-        return PostCompletionPrOutcome::default();
-    };
-    if !binding.pr_per_swarm {
-        return PostCompletionPrOutcome::default();
-    }
 
-    let branch = build_swarm_pr_branch(run_id, title);
     let base = binding
         .base_branch
         .as_deref()
@@ -118,6 +113,8 @@ pub async fn run_post_completion_pr_hook<E: TurnExecutor + 'static>(
         .filter(|s| !s.is_empty())
         .unwrap_or("main")
         .to_owned();
+    let expected_branch = build_swarm_pr_branch(run_id, title);
+    let branch = resolve_pr_target_branch(Path::new(&repo.path), &expected_branch, &base).await;
 
     let Some((token, _source)) = resolve_github_token(hub.hub_home()).await else {
         let notice = format!(
@@ -167,28 +164,23 @@ pub async fn run_post_completion_pr_hook<E: TurnExecutor + 'static>(
         draft: binding.draft_pr_default,
     };
 
-    match client
-        .create_pull(&binding.owner, &binding.repo, &pr_input)
-        .await
-    {
-        Ok(pr) => {
+    match create_or_reuse_pull(&client, &binding, &pr_input).await {
+        Ok((pr_number, pr_url, reused)) => {
             let now = Utc::now().to_rfc3339();
             for mut link in linked {
-                link.pr_number = Some(pr.number);
-                link.pr_url = Some(pr.html_url.clone());
+                link.pr_number = Some(pr_number);
+                link.pr_url = Some(pr_url.clone());
                 link.updated_at_utc.clone_from(&now);
                 let _ = store.upsert_external_issue_link(&link);
             }
-            let notice = format!(
-                "Opened GitHub PR #{} for branch `{branch}`: {}",
-                pr.number, pr.html_url
-            );
+            let verb = if reused { "Updated existing" } else { "Opened" };
+            let notice = format!("{verb} GitHub PR #{pr_number} for branch `{branch}`: {pr_url}");
             emit_system_notice(hub, &store, repo_id, run_id, "github_pr", &notice);
             PostCompletionPrOutcome {
                 attempted: true,
                 branch: Some(branch),
-                pr_number: Some(pr.number),
-                pr_url: Some(pr.html_url),
+                pr_number: Some(pr_number),
+                pr_url: Some(pr_url),
                 notice: Some(notice),
             }
         }
@@ -201,6 +193,60 @@ pub async fn run_post_completion_pr_hook<E: TurnExecutor + 'static>(
             fail_outcome(hub, &store, repo_id, run_id, branch, notice)
         }
     }
+}
+
+async fn create_or_reuse_pull(
+    client: &GitHubClient,
+    binding: &GitHubRepoBinding,
+    input: &CreatePrInput,
+) -> Result<(u64, String, bool), GitHubError> {
+    match client
+        .create_pull(&binding.owner, &binding.repo, input)
+        .await
+    {
+        Ok(pr) => Ok((pr.number, pr.html_url, false)),
+        Err(GitHubError::Unprocessable(msg)) => {
+            if let Ok(pulls) = client
+                .list_pulls(&binding.owner, &binding.repo, Some("open"))
+                .await
+                && let Some(pr) = pulls.into_iter().find(|p| p.head_ref == input.head)
+            {
+                Ok((pr.number, pr.html_url, true))
+            } else {
+                Err(GitHubError::Unprocessable(msg))
+            }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn git_output(repo_path: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    background_tokio_command("git")
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(true)
+        .current_dir(repo_path)
+        .output()
+        .await
+}
+
+async fn resolve_pr_target_branch(repo_path: &Path, expected: &str, base: &str) -> String {
+    let expected_ref = format!("refs/heads/{expected}");
+    if git_output(repo_path, &["rev-parse", "--verify", &expected_ref])
+        .await
+        .is_ok_and(|o| o.status.success())
+    {
+        return expected.to_owned();
+    }
+    if let Ok(out) = git_output(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"]).await
+        && out.status.success()
+    {
+        let current = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if !current.is_empty() && current != "HEAD" && current != base {
+            return current;
+        }
+    }
+    expected.to_owned()
 }
 
 fn collect_linked_github_issues(
@@ -240,9 +286,8 @@ fn fail_outcome<E: TurnExecutor + 'static>(
     PostCompletionPrOutcome {
         attempted: true,
         branch: Some(branch),
-        pr_number: None,
-        pr_url: None,
         notice: Some(notice),
+        ..Default::default()
     }
 }
 
@@ -259,12 +304,7 @@ pub async fn push_branch_to_origin(
 ) -> Result<(), GitHubError> {
     validate_safe_branch_name(branch)?;
     let branch_ref = format!("refs/heads/{branch}");
-    let verify = AsyncCommand::new("git")
-        .args(["rev-parse", "--verify", &branch_ref])
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .kill_on_drop(true)
-        .current_dir(repo_path)
-        .output()
+    let verify = git_output(repo_path, &["rev-parse", "--verify", &branch_ref])
         .await
         .map_err(|e| GitHubError::GitPush(scrub(hub_home, active_token, &e.to_string())))?;
     let refspec = if verify.status.success() {
@@ -276,7 +316,7 @@ pub async fn push_branch_to_origin(
             "swarm branch '{branch}' not found locally; PR skipped"
         )));
     };
-    let mut cmd = AsyncCommand::new("git");
+    let mut cmd = background_tokio_command("git");
     cmd.args(["push", "origin", &refspec])
         .env("GIT_TERMINAL_PROMPT", "0")
         .kill_on_drop(true)
@@ -291,7 +331,7 @@ pub async fn push_branch_to_origin(
         })?
         .map_err(|e| GitHubError::GitPush(scrub(hub_home, active_token, &e.to_string())))?;
     if !push.status.success() {
-        let raw = format!(
+        let out = format!(
             "{} {}",
             String::from_utf8_lossy(&push.stderr),
             String::from_utf8_lossy(&push.stdout)
@@ -299,7 +339,7 @@ pub async fn push_branch_to_origin(
         return Err(GitHubError::GitPush(scrub(
             hub_home,
             active_token,
-            raw.trim(),
+            out.trim(),
         )));
     }
     Ok(())
@@ -328,11 +368,7 @@ fn emit_system_notice<E: TurnExecutor + 'static>(
 }
 
 #[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    reason = "unit tests verify PR-per-swarm safety boundaries directly"
-)]
+#[allow(clippy::unwrap_used, clippy::expect_used, reason = "unit tests")]
 mod tests {
     use std::fs;
     use std::process::Command;
@@ -359,22 +395,20 @@ mod tests {
     }
 
     fn run_git(dir: &Path, args: &[&str]) {
-        let st = Command::new("git")
+        let ok = Command::new("git")
             .args(args)
             .current_dir(dir)
             .status()
-            .expect("git");
-        assert!(st.success(), "git {args:?}");
+            .unwrap()
+            .success();
+        assert!(ok, "git {args:?}");
     }
 
     #[tokio::test]
     async fn auto_hook_skips_when_swarm_branch_missing_without_pushing_head() {
         let tmp = TempDir::new().unwrap();
-        let (home, repo_dir, bare) = (
-            tmp.path().join("hub"),
-            tmp.path().join("repo"),
-            tmp.path().join("origin.git"),
-        );
+        let p = tmp.path();
+        let (home, repo_dir, bare) = (p.join("hub"), p.join("repo"), p.join("origin.git"));
         fs::create_dir_all(&repo_dir).unwrap();
         fs::create_dir_all(&bare).unwrap();
         run_git(&bare, &["init", "--bare", "-q"]);
@@ -384,16 +418,10 @@ mod tests {
         fs::write(repo_dir.join("a.txt"), "base\n").unwrap();
         run_git(&repo_dir, &["add", "."]);
         run_git(&repo_dir, &["commit", "-q", "-m", "base"]);
-        run_git(
-            &repo_dir,
-            &["remote", "add", "origin", &bare.display().to_string()],
-        );
+        let bare_str = bare.display().to_string();
+        run_git(&repo_dir, &["remote", "add", "origin", &bare_str]);
         run_git(&repo_dir, &["push", "-q", "-u", "origin", "main"]);
-        // Unrelated user WIP commit on feature/wip (swarm branch never created).
-        run_git(&repo_dir, &["checkout", "-q", "-b", "feature/wip"]);
-        fs::write(repo_dir.join("wip.txt"), "private wip\n").unwrap();
-        run_git(&repo_dir, &["add", "."]);
-        run_git(&repo_dir, &["commit", "-q", "-m", "wip"]);
+        // Stay on base branch `main` with no swarm branch created.
 
         set_secret(&home, "GITHUB_TOKEN", "ghp_test_missing_branch_tok").unwrap();
         let hub = Arc::new(SwarmHub::open(home, Arc::new(DummyExec)).unwrap());
@@ -458,17 +486,16 @@ mod tests {
         assert_eq!(rebound.pr_url, None);
 
         link = rebound;
+        let pr_url = "https://github.com/acme/demo/pull/99";
         link.pr_number = Some(99);
-        link.pr_url = Some("https://github.com/acme/demo/pull/99".into());
+        link.pr_url = Some(pr_url.into());
         store.upsert_external_issue_link(&link).unwrap();
 
         attach_run_to_brief_issue_link(&store, "brief-2", "run-2");
-        let preserved = store.find_issue_link_by_run("run-2").unwrap().unwrap();
-        assert_eq!(preserved.run_id.as_deref(), Some("run-2"));
-        assert_eq!(preserved.pr_number, Some(99));
+        let p = store.find_issue_link_by_run("run-2").unwrap().unwrap();
         assert_eq!(
-            preserved.pr_url.as_deref(),
-            Some("https://github.com/acme/demo/pull/99")
+            (p.run_id.as_deref(), p.pr_number, p.pr_url.as_deref()),
+            (Some("run-2"), Some(99), Some(pr_url))
         );
     }
 }

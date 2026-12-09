@@ -13,7 +13,6 @@ use axum::{Json, Router};
 use chrono::Utc;
 use serde::Deserialize;
 use serde_json::json;
-use tokio::process::Command as AsyncCommand;
 use uuid::Uuid;
 
 use crate::adapters::drivers::TurnExecutor;
@@ -22,6 +21,7 @@ use crate::adapters::hub::lifecycle::github_pr::push_branch_to_origin;
 use crate::adapters::hub::{AdvisorStore, HubError, HubEvent, RegisteredRepo, SwarmHub};
 use crate::adapters::hub_integrations::effective_repo_integrations;
 use crate::adapters::integrations::resolve_github_token;
+use crate::adapters::platform::background_tokio_command;
 use crate::core::error::CoreError;
 use crate::core::github::{
     CreateIssueInput, CreatePrInput, MergePrInput, SubmitReviewInput, UpdateIssueInput,
@@ -57,7 +57,7 @@ pub fn build_github_router<E: TurnExecutor + 'static>(hub: Arc<SwarmHub<E>>) -> 
         )
         .route(
             &p("/pulls/{number}/comments"),
-            post(create_pull_comment::<E>),
+            post(create_issue_comment::<E>),
         )
         .route(&p("/pulls/{number}/reviews"), post(submit_pull_review::<E>))
         .route(&p("/pulls/{number}/merge"), post(merge_pull::<E>))
@@ -358,12 +358,11 @@ async fn update_pull<E: TurnExecutor + 'static>(
     Json(input): Json<UpdatePullInput>,
 ) -> Result<Response, ApiErr> {
     let ctx = resolve_ctx(&hub, &repo_id).await?;
-    let (o, r) = (&ctx.binding.owner, &ctx.binding.repo);
     let pull = ctx
         .client
         .update_pull(
-            o,
-            r,
+            &ctx.binding.owner,
+            &ctx.binding.repo,
             number,
             input.title.as_deref(),
             input.body.as_deref(),
@@ -371,21 +370,6 @@ async fn update_pull<E: TurnExecutor + 'static>(
         )
         .await?;
     Ok(Json(json!({ "pull": pull })).into_response())
-}
-
-async fn create_pull_comment<E: TurnExecutor + 'static>(
-    State(hub): State<Arc<SwarmHub<E>>>,
-    Path((repo_id, number)): Path<(String, u64)>,
-    Json(input): Json<CommentBodyInput>,
-) -> Result<Response, ApiErr> {
-    validate_comment_body(&input.body)?;
-    let ctx = resolve_ctx(&hub, &repo_id).await?;
-    let (o, r) = (&ctx.binding.owner, &ctx.binding.repo);
-    let comment = ctx
-        .client
-        .create_issue_comment(o, r, number, &input.body)
-        .await?;
-    Ok((StatusCode::CREATED, Json(json!({ "comment": comment }))).into_response())
 }
 
 async fn submit_pull_review<E: TurnExecutor + 'static>(
@@ -419,8 +403,10 @@ async fn list_action_runs<E: TurnExecutor + 'static>(
     Path(repo_id): Path<String>,
 ) -> Result<Response, ApiErr> {
     let ctx = resolve_ctx(&hub, &repo_id).await?;
-    let (o, r) = (&ctx.binding.owner, &ctx.binding.repo);
-    let runs = ctx.client.list_workflow_runs(o, r).await?;
+    let runs = ctx
+        .client
+        .list_workflow_runs(&ctx.binding.owner, &ctx.binding.repo)
+        .await?;
     Ok(Json(json!({ "runs": runs })).into_response())
 }
 
@@ -429,8 +415,9 @@ async fn rerun_action<E: TurnExecutor + 'static>(
     Path((repo_id, run_id)): Path<(String, u64)>,
 ) -> Result<Response, ApiErr> {
     let ctx = resolve_ctx(&hub, &repo_id).await?;
-    let (o, r) = (&ctx.binding.owner, &ctx.binding.repo);
-    ctx.client.rerun_workflow(o, r, run_id).await?;
+    ctx.client
+        .rerun_workflow(&ctx.binding.owner, &ctx.binding.repo, run_id)
+        .await?;
     Ok(Json(json!({ "rerun": true, "run_id": run_id })).into_response())
 }
 
@@ -465,6 +452,14 @@ async fn push_and_open_pr<E: TurnExecutor + 'static>(
         .or(ctx.binding.base_branch.as_deref())
         .unwrap_or("main")
         .to_owned();
+    if branch == base {
+        return Err(ApiErr::new(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "cannot open a pull request from `{branch}` into `{base}`; switch to or specify a feature branch"
+            ),
+        ));
+    }
     let pr_input = CreatePrInput {
         title: input.title,
         body: input.body,
@@ -486,15 +481,17 @@ async fn push_and_open_pr<E: TurnExecutor + 'static>(
 }
 
 async fn current_git_branch(repo_path: &FsPath) -> Option<String> {
-    let out = AsyncCommand::new("git")
+    let out = background_tokio_command("git")
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(true)
         .current_dir(repo_path)
         .output()
         .await
         .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let name = out
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())?;
     (!name.is_empty() && name != "HEAD").then_some(name)
 }
