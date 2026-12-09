@@ -69,12 +69,6 @@ pub struct GitHubTokenOrigin {
 impl GitHubTokenOrigin {
     /// Formats a safe, human-readable description of where the token came from.
     pub fn describe(&self) -> String {
-        let src = match self.source {
-            TokenSource::Vault => "vault",
-            TokenSource::Env => "env",
-            TokenSource::GhCli => "gh CLI",
-            TokenSource::None => "unconfigured",
-        };
         let key = self
             .secret_key
             .as_deref()
@@ -85,6 +79,13 @@ impl GitHubTokenOrigin {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let src = match self.source {
+            TokenSource::Vault => "vault",
+            TokenSource::Env => "env",
+            TokenSource::GhCli => "gh CLI",
+            TokenSource::None if key.is_some() || hint.is_some() => "token of unknown source",
+            TokenSource::None => "unconfigured",
+        };
         match (key, hint) {
             (Some(k), Some(h)) => format!("{src} ({k}, {h})"),
             (Some(k), None) => format!("{src} ({k})"),
@@ -341,7 +342,7 @@ pub fn format_forbidden_scope_error(
     } else {
         let joined = permission_labels(&missing).join(", ");
         format!(
-            "GitHub token ({origin_desc}) lacks required permission ({joined}) for `{owner}/{repo}` (403{scopes_note}){detail_note}. Grant {joined} or set a per-project token."
+            "GitHub token ({origin_desc}) lacks required permission ({joined}) for `{owner}/{repo}` (403{scopes_note}){detail_note}. Grant {joined} on this token."
         )
     }
 }
@@ -489,6 +490,44 @@ fn collect_missing_permissions(
     missing
 }
 
+fn format_probe_outcome(
+    ok: bool,
+    origin_desc: &str,
+    slug: &str,
+    labels: &[String],
+    project_token_key: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    if ok {
+        return (
+            Some(format!(
+                "Token ({origin_desc}) has full repository access for {slug}"
+            )),
+            None,
+        );
+    }
+    if labels.is_empty() {
+        return (
+            Some(format!(
+                "Token ({origin_desc}) could not verify all capabilities for {slug}"
+            )),
+            None,
+        );
+    }
+    let joined = labels.join(", ");
+    let fix = match project_token_key.map(str::trim).filter(|k| !k.is_empty()) {
+        Some(key) => {
+            format!("Grant these permissions on this token or set a project token under `{key}`.")
+        }
+        None => "Grant these permissions on this token.".to_owned(),
+    };
+    (
+        Some(format!("Missing permissions for {slug}: {joined}")),
+        Some(format!(
+            "Token ({origin_desc}) lacks {joined} for `{slug}`. {fix}"
+        )),
+    )
+}
+
 fn evaluate_accessible_repo_probe(
     signals: &RepoProbeSignals,
     origin_desc: &str,
@@ -543,29 +582,13 @@ fn evaluate_accessible_repo_probe(
     .into_iter()
     .all(|s| s == CapabilityStatus::Allowed);
     let ok = all_allowed && missing.is_empty();
-    let (summary, error) = if ok {
-        (
-            Some(format!(
-                "Token ({origin_desc}) has full repository access for {slug}"
-            )),
-            None,
-        )
-    } else if !labels.is_empty() {
-        let joined = labels.join(", ");
-        (
-            Some(format!("Missing permissions for {slug}: {joined}")),
-            Some(format!(
-                "Token ({origin_desc}) lacks {joined} for `{slug}`. Grant these permissions or set a per-project token."
-            )),
-        )
-    } else {
-        (
-            Some(format!(
-                "Token ({origin_desc}) could not verify all capabilities for {slug}"
-            )),
-            None,
-        )
-    };
+    let (summary, error) = format_probe_outcome(
+        ok,
+        origin_desc,
+        slug,
+        &labels,
+        signals.project_token_key.as_deref(),
+    );
 
     GitHubRepoProbeResult {
         ok,
@@ -584,5 +607,40 @@ fn evaluate_accessible_repo_probe(
         missing_permission_labels: labels,
         summary,
         error,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_with_masked_hint_never_describes_as_unconfigured() {
+        let unknown_src = GitHubTokenOrigin {
+            source: TokenSource::None,
+            secret_key: None,
+            masked_hint: Some("git...1234".to_owned()),
+        };
+        let desc = unknown_src.describe();
+        assert!(!desc.to_ascii_lowercase().contains("unconfigured"));
+        assert!(desc.contains("token of unknown source"));
+        assert!(desc.contains("git...1234"));
+
+        assert_eq!(GitHubTokenOrigin::default().describe(), "unconfigured");
+
+        let msg = format_forbidden_scope_error(
+            "POST",
+            "/pulls",
+            "acme",
+            "app",
+            &unknown_src,
+            Some("pull_requests=write"),
+            None,
+            "Resource not accessible by personal access token",
+        );
+        assert!(!msg.to_ascii_lowercase().contains("unconfigured"));
+        assert!(!msg.to_ascii_lowercase().contains("per-project"));
+        assert!(msg.contains("Pull requests: write"));
+        assert!(msg.contains("acme/app"));
     }
 }

@@ -1,5 +1,5 @@
-//! GitHub & Linear integration adapters: token resolution (Project Vault -> Hub Vault -> Env -> bounded `gh CLI`),
-//! safe auth summaries, git origin detection, injectable endpoints, capability probing, and connection testers.
+//! GitHub & Linear integration adapters: token resolution (Vault -> Env -> bounded `gh CLI`),
+//! safe auth summaries, git origin detection, injectable endpoints, and connection testers.
 
 use std::fmt;
 use std::path::Path;
@@ -63,16 +63,15 @@ impl IntegrationEndpoints {
     }
 
     pub fn from_env() -> Self {
-        let env_or = |k, def: &str| {
-            std::env::var(k)
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-                .unwrap_or_else(|| def.to_owned())
-        };
-        Self::new(
-            env_or(GITHUB_API_BASE_ENV, DEFAULT_GITHUB_API_BASE),
-            env_or(LINEAR_API_URL_ENV, DEFAULT_LINEAR_API_URL),
-        )
+        let gh = std::env::var(GITHUB_API_BASE_ENV)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_GITHUB_API_BASE.to_owned());
+        let lin = std::env::var(LINEAR_API_URL_ENV)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_LINEAR_API_URL.to_owned());
+        Self::new(gh, lin)
     }
 }
 
@@ -161,22 +160,30 @@ pub struct LinearTestResult {
 
 /// Resolves the active GitHub token with strict precedence:
 /// Vault (`GITHUB_TOKEN`) -> Env (`GITHUB_TOKEN`) -> bounded 2s `gh auth token` fallback.
+/// Never panics if `gh` is absent, fails, or times out.
 pub async fn resolve_github_token(hub_home: &Path) -> Option<(String, TokenSource)> {
-    resolve_github_token_for_repo(hub_home, None)
-        .await
-        .map(|r| (r.token, r.source))
+    let vault_map = load_secret_env_map(hub_home);
+    let vault = vault_map.get("GITHUB_TOKEN").map(String::as_str);
+    let env = std::env::var("GITHUB_TOKEN").ok();
+
+    if let Some(found) = resolve_token_precedence(vault, env.as_deref(), None) {
+        return Some(found);
+    }
+
+    let gh_cli = read_gh_cli_token().await;
+    resolve_token_precedence(vault, env.as_deref(), gh_cli.as_deref())
 }
 
 fn make_resolved(
     raw: &str,
     source: TokenSource,
-    key: Option<String>,
+    secret_key: Option<String>,
 ) -> Option<ResolvedGitHubToken> {
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| ResolvedGitHubToken {
         token: trimmed.to_owned(),
         source,
-        secret_key: key,
+        secret_key,
         masked_hint: mask_secret_value(trimmed),
     })
 }
@@ -414,26 +421,26 @@ pub fn resolve_linear_token(hub_home: &Path) -> Option<(String, TokenSource)> {
 
 /// Builds a safe, non-secret auth status summary for GitHub.
 pub async fn github_auth_summary(hub_home: &Path) -> IntegrationAuthSummary {
-    resolve_github_token(hub_home).await.map_or_else(
-        IntegrationAuthSummary::default,
-        |(token, source)| IntegrationAuthSummary {
+    match resolve_github_token(hub_home).await {
+        Some((token, source)) => IntegrationAuthSummary {
             configured: true,
             source,
             masked_hint: Some(mask_secret_value(&token)),
         },
-    )
+        None => IntegrationAuthSummary::default(),
+    }
 }
 
 /// Builds a safe, non-secret auth status summary for Linear.
 pub fn linear_auth_summary(hub_home: &Path) -> IntegrationAuthSummary {
-    resolve_linear_token(hub_home).map_or_else(
-        IntegrationAuthSummary::default,
-        |(token, source)| IntegrationAuthSummary {
+    match resolve_linear_token(hub_home) {
+        Some((token, source)) => IntegrationAuthSummary {
             configured: true,
             source,
             masked_hint: Some(mask_secret_value(&token)),
         },
-    )
+        None => IntegrationAuthSummary::default(),
+    }
 }
 
 /// Returns true if a `gh` executable is discoverable via the shared provider binary resolver.
@@ -448,9 +455,11 @@ pub fn detect_github_origin(repo_root: &Path) -> Option<(String, String)> {
         .current_dir(repo_root)
         .output()
         .ok()?;
-    out.status
-        .success()
-        .then(|| parse_github_remote_url(String::from_utf8_lossy(&out.stdout).trim()))?
+    if !out.status.success() {
+        return None;
+    }
+    let url = String::from_utf8_lossy(&out.stdout);
+    parse_github_remote_url(url.trim())
 }
 
 impl GitHubTestResult {
@@ -497,7 +506,8 @@ pub async fn test_github_connection_for_repo(
     let Some(resolved) = resolve_github_token_for_repo(hub_home, repo_id).await else {
         return GitHubTestResult::err(
             TokenSource::None,
-            "No GitHub token configured (save GITHUB_TOKEN in vault, set env, or sign in with gh CLI)".to_owned(),
+            "No GitHub token configured (save GITHUB_TOKEN in vault, set env, or sign in with gh CLI)"
+                .to_owned(),
         );
     };
     let (token, source) = (resolved.token, resolved.source);
@@ -510,7 +520,7 @@ pub async fn test_github_connection_for_repo(
         .get(&url)
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .header(header::USER_AGENT, "swarm-runner")
-        .header(header::ACCEPT, GITHUB_ACCEPT)
+        .header(header::ACCEPT, "application/vnd.github+json")
         .send()
         .await
     {
@@ -582,7 +592,8 @@ fn parse_github_user_response(
     }
 }
 
-/// Tests Linear authentication against `{linear_api_url}` (GraphQL `viewer` + `teams`).
+/// Tests Linear authentication against `{linear_api_url}` (GraphQL `viewer` + `teams`)
+/// and redacts any leaked secrets from error messages.
 pub async fn test_linear_connection(
     hub_home: &Path,
     endpoints: &IntegrationEndpoints,
@@ -643,7 +654,7 @@ fn parse_linear_graphql_response(
     if let Some(gql_err) = extract_linear_error(Some(&val)) {
         return LinearTestResult::err(source, scrub_error(hub_home, token, &gql_err));
     }
-    let Some(viewer) = val.pointer("/data/viewer").and_then(|v| {
+    let viewer = val.pointer("/data/viewer").and_then(|v| {
         Some(LinearViewer {
             id: v.get("id")?.as_str()?.to_owned(),
             name: v.get("name")?.as_str()?.to_owned(),
@@ -652,7 +663,8 @@ fn parse_linear_graphql_response(
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
         })
-    }) else {
+    });
+    let Some(viewer) = viewer else {
         return LinearTestResult::err(
             source,
             "Linear API response did not include authenticated viewer".to_owned(),
@@ -687,11 +699,11 @@ async fn read_gh_cli_token() -> Option<String> {
     let mut cmd = background_tokio_command(&gh_bin);
     cmd.args(["auth", "token"]).kill_on_drop(true);
     let output = timeout(GH_CLI_TIMEOUT, cmd.output()).await.ok()?.ok()?;
-    let token = output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())?;
-    (!token.is_empty()).then_some(token)
+    if !output.status.success() {
+        return None;
+    }
+    let token = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if token.is_empty() { None } else { Some(token) }
 }
 
 fn build_http_client() -> Result<reqwest::Client, String> {
@@ -702,15 +714,19 @@ fn build_http_client() -> Result<reqwest::Client, String> {
 }
 
 fn extract_linear_error(val: Option<&Value>) -> Option<String> {
-    let msgs: Vec<&str> = val?
-        .get("errors")?
-        .as_array()?
+    let errors = val?.get("errors")?.as_array()?;
+    let msgs: Vec<&str> = errors
         .iter()
         .filter_map(|e| e.get("message").and_then(Value::as_str))
         .collect();
-    (!msgs.is_empty()).then(|| msgs.join("; "))
+    if msgs.is_empty() {
+        None
+    } else {
+        Some(msgs.join("; "))
+    }
 }
 
 fn scrub_error(hub_home: &Path, active_token: &str, raw: &str) -> String {
-    redact_text_with_secrets(&redact_with_vault_secrets(hub_home, raw), &[active_token])
+    let vault_scrubbed = redact_with_vault_secrets(hub_home, raw);
+    redact_text_with_secrets(&vault_scrubbed, &[active_token])
 }

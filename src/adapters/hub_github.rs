@@ -133,7 +133,11 @@ impl From<GitHubError> for ApiErr {
             GitHubError::Forbidden(_) => StatusCode::FORBIDDEN,
             GitHubError::NotFound(_) => StatusCode::NOT_FOUND,
             GitHubError::Unprocessable(_) => StatusCode::UNPROCESSABLE_ENTITY,
-            _ => StatusCode::BAD_GATEWAY,
+            GitHubError::Unauthorized(_)
+            | GitHubError::Upstream { .. }
+            | GitHubError::Transport(_)
+            | GitHubError::Parse(_)
+            | GitHubError::GitPush(_) => StatusCode::BAD_GATEWAY,
         };
         Self::new(sc, &e.to_string())
     }
