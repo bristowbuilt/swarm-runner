@@ -18,8 +18,9 @@ use crate::core::github::{
     UpdateIssueInput, validate_comment_body, validate_create_issue, validate_create_pr,
     validate_merge_pr, validate_submit_review, validate_update_issue,
 };
-use crate::core::integrations::{is_valid_github_owner, is_valid_github_repo};
-use crate::core::secrets::redact_text_with_secrets;
+use crate::core::github_scope::{GitHubRepoProbeResult, GitHubTokenOrigin};
+use crate::core::integrations::{TokenSource, is_valid_github_owner, is_valid_github_repo};
+use crate::core::secrets::{mask_secret_value, redact_text_with_secrets};
 
 const GITHUB_API_VERSION: &str = "2022-11-28";
 const GITHUB_ACCEPT: &str = "application/vnd.github+json";
@@ -74,6 +75,7 @@ pub struct GitHubClient {
     base_url: String,
     token: String,
     hub_home: Option<PathBuf>,
+    token_origin: GitHubTokenOrigin,
     http: reqwest::Client,
 }
 
@@ -91,10 +93,16 @@ impl GitHubClient {
             .timeout(HTTP_TIMEOUT)
             .build()
             .map_err(|e| GitHubError::Transport(e.to_string()))?;
+        let masked_hint = Some(mask_secret_value(&token));
         Ok(Self {
             base_url,
             token,
             hub_home: None,
+            token_origin: GitHubTokenOrigin {
+                source: TokenSource::None,
+                secret_key: None,
+                masked_hint,
+            },
             http,
         })
     }
@@ -102,6 +110,21 @@ impl GitHubClient {
     #[must_use]
     pub fn with_hub_home(mut self, hub_home: impl Into<PathBuf>) -> Self {
         self.hub_home = Some(hub_home.into());
+        self
+    }
+
+    #[must_use]
+    pub fn with_token_origin(mut self, mut origin: GitHubTokenOrigin) -> Self {
+        if origin.masked_hint.is_none() {
+            origin.masked_hint = Some(mask_secret_value(&self.token));
+        }
+        self.token_origin = origin;
+        self
+    }
+
+    #[must_use]
+    pub fn with_token_source(mut self, source: TokenSource) -> Self {
+        self.token_origin.source = source;
         self
     }
 
@@ -414,6 +437,18 @@ impl GitHubClient {
         let s = format!("/actions/runs/{run_id}/rerun");
         let _ = self.req(Method::POST, o, r, &s, None).await?;
         Ok(())
+    }
+
+    /// Probes the resolved token's repository capabilities (read repo, read/write issues,
+    /// push / `Contents: write`, and open PR / `Pull requests: write`) without mutating state.
+    #[allow(
+        clippy::todo,
+        clippy::unused_async,
+        reason = "PDD spec outline; builder implements repository capability probe"
+    )]
+    pub async fn probe_repo_permissions(&self, _o: &str, _r: &str) -> GitHubRepoProbeResult {
+        let _ = &self.token_origin;
+        todo!("probe repository visibility, issues, push, and PR permissions")
     }
 }
 

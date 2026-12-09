@@ -9,6 +9,7 @@ pub mod error;
 pub mod escalation;
 pub mod formal;
 pub mod github;
+pub mod github_scope;
 pub mod impact;
 pub mod integrations;
 pub mod linear;

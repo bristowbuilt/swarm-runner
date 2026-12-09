@@ -1,6 +1,7 @@
 //! GitHub & Linear integration adapters: token resolution (Vault -> Env -> bounded `gh CLI`),
 //! safe auth summaries, git origin detection, injectable endpoints, and connection testers.
 
+use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -12,6 +13,7 @@ use tokio::time::timeout;
 use crate::adapters::platform::{background_std_command, background_tokio_command};
 use crate::adapters::providers::find_provider_binary;
 use crate::adapters::secrets::{load_secret_env_map, redact_with_vault_secrets};
+use crate::core::github_scope::{GitHubRepoProbeResult, GitHubTokenOrigin};
 use crate::core::integrations::{
     IntegrationAuthSummary, TokenSource, parse_github_remote_url, resolve_token_precedence,
 };
@@ -73,7 +75,8 @@ impl Default for IntegrationEndpoints {
     }
 }
 
-/// Safe connection test result for GitHub (`GET /user`).
+/// Safe connection test result for GitHub (`GET /user`), optionally paired with
+/// a per-repository permission probe.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitHubTestResult {
     pub ok: bool,
@@ -84,6 +87,39 @@ pub struct GitHubTestResult {
     pub source: TokenSource,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_probe: Option<GitHubRepoProbeResult>,
+}
+
+/// Resolved GitHub credential along with its non-secret provenance metadata.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedGitHubToken {
+    pub token: String,
+    pub source: TokenSource,
+    pub secret_key: Option<String>,
+    pub masked_hint: String,
+}
+
+impl fmt::Debug for ResolvedGitHubToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedGitHubToken")
+            .field("token", &"[REDACTED]")
+            .field("source", &self.source)
+            .field("secret_key", &self.secret_key)
+            .field("masked_hint", &self.masked_hint)
+            .finish()
+    }
+}
+
+impl ResolvedGitHubToken {
+    /// Returns safe, non-secret origin metadata for diagnostics and probe results.
+    pub fn origin(&self) -> GitHubTokenOrigin {
+        GitHubTokenOrigin {
+            source: self.source,
+            secret_key: self.secret_key.clone(),
+            masked_hint: Some(self.masked_hint.clone()),
+        }
+    }
 }
 
 /// Verified Linear viewer identity returned by connection test.
@@ -130,6 +166,37 @@ pub async fn resolve_github_token(hub_home: &Path) -> Option<(String, TokenSourc
 
     let gh_cli = read_gh_cli_token().await;
     resolve_token_precedence(vault, env.as_deref(), gh_cli.as_deref())
+}
+
+/// Resolves the active GitHub token for a specific repository:
+/// Project Vault (`repo_github_token_secret_key(repo_id)`) -> Hub Vault (`GITHUB_TOKEN`)
+/// -> Env (`GITHUB_TOKEN`) -> bounded 2s `gh auth token` fallback.
+#[allow(
+    clippy::todo,
+    clippy::unused_async,
+    reason = "PDD spec outline; builder implements per-project token resolution"
+)]
+pub async fn resolve_github_token_for_repo(
+    _hub_home: &Path,
+    _repo_id: Option<&str>,
+) -> Option<ResolvedGitHubToken> {
+    todo!("resolve per-project vault token override before Hub-wide GITHUB_TOKEN fallback")
+}
+
+/// Probes the resolved GitHub token's capabilities against `owner/repo`.
+#[allow(
+    clippy::todo,
+    clippy::unused_async,
+    reason = "PDD spec outline; builder implements repo permission probe adapter"
+)]
+pub async fn probe_github_repo_permissions(
+    _hub_home: &Path,
+    _endpoints: &IntegrationEndpoints,
+    _repo_id: Option<&str>,
+    _owner: &str,
+    _repo: &str,
+) -> GitHubRepoProbeResult {
+    todo!("resolve token for repo and probe repository permissions against endpoints")
 }
 
 /// Resolves the active Linear API key with strict precedence:
@@ -192,6 +259,7 @@ impl GitHubTestResult {
             name: None,
             source,
             error: Some(error),
+            repo_probe: None,
         }
     }
 }
@@ -290,6 +358,7 @@ fn parse_github_user_response(
         name,
         source,
         error: None,
+        repo_probe: None,
     }
 }
 
