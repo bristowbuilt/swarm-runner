@@ -65,6 +65,10 @@ async fn end_to_end_mcp_board_wakeup_and_pdd_lock_flow() {
     let (broker, coord_token) =
         SwarmBroker::open_with_models_config(repo_dir, run_dir, ModelsConfig::default())
             .expect("open broker");
+    // Builders/testers here work in the repo root, which a git repo allows only with owner consent.
+    broker
+        .set_inherit_workspace_consent(true)
+        .expect("inherit consent");
     let broker = Arc::new(broker);
     let app = build_mcp_router(Arc::clone(&broker));
 
