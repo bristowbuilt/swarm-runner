@@ -303,6 +303,18 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         let hub = Arc::clone(self);
         let run_id = rec.run_id.clone();
         let run_title = rec.title.clone();
+        let repo_root = broker.repo_root().to_path_buf();
+        let awaiting_run_id = run_id.clone();
+        broker.set_awaiting_user_check(move || {
+            AdvisorStore::open(&repo_root)
+                .and_then(|store| store.list_escalations())
+                .is_ok_and(|escalations| {
+                    escalations.iter().any(|esc| {
+                        esc.run_id == awaiting_run_id
+                            && esc.status == EscalationStatus::AwaitingUser
+                    })
+                })
+        });
         let mcp_url = format!("{}/runs/{repo_id}/{run_id}/mcp", self.base_url());
         let board_url = format!("{}/runs/{repo_id}/{run_id}/board", self.base_url());
         let goal = rec.goal.clone();
@@ -1015,5 +1027,123 @@ mod tests {
             .expect("Builder Share succeeds on healthy repo");
 
         let _ = hub.stop_active_swarm(&reg.id);
+    }
+
+    #[tokio::test]
+    async fn launch_brief_group_wires_awaiting_user_check_without_arc_cycle() {
+        use crate::core::escalation::EscalationCategory;
+        use crate::core::types::{MemberState, Seq};
+
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("hub");
+        save_global_models_config(&home, &ModelsConfig::default()).unwrap();
+        let repo_dir = tmp.path().join("repo-batch-gh42");
+        fs::create_dir_all(&repo_dir).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "t@t"][..],
+            &["config", "user.name", "T"][..],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&repo_dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        fs::write(repo_dir.join("README.md"), "# batch gh42\n").unwrap();
+        for args in [&["add", "."][..], &["commit", "-q", "-m", "init"][..]] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&repo_dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+
+        let hub = Arc::new(SwarmHub::open(home, Arc::new(NoopExec)).unwrap());
+        let reg = hub.register_repo(&repo_dir).unwrap();
+        let b1 = hub
+            .create_brief_proposal(&reg.id, "T1", "Ticket 1", &[], ProofTier::Standard)
+            .unwrap();
+        let b2 = hub
+            .create_brief_proposal(&reg.id, "T2", "Ticket 2", &[], ProofTier::Standard)
+            .unwrap();
+        let rec = hub
+            .launch_brief_group(&reg.id, &[b1.id, b2.id], None, None)
+            .unwrap();
+        let broker = hub.active_swarm(&reg.id).unwrap().broker;
+
+        // Wait briefly for the NoopExec coordinator turn to park.
+        for _ in 0..100 {
+            if broker
+                .list_members()
+                .unwrap()
+                .iter()
+                .any(|m| m.name.is_coordinator() && m.state == MemberState::Waiting)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let store = AdvisorStore::open(&repo_dir).unwrap();
+        let esc = store
+            .create_escalation(
+                &rec.run_id,
+                "main",
+                EscalationCategory::ProductAmbiguity,
+                "Batch owner question",
+                None,
+            )
+            .unwrap();
+        store
+            .escalate_to_user(&esc.id, "Batch decision", "Choose A or B", &[])
+            .unwrap();
+
+        broker
+            .post_message(
+                &MemberName::coordinator(),
+                Some("main"),
+                "[fyi] Waiting for owner decision on batch.",
+            )
+            .unwrap();
+
+        let watchdog = broker.spawn_stall_watchdog(Duration::from_millis(20));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        watchdog.abort();
+
+        let stalls: Vec<_> = broker
+            .read_board(&MemberName::coordinator(), Seq::ZERO, Some("*"), 200)
+            .unwrap()
+            .into_iter()
+            .filter(|p| p.signals.is_stall())
+            .collect();
+        assert!(
+            stalls.is_empty(),
+            "launch_brief_group must suppress stall nudges while AwaitingUser is open: {stalls:?}"
+        );
+
+        // Shutting down and dropping Hub must leave no Arc<SwarmHub> cycle via broker's hook.
+        hub.shutdown_all_swarms();
+        let weak_hub = Arc::downgrade(&hub);
+        drop(hub);
+        for _ in 0..100 {
+            if weak_hub.strong_count() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            weak_hub.strong_count(),
+            0,
+            "broker awaiting_user hook must not hold an Arc<SwarmHub> cycle"
+        );
+        // Broker is still alive after hub dropped, and its hook still reads the store cleanly.
+        assert!(broker.run_dir().is_dir());
     }
 }

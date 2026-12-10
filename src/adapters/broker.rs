@@ -159,6 +159,7 @@ pub struct SwarmBroker {
     events: broadcast::Sender<BrokerEvent>,
     activity: Arc<Mutex<BTreeMap<String, VecDeque<ActivityEntry>>>>,
     watchdog_state: Arc<Mutex<broker_watchdog::WatchdogActivityState>>,
+    awaiting_user_hook: Arc<broker_watchdog::AwaitingUserHook>,
     /// Serializes mid-run ticket adds, terminal `[done]` gate+post, and `plan.json` writes.
     batch_lifecycle_lock: Arc<Mutex<()>>,
     pub(crate) git_gate_cache: Arc<Mutex<GitGateCache>>,
@@ -244,6 +245,7 @@ impl SwarmBroker {
                 watchdog_state: Arc::new(Mutex::new(
                     broker_watchdog::WatchdogActivityState::default(),
                 )),
+                awaiting_user_hook: Arc::new(broker_watchdog::AwaitingUserHook::default()),
                 batch_lifecycle_lock: Arc::new(Mutex::new(())),
                 git_gate_cache: Arc::new(Mutex::new(GitGateCache::default())),
                 repo_root,
@@ -318,6 +320,7 @@ impl SwarmBroker {
                 watchdog_state: Arc::new(Mutex::new(
                     broker_watchdog::WatchdogActivityState::default(),
                 )),
+                awaiting_user_hook: Arc::new(broker_watchdog::AwaitingUserHook::default()),
                 batch_lifecycle_lock: Arc::new(Mutex::new(())),
                 git_gate_cache: Arc::new(Mutex::new(GitGateCache::default())),
                 repo_root,

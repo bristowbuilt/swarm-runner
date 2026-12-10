@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::adapters::broker::{BrokerError, SwarmBroker};
@@ -104,6 +104,44 @@ impl WatchdogActivityState {
     }
 }
 
+type AwaitingUserCheckFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Optional read-only hook installed by the Hub so the stall watchdog can check whether the
+/// persisted escalation store has an active `EscalationStatus::AwaitingUser` item for this run.
+#[derive(Default)]
+pub(super) struct AwaitingUserHook {
+    check: Mutex<Option<AwaitingUserCheckFn>>,
+}
+
+impl std::fmt::Debug for AwaitingUserHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let installed = self.check.lock().is_ok_and(|g| g.is_some());
+        f.debug_struct("AwaitingUserHook")
+            .field("installed", &installed)
+            .finish()
+    }
+}
+
+impl AwaitingUserHook {
+    fn set<F>(&self, check: F)
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        if let Ok(mut guard) = self.check.lock() {
+            *guard = Some(Arc::new(check));
+        }
+    }
+
+    fn is_awaiting_user(&self) -> bool {
+        let check = self
+            .check
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(Arc::clone));
+        check.is_some_and(|f| f())
+    }
+}
+
 impl SwarmBroker {
     /// Installs an optional read-only predicate consulted by the stall watchdog to check whether
     /// this run has an open owner-facing escalation (`EscalationStatus::AwaitingUser`) in the
@@ -113,8 +151,7 @@ impl SwarmBroker {
     where
         F: Fn() -> bool + Send + Sync + 'static,
     {
-        let _ = check;
-        todo!("store awaiting_user predicate on SwarmBroker and consult it in swarm_progress")
+        self.awaiting_user_hook.set(check);
     }
 
     /// Records a live tool-call / token-stream heartbeat for `member`.
@@ -242,8 +279,9 @@ impl SwarmBroker {
     /// worker, the latest post by a worker or a human, and how many live workers there are. The
     /// coordinator and the watchdog are left out, so a nudge and the coordinator turn it wakes do
     /// not count as progress, and neither does a killed member's leftover heartbeat. Also says
-    /// whether the board ends on a coordinator escalation or a design check is open, i.e. the run
-    /// waits on the human.
+    /// whether the run waits on the human: the board ends on a coordinator escalation, a design
+    /// check is open, or the installed Hub escalation-store hook reports an active `AwaitingUser`
+    /// escalation for this run.
     fn swarm_progress(&self) -> Result<(SwarmProgress, bool), BrokerError> {
         let (members, posts) = {
             let guard = self.lock_store()?;
@@ -262,7 +300,8 @@ impl SwarmBroker {
         let last_post = posts.iter().rev().find(|p| !p.signals.is_stall());
         let awaiting_human = last_post.is_some_and(|p| {
             p.sender.is_coordinator() && p.text.trim_start().starts_with("[escalation:")
-        }) || !self.members_awaiting_owner().is_empty();
+        }) || !self.members_awaiting_owner().is_empty()
+            || self.awaiting_user_hook.is_awaiting_user();
         let progress_seq = posts
             .iter()
             .rev()
