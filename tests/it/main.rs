@@ -1,4 +1,4 @@
-// Uses Unix-only APIs (std::os::unix); Windows runs the suites CI lists for it.
+// Uses Unix-only APIs (std::os::unix), so this target is empty on Windows.
 #![cfg(unix)]
 //! All integration tests, compiled as one test binary (one link step instead of one per file).
 //!
