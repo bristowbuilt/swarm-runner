@@ -296,6 +296,8 @@ fn inv_3_gc_treats_paused_identically_to_interrupted() {
     let tmp = TempDir::new().expect("tempdir");
     let repo = tmp.path().join("repo");
     fs::create_dir_all(&repo).expect("mkdir");
+    // git reports long paths; a Windows TEMP can be 8.3 (`RUNNER~1`), so compare in long form.
+    let repo = swarm_runner::adapters::platform::canonicalize(&repo).expect("canonicalize");
     init_git_repo(&repo);
 
     let open_and_branch = |run_id: &str, worker: &str| {
