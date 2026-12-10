@@ -1579,7 +1579,7 @@ mod tests {
                 "Handoff Safety",
                 "Verify active embedded swarm is marked interrupted before launchd handoff.",
                 &[],
-                ProofTier::Contract,
+                ProofTier::Standard,
             )
             .map_err(std::io::Error::other)?;
         let rec = hub
