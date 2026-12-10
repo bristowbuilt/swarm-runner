@@ -12,27 +12,34 @@
  *   - src/core/verification/obligations.rs (compute_obligations, evaluate_obligations,
  *                                           eval_full_check, eval_spec_tests, eval_locked_spec_tests)
  *   - src/core/verification/surface_evals.rs
- *                                          (eval_blast_radius, eval_pack, eval_formal, eval_signoff)
+ *                                          (eval_blast_radius, eval_pack, eval_formal, eval_benchmark,
+ *                                           eval_signoff)
  *   - src/core/verification/ledger_queries.rs
  *                                          (is_independent_qa_role, matches_head, latest_word,
  *                                           standing_whole_run_safety_proofs)
  *   - src/core/completion.rs               (evaluate_completion_gate facade)
  *   - src/core/verify_pack.rs              (VerificationPackRun::satisfies_gate, evaluate_pack_runs)
  *   - src/core/formal.rs                   (FormalCheckRun::is_passing, evaluate_formal_runs)
- *   - src/adapters/broker.rs               (submit_pdd_spec_with_supersedes, withdraw_pdd_spec,
- *                                           lock_pdd_spec)
- *   - src/adapters/broker_gates.rs         (update_verification_ledger, record_check_outcome,
- *                                           run_spec_tests, record_blast_radius,
+ *   - src/core/benchmark.rs                (BenchmarkRun::satisfies_gate, evaluate_benchmark_runs)
+ *   - src/adapters/broker.rs               (GitGateCache, submit_pdd_spec_with_supersedes,
+ *                                           withdraw_pdd_spec, lock_pdd_spec)
+ *   - src/adapters/broker_gates.rs         (set_benchmark_required, update_verification_ledger,
+ *                                           record_check_outcome, run_spec_tests, record_blast_radius,
  *                                           record_signoff_with_proofs, record_verification_pack_run_by,
- *                                           record_formal_check_run_by, evaluate_completion_gate,
+ *                                           record_formal_check_run_by, record_benchmark_run_by,
+ *                                           evaluate_completion_gate, board_snapshot_data,
  *                                           post_message_with_gate, validate_spec_verifier,
- *                                           is_formal_model_file)
+ *                                           is_formal_model_file, is_benchmark_file)
+ *   - src/adapters/benchmark.rs            (run_benchmark, outside-repo temp state, symlink/git/PID guards)
  *   - src/adapters/mcp_verify.rs           (handle_verify_tool, handle_run_verification_pack,
- *                                           handle_run_formal_check, require_independent_verifier)
+ *                                           handle_run_formal_check, handle_run_benchmark,
+ *                                           require_independent_verifier)
+ *   - src/adapters/hub/lifecycle/          (prepare_campaign_broker, persist_added_ticket)
  *
  * Bounds:
  *   - 3 presets (fast, standard, formal), single-ticket (tickets = 1) and
- *     multi-ticket (tickets = 2) runs, and orthogonal formal_files_changed trigger.
+ *     multi-ticket (tickets = 2) runs, orthogonal formal_files_changed trigger,
+ *     and orthogonal bench_triggered trigger (.swarm/bench/** diff or opt-in).
  *   - Two commit generations (head \in 1..2): commit 1 satisfies all obligations
  *     and exercises same-HEAD failure/rejection invalidation + unlocked zombie
  *     drafts; AdvanceHead lands commit 2 to exercise universal stale-HEAD
@@ -47,6 +54,7 @@ VARIABLES
     preset,              \* "unset" | "fast" | "standard" | "formal"
     tickets,             \* 0 (unset) | 1 (single-ticket) | 2 (multi-ticket)
     formal_files_changed,\* TRUE when .swarm/formal/** changed in run diff
+    bench_triggered,     \* TRUE when .swarm/bench/** changed in diff OR benchmark opt-in set
     head,                \* Current repo HEAD generation: 1..2
     check_head,          \* Latest commit with a FullCheck ProofRecord: 0..2
     check_passed,        \* Latest FullCheck on check_head passed cleanly
@@ -60,6 +68,8 @@ VARIABLES
     pack_clean,          \* Latest VerificationPack on pack_head passed target="all" cleanly
     formal_head,         \* Latest commit with a FormalModel ProofRecord: 0..2
     formal_falsified,    \* Latest FormalModel on formal_head passed TLC + falsification + chart
+    bench_head,          \* Latest commit with a Benchmark ProofRecord: 0..2
+    bench_clean,         \* Latest Benchmark on bench_head passed (>=5 trials, 0 err, explain, clean)
     signoff_head,        \* Latest commit with a ReviewSignOff ProofRecord: 0..2
     signoff_scope,       \* "none" | "builder" | "whole_run"
     signoff_passed,      \* Latest ReviewSignOff on signoff_head approved
@@ -68,13 +78,14 @@ VARIABLES
     closed               \* Coordinator terminal [done] accepted by post_message_with_gate
 
 vars == <<
-    preset, tickets, formal_files_changed, head,
+    preset, tickets, formal_files_changed, bench_triggered, head,
     check_head, check_passed,
     pdd_spec, ever_locked,
     spec_head, spec_passed,
     blast_head, blast_step4,
     pack_head, pack_clean,
     formal_head, formal_falsified,
+    bench_head, bench_clean,
     signoff_head, signoff_scope, signoff_passed,
     proof_runner_class, override_recorded, closed
 >>
@@ -89,19 +100,21 @@ IndependentRoles   == {"reviewer", "qa", "formal_verifier", "visual_critic"}
 AuthorBuilderRoles == {"builder", "spec_author"}
 
 \* Representative launch configurations covering all 3 presets, single vs multi-ticket,
-\* and orthogonal formal_files_changed triggering (including untouched .swarm/formal/ on standard).
+\* orthogonal formal_files_changed triggering, and orthogonal bench_triggered triggering
+\* (never blocking ordinary runs with untouched .swarm/formal/ and .swarm/bench/).
 RunConfigs == {
-    <<"fast",     1, FALSE>>,
-    <<"fast",     1, TRUE>>,
-    <<"standard", 1, FALSE>>,
-    <<"standard", 2, FALSE>>,
-    <<"standard", 1, TRUE>>,
-    <<"formal",   1, FALSE>>,
-    <<"formal",   2, FALSE>>
+    <<"fast",     1, FALSE, FALSE>>,
+    <<"fast",     1, TRUE,  FALSE>>,
+    <<"fast",     1, FALSE, TRUE>>,
+    <<"standard", 1, FALSE, FALSE>>,
+    <<"standard", 1, FALSE, TRUE>>,
+    <<"formal",   1, FALSE, FALSE>>,
+    <<"formal",   2, FALSE, FALSE>>
 }
 
-NeedsPdd    == preset \in PddPresets
-NeedsFormal == preset = "formal" \/ formal_files_changed
+NeedsPdd       == preset \in PddPresets
+NeedsFormal    == preset = "formal" \/ formal_files_changed
+NeedsBenchmark == bench_triggered
 
 CheckSatisfied ==
     check_head = head /\ check_passed
@@ -118,6 +131,9 @@ PackSatisfied ==
 FormalSatisfied ==
     NeedsFormal => (formal_head = head /\ formal_falsified)
 
+BenchmarkSatisfied ==
+    NeedsBenchmark => (bench_head = head /\ bench_clean)
+
 SignOffSatisfied ==
     /\ signoff_head = head
     /\ signoff_passed
@@ -133,6 +149,7 @@ GateSatisfied ==
     /\ BlastSatisfied
     /\ PackSatisfied
     /\ FormalSatisfied
+    /\ BenchmarkSatisfied
     /\ SignOffSatisfied
 
 \* Helper: independent verifier proof recording gate (head = 1 checks PDD lock + full check first;
@@ -144,6 +161,7 @@ Init ==
     /\ preset = "unset"
     /\ tickets = 0
     /\ formal_files_changed = FALSE
+    /\ bench_triggered = FALSE
     /\ head = 1
     /\ check_head = 0
     /\ check_passed = FALSE
@@ -157,6 +175,8 @@ Init ==
     /\ pack_clean = FALSE
     /\ formal_head = 0
     /\ formal_falsified = FALSE
+    /\ bench_head = 0
+    /\ bench_clean = FALSE
     /\ signoff_head = 0
     /\ signoff_scope = "none"
     /\ signoff_passed = FALSE
@@ -167,8 +187,8 @@ Init ==
 -----------------------------------------------------------------------------
 (* Run Launch & PDD Spec Lifecycle (types.rs, pdd.rs, broker.rs) *)
 
-\* Choose run preset (fast / standard / formal), ticket topology (1 vs >1), and
-\* whether .swarm/formal/** was modified in the run diff.
+\* Choose run preset (fast / standard / formal), ticket topology (1 vs >1),
+\* whether .swarm/formal/** changed in diff, and whether ProofKind::Benchmark is triggered.
 SelectRunConfig ==
     /\ ~closed
     /\ preset = "unset"
@@ -176,9 +196,11 @@ SelectRunConfig ==
         /\ preset' = cfg[1]
         /\ tickets' = cfg[2]
         /\ formal_files_changed' = cfg[3]
+        /\ bench_triggered' = cfg[4]
     /\ UNCHANGED <<head, check_head, check_passed, pdd_spec, ever_locked,
                    spec_head, spec_passed, blast_head, blast_step4,
                    pack_head, pack_clean, formal_head, formal_falsified,
+                   bench_head, bench_clean,
                    signoff_head, signoff_scope, signoff_passed,
                    proof_runner_class, override_recorded, closed>>
 
@@ -188,10 +210,11 @@ SubmitDraft ==
     /\ NeedsPdd
     /\ pdd_spec = "none"
     /\ pdd_spec' = "draft"
-    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered, head,
                    check_head, check_passed, ever_locked,
                    spec_head, spec_passed, blast_head, blast_step4,
                    pack_head, pack_clean, formal_head, formal_falsified,
+                   bench_head, bench_clean,
                    signoff_head, signoff_scope, signoff_passed,
                    proof_runner_class, override_recorded, closed>>
 
@@ -201,10 +224,11 @@ ReviseOrSupersedeDraft ==
     /\ NeedsPdd
     /\ pdd_spec = "draft"
     /\ pdd_spec' = "draft"
-    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered, head,
                    check_head, check_passed, ever_locked,
                    spec_head, spec_passed, blast_head, blast_step4,
                    pack_head, pack_clean, formal_head, formal_falsified,
+                   bench_head, bench_clean,
                    signoff_head, signoff_scope, signoff_passed,
                    proof_runner_class, override_recorded, closed>>
 
@@ -214,10 +238,11 @@ WithdrawDraft ==
     /\ NeedsPdd
     /\ pdd_spec = "draft"
     /\ pdd_spec' = "none"
-    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered, head,
                    check_head, check_passed, ever_locked,
                    spec_head, spec_passed, blast_head, blast_step4,
                    pack_head, pack_clean, formal_head, formal_falsified,
+                   bench_head, bench_clean,
                    signoff_head, signoff_scope, signoff_passed,
                    proof_runner_class, override_recorded, closed>>
 
@@ -228,10 +253,11 @@ LockPdd ==
     /\ pdd_spec = "draft"
     /\ pdd_spec' = "locked"
     /\ ever_locked' = TRUE
-    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered, head,
                    check_head, check_passed,
                    spec_head, spec_passed, blast_head, blast_step4,
                    pack_head, pack_clean, formal_head, formal_falsified,
+                   bench_head, bench_clean,
                    signoff_head, signoff_scope, signoff_passed,
                    proof_runner_class, override_recorded, closed>>
 
@@ -244,10 +270,11 @@ SubmitExtraDraft ==
     /\ GateSatisfied
     /\ pdd_spec = "locked"
     /\ pdd_spec' = "locked_with_draft"
-    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered, head,
                    check_head, check_passed, ever_locked,
                    spec_head, spec_passed, blast_head, blast_step4,
                    pack_head, pack_clean, formal_head, formal_falsified,
+                   bench_head, bench_clean,
                    signoff_head, signoff_scope, signoff_passed,
                    proof_runner_class, override_recorded, closed>>
 
@@ -256,10 +283,11 @@ WithdrawExtraDraft ==
     /\ ~closed
     /\ pdd_spec = "locked_with_draft"
     /\ pdd_spec' = "locked"
-    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered, head,
                    check_head, check_passed, ever_locked,
                    spec_head, spec_passed, blast_head, blast_step4,
                    pack_head, pack_clean, formal_head, formal_falsified,
+                   bench_head, bench_clean,
                    signoff_head, signoff_scope, signoff_passed,
                    proof_runner_class, override_recorded, closed>>
 
@@ -274,10 +302,11 @@ RunFullCheckPass ==
     /\ ~(check_head = head /\ check_passed)
     /\ check_head' = head
     /\ check_passed' = TRUE
-    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered, head,
                    pdd_spec, ever_locked,
                    spec_head, spec_passed, blast_head, blast_step4,
                    pack_head, pack_clean, formal_head, formal_falsified,
+                   bench_head, bench_clean,
                    signoff_head, signoff_scope, signoff_passed,
                    proof_runner_class, override_recorded, closed>>
 
@@ -288,10 +317,11 @@ RunFullCheckFail ==
     /\ GateSatisfied
     /\ check_head' = head
     /\ check_passed' = FALSE
-    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered, head,
                    pdd_spec, ever_locked,
                    spec_head, spec_passed, blast_head, blast_step4,
                    pack_head, pack_clean, formal_head, formal_falsified,
+                   bench_head, bench_clean,
                    signoff_head, signoff_scope, signoff_passed,
                    proof_runner_class, override_recorded, closed>>
 
@@ -308,10 +338,11 @@ RunSpecTestsPass ==
             ELSE "builder_or_author"
     /\ spec_head' = head
     /\ spec_passed' = TRUE
-    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered, head,
                    check_head, check_passed, pdd_spec, ever_locked,
                    blast_head, blast_step4,
                    pack_head, pack_clean, formal_head, formal_falsified,
+                   bench_head, bench_clean,
                    signoff_head, signoff_scope, signoff_passed,
                    override_recorded, closed>>
 
@@ -328,10 +359,11 @@ RunSpecTestsFail ==
             ELSE "builder_or_author"
     /\ spec_head' = head
     /\ spec_passed' = FALSE
-    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered, head,
                    check_head, check_passed, pdd_spec, ever_locked,
                    blast_head, blast_step4,
                    pack_head, pack_clean, formal_head, formal_falsified,
+                   bench_head, bench_clean,
                    signoff_head, signoff_scope, signoff_passed,
                    override_recorded, closed>>
 
@@ -350,10 +382,11 @@ RunVerifyPackClean ==
             ELSE "builder_or_author"
     /\ pack_head' = head
     /\ pack_clean' = TRUE
-    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered, head,
                    check_head, check_passed, pdd_spec, ever_locked,
                    spec_head, spec_passed, blast_head, blast_step4,
                    formal_head, formal_falsified,
+                   bench_head, bench_clean,
                    signoff_head, signoff_scope, signoff_passed,
                    override_recorded, closed>>
 
@@ -370,10 +403,11 @@ RunVerifyPackDirtyOrLeak ==
             ELSE "builder_or_author"
     /\ pack_head' = head
     /\ pack_clean' = FALSE
-    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered, head,
                    check_head, check_passed, pdd_spec, ever_locked,
                    spec_head, spec_passed, blast_head, blast_step4,
                    formal_head, formal_falsified,
+                   bench_head, bench_clean,
                    signoff_head, signoff_scope, signoff_passed,
                    override_recorded, closed>>
 
@@ -392,10 +426,11 @@ RunFormalFalsified ==
             ELSE "builder_or_author"
     /\ formal_head' = head
     /\ formal_falsified' = TRUE
-    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered, head,
                    check_head, check_passed, pdd_spec, ever_locked,
                    spec_head, spec_passed, blast_head, blast_step4,
                    pack_head, pack_clean,
+                   bench_head, bench_clean,
                    signoff_head, signoff_scope, signoff_passed,
                    override_recorded, closed>>
 
@@ -412,10 +447,55 @@ RunFormalUnfalsified ==
             ELSE "builder_or_author"
     /\ formal_head' = head
     /\ formal_falsified' = FALSE
-    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered, head,
                    check_head, check_passed, pdd_spec, ever_locked,
                    spec_head, spec_passed, blast_head, blast_step4,
                    pack_head, pack_clean,
+                   bench_head, bench_clean,
+                   signoff_head, signoff_scope, signoff_passed,
+                   override_recorded, closed>>
+
+\* Independent verifier executes repo-local .swarm/bench/<name>/bench cleanly on HEAD
+\* (trials >= 5, errors = 0, no baseline regression, valid ExplainTheNumber, clean teardown/git,
+\* leaked_processes = 0; BenchmarkRun::satisfies_gate = TRUE).
+RunBenchmarkPass ==
+    /\ ~closed
+    /\ NeedsBenchmark
+    /\ (Head1ProofReady \/ head = 2)
+    /\ (head = 1 /\ NeedsPdd => (pack_head = 1 /\ pack_clean))
+    /\ (head = 1 /\ NeedsFormal => (formal_head = 1 /\ formal_falsified))
+    /\ ~(bench_head = head /\ bench_clean)
+    /\ \E r \in IndependentRoles :
+        proof_runner_class' =
+            IF r \in IndependentRoles /\ r \notin AuthorBuilderRoles
+            THEN "independent"
+            ELSE "builder_or_author"
+    /\ bench_head' = head
+    /\ bench_clean' = TRUE
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered, head,
+                   check_head, check_passed, pdd_spec, ever_locked,
+                   spec_head, spec_passed, blast_head, blast_step4,
+                   pack_head, pack_clean, formal_head, formal_falsified,
+                   signoff_head, signoff_scope, signoff_passed,
+                   override_recorded, closed>>
+
+\* Later failing/regressed/unexplained/dirty benchmark run on same HEAD invalidates earlier pass.
+RunBenchmarkFail ==
+    /\ ~closed
+    /\ NeedsBenchmark
+    /\ head = 1
+    /\ GateSatisfied
+    /\ \E r \in IndependentRoles :
+        proof_runner_class' =
+            IF r \in IndependentRoles /\ r \notin AuthorBuilderRoles
+            THEN "independent"
+            ELSE "builder_or_author"
+    /\ bench_head' = head
+    /\ bench_clean' = FALSE
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered, head,
+                   check_head, check_passed, pdd_spec, ever_locked,
+                   spec_head, spec_passed, blast_head, blast_step4,
+                   pack_head, pack_clean, formal_head, formal_falsified,
                    signoff_head, signoff_scope, signoff_passed,
                    override_recorded, closed>>
 
@@ -427,6 +507,7 @@ RecordBuilderSignOff ==
     /\ (Head1ProofReady \/ (head = 2 /\ tickets = 1))
     /\ (head = 1 /\ NeedsPdd => (pack_head = 1 /\ pack_clean))
     /\ (head = 1 /\ NeedsFormal => (formal_head = 1 /\ formal_falsified))
+    /\ (head = 1 /\ NeedsBenchmark => (bench_head = 1 /\ bench_clean))
     /\ ~(signoff_head = head /\ signoff_passed)
     /\ \E r \in IndependentRoles :
         proof_runner_class' =
@@ -436,10 +517,11 @@ RecordBuilderSignOff ==
     /\ signoff_head' = head
     /\ signoff_scope' = "builder"
     /\ signoff_passed' = TRUE
-    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered, head,
                    check_head, check_passed, pdd_spec, ever_locked,
                    spec_head, spec_passed, blast_head, blast_step4,
                    pack_head, pack_clean, formal_head, formal_falsified,
+                   bench_head, bench_clean,
                    override_recorded, closed>>
 
 \* Independent verifier records a whole-run ReviewSignOff on HEAD (required for tickets = 2).
@@ -449,6 +531,7 @@ RecordWholeRunSignOff ==
     /\ (Head1ProofReady \/ head = 2)
     /\ (head = 1 /\ NeedsPdd => (pack_head = 1 /\ pack_clean))
     /\ (head = 1 /\ NeedsFormal => (formal_head = 1 /\ formal_falsified))
+    /\ (head = 1 /\ NeedsBenchmark => (bench_head = 1 /\ bench_clean))
     /\ (head = 1 => (signoff_head = 1 /\ signoff_scope \in {"builder", "whole_run"}))
     /\ ~(signoff_head = head /\ signoff_passed /\ signoff_scope = "whole_run")
     /\ \E r \in IndependentRoles :
@@ -459,10 +542,11 @@ RecordWholeRunSignOff ==
     /\ signoff_head' = head
     /\ signoff_scope' = "whole_run"
     /\ signoff_passed' = TRUE
-    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered, head,
                    check_head, check_passed, pdd_spec, ever_locked,
                    spec_head, spec_passed, blast_head, blast_step4,
                    pack_head, pack_clean, formal_head, formal_falsified,
+                   bench_head, bench_clean,
                    override_recorded, closed>>
 
 \* Independent verifier records passing Step-4 BlastRadius safety proof on HEAD
@@ -480,10 +564,11 @@ RecordBlastRadiusStep4 ==
             ELSE "builder_or_author"
     /\ blast_head' = head
     /\ blast_step4' = TRUE
-    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered, head,
                    check_head, check_passed, pdd_spec, ever_locked,
                    spec_head, spec_passed,
                    pack_head, pack_clean, formal_head, formal_falsified,
+                   bench_head, bench_clean,
                    signoff_head, signoff_scope, signoff_passed,
                    override_recorded, closed>>
 
@@ -501,16 +586,17 @@ RecordBlastRadiusFail ==
             ELSE "builder_or_author"
     /\ blast_head' = head
     /\ blast_step4' = FALSE
-    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered, head,
                    check_head, check_passed, pdd_spec, ever_locked,
                    spec_head, spec_passed,
                    pack_head, pack_clean, formal_head, formal_falsified,
+                   bench_head, bench_clean,
                    signoff_head, signoff_scope, signoff_passed,
                    override_recorded, closed>>
 
 \* Independent verifier records a whole-run ReviewSignOff rejection (approved = FALSE) on HEAD,
 \* invalidating BOTH standing sign-off approval AND standing BlastRadius Step-4 proofs on HEAD
-\* (standing_whole_run_safety_proofs in ledger_queries.rs:197-199).
+\* (standing_whole_run_safety_proofs in ledger_queries.rs:194-218).
 RejectSignOff ==
     /\ ~closed
     /\ head = 1
@@ -525,10 +611,11 @@ RejectSignOff ==
     /\ signoff_passed' = FALSE
     /\ blast_head' = IF NeedsPdd THEN head ELSE blast_head
     /\ blast_step4' = FALSE
-    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered, head,
                    check_head, check_passed, pdd_spec, ever_locked,
                    spec_head, spec_passed,
                    pack_head, pack_clean, formal_head, formal_falsified,
+                   bench_head, bench_clean,
                    override_recorded, closed>>
 
 -----------------------------------------------------------------------------
@@ -541,10 +628,11 @@ AdvanceHead ==
     /\ head = 1
     /\ GateSatisfied
     /\ head' = 2
-    /\ UNCHANGED <<preset, tickets, formal_files_changed,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered,
                    check_head, check_passed, pdd_spec, ever_locked,
                    spec_head, spec_passed, blast_head, blast_step4,
                    pack_head, pack_clean, formal_head, formal_falsified,
+                   bench_head, bench_clean,
                    signoff_head, signoff_scope, signoff_passed,
                    proof_runner_class, override_recorded, closed>>
 
@@ -559,19 +647,21 @@ CloseDone ==
     /\ (NeedsPdd => (blast_head = head /\ blast_step4))
     /\ (NeedsPdd => (pack_head = head /\ pack_clean))
     /\ (NeedsFormal => (formal_head = head /\ formal_falsified))
+    /\ (NeedsBenchmark => (bench_head = head /\ bench_clean))
     /\ signoff_head = head /\ signoff_passed
     /\ (tickets = 2 => signoff_scope = "whole_run")
     /\ (tickets = 1 => signoff_scope \in {"builder", "whole_run"})
     /\ closed' = TRUE
-    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered, head,
                    check_head, check_passed, pdd_spec, ever_locked,
                    spec_head, spec_passed, blast_head, blast_step4,
                    pack_head, pack_clean, formal_head, formal_falsified,
+                   bench_head, bench_clean,
                    signoff_head, signoff_scope, signoff_passed,
                    proof_runner_class, override_recorded>>
 
 \* Coordinator closes with an explicit >=10-char override_gate_reason when at least one
-\* obligation blocker remains (obligations.rs:66-79, broker_gates.rs:1208-1215).
+\* obligation blocker remains (obligations.rs:76-89, broker_gates.rs:1505-1512).
 \* Bounded to representative blocked states per phase so state space stays <= 500 while
 \* preserving the override escape hatch from every blocked chart state.
 CloseWithOverride ==
@@ -583,13 +673,15 @@ CloseWithOverride ==
          \/ (head = 1 /\ CheckSatisfied /\ ~SignOffSatisfied)
          \/ (head = 2 /\ check_head = 1 /\ signoff_head = 1
              /\ (NeedsPdd => (spec_head = 1 /\ blast_head = 1 /\ pack_head = 1))
-             /\ (NeedsFormal => formal_head = 1)) )
+             /\ (NeedsFormal => formal_head = 1)
+             /\ (NeedsBenchmark => bench_head = 1)) )
     /\ closed' = TRUE
     /\ override_recorded' = TRUE
-    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, bench_triggered, head,
                    check_head, check_passed, pdd_spec, ever_locked,
                    spec_head, spec_passed, blast_head, blast_step4,
                    pack_head, pack_clean, formal_head, formal_falsified,
+                   bench_head, bench_clean,
                    signoff_head, signoff_scope, signoff_passed,
                    proof_runner_class>>
 
@@ -617,6 +709,8 @@ Next ==
     \/ RunVerifyPackDirtyOrLeak
     \/ RunFormalFalsified
     \/ RunFormalUnfalsified
+    \/ RunBenchmarkPass
+    \/ RunBenchmarkFail
     \/ RecordBuilderSignOff
     \/ RecordWholeRunSignOff
     \/ RecordBlastRadiusStep4
@@ -636,6 +730,7 @@ TypeOK ==
     /\ preset \in PresetValues
     /\ tickets \in 0..2
     /\ formal_files_changed \in BOOLEAN
+    /\ bench_triggered \in BOOLEAN
     /\ head \in 1..2
     /\ check_head \in 0..2
     /\ check_passed \in BOOLEAN
@@ -649,6 +744,8 @@ TypeOK ==
     /\ pack_clean \in BOOLEAN
     /\ formal_head \in 0..2
     /\ formal_falsified \in BOOLEAN
+    /\ bench_head \in 0..2
+    /\ bench_clean \in BOOLEAN
     /\ signoff_head \in 0..2
     /\ signoff_scope \in SignOffScopes
     /\ signoff_passed \in BOOLEAN
@@ -688,7 +785,13 @@ FormalTriggerEnforced ==
     (closed /\ ~override_recorded /\ (preset = "formal" \/ formal_files_changed))
         => (formal_head = head /\ formal_falsified)
 
-\* 7. Universal HEAD-freshness: every required HEAD-scoped obligation must be passing on
+\* 7. Orthogonal Benchmark trigger: required whenever .swarm/bench/** changed in run diff OR
+\*    opted in via [project] benchmarks / brief benchmark_required (never blocks ordinary runs).
+BenchmarkTriggerEnforced ==
+    (closed /\ ~override_recorded /\ bench_triggered)
+        => (bench_head = head /\ bench_clean)
+
+\* 8. Universal HEAD-freshness: every required HEAD-scoped obligation must be passing on
 \*    current HEAD (commit advance or same-HEAD failure/rejection invalidates prior passes).
 UniversalHeadFreshness ==
     (closed /\ ~override_recorded) =>
@@ -696,14 +799,16 @@ UniversalHeadFreshness ==
         /\ signoff_head = head /\ signoff_passed
         /\ (NeedsPdd => (spec_head = head /\ spec_passed /\ blast_head = head /\ blast_step4 /\ pack_head = head /\ pack_clean))
         /\ (NeedsFormal => (formal_head = head /\ formal_falsified))
+        /\ (NeedsBenchmark => (bench_head = head /\ bench_clean))
 
-\* 8. Once any PDD spec reaches locked_commit, it can never be overwritten, superseded, or withdrawn.
+\* 9. Once any PDD spec reaches locked_commit, it can never be overwritten, superseded, or withdrawn.
 LockedSpecImmutable ==
     ever_locked => pdd_spec \in {"locked", "locked_with_draft"}
 
-\* 9. Role separation: independent verifier proofs (SpecTests, BlastRadius, VerificationPack,
-\*    FormalModel, ReviewSignOff) come strictly from Reviewer/Qa/FormalVerifier/VisualCritic,
-\*    never Builder or SpecAuthor, and every non-overridden close requires independent verification.
+\* 10. Role separation: independent verifier proofs (SpecTests, BlastRadius, VerificationPack,
+\*     FormalModel, Benchmark, ReviewSignOff) come strictly from Reviewer/Qa/FormalVerifier/VisualCritic
+\*     (exact 4 verifier roles, no 5th benchmarker role), never Builder or SpecAuthor, and every
+\*     non-overridden close requires independent verification.
 RoleSeparation ==
     /\ proof_runner_class \in {"none", "independent"}
     /\ (closed /\ ~override_recorded) => proof_runner_class = "independent"
