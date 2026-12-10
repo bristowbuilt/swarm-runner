@@ -1,7 +1,7 @@
 use crate::core::board::MemberRecord;
 use crate::core::checks::normalize_rel_path;
 use crate::core::error::CoreError;
-use crate::core::types::{MemberName, MemberState, RoleId, WorkflowMode};
+use crate::core::types::{MemberName, MemberState, RoleId, WorkflowMode, WorkspaceMode};
 
 /// Enforces Antigravity's minimal RBAC physics:
 /// - Coordinator can `title`, `kill` any worker, and `model`-switch any member.
@@ -147,4 +147,164 @@ pub fn validate_owned_paths(paths: &[String]) -> Result<(), CoreError> {
         }
     }
     Ok(())
+}
+
+/// Returns `true` iff `role` edits repository files and must run in an isolated git worktree
+/// unless the owner explicitly consents to `workspace: "inherit"`.
+pub const fn role_requires_worktree(role: RoleId) -> bool {
+    matches!(role, RoleId::Builder | RoleId::Tester)
+}
+
+/// Enforces that builder/tester roles never silently fall back to `WorkspaceMode::Inherit` in a
+/// git repository without explicit owner consent.
+pub fn authorize_workspace_mode(
+    actor: &MemberName,
+    role: RoleId,
+    workspace: WorkspaceMode,
+    is_git_repo: bool,
+    inherit_consented: bool,
+) -> Result<(), CoreError> {
+    if is_git_repo
+        && workspace == WorkspaceMode::Inherit
+        && role_requires_worktree(role)
+        && !inherit_consented
+    {
+        return Err(CoreError::PermissionDenied {
+            actor: actor.to_string(),
+            action: "swarm.add",
+            reason: format!(
+                "role '{}' requires an isolated git worktree — pass workspace: \"share\" (or \"branch\"); workspace \"inherit\" is refused in a git repository without explicit owner consent",
+                role.as_str()
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Pure inputs describing the checkout state at run completion when evaluating whether
+/// consented-fallback PR-per-swarm may safely branch from `HEAD` and push to `origin`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FallbackPrContext {
+    pub inherit_consented: bool,
+    pub run_start_sha: Option<String>,
+    pub current_head_sha: Option<String>,
+    pub start_is_ancestor_of_head: bool,
+    pub working_tree_dirty: bool,
+    pub current_branch: Option<String>,
+    pub run_base_branch: Option<String>,
+    pub commits_since_start: Vec<String>,
+    pub non_run_commits: Vec<String>,
+}
+
+/// Machine-checkable reason why consented-fallback PR-per-swarm refused to auto-push `HEAD`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FallbackPrUnsafeReason {
+    MissingRunStartSha,
+    MissingHeadSha,
+    DirtyWorkingTree,
+    BranchChangedOrDetached,
+    HeadDivergedFromStart,
+    NoCommitsSinceStart,
+    NonRunCommitsPresent,
+}
+
+/// Pure decision returned by [`evaluate_fallback_pr_safety`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FallbackPrDecision {
+    NotConsented,
+    SafeToBranchAndPush {
+        head_sha: String,
+        commit_count: usize,
+    },
+    Unsafe {
+        reason: FallbackPrUnsafeReason,
+        detail: String,
+    },
+}
+
+/// Evaluates whether a consented-inherit run can safely create `swarm/<run>-<slug>` from `HEAD`
+/// and push it, or must refuse to push and fail loudly with a Decision Card.
+pub fn evaluate_fallback_pr_safety(ctx: &FallbackPrContext) -> FallbackPrDecision {
+    if !ctx.inherit_consented {
+        return FallbackPrDecision::NotConsented;
+    }
+    let Some(start_sha) = ctx
+        .run_start_sha
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return FallbackPrDecision::Unsafe {
+            reason: FallbackPrUnsafeReason::MissingRunStartSha,
+            detail: "Run starting commit (base_sha) is missing; cannot isolate the run's commits safely.".to_owned(),
+        };
+    };
+    let Some(head_sha) = ctx
+        .current_head_sha
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return FallbackPrDecision::Unsafe {
+            reason: FallbackPrUnsafeReason::MissingHeadSha,
+            detail: "Current repository HEAD commit could not be resolved.".to_owned(),
+        };
+    };
+    if ctx.working_tree_dirty {
+        return FallbackPrDecision::Unsafe {
+            reason: FallbackPrUnsafeReason::DirtyWorkingTree,
+            detail: "Working tree has uncommitted tracked changes; refusing to branch and push automatically.".to_owned(),
+        };
+    }
+    if ctx.current_branch.is_none()
+        || (ctx.run_base_branch.is_some() && ctx.current_branch != ctx.run_base_branch)
+    {
+        return FallbackPrDecision::Unsafe {
+            reason: FallbackPrUnsafeReason::BranchChangedOrDetached,
+            detail: match (&ctx.current_branch, &ctx.run_base_branch) {
+                (None, _) => {
+                    "Repository HEAD is detached; refusing to auto-branch and push.".to_owned()
+                }
+                (Some(cur), Some(base)) => format!(
+                    "Repository switched from '{base}' to '{cur}' during the run; refusing to auto-branch and push."
+                ),
+                (Some(_), None) => {
+                    "Repository branch state changed; refusing to auto-branch and push.".to_owned()
+                }
+            },
+        };
+    }
+    if !ctx.start_is_ancestor_of_head {
+        return FallbackPrDecision::Unsafe {
+            reason: FallbackPrUnsafeReason::HeadDivergedFromStart,
+            detail: "Current HEAD does not contain the run's starting commit (history diverged or was rewritten).".to_owned(),
+        };
+    }
+    if head_sha == start_sha || ctx.commits_since_start.is_empty() {
+        return FallbackPrDecision::Unsafe {
+            reason: FallbackPrUnsafeReason::NoCommitsSinceStart,
+            detail: "No new commits were found on HEAD since the run started.".to_owned(),
+        };
+    }
+    if !ctx.non_run_commits.is_empty() {
+        return FallbackPrDecision::Unsafe {
+            reason: FallbackPrUnsafeReason::NonRunCommitsPresent,
+            detail: format!(
+                "HEAD contains {} commit(s) outside the run's approved commits; refusing to push unrelated commits automatically.",
+                ctx.non_run_commits.len()
+            ),
+        };
+    }
+    FallbackPrDecision::SafeToBranchAndPush {
+        head_sha: head_sha.to_owned(),
+        commit_count: ctx.commits_since_start.len(),
+    }
+}
+
+/// Formats the PR body advisory note recommending a merge commit (not squash) when the owner's
+/// local `base_branch` already holds the run's commits.
+pub fn format_local_base_merge_advice(base_branch: &str) -> String {
+    let base = base_branch.trim();
+    let base = if base.is_empty() { "main" } else { base };
+    format!(
+        "> **Merge advice:** Local `{base}` already holds these commits from consented checkout fallback. Prefer a **merge commit** (avoid squash) when merging this PR so local `{base}` stays aligned with `origin/{base}`."
+    )
 }

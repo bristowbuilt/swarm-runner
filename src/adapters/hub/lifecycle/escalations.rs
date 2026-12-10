@@ -8,7 +8,7 @@ use crate::adapters::broker::{BrokerEvent, EscalationRequest, SwarmBroker};
 use crate::adapters::drivers::TurnExecutor;
 use crate::adapters::hub::SwarmHub;
 use crate::adapters::hub::types::HubEvent;
-use crate::core::escalation::EscalationStatus;
+use crate::core::escalation::{EscalationStatus, WORKTREE_FALLBACK_MARKER};
 
 /// Pause before retrying a design-check sync that failed; doubles after each failure, up to the cap.
 const SYNC_RETRY_FIRST: Duration = Duration::from_millis(100);
@@ -36,6 +36,23 @@ pub(super) fn spawn_escalation_listener<E: TurnExecutor + 'static>(
                 event = rx.recv() => match event {
                     // A design check's card comes from the board, not from the event.
                     Ok(BrokerEvent::EscalationRequested(req)) if req.design_check.is_some() => true,
+                    // Worktree-fallback consent cards go straight to the owner (never Advisor triage).
+                    Ok(BrokerEvent::EscalationRequested(req))
+                        if req.summary.contains(WORKTREE_FALLBACK_MARKER) =>
+                    {
+                        let detail = req.details.as_deref().unwrap_or(&req.summary);
+                        if let Err(err) =
+                            hub.ensure_worktree_fallback_escalation(&repo_id, &run_id, detail)
+                        {
+                            tracing::error!(
+                                repo_id = %repo_id,
+                                run_id = %run_id,
+                                %err,
+                                "failed to raise worktree-fallback Decision Card"
+                            );
+                        }
+                        false
+                    }
                     Ok(BrokerEvent::EscalationRequested(req)) => {
                         hub.handle_broker_escalation_request(&repo_id, &run_id, &run_title, &req);
                         false
