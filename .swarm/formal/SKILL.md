@@ -1,16 +1,16 @@
 ---
 name: formal-verify-swarm-runner
-description: "Formally verify swarm-runner's Milestone 1 + 2 completion verification gate state machine (full run_check on HEAD, PDD spec lock & L1/L3 verification, Step-4 blast-radius safety proofs on whole-run sign-off, persistent verification packs with clean teardown/git/zero leaked processes, falsified formal TLA+/TLC runs, stale-HEAD invalidation, and explicit gate overrides) with TLC and /statechart. Use whenever modifying completion gate evaluation, proof-tier requirements, sign-off/Step-4 rules, verification-pack gating, formal-check gating, or coordinator terminal [done] enforcement."
+description: "Formally verify swarm-runner's Verification v2 unified ProofRecord ledger and orthogonal completion obligation state machine (3 presets: fast/standard/formal, mandatory Step-4 BlastRadius on HEAD for both single-ticket and multi-ticket Standard/Formal runs, universal HEAD-freshness and same-HEAD failure/rejection invalidation, orthogonal FormalModel trigger on preset=formal OR formal_files_changed, PDD locked-spec immutability, independent verifier role separation, persistent verification packs, and explicit gate overrides) with TLC and /statechart. Use whenever modifying Verification v2 obligations, proof records, presets, Step-4 blast-radius gating, HEAD-freshness rules, PDD locking, role separation, or coordinator terminal [done] enforcement."
 ---
 
-# Formal Verification: swarm-runner Completion Gates
+# Formal Verification: swarm-runner Verification v2 Completion Gates
 
-**Sync commit:** `f312f43`
-**Tool:** TLA+ with TLC (`tlc2.TLC`, verified on TLC 2.19 / Java 21) — chosen because the highest-cost bugs in `swarm-runner`'s verification gate are state-order interleavings: late commits landing on `HEAD` after earlier checks passed, later failing/unclean re-runs superseding earlier passing evidence, unlocked zombie PDD drafts left unwithdrawn or locked specs modified, missing Step-4 safety proofs on whole-run sign-offs, unclean pack teardowns or process leaks slipping past `Stateful`/`Formal`, or unfalsified TLA+ models closing a `Formal` run.
+**Sync commit:** `02011a9` (syncs `Refactor Verification v2`)
+**Tool:** TLA+ with TLC (`tlc2.TLC`, verified on TLC 2.19 / Java 21 via `~/.swarm-runner/tools/jdk` and `~/.swarm-runner/tools/tla2tools.jar`) — chosen because the highest-cost bugs in `swarm-runner`'s Verification v2 engine are state-order interleavings and orthogonal gate regressions: skipping Step-4 blast-radius proofs on single-ticket `Standard`/`Formal` runs once builder sign-off passes, late commits landing on `HEAD` leaving stale `ProofRecord` entries from an earlier commit, later failing or rejected records on the same `HEAD` failing to supersede earlier passes, `.swarm/formal/**` edits slipping past `standard`/`fast` runs without a falsified TLC check (or untouched `.swarm/formal/` falsely blocking `standard`), unlocked zombie PDD drafts left unwithdrawn or locked specs modified, or `Builder`/`SpecAuthor` actors self-verifying independent proofs.
 **Model files (this directory):**
-- `SwarmVerificationGates.tla` — TLA+ state machine grounded in `src/core/{types,check_mode,pdd,completion,verify_pack,formal}.rs` and `src/adapters/{broker,store,broker_gates}.rs`
-- `SwarmVerificationGates.cfg` — TLC configuration (`CHECK_DEADLOCK TRUE`) and all seven safety invariants (`TypeOK` + 6 gate/immutability invariants)
-- `SwarmVerificationGates.view.mjs` — operator-facing statechart projection (10 chart states, 18 transitions, 0 hidden steps, named-only ESM exports)
+- `SwarmVerificationGates.tla` — TLA+ state machine grounded in `src/core/verification/{mod,obligations,surface_evals,ledger_queries}.rs`, `src/core/{types,pdd,completion,verify_pack,formal}.rs`, and `src/adapters/{broker,store,broker_gates,verify_pack,formal,mcp_verify}.rs`
+- `SwarmVerificationGates.cfg` — TLC configuration (`CHECK_DEADLOCK TRUE`) and all ten safety invariants (`TypeOK` + 9 Verification v2 gate, immutability, and role-separation invariants)
+- `SwarmVerificationGates.view.mjs` — operator-facing statechart projection (`9` chart states, `16` transitions / `17` `-->` lines including `[*] --> s0`, `0` hidden steps, strict named-only ESM exports — never `export default`)
 
 Read every TLC result with the `/statechart` skill so invariant violations appear as shortest plain-English counterexample paths and passing runs render a readable Mermaid statechart.
 
@@ -18,54 +18,49 @@ Read every TLC result with the `/statechart` skill so invariant violations appea
 
 | Invariant | Promise | User Harm if Broken |
 | --- | --- | --- |
-| `NoUnverifiedClose` | `@coordinator` cannot close a swarm with terminal `[done]` unless either an explicit override (`>= 10` chars) was recorded or every gate required for the run's `ProofTier` passed on current `HEAD` with zero unlocked zombie PDD drafts. | A swarm declares victory and hands broken, untested, unreviewed, or draft-encumbered code to the user without any visible override warning. |
-| `Step4RequiredOnWholeRun` | Any non-overridden close on `Contract`, `Stateful`, or `Formal` requires a whole-run independent QA sign-off on current `HEAD` with at least one passing Step-4 blast-radius safety proof (`proof_step == 4`, `exit_code == 0`). | Whole-run sign-offs degrade into rubber stamps without executed blast-radius evidence on the delivered commit. |
-| `PackRequiresCleanTeardownAndHead` | Any non-overridden close on `Stateful` or `Formal` (when verification packs exist) requires a passing `target="all"` pack run on current `HEAD` with `doctor_passed`, `teardown_clean`, `git_clean`, and `leaked_processes == 0`. | A swarm closes after partial pack runs, dirty worktrees, failed teardown, or leaked background services left running on the user's machine. |
-| `FormalRequiresFalsificationAndHead` | Any non-overridden close on `Formal` requires a passing TLC model-check run on current `HEAD` (`errors == 0`, `distinct_states > 0`, Mermaid chart written) that also falsified a broken spec variant (`falsified == true`). | A vacuous or tautological TLA+ model that never fails on broken code satisfies the `Formal` tier and creates false confidence. |
-| `HeadAdvanceInvalidatesStaleProofs` | Landing a new commit on `HEAD` invalidates prior commit-stamped `run_check` and whole-run sign-off approvals until both are re-verified on the new `HEAD`. | Last-minute unverified commits slip through on stale check or sign-off records from an earlier commit. |
-| `LockedSpecImmutable` | Once any PDD specification reaches `locked_commit`, it can never be overwritten, superseded, or withdrawn (`ever_locked => pdd_ok \in {"locked", "verified", "verified_with_draft"}`), while unlocked drafts may still be revised in place, superseded, or withdrawn. | Post-lock tampering or accidental deletion alters agreed acceptance tests after implementation has started. |
+| `NoUnverifiedClose` | `@coordinator` cannot close a swarm with terminal `[done]` unless either an explicit override (`>= 10` chars) was recorded or every orthogonal obligation required for the run's preset, ticket topology, and diff passed on current `HEAD` with zero unlocked zombie PDD drafts. | A swarm declares victory and hands broken, untested, unreviewed, or draft-encumbered code to the user without any visible override warning. |
+| `InvSingleTicketStep4` | Any non-overridden close on a **single-ticket** (`tickets = 1`) `Standard` or `Formal` run requires a passing Step-4 `BlastRadius` proof (`proof_step == 4`, `exit_code == 0`) on current `HEAD`, even when a merged builder sign-off already satisfies `ReviewSignOff`. | Single-ticket `Standard`/`Formal` runs silently skip blast-radius verification whenever a builder sign-off passes. |
+| `Step4RequiredOnStandardFormal` | Any non-overridden close on `Standard` or `Formal` (both single-ticket and multi-ticket) requires a standing passing Step-4 `BlastRadius` proof on current `HEAD` with no subsequent failing `BlastRadius` or whole-run rejection on `HEAD`. | Blast-radius safety proofs degrade into rubber stamps without executed Step-4 evidence on the delivered commit. |
+| `MultiTicketRequiresWholeRunSignOff` | Any non-overridden close on a multi-ticket (`tickets > 1`) run requires an approved whole-run `ReviewSignOff` on current `HEAD` (per-builder merged sign-offs alone never close the run). | Cross-ticket integration bugs slip through when individual ticket builders are signed off without whole-run review on merged `HEAD`. |
+| `PackRequiresCleanTeardownAndHead` | Any non-overridden close on `Standard` or `Formal` (when `.swarm/verify/*/ctl` packs exist) requires a passing `target="all"` `VerificationPack` run on current `HEAD` with `doctor_passed`, `teardown_clean`, `git_clean`, and `leaked_processes == 0`. | A swarm closes after partial pack runs, dirty worktrees, failed teardown, or leaked background services left running on the user's machine. |
+| `FormalTriggerEnforced` | Orthogonal `FormalModel` trigger: any non-overridden close requires a passing, falsified TLC run on current `HEAD` whenever `preset == "formal"` OR `formal_files_changed == TRUE` (`.swarm/formal/**` modified in run diff), while untouched `.swarm/formal/` during `standard`/`fast` does NOT trigger the obligation. | Formal model edits on `standard`/`fast` skip TLC verification, or `formal` runs close on unfalsified/vacuous models. |
+| `UniversalHeadFreshness` | Every required `HEAD`-scoped `ProofRecord` (`FullCheck`, `SpecTests`, `BlastRadius`, `VerificationPack`, `FormalModel`, `ReviewSignOff`) must be passing on current `HEAD`; advancing `HEAD` invalidates all prior-commit proofs, and any later failure or rejection on the same `HEAD` invalidates prior passing proofs on that `HEAD`. | Late unverified commits or regressions after an earlier green pass slip through on stale or superseded ledger entries. |
+| `LockedSpecImmutable` | Once any PDD specification reaches `locked_commit`, it can never be overwritten, superseded, or withdrawn (`ever_locked => pdd_spec \in {"locked", "locked_with_draft"}`), while unlocked drafts may still be revised, superseded, or withdrawn. | Post-lock tampering or accidental deletion alters agreed acceptance specs after implementation has started. |
+| `RoleSeparation` | Independent verification proofs (`SpecTests`, `BlastRadius`, `VerificationPack`, `FormalModel`, `ReviewSignOff`) are strictly recorded by independent verifier roles (`reviewer`, `qa`, `formal_verifier`, `visual_critic`), never `builder` or `spec_author`, and every non-overridden close requires independent verification. | Builders or spec authors rubber-stamp their own work, breaking separation of duties. |
 | `NoDeadlock` (`CHECK_DEADLOCK TRUE`) | Every reachable state admits a legal transition (progress, draft cleanup, override escape hatch, or terminal `Done` stuttering once closed). | A swarm wedges in a state where neither verification progress nor explicit override closure is possible. |
 
 ## Code Coverage Map
 
-Every variable, action, and invariant in `SwarmVerificationGates.tla` corresponds to concrete code at sync commit `f312f43`:
+Every variable, action, and invariant in `SwarmVerificationGates.tla` corresponds to concrete Verification v2 code at sync commit `02011a9`:
 
 | Repo File | Lines / Symbols | TLA+ Mapping |
 | --- | --- | --- |
-| `src/core/types.rs` | `L333-L338` (`WorkflowMode::gates`), `L394-L419` (`ProofTier`, `requires_pdd`) | `proof_tier`, `ActiveTiers`, `StatefulTiers`, `SelectTier` |
-| `src/core/check_mode.rs` | `L51-L98` (`CheckGateVerdict`, `evaluate_full_check_verdict`) | `check_head`, `RunFullCheck`, `HeadAdvanceInvalidatesStaleProofs` |
-| `src/core/pdd.rs` | `L178-L218` (`authorize_unlocked_spec_mutation`) | `SubmitDraft`, `ReviseOrSupersedeDraft`, `WithdrawDraft`, `SubmitExtraDraft`, `WithdrawOrSupersedeExtraDraft`, `LockedSpecImmutable` |
-| `src/core/completion.rs` | `L66-L113` (`SafetyProof`, `validate_safety_proofs`, `has_passing_step4_proof`) | `signoff_has_step4`, `RecordWholeRunNoStep4`, `RecordWholeRunWithStep4` |
-| `src/core/completion.rs` | `L265` (`MIN_GATE_OVERRIDE_LEN`), `L270-L333` (`evaluate_completion_gate`) | `GateSatisfied`, `CloseDone`, `CloseWithOverride`, `NoUnverifiedClose` |
-| `src/core/completion.rs` | `L335-L381` (`evaluate_check_gate`), `L455-L470` (`latest_word`) | `check_head = head`, `signoff_head = head`, latest-word superseding |
-| `src/core/completion.rs` | `L513-L555` (`evaluate_verification_pack_gate`) | `NeedsPack => (pack_head = head /\ pack_clean)`, `PackRequiresCleanTeardownAndHead` |
-| `src/core/completion.rs` | `L557-L590` (`evaluate_formal_gate`) | `NeedsFormal => (formal_head = head /\ formal_falsified)`, `FormalRequiresFalsificationAndHead` |
-| `src/core/completion.rs` | `L595-L615` (`standing_whole_run_safety_proofs`) | Multi-verifier Step-4 preservation across approvals until `RejectWholeRun` |
-| `src/core/completion.rs` | `L617-L750` (`evaluate_step4_safety_proofs`, `evaluate_signoff_gate`) | `NeedsStep4 => signoff_has_step4`, `RejectWholeRun`, `Step4RequiredOnWholeRun` |
-| `src/core/completion.rs` | `L772-L868` (`evaluate_pdd_gate`) | `pdd_ok`, `LockPdd`, `VerifyPdd`, `SubmitExtraDraft`, `WithdrawOrSupersedeExtraDraft` |
-| `src/core/verify_pack.rs` | `L32-L61` (`VerificationPackRun::satisfies_gate`), `L94-L172` (`parse_verify_summary_json`), `L204-L239` (`evaluate_pack_runs`) | `pack_head`, `pack_clean`, `RunVerifyPackClean`, `RunVerifyPackDirtyOrLeak` |
-| `src/core/formal.rs` | `L11-L52` (`FormalCheckRun`, `is_passing`), `L165-L188` (`evaluate_formal_runs`), `L279-L455` (`parse_report_distinct_states`, `bounded_summary_mermaid_statechart`) | `formal_head`, `formal_falsified`, `RunFormalFalsified`, `RunFormalUnfalsified` |
-| `src/adapters/broker.rs` | `L927-L1056` (`submit_pdd_spec_with_supersedes`, `withdraw_pdd_spec`), `L1135-L1193` (`lock_pdd_spec`) | Unlocked draft revise/supersede/withdraw vs `ever_locked` immutability & TOCTOU guard |
+| `src/core/types.rs` | `L331-L337` (`WorkflowMode::gates`), `L389-L435` (`ProofTier`: `Fast`, `Standard`, `Formal`, `requires_pdd`) | `preset`, `ActivePresets`, `PddPresets`, `NeedsPdd`, `SelectRunConfig` |
+| `src/core/pdd.rs` | `L152-L187` (`authorize_unlocked_spec_mutation`), `L246-L279` (`validate_role_separation`) | `SubmitDraft`, `ReviseOrSupersedeDraft`, `WithdrawDraft`, `LockedSpecImmutable`, `RoleSeparation` |
+| `src/core/verification/mod.rs` | `L28` (`MIN_GATE_OVERRIDE_LEN`), `L35-L44` (`ProofKind`), `L48-L94` (`SafetyProof`, `has_passing_step4_proof`), `L99-L156` (`ProofDetail`, `ProofRecord`), `L274-L282` (`VerificationLedger`), `L430-L455` (`CompletionGateContext`) | Unified proof ledger variables, `tickets`, `formal_files_changed`, `GateSatisfied` |
+| `src/core/verification/obligations.rs` | `L17-L117` (`compute_obligations`, `evaluate_obligations`, `compute_obligations_inner`), `L119-L207` (`eval_full_check`), `L209-L373` (`eval_spec_tests`, `eval_locked_spec_tests`) | `RunFullCheckPass`, `RunFullCheckFail`, `RunSpecTestsPass`, `RunSpecTestsFail`, `SubmitExtraDraft`, `WithdrawExtraDraft`, `CloseDone`, `CloseWithOverride`, `NoUnverifiedClose` |
+| `src/core/verification/surface_evals.rs` | `L14-L104` (`eval_blast_radius`, `classify_blast_radius_miss`), `L106-L177` (`eval_pack`), `L259-L330` (`eval_formal`), `L332-L460` (`eval_signoff`) | `RecordBlastRadiusStep4`, `RecordBlastRadiusFail`, `RunVerifyPack*`, `RunFormal*`, `RecordBuilderSignOff`, `RecordWholeRunSignOff`, `InvSingleTicketStep4`, `Step4RequiredOnStandardFormal`, `MultiTicketRequiresWholeRunSignOff`, `FormalTriggerEnforced` |
+| `src/core/verification/ledger_queries.rs` | `L132-L145` (`is_independent_qa_role`, `is_builder_member`, `matches_head`), `L149-L162` (`latest_word`), `L184-L208` (`standing_whole_run_safety_proofs`) | `IndependentRoles`, `AuthorBuilderRoles`, `RejectSignOff`, `UniversalHeadFreshness`, `RoleSeparation` |
+| `src/core/completion.rs` | `L16-L18` (`evaluate_completion_gate` facade) | `GateSatisfied`, `CloseDone` |
+| `src/core/verify_pack.rs` | `L52-L61` (`VerificationPackRun::satisfies_gate`), `L94-L172` (`parse_verify_summary_json`), `L204-L239` (`evaluate_pack_runs`) | `pack_head`, `pack_clean`, `PackRequiresCleanTeardownAndHead` |
+| `src/core/formal.rs` | `L41-L52` (`FormalCheckRun::is_passing`), `L165-L188` (`evaluate_formal_runs`), `L279-L455` (`parse_report_distinct_states`, `bounded_summary_mermaid_statechart`) | `formal_head`, `formal_falsified`, `FormalTriggerEnforced` |
+| `src/adapters/broker.rs` | `L1097-L1175` (`submit_pdd_spec_with_supersedes`), `L1176-L1278` (`withdraw_pdd_spec`), `L1279-L1337` (`lock_pdd_spec`) | Unlocked draft revise/supersede/withdraw vs `ever_locked` immutability |
 | `src/adapters/store.rs` | `L130-L141` (`atomically`), `L597-L602` (`delete_pdd_spec`) | Transactional atomic supersede/withdraw persistence |
-| `src/adapters/broker_gates.rs` | `L182-L226` (`update_verification_ledger`, `record_check_outcome`) | Atomic ledger update, `RunFullCheck` |
-| `src/adapters/broker_gates.rs` | `L276-L329` (`record_pdd_verification_in`) | `VerifyPdd` |
-| `src/adapters/broker_gates.rs` | `L388-L469` (`record_signoff_with_proofs`) | `RecordWholeRunNoStep4`, `RecordWholeRunWithStep4`, `RejectWholeRun` |
-| `src/adapters/broker_gates.rs` | `L472-L490` (`record_verification_pack_run`, `record_formal_check_run`) | `RunVerifyPack*`, `RunFormal*` |
-| `src/adapters/broker_gates.rs` | `L650-L723` (`SwarmBroker::evaluate_completion_gate`), `L750-L797` (`post_message_with_gate`) | `CloseDone`, `CloseWithOverride`, `override_recorded`, `closed` |
-| `src/adapters/verify_pack.rs` | `L130-L201` (`run_verification_pack`) | Stale `summary.json` clear, temp-file I/O + backoff, unconditional `down`, `leaked_processes`, `git_clean` backing `pack_clean` |
-| `src/adapters/formal.rs` | `L157-L323` (`run_formal_check`, `run_passing`) | Concurrent TLC + broken-variant falsification + bad `.view.mjs` diagnostics + >500-state `report_md`/bounded chart + `SKILL.md` sync-commit validation |
-| `src/adapters/mcp_verify.rs` | `L15-L97` (`handle_run_verification_pack`, `handle_run_formal_check`), `L127-L165` (`run_formal_check_tool_descriptor`) | Independent-verifier MCP entry points & named-only `.view.mjs` schema contract |
+| `src/adapters/broker_gates.rs` | `L189-L243` (`update_verification_ledger`, `record_check_outcome`), `L322-L423` (`run_spec_tests`), `L516-L585` (`record_blast_radius`), `L698-L808` (`record_signoff_with_proofs`), `L825-L898` (`record_verification_pack_run_by`, `record_formal_check_run_by`), `L1058-L1218` (`evaluate_completion_gate`, `post_message_with_gate`), `L1290-L1329` (`validate_spec_verifier`, `is_formal_model_file`) | Atomic ledger updates, `AdvanceHead`, `CloseDone`, `CloseWithOverride`, `RoleSeparation`, orthogonal `.swarm/formal/**` detection |
+| `src/adapters/verify_pack.rs` | `L130-L201` (`run_verification_pack`) | Stale `summary.json` clear, unconditional `down`, `leaked_processes`, `git_clean` backing `pack_clean` |
+| `src/adapters/formal.rs` | `L106-L138` (`resolve_formal_toolchain`), `L157-L323` (`run_formal_check`, `run_passing`) | Auto-resolved `~/.swarm-runner/tools/` JDK/TLC/statechart, concurrent falsification, named-only `.view.mjs`, `SKILL.md` sync-commit validation |
+| `src/adapters/mcp_verify.rs` | `L15-L81` (`handle_verify_tool`), `L137-L219` (`handle_run_verification_pack`, `handle_run_formal_check`), `L289-L302` (`require_independent_verifier`) | Independent-verifier MCP entry points & named-only `.view.mjs` schema contract |
 
 ## How to Run
 
 ### 1. Check whether your change touches covered files
 
 ```sh
-git diff f312f43..HEAD -- \
+git diff 02011a9..HEAD -- \
   src/core/types.rs \
-  src/core/check_mode.rs \
   src/core/pdd.rs \
   src/core/completion.rs \
+  src/core/verification/ \
   src/core/verify_pack.rs \
   src/core/formal.rs \
   src/adapters/broker.rs \
@@ -76,59 +71,78 @@ git diff f312f43..HEAD -- \
   src/adapters/mcp_verify.rs
 ```
 
-If this diff is non-empty, inspect whether any modeled guard, state transition, or invariant changed, update `SwarmVerificationGates.tla` if the gate semantics intentionally changed, and rerun verification.
+If this diff is non-empty, inspect whether any modeled guard, obligation trigger, state transition, or invariant changed, update `SwarmVerificationGates.tla` if the gate semantics intentionally changed, and rerun verification.
 
-### 2. Run TLC directly (keeps TLC scratch state out of the repo)
-
-Set `JAVA` (default `java`, Java 11+) and `TLA2TOOLS` (default `tla2tools.jar`):
+### 2. Run `/statechart` + TLC using auto-resolved `~/.swarm-runner/tools/` (keeps scratch artifacts out of the repo)
 
 ```sh
-JAVA="${JAVA:-java}"
-TLA2TOOLS="${TLA2TOOLS:-tla2tools.jar}"
-"$JAVA" -XX:+UseParallelGC -cp "$TLA2TOOLS" tlc2.TLC \
+rm -rf /tmp/formal-out-v2 && env -u JAVA -u TLA2TOOLS -u STATECHART_BIN bash -c '
+  JAVA="$HOME/.swarm-runner/tools/jdk/current/Contents/Home/bin/java"
+  TLA2TOOLS="$HOME/.swarm-runner/tools/tla2tools.jar"
+  STATECHART_BIN="$HOME/.swarm-runner/tools/statechart/scripts/statechart"
+  JAVA="$JAVA" TLA2TOOLS="$TLA2TOOLS" "$STATECHART_BIN" \
+    .swarm/formal/SwarmVerificationGates.tla \
+    --config .swarm/formal/SwarmVerificationGates.cfg \
+    --view .swarm/formal/SwarmVerificationGates.view.mjs \
+    --out /tmp/formal-out-v2
+'
+```
+
+Expected passing output:
+- TLC: `Model checking completed. No error has been found.` (`433` distinct states, `3152` states generated, depth `19`, `1045` steps, `0` errors, finishes in `< 2s`).
+- `/statechart`: `9` chart states and `16` transitions (`17` `-->` lines including `[*] --> s0`), `0` errors, all `11` rules holding (`TypeOK`, `NoUnverifiedClose`, `InvSingleTicketStep4`, `Step4RequiredOnStandardFormal`, `MultiTicketRequiresWholeRunSignOff`, `PackRequiresCleanTeardownAndHead`, `FormalTriggerEnforced`, `UniversalHeadFreshness`, `LockedSpecImmutable`, `RoleSeparation`, `NoDeadlock`).
+- **Hidden steps in `SwarmVerificationGates.view.mjs`:** None (`0` steps hidden by returning `null` from `step()`). Only steps that stay inside one chart state label (`836` internal steps, such as unlocked draft submit/revise/withdraw transitions before `LockPdd` or intermediate proofs recorded before the final missing obligation passes) are omitted from the diagram by `/statechart` while remaining exhaustively checked by TLC and individually labeled in counterexample traces.
+
+### 3. Run TLC directly (optional standalone check)
+
+```sh
+env -u JAVA -u TLA2TOOLS "$HOME/.swarm-runner/tools/jdk/current/Contents/Home/bin/java" \
+  -XX:+UseParallelGC -cp "$HOME/.swarm-runner/tools/tla2tools.jar" tlc2.TLC \
   -workers 1 -fp 0 \
   -metadir "${TMPDIR:-/tmp}/tlc-swarm-gates" \
   -config .swarm/formal/SwarmVerificationGates.cfg \
   .swarm/formal/SwarmVerificationGates.tla
 ```
 
-Expected passing output: `Model checking completed. No error has been found.` (`395` distinct states, `1223` states generated, depth `16`, finishes in `< 1s`).
-
-### 3. Render the operator chart and shortest bug paths with `/statechart`
-
-Use the `/statechart` skill on `.swarm/formal/SwarmVerificationGates.tla` with `.swarm/formal/SwarmVerificationGates.cfg` and `.swarm/formal/SwarmVerificationGates.view.mjs`, directing its output to a fresh scratch directory outside the git checkout.
-
-- Expected passing chart: `10` chart states and `18` transitions (`19` `-->` lines including `[*] --> s0`), `0` errors, all `8` rules holding (`TypeOK`, `NoUnverifiedClose`, `Step4RequiredOnWholeRun`, `PackRequiresCleanTeardownAndHead`, `FormalRequiresFalsificationAndHead`, `HeadAdvanceInvalidatesStaleProofs`, `LockedSpecImmutable`, `NoDeadlock`).
-- **Hidden steps in `SwarmVerificationGates.view.mjs`:** None (`0` steps hidden by returning `null` from `step()`). Only steps that remain inside the same chart state label (such as unlocked draft submit/revise/withdraw transitions before `LockPdd` or intermediate proofs recorded before the final missing gate passes) are omitted from the diagram by `/statechart` while remaining fully checked by TLC and individually labeled in counterexample traces.
-
 ### 4. Run via `swarm-runner`'s `run_formal_check` MCP tool
 
-An independent verifier (`formal-verifier`, `qa`, `reviewer`, `seam-reviewer`, `tester`, `visual-critic`, or `challenger`) invokes `run_formal_check`. Because `.swarm/formal/` holds a single `.tla`/`.cfg` pair and this `SKILL.md` declares `Sync commit`, `spec_path`, `cfg_path`, and `sync_commit_sha` can be auto-discovered or passed explicitly alongside a broken-variant falsification payload:
+An independent verifier (`formal-verifier`, `qa`, `reviewer`, or `visual-critic`) invokes `run_formal_check`. Because `.swarm/formal/` holds a single `.tla`/`.cfg` pair and this `SKILL.md` declares `Sync commit`, `spec_path`, `cfg_path`, and `sync_commit_sha` can be auto-discovered or passed explicitly alongside a broken-variant falsification payload:
 
 ```json
 {
   "spec_path": ".swarm/formal/SwarmVerificationGates.tla",
   "cfg_path": ".swarm/formal/SwarmVerificationGates.cfg",
   "view_path": ".swarm/formal/SwarmVerificationGates.view.mjs",
-  "broken_spec_content": "<copy of SwarmVerificationGates.tla with the signoff_has_step4 or formal_falsified guard removed from CloseDone>"
+  "broken_spec_content": "<copy of SwarmVerificationGates.tla with the single-ticket Step-4 or HEAD-freshness guard weakened in CloseDone>"
 }
 ```
+
+## Verified Falsification Checks (Broken Variants)
+
+Every key guard in `SwarmVerificationGates.tla` was proven non-vacuous against broken scratch copies in `/tmp/formal-falsify-*` (cleaned up after verification):
+
+| Variant | Mutation | Exit | Violated Invariants | Shortest Counterexample |
+| --- | --- | --- | --- | --- |
+| **A (Single-ticket Step-4 skipped)** | Restrict `BlastRadius` guard in `CloseDone` to `(NeedsPdd /\ tickets > 1)` instead of `NeedsPdd` | `1` | `InvSingleTicketStep4`, `Step4RequiredOnStandardFormal`, `UniversalHeadFreshness`, `NoUnverifiedClose` | 8 steps: `standard`/`tickets=1` closes after builder sign-off with `blast_head = 0` (`Unverified close (missing Step-4 blast-radius proof)`) |
+| **B (Stale `HEAD` proof accepted)** | Weaken `check_head = head` in `CloseDone` to `check_head > 0` | `1` | `UniversalHeadFreshness`, `NoUnverifiedClose` | 6 steps: `fast` passes commit 1, `AdvanceHead` moves to commit 2, re-signs without re-running `FullCheck`, closes on stale `check_head = 1` (`Unverified close (stale or failed HEAD proof)`) |
+| **C (Orthogonal formal trigger dropped)** | Replace `NeedsFormal` in `CloseDone` with `preset = "formal"` (ignoring `formal_files_changed`) | `1` | `FormalTriggerEnforced`, `UniversalHeadFreshness`, `NoUnverifiedClose` | 6 steps: `fast` with `formal_files_changed = TRUE` invalidates formal check and closes without fresh falsified TLC (`Unverified close (formal trigger unsatisfied)`) |
+| **D (Role separation bypassed)** | Allow `r \in IndependentRoles \cup AuthorBuilderRoles` in `RecordBlastRadiusStep4` | `1` | `RoleSeparation` | 8 steps: builder/spec-author records `BlastRadius` (`Violation: builder/author recorded independent proof`) |
 
 ## Interpreting Failures (Real Bug vs. Modeling Error)
 
 1. Read the shortest counterexample in `/statechart`'s `report.md` step by step.
-2. Replay each step directly against the real Rust code (`evaluate_completion_gate` in `src/core/completion.rs` or `SwarmBroker::post_message_with_gate` in `src/adapters/broker_gates.rs`) via `cargo test`.
+2. Replay each step directly against the real Rust code (`evaluate_obligations` in `src/core/verification/obligations.rs` + `surface_evals.rs`, or `SwarmBroker::post_message_with_gate` in `src/adapters/broker_gates.rs`) via `cargo test`.
    - **If the real code reproduces the violation:** it is a **real bug**. Do NOT weaken the invariant or add an artificial guard to `SwarmVerificationGates.tla`. Fix the Rust gate logic and add a regression test.
-   - **If the real code prevents the step** (e.g., an existing guard in `completion.rs` or `broker_gates.rs` was omitted from `SwarmVerificationGates.tla`): it is a **modeling error**. Tighten the TLA+ action to match the real code and update the Code Coverage Map line citations.
-3. Whenever you edit an invariant or guard, confirm the model is still **able to fail** by running TLC / `/statechart` on a scratch copy outside the repo with that guard removed from `CloseDone` or an invariant-preserving guard weakened (for example, omitting `signoff_has_step4` to violate `Step4RequiredOnWholeRun`, omitting `pack_clean` to violate `PackRequiresCleanTeardownAndHead`, omitting `formal_falsified` to violate `FormalRequiresFalsificationAndHead`, allowing `"verified_with_draft"` in `CloseDone` to violate `NoUnverifiedClose`, or allowing `WithdrawDraft` on `"locked"` to violate `LockedSpecImmutable`) and confirming exit `1` with the expected shortest counterexample.
+   - **If the real code prevents the step** (e.g., an existing guard in `obligations.rs`, `surface_evals.rs`, or `broker_gates.rs` was omitted from `SwarmVerificationGates.tla`): it is a **modeling error**. Tighten the TLA+ action to match the real code and update the Code Coverage Map line citations.
+3. Whenever you edit an invariant or guard, confirm the model is still **able to fail** by running TLC / `/statechart` on a scratch copy outside the repo with that guard weakened and confirming exit `1` with the expected shortest counterexample.
 
 ## Scope Boundaries & Assumptions (What Is NOT Modeled)
 
-- **Bounded commit generations (`head \in 1..2`):** `AdvanceHead` fires once after commit 1 passes every required gate, creating the worst-case stale-proof state where every boolean flag (`signoff_has_step4`, `pack_clean`, `formal_falsified`) is already `TRUE` from commit 1 and only `*_head = head` checks block closure on commit 2. Arbitrary multi-commit histories (`head > 2`) are not enumerated.
-- **Standard mode with active edits and discovered packs:** Models `WorkflowMode::Standard` across `Contract`, `Stateful`, and `Formal` with `changed_files_count > 0` (or `has_builders == true`) and at least one discovered `.swarm/verify/<pack>/ctl` pack. The clean no-op fast path (`!has_builders && changed_files_count == 0`), `ProofTier::None`, `WorkflowMode::QuickFix`, and `WorkflowMode::DesignIteration` are outside this model.
-- **Aggregated per-gate records:** Multiple discovered verification packs (`evaluate_pack_runs` requiring every pack to pass) and per-builder/multi-ticket merge-queue sign-offs (`BuilderTip`, `unreviewed_commits`) are abstracted to the whole-run gate outcome on `HEAD`.
-- **Atomic ledger persistence:** Each broker update (`update_verification_ledger`) is modeled as a single indivisible TLA+ step, assuming SQLite store locking serializes concurrent check/sign-off/pack/formal writes as implemented in `src/adapters/broker_gates.rs:182-195`.
-- **Out of scope for TLA+:** Headless Chromium `run_visual_qa` checks, Layer 3 mutation kill-rate thresholds (`min_mutation_kill_rate`), `ctl` subprocess timeouts/symlink containment/PID scanning (`src/adapters/verify_pack.rs`), TLC/JVM invocation & path validation (`src/adapters/formal.rs`), and MCP role authorization (`src/adapters/mcp_verify.rs`).
+- **Bounded commit generations (`head \in 1..2`):** `AdvanceHead` fires once after commit 1 passes every required obligation, creating the worst-case stale-proof state where every passing boolean flag is already `TRUE` from commit 1 and only `*_head = head` checks block closure on commit 2 (where all required obligations may be re-verified in arbitrary order). Arbitrary multi-commit histories (`head > 2`) are not enumerated.
+- **Standard workflow mode with active edits and discovered packs:** Models `WorkflowMode::Standard` across all 3 Verification v2 presets (`fast`, `standard`, `formal`), single-ticket (`tickets = 1`) and multi-ticket (`tickets = 2`), and orthogonal `formal_files_changed \in BOOLEAN` with active code edits (`changed_files_count > 0 || has_builders`) and discovered `.swarm/verify/*/ctl` packs. The clean no-op fast path (`!has_builders && changed_files_count == 0 && !formal_files_changed`), `WorkflowMode::QuickFix`, and `WorkflowMode::DesignIteration` are outside this model.
+- **Representative `CloseWithOverride` states:** Override closure (`>= 10`-char justification) is enabled from representative blocked states in every non-ready chart phase (`Spec draft`, `Commit 1: full check pending`, `Commit 1: obligations incomplete`, `Commit 2: stale proofs on new HEAD`) to keep total distinct states `<= 500` for full statechart rendering while preserving every override transition.
+- **Atomic ledger persistence:** Each broker update (`update_verification_ledger`) is modeled as a single indivisible TLA+ step, assuming SQLite store locking serializes concurrent `ProofRecord` writes as implemented in `src/adapters/broker_gates.rs:189-201`.
+- **Out of scope for TLA+:** Headless Chromium `VisualQa` checks, optional `MutationCheck` kill-rate thresholds (`min_mutation_kill_rate`), `ctl` subprocess timeouts/symlink containment/PID scanning (`src/adapters/verify_pack.rs`), TLC/JVM invocation & path validation (`src/adapters/formal.rs`), and legacy pre-v2 JSON ledger migration (`src/core/verification/legacy.rs`).
 
 ## Maintenance Triggers
 

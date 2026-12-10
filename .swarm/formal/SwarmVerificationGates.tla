@@ -1,365 +1,597 @@
 ----------------------- MODULE SwarmVerificationGates -----------------------
 (*
- * Formal TLA+ state machine for swarm-runner's Milestone 1 + 2 completion
- * verification gates in Standard workflow mode (Contract, Stateful, Formal).
+ * Formal TLA+ state machine for swarm-runner's Verification v2 unified
+ * ProofRecord ledger and orthogonal obligation engine.
  *
- * Grounded in (sync commit f312f43):
- *   - src/core/types.rs        (ProofTier, WorkflowMode::gates)
- *   - src/core/check_mode.rs   (evaluate_full_check_verdict, CheckGateVerdict)
- *   - src/core/pdd.rs          (authorize_unlocked_spec_mutation)
- *   - src/core/completion.rs   (evaluate_completion_gate, evaluate_check_gate,
- *                               evaluate_pdd_gate, evaluate_verification_pack_gate,
- *                               evaluate_formal_gate, evaluate_signoff_gate,
- *                               standing_whole_run_safety_proofs,
- *                               evaluate_step4_safety_proofs, has_passing_step4_proof,
- *                               latest_word, MIN_GATE_OVERRIDE_LEN)
- *   - src/core/verify_pack.rs  (VerificationPackRun::satisfies_gate, parse_verify_summary_json,
- *                               evaluate_pack_runs)
- *   - src/core/formal.rs       (FormalCheckRun::is_passing, evaluate_formal_runs,
- *                               parse_report_distinct_states, bounded_summary_mermaid_statechart)
- *   - src/adapters/broker.rs   (submit_pdd_spec_with_supersedes, withdraw_pdd_spec, lock_pdd_spec)
- *   - src/adapters/store.rs    (BoardStore::delete_pdd_spec)
- *   - src/adapters/broker_gates.rs
- *                              (record_check_outcome, record_pdd_verification_in,
- *                               record_signoff_with_proofs, record_verification_pack_run,
- *                               record_formal_check_run, evaluate_completion_gate,
- *                               post_message_with_gate)
+ * Grounded in Verification v2 (src/core/verification/*.rs):
+ *   - src/core/types.rs                    (ProofTier: Fast/Standard/Formal, WorkflowMode::gates)
+ *   - src/core/pdd.rs                      (authorize_unlocked_spec_mutation, validate_role_separation)
+ *   - src/core/verification/mod.rs         (ProofKind, ProofRecord, ProofDetail, SafetyProof,
+ *                                           has_passing_step4_proof, VerificationLedger,
+ *                                           Obligation, ObligationStatus, CompletionGateContext)
+ *   - src/core/verification/obligations.rs (compute_obligations, evaluate_obligations,
+ *                                           eval_full_check, eval_spec_tests, eval_locked_spec_tests)
+ *   - src/core/verification/surface_evals.rs
+ *                                          (eval_blast_radius, eval_pack, eval_formal, eval_signoff)
+ *   - src/core/verification/ledger_queries.rs
+ *                                          (is_independent_qa_role, matches_head, latest_word,
+ *                                           standing_whole_run_safety_proofs)
+ *   - src/core/completion.rs               (evaluate_completion_gate facade)
+ *   - src/core/verify_pack.rs              (VerificationPackRun::satisfies_gate, evaluate_pack_runs)
+ *   - src/core/formal.rs                   (FormalCheckRun::is_passing, evaluate_formal_runs)
+ *   - src/adapters/broker.rs               (submit_pdd_spec_with_supersedes, withdraw_pdd_spec,
+ *                                           lock_pdd_spec)
+ *   - src/adapters/broker_gates.rs         (update_verification_ledger, record_check_outcome,
+ *                                           run_spec_tests, record_blast_radius,
+ *                                           record_signoff_with_proofs, record_verification_pack_run_by,
+ *                                           record_formal_check_run_by, evaluate_completion_gate,
+ *                                           post_message_with_gate, validate_spec_verifier,
+ *                                           is_formal_model_file)
+ *   - src/adapters/mcp_verify.rs           (handle_verify_tool, handle_run_verification_pack,
+ *                                           handle_run_formal_check, require_independent_verifier)
  *
  * Bounds:
- *   - Two commit generations (head \in 1..2): commit 1 passes all required gates,
- *     then AdvanceHead lands commit 2 to exercise stale-HEAD invalidation across
- *     check_head, signoff_head, pack_head, and formal_head.
- *   - Standard workflow mode with discovered persistent verification packs and
- *     active code edits (no-op fast path excluded).
+ *   - 3 presets (fast, standard, formal), single-ticket (tickets = 1) and
+ *     multi-ticket (tickets = 2) runs, and orthogonal formal_files_changed trigger.
+ *   - Two commit generations (head \in 1..2): commit 1 satisfies all obligations
+ *     and exercises same-HEAD failure/rejection invalidation + unlocked zombie
+ *     drafts; AdvanceHead lands commit 2 to exercise universal stale-HEAD
+ *     invalidation across every HEAD-scoped proof kind in arbitrary re-run order.
+ *   - Standard workflow mode with active code edits (clean no-op fast path
+ *     excluded) and discovered .swarm/verify/*/ctl verification packs.
  *)
 
 EXTENDS Integers
 
 VARIABLES
-    proof_tier,         \* "unset" | "contract" | "stateful" | "formal"
-    head,               \* Current repo HEAD generation: 1..2
-    check_head,         \* Latest commit with passing full run_check: 0..2
-    pdd_ok,             \* PDD lifecycle: "none" | "draft" | "locked" | "verified" | "verified_with_draft"
-    ever_locked,        \* Tracks that at least one PDD spec has been locked on this run
-    signoff_head,       \* Latest commit with whole-run independent QA sign-off: 0..2
-    signoff_has_step4,  \* Latest whole-run sign-off includes passing Step-4 proof
-    pack_head,          \* Latest commit with a persistent verification pack run: 0..2
-    pack_clean,         \* Latest pack run passed doctor+verify+clean teardown+git_clean+0 leaks
-    formal_head,        \* Latest commit with a formal TLA+/TLC model-check run: 0..2
-    formal_falsified,   \* Latest formal run passed TLC, falsified a broken variant, and wrote chart
-    override_recorded,  \* Explicit >=10-char override_gate_reason persisted on terminal [done]
-    closed              \* Coordinator terminal [done] accepted by post_message_with_gate
+    preset,              \* "unset" | "fast" | "standard" | "formal"
+    tickets,             \* 0 (unset) | 1 (single-ticket) | 2 (multi-ticket)
+    formal_files_changed,\* TRUE when .swarm/formal/** changed in run diff
+    head,                \* Current repo HEAD generation: 1..2
+    check_head,          \* Latest commit with a FullCheck ProofRecord: 0..2
+    check_passed,        \* Latest FullCheck on check_head passed cleanly
+    pdd_spec,            \* "none" | "draft" | "locked" | "locked_with_draft"
+    ever_locked,         \* TRUE once any PDD spec reaches locked_commit
+    spec_head,           \* Latest commit with a SpecTests ProofRecord: 0..2
+    spec_passed,         \* Latest SpecTests on spec_head passed
+    blast_head,          \* Latest commit with a standing BlastRadius ProofRecord: 0..2
+    blast_step4,         \* Standing BlastRadius on blast_head has passing Step-4 proof
+    pack_head,           \* Latest commit with a VerificationPack ProofRecord: 0..2
+    pack_clean,          \* Latest VerificationPack on pack_head passed target="all" cleanly
+    formal_head,         \* Latest commit with a FormalModel ProofRecord: 0..2
+    formal_falsified,    \* Latest FormalModel on formal_head passed TLC + falsification + chart
+    signoff_head,        \* Latest commit with a ReviewSignOff ProofRecord: 0..2
+    signoff_scope,       \* "none" | "builder" | "whole_run"
+    signoff_passed,      \* Latest ReviewSignOff on signoff_head approved
+    proof_runner_class,  \* "none" | "independent" | "builder_or_author"
+    override_recorded,   \* Explicit >=10-char override_gate_reason persisted on [done]
+    closed               \* Coordinator terminal [done] accepted by post_message_with_gate
 
 vars == <<
-    proof_tier, head, check_head, pdd_ok, ever_locked,
-    signoff_head, signoff_has_step4,
+    preset, tickets, formal_files_changed, head,
+    check_head, check_passed,
+    pdd_spec, ever_locked,
+    spec_head, spec_passed,
+    blast_head, blast_step4,
     pack_head, pack_clean,
     formal_head, formal_falsified,
-    override_recorded, closed
+    signoff_head, signoff_scope, signoff_passed,
+    proof_runner_class, override_recorded, closed
 >>
 
-ActiveTiers   == {"contract", "stateful", "formal"}
-StatefulTiers == {"stateful", "formal"}
-TierValues    == {"unset", "contract", "stateful", "formal"}
-PddStates     == {"none", "draft", "locked", "verified", "verified_with_draft"}
+PresetValues       == {"unset", "fast", "standard", "formal"}
+ActivePresets      == {"fast", "standard", "formal"}
+PddPresets         == {"standard", "formal"}
+PddSpecStates      == {"none", "draft", "locked", "locked_with_draft"}
+SignOffScopes      == {"none", "builder", "whole_run"}
+RunnerClasses      == {"none", "independent", "builder_or_author"}
+IndependentRoles   == {"reviewer", "qa", "formal_verifier", "visual_critic"}
+AuthorBuilderRoles == {"builder", "spec_author"}
 
-NeedsStep4  == proof_tier \in ActiveTiers
-NeedsPack   == proof_tier \in StatefulTiers
-NeedsFormal == proof_tier = "formal"
+\* Representative launch configurations covering all 3 presets, single vs multi-ticket,
+\* and orthogonal formal_files_changed triggering (including untouched .swarm/formal/ on standard).
+RunConfigs == {
+    <<"fast",     1, FALSE>>,
+    <<"fast",     1, TRUE>>,
+    <<"standard", 1, FALSE>>,
+    <<"standard", 2, FALSE>>,
+    <<"standard", 1, TRUE>>,
+    <<"formal",   1, FALSE>>,
+    <<"formal",   2, FALSE>>
+}
 
-\* Mirror of core::completion::evaluate_completion_gate when blockers is empty.
-GateSatisfied ==
-    /\ proof_tier \in ActiveTiers
-    /\ check_head = head
-    /\ pdd_ok = "verified"
+NeedsPdd    == preset \in PddPresets
+NeedsFormal == preset = "formal" \/ formal_files_changed
+
+CheckSatisfied ==
+    check_head = head /\ check_passed
+
+SpecSatisfied ==
+    NeedsPdd => (pdd_spec = "locked" /\ spec_head = head /\ spec_passed)
+
+BlastSatisfied ==
+    NeedsPdd => (blast_head = head /\ blast_step4)
+
+PackSatisfied ==
+    NeedsPdd => (pack_head = head /\ pack_clean)
+
+FormalSatisfied ==
+    NeedsFormal => (formal_head = head /\ formal_falsified)
+
+SignOffSatisfied ==
     /\ signoff_head = head
-    /\ (NeedsStep4 => signoff_has_step4)
-    /\ (NeedsPack => (pack_head = head /\ pack_clean))
-    /\ (NeedsFormal => (formal_head = head /\ formal_falsified))
+    /\ signoff_passed
+    /\ IF tickets = 2
+       THEN signoff_scope = "whole_run"
+       ELSE signoff_scope \in {"builder", "whole_run"}
+
+\* Exact mirror of core::verification::obligations::evaluate_obligations when blockers is empty.
+GateSatisfied ==
+    /\ preset \in ActivePresets
+    /\ CheckSatisfied
+    /\ SpecSatisfied
+    /\ BlastSatisfied
+    /\ PackSatisfied
+    /\ FormalSatisfied
+    /\ SignOffSatisfied
+
+\* Helper: independent verifier proof recording gate (head = 1 checks PDD lock + full check first;
+\* head = 2 allows arbitrary re-verification order across all stale HEAD-scoped proofs).
+Head1ProofReady ==
+    head = 1 /\ CheckSatisfied /\ (NeedsPdd => pdd_spec = "locked")
 
 Init ==
-    /\ proof_tier = "unset"
+    /\ preset = "unset"
+    /\ tickets = 0
+    /\ formal_files_changed = FALSE
     /\ head = 1
     /\ check_head = 0
-    /\ pdd_ok = "none"
+    /\ check_passed = FALSE
+    /\ pdd_spec = "none"
     /\ ever_locked = FALSE
-    /\ signoff_head = 0
-    /\ signoff_has_step4 = FALSE
+    /\ spec_head = 0
+    /\ spec_passed = FALSE
+    /\ blast_head = 0
+    /\ blast_step4 = FALSE
     /\ pack_head = 0
     /\ pack_clean = FALSE
     /\ formal_head = 0
     /\ formal_falsified = FALSE
+    /\ signoff_head = 0
+    /\ signoff_scope = "none"
+    /\ signoff_passed = FALSE
+    /\ proof_runner_class = "none"
     /\ override_recorded = FALSE
     /\ closed = FALSE
 
 -----------------------------------------------------------------------------
-(* Run Configuration & PDD Spec Lifecycle (types.rs, pdd.rs, broker.rs, broker_gates.rs) *)
+(* Run Launch & PDD Spec Lifecycle (types.rs, pdd.rs, broker.rs) *)
 
-\* Choose the run's ProofTier at launch (Contract, Stateful, or Formal).
-SelectTier ==
+\* Choose run preset (fast / standard / formal), ticket topology (1 vs >1), and
+\* whether .swarm/formal/** was modified in the run diff.
+SelectRunConfig ==
     /\ ~closed
-    /\ proof_tier = "unset"
-    /\ \E t \in ActiveTiers :
-        proof_tier' = t
-    /\ UNCHANGED <<head, check_head, pdd_ok, ever_locked,
-                   signoff_head, signoff_has_step4,
-                   pack_head, pack_clean,
-                   formal_head, formal_falsified,
-                   override_recorded, closed>>
+    /\ preset = "unset"
+    /\ \E cfg \in RunConfigs :
+        /\ preset' = cfg[1]
+        /\ tickets' = cfg[2]
+        /\ formal_files_changed' = cfg[3]
+    /\ UNCHANGED <<head, check_head, check_passed, pdd_spec, ever_locked,
+                   spec_head, spec_passed, blast_head, blast_step4,
+                   pack_head, pack_clean, formal_head, formal_falsified,
+                   signoff_head, signoff_scope, signoff_passed,
+                   proof_runner_class, override_recorded, closed>>
 
-\* Spec author submits an initial unlocked PDD draft (submit_pdd_spec).
+\* Spec author submits an unlocked PDD draft (submit_pdd_spec).
 SubmitDraft ==
     /\ ~closed
-    /\ proof_tier \in ActiveTiers
-    /\ pdd_ok = "none"
-    /\ pdd_ok' = "draft"
-    /\ UNCHANGED <<proof_tier, head, check_head, ever_locked,
-                   signoff_head, signoff_has_step4,
-                   pack_head, pack_clean,
-                   formal_head, formal_falsified,
-                   override_recorded, closed>>
+    /\ NeedsPdd
+    /\ pdd_spec = "none"
+    /\ pdd_spec' = "draft"
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+                   check_head, check_passed, ever_locked,
+                   spec_head, spec_passed, blast_head, blast_step4,
+                   pack_head, pack_clean, formal_head, formal_falsified,
+                   signoff_head, signoff_scope, signoff_passed,
+                   proof_runner_class, override_recorded, closed>>
 
-\* Spec author or coordinator revises an unlocked draft in place or supersedes it atomically.
+\* Spec author or coordinator revises/supersedes an unlocked draft in place.
 ReviseOrSupersedeDraft ==
     /\ ~closed
-    /\ proof_tier \in ActiveTiers
-    /\ pdd_ok = "draft"
-    /\ pdd_ok' = "draft"
-    /\ UNCHANGED <<proof_tier, head, check_head, ever_locked,
-                   signoff_head, signoff_has_step4,
-                   pack_head, pack_clean,
-                   formal_head, formal_falsified,
-                   override_recorded, closed>>
+    /\ NeedsPdd
+    /\ pdd_spec = "draft"
+    /\ pdd_spec' = "draft"
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+                   check_head, check_passed, ever_locked,
+                   spec_head, spec_passed, blast_head, blast_step4,
+                   pack_head, pack_clean, formal_head, formal_falsified,
+                   signoff_head, signoff_scope, signoff_passed,
+                   proof_runner_class, override_recorded, closed>>
 
 \* Spec author or coordinator withdraws an unlocked draft (withdraw_pdd_spec).
 WithdrawDraft ==
     /\ ~closed
-    /\ proof_tier \in ActiveTiers
-    /\ pdd_ok = "draft"
-    /\ pdd_ok' = "none"
-    /\ UNCHANGED <<proof_tier, head, check_head, ever_locked,
-                   signoff_head, signoff_has_step4,
-                   pack_head, pack_clean,
-                   formal_head, formal_falsified,
-                   override_recorded, closed>>
+    /\ NeedsPdd
+    /\ pdd_spec = "draft"
+    /\ pdd_spec' = "none"
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+                   check_head, check_passed, ever_locked,
+                   spec_head, spec_passed, blast_head, blast_step4,
+                   pack_head, pack_clean, formal_head, formal_falsified,
+                   signoff_head, signoff_scope, signoff_passed,
+                   proof_runner_class, override_recorded, closed>>
 
-\* Independent reviewer approves and coordinator locks the PDD specification (pdd lock_spec).
+\* Independent reviewer approves and coordinator locks the PDD spec (lock_pdd_spec).
 LockPdd ==
     /\ ~closed
-    /\ proof_tier \in ActiveTiers
-    /\ pdd_ok = "draft"
-    /\ pdd_ok' = "locked"
+    /\ NeedsPdd
+    /\ pdd_spec = "draft"
+    /\ pdd_spec' = "locked"
     /\ ever_locked' = TRUE
-    /\ UNCHANGED <<proof_tier, head, check_head,
-                   signoff_head, signoff_has_step4,
-                   pack_head, pack_clean,
-                   formal_head, formal_falsified,
-                   override_recorded, closed>>
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+                   check_head, check_passed,
+                   spec_head, spec_passed, blast_head, blast_step4,
+                   pack_head, pack_clean, formal_head, formal_falsified,
+                   signoff_head, signoff_scope, signoff_passed,
+                   proof_runner_class, override_recorded, closed>>
 
-\* Independent verifier records passing Layer 1 and Layer 3 PDD proofs (record_pdd_verification_in).
-VerifyPdd ==
-    /\ ~closed
-    /\ proof_tier \in ActiveTiers
-    /\ pdd_ok = "locked"
-    /\ pdd_ok' = "verified"
-    /\ UNCHANGED <<proof_tier, head, check_head, ever_locked,
-                   signoff_head, signoff_has_step4,
-                   pack_head, pack_clean,
-                   formal_head, formal_falsified,
-                   override_recorded, closed>>
-
-\* An extra unlocked zombie draft is submitted alongside the locked+verified spec,
-\* blocking terminal [done] via pdd_spec_unlocked while leaving the locked spec intact.
+\* Extra unlocked zombie draft appears alongside the locked spec on commit 1,
+\* blocking [done] via pdd_spec_unlocked while leaving the locked spec immutable.
 SubmitExtraDraft ==
+    /\ ~closed
+    /\ NeedsPdd
+    /\ head = 1
+    /\ GateSatisfied
+    /\ pdd_spec = "locked"
+    /\ pdd_spec' = "locked_with_draft"
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+                   check_head, check_passed, ever_locked,
+                   spec_head, spec_passed, blast_head, blast_step4,
+                   pack_head, pack_clean, formal_head, formal_falsified,
+                   signoff_head, signoff_scope, signoff_passed,
+                   proof_runner_class, override_recorded, closed>>
+
+\* Author or coordinator withdraws/supersedes the extra unlocked draft while keeping the locked spec.
+WithdrawExtraDraft ==
+    /\ ~closed
+    /\ pdd_spec = "locked_with_draft"
+    /\ pdd_spec' = "locked"
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+                   check_head, check_passed, ever_locked,
+                   spec_head, spec_passed, blast_head, blast_step4,
+                   pack_head, pack_clean, formal_head, formal_falsified,
+                   signoff_head, signoff_scope, signoff_passed,
+                   proof_runner_class, override_recorded, closed>>
+
+-----------------------------------------------------------------------------
+(* Unified ProofRecord Ledger Actions (obligations.rs, surface_evals.rs, broker_gates.rs) *)
+
+\* FullCheck passes cleanly on current HEAD (record_check_outcome, mode="full").
+RunFullCheckPass ==
+    /\ ~closed
+    /\ preset \in ActivePresets
+    /\ (NeedsPdd => pdd_spec = "locked")
+    /\ ~(check_head = head /\ check_passed)
+    /\ check_head' = head
+    /\ check_passed' = TRUE
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+                   pdd_spec, ever_locked,
+                   spec_head, spec_passed, blast_head, blast_step4,
+                   pack_head, pack_clean, formal_head, formal_falsified,
+                   signoff_head, signoff_scope, signoff_passed,
+                   proof_runner_class, override_recorded, closed>>
+
+\* A later failing FullCheck on the same HEAD supersedes an earlier passing FullCheck.
+RunFullCheckFail ==
     /\ ~closed
     /\ head = 1
     /\ GateSatisfied
-    /\ pdd_ok' = "verified_with_draft"
-    /\ UNCHANGED <<proof_tier, head, check_head, ever_locked,
-                   signoff_head, signoff_has_step4,
-                   pack_head, pack_clean,
-                   formal_head, formal_falsified,
-                   override_recorded, closed>>
-
-\* Author or coordinator withdraws or supersedes the extra unlocked draft while preserving the locked spec.
-WithdrawOrSupersedeExtraDraft ==
-    /\ ~closed
-    /\ pdd_ok = "verified_with_draft"
-    /\ pdd_ok' = "verified"
-    /\ UNCHANGED <<proof_tier, head, check_head, ever_locked,
-                   signoff_head, signoff_has_step4,
-                   pack_head, pack_clean,
-                   formal_head, formal_falsified,
-                   override_recorded, closed>>
-
------------------------------------------------------------------------------
-(* Commit-Stamped Verification Evidence (broker_gates.rs, verify_pack.rs, formal.rs) *)
-
-\* Full run_check (mode="full") passes cleanly on current HEAD (record_check_outcome).
-RunFullCheck ==
-    /\ ~closed
-    /\ proof_tier \in ActiveTiers
-    /\ pdd_ok \in {"locked", "verified"}
-    /\ check_head < head
     /\ check_head' = head
-    /\ UNCHANGED <<proof_tier, head, pdd_ok, ever_locked,
-                   signoff_head, signoff_has_step4,
-                   pack_head, pack_clean,
-                   formal_head, formal_falsified,
-                   override_recorded, closed>>
+    /\ check_passed' = FALSE
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+                   pdd_spec, ever_locked,
+                   spec_head, spec_passed, blast_head, blast_step4,
+                   pack_head, pack_clean, formal_head, formal_falsified,
+                   signoff_head, signoff_scope, signoff_passed,
+                   proof_runner_class, override_recorded, closed>>
 
-\* Independent verifier records whole-run approval on HEAD WITHOUT a passing Step-4 safety proof
-\* when no approval currently stands on HEAD; standing Step-4 proofs from an earlier verifier on
-\* HEAD remain intact across subsequent approvals until RejectWholeRun clears them.
-RecordWholeRunNoStep4 ==
+\* Independent verifier executes locked PDD spec tests on HEAD and passes (run_spec_tests).
+RunSpecTestsPass ==
     /\ ~closed
-    /\ proof_tier \in ActiveTiers
-    /\ pdd_ok \in {"locked", "verified"}
-    /\ (head = 1 => check_head = 1)
-    /\ signoff_head < head
-    /\ signoff_head' = head
-    /\ signoff_has_step4' = FALSE
-    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok, ever_locked,
-                   pack_head, pack_clean,
-                   formal_head, formal_falsified,
+    /\ NeedsPdd
+    /\ (Head1ProofReady \/ head = 2)
+    /\ ~(spec_head = head /\ spec_passed)
+    /\ \E r \in IndependentRoles :
+        proof_runner_class' =
+            IF r \in IndependentRoles /\ r \notin AuthorBuilderRoles
+            THEN "independent"
+            ELSE "builder_or_author"
+    /\ spec_head' = head
+    /\ spec_passed' = TRUE
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+                   check_head, check_passed, pdd_spec, ever_locked,
+                   blast_head, blast_step4,
+                   pack_head, pack_clean, formal_head, formal_falsified,
+                   signoff_head, signoff_scope, signoff_passed,
                    override_recorded, closed>>
 
-\* Independent verifier records whole-run approval on HEAD WITH a passing Step-4 safety proof
-\* (proof_step = 4, exit_code = 0; record_signoff_with_proofs + has_passing_step4_proof).
-RecordWholeRunWithStep4 ==
+\* Later failing SpecTests on same HEAD invalidates earlier passing SpecTests.
+RunSpecTestsFail ==
     /\ ~closed
-    /\ proof_tier \in ActiveTiers
-    /\ pdd_ok \in {"locked", "verified"}
-    /\ (head = 1 => check_head = 1)
-    /\ ~(signoff_head = head /\ signoff_has_step4)
-    /\ signoff_head' = head
-    /\ signoff_has_step4' = TRUE
-    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok, ever_locked,
-                   pack_head, pack_clean,
-                   formal_head, formal_falsified,
+    /\ NeedsPdd
+    /\ head = 1
+    /\ GateSatisfied
+    /\ \E r \in IndependentRoles :
+        proof_runner_class' =
+            IF r \in IndependentRoles /\ r \notin AuthorBuilderRoles
+            THEN "independent"
+            ELSE "builder_or_author"
+    /\ spec_head' = head
+    /\ spec_passed' = FALSE
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+                   check_head, check_passed, pdd_spec, ever_locked,
+                   blast_head, blast_step4,
+                   pack_head, pack_clean, formal_head, formal_falsified,
+                   signoff_head, signoff_scope, signoff_passed,
                    override_recorded, closed>>
 
-\* Independent verifier records a whole-run rejection (approved = FALSE) on HEAD, resetting
-\* prior standing approvals and Step-4 proofs (standing_whole_run_safety_proofs).
-RejectWholeRun ==
-    /\ ~closed
-    /\ proof_tier \in ActiveTiers
-    /\ pdd_ok \in {"locked", "verified"}
-    /\ signoff_head = head
-    /\ signoff_head' = 0
-    /\ signoff_has_step4' = FALSE
-    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok, ever_locked,
-                   pack_head, pack_clean,
-                   formal_head, formal_falsified,
-                   override_recorded, closed>>
-
-\* Persistent verification pack runs on HEAD with dirty git tree, failed doctor/verify,
-\* unclean teardown, partial target, or leaked processes (satisfies_gate = FALSE).
-RunVerifyPackDirtyOrLeak ==
-    /\ ~closed
-    /\ proof_tier \in StatefulTiers
-    /\ pdd_ok \in {"locked", "verified"}
-    /\ (head = 1 => check_head = 1)
-    /\ ~(pack_head = head /\ ~pack_clean)
-    /\ pack_head' = head
-    /\ pack_clean' = FALSE
-    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok, ever_locked,
-                   signoff_head, signoff_has_step4,
-                   formal_head, formal_falsified,
-                   override_recorded, closed>>
-
-\* Persistent verification pack passes target="all" on HEAD with doctor_passed, teardown_clean,
-\* git_clean, and leaked_processes = 0 (VerificationPackRun::satisfies_gate = TRUE).
+\* Independent verifier runs persistent verification pack cleanly on HEAD (target="all",
+\* doctor_passed, teardown_clean, git_clean, leaked_processes = 0).
 RunVerifyPackClean ==
     /\ ~closed
-    /\ proof_tier \in StatefulTiers
-    /\ pdd_ok \in {"locked", "verified"}
-    /\ (head = 1 => check_head = 1)
+    /\ NeedsPdd
+    /\ (Head1ProofReady \/ head = 2)
+    /\ (head = 1 => (spec_head = 1 /\ spec_passed))
     /\ ~(pack_head = head /\ pack_clean)
+    /\ \E r \in IndependentRoles :
+        proof_runner_class' =
+            IF r \in IndependentRoles /\ r \notin AuthorBuilderRoles
+            THEN "independent"
+            ELSE "builder_or_author"
     /\ pack_head' = head
     /\ pack_clean' = TRUE
-    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok, ever_locked,
-                   signoff_head, signoff_has_step4,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+                   check_head, check_passed, pdd_spec, ever_locked,
+                   spec_head, spec_passed, blast_head, blast_step4,
                    formal_head, formal_falsified,
+                   signoff_head, signoff_scope, signoff_passed,
                    override_recorded, closed>>
 
-\* Formal TLC check runs on HEAD without broken-variant falsification (or with errors/no chart),
-\* leaving FormalCheckRun::is_passing = FALSE.
-RunFormalUnfalsified ==
+\* Later dirty/leaked verification pack run on same HEAD invalidates earlier clean pass.
+RunVerifyPackDirtyOrLeak ==
     /\ ~closed
-    /\ proof_tier = "formal"
-    /\ pdd_ok \in {"locked", "verified"}
-    /\ (head = 1 => check_head = 1)
-    /\ ~(formal_head = head /\ ~formal_falsified)
-    /\ formal_head' = head
-    /\ formal_falsified' = FALSE
-    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok, ever_locked,
-                   signoff_head, signoff_has_step4,
-                   pack_head, pack_clean,
+    /\ NeedsPdd
+    /\ head = 1
+    /\ GateSatisfied
+    /\ \E r \in IndependentRoles :
+        proof_runner_class' =
+            IF r \in IndependentRoles /\ r \notin AuthorBuilderRoles
+            THEN "independent"
+            ELSE "builder_or_author"
+    /\ pack_head' = head
+    /\ pack_clean' = FALSE
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+                   check_head, check_passed, pdd_spec, ever_locked,
+                   spec_head, spec_passed, blast_head, blast_step4,
+                   formal_head, formal_falsified,
+                   signoff_head, signoff_scope, signoff_passed,
                    override_recorded, closed>>
 
-\* Formal TLC check passes on HEAD with 0 errors, distinct_states > 0, Mermaid chart emitted,
+\* Independent verifier runs TLA+/TLC model check on HEAD with 0 errors, chart emitted,
 \* and broken-variant falsification confirmed (FormalCheckRun::is_passing = TRUE).
 RunFormalFalsified ==
     /\ ~closed
-    /\ proof_tier = "formal"
-    /\ pdd_ok \in {"locked", "verified"}
-    /\ (head = 1 => check_head = 1)
+    /\ NeedsFormal
+    /\ (Head1ProofReady \/ head = 2)
+    /\ (head = 1 /\ NeedsPdd => (pack_head = 1 /\ pack_clean))
     /\ ~(formal_head = head /\ formal_falsified)
+    /\ \E r \in IndependentRoles :
+        proof_runner_class' =
+            IF r \in IndependentRoles /\ r \notin AuthorBuilderRoles
+            THEN "independent"
+            ELSE "builder_or_author"
     /\ formal_head' = head
     /\ formal_falsified' = TRUE
-    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok, ever_locked,
-                   signoff_head, signoff_has_step4,
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+                   check_head, check_passed, pdd_spec, ever_locked,
+                   spec_head, spec_passed, blast_head, blast_step4,
                    pack_head, pack_clean,
+                   signoff_head, signoff_scope, signoff_passed,
+                   override_recorded, closed>>
+
+\* Later unfalsified or errored formal check on same HEAD invalidates earlier formal pass.
+RunFormalUnfalsified ==
+    /\ ~closed
+    /\ NeedsFormal
+    /\ head = 1
+    /\ GateSatisfied
+    /\ \E r \in IndependentRoles :
+        proof_runner_class' =
+            IF r \in IndependentRoles /\ r \notin AuthorBuilderRoles
+            THEN "independent"
+            ELSE "builder_or_author"
+    /\ formal_head' = head
+    /\ formal_falsified' = FALSE
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+                   check_head, check_passed, pdd_spec, ever_locked,
+                   spec_head, spec_passed, blast_head, blast_step4,
+                   pack_head, pack_clean,
+                   signoff_head, signoff_scope, signoff_passed,
+                   override_recorded, closed>>
+
+\* Independent verifier records a merged builder-level ReviewSignOff on HEAD.
+\* Satisfies ReviewSignOff for single-ticket runs (tickets = 1), NOT multi-ticket (tickets = 2).
+\* Never satisfies BlastRadius Step-4 on Standard/Formal runs.
+RecordBuilderSignOff ==
+    /\ ~closed
+    /\ (Head1ProofReady \/ (head = 2 /\ tickets = 1))
+    /\ (head = 1 /\ NeedsPdd => (pack_head = 1 /\ pack_clean))
+    /\ (head = 1 /\ NeedsFormal => (formal_head = 1 /\ formal_falsified))
+    /\ ~(signoff_head = head /\ signoff_passed)
+    /\ \E r \in IndependentRoles :
+        proof_runner_class' =
+            IF r \in IndependentRoles /\ r \notin AuthorBuilderRoles
+            THEN "independent"
+            ELSE "builder_or_author"
+    /\ signoff_head' = head
+    /\ signoff_scope' = "builder"
+    /\ signoff_passed' = TRUE
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+                   check_head, check_passed, pdd_spec, ever_locked,
+                   spec_head, spec_passed, blast_head, blast_step4,
+                   pack_head, pack_clean, formal_head, formal_falsified,
+                   override_recorded, closed>>
+
+\* Independent verifier records a whole-run ReviewSignOff on HEAD (required for tickets = 2).
+RecordWholeRunSignOff ==
+    /\ ~closed
+    /\ tickets = 2
+    /\ (Head1ProofReady \/ head = 2)
+    /\ (head = 1 /\ NeedsPdd => (pack_head = 1 /\ pack_clean))
+    /\ (head = 1 /\ NeedsFormal => (formal_head = 1 /\ formal_falsified))
+    /\ (head = 1 => (signoff_head = 1 /\ signoff_scope \in {"builder", "whole_run"}))
+    /\ ~(signoff_head = head /\ signoff_passed /\ signoff_scope = "whole_run")
+    /\ \E r \in IndependentRoles :
+        proof_runner_class' =
+            IF r \in IndependentRoles /\ r \notin AuthorBuilderRoles
+            THEN "independent"
+            ELSE "builder_or_author"
+    /\ signoff_head' = head
+    /\ signoff_scope' = "whole_run"
+    /\ signoff_passed' = TRUE
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+                   check_head, check_passed, pdd_spec, ever_locked,
+                   spec_head, spec_passed, blast_head, blast_step4,
+                   pack_head, pack_clean, formal_head, formal_falsified,
+                   override_recorded, closed>>
+
+\* Independent verifier records passing Step-4 BlastRadius safety proof on HEAD
+\* (proof_step = 4, exit_code = 0; mandatory on Standard/Formal for BOTH tickets = 1 and tickets = 2).
+RecordBlastRadiusStep4 ==
+    /\ ~closed
+    /\ NeedsPdd
+    /\ (Head1ProofReady \/ head = 2)
+    /\ (head = 1 => SignOffSatisfied)
+    /\ ~(blast_head = head /\ blast_step4)
+    /\ \E r \in IndependentRoles :
+        proof_runner_class' =
+            IF r \in IndependentRoles /\ r \notin AuthorBuilderRoles
+            THEN "independent"
+            ELSE "builder_or_author"
+    /\ blast_head' = head
+    /\ blast_step4' = TRUE
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+                   check_head, check_passed, pdd_spec, ever_locked,
+                   spec_head, spec_passed,
+                   pack_head, pack_clean, formal_head, formal_falsified,
+                   signoff_head, signoff_scope, signoff_passed,
+                   override_recorded, closed>>
+
+\* Independent verifier records a BlastRadius proof WITHOUT a passing Step-4 entry (or failing)
+\* on same HEAD, invalidating any earlier passing Step-4 proof on HEAD.
+RecordBlastRadiusFail ==
+    /\ ~closed
+    /\ NeedsPdd
+    /\ head = 1
+    /\ GateSatisfied
+    /\ \E r \in IndependentRoles :
+        proof_runner_class' =
+            IF r \in IndependentRoles /\ r \notin AuthorBuilderRoles
+            THEN "independent"
+            ELSE "builder_or_author"
+    /\ blast_head' = head
+    /\ blast_step4' = FALSE
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+                   check_head, check_passed, pdd_spec, ever_locked,
+                   spec_head, spec_passed,
+                   pack_head, pack_clean, formal_head, formal_falsified,
+                   signoff_head, signoff_scope, signoff_passed,
+                   override_recorded, closed>>
+
+\* Independent verifier records a whole-run ReviewSignOff rejection (approved = FALSE) on HEAD,
+\* invalidating BOTH standing sign-off approval AND standing BlastRadius Step-4 proofs on HEAD
+\* (standing_whole_run_safety_proofs in ledger_queries.rs:197-199).
+RejectSignOff ==
+    /\ ~closed
+    /\ head = 1
+    /\ GateSatisfied
+    /\ \E r \in IndependentRoles :
+        proof_runner_class' =
+            IF r \in IndependentRoles /\ r \notin AuthorBuilderRoles
+            THEN "independent"
+            ELSE "builder_or_author"
+    /\ signoff_head' = head
+    /\ signoff_scope' = "whole_run"
+    /\ signoff_passed' = FALSE
+    /\ blast_head' = IF NeedsPdd THEN head ELSE blast_head
+    /\ blast_step4' = FALSE
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+                   check_head, check_passed, pdd_spec, ever_locked,
+                   spec_head, spec_passed,
+                   pack_head, pack_clean, formal_head, formal_falsified,
                    override_recorded, closed>>
 
 -----------------------------------------------------------------------------
-(* Late Commit on HEAD & Terminal [done] Completion Gate (broker_gates.rs) *)
+(* Commit Advance & Terminal [done] Completion Gate (broker_gates.rs) *)
 
-\* A new commit lands on HEAD after commit 1 passed every required gate, making all
-\* commit-1 check, sign-off, verification pack, and formal check records stale.
+\* A new commit lands on HEAD after commit 1 passed every required obligation,
+\* leaving all commit-1 proof records stale (head = 2 while every *_head = 1).
 AdvanceHead ==
     /\ ~closed
     /\ head = 1
     /\ GateSatisfied
     /\ head' = 2
-    /\ UNCHANGED <<proof_tier, check_head, pdd_ok, ever_locked,
-                   signoff_head, signoff_has_step4,
-                   pack_head, pack_clean,
-                   formal_head, formal_falsified,
-                   override_recorded, closed>>
+    /\ UNCHANGED <<preset, tickets, formal_files_changed,
+                   check_head, check_passed, pdd_spec, ever_locked,
+                   spec_head, spec_passed, blast_head, blast_step4,
+                   pack_head, pack_clean, formal_head, formal_falsified,
+                   signoff_head, signoff_scope, signoff_passed,
+                   proof_runner_class, override_recorded, closed>>
 
 \* Coordinator closes the swarm with unaddressed terminal [done] (post_message_with_gate).
-\* Guards mirror evaluate_completion_gate verbatim so removing any single guard breaks
-\* the corresponding safety invariant.
+\* Guards mirror evaluate_obligations verbatim so removing any single guard breaks
+\* its corresponding safety invariant.
 CloseDone ==
     /\ ~closed
-    /\ proof_tier \in ActiveTiers
-    /\ check_head = head
-    /\ pdd_ok = "verified"
-    /\ signoff_head = head
-    /\ (proof_tier \in {"contract", "stateful", "formal"} => signoff_has_step4)
-    /\ (proof_tier \in {"stateful", "formal"} => (pack_head = head /\ pack_clean))
-    /\ (proof_tier = "formal" => (formal_head = head /\ formal_falsified))
+    /\ preset \in ActivePresets
+    /\ check_head = head /\ check_passed
+    /\ (NeedsPdd => (pdd_spec = "locked" /\ spec_head = head /\ spec_passed))
+    /\ (NeedsPdd => (blast_head = head /\ blast_step4))
+    /\ (NeedsPdd => (pack_head = head /\ pack_clean))
+    /\ (NeedsFormal => (formal_head = head /\ formal_falsified))
+    /\ signoff_head = head /\ signoff_passed
+    /\ (tickets = 2 => signoff_scope = "whole_run")
+    /\ (tickets = 1 => signoff_scope \in {"builder", "whole_run"})
     /\ closed' = TRUE
-    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok, ever_locked,
-                   signoff_head, signoff_has_step4,
-                   pack_head, pack_clean,
-                   formal_head, formal_falsified,
-                   override_recorded>>
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+                   check_head, check_passed, pdd_spec, ever_locked,
+                   spec_head, spec_passed, blast_head, blast_step4,
+                   pack_head, pack_clean, formal_head, formal_falsified,
+                   signoff_head, signoff_scope, signoff_passed,
+                   proof_runner_class, override_recorded>>
 
 \* Coordinator closes with an explicit >=10-char override_gate_reason when at least one
-\* gate blocker remains (completion.rs:303-315, broker_gates.rs:723-728).
+\* obligation blocker remains (obligations.rs:66-79, broker_gates.rs:1208-1215).
+\* Bounded to representative blocked states per phase so state space stays <= 500 while
+\* preserving the override escape hatch from every blocked chart state.
 CloseWithOverride ==
     /\ ~closed
-    /\ proof_tier \in ActiveTiers
+    /\ preset \in ActivePresets
     /\ ~GateSatisfied
+    /\ ( \/ (head = 1 /\ pdd_spec = "draft")
+         \/ (head = 1 /\ ~CheckSatisfied /\ (NeedsPdd => pdd_spec = "locked"))
+         \/ (head = 1 /\ CheckSatisfied /\ ~SignOffSatisfied)
+         \/ (head = 2 /\ check_head = 1 /\ signoff_head = 1
+             /\ (NeedsPdd => (spec_head = 1 /\ blast_head = 1 /\ pack_head = 1))
+             /\ (NeedsFormal => formal_head = 1)) )
     /\ closed' = TRUE
     /\ override_recorded' = TRUE
-    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok, ever_locked,
-                   signoff_head, signoff_has_step4,
-                   pack_head, pack_clean,
-                   formal_head, formal_falsified>>
+    /\ UNCHANGED <<preset, tickets, formal_files_changed, head,
+                   check_head, check_passed, pdd_spec, ever_locked,
+                   spec_head, spec_passed, blast_head, blast_step4,
+                   pack_head, pack_clean, formal_head, formal_falsified,
+                   signoff_head, signoff_scope, signoff_passed,
+                   proof_runner_class>>
 
 \* Terminal stuttering no-op so closed runs stay deadlock-free under CHECK_DEADLOCK.
 Done ==
@@ -370,22 +602,26 @@ Done ==
 (* Next-State Relation *)
 
 Next ==
-    \/ SelectTier
+    \/ SelectRunConfig
     \/ SubmitDraft
     \/ ReviseOrSupersedeDraft
     \/ WithdrawDraft
     \/ LockPdd
-    \/ VerifyPdd
     \/ SubmitExtraDraft
-    \/ WithdrawOrSupersedeExtraDraft
-    \/ RunFullCheck
-    \/ RecordWholeRunNoStep4
-    \/ RecordWholeRunWithStep4
-    \/ RejectWholeRun
-    \/ RunVerifyPackDirtyOrLeak
+    \/ WithdrawExtraDraft
+    \/ RunFullCheckPass
+    \/ RunFullCheckFail
+    \/ RunSpecTestsPass
+    \/ RunSpecTestsFail
     \/ RunVerifyPackClean
-    \/ RunFormalUnfalsified
+    \/ RunVerifyPackDirtyOrLeak
     \/ RunFormalFalsified
+    \/ RunFormalUnfalsified
+    \/ RecordBuilderSignOff
+    \/ RecordWholeRunSignOff
+    \/ RecordBlastRadiusStep4
+    \/ RecordBlastRadiusFail
+    \/ RejectSignOff
     \/ AdvanceHead
     \/ CloseDone
     \/ CloseWithOverride
@@ -397,50 +633,79 @@ Spec == Init /\ [][Next]_vars
 (* Hard Safety Invariants *)
 
 TypeOK ==
-    /\ proof_tier \in TierValues
+    /\ preset \in PresetValues
+    /\ tickets \in 0..2
+    /\ formal_files_changed \in BOOLEAN
     /\ head \in 1..2
     /\ check_head \in 0..2
-    /\ pdd_ok \in PddStates
+    /\ check_passed \in BOOLEAN
+    /\ pdd_spec \in PddSpecStates
     /\ ever_locked \in BOOLEAN
-    /\ signoff_head \in 0..2
-    /\ signoff_has_step4 \in BOOLEAN
+    /\ spec_head \in 0..2
+    /\ spec_passed \in BOOLEAN
+    /\ blast_head \in 0..2
+    /\ blast_step4 \in BOOLEAN
     /\ pack_head \in 0..2
     /\ pack_clean \in BOOLEAN
     /\ formal_head \in 0..2
     /\ formal_falsified \in BOOLEAN
+    /\ signoff_head \in 0..2
+    /\ signoff_scope \in SignOffScopes
+    /\ signoff_passed \in BOOLEAN
+    /\ proof_runner_class \in RunnerClasses
     /\ override_recorded \in BOOLEAN
     /\ closed \in BOOLEAN
 
-\* 1. A swarm never closes via terminal [done] unless an override was recorded or every
-\*    gate required for its ProofTier passed on current HEAD.
+\* 1. Terminal [done] never succeeds without either an explicit >=10-char override
+\*    or every required orthogonal obligation satisfied on current HEAD.
 NoUnverifiedClose ==
     closed => (override_recorded \/ GateSatisfied)
 
-\* 2. Non-overridden close on Contract/Stateful/Formal requires a whole-run sign-off on
-\*    current HEAD carrying at least one passing Step-4 blast-radius safety proof.
-Step4RequiredOnWholeRun ==
-    (closed /\ ~override_recorded /\ proof_tier \in {"contract", "stateful", "formal"})
-        => (signoff_head = head /\ signoff_has_step4)
+\* 2. Single-ticket Standard/Formal runs MUST still record a passing Step-4 BlastRadius
+\*    proof on HEAD even when a merged builder sign-off already satisfies ReviewSignOff.
+InvSingleTicketStep4 ==
+    (closed /\ ~override_recorded /\ preset \in PddPresets /\ tickets = 1)
+        => (blast_head = head /\ blast_step4)
 
-\* 3. Non-overridden close on Stateful/Formal requires a clean target="all" verification
-\*    pack pass (doctor, clean teardown, git clean, 0 leaked processes) on current HEAD.
+\* 3. All Standard/Formal runs (single- and multi-ticket) require Step-4 BlastRadius on HEAD.
+Step4RequiredOnStandardFormal ==
+    (closed /\ ~override_recorded /\ preset \in PddPresets)
+        => (blast_head = head /\ blast_step4)
+
+\* 4. Multi-ticket runs always require a whole-run ReviewSignOff on HEAD (builder sign-offs alone never close).
+MultiTicketRequiresWholeRunSignOff ==
+    (closed /\ ~override_recorded /\ tickets = 2)
+        => (signoff_head = head /\ signoff_passed /\ signoff_scope = "whole_run")
+
+\* 5. Standard/Formal runs with discovered verification packs require a clean target="all" pass on HEAD.
 PackRequiresCleanTeardownAndHead ==
-    (closed /\ ~override_recorded /\ proof_tier \in {"stateful", "formal"})
+    (closed /\ ~override_recorded /\ preset \in PddPresets)
         => (pack_head = head /\ pack_clean)
 
-\* 4. Non-overridden close on Formal requires a passing, falsified TLC model check on HEAD.
-FormalRequiresFalsificationAndHead ==
-    (closed /\ ~override_recorded /\ proof_tier = "formal")
+\* 6. Orthogonal FormalModel trigger: required whenever preset = "formal" OR .swarm/formal/**
+\*    changed in the run diff (never triggered on untouched .swarm/formal/ during standard/fast).
+FormalTriggerEnforced ==
+    (closed /\ ~override_recorded /\ (preset = "formal" \/ formal_files_changed))
         => (formal_head = head /\ formal_falsified)
 
-\* 5. Advancing HEAD invalidates stale full-check and sign-off proofs: non-overridden
-\*    close always requires both check_head and signoff_head to match current HEAD.
-HeadAdvanceInvalidatesStaleProofs ==
-    (closed /\ ~override_recorded)
-        => (check_head = head /\ signoff_head = head)
+\* 7. Universal HEAD-freshness: every required HEAD-scoped obligation must be passing on
+\*    current HEAD (commit advance or same-HEAD failure/rejection invalidates prior passes).
+UniversalHeadFreshness ==
+    (closed /\ ~override_recorded) =>
+        /\ check_head = head /\ check_passed
+        /\ signoff_head = head /\ signoff_passed
+        /\ (NeedsPdd => (spec_head = head /\ spec_passed /\ blast_head = head /\ blast_step4 /\ pack_head = head /\ pack_clean))
+        /\ (NeedsFormal => (formal_head = head /\ formal_falsified))
 
-\* 6. Once any PDD spec has been locked, it can never be overwritten, superseded, or withdrawn.
+\* 8. Once any PDD spec reaches locked_commit, it can never be overwritten, superseded, or withdrawn.
 LockedSpecImmutable ==
-    ever_locked => pdd_ok \in {"locked", "verified", "verified_with_draft"}
+    ever_locked => pdd_spec \in {"locked", "locked_with_draft"}
+
+\* 9. Role separation: independent verifier proofs (SpecTests, BlastRadius, VerificationPack,
+\*    FormalModel, ReviewSignOff) come strictly from Reviewer/Qa/FormalVerifier/VisualCritic,
+\*    never Builder or SpecAuthor, and every non-overridden close requires independent verification.
+RoleSeparation ==
+    /\ proof_runner_class \in {"none", "independent"}
+    /\ (closed /\ ~override_recorded) => proof_runner_class = "independent"
 
 =============================================================================

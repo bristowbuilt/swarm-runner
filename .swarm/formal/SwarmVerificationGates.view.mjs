@@ -1,4 +1,4 @@
-export const title = "swarm-runner: Milestone 1 + 2 Verification Completion Gates";
+export const title = "swarm-runner: Verification v2 Unified Ledger and Orthogonal Obligations";
 
 export const colors = {
   init: "yellow",
@@ -10,91 +10,94 @@ export const colors = {
   violation: "pink",
 };
 
-function allGatesSatisfied(v) {
-  if (v.proof_tier === "unset") return false;
-  if (v.check_head !== v.head) return false;
-  if (v.pdd_ok !== "verified") return false;
-  if (v.signoff_head !== v.head || !v.signoff_has_step4) return false;
-  if (
-    (v.proof_tier === "stateful" || v.proof_tier === "formal") &&
-    (v.pack_head !== v.head || !v.pack_clean)
-  ) {
-    return false;
+function needsPdd(v) {
+  return v.preset === "standard" || v.preset === "formal";
+}
+
+function needsFormal(v) {
+  return v.preset === "formal" || v.formal_files_changed === true;
+}
+
+function signOffSatisfied(v) {
+  if (v.signoff_head !== v.head || !v.signoff_passed) return false;
+  if (v.tickets === 2) return v.signoff_scope === "whole_run";
+  return v.signoff_scope === "builder" || v.signoff_scope === "whole_run";
+}
+
+function allObligationsSatisfied(v) {
+  if (v.preset === "unset") return false;
+  if (v.check_head !== v.head || !v.check_passed) return false;
+  if (needsPdd(v)) {
+    if (v.pdd_spec !== "locked") return false;
+    if (v.spec_head !== v.head || !v.spec_passed) return false;
+    if (v.blast_head !== v.head || !v.blast_step4) return false;
+    if (v.pack_head !== v.head || !v.pack_clean) return false;
   }
-  if (
-    v.proof_tier === "formal" &&
-    (v.formal_head !== v.head || !v.formal_falsified)
-  ) {
-    return false;
+  if (needsFormal(v)) {
+    if (v.formal_head !== v.head || !v.formal_falsified) return false;
   }
-  return true;
+  return signOffSatisfied(v);
 }
 
 export function state(v) {
   if (
     v.ever_locked &&
-    !(
-      v.pdd_ok === "locked" ||
-      v.pdd_ok === "verified" ||
-      v.pdd_ok === "verified_with_draft"
-    )
+    !(v.pdd_spec === "locked" || v.pdd_spec === "locked_with_draft")
   ) {
     return "Violation: locked PDD spec removed";
   }
 
-  if (v.proof_tier === "unset") {
-    return "Awaiting tier selection";
+  if (v.proof_runner_class === "builder_or_author") {
+    return "Violation: builder/author recorded independent proof";
+  }
+
+  if (v.preset === "unset") {
+    return "Awaiting preset and config";
   }
 
   if (v.closed) {
     if (v.override_recorded) {
       return "Closed (override recorded)";
     }
-    if (allGatesSatisfied(v)) {
-      return "Closed (all gates verified)";
+    if (allObligationsSatisfied(v) && v.proof_runner_class === "independent") {
+      return "Closed (all obligations verified)";
     }
-    // Distinct violation states so broken variants never merge into mayBreak.
-    if (v.check_head !== v.head || v.signoff_head !== v.head) {
-      return "Unverified close (stale HEAD proof)";
+    // Distinct violation states so broken variants never collapse into mayBreak.
+    if (v.proof_runner_class !== "independent") {
+      return "Unverified close (role separation violated)";
     }
-    if (!v.signoff_has_step4) {
-      return "Unverified close (missing Step-4 proof)";
+    if (needsPdd(v) && v.pdd_spec !== "locked") {
+      return "Unverified close (unlocked zombie PDD draft)";
     }
-    if (
-      (v.proof_tier === "stateful" || v.proof_tier === "formal") &&
-      (v.pack_head !== v.head || !v.pack_clean)
-    ) {
+    if (needsPdd(v) && (v.blast_head !== v.head || !v.blast_step4)) {
+      return "Unverified close (missing Step-4 blast-radius proof)";
+    }
+    if (v.tickets === 2 && v.signoff_scope !== "whole_run") {
+      return "Unverified close (multi-ticket missing whole-run sign-off)";
+    }
+    if (needsPdd(v) && (v.pack_head !== v.head || !v.pack_clean)) {
       return "Unverified close (pack unclean or stale)";
     }
-    if (
-      v.proof_tier === "formal" &&
-      (v.formal_head !== v.head || !v.formal_falsified)
-    ) {
-      return "Unverified close (formal unfalsified or stale)";
+    if (needsFormal(v) && (v.formal_head !== v.head || !v.formal_falsified)) {
+      return "Unverified close (formal trigger unsatisfied)";
     }
-    return "Unverified close (PDD unverified or draft unlocked)";
+    return "Unverified close (stale or failed HEAD proof)";
   }
 
-  if (v.pdd_ok === "none" || v.pdd_ok === "draft") {
+  if (needsPdd(v) && (v.pdd_spec === "none" || v.pdd_spec === "draft")) {
     return "Spec draft (PDD unlocked)";
-  }
-  if (v.pdd_ok === "locked") {
-    return "Spec locked (PDD unverified)";
   }
 
   if (v.head === 1) {
-    if (v.check_head < 1) {
+    if (v.check_head !== 1 || !v.check_passed) {
       return "Commit 1: full check pending";
     }
-    if (v.pdd_ok === "verified_with_draft") {
-      return "Commit 1: proofs incomplete";
-    }
-    return allGatesSatisfied(v)
+    return allObligationsSatisfied(v)
       ? "Commit 1: ready to close"
-      : "Commit 1: proofs incomplete";
+      : "Commit 1: obligations incomplete";
   }
 
-  return allGatesSatisfied(v)
+  return allObligationsSatisfied(v)
     ? "Commit 2: ready to close"
     : "Commit 2: stale proofs on new HEAD";
 }
@@ -102,24 +105,21 @@ export function state(v) {
 export function group(v) {
   if (
     v.ever_locked &&
-    !(
-      v.pdd_ok === "locked" ||
-      v.pdd_ok === "verified" ||
-      v.pdd_ok === "verified_with_draft"
-    )
+    !(v.pdd_spec === "locked" || v.pdd_spec === "locked_with_draft")
   ) {
     return "violation";
   }
-  if (v.proof_tier === "unset") return "init";
+  if (v.proof_runner_class === "builder_or_author") {
+    return "violation";
+  }
+  if (v.preset === "unset") return "init";
   if (v.closed) {
     if (v.override_recorded) return "override";
-    return allGatesSatisfied(v) ? "verified" : "violation";
+    return allObligationsSatisfied(v) && v.proof_runner_class === "independent"
+      ? "verified"
+      : "violation";
   }
-  if (
-    v.pdd_ok === "none" ||
-    v.pdd_ok === "draft" ||
-    v.pdd_ok === "locked"
-  ) {
+  if (needsPdd(v) && (v.pdd_spec === "none" || v.pdd_spec === "draft")) {
     return "spec";
   }
   return v.head === 1 ? "commit1" : "commit2";
@@ -127,8 +127,10 @@ export function group(v) {
 
 export function step(action, from, to) {
   switch (action) {
-    case "SelectTier":
-      return "select proof tier (contract / stateful / formal)";
+    case "SelectRunConfig":
+      return needsPdd(to)
+        ? "select standard or formal preset"
+        : "select fast preset";
     case "SubmitDraft":
       return "submit unlocked PDD draft";
     case "ReviseOrSupersedeDraft":
@@ -137,66 +139,51 @@ export function step(action, from, to) {
       return "withdraw unlocked PDD draft";
     case "LockPdd":
       return "lock PDD spec";
-    case "VerifyPdd":
-      if (allGatesSatisfied(to)) {
-        return "verify PDD L1/L3 [all commit-1 proofs already pass]";
-      }
-      if (to.check_head === 1) {
-        return "verify PDD L1/L3 [full check already passed]";
-      }
-      return "verify PDD L1/L3";
     case "SubmitExtraDraft":
-      return "incomplete or unclean re-run or unlocked draft blocks close";
-    case "WithdrawOrSupersedeExtraDraft":
-      return "final required proof passes on HEAD";
-    case "RunFullCheck":
-      if (from.head === 2 && allGatesSatisfied(to)) {
-        return "all required proofs re-verified on new HEAD";
+      return "failure, rejection, or unlocked draft invalidates proof";
+    case "WithdrawExtraDraft":
+      return "final required obligation passes on HEAD";
+    case "RunFullCheckPass":
+      if (from.head === 2 && allObligationsSatisfied(to)) {
+        return "all required obligations re-verified on new HEAD";
+      }
+      if (from.head === 1 && allObligationsSatisfied(to)) {
+        return "full check passes on HEAD [all other obligations pass]";
       }
       return "full check passes on HEAD";
-    case "RecordWholeRunWithStep4":
-      if (allGatesSatisfied(to)) {
-        return from.head === 1
-          ? "final required proof passes on HEAD"
-          : "all required proofs re-verified on new HEAD";
-      }
-      return "whole-run sign-off passes with Step-4 proof";
+    case "RunFullCheckFail":
+      return "full check fails on HEAD";
+    case "RunSpecTestsPass":
     case "RunVerifyPackClean":
-      if (allGatesSatisfied(to)) {
-        return from.head === 1
-          ? "final required proof passes on HEAD"
-          : "all required proofs re-verified on new HEAD";
-      }
-      return "verification pack passes cleanly on HEAD";
     case "RunFormalFalsified":
-      if (allGatesSatisfied(to)) {
+    case "RecordBuilderSignOff":
+    case "RecordWholeRunSignOff":
+    case "RecordBlastRadiusStep4":
+      if (allObligationsSatisfied(to)) {
         return from.head === 1
-          ? "final required proof passes on HEAD"
-          : "all required proofs re-verified on new HEAD";
+          ? "final required obligation passes on HEAD"
+          : "all required obligations re-verified on new HEAD";
       }
-      return "formal TLC check passes and falsifies broken variant";
-    case "RecordWholeRunNoStep4":
-      if (allGatesSatisfied(from)) {
-        return "incomplete or unclean re-run or unlocked draft blocks close";
-      }
-      return "whole-run sign-off recorded without Step-4 proof";
-    case "RejectWholeRun":
-      if (allGatesSatisfied(from)) {
-        return "incomplete or unclean re-run or unlocked draft blocks close";
-      }
-      return "whole-run rejection resets standing proofs";
+      return action === "RunSpecTestsPass"
+        ? "spec tests pass on HEAD"
+        : action === "RunVerifyPackClean"
+          ? "verification pack passes cleanly on HEAD"
+          : action === "RunFormalFalsified"
+            ? "formal TLC check passes and falsifies broken variant"
+            : action === "RecordBlastRadiusStep4"
+              ? "Step-4 blast-radius proof passes on HEAD"
+              : "independent sign-off passes on HEAD";
+    case "RunSpecTestsFail":
     case "RunVerifyPackDirtyOrLeak":
-      if (allGatesSatisfied(from)) {
-        return "incomplete or unclean re-run or unlocked draft blocks close";
-      }
-      return "verification pack runs dirty or leaks processes";
     case "RunFormalUnfalsified":
-      if (allGatesSatisfied(from)) {
-        return "incomplete or unclean re-run or unlocked draft blocks close";
+    case "RecordBlastRadiusFail":
+    case "RejectSignOff":
+      if (allObligationsSatisfied(from)) {
+        return "failure, rejection, or unlocked draft invalidates proof";
       }
-      return "formal TLC check runs without falsification";
+      return "proof fails or rejected on HEAD";
     case "AdvanceHead":
-      return "new commit lands on HEAD (proofs stale)";
+      return "new commit lands on HEAD (all proofs stale)";
     case "CloseDone":
       return "close swarm [done]";
     case "CloseWithOverride":
