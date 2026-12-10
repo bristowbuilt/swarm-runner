@@ -153,6 +153,7 @@ mod tests {
             locked_decisions: vec!["Verify `src/adapters/broker_gates.rs:120-135` stays atomic.".to_owned()],
             proof_tier: ProofTier::Standard,
             workflow_mode: WorkflowMode::Standard,
+            benchmark_required: false,
             status: BriefStatus::Pending,
             launched_run_id: None,
             created_at_utc: "2026-12-08T00:00:00Z".to_owned(),

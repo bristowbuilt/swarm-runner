@@ -1,6 +1,7 @@
 //! Surface-specific obligation evaluators: blast radius, verification packs, visual QA,
 //! formal TLC models, independent sign-offs, and unreviewed commits.
 
+use crate::core::benchmark::{MIN_BENCHMARK_TRIALS, evaluate_benchmark_runs};
 use crate::core::formal::{FormalCheckRun, evaluate_formal_runs};
 use crate::core::types::ProofTier;
 use crate::core::verify_pack::evaluate_pack_runs;
@@ -320,6 +321,95 @@ pub(super) fn eval_formal(
     });
     Some(Obligation::simple(
         ProofKind::FormalModel,
+        ID,
+        LABEL,
+        true,
+        ob_status,
+        trig,
+        detail,
+    ))
+}
+
+pub(super) fn eval_benchmark(
+    ctx: &CompletionGateContext<'_>,
+    blockers: &mut Vec<GateBlocker>,
+) -> Option<Obligation> {
+    const ID: &str = "benchmark";
+    const LABEL: &str = "Performance Benchmark";
+    let required = ctx.bench_files_changed || ctx.benchmark_opt_in;
+    let runs = ctx.ledger.benchmark_runs();
+    if !required && runs.is_empty() {
+        return None;
+    }
+
+    if !required {
+        let latest_run = runs.last()?;
+        if !latest_run.satisfies_gate(ctx.current_head_sha) {
+            return None;
+        }
+        let latest_rec = ctx.ledger.proofs.iter().rev().find(|r| {
+            r.kind == ProofKind::Benchmark
+                && r.benchmark_run()
+                    .is_some_and(|run| run.satisfies_gate(ctx.current_head_sha))
+        });
+        return Some(Obligation::with_record(
+            ProofKind::Benchmark,
+            ID,
+            LABEL,
+            false,
+            ObligationStatus::Pass,
+            "optional benchmark passed on HEAD",
+            latest_run.summary.clone(),
+            latest_rec,
+        ));
+    }
+
+    let trig = match (ctx.bench_files_changed, ctx.benchmark_opt_in) {
+        (true, true) => ".swarm/bench/** files changed and benchmark gate enabled",
+        (true, false) => ".swarm/bench/** files changed in run diff",
+        (false, true) => "benchmark gate enabled (project.benchmarks or run benchmark_required)",
+        (false, false) => "optional benchmark recorded",
+    };
+    let status = evaluate_benchmark_runs(ctx.discovered_benchmarks, &runs, ctx.current_head_sha);
+    if status.passed {
+        let latest = ctx.ledger.proofs.iter().rev().find(|r| {
+            r.kind == ProofKind::Benchmark
+                && r.benchmark_run()
+                    .is_some_and(|run| run.satisfies_gate(ctx.current_head_sha))
+        });
+        return Some(Obligation::with_record(
+            ProofKind::Benchmark,
+            ID,
+            LABEL,
+            true,
+            ObligationStatus::Pass,
+            trig,
+            status.detail,
+            latest,
+        ));
+    }
+
+    let ob_status = if runs.iter().any(|r| {
+        matches_head(r.head_sha.as_deref(), ctx.current_head_sha)
+            && !r.satisfies_gate(ctx.current_head_sha)
+    }) {
+        ObligationStatus::Failed
+    } else if runs.iter().any(|r| r.satisfies_gate(None)) {
+        ObligationStatus::Stale
+    } else {
+        ObligationStatus::Pending
+    };
+    let detail = format!(
+        "{} An independent @qa or verifier (distinct from @builder) must run `run_benchmark` on HEAD with >= {MIN_BENCHMARK_TRIALS} trials, 0 errors, no regression, clean teardown/git, and a complete Explain-the-Number note (`workload`, `dominant_limiter`, `measurement_hygiene`).",
+        status.detail
+    );
+    blockers.push(GateBlocker {
+        code: "benchmark_required".to_owned(),
+        title: "Performance benchmark verification not satisfied".to_owned(),
+        detail: detail.clone(),
+    });
+    Some(Obligation::simple(
+        ProofKind::Benchmark,
         ID,
         LABEL,
         true,

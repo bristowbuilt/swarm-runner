@@ -1,6 +1,7 @@
 mod cards;
 mod design_check;
 mod escalations;
+mod levers;
 
 use std::fs;
 use std::path::PathBuf;
@@ -18,9 +19,9 @@ use crate::adapters::hub::types::{
 use crate::adapters::providers::resolve_effective_models_config;
 use crate::adapters::secrets::redact_with_vault_secrets;
 use crate::core::advisor::{
-    DEFAULT_ADVISOR_MEMORY, DEFAULT_USER_MEMORY, InterviewCard, compose_advisor_boot_context,
-    decode_base64, validate_advisor_message_submission, validate_attachment_id,
-    validate_image_attachment,
+    DEFAULT_ADVISOR_MEMORY, DEFAULT_USER_MEMORY, InterviewCard,
+    compose_advisor_boot_context_with_levers, decode_base64, validate_advisor_message_submission,
+    validate_attachment_id, validate_image_attachment,
 };
 use crate::core::types::{MemberName, RoleId};
 
@@ -219,13 +220,15 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         let active_summary = self
             .active_swarm(&repo.id)
             .map(|a| format!("Run `{}` (`{}`) is currently running.", a.run_id, a.title));
-        let system_prompt = compose_advisor_boot_context(
+        let repo_levers = levers::discover_repo_levers(&repo_path);
+        let system_prompt = compose_advisor_boot_context_with_levers(
             &repo.name,
             &repo.path,
             &user_md,
             &advisor_md,
             &recent_runs,
             active_summary.as_deref(),
+            &repo_levers,
         );
         let token = self
             .advisor_token(&repo.id)

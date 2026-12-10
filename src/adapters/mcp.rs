@@ -98,6 +98,7 @@ struct BoardVerificationProjection {
     safety_proofs: Vec<Value>,
     verification_packs: Vec<crate::core::verify_pack::VerificationPackRun>,
     formal_checks: Vec<crate::core::formal::FormalCheckRun>,
+    benchmarks: Vec<crate::core::benchmark::BenchmarkRun>,
     visual_qa_passed: bool,
     visual_qa_screenshots: Vec<String>,
     full_check_passes: Vec<String>,
@@ -151,6 +152,9 @@ fn project_board_verification(
     let formal_checks = verification
         .map(crate::core::completion::VerificationLedger::formal_check_runs)
         .unwrap_or_default();
+    let benchmarks = verification
+        .map(crate::core::completion::VerificationLedger::benchmark_runs)
+        .unwrap_or_default();
     let visual_qa_passed = verification
         .is_some_and(crate::core::completion::VerificationLedger::latest_visual_qa_passed);
     let visual_qa_screenshots = verification
@@ -187,6 +191,7 @@ fn project_board_verification(
             "safety_proofs": &safety_proofs,
             "verification_packs": &verification_packs,
             "formal_checks": &formal_checks,
+            "benchmarks": &benchmarks,
             "visual_qa_passed": visual_qa_passed,
             "visual_qa_screenshots": &visual_qa_screenshots,
             "full_check_passes": &full_check_passes,
@@ -199,6 +204,7 @@ fn project_board_verification(
         safety_proofs,
         verification_packs,
         formal_checks,
+        benchmarks,
         visual_qa_passed,
         visual_qa_screenshots,
         full_check_passes,
@@ -214,53 +220,41 @@ async fn board_snapshot_handler(
         tracing::error!(%err, "board snapshot failed");
         StatusCode::INTERNAL_SERVER_ERROR
     };
-    let members = state.broker.list_members().map_err(internal)?;
-    let channels = state.broker.list_channels().map_err(internal)?;
-    // The newest posts, so a long run's history ends at now; viewing marks nothing read.
-    // ponytail: 500 posts at most; page through older ones if a run's history needs more.
-    let posts = state.broker.latest_posts(500).map_err(internal)?;
-    let specs = state.broker.list_pdd_specs().map_err(internal)?;
-    let title = state.broker.get_title().ok().flatten();
+    let snap = state.broker.board_snapshot_data().map_err(internal)?;
     let stall = state.broker.check_stall().ok();
     let activity = state.broker.activity_snapshot();
-    let workflow_mode = state.broker.get_workflow_mode().ok();
-    let proof_tier = state.broker.get_proof_tier().ok();
-    let head_sha = state.broker.current_head_sha();
-    let completion_gate = state.broker.evaluate_completion_gate(None).ok();
-    let obligations = completion_gate
-        .as_ref()
-        .map(|g| g.obligations.clone())
-        .unwrap_or_default();
-    let verification = state.broker.get_verification_ledger().ok();
-    let proj = project_board_verification(head_sha.as_deref(), &obligations, verification.as_ref());
+    let obligations = snap.completion_gate.obligations.clone();
+    let proj =
+        project_board_verification(snap.head_sha.as_deref(), &obligations, Some(&snap.ledger));
 
     Ok(Json(json!({
-        "title": title,
+        "title": snap.title,
         "stall": stall,
-        "workflow_mode": workflow_mode,
-        "proof_tier": proof_tier,
-        "head_sha": head_sha,
+        "workflow_mode": snap.workflow_mode,
+        "proof_tier": snap.proof_tier,
+        "head_sha": snap.head_sha,
         "obligations": obligations,
         "proofs": proj.proofs,
-        "completion_gate": completion_gate,
+        "completion_gate": snap.completion_gate,
         "verification": proj.verification_view,
         "qa_sign_offs": proj.qa_sign_offs,
         "safety_proofs": proj.safety_proofs,
         "verification_packs": proj.verification_packs,
         "formal_checks": proj.formal_checks,
+        "benchmarks": proj.benchmarks,
         "visual_qa_passed": proj.visual_qa_passed,
         "visual_qa_screenshots": proj.visual_qa_screenshots,
         "full_check_passes": proj.full_check_passes,
         "last_full_check_head_sha": proj.last_full_check_head_sha,
-        "members": members,
-        "channels": channels.into_iter().map(|c| json!({
+        "members": snap.members,
+        "channels": snap.channels.into_iter().map(|c| json!({
             "name": c.name,
             "topic": c.topic,
             "creator": c.creator,
             "archived": c.archived,
         })).collect::<Vec<_>>(),
-        "posts": posts,
-        "pdd_specs": specs,
+        "posts": snap.posts,
+        "pdd_specs": snap.specs,
         "activity": activity,
     })))
 }
@@ -362,6 +356,9 @@ async fn dispatch_tool_call(
             }),
             "run_formal_check" => {
                 off_the_async_threads(|| mcp_verify::handle_run_formal_check(broker, actor, &args))
+            }
+            "run_benchmark" => {
+                off_the_async_threads(|| mcp_verify::handle_run_benchmark(broker, actor, &args))
             }
             "escalate" => mcp_escalate::handle_escalate(broker, actor, &args),
             "request_design_check" => {
@@ -649,6 +646,10 @@ fn refuse_scout_tool(
         "run_formal_check" => (
             "run_formal_check",
             "a scout is read-only and cannot run or record formal checks; ask the coordinator for a formal-verifier or reviewer role",
+        ),
+        "run_benchmark" => (
+            "run_benchmark",
+            "a scout is read-only and cannot run or record benchmarks; ask the coordinator for a QA or verifier role",
         ),
         "request_design_check" => (
             "request_design_check",
@@ -971,6 +972,7 @@ fn tool_descriptors() -> Vec<Value> {
         mcp_qa::run_visual_qa_tool_descriptor(),
         mcp_verify::run_verification_pack_tool_descriptor(),
         mcp_verify::run_formal_check_tool_descriptor(),
+        mcp_verify::run_benchmark_tool_descriptor(),
         mcp_escalate::escalate_tool_descriptor(),
         mcp_escalate::request_design_check_tool_descriptor(),
         json!({
@@ -1198,6 +1200,22 @@ mod schema_tests {
             assert!(
                 formal.get(key).is_some(),
                 "run_formal_check schema missing {key}"
+            );
+        }
+        let bench = tools.iter().find(|t| t["name"] == "run_benchmark").map_or(
+            &serde_json::Value::Null,
+            |t| &t["inputSchema"]["properties"],
+        );
+        for key in [
+            "bench",
+            "bench_name",
+            "trials",
+            "baseline_path",
+            "max_regression_pct",
+        ] {
+            assert!(
+                bench.get(key).is_some(),
+                "run_benchmark schema missing {key}"
             );
         }
     }

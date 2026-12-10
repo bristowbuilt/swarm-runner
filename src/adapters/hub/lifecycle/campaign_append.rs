@@ -79,6 +79,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             &live_tickets,
             existing_plan.as_ref(),
             &campaign_ticket,
+            brief.benchmark_required,
             &lifecycle_guard,
         )?;
         drop(lifecycle_guard);
@@ -141,6 +142,7 @@ fn persist_added_ticket(
     live_tickets: &[Ticket],
     existing_plan: Option<&SwarmPlan>,
     campaign_ticket: &CampaignTicket,
+    benchmark_required: bool,
     lifecycle_guard: &MutexGuard<'_, ()>,
 ) -> Result<(Vec<Ticket>, BriefProposal, Seq), HubError> {
     let broker = &active.broker;
@@ -171,9 +173,20 @@ fn persist_added_ticket(
         }
     };
 
+    let prev_benchmark_required = broker.get_benchmark_required()?;
+    if benchmark_required && !prev_benchmark_required {
+        broker.set_benchmark_required(true)?;
+    }
+    let rollback_bench = || {
+        if benchmark_required && !prev_benchmark_required {
+            let _ = broker.set_benchmark_required(prev_benchmark_required);
+        }
+    };
+
     let updated_tickets = broker
         .append_ticket(campaign_ticket.to_run_ticket())
         .map_err(|err| {
+            rollback_bench();
             rollback_plan();
             match err {
                 crate::adapters::broker::BrokerError::Core(
@@ -190,6 +203,7 @@ fn persist_added_ticket(
         Ok(b) => b,
         Err(err) => {
             let _ = broker.set_tickets(live_tickets);
+            rollback_bench();
             rollback_plan();
             return Err(err);
         }

@@ -69,6 +69,7 @@ pub(crate) fn make_brief(
         locked_decisions: decisions,
         proof_tier: tier,
         workflow_mode: mode,
+        benchmark_required: false,
         status,
         launched_run_id: None,
         created_at_utc: "2026-12-08T00:00:00Z".to_owned(),

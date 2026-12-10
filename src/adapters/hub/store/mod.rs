@@ -329,6 +329,12 @@ fn init_advisor_schema(conn: &Connection) -> Result<(), HubError> {
     )?;
     ensure_column_exists(
         conn,
+        "brief_proposals",
+        "benchmark_required",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column_exists(
+        conn,
         "run_records",
         "workflow_mode",
         "TEXT NOT NULL DEFAULT '\"standard\"'",

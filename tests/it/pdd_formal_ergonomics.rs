@@ -750,6 +750,9 @@ fn completion_gate_remediation_hints_name_formal_verifier_seam_reviewer_and_with
         min_mutation_kill_rate: None,
         unreviewed_commits: &[],
         discovered_verification_packs: &[],
+        bench_files_changed: false,
+        benchmark_opt_in: false,
+        discovered_benchmarks: &[],
     });
     let blocker = |code: &str| {
         gate.blockers

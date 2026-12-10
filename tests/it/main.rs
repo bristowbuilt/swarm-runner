@@ -47,6 +47,7 @@ mod pdd_integrations_core;
 mod pdd_invariants;
 mod pdd_launchd_service;
 mod pdd_linear_integration;
+mod pdd_m3_m4_bench_advisor_perf;
 mod pdd_mechanic_ux;
 mod pdd_pstack_verification;
 mod pdd_release_update;

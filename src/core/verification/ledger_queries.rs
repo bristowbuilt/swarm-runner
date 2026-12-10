@@ -1,5 +1,6 @@
 //! Query and standing-proof helpers over [`VerificationLedger`].
 
+use crate::core::benchmark::BenchmarkRun;
 use crate::core::check_mode::CheckMode;
 use crate::core::formal::FormalCheckRun;
 use crate::core::types::{MemberName, RoleId};
@@ -13,7 +14,7 @@ impl VerificationLedger {
         let kind = record.kind;
         let cap = match kind {
             ProofKind::FullCheck => 64,
-            ProofKind::VerificationPack | ProofKind::FormalModel => 32,
+            ProofKind::VerificationPack | ProofKind::FormalModel | ProofKind::Benchmark => 32,
             ProofKind::SpecTests
             | ProofKind::BlastRadius
             | ProofKind::VisualQa
@@ -114,6 +115,15 @@ impl VerificationLedger {
         self.proofs
             .iter()
             .filter_map(ProofRecord::formal_check)
+            .cloned()
+            .collect()
+    }
+
+    /// All persisted benchmark runs in chronological order.
+    pub fn benchmark_runs(&self) -> Vec<BenchmarkRun> {
+        self.proofs
+            .iter()
+            .filter_map(ProofRecord::benchmark_run)
             .cloned()
             .collect()
     }

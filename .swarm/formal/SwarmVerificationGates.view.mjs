@@ -18,6 +18,10 @@ function needsFormal(v) {
   return v.preset === "formal" || v.formal_files_changed === true;
 }
 
+function needsBenchmark(v) {
+  return v.bench_triggered === true;
+}
+
 function signOffSatisfied(v) {
   if (v.signoff_head !== v.head || !v.signoff_passed) return false;
   if (v.tickets === 2) return v.signoff_scope === "whole_run";
@@ -35,6 +39,9 @@ function allObligationsSatisfied(v) {
   }
   if (needsFormal(v)) {
     if (v.formal_head !== v.head || !v.formal_falsified) return false;
+  }
+  if (needsBenchmark(v)) {
+    if (v.bench_head !== v.head || !v.bench_clean) return false;
   }
   return signOffSatisfied(v);
 }
@@ -80,6 +87,9 @@ export function state(v) {
     }
     if (needsFormal(v) && (v.formal_head !== v.head || !v.formal_falsified)) {
       return "Unverified close (formal trigger unsatisfied)";
+    }
+    if (needsBenchmark(v) && (v.bench_head !== v.head || !v.bench_clean)) {
+      return "Unverified close (benchmark trigger unsatisfied)";
     }
     return "Unverified close (stale or failed HEAD proof)";
   }
@@ -156,6 +166,7 @@ export function step(action, from, to) {
     case "RunSpecTestsPass":
     case "RunVerifyPackClean":
     case "RunFormalFalsified":
+    case "RunBenchmarkPass":
     case "RecordBuilderSignOff":
     case "RecordWholeRunSignOff":
     case "RecordBlastRadiusStep4":
@@ -170,12 +181,15 @@ export function step(action, from, to) {
           ? "verification pack passes cleanly on HEAD"
           : action === "RunFormalFalsified"
             ? "formal TLC check passes and falsifies broken variant"
-            : action === "RecordBlastRadiusStep4"
-              ? "Step-4 blast-radius proof passes on HEAD"
-              : "independent sign-off passes on HEAD";
+            : action === "RunBenchmarkPass"
+              ? "benchmark passes cleanly on HEAD"
+              : action === "RecordBlastRadiusStep4"
+                ? "Step-4 blast-radius proof passes on HEAD"
+                : "independent sign-off passes on HEAD";
     case "RunSpecTestsFail":
     case "RunVerifyPackDirtyOrLeak":
     case "RunFormalUnfalsified":
+    case "RunBenchmarkFail":
     case "RecordBlastRadiusFail":
     case "RejectSignOff":
       if (allObligationsSatisfied(from)) {

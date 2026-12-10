@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -107,50 +107,17 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         );
         let repo_path = PathBuf::from(&repo.path);
         let run_dir = repo_path.join(".swarm").join("runs").join(&run_id);
-        let workflow_mode = campaign.workflow_mode();
 
         let setup_res: Result<(Arc<SwarmBroker>, String, RunRecord, Vec<BriefProposal>), HubError> =
-            (|| {
-                let (broker, coord_token) =
-                    SwarmBroker::open_for_hub(repo_path.clone(), run_dir.clone(), &self.hub_home)?;
-                broker.set_proof_tier(campaign.proof_tier)?;
-                broker.set_workflow_mode(workflow_mode)?;
-                let coordinator = MemberName::coordinator();
-                broker.set_title(&coordinator, &campaign.title)?;
-                for ticket in &campaign.tickets {
-                    broker.create_channel(&coordinator, &ticket.channel, &ticket.title)?;
-                }
-                broker.set_tickets(&campaign.run_tickets())?;
-                let initial_plan = build_campaign_initial_plan(campaign);
-                broker.set_plan(&coordinator, initial_plan)?;
-                let broker = Arc::new(broker);
-
-                let started_at_utc = Utc::now().to_rfc3339();
-                let gh_binding = store.get_repo_integrations().ok().and_then(|c| c.github);
-                let effective_goal = super::github_pr::augment_goal_for_pr_per_swarm(
-                    &campaign.composed_goal,
-                    gh_binding.as_ref(),
-                    &run_id,
-                    &campaign.title,
-                );
-                let rec = RunRecord {
-                    run_id: run_id.clone(),
-                    title: campaign.title.clone(),
-                    goal: effective_goal,
-                    run_dir: run_dir.to_string_lossy().into_owned(),
-                    proof_tier: campaign.proof_tier,
-                    workflow_mode,
-                    status: "running".to_owned(),
-                    started_at_utc,
-                    finished_at_utc: None,
-                    summary: String::new(),
-                };
-                let updated_briefs = store.record_campaign_launch(&rec, briefs)?;
-                for brief in briefs {
-                    super::github_pr::attach_run_to_brief_issue_link(store, &brief.id, &run_id);
-                }
-                Ok((broker, coord_token, rec, updated_briefs))
-            })();
+            prepare_campaign_broker(
+                &repo_path,
+                &run_dir,
+                &self.hub_home,
+                &run_id,
+                briefs,
+                campaign,
+                store,
+            );
 
         let (broker, coord_token, rec, updated_briefs) = setup_res.inspect_err(|_| {
             let _ = fs::remove_dir_all(&run_dir);
@@ -201,6 +168,59 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         );
         Ok(rec)
     }
+}
+
+fn prepare_campaign_broker(
+    repo_path: &Path,
+    run_dir: &Path,
+    hub_home: &Path,
+    run_id: &str,
+    briefs: &[BriefProposal],
+    campaign: &ValidatedCampaign,
+    store: &AdvisorStore,
+) -> Result<(Arc<SwarmBroker>, String, RunRecord, Vec<BriefProposal>), HubError> {
+    let workflow_mode = campaign.workflow_mode();
+    let (broker, coord_token) =
+        SwarmBroker::open_for_hub(repo_path.to_path_buf(), run_dir.to_path_buf(), hub_home)?;
+    broker.set_proof_tier(campaign.proof_tier)?;
+    broker.set_workflow_mode(workflow_mode)?;
+    if briefs.iter().any(|b| b.benchmark_required) {
+        broker.set_benchmark_required(true)?;
+    }
+    let coordinator = MemberName::coordinator();
+    broker.set_title(&coordinator, &campaign.title)?;
+    for ticket in &campaign.tickets {
+        broker.create_channel(&coordinator, &ticket.channel, &ticket.title)?;
+    }
+    broker.set_tickets(&campaign.run_tickets())?;
+    broker.set_plan(&coordinator, build_campaign_initial_plan(campaign))?;
+    let broker = Arc::new(broker);
+
+    let started_at_utc = Utc::now().to_rfc3339();
+    let gh_binding = store.get_repo_integrations().ok().and_then(|c| c.github);
+    let effective_goal = super::github_pr::augment_goal_for_pr_per_swarm(
+        &campaign.composed_goal,
+        gh_binding.as_ref(),
+        run_id,
+        &campaign.title,
+    );
+    let rec = RunRecord {
+        run_id: run_id.to_owned(),
+        title: campaign.title.clone(),
+        goal: effective_goal,
+        run_dir: run_dir.to_string_lossy().into_owned(),
+        proof_tier: campaign.proof_tier,
+        workflow_mode,
+        status: "running".to_owned(),
+        started_at_utc,
+        finished_at_utc: None,
+        summary: String::new(),
+    };
+    let updated_briefs = store.record_campaign_launch(&rec, briefs)?;
+    for brief in briefs {
+        super::github_pr::attach_run_to_brief_issue_link(store, &brief.id, run_id);
+    }
+    Ok((broker, coord_token, rec, updated_briefs))
 }
 
 pub(super) fn spawn_linear_launch_sync<E: TurnExecutor + 'static>(
@@ -327,7 +347,6 @@ fn build_campaign_initial_plan(campaign: &ValidatedCampaign) -> SwarmPlan {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
     use std::process::Command;
     use std::sync::atomic::Ordering;
 

@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::Utc;
@@ -7,8 +8,9 @@ use crate::adapters::broker::{BrokerError, MergeReport, SwarmBroker};
 use crate::adapters::config::CacheConfig;
 use crate::adapters::git;
 use crate::adapters::jigs::{CheckStatus, check_timeout, run_shell_within_limit};
-use crate::adapters::store::BoardStore;
+use crate::adapters::store::{BoardStore, ChannelInfo};
 use crate::adapters::worktree_cache;
+use crate::core::benchmark::BenchmarkRun;
 use crate::core::board::{BoardPost, MemberRecord};
 use crate::core::check_mode::CheckMode;
 use crate::core::completion::{
@@ -28,12 +30,61 @@ use crate::core::verify_pack::VerificationPackRun;
 const LEDGER_META_KEY: &str = "verification_ledger";
 const TICKETS_META_KEY: &str = "tickets";
 const WORKFLOW_MODE_META_KEY: &str = "workflow_mode";
+const BENCHMARK_REQUIRED_META_KEY: &str = "benchmark_required";
 
 /// Legacy `pdd{action:"record_verification"}` shim arguments mapped onto Verification v2 proofs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LegacyPddVerificationArgs {
     pub l1_pass: Option<bool>,
     pub mutation_kill_rate_pct: Option<u8>,
+}
+
+struct GateStoreSnapshot {
+    workflow_mode: WorkflowMode,
+    proof_tier: ProofTier,
+    ledger: VerificationLedger,
+    specs: Vec<PddSpec>,
+    members: Vec<MemberRecord>,
+    base_sha: Option<String>,
+    tickets: Vec<Ticket>,
+    benchmark_required: bool,
+}
+
+/// All SQLite + git gate fields needed by `GET /board`, collected with minimal locks and git calls.
+pub(crate) struct BoardSnapshotData {
+    pub(crate) members: Vec<MemberRecord>,
+    pub(crate) channels: Vec<ChannelInfo>,
+    pub(crate) posts: Vec<BoardPost>,
+    pub(crate) specs: Vec<PddSpec>,
+    pub(crate) title: Option<String>,
+    pub(crate) workflow_mode: WorkflowMode,
+    pub(crate) proof_tier: ProofTier,
+    pub(crate) ledger: VerificationLedger,
+    pub(crate) head_sha: Option<String>,
+    pub(crate) completion_gate: CompletionGateResult,
+}
+
+fn resolve_builder_tip(
+    ws: &Path,
+    canon_root: &Path,
+    root_head: Option<&str>,
+    wt_heads: Option<&BTreeMap<PathBuf, Option<String>>>,
+) -> Option<String> {
+    if !ws.is_dir() {
+        return None;
+    }
+    let canon_ws = crate::adapters::platform::canonicalize(ws).ok();
+    if canon_ws.as_deref() == Some(canon_root)
+        && let Some(sha) = root_head
+    {
+        return Some(sha.to_owned());
+    }
+    if let (Some(map), Some(cws)) = (wt_heads, &canon_ws)
+        && let Some(entry) = map.get(cws)
+    {
+        return entry.clone();
+    }
+    git::head_sha(ws).ok()
 }
 
 /// Reason a non-coordinator worker appears to have ended its turn prematurely before handing off.
@@ -79,6 +130,21 @@ impl SwarmBroker {
         match guard.get_meta(WORKFLOW_MODE_META_KEY)? {
             Some(raw) => Ok(serde_json::from_str(&raw).unwrap_or(WorkflowMode::Standard)),
             None => Ok(WorkflowMode::Standard),
+        }
+    }
+
+    pub fn set_benchmark_required(&self, required: bool) -> Result<(), BrokerError> {
+        let guard = self.lock_store()?;
+        let encoded = serde_json::to_string(&required)?;
+        guard.set_meta(BENCHMARK_REQUIRED_META_KEY, &encoded)?;
+        Ok(())
+    }
+
+    pub fn get_benchmark_required(&self) -> Result<bool, BrokerError> {
+        let guard = self.lock_store()?;
+        match guard.get_meta(BENCHMARK_REQUIRED_META_KEY)? {
+            Some(raw) => Ok(serde_json::from_str(&raw).unwrap_or(false)),
+            None => Ok(false),
         }
     }
 
@@ -202,9 +268,7 @@ impl SwarmBroker {
 
     /// Current `HEAD` commit SHA of the repository root, or `None` outside a git repository.
     pub fn current_head_sha(&self) -> Option<String> {
-        git::is_git_repo(self.repo_root())
-            .then(|| git::head_sha(self.repo_root()).ok())
-            .flatten()
+        git::worktree_head_sha(self.repo_root())
     }
 
     /// `clean_commit`: the checked tree was exactly commit `head` for the whole check.
@@ -897,6 +961,43 @@ impl SwarmBroker {
         self.update_verification_ledger(|ledger| ledger.record(record))
     }
 
+    /// Appends a benchmark run to the unified ledger as [`ProofKind::Benchmark`].
+    pub fn record_benchmark_run(&self, run: BenchmarkRun) -> Result<(), BrokerError> {
+        let runner = run
+            .runner
+            .as_deref()
+            .and_then(|r| MemberName::parse_any(r).ok())
+            .unwrap_or_else(MemberName::coordinator);
+        let role = self.member_role(&runner).unwrap_or(RoleId::Qa);
+        self.record_benchmark_run_by(&runner, role, run)
+    }
+
+    /// Appends a benchmark run attributed to `actor` and `role`.
+    pub fn record_benchmark_run_by(
+        &self,
+        actor: &MemberName,
+        role: RoleId,
+        run: BenchmarkRun,
+    ) -> Result<(), BrokerError> {
+        let passed = run.satisfies_gate(None);
+        let recorded_at_utc = if run.recorded_at_utc.is_empty() {
+            Utc::now().to_rfc3339()
+        } else {
+            run.recorded_at_utc.clone()
+        };
+        let record = ProofRecord {
+            kind: ProofKind::Benchmark,
+            commit_sha: run.head_sha.clone(),
+            runner: actor.clone(),
+            runner_role: role,
+            passed,
+            summary: run.summary.clone(),
+            recorded_at_utc,
+            detail: ProofDetail::Benchmark { run },
+        };
+        self.update_verification_ledger(|ledger| ledger.record(record))
+    }
+
     /// An approval in a builder's own worktree is of a commit: nothing uncommitted before the
     /// full check, the check passes there, and the worktree is still that commit afterwards.
     fn check_builder_commit(
@@ -1012,8 +1113,10 @@ impl SwarmBroker {
 
     /// Each builder's branch tip, and whether the repo root's HEAD contains it.
     pub(super) fn builder_tips(&self) -> Result<Vec<BuilderTip>, BrokerError> {
-        let is_git = git::is_git_repo(self.repo_root());
-        Ok(self.builder_tips_from(&self.list_members()?, is_git))
+        let head = git::worktree_head_sha(self.repo_root());
+        let is_git = head.is_some() || git::is_git_repo(self.repo_root());
+        let members = self.list_members()?;
+        Ok(self.builder_tips_for_head(&members, is_git, head.as_deref()))
     }
 
     /// [`Self::builder_tips`] of `members`, which are in a git repository when `is_git` is set.
@@ -1032,18 +1135,81 @@ impl SwarmBroker {
         is_git: bool,
         target: &str,
     ) -> Vec<BuilderTip> {
-        let root = self.repo_root();
-        members
+        self.builder_tips_resolved(members, is_git, target, None)
+    }
+
+    /// Each builder's branch tip, and whether `main_head` (already probed from the repo root)
+    /// contains it, avoiding redundant `rev-parse HEAD` spawns.
+    pub(super) fn builder_tips_for_head(
+        &self,
+        members: &[MemberRecord],
+        is_git: bool,
+        main_head: Option<&str>,
+    ) -> Vec<BuilderTip> {
+        self.builder_tips_resolved(members, is_git, main_head.unwrap_or("HEAD"), main_head)
+    }
+
+    fn builder_tips_resolved(
+        &self,
+        members: &[MemberRecord],
+        is_git: bool,
+        target: &str,
+        root_head: Option<&str>,
+    ) -> Vec<BuilderTip> {
+        let builders: Vec<&MemberRecord> = members
             .iter()
             .filter(|m| m.role == RoleId::Builder)
+            .collect();
+        if builders.is_empty() {
+            return Vec::new();
+        }
+        if !is_git {
+            return builders
+                .into_iter()
+                .map(|m| BuilderTip {
+                    name: m.name.clone(),
+                    live: m.state != MemberState::Killed,
+                    tip: None,
+                    merged: true,
+                })
+                .collect();
+        }
+        let root = self.repo_root();
+        let canon_root =
+            crate::adapters::platform::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let has_separate_worktree = builders.iter().any(|m| {
+            let ws = Path::new(&m.workspace_path);
+            ws.is_dir()
+                && ws != root
+                && crate::adapters::platform::canonicalize(ws).map_or(true, |c| c != canon_root)
+        });
+        let wt_heads = if has_separate_worktree || root_head.is_none() {
+            git::list_worktree_heads(root).ok()
+        } else {
+            None
+        };
+        let resolved_target: Option<&str> = if git::is_full_hex_sha(target) {
+            Some(target)
+        } else if target == "HEAD" {
+            root_head.or_else(|| {
+                wt_heads
+                    .as_ref()
+                    .and_then(|map| map.get(&canon_root))
+                    .and_then(Option::as_deref)
+            })
+        } else {
+            None
+        };
+        let effective_target = resolved_target.unwrap_or(target);
+
+        builders
+            .into_iter()
             .map(|m| {
-                let tip = is_git
-                    .then(|| git::head_sha(Path::new(&m.workspace_path)).ok())
-                    .flatten();
-                let merged = !is_git
-                    || tip
-                        .as_deref()
-                        .is_some_and(|t| git::is_ancestor(root, t, target));
+                let ws = Path::new(&m.workspace_path);
+                let tip = resolve_builder_tip(ws, &canon_root, root_head, wt_heads.as_ref());
+                let merged = tip.as_deref().is_some_and(|t| {
+                    resolved_target == Some(t) || self.cached_is_ancestor(t, effective_target)
+                });
                 BuilderTip {
                     name: m.name.clone(),
                     live: m.state != MemberState::Killed,
@@ -1059,42 +1225,96 @@ impl SwarmBroker {
         &self,
         override_reason: Option<&str>,
     ) -> Result<CompletionGateResult, BrokerError> {
-        let workflow_mode = self.get_workflow_mode()?;
-        let proof_tier = self.get_proof_tier()?;
-        let ledger = self.get_verification_ledger()?;
-        let specs = self.list_pdd_specs()?;
-        let has_builders = self
-            .list_members()?
-            .iter()
-            .any(|m| m.role == RoleId::Builder);
-        let builders = self.builder_tips()?;
+        Ok(self.evaluate_completion_gate_with_head(override_reason)?.1)
+    }
 
-        let (current_head_sha, changed_files, formal_files_changed, unreviewed) =
-            if git::is_git_repo(self.repo_root()) {
-                let head = git::head_sha(self.repo_root()).ok();
-                let base = self.lock_store()?.get_meta("base_sha")?;
-                let raw_changed =
-                    git::changed_files_since(self.repo_root(), base.as_deref().unwrap_or("HEAD"))
-                        .unwrap_or_default();
-                let formal_changed = raw_changed.iter().any(|p| is_formal_model_file(p));
-                let changed: Vec<String> = raw_changed
-                    .into_iter()
-                    .filter(|p| {
-                        let norm = p.replace('\\', "/");
-                        let norm = norm.trim_start_matches("./");
-                        norm != ".swarm" && !norm.starts_with(".swarm/")
-                    })
-                    .collect();
-                let unreviewed = match (&head, &base) {
-                    (Some(head), Some(base)) => {
-                        self.unreviewed_commits(base, head, &ledger, &builders)
-                    }
-                    _ => Vec::new(),
-                };
-                (head, changed, formal_changed, unreviewed)
-            } else {
-                (None, Vec::new(), false, Vec::new())
-            };
+    /// Evaluates the mechanical completion gate and also returns the freshly probed `HEAD` SHA
+    /// from the same `git status` call so callers (such as `GET /board`) avoid a second spawn.
+    pub fn evaluate_completion_gate_with_head(
+        &self,
+        override_reason: Option<&str>,
+    ) -> Result<(Option<String>, CompletionGateResult), BrokerError> {
+        let snap = self.load_gate_store_snapshot()?;
+        Ok(self.evaluate_completion_gate_from_snapshot(&snap, override_reason))
+    }
+
+    /// Reads all board snapshot fields under a single SQLite store lock and evaluates the
+    /// completion gate from that snapshot, avoiding duplicate store locks and git probes.
+    pub(crate) fn board_snapshot_data(&self) -> Result<BoardSnapshotData, BrokerError> {
+        let (channels, posts, title, snap) = {
+            let guard = self.lock_store()?;
+            let channels = guard.list_channels()?;
+            let head = guard.head_seq()?.as_u64();
+            let since = Seq(head.saturating_sub(500));
+            let posts = guard.read_posts(since, Some("*"), 500)?;
+            let title = guard.get_meta("title")?;
+            let snap = Self::read_gate_store_snapshot(&guard)?;
+            (channels, posts, title, snap)
+        };
+        let (head_sha, completion_gate) = self.evaluate_completion_gate_from_snapshot(&snap, None);
+        Ok(BoardSnapshotData {
+            members: snap.members,
+            channels,
+            posts,
+            specs: snap.specs,
+            title,
+            workflow_mode: snap.workflow_mode,
+            proof_tier: snap.proof_tier,
+            ledger: snap.ledger,
+            head_sha,
+            completion_gate,
+        })
+    }
+
+    fn load_gate_store_snapshot(&self) -> Result<GateStoreSnapshot, BrokerError> {
+        let guard = self.lock_store()?;
+        Self::read_gate_store_snapshot(&guard)
+    }
+
+    fn read_gate_store_snapshot(guard: &BoardStore) -> Result<GateStoreSnapshot, BrokerError> {
+        let workflow_mode = match guard.get_meta(WORKFLOW_MODE_META_KEY)? {
+            Some(raw) => serde_json::from_str(&raw).unwrap_or(WorkflowMode::Standard),
+            None => WorkflowMode::Standard,
+        };
+        let proof_tier = guard.get_proof_tier()?;
+        let ledger = match guard.get_meta(LEDGER_META_KEY)? {
+            Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
+            None => VerificationLedger::default(),
+        };
+        let specs = guard.list_pdd_specs()?;
+        let members = guard.list_members()?;
+        let base_sha = guard.get_meta("base_sha")?;
+        let tickets = Self::tickets_in(guard, workflow_mode)?;
+        let benchmark_required = match guard.get_meta(BENCHMARK_REQUIRED_META_KEY)? {
+            Some(raw) => serde_json::from_str(&raw).unwrap_or(false),
+            None => false,
+        };
+        Ok(GateStoreSnapshot {
+            workflow_mode,
+            proof_tier,
+            ledger,
+            specs,
+            members,
+            base_sha,
+            tickets,
+            benchmark_required,
+        })
+    }
+
+    fn evaluate_completion_gate_from_snapshot(
+        &self,
+        snap: &GateStoreSnapshot,
+        override_reason: Option<&str>,
+    ) -> (Option<String>, CompletionGateResult) {
+        let has_builders = snap.members.iter().any(|m| m.role == RoleId::Builder);
+        let (
+            current_head_sha,
+            changed_files,
+            formal_files_changed,
+            bench_files_changed,
+            unreviewed,
+            builders,
+        ) = self.probe_gate_git_state(snap);
 
         let frontend_ui_active = self
             .project_config()
@@ -1108,26 +1328,32 @@ impl SwarmBroker {
                 .into_iter()
                 .map(|p| p.name)
                 .collect();
+        let benchmark_names: Vec<String> =
+            crate::adapters::benchmark::discover_benchmarks(self.repo_root())
+                .into_iter()
+                .map(|b| b.name)
+                .collect();
+        let benchmark_opt_in = self.project_config().project.benchmarks || snap.benchmark_required;
 
-        let tickets: Vec<TicketGateStatus> = self
-            .get_tickets()?
-            .into_iter()
+        let tickets: Vec<TicketGateStatus> = snap
+            .tickets
+            .iter()
             .map(|t| TicketGateStatus {
-                id: t.id,
+                id: t.id.clone(),
                 has_builder: !t.builders.is_empty(),
                 merged: t.merged_sha.is_some(),
             })
             .collect();
-        Ok(evaluate_completion_gate(&CompletionGateContext {
-            workflow_mode,
-            proof_tier,
+        let gate = evaluate_completion_gate(&CompletionGateContext {
+            workflow_mode: snap.workflow_mode,
+            proof_tier: snap.proof_tier,
             current_head_sha: current_head_sha.as_deref(),
             changed_files_count: changed_files.len(),
             has_builders,
             builders: &builders,
             tickets: &tickets,
-            specs: &specs,
-            ledger: &ledger,
+            specs: &snap.specs,
+            ledger: &snap.ledger,
             frontend_ui_active,
             ui_files_changed,
             formal_files_changed,
@@ -1136,17 +1362,80 @@ impl SwarmBroker {
                 .project_config()
                 .project
                 .mutation_testing
-                .then(|| proof_tier.min_mutation_kill_rate())
+                .then(|| snap.proof_tier.min_mutation_kill_rate())
                 .flatten(),
             unreviewed_commits: &unreviewed,
             discovered_verification_packs: &pack_names,
-        }))
+            bench_files_changed,
+            benchmark_opt_in,
+            discovered_benchmarks: &benchmark_names,
+        });
+        (current_head_sha, gate)
+    }
+
+    fn probe_gate_git_state(
+        &self,
+        snap: &GateStoreSnapshot,
+    ) -> (
+        Option<String>,
+        Vec<String>,
+        bool,
+        bool,
+        Vec<String>,
+        Vec<BuilderTip>,
+    ) {
+        let Ok(probe) = git::probe_repo_status(self.repo_root()) else {
+            let builders = self.builder_tips_for_head(&snap.members, false, None);
+            return (None, Vec::new(), false, false, Vec::new(), builders);
+        };
+        let head = probe.head_sha;
+        let builders = self.builder_tips_for_head(&snap.members, true, head.as_deref());
+        let raw_changed = match (snap.base_sha.as_deref(), head.as_deref()) {
+            (Some(base), Some(head_sha)) if git::is_full_hex_sha(base) => {
+                let mut combined = BTreeSet::new();
+                if base != head_sha
+                    && let Ok(committed) = self.cached_committed_diff_files(base, head_sha)
+                {
+                    combined.extend(committed);
+                }
+                combined.extend(probe.working_tree_files);
+                combined.into_iter().collect()
+            }
+            (Some(base), _) => git::changed_files_since(self.repo_root(), base).unwrap_or_default(),
+            (None, Some(_)) => probe.working_tree_files,
+            (None, None) => Vec::new(),
+        };
+        let formal_changed = raw_changed.iter().any(|p| is_formal_model_file(p));
+        let bench_changed = raw_changed.iter().any(|p| is_benchmark_file(p));
+        let changed: Vec<String> = raw_changed
+            .into_iter()
+            .filter(|p| {
+                let norm = p.replace('\\', "/");
+                let norm = norm.trim_start_matches("./");
+                norm != ".swarm" && !norm.starts_with(".swarm/")
+            })
+            .collect();
+        let unreviewed = match (head.as_deref(), snap.base_sha.as_deref()) {
+            (Some(head_sha), Some(base)) if head_sha == base => Vec::new(),
+            (Some(head_sha), Some(base)) => {
+                self.unreviewed_commits(base, head_sha, &snap.ledger, &builders)
+            }
+            _ => Vec::new(),
+        };
+        (
+            head,
+            changed,
+            formal_changed,
+            bench_changed,
+            unreviewed,
+            builders,
+        )
     }
 
     /// Commits in `base..head` that no standing approval covers (see [`approved_commits`]) and
     /// that are not merge commits the merge queue made. If git cannot list them, HEAD itself is
     /// reported; an approval at HEAD covers everything.
-    fn unreviewed_commits(
+    pub(super) fn unreviewed_commits(
         &self,
         base: &str,
         head: &str,
@@ -1157,13 +1446,18 @@ impl SwarmBroker {
         if covered.iter().any(|c| c == head) {
             return Vec::new();
         }
-        match git::commits_not_covered(self.repo_root(), base, head, &covered) {
-            Ok(commits) => commits
-                .into_iter()
-                .filter(|c| !ledger.queue_merges.contains(c))
-                .collect(),
-            Err(_) => vec![head.to_owned()],
-        }
+        let Ok(commits) = self.cached_commits_between(base, head) else {
+            return vec![head.to_owned()];
+        };
+        commits
+            .into_iter()
+            .filter(|sha| {
+                !ledger.queue_merges.contains(sha)
+                    && !covered
+                        .iter()
+                        .any(|tip| sha == tip || self.cached_is_ancestor(sha, tip))
+            })
+            .collect()
     }
 
     /// Posts a board message, enforcing the hard completion gate when `@coordinator` attempts
@@ -1326,6 +1620,13 @@ fn is_formal_model_file(path: &str) -> bool {
     norm.starts_with(".swarm/formal/")
         && !norm.starts_with(".swarm/formal/out/")
         && !norm.starts_with(".swarm/formal/states/")
+}
+
+fn is_benchmark_file(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    norm.strip_prefix(".swarm/bench/")
+        .is_some_and(|rest| !rest.split('/').any(|seg| matches!(seg, "out" | "tmp")))
 }
 
 fn signoff_refused(actor: &MemberName, reason: String) -> BrokerError {
@@ -1573,5 +1874,239 @@ mod tests {
         // So is a hung build.
         let res = check(&spec(Some("sleep 30"), "false"));
         assert!(res.unwrap_err().to_string().contains("did not finish"));
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "unit tests assert git gate cache and freshness invariants directly"
+)]
+mod gate_cache_tests {
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    use tempfile::TempDir;
+
+    use crate::adapters::broker::{AddWorkerParams, SwarmBroker};
+    use crate::adapters::git;
+    use crate::core::types::{MemberName, RoleId, WorkspaceMode};
+
+    fn git_cmd(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(["-c", "user.name=test", "-c", "user.email=test@test.local"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn init_repo(dir: &Path) -> String {
+        git_cmd(dir, &["init", "-q"]);
+        fs::write(dir.join("lib.rs"), "pub fn v() -> u32 { 1 }\n").expect("write lib.rs");
+        git_cmd(dir, &["add", "."]);
+        git_cmd(dir, &["commit", "-q", "-m", "initial"]);
+        git::head_sha(dir).expect("initial head")
+    }
+
+    #[test]
+    fn gate_cache_hits_on_immutable_shas_and_never_caches_symbolic_refs() {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let run_dir = tmp.path().join("run");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        fs::create_dir_all(&run_dir).expect("mkdir run");
+        let base_sha = init_repo(&repo);
+
+        let (broker, _) =
+            SwarmBroker::open_in_memory(repo.clone(), run_dir).expect("open_in_memory");
+
+        // Symbolic refs must never enter `GitGateCache`.
+        assert!(broker.cached_is_ancestor(&base_sha, "HEAD"));
+        assert!(broker.cached_is_ancestor("HEAD", &base_sha));
+        {
+            let cache = broker.git_gate_cache.lock().expect("lock cache");
+            assert!(cache.is_ancestor.is_empty());
+            assert!(cache.committed_diff.is_empty());
+            assert!(cache.commits_between.is_empty());
+        }
+
+        // Advance HEAD by one commit and evaluate gate twice.
+        fs::write(repo.join("lib.rs"), "pub fn v() -> u32 { 2 }\n").expect("edit lib.rs");
+        git_cmd(&repo, &["add", "lib.rs"]);
+        git_cmd(&repo, &["commit", "-q", "-m", "commit-2"]);
+        let head2 = git::head_sha(&repo).expect("head2");
+
+        let (seen_head, gate1) = broker
+            .evaluate_completion_gate_with_head(None)
+            .expect("gate1");
+        assert_eq!(seen_head.as_deref(), Some(head2.as_str()));
+        assert!(!gate1.passed);
+
+        {
+            let cache = broker.git_gate_cache.lock().expect("lock cache");
+            assert_eq!(
+                cache.committed_diff.get(&(base_sha.clone(), head2.clone())),
+                Some(&vec!["lib.rs".to_owned()])
+            );
+            assert_eq!(
+                cache
+                    .commits_between
+                    .get(&(base_sha.clone(), head2.clone())),
+                Some(&vec![head2.clone()])
+            );
+        }
+
+        // Second evaluation hits the cache and produces the identical result.
+        let (seen_head_again, gate2) = broker
+            .evaluate_completion_gate_with_head(None)
+            .expect("gate2");
+        assert_eq!(seen_head_again.as_deref(), Some(head2.as_str()));
+        assert_eq!(gate1.blockers, gate2.blockers);
+
+        // Advancing HEAD again immediately misses cache and observes the new SHA + commit.
+        fs::write(repo.join("extra.rs"), "pub fn extra() {}\n").expect("write extra.rs");
+        git_cmd(&repo, &["add", "extra.rs"]);
+        git_cmd(&repo, &["commit", "-q", "-m", "commit-3"]);
+        let head3 = git::head_sha(&repo).expect("head3");
+        assert_ne!(head3, head2);
+
+        let (seen_head3, _) = broker
+            .evaluate_completion_gate_with_head(None)
+            .expect("gate3");
+        assert_eq!(seen_head3.as_deref(), Some(head3.as_str()));
+        let cache = broker.git_gate_cache.lock().expect("lock cache");
+        assert_eq!(
+            cache.committed_diff.get(&(base_sha.clone(), head3.clone())),
+            Some(&vec!["extra.rs".to_owned(), "lib.rs".to_owned()])
+        );
+        assert_eq!(
+            cache.commits_between.get(&(base_sha, head3.clone())),
+            Some(&vec![head3, head2])
+        );
+    }
+
+    #[test]
+    fn gate_freshness_detects_builder_worktree_commit_and_uncommitted_working_tree_changes() {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let run_dir = tmp.path().join("run");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        fs::create_dir_all(&run_dir).expect("mkdir run");
+        let base_sha = init_repo(&repo);
+
+        let (broker, _) =
+            SwarmBroker::open_in_memory(repo.clone(), run_dir).expect("open_in_memory");
+
+        let added = broker
+            .add_worker(
+                &MemberName::coordinator(),
+                AddWorkerParams {
+                    name: "b1".to_owned(),
+                    role: RoleId::Builder,
+                    brief: "Build feature".to_owned(),
+                    model: None,
+                    workspace: WorkspaceMode::Share,
+                    channels: vec!["main".to_owned()],
+                    fork: None,
+                    owned_paths: Vec::new(),
+                },
+            )
+            .expect("add share builder");
+        let wt_path = Path::new(&added.workspace_path);
+
+        // Initially builder tip == base_sha (merged).
+        let (head0, gate0) = broker
+            .evaluate_completion_gate_with_head(None)
+            .expect("gate0");
+        assert_eq!(head0.as_deref(), Some(base_sha.as_str()));
+        let tips0 = broker.builder_tips().expect("tips0");
+        assert_eq!(tips0.len(), 1);
+        assert_eq!(tips0[0].tip.as_deref(), Some(base_sha.as_str()));
+        assert!(tips0[0].merged);
+        let short_base = &base_sha[..8];
+        assert!(
+            gate0
+                .blockers
+                .iter()
+                .any(|b| b.code == "independent_signoff_required"
+                    && b.detail.contains("@b1")
+                    && b.detail.contains(short_base)),
+            "initial gate should cite builder tip {short_base}: {:?}",
+            gate0.blockers
+        );
+
+        // Builder commits on its share worktree -> gate must IMMEDIATELY see the new unmerged tip!
+        fs::write(wt_path.join("feat.rs"), "pub fn feat() {}\n").expect("write feat.rs");
+        git_cmd(wt_path, &["add", "feat.rs"]);
+        git_cmd(wt_path, &["commit", "-q", "-m", "builder work"]);
+        let builder_tip = git::head_sha(wt_path).expect("builder tip");
+        assert_ne!(builder_tip, base_sha);
+
+        let (_, gate_after_builder_commit) = broker
+            .evaluate_completion_gate_with_head(None)
+            .expect("gate after builder commit");
+        let short_tip = &builder_tip[..8];
+        assert!(
+            gate_after_builder_commit
+                .blockers
+                .iter()
+                .any(|b| b.code == "independent_signoff_required"
+                    && b.detail.contains("@b1")
+                    && b.detail.contains(short_tip)),
+            "builder commit must immediately surface new tip {short_tip} in gate blockers: {:?}",
+            gate_after_builder_commit.blockers
+        );
+        let tips1 = broker.builder_tips().expect("tips1");
+        assert_eq!(tips1[0].tip.as_deref(), Some(builder_tip.as_str()));
+        assert!(!tips1[0].merged);
+        {
+            let cache = broker.git_gate_cache.lock().expect("lock cache");
+            assert_eq!(
+                cache.is_ancestor.get(&(builder_tip, base_sha)),
+                Some(&false),
+                "immutable (builder_tip, head) ancestry result should be cached"
+            );
+        }
+
+        // Uncommitted working-tree change (without any commit) must immediately trigger formal gate.
+        let formal_dir = repo.join(".swarm/formal");
+        fs::create_dir_all(&formal_dir).expect("mkdir .swarm/formal");
+        fs::write(formal_dir.join("Spec.tla"), "---- MODULE Spec ----\n====\n")
+            .expect("write Spec.tla");
+
+        let (_, gate_dirty) = broker
+            .evaluate_completion_gate_with_head(None)
+            .expect("gate dirty");
+        assert!(
+            gate_dirty
+                .blockers
+                .iter()
+                .any(|b| b.code == "formal_verification_required"),
+            "uncommitted .swarm/formal file must immediately trigger formal_verification_required: {:?}",
+            gate_dirty.blockers
+        );
+
+        // Removing the uncommitted file immediately clears the formal blocker without a commit.
+        fs::remove_file(formal_dir.join("Spec.tla")).expect("remove Spec.tla");
+        let (_, gate_clean_again) = broker
+            .evaluate_completion_gate_with_head(None)
+            .expect("gate clean again");
+        assert!(
+            !gate_clean_again
+                .blockers
+                .iter()
+                .any(|b| b.code == "formal_verification_required"),
+            "removing uncommitted .swarm/formal file must immediately clear formal_verification_required: {:?}",
+            gate_clean_again.blockers
+        );
     }
 }

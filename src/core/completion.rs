@@ -120,6 +120,9 @@ mod tests {
             min_mutation_kill_rate: None,
             unreviewed_commits: &[],
             discovered_verification_packs: packs,
+            bench_files_changed: false,
+            benchmark_opt_in: false,
+            discovered_benchmarks: &[],
         }
     }
 
@@ -741,5 +744,151 @@ mod tests {
                 "missing {needle:?} in: {unlocked}"
             );
         }
+    }
+
+    fn sample_bench_rec(bench: &str, head: &str, passed: bool, trials: u32) -> ProofRecord {
+        use crate::core::benchmark::{
+            BenchNumber, BenchmarkMetric, BenchmarkRun, ExplainTheNumber,
+        };
+        let n = |v: f64| BenchNumber::new(v).unwrap_or_else(|_| unreachable!());
+        let run = BenchmarkRun {
+            bench_name: bench.to_owned(),
+            head_sha: Some(head.to_owned()),
+            passed,
+            teardown_clean: true,
+            git_clean: true,
+            leaked_processes: 0,
+            trials,
+            errors: 0,
+            regressed: false,
+            evidence_dir: "ev".to_owned(),
+            metrics: vec![BenchmarkMetric {
+                name: "p50".to_owned(),
+                unit: "ms".to_owned(),
+                lower_is_better: true,
+                trials,
+                median: n(12.0),
+                min: n(10.0),
+                max: n(14.0),
+                p95: n(14.0),
+                cv_pct: n(10.0),
+                errors: 0,
+                baseline_median: None,
+                delta_pct: None,
+                max_regression_pct: None,
+                regressed: false,
+                samples: Vec::new(),
+            }],
+            explain: Some(ExplainTheNumber {
+                workload: "10k rows".to_owned(),
+                dominant_limiter: "single-core parser".to_owned(),
+                measurement_hygiene: "release, 5 trials".to_owned(),
+            }),
+            summary: "bench ok".to_owned(),
+            recorded_at_utc: "2026-12-10T00:00:00Z".to_owned(),
+            runner: Some("qa".to_owned()),
+        };
+        ProofRecord {
+            kind: ProofKind::Benchmark,
+            commit_sha: run.head_sha.clone(),
+            runner: member("qa"),
+            runner_role: RoleId::Qa,
+            passed: run.satisfies_gate(None),
+            summary: run.summary.clone(),
+            recorded_at_utc: run.recorded_at_utc.clone(),
+            detail: ProofDetail::Benchmark { run },
+        }
+    }
+
+    #[test]
+    fn enforces_orthogonal_benchmark_gate_without_blocking_ordinary_runs() {
+        let specs = [locked_spec(ProofTier::Standard)];
+        let benches = vec!["api".to_owned()];
+        let mut ledger = VerificationLedger::default();
+        ledger.record(full_check_rec("h1", true));
+        ledger.record(spec_test_rec("s1", "h1", true));
+        ledger.record(blast_rec("h1", vec![step4_proof(0)]));
+        ledger.record(signoff_rec("qa", RoleId::Qa, None, "h1", true));
+
+        // 1. Ordinary run with untouched benchmark on disk does NOT block or show Benchmark.
+        let mut ordinary = base_ctx(
+            WorkflowMode::Standard,
+            ProofTier::Standard,
+            Some("h1"),
+            &specs,
+            &ledger,
+            &[],
+        );
+        ordinary.discovered_benchmarks = &benches;
+        let res = evaluate_completion_gate(&ordinary);
+        assert!(res.passed, "{res:?}");
+        assert!(
+            !res.obligations
+                .iter()
+                .any(|o| o.kind == ProofKind::Benchmark)
+        );
+
+        // 2. Optional failing benchmark on ordinary run STILL does not block.
+        let mut opt_fail_ledger = ledger.clone();
+        opt_fail_ledger.record(sample_bench_rec("api", "h1", false, 5));
+        ordinary.ledger = &opt_fail_ledger;
+        assert!(evaluate_completion_gate(&ordinary).passed);
+
+        // 3. Optional passing benchmark on ordinary run surfaces as non-required Pass.
+        let mut opt_pass_ledger = ledger.clone();
+        opt_pass_ledger.record(sample_bench_rec("api", "h1", true, 5));
+        ordinary.ledger = &opt_pass_ledger;
+        let res_opt_pass = evaluate_completion_gate(&ordinary);
+        assert!(res_opt_pass.passed);
+        assert!(res_opt_pass.obligations.iter().any(|o| {
+            o.kind == ProofKind::Benchmark && !o.required && o.status == ObligationStatus::Pass
+        }));
+
+        // 4. Triggered by bench_files_changed -> Pending -> Failed -> Stale -> Pass.
+        let mut req_ctx = base_ctx(
+            WorkflowMode::Standard,
+            ProofTier::Standard,
+            Some("h1"),
+            &specs,
+            &ledger,
+            &[],
+        );
+        req_ctx.bench_files_changed = true;
+        req_ctx.discovered_benchmarks = &benches;
+        let pending = evaluate_completion_gate(&req_ctx);
+        assert!(!pending.passed);
+        let blocker = pending
+            .blockers
+            .iter()
+            .find(|b| b.code == "benchmark_required")
+            .unwrap_or_else(|| unreachable!());
+        assert!(blocker.detail.contains("@qa") && blocker.detail.contains("run_benchmark"));
+        assert!(pending.obligations.iter().any(|o| {
+            o.kind == ProofKind::Benchmark && o.required && o.status == ObligationStatus::Pending
+        }));
+
+        let mut fail_led = ledger.clone();
+        fail_led.record(sample_bench_rec("api", "h1", true, 3));
+        req_ctx.ledger = &fail_led;
+        assert!(
+            evaluate_completion_gate(&req_ctx)
+                .obligations
+                .iter()
+                .any(|o| {
+                    o.kind == ProofKind::Benchmark && o.status == ObligationStatus::Failed
+                })
+        );
+
+        let mut pass_led = ledger.clone();
+        pass_led.record(sample_bench_rec("api", "h1", true, 5));
+        req_ctx.ledger = &pass_led;
+        assert!(evaluate_completion_gate(&req_ctx).passed);
+        req_ctx.current_head_sha = Some("h2");
+        assert!(
+            evaluate_completion_gate(&req_ctx)
+                .obligations
+                .iter()
+                .any(|o| { o.kind == ProofKind::Benchmark && o.status == ObligationStatus::Stale })
+        );
     }
 }

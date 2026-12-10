@@ -33,8 +33,11 @@ pub struct ValidatedAttachment {
 
 #[path = "advisor_prompts.rs"]
 mod advisor_prompts;
+#[path = "repo_levers.rs"]
+mod repo_levers;
 
 pub use advisor_prompts::{DEFAULT_ADVISOR_MEMORY, DEFAULT_USER_MEMORY};
+pub use repo_levers::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunDigest {
@@ -105,6 +108,8 @@ pub struct BriefProposal {
     pub proof_tier: ProofTier,
     #[serde(default)]
     pub workflow_mode: WorkflowMode,
+    #[serde(default)]
+    pub benchmark_required: bool,
     pub status: BriefStatus,
     #[serde(default)]
     pub launched_run_id: Option<String>,
@@ -417,14 +422,15 @@ fn is_safe_read_only_command(cmd_lower: &str) -> bool {
 }
 
 /// Composes the crisp boot system prompt for a fresh Advisor session (eliminating context rot
-/// while restoring curated memory + recent swarm run digests).
-pub fn compose_advisor_boot_context(
+/// while restoring curated memory, discovered repo levers, and recent swarm run digests).
+pub fn compose_advisor_boot_context_with_levers(
     repo_name: &str,
     repo_path: &str,
     user_md: &str,
     advisor_md: &str,
     recent_runs: &[RunDigest],
     active_run_summary: Option<&str>,
+    levers: &RepoLeversSummary,
 ) -> String {
     let mut out = String::new();
     let _ = writeln!(
@@ -443,6 +449,11 @@ pub fn compose_advisor_boot_context(
         "\n## Repository Memory (`{repo_name}/.swarm/advisor.md`)\n{}",
         advisor_md.trim()
     );
+
+    let levers_section = format_repo_levers_context(levers);
+    if !levers_section.is_empty() {
+        let _ = writeln!(out, "\n{}", levers_section.trim());
+    }
 
     if let Some(active) = active_run_summary {
         let _ = writeln!(out, "\n## Currently Active Swarm\n{active}");
@@ -463,6 +474,27 @@ pub fn compose_advisor_boot_context(
     }
 
     out
+}
+
+/// Composes the crisp boot system prompt for a fresh Advisor session (eliminating context rot
+/// while restoring curated memory + recent swarm run digests).
+pub fn compose_advisor_boot_context(
+    repo_name: &str,
+    repo_path: &str,
+    user_md: &str,
+    advisor_md: &str,
+    recent_runs: &[RunDigest],
+    active_run_summary: Option<&str>,
+) -> String {
+    compose_advisor_boot_context_with_levers(
+        repo_name,
+        repo_path,
+        user_md,
+        advisor_md,
+        recent_runs,
+        active_run_summary,
+        &RepoLeversSummary::default(),
+    )
 }
 
 const B64_ENCODE_TABLE: &[u8; 64] =

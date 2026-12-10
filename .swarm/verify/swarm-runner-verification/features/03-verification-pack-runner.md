@@ -13,6 +13,7 @@ The verification pack runner (`run_verification_pack`) discovers `.swarm/verify/
 
 - Call MCP tool `run_verification_pack` with `{pack: "<name>", target: "all"}` as one of the 4 independent verifier roles (`@qa`, `@visual-critic`, `@reviewer`, or `@formal-verifier`). When a single pack exists under `.swarm/verify/`, `pack` (or `pack_name`) may be omitted and `target` defaults to `"all"`.
 - Inspect the returned `VerificationPackRun` JSON, call `verify{action:"status"}`, and inspect `GET /board` `proofs[]` (`kind: "verification_pack"`), `obligations[]` / `completion_gate.obligations[id="verification_packs"]`, projected `verification_packs[]`, and `completion_gate.checks[id="verification_packs"]`.
+- Existing `.swarm/verify/*/SKILL.md` packs (`has_ctl` + `features/*.md`) are also auto-discovered read-only by Hub Advisor boot context alongside sibling `.swarm/bench/*/bench` performance levers (`run_benchmark`, Feature `06`).
 
 ## Driving it with ctl
 

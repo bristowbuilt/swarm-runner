@@ -66,6 +66,16 @@ pub(super) fn parse_workflow_mode_arg(args: &Value) -> Result<Option<WorkflowMod
     }
 }
 
+pub(super) fn parse_benchmark_required_arg(args: &Value) -> Result<Option<bool>, HubError> {
+    match args.get("benchmark_required") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(flag)) => Ok(Some(*flag)),
+        Some(_) => Err(HubError::InvalidPath(
+            "'benchmark_required' must be a boolean".to_owned(),
+        )),
+    }
+}
+
 pub(super) fn append_mechanic_tool_definitions(mut tools: Value) -> Value {
     if let Some(arr) = tools.as_array_mut() {
         arr.push(json!({
@@ -128,9 +138,59 @@ pub(super) fn update_swarm_brief_tool_definition() -> Value {
                 "goal": { "type": "string" },
                 "locked_decisions": { "type": "array", "items": { "type": "string" } },
                 "proof_tier": { "type": "string", "enum": ["fast", "standard", "formal"] },
-                "workflow_mode": { "type": "string", "enum": ["standard", "design_iteration", "quick_fix"] }
+                "workflow_mode": { "type": "string", "enum": ["standard", "design_iteration", "quick_fix"] },
+                "benchmark_required": { "type": "boolean", "description": "Require passing `.swarm/bench/` benchmark gates before completion (opt-in for performance-critical work)." }
             },
             "required": ["brief_id"]
         }
     })
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "unit tests assert MCP schema and argument parsing directly"
+)]
+mod tests {
+    use super::*;
+    use crate::adapters::advisor_mcp::advisor_tool_definitions;
+
+    #[test]
+    fn parses_benchmark_required_arg_and_exposes_schema_on_brief_tools() {
+        assert_eq!(
+            parse_benchmark_required_arg(&json!({})).expect("absent"),
+            None
+        );
+        assert_eq!(
+            parse_benchmark_required_arg(&json!({"benchmark_required": null})).expect("null"),
+            None
+        );
+        assert_eq!(
+            parse_benchmark_required_arg(&json!({"benchmark_required": true})).expect("true"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_benchmark_required_arg(&json!({"benchmark_required": false})).expect("false"),
+            Some(false)
+        );
+        assert!(parse_benchmark_required_arg(&json!({"benchmark_required": "yes"})).is_err());
+
+        let tools = advisor_tool_definitions();
+        let arr = tools.as_array().expect("tool definitions array");
+        for name in ["propose_swarm_brief", "update_swarm_brief"] {
+            let def = arr
+                .iter()
+                .find(|t| t.get("name").and_then(Value::as_str) == Some(name))
+                .expect("brief tool exists");
+            let prop = def
+                .pointer("/inputSchema/properties/benchmark_required/type")
+                .and_then(Value::as_str);
+            assert_eq!(
+                prop,
+                Some("boolean"),
+                "{name} missing benchmark_required schema"
+            );
+        }
+    }
 }

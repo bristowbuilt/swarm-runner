@@ -289,15 +289,20 @@ fn tool_propose_swarm_brief<E: TurnExecutor + 'static>(
         .unwrap_or_default();
     let proof_tier = parse_proof_tier_arg(args)?.unwrap_or(ProofTier::Standard);
     let workflow_mode = advisor_mcp_mechanic::parse_workflow_mode_arg(args)?;
+    let benchmark_required = advisor_mcp_mechanic::parse_benchmark_required_arg(args)?;
     let mut brief =
         hub.create_brief_proposal(repo_id, title, goal, &locked_decisions, proof_tier)?;
     if let Some(mode) = workflow_mode {
         brief = hub.set_brief_workflow_mode(repo_id, &brief.id, mode)?;
     }
+    if let Some(required) = benchmark_required {
+        brief = hub.set_brief_benchmark_required(repo_id, &brief.id, required)?;
+    }
     Ok(json!({
         "status": "awaiting_user_launch",
         "brief_id": brief.id,
         "workflow_mode": brief.workflow_mode,
+        "benchmark_required": brief.benchmark_required,
         "note": "Brief Preview card shown to the user with a 1-click Launch Swarm button. Propose any other brief the user asked for, then end your turn cleanly."
     }))
 }
@@ -392,6 +397,7 @@ fn tool_update_swarm_brief<E: TurnExecutor + 'static>(
     };
     let proof_tier = parse_proof_tier_arg(args)?;
     let workflow_mode = advisor_mcp_mechanic::parse_workflow_mode_arg(args)?;
+    let benchmark_required = advisor_mcp_mechanic::parse_benchmark_required_arg(args)?;
     let mut brief = hub.patch_brief_proposal(
         repo_id,
         brief_id,
@@ -403,10 +409,14 @@ fn tool_update_swarm_brief<E: TurnExecutor + 'static>(
     if let Some(mode) = workflow_mode {
         brief = hub.set_brief_workflow_mode(repo_id, &brief.id, mode)?;
     }
+    if let Some(required) = benchmark_required {
+        brief = hub.set_brief_benchmark_required(repo_id, &brief.id, required)?;
+    }
     Ok(json!({
         "status": "updated",
         "brief_id": brief.id,
         "workflow_mode": brief.workflow_mode,
+        "benchmark_required": brief.benchmark_required,
         "note": "Brief updated in place on the Kanban board. End your turn cleanly."
     }))
 }
@@ -557,7 +567,8 @@ pub fn advisor_tool_definitions() -> Value {
                     "goal": { "type": "string", "description": "Self-contained goal, scope, constraints, and acceptance criteria." },
                     "locked_decisions": { "type": "array", "items": { "type": "string" } },
                     "proof_tier": { "type": "string", "enum": ["fast", "standard", "formal"] },
-                    "workflow_mode": { "type": "string", "enum": ["standard", "design_iteration", "quick_fix"] }
+                    "workflow_mode": { "type": "string", "enum": ["standard", "design_iteration", "quick_fix"] },
+                    "benchmark_required": { "type": "boolean", "description": "Require passing `.swarm/bench/` benchmark gates before completion (opt-in for performance-critical work)." }
                 },
                 "required": ["title", "goal"]
             }
