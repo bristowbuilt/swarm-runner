@@ -293,7 +293,7 @@ pub fn parse_benchmark_result_json(
         .map(parse_baseline_json)
         .transpose()?
         .unwrap_or_default();
-    let fallback_lim = opt_num(root, "max_regression_pct")?.or(base_lim);
+    let fallback_lim = opt_non_neg_num(root, "max_regression_pct")?.or(base_lim);
     let top_trials = opt_u32(root, "trials");
     let raw_m = root
         .get("metrics")
@@ -391,7 +391,7 @@ fn parse_baseline_json(raw: &str) -> Result<(BaselineMap, Option<BenchNumber>), 
         Some(Value::Array(items)) => {
             for o in items.iter().filter_map(Value::as_object) {
                 if let (Some(n), Some(m)) = (first_str(o, &["name", "id"]), opt_num(o, "median")?) {
-                    map.insert(n, (m, opt_num(o, "max_regression_pct")?));
+                    map.insert(n, (m, opt_non_neg_num(o, "max_regression_pct")?));
                 }
             }
         }
@@ -399,7 +399,7 @@ fn parse_baseline_json(raw: &str) -> Result<(BaselineMap, Option<BenchNumber>), 
         None => collect_baseline_map(obj, &mut map)?,
         _ => {}
     }
-    Ok((map, opt_num(obj, "max_regression_pct")?))
+    Ok((map, opt_non_neg_num(obj, "max_regression_pct")?))
 }
 
 fn collect_baseline_map(src: &Map<String, Value>, out: &mut BaselineMap) -> Result<(), CoreError> {
@@ -413,7 +413,10 @@ fn collect_baseline_map(src: &Map<String, Value>, out: &mut BaselineMap) -> Resu
         } else if let Some(sub) = v.as_object()
             && let Some(m) = opt_num(sub, "median")?
         {
-            out.insert(key.to_owned(), (m, opt_num(sub, "max_regression_pct")?));
+            out.insert(
+                key.to_owned(),
+                (m, opt_non_neg_num(sub, "max_regression_pct")?),
+            );
         }
     }
     Ok(())
@@ -529,7 +532,7 @@ fn parse_metric(
     let base_entry = baselines.get(&name).copied();
     let baseline_median = opt_num(obj, "baseline_median")?.or_else(|| base_entry.map(|b| b.0));
     let max_regression_pct = override_lim
-        .or(opt_num(obj, "max_regression_pct")?)
+        .or(opt_non_neg_num(obj, "max_regression_pct")?)
         .or_else(|| base_entry.and_then(|b| b.1))
         .or(fallback_lim);
     let (delta_pct, calc_reg) = match baseline_median {
@@ -592,6 +595,15 @@ fn opt_num(obj: &Map<String, Value>, key: &str) -> Result<Option<BenchNumber>, C
             .and_then(BenchNumber::new)
             .map(Some),
     }
+}
+fn opt_non_neg_num(obj: &Map<String, Value>, key: &str) -> Result<Option<BenchNumber>, CoreError> {
+    let Some(n) = opt_num(obj, key)? else {
+        return Ok(None);
+    };
+    if n.get() < 0.0 {
+        return Err(CoreError::InvalidConfig(format!("{key} must be >= 0")));
+    }
+    Ok(Some(n))
 }
 fn opt_u32(obj: &Map<String, Value>, key: &str) -> Option<u32> {
     obj.get(key)
@@ -691,6 +703,8 @@ mod tests {
                 .unwrap()
                 .regressed
         );
+        let neg_base = r#"{"max_regression_pct":-5.0,"metrics":{"p50":{"median":10.0}}}"#;
+        assert!(parse_benchmark_result_json(raw, Some(neg_base), None).is_err());
     }
 
     #[test]

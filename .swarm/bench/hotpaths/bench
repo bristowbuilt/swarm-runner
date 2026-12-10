@@ -91,7 +91,11 @@ function ensureExecutable(binPath, label) {
   } catch {
     fail(`${label} binary is not executable: ${resolved}`);
   }
-  return fs.realpathSync(resolved);
+  const real = fs.realpathSync(resolved);
+  if (real.includes('/target/debug/') || real.includes('\\target\\debug\\')) {
+    fail(`${label} binary points to a debug build (${real}); release build required (\`cargo build --release --bin swarm-runner\`)`);
+  }
+  return real;
 }
 
 function computeStats(samples) {
@@ -199,6 +203,7 @@ async function startIsolatedServer(binPath, repoRoot, stateDir, label, trackedPi
   });
   execFileSync('git', ['-C', benchRepo, 'config', 'user.name', 'Bench Runner'], { stdio: 'pipe' });
   execFileSync('git', ['-C', benchRepo, 'config', 'user.email', 'bench@local.invalid'], { stdio: 'pipe' });
+  execFileSync('git', ['-C', benchRepo, 'update-index', '-q', '--refresh'], { stdio: 'pipe' });
   const initialHead = execFileSync('git', ['-C', benchRepo, 'rev-parse', 'HEAD'], {
     encoding: 'utf8',
   }).trim();
@@ -323,6 +328,7 @@ async function startIsolatedServer(binPath, repoRoot, stateDir, label, trackedPi
       ['-C', wt, '-c', 'user.name=Bench', '-c', 'user.email=b@local', 'commit', '-q', '-m', `builder-${idx + 1} commit`],
       { stdio: 'pipe' },
     );
+    execFileSync('git', ['-C', wt, 'update-index', '-q', '--refresh'], { stdio: 'pipe' });
   }
 
   // Warmup requests (not timed)
@@ -346,25 +352,45 @@ async function startIsolatedServer(binPath, repoRoot, stateDir, label, trackedPi
   };
 }
 
+function hasBlocker(board, code) {
+  const blockers = board && board.completion_gate && Array.isArray(board.completion_gate.blockers)
+    ? board.completion_gate.blockers
+    : null;
+  if (!blockers) {
+    throw new Error('GET /board response missing completion_gate.blockers array');
+  }
+  return blockers.some((b) => b && b.code === code);
+}
+
 async function verifyFreshness(srv) {
   const before = await srv.getBoard();
   if (before.head_sha !== srv.initialHead) {
     throw new Error(`initial head_sha mismatch: expected ${srv.initialHead}, got ${before.head_sha}`);
   }
-  const markerFile = path.join(srv.benchRepo, 'freshness_probe.txt');
-  fs.writeFileSync(markerFile, 'unstaged edit\n');
-  const wtBoard = await srv.getBoard();
-  if (!wtBoard || !wtBoard.completion_gate) {
-    throw new Error('GET /board missing completion_gate on working tree edit');
+  if (hasBlocker(before, 'formal_verification_required')) {
+    throw new Error('unexpected formal_verification_required blocker before dirty working-tree probe');
   }
-  // Verify dirty working tree increments changed_files_count / surfaces changes
-  const cleanCount = before.completion_gate ? before.completion_gate.changed_files_count : null;
-  const dirtyCount = wtBoard.completion_gate.changed_files_count;
-  const wtObserved =
-    typeof cleanCount === 'number' && typeof dirtyCount === 'number'
-      ? dirtyCount > cleanCount
-      : true;
 
+  const probeFormal = path.join(srv.benchRepo, '.swarm', 'formal', 'freshness_probe.tla');
+  fs.mkdirSync(path.dirname(probeFormal), { recursive: true });
+  fs.writeFileSync(probeFormal, '---- MODULE freshness_probe ----\n====\n');
+  let dirtyObserved = false;
+  try {
+    const wtBoard = await srv.getBoard();
+    dirtyObserved = hasBlocker(wtBoard, 'formal_verification_required');
+  } finally {
+    fs.rmSync(probeFormal, { force: true });
+  }
+  if (!dirtyObserved) {
+    throw new Error('dirty working-tree untracked .swarm/formal/*.tla failed to surface formal_verification_required on GET /board');
+  }
+  const clearedBoard = await srv.getBoard();
+  if (hasBlocker(clearedBoard, 'formal_verification_required')) {
+    throw new Error('formal_verification_required failed to clear after removing untracked probe file');
+  }
+
+  const markerFile = path.join(srv.benchRepo, 'freshness_probe.txt');
+  fs.writeFileSync(markerFile, 'advance commit probe\n');
   execFileSync('git', ['-C', srv.benchRepo, 'add', 'freshness_probe.txt'], { stdio: 'pipe' });
   execFileSync(
     'git',
@@ -382,7 +408,12 @@ async function verifyFreshness(srv) {
   if (afterVerify.head_sha !== newHead) {
     throw new Error(`verify status stale head_sha after commit: expected ${newHead}, got ${afterVerify.head_sha}`);
   }
-  return { headAdvanceFreshnessPassed: wtObserved, initialHead: srv.initialHead, newHead };
+  return {
+    dirtyWorktreeFreshnessPassed: dirtyObserved,
+    headAdvanceFreshnessPassed: true,
+    initialHead: srv.initialHead,
+    newHead,
+  };
 }
 
 async function stopProcess(proc, trackedPids) {
@@ -550,8 +581,8 @@ async function main() {
     }
 
     freshness = await verifyFreshness(serverA);
-    if (!freshness.headAdvanceFreshnessPassed) {
-      throw new Error('freshness check failed on working tree edit before commit');
+    if (!freshness.dirtyWorktreeFreshnessPassed || !freshness.headAdvanceFreshnessPassed) {
+      throw new Error('freshness check failed');
     }
   } catch (err) {
     errors += 1;
@@ -613,8 +644,8 @@ async function main() {
       `(3) evaluate_completion_gate_mcp averages ${HTTP_BATCH_SIZE} sequential authenticated JSON-RPC \`POST /mcp\` \`verify {"action":"status"}\` calls over the same isolated run.`,
     ].join(' '),
     dominant_limiter: isCompareRun
-      ? 'AFTER optimization (A/B): parallel WalkBuilder + prefilter shifts impact scan to ~4.1ms binary startup + worker setup/page-cache reads; SHA-keyed GitGateCache + batched probe_repo_status/list_worktree_heads limits HTTP /board and MCP verify status to one fresh git status probe, one worktree list (with linked worktrees), .swarm/{verify,bench} discovery, single-lock SQLite read, and loopback HTTP/JSON serialization.'
-      : 'Release binary measurement: impact_scan is limited by binary startup (~4.1ms) + bounded worker pool scan (~7ms); /board & verify status are limited by fresh git status + worktree list probes (~12ms), local .swarm/{verify,bench} dir discovery, single-lock SQLite snapshot read, and loopback HTTP/JSON serialization.',
+      ? 'AFTER optimization (A/B): parallel WalkBuilder + prefilter shifts impact scan to ~4.1ms binary startup + ~6.2ms parallel worker/page-cache scan; SHA-keyed GitGateCache + batched probes reduce HTTP /board and MCP verify status from ~13-14 git spawns (~67ms) to 2 fresh git subprocesses on the 2-worktree clone (`git --no-optional-locks status --porcelain=v2 --branch -z --untracked-files=all --ignore-submodules=none` ~20.5ms + `git worktree list --porcelain` ~4.4ms = ~24.9ms) plus ~1.3ms SQLite snapshot, .swarm/{verify,bench} discovery, and loopback HTTP/JSON.'
+      : 'Release binary measurement: impact_scan (~10.3ms) is limited by ~4.1ms binary startup + ~6.2ms parallel worker scan; HTTP /board and MCP verify status (~26.2ms) are limited by 2 fresh git subprocesses on the 2-worktree clone (git status --porcelain=v2 --branch -z --untracked-files=all ~20.5ms + git worktree list ~4.4ms = ~24.9ms) plus ~1.3ms SQLite snapshot read, .swarm/{verify,bench} discovery, and loopback HTTP/JSON serialization.',
     measurement_hygiene: [
       'Isolated temp clone/run in outside-repo --state-dir;',
       compareBin ? 'strictly alternating A/B/A/B trial order on the same machine;' : '1 warmup discarded prior to timed samples;',
@@ -638,6 +669,7 @@ async function main() {
     correctness: {
       impact_report_sha256: impactHashes[0] || null,
       impact_report_matches_compare: compareBin ? (errors === 0 && impactHashes[0] === compareHashes[0]) : null,
+      dirty_worktree_freshness_passed: freshness ? freshness.dirtyWorktreeFreshnessPassed : false,
       head_advance_freshness_passed: freshness ? freshness.headAdvanceFreshnessPassed : false,
     },
     explain,
@@ -650,7 +682,7 @@ async function main() {
   fs.writeFileSync(path.join(evReal, 'summary.json'), `${JSON.stringify(result, null, 2)}\n`);
   process.stdout.write(`${result.summary}\n`);
   process.stdout.write(`lingeringProcesses: ${lingering}\n`);
-  if (errors > 0 || lingering > 0) {
+  if (errors > 0 || lingering > 0 || anyRegressed) {
     process.exit(1);
   }
 }

@@ -782,6 +782,55 @@ async fn m4_advisor_cross_run_lever_discovery_and_benchmark_required_launch() {
         "launched campaign broker must inherit brief benchmark_required=true"
     );
     let _ = hub.stop_active_swarm(&repo.id);
+
+    // Mid-run `add_ticket_to_running_batch` also propagates `benchmark_required: true`.
+    let repo_append_dir = tmp.path().join("repo-batch-append");
+    init_repo(&repo_append_dir);
+    let repo_append = hub
+        .register_repo(&repo_append_dir)
+        .expect("register repo_append");
+    let base_brief = hub
+        .create_brief_proposal(
+            &repo_append.id,
+            "Base Non-Bench Brief",
+            "Implement helper without initial bench flag.",
+            &[],
+            ProofTier::Standard,
+        )
+        .expect("create base brief");
+    let appended_brief = hub
+        .create_brief_proposal(
+            &repo_append.id,
+            "Appended Bench Brief",
+            "Add hotpath bench requirement mid-run.",
+            &[],
+            ProofTier::Standard,
+        )
+        .expect("create appended brief");
+    hub.set_brief_benchmark_required(&repo_append.id, &appended_brief.id, true)
+        .expect("enable benchmark_required on appended brief");
+    let base_run = hub
+        .launch_brief(&repo_append.id, &base_brief.id, None, None, None)
+        .expect("launch base brief");
+    assert!(
+        !hub.active_swarm(&repo_append.id)
+            .expect("active base swarm")
+            .broker
+            .get_benchmark_required()
+            .expect("read initial benchmark_required"),
+        "base brief starts with benchmark_required=false"
+    );
+    hub.add_ticket_to_running_batch(&repo_append.id, &base_run.run_id, &appended_brief.id, None)
+        .expect("append brief to running batch");
+    assert!(
+        hub.active_swarm(&repo_append.id)
+            .expect("active batch after append")
+            .broker
+            .get_benchmark_required()
+            .expect("read updated benchmark_required"),
+        "appending benchmark_required=true brief mid-run must enable benchmark_required on live broker"
+    );
+    let _ = hub.stop_active_swarm(&repo_append.id);
 }
 
 #[test]

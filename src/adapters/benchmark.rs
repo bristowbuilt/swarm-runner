@@ -119,13 +119,9 @@ pub fn run_benchmark(opts: BenchmarkRunOptions) -> Result<BenchmarkRun, E> {
     validate_bench_opts(&opts)?;
     let repo = canonicalize(&opts.repo_root)?;
     let (bench_dir, exec) = resolve_bench_exec(&repo, &opts.bench_name)?;
-    let ev_dir = prepare_evidence_dir(&opts.run_dir, &opts.bench_name)?;
-    let baseline = resolve_baseline_path(
-        &repo,
-        &opts.run_dir,
-        &bench_dir,
-        opts.baseline_path.as_deref(),
-    )?;
+    let (run_dir, ev_dir) = prepare_evidence_dir(&opts.run_dir, &opts.bench_name)?;
+    let baseline =
+        resolve_baseline_path(&repo, &run_dir, &bench_dir, opts.baseline_path.as_deref())?;
     let baseline_raw = baseline.as_deref().map(fs::read_to_string).transpose()?;
     let state = new_state_dir(&repo)?;
     let (st, ev, trials_s) = (
@@ -205,7 +201,7 @@ fn validate_bench_opts(opts: &BenchmarkRunOptions) -> Result<(), E> {
     Ok(())
 }
 
-fn prepare_evidence_dir(run_dir_raw: &Path, bench_name: &str) -> Result<PathBuf, E> {
+fn prepare_evidence_dir(run_dir_raw: &Path, bench_name: &str) -> Result<(PathBuf, PathBuf), E> {
     fs::create_dir_all(run_dir_raw)?;
     let run_dir = canonicalize(run_dir_raw)?;
     let ev_raw = run_dir.join("evidence").join("bench").join(bench_name);
@@ -214,7 +210,7 @@ fn prepare_evidence_dir(run_dir_raw: &Path, bench_name: &str) -> Result<PathBuf,
     if !ev_dir.starts_with(&run_dir) {
         return Err(E::UnsafePath(ev_dir, "evidence escapes run_dir"));
     }
-    Ok(ev_dir)
+    Ok((run_dir, ev_dir))
 }
 
 fn bench_timeout() -> Option<Duration> {
