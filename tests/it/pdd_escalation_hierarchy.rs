@@ -1918,6 +1918,10 @@ async fn inv_esc_5_raw_human_and_owner_board_mentions_produce_zero_alerts_and_no
 
     active
         .broker
+        .set_inherit_workspace_consent(true)
+        .expect("inherit consent");
+    active
+        .broker
         .add_worker(
             &MemberName::coordinator(),
             AddWorkerParams {

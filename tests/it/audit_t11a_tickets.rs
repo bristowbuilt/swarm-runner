@@ -453,6 +453,7 @@ fn an_uncommitted_check_override_in_a_builders_worktree_counts_as_a_change() {
 fn a_signoff_in_the_owners_checkout_ignores_their_uncommitted_files() {
     let r = run(WorkflowMode::QuickFix);
     // The builder works in the main checkout, next to a file the owner never committed.
+    r.broker.set_inherit_workspace_consent(true).unwrap();
     r.broker
         .add_worker(
             &MemberName::coordinator(),
@@ -483,6 +484,7 @@ fn a_signoff_in_the_owners_checkout_ignores_their_uncommitted_files() {
 #[test]
 fn signoffs_and_checks_recorded_at_the_same_moment_both_survive() {
     let r = run(WorkflowMode::QuickFix);
+    r.broker.set_inherit_workspace_consent(true).unwrap();
     r.broker
         .add_worker(
             &MemberName::coordinator(),

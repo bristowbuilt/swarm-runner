@@ -14,13 +14,14 @@ use crate::adapters::github::{GitHubClient, GitHubError};
 use crate::adapters::hub::SwarmHub;
 use crate::adapters::hub::store::AdvisorStore;
 use crate::adapters::hub::types::HubEvent;
-use crate::adapters::integrations::resolve_github_token;
+use crate::adapters::integrations::{ResolvedGitHubToken, resolve_github_token_for_repo};
 use crate::adapters::platform::background_tokio_command;
 use crate::adapters::secrets::redact_with_vault_secrets;
 use crate::core::escalation::{PR_FALLBACK_BLOCKED_MARKER, PR_FALLBACK_PUSH_OPTION};
 use crate::core::github::{
     CreatePrInput, build_swarm_pr_body, build_swarm_pr_branch, validate_safe_branch_name,
 };
+use crate::core::github_scope::repo_github_token_secret_key;
 use crate::core::integrations::{ExternalIssueLink, GitHubRepoBinding, IntegrationProvider};
 use crate::core::policy::{
     FallbackPrContext, FallbackPrDecision, evaluate_fallback_pr_safety,
@@ -130,9 +131,10 @@ pub async fn run_post_completion_pr_hook<E: TurnExecutor + 'static>(
         Err(blocked) => return blocked,
     };
 
-    let Some((token, _source)) = resolve_github_token(hub.hub_home()).await else {
+    let Some(resolved) = resolve_github_token_for_repo(hub.hub_home(), Some(repo_id)).await else {
+        let project_key = repo_github_token_secret_key(repo_id);
         let notice = format!(
-            "PR-per-swarm skipped for branch `{branch}`: no GitHub token configured in Settings -> Integrations."
+            "PR-per-swarm skipped for branch `{branch}`: no GitHub token configured in Settings -> Integrations (save `{project_key}` or `GITHUB_TOKEN`)."
         );
         return fail_outcome(hub, &store, repo_id, run_id, branch, notice);
     };
@@ -142,7 +144,7 @@ pub async fn run_post_completion_pr_hook<E: TurnExecutor + 'static>(
         &branch,
         pending_fallback_branch_sha.as_deref(),
         hub.hub_home(),
-        &token,
+        &resolved.token,
     ) {
         Ok(used) => used,
         Err(notice) => return fail_outcome(hub, &store, repo_id, run_id, branch, notice),
@@ -160,7 +162,7 @@ pub async fn run_post_completion_pr_hook<E: TurnExecutor + 'static>(
             branch,
             base,
             binding: &binding,
-            token: &token,
+            resolved: &resolved,
             include_local_base_merge_advice: used_consented_fallback,
         },
     )
@@ -213,9 +215,10 @@ pub async fn push_and_open_pr_for_run<E: TurnExecutor + 'static>(
     let repo_path = Path::new(&repo.path);
     let branch = build_swarm_pr_branch(run_id, &title);
 
-    let Some((token, _source)) = resolve_github_token(hub.hub_home()).await else {
+    let Some(resolved) = resolve_github_token_for_repo(hub.hub_home(), Some(repo_id)).await else {
+        let project_key = repo_github_token_secret_key(repo_id);
         let notice = format!(
-            "Manual PR push skipped for branch `{branch}`: no GitHub token configured in Settings -> Integrations."
+            "Manual PR push skipped for branch `{branch}`: no GitHub token configured in Settings -> Integrations (save `{project_key}` or `GITHUB_TOKEN`)."
         );
         return fail_outcome(hub, &store, repo_id, run_id, branch, notice);
     };
@@ -224,15 +227,19 @@ pub async fn push_and_open_pr_for_run<E: TurnExecutor + 'static>(
         let head_sha = match git::head_sha(repo_path) {
             Ok(sha) => sha,
             Err(err) => {
-                let safe = scrub(hub.hub_home(), &token, &err.to_string());
+                let safe = scrub(hub.hub_home(), &resolved.token, &err.to_string());
                 let notice =
                     format!("Manual PR push could not resolve HEAD for branch `{branch}`: {safe}");
                 return fail_outcome(hub, &store, repo_id, run_id, branch, notice);
             }
         };
-        if let Err(notice) =
-            materialize_fallback_branch(repo_path, &branch, Some(&head_sha), hub.hub_home(), &token)
-        {
+        if let Err(notice) = materialize_fallback_branch(
+            repo_path,
+            &branch,
+            Some(&head_sha),
+            hub.hub_home(),
+            &resolved.token,
+        ) {
             return fail_outcome(hub, &store, repo_id, run_id, branch, notice);
         }
     }
@@ -249,7 +256,7 @@ pub async fn push_and_open_pr_for_run<E: TurnExecutor + 'static>(
             branch,
             base,
             binding: &binding,
-            token: &token,
+            resolved: &resolved,
             include_local_base_merge_advice: true,
         },
     )
@@ -265,7 +272,7 @@ struct PushPrParams<'a> {
     branch: String,
     base: String,
     binding: &'a GitHubRepoBinding,
-    token: &'a str,
+    resolved: &'a ResolvedGitHubToken,
     include_local_base_merge_advice: bool,
 }
 
@@ -274,10 +281,16 @@ async fn push_and_create_pull_for_branch<E: TurnExecutor + 'static>(
     store: AdvisorStore,
     p: PushPrParams<'_>,
 ) -> PostCompletionPrOutcome {
-    if let Err(err) =
-        push_branch_to_origin(p.repo_path, &p.branch, hub.hub_home(), p.token, false).await
+    if let Err(err) = push_branch_to_origin(
+        p.repo_path,
+        &p.branch,
+        hub.hub_home(),
+        &p.resolved.token,
+        false,
+    )
+    .await
     {
-        let safe = scrub(hub.hub_home(), p.token, &err.to_string());
+        let safe = scrub(hub.hub_home(), &p.resolved.token, &err.to_string());
         let notice = format!(
             "PR-per-swarm could not push branch `{}` to `{}/{}`: {safe}",
             p.branch, p.binding.owner, p.binding.repo
@@ -296,10 +309,13 @@ async fn push_and_create_pull_for_branch<E: TurnExecutor + 'static>(
         pr_body.push_str("\n\n");
         pr_body.push_str(&format_local_base_merge_advice(&p.base));
     }
-    let client = match GitHubClient::new(hub.integration_endpoints(), p.token.to_owned()) {
-        Ok(c) => c.with_hub_home(hub.hub_home()),
+    let client = match GitHubClient::new(hub.integration_endpoints(), p.resolved.token.clone()) {
+        Ok(c) => c
+            .with_hub_home(hub.hub_home())
+            .with_token_origin(p.resolved.origin())
+            .with_project_token_key(repo_github_token_secret_key(p.repo_id)),
         Err(err) => {
-            let safe = scrub(hub.hub_home(), p.token, &err.to_string());
+            let safe = scrub(hub.hub_home(), &p.resolved.token, &err.to_string());
             let notice = format!("PR-per-swarm client initialization failed: {safe}");
             return fail_outcome(hub, &store, p.repo_id, p.run_id, p.branch, notice);
         }
@@ -318,7 +334,7 @@ async fn push_and_create_pull_for_branch<E: TurnExecutor + 'static>(
             hub, &store, p.repo_id, p.run_id, p.branch, linked, pr_number, pr_url, reused,
         ),
         Err(err) => {
-            let safe = scrub(hub.hub_home(), p.token, &err.to_string());
+            let safe = scrub(hub.hub_home(), &p.resolved.token, &err.to_string());
             let notice = format!(
                 "PR-per-swarm could not open pull request for branch `{}` on `{}/{}`: {safe}",
                 p.branch, p.binding.owner, p.binding.repo
@@ -1129,6 +1145,207 @@ mod tests {
             mock.hits.load(Ordering::SeqCst),
             1,
             "selecting Skip PR for now must not push or open a PR"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pr_per_swarm_uses_per_project_token_and_surfaces_scope_aware_errors() {
+        use std::net::SocketAddr;
+        use std::sync::Mutex;
+
+        use axum::{
+            Json, Router,
+            extract::State,
+            http::{HeaderMap, Method, StatusCode, Uri, header},
+            response::IntoResponse,
+            routing::any as any_route,
+        };
+        use serde_json::{Value, json};
+
+        use crate::adapters::integrations::IntegrationEndpoints;
+
+        const HUB_TOK_403: &str = "ghp_hub_wide_missing_pr_write_secret_1234";
+        const HUB_TOK_404: &str = "ghp_hub_wide_private_repo_404_secret_5678";
+        const PROJ_TOK_OK: &str = "github_pat_project_override_pr_write_9999";
+
+        #[derive(Default)]
+        struct ScopeMock {
+            seen_auth: Mutex<Vec<String>>,
+        }
+
+        async fn handler(
+            State(st): State<Arc<ScopeMock>>,
+            method: Method,
+            uri: Uri,
+            headers: HeaderMap,
+            raw: String,
+        ) -> impl IntoResponse {
+            let auth = headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_owned();
+            st.seen_auth.lock().unwrap().push(auth.clone());
+
+            if auth == format!("Bearer {HUB_TOK_403}")
+                && method == Method::POST
+                && uri.path() == "/repos/acme/demo/pulls"
+            {
+                return (
+                    StatusCode::FORBIDDEN,
+                    [("x-accepted-github-permissions", "pull_requests=write")],
+                    Json(json!({ "message": "Resource not accessible by personal access token" })),
+                )
+                    .into_response();
+            }
+
+            if auth == format!("Bearer {HUB_TOK_404}") {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(json!({ "message": "Not Found" })),
+                )
+                    .into_response();
+            }
+
+            if auth == format!("Bearer {PROJ_TOK_OK}")
+                && method == Method::POST
+                && uri.path() == "/repos/acme/demo/pulls"
+            {
+                let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                let head = parsed["head"].as_str().unwrap_or("").to_owned();
+                let base = parsed["base"].as_str().unwrap_or("main").to_owned();
+                return (
+                    StatusCode::CREATED,
+                    Json(json!({
+                        "number": 303,
+                        "title": parsed["title"].as_str().unwrap_or("PR"),
+                        "body": parsed["body"].as_str().unwrap_or(""),
+                        "state": "open",
+                        "draft": true,
+                        "merged": false,
+                        "mergeable_state": "clean",
+                        "head": { "ref": head, "sha": "deadbeef" },
+                        "base": { "ref": base },
+                        "html_url": "https://github.com/acme/demo/pull/303",
+                        "user": { "login": "swarm-bot" },
+                        "additions": 1,
+                        "deletions": 0,
+                        "changed_files": 1,
+                        "created_at": "2026-12-09T00:00:00Z",
+                        "updated_at": "2026-12-09T00:00:00Z"
+                    })),
+                )
+                    .into_response();
+            }
+
+            (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({ "message": "unexpected token" })),
+            )
+                .into_response()
+        }
+
+        let mock = Arc::new(ScopeMock::default());
+        let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .fallback(any_route(handler))
+            .with_state(Arc::clone(&mock));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let p = tmp.path();
+        let (home, repo_dir, bare) = (p.join("hub"), p.join("repo"), p.join("origin.git"));
+        fs::create_dir_all(&repo_dir).unwrap();
+        fs::create_dir_all(&bare).unwrap();
+        run_git(&bare, &["init", "--bare", "-q"]);
+        run_git(&repo_dir, &["init", "-q", "-b", "main"]);
+        run_git(&repo_dir, &["config", "user.email", "t@t"]);
+        run_git(&repo_dir, &["config", "user.name", "T"]);
+        fs::write(repo_dir.join("a.txt"), "base\n").unwrap();
+        run_git(&repo_dir, &["add", "."]);
+        run_git(&repo_dir, &["commit", "-q", "-m", "base"]);
+        let bare_str = bare.display().to_string();
+        run_git(&repo_dir, &["remote", "add", "origin", &bare_str]);
+        run_git(&repo_dir, &["push", "-q", "-u", "origin", "main"]);
+
+        let run_id = "run-scope-pr";
+        let title = "Token scope PR";
+        let branch = build_swarm_pr_branch(run_id, title);
+        run_git(&repo_dir, &["checkout", "-q", "-b", &branch]);
+        fs::write(repo_dir.join("work.txt"), "work\n").unwrap();
+        run_git(&repo_dir, &["add", "."]);
+        run_git(&repo_dir, &["commit", "-q", "-m", "work"]);
+
+        let hub = Arc::new(SwarmHub::open(home.clone(), Arc::new(DummyExec)).unwrap());
+        hub.set_integration_endpoints(IntegrationEndpoints::new(
+            format!("http://{addr}"),
+            format!("http://{addr}/graphql"),
+        ));
+        let reg = hub.register_repo(&repo_dir).unwrap();
+        let project_key = repo_github_token_secret_key(&reg.id);
+        let store = AdvisorStore::open(&repo_dir).unwrap();
+        store
+            .save_repo_integrations(&RepoIntegrationsConfig {
+                github: Some(GitHubRepoBinding {
+                    owner: "acme".into(),
+                    repo: "demo".into(),
+                    pr_per_swarm: true,
+                    draft_pr_default: true,
+                    base_branch: Some("main".into()),
+                    auto_detected: false,
+                }),
+                linear: None,
+            })
+            .unwrap();
+
+        // 1. Hub-wide token returning 403 surfaces Pull requests: write, token origin, and project key.
+        set_secret(&home, "GITHUB_TOKEN", HUB_TOK_403).unwrap();
+        let out_403 = run_post_completion_pr_hook(&hub, &reg.id, run_id, title, "Done").await;
+        assert!(out_403.pr_number.is_none());
+        let note_403 = out_403.notice.unwrap_or_default();
+        assert!(
+            note_403.contains("Pull requests: write"),
+            "403 notice must name missing Pull requests: write permission: {note_403}"
+        );
+        assert!(
+            note_403.contains("GITHUB_TOKEN") && note_403.contains(&project_key),
+            "403 notice must name token origin and per-project vault key: {note_403}"
+        );
+        assert!(
+            !note_403.contains(HUB_TOK_403),
+            "403 notice must never leak raw token: {note_403}"
+        );
+
+        // 2. Hub-wide token returning 404 on private repo surfaces owner/repo, origin, and project key.
+        set_secret(&home, "GITHUB_TOKEN", HUB_TOK_404).unwrap();
+        let out_404 = run_post_completion_pr_hook(&hub, &reg.id, run_id, title, "Done").await;
+        assert!(out_404.pr_number.is_none());
+        let note_404 = out_404.notice.unwrap_or_default();
+        assert!(
+            note_404.contains("acme/demo")
+                && note_404.contains("GITHUB_TOKEN")
+                && note_404.contains(&project_key),
+            "404 notice must name repo, token origin, and project key: {note_404}"
+        );
+        assert!(
+            !note_404.contains(HUB_TOK_404),
+            "404 notice must never leak raw token: {note_404}"
+        );
+
+        // 3. Per-project vault token overrides Hub-wide GITHUB_TOKEN and opens PR #303.
+        set_secret(&home, &project_key, PROJ_TOK_OK).unwrap();
+        let out_ok = run_post_completion_pr_hook(&hub, &reg.id, run_id, title, "Done").await;
+        assert_eq!(out_ok.pr_number, Some(303), "notice: {:?}", out_ok.notice);
+        assert_eq!(
+            mock.seen_auth.lock().unwrap().last().map(String::as_str),
+            Some(format!("Bearer {PROJ_TOK_OK}").as_str())
         );
 
         server.abort();
