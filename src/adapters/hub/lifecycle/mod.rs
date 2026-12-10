@@ -22,7 +22,12 @@ use crate::adapters::hub::types::{
 use crate::adapters::supervisor::{AttachedRunOptions, SwarmSupervisor};
 use crate::core::board::{SpawnFailureSnapshot, format_spawn_blocked_summary};
 use crate::core::error::CoreError;
-use crate::core::escalation::{EscalationCategory, EscalationStatus, SwarmEscalation};
+use crate::core::escalation::{
+    EscalationCategory, EscalationOption, EscalationStatus, PR_FALLBACK_BLOCKED_MARKER,
+    PR_FALLBACK_PUSH_OPTION, PR_FALLBACK_SKIP_OPTION, SwarmEscalation,
+    WORKTREE_FALLBACK_APPROVE_OPTION, WORKTREE_FALLBACK_DENY_OPTION, WORKTREE_FALLBACK_MARKER,
+    is_pr_fallback_blocked_escalation, is_worktree_fallback_escalation,
+};
 use crate::core::linear::SwarmLifecycleEvent;
 use crate::core::types::{MemberName, Seq};
 
@@ -495,6 +500,168 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         self.escalate_to_user(repo_id, &created.id, &user_title, &user_summary, &[])
     }
 
+    /// Ensures a single `AwaitingUser` Decision Card asking the owner whether builders/testers
+    /// may fall back to `workspace: "inherit"` after git worktree creation failed.
+    pub fn ensure_worktree_fallback_escalation(
+        &self,
+        repo_id: &str,
+        run_id: &str,
+        worktree_error: &str,
+    ) -> Result<SwarmEscalation, HubError> {
+        let clean_err = match worktree_error.trim() {
+            "" => "git worktree creation failed",
+            other => other,
+        };
+        let coord_summary = format!(
+            "{WORKTREE_FALLBACK_MARKER} Git worktree creation failed; owner consent required before builders/testers may work in the main checkout."
+        );
+        let coord_details = format!(
+            "Run: {run_id}\nWorktree error: {clean_err}\nBuilders and testers remain blocked from workspace 'inherit' until the owner explicitly approves."
+        );
+        let user_summary = format!(
+            "Git couldn't create an isolated worktree for this run, so builders and testers were stopped before editing your checkout.\n\nError: {clean_err}\n\nChoose whether to allow this run to build directly in your main checkout, or keep worktrees required while you fix the worktree issue."
+        );
+        let options = [
+            EscalationOption {
+                label: WORKTREE_FALLBACK_DENY_OPTION.to_owned(),
+                recommended: true,
+            },
+            EscalationOption {
+                label: WORKTREE_FALLBACK_APPROVE_OPTION.to_owned(),
+                recommended: false,
+            },
+        ];
+        self.ensure_owner_decision_card(
+            repo_id,
+            run_id,
+            is_worktree_fallback_escalation,
+            &coord_summary,
+            &coord_details,
+            "Worktrees failed — build in your main checkout?",
+            &user_summary,
+            &options,
+        )
+    }
+
+    /// Ensures a single `AwaitingUser` Decision Card when consented-fallback PR-per-swarm cannot
+    /// safely auto-push (e.g., HEAD contains non-run commits or dirty tree), surfacing the manual
+    /// "Push and open PR" action.
+    pub fn ensure_pr_fallback_blocked_escalation(
+        &self,
+        repo_id: &str,
+        run_id: &str,
+        branch: &str,
+        base: &str,
+        title: &str,
+        reason: &str,
+    ) -> Result<SwarmEscalation, HubError> {
+        let clean_reason = match reason.trim() {
+            "" => "checkout state was not safe for automatic branch push",
+            other => other,
+        };
+        let clean_title = title.trim();
+        let coord_summary = format!(
+            "{PR_FALLBACK_BLOCKED_MARKER} Automatic PR push blocked for branch `{branch}`: {clean_reason}"
+        );
+        let coord_details = format!(
+            "Run: {run_id}\nTitle: {clean_title}\nTarget branch: {branch}\nBase branch: {base}\nReason: {clean_reason}\nManual action: {PR_FALLBACK_PUSH_OPTION} (POST /push-pr)"
+        );
+        let user_title = if clean_title.is_empty() {
+            "PR not pushed — checkout needs review".to_owned()
+        } else {
+            format!("PR not pushed — {clean_title}")
+        };
+        let user_summary = format!(
+            "Swarm run `{run_id}` finished in consented checkout fallback mode, but automatic PR creation for branch `{branch}` (base `{base}`) was blocked so unrelated changes aren't pushed.\n\nReason: {clean_reason}\n\nInspect your checkout and use \"{PR_FALLBACK_PUSH_OPTION}\" when ready."
+        );
+        let options = [
+            EscalationOption {
+                label: PR_FALLBACK_PUSH_OPTION.to_owned(),
+                recommended: false,
+            },
+            EscalationOption {
+                label: PR_FALLBACK_SKIP_OPTION.to_owned(),
+                recommended: true,
+            },
+        ];
+        self.ensure_owner_decision_card(
+            repo_id,
+            run_id,
+            is_pr_fallback_blocked_escalation,
+            &coord_summary,
+            &coord_details,
+            &user_title,
+            &user_summary,
+            &options,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared deduplicating builder for owner-facing Decision Cards"
+    )]
+    fn ensure_owner_decision_card(
+        &self,
+        repo_id: &str,
+        run_id: &str,
+        matches_card: fn(&SwarmEscalation) -> bool,
+        coord_summary: &str,
+        coord_details: &str,
+        user_title: &str,
+        user_summary: &str,
+        options: &[EscalationOption],
+    ) -> Result<SwarmEscalation, HubError> {
+        let (_, store) = self.open_store(repo_id)?;
+        let existing: Vec<SwarmEscalation> = store
+            .list_escalations()?
+            .into_iter()
+            .filter(|e| e.run_id == run_id && matches_card(e))
+            .collect();
+
+        if let Some(awaiting) = existing
+            .iter()
+            .find(|e| e.status == EscalationStatus::AwaitingUser)
+        {
+            return Ok(awaiting.clone());
+        }
+
+        if let Some(pending) = existing
+            .iter()
+            .find(|e| e.status == EscalationStatus::PendingAdvisor)
+        {
+            return match self.escalate_to_user(
+                repo_id,
+                &pending.id,
+                user_title,
+                user_summary,
+                options,
+            ) {
+                Ok(promoted) => Ok(promoted),
+                Err(err) => {
+                    let current = store.get_escalation(&pending.id)?;
+                    if current.status == EscalationStatus::AwaitingUser {
+                        Ok(current)
+                    } else {
+                        Err(err)
+                    }
+                }
+            };
+        }
+
+        let created = store.create_escalation(
+            run_id,
+            "main",
+            EscalationCategory::ExternalActionRequired,
+            coord_summary,
+            Some(coord_details),
+        )?;
+        self.emit(HubEvent::EscalationCreated {
+            repo_id: repo_id.to_owned(),
+            escalation: created.clone(),
+        });
+        self.escalate_to_user(repo_id, &created.id, user_title, user_summary, options)
+    }
+
     fn dismiss_spawn_blocked_escalations(&self, repo_id: &str, run_id: &str, store: &AdvisorStore) {
         let Ok(escalations) = store.list_escalations() else {
             return;
@@ -695,4 +862,158 @@ async fn finalize_swarm_run<E: TurnExecutor + 'static>(
         &truncate_chars(&summary_text, 800),
     )
     .await;
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::too_many_lines,
+    reason = "unit tests"
+)]
+mod tests {
+    use std::fs;
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use tempfile::TempDir;
+
+    use crate::adapters::broker::AddWorkerParams;
+    use crate::adapters::config::{ModelsConfig, save_global_models_config};
+    use crate::adapters::drivers::{BoxTurnFuture, TurnExecutor, TurnOutcome, TurnRequest};
+    use crate::adapters::hub::{AdvisorStore, SwarmHub};
+    use crate::core::escalation::is_worktree_fallback_escalation;
+    use crate::core::types::{MemberName, ProofTier, RoleId, WorkspaceMode};
+
+    #[derive(Debug, Default)]
+    struct NoopExec;
+
+    impl TurnExecutor for NoopExec {
+        fn execute_turn(&self, _: TurnRequest) -> BoxTurnFuture<'_> {
+            Box::pin(async move {
+                Ok(TurnOutcome {
+                    session_id: None,
+                    final_text: "ok".to_owned(),
+                    quota_exhausted: false,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn healthy_worktree_inherit_refusal_raises_no_false_worktree_fallback_card() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("hub");
+        save_global_models_config(&home, &ModelsConfig::default()).unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "t@t"][..],
+            &["config", "user.name", "T"][..],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&repo_dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        fs::write(repo_dir.join("README.md"), "# healthy\n").unwrap();
+        assert!(
+            Command::new("git")
+                .args(["add", "."])
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            Command::new("git")
+                .args(["commit", "-q", "-m", "init"])
+                .current_dir(&repo_dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let hub = Arc::new(SwarmHub::open(home, Arc::new(NoopExec)).unwrap());
+        let reg = hub.register_repo(&repo_dir).unwrap();
+        let brief = hub
+            .create_brief_proposal(
+                &reg.id,
+                "Healthy worktrees test",
+                "Verify inherit refusal without worktree failure raises no false card.",
+                &[],
+                ProofTier::Stateful,
+            )
+            .unwrap();
+        let run = hub
+            .launch_brief(&reg.id, &brief.id, None, None, None)
+            .unwrap();
+        let broker = hub.active_swarm(&reg.id).unwrap().broker;
+        let coord = MemberName::coordinator();
+
+        // Coordinator forgets workspace: "share" on a healthy repo -> refused with share guidance,
+        // NOT a bogus "worktrees failed" card.
+        let err = broker
+            .add_worker(
+                &coord,
+                AddWorkerParams {
+                    name: "builder-1".into(),
+                    role: RoleId::Builder,
+                    brief: "build".into(),
+                    model: None,
+                    workspace: WorkspaceMode::Inherit,
+                    channels: vec!["main".into()],
+                    fork: None,
+                    owned_paths: Vec::new(),
+                },
+            )
+            .expect_err("Builder Inherit must be refused without consent")
+            .to_string();
+        assert!(
+            err.contains("workspace: \"share\""),
+            "healthy refusal must tell coordinator to pass workspace:\"share\", got: {err}"
+        );
+        assert!(
+            !err.to_ascii_lowercase().contains("decision card"),
+            "healthy refusal must not claim a decision card was raised: {err}"
+        );
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let store = AdvisorStore::open(&repo_dir).unwrap();
+        let false_cards: Vec<_> = store
+            .list_escalations()
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.run_id == run.run_id && is_worktree_fallback_escalation(e))
+            .collect();
+        assert!(
+            false_cards.is_empty(),
+            "healthy worktrees must raise zero [worktree-fallback] cards, found: {false_cards:?}"
+        );
+
+        // Retrying with Share succeeds cleanly.
+        broker
+            .add_worker(
+                &coord,
+                AddWorkerParams {
+                    name: "builder-1".into(),
+                    role: RoleId::Builder,
+                    brief: "build".into(),
+                    model: None,
+                    workspace: WorkspaceMode::Share,
+                    channels: vec!["main".into()],
+                    fork: None,
+                    owned_paths: Vec::new(),
+                },
+            )
+            .expect("Builder Share succeeds on healthy repo");
+
+        let _ = hub.stop_active_swarm(&reg.id);
+    }
 }

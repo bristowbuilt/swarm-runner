@@ -59,6 +59,10 @@ impl Run {
             &crate::with_saved_models(hub.clone()),
         )
         .expect("broker");
+        // Builders/testers here work in the repo root, which a git repo allows only with owner consent.
+        broker
+            .set_inherit_workspace_consent(true)
+            .expect("inherit consent");
         let broker = Arc::new(broker);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await

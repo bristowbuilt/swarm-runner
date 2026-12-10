@@ -106,6 +106,10 @@ impl Run {
         let workspace = if role == RoleId::Builder {
             WorkspaceMode::Share
         } else {
+            // A tester in the root of a git repo needs the owner's consent.
+            self.broker
+                .set_inherit_workspace_consent(true)
+                .expect("inherit consent");
             WorkspaceMode::Inherit
         };
         self.broker
@@ -178,6 +182,9 @@ impl Run {
 
     /// A builder that works directly in the project folder.
     fn add_in_root(&self, worker: &str, ticket: Option<&str>) {
+        self.broker
+            .set_inherit_workspace_consent(true)
+            .expect("inherit consent");
         self.broker
             .add_worker_on_ticket(
                 &MemberName::coordinator(),

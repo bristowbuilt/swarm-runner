@@ -269,6 +269,7 @@ impl Harness {
             .launch_brief(&repo.id, &brief.id, None, None, None)
             .unwrap();
         let broker = self.hub.active_swarm(&repo.id).unwrap().broker;
+        broker.set_inherit_workspace_consent(true).unwrap();
         (repo.id, rec.run_id, broker)
     }
 
@@ -544,6 +545,7 @@ async fn design_broker(tmp: &TempDir, mode: WorkflowMode) -> (Arc<SwarmBroker>, 
         SwarmBroker::open_with_models_config(repo, tmp.path().join("run"), ModelsConfig::default())
             .unwrap();
     broker.set_workflow_mode(mode).unwrap();
+    broker.set_inherit_workspace_consent(true).unwrap();
     broker
         .add_worker(&MemberName::coordinator(), builder_params("builder-1"))
         .unwrap();

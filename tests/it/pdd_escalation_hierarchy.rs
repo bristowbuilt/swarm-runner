@@ -672,6 +672,10 @@ async fn inv_esc_3_mcp_escalate_coordinator_gate_and_owner_wakeup() {
     let (broker, coord_token) =
         SwarmBroker::open_with_models_config(repo_dir, run_dir, ModelsConfig::default())
             .expect("open broker");
+    // The builder here works in the repo root, which a git repo allows only with owner consent.
+    broker
+        .set_inherit_workspace_consent(true)
+        .expect("inherit consent");
     let broker = Arc::new(broker);
     let app = build_mcp_router(Arc::clone(&broker));
 
@@ -1916,6 +1920,10 @@ async fn inv_esc_5_raw_human_and_owner_board_mentions_produce_zero_alerts_and_no
     let (repo_id, _run_id, _coord_token) = h.register_and_launch("No Raw Human Scraping").await;
     let active = h.hub.active_swarm(&repo_id).expect("active swarm");
 
+    active
+        .broker
+        .set_inherit_workspace_consent(true)
+        .expect("inherit consent");
     active
         .broker
         .add_worker(

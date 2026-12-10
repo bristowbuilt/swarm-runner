@@ -17,7 +17,9 @@ use tempfile::TempDir;
 #[path = "it/isolated.rs"]
 mod isolated;
 
+use swarm_runner::adapters::broker::WORKTREE_INHERIT_CONSENT_META_KEY;
 use swarm_runner::adapters::drivers::{BoxTurnFuture, TurnExecutor, TurnOutcome, TurnRequest};
+use swarm_runner::adapters::store::BoardStore;
 use swarm_runner::adapters::supervisor::{RunOptions, SwarmSupervisor};
 
 /// Deterministic scripted executor simulating a full live PDD multi-agent swarm
@@ -301,6 +303,13 @@ async fn supervisor_orchestrates_live_pdd_board_swarm_to_completion() {
             .expect("git");
         assert!(ok.success(), "git {args:?}");
     }
+
+    // The builder works in the repo root (`workspace: "inherit"`), which a git repo allows only
+    // with the owner's consent; seed it the way the owner's card answer records it.
+    std::fs::create_dir_all(&run_dir).expect("create run dir");
+    BoardStore::open(&run_dir.join("run.db"))
+        .and_then(|store| store.set_meta(WORKTREE_INHERIT_CONSENT_META_KEY, "true"))
+        .expect("seed inherit consent");
 
     let executor = Arc::new(ScriptedPddExecutor::new());
     let supervisor = SwarmSupervisor::new(executor);

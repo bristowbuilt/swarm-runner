@@ -1,5 +1,6 @@
 //! GitHub REST v3 HTTP adapter and branch push helper.
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -9,7 +10,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
-use crate::adapters::integrations::IntegrationEndpoints;
+use crate::adapters::integrations::{
+    IntegrationEndpoints, RepoProbeTarget, probe_repo_permissions_http,
+};
 use crate::adapters::secrets::redact_with_vault_secrets;
 use crate::core::error::CoreError;
 use crate::core::github::{
@@ -18,8 +21,12 @@ use crate::core::github::{
     UpdateIssueInput, validate_comment_body, validate_create_issue, validate_create_pr,
     validate_merge_pr, validate_submit_review, validate_update_issue,
 };
-use crate::core::integrations::{is_valid_github_owner, is_valid_github_repo};
-use crate::core::secrets::redact_text_with_secrets;
+use crate::core::github_scope::{
+    GitHubRepoProbeResult, GitHubTokenOrigin, format_forbidden_scope_error,
+    format_repo_not_found_scope_error,
+};
+use crate::core::integrations::{TokenSource, is_valid_github_owner, is_valid_github_repo};
+use crate::core::secrets::{mask_secret_value, redact_text_with_secrets};
 
 const GITHUB_API_VERSION: &str = "2022-11-28";
 const GITHUB_ACCEPT: &str = "application/vnd.github+json";
@@ -74,6 +81,8 @@ pub struct GitHubClient {
     base_url: String,
     token: String,
     hub_home: Option<PathBuf>,
+    token_origin: GitHubTokenOrigin,
+    project_token_key: Option<String>,
     http: reqwest::Client,
 }
 
@@ -91,10 +100,17 @@ impl GitHubClient {
             .timeout(HTTP_TIMEOUT)
             .build()
             .map_err(|e| GitHubError::Transport(e.to_string()))?;
+        let masked_hint = Some(mask_secret_value(&token));
         Ok(Self {
             base_url,
             token,
             hub_home: None,
+            token_origin: GitHubTokenOrigin {
+                source: TokenSource::None,
+                secret_key: None,
+                masked_hint,
+            },
+            project_token_key: None,
             http,
         })
     }
@@ -105,12 +121,63 @@ impl GitHubClient {
         self
     }
 
+    #[must_use]
+    pub fn with_token_origin(mut self, mut origin: GitHubTokenOrigin) -> Self {
+        if origin.masked_hint.is_none() {
+            origin.masked_hint = Some(mask_secret_value(&self.token));
+        }
+        self.token_origin = origin;
+        self
+    }
+
+    #[must_use]
+    pub fn with_token_source(mut self, source: TokenSource) -> Self {
+        self.token_origin.source = source;
+        self
+    }
+
+    #[must_use]
+    pub fn with_project_token_key(mut self, key: impl Into<String>) -> Self {
+        self.project_token_key = Some(key.into());
+        self
+    }
+
     fn scrub(&self, raw: &str) -> String {
         let s = self
             .hub_home
             .as_deref()
             .map_or_else(|| raw.to_owned(), |h| redact_with_vault_secrets(h, raw));
         redact_text_with_secrets(&s, &[self.token.as_str()])
+    }
+
+    async fn send_raw(
+        &self,
+        m: Method,
+        o: &str,
+        r: &str,
+        suffix: &str,
+        body: Option<Value>,
+    ) -> GhRes<reqwest::Response> {
+        let url = format!("{}/repos/{o}/{r}{suffix}", self.base_url);
+        let mut req = self
+            .http
+            .request(m, url)
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+            .header(header::ACCEPT, GITHUB_ACCEPT)
+            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
+            .header(header::USER_AGENT, GITHUB_USER_AGENT);
+        if let Some(payload) = body {
+            req = req.json(&payload);
+        }
+        req.send()
+            .await
+            .map_err(|e| GitHubError::Transport(self.scrub(&e.to_string())))
+    }
+
+    async fn is_repo_root_not_found(&self, o: &str, r: &str) -> bool {
+        self.send_raw(Method::GET, o, r, "", None)
+            .await
+            .is_ok_and(|resp| resp.status() == StatusCode::NOT_FOUND)
     }
 
     async fn req(
@@ -124,22 +191,11 @@ impl GitHubClient {
         if !is_valid_github_owner(o) || !is_valid_github_repo(r) {
             return Err(GitHubError::InvalidInput(format!("invalid repo '{o}/{r}'")));
         }
-        let url = format!("{}/repos/{o}/{r}{suffix}", self.base_url);
-        let mut req = self
-            .http
-            .request(m, url)
-            .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
-            .header(header::ACCEPT, GITHUB_ACCEPT)
-            .header("X-GitHub-Api-Version", GITHUB_API_VERSION)
-            .header(header::USER_AGENT, GITHUB_USER_AGENT);
-        if let Some(payload) = body {
-            req = req.json(&payload);
-        }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| GitHubError::Transport(self.scrub(&e.to_string())))?;
+        let method_name = m.as_str().to_owned();
+        let resp = self.send_raw(m, o, r, suffix, body).await?;
         let status = resp.status();
+        let accepted = header_str(&resp, "x-accepted-github-permissions");
+        let scopes = header_str(&resp, "x-oauth-scopes");
         let text = resp
             .text()
             .await
@@ -148,8 +204,44 @@ impl GitHubClient {
             let safe = self.scrub(&extract_error_message(&text));
             return Err(match status {
                 StatusCode::UNAUTHORIZED => GitHubError::Unauthorized(safe),
-                StatusCode::FORBIDDEN => GitHubError::Forbidden(safe),
-                StatusCode::NOT_FOUND => GitHubError::NotFound(safe),
+                StatusCode::FORBIDDEN => {
+                    let mut msg = format_forbidden_scope_error(
+                        &method_name,
+                        suffix,
+                        o,
+                        r,
+                        &self.token_origin,
+                        accepted.as_deref(),
+                        scopes.as_deref(),
+                        &safe,
+                    );
+                    if let Some(key) = self
+                        .project_token_key
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|k| !k.is_empty())
+                    {
+                        let _ = write!(
+                            msg,
+                            " Or set a per-project token in Settings -> Secrets under `{key}`."
+                        );
+                    }
+                    GitHubError::Forbidden(self.scrub(&msg))
+                }
+                StatusCode::NOT_FOUND => {
+                    if suffix.is_empty() || self.is_repo_root_not_found(o, r).await {
+                        let msg = format_repo_not_found_scope_error(
+                            o,
+                            r,
+                            &self.token_origin,
+                            self.project_token_key.as_deref(),
+                            &safe,
+                        );
+                        GitHubError::NotFound(self.scrub(&msg))
+                    } else {
+                        GitHubError::NotFound(safe)
+                    }
+                }
                 StatusCode::UNPROCESSABLE_ENTITY => GitHubError::Unprocessable(safe),
                 _ => GitHubError::Upstream {
                     status: status.as_u16(),
@@ -415,6 +507,21 @@ impl GitHubClient {
         let _ = self.req(Method::POST, o, r, &s, None).await?;
         Ok(())
     }
+
+    /// Probes the resolved token's repository capabilities (read repo, read/write issues,
+    /// push / `Contents: write`, and open PR / `Pull requests: write`) without mutating state.
+    pub async fn probe_repo_permissions(&self, o: &str, r: &str) -> GitHubRepoProbeResult {
+        let target = RepoProbeTarget {
+            base_url: &self.base_url,
+            token: &self.token,
+            hub_home: self.hub_home.as_deref(),
+            origin: &self.token_origin,
+            project_token_key: self.project_token_key.as_deref(),
+            owner: o,
+            repo: r,
+        };
+        probe_repo_permissions_http(&self.http, &target).await
+    }
 }
 
 fn normalize_gh_object(v: &mut Value) {
@@ -481,6 +588,13 @@ fn normalize_state(state: Option<&str>) -> GhRes<&'static str> {
         ))),
     }
 }
+fn header_str(resp: &reqwest::Response, name: &str) -> Option<String> {
+    resp.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned)
+}
+
 fn extract_error_message(body: &str) -> String {
     if let Ok(v) = serde_json::from_str::<Value>(body)
         && let Some(m) = v.get("message").and_then(Value::as_str)

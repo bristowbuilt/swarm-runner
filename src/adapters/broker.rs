@@ -16,15 +16,16 @@ use crate::adapters::packs_loader::PacksLoader;
 use crate::adapters::providers::resolve_effective_models_config_blocking;
 use crate::adapters::store::{BoardStore, ChannelInfo, StoreError};
 use crate::core::board::{BoardPost, MemberRecord, should_wake_member};
-use crate::core::completion::is_independent_qa_role;
+use crate::core::completion::{approved_commits, is_independent_qa_role};
 use crate::core::error::CoreError;
+use crate::core::escalation::{EscalationCategory, WORKTREE_FALLBACK_MARKER};
 use crate::core::pdd::{
     InvariantSignOff, PddSpec, SignOffMode, authorize_unlocked_spec_mutation,
     validate_role_separation,
 };
 use crate::core::policy::{
     authorize_add_worker, authorize_kill, authorize_model_switch, authorize_set_plan,
-    authorize_set_title, validate_owned_paths,
+    authorize_set_title, authorize_workspace_mode, role_requires_worktree, validate_owned_paths,
 };
 use crate::core::providers::model_fits_driver;
 use crate::core::types::{
@@ -57,6 +58,12 @@ pub use broker_progress::{
 };
 
 pub const MAX_ACTIVITY_PER_MEMBER: usize = 50;
+
+/// Board meta key recording explicit owner consent to run builders/testers in `workspace: "inherit"`.
+pub const WORKTREE_INHERIT_CONSENT_META_KEY: &str = "worktree_inherit_consent";
+
+/// Board meta key storing the last git worktree error so an inherit refusal can quote the real cause.
+const LAST_WORKTREE_ERROR_META_KEY: &str = "last_worktree_error";
 
 #[derive(Debug, Error)]
 pub enum BrokerError {
@@ -339,6 +346,59 @@ impl SwarmBroker {
         Ok(store.get_meta("goal")?)
     }
 
+    /// Returns the starting commit SHA (`base_sha`) recorded when this run was opened.
+    pub fn base_sha(&self) -> Result<Option<String>, BrokerError> {
+        let store = self.lock_store()?;
+        Ok(store.get_meta("base_sha")?)
+    }
+
+    /// Returns the branch name recorded on the repository root when this run was opened.
+    pub fn base_branch(&self) -> Result<Option<String>, BrokerError> {
+        let store = self.lock_store()?;
+        Ok(store.get_meta(broker_merge::BASE_BRANCH_META_KEY)?)
+    }
+
+    /// Returns commits in `base..head` that are not covered by any standing independent approval
+    /// and were not created by the swarm merge queue.
+    pub fn unapproved_commits_since_base(
+        &self,
+        base: &str,
+        head: &str,
+    ) -> Result<Vec<String>, BrokerError> {
+        let ledger = self.get_verification_ledger()?;
+        let builders = self.builder_tips()?;
+        let covered = approved_commits(&ledger, &builders);
+        if covered.iter().any(|c| c == head) {
+            return Ok(Vec::new());
+        }
+        match git::commits_not_covered(self.repo_root(), base, head, &covered) {
+            Ok(commits) => Ok(commits
+                .into_iter()
+                .filter(|c| !ledger.queue_merges.contains(c))
+                .collect()),
+            Err(_) => Ok(vec![head.to_owned()]),
+        }
+    }
+
+    /// Returns `true` iff the owner explicitly consented to running builders/testers in
+    /// `workspace: "inherit"` on this run.
+    pub fn has_inherit_workspace_consent(&self) -> Result<bool, BrokerError> {
+        let store = self.lock_store()?;
+        Ok(store
+            .get_meta(WORKTREE_INHERIT_CONSENT_META_KEY)?
+            .is_some_and(|v| v == "true"))
+    }
+
+    /// Persists the owner's worktree-fallback consent decision in `run.db` metadata.
+    pub fn set_inherit_workspace_consent(&self, consented: bool) -> Result<(), BrokerError> {
+        let store = self.lock_store()?;
+        store.set_meta(
+            WORKTREE_INHERIT_CONSENT_META_KEY,
+            if consented { "true" } else { "false" },
+        )?;
+        Ok(())
+    }
+
     pub fn list_members_with_tokens(&self) -> Result<Vec<(MemberRecord, String)>, BrokerError> {
         let store = self.lock_store()?;
         Ok(store.list_members_with_tokens()?)
@@ -586,30 +646,13 @@ impl SwarmBroker {
         } else {
             params.workspace
         };
-        let workspace_path = match workspace {
-            WorkspaceMode::Inherit => self.repo_root.to_string_lossy().to_string(),
-            WorkspaceMode::Share | WorkspaceMode::Branch => {
-                if git::is_git_repo(&self.repo_root) {
-                    let wt_dir = self.run_dir.join("worktrees").join(worker_name.as_str());
-                    let branch = format!(
-                        "swarm/{}-{}",
-                        worker_name.as_str(),
-                        &uuid::Uuid::new_v4().to_string()[..8]
-                    );
-                    let created = git::create_worktree(&self.repo_root, &wt_dir, &branch)?;
-                    // Record the branch at once: run-end cleanup deletes only recorded branches,
-                    // and `swarm-runner gc` uses the record to tie the branch to this run.
-                    broker_cleanup::record_worker_branch(
-                        &*self.lock_store()?,
-                        &worker_name,
-                        &branch,
-                    )?;
-                    created.to_string_lossy().to_string()
-                } else {
-                    self.repo_root.to_string_lossy().to_string()
-                }
-            }
-        };
+        let workspace_path = self.provision_worker_workspace(
+            actor,
+            &worker_name,
+            params.role,
+            workspace,
+            &primary_channel,
+        )?;
 
         let worker_base_sha = git::head_sha(Path::new(&workspace_path))
             .or_else(|_| git::head_sha(&self.repo_root))
@@ -665,6 +708,106 @@ impl SwarmBroker {
         self.notify.notify_waiters();
 
         Ok(added)
+    }
+
+    /// Enforces worktree isolation for builders/testers, provisions a `share`/`branch` worktree
+    /// when requested, and emits a `[worktree-fallback]` escalation event when worktree creation
+    /// fails or unconsented `inherit` is refused.
+    fn provision_worker_workspace(
+        &self,
+        actor: &MemberName,
+        worker_name: &MemberName,
+        role: RoleId,
+        workspace: WorkspaceMode,
+        channel: &ChannelName,
+    ) -> Result<String, BrokerError> {
+        let is_git = git::is_git_repo(&self.repo_root);
+        let inherit_consented = self.has_inherit_workspace_consent()?;
+        if let Err(err) =
+            authorize_workspace_mode(actor, role, workspace, is_git, inherit_consented)
+        {
+            if let Some(detail) = self
+                .lock_store()
+                .ok()
+                .and_then(|s| s.get_meta(LAST_WORKTREE_ERROR_META_KEY).ok().flatten())
+                .filter(|s| !s.trim().is_empty())
+            {
+                self.emit_worktree_fallback_event(
+                    channel,
+                    format!(
+                        "{WORKTREE_FALLBACK_MARKER} Blocked workspace='inherit' for '@{worker_name}' ({}) until owner approves.",
+                        role.as_str()
+                    ),
+                    detail,
+                );
+                return Err(CoreError::PermissionDenied {
+                    actor: actor.to_string(),
+                    action: "swarm.add",
+                    reason: format!(
+                        "role '{}' requires an isolated git worktree and cannot fall back to workspace 'inherit' without explicit owner consent; an owner Decision Card has been raised after the worktree failure — wait for owner approval instead of retrying",
+                        role.as_str()
+                    ),
+                }
+                .into());
+            }
+            return Err(err.into());
+        }
+        match workspace {
+            WorkspaceMode::Inherit => Ok(self.repo_root.to_string_lossy().to_string()),
+            WorkspaceMode::Share | WorkspaceMode::Branch => {
+                if !is_git {
+                    return Ok(self.repo_root.to_string_lossy().to_string());
+                }
+                let wt_dir = self.run_dir.join("worktrees").join(worker_name.as_str());
+                let branch = format!(
+                    "swarm/{}-{}",
+                    worker_name.as_str(),
+                    &uuid::Uuid::new_v4().to_string()[..8]
+                );
+                let created = match git::create_worktree(&self.repo_root, &wt_dir, &branch) {
+                    Ok(path) => {
+                        if let Ok(s) = self.lock_store() {
+                            let _ = s.set_meta(LAST_WORKTREE_ERROR_META_KEY, "");
+                        }
+                        path
+                    }
+                    Err(err) => {
+                        let err_msg = err.to_string();
+                        if role_requires_worktree(role) {
+                            if let Ok(s) = self.lock_store() {
+                                let _ = s.set_meta(LAST_WORKTREE_ERROR_META_KEY, &err_msg);
+                            }
+                            self.emit_worktree_fallback_event(
+                                channel,
+                                format!(
+                                    "{WORKTREE_FALLBACK_MARKER} Git worktree creation failed for '@{worker_name}' ({}).",
+                                    role.as_str()
+                                ),
+                                err_msg,
+                            );
+                        }
+                        return Err(err.into());
+                    }
+                };
+                // Record the branch at once: run-end cleanup deletes only recorded branches,
+                // and `swarm-runner gc` uses the record to tie the branch to this run.
+                broker_cleanup::record_worker_branch(&*self.lock_store()?, worker_name, &branch)?;
+                Ok(created.to_string_lossy().to_string())
+            }
+        }
+    }
+
+    fn emit_worktree_fallback_event(&self, channel: &ChannelName, summary: String, detail: String) {
+        let _ = self
+            .events
+            .send(BrokerEvent::EscalationRequested(EscalationRequest {
+                category: EscalationCategory::ExternalActionRequired,
+                summary,
+                details: Some(detail),
+                channel: channel.clone(),
+                post_seq: self.latest_seq().unwrap_or(Seq::ZERO),
+                design_check: None,
+            }));
     }
 
     /// Refuses an add the mode or caller does not allow, a name already taken, a ticket from
