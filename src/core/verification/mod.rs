@@ -9,6 +9,7 @@ mod surface_evals;
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::benchmark::BenchmarkRun;
 use crate::core::check_mode::CheckMode;
 use crate::core::error::CoreError;
 use crate::core::formal::FormalCheckRun;
@@ -41,6 +42,7 @@ pub enum ProofKind {
     FormalModel,
     MutationCheck,
     ReviewSignOff,
+    Benchmark,
 }
 
 /// Executed blast-radius safety proof attached to an independent verifier record.
@@ -138,6 +140,9 @@ pub enum ProofDetail {
         #[serde(default)]
         checks_run: Vec<String>,
     },
+    Benchmark {
+        run: BenchmarkRun,
+    },
 }
 
 /// Unified verification evidence record anchored to a commit SHA.
@@ -192,6 +197,14 @@ impl ProofRecord {
     pub const fn formal_check(&self) -> Option<&FormalCheckRun> {
         match &self.detail {
             ProofDetail::FormalModel { run } => Some(run),
+            _ => None,
+        }
+    }
+
+    /// Benchmark run when this record is a [`ProofKind::Benchmark`].
+    pub const fn benchmark_run(&self) -> Option<&BenchmarkRun> {
+        match &self.detail {
+            ProofDetail::Benchmark { run } => Some(run),
             _ => None,
         }
     }
@@ -452,4 +465,10 @@ pub struct CompletionGateContext<'a> {
     pub unreviewed_commits: &'a [String],
     /// Repository-local `.swarm/verify/<name>/ctl` verification packs discovered on disk.
     pub discovered_verification_packs: &'a [String],
+    /// Whether any `.swarm/bench/**` files (excluding `out/` and `tmp/`) changed in the run diff.
+    pub bench_files_changed: bool,
+    /// Whether the benchmark gate was opted into via `[project] benchmarks = true` or run meta.
+    pub benchmark_opt_in: bool,
+    /// Repository-local `.swarm/bench/<name>/bench` levers discovered on disk.
+    pub discovered_benchmarks: &'a [String],
 }

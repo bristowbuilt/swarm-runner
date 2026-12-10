@@ -4,7 +4,7 @@ use crate::core::pdd::PddSpec;
 use crate::core::types::WorkflowMode;
 
 use super::surface_evals::{
-    eval_blast_radius, eval_formal, eval_pack, eval_signoff, eval_visual,
+    eval_benchmark, eval_blast_radius, eval_formal, eval_pack, eval_signoff, eval_visual,
     evaluate_unreviewed_commits,
 };
 use super::{
@@ -21,7 +21,12 @@ pub fn compute_obligations(ctx: &CompletionGateContext<'_>) -> Vec<Obligation> {
 
 /// Evaluates all orthogonal verification obligations and produces [`CompletionGateResult`].
 pub fn evaluate_obligations(ctx: &CompletionGateContext<'_>) -> CompletionGateResult {
-    if !ctx.has_builders && ctx.changed_files_count == 0 && !ctx.formal_files_changed {
+    if !ctx.has_builders
+        && ctx.changed_files_count == 0
+        && !ctx.formal_files_changed
+        && !ctx.bench_files_changed
+        && !ctx.benchmark_opt_in
+    {
         let checks = vec![GateCheckView {
             id: "noop".to_owned(),
             label: "No code edits required".to_owned(),
@@ -111,6 +116,9 @@ fn compute_obligations_inner(
     }
     if let Some(formal_ob) = eval_formal(ctx, blockers) {
         out.push(formal_ob);
+    }
+    if let Some(bench_ob) = eval_benchmark(ctx, blockers) {
+        out.push(bench_ob);
     }
     out.push(eval_signoff(ctx, blockers));
     out

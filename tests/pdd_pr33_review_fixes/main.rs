@@ -351,6 +351,7 @@ proptest! {
                 locked_decisions: vec![format!("Decision-{tag}-{i}")],
                 proof_tier: tier,
                 workflow_mode: mode,
+                benchmark_required: false,
                 status: BriefStatus::Pending,
                 launched_run_id: None,
                 created_at_utc: "2026-12-08T00:00:00Z".to_owned(),

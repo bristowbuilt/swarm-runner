@@ -9,6 +9,7 @@ use crate::adapters::git;
 use crate::adapters::jigs::{CheckStatus, check_timeout, run_shell_within_limit};
 use crate::adapters::store::BoardStore;
 use crate::adapters::worktree_cache;
+use crate::core::benchmark::BenchmarkRun;
 use crate::core::board::{BoardPost, MemberRecord};
 use crate::core::check_mode::CheckMode;
 use crate::core::completion::{
@@ -28,6 +29,7 @@ use crate::core::verify_pack::VerificationPackRun;
 const LEDGER_META_KEY: &str = "verification_ledger";
 const TICKETS_META_KEY: &str = "tickets";
 const WORKFLOW_MODE_META_KEY: &str = "workflow_mode";
+const BENCHMARK_REQUIRED_META_KEY: &str = "benchmark_required";
 
 /// Legacy `pdd{action:"record_verification"}` shim arguments mapped onto Verification v2 proofs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -79,6 +81,21 @@ impl SwarmBroker {
         match guard.get_meta(WORKFLOW_MODE_META_KEY)? {
             Some(raw) => Ok(serde_json::from_str(&raw).unwrap_or(WorkflowMode::Standard)),
             None => Ok(WorkflowMode::Standard),
+        }
+    }
+
+    pub fn set_benchmark_required(&self, required: bool) -> Result<(), BrokerError> {
+        let guard = self.lock_store()?;
+        let encoded = serde_json::to_string(&required)?;
+        guard.set_meta(BENCHMARK_REQUIRED_META_KEY, &encoded)?;
+        Ok(())
+    }
+
+    pub fn get_benchmark_required(&self) -> Result<bool, BrokerError> {
+        let guard = self.lock_store()?;
+        match guard.get_meta(BENCHMARK_REQUIRED_META_KEY)? {
+            Some(raw) => Ok(serde_json::from_str(&raw).unwrap_or(false)),
+            None => Ok(false),
         }
     }
 
@@ -897,6 +914,43 @@ impl SwarmBroker {
         self.update_verification_ledger(|ledger| ledger.record(record))
     }
 
+    /// Appends a benchmark run to the unified ledger as [`ProofKind::Benchmark`].
+    pub fn record_benchmark_run(&self, run: BenchmarkRun) -> Result<(), BrokerError> {
+        let runner = run
+            .runner
+            .as_deref()
+            .and_then(|r| MemberName::parse_any(r).ok())
+            .unwrap_or_else(MemberName::coordinator);
+        let role = self.member_role(&runner).unwrap_or(RoleId::Qa);
+        self.record_benchmark_run_by(&runner, role, run)
+    }
+
+    /// Appends a benchmark run attributed to `actor` and `role`.
+    pub fn record_benchmark_run_by(
+        &self,
+        actor: &MemberName,
+        role: RoleId,
+        run: BenchmarkRun,
+    ) -> Result<(), BrokerError> {
+        let passed = run.satisfies_gate(None);
+        let recorded_at_utc = if run.recorded_at_utc.is_empty() {
+            Utc::now().to_rfc3339()
+        } else {
+            run.recorded_at_utc.clone()
+        };
+        let record = ProofRecord {
+            kind: ProofKind::Benchmark,
+            commit_sha: run.head_sha.clone(),
+            runner: actor.clone(),
+            runner_role: role,
+            passed,
+            summary: run.summary.clone(),
+            recorded_at_utc,
+            detail: ProofDetail::Benchmark { run },
+        };
+        self.update_verification_ledger(|ledger| ledger.record(record))
+    }
+
     /// An approval in a builder's own worktree is of a commit: nothing uncommitted before the
     /// full check, the check passes there, and the worktree is still that commit afterwards.
     fn check_builder_commit(
@@ -1069,32 +1123,36 @@ impl SwarmBroker {
             .any(|m| m.role == RoleId::Builder);
         let builders = self.builder_tips()?;
 
-        let (current_head_sha, changed_files, formal_files_changed, unreviewed) =
-            if git::is_git_repo(self.repo_root()) {
-                let head = git::head_sha(self.repo_root()).ok();
-                let base = self.lock_store()?.get_meta("base_sha")?;
-                let raw_changed =
-                    git::changed_files_since(self.repo_root(), base.as_deref().unwrap_or("HEAD"))
-                        .unwrap_or_default();
-                let formal_changed = raw_changed.iter().any(|p| is_formal_model_file(p));
-                let changed: Vec<String> = raw_changed
-                    .into_iter()
-                    .filter(|p| {
-                        let norm = p.replace('\\', "/");
-                        let norm = norm.trim_start_matches("./");
-                        norm != ".swarm" && !norm.starts_with(".swarm/")
-                    })
-                    .collect();
-                let unreviewed = match (&head, &base) {
-                    (Some(head), Some(base)) => {
-                        self.unreviewed_commits(base, head, &ledger, &builders)
-                    }
-                    _ => Vec::new(),
-                };
-                (head, changed, formal_changed, unreviewed)
-            } else {
-                (None, Vec::new(), false, Vec::new())
+        let (
+            current_head_sha,
+            changed_files,
+            formal_files_changed,
+            bench_files_changed,
+            unreviewed,
+        ) = if git::is_git_repo(self.repo_root()) {
+            let head = git::head_sha(self.repo_root()).ok();
+            let base = self.lock_store()?.get_meta("base_sha")?;
+            let raw_changed =
+                git::changed_files_since(self.repo_root(), base.as_deref().unwrap_or("HEAD"))
+                    .unwrap_or_default();
+            let formal_changed = raw_changed.iter().any(|p| is_formal_model_file(p));
+            let bench_changed = raw_changed.iter().any(|p| is_benchmark_file(p));
+            let changed: Vec<String> = raw_changed
+                .into_iter()
+                .filter(|p| {
+                    let norm = p.replace('\\', "/");
+                    let norm = norm.trim_start_matches("./");
+                    norm != ".swarm" && !norm.starts_with(".swarm/")
+                })
+                .collect();
+            let unreviewed = match (&head, &base) {
+                (Some(head), Some(base)) => self.unreviewed_commits(base, head, &ledger, &builders),
+                _ => Vec::new(),
             };
+            (head, changed, formal_changed, bench_changed, unreviewed)
+        } else {
+            (None, Vec::new(), false, false, Vec::new())
+        };
 
         let frontend_ui_active = self
             .project_config()
@@ -1108,6 +1166,13 @@ impl SwarmBroker {
                 .into_iter()
                 .map(|p| p.name)
                 .collect();
+        let benchmark_names: Vec<String> =
+            crate::adapters::benchmark::discover_benchmarks(self.repo_root())
+                .into_iter()
+                .map(|b| b.name)
+                .collect();
+        let benchmark_opt_in =
+            self.project_config().project.benchmarks || self.get_benchmark_required()?;
 
         let tickets: Vec<TicketGateStatus> = self
             .get_tickets()?
@@ -1140,6 +1205,9 @@ impl SwarmBroker {
                 .flatten(),
             unreviewed_commits: &unreviewed,
             discovered_verification_packs: &pack_names,
+            bench_files_changed,
+            benchmark_opt_in,
+            discovered_benchmarks: &benchmark_names,
         }))
     }
 
@@ -1326,6 +1394,13 @@ fn is_formal_model_file(path: &str) -> bool {
     norm.starts_with(".swarm/formal/")
         && !norm.starts_with(".swarm/formal/out/")
         && !norm.starts_with(".swarm/formal/states/")
+}
+
+fn is_benchmark_file(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    norm.strip_prefix(".swarm/bench/")
+        .is_some_and(|rest| !rest.split('/').any(|seg| matches!(seg, "out" | "tmp")))
 }
 
 fn signoff_refused(actor: &MemberName, reason: String) -> BrokerError {

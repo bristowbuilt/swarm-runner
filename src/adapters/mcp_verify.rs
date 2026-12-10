@@ -3,12 +3,14 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use crate::adapters::benchmark::{BenchmarkRunOptions, discover_benchmarks, run_benchmark};
 use crate::adapters::broker::SwarmBroker;
 use crate::adapters::config::default_hub_home;
 use crate::adapters::formal::{FormalCheckOptions, run_formal_check};
 use crate::adapters::verify_pack::{
     VerifyPackRunOptions, discover_verification_packs, run_verification_pack,
 };
+use crate::core::benchmark::MIN_BENCHMARK_TRIALS;
 use crate::core::completion::{SafetyProof, is_independent_qa_role};
 use crate::core::types::{MemberName, RoleId};
 
@@ -216,6 +218,109 @@ pub(super) fn handle_run_formal_check(
         .record_formal_check_run_by(actor, role, run.clone())
         .map_err(|e| e.to_string())?;
     serde_json::to_value(run).map_err(|e| e.to_string())
+}
+
+pub(super) fn handle_run_benchmark(
+    broker: &SwarmBroker,
+    actor: &MemberName,
+    args: &Value,
+) -> Result<Value, String> {
+    let role = require_independent_verifier(broker, actor, "run_benchmark")?;
+    let bench_name = resolve_bench_name(broker.repo_root(), args)?;
+    let trials = match args.get("trials") {
+        None | Some(Value::Null) => MIN_BENCHMARK_TRIALS,
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n >= 1)
+            .ok_or_else(|| "'trials' must be a positive integer".to_owned())?,
+    };
+    let baseline_path =
+        opt_trimmed_str(args, "baseline_path").or_else(|| opt_trimmed_str(args, "baseline"));
+    let max_regression_pct = match args.get("max_regression_pct") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let n = v
+                .as_f64()
+                .filter(|x| x.is_finite() && *x >= 0.0)
+                .ok_or_else(|| "'max_regression_pct' must be a finite number >= 0".to_owned())?;
+            Some(n)
+        }
+    };
+
+    let run = run_benchmark(BenchmarkRunOptions {
+        repo_root: broker.repo_root().to_path_buf(),
+        run_dir: broker.run_dir().to_path_buf(),
+        bench_name,
+        trials,
+        baseline_path,
+        max_regression_pct,
+        runner: Some(actor.as_str().to_owned()),
+    })
+    .map_err(|e| e.to_string())?;
+
+    broker
+        .record_benchmark_run_by(actor, role, run.clone())
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(run).map_err(|e| e.to_string())
+}
+
+fn resolve_bench_name(repo_root: &Path, args: &Value) -> Result<String, String> {
+    if let Some(name) =
+        opt_trimmed_str(args, "bench").or_else(|| opt_trimmed_str(args, "bench_name"))
+    {
+        return Ok(name);
+    }
+    let discovered = discover_benchmarks(repo_root);
+    match discovered.as_slice() {
+        [] => Err(
+            "no benchmarks discovered under .swarm/bench/*/bench; pass 'bench' or add a benchmark lever"
+                .to_owned(),
+        ),
+        [only] => Ok(only.name.clone()),
+        many => {
+            let names: Vec<&str> = many.iter().map(|b| b.name.as_str()).collect();
+            Err(format!(
+                "multiple benchmarks discovered ({}); pass 'bench' to select one",
+                names.join(", ")
+            ))
+        }
+    }
+}
+
+pub(super) fn run_benchmark_tool_descriptor() -> Value {
+    json!({
+        "name": "run_benchmark",
+        "description": "Execute a repository-local benchmark lever (`.swarm/bench/<bench>/bench run --trials N --state-dir ... --evidence-dir ... [--baseline ...]`) in an isolated temp state directory outside the repo, validate multi-trial statistics (`trials >= 5`, `errors == 0`, `min <= median <= p95 <= max`, `cv_pct >= 0`), baseline regression thresholds, Explain-the-Number fields (`workload`, `dominant_limiter`, `measurement_hygiene`), clean teardown/0 leaked PIDs, and clean git status, and record a `benchmark` proof on HEAD in the unified verification ledger. Only an independent verifier (qa, visual-critic, reviewer, or formal-verifier) may run it.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "bench": {
+                    "type": "string",
+                    "description": "Benchmark name under `.swarm/bench/<bench>/bench`. Optional when exactly one benchmark is discovered."
+                },
+                "bench_name": {
+                    "type": "string",
+                    "description": "Alias for `bench`."
+                },
+                "trials": {
+                    "type": "integer",
+                    "minimum": 5,
+                    "default": 5,
+                    "description": "Number of repeated benchmark trials to run (at least 5 required to satisfy the benchmark gate)."
+                },
+                "baseline_path": {
+                    "type": "string",
+                    "description": "Optional repo-relative or run-dir path to a baseline JSON file (defaults to `.swarm/bench/<bench>/baseline.json` when present)."
+                },
+                "max_regression_pct": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "Optional override for maximum allowed regression percentage relative to baseline median."
+                }
+            }
+        }
+    })
 }
 
 pub(super) fn run_verification_pack_tool_descriptor() -> Value {

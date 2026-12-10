@@ -111,6 +111,22 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         Ok(brief)
     }
 
+    pub fn set_brief_benchmark_required(
+        &self,
+        repo_id: &str,
+        brief_id: &str,
+        benchmark_required: bool,
+    ) -> Result<BriefProposal, HubError> {
+        let (_repo, store) = self.open_store(repo_id)?;
+        let brief = store.set_brief_benchmark_required(brief_id, benchmark_required)?;
+        self.emit(HubEvent::BriefUpdated {
+            repo_id: repo_id.to_owned(),
+            brief: brief.clone(),
+        });
+        self.emit(HubEvent::ReposUpdated);
+        Ok(brief)
+    }
+
     pub fn dismiss_interview(
         &self,
         repo_id: &str,

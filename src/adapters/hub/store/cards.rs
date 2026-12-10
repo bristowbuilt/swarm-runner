@@ -192,8 +192,8 @@ impl AdvisorStore {
         let status_str = serde_json::to_string(&BriefStatus::Pending)?;
         self.conn.execute(
             "INSERT INTO brief_proposals
-                 (id, title, goal, locked_decisions_json, proof_tier, status, launched_run_id, created_at_utc)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7)",
+                 (id, title, goal, locked_decisions_json, proof_tier, status, launched_run_id, created_at_utc, benchmark_required)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, 0)",
             params![
                 id,
                 title.trim(),
@@ -211,6 +211,7 @@ impl AdvisorStore {
             locked_decisions: clean_decisions,
             proof_tier,
             workflow_mode: WorkflowMode::Standard,
+            benchmark_required: false,
             status: BriefStatus::Pending,
             launched_run_id: None,
             created_at_utc: now,
@@ -232,11 +233,26 @@ impl AdvisorStore {
         Ok(brief)
     }
 
+    pub fn set_brief_benchmark_required(
+        &self,
+        brief_id: &str,
+        benchmark_required: bool,
+    ) -> Result<BriefProposal, HubError> {
+        let mut brief = self.get_brief_proposal(brief_id)?;
+        brief.benchmark_required = benchmark_required;
+        let flag = i64::from(benchmark_required);
+        self.conn.execute(
+            "UPDATE brief_proposals SET benchmark_required = ?1 WHERE id = ?2",
+            params![flag, brief_id],
+        )?;
+        Ok(brief)
+    }
+
     pub fn get_brief_proposal(&self, brief_id: &str) -> Result<BriefProposal, HubError> {
         let row = self
             .conn
             .query_row(
-                "SELECT id, title, goal, locked_decisions_json, proof_tier, status, launched_run_id, created_at_utc, workflow_mode
+                "SELECT id, title, goal, locked_decisions_json, proof_tier, status, launched_run_id, created_at_utc, workflow_mode, benchmark_required
                  FROM brief_proposals WHERE id = ?1",
                 params![brief_id],
                 |r| {
@@ -250,6 +266,7 @@ impl AdvisorStore {
                         r.get::<_, Option<String>>(6)?,
                         r.get::<_, String>(7)?,
                         r.get::<_, String>(8)?,
+                        r.get::<_, i64>(9)?,
                     ))
                 },
             )
@@ -334,7 +351,7 @@ impl AdvisorStore {
 
     pub fn list_brief_proposals(&self) -> Result<Vec<BriefProposal>, HubError> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, title, goal, locked_decisions_json, proof_tier, status, launched_run_id, created_at_utc, workflow_mode
+            "SELECT id, title, goal, locked_decisions_json, proof_tier, status, launched_run_id, created_at_utc, workflow_mode, benchmark_required
              FROM brief_proposals ORDER BY rowid ASC",
         )?;
         let rows = stmt.query_map([], |r| {
@@ -348,6 +365,7 @@ impl AdvisorStore {
                 r.get::<_, Option<String>>(6)?,
                 r.get::<_, String>(7)?,
                 r.get::<_, String>(8)?,
+                r.get::<_, i64>(9)?,
             ))
         })?;
         let mut out = Vec::new();
@@ -369,6 +387,7 @@ type BriefRow = (
     Option<String>,
     String,
     String,
+    i64,
 );
 
 fn decode_interview_row(row: InterviewRow) -> Result<InterviewCard, HubError> {
@@ -390,8 +409,50 @@ fn decode_brief_row(row: BriefRow) -> Result<BriefProposal, HubError> {
         locked_decisions: serde_json::from_str(&row.3)?,
         proof_tier: serde_json::from_str(&row.4)?,
         workflow_mode: serde_json::from_str(&row.8).unwrap_or(WorkflowMode::Standard),
+        benchmark_required: row.9 != 0,
         status: serde_json::from_str(&row.5)?,
         launched_run_id: row.6,
         created_at_utc: row.7,
     })
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "unit tests assert SQLite round-trip invariants directly"
+)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn brief_benchmark_required_defaults_false_and_persists_updates() {
+        let tmp = TempDir::new().expect("tempdir");
+        let store = AdvisorStore::open(tmp.path()).expect("open store");
+        let created = store
+            .create_brief_proposal("Perf", "Optimize parser", &[], ProofTier::Standard)
+            .expect("create brief");
+        assert!(!created.benchmark_required);
+
+        let enabled = store
+            .set_brief_benchmark_required(&created.id, true)
+            .expect("enable benchmark_required");
+        assert!(enabled.benchmark_required);
+
+        // Reopen DB from disk to confirm column persistence across sessions.
+        drop(store);
+        let reopened = AdvisorStore::open(tmp.path()).expect("reopen store");
+        let fetched = reopened.get_brief_proposal(&created.id).expect("get brief");
+        assert!(fetched.benchmark_required);
+        let listed = reopened.list_brief_proposals().expect("list briefs");
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].benchmark_required);
+
+        let disabled = reopened
+            .set_brief_benchmark_required(&created.id, false)
+            .expect("disable benchmark_required");
+        assert!(!disabled.benchmark_required);
+    }
 }

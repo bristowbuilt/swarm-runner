@@ -52,7 +52,7 @@
 .vf-ob-detail { font-size: 12px; color: var(--fg-soft); overflow-wrap: anywhere; }
 .vf-ob-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
 
-.vf-subcard, .vf-pack-card {
+.vf-subcard, .vf-pack-card, .vf-bench-card {
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -160,6 +160,54 @@
 }
 .vf-feature-detail { color: var(--mut); font-size: 11.5px; overflow-wrap: anywhere; }
 
+.vf-bench-metrics {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border-top: 1px solid var(--bd);
+  padding-top: 8px;
+}
+.vf-bench-metric {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--card);
+  border: 1px solid var(--bd);
+  font-size: 12px;
+}
+.vf-bench-metric-name { font-weight: 600; color: var(--fg); margin-right: auto; }
+.vf-bench-metric-val { font-weight: 700; color: var(--fg); }
+.vf-bench-metric-spread { font-size: 11.5px; color: var(--mut); }
+
+.vf-explain-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--card);
+  border: 1px solid var(--bd);
+}
+.vf-explain-title {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--mut);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+.vf-explain-row {
+  display: grid;
+  grid-template-columns: 148px minmax(0, 1fr);
+  gap: 8px;
+  align-items: baseline;
+  font-size: 12px;
+}
+.vf-explain-key { font-weight: 600; color: var(--mut); }
+.vf-explain-val { color: var(--fg-soft); overflow-wrap: anywhere; }
+
 .vf-shot-meta { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; padding: 0 8px 8px; }
 .vf-shot-chip {
   display: flex;
@@ -172,8 +220,10 @@
 }
 
 @media (max-width: 640px) {
-  .vf-ob-row, .vf-subcard, .vf-pack-card, .vf-proof-row, .vf-ledger-row { padding: 10px; }
+  .vf-ob-row, .vf-subcard, .vf-pack-card, .vf-bench-card, .vf-proof-row, .vf-ledger-row { padding: 10px; }
   .vf-head { flex-direction: column; align-items: flex-start; }
   .vf-svg-wrap { padding: 6px; }
-  .vf-feature-row { align-items: flex-start; }
+  .vf-feature-row, .vf-bench-metric { align-items: flex-start; }
+  .vf-bench-metric-name { width: 100%; margin-right: 0; }
+  .vf-explain-row { grid-template-columns: 1fr; gap: 2px; }
 }

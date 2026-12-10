@@ -72,6 +72,9 @@ pub struct ProjectMeta {
     /// Opt in to the mutation kill-rate gate (90% on standard/formal presets).
     #[serde(default)]
     pub mutation_testing: bool,
+    /// Opt in to the performance benchmark gate (`.swarm/bench/<name>/bench`).
+    #[serde(default)]
+    pub benchmarks: bool,
 }
 
 impl Default for ProjectMeta {
@@ -84,6 +87,7 @@ impl Default for ProjectMeta {
             architecture: None,
             jigs: Vec::new(),
             mutation_testing: false,
+            benchmarks: false,
         }
     }
 }

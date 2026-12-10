@@ -29,6 +29,8 @@ const EMBEDDED_PRINCIPLE_BLAST_RADIUS: &str =
     include_str!("../../packs/principles/blast-radius.md");
 const EMBEDDED_PRINCIPLE_VERIFICATION_LEVER: &str =
     include_str!("../../packs/principles/verification-lever.md");
+const EMBEDDED_PRINCIPLE_EXPLAIN_THE_NUMBER: &str =
+    include_str!("../../packs/principles/explain-the-number.md");
 
 const EMBEDDED_ARCH_CLI_LIBRARY: &str =
     include_str!("../../packs/profiles/architectures/cli-library.md");
@@ -69,6 +71,7 @@ fn embedded_principle(name: &str) -> Option<&'static str> {
         "build-the-lever" => Some(EMBEDDED_PRINCIPLE_BUILD_THE_LEVER),
         "blast-radius" => Some(EMBEDDED_PRINCIPLE_BLAST_RADIUS),
         "verification-lever" => Some(EMBEDDED_PRINCIPLE_VERIFICATION_LEVER),
+        "explain-the-number" => Some(EMBEDDED_PRINCIPLE_EXPLAIN_THE_NUMBER),
         _ => None,
     }
 }
@@ -549,9 +552,10 @@ mod tests {
             WorkflowMode::Standard,
             ProofTier::Standard,
         );
-        assert_eq!(qa_standard.len(), 2);
+        assert_eq!(qa_standard.len(), 3);
         assert!(qa_standard[0].contains("Prove It Works"));
         assert!(qa_standard[1].contains("Verification Lever"));
+        assert!(qa_standard[2].contains("Explain the Number"));
 
         let reviewer_standard = loader.load_principles_for_role(
             &target,

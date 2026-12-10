@@ -65,6 +65,7 @@ fn make_brief(
         locked_decisions,
         proof_tier,
         workflow_mode: swarm_runner::core::types::WorkflowMode::Standard,
+        benchmark_required: false,
         status: BriefStatus::Pending,
         launched_run_id: None,
         created_at_utc: "2026-12-01T00:00:00Z".to_owned(),

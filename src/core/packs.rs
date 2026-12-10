@@ -9,6 +9,7 @@ pub const BUILTIN_PRINCIPLE_NAMES: &[&str] = &[
     "build-the-lever",
     "blast-radius",
     "verification-lever",
+    "explain-the-number",
 ];
 
 /// Returns the targeted craft playbook names for `(role, workflow_mode, proof_tier)`.
@@ -22,9 +23,8 @@ pub const fn principle_names_for_role(
     }
     match role {
         RoleId::Scout | RoleId::Mechanic | RoleId::Helper => &[],
-        RoleId::Coordinator | RoleId::Qa | RoleId::VisualCritic => {
-            &["prove-it-works", "verification-lever"]
-        }
+        RoleId::Coordinator | RoleId::VisualCritic => &["prove-it-works", "verification-lever"],
+        RoleId::Qa => &["prove-it-works", "verification-lever", "explain-the-number"],
         RoleId::Builder | RoleId::SpecAuthor => &["prove-it-works", "build-the-lever"],
         RoleId::Reviewer | RoleId::FormalVerifier => &["prove-it-works", "blast-radius"],
     }
@@ -287,6 +287,14 @@ mod tests {
         );
         assert_eq!(
             principle_names_for_role(RoleId::Qa, WorkflowMode::Standard, ProofTier::Standard),
+            &["prove-it-works", "verification-lever", "explain-the-number"]
+        );
+        assert_eq!(
+            principle_names_for_role(
+                RoleId::VisualCritic,
+                WorkflowMode::Standard,
+                ProofTier::Standard
+            ),
             &["prove-it-works", "verification-lever"]
         );
         assert_eq!(

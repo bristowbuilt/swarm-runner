@@ -203,7 +203,17 @@ const VF_OB_STATUS = {
   failed: { label: 'Failed', cls: 'bad', icon: '✗' },
   not_required: { label: 'Not Required', cls: 'mut', icon: '–' }
 };
-const VF_PROOF_KIND_LABEL = { full_check: 'Full Check', spec_tests: 'Spec Tests', mutation_check: 'Mutation', review_sign_off: 'Review Sign-Off' };
+const VF_PROOF_KIND_LABEL = { full_check: 'Full Check', spec_tests: 'Spec Tests', mutation_check: 'Mutation', benchmark: 'Benchmark', review_sign_off: 'Review Sign-Off' };
+
+function vfFmtNum(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return '–';
+  const abs = Math.abs(n);
+  if (abs === 0) return '0';
+  if (abs >= 1000) return n.toFixed(1).replace(/\.0$/, '');
+  if (abs >= 10) return n.toFixed(2).replace(/\.?0+$/, '');
+  return n.toFixed(3).replace(/\.?0+$/, '');
+}
 
 function vfPickArray(primary, fallback) {
   return (Array.isArray(primary) && primary.length) ? primary : (Array.isArray(fallback) && fallback.length) ? fallback : [];
@@ -258,6 +268,11 @@ function vfCollectUnifiedProofs(board) {
   if (!hasKind('verification_pack')) {
     for (const run of vfPickArray(board.verification_packs, board.verification && board.verification.verification_packs)) {
       if (run) out.push({ kind: 'verification_pack', commit_sha: run.head_sha || null, runner: run.runner || '', runner_role: 'qa', passed: Boolean(run.passed), summary: run.summary || run.pack_name || 'Verification pack', detail: { type: 'verification_pack', run } });
+    }
+  }
+  if (!hasKind('benchmark')) {
+    for (const run of vfPickArray(board.benchmarks, board.verification && board.verification.benchmarks)) {
+      if (run) out.push({ kind: 'benchmark', commit_sha: run.head_sha || null, runner: run.runner || '', runner_role: 'qa', passed: Boolean(run.passed), summary: run.summary || run.bench_name || 'Benchmark run', recorded_at_utc: run.recorded_at_utc || '', detail: { type: 'benchmark', run } });
     }
   }
   return out;
@@ -327,6 +342,48 @@ function renderPackProofsGroup(records, headSha) {
   return `<div class="vf-group"><div class="vf-group-title">Verification Packs</div>${cards}</div>`;
 }
 
+function renderBenchmarkProofsGroup(records, headSha) {
+  const cards = records.map(rec => {
+    const run = (rec.detail && rec.detail.run) || rec;
+    const trials = Number(run.trials || 0), errors = Number(run.errors || 0), leaked = Number(run.leaked_processes || 0);
+    const regressed = Boolean(run.regressed);
+    const statusLabel = regressed ? 'Regressed' : (run.passed ? 'Passed' : 'Failed');
+    const statusCls = regressed ? 'bad' : (run.passed ? 'ok' : 'bad');
+    const metrics = Array.isArray(run.metrics) ? run.metrics.filter(Boolean) : [];
+    const metricsHtml = metrics.length ? `<div class="vf-bench-metrics">${metrics.map(m => {
+      const unit = String(m.unit || '').trim();
+      const medText = `${vfFmtNum(m.median)}${unit ? ` ${unit}` : ''}`;
+      const spreadText = `${vfFmtNum(m.min)}..${vfFmtNum(m.max)} · p95 ${vfFmtNum(m.p95)} · CV ${vfFmtNum(m.cv_pct)}%`;
+      let deltaHtml = '';
+      if (m.delta_pct != null && Number.isFinite(Number(m.delta_pct))) {
+        const d = Number(m.delta_pct);
+        const sign = d > 0 ? '+' : '';
+        const improved = m.lower_is_better ? d < 0 : d > 0;
+        const deltaCls = m.regressed ? 'bad' : (improved ? 'ok' : 'mut');
+        const baseText = m.baseline_median != null && Number.isFinite(Number(m.baseline_median))
+          ? ` vs ${vfFmtNum(m.baseline_median)}${unit ? ` ${unit}` : ''}`
+          : '';
+        const titleText = m.max_regression_pct != null ? `Max regression: ${vfFmtNum(m.max_regression_pct)}%` : '';
+        deltaHtml = `<span class="pill ${deltaCls} vf-mono"${titleText ? ` title="${vfEsc(titleText)}"` : ''}>${vfEsc(`${sign}${vfFmtNum(d)}%${baseText}`)}</span>`;
+      }
+      const errPill = Number(m.errors || 0) > 0 ? `<span class="pill bad">${Number(m.errors)} errors</span>` : '';
+      return `<div class="vf-bench-metric"><span class="vf-bench-metric-name vf-mono">${vfEsc(m.name || 'metric')}</span><span class="vf-bench-metric-val vf-mono">${vfEsc(medText)}</span><span class="vf-bench-metric-spread vf-mono">${vfEsc(spreadText)}</span>${deltaHtml}${errPill}</div>`;
+    }).join('')}</div>` : '';
+    const exp = run.explain && typeof run.explain === 'object' ? run.explain : null;
+    const explainRows = [];
+    if (exp) {
+      if (exp.workload) explainRows.push(`<div class="vf-explain-row"><span class="vf-explain-key">Workload</span><span class="vf-explain-val">${vfEsc(exp.workload)}</span></div>`);
+      if (exp.dominant_limiter) explainRows.push(`<div class="vf-explain-row"><span class="vf-explain-key">Dominant Limiter</span><span class="vf-explain-val">${vfEsc(exp.dominant_limiter)}</span></div>`);
+      if (exp.measurement_hygiene) explainRows.push(`<div class="vf-explain-row"><span class="vf-explain-key">Measurement Hygiene</span><span class="vf-explain-val">${vfEsc(exp.measurement_hygiene)}</span></div>`);
+    }
+    const explainHtml = explainRows.length ? `<div class="vf-explain-box"><div class="vf-explain-title">Explain the Number</div>${explainRows.join('')}</div>` : '';
+    const summaryHtml = run.summary ? `<div class="vf-proof-fact">${vfEsc(run.summary)}</div>` : '';
+    const evidenceHtml = run.evidence_dir ? `<div class="vf-dim">Evidence: <code class="vf-mono">${vfEsc(run.evidence_dir)}</code></div>` : '';
+    return `<div class="vf-bench-card"><div class="vf-head"><div class="vf-head-title"><span class="vf-mono">${vfEsc(run.bench_name || 'benchmark')}</span></div><span class="pill ${statusCls}">${statusLabel}</span></div><div class="vf-stats"><span class="pill ${trials >= 5 ? 'mut' : 'warn'}">${trials} trials</span><span class="pill ${errors === 0 ? 'ok' : 'bad'}">${errors} errors</span><span class="pill ${run.teardown_clean ? 'ok' : 'bad'}">${run.teardown_clean ? 'Teardown Clean' : 'Teardown Dirty'}</span><span class="pill ${run.git_clean ? 'ok' : 'bad'}">${run.git_clean ? 'Git Clean' : 'Git Dirty'}</span><span class="pill ${leaked === 0 ? 'ok' : 'bad'}">${leaked} Leaked Processes</span>${vfRunnerPill(run.runner || rec.runner, rec.runner_role)}${vfCommitPill(run.head_sha || rec.commit_sha, headSha)}</div>${summaryHtml}${metricsHtml}${explainHtml}${evidenceHtml}</div>`;
+  }).join('');
+  return `<div class="vf-group"><div class="vf-group-title">Performance Benchmarks</div>${cards}</div>`;
+}
+
 function renderVisualProofsGroup(records, postShots, headSha) {
   const cards = [], usedUrls = new Set();
   const findShot = rawPath => {
@@ -377,8 +434,9 @@ function renderVerificationSection(board, opts) {
   const formalProofs = proofs.filter(r => r.kind === 'formal_model');
   const blastProofs = proofs.filter(r => r.kind === 'blast_radius');
   const packProofs = proofs.filter(r => r.kind === 'verification_pack');
+  const benchProofs = proofs.filter(r => r.kind === 'benchmark');
   const visualProofs = proofs.filter(r => r.kind === 'visual_qa');
-  const otherProofs = proofs.filter(r => !['formal_model', 'blast_radius', 'verification_pack', 'visual_qa'].includes(r.kind));
+  const otherProofs = proofs.filter(r => !['formal_model', 'blast_radius', 'verification_pack', 'benchmark', 'visual_qa'].includes(r.kind));
   if (!obligations.length && !proofs.length && !postShots.length) return '';
 
   const badges = [];
@@ -399,6 +457,7 @@ function renderVerificationSection(board, opts) {
     formalProofs.length ? renderFormalProofsGroup(formalProofs, headSha) : '',
     blastProofs.length ? renderBlastRadiusGroup(blastProofs, headSha) : '',
     packProofs.length ? renderPackProofsGroup(packProofs, headSha) : '',
+    benchProofs.length ? renderBenchmarkProofsGroup(benchProofs, headSha) : '',
     (visualProofs.length || postShots.length) ? renderVisualProofsGroup(visualProofs, postShots, headSha) : '',
     otherProofs.length ? renderLedgerProofsGroup(otherProofs, headSha) : ''
   ].filter(Boolean).join('');

@@ -1,4 +1,5 @@
 pub mod advisor;
+pub mod benchmark;
 pub mod board;
 pub mod campaign;
 pub mod check_mode;

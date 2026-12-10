@@ -565,6 +565,9 @@ fn universal_head_freshness_marks_stale_on_advance_and_failed_on_same_head_inval
             min_mutation_kill_rate: Some(90),
             unreviewed_commits: &[],
             discovered_verification_packs: &packs,
+            bench_files_changed: false,
+            benchmark_opt_in: false,
+            discovered_benchmarks: &[],
         })
     };
 
@@ -702,6 +705,9 @@ fn formal_model_triggers_only_on_formal_preset_or_formal_diff_not_untouched_file
             min_mutation_kill_rate: None,
             unreviewed_commits: &[],
             discovered_verification_packs: &[],
+            bench_files_changed: false,
+            benchmark_opt_in: false,
+            discovered_benchmarks: &[],
         });
         obs.into_iter().find(|o| o.kind == ProofKind::FormalModel)
     };
@@ -834,6 +840,9 @@ async fn mutation_check_triggers_only_when_enabled_and_enforces_90_percent_thres
             min_mutation_kill_rate: min,
             unreviewed_commits: &[],
             discovered_verification_packs: &[],
+            bench_files_changed: false,
+            benchmark_opt_in: false,
+            discovered_benchmarks: &[],
         })
     };
 
