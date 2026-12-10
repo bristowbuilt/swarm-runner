@@ -25,9 +25,8 @@ pub(super) fn handle_verify_tool(
         .ok_or_else(|| "missing verify 'action'".to_owned())?;
     match action {
         "status" => {
-            let head_sha = broker.current_head_sha();
-            let gate = broker
-                .evaluate_completion_gate(None)
+            let (head_sha, gate) = broker
+                .evaluate_completion_gate_with_head(None)
                 .map_err(|e| e.to_string())?;
             let ledger = broker
                 .get_verification_ledger()

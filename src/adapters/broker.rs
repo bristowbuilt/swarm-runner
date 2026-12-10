@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -16,7 +16,7 @@ use crate::adapters::packs_loader::PacksLoader;
 use crate::adapters::providers::resolve_effective_models_config_blocking;
 use crate::adapters::store::{BoardStore, ChannelInfo, StoreError};
 use crate::core::board::{BoardPost, MemberRecord, should_wake_member};
-use crate::core::completion::{approved_commits, is_independent_qa_role};
+use crate::core::completion::is_independent_qa_role;
 use crate::core::error::CoreError;
 use crate::core::escalation::{EscalationCategory, WORKTREE_FALLBACK_MARKER};
 use crate::core::pdd::{
@@ -139,6 +139,17 @@ pub enum BrokerEvent {
     EscalationRequested(EscalationRequest),
 }
 
+const GIT_GATE_CACHE_MAX_ENTRIES: usize = 2048;
+
+/// Bounded in-memory cache of strictly immutable, full-SHA-keyed git facts.
+/// Never caches symbolic refs (`HEAD`, branch names) or working-tree state.
+#[derive(Debug, Default)]
+pub(crate) struct GitGateCache {
+    pub committed_diff: HashMap<(String, String), Vec<String>>,
+    pub commits_between: HashMap<(String, String), Vec<String>>,
+    pub is_ancestor: HashMap<(String, String), bool>,
+}
+
 /// Event-driven async broker owning the SQLite board, zero-cost `swarm_wait` wakeups,
 /// worktree lifecycle, PDD locks, and the zero-token stall watchdog.
 #[derive(Debug, Clone)]
@@ -150,6 +161,7 @@ pub struct SwarmBroker {
     watchdog_state: Arc<Mutex<broker_watchdog::WatchdogActivityState>>,
     /// Serializes mid-run ticket adds, terminal `[done]` gate+post, and `plan.json` writes.
     batch_lifecycle_lock: Arc<Mutex<()>>,
+    pub(crate) git_gate_cache: Arc<Mutex<GitGateCache>>,
     repo_root: PathBuf,
     run_dir: PathBuf,
     project_config: ProjectConfig,
@@ -233,6 +245,7 @@ impl SwarmBroker {
                     broker_watchdog::WatchdogActivityState::default(),
                 )),
                 batch_lifecycle_lock: Arc::new(Mutex::new(())),
+                git_gate_cache: Arc::new(Mutex::new(GitGateCache::default())),
                 repo_root,
                 run_dir,
                 project_config,
@@ -306,6 +319,7 @@ impl SwarmBroker {
                     broker_watchdog::WatchdogActivityState::default(),
                 )),
                 batch_lifecycle_lock: Arc::new(Mutex::new(())),
+                git_gate_cache: Arc::new(Mutex::new(GitGateCache::default())),
                 repo_root,
                 run_dir,
                 project_config,
@@ -368,17 +382,92 @@ impl SwarmBroker {
     ) -> Result<Vec<String>, BrokerError> {
         let ledger = self.get_verification_ledger()?;
         let builders = self.builder_tips()?;
-        let covered = approved_commits(&ledger, &builders);
-        if covered.iter().any(|c| c == head) {
-            return Ok(Vec::new());
+        Ok(self.unreviewed_commits(base, head, &ledger, &builders))
+    }
+
+    /// Reads PDD specs and member records under a single SQLite store lock.
+    pub(crate) fn specs_and_members(
+        &self,
+    ) -> Result<(Vec<PddSpec>, Vec<MemberRecord>), BrokerError> {
+        let guard = self.lock_store()?;
+        let specs = guard.list_pdd_specs()?;
+        let members = guard.list_members()?;
+        Ok((specs, members))
+    }
+
+    /// Cached `git diff --name-only <base_sha>..<head_sha>` keyed strictly by immutable full commit SHAs.
+    pub(crate) fn cached_committed_diff_files(
+        &self,
+        base_sha: &str,
+        head_sha: &str,
+    ) -> Result<Vec<String>, git::GitError> {
+        let cacheable = git::is_full_hex_sha(base_sha) && git::is_full_hex_sha(head_sha);
+        let key = cacheable.then(|| (base_sha.to_owned(), head_sha.to_owned()));
+        if let Some(k) = &key
+            && let Ok(cache) = self.git_gate_cache.lock()
+            && let Some(cached) = cache.committed_diff.get(k)
+        {
+            return Ok(cached.clone());
         }
-        match git::commits_not_covered(self.repo_root(), base, head, &covered) {
-            Ok(commits) => Ok(commits
-                .into_iter()
-                .filter(|c| !ledger.queue_merges.contains(c))
-                .collect()),
-            Err(_) => Ok(vec![head.to_owned()]),
+        let files = git::committed_diff_files(&self.repo_root, base_sha, head_sha)?;
+        if let Some(k) = key
+            && let Ok(mut cache) = self.git_gate_cache.lock()
+        {
+            if cache.committed_diff.len() >= GIT_GATE_CACHE_MAX_ENTRIES {
+                cache.committed_diff.clear();
+            }
+            cache.committed_diff.insert(k, files.clone());
         }
+        Ok(files)
+    }
+
+    /// Cached `git rev-list <head_sha> ^<base_sha>` keyed strictly by immutable full commit SHAs.
+    pub(crate) fn cached_commits_between(
+        &self,
+        base_sha: &str,
+        head_sha: &str,
+    ) -> Result<Vec<String>, git::GitError> {
+        let cacheable = git::is_full_hex_sha(base_sha) && git::is_full_hex_sha(head_sha);
+        let key = cacheable.then(|| (base_sha.to_owned(), head_sha.to_owned()));
+        if let Some(k) = &key
+            && let Ok(cache) = self.git_gate_cache.lock()
+            && let Some(cached) = cache.commits_between.get(k)
+        {
+            return Ok(cached.clone());
+        }
+        let commits = git::commits_not_covered(&self.repo_root, base_sha, head_sha, &[])?;
+        if let Some(k) = key
+            && let Ok(mut cache) = self.git_gate_cache.lock()
+        {
+            if cache.commits_between.len() >= GIT_GATE_CACHE_MAX_ENTRIES {
+                cache.commits_between.clear();
+            }
+            cache.commits_between.insert(k, commits.clone());
+        }
+        Ok(commits)
+    }
+
+    /// Cached `git merge-base --is-ancestor <ancestor_sha> <descendant_sha>` keyed strictly by
+    /// immutable full commit SHAs. Symbolic refs (`HEAD`, branch names) are never cached.
+    pub(crate) fn cached_is_ancestor(&self, ancestor_sha: &str, descendant_sha: &str) -> bool {
+        let cacheable = git::is_full_hex_sha(ancestor_sha) && git::is_full_hex_sha(descendant_sha);
+        let key = cacheable.then(|| (ancestor_sha.to_owned(), descendant_sha.to_owned()));
+        if let Some(k) = &key
+            && let Ok(cache) = self.git_gate_cache.lock()
+            && let Some(&cached) = cache.is_ancestor.get(k)
+        {
+            return cached;
+        }
+        let result = git::is_ancestor(&self.repo_root, ancestor_sha, descendant_sha);
+        if let Some(k) = key
+            && let Ok(mut cache) = self.git_gate_cache.lock()
+        {
+            if cache.is_ancestor.len() >= GIT_GATE_CACHE_MAX_ENTRIES {
+                cache.is_ancestor.clear();
+            }
+            cache.is_ancestor.insert(k, result);
+        }
+        result
     }
 
     /// Returns `true` iff the owner explicitly consented to running builders/testers in

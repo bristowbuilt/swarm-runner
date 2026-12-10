@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
@@ -5,6 +6,13 @@ use thiserror::Error;
 use crate::adapters::config::load_or_detect_project_config;
 use crate::adapters::platform::background_std_command;
 use crate::adapters::worktree_cache;
+
+/// Fresh working-tree & `HEAD` snapshot returned by [`probe_repo_status`] in one `git` call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoStatusProbe {
+    pub head_sha: Option<String>,
+    pub working_tree_files: Vec<String>,
+}
 
 #[derive(Debug, Error)]
 pub enum GitError {
@@ -23,6 +31,126 @@ pub fn head_sha(repo: &Path) -> Result<String, GitError> {
 
 pub fn is_git_repo(repo: &Path) -> bool {
     run_git(repo, &["rev-parse", "--is-inside-work-tree"]).is_ok_and(|s| s.trim() == "true")
+}
+
+/// Returns `true` when `s` is an immutable full commit SHA (40 hex chars for SHA-1, up to 64 for SHA-256).
+pub fn is_full_hex_sha(s: &str) -> bool {
+    (40..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Returns the `HEAD` commit SHA iff `repo` is inside a non-bare git working tree with at least one
+/// commit, in a single `git rev-parse` subprocess.
+pub fn worktree_head_sha(repo: &Path) -> Option<String> {
+    let out = run_git(repo, &["rev-parse", "--is-inside-work-tree", "HEAD"]).ok()?;
+    let mut lines = out.lines();
+    let inside = lines.next()?.trim();
+    if inside != "true" {
+        return None;
+    }
+    let sha = lines.next()?.trim();
+    if sha.is_empty() || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(sha.to_owned())
+}
+
+/// Probes `HEAD` and all working-tree + index + untracked non-ignored files in a single
+/// `git status --porcelain=v2 --branch -z` subprocess.
+/// Fails cleanly on non-git directories, bare repositories, or git errors.
+pub fn probe_repo_status(repo: &Path) -> Result<RepoStatusProbe, GitError> {
+    let out = run_git(
+        repo,
+        &[
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
+    )?;
+    Ok(parse_porcelain_v2_status(&out))
+}
+
+fn parse_porcelain_v2_status(out: &str) -> RepoStatusProbe {
+    let mut head_sha: Option<String> = None;
+    let mut files = Vec::new();
+    let mut tokens = out.split('\0');
+    while let Some(record) = tokens.next() {
+        if record.is_empty() {
+            continue;
+        }
+        if let Some(oid) = record.strip_prefix("# branch.oid ") {
+            let trimmed = oid.trim();
+            if trimmed != "(initial)" && is_full_hex_sha(trimmed) {
+                head_sha = Some(trimmed.to_owned());
+            }
+        } else if record.starts_with("# ") || record.starts_with("! ") {
+            // Header and ignored records do not contribute to working-tree file changes.
+        } else if record.starts_with("1 ") {
+            if let Some(path) = record.splitn(9, ' ').nth(8)
+                && !path.is_empty()
+            {
+                files.push(path.to_owned());
+            }
+        } else if record.starts_with("2 ") {
+            if let Some(path) = record.splitn(10, ' ').nth(9)
+                && !path.is_empty()
+            {
+                files.push(path.to_owned());
+            }
+            // Consume and skip the NUL-delimited `<origPath>` token emitted after every `2 ` record.
+            let _orig_path = tokens.next();
+        } else if record.starts_with("u ") {
+            if let Some(path) = record.splitn(11, ' ').nth(10)
+                && !path.is_empty()
+            {
+                files.push(path.to_owned());
+            }
+        } else if let Some(path) = record.strip_prefix("? ")
+            && !path.is_empty()
+        {
+            files.push(path.to_owned());
+        }
+    }
+    files.sort();
+    files.dedup();
+    RepoStatusProbe {
+        head_sha,
+        working_tree_files: files,
+    }
+}
+
+fn resolve_or_accept_hex_sha(repo: &Path, rev: &str) -> Result<String, GitError> {
+    if is_full_hex_sha(rev) {
+        return Ok(rev.to_owned());
+    }
+    resolve_commit_sha(repo, rev)
+}
+
+/// Files modified, added, or deleted between two commits (`git diff --name-only <base>..<head>`).
+pub fn committed_diff_files(repo: &Path, base: &str, head: &str) -> Result<Vec<String>, GitError> {
+    let resolved_base = resolve_or_accept_hex_sha(repo, base)?;
+    let resolved_head = resolve_or_accept_hex_sha(repo, head)?;
+    let range = format!("{resolved_base}..{resolved_head}");
+    let diff = run_git(
+        repo,
+        &[
+            "diff",
+            "--relative",
+            "--name-only",
+            "--ignore-submodules=none",
+            "-z",
+            &range,
+            "--",
+            ".",
+        ],
+    )?;
+    let mut files = nul_separated(&diff);
+    files.sort();
+    files.dedup();
+    Ok(files)
 }
 
 /// Validates and resolves `rev` to a strict hex commit SHA so untrusted revision strings can
@@ -491,6 +619,70 @@ pub fn list_worktrees(repo: &Path) -> Result<Vec<WorktreeEntry>, GitError> {
     Ok(entries)
 }
 
+/// Lists every registered worktree path (canonicalized when present on disk) mapped to its
+/// current `HEAD` commit SHA (`None` for bare, unborn, or prunable/missing worktrees) in one
+/// `git worktree list --porcelain` call.
+pub fn list_worktree_heads(repo: &Path) -> Result<BTreeMap<PathBuf, Option<String>>, GitError> {
+    let out = run_git(repo, &["worktree", "list", "--porcelain"])?;
+    Ok(parse_worktree_heads(&out))
+}
+
+fn parse_worktree_heads(out: &str) -> BTreeMap<PathBuf, Option<String>> {
+    let mut heads = BTreeMap::new();
+    let mut current_path: Option<PathBuf> = None;
+    let mut current_head: Option<String> = None;
+    let mut is_prunable = false;
+
+    let flush = |heads: &mut BTreeMap<PathBuf, Option<String>>,
+                 path: &mut Option<PathBuf>,
+                 head: &mut Option<String>,
+                 prunable: &mut bool| {
+        if let Some(p) = path.take() {
+            let value = if *prunable { None } else { head.take() };
+            heads.insert(p, value);
+        }
+        *head = None;
+        *prunable = false;
+    };
+
+    for line in out.lines() {
+        if line.trim().is_empty() {
+            flush(
+                &mut heads,
+                &mut current_path,
+                &mut current_head,
+                &mut is_prunable,
+            );
+            continue;
+        }
+        if let Some(raw_path) = line.strip_prefix("worktree ") {
+            flush(
+                &mut heads,
+                &mut current_path,
+                &mut current_head,
+                &mut is_prunable,
+            );
+            let canonical = crate::adapters::platform::canonicalize(raw_path)
+                .unwrap_or_else(|_| PathBuf::from(raw_path));
+            current_path = Some(canonical);
+        } else if let Some(raw_head) = line.strip_prefix("HEAD ") {
+            let sha = raw_head.trim();
+            if is_full_hex_sha(sha) && !sha.bytes().all(|b| b == b'0') {
+                current_head = Some(sha.to_owned());
+            }
+        } else if line == "prunable" || line.starts_with("prunable ") {
+            is_prunable = true;
+        }
+    }
+    flush(
+        &mut heads,
+        &mut current_path,
+        &mut current_head,
+        &mut is_prunable,
+    );
+    heads
+}
+
 /// Returns `true` when the worktree at `dir` has no tracked changes and no untracked,
 /// non-ignored files, ignoring the root-level paths in `skip` (cache links made by
 /// [`worktree_cache::warmer_links`]). Files git ignores are not looked at: removing the worktree
@@ -741,5 +933,164 @@ fn run_git_env(repo: &Path, args: &[&str], env: &[(String, String)]) -> Result<S
             cmd: format!("git {}", args.join(" ")),
             stderr,
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "unit tests assert git probe invariants directly"
+)]
+mod tests {
+    use std::fs;
+    use std::path::Path;
+    use std::process::Command;
+
+    use tempfile::TempDir;
+
+    use super::{
+        changed_files_since, committed_diff_files, head_sha, is_full_hex_sha, list_worktree_heads,
+        probe_repo_status, worktree_head_sha,
+    };
+
+    fn run_git_test(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(["-c", "user.name=test", "-c", "user.email=test@test.local"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn init_repo_with_commit(dir: &Path) -> String {
+        run_git_test(dir, &["init", "-q"]);
+        fs::write(dir.join("a.txt"), "alpha\n").expect("write a.txt");
+        fs::write(dir.join("keep.txt"), "keep\n").expect("write keep.txt");
+        run_git_test(dir, &["add", "."]);
+        run_git_test(dir, &["commit", "-q", "-m", "initial"]);
+        head_sha(dir).expect("head_sha")
+    }
+
+    #[test]
+    fn probe_repo_status_handles_unborn_non_git_clean_and_detached() {
+        let non_git = TempDir::new().expect("tempdir");
+        assert!(probe_repo_status(non_git.path()).is_err());
+        assert_eq!(worktree_head_sha(non_git.path()), None);
+
+        let repo = TempDir::new().expect("tempdir");
+        run_git_test(repo.path(), &["init", "-q"]);
+        let unborn = probe_repo_status(repo.path()).expect("probe unborn");
+        assert_eq!(unborn.head_sha, None);
+        assert_eq!(unborn.working_tree_files, Vec::<String>::new());
+        assert_eq!(worktree_head_sha(repo.path()), None);
+
+        let sha = init_repo_with_commit(repo.path());
+        assert!(is_full_hex_sha(&sha));
+        assert!(!is_full_hex_sha("HEAD"));
+        assert!(!is_full_hex_sha(&sha[..12]));
+        assert_eq!(
+            worktree_head_sha(repo.path()).as_deref(),
+            Some(sha.as_str())
+        );
+
+        let clean = probe_repo_status(repo.path()).expect("probe clean");
+        assert_eq!(clean.head_sha.as_deref(), Some(sha.as_str()));
+        assert_eq!(clean.working_tree_files, Vec::<String>::new());
+
+        run_git_test(repo.path(), &["checkout", "-q", "--detach", &sha]);
+        let detached = probe_repo_status(repo.path()).expect("probe detached");
+        assert_eq!(detached.head_sha.as_deref(), Some(sha.as_str()));
+        assert_eq!(detached.working_tree_files, Vec::<String>::new());
+    }
+
+    #[test]
+    fn probe_repo_status_matches_changed_files_for_edits_untracked_and_renames() {
+        let repo = TempDir::new().expect("tempdir");
+        let sha = init_repo_with_commit(repo.path());
+
+        // Staged rename (`2 ` record with NUL `<origPath>`), unstaged edit, and nested untracked file.
+        run_git_test(repo.path(), &["mv", "a.txt", "renamed with space.txt"]);
+        fs::write(repo.path().join("keep.txt"), "modified\n").expect("edit keep.txt");
+        fs::create_dir_all(repo.path().join("ui/nested")).expect("mkdir ui/nested");
+        fs::write(repo.path().join("ui/nested/panel.tsx"), "export {};\n").expect("write panel");
+
+        let probe = probe_repo_status(repo.path()).expect("probe dirty");
+        assert_eq!(probe.head_sha.as_deref(), Some(sha.as_str()));
+        let expected = changed_files_since(repo.path(), "HEAD").expect("changed_files_since");
+        assert_eq!(probe.working_tree_files, expected);
+        assert!(
+            !probe.working_tree_files.iter().any(|p| p == "a.txt"),
+            "NUL-separated rename origPath must be consumed, not leaked: {:?}",
+            probe.working_tree_files
+        );
+        assert!(
+            probe
+                .working_tree_files
+                .contains(&"renamed with space.txt".to_owned())
+        );
+        assert!(probe.working_tree_files.contains(&"keep.txt".to_owned()));
+        assert!(
+            probe
+                .working_tree_files
+                .contains(&"ui/nested/panel.tsx".to_owned())
+        );
+    }
+
+    #[test]
+    fn committed_diff_files_reports_exact_commit_range_delta() {
+        let repo = TempDir::new().expect("tempdir");
+        let base = init_repo_with_commit(repo.path());
+        assert_eq!(
+            committed_diff_files(repo.path(), &base, &base).expect("self diff"),
+            Vec::<String>::new()
+        );
+
+        fs::write(repo.path().join("added.rs"), "pub fn x() {}\n").expect("write added");
+        fs::write(repo.path().join("a.txt"), "updated\n").expect("edit a.txt");
+        run_git_test(repo.path(), &["add", "."]);
+        run_git_test(repo.path(), &["commit", "-q", "-m", "second"]);
+        let head = head_sha(repo.path()).expect("head");
+
+        let diff = committed_diff_files(repo.path(), &base, &head).expect("committed diff");
+        assert_eq!(diff, vec!["a.txt".to_owned(), "added.rs".to_owned()]);
+    }
+
+    #[test]
+    fn list_worktree_heads_maps_canonical_paths_for_main_and_linked_worktrees() {
+        let tmp = TempDir::new().expect("tempdir");
+        let main_dir = tmp.path().join("main");
+        fs::create_dir_all(&main_dir).expect("mkdir main");
+        let main_sha = init_repo_with_commit(&main_dir);
+
+        let wt_dir = tmp.path().join("wt-builder");
+        run_git_test(
+            &main_dir,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "swarm/builder-1",
+                wt_dir.to_str().expect("utf8 path"),
+                "HEAD",
+            ],
+        );
+        fs::write(wt_dir.join("builder.txt"), "work\n").expect("write builder.txt");
+        run_git_test(&wt_dir, &["add", "."]);
+        run_git_test(&wt_dir, &["commit", "-q", "-m", "builder commit"]);
+        let wt_sha = head_sha(&wt_dir).expect("wt head");
+        assert_ne!(wt_sha, main_sha);
+
+        let heads = list_worktree_heads(&main_dir).expect("list_worktree_heads");
+        let canon_main = crate::adapters::platform::canonicalize(&main_dir).expect("canon main");
+        let canon_wt = crate::adapters::platform::canonicalize(&wt_dir).expect("canon wt");
+        assert_eq!(heads.get(&canon_main), Some(&Some(main_sha)));
+        assert_eq!(heads.get(&canon_wt), Some(&Some(wt_sha)));
     }
 }

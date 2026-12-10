@@ -1,5 +1,6 @@
 //! Pure impact-scanning models and engine (`core` layer: zero I/O).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -86,6 +87,35 @@ const UI_FILE_EXTS: &[&str] = &[
 const MAX_SNIPPET_CHARS: usize = 160;
 
 #[derive(Debug, Clone)]
+struct CompiledLayer {
+    name: String,
+    normalized_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveTarget {
+    idx: usize,
+    allow_js_rel: bool,
+    allow_py_rel: bool,
+}
+
+/// Reusable per-worker scratch buffers for zero-allocation line scanning.
+#[derive(Debug, Default, Clone)]
+pub struct ImpactScratch {
+    code_buf: String,
+    dispatch_depths: Vec<i32>,
+    active_targets: Vec<ActiveTarget>,
+}
+
+/// Precompiled, immutable impact matcher (`Send + Sync`) with whole-file fast-reject prefiltering.
+#[derive(Debug, Clone)]
+pub struct ImpactMatcher {
+    parsed_targets: Vec<ParsedTarget>,
+    normalized_targets: Vec<String>,
+    layers: Vec<CompiledLayer>,
+}
+
+#[derive(Debug, Clone)]
 struct ParsedTarget {
     raw: String,
     kind: ImpactTargetKind,
@@ -99,6 +129,318 @@ struct ParsedTarget {
     py_parent_dotted: Option<String>,
     py_leaf: Option<String>,
     swift_module: Option<String>,
+    rust_grouped_prefix: Option<String>,
+    rust_super_ref: Option<String>,
+    rust_self_ref: Option<String>,
+    ui_open_pat: String,
+    ui_close_pat: String,
+    mcp_prefix_pat: String,
+    double_quoted: String,
+    single_quoted: String,
+    prefilter_needles: Vec<String>,
+    prefilter_always_pass: bool,
+    js_relative_stem_leaf: Option<String>,
+    py_relative_dir_needle: Option<String>,
+}
+
+impl ImpactMatcher {
+    /// Precompiles boundary layers, parsed targets, and whole-file prefilter needles once.
+    pub fn new(boundaries: &BoundaryConfig, targets: &[String]) -> Self {
+        let parsed_targets = parse_targets(targets);
+        let normalized_targets = parsed_targets.iter().map(|t| t.raw.clone()).collect();
+        let layers = boundaries
+            .layers
+            .iter()
+            .map(|layer| CompiledLayer {
+                name: layer.name.clone(),
+                normalized_paths: layer
+                    .paths
+                    .iter()
+                    .map(|pat| normalize_rel_path(pat))
+                    .collect(),
+            })
+            .collect();
+
+        Self {
+            parsed_targets,
+            normalized_targets,
+            layers,
+        }
+    }
+
+    /// Returns `true` when no non-empty targets were supplied.
+    pub fn is_empty(&self) -> bool {
+        self.parsed_targets.is_empty()
+    }
+
+    /// Returns the deduplicated, normalized target strings in caller order.
+    pub fn targets(&self) -> &[String] {
+        &self.normalized_targets
+    }
+
+    /// Scans a single file using caller-provided scratch buffers, appending any hits to `out_hits`.
+    pub fn scan_file_with_scratch(
+        &self,
+        path: &str,
+        content: &str,
+        scratch: &mut ImpactScratch,
+        out_hits: &mut Vec<ImpactHit>,
+    ) {
+        if self.parsed_targets.is_empty() || content.is_empty() {
+            return;
+        }
+
+        let norm_file = normalize_rel_path_cow(path);
+        self.collect_active_targets(&norm_file, content, &mut scratch.active_targets);
+        if scratch.active_targets.is_empty() {
+            return;
+        }
+
+        let needs_dispatch_tracking = scratch
+            .active_targets
+            .iter()
+            .any(|active| self.parsed_targets[active.idx].kind != ImpactTargetKind::Route);
+
+        if needs_dispatch_tracking {
+            self.scan_with_dispatch_tracking(&norm_file, content, scratch, out_hits);
+        } else {
+            self.scan_routes_only(&norm_file, content, &scratch.active_targets, out_hits);
+        }
+    }
+
+    /// Scans all in-memory `SourceFile` entries and produces a deterministically ordered report.
+    pub fn scan_files(&self, files: &[SourceFile], max_results: Option<usize>) -> ImpactReport {
+        if self.parsed_targets.is_empty() {
+            return ImpactReport::default();
+        }
+        let mut scratch = ImpactScratch::default();
+        let mut hits = Vec::new();
+        for file in files {
+            self.scan_file_with_scratch(&file.path, &file.content, &mut scratch, &mut hits);
+        }
+        self.finalize_report(hits, max_results)
+    }
+
+    /// Deterministically sorts, deduplicates, truncates, and summarizes collected hits.
+    pub fn finalize_report(
+        &self,
+        mut hits: Vec<ImpactHit>,
+        max_results: Option<usize>,
+    ) -> ImpactReport {
+        if self.parsed_targets.is_empty() {
+            return ImpactReport::default();
+        }
+
+        // Strict deterministic ordering and deduplication (invariant under file/thread ordering).
+        hits.sort();
+        hits.dedup();
+
+        let truncated = match max_results {
+            Some(cap) if hits.len() > cap => {
+                hits.truncate(cap);
+                true
+            }
+            _ => false,
+        };
+
+        let (checklist, total_files_matched) = build_surface_checklist(&hits);
+
+        ImpactReport {
+            targets: self.normalized_targets.clone(),
+            hits,
+            checklist,
+            total_files_matched,
+            truncated,
+        }
+    }
+
+    fn collect_active_targets(&self, norm_file: &str, content: &str, out: &mut Vec<ActiveTarget>) {
+        out.clear();
+        let parent_dir = norm_file.rsplit_once('/').map(|(dir, _)| dir);
+        let stripped_py_dir = parent_dir.map(|dir| dir.strip_prefix("src/").unwrap_or(dir));
+
+        for (idx, target) in self.parsed_targets.iter().enumerate() {
+            if target.kind == ImpactTargetKind::File && norm_file == target.norm_path {
+                continue;
+            }
+
+            let allow_js_rel = target
+                .js_relative_stem_leaf
+                .as_deref()
+                .is_some_and(|leaf| parent_dir.is_some_and(|dir| dir.contains(leaf)));
+            let allow_py_rel = target
+                .py_relative_dir_needle
+                .as_deref()
+                .is_some_and(|needle| stripped_py_dir.is_some_and(|dir| dir.contains(needle)));
+
+            let content_passes = target.prefilter_always_pass
+                || target
+                    .prefilter_needles
+                    .iter()
+                    .any(|needle| content.contains(needle.as_str()))
+                || (allow_js_rel
+                    && (content.contains("import")
+                        || content.contains("require(")
+                        || content.contains(" from ")))
+                || (allow_py_rel && content.contains("from "));
+
+            if content_passes {
+                out.push(ActiveTarget {
+                    idx,
+                    allow_js_rel,
+                    allow_py_rel,
+                });
+            }
+        }
+    }
+
+    fn scan_routes_only(
+        &self,
+        norm_file: &str,
+        content: &str,
+        active_targets: &[ActiveTarget],
+        out_hits: &mut Vec<ImpactHit>,
+    ) {
+        let mut cached_surface: Option<String> = None;
+
+        for (idx, raw_line) in content.lines().enumerate() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || is_pure_comment_line(trimmed) {
+                continue;
+            }
+            for &active in active_targets {
+                let target = &self.parsed_targets[active.idx];
+                if contains_route_token(trimmed, &target.raw) {
+                    let surface = cached_surface
+                        .get_or_insert_with(|| self.classify_surface(norm_file))
+                        .clone();
+                    out_hits.push(ImpactHit {
+                        path: norm_file.to_owned(),
+                        line: idx + 1,
+                        kind: ImpactHitKind::HttpCaller,
+                        target: target.raw.clone(),
+                        target_kind: target.kind,
+                        surface,
+                        snippet: truncate_snippet(trimmed),
+                    });
+                }
+            }
+        }
+    }
+
+    fn scan_with_dispatch_tracking(
+        &self,
+        norm_file: &str,
+        content: &str,
+        scratch: &mut ImpactScratch,
+        out_hits: &mut Vec<ImpactHit>,
+    ) {
+        let is_ui_file = UI_FILE_EXTS
+            .iter()
+            .any(|ext| ends_with_ignore_ascii_case(norm_file, ext));
+        let is_mcp_file = contains_ignore_ascii_case(norm_file, "mcp");
+        let mut cached_surface: Option<String> = None;
+        let mut brace_depth: i32 = 0;
+        scratch.dispatch_depths.clear();
+        let mut pending_dispatch = false;
+
+        for (idx, raw_line) in content.lines().enumerate() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("//") {
+                continue;
+            }
+
+            let code_only = strip_strings_and_line_comments_into(trimmed, &mut scratch.code_buf);
+            let code_trimmed = code_only.trim();
+            let is_header = is_dispatch_header(code_trimmed);
+            if is_header {
+                pending_dispatch = true;
+            }
+
+            if !is_pure_comment_line(trimmed) {
+                let mut dispatch_ctx: Option<bool> = None;
+                for &active in &scratch.active_targets {
+                    let target = &self.parsed_targets[active.idx];
+                    if !line_might_match_target(trimmed, target, active) {
+                        continue;
+                    }
+                    let in_dispatch = *dispatch_ctx.get_or_insert_with(|| {
+                        is_header
+                            || pending_dispatch
+                            || (!scratch.dispatch_depths.is_empty()
+                                && is_dispatch_arm_or_case(code_trimmed))
+                            || is_case_line(code_trimmed)
+                    });
+                    if let Some(hit_kind) = classify_line_hit(
+                        norm_file,
+                        trimmed,
+                        code_trimmed,
+                        is_ui_file,
+                        is_mcp_file,
+                        in_dispatch,
+                        target,
+                    ) {
+                        let surface = cached_surface
+                            .get_or_insert_with(|| self.classify_surface(norm_file))
+                            .clone();
+                        out_hits.push(ImpactHit {
+                            path: norm_file.to_owned(),
+                            line: idx + 1,
+                            kind: hit_kind,
+                            target: target.raw.clone(),
+                            target_kind: target.kind,
+                            surface,
+                            snippet: truncate_snippet(trimmed),
+                        });
+                    }
+                }
+            }
+
+            update_dispatch_brace_state(
+                code_only,
+                &mut brace_depth,
+                &mut scratch.dispatch_depths,
+                &mut pending_dispatch,
+            );
+        }
+    }
+
+    fn classify_surface(&self, norm_path: &str) -> String {
+        for layer in &self.layers {
+            if layer
+                .normalized_paths
+                .iter()
+                .any(|pat| matches_simple_glob(pat, norm_path))
+            {
+                return layer.name.clone();
+            }
+        }
+        classify_fallback_surface(norm_path)
+    }
+}
+
+fn line_might_match_target(trimmed: &str, target: &ParsedTarget, active: ActiveTarget) -> bool {
+    if target.kind == ImpactTargetKind::Route {
+        return trimmed.contains(&target.raw);
+    }
+    if target.prefilter_always_pass {
+        return true;
+    }
+    if target
+        .prefilter_needles
+        .iter()
+        .any(|needle| trimmed.contains(needle.as_str()))
+    {
+        return true;
+    }
+    if active.allow_js_rel
+        && (trimmed.contains("import")
+            || trimmed.contains("require(")
+            || trimmed.contains(" from "))
+    {
+        return true;
+    }
+    active.allow_py_rel && trimmed.starts_with("from ")
 }
 
 /// Pure impact scanner across in-memory `SourceFile` snapshots.
@@ -118,97 +460,8 @@ pub fn scan_impact(
     targets: &[String],
     max_results: Option<usize>,
 ) -> ImpactReport {
-    let parsed_targets = parse_targets(targets);
-    if parsed_targets.is_empty() {
-        return ImpactReport::default();
-    }
-
-    let normalized_targets: Vec<String> = parsed_targets.iter().map(|t| t.raw.clone()).collect();
-    let mut hits = Vec::new();
-
-    for file in files {
-        let norm_file = normalize_rel_path(&file.path);
-        let surface = classify_surface(boundaries, &norm_file);
-        let file_lower = norm_file.to_ascii_lowercase();
-        let is_ui_file = UI_FILE_EXTS.iter().any(|ext| file_lower.ends_with(ext));
-        let is_mcp_file = file_lower.contains("mcp");
-
-        let mut brace_depth: i32 = 0;
-        let mut dispatch_depths: Vec<i32> = Vec::new();
-        let mut pending_dispatch = false;
-
-        for (idx, raw_line) in file.content.lines().enumerate() {
-            let line_no = idx + 1;
-            let trimmed = raw_line.trim();
-            let code_only = strip_strings_and_line_comments(trimmed);
-            let code_trimmed = code_only.trim();
-
-            let is_header = is_dispatch_header(code_trimmed);
-            if is_header {
-                pending_dispatch = true;
-            }
-            let in_dispatch_context = is_header
-                || pending_dispatch
-                || (!dispatch_depths.is_empty() && is_dispatch_arm_or_case(code_trimmed))
-                || is_case_line(code_trimmed);
-
-            if !trimmed.is_empty() && !is_pure_comment_line(trimmed) {
-                for target in &parsed_targets {
-                    if target.kind == ImpactTargetKind::File && norm_file == target.norm_path {
-                        continue;
-                    }
-                    if let Some(hit_kind) = classify_line_hit(
-                        &norm_file,
-                        trimmed,
-                        code_trimmed,
-                        is_ui_file,
-                        is_mcp_file,
-                        in_dispatch_context,
-                        target,
-                    ) {
-                        hits.push(ImpactHit {
-                            path: norm_file.clone(),
-                            line: line_no,
-                            kind: hit_kind,
-                            target: target.raw.clone(),
-                            target_kind: target.kind,
-                            surface: surface.clone(),
-                            snippet: truncate_snippet(trimmed),
-                        });
-                    }
-                }
-            }
-
-            update_dispatch_brace_state(
-                trimmed,
-                &mut brace_depth,
-                &mut dispatch_depths,
-                &mut pending_dispatch,
-            );
-        }
-    }
-
-    // Strict deterministic ordering and deduplication (invariant under file ordering).
-    hits.sort();
-    hits.dedup();
-
-    let truncated = match max_results {
-        Some(cap) if hits.len() > cap => {
-            hits.truncate(cap);
-            true
-        }
-        _ => false,
-    };
-
-    let (checklist, total_files_matched) = build_surface_checklist(&hits);
-
-    ImpactReport {
-        targets: normalized_targets,
-        hits,
-        checklist,
-        total_files_matched,
-        truncated,
-    }
+    let matcher = ImpactMatcher::new(boundaries, targets);
+    matcher.scan_files(files, max_results)
 }
 
 fn parse_targets(targets: &[String]) -> Vec<ParsedTarget> {
@@ -226,29 +479,38 @@ fn parse_targets(targets: &[String]) -> Vec<ParsedTarget> {
 
 fn parse_single_target(trimmed: &str) -> ParsedTarget {
     if trimmed.starts_with('/') {
-        return ParsedTarget {
+        let mut target = ParsedTarget {
             raw: trimmed.to_owned(),
             kind: ImpactTargetKind::Route,
             ..ParsedTarget::empty()
         };
+        finalize_parsed_target(&mut target);
+        return target;
     }
 
     let norm = normalize_rel_path(trimmed);
-    let lower = norm.to_ascii_lowercase();
-    let has_known_ext = KNOWN_FILE_EXTS.iter().any(|ext| lower.ends_with(ext));
+    let has_known_ext = KNOWN_FILE_EXTS
+        .iter()
+        .any(|ext| ends_with_ignore_ascii_case(&norm, ext));
     if has_known_ext || norm.contains('/') {
-        return parse_file_target(trimmed, norm);
+        let mut target = parse_file_target(trimmed, norm);
+        finalize_parsed_target(&mut target);
+        return target;
     }
 
     if trimmed.contains("::") || trimmed.contains('.') {
-        return parse_module_target(trimmed);
+        let mut target = parse_module_target(trimmed);
+        finalize_parsed_target(&mut target);
+        return target;
     }
 
-    ParsedTarget {
+    let mut target = ParsedTarget {
         raw: trimmed.to_owned(),
         kind: ImpactTargetKind::Symbol,
         ..ParsedTarget::empty()
-    }
+    };
+    finalize_parsed_target(&mut target);
+    target
 }
 
 impl ParsedTarget {
@@ -266,8 +528,120 @@ impl ParsedTarget {
             py_parent_dotted: None,
             py_leaf: None,
             swift_module: None,
+            rust_grouped_prefix: None,
+            rust_super_ref: None,
+            rust_self_ref: None,
+            ui_open_pat: String::new(),
+            ui_close_pat: String::new(),
+            mcp_prefix_pat: String::new(),
+            double_quoted: String::new(),
+            single_quoted: String::new(),
+            prefilter_needles: Vec::new(),
+            prefilter_always_pass: false,
+            js_relative_stem_leaf: None,
+            py_relative_dir_needle: None,
         }
     }
+}
+
+fn finalize_parsed_target(target: &mut ParsedTarget) {
+    if let Some(parent) = &target.rust_parent_mod {
+        target.rust_grouped_prefix = Some(format!("{parent}::{{"));
+    }
+    if let Some(leaf) = &target.rust_leaf {
+        target.rust_super_ref = Some(format!("super::{leaf}"));
+        target.rust_self_ref = Some(format!("self::{leaf}"));
+    }
+    if target.kind == ImpactTargetKind::Symbol {
+        target.ui_open_pat = format!("<{}", target.raw);
+        target.ui_close_pat = format!("</{}>", target.raw);
+        target.mcp_prefix_pat = format!("__{}", target.raw);
+        target.double_quoted = format!("\"{}\"", target.raw);
+        target.single_quoted = format!("'{}'", target.raw);
+    }
+
+    populate_prefilter_metadata(target);
+}
+
+fn populate_prefilter_metadata(target: &mut ParsedTarget) {
+    let mut needles = Vec::new();
+    match target.kind {
+        ImpactTargetKind::Route => {
+            needles.push(target.raw.clone());
+        }
+        ImpactTargetKind::Symbol => {
+            needles.push(target.raw.clone());
+            target.py_relative_dir_needle = Some(target.raw.clone());
+        }
+        ImpactTargetKind::Module => {
+            if let Some(rm) = &target.rust_mod_path {
+                match target.rust_leaf.as_deref() {
+                    Some(leaf) if !leaf.is_empty() => needles.push(leaf.to_owned()),
+                    _ if !rm.is_empty() => needles.push(rm.clone()),
+                    _ => target.prefilter_always_pass = true,
+                }
+            }
+            if target.py_dotted_path.is_some() {
+                match target.py_leaf.as_deref() {
+                    Some(leaf) if !leaf.is_empty() => {
+                        needles.push(leaf.to_owned());
+                        target.py_relative_dir_needle = Some(leaf.to_owned());
+                    }
+                    _ => target.prefilter_always_pass = true,
+                }
+            }
+            if needles.is_empty() && !target.prefilter_always_pass {
+                needles.push(target.raw.clone());
+            }
+        }
+        ImpactTargetKind::File => {
+            let stem_leaf = target.canonical_stem.rsplit('/').next().unwrap_or("");
+            if stem_leaf.is_empty() {
+                target.prefilter_always_pass = true;
+            } else {
+                needles.push(stem_leaf.to_owned());
+                target.js_relative_stem_leaf = Some(stem_leaf.to_owned());
+            }
+            if target.rust_mod_path.is_some() {
+                match target.rust_leaf.as_deref() {
+                    Some(leaf) if !leaf.is_empty() => needles.push(leaf.to_owned()),
+                    _ => target.prefilter_always_pass = true,
+                }
+            }
+            if target.py_dotted_path.is_some() {
+                match target.py_leaf.as_deref() {
+                    Some(leaf) if !leaf.is_empty() => {
+                        needles.push(leaf.to_owned());
+                        target.py_relative_dir_needle = Some(leaf.to_owned());
+                    }
+                    _ => target.prefilter_always_pass = true,
+                }
+            }
+            if let Some(swift_mod) = &target.swift_module {
+                if !swift_mod.is_empty() {
+                    needles.push(swift_mod.clone());
+                }
+            }
+        }
+    }
+
+    if !target.prefilter_always_pass {
+        target.prefilter_needles = minimize_prefilter_needles(needles);
+    }
+}
+
+/// Deduplicates needles and drops any needle that contains a shorter needle in the same OR-set.
+fn minimize_prefilter_needles(mut needles: Vec<String>) -> Vec<String> {
+    needles.retain(|n| !n.is_empty());
+    needles.sort_by(|a, b| a.len().cmp(&b.len()).then_with(|| a.cmp(b)));
+    needles.dedup();
+    let mut kept: Vec<String> = Vec::with_capacity(needles.len());
+    for needle in needles {
+        if !kept.iter().any(|shorter| needle.contains(shorter.as_str())) {
+            kept.push(needle);
+        }
+    }
+    kept
 }
 
 fn parse_file_target(trimmed: &str, norm: String) -> ParsedTarget {
@@ -306,6 +680,7 @@ fn parse_file_target(trimmed: &str, norm: String) -> ParsedTarget {
         py_parent_dotted,
         py_leaf,
         swift_module,
+        ..ParsedTarget::empty()
     }
 }
 
@@ -432,30 +807,23 @@ fn classify_line_hit(
     }
 
     // Check whether this line references the target at all for non-import classifications.
-    let matches_target = line_references_target(trimmed, target);
-    if !matches_target {
+    if !line_references_target(trimmed, target) {
         return None;
     }
 
     // 3. IpcCaller
-    if target.kind == ImpactTargetKind::Symbol
-        && is_ipc_caller_line(trimmed, code_trimmed, &target.raw)
+    if target.kind == ImpactTargetKind::Symbol && is_ipc_caller_line(trimmed, code_trimmed, target)
     {
         return Some(ImpactHitKind::IpcCaller);
     }
 
     // 4. UiCaller
-    if target.kind == ImpactTargetKind::Symbol
-        && is_ui_file
-        && is_ui_caller_line(trimmed, &target.raw)
-    {
+    if target.kind == ImpactTargetKind::Symbol && is_ui_file && is_ui_caller_line(trimmed, target) {
         return Some(ImpactHitKind::UiCaller);
     }
 
     // 5. McpTool
-    if target.kind == ImpactTargetKind::Symbol
-        && is_mcp_tool_line(trimmed, is_mcp_file, &target.raw)
-    {
+    if target.kind == ImpactTargetKind::Symbol && is_mcp_tool_line(trimmed, is_mcp_file, target) {
         return Some(ImpactHitKind::McpTool);
     }
 
@@ -522,9 +890,10 @@ fn matches_rust_import(norm_file: &str, trimmed: &str, target: &ParsedTarget) ->
                 }
             }
             // Grouped import: `use crate::core::{checks, types};`
-            if let (Some(parent), Some(leaf)) = (&target.rust_parent_mod, &target.rust_leaf) {
-                let grouped_prefix = format!("{parent}::{{");
-                if let Some(pos) = trimmed.find(&grouped_prefix) {
+            if let (Some(grouped_prefix), Some(leaf)) =
+                (&target.rust_grouped_prefix, &target.rust_leaf)
+            {
+                if let Some(pos) = trimmed.find(grouped_prefix.as_str()) {
                     let after = &trimmed[pos + grouped_prefix.len()..];
                     if contains_ident(after, leaf) {
                         return true;
@@ -535,12 +904,15 @@ fn matches_rust_import(norm_file: &str, trimmed: &str, target: &ParsedTarget) ->
             if let (Some(parent_dir), Some(leaf)) = (&target.rust_parent_dir, &target.rust_leaf) {
                 let importer_dir = norm_file.rsplit_once('/').map(|(d, _)| d);
                 if importer_dir == Some(parent_dir.as_str()) {
-                    let super_ref = format!("super::{leaf}");
-                    let self_ref = format!("self::{leaf}");
-                    if contains_rust_path(trimmed, &super_ref)
-                        || contains_rust_path(trimmed, &self_ref)
-                        || matches_rust_mod_decl(trimmed, leaf)
-                    {
+                    let super_hit = target
+                        .rust_super_ref
+                        .as_deref()
+                        .is_some_and(|r| contains_rust_path(trimmed, r));
+                    let self_hit = target
+                        .rust_self_ref
+                        .as_deref()
+                        .is_some_and(|r| contains_rust_path(trimmed, r));
+                    if super_hit || self_hit || matches_rust_mod_decl(trimmed, leaf) {
                         return true;
                     }
                 }
@@ -570,46 +942,46 @@ fn matches_rust_mod_decl(trimmed: &str, leaf: &str) -> bool {
 }
 
 fn matches_js_ts_import(norm_file: &str, trimmed: &str, target: &ParsedTarget) -> bool {
-    let specifiers = extract_js_import_specifiers(trimmed);
-    if specifiers.is_empty() {
-        return false;
-    }
-
     match target.kind {
-        ImpactTargetKind::File => {
-            for spec in &specifiers {
-                let resolved = resolve_js_specifier(norm_file, spec);
-                if resolved == target.canonical_stem {
+        ImpactTargetKind::File => any_js_import_specifier(trimmed, |spec| {
+            let resolved = resolve_js_specifier(norm_file, spec);
+            if resolved == target.canonical_stem {
+                return true;
+            }
+            if !spec.starts_with('.') {
+                let cleaned = strip_index_suffix(strip_js_ext(
+                    spec.trim_start_matches("@/").trim_start_matches("~/"),
+                ));
+                if cleaned == target.canonical_stem
+                    || ends_with_slash_suffix(&target.canonical_stem, cleaned)
+                {
                     return true;
-                }
-                if !spec.starts_with('.') {
-                    let cleaned = strip_index_suffix(strip_js_ext(
-                        spec.trim_start_matches("@/").trim_start_matches("~/"),
-                    ));
-                    if cleaned == target.canonical_stem
-                        || target.canonical_stem.ends_with(&format!("/{cleaned}"))
-                    {
-                        return true;
-                    }
                 }
             }
             false
-        }
-        ImpactTargetKind::Module => specifiers.iter().any(|s| s == &target.raw),
+        }),
+        ImpactTargetKind::Module => any_js_import_specifier(trimmed, |spec| spec == target.raw),
         ImpactTargetKind::Symbol => {
-            contains_ident(trimmed, &target.raw) || specifiers.iter().any(|s| s == &target.raw)
+            let ident_on_line = contains_ident(trimmed, &target.raw);
+            any_js_import_specifier(trimmed, |spec| ident_on_line || spec == target.raw)
         }
         ImpactTargetKind::Route => false,
     }
 }
 
-fn extract_js_import_specifiers(trimmed: &str) -> Vec<String> {
-    let mut specs = Vec::new();
+fn ends_with_slash_suffix(haystack: &str, suffix: &str) -> bool {
+    haystack
+        .strip_suffix(suffix)
+        .is_some_and(|prefix| prefix.ends_with('/'))
+}
 
+fn any_js_import_specifier(trimmed: &str, mut predicate: impl FnMut(&str) -> bool) -> bool {
     // `import ... from "..."` or `export ... from '...'`
     if let Some(pos) = trimmed.find(" from ") {
         if let Some(quoted) = extract_first_quoted(&trimmed[pos + 6..]) {
-            specs.push(quoted);
+            if predicate(quoted) {
+                return true;
+            }
         }
     }
 
@@ -618,7 +990,9 @@ fn extract_js_import_specifiers(trimmed: &str) -> Vec<String> {
         let after_trim = after.trim_start();
         if after_trim.starts_with('"') || after_trim.starts_with('\'') {
             if let Some(quoted) = extract_first_quoted(after_trim) {
-                specs.push(quoted);
+                if predicate(quoted) {
+                    return true;
+                }
             }
         }
     }
@@ -628,7 +1002,9 @@ fn extract_js_import_specifiers(trimmed: &str) -> Vec<String> {
     while let Some(pos) = search.find("require(") {
         let after = &search[pos + 8..];
         if let Some(quoted) = extract_first_quoted(after.trim_start()) {
-            specs.push(quoted);
+            if predicate(quoted) {
+                return true;
+            }
         }
         search = after;
     }
@@ -638,15 +1014,17 @@ fn extract_js_import_specifiers(trimmed: &str) -> Vec<String> {
     while let Some(pos) = dyn_search.find("import(") {
         let after = &dyn_search[pos + 7..];
         if let Some(quoted) = extract_first_quoted(after.trim_start()) {
-            specs.push(quoted);
+            if predicate(quoted) {
+                return true;
+            }
         }
         dyn_search = after;
     }
 
-    specs
+    false
 }
 
-fn extract_first_quoted(s: &str) -> Option<String> {
+fn extract_first_quoted(s: &str) -> Option<&str> {
     let trimmed = s.trim_start();
     let quote = trimmed.chars().next()?;
     if quote != '"' && quote != '\'' {
@@ -655,11 +1033,7 @@ fn extract_first_quoted(s: &str) -> Option<String> {
     let rest = &trimmed[quote.len_utf8()..];
     let end = rest.find(quote)?;
     let inner = &rest[..end];
-    if inner.is_empty() {
-        None
-    } else {
-        Some(inner.to_owned())
-    }
+    if inner.is_empty() { None } else { Some(inner) }
 }
 
 fn resolve_js_specifier(from_file: &str, spec: &str) -> String {
@@ -772,8 +1146,12 @@ fn resolve_python_module(from_file: &str, raw_mod: &str) -> String {
 
 fn python_module_matches(imported: &str, target_dotted: &str) -> bool {
     imported == target_dotted
-        || imported.starts_with(&format!("{target_dotted}."))
-        || imported.ends_with(&format!(".{target_dotted}"))
+        || imported
+            .strip_prefix(target_dotted)
+            .is_some_and(|rest| rest.starts_with('.'))
+        || imported
+            .strip_suffix(target_dotted)
+            .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
 fn matches_swift_import(trimmed: &str, target: &ParsedTarget) -> bool {
@@ -877,7 +1255,7 @@ fn line_references_target(trimmed: &str, target: &ParsedTarget) -> bool {
     }
 }
 
-fn is_ipc_caller_line(trimmed: &str, code_trimmed: &str, target: &str) -> bool {
+fn is_ipc_caller_line(trimmed: &str, code_trimmed: &str, target: &ParsedTarget) -> bool {
     let has_ipc_call = code_trimmed.contains("invoke(")
         || code_trimmed.contains("invoke<")
         || code_trimmed.contains("ipcRenderer.")
@@ -885,15 +1263,15 @@ fn is_ipc_caller_line(trimmed: &str, code_trimmed: &str, target: &str) -> bool {
         || code_trimmed.contains("emit(")
         || code_trimmed.contains("listen(");
     has_ipc_call
-        && (contains_quoted_literal(trimmed, target) || contains_ident(code_trimmed, target))
+        && (contains_quoted_literal(trimmed, target) || contains_ident(code_trimmed, &target.raw))
 }
 
-fn is_ui_caller_line(trimmed: &str, target: &str) -> bool {
+fn is_ui_caller_line(trimmed: &str, target: &ParsedTarget) -> bool {
     // JSX / HTML component tag: `<Target ...` or `</Target>`
-    let open_pat = format!("<{target}");
+    let open_pat = target.ui_open_pat.as_str();
     let bytes = trimmed.as_bytes();
     let mut start = 0usize;
-    while let Some(rel) = trimmed[start..].find(&open_pat) {
+    while let Some(rel) = trimmed[start..].find(open_pat) {
         let abs = start + rel;
         let prev_ok = abs == 0 || !is_ident_byte(bytes[abs - 1]) && bytes[abs - 1] != b':';
         let after_idx = abs + open_pat.len();
@@ -908,8 +1286,7 @@ fn is_ui_caller_line(trimmed: &str, target: &str) -> bool {
         start = abs + open_pat.len();
     }
 
-    let close_pat = format!("</{target}>");
-    if trimmed.contains(&close_pat) {
+    if trimmed.contains(&target.ui_close_pat) {
         return true;
     }
 
@@ -920,11 +1297,11 @@ fn is_ui_caller_line(trimmed: &str, target: &str) -> bool {
         || trimmed.contains("onInput=")
         || trimmed.contains("onKeyDown=")
         || trimmed.contains("addEventListener(");
-    has_ui_event && contains_ident(trimmed, target)
+    has_ui_event && contains_ident(trimmed, &target.raw)
 }
 
-fn is_mcp_tool_line(trimmed: &str, is_mcp_file: bool, target: &str) -> bool {
-    let has_mcp_prefix = trimmed.contains(&format!("__{target}"));
+fn is_mcp_tool_line(trimmed: &str, is_mcp_file: bool, target: &ParsedTarget) -> bool {
+    let has_mcp_prefix = trimmed.contains(&target.mcp_prefix_pat);
     let has_quoted = contains_quoted_literal(trimmed, target);
     if !has_quoted && !has_mcp_prefix {
         return false;
@@ -932,15 +1309,14 @@ fn is_mcp_tool_line(trimmed: &str, is_mcp_file: bool, target: &str) -> bool {
     if is_mcp_file || has_mcp_prefix {
         return true;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    lower.contains("mcp")
-        || lower.contains("tools/call")
-        || lower.contains("tool_definitions")
-        || lower.contains("advisor_mcp_tools")
+    contains_ignore_ascii_case(trimmed, "mcp")
+        || contains_ignore_ascii_case(trimmed, "tools/call")
+        || contains_ignore_ascii_case(trimmed, "tool_definitions")
+        || contains_ignore_ascii_case(trimmed, "advisor_mcp_tools")
 }
 
-fn contains_quoted_literal(line: &str, needle: &str) -> bool {
-    line.contains(&format!("\"{needle}\"")) || line.contains(&format!("'{needle}'"))
+fn contains_quoted_literal(line: &str, target: &ParsedTarget) -> bool {
+    line.contains(&target.double_quoted) || line.contains(&target.single_quoted)
 }
 
 fn contains_route_token(line: &str, route: &str) -> bool {
@@ -987,7 +1363,8 @@ fn is_ident_byte(b: u8) -> bool {
 }
 
 fn is_dispatch_header(code_trimmed: &str) -> bool {
-    contains_keyword(code_trimmed, "match") || contains_keyword(code_trimmed, "switch")
+    code_trimmed.len() >= 6
+        && (contains_keyword(code_trimmed, "match") || contains_keyword(code_trimmed, "switch"))
 }
 
 fn contains_keyword(code: &str, kw: &str) -> bool {
@@ -1023,64 +1400,94 @@ fn is_pure_comment_line(trimmed: &str) -> bool {
     trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with("* ")
 }
 
-fn strip_strings_and_line_comments(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
-    let chars: Vec<char> = line.chars().collect();
-    let mut in_quote: Option<char> = None;
-    let mut escaped = false;
+/// Single-pass UTF-8-safe string/line-comment stripper.
+///
+/// Borrows `line` directly without copying when no quotes appear before `//` or EOL;
+/// otherwise writes contiguous non-quote chunks into reusable `buf`.
+fn strip_strings_and_line_comments_into<'a>(line: &'a str, buf: &'a mut String) -> &'a str {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
     let mut i = 0usize;
 
-    while i < chars.len() {
-        let ch = chars[i];
+    while i < len {
+        let b = bytes[i];
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            return &line[..i];
+        }
+        if b == b'"' || b == b'\'' || b == b'`' {
+            break;
+        }
+        i += 1;
+    }
+
+    if i == len {
+        return line;
+    }
+
+    buf.clear();
+    buf.push_str(&line[..i]);
+    buf.push(' ');
+    let mut in_quote: Option<u8> = Some(bytes[i]);
+    let mut escaped = false;
+    i += 1;
+    let mut copy_start = i;
+
+    while i < len {
+        let b = bytes[i];
         if let Some(q) = in_quote {
             if escaped {
                 escaped = false;
-            } else if ch == '\\' {
+            } else if b == b'\\' {
                 escaped = true;
-            } else if ch == q {
+            } else if b == q {
                 in_quote = None;
+                copy_start = i + 1;
             }
             i += 1;
             continue;
         }
-        if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
-            break;
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            buf.push_str(&line[copy_start..i]);
+            return buf.as_str();
         }
-        if ch == '"' || ch == '\'' || ch == '`' {
-            in_quote = Some(ch);
-            out.push(' ');
+        if b == b'"' || b == b'\'' || b == b'`' {
+            buf.push_str(&line[copy_start..i]);
+            buf.push(' ');
+            in_quote = Some(b);
             i += 1;
             continue;
         }
-        out.push(ch);
         i += 1;
     }
-    out
+
+    if in_quote.is_none() {
+        buf.push_str(&line[copy_start..len]);
+    }
+    buf.as_str()
 }
 
 fn update_dispatch_brace_state(
-    line: &str,
+    code_only: &str,
     brace_depth: &mut i32,
     dispatch_depths: &mut Vec<i32>,
     pending_dispatch: &mut bool,
 ) {
-    let code = strip_strings_and_line_comments(line);
-    for ch in code.chars() {
-        match ch {
-            '{' => {
+    for &b in code_only.as_bytes() {
+        match b {
+            b'{' => {
                 *brace_depth += 1;
                 if *pending_dispatch {
                     dispatch_depths.push(*brace_depth);
                     *pending_dispatch = false;
                 }
             }
-            '}' => {
+            b'}' => {
                 *brace_depth = (*brace_depth - 1).max(0);
                 while dispatch_depths.last().is_some_and(|&d| *brace_depth < d) {
                     dispatch_depths.pop();
                 }
             }
-            ';' => {
+            b';' => {
                 // Single-statement header termination without a brace block (rare/malformed).
                 if *pending_dispatch {
                     *pending_dispatch = false;
@@ -1091,17 +1498,7 @@ fn update_dispatch_brace_state(
     }
 }
 
-fn classify_surface(boundaries: &BoundaryConfig, norm_path: &str) -> String {
-    for layer in &boundaries.layers {
-        if layer
-            .paths
-            .iter()
-            .any(|pat| matches_simple_glob(&normalize_rel_path(pat), norm_path))
-        {
-            return layer.name.clone();
-        }
-    }
-
+fn classify_fallback_surface(norm_path: &str) -> String {
     if is_test_surface(norm_path) {
         return "tests".to_owned();
     }
@@ -1164,16 +1561,49 @@ fn build_surface_checklist(hits: &[ImpactHit]) -> (Vec<SurfaceChecklistGroup>, u
 }
 
 fn normalize_rel_path(raw: &str) -> String {
-    raw.trim()
-        .replace('\\', "/")
-        .trim_start_matches("./")
-        .to_owned()
+    normalize_rel_path_cow(raw).into_owned()
+}
+
+fn normalize_rel_path_cow(raw: &str) -> Cow<'_, str> {
+    let trimmed = raw.trim();
+    if trimmed.contains('\\') {
+        let replaced = trimmed.replace('\\', "/");
+        Cow::Owned(replaced.trim_start_matches("./").to_owned())
+    } else {
+        Cow::Borrowed(trimmed.trim_start_matches("./"))
+    }
+}
+
+fn ends_with_ignore_ascii_case(haystack: &str, ascii_suffix: &str) -> bool {
+    let h = haystack.as_bytes();
+    let s = ascii_suffix.as_bytes();
+    h.len() >= s.len() && h[h.len() - s.len()..].eq_ignore_ascii_case(s)
+}
+
+fn contains_ignore_ascii_case(haystack: &str, ascii_lower_needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = ascii_lower_needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if h.len() < n.len() {
+        return false;
+    }
+    let first_lo = n[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let last_start = h.len() - n.len();
+    for i in 0..=last_start {
+        let b = h[i];
+        if (b == first_lo || b == first_hi) && h[i..i + n.len()].eq_ignore_ascii_case(n) {
+            return true;
+        }
+    }
+    false
 }
 
 fn strip_known_extension(path: &str) -> &str {
-    let lower = path.to_ascii_lowercase();
     for ext in KNOWN_FILE_EXTS {
-        if lower.ends_with(ext) && path.len() >= ext.len() {
+        if ends_with_ignore_ascii_case(path, ext) {
             return &path[..path.len() - ext.len()];
         }
     }
@@ -1181,9 +1611,8 @@ fn strip_known_extension(path: &str) -> &str {
 }
 
 fn strip_js_ext(path: &str) -> &str {
-    let lower = path.to_ascii_lowercase();
     for ext in JS_TS_EXTS {
-        if lower.ends_with(ext) && path.len() >= ext.len() {
+        if ends_with_ignore_ascii_case(path, ext) {
             return &path[..path.len() - ext.len()];
         }
     }
@@ -1198,12 +1627,17 @@ fn strip_index_suffix(path: &str) -> &str {
 }
 
 fn truncate_snippet(trimmed: &str) -> String {
-    let char_count = trimmed.chars().count();
-    if char_count <= MAX_SNIPPET_CHARS {
-        trimmed.to_owned()
-    } else {
-        let prefix: String = trimmed.chars().take(MAX_SNIPPET_CHARS).collect();
-        format!("{prefix}...")
+    if trimmed.len() <= MAX_SNIPPET_CHARS {
+        return trimmed.to_owned();
+    }
+    match trimmed.char_indices().nth(MAX_SNIPPET_CHARS) {
+        None => trimmed.to_owned(),
+        Some((byte_idx, _)) => {
+            let mut out = String::with_capacity(byte_idx + 3);
+            out.push_str(&trimmed[..byte_idx]);
+            out.push_str("...");
+            out
+        }
     }
 }
 
@@ -1304,5 +1738,315 @@ mod tests {
         )];
         let rep = scan_impact(&files, &boundaries(), &["αβγ".to_owned()], None);
         assert_eq!(rep.hits.len(), 1);
+    }
+
+    fn reference_strip_strings_and_line_comments(line: &str) -> String {
+        let mut out = String::with_capacity(line.len());
+        let chars: Vec<char> = line.chars().collect();
+        let mut in_quote: Option<char> = None;
+        let mut escaped = false;
+        let mut i = 0usize;
+
+        while i < chars.len() {
+            let ch = chars[i];
+            if let Some(q) = in_quote {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == q {
+                    in_quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if ch == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                break;
+            }
+            if ch == '"' || ch == '\'' || ch == '`' {
+                in_quote = Some(ch);
+                out.push(' ');
+                i += 1;
+                continue;
+            }
+            out.push(ch);
+            i += 1;
+        }
+        out
+    }
+
+    fn reference_classify_surface(boundaries: &BoundaryConfig, norm_path: &str) -> String {
+        for layer in &boundaries.layers {
+            if layer
+                .paths
+                .iter()
+                .any(|pat| matches_simple_glob(&normalize_rel_path(pat), norm_path))
+            {
+                return layer.name.clone();
+            }
+        }
+        classify_fallback_surface(norm_path)
+    }
+
+    /// Unfiltered sequential reference scanner mirroring pre-optimization behavior line-for-line.
+    fn reference_scan_impact_no_prefilter(
+        files: &[SourceFile],
+        boundaries: &BoundaryConfig,
+        targets: &[String],
+        max_results: Option<usize>,
+    ) -> ImpactReport {
+        let parsed_targets = parse_targets(targets);
+        if parsed_targets.is_empty() {
+            return ImpactReport::default();
+        }
+        let normalized_targets: Vec<String> =
+            parsed_targets.iter().map(|t| t.raw.clone()).collect();
+        let mut hits = Vec::new();
+
+        for file in files {
+            let norm_file = normalize_rel_path(&file.path);
+            let surface = reference_classify_surface(boundaries, &norm_file);
+            let file_lower = norm_file.to_ascii_lowercase();
+            let is_ui_file = UI_FILE_EXTS.iter().any(|ext| file_lower.ends_with(ext));
+            let is_mcp_file = file_lower.contains("mcp");
+
+            let mut brace_depth: i32 = 0;
+            let mut dispatch_depths: Vec<i32> = Vec::new();
+            let mut pending_dispatch = false;
+
+            for (idx, raw_line) in file.content.lines().enumerate() {
+                let trimmed = raw_line.trim();
+                let code_only = reference_strip_strings_and_line_comments(trimmed);
+                let code_trimmed = code_only.trim();
+
+                let is_header = is_dispatch_header(code_trimmed);
+                if is_header {
+                    pending_dispatch = true;
+                }
+                let in_dispatch_context = is_header
+                    || pending_dispatch
+                    || (!dispatch_depths.is_empty() && is_dispatch_arm_or_case(code_trimmed))
+                    || is_case_line(code_trimmed);
+
+                if !trimmed.is_empty() && !is_pure_comment_line(trimmed) {
+                    for target in &parsed_targets {
+                        if target.kind == ImpactTargetKind::File && norm_file == target.norm_path {
+                            continue;
+                        }
+                        if let Some(hit_kind) = classify_line_hit(
+                            &norm_file,
+                            trimmed,
+                            code_trimmed,
+                            is_ui_file,
+                            is_mcp_file,
+                            in_dispatch_context,
+                            target,
+                        ) {
+                            hits.push(ImpactHit {
+                                path: norm_file.clone(),
+                                line: idx + 1,
+                                kind: hit_kind,
+                                target: target.raw.clone(),
+                                target_kind: target.kind,
+                                surface: surface.clone(),
+                                snippet: truncate_snippet(trimmed),
+                            });
+                        }
+                    }
+                }
+
+                update_dispatch_brace_state(
+                    &code_only,
+                    &mut brace_depth,
+                    &mut dispatch_depths,
+                    &mut pending_dispatch,
+                );
+            }
+        }
+
+        hits.sort();
+        hits.dedup();
+        let truncated = match max_results {
+            Some(cap) if hits.len() > cap => {
+                hits.truncate(cap);
+                true
+            }
+            _ => false,
+        };
+        let (checklist, total_files_matched) = build_surface_checklist(&hits);
+        ImpactReport {
+            targets: normalized_targets,
+            hits,
+            checklist,
+            total_files_matched,
+            truncated,
+        }
+    }
+
+    fn parity_corpus_files() -> Vec<SourceFile> {
+        let long_unicode = format!(
+            "const note = \"{}evaluate_completion_gate{}\";\n",
+            "αβ".repeat(90),
+            "γδ".repeat(30)
+        );
+        vec![
+            sf("src/core/checks.rs", "pub struct Checks;\n"),
+            sf(
+                "src/core/mod.rs",
+                "pub mod checks;\npub use self::checks::Checks;\n",
+            ),
+            sf(
+                "src/core/sibling.rs",
+                "use super::checks::Checks;\nlet _ = Checks;\n",
+            ),
+            sf(
+                "src/adapters/broker_gates.rs",
+                "// comment referencing evaluate_completion_gate\n/* match x { */\nfn g(r: RoleId) {\n    match r {\n        RoleId::Builder => evaluate_completion_gate(),\n        _ => {}\n    }\n}\nlet raw = r#\"evaluate_completion_gate { not a brace }\"#;\n",
+            ),
+            sf(
+                "src/adapters/mcp.rs",
+                "const T: &str = \"impact_scan\";\nfn call() { let _ = \"__impact_scan\"; }\n",
+            ),
+            sf(
+                "web/api/index.ts",
+                "export const board = () => fetch('/board');\n",
+            ),
+            sf(
+                "web/api/sub/consumer.tsx",
+                "import { board } from \"..\";\nimport * as alias from \"@/api/client.TS\";\nexport const C = () => <ImpactPanel onClick={run_impact_scan} />;\nconst a = fetch('/board/42');\nconst b = fetch('/board_extra');\nconst c = invoke('run_impact_scan');\n",
+            ),
+            sf("web/api/client.ts", "export const x = 1;\n"),
+            sf(
+                "pkg/engine/__init__.py",
+                "# python comment mentioning evaluate_completion_gate\n",
+            ),
+            sf(
+                "pkg/engine/sub.py",
+                "from . import helper\nfrom pkg.engine.scorer import score\n",
+            ),
+            sf("Sources/CoreKit/Router.swift", "public struct Router {}\n"),
+            sf(
+                "Sources/App/App.swift",
+                "@testable import CoreKit\nlet _ = \"αβγ\";\n",
+            ),
+            sf("web/long_unicode.ts", &long_unicode),
+            sf(
+                "src/core/unrelated.rs",
+                "pub fn totally_unrelated() { let _ = 42; }\n",
+            ),
+        ]
+    }
+
+    #[test]
+    fn impact_matcher_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        fn assert_send<T: Send>() {}
+        assert_send_sync::<ImpactMatcher>();
+        assert_send::<ImpactScratch>();
+    }
+
+    #[test]
+    fn strip_strings_and_line_comments_matches_reference_on_all_edge_cases() {
+        let cases = [
+            "",
+            "let x = 1;",
+            "let x = 1; // comment \"ignored\"",
+            "// pure comment",
+            "/* block comment { match x */",
+            "let s = \"hello\"; // c",
+            "let s = \"unterminated",
+            "let s = \"a\\\"b\" + 'c' + `tmpl { }`",
+            "let s = \"α\\β\" + γ // δ",
+            "let r = r#\"foo { bar }\"#; // tail",
+            "let c = '\\''; let d = \"\\\\\"; x",
+            "# python comment with 'quote' and // slash",
+            "\"emoji 🚀 \\\" escaped\" + '✓'",
+        ];
+
+        let mut buf = String::new();
+        for case in cases {
+            let expected = reference_strip_strings_and_line_comments(case);
+            let actual = strip_strings_and_line_comments_into(case, &mut buf);
+            assert_eq!(actual, expected, "mismatch on line: {case:?}");
+        }
+    }
+
+    #[test]
+    fn impact_matcher_matches_reference_across_all_target_kinds_and_caps() {
+        let files = parity_corpus_files();
+        let mut reversed_files = files.clone();
+        reversed_files.reverse();
+
+        let targets: Vec<String> = [
+            "src/core/checks.rs",
+            "web/api/index.ts",
+            "web/api/client.ts",
+            "pkg/engine/__init__.py",
+            "Sources/CoreKit/Router.swift",
+            "crate::core::checks",
+            "pkg.engine.scorer",
+            "evaluate_completion_gate",
+            "RoleId",
+            "ImpactPanel",
+            "run_impact_scan",
+            "impact_scan",
+            "engine",
+            "αβγ",
+            "/board",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+
+        let bounds = boundaries();
+        let matcher = ImpactMatcher::new(&bounds, &targets);
+        assert_eq!(matcher.targets().len(), targets.len());
+
+        for cap in [None, Some(0), Some(1), Some(5), Some(100)] {
+            let expected = reference_scan_impact_no_prefilter(&files, &bounds, &targets, cap);
+            let actual = scan_impact(&files, &bounds, &targets, cap);
+            let reversed = matcher.scan_files(&reversed_files, cap);
+
+            assert_eq!(actual, expected, "parity mismatch for cap={cap:?}");
+            assert_eq!(
+                reversed, expected,
+                "order-determinism mismatch for cap={cap:?}"
+            );
+            assert_eq!(
+                serde_json::to_string(&actual).ok(),
+                serde_json::to_string(&expected).ok(),
+                "JSON parity mismatch for cap={cap:?}"
+            );
+        }
+
+        // Verify relative JS `..` and relative Python `from .` hits were NOT missed by prefilter.
+        let full = matcher.scan_files(&files, None);
+        assert!(full.hits.iter().any(|h| {
+            h.path == "web/api/sub/consumer.tsx"
+                && h.target == "web/api/index.ts"
+                && h.kind == ImpactHitKind::ReverseImporter
+        }));
+        assert!(full.hits.iter().any(|h| {
+            h.path == "pkg/engine/sub.py"
+                && h.target == "pkg/engine/__init__.py"
+                && h.kind == ImpactHitKind::ReverseImporter
+        }));
+        assert!(full.hits.iter().any(|h| {
+            h.path == "pkg/engine/sub.py"
+                && h.target == "engine"
+                && h.kind == ImpactHitKind::ReverseImporter
+        }));
+        assert!(!full.hits.iter().any(|h| h.path == "src/core/unrelated.rs"));
+    }
+
+    #[test]
+    fn route_only_fast_path_matches_reference() {
+        let files = parity_corpus_files();
+        let targets = vec!["/board".to_owned()];
+        let bounds = boundaries();
+        let expected = reference_scan_impact_no_prefilter(&files, &bounds, &targets, None);
+        let actual = scan_impact(&files, &bounds, &targets, None);
+        assert_eq!(actual, expected);
+        assert_ne!(actual.hits.len(), 0);
     }
 }

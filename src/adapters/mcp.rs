@@ -220,35 +220,22 @@ async fn board_snapshot_handler(
         tracing::error!(%err, "board snapshot failed");
         StatusCode::INTERNAL_SERVER_ERROR
     };
-    let members = state.broker.list_members().map_err(internal)?;
-    let channels = state.broker.list_channels().map_err(internal)?;
-    // The newest posts, so a long run's history ends at now; viewing marks nothing read.
-    // ponytail: 500 posts at most; page through older ones if a run's history needs more.
-    let posts = state.broker.latest_posts(500).map_err(internal)?;
-    let specs = state.broker.list_pdd_specs().map_err(internal)?;
-    let title = state.broker.get_title().ok().flatten();
+    let snap = state.broker.board_snapshot_data().map_err(internal)?;
     let stall = state.broker.check_stall().ok();
     let activity = state.broker.activity_snapshot();
-    let workflow_mode = state.broker.get_workflow_mode().ok();
-    let proof_tier = state.broker.get_proof_tier().ok();
-    let head_sha = state.broker.current_head_sha();
-    let completion_gate = state.broker.evaluate_completion_gate(None).ok();
-    let obligations = completion_gate
-        .as_ref()
-        .map(|g| g.obligations.clone())
-        .unwrap_or_default();
-    let verification = state.broker.get_verification_ledger().ok();
-    let proj = project_board_verification(head_sha.as_deref(), &obligations, verification.as_ref());
+    let obligations = snap.completion_gate.obligations.clone();
+    let proj =
+        project_board_verification(snap.head_sha.as_deref(), &obligations, Some(&snap.ledger));
 
     Ok(Json(json!({
-        "title": title,
+        "title": snap.title,
         "stall": stall,
-        "workflow_mode": workflow_mode,
-        "proof_tier": proof_tier,
-        "head_sha": head_sha,
+        "workflow_mode": snap.workflow_mode,
+        "proof_tier": snap.proof_tier,
+        "head_sha": snap.head_sha,
         "obligations": obligations,
         "proofs": proj.proofs,
-        "completion_gate": completion_gate,
+        "completion_gate": snap.completion_gate,
         "verification": proj.verification_view,
         "qa_sign_offs": proj.qa_sign_offs,
         "safety_proofs": proj.safety_proofs,
@@ -259,15 +246,15 @@ async fn board_snapshot_handler(
         "visual_qa_screenshots": proj.visual_qa_screenshots,
         "full_check_passes": proj.full_check_passes,
         "last_full_check_head_sha": proj.last_full_check_head_sha,
-        "members": members,
-        "channels": channels.into_iter().map(|c| json!({
+        "members": snap.members,
+        "channels": snap.channels.into_iter().map(|c| json!({
             "name": c.name,
             "topic": c.topic,
             "creator": c.creator,
             "archived": c.archived,
         })).collect::<Vec<_>>(),
-        "posts": posts,
-        "pdd_specs": specs,
+        "posts": snap.posts,
+        "pdd_specs": snap.specs,
         "activity": activity,
     })))
 }

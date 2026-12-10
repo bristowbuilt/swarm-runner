@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use chrono::Utc;
 
 use crate::adapters::drivers::TurnExecutor;
-use crate::core::advisor::{BriefStatus, CardStatus};
+use crate::core::advisor::{BriefProposal, BriefStatus, CardStatus, InterviewCard};
 use crate::core::escalation::{EscalationStatus, SwarmEscalation};
 use crate::core::pdd::{
     MemberStatusSummary, PddSignoffContext, PddSpec, SignOffMode, spec_needs_human_signoff,
@@ -13,7 +13,8 @@ use crate::core::types::RoleId;
 use super::SwarmHub;
 use super::store::{AdvisorStore, merge_discovered_disk_runs};
 use super::types::{
-    ActiveSwarm, HubBoardCard, HubError, RegisteredRepo, RepoAttention, lock_hub, truncate_chars,
+    ActiveSwarm, HubBoardCard, HubError, RegisteredRepo, RepoAttention, RunRecord, lock_hub,
+    truncate_chars,
 };
 
 impl<E: TurnExecutor + 'static> SwarmHub<E> {
@@ -29,57 +30,84 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
     }
 
     fn collect_repo_board_cards(&self, repo: &RegisteredRepo, cards: &mut Vec<HubBoardCard>) {
-        let att = self.repo_attention(&repo.id);
         let Ok((_, store)) = self.open_store(&repo.id) else {
             return;
         };
-        collect_plan_cards(repo, &store, cards);
-        if let Some(active) = self.active_swarm(&repo.id) {
+        let interviews = store.list_interview_cards().unwrap_or_default();
+        let briefs = store.list_brief_proposals().unwrap_or_default();
+        let mut runs = store.list_run_records().unwrap_or_default();
+        let escalations = store.list_escalations().unwrap_or_default();
+        drop(store);
+
+        let active = self.active_swarm(&repo.id);
+        let att = self.build_repo_attention(
+            &repo.id,
+            active.as_ref(),
+            &interviews,
+            &briefs,
+            &runs,
+            escalations,
+        );
+        collect_plan_cards(repo, interviews, briefs, cards);
+        if let Some(active) = active {
             cards.push(build_active_swarm_card(repo, &att, active));
         }
-        collect_interrupted_run_cards(repo, &store, att.active_run_id.as_deref(), cards);
-        collect_done_run_cards(repo, &store, att.active_run_id.as_deref(), cards);
+        collect_interrupted_run_cards(repo, &runs, att.active_run_id.as_deref(), cards);
+        merge_discovered_disk_runs(Path::new(&repo.path), &mut runs);
+        collect_done_run_cards(repo, runs, att.active_run_id.as_deref(), cards);
     }
 
     pub fn repo_attention(&self, repo_id: &str) -> RepoAttention {
-        let advisor_busy = self.advisor_busy.lock().is_ok_and(|s| s.contains(repo_id));
-        let (
-            pending_interviews,
-            pending_briefs,
-            latest_completed,
-            interrupted_run_id,
-            all_escalations,
-        ) = self
+        let (interviews, briefs, runs, all_escalations) = self
             .open_store(repo_id)
             .ok()
-            .map_or((0, 0, false, None, Vec::new()), |(_, store)| {
-                let ints = store.list_interview_cards().map_or(0, |v| {
-                    v.into_iter()
-                        .filter(|c| c.status == CardStatus::Pending)
-                        .count()
-                });
-                let briefs = store.list_brief_proposals().map_or(0, |v| {
-                    v.into_iter()
-                        .filter(|b| b.status == BriefStatus::Pending)
-                        .count()
-                });
+            .map_or_else(Default::default, |(_, store)| {
+                let ints = store.list_interview_cards().unwrap_or_default();
+                let briefs = store.list_brief_proposals().unwrap_or_default();
                 let runs = store.list_run_records().unwrap_or_default();
-                let done = runs.first().is_some_and(|r| r.status == "completed");
-                let interrupted = runs
-                    .iter()
-                    .find(|r| is_resumable_run_status(&r.status))
-                    .map(|r| (r.run_id.clone(), r.status.clone()));
                 let escalations = store.list_escalations().unwrap_or_default();
-                (ints, briefs, done, interrupted, escalations)
+                (ints, briefs, runs, escalations)
             });
-        let (interrupted_run_id, resumable_status) = match interrupted_run_id {
-            Some((id, status)) => (Some(id), Some(status)),
-            None => (None, None),
-        };
+        let active = self.active_swarm(repo_id);
+        self.build_repo_attention(
+            repo_id,
+            active.as_ref(),
+            &interviews,
+            &briefs,
+            &runs,
+            all_escalations,
+        )
+    }
 
-        let Some(active) = self.active_swarm(repo_id) else {
+    fn build_repo_attention(
+        &self,
+        repo_id: &str,
+        active: Option<&ActiveSwarm>,
+        interviews: &[InterviewCard],
+        briefs: &[BriefProposal],
+        runs: &[RunRecord],
+        all_escalations: Vec<SwarmEscalation>,
+    ) -> RepoAttention {
+        let advisor_busy = self.advisor_busy.lock().is_ok_and(|s| s.contains(repo_id));
+        let pending_interviews = interviews
+            .iter()
+            .filter(|c| c.status == CardStatus::Pending)
+            .count();
+        let pending_briefs = briefs
+            .iter()
+            .filter(|b| b.status == BriefStatus::Pending)
+            .count();
+        let latest_completed = runs.first().is_some_and(|r| r.status == "completed");
+        let (interrupted_run_id, resumable_status) = runs
+            .iter()
+            .find(|r| is_resumable_run_status(&r.status))
+            .map_or((None, None), |r| {
+                (Some(r.run_id.clone()), Some(r.status.as_str()))
+            });
+
+        let Some(active) = active else {
             let stage = derive_inactive_stage(
-                resumable_status.as_deref(),
+                resumable_status,
                 pending_interviews,
                 pending_briefs,
                 latest_completed,
@@ -99,7 +127,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
                 advisor_busy,
             };
         };
-        let specs = active.broker.list_pdd_specs().unwrap_or_default();
+        let (specs, members) = active.broker.specs_and_members().unwrap_or_default();
         let active_escalations: Vec<SwarmEscalation> = all_escalations
             .into_iter()
             .filter(|e| {
@@ -119,7 +147,6 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             .filter(|e| e.status == EscalationStatus::PendingAdvisor)
             .count();
         let pending_human_mentions = pending_escalations;
-        let members = active.broker.list_members().unwrap_or_default();
         // No swarm-level sign-off policy is stored yet; default to autonomous Phase 1 review.
         let sign_off_mode = SignOffMode::Autonomous;
         let pending_pdd_approvals = count_specs_needing_human_signoff(
@@ -128,9 +155,10 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             sign_off_mode,
             pending_escalations > 0,
         );
-        let stage = derive_active_stage(pending_escalations, &specs, &members, sign_off_mode);
+        let stage =
+            derive_active_stage(pending_pdd_approvals, pending_escalations, &specs, &members);
         RepoAttention {
-            active_run_id: Some(active.run_id),
+            active_run_id: Some(active.run_id.clone()),
             interrupted_run_id,
             pending_pdd_approvals,
             pending_human_mentions,
@@ -197,14 +225,12 @@ fn derive_inactive_stage(
 }
 
 fn derive_active_stage(
+    pending_pdd_approvals: usize,
     pending_human_mentions: usize,
     specs: &[PddSpec],
     members: &[crate::core::board::MemberRecord],
-    sign_off_mode: SignOffMode,
 ) -> &'static str {
-    if count_specs_needing_human_signoff(specs, members, sign_off_mode, pending_human_mentions > 0)
-        > 0
-    {
+    if pending_pdd_approvals > 0 {
         return "needs_signoff";
     }
     if pending_human_mentions > 0 {
@@ -245,56 +271,57 @@ fn derive_active_stage(
     "planning"
 }
 
-fn collect_plan_cards(repo: &RegisteredRepo, store: &AdvisorStore, cards: &mut Vec<HubBoardCard>) {
-    if let Ok(interviews) = store.list_interview_cards() {
-        for card in interviews
-            .into_iter()
-            .filter(|c| c.status == CardStatus::Pending)
-        {
-            let q_count = card.questions.len();
-            cards.push(HubBoardCard {
-                id: card.id.clone(),
-                column: "plan".to_owned(),
-                kind: "interview".to_owned(),
-                repo_id: repo.id.clone(),
-                repo_name: repo.name.clone(),
-                title: card.title.clone(),
-                subtitle: format!(
-                    "Advisor asked {q_count} clarifying question{}",
-                    if q_count == 1 { "" } else { "s" }
-                ),
-                badge: "Interview".to_owned(),
-                target_tab: "advisor".to_owned(),
-                run_id: None,
-                brief: None,
-                timestamp_utc: card.created_at_utc.clone(),
-                interview: Some(card),
-                escalation: None,
-            });
-        }
+fn collect_plan_cards(
+    repo: &RegisteredRepo,
+    interviews: Vec<InterviewCard>,
+    briefs: Vec<BriefProposal>,
+    cards: &mut Vec<HubBoardCard>,
+) {
+    for card in interviews
+        .into_iter()
+        .filter(|c| c.status == CardStatus::Pending)
+    {
+        let q_count = card.questions.len();
+        cards.push(HubBoardCard {
+            id: card.id.clone(),
+            column: "plan".to_owned(),
+            kind: "interview".to_owned(),
+            repo_id: repo.id.clone(),
+            repo_name: repo.name.clone(),
+            title: card.title.clone(),
+            subtitle: format!(
+                "Advisor asked {q_count} clarifying question{}",
+                if q_count == 1 { "" } else { "s" }
+            ),
+            badge: "Interview".to_owned(),
+            target_tab: "advisor".to_owned(),
+            run_id: None,
+            brief: None,
+            timestamp_utc: card.created_at_utc.clone(),
+            interview: Some(card),
+            escalation: None,
+        });
     }
-    if let Ok(briefs) = store.list_brief_proposals() {
-        for brief in briefs
-            .into_iter()
-            .filter(|b| b.status == BriefStatus::Pending)
-        {
-            cards.push(HubBoardCard {
-                id: brief.id.clone(),
-                column: "plan".to_owned(),
-                kind: "brief".to_owned(),
-                repo_id: repo.id.clone(),
-                repo_name: repo.name.clone(),
-                title: brief.title.clone(),
-                subtitle: truncate_chars(brief.goal.lines().next().unwrap_or(""), 90),
-                badge: "Brief ready".to_owned(),
-                target_tab: "advisor".to_owned(),
-                run_id: None,
-                interview: None,
-                escalation: None,
-                timestamp_utc: brief.created_at_utc.clone(),
-                brief: Some(brief),
-            });
-        }
+    for brief in briefs
+        .into_iter()
+        .filter(|b| b.status == BriefStatus::Pending)
+    {
+        cards.push(HubBoardCard {
+            id: brief.id.clone(),
+            column: "plan".to_owned(),
+            kind: "brief".to_owned(),
+            repo_id: repo.id.clone(),
+            repo_name: repo.name.clone(),
+            title: brief.title.clone(),
+            subtitle: truncate_chars(brief.goal.lines().next().unwrap_or(""), 90),
+            badge: "Brief ready".to_owned(),
+            target_tab: "advisor".to_owned(),
+            run_id: None,
+            interview: None,
+            escalation: None,
+            timestamp_utc: brief.created_at_utc.clone(),
+            brief: Some(brief),
+        });
     }
 }
 
@@ -437,15 +464,12 @@ fn format_paused_run_subtitle(summary: &str) -> String {
 
 fn collect_interrupted_run_cards(
     repo: &RegisteredRepo,
-    store: &AdvisorStore,
+    runs: &[RunRecord],
     active_run_id: Option<&str>,
     cards: &mut Vec<HubBoardCard>,
 ) {
-    let Ok(runs) = store.list_run_records() else {
-        return;
-    };
     for run in runs
-        .into_iter()
+        .iter()
         .filter(|r| is_resumable_run_status(&r.status) && Some(r.run_id.as_str()) != active_run_id)
     {
         let is_paused = run.status == "paused";
@@ -464,30 +488,29 @@ fn collect_interrupted_run_cards(
             title: if run.title.trim().is_empty() {
                 run.run_id.clone()
             } else {
-                run.title
+                run.title.clone()
             },
             subtitle,
             badge: badge.to_owned(),
             target_tab: "overview".to_owned(),
-            run_id: Some(run.run_id),
+            run_id: Some(run.run_id.clone()),
             brief: None,
             interview: None,
             escalation: None,
-            timestamp_utc: run.finished_at_utc.unwrap_or(run.started_at_utc),
+            timestamp_utc: run
+                .finished_at_utc
+                .clone()
+                .unwrap_or_else(|| run.started_at_utc.clone()),
         });
     }
 }
 
 fn collect_done_run_cards(
     repo: &RegisteredRepo,
-    store: &AdvisorStore,
+    runs: Vec<RunRecord>,
     active_run_id: Option<&str>,
     cards: &mut Vec<HubBoardCard>,
 ) {
-    let Ok(mut runs) = store.list_run_records() else {
-        return;
-    };
-    merge_discovered_disk_runs(Path::new(&repo.path), &mut runs);
     for run in runs
         .into_iter()
         .filter(|r| !is_resumable_run_status(&r.status) && Some(r.run_id.as_str()) != active_run_id)
@@ -533,7 +556,6 @@ mod tests {
 
     use super::*;
     use crate::adapters::drivers::{BoxTurnFuture, TurnOutcome, TurnRequest};
-    use crate::adapters::hub::types::RunRecord;
     use crate::core::types::{ProofTier, WorkflowMode};
 
     #[derive(Debug, Default)]

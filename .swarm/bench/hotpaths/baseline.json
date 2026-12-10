@@ -1,0 +1,41 @@
+{
+  "recorded_on_commit": "bf2de93",
+  "recorded_on_platform": "darwin-arm64",
+  "trials": 7,
+  "max_regression_pct": 15.0,
+  "metrics": [
+    {
+      "name": "impact_scan_release",
+      "unit": "ms",
+      "lower_is_better": true,
+      "median": 146.91,
+      "min": 146.777,
+      "max": 151.926,
+      "p95": 151.926,
+      "cv_pct": 1.289,
+      "max_regression_pct": 15.0
+    },
+    {
+      "name": "board_snapshot_http",
+      "unit": "ms",
+      "lower_is_better": true,
+      "median": 66.645,
+      "min": 65.94,
+      "max": 67.646,
+      "p95": 67.646,
+      "cv_pct": 0.952,
+      "max_regression_pct": 15.0
+    },
+    {
+      "name": "evaluate_completion_gate_mcp",
+      "unit": "ms",
+      "lower_is_better": true,
+      "median": 66.07,
+      "min": 65.634,
+      "max": 67.469,
+      "p95": 67.469,
+      "cv_pct": 0.975,
+      "max_regression_pct": 15.0
+    }
+  ]
+}
