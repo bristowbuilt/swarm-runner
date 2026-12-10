@@ -29,6 +29,8 @@ pub struct FormalCheckRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_md: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chart_mmd: Option<String>,
     pub recorded_at_utc: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -272,6 +274,186 @@ fn extract_dot_label(attrs: &str) -> Option<String> {
     (!clean.is_empty()).then(|| clean.to_owned())
 }
 
+/// Parses `"TLC reached <N> states"` (case-insensitive, stripping commas) when `tlc.out` lacks
+/// the standard TLC count line.
+pub fn parse_report_distinct_states(report_md: &str) -> Option<u64> {
+    const NEEDLE: &str = "tlc reached ";
+    for line in report_md.lines() {
+        let lower = line.to_ascii_lowercase();
+        let mut search = lower.as_str();
+        while let Some(pos) = search.find(NEEDLE) {
+            let after = &search[pos + NEEDLE.len()..];
+            let mut parts = after.split_whitespace();
+            if let Some(raw_num) = parts.next() {
+                let cleaned = raw_num
+                    .trim_matches(|c: char| !c.is_ascii_digit())
+                    .replace(',', "");
+                let (w1, w2) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+                if (w1.starts_with("state") || (w1 == "distinct" && w2.starts_with("state")))
+                    && let Ok(n) = cleaned.parse::<u64>()
+                {
+                    return Some(n);
+                }
+            }
+            search = after;
+        }
+    }
+    None
+}
+
+/// Returns a trimmed, bounded excerpt (`max_lines` non-empty lines, `max_chars` chars).
+pub fn bounded_diagnostic_excerpt(
+    text: &str,
+    max_lines: usize,
+    max_chars: usize,
+) -> Option<String> {
+    if max_lines == 0 || max_chars == 0 {
+        return None;
+    }
+    let lines: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(max_lines)
+        .collect();
+    (!lines.is_empty()).then(|| truncate_chars(&lines.join("\n"), max_chars))
+}
+
+/// Formats a non-empty diagnostic for a failed `statechart` or `TLC` invocation.
+pub fn format_formal_failure(
+    tool: &str,
+    code: Option<i32>,
+    stats: &TlcParsedStats,
+    raw_cli_output: &str,
+    tlc_output: &str,
+    report_md: Option<&str>,
+) -> String {
+    fn ne_trim(s: Option<&str>) -> Option<&str> {
+        s.map(str::trim).filter(|v| !v.is_empty())
+    }
+    const MAX_LINES: usize = 12;
+    const MAX_CHARS: usize = 800;
+    let code_str = code.map_or_else(|| "signal".to_owned(), |c| c.to_string());
+    let structured = ne_trim(stats.syntax_or_semantic_error.as_deref())
+        .or_else(|| ne_trim(stats.violation_summary.as_deref()))
+        .map(|s| truncate_chars(s, MAX_CHARS));
+    let detail = structured.or_else(|| {
+        bounded_diagnostic_excerpt(raw_cli_output, MAX_LINES, MAX_CHARS)
+            .or_else(|| bounded_diagnostic_excerpt(tlc_output, MAX_LINES, MAX_CHARS))
+            .or_else(|| report_md.and_then(|m| bounded_diagnostic_excerpt(m, MAX_LINES, MAX_CHARS)))
+    });
+    match detail {
+        Some(ex) => format!("{tool} failed (exit {code_str}; tool ran, not missing binary): {ex}"),
+        None => format!(
+            "{tool} failed (exit {code_str}; tool ran, not missing binary) with no diagnostic output"
+        ),
+    }
+}
+
+/// Generates a bounded Mermaid `stateDiagram-v2` summary chart when `statechart` passes TLC
+/// cleanly but omits `chart.mmd` due to its 500-state chart budget.
+pub fn bounded_summary_mermaid_statechart(
+    spec_name: &str,
+    stats: &TlcParsedStats,
+    report_md: Option<&str>,
+) -> String {
+    let cleaned_spec = clean_mermaid_label(spec_name);
+    let base_title = if cleaned_spec.is_empty() {
+        "Spec"
+    } else {
+        cleaned_spec.as_str()
+    };
+    let title = truncate_chars(&format!("{base_title} (TLC summary)"), 64);
+    let states_label = if stats.states_generated > 0 {
+        format!(
+            "{} distinct; {} generated",
+            stats.distinct_states, stats.states_generated
+        )
+    } else {
+        format!("{} distinct states", stats.distinct_states)
+    };
+    let rules_label = report_md
+        .and_then(extract_rules_that_hold)
+        .unwrap_or_else(|| "All checked invariants hold".to_owned());
+    let mut out = String::new();
+    let _ = writeln!(out, "---\ntitle: {title}\n---");
+    out.push_str(
+        "stateDiagram-v2\n\
+         %% statechart omitted full chart.mmd due to 500-state chart budget; see report.md\n\
+             state \"TLC passed cleanly\" as verified\n",
+    );
+    let _ = writeln!(out, "    state \"{states_label}\" as states");
+    let _ = writeln!(out, "    state \"{rules_label}\" as rules");
+    out.push_str(
+        "    state \"Full graph above 500-state budget\" as budget\n\
+             [*] --> verified : TLC passed\n\
+             verified --> states : explored\n\
+             states --> rules : invariants checked\n\
+             rules --> budget : see report.md\n",
+    );
+    out
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        return s.to_owned();
+    }
+    if max_chars <= 3 {
+        return s.chars().take(max_chars).collect();
+    }
+    let end = s
+        .char_indices()
+        .nth(max_chars - 3)
+        .map_or(s.len(), |(i, _)| i);
+    format!("{}...", s[..end].trim_end())
+}
+
+fn clean_mermaid_label(raw: &str) -> String {
+    raw.replace(['"', '\n', '\r'], " ")
+        .replace(':', " -")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn contains_bad_ui_tone_word(text: &str) -> bool {
+    const BAD: &[&str] = &[
+        "break", "breaks", "fail", "failed", "failure", "error", "errors", "deadlock", "invalid",
+        "panic", "corrupt", "bad",
+    ];
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| BAD.contains(&w) || w.starts_with("violat"))
+}
+
+fn extract_rules_that_hold(report_md: &str) -> Option<String> {
+    let mut in_section = false;
+    let mut items = Vec::new();
+    for line in report_md.lines().map(str::trim) {
+        if !in_section {
+            in_section = line.to_ascii_lowercase().starts_with("## rules that hold");
+            continue;
+        }
+        if line.starts_with('#') {
+            break;
+        }
+        let cleaned = clean_mermaid_label(
+            &line
+                .trim_start_matches(['-', '*', '+', '>'])
+                .replace('`', ""),
+        );
+        if !cleaned.is_empty() {
+            items.push(cleaned);
+            if items.len() >= 3 {
+                break;
+            }
+        }
+    }
+    (!items.is_empty())
+        .then(|| truncate_chars(&items.join(", "), 64))
+        .filter(|j| !j.is_empty() && !contains_bad_ui_tone_word(j))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,9 +491,42 @@ mod tests {
 
         let raw = r#"{"spec_path":"s.tla","cfg_path":"s.cfg","head_sha":"h1","distinct_states":12,"states_generated":40,"arrow_count":1,"errors":0,"falsified":true,"chart_mmd_path":"s.mmd","chart_mmd":"stateDiagram-v2\n a --> b","recorded_at_utc":"2026-12-08T00:00:00Z"}"#;
         let mut run: FormalCheckRun = serde_json::from_str(raw).unwrap_or_else(|_| unreachable!());
+        assert!(run.report_md.is_none());
         assert!(evaluate_formal_runs(&[run.clone()], Some("h1")).passed);
         assert!(!evaluate_formal_runs(&[run.clone()], Some("h2")).passed);
         run.falsified = false;
         assert!(!evaluate_formal_runs(&[run], Some("h1")).passed);
+    }
+
+    #[test]
+    fn formats_failures_parses_report_and_builds_bounded_summary() {
+        let empty = TlcParsedStats::default();
+        let err = format_formal_failure(
+            "statechart",
+            Some(2),
+            &empty,
+            "The view exports default",
+            "",
+            None,
+        );
+        assert!(
+            err.starts_with("statechart failed (exit 2; tool ran, not missing binary): The view")
+        );
+        assert!(
+            format_formal_failure("statechart", None, &empty, "", "", None).contains("exit signal")
+        );
+        assert_eq!(
+            parse_report_distinct_states("TLC reached 12,345 states."),
+            Some(12_345)
+        );
+        let st = TlcParsedStats {
+            states_generated: 2_140,
+            distinct_states: 753,
+            ..empty
+        };
+        let mmd =
+            bounded_summary_mermaid_statechart("Lock", &st, Some("## Rules that hold\n- TypeOK\n"));
+        assert!(mmd.starts_with("---\ntitle: Lock (TLC summary)\n---\nstateDiagram-v2\n"));
+        assert_eq!(count_mermaid_arrows(&mmd), 4);
     }
 }

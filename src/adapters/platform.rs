@@ -153,7 +153,19 @@ pub fn apply_windows_shell_env(cmd: &mut std::process::Command) {
     #[cfg(windows)]
     {
         const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC";
-        let path = augment_path_for_current_platform(&std::env::var("PATH").unwrap_or_default());
+        let mut path =
+            augment_path_for_current_platform(&std::env::var("PATH").unwrap_or_default());
+        // Put the shell's own tools first, as Git Bash does: otherwise `grep`/`head` are missing
+        // and a script's `#!/usr/bin/env bash` finds System32's WSL `bash.exe` before Git's.
+        let sh = shell_program();
+        let sh = if sh.is_absolute() {
+            Some(sh)
+        } else {
+            find_executable_in_path("sh", &[])
+        };
+        if let Some(dir) = sh.as_deref().and_then(Path::parent) {
+            path = format!("{};{path}", dir.display());
+        }
         if !path.is_empty() {
             cmd.env("PATH", path);
         }

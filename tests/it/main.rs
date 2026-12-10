@@ -41,6 +41,7 @@ mod pdd_command_center;
 mod pdd_completion_qa;
 mod pdd_desktop;
 mod pdd_escalation_hierarchy;
+mod pdd_formal_ergonomics;
 mod pdd_github_integration;
 mod pdd_integrations_core;
 mod pdd_invariants;

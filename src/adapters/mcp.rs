@@ -644,19 +644,16 @@ fn handle_pdd_tool(
             Ok(json!({ "specs": specs }))
         }
         "submit_spec" => {
-            let spec_id = args
-                .get("spec_id")
-                .and_then(Value::as_str)
-                .ok_or_else(|| "missing 'spec_id'".to_owned())?
-                .to_owned();
+            let spec_id = req_str(args, "spec_id")?.to_owned();
             let invariants = string_array_arg(args, "invariants");
             let locked_paths = string_array_arg(args, "locked_paths");
+            let supersedes = string_or_array_arg(args, "supersedes")?;
             let tier = args
                 .get("tier")
                 .and_then(|v| serde_json::from_value::<ProofTier>(v.clone()).ok());
             let command = |key: &str| args.get(key).and_then(Value::as_str).map(ToOwned::to_owned);
             let spec = broker
-                .submit_pdd_spec(
+                .submit_pdd_spec_with_supersedes(
                     actor,
                     spec_id,
                     invariants,
@@ -664,6 +661,7 @@ fn handle_pdd_tool(
                     tier,
                     command("test_command"),
                     command("build_command"),
+                    &supersedes,
                 )
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(spec).map_err(|e| e.to_string())
@@ -719,6 +717,13 @@ fn handle_pdd_tool(
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(spec).map_err(|e| e.to_string())
         }
+        "withdraw_spec" => {
+            let spec_id = req_str(args, "spec_id")?;
+            let removed = broker
+                .withdraw_pdd_spec(actor, spec_id)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({ "status": "withdrawn", "spec_id": removed.spec_id, "spec": removed }))
+        }
         "record_verification" => mcp_qa::handle_pdd_record_verification(broker, actor, args),
         "record_signoff" => mcp_qa::handle_pdd_record_signoff(broker, actor, args),
         other => Err(format!("unsupported PDD action '{other}'")),
@@ -772,6 +777,19 @@ fn strict_string_array(args: &Value, key: &str) -> Result<Vec<String>, String> {
                     .collect()
             })
             .ok_or_else(|| format!("'{key}' must be a list of strings")),
+    }
+}
+
+fn string_or_array_arg(args: &Value, key: &str) -> Result<Vec<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(s)) => Ok(vec![s.clone()]),
+        Some(Value::Array(list)) => list
+            .iter()
+            .map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| format!("'{key}' must be a list of strings")),
+        Some(_) => Err(format!("'{key}' must be a list of strings")),
     }
 }
 
@@ -983,12 +1001,18 @@ mod schema_tests {
             "builder",
             "commit_sha",
             "invariants",
+            "supersedes",
             "test_command",
             "build_command",
             "safety_proofs",
         ] {
             assert!(props.get(key).is_some(), "pdd schema missing {key}");
         }
+        let actions = props["action"]["enum"].as_array();
+        assert!(
+            actions.is_some_and(|list| list.iter().any(|v| v == "withdraw_spec")),
+            "pdd action enum missing withdraw_spec"
+        );
         // Agents approve as themselves; they cannot name an approver or claim the owner's mode.
         for key in ["mode", "approver"] {
             assert!(props.get(key).is_none(), "pdd schema must not offer {key}");

@@ -254,6 +254,7 @@ fn execute_jig_script(
     }
     cmd.arg(target);
     cmd.env("SWARM_CHECK_MODE", mode.as_str());
+    crate::adapters::platform::apply_windows_shell_env(&mut cmd);
     worktree_cache::apply_build_cache_env(&mut cmd, Some(&config.cache), target);
 
     let limit = check_timeout();
@@ -293,6 +294,7 @@ fn execute_shell_check(
         .arg(command)
         .current_dir(target)
         .env("SWARM_CHECK_MODE", mode.as_str());
+    crate::adapters::platform::apply_windows_shell_env(&mut cmd);
     worktree_cache::apply_build_cache_env(&mut cmd, Some(&config.cache), target);
 
     let limit = check_timeout();

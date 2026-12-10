@@ -10,6 +10,7 @@ Stateful features need a persistent, rerunnable verification pack under `<repo>/
 
 ## Running and proving
 - Execute packs through `run_verification_pack` rather than ad-hoc one-offs whenever `<repo>/.swarm/verify/*/ctl` exists.
+- Write `summary.json` using canonical `"features"` or `"steps"` entries (`id`/`name`/`slug` and `passed`/`ok` or `status`) so `run_verification_pack` parses and records every checked item.
 - Run `doctor` before the first drive and again after any failure or surprise. Ready means usable (migrations and seeds complete, right build, port owned by this run).
 - Exercise real user paths and check side effects (files, DB rows, HTTP/CLI output)—never internal setters or weakened journeys. If a precondition is missing, report failure and document it in `Gotchas`.
 
