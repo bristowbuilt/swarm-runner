@@ -99,9 +99,8 @@ fn reference_is_dag(n: usize, edges: &[(usize, usize)]) -> bool {
 
 fn arb_proof_tier() -> impl Strategy<Value = ProofTier> {
     prop_oneof![
-        Just(ProofTier::None),
-        Just(ProofTier::Contract),
-        Just(ProofTier::Stateful),
+        Just(ProofTier::Fast),
+        Just(ProofTier::Standard),
         Just(ProofTier::Formal),
     ]
 }
@@ -279,7 +278,7 @@ fn inv_c1_ticket_count_boundaries_and_duplicates() {
         "Solo",
         "Do solo work",
         vec![],
-        ProofTier::Stateful,
+        ProofTier::Standard,
     )];
     let solo = validate_and_build_campaign(&one, None, &empty_deps)
         .expect("1 brief must succeed as Batch of 1");
@@ -295,7 +294,7 @@ fn inv_c1_ticket_count_boundaries_and_duplicates() {
                     &format!("Feature {i}"),
                     &format!("Implement feature {i} thoroughly"),
                     vec![format!("Decision {i}")],
-                    ProofTier::Contract,
+                    ProofTier::Standard,
                 )
             })
             .collect();
@@ -309,7 +308,7 @@ fn inv_c1_ticket_count_boundaries_and_duplicates() {
             assert_eq!(ticket.title, format!("Feature {k}"));
             assert_eq!(ticket.goal, format!("Implement feature {k} thoroughly"));
             assert_eq!(ticket.locked_decisions, vec![format!("Decision {k}")]);
-            assert_eq!(ticket.proof_tier, ProofTier::Contract);
+            assert_eq!(ticket.proof_tier, ProofTier::Standard);
         }
     }
 
@@ -322,7 +321,7 @@ fn inv_c1_ticket_count_boundaries_and_duplicates() {
                     &format!("Feature {i}"),
                     &format!("Goal {i}"),
                     vec![],
-                    ProofTier::Stateful,
+                    ProofTier::Standard,
                 )
             })
             .collect();
@@ -334,28 +333,28 @@ fn inv_c1_ticket_count_boundaries_and_duplicates() {
 
     // Duplicate brief_id rejected (both 2-brief duplicate and duplicate inside 3 briefs)
     let dup2 = vec![
-        make_brief("same-id", "First", "Goal 1", vec![], ProofTier::Contract),
-        make_brief("same-id", "Second", "Goal 2", vec![], ProofTier::Contract),
+        make_brief("same-id", "First", "Goal 1", vec![], ProofTier::Standard),
+        make_brief("same-id", "Second", "Goal 2", vec![], ProofTier::Standard),
     ];
     assert!(validate_and_build_campaign(&dup2, None, &empty_deps).is_err());
 
     let dup3 = vec![
-        make_brief("b1", "First", "Goal 1", vec![], ProofTier::Contract),
-        make_brief("b2", "Second", "Goal 2", vec![], ProofTier::Contract),
-        make_brief("b1", "Third", "Goal 3", vec![], ProofTier::Contract),
+        make_brief("b1", "First", "Goal 1", vec![], ProofTier::Standard),
+        make_brief("b2", "Second", "Goal 2", vec![], ProofTier::Standard),
+        make_brief("b1", "Third", "Goal 3", vec![], ProofTier::Standard),
     ];
     assert!(validate_and_build_campaign(&dup3, None, &empty_deps).is_err());
 
     // Blank brief_id, title, or goal rejected
     let blank_title = vec![
-        make_brief("b1", "   ", "Goal 1", vec![], ProofTier::Contract),
-        make_brief("b2", "Second", "Goal 2", vec![], ProofTier::Contract),
+        make_brief("b1", "   ", "Goal 1", vec![], ProofTier::Standard),
+        make_brief("b2", "Second", "Goal 2", vec![], ProofTier::Standard),
     ];
     assert!(validate_and_build_campaign(&blank_title, None, &empty_deps).is_err());
 
     let blank_goal = vec![
-        make_brief("b1", "First", "   ", vec![], ProofTier::Contract),
-        make_brief("b2", "Second", "Goal 2", vec![], ProofTier::Contract),
+        make_brief("b1", "First", "   ", vec![], ProofTier::Standard),
+        make_brief("b2", "Second", "Goal 2", vec![], ProofTier::Standard),
     ];
     assert!(validate_and_build_campaign(&blank_goal, None, &empty_deps).is_err());
 }
@@ -382,7 +381,7 @@ proptest! {
                     &format!("Ticket {i} Title"),
                     &format!("Deliver ticket {i} cleanly"),
                     vec![format!("Lock {i}")],
-                    ProofTier::Stateful,
+                    ProofTier::Standard,
                 )
             })
             .collect();
@@ -417,11 +416,11 @@ fn inv_c2_dag_rejection_and_valid_topologies() {
             "Core Types",
             "Define types",
             vec![],
-            ProofTier::Contract,
+            ProofTier::Standard,
         ),
-        make_brief("b2", "Adapter API", "Wire API", vec![], ProofTier::Stateful),
-        make_brief("b3", "Web UI", "Wire UI", vec![], ProofTier::Contract),
-        make_brief("b4", "Docs & QA", "Verify e2e", vec![], ProofTier::None),
+        make_brief("b2", "Adapter API", "Wire API", vec![], ProofTier::Standard),
+        make_brief("b3", "Web UI", "Wire UI", vec![], ProofTier::Standard),
+        make_brief("b4", "Docs & QA", "Verify e2e", vec![], ProofTier::Fast),
     ];
 
     // Unknown dependency target rejected
@@ -491,7 +490,7 @@ proptest! {
                     &format!("Task {i}"),
                     &format!("Goal for task {i}"),
                     vec![],
-                    ProofTier::Stateful,
+                    ProofTier::Standard,
                 )
             })
             .collect();
@@ -538,17 +537,17 @@ proptest! {
 #[test]
 fn inv_c3_proof_tier_elevation_boundaries() {
     let cases = [
-        (vec![ProofTier::None, ProofTier::None], ProofTier::None),
+        (vec![ProofTier::Fast, ProofTier::Fast], ProofTier::Fast),
         (
-            vec![ProofTier::None, ProofTier::Contract],
-            ProofTier::Contract,
+            vec![ProofTier::Fast, ProofTier::Standard],
+            ProofTier::Standard,
         ),
         (
-            vec![ProofTier::Contract, ProofTier::Stateful, ProofTier::None],
-            ProofTier::Stateful,
+            vec![ProofTier::Standard, ProofTier::Standard, ProofTier::Fast],
+            ProofTier::Standard,
         ),
         (
-            vec![ProofTier::None, ProofTier::Formal, ProofTier::Stateful],
+            vec![ProofTier::Fast, ProofTier::Formal, ProofTier::Standard],
             ProofTier::Formal,
         ),
     ];
@@ -615,24 +614,24 @@ proptest! {
 #[test]
 fn inv_c4_identical_punctuation_unicode_and_long_titles() {
     let tricky = vec![
-        make_brief("b1", "!!! ??? ---", "Goal 1", vec![], ProofTier::Stateful),
-        make_brief("b2", "!!! ??? ---", "Goal 2", vec![], ProofTier::Stateful),
+        make_brief("b1", "!!! ??? ---", "Goal 1", vec![], ProofTier::Standard),
+        make_brief("b2", "!!! ??? ---", "Goal 2", vec![], ProofTier::Standard),
         make_brief(
             "b3",
             "🚀 日本語 テスト",
             "Goal 3",
             vec![],
-            ProofTier::Stateful,
+            ProofTier::Standard,
         ),
         make_brief(
             "b4",
             "An extraordinarily long ticket title with UPPERCASE, punctuation!! and many extra words exceeding 32 chars",
             "Goal 4",
             vec![],
-            ProofTier::Stateful,
+            ProofTier::Standard,
         ),
-        make_brief("b5", "Same Title", "Goal 5", vec![], ProofTier::Stateful),
-        make_brief("b6", "Same Title", "Goal 6", vec![], ProofTier::Stateful),
+        make_brief("b5", "Same Title", "Goal 5", vec![], ProofTier::Standard),
+        make_brief("b6", "Same Title", "Goal 6", vec![], ProofTier::Standard),
     ];
 
     let c1 = validate_and_build_campaign(&tricky, None, &BTreeMap::new())
@@ -709,7 +708,7 @@ proptest! {
                     t,
                     &format!("Goal body for {i}"),
                     vec![],
-                    ProofTier::Stateful,
+                    ProofTier::Standard,
                 )
             })
             .collect();
@@ -818,13 +817,13 @@ fn assert_goal_satisfies_inv_c5(goal: &str, title: &str, tickets: &[CampaignTick
     );
     if tickets.len() >= 2 {
         assert!(
-            goal.contains("@seam-reviewer"),
-            "composed goal must document @seam-reviewer whole-campaign audit rule"
+            goal.contains("@reviewer") && goal.contains("whole_run:true"),
+            "composed goal must document @reviewer whole-campaign audit rule"
         );
     } else {
         assert!(
-            !goal.contains("@seam-reviewer"),
-            "single-brief goal must omit @seam-reviewer whole-campaign audit rule"
+            !goal.contains("whole_run:true") && goal.contains("record_blast_radius"),
+            "single-brief goal must omit whole-campaign audit rule and document Step-4 blast radius"
         );
     }
     assert!(
@@ -844,7 +843,7 @@ fn inv_c5_compose_campaign_goal_deterministic_and_complete() {
             locked_decisions: vec!["Use S256 code challenge".to_owned()],
             channel: "t1-oauth-pkce".to_owned(),
             spec_id: "campaign-t1-oauth-pkce".to_owned(),
-            proof_tier: ProofTier::Stateful,
+            proof_tier: ProofTier::Standard,
             workflow_mode: WorkflowMode::Standard,
             depends_on: Vec::new(),
         },
@@ -859,7 +858,7 @@ fn inv_c5_compose_campaign_goal_deterministic_and_complete() {
             ],
             channel: "t2-session-drawer".to_owned(),
             spec_id: "campaign-t2-session-drawer".to_owned(),
-            proof_tier: ProofTier::Contract,
+            proof_tier: ProofTier::Standard,
             workflow_mode: WorkflowMode::QuickFix,
             depends_on: vec!["t1".to_owned()],
         },
@@ -886,14 +885,14 @@ fn inv_c5_compose_campaign_goal_deterministic_and_complete() {
             "OAuth PKCE Flow",
             "Implement PKCE token exchange with zero panics.",
             vec!["Use S256 code challenge".to_owned()],
-            ProofTier::Stateful,
+            ProofTier::Standard,
         ),
         make_brief(
             "brief-ui",
             "Session Drawer UI",
             "Render active login sessions and revoke button.",
             vec!["Zero external CDN assets".to_owned()],
-            ProofTier::Contract,
+            ProofTier::Standard,
         ),
     ];
     let deps = BTreeMap::from([("brief-ui".to_owned(), vec!["brief-auth".to_owned()])]);
@@ -928,7 +927,7 @@ proptest! {
                     &format!("Ticket {seed_tag} #{i}"),
                     &format!("Deliver feature {seed_tag}-{i} end to end"),
                     vec![format!("LockedRule-{seed_tag}-{i}")],
-                    if i % 2 == 0 { ProofTier::Stateful } else { ProofTier::Contract },
+                    if i % 2 == 0 { ProofTier::Standard } else { ProofTier::Fast },
                 )
             })
             .collect();
@@ -1138,7 +1137,7 @@ async fn inv_c7_atomic_launch_group_success_conflict_and_fail_closed_rejections(
             "Core Auth Engine",
             "Implement token verification core.",
             &["Constant-time compare".to_owned()],
-            ProofTier::Contract,
+            ProofTier::Standard,
         )
         .expect("b1");
     let b2 = h
@@ -1158,7 +1157,7 @@ async fn inv_c7_atomic_launch_group_success_conflict_and_fail_closed_rejections(
             "Login UI Polish",
             "Render session list and errors cleanly.",
             &["No CDN imports".to_owned()],
-            ProofTier::None,
+            ProofTier::Fast,
         )
         .expect("b3");
 
@@ -1338,11 +1337,11 @@ async fn inv_c7_atomic_launch_group_success_conflict_and_fail_closed_rejections(
     // Concurrent/duplicate launch on repo_a while swarm is active -> 409 Conflict
     let b4 = h
         .hub
-        .create_brief_proposal(&repo_a_id, "Extra 1", "Goal 4", &[], ProofTier::Contract)
+        .create_brief_proposal(&repo_a_id, "Extra 1", "Goal 4", &[], ProofTier::Standard)
         .expect("b4");
     let b5 = h
         .hub
-        .create_brief_proposal(&repo_a_id, "Extra 2", "Goal 5", &[], ProofTier::Contract)
+        .create_brief_proposal(&repo_a_id, "Extra 2", "Goal 5", &[], ProofTier::Standard)
         .expect("b5");
     let conflict_resp = h
         .client
@@ -1408,7 +1407,7 @@ async fn inv_c7_atomic_launch_group_success_conflict_and_fail_closed_rejections(
                 &format!("Beta Ticket {i}"),
                 &format!("Deliver beta ticket {i}"),
                 &[],
-                ProofTier::Stateful,
+                ProofTier::Standard,
             )
             .expect("create beta brief");
         rb_pending.push(bp);
@@ -1420,7 +1419,7 @@ async fn inv_c7_atomic_launch_group_success_conflict_and_fail_closed_rejections(
             "Dismissed Ticket",
             "Should not launch",
             &[],
-            ProofTier::Contract,
+            ProofTier::Standard,
         )
         .expect("create dismissed");
     h.hub

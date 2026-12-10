@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::adapters::broker::{AddWorkerParams, SwarmBroker};
+use crate::core::check_mode::CheckMode;
+use crate::core::completion::{ProofDetail, ProofKind, QaSignOff};
 use crate::core::types::{MemberName, ProofTier, RoleId, Seq, SwarmPlan, WorkspaceMode};
 
 #[path = "mcp_escalate.rs"]
@@ -90,6 +92,121 @@ async fn health_handler() -> Json<Value> {
     Json(json!({ "status": "ok", "service": "swarm-runner" }))
 }
 
+struct BoardVerificationProjection {
+    proofs: Vec<crate::core::completion::ProofRecord>,
+    qa_sign_offs: Vec<QaSignOff>,
+    safety_proofs: Vec<Value>,
+    verification_packs: Vec<crate::core::verify_pack::VerificationPackRun>,
+    formal_checks: Vec<crate::core::formal::FormalCheckRun>,
+    visual_qa_passed: bool,
+    visual_qa_screenshots: Vec<String>,
+    full_check_passes: Vec<String>,
+    last_full_check_head_sha: Option<String>,
+    verification_view: Option<Value>,
+}
+
+fn project_board_verification(
+    head_sha: Option<&str>,
+    obligations: &[crate::core::completion::Obligation],
+    verification: Option<&crate::core::completion::VerificationLedger>,
+) -> BoardVerificationProjection {
+    let proofs = verification
+        .map(|ledger| ledger.proofs.clone())
+        .unwrap_or_default();
+    let qa_sign_offs: Vec<QaSignOff> = verification
+        .map(|ledger| {
+            ledger
+                .sign_offs()
+                .filter_map(|r| r.to_qa_signoff(Vec::new()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let safety_proofs: Vec<Value> = verification
+        .map(|ledger| {
+            ledger
+                .all_safety_proofs()
+                .into_iter()
+                .map(|(r, p)| {
+                    json!({
+                        "verifier": &r.runner,
+                        "role": r.runner_role,
+                        "approved": r.passed,
+                        "builder": Value::Null,
+                        "commit_sha": &r.commit_sha,
+                        "recorded_at_utc": &r.recorded_at_utc,
+                        "surface": &p.surface,
+                        "safety_fact": &p.safety_fact,
+                        "proof_step": p.proof_step,
+                        "command": &p.command,
+                        "exit_code": p.exit_code,
+                        "observed": &p.observed,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let verification_packs = verification
+        .map(crate::core::completion::VerificationLedger::verification_pack_runs)
+        .unwrap_or_default();
+    let formal_checks = verification
+        .map(crate::core::completion::VerificationLedger::formal_check_runs)
+        .unwrap_or_default();
+    let visual_qa_passed = verification
+        .is_some_and(crate::core::completion::VerificationLedger::latest_visual_qa_passed);
+    let visual_qa_screenshots = verification
+        .map(crate::core::completion::VerificationLedger::latest_visual_qa_screenshots)
+        .unwrap_or_default();
+    let full_check_passes = verification
+        .map(crate::core::completion::VerificationLedger::passed_full_check_commits)
+        .unwrap_or_default();
+    let last_full_check_head_sha = verification.and_then(|ledger| {
+        ledger
+            .proofs
+            .iter()
+            .rev()
+            .find(|r| {
+                r.kind == ProofKind::FullCheck
+                    && matches!(
+                        r.detail,
+                        ProofDetail::FullCheck {
+                            mode: CheckMode::Full,
+                            ..
+                        }
+                    )
+            })
+            .and_then(|r| r.passed.then(|| r.commit_sha.clone()).flatten())
+    });
+    let verification_view = verification.map(|ledger| {
+        json!({
+            "head_sha": head_sha,
+            "obligations": obligations,
+            "proofs": &ledger.proofs,
+            "gate_override_reason": &ledger.gate_override_reason,
+            "queue_merges": &ledger.queue_merges,
+            "qa_sign_offs": &qa_sign_offs,
+            "safety_proofs": &safety_proofs,
+            "verification_packs": &verification_packs,
+            "formal_checks": &formal_checks,
+            "visual_qa_passed": visual_qa_passed,
+            "visual_qa_screenshots": &visual_qa_screenshots,
+            "full_check_passes": &full_check_passes,
+            "last_full_check_head_sha": &last_full_check_head_sha,
+        })
+    });
+    BoardVerificationProjection {
+        proofs,
+        qa_sign_offs,
+        safety_proofs,
+        verification_packs,
+        formal_checks,
+        visual_qa_passed,
+        visual_qa_screenshots,
+        full_check_passes,
+        last_full_check_head_sha,
+        verification_view,
+    }
+}
+
 async fn board_snapshot_handler(
     State(state): State<McpAppState>,
 ) -> Result<Json<Value>, StatusCode> {
@@ -108,52 +225,33 @@ async fn board_snapshot_handler(
     let activity = state.broker.activity_snapshot();
     let workflow_mode = state.broker.get_workflow_mode().ok();
     let proof_tier = state.broker.get_proof_tier().ok();
+    let head_sha = state.broker.current_head_sha();
     let completion_gate = state.broker.evaluate_completion_gate(None).ok();
-    let verification = state.broker.get_verification_ledger().ok();
-    let safety_proofs: Vec<Value> = verification
+    let obligations = completion_gate
         .as_ref()
-        .map(|ledger| {
-            ledger
-                .qa_sign_offs
-                .iter()
-                .flat_map(|s| {
-                    s.safety_proofs.iter().map(move |p| {
-                        json!({
-                            "verifier": &s.verifier,
-                            "role": s.role,
-                            "approved": s.approved,
-                            "builder": &s.builder,
-                            "commit_sha": &s.commit_sha,
-                            "recorded_at_utc": &s.recorded_at_utc,
-                            "surface": &p.surface,
-                            "safety_fact": &p.safety_fact,
-                            "proof_step": p.proof_step,
-                            "command": &p.command,
-                            "exit_code": p.exit_code,
-                            "observed": &p.observed,
-                        })
-                    })
-                })
-                .collect()
-        })
+        .map(|g| g.obligations.clone())
         .unwrap_or_default();
-    let verification_packs = verification
-        .as_ref()
-        .map_or(&[][..], |ledger| ledger.verification_packs.as_slice());
-    let formal_checks = verification
-        .as_ref()
-        .map_or(&[][..], |ledger| ledger.formal_checks.as_slice());
+    let verification = state.broker.get_verification_ledger().ok();
+    let proj = project_board_verification(head_sha.as_deref(), &obligations, verification.as_ref());
 
     Ok(Json(json!({
         "title": title,
         "stall": stall,
         "workflow_mode": workflow_mode,
         "proof_tier": proof_tier,
+        "head_sha": head_sha,
+        "obligations": obligations,
+        "proofs": proj.proofs,
         "completion_gate": completion_gate,
-        "verification": &verification,
-        "safety_proofs": safety_proofs,
-        "verification_packs": verification_packs,
-        "formal_checks": formal_checks,
+        "verification": proj.verification_view,
+        "qa_sign_offs": proj.qa_sign_offs,
+        "safety_proofs": proj.safety_proofs,
+        "verification_packs": proj.verification_packs,
+        "formal_checks": proj.formal_checks,
+        "visual_qa_passed": proj.visual_qa_passed,
+        "visual_qa_screenshots": proj.visual_qa_screenshots,
+        "full_check_passes": proj.full_check_passes,
+        "last_full_check_head_sha": proj.last_full_check_head_sha,
         "members": members,
         "channels": channels.into_iter().map(|c| json!({
             "name": c.name,
@@ -255,6 +353,7 @@ async fn dispatch_tool_call(
             "read_board" => handle_read_board(broker, actor, &args),
             "swarm_wait" => handle_swarm_wait(broker, actor, &args).await,
             "pdd" => handle_pdd_tool(broker, actor, &args),
+            "verify" => mcp_verify::handle_verify_tool(broker, actor, &args),
             "run_check" => off_the_async_threads(|| mcp_qa::handle_run_check(broker, actor, &args)),
             "impact_scan" => off_the_async_threads(|| handle_impact_scan(broker, actor, &args)),
             "run_visual_qa" => mcp_qa::handle_run_visual_qa(broker, actor, &args).await,
@@ -524,10 +623,16 @@ fn refuse_scout_tool(
     args: &Value,
 ) -> Result<(), String> {
     let (action, reason) = match tool {
-        "pdd" if args.get("action").and_then(Value::as_str) == Some("status") => return Ok(()),
+        "pdd" | "verify" if args.get("action").and_then(Value::as_str) == Some("status") => {
+            return Ok(());
+        }
         "pdd" => (
             "pdd",
             "a scout is read-only: only pdd{action:\"status\"} is allowed; report what you found with write_notes",
+        ),
+        "verify" => (
+            "verify",
+            "a scout is read-only: only verify{action:\"status\"} is allowed; report what you found with write_notes",
         ),
         "run_check" => (
             "run_check",
@@ -860,6 +965,7 @@ fn tool_descriptors() -> Vec<Value> {
             }
         }),
         mcp_qa::pdd_tool_descriptor(),
+        mcp_verify::verify_tool_descriptor(),
         mcp_qa::run_check_tool_descriptor(),
         impact_scan_tool_descriptor(),
         mcp_qa::run_visual_qa_tool_descriptor(),
@@ -987,7 +1093,7 @@ mod schema_tests {
     }
 
     #[test]
-    fn pdd_schema_exposes_signoff_fields() {
+    fn pdd_and_verify_schemas_expose_expected_fields() {
         let tools = tool_descriptors();
         let props =
             tools
@@ -1004,7 +1110,6 @@ mod schema_tests {
             "supersedes",
             "test_command",
             "build_command",
-            "safety_proofs",
         ] {
             assert!(props.get(key).is_some(), "pdd schema missing {key}");
         }
@@ -1016,6 +1121,45 @@ mod schema_tests {
         // Agents approve as themselves; they cannot name an approver or claim the owner's mode.
         for key in ["mode", "approver"] {
             assert!(props.get(key).is_none(), "pdd schema must not offer {key}");
+        }
+
+        let verify_props =
+            tools
+                .iter()
+                .find(|t| t["name"] == "verify")
+                .map_or(
+                    &serde_json::Value::Null,
+                    |t| &t["inputSchema"]["properties"],
+                );
+        for key in [
+            "action",
+            "spec_id",
+            "member",
+            "mutation_kill_rate_pct",
+            "whole_run",
+            "proofs",
+            "safety_proofs",
+            "approved",
+            "summary",
+            "evidence",
+            "checks_run",
+        ] {
+            assert!(
+                verify_props.get(key).is_some(),
+                "verify schema missing {key}"
+            );
+        }
+        let verify_actions = verify_props["action"]["enum"].as_array();
+        for action in [
+            "status",
+            "run_spec_tests",
+            "record_blast_radius",
+            "record_signoff",
+        ] {
+            assert!(
+                verify_actions.is_some_and(|list| list.iter().any(|v| v == action)),
+                "verify action enum missing {action}"
+            );
         }
     }
 

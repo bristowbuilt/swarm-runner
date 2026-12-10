@@ -138,7 +138,6 @@ impl Default for ModelsConfig {
             fallbacks: Vec::new(),
         };
         roles.insert("reviewer".to_owned(), opus_reviewer.clone());
-        roles.insert("seam-reviewer".to_owned(), opus_reviewer.clone());
         // A scout lists and searches folders with file tools, which Antigravity only has in a
         // shell a scout is not given: it goes where the reviewers go.
         roles.insert(
@@ -217,9 +216,7 @@ impl ModelsConfig {
         self.roles
             .get(role.as_str())
             .or_else(|| match role {
-                RoleId::SeamReviewer | RoleId::Qa | RoleId::FormalVerifier => {
-                    self.roles.get("reviewer")
-                }
+                RoleId::Qa | RoleId::FormalVerifier => self.roles.get("reviewer"),
                 RoleId::Mechanic => self.roles.get("builder"),
                 _ => None,
             })
@@ -979,12 +976,6 @@ fn build_smart_roles(
     );
     roles.insert(
         "reviewer".to_owned(),
-        reviewer_target
-            .clone()
-            .with_reasoning_effort(ReasoningEffort::High),
-    );
-    roles.insert(
-        "seam-reviewer".to_owned(),
         reviewer_target
             .clone()
             .with_reasoning_effort(ReasoningEffort::High),

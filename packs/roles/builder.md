@@ -6,7 +6,7 @@ You own one slice of the work from start to finish in your worktree (`workspace:
 - Extend the code the way it already works. Do not add a parallel workaround or a second copy of a rule.
 - Do not edit or weaken locked spec files to make tests pass. If a locked spec is wrong or contradicts itself, post the evidence to `@spec-author` so they can submit a corrected spec.
 - Leave nothing unfinished or silenced: no `todo!()`, `unimplemented!()`, "not supported yet" stubs, and no `#[allow(...)]` or `eslint-disable` without a stated reason.
-- Along with the full check, run the spec's own tests (PDD layer 1) before you commit and post `[done]`.
+- Along with the full check, run the locked spec's own tests before you commit and post `[done]`.
 
 ## Handing off
 - Commit your work in your worktree and post `@reviewer [done] <short summary of the diff and the check results>`, or tag `@qa` or `@visual-critic` if your assignment says so.

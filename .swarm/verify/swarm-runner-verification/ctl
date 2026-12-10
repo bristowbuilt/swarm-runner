@@ -759,7 +759,7 @@ async function cmdSeed(stateDir) {
     }
   }
 
-  // Real PDD spec -> approve -> lock -> builder commit -> independent review & merge -> full check -> L1/L3 pass
+  // Real PDD spec -> approve -> lock -> builder commit -> independent review & merge -> full check -> spec tests
   const submitRes = await mcpCall(mcpUrl, tokens['spec-auth'], 'pdd', {
     action: 'submit_spec',
     spec_id: 's1',
@@ -787,7 +787,7 @@ async function cmdSeed(stateDir) {
   git(builderWt, ['add', 'built.txt']);
   git(builderWt, ['commit', '-q', '-m', 'implement built.txt for spec s1']);
 
-  const bldSign = await mcpCall(mcpUrl, tokens['rev-1'], 'pdd', {
+  const bldSign = await mcpCall(mcpUrl, tokens['rev-1'], 'verify', {
     action: 'record_signoff',
     member: 'builder-1',
     approved: true,
@@ -801,13 +801,11 @@ async function cmdSeed(stateDir) {
   const checkRes = await mcpCall(mcpUrl, tokens['qa-1'], 'run_check', { mode: 'full' });
   if (checkRes.isError) throw new Error(`run_check full failed: ${checkRes.text}`);
 
-  const verRes = await mcpCall(mcpUrl, tokens['qa-1'], 'pdd', {
-    action: 'record_verification',
+  const verRes = await mcpCall(mcpUrl, tokens['qa-1'], 'verify', {
+    action: 'run_spec_tests',
     spec_id: 's1',
-    l1: 'pass',
-    l3: 'pass',
   });
-  if (verRes.isError) throw new Error(`record_verification failed: ${verRes.text}`);
+  if (verRes.isError) throw new Error(`run_spec_tests failed: ${verRes.text}`);
 
   const seed = {
     seededAtUtc: new Date().toISOString(),
@@ -933,23 +931,25 @@ async function verify01CraftPlaybooks(state, _seed, evDir) {
   // 1. Tier-3 embedded fallback (empty SWARM_RUNNER_PACKS dir, no repo overrides)
   const emptyPacks = path.join(work, 'empty-packs');
   fs.mkdirSync(emptyPacks, { recursive: true });
-  const repoContract = mkRepo('repo-contract', 'contract');
-  const t3Out = render(repoContract, 'builder', emptyPacks);
+  const repoStandard = mkRepo('repo-standard', 'standard');
+  const t3Out = render(repoStandard, 'builder', emptyPacks);
   record(
-    'tier3_embedded_fallback_builder_contract',
+    'tier3_embedded_fallback_builder_standard',
     t3Out.includes('## Craft playbooks') && t3Out.includes('Prove It Works') && t3Out.includes('Build the Lever'),
-    'Embedded Tier-3 prove-it-works + build-the-lever loaded for builder/contract'
+    'Embedded Tier-3 prove-it-works + build-the-lever loaded for builder/standard'
   );
   record(
-    'tier3_prove_it_works_view_contract',
-    t3Out.includes('export default'),
-    'Embedded Tier-3 prove-it-works documents strict named-only .view.mjs exports (never export default)'
+    'tier3_prove_it_works_view_and_verify_contract',
+    t3Out.includes('export default')
+      && t3Out.includes('verify{action:"run_spec_tests"}')
+      && t3Out.includes('verify{action:"record_blast_radius"}'),
+    'Embedded Tier-3 prove-it-works documents named-only .view.mjs exports and canonical verify MCP actions'
   );
 
   // 2. Tier-2 packs_root override wins over embedded Tier 3
   const tier2Packs = path.join(work, 'tier2-packs');
   writeFileEnsure(path.join(tier2Packs, 'principles/prove-it-works.md'), '# TIER2_OVERRIDE_SENTINEL\n');
-  const t2Out = render(repoContract, 'builder', tier2Packs);
+  const t2Out = render(repoStandard, 'builder', tier2Packs);
   record(
     'tier2_packs_root_override',
     t2Out.includes('# TIER2_OVERRIDE_SENTINEL') && t2Out.includes('Build the Lever'),
@@ -957,33 +957,46 @@ async function verify01CraftPlaybooks(state, _seed, evDir) {
   );
 
   // 3. Tier-1 repo .swarm/principles/ override wins over Tier 2 and Tier 3
-  writeFileEnsure(path.join(repoContract, '.swarm/principles/prove-it-works.md'), '# TIER1_REPO_OVERRIDE_SENTINEL\n');
-  const t1Out = render(repoContract, 'builder', tier2Packs);
+  writeFileEnsure(path.join(repoStandard, '.swarm/principles/prove-it-works.md'), '# TIER1_REPO_OVERRIDE_SENTINEL\n');
+  const t1Out = render(repoStandard, 'builder', tier2Packs);
   record(
     'tier1_repo_override_wins',
     t1Out.includes('# TIER1_REPO_OVERRIDE_SENTINEL') && !t1Out.includes('# TIER2_OVERRIDE_SENTINEL'),
     'Repo .swarm/principles/ Tier-1 override beat Tier-2 and Tier-3'
   );
 
-  // 4. Role & proof_tier routing: qa contract vs stateful, formal-verifier formal
-  const qaContractOut = render(mkRepo('repo-qa-contract', 'contract'), 'qa', emptyPacks);
+  // 4. Role & 3-preset routing: fast vs standard vs formal, 4 active verifier roles, legacy aliases
+  const repoFast = mkRepo('repo-fast', 'fast');
+  const qaFastOut = render(repoFast, 'qa', emptyPacks);
   record(
-    'qa_contract_excludes_verification_lever',
-    qaContractOut.includes('Prove It Works') && !qaContractOut.includes('Verification Lever'),
-    'qa on contract receives prove-it-works only (no verification-lever)'
+    'qa_fast_excludes_playbooks',
+    !qaFastOut.includes('## Craft playbooks') && !qaFastOut.includes('Verification Lever'),
+    'qa on proof_tier=fast receives zero Craft playbooks'
   );
 
-  const repoStateful = mkRepo('repo-stateful', 'stateful');
-  const qaStatefulOut = render(repoStateful, 'qa', emptyPacks);
+  const repoStdClean = mkRepo('repo-standard-clean', 'standard');
+  const qaStandardOut = render(repoStdClean, 'qa', emptyPacks);
   record(
-    'qa_stateful_includes_verification_lever',
-    qaStatefulOut.includes('Prove It Works') && qaStatefulOut.includes('Verification Lever'),
-    'qa on stateful receives prove-it-works + verification-lever'
+    'qa_standard_includes_verification_lever',
+    qaStandardOut.includes('Prove It Works') && qaStandardOut.includes('Verification Lever'),
+    'qa on standard receives prove-it-works + verification-lever'
   );
   record(
     'tier3_verification_lever_steps_contract',
-    qaStatefulOut.includes('"steps"'),
+    qaStandardOut.includes('"steps"'),
     'Embedded Tier-3 verification-lever documents canonical "features" and "steps" summary.json schema'
+  );
+
+  const reviewerStandardOut = render(repoStdClean, 'reviewer', emptyPacks);
+  record(
+    'reviewer_receives_blast_radius_and_step4_contract',
+    reviewerStandardOut.includes('Prove It Works')
+      && reviewerStandardOut.includes('Blast Radius')
+      && reviewerStandardOut.includes('impact_scan')
+      && reviewerStandardOut.includes('including single-ticket runs')
+      && reviewerStandardOut.includes('verify{action:"record_blast_radius"')
+      && reviewerStandardOut.includes('verify{action:"record_signoff"'),
+    'reviewer on standard receives prove-it-works + blast-radius + single-ticket Step-4 verify contract'
   );
 
   const repoFormal = mkRepo('repo-formal', 'formal');
@@ -1003,24 +1016,45 @@ async function verify01CraftPlaybooks(state, _seed, evDir) {
   const specAuthFormalOut = render(repoFormal, 'spec-author', emptyPacks);
   record(
     'tier3_coordinator_and_spec_author_contracts',
-    coordFormalOut.includes('seam-reviewer')
-      && coordFormalOut.includes('formal-verifier')
+    !coordFormalOut.includes('seam-reviewer')
+      && coordFormalOut.includes('@reviewer')
+      && coordFormalOut.includes('@qa')
+      && coordFormalOut.includes('@visual-critic')
+      && coordFormalOut.includes('@formal-verifier')
       && coordFormalOut.includes('Never assign `.swarm/formal/**` to `@builder`')
+      && coordFormalOut.includes('including single-ticket runs')
+      && coordFormalOut.includes('verify{action:"status"}')
+      && coordFormalOut.includes('verify{action:"record_blast_radius"')
       && coordFormalOut.includes('withdraw_spec')
       && coordFormalOut.includes('Verification Lever')
       && specAuthFormalOut.includes('supersedes')
       && specAuthFormalOut.includes('withdraw_spec')
       && specAuthFormalOut.includes('Build the Lever'),
-    'Embedded Tier-3 coordinator and spec-author roles document formal role spawning and unlocked PDD draft lifecycle'
+    'Embedded Tier-3 coordinator (4 active verifier roles, single-ticket Step-4, diff-only formal trigger, verify tool) and spec-author contracts verified'
   );
 
-  // 5. ProofTier::None, Scout, Mechanic exclusion
-  const repoNone = mkRepo('repo-none', 'none');
-  const noneOut = render(repoNone, 'builder', emptyPacks);
+  // Legacy preset & deleted role parse aliases still resolve cleanly to canonical Verification v2 presets/roles
+  const legacyNoneOut = render(mkRepo('repo-legacy-none', 'none'), 'builder', emptyPacks);
+  const legacyContractQaOut = render(mkRepo('repo-legacy-contract', 'contract'), 'qa', emptyPacks);
+  const legacyStatefulQaOut = render(mkRepo('repo-legacy-stateful', 'stateful'), 'qa', emptyPacks);
+  const legacySeamRevOut = render(repoStdClean, 'seam-reviewer', emptyPacks);
+  const legacyTesterOut = render(repoStdClean, 'tester', emptyPacks);
   record(
-    'proof_tier_none_excluded',
-    !noneOut.includes('## Craft playbooks'),
-    'builder on proof_tier=none has zero Craft playbooks'
+    'legacy_preset_and_role_aliases_resolve',
+    !legacyNoneOut.includes('## Craft playbooks')
+      && legacyContractQaOut.includes('Verification Lever')
+      && legacyStatefulQaOut.includes('Verification Lever')
+      && legacySeamRevOut.includes('Blast Radius')
+      && legacyTesterOut.includes('Verification Lever'),
+    'Legacy presets (none->fast, contract/stateful->standard) and deleted roles (seam-reviewer->reviewer, tester->qa) alias cleanly'
+  );
+
+  // 5. ProofTier::Fast, Scout, Mechanic, Helper exclusion
+  const fastBuilderOut = render(repoFast, 'builder', emptyPacks);
+  record(
+    'proof_tier_fast_excluded',
+    !fastBuilderOut.includes('## Craft playbooks'),
+    'builder on proof_tier=fast has zero Craft playbooks'
   );
 
   const scoutOut = render(repoFormal, 'scout', emptyPacks);
@@ -1030,24 +1064,24 @@ async function verify01CraftPlaybooks(state, _seed, evDir) {
     'scout on formal has zero Craft playbooks and stays read-only'
   );
 
-  const mechOut = render(repoStateful, 'mechanic', emptyPacks);
+  const mechOut = render(repoStdClean, 'mechanic', emptyPacks);
   record(
     'mechanic_excluded',
     !mechOut.includes('## Craft playbooks'),
-    'mechanic on stateful has zero Craft playbooks'
+    'mechanic on standard has zero Craft playbooks'
   );
 
-  const helperOut = render(repoStateful, 'helper', emptyPacks);
+  const helperOut = render(repoStdClean, 'helper', emptyPacks);
   record(
     'helper_excluded',
     !helperOut.includes('## Craft playbooks'),
-    'helper on stateful has zero Craft playbooks'
+    'helper on standard has zero Craft playbooks'
   );
 
   // 6. QuickFix exclusion (verified via compiled crate unit test since render-prompt CLI defaults to Standard)
   const qfRes = runSync(
     'cargo',
-    ['test', '--lib', 'core::packs::tests::principle_routing_excludes_quick_fix_none_and_scout', '--', '--exact'],
+    ['test', '--lib', 'core::packs::tests::principle_routing_excludes_quick_fix_fast_and_scout', '--', '--exact'],
     { cwd: state.repoRoot }
   );
   record(
@@ -1064,7 +1098,7 @@ async function verify01CraftPlaybooks(state, _seed, evDir) {
     checks,
     samples: {
       tier1Snippet: t1Out.slice(0, 500),
-      qaStatefulHasVerificationLever: qaStatefulOut.includes('Verification Lever'),
+      qaStandardHasVerificationLever: qaStandardOut.includes('Verification Lever'),
       scoutHasPlaybooks: scoutOut.includes('## Craft playbooks'),
     },
   };
@@ -1074,7 +1108,7 @@ async function verify01CraftPlaybooks(state, _seed, evDir) {
     passed,
     checks: checks.length,
     detail: passed
-      ? `All ${checks.length} craft playbook precedence, role/tier, and QuickFix/None/Scout exclusion checks passed`
+      ? `All ${checks.length} craft playbook precedence, 3-preset/4-verifier-role routing, and QuickFix/Fast/Scout exclusion checks passed`
       : `Failed: ${checks.filter((c) => !c.ok).map((c) => c.name).join(', ')}`,
   };
 }
@@ -1093,15 +1127,26 @@ async function verify02Step4SafetyProofs(state, seed, evDir) {
   const checks = [];
   const record = (name, ok, detail) => checks.push({ name, ok: Boolean(ok), detail });
 
-  // 0. tools/list exposes PDD supersedes & withdraw_spec
+  // 0. tools/list exposes canonical verify tool (4 actions) and focused pdd spec-lifecycle schema
   const tools02 = await mcpToolsList(mcpUrl, saToken);
   const pddTool = tools02.find((t) => t.name === 'pdd') || {};
   const pddProps = (pddTool.inputSchema && pddTool.inputSchema.properties) || {};
   const pddActions = (pddProps.action && pddProps.action.enum) || [];
+  const verifyTool = tools02.find((t) => t.name === 'verify') || {};
+  const verifyProps = (verifyTool.inputSchema && verifyTool.inputSchema.properties) || {};
+  const verifyActions = (verifyProps.action && verifyProps.action.enum) || [];
+  const pddFocused = pddActions.includes('withdraw_spec')
+    && Boolean(pddProps.supersedes)
+    && !pddActions.includes('record_signoff')
+    && !pddActions.includes('record_verification');
+  const verifyComplete = ['status', 'run_spec_tests', 'record_blast_radius', 'record_signoff']
+    .every((a) => verifyActions.includes(a))
+    && Boolean(verifyProps.proofs)
+    && Boolean(verifyProps.safety_proofs);
   record(
-    'pdd_tools_list_exposes_supersedes_and_withdraw',
-    pddActions.includes('withdraw_spec') && Boolean(pddProps.supersedes),
-    `hasWithdraw=${pddActions.includes('withdraw_spec')} hasSupersedes=${Boolean(pddProps.supersedes)}`
+    'verify_and_pdd_tools_list_contracts',
+    pddFocused && verifyComplete,
+    `pddFocused=${pddFocused} verifyActions=${JSON.stringify(verifyActions)}`
   );
 
   const mkProof = (step, exitCode, overrides = {}) => ({
@@ -1114,7 +1159,15 @@ async function verify02Step4SafetyProofs(state, seed, evDir) {
     ...overrides,
   });
 
-  // 1. Invalid safety_proofs rejected by pdd{action:"record_signoff"}
+  // 1. Empty & invalid proofs rejected by verify{action:"record_blast_radius"}
+  const emptyBrRes = await mcpCall(mcpUrl, qaToken, 'verify', {
+    action: 'record_blast_radius',
+    whole_run: true,
+    proofs: [],
+    summary: 'empty proofs must fail',
+  });
+  record('reject_empty_blast_radius_proofs', emptyBrRes.isError === true, emptyBrRes.text.slice(0, 140));
+
   const invalidCases = [
     ['step_0', mkProof(0, 0)],
     ['step_5', mkProof(5, 0)],
@@ -1125,19 +1178,18 @@ async function verify02Step4SafetyProofs(state, seed, evDir) {
   ];
   const invalidTranscripts = [];
   for (const [label, badProof] of invalidCases) {
-    const r = await mcpCall(mcpUrl, qaToken, 'pdd', {
-      action: 'record_signoff',
+    const r = await mcpCall(mcpUrl, qaToken, 'verify', {
+      action: 'record_blast_radius',
       whole_run: true,
-      approved: true,
       summary: `invalid proof ${label}`,
-      safety_proofs: [badProof],
+      proofs: [badProof],
     });
     invalidTranscripts.push({ label, isError: r.isError, text: r.text });
     record(`reject_invalid_${label}`, r.isError === true, r.text.slice(0, 140));
   }
 
   // Reset any prior standing whole-run approval so re-running feature 02 against a reused stack is idempotent
-  const resetPre = await mcpCall(mcpUrl, qaToken, 'pdd', {
+  const resetPre = await mcpCall(mcpUrl, qaToken, 'verify', {
     action: 'record_signoff',
     whole_run: true,
     approved: false,
@@ -1156,7 +1208,7 @@ async function verify02Step4SafetyProofs(state, seed, evDir) {
   const blockingTranscripts = [];
   let capturedHintOk = false;
   for (const [label, proofs] of blockingCases) {
-    const sr = await mcpCall(mcpUrl, qaToken, 'pdd', {
+    const sr = await mcpCall(mcpUrl, qaToken, 'verify', {
       action: 'record_signoff',
       whole_run: true,
       approved: true,
@@ -1167,55 +1219,74 @@ async function verify02Step4SafetyProofs(state, seed, evDir) {
     const blockers = (board.completion_gate && board.completion_gate.blockers) || [];
     const safetyBlocker = blockers.find((b) => b.code === 'safety_proof_required');
     const hasBlocker = Boolean(safetyBlocker);
+    const safetyOb = (board.obligations || []).find((o) => o.id === 'safety_proofs' && o.kind === 'blast_radius');
+    const obNotPassing = Boolean(safetyOb && safetyOb.status !== 'pass');
     if (label === 'empty_proofs') {
       const sDetail = (safetyBlocker && safetyBlocker.detail) || '';
       const formalBlocker = blockers.find((b) => b.code === 'formal_verification_required');
       const fDetail = (formalBlocker && formalBlocker.detail) || '';
       const formalHintOk = !formalBlocker
         || (fDetail.includes('@formal-verifier') && fDetail.includes('.swarm/formal/**') && fDetail.includes('export default'));
-      capturedHintOk = sDetail.includes('@seam-reviewer') && sDetail.includes('impact_scan') && formalHintOk;
+      capturedHintOk = sDetail.includes('@reviewer')
+        && sDetail.includes('role: "reviewer"')
+        && sDetail.includes('impact_scan')
+        && sDetail.includes('record_blast_radius')
+        && !sDetail.includes('@seam-reviewer')
+        && formalHintOk;
     }
     const doneTry = await mcpCall(mcpUrl, coordinatorToken, 'post_message', {
       channel: 'main',
       text: `[done] attempt under ${label}`,
     });
     const doneRefused = doneTry.isError && doneTry.text.includes('safety_proof_required');
-    blockingTranscripts.push({ label, signoffError: sr.isError, hasBlocker, doneRefused });
+    blockingTranscripts.push({ label, signoffError: sr.isError, hasBlocker, obNotPassing, doneRefused });
     record(
       `gate_blocks_${label}`,
-      !sr.isError && hasBlocker && doneRefused,
-      `signoffOk=${!sr.isError} hasBlocker=${hasBlocker} doneRefused=${doneRefused}`
+      !sr.isError && hasBlocker && obNotPassing && doneRefused,
+      `signoffOk=${!sr.isError} hasBlocker=${hasBlocker} obStatus=${safetyOb && safetyOb.status} doneRefused=${doneRefused}`
     );
   }
   record('gate_blocker_remediation_hints', capturedHintOk, `hintsOk=${capturedHintOk}`);
 
-  // 3. Valid Step-4 proof (proof_step: 4, exit_code: 0) clears safety_proof_required
+  // 3. Standalone verify{action:"record_blast_radius"} clears safety_proof_required & persists ProofRecord + obligation
   const validProof = mkProof(4, 0);
-  const okSign = await mcpCall(mcpUrl, qaToken, 'pdd', {
-    action: 'record_signoff',
+  const okBlast = await mcpCall(mcpUrl, qaToken, 'verify', {
+    action: 'record_blast_radius',
     whole_run: true,
-    approved: true,
-    summary: 'Whole-run approved with executed Step-4 safety proof',
-    evidence: 'live mcp-serve gate check',
-    safety_proofs: [validProof],
+    summary: 'Executed Step-4 blast-radius safety proof on HEAD',
+    proofs: [validProof],
   });
   const boardAfter = (await fetchJson(`${mcpUrl}/board`)).json;
+  const verifyStatusAfter = await mcpCall(mcpUrl, qaToken, 'verify', { action: 'status' });
+  const vsData = verifyStatusAfter.data || {};
   const blockersAfter = (boardAfter.completion_gate && boardAfter.completion_gate.blockers) || [];
   const gateChecksAfter = (boardAfter.completion_gate && boardAfter.completion_gate.checks) || [];
   const cleared = !blockersAfter.some((b) => b.code === 'safety_proof_required');
   const checkPassed = gateChecksAfter.some((c) => c.id === 'safety_proofs' && c.status === 'pass');
+  const obPassed = (boardAfter.obligations || []).some(
+    (o) => o.id === 'safety_proofs' && o.kind === 'blast_radius' && o.status === 'pass' && o.runner === 'qa-1' && o.runner_role === 'qa'
+  );
+  const proofRecordOk = (boardAfter.proofs || []).some(
+    (p) => p.kind === 'blast_radius' && p.passed === true && p.runner === 'qa-1' && p.runner_role === 'qa' && p.commit_sha === seed.demoHeadSha
+  );
+  const statusMatches = !verifyStatusAfter.isError
+    && vsData.head_sha === seed.demoHeadSha
+    && Array.isArray(vsData.obligations)
+    && vsData.obligations.some((o) => o.id === 'safety_proofs' && o.status === 'pass')
+    && Array.isArray(vsData.proofs)
+    && vsData.proofs.some((p) => p.kind === 'blast_radius' && p.passed === true);
   const persisted = Array.isArray(boardAfter.safety_proofs)
     && boardAfter.safety_proofs.some((p) => p.surface === 'completion-gate' && p.proof_step === 4 && p.exit_code === 0);
 
   record(
-    'valid_step4_clears_blocker_and_persists',
-    !okSign.isError && cleared && checkPassed && persisted,
-    `signoffOk=${!okSign.isError} cleared=${cleared} checkPassed=${checkPassed} persisted=${persisted}`
+    'standalone_record_blast_radius_clears_and_persists',
+    !okBlast.isError && cleared && checkPassed && obPassed && proofRecordOk && statusMatches && persisted,
+    `blastOk=${!okBlast.isError} cleared=${cleared} obPassed=${obPassed} proofRec=${proofRecordOk} statusOk=${statusMatches} persisted=${persisted}`
   );
 
-  // 4. Post-remediation a51e424: multi-verifier preservation & whole-run rejection reset
+  // 4. Multi-verifier preservation & whole-run rejection reset
   const fvToken = seed.tokens['fv-1'];
-  const fvPreserveSign = await mcpCall(mcpUrl, fvToken, 'pdd', {
+  const fvPreserveSign = await mcpCall(mcpUrl, fvToken, 'verify', {
     action: 'record_signoff',
     whole_run: true,
     approved: true,
@@ -1234,13 +1305,13 @@ async function verify02Step4SafetyProofs(state, seed, evDir) {
     `fvSignOk=${!fvPreserveSign.isError} preservedOk=${preservedOk}`
   );
 
-  const resetSign = await mcpCall(mcpUrl, qaToken, 'pdd', {
+  const resetSign = await mcpCall(mcpUrl, qaToken, 'verify', {
     action: 'record_signoff',
     whole_run: true,
     approved: false,
     summary: 'Reset standing proofs',
   });
-  const fvAfterReset = await mcpCall(mcpUrl, fvToken, 'pdd', {
+  const fvAfterReset = await mcpCall(mcpUrl, fvToken, 'verify', {
     action: 'record_signoff',
     whole_run: true,
     approved: true,
@@ -1252,7 +1323,7 @@ async function verify02Step4SafetyProofs(state, seed, evDir) {
   const resetBlocked = !resetSign.isError
     && !fvAfterReset.isError
     && resetBlockers.some((b) => b.code === 'safety_proof_required');
-  const restoreOkSign = await mcpCall(mcpUrl, qaToken, 'pdd', {
+  const restoreOkSign = await mcpCall(mcpUrl, qaToken, 'verify', {
     action: 'record_signoff',
     whole_run: true,
     approved: true,
@@ -1264,6 +1335,18 @@ async function verify02Step4SafetyProofs(state, seed, evDir) {
     'whole_run_rejection_resets_standing_step4',
     resetBlocked && !restoreOkSign.isError,
     `resetBlocked=${resetBlocked} restoreOk=${!restoreOkSign.isError}`
+  );
+
+  // 4b. Single-ticket Standard Step-4 enforcement (and Fast/QuickFix exemption)
+  const singleTicketRes = runSync(
+    'cargo',
+    ['test', '--lib', 'core::completion::tests::enforces_step4_gate_even_for_single_ticket', '--', '--exact'],
+    { cwd: state.repoRoot }
+  );
+  record(
+    'single_ticket_step4_enforcement_verified',
+    singleTicketRes.status === 0 && singleTicketRes.stdout.includes('1 passed'),
+    `cargo test exit=${singleTicketRes.status}`
   );
 
   // 5. Unlocked PDD draft lifecycle: in-place revision clears sign_off, supersedes, withdraw_spec, role guards & locked s1 immutability
@@ -1393,13 +1476,16 @@ async function verify03VerificationPackRunner(state, seed, evDir) {
   const checks = [];
   const record = (name, ok, detail) => checks.push({ name, ok: Boolean(ok), detail });
 
-  // 0. MCP tools/list documents "steps" summary.json fallback
+  // 0. MCP tools/list documents "steps" summary.json fallback, Standard/Formal gate, and 4 verifier roles
   const tools03 = await mcpToolsList(mcpUrl, qaToken);
   const packTool = tools03.find((t) => t.name === 'run_verification_pack') || {};
+  const packDesc = String(packTool.description || '');
   record(
     'mcp_tools_list_documents_steps_fallback',
-    String(packTool.description || '').includes('steps'),
-    `hasStepsDesc=${String(packTool.description || '').includes('steps')}`
+    packDesc.includes('steps')
+      && packDesc.includes('Standard/Formal')
+      && packDesc.includes('qa, visual-critic, reviewer, or formal-verifier'),
+    `hasSteps=${packDesc.includes('steps')} hasPresets=${packDesc.includes('Standard/Formal')} hasRoles=${packDesc.includes('qa, visual-critic, reviewer, or formal-verifier')}`
   );
 
   // 1. Unsafe pack / target rejection
@@ -1476,8 +1562,9 @@ async function verify03VerificationPackRunner(state, seed, evDir) {
       && d.teardown_clean === true
       && d.git_clean === true
       && d.leaked_processes === 0
+      && d.head_sha === seed.demoHeadSha
       && callsLog === 'up\nseed\ndoctor\nverify all\ndown\n',
-    `passed=${d.passed} leaked=${d.leaked_processes} calls=${JSON.stringify(callsLog)}`
+    `passed=${d.passed} head=${d.head_sha} leaked=${d.leaked_processes} calls=${JSON.stringify(callsLog)}`
   );
   record(
     'isolated_state_and_persisted_evidence',
@@ -1487,9 +1574,26 @@ async function verify03VerificationPackRunner(state, seed, evDir) {
   );
 
   const board = (await fetchJson(`${mcpUrl}/board`)).json;
+  const vs03 = await mcpCall(mcpUrl, qaToken, 'verify', { action: 'status' });
+  const vs03Data = vs03.data || {};
   const packGatePass = ((board.completion_gate && board.completion_gate.checks) || [])
     .some((c) => c.id === 'verification_packs' && c.status === 'pass');
-  record('board_records_pack_gate_pass', packGatePass, `packGatePass=${packGatePass}`);
+  const packObPass = (board.obligations || []).some(
+    (o) => o.id === 'verification_packs' && o.kind === 'verification_pack' && o.status === 'pass' && o.runner === 'qa-1' && o.runner_role === 'qa'
+  );
+  const packProofRec = (board.proofs || []).some(
+    (p) => p.kind === 'verification_pack' && p.passed === true && p.runner === 'qa-1' && p.runner_role === 'qa' && p.commit_sha === seed.demoHeadSha && p.detail && p.detail.type === 'verification_pack'
+  );
+  const packStatusOk = !vs03.isError
+    && Array.isArray(vs03Data.obligations)
+    && vs03Data.obligations.some((o) => o.id === 'verification_packs' && o.status === 'pass')
+    && Array.isArray(vs03Data.proofs)
+    && vs03Data.proofs.some((p) => p.kind === 'verification_pack' && p.passed === true);
+  record(
+    'board_records_pack_gate_pass',
+    packGatePass && packObPass && packProofRec && packStatusOk,
+    `packGatePass=${packGatePass} packObPass=${packObPass} packProofRec=${packProofRec} packStatusOk=${packStatusOk}`
+  );
 
   // 7. Post-remediation a51e424: doctor failure clears stale summary.json and skips verify
   fs.rmSync(downMarker, { force: true });
@@ -1642,12 +1746,14 @@ async function verify04FormalVerifierAndTlc(state, seed, evDir) {
   const formalTool = tools04.find((t) => t.name === 'run_formal_check') || {};
   const formalDesc = String(formalTool.description || '');
   const viewPropDesc = String((((formalTool.inputSchema || {}).properties || {}).view_path || {}).description || '');
+  const formalDescOk = formalDesc.includes('export default')
+    && formalDesc.includes('500-distinct-state')
+    && formalDesc.includes('.swarm/formal/**')
+    && formalDesc.includes('qa, visual-critic, reviewer, or formal-verifier');
   record(
     'mcp_tools_list_documents_view_contract_and_budget',
-    formalDesc.includes('export default')
-      && formalDesc.includes('500-distinct-state')
-      && viewPropDesc.includes('export default'),
-    `hasDescContract=${formalDesc.includes('export default') && formalDesc.includes('500-distinct-state')} hasViewContract=${viewPropDesc.includes('export default')}`
+    formalDescOk && viewPropDesc.includes('export default'),
+    `hasDescContract=${formalDescOk} hasViewContract=${viewPropDesc.includes('export default')}`
   );
 
   // 2. Role rules: fv-1 is formal-verifier; builder & scout refused; path traversal refused
@@ -1663,7 +1769,10 @@ async function verify04FormalVerifierAndTlc(state, seed, evDir) {
     spec_path: '.swarm/formal/Gate.tla',
     cfg_path: '.swarm/formal/Gate.cfg',
   });
-  record('reject_builder_formal_check', bldTry.isError === true, bldTry.text.slice(0, 140));
+  const bldRolesClean = bldTry.isError === true
+    && bldTry.text.includes('qa, visual-critic, reviewer, or formal-verifier')
+    && !bldTry.text.includes('seam-reviewer');
+  record('reject_builder_formal_check', bldRolesClean, bldTry.text.slice(0, 160));
 
   const sctTry = await mcpCall(mcpUrl, sctToken, 'run_formal_check', {
     spec_path: '.swarm/formal/Gate.tla',
@@ -1676,6 +1785,81 @@ async function verify04FormalVerifierAndTlc(state, seed, evDir) {
     cfg_path: '.swarm/formal/Gate.cfg',
   });
   record('reject_spec_path_traversal', escTry.isError === true, escTry.text.slice(0, 140));
+
+  // 2b. Diff-only .swarm/formal/** trigger activates formal_verification on Standard preset (even with 0 non-.swarm changes)
+  const diffWork = path.join(state.stateDir, 'f04-diff-trigger');
+  fs.rmSync(diffWork, { recursive: true, force: true });
+  let diffPid = 0;
+  try {
+    const diffRepo = path.join(diffWork, 'repo');
+    const diffRun = path.join(diffWork, 'run');
+    fs.mkdirSync(diffRun, { recursive: true });
+    writeFileEnsure(path.join(diffRepo, 'README.md'), '# Diff-Only Formal Trigger Repo\n');
+    writeFileEnsure(
+      path.join(diffRepo, '.swarm/project.toml'),
+      '[project]\nname = "diff-formal-trigger"\nproof_tier = "standard"\njigs = []\n'
+    );
+    writeFileEnsure(path.join(diffRepo, '.swarm/models.toml'), MINIMAL_MODELS_TOML);
+    git(diffRepo, ['init', '-q']);
+    git(diffRepo, ['add', '.']);
+    git(diffRepo, ['commit', '-q', '-m', 'init standard-preset repo']);
+
+    const diffPort = await getFreePort();
+    const diffUrl = `http://127.0.0.1:${diffPort}`;
+    diffPid = spawnDetachedLogged(
+      state.binary,
+      ['mcp-serve', '--target', diffRepo, '--run-dir', diffRun, '--port', String(diffPort)],
+      { cwd: diffWork, env: formalEnv, logPath: path.join(diffWork, 'mcp.log') }
+    );
+    await waitForHealth(`${diffUrl}/health`, diffPid, 'diff-trigger-mcp-serve');
+    const diffTokens = readMemberTokens(diffRun);
+    const beforeBoard = (await fetchJson(`${diffUrl}/board`)).json;
+    const beforeClean = beforeBoard.proof_tier === 'standard'
+      && !((beforeBoard.completion_gate && beforeBoard.completion_gate.blockers) || [])
+        .some((b) => b.code === 'formal_verification_required');
+
+    writeFileEnsure(
+      path.join(diffRepo, '.swarm/formal/DiffOnly.tla'),
+      '---- MODULE DiffOnly ----\nVARIABLE x\nInit == x = 0\nNext == x\' = x\n====\n'
+    );
+    git(diffRepo, ['add', '.swarm/formal/DiffOnly.tla']);
+    git(diffRepo, ['commit', '-q', '-m', 'touch .swarm/formal only']);
+
+    const afterBoard = (await fetchJson(`${diffUrl}/board`)).json;
+    const afterStatus = await mcpCall(diffUrl, diffTokens.coordinator, 'verify', { action: 'status' });
+    const asData = afterStatus.data || {};
+    const formalBlocker = ((afterBoard.completion_gate && afterBoard.completion_gate.blockers) || [])
+      .find((b) => b.code === 'formal_verification_required');
+    const formalOb = (afterBoard.obligations || []).find(
+      (o) => o.id === 'formal_verification' && o.kind === 'formal_model' && o.required === true && o.status === 'pending'
+    );
+    const statusFormalOb = (asData.obligations || []).find(
+      (o) => o.id === 'formal_verification' && o.kind === 'formal_model' && o.required === true && o.status === 'pending'
+    );
+    const diffTriggerOk = beforeClean
+      && afterBoard.proof_tier === 'standard'
+      && Boolean(formalBlocker)
+      && Boolean(formalOb && String(formalOb.trigger_reason || '').includes('.swarm/formal/**'))
+      && !afterStatus.isError
+      && Boolean(statusFormalOb);
+    record(
+      'diff_only_formal_files_trigger_on_standard_preset',
+      diffTriggerOk,
+      `beforeClean=${beforeClean} tier=${afterBoard.proof_tier} blocker=${Boolean(formalBlocker)} trigger=${formalOb && formalOb.trigger_reason}`
+    );
+  } finally {
+    if (diffPid && isPidAlive(diffPid)) {
+      try { process.kill(diffPid, 'SIGTERM'); } catch {}
+      const dl = Date.now() + 2000;
+      while (Date.now() < dl && isPidAlive(diffPid)) await sleep(50);
+      if (isPidAlive(diffPid)) {
+        try { process.kill(diffPid, 'SIGKILL'); } catch {}
+        const kl = Date.now() + 1000;
+        while (Date.now() < kl && isPidAlive(diffPid)) await sleep(50);
+      }
+    }
+    fs.rmSync(diffWork, { recursive: true, force: true });
+  }
 
   // If java or tla2tools is missing on an external machine, record clear diagnostic failure
   if (!hasJava || !hasTla) {
@@ -1788,15 +1972,32 @@ async function verify04FormalVerifierAndTlc(state, seed, evDir) {
       `errors=${ic.errors} falsified=${ic.falsified}`
     );
 
-    // 6. Board reflects formal_verification pass, @fv-1 whole_run signoff works, and [done] unlocks when all gates pass
+    // 6. Board reflects formal_verification pass, unified FormalModel proof + obligation, @fv-1 whole_run signoff via verify, and [done] unlocks when all gates pass
     let boardPost = (await fetchJson(`${mcpUrl}/board`)).json;
+    const vs04 = await mcpCall(mcpUrl, fvToken, 'verify', { action: 'status' });
+    const vs04Data = vs04.data || {};
     const formalGatePass = ((boardPost.completion_gate && boardPost.completion_gate.checks) || [])
       .some((c) => c.id === 'formal_verification' && c.status === 'pass');
     const noFormalBlocker = !((boardPost.completion_gate && boardPost.completion_gate.blockers) || [])
       .some((b) => b.code === 'formal_verification_required');
-    record('formal_gate_passes_on_board', formalGatePass && noFormalBlocker, `formalGatePass=${formalGatePass}`);
+    const formalObPass = (boardPost.obligations || []).some(
+      (o) => o.id === 'formal_verification' && o.kind === 'formal_model' && o.status === 'pass' && o.runner === 'fv-1' && o.runner_role === 'formal-verifier'
+    );
+    const formalProofRec = (boardPost.proofs || []).some(
+      (p) => p.kind === 'formal_model' && p.passed === true && p.runner === 'fv-1' && p.runner_role === 'formal-verifier' && p.commit_sha === seed.demoHeadSha
+    );
+    const formalStatusOk = !vs04.isError
+      && Array.isArray(vs04Data.obligations)
+      && vs04Data.obligations.some((o) => o.id === 'formal_verification' && o.status === 'pass')
+      && Array.isArray(vs04Data.proofs)
+      && vs04Data.proofs.some((p) => p.kind === 'formal_model' && p.passed === true);
+    record(
+      'formal_gate_passes_on_board',
+      formalGatePass && noFormalBlocker && formalObPass && formalProofRec && formalStatusOk,
+      `formalGatePass=${formalGatePass} formalObPass=${formalObPass} formalProofRec=${formalProofRec} statusOk=${formalStatusOk}`
+    );
 
-    const fvWholeSign = await mcpCall(mcpUrl, fvToken, 'pdd', {
+    const fvWholeSign = await mcpCall(mcpUrl, fvToken, 'verify', {
       action: 'record_signoff',
       whole_run: true,
       approved: true,
@@ -1854,12 +2055,11 @@ async function ensureBoardPopulatedFor05(state, seed) {
   const { mcpUrl, stateDir } = state;
   let board = (await fetchJson(`${mcpUrl}/board`)).json;
   if (!Array.isArray(board.safety_proofs) || board.safety_proofs.length === 0) {
-    await mcpCall(mcpUrl, seed.tokens['qa-1'], 'pdd', {
-      action: 'record_signoff',
+    await mcpCall(mcpUrl, seed.tokens['qa-1'], 'verify', {
+      action: 'record_blast_radius',
       whole_run: true,
-      approved: true,
       summary: 'Step-4 proof for board UI check',
-      safety_proofs: [{
+      proofs: [{
         surface: 'completion-gate',
         safety_fact: 'Unverified [done] fails closed without Step-4 blast-radius proof',
         proof_step: 4,
@@ -1892,7 +2092,7 @@ async function verify05BoardAndHubUi(state, seed, evDir) {
   const checks = [];
   const record = (name, ok, detail) => checks.push({ name, ok: Boolean(ok), detail });
 
-  // 1. Live GET /board JSON has safety_proofs, verification_packs, formal_checks + chart_mmd
+  // 1. Live GET /board JSON has Verification v2 head_sha/proof_tier/obligations/proofs + legacy projections
   const board = await ensureBoardPopulatedFor05(state, seed);
   writeFileEnsure(path.join(outDir, 'live-board.json'), JSON.stringify(board, null, 2) + '\n');
 
@@ -1913,6 +2113,23 @@ async function verify05BoardAndHubUi(state, seed, evDir) {
   record('board_has_verification_packs', hasPack, `count=${(board.verification_packs || []).length}`);
   record('board_has_formal_checks_and_chart_mmd', Boolean(formalWithChart), `count=${(board.formal_checks || []).length}`);
 
+  const validObStatuses = new Set(['pass', 'pending', 'stale', 'failed', 'not_required']);
+  const obligationsOk = Array.isArray(board.obligations)
+    && board.obligations.length >= 4
+    && board.obligations.every((o) => validObStatuses.has(String(o.status || '')) && typeof o.trigger_reason === 'string' && o.trigger_reason.length > 0);
+  const proofKinds = new Set((Array.isArray(board.proofs) ? board.proofs : []).map((p) => p && p.kind));
+  const requiredProofKinds = ['full_check', 'spec_tests', 'blast_radius', 'verification_pack', 'formal_model', 'review_sign_off'];
+  const allProofKindsPresent = requiredProofKinds.every((k) => proofKinds.has(k));
+  const v2BoardOk = board.head_sha === seed.demoHeadSha
+    && board.proof_tier === 'formal'
+    && obligationsOk
+    && allProofKindsPresent;
+  record(
+    'board_v2_obligations_and_unified_proofs',
+    v2BoardOk,
+    `head=${board.head_sha} tier=${board.proof_tier} obligations=${(board.obligations || []).length} proofKinds=${JSON.stringify(Array.from(proofKinds).sort())}`
+  );
+
   // 2. Live Hub UI GET / serves single-file text/html, includes verification panel code, INV-A7 clean
   const hubPage = await fetchJson(`${hubUrl}/`);
   const ct = (hubPage.headers.get('content-type') || '').toLowerCase();
@@ -1921,7 +2138,10 @@ async function verify05BoardAndHubUi(state, seed, evDir) {
   const forbiddenHits = INV_A7_FORBIDDEN.filter((lit) => hubLower.includes(lit));
   const externalTags = hubLower.includes('<link rel="stylesheet"') || hubLower.includes('<script src=');
   const unexpandedPlaceholder = /\{\{[A-Z0-9_]+\}\}/.test(hubHtml);
-  const hasVfHooks = hubHtml.includes('renderVerificationSection') && hubHtml.includes('renderMermaidStatechartSvg');
+  const hasVfHooks = hubHtml.includes('renderVerificationSection')
+    && hubHtml.includes('renderMermaidStatechartSvg')
+    && hubHtml.includes('Obligations &amp; Proof Ledger')
+    && hubHtml.includes('PROOF_TIER_PRESETS');
 
   record('hub_root_returns_html_200', hubPage.status === 200 && ct.startsWith('text/html'), `HTTP ${hubPage.status} ct=${ct}`);
   record(
@@ -1966,7 +2186,7 @@ async function verify05BoardAndHubUi(state, seed, evDir) {
     console,
   };
   const ctx = vm.createContext(sandbox);
-  for (const file of ['01_state_utils.js', '01c_ux_glossary.js', '06c_verification_panel.js']) {
+  for (const file of ['01_state_utils.js', '01c_ux_glossary.js', '06c_verification_panel.js', '10_settings_state.js']) {
     const full = path.join(uiJsDir, file);
     vm.runInContext(fs.readFileSync(full, 'utf8'), ctx, { filename: full });
   }
@@ -1984,6 +2204,56 @@ async function verify05BoardAndHubUi(state, seed, evDir) {
   record('rendered_panel_step4_proof_table', hasSafetyTable, `hasSafetyTable=${hasSafetyTable}`);
   record('rendered_panel_pack_feature_list', hasPackList, `hasPackList=${hasPackList}`);
   record('rendered_panel_inv_a7_clean', renderedInvA7Clean, `renderedInvA7Clean=${renderedInvA7Clean}`);
+
+  const shortHead = seed.demoHeadSha.slice(0, 8);
+  const liveLedgerOk = renderedHtml.includes('Obligations &amp; Proof Ledger')
+    && renderedHtml.includes(`HEAD ${shortHead}`)
+    && renderedHtml.includes('vf-ob-list')
+    && renderedHtml.includes('vf-ob-row')
+    && renderedHtml.includes('Recorded Proof Ledger')
+    && renderedHtml.includes('vf-ledger-row')
+    && renderedHtml.includes('Full Check')
+    && renderedHtml.includes('Spec Tests')
+    && renderedHtml.includes('Review Sign-Off');
+  const staleHtml = vm.runInContext(
+    'renderVerificationSection(__STALE_BOARD__)',
+    Object.assign(ctx, {
+      __STALE_BOARD__: {
+        head_sha: 'ffffffff11112222',
+        proof_tier: 'standard',
+        obligations: [{
+          kind: 'blast_radius',
+          id: 'safety_proofs',
+          label: 'Step-4 Blast-Radius Safety Proofs',
+          required: true,
+          status: 'stale',
+          trigger_reason: "preset 'standard' in standard mode requires Step-4 blast-radius proof on HEAD",
+          detail: 'HEAD moved since the last passing Step-4 proof.',
+          runner: 'rev-1',
+          runner_role: 'reviewer',
+          commit_sha: '11111111aaaabbbb',
+        }],
+        proofs: [{
+          kind: 'full_check',
+          commit_sha: '11111111aaaabbbb',
+          runner: 'qa-1',
+          runner_role: 'qa',
+          passed: true,
+          summary: 'previous HEAD check',
+          detail: { type: 'full_check', mode: 'full' },
+        }],
+      },
+    })
+  );
+  const stalePillOk = staleHtml.includes('st-stale')
+    && staleHtml.includes('>Stale<')
+    && staleHtml.includes('11111111 stale')
+    && staleHtml.includes('pill warn vf-mono');
+  record(
+    'rendered_panel_v2_obligations_ledger_and_staleness',
+    liveLedgerOk && stalePillOk,
+    `liveLedgerOk=${liveLedgerOk} stalePillOk=${stalePillOk}`
+  );
 
   const zeroStatesHtml = vm.runInContext(
     'renderVerificationSection(__NEG_BOARD_ZERO__)',
@@ -2087,6 +2357,34 @@ async function verify05BoardAndHubUi(state, seed, evDir) {
     && comboHtml.includes('step-a')
     && comboHtml.includes('step-b');
   record('rendered_panel_steps_pack_and_over500_summary', comboOk, `comboOk=${comboOk}`);
+
+  const glossaryAndSettingsOk = vm.runInContext(
+    `(() => {
+      const presetsOk = JSON.stringify(PROOF_TIER_PRESETS) === '["fast","standard","formal"]';
+      const normOk = normalizeProofTier('none') === 'fast'
+        && normalizeProofTier('fast') === 'fast'
+        && normalizeProofTier('stateful') === 'standard'
+        && normalizeProofTier('contract') === 'standard'
+        && normalizeProofTier('standard') === 'standard'
+        && normalizeProofTier('formal') === 'formal';
+      const deleted = ['seam-reviewer', 'spec-challenger', 'tester', 'challenger'];
+      const routingOk = Array.isArray(ROUTING_ROLE_KEYS)
+        && ROUTING_ROLE_KEYS.length === 11
+        && ['reviewer', 'qa', 'visual-critic', 'formal-verifier'].every((r) => ROUTING_ROLE_KEYS.includes(r))
+        && deleted.every((r) => !ROUTING_ROLE_KEYS.includes(r));
+      const followsOk = ROLE_FOLLOWS.qa === 'reviewer' && ROLE_FOLLOWS['formal-verifier'] === 'reviewer';
+      const legacyOk = deleted.every((r) => Boolean(LEGACY_ROLE_FALLBACK[r]));
+      const gateCard = renderQualityGateCard(__LIVE_BOARD__, false);
+      const gateCardOk = gateCard.includes('Verification Obligations') && gateCard.includes('Pass');
+      return presetsOk && normOk && routingOk && followsOk && legacyOk && gateCardOk;
+    })()`,
+    ctx
+  );
+  record(
+    'hub_ux_glossary_and_settings_v2_contracts',
+    glossaryAndSettingsOk,
+    `glossaryAndSettingsOk=${glossaryAndSettingsOk}`
+  );
 
   const bannerJsPath = path.join(uiJsDir, '04_blocker_banner.js');
   Object.assign(ctx, { $: stubEl, wireDecisionCardActions: () => {} });

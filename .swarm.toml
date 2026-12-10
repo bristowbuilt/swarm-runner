@@ -2,7 +2,7 @@
 [project]
 name = "swarm-runner"
 posture = "greenfield"
-proof_tier = "stateful"
+proof_tier = "standard"
 domains = ["cli-devtools"]
 architecture = "cli-library"
 jigs = ["rust"]

@@ -151,7 +151,7 @@ mod tests {
                    Ignore https://example.com/a/b.rs:42, http://127.0.0.1:7742/a.rs, foo:bar, example.com, and C:/win/file.rs."
                 .to_owned(),
             locked_decisions: vec!["Verify `src/adapters/broker_gates.rs:120-135` stays atomic.".to_owned()],
-            proof_tier: ProofTier::Stateful,
+            proof_tier: ProofTier::Standard,
             workflow_mode: WorkflowMode::Standard,
             status: BriefStatus::Pending,
             launched_run_id: None,

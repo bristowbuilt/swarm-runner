@@ -98,7 +98,7 @@ fn run_at(mode: WorkflowMode, detached: bool) -> Run {
     )
     .unwrap();
     broker.set_workflow_mode(mode).unwrap();
-    broker.set_proof_tier(ProofTier::None).unwrap();
+    broker.set_proof_tier(ProofTier::Fast).unwrap();
     Run {
         _tmp: tmp,
         repo,
@@ -515,8 +515,8 @@ fn two_approvals_at_the_same_moment_both_merge() {
         r.broker
             .get_verification_ledger()
             .unwrap()
-            .qa_sign_offs
-            .len(),
+            .sign_offs()
+            .count(),
         2
     );
     let tickets = r.broker.get_tickets().unwrap();
@@ -1462,7 +1462,7 @@ fn outside_git_the_queue_does_nothing_and_signoffs_work() {
         ModelsConfig::default(),
     )
     .unwrap();
-    broker.set_proof_tier(ProofTier::None).unwrap();
+    broker.set_proof_tier(ProofTier::Fast).unwrap();
     let r = Run {
         _tmp: tmp,
         repo: PathBuf::new(),
@@ -1630,12 +1630,13 @@ async fn only_the_coordinator_runs_the_queue_and_a_ticket_reviewer_cannot_sign_t
         json!({ "action": "record_signoff", "approved": true, "summary": "ok", "whole_run": true });
     let resp = rpc(&client, &url, &token_of(&r, "r1"), "pdd", whole).await;
     assert!(is_error(&resp), "{resp}");
-    assert!(
+    assert_eq!(
         r.broker
             .get_verification_ledger()
             .unwrap()
-            .qa_sign_offs
-            .is_empty(),
+            .sign_offs()
+            .count(),
+        0,
         "refused"
     );
 

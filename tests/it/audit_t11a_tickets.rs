@@ -16,7 +16,7 @@ use tempfile::TempDir;
 
 use swarm_runner::adapters::broker::{AddWorkerParams, AddedWorker, SwarmBroker};
 use swarm_runner::adapters::mcp::build_mcp_router;
-use swarm_runner::core::completion::QaSignOff;
+use swarm_runner::core::completion::{ProofKind, QaSignOff};
 use swarm_runner::core::providers::ModelsConfig;
 use swarm_runner::core::ticket::Ticket;
 use swarm_runner::core::types::{MemberName, ProofTier, RoleId, WorkflowMode, WorkspaceMode};
@@ -71,7 +71,7 @@ fn run_with_check(mode: WorkflowMode, check: Option<&str>) -> Run {
     )
     .unwrap();
     broker.set_workflow_mode(mode).unwrap();
-    broker.set_proof_tier(ProofTier::None).unwrap();
+    broker.set_proof_tier(ProofTier::Fast).unwrap();
     Run {
         _tmp: tmp,
         repo,
@@ -359,8 +359,12 @@ fn approval_needs_a_clean_worktree_and_a_passing_check() {
     let err = r.sign("rev", None).unwrap_err();
     assert!(err.contains("full check fails"), "{err}");
     assert_eq!(
-        r.broker.get_verification_ledger().unwrap().qa_sign_offs,
-        Vec::new()
+        r.broker
+            .get_verification_ledger()
+            .unwrap()
+            .sign_offs()
+            .count(),
+        0
     );
 }
 
@@ -378,9 +382,9 @@ fn a_worktree_changed_while_its_check_ran_is_not_approved() {
         "names the file and what to do about it: {err}"
     );
     let ledger = r.broker.get_verification_ledger().unwrap();
-    assert_eq!(ledger.qa_sign_offs, Vec::new());
+    assert_eq!(ledger.sign_offs().count(), 0);
     assert_eq!(
-        ledger.full_check_passes,
+        ledger.passed_full_check_commits(),
         Vec::<String>::new(),
         "a pass that left the tree changed is not a pass of the commit"
     );
@@ -394,13 +398,12 @@ fn a_check_with_the_projects_checks_switched_off_is_not_a_full_check() {
     for _ in 0..2 {
         r.broker.run_checks(&coord, None, false, None).unwrap();
         let ledger = r.broker.get_verification_ledger().unwrap();
-        assert_eq!(ledger.last_full_check_head_sha, None);
-        assert_eq!(ledger.full_check_passes, Vec::<String>::new());
+        assert_eq!(ledger.passed_full_check_commits(), Vec::<String>::new());
     }
     r.check_root();
     let head = git(&r.repo, &["rev-parse", "HEAD"]);
     let ledger = r.broker.get_verification_ledger().unwrap();
-    assert_eq!(ledger.last_full_check_head_sha, Some(head));
+    assert_eq!(ledger.passed_full_check_commits().last(), Some(&head));
 }
 
 #[test]
@@ -416,8 +419,7 @@ fn a_commit_made_while_the_check_ran_gets_no_pass() {
     // Neither the commit the check started on nor the one it ended on is recorded as passed,
     // so signing again cannot approve the new commit from a saved result.
     let ledger = r.broker.get_verification_ledger().unwrap();
-    assert_eq!(ledger.full_check_passes, Vec::<String>::new());
-    assert_eq!(ledger.last_full_check_head_sha, None);
+    assert_eq!(ledger.passed_full_check_commits(), Vec::<String>::new());
     assert!(r.sign("rev", None).is_err());
 }
 
@@ -440,13 +442,13 @@ fn an_uncommitted_check_override_in_a_builders_worktree_counts_as_a_change() {
         .run_checks(&coord, None, true, Some(&name("b1")))
         .unwrap();
     let ledger = r.broker.get_verification_ledger().unwrap();
-    assert_eq!(ledger.full_check_passes, Vec::<String>::new());
+    assert_eq!(ledger.passed_full_check_commits(), Vec::<String>::new());
 
     std::fs::remove_dir_all(r.worktree("b1").join(".swarm")).unwrap();
     let signed = r.sign("rev", None).unwrap();
     assert_eq!(signed.commit_sha.as_deref(), Some(sha.as_str()));
     let ledger = r.broker.get_verification_ledger().unwrap();
-    assert_eq!(ledger.full_check_passes, vec![sha]);
+    assert_eq!(ledger.passed_full_check_commits(), vec![sha]);
 }
 
 #[test]
@@ -513,7 +515,7 @@ fn signoffs_and_checks_recorded_at_the_same_moment_both_survive() {
         }
     });
     let ledger = r.broker.get_verification_ledger().unwrap();
-    assert_eq!(ledger.qa_sign_offs.len(), 40, "no sign-off may be lost");
+    assert_eq!(ledger.sign_offs().count(), 40, "no sign-off may be lost");
 }
 
 async fn rpc(client: &reqwest::Client, url: &str, token: &str, tool: &str, args: Value) -> Value {
@@ -620,7 +622,7 @@ async fn workers_cannot_sign_their_own_work_or_pick_the_commit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn record_verification_runs_in_the_named_members_workspace() {
     let r = run(WorkflowMode::Standard);
-    r.broker.set_proof_tier(ProofTier::Stateful).unwrap();
+    r.broker.set_proof_tier(ProofTier::Standard).unwrap();
     r.add("spec-auth", RoleId::SpecAuthor, None);
     r.add("rev", RoleId::Reviewer, None);
     let qa = r.add("qa-1", RoleId::Qa, None);
@@ -652,9 +654,13 @@ async fn record_verification_runs_in_the_named_members_workspace() {
     assert_eq!(resp["result"]["isError"], true, "{resp}");
     let resp = rpc(&client, &url, &qa.auth_token, "pdd", verify("b1")).await;
     assert_eq!(resp["result"]["isError"], false, "{resp}");
-    assert_eq!(
-        resp["result"]["structuredContent"]["verification"]["l1_invariants"],
-        "pass"
+    assert_eq!(resp["result"]["structuredContent"]["spec_id"], "w");
+    let ledger = r.broker.get_verification_ledger().unwrap();
+    assert!(
+        ledger
+            .proofs
+            .iter()
+            .any(|p| { p.kind == ProofKind::SpecTests && p.spec_id() == Some("w") && p.passed })
     );
     server.abort();
 }

@@ -72,7 +72,7 @@ async fn inv_b4_single_brief_launch_matches_batch_of_one_and_persists_inline_edi
             "Add Export Filter",
             "Filter rows.",
             &dec,
-            ProofTier::Stateful,
+            ProofTier::Standard,
         )
         .expect("ba");
     let bb = h
@@ -82,7 +82,7 @@ async fn inv_b4_single_brief_launch_matches_batch_of_one_and_persists_inline_edi
             "Add Export Filter",
             "Filter rows.",
             &dec,
-            ProofTier::Stateful,
+            ProofTier::Standard,
         )
         .expect("bb");
 
@@ -95,7 +95,7 @@ async fn inv_b4_single_brief_launch_matches_batch_of_one_and_persists_inline_edi
         (run_a.title.as_str(), run_a.proof_tier, run_a.workflow_mode),
         (
             "Add Export Filter",
-            ProofTier::Stateful,
+            ProofTier::Standard,
             WorkflowMode::Standard
         )
     );
@@ -163,7 +163,7 @@ async fn inv_b4_single_brief_launch_matches_batch_of_one_and_persists_inline_edi
             linear: None,
         })
         .expect("save gh");
-    let b_ed = h.brief(&ra, "Draft Title", "Draft goal.", ProofTier::Contract);
+    let b_ed = h.brief(&ra, "Draft Title", "Draft goal.", ProofTier::Standard);
     while events.try_recv().is_ok() {}
 
     let ed_resp = h
@@ -219,9 +219,9 @@ async fn inv_b4_single_brief_launch_matches_batch_of_one_and_persists_inline_edi
     // Boundary rejections on launch-group: 0 briefs, 17 briefs, dismissed brief
     h.stop_and_wait(&rb).await;
     let extra: Vec<_> = (1..=17)
-        .map(|i| h.brief(&rb, &format!("I{i}"), &format!("G{i}"), ProofTier::Contract))
+        .map(|i| h.brief(&rb, &format!("I{i}"), &format!("G{i}"), ProofTier::Standard))
         .collect();
-    let dis = h.brief(&rb, "Old", "Dismiss", ProofTier::None);
+    let dis = h.brief(&rb, "Old", "Dismiss", ProofTier::Fast);
     h.hub.dismiss_brief(&rb, &dis.id).expect("dismiss");
     let path_b = format!("/api/repos/{rb}/briefs/launch-group");
     for (lbl, body) in [
@@ -251,7 +251,7 @@ async fn inv_b5_resumes_legacy_single_brief_run_without_tickets_meta_or_plan_jso
         legacy_id,
         "Legacy Solo",
         "interrupted",
-        ProofTier::Contract,
+        ProofTier::Standard,
     );
     assert!(legacy_dir.join("run.db").is_file() && !legacy_dir.join("plan.json").exists());
 
@@ -279,7 +279,7 @@ async fn inv_b5_resumes_legacy_single_brief_run_without_tickets_meta_or_plan_jso
         done_id,
         "Legacy Done",
         "completed",
-        ProofTier::None,
+        ProofTier::Fast,
     );
     let hist = h.hub.run_view(&repo_id, done_id).expect("hist run_view");
     assert!(!hist.live && hist.status == "completed" && hist.progress.tickets.len() == 1);

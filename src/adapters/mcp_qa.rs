@@ -2,12 +2,12 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use crate::adapters::broker::SwarmBroker;
+use crate::adapters::broker::{LegacyPddVerificationArgs, SwarmBroker};
+use crate::adapters::git;
 use crate::adapters::visual_qa::resolve_visual_qa_out_dir;
 use crate::adapters::visual_qa_interactive::{InteractiveQaOptions, run_interactive_qa};
 use crate::core::check_mode::CheckMode;
-use crate::core::completion::{PddVerificationUpdate, SafetyProof, is_independent_qa_role};
-use crate::core::pdd::LayerStatus;
+use crate::core::completion::{SafetyProof, is_independent_qa_role};
 use crate::core::qa::{ApiSmokeCheck, VisualQaStep};
 use crate::core::types::MemberName;
 use crate::core::visual_qa::VisualQaStatus;
@@ -20,44 +20,59 @@ pub(super) fn handle_pdd_record_verification(
     let spec_id = args
         .get("spec_id")
         .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| "missing 'spec_id'".to_owned())?;
-    let parse_layer = |key: &str| -> Result<Option<LayerStatus>, String> {
-        match args.get(key) {
-            None | Some(Value::Null) => Ok(None),
-            Some(v) => serde_json::from_value::<LayerStatus>(v.clone())
-                .map(Some)
-                .map_err(|e| format!("invalid '{key}' layer status: {e}")),
-        }
-    };
-    let mutation_kill_rate_pct = match args.get("mutation_kill_rate_pct") {
+    let l1_pass = match args.get("l1") {
         None | Some(Value::Null) => None,
-        Some(v) => {
-            let n = v
-                .as_u64()
-                .ok_or_else(|| "'mutation_kill_rate_pct' must be an integer 0..=100".to_owned())?;
-            let byte = u8::try_from(n)
-                .map_err(|err| format!("'mutation_kill_rate_pct' must be 0..=100 ({err})"))?;
-            Some(byte)
+        Some(Value::String(raw)) => match raw.trim().to_ascii_lowercase().as_str() {
+            "pass" => Some(true),
+            "fail" => Some(false),
+            "pending" | "not_applicable" => None,
+            other => {
+                return Err(format!(
+                    "invalid 'l1' status '{other}'; expected 'pass', 'fail', 'pending', or 'not_applicable' (or use verify{{action:\"run_spec_tests\"}})"
+                ));
+            }
+        },
+        Some(_) => {
+            return Err("invalid 'l1' status: expected string 'pass' or 'fail'".to_owned());
         }
     };
-    let update = PddVerificationUpdate {
-        l1_invariants: parse_layer("l1")?,
-        l2_empirical_backtest: parse_layer("l2")?,
-        l3_mutation_and_e2e: parse_layer("l3")?,
-        mutation_kill_rate_pct,
-    };
+    let mutation_kill_rate_pct = parse_mutation_kill_rate_pct(args)?;
     let member = match args.get("member").and_then(Value::as_str) {
         Some(raw) if !raw.trim().is_empty() => {
             Some(MemberName::parse_any(raw).map_err(|e| e.to_string())?)
         }
         _ => None,
     };
+    let legacy = LegacyPddVerificationArgs {
+        l1_pass,
+        mutation_kill_rate_pct,
+    };
     // A Layer 1 pass runs the spec's build and tests, which can take minutes.
     let spec = super::off_the_async_threads(|| {
-        broker.record_pdd_verification_in(actor, spec_id, &update, member.as_ref())
+        broker.record_pdd_verification_in(actor, spec_id, &legacy, member.as_ref())
     })
     .map_err(|e| e.to_string())?;
     serde_json::to_value(spec).map_err(|e| e.to_string())
+}
+
+pub(super) fn parse_mutation_kill_rate_pct(args: &Value) -> Result<Option<u8>, String> {
+    match args.get("mutation_kill_rate_pct") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or_else(|| "'mutation_kill_rate_pct' must be an integer 0..=100".to_owned())?;
+            if n > 100 {
+                return Err("'mutation_kill_rate_pct' must be 0..=100".to_owned());
+            }
+            let byte = u8::try_from(n)
+                .map_err(|err| format!("'mutation_kill_rate_pct' must be 0..=100 ({err})"))?;
+            Ok(Some(byte))
+        }
+    }
 }
 
 pub(super) fn handle_pdd_record_signoff(
@@ -132,7 +147,7 @@ pub(super) async fn handle_run_visual_qa(
     let role = broker.member_role(actor).map_err(|e| e.to_string())?;
     if !is_independent_qa_role(role) {
         return Err(format!(
-            "role '{}' cannot run visual QA for the completion gate; a qa, visual-critic, tester, reviewer, seam-reviewer, formal-verifier or challenger must run it",
+            "role '{}' cannot run visual QA for the completion gate; an independent qa, visual-critic, reviewer, or formal-verifier must run it",
             role.as_str()
         ));
     }
@@ -175,7 +190,7 @@ pub(super) async fn handle_run_visual_qa(
     };
 
     let mut options = InteractiveQaOptions::new(url, out_dir.clone());
-    options.cwd = Some(target_cwd);
+    options.cwd = Some(target_cwd.clone());
     options.start_command = args
         .get("start_command")
         .and_then(Value::as_str)
@@ -190,9 +205,16 @@ pub(super) async fn handle_run_visual_qa(
         .await
         .map_err(|e| e.to_string())?;
     let passed = report.status == VisualQaStatus::Pass;
-    let smoke_passed =
-        !report.api_results.is_empty() && report.api_results.iter().all(|r| r.passed);
-    broker.record_visual_qa_outcome(passed, report.screenshot_flags.clone(), smoke_passed);
+    let commit_sha = git::head_sha(&target_cwd)
+        .ok()
+        .or_else(|| broker.current_head_sha());
+    broker.record_visual_qa_outcome_by(
+        commit_sha,
+        actor.clone(),
+        role,
+        passed,
+        report.screenshot_flags.clone(),
+    );
 
     Ok(json!({
         "url": report.url,
@@ -208,48 +230,37 @@ pub(super) async fn handle_run_visual_qa(
 pub(super) fn pdd_tool_descriptor() -> Value {
     json!({
         "name": "pdd",
-        "description": "PDD spec lock, L1-L3 verification stack, and independent QA sign-off (submit_spec, approve_invariants, assign_builder, lock_spec, withdraw_spec, record_verification, record_signoff, status). `submit_spec` needs `test_command` (the command that runs the spec's tests, e.g. `cargo test --test auth_spec`) unless the tier is `none`, plus `build_command` when the project has a build step. Calling `submit_spec` on an existing unlocked `spec_id` revises it in place (clearing any prior `sign_off`); `supersedes` atomically removes prior unlocked drafts; `withdraw_spec` removes an unlocked draft. Locked specs are immutable and cannot be modified, superseded, or withdrawn. A spec locks once an independent reviewer approves its invariants (`approve_invariants` records the caller as approver; the spec author, builder and coordinator cannot approve) and, at `lock_spec`, the harness runs the commands in the author's workspace at that commit: the build must pass and the tests must FAIL, or the lock is refused as hollow. `record_verification` with `l1:\"pass\"` runs the same commands where the built work is (the workspace of `member` if given, else of the spec's one assigned builder, else the caller's): both must exit 0 or the pass is refused. `mutation_kill_rate_pct` is only checked when the project opts into mutation testing. Whole-run `record_signoff` on Contract, Stateful, or Formal proof tiers requires at least one executed Step-4 blast-radius safety proof (`safety_proofs` entry with `proof_step: 4` and `exit_code: 0`).",
+        "description": "PDD specification lifecycle (submit_spec, approve_invariants, assign_builder, lock_spec, withdraw_spec, status). Use the `verify` tool for verification status, running spec tests (`run_spec_tests`), blast-radius proofs (`record_blast_radius`), and QA sign-offs (`record_signoff`). `submit_spec` needs `test_command` (e.g. `cargo test --test auth_spec`) unless the preset is `fast`, plus `build_command` when the project has a build step. Calling `submit_spec` on an existing unlocked `spec_id` revises it in place (clearing any prior `sign_off`); `supersedes` atomically removes prior unlocked drafts; `withdraw_spec` removes an unlocked draft. Locked specs are immutable. A spec locks once an independent reviewer approves its invariants (`approve_invariants` records the caller as approver; the spec author, builder and coordinator cannot approve) and, at `lock_spec`, the harness runs the commands in the author's workspace at that commit: the build must pass and the tests must FAIL, or the lock is refused as hollow.",
         "inputSchema": {
             "type": "object",
             "required": ["action"],
             "properties": {
-                "action": { "type": "string", "enum": ["submit_spec", "approve_invariants", "assign_builder", "lock_spec", "withdraw_spec", "record_verification", "record_signoff", "status"] },
+                "action": { "type": "string", "enum": ["submit_spec", "approve_invariants", "assign_builder", "lock_spec", "withdraw_spec", "status"] },
                 "spec_id": { "type": "string" },
-                "evidence": { "type": "string" },
                 "builder": { "type": "string" },
-                "member": { "type": "string", "description": "record_verification: worker whose workspace holds the built work; defaults to the spec's one assigned builder, else you. record_signoff: the builder you reviewed; the harness reads its HEAD and, when it has its own worktree, refuses an approval with uncommitted changes and runs the full check there. Needed when the run has several builders, unless you sign the whole run. An approval then runs the merge queue, and the result's `merge` says whether that builder was merged, waits on other tickets, or why it did not merge." },
-                "whole_run": { "type": "boolean", "description": "record_signoff: sign the whole run at the repository root's HEAD, however many builders there are. Only a verifier on no ticket (or on a run with one ticket) may." },
                 "commit_sha": { "type": "string" },
                 "invariants": { "type": "array", "items": { "type": "string" } },
                 "locked_paths": { "type": "array", "items": { "type": "string" } },
                 "supersedes": { "type": "array", "items": { "type": "string" }, "description": "submit_spec: optional spec_id(s) of prior unlocked draft specs superseded and atomically removed by this submission (locked specs can never be superseded)." },
-                "tier": { "type": "string" },
+                "tier": { "type": "string", "description": "Verification preset (`fast`, `standard`, or `formal`)." },
                 "test_command": { "type": "string", "description": "submit_spec: shell command that runs the spec's tests; must fail at lock, before implementation." },
-                "build_command": { "type": "string", "description": "submit_spec: optional shell command that builds the spec and outlines; must pass at lock." },
-                "l1": { "type": "string", "enum": ["pending", "pass", "fail", "not_applicable"] },
-                "l2": { "type": "string", "enum": ["pending", "pass", "fail", "not_applicable"] },
-                "l3": { "type": "string", "enum": ["pending", "pass", "fail", "not_applicable"] },
-                "mutation_kill_rate_pct": { "type": "integer", "minimum": 0, "maximum": 100 },
-                "approved": { "type": "boolean" },
-                "summary": { "type": "string" },
-                "checks_run": { "type": "array", "items": { "type": "string" } },
-                "safety_proofs": safety_proofs_schema()
+                "build_command": { "type": "string", "description": "submit_spec: optional shell command that builds the spec and outlines; must pass at lock." }
             }
         }
     })
 }
 
-fn safety_proofs_schema() -> Value {
+pub(super) fn safety_proofs_schema() -> Value {
     json!({
         "type": "array",
-        "description": "record_signoff: executed blast-radius safety proofs (Contract/Stateful/Formal whole-run approval requires at least one Step-4 proof with exit_code 0).",
+        "description": "Executed blast-radius safety proofs (Standard/Formal runs require at least one Step-4 proof with exit_code 0 on HEAD).",
         "items": {
             "type": "object",
             "required": ["surface", "safety_fact", "proof_step", "command", "exit_code", "observed"],
             "properties": {
                 "surface": { "type": "string", "description": "System surface or boundary proved." },
                 "safety_fact": { "type": "string", "description": "Concrete safety fact or invariant verified." },
-                "proof_step": { "type": "integer", "minimum": 1, "maximum": 4, "description": "Blast-radius proof step (1..=4; Step 4 required on Contract/Stateful/Formal whole-run approval)." },
+                "proof_step": { "type": "integer", "minimum": 1, "maximum": 4, "description": "Blast-radius proof step (1..=4; Step 4 required on Standard/Formal runs)." },
                 "command": { "type": "string", "description": "Exact command executed to prove the safety fact." },
                 "exit_code": { "type": "integer", "description": "Observed process exit code (0 for passing proof)." },
                 "observed": { "type": "string", "description": "Observed output or verification evidence." }
@@ -261,7 +272,7 @@ fn safety_proofs_schema() -> Value {
 pub(super) fn run_visual_qa_tool_descriptor() -> Value {
     json!({
         "name": "run_visual_qa",
-        "description": "Run Full-Scope Interactive + Visual + Live-App QA in headless Playwright Chromium across desktop (1440x900) and mobile (390x844) light/dark views, with optional worktree targeting (`member`), app boot (`start_command`), scripted UI `steps`, and HTTP `api_checks`. Fails on console/page/network 4xx-5xx errors, broken images, overflow, CLS > 0.05, or failed steps/APIs. Only an independent checker (qa, visual-critic, tester, reviewer, seam-reviewer, formal-verifier or challenger) may run it; the coordinator, builders and spec authors are refused.",
+        "description": "Run Full-Scope Interactive + Visual + Live-App QA in headless Playwright Chromium across desktop (1440x900) and mobile (390x844) light/dark views, with optional worktree targeting (`member`), app boot (`start_command`), scripted UI `steps`, and HTTP `api_checks`. Fails on console/page/network 4xx-5xx errors, broken images, overflow, CLS > 0.05, or failed steps/APIs. Only an independent verifier (qa, visual-critic, reviewer, or formal-verifier) may run it; the coordinator, builders and spec authors are refused.",
         "inputSchema": {
             "type": "object",
             "required": ["url"],

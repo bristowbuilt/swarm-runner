@@ -219,16 +219,14 @@ fn derive_active_stage(
     if has_active_reviewer {
         return "reviewing";
     }
-    let has_active_builder = members.iter().any(|m| {
-        matches!(m.role, RoleId::Builder | RoleId::Tester)
-            && m.state == crate::core::types::MemberState::Working
-    });
+    let has_active_builder = members
+        .iter()
+        .any(|m| m.role == RoleId::Builder && m.state == crate::core::types::MemberState::Working);
     if has_active_builder {
         return "building";
     }
     let has_spec_worker = members.iter().any(|m| {
-        matches!(m.role, RoleId::SpecAuthor | RoleId::SpecChallenger)
-            && m.state != crate::core::types::MemberState::Killed
+        m.role == RoleId::SpecAuthor && m.state != crate::core::types::MemberState::Killed
     });
     if has_spec_worker || specs.iter().any(|s| !s.is_locked()) {
         return "spec";
@@ -241,10 +239,7 @@ fn derive_active_stage(
     }) {
         return "reviewing";
     }
-    if members
-        .iter()
-        .any(|m| matches!(m.role, RoleId::Builder | RoleId::Tester))
-    {
+    if members.iter().any(|m| m.role == RoleId::Builder) {
         return "building";
     }
     "planning"
@@ -574,7 +569,7 @@ mod tests {
                 .join(".swarm/runs/run-spawn-paused")
                 .to_string_lossy()
                 .into_owned(),
-            proof_tier: ProofTier::Stateful,
+            proof_tier: ProofTier::Standard,
             workflow_mode: WorkflowMode::Standard,
             status: "paused".to_owned(),
             started_at_utc: Utc::now().to_rfc3339(),

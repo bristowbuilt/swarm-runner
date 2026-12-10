@@ -74,21 +74,14 @@ fn broker_in_mode(tmp: &TempDir, mode: WorkflowMode) -> SwarmBroker {
 
 #[test]
 fn mode_table_lists_roles_and_gates_per_mode() {
-    use RoleId::{
-        Builder, Challenger, FormalVerifier, Helper, Qa, Reviewer, Scout, SeamReviewer, SpecAuthor,
-        SpecChallenger, Tester, VisualCritic,
-    };
+    use RoleId::{Builder, FormalVerifier, Helper, Qa, Reviewer, Scout, SpecAuthor, VisualCritic};
     assert_eq!(
         WorkflowMode::Standard.allowed_roles(),
         &[
             Scout,
             SpecAuthor,
-            SpecChallenger,
             Builder,
-            Tester,
             Reviewer,
-            SeamReviewer,
-            Challenger,
             VisualCritic,
             Qa,
             FormalVerifier,
@@ -125,19 +118,14 @@ fn campaign_goal_names_only_roles_and_steps_the_mode_has() {
                 locked_decisions: Vec::new(),
                 channel: format!("t{}", i + 1),
                 spec_id: format!("spec-{i}"),
-                proof_tier: ProofTier::None,
+                proof_tier: ProofTier::Fast,
                 workflow_mode: *mode,
                 depends_on: Vec::new(),
             })
             .collect();
         compose_campaign_goal("Batch", &tickets)
     };
-    let spec_words = [
-        "@spec-challenger",
-        "@seam-reviewer",
-        "PDD verification",
-        "`spec` ->",
-    ];
+    let spec_words = ["audits that ticket's spec", "PDD verification", "`spec` ->"];
 
     for mode in [WorkflowMode::QuickFix, WorkflowMode::DesignIteration] {
         let goal = goal_for([mode, mode]);
@@ -210,7 +198,7 @@ fn design_iteration_refuses_spec_author_without_side_effects_and_allows_builder(
 fn quick_fix_done_passes_without_spec_once_check_and_signoff_exist() {
     let tmp = TempDir::new().expect("tempdir");
     let broker = broker_in_mode(&tmp, WorkflowMode::QuickFix);
-    broker.set_proof_tier(ProofTier::Stateful).expect("tier");
+    broker.set_proof_tier(ProofTier::Standard).expect("tier");
     let coord = MemberName::coordinator();
     for (name, role) in [("builder-1", RoleId::Builder), ("rev-1", RoleId::Reviewer)] {
         broker
@@ -348,7 +336,7 @@ async fn mcp_add_rejects_unknown_or_missing_role() {
         let resp = rpc(&client, &url, &coord_token, "swarm", args).await;
         assert_eq!(resp["result"]["isError"], true, "{resp}");
         assert!(
-            resp.to_string().contains("spec-author, spec-challenger"),
+            resp.to_string().contains("spec-author, builder, reviewer"),
             "{resp}"
         );
     }
@@ -424,7 +412,7 @@ async fn campaign_runs_in_shared_ticket_mode_else_standard() {
                     &format!("Ticket {i}"),
                     &format!("Do thing {i}"),
                     &[],
-                    ProofTier::Stateful,
+                    ProofTier::Standard,
                 )
                 .expect("brief");
             hub.set_brief_workflow_mode(&reg.id, &b.id, mode)
@@ -474,7 +462,7 @@ async fn propose_brief_rejects_unknown_tier_and_mode() {
     for (args, expect) in [
         (
             json!({ "title": "T", "goal": "G", "proof_tier": "bogus" }),
-            "stateful, formal, contract, or none",
+            "fast, standard, or formal",
         ),
         (
             json!({ "title": "T", "goal": "G", "workflow_mode": "bogus" }),

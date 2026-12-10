@@ -152,7 +152,7 @@ pub fn validate_owned_paths(paths: &[String]) -> Result<(), CoreError> {
 /// Returns `true` iff `role` edits repository files and must run in an isolated git worktree
 /// unless the owner explicitly consents to `workspace: "inherit"`.
 pub const fn role_requires_worktree(role: RoleId) -> bool {
-    matches!(role, RoleId::Builder | RoleId::Tester)
+    matches!(role, RoleId::Builder)
 }
 
 /// Enforces that builder/tester roles never silently fall back to `WorkspaceMode::Inherit` in a

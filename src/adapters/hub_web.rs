@@ -1337,7 +1337,7 @@ mod tests {
                 &format!("Ticket {i}"),
                 &format!("Goal {i}"),
                 &[],
-                ProofTier::Stateful,
+                ProofTier::Standard,
             )?);
         }
         let dismissed = hub.create_brief_proposal(
@@ -1345,7 +1345,7 @@ mod tests {
             "Dismissed",
             "Do not launch",
             &[],
-            ProofTier::Contract,
+            ProofTier::Standard,
         )?;
         hub.dismiss_brief(&reg.id, &dismissed.id)?;
 

@@ -17,26 +17,16 @@ pub const fn principle_names_for_role(
     workflow_mode: WorkflowMode,
     proof_tier: ProofTier,
 ) -> &'static [&'static str] {
-    if matches!(workflow_mode, WorkflowMode::QuickFix) || matches!(proof_tier, ProofTier::None) {
+    if matches!(workflow_mode, WorkflowMode::QuickFix) || matches!(proof_tier, ProofTier::Fast) {
         return &[];
     }
     match role {
         RoleId::Scout | RoleId::Mechanic | RoleId::Helper => &[],
         RoleId::Coordinator | RoleId::Qa | RoleId::VisualCritic => {
-            if matches!(proof_tier, ProofTier::Stateful | ProofTier::Formal) {
-                &["prove-it-works", "verification-lever"]
-            } else {
-                &["prove-it-works"]
-            }
+            &["prove-it-works", "verification-lever"]
         }
-        RoleId::Builder | RoleId::Tester | RoleId::SpecAuthor => {
-            &["prove-it-works", "build-the-lever"]
-        }
-        RoleId::SeamReviewer
-        | RoleId::Reviewer
-        | RoleId::Challenger
-        | RoleId::SpecChallenger
-        | RoleId::FormalVerifier => &["prove-it-works", "blast-radius"],
+        RoleId::Builder | RoleId::SpecAuthor => &["prove-it-works", "build-the-lever"],
+        RoleId::Reviewer | RoleId::FormalVerifier => &["prove-it-works", "blast-radius"],
     }
 }
 
@@ -219,7 +209,7 @@ mod tests {
         compose_worker_prompt(&PromptInputs {
             member_name: &name,
             role,
-            proof_tier: ProofTier::None,
+            proof_tier: ProofTier::Fast,
             workflow_mode: WorkflowMode::Standard,
             role_persona: "persona",
             profile_hints: &[],
@@ -241,10 +231,10 @@ mod tests {
     }
 
     #[test]
-    fn principle_routing_excludes_quick_fix_none_and_scout() {
+    fn principle_routing_excludes_quick_fix_fast_and_scout() {
         let empty: &[&str] = &[];
         assert_eq!(
-            principle_names_for_role(RoleId::Builder, WorkflowMode::QuickFix, ProofTier::Stateful),
+            principle_names_for_role(RoleId::Builder, WorkflowMode::QuickFix, ProofTier::Standard),
             empty
         );
         assert_eq!(
@@ -252,7 +242,7 @@ mod tests {
             empty
         );
         assert_eq!(
-            principle_names_for_role(RoleId::Builder, WorkflowMode::Standard, ProofTier::None),
+            principle_names_for_role(RoleId::Builder, WorkflowMode::Standard, ProofTier::Fast),
             empty
         );
         assert_eq!(
@@ -263,12 +253,12 @@ mod tests {
             principle_names_for_role(
                 RoleId::Mechanic,
                 WorkflowMode::Standard,
-                ProofTier::Stateful
+                ProofTier::Standard
             ),
             empty
         );
         assert_eq!(
-            principle_names_for_role(RoleId::Helper, WorkflowMode::Standard, ProofTier::Stateful),
+            principle_names_for_role(RoleId::Helper, WorkflowMode::Standard, ProofTier::Standard),
             empty
         );
     }
@@ -276,14 +266,14 @@ mod tests {
     #[test]
     fn principle_routing_assigns_targeted_sets_per_role() {
         assert_eq!(
-            principle_names_for_role(RoleId::Builder, WorkflowMode::Standard, ProofTier::Contract),
+            principle_names_for_role(RoleId::Builder, WorkflowMode::Standard, ProofTier::Standard),
             &["prove-it-works", "build-the-lever"]
         );
         assert_eq!(
             principle_names_for_role(
-                RoleId::SeamReviewer,
+                RoleId::Reviewer,
                 WorkflowMode::Standard,
-                ProofTier::Stateful
+                ProofTier::Standard
             ),
             &["prove-it-works", "blast-radius"]
         );
@@ -296,11 +286,7 @@ mod tests {
             &["prove-it-works", "blast-radius"]
         );
         assert_eq!(
-            principle_names_for_role(RoleId::Qa, WorkflowMode::Standard, ProofTier::Contract),
-            &["prove-it-works"]
-        );
-        assert_eq!(
-            principle_names_for_role(RoleId::Qa, WorkflowMode::Standard, ProofTier::Stateful),
+            principle_names_for_role(RoleId::Qa, WorkflowMode::Standard, ProofTier::Standard),
             &["prove-it-works", "verification-lever"]
         );
         assert_eq!(
@@ -323,7 +309,7 @@ mod tests {
         let builder = compose_worker_prompt(&PromptInputs {
             member_name: &name,
             role: RoleId::Builder,
-            proof_tier: ProofTier::Stateful,
+            proof_tier: ProofTier::Standard,
             workflow_mode: WorkflowMode::Standard,
             role_persona: "persona",
             profile_hints: &profile,
@@ -342,7 +328,7 @@ mod tests {
         let scout = compose_worker_prompt(&PromptInputs {
             member_name: &name,
             role: RoleId::Scout,
-            proof_tier: ProofTier::Stateful,
+            proof_tier: ProofTier::Standard,
             workflow_mode: WorkflowMode::Standard,
             role_persona: "persona",
             profile_hints: &profile,

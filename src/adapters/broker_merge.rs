@@ -398,7 +398,7 @@ fn queued_from(
         });
         out.push(Queued {
             approved: latest_word(ledger, tips, Some(&m.name), Some(&sha))
-                .is_some_and(|w| w.approved),
+                .is_some_and(|w| w.passed),
             name: m.name,
             channel: m.channels.first().map(|c| c.as_str().to_owned()),
             ticket: ticket.map(|t| t.id.clone()),
@@ -443,8 +443,7 @@ pub(super) fn ticket_merged(
 ) -> bool {
     let landed = |t: &BuilderTip| {
         t.merged
-            && latest_word(ledger, tips, Some(&t.name), t.tip.as_deref())
-                .is_some_and(|w| w.approved)
+            && latest_word(ledger, tips, Some(&t.name), t.tip.as_deref()).is_some_and(|w| w.passed)
     };
     let mine = || tips.iter().filter(|t| ticket.builders.contains(&t.name));
     mine().any(landed) && mine().all(|t| !t.live || landed(t))

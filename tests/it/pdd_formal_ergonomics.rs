@@ -47,7 +47,7 @@ use swarm_runner::core::formal::{
     TlcParsedStats, bounded_summary_mermaid_statechart, count_mermaid_arrows,
     format_formal_failure, parse_report_distinct_states,
 };
-use swarm_runner::core::pdd::{LayerStatus, PddSpec};
+use swarm_runner::core::pdd::PddSpec;
 #[cfg(unix)]
 use swarm_runner::core::providers::ModelsConfig;
 use swarm_runner::core::types::{MemberName, ProofTier, RoleId, WorkflowMode, WorkspaceMode};
@@ -406,7 +406,7 @@ async fn verify_pack_parses_steps_array_and_packs_document_contracts() {
             && fv.contains("500")
     );
     assert!(
-        coord.contains("seam-reviewer")
+        coord.contains("role: \"reviewer\"")
             && coord.contains("formal-verifier")
             && coord.contains("Never assign `.swarm/formal/**` to `@builder`")
     );
@@ -436,12 +436,12 @@ async fn pdd_unlocked_revision_supersedes_withdraw_and_locked_immutability_acros
 
     let (broker, _) = SwarmBroker::open_for_hub(repo.clone(), run_dir.clone(), &hub).unwrap();
     broker.set_workflow_mode(WorkflowMode::Standard).unwrap();
-    broker.set_proof_tier(ProofTier::Stateful).unwrap();
+    broker.set_proof_tier(ProofTier::Standard).unwrap();
     for (name, role, ws) in [
         ("spec-author", RoleId::SpecAuthor, WorkspaceMode::Inherit),
         ("reviewer", RoleId::Reviewer, WorkspaceMode::Inherit),
         ("builder-1", RoleId::Builder, WorkspaceMode::Share),
-        ("seam-rev", RoleId::SeamReviewer, WorkspaceMode::Inherit),
+        ("seam-rev", RoleId::Reviewer, WorkspaceMode::Inherit),
     ] {
         add_worker(&broker, name, role, ws);
     }
@@ -723,14 +723,13 @@ async fn pdd_unlocked_revision_supersedes_withdraw_and_locked_immutability_acros
 
 #[test]
 fn completion_gate_remediation_hints_name_formal_verifier_seam_reviewer_and_withdraw() {
-    let mut unlocked = PddSpec::new(
+    let unlocked = PddSpec::new(
         "draft-1".to_owned(),
         ProofTier::Formal,
         MemberName::parse_any("spec-author").unwrap(),
         vec!["law".to_owned()],
         vec![],
     );
-    unlocked.verification.l1_invariants = LayerStatus::Pass;
     let specs = [unlocked];
     let ledger = VerificationLedger::default();
     let builders: [BuilderTip; 0] = [];
@@ -746,6 +745,7 @@ fn completion_gate_remediation_hints_name_formal_verifier_seam_reviewer_and_with
         ledger: &ledger,
         frontend_ui_active: false,
         ui_files_changed: false,
+        formal_files_changed: false,
         override_reason: None,
         min_mutation_kill_rate: None,
         unreviewed_commits: &[],
@@ -777,7 +777,7 @@ fn pdd_trims_and_rejects_blank_spec_id() {
     init_repo(&repo);
     let (broker, _) = SwarmBroker::open_for_hub(repo, run_dir, &hub).unwrap();
     broker.set_workflow_mode(WorkflowMode::Standard).unwrap();
-    broker.set_proof_tier(ProofTier::Stateful).unwrap();
+    broker.set_proof_tier(ProofTier::Standard).unwrap();
     add_worker(
         &broker,
         "spec-author",
@@ -855,7 +855,7 @@ fn lock_pdd_spec_rejects_mid_flight_in_place_revision() {
     init_repo(&repo);
     let (broker, _) = SwarmBroker::open_for_hub(repo, run_dir, &hub).unwrap();
     broker.set_workflow_mode(WorkflowMode::Standard).unwrap();
-    broker.set_proof_tier(ProofTier::Stateful).unwrap();
+    broker.set_proof_tier(ProofTier::Standard).unwrap();
     add_worker(
         &broker,
         "spec-author",

@@ -82,23 +82,16 @@ impl fmt::Display for ReasoningEffort {
 /// Smart default reasoning effort by swarm role:
 /// - Lighter (`low`) for fast routing/coordination (`coordinator`, `mechanic`, `helper`)
 /// - Balanced (`medium`) for read-only scouting and iterative QA/visual loops (`scout`,
-///   `visual-critic`, `qa`, `tester`, challengers)
-/// - Deeper (`high`) for high-leverage architecture, specs, implementation, and review
-///   (`spec-author`, `reviewer`, `seam-reviewer`, `builder`).
+///   `visual-critic`, `qa`)
+/// - Deeper (`high`) for high-leverage architecture, specs, implementation, review, and formal checks
+///   (`spec-author`, `reviewer`, `builder`, `formal-verifier`).
 pub const fn default_reasoning_effort_for_role(role: RoleId) -> ReasoningEffort {
     match role {
         RoleId::Coordinator | RoleId::Mechanic | RoleId::Helper => ReasoningEffort::Low,
-        RoleId::Scout
-        | RoleId::VisualCritic
-        | RoleId::Qa
-        | RoleId::Tester
-        | RoleId::SpecChallenger
-        | RoleId::Challenger => ReasoningEffort::Medium,
-        RoleId::SpecAuthor
-        | RoleId::Reviewer
-        | RoleId::SeamReviewer
-        | RoleId::Builder
-        | RoleId::FormalVerifier => ReasoningEffort::High,
+        RoleId::Scout | RoleId::VisualCritic | RoleId::Qa => ReasoningEffort::Medium,
+        RoleId::SpecAuthor | RoleId::Reviewer | RoleId::Builder | RoleId::FormalVerifier => {
+            ReasoningEffort::High
+        }
     }
 }
 

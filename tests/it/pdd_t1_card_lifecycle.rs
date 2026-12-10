@@ -633,7 +633,7 @@ async fn inv_t1_3_t1_4_http_dismiss_interview_and_brief_lifecycle_and_guards() {
             "Disposable Brief",
             "Goal to dismiss",
             &["Decision 1".to_owned()],
-            ProofTier::Contract,
+            ProofTier::Standard,
         )
         .expect("create pending brief");
     let _ = drain_events(&mut events_rx);
@@ -689,7 +689,7 @@ async fn inv_t1_3_t1_4_http_dismiss_interview_and_brief_lifecycle_and_guards() {
             "Launched Brief",
             "Goal to launch and protect",
             &["Keep invariants".to_owned()],
-            ProofTier::Stateful,
+            ProofTier::Standard,
         )
         .expect("create launch brief");
     let launch_resp = h
@@ -990,7 +990,7 @@ async fn inv_t1_5_auto_supersede_prior_pending_interviews_across_all_three_trigg
             "Direct Brief",
             "Direct brief goal",
             &[],
-            ProofTier::Contract,
+            ProofTier::Standard,
         )
         .expect("direct brief");
     assert_eq!(
@@ -1092,7 +1092,7 @@ async fn inv_t1_6_advisor_mcp_dismiss_card_tool() {
             "MCP Dismiss Brief",
             "Temporary brief",
             &[],
-            ProofTier::Contract,
+            ProofTier::Standard,
         )
         .expect("brief");
     let res_brief = call_advisor_mcp(
@@ -1161,7 +1161,7 @@ async fn inv_t1_6_advisor_mcp_dismiss_card_tool() {
             "Launched MCP Brief",
             "Live run goal",
             &[],
-            ProofTier::Stateful,
+            ProofTier::Standard,
         )
         .expect("launched");
     let _ = h

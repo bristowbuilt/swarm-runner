@@ -15,7 +15,7 @@ pub use campaign_append::{
 use crate::core::advisor::BriefProposal;
 use crate::core::error::CoreError;
 use crate::core::ticket::Ticket;
-use crate::core::types::{ChannelName, ProofTier, RoleId, WorkflowMode};
+use crate::core::types::{ChannelName, ProofTier, WorkflowMode};
 
 /// Minimum number of briefs required to form a Batch campaign.
 pub const MIN_CAMPAIGN_TICKETS: usize = 1;
@@ -173,7 +173,7 @@ pub fn validate_and_build_campaign(
 
     let proof_tier = briefs
         .iter()
-        .fold(ProofTier::None, |acc, brief| acc.max(brief.proof_tier));
+        .fold(ProofTier::Fast, |acc, brief| acc.max(brief.proof_tier));
 
     let mut tickets = Vec::with_capacity(briefs.len());
     for (idx, brief) in briefs.iter().enumerate() {
@@ -282,7 +282,7 @@ pub fn compose_campaign_goal(title: &str, tickets: &[CampaignTicket]) -> String 
 
     let (rule2, rule3) = if specs {
         (
-            "2. Keep each ticket's posts in its channel (`#t1-...` to `#tn-...`). Add one `@reviewer` per ticket with the same `ticket`: it audits that ticket's spec, which locks once it approves (a `@spec-challenger` is optional and never holds up the lock), and it signs off only that ticket's builders.",
+            "2. Keep each ticket's posts in its channel (`#t1-...` to `#tn-...`). Add one `@reviewer` per ticket with the same `ticket`: it audits that ticket's spec (which locks once approved) and reviews/signs off that ticket's builders.",
             "3. Keep the `tracks` in `plan.json` current as tickets move through `spec` -> `signoff` -> `building` -> `reviewing` -> `merged` or `blocked`.",
         )
     } else {
@@ -292,16 +292,10 @@ pub fn compose_campaign_goal(title: &str, tickets: &[CampaignTicket]) -> String 
         )
     };
     let rule5 = if tickets.len() >= 2 {
-        let auditor = if mode.allowed_roles().contains(&RoleId::SeamReviewer) {
-            "@seam-reviewer"
-        } else {
-            "@reviewer"
-        };
-        format!(
-            "5. Once every ticket is merged, add one `{auditor}` + `@qa` audit of the whole campaign over `base..HEAD` (no `ticket`; they sign with `whole_run:true`), then run `run_check{{mode:\"full\"}}` on the final HEAD before the final `[done]`. The broker refuses `[done]` without that whole-run approval at HEAD."
-        )
+        "5. Once every ticket is merged, add one `@reviewer` + `@qa` audit of the whole campaign over `base..HEAD` (no `ticket`; `@reviewer` records `verify{action:\"record_blast_radius\", whole_run:true}` and `verify{action:\"record_signoff\", whole_run:true}`), then run `run_check{mode:\"full\"}` on the final HEAD before the final `[done]`. The broker refuses `[done]` without that whole-run approval at HEAD."
+            .to_owned()
     } else {
-        "5. Once the ticket is approved and merged, confirm `run_check{mode:\"full\"}` passes on the final HEAD before the final `[done]` (no extra whole-run review is needed unless another ticket is added mid-run)."
+        "5. Once the ticket is approved and merged, ensure `@reviewer` records the Step-4 blast-radius proof (`verify{action:\"record_blast_radius\"}`) and confirm `run_check{mode:\"full\"}` passes on the final HEAD before the final `[done]` (no extra whole-run review is needed unless another ticket is added mid-run)."
             .to_owned()
     };
     let _ = writeln!(
@@ -419,12 +413,7 @@ fn slugify_ascii(input: &str, max_len: usize) -> String {
 }
 
 const fn proof_tier_label(tier: ProofTier) -> &'static str {
-    match tier {
-        ProofTier::None => "none",
-        ProofTier::Contract => "contract",
-        ProofTier::Stateful => "stateful",
-        ProofTier::Formal => "formal",
-    }
+    tier.as_str()
 }
 
 #[cfg(test)]
@@ -450,9 +439,9 @@ mod tests {
     fn validates_dag_slugs_bounds_and_solo_rules() -> Result<(), CoreError> {
         let empty = BTreeMap::new();
         let briefs = [
-            sample_brief("b1", "!!! ???", "Core", ProofTier::Contract),
+            sample_brief("b1", "!!! ???", "Core", ProofTier::Standard),
             sample_brief("b2", "API Routes & Auth", "Routes", ProofTier::Formal),
-            sample_brief("b3", "API Routes & Auth", "UI", ProofTier::None),
+            sample_brief("b3", "API Routes & Auth", "UI", ProofTier::Fast),
         ];
         let deps = BTreeMap::from([
             ("b2".into(), vec!["b1".into()]),
@@ -470,7 +459,7 @@ mod tests {
         assert_eq!(c.composed_goal, compose_campaign_goal(&c.title, &c.tickets));
 
         let solo = validate_and_build_campaign(
-            &[sample_brief("b1", "  Solo  ", "Goal", ProofTier::Contract)],
+            &[sample_brief("b1", "  Solo  ", "Goal", ProofTier::Standard)],
             None,
             &empty,
         )?;

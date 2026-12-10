@@ -13,7 +13,7 @@ use crate::adapters::broker::{BrokerError, MergeReport, SwarmBroker};
 use crate::adapters::git;
 use crate::core::board::{BoardPost, MemberRecord, StallDiagnosis, StallReport};
 use crate::core::completion::{
-    BuilderTip, QaSignOff, VerificationLedger, approved_commits, is_independent_qa_role,
+    BuilderTip, ProofRecord, VerificationLedger, approved_commits, is_independent_qa_role,
     latest_word,
 };
 use crate::core::escalation::{EscalationStatus, SwarmEscalation};
@@ -267,11 +267,10 @@ impl SwarmBroker {
             MergeReport::default()
         };
         let whole_run_landed =
-            run.live && ledger.qa_sign_offs.iter().any(|s| s.builder.is_none()) && {
+            run.live && ledger.sign_offs().any(|s| s.signoff_builder().is_none()) && {
                 let head = is_git.then(|| git::head_sha(root).ok()).flatten();
                 (!is_git || head.is_some())
-                    && latest_word(&ledger, &tips, None, head.as_deref())
-                        .is_some_and(|w| w.approved)
+                    && latest_word(&ledger, &tips, None, head.as_deref()).is_some_and(|w| w.passed)
             };
         let landed = if !run.live && is_git {
             approved_commits(&ledger, &tips)
@@ -518,7 +517,7 @@ impl Facts {
                 } else {
                     self.latest_word_on(Some(&m.name))
                 }
-                .map(|w| w.approved);
+                .map(|w| w.passed);
                 BuilderFacts {
                     working: live && m.state == MemberState::Working,
                     // A tip that cannot be read is no evidence of work.
@@ -531,8 +530,8 @@ impl Facts {
         StageFacts {
             merged: self.landed(t, on),
             builders,
-            tester_working: working(&|r| r == RoleId::Tester),
-            reviewer_working: working(&|r| r != RoleId::Tester && is_independent_qa_role(r)),
+            tester_working: working(&|r| matches!(r, RoleId::SpecAuthor | RoleId::Qa)),
+            reviewer_working: working(&is_independent_qa_role),
         }
     }
 
@@ -556,8 +555,8 @@ impl Facts {
     /// and every one not killed, has a latest word that approves a commit in the root's history;
     /// or the latest whole-run word approves one. Outside git an approval names no commit.
     fn approved_in_root(&self, on: &[&MemberRecord]) -> bool {
-        let in_root = |s: &QaSignOff| {
-            s.approved
+        let in_root = |s: &ProofRecord| {
+            s.passed
                 && match &s.commit_sha {
                     Some(c) => self.landed.contains(c),
                     None => !self.is_git,
@@ -573,11 +572,12 @@ impl Facts {
     }
 
     /// The latest independent word on `builder` (`None`: on the whole run), on any commit.
-    fn latest_word_on(&self, builder: Option<&MemberName>) -> Option<&QaSignOff> {
-        self.ledger.qa_sign_offs.iter().rev().find(|s| {
-            s.builder.as_ref() == builder
-                && is_independent_qa_role(s.role)
-                && !self.tips.iter().any(|b| b.name == s.verifier)
+    fn latest_word_on(&self, builder: Option<&MemberName>) -> Option<&ProofRecord> {
+        self.ledger.proofs.iter().rev().find(|s| {
+            s.kind == crate::core::completion::ProofKind::ReviewSignOff
+                && s.signoff_builder() == builder
+                && is_independent_qa_role(s.runner_role)
+                && !self.tips.iter().any(|b| b.name == s.runner)
         })
     }
 
@@ -680,10 +680,8 @@ impl Facts {
             return working;
         }
         match stage {
-            Stage::WritingChecks => pick(&|m| m.role == RoleId::Tester),
-            Stage::InReview => {
-                pick(&|m| m.role != RoleId::Tester && is_independent_qa_role(m.role))
-            }
+            Stage::WritingChecks => pick(&|m| matches!(m.role, RoleId::SpecAuthor | RoleId::Qa)),
+            Stage::InReview => pick(&|m| is_independent_qa_role(m.role)),
             Stage::Merging => vec![MemberName::coordinator()],
             _ => pick(&|m| m.role == RoleId::Builder),
         }
@@ -717,8 +715,8 @@ impl Facts {
         };
         match stage {
             Stage::ReadingCode => None,
-            // Since the test writer's first post.
-            Stage::WritingChecks => first_by(RoleId::Tester),
+            // Since the spec/test author's first post.
+            Stage::WritingChecks => first_by(RoleId::SpecAuthor).or_else(|| first_by(RoleId::Qa)),
             // Since the latest request for changes, else the builder's first post.
             Stage::Building => self
                 .latest_word_at(on, false)
@@ -735,25 +733,25 @@ impl Facts {
     /// has one standing. Otherwise the whole run's approval finished it. A final review of a
     /// batch comes after its tickets were done, and must not make each look as long as the run.
     fn done_at(&self, on: &[&MemberRecord]) -> Option<DateTime<Utc>> {
-        let time = |w: &QaSignOff| parse_time(&w.recorded_at_utc);
+        let time = |w: &ProofRecord| parse_time(&w.recorded_at_utc);
         // The last word on each of the ticket's builders still on the team.
         let own: Vec<_> = self
             .tips
             .iter()
             .filter(|tip| tip.live && on.iter().any(|m| m.name == tip.name))
-            .map(|tip| self.last_word(tip).filter(|w| w.approved))
+            .map(|tip| self.last_word(tip).filter(|w| w.passed))
             .collect();
         if !own.is_empty() && own.iter().all(Option::is_some) {
             return own.into_iter().flatten().filter_map(time).max();
         }
         self.latest_word_on(None)
-            .filter(|w| w.approved)
+            .filter(|w| w.passed)
             .and_then(time)
     }
 
     /// The last approval or request for changes that stands on a builder: on its current commit
     /// while the run is live, the last one stored once it has ended.
-    fn last_word(&self, tip: &BuilderTip) -> Option<&QaSignOff> {
+    fn last_word(&self, tip: &BuilderTip) -> Option<&ProofRecord> {
         if self.run.live {
             latest_word(
                 &self.ledger,
@@ -773,7 +771,7 @@ impl Facts {
             .iter()
             .filter(|tip| on.iter().any(|m| m.name == tip.name))
             .filter_map(|tip| self.last_word(tip))
-            .filter(|w| w.approved == approved)
+            .filter(|w| w.passed == approved)
             .filter_map(|w| parse_time(&w.recorded_at_utc))
             .max()
     }

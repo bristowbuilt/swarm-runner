@@ -59,7 +59,7 @@ fn inv_33_b1_completion_gate_blocks_unstarted_added_ticket() {
     broker
         .set_workflow_mode(WorkflowMode::QuickFix)
         .expect("mode");
-    broker.set_proof_tier(ProofTier::None).expect("tier");
+    broker.set_proof_tier(ProofTier::Fast).expect("tier");
     broker
         .set_tickets(&[Ticket::new("t1", "Alpha", WorkflowMode::QuickFix, vec![])])
         .expect("seed t1");
@@ -150,12 +150,12 @@ fn inv_33_b1_completion_gate_blocks_unstarted_added_ticket() {
 async fn inv_33_b1_final_phase_blocks_add_in_quick_fix_and_design_iteration_with_reviewer_on_t1() {
     for mode in [WorkflowMode::QuickFix, WorkflowMode::DesignIteration] {
         let h = LiveHub::open(&format!("repo-phase-{}", mode.as_str()));
-        let b1 = h.brief_with_mode("Solo Fix", "Touch `src/solo.rs`.", ProofTier::None, mode);
+        let b1 = h.brief_with_mode("Solo Fix", "Touch `src/solo.rs`.", ProofTier::Fast, mode);
         let run = h.launch(&b1.id);
         let broker = h.broker(&run.run_id);
         add_worker(&broker, "reviewer", RoleId::Reviewer, None);
 
-        let b2 = h.brief_with_mode("Late Add", "Touch `src/late.rs`.", ProofTier::None, mode);
+        let b2 = h.brief_with_mode("Late Add", "Touch `src/late.rs`.", ProofTier::Fast, mode);
         let err = h
             .hub
             .add_ticket_to_running_batch(&h.repo_id, &run.run_id, &b2.id, None)
@@ -178,7 +178,7 @@ async fn inv_33_b1_final_phase_blocks_add_in_quick_fix_and_design_iteration_with
 #[tokio::test]
 async fn inv_33_b2_refused_mid_run_add_preserves_coordinator_last_read_seq() {
     let h = LiveHub::open("repo-b2");
-    let b1 = h.brief("Primary", "Edit `src/primary.rs`.", ProofTier::None);
+    let b1 = h.brief("Primary", "Edit `src/primary.rs`.", ProofTier::Fast);
     let run = h.launch(&b1.id);
     h.wait_coordinator_turns(1).await;
 
@@ -199,7 +199,7 @@ async fn inv_33_b2_refused_mid_run_add_preserves_coordinator_last_read_seq() {
     assert!(fyi.seq > before_seq);
     assert_eq!(coord_seq(&broker), before_seq);
 
-    let bad = h.brief("Bad Tier", "Edit `src/other.rs`.", ProofTier::Stateful);
+    let bad = h.brief("Bad Tier", "Edit `src/other.rs`.", ProofTier::Standard);
     let err = h
         .hub
         .add_ticket_to_running_batch(&h.repo_id, &run.run_id, &bad.id, None)
@@ -218,12 +218,12 @@ async fn inv_33_b2_refused_mid_run_add_preserves_coordinator_last_read_seq() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inv_33_s1_concurrent_adds_serialize_overlap_and_preserve_plan_tracks() {
     let h = LiveHub::open("repo-s1");
-    let b1 = h.brief("Initial", "Edit `src/init.rs`.", ProofTier::None);
+    let b1 = h.brief("Initial", "Edit `src/init.rs`.", ProofTier::Fast);
     let run = h.launch(&b1.id);
     let broker = h.broker(&run.run_id);
 
-    let d1 = h.brief("Disjoint A", "Edit `src/disjoint_a.rs`.", ProofTier::None);
-    let d2 = h.brief("Disjoint B", "Edit `src/disjoint_b.rs`.", ProofTier::None);
+    let d1 = h.brief("Disjoint A", "Edit `src/disjoint_a.rs`.", ProofTier::Fast);
+    let d2 = h.brief("Disjoint B", "Edit `src/disjoint_b.rs`.", ProofTier::Fast);
     let barrier = Arc::new(Barrier::new(2));
     let mut handles = Vec::new();
     for bid in [d1.id, d2.id] {
@@ -250,12 +250,12 @@ async fn inv_33_s1_concurrent_adds_serialize_overlap_and_preserve_plan_tracks() 
     let o1 = h.brief(
         "Overlap 1",
         "Modify `src/shared/contested.rs`.",
-        ProofTier::None,
+        ProofTier::Fast,
     );
     let o2 = h.brief(
         "Overlap 2",
         "Modify `src/shared/contested.rs`.",
-        ProofTier::None,
+        ProofTier::Fast,
     );
     let barrier2 = Arc::new(Barrier::new(2));
     let mut ov_handles = Vec::new();
@@ -288,7 +288,7 @@ async fn inv_33_s1_concurrent_adds_serialize_overlap_and_preserve_plan_tracks() 
 #[tokio::test]
 async fn inv_33_s2_s5_corrupt_plan_json_refuses_add_without_overwriting_or_leaving_orphan_ticket() {
     let h = LiveHub::open("repo-s2");
-    let b1 = h.brief("Alpha", "Edit `src/alpha.rs`.", ProofTier::None);
+    let b1 = h.brief("Alpha", "Edit `src/alpha.rs`.", ProofTier::Fast);
     let run = h.launch(&b1.id);
     let broker = h.broker(&run.run_id);
 
@@ -296,7 +296,7 @@ async fn inv_33_s2_s5_corrupt_plan_json_refuses_add_without_overwriting_or_leavi
     let corrupt = "{not valid plan json";
     std::fs::write(&plan_path, corrupt).expect("corrupt plan.json");
 
-    let b2 = h.brief("Beta", "Edit `src/beta.rs`.", ProofTier::None);
+    let b2 = h.brief("Beta", "Edit `src/beta.rs`.", ProofTier::Fast);
     let err = h
         .hub
         .add_ticket_to_running_batch(&h.repo_id, &run.run_id, &b2.id, None)
@@ -314,9 +314,8 @@ async fn inv_33_s2_s5_corrupt_plan_json_refuses_add_without_overwriting_or_leavi
 
 fn arb_tier() -> impl Strategy<Value = ProofTier> {
     prop_oneof![
-        Just(ProofTier::None),
-        Just(ProofTier::Contract),
-        Just(ProofTier::Stateful),
+        Just(ProofTier::Fast),
+        Just(ProofTier::Standard),
         Just(ProofTier::Formal),
     ]
 }
@@ -368,12 +367,10 @@ proptest! {
         } else {
             prop_assert!(goal.contains("whole_run:true"), "batch goal: {goal}");
             prop_assert!(goal.contains("@qa"), "batch goal: {goal}");
-            let expected = if mode == WorkflowMode::Standard {
-                "@seam-reviewer"
-            } else {
-                "@reviewer"
-            };
-            prop_assert!(goal.contains(expected), "batch goal missing {expected}: {goal}");
+            prop_assert!(
+                goal.contains("@reviewer"),
+                "batch goal missing @reviewer: {goal}"
+            );
         }
     }
 }
@@ -387,7 +384,7 @@ async fn inv_33_s4_legacy_pre_batch_run_without_stored_tickets_refuses_mid_run_a
         let (broker, _) =
             SwarmBroker::open_for_hub(h.repo_dir.clone(), legacy_dir.clone(), h.hub.hub_home())
                 .expect("legacy broker");
-        broker.set_proof_tier(ProofTier::Contract).expect("tier");
+        broker.set_proof_tier(ProofTier::Standard).expect("tier");
         broker
             .set_workflow_mode(WorkflowMode::Standard)
             .expect("mode");
@@ -405,7 +402,7 @@ async fn inv_33_s4_legacy_pre_batch_run_without_stored_tickets_refuses_mid_run_a
             title: "Legacy Solo".to_owned(),
             goal: "Legacy single-brief run.".to_owned(),
             run_dir: legacy_dir.to_string_lossy().into_owned(),
-            proof_tier: ProofTier::Contract,
+            proof_tier: ProofTier::Standard,
             workflow_mode: WorkflowMode::Standard,
             status: "interrupted".to_owned(),
             started_at_utc: Utc::now().to_rfc3339(),
@@ -417,7 +414,7 @@ async fn inv_33_s4_legacy_pre_batch_run_without_stored_tickets_refuses_mid_run_a
     h.hub
         .resume_run(&h.repo_id, legacy_id)
         .expect("resume legacy");
-    let cand = h.brief("Candidate", "Edit `src/candidate.rs`.", ProofTier::Contract);
+    let cand = h.brief("Candidate", "Edit `src/candidate.rs`.", ProofTier::Standard);
     let err = h
         .hub
         .add_ticket_to_running_batch(&h.repo_id, legacy_id, &cand.id, None)
@@ -435,13 +432,13 @@ async fn inv_33_s4_legacy_pre_batch_run_without_stored_tickets_refuses_mid_run_a
 #[tokio::test]
 async fn inv_33_overlap_notice_when_brief_names_no_files() {
     let h = LiveHub::open("repo-overlap-notice");
-    let b1 = h.brief("Initial", "Edit `src/initial.rs`.", ProofTier::None);
+    let b1 = h.brief("Initial", "Edit `src/initial.rs`.", ProofTier::Fast);
     let run = h.launch(&b1.id);
 
     let no_files = h.brief(
         "Prose Only",
         "Improve error messages and clarify operator guidance across the workflow.",
-        ProofTier::None,
+        ProofTier::Fast,
     );
     let added = h
         .hub
@@ -457,7 +454,7 @@ async fn inv_33_overlap_notice_when_brief_names_no_files() {
     let with_files = h.brief(
         "Scoped",
         "Update `src/scoped/mod.rs` helper.",
-        ProofTier::None,
+        ProofTier::Fast,
     );
     let added2 = h
         .hub

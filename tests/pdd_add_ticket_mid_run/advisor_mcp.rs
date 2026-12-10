@@ -81,7 +81,7 @@ async fn inv_a7_advisor_mcp_add_ticket_to_batch_whitelist_boot_context_and_calls
         &repo_id,
         "MCP Base",
         "Edit `src/mcp_base.rs`.",
-        ProofTier::Stateful,
+        ProofTier::Standard,
     );
     let (_, no_run) = mcp_call(
         &h,
@@ -114,7 +114,7 @@ async fn inv_a7_advisor_mcp_add_ticket_to_batch_whitelist_boot_context_and_calls
         &repo_id,
         "MCP Added",
         "Implement `src/mcp_extra.rs`.",
-        ProofTier::Stateful,
+        ProofTier::Standard,
     );
     let (_, ok) = mcp_call(&h, &mcp_url, &token, "tools/call", json!({ "name": "add_ticket_to_batch", "arguments": { "brief_id": b2.id, "depends_on": ["t1"] } })).await;
     assert_eq!(ok["result"]["isError"], json!(false));
@@ -134,7 +134,7 @@ async fn inv_a7_advisor_mcp_add_ticket_to_batch_whitelist_boot_context_and_calls
         &repo_id,
         "MCP Overlap",
         "Edit `src/mcp_base.rs` in parallel.",
-        ProofTier::Stateful,
+        ProofTier::Standard,
     );
     let (_, refused) = mcp_call(
         &h,

@@ -415,7 +415,7 @@ async fn inv_c4_hub_pause_hint_subtitle_and_resume_clears_escalation() {
     let exec = Arc::new(MockExec::failing(LONG_PATH));
     let hub = Arc::new(SwarmHub::open(hub_home, Arc::clone(&exec)).expect("hub"));
     let reg = hub.register_repo(&repo_dir).expect("reg");
-    let tier = ProofTier::Stateful;
+    let tier = ProofTier::Standard;
     let brief = hub
         .create_brief_proposal(&reg.id, "Guard", "Verify", &[], tier)
         .expect("brief");

@@ -1513,31 +1513,58 @@ fn inv_b7_fixture_referenced_only_by_non_test_producer_still_fails() {
 }
 
 // =========================================================================
-// INV-B8: `RoleId::SeamReviewer`, `ModelsConfig::resolve`, `PacksLoader`, Advisor `impact_scan`
+// INV-B8: Verifier Role Aliases (`RoleId::Reviewer`/`Qa`), `ModelsConfig::resolve`, `PacksLoader`, Advisor `impact_scan`
 // =========================================================================
 
 #[test]
 fn inv_b8_seam_reviewer_role_parsing_serialization_and_pdd_separation() {
-    assert_eq!(RoleId::SeamReviewer.as_str(), "seam-reviewer");
-    assert_eq!(RoleId::parse("seam-reviewer"), Some(RoleId::SeamReviewer));
-    assert_eq!(RoleId::parse("seam_reviewer"), Some(RoleId::SeamReviewer));
-    assert_eq!(RoleId::parse("seam"), Some(RoleId::SeamReviewer));
-    assert_eq!(RoleId::parse("SEAM-REVIEWER"), Some(RoleId::SeamReviewer));
+    assert_eq!(RoleId::Reviewer.as_str(), "reviewer");
+    assert_eq!(RoleId::parse("reviewer"), Some(RoleId::Reviewer));
+    assert_eq!(RoleId::parse("seam-reviewer"), Some(RoleId::Reviewer));
+    assert_eq!(RoleId::parse("seam_reviewer"), Some(RoleId::Reviewer));
+    assert_eq!(RoleId::parse("seam"), Some(RoleId::Reviewer));
+    assert_eq!(RoleId::parse("SEAM-REVIEWER"), Some(RoleId::Reviewer));
+    assert_eq!(RoleId::parse("spec-challenger"), Some(RoleId::Reviewer));
 
-    let json = serde_json::to_string(&RoleId::SeamReviewer).expect("serialize RoleId");
-    assert_eq!(json, "\"seam-reviewer\"");
+    assert_eq!(RoleId::Qa.as_str(), "qa");
+    assert_eq!(RoleId::parse("qa"), Some(RoleId::Qa));
+    assert_eq!(RoleId::parse("tester"), Some(RoleId::Qa));
+    assert_eq!(RoleId::parse("challenger"), Some(RoleId::Qa));
+
+    let json = serde_json::to_string(&RoleId::Reviewer).expect("serialize RoleId");
+    assert_eq!(json, "\"reviewer\"");
     let back: RoleId = serde_json::from_str(&json).expect("deserialize RoleId");
-    assert_eq!(back, RoleId::SeamReviewer);
+    assert_eq!(back, RoleId::Reviewer);
+    let legacy_seam: RoleId =
+        serde_json::from_str("\"seam-reviewer\"").expect("deserialize legacy seam-reviewer");
+    assert_eq!(legacy_seam, RoleId::Reviewer);
+    let legacy_spec_challenger: RoleId =
+        serde_json::from_str("\"spec-challenger\"").expect("deserialize legacy spec-challenger");
+    assert_eq!(legacy_spec_challenger, RoleId::Reviewer);
+    let legacy_tester: RoleId =
+        serde_json::from_str("\"tester\"").expect("deserialize legacy tester");
+    assert_eq!(legacy_tester, RoleId::Qa);
+    let legacy_challenger: RoleId =
+        serde_json::from_str("\"challenger\"").expect("deserialize legacy challenger");
+    assert_eq!(legacy_challenger, RoleId::Qa);
 
-    // PDD strict separation of duties: Builder != SeamReviewer
+    // PDD strict separation of duties: Builder != Reviewer and Builder != Qa
     let worker = MemberName::parse_worker("worker-a").expect("worker");
     assert!(
-        validate_role_separation(&worker, &[RoleId::Builder], RoleId::SeamReviewer).is_err(),
-        "Builder must not also act as SeamReviewer"
+        validate_role_separation(&worker, &[RoleId::Builder], RoleId::Reviewer).is_err(),
+        "Builder must not also act as Reviewer"
     );
     assert!(
-        validate_role_separation(&worker, &[RoleId::SeamReviewer], RoleId::Builder).is_err(),
-        "SeamReviewer must not also act as Builder"
+        validate_role_separation(&worker, &[RoleId::Reviewer], RoleId::Builder).is_err(),
+        "Reviewer must not also act as Builder"
+    );
+    assert!(
+        validate_role_separation(&worker, &[RoleId::Builder], RoleId::Qa).is_err(),
+        "Builder must not also act as Qa"
+    );
+    assert!(
+        validate_role_separation(&worker, &[RoleId::Qa], RoleId::Builder).is_err(),
+        "Qa must not also act as Builder"
     );
 }
 
@@ -1549,20 +1576,20 @@ proptest! {
         .. ProptestConfig::default()
     })]
 
-    /// INV-B8 (Model Routing Precedence for `SeamReviewer`):
-    /// `ModelsConfig::resolve(RoleId::SeamReviewer)` follows strict precedence:
-    /// `roles["seam-reviewer"] -> roles["reviewer"] -> defaults`.
+    /// INV-B8 (Model Routing Precedence for Verifier Roles):
+    /// `ModelsConfig::resolve(RoleId::Qa)` follows strict precedence:
+    /// `roles["qa"] -> roles["reviewer"] -> defaults`.
     #[test]
     fn inv_b8_proptest_models_config_routes_seam_reviewer_to_reviewer_tier(
         default_model in "[a-z]{3,8}",
         reviewer_model in "[a-z]{3,8}",
-        seam_model in "[a-z]{3,8}",
+        qa_model in "[a-z]{3,8}",
         has_reviewer in any::<bool>(),
-        has_seam in any::<bool>(),
+        has_qa in any::<bool>(),
     ) {
         prop_assume!(default_model != reviewer_model);
-        prop_assume!(default_model != seam_model);
-        prop_assume!(reviewer_model != seam_model);
+        prop_assume!(default_model != qa_model);
+        prop_assume!(reviewer_model != qa_model);
 
         let mk = |m: &str| RoleModelTarget {
             driver: "claude".to_owned(),
@@ -1575,8 +1602,8 @@ proptest! {
         if has_reviewer {
             roles.insert("reviewer".to_owned(), mk(&reviewer_model));
         }
-        if has_seam {
-            roles.insert("seam-reviewer".to_owned(), mk(&seam_model));
+        if has_qa {
+            roles.insert("qa".to_owned(), mk(&qa_model));
         }
 
         let cfg = ModelsConfig {
@@ -1585,9 +1612,9 @@ proptest! {
             failover: FailoverConfig::default(), tools: std::collections::BTreeMap::new(),
 };
 
-        let resolved = cfg.resolve(RoleId::SeamReviewer);
-        let expected = if has_seam {
-            seam_model
+        let resolved = cfg.resolve(RoleId::Qa);
+        let expected = if has_qa {
+            qa_model
         } else if has_reviewer {
             reviewer_model
         } else {
@@ -1601,9 +1628,9 @@ proptest! {
 fn inv_b8_default_models_config_routes_seam_reviewer_to_reviewer() {
     let cfg = ModelsConfig::default();
     assert_eq!(
-        cfg.resolve(RoleId::SeamReviewer),
+        cfg.resolve(RoleId::Qa),
         cfg.resolve(RoleId::Reviewer),
-        "default ModelsConfig must route SeamReviewer to the Reviewer tier"
+        "default ModelsConfig must route Qa to the Reviewer tier"
     );
 }
 
@@ -1615,16 +1642,19 @@ fn inv_b8_packs_loader_loads_embedded_seam_reviewer_persona() {
 
     // Force Tier 3 embedded fallback by pointing packs_root to a nonexistent directory.
     let loader = PacksLoader::new(tmp.path().join("missing-packs-dir"));
-    let persona = loader.load_role_persona(&target, RoleId::SeamReviewer);
-
-    assert!(
-        !persona.trim().is_empty(),
-        "embedded seam-reviewer persona must be non-empty"
-    );
-    assert!(
-        !persona.contains("Act autonomously with full workspace tools"),
-        "SeamReviewer must resolve an embedded persona, not the generic fallback"
-    );
+    for role in [RoleId::Reviewer, RoleId::Qa] {
+        let persona = loader.load_role_persona(&target, role);
+        assert!(
+            !persona.trim().is_empty(),
+            "embedded {} persona must be non-empty",
+            role.as_str()
+        );
+        assert!(
+            !persona.contains("Act autonomously with full workspace tools"),
+            "{} must resolve an embedded persona, not the generic fallback",
+            role.as_str()
+        );
+    }
 }
 
 #[test]

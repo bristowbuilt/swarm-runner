@@ -15,5 +15,6 @@ Verify the real built artifact directly before claiming work is done. Proxies—
 ## Deterministic proof
 - Prefer a small, rerunnable script or targeted test over a one-time manual look.
 - Capture deterministic output (command, exit code, observed output, artifact path) so the next verifier or owner can inspect or replay it cold.
+- Record independent verification on `HEAD` with `verify{action:"run_spec_tests"}`, `verify{action:"record_blast_radius"}`, and `verify{action:"record_signoff"}`, and check open obligations with `verify{action:"status"}`.
 - Formal `.view.mjs` files must use strict named-only ESM exports (`state`, `step`, optional `group`, `colors`, `title`; never `export default`).
 - Keep scratch output out of the repo; commit a verification trail only when the check must stay auditable in-tree.

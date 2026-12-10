@@ -135,7 +135,7 @@ impl AdvisorStore {
                 mode_str,
             ) = row?;
             let proof_tier: ProofTier =
-                serde_json::from_str(&tier_str).unwrap_or(ProofTier::Stateful);
+                serde_json::from_str(&tier_str).unwrap_or(ProofTier::Standard);
             let workflow_mode: WorkflowMode =
                 serde_json::from_str(&mode_str).unwrap_or(WorkflowMode::Standard);
             out.push(RunRecord {
@@ -199,7 +199,7 @@ pub(in crate::adapters::hub) fn merge_discovered_disk_runs(
             title: run_id,
             goal: String::new(),
             run_dir: path.to_string_lossy().into_owned(),
-            proof_tier: ProofTier::Stateful,
+            proof_tier: ProofTier::Standard,
             workflow_mode: WorkflowMode::Standard,
             status: "past".to_owned(),
             started_at_utc: String::new(),

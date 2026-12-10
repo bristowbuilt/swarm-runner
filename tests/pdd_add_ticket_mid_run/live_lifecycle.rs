@@ -60,7 +60,7 @@ async fn inv_a4_add_ticket_mid_run_updates_broker_plan_store_notice_and_merges_i
             "Alpha Core",
             "Implement alpha in `src/alpha.txt`.",
             &["Keep alpha isolated".into()],
-            ProofTier::Stateful,
+            ProofTier::Standard,
         )
         .expect("b1");
     let run = h
@@ -99,7 +99,7 @@ async fn inv_a4_add_ticket_mid_run_updates_broker_plan_store_notice_and_merges_i
             "Beta Extension",
             "Add beta in `src/beta.txt`.",
             &["Wait for t1 before merging".into()],
-            ProofTier::Stateful,
+            ProofTier::Standard,
         )
         .expect("b2");
     let mut events = h.hub.subscribe_events();
@@ -201,7 +201,7 @@ async fn inv_a4_add_ticket_mid_run_updates_broker_plan_store_notice_and_merges_i
         &repo_id,
         "Gamma Independent",
         "Create `src/gamma.txt` independently.",
-        ProofTier::Stateful,
+        ProofTier::Standard,
     );
     let added3 = h
         .hub
@@ -269,7 +269,7 @@ fn inv_a4_batch_lifecycle_lock_serializes_done_gate_and_plan_writes() {
     broker
         .set_workflow_mode(WorkflowMode::QuickFix)
         .expect("mode");
-    broker.set_proof_tier(ProofTier::None).expect("tier");
+    broker.set_proof_tier(ProofTier::Fast).expect("tier");
     broker
         .set_tickets(&[Ticket::new("t1", "Alpha", WorkflowMode::QuickFix, vec![])])
         .expect("seed t1");

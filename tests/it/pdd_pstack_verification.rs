@@ -22,10 +22,10 @@ use swarm_runner::adapters::broker::{AddWorkerParams, SwarmBroker};
 use swarm_runner::adapters::formal::{FormalCheckOptions, FormalError, run_formal_check};
 use swarm_runner::adapters::mcp::build_mcp_router;
 use swarm_runner::adapters::packs_loader::PacksLoader;
-use swarm_runner::core::completion::{PddVerificationUpdate, is_independent_qa_role};
+use swarm_runner::core::completion::is_independent_qa_role;
 use swarm_runner::core::formal::FormalCheckRun;
 use swarm_runner::core::packs::{PromptInputs, compose_worker_prompt};
-use swarm_runner::core::pdd::{LayerStatus, validate_role_separation};
+use swarm_runner::core::pdd::validate_role_separation;
 use swarm_runner::core::providers::ModelsConfig;
 use swarm_runner::core::types::{MemberName, ProofTier, RoleId, WorkflowMode, WorkspaceMode};
 use swarm_runner::core::verify_pack::VerificationPackRun;
@@ -143,10 +143,7 @@ fn setup_run(repo: &Path, run: &Path, tier: ProofTier) -> (Arc<SwarmBroker>, Rou
     );
     assert!(repo.join("built.txt").is_file());
     b.run_checks(&qa, None, true, None).unwrap();
-    let mut upd = PddVerificationUpdate::default();
-    (upd.l1_invariants, upd.l3_mutation_and_e2e) =
-        (Some(LayerStatus::Pass), Some(LayerStatus::Pass));
-    b.record_pdd_verification(&qa, "s1", &upd).unwrap();
+    b.run_spec_tests(&qa, "s1", None, None).unwrap();
     let b = Arc::new(b);
     let app = build_mcp_router(Arc::clone(&b));
     (b, app)
@@ -154,7 +151,7 @@ fn setup_run(repo: &Path, run: &Path, tier: ProofTier) -> (Arc<SwarmBroker>, Rou
 
 #[test]
 fn craft_playbooks_three_tier_precedence_and_role_filtering() {
-    use ProofTier::{Contract, Formal, None as TNone, Stateful};
+    use ProofTier::{Fast, Formal, Standard as TStandard};
     use RoleId::{Builder, FormalVerifier, Qa, Scout};
     use WorkflowMode::{QuickFix, Standard};
     assert!(PacksLoader::verify_embedded_packs_available());
@@ -191,8 +188,8 @@ fn craft_playbooks_three_tier_precedence_and_role_filtering() {
         compose_worker_prompt(&inp)
     };
     for (r, t, k) in [
-        (Builder, Contract, "Build the Lever"),
-        (Qa, Stateful, "Verification Lever"),
+        (Builder, TStandard, "Build the Lever"),
+        (Qa, TStandard, "Verification Lever"),
         (FormalVerifier, Formal, "Blast Radius"),
     ] {
         let out = render(r, Standard, t, None);
@@ -200,8 +197,8 @@ fn craft_playbooks_three_tier_precedence_and_role_filtering() {
     }
     for (r, m, t) in [
         (Scout, Standard, Formal),
-        (Builder, QuickFix, Stateful),
-        (Qa, Standard, TNone),
+        (Builder, QuickFix, TStandard),
+        (Qa, Standard, Fast),
     ] {
         assert_eq!(loader.load_principles_for_role(&repo, r, m, t).len(), 0);
         assert!(!render(r, m, t, None).contains("## Craft playbooks"));
@@ -215,7 +212,7 @@ async fn step4_safety_proof_validation_and_fail_closed_gate() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path().join("repo");
     init_repo(&repo);
-    let (b, app) = setup_run(&repo, &tmp.path().join("run"), ProofTier::Contract);
+    let (b, app) = setup_run(&repo, &tmp.path().join("run"), ProofTier::Standard);
     let qa = tok(&b, "qa-1");
     for bad in [
         proof(0, 0),
@@ -233,19 +230,19 @@ async fn step4_safety_proof_validation_and_fail_closed_gate() {
         ("s3", json!([proof(3, 0)])),
     ] {
         assert!(!sign_err(&app, &qa, lbl, ps).await);
-        for tier in [ProofTier::Contract, ProofTier::Stateful] {
+        for tier in [ProofTier::Standard, ProofTier::Formal] {
             b.set_proof_tier(tier).unwrap();
             assert!(has_blocker(&b, "safety_proof_required"));
             assert!(try_done(&b).unwrap_err().contains("safety_proof_required"));
         }
     }
     b.set_workflow_mode(WorkflowMode::QuickFix).unwrap();
-    b.set_proof_tier(ProofTier::Contract).unwrap();
+    b.set_proof_tier(ProofTier::Standard).unwrap();
     assert!(b.evaluate_completion_gate(None).unwrap().passed);
     b.set_workflow_mode(WorkflowMode::Standard).unwrap();
-    b.set_proof_tier(ProofTier::None).unwrap();
+    b.set_proof_tier(ProofTier::Fast).unwrap();
     assert!(b.evaluate_completion_gate(None).unwrap().passed);
-    b.set_proof_tier(ProofTier::Stateful).unwrap();
+    b.set_proof_tier(ProofTier::Standard).unwrap();
     assert!(!sign_err(&app, &qa, "ok", json!([proof(4, 0)])).await);
     assert_eq!(try_done(&b), Ok(true));
 }
@@ -265,7 +262,7 @@ async fn verification_pack_e2e_unconditional_teardown_and_security() {
     write_exec(&repo.join(".swarm/verify/demo-pack/ctl"), &sh);
     git(&repo, &["add", ".swarm/verify/demo-pack/ctl"]);
     git(&repo, &["commit", "-q", "-m", "pack"]);
-    let (broker, app) = setup_run(&repo, &run_dir, ProofTier::Stateful);
+    let (broker, app) = setup_run(&repo, &run_dir, ProofTier::Standard);
     let (qa, bld, sct) = (
         tok(&broker, "qa-1"),
         tok(&broker, "builder-1"),

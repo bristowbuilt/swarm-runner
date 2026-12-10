@@ -43,7 +43,7 @@ async fn inv_a6_http_add_ticket_status_codes_and_remote_auth_401() {
         &repo_id,
         "HTTP Base",
         "Implement base in `src/base.rs`.",
-        ProofTier::Contract,
+        ProofTier::Standard,
     );
     let run = h
         .hub
@@ -68,7 +68,7 @@ async fn inv_a6_http_add_ticket_status_codes_and_remote_auth_401() {
         &repo_id,
         "HTTP Appended",
         "Add feature in `src/http_added.rs`.",
-        ProofTier::Contract,
+        ProofTier::Standard,
     );
     let ok = h
         .post(
@@ -109,7 +109,7 @@ async fn inv_a6_http_add_ticket_status_codes_and_remote_auth_401() {
         &repo_id,
         "Pending Good",
         "Edit `src/good.rs`.",
-        ProofTier::Contract,
+        ProofTier::Standard,
     );
     let r400 = h
         .post(
@@ -124,7 +124,7 @@ async fn inv_a6_http_add_ticket_status_codes_and_remote_auth_401() {
         &repo_id,
         "Overlap",
         "Touch `src/base.rs` too.",
-        ProofTier::Contract,
+        ProofTier::Standard,
     );
     let r409 = h.post(&rel_uri, &json!({ "brief_id": ov.id })).await;
     assert_eq!(r409.status(), 409);

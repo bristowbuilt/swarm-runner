@@ -1,30 +1,34 @@
 // =========================================================
 // PLAIN-ENGLISH UX GLOSSARY, LIVE NARRATOR & MECHANIC CARDS
 // =========================================================
+const PROOF_TIER_PRESETS = ['fast', 'standard', 'formal'];
+
+function normalizeProofTier(tier) {
+  const raw = String(tier || '').trim().toLowerCase();
+  if (raw === 'fast' || raw === 'none') return 'fast';
+  if (raw === 'formal') return 'formal';
+  if (raw === 'standard' || raw === 'stateful' || raw === 'contract') return 'standard';
+  return 'standard';
+}
+
 const PDD_TIER_GUIDE = {
-  stateful: {
-    label: 'Full-Scope PDD (Recommended)',
-    short: 'Full-Scope PDD',
-    summary: 'Locks clear rules across core logic, APIs, UI user journeys, and app startup before coding begins — catches bugs before they reach you.',
-    bestFor: 'Features, workflows, state changes, and UI + backend updates.'
+  fast: {
+    label: 'Fast',
+    short: 'Fast',
+    summary: 'Build check + independent review, no upfront spec lock.',
+    bestFor: 'Docs, copy tweaks, styling polish, or small low-risk changes.'
   },
-  contract: {
-    label: 'Contract Checks',
-    short: 'Contract Checks',
-    summary: 'Verifies API shapes, data contracts, and key user flows before merging. Faster than Full-Scope PDD with lighter spec setup.',
-    bestFor: 'Endpoints, integrations, and medium UI or config features.'
+  standard: {
+    label: 'Standard (Recommended)',
+    short: 'Standard',
+    summary: 'Locked specs + spec tests + Step-4 blast radius + auto-triggered packs & visual QA.',
+    bestFor: 'Features, APIs, workflows, and UI + backend changes.'
   },
   formal: {
-    label: 'Strict / Formal Proof',
-    short: 'Strict Proof',
-    summary: 'Maximum rigor: adds exhaustive edge-case and formal verification checks on top of Full-Scope PDD.',
-    bestFor: 'Security, auth, billing, persistence, or high-stakes logic.'
-  },
-  none: {
-    label: 'No Spec Gate (Fast)',
-    short: 'Fast (No Spec Gate)',
-    summary: 'Skips upfront spec locking so builders start right away. Automated build checks and independent review still run.',
-    bestFor: 'Copy tweaks, docs, styling polish, or quick prototypes.'
+    label: 'Formal',
+    short: 'Formal',
+    summary: 'Adds TLA+/TLC + statechart formal model checking & falsification on top of Standard.',
+    bestFor: 'State machines, concurrency, auth, billing, persistence, or high-stakes invariants.'
   }
 };
 
@@ -32,7 +36,7 @@ const WORKFLOW_MODE_GUIDE = {
   standard: {
     label: 'Full Build (Spec → Build → QA → Review)',
     short: 'Full Build',
-    summary: 'Complete team flow: writes Full-Scope specs first, builds in isolated branches, runs live QA & interactive checks, then independent review.'
+    summary: 'Complete team flow: locks specs first, builds in isolated branches, runs live QA & verification packs, then independent review.'
   },
   design_iteration: {
     label: 'Design & UI Iteration',
@@ -50,22 +54,26 @@ const ROLE_PLAIN_INFO = {
   advisor: { title: 'Advisor', doing: 'chatting with you and planning the work' },
   coordinator: { title: 'Team Lead', doing: 'coordinating the team and tracking quality gates' },
   'spec-author': { title: 'Spec Writer', doing: 'writing upfront rules across logic, APIs, and UI flows' },
-  'spec-challenger': { title: 'Spec Tester', doing: 'stress-testing the specs so weak tests cannot slip through' },
   builder: { title: 'Builder', doing: 'writing code in an isolated copy of your project' },
-  qa: { title: 'QA Engineer', doing: 'booting the live app and testing real user flows & APIs' },
+  reviewer: { title: 'Code Reviewer', doing: 'reviewing specs, diffs, cross-file seams, and running checks' },
+  qa: { title: 'QA Engineer', doing: 'running verification packs, live user flows, and blast-radius proofs' },
   'visual-critic': { title: 'Visual & UX Critic', doing: 'inspecting desktop & mobile screenshots in Chrome' },
-  reviewer: { title: 'Code Reviewer', doing: 'independently reviewing every changed line and running checks' },
-  'seam-reviewer': { title: 'Integration Auditor', doing: 'checking cross-file contracts and wiring after merge' },
-  tester: { title: 'Test Writer', doing: 'adding automated behavioral and edge-case tests' },
-  challenger: { title: 'Adversarial Tester', doing: 'probing edge cases and trying to break the build' },
+  'formal-verifier': { title: 'Formal Verifier', doing: 'model-checking invariants with TLA+/TLC & statecharts' },
   mechanic: { title: 'Mechanic', doing: 'applying and verifying a quick surgical tweak' },
-  'formal-verifier': { title: 'Formal Verifier', doing: 'model-checking invariants with TLC & statecharts' },
   helper: { title: 'Helper', doing: 'assisting with research and focused tasks' },
   scout: { title: 'Scout', doing: 'reading the code to answer one question, without changing anything' }
 };
 
+// Defensive fallback labels for historical runs referencing legacy verifier aliases.
+const LEGACY_ROLE_FALLBACK = {
+  'spec-challenger': { title: 'Code Reviewer (legacy)', short: 'Reviewer', doing: 'reviewing specs and invariants' },
+  'seam-reviewer': { title: 'Code Reviewer (legacy)', short: 'Reviewer', doing: 'checking cross-file contracts and seams' },
+  tester: { title: 'QA Engineer (legacy)', short: 'QA', doing: 'running behavioral and edge-case tests' },
+  challenger: { title: 'QA Engineer (legacy)', short: 'QA', doing: 'probing edge cases and adversarial checks' }
+};
+
 function getPddGuide(tier) {
-  return PDD_TIER_GUIDE[String(tier || 'stateful').toLowerCase()] || PDD_TIER_GUIDE.stateful;
+  return PDD_TIER_GUIDE[normalizeProofTier(tier)] || PDD_TIER_GUIDE.standard;
 }
 
 function getWorkflowGuide(mode) {
@@ -74,7 +82,7 @@ function getWorkflowGuide(mode) {
 
 function getRolePlainInfo(role) {
   const key = String(role || 'helper').toLowerCase().replace(/_/g, '-');
-  return ROLE_PLAIN_INFO[key] || { title: key, doing: 'working on the task' };
+  return ROLE_PLAIN_INFO[key] || LEGACY_ROLE_FALLBACK[key] || { title: key, doing: 'working on the task' };
 }
 
 function translateActivityLine(member, act) {
@@ -103,26 +111,22 @@ function renderPddExplainerBox(tier, workflowMode) {
       <span class="ux-guide-v">${esc(wf.summary)}</span>
     </div>
     <div class="ux-guide-row">
-      <span class="ux-guide-k">Safety Level · ${esc(pdd.short)}</span>
+      <span class="ux-guide-k">Preset · ${esc(pdd.short)}</span>
       <span class="ux-guide-v">${esc(pdd.summary)} <em>Best for: ${esc(pdd.bestFor)}</em></span>
     </div>
   </div>`;
 }
 
-// Short plain names for the people on a run: "Team lead", "Builder 1", "Reviewer", "Test writer".
+// Short plain names for the people on a run: "Team lead", "Builder 1", "Reviewer", "QA".
 const ROLE_SHORT_NAME = {
   coordinator: 'Team lead',
   'spec-author': 'Spec writer',
-  'spec-challenger': 'Spec checker',
   builder: 'Builder',
-  tester: 'Test writer',
   reviewer: 'Reviewer',
-  'seam-reviewer': 'Joins checker',
-  challenger: 'Breaker',
-  'visual-critic': 'Design checker',
-  qa: 'Tester',
-  mechanic: 'Mechanic',
+  qa: 'QA',
+  'visual-critic': 'Visual critic',
   'formal-verifier': 'Formal verifier',
+  mechanic: 'Mechanic',
   helper: 'Helper',
   scout: 'Scout'
 };
@@ -138,7 +142,7 @@ function plainMemberName(name, members) {
   // Numbered in natural name order, so builder-2 comes before builder-10.
   const same = list.filter(m => m.role === me.role)
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
-  const base = ROLE_SHORT_NAME[me.role] || getRolePlainInfo(me.role).title;
+  const base = ROLE_SHORT_NAME[me.role] || (LEGACY_ROLE_FALLBACK[me.role] && LEGACY_ROLE_FALLBACK[me.role].short) || getRolePlainInfo(me.role).title;
   return same.length > 1 ? `${base} ${same.indexOf(me) + 1}` : base;
 }
 
@@ -162,30 +166,30 @@ function plainDuration(secs) {
 
 function renderQualityGateCard(board, isDone) {
   const gate = board && board.completion_gate;
-  const checks = (gate && Array.isArray(gate.checks) && gate.checks.length) ? gate.checks : null;
-  if (!checks) {
-    const specs = (board && board.pdd_specs) || [];
-    const anyLocked = specs.some(s => Boolean(s && s.locked_commit));
-    return `<div class="section-card">
-      <div class="section-head"><span class="section-title">Quality Gates</span><span class="pill ${isDone ? 'ok' : 'mut'}">${isDone ? 'Passed' : 'Live'}</span></div>
-      <div class="ux-gate-list">
-        <div class="ux-gate-row"><span class="ux-gate-ic ok">✓</span><div class="ux-gate-txt"><strong>Brief locked &amp; team started</strong><span>Working in isolated branches</span></div></div>
-        <div class="ux-gate-row"><span class="ux-gate-ic ${anyLocked || isDone ? 'ok' : 'pend'}">${anyLocked || isDone ? '✓' : '○'}</span><div class="ux-gate-txt"><strong>Full-Scope Specs &amp; QA</strong><span>${specs.length} spec(s) tracked</span></div></div>
-      </div>
-    </div>`;
-  }
-  const rows = checks.map(c => {
-    const st = String(c.status || 'pending');
-    const cls = st === 'pass' ? 'ok' : st === 'not_required' ? 'mut' : 'pend';
-    const icon = st === 'pass' ? '✓' : st === 'not_required' ? '–' : '●';
-    const badge = st === 'pass' ? 'Passed' : st === 'not_required' ? 'Skipped' : 'In Progress';
+  const items = (board && Array.isArray(board.obligations) && board.obligations.length)
+    ? board.obligations
+    : (gate && Array.isArray(gate.obligations) && gate.obligations.length)
+      ? gate.obligations
+      : (gate && Array.isArray(gate.checks) && gate.checks.length)
+        ? gate.checks
+        : null;
+  if (!items) return '';
+  const map = {
+    pass: { cls: 'ok', icon: '✓', label: 'Pass' },
+    pending: { cls: 'acc', icon: '○', label: 'Pending' },
+    stale: { cls: 'warn', icon: '↻', label: 'Stale' },
+    failed: { cls: 'bad', icon: '✗', label: 'Failed' },
+    not_required: { cls: 'mut', icon: '–', label: 'Not Required' }
+  };
+  const rows = items.map(c => {
+    const st = map[String(c.status || 'pending').toLowerCase()] || map.pending;
     return `<div class="ux-gate-row">
-      <span class="ux-gate-ic ${cls}">${icon}</span>
+      <span class="ux-gate-ic ${st.cls === 'acc' ? 'pend' : st.cls}">${st.icon}</span>
       <div class="ux-gate-txt">
         <strong>${esc(c.label)}</strong>
         <span>${esc(c.detail)}</span>
       </div>
-      <span class="pill ${cls === 'pend' ? 'acc' : cls}">${badge}</span>
+      <span class="pill ${st.cls}">${st.label}</span>
     </div>`;
   }).join('');
   const overrideBanner = gate && gate.overridden && gate.override_reason
@@ -193,8 +197,8 @@ function renderQualityGateCard(board, isDone) {
     : '';
   return `<div class="section-card">
     <div class="section-head">
-      <span class="section-title">Quality &amp; Safety Gates</span>
-      <span class="pill ${gate.passed ? 'ok' : 'acc'}">${gate.passed ? 'All Gates Met' : 'Enforced Before Finish'}</span>
+      <span class="section-title">Verification Obligations</span>
+      <span class="pill ${gate && gate.passed ? 'ok' : isDone ? 'ok' : 'acc'}">${gate && gate.passed ? 'All Met' : 'Enforced Before Finish'}</span>
     </div>
     <div class="ux-gate-list">${rows}</div>
     ${overrideBanner}

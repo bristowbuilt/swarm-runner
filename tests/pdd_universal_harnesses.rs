@@ -60,14 +60,15 @@ use swarm_runner::core::providers::{ModelsConfigSource, ProviderId};
 use swarm_runner::core::service::augment_daemon_path;
 use swarm_runner::core::types::RoleId;
 
-const BUILTIN_ROLES: [RoleId; 8] = [
+const BUILTIN_ROLES: [RoleId; 9] = [
     RoleId::Builder,
-    RoleId::Challenger,
     RoleId::Coordinator,
+    RoleId::FormalVerifier,
+    RoleId::Mechanic,
+    RoleId::Qa,
     RoleId::Reviewer,
+    RoleId::Scout,
     RoleId::SpecAuthor,
-    RoleId::SpecChallenger,
-    RoleId::Tester,
     RoleId::VisualCritic,
 ];
 

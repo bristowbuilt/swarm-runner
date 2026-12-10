@@ -77,9 +77,8 @@ pub(crate) fn make_brief(
 
 pub(crate) fn arb_tier() -> impl Strategy<Value = ProofTier> {
     prop_oneof![
-        Just(ProofTier::None),
-        Just(ProofTier::Contract),
-        Just(ProofTier::Stateful),
+        Just(ProofTier::Fast),
+        Just(ProofTier::Standard),
         Just(ProofTier::Formal),
     ]
 }

@@ -336,7 +336,7 @@ async fn create_brief_from_linear_issue<E: TurnExecutor + 'static>(
         &title,
         &goal,
         &locked_decisions,
-        ProofTier::Stateful,
+        ProofTier::Standard,
     ) {
         Ok(b) => b,
         Err(err) => return hub_err_response(&err),

@@ -393,14 +393,14 @@ mod tests {
             "Ticket Alpha",
             "Implement alpha feature",
             &[],
-            ProofTier::Stateful,
+            ProofTier::Standard,
         )?;
         let b2 = hub.create_brief_proposal(
             &reg.id,
             "Ticket Beta",
             "Implement beta feature",
             &[],
-            ProofTier::Stateful,
+            ProofTier::Standard,
         )?;
 
         // Seed an interrupted run with a real persisted board so resume_run would otherwise succeed.
@@ -414,7 +414,7 @@ mod tests {
             title: "Interrupted Run".to_owned(),
             goal: "Resume me".to_owned(),
             run_dir: seed_run_dir.to_string_lossy().into_owned(),
-            proof_tier: ProofTier::Stateful,
+            proof_tier: ProofTier::Standard,
             workflow_mode: crate::core::types::WorkflowMode::Standard,
             status: "interrupted".to_owned(),
             started_at_utc: Utc::now().to_rfc3339(),

@@ -1165,7 +1165,7 @@ impl EscHubHarness {
                 title,
                 "Verify 4-tier Advisor-triaged escalation hierarchy",
                 &[],
-                ProofTier::Stateful,
+                ProofTier::Standard,
             )
             .expect("create brief");
         let rec = self

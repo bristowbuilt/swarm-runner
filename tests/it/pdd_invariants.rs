@@ -129,12 +129,12 @@ proptest! {
     }
 
     /// INV-03 (PDD Lock Soundness):
-    /// For any PDD tier != None, a spec can lock IF AND ONLY IF invariant sign-off exists.
+    /// For any PDD tier != Fast, a spec can lock IF AND ONLY IF invariant sign-off exists.
     #[test]
     fn inv_03_pdd_lock_requires_signoff(has_signoff in any::<bool>()) {
         let mut spec = PddSpec::new(
             "core-spec".to_owned(),
-            ProofTier::Stateful,
+            ProofTier::Standard,
             MemberName::parse_worker("spec-auth").expect("author"),
             vec!["Conservation invariant".to_owned()],
             vec!["tests/pdd_invariants.rs".to_owned()],
@@ -150,24 +150,34 @@ proptest! {
     }
 
     /// INV-04 (PDD Strict Separation of Duties):
-    /// A Builder can NEVER also act as SpecAuthor, SpecChallenger, Reviewer, Challenger, or VisualCritic.
+    /// A Builder can NEVER also act as SpecAuthor, Reviewer, Qa, VisualCritic, or FormalVerifier,
+    /// and a SpecAuthor can NEVER autonomously approve their own spec.
     #[test]
     fn inv_04_pdd_role_separation(name in arb_worker_name()) {
         let member = MemberName::parse_worker(&name).expect("member");
         for critic_role in [
             RoleId::SpecAuthor,
-            RoleId::SpecChallenger,
             RoleId::Reviewer,
-            RoleId::SeamReviewer,
-            RoleId::Challenger,
             RoleId::VisualCritic,
             RoleId::Qa,
-            RoleId::Tester,
+            RoleId::FormalVerifier,
         ] {
             prop_assert!(validate_role_separation(&member, &[RoleId::Builder], critic_role).is_err());
             prop_assert!(validate_role_separation(&member, &[critic_role], RoleId::Builder).is_err());
         }
-        prop_assert!(validate_role_separation(&member, &[RoleId::SpecAuthor], RoleId::SpecChallenger).is_err());
+        let mut own_spec = PddSpec::new(
+            "self-approve".to_owned(),
+            ProofTier::Standard,
+            member.clone(),
+            vec!["no self approval".to_owned()],
+            vec!["tests/spec.rs".to_owned()],
+        );
+        let self_sign = own_spec.record_sign_off(InvariantSignOff {
+            mode: SignOffMode::Autonomous,
+            approver: member.as_str().to_owned(),
+            approved_at_utc: "2026-12-09T00:00:00Z".to_owned(),
+        });
+        prop_assert!(self_sign.is_err());
     }
 
     /// INV-05 (Locked Spec Diff Integrity):

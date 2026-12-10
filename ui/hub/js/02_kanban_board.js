@@ -368,7 +368,7 @@ function renderKanbanBoard() {
             : '';
           let metaRow = '';
           if (col.key === 'plan' && c.kind === 'brief' && c.brief) {
-            const tier = c.brief.proof_tier || 'stateful';
+            const tier = typeof normalizeProofTier === 'function' ? normalizeProofTier(c.brief.proof_tier) : (c.brief.proof_tier || 'standard');
             const mode = c.brief.workflow_mode || 'standard';
             const tierShort = typeof getPddGuide === 'function' ? getPddGuide(tier).short : tier;
             const modeShort = typeof getWorkflowGuide === 'function' ? getWorkflowGuide(mode).short : mode;

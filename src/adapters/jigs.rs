@@ -720,7 +720,7 @@ mod tests {
     fn locked(id: &str, sha: &str) -> PddSpec {
         let mut spec = PddSpec::new(
             id.to_owned(),
-            ProofTier::Contract,
+            ProofTier::Standard,
             MemberName::parse_any("spec").unwrap(),
             Vec::new(),
             vec!["spec.rs".to_owned()],

@@ -237,6 +237,26 @@ impl TurnExecutor for ScriptedPddExecutor {
                         )
                         .await;
                     assert_eq!(ver["result"]["isError"], false);
+                    let br = self
+                        .call_mcp(
+                            &req.mcp_url,
+                            &req.mcp_token,
+                            "verify",
+                            json!({
+                                "action": "record_blast_radius",
+                                "whole_run": true,
+                                "proofs": [{
+                                    "surface": "board-ui",
+                                    "safety_fact": "locked spec passes after implementation",
+                                    "proof_step": 4,
+                                    "command": "test -f built.txt",
+                                    "exit_code": 0,
+                                    "observed": "built.txt present and verified"
+                                }]
+                            }),
+                        )
+                        .await;
+                    assert_eq!(br["result"]["isError"], false);
                     let so = self
                         .call_mcp(
                             &req.mcp_url,

@@ -482,7 +482,7 @@ async fn inv_cc2_kill_worker_updates_board_emits_ws_and_enforces_status_codes() 
 #[tokio::test]
 async fn inv_cc2_switch_model_updates_board_emits_ws_and_enforces_status_codes() {
     let h = Harness::start().await;
-    let _w = h.add_worker("model-worker", RoleId::Tester);
+    let _w = h.add_worker("model-worker", RoleId::Qa);
     let mut ws = ws_connect(h.addr).await;
     tokio::time::sleep(Duration::from_millis(150)).await;
 

@@ -173,10 +173,9 @@ fn assert_common_board_fields(card: &Value, expected_col: &str, expected_kind: &
 
 fn proof_tier_strategy() -> impl Strategy<Value = ProofTier> {
     prop_oneof![
-        Just(ProofTier::Stateful),
+        Just(ProofTier::Fast),
+        Just(ProofTier::Standard),
         Just(ProofTier::Formal),
-        Just(ProofTier::Contract),
-        Just(ProofTier::None),
     ]
 }
 
@@ -262,7 +261,7 @@ async fn inv_t2_1_t2_2_t2_3_board_embeds_full_brief_and_interview_and_omits_on_n
             title: "Completed Migration".to_owned(),
             goal: "Migrate schema".to_owned(),
             run_dir: run_dir("run-done-01"),
-            proof_tier: ProofTier::Contract,
+            proof_tier: ProofTier::Standard,
             workflow_mode: swarm_runner::core::types::WorkflowMode::Standard,
             status: "completed".to_owned(),
             started_at_utc: "2026-12-01T10:00:00Z".to_owned(),
@@ -276,7 +275,7 @@ async fn inv_t2_1_t2_2_t2_3_board_embeds_full_brief_and_interview_and_omits_on_n
             title: "Interrupted Refactor".to_owned(),
             goal: "Refactor parser".to_owned(),
             run_dir: run_dir("run-int-02"),
-            proof_tier: ProofTier::Stateful,
+            proof_tier: ProofTier::Standard,
             workflow_mode: swarm_runner::core::types::WorkflowMode::Standard,
             status: "interrupted".to_owned(),
             started_at_utc: "2026-12-01T11:00:00Z".to_owned(),
@@ -292,7 +291,7 @@ async fn inv_t2_1_t2_2_t2_3_board_embeds_full_brief_and_interview_and_omits_on_n
             "Active Running Swarm",
             "Run live swarm card test",
             &[],
-            ProofTier::Stateful,
+            ProofTier::Standard,
         )
         .expect("create running brief");
     let _running_rec = h
@@ -578,7 +577,7 @@ async fn inv_t2_5_launch_or_dismiss_brief_removes_from_plan_and_emits_repos_upda
             "Brief To Dismiss",
             "Dismissed brief goal",
             &["Drop this".to_owned()],
-            ProofTier::Contract,
+            ProofTier::Standard,
         )
         .expect("b_dismiss");
     let b_launch = h
@@ -588,7 +587,7 @@ async fn inv_t2_5_launch_or_dismiss_brief_removes_from_plan_and_emits_repos_upda
             "Brief To Launch",
             "Launched brief goal",
             &["Ship cleanly".to_owned()],
-            ProofTier::Stateful,
+            ProofTier::Standard,
         )
         .expect("b_launch");
 
