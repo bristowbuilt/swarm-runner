@@ -7,16 +7,25 @@
 //! A parked worker is judged on its own: it gets nudged about an unanswered assignment even
 //! while other workers are busy, a working member is never nudged, and nudges stay bounded.
 
+use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use swarm_runner::adapters::broker::{AddWorkerParams, BrokerEvent, SwarmBroker};
-use swarm_runner::adapters::drivers::TurnRequest;
+use swarm_runner::adapters::broker::{
+    AddWorkerParams, BrokerEvent, DesignCheckAnswer, SwarmBroker,
+};
 use swarm_runner::adapters::drivers::acp::AcpDriver;
 use swarm_runner::adapters::drivers::pi_rpc::PiRpcDriver;
+use swarm_runner::adapters::drivers::{BoxTurnFuture, TurnExecutor, TurnOutcome, TurnRequest};
+use swarm_runner::adapters::hub::SwarmHub;
 use swarm_runner::core::board::StallDiagnosis;
+use swarm_runner::core::escalation::{EscalationCategory, EscalationStatus};
 use swarm_runner::core::providers::ModelsConfig;
-use swarm_runner::core::types::{MemberName, MemberState, RoleId, Seq, WorkspaceMode};
+use swarm_runner::core::types::{
+    MemberName, MemberState, ProofTier, RoleId, Seq, WorkflowMode, WorkspaceMode,
+};
 use tempfile::TempDir;
 
 fn broker_with_two_builders(tmp: &TempDir) -> (Arc<SwarmBroker>, MemberName, MemberName) {
@@ -760,4 +769,456 @@ async fn late_failed_session_probe_does_not_abort_the_prompt_turn() {
         prompt.contains("ROLE-PROMPT"),
         "an unconfirmed resume gets the role prompt: {prompt}"
     );
+}
+
+#[derive(Debug, Default)]
+struct Gh42NoopExecutor {
+    turns: Arc<AtomicUsize>,
+}
+
+impl TurnExecutor for Gh42NoopExecutor {
+    fn execute_turn(&self, _req: TurnRequest) -> BoxTurnFuture<'_> {
+        let turns = Arc::clone(&self.turns);
+        Box::pin(async move {
+            turns.fetch_add(1, Ordering::SeqCst);
+            Ok(TurnOutcome {
+                session_id: Some("gh42-coord-session".to_owned()),
+                final_text: "end_turn".to_owned(),
+                quota_exhausted: false,
+            })
+        })
+    }
+}
+
+fn gh42_init_git_repo(dir: &Path) {
+    std::fs::create_dir_all(dir).expect("mkdir repo");
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "gh42@test.local"][..],
+        &["config", "user.name", "GH42 Test"][..],
+    ] {
+        let status = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("git init");
+        assert!(status.success(), "git {args:?} failed");
+    }
+    std::fs::write(dir.join("README.md"), "# gh42 test repo\n").expect("write README");
+    assert!(
+        Command::new("git")
+            .args(["add", "."])
+            .current_dir(dir)
+            .status()
+            .expect("git add")
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .args(["commit", "-q", "-m", "initial"])
+            .current_dir(dir)
+            .status()
+            .expect("git commit")
+            .success()
+    );
+}
+
+fn drain_unrecoverable_escalations(
+    events: &mut tokio::sync::broadcast::Receiver<BrokerEvent>,
+) -> usize {
+    let mut count = 0usize;
+    while let Ok(event) = events.try_recv() {
+        if let BrokerEvent::EscalationRequested(req) = event
+            && req.category == EscalationCategory::UnrecoverableFailure
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn unrecoverable_escalation_posts(broker: &SwarmBroker) -> Vec<String> {
+    broker
+        .read_board(&MemberName::coordinator(), Seq::ZERO, Some("*"), 200)
+        .expect("read board")
+        .into_iter()
+        .filter(|p| {
+            p.sender.is_coordinator()
+                && p.text
+                    .trim_start()
+                    .starts_with("[escalation:unrecoverable_failure]")
+        })
+        .map(|p| p.text)
+        .collect()
+}
+
+async fn wait_for_coordinator_parked(broker: &SwarmBroker, turns: &AtomicUsize, min_turns: usize) {
+    let mut parked = false;
+    for _ in 0..250 {
+        parked = turns.load(Ordering::SeqCst) >= min_turns
+            && broker
+                .list_members()
+                .expect("list members")
+                .into_iter()
+                .any(|m| m.name.is_coordinator() && m.state == MemberState::Waiting);
+        if parked {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        parked,
+        "coordinator did not finish its turn and park in time"
+    );
+}
+
+fn create_awaiting_user_escalation(
+    store: &swarm_runner::adapters::hub::AdvisorStore,
+    run_id: &str,
+    coord_summary: &str,
+    user_title: &str,
+    user_summary: &str,
+) -> String {
+    let esc = store
+        .create_escalation(
+            run_id,
+            "main",
+            EscalationCategory::ProductAmbiguity,
+            coord_summary,
+            None,
+        )
+        .expect("create escalation");
+    let promoted = store
+        .escalate_to_user(&esc.id, user_title, user_summary, &[])
+        .expect("escalate to user");
+    assert_eq!(promoted.status, EscalationStatus::AwaitingUser);
+    esc.id
+}
+
+#[tokio::test]
+async fn gh42_awaiting_user_hook_suppresses_stall_nudges_and_false_escalation_after_fyi() {
+    let tmp = TempDir::new().expect("tempdir");
+    let broker = open_broker(&tmp);
+    finished_workers(&broker);
+
+    let awaiting_user = Arc::new(AtomicBool::new(true));
+    let flag = Arc::clone(&awaiting_user);
+    broker.set_awaiting_user_check(move || flag.load(Ordering::SeqCst));
+
+    // Coordinator escalates to the owner, then posts an `[fyi]` note so the last board post
+    // is no longer `[escalation:...]` (GH #42 root cause).
+    broker
+        .request_escalation(
+            &MemberName::coordinator(),
+            EscalationCategory::ProductAmbiguity,
+            "Which deployment region should we target?",
+            None,
+            None,
+        )
+        .expect("escalate");
+    broker
+        .post_message(
+            &MemberName::coordinator(),
+            Some("main"),
+            "[fyi] Waiting for owner decision before proceeding.",
+        )
+        .expect("fyi post");
+
+    let mut events = broker.subscribe_events();
+    run_watchdog(&broker, None, 15).await;
+
+    assert_eq!(
+        whole_swarm_nudges(&broker),
+        0,
+        "active AwaitingUser escalation must suppress [stall] nudges even after [fyi]: {:?}",
+        stall_posts(&broker)
+    );
+    assert_eq!(
+        drain_unrecoverable_escalations(&mut events),
+        0,
+        "active AwaitingUser escalation must never raise UnrecoverableFailure"
+    );
+    assert!(
+        unrecoverable_escalation_posts(&broker).is_empty(),
+        "no [escalation:unrecoverable_failure] post may appear while awaiting user: {:?}",
+        unrecoverable_escalation_posts(&broker)
+    );
+
+    // Once the AwaitingUser escalation is resolved/cleared (and no open design checks or
+    // trailing `[escalation:` post remain), normal stall detection must resume.
+    awaiting_user.store(false, Ordering::SeqCst);
+    run_watchdog(&broker, None, 20).await;
+
+    assert_eq!(
+        whole_swarm_nudges(&broker),
+        3,
+        "stall nudges must resume once AwaitingUser is cleared: {:?}",
+        stall_posts(&broker)
+    );
+    assert_eq!(
+        drain_unrecoverable_escalations(&mut events),
+        1,
+        "normal UnrecoverableFailure escalation must resume after 3 fruitless nudges"
+    );
+}
+
+#[tokio::test]
+async fn gh42_hub_fresh_launch_and_resume_wire_advisor_store_awaiting_user_check() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo_dir = tmp.path().join("repo-gh42");
+    gh42_init_git_repo(&repo_dir);
+
+    let executor = Arc::new(Gh42NoopExecutor::default());
+    let turns = Arc::clone(&executor.turns);
+    let hub = Arc::new(
+        SwarmHub::open(
+            crate::with_saved_models(tmp.path().join("hub-home")),
+            executor,
+        )
+        .expect("open hub"),
+    );
+    let reg = hub.register_repo(&repo_dir).expect("register repo");
+    let brief = hub
+        .create_brief_proposal(
+            &reg.id,
+            "GH #42 Watchdog Wiring",
+            "Verify Hub wires AdvisorStore AwaitingUser check on launch and resume.",
+            &[],
+            ProofTier::Standard,
+        )
+        .expect("create brief");
+
+    // 1. Fresh launch: wire must suppress nudges/escalations while this run has AwaitingUser.
+    let rec = hub
+        .launch_brief(&reg.id, &brief.id, None, None, None)
+        .expect("launch brief");
+    let broker = hub.active_swarm(&reg.id).expect("active swarm").broker;
+    wait_for_coordinator_parked(&broker, &turns, 1).await;
+
+    let (_, store) = hub.open_store(&reg.id).expect("open store");
+    let esc_id = create_awaiting_user_escalation(
+        &store,
+        &rec.run_id,
+        "Need owner choice on rollout strategy",
+        "Choose rollout strategy",
+        "Pick staged or direct rollout.",
+    );
+
+    // Also persist an AwaitingUser escalation for a DIFFERENT run in the same repo so we prove
+    // the store check is scoped to this run_id.
+    let _other_esc_id = create_awaiting_user_escalation(
+        &store,
+        "run-other-unrelated",
+        "Unrelated run question",
+        "Unrelated run decision",
+        "Belongs to another run.",
+    );
+
+    // Coordinator posts `[fyi]` so `last_post` is NOT `[escalation:`.
+    broker
+        .post_message(
+            &MemberName::coordinator(),
+            Some("main"),
+            "[fyi] Waiting for owner response on the Decision Card.",
+        )
+        .expect("fyi post");
+
+    let mut events = broker.subscribe_events();
+    run_watchdog(&broker, None, 15).await;
+    assert_eq!(
+        whole_swarm_nudges(&broker),
+        0,
+        "fresh Hub launch must suppress [stall] nudges while AwaitingUser is open: {:?}",
+        stall_posts(&broker)
+    );
+    assert_eq!(
+        drain_unrecoverable_escalations(&mut events),
+        0,
+        "fresh Hub launch must not raise UnrecoverableFailure while AwaitingUser is open"
+    );
+
+    // 2. Run resume: re-opened broker must ALSO have the store-backed AwaitingUser check wired.
+    hub.shutdown_all_swarms();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let turns_before_resume = turns.load(Ordering::SeqCst);
+    hub.resume_run(&reg.id, &rec.run_id).expect("resume run");
+    let resumed_broker = hub.active_swarm(&reg.id).expect("resumed swarm").broker;
+    wait_for_coordinator_parked(&resumed_broker, &turns, turns_before_resume + 1).await;
+
+    let mut resumed_events = resumed_broker.subscribe_events();
+    run_watchdog(&resumed_broker, None, 15).await;
+    assert_eq!(
+        whole_swarm_nudges(&resumed_broker),
+        0,
+        "resumed Hub run must suppress [stall] nudges while AwaitingUser is open: {:?}",
+        stall_posts(&resumed_broker)
+    );
+    assert_eq!(
+        drain_unrecoverable_escalations(&mut resumed_events),
+        0,
+        "resumed Hub run must not raise UnrecoverableFailure while AwaitingUser is open"
+    );
+
+    // 3. Dismissing this run's AwaitingUser escalation resumes normal stall detection even though
+    //    `run-other-unrelated` still has an AwaitingUser escalation in the same AdvisorStore.
+    store
+        .dismiss_escalation(&esc_id, Some("resolved in test"))
+        .expect("dismiss escalation");
+    run_watchdog(&resumed_broker, None, 20).await;
+
+    assert_eq!(
+        whole_swarm_nudges(&resumed_broker),
+        3,
+        "stall nudges must resume for this run once its AwaitingUser escalation is dismissed: {:?}",
+        stall_posts(&resumed_broker)
+    );
+    assert_eq!(
+        drain_unrecoverable_escalations(&mut resumed_events),
+        1,
+        "normal UnrecoverableFailure escalation must resume once this run's AwaitingUser clears"
+    );
+
+    hub.shutdown_all_swarms();
+}
+
+#[tokio::test]
+async fn gh42_pending_advisor_triage_window_still_suppressed_by_last_post_fallback() {
+    let tmp = TempDir::new().expect("tempdir");
+    let broker = open_broker(&tmp);
+    finished_workers(&broker);
+
+    // Simulate Hub store during PendingAdvisor triage: hook returns false (not AwaitingUser yet),
+    // while the board's last non-stall post is the coordinator's `[escalation:...]` note.
+    broker.set_awaiting_user_check(|| false);
+    broker
+        .request_escalation(
+            &MemberName::coordinator(),
+            EscalationCategory::ProductAmbiguity,
+            "Pending Advisor triage before AwaitingUser promotion",
+            None,
+            None,
+        )
+        .expect("escalate");
+
+    let mut events = broker.subscribe_events();
+    run_watchdog(&broker, None, 15).await;
+    assert_eq!(
+        whole_swarm_nudges(&broker),
+        0,
+        "last-post [escalation: fallback must suppress nudges during PendingAdvisor triage: {:?}",
+        stall_posts(&broker)
+    );
+    assert_eq!(
+        drain_unrecoverable_escalations(&mut events),
+        0,
+        "must not raise UnrecoverableFailure during PendingAdvisor triage"
+    );
+
+    // Once a non-escalation post follows and no AwaitingUser escalation exists, monitoring resumes.
+    broker
+        .post_message(
+            &MemberName::coordinator(),
+            Some("main"),
+            "[fyi] Escalation no longer pending user action.",
+        )
+        .expect("fyi post");
+    run_watchdog(&broker, None, 20).await;
+    assert_eq!(
+        whole_swarm_nudges(&broker),
+        3,
+        "monitoring must resume when hook is false and last_post is not [escalation:: {:?}",
+        stall_posts(&broker)
+    );
+    assert_eq!(drain_unrecoverable_escalations(&mut events), 1);
+}
+
+#[tokio::test]
+async fn gh42_standalone_broker_fallbacks_remain_intact() {
+    // Part A: standalone broker (no awaiting_user hook) suppresses nudges on trailing `[escalation:`.
+    let tmp_a = TempDir::new().expect("tempdir a");
+    let broker_a = open_broker(&tmp_a);
+    finished_workers(&broker_a);
+    broker_a
+        .request_escalation(
+            &MemberName::coordinator(),
+            EscalationCategory::ProductAmbiguity,
+            "Standalone escalation awaiting human",
+            None,
+            None,
+        )
+        .expect("escalate");
+    let mut events_a = broker_a.subscribe_events();
+    run_watchdog(&broker_a, None, 15).await;
+    assert_eq!(
+        whole_swarm_nudges(&broker_a),
+        0,
+        "standalone last_post [escalation: fallback must suppress nudges: {:?}",
+        stall_posts(&broker_a)
+    );
+    assert_eq!(drain_unrecoverable_escalations(&mut events_a), 0);
+
+    // Part B: standalone broker suppresses nudges while an open design check awaits the owner,
+    // even when followed by a coordinator `[fyi]` post, and resumes once closed.
+    let tmp_b = TempDir::new().expect("tempdir b");
+    let broker_b = open_broker(&tmp_b);
+    broker_b
+        .set_workflow_mode(WorkflowMode::DesignIteration)
+        .expect("design mode");
+    let worker = add_builder(&broker_b, "builder-1");
+    broker_b
+        .post_message(&worker, Some("main"), "@coordinator [done] screen ready")
+        .expect("worker done");
+    set_state(&broker_b, &worker, MemberState::Waiting);
+    set_state(&broker_b, &MemberName::coordinator(), MemberState::Waiting);
+
+    let req = broker_b
+        .request_design_check(
+            &worker,
+            "Header layout",
+            "Check visual alignment",
+            &["Screenshot: /tmp/header.png | desktop header".to_owned()],
+        )
+        .expect("request design check");
+    broker_b
+        .post_message(
+            &MemberName::coordinator(),
+            Some("main"),
+            "[fyi] Waiting for owner visual sign-off.",
+        )
+        .expect("fyi post");
+
+    let mut events_b = broker_b.subscribe_events();
+    run_watchdog(&broker_b, None, 15).await;
+    assert_eq!(
+        whole_swarm_nudges(&broker_b),
+        0,
+        "open design check fallback must suppress nudges even after [fyi]: {:?}",
+        stall_posts(&broker_b)
+    );
+    assert_eq!(drain_unrecoverable_escalations(&mut events_b), 0);
+
+    broker_b
+        .answer_design_check(&worker, req.post_seq.as_u64(), &DesignCheckAnswer::Close)
+        .expect("close design check");
+    broker_b
+        .post_message(&worker, Some("main"), "@coordinator [done] acknowledged")
+        .expect("worker ack");
+    broker_b
+        .post_message(
+            &MemberName::coordinator(),
+            Some("main"),
+            "[fyi] Design check closed.",
+        )
+        .expect("fyi post after close");
+    set_state(&broker_b, &worker, MemberState::Waiting);
+    set_state(&broker_b, &MemberName::coordinator(), MemberState::Waiting);
+
+    run_watchdog(&broker_b, None, 20).await;
+    assert_eq!(
+        whole_swarm_nudges(&broker_b),
+        3,
+        "standalone stall detection must resume once design check is closed: {:?}",
+        stall_posts(&broker_b)
+    );
+    assert_eq!(drain_unrecoverable_escalations(&mut events_b), 1);
 }

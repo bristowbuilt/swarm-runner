@@ -105,6 +105,18 @@ impl WatchdogActivityState {
 }
 
 impl SwarmBroker {
+    /// Installs an optional read-only predicate consulted by the stall watchdog to check whether
+    /// this run has an open owner-facing escalation (`EscalationStatus::AwaitingUser`) in the
+    /// persisted Hub store, even after later board posts (such as `[fyi]`) follow the
+    /// coordinator's `[escalation:...]` note.
+    pub fn set_awaiting_user_check<F>(&self, check: F)
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        let _ = check;
+        todo!("store awaiting_user predicate on SwarmBroker and consult it in swarm_progress")
+    }
+
     /// Records a live tool-call / token-stream heartbeat for `member`.
     pub fn record_turn_heartbeat(&self, member: &MemberName) {
         if let Ok(mut state) = self.watchdog_state.lock() {
