@@ -75,6 +75,9 @@ fn setup_broker() -> BrokerFixture {
         .set_workflow_mode(WorkflowMode::Standard)
         .expect("mode");
     broker.set_proof_tier(ProofTier::Stateful).expect("tier");
+    broker
+        .set_inherit_workspace_consent(true)
+        .expect("inherit consent");
 
     let coord = MemberName::coordinator();
     for (name, role) in [

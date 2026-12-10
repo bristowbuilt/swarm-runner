@@ -8,6 +8,7 @@ let linearDiscoveredTeams = [];
 let integrationsBusy = { savingRepo: false };
 let integrationsTestState = {
   github: { loading: false, result: null },
+  githubProbe: { loading: false, result: null },
   linear: { loading: false, result: null }
 };
 let integrationsDraft = {
@@ -55,7 +56,11 @@ function formatTokenSourceLabel(source) {
 }
 
 async function loadIntegrationsSettings({ repoId = null } = {}) {
+  const prevRepoId = integrationsRepoId;
   integrationsRepoId = resolveIntegrationsRepoId(repoId);
+  if (prevRepoId && prevRepoId !== integrationsRepoId) {
+    integrationsTestState.githubProbe = { loading: false, result: null };
+  }
   const pane = $('spane-integrations');
   if (!integrationsStatus && pane && $('settings-modal').classList.contains('open') && settingsTab === 'integrations') {
     pane.innerHTML = '<div class="empty-state"><p>Loading GitHub &amp; Linear integration status…</p></div>';
@@ -79,18 +84,47 @@ async function loadIntegrationsSettings({ repoId = null } = {}) {
 
 async function testGitHubIntegration() {
   integrationsTestState.github = { loading: true, result: null };
+  if (integrationsRepoId) integrationsTestState.githubProbe = { loading: true, result: null };
   renderIntegrationsTab();
   try {
-    const r = await apiFetch('/api/settings/integrations/github/test', { method: 'POST' });
+    const reqOpts = integrationsRepoId
+      ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ repo_id: integrationsRepoId }) }
+      : { method: 'POST' };
+    const r = await apiFetch('/api/settings/integrations/github/test', reqOpts);
     if (!r) {
       integrationsTestState.github = { loading: false, result: { ok: false, error: 'Hub unreachable' } };
+      integrationsTestState.githubProbe = { loading: false, result: null };
     } else {
       const data = await r.json();
       integrationsTestState.github = { loading: false, result: data };
-      toast(data.ok && data.login ? `GitHub connected as @${data.login}` : (data.error || 'GitHub connection test failed'), data.ok ? 'ok' : 'err');
+      integrationsTestState.githubProbe = { loading: false, result: data.repo_probe || null };
+      const probe = data.repo_probe;
+      if (data.ok && probe && !probe.ok) {
+        const missing = Array.isArray(probe.missing_permission_labels) ? probe.missing_permission_labels : [];
+        toast(missing.length ? `GitHub connected as @${data.login || ''}, missing permissions: ${missing.join(', ')}` : (probe.error || 'Repository permission probe failed'), 'err');
+      } else {
+        toast(data.ok && data.login ? `GitHub connected as @${data.login}` : (data.error || 'GitHub connection test failed'), data.ok ? 'ok' : 'err');
+      }
     }
   } catch (err) {
     integrationsTestState.github = { loading: false, result: { ok: false, error: String(err) } };
+    integrationsTestState.githubProbe = { loading: false, result: null };
+  }
+  renderIntegrationsTab();
+}
+
+async function probeGitHubRepoPermissions() {
+  if (!integrationsRepoId) return;
+  integrationsTestState.githubProbe = { loading: true, result: null };
+  renderIntegrationsTab();
+  try {
+    const r = await apiFetch(`/api/repos/${encodeURIComponent(integrationsRepoId)}/integrations/github/probe`, { method: 'POST' });
+    const data = r ? await r.json() : { ok: false, error: 'Hub unreachable' };
+    integrationsTestState.githubProbe = { loading: false, result: data };
+    const missing = Array.isArray(data.missing_permission_labels) ? data.missing_permission_labels : [];
+    toast(data.ok ? `GitHub permissions verified for ${data.owner}/${data.repo}` : (missing.length ? `Missing GitHub permissions: ${missing.join(', ')}` : (data.error || 'GitHub permission probe failed')), data.ok ? 'ok' : 'err');
+  } catch (err) {
+    integrationsTestState.githubProbe = { loading: false, result: { ok: false, error: String(err) } };
   }
   renderIntegrationsTab();
 }
@@ -187,6 +221,9 @@ async function saveRepoIntegrationsBinding(opts = {}) {
       integrationsRepoConfig = await r.json();
       hydrateIntegrationsDraft(integrationsRepoConfig);
       toast('Repository integration bindings saved');
+      if (!opts.clearGithub && integrationsRepoConfig && integrationsRepoConfig.github) {
+        await probeGitHubRepoPermissions();
+      }
     } else {
       let msg = `Failed to save bindings (HTTP ${r.status})`;
       try { const body = await r.json(); if (body && body.error) msg = body.error; } catch (_) {}
@@ -198,15 +235,43 @@ async function saveRepoIntegrationsBinding(opts = {}) {
   }
 }
 
+function renderCapabilityPill(label, status) {
+  const cls = status === 'allowed' ? 'ok' : status === 'denied' ? 'bad' : 'mut';
+  return `<span class="pill ${cls}">${esc(label)}: ${status === 'allowed' ? 'ok' : status === 'denied' ? 'denied' : 'unknown'}</span>`;
+}
+
+function renderGitHubProbeBox(probe, loading) {
+  if (loading) return '<div class="integration-result"><span class="pill acc">probing…</span><span>Checking repository permissions…</span></div>';
+  if (!probe) return '';
+  const slug = probe.owner && probe.repo ? `${probe.owner}/${probe.repo}` : '';
+  const originText = [formatTokenSourceLabel(probe.source), probe.secret_key, probe.masked_hint].filter(Boolean).join(' · ');
+  const caps = [
+    renderCapabilityPill('Read repo', probe.can_read_repo),
+    renderCapabilityPill('Read issues', probe.can_read_issues),
+    renderCapabilityPill('Write issues', probe.can_write_issues),
+    renderCapabilityPill('Push', probe.can_push),
+    renderCapabilityPill('Open PR', probe.can_open_pr)
+  ].join(' ');
+  const missingLabels = Array.isArray(probe.missing_permission_labels) ? probe.missing_permission_labels : [];
+  const missingHtml = missingLabels.length
+    ? `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:6px"><span style="font-size:12px;color:var(--bad)">Missing permissions:</span>${missingLabels.map(lbl => `<span class="pill bad">${esc(lbl)}</span>`).join('')}</div>`
+    : '';
+  const errHtml = probe.error ? `<div style="margin-top:6px;font-size:12px">${esc(probe.error)}</div>` : '';
+  return `<div class="integration-result ${probe.ok ? 'ok' : 'bad'}" data-github-probe-result="true"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span class="pill ${probe.ok ? 'ok' : 'bad'}">${probe.ok ? 'permissions ok' : 'scope issue'}</span><span>${slug ? `<strong>${esc(slug)}</strong>` : 'Repository probe'}${originText ? ` · ${esc(originText)}` : ''}</span></div><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:6px">${caps}</div>${missingHtml}${errHtml}</div>`;
+}
+
 function renderGitHubTestBox() {
   const { loading, result } = integrationsTestState.github;
-  if (loading) return '<div class="integration-result"><span class="pill acc">testing…</span><span>Checking GitHub identity…</span></div>';
-  if (!result) return '';
-  if (result.ok) {
-    const namePart = result.name ? ` (${esc(result.name)})` : '';
-    return `<div class="integration-result ok"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span class="pill ok">connected</span><span>Signed in as <strong>@${esc(result.login || '')}</strong>${namePart} · via ${esc(formatTokenSourceLabel(result.source))}</span></div></div>`;
+  const probeState = integrationsTestState.githubProbe || { loading: false, result: null };
+  const probe = probeState.result || (result && result.repo_probe) || null;
+  let identityHtml = '';
+  if (loading) identityHtml = '<div class="integration-result"><span class="pill acc">testing…</span><span>Checking GitHub identity…</span></div>';
+  else if (result) {
+    identityHtml = result.ok
+      ? `<div class="integration-result ok"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><span class="pill ok">connected</span><span>Signed in as <strong>@${esc(result.login || '')}</strong>${result.name ? ` (${esc(result.name)})` : ''} · via ${esc(formatTokenSourceLabel(result.source))}</span></div></div>`
+      : `<div class="integration-result bad"><span class="pill bad">error</span><span>${esc(result.error || 'Connection failed')}</span></div>`;
   }
-  return `<div class="integration-result bad"><span class="pill bad">error</span><span>${esc(result.error || 'Connection failed')}</span></div>`;
+  return `${identityHtml}${loading ? '' : renderGitHubProbeBox(probe, probeState.loading)}`;
 }
 
 function renderLinearTestBox() {
@@ -296,6 +361,7 @@ function renderIntegrationsTab() {
         </div>
         <div class="integration-actions">
           <button type="button" class="btn sm" id="test-github-btn" ${integrationsTestState.github.loading ? 'disabled' : ''}>${integrationsTestState.github.loading ? 'Testing…' : 'Test Connection'}</button>
+          ${activeRepo ? `<button type="button" class="btn sm" id="probe-github-btn" ${integrationsTestState.githubProbe.loading ? 'disabled' : ''}>${integrationsTestState.githubProbe.loading ? 'Probing…' : 'Probe Permissions'}</button>` : ''}
         </div>
         ${renderGitHubTestBox()}
         <div class="integration-binding-box">
@@ -361,6 +427,8 @@ function bindIntegrationsEvents() {
       await deleteSecretKey(e.target.closest('[data-int-secret-delete]').dataset.intSecretDelete);
     } else if (e.target.closest('#test-github-btn')) {
       await testGitHubIntegration();
+    } else if (e.target.closest('#probe-github-btn')) {
+      await probeGitHubRepoPermissions();
     } else if (e.target.closest('#test-linear-btn')) {
       await testLinearIntegration();
     } else if (e.target.closest('#save-repo-integrations-gh') || e.target.closest('#save-repo-integrations-lin')) {

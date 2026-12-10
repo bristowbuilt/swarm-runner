@@ -91,18 +91,22 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         let branch_name = format!("mechanic/{mech_id}");
         let mech_root = repo_path.join(".swarm/mechanics").join(&mech_id);
         let wt_dir = mech_root.join("worktree");
-        fs::create_dir_all(&mech_root)?;
-        git::create_worktree(&repo_path, &wt_dir, &branch_name).map_err(|e| {
-            HubError::InvalidPath(format!("failed to create mechanic worktree: {e}"))
-        })?;
-        let _cleanup = WorktreeCleanup {
-            repo_root: repo_path.clone(),
-            worktree_dir: wt_dir.clone(),
-            branch_name: branch_name.clone(),
-        };
 
         let run = new_running_mechanic_record(&mech_id, title, instructions, &base_sha);
         store.upsert_mechanic_run(&run)?;
+
+        let _cleanup =
+            match prepare_mechanic_worktree(&repo_path, &mech_root, &wt_dir, &branch_name) {
+                Ok(cleanup) => cleanup,
+                Err(err) => {
+                    return self.finalize_mechanic_run(
+                        repo_id,
+                        run,
+                        MechanicStatus::Failed,
+                        Some(err),
+                    );
+                }
+            };
 
         let config = load_or_detect_project_config(&repo_path)?;
         let packs = PacksLoader::default_from_env_or_cwd();
@@ -485,6 +489,25 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         self.emit(HubEvent::ReposUpdated);
         Ok(run)
     }
+}
+
+fn prepare_mechanic_worktree(
+    repo_path: &Path,
+    mech_root: &Path,
+    wt_dir: &Path,
+    branch_name: &str,
+) -> Result<WorktreeCleanup, String> {
+    fs::create_dir_all(mech_root)
+        .map_err(|err| format!("failed to create mechanic directory: {err}"))?;
+    if let Err(err) = git::create_worktree(repo_path, wt_dir, branch_name) {
+        let _ = fs::remove_dir_all(mech_root);
+        return Err(format!("failed to create mechanic worktree: {err}"));
+    }
+    Ok(WorktreeCleanup {
+        repo_root: repo_path.to_path_buf(),
+        worktree_dir: wt_dir.to_path_buf(),
+        branch_name: branch_name.to_owned(),
+    })
 }
 
 fn new_running_mechanic_record(

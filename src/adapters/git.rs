@@ -133,21 +133,42 @@ pub fn read_file_at_rev(repo: &Path, rev: &str, rel_path: &str) -> Option<String
 
 /// Creates a `workspace: "share"` git worktree on a dedicated branch off `HEAD`,
 /// pre-warming git-ignored build caches via APFS Copy-on-Write clones or lockfile-matched symlinks.
+///
+/// If `git worktree add` fails after creating `branch_name` (e.g. blocked directory or path
+/// length error), deletes the newly created orphan branch while preserving any branch that
+/// already existed prior to this call.
 pub fn create_worktree(
     repo: &Path,
     worktree_dir: &Path,
     branch_name: &str,
 ) -> Result<PathBuf, GitError> {
+    let existed_before = branch_exists(repo, branch_name);
     let wt_str = worktree_dir.to_string_lossy().to_string();
-    let _ = run_git(
+    if let Err(err) = run_git(
         repo,
         &["worktree", "add", "-b", branch_name, &wt_str, "HEAD"],
-    )?;
+    ) {
+        if !existed_before
+            && branch_exists(repo, branch_name)
+            && delete_branch(repo, branch_name).is_err()
+        {
+            let _ = run_git(repo, &["worktree", "prune"]);
+            let _ = delete_branch(repo, branch_name);
+        }
+        return Err(err);
+    }
     let cache_cfg = load_or_detect_project_config(repo).ok().map(|c| c.cache);
     if worktree_cache::is_worktree_warming_enabled(cache_cfg.as_ref()) {
         let _ = worktree_cache::warm_worktree_caches(repo, worktree_dir);
     }
     Ok(worktree_dir.to_path_buf())
+}
+
+/// Creates local branch `branch_name` pointing at `commit_sha` without switching the checkout.
+pub fn create_branch_at(repo: &Path, branch_name: &str, commit_sha: &str) -> Result<(), GitError> {
+    let resolved = resolve_commit_sha(repo, commit_sha)?;
+    let _ = run_git(repo, &["branch", branch_name, &resolved])?;
+    Ok(())
 }
 
 /// Removes a worker's isolated git worktree cleanly on permanent `kill`.

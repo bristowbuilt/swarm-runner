@@ -66,6 +66,9 @@ fn setup() -> Setup {
     )
     .expect("broker");
     broker.set_proof_tier(ProofTier::Stateful).expect("tier");
+    broker
+        .set_inherit_workspace_consent(true)
+        .expect("inherit consent");
     for (worker, role) in [
         ("spec-auth", RoleId::SpecAuthor),
         ("rev", RoleId::Reviewer),
