@@ -353,7 +353,12 @@ fn inv_3_gc_treats_paused_identically_to_interrupted() {
         let item = report
             .items
             .iter()
-            .find(|it| it.what.contains(needle))
+            // git lists worktree paths with `/` on Windows too.
+            .find(|it| {
+                it.what
+                    .replace('\\', "/")
+                    .contains(&needle.replace('\\', "/"))
+            })
             .unwrap_or_else(|| panic!("missing gc item {needle:?} in {:?}", report.items));
         let lower = item.why.to_ascii_lowercase();
         assert!(!item.safe, "{label} must be kept: {item:?}");

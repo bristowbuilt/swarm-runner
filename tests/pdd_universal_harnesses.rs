@@ -1,3 +1,5 @@
+// Uses Unix-only APIs (std::os::unix); Windows runs the suites CI lists for it.
+#![cfg(unix)]
 //! PDD Layer 1 executable proof suite for Universal Harnesses, Embedded Packs,
 //! Daemon PATH Augmentation, Advisor Routing Precedence, Provider Discovery/Smoke Test,
 //! Global Model Settings, and Diagnostics (`universal-harnesses-v1`).

@@ -106,8 +106,8 @@ impl SwarmBroker {
             "run_check",
             "a scout is read-only and cannot run or record checks; report what you found with write_notes",
         )?;
-        let specs = self.list_pdd_specs()?;
         let effective_member = target_member.unwrap_or(actor);
+        let specs = specs_for_member(self.list_pdd_specs()?, effective_member);
         let (target_dir, owned_paths, stored_base_sha) =
             self.resolve_check_target(actor, effective_member)?;
         // A builder that rebased onto the root (as the merge queue asks after a conflict) carries
@@ -331,9 +331,62 @@ fn is_clean_ignoring_swarm(target_dir: &Path) -> bool {
     })
 }
 
+/// A builder's check holds only the specs assigned to it (or to nobody): another ticket's locked
+/// spec is not on that builder's branch, so checking it there always reports it changed.
+/// A member no spec is assigned to (the coordinator at the root) keeps every spec.
+fn specs_for_member(specs: Vec<PddSpec>, member: &MemberName) -> Vec<PddSpec> {
+    if !specs.iter().any(|s| s.assigned_builders.contains(member)) {
+        return specs;
+    }
+    specs
+        .into_iter()
+        .filter(|s| s.assigned_builders.is_empty() || s.assigned_builders.contains(member))
+        .collect()
+}
+
 #[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "unit tests")]
 mod tests {
-    use super::full_check_cache_key;
+    use super::{full_check_cache_key, specs_for_member};
+    use crate::core::pdd::PddSpec;
+    use crate::core::types::{MemberName, ProofTier};
+
+    #[test]
+    fn a_builder_is_checked_only_against_its_own_and_unassigned_specs() {
+        let who = |n: &str| MemberName::parse_worker(n).unwrap();
+        let spec = |id: &str, builders: &[&str]| {
+            let mut s = PddSpec::new(
+                id.into(),
+                ProofTier::Stateful,
+                who("spec-a"),
+                vec![],
+                vec![format!("tests/{id}.rs")],
+            );
+            s.assigned_builders = builders.iter().map(|b| who(b)).collect();
+            s
+        };
+        let specs = || {
+            vec![
+                spec("t1", &["builder-t1"]),
+                spec("t2", &["builder-t2"]),
+                spec("shared", &[]),
+            ]
+        };
+        let ids = |v: Vec<PddSpec>| v.into_iter().map(|s| s.spec_id).collect::<Vec<_>>();
+
+        assert_eq!(
+            ids(specs_for_member(specs(), &who("builder-t1"))),
+            ["t1", "shared"]
+        );
+        assert_eq!(
+            ids(specs_for_member(specs(), &who("builder-t2"))),
+            ["t2", "shared"]
+        );
+        assert_eq!(
+            ids(specs_for_member(specs(), &MemberName::coordinator())),
+            ["t1", "t2", "shared"]
+        );
+    }
 
     #[test]
     fn a_saved_pass_is_not_shared_across_fences_with_different_bases() {
