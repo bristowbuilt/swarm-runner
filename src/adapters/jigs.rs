@@ -170,7 +170,22 @@ pub fn run_check_suite_with_fence_and_mode(
     let mut locked_spec_violations = Vec::new();
     for spec in locked_specs {
         if let Some(lock_commit) = &spec.locked_commit {
-            if let Ok(changed) = git::changed_files_since(target, lock_commit) {
+            if let Ok(mut changed) = git::changed_files_since(target, lock_commit) {
+                // A path a later lock re-pinned is that lock's to guard: a revised spec (v2)
+                // changes the file v1 locked, so checking v1 alone would always fail.
+                changed.retain(|path| {
+                    !locked_specs.iter().any(|later| {
+                        later.locked_commit.as_deref().is_some_and(|c| {
+                            c != lock_commit.as_str()
+                                && verify_locked_spec_unchanged(
+                                    &later.locked_paths,
+                                    std::slice::from_ref(path),
+                                )
+                                .is_err()
+                                && git::is_ancestor(target, lock_commit, c)
+                        })
+                    })
+                });
                 if let Err(err) = verify_locked_spec_unchanged(&spec.locked_paths, &changed) {
                     locked_spec_violations.push(err.to_string());
                 }
@@ -668,5 +683,79 @@ mod doctor_preflight_tests {
                 .contains(failing.to_string_lossy().as_ref())
         );
         assert!(bad_check.required_for.contains("Fix:"));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "unit tests")]
+mod tests {
+    use super::*;
+    use crate::core::types::MemberName;
+    use crate::core::types::ProofTier;
+
+    fn commit(dir: &Path, body: &str) -> String {
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        fs::write(dir.join("spec.rs"), body).unwrap();
+        run(&["add", "-A"]);
+        run(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-qm",
+            "c",
+        ]);
+        run(&["rev-parse", "HEAD"])
+    }
+
+    fn locked(id: &str, sha: &str) -> PddSpec {
+        let mut spec = PddSpec::new(
+            id.to_owned(),
+            ProofTier::Contract,
+            MemberName::parse_any("spec").unwrap(),
+            Vec::new(),
+            vec!["spec.rs".to_owned()],
+        );
+        spec.locked_commit = Some(sha.to_owned());
+        spec
+    }
+
+    #[test]
+    fn a_revised_spec_lock_supersedes_the_earlier_lock_on_the_same_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "-q"])
+                .current_dir(dir)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let v1 = commit(dir, "v1");
+        let v2 = commit(dir, "v2");
+        let packs = PacksLoader::new(dir.join("no-packs"));
+        let check = |specs: &[PddSpec]| {
+            run_check_suite(dir, &ProjectConfig::default(), &packs, None, specs, false)
+                .locked_spec_violations
+        };
+
+        assert_eq!(
+            check(&[locked("v1", &v1), locked("v2", &v2)]),
+            Vec::<String>::new()
+        );
+        // The later lock still guards the file, and v1 alone still sees v2's edit.
+        assert_eq!(check(&[locked("v1", &v1)]).len(), 1);
+        commit(dir, "edited after v2");
+        assert_eq!(check(&[locked("v1", &v1), locked("v2", &v2)]).len(), 1);
     }
 }
