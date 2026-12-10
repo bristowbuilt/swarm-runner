@@ -15,6 +15,7 @@ Formal verification combines `swarm-runner doctor --json` toolchain discovery, t
 - Run `swarm-runner doctor --json --target <repo>` to verify formal toolchain readiness.
 - Add a `formal-verifier` worker (`@fv-1`) in a `Standard` run (on `formal` preset or whenever `.swarm/formal/**` changes in the diff) and call MCP tool `run_formal_check` as any of the 4 independent verifiers with `spec_path`/`cfg_path` (or omit both to auto-discover a sole `.tla`/`.cfg` pair under `.swarm/formal/`), optional `view_path`/`broken_cfg_path`/`sync_commit_sha`, and `broken_spec_path` or `broken_spec_content`.
 - Call `verify{action:"record_signoff", whole_run:true, ..., safety_proofs:[...]}` (or `verify{action:"record_blast_radius", proofs:[...]}`) as `@fv-1`, call `verify{action:"status"}`, and inspect `GET /board` `obligations[]`, `proofs[]` (`kind: "formal_model"`), projected `formal_checks[]`, and `completion_gate.checks[id="formal_verification"]`.
+- When `.swarm/formal/SKILL.md` exists, Hub Advisor also auto-discovers it (`Sync commit:` + invariants, `.tla`/`.cfg` files) across runs without adding any 5th verifier role (Feature `06`).
 
 ## Driving it with ctl
 

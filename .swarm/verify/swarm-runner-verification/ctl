@@ -6,6 +6,7 @@ const path = require('node:path');
 const net = require('node:net');
 const vm = require('node:vm');
 const { spawn, spawnSync } = require('node:child_process');
+const crypto = require('node:crypto');
 
 const DEFAULT_STATE_DIR = process.env.SWARM_VERIFY_STATE_DIR || '/tmp/swarm-runner-verify-state';
 const DEFAULT_EVIDENCE_DIR = process.env.SWARM_VERIFY_EVIDENCE_DIR || '/tmp/swarm-runner-verify-evidence';
@@ -35,6 +36,7 @@ const FEATURE_LIST = [
   { num: '03', id: '03-verification-pack-runner', fn: verify03VerificationPackRunner },
   { num: '04', id: '04-formal-verifier-and-tlc', fn: verify04FormalVerifierAndTlc },
   { num: '05', id: '05-board-and-hub-ui', fn: verify05BoardAndHubUi },
+  { num: '06', id: '06-benchmarks-advisor-and-perf', fn: verify06BenchmarksAdvisorAndPerf },
 ];
 
 const INV_A7_FORBIDDEN = ['http://', 'https://', '@import', 'cdn.'];
@@ -47,7 +49,7 @@ Usage:
   ctl seed   [--state-dir <dir>]
   ctl doctor [--state-dir <dir>]
   ctl status [--state-dir <dir>]
-  ctl verify <01..05|slug|all> [--state-dir <dir>] [--evidence-dir <dir>]
+  ctl verify <01..06|slug|all> [--state-dir <dir>] [--evidence-dir <dir>]
   ctl down   [--state-dir <dir>]
   ctl help
 
@@ -58,6 +60,7 @@ Targets for verify:
   03 | 03-verification-pack-runner
   04 | 04-formal-verifier-and-tlc
   05 | 05-board-and-hub-ui
+  06 | 06-benchmarks-advisor-and-perf
 
 Environment overrides:
   SWARM_RUNNER_BIN           Prebuilt swarm-runner binary path
@@ -1027,10 +1030,56 @@ async function verify01CraftPlaybooks(state, _seed, evDir) {
       && coordFormalOut.includes('verify{action:"record_blast_radius"')
       && coordFormalOut.includes('withdraw_spec')
       && coordFormalOut.includes('Verification Lever')
+      && coordFormalOut.includes('Never add a 5th `benchmarker` role')
+      && coordFormalOut.includes('ProofKind::Benchmark')
+      && coordFormalOut.includes('run_benchmark')
       && specAuthFormalOut.includes('supersedes')
       && specAuthFormalOut.includes('withdraw_spec')
       && specAuthFormalOut.includes('Build the Lever'),
-    'Embedded Tier-3 coordinator (4 active verifier roles, single-ticket Step-4, diff-only formal trigger, verify tool) and spec-author contracts verified'
+    'Embedded Tier-3 coordinator (4 active verifier roles, no 5th benchmarker role, single-ticket Step-4, diff-only formal & benchmark triggers, verify/run_benchmark tools) and spec-author contracts verified'
+  );
+
+  // Tier-3 QA receives Explain the Number on Standard (and not on Fast)
+  const qaStdPlayOut = render(repoStdClean, 'qa', emptyPacks);
+  const qaFastPlayOut = render(mkRepo('repo-fast-explain', 'fast'), 'qa', emptyPacks);
+  record(
+    'tier3_qa_explain_the_number_contract',
+    qaStdPlayOut.includes('# Craft Playbook: Explain the Number')
+      && qaStdPlayOut.includes('benchmark-checklist')
+      && qaStdPlayOut.includes('run_benchmark')
+      && qaStdPlayOut.includes('ExplainTheNumber')
+      && qaStdPlayOut.includes('dominant_limiter')
+      && qaStdPlayOut.includes('measurement_hygiene')
+      && !qaFastPlayOut.includes('Explain the Number'),
+    'QA receives Explain the Number + benchmark-checklist + run_benchmark contract on Standard and excludes it on Fast'
+  );
+
+  // Explain the Number is scoped exclusively to QA (excluded from visual-critic, coordinator, builder, reviewer)
+  const vcStdOut = render(repoStdClean, 'visual-critic', emptyPacks);
+  const bldStdCheckOut = render(repoStdClean, 'builder', emptyPacks);
+  const revStdCheckOut = render(repoStdClean, 'reviewer', emptyPacks);
+  record(
+    'visual_critic_scoping_excludes_explain_the_number',
+    vcStdOut.includes('Prove It Works')
+      && vcStdOut.includes('Verification Lever')
+      && !vcStdOut.includes('# Craft Playbook: Explain the Number')
+      && !coordFormalOut.includes('# Craft Playbook: Explain the Number')
+      && !bldStdCheckOut.includes('# Craft Playbook: Explain the Number')
+      && !revStdCheckOut.includes('# Craft Playbook: Explain the Number'),
+    'Explain the Number is scoped strictly to QA and omitted from visual-critic, coordinator, builder, and reviewer'
+  );
+
+  // 4-verifier role preservation: CLI rejects unknown 5th `benchmarker` role
+  const benchRoleRes = runSync(
+    state.binary,
+    ['render-prompt', '--target', repoStdClean, '--role', 'benchmarker'],
+    { cwd: state.stateDir }
+  );
+  const benchRoleOut = `${benchRoleRes.stderr || ''}\n${benchRoleRes.stdout || ''}`;
+  record(
+    'reject_fifth_benchmarker_role',
+    benchRoleRes.status !== 0 && benchRoleOut.toLowerCase().includes("unknown role 'benchmarker'"),
+    `exit=${benchRoleRes.status} out=${benchRoleOut.trim().slice(0, 140)}`
   );
 
   // Legacy preset & deleted role parse aliases still resolve cleanly to canonical Verification v2 presets/roles
@@ -1045,7 +1094,8 @@ async function verify01CraftPlaybooks(state, _seed, evDir) {
       && legacyContractQaOut.includes('Verification Lever')
       && legacyStatefulQaOut.includes('Verification Lever')
       && legacySeamRevOut.includes('Blast Radius')
-      && legacyTesterOut.includes('Verification Lever'),
+      && legacyTesterOut.includes('Verification Lever')
+      && legacyTesterOut.includes('Explain the Number'),
     'Legacy presets (none->fast, contract/stateful->standard) and deleted roles (seam-reviewer->reviewer, tester->qa) alias cleanly'
   );
 
@@ -1432,6 +1482,16 @@ async function verify02Step4SafetyProofs(state, seed, evDir) {
     'locked_spec_immutable_under_revise_supersede_withdraw',
     immAttempts.every((r) => r.isError === true) && s1LockedIntact,
     `allRejected=${immAttempts.every((r) => r.isError === true)} s1LockedIntact=${s1LockedIntact}`
+  );
+
+  const boardAfter02 = (await fetchJson(`${mcpUrl}/board`)).json || {};
+  const noBenchOb02 = !(boardAfter02.obligations || []).some((o) => o.kind === 'benchmark');
+  const noBenchBlocker02 = !((boardAfter02.completion_gate && boardAfter02.completion_gate.blockers) || [])
+    .some((b) => b.code === 'benchmark_required');
+  record(
+    'ordinary_run_has_no_benchmark_blocker',
+    noBenchOb02 && noBenchBlocker02,
+    `benchmarkObligation=${!noBenchOb02} benchmarkRequiredBlocker=${!noBenchBlocker02}`
   );
 
   const passed = checks.every((c) => c.ok);
@@ -2112,6 +2172,11 @@ async function verify05BoardAndHubUi(state, seed, evDir) {
   record('board_has_safety_proofs', hasSafety, `count=${(board.safety_proofs || []).length}`);
   record('board_has_verification_packs', hasPack, `count=${(board.verification_packs || []).length}`);
   record('board_has_formal_checks_and_chart_mmd', Boolean(formalWithChart), `count=${(board.formal_checks || []).length}`);
+  record(
+    'board_exposes_benchmarks_arrays',
+    Array.isArray(board.benchmarks) && board.verification && Array.isArray(board.verification.benchmarks),
+    `benchmarks=${Array.isArray(board.benchmarks)} nested=${Boolean(board.verification && Array.isArray(board.verification.benchmarks))}`
+  );
 
   const validObStatuses = new Set(['pass', 'pending', 'stale', 'failed', 'not_required']);
   const obligationsOk = Array.isArray(board.obligations)
@@ -2140,6 +2205,10 @@ async function verify05BoardAndHubUi(state, seed, evDir) {
   const unexpandedPlaceholder = /\{\{[A-Z0-9_]+\}\}/.test(hubHtml);
   const hasVfHooks = hubHtml.includes('renderVerificationSection')
     && hubHtml.includes('renderMermaidStatechartSvg')
+    && hubHtml.includes('renderBenchmarkProofsGroup')
+    && hubHtml.includes('Performance Benchmarks')
+    && hubHtml.includes('.vf-bench-card')
+    && hubHtml.includes('.vf-explain-box')
     && hubHtml.includes('Obligations &amp; Proof Ledger')
     && hubHtml.includes('PROOF_TIER_PRESETS');
 
@@ -2397,6 +2466,102 @@ async function verify05BoardAndHubUi(state, seed, evDir) {
   );
   record('blocker_banner_pending_pdd_spec_transitions', pendingSpecOk, `pendingSpecOk=${pendingSpecOk}`);
 
+  const benchRenderOk = vm.runInContext(
+    `(() => {
+      const passHtml = renderVerificationSection({
+        head_sha: 'deadbeef1234',
+        benchmarks: [{
+          bench_name: 'hotpaths',
+          head_sha: 'deadbeef1234',
+          passed: true,
+          teardown_clean: true,
+          git_clean: true,
+          leaked_processes: 0,
+          trials: 5,
+          errors: 0,
+          regressed: false,
+          evidence_dir: '/tmp/bench-ev',
+          runner: 'qa-1',
+          summary: 'hotpaths passed',
+          metrics: [{
+            name: 'impact_scan_release',
+            unit: 'ms',
+            lower_is_better: true,
+            trials: 5,
+            errors: 0,
+            median: 10.5,
+            min: 9.8,
+            max: 11.4,
+            p95: 11.2,
+            cv_pct: 5.1,
+            baseline_median: 12.0,
+            delta_pct: -12.5,
+            max_regression_pct: 15.0,
+            regressed: false,
+          }],
+          explain: {
+            workload: 'parallel scan <script>alert(1)</script>',
+            dominant_limiter: 'WalkBuilder rayon threads',
+            measurement_hygiene: 'isolated temp state, 0 leaked PIDs',
+          },
+        }],
+      });
+      const passOk = passHtml.includes('Performance Benchmarks')
+        && passHtml.includes('vf-bench-card')
+        && passHtml.includes('>Passed<')
+        && passHtml.includes('5 trials')
+        && passHtml.includes('vf-bench-metrics')
+        && passHtml.includes('-12.5% vs 12 ms')
+        && passHtml.includes('pill ok')
+        && passHtml.includes('vf-explain-box')
+        && passHtml.includes('Explain the Number')
+        && passHtml.includes('&lt;script&gt;alert(1)&lt;/script&gt;')
+        && !passHtml.includes('<script>alert(1)</script>')
+        && !/(http:\\/\\/|https:\\/\\/|@import|cdn\\.)/i.test(passHtml);
+
+      const failHtml = renderVerificationSection({
+        head_sha: 'abcdef123456',
+        benchmarks: [{
+          bench_name: 'hotpaths',
+          head_sha: '000000000000',
+          passed: false,
+          teardown_clean: true,
+          git_clean: true,
+          leaked_processes: 0,
+          trials: 3,
+          errors: 0,
+          regressed: true,
+          metrics: [{
+            name: 'board_snapshot_http',
+            unit: 'ms',
+            lower_is_better: true,
+            trials: 3,
+            errors: 0,
+            median: 35.0,
+            min: 33.0,
+            max: 37.0,
+            p95: 36.8,
+            cv_pct: 4.5,
+            baseline_median: 25.0,
+            delta_pct: 40.0,
+            max_regression_pct: 15.0,
+            regressed: true,
+          }],
+        }],
+      });
+      const failOk = failHtml.includes('>Regressed<')
+        && failHtml.includes('pill warn')
+        && failHtml.includes('3 trials')
+        && failHtml.includes('pill bad')
+        && failHtml.includes('+40% vs 25 ms')
+        && failHtml.includes(' stale<');
+
+      return passOk && failOk;
+    })()`,
+    ctx
+  );
+  record('rendered_panel_benchmarks_and_explain_the_number', benchRenderOk, `benchRenderOk=${benchRenderOk}`);
+
   const passed = checks.every((c) => c.ok);
   writeFileEnsure(
     path.join(outDir, 'board-and-hub-ui-proof.json'),
@@ -2414,7 +2579,467 @@ async function verify05BoardAndHubUi(state, seed, evDir) {
     passed,
     checks: checks.length,
     detail: passed
-      ? `All ${checks.length} live /board, Hub UI GET /, inline SVG, Step-4 table, pack features, and INV-A7 checks passed`
+      ? `All ${checks.length} live /board, Hub UI GET /, inline SVG, Step-4 table, pack features, Benchmark cards, and INV-A7 checks passed`
+      : `Failed: ${checks.filter((c) => !c.ok).map((c) => c.name).join(', ')}`,
+  };
+}
+
+// ============================================================================
+// Feature 06: Benchmarks, Advisor Lever Discovery & Hot-Path Speedups
+// ============================================================================
+function writeSmokeBenchRepoFiles(repoDir, modeFile, stateCaptureFile) {
+  const benchScript = `#!/usr/bin/env sh
+set -eu
+TRIALS=5
+STATE=""
+EV=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    run) shift ;;
+    --trials) TRIALS="$2"; shift 2 ;;
+    --state-dir) STATE="$2"; shift 2 ;;
+    --evidence-dir) EV="$2"; shift 2 ;;
+    --baseline) shift 2 ;;
+    *) shift ;;
+  esac
+done
+mkdir -p "$STATE" "$EV"
+printf '%s\\n' "$STATE" > "${stateCaptureFile}"
+SAMPLES=""
+i=0
+while [ "$i" -lt "$TRIALS" ]; do
+  case $((i % 3)) in
+    0) val="9.0" ;;
+    1) val="9.1" ;;
+    2) val="8.9" ;;
+  esac
+  if [ -z "$SAMPLES" ]; then SAMPLES="$val"; else SAMPLES="$SAMPLES,$val"; fi
+  i=$((i + 1))
+done
+MODE="$(cat "${modeFile}" 2>/dev/null || echo pass)"
+if [ "$MODE" = "no_explain" ]; then
+  printf '{"trials":%s,"errors":0,"metrics":[{"name":"latency_ms","unit":"ms","lower_is_better":true,"samples":[%s]}],"summary":"missing explain"}\\n' "$TRIALS" "$SAMPLES" > "$EV/result.json"
+else
+  printf '{"trials":%s,"errors":0,"metrics":[{"name":"latency_ms","unit":"ms","lower_is_better":true,"samples":[%s]}],"explain":{"workload":"%s smoke trials","dominant_limiter":"shell process spawn","measurement_hygiene":"isolated state_dir outside repo, lingeringProcesses: 0"},"summary":"smoke latency_ms=9.0ms"}\\n' "$TRIALS" "$SAMPLES" "$TRIALS" > "$EV/result.json"
+fi
+echo "lingeringProcesses: 0"
+`;
+  writeFileEnsure(path.join(repoDir, '.swarm/bench/smoke-bench/bench'), benchScript, 0o755);
+  writeFileEnsure(
+    path.join(repoDir, '.swarm/bench/smoke-bench/baseline.json'),
+    '{\n  "max_regression_pct": 15.0,\n  "metrics": [\n    { "name": "latency_ms", "median": 10.0, "unit": "ms" }\n  ]\n}\n'
+  );
+  writeFileEnsure(
+    path.join(repoDir, '.swarm/bench/smoke-bench/SKILL.md'),
+    '---\nname: smoke-bench\ndescription: Ephemeral smoke benchmark lever for ctl verification.\n---\n# Smoke Bench\n'
+  );
+}
+
+async function verify06BenchmarksAdvisorAndPerf(state, seed, evDir) {
+  const outDir = path.join(evDir, '06-benchmarks-advisor-and-perf');
+  fs.mkdirSync(outDir, { recursive: true });
+  const checks = [];
+  const record = (name, ok, detail) => checks.push({ name, ok: Boolean(ok), detail });
+
+  // 1. MCP tools/list exposes run_benchmark schema and independent-verifier restriction
+  const tools06 = await mcpToolsList(state.mcpUrl, seed.tokens['qa-1']);
+  const benchTool = tools06.find((t) => t.name === 'run_benchmark') || {};
+  const benchDesc = String(benchTool.description || '');
+  const benchProps = (benchTool.inputSchema && benchTool.inputSchema.properties) || {};
+  const toolSchemaOk = benchDesc.includes('.swarm/bench/')
+    && benchDesc.includes('trials >= 5')
+    && benchDesc.includes('qa, visual-critic, reviewer, or formal-verifier')
+    && Boolean(benchProps.bench)
+    && Boolean(benchProps.bench_name)
+    && Boolean(benchProps.trials && benchProps.trials.minimum === 5)
+    && Boolean(benchProps.baseline_path)
+    && Boolean(benchProps.max_regression_pct);
+  record(
+    'mcp_tools_list_exposes_run_benchmark',
+    toolSchemaOk,
+    `descOk=${benchDesc.includes('.swarm/bench/')} props=${Object.keys(benchProps).join(',')}`
+  );
+
+  const f06Root = path.join(state.stateDir, 'f06-work');
+  fs.rmSync(f06Root, { recursive: true, force: true });
+  fs.mkdirSync(f06Root, { recursive: true });
+
+  const f06Env = resolveFormalEnv({ SWARM_HUB_HOME: state.hubHome });
+  const stopEphemeralServer = async (pid, pidFile) => {
+    if (pid && isPidAlive(pid)) {
+      try { process.kill(pid, 'SIGTERM'); } catch {}
+      const termDeadline = Date.now() + 2500;
+      while (Date.now() < termDeadline && isPidAlive(pid)) await sleep(80);
+      if (isPidAlive(pid)) {
+        try { process.kill(pid, 'SIGKILL'); } catch {}
+        const killDeadline = Date.now() + 1000;
+        while (Date.now() < killDeadline && isPidAlive(pid)) await sleep(80);
+      }
+    }
+    if (pidFile) {
+      try { fs.rmSync(pidFile, { force: true }); } catch {}
+    }
+  };
+
+  try {
+    const modeFile = path.join(f06Root, 'smoke-mode.txt');
+    const stateCaptureFile = path.join(f06Root, 'smoke-state-dir.txt');
+    writeFileEnsure(modeFile, 'pass');
+
+    // 2. Ordinary run with untouched pre-existing .swarm/bench/ never triggers Benchmark obligation
+    const ordRepo = path.join(f06Root, 'ord-repo');
+    const ordRun = path.join(f06Root, 'ord-run');
+    fs.mkdirSync(ordRun, { recursive: true });
+    writeFileEnsure(path.join(ordRepo, 'README.md'), '# Ordinary F06 Repo\n');
+    writeFileEnsure(path.join(ordRepo, '.swarm/project.toml'), '[project]\nname = "ord-f06"\nproof_tier = "fast"\njigs = []\n');
+    writeFileEnsure(path.join(ordRepo, '.swarm/models.toml'), MINIMAL_MODELS_TOML);
+    writeSmokeBenchRepoFiles(ordRepo, modeFile, stateCaptureFile);
+    git(ordRepo, ['init', '-q']);
+    git(ordRepo, ['add', '.']);
+    git(ordRepo, ['commit', '-q', '-m', 'init ordinary repo with untouched bench']);
+
+    const ordPort = await getFreePort();
+    const ordPidFile = path.join(state.stateDir, 'f06-ord.pid');
+    const ordPid = spawnDetachedLogged(
+      state.binary,
+      ['mcp-serve', '--target', ordRepo, '--run-dir', ordRun, '--port', String(ordPort)],
+      { cwd: f06Root, env: f06Env, logPath: path.join(f06Root, 'ord-mcp.log') }
+    );
+    fs.writeFileSync(ordPidFile, `${ordPid}\n`, 'utf8');
+    const ordUrl = `http://127.0.0.1:${ordPort}`;
+    try {
+      await waitForHealth(`${ordUrl}/health`, ordPid, 'f06-ord-mcp');
+      const ordTokens = readMemberTokens(ordRun);
+      const ordBoard = (await fetchJson(`${ordUrl}/board`)).json || {};
+      const ordStatusRes = await mcpCall(ordUrl, ordTokens.coordinator, 'verify', { action: 'status' });
+      const ordStatus = ordStatusRes.data || {};
+      const ordNoBoardBench = !(ordBoard.obligations || []).some((o) => o.kind === 'benchmark')
+        && !((ordBoard.completion_gate && ordBoard.completion_gate.blockers) || []).some((b) => b.code === 'benchmark_required');
+      const ordNoStatusBench = !ordStatusRes.isError
+        && !(ordStatus.obligations || []).some((o) => o.kind === 'benchmark');
+      record(
+        'ordinary_run_untouched_bench_no_gate',
+        ordNoBoardBench && ordNoStatusBench,
+        `boardClean=${ordNoBoardBench} statusClean=${ordNoStatusBench}`
+      );
+    } finally {
+      await stopEphemeralServer(ordPid, ordPidFile);
+    }
+
+    // 3-5. Ephemeral bench-trigger repo: diff in .swarm/bench/** triggers orthogonal gate
+    const benchRepo = path.join(f06Root, 'bench-repo');
+    const benchRun = path.join(f06Root, 'bench-run');
+    fs.mkdirSync(benchRun, { recursive: true });
+    writeFileEnsure(path.join(benchRepo, 'README.md'), '# Bench F06 Repo\n');
+    writeFileEnsure(path.join(benchRepo, '.swarm/project.toml'), '[project]\nname = "bench-f06"\nproof_tier = "fast"\njigs = []\n');
+    writeFileEnsure(path.join(benchRepo, '.swarm/models.toml'), MINIMAL_MODELS_TOML);
+    git(benchRepo, ['init', '-q']);
+    git(benchRepo, ['add', '.']);
+    git(benchRepo, ['commit', '-q', '-m', 'base clean repo']);
+
+    const benchPort = await getFreePort();
+    const benchPidFile = path.join(state.stateDir, 'f06-bench.pid');
+    const benchPid = spawnDetachedLogged(
+      state.binary,
+      ['mcp-serve', '--target', benchRepo, '--run-dir', benchRun, '--port', String(benchPort)],
+      { cwd: f06Root, env: f06Env, logPath: path.join(f06Root, 'bench-mcp.log') }
+    );
+    fs.writeFileSync(benchPidFile, `${benchPid}\n`, 'utf8');
+    const benchUrl = `http://127.0.0.1:${benchPort}`;
+
+    try {
+      await waitForHealth(`${benchUrl}/health`, benchPid, 'f06-bench-mcp');
+      let bTokens = readMemberTokens(benchRun);
+      for (const m of [
+        { name: 'qa-1', role: 'qa', workspace: 'inherit', brief: 'Run checks and benchmarks' },
+        { name: 'rev-1', role: 'reviewer', workspace: 'inherit', brief: 'Review commits' },
+        { name: 'builder-1', role: 'builder', workspace: 'share', brief: 'Build features' },
+      ]) {
+        const addR = await mcpCall(benchUrl, bTokens.coordinator, 'swarm', {
+          action: 'add',
+          name: m.name,
+          role: m.role,
+          workspace: m.workspace,
+          brief: m.brief,
+          channels: ['main'],
+        });
+        if (addR.isError) throw new Error(`f06 swarm add ${m.name} failed: ${addR.text}`);
+      }
+      bTokens = readMemberTokens(benchRun);
+
+      writeSmokeBenchRepoFiles(benchRepo, modeFile, stateCaptureFile);
+      git(benchRepo, ['add', '.swarm/bench']);
+      git(benchRepo, ['commit', '-q', '-m', 'add smoke-bench lever']);
+      const benchHead1 = git(benchRepo, ['rev-parse', 'HEAD']);
+
+      const chkFull = await mcpCall(benchUrl, bTokens['qa-1'], 'run_check', { mode: 'full' });
+      if (chkFull.isError) throw new Error(`f06 run_check failed: ${chkFull.text}`);
+      const signWhole = await mcpCall(benchUrl, bTokens['rev-1'], 'verify', {
+        action: 'record_signoff',
+        whole_run: true,
+        approved: true,
+        summary: 'reviewed commit adding smoke-bench',
+      });
+      if (signWhole.isError) throw new Error(`f06 record_signoff failed: ${signWhole.text}`);
+
+      const pendingBoard = (await fetchJson(`${benchUrl}/board`)).json || {};
+      const pendingOb = (pendingBoard.obligations || []).some(
+        (o) => o.kind === 'benchmark' && o.status === 'pending'
+      );
+      const pendingBlocker = ((pendingBoard.completion_gate && pendingBoard.completion_gate.blockers) || []).some(
+        (b) => b.code === 'benchmark_required'
+      );
+      const doneBlocked = await mcpCall(benchUrl, bTokens.coordinator, 'post_message', {
+        channel: 'main',
+        text: '[done] attempt before benchmark',
+      });
+      const bldRefused = await mcpCall(benchUrl, bTokens['builder-1'], 'run_benchmark', {
+        bench: 'smoke-bench',
+        trials: 5,
+      });
+
+      // Symlink escape must be refused
+      const outsideBench = path.join(f06Root, 'outside-bench-exec');
+      writeFileEnsure(outsideBench, '#!/usr/bin/env sh\necho escape\n', 0o755);
+      fs.mkdirSync(path.join(benchRepo, '.swarm/bench/bad-link'), { recursive: true });
+      fs.symlinkSync(outsideBench, path.join(benchRepo, '.swarm/bench/bad-link/bench'));
+      const symRefused = await mcpCall(benchUrl, bTokens['qa-1'], 'run_benchmark', {
+        bench: 'bad-link',
+        trials: 5,
+      });
+      fs.rmSync(path.join(benchRepo, '.swarm/bench/bad-link'), { recursive: true, force: true });
+
+      record(
+        'bench_diff_triggers_gate_and_refuses_builder_and_symlink',
+        pendingOb
+          && pendingBlocker
+          && doneBlocked.isError === true
+          && (doneBlocked.text.includes('Benchmark') || doneBlocked.text.includes('run_benchmark'))
+          && bldRefused.isError === true
+          && symRefused.isError === true,
+        `pendingOb=${pendingOb} blocker=${pendingBlocker} doneErr=${doneBlocked.isError} bldErr=${bldRefused.isError} symErr=${symRefused.isError}`
+      );
+
+      // 4. Failure modes: < 5 trials, missing explain, regressed baseline inside run_dir
+      writeFileEnsure(modeFile, 'pass');
+      const fewRes = await mcpCall(benchUrl, bTokens['qa-1'], 'run_benchmark', {
+        bench: 'smoke-bench',
+        trials: 3,
+      });
+      const fewData = fewRes.data || {};
+      const fewBoard = (await fetchJson(`${benchUrl}/board`)).json || {};
+      const fewObFailed = (fewBoard.obligations || []).some(
+        (o) => o.kind === 'benchmark' && o.status === 'failed'
+      );
+
+      writeFileEnsure(modeFile, 'no_explain');
+      const noExRes = await mcpCall(benchUrl, bTokens['qa-1'], 'run_benchmark', {
+        bench: 'smoke-bench',
+        trials: 5,
+      });
+      const noExData = noExRes.data || {};
+
+      writeFileEnsure(modeFile, 'pass');
+      const regressBase = path.join(benchRun, 'regress-base.json');
+      writeFileEnsure(
+        regressBase,
+        '{\n  "max_regression_pct": 10.0,\n  "metrics": [\n    { "name": "latency_ms", "median": 5.0, "unit": "ms" }\n  ]\n}\n'
+      );
+      const regRes = await mcpCall(benchUrl, bTokens['qa-1'], 'run_benchmark', {
+        bench: 'smoke-bench',
+        trials: 5,
+        baseline_path: regressBase,
+      });
+      const regData = regRes.data || {};
+
+      record(
+        'bench_failure_modes_fail_gate',
+        !fewRes.isError && fewData.passed === false && fewData.trials === 3 && fewObFailed
+          && !noExRes.isError && noExData.passed === false
+          && !regRes.isError && regData.regressed === true && regData.passed === false,
+        `fewPass=${fewData.passed}(trials=${fewData.trials}) fewObFailed=${fewObFailed} noExPass=${noExData.passed} regressed=${regData.regressed}`
+      );
+
+      // 5. Clean pass unblocks gate, isolates state outside repo, projects on /board, and goes stale on HEAD advance
+      writeFileEnsure(modeFile, 'pass');
+      const passRes = await mcpCall(benchUrl, bTokens['qa-1'], 'run_benchmark', {
+        bench: 'smoke-bench',
+        trials: 5,
+      });
+      const pd = passRes.data || {};
+      const benchRepoReal = fs.realpathSync(benchRepo);
+      const capturedState = fs.existsSync(stateCaptureFile) ? fs.readFileSync(stateCaptureFile, 'utf8').trim() : '';
+      const stateIsolated = Boolean(capturedState)
+        && !fs.existsSync(capturedState)
+        && !path.resolve(capturedState).startsWith(benchRepoReal)
+        && !path.resolve(capturedState).startsWith(path.resolve(benchRepo));
+      const evResolved = pd.evidence_dir ? path.resolve(benchRun, pd.evidence_dir) : '';
+      const evPersisted = Boolean(evResolved)
+        && fs.existsSync(path.join(evResolved, 'result.json'))
+        && !fs.realpathSync(evResolved).startsWith(benchRepoReal);
+
+      const passBoard = (await fetchJson(`${benchUrl}/board`)).json || {};
+      const passProjOk = Array.isArray(passBoard.benchmarks)
+        && passBoard.benchmarks.length === 4
+        && passBoard.verification
+        && Array.isArray(passBoard.verification.benchmarks)
+        && passBoard.verification.benchmarks.length === 4
+        && (passBoard.proofs || []).some(
+          (p) => p.kind === 'benchmark' && p.passed === true && p.commit_sha === benchHead1 && p.runner === 'qa-1'
+        )
+        && Boolean(passBoard.completion_gate && passBoard.completion_gate.passed === true);
+
+      // Commit advance marks Benchmark stale and re-blocks [done]
+      writeFileEnsure(path.join(benchRepo, 'README.md'), '# Bench F06 Repo v2\n');
+      git(benchRepo, ['add', 'README.md']);
+      git(benchRepo, ['commit', '-q', '-m', 'advance head after benchmark']);
+      const benchHead2 = git(benchRepo, ['rev-parse', 'HEAD']);
+      const staleBoard = (await fetchJson(`${benchUrl}/board`)).json || {};
+      const staleOk = staleBoard.head_sha === benchHead2
+        && (staleBoard.obligations || []).some((o) => o.kind === 'benchmark' && o.status === 'stale');
+      const staleDoneBlocked = await mcpCall(benchUrl, bTokens.coordinator, 'post_message', {
+        channel: 'main',
+        text: '[done] attempt on stale head',
+      });
+
+      record(
+        'bench_clean_pass_projects_board_and_head_staleness',
+        !passRes.isError
+          && pd.passed === true
+          && pd.trials === 5
+          && pd.errors === 0
+          && pd.regressed === false
+          && pd.teardown_clean === true
+          && pd.git_clean === true
+          && pd.leaked_processes === 0
+          && pd.head_sha === benchHead1
+          && stateIsolated
+          && evPersisted
+          && passProjOk
+          && staleOk
+          && staleDoneBlocked.isError === true,
+        `passed=${pd.passed} stateIsolated=${stateIsolated} evPersisted=${evPersisted} proj=${passProjOk} stale=${staleOk}`
+      );
+    } finally {
+      await stopEphemeralServer(benchPid, benchPidFile);
+    }
+
+    // 6. Real .swarm/bench/hotpaths/{bench,SKILL.md,baseline.json} validity
+    const hpDir = path.join(state.repoRoot, '.swarm/bench/hotpaths');
+    const hpBench = path.join(hpDir, 'bench');
+    const hpSkill = path.join(hpDir, 'SKILL.md');
+    const hpBase = path.join(hpDir, 'baseline.json');
+    const hpNodeCheck = runSync('node', ['--check', hpBench], { cwd: state.stateDir });
+    let hpBaseJson = null;
+    try {
+      hpBaseJson = JSON.parse(fs.readFileSync(hpBase, 'utf8'));
+    } catch {
+      hpBaseJson = null;
+    }
+    const hpMetricNames = hpBaseJson && Array.isArray(hpBaseJson.metrics)
+      ? hpBaseJson.metrics.map((m) => m.name)
+      : [];
+    const hpOk = isExecutable(hpBench)
+      && hpNodeCheck.status === 0
+      && fs.existsSync(hpSkill)
+      && Boolean(hpBaseJson && typeof hpBaseJson.max_regression_pct === 'number' && hpBaseJson.max_regression_pct >= 0)
+      && ['impact_scan_release', 'board_snapshot_http', 'evaluate_completion_gate_mcp'].every((n) => hpMetricNames.includes(n));
+    record(
+      'hotpaths_lever_present_and_syntax_valid',
+      hpOk,
+      `exec=${isExecutable(hpBench)} nodeCheck=${hpNodeCheck.status} metrics=${hpMetricNames.join(',')}`
+    );
+
+    // 7. Parallel CLI impact --json is deterministic across repeated runs
+    const impactCorpus = path.join(f06Root, 'impact-corpus');
+    writeFileEnsure(path.join(impactCorpus, 'src/core/foo.rs'), 'pub fn foo_entry() {}\n');
+    writeFileEnsure(path.join(impactCorpus, 'src/lib.rs'), 'pub mod core;\nuse crate::core::{foo, bar};\n');
+    writeFileEnsure(
+      path.join(impactCorpus, 'web/app.ts'),
+      "import { foo_entry } from '../src/core/foo';\nfetch('/api/v1/items');\n"
+    );
+    writeFileEnsure(path.join(impactCorpus, 'web/extra.ts'), "fetch('/api/v1/items_extra');\n");
+    writeFileEnsure(path.join(impactCorpus, 'notes.rs'), "// fetch('/api/v1/items');\n");
+
+    const impactHashes = [];
+    let impactHitsOk = true;
+    for (let i = 0; i < 3; i += 1) {
+      const impRes = runSync(
+        state.binary,
+        ['impact', '--target', impactCorpus, '--json', 'src/core/foo.rs', '/api/v1/items'],
+        { cwd: f06Root }
+      );
+      if (impRes.status !== 0) {
+        impactHitsOk = false;
+        break;
+      }
+      let parsed = null;
+      try {
+        parsed = JSON.parse(impRes.stdout);
+      } catch {
+        parsed = null;
+      }
+      const hits = parsed && Array.isArray(parsed.hits) ? parsed.hits : [];
+      const hasExpected = hits.some((h) => h.path === 'web/app.ts')
+        && hits.some((h) => h.path === 'src/lib.rs')
+        && !hits.some((h) => h.path === 'web/extra.ts')
+        && !hits.some((h) => h.path === 'notes.rs');
+      if (!hasExpected) impactHitsOk = false;
+      impactHashes.push(crypto.createHash('sha256').update(impRes.stdout).digest('hex'));
+    }
+    const impactSameHash = impactHashes.length === 3 && new Set(impactHashes).size === 1;
+    record(
+      'impact_cli_parallel_deterministic',
+      impactHitsOk && impactSameHash,
+      `hitsOk=${impactHitsOk} sha=${impactHashes[0] ? impactHashes[0].slice(0, 12) : 'none'}`
+    );
+
+    // 8. M3/M4 Advisor lever discovery, GateCache freshness, git probe, benchmark & impact unit suites
+    const unitRes = runSync(
+      'cargo',
+      [
+        'test',
+        '--lib',
+        '--manifest-path',
+        path.join(state.repoRoot, 'Cargo.toml'),
+        '--',
+        'gate_cache_tests',
+        'advisor::levers::tests',
+        'core::advisor::repo_levers::tests',
+        'adapters::git::tests',
+        'core::impact::tests',
+        'core::benchmark::tests',
+      ],
+      { cwd: state.repoRoot, env: f06Env }
+    );
+    const unitOut = `${unitRes.stdout || ''}\n${unitRes.stderr || ''}`;
+    const passMatch = unitOut.match(/(\d+)\s+passed;\s+0\s+failed/);
+    const unitPassedCount = passMatch ? Number.parseInt(passMatch[1], 10) : 0;
+    record(
+      'm4_advisor_discovery_and_gate_cache_unit_tests',
+      unitRes.status === 0 && unitPassedCount >= 20,
+      `exit=${unitRes.status} passed=${unitPassedCount}`
+    );
+  } finally {
+    fs.rmSync(f06Root, { recursive: true, force: true });
+  }
+
+  const passed = checks.every((c) => c.ok);
+  writeFileEnsure(
+    path.join(outDir, 'benchmarks-advisor-perf-proof.json'),
+    JSON.stringify({
+      feature: '06-benchmarks-advisor-and-perf',
+      passed,
+      checksCount: checks.length,
+      checks,
+    }, null, 2) + '\n'
+  );
+  return {
+    id: '06-benchmarks-advisor-and-perf',
+    passed,
+    checks: checks.length,
+    detail: passed
+      ? `All ${checks.length} run_benchmark, orthogonal gate, hotpaths lever, deterministic impact, Advisor discovery, and GitGateCache checks passed`
       : `Failed: ${checks.filter((c) => !c.ok).map((c) => c.name).join(', ')}`,
   };
 }
@@ -2434,7 +3059,7 @@ async function cmdVerify(targetRaw, stateDir, evidenceDir) {
   } else {
     const match = FEATURE_LIST.find((f) => f.num === target || f.id === target);
     if (!match) {
-      throw new Error(`Unknown verify target '${target}'. Expected 'all', 01..05, or feature slug.`);
+      throw new Error(`Unknown verify target '${target}'. Expected 'all', 01..06, or feature slug.`);
     }
     selected = [match];
   }
