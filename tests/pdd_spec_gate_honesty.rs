@@ -486,6 +486,7 @@ fn windows_spec_runner_uses_sh_with_augmented_path() {
                 .any(|p| { p.kind == ProofKind::SpecTests && p.spec_id() == Some(id) && p.passed })
         );
     }
+    fs::remove_file(fix.repo.join("win-go")).expect("cleanup marker");
 
     submit_and_approve(
         &fix,
