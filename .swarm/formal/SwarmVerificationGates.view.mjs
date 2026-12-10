@@ -31,6 +31,17 @@ function allGatesSatisfied(v) {
 }
 
 export function state(v) {
+  if (
+    v.ever_locked &&
+    !(
+      v.pdd_ok === "locked" ||
+      v.pdd_ok === "verified" ||
+      v.pdd_ok === "verified_with_draft"
+    )
+  ) {
+    return "Violation: locked PDD spec removed";
+  }
+
   if (v.proof_tier === "unset") {
     return "Awaiting tier selection";
   }
@@ -61,10 +72,10 @@ export function state(v) {
     ) {
       return "Unverified close (formal unfalsified or stale)";
     }
-    return "Unverified close (PDD unverified)";
+    return "Unverified close (PDD unverified or draft unlocked)";
   }
 
-  if (v.pdd_ok === "none") {
+  if (v.pdd_ok === "none" || v.pdd_ok === "draft") {
     return "Spec draft (PDD unlocked)";
   }
   if (v.pdd_ok === "locked") {
@@ -74,6 +85,9 @@ export function state(v) {
   if (v.head === 1) {
     if (v.check_head < 1) {
       return "Commit 1: full check pending";
+    }
+    if (v.pdd_ok === "verified_with_draft") {
+      return "Commit 1: proofs incomplete";
     }
     return allGatesSatisfied(v)
       ? "Commit 1: ready to close"
@@ -86,12 +100,28 @@ export function state(v) {
 }
 
 export function group(v) {
+  if (
+    v.ever_locked &&
+    !(
+      v.pdd_ok === "locked" ||
+      v.pdd_ok === "verified" ||
+      v.pdd_ok === "verified_with_draft"
+    )
+  ) {
+    return "violation";
+  }
   if (v.proof_tier === "unset") return "init";
   if (v.closed) {
     if (v.override_recorded) return "override";
     return allGatesSatisfied(v) ? "verified" : "violation";
   }
-  if (v.pdd_ok !== "verified") return "spec";
+  if (
+    v.pdd_ok === "none" ||
+    v.pdd_ok === "draft" ||
+    v.pdd_ok === "locked"
+  ) {
+    return "spec";
+  }
   return v.head === 1 ? "commit1" : "commit2";
 }
 
@@ -99,6 +129,12 @@ export function step(action, from, to) {
   switch (action) {
     case "SelectTier":
       return "select proof tier (contract / stateful / formal)";
+    case "SubmitDraft":
+      return "submit unlocked PDD draft";
+    case "ReviseOrSupersedeDraft":
+      return "revise or supersede unlocked PDD draft";
+    case "WithdrawDraft":
+      return "withdraw unlocked PDD draft";
     case "LockPdd":
       return "lock PDD spec";
     case "VerifyPdd":
@@ -109,6 +145,10 @@ export function step(action, from, to) {
         return "verify PDD L1/L3 [full check already passed]";
       }
       return "verify PDD L1/L3";
+    case "SubmitExtraDraft":
+      return "incomplete or unclean re-run or unlocked draft blocks close";
+    case "WithdrawOrSupersedeExtraDraft":
+      return "final required proof passes on HEAD";
     case "RunFullCheck":
       if (from.head === 2 && allGatesSatisfied(to)) {
         return "all required proofs re-verified on new HEAD";
@@ -137,22 +177,22 @@ export function step(action, from, to) {
       return "formal TLC check passes and falsifies broken variant";
     case "RecordWholeRunNoStep4":
       if (allGatesSatisfied(from)) {
-        return "incomplete or unclean re-run supersedes proof";
+        return "incomplete or unclean re-run or unlocked draft blocks close";
       }
       return "whole-run sign-off recorded without Step-4 proof";
     case "RejectWholeRun":
       if (allGatesSatisfied(from)) {
-        return "incomplete or unclean re-run supersedes proof";
+        return "incomplete or unclean re-run or unlocked draft blocks close";
       }
       return "whole-run rejection resets standing proofs";
     case "RunVerifyPackDirtyOrLeak":
       if (allGatesSatisfied(from)) {
-        return "incomplete or unclean re-run supersedes proof";
+        return "incomplete or unclean re-run or unlocked draft blocks close";
       }
       return "verification pack runs dirty or leaks processes";
     case "RunFormalUnfalsified":
       if (allGatesSatisfied(from)) {
-        return "incomplete or unclean re-run supersedes proof";
+        return "incomplete or unclean re-run or unlocked draft blocks close";
       }
       return "formal TLC check runs without falsification";
     case "AdvanceHead":

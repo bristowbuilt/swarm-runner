@@ -95,16 +95,27 @@ pub fn parse_verify_summary_json(raw: &str) -> Vec<VerifyPackFeatureResult> {
     let Ok(root) = serde_json::from_str::<Value>(raw.trim()) else {
         return Vec::new();
     };
+    let mut out = root
+        .get("features")
+        .map(parse_entry_collection)
+        .filter(|entries| !entries.is_empty())
+        .or_else(|| root.get("steps").map(parse_entry_collection))
+        .unwrap_or_default();
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+fn parse_entry_collection(collection: &Value) -> Vec<VerifyPackFeatureResult> {
     let mut out = Vec::new();
-    match root.get("features") {
-        Some(Value::Array(items)) => {
+    match collection {
+        Value::Array(items) => {
             for obj in items.iter().filter_map(Value::as_object) {
                 if let Some(id) = first_str(obj, &["id", "name", "slug"]) {
                     out.push(parse_feature(id, obj));
                 }
             }
         }
-        Some(Value::Object(map)) => {
+        Value::Object(map) => {
             for (k, val) in map {
                 let id = k.trim();
                 if id.is_empty() {
@@ -124,7 +135,6 @@ pub fn parse_verify_summary_json(raw: &str) -> Vec<VerifyPackFeatureResult> {
         }
         _ => {}
     }
-    out.sort_by(|a, b| a.id.cmp(&b.id));
     out
 }
 
@@ -132,10 +142,13 @@ fn parse_feature(id: String, obj: &Map<String, Value>) -> VerifyPackFeatureResul
     let passed = obj
         .get("passed")
         .and_then(Value::as_bool)
+        .or_else(|| obj.get("ok").and_then(Value::as_bool))
         .unwrap_or_else(|| {
-            obj.get("status")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s.eq_ignore_ascii_case("pass") || s.eq_ignore_ascii_case("passed"))
+            obj.get("status").and_then(Value::as_str).is_some_and(|s| {
+                s.eq_ignore_ascii_case("pass")
+                    || s.eq_ignore_ascii_case("passed")
+                    || s.eq_ignore_ascii_case("ok")
+            })
         });
     let checks = obj
         .get("checks")
@@ -273,5 +286,48 @@ mod tests {
         let ok = [ok_run("api", "aaa"), ok_run("web", "aaa")];
         assert!(evaluate_pack_runs(&packs, &ok, Some("aaa")).passed);
         assert!(!evaluate_pack_runs(&packs, &ok, Some("bbb")).passed);
+    }
+
+    #[test]
+    fn parses_steps_fallback_ok_slug_and_features_precedence() {
+        let steps_arr = r#"{"steps":[{"name":"login","ok":true,"checks":4},{"slug":"billing-flow","status":"OK","detail":"settled"},{"name":"cleanup","ok":false}]}"#;
+        let parsed = parse_verify_summary_json(steps_arr);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(
+            (
+                parsed[0].id.as_str(),
+                parsed[0].passed,
+                parsed[0].detail.as_str()
+            ),
+            ("billing-flow", true, "settled")
+        );
+        assert_eq!(
+            (parsed[1].id.as_str(), parsed[1].passed),
+            ("cleanup", false)
+        );
+        assert_eq!(
+            (parsed[2].id.as_str(), parsed[2].passed, parsed[2].checks),
+            ("login", true, 4)
+        );
+
+        let both = r#"{"features":[{"id":"canonical","passed":true}],"steps":[{"name":"ignored","ok":false}]}"#;
+        let pref = parse_verify_summary_json(both);
+        assert_eq!(pref.len(), 1);
+        assert_eq!((pref[0].id.as_str(), pref[0].passed), ("canonical", true));
+
+        let empty_features = r#"{"features":[],"steps":[{"slug":"fallback-step","status":"ok"}]}"#;
+        let fb = parse_verify_summary_json(empty_features);
+        assert_eq!(fb.len(), 1);
+        assert_eq!((fb[0].id.as_str(), fb[0].passed), ("fallback-step", true));
+
+        let steps_map = r#"{"features":null,"steps":{"boot":{"ok":true,"checks":1},"teardown":true,"probe":{"status":"ok"}}}"#;
+        let sm = parse_verify_summary_json(steps_map);
+        assert_eq!(sm.len(), 3);
+        assert_eq!(
+            (sm[0].id.as_str(), sm[0].passed, sm[0].checks),
+            ("boot", true, 1)
+        );
+        assert_eq!((sm[1].id.as_str(), sm[1].passed), ("probe", true));
+        assert_eq!((sm[2].id.as_str(), sm[2].passed), ("teardown", true));
     }
 }

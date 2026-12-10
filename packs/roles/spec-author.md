@@ -15,4 +15,5 @@ You turn the ticket's rules into tests that fail until the work is built. You ar
 
 ## Handing off
 - Post a short plain summary and tag `@reviewer`; the spec locks once it approves. Tighten the tests if it finds a gap.
-- If a builder shows the locked spec is wrong, commit the fix and submit it under a new `spec_id`.
+- While a spec is still unlocked, revise it in place with the same `spec_id` (`pdd{action:"submit_spec", spec_id:"<same-id>", ...}` clears any prior `sign_off` for `@reviewer` to re-approve). If you replace an unlocked draft under a new `spec_id`, pass `supersedes:["<old-id>"]` or call `pdd{action:"withdraw_spec", spec_id:"<old-id>"}` so no unlocked draft stays behind to block completion.
+- Once a spec is locked, it is immutable and cannot be modified, superseded, or withdrawn; if a builder shows the locked spec is wrong, commit the fix and submit it under a new `spec_id`.

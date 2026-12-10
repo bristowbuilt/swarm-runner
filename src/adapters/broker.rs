@@ -18,7 +18,10 @@ use crate::adapters::store::{BoardStore, ChannelInfo, StoreError};
 use crate::core::board::{BoardPost, MemberRecord, should_wake_member};
 use crate::core::completion::is_independent_qa_role;
 use crate::core::error::CoreError;
-use crate::core::pdd::{InvariantSignOff, PddSpec, SignOffMode, validate_role_separation};
+use crate::core::pdd::{
+    InvariantSignOff, PddSpec, SignOffMode, authorize_unlocked_spec_mutation,
+    validate_role_separation,
+};
 use crate::core::policy::{
     authorize_add_worker, authorize_kill, authorize_model_switch, authorize_set_plan,
     authorize_set_title, validate_owned_paths,
@@ -931,34 +934,125 @@ impl SwarmBroker {
         test_command: Option<String>,
         build_command: Option<String>,
     ) -> Result<PddSpec, BrokerError> {
-        let guard = self.lock_store()?;
-        if guard.get_pdd_spec(&spec_id)?.is_some() {
-            return Err(BrokerError::Core(CoreError::InvalidConfig(format!(
-                "PDD spec '{spec_id}' already exists; submit the revised spec under a new spec_id"
-            ))));
-        }
-        // A caller may ask for a stricter tier than the run's, never a looser one: a spec at
-        // tier `none` locks with no approval.
-        let run_tier = guard.get_proof_tier()?;
-        let tier = tier_override.map_or(run_tier, |t| t.max(run_tier));
-        let non_empty = |c: Option<String>| c.filter(|c| !c.trim().is_empty());
-        let test_command = non_empty(test_command);
-        if tier.requires_pdd() && test_command.is_none() {
-            return Err(BrokerError::Core(CoreError::InvalidConfig(format!(
-                "spec '{spec_id}' was not stored: this proof tier needs a `test_command` that runs the spec's tests, for example \"cargo test --test auth_spec\" (add `build_command` if the project has a build step). The harness runs it at lock, where it must fail against the outlines"
-            ))));
-        }
-        let mut spec = PddSpec::new(
+        self.submit_pdd_spec_with_supersedes(
+            author,
             spec_id,
-            tier,
-            author.clone(),
             invariants_summary,
             locked_paths,
-        );
-        spec.test_command = test_command;
-        spec.build_command = non_empty(build_command);
-        guard.save_pdd_spec(&spec)?;
-        Ok(spec)
+            tier_override,
+            test_command,
+            build_command,
+            &[],
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "one field per spec input from the MCP tool"
+    )]
+    pub fn submit_pdd_spec_with_supersedes(
+        &self,
+        author: &MemberName,
+        spec_id: String,
+        invariants_summary: Vec<String>,
+        locked_paths: Vec<String>,
+        tier_override: Option<ProofTier>,
+        test_command: Option<String>,
+        build_command: Option<String>,
+        supersedes: &[String],
+    ) -> Result<PddSpec, BrokerError> {
+        let spec_id = if spec_id.trim().len() == spec_id.len() {
+            spec_id
+        } else {
+            spec_id.trim().to_owned()
+        };
+        if spec_id.is_empty() {
+            return Err(BrokerError::Core(CoreError::InvalidConfig(
+                "spec_id must not be empty".to_owned(),
+            )));
+        }
+        let guard = self.lock_store()?;
+        guard.atomically(|store| {
+            // A caller may ask for a stricter tier than the run's, never a looser one: a spec at
+            // tier `none` locks with no approval.
+            let run_tier = store.get_proof_tier()?;
+            let tier = tier_override.map_or(run_tier, |t| t.max(run_tier));
+            let non_empty = |c: Option<String>| c.filter(|c| !c.trim().is_empty());
+            let test_command = non_empty(test_command);
+            if tier.requires_pdd() && test_command.is_none() {
+                return Err(BrokerError::Core(CoreError::InvalidConfig(format!(
+                    "spec '{spec_id}' was not stored: this proof tier needs a `test_command` that runs the spec's tests, for example \"cargo test --test auth_spec\" (add `build_command` if the project has a build step). The harness runs it at lock, where it must fail against the outlines"
+                ))));
+            }
+            let actor_role = store.get_member(author)?.map(|m| m.role);
+            let existing = store.get_pdd_spec(&spec_id)?;
+            if let Some(prev) = &existing {
+                authorize_unlocked_spec_mutation(prev, author, actor_role, "revise_spec")?;
+            }
+            let mut to_remove: Vec<String> = Vec::new();
+            for raw in supersedes {
+                let old_id = raw.trim();
+                if old_id.is_empty() {
+                    return Err(BrokerError::Core(CoreError::InvalidConfig(
+                        "'supersedes' entries must not be empty".to_owned(),
+                    )));
+                }
+                if old_id == spec_id.as_str() || to_remove.iter().any(|s| s.as_str() == old_id) {
+                    continue;
+                }
+                let old = store
+                    .get_pdd_spec(old_id)?
+                    .ok_or_else(|| CoreError::PddSpecNotFound {
+                        spec_id: old_id.to_owned(),
+                    })?;
+                authorize_unlocked_spec_mutation(&old, author, actor_role, "supersede_spec")?;
+                to_remove.push(old_id.to_owned());
+            }
+            let effective_author = match existing {
+                Some(prev) if author.is_coordinator() => prev.author,
+                _ => author.clone(),
+            };
+            let mut spec = PddSpec::new(
+                spec_id,
+                tier,
+                effective_author,
+                invariants_summary,
+                locked_paths,
+            );
+            spec.test_command = test_command;
+            spec.build_command = non_empty(build_command);
+            store.save_pdd_spec(&spec)?;
+            for old_id in &to_remove {
+                store.delete_pdd_spec(old_id)?;
+            }
+            Ok(spec)
+        })
+    }
+
+    pub fn withdraw_pdd_spec(
+        &self,
+        actor: &MemberName,
+        spec_id: &str,
+    ) -> Result<PddSpec, BrokerError> {
+        let spec_id = spec_id.trim();
+        if spec_id.is_empty() {
+            return Err(BrokerError::Core(CoreError::InvalidConfig(
+                "spec_id must not be empty".to_owned(),
+            )));
+        }
+        let guard = self.lock_store()?;
+        guard.atomically(|store| {
+            let existing =
+                store
+                    .get_pdd_spec(spec_id)?
+                    .ok_or_else(|| CoreError::PddSpecNotFound {
+                        spec_id: spec_id.to_owned(),
+                    })?;
+            let actor_role = store.get_member(actor)?.map(|m| m.role);
+            authorize_unlocked_spec_mutation(&existing, actor, actor_role, "withdraw_spec")?;
+            store.delete_pdd_spec(spec_id)?;
+            Ok(existing)
+        })
     }
 
     /// Invariant approval by a swarm member over MCP. The recorded approver is always `actor`,
@@ -1081,10 +1175,21 @@ impl SwarmBroker {
             )?;
         }
         let guard = self.lock_store()?;
-        let mut spec = lockable_pdd_spec(&guard, actor, spec_id)?;
-        spec.lock(resolved_sha)?;
-        guard.save_pdd_spec(&spec)?;
-        Ok(spec)
+        let mut reloaded = lockable_pdd_spec(&guard, actor, spec_id)?;
+        if reloaded.author != spec.author
+            || reloaded.tier != spec.tier
+            || reloaded.invariants_summary != spec.invariants_summary
+            || reloaded.locked_paths != spec.locked_paths
+            || reloaded.test_command != spec.test_command
+            || reloaded.build_command != spec.build_command
+        {
+            return Err(BrokerError::Core(CoreError::InvalidConfig(format!(
+                "spec '{spec_id}' changed while lock checks ran; retry lock_spec"
+            ))));
+        }
+        reloaded.lock(resolved_sha)?;
+        guard.save_pdd_spec(&reloaded)?;
+        Ok(reloaded)
     }
 
     pub fn list_pdd_specs(&self) -> Result<Vec<PddSpec>, BrokerError> {

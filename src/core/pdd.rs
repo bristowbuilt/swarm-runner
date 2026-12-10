@@ -175,6 +175,48 @@ impl PddSpec {
     }
 }
 
+/// Authorize revising, superseding, or withdrawing an existing PDD spec.
+///
+/// Locked specs are strictly immutable for every caller. Unlocked specs may be mutated only by
+/// their original author, another `spec-author`, or the coordinator — never by builders or
+/// reviewing/read-only roles.
+pub fn authorize_unlocked_spec_mutation(
+    existing: &PddSpec,
+    actor: &MemberName,
+    actor_role: Option<RoleId>,
+    action: &'static str,
+) -> Result<(), CoreError> {
+    if existing.is_locked() {
+        return Err(CoreError::InvalidConfig(format!(
+            "PDD spec '{}' is already locked at {} and cannot be modified, superseded, or withdrawn; submit a new spec_id if a locked spec must be replaced",
+            existing.spec_id,
+            existing.locked_commit.as_deref().unwrap_or("locked")
+        )));
+    }
+    if actor_role == Some(RoleId::Builder) || existing.assigned_builders.contains(actor) {
+        return Err(CoreError::PermissionDenied {
+            actor: actor.as_str().to_owned(),
+            action,
+            reason: format!(
+                "builder '@{actor}' cannot {action} PDD spec '{}'",
+                existing.spec_id
+            ),
+        });
+    }
+    if actor.is_coordinator() || actor == &existing.author || actor_role == Some(RoleId::SpecAuthor)
+    {
+        return Ok(());
+    }
+    Err(CoreError::PermissionDenied {
+        actor: actor.as_str().to_owned(),
+        action,
+        reason: format!(
+            "only the spec author ('@{}'), another spec-author, or the coordinator may {action} unlocked PDD spec '{}'",
+            existing.author, existing.spec_id
+        ),
+    })
+}
+
 /// Minimal pure member role/state summary used to decide whether autonomous Phase 1 work
 /// is still progressing or human sign-off attention is genuinely required.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -466,5 +508,53 @@ mod tests {
             verify_locked_spec_unchanged(&locked, &["tests/auth_acceptance_test.rs".to_owned()])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn authorize_unlocked_spec_mutation_enforces_lock_and_role_rules() {
+        let mut locked = spec();
+        let so = InvariantSignOff {
+            mode: SignOffMode::Autonomous,
+            approver: "reviewer".to_owned(),
+            approved_at_utc: "2026-11-28T00:00:00Z".to_owned(),
+        };
+        assert_eq!(locked.record_sign_off(so), Ok(()));
+        assert_eq!(locked.lock("deadbeef".to_owned()), Ok(()));
+        for (actor, role) in [
+            (m("spec-author"), Some(RoleId::SpecAuthor)),
+            (MemberName::coordinator(), Some(RoleId::Coordinator)),
+            (m("builder-1"), Some(RoleId::Builder)),
+        ] {
+            for action in ["revise_spec", "supersede_spec", "withdraw_spec"] {
+                assert!(matches!(
+                    authorize_unlocked_spec_mutation(&locked, &actor, role, action),
+                    Err(CoreError::InvalidConfig(ref msg)) if msg.contains("deadbeef")
+                ));
+            }
+        }
+        let mut unlocked = spec();
+        assert_eq!(unlocked.assign_builder(m("assigned-dev")), Ok(()));
+        for (actor, role) in [
+            (m("builder-1"), Some(RoleId::Builder)),
+            (m("assigned-dev"), None),
+            (m("reviewer"), Some(RoleId::Reviewer)),
+            (m("scout-1"), Some(RoleId::Scout)),
+            (m("outsider"), None),
+        ] {
+            assert!(matches!(
+                authorize_unlocked_spec_mutation(&unlocked, &actor, role, "withdraw_spec"),
+                Err(CoreError::PermissionDenied { .. })
+            ));
+        }
+        for (actor, role) in [
+            (m("spec-author"), Some(RoleId::SpecAuthor)),
+            (m("spec-author-2"), Some(RoleId::SpecAuthor)),
+            (MemberName::coordinator(), Some(RoleId::Coordinator)),
+        ] {
+            assert_eq!(
+                authorize_unlocked_spec_mutation(&unlocked, &actor, role, "revise_spec"),
+                Ok(())
+            );
+        }
     }
 }

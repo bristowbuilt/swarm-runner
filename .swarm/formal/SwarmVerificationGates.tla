@@ -3,17 +3,22 @@
  * Formal TLA+ state machine for swarm-runner's Milestone 1 + 2 completion
  * verification gates in Standard workflow mode (Contract, Stateful, Formal).
  *
- * Grounded in (sync commit a51e424):
+ * Grounded in (sync commit f312f43):
  *   - src/core/types.rs        (ProofTier, WorkflowMode::gates)
  *   - src/core/check_mode.rs   (evaluate_full_check_verdict, CheckGateVerdict)
+ *   - src/core/pdd.rs          (authorize_unlocked_spec_mutation)
  *   - src/core/completion.rs   (evaluate_completion_gate, evaluate_check_gate,
  *                               evaluate_pdd_gate, evaluate_verification_pack_gate,
  *                               evaluate_formal_gate, evaluate_signoff_gate,
  *                               standing_whole_run_safety_proofs,
  *                               evaluate_step4_safety_proofs, has_passing_step4_proof,
  *                               latest_word, MIN_GATE_OVERRIDE_LEN)
- *   - src/core/verify_pack.rs  (VerificationPackRun::satisfies_gate, evaluate_pack_runs)
- *   - src/core/formal.rs       (FormalCheckRun::is_passing, evaluate_formal_runs)
+ *   - src/core/verify_pack.rs  (VerificationPackRun::satisfies_gate, parse_verify_summary_json,
+ *                               evaluate_pack_runs)
+ *   - src/core/formal.rs       (FormalCheckRun::is_passing, evaluate_formal_runs,
+ *                               parse_report_distinct_states, bounded_summary_mermaid_statechart)
+ *   - src/adapters/broker.rs   (submit_pdd_spec_with_supersedes, withdraw_pdd_spec, lock_pdd_spec)
+ *   - src/adapters/store.rs    (BoardStore::delete_pdd_spec)
  *   - src/adapters/broker_gates.rs
  *                              (record_check_outcome, record_pdd_verification_in,
  *                               record_signoff_with_proofs, record_verification_pack_run,
@@ -34,7 +39,8 @@ VARIABLES
     proof_tier,         \* "unset" | "contract" | "stateful" | "formal"
     head,               \* Current repo HEAD generation: 1..2
     check_head,         \* Latest commit with passing full run_check: 0..2
-    pdd_ok,             \* PDD spec lifecycle: "none" | "locked" | "verified"
+    pdd_ok,             \* PDD lifecycle: "none" | "draft" | "locked" | "verified" | "verified_with_draft"
+    ever_locked,        \* Tracks that at least one PDD spec has been locked on this run
     signoff_head,       \* Latest commit with whole-run independent QA sign-off: 0..2
     signoff_has_step4,  \* Latest whole-run sign-off includes passing Step-4 proof
     pack_head,          \* Latest commit with a persistent verification pack run: 0..2
@@ -45,7 +51,7 @@ VARIABLES
     closed              \* Coordinator terminal [done] accepted by post_message_with_gate
 
 vars == <<
-    proof_tier, head, check_head, pdd_ok,
+    proof_tier, head, check_head, pdd_ok, ever_locked,
     signoff_head, signoff_has_step4,
     pack_head, pack_clean,
     formal_head, formal_falsified,
@@ -55,7 +61,7 @@ vars == <<
 ActiveTiers   == {"contract", "stateful", "formal"}
 StatefulTiers == {"stateful", "formal"}
 TierValues    == {"unset", "contract", "stateful", "formal"}
-PddStates     == {"none", "locked", "verified"}
+PddStates     == {"none", "draft", "locked", "verified", "verified_with_draft"}
 
 NeedsStep4  == proof_tier \in ActiveTiers
 NeedsPack   == proof_tier \in StatefulTiers
@@ -76,6 +82,7 @@ Init ==
     /\ head = 1
     /\ check_head = 0
     /\ pdd_ok = "none"
+    /\ ever_locked = FALSE
     /\ signoff_head = 0
     /\ signoff_has_step4 = FALSE
     /\ pack_head = 0
@@ -86,7 +93,7 @@ Init ==
     /\ closed = FALSE
 
 -----------------------------------------------------------------------------
-(* Run Configuration & PDD Spec Lifecycle (types.rs, completion.rs, broker_gates.rs) *)
+(* Run Configuration & PDD Spec Lifecycle (types.rs, pdd.rs, broker.rs, broker_gates.rs) *)
 
 \* Choose the run's ProofTier at launch (Contract, Stateful, or Formal).
 SelectTier ==
@@ -94,18 +101,55 @@ SelectTier ==
     /\ proof_tier = "unset"
     /\ \E t \in ActiveTiers :
         proof_tier' = t
-    /\ UNCHANGED <<head, check_head, pdd_ok,
+    /\ UNCHANGED <<head, check_head, pdd_ok, ever_locked,
                    signoff_head, signoff_has_step4,
                    pack_head, pack_clean,
                    formal_head, formal_falsified,
                    override_recorded, closed>>
 
-\* Independent reviewer approves and locks the PDD specification (pdd lock_spec).
-LockPdd ==
+\* Spec author submits an initial unlocked PDD draft (submit_pdd_spec).
+SubmitDraft ==
     /\ ~closed
     /\ proof_tier \in ActiveTiers
     /\ pdd_ok = "none"
+    /\ pdd_ok' = "draft"
+    /\ UNCHANGED <<proof_tier, head, check_head, ever_locked,
+                   signoff_head, signoff_has_step4,
+                   pack_head, pack_clean,
+                   formal_head, formal_falsified,
+                   override_recorded, closed>>
+
+\* Spec author or coordinator revises an unlocked draft in place or supersedes it atomically.
+ReviseOrSupersedeDraft ==
+    /\ ~closed
+    /\ proof_tier \in ActiveTiers
+    /\ pdd_ok = "draft"
+    /\ pdd_ok' = "draft"
+    /\ UNCHANGED <<proof_tier, head, check_head, ever_locked,
+                   signoff_head, signoff_has_step4,
+                   pack_head, pack_clean,
+                   formal_head, formal_falsified,
+                   override_recorded, closed>>
+
+\* Spec author or coordinator withdraws an unlocked draft (withdraw_pdd_spec).
+WithdrawDraft ==
+    /\ ~closed
+    /\ proof_tier \in ActiveTiers
+    /\ pdd_ok = "draft"
+    /\ pdd_ok' = "none"
+    /\ UNCHANGED <<proof_tier, head, check_head, ever_locked,
+                   signoff_head, signoff_has_step4,
+                   pack_head, pack_clean,
+                   formal_head, formal_falsified,
+                   override_recorded, closed>>
+
+\* Independent reviewer approves and coordinator locks the PDD specification (pdd lock_spec).
+LockPdd ==
+    /\ ~closed
+    /\ proof_tier \in ActiveTiers
+    /\ pdd_ok = "draft"
     /\ pdd_ok' = "locked"
+    /\ ever_locked' = TRUE
     /\ UNCHANGED <<proof_tier, head, check_head,
                    signoff_head, signoff_has_step4,
                    pack_head, pack_clean,
@@ -118,7 +162,31 @@ VerifyPdd ==
     /\ proof_tier \in ActiveTiers
     /\ pdd_ok = "locked"
     /\ pdd_ok' = "verified"
-    /\ UNCHANGED <<proof_tier, head, check_head,
+    /\ UNCHANGED <<proof_tier, head, check_head, ever_locked,
+                   signoff_head, signoff_has_step4,
+                   pack_head, pack_clean,
+                   formal_head, formal_falsified,
+                   override_recorded, closed>>
+
+\* An extra unlocked zombie draft is submitted alongside the locked+verified spec,
+\* blocking terminal [done] via pdd_spec_unlocked while leaving the locked spec intact.
+SubmitExtraDraft ==
+    /\ ~closed
+    /\ head = 1
+    /\ GateSatisfied
+    /\ pdd_ok' = "verified_with_draft"
+    /\ UNCHANGED <<proof_tier, head, check_head, ever_locked,
+                   signoff_head, signoff_has_step4,
+                   pack_head, pack_clean,
+                   formal_head, formal_falsified,
+                   override_recorded, closed>>
+
+\* Author or coordinator withdraws or supersedes the extra unlocked draft while preserving the locked spec.
+WithdrawOrSupersedeExtraDraft ==
+    /\ ~closed
+    /\ pdd_ok = "verified_with_draft"
+    /\ pdd_ok' = "verified"
+    /\ UNCHANGED <<proof_tier, head, check_head, ever_locked,
                    signoff_head, signoff_has_step4,
                    pack_head, pack_clean,
                    formal_head, formal_falsified,
@@ -134,7 +202,7 @@ RunFullCheck ==
     /\ pdd_ok \in {"locked", "verified"}
     /\ check_head < head
     /\ check_head' = head
-    /\ UNCHANGED <<proof_tier, head, pdd_ok,
+    /\ UNCHANGED <<proof_tier, head, pdd_ok, ever_locked,
                    signoff_head, signoff_has_step4,
                    pack_head, pack_clean,
                    formal_head, formal_falsified,
@@ -151,7 +219,7 @@ RecordWholeRunNoStep4 ==
     /\ signoff_head < head
     /\ signoff_head' = head
     /\ signoff_has_step4' = FALSE
-    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok,
+    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok, ever_locked,
                    pack_head, pack_clean,
                    formal_head, formal_falsified,
                    override_recorded, closed>>
@@ -166,7 +234,7 @@ RecordWholeRunWithStep4 ==
     /\ ~(signoff_head = head /\ signoff_has_step4)
     /\ signoff_head' = head
     /\ signoff_has_step4' = TRUE
-    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok,
+    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok, ever_locked,
                    pack_head, pack_clean,
                    formal_head, formal_falsified,
                    override_recorded, closed>>
@@ -180,7 +248,7 @@ RejectWholeRun ==
     /\ signoff_head = head
     /\ signoff_head' = 0
     /\ signoff_has_step4' = FALSE
-    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok,
+    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok, ever_locked,
                    pack_head, pack_clean,
                    formal_head, formal_falsified,
                    override_recorded, closed>>
@@ -195,7 +263,7 @@ RunVerifyPackDirtyOrLeak ==
     /\ ~(pack_head = head /\ ~pack_clean)
     /\ pack_head' = head
     /\ pack_clean' = FALSE
-    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok,
+    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok, ever_locked,
                    signoff_head, signoff_has_step4,
                    formal_head, formal_falsified,
                    override_recorded, closed>>
@@ -210,7 +278,7 @@ RunVerifyPackClean ==
     /\ ~(pack_head = head /\ pack_clean)
     /\ pack_head' = head
     /\ pack_clean' = TRUE
-    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok,
+    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok, ever_locked,
                    signoff_head, signoff_has_step4,
                    formal_head, formal_falsified,
                    override_recorded, closed>>
@@ -225,7 +293,7 @@ RunFormalUnfalsified ==
     /\ ~(formal_head = head /\ ~formal_falsified)
     /\ formal_head' = head
     /\ formal_falsified' = FALSE
-    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok,
+    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok, ever_locked,
                    signoff_head, signoff_has_step4,
                    pack_head, pack_clean,
                    override_recorded, closed>>
@@ -240,7 +308,7 @@ RunFormalFalsified ==
     /\ ~(formal_head = head /\ formal_falsified)
     /\ formal_head' = head
     /\ formal_falsified' = TRUE
-    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok,
+    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok, ever_locked,
                    signoff_head, signoff_has_step4,
                    pack_head, pack_clean,
                    override_recorded, closed>>
@@ -255,7 +323,7 @@ AdvanceHead ==
     /\ head = 1
     /\ GateSatisfied
     /\ head' = 2
-    /\ UNCHANGED <<proof_tier, check_head, pdd_ok,
+    /\ UNCHANGED <<proof_tier, check_head, pdd_ok, ever_locked,
                    signoff_head, signoff_has_step4,
                    pack_head, pack_clean,
                    formal_head, formal_falsified,
@@ -274,7 +342,7 @@ CloseDone ==
     /\ (proof_tier \in {"stateful", "formal"} => (pack_head = head /\ pack_clean))
     /\ (proof_tier = "formal" => (formal_head = head /\ formal_falsified))
     /\ closed' = TRUE
-    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok,
+    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok, ever_locked,
                    signoff_head, signoff_has_step4,
                    pack_head, pack_clean,
                    formal_head, formal_falsified,
@@ -288,7 +356,7 @@ CloseWithOverride ==
     /\ ~GateSatisfied
     /\ closed' = TRUE
     /\ override_recorded' = TRUE
-    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok,
+    /\ UNCHANGED <<proof_tier, head, check_head, pdd_ok, ever_locked,
                    signoff_head, signoff_has_step4,
                    pack_head, pack_clean,
                    formal_head, formal_falsified>>
@@ -303,8 +371,13 @@ Done ==
 
 Next ==
     \/ SelectTier
+    \/ SubmitDraft
+    \/ ReviseOrSupersedeDraft
+    \/ WithdrawDraft
     \/ LockPdd
     \/ VerifyPdd
+    \/ SubmitExtraDraft
+    \/ WithdrawOrSupersedeExtraDraft
     \/ RunFullCheck
     \/ RecordWholeRunNoStep4
     \/ RecordWholeRunWithStep4
@@ -328,6 +401,7 @@ TypeOK ==
     /\ head \in 1..2
     /\ check_head \in 0..2
     /\ pdd_ok \in PddStates
+    /\ ever_locked \in BOOLEAN
     /\ signoff_head \in 0..2
     /\ signoff_has_step4 \in BOOLEAN
     /\ pack_head \in 0..2
@@ -364,5 +438,9 @@ FormalRequiresFalsificationAndHead ==
 HeadAdvanceInvalidatesStaleProofs ==
     (closed /\ ~override_recorded)
         => (check_head = head /\ signoff_head = head)
+
+\* 6. Once any PDD spec has been locked, it can never be overwritten, superseded, or withdrawn.
+LockedSpecImmutable ==
+    ever_locked => pdd_ok \in {"locked", "verified", "verified_with_draft"}
 
 =============================================================================

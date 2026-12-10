@@ -571,16 +571,20 @@ fn evaluate_formal_gate(
             detail: status.detail,
         });
     } else {
+        let detail = format!(
+            "{} Spawn a dedicated `@formal-verifier` (`role: \"formal-verifier\"`, `workspace: \"inherit\"`) to own `.swarm/formal/**` (never assign `.swarm/formal/**` to `@builder` or overload `@reviewer`), run `run_formal_check` on final `HEAD` with a broken variant (and named-only ESM exports in `.view.mjs`, never `export default`), and record whole-run sign-off (`pdd{{action:\"record_signoff\", whole_run:true, ...}}`).",
+            status.detail
+        );
         checks.push(GateCheckView {
             id: "formal_verification".to_owned(),
             label: "Formal TLA+/TLC Model Check".to_owned(),
             status: "pending".to_owned(),
-            detail: status.detail.clone(),
+            detail: detail.clone(),
         });
         blockers.push(GateBlocker {
             code: "formal_verification_required".to_owned(),
             title: "Formal TLA+/TLC verification not satisfied".to_owned(),
-            detail: status.detail,
+            detail,
         });
     }
 }
@@ -634,7 +638,7 @@ fn evaluate_step4_safety_proofs(
             ),
         });
     } else {
-        let detail = "Whole-run approval on Contract/Stateful/Formal proof tiers requires at least one executed Step-4 blast-radius safety proof (`proof_step: 4`, `exit_code: 0`) attached to `record_signoff`.".to_owned();
+        let detail = "Whole-run approval on Contract/Stateful/Formal proof tiers requires at least one executed Step-4 blast-radius safety proof (`proof_step: 4`, `exit_code: 0`). Spawn a dedicated `@seam-reviewer` (`role: \"seam-reviewer\"`, `workspace: \"inherit\"`) on merged `base..HEAD` (rather than overloading a ticket `@reviewer`) to run `impact_scan`, execute real code proving the safety fact(s), and record `pdd{action:\"record_signoff\", whole_run:true, approved:true, safety_proofs:[{..., proof_step:4, exit_code:0}]}`.".to_owned();
         checks.push(GateCheckView {
             id: "safety_proofs".to_owned(),
             label: "Step-4 Blast-Radius Safety Proofs".to_owned(),
@@ -797,7 +801,7 @@ fn evaluate_pdd_gate(
             "pdd_spec_unlocked",
             "PDD spec(s) are not locked",
             format!(
-                "PDD spec(s) not yet locked (need reviewer sign-off + `lock_spec`): {}",
+                "PDD spec(s) not yet locked (need reviewer sign-off + `lock_spec`): {}. Unlocked drafts that were superseded can be revised in place with `submit_spec`, cleared via `supersedes`, or removed with `pdd{{action:\"withdraw_spec\", spec_id:\"...\"}}`.",
                 unlocked.join(", ")
             ),
         );
@@ -1299,6 +1303,7 @@ mod tests {
             chart_mmd_path: Some("specs/Lock.mmd".to_owned()),
             report_path: None,
             chart_mmd: Some("stateDiagram-v2\n a --> b".to_owned()),
+            report_md: None,
             recorded_at_utc: "2026-12-08T00:00:00Z".to_owned(),
             runner: Some("formal-verifier".to_owned()),
         });
@@ -1316,13 +1321,110 @@ mod tests {
                 .iter()
                 .any(|b| b.code == "formal_verification_required")
         );
-        assert!(
-            pass_formal
-                .checks
-                .iter()
-                .any(|c| c.id == "formal_verification" && c.status == "pass")
-        );
+        let pass_check = pass_formal
+            .checks
+            .iter()
+            .find(|c| c.id == "formal_verification" && c.status == "pass");
+        assert!(pass_check.is_some());
+        if let Some(check) = pass_check {
+            assert!(
+                check.detail.starts_with("Formal TLC check passed on HEAD:"),
+                "{}",
+                check.detail
+            );
+            assert!(
+                !check.detail.contains("Spawn a dedicated"),
+                "{}",
+                check.detail
+            );
+        }
         assert!(is_independent_qa_role(RoleId::FormalVerifier));
+    }
+
+    #[test]
+    fn completion_gate_blockers_include_role_and_draft_remediation_hints() {
+        let mut ledger = VerificationLedger::default();
+        ledger
+            .qa_sign_offs
+            .push(whole_run_signoff("h1", Vec::new()));
+
+        let author = MemberName::parse_any("spec-author").unwrap_or_else(|_| unreachable!());
+        let specs = [PddSpec::new(
+            "s-draft".to_owned(),
+            ProofTier::Formal,
+            author,
+            Vec::new(),
+            Vec::new(),
+        )];
+        let blocked = evaluate_completion_gate(&base_ctx(
+            WorkflowMode::Standard,
+            ProofTier::Formal,
+            Some("h1"),
+            &specs,
+            &ledger,
+            &[],
+        ));
+        let detail_for = |code: &str| {
+            blocked
+                .blockers
+                .iter()
+                .find(|b| b.code == code)
+                .map_or("", |b| b.detail.as_str())
+        };
+
+        let safety = detail_for("safety_proof_required");
+        for needle in [
+            "@seam-reviewer",
+            "role: \"seam-reviewer\"",
+            "workspace: \"inherit\"",
+            "base..HEAD",
+            "impact_scan",
+            "whole_run:true",
+            "proof_step:4",
+            "exit_code:0",
+            "@reviewer",
+        ] {
+            assert!(safety.contains(needle), "missing {needle:?} in: {safety}");
+        }
+
+        let formal = detail_for("formal_verification_required");
+        assert!(
+            formal.starts_with("No TLC formal model-check run recorded on current HEAD."),
+            "formal_verification_required should start with status.detail: {formal}"
+        );
+        for needle in [
+            "@formal-verifier",
+            "role: \"formal-verifier\"",
+            "workspace: \"inherit\"",
+            ".swarm/formal/**",
+            "@builder",
+            "@reviewer",
+            "run_formal_check",
+            "broken variant",
+            ".view.mjs",
+            "export default",
+            "whole-run sign-off",
+        ] {
+            assert!(formal.contains(needle), "missing {needle:?} in: {formal}");
+        }
+
+        let unlocked = detail_for("pdd_spec_unlocked");
+        assert!(
+            unlocked.starts_with(
+                "PDD spec(s) not yet locked (need reviewer sign-off + `lock_spec`): s-draft"
+            ),
+            "pdd_spec_unlocked lost required prefix: {unlocked}"
+        );
+        for needle in [
+            "submit_spec",
+            "supersedes",
+            "pdd{action:\"withdraw_spec\", spec_id:\"...\"}",
+        ] {
+            assert!(
+                unlocked.contains(needle),
+                "missing {needle:?} in: {unlocked}"
+            );
+        }
     }
 
     #[test]
