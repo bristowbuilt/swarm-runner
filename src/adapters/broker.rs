@@ -51,6 +51,7 @@ mod broker_progress;
 mod broker_watchdog;
 pub use broker_cleanup::{RunCleanup, WORKER_BRANCHES_META_KEY, parse_worker_branches};
 pub use broker_escalation::{DesignCheckAnswer, EscalationRequest};
+pub use broker_gates::LegacyPddVerificationArgs;
 pub use broker_merge::{MergeReport, MergeStatus, StopReason};
 pub use broker_notes::MAX_NOTES_BYTES;
 pub use broker_progress::{
@@ -1213,7 +1214,7 @@ impl SwarmBroker {
                 actor: actor.as_str().to_owned(),
                 action: "approve_invariants",
                 reason: format!(
-                    "role '{}' cannot approve spec invariants; an independent qa, reviewer, seam-reviewer, visual-critic, tester, or challenger must",
+                    "role '{}' cannot approve spec invariants; an independent qa, reviewer, visual-critic, or formal-verifier must",
                     role.as_str()
                 ),
             }));

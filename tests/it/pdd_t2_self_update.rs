@@ -674,7 +674,7 @@ async fn inv_t2_3_health_and_diagnostics_expose_build_fingerprint_and_self_updat
             "T2 Diagnostics Active Swarm",
             "Verify self_update.active_swarms reflects live swarms",
             &[],
-            ProofTier::Contract,
+            ProofTier::Standard,
         )
         .expect("create brief");
     let _run = hub
@@ -754,7 +754,7 @@ async fn inv_t2_4_remote_auth_and_active_swarm_guards_on_system_endpoints() {
             "T2 Guard Swarm",
             "Keep a live swarm active to verify fail-closed 409/401 guards",
             &[],
-            ProofTier::Contract,
+            ProofTier::Standard,
         )
         .expect("create brief");
     let _run = hub

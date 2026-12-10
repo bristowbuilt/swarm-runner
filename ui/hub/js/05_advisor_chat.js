@@ -271,7 +271,7 @@ function getBriefDraft(brief) {
       title: brief.title || '',
       goal: brief.goal || '',
       locked_decisions: Array.isArray(brief.locked_decisions) ? brief.locked_decisions.slice() : [],
-      proof_tier: brief.proof_tier || 'stateful',
+      proof_tier: typeof normalizeProofTier === 'function' ? normalizeProofTier(brief.proof_tier) : (brief.proof_tier || 'standard'),
       workflow_mode: brief.workflow_mode || 'standard',
       dirty: false
     };
@@ -285,7 +285,7 @@ function resetBriefDraftFromServer(brief) {
     title: brief.title || '',
     goal: brief.goal || '',
     locked_decisions: Array.isArray(brief.locked_decisions) ? brief.locked_decisions.slice() : [],
-    proof_tier: brief.proof_tier || 'stateful',
+    proof_tier: typeof normalizeProofTier === 'function' ? normalizeProofTier(brief.proof_tier) : (brief.proof_tier || 'standard'),
     workflow_mode: brief.workflow_mode || 'standard',
     dirty: false
   };
@@ -308,7 +308,7 @@ function renderBriefCard(brief) {
     return `<div class="card" style="opacity:0.55"><div class="card-head"><span class="card-title">${esc(brief.title)}</span><span class="pill mut">dismissed</span></div></div>`;
   }
   const d = getBriefDraft(brief);
-  const tier = d.proof_tier || brief.proof_tier || 'stateful';
+  const tier = typeof normalizeProofTier === 'function' ? normalizeProofTier(d.proof_tier || brief.proof_tier) : (d.proof_tier || brief.proof_tier || 'standard');
   const mode = d.workflow_mode || brief.workflow_mode || 'standard';
   const tierShort = typeof getPddGuide === 'function' ? getPddGuide(tier).short : tier;
   const modeShort = typeof getWorkflowGuide === 'function' ? getWorkflowGuide(mode).short : mode;

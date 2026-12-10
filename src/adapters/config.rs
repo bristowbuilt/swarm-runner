@@ -69,7 +69,7 @@ pub struct ProjectMeta {
     pub architecture: Option<String>,
     #[serde(default)]
     pub jigs: Vec<String>,
-    /// Opt in to the Layer 3 mutation kill-rate gate (80% contract, 90% stateful/formal).
+    /// Opt in to the mutation kill-rate gate (90% on standard/formal presets).
     #[serde(default)]
     pub mutation_testing: bool,
 }
@@ -79,7 +79,7 @@ impl Default for ProjectMeta {
         Self {
             name: None,
             posture: RepoPosture::Greenfield,
-            proof_tier: ProofTier::Stateful,
+            proof_tier: ProofTier::Standard,
             domains: Vec::new(),
             architecture: None,
             jigs: Vec::new(),

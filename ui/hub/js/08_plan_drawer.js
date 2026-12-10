@@ -151,7 +151,7 @@ function renderPlanDrawer() {
   if (planDrawer.kind === 'brief' && planDrawer.brief) {
     const brief = planDrawer.brief;
     const draft = getBriefDraft(brief);
-    const tier = draft.proof_tier || brief.proof_tier || 'stateful';
+    const tier = typeof normalizeProofTier === 'function' ? normalizeProofTier(draft.proof_tier || brief.proof_tier) : (draft.proof_tier || brief.proof_tier || 'standard');
     const mode = draft.workflow_mode || brief.workflow_mode || 'standard';
     const decs = Array.isArray(draft.locked_decisions) ? draft.locked_decisions : [];
     const tierShort = typeof getPddGuide === 'function' ? getPddGuide(tier).short : tier;
@@ -181,7 +181,7 @@ function renderPlanDrawer() {
          </div>`
       : '';
 
-    const tierOpts = ['stateful', 'contract', 'formal', 'none']
+    const tierOpts = (typeof PROOF_TIER_PRESETS !== 'undefined' ? PROOF_TIER_PRESETS : ['fast', 'standard', 'formal'])
       .map(t => `<option value="${t}" ${tier === t ? 'selected' : ''}>${esc(typeof getPddGuide === 'function' ? getPddGuide(t).label : t)}</option>`)
       .join('');
     const modeOpts = ['standard', 'design_iteration', 'quick_fix']
@@ -228,7 +228,7 @@ function renderPlanDrawer() {
           <select class="select" data-brief-field="workflow_mode" data-brief-for="${esc(brief.id)}" ${busy ? 'disabled' : ''}>${modeOpts}</select>
         </div>
         <div>
-          <div class="field-label">Safety &amp; Verification Level (PDD)</div>
+          <div class="field-label">Verification Preset</div>
           <select class="select" data-brief-field="proof_tier" data-brief-for="${esc(brief.id)}" ${busy ? 'disabled' : ''}>${tierOpts}</select>
         </div>
       </div>
@@ -323,7 +323,7 @@ async function savePlanBriefEdits(repoId, briefId, { silent = false } = {}) {
         title,
         goal,
         locked_decisions: cleanDecisions,
-        proof_tier: draft.proof_tier || 'stateful',
+        proof_tier: typeof normalizeProofTier === 'function' ? normalizeProofTier(draft.proof_tier) : (draft.proof_tier || 'standard'),
         workflow_mode: draft.workflow_mode || 'standard'
       })
     });
@@ -393,7 +393,12 @@ async function launchBriefFromAction(repoId, briefId) {
     const r = await apiFetch(`/api/repos/${encodeURIComponent(repoId)}/briefs/${encodeURIComponent(briefId)}/launch`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ title: d.title, goal: d.goal, proof_tier: d.proof_tier, workflow_mode: d.workflow_mode })
+      body: JSON.stringify({
+        title: d.title,
+        goal: d.goal,
+        proof_tier: d.proof_tier ? (typeof normalizeProofTier === 'function' ? normalizeProofTier(d.proof_tier) : d.proof_tier) : undefined,
+        workflow_mode: d.workflow_mode
+      })
     });
     if (!r) return;
     if (r.ok) {

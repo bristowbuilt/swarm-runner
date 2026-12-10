@@ -15,12 +15,12 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use swarm_runner::adapters::broker::{AddWorkerParams, SwarmBroker};
+use swarm_runner::adapters::broker::{AddWorkerParams, LegacyPddVerificationArgs, SwarmBroker};
 use swarm_runner::adapters::jigs::CheckStatus;
 use swarm_runner::adapters::mcp::build_mcp_router;
 use swarm_runner::adapters::store::BoardStore;
-use swarm_runner::core::completion::PddVerificationUpdate;
-use swarm_runner::core::pdd::{InvariantSignOff, LayerStatus, PddSpec, SignOffMode};
+use swarm_runner::core::completion::ProofKind;
+use swarm_runner::core::pdd::{InvariantSignOff, PddSpec, SignOffMode};
 use swarm_runner::core::types::{MemberName, ProofTier, RoleId, WorkspaceMode};
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -65,7 +65,7 @@ fn setup() -> Setup {
         &crate::with_saved_models(hub_home.clone()),
     )
     .expect("broker");
-    broker.set_proof_tier(ProofTier::Stateful).expect("tier");
+    broker.set_proof_tier(ProofTier::Standard).expect("tier");
     broker
         .set_inherit_workspace_consent(true)
         .expect("inherit consent");
@@ -73,7 +73,7 @@ fn setup() -> Setup {
         ("spec-auth", RoleId::SpecAuthor),
         ("rev", RoleId::Reviewer),
         ("qa-1", RoleId::Qa),
-        ("tester-1", RoleId::Tester),
+        ("critic-1", RoleId::VisualCritic),
         ("builder-1", RoleId::Builder),
         ("helper-1", RoleId::Helper),
     ] {
@@ -191,8 +191,8 @@ fn submit_needs_a_test_command_unless_the_tier_is_none() {
     assert!(submit("b", Some("  ")).is_err());
     assert_eq!(s.broker.list_pdd_specs().unwrap().len(), 0);
 
-    s.broker.set_proof_tier(ProofTier::None).expect("tier");
-    let spec = submit("c", None).expect("tier none needs no command");
+    s.broker.set_proof_tier(ProofTier::Fast).expect("tier");
+    let spec = submit("c", None).expect("tier fast needs no command");
     assert!(spec.test_command.is_none());
     assert!(lock(&s, "c", &s.head).is_ok());
 }
@@ -212,7 +212,7 @@ fn spec_stored_without_test_command_still_loads_and_locks() {
     // Written the way a store held specs before `test_command` existed.
     let mut legacy = PddSpec::new(
         "legacy".to_owned(),
-        ProofTier::Stateful,
+        ProofTier::Standard,
         name("spec-auth"),
         vec!["law".to_owned()],
         vec![],
@@ -466,11 +466,22 @@ fn lock_refused_when_the_author_worktree_is_gone() {
     );
 }
 
-fn l1(status: LayerStatus) -> PddVerificationUpdate {
-    PddVerificationUpdate {
-        l1_invariants: Some(status),
-        ..PddVerificationUpdate::default()
+fn l1(pass: bool) -> LegacyPddVerificationArgs {
+    LegacyPddVerificationArgs {
+        l1_pass: Some(pass),
+        ..LegacyPddVerificationArgs::default()
     }
+}
+
+fn latest_spec_test_passed(broker: &SwarmBroker, spec_id: &str) -> Option<bool> {
+    broker
+        .get_verification_ledger()
+        .expect("ledger")
+        .proofs
+        .iter()
+        .rev()
+        .find(|p| p.kind == ProofKind::SpecTests && p.spec_id() == Some(spec_id))
+        .map(|p| p.passed)
 }
 
 #[test]
@@ -495,7 +506,7 @@ fn layer1_pass_runs_the_spec_command_in_the_verifier_workspace() {
     // Recording anything but a pass runs nothing.
     assert!(
         s.broker
-            .record_pdd_verification(&name("qa-1"), "s", &l1(LayerStatus::Fail))
+            .record_pdd_verification(&name("qa-1"), "s", &l1(false))
             .is_ok()
     );
     assert_eq!(runs(), 1);
@@ -503,7 +514,7 @@ fn layer1_pass_runs_the_spec_command_in_the_verifier_workspace() {
     // A caller who may not record is refused before anything runs.
     assert!(
         s.broker
-            .record_pdd_verification(&name("builder-1"), "s", &l1(LayerStatus::Pass))
+            .record_pdd_verification(&name("builder-1"), "s", &l1(true))
             .is_err()
     );
     assert_eq!(runs(), 1);
@@ -511,7 +522,7 @@ fn layer1_pass_runs_the_spec_command_in_the_verifier_workspace() {
     // A pass with the work not built is refused, with the command's output.
     let err = s
         .broker
-        .record_pdd_verification(&name("qa-1"), "s", &l1(LayerStatus::Pass))
+        .record_pdd_verification(&name("qa-1"), "s", &l1(true))
         .unwrap_err()
         .to_string();
     assert!(
@@ -519,15 +530,15 @@ fn layer1_pass_runs_the_spec_command_in_the_verifier_workspace() {
         "{err}"
     );
     assert_eq!(runs(), 2);
-    let spec = &s.broker.list_pdd_specs().unwrap()[0];
-    assert_eq!(spec.verification.l1_invariants, LayerStatus::Fail);
+    assert_eq!(latest_spec_test_passed(&s.broker, "s"), Some(false));
 
     std::fs::write(s.repo.join("built.txt"), "").expect("write");
     let spec = s
         .broker
-        .record_pdd_verification(&name("qa-1"), "s", &l1(LayerStatus::Pass))
+        .record_pdd_verification(&name("qa-1"), "s", &l1(true))
         .expect("pass records once the tests pass");
-    assert_eq!(spec.verification.l1_invariants, LayerStatus::Pass);
+    assert_eq!(spec.spec_id, "s");
+    assert_eq!(latest_spec_test_passed(&s.broker, "s"), Some(true));
 
     // A failing build refuses the pass too.
     std::fs::remove_file(s.repo.join("built.txt")).expect("rm");
@@ -537,7 +548,7 @@ fn layer1_pass_runs_the_spec_command_in_the_verifier_workspace() {
     std::fs::write(s.repo.join("broken"), "").expect("write");
     let err = s
         .broker
-        .record_pdd_verification(&name("qa-1"), "b", &l1(LayerStatus::Pass))
+        .record_pdd_verification(&name("qa-1"), "b", &l1(true))
         .unwrap_err()
         .to_string();
     assert!(err.contains("test ! -f broken"), "{err}");
@@ -579,39 +590,40 @@ fn layer1_pass_runs_where_the_built_work_is() {
     let qa = name("qa-1");
     let err = s
         .broker
-        .record_pdd_verification_in(&qa, "w", &l1(LayerStatus::Pass), Some(&qa))
+        .record_pdd_verification_in(&qa, "w", &l1(true), Some(&qa))
         .unwrap_err()
         .to_string();
     assert!(err.contains("@qa-1's workspace"), "{err}");
     // Naming the builder runs them on the built work.
     assert!(
         s.broker
-            .record_pdd_verification_in(&qa, "w", &l1(LayerStatus::Pass), Some(&builder))
+            .record_pdd_verification_in(&qa, "w", &l1(true), Some(&builder))
             .is_ok()
     );
     // With no member named, the spec's one assigned builder is where the tests run.
     let spec = s
         .broker
-        .record_pdd_verification(&qa, "w", &l1(LayerStatus::Pass))
+        .record_pdd_verification(&qa, "w", &l1(true))
         .expect("pass recorded against the builder's worktree");
-    assert_eq!(spec.verification.l1_invariants, LayerStatus::Pass);
+    assert_eq!(spec.spec_id, "w");
+    assert_eq!(latest_spec_test_passed(&s.broker, "w"), Some(true));
 
     // A builder whose worktree is gone is refused, never swapped for the main checkout.
     std::fs::write(s.repo.join("built.txt"), "").expect("write");
     std::fs::remove_dir_all(&worktree).expect("rm worktree");
     let err = s
         .broker
-        .record_pdd_verification(&qa, "w", &l1(LayerStatus::Pass))
+        .record_pdd_verification(&qa, "w", &l1(true))
         .unwrap_err()
         .to_string();
     assert!(err.contains("no workspace directory"), "{err}");
 }
 
-/// A spec with a build command but no test command (tier `none`) runs nothing on a pass.
+/// A spec with a build command but no test command (tier `fast`) runs nothing on a pass.
 #[test]
 fn layer1_pass_without_a_test_command_runs_no_build_command() {
     let s = setup();
-    s.broker.set_proof_tier(ProofTier::None).expect("tier");
+    s.broker.set_proof_tier(ProofTier::Fast).expect("tier");
     let ran = s.tmp.path().join("ran");
     s.broker
         .submit_pdd_spec(
@@ -624,9 +636,10 @@ fn layer1_pass_without_a_test_command_runs_no_build_command() {
             Some(format!("touch '{}'", ran.display())),
         )
         .expect("submit");
+    lock(&s, "n", &s.head).expect("lock");
     assert!(
         s.broker
-            .record_pdd_verification(&name("qa-1"), "n", &l1(LayerStatus::Pass))
+            .record_pdd_verification(&name("qa-1"), "n", &l1(true))
             .is_ok()
     );
     assert!(!ran.exists());
@@ -635,7 +648,7 @@ fn layer1_pass_without_a_test_command_runs_no_build_command() {
 #[test]
 fn layer1_pass_for_a_spec_without_a_command_records_as_before() {
     let s = setup();
-    s.broker.set_proof_tier(ProofTier::None).expect("tier");
+    s.broker.set_proof_tier(ProofTier::Fast).expect("tier");
     s.broker
         .submit_pdd_spec(
             &name("spec-auth"),
@@ -652,9 +665,10 @@ fn layer1_pass_for_a_spec_without_a_command_records_as_before() {
     lock(&s, "plain", &s.head).expect("lock");
     let spec = s
         .broker
-        .record_pdd_verification(&name("qa-1"), "plain", &l1(LayerStatus::Pass))
+        .record_pdd_verification(&name("qa-1"), "plain", &l1(true))
         .expect("record");
-    assert_eq!(spec.verification.l1_invariants, LayerStatus::Pass);
+    assert_eq!(spec.spec_id, "plain");
+    assert_eq!(latest_spec_test_passed(&s.broker, "plain"), Some(true));
 }
 
 #[test]
@@ -672,9 +686,7 @@ fn board_stays_usable_while_the_layer1_command_runs() {
     let broker = Arc::new(s.broker);
     let recorder = {
         let broker = Arc::clone(&broker);
-        std::thread::spawn(move || {
-            broker.record_pdd_verification(&name("qa-1"), "slow", &l1(LayerStatus::Pass))
-        })
+        std::thread::spawn(move || broker.record_pdd_verification(&name("qa-1"), "slow", &l1(true)))
     };
     wait_for_file(&started);
     board_calls_finish(&broker);
@@ -692,7 +704,7 @@ fn only_independent_checkers_record_verification() {
     approved_spec(&s, "s", "test -f built.txt", None);
     lock(&s, "s", &s.head).expect("lock");
     std::fs::write(s.repo.join("built.txt"), "").expect("write");
-    let update = l1(LayerStatus::Pass);
+    let update = l1(true);
     for who in ["coordinator", "spec-auth", "helper-1", "builder-1"] {
         assert!(
             s.broker
@@ -701,7 +713,7 @@ fn only_independent_checkers_record_verification() {
             "{who} recorded verification"
         );
     }
-    for who in ["qa-1", "tester-1", "rev"] {
+    for who in ["qa-1", "critic-1", "rev"] {
         assert!(
             s.broker
                 .record_pdd_verification(&name(who), "s", &update)

@@ -22,13 +22,12 @@ use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 use tempfile::TempDir;
 
-use swarm_runner::adapters::broker::{AddWorkerParams, RunState, SwarmBroker};
+use swarm_runner::adapters::broker::{
+    AddWorkerParams, LegacyPddVerificationArgs, RunState, SwarmBroker,
+};
 use swarm_runner::adapters::config::ModelsConfig;
 use swarm_runner::adapters::platform::augment_path_with_windows_appdata;
-use swarm_runner::core::completion::{
-    PddVerificationUpdate, SpecCommandOutcome, classify_command_outcome,
-};
-use swarm_runner::core::pdd::LayerStatus;
+use swarm_runner::core::completion::{ProofKind, SpecCommandOutcome, classify_command_outcome};
 use swarm_runner::core::types::{MemberName, ProofTier, RoleId, WorkflowMode, WorkspaceMode};
 
 fn git(dir: &Path, args: &[&str]) -> String {
@@ -48,7 +47,6 @@ fn member(raw: &str) -> MemberName {
 
 struct BrokerFixture {
     _tmp: TempDir,
-    #[cfg(windows)]
     repo: std::path::PathBuf,
     broker: SwarmBroker,
     head: String,
@@ -74,7 +72,7 @@ fn setup_broker() -> BrokerFixture {
     broker
         .set_workflow_mode(WorkflowMode::Standard)
         .expect("mode");
-    broker.set_proof_tier(ProofTier::Stateful).expect("tier");
+    broker.set_proof_tier(ProofTier::Standard).expect("tier");
     broker
         .set_inherit_workspace_consent(true)
         .expect("inherit consent");
@@ -100,7 +98,6 @@ fn setup_broker() -> BrokerFixture {
     }
     BrokerFixture {
         _tmp: tmp,
-        #[cfg(windows)]
         repo,
         broker,
         head,
@@ -115,7 +112,7 @@ fn submit_and_approve(fix: &BrokerFixture, id: &str, test_cmd: &str, build_cmd: 
             id.to_owned(),
             vec!["INV-G: spec honesty".to_owned()],
             vec!["tests/pdd_spec_gate_honesty.rs".to_owned()],
-            Some(ProofTier::Stateful),
+            Some(ProofTier::Standard),
             Some(test_cmd.to_owned()),
             build_cmd.map(ToOwned::to_owned),
         )
@@ -125,10 +122,10 @@ fn submit_and_approve(fix: &BrokerFixture, id: &str, test_cmd: &str, build_cmd: 
         .expect("approve");
 }
 
-fn l1_pass() -> PddVerificationUpdate {
-    PddVerificationUpdate {
-        l1_invariants: Some(LayerStatus::Pass),
-        ..PddVerificationUpdate::default()
+fn l1_pass() -> LegacyPddVerificationArgs {
+    LegacyPddVerificationArgs {
+        l1_pass: Some(true),
+        ..LegacyPddVerificationArgs::default()
     }
 }
 
@@ -342,35 +339,48 @@ fn inv_g3_lock_spec_refuses_non_runnable_but_locks_real_and_signal_failures() {
 #[test]
 fn inv_g4_record_verification_uses_sh_and_distinguishes_non_runnable() {
     let fix = setup_broker();
+    let coord = MemberName::coordinator();
     let qa = member("qa-1");
     let verify = |id: &str| fix.broker.record_pdd_verification(&qa, id, &l1_pass());
 
     submit_and_approve(
         &fix,
         "unrunnable-l1",
-        "definitely-not-a-real-command-xyz",
+        "if [ -f trigger-unrunnable ]; then definitely-not-a-real-command-xyz; else exit 1; fi",
         None,
     );
-    let e1 = verify("unrunnable-l1").expect_err("fail L1").to_string();
-    assert!(e1.to_ascii_lowercase().contains("could not run"), "{e1}");
-
     submit_and_approve(
         &fix,
         "failing-l1",
         "echo 'expected command not found' && exit 1",
         None,
     );
-    let e2 = verify("failing-l1").expect_err("fail L1").to_string();
-    assert!(!e2.to_ascii_lowercase().contains("could not run"), "{e2}");
-
     submit_and_approve(
         &fix,
         "sh-pass-l1",
-        r#"if [ -n "$PATH" ]; then echo ok; fi"#,
+        r#"test -f trigger-pass && if [ -n "$PATH" ]; then echo ok; fi"#,
         None,
     );
+    for id in ["unrunnable-l1", "failing-l1", "sh-pass-l1"] {
+        fix.broker
+            .lock_pdd_spec(&coord, id, Some(fix.head.clone()))
+            .expect("lock spec");
+    }
+
+    fs::write(fix.repo.join("trigger-unrunnable"), "1").expect("marker");
+    let e1 = verify("unrunnable-l1").expect_err("fail L1").to_string();
+    assert!(e1.to_ascii_lowercase().contains("could not run"), "{e1}");
+
+    let e2 = verify("failing-l1").expect_err("fail L1").to_string();
+    assert!(!e2.to_ascii_lowercase().contains("could not run"), "{e2}");
+
+    fs::write(fix.repo.join("trigger-pass"), "1").expect("marker");
     let ok = verify("sh-pass-l1").expect("POSIX sh command must pass L1");
-    assert_eq!(ok.verification.l1_invariants, LayerStatus::Pass);
+    assert_eq!(ok.spec_id, "sh-pass-l1");
+    let ledger = fix.broker.get_verification_ledger().expect("ledger");
+    assert!(ledger.proofs.iter().any(|p| {
+        p.kind == ProofKind::SpecTests && p.spec_id() == Some("sh-pass-l1") && p.passed
+    }));
 }
 
 #[test]
@@ -440,17 +450,41 @@ fn windows_spec_runner_uses_sh_with_augmented_path() {
     assert_eq!(locked.locked_commit.as_deref(), Some(head.as_str()));
 
     for (id, cmd) in [
-        ("win-sh-syntax", r#"if [ -n "$PATH" ]; then echo sh-ok; fi"#),
-        ("win-pass-shim", "./pass-shim.cmd"),
-        ("win-quoted-space-shim", r#""./tool dir/pass-shim.cmd""#),
-        ("win-npm-version", "npm --version"),
+        (
+            "win-sh-syntax",
+            r#"test -f win-go && if [ -n "$PATH" ]; then echo sh-ok; fi"#,
+        ),
+        ("win-pass-shim", "test -f win-go && ./pass-shim.cmd"),
+        (
+            "win-quoted-space-shim",
+            r#"test -f win-go && "./tool dir/pass-shim.cmd""#,
+        ),
+        ("win-npm-version", "test -f win-go && npm --version"),
     ] {
         submit_and_approve(&fix, id, cmd, None);
+        fix.broker
+            .lock_pdd_spec(&coord, id, Some(head.clone()))
+            .expect("lock windows spec");
+    }
+    fs::write(fix.repo.join("win-go"), "1").expect("marker");
+    for id in [
+        "win-sh-syntax",
+        "win-pass-shim",
+        "win-quoted-space-shim",
+        "win-npm-version",
+    ] {
         let ok = fix
             .broker
             .record_pdd_verification(&qa, id, &l1_pass())
             .expect("Windows sh must pass L1");
-        assert_eq!(ok.verification.l1_invariants, LayerStatus::Pass);
+        assert_eq!(ok.spec_id, id);
+        let ledger = fix.broker.get_verification_ledger().expect("ledger");
+        assert!(
+            ledger
+                .proofs
+                .iter()
+                .any(|p| { p.kind == ProofKind::SpecTests && p.spec_id() == Some(id) && p.passed })
+        );
     }
 
     submit_and_approve(

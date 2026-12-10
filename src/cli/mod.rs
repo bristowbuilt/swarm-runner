@@ -71,7 +71,7 @@ pub enum Commands {
         /// Override coordinator model.
         #[arg(long)]
         model: Option<String>,
-        /// Override PDD proof tier (`stateful`, `formal`, `contract`, `none`).
+        /// Override PDD verification preset (`fast`, `standard`, `formal`; legacy aliases `none`/`contract`/`stateful` accepted).
         #[arg(long)]
         proof_tier: Option<String>,
         #[arg(long, default_value_t = 0)]
@@ -428,15 +428,13 @@ async fn cmd_run(
         target.join(".swarm").join("runs").join(short_id)
     });
     let proof_tier_override = match proof_tier_raw.as_deref() {
-        Some("none") => Some(ProofTier::None),
-        Some("contract") => Some(ProofTier::Contract),
-        Some("stateful") => Some(ProofTier::Stateful),
-        Some("formal") => Some(ProofTier::Formal),
-        Some(other) => {
-            eprintln!(
-                "error: unknown --proof-tier '{other}' (expected stateful|formal|contract|none)"
-            );
-            return ExitCode::from(1);
+        Some(raw) => {
+            if let Some(tier) = ProofTier::parse(raw) {
+                Some(tier)
+            } else {
+                eprintln!("error: unknown --proof-tier '{raw}' (expected fast|standard|formal)");
+                return ExitCode::from(1);
+            }
         }
         None => None,
     };

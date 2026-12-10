@@ -74,7 +74,7 @@ fn run_started(is_git: bool, detached: bool) -> Run {
     )
     .unwrap();
     broker.set_workflow_mode(WorkflowMode::QuickFix).unwrap();
-    broker.set_proof_tier(ProofTier::None).unwrap();
+    broker.set_proof_tier(ProofTier::Fast).unwrap();
     Run {
         _tmp: tmp,
         repo,
@@ -264,7 +264,7 @@ fn each_stage_follows_from_the_stored_facts() {
     // t2: the test writer is working; the builder has nothing yet.
     r.add("b2", RoleId::Builder, Some("t2"));
     r.park("b2");
-    r.add("w2", RoleId::Tester, Some("t2"));
+    r.add("w2", RoleId::Qa, Some("t2"));
     // t3: a builder with a commit, still working.
     r.add("b3", RoleId::Builder, Some("t3"));
     r.commit("b3", "c.txt", "c\n");
@@ -1125,7 +1125,7 @@ async fn the_progress_route_describes_a_completed_and_a_stopped_run() {
                     .join(run_id)
                     .to_string_lossy()
                     .into_owned(),
-                proof_tier: ProofTier::None,
+                proof_tier: ProofTier::Fast,
                 workflow_mode: WorkflowMode::QuickFix,
                 status: status.to_owned(),
                 started_at_utc: start.to_rfc3339(),
@@ -1678,7 +1678,7 @@ async fn looking_at_a_run_whose_folder_is_gone_creates_nothing_and_its_clock_is_
             title: "old".to_owned(),
             goal: String::new(),
             run_dir: run_dir.to_string_lossy().into_owned(),
-            proof_tier: ProofTier::None,
+            proof_tier: ProofTier::Fast,
             workflow_mode: WorkflowMode::QuickFix,
             status: "stopped".to_owned(),
             started_at_utc: start.to_rfc3339(),
@@ -1940,7 +1940,7 @@ fn hub_with_run(
             title: "old".to_owned(),
             goal: String::new(),
             run_dir: run_dir.to_string_lossy().into_owned(),
-            proof_tier: ProofTier::None,
+            proof_tier: ProofTier::Fast,
             workflow_mode: WorkflowMode::QuickFix,
             status: status.to_owned(),
             started_at_utc: (Utc::now() - Duration::minutes(10)).to_rfc3339(),
@@ -2156,10 +2156,11 @@ fn a_ticket_the_final_review_finished_ends_at_the_final_review() {
     let now = Utc::now() + Duration::minutes(10);
     let since = |builder: Option<&str>| {
         let approval = ledger
-            .qa_sign_offs
-            .iter()
+            .sign_offs()
+            .collect::<Vec<_>>()
+            .into_iter()
             .rev()
-            .find(|s| s.approved && s.builder.as_ref().map(MemberName::as_str) == builder)
+            .find(|s| s.passed && s.signoff_builder().map(MemberName::as_str) == builder)
             .unwrap();
         let at = chrono::DateTime::parse_from_rfc3339(&approval.recorded_at_utc).unwrap();
         (now - at.with_timezone(&Utc)).num_seconds()

@@ -276,7 +276,7 @@ async fn draft_issue_brief<E: TurnExecutor + 'static>(
         issue.html_url
     )];
     let brief =
-        hub.create_brief_proposal(&repo_id, &brief_title, &goal, &locked, ProofTier::Stateful)?;
+        hub.create_brief_proposal(&repo_id, &brief_title, &goal, &locked, ProofTier::Standard)?;
     let external_id = number.to_string();
     let now = Utc::now().to_rfc3339();
     let existing = ctx

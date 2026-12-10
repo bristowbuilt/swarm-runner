@@ -12,17 +12,13 @@ use crate::core::types::{ProofTier, RoleId, WorkflowMode};
 // =========================================================================
 
 const EMBEDDED_ROLE_BUILDER: &str = include_str!("../../packs/roles/builder.md");
-const EMBEDDED_ROLE_CHALLENGER: &str = include_str!("../../packs/roles/challenger.md");
 const EMBEDDED_ROLE_COORDINATOR: &str = include_str!("../../packs/roles/coordinator.md");
 const EMBEDDED_ROLE_FORMAL_VERIFIER: &str = include_str!("../../packs/roles/formal-verifier.md");
 const EMBEDDED_ROLE_MECHANIC: &str = include_str!("../../packs/roles/mechanic.md");
 const EMBEDDED_ROLE_QA: &str = include_str!("../../packs/roles/qa.md");
 const EMBEDDED_ROLE_REVIEWER: &str = include_str!("../../packs/roles/reviewer.md");
 const EMBEDDED_ROLE_SCOUT: &str = include_str!("../../packs/roles/scout.md");
-const EMBEDDED_ROLE_SEAM_REVIEWER: &str = include_str!("../../packs/roles/seam-reviewer.md");
 const EMBEDDED_ROLE_SPEC_AUTHOR: &str = include_str!("../../packs/roles/spec-author.md");
-const EMBEDDED_ROLE_SPEC_CHALLENGER: &str = include_str!("../../packs/roles/spec-challenger.md");
-const EMBEDDED_ROLE_TESTER: &str = include_str!("../../packs/roles/tester.md");
 const EMBEDDED_ROLE_VISUAL_CRITIC: &str = include_str!("../../packs/roles/visual-critic.md");
 
 const EMBEDDED_PRINCIPLE_PROVE_IT_WORKS: &str =
@@ -55,17 +51,13 @@ const EMBEDDED_JIG_CHECK_TYPESCRIPT: &str = include_str!("../../packs/jigs/types
 fn embedded_role_persona(role: RoleId) -> Option<&'static str> {
     match role {
         RoleId::Builder => Some(EMBEDDED_ROLE_BUILDER),
-        RoleId::Challenger => Some(EMBEDDED_ROLE_CHALLENGER),
         RoleId::Coordinator => Some(EMBEDDED_ROLE_COORDINATOR),
         RoleId::FormalVerifier => Some(EMBEDDED_ROLE_FORMAL_VERIFIER),
         RoleId::Mechanic => Some(EMBEDDED_ROLE_MECHANIC),
         RoleId::Qa => Some(EMBEDDED_ROLE_QA),
         RoleId::Reviewer => Some(EMBEDDED_ROLE_REVIEWER),
         RoleId::Scout => Some(EMBEDDED_ROLE_SCOUT),
-        RoleId::SeamReviewer => Some(EMBEDDED_ROLE_SEAM_REVIEWER),
         RoleId::SpecAuthor => Some(EMBEDDED_ROLE_SPEC_AUTHOR),
-        RoleId::SpecChallenger => Some(EMBEDDED_ROLE_SPEC_CHALLENGER),
-        RoleId::Tester => Some(EMBEDDED_ROLE_TESTER),
         RoleId::VisualCritic => Some(EMBEDDED_ROLE_VISUAL_CRITIC),
         RoleId::Helper => None,
     }
@@ -151,17 +143,13 @@ impl PacksLoader {
     pub fn verify_embedded_packs_available() -> bool {
         let roles_ok = [
             RoleId::Builder,
-            RoleId::Challenger,
             RoleId::Coordinator,
             RoleId::FormalVerifier,
             RoleId::Mechanic,
             RoleId::Qa,
             RoleId::Reviewer,
             RoleId::Scout,
-            RoleId::SeamReviewer,
             RoleId::SpecAuthor,
-            RoleId::SpecChallenger,
-            RoleId::Tester,
             RoleId::VisualCritic,
         ]
         .into_iter()
@@ -551,29 +539,29 @@ mod tests {
             &target,
             RoleId::Builder,
             WorkflowMode::QuickFix,
-            ProofTier::Stateful,
+            ProofTier::Standard,
         );
         assert_eq!(quick_fix, Vec::<String>::new());
 
-        let qa_stateful = loader.load_principles_for_role(
+        let qa_standard = loader.load_principles_for_role(
             &target,
             RoleId::Qa,
             WorkflowMode::Standard,
-            ProofTier::Stateful,
+            ProofTier::Standard,
         );
-        assert_eq!(qa_stateful.len(), 2);
-        assert!(qa_stateful[0].contains("Prove It Works"));
-        assert!(qa_stateful[1].contains("Verification Lever"));
+        assert_eq!(qa_standard.len(), 2);
+        assert!(qa_standard[0].contains("Prove It Works"));
+        assert!(qa_standard[1].contains("Verification Lever"));
 
-        let seam_contract = loader.load_principles_for_role(
+        let reviewer_standard = loader.load_principles_for_role(
             &target,
-            RoleId::SeamReviewer,
+            RoleId::Reviewer,
             WorkflowMode::Standard,
-            ProofTier::Contract,
+            ProofTier::Standard,
         );
-        assert_eq!(seam_contract.len(), 2);
-        assert!(seam_contract[0].contains("Prove It Works"));
-        assert!(seam_contract[1].contains("Blast Radius"));
+        assert_eq!(reviewer_standard.len(), 2);
+        assert!(reviewer_standard[0].contains("Prove It Works"));
+        assert!(reviewer_standard[1].contains("Blast Radius"));
     }
 
     #[test]

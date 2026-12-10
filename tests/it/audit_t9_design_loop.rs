@@ -258,7 +258,7 @@ impl Harness {
                 "Design loop",
                 "Polish the coach dashboard",
                 &[],
-                ProofTier::Stateful,
+                ProofTier::Standard,
             )
             .unwrap();
         self.hub
@@ -463,7 +463,7 @@ async fn design_check_goes_straight_to_the_owner_and_the_answer_straight_back() 
     );
     assert!(visual_gate_passes(&broker));
     let ledger = broker.get_verification_ledger().unwrap();
-    assert!(ledger.last_visual_qa_passed && !ledger.last_visual_qa_screenshots.is_empty());
+    assert!(ledger.latest_visual_qa_passed() && !ledger.latest_visual_qa_screenshots().is_empty());
 
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(h.exec.advisor_turns(), 0);
@@ -893,7 +893,7 @@ async fn a_board_failure_leaves_the_card_open() {
         !broker
             .get_verification_ledger()
             .unwrap()
-            .last_visual_qa_passed
+            .latest_visual_qa_passed()
     );
 }
 
@@ -992,7 +992,7 @@ async fn an_answer_for_an_older_round_does_not_touch_the_current_one() {
         !broker
             .get_verification_ledger()
             .unwrap()
-            .last_visual_qa_passed
+            .latest_visual_qa_passed()
     );
 }
 
@@ -1020,7 +1020,7 @@ async fn a_new_round_clears_the_earlier_pass_and_captions_wake_nobody() {
         broker
             .get_verification_ledger()
             .unwrap()
-            .last_visual_qa_passed
+            .latest_visual_qa_passed()
     );
     broker
         .request_design_check(&b1, "Look?", "Two.", &[flag("x")])
@@ -1029,7 +1029,7 @@ async fn a_new_round_clears_the_earlier_pass_and_captions_wake_nobody() {
         !broker
             .get_verification_ledger()
             .unwrap()
-            .last_visual_qa_passed
+            .latest_visual_qa_passed()
     );
 }
 
@@ -1100,7 +1100,7 @@ async fn dismiss_closes_the_check_and_tells_the_worker() {
         !broker
             .get_verification_ledger()
             .unwrap()
-            .last_visual_qa_passed
+            .latest_visual_qa_passed()
     );
 }
 
@@ -1126,7 +1126,7 @@ async fn an_answer_to_a_check_no_longer_open_closes_the_card() {
         !broker
             .get_verification_ledger()
             .unwrap()
-            .last_visual_qa_passed
+            .latest_visual_qa_passed()
     );
 }
 
@@ -1315,7 +1315,7 @@ async fn notes_clear_an_existing_visual_pass() {
         broker
             .get_verification_ledger()
             .unwrap()
-            .last_visual_qa_passed
+            .latest_visual_qa_passed()
     );
     assert!(
         broker
@@ -1330,7 +1330,7 @@ async fn notes_clear_an_existing_visual_pass() {
         !broker
             .get_verification_ledger()
             .unwrap()
-            .last_visual_qa_passed
+            .latest_visual_qa_passed()
     );
 }
 
@@ -1437,7 +1437,7 @@ async fn a_killed_members_card_is_closed_and_an_answer_posts_nothing() {
         !broker
             .get_verification_ledger()
             .unwrap()
-            .last_visual_qa_passed
+            .latest_visual_qa_passed()
     );
 
     // A request still capturing its screenshots when the member was killed raises nothing.

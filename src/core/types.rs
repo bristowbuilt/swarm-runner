@@ -219,14 +219,24 @@ impl fmt::Display for ChannelName {
 pub enum RoleId {
     Coordinator,
     SpecAuthor,
-    SpecChallenger,
     Builder,
-    Tester,
+    #[serde(
+        alias = "seam-reviewer",
+        alias = "spec-challenger",
+        alias = "seam",
+        alias = "verifier"
+    )]
     Reviewer,
-    SeamReviewer,
-    Challenger,
+    #[serde(alias = "visual-reviewer")]
     VisualCritic,
+    #[serde(
+        alias = "tester",
+        alias = "challenger",
+        alias = "qa-engineer",
+        alias = "e2e-qa"
+    )]
     Qa,
+    #[serde(alias = "formal", alias = "tla")]
     FormalVerifier,
     Mechanic,
     Helper,
@@ -239,12 +249,8 @@ impl RoleId {
         match self {
             Self::Coordinator => "coordinator",
             Self::SpecAuthor => "spec-author",
-            Self::SpecChallenger => "spec-challenger",
             Self::Builder => "builder",
-            Self::Tester => "tester",
             Self::Reviewer => "reviewer",
-            Self::SeamReviewer => "seam-reviewer",
-            Self::Challenger => "challenger",
             Self::VisualCritic => "visual-critic",
             Self::Qa => "qa",
             Self::FormalVerifier => "formal-verifier",
@@ -258,14 +264,12 @@ impl RoleId {
         match raw.trim().to_ascii_lowercase().replace('_', "-").as_str() {
             "coordinator" | "lead" | "orchestrator" => Some(Self::Coordinator),
             "spec-author" => Some(Self::SpecAuthor),
-            "spec-challenger" => Some(Self::SpecChallenger),
             "builder" | "author" => Some(Self::Builder),
-            "tester" => Some(Self::Tester),
-            "reviewer" | "verifier" => Some(Self::Reviewer),
-            "seam-reviewer" | "seam" => Some(Self::SeamReviewer),
-            "challenger" => Some(Self::Challenger),
+            "reviewer" | "verifier" | "seam-reviewer" | "seam" | "spec-challenger" => {
+                Some(Self::Reviewer)
+            }
             "visual-critic" | "visual-reviewer" => Some(Self::VisualCritic),
-            "qa" | "qa-engineer" | "e2e-qa" => Some(Self::Qa),
+            "qa" | "qa-engineer" | "e2e-qa" | "tester" | "challenger" => Some(Self::Qa),
             "formal-verifier" | "formal" | "tla" => Some(Self::FormalVerifier),
             "mechanic" | "tweak" => Some(Self::Mechanic),
             "helper" | "worker" | "explorer" => Some(Self::Helper),
@@ -306,19 +310,14 @@ impl WorkflowMode {
     /// Roles that may be added to a run in this mode. The add-worker path enforces it.
     pub const fn allowed_roles(self) -> &'static [RoleId] {
         use RoleId::{
-            Builder, Challenger, FormalVerifier, Helper, Qa, Reviewer, Scout, SeamReviewer,
-            SpecAuthor, SpecChallenger, Tester, VisualCritic,
+            Builder, FormalVerifier, Helper, Qa, Reviewer, Scout, SpecAuthor, VisualCritic,
         };
         match self {
             Self::Standard => &[
                 Scout,
                 SpecAuthor,
-                SpecChallenger,
                 Builder,
-                Tester,
                 Reviewer,
-                SeamReviewer,
-                Challenger,
                 VisualCritic,
                 Qa,
                 FormalVerifier,
@@ -386,34 +385,51 @@ pub enum WorkspaceMode {
     Branch,
 }
 
-/// Proof-Driven Development rigor dial (`Stateful` is the default for real work).
+/// Proof-Driven Development preset (`Standard` is the default for real work).
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum ProofTier {
-    None,
-    Contract,
+    #[serde(alias = "none")]
+    Fast,
     #[default]
-    Stateful,
+    #[serde(alias = "stateful", alias = "contract")]
+    Standard,
     Formal,
 }
 
 impl ProofTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fast => "fast",
+            Self::Standard => "standard",
+            Self::Formal => "formal",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fast" | "none" => Some(Self::Fast),
+            "standard" | "stateful" | "contract" => Some(Self::Standard),
+            "formal" => Some(Self::Formal),
+            _ => None,
+        }
+    }
+
     pub const fn requires_pdd(self) -> bool {
-        !matches!(self, Self::None)
+        !matches!(self, Self::Fast)
     }
 
     pub const fn requires_locked_specs(self) -> bool {
-        matches!(self, Self::Stateful | Self::Formal)
+        matches!(self, Self::Standard | Self::Formal)
     }
 
     /// Mutation kill-rate threshold applied only when a project opts into mutation testing.
     pub const fn min_mutation_kill_rate(self) -> Option<u8> {
         match self {
-            Self::None => None,
-            Self::Contract => Some(80),
-            Self::Stateful | Self::Formal => Some(90),
+            Self::Fast => None,
+            Self::Standard | Self::Formal => Some(90),
         }
     }
 }

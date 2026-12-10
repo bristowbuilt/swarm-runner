@@ -18,7 +18,7 @@ async fn inv_a5_live_refusal_guards_mutate_nothing_and_allow_merged_overlap() {
         &repo_id,
         "Campaign Core",
         "Edit `src/core/campaign.rs`.",
-        ProofTier::None,
+        ProofTier::Fast,
     );
     let run = h
         .hub
@@ -41,19 +41,19 @@ async fn inv_a5_live_refusal_guards_mutate_nothing_and_allow_merged_overlap() {
         &repo_id,
         "Overlapping",
         "Modify `src/core/campaign.rs` again.",
-        ProofTier::None,
+        ProofTier::Fast,
     );
     let wrong_tier = h.brief(
         &repo_id,
         "Stateful",
         "Add `src/stateful_only.rs`.",
-        ProofTier::Stateful,
+        ProofTier::Standard,
     );
     let wrong_mode_raw = h.brief(
         &repo_id,
         "Quick Fix",
         "Fix `src/quick.rs`.",
-        ProofTier::None,
+        ProofTier::Fast,
     );
     let wrong_mode = h
         .hub
@@ -63,12 +63,12 @@ async fn inv_a5_live_refusal_guards_mutate_nothing_and_allow_merged_overlap() {
         &repo_id,
         "Dismissed",
         "Touch `src/dismissed.rs`.",
-        ProofTier::None,
+        ProofTier::Fast,
     );
     h.hub
         .dismiss_brief(&repo_id, &dismissed.id)
         .expect("dismiss");
-    let valid = h.brief(&repo_id, "Clean", "Add `src/clean.rs`.", ProofTier::None);
+    let valid = h.brief(&repo_id, "Clean", "Add `src/clean.rs`.", ProofTier::Fast);
 
     let check_refusal =
         |lbl: &str, bid: &str, deps: Option<Vec<String>>, st: BriefStatus, conflict: bool| {
@@ -177,7 +177,7 @@ async fn inv_a5_live_refusal_guards_mutate_nothing_and_allow_merged_overlap() {
     add_worker(
         &broker,
         "seam-reviewer",
-        RoleId::SeamReviewer,
+        RoleId::Reviewer,
         "main",
         Vec::new(),
         None,

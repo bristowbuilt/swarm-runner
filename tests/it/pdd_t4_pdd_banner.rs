@@ -62,7 +62,7 @@ fn reference_spec_needs_human_signoff(ctx: &PddSignoffContext<'_>) -> bool {
     let phase1_working = ctx.members.iter().any(|m| {
         matches!(
             m.role,
-            RoleId::SpecAuthor | RoleId::SpecChallenger | RoleId::Reviewer | RoleId::Coordinator
+            RoleId::SpecAuthor | RoleId::Reviewer | RoleId::Coordinator
         ) && m.state == MemberState::Working
     });
     let has_live_reviewer = ctx
@@ -76,14 +76,13 @@ fn arb_role() -> impl Strategy<Value = RoleId> {
     prop_oneof![
         Just(RoleId::Coordinator),
         Just(RoleId::SpecAuthor),
-        Just(RoleId::SpecChallenger),
         Just(RoleId::Builder),
-        Just(RoleId::Tester),
         Just(RoleId::Reviewer),
-        Just(RoleId::SeamReviewer),
-        Just(RoleId::Challenger),
+        Just(RoleId::Qa),
         Just(RoleId::VisualCritic),
+        Just(RoleId::FormalVerifier),
         Just(RoleId::Helper),
+        Just(RoleId::Scout),
     ]
 }
 
@@ -238,13 +237,13 @@ fn inv_t4_1_boundary_cases_pure_human_signoff() {
         ..empty_ctx
     }));
 
-    // 3. Working spec-challenger in Autonomous mode -> autonomous Phase 1 in progress (false)
-    let working_challenger = [MemberStatusSummary {
-        role: RoleId::SpecChallenger,
+    // 3. Working coordinator in Autonomous mode -> autonomous Phase 1 in progress (false)
+    let working_coordinator = [MemberStatusSummary {
+        role: RoleId::Coordinator,
         state: MemberState::Working,
     }];
     assert!(!spec_needs_human_signoff(&PddSignoffContext {
-        members: &working_challenger,
+        members: &working_coordinator,
         ..empty_ctx
     }));
 
@@ -465,7 +464,7 @@ impl T4HubHarness {
                 title,
                 "Execute PDD T4 verification scenario",
                 &[],
-                ProofTier::Stateful,
+                ProofTier::Standard,
             )
             .expect("create brief");
         let rec = self
@@ -601,7 +600,7 @@ async fn inv_t4_2_autonomous_phase1_stays_in_progress_not_needs_signoff() {
             "t4-auto-spec".to_owned(),
             vec!["Autonomous Phase 1 must stay in progress".to_owned()],
             vec!["tests/pdd_t4_pdd_banner.rs".to_owned()],
-            Some(ProofTier::Stateful),
+            Some(ProofTier::Standard),
             Some("false".to_owned()),
             None,
         )
@@ -713,7 +712,7 @@ async fn inv_t4_3_parked_swarm_without_reviewer_transitions_to_needs_signoff() {
             "t4-needs-human-spec".to_owned(),
             vec!["Parked swarm with no reviewer requires human sign-off".to_owned()],
             vec!["tests/pdd_t4_pdd_banner.rs".to_owned()],
-            Some(ProofTier::Stateful),
+            Some(ProofTier::Standard),
             Some("false".to_owned()),
             None,
         )

@@ -1002,7 +1002,7 @@ mod tests {
                 title: title.into(),
                 goal: "Goal".into(),
                 run_dir: run_dir.to_string_lossy().into_owned(),
-                proof_tier: ProofTier::Stateful,
+                proof_tier: ProofTier::Standard,
                 workflow_mode: WorkflowMode::Standard,
                 status: "completed".into(),
                 started_at_utc: "2026-12-09T00:00:00Z".into(),

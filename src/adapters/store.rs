@@ -169,7 +169,7 @@ impl BoardStore {
     pub fn get_proof_tier(&self) -> Result<ProofTier, StoreError> {
         match self.get_meta("proof_tier")? {
             Some(raw) => Ok(serde_json::from_str(&raw)?),
-            None => Ok(ProofTier::Stateful),
+            None => Ok(ProofTier::Standard),
         }
     }
 

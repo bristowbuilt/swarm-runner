@@ -287,7 +287,7 @@ fn tool_propose_swarm_brief<E: TurnExecutor + 'static>(
                 .collect()
         })
         .unwrap_or_default();
-    let proof_tier = parse_proof_tier_arg(args)?.unwrap_or(ProofTier::Stateful);
+    let proof_tier = parse_proof_tier_arg(args)?.unwrap_or(ProofTier::Standard);
     let workflow_mode = advisor_mcp_mechanic::parse_workflow_mode_arg(args)?;
     let mut brief =
         hub.create_brief_proposal(repo_id, title, goal, &locked_decisions, proof_tier)?;
@@ -347,14 +347,12 @@ fn opt_str_arg<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, HubErr
 
 fn parse_proof_tier_arg(args: &Value) -> Result<Option<ProofTier>, HubError> {
     opt_str_arg(args, "proof_tier")?
-        .map(|raw| match raw.trim().to_ascii_lowercase().as_str() {
-            "stateful" => Ok(ProofTier::Stateful),
-            "formal" => Ok(ProofTier::Formal),
-            "contract" => Ok(ProofTier::Contract),
-            "none" => Ok(ProofTier::None),
-            other => Err(HubError::InvalidPath(format!(
-                "invalid proof_tier '{other}'; expected stateful, formal, contract, or none"
-            ))),
+        .map(|raw| {
+            ProofTier::parse(raw).ok_or_else(|| {
+                HubError::InvalidPath(format!(
+                    "invalid proof_tier '{raw}'; expected fast, standard, or formal"
+                ))
+            })
         })
         .transpose()
 }
@@ -558,7 +556,7 @@ pub fn advisor_tool_definitions() -> Value {
                     "title": { "type": "string" },
                     "goal": { "type": "string", "description": "Self-contained goal, scope, constraints, and acceptance criteria." },
                     "locked_decisions": { "type": "array", "items": { "type": "string" } },
-                    "proof_tier": { "type": "string", "enum": ["stateful", "formal", "contract", "none"] },
+                    "proof_tier": { "type": "string", "enum": ["fast", "standard", "formal"] },
                     "workflow_mode": { "type": "string", "enum": ["standard", "design_iteration", "quick_fix"] }
                 },
                 "required": ["title", "goal"]

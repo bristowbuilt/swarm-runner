@@ -137,7 +137,7 @@ fn record(repo: &Path, run_id: &str, status: &str) {
                 .join(run_id)
                 .to_string_lossy()
                 .into_owned(),
-            proof_tier: ProofTier::Stateful,
+            proof_tier: ProofTier::Standard,
             workflow_mode: WorkflowMode::default(),
             status: status.to_owned(),
             started_at_utc: String::new(),
@@ -520,7 +520,7 @@ async fn hub_stop_saves_uncommitted_edit_and_new_file_on_worker_branch() {
     );
     let reg = hub.register_repo(&repo).unwrap();
     let brief = hub
-        .create_brief_proposal(&reg.id, "stop test", "do nothing", &[], ProofTier::None)
+        .create_brief_proposal(&reg.id, "stop test", "do nothing", &[], ProofTier::Fast)
         .unwrap();
     let run = hub
         .launch_brief(&reg.id, &brief.id, None, None, None)

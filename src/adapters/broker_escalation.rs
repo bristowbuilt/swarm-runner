@@ -7,7 +7,7 @@ use crate::adapters::store::BoardStore;
 use crate::core::error::CoreError;
 use crate::core::escalation::{DesignCheck, EscalationCategory, validate_coordinator_escalation};
 use crate::core::mentions::{ScreenshotFlag, parse_post_signals};
-use crate::core::types::{ChannelName, MemberName, MemberState, Seq, WorkflowMode};
+use crate::core::types::{ChannelName, MemberName, MemberState, RoleId, Seq, WorkflowMode};
 use crate::core::visual_qa::format_screenshot_flag;
 
 /// Structured coordinator escalation request broadcast to the Hub Advisor triage pipeline.
@@ -182,6 +182,9 @@ impl SwarmBroker {
             .map(|f| format_screenshot_flag(&f.path, &f.caption))
             .collect();
 
+        let head_sha = self.current_head_sha();
+        let visual_runner =
+            MemberName::parse_any("visual-critic").unwrap_or_else(|_| MemberName::coordinator());
         let (post, check) = {
             let guard = self.lock_store()?;
             guard.atomically(|store| {
@@ -217,7 +220,14 @@ impl SwarmBroker {
                 mine.rounds = round;
                 mine.open = Some(check.clone());
                 save_design_checks(store, &checks)?;
-                Self::record_visual_qa_in(store, false, Vec::new(), false)?;
+                Self::record_visual_qa_in(
+                    store,
+                    head_sha.clone(),
+                    visual_runner.clone(),
+                    RoleId::VisualCritic,
+                    false,
+                    Vec::new(),
+                )?;
                 Ok::<_, BrokerError>((post, check))
             })?
         };
@@ -262,6 +272,9 @@ impl SwarmBroker {
                 "@{member} The owner closed this design check without an answer. Do not wait; ask again if you still need their eye."
             ),
         };
+        let head_sha = self.current_head_sha();
+        let visual_runner =
+            MemberName::parse_any("visual-critic").unwrap_or_else(|_| MemberName::coordinator());
         let answered = {
             let guard = self.lock_store()?;
             guard.atomically(|store| {
@@ -285,10 +298,24 @@ impl SwarmBroker {
                     .collect();
                 match answer {
                     DesignCheckAnswer::Approve => {
-                        Self::record_visual_qa_in(store, true, shots, false)?;
+                        Self::record_visual_qa_in(
+                            store,
+                            head_sha.clone(),
+                            visual_runner.clone(),
+                            RoleId::VisualCritic,
+                            true,
+                            shots,
+                        )?;
                     }
                     DesignCheckAnswer::Notes(_) => {
-                        Self::record_visual_qa_in(store, false, Vec::new(), false)?;
+                        Self::record_visual_qa_in(
+                            store,
+                            head_sha.clone(),
+                            visual_runner.clone(),
+                            RoleId::VisualCritic,
+                            false,
+                            Vec::new(),
+                        )?;
                     }
                     DesignCheckAnswer::Close => {}
                 }

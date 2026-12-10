@@ -767,12 +767,7 @@ pub fn format_brief_revision_prompt(brief: &BriefProposal, feedback: &str) -> St
     let brief_id = brief.id.trim();
     let title = brief.title.trim();
     let goal = brief.goal.trim();
-    let tier = match brief.proof_tier {
-        ProofTier::Stateful => "stateful",
-        ProofTier::Formal => "formal",
-        ProofTier::Contract => "contract",
-        ProofTier::None => "none",
-    };
+    let tier = brief.proof_tier.as_str();
 
     let mut out = String::new();
     let _ = writeln!(

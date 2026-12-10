@@ -261,7 +261,8 @@ const FALLBACK_TOOLS = [
   {{ name: "post_message", description: "Post a message to the swarm board", inputSchema: {{ type: "object", properties: {{ channel: {{ type: "string" }}, text: {{ type: "string" }} }}, required: ["text"] }} }},
   {{ name: "read_board", description: "Read posts from the swarm board", inputSchema: {{ type: "object", properties: {{ since: {{ type: "number" }}, channel: {{ type: "string" }}, limit: {{ type: "number" }}, status: {{ type: "boolean" }} }} }} }},
   {{ name: "swarm_wait", description: "Wait for a matching board post", inputSchema: {{ type: "object", properties: {{ since: {{ type: "number" }}, mentions_only: {{ type: "boolean" }}, timeout_ms: {{ type: "number" }} }}, required: ["since"] }} }},
-  {{ name: "pdd", description: "Proof-Driven Development spec and probe tracker", inputSchema: {{ type: "object", properties: {{ action: {{ type: "string" }} }}, required: ["action"] }} }},
+  {{ name: "pdd", description: "Proof-Driven Development spec lifecycle tracker", inputSchema: {{ type: "object", properties: {{ action: {{ type: "string" }} }}, required: ["action"] }} }},
+  {{ name: "verify", description: "Inspect verification obligations and record spec tests, blast-radius proofs, and QA sign-offs", inputSchema: {{ type: "object", properties: {{ action: {{ type: "string" }} }}, required: ["action"] }} }},
   {{ name: "run_check", description: "Run native static checks and active jigs", inputSchema: {{ type: "object", properties: {{ base_sha: {{ type: "string" }}, run_jigs: {{ type: "boolean" }} }} }} }},
   {{ name: "write_notes", description: "Write (replacing) your notes file and post where it is", inputSchema: {{ type: "object", properties: {{ text: {{ type: "string" }} }}, required: ["text"] }} }}
 ];

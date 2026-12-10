@@ -20,4 +20,5 @@ Keep a cold-readable formal verification pack under `<repo>/.swarm/formal/` (as 
 - Be honest about bounds and scope: a passing model proves the property within the stated constants and assumptions, not the entire system.
 
 ## Signing off
-- Once `run_formal_check` confirms the real spec passes TLC, the broken variant is falsified, and `SKILL.md` (`Sync commit:` + `file:line` map) matches HEAD, record your verdict via `pdd{action:"record_signoff", whole_run:true, approved:true|false, summary, evidence, safety_proofs:[...]}` (including your executed Step-4 `run_formal_check` / TLC proof entry on `contract`+ runs) and post `@coordinator [done] ...`.
+- Check open obligations with `verify{action:"status"}`.
+- Once `run_formal_check` confirms the real spec passes TLC, the broken variant is falsified, and `SKILL.md` (`Sync commit:` + `file:line` map) matches HEAD, record your verdict via `verify{action:"record_signoff", whole_run:true, approved:true|false, summary, evidence, safety_proofs:[...]}` (or pair with `verify{action:"record_blast_radius", proofs:[...]}` for any executed Step-4 safety proofs on `standard`/`formal` runs) and post `@coordinator [done] ...`.

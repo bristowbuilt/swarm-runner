@@ -87,14 +87,14 @@ fn inv_a1_guards_cap_phase_mode_tier_overlap_and_inputs() {
     let cand = b(
         "b-17",
         "Edit `src/extra.rs`.",
-        ProofTier::Stateful,
+        ProofTier::Standard,
         WorkflowMode::Standard,
         BriefStatus::Pending,
     );
 
     // Guard 1: 16-ticket cap
     let cap = validate_add_ticket_to_batch(
-        &active_ctx(16, ProofTier::Stateful, WorkflowMode::Standard),
+        &active_ctx(16, ProofTier::Standard, WorkflowMode::Standard),
         &cand,
         &[],
     )
@@ -111,7 +111,7 @@ fn inv_a1_guards_cap_phase_mode_tier_overlap_and_inputs() {
 
     // Guard 2: final review / closing
     for phase in [BatchRunPhase::FinalReview, BatchRunPhase::ClosingOrEnded] {
-        let mut ctx = active_ctx(2, ProofTier::Stateful, WorkflowMode::Standard);
+        let mut ctx = active_ctx(2, ProofTier::Standard, WorkflowMode::Standard);
         ctx.phase = phase;
         let err = validate_add_ticket_to_batch(&ctx, &cand, &[]).expect_err("phase");
         assert!(err.is_conflict() && err == AddTicketRefusal::RunInFinalReviewOrLater { phase });
@@ -119,11 +119,11 @@ fn inv_a1_guards_cap_phase_mode_tier_overlap_and_inputs() {
     }
 
     // Guard 3: mode & tier compatibility
-    let ctx_none = active_ctx(1, ProofTier::None, WorkflowMode::Standard);
+    let ctx_none = active_ctx(1, ProofTier::Fast, WorkflowMode::Standard);
     let qf = b(
         "b-qf",
         "Patch `src/p.rs`.",
-        ProofTier::None,
+        ProofTier::Fast,
         WorkflowMode::QuickFix,
         BriefStatus::Pending,
     );
@@ -141,8 +141,8 @@ fn inv_a1_guards_cap_phase_mode_tier_overlap_and_inputs() {
     assert_eq!(
         tier_err,
         AddTicketRefusal::ProofTierMismatch {
-            brief_tier: ProofTier::Stateful,
-            run_tier: ProofTier::None
+            brief_tier: ProofTier::Standard,
+            run_tier: ProofTier::Fast
         }
     );
     assert_plain_words_refusal(&tier_err.to_string(), "guard 3 tier");
@@ -150,24 +150,24 @@ fn inv_a1_guards_cap_phase_mode_tier_overlap_and_inputs() {
     let ct = b(
         "b-ct",
         "Add `src/ct.rs`.",
-        ProofTier::Contract,
+        ProofTier::Fast,
         WorkflowMode::Standard,
         BriefStatus::Pending,
     );
     validate_add_ticket_to_batch(
-        &active_ctx(1, ProofTier::Stateful, WorkflowMode::Standard),
+        &active_ctx(1, ProofTier::Standard, WorkflowMode::Standard),
         &ct,
         &[],
     )
     .expect("lower tier fits");
 
     // Guard 4: overlap unmerged refused, prefix refused, merged allowed
-    let mut ctx = active_ctx(1, ProofTier::Stateful, WorkflowMode::Standard);
+    let mut ctx = active_ctx(1, ProofTier::Standard, WorkflowMode::Standard);
     ctx.existing_tickets[0].owned_paths = vec!["src/core/campaign.rs".into(), "src/core/".into()];
     let ov = b(
         "b-ov",
         "Refactor `src/core/campaign.rs`.",
-        ProofTier::Stateful,
+        ProofTier::Standard,
         WorkflowMode::Standard,
         BriefStatus::Pending,
     );
@@ -182,7 +182,7 @@ fn inv_a1_guards_cap_phase_mode_tier_overlap_and_inputs() {
     let nested = b(
         "b-hub",
         "Edit `src/adapters/hub/lifecycle/campaign.rs`.",
-        ProofTier::Stateful,
+        ProofTier::Standard,
         WorkflowMode::Standard,
         BriefStatus::Pending,
     );
@@ -202,12 +202,12 @@ fn inv_a1_guards_cap_phase_mode_tier_overlap_and_inputs() {
     );
 
     // Guard 5: non-pending brief & unknown dependencies
-    let ctx2 = active_ctx(2, ProofTier::Stateful, WorkflowMode::Standard);
+    let ctx2 = active_ctx(2, ProofTier::Standard, WorkflowMode::Standard);
     for status in [BriefStatus::Launched, BriefStatus::Dismissed] {
         let np = b(
             "b-np",
             "Update `src/old.rs`.",
-            ProofTier::Stateful,
+            ProofTier::Standard,
             WorkflowMode::Standard,
             status,
         );
@@ -225,7 +225,7 @@ fn inv_a1_guards_cap_phase_mode_tier_overlap_and_inputs() {
     let pending = b(
         "b-new",
         "Update `src/new.rs`.",
-        ProofTier::Stateful,
+        ProofTier::Standard,
         WorkflowMode::Standard,
         BriefStatus::Pending,
     );
@@ -256,7 +256,7 @@ fn inv_a1_extract_brief_owned_paths_ignores_urls_routes_and_ratios() {
          Expose POST /api/repos/{repo}/runs/{run}/tickets and see https://example.com/a/b.rs.\n\
          Part 2/2 handles 409/400/404 and skips ../escape.rs.",
         vec!["Touch tests/pdd_add_ticket_mid_run/main.rs cleanly".into()],
-        ProofTier::Stateful,
+        ProofTier::Standard,
         WorkflowMode::Standard,
         BriefStatus::Pending,
     );

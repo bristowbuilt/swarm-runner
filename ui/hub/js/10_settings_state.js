@@ -32,19 +32,19 @@ const ROUTING_TABS = new Set(['roles', 'accounts', 'tools']);
 
 // The roles the Roles tab can set, in the order it lists them. Titles come from ROLE_PLAIN_INFO.
 const ROUTING_ROLE_KEYS = [
-  'advisor', 'coordinator', 'spec-author', 'spec-challenger', 'builder', 'tester', 'reviewer',
-  'seam-reviewer', 'challenger', 'qa', 'visual-critic', 'mechanic', 'helper', 'scout'
+  'advisor', 'coordinator', 'spec-author', 'builder',
+  'reviewer', 'qa', 'visual-critic', 'formal-verifier',
+  'mechanic', 'helper', 'scout'
 ];
 
 // An unset role follows this role when it is set, else Default (`ModelsConfig::resolve`).
-const ROLE_FOLLOWS = { advisor: 'coordinator', 'seam-reviewer': 'reviewer', qa: 'reviewer', mechanic: 'builder' };
+const ROLE_FOLLOWS = { advisor: 'coordinator', qa: 'reviewer', 'formal-verifier': 'reviewer', mechanic: 'builder' };
 
 // Effort used when a role leaves it on Auto (`default_reasoning_effort_for_role`).
 const REASONING_EFFORT_DEFAULTS = {
   advisor: 'medium', coordinator: 'low', mechanic: 'low', helper: 'low',
-  scout: 'medium', 'visual-critic': 'medium', qa: 'medium', tester: 'medium',
-  'spec-challenger': 'medium', challenger: 'medium',
-  'spec-author': 'high', reviewer: 'high', 'seam-reviewer': 'high', builder: 'high'
+  scout: 'medium', 'visual-critic': 'medium', qa: 'medium',
+  'spec-author': 'high', reviewer: 'high', builder: 'high', 'formal-verifier': 'high'
 };
 
 let providerCatalog = null;

@@ -430,7 +430,7 @@ fn inv_t3_2_hub_public_reexports_compile_and_runtime_compatibility() {
             "Modularize Hub",
             "Split monolithic files cleanly",
             &["No cycles".to_owned()],
-            ProofTier::Stateful,
+            ProofTier::Standard,
         )
         .expect("create_brief_proposal");
 

@@ -791,7 +791,7 @@ async fn inv_a4_a5_a6_a7_multi_repo_advisor_interview_brief_launch_and_isolation
             "Second Task",
             "Should be rejected while first is active",
             &[],
-            ProofTier::Contract,
+            ProofTier::Standard,
         )
         .expect("second brief");
     let dup_launch = h
@@ -818,7 +818,7 @@ async fn inv_a4_a5_a6_a7_multi_repo_advisor_interview_brief_launch_and_isolation
             "Beta Task",
             "Concurrent swarm in Repo B",
             &[],
-            ProofTier::Contract,
+            ProofTier::Standard,
         )
         .expect("brief_b");
     let launch_b = h
@@ -2152,7 +2152,7 @@ async fn inv_a11_interrupted_run_reconciles_on_restart_and_resumes_cleanly() {
                 "Durable Task",
                 "Survive daemon restarts cleanly.",
                 &[],
-                ProofTier::Contract,
+                ProofTier::Standard,
             )
             .expect("brief");
         let rec = hub
@@ -2268,7 +2268,7 @@ fn launch_hub_run_for_t1(h: &HubHarness) -> (String, String) {
             "T1 Proxy Contract",
             "Verify Hub run proxy screenshot serving and WebSocket upgrades.",
             &[],
-            ProofTier::Contract,
+            ProofTier::Standard,
         )
         .expect("create brief");
     let run = h

@@ -132,26 +132,12 @@ function renderOverview(teamOnly) {
       }).join('')}</div>`
     : '';
 
-  const shots = [];
-  for (const p of posts) {
-    ((p.signals && p.signals.screenshots) || []).forEach((s, idx) => {
-      const url = `/runs/${encodeURIComponent(selectedRepoId)}/${encodeURIComponent(selectedRunId)}/api/screenshot/${encodeURIComponent(p.seq)}/${idx}`;
-      shots.push(`<div class="shot-card"><img src="${url}" alt="${esc(s.caption)}" data-open-lightbox="${url}" data-att-name="${esc(s.caption)}" style="cursor:pointer"><div class="shot-cap">#${esc(p.seq)} @${esc(p.sender)}: ${esc(s.caption)}</div></div>`);
-    });
-  }
-  const shotsSection = shots.length
-    ? `<div class="section-card"><div class="section-head"><span class="section-title">Screenshots</span><span class="pill mut">${shots.length}</span></div><div class="shots-grid">${shots.join('')}</div></div>`
-    : '';
-
-  const gatesHtml = typeof renderQualityGateCard === 'function'
-    ? renderQualityGateCard(runBoard, isDone)
-    : '';
-
   // The decisions sit in their own box so a refresh never takes away a text box being typed in.
   if (!el.querySelector('[data-rv-decisions]')) {
     el.innerHTML = '<div data-rv-head></div><div data-rv-decisions></div><div data-rv-tickets></div><div data-rv-verification></div><div data-rv-team></div>';
     teamOnly = false;
   }
+  let vfHasContent = Boolean(el.querySelector('[data-rv-verification] [data-vf-panel]'));
   if (!teamOnly) {
     const p = currentRunProgress();
     el.querySelector('[data-rv-head]').innerHTML = renderRunHead(p);
@@ -159,15 +145,20 @@ function renderOverview(teamOnly) {
     el.querySelector('[data-rv-tickets]').innerHTML = renderRunTickets(p);
     const vfBox = el.querySelector('[data-rv-verification]');
     if (vfBox) {
-      vfBox.innerHTML = typeof renderVerificationSection === 'function'
-        ? renderVerificationSection(runBoard)
+      const vfHtml = typeof renderVerificationSection === 'function'
+        ? renderVerificationSection(runBoard, { repoId: selectedRepoId, runId: selectedRunId })
         : '';
+      vfBox.innerHTML = vfHtml;
+      vfHasContent = Boolean(vfHtml);
     }
   }
+  const fallbackGatesHtml = !vfHasContent && typeof renderQualityGateCard === 'function'
+    ? renderQualityGateCard(runBoard, isDone)
+    : '';
   el.querySelector('[data-rv-team]').innerHTML = `
     <details class="rv-more"${rvMoreOpen ? ' open' : ''}>
-      <summary>Team, checks and screenshots</summary>
-      ${gatesHtml}
+      <summary>Active team (${working.length} working · ${parked.length} standing by)</summary>
+      ${fallbackGatesHtml}
       <div class="section-card">
         <div class="section-head">
           <span class="section-title">Active Team (${working.length} working · ${parked.length} standing by)</span>
@@ -176,7 +167,6 @@ function renderOverview(teamOnly) {
         ${workingRows}
         ${parkedHtml}
       </div>
-      ${shotsSection}
     </details>
   `;
 }

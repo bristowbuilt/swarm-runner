@@ -9,15 +9,137 @@ use crate::adapters::formal::{FormalCheckOptions, run_formal_check};
 use crate::adapters::verify_pack::{
     VerifyPackRunOptions, discover_verification_packs, run_verification_pack,
 };
-use crate::core::completion::is_independent_qa_role;
-use crate::core::types::MemberName;
+use crate::core::completion::{SafetyProof, is_independent_qa_role};
+use crate::core::types::{MemberName, RoleId};
+
+pub(super) fn handle_verify_tool(
+    broker: &SwarmBroker,
+    actor: &MemberName,
+    args: &Value,
+) -> Result<Value, String> {
+    let action = args
+        .get("action")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing verify 'action'".to_owned())?;
+    match action {
+        "status" => {
+            let head_sha = broker.current_head_sha();
+            let gate = broker
+                .evaluate_completion_gate(None)
+                .map_err(|e| e.to_string())?;
+            let ledger = broker
+                .get_verification_ledger()
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "head_sha": head_sha,
+                "obligations": gate.obligations,
+                "proofs": ledger.proofs,
+                "gate": gate,
+            }))
+        }
+        "run_spec_tests" => {
+            let spec_id =
+                opt_trimmed_str(args, "spec_id").ok_or_else(|| "missing 'spec_id'".to_owned())?;
+            let member = match opt_trimmed_str(args, "member") {
+                Some(raw) => Some(MemberName::parse_any(&raw).map_err(|e| e.to_string())?),
+                None => None,
+            };
+            let mutation_kill_rate_pct = super::mcp_qa::parse_mutation_kill_rate_pct(args)?;
+            let (spec, proof) = super::off_the_async_threads(|| {
+                broker.run_spec_tests(actor, &spec_id, member.as_ref(), mutation_kill_rate_pct)
+            })
+            .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "ok": true,
+                "spec": spec,
+                "proof": proof,
+            }))
+        }
+        "record_blast_radius" => {
+            let raw_proofs = args
+                .get("proofs")
+                .or_else(|| args.get("safety_proofs"))
+                .ok_or_else(|| "missing 'proofs' array".to_owned())?;
+            let proofs: Vec<SafetyProof> = serde_json::from_value(raw_proofs.clone())
+                .map_err(|e| format!("invalid 'proofs': {e}"))?;
+            let whole_run = args
+                .get("whole_run")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let summary = args.get("summary").and_then(Value::as_str);
+            let proof = broker
+                .record_blast_radius(actor, whole_run, proofs, summary)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "ok": true,
+                "proof": proof,
+            }))
+        }
+        "record_signoff" => super::mcp_qa::handle_pdd_record_signoff(broker, actor, args),
+        other => Err(format!("unsupported verify action '{other}'")),
+    }
+}
+
+pub(super) fn verify_tool_descriptor() -> Value {
+    json!({
+        "name": "verify",
+        "description": "Unified Verification v2 tool (status, run_spec_tests, record_blast_radius, record_signoff). `status` returns live orthogonal obligations, recorded proofs, and completion gate status anchored to HEAD. `run_spec_tests` executes a locked spec's build/test commands in the target workspace and records a `spec_tests` proof (plus optional `mutation_check` when `mutation_kill_rate_pct` is provided). `record_blast_radius` records executed Step-1..4 blast-radius safety proofs on HEAD (Standard/Formal runs require a passing Step-4 proof). `record_signoff` records an independent reviewer/QA sign-off on a builder tip or `whole_run: true` at HEAD (and triggers the merge queue on builder approval).",
+        "inputSchema": {
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "run_spec_tests", "record_blast_radius", "record_signoff"]
+                },
+                "spec_id": {
+                    "type": "string",
+                    "description": "run_spec_tests: locked PDD spec_id to execute and verify."
+                },
+                "member": {
+                    "type": "string",
+                    "description": "run_spec_tests: worker workspace holding the built work (defaults to the spec's live unmerged builder, else caller). record_signoff: the builder reviewed (triggers merge queue on approval)."
+                },
+                "mutation_kill_rate_pct": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 100,
+                    "description": "run_spec_tests: optional observed mutation kill rate (0..=100) recorded when mutation testing is enabled."
+                },
+                "whole_run": {
+                    "type": "boolean",
+                    "description": "record_blast_radius (default true) / record_signoff: anchor proof or sign-off to the whole run at repo root HEAD."
+                },
+                "proofs": super::mcp_qa::safety_proofs_schema(),
+                "safety_proofs": super::mcp_qa::safety_proofs_schema(),
+                "approved": {
+                    "type": "boolean",
+                    "description": "record_signoff: whether the reviewed commit is approved."
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "record_signoff (required) / record_blast_radius (optional): concise verification summary."
+                },
+                "evidence": {
+                    "type": "string",
+                    "description": "record_signoff: concrete verification evidence."
+                },
+                "checks_run": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "record_signoff: commands/checks executed during review."
+                }
+            }
+        }
+    })
+}
 
 pub(super) fn handle_run_verification_pack(
     broker: &SwarmBroker,
     actor: &MemberName,
     args: &Value,
 ) -> Result<Value, String> {
-    require_independent_verifier(broker, actor, "run_verification_pack")?;
+    let role = require_independent_verifier(broker, actor, "run_verification_pack")?;
 
     let pack_name = resolve_pack_name(broker.repo_root(), args)?;
     let target = opt_trimmed_str(args, "target").unwrap_or_else(|| "all".to_owned());
@@ -40,7 +162,7 @@ pub(super) fn handle_run_verification_pack(
     .map_err(|e| e.to_string())?;
 
     broker
-        .record_verification_pack_run(run.clone())
+        .record_verification_pack_run_by(actor, role, run.clone())
         .map_err(|e| e.to_string())?;
     serde_json::to_value(run).map_err(|e| e.to_string())
 }
@@ -72,7 +194,7 @@ pub(super) fn handle_run_formal_check(
     actor: &MemberName,
     args: &Value,
 ) -> Result<Value, String> {
-    require_independent_verifier(broker, actor, "run_formal_check")?;
+    let role = require_independent_verifier(broker, actor, "run_formal_check")?;
 
     let (spec_path, cfg_path) = resolve_formal_paths(broker.repo_root(), args)?;
     let opts = FormalCheckOptions {
@@ -91,7 +213,7 @@ pub(super) fn handle_run_formal_check(
 
     let run = run_formal_check(opts).map_err(|e| e.to_string())?;
     broker
-        .record_formal_check_run(run.clone())
+        .record_formal_check_run_by(actor, role, run.clone())
         .map_err(|e| e.to_string())?;
     serde_json::to_value(run).map_err(|e| e.to_string())
 }
@@ -99,7 +221,7 @@ pub(super) fn handle_run_formal_check(
 pub(super) fn run_verification_pack_tool_descriptor() -> Value {
     json!({
         "name": "run_verification_pack",
-        "description": "Run a persistent repository-local verification pack (`.swarm/verify/<pack>/ctl`: doctor, optional seed, verify target, teardown, process-leak and git-clean checks) and record the result in the verification ledger for the Stateful/Formal completion gate. Parses `summary.json` entries from `features` (preferred) or `steps` (arrays or objects, reading `id`/`name`/`slug` and `passed`, `ok`, or `status` matching `pass`/`passed`/`ok`). Only an independent verifier (qa, visual-critic, tester, reviewer, seam-reviewer, formal-verifier or challenger) may run it.",
+        "description": "Run a persistent repository-local verification pack (`.swarm/verify/<pack>/ctl`: doctor, optional seed, verify target, teardown, process-leak and git-clean checks) and record the result in the verification ledger for the Standard/Formal completion gate. Parses `summary.json` entries from `features` (preferred) or `steps` (arrays or objects, reading `id`/`name`/`slug` and `passed`, `ok`, or `status` matching `pass`/`passed`/`ok`). Only an independent verifier (qa, visual-critic, reviewer, or formal-verifier) may run it.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -127,7 +249,7 @@ pub(super) fn run_verification_pack_tool_descriptor() -> Value {
 pub(super) fn run_formal_check_tool_descriptor() -> Value {
     json!({
         "name": "run_formal_check",
-        "description": "Run TLA+/TLC model checking with statechart Mermaid export and optional falsification check (`broken_spec_path` or `broken_spec_content`), recording the result in the verification ledger for the Formal proof-tier completion gate. Optional `.view.mjs` files must use strict named-only ESM exports (`export function state(vars)`, `export function step(action, from, to)`, optional `export function group(vars)`, `export const colors`, `export const title`; never `export default`, which exits 2). When a clean TLC pass exceeds statechart's 500-distinct-state chart budget and omits `chart.mmd`, the verbatim `report.md` is preserved and a bounded summary Mermaid chart is generated automatically. Only an independent verifier (qa, visual-critic, tester, reviewer, seam-reviewer, formal-verifier or challenger) may run it.",
+        "description": "Run TLA+/TLC model checking with statechart Mermaid export and optional falsification check (`broken_spec_path` or `broken_spec_content`), recording the result in the verification ledger for the Formal verification gate (also triggered whenever `.swarm/formal/**` changes). Optional `.view.mjs` files must use strict named-only ESM exports (`export function state(vars)`, `export function step(action, from, to)`, optional `export function group(vars)`, `export const colors`, `export const title`; never `export default`, which exits 2). When a clean TLC pass exceeds statechart's 500-distinct-state chart budget and omits `chart.mmd`, the verbatim `report.md` is preserved and a bounded summary Mermaid chart is generated automatically. Only an independent verifier (qa, visual-critic, reviewer, or formal-verifier) may run it.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -168,15 +290,15 @@ fn require_independent_verifier(
     broker: &SwarmBroker,
     actor: &MemberName,
     tool: &str,
-) -> Result<(), String> {
+) -> Result<RoleId, String> {
     let role = broker.member_role(actor).map_err(|e| e.to_string())?;
     if !is_independent_qa_role(role) {
         return Err(format!(
-            "role '{}' cannot run {tool}; an independent qa, visual-critic, tester, reviewer, seam-reviewer, formal-verifier or challenger must run it",
+            "role '{}' cannot run {tool}; an independent qa, visual-critic, reviewer, or formal-verifier must run it",
             role.as_str()
         ));
     }
-    Ok(())
+    Ok(role)
 }
 
 fn resolve_formal_paths(repo_root: &Path, args: &Value) -> Result<(String, String), String> {

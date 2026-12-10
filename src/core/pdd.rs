@@ -19,35 +19,6 @@ pub struct InvariantSignOff {
     pub approved_at_utc: String,
 }
 
-/// 3-Layer Verification Stack status (`L1` Invariants, `L2` Backtest, `L3` Mutation + E2E/Visual QA).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LayerStatus {
-    Pending,
-    Pass,
-    Fail,
-    NotApplicable,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VerificationStack {
-    pub l1_invariants: LayerStatus,
-    pub l2_empirical_backtest: LayerStatus,
-    pub l3_mutation_and_e2e: LayerStatus,
-    pub mutation_kill_rate_pct: Option<u8>,
-}
-
-impl Default for VerificationStack {
-    fn default() -> Self {
-        Self {
-            l1_invariants: LayerStatus::Pending,
-            l2_empirical_backtest: LayerStatus::Pending,
-            l3_mutation_and_e2e: LayerStatus::Pending,
-            mutation_kill_rate_pct: None,
-        }
-    }
-}
-
 /// State of a PDD specification unit tracked by the harness.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PddSpec {
@@ -59,7 +30,6 @@ pub struct PddSpec {
     pub locked_commit: Option<String>,
     pub sign_off: Option<InvariantSignOff>,
     pub assigned_builders: Vec<MemberName>,
-    pub verification: VerificationStack,
     /// Runs the spec's tests; at lock it must fail against the outlines (else the spec is hollow).
     #[serde(default)]
     pub test_command: Option<String>,
@@ -85,7 +55,6 @@ impl PddSpec {
             locked_commit: None,
             sign_off: None,
             assigned_builders: Vec::new(),
-            verification: VerificationStack::default(),
             test_command: None,
             build_command: None,
         }
@@ -247,7 +216,7 @@ pub struct PddSignoffContext<'a> {
 ///   sign-off) when:
 ///   1. `is_locked` or `has_sign_off` is `true`, OR
 ///   2. `sign_off_mode != SignOffMode::Interactive` AND `!has_unresolved_human_escalation` AND
-///      (any Phase 1 member with role `SpecAuthor` | `SpecChallenger` | `Reviewer` | `Coordinator`
+///      (any Phase 1 member with role `SpecAuthor` | `Reviewer` | `Coordinator`
 ///      has `MemberState::Working`, OR any non-`Killed` `Reviewer` exists in `members`).
 /// - Returns `true` (genuinely needs human sign-off) when:
 ///   `!is_locked && !has_sign_off` AND (`sign_off_mode == SignOffMode::Interactive` OR
@@ -263,7 +232,7 @@ pub fn spec_needs_human_signoff(ctx: &PddSignoffContext<'_>) -> bool {
     let phase1_working = ctx.members.iter().any(|m| {
         matches!(
             m.role,
-            RoleId::SpecAuthor | RoleId::SpecChallenger | RoleId::Reviewer | RoleId::Coordinator
+            RoleId::SpecAuthor | RoleId::Reviewer | RoleId::Coordinator
         ) && m.state == MemberState::Working
     });
     let has_live_reviewer = ctx
@@ -285,27 +254,18 @@ pub fn validate_role_separation(
             (
                 RoleId::Builder,
                 RoleId::SpecAuthor
-                    | RoleId::SpecChallenger
                     | RoleId::Reviewer
-                    | RoleId::SeamReviewer
-                    | RoleId::Challenger
                     | RoleId::VisualCritic
                     | RoleId::Qa
                     | RoleId::FormalVerifier
-                    | RoleId::Tester
             ) | (
                 RoleId::SpecAuthor
-                    | RoleId::SpecChallenger
                     | RoleId::Reviewer
-                    | RoleId::SeamReviewer
-                    | RoleId::Challenger
                     | RoleId::VisualCritic
                     | RoleId::Qa
-                    | RoleId::FormalVerifier
-                    | RoleId::Tester,
+                    | RoleId::FormalVerifier,
                 RoleId::Builder
-            ) | (RoleId::SpecAuthor, RoleId::SpecChallenger)
-                | (RoleId::SpecChallenger, RoleId::SpecAuthor)
+            )
         );
         if conflicts {
             return Err(CoreError::PddRoleConflict {
@@ -421,7 +381,7 @@ mod tests {
     fn spec() -> PddSpec {
         PddSpec::new(
             "auth-invariants".to_owned(),
-            ProofTier::Stateful,
+            ProofTier::Standard,
             m("spec-author"),
             vec!["Token expiry is strictly monotonic".to_owned()],
             vec!["tests/pdd_invariants.rs".to_owned()],

@@ -127,7 +127,7 @@ pub(super) fn update_swarm_brief_tool_definition() -> Value {
                 "title": { "type": "string" },
                 "goal": { "type": "string" },
                 "locked_decisions": { "type": "array", "items": { "type": "string" } },
-                "proof_tier": { "type": "string", "enum": ["stateful", "formal", "contract", "none"] },
+                "proof_tier": { "type": "string", "enum": ["fast", "standard", "formal"] },
                 "workflow_mode": { "type": "string", "enum": ["standard", "design_iteration", "quick_fix"] }
             },
             "required": ["brief_id"]

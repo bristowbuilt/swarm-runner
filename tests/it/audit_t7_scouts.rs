@@ -154,7 +154,7 @@ async fn launch(
     );
     let reg = hub.register_repo(&repo).expect("register");
     let brief = hub
-        .create_brief_proposal(&reg.id, "T7", "launch goal", &[], ProofTier::Stateful)
+        .create_brief_proposal(&reg.id, "T7", "launch goal", &[], ProofTier::Standard)
         .expect("brief");
     let run = hub
         .launch_brief(&reg.id, &brief.id, None, None, None)

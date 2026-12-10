@@ -59,6 +59,7 @@ mod pdd_t2_self_update;
 mod pdd_t3_brief_revision;
 mod pdd_t3_modularize;
 mod pdd_t4_pdd_banner;
+mod pdd_verification_v2;
 mod pdd_visual_qa_jigs;
 mod pdd_web_board;
 mod speed_r1_worktree_cache;

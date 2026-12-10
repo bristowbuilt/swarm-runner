@@ -12,15 +12,15 @@ use crate::adapters::worktree_cache;
 use crate::core::board::{BoardPost, MemberRecord};
 use crate::core::check_mode::CheckMode;
 use crate::core::completion::{
-    BuilderTip, CompletionGateContext, CompletionGateResult, PddVerificationUpdate, QaSignOff,
-    SafetyProof, SpecCommandOutcome, TicketGateStatus, VerificationLedger, apply_pdd_verification,
-    approved_commits, classify_command_outcome, evaluate_completion_gate, is_independent_qa_role,
-    validate_safety_proofs,
+    BuilderTip, CompletionGateContext, CompletionGateResult, ProofDetail, ProofKind, ProofRecord,
+    QaSignOff, SafetyProof, SpecCommandOutcome, TicketGateStatus, VerificationLedger,
+    approved_commits, classify_command_outcome, evaluate_completion_gate, has_passing_step4_proof,
+    is_independent_qa_role, validate_safety_proofs,
 };
 use crate::core::error::CoreError;
 use crate::core::formal::FormalCheckRun;
 use crate::core::mentions::parse_post_signals;
-use crate::core::pdd::{LayerStatus, PddSpec};
+use crate::core::pdd::{PddSpec, validate_role_separation};
 use crate::core::ticket::{IMPLICIT_TICKET_ID, Ticket, assign_member, may_sign, ticket_of};
 use crate::core::types::{MemberName, MemberState, ProofTier, RoleId, Seq, WorkflowMode};
 use crate::core::verify_pack::VerificationPackRun;
@@ -28,6 +28,13 @@ use crate::core::verify_pack::VerificationPackRun;
 const LEDGER_META_KEY: &str = "verification_ledger";
 const TICKETS_META_KEY: &str = "tickets";
 const WORKFLOW_MODE_META_KEY: &str = "workflow_mode";
+
+/// Legacy `pdd{action:"record_verification"}` shim arguments mapped onto Verification v2 proofs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LegacyPddVerificationArgs {
+    pub l1_pass: Option<bool>,
+    pub mutation_kill_rate_pct: Option<u8>,
+}
 
 /// Reason a non-coordinator worker appears to have ended its turn prematurely before handing off.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,139 +200,442 @@ impl SwarmBroker {
         Ok(())
     }
 
+    /// Current `HEAD` commit SHA of the repository root, or `None` outside a git repository.
+    pub fn current_head_sha(&self) -> Option<String> {
+        git::is_git_repo(self.repo_root())
+            .then(|| git::head_sha(self.repo_root()).ok())
+            .flatten()
+    }
+
     /// `clean_commit`: the checked tree was exactly commit `head` for the whole check.
     pub(super) fn record_check_outcome(
         &self,
+        actor: &MemberName,
         passed: bool,
         head: Option<&str>,
-        mode: crate::core::check_mode::CheckMode,
+        mode: CheckMode,
         clean_commit: bool,
+        on_repo_root: bool,
     ) {
-        let _ = self.update_verification_ledger(|ledger| {
-            ledger.last_check_passed = passed;
-            ledger.last_check_head_sha = head.map(ToOwned::to_owned);
-            ledger.last_check_mode = Some(mode);
-            if mode.is_full() {
-                ledger.last_full_check_head_sha = passed.then(|| head.unwrap_or("HEAD").to_owned());
-            } else if !passed && ledger.last_full_check_head_sha.as_deref() == head {
-                ledger.last_full_check_head_sha = None;
-            }
-            // A pass with uncommitted changes says nothing about the commit, so it is not added.
-            if let Some(sha) = head
-                && (!passed || (mode.is_full() && clean_commit))
-            {
-                ledger.full_check_passes.retain(|s| s != sha);
-                if passed {
-                    ledger.full_check_passes.push(sha.to_owned());
-                    // ponytail: the newest 64 commits; an older one is checked again if needed.
-                    let extra = ledger.full_check_passes.len().saturating_sub(64);
-                    ledger.full_check_passes.drain(..extra);
-                }
-            }
-        });
+        let runner_role = self.member_role(actor).unwrap_or(RoleId::Coordinator);
+        let summary = match (mode, passed) {
+            (CheckMode::Full, true) => "Full check passed",
+            (CheckMode::Full, false) => "Full check failed",
+            (CheckMode::Fast, true) => "Fast check passed",
+            (CheckMode::Fast, false) => "Fast check failed",
+        }
+        .to_owned();
+        let record = ProofRecord {
+            kind: ProofKind::FullCheck,
+            commit_sha: head.map(ToOwned::to_owned),
+            runner: actor.clone(),
+            runner_role,
+            passed,
+            summary,
+            recorded_at_utc: Utc::now().to_rfc3339(),
+            detail: ProofDetail::FullCheck {
+                mode,
+                clean_commit,
+                on_repo_root,
+            },
+        };
+        let _ = self.update_verification_ledger(|ledger| ledger.record(record));
     }
 
     pub fn record_visual_qa_outcome(
         &self,
         passed: bool,
         screenshots: Vec<String>,
-        smoke_passed: bool,
+        _smoke_passed: bool,
+    ) {
+        let runner =
+            MemberName::parse_any("visual-critic").unwrap_or_else(|_| MemberName::coordinator());
+        self.record_visual_qa_outcome_by(
+            self.current_head_sha(),
+            runner,
+            RoleId::VisualCritic,
+            passed,
+            screenshots,
+        );
+    }
+
+    /// Records a [`ProofKind::VisualQa`] proof anchored to `commit_sha` and attributed to `runner`.
+    pub fn record_visual_qa_outcome_by(
+        &self,
+        commit_sha: Option<String>,
+        runner: MemberName,
+        runner_role: RoleId,
+        passed: bool,
+        screenshots: Vec<String>,
     ) {
         if let Ok(guard) = self.lock_store() {
-            let _ = Self::record_visual_qa_in(&guard, passed, screenshots, smoke_passed);
+            let _ = Self::record_visual_qa_in(
+                &guard,
+                commit_sha,
+                runner,
+                runner_role,
+                passed,
+                screenshots,
+            );
         }
     }
 
-    /// The visual-QA fields of the ledger, read and written through a store the caller already
-    /// holds, so they can share the caller's transaction. An error reaches the caller.
+    /// Appends a [`ProofKind::VisualQa`] [`ProofRecord`] through a store the caller already
+    /// holds, so it shares the caller's transaction. An error reaches the caller.
     pub(super) fn record_visual_qa_in(
         store: &BoardStore,
+        commit_sha: Option<String>,
+        runner: MemberName,
+        runner_role: RoleId,
         passed: bool,
         screenshots: Vec<String>,
-        smoke_passed: bool,
     ) -> Result<(), BrokerError> {
         let mut ledger: VerificationLedger = match store.get_meta(LEDGER_META_KEY)? {
             Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
             None => VerificationLedger::default(),
         };
-        ledger.last_visual_qa_passed = passed;
-        if !screenshots.is_empty() {
-            ledger.last_visual_qa_screenshots = screenshots;
-        }
-        if smoke_passed {
-            ledger.smoke_checks_passed = true;
-        }
+        let summary = if passed {
+            format!("Visual QA passed ({} screenshot(s))", screenshots.len())
+        } else {
+            "Visual QA failed or invalidated".to_owned()
+        };
+        ledger.record(ProofRecord {
+            kind: ProofKind::VisualQa,
+            commit_sha,
+            runner,
+            runner_role,
+            passed,
+            summary,
+            recorded_at_utc: Utc::now().to_rfc3339(),
+            detail: ProofDetail::VisualQa { screenshots },
+        });
         store.set_meta(LEDGER_META_KEY, &serde_json::to_string(&ledger)?)?;
         Ok(())
     }
 
-    /// Updates a PDD spec's 3-layer verification stack (`L1`, `L2`, `L3`, `mutation_kill_rate_pct`)
-    /// with mechanical separation-of-duties (builders cannot self-certify).
+    /// Executes a locked PDD spec's `build_command` / `test_command` in the target workspace and
+    /// records a unified [`ProofKind::SpecTests`] (and optional [`ProofKind::MutationCheck`])
+    /// [`ProofRecord`] in the verification ledger.
+    ///
+    /// Enforces independent-verifier role separation and requires the spec to be locked.
+    /// If test execution fails, a failing `ProofRecord` is still recorded before returning `Err`.
+    pub fn run_spec_tests(
+        &self,
+        actor: &MemberName,
+        spec_id: &str,
+        member: Option<&MemberName>,
+        mutation_kill_rate_pct: Option<u8>,
+    ) -> Result<(PddSpec, ProofRecord), BrokerError> {
+        if let Some(rate) = mutation_kill_rate_pct
+            && rate > 100
+        {
+            return Err(BrokerError::Core(CoreError::InvalidConfig(
+                "mutation_kill_rate_pct must be 0..=100".to_owned(),
+            )));
+        }
+        let (role, spec) = self.load_verifier_and_spec(actor, spec_id)?;
+        validate_spec_verifier(&spec, actor, role, "run_spec_tests")?;
+
+        let target = self.resolve_spec_test_target(&spec, actor, member)?;
+        let workspace = self.live_workspace(
+            actor,
+            &target,
+            "run_spec_tests",
+            "running spec tests executes the spec's commands where the built work is, so pass `member` to name a member whose workspace has it",
+        )?;
+        let commit_sha = if git::is_git_repo(&workspace) {
+            git::head_sha(&workspace).ok()
+        } else if workspace == self.repo_root() {
+            self.current_head_sha()
+        } else {
+            None
+        };
+
+        if spec.test_command.is_some()
+            && let Err(err) = check_spec_passes(
+                actor,
+                &target,
+                &workspace,
+                &spec,
+                &self.project_config().cache,
+                check_timeout(),
+            )
+        {
+            let fail_rec = ProofRecord {
+                kind: ProofKind::SpecTests,
+                commit_sha,
+                runner: actor.clone(),
+                runner_role: role,
+                passed: false,
+                summary: format!("Spec '{}' tests failed: {err}", spec.spec_id),
+                recorded_at_utc: Utc::now().to_rfc3339(),
+                detail: ProofDetail::SpecTests {
+                    spec_id: spec.spec_id.clone(),
+                    target_member: Some(target),
+                    command: spec.test_command.clone(),
+                },
+            };
+            let _ = self.update_verification_ledger(|ledger| ledger.record(fail_rec));
+            return Err(err);
+        }
+
+        let now = Utc::now().to_rfc3339();
+        let proof = ProofRecord {
+            kind: ProofKind::SpecTests,
+            commit_sha: commit_sha.clone(),
+            runner: actor.clone(),
+            runner_role: role,
+            passed: true,
+            summary: format!("Spec '{}' tests passed", spec.spec_id),
+            recorded_at_utc: now.clone(),
+            detail: ProofDetail::SpecTests {
+                spec_id: spec.spec_id.clone(),
+                target_member: Some(target),
+                command: spec.test_command.clone(),
+            },
+        };
+        let mutation_proof = mutation_kill_rate_pct.map(|rate| {
+            let passed = spec
+                .tier
+                .min_mutation_kill_rate()
+                .is_none_or(|min| rate >= min);
+            ProofRecord {
+                kind: ProofKind::MutationCheck,
+                commit_sha,
+                runner: actor.clone(),
+                runner_role: role,
+                passed,
+                summary: format!("Spec '{}' mutation kill rate {rate}%", spec.spec_id),
+                recorded_at_utc: now,
+                detail: ProofDetail::MutationCheck {
+                    spec_id: spec.spec_id.clone(),
+                    kill_rate_pct: rate,
+                },
+            }
+        });
+        self.update_verification_ledger(|ledger| {
+            ledger.record(proof.clone());
+            if let Some(m_rec) = mutation_proof {
+                ledger.record(m_rec);
+            }
+        })?;
+        Ok((spec, proof))
+    }
+
+    /// Thin compatibility shim for legacy `pdd{action:"record_verification"}` callers.
     pub fn record_pdd_verification(
         &self,
         actor: &MemberName,
         spec_id: &str,
-        update: &PddVerificationUpdate,
+        args: &LegacyPddVerificationArgs,
     ) -> Result<PddSpec, BrokerError> {
-        self.record_pdd_verification_in(actor, spec_id, update, None)
+        self.record_pdd_verification_in(actor, spec_id, args, None)
     }
 
-    /// As [`Self::record_pdd_verification`], naming the member whose workspace holds the built
-    /// work. A Layer 1 pass runs the spec's commands there; without `member` that is the spec's
-    /// builder when it has exactly one, otherwise the caller.
+    /// As [`Self::record_pdd_verification`], with an optional target `member` workspace.
+    ///
+    /// Forwards `l1_pass == Some(true)` (and optional `mutation_kill_rate_pct`) to
+    /// [`Self::run_spec_tests`]; records a failing [`ProofKind::SpecTests`] record when
+    /// `l1_pass == Some(false)`.
     pub fn record_pdd_verification_in(
         &self,
         actor: &MemberName,
         spec_id: &str,
-        update: &PddVerificationUpdate,
+        args: &LegacyPddVerificationArgs,
         member: Option<&MemberName>,
     ) -> Result<PddSpec, BrokerError> {
-        let load = |guard: &BoardStore| -> Result<(RoleId, PddSpec), BrokerError> {
-            let role = guard
-                .get_member(actor)?
-                .ok_or_else(|| CoreError::MemberNotFound {
-                    name: actor.clone(),
-                })?
-                .role;
-            let spec = guard
-                .get_pdd_spec(spec_id)?
-                .ok_or_else(|| CoreError::PddSpecNotFound {
-                    spec_id: spec_id.to_owned(),
-                })?;
-            Ok((role, spec))
-        };
-        let (role, spec) = load(&*self.lock_store()?)?;
-        if update.l1_invariants == Some(LayerStatus::Pass) {
-            // Refuse a caller who may not record before spending minutes on the commands, which
-            // run with the store guard released: every board call needs it.
-            apply_pdd_verification(&mut spec.clone(), actor, role, update)?;
-            if spec.test_command.is_some() {
-                let sole_builder = match spec.assigned_builders.as_slice() {
-                    [only] => Some(only),
-                    _ => None,
-                };
-                let target = member.or(sole_builder).unwrap_or(actor);
-                let workspace = self.live_workspace(
-                    actor,
-                    target,
-                    "record_verification",
-                    "a Layer 1 pass runs the spec's tests where the built work is, so pass `member` to name a member whose workspace has it",
-                )?;
-                check_spec_passes(
-                    actor,
-                    target,
-                    &workspace,
-                    &spec,
-                    &self.project_config().cache,
-                    check_timeout(),
-                )?;
-            }
+        if args.l1_pass == Some(true) {
+            return self
+                .run_spec_tests(actor, spec_id, member, args.mutation_kill_rate_pct)
+                .map(|(spec, _)| spec);
         }
-        let guard = self.lock_store()?;
-        let (role, mut spec) = load(&guard)?;
-        apply_pdd_verification(&mut spec, actor, role, update)?;
-        guard.save_pdd_spec(&spec)?;
+        if let Some(rate) = args.mutation_kill_rate_pct
+            && rate > 100
+        {
+            return Err(BrokerError::Core(CoreError::InvalidConfig(
+                "mutation_kill_rate_pct must be 0..=100".to_owned(),
+            )));
+        }
+        let (role, spec) = self.load_verifier_and_spec(actor, spec_id)?;
+        validate_spec_verifier(&spec, actor, role, "record_verification")?;
+        let target = self.resolve_spec_test_target(&spec, actor, member)?;
+        let commit_sha = self
+            .member_workspace_path(&target)
+            .ok()
+            .filter(|ws| git::is_git_repo(ws))
+            .and_then(|ws| git::head_sha(&ws).ok())
+            .or_else(|| self.current_head_sha());
+        let now = Utc::now().to_rfc3339();
+        let fail_rec = (args.l1_pass == Some(false)).then(|| ProofRecord {
+            kind: ProofKind::SpecTests,
+            commit_sha: commit_sha.clone(),
+            runner: actor.clone(),
+            runner_role: role,
+            passed: false,
+            summary: format!("Spec '{}' reported failing", spec.spec_id),
+            recorded_at_utc: now.clone(),
+            detail: ProofDetail::SpecTests {
+                spec_id: spec.spec_id.clone(),
+                target_member: Some(target),
+                command: spec.test_command.clone(),
+            },
+        });
+        let mutation_rec = args.mutation_kill_rate_pct.map(|rate| {
+            let passed = spec
+                .tier
+                .min_mutation_kill_rate()
+                .is_none_or(|min| rate >= min);
+            ProofRecord {
+                kind: ProofKind::MutationCheck,
+                commit_sha,
+                runner: actor.clone(),
+                runner_role: role,
+                passed,
+                summary: format!("Spec '{}' mutation kill rate {rate}%", spec.spec_id),
+                recorded_at_utc: now,
+                detail: ProofDetail::MutationCheck {
+                    spec_id: spec.spec_id.clone(),
+                    kill_rate_pct: rate,
+                },
+            }
+        });
+        if fail_rec.is_some() || mutation_rec.is_some() {
+            self.update_verification_ledger(|ledger| {
+                if let Some(rec) = fail_rec {
+                    ledger.record(rec);
+                }
+                if let Some(rec) = mutation_rec {
+                    ledger.record(rec);
+                }
+            })?;
+        }
         Ok(spec)
+    }
+
+    /// Records standalone executed blast-radius safety proofs in the unified verification ledger.
+    pub fn record_blast_radius(
+        &self,
+        actor: &MemberName,
+        whole_run: bool,
+        proofs: Vec<SafetyProof>,
+        summary: Option<&str>,
+    ) -> Result<ProofRecord, BrokerError> {
+        if proofs.is_empty() {
+            return Err(BrokerError::Core(CoreError::InvalidConfig(
+                "blast-radius proof requires at least one safety proof entry".to_owned(),
+            )));
+        }
+        validate_safety_proofs(&proofs)?;
+        let proofs: Vec<SafetyProof> = proofs
+            .into_iter()
+            .map(|p| SafetyProof {
+                surface: p.surface.trim().to_owned(),
+                safety_fact: p.safety_fact.trim().to_owned(),
+                proof_step: p.proof_step,
+                command: p.command.trim().to_owned(),
+                exit_code: p.exit_code,
+                observed: p.observed.trim().to_owned(),
+            })
+            .collect();
+        let role = self.member_role(actor)?;
+        if !is_independent_qa_role(role) || role == RoleId::Builder {
+            return Err(BrokerError::Core(CoreError::PermissionDenied {
+                actor: actor.as_str().to_owned(),
+                action: "record_blast_radius",
+                reason: format!(
+                    "role '{}' cannot record blast-radius safety proofs; must be qa, reviewer, visual-critic, or formal-verifier",
+                    role.as_str()
+                ),
+            }));
+        }
+        let commit_sha = self.current_head_sha();
+        let passed = has_passing_step4_proof(&proofs);
+        let scope = if whole_run { "whole-run" } else { "scoped" };
+        let summary = summary
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || {
+                    if passed {
+                        format!(
+                            "{} {scope} blast-radius safety proof(s) recorded (Step-4 passing)",
+                            proofs.len()
+                        )
+                    } else {
+                        format!(
+                            "{} {scope} blast-radius safety proof(s) recorded (no passing Step-4 proof)",
+                            proofs.len()
+                        )
+                    }
+                },
+                ToOwned::to_owned,
+            );
+        let record = ProofRecord {
+            kind: ProofKind::BlastRadius,
+            commit_sha,
+            runner: actor.clone(),
+            runner_role: role,
+            passed,
+            summary,
+            recorded_at_utc: Utc::now().to_rfc3339(),
+            detail: ProofDetail::BlastRadius { proofs },
+        };
+        self.update_verification_ledger(|ledger| ledger.record(record.clone()))?;
+        Ok(record)
+    }
+
+    fn load_verifier_and_spec(
+        &self,
+        actor: &MemberName,
+        spec_id: &str,
+    ) -> Result<(RoleId, PddSpec), BrokerError> {
+        let guard = self.lock_store()?;
+        let role = guard
+            .get_member(actor)?
+            .ok_or_else(|| CoreError::MemberNotFound {
+                name: actor.clone(),
+            })?
+            .role;
+        let spec = guard
+            .get_pdd_spec(spec_id)?
+            .ok_or_else(|| CoreError::PddSpecNotFound {
+                spec_id: spec_id.to_owned(),
+            })?;
+        Ok((role, spec))
+    }
+
+    fn resolve_spec_test_target(
+        &self,
+        spec: &PddSpec,
+        actor: &MemberName,
+        member: Option<&MemberName>,
+    ) -> Result<MemberName, BrokerError> {
+        if let Some(m) = member {
+            return Ok(m.clone());
+        }
+        let [only] = spec.assigned_builders.as_slice() else {
+            return Ok(actor.clone());
+        };
+        let live_unmerged = self.lock_store()?.get_member(only)?.is_some_and(|m| {
+            if m.state == MemberState::Killed {
+                return false;
+            }
+            if !git::is_git_repo(self.repo_root()) {
+                return true;
+            }
+            let ws = Path::new(&m.workspace_path);
+            match git::head_sha(ws) {
+                Ok(tip) => !git::is_ancestor(self.repo_root(), &tip, "HEAD"),
+                // Missing/removed worktree: keep targeting `only` so `live_workspace`
+                // refuses explicitly instead of silently swapping in the repo root.
+                Err(_) => true,
+            }
+        });
+        Ok(if live_unmerged {
+            only.clone()
+        } else {
+            actor.clone()
+        })
     }
 
     /// Records an independent sign-off of `member`'s branch tip, or of the whole run at the repo
@@ -417,7 +727,7 @@ impl SwarmBroker {
         let actor_role = self.member_role(actor)?;
         if !is_independent_qa_role(actor_role) {
             return Err(refuse(format!(
-                "role '{}' cannot record independent QA sign-off; must be qa, reviewer, seam-reviewer, formal-verifier, visual-critic, tester, or challenger",
+                "role '{}' cannot record independent QA sign-off; must be qa, reviewer, formal-verifier, or visual-critic",
                 actor_role.as_str()
             )));
         }
@@ -443,23 +753,52 @@ impl SwarmBroker {
         if approved && workspace != self.repo_root() {
             self.check_builder_commit(actor, &target, &workspace, commit.as_deref())?;
         }
-        let signoff = QaSignOff {
-            verifier: actor.clone(),
-            role: actor_role,
-            approved,
+        let now = Utc::now().to_rfc3339();
+        let ticket = builder
+            .as_ref()
+            .and_then(|b| ticket_of(&tickets, b))
+            .map(|t| t.id.clone());
+        let signoff_record = ProofRecord {
+            kind: ProofKind::ReviewSignOff,
+            commit_sha: commit.clone(),
+            runner: actor.clone(),
+            runner_role: actor_role,
+            passed: approved,
             summary: summary.trim().to_owned(),
-            evidence: evidence.trim().to_owned(),
-            checks_run,
-            recorded_at_utc: Utc::now().to_rfc3339(),
-            ticket: builder
-                .as_ref()
-                .and_then(|b| ticket_of(&tickets, b))
-                .map(|t| t.id.clone()),
-            builder,
-            commit_sha: commit,
-            safety_proofs,
+            recorded_at_utc: now.clone(),
+            detail: ProofDetail::ReviewSignOff {
+                builder,
+                ticket,
+                evidence: evidence.trim().to_owned(),
+                checks_run,
+            },
         };
-        self.update_verification_ledger(|ledger| ledger.qa_sign_offs.push(signoff.clone()))?;
+        let blast_record = (!safety_proofs.is_empty()).then(|| ProofRecord {
+            kind: ProofKind::BlastRadius,
+            commit_sha: commit,
+            runner: actor.clone(),
+            runner_role: actor_role,
+            passed: approved && has_passing_step4_proof(&safety_proofs),
+            summary: format!(
+                "{} blast-radius safety proof(s) attached to sign-off",
+                safety_proofs.len()
+            ),
+            recorded_at_utc: now,
+            detail: ProofDetail::BlastRadius {
+                proofs: safety_proofs.clone(),
+            },
+        });
+        self.update_verification_ledger(|ledger| {
+            ledger.record(signoff_record.clone());
+            if let Some(blast) = blast_record {
+                ledger.record(blast);
+            }
+        })?;
+        let signoff = signoff_record.to_qa_signoff(safety_proofs).ok_or_else(|| {
+            BrokerError::Core(CoreError::InvalidConfig(
+                "failed to project ReviewSignOff ProofRecord".to_owned(),
+            ))
+        })?;
         // A merge that fails or waits never fails the sign-off. A whole-run approval makes no
         // builder ready, and a merge after it would move HEAD off the commit just approved.
         let merged = (approved && !whole_run)
@@ -468,25 +807,94 @@ impl SwarmBroker {
         Ok((signoff, merged))
     }
 
-    /// Appends a persistent verification pack run to the ledger, retaining the newest 32 entries.
+    /// Appends a persistent verification pack run to the unified ledger as [`ProofKind::VerificationPack`].
     pub fn record_verification_pack_run(
         &self,
         run: VerificationPackRun,
     ) -> Result<(), BrokerError> {
-        self.update_verification_ledger(|ledger| {
-            ledger.verification_packs.push(run);
-            let extra = ledger.verification_packs.len().saturating_sub(32);
-            ledger.verification_packs.drain(..extra);
-        })
+        let runner = run
+            .runner
+            .as_deref()
+            .and_then(|r| MemberName::parse_any(r).ok())
+            .unwrap_or_else(MemberName::coordinator);
+        let role = self.member_role(&runner).unwrap_or(RoleId::Qa);
+        self.record_verification_pack_run_by(&runner, role, run)
     }
 
-    /// Appends a formal TLA+/TLC model-check run to the ledger, retaining the newest 32 entries.
+    /// Appends a persistent verification pack run attributed to `actor` and `role`.
+    pub fn record_verification_pack_run_by(
+        &self,
+        actor: &MemberName,
+        role: RoleId,
+        run: VerificationPackRun,
+    ) -> Result<(), BrokerError> {
+        let passed = run.passed
+            && run.doctor_passed
+            && run.teardown_clean
+            && run.git_clean
+            && run.leaked_processes == 0;
+        let recorded_at_utc = if run.recorded_at_utc.is_empty() {
+            Utc::now().to_rfc3339()
+        } else {
+            run.recorded_at_utc.clone()
+        };
+        let record = ProofRecord {
+            kind: ProofKind::VerificationPack,
+            commit_sha: run.head_sha.clone(),
+            runner: actor.clone(),
+            runner_role: role,
+            passed,
+            summary: run.summary.clone(),
+            recorded_at_utc,
+            detail: ProofDetail::VerificationPack { run },
+        };
+        self.update_verification_ledger(|ledger| ledger.record(record))
+    }
+
+    /// Appends a formal TLA+/TLC model-check run to the unified ledger as [`ProofKind::FormalModel`].
     pub fn record_formal_check_run(&self, run: FormalCheckRun) -> Result<(), BrokerError> {
-        self.update_verification_ledger(|ledger| {
-            ledger.formal_checks.push(run);
-            let extra = ledger.formal_checks.len().saturating_sub(32);
-            ledger.formal_checks.drain(..extra);
-        })
+        let runner = run
+            .runner
+            .as_deref()
+            .and_then(|r| MemberName::parse_any(r).ok())
+            .unwrap_or_else(MemberName::coordinator);
+        let role = self.member_role(&runner).unwrap_or(RoleId::FormalVerifier);
+        self.record_formal_check_run_by(&runner, role, run)
+    }
+
+    /// Appends a formal TLA+/TLC model-check run attributed to `actor` and `role`.
+    pub fn record_formal_check_run_by(
+        &self,
+        actor: &MemberName,
+        role: RoleId,
+        run: FormalCheckRun,
+    ) -> Result<(), BrokerError> {
+        let passed = run.is_passing();
+        let summary = format!(
+            "{} ({} distinct, {} generated, {} errors, falsified={}, arrows={})",
+            run.spec_path,
+            run.distinct_states,
+            run.states_generated,
+            run.errors,
+            run.falsified,
+            run.arrow_count
+        );
+        let recorded_at_utc = if run.recorded_at_utc.is_empty() {
+            Utc::now().to_rfc3339()
+        } else {
+            run.recorded_at_utc.clone()
+        };
+        let record = ProofRecord {
+            kind: ProofKind::FormalModel,
+            commit_sha: run.head_sha.clone(),
+            runner: actor.clone(),
+            runner_role: role,
+            passed,
+            summary,
+            recorded_at_utc,
+            detail: ProofDetail::FormalModel { run },
+        };
+        self.update_verification_ledger(|ledger| ledger.record(record))
     }
 
     /// An approval in a builder's own worktree is of a commit: nothing uncommitted before the
@@ -661,23 +1069,32 @@ impl SwarmBroker {
             .any(|m| m.role == RoleId::Builder);
         let builders = self.builder_tips()?;
 
-        let (current_head_sha, changed_files, unreviewed) = if git::is_git_repo(self.repo_root()) {
-            let head = git::head_sha(self.repo_root()).ok();
-            let base = self.lock_store()?.get_meta("base_sha")?;
-            let changed: Vec<String> =
-                git::changed_files_since(self.repo_root(), base.as_deref().unwrap_or("HEAD"))
-                    .unwrap_or_default()
+        let (current_head_sha, changed_files, formal_files_changed, unreviewed) =
+            if git::is_git_repo(self.repo_root()) {
+                let head = git::head_sha(self.repo_root()).ok();
+                let base = self.lock_store()?.get_meta("base_sha")?;
+                let raw_changed =
+                    git::changed_files_since(self.repo_root(), base.as_deref().unwrap_or("HEAD"))
+                        .unwrap_or_default();
+                let formal_changed = raw_changed.iter().any(|p| is_formal_model_file(p));
+                let changed: Vec<String> = raw_changed
                     .into_iter()
-                    .filter(|p| p != ".swarm" && !p.starts_with(".swarm/"))
+                    .filter(|p| {
+                        let norm = p.replace('\\', "/");
+                        let norm = norm.trim_start_matches("./");
+                        norm != ".swarm" && !norm.starts_with(".swarm/")
+                    })
                     .collect();
-            let unreviewed = match (&head, &base) {
-                (Some(head), Some(base)) => self.unreviewed_commits(base, head, &ledger, &builders),
-                _ => Vec::new(),
+                let unreviewed = match (&head, &base) {
+                    (Some(head), Some(base)) => {
+                        self.unreviewed_commits(base, head, &ledger, &builders)
+                    }
+                    _ => Vec::new(),
+                };
+                (head, changed, formal_changed, unreviewed)
+            } else {
+                (None, Vec::new(), false, Vec::new())
             };
-            (head, changed, unreviewed)
-        } else {
-            (None, Vec::new(), Vec::new())
-        };
 
         let frontend_ui_active = self
             .project_config()
@@ -713,10 +1130,14 @@ impl SwarmBroker {
             ledger: &ledger,
             frontend_ui_active,
             ui_files_changed,
+            formal_files_changed,
             override_reason,
-            min_mutation_kill_rate: proof_tier
-                .min_mutation_kill_rate()
-                .filter(|_| self.project_config().project.mutation_testing),
+            min_mutation_kill_rate: self
+                .project_config()
+                .project
+                .mutation_testing
+                .then(|| proof_tier.min_mutation_kill_rate())
+                .flatten(),
             unreviewed_commits: &unreviewed,
             discovered_verification_packs: &pack_names,
         }))
@@ -863,6 +1284,48 @@ fn some_of(paths: &[String]) -> String {
         0 => shown,
         more => format!("{shown} and {more} more"),
     }
+}
+
+fn validate_spec_verifier(
+    spec: &PddSpec,
+    actor: &MemberName,
+    role: RoleId,
+    action: &'static str,
+) -> Result<(), BrokerError> {
+    if !is_independent_qa_role(role) {
+        return Err(BrokerError::Core(CoreError::PermissionDenied {
+            actor: actor.as_str().to_owned(),
+            action,
+            reason: format!(
+                "role '{}' cannot verify spec '{}'; an independent qa, reviewer, visual-critic, or formal-verifier must",
+                role.as_str(),
+                spec.spec_id
+            ),
+        }));
+    }
+    let mut existing_roles = Vec::new();
+    if spec.assigned_builders.contains(actor) {
+        existing_roles.push(RoleId::Builder);
+    }
+    if &spec.author == actor {
+        existing_roles.push(RoleId::SpecAuthor);
+    }
+    validate_role_separation(actor, &existing_roles, role)?;
+    if !spec.is_locked() {
+        return Err(BrokerError::Core(CoreError::InvalidConfig(format!(
+            "PDD spec '{}' must be locked before running spec tests",
+            spec.spec_id
+        ))));
+    }
+    Ok(())
+}
+
+fn is_formal_model_file(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    norm.starts_with(".swarm/formal/")
+        && !norm.starts_with(".swarm/formal/out/")
+        && !norm.starts_with(".swarm/formal/states/")
 }
 
 fn signoff_refused(actor: &MemberName, reason: String) -> BrokerError {
@@ -1082,7 +1545,7 @@ mod tests {
         let spec = |build: Option<&str>, test: &str| {
             let mut spec = PddSpec::new(
                 "s".to_owned(),
-                ProofTier::Stateful,
+                ProofTier::Standard,
                 actor.clone(),
                 vec![],
                 vec![],

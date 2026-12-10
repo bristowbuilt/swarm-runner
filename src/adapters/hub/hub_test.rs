@@ -111,7 +111,7 @@ fn create_three_briefs(
             "Core Auth Engine",
             "Implement token verification core.",
             &["Constant-time compare".to_owned()],
-            ProofTier::Contract,
+            ProofTier::Standard,
         )?,
         hub.create_brief_proposal(
             repo_id,
@@ -125,7 +125,7 @@ fn create_three_briefs(
             "Login UI Polish",
             "Render session list cleanly.",
             &[],
-            ProofTier::None,
+            ProofTier::Fast,
         )?,
     ])
 }
@@ -209,8 +209,8 @@ async fn finish_campaign_launch_seeds_channels_plan_events_and_enforces_active_l
     assert!(saw_running);
     assert!(saw_repos);
 
-    let b4 = hub.create_brief_proposal(&reg.id, "Extra 1", "Goal 4", &[], ProofTier::None)?;
-    let b5 = hub.create_brief_proposal(&reg.id, "Extra 2", "Goal 5", &[], ProofTier::None)?;
+    let b4 = hub.create_brief_proposal(&reg.id, "Extra 1", "Goal 4", &[], ProofTier::Fast)?;
+    let b5 = hub.create_brief_proposal(&reg.id, "Extra 2", "Goal 5", &[], ProofTier::Fast)?;
     let conflict = hub.launch_brief_group(&reg.id, &[b4.id.clone(), b5.id.clone()], None, None);
     assert!(matches!(conflict, Err(HubError::SwarmAlreadyActive(_))));
 
@@ -465,7 +465,7 @@ async fn resume_run_recovers_pending_advisor_escalations_via_failsafe()
         "Resume Escalation Recovery",
         "Verify PendingAdvisor recovery on resume",
         &[],
-        ProofTier::Stateful,
+        ProofTier::Standard,
     )?;
     let rec = hub.launch_brief(&reg.id, &brief.id, None, None, None)?;
     hub.shutdown_all_swarms();

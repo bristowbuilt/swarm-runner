@@ -18,5 +18,5 @@ A convincing writeup reads the same whether it is true or false. Identify the on
 5. **Live repro**: reproduced against the running app.
 
 ## Reporting and sign-off
-- Prove every load-bearing safety fact at **Step 4** (`proof_step: 4, exit_code: 0`) by executing real code and recording structured `safety_proofs` on `pdd{action:"record_signoff", whole_run:true, ...}`. If you cannot prove a fact, mark it unproven—never bluff.
+- Every `standard` and `formal` run (including single-ticket runs) requires at least one executed **Step-4** blast-radius proof (`proof_step: 4`, `exit_code: 0`) on merged `HEAD`. Record structured proofs via `verify{action:"record_blast_radius", proofs:[{..., proof_step:4, exit_code:0}]}` (and/or attach `safety_proofs` on `verify{action:"record_signoff", whole_run:true, ...}`). Check open obligations with `verify{action:"status"}`. If you cannot prove a fact, mark it unproven—never bluff.
 - Separate **confirmed risks** (`file:line`, trigger, likelihood, cost, repro) from **cleared checks** (what you verified and why it holds).

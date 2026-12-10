@@ -75,19 +75,17 @@ fn init_temp_git_repo(dir: &Path) {
 
 fn proof_tier_strategy() -> impl Strategy<Value = ProofTier> {
     prop_oneof![
-        Just(ProofTier::Stateful),
+        Just(ProofTier::Fast),
+        Just(ProofTier::Standard),
         Just(ProofTier::Formal),
-        Just(ProofTier::Contract),
-        Just(ProofTier::None),
     ]
 }
 
 fn proof_tier_label(tier: ProofTier) -> &'static str {
     match tier {
-        ProofTier::Stateful => "stateful",
+        ProofTier::Fast => "fast",
+        ProofTier::Standard => "standard",
         ProofTier::Formal => "formal",
-        ProofTier::Contract => "contract",
-        ProofTier::None => "none",
     }
 }
 
@@ -452,7 +450,7 @@ async fn inv_t3_3_put_brief_manual_edits_events_validation_and_status_guards() {
             "Initial Title",
             "Initial goal description.",
             &["Initial Decision".to_owned()],
-            ProofTier::Contract,
+            ProofTier::Standard,
         )
         .expect("create brief");
     let _ = drain_events(&mut events_rx);
@@ -592,7 +590,7 @@ async fn inv_t3_3_put_brief_manual_edits_events_validation_and_status_guards() {
             "Dismissed Original",
             "Dismissed goal",
             &[],
-            ProofTier::None,
+            ProofTier::Fast,
         )
         .expect("dismissed brief");
     let _ = h
@@ -624,7 +622,7 @@ async fn inv_t3_3_put_brief_manual_edits_events_validation_and_status_guards() {
             "Launched Original",
             "Launched goal",
             &[],
-            ProofTier::Stateful,
+            ProofTier::Standard,
         )
         .expect("launched brief");
     let _ = h
@@ -705,7 +703,7 @@ async fn inv_t3_4_revise_endpoint_guards_advisor_turn_and_in_place_mcp_updates()
             "Original Auth Brief",
             "Implement basic token auth.",
             &["Keep API v1 routes".to_owned()],
-            ProofTier::Contract,
+            ProofTier::Standard,
         )
         .expect("create b_rev");
     let b_dismissed = h
@@ -715,7 +713,7 @@ async fn inv_t3_4_revise_endpoint_guards_advisor_turn_and_in_place_mcp_updates()
             "Closed Brief",
             "Closed goal",
             &[],
-            ProofTier::None,
+            ProofTier::Fast,
         )
         .expect("create b_dismissed");
     let _ = h
@@ -730,7 +728,7 @@ async fn inv_t3_4_revise_endpoint_guards_advisor_turn_and_in_place_mcp_updates()
             "Running Brief",
             "Running goal",
             &[],
-            ProofTier::Stateful,
+            ProofTier::Standard,
         )
         .expect("create b_launched");
     let _ = h

@@ -147,7 +147,7 @@ fn make_run_record(run_id: &str, title: &str, run_dir: &Path) -> RunRecord {
         title: title.to_owned(),
         goal: format!("Goal for {title}"),
         run_dir: run_dir.to_string_lossy().into_owned(),
-        proof_tier: ProofTier::Stateful,
+        proof_tier: ProofTier::Standard,
         workflow_mode: WorkflowMode::Standard,
         status: "completed".to_owned(),
         started_at_utc: "2026-12-09T00:00:00Z".to_owned(),
@@ -254,12 +254,8 @@ fn arb_role() -> impl Strategy<Value = RoleId> {
     prop_oneof![
         Just(RoleId::Coordinator),
         Just(RoleId::SpecAuthor),
-        Just(RoleId::SpecChallenger),
         Just(RoleId::Builder),
-        Just(RoleId::Tester),
         Just(RoleId::Reviewer),
-        Just(RoleId::SeamReviewer),
-        Just(RoleId::Challenger),
         Just(RoleId::VisualCritic),
         Just(RoleId::Qa),
         Just(RoleId::FormalVerifier),
@@ -291,7 +287,7 @@ fn inv1_workspace_isolation_policy_property() {
         .run(
             &(arb_role(), arb_workspace(), any::<bool>(), any::<bool>()),
             |(role, workspace, is_git_repo, inherit_consented)| {
-                let requires = matches!(role, RoleId::Builder | RoleId::Tester);
+                let requires = matches!(role, RoleId::Builder);
                 prop_assert_eq!(role_requires_worktree(role), requires);
 
                 let res = authorize_workspace_mode(
@@ -361,24 +357,19 @@ fn inv2_broker_refuses_inherit_builder_and_tester_until_owner_approves_card() {
             .is_err(),
         "Builder with Inherit must be refused without user consent"
     );
-    assert!(
-        broker_deny
-            .add_worker(
-                &coord,
-                worker_params("tester-1", RoleId::Tester, WorkspaceMode::Inherit)
-            )
-            .is_err(),
-        "Tester with Inherit must be refused without user consent"
-    );
     let members = broker_deny.list_members().expect("list members");
     assert!(
-        !members
-            .iter()
-            .any(|m| m.name.as_str() == "builder-1" || m.name.as_str() == "tester-1"),
+        !members.iter().any(|m| m.name.as_str() == "builder-1"),
         "refused workers must not be inserted into run.db"
     );
 
     // Read-only / verifier roles still work in Inherit mode without consent.
+    broker_deny
+        .add_worker(
+            &coord,
+            worker_params("qa-1", RoleId::Qa, WorkspaceMode::Inherit),
+        )
+        .expect("Qa with Inherit must remain allowed");
     broker_deny
         .add_worker(
             &coord,
@@ -551,9 +542,9 @@ fn inv2_broker_refuses_inherit_builder_and_tester_until_owner_approves_card() {
     reopened
         .add_worker(
             &coord,
-            worker_params("tester-1", RoleId::Tester, WorkspaceMode::Inherit),
+            worker_params("qa-1", RoleId::Qa, WorkspaceMode::Inherit),
         )
-        .expect("Tester with Inherit allowed after explicit owner consent");
+        .expect("Qa with Inherit allowed after explicit owner consent");
 }
 
 #[tokio::test]
@@ -572,7 +563,7 @@ async fn inv2b_live_run_worktree_failure_automatically_raises_owner_decision_car
             "Live worktree failure test",
             "Verify worktree failure raises an owner Decision Card automatically.",
             &[],
-            ProofTier::Stateful,
+            ProofTier::Standard,
         )
         .expect("create brief");
     let run = hub

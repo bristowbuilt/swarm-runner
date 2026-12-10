@@ -232,9 +232,6 @@ fn detect_live_batch_phase(
         if m.state == MemberState::Killed {
             return false;
         }
-        if m.role == RoleId::SeamReviewer {
-            return true;
-        }
         if !is_independent_qa_role(m.role) {
             return false;
         }
@@ -253,9 +250,8 @@ fn detect_live_batch_phase(
     }
     let ledger = broker.get_verification_ledger()?;
     if ledger
-        .qa_sign_offs
-        .iter()
-        .any(|s| s.approved && s.builder.is_none())
+        .sign_offs()
+        .any(|s| s.passed && s.signoff_builder().is_none())
     {
         return Ok(BatchRunPhase::FinalReview);
     }

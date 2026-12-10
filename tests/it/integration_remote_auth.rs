@@ -130,7 +130,7 @@ async fn non_loopback_requests_fail_closed_even_with_spoofed_headers_and_pair_ro
             "T4 Smoke Run",
             "Verify remote auth on run proxy routes",
             &[],
-            ProofTier::Contract,
+            ProofTier::Standard,
         )
         .expect("create brief");
     let run = hub

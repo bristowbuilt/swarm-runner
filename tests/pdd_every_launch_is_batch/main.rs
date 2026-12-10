@@ -60,7 +60,7 @@ fn inv_b1_bounds_and_single_brief_campaign_structure() {
                 &format!("b-{i}"),
                 &format!("F{i}"),
                 &format!("G{i}"),
-                ProofTier::Contract,
+                ProofTier::Standard,
                 WorkflowMode::Standard,
             )
         })
@@ -74,7 +74,7 @@ fn inv_b1_bounds_and_single_brief_campaign_structure() {
         "b1",
         "Solo Brief",
         "Ship solo feature",
-        ProofTier::Stateful,
+        ProofTier::Standard,
         WorkflowMode::QuickFix,
     )];
     assert!(
@@ -96,7 +96,7 @@ fn inv_b1_bounds_and_single_brief_campaign_structure() {
 
     let c = validate_and_build_campaign(&solo, None, &empty).expect("1 brief valid");
     assert_eq!(c.title, "Solo Brief");
-    assert_eq!(c.proof_tier, ProofTier::Stateful);
+    assert_eq!(c.proof_tier, ProofTier::Standard);
     assert_eq!(c.workflow_mode(), WorkflowMode::QuickFix);
     assert_eq!(c.tickets.len(), 1);
     let t = &c.tickets[0];
@@ -145,7 +145,7 @@ proptest! {
         let briefs: Vec<_> = titles
             .iter()
             .enumerate()
-            .map(|(i, t)| brief(&format!("b-{i}"), t, &format!("Goal {i}"), ProofTier::Stateful, WorkflowMode::Standard))
+            .map(|(i, t)| brief(&format!("b-{i}"), t, &format!("Goal {i}"), ProofTier::Standard, WorkflowMode::Standard))
             .collect();
         let c1 = validate_and_build_campaign(&briefs, ov.as_deref(), &BTreeMap::new()).expect("valid");
         prop_assert_eq!(&c1, &validate_and_build_campaign(&briefs, ov.as_deref(), &BTreeMap::new()).expect("replay"));

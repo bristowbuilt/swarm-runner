@@ -948,7 +948,7 @@ mod tests {
                 "Healthy worktrees test",
                 "Verify inherit refusal without worktree failure raises no false card.",
                 &[],
-                ProofTier::Stateful,
+                ProofTier::Standard,
             )
             .unwrap();
         let run = hub

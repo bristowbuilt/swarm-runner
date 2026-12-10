@@ -28,5 +28,6 @@ pub mod service;
 pub mod ticket;
 pub mod types;
 pub mod update;
+pub mod verification;
 pub mod verify_pack;
 pub mod visual_qa;

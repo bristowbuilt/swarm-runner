@@ -81,7 +81,7 @@ fn seed_run_record(store: &AdvisorStore, run_id: &str, run_dir: &Path, status: &
             title: format!("Run {run_id}"),
             goal: "PR32 cleanup contract".to_owned(),
             run_dir: run_dir.display().to_string(),
-            proof_tier: ProofTier::Contract,
+            proof_tier: ProofTier::Standard,
             workflow_mode: WorkflowMode::Standard,
             status: status.to_owned(),
             started_at_utc: now.clone(),

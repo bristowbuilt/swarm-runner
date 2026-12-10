@@ -141,11 +141,12 @@ impl SwarmBroker {
         // whatever mode it was asked for.
         let credited = if run_jigs { mode } else { CheckMode::Fast };
 
+        let on_repo_root = target_dir == self.repo_root();
         if mode.is_full()
             && !force
             && let Some(cached) = cache_key.as_deref().and_then(|k| self.cached_full_pass(k))
         {
-            self.record_check_outcome(true, head.as_deref(), credited, true);
+            self.record_check_outcome(actor, true, head.as_deref(), credited, true, on_repo_root);
             return Ok(cached);
         }
 
@@ -180,7 +181,14 @@ impl SwarmBroker {
         }
         let passed = report.status == CheckStatus::Pass;
         let still_clean = commit.is_some() && self.clean_commit(&target_dir) == commit;
-        self.record_check_outcome(passed, head.as_deref(), credited, still_clean);
+        self.record_check_outcome(
+            actor,
+            passed,
+            head.as_deref(),
+            credited,
+            still_clean,
+            on_repo_root,
+        );
         if passed
             && mode.is_full()
             && still_clean
@@ -252,7 +260,6 @@ impl SwarmBroker {
                 actor_rec.role,
                 RoleId::Coordinator
                     | RoleId::Reviewer
-                    | RoleId::SeamReviewer
                     | RoleId::FormalVerifier
                     | RoleId::Qa
                     | RoleId::VisualCritic
@@ -357,7 +364,7 @@ mod tests {
         let spec = |id: &str, builders: &[&str]| {
             let mut s = PddSpec::new(
                 id.into(),
-                ProofTier::Stateful,
+                ProofTier::Standard,
                 who("spec-a"),
                 vec![],
                 vec![format!("tests/{id}.rs")],

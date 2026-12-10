@@ -9,7 +9,7 @@ Stateful features need a persistent, rerunnable verification pack under `<repo>/
 - `features/<feature>.md`: one file per feature with four H2s—`Sub-features`, `How to get to it (user POV)`, `Driving it with <harness>`, and `Gotchas`.
 
 ## Running and proving
-- Execute packs through `run_verification_pack` rather than ad-hoc one-offs whenever `<repo>/.swarm/verify/*/ctl` exists.
+- On `standard` and `formal` runs, execute discovered packs through `run_verification_pack` (e.g., `run_verification_pack{target:"all"}`) rather than ad-hoc one-offs whenever `<repo>/.swarm/verify/*/ctl` exists, and confirm open obligations with `verify{action:"status"}`.
 - Write `summary.json` using canonical `"features"` or `"steps"` entries (`id`/`name`/`slug` and `passed`/`ok` or `status`) so `run_verification_pack` parses and records every checked item.
 - Run `doctor` before the first drive and again after any failure or surprise. Ready means usable (migrations and seeds complete, right build, port owned by this run).
 - Exercise real user paths and check side effects (files, DB rows, HTTP/CLI output)—never internal setters or weakened journeys. If a precondition is missing, report failure and document it in `Gotchas`.

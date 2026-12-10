@@ -196,7 +196,7 @@ async fn end_to_end_mcp_board_wakeup_and_pdd_lock_flow() {
     .await;
     assert_eq!(submit["result"]["isError"], false);
     // Asking for tier `none` cannot loosen the run's tier; the spec still needs approval to lock.
-    assert_eq!(submit["result"]["structuredContent"]["tier"], "stateful");
+    assert_eq!(submit["result"]["structuredContent"]["tier"], "standard");
 
     // Retired `record_probe` from an older client is accepted and ignored.
     let legacy_probe = mcp_call(

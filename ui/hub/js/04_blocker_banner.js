@@ -99,7 +99,8 @@ function renderBlockerBanner() {
       ? `<button type="button" class="btn ok sm" id="approve-all-specs-btn" data-approve-all-specs="1">Approve All Ready (${pendingSpecs.length})</button>`
       : '';
     const specRows = pendingSpecs.map(spec => {
-      const tierBadge = spec.tier ? `<span class="pill mut">${esc(spec.tier)}</span>` : '';
+      const tierLabel = spec.tier ? (typeof getPddGuide === 'function' ? getPddGuide(spec.tier).short : spec.tier) : '';
+      const tierBadge = tierLabel ? `<span class="pill mut">${esc(tierLabel)}</span>` : '';
       const authorBadge = spec.author ? `<span class="pill mut">@${esc(spec.author)}</span>` : '';
       const pathsHtml = renderSpecLockedPaths(spec.locked_paths);
       const invariantsHtml = renderSpecInvariantsList(spec.invariants_summary);
@@ -160,7 +161,8 @@ function renderBlockerBanner() {
 
   if (pendingSpecs.length > 0) {
     const calmRows = pendingSpecs.map(spec => {
-      const tierBadge = spec.tier ? `<span class="pill mut">${esc(spec.tier)}</span>` : '';
+      const tierLabel = spec.tier ? (typeof getPddGuide === 'function' ? getPddGuide(spec.tier).short : spec.tier) : '';
+      const tierBadge = tierLabel ? `<span class="pill mut">${esc(tierLabel)}</span>` : '';
       const authorBadge = spec.author ? `<span class="pill mut">@${esc(spec.author)}</span>` : '';
       const pathsHtml = renderSpecLockedPaths(spec.locked_paths);
       const invariantsHtml = renderSpecInvariantsList(spec.invariants_summary);
