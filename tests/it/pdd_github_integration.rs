@@ -14,6 +14,7 @@
 
 use crate::isolated;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 use std::{fmt::Debug, fs, net::*, path::*, process::Command, sync::*};
 
 use axum::{Json, Router, body::*, extract::State, http::*, routing::any};
@@ -25,20 +26,25 @@ use tower::ServiceExt;
 
 use swarm_runner::adapters::{
     advisor_mcp::advisor_tool_definitions,
+    broker::SwarmBroker,
     drivers::{BoxTurnFuture, TurnExecutor, TurnOutcome, TurnRequest},
+    git as git_ops,
     github::GitHubClient,
     hub::{AdvisorStore, SwarmHub, lifecycle::github_pr::*},
     hub_web::{PeerIpOverride, build_hub_router},
     integrations::{IntegrationEndpoints, resolve_github_token},
+    provider::ProviderError,
     secrets::set_secret,
 };
 use swarm_runner::core::{
     advisor::{BriefStatus, is_read_only_acp_tool_allowed},
     error::CoreError,
+    escalation::EscalationCategory,
     github::*,
     integrations::{
         ExternalIssueLink, GitHubRepoBinding, IntegrationProvider, RepoIntegrationsConfig,
     },
+    types::{MemberName, MemberState, ProofTier, Seq},
 };
 
 #[derive(Debug, Default)]
@@ -227,6 +233,7 @@ struct MockGh {
     hits: AtomicUsize,
     pr_body: Mutex<String>,
     pr_head: Mutex<String>,
+    pr_base: Mutex<String>,
     rev_ev: Mutex<String>,
 }
 type GhS = State<Arc<MockGh>>;
@@ -267,6 +274,7 @@ async fn mock_gh(State(s): GhS, m: Method, uri: Uri, h: HeaderMap, raw: String) 
         if p == "/pulls" && m == Method::POST {
             *s.pr_body.lock().unwrap() = sf("body").into();
             *s.pr_head.lock().unwrap() = sf("head").into();
+            *s.pr_base.lock().unwrap() = sf("base").into();
         }
         if p == "/pulls/7/reviews" && m == Method::POST {
             *s.rev_ev.lock().unwrap() = sf("event").into();
@@ -444,5 +452,852 @@ async fn inv_g3_g4_routes_push_pr_lifecycle_mcp_and_auth() {
         let (sc, _, _) = rem.req(m, &format!("{b}{p}"), None, "").await;
         assert_eq!(sc, StatusCode::UNAUTHORIZED);
     }
+    srv.abort();
+}
+
+// =========================================================================
+// GH #56A — Auto-create run-scoped `swarm/` branch worktree on launch when
+// `pr_per_swarm` is enabled (`campaign-t1-fix-gh-56a-auto-create-run-sc`)
+// =========================================================================
+
+fn git_stdout(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[derive(Debug, Default)]
+struct SpawnFailExec;
+impl TurnExecutor for SpawnFailExec {
+    fn execute_turn(&self, req: TurnRequest) -> BoxTurnFuture<'_> {
+        let member = req.member.as_str().to_owned();
+        Box::pin(async move {
+            Err(ProviderError::SpawnFailed {
+                member,
+                reason: "simulated missing agent binary for pause test".to_owned(),
+            })
+        })
+    }
+}
+
+fn save_gh_binding(repo_dir: &Path, pr_per_swarm: bool, base_branch: Option<&str>) {
+    let store = AdvisorStore::open(repo_dir).unwrap();
+    store
+        .save_repo_integrations(&RepoIntegrationsConfig {
+            github: Some(GitHubRepoBinding {
+                owner: "acme".into(),
+                repo: "demo-repo".into(),
+                pr_per_swarm,
+                draft_pr_default: true,
+                base_branch: base_branch.map(str::to_owned),
+                auto_detected: false,
+            }),
+            linear: None,
+        })
+        .unwrap();
+}
+
+fn assert_same_path(actual: &Path, expected: &Path, context: &str) {
+    let a = fs::canonicalize(actual).unwrap_or_else(|_| actual.to_path_buf());
+    let e = fs::canonicalize(expected).unwrap_or_else(|_| expected.to_path_buf());
+    assert_eq!(a, e, "{context}");
+}
+
+async fn wait_for_coordinator_waiting(broker: &SwarmBroker) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if broker
+            .list_members()
+            .unwrap()
+            .iter()
+            .any(|m| m.name.is_coordinator() && m.state == MemberState::Waiting)
+        {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "coordinator never transitioned to Waiting"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn wait_for_run_status(repo_dir: &Path, run_id: &str, want: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let last = AdvisorStore::open(repo_dir)
+            .unwrap()
+            .list_run_records()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.run_id == run_id)
+            .map(|r| r.status);
+        if last.as_deref() == Some(want) {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "run {run_id} never reached status '{want}' (last: {last:?})"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+async fn assert_awaiting_user_watchdog_uses_repo_store(
+    repo_dir: &Path,
+    run_root: &Path,
+    run_id: &str,
+    broker: &Arc<SwarmBroker>,
+) {
+    wait_for_coordinator_waiting(broker).await;
+    let store = AdvisorStore::open(repo_dir).unwrap();
+    let esc = store
+        .create_escalation(
+            run_id,
+            "main",
+            EscalationCategory::ProductAmbiguity,
+            "Owner input needed during run-root execution",
+            None,
+        )
+        .unwrap();
+    store
+        .escalate_to_user(&esc.id, "Confirm direction", "Pick option A or B", &[])
+        .unwrap();
+
+    broker
+        .post_message(
+            &MemberName::coordinator(),
+            Some("main"),
+            "[fyi] Waiting for owner escalation response.",
+        )
+        .unwrap();
+
+    let watchdog = broker.spawn_stall_watchdog(Duration::from_millis(20));
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    watchdog.abort();
+
+    let stalls: Vec<_> = broker
+        .read_board(&MemberName::coordinator(), Seq::ZERO, Some("*"), 200)
+        .unwrap()
+        .into_iter()
+        .filter(|p| p.signals.is_stall())
+        .collect();
+    assert!(
+        stalls.is_empty(),
+        "watchdog must read AwaitingUser escalations from <repo>/.swarm/advisor.db, not run-root: {stalls:?}"
+    );
+    assert!(
+        !run_root.join(".swarm").join("advisor.db").exists(),
+        "watchdog must not open/create a stray advisor.db inside run-root"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inv_56a_1_pr_per_swarm_on_base_creates_run_root_and_preserves_awaiting_user_watchdog() {
+    let tmp = TempDir::new().unwrap();
+    let home = crate::with_saved_models(tmp.path().join("hub"));
+    let repo_dir = tmp.path().join("repo-main");
+    init_repo(&repo_dir, None);
+    let initial_main_sha = git_ops::head_sha(&repo_dir).unwrap();
+
+    let hub = Arc::new(SwarmHub::open(home, Arc::new(NoopExec)).unwrap());
+    let reg = hub.register_repo(&repo_dir).unwrap();
+    // `base_branch: None` must default to `"main"`.
+    save_gh_binding(&repo_dir, true, None);
+
+    let brief = hub
+        .create_brief_proposal(
+            &reg.id,
+            "Isolated PR Worktree",
+            "Verify run-root isolation when launching on base branch.",
+            &[],
+            ProofTier::Fast,
+        )
+        .unwrap();
+    let status_before = git_stdout(&repo_dir, &["status", "--porcelain"]);
+    let rec = hub
+        .launch_brief(&reg.id, &brief.id, None, None, None)
+        .unwrap();
+
+    let expected_branch = build_swarm_pr_branch(&rec.run_id, &rec.title);
+    let expected_run_dir = repo_dir.join(".swarm").join("runs").join(&rec.run_id);
+    let expected_run_root = expected_run_dir.join("worktrees").join("run-root");
+
+    assert!(
+        expected_run_root.is_dir(),
+        "expected run-root worktree at {}",
+        expected_run_root.display()
+    );
+    assert_eq!(
+        git_stdout(&expected_run_root, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+        expected_branch.as_str(),
+        "run-root must be checked out on deterministic swarm/<run>-<slug> branch"
+    );
+    assert_eq!(
+        git_ops::head_sha(&expected_run_root).unwrap(),
+        initial_main_sha,
+        "run-root must branch off current HEAD"
+    );
+    assert_eq!(
+        git_stdout(&repo_dir, &["status", "--porcelain"]),
+        status_before,
+        "user main checkout git status must be unchanged by launch"
+    );
+
+    let broker = hub.active_swarm(&reg.id).unwrap().broker;
+    assert_same_path(
+        broker.repo_root(),
+        &expected_run_root,
+        "broker.repo_root() must target run-root",
+    );
+    assert_same_path(
+        broker.run_dir(),
+        &expected_run_dir,
+        "broker.run_dir() must stay under <repo>/.swarm/runs/<run_id>",
+    );
+    let coord = broker
+        .list_members()
+        .unwrap()
+        .into_iter()
+        .find(|m| m.name.is_coordinator())
+        .unwrap();
+    assert_same_path(
+        Path::new(&coord.workspace_path),
+        &expected_run_root,
+        "coordinator workspace_path must point to run-root",
+    );
+
+    // Committing inside run-root must leave the user's main checkout completely untouched.
+    fs::write(expected_run_root.join("run_root_only.txt"), "isolated\n").unwrap();
+    git(&expected_run_root, "add .");
+    git(&expected_run_root, "commit -q -m isolated-work");
+    let swarm_sha = git_ops::head_sha(&expected_run_root).unwrap();
+    assert_ne!(swarm_sha, initial_main_sha);
+    assert_eq!(git_ops::current_branch(&repo_dir).as_deref(), Some("main"));
+    assert_eq!(git_ops::head_sha(&repo_dir).unwrap(), initial_main_sha);
+    assert_eq!(
+        git_stdout(&repo_dir, &["status", "--porcelain"]),
+        status_before,
+        "user main checkout git status must stay unchanged after run-root commit"
+    );
+    assert!(!repo_dir.join("run_root_only.txt").exists());
+
+    // GH #42 AwaitingUser watchdog check must still open <repo>/.swarm/advisor.db.
+    assert_awaiting_user_watchdog_uses_repo_store(
+        &repo_dir,
+        &expected_run_root,
+        &rec.run_id,
+        &broker,
+    )
+    .await;
+
+    // Terminal stop cleans up run-root while retaining refs/heads/<expected_branch>.
+    hub.stop_active_swarm(&reg.id).unwrap();
+    wait_for_run_status(&repo_dir, &rec.run_id, "stopped").await;
+    assert!(
+        !expected_run_root.exists(),
+        "stopped run must remove run-root worktree"
+    );
+    assert_eq!(
+        git_ops::list_worktrees(&repo_dir).unwrap().len(),
+        1,
+        "no stale run-root worktree registration after stop"
+    );
+    assert!(
+        git_ops::branch_exists(&repo_dir, &expected_branch),
+        "swarm branch ref must remain intact after run-root cleanup"
+    );
+    assert_eq!(
+        git_ops::resolve_commit_sha(&repo_dir, &format!("refs/heads/{expected_branch}")).unwrap(),
+        swarm_sha
+    );
+    assert_eq!(git_ops::head_sha(&repo_dir).unwrap(), initial_main_sha);
+
+    // Custom trimmed base_branch (e.g. "  develop  ") on launch_brief_group must also isolate.
+    let dev_repo = tmp.path().join("repo-develop");
+    init_repo(&dev_repo, None);
+    git(&dev_repo, "checkout -q -b develop");
+    let dev_reg = hub.register_repo(&dev_repo).unwrap();
+    save_gh_binding(&dev_repo, true, Some("  develop  "));
+    let b1 = hub
+        .create_brief_proposal(&dev_reg.id, "Batch A", "Ticket A", &[], ProofTier::Fast)
+        .unwrap();
+    let b2 = hub
+        .create_brief_proposal(&dev_reg.id, "Batch B", "Ticket B", &[], ProofTier::Fast)
+        .unwrap();
+    let batch_rec = hub
+        .launch_brief_group(
+            &dev_reg.id,
+            &[b1.id, b2.id],
+            Some("Custom Base Batch".into()),
+            None,
+        )
+        .unwrap();
+    let dev_run_root = dev_repo
+        .join(".swarm")
+        .join("runs")
+        .join(&batch_rec.run_id)
+        .join("worktrees")
+        .join("run-root");
+    let dev_branch = build_swarm_pr_branch(&batch_rec.run_id, &batch_rec.title);
+    assert!(
+        dev_run_root.is_dir(),
+        "trimmed custom base_branch must create run-root"
+    );
+    assert_eq!(
+        git_ops::current_branch(&dev_run_root).as_deref(),
+        Some(dev_branch.as_str())
+    );
+    assert_eq!(
+        git_ops::current_branch(&dev_repo).as_deref(),
+        Some("develop")
+    );
+    hub.stop_active_swarm(&dev_reg.id).unwrap();
+    wait_for_run_status(&dev_repo, &batch_rec.run_id, "stopped").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inv_56a_2_preserves_existing_behavior_when_disabled_non_base_or_non_git() {
+    let tmp = TempDir::new().unwrap();
+    let home = crate::with_saved_models(tmp.path().join("hub"));
+    let hub = Arc::new(SwarmHub::open(home, Arc::new(NoopExec)).unwrap());
+
+    // Case A: pr_per_swarm = false on main -> no run-root.
+    let repo_off = tmp.path().join("repo-off");
+    init_repo(&repo_off, None);
+    let reg_off = hub.register_repo(&repo_off).unwrap();
+    save_gh_binding(&repo_off, false, Some("main"));
+    let b_off = hub
+        .create_brief_proposal(&reg_off.id, "PR Off", "No worktree", &[], ProofTier::Fast)
+        .unwrap();
+    let rec_off = hub
+        .launch_brief(&reg_off.id, &b_off.id, None, None, None)
+        .unwrap();
+    let run_root_off = repo_off
+        .join(".swarm/runs")
+        .join(&rec_off.run_id)
+        .join("worktrees/run-root");
+    assert!(
+        !run_root_off.exists(),
+        "pr_per_swarm=false must not create run-root"
+    );
+    let broker_off = hub.active_swarm(&reg_off.id).unwrap().broker;
+    assert_same_path(
+        broker_off.repo_root(),
+        &repo_off,
+        "broker must use repo_dir when pr_per_swarm=false",
+    );
+    assert!(!git_ops::branch_exists(
+        &repo_off,
+        &build_swarm_pr_branch(&rec_off.run_id, &rec_off.title)
+    ));
+    hub.stop_active_swarm(&reg_off.id).unwrap();
+    wait_for_run_status(&repo_off, &rec_off.run_id, "stopped").await;
+
+    // Case B: pr_per_swarm = true already on a non-base feature branch -> no run-root.
+    let repo_feat = tmp.path().join("repo-feat");
+    init_repo(&repo_feat, None);
+    git(&repo_feat, "checkout -q -b feat/existing-work");
+    let reg_feat = hub.register_repo(&repo_feat).unwrap();
+    save_gh_binding(&repo_feat, true, Some("main"));
+    let b_feat = hub
+        .create_brief_proposal(
+            &reg_feat.id,
+            "On Feature",
+            "Keep branch",
+            &[],
+            ProofTier::Fast,
+        )
+        .unwrap();
+    let rec_feat = hub
+        .launch_brief(&reg_feat.id, &b_feat.id, None, None, None)
+        .unwrap();
+    let run_root_feat = repo_feat
+        .join(".swarm/runs")
+        .join(&rec_feat.run_id)
+        .join("worktrees/run-root");
+    assert!(
+        !run_root_feat.exists(),
+        "non-base feature branch must not create run-root"
+    );
+    let broker_feat = hub.active_swarm(&reg_feat.id).unwrap().broker;
+    assert_same_path(
+        broker_feat.repo_root(),
+        &repo_feat,
+        "broker must use repo_dir on feature branch",
+    );
+    assert_eq!(
+        git_ops::current_branch(&repo_feat).as_deref(),
+        Some("feat/existing-work")
+    );
+    assert!(!git_ops::branch_exists(
+        &repo_feat,
+        &build_swarm_pr_branch(&rec_feat.run_id, &rec_feat.title)
+    ));
+    hub.stop_active_swarm(&reg_feat.id).unwrap();
+    wait_for_run_status(&repo_feat, &rec_feat.run_id, "stopped").await;
+
+    // Case C: pr_per_swarm = true on main when configured base_branch is "develop" -> no run-root.
+    let repo_other_base = tmp.path().join("repo-other-base");
+    init_repo(&repo_other_base, None);
+    let reg_ob = hub.register_repo(&repo_other_base).unwrap();
+    save_gh_binding(&repo_other_base, true, Some("develop"));
+    let b_ob = hub
+        .create_brief_proposal(
+            &reg_ob.id,
+            "Other Base",
+            "Skip worktree",
+            &[],
+            ProofTier::Fast,
+        )
+        .unwrap();
+    let rec_ob = hub
+        .launch_brief(&reg_ob.id, &b_ob.id, None, None, None)
+        .unwrap();
+    assert!(
+        !repo_other_base
+            .join(".swarm/runs")
+            .join(&rec_ob.run_id)
+            .join("worktrees/run-root")
+            .exists(),
+        "main != configured base_branch 'develop', must not create run-root"
+    );
+    let broker_ob = hub.active_swarm(&reg_ob.id).unwrap().broker;
+    assert_same_path(
+        broker_ob.repo_root(),
+        &repo_other_base,
+        "broker must use repo_dir when not on base",
+    );
+    hub.stop_active_swarm(&reg_ob.id).unwrap();
+    wait_for_run_status(&repo_other_base, &rec_ob.run_id, "stopped").await;
+
+    // Case D: pr_per_swarm = true on a non-git directory -> launch succeeds without run-root.
+    let non_git = tmp.path().join("plain-dir");
+    fs::create_dir_all(&non_git).unwrap();
+    fs::write(non_git.join("notes.txt"), "not a git repo\n").unwrap();
+    let reg_ng = hub.register_repo(&non_git).unwrap();
+    save_gh_binding(&non_git, true, Some("main"));
+    let b_ng = hub
+        .create_brief_proposal(&reg_ng.id, "Non Git", "Plain dir", &[], ProofTier::Fast)
+        .unwrap();
+    let rec_ng = hub
+        .launch_brief(&reg_ng.id, &b_ng.id, None, None, None)
+        .unwrap();
+    assert!(
+        !non_git
+            .join(".swarm/runs")
+            .join(&rec_ng.run_id)
+            .join("worktrees/run-root")
+            .exists(),
+        "non-git directory must not create run-root"
+    );
+    let broker_ng = hub.active_swarm(&reg_ng.id).unwrap().broker;
+    assert_same_path(
+        broker_ng.repo_root(),
+        &non_git,
+        "broker must use non-git dir directly",
+    );
+    hub.stop_active_swarm(&reg_ng.id).unwrap();
+    wait_for_run_status(&non_git, &rec_ng.run_id, "stopped").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inv_56a_3_partial_launch_failure_cleans_up_run_root_worktree_registration() {
+    let tmp = TempDir::new().unwrap();
+    let home = crate::with_saved_models(tmp.path().join("hub"));
+    let repo_dir = tmp.path().join("repo-partial-fail");
+    init_repo(&repo_dir, None);
+
+    // Commit a malformed `.swarm/models.toml` so git::create_worktree succeeds (materializing
+    // run-root) and SwarmBroker::open_for_hub subsequently fails inside prepare_campaign_broker.
+    fs::create_dir_all(repo_dir.join(".swarm")).unwrap();
+    fs::write(repo_dir.join(".swarm/models.toml"), "[[[broken toml\n").unwrap();
+    git(&repo_dir, "add -f .swarm/models.toml");
+    git(&repo_dir, "commit -q -m malformed-models");
+    let initial_sha = git_ops::head_sha(&repo_dir).unwrap();
+
+    let hub = Arc::new(SwarmHub::open(home, Arc::new(NoopExec)).unwrap());
+    let reg = hub.register_repo(&repo_dir).unwrap();
+    save_gh_binding(&repo_dir, true, Some("main"));
+
+    let brief = hub
+        .create_brief_proposal(
+            &reg.id,
+            "Partial Fail Rollback",
+            "Should roll back run-root worktree on broker open error.",
+            &[],
+            ProofTier::Fast,
+        )
+        .unwrap();
+    let res = hub.launch_brief(&reg.id, &brief.id, None, None, None);
+    assert!(res.is_err(), "malformed models.toml must fail launch");
+
+    let worktrees = git_ops::list_worktrees(&repo_dir).unwrap();
+    assert_eq!(
+        worktrees.len(),
+        1,
+        "partial launch failure must remove run-root worktree registration cleanly: {worktrees:?}"
+    );
+    let runs_dir = repo_dir.join(".swarm/runs");
+    let leftover_runs: Vec<_> = if runs_dir.exists() {
+        fs::read_dir(&runs_dir)
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.path())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    assert!(
+        leftover_runs.is_empty(),
+        "partial launch failure must remove run_dir cleanly: {leftover_runs:?}"
+    );
+    let leftover_swarm_branches =
+        git_ops::list_local_branches(&repo_dir, "refs/heads/swarm/").unwrap();
+    assert!(
+        leftover_swarm_branches.is_empty(),
+        "partial launch failure must delete the half-created swarm/ branch: {leftover_swarm_branches:?}"
+    );
+    assert_eq!(git_ops::current_branch(&repo_dir).as_deref(), Some("main"));
+    assert_eq!(git_ops::head_sha(&repo_dir).unwrap(), initial_sha);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inv_56a_4_resume_reopens_run_root_and_pause_or_interrupt_preserves_it() {
+    let tmp = TempDir::new().unwrap();
+    let home = crate::with_saved_models(tmp.path().join("hub"));
+    let repo_dir = tmp.path().join("repo-resume");
+    init_repo(&repo_dir, None);
+    let initial_main_sha = git_ops::head_sha(&repo_dir).unwrap();
+
+    let hub = Arc::new(SwarmHub::open(home, Arc::new(NoopExec)).unwrap());
+    let reg = hub.register_repo(&repo_dir).unwrap();
+    save_gh_binding(&repo_dir, true, Some("main"));
+
+    let brief = hub
+        .create_brief_proposal(
+            &reg.id,
+            "Resume Run Root",
+            "Verify interrupt preserves run-root and resume_run reopens it.",
+            &[],
+            ProofTier::Fast,
+        )
+        .unwrap();
+    let status_before = git_stdout(&repo_dir, &["status", "--porcelain"]);
+    let rec = hub
+        .launch_brief(&reg.id, &brief.id, None, None, None)
+        .unwrap();
+    let run_dir = repo_dir.join(".swarm/runs").join(&rec.run_id);
+    let run_root = run_dir.join("worktrees/run-root");
+    let expected_branch = build_swarm_pr_branch(&rec.run_id, &rec.title);
+    assert!(
+        run_root.is_dir(),
+        "launch on main with pr_per_swarm=true must create run-root"
+    );
+
+    // Make a commit in run-root before interrupting.
+    fs::write(run_root.join("before_interrupt.txt"), "saved\n").unwrap();
+    git(&run_root, "add .");
+    git(&run_root, "commit -q -m before-interrupt");
+    let commit_sha = git_ops::head_sha(&run_root).unwrap();
+
+    // Graceful shutdown marks run interrupted and MUST preserve run-root worktree.
+    hub.shutdown_all_swarms();
+    wait_for_run_status(&repo_dir, &rec.run_id, "interrupted").await;
+    assert!(
+        run_root.is_dir(),
+        "interrupted run must preserve run-root worktree for resume"
+    );
+    assert!(
+        git_ops::list_worktrees(&repo_dir)
+            .unwrap()
+            .iter()
+            .any(|w| w.branch.as_deref() == Some(expected_branch.as_str())),
+        "interrupted run must keep run-root registered on {expected_branch}"
+    );
+
+    // Resuming must reopen SwarmBroker::open_for_hub against run-root.
+    let resumed = hub.resume_run(&reg.id, &rec.run_id).unwrap();
+    assert_eq!(resumed.status, "running");
+    let resumed_broker = hub.active_swarm(&reg.id).unwrap().broker;
+    assert_same_path(
+        resumed_broker.repo_root(),
+        &run_root,
+        "resume_run must reopen broker against run-root",
+    );
+    assert_same_path(
+        resumed_broker.run_dir(),
+        &run_dir,
+        "resume_run must keep run_dir under <repo>/.swarm/runs/<run_id>",
+    );
+
+    // Watchdog AwaitingUser check must also continue reading <repo>/.swarm/advisor.db after resume.
+    assert_awaiting_user_watchdog_uses_repo_store(
+        &repo_dir,
+        &run_root,
+        &rec.run_id,
+        &resumed_broker,
+    )
+    .await;
+
+    // Stopping the resumed run removes run-root while preserving the swarm branch ref.
+    hub.stop_active_swarm(&reg.id).unwrap();
+    wait_for_run_status(&repo_dir, &rec.run_id, "stopped").await;
+    assert!(!run_root.exists(), "terminal stop must remove run-root");
+    assert!(git_ops::branch_exists(&repo_dir, &expected_branch));
+    assert_eq!(
+        git_ops::resolve_commit_sha(&repo_dir, &format!("refs/heads/{expected_branch}")).unwrap(),
+        commit_sha
+    );
+    assert_eq!(git_ops::head_sha(&repo_dir).unwrap(), initial_main_sha);
+    assert_eq!(
+        git_stdout(&repo_dir, &["status", "--porcelain"]),
+        status_before
+    );
+
+    // Spawn-paused run MUST also preserve run-root worktree (not terminal cleanup).
+    let pause_home = crate::with_saved_models(tmp.path().join("hub-pause"));
+    let pause_repo = tmp.path().join("repo-pause");
+    init_repo(&pause_repo, None);
+    let pause_hub = Arc::new(SwarmHub::open(pause_home, Arc::new(SpawnFailExec)).unwrap());
+    let pause_reg = pause_hub.register_repo(&pause_repo).unwrap();
+    save_gh_binding(&pause_repo, true, Some("main"));
+    let pause_brief = pause_hub
+        .create_brief_proposal(
+            &pause_reg.id,
+            "Pause Preserves Root",
+            "Spawn pause must preserve run-root.",
+            &[],
+            ProofTier::Fast,
+        )
+        .unwrap();
+    let pause_rec = pause_hub
+        .launch_brief(&pause_reg.id, &pause_brief.id, None, None, None)
+        .unwrap();
+    let pause_run_root = pause_repo
+        .join(".swarm/runs")
+        .join(&pause_rec.run_id)
+        .join("worktrees/run-root");
+    let pause_branch = build_swarm_pr_branch(&pause_rec.run_id, &pause_rec.title);
+    wait_for_run_status(&pause_repo, &pause_rec.run_id, "paused").await;
+    assert!(
+        pause_run_root.is_dir(),
+        "paused run must NOT remove run-root worktree"
+    );
+    assert!(
+        git_ops::list_worktrees(&pause_repo)
+            .unwrap()
+            .iter()
+            .any(|w| w.branch.as_deref() == Some(pause_branch.as_str())),
+        "paused run must keep run-root registered on {pause_branch}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inv_56a_5_completion_cleans_run_root_retains_branch_and_pushes_pr_without_touching_main() {
+    let secret = "ghp_GH56AMockGitHubToken999000";
+    let st = Arc::new(MockGh {
+        tok: secret.into(),
+        ..MockGh::default()
+    });
+    let ln = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let addr = ln.local_addr().unwrap();
+    let m_app = Router::new()
+        .fallback(any(mock_gh))
+        .with_state(Arc::clone(&st));
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(ln, m_app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let home = crate::with_saved_models(tmp.path().join("hub"));
+    let repo_dir = tmp.path().join("repo-pr-e2e");
+    let bare = tmp.path().join("origin.git");
+    init_repo(&repo_dir, Some(&bare));
+    let initial_main_sha = git_ops::head_sha(&repo_dir).unwrap();
+
+    set_secret(&home, "GITHUB_TOKEN", secret).unwrap();
+    let hub = Arc::new(SwarmHub::open(home, Arc::new(NoopExec)).unwrap());
+    let ep = IntegrationEndpoints::new(format!("http://{addr}"), format!("http://{addr}/graphql"));
+    hub.set_integration_endpoints(ep);
+
+    let reg = hub.register_repo(&repo_dir).unwrap();
+    save_gh_binding(&repo_dir, true, Some("main"));
+
+    let brief = hub
+        .create_brief_proposal(
+            &reg.id,
+            "Ship Isolated Feature",
+            "End-to-end run-root completion and PR hook test.",
+            &[],
+            ProofTier::Fast,
+        )
+        .unwrap();
+    let store = AdvisorStore::open(&repo_dir).unwrap();
+    store
+        .upsert_external_issue_link(&ExternalIssueLink {
+            id: "gh-link-42".into(),
+            provider: IntegrationProvider::GitHub,
+            external_id: "42".into(),
+            key: "#42".into(),
+            url: "https://github.com/acme/demo-repo/issues/42".into(),
+            title: "Auth bug".into(),
+            brief_id: Some(brief.id.clone()),
+            run_id: None,
+            pr_number: None,
+            pr_url: None,
+            created_at_utc: "2026-12-10T00:00:00Z".into(),
+            updated_at_utc: "2026-12-10T00:00:00Z".into(),
+        })
+        .unwrap();
+
+    let status_before = git_stdout(&repo_dir, &["status", "--porcelain"]);
+    let rec = hub
+        .launch_brief(&reg.id, &brief.id, None, None, None)
+        .unwrap();
+    let run_dir = repo_dir.join(".swarm/runs").join(&rec.run_id);
+    let run_root = run_dir.join("worktrees/run-root");
+    let expected_branch = build_swarm_pr_branch(&rec.run_id, &rec.title);
+    assert!(run_root.is_dir(), "run-root must exist on launch");
+
+    let broker = hub.active_swarm(&reg.id).unwrap().broker;
+    assert_same_path(broker.repo_root(), &run_root, "broker must target run-root");
+    wait_for_coordinator_waiting(&broker).await;
+
+    // Commit feature work inside run-root (leaving user's main checkout untouched).
+    fs::write(
+        run_root.join("isolated_feature.txt"),
+        "shipped from run-root\n",
+    )
+    .unwrap();
+    git(&run_root, "add .");
+    git(&run_root, "commit -q -m ship-isolated-feature");
+    let swarm_commit_sha = git_ops::head_sha(&run_root).unwrap();
+    assert_ne!(swarm_commit_sha, initial_main_sha);
+    assert_eq!(git_ops::head_sha(&repo_dir).unwrap(), initial_main_sha);
+    assert!(!repo_dir.join("isolated_feature.txt").exists());
+
+    // Complete the swarm via coordinator [done].
+    broker
+        .post_message(
+            &MemberName::coordinator(),
+            Some("main"),
+            "[done] Shipped isolated feature cleanly.",
+        )
+        .unwrap();
+
+    wait_for_run_status(&repo_dir, &rec.run_id, "completed").await;
+
+    // Wait for the post-completion PR hook (which runs after status='completed' is persisted)
+    // to open the PR and record pr_number on the linked issue.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let linked_pr = loop {
+        if let Some(link) = store.find_issue_link_by_run(&rec.run_id).unwrap()
+            && link.pr_number.is_some()
+        {
+            break link;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "post-completion PR hook did not open PR for {} (notices: {:?})",
+            expected_branch,
+            store
+                .list_messages(20)
+                .unwrap()
+                .into_iter()
+                .map(|m| m.content)
+                .collect::<Vec<_>>()
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    };
+
+    assert_eq!(linked_pr.pr_number, Some(88));
+    assert_eq!(
+        linked_pr.pr_url.as_deref(),
+        Some("https://github.com/acme/demo-repo/pull/88")
+    );
+    assert!(
+        !run_root.exists(),
+        "completed run must remove run-root worktree"
+    );
+    assert_eq!(
+        git_ops::list_worktrees(&repo_dir).unwrap().len(),
+        1,
+        "only the main checkout should remain registered after completion"
+    );
+    assert!(
+        git_ops::branch_exists(&repo_dir, &expected_branch),
+        "refs/heads/{expected_branch} must be retained after run-root cleanup"
+    );
+    assert_eq!(
+        git_ops::resolve_commit_sha(&bare, &format!("refs/heads/{expected_branch}")).unwrap(),
+        swarm_commit_sha,
+        "bare origin must receive the swarm branch commit from run-root"
+    );
+    assert_eq!(
+        git_ops::resolve_commit_sha(&bare, "refs/heads/main").unwrap(),
+        initial_main_sha,
+        "bare origin main must remain untouched"
+    );
+    assert_eq!(st.pr_head.lock().unwrap().as_str(), expected_branch);
+    assert_eq!(st.pr_base.lock().unwrap().as_str(), "main");
+    assert!(st.pr_body.lock().unwrap().contains("Closes #42"));
+    assert_eq!(git_ops::current_branch(&repo_dir).as_deref(), Some("main"));
+    assert_eq!(git_ops::head_sha(&repo_dir).unwrap(), initial_main_sha);
+    assert_eq!(
+        git_stdout(&repo_dir, &["status", "--porcelain"]),
+        status_before
+    );
+    assert!(!repo_dir.join("isolated_feature.txt").exists());
+    assert!(git_ops::is_working_tree_clean(&repo_dir).unwrap());
+
+    // Direct invocation of run_post_completion_pr_hook after a stopped run's run-root cleanup
+    // must also resolve and push swarm/<run>-<slug> cleanly without mutating main.
+    let brief2 = hub
+        .create_brief_proposal(
+            &reg.id,
+            "Stopped Then Hooked",
+            "Verify direct PR hook after stop cleanup.",
+            &[],
+            ProofTier::Fast,
+        )
+        .unwrap();
+    let rec2 = hub
+        .launch_brief(&reg.id, &brief2.id, None, None, None)
+        .unwrap();
+    let run_root2 = repo_dir
+        .join(".swarm/runs")
+        .join(&rec2.run_id)
+        .join("worktrees/run-root");
+    let branch2 = build_swarm_pr_branch(&rec2.run_id, &rec2.title);
+    assert!(run_root2.is_dir());
+    fs::write(run_root2.join("second_work.txt"), "second\n").unwrap();
+    git(&run_root2, "add .");
+    git(&run_root2, "commit -q -m second-work");
+    let sha2 = git_ops::head_sha(&run_root2).unwrap();
+
+    hub.stop_active_swarm(&reg.id).unwrap();
+    wait_for_run_status(&repo_dir, &rec2.run_id, "stopped").await;
+    assert!(!run_root2.exists());
+    assert!(git_ops::branch_exists(&repo_dir, &branch2));
+
+    let outcome =
+        run_post_completion_pr_hook(&hub, &reg.id, &rec2.run_id, &rec2.title, "Done").await;
+    assert!(outcome.attempted);
+    assert_eq!(outcome.branch.as_deref(), Some(branch2.as_str()));
+    assert_eq!(outcome.pr_number, Some(88));
+    assert_eq!(
+        git_ops::resolve_commit_sha(&bare, &format!("refs/heads/{branch2}")).unwrap(),
+        sha2
+    );
+    assert_eq!(git_ops::head_sha(&repo_dir).unwrap(), initial_main_sha);
+    assert!(!repo_dir.join("second_work.txt").exists());
+
     srv.abort();
 }
