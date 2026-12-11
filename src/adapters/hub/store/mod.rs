@@ -2,6 +2,7 @@ mod cards;
 mod escalations;
 mod integrations;
 mod mechanic;
+mod pr_babysit;
 mod runs;
 
 use std::collections::HashMap;
@@ -347,6 +348,7 @@ fn init_advisor_schema(conn: &Connection) -> Result<(), HubError> {
              WHERE design_check_json IS NOT NULL;",
     )?;
     integrations::init_integrations_schema(conn)?;
+    pr_babysit::init_pr_babysit_schema(conn)?;
     Ok(())
 }
 

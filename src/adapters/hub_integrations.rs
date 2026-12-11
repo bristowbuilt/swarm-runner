@@ -71,6 +71,10 @@ pub fn effective_repo_integrations(
             draft_pr_default: true,
             base_branch: None,
             auto_detected: true,
+            babysit_pr: crate::core::integrations::PrBabysitMode::Off,
+            babysit_max_fix_rounds: crate::core::integrations::DEFAULT_BABYSIT_MAX_FIX_ROUNDS,
+            babysit_auto_merge: false,
+            babysit_merge_method: crate::core::github::GitHubMergeMethod::Squash,
         });
     }
     Ok(cfg)

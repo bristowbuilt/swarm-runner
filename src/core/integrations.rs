@@ -8,6 +8,11 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use crate::core::error::CoreError;
+use crate::core::github::GitHubMergeMethod;
+use crate::core::pr_babysit::default_babysit_max_fix_rounds;
+pub use crate::core::pr_babysit::{
+    DEFAULT_BABYSIT_MAX_FIX_ROUNDS, MAX_BABYSIT_FIX_ROUNDS, PrBabysitMode,
+};
 
 /// External issue-tracker / code-host integration provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -74,6 +79,24 @@ pub struct GitHubRepoBinding {
     pub base_branch: Option<String>,
     #[serde(default)]
     pub auto_detected: bool,
+    #[serde(default)]
+    pub babysit_pr: PrBabysitMode,
+    #[serde(default = "default_babysit_max_fix_rounds")]
+    pub babysit_max_fix_rounds: u32,
+    #[serde(default)]
+    pub babysit_auto_merge: bool,
+    #[serde(default)]
+    pub babysit_merge_method: GitHubMergeMethod,
+}
+
+/// Returns `true` only when both `babysit_pr == PrBabysitMode::AutoMerge` and the
+/// explicit `babysit_auto_merge` opt-in boolean is enabled.
+#[allow(
+    clippy::todo,
+    reason = "PDD spec outline awaiting builder-t1 implementation"
+)]
+pub fn effective_babysit_auto_merge(_binding: &GitHubRepoBinding) -> bool {
+    todo!("GH #58: enforce double-lock auto-merge opt-in on GitHubRepoBinding")
 }
 
 /// Per-repository Linear team/project binding and lifecycle sync preferences.
