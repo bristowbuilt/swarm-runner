@@ -55,15 +55,23 @@ pub struct RepoLeversSummary {
 
 impl RepoLeversSummary {
     pub fn is_empty(&self) -> bool {
-        self.verify_packs.is_empty() && self.formal.is_none() && self.benchmarks.is_empty()
+        self.verify_packs.is_empty()
+            && self.formal.is_none()
+            && self.benchmarks.is_empty()
+            && self.jigs.is_empty()
     }
 }
 
 /// Normalizes CRLF line endings to LF, trims leading/trailing whitespace, and caps a repo-local
 /// jig's `prompt-hints.md` content to [`MAX_JIG_HINTS_CHARS`] characters.
 /// Returns `None` when the trimmed content is empty.
-pub fn normalize_jig_prompt_hints(_raw: &str) -> Option<String> {
-    todo!("normalize CRLF -> LF, trim, and cap jig prompt-hints content to MAX_JIG_HINTS_CHARS")
+pub fn normalize_jig_prompt_hints(raw: &str) -> Option<String> {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(truncate_chars(trimmed, MAX_JIG_HINTS_CHARS))
 }
 
 /// Extracts YAML frontmatter `description:` (stripping surrounding quotes) or the first
@@ -247,10 +255,31 @@ pub fn format_repo_levers_context(levers: &RepoLeversSummary) -> String {
             );
         }
     }
+    if !levers.jigs.is_empty() {
+        out.push_str("\n### Repo-Local Jigs\n");
+        for j in &levers.jigs {
+            let chk = if j.has_check { "executable" } else { "missing" };
+            let _ = writeln!(out, "- **{}** (`{}`, `check`: {chk})", j.name, j.hints_path);
+            if let Some(hints) = j
+                .prompt_hints
+                .as_deref()
+                .and_then(normalize_jig_prompt_hints)
+            {
+                for line in hints.lines() {
+                    if line.trim().is_empty() {
+                        out.push('\n');
+                    } else {
+                        let _ = writeln!(out, "  {line}");
+                    }
+                }
+            }
+        }
+    }
     out.push_str(
         "\n### Advisor Lever Guidance\n\
          - Surface matching existing levers to the user so prior verification, formal, and benchmark investments stay active across runs.\n\
          - Weave running and maintaining matching levers (updating `SKILL.md`, `features/*.md`, formal specs/`Sync commit`, or benchmark harnesses) into `propose_swarm_brief` goals and `locked_decisions`.\n\
+         - Follow repo-local `.swarm/jigs/*/prompt-hints.md` rules (e.g., frozen paths or repo conventions) when scoping `propose_swarm_brief` goals and `locked_decisions`.\n\
          - Set `benchmark_required: true` in `propose_swarm_brief` (or `update_swarm_brief`) on performance-critical briefs or work touching `.swarm/bench/`.\n",
     );
     out
@@ -363,5 +392,73 @@ mod tests {
         ] {
             assert!(out.contains(needle), "missing {needle:?} in:\n{out}");
         }
+    }
+
+    #[test]
+    fn normalizes_and_formats_jig_levers_with_backwards_compat() {
+        assert_eq!(normalize_jig_prompt_hints("   \r\n\t  "), None);
+        assert_eq!(
+            normalize_jig_prompt_hints("  Line 1\r\nLine 2  \r\n").as_deref(),
+            Some("Line 1\nLine 2")
+        );
+        let long = format!("head\r\n{}", "a".repeat(MAX_JIG_HINTS_CHARS + 50));
+        let capped = normalize_jig_prompt_hints(&long).unwrap_or_default();
+        assert!(capped.chars().count() <= MAX_JIG_HINTS_CHARS);
+        assert!(capped.ends_with("..."));
+        assert!(!capped.contains('\r'));
+
+        let legacy_json = r#"{"verify_packs":[],"formal":null,"benchmarks":[]}"#;
+        let legacy: RepoLeversSummary = serde_json::from_str(legacy_json).unwrap_or_default();
+        assert!(legacy.is_empty());
+        assert_eq!(legacy.jigs, Vec::new());
+
+        let with_jigs = RepoLeversSummary {
+            jigs: vec![
+                DiscoveredJigLever {
+                    name: "frozen-ui".to_owned(),
+                    hints_path: ".swarm/jigs/frozen-ui/prompt-hints.md".to_owned(),
+                    has_check: true,
+                    prompt_hints: Some("Do not edit frozen primitives.\r\n".to_owned()),
+                },
+                DiscoveredJigLever {
+                    name: "notes-only".to_owned(),
+                    hints_path: ".swarm/jigs/notes-only/prompt-hints.md".to_owned(),
+                    has_check: false,
+                    prompt_hints: Some("Keep migrations reversible.".to_owned()),
+                },
+            ],
+            ..RepoLeversSummary::default()
+        };
+        assert!(!with_jigs.is_empty());
+
+        let formatted = format_repo_levers_context(&with_jigs);
+        for needle in [
+            "## Existing Repository Verification, Formal & Benchmark Levers",
+            "### Repo-Local Jigs",
+            "**frozen-ui** (`.swarm/jigs/frozen-ui/prompt-hints.md`, `check`: executable)",
+            "Do not edit frozen primitives.",
+            "**notes-only** (`.swarm/jigs/notes-only/prompt-hints.md`, `check`: missing)",
+            "Keep migrations reversible.",
+            ".swarm/jigs/*/prompt-hints.md",
+            "locked_decisions",
+        ] {
+            assert!(
+                formatted.contains(needle),
+                "missing {needle:?} in:\n{formatted}"
+            );
+        }
+        assert!(!formatted.contains('\r'));
+
+        let boot = crate::core::advisor::compose_advisor_boot_context_with_levers(
+            "demo",
+            "/tmp/demo",
+            "# User",
+            "# Advisor",
+            &[],
+            None,
+            &with_jigs,
+        );
+        assert!(boot.contains("### Repo-Local Jigs"));
+        assert!(boot.contains("Do not edit frozen primitives."));
     }
 }
