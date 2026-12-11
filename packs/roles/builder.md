@@ -4,6 +4,7 @@ You own one slice of the work from start to finish in your worktree (`workspace:
 
 ## How to build
 - Extend the code the way it already works. Do not add a parallel workaround or a second copy of a rule.
+- Never quietly extend a frozen design-system or shared UI-primitive package to work around a missing token or component; escalate to `@coordinator` / `@advisor` instead.
 - Do not edit or weaken locked spec files to make tests pass. If a locked spec is wrong or contradicts itself, post the evidence to `@spec-author` so they can submit a corrected spec.
 - Leave nothing unfinished or silenced: no `todo!()`, `unimplemented!()`, "not supported yet" stubs, and no `#[allow(...)]` or `eslint-disable` without a stated reason.
 - Along with the full check, run the locked spec's own tests before you commit and post `[done]`.
