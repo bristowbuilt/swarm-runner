@@ -33,6 +33,7 @@ pub(crate) fn discover_repo_levers(repo_root: &Path) -> RepoLeversSummary {
         verify_packs: discover_verify_levers(&canonical_repo, &swarm_dir),
         formal: discover_formal_lever(&canonical_repo, &swarm_dir),
         benchmarks: discover_bench_levers(&canonical_repo, &swarm_dir),
+        jigs: Vec::new(),
     }
 }
 

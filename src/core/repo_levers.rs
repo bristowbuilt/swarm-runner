@@ -8,6 +8,15 @@ use crate::core::formal::extract_sync_commit_from_skill_md;
 const MAX_DESC: usize = 180;
 const MAX_INV_CHARS: usize = 160;
 const MAX_INVS: usize = 12;
+pub const MAX_JIG_HINTS_CHARS: usize = 1500;
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DiscoveredJigLever {
+    pub name: String,
+    pub hints_path: String,
+    pub has_check: bool,
+    pub prompt_hints: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct DiscoveredVerifyLever {
@@ -40,12 +49,21 @@ pub struct RepoLeversSummary {
     pub verify_packs: Vec<DiscoveredVerifyLever>,
     pub formal: Option<DiscoveredFormalLever>,
     pub benchmarks: Vec<DiscoveredBenchLever>,
+    #[serde(default)]
+    pub jigs: Vec<DiscoveredJigLever>,
 }
 
 impl RepoLeversSummary {
     pub fn is_empty(&self) -> bool {
         self.verify_packs.is_empty() && self.formal.is_none() && self.benchmarks.is_empty()
     }
+}
+
+/// Normalizes CRLF line endings to LF, trims leading/trailing whitespace, and caps a repo-local
+/// jig's `prompt-hints.md` content to [`MAX_JIG_HINTS_CHARS`] characters.
+/// Returns `None` when the trimmed content is empty.
+pub fn normalize_jig_prompt_hints(_raw: &str) -> Option<String> {
+    todo!("normalize CRLF -> LF, trim, and cap jig prompt-hints content to MAX_JIG_HINTS_CHARS")
 }
 
 /// Extracts YAML frontmatter `description:` (stripping surrounding quotes) or the first
