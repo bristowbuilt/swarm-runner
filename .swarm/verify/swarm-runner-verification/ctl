@@ -1140,6 +1140,85 @@ async function verify01CraftPlaybooks(state, _seed, evDir) {
     `cargo test exit=${qfRes.status}`
   );
 
+  // 7. Tier-3 role-discipline rules & project-agnostic hygiene (live render-prompt with empty SWARM_RUNNER_PACKS)
+  const specAuthLow = specAuthFormalOut.toLowerCase();
+  const revLow = reviewerStandardOut.toLowerCase();
+  record(
+    'tier3_role_discipline_concurrency_barrier',
+    specAuthFormalOut.includes('FOR UPDATE')
+      && specAuthFormalOut.includes('FOR SHARE')
+      && specAuthFormalOut.includes('pg_advisory_xact_lock')
+      && specAuthFormalOut.includes('CheckedContinuation')
+      && specAuthFormalOut.includes('URLProtocol')
+      && specAuthFormalOut.includes('tokio::sync::Barrier')
+      && specAuthFormalOut.includes('tokio::spawn')
+      && specAuthLow.includes('in-flight')
+      && specAuthLow.includes('idle')
+      && specAuthLow.includes('sequential')
+      && revLow.includes('in-flight')
+      && revLow.includes('rate limit')
+      && revLow.includes('sequential')
+      && revLow.includes('idle')
+      && revLow.includes('concurrency barrier'),
+    'Tier-3 spec-author and reviewer prompts require real concurrency barriers for in-flight cancels, rate limits, and DB/row locks'
+  );
+
+  record(
+    'tier3_role_discipline_reviewer_waiver_floor',
+    revLow.includes('never downgrade to non-blocking')
+      && reviewerStandardOut.includes('401')
+      && revLow.includes('single-flight')
+      && revLow.includes('sign-out')
+      && revLow.includes('visual board')
+      && revLow.includes('contradiction')
+      && reviewerStandardOut.includes('catch { return }')
+      && (revLow.includes('<=30') || revLow.includes('<= 30') || revLow.includes('≤30'))
+      && revLow.includes('block merge'),
+    'Tier-3 reviewer prompt enforces hard Never downgrade to non-blocking waiver floor and <=30-line merge block'
+  );
+
+  const coordLow = coordFormalOut.toLowerCase();
+  const bldLow = bldStdCheckOut.toLowerCase();
+  record(
+    'tier3_role_discipline_frozen_design_system_boundaries',
+    coordLow.includes('frozen design-system')
+      && coordLow.includes('ui-primitive')
+      && coordFormalOut.includes('owned_paths')
+      && coordLow.includes('unless')
+      && coordLow.includes('brief')
+      && bldLow.includes('never quietly extend a frozen design-system')
+      && bldLow.includes('ui-primitive')
+      && bldStdCheckOut.includes('@coordinator')
+      && bldStdCheckOut.includes('@advisor'),
+    'Tier-3 coordinator and builder prompts protect frozen design-system and shared UI-primitive packages'
+  );
+
+  const renderedRolePrompts = [
+    ['spec-author', specAuthFormalOut],
+    ['reviewer', reviewerStandardOut],
+    ['coordinator', coordFormalOut],
+    ['builder', bldStdCheckOut],
+    ['qa', qaStandardOut],
+    ['formal-verifier', fvFormalOut],
+    ['visual-critic', vcStdOut],
+    ['scout', scoutOut],
+    ['mechanic', mechOut],
+    ['helper', helperOut],
+  ];
+  const leakedRoles = renderedRolePrompts
+    .filter(([, text]) => {
+      const low = text.toLowerCase();
+      return low.includes('vortadesign') || low.includes('vorta');
+    })
+    .map(([role]) => role);
+  record(
+    'tier3_role_prompts_project_agnostic',
+    leakedRoles.length === 0,
+    leakedRoles.length === 0
+      ? `All ${renderedRolePrompts.length} rendered Tier-3 role prompts contain zero project-specific strings`
+      : `Project-specific strings leaked in: ${leakedRoles.join(', ')}`
+  );
+
   const passed = checks.every((c) => c.ok);
   const proof = {
     feature: '01-craft-playbooks',
@@ -1150,6 +1229,7 @@ async function verify01CraftPlaybooks(state, _seed, evDir) {
       tier1Snippet: t1Out.slice(0, 500),
       qaStandardHasVerificationLever: qaStandardOut.includes('Verification Lever'),
       scoutHasPlaybooks: scoutOut.includes('## Craft playbooks'),
+      rolePromptsCheckedProjectAgnostic: renderedRolePrompts.length,
     },
   };
   writeFileEnsure(path.join(outDir, 'render-prompt-proof.json'), JSON.stringify(proof, null, 2) + '\n');
@@ -1158,7 +1238,7 @@ async function verify01CraftPlaybooks(state, _seed, evDir) {
     passed,
     checks: checks.length,
     detail: passed
-      ? `All ${checks.length} craft playbook precedence, 3-preset/4-verifier-role routing, and QuickFix/Fast/Scout exclusion checks passed`
+      ? `All ${checks.length} craft playbook precedence, 3-preset/4-verifier-role routing, role-discipline rules, and QuickFix/Fast/Scout exclusion checks passed`
       : `Failed: ${checks.filter((c) => !c.ok).map((c) => c.name).join(', ')}`,
   };
 }
