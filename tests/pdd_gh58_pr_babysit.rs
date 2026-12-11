@@ -616,7 +616,7 @@ fn test_bot_noise_suppression_advisory_non_blocking_and_gating_bot_summary_edits
         .push(mk_check(11, "CodeRabbit", "in_progress", None));
     let step1 = apply_poll_observation(&state, &obs1);
     assert!(step1.baseline_suppressed);
-    assert!(step1.events.is_empty());
+    assert_eq!(step1.events, []);
     assert_eq!(step1.recommended_action, BabysitAction::ContinueWatching);
     state = step1.next_state;
 
@@ -693,7 +693,7 @@ fn test_bot_noise_suppression_advisory_non_blocking_and_gating_bot_summary_edits
         commit_sha: Some(head.to_owned()),
     });
     let step3 = apply_poll_observation(&state, &obs3);
-    assert!(step3.pending_gating_bots.is_empty());
+    assert_eq!(step3.pending_gating_bots, Vec::<String>::new());
     assert_eq!(step3.unresolved_blocking_threads, 0);
     assert_eq!(step3.recommended_action, BabysitAction::MarkReady);
     assert!(step3.events.iter().any(|e| matches!(
@@ -815,7 +815,7 @@ fn test_macroscope_gating_review_coderabbit_advisory_and_regular_comment_edit_su
         body: Some("Clean on latest head".to_owned()),
     });
     let step3 = apply_poll_observation(&step2.next_state, &obs3);
-    assert!(step3.pending_gating_bots.is_empty());
+    assert_eq!(step3.pending_gating_bots, Vec::<String>::new());
     assert_eq!(step3.recommended_action, BabysitAction::MarkReady);
     assert!(step3.events.iter().any(|e| matches!(
         e,
@@ -1611,7 +1611,7 @@ fn test_baseline_and_stale_state_preserve_actionable_recommendation() {
     let fresh = mk_base_state(PrBabysitMode::UntilReady, false);
     let step_fresh = apply_poll_observation(&fresh, &failing_obs);
     assert!(step_fresh.baseline_suppressed);
-    assert!(step_fresh.events.is_empty());
+    assert_eq!(step_fresh.events, []);
     assert_eq!(step_fresh.check_gate_status, CheckGateStatus::Failing);
     assert!(matches!(
         step_fresh.recommended_action,
@@ -1630,7 +1630,7 @@ fn test_baseline_and_stale_state_preserve_actionable_recommendation() {
     stale_obs.now_epoch_secs = 1_700_000_000 + STALE_STATE_SECONDS;
     let step_stale = apply_poll_observation(&stale, &stale_obs);
     assert!(step_stale.baseline_suppressed);
-    assert!(step_stale.events.is_empty());
+    assert_eq!(step_stale.events, []);
     assert!(matches!(
         step_stale.recommended_action,
         BabysitAction::DispatchFixRound {
@@ -2479,9 +2479,6 @@ async fn test_rebase_clean_pushes_new_head_and_conflict_escalates_without_force_
     let new_origin_main_sha = run_git(&adv_dir, &["rev-parse", "HEAD"]);
     run_git(&adv_dir, &["push", "-q", "origin", "main"]);
 
-    let user_head_before = run_git(&repo_dir, &["rev-parse", "HEAD"]);
-    let user_status_before = run_git(&repo_dir, &["status", "--porcelain"]);
-
     let hub = Arc::new(SwarmHub::open(home, Arc::new(RecordingExec::default())).unwrap());
     let reg = hub.register_repo(&repo_dir).unwrap();
     let store = AdvisorStore::open(&repo_dir).unwrap();
@@ -2516,39 +2513,44 @@ async fn test_rebase_clean_pushes_new_head_and_conflict_escalates_without_force_
     conflict_st.head_sha = old_conflict_sha.clone();
     store.upsert_pr_babysit_state(&conflict_st).unwrap();
 
+    // Capture user checkout baseline after Hub registration and AdvisorStore setup.
+    let user_head_before = run_git(&repo_dir, &["rev-parse", "HEAD"]);
+    let user_status_before = run_git(&repo_dir, &["status", "--porcelain"]);
+
     // Subcase A: Clean rebase -> rebased onto origin/main, pushed to origin, persisted head_sha updated!
     let clean_out = rebase_pr_babysit_branch(&hub, &reg.id, &clean_key)
         .await
         .expect("clean rebase");
-    match clean_out {
-        BabysitRebaseOutcome::RebasedAndPushed { new_head_sha } => {
-            assert_ne!(new_head_sha, old_clean_sha);
-            let remote_sha = run_git(
-                &bare_dir,
-                &["rev-parse", &format!("refs/heads/{clean_branch}")],
-            );
-            assert_eq!(remote_sha, new_head_sha);
-            // Verify origin/main is now an ancestor of the rebased branch.
-            let is_ancestor = Command::new("git")
-                .args([
-                    "merge-base",
-                    "--is-ancestor",
-                    &new_origin_main_sha,
-                    &new_head_sha,
-                ])
-                .current_dir(&bare_dir)
-                .status()
-                .unwrap()
-                .success();
-            assert!(
-                is_ancestor,
-                "rebased branch must include new origin/main commit"
-            );
+    assert!(
+        matches!(clean_out, BabysitRebaseOutcome::RebasedAndPushed { .. }),
+        "expected RebasedAndPushed, got {clean_out:?}"
+    );
+    if let BabysitRebaseOutcome::RebasedAndPushed { new_head_sha } = clean_out {
+        assert_ne!(new_head_sha, old_clean_sha);
+        let remote_sha = run_git(
+            &bare_dir,
+            &["rev-parse", &format!("refs/heads/{clean_branch}")],
+        );
+        assert_eq!(remote_sha, new_head_sha);
+        // Verify origin/main is now an ancestor of the rebased branch.
+        let is_ancestor = Command::new("git")
+            .args([
+                "merge-base",
+                "--is-ancestor",
+                &new_origin_main_sha,
+                &new_head_sha,
+            ])
+            .current_dir(&bare_dir)
+            .status()
+            .unwrap()
+            .success();
+        assert!(
+            is_ancestor,
+            "rebased branch must include new origin/main commit"
+        );
 
-            let reloaded = store.get_pr_babysit_state(&clean_key).unwrap().unwrap();
-            assert_eq!(reloaded.head_sha, new_head_sha);
-        }
-        other => panic!("expected RebasedAndPushed, got {other:?}"),
+        let reloaded = store.get_pr_babysit_state(&clean_key).unwrap().unwrap();
+        assert_eq!(reloaded.head_sha, new_head_sha);
     }
 
     // Subcase B: Real merge conflict -> escalates with AwaitingUser Decision Card, remote branch
@@ -2556,25 +2558,26 @@ async fn test_rebase_clean_pushes_new_head_and_conflict_escalates_without_force_
     let conflict_out = rebase_pr_babysit_branch(&hub, &reg.id, &conflict_key)
         .await
         .expect("conflict escalation");
-    match conflict_out {
-        BabysitRebaseOutcome::ConflictEscalated { escalation_id } => {
-            let esc = store
-                .get_escalation(&escalation_id)
-                .expect("escalation card must exist");
-            assert_eq!(esc.status, EscalationStatus::AwaitingUser);
-            let remote_sha = run_git(
-                &bare_dir,
-                &["rev-parse", &format!("refs/heads/{conflict_branch}")],
-            );
-            assert_eq!(
-                remote_sha, old_conflict_sha,
-                "conflict must NEVER force-push or alter remote branch"
-            );
-            let reloaded = store.get_pr_babysit_state(&conflict_key).unwrap().unwrap();
-            assert_eq!(reloaded.status, PrBabysitStatus::Blocked);
-            assert_eq!(reloaded.head_sha, old_conflict_sha);
-        }
-        other => panic!("expected ConflictEscalated, got {other:?}"),
+    assert!(
+        matches!(conflict_out, BabysitRebaseOutcome::ConflictEscalated { .. }),
+        "expected ConflictEscalated, got {conflict_out:?}"
+    );
+    if let BabysitRebaseOutcome::ConflictEscalated { escalation_id } = conflict_out {
+        let esc = store
+            .get_escalation(&escalation_id)
+            .expect("escalation card must exist");
+        assert_eq!(esc.status, EscalationStatus::AwaitingUser);
+        let remote_sha = run_git(
+            &bare_dir,
+            &["rev-parse", &format!("refs/heads/{conflict_branch}")],
+        );
+        assert_eq!(
+            remote_sha, old_conflict_sha,
+            "conflict must NEVER force-push or alter remote branch"
+        );
+        let reloaded = store.get_pr_babysit_state(&conflict_key).unwrap().unwrap();
+        assert_eq!(reloaded.status, PrBabysitStatus::Blocked);
+        assert_eq!(reloaded.head_sha, old_conflict_sha);
     }
 
     // User's primary checkout MUST remain byte-identical!
