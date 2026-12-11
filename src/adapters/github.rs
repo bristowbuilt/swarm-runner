@@ -26,6 +26,7 @@ use crate::core::github_scope::{
     format_repo_not_found_scope_error,
 };
 use crate::core::integrations::{TokenSource, is_valid_github_owner, is_valid_github_repo};
+use crate::core::pr_babysit::{PrReviewSignal, PrReviewThread};
 use crate::core::secrets::{mask_secret_value, redact_text_with_secrets};
 
 const GITHUB_API_VERSION: &str = "2022-11-28";
@@ -73,6 +74,22 @@ pub struct MergePrResult {
     pub merged: bool,
     pub sha: Option<String>,
     pub message: String,
+}
+
+/// Live PR metadata snapshot for PR babysitting (includes `base_sha` and `mergeable_state`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitHubPullBabysitSnapshot {
+    pub number: u64,
+    pub state: String,
+    pub draft: bool,
+    pub merged: bool,
+    pub mergeable_state: Option<String>,
+    pub head_ref: String,
+    pub head_sha: String,
+    pub base_ref: String,
+    pub base_sha: String,
+    pub author: String,
+    pub html_url: String,
 }
 
 /// Async GitHub REST v3 client targeting configurable `IntegrationEndpoints`.
@@ -467,10 +484,23 @@ impl GitHubClient {
     }
 
     pub async fn merge_pull(&self, o: &str, r: &str, inp: &MergePrInput) -> GhRes<MergePrResult> {
+        self.merge_pull_with_sha(o, r, inp, None).await
+    }
+
+    /// Merges a Pull Request, optionally pinning `sha` so GitHub rejects the merge if a concurrent
+    /// push moved `HEAD` between verification and merge.
+    pub async fn merge_pull_with_sha(
+        &self,
+        o: &str,
+        r: &str,
+        inp: &MergePrInput,
+        expected_head_sha: Option<&str>,
+    ) -> GhRes<MergePrResult> {
         validate_merge_pr(inp)?;
         let mut body = Map::from_iter([("merge_method".into(), json!(inp.method.as_str()))]);
         opt_insert(&mut body, "commit_title", inp.commit_title.as_deref());
         opt_insert(&mut body, "commit_message", inp.commit_message.as_deref());
+        opt_insert(&mut body, "sha", expected_head_sha);
         let s = format!("/pulls/{}/merge", inp.number);
         self.call(Method::PUT, o, r, &s, Some(Value::Object(body)))
             .await
@@ -508,6 +538,404 @@ impl GitHubClient {
         Ok(())
     }
 
+    /// Fetches live PR details including `base.sha` and `mergeable_state` for babysitting.
+    pub async fn get_pull_babysit_snapshot(
+        &self,
+        o: &str,
+        r: &str,
+        num: u64,
+    ) -> GhRes<GitHubPullBabysitSnapshot> {
+        ensure_pos("pull request number", num)?;
+        let val = self
+            .req(Method::GET, o, r, &format!("/pulls/{num}"), None)
+            .await?;
+        let str_at = |obj: &Value, k: &str| {
+            obj.get(k)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let head = val.get("head").unwrap_or(&Value::Null);
+        let base = val.get("base").unwrap_or(&Value::Null);
+        let author = val
+            .get("user")
+            .and_then(|u| u.get("login"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_owned();
+        Ok(GitHubPullBabysitSnapshot {
+            number: val.get("number").and_then(Value::as_u64).unwrap_or(num),
+            state: str_at(&val, "state"),
+            draft: val.get("draft").and_then(Value::as_bool).unwrap_or(false),
+            merged: val.get("merged").and_then(Value::as_bool).unwrap_or(false),
+            mergeable_state: val
+                .get("mergeable_state")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
+            head_ref: str_at(head, "ref"),
+            head_sha: str_at(head, "sha"),
+            base_ref: str_at(base, "ref"),
+            base_sha: str_at(base, "sha"),
+            author,
+            html_url: str_at(&val, "html_url"),
+        })
+    }
+
+    /// Fetches PR reviews including `commit_id` for gating review-bot completion tracking.
+    pub async fn list_pull_review_signals(
+        &self,
+        o: &str,
+        r: &str,
+        num: u64,
+    ) -> GhRes<Vec<PrReviewSignal>> {
+        ensure_pos("pull request number", num)?;
+        let val = self
+            .req(
+                Method::GET,
+                o,
+                r,
+                &format!("/pulls/{num}/reviews?per_page=100"),
+                None,
+            )
+            .await?;
+        let Value::Array(items) = val else {
+            return Ok(Vec::new());
+        };
+        Ok(items
+            .into_iter()
+            .map(|item| PrReviewSignal {
+                id: item.get("id").and_then(Value::as_u64).unwrap_or(0),
+                author: item
+                    .get("user")
+                    .and_then(|u| u.get("login"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned(),
+                state: item
+                    .get("state")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                commit_sha: item
+                    .get("commit_id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                body: item
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+            })
+            .collect())
+    }
+
+    /// Fetches PR review threads with real `isResolved` status via GitHub GraphQL
+    /// (`pullRequest.reviewThreads(last: 100)`). Falls back to REST `/pulls/{num}/comments`
+    /// ONLY when `/graphql` returns 404 (e.g. REST-only mock server); transient/auth errors
+    /// always propagate fail-closed.
+    pub async fn list_pull_review_threads(
+        &self,
+        o: &str,
+        r: &str,
+        num: u64,
+    ) -> GhRes<Vec<PrReviewThread>> {
+        ensure_pos("pull request number", num)?;
+        if !is_valid_github_owner(o) || !is_valid_github_repo(r) {
+            return Err(GitHubError::InvalidInput(format!("invalid repo '{o}/{r}'")));
+        }
+        match self.fetch_review_threads_graphql(o, r, num).await {
+            Ok(threads) => Ok(threads),
+            Err(GitHubError::NotFound(_)) => self.fetch_review_threads_rest(o, r, num).await,
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn fetch_review_threads_graphql(
+        &self,
+        o: &str,
+        r: &str,
+        num: u64,
+    ) -> GhRes<Vec<PrReviewThread>> {
+        const QUERY: &str = "query($owner: String!, $repo: String!, $number: Int!) {
+            repository(owner: $owner, name: $repo) {
+                pullRequest(number: $number) {
+                    reviewThreads(last: 100) {
+                        nodes {
+                            id
+                            isResolved
+                            path
+                            line
+                            originalLine
+                            comments(first: 1) {
+                                nodes {
+                                    author { login }
+                                    body
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }";
+        let url = format!("{}/graphql", self.base_url);
+        let resp = self
+            .http
+            .post(url)
+            .header(header::AUTHORIZATION, format!("Bearer {}", self.token))
+            .header(header::ACCEPT, GITHUB_ACCEPT)
+            .header(header::USER_AGENT, GITHUB_USER_AGENT)
+            .json(&json!({
+                "query": QUERY,
+                "variables": { "owner": o, "repo": r, "number": num }
+            }))
+            .send()
+            .await
+            .map_err(|e| GitHubError::Transport(self.scrub(&e.to_string())))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| GitHubError::Transport(self.scrub(&e.to_string())))?;
+        if !status.is_success() {
+            let safe = self.scrub(&extract_error_message(&text));
+            return Err(match status {
+                StatusCode::UNAUTHORIZED => GitHubError::Unauthorized(safe),
+                StatusCode::FORBIDDEN => GitHubError::Forbidden(safe),
+                StatusCode::NOT_FOUND => GitHubError::NotFound(safe),
+                _ => GitHubError::Upstream {
+                    status: status.as_u16(),
+                    message: safe,
+                },
+            });
+        }
+        let val: Value = serde_json::from_str(&text)
+            .map_err(|e| GitHubError::Parse(self.scrub(&e.to_string())))?;
+        if let Some(errs) = val.get("errors").and_then(Value::as_array)
+            && !errs.is_empty()
+        {
+            let msg = errs
+                .first()
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .unwrap_or("GraphQL error");
+            return Err(GitHubError::Upstream {
+                status: 200,
+                message: self.scrub(msg),
+            });
+        }
+        let Some(nodes) = val
+            .get("data")
+            .and_then(|d| d.get("repository"))
+            .and_then(|rp| rp.get("pullRequest"))
+            .and_then(|pr| pr.get("reviewThreads"))
+            .and_then(|rt| rt.get("nodes"))
+            .and_then(Value::as_array)
+        else {
+            return Err(GitHubError::Parse(
+                "missing data.repository.pullRequest.reviewThreads.nodes".to_owned(),
+            ));
+        };
+        Ok(nodes.iter().map(parse_graphql_review_thread).collect())
+    }
+
+    async fn fetch_review_threads_rest(
+        &self,
+        o: &str,
+        r: &str,
+        num: u64,
+    ) -> GhRes<Vec<PrReviewThread>> {
+        let val = self
+            .req(
+                Method::GET,
+                o,
+                r,
+                &format!("/pulls/{num}/comments?per_page=100"),
+                None,
+            )
+            .await?;
+        let Value::Array(items) = val else {
+            return Err(GitHubError::Parse(
+                "expected JSON array for pull review comments".to_owned(),
+            ));
+        };
+        Ok(items
+            .into_iter()
+            .filter(|item| item.get("in_reply_to_id").is_none_or(Value::is_null))
+            .map(|item| {
+                let id = item
+                    .get("id")
+                    .and_then(Value::as_u64)
+                    .map_or_else(String::new, |n| n.to_string());
+                let line = item
+                    .get("line")
+                    .or_else(|| item.get("original_line"))
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok());
+                PrReviewThread {
+                    id,
+                    is_resolved: item
+                        .get("is_resolved")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    author: item
+                        .get("user")
+                        .and_then(|u| u.get("login"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown")
+                        .to_owned(),
+                    path: item
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned),
+                    line,
+                    body: item
+                        .get("body")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                }
+            })
+            .collect())
+    }
+
+    /// Fetches required status check names from base-branch rulesets and classic branch protection.
+    /// Treats 403/404 as "no protection configured" (empty), while propagating transient/auth errors
+    /// (5xx, 429, 401, transport) fail-closed.
+    pub async fn list_required_status_checks(
+        &self,
+        o: &str,
+        r: &str,
+        base_branch: &str,
+    ) -> GhRes<Vec<String>> {
+        let base = base_branch.trim();
+        if base.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut checks = std::collections::BTreeSet::new();
+        match self
+            .req(Method::GET, o, r, &format!("/rules/branches/{base}"), None)
+            .await
+        {
+            Ok(Value::Array(rules)) => {
+                for rule in rules {
+                    if rule.get("type").and_then(Value::as_str) == Some("required_status_checks")
+                        && let Some(arr) = rule
+                            .get("parameters")
+                            .and_then(|p| p.get("required_status_checks"))
+                            .and_then(Value::as_array)
+                    {
+                        for item in arr {
+                            if let Some(ctx) = item.get("context").and_then(Value::as_str)
+                                && !ctx.trim().is_empty()
+                            {
+                                checks.insert(ctx.trim().to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(_) | Err(GitHubError::NotFound(_) | GitHubError::Forbidden(_)) => {}
+            Err(err) => return Err(err),
+        }
+        match self
+            .req(
+                Method::GET,
+                o,
+                r,
+                &format!("/branches/{base}/protection/required_status_checks"),
+                None,
+            )
+            .await
+        {
+            Ok(prot) => {
+                if let Some(arr) = prot.get("contexts").and_then(Value::as_array) {
+                    for ctx in arr.iter().filter_map(Value::as_str) {
+                        if !ctx.trim().is_empty() {
+                            checks.insert(ctx.trim().to_owned());
+                        }
+                    }
+                }
+                if let Some(arr) = prot.get("checks").and_then(Value::as_array) {
+                    for item in arr {
+                        if let Some(ctx) = item.get("context").and_then(Value::as_str)
+                            && !ctx.trim().is_empty()
+                        {
+                            checks.insert(ctx.trim().to_owned());
+                        }
+                    }
+                }
+            }
+            Err(GitHubError::NotFound(_) | GitHubError::Forbidden(_)) => {}
+            Err(err) => return Err(err),
+        }
+        Ok(checks.into_iter().collect())
+    }
+
+    /// Lists files changed between `base_old` and `base_new` via REST compare endpoint.
+    pub async fn compare_changed_files(
+        &self,
+        o: &str,
+        r: &str,
+        base_old: &str,
+        base_new: &str,
+    ) -> GhRes<Vec<String>> {
+        let (old, new) = (base_old.trim(), base_new.trim());
+        if old.is_empty() || new.is_empty() || old == new {
+            return Ok(Vec::new());
+        }
+        let val = self
+            .req(Method::GET, o, r, &format!("/compare/{old}...{new}"), None)
+            .await?;
+        let files = val
+            .get("files")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|f| f.get("filename").and_then(Value::as_str))
+                    .map(ToOwned::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(files)
+    }
+
+    /// Fetches scrubbed plain-text logs for a GitHub Actions job (capped to last 32 KiB).
+    pub async fn get_job_logs(&self, o: &str, r: &str, job_id: u64) -> GhRes<String> {
+        ensure_pos("job id", job_id)?;
+        if !is_valid_github_owner(o) || !is_valid_github_repo(r) {
+            return Err(GitHubError::InvalidInput(format!("invalid repo '{o}/{r}'")));
+        }
+        let resp = self
+            .send_raw(
+                Method::GET,
+                o,
+                r,
+                &format!("/actions/jobs/{job_id}/logs"),
+                None,
+            )
+            .await?;
+        if !resp.status().is_success() {
+            return Err(GitHubError::Upstream {
+                status: resp.status().as_u16(),
+                message: format!("failed to fetch job {job_id} logs"),
+            });
+        }
+        let raw = resp
+            .text()
+            .await
+            .map_err(|e| GitHubError::Transport(self.scrub(&e.to_string())))?;
+        let safe = self.scrub(&raw);
+        let max_bytes = 32 * 1024;
+        if safe.len() <= max_bytes {
+            Ok(safe)
+        } else {
+            let mut start = safe.len() - max_bytes;
+            while start < safe.len() && !safe.is_char_boundary(start) {
+                start += 1;
+            }
+            Ok(safe[start..].to_owned())
+        }
+    }
+
     /// Probes the resolved token's repository capabilities (read repo, read/write issues,
     /// push / `Contents: write`, and open PR / `Pull requests: write`) without mutating state.
     pub async fn probe_repo_permissions(&self, o: &str, r: &str) -> GitHubRepoProbeResult {
@@ -521,6 +949,48 @@ impl GitHubClient {
             repo: r,
         };
         probe_repo_permissions_http(&self.http, &target).await
+    }
+}
+
+fn parse_graphql_review_thread(node: &Value) -> PrReviewThread {
+    let first_comment = node
+        .get("comments")
+        .and_then(|c| c.get("nodes"))
+        .and_then(Value::as_array)
+        .and_then(|a| a.first());
+    let author = first_comment
+        .and_then(|c| c.get("author"))
+        .and_then(|a| a.get("login"))
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_owned();
+    let body = first_comment
+        .and_then(|c| c.get("body"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let line = node
+        .get("line")
+        .or_else(|| node.get("originalLine"))
+        .and_then(Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    PrReviewThread {
+        id: node
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        is_resolved: node
+            .get("isResolved")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        author,
+        path: node
+            .get("path")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        line,
+        body,
     }
 }
 

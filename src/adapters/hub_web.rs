@@ -30,7 +30,7 @@ use crate::adapters::remote_auth::{RemoteAuthError, now_epoch_secs};
 use crate::adapters::secrets::SecretsError;
 use crate::adapters::ui_override::{hub_page_route, ui_dir_from_env};
 use crate::adapters::update::UpdateChecker;
-use crate::adapters::{hub_github, hub_linear, hub_system};
+use crate::adapters::{hub_github, hub_linear, hub_pr_babysit, hub_system};
 use crate::core::advisor::InterviewAnswer;
 use crate::core::remote_auth::{
     DEFAULT_SESSION_MAX_AGE_SECS, RemoteAuthDecision, authorize_remote_request,
@@ -142,11 +142,13 @@ pub fn build_hub_router_with_updater<E: TurnExecutor + 'static>(
     let update_rt = Router::new()
         .route("/api/update-check", get(get_update_check))
         .with_state(updater);
+    spawn_startup_babysit_resume(&hub);
     main_router
         .merge(build_escalation_router(Arc::clone(&hub)))
         .merge(hub_web_mechanic::build_mechanic_router(Arc::clone(&hub)))
         .merge(build_integrations_router(Arc::clone(&hub)))
         .merge(hub_github::build_github_router(Arc::clone(&hub)))
+        .merge(hub_pr_babysit::build_pr_babysit_router(Arc::clone(&hub)))
         .merge(hub_linear::build_linear_router(Arc::clone(&hub)))
         .merge(hub_system::build_system_router(Arc::clone(&hub)))
         .merge(update_rt)
@@ -154,6 +156,22 @@ pub fn build_hub_router_with_updater<E: TurnExecutor + 'static>(
             hub,
             remote_auth_and_host_guard::<E>,
         ))
+}
+
+fn spawn_startup_babysit_resume<E: TurnExecutor + 'static>(hub: &Arc<SwarmHub<E>>) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let resume_hub = Arc::clone(hub);
+        handle.spawn(async move {
+            if let Err(err) =
+                crate::adapters::hub::lifecycle::pr_babysit::resume_active_pr_babysitters(
+                    &resume_hub,
+                )
+                .await
+            {
+                tracing::warn!(%err, "failed to resume active PR babysitters on Hub startup");
+            }
+        });
+    }
 }
 
 fn is_loopback_host(host: &str) -> bool {

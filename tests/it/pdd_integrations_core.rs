@@ -79,6 +79,7 @@ fn mk_gh(owner: &str, repo: &str, branch: Option<&str>) -> GitHubRepoBinding {
         draft_pr_default: true,
         base_branch: branch.map(ToOwned::to_owned),
         auto_detected: false,
+        ..Default::default()
     }
 }
 

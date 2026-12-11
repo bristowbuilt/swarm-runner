@@ -20,6 +20,7 @@ pub mod packs;
 pub mod path_overlap;
 pub mod pdd;
 pub mod policy;
+pub mod pr_babysit;
 pub mod providers;
 pub mod qa;
 pub mod reasoning;

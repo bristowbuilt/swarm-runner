@@ -49,6 +49,7 @@ fn base_github_binding(base_branch: Option<String>) -> GitHubRepoBinding {
         draft_pr_default: false,
         base_branch,
         auto_detected: false,
+        ..Default::default()
     }
 }
 

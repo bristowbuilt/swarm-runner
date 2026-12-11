@@ -495,6 +495,7 @@ fn save_gh_binding(repo_dir: &Path, pr_per_swarm: bool, base_branch: Option<&str
                 draft_pr_default: true,
                 base_branch: base_branch.map(str::to_owned),
                 auto_detected: false,
+                ..Default::default()
             }),
             linear: None,
         })

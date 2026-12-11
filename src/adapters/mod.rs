@@ -11,6 +11,7 @@ pub(crate) mod hub_assembly;
 pub mod hub_github;
 pub mod hub_integrations;
 pub mod hub_linear;
+pub mod hub_pr_babysit;
 pub mod hub_system;
 pub mod hub_web;
 pub mod impact;
