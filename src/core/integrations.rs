@@ -89,6 +89,23 @@ pub struct GitHubRepoBinding {
     pub babysit_merge_method: GitHubMergeMethod,
 }
 
+impl Default for GitHubRepoBinding {
+    fn default() -> Self {
+        Self {
+            owner: String::new(),
+            repo: String::new(),
+            pr_per_swarm: false,
+            draft_pr_default: false,
+            base_branch: None,
+            auto_detected: false,
+            babysit_pr: PrBabysitMode::Off,
+            babysit_max_fix_rounds: DEFAULT_BABYSIT_MAX_FIX_ROUNDS,
+            babysit_auto_merge: false,
+            babysit_merge_method: GitHubMergeMethod::Squash,
+        }
+    }
+}
+
 /// Returns `true` only when both `babysit_pr == PrBabysitMode::AutoMerge` and the
 /// explicit `babysit_auto_merge` opt-in boolean is enabled.
 #[allow(

@@ -1075,6 +1075,7 @@ async fn inv6_consented_fallback_completion_pushes_exact_run_commits_and_opens_p
                 draft_pr_default: true,
                 base_branch: Some("main".to_owned()),
                 auto_detected: false,
+                ..Default::default()
             }),
             linear: None,
         })
@@ -1239,6 +1240,7 @@ async fn inv7_unsafe_fallback_head_refuses_push_and_fails_loudly_with_decision_c
                 draft_pr_default: true,
                 base_branch: Some("main".to_owned()),
                 auto_detected: false,
+                ..Default::default()
             }),
             linear: None,
         })

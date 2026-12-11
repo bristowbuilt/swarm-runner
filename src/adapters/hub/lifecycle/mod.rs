@@ -3,6 +3,7 @@ mod campaign_append;
 mod escalations;
 pub mod github_pr;
 mod linear_sync;
+pub mod pr_babysit;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1383,6 +1384,7 @@ mod tests {
                     draft_pr_default: true,
                     base_branch: Some("main".into()),
                     auto_detected: false,
+                    ..Default::default()
                 }),
                 linear: None,
             })

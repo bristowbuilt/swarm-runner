@@ -30,7 +30,7 @@ use crate::adapters::remote_auth::{RemoteAuthError, now_epoch_secs};
 use crate::adapters::secrets::SecretsError;
 use crate::adapters::ui_override::{hub_page_route, ui_dir_from_env};
 use crate::adapters::update::UpdateChecker;
-use crate::adapters::{hub_github, hub_linear, hub_system};
+use crate::adapters::{hub_github, hub_linear, hub_pr_babysit, hub_system};
 use crate::core::advisor::InterviewAnswer;
 use crate::core::remote_auth::{
     DEFAULT_SESSION_MAX_AGE_SECS, RemoteAuthDecision, authorize_remote_request,
@@ -147,6 +147,7 @@ pub fn build_hub_router_with_updater<E: TurnExecutor + 'static>(
         .merge(hub_web_mechanic::build_mechanic_router(Arc::clone(&hub)))
         .merge(build_integrations_router(Arc::clone(&hub)))
         .merge(hub_github::build_github_router(Arc::clone(&hub)))
+        .merge(hub_pr_babysit::build_pr_babysit_router(Arc::clone(&hub)))
         .merge(hub_linear::build_linear_router(Arc::clone(&hub)))
         .merge(hub_system::build_system_router(Arc::clone(&hub)))
         .merge(update_rt)

@@ -780,6 +780,7 @@ mod tests {
                     draft_pr_default: true,
                     base_branch: Some("main".into()),
                     auto_detected: false,
+                    ..Default::default()
                 }),
                 linear: None,
             })
@@ -960,6 +961,7 @@ mod tests {
                     draft_pr_default: true,
                     base_branch: Some("main".into()),
                     auto_detected: false,
+                    ..Default::default()
                 }),
                 linear: None,
             })
@@ -1310,6 +1312,7 @@ mod tests {
                     draft_pr_default: true,
                     base_branch: Some("main".into()),
                     auto_detected: false,
+                    ..Default::default()
                 }),
                 linear: None,
             })
@@ -1370,6 +1373,7 @@ mod tests {
             draft_pr_default: true,
             base_branch: base.map(str::to_owned),
             auto_detected: false,
+            ..Default::default()
         };
         assert_eq!(effective_base_branch(&mk(None)), "main");
         assert_eq!(effective_base_branch(&mk(Some(""))), "main");

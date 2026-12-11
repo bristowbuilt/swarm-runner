@@ -603,8 +603,10 @@ pub fn record_fix_round_dispatched(_state: &PrBabysitState) -> Result<PrBabysitS
     todo!("GH #58: increment fix_rounds_used with strict budget cap")
 }
 
-/// Scrubs all known secrets and common embedded token patterns (`ghp_*`, `github_pat_*`, `gho_*`,
-/// `ghu_*`, `ghs_*`, `sk-*`, `Bearer ...`, `x-access-token:...@`) from outbound PR comments/notices.
+/// Scrubs all known secrets (delegating to `crate::core::secrets::redact_text_with_secrets`,
+/// never duplicating its matching loop) and common embedded token patterns (`ghp_*`,
+/// `github_pat_*`, `gho_*`, `ghu_*`, `ghs_*`, `sk-*`, `Bearer ...`, `x-access-token:...@`)
+/// from outbound PR comments/notices.
 #[allow(
     clippy::todo,
     reason = "PDD spec outline awaiting builder-t1 implementation"
@@ -638,9 +640,15 @@ pub fn is_state_stale(_state: &PrBabysitState, _now_epoch_secs: i64) -> bool {
 }
 
 /// Pure stateful event-diff transition for one PR poll cycle.
-/// Enforces baseline suppression on fresh/stale state, deduplication across short restarts,
-/// two-poll check debounce, bot/noise discipline, base-overlap alerting, and bounded action selection
-/// without double-counting `fix_rounds_used`.
+/// Enforces:
+/// - Baseline event suppression on fresh/stale (`>= 6h`) state while STILL computing
+///   `recommended_action` from the live current state (never swallowing an already-failing check).
+/// - Per-`head_sha` deduplication across short restarts (`< 6h`) so a new push to a new `head_sha`
+///   re-emits `CheckFailed` and advances fix rounds while handled failures on the same head never replay.
+/// - Two-poll check stability debounce using `state.last_snapshot` (fresh and head-change polls
+///   start in `Debouncing`, never `Green`).
+/// - Bot/noise discipline, base-overlap alerting, per-mode/terminal outcomes, and bounded action
+///   selection without double-counting `fix_rounds_used`.
 #[allow(
     clippy::todo,
     reason = "PDD spec outline awaiting builder-t1 implementation"
