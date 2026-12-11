@@ -561,10 +561,14 @@ fn inv_sj3_select_jigs_for_diff_concrete_and_proptest() {
         ),
         sub_only
     );
-    assert!(
-        select_jigs_for_diff(&sub_only, Some(&["server-docs/readme.md".to_owned()])).is_empty()
+    assert_eq!(
+        select_jigs_for_diff(&sub_only, Some(&["server-docs/readme.md".to_owned()])),
+        Vec::<JigSpec>::new()
     );
-    assert!(select_jigs_for_diff(&sub_only, Some(&["README.md".to_owned()])).is_empty());
+    assert_eq!(
+        select_jigs_for_diff(&sub_only, Some(&["README.md".to_owned()])),
+        Vec::<JigSpec>::new()
+    );
 
     // 3. Traditional single-package root-only config always runs on any non-empty diff.
     let root_only = vec![JigSpec::root("rust")];
@@ -619,12 +623,12 @@ fn inv_sj3_select_jigs_for_diff_concrete_and_proptest() {
                     cursor += 1;
                 }
 
-                let Some(files) = changed.as_deref().filter(|f| !f.is_empty()) else {
+                let Some(changed_slice) = changed.as_deref().filter(|f| !f.is_empty()) else {
                     prop_assert_eq!(selected, jigs);
                     return Ok(());
                 };
 
-                let norm_files: Vec<String> = files
+                let norm_files: Vec<String> = changed_slice
                     .iter()
                     .map(|f| {
                         let s = f.replace('\\', "/");
