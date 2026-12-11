@@ -7,6 +7,19 @@ base=""
 mode="${SWARM_CHECK_MODE:-full}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    -h|--help)
+      cat <<'EOF'
+usage: check [--mode fast|full] [--base <sha>] <dir>
+
+TypeScript jig commands (run in <dir>, auto-detecting bun/pnpm/yarn/npm):
+  fast: <pm> run typecheck | <pm> run type-check | tsc --noEmit (if tsconfig.json exists)
+        <pm> run lint (if script exists, in parallel with typecheck)
+  full: fast steps plus:
+        <pm> run test (if script exists)
+        <pm> run build (if script exists)
+EOF
+      exit 0
+      ;;
     --base)
       if [ "$#" -lt 2 ]; then
         echo "usage: check [--mode fast|full] [--base <sha>] <dir>"
@@ -141,6 +154,7 @@ failed=""
 run_step() {
   label="$1"
   shift
+  echo "+ ${label}"
   if ! out=$(cd "$dir" && CI=true "$@" 2>&1 </dev/null); then
     echo "typescript jig: ${label} failed:"
     printf '%s\n' "$out" | tail -n 40
@@ -156,19 +170,28 @@ tc_label=""
 tc_pid=""
 if has_pkg_script "typecheck"; then
   tc_label="${pm} run typecheck"
+  echo "+ ${tc_label}"
   (cd "$dir" && CI=true "$pm" run typecheck >"$tmp_dir/tc.out" 2>&1 </dev/null) &
   tc_pid=$!
 elif has_pkg_script "type-check"; then
   tc_label="${pm} run type-check"
+  echo "+ ${tc_label}"
   (cd "$dir" && CI=true "$pm" run type-check >"$tmp_dir/tc.out" 2>&1 </dev/null) &
   tc_pid=$!
 elif [ -f "$dir/tsconfig.json" ]; then
   if [ -x "$dir/node_modules/.bin/tsc" ]; then
     tc_label="tsc --noEmit"
+    echo "+ ${tc_label}"
     (cd "$dir" && CI=true "$dir/node_modules/.bin/tsc" --noEmit >"$tmp_dir/tc.out" 2>&1 </dev/null) &
+    tc_pid=$!
+  elif [ -x "$dir/../node_modules/.bin/tsc" ]; then
+    tc_label="tsc --noEmit"
+    echo "+ ${tc_label}"
+    (cd "$dir" && CI=true "$dir/../node_modules/.bin/tsc" --noEmit >"$tmp_dir/tc.out" 2>&1 </dev/null) &
     tc_pid=$!
   elif command -v tsc >/dev/null 2>&1; then
     tc_label="tsc --noEmit"
+    echo "+ ${tc_label}"
     (cd "$dir" && CI=true tsc --noEmit >"$tmp_dir/tc.out" 2>&1 </dev/null) &
     tc_pid=$!
   fi
@@ -176,6 +199,7 @@ fi
 
 lint_pid=""
 if has_pkg_script "lint"; then
+  echo "+ ${pm} run lint"
   (cd "$dir" && CI=true "$pm" run lint >"$tmp_dir/lint.out" 2>&1 </dev/null) &
   lint_pid=$!
 fi

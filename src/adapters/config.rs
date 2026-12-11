@@ -175,6 +175,11 @@ pub fn load_or_detect_project_config(target: &Path) -> Result<ProjectConfig, Con
                     path: path.clone(),
                     source: Box::new(source),
                 })?;
+            for jig in &cfg.project.jigs {
+                jig.validate().map_err(|err| ConfigError::Invalid {
+                    reason: err.to_string(),
+                })?;
+            }
             if cfg.project.jigs.is_empty() {
                 cfg.project.jigs = detect_jigs(target);
             }
@@ -318,6 +323,32 @@ fn read_models_toml(path: &Path) -> Result<ModelsConfig, ConfigError> {
     Ok(cfg)
 }
 
+const DETECT_JIGS_EXCLUDED_DIRS: &[&str] = &[
+    "target",
+    "node_modules",
+    "dist",
+    "build",
+    "vendor",
+    "venv",
+    "__pycache__",
+];
+
+fn detect_manifests_in_dir(dir: &Path, rel_dir: Option<&str>, jigs: &mut Vec<JigSpec>) {
+    let push_kind = |kind: &str, jigs: &mut Vec<JigSpec>| match rel_dir {
+        Some(sub) => jigs.push(JigSpec::in_dir(kind, sub)),
+        None => jigs.push(JigSpec::root(kind)),
+    };
+    if dir.join("Cargo.toml").is_file() {
+        push_kind("rust", jigs);
+    }
+    if dir.join("package.json").is_file() {
+        push_kind("typescript", jigs);
+    }
+    if dir.join("pyproject.toml").is_file() || dir.join("requirements.txt").is_file() {
+        push_kind("python", jigs);
+    }
+}
+
 /// Fast manifest-based jig auto-detection (root and 1-level-down sub-packages).
 ///
 /// Returns root jigs first (`rust`, `typescript`, `python`), followed by 1-level-down
@@ -326,15 +357,32 @@ fn read_models_toml(path: &Path) -> Result<ModelsConfig, ConfigError> {
 /// (`target`, `node_modules`, `dist`, `build`, `vendor`, `venv`, `__pycache__`).
 pub fn detect_jigs(target: &Path) -> Vec<JigSpec> {
     let mut jigs = Vec::new();
-    if target.join("Cargo.toml").is_file() {
-        jigs.push(JigSpec::root("rust"));
+    detect_manifests_in_dir(target, None, &mut jigs);
+
+    let Ok(entries) = fs::read_dir(target) else {
+        return jigs;
+    };
+    let mut subdirs: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let file_type = entry.file_type().ok()?;
+            if !file_type.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().into_string().ok()?;
+            if name.starts_with('.') || DETECT_JIGS_EXCLUDED_DIRS.contains(&name.as_str()) {
+                return None;
+            }
+            Some(name)
+        })
+        .collect();
+    subdirs.sort();
+
+    for subdir in subdirs {
+        let sub_path = target.join(&subdir);
+        detect_manifests_in_dir(&sub_path, Some(&subdir), &mut jigs);
     }
-    if target.join("package.json").is_file() {
-        jigs.push(JigSpec::root("typescript"));
-    }
-    if target.join("pyproject.toml").is_file() || target.join("requirements.txt").is_file() {
-        jigs.push(JigSpec::root("python"));
-    }
+
     jigs
 }
 

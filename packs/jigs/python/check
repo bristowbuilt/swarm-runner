@@ -7,6 +7,19 @@ base=""
 mode="${SWARM_CHECK_MODE:-full}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    -h|--help)
+      cat <<'EOF'
+usage: check [--mode fast|full] [--base <sha>] <dir>
+
+Python jig commands (run in <dir>):
+  fast: ruff check . (when installed)
+        mypy . / pyright (when installed or configured)
+        python -m compileall -q . (fallback if no linter/typechecker ran)
+  full: fast steps plus:
+        pytest -q (when installed)
+EOF
+      exit 0
+      ;;
     --base)
       if [ "$#" -lt 2 ]; then
         echo "usage: check [--mode fast|full] [--base <sha>] <dir>"
@@ -102,21 +115,32 @@ run_py_tool() {
 
   out=""
   rc=127
+  cmd_desc=""
 
   if [ -n "$venv_bin" ] && [ -x "$venv_bin/$tool" ]; then
+    cmd_desc="${tool}${*:+ $*}"
     out=$(cd "$dir" && "$venv_bin/$tool" "$@" 2>&1 </dev/null)
     rc=$?
   elif command -v "$tool" >/dev/null 2>&1; then
+    cmd_desc="${tool}${*:+ $*}"
     out=$(cd "$dir" && "$tool" "$@" 2>&1 </dev/null)
     rc=$?
   elif [ -n "$py_bin" ] && "$py_bin" -m "$tool" --version >/dev/null 2>&1; then
+    cmd_desc="python -m ${tool}${*:+ $*}"
     out=$(cd "$dir" && "$py_bin" -m "$tool" "$@" 2>&1 </dev/null)
     rc=$?
   elif [ -n "$has_uv" ] && [ -f "$dir/uv.lock" ] && (cd "$dir" && uv run --offline --no-sync -- "$tool" --version >/dev/null 2>&1); then
+    cmd_desc="uv run --offline --no-sync -- ${tool}${*:+ $*}"
     out=$(cd "$dir" && uv run --offline --no-sync -- "$tool" "$@" 2>&1 </dev/null)
     rc=$?
   else
     return 127
+  fi
+
+  if [ -n "${cmd_log:-}" ]; then
+    printf '+ %s\n' "$cmd_desc" >>"$cmd_log"
+  else
+    printf '+ %s\n' "$cmd_desc"
   fi
 
   ran_any=1
@@ -138,6 +162,7 @@ tmp_dir=$(mktemp -d 2>/dev/null || mktemp -d -t swarm_py_jig)
 trap 'rm -rf "$tmp_dir"' EXIT
 
 (
+  cmd_log="$tmp_dir/ruff.cmd"
   run_py_tool "ruff" "0" check . >"$tmp_dir/ruff.out" 2>&1
   rc=$?
   echo "$rc" >"$tmp_dir/ruff.rc"
@@ -145,6 +170,7 @@ trap 'rm -rf "$tmp_dir"' EXIT
 ruff_pid=$!
 
 (
+  cmd_log="$tmp_dir/type.cmd"
   has_mypy_cfg=""
   if [ -f "$dir/mypy.ini" ] || [ -f "$dir/.mypy.ini" ] || { [ -f "$dir/pyproject.toml" ] && grep -Eq '\[tool\.mypy' "$dir/pyproject.toml"; }; then
     has_mypy_cfg="1"
@@ -183,6 +209,13 @@ type_pid=$!
 wait "$ruff_pid"
 wait "$type_pid"
 
+if [ -s "$tmp_dir/ruff.cmd" ]; then
+  cat "$tmp_dir/ruff.cmd"
+fi
+if [ -s "$tmp_dir/type.cmd" ]; then
+  cat "$tmp_dir/type.cmd"
+fi
+
 rc_ruff=$(cat "$tmp_dir/ruff.rc" 2>/dev/null || echo 127)
 if [ "$rc_ruff" -eq 127 ] && { [ -f "$dir/ruff.toml" ] || [ -f "$dir/.ruff.toml" ]; }; then
   echo "python jig: ruff config present but ruff is not installed"
@@ -218,6 +251,7 @@ fi
 
 # 4. Fallback syntax check via stdlib compileall if no higher-level tool ran
 if [ -z "$ran_any" ] && [ -n "$py_bin" ]; then
+  echo "+ python -m compileall -q ."
   if ! out=$(cd "$dir" && "$py_bin" -m compileall -q -x '(^|/)(\.venv|venv|\.git|__pycache__)(/|$)' . 2>&1 </dev/null); then
     echo "python jig: python compileall syntax check failed:"
     printf '%s\n' "$out" | tail -n 40

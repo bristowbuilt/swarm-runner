@@ -8,7 +8,7 @@ use crate::adapters::jigs::{CheckStatus, JigStepReport};
 use crate::adapters::packs_loader::PacksLoader;
 use crate::adapters::platform::win_compat::strip_verbatim_disk_prefix;
 use crate::adapters::worktree_cache;
-use crate::core::check_mode::CheckMode;
+use crate::core::check_mode::{CheckMode, select_jigs_for_diff};
 
 /// Default time limit for one check command; a deadlocked test must not hold a worker forever.
 const DEFAULT_CHECK_TIMEOUT_SECS: u64 = 30 * 60;
@@ -165,6 +165,34 @@ impl JigStepReport {
     }
 }
 
+fn code_failure_step(name: String, output: String) -> JigStepReport {
+    JigStepReport {
+        name,
+        status: CheckStatus::CodeFailure,
+        exit_code: 1,
+        output,
+        duration_ms: None,
+    }
+}
+
+enum PlannedJig {
+    Error(JigStepReport),
+    Run {
+        step_name: String,
+        script: PathBuf,
+        jig_target: PathBuf,
+    },
+}
+
+#[derive(Clone, Copy)]
+struct JigExecCtx<'a> {
+    repo_root: &'a Path,
+    base_sha: Option<&'a str>,
+    mode: CheckMode,
+    config: &'a ProjectConfig,
+    builtin_jigs_root: Option<&'a Path>,
+}
+
 /// Executes configured jig scripts (in parallel when multiple jigs are active) and oracle commands
 /// with `SWARM_CHECK_MODE` + `--mode` and optional shared build-cache environment variables.
 pub(super) fn run_configured_jigs(
@@ -172,6 +200,7 @@ pub(super) fn run_configured_jigs(
     config: &ProjectConfig,
     packs: &PacksLoader,
     base_sha: Option<&str>,
+    changed_files: Option<&[String]>,
     mode: CheckMode,
 ) -> Vec<JigStepReport> {
     let normalized_target = strip_verbatim_disk_prefix(target.to_path_buf());
@@ -183,80 +212,110 @@ pub(super) fn run_configured_jigs(
             .project
             .jigs
             .first()
-            .map_or_else(|| "oracle".to_owned(), |j| format!("jig:{j}"));
-        return vec![JigStepReport {
+            .map_or_else(|| "oracle".to_owned(), |j| j.step_name());
+        return vec![code_failure_step(
             name,
-            status: CheckStatus::CodeFailure,
-            exit_code: 1,
-            output: format!(
+            format!(
                 "jig harness fault: target directory '{}' does not exist",
                 target.display()
             ),
-            duration_ms: None,
-        }];
+        )];
     }
-    let resolved_jigs: Vec<(&str, PathBuf)> = config
-        .project
-        .jigs
-        .iter()
-        .filter_map(|jig| {
-            packs
-                .resolve_jig_check_script(target, &config.oracle.extra_jig_dirs, &jig.kind)
-                .map(|script| (jig.kind.as_str(), script))
-        })
-        .collect();
 
-    let builtin_jigs_root = if !resolved_jigs.is_empty() || !config.oracle.extra_checks.is_empty() {
+    let selected_jigs = select_jigs_for_diff(&config.project.jigs, changed_files);
+    let mut planned = Vec::with_capacity(selected_jigs.len());
+    for jig in &selected_jigs {
+        let step_name = jig.step_name();
+        if let Err(err) = jig.validate() {
+            planned.push(PlannedJig::Error(code_failure_step(
+                step_name,
+                format!("invalid jig configuration: {err}"),
+            )));
+            continue;
+        }
+        let jig_target = match &jig.dir {
+            Some(dir) => dir
+                .split('/')
+                .fold(target.to_path_buf(), |path, seg| path.join(seg)),
+            None => target.to_path_buf(),
+        };
+        if let Some(dir) = &jig.dir
+            && !jig_target.is_dir()
+        {
+            planned.push(PlannedJig::Error(code_failure_step(
+                step_name,
+                format!(
+                    "sub-package jig directory '{dir}' ('{}') does not exist",
+                    jig_target.display()
+                ),
+            )));
+            continue;
+        }
+        if let Some(script) =
+            packs.resolve_jig_check_script(target, &config.oracle.extra_jig_dirs, &jig.kind)
+        {
+            planned.push(PlannedJig::Run {
+                step_name,
+                script,
+                jig_target,
+            });
+        }
+    }
+
+    let runnable_count = planned
+        .iter()
+        .filter(|p| matches!(p, PlannedJig::Run { .. }))
+        .count();
+    let builtin_jigs_root = if runnable_count > 0 || !config.oracle.extra_checks.is_empty() {
         packs.builtin_jigs_root()
     } else {
         None
     };
-    let builtin_dir = builtin_jigs_root.as_deref();
+    let ctx = JigExecCtx {
+        repo_root: target,
+        base_sha,
+        mode,
+        config,
+        builtin_jigs_root: builtin_jigs_root.as_deref(),
+    };
 
-    let mut steps = if resolved_jigs.len() > 1 {
+    let mut steps: Vec<JigStepReport> = if runnable_count > 1 {
         std::thread::scope(|scope| {
-            let handles: Vec<_> = resolved_jigs
-                .iter()
-                .map(|(jig_name, script)| {
-                    scope.spawn(move || {
-                        execute_jig_script(
-                            jig_name,
-                            script,
-                            target,
-                            base_sha,
-                            mode,
-                            config,
-                            builtin_dir,
-                        )
-                    })
+            let handles: Vec<_> = planned
+                .into_iter()
+                .map(|item| match item {
+                    PlannedJig::Error(report) => Err(report),
+                    PlannedJig::Run {
+                        step_name,
+                        script,
+                        jig_target,
+                    } => Ok(scope
+                        .spawn(move || execute_jig_script(step_name, &script, &jig_target, ctx))),
                 })
                 .collect();
             handles
                 .into_iter()
-                .map(|h| {
-                    h.join().unwrap_or_else(|_| JigStepReport {
-                        name: "jig:panic".to_owned(),
-                        status: CheckStatus::CodeFailure,
-                        exit_code: 1,
-                        output: "jig worker thread panicked".to_owned(),
-                        duration_ms: None,
-                    })
+                .map(|item| match item {
+                    Err(report) => report,
+                    Ok(h) => h.join().unwrap_or_else(|_| {
+                        code_failure_step(
+                            "jig:panic".to_owned(),
+                            "jig worker thread panicked".to_owned(),
+                        )
+                    }),
                 })
-                .collect::<Vec<_>>()
+                .collect()
         })
     } else {
-        resolved_jigs
-            .iter()
-            .map(|(jig_name, script)| {
-                execute_jig_script(
-                    jig_name,
+        planned
+            .into_iter()
+            .map(|item| match item {
+                PlannedJig::Error(report) => report,
+                PlannedJig::Run {
+                    step_name,
                     script,
-                    target,
-                    base_sha,
-                    mode,
-                    config,
-                    builtin_dir,
-                )
+                    jig_target,
+                } => execute_jig_script(step_name, &script, &jig_target, ctx),
             })
             .collect()
     };
@@ -268,7 +327,7 @@ pub(super) fn run_configured_jigs(
             target,
             mode,
             config,
-            builtin_dir,
+            ctx.builtin_jigs_root,
         ));
     }
 
@@ -276,29 +335,24 @@ pub(super) fn run_configured_jigs(
 }
 
 fn execute_jig_script(
-    jig_name: &str,
+    step_name: String,
     script: &Path,
-    target: &Path,
-    base_sha: Option<&str>,
-    mode: CheckMode,
-    config: &ProjectConfig,
-    builtin_jigs_root: Option<&Path>,
+    jig_target: &Path,
+    ctx: JigExecCtx<'_>,
 ) -> JigStepReport {
-    let step_name = format!("jig:{jig_name}");
-
     let mut cmd = Command::new(crate::adapters::platform::shell_program());
     cmd.arg(script);
-    cmd.arg("--mode").arg(mode.as_str());
-    if let Some(sha) = base_sha {
+    cmd.arg("--mode").arg(ctx.mode.as_str());
+    if let Some(sha) = ctx.base_sha {
         cmd.arg("--base").arg(sha);
     }
-    cmd.arg(target);
-    cmd.env("SWARM_CHECK_MODE", mode.as_str());
-    if let Some(builtin_dir) = builtin_jigs_root {
+    cmd.arg(jig_target);
+    cmd.env("SWARM_CHECK_MODE", ctx.mode.as_str());
+    if let Some(builtin_dir) = ctx.builtin_jigs_root {
         cmd.env("SWARM_BUILTIN_JIG_DIR", builtin_dir);
     }
     crate::adapters::platform::apply_windows_shell_env(&mut cmd);
-    worktree_cache::apply_build_cache_env(&mut cmd, Some(&config.cache), target);
+    worktree_cache::apply_build_cache_env(&mut cmd, Some(&ctx.config.cache), ctx.repo_root);
 
     let limit = check_timeout();
     let started = Instant::now();
@@ -323,9 +377,12 @@ fn execute_jig_script(
                 duration_ms: Some(elapsed_ms),
             }
         }
-        Err(err) => {
-            JigStepReport::from_jig_launch_error(step_name, target, err.kind(), &err.to_string())
-        }
+        Err(err) => JigStepReport::from_jig_launch_error(
+            step_name,
+            jig_target,
+            err.kind(),
+            &err.to_string(),
+        ),
     }
 }
 

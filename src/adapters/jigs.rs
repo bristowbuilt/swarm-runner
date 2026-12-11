@@ -159,7 +159,7 @@ pub fn run_check_suite_with_fence_and_mode(
 
     let mut jig_steps = Vec::new();
 
-    let blast_radius = run_diff_and_ownership_checks(
+    let (blast_radius, diff_changed) = run_diff_and_ownership_checks(
         target,
         config,
         base_sha,
@@ -197,7 +197,12 @@ pub fn run_check_suite_with_fence_and_mode(
 
     if run_jigs {
         jig_steps.extend(jigs_exec::run_configured_jigs(
-            target, config, packs, base_sha, mode,
+            target,
+            config,
+            packs,
+            base_sha,
+            diff_changed.as_deref(),
+            mode,
         ));
     }
 
@@ -235,7 +240,7 @@ fn run_diff_and_ownership_checks(
     source_files: &[SourceFile],
     static_findings: &mut Vec<StaticFinding>,
     jig_steps: &mut Vec<JigStepReport>,
-) -> BlastRadiusFootprint {
+) -> (BlastRadiusFootprint, Option<Vec<String>>) {
     let mut blast_radius = BlastRadiusFootprint::default();
     let mut diff_changed: Option<Vec<String>> = None;
 
@@ -309,7 +314,7 @@ fn run_diff_and_ownership_checks(
         }
     }
 
-    blast_radius
+    (blast_radius, diff_changed)
 }
 
 fn apply_diff_scoped_checks(

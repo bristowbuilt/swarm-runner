@@ -313,7 +313,11 @@ impl PacksLoader {
 
     pub fn load_jig_hints<S: AsRef<str>>(&self, target: &Path, jigs: &[S]) -> Vec<String> {
         let mut hints = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
         for jig in jigs.iter().map(AsRef::as_ref).filter(|j| is_safe_name(j)) {
+            if !seen.insert(jig) {
+                continue;
+            }
             let candidates = [
                 target.join(".swarm/jigs").join(jig).join("prompt-hints.md"),
                 self.packs_root
