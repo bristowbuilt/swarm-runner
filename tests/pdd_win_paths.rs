@@ -85,7 +85,7 @@ fn write_custom_jig(extra_root: &Path, jig_name: &str, body: &str) {
 
 fn run_fast_jig(target: &Path, jig: &str, extra_dirs: Vec<PathBuf>) -> CheckSuiteReport {
     let mut cfg = ProjectConfig::default();
-    cfg.project.jigs = vec![jig.to_owned()];
+    cfg.project.jigs = vec![jig.into()];
     cfg.oracle.extra_jig_dirs = extra_dirs;
     let packs = PacksLoader::default_from_env_or_cwd();
     run_check_suite_with_mode(target, &cfg, &packs, None, &[], true, CheckMode::Fast)

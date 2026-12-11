@@ -10,7 +10,7 @@ use crate::adapters::git;
 use crate::adapters::packs_loader::PacksLoader;
 use crate::adapters::platform::find_executable_in_path;
 use crate::adapters::providers::{evaluate_provider_preflight, run_spawn_preflight};
-use crate::core::check_mode::CheckMode;
+pub use crate::core::check_mode::{CheckMode, JigSpec, select_jigs_for_diff};
 use crate::core::checks::{
     BlastRadiusFootprint, SourceFile, StaticFinding, check_blast_radius_ratchet,
     check_contract_fixtures, check_dead_exports, check_intra_layer_modules, check_layer_boundaries,
@@ -546,7 +546,7 @@ pub fn run_doctor_checks(config: &ProjectConfig) -> Vec<ToolCheck> {
             "opt-in Layer 3 mutation testing (Rust)",
         ));
     }
-    if config.project.jigs.iter().any(|j| j == "typescript") {
+    if config.project.jigs.iter().any(|j| j.kind == "typescript") {
         checks.push(probe_tool("node", "typescript jig & Playwright Visual QA"));
     }
     for status in

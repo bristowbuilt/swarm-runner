@@ -203,7 +203,7 @@ fi
     fs::write(proj.join("package.json"), pkg_json).expect("write package.json");
 
     let mut cfg = ProjectConfig::default();
-    cfg.project.jigs = vec!["typescript".to_owned()];
+    cfg.project.jigs = vec!["typescript".into()];
     let packs = PacksLoader::default_from_env_or_cwd();
 
     // Fast mode: typecheck + lint run in parallel; test & build are skipped.

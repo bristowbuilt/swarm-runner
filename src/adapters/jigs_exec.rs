@@ -199,10 +199,10 @@ pub(super) fn run_configured_jigs(
         .project
         .jigs
         .iter()
-        .filter_map(|name| {
+        .filter_map(|jig| {
             packs
-                .resolve_jig_check_script(target, &config.oracle.extra_jig_dirs, name)
-                .map(|script| (name.as_str(), script))
+                .resolve_jig_check_script(target, &config.oracle.extra_jig_dirs, &jig.kind)
+                .map(|script| (jig.kind.as_str(), script))
         })
         .collect();
 

@@ -311,9 +311,9 @@ impl PacksLoader {
         hints
     }
 
-    pub fn load_jig_hints(&self, target: &Path, jigs: &[String]) -> Vec<String> {
+    pub fn load_jig_hints<S: AsRef<str>>(&self, target: &Path, jigs: &[S]) -> Vec<String> {
         let mut hints = Vec::new();
-        for jig in jigs.iter().filter(|j| is_safe_name(j)) {
+        for jig in jigs.iter().map(AsRef::as_ref).filter(|j| is_safe_name(j)) {
             let candidates = [
                 target.join(".swarm/jigs").join(jig).join("prompt-hints.md"),
                 self.packs_root

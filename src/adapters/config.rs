@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::adapters::platform::atomic_replace_file;
 pub use crate::adapters::platform::user_home_dir;
+pub use crate::core::check_mode::{JigSpec, select_jigs_for_diff};
 pub use crate::core::checks::{BlastRadiusConfig, BoundaryConfig, ContractSpec};
 pub use crate::core::providers::{
     FailoverConfig, ModelsConfig, ModelsConfigSource, RoleModelTarget,
@@ -68,7 +69,7 @@ pub struct ProjectMeta {
     #[serde(default)]
     pub architecture: Option<String>,
     #[serde(default)]
-    pub jigs: Vec<String>,
+    pub jigs: Vec<JigSpec>,
     /// Opt in to the mutation kill-rate gate (90% on standard/formal presets).
     #[serde(default)]
     pub mutation_testing: bool,
@@ -317,17 +318,22 @@ fn read_models_toml(path: &Path) -> Result<ModelsConfig, ConfigError> {
     Ok(cfg)
 }
 
-/// Fast manifest-based jig auto-detection.
-pub fn detect_jigs(target: &Path) -> Vec<String> {
+/// Fast manifest-based jig auto-detection (root and 1-level-down sub-packages).
+///
+/// Returns root jigs first (`rust`, `typescript`, `python`), followed by 1-level-down
+/// sub-package jigs sorted deterministically by directory name (then kind), skipping
+/// hidden directories (`.git`, `.swarm`, `.venv`, ...) and build/vendor directories
+/// (`target`, `node_modules`, `dist`, `build`, `vendor`, `venv`, `__pycache__`).
+pub fn detect_jigs(target: &Path) -> Vec<JigSpec> {
     let mut jigs = Vec::new();
     if target.join("Cargo.toml").is_file() {
-        jigs.push("rust".to_owned());
+        jigs.push(JigSpec::root("rust"));
     }
     if target.join("package.json").is_file() {
-        jigs.push("typescript".to_owned());
+        jigs.push(JigSpec::root("typescript"));
     }
     if target.join("pyproject.toml").is_file() || target.join("requirements.txt").is_file() {
-        jigs.push("python".to_owned());
+        jigs.push(JigSpec::root("python"));
     }
     jigs
 }

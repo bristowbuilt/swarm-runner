@@ -152,7 +152,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
     pub async fn collect_diagnostics(&self) -> DiagnosticsReport {
         let tools_task = tokio::task::spawn_blocking(|| {
             let mut cfg = ProjectConfig::default();
-            cfg.project.jigs.push("typescript".to_owned());
+            cfg.project.jigs.push("typescript".into());
             run_doctor_checks(&cfg)
         });
         let (tools_res, catalog, daemon, self_update) = tokio::join!(

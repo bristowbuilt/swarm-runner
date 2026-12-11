@@ -1667,7 +1667,7 @@ mod t3_jigs_spec {
 
         let embedded = PacksLoader::new(tmp.path().join("missing-packs"));
         let mut cfg = ProjectConfig::default();
-        cfg.project.jigs = vec!["compose-sql".to_owned()];
+        cfg.project.jigs = vec!["compose-sql".into()];
         cfg.oracle.extra_checks = vec![
             "test -n \"${SWARM_BUILTIN_JIG_DIR:-}\" && test -x \"$SWARM_BUILTIN_JIG_DIR/openapi/check\""
                 .to_owned(),
