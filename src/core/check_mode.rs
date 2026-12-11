@@ -87,10 +87,10 @@ impl<'de> Deserialize<'de> for JigSpec {
 ///
 /// - When `changed_files` is `None` or empty, returns all configured `jigs` in original order.
 /// - When `changed_files` is non-empty:
+///   - A root jig (`dir: None`) is always selected (strictly additive: preserves existing root
+///     coverage; repos that want to skip a slow root suite omit it in `[project] jigs`).
 ///   - A sub-package jig (`dir: Some(d)`) is selected iff at least one changed file lies under `d`
 ///     (exact match or `"{d}/..."` component prefix after normalizing `\` and leading `./`).
-///   - A root jig (`dir: None`) is selected iff at least one changed file does NOT lie under any
-///     configured sub-package jig's directory.
 pub fn select_jigs_for_diff(jigs: &[JigSpec], changed_files: Option<&[String]>) -> Vec<JigSpec> {
     let _ = (jigs, changed_files);
     todo!("GH #39: select jigs matching diff-touched directories")
