@@ -5,7 +5,7 @@ pub mod github_pr;
 mod linear_sync;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, MutexGuard};
 
 use chrono::Utc;
@@ -14,12 +14,14 @@ use tokio::sync::watch;
 use crate::adapters::broker::{RunProgress, RunState, SwarmBroker};
 use crate::adapters::config::load_effective_models_config;
 use crate::adapters::drivers::TurnExecutor;
+use crate::adapters::git;
 use crate::adapters::hub::SwarmHub;
 use crate::adapters::hub::store::AdvisorStore;
 use crate::adapters::hub::types::{
     ActiveSwarm, HubError, HubEvent, RunRecord, lock_hub, truncate_chars,
 };
 use crate::adapters::supervisor::{AttachedRunOptions, SwarmSupervisor};
+use crate::adapters::worktree_cache;
 use crate::core::board::{SpawnFailureSnapshot, format_spawn_blocked_summary};
 use crate::core::error::CoreError;
 use crate::core::escalation::{
@@ -28,8 +30,20 @@ use crate::core::escalation::{
     WORKTREE_FALLBACK_APPROVE_OPTION, WORKTREE_FALLBACK_DENY_OPTION, WORKTREE_FALLBACK_MARKER,
     is_pr_fallback_blocked_escalation, is_worktree_fallback_escalation,
 };
+use crate::core::github::build_swarm_pr_branch;
 use crate::core::linear::SwarmLifecycleEvent;
 use crate::core::types::{MemberName, Seq};
+
+/// Worktree directory name for a run-scoped isolated root checkout (`<run_dir>/worktrees/run-root`).
+pub(super) const RUN_ROOT_WORKTREE_NAME: &str = "run-root";
+
+/// Commit message when saving uncommitted changes left in `run-root` before terminal removal.
+const RUN_ROOT_SAVE_MESSAGE: &str = "swarm-runner: uncommitted run-root work saved at run end";
+
+/// Returns `<run_dir>/worktrees/run-root`.
+pub(super) fn run_root_worktree_dir(run_dir: &Path) -> PathBuf {
+    run_dir.join("worktrees").join(RUN_ROOT_WORKTREE_NAME)
+}
 
 /// What the run view shows: the run, how long it has run, and its progress per ticket.
 #[derive(Debug, serde::Serialize)]
@@ -150,10 +164,17 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         if !run_dir.join("run.db").is_file() {
             return Err(HubError::RunNotFound(run_id.to_owned()));
         }
+        let run_root = run_root_worktree_dir(&run_dir);
+        let broker_repo_root = if run_root.is_dir() {
+            run_root
+        } else {
+            repo_path.clone()
+        };
         let models_cfg = load_effective_models_config(Some(&repo_path), &self.hub_home, None)
             .map(|(cfg, _)| cfg)
             .unwrap_or_default();
-        let (broker, _) = SwarmBroker::open_with_models_config(repo_path, run_dir, models_cfg)?;
+        let (broker, _) =
+            SwarmBroker::open_with_models_config(broker_repo_root, run_dir, models_cfg)?;
         let broker = Arc::new(broker);
         if let Ok(mut cache) = self.historical_brokers.lock() {
             cache.insert(key, Arc::clone(&broker));
@@ -215,8 +236,15 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
                 run_dir.display()
             )));
         }
+        let run_root = run_root_worktree_dir(&run_dir);
+        let broker_repo_root = if run_root.is_dir() {
+            run_root
+        } else {
+            repo_path.clone()
+        };
 
-        let (broker, coord_token) = SwarmBroker::open_for_hub(repo_path, run_dir, &self.hub_home)?;
+        let (broker, coord_token) =
+            SwarmBroker::open_for_hub(broker_repo_root, run_dir, &self.hub_home)?;
         let broker = Arc::new(broker);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -250,6 +278,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
 
         self.spawn_swarm_lifecycle(
             repo_id.to_owned(),
+            repo_path,
             rec.clone(),
             broker,
             coord_token,
@@ -291,9 +320,14 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "lifecycle wiring carries registered repo path alongside broker and shutdown channel"
+    )]
     pub(super) fn spawn_swarm_lifecycle(
         self: &Arc<Self>,
         repo_id: String,
+        repo_path: PathBuf,
         rec: RunRecord,
         broker: Arc<SwarmBroker>,
         coord_token: String,
@@ -303,10 +337,12 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         let hub = Arc::clone(self);
         let run_id = rec.run_id.clone();
         let run_title = rec.title.clone();
-        let repo_root = broker.repo_root().to_path_buf();
+        // Always open AdvisorStore against the registered repository path (`<repo>/.swarm/advisor.db`),
+        // NOT `broker.repo_root()`, which may be `<run_dir>/worktrees/run-root`.
+        let advisor_repo_path = repo_path.clone();
         let awaiting_run_id = run_id.clone();
         broker.set_awaiting_user_check(move || {
-            AdvisorStore::open(&repo_root)
+            AdvisorStore::open(&advisor_repo_path)
                 .and_then(|store| store.list_escalations())
                 .is_ok_and(|escalations| {
                     escalations.iter().any(|esc| {
@@ -370,7 +406,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             // If shutdown_all_swarms already drained this run during daemon shutdown, preserve its
             // `interrupted` record and its worktrees so it can be resumed.
             let finishing = was_active || summary.completed || summary.spawn_paused.is_some();
-            let cleanup_notice = if !finishing || summary.spawn_paused.is_some() {
+            let worker_cleanup_notice = if !finishing || summary.spawn_paused.is_some() {
                 None
             } else if summary.completed {
                 // The supervisor already cleaned up worktrees and merged branches on completion.
@@ -380,8 +416,19 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
                 // which saves uncommitted work to each worker's branch and keeps unmerged branches.
                 broker.prune_run_worktrees().notice()
             };
+            let run_root_notice = if finishing && summary.spawn_paused.is_none() {
+                let expected_branch = build_swarm_pr_branch(&run_id, &run_title);
+                cleanup_run_root_worktree(&repo_path, broker.run_dir(), &expected_branch)
+            } else {
+                None
+            };
+            let cleanup_notice = combine_notices(worker_cleanup_notice, run_root_notice);
             if let Ok(mut cache) = hub.historical_brokers.lock() {
-                cache.insert((repo_id.clone(), run_id.clone()), broker);
+                if broker.repo_root().is_dir() {
+                    cache.insert((repo_id.clone(), run_id.clone()), broker);
+                } else {
+                    cache.remove(&(repo_id.clone(), run_id.clone()));
+                }
             }
             if !finishing {
                 return;
@@ -717,6 +764,145 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
                 .and_then(|m| cfg.configured_target(&role_target, &m.model).cloned())
                 .unwrap_or(role_target)
         })
+    }
+}
+
+fn combine_notices(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn normalize_worktree_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = crate::adapters::platform::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = crate::adapters::platform::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    path.to_path_buf()
+}
+
+fn verify_run_root_retireable(run_root: &Path, expected_branch: &str) -> Result<(), String> {
+    match git::current_branch(run_root) {
+        Some(current) if current == expected_branch => {}
+        Some(other) => {
+            return Err(format!(
+                "Kept worktree {}: it has {other} checked out instead of its own branch {expected_branch}.",
+                run_root.display()
+            ));
+        }
+        None => {
+            return Err(format!(
+                "Kept worktree {}: its HEAD is detached instead of on its own branch {expected_branch}.",
+                run_root.display()
+            ));
+        }
+    }
+    match git::operation_in_progress(run_root) {
+        Ok(None) => Ok(()),
+        Ok(Some(what)) => Err(format!("Kept worktree {}: {what}.", run_root.display())),
+        Err(e) => Err(format!(
+            "Kept worktree {}: could not read its state: {e}.",
+            run_root.display()
+        )),
+    }
+}
+
+/// Safely retires `<run_dir>/worktrees/run-root` on terminal run end (`completed` or `stopped`)
+/// while retaining `refs/heads/<expected_branch>` intact for the post-completion PR hook and owner.
+///
+/// Mirrors `SwarmBroker::prune_run_worktrees`: never force-deletes dirty state. Uncommitted edits
+/// and untracked non-ignored files are first saved as a commit on `expected_branch` (unless an
+/// operation like merge/rebase is in progress, HEAD is detached/on another branch, or saving fails,
+/// in which case `run-root` is kept untouched and a notice is returned).
+fn cleanup_run_root_worktree(
+    repo_path: &Path,
+    run_dir: &Path,
+    expected_branch: &str,
+) -> Option<String> {
+    let run_root = run_root_worktree_dir(run_dir);
+    if !git::is_git_repo(repo_path) {
+        return None;
+    }
+    if !run_root.exists() {
+        let target = normalize_worktree_path(&run_root);
+        let registered = git::list_worktrees(repo_path).is_ok_and(|wts| {
+            wts.iter()
+                .any(|wt| normalize_worktree_path(&wt.path) == target)
+        });
+        if registered {
+            let _ = git::remove_clean_worktree(repo_path, &run_root);
+        }
+        return None;
+    }
+    if let Err(notice) = verify_run_root_retireable(&run_root, expected_branch) {
+        tracing::warn!(run_dir = %run_dir.display(), "{notice}");
+        return Some(notice);
+    }
+    let links = worktree_cache::warmer_links(repo_path, &run_root);
+    let saved = match git::is_worktree_pristine(&run_root, &links) {
+        Ok(true) => false,
+        Ok(false) => {
+            if let Err(e) = git::save_uncommitted_work(&run_root, RUN_ROOT_SAVE_MESSAGE, &links) {
+                let notice = format!(
+                    "Kept worktree {}: could not save its uncommitted changes: {e}.",
+                    run_root.display()
+                );
+                tracing::warn!(run_dir = %run_dir.display(), "{notice}");
+                return Some(notice);
+            }
+            true
+        }
+        Err(e) => {
+            let notice = format!(
+                "Kept worktree {}: could not read its status: {e}.",
+                run_root.display()
+            );
+            tracing::warn!(run_dir = %run_dir.display(), "{notice}");
+            return Some(notice);
+        }
+    };
+    let mut unlinked = Vec::new();
+    for link in links {
+        let path = run_root.join(link);
+        if let Ok(target) = std::fs::read_link(&path)
+            && std::fs::remove_file(&path).is_ok()
+        {
+            unlinked.push((path, target));
+        }
+    }
+    match git::remove_clean_worktree(repo_path, &run_root) {
+        Ok(()) => {
+            let notice = saved.then(|| {
+                format!("Saved uncommitted changes in run-root as a commit on: {expected_branch}.")
+            });
+            if let Some(ref msg) = notice {
+                tracing::warn!(run_dir = %run_dir.display(), "{msg}");
+            }
+            notice
+        }
+        Err(e) => {
+            #[cfg(unix)]
+            for (path, target) in unlinked {
+                let _ = std::os::unix::fs::symlink(target, path);
+            }
+            let notice = if saved {
+                format!(
+                    "Saved uncommitted changes in run-root as a commit on: {expected_branch}. Could not remove worktree {}: {e}.",
+                    run_root.display()
+                )
+            } else {
+                format!("Could not remove worktree {}: {e}.", run_root.display())
+            };
+            tracing::warn!(run_dir = %run_dir.display(), "{notice}");
+            Some(notice)
+        }
     }
 }
 
@@ -1145,5 +1331,169 @@ mod tests {
         );
         // Broker is still alive after hub dropped, and its hook still reads the store cleanly.
         assert!(broker.run_dir().is_dir());
+    }
+
+    #[tokio::test]
+    async fn cleanup_run_root_saves_dirty_work_and_keeps_unsaveable_worktree() {
+        use crate::adapters::git;
+        use crate::core::github::build_swarm_pr_branch;
+        use crate::core::integrations::{GitHubRepoBinding, RepoIntegrationsConfig};
+
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("hub");
+        save_global_models_config(&home, &ModelsConfig::default()).unwrap();
+        let repo_dir = tmp.path().join("repo-dirty-root");
+        fs::create_dir_all(&repo_dir).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "t@t"][..],
+            &["config", "user.name", "T"][..],
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&repo_dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        fs::write(repo_dir.join("README.md"), "# original\n").unwrap();
+        for args in [&["add", "."][..], &["commit", "-q", "-m", "init"][..]] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&repo_dir)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let initial_sha = git::head_sha(&repo_dir).unwrap();
+
+        let hub = Arc::new(SwarmHub::open(home, Arc::new(NoopExec)).unwrap());
+        let reg = hub.register_repo(&repo_dir).unwrap();
+        let store = AdvisorStore::open(&repo_dir).unwrap();
+        store
+            .save_repo_integrations(&RepoIntegrationsConfig {
+                github: Some(GitHubRepoBinding {
+                    owner: "acme".into(),
+                    repo: "demo".into(),
+                    pr_per_swarm: true,
+                    draft_pr_default: true,
+                    base_branch: Some("main".into()),
+                    auto_detected: false,
+                }),
+                linear: None,
+            })
+            .unwrap();
+
+        // 1. Dirty run-root (modified tracked + untracked file) -> saved onto swarm/ branch before removal.
+        let b1 = hub
+            .create_brief_proposal(
+                &reg.id,
+                "Dirty Run Root",
+                "Ensure dirty work is saved before retiring run-root.",
+                &[],
+                ProofTier::Fast,
+            )
+            .unwrap();
+        let rec1 = hub.launch_brief(&reg.id, &b1.id, None, None, None).unwrap();
+        let run_root1 = super::run_root_worktree_dir(std::path::Path::new(&rec1.run_dir));
+        let branch1 = build_swarm_pr_branch(&rec1.run_id, &rec1.title);
+        assert!(run_root1.is_dir());
+        fs::write(run_root1.join("README.md"), "# edited in run-root\n").unwrap();
+        fs::write(run_root1.join("unsaved.txt"), "precious uncommitted work\n").unwrap();
+
+        hub.stop_active_swarm(&reg.id).unwrap();
+        let stopped1 = loop {
+            if let Some(r) = store
+                .list_run_records()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.run_id == rec1.run_id && r.status == "stopped")
+            {
+                break r;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+
+        assert!(!run_root1.exists(), "dirty run-root removed after saving");
+        assert_eq!(git::list_worktrees(&repo_dir).unwrap().len(), 1);
+        assert!(git::branch_exists(&repo_dir, &branch1));
+        assert_eq!(
+            git::read_file_at_rev(&repo_dir, &format!("refs/heads/{branch1}"), "README.md")
+                .as_deref(),
+            Some("# edited in run-root\n")
+        );
+        assert_eq!(
+            git::read_file_at_rev(&repo_dir, &format!("refs/heads/{branch1}"), "unsaved.txt")
+                .as_deref(),
+            Some("precious uncommitted work\n")
+        );
+        assert!(
+            stopped1
+                .summary
+                .contains("Saved uncommitted changes in run-root as a commit on:"),
+            "summary must report saved run-root work: {}",
+            stopped1.summary
+        );
+        assert_eq!(git::head_sha(&repo_dir).unwrap(), initial_sha);
+        assert_eq!(
+            fs::read_to_string(repo_dir.join("README.md")).unwrap(),
+            "# original\n"
+        );
+
+        // 2. Unsaveable run-root (detached HEAD + uncommitted file) -> kept untouched with notice.
+        let b2 = hub
+            .create_brief_proposal(
+                &reg.id,
+                "Detached Run Root",
+                "Ensure detached dirty run-root is never force-deleted.",
+                &[],
+                ProofTier::Fast,
+            )
+            .unwrap();
+        let rec2 = hub.launch_brief(&reg.id, &b2.id, None, None, None).unwrap();
+        let run_root2 = super::run_root_worktree_dir(std::path::Path::new(&rec2.run_dir));
+        assert!(run_root2.is_dir());
+        assert!(
+            Command::new("git")
+                .args(["checkout", "-q", "--detach", "HEAD"])
+                .current_dir(&run_root2)
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(run_root2.join("detached_work.txt"), "do not destroy\n").unwrap();
+
+        hub.stop_active_swarm(&reg.id).unwrap();
+        let stopped2 = loop {
+            if let Some(r) = store
+                .list_run_records()
+                .unwrap()
+                .into_iter()
+                .find(|r| r.run_id == rec2.run_id && r.status == "stopped")
+            {
+                break r;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+
+        assert!(
+            run_root2.is_dir(),
+            "detached run-root must be kept, not force-removed"
+        );
+        assert_eq!(
+            fs::read_to_string(run_root2.join("detached_work.txt")).unwrap(),
+            "do not destroy\n"
+        );
+        assert!(
+            stopped2.summary.contains("Kept worktree")
+                && stopped2.summary.contains("HEAD is detached"),
+            "summary must report kept run-root: {}",
+            stopped2.summary
+        );
+        assert_eq!(git::head_sha(&repo_dir).unwrap(), initial_sha);
     }
 }
