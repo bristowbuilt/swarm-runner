@@ -751,18 +751,8 @@ pub(super) fn run_check_tool_descriptor() -> Value {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "unit tests")]
 mod tests {
-    use super::{CheckJobRegistry, handle_run_check, parse_wait_secs};
-    use crate::adapters::broker::{AddWorkerParams, SwarmBroker};
-    use crate::core::check_mode::CheckMode;
-    use crate::core::completion::{ProofDetail, ProofKind};
-    use crate::core::providers::ModelsConfig;
-    use crate::core::types::{MemberName, RoleId, WorkspaceMode};
+    use super::parse_wait_secs;
     use serde_json::json;
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt;
-    use std::process::Command;
-    use std::sync::Arc;
-    use tempfile::TempDir;
 
     #[test]
     fn parse_wait_secs_clamps_and_validates() {
@@ -774,6 +764,23 @@ mod tests {
         assert_eq!(parse_wait_secs(&json!({ "wait_secs": 999 })).unwrap(), 120);
         assert!(parse_wait_secs(&json!({ "wait_secs": "fast" })).is_err());
     }
+}
+
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used, reason = "unit tests")]
+mod unix_tests {
+    use super::{CheckJobRegistry, handle_run_check};
+    use crate::adapters::broker::{AddWorkerParams, SwarmBroker};
+    use crate::core::check_mode::CheckMode;
+    use crate::core::completion::{ProofDetail, ProofKind};
+    use crate::core::providers::ModelsConfig;
+    use crate::core::types::{MemberName, RoleId, WorkspaceMode};
+    use serde_json::json;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    use std::sync::Arc;
+    use tempfile::TempDir;
 
     fn setup_gated_broker() -> (
         TempDir,
