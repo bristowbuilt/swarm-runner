@@ -244,15 +244,18 @@ fn inv_of1_case2_diverged_merge_of_locked_spec_passes_ownership_fence() {
     let (_tmp, repo, c0) = init_fence_repo();
     let default_branch = git(&repo, &["rev-parse", "--abbrev-ref", "HEAD"]);
 
-    // Spec branch diverges from c0.
+    // Spec branch diverges from c0 across TWO commits so `src/adapters/spec_stub.rs` is only
+    // covered by `merge_base(owner_sha, s1)..s1` (catching lazy `s1^..s1` / `git show s1` diffs).
     git(&repo, &["checkout", "-qb", "spec-branch", &c0]);
+    let _s1_commit_a = commit_files(
+        &repo,
+        &[("src/adapters/spec_stub.rs", "pub fn stub() -> u32 { 0 }\n")],
+        "diverged spec commit A (outline stub)",
+    );
     let s1 = commit_files(
         &repo,
-        &[
-            ("tests/pdd_spec.rs", "#[test] fn diverged_spec() {}\n"),
-            ("src/adapters/spec_stub.rs", "pub fn stub() -> u32 { 0 }\n"),
-        ],
-        "diverged spec commit s1",
+        &[("tests/pdd_spec.rs", "#[test] fn diverged_spec() {}\n")],
+        "diverged spec commit B (locked spec test)",
     );
 
     // Builder branch diverges from c0, edits owned core file, then merges spec-branch.
@@ -829,14 +832,21 @@ fn assert_reviewer_scoped_blocking_floor(label: &str, doc: &str) {
     );
 
     // New Item 3 requirement: explicitly scope <=30-line blocking rule to defects / real bugs
-    // and exclude style nits and speculative refactors.
+    // and exclude style nits and speculative refactors (checking after "never downgrade" so the
+    // leading "Never downgrade" cannot vacuously satisfy the exclusion negation).
+    let tail_after_never = low
+        .split_once("never downgrade")
+        .map_or(low.as_str(), |(_, tail)| tail);
     assert!(
-        contains_any_ci(&low, &["defect", "real bug"])
-            && low.contains("style")
-            && low.contains("nit")
-            && low.contains("speculative")
-            && low.contains("refactor")
-            && contains_any_ci(&low, &["not ", "never ", "excluding ", "except "]),
+        contains_any_ci(tail_after_never, &["defect", "real bug"])
+            && tail_after_never.contains("style")
+            && tail_after_never.contains("nit")
+            && tail_after_never.contains("speculative")
+            && tail_after_never.contains("refactor")
+            && contains_any_ci(
+                tail_after_never,
+                &["not ", "never ", "excluding ", "except "],
+            ),
         "{label}: `<=30`-line blocking floor must explicitly scope to defects/real bugs and exclude style nits or speculative refactors: {floor_item}"
     );
 
