@@ -701,6 +701,7 @@ mod t3_jigs_spec {
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
     use std::process::{Command, Output};
+    use std::time::Instant;
 
     use serde_json::Value;
     use tempfile::TempDir;
@@ -1098,11 +1099,18 @@ mod t3_jigs_spec {
             .env("PATH", &min_bin)
             .output()
             .expect("openapi missing runtime");
+        let missing_runtime_out = combined_output(&missing_runtime);
         assert_eq!(
             missing_runtime.status.code(),
             Some(2),
-            "expected exit 2 when parser runtime is absent; output={}",
-            combined_output(&missing_runtime)
+            "expected exit 2 when parser runtime is absent; output={missing_runtime_out}"
+        );
+        let missing_rt_lower = missing_runtime_out.to_ascii_lowercase();
+        assert!(
+            missing_rt_lower.contains("python")
+                || missing_rt_lower.contains("node")
+                || missing_rt_lower.contains("jq"),
+            "missing parser runtime error must name the missing tool (python/node/jq); output={missing_runtime_out}"
         );
 
         // Baseline passes in fast, full, and SWARM_CHECK_MODE=fast.
@@ -1148,14 +1156,14 @@ mod t3_jigs_spec {
         );
 
         let mutations = [
-            ("malformed_json", malformed),
-            ("missing_version", missing_version.as_str()),
-            ("invalid_version", invalid_version.as_str()),
-            ("duplicate_operation_id", dup_op_id.as_str()),
-            ("broken_local_ref", broken_ref.as_str()),
-            ("untyped_200_response", untyped_response.as_str()),
+            ("malformed_json", malformed, "openapi.json"),
+            ("missing_version", missing_version.as_str(), "openapi.json"),
+            ("invalid_version", invalid_version.as_str(), "openapi.json"),
+            ("duplicate_operation_id", dup_op_id.as_str(), "listItems"),
+            ("broken_local_ref", broken_ref.as_str(), "DoesNotExist"),
+            ("untyped_200_response", untyped_response.as_str(), "/health"),
         ];
-        for (label, content) in mutations {
+        for (label, content, expected_token) in mutations {
             let mut_dir = tmp.path().join(format!("openapi-{label}"));
             fs::create_dir_all(&mut_dir).expect("mkdir mut_dir");
             fs::write(mut_dir.join("openapi.json"), content).expect("write mutated spec");
@@ -1171,8 +1179,8 @@ mod t3_jigs_spec {
                 "openapi mutation '{label}' must fail with exit 1; output={text}"
             );
             assert!(
-                !text.trim().is_empty(),
-                "openapi mutation '{label}' must emit prescriptive diagnostic output"
+                text.contains(expected_token),
+                "openapi mutation '{label}' output must name '{expected_token}'; output={text}"
             );
         }
 
@@ -1227,13 +1235,17 @@ mod t3_jigs_spec {
             .arg(&proj)
             .output()
             .expect("run openapi removed method");
+        let rm_method_text = combined_output(&rm_method_out);
         assert_eq!(
             rm_method_out.status.code(),
             Some(1),
-            "removing POST /items vs --base must exit 1: {}",
-            combined_output(&rm_method_out)
+            "removing POST /items vs --base must exit 1: {rm_method_text}"
         );
-        assert_ne!(combined_output(&rm_method_out).trim(), "");
+        assert!(
+            rm_method_text.contains("/items")
+                && rm_method_text.to_ascii_lowercase().contains("post"),
+            "removing POST /items must name '/items' and 'post' in output: {rm_method_text}"
+        );
 
         let mut removed_path: Value =
             serde_json::from_str(valid_openapi_spec()).expect("parse baseline json");
@@ -1251,13 +1263,16 @@ mod t3_jigs_spec {
             .arg(&proj)
             .output()
             .expect("run openapi removed path");
+        let rm_path_text = combined_output(&rm_path_out);
         assert_eq!(
             rm_path_out.status.code(),
             Some(1),
-            "removing /health path vs --base must exit 1: {}",
-            combined_output(&rm_path_out)
+            "removing /health path vs --base must exit 1: {rm_path_text}"
         );
-        assert_ne!(combined_output(&rm_path_out).trim(), "");
+        assert!(
+            rm_path_text.contains("/health"),
+            "removing /health must name '/health' in output: {rm_path_text}"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -1312,11 +1327,15 @@ mod t3_jigs_spec {
             .env("PATH", &min_bin)
             .output()
             .expect("swift missing binary");
+        let missing_swift_out = combined_output(&missing_swift);
         assert_eq!(
             missing_swift.status.code(),
             Some(2),
-            "missing swift binary must exit 2; output={}",
-            combined_output(&missing_swift)
+            "missing swift binary must exit 2; output={missing_swift_out}"
+        );
+        assert!(
+            missing_swift_out.to_ascii_lowercase().contains("swift"),
+            "missing swift error must name 'swift'; output={missing_swift_out}"
         );
 
         // Deterministic fake `swift` shim on PATH.
@@ -1578,8 +1597,8 @@ mod t3_jigs_spec {
                 "sql-migrations mutation '{label}' must fail with exit 1; output={text}"
             );
             assert!(
-                !text.trim().is_empty(),
-                "sql-migrations mutation '{label}' must emit prescriptive diagnostic output"
+                text.contains(file_name),
+                "sql-migrations mutation '{label}' output must name offending file '{file_name}'; output={text}"
             );
         }
     }
@@ -1642,7 +1661,7 @@ mod t3_jigs_spec {
                echo \"missing builtin sql-migrations jig in $SWARM_BUILTIN_JIG_DIR\" >&2\n\
                exit 1\n\
              fi\n\
-             sleep 0.05\n\
+             sleep 0.3\n\
              exec \"$SWARM_BUILTIN_JIG_DIR/sql-migrations/check\" \"$@\"\n",
         );
 
@@ -1654,8 +1673,10 @@ mod t3_jigs_spec {
                 .to_owned(),
         ];
 
+        let started = Instant::now();
         let pass_rep =
             run_check_suite_with_mode(&repo, &cfg, &embedded, None, &[], true, CheckMode::Full);
+        let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         assert_eq!(
             pass_rep.status,
             CheckStatus::Pass,
@@ -1667,10 +1688,12 @@ mod t3_jigs_spec {
             .find(|s| s.name == "jig:compose-sql")
             .expect("jig:compose-sql step");
         assert_eq!(jig_step.exit_code, 0);
+        let jig_ms = jig_step
+            .duration_ms
+            .expect("executed jig step must record duration_ms");
         assert!(
-            jig_step.duration_ms.is_some_and(|ms| ms >= 20),
-            "executed jig step must record real elapsed duration_ms (>= 20ms for 50ms sleep), got {:?}",
-            jig_step.duration_ms
+            jig_ms >= 250 && jig_ms <= wall_ms,
+            "jig duration_ms ({jig_ms}) must reflect real 0.3s sleep within wall clock ({wall_ms}ms)"
         );
         let oracle_step = pass_rep
             .jig_steps
@@ -1678,9 +1701,12 @@ mod t3_jigs_spec {
             .find(|s| s.name.starts_with("oracle:"))
             .expect("oracle step");
         assert_eq!(oracle_step.status, CheckStatus::Pass);
+        let oracle_ms = oracle_step
+            .duration_ms
+            .expect("oracle extra_check step must record duration_ms");
         assert!(
-            oracle_step.duration_ms.is_some(),
-            "oracle extra_check step must record duration_ms"
+            oracle_ms <= wall_ms && oracle_ms < jig_ms,
+            "fast oracle duration_ms ({oracle_ms}) must be <= wall ({wall_ms}ms) and strictly less than slow jig ({jig_ms}ms)"
         );
 
         // 3. Mutating migrations causes delegated built-in jig to fail through composition hook.
