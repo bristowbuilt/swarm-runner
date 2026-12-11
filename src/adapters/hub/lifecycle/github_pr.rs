@@ -41,6 +41,16 @@ pub struct PostCompletionPrOutcome {
     pub notice: Option<String>,
 }
 
+/// Returns the repository's configured base branch (trimmed and non-empty), defaulting to `"main"`.
+pub(super) fn effective_base_branch(binding: &GitHubRepoBinding) -> &str {
+    binding
+        .base_branch
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main")
+}
+
 /// Augments a swarm goal with target branch and repository instructions when
 /// `pr_per_swarm` is enabled on the repository's GitHub binding.
 /// Returns `goal` unchanged when unbound or `pr_per_swarm == false`.
@@ -54,7 +64,7 @@ pub fn augment_goal_for_pr_per_swarm(
         return goal.to_owned();
     };
     let branch = build_swarm_pr_branch(run_id, title);
-    let base = gh.base_branch.as_deref().unwrap_or("main");
+    let base = effective_base_branch(gh);
     let mode = if gh.draft_pr_default {
         "draft pull request"
     } else {
@@ -113,16 +123,16 @@ pub async fn run_post_completion_pr_hook<E: TurnExecutor + 'static>(
         return PostCompletionPrOutcome::default();
     };
 
-    let base = binding
-        .base_branch
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("main")
-        .to_owned();
+    let base = effective_base_branch(&binding).to_owned();
     let repo_path = Path::new(&repo.path);
     let expected_branch = build_swarm_pr_branch(run_id, title);
     let branch = resolve_pr_target_branch(repo_path, &expected_branch, &base).await;
+    if branch == base {
+        let notice = format!(
+            "PR-per-swarm skipped: resolved target branch `{branch}` matches base branch `{base}`."
+        );
+        return fail_outcome(hub, &store, repo_id, run_id, branch, notice);
+    }
 
     let pending_fallback_branch_sha = match check_consented_fallback_pr(
         hub, &store, repo_id, repo_path, run_id, &branch, &base, title,
@@ -205,13 +215,7 @@ pub async fn push_and_open_pr_for_run<E: TurnExecutor + 'static>(
         .map(|r| r.summary.clone())
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("Swarm run `{run_id}`."));
-    let base = binding
-        .base_branch
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("main")
-        .to_owned();
+    let base = effective_base_branch(&binding).to_owned();
     let repo_path = Path::new(&repo.path);
     let branch = build_swarm_pr_branch(run_id, &title);
 
@@ -415,9 +419,12 @@ async fn git_output(repo_path: &Path, args: &[&str]) -> std::io::Result<std::pro
 
 async fn resolve_pr_target_branch(repo_path: &Path, expected: &str, base: &str) -> String {
     let expected_ref = format!("refs/heads/{expected}");
-    if git_output(repo_path, &["rev-parse", "--verify", &expected_ref])
-        .await
-        .is_ok_and(|o| o.status.success())
+    if git_output(
+        repo_path,
+        &["rev-parse", "--verify", "--end-of-options", &expected_ref],
+    )
+    .await
+    .is_ok_and(|o| o.status.success())
     {
         return expected.to_owned();
     }
@@ -487,9 +494,12 @@ pub async fn push_branch_to_origin(
 ) -> Result<(), GitHubError> {
     validate_safe_branch_name(branch)?;
     let branch_ref = format!("refs/heads/{branch}");
-    let verify = git_output(repo_path, &["rev-parse", "--verify", &branch_ref])
-        .await
-        .map_err(|e| GitHubError::GitPush(scrub(hub_home, active_token, &e.to_string())))?;
+    let verify = git_output(
+        repo_path,
+        &["rev-parse", "--verify", "--end-of-options", &branch_ref],
+    )
+    .await
+    .map_err(|e| GitHubError::GitPush(scrub(hub_home, active_token, &e.to_string())))?;
     let refspec = if verify.status.success() {
         format!("{branch_ref}:{branch_ref}")
     } else if allow_head_fallback {

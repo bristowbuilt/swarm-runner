@@ -7,19 +7,22 @@ use chrono::Utc;
 use tokio::sync::watch;
 use uuid::Uuid;
 
-use crate::adapters::broker::SwarmBroker;
+use crate::adapters::broker::{BrokerError, SwarmBroker};
 use crate::adapters::drivers::TurnExecutor;
+use crate::adapters::git;
 use crate::adapters::hub::SwarmHub;
 use crate::adapters::hub::store::AdvisorStore;
 use crate::adapters::hub::types::{
     ActiveSwarm, HubError, HubEvent, RegisteredRepo, RunRecord, truncate_chars,
 };
+use crate::adapters::worktree_cache;
 use crate::core::advisor::{BriefProposal, BriefStatus, validate_brief_proposal};
 use crate::core::campaign::{
     CampaignTicket, MAX_CAMPAIGN_TICKETS, MIN_CAMPAIGN_TICKETS, ValidatedCampaign,
     validate_and_build_campaign,
 };
 use crate::core::error::CoreError;
+use crate::core::github::build_swarm_pr_branch;
 use crate::core::linear::SwarmLifecycleEvent;
 use crate::core::types::{
     CampaignTrack, CampaignTrackStatus, MemberName, PlanGoal, PlanThread, ProofTier, SwarmPlan,
@@ -151,6 +154,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
 
         self.spawn_swarm_lifecycle(
             repo_id.to_owned(),
+            repo_path,
             rec.clone(),
             broker,
             coord_token,
@@ -170,6 +174,39 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
     }
 }
 
+/// Rolls back a freshly created `run-root` worktree and its newly created `swarm/` branch if
+/// `prepare_campaign_broker` fails before launch completes. Declared before `broker` so `broker`
+/// closes `run.db` first on unwind, then the worktree registration and branch are cleaned up
+/// before `finish_campaign_launch` removes `run_dir`.
+struct CreatedRunRootRollback<'a> {
+    repo_path: &'a Path,
+    worktree_dir: PathBuf,
+    branch_name: String,
+    branch_existed_before: bool,
+    armed: bool,
+}
+
+impl CreatedRunRootRollback<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CreatedRunRootRollback<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        worktree_cache::unlink_worktree_cache_symlinks(&self.worktree_dir);
+        if git::remove_clean_worktree(self.repo_path, &self.worktree_dir).is_err() {
+            let _ = git::remove_worktree(self.repo_path, &self.worktree_dir);
+        }
+        if !self.branch_existed_before && git::branch_exists(self.repo_path, &self.branch_name) {
+            let _ = git::delete_branch(self.repo_path, &self.branch_name);
+        }
+    }
+}
+
 fn prepare_campaign_broker(
     repo_path: &Path,
     run_dir: &Path,
@@ -179,9 +216,37 @@ fn prepare_campaign_broker(
     campaign: &ValidatedCampaign,
     store: &AdvisorStore,
 ) -> Result<(Arc<SwarmBroker>, String, RunRecord, Vec<BriefProposal>), HubError> {
+    let gh_binding = store.get_repo_integrations().ok().and_then(|c| c.github);
+    let mut run_root_rollback: Option<CreatedRunRootRollback<'_>> = None;
+    let broker_repo_root = if let Some(gh) = gh_binding.as_ref().filter(|g| g.pr_per_swarm) {
+        let base = super::github_pr::effective_base_branch(gh);
+        if git::is_git_repo(repo_path) && git::current_branch(repo_path).as_deref() == Some(base) {
+            let branch = build_swarm_pr_branch(run_id, &campaign.title);
+            let run_root = super::run_root_worktree_dir(run_dir);
+            if let Some(parent) = run_root.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let branch_existed_before = git::branch_exists(repo_path, &branch);
+            let created =
+                git::create_worktree(repo_path, &run_root, &branch).map_err(BrokerError::Git)?;
+            run_root_rollback = Some(CreatedRunRootRollback {
+                repo_path,
+                worktree_dir: created.clone(),
+                branch_name: branch,
+                branch_existed_before,
+                armed: true,
+            });
+            created
+        } else {
+            repo_path.to_path_buf()
+        }
+    } else {
+        repo_path.to_path_buf()
+    };
+
     let workflow_mode = campaign.workflow_mode();
     let (broker, coord_token) =
-        SwarmBroker::open_for_hub(repo_path.to_path_buf(), run_dir.to_path_buf(), hub_home)?;
+        SwarmBroker::open_for_hub(broker_repo_root, run_dir.to_path_buf(), hub_home)?;
     broker.set_proof_tier(campaign.proof_tier)?;
     broker.set_workflow_mode(workflow_mode)?;
     if briefs.iter().any(|b| b.benchmark_required) {
@@ -197,7 +262,6 @@ fn prepare_campaign_broker(
     let broker = Arc::new(broker);
 
     let started_at_utc = Utc::now().to_rfc3339();
-    let gh_binding = store.get_repo_integrations().ok().and_then(|c| c.github);
     let effective_goal = super::github_pr::augment_goal_for_pr_per_swarm(
         &campaign.composed_goal,
         gh_binding.as_ref(),
@@ -219,6 +283,9 @@ fn prepare_campaign_broker(
     let updated_briefs = store.record_campaign_launch(&rec, briefs)?;
     for brief in briefs {
         super::github_pr::attach_run_to_brief_issue_link(store, &brief.id, run_id);
+    }
+    if let Some(rollback) = run_root_rollback.as_mut() {
+        rollback.disarm();
     }
     Ok((broker, coord_token, rec, updated_briefs))
 }
