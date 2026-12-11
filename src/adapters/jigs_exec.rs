@@ -8,7 +8,7 @@ use crate::adapters::jigs::{CheckStatus, JigStepReport};
 use crate::adapters::packs_loader::PacksLoader;
 use crate::adapters::platform::win_compat::strip_verbatim_disk_prefix;
 use crate::adapters::worktree_cache;
-use crate::core::check_mode::{CheckMode, select_jigs_for_diff};
+use crate::core::check_mode::{CheckMode, JigSpec, select_jigs_for_diff};
 
 /// Default time limit for one check command; a deadlocked test must not hold a worker forever.
 const DEFAULT_CHECK_TIMEOUT_SECS: u64 = 30 * 60;
@@ -193,35 +193,12 @@ struct JigExecCtx<'a> {
     builtin_jigs_root: Option<&'a Path>,
 }
 
-/// Executes configured jig scripts (in parallel when multiple jigs are active) and oracle commands
-/// with `SWARM_CHECK_MODE` + `--mode` and optional shared build-cache environment variables.
-pub(super) fn run_configured_jigs(
+fn plan_jigs(
     target: &Path,
     config: &ProjectConfig,
     packs: &PacksLoader,
-    base_sha: Option<&str>,
     changed_files: Option<&[String]>,
-    mode: CheckMode,
-) -> Vec<JigStepReport> {
-    let normalized_target = strip_verbatim_disk_prefix(target.to_path_buf());
-    let target = normalized_target.as_path();
-    if !target.is_dir()
-        && (!config.project.jigs.is_empty() || !config.oracle.extra_checks.is_empty())
-    {
-        let name = config
-            .project
-            .jigs
-            .first()
-            .map_or_else(|| "oracle".to_owned(), |j| j.step_name());
-        return vec![code_failure_step(
-            name,
-            format!(
-                "jig harness fault: target directory '{}' does not exist",
-                target.display()
-            ),
-        )];
-    }
-
+) -> Vec<PlannedJig> {
     let selected_jigs = select_jigs_for_diff(&config.project.jigs, changed_files);
     let mut planned = Vec::with_capacity(selected_jigs.len());
     for jig in &selected_jigs {
@@ -261,6 +238,39 @@ pub(super) fn run_configured_jigs(
             });
         }
     }
+    planned
+}
+
+/// Executes configured jig scripts (in parallel when multiple jigs are active) and oracle commands
+/// with `SWARM_CHECK_MODE` + `--mode` and optional shared build-cache environment variables.
+pub(super) fn run_configured_jigs(
+    target: &Path,
+    config: &ProjectConfig,
+    packs: &PacksLoader,
+    base_sha: Option<&str>,
+    changed_files: Option<&[String]>,
+    mode: CheckMode,
+) -> Vec<JigStepReport> {
+    let normalized_target = strip_verbatim_disk_prefix(target.to_path_buf());
+    let target = normalized_target.as_path();
+    if !target.is_dir()
+        && (!config.project.jigs.is_empty() || !config.oracle.extra_checks.is_empty())
+    {
+        let name = config
+            .project
+            .jigs
+            .first()
+            .map_or_else(|| "oracle".to_owned(), JigSpec::step_name);
+        return vec![code_failure_step(
+            name,
+            format!(
+                "jig harness fault: target directory '{}' does not exist",
+                target.display()
+            ),
+        )];
+    }
+
+    let planned = plan_jigs(target, config, packs, changed_files);
 
     let runnable_count = planned
         .iter()
