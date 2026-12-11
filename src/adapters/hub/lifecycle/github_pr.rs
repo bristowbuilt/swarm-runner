@@ -1360,4 +1360,21 @@ mod tests {
 
         server.abort();
     }
+
+    #[test]
+    fn effective_base_branch_trims_and_defaults_to_main() {
+        let mk = |base: Option<&str>| GitHubRepoBinding {
+            owner: "acme".into(),
+            repo: "demo".into(),
+            pr_per_swarm: true,
+            draft_pr_default: true,
+            base_branch: base.map(str::to_owned),
+            auto_detected: false,
+        };
+        assert_eq!(effective_base_branch(&mk(None)), "main");
+        assert_eq!(effective_base_branch(&mk(Some(""))), "main");
+        assert_eq!(effective_base_branch(&mk(Some("   "))), "main");
+        assert_eq!(effective_base_branch(&mk(Some("  develop  "))), "develop");
+        assert_eq!(effective_base_branch(&mk(Some("release/v1"))), "release/v1");
+    }
 }
