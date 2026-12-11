@@ -658,7 +658,7 @@ fn write_executable(path: &Path, body: &str) {
 
 fn gated_jig_script(runs_file: &Path, started_file: &Path, release_file: &Path) -> String {
     format!(
-        "#!/bin/sh\necho run >> \"{}\"\ntouch \"{}\"\ni=0\nwhile [ ! -f \"{}\" ] && [ \"$i\" -lt 40 ]; do\n  sleep 0.1\n  i=$((i + 1))\ndone\nexit 0\n",
+        "#!/bin/sh\necho run >> \"{}\"\ntouch \"{}\"\ni=0\nwhile [ ! -f \"{}\" ] && [ \"$i\" -lt 600 ]; do\n  sleep 0.1\n  i=$((i + 1))\ndone\nexit 0\n",
         runs_file.display(),
         started_file.display(),
         release_file.display(),
