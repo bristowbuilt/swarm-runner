@@ -81,12 +81,16 @@ elif command -v python >/dev/null 2>&1 && python -c 'import sys; sys.exit(0 if s
 fi
 
 if [ -n "$py_bin" ]; then
-  "$py_bin" - "$mig_dir" <<'PYEOF'
+  "$py_bin" - "$mig_dir" "$dir" "$base" <<'PYEOF'
 import os
 import re
+import subprocess
 import sys
 
 mig_dir = sys.argv[1]
+target_dir = sys.argv[2]
+base_sha = sys.argv[3]
+
 sql_files = sorted(
     f for f in os.listdir(mig_dir)
     if f.endswith(".sql") and os.path.isfile(os.path.join(mig_dir, f))
@@ -94,26 +98,139 @@ sql_files = sorted(
 if not sql_files:
     sys.exit(0)
 
+
+def compute_scoped_files(repo_dir, base):
+    """Return set of filenames directly inside <repo_dir>/migrations/ changed since base."""
+    prefix_proc = subprocess.run(
+        ["git", "-C", repo_dir, "rev-parse", "--show-prefix"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if prefix_proc.returncode != 0:
+        print(
+            f"sql-migrations jig: failed to resolve git prefix in '{repo_dir}': {prefix_proc.stderr.strip()}",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    repo_prefix = prefix_proc.stdout.strip().replace("\\", "/")
+    if repo_prefix and not repo_prefix.endswith("/"):
+        repo_prefix += "/"
+    diff_mig_prefix = f"{repo_prefix}migrations/"
+
+    scoped = set()
+
+    diff_proc = subprocess.run(
+        ["git", "-C", repo_dir, "diff", "--name-only", "-z", base, "--", "migrations/"],
+        capture_output=True,
+        check=False,
+    )
+    if diff_proc.returncode != 0:
+        err_msg = diff_proc.stderr.decode("utf-8", errors="replace").strip()
+        print(
+            f"sql-migrations jig: git diff failed for --base '{base}': {err_msg}",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    for raw_path in diff_proc.stdout.decode("utf-8", errors="surrogateescape").split("\0"):
+        if not raw_path:
+            continue
+        norm = raw_path.replace("\\", "/")
+        if norm.startswith(diff_mig_prefix):
+            rel_name = norm[len(diff_mig_prefix):]
+            if rel_name and "/" not in rel_name:
+                scoped.add(rel_name)
+
+    untracked_proc = subprocess.run(
+        [
+            "git",
+            "-C",
+            repo_dir,
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+            "migrations/",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    if untracked_proc.returncode != 0:
+        err_msg = untracked_proc.stderr.decode("utf-8", errors="replace").strip()
+        print(
+            f"sql-migrations jig: git ls-files failed in '{repo_dir}': {err_msg}",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    for raw_path in untracked_proc.stdout.decode("utf-8", errors="surrogateescape").split("\0"):
+        if not raw_path:
+            continue
+        norm = raw_path.replace("\\", "/")
+        if norm.startswith("migrations/"):
+            rel_name = norm[len("migrations/"):]
+        elif norm.startswith(diff_mig_prefix):
+            rel_name = norm[len(diff_mig_prefix):]
+        else:
+            continue
+        if rel_name and "/" not in rel_name:
+            scoped.add(rel_name)
+
+    return scoped
+
+
+scoped_files = compute_scoped_files(target_dir, base_sha) if base_sha else None
+
+
+def in_scope(fname):
+    return scoped_files is None or fname in scoped_files
+
+
 errors = []
 
 # 1. Monotonic numeric naming: ^\d+[_-].+\.sql$ with unique numeric prefix.
 NUM_PREFIX_RE = re.compile(r"^(\d+)[_-].+\.sql$")
-seen_prefixes = {}
+seen_prefixes = {}  # num_val -> list of (fname, raw_prefix)
 for fname in sql_files:
     m = NUM_PREFIX_RE.match(fname)
     if not m:
-        errors.append(
-            f"migrations/{fname}: unnumbered migration filename — prefix with a monotonic number (e.g. 0001_{fname})"
-        )
+        if in_scope(fname):
+            errors.append(
+                f"migrations/{fname}: unnumbered migration filename — prefix with a monotonic number (e.g. 0001_{fname})"
+            )
         continue
     num_val = int(m.group(1))
-    if num_val in seen_prefixes:
-        errors.append(
-            f"migrations/{fname}: duplicate numeric prefix '{m.group(1)}' "
-            f"(conflicts with '{seen_prefixes[num_val]}') — renumber to a strictly increasing prefix"
-        )
+    seen_prefixes.setdefault(num_val, []).append((fname, m.group(1)))
+
+for num_val, entries in seen_prefixes.items():
+    if len(entries) < 2:
+        continue
+    if scoped_files is None:
+        first_fname = entries[0][0]
+        for fname, raw_prefix in entries[1:]:
+            errors.append(
+                f"migrations/{fname}: duplicate numeric prefix '{raw_prefix}' "
+                f"(conflicts with '{first_fname}') — renumber to a strictly increasing prefix"
+            )
     else:
-        seen_prefixes[num_val] = fname
+        baseline_entries = [f for f, _ in entries if not in_scope(f)]
+        scoped_entries = [(f, p) for f, p in entries if in_scope(f)]
+        if not scoped_entries:
+            continue
+        if baseline_entries:
+            conflict = baseline_entries[0]
+            for fname, raw_prefix in scoped_entries:
+                errors.append(
+                    f"migrations/{fname}: duplicate numeric prefix '{raw_prefix}' "
+                    f"(conflicts with '{conflict}') — renumber to a strictly increasing prefix"
+                )
+        else:
+            first_fname = scoped_entries[0][0]
+            for fname, raw_prefix in scoped_entries[1:]:
+                errors.append(
+                    f"migrations/{fname}: duplicate numeric prefix '{raw_prefix}' "
+                    f"(conflicts with '{first_fname}') — renumber to a strictly increasing prefix"
+                )
 
 
 def strip_comments_and_strings(sql):
@@ -265,25 +382,26 @@ for fname in sql_files:
         raw_sql = fh.read()
     cleaned = strip_comments_and_strings(raw_sql)
 
-    # 2. Bare TIMESTAMP check (must use TIMESTAMPTZ or TIMESTAMP WITH TIME ZONE).
-    for m in TIMESTAMP_RE.finditer(cleaned):
-        qual = m.group(1) or ""
-        norm_qual = " ".join(qual.upper().split())
-        if norm_qual != "WITH TIME ZONE":
-            line = cleaned.count("\n", 0, m.start()) + 1
-            errors.append(
-                f"migrations/{fname}:{line}: bare TIMESTAMP found — use TIMESTAMPTZ (or TIMESTAMP WITH TIME ZONE)"
-            )
+    if in_scope(fname):
+        # 2. Bare TIMESTAMP check (must use TIMESTAMPTZ or TIMESTAMP WITH TIME ZONE).
+        for m in TIMESTAMP_RE.finditer(cleaned):
+            qual = m.group(1) or ""
+            norm_qual = " ".join(qual.upper().split())
+            if norm_qual != "WITH TIME ZONE":
+                line = cleaned.count("\n", 0, m.start()) + 1
+                errors.append(
+                    f"migrations/{fname}:{line}: bare TIMESTAMP found — use TIMESTAMPTZ (or TIMESTAMP WITH TIME ZONE)"
+                )
 
-    # 3. Guarded DROP (IF EXISTS) check.
-    for m in DROP_RE.finditer(cleaned):
-        after = cleaned[m.end():]
-        if not re.match(r"\s+IF\s+EXISTS\b", after, re.IGNORECASE):
-            line = cleaned.count("\n", 0, m.start()) + 1
-            kind = " ".join(m.group(1).upper().split())
-            errors.append(
-                f"migrations/{fname}:{line}: unguarded DROP {kind} — add IF EXISTS (e.g. DROP {kind} IF EXISTS ...)"
-            )
+        # 3. Guarded DROP (IF EXISTS) check.
+        for m in DROP_RE.finditer(cleaned):
+            after = cleaned[m.end():]
+            if not re.match(r"\s+IF\s+EXISTS\b", after, re.IGNORECASE):
+                line = cleaned.count("\n", 0, m.start()) + 1
+                kind = " ".join(m.group(1).upper().split())
+                errors.append(
+                    f"migrations/{fname}:{line}: unguarded DROP {kind} — add IF EXISTS (e.g. DROP {kind} IF EXISTS ...)"
+                )
 
     # 4. Collect foreign keys and covering indexes across statements.
     for stmt in cleaned.split(";"):
@@ -350,18 +468,33 @@ for fname in sql_files:
             ):
                 add_index(table, parse_col_list(m_ap.group(1)))
             for m_ac in re.finditer(
-                r'\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))\s+([^,;]+)',
+                r'\bADD\s+(COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))\s+([^,;]+)',
                 rest,
                 re.IGNORECASE,
             ):
-                col = (m_ac.group(1) or m_ac.group(2) or m_ac.group(3)).lower()
-                defn = m_ac.group(4)
+                has_column_kw = m_ac.group(1) is not None
+                quoted_col = m_ac.group(2) or m_ac.group(3)
+                unquoted_col = m_ac.group(4)
+                defn = m_ac.group(5)
+                if not has_column_kw and unquoted_col is not None:
+                    kw = unquoted_col.upper()
+                    if kw == "CONSTRAINT":
+                        continue
+                    if kw == "FOREIGN" and re.match(r"KEY\b", defn, re.IGNORECASE):
+                        continue
+                    if kw == "PRIMARY" and re.match(r"KEY\b", defn, re.IGNORECASE):
+                        continue
+                    if kw in ("UNIQUE", "CHECK", "EXCLUDE"):
+                        continue
+                col = (quoted_col or unquoted_col).lower()
                 if re.search(r"\bPRIMARY\s+KEY\b|\bUNIQUE\b", defn, re.IGNORECASE):
                     add_index(table, (col,))
                 if re.search(r"\bREFERENCES\b", defn, re.IGNORECASE):
                     foreign_keys.append((fname, table, (col,)))
 
 for fname, table, fk_cols in foreign_keys:
+    if not in_scope(fname):
+        continue
     idxs = indexed_prefixes.get(table, [])
     covered = any(len(idx) >= len(fk_cols) and idx[:len(fk_cols)] == fk_cols for idx in idxs)
     if not covered:

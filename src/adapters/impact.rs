@@ -65,7 +65,7 @@ pub fn run_impact_scan(
                 return true;
             }
             let rel_str = path_to_rel_cow(rel);
-            if rel_str == ".git" || rel_str.starts_with(".git/") {
+            if is_unconditionally_excluded(&rel_str) {
                 return false;
             }
             !is_excluded(&rel_str, &excludes_for_filter)
@@ -130,7 +130,10 @@ impl ParallelVisitor for ImpactVisitor<'_> {
             return WalkState::Continue;
         };
         let rel_str = path_to_rel_cow(rel);
-        if is_excluded(&rel_str, self.normalized_excludes) || !is_impact_surface_ext(&rel_str) {
+        if is_unconditionally_excluded(&rel_str)
+            || is_excluded(&rel_str, self.normalized_excludes)
+            || !is_impact_surface_ext(&rel_str)
+        {
             return WalkState::Continue;
         }
 
@@ -180,6 +183,13 @@ fn path_to_rel_cow(rel: &Path) -> Cow<'_, str> {
     } else {
         lossy
     }
+}
+
+fn is_unconditionally_excluded(rel_str: &str) -> bool {
+    rel_str == ".git"
+        || rel_str.starts_with(".git/")
+        || rel_str == ".swarm"
+        || rel_str.starts_with(".swarm/")
 }
 
 fn is_excluded(rel_str: &str, exclude_dirs: &[String]) -> bool {
@@ -238,7 +248,7 @@ mod tests {
                     return true;
                 }
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
-                if rel_str == ".git" || rel_str.starts_with(".git/") {
+                if is_unconditionally_excluded(&rel_str) {
                     return false;
                 }
                 !is_excluded(&rel_str, &excludes_for_filter)
@@ -254,7 +264,10 @@ mod tests {
                 continue;
             };
             let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if is_excluded(&rel_str, &normalized_excludes) || !is_impact_surface_ext(&rel_str) {
+            if is_unconditionally_excluded(&rel_str)
+                || is_excluded(&rel_str, &normalized_excludes)
+                || !is_impact_surface_ext(&rel_str)
+            {
                 continue;
             }
             if entry
@@ -385,5 +398,58 @@ mod tests {
             );
             assert_ne!(actual_first.hits.len(), 0);
         }
+    }
+
+    #[test]
+    fn impact_scan_unconditionally_excludes_swarm_without_gitignore_or_config()
+    -> std::io::Result<()> {
+        let tmp = tempfile::TempDir::new()?;
+        let root = tmp.path();
+
+        write_fixture_file(root, ".gitignore", b"target/\n")?;
+        write_fixture_file(
+            root,
+            "src/lib.rs",
+            b"pub fn vorta_target_fn() -> u32 { 1 }\n",
+        )?;
+        write_fixture_file(
+            root,
+            "src/caller.rs",
+            b"pub fn run() -> u32 { vorta_target_fn() }\n",
+        )?;
+        write_fixture_file(
+            root,
+            ".swarm/runs/run-1/worktrees/spec-author/src/lib.rs",
+            b"pub fn stub() { let _ = vorta_target_fn(); todo!() }\n",
+        )?;
+        write_fixture_file(
+            root,
+            ".swarm_extra/caller.rs",
+            b"pub fn sibling() -> u32 { vorta_target_fn() }\n",
+        )?;
+
+        let mut config = ProjectConfig::default();
+        config.ratchet.exclude_dirs = vec!["target".to_owned()];
+        let targets = vec!["vorta_target_fn".to_owned()];
+
+        let parallel = run_impact_scan(root, &config, &targets, None);
+        let sequential = reference_sequential_run_impact_scan(root, &config, &targets, None);
+        assert_eq!(parallel, sequential);
+        assert!(parallel.hits.iter().any(|h| h.path == "src/caller.rs"));
+        assert!(
+            parallel
+                .hits
+                .iter()
+                .any(|h| h.path == ".swarm_extra/caller.rs")
+        );
+        assert!(
+            !parallel
+                .hits
+                .iter()
+                .any(|h| h.path == ".swarm" || h.path.starts_with(".swarm/")),
+            "unexpected .swarm hit: {:?}",
+            parallel.hits
+        );
+        Ok(())
     }
 }

@@ -1603,6 +1603,283 @@ mod t3_jigs_spec {
         }
     }
 
+    #[test]
+    fn inv_j4_sql_migrations_alter_table_add_fk_regression() {
+        let tmp = TempDir::new().expect("tempdir");
+        let embedded = PacksLoader::new(tmp.path().join("missing-packs"));
+        let probe = tmp.path().join("probe");
+        fs::create_dir_all(&probe).expect("mkdir probe");
+        let script = embedded
+            .resolve_jig_check_script(&probe, &[], "sql-migrations")
+            .expect("resolve embedded sql-migrations jig");
+
+        let write_mig = |dir: &Path, name: &str, sql: &str| {
+            let mig = dir.join("migrations");
+            fs::create_dir_all(&mig).expect("mkdir migrations");
+            fs::write(mig.join(name), sql).expect("write sql");
+        };
+
+        // 1. ADD CONSTRAINT fk_name FOREIGN KEY (user_id) REFERENCES users(id): indexed -> exit 0.
+        let named_indexed = tmp.path().join("alter-named-fk-indexed");
+        write_mig(
+            &named_indexed,
+            "0001_init.sql",
+            "CREATE TABLE users (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL);\n\
+             CREATE TABLE orders (id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL);\n\
+             ALTER TABLE orders ADD CONSTRAINT fk_orders_user FOREIGN KEY (user_id) REFERENCES users(id);\n\
+             CREATE INDEX idx_orders_user_id ON orders (user_id);\n",
+        );
+        let out = Command::new(&script)
+            .args(["--mode", "full"])
+            .arg(&named_indexed)
+            .output()
+            .expect("run named indexed");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "indexed ADD CONSTRAINT FOREIGN KEY must exit 0; output={}",
+            combined_output(&out)
+        );
+
+        // 2. ADD CONSTRAINT fk_name FOREIGN KEY (user_id) REFERENCES users(id): unindexed -> exit 1
+        //    naming orders(user_id) and NOT (constraint).
+        let named_unindexed = tmp.path().join("alter-named-fk-unindexed");
+        write_mig(
+            &named_unindexed,
+            "0001_init.sql",
+            "CREATE TABLE users (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL);\n\
+             CREATE TABLE orders (id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL);\n\
+             ALTER TABLE orders ADD CONSTRAINT fk_orders_user FOREIGN KEY (user_id) REFERENCES users(id);\n",
+        );
+        let out = Command::new(&script)
+            .args(["--mode", "full"])
+            .arg(&named_unindexed)
+            .output()
+            .expect("run named unindexed");
+        let text = combined_output(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "unindexed ADD CONSTRAINT FOREIGN KEY must exit 1; output={text}"
+        );
+        assert!(
+            text.contains("orders(user_id)") && !text.contains("(constraint)"),
+            "expected orders(user_id) without phantom (constraint); output={text}"
+        );
+
+        // 3. ADD FOREIGN KEY (user_id) REFERENCES users(id): indexed -> exit 0.
+        let anon_indexed = tmp.path().join("alter-anon-fk-indexed");
+        write_mig(
+            &anon_indexed,
+            "0001_init.sql",
+            "CREATE TABLE users (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL);\n\
+             CREATE TABLE orders (id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL);\n\
+             ALTER TABLE orders ADD FOREIGN KEY (user_id) REFERENCES users(id);\n\
+             CREATE INDEX idx_orders_user_id ON orders (user_id);\n",
+        );
+        let out = Command::new(&script)
+            .args(["--mode", "full"])
+            .arg(&anon_indexed)
+            .output()
+            .expect("run anon indexed");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "indexed ADD FOREIGN KEY must exit 0; output={}",
+            combined_output(&out)
+        );
+
+        // 4. ADD FOREIGN KEY (user_id) REFERENCES users(id): unindexed -> exit 1
+        //    naming orders(user_id) and NOT (foreign).
+        let anon_unindexed = tmp.path().join("alter-anon-fk-unindexed");
+        write_mig(
+            &anon_unindexed,
+            "0001_init.sql",
+            "CREATE TABLE users (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL);\n\
+             CREATE TABLE orders (id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL);\n\
+             ALTER TABLE orders ADD FOREIGN KEY (user_id) REFERENCES users(id);\n",
+        );
+        let out = Command::new(&script)
+            .args(["--mode", "full"])
+            .arg(&anon_unindexed)
+            .output()
+            .expect("run anon unindexed");
+        let text = combined_output(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "unindexed ADD FOREIGN KEY must exit 1; output={text}"
+        );
+        assert!(
+            text.contains("orders(user_id)") && !text.contains("(foreign)"),
+            "expected orders(user_id) without phantom (foreign); output={text}"
+        );
+    }
+
+    #[test]
+    fn inv_j4_sql_migrations_base_scoping_regression() {
+        let tmp = TempDir::new().expect("tempdir");
+        let embedded = PacksLoader::new(tmp.path().join("missing-packs"));
+        let repo = tmp.path().join("sql-base-scoped");
+        let mig = repo.join("migrations");
+        fs::create_dir_all(&mig).expect("mkdir migrations");
+        init_git_repo(&repo);
+
+        // Pre-existing immutable baseline migration with violations (bare TIMESTAMP, unguarded DROP,
+        // unindexed FK) plus a valid table+index for cross-migration index coverage.
+        fs::write(
+            mig.join("0001_legacy.sql"),
+            "CREATE TABLE users (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMP NOT NULL);\n\
+             CREATE TABLE orgs (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL);\n\
+             CREATE TABLE accounts (id BIGSERIAL PRIMARY KEY, org_id BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL);\n\
+             CREATE INDEX idx_accounts_org_id ON accounts (org_id);\n\
+             CREATE TABLE legacy_orders (id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id));\n\
+             DROP TABLE legacy_scratch;\n",
+        )
+        .expect("write baseline");
+        let base_sha = git_commit_all(&repo, "immutable baseline");
+
+        let script = embedded
+            .resolve_jig_check_script(&repo, &[], "sql-migrations")
+            .expect("resolve embedded sql-migrations jig");
+
+        // Without --base: baseline violations fail.
+        let without_base = Command::new(&script)
+            .args(["--mode", "full"])
+            .arg(&repo)
+            .output()
+            .expect("run without --base");
+        assert_eq!(without_base.status.code(), Some(1));
+        assert!(combined_output(&without_base).contains("0001_legacy.sql"));
+
+        // With --base <sha> and unchanged baseline: exit 0.
+        let unchanged = Command::new(&script)
+            .args(["--mode", "full", "--base", &base_sha])
+            .arg(&repo)
+            .output()
+            .expect("run unchanged --base");
+        assert_eq!(
+            unchanged.status.code(),
+            Some(0),
+            "unchanged baseline violations must be ignored under --base; output={}",
+            combined_output(&unchanged)
+        );
+
+        // Cross-migration indexes (in baseline and in another new migration) satisfy new FKs -> exit 0.
+        fs::write(
+            mig.join("0002_new_fks.sql"),
+            "ALTER TABLE accounts ADD CONSTRAINT fk_accounts_org FOREIGN KEY (org_id) REFERENCES orgs(id);\n\
+             CREATE TABLE sessions (id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL REFERENCES users(id), created_at TIMESTAMPTZ NOT NULL);\n",
+        )
+        .expect("write 0002");
+        fs::write(
+            mig.join("0003_sessions_idx.sql"),
+            "CREATE INDEX idx_sessions_user_id ON sessions (user_id);\n",
+        )
+        .expect("write 0003");
+        let cross_idx = Command::new(&script)
+            .args(["--mode", "full", "--base", &base_sha])
+            .arg(&repo)
+            .output()
+            .expect("run cross-migration idx");
+        assert_eq!(
+            cross_idx.status.code(),
+            Some(0),
+            "cross-migration indexes must satisfy new FKs under --base; output={}",
+            combined_output(&cross_idx)
+        );
+        let _clean_sha = git_commit_all(&repo, "clean scoped migrations");
+
+        // Untracked new migration with violation -> exit 1 naming new file only.
+        let untracked_bad = mig.join("0004_untracked_bad.sql");
+        fs::write(
+            &untracked_bad,
+            "CREATE TABLE events (id BIGSERIAL PRIMARY KEY, occurred_at TIMESTAMP NOT NULL);\n",
+        )
+        .expect("write untracked bad");
+        let untracked_out = Command::new(&script)
+            .args(["--mode", "full", "--base", &base_sha])
+            .arg(&repo)
+            .output()
+            .expect("run untracked bad");
+        let untracked_text = combined_output(&untracked_out);
+        assert_eq!(untracked_out.status.code(), Some(1));
+        assert!(
+            untracked_text.contains("0004_untracked_bad.sql")
+                && !untracked_text.contains("0001_legacy.sql"),
+            "output={untracked_text}"
+        );
+        fs::remove_file(&untracked_bad).expect("remove untracked bad");
+
+        // Duplicate numeric prefix colliding with unchanged baseline -> exit 1.
+        for dup_name in ["0001_aaa_dup.sql", "0001_zzz_dup.sql"] {
+            let dup_path = mig.join(dup_name);
+            fs::write(
+                &dup_path,
+                "CREATE TABLE dup_tbl (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL);\n",
+            )
+            .expect("write dup");
+            let dup_out = Command::new(&script)
+                .args(["--mode", "full", "--base", &base_sha])
+                .arg(&repo)
+                .output()
+                .expect("run dup prefix");
+            let dup_text = combined_output(&dup_out);
+            assert_eq!(
+                dup_out.status.code(),
+                Some(1),
+                "duplicate prefix {dup_name} must fail under --base; output={dup_text}"
+            );
+            assert!(
+                dup_text.contains(dup_name),
+                "output must name {dup_name}; output={dup_text}"
+            );
+            fs::remove_file(&dup_path).expect("remove dup");
+        }
+
+        // Tracked new migration with violation -> exit 1 naming tracked file only.
+        fs::write(mig.join("0004_tracked_bad.sql"), "DROP TABLE temp_old;\n")
+            .expect("write tracked bad");
+        let _bad_sha = git_commit_all(&repo, "tracked bad migration");
+        let tracked_out = Command::new(&script)
+            .args(["--mode", "full", "--base", &base_sha])
+            .arg(&repo)
+            .output()
+            .expect("run tracked bad");
+        let tracked_text = combined_output(&tracked_out);
+        assert_eq!(tracked_out.status.code(), Some(1));
+        assert!(
+            tracked_text.contains("0004_tracked_bad.sql")
+                && !tracked_text.contains("0001_legacy.sql"),
+            "output={tracked_text}"
+        );
+
+        // Modified baseline migration -> exit 1 naming modified baseline file.
+        let mod_repo = tmp.path().join("sql-base-modified");
+        let mod_mig = mod_repo.join("migrations");
+        fs::create_dir_all(&mod_mig).expect("mkdir mod migrations");
+        init_git_repo(&mod_repo);
+        fs::write(
+            mod_mig.join("0001_base.sql"),
+            "CREATE TABLE t (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMP NOT NULL);\n",
+        )
+        .expect("write mod base");
+        let mod_base = git_commit_all(&mod_repo, "mod base");
+        fs::write(
+            mod_mig.join("0001_base.sql"),
+            "CREATE TABLE t (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMP NOT NULL, updated_at TIMESTAMP);\n",
+        )
+        .expect("modify base");
+        let mod_out = Command::new(&script)
+            .args(["--mode", "full", "--base", &mod_base])
+            .arg(&mod_repo)
+            .output()
+            .expect("run modified baseline");
+        let mod_text = combined_output(&mod_out);
+        assert_eq!(mod_out.status.code(), Some(1));
+        assert!(mod_text.contains("0001_base.sql"), "output={mod_text}");
+    }
+
     // -----------------------------------------------------------------------
     // INV-J5: SWARM_BUILTIN_JIG_DIR composition hook and JigStepReport::duration_ms.
     // -----------------------------------------------------------------------

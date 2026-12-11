@@ -111,7 +111,7 @@ impl Default for RatchetConfig {
 }
 
 fn default_exclude_dirs() -> Vec<String> {
-    ["target", "node_modules", ".git", ".repos", "dist"]
+    ["target", "node_modules", ".git", ".repos", "dist", ".swarm"]
         .into_iter()
         .map(ToOwned::to_owned)
         .collect()
