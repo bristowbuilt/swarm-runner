@@ -2225,8 +2225,13 @@ async fn test_resume_active_babysitters_rearms_only_resumable_rows() {
     }
     drop(hub1);
 
-    // B1(d): Simulate fresh Hub startup and call resume_active_pr_babysitters.
+    // B1(d): Simulate fresh Hub startup pointed at local mock endpoint (never real api.github.com).
+    let (_mock, addr, server) = spawn_mock_github().await;
     let hub2 = Arc::new(SwarmHub::open(home, Arc::new(RecordingExec::default())).unwrap());
+    hub2.set_integration_endpoints(IntegrationEndpoints::new(
+        format!("http://{addr}"),
+        format!("http://{addr}/graphql"),
+    ));
     assert_eq!(hub2.pr_babysit_active_count(), 0);
 
     let resumed = resume_active_pr_babysitters(&hub2)
@@ -2245,6 +2250,8 @@ async fn test_resume_active_babysitters_rearms_only_resumable_rows() {
     assert!(!hub2.is_pr_babysit_active(&k60));
     assert!(!hub2.is_pr_babysit_active(&k61));
     assert_eq!(hub2.pr_babysit_active_count(), 2);
+
+    server.abort();
 }
 
 #[tokio::test]
@@ -2714,10 +2721,42 @@ async fn test_hub_http_babysit_controls_status_stop_resume_and_merge_now() {
     assert_eq!(m_overlap, StatusCode::CONFLICT);
     assert!(mock.merge_requests.lock().unwrap().is_empty());
 
-    //    4d. CLEAN + disjoint base diff (`README.md`) + babysit_auto_merge == false:
-    //        Explicit manual Merge Now succeeds (200 OK), sends EXACTLY 1 merge request using
-    //        configured `babysit_merge_method` ("rebase"), marks Merged, and releases lease!
+    //    4c'. CLEAN + disjoint base diff, but live CI check failing -> refused (409), 0 merge requests!
     *mock.compare_files.lock().unwrap() = vec!["README.md".to_owned()];
+    *mock.check_runs.lock().unwrap() = json!([
+        {
+            "id": 1,
+            "name": "ci / rust-linux",
+            "status": "completed",
+            "conclusion": "failure",
+            "html_url": "https://github.com/acme/demo/runs/1"
+        }
+    ]);
+    let (m_red_ci, _, _) = hub_http_req(&router, "POST", &format!("{base_url}/merge"), "").await;
+    assert_eq!(m_red_ci, StatusCode::CONFLICT);
+    assert!(mock.merge_requests.lock().unwrap().is_empty());
+
+    //    4c''. CLEAN + green CI, but live head_sha moved to an unverified SHA -> refused (409), 0 merge requests!
+    *mock.check_runs.lock().unwrap() = json!([
+        {
+            "id": 1,
+            "name": "ci / rust-linux",
+            "status": "completed",
+            "conclusion": "success",
+            "html_url": "https://github.com/acme/demo/runs/1"
+        }
+    ]);
+    *mock.head_sha.lock().unwrap() = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_owned();
+    let (m_stale_head, _, _) =
+        hub_http_req(&router, "POST", &format!("{base_url}/merge"), "").await;
+    assert_eq!(m_stale_head, StatusCode::CONFLICT);
+    assert!(mock.merge_requests.lock().unwrap().is_empty());
+
+    //    4d. Restore verified head_sha + CLEAN + green CI + disjoint base diff (`README.md`)
+    //        with babysit_auto_merge == false: explicit manual Merge Now succeeds (200 OK),
+    //        sends EXACTLY 1 merge request using configured `babysit_merge_method` ("rebase"),
+    //        marks Merged, and releases lease!
+    *mock.head_sha.lock().unwrap() = branch_sha.clone();
     let (m_ok, m_ok_body, m_ok_raw) =
         hub_http_req(&router, "POST", &format!("{base_url}/merge"), "").await;
     assert_eq!(m_ok, StatusCode::OK, "merge ok body: {m_ok_raw}");
