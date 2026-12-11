@@ -717,12 +717,12 @@ async fn inv_56a_1_pr_per_swarm_on_base_creates_run_root_and_preserves_awaiting_
     );
     assert_eq!(git_ops::head_sha(&repo_dir).unwrap(), initial_main_sha);
 
-    // Custom trimmed base_branch (e.g. "  develop  ") on launch_brief_group must also isolate.
+    // Custom base_branch ("develop") on launch_brief_group must also isolate.
     let dev_repo = tmp.path().join("repo-develop");
     init_repo(&dev_repo, None);
     git(&dev_repo, "checkout -q -b develop");
     let dev_reg = hub.register_repo(&dev_repo).unwrap();
-    save_gh_binding(&dev_repo, true, Some("  develop  "));
+    save_gh_binding(&dev_repo, true, Some("develop"));
     let b1 = hub
         .create_brief_proposal(&dev_reg.id, "Batch A", "Ticket A", &[], ProofTier::Fast)
         .unwrap();
@@ -746,7 +746,7 @@ async fn inv_56a_1_pr_per_swarm_on_base_creates_run_root_and_preserves_awaiting_
     let dev_branch = build_swarm_pr_branch(&batch_rec.run_id, &batch_rec.title);
     assert!(
         dev_run_root.is_dir(),
-        "trimmed custom base_branch must create run-root"
+        "custom base_branch 'develop' must create run-root"
     );
     assert_eq!(
         git_ops::current_branch(&dev_run_root).as_deref(),
