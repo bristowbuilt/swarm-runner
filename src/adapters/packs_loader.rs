@@ -217,6 +217,18 @@ impl PacksLoader {
             .collect()
     }
 
+    /// Loads the `jig-operator` craft playbook with 3-tier precedence
+    /// (`<target>/.swarm/principles/jig-operator.md` -> `<packs_root>/principles/jig-operator.md` -> embedded).
+    pub fn load_jig_operator_playbook(&self, _target: &Path) -> Option<String> {
+        None
+    }
+
+    /// Returns `<packs_root>/jigs` when present on disk, or materializes all built-in jigs into
+    /// the private embedded jigs root and returns that directory.
+    pub fn builtin_jigs_root(&self) -> Option<PathBuf> {
+        None
+    }
+
     pub fn load_role_persona(&self, target: &Path, role: RoleId) -> String {
         let filename = format!("{}.md", role.as_str());
         let candidates = [

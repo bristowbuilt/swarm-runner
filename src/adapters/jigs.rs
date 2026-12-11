@@ -40,6 +40,8 @@ pub struct JigStepReport {
     pub status: CheckStatus,
     pub exit_code: i32,
     pub output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,6 +262,7 @@ fn run_diff_and_ownership_checks(
                     status: CheckStatus::MissingTool,
                     exit_code: 2,
                     output: err.to_string(),
+                    duration_ms: None,
                 });
             }
         }
@@ -299,6 +302,7 @@ fn run_diff_and_ownership_checks(
                         status: CheckStatus::MissingTool,
                         exit_code: 2,
                         output: err.to_string(),
+                        duration_ms: None,
                     });
                 }
             }

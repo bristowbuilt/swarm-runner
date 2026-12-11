@@ -117,6 +117,7 @@ fn timed_out_step(name: String, limit: Option<Duration>) -> JigStepReport {
             "check timed out after {}s and was killed (SWARM_CHECK_TIMEOUT_SECS)",
             limit.unwrap_or_default().as_secs()
         ),
+        duration_ms: None,
     }
 }
 
@@ -144,6 +145,7 @@ impl JigStepReport {
                 status: CheckStatus::MissingTool,
                 exit_code: 2,
                 output: format!("failed to launch jig shell/tool: {err_detail}"),
+                duration_ms: None,
             };
         }
         Self {
@@ -154,6 +156,7 @@ impl JigStepReport {
                 "jig harness launch fault for '{}': {err_detail}",
                 target.display()
             ),
+            duration_ms: None,
         }
     }
 }
@@ -185,6 +188,7 @@ pub(super) fn run_configured_jigs(
                 "jig harness fault: target directory '{}' does not exist",
                 target.display()
             ),
+            duration_ms: None,
         }];
     }
     let resolved_jigs: Vec<(&str, PathBuf)> = config
@@ -216,6 +220,7 @@ pub(super) fn run_configured_jigs(
                         status: CheckStatus::CodeFailure,
                         exit_code: 1,
                         output: "jig worker thread panicked".to_owned(),
+                        duration_ms: None,
                     })
                 })
                 .collect::<Vec<_>>()
@@ -272,6 +277,7 @@ fn execute_jig_script(
                 status: classify_jig_exit(code),
                 exit_code: code,
                 output: truncate_lines(&combined, 60),
+                duration_ms: None,
             }
         }
         Err(err) => {
@@ -312,6 +318,7 @@ fn execute_shell_check(
                 status: classify_jig_exit(code),
                 exit_code: code,
                 output: truncate_lines(&combined, 60),
+                duration_ms: None,
             }
         }
         Err(err) => {
