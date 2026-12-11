@@ -1550,6 +1550,44 @@ fn emit_drift_events(
     overlapping_files
 }
 
+/// Deterministic deduplication key for the active set of unresolved blocking review threads
+/// on `head_sha`, preventing repeated `ReviewFeedback` fix rounds from burning budget on the
+/// exact same already-handled thread set.
+pub fn review_feedback_handled_key(
+    head_sha: &str,
+    review_threads: &[PrReviewThread],
+    pr_author: &str,
+    viewer: Option<&str>,
+) -> Option<String> {
+    let mut ids: BTreeSet<String> = BTreeSet::new();
+    for thread in review_threads {
+        if !thread.is_resolved
+            && matches!(
+                classify_actor(&thread.author, pr_author, viewer),
+                ActorKind::Human | ActorKind::GatingReviewBot
+            )
+        {
+            let tid = if thread.id.trim().is_empty() {
+                format!(
+                    "{}:{}:{}",
+                    thread.author,
+                    thread.path.as_deref().unwrap_or(""),
+                    thread.line.unwrap_or(0)
+                )
+            } else {
+                thread.id.trim().to_owned()
+            };
+            ids.insert(tid);
+        }
+    }
+    if ids.is_empty() {
+        None
+    } else {
+        let joined = ids.into_iter().collect::<Vec<_>>().join(",");
+        Some(format!("review_handled:{}:{joined}", head_sha.trim()))
+    }
+}
+
 fn decide_or_block(next: &mut PrBabysitState, blocker: ActionableBlocker) -> BabysitAction {
     let action = decide_fix_or_escalate(next.fix_rounds_used, next.max_fix_rounds, blocker);
     if matches!(action, BabysitAction::EscalateToUser { .. }) {
@@ -1623,6 +1661,15 @@ fn compute_recommended_action(
         }
         PrBabysitMode::UntilReady | PrBabysitMode::AutoMerge => {
             if review_summary.unresolved_blocking_threads > 0 {
+                if let Some(handled_key) = review_feedback_handled_key(
+                    &obs.head_sha,
+                    &obs.review_threads,
+                    &obs.pr_author,
+                    obs.viewer.as_deref(),
+                ) && next.reported_keys.contains(&handled_key)
+                {
+                    return BabysitAction::ContinueWatching;
+                }
                 return decide_or_block(
                     next,
                     ActionableBlocker::ReviewFeedback {

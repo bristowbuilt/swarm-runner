@@ -37,8 +37,8 @@ use crate::core::pr_babysit::{
     MergeGateInput, MergeStateStatus, PrBabysitState, PrBabysitStatus, PrCommentSignal,
     PrPollObservation, PrWatcherKey, apply_poll_observation, build_check_gate_snapshot,
     classify_check_bucket, evaluate_check_gate_status, evaluate_merge_gate,
-    evaluate_review_gate_summary, record_fix_round_dispatched, sanitize_outbound_pr_text,
-    validate_babysit_worktree_target,
+    evaluate_review_gate_summary, record_fix_round_dispatched, review_feedback_handled_key,
+    sanitize_outbound_pr_text, validate_babysit_worktree_target,
 };
 use crate::core::types::{MemberName, RoleId};
 
@@ -208,42 +208,93 @@ fn spawn_babysitter_loop<E: TurnExecutor + 'static>(
     let hub_clone = Arc::clone(hub);
     let key_clone = key.clone();
     let handle = tokio::spawn(async move {
-        let mut consecutive_failures = 0u32;
-        loop {
-            sleep(BABYSIT_POLL_INTERVAL).await;
-            let still_owner = hub_clone
-                .pr_babysit_registry()
-                .lock()
-                .is_ok_and(|r| r.active_owner(&key_clone) == Some(owner_token.as_str()));
-            if !still_owner {
-                break;
-            }
-            match poll_pr_babysitter_once(&hub_clone, &repo_id, &key_clone).await {
-                Ok(state) => {
-                    consecutive_failures = 0;
-                    if !state.status.is_resumable() {
-                        hub_clone.release_pr_babysit_lease(&key_clone);
-                        break;
-                    }
+        run_babysitter_loop_inner(
+            hub_clone,
+            repo_id,
+            key_clone,
+            owner_token,
+            BABYSIT_POLL_INTERVAL,
+            MAX_CONSECUTIVE_POLL_FAILURES,
+        )
+        .await;
+    });
+    hub.register_pr_babysit_task(key, handle.abort_handle());
+}
+
+async fn run_babysitter_loop_inner<E: TurnExecutor + 'static>(
+    hub: Arc<SwarmHub<E>>,
+    repo_id: String,
+    key: PrWatcherKey,
+    owner_token: String,
+    interval: Duration,
+    max_failures: u32,
+) {
+    let mut consecutive_failures = 0u32;
+    loop {
+        sleep(interval).await;
+        let still_owner = hub
+            .pr_babysit_registry()
+            .lock()
+            .is_ok_and(|r| r.active_owner(&key) == Some(owner_token.as_str()));
+        if !still_owner {
+            break;
+        }
+        match poll_pr_babysitter_once(&hub, &repo_id, &key).await {
+            Ok(state) => {
+                consecutive_failures = 0;
+                if !state.status.is_resumable() {
+                    hub.release_pr_babysit_lease(&key);
+                    break;
                 }
-                Err(err) => {
-                    consecutive_failures += 1;
-                    tracing::warn!(
-                        repo_id = %repo_id,
-                        pr = %key_clone.canonical_id(),
-                        consecutive_failures,
-                        %err,
-                        "PR babysitter poll cycle failed"
+            }
+            Err(err) => {
+                consecutive_failures += 1;
+                tracing::warn!(
+                    repo_id = %repo_id,
+                    pr = %key.canonical_id(),
+                    consecutive_failures,
+                    %err,
+                    "PR babysitter poll cycle failed"
+                );
+                if consecutive_failures >= max_failures {
+                    let title = format!(
+                        "PR #{} babysitter stopped after {consecutive_failures} poll failures",
+                        key.pr_number()
                     );
-                    if consecutive_failures >= MAX_CONSECUTIVE_POLL_FAILURES {
-                        hub_clone.release_pr_babysit_lease(&key_clone);
-                        break;
-                    }
+                    let detail = format!(
+                        "PR #{} babysitter hit {consecutive_failures} consecutive errors and stopped watching.\n\nLast error: {err}",
+                        key.pr_number()
+                    );
+                    let _ = escalate_babysit_terminal_error(&hub, &repo_id, &key, &title, &detail);
+                    break;
                 }
             }
         }
-    });
-    hub.register_pr_babysit_task(key, handle.abort_handle());
+    }
+}
+
+fn escalate_babysit_terminal_error<E: TurnExecutor + 'static>(
+    hub: &Arc<SwarmHub<E>>,
+    repo_id: &str,
+    key: &PrWatcherKey,
+    title: &str,
+    raw_detail: &str,
+) -> Result<(PrBabysitState, SwarmEscalation), HubError> {
+    let safe_detail =
+        sanitize_outbound_pr_text(&redact_with_vault_secrets(hub.hub_home(), raw_detail), &[]);
+    let mut state = load_state(hub, repo_id, key)?;
+    let esc = write_babysit_decision_card_in_hub(hub, repo_id, &state, title, &safe_detail)?;
+    state.status = PrBabysitStatus::Blocked;
+    state.updated_at_utc = Utc::now().to_rfc3339();
+    persist_state(hub, repo_id, &state)?;
+    hub.release_pr_babysit_lease(key);
+    hub.emit(HubEvent::ReposUpdated);
+    Ok((state, esc))
+}
+
+fn is_branch_already_checked_out_err(err: &HubError) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("already used by worktree") || msg.contains("already checked out")
 }
 
 /// Executes a single live poll/triage cycle for `(repo_id, key)`.
@@ -295,7 +346,12 @@ pub async fn poll_pr_babysitter_once<E: TurnExecutor + 'static>(
                     commit_message: None,
                 };
                 client
-                    .merge_pull(&binding.owner, &binding.repo, &merge_inp)
+                    .merge_pull_with_sha(
+                        &binding.owner,
+                        &binding.repo,
+                        &merge_inp,
+                        Some(&outcome.next_state.head_sha),
+                    )
                     .await
                     .map_err(|e| HubError::InvalidPath(e.to_string()))?;
                 outcome.next_state.status = PrBabysitStatus::Merged;
@@ -312,6 +368,18 @@ pub async fn poll_pr_babysitter_once<E: TurnExecutor + 'static>(
                 load_state(hub, repo_id, key)
             }
             other => {
+                if matches!(other, ActionableBlocker::ReviewFeedback { .. })
+                    && let Some(handled_key) = review_feedback_handled_key(
+                        &obs.head_sha,
+                        &obs.review_threads,
+                        &obs.pr_author,
+                        obs.viewer.as_deref(),
+                    )
+                {
+                    outcome.next_state.reported_keys.insert(handled_key);
+                    outcome.next_state.updated_at_utc = Utc::now().to_rfc3339();
+                    persist_state(hub, repo_id, &outcome.next_state)?;
+                }
                 let diag = collect_blocker_diagnostics(&client, &binding, &obs, &other).await;
                 dispatch_pr_babysit_fix_round(hub, repo_id, key, &other, &diag).await
             }
@@ -369,7 +437,7 @@ pub async fn dispatch_pr_babysit_fix_round<E: TurnExecutor + 'static>(
         return Ok(state);
     };
 
-    let (guard, wt_dir, wt_root) = prepare_babysit_worktree(
+    let (guard, wt_dir, wt_root) = match prepare_babysit_worktree(
         hub.hub_home(),
         repo_id,
         &repo_path,
@@ -377,17 +445,76 @@ pub async fn dispatch_pr_babysit_fix_round<E: TurnExecutor + 'static>(
         &state.branch,
         &base_branch,
     )
-    .await?;
+    .await
+    {
+        Ok(tuple) => tuple,
+        Err(err) if is_branch_already_checked_out_err(&err) => {
+            let title = format!(
+                "PR #{} branch `{}` is already checked out",
+                key.pr_number(),
+                state.branch
+            );
+            let detail = format!(
+                "Could not open an isolated worktree for `{}` because that branch is currently checked out in another worktree. Switch your checkout back to `{base_branch}` (or remove the conflicting worktree) and click Resume / Retry.\n\nGit error: {err}",
+                state.branch
+            );
+            let (escalated_state, _) =
+                escalate_babysit_terminal_error(hub, repo_id, key, &title, &detail)?;
+            return Ok(escalated_state);
+        }
+        Err(err) => return Err(err),
+    };
 
     next_state.updated_at_utc = Utc::now().to_rfc3339();
     persist_state(hub, repo_id, &next_state)?;
 
     let (models, _) = resolve_effective_models_config(Some(&repo_path), hub.hub_home()).await?;
     let model_cfg = models.resolve(RoleId::Mechanic);
+    let prev_wt_head = git::head_sha(&wt_dir).unwrap_or_default();
+    let req = build_babysit_repair_request(
+        hub.hub_home(),
+        &model_cfg,
+        &wt_dir,
+        wt_root,
+        key,
+        &next_state,
+        &base_branch,
+        blocker,
+        diagnostic_context,
+    );
+    hub.executor
+        .execute_turn(req)
+        .await
+        .map_err(|e| HubError::InvalidPath(format!("babysit repair turn failed: {e}")))?;
+
+    verify_and_push_babysit_fix(hub, repo_id, key, &wt_dir, &prev_wt_head, &mut next_state).await?;
+
+    drop(guard);
+    next_state.updated_at_utc = Utc::now().to_rfc3339();
+    persist_state(hub, repo_id, &next_state)?;
+    hub.emit(HubEvent::ReposUpdated);
+    Ok(next_state)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "assembles scoped Mechanic repair TurnRequest for an isolated babysit worktree"
+)]
+fn build_babysit_repair_request(
+    hub_home: &Path,
+    model_cfg: &crate::core::providers::RoleModelTarget,
+    wt_dir: &Path,
+    wt_root: PathBuf,
+    key: &PrWatcherKey,
+    next_state: &PrBabysitState,
+    base_branch: &str,
+    blocker: &ActionableBlocker,
+    diagnostic_context: &str,
+) -> TurnRequest {
     let member =
         MemberName::parse_any("babysit-fixer").unwrap_or_else(|_| MemberName::coordinator());
     let safe_diag = sanitize_outbound_pr_text(
-        &redact_with_vault_secrets(hub.hub_home(), diagnostic_context),
+        &redact_with_vault_secrets(hub_home, diagnostic_context),
         &[],
     );
     let system_prompt = format!(
@@ -407,16 +534,14 @@ pub async fn dispatch_pr_babysit_fix_round<E: TurnExecutor + 'static>(
         blocker,
         safe_diag
     );
-
-    let prev_wt_head = git::head_sha(&wt_dir).unwrap_or_default();
-    let req = TurnRequest {
+    TurnRequest {
         member,
         role: RoleId::Mechanic,
         driver: model_cfg.driver.clone(),
         model: model_cfg.model.clone(),
         acp_command: model_cfg.command.clone(),
         billing: model_cfg.billing,
-        cwd: wt_dir.clone(),
+        cwd: wt_dir.to_path_buf(),
         run_dir: wt_root,
         system_prompt,
         user_message,
@@ -431,19 +556,7 @@ pub async fn dispatch_pr_babysit_fix_round<E: TurnExecutor + 'static>(
             crate::core::reasoning::default_reasoning_effort_for_role(RoleId::Mechanic)
         })),
         activity_tx: None,
-    };
-    hub.executor
-        .execute_turn(req)
-        .await
-        .map_err(|e| HubError::InvalidPath(format!("babysit repair turn failed: {e}")))?;
-
-    verify_and_push_babysit_fix(hub, repo_id, key, &wt_dir, &prev_wt_head, &mut next_state).await?;
-
-    drop(guard);
-    next_state.updated_at_utc = Utc::now().to_rfc3339();
-    persist_state(hub, repo_id, &next_state)?;
-    hub.emit(HubEvent::ReposUpdated);
-    Ok(next_state)
+    }
 }
 
 async fn verify_and_push_babysit_fix<E: TurnExecutor + 'static>(
@@ -471,6 +584,15 @@ async fn verify_and_push_babysit_fix<E: TurnExecutor + 'static>(
         OwnershipFence::default(),
     );
     if report.status != CheckStatus::Pass {
+        let notice = format!(
+            "PR #{} babysit repair round {} made edits on `{}` that did not pass local `run_check` ({:?}); changes were not pushed.",
+            key.pr_number(),
+            next_state.fix_rounds_used,
+            next_state.branch,
+            report.status
+        );
+        tracing::warn!(repo_id, pr = %key.canonical_id(), "{notice}");
+        emit_babysit_notice(hub, repo_id, &next_state.run_id, &notice);
         return Ok(());
     }
     if !dirty.is_empty() {
@@ -479,7 +601,17 @@ async fn verify_and_push_babysit_fix<E: TurnExecutor + 'static>(
             key.pr_number(),
             next_state.fix_rounds_used
         );
-        let _ = git::commit_all(wt_dir, &msg);
+        if let Err(err) = git::commit_all(wt_dir, &msg) {
+            let notice = format!(
+                "PR #{} babysit repair round {} failed to commit verified edits on `{}`: {err}",
+                key.pr_number(),
+                next_state.fix_rounds_used,
+                next_state.branch
+            );
+            tracing::warn!(repo_id, pr = %key.canonical_id(), "{notice}");
+            emit_babysit_notice(hub, repo_id, &next_state.run_id, &notice);
+            return Ok(());
+        }
     }
     if let Ok(new_sha) = git::head_sha(wt_dir)
         && new_sha != prev_wt_head
@@ -488,16 +620,45 @@ async fn verify_and_push_babysit_fix<E: TurnExecutor + 'static>(
             .await
             .map(|t| t.token)
             .unwrap_or_default();
-        if push_branch_to_origin(wt_dir, &next_state.branch, hub.hub_home(), &token, false)
-            .await
-            .is_ok()
+        match push_branch_to_origin(wt_dir, &next_state.branch, hub.hub_home(), &token, false).await
         {
-            next_state.head_sha = new_sha;
-            next_state.last_snapshot = None;
-            next_state.status = PrBabysitStatus::Watching;
+            Ok(()) => {
+                next_state.head_sha = new_sha;
+                next_state.last_snapshot = None;
+                next_state.status = PrBabysitStatus::Watching;
+            }
+            Err(err) => {
+                let notice = format!(
+                    "PR #{} babysit repair round {} passed checks on `{}` but failed to push to origin: {err}",
+                    key.pr_number(),
+                    next_state.fix_rounds_used,
+                    next_state.branch
+                );
+                tracing::warn!(repo_id, pr = %key.canonical_id(), "{notice}");
+                emit_babysit_notice(hub, repo_id, &next_state.run_id, &notice);
+            }
         }
     }
     Ok(())
+}
+
+fn emit_babysit_notice<E: TurnExecutor + 'static>(
+    hub: &Arc<SwarmHub<E>>,
+    repo_id: &str,
+    run_id: &str,
+    raw_notice: &str,
+) {
+    let safe =
+        sanitize_outbound_pr_text(&redact_with_vault_secrets(hub.hub_home(), raw_notice), &[]);
+    if let Ok((_, store)) = hub.open_store(repo_id)
+        && let Ok(msg) =
+            store.append_message("system", &safe, Some("github_pr_babysit"), Some(run_id))
+    {
+        hub.emit(HubEvent::AdvisorMessage {
+            repo_id: repo_id.to_owned(),
+            message: msg,
+        });
+    }
 }
 
 /// Rebases `state.branch` onto `origin/<base>` inside a dedicated isolated worktree (leaving the
@@ -514,7 +675,7 @@ pub async fn rebase_pr_babysit_branch<E: TurnExecutor + 'static>(
     key: &PrWatcherKey,
 ) -> Result<BabysitRebaseOutcome, HubError> {
     let (repo_path, base_branch, mut state) = load_repo_base_and_state(hub, repo_id, key)?;
-    let (guard, wt_dir, _wt_root) = prepare_babysit_worktree(
+    let (guard, wt_dir, _wt_root) = match prepare_babysit_worktree(
         hub.hub_home(),
         repo_id,
         &repo_path,
@@ -522,7 +683,26 @@ pub async fn rebase_pr_babysit_branch<E: TurnExecutor + 'static>(
         &state.branch,
         &base_branch,
     )
-    .await?;
+    .await
+    {
+        Ok(tuple) => tuple,
+        Err(err) if is_branch_already_checked_out_err(&err) => {
+            let title = format!(
+                "PR #{} branch `{}` is already checked out",
+                key.pr_number(),
+                state.branch
+            );
+            let detail = format!(
+                "Could not open an isolated worktree to rebase `{}` because that branch is currently checked out in another worktree. Switch your checkout back to `{base_branch}` and click Resume / Retry.\n\nGit error: {err}",
+                state.branch
+            );
+            let (_, esc) = escalate_babysit_terminal_error(hub, repo_id, key, &title, &detail)?;
+            return Ok(BabysitRebaseOutcome::ConflictEscalated {
+                escalation_id: esc.id,
+            });
+        }
+        Err(err) => return Err(err),
+    };
 
     run_git_checked(&wt_dir, &["fetch", "origin", &base_branch]).await?;
     let onto = format!("origin/{base_branch}");
@@ -703,7 +883,12 @@ pub async fn merge_pr_babysitter_now<E: TurnExecutor + 'static>(
                 commit_message: None,
             };
             let res = client
-                .merge_pull(&binding.owner, &binding.repo, &merge_inp)
+                .merge_pull_with_sha(
+                    &binding.owner,
+                    &binding.repo,
+                    &merge_inp,
+                    Some(&state.head_sha),
+                )
                 .await
                 .map_err(|e| HubError::InvalidPath(e.to_string()))?;
             state.status = PrBabysitStatus::Merged;
@@ -877,7 +1062,7 @@ async fn fetch_live_poll_observation(
     let required_checks = client
         .list_required_status_checks(o, r, &pr.base_ref)
         .await
-        .unwrap_or_default();
+        .map_err(|e| HubError::InvalidPath(e.to_string()))?;
     let pr_files = client
         .list_pull_files(o, r, num)
         .await
@@ -888,7 +1073,7 @@ async fn fetch_live_poll_observation(
     let comments = client
         .list_issue_comments(o, r, num)
         .await
-        .unwrap_or_default()
+        .map_err(|e| HubError::InvalidPath(e.to_string()))?
         .into_iter()
         .map(|c| PrCommentSignal {
             id: c.id,
@@ -900,11 +1085,11 @@ async fn fetch_live_poll_observation(
     let reviews = client
         .list_pull_review_signals(o, r, num)
         .await
-        .unwrap_or_default();
+        .map_err(|e| HubError::InvalidPath(e.to_string()))?;
     let review_threads = client
         .list_pull_review_threads(o, r, num)
         .await
-        .unwrap_or_default();
+        .map_err(|e| HubError::InvalidPath(e.to_string()))?;
     let base_diff_files = if !state.base_oid.is_empty() && state.base_oid != pr.base_sha {
         client
             .compare_changed_files(o, r, &state.base_oid, &pr.base_sha)
@@ -1055,4 +1240,510 @@ async fn run_git_checked(dir: &Path, args: &[&str]) -> Result<String, HubError> 
         )));
     }
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::too_many_lines,
+    reason = "unit tests proving R1, R2, R3, R5 and sha-pinned merge behavior"
+)]
+mod tests {
+    use std::net::SocketAddr;
+    use std::process::Command;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+
+    use axum::extract::State;
+    use axum::http::{Method, StatusCode, Uri};
+    use axum::routing::any as any_route;
+    use axum::{Json, Router};
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::adapters::drivers::{BoxTurnFuture, TurnOutcome};
+    use crate::adapters::hub_web::build_hub_router;
+    use crate::adapters::integrations::IntegrationEndpoints;
+    use crate::adapters::secrets::set_secret;
+    use crate::core::escalation::EscalationStatus;
+    use crate::core::github::GitHubMergeMethod;
+    use crate::core::integrations::{PrBabysitMode, RepoIntegrationsConfig};
+    use crate::core::pr_babysit::CheckGateSnapshot;
+
+    #[derive(Debug, Default)]
+    struct CountingExec {
+        calls: AtomicUsize,
+    }
+
+    impl TurnExecutor for CountingExec {
+        fn execute_turn(&self, _: TurnRequest) -> BoxTurnFuture<'_> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(TurnOutcome {
+                    session_id: None,
+                    final_text: "applied repair".to_owned(),
+                    quota_exhausted: false,
+                })
+            })
+        }
+    }
+
+    fn git_run(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn init_test_repo(tmp: &TempDir, branch: &str) -> (PathBuf, PathBuf, String) {
+        let home = tmp.path().join("hub");
+        let repo = tmp.path().join("repo");
+        let bare = tmp.path().join("origin.git");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(&bare).unwrap();
+        git_run(&bare, &["init", "--bare", "-q", "-b", "main"]);
+        git_run(&repo, &["init", "-q", "-b", "main"]);
+        git_run(&repo, &["config", "user.email", "t@test.local"]);
+        git_run(&repo, &["config", "user.name", "Test"]);
+        fs::write(repo.join("a.txt"), "base\n").unwrap();
+        git_run(&repo, &["add", "."]);
+        git_run(&repo, &["commit", "-q", "-m", "base"]);
+        let bare_str = bare.display().to_string();
+        git_run(&repo, &["remote", "add", "origin", &bare_str]);
+        git_run(&repo, &["push", "-q", "-u", "origin", "main"]);
+        git_run(&repo, &["checkout", "-q", "-b", branch]);
+        fs::write(repo.join("b.txt"), "swarm\n").unwrap();
+        git_run(&repo, &["add", "."]);
+        git_run(&repo, &["commit", "-q", "-m", "swarm"]);
+        let sha = git_run(&repo, &["rev-parse", "HEAD"]);
+        git_run(&repo, &["push", "-q", "-u", "origin", branch]);
+        git_run(&repo, &["checkout", "-q", "main"]);
+        (home, repo, sha)
+    }
+
+    struct MockGh {
+        head_sha: Mutex<String>,
+        thread_resolved: AtomicBool,
+        reviews_status: AtomicU16,
+        graphql_status: AtomicU16,
+        merge_payloads: Mutex<Vec<Value>>,
+    }
+
+    async fn mock_handler(
+        State(st): State<Arc<MockGh>>,
+        method: Method,
+        uri: Uri,
+        raw: String,
+    ) -> (StatusCode, Json<Value>) {
+        let path = uri.path();
+        let sha = st.head_sha.lock().unwrap().clone();
+
+        if method == Method::POST && path == "/graphql" {
+            let code = st.graphql_status.load(Ordering::SeqCst);
+            if code != 200 {
+                return (
+                    StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                    Json(json!({ "message": "graphql error" })),
+                );
+            }
+            let resolved = st.thread_resolved.load(Ordering::SeqCst);
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "data": {
+                        "repository": {
+                            "pullRequest": {
+                                "reviewThreads": {
+                                    "nodes": [{
+                                        "id": "PRRT_thread_1",
+                                        "isResolved": resolved,
+                                        "path": "b.txt",
+                                        "line": 1,
+                                        "comments": {
+                                            "nodes": [{
+                                                "author": { "login": "alice-reviewer" },
+                                                "body": "Please fix b.txt"
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }
+                })),
+            );
+        }
+
+        if method == Method::GET && path == "/repos/acme/demo/pulls/58" {
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "number": 58,
+                    "state": "open",
+                    "draft": false,
+                    "merged": false,
+                    "mergeable_state": "clean",
+                    "head": { "ref": "swarm/run-r1", "sha": sha },
+                    "base": { "ref": "main", "sha": "1111111111111111111111111111111111111111" },
+                    "html_url": "https://github.com/acme/demo/pull/58",
+                    "user": { "login": "swarm-bot" }
+                })),
+            );
+        }
+        if method == Method::GET && path.ends_with("/check-runs") {
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "check_runs": [{
+                        "id": 1,
+                        "name": "ci / rust",
+                        "status": "completed",
+                        "conclusion": "success",
+                        "html_url": "https://github.com/acme/demo/runs/1"
+                    }]
+                })),
+            );
+        }
+        if method == Method::GET && path.ends_with("/required_status_checks") {
+            return (StatusCode::OK, Json(json!({ "contexts": ["ci / rust"] })));
+        }
+        if method == Method::GET && path == "/repos/acme/demo/rules/branches/main" {
+            return (StatusCode::OK, Json(json!([])));
+        }
+        if method == Method::GET && path == "/repos/acme/demo/pulls/58/files" {
+            return (
+                StatusCode::OK,
+                Json(json!([{ "filename": "b.txt", "status": "added" }])),
+            );
+        }
+        if method == Method::GET && path == "/repos/acme/demo/issues/58/comments" {
+            return (StatusCode::OK, Json(json!([])));
+        }
+        if method == Method::GET && path == "/repos/acme/demo/pulls/58/reviews" {
+            let code = st.reviews_status.load(Ordering::SeqCst);
+            if code != 200 {
+                return (
+                    StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+                    Json(json!({ "message": "upstream reviews failure" })),
+                );
+            }
+            return (StatusCode::OK, Json(json!([])));
+        }
+        if method == Method::PUT && path == "/repos/acme/demo/pulls/58/merge" {
+            let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+            st.merge_payloads.lock().unwrap().push(parsed);
+            return (
+                StatusCode::OK,
+                Json(json!({ "merged": true, "sha": "merged_sha", "message": "ok" })),
+            );
+        }
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "message": "not found" })),
+        )
+    }
+
+    async fn spawn_mock(
+        head_sha: String,
+    ) -> (Arc<MockGh>, SocketAddr, tokio::task::JoinHandle<()>) {
+        let mock = Arc::new(MockGh {
+            head_sha: Mutex::new(head_sha),
+            thread_resolved: AtomicBool::new(false),
+            reviews_status: AtomicU16::new(200),
+            graphql_status: AtomicU16::new(200),
+            merge_payloads: Mutex::new(Vec::new()),
+        });
+        let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new()
+            .fallback(any_route(mock_handler))
+            .with_state(Arc::clone(&mock));
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (mock, addr, handle)
+    }
+
+    fn seed_state(
+        store: &AdvisorStore,
+        key: &PrWatcherKey,
+        branch: &str,
+        sha: &str,
+        status: PrBabysitStatus,
+        with_snap: bool,
+    ) {
+        let mut gating = BTreeMap::new();
+        gating.insert("ci / rust".to_owned(), CheckBucket::Pass);
+        let state = PrBabysitState {
+            key: key.clone(),
+            run_id: "run-test-1".to_owned(),
+            branch: branch.to_owned(),
+            mode: PrBabysitMode::UntilReady,
+            auto_merge_enabled: false,
+            head_sha: sha.to_owned(),
+            base_oid: "1111111111111111111111111111111111111111".to_owned(),
+            last_snapshot: with_snap.then(|| CheckGateSnapshot {
+                head_sha: sha.to_owned(),
+                gating_checks: gating,
+            }),
+            reported_keys: BTreeSet::new(),
+            bot_summaries: BTreeMap::new(),
+            merge_state: MergeStateStatus::Clean,
+            fix_rounds_used: 0,
+            max_fix_rounds: 3,
+            status,
+            last_poll_epoch_secs: with_snap.then_some(Utc::now().timestamp() - 30),
+            updated_at_utc: Utc::now().to_rfc3339(),
+        };
+        store.upsert_pr_babysit_state(&state).unwrap();
+    }
+
+    #[tokio::test]
+    async fn r1_graphql_review_threads_dedup_and_resolution() {
+        let tmp = TempDir::new().unwrap();
+        let branch = "swarm/run-r1";
+        let (home, repo, sha) = init_test_repo(&tmp, branch);
+        let (mock, addr, srv) = spawn_mock(sha.clone()).await;
+
+        set_secret(&home, "GITHUB_TOKEN", "ghp_R1TestToken1234567890").unwrap();
+        let exec = Arc::new(CountingExec::default());
+        let hub = Arc::new(SwarmHub::open(home, Arc::clone(&exec)).unwrap());
+        hub.set_integration_endpoints(IntegrationEndpoints::new(
+            format!("http://{addr}"),
+            format!("http://{addr}/graphql"),
+        ));
+        let reg = hub.register_repo(&repo).unwrap();
+        let store = AdvisorStore::open(&repo).unwrap();
+        store
+            .save_repo_integrations(&RepoIntegrationsConfig {
+                github: Some(GitHubRepoBinding {
+                    owner: "acme".into(),
+                    repo: "demo".into(),
+                    pr_per_swarm: true,
+                    base_branch: Some("main".into()),
+                    babysit_pr: PrBabysitMode::UntilReady,
+                    ..Default::default()
+                }),
+                linear: None,
+            })
+            .unwrap();
+        let key = PrWatcherKey::new("acme", "demo", 58).unwrap();
+        seed_state(&store, &key, branch, &sha, PrBabysitStatus::Watching, true);
+
+        // Poll 1: unresolved GraphQL thread dispatches exactly 1 fix round.
+        let s1 = poll_pr_babysitter_once(&hub, &reg.id, &key).await.unwrap();
+        assert_eq!(s1.fix_rounds_used, 1);
+        assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
+
+        // Poll 2 on same head with same unresolved thread MUST NOT burn round 2!
+        let s2 = poll_pr_babysitter_once(&hub, &reg.id, &key).await.unwrap();
+        assert_eq!(s2.fix_rounds_used, 1);
+        assert_eq!(exec.calls.load(Ordering::SeqCst), 1);
+        assert_ne!(s2.status, PrBabysitStatus::Ready);
+
+        // Mark GraphQL thread resolved -> next poll reaches Ready cleanly!
+        mock.thread_resolved.store(true, Ordering::SeqCst);
+        let s3 = poll_pr_babysitter_once(&hub, &reg.id, &key).await.unwrap();
+        assert_eq!(s3.status, PrBabysitStatus::Ready);
+        assert_eq!(s3.fix_rounds_used, 1);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn r2_fetch_errors_fail_closed_and_merge_pins_expected_sha() {
+        let tmp = TempDir::new().unwrap();
+        let branch = "swarm/run-r2";
+        let (home, repo, sha) = init_test_repo(&tmp, branch);
+        let (mock, addr, srv) = spawn_mock(sha.clone()).await;
+        mock.thread_resolved.store(true, Ordering::SeqCst);
+
+        set_secret(&home, "GITHUB_TOKEN", "ghp_R2TestToken1234567890").unwrap();
+        let hub = Arc::new(SwarmHub::open(home, Arc::new(CountingExec::default())).unwrap());
+        hub.set_integration_endpoints(IntegrationEndpoints::new(
+            format!("http://{addr}"),
+            format!("http://{addr}/graphql"),
+        ));
+        let reg = hub.register_repo(&repo).unwrap();
+        let store = AdvisorStore::open(&repo).unwrap();
+        store
+            .save_repo_integrations(&RepoIntegrationsConfig {
+                github: Some(GitHubRepoBinding {
+                    owner: "acme".into(),
+                    repo: "demo".into(),
+                    pr_per_swarm: true,
+                    base_branch: Some("main".into()),
+                    babysit_pr: PrBabysitMode::UntilReady,
+                    babysit_merge_method: GitHubMergeMethod::Squash,
+                    ..Default::default()
+                }),
+                linear: None,
+            })
+            .unwrap();
+        let key = PrWatcherKey::new("acme", "demo", 58).unwrap();
+        seed_state(&store, &key, branch, &sha, PrBabysitStatus::Watching, true);
+
+        // 500 on /reviews must fail closed with 0 merge calls.
+        mock.reviews_status.store(500, Ordering::SeqCst);
+        assert!(merge_pr_babysitter_now(&hub, &reg.id, 58).await.is_err());
+        assert!(poll_pr_babysitter_once(&hub, &reg.id, &key).await.is_err());
+        assert!(mock.merge_payloads.lock().unwrap().is_empty());
+
+        // 429 on GraphQL /graphql must also fail closed with 0 merge calls.
+        mock.reviews_status.store(200, Ordering::SeqCst);
+        mock.graphql_status.store(429, Ordering::SeqCst);
+        assert!(merge_pr_babysitter_now(&hub, &reg.id, 58).await.is_err());
+        assert!(mock.merge_payloads.lock().unwrap().is_empty());
+
+        // Restore 200 -> merge succeeds and pins expected `sha`!
+        mock.graphql_status.store(200, Ordering::SeqCst);
+        let outcome = merge_pr_babysitter_now(&hub, &reg.id, 58).await.unwrap();
+        assert!(matches!(outcome, MergePrNowOutcome::Merged { .. }));
+        let payloads = mock.merge_payloads.lock().unwrap().clone();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["sha"].as_str(), Some(sha.as_str()));
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn r3_build_hub_router_resumes_active_babysitters_on_startup() {
+        let tmp = TempDir::new().unwrap();
+        let branch = "swarm/run-r3";
+        let (home, repo, sha) = init_test_repo(&tmp, branch);
+        let (_mock, addr, srv) = spawn_mock(sha.clone()).await;
+
+        {
+            let hub1 =
+                Arc::new(SwarmHub::open(home.clone(), Arc::new(CountingExec::default())).unwrap());
+            let _ = hub1.register_repo(&repo).unwrap();
+            let store = AdvisorStore::open(&repo).unwrap();
+            let k58 = PrWatcherKey::new("acme", "demo", 58).unwrap();
+            let k59 = PrWatcherKey::new("acme", "demo", 59).unwrap();
+            seed_state(&store, &k58, branch, &sha, PrBabysitStatus::Watching, true);
+            seed_state(&store, &k59, branch, &sha, PrBabysitStatus::Stopped, true);
+        }
+
+        let hub2 = Arc::new(SwarmHub::open(home, Arc::new(CountingExec::default())).unwrap());
+        hub2.set_integration_endpoints(IntegrationEndpoints::new(
+            format!("http://{addr}"),
+            format!("http://{addr}/graphql"),
+        ));
+        let _router = build_hub_router(Arc::clone(&hub2));
+        // Yield to let the spawned startup resume task acquire leases.
+        for _ in 0..20 {
+            if hub2.pr_babysit_active_count() > 0 {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+        let k58 = PrWatcherKey::new("acme", "demo", 58).unwrap();
+        let k59 = PrWatcherKey::new("acme", "demo", 59).unwrap();
+        assert!(hub2.is_pr_babysit_active(&k58));
+        assert!(!hub2.is_pr_babysit_active(&k59));
+        assert_eq!(hub2.pr_babysit_active_count(), 1);
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn r5_unreachable_endpoint_and_checked_out_branch_escalate_to_blocked() {
+        let tmp = TempDir::new().unwrap();
+        let branch = "swarm/run-r5";
+        let (home, repo, sha) = init_test_repo(&tmp, branch);
+        let secret_tok = "ghp_R5SecretTokenMustNotLeak12345";
+        set_secret(&home, "GITHUB_TOKEN", secret_tok).unwrap();
+
+        let exec = Arc::new(CountingExec::default());
+        let hub = Arc::new(SwarmHub::open(home, Arc::clone(&exec)).unwrap());
+        // Bind then drop listener to get a guaranteed unreachable localhost port.
+        let dead_port = {
+            let l = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+                .await
+                .unwrap();
+            l.local_addr().unwrap().port()
+        };
+        hub.set_integration_endpoints(IntegrationEndpoints::new(
+            format!("http://127.0.0.1:{dead_port}"),
+            format!("http://127.0.0.1:{dead_port}/graphql"),
+        ));
+        let reg = hub.register_repo(&repo).unwrap();
+        let store = AdvisorStore::open(&repo).unwrap();
+        store
+            .save_repo_integrations(&RepoIntegrationsConfig {
+                github: Some(GitHubRepoBinding {
+                    owner: "acme".into(),
+                    repo: "demo".into(),
+                    pr_per_swarm: true,
+                    base_branch: Some("main".into()),
+                    babysit_pr: PrBabysitMode::UntilReady,
+                    ..Default::default()
+                }),
+                linear: None,
+            })
+            .unwrap();
+
+        // Subcase A: Watcher loop hits consecutive poll failures against unreachable endpoint ->
+        // transitions to Blocked, releases lease, and writes an AwaitingUser Decision Card.
+        let k58 = PrWatcherKey::new("acme", "demo", 58).unwrap();
+        seed_state(&store, &k58, branch, &sha, PrBabysitStatus::Watching, true);
+        hub.pr_babysit_registry()
+            .lock()
+            .unwrap()
+            .try_acquire(k58.clone(), "loop-owner")
+            .unwrap();
+        run_babysitter_loop_inner(
+            Arc::clone(&hub),
+            reg.id.clone(),
+            k58.clone(),
+            "loop-owner".to_owned(),
+            Duration::from_millis(1),
+            2,
+        )
+        .await;
+        assert!(!hub.is_pr_babysit_active(&k58));
+        assert_eq!(
+            store.get_pr_babysit_state(&k58).unwrap().unwrap().status,
+            PrBabysitStatus::Blocked
+        );
+        let cards_a = store.list_escalations().unwrap();
+        assert!(
+            cards_a
+                .iter()
+                .any(|c| c.status == EscalationStatus::AwaitingUser)
+        );
+        assert!(
+            cards_a
+                .iter()
+                .all(|c| !c.user_summary.as_deref().unwrap_or("").contains(secret_tok))
+        );
+
+        // Subcase B: Swarm branch already checked out in user's repo -> immediate Blocked + card!
+        let k59 = PrWatcherKey::new("acme", "demo", 59).unwrap();
+        seed_state(&store, &k59, branch, &sha, PrBabysitStatus::Watching, true);
+        git_run(&repo, &["checkout", "-q", branch]);
+        let blocker = ActionableBlocker::CiFailure {
+            check_names: vec!["ci / rust".to_owned()],
+            is_infra_flake: false,
+        };
+        let escalated_state = dispatch_pr_babysit_fix_round(&hub, &reg.id, &k59, &blocker, "fail")
+            .await
+            .expect("must escalate cleanly instead of silent error");
+        assert_eq!(escalated_state.status, PrBabysitStatus::Blocked);
+        assert_eq!(exec.calls.load(Ordering::SeqCst), 0);
+        let cards_b = store.list_escalations().unwrap();
+        assert!(cards_b.len() > cards_a.len());
+    }
 }

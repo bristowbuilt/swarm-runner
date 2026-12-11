@@ -204,8 +204,42 @@ async fn get_repo_integrations<E: TurnExecutor + 'static>(
 async fn put_repo_integrations<E: TurnExecutor + 'static>(
     State(hub): State<Arc<SwarmHub<E>>>,
     Path(repo_id): Path<String>,
-    Json(cfg): Json<RepoIntegrationsConfig>,
+    Json(raw_val): Json<serde_json::Value>,
 ) -> Response {
+    let mut cfg: RepoIntegrationsConfig = match serde_json::from_value(raw_val.clone()) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": format!("invalid integrations payload: {err}") })),
+            )
+                .into_response();
+        }
+    };
+    let (_repo, store) = match hub.open_store(&repo_id) {
+        Ok(pair) => pair,
+        Err(err) => return integrations_err_response(&err),
+    };
+    // Preserve persisted `babysit_*` settings whenever the incoming `github` JSON object omits
+    // those keys (e.g. legacy UI saves that only send owner/repo/pr_per_swarm/draft/base_branch).
+    if let (Some(new_gh), Some(raw_gh)) = (
+        cfg.github.as_mut(),
+        raw_val.get("github").and_then(serde_json::Value::as_object),
+    ) && let Ok(Some(prev_gh)) = store.get_repo_integrations().map(|c| c.github)
+    {
+        if !raw_gh.contains_key("babysit_pr") {
+            new_gh.babysit_pr = prev_gh.babysit_pr;
+        }
+        if !raw_gh.contains_key("babysit_max_fix_rounds") {
+            new_gh.babysit_max_fix_rounds = prev_gh.babysit_max_fix_rounds;
+        }
+        if !raw_gh.contains_key("babysit_auto_merge") {
+            new_gh.babysit_auto_merge = prev_gh.babysit_auto_merge;
+        }
+        if !raw_gh.contains_key("babysit_merge_method") {
+            new_gh.babysit_merge_method = prev_gh.babysit_merge_method;
+        }
+    }
     if let Err(err) = validate_repo_integrations_config(&cfg) {
         return (
             StatusCode::BAD_REQUEST,
@@ -213,10 +247,6 @@ async fn put_repo_integrations<E: TurnExecutor + 'static>(
         )
             .into_response();
     }
-    let (_repo, store) = match hub.open_store(&repo_id) {
-        Ok(pair) => pair,
-        Err(err) => return integrations_err_response(&err),
-    };
     if let Err(err) = store.save_repo_integrations(&cfg) {
         return integrations_err_response(&err);
     }
@@ -232,4 +262,132 @@ fn integrations_err_response(err: &HubError) -> Response {
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     (status, Json(json!({ "error": err.to_string() }))).into_response()
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "unit tests for server-side babysit setting preservation on partial UI save"
+)]
+mod tests {
+    use std::fs;
+    use std::sync::Arc;
+
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Request, StatusCode, header};
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+    use tower::ServiceExt;
+
+    use super::build_integrations_router;
+    use crate::adapters::drivers::{BoxTurnFuture, TurnExecutor, TurnOutcome, TurnRequest};
+    use crate::adapters::hub::{AdvisorStore, SwarmHub};
+    use crate::core::github::GitHubMergeMethod;
+    use crate::core::integrations::{GitHubRepoBinding, PrBabysitMode, RepoIntegrationsConfig};
+
+    #[derive(Debug, Default)]
+    struct DummyExec;
+    impl TurnExecutor for DummyExec {
+        fn execute_turn(&self, _: TurnRequest) -> BoxTurnFuture<'_> {
+            Box::pin(async move {
+                Ok(TurnOutcome {
+                    session_id: None,
+                    final_text: "ok".into(),
+                    quota_exhausted: false,
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn put_repo_integrations_preserves_babysit_fields_when_ui_payload_omits_them() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("hub");
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir_all(&repo_dir).unwrap();
+
+        let hub = Arc::new(SwarmHub::open(home, Arc::new(DummyExec)).unwrap());
+        let reg = hub.register_repo(&repo_dir).unwrap();
+        let store = AdvisorStore::open(&repo_dir).unwrap();
+        store
+            .save_repo_integrations(&RepoIntegrationsConfig {
+                github: Some(GitHubRepoBinding {
+                    owner: "acme".into(),
+                    repo: "demo".into(),
+                    pr_per_swarm: true,
+                    draft_pr_default: true,
+                    base_branch: Some("main".into()),
+                    auto_detected: false,
+                    babysit_pr: PrBabysitMode::UntilReady,
+                    babysit_max_fix_rounds: 5,
+                    babysit_auto_merge: true,
+                    babysit_merge_method: GitHubMergeMethod::Rebase,
+                }),
+                linear: None,
+            })
+            .unwrap();
+
+        let router = build_integrations_router(Arc::clone(&hub));
+        // Exact payload shape sent by ui/hub/js/14_settings_integrations.js (omits babysit_* keys).
+        let ui_payload = json!({
+            "github": {
+                "owner": "acme",
+                "repo": "demo",
+                "pr_per_swarm": true,
+                "draft_pr_default": false,
+                "base_branch": "main",
+                "auto_detected": false
+            },
+            "linear": null
+        });
+        let req = Request::builder()
+            .method("PUT")
+            .uri(format!("/api/repos/{}/integrations", reg.id))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(ui_payload.to_string()))
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["github"]["babysit_pr"].as_str(), Some("until_ready"));
+        assert_eq!(body["github"]["babysit_max_fix_rounds"].as_u64(), Some(5));
+        assert_eq!(body["github"]["babysit_auto_merge"].as_bool(), Some(true));
+        assert_eq!(
+            body["github"]["babysit_merge_method"].as_str(),
+            Some("rebase")
+        );
+        assert_eq!(body["github"]["draft_pr_default"].as_bool(), Some(false));
+
+        let reloaded = store.get_repo_integrations().unwrap().github.unwrap();
+        assert_eq!(reloaded.babysit_pr, PrBabysitMode::UntilReady);
+        assert_eq!(reloaded.babysit_max_fix_rounds, 5);
+        assert!(reloaded.babysit_auto_merge);
+        assert_eq!(reloaded.babysit_merge_method, GitHubMergeMethod::Rebase);
+
+        // Explicit babysit_pr: "off" still updates cleanly when intentionally sent.
+        let explicit_off = json!({
+            "github": {
+                "owner": "acme",
+                "repo": "demo",
+                "pr_per_swarm": true,
+                "draft_pr_default": false,
+                "base_branch": "main",
+                "auto_detected": false,
+                "babysit_pr": "off"
+            },
+            "linear": null
+        });
+        let req2 = Request::builder()
+            .method("PUT")
+            .uri(format!("/api/repos/{}/integrations", reg.id))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(explicit_off.to_string()))
+            .unwrap();
+        let resp2 = router.oneshot(req2).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let reloaded2 = store.get_repo_integrations().unwrap().github.unwrap();
+        assert_eq!(reloaded2.babysit_pr, PrBabysitMode::Off);
+    }
 }
