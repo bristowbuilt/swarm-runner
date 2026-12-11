@@ -19,7 +19,7 @@ use swarm_runner::adapters::broker::{AddWorkerParams, SwarmBroker};
 use swarm_runner::adapters::jigs::{CheckStatus, CheckSuiteReport};
 use swarm_runner::adapters::mcp::build_mcp_router;
 use swarm_runner::core::check_mode::CheckMode;
-use swarm_runner::core::completion::{ProofDetail, ProofKind};
+use swarm_runner::core::completion::{ObligationStatus, ProofDetail, ProofKind};
 use swarm_runner::core::providers::ModelsConfig;
 use swarm_runner::core::types::{MemberName, RoleId, WorkspaceMode};
 
@@ -498,6 +498,7 @@ impl Drop for ReleaseOnDrop {
 
 struct CheckTestHarness {
     _tmp: TempDir,
+    repo_dir: PathBuf,
     broker: Arc<SwarmBroker>,
     coord_token: String,
     head_sha: String,
@@ -544,9 +545,12 @@ impl CheckTestHarness {
         git(&["commit", "-q", "-m", "init"]);
         let head_sha = git(&["rev-parse", "HEAD"]);
 
-        let (broker, coord_token) =
-            SwarmBroker::open_with_models_config(repo_dir, run_dir, ModelsConfig::default())
-                .expect("open broker");
+        let (broker, coord_token) = SwarmBroker::open_with_models_config(
+            repo_dir.clone(),
+            run_dir,
+            ModelsConfig::default(),
+        )
+        .expect("open broker");
         broker
             .set_inherit_workspace_consent(true)
             .expect("inherit consent");
@@ -563,6 +567,7 @@ impl CheckTestHarness {
 
         let harness = Self {
             _tmp: tmp,
+            repo_dir,
             broker,
             coord_token,
             head_sha,
@@ -571,6 +576,21 @@ impl CheckTestHarness {
             server,
         };
         (harness, scratch_dir)
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(&self.repo_dir)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
     async fn call(&self, token: &str, tool_name: &str, arguments: Value) -> Value {
@@ -596,6 +616,15 @@ impl CheckTestHarness {
     }
 
     fn add_worker(&self, name: &str, role: RoleId) -> String {
+        self.add_worker_with_workspace(name, role, WorkspaceMode::Inherit)
+    }
+
+    fn add_worker_with_workspace(
+        &self,
+        name: &str,
+        role: RoleId,
+        workspace: WorkspaceMode,
+    ) -> String {
         let coord = MemberName::coordinator();
         self.broker
             .add_worker(
@@ -604,7 +633,7 @@ impl CheckTestHarness {
                     name: name.to_owned(),
                     role,
                     brief: format!("{name} brief"),
-                    workspace: WorkspaceMode::Inherit,
+                    workspace,
                     model: None,
                     channels: Vec::new(),
                     fork: None,
@@ -675,18 +704,17 @@ async fn run_check_fast_path_returns_check_suite_report_synchronously() {
     );
     let (h, _scratch) = CheckTestHarness::new("fast_ok", &script).await;
 
-    // Synchronous completion within wait_secs returns the exact CheckSuiteReport JSON.
-    let res = h
-        .call(
-            &h.coord_token,
-            "run_check",
-            json!({ "mode": "full", "wait_secs": 30 }),
-        )
+    // 1. Fast check WITHOUT wait_secs returns the plain CheckSuiteReport JSON unchanged.
+    let default_wait = h
+        .call(&h.coord_token, "run_check", json!({ "mode": "full" }))
         .await;
-    assert_eq!(res["result"]["isError"], false, "unexpected error: {res}");
+    assert_eq!(
+        default_wait["result"]["isError"], false,
+        "unexpected error: {default_wait}"
+    );
     let report: CheckSuiteReport =
-        serde_json::from_value(res["result"]["structuredContent"].clone())
-            .expect("fast run_check must return exact CheckSuiteReport JSON");
+        serde_json::from_value(default_wait["result"]["structuredContent"].clone())
+            .expect("fast run_check without wait_secs must return plain CheckSuiteReport JSON");
     assert_eq!(report.status, CheckStatus::Pass);
     assert_eq!(report.mode, CheckMode::Full);
     assert!(
@@ -699,26 +727,26 @@ async fn run_check_fast_path_returns_check_suite_report_synchronously() {
     );
     assert_eq!(count_lines(&runs_file), 1);
 
-    // Clamping out-of-range wait_secs (0 -> 1, 999 -> 120) succeeds cleanly without error.
-    for extreme in [0_u64, 999_u64] {
+    // 2. Explicit wait_secs and out-of-range clamping (0 -> 1, 999 -> 120) succeed synchronously.
+    for wait_secs in [0_u64, 30_u64, 999_u64] {
         let clamped = h
             .call(
                 &h.coord_token,
                 "run_check",
-                json!({ "mode": "full", "wait_secs": extreme }),
+                json!({ "mode": "full", "wait_secs": wait_secs }),
             )
             .await;
         assert_eq!(
             clamped["result"]["isError"], false,
-            "wait_secs={extreme} should clamp to 1..=120: {clamped}"
+            "wait_secs={wait_secs} should be accepted and clamped to 1..=120: {clamped}"
         );
         let parsed: CheckSuiteReport =
             serde_json::from_value(clamped["result"]["structuredContent"].clone())
-                .expect("clamped fast call returns CheckSuiteReport");
+                .expect("fast call returns CheckSuiteReport");
         assert_eq!(parsed.status, CheckStatus::Pass);
     }
 
-    // Unknown job_id returns a clear tool error.
+    // 3. Unknown job_id returns a clear tool error.
     let unknown = h
         .call(
             &h.coord_token,
@@ -981,21 +1009,34 @@ async fn run_check_deduplicates_concurrent_and_retried_jobs_and_enforces_permiss
     assert_eq!(no_jigs_report.status, CheckStatus::Pass);
     assert!(no_jigs_report.jig_steps.is_empty());
 
-    // Unblock and await the single deduplicated job.
+    // Unblock and have both concurrent callers fetch the final report from the single job.
     fs::write(&release_file, "go\n").expect("release jig");
-    let finished = h
-        .call(
+    let (finished_a, finished_b) = tokio::join!(
+        h.call(
             &h.coord_token,
             "run_check",
             json!({ "job_id": job_id_a, "wait_secs": 10 }),
-        )
-        .await;
+        ),
+        h.call(
+            &h.coord_token,
+            "run_check",
+            json!({ "job_id": job_id_b, "wait_secs": 10 }),
+        ),
+    );
     assert_eq!(
-        finished["result"]["isError"], false,
-        "finished error: {finished}"
+        finished_a["result"]["isError"], false,
+        "finished_a error: {finished_a}"
+    );
+    assert_eq!(
+        finished_b["result"]["isError"], false,
+        "finished_b error: {finished_b}"
+    );
+    assert_eq!(
+        finished_a["result"]["structuredContent"], finished_b["result"]["structuredContent"],
+        "both joined callers must receive the identical final CheckSuiteReport"
     );
     let report: CheckSuiteReport =
-        serde_json::from_value(finished["result"]["structuredContent"].clone())
+        serde_json::from_value(finished_a["result"]["structuredContent"].clone())
             .expect("final CheckSuiteReport");
     assert_eq!(report.status, CheckStatus::Pass);
     assert_eq!(
@@ -1005,6 +1046,220 @@ async fn run_check_deduplicates_concurrent_and_retried_jobs_and_enforces_permiss
     );
 
     h.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_check_join_key_excludes_dirty_tree_force_and_distinct_base_sha() {
+    // 1. Two calls differing only in base_sha MUST NOT share an in-flight job.
+    {
+        let gate_dir = TempDir::new().expect("base_sha gate dir");
+        let runs_file = gate_dir.path().join("base.runs");
+        let started_file = gate_dir.path().join("base.started");
+        let release_file = gate_dir.path().join("base.release");
+        let _release_guard = ReleaseOnDrop(release_file.clone());
+
+        let script = gated_jig_script(&runs_file, &started_file, &release_file);
+        let (h, _scratch) = CheckTestHarness::new("slow_base", &script).await;
+        let commit_1 = h.head_sha.clone();
+        fs::write(h.repo_dir.join("README.md"), "hello v2\n").expect("update readme");
+        h.git(&["add", "-A"]);
+        h.git(&["commit", "-q", "-m", "second commit"]);
+        let commit_2 = h.git(&["rev-parse", "HEAD"]);
+        assert_ne!(commit_1, commit_2);
+
+        let r1 = h
+            .call(
+                &h.coord_token,
+                "run_check",
+                json!({ "mode": "full", "run_jigs": true, "base_sha": commit_1, "wait_secs": 1 }),
+            )
+            .await;
+        assert_eq!(r1["result"]["isError"], false, "r1 error: {r1}");
+        assert_eq!(r1["result"]["structuredContent"]["status"], "in_progress");
+        let job_1 = r1["result"]["structuredContent"]["job_id"]
+            .as_str()
+            .expect("job_1")
+            .to_owned();
+
+        let r2 = h
+            .call(
+                &h.coord_token,
+                "run_check",
+                json!({ "mode": "full", "run_jigs": true, "base_sha": commit_2, "wait_secs": 1 }),
+            )
+            .await;
+        assert_eq!(r2["result"]["isError"], false, "r2 error: {r2}");
+        assert_eq!(r2["result"]["structuredContent"]["status"], "in_progress");
+        let job_2 = r2["result"]["structuredContent"]["job_id"]
+            .as_str()
+            .expect("job_2")
+            .to_owned();
+        assert_ne!(
+            job_1, job_2,
+            "calls differing only in base_sha must NOT join the same in-flight job"
+        );
+
+        fs::write(&release_file, "go\n").expect("release base_sha gate");
+        let (f1, f2) = tokio::join!(
+            h.call(
+                &h.coord_token,
+                "run_check",
+                json!({ "job_id": job_1, "wait_secs": 10 })
+            ),
+            h.call(
+                &h.coord_token,
+                "run_check",
+                json!({ "job_id": job_2, "wait_secs": 10 })
+            ),
+        );
+        assert_eq!(f1["result"]["isError"], false);
+        assert_eq!(f2["result"]["isError"], false);
+        assert_eq!(
+            count_lines(&runs_file),
+            2,
+            "distinct base_sha calls must execute independently"
+        );
+        h.shutdown();
+    }
+
+    // 2. force=true MUST NOT join an existing in-flight job.
+    {
+        let gate_dir = TempDir::new().expect("force gate dir");
+        let runs_file = gate_dir.path().join("force.runs");
+        let started_file = gate_dir.path().join("force.started");
+        let release_file = gate_dir.path().join("force.release");
+        let _release_guard = ReleaseOnDrop(release_file.clone());
+
+        let script = gated_jig_script(&runs_file, &started_file, &release_file);
+        let (h, _scratch) = CheckTestHarness::new("slow_force", &script).await;
+
+        let normal = h
+            .call(
+                &h.coord_token,
+                "run_check",
+                json!({ "mode": "full", "run_jigs": true, "force": false, "wait_secs": 1 }),
+            )
+            .await;
+        assert_eq!(normal["result"]["isError"], false, "normal error: {normal}");
+        assert_eq!(
+            normal["result"]["structuredContent"]["status"],
+            "in_progress"
+        );
+        let job_normal = normal["result"]["structuredContent"]["job_id"]
+            .as_str()
+            .expect("job_normal")
+            .to_owned();
+
+        let forced = h
+            .call(
+                &h.coord_token,
+                "run_check",
+                json!({ "mode": "full", "run_jigs": true, "force": true, "wait_secs": 1 }),
+            )
+            .await;
+        assert_eq!(forced["result"]["isError"], false, "forced error: {forced}");
+        assert_eq!(
+            forced["result"]["structuredContent"]["status"],
+            "in_progress"
+        );
+        let job_force = forced["result"]["structuredContent"]["job_id"]
+            .as_str()
+            .expect("job_force")
+            .to_owned();
+        assert_ne!(
+            job_normal, job_force,
+            "force=true must NOT join an existing in-flight job"
+        );
+
+        fs::write(&release_file, "go\n").expect("release force gate");
+        let (fnorm, fforce) = tokio::join!(
+            h.call(
+                &h.coord_token,
+                "run_check",
+                json!({ "job_id": job_normal, "wait_secs": 10 })
+            ),
+            h.call(
+                &h.coord_token,
+                "run_check",
+                json!({ "job_id": job_force, "wait_secs": 10 })
+            ),
+        );
+        assert_eq!(fnorm["result"]["isError"], false);
+        assert_eq!(fforce["result"]["isError"], false);
+        assert_eq!(
+            count_lines(&runs_file),
+            2,
+            "force=true must run a fresh execution instead of joining"
+        );
+        h.shutdown();
+    }
+
+    // 3. Dirty working tree (clean_commit == None) MUST NOT join an in-flight job.
+    {
+        let gate_dir = TempDir::new().expect("dirty gate dir");
+        let runs_file = gate_dir.path().join("dirty.runs");
+        let started_file = gate_dir.path().join("dirty.started");
+        let release_file = gate_dir.path().join("dirty.release");
+        let _release_guard = ReleaseOnDrop(release_file.clone());
+
+        let script = gated_jig_script(&runs_file, &started_file, &release_file);
+        let (h, _scratch) = CheckTestHarness::new("slow_dirty", &script).await;
+        fs::write(h.repo_dir.join("dirty.txt"), "uncommitted change\n").expect("dirty tree");
+
+        let d1 = h
+            .call(
+                &h.coord_token,
+                "run_check",
+                json!({ "mode": "full", "run_jigs": true, "wait_secs": 1 }),
+            )
+            .await;
+        assert_eq!(d1["result"]["isError"], false, "d1 error: {d1}");
+        assert_eq!(d1["result"]["structuredContent"]["status"], "in_progress");
+        let job_d1 = d1["result"]["structuredContent"]["job_id"]
+            .as_str()
+            .expect("job_d1")
+            .to_owned();
+
+        let d2 = h
+            .call(
+                &h.coord_token,
+                "run_check",
+                json!({ "mode": "full", "run_jigs": true, "wait_secs": 1 }),
+            )
+            .await;
+        assert_eq!(d2["result"]["isError"], false, "d2 error: {d2}");
+        assert_eq!(d2["result"]["structuredContent"]["status"], "in_progress");
+        let job_d2 = d2["result"]["structuredContent"]["job_id"]
+            .as_str()
+            .expect("job_d2")
+            .to_owned();
+        assert_ne!(
+            job_d1, job_d2,
+            "dirty working tree (commit == None) must NOT join an in-flight job"
+        );
+
+        fs::write(&release_file, "go\n").expect("release dirty gate");
+        let (fd1, fd2) = tokio::join!(
+            h.call(
+                &h.coord_token,
+                "run_check",
+                json!({ "job_id": job_d1, "wait_secs": 10 })
+            ),
+            h.call(
+                &h.coord_token,
+                "run_check",
+                json!({ "job_id": job_d2, "wait_secs": 10 })
+            ),
+        );
+        assert_eq!(fd1["result"]["isError"], false);
+        assert_eq!(fd2["result"]["isError"], false);
+        assert_eq!(
+            count_lines(&runs_file),
+            2,
+            "dirty-tree calls must execute independently"
+        );
+        h.shutdown();
+    }
 }
 
 #[tokio::test]
@@ -1046,7 +1301,7 @@ async fn cached_full_check_hits_deduplicate_ledger_proof_entries() {
             .count()
     };
 
-    // 1. Builder runs full check 3 times on the same clean commit (1 fresh + 2 cache hits).
+    // 1. Builder runs full check 3 times directly + 1 time via MCP on the same clean commit.
     for _ in 0..3 {
         let r = h
             .broker
@@ -1054,6 +1309,14 @@ async fn cached_full_check_hits_deduplicate_ledger_proof_entries() {
             .expect("builder full check");
         assert_eq!(r.status, CheckStatus::Pass);
     }
+    let mcp_cached = h
+        .call(
+            &builder_token,
+            "run_check",
+            json!({ "mode": "full", "wait_secs": 10 }),
+        )
+        .await;
+    assert_eq!(mcp_cached["result"]["isError"], false);
     assert_eq!(
         count_lines(&runs_file),
         1,
@@ -1065,9 +1328,9 @@ async fn cached_full_check_hits_deduplicate_ledger_proof_entries() {
         "repeated cached full_check hits for the same (actor, commit_sha, mode, passed) must not append duplicate proofs"
     );
 
-    // 2. QA runs full check twice on the same clean commit (both hit cache).
-    // First hit records QA's distinct actor proof; second hit is deduplicated.
-    for _ in 0..2 {
+    // 2. QA runs full check 3 times on the same clean commit (all hit cache).
+    // First hit records QA's distinct actor proof; subsequent hits are deduplicated.
+    for _ in 0..3 {
         let r = h
             .broker
             .run_checks_with_options(&qa, None, true, Some(&builder), CheckMode::Full, false)
@@ -1082,22 +1345,6 @@ async fn cached_full_check_hits_deduplicate_ledger_proof_entries() {
     );
     assert_eq!(count_full_check_proofs(&builder), 1);
 
-    // 3. Another cached MCP run_check call by builder-1 still does not append a duplicate proof.
-    let mcp_cached = h
-        .call(
-            &builder_token,
-            "run_check",
-            json!({ "mode": "full", "wait_secs": 10 }),
-        )
-        .await;
-    assert_eq!(mcp_cached["result"]["isError"], false);
-    assert_eq!(count_lines(&runs_file), 1);
-    assert_eq!(
-        count_full_check_proofs(&builder),
-        1,
-        "MCP cached hit must not append a duplicate FullCheck proof"
-    );
-
     let total_full_checks = h
         .broker
         .get_verification_ledger()
@@ -1109,6 +1356,227 @@ async fn cached_full_check_hits_deduplicate_ledger_proof_entries() {
     assert_eq!(
         total_full_checks, 2,
         "expected exactly 2 FullCheck proofs total (1 for builder-1, 1 for qa-1)"
+    );
+
+    h.shutdown();
+}
+
+#[tokio::test]
+async fn cached_full_check_dedup_respects_latest_wins_and_detail_fields() {
+    let gate_dir = TempDir::new().expect("gate dir");
+    let runs_file = gate_dir.path().join("latest_wins.runs");
+    let fail_flag = gate_dir.path().join("should_fail.flag");
+    let script = format!(
+        "#!/bin/sh\necho run >> \"{}\"\nif [ -f \"{}\" ]; then\n  echo forced failure\n  exit 1\nfi\nexit 0\n",
+        runs_file.display(),
+        fail_flag.display(),
+    );
+    let (h, _scratch) = CheckTestHarness::new("toggle_jig", &script).await;
+    let coord = MemberName::coordinator();
+    let _wt_token =
+        h.add_worker_with_workspace("builder-wt", RoleId::Builder, WorkspaceMode::Share);
+    let builder_wt = MemberName::parse_any("builder-wt").expect("builder-wt");
+
+    let total_full_checks = || -> usize {
+        h.broker
+            .get_verification_ledger()
+            .expect("ledger")
+            .proofs
+            .iter()
+            .filter(|r| r.kind == ProofKind::FullCheck)
+            .count()
+    };
+    let run_check_obligation_status = || -> ObligationStatus {
+        let gate = h
+            .broker
+            .evaluate_completion_gate(None)
+            .expect("evaluate gate");
+        gate.obligations
+            .into_iter()
+            .find(|o| o.id == "run_check")
+            .expect("run_check obligation")
+            .status
+    };
+
+    // 1. Clean full pass on HEAD -> populates cache and records proof #1 (Pass).
+    let r1 = h
+        .broker
+        .run_checks_with_options(&coord, None, true, None, CheckMode::Full, false)
+        .expect("initial pass");
+    assert_eq!(r1.status, CheckStatus::Pass);
+    assert_eq!(count_lines(&runs_file), 1);
+    assert_eq!(total_full_checks(), 1);
+    assert_eq!(run_check_obligation_status(), ObligationStatus::Pass);
+
+    // 2. Forced re-run on the same clean commit fails -> records proof #2 (Fail), gate turns Failed.
+    fs::write(&fail_flag, "fail\n").expect("enable fail flag");
+    let r2 = h
+        .broker
+        .run_checks_with_options(&coord, None, true, None, CheckMode::Full, true)
+        .expect("forced fail");
+    assert_eq!(r2.status, CheckStatus::CodeFailure);
+    assert_eq!(count_lines(&runs_file), 2);
+    assert_eq!(total_full_checks(), 2);
+    assert_eq!(run_check_obligation_status(), ObligationStatus::Failed);
+    assert!(
+        !h.broker
+            .get_verification_ledger()
+            .expect("ledger")
+            .passed_full_check_commits()
+            .contains(&h.head_sha),
+        "latest failing check must clear commit from passed_full_check_commits"
+    );
+
+    // 3. Cached hit on HEAD after an intervening failure MUST append a new Pass proof (latest-wins)
+    //    so the completion gate turns green again!
+    let _ = fs::remove_file(&fail_flag);
+    let r3 = h
+        .broker
+        .run_checks_with_options(&coord, None, true, None, CheckMode::Full, false)
+        .expect("cached pass after failure");
+    assert_eq!(r3.status, CheckStatus::Pass);
+    assert_eq!(
+        count_lines(&runs_file),
+        2,
+        "cached pass must not re-run jig"
+    );
+    assert_eq!(
+        total_full_checks(),
+        3,
+        "cached pass after a newer failure must append a fresh Pass record (latest-wins)"
+    );
+    assert_eq!(
+        run_check_obligation_status(),
+        ObligationStatus::Pass,
+        "FullCheck obligation must return to Pass after cached hit supersedes earlier failure"
+    );
+    assert!(
+        h.broker
+            .get_verification_ledger()
+            .expect("ledger")
+            .passed_full_check_commits()
+            .contains(&h.head_sha),
+        "HEAD must be back in passed_full_check_commits"
+    );
+
+    // Repeating cached hits now that the latest record is an identical Pass deduplicates cleanly.
+    for _ in 0..2 {
+        let r = h
+            .broker
+            .run_checks_with_options(&coord, None, true, None, CheckMode::Full, false)
+            .expect("repeat cached pass");
+        assert_eq!(r.status, CheckStatus::Pass);
+    }
+    assert_eq!(count_lines(&runs_file), 2);
+    assert_eq!(
+        total_full_checks(),
+        3,
+        "consecutive identical cached passes must not append duplicates"
+    );
+
+    // 4. ProofDetail::FullCheck.clean_commit is part of dedup identity:
+    //    a dirty-tree pass (clean_commit=false) followed by a clean cached hit (clean_commit=true)
+    //    must record the clean_commit=true proof, and then deduplicate repeats.
+    let untracked = h.repo_dir.join("untracked.tmp");
+    fs::write(&untracked, "dirty\n").expect("write untracked");
+    let r_dirty = h
+        .broker
+        .run_checks_with_options(&coord, None, true, None, CheckMode::Full, false)
+        .expect("dirty pass");
+    assert_eq!(r_dirty.status, CheckStatus::Pass);
+    assert_eq!(count_lines(&runs_file), 3, "dirty tree bypasses cache");
+    assert_eq!(total_full_checks(), 4);
+    fs::remove_file(&untracked).expect("clean untracked");
+
+    let r_clean_again = h
+        .broker
+        .run_checks_with_options(&coord, None, true, None, CheckMode::Full, false)
+        .expect("clean cached pass after dirty pass");
+    assert_eq!(r_clean_again.status, CheckStatus::Pass);
+    assert_eq!(count_lines(&runs_file), 3, "clean tree hits cache");
+    assert_eq!(
+        total_full_checks(),
+        5,
+        "clean_commit=true cached hit must not be deduplicated against a latest clean_commit=false proof"
+    );
+    let latest_after_clean = h
+        .broker
+        .get_verification_ledger()
+        .expect("ledger")
+        .proofs
+        .into_iter()
+        .rev()
+        .find(|r| r.kind == ProofKind::FullCheck)
+        .expect("latest FullCheck");
+    assert_eq!(
+        latest_after_clean.detail,
+        ProofDetail::FullCheck {
+            mode: CheckMode::Full,
+            clean_commit: true,
+            on_repo_root: true,
+        }
+    );
+
+    // 5. ProofDetail::FullCheck.on_repo_root is part of dedup identity:
+    //    coordinator checking builder-wt's Share worktree (on_repo_root=false) at the same commit
+    //    must record a proof with on_repo_root=false rather than deduplicating against on_repo_root=true.
+    let r_wt_1 = h
+        .broker
+        .run_checks_with_options(
+            &coord,
+            None,
+            true,
+            Some(&builder_wt),
+            CheckMode::Full,
+            false,
+        )
+        .expect("worktree cached pass 1");
+    assert_eq!(r_wt_1.status, CheckStatus::Pass);
+    assert_eq!(
+        count_lines(&runs_file),
+        3,
+        "worktree at same commit hits cache"
+    );
+    assert_eq!(
+        total_full_checks(),
+        6,
+        "on_repo_root=false cached hit must not be deduplicated against on_repo_root=true"
+    );
+    let latest_wt = h
+        .broker
+        .get_verification_ledger()
+        .expect("ledger")
+        .proofs
+        .into_iter()
+        .rev()
+        .find(|r| r.kind == ProofKind::FullCheck)
+        .expect("latest wt FullCheck");
+    assert_eq!(
+        latest_wt.detail,
+        ProofDetail::FullCheck {
+            mode: CheckMode::Full,
+            clean_commit: true,
+            on_repo_root: false,
+        }
+    );
+
+    // Repeating worktree check with identical on_repo_root=false deduplicates cleanly.
+    let r_wt_2 = h
+        .broker
+        .run_checks_with_options(
+            &coord,
+            None,
+            true,
+            Some(&builder_wt),
+            CheckMode::Full,
+            false,
+        )
+        .expect("worktree cached pass 2");
+    assert_eq!(r_wt_2.status, CheckStatus::Pass);
+    assert_eq!(
+        total_full_checks(),
+        6,
+        "repeated identical worktree cached hits must be deduplicated"
     );
 
     h.shutdown();
