@@ -311,9 +311,13 @@ impl PacksLoader {
         hints
     }
 
-    pub fn load_jig_hints(&self, target: &Path, jigs: &[String]) -> Vec<String> {
+    pub fn load_jig_hints<S: AsRef<str>>(&self, target: &Path, jigs: &[S]) -> Vec<String> {
         let mut hints = Vec::new();
-        for jig in jigs.iter().filter(|j| is_safe_name(j)) {
+        let mut seen = std::collections::BTreeSet::new();
+        for jig in jigs.iter().map(AsRef::as_ref).filter(|j| is_safe_name(j)) {
+            if !seen.insert(jig) {
+                continue;
+            }
             let candidates = [
                 target.join(".swarm/jigs").join(jig).join("prompt-hints.md"),
                 self.packs_root
@@ -470,7 +474,7 @@ fn materialize_embedded_jig_script(jig: &str) -> Option<PathBuf> {
     if !is_safe_name(jig) {
         return None;
     }
-    let script_body = embedded_jig_check_script(jig)?;
+    let script_body = embedded_jig_check_script(jig)?.replace("\r\n", "\n");
     let root = private_embedded_jigs_root()?;
     let cache_dir = root.join(jig);
     ensure_private_dir(&cache_dir).ok()?;
@@ -489,7 +493,7 @@ fn materialize_embedded_jig_script(jig: &str) -> Option<PathBuf> {
         return None;
     }
     ensure_executable_mode(&tmp_path);
-    if fs::rename(&tmp_path, &dest_path).is_err() {
+    if crate::adapters::platform::atomic_replace_file(&tmp_path, &dest_path).is_err() {
         let _ = fs::remove_file(&tmp_path);
         // Another concurrent thread may have raced and materialized `dest_path`.
         if dest_path.is_file() {

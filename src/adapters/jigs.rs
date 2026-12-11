@@ -10,7 +10,7 @@ use crate::adapters::git;
 use crate::adapters::packs_loader::PacksLoader;
 use crate::adapters::platform::find_executable_in_path;
 use crate::adapters::providers::{evaluate_provider_preflight, run_spawn_preflight};
-use crate::core::check_mode::CheckMode;
+pub use crate::core::check_mode::{CheckMode, JigSpec, select_jigs_for_diff};
 use crate::core::checks::{
     BlastRadiusFootprint, SourceFile, StaticFinding, check_blast_radius_ratchet,
     check_contract_fixtures, check_dead_exports, check_intra_layer_modules, check_layer_boundaries,
@@ -159,7 +159,7 @@ pub fn run_check_suite_with_fence_and_mode(
 
     let mut jig_steps = Vec::new();
 
-    let blast_radius = run_diff_and_ownership_checks(
+    let (blast_radius, diff_changed) = run_diff_and_ownership_checks(
         target,
         config,
         base_sha,
@@ -197,7 +197,12 @@ pub fn run_check_suite_with_fence_and_mode(
 
     if run_jigs {
         jig_steps.extend(jigs_exec::run_configured_jigs(
-            target, config, packs, base_sha, mode,
+            target,
+            config,
+            packs,
+            base_sha,
+            diff_changed.as_deref(),
+            mode,
         ));
     }
 
@@ -235,7 +240,7 @@ fn run_diff_and_ownership_checks(
     source_files: &[SourceFile],
     static_findings: &mut Vec<StaticFinding>,
     jig_steps: &mut Vec<JigStepReport>,
-) -> BlastRadiusFootprint {
+) -> (BlastRadiusFootprint, Option<Vec<String>>) {
     let mut blast_radius = BlastRadiusFootprint::default();
     let mut diff_changed: Option<Vec<String>> = None;
 
@@ -309,7 +314,7 @@ fn run_diff_and_ownership_checks(
         }
     }
 
-    blast_radius
+    (blast_radius, diff_changed)
 }
 
 fn apply_diff_scoped_checks(
@@ -416,13 +421,59 @@ fn collect_files_with_contract_fixtures(
     all
 }
 
-fn collect_manifest_files(target: &Path, exclude_dirs: &[String]) -> Vec<SourceFile> {
-    let mut manifests = Vec::new();
-    let walker = WalkBuilder::new(target)
+fn normalize_exclude_dirs(exclude_dirs: &[String]) -> Vec<String> {
+    exclude_dirs
+        .iter()
+        .map(|ex| {
+            ex.trim()
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .trim_matches('/')
+                .to_owned()
+        })
+        .filter(|ex| !ex.is_empty())
+        .collect()
+}
+
+fn is_excluded_rel_path(rel_str: &str, normalized_excludes: &[String]) -> bool {
+    if rel_str == ".git"
+        || rel_str.starts_with(".git/")
+        || rel_str == ".swarm"
+        || rel_str.starts_with(".swarm/")
+    {
+        return true;
+    }
+    normalized_excludes.iter().any(|ex| {
+        rel_str == ex.as_str()
+            || rel_str
+                .strip_prefix(ex.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+fn build_repo_walker(target: &Path, exclude_dirs: &[String]) -> ignore::Walk {
+    let normalized_excludes = normalize_exclude_dirs(exclude_dirs);
+    let target_root = target.to_path_buf();
+    WalkBuilder::new(target)
         .hidden(false)
         .git_ignore(true)
         .git_global(false)
-        .build();
+        .filter_entry(move |entry| {
+            let Ok(rel) = entry.path().strip_prefix(&target_root) else {
+                return true;
+            };
+            if rel.as_os_str().is_empty() {
+                return true;
+            }
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            !is_excluded_rel_path(&rel_str, &normalized_excludes)
+        })
+        .build()
+}
+
+fn collect_manifest_files(target: &Path, exclude_dirs: &[String]) -> Vec<SourceFile> {
+    let mut manifests = Vec::new();
+    let walker = build_repo_walker(target, exclude_dirs);
 
     for entry in walker.flatten() {
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
@@ -432,12 +483,6 @@ fn collect_manifest_files(target: &Path, exclude_dirs: &[String]) -> Vec<SourceF
             continue;
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if exclude_dirs
-            .iter()
-            .any(|ex| rel_str == *ex || rel_str.starts_with(&format!("{ex}/")))
-        {
-            continue;
-        }
         let is_manifest = rel_str == "Cargo.toml"
             || rel_str.ends_with("/Cargo.toml")
             || rel_str == "package.json"
@@ -458,11 +503,7 @@ fn collect_manifest_files(target: &Path, exclude_dirs: &[String]) -> Vec<SourceF
 /// `.gitignore`-aware fast file collector using `ignore` (from ripgrep).
 pub fn collect_source_files(target: &Path, exclude_dirs: &[String]) -> Vec<SourceFile> {
     let mut files = Vec::new();
-    let walker = WalkBuilder::new(target)
-        .hidden(false)
-        .git_ignore(true)
-        .git_global(false)
-        .build();
+    let walker = build_repo_walker(target, exclude_dirs);
 
     for entry in walker.flatten() {
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
@@ -472,12 +513,6 @@ pub fn collect_source_files(target: &Path, exclude_dirs: &[String]) -> Vec<Sourc
             continue;
         };
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        if exclude_dirs
-            .iter()
-            .any(|ex| rel_str == *ex || rel_str.starts_with(&format!("{ex}/")))
-        {
-            continue;
-        }
         if !is_checked_source_ext(&rel_str) {
             continue;
         }
@@ -546,7 +581,7 @@ pub fn run_doctor_checks(config: &ProjectConfig) -> Vec<ToolCheck> {
             "opt-in Layer 3 mutation testing (Rust)",
         ));
     }
-    if config.project.jigs.iter().any(|j| j == "typescript") {
+    if config.project.jigs.iter().any(|j| j.kind == "typescript") {
         checks.push(probe_tool("node", "typescript jig & Playwright Visual QA"));
     }
     for status in
@@ -761,5 +796,47 @@ mod tests {
         assert_eq!(check(&[locked("v1", &v1)]).len(), 1);
         commit(dir, "edited after v2");
         assert_eq!(check(&[locked("v1", &v1), locked("v2", &v2)]).len(), 1);
+    }
+
+    #[test]
+    fn collect_and_check_suite_unconditionally_exclude_swarm_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        fs::write(dir.join(".gitignore"), "target/\n").unwrap();
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn ok() -> u32 { 1 }\n").unwrap();
+        fs::create_dir_all(dir.join(".swarm_extra")).unwrap();
+        fs::write(
+            dir.join(".swarm_extra/helper.rs"),
+            "pub fn extra() -> u32 { 2 }\n",
+        )
+        .unwrap();
+        let wt = dir.join(".swarm/runs/run-1/worktrees/spec-author/src");
+        fs::create_dir_all(&wt).unwrap();
+        fs::write(wt.join("lib.rs"), "pub fn stub() { todo!() }\n").unwrap();
+        fs::write(
+            dir.join(".swarm/runs/run-1/worktrees/spec-author/Cargo.toml"),
+            "[package]\nname = \"wt\"\nversion = \"0.1.0\"\n[dependencies]\nbanned = \"1\"\n",
+        )
+        .unwrap();
+
+        let mut cfg = ProjectConfig::default();
+        cfg.ratchet.exclude_dirs = vec!["target".to_owned()];
+        cfg.boundaries
+            .forbidden_manifest_deps
+            .insert("**".to_owned(), vec!["banned".to_owned()]);
+
+        let sources = collect_source_files(dir, &cfg.ratchet.exclude_dirs);
+        assert!(sources.iter().any(|f| f.path == "src/lib.rs"));
+        assert!(sources.iter().any(|f| f.path == ".swarm_extra/helper.rs"));
+        assert!(!sources.iter().any(|f| f.path.starts_with(".swarm/")));
+
+        let manifests = collect_manifest_files(dir, &cfg.ratchet.exclude_dirs);
+        assert!(!manifests.iter().any(|f| f.path.starts_with(".swarm/")));
+
+        let packs = PacksLoader::new(dir.join("no-packs"));
+        let report = run_check_suite(dir, &cfg, &packs, None, &[], false);
+        assert_eq!(report.status, CheckStatus::Pass);
+        assert_eq!(report.static_findings, Vec::new());
     }
 }

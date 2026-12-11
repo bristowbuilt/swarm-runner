@@ -60,7 +60,7 @@ pub(super) fn cmd_check(
                 "  [{}] {:?} (exit {})",
                 step.name, step.status, step.exit_code
             );
-            if step.status != CheckStatus::Pass && !step.output.is_empty() {
+            if !step.output.is_empty() {
                 for line in step.output.lines() {
                     println!("    {line}");
                 }

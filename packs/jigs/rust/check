@@ -7,6 +7,19 @@ base=""
 mode="${SWARM_CHECK_MODE:-full}"
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    -h|--help)
+      cat <<'EOF'
+usage: check [--mode fast|full] [--base <sha>] <dir>
+
+Rust jig commands (run in <dir>):
+  fast: cargo fmt --check
+        cargo check --all-targets --color never
+  full: cargo fmt --check
+        cargo clippy --all-targets -- -D warnings
+        cargo nextest run --workspace --no-fail-fast --no-tests=pass --color never (when cargo-nextest is installed)
+        cargo test --workspace --no-fail-fast --quiet --color never (fallback)
+EOF
+      exit 0 ;;
     --base)
       if [ "$#" -lt 2 ]; then echo "usage: check [--mode fast|full] [--base <sha>] <dir>"; exit 2; fi
       base="$2"; shift 2 ;;
@@ -53,6 +66,7 @@ fi
 
 failed=""
 
+echo "+ cargo fmt --check"
 if ! out=$(cd "$dir" && cargo fmt --check 2>&1); then
   echo "cargo fmt --check failed:"
   printf '%s\n' "$out" | head -n 30
@@ -60,12 +74,14 @@ if ! out=$(cd "$dir" && cargo fmt --check 2>&1); then
 fi
 
 if [ "$mode" = "fast" ]; then
+  echo "+ cargo check --all-targets --color never"
   if ! out=$(cd "$dir" && cargo check --all-targets --color never 2>&1 </dev/null); then
     echo "cargo check failed:"
     printf '%s\n' "$out" | grep -Ev '^ *(Compiling|Checking|Finished|Blocking)' | head -n 40
     failed=1
   fi
 else
+  echo "+ cargo clippy --all-targets -- -D warnings"
   if ! out=$(cd "$dir" && cargo clippy --all-targets -- -D warnings 2>&1); then
     echo "cargo clippy failed:"
     printf '%s\n' "$out" | grep -Ev '^ *(Compiling|Checking|Finished|Blocking)' | head -n 40
@@ -73,12 +89,14 @@ else
   fi
 
   if [ "${SWARM_DISABLE_NEXTEST:-0}" != "1" ] && command -v cargo-nextest >/dev/null 2>&1; then
+    echo "+ cargo nextest run --workspace --no-fail-fast --no-tests=pass --color never"
     if ! out=$(cd "$dir" && cargo nextest run --workspace --no-fail-fast --no-tests=pass --color never 2>&1 </dev/null); then
       echo "cargo nextest failed:"
       printf '%s\n' "$out" | grep -Ev '^ *(Compiling|Checking|Finished|Starting|PASS )' | head -n 35
       failed=1
     fi
   else
+    echo "+ cargo test --workspace --no-fail-fast --quiet --color never"
     if ! out=$(cd "$dir" && cargo test --workspace --no-fail-fast --quiet --color never 2>&1 </dev/null); then
       echo "cargo test failed:"
       printf '%s\n' "$out" | grep -Ev '^[[:space:].]*([0-9]+/[0-9]+)?[[:space:]]*$|^ *(Compiling|Checking|Finished|running )|test result: ok' | head -n 35

@@ -8,6 +8,11 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use crate::core::error::CoreError;
+use crate::core::github::GitHubMergeMethod;
+use crate::core::pr_babysit::default_babysit_max_fix_rounds;
+pub use crate::core::pr_babysit::{
+    DEFAULT_BABYSIT_MAX_FIX_ROUNDS, MAX_BABYSIT_FIX_ROUNDS, PrBabysitMode,
+};
 
 /// External issue-tracker / code-host integration provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -62,6 +67,10 @@ pub struct IntegrationAuthSummary {
 }
 
 /// Per-repository GitHub binding and PR automation preferences.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "persisted JSON integration schema with independent user-facing boolean toggles"
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitHubRepoBinding {
     pub owner: String,
@@ -74,6 +83,37 @@ pub struct GitHubRepoBinding {
     pub base_branch: Option<String>,
     #[serde(default)]
     pub auto_detected: bool,
+    #[serde(default)]
+    pub babysit_pr: PrBabysitMode,
+    #[serde(default = "default_babysit_max_fix_rounds")]
+    pub babysit_max_fix_rounds: u32,
+    #[serde(default)]
+    pub babysit_auto_merge: bool,
+    #[serde(default)]
+    pub babysit_merge_method: GitHubMergeMethod,
+}
+
+impl Default for GitHubRepoBinding {
+    fn default() -> Self {
+        Self {
+            owner: String::new(),
+            repo: String::new(),
+            pr_per_swarm: false,
+            draft_pr_default: false,
+            base_branch: None,
+            auto_detected: false,
+            babysit_pr: PrBabysitMode::Off,
+            babysit_max_fix_rounds: DEFAULT_BABYSIT_MAX_FIX_ROUNDS,
+            babysit_auto_merge: false,
+            babysit_merge_method: GitHubMergeMethod::Squash,
+        }
+    }
+}
+
+/// Returns `true` only when both `babysit_pr == PrBabysitMode::AutoMerge` and the
+/// explicit `babysit_auto_merge` opt-in boolean is enabled.
+pub fn effective_babysit_auto_merge(binding: &GitHubRepoBinding) -> bool {
+    binding.babysit_pr == PrBabysitMode::AutoMerge && binding.babysit_auto_merge
 }
 
 /// Per-repository Linear team/project binding and lifecycle sync preferences.
@@ -233,6 +273,12 @@ pub fn validate_github_binding(binding: &GitHubRepoBinding) -> Result<(), CoreEr
     {
         return Err(CoreError::InvalidConfig(format!(
             "invalid GitHub base branch '{branch}'"
+        )));
+    }
+    if binding.babysit_max_fix_rounds > MAX_BABYSIT_FIX_ROUNDS {
+        return Err(CoreError::InvalidConfig(format!(
+            "invalid GitHub babysit_max_fix_rounds {}: must be <= {MAX_BABYSIT_FIX_ROUNDS}",
+            binding.babysit_max_fix_rounds
         )));
     }
     Ok(())

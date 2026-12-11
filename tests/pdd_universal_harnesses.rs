@@ -397,7 +397,7 @@ fn inv_u1_embedded_rust_jig_executes_with_three_way_exit_semantics() {
     let loader = PacksLoader::new(nonexistent_packs);
 
     let mut cfg = ProjectConfig::default();
-    cfg.project.jigs = vec!["rust".to_owned()];
+    cfg.project.jigs = vec!["rust".into()];
 
     // Case A: Passing minimal Cargo crate -> jig:rust executes and returns Pass (exit 0).
     let pass_crate = tmp.path().join("pass-crate");

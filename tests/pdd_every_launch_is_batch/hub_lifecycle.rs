@@ -159,6 +159,7 @@ async fn inv_b4_single_brief_launch_matches_batch_of_one_and_persists_inline_edi
                 draft_pr_default: true,
                 base_branch: Some("main".into()),
                 auto_detected: false,
+                ..Default::default()
             }),
             linear: None,
         })
