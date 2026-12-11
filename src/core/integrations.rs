@@ -67,6 +67,10 @@ pub struct IntegrationAuthSummary {
 }
 
 /// Per-repository GitHub binding and PR automation preferences.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "persisted JSON integration schema with independent user-facing boolean toggles"
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GitHubRepoBinding {
     pub owner: String,
@@ -108,12 +112,8 @@ impl Default for GitHubRepoBinding {
 
 /// Returns `true` only when both `babysit_pr == PrBabysitMode::AutoMerge` and the
 /// explicit `babysit_auto_merge` opt-in boolean is enabled.
-#[allow(
-    clippy::todo,
-    reason = "PDD spec outline awaiting builder-t1 implementation"
-)]
-pub fn effective_babysit_auto_merge(_binding: &GitHubRepoBinding) -> bool {
-    todo!("GH #58: enforce double-lock auto-merge opt-in on GitHubRepoBinding")
+pub fn effective_babysit_auto_merge(binding: &GitHubRepoBinding) -> bool {
+    binding.babysit_pr == PrBabysitMode::AutoMerge && binding.babysit_auto_merge
 }
 
 /// Per-repository Linear team/project binding and lifecycle sync preferences.
@@ -273,6 +273,12 @@ pub fn validate_github_binding(binding: &GitHubRepoBinding) -> Result<(), CoreEr
     {
         return Err(CoreError::InvalidConfig(format!(
             "invalid GitHub base branch '{branch}'"
+        )));
+    }
+    if binding.babysit_max_fix_rounds > MAX_BABYSIT_FIX_ROUNDS {
+        return Err(CoreError::InvalidConfig(format!(
+            "invalid GitHub babysit_max_fix_rounds {}: must be <= {MAX_BABYSIT_FIX_ROUNDS}",
+            binding.babysit_max_fix_rounds
         )));
     }
     Ok(())

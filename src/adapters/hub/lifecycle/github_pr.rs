@@ -334,9 +334,41 @@ async fn push_and_create_pull_for_branch<E: TurnExecutor + 'static>(
     };
 
     match create_or_reuse_pull(&client, p.binding, &pr_input).await {
-        Ok((pr_number, pr_url, reused)) => finalize_opened_pr(
-            hub, &store, p.repo_id, p.run_id, p.branch, linked, pr_number, pr_url, reused,
-        ),
+        Ok((pr_number, pr_url, pr_head_sha, reused)) => {
+            let branch_for_babysit = p.branch.clone();
+            let outcome = finalize_opened_pr(
+                hub, &store, p.repo_id, p.run_id, p.branch, linked, pr_number, pr_url, reused,
+            );
+            if p.binding.babysit_pr.is_enabled() {
+                let head_sha = if pr_head_sha.trim().is_empty() {
+                    git::resolve_commit_sha(
+                        p.repo_path,
+                        &format!("refs/heads/{branch_for_babysit}"),
+                    )
+                    .unwrap_or_default()
+                } else {
+                    pr_head_sha
+                };
+                if let Err(err) = super::pr_babysit::start_pr_babysitter(
+                    hub,
+                    p.repo_id,
+                    p.run_id,
+                    &branch_for_babysit,
+                    pr_number,
+                    &head_sha,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        repo_id = p.repo_id,
+                        pr_number,
+                        %err,
+                        "PR babysitter failed to register after PR creation"
+                    );
+                }
+            }
+            outcome
+        }
         Err(err) => {
             let safe = scrub(hub.hub_home(), &p.resolved.token, &err.to_string());
             let notice = format!(
@@ -386,19 +418,19 @@ async fn create_or_reuse_pull(
     client: &GitHubClient,
     binding: &GitHubRepoBinding,
     input: &CreatePrInput,
-) -> Result<(u64, String, bool), GitHubError> {
+) -> Result<(u64, String, String, bool), GitHubError> {
     match client
         .create_pull(&binding.owner, &binding.repo, input)
         .await
     {
-        Ok(pr) => Ok((pr.number, pr.html_url, false)),
+        Ok(pr) => Ok((pr.number, pr.html_url, pr.head_sha, false)),
         Err(GitHubError::Unprocessable(msg)) => {
             if let Ok(pulls) = client
                 .list_pulls(&binding.owner, &binding.repo, Some("open"))
                 .await
                 && let Some(pr) = pulls.into_iter().find(|p| p.head_ref == input.head)
             {
-                Ok((pr.number, pr.html_url, true))
+                Ok((pr.number, pr.html_url, pr.head_sha, true))
             } else {
                 Err(GitHubError::Unprocessable(msg))
             }

@@ -7,13 +7,20 @@
 
 use std::sync::Arc;
 
-use axum::Router;
 use axum::extract::{Path, State};
-use axum::response::Response;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::json;
 
 use crate::adapters::drivers::TurnExecutor;
-use crate::adapters::hub::SwarmHub;
+use crate::adapters::hub::lifecycle::pr_babysit::{
+    MergePrNowOutcome, merge_pr_babysitter_now, resume_pr_babysitter, stop_pr_babysitter,
+};
+use crate::adapters::hub::{HubError, SwarmHub};
+use crate::adapters::hub_integrations::effective_repo_integrations;
+use crate::core::pr_babysit::PrWatcherKey;
 
 /// Builds the PR babysit HTTP sub-router, merged BEFORE `remote_auth_and_host_guard`.
 pub fn build_pr_babysit_router<E: TurnExecutor + 'static>(hub: Arc<SwarmHub<E>>) -> Router {
@@ -39,57 +46,110 @@ pub fn build_pr_babysit_router<E: TurnExecutor + 'static>(hub: Arc<SwarmHub<E>>)
         .with_state(hub)
 }
 
-#[allow(
-    clippy::todo,
-    reason = "PDD spec outline awaiting builder-t1 implementation"
-)]
+fn err_response(err: &HubError) -> Response {
+    let status = match err {
+        HubError::RepoNotFound(_) => StatusCode::NOT_FOUND,
+        HubError::Core(_) | HubError::Json(_) => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, Json(json!({ "error": err.to_string() }))).into_response()
+}
+
 async fn list_babysit_states<E: TurnExecutor + 'static>(
-    State(_hub): State<Arc<SwarmHub<E>>>,
-    Path(_repo_id): Path<String>,
+    State(hub): State<Arc<SwarmHub<E>>>,
+    Path(repo_id): Path<String>,
 ) -> Response {
-    todo!("GH #58: HTTP GET /api/repos/{{repo_id}}/github/babysit")
+    let (_, store) = match hub.open_store(&repo_id) {
+        Ok(pair) => pair,
+        Err(err) => return err_response(&err),
+    };
+    let states = match store.list_pr_babysit_states() {
+        Ok(list) => list,
+        Err(err) => return err_response(&err),
+    };
+    Json(json!({ "babysitters": states })).into_response()
 }
 
-#[allow(
-    clippy::todo,
-    reason = "PDD spec outline awaiting builder-t1 implementation"
-)]
 async fn get_babysit_status<E: TurnExecutor + 'static>(
-    State(_hub): State<Arc<SwarmHub<E>>>,
-    Path((_repo_id, _number)): Path<(String, u64)>,
+    State(hub): State<Arc<SwarmHub<E>>>,
+    Path((repo_id, number)): Path<(String, u64)>,
 ) -> Response {
-    todo!("GH #58: HTTP GET /api/repos/{{repo_id}}/github/pulls/{{number}}/babysit")
+    let (repo, store) = match hub.open_store(&repo_id) {
+        Ok(pair) => pair,
+        Err(err) => return err_response(&err),
+    };
+    let cfg = match effective_repo_integrations(&repo, &store) {
+        Ok(c) => c,
+        Err(err) => return err_response(&err),
+    };
+    let Some(binding) = cfg.github else {
+        return (
+            StatusCode::PRECONDITION_FAILED,
+            Json(json!({ "error": "GitHub repository binding is not configured" })),
+        )
+            .into_response();
+    };
+    let key = match PrWatcherKey::new(&binding.owner, &binding.repo, number) {
+        Ok(k) => k,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+    match store.get_pr_babysit_state(&key) {
+        Ok(Some(state)) => Json(state).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("No PR babysitter registered for PR #{number}") })),
+        )
+            .into_response(),
+        Err(err) => err_response(&err),
+    }
 }
 
-#[allow(
-    clippy::todo,
-    reason = "PDD spec outline awaiting builder-t1 implementation"
-)]
 async fn post_stop_babysit<E: TurnExecutor + 'static>(
-    State(_hub): State<Arc<SwarmHub<E>>>,
-    Path((_repo_id, _number)): Path<(String, u64)>,
+    State(hub): State<Arc<SwarmHub<E>>>,
+    Path((repo_id, number)): Path<(String, u64)>,
 ) -> Response {
-    todo!("GH #58: HTTP POST /api/repos/{{repo_id}}/github/pulls/{{number}}/babysit/stop")
+    match stop_pr_babysitter(&hub, &repo_id, number).await {
+        Ok(state) => Json(state).into_response(),
+        Err(err) => err_response(&err),
+    }
 }
 
-#[allow(
-    clippy::todo,
-    reason = "PDD spec outline awaiting builder-t1 implementation"
-)]
 async fn post_resume_babysit<E: TurnExecutor + 'static>(
-    State(_hub): State<Arc<SwarmHub<E>>>,
-    Path((_repo_id, _number)): Path<(String, u64)>,
+    State(hub): State<Arc<SwarmHub<E>>>,
+    Path((repo_id, number)): Path<(String, u64)>,
 ) -> Response {
-    todo!("GH #58: HTTP POST /api/repos/{{repo_id}}/github/pulls/{{number}}/babysit/resume")
+    match resume_pr_babysitter(&hub, &repo_id, number).await {
+        Ok(state) => Json(state).into_response(),
+        Err(err) => err_response(&err),
+    }
 }
 
-#[allow(
-    clippy::todo,
-    reason = "PDD spec outline awaiting builder-t1 implementation"
-)]
 async fn post_merge_babysit_now<E: TurnExecutor + 'static>(
-    State(_hub): State<Arc<SwarmHub<E>>>,
-    Path((_repo_id, _number)): Path<(String, u64)>,
+    State(hub): State<Arc<SwarmHub<E>>>,
+    Path((repo_id, number)): Path<(String, u64)>,
 ) -> Response {
-    todo!("GH #58: HTTP POST /api/repos/{{repo_id}}/github/pulls/{{number}}/babysit/merge")
+    match merge_pr_babysitter_now(&hub, &repo_id, number).await {
+        Ok(MergePrNowOutcome::Merged { sha, method }) => Json(json!({
+            "merged": true,
+            "sha": sha,
+            "method": method,
+        }))
+        .into_response(),
+        Ok(MergePrNowOutcome::Refused { reasons }) => (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "merged": false,
+                "reasons": reasons,
+                "error": format!("Merge gate refused PR #{number} ({} blocking condition(s))", reasons.len()),
+            })),
+        )
+            .into_response(),
+        Err(err) => err_response(&err),
+    }
 }
