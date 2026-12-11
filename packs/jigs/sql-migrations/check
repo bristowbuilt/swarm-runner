@@ -59,7 +59,7 @@ if [ ! -d "$dir" ]; then
   echo "sql-migrations jig: target directory '$dir' does not exist"
   exit 2
 fi
-dir=$(cd "$dir" && pwd)
+dir=$(cd "$dir" && { pwd -W 2>/dev/null || pwd; })
 
 if [ -n "$base" ]; then
   if ! git -C "$dir" rev-parse --verify "${base}^{commit}" >/dev/null 2>&1; then
@@ -74,7 +74,7 @@ if [ ! -d "$mig_dir" ]; then
 fi
 
 py_bin=""
-if command -v python3 >/dev/null 2>&1; then
+if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; sys.exit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
   py_bin="python3"
 elif command -v python >/dev/null 2>&1 && python -c 'import sys; sys.exit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
   py_bin="python"

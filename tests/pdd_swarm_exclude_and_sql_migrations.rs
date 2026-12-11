@@ -106,6 +106,13 @@ fn resolve_sql_migrations_script(tmp: &Path, repo: &Path) -> PathBuf {
         .expect("resolve embedded sql-migrations jig script")
 }
 
+fn jig_command(script: &Path) -> Command {
+    let mut cmd = Command::new(swarm_runner::adapters::platform::shell_program());
+    cmd.arg(script);
+    swarm_runner::adapters::platform::apply_windows_shell_env(&mut cmd);
+    cmd
+}
+
 // ===========================================================================
 // INV-T1-1: `default_exclude_dirs()` includes `.swarm`
 // ===========================================================================
@@ -515,7 +522,7 @@ fn inv_t1_4_sql_migrations_alter_table_add_constraint_and_foreign_key() {
          CREATE INDEX idx_orders_user_id ON orders (user_id);\n",
     );
     let script = resolve_sql_migrations_script(tmp.path(), &proj_named_indexed);
-    let out = Command::new(&script)
+    let out = jig_command(&script)
         .args(["--mode", "full"])
         .arg(&proj_named_indexed)
         .output()
@@ -537,7 +544,7 @@ fn inv_t1_4_sql_migrations_alter_table_add_constraint_and_foreign_key() {
          CREATE TABLE orders (id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL);\n\
          ALTER TABLE orders ADD CONSTRAINT fk_orders_user FOREIGN KEY (user_id) REFERENCES users(id);\n",
     );
-    let out = Command::new(&script)
+    let out = jig_command(&script)
         .args(["--mode", "full"])
         .arg(&proj_named_unindexed)
         .output()
@@ -567,7 +574,7 @@ fn inv_t1_4_sql_migrations_alter_table_add_constraint_and_foreign_key() {
          ALTER TABLE orders ADD FOREIGN KEY (user_id) REFERENCES users(id);\n\
          CREATE INDEX idx_orders_user_id ON orders (user_id);\n",
     );
-    let out = Command::new(&script)
+    let out = jig_command(&script)
         .args(["--mode", "full"])
         .arg(&proj_anon_indexed)
         .output()
@@ -589,7 +596,7 @@ fn inv_t1_4_sql_migrations_alter_table_add_constraint_and_foreign_key() {
          CREATE TABLE orders (id BIGSERIAL PRIMARY KEY, user_id BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL);\n\
          ALTER TABLE orders ADD FOREIGN KEY (user_id) REFERENCES users(id);\n",
     );
-    let out = Command::new(&script)
+    let out = jig_command(&script)
         .args(["--mode", "full"])
         .arg(&proj_anon_unindexed)
         .output()
@@ -632,7 +639,7 @@ fn inv_t1_4_sql_migrations_alter_table_add_constraint_and_foreign_key() {
          ALTER TABLE memberships ADD CONSTRAINT excl_memberships EXCLUDE USING btree (org_id WITH =);\n\
          ALTER TABLE memberships ADD EXCLUDE USING btree (user_id WITH =);\n",
     );
-    let out = Command::new(&script)
+    let out = jig_command(&script)
         .args(["--mode", "full"])
         .arg(&proj_table_clauses)
         .output()
@@ -657,7 +664,7 @@ fn inv_t1_4_sql_migrations_alter_table_add_constraint_and_foreign_key() {
          );\n\
          ALTER TABLE rules ADD CONSTRAINT uq_rules_code UNIQUE (code);\n",
     );
-    let out = Command::new(&script)
+    let out = jig_command(&script)
         .args(["--mode", "full"])
         .arg(&proj_no_phantom_index)
         .output()
@@ -682,7 +689,7 @@ fn inv_t1_4_sql_migrations_alter_table_add_constraint_and_foreign_key() {
          CREATE TABLE notes (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL);\n\
          ALTER TABLE notes ADD COLUMN author_id BIGINT REFERENCES users(id);\n",
     );
-    let out = Command::new(&script)
+    let out = jig_command(&script)
         .args(["--mode", "full"])
         .arg(&proj_col_fk_unindexed)
         .output()
@@ -706,7 +713,7 @@ fn inv_t1_4_sql_migrations_alter_table_add_constraint_and_foreign_key() {
          CREATE TABLE notes (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL);\n\
          ALTER TABLE notes ADD reviewer_id BIGINT REFERENCES users(id);\n",
     );
-    let out = Command::new(&script)
+    let out = jig_command(&script)
         .args(["--mode", "full"])
         .arg(&proj_col_fk_no_kw)
         .output()
@@ -751,7 +758,7 @@ fn inv_t1_4_sql_migrations_alter_table_add_constraint_and_foreign_key() {
                  {alter_stmt}\n"
             ),
         );
-        let out = Command::new(&script)
+        let out = jig_command(&script)
             .args(["--mode", "full"])
             .arg(&proj)
             .output()
@@ -804,7 +811,7 @@ fn inv_t1_5_sql_migrations_base_scoping_and_cross_migration_context() {
     let script = resolve_sql_migrations_script(tmp.path(), &repo);
 
     // 1. Omitting --base lints ALL migrations and catches the baseline violations.
-    let no_base = Command::new(&script)
+    let no_base = jig_command(&script)
         .args(["--mode", "full"])
         .arg(&repo)
         .output()
@@ -826,7 +833,7 @@ fn inv_t1_5_sql_migrations_base_scoping_and_cross_migration_context() {
         vec!["--mode", "full", "--base", base_sha.as_str()],
         vec!["--mode", "fast", "--base", base_sha.as_str()],
     ] {
-        let out = Command::new(&script)
+        let out = jig_command(&script)
             .args(&args)
             .arg(&repo)
             .output()
@@ -839,7 +846,7 @@ fn inv_t1_5_sql_migrations_base_scoping_and_cross_migration_context() {
         );
     }
     let eq_arg = format!("--base={base_sha}");
-    let eq_out = Command::new(&script)
+    let eq_out = jig_command(&script)
         .arg(&eq_arg)
         .arg(&repo)
         .output()
@@ -852,7 +859,7 @@ fn inv_t1_5_sql_migrations_base_scoping_and_cross_migration_context() {
     );
 
     // 3. Invalid --base still exits 2.
-    let bad_base = Command::new(&script)
+    let bad_base = jig_command(&script)
         .args(["--base", "deadbeef00000000"])
         .arg(&repo)
         .output()
@@ -872,7 +879,7 @@ fn inv_t1_5_sql_migrations_base_scoping_and_cross_migration_context() {
         "migrations/0003_index_sessions.sql",
         "CREATE INDEX idx_sessions_user_id ON sessions (user_id);\n",
     );
-    let cross_idx_out = Command::new(&script)
+    let cross_idx_out = jig_command(&script)
         .args(["--mode", "full", "--base", &base_sha])
         .arg(&repo)
         .output()
@@ -892,7 +899,7 @@ fn inv_t1_5_sql_migrations_base_scoping_and_cross_migration_context() {
         "migrations/0004_untracked_bad.sql",
         "CREATE TABLE audit_events (id BIGSERIAL PRIMARY KEY, seen_at TIMESTAMP NOT NULL);\n",
     );
-    let out = Command::new(&script)
+    let out = jig_command(&script)
         .args(["--mode", "full", "--base", &base_sha])
         .arg(&repo)
         .output()
@@ -923,7 +930,7 @@ fn inv_t1_5_sql_migrations_base_scoping_and_cross_migration_context() {
             &format!("migrations/{colliding_name}"),
             "CREATE TABLE extra_ok (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL);\n",
         );
-        let out = Command::new(&script)
+        let out = jig_command(&script)
             .args(["--mode", "full", "--base", &base_sha])
             .arg(&repo)
             .output()
@@ -948,7 +955,7 @@ fn inv_t1_5_sql_migrations_base_scoping_and_cross_migration_context() {
         "DROP TABLE old_cache;\n",
     );
     let _bad_sha = git_commit_all(&repo, "add tracked violating migration");
-    let out = Command::new(&script)
+    let out = jig_command(&script)
         .args(["--mode", "full", "--base", &base_sha])
         .arg(&repo)
         .output()
@@ -979,7 +986,7 @@ fn inv_t1_5_sql_migrations_base_scoping_and_cross_migration_context() {
     );
     let mod_base = git_commit_all(&mod_repo, "baseline");
     // Unchanged -> exit 0.
-    let unchanged = Command::new(&script)
+    let unchanged = jig_command(&script)
         .args(["--mode", "full", "--base", &mod_base])
         .arg(&mod_repo)
         .output()
@@ -991,7 +998,7 @@ fn inv_t1_5_sql_migrations_base_scoping_and_cross_migration_context() {
         "migrations/0001_baseline.sql",
         "CREATE TABLE t (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMP NOT NULL, updated_at TIMESTAMP);\n",
     );
-    let modified = Command::new(&script)
+    let modified = jig_command(&script)
         .args(["--mode", "full", "--base", &mod_base])
         .arg(&mod_repo)
         .output()
@@ -1028,7 +1035,7 @@ fn inv_t1_5_sql_migrations_base_scoping_and_cross_migration_context() {
         "migrations/0002_clean_new.sql",
         "CREATE TABLE c (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL);\n",
     );
-    let hist_out = Command::new(&script)
+    let hist_out = jig_command(&script)
         .args(["--mode", "full", "--base", &hist_base])
         .arg(&hist_dup_repo)
         .output()
@@ -1056,7 +1063,7 @@ fn inv_t1_5_sql_migrations_base_scoping_and_cross_migration_context() {
     );
     let mono_base = git_commit_all(&mono_repo, "monorepo subdirectory baseline");
 
-    let mono_unchanged = Command::new(&script)
+    let mono_unchanged = jig_command(&script)
         .args(["--mode", "full", "--base", &mono_base])
         .arg(&mono_app)
         .output()
@@ -1075,7 +1082,7 @@ fn inv_t1_5_sql_migrations_base_scoping_and_cross_migration_context() {
     );
     let _mono_tracked = git_commit_all(&mono_repo, "add tracked bad migration in app/");
 
-    let mono_tracked_out = Command::new(&script)
+    let mono_tracked_out = jig_command(&script)
         .args(["--mode", "full", "--base", &mono_base])
         .arg(&mono_app)
         .output()
@@ -1100,7 +1107,7 @@ fn inv_t1_5_sql_migrations_base_scoping_and_cross_migration_context() {
         "app/migrations/0003_sub_untracked_ts.sql",
         "CREATE TABLE sub_events (id BIGSERIAL PRIMARY KEY, seen_at TIMESTAMP NOT NULL);\n",
     );
-    let mono_both_out = Command::new(&script)
+    let mono_both_out = jig_command(&script)
         .args(["--mode", "full", "--base", &mono_base])
         .arg(&mono_app)
         .output()
