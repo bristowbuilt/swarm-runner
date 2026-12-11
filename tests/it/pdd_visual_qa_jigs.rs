@@ -686,3 +686,1167 @@ fn inv_v4_rejects_empty_and_missing_host_urls() {
         );
     }
 }
+
+// ===========================================================================
+// T3 PDD Invariants: Off-the-Shelf Jigs (openapi, swift, sql-migrations),
+// SWARM_BUILTIN_JIG_DIR, JigStepReport::duration_ms, and jig-operator Playbook
+// ===========================================================================
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "integration spec exercises pass and falsification matrices sequentially"
+)]
+mod t3_jigs_spec {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, Output};
+    use std::time::Instant;
+
+    use serde_json::Value;
+    use tempfile::TempDir;
+
+    use swarm_runner::adapters::config::ProjectConfig;
+    use swarm_runner::adapters::jigs::{CheckStatus, JigStepReport, run_check_suite_with_mode};
+    use swarm_runner::adapters::packs_loader::PacksLoader;
+    use swarm_runner::core::check_mode::CheckMode;
+    use swarm_runner::core::packs::BUILTIN_PRINCIPLE_NAMES;
+    use swarm_runner::core::types::{ProofTier, RoleId, WorkflowMode};
+
+    const NEW_JIGS: &[&str] = &["openapi", "swift", "sql-migrations"];
+    const ALL_BUILTIN_JIGS: &[&str] = &[
+        "rust",
+        "python",
+        "typescript",
+        "openapi",
+        "swift",
+        "sql-migrations",
+    ];
+
+    fn manifest_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    }
+
+    fn write_executable(path: &Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent dir");
+        }
+        fs::write(path, body).expect("write executable file");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod 755");
+    }
+
+    fn combined_output(out: &Output) -> String {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    }
+
+    fn init_git_repo(dir: &Path) {
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "t3-spec@example.com"][..],
+            &["config", "user.name", "T3 Spec"][..],
+        ] {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .status()
+                .expect("run git setup");
+            assert!(status.success(), "git {args:?} failed");
+        }
+    }
+
+    fn git_commit_all(dir: &Path, msg: &str) -> String {
+        let add = Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(dir)
+            .status()
+            .expect("git add");
+        assert!(add.success(), "git add failed");
+        let commit = Command::new("git")
+            .args(["commit", "-q", "-m", msg])
+            .current_dir(dir)
+            .status()
+            .expect("git commit");
+        assert!(commit.success(), "git commit failed");
+        let rev = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(dir)
+            .output()
+            .expect("git rev-parse");
+        assert!(rev.status.success(), "git rev-parse failed");
+        String::from_utf8_lossy(&rev.stdout).trim().to_owned()
+    }
+
+    /// Creates a minimal `PATH` directory containing basic POSIX utilities (if present on the host)
+    /// while deliberately excluding language/parser runtimes (`python`, `python3`, `node`, `bun`,
+    /// `deno`, `jq`, `swift`).
+    fn minimal_posix_bin_dir(tmp: &Path) -> PathBuf {
+        let bin_dir = tmp.join("minimal-posix-bin");
+        fs::create_dir_all(&bin_dir).expect("mkdir minimal-posix-bin");
+        let tools = [
+            "awk", "basename", "cat", "cut", "dirname", "find", "grep", "head", "ls", "mktemp",
+            "rm", "sed", "sort", "tail", "tr", "wc",
+        ];
+        for tool in tools {
+            for prefix in ["/bin", "/usr/bin"] {
+                let src = Path::new(prefix).join(tool);
+                if src.is_file() {
+                    let dst = bin_dir.join(tool);
+                    if !dst.exists() {
+                        let _ = std::os::unix::fs::symlink(&src, &dst);
+                    }
+                    break;
+                }
+            }
+        }
+        bin_dir
+    }
+
+    fn valid_openapi_spec() -> &'static str {
+        r##"{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Fixture API",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/items": {
+      "get": {
+        "operationId": "listItems",
+        "responses": {
+          "200": {
+            "description": "List of items",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/ItemList" }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createItem",
+        "responses": {
+          "201": {
+            "description": "Created item",
+            "content": {
+              "application/json": {
+                "schema": { "$ref": "#/components/schemas/Item" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health": {
+      "get": {
+        "operationId": "getHealth",
+        "responses": {
+          "200": {
+            "description": "Health check",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "ok": { "type": "boolean" }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Item": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" }
+        }
+      },
+      "ItemList": {
+        "type": "array",
+        "items": { "$ref": "#/components/schemas/Item" }
+      }
+    }
+  }
+}
+"##
+    }
+
+    fn swift_invoked_for_pkg(log: &str, pkg_raw: &Path, pkg_canon: &Path, subcmd: &str) -> bool {
+        let raw_s = pkg_raw.to_string_lossy();
+        let canon_s = pkg_canon.to_string_lossy();
+        log.lines().any(|line| {
+            let Some((cwd, args)) = line.split_once('|') else {
+                return false;
+            };
+            let matches_subcmd = args == subcmd || args.starts_with(&format!("{subcmd} "));
+            let matches_dir = cwd == canon_s.as_ref()
+                || cwd == raw_s.as_ref()
+                || args.contains(canon_s.as_ref())
+                || args.contains(raw_s.as_ref());
+            matches_subcmd && matches_dir
+        })
+    }
+
+    fn write_clean_sql_migrations(dir: &Path) {
+        let mig = dir.join("migrations");
+        fs::create_dir_all(&mig).expect("mkdir migrations");
+        fs::write(
+            mig.join("0001_create_users.sql"),
+            "CREATE TABLE users (\n\
+             \tid BIGSERIAL PRIMARY KEY,\n\
+             \temail TEXT NOT NULL,\n\
+             \tcreated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\n\
+             );\n",
+        )
+        .expect("write 0001");
+        fs::write(
+            mig.join("0002_create_orders.sql"),
+            "CREATE TABLE orders (\n\
+             \tid BIGSERIAL PRIMARY KEY,\n\
+             \tuser_id BIGINT NOT NULL REFERENCES users(id),\n\
+             \tplaced_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\n\
+             );\n\
+             CREATE INDEX idx_orders_user_id ON orders (user_id);\n",
+        )
+        .expect("write 0002");
+        fs::write(
+            mig.join("0003_drop_legacy_temp.sql"),
+            "DROP TABLE IF EXISTS legacy_temp;\n",
+        )
+        .expect("write 0003");
+    }
+
+    // -----------------------------------------------------------------------
+    // INV-J1: Off-the-shelf jigs syntax, executable permissions, <=15-line
+    // prompt-hints, PacksLoader embedding, and builtin_jigs_root().
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn inv_j1_builtin_jigs_syntax_permissions_hints_and_embedded_availability() {
+        for jig in NEW_JIGS {
+            let check_path = manifest_dir().join("packs/jigs").join(jig).join("check");
+            assert!(
+                check_path.is_file(),
+                "expected jig check script on disk: {}",
+                check_path.display()
+            );
+            let script_src = fs::read_to_string(&check_path).expect("read jig script");
+            assert!(
+                script_src.starts_with("#!/bin/sh\n") || script_src.starts_with("#!/bin/sh\r\n"),
+                "{jig}/check must start with POSIX #!/bin/sh"
+            );
+            let syntax = Command::new("sh")
+                .arg("-n")
+                .arg(&check_path)
+                .output()
+                .expect("run sh -n");
+            assert!(
+                syntax.status.success(),
+                "sh -n failed for {jig}/check: {}",
+                combined_output(&syntax)
+            );
+            let mode = fs::metadata(&check_path)
+                .expect("metadata")
+                .permissions()
+                .mode();
+            assert_eq!(
+                mode & 0o111,
+                0o111,
+                "{jig}/check must be executable (0755), mode={mode:o}"
+            );
+
+            let hints_path = manifest_dir()
+                .join("packs/jigs")
+                .join(jig)
+                .join("prompt-hints.md");
+            assert!(
+                hints_path.is_file(),
+                "expected prompt-hints.md on disk: {}",
+                hints_path.display()
+            );
+            let hints = fs::read_to_string(&hints_path).expect("read prompt-hints.md");
+            assert!(
+                !hints.trim().is_empty(),
+                "{jig}/prompt-hints.md must be non-empty"
+            );
+            assert!(
+                hints.lines().count() <= 15,
+                "{jig}/prompt-hints.md must be <= 15 lines, got {}",
+                hints.lines().count()
+            );
+        }
+
+        assert!(PacksLoader::verify_embedded_packs_available());
+
+        let tmp = TempDir::new().expect("tempdir");
+        let target = tmp.path().join("target-repo");
+        fs::create_dir_all(&target).expect("mkdir target");
+
+        // Tier 3 embedded fallback (no on-disk packs_root).
+        let embedded = PacksLoader::new(tmp.path().join("missing-packs"));
+        for jig in ALL_BUILTIN_JIGS {
+            let resolved_opt = embedded.resolve_jig_check_script(&target, &[], jig);
+            assert!(resolved_opt.is_some(), "embedded jig '{jig}' must resolve");
+            let resolved = resolved_opt.expect("checked Some above");
+            assert!(resolved.is_file());
+            assert!(!resolved.starts_with(&target));
+            let mode = fs::metadata(&resolved)
+                .expect("resolved meta")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o111, 0o111);
+        }
+
+        let embedded_hints = embedded.load_jig_hints(
+            &target,
+            &NEW_JIGS.iter().map(|j| (*j).to_owned()).collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            embedded_hints.len(),
+            NEW_JIGS.len(),
+            "all 3 new jigs must have embedded prompt-hints.md"
+        );
+        for hint in &embedded_hints {
+            assert_ne!(hint.trim(), "");
+            assert!(
+                hint.lines().count() <= 15,
+                "embedded hint exceeded 15 lines: {}",
+                hint.lines().count()
+            );
+        }
+
+        // builtin_jigs_root() materializes all built-in jigs when packs_root is absent.
+        let mat_root = embedded
+            .builtin_jigs_root()
+            .expect("embedded builtin_jigs_root() must materialize built-in jigs");
+        assert!(mat_root.is_dir());
+        assert!(!mat_root.starts_with(&target));
+        for jig in ALL_BUILTIN_JIGS {
+            let script = mat_root.join(jig).join("check");
+            assert!(
+                script.is_file(),
+                "materialized builtin_jigs_root missing {jig}/check at {}",
+                script.display()
+            );
+            let mode = fs::metadata(&script)
+                .expect("mat script meta")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o111, 0o111);
+        }
+
+        // builtin_jigs_root() returns <packs_root>/jigs directly when present on disk.
+        let disk_packs = tmp.path().join("disk-packs");
+        let disk_jigs = disk_packs.join("jigs");
+        fs::create_dir_all(&disk_jigs).expect("mkdir disk jigs");
+        let disk_loader = PacksLoader::new(disk_packs);
+        assert_eq!(disk_loader.builtin_jigs_root(), Some(disk_jigs));
+    }
+
+    // -----------------------------------------------------------------------
+    // INV-J2: openapi jig pass, falsification mutations, --base breaking-change
+    // detection, and strict 0/1/2 exit codes.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn inv_j2_openapi_jig_pass_falsification_and_exit_codes() {
+        let tmp = TempDir::new().expect("tempdir");
+        let embedded = PacksLoader::new(tmp.path().join("missing-packs"));
+        let proj = tmp.path().join("api-proj");
+        fs::create_dir_all(&proj).expect("mkdir api-proj");
+        init_git_repo(&proj);
+        fs::write(proj.join("openapi.json"), valid_openapi_spec()).expect("write baseline spec");
+        let base_sha = git_commit_all(&proj, "baseline openapi");
+
+        let script = embedded
+            .resolve_jig_check_script(&proj, &[], "openapi")
+            .expect("resolve embedded openapi jig");
+
+        // Exit 2 on invalid --mode, invalid --base, missing dir, and missing parser runtime.
+        let bad_mode = Command::new(&script)
+            .args(["--mode", "bogus"])
+            .arg(&proj)
+            .output()
+            .expect("openapi bad mode");
+        assert_eq!(bad_mode.status.code(), Some(2));
+
+        let bad_base = Command::new(&script)
+            .args(["--base", "deadbeef00000000"])
+            .arg(&proj)
+            .output()
+            .expect("openapi bad base");
+        assert_eq!(bad_base.status.code(), Some(2));
+
+        let missing_dir = Command::new(&script)
+            .arg(tmp.path().join("does-not-exist"))
+            .output()
+            .expect("openapi missing dir");
+        assert_eq!(missing_dir.status.code(), Some(2));
+
+        let min_bin = minimal_posix_bin_dir(tmp.path());
+        let missing_runtime = Command::new("/bin/sh")
+            .arg(&script)
+            .arg(&proj)
+            .env("PATH", &min_bin)
+            .output()
+            .expect("openapi missing runtime");
+        let missing_runtime_out = combined_output(&missing_runtime);
+        assert_eq!(
+            missing_runtime.status.code(),
+            Some(2),
+            "expected exit 2 when parser runtime is absent; output={missing_runtime_out}"
+        );
+        let missing_rt_lower = missing_runtime_out.to_ascii_lowercase();
+        assert!(
+            missing_rt_lower.contains("python")
+                || missing_rt_lower.contains("node")
+                || missing_rt_lower.contains("jq"),
+            "missing parser runtime error must name the missing tool (python/node/jq); output={missing_runtime_out}"
+        );
+
+        // Baseline passes in fast, full, and SWARM_CHECK_MODE=fast.
+        for (args, env_mode) in [
+            (vec!["--mode", "fast"], None),
+            (vec!["--mode", "full"], None),
+            (vec![], Some("fast")),
+        ] {
+            let mut cmd = Command::new(&script);
+            cmd.args(&args).arg(&proj);
+            if let Some(m) = env_mode {
+                cmd.env("SWARM_CHECK_MODE", m);
+            }
+            let out = cmd.output().expect("openapi baseline");
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "clean openapi spec must pass ({args:?}, {env_mode:?}): {}",
+                combined_output(&out)
+            );
+        }
+
+        // Falsification mutations: each must fail with exit 1 and actionable output.
+        let malformed = "{ \"openapi\": \"3.0.3\", ";
+        let missing_version = valid_openapi_spec().replace("\"openapi\": \"3.0.3\",", "");
+        let invalid_version = valid_openapi_spec().replace("\"3.0.3\"", "\"not-a-version\"");
+        let dup_op_id = valid_openapi_spec().replace(
+            "\"operationId\": \"createItem\"",
+            "\"operationId\": \"listItems\"",
+        );
+        let broken_ref = valid_openapi_spec().replace(
+            "#/components/schemas/ItemList",
+            "#/components/schemas/DoesNotExist",
+        );
+        let untyped_response = valid_openapi_spec().replace(
+            "\"description\": \"Health check\",\n            \"content\": {\n              \"application/json\": {\n                \"schema\": {\n                  \"type\": \"object\",\n                  \"properties\": {\n                    \"ok\": { \"type\": \"boolean\" }\n                  }\n                }\n              }\n            }",
+            "\"description\": \"Health check without schema\"",
+        );
+        assert_ne!(
+            untyped_response,
+            valid_openapi_spec(),
+            "test fixture replacement for untyped response must apply"
+        );
+
+        let mutations = [
+            ("malformed_json", malformed, "openapi.json"),
+            ("missing_version", missing_version.as_str(), "openapi.json"),
+            ("invalid_version", invalid_version.as_str(), "openapi.json"),
+            ("duplicate_operation_id", dup_op_id.as_str(), "listItems"),
+            ("broken_local_ref", broken_ref.as_str(), "DoesNotExist"),
+            ("untyped_200_response", untyped_response.as_str(), "/health"),
+        ];
+        for (label, content, expected_token) in mutations {
+            let mut_dir = tmp.path().join(format!("openapi-{label}"));
+            fs::create_dir_all(&mut_dir).expect("mkdir mut_dir");
+            fs::write(mut_dir.join("openapi.json"), content).expect("write mutated spec");
+            let out = Command::new(&script)
+                .args(["--mode", "full"])
+                .arg(&mut_dir)
+                .output()
+                .expect("run openapi mutation");
+            let text = combined_output(&out);
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "openapi mutation '{label}' must fail with exit 1; output={text}"
+            );
+            assert!(
+                text.contains(expected_token),
+                "openapi mutation '{label}' output must name '{expected_token}'; output={text}"
+            );
+        }
+
+        // --base <sha>: additive endpoint passes; removing a method or path fails with exit 1.
+        let mut additive_val: Value =
+            serde_json::from_str(valid_openapi_spec()).expect("parse baseline json");
+        additive_val["paths"]["/status"] = serde_json::json!({
+            "get": {
+                "operationId": "getStatus",
+                "responses": {
+                    "200": {
+                        "description": "Status",
+                        "content": {
+                            "application/json": {
+                                "schema": { "type": "string" }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        fs::write(
+            proj.join("openapi.json"),
+            serde_json::to_string_pretty(&additive_val).expect("ser additive"),
+        )
+        .expect("write additive");
+        let add_out = Command::new(&script)
+            .args(["--mode", "full", "--base", &base_sha])
+            .arg(&proj)
+            .output()
+            .expect("run openapi additive");
+        assert_eq!(
+            add_out.status.code(),
+            Some(0),
+            "non-breaking additive endpoint must pass vs --base: {}",
+            combined_output(&add_out)
+        );
+
+        let mut removed_method: Value =
+            serde_json::from_str(valid_openapi_spec()).expect("parse baseline json");
+        removed_method["paths"]["/items"]
+            .as_object_mut()
+            .expect("/items obj")
+            .remove("post");
+        fs::write(
+            proj.join("openapi.json"),
+            serde_json::to_string_pretty(&removed_method).expect("ser removed_method"),
+        )
+        .expect("write removed_method");
+        let rm_method_out = Command::new(&script)
+            .args(["--mode", "full", "--base", &base_sha])
+            .arg(&proj)
+            .output()
+            .expect("run openapi removed method");
+        let rm_method_text = combined_output(&rm_method_out);
+        assert_eq!(
+            rm_method_out.status.code(),
+            Some(1),
+            "removing POST /items vs --base must exit 1: {rm_method_text}"
+        );
+        assert!(
+            rm_method_text.contains("/items")
+                && rm_method_text.to_ascii_lowercase().contains("post"),
+            "removing POST /items must name '/items' and 'post' in output: {rm_method_text}"
+        );
+
+        let mut removed_path: Value =
+            serde_json::from_str(valid_openapi_spec()).expect("parse baseline json");
+        removed_path["paths"]
+            .as_object_mut()
+            .expect("paths obj")
+            .remove("/health");
+        fs::write(
+            proj.join("openapi.json"),
+            serde_json::to_string_pretty(&removed_path).expect("ser removed_path"),
+        )
+        .expect("write removed_path");
+        let rm_path_out = Command::new(&script)
+            .args(["--mode", "full", "--base", &base_sha])
+            .arg(&proj)
+            .output()
+            .expect("run openapi removed path");
+        let rm_path_text = combined_output(&rm_path_out);
+        assert_eq!(
+            rm_path_out.status.code(),
+            Some(1),
+            "removing /health path vs --base must exit 1: {rm_path_text}"
+        );
+        assert!(
+            rm_path_text.contains("/health"),
+            "removing /health must name '/health' in output: {rm_path_text}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // INV-J3: swift jig Package.swift discovery (<dir> vs <dir>/ios), fast/full
+    // mode behavior, missing swift -> exit 2, and build/test falsification.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn inv_j3_swift_jig_discovery_modes_missing_tool_and_falsification() {
+        let tmp = TempDir::new().expect("tempdir");
+        let embedded = PacksLoader::new(tmp.path().join("missing-packs"));
+        let root_pkg = tmp.path().join("swift-root");
+        fs::create_dir_all(&root_pkg).expect("mkdir swift-root");
+        fs::write(
+            root_pkg.join("Package.swift"),
+            "// swift-tools-version: 5.9\n",
+        )
+        .expect("write root Package.swift");
+        init_git_repo(&root_pkg);
+
+        let ios_pkg = tmp.path().join("swift-ios");
+        fs::create_dir_all(ios_pkg.join("ios")).expect("mkdir swift-ios/ios");
+        fs::write(
+            ios_pkg.join("ios/Package.swift"),
+            "// swift-tools-version: 5.9\n",
+        )
+        .expect("write ios/Package.swift");
+
+        let script = embedded
+            .resolve_jig_check_script(&root_pkg, &[], "swift")
+            .expect("resolve embedded swift jig");
+
+        // Invalid args and missing swift binary -> exit 2.
+        let bad_mode = Command::new(&script)
+            .args(["--mode", "invalid"])
+            .arg(&root_pkg)
+            .output()
+            .expect("swift bad mode");
+        assert_eq!(bad_mode.status.code(), Some(2));
+
+        let bad_base = Command::new(&script)
+            .args(["--base", "deadbeef00000000"])
+            .arg(&root_pkg)
+            .output()
+            .expect("swift bad base");
+        assert_eq!(bad_base.status.code(), Some(2));
+
+        let min_bin = minimal_posix_bin_dir(tmp.path());
+        let missing_swift = Command::new("/bin/sh")
+            .arg(&script)
+            .arg(&root_pkg)
+            .env("PATH", &min_bin)
+            .output()
+            .expect("swift missing binary");
+        let missing_swift_out = combined_output(&missing_swift);
+        assert_eq!(
+            missing_swift.status.code(),
+            Some(2),
+            "missing swift binary must exit 2; output={missing_swift_out}"
+        );
+        assert!(
+            missing_swift_out.to_ascii_lowercase().contains("swift"),
+            "missing swift error must name 'swift'; output={missing_swift_out}"
+        );
+
+        // Deterministic fake `swift` shim on PATH.
+        let fake_bin = tmp.path().join("fake-swift-bin");
+        let log_file = tmp.path().join("swift-invocations.log");
+        write_executable(
+            &fake_bin.join("swift"),
+            &format!(
+                "#!/bin/sh\n\
+                 printf '%s|%s\\n' \"$(pwd -P)\" \"$*\" >> \"{}\"\n\
+                 if [ \"${{FAKE_SWIFT_FAIL:-}}\" = \"$1\" ]; then\n\
+                   echo \"synthetic swift $1 error: missing symbol\"\n\
+                   exit 1\n\
+                 fi\n\
+                 exit 0\n",
+                log_file.display()
+            ),
+        );
+        let orig_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".to_owned());
+        let test_path = format!("{}:{orig_path}", fake_bin.display());
+
+        // 1. Root Package.swift in fast mode -> `swift build` only, in <root_pkg>.
+        fs::write(&log_file, "").expect("reset log");
+        let root_fast = Command::new(&script)
+            .args(["--mode", "fast"])
+            .arg(&root_pkg)
+            .env("PATH", &test_path)
+            .output()
+            .expect("swift root fast");
+        assert_eq!(
+            root_fast.status.code(),
+            Some(0),
+            "swift root fast failed: {}",
+            combined_output(&root_fast)
+        );
+        let log = fs::read_to_string(&log_file).expect("read log");
+        let root_canon = fs::canonicalize(&root_pkg).expect("canon root_pkg");
+        assert!(
+            swift_invoked_for_pkg(&log, &root_pkg, &root_canon, "build"),
+            "fast mode must invoke swift build in root_pkg; log={log}"
+        );
+        assert!(
+            !log.contains("|test"),
+            "fast mode must NOT invoke swift test; log={log}"
+        );
+
+        // 2. SWARM_CHECK_MODE=fast env var respected when --mode omitted.
+        fs::write(&log_file, "").expect("reset log");
+        let env_fast = Command::new(&script)
+            .arg(&root_pkg)
+            .env("PATH", &test_path)
+            .env("SWARM_CHECK_MODE", "fast")
+            .output()
+            .expect("swift env fast");
+        assert_eq!(env_fast.status.code(), Some(0));
+        let log = fs::read_to_string(&log_file).expect("read log");
+        assert!(log.contains("|build"), "env fast log={log}");
+        assert!(!log.contains("|test"), "env fast must skip test; log={log}");
+
+        // 3. Root Package.swift in full mode -> `swift test` in <root_pkg>.
+        fs::write(&log_file, "").expect("reset log");
+        let root_full = Command::new(&script)
+            .args(["--mode", "full"])
+            .arg(&root_pkg)
+            .env("PATH", &test_path)
+            .output()
+            .expect("swift root full");
+        assert_eq!(
+            root_full.status.code(),
+            Some(0),
+            "swift root full failed: {}",
+            combined_output(&root_full)
+        );
+        let log = fs::read_to_string(&log_file).expect("read log");
+        assert!(
+            swift_invoked_for_pkg(&log, &root_pkg, &root_canon, "test"),
+            "full mode must invoke swift test in root_pkg; log={log}"
+        );
+
+        // 4. Nested <dir>/ios/Package.swift discovery in fast & full modes.
+        let ios_dir = ios_pkg.join("ios");
+        let ios_canon = fs::canonicalize(&ios_dir).expect("canon ios dir");
+        fs::write(&log_file, "").expect("reset log");
+        let ios_fast = Command::new(&script)
+            .args(["--mode", "fast"])
+            .arg(&ios_pkg)
+            .env("PATH", &test_path)
+            .output()
+            .expect("swift ios fast");
+        assert_eq!(
+            ios_fast.status.code(),
+            Some(0),
+            "swift ios fast failed: {}",
+            combined_output(&ios_fast)
+        );
+        let log = fs::read_to_string(&log_file).expect("read log");
+        assert!(
+            swift_invoked_for_pkg(&log, &ios_dir, &ios_canon, "build"),
+            "must discover <dir>/ios/Package.swift for swift build; log={log}"
+        );
+        assert!(!log.contains("|test"), "ios fast must skip test; log={log}");
+
+        fs::write(&log_file, "").expect("reset log");
+        let ios_full = Command::new(&script)
+            .args(["--mode", "full"])
+            .arg(&ios_pkg)
+            .env("PATH", &test_path)
+            .output()
+            .expect("swift ios full");
+        assert_eq!(ios_full.status.code(), Some(0));
+        let log = fs::read_to_string(&log_file).expect("read log");
+        assert!(
+            swift_invoked_for_pkg(&log, &ios_dir, &ios_canon, "test"),
+            "must discover <dir>/ios/Package.swift for swift test; log={log}"
+        );
+
+        // 5. Falsification: failing build (fast) and failing test (full) -> exit 1 with output.
+        let fail_build = Command::new(&script)
+            .args(["--mode", "fast"])
+            .arg(&root_pkg)
+            .env("PATH", &test_path)
+            .env("FAKE_SWIFT_FAIL", "build")
+            .output()
+            .expect("swift fail build");
+        assert_eq!(fail_build.status.code(), Some(1));
+        assert!(
+            combined_output(&fail_build).contains("synthetic swift build error"),
+            "output={}",
+            combined_output(&fail_build)
+        );
+
+        let fail_test = Command::new(&script)
+            .args(["--mode", "full"])
+            .arg(&root_pkg)
+            .env("PATH", &test_path)
+            .env("FAKE_SWIFT_FAIL", "test")
+            .output()
+            .expect("swift fail test");
+        assert_eq!(fail_test.status.code(), Some(1));
+        assert!(
+            combined_output(&fail_test).contains("synthetic swift test error"),
+            "output={}",
+            combined_output(&fail_test)
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // INV-J4: sql-migrations jig static lint pass, falsification mutations,
+    // and strict 0/1/2 exit codes (no database required).
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn inv_j4_sql_migrations_jig_pass_falsification_and_exit_codes() {
+        let tmp = TempDir::new().expect("tempdir");
+        let embedded = PacksLoader::new(tmp.path().join("missing-packs"));
+        let clean_proj = tmp.path().join("sql-clean");
+        write_clean_sql_migrations(&clean_proj);
+        init_git_repo(&clean_proj);
+
+        let script = embedded
+            .resolve_jig_check_script(&clean_proj, &[], "sql-migrations")
+            .expect("resolve embedded sql-migrations jig");
+
+        // Invalid args -> exit 2.
+        let bad_mode = Command::new(&script)
+            .args(["--mode", "bogus"])
+            .arg(&clean_proj)
+            .output()
+            .expect("sql bad mode");
+        assert_eq!(bad_mode.status.code(), Some(2));
+
+        let bad_base = Command::new(&script)
+            .args(["--base", "deadbeef00000000"])
+            .arg(&clean_proj)
+            .output()
+            .expect("sql bad base");
+        assert_eq!(bad_base.status.code(), Some(2));
+
+        let missing_dir = Command::new(&script)
+            .arg(tmp.path().join("no-such-sql-dir"))
+            .output()
+            .expect("sql missing dir");
+        assert_eq!(missing_dir.status.code(), Some(2));
+
+        // Clean baseline passes in fast and full modes without any database.
+        for mode in ["fast", "full"] {
+            let out = Command::new(&script)
+                .args(["--mode", mode])
+                .arg(&clean_proj)
+                .output()
+                .expect("sql baseline");
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "clean migrations must pass in {mode} mode: {}",
+                combined_output(&out)
+            );
+        }
+
+        // Falsification cases: each single violation must exit 1 with actionable message.
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "duplicate_numeric_prefix",
+                "0002_duplicate_prefix.sql",
+                "CREATE TABLE extra (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL);\n",
+            ),
+            (
+                "unnumbered_filename",
+                "add_notes.sql",
+                "CREATE TABLE notes (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL);\n",
+            ),
+            (
+                "unindexed_inline_fk",
+                "0004_create_invoices.sql",
+                "CREATE TABLE invoices (\n\
+                 \tid BIGSERIAL PRIMARY KEY,\n\
+                 \torder_id BIGINT NOT NULL REFERENCES orders(id),\n\
+                 \tissued_at TIMESTAMPTZ NOT NULL DEFAULT NOW()\n\
+                 );\n",
+            ),
+            (
+                "unindexed_table_fk",
+                "0004_create_audit_links.sql",
+                "CREATE TABLE audit_links (\n\
+                 \tid BIGSERIAL PRIMARY KEY,\n\
+                 \tuser_id BIGINT NOT NULL,\n\
+                 \tlinked_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),\n\
+                 \tFOREIGN KEY (user_id) REFERENCES users(id)\n\
+                 );\n",
+            ),
+            (
+                "bare_timestamp",
+                "0004_bare_timestamp.sql",
+                "CREATE TABLE events (\n\
+                 \tid BIGSERIAL PRIMARY KEY,\n\
+                 \toccurred_at TIMESTAMP NOT NULL DEFAULT NOW()\n\
+                 );\n",
+            ),
+            (
+                "unguarded_drop",
+                "0004_unguarded_drop.sql",
+                "DROP TABLE legacy_temp;\n",
+            ),
+        ];
+
+        for (label, file_name, sql) in cases {
+            let mut_proj = tmp.path().join(format!("sql-{label}"));
+            write_clean_sql_migrations(&mut_proj);
+            fs::write(mut_proj.join("migrations").join(file_name), sql).expect("write bad sql");
+            let out = Command::new(&script)
+                .args(["--mode", "full"])
+                .arg(&mut_proj)
+                .output()
+                .expect("run sql mutation");
+            let text = combined_output(&out);
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "sql-migrations mutation '{label}' must fail with exit 1; output={text}"
+            );
+            assert!(
+                text.contains(file_name),
+                "sql-migrations mutation '{label}' output must name offending file '{file_name}'; output={text}"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // INV-J5: SWARM_BUILTIN_JIG_DIR composition hook and JigStepReport::duration_ms.
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn inv_j5_builtin_jig_dir_composition_and_duration_ms() {
+        // 1. Serde contract on JigStepReport::duration_ms:
+        //    - None is omitted on serialization (`skip_serializing_if = "Option::is_none"`).
+        //    - Missing field deserializes as None (`#[serde(default)]`).
+        //    - Some(ms) round-trips faithfully.
+        let without_dur = JigStepReport {
+            name: "jig:sample".to_owned(),
+            status: CheckStatus::Pass,
+            exit_code: 0,
+            output: String::new(),
+            duration_ms: None,
+        };
+        let encoded_none: Value =
+            serde_json::to_value(&without_dur).expect("serialize JigStepReport without duration");
+        assert!(
+            encoded_none.get("duration_ms").is_none(),
+            "duration_ms: None must be omitted from JSON: {encoded_none}"
+        );
+        let decoded_legacy: JigStepReport = serde_json::from_value(serde_json::json!({
+            "name": "jig:legacy",
+            "status": "pass",
+            "exit_code": 0,
+            "output": ""
+        }))
+        .expect("deserialize legacy JigStepReport without duration_ms");
+        assert_eq!(decoded_legacy.duration_ms, None);
+
+        let with_dur = JigStepReport {
+            duration_ms: Some(123),
+            ..without_dur
+        };
+        let decoded_dur: JigStepReport =
+            serde_json::from_str(&serde_json::to_string(&with_dur).expect("ser with dur"))
+                .expect("deser with dur");
+        assert_eq!(decoded_dur.duration_ms, Some(123));
+
+        // 2. Repo-local custom jig delegates to $SWARM_BUILTIN_JIG_DIR/sql-migrations/check
+        //    even when PacksLoader has no on-disk packs_root (embedded materialization path).
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path().join("composed-repo");
+        write_clean_sql_migrations(&repo);
+        write_executable(
+            &repo.join(".swarm/jigs/compose-sql/check"),
+            "#!/bin/sh\n\
+             set -eu\n\
+             if [ -z \"${SWARM_BUILTIN_JIG_DIR:-}\" ]; then\n\
+               echo \"SWARM_BUILTIN_JIG_DIR not set\" >&2\n\
+               exit 1\n\
+             fi\n\
+             if [ ! -x \"$SWARM_BUILTIN_JIG_DIR/sql-migrations/check\" ]; then\n\
+               echo \"missing builtin sql-migrations jig in $SWARM_BUILTIN_JIG_DIR\" >&2\n\
+               exit 1\n\
+             fi\n\
+             sleep 0.3\n\
+             exec \"$SWARM_BUILTIN_JIG_DIR/sql-migrations/check\" \"$@\"\n",
+        );
+
+        let embedded = PacksLoader::new(tmp.path().join("missing-packs"));
+        let mut cfg = ProjectConfig::default();
+        cfg.project.jigs = vec!["compose-sql".to_owned()];
+        cfg.oracle.extra_checks = vec![
+            "test -n \"${SWARM_BUILTIN_JIG_DIR:-}\" && test -x \"$SWARM_BUILTIN_JIG_DIR/openapi/check\""
+                .to_owned(),
+        ];
+
+        let started = Instant::now();
+        let pass_rep =
+            run_check_suite_with_mode(&repo, &cfg, &embedded, None, &[], true, CheckMode::Full);
+        let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        assert_eq!(
+            pass_rep.status,
+            CheckStatus::Pass,
+            "composed jig + oracle must pass: {pass_rep:?}"
+        );
+        let jig_step = pass_rep
+            .jig_steps
+            .iter()
+            .find(|s| s.name == "jig:compose-sql")
+            .expect("jig:compose-sql step");
+        assert_eq!(jig_step.exit_code, 0);
+        let jig_ms = jig_step
+            .duration_ms
+            .expect("executed jig step must record duration_ms");
+        assert!(
+            jig_ms >= 250 && jig_ms <= wall_ms,
+            "jig duration_ms ({jig_ms}) must reflect real 0.3s sleep within wall clock ({wall_ms}ms)"
+        );
+        let oracle_step = pass_rep
+            .jig_steps
+            .iter()
+            .find(|s| s.name.starts_with("oracle:"))
+            .expect("oracle step");
+        assert_eq!(oracle_step.status, CheckStatus::Pass);
+        let oracle_ms = oracle_step
+            .duration_ms
+            .expect("oracle extra_check step must record duration_ms");
+        assert!(
+            oracle_ms <= wall_ms && oracle_ms < jig_ms,
+            "fast oracle duration_ms ({oracle_ms}) must be <= wall ({wall_ms}ms) and strictly less than slow jig ({jig_ms}ms)"
+        );
+
+        // 3. Mutating migrations causes delegated built-in jig to fail through composition hook.
+        fs::write(
+            repo.join("migrations/0004_bad.sql"),
+            "DROP TABLE legacy_temp;\n",
+        )
+        .expect("write bad migration");
+        let fail_rep =
+            run_check_suite_with_mode(&repo, &cfg, &embedded, None, &[], true, CheckMode::Full);
+        assert_eq!(fail_rep.status, CheckStatus::CodeFailure);
+        let failed_step = fail_rep
+            .jig_steps
+            .iter()
+            .find(|s| s.name == "jig:compose-sql")
+            .expect("failed jig:compose-sql step");
+        assert_eq!(failed_step.exit_code, 1);
+        assert!(
+            failed_step.duration_ms.is_some(),
+            "failing jig step must still record duration_ms"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // INV-J6: jig-operator playbook content, 3-tier precedence, and isolation
+    // from normal worker prompts (`load_principles_for_role` unchanged).
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn inv_j6_jig_operator_playbook_precedence_content_and_worker_prompt_isolation() {
+        let on_disk = manifest_dir().join("packs/principles/jig-operator.md");
+        assert!(
+            on_disk.is_file(),
+            "expected packs/principles/jig-operator.md on disk"
+        );
+
+        let tmp = TempDir::new().expect("tempdir");
+        let target = tmp.path().join("repo");
+        let packs_root = tmp.path().join("packs-root");
+        fs::create_dir_all(&target).expect("mkdir target");
+        fs::create_dir_all(&packs_root).expect("mkdir packs_root");
+
+        let loader = PacksLoader::new(packs_root.clone());
+
+        // Tier 3: embedded fallback returns the jig-operator playbook encoding the
+        // 5-step acceptance standard and 3 triggers.
+        let embedded_playbook = loader
+            .load_jig_operator_playbook(&target)
+            .expect("embedded jig-operator playbook must load");
+        let lower = embedded_playbook.to_ascii_lowercase();
+        assert!(
+            lower.contains("falsif") || lower.contains("mutation"),
+            "jig-operator must encode falsification/mutation step"
+        );
+        assert!(
+            lower.contains("prescriptive"),
+            "jig-operator must encode prescriptive error messages"
+        );
+        assert!(
+            lower.contains("5s") && lower.contains("60s") && lower.contains(".swarm/verify"),
+            "jig-operator must encode <5s/<60s stateless budget vs .swarm/verify/"
+        );
+        assert!(
+            lower.contains("15") && lower.contains("prompt-hints.md"),
+            "jig-operator must encode <=15-line prompt-hints.md rule"
+        );
+        assert!(
+            lower.contains("baseline"),
+            "jig-operator must encode clean baseline pass"
+        );
+        assert!(
+            lower.contains("bootstrap") && (lower.contains("2-4") || lower.contains("2–4")),
+            "jig-operator must encode bootstrap (2-4 jigs) trigger"
+        );
+        assert!(
+            lower.contains("incident") || lower.contains("ratchet"),
+            "jig-operator must encode post-incident ratchet trigger"
+        );
+        assert!(
+            lower.contains("maintenance") || lower.contains("prun"),
+            "jig-operator must encode maintenance/pruning trigger"
+        );
+
+        // Tier 2: <packs_root>/principles/jig-operator.md overrides embedded.
+        let disk_principles = packs_root.join("principles");
+        fs::create_dir_all(&disk_principles).expect("mkdir disk principles");
+        let disk_override = "# Disk Jig Operator Override\n";
+        fs::write(disk_principles.join("jig-operator.md"), disk_override)
+            .expect("write disk override");
+        assert_eq!(
+            loader.load_jig_operator_playbook(&target).as_deref(),
+            Some(disk_override)
+        );
+
+        // Tier 1: <target>/.swarm/principles/jig-operator.md overrides packs_root & embedded.
+        let repo_principles = target.join(".swarm/principles");
+        fs::create_dir_all(&repo_principles).expect("mkdir repo principles");
+        let sentinel = "SENTINEL_JIG_OPERATOR_DO_NOT_INJECT";
+        fs::write(repo_principles.join("jig-operator.md"), sentinel).expect("write repo override");
+        assert_eq!(
+            loader.load_jig_operator_playbook(&target).as_deref(),
+            Some(sentinel)
+        );
+
+        // Worker prompt isolation: jig-operator must NOT be in BUILTIN_PRINCIPLE_NAMES
+        // and must NEVER be injected by `load_principles_for_role` for any role/mode/tier.
+        assert!(
+            !BUILTIN_PRINCIPLE_NAMES.contains(&"jig-operator"),
+            "BUILTIN_PRINCIPLE_NAMES must not include jig-operator"
+        );
+        let all_roles = [
+            RoleId::Coordinator,
+            RoleId::SpecAuthor,
+            RoleId::Builder,
+            RoleId::Reviewer,
+            RoleId::VisualCritic,
+            RoleId::Qa,
+            RoleId::FormalVerifier,
+            RoleId::Mechanic,
+            RoleId::Helper,
+            RoleId::Scout,
+        ];
+        let all_modes = [
+            WorkflowMode::Standard,
+            WorkflowMode::DesignIteration,
+            WorkflowMode::QuickFix,
+        ];
+        let all_tiers = [ProofTier::Fast, ProofTier::Standard, ProofTier::Formal];
+        for role in all_roles {
+            for mode in all_modes {
+                for tier in all_tiers {
+                    let role_playbooks = loader.load_principles_for_role(&target, role, mode, tier);
+                    assert!(
+                        role_playbooks.iter().all(|p| !p.contains(sentinel)
+                            && !p.to_ascii_lowercase().contains("jig-operator")
+                            && !p.to_ascii_lowercase().contains("jig operator")),
+                        "load_principles_for_role({role:?}, {mode:?}, {tier:?}) must not inject jig-operator"
+                    );
+                }
+            }
+        }
+    }
+}

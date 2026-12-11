@@ -1,0 +1,4 @@
+### Swift
+- Discovers `Package.swift` at `<dir>` or `<dir>/ios`; runs `swift build` in `--mode fast` and `swift test` in `--mode full`.
+- Avoid force-unwraps (`!`) and unhandled errors on untrusted input; propagate typed `Error` values.
+- Requires `swift` on `PATH` (exits `2` if missing).

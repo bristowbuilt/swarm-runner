@@ -108,7 +108,11 @@ pub(crate) fn drain<R: Read + Send + 'static>(pipe: Option<R>) -> std::thread::J
     })
 }
 
-fn timed_out_step(name: String, limit: Option<Duration>) -> JigStepReport {
+fn timed_out_step(
+    name: String,
+    limit: Option<Duration>,
+    duration_ms: Option<u64>,
+) -> JigStepReport {
     JigStepReport {
         name,
         status: CheckStatus::CodeFailure,
@@ -117,6 +121,7 @@ fn timed_out_step(name: String, limit: Option<Duration>) -> JigStepReport {
             "check timed out after {}s and was killed (SWARM_CHECK_TIMEOUT_SECS)",
             limit.unwrap_or_default().as_secs()
         ),
+        duration_ms,
     }
 }
 
@@ -144,6 +149,7 @@ impl JigStepReport {
                 status: CheckStatus::MissingTool,
                 exit_code: 2,
                 output: format!("failed to launch jig shell/tool: {err_detail}"),
+                duration_ms: None,
             };
         }
         Self {
@@ -154,6 +160,7 @@ impl JigStepReport {
                 "jig harness launch fault for '{}': {err_detail}",
                 target.display()
             ),
+            duration_ms: None,
         }
     }
 }
@@ -185,6 +192,7 @@ pub(super) fn run_configured_jigs(
                 "jig harness fault: target directory '{}' does not exist",
                 target.display()
             ),
+            duration_ms: None,
         }];
     }
     let resolved_jigs: Vec<(&str, PathBuf)> = config
@@ -198,13 +206,28 @@ pub(super) fn run_configured_jigs(
         })
         .collect();
 
+    let builtin_jigs_root = if !resolved_jigs.is_empty() || !config.oracle.extra_checks.is_empty() {
+        packs.builtin_jigs_root()
+    } else {
+        None
+    };
+    let builtin_dir = builtin_jigs_root.as_deref();
+
     let mut steps = if resolved_jigs.len() > 1 {
         std::thread::scope(|scope| {
             let handles: Vec<_> = resolved_jigs
                 .iter()
                 .map(|(jig_name, script)| {
                     scope.spawn(move || {
-                        execute_jig_script(jig_name, script, target, base_sha, mode, config)
+                        execute_jig_script(
+                            jig_name,
+                            script,
+                            target,
+                            base_sha,
+                            mode,
+                            config,
+                            builtin_dir,
+                        )
                     })
                 })
                 .collect();
@@ -216,6 +239,7 @@ pub(super) fn run_configured_jigs(
                         status: CheckStatus::CodeFailure,
                         exit_code: 1,
                         output: "jig worker thread panicked".to_owned(),
+                        duration_ms: None,
                     })
                 })
                 .collect::<Vec<_>>()
@@ -224,13 +248,28 @@ pub(super) fn run_configured_jigs(
         resolved_jigs
             .iter()
             .map(|(jig_name, script)| {
-                execute_jig_script(jig_name, script, target, base_sha, mode, config)
+                execute_jig_script(
+                    jig_name,
+                    script,
+                    target,
+                    base_sha,
+                    mode,
+                    config,
+                    builtin_dir,
+                )
             })
             .collect()
     };
 
     for cmd_str in &config.oracle.extra_checks {
-        steps.push(execute_shell_check("oracle", cmd_str, target, mode, config));
+        steps.push(execute_shell_check(
+            "oracle",
+            cmd_str,
+            target,
+            mode,
+            config,
+            builtin_dir,
+        ));
     }
 
     steps
@@ -243,6 +282,7 @@ fn execute_jig_script(
     base_sha: Option<&str>,
     mode: CheckMode,
     config: &ProjectConfig,
+    builtin_jigs_root: Option<&Path>,
 ) -> JigStepReport {
     let step_name = format!("jig:{jig_name}");
 
@@ -254,13 +294,21 @@ fn execute_jig_script(
     }
     cmd.arg(target);
     cmd.env("SWARM_CHECK_MODE", mode.as_str());
+    if let Some(builtin_dir) = builtin_jigs_root {
+        cmd.env("SWARM_BUILTIN_JIG_DIR", builtin_dir);
+    }
     crate::adapters::platform::apply_windows_shell_env(&mut cmd);
     worktree_cache::apply_build_cache_env(&mut cmd, Some(&config.cache), target);
 
     let limit = check_timeout();
+    let started = Instant::now();
     match output_within(&mut cmd, limit, check_gets_own_group()) {
-        Ok(None) => timed_out_step(step_name, limit),
+        Ok(None) => {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            timed_out_step(step_name, limit, Some(elapsed_ms))
+        }
         Ok(Some(out)) => {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let code = out.status.code().unwrap_or(1);
             let combined = format!(
                 "{}{}",
@@ -272,6 +320,7 @@ fn execute_jig_script(
                 status: classify_jig_exit(code),
                 exit_code: code,
                 output: truncate_lines(&combined, 60),
+                duration_ms: Some(elapsed_ms),
             }
         }
         Err(err) => {
@@ -286,6 +335,7 @@ fn execute_shell_check(
     target: &Path,
     mode: CheckMode,
     config: &ProjectConfig,
+    builtin_jigs_root: Option<&Path>,
 ) -> JigStepReport {
     let step_name = format!("{label}:{command}");
 
@@ -294,13 +344,21 @@ fn execute_shell_check(
         .arg(command)
         .current_dir(target)
         .env("SWARM_CHECK_MODE", mode.as_str());
+    if let Some(builtin_dir) = builtin_jigs_root {
+        cmd.env("SWARM_BUILTIN_JIG_DIR", builtin_dir);
+    }
     crate::adapters::platform::apply_windows_shell_env(&mut cmd);
     worktree_cache::apply_build_cache_env(&mut cmd, Some(&config.cache), target);
 
     let limit = check_timeout();
+    let started = Instant::now();
     match output_within(&mut cmd, limit, check_gets_own_group()) {
-        Ok(None) => timed_out_step(step_name, limit),
+        Ok(None) => {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            timed_out_step(step_name, limit, Some(elapsed_ms))
+        }
         Ok(Some(out)) => {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let code = out.status.code().unwrap_or(1);
             let combined = format!(
                 "{}{}",
@@ -312,6 +370,7 @@ fn execute_shell_check(
                 status: classify_jig_exit(code),
                 exit_code: code,
                 output: truncate_lines(&combined, 60),
+                duration_ms: Some(elapsed_ms),
             }
         }
         Err(err) => {

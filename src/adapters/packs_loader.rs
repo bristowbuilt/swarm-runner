@@ -31,6 +31,8 @@ const EMBEDDED_PRINCIPLE_VERIFICATION_LEVER: &str =
     include_str!("../../packs/principles/verification-lever.md");
 const EMBEDDED_PRINCIPLE_EXPLAIN_THE_NUMBER: &str =
     include_str!("../../packs/principles/explain-the-number.md");
+const EMBEDDED_PRINCIPLE_JIG_OPERATOR: &str =
+    include_str!("../../packs/principles/jig-operator.md");
 
 const EMBEDDED_ARCH_CLI_LIBRARY: &str =
     include_str!("../../packs/profiles/architectures/cli-library.md");
@@ -41,14 +43,31 @@ const EMBEDDED_DOMAIN_CLI_DEVTOOLS: &str =
 const EMBEDDED_DOMAIN_FRONTEND_UI: &str =
     include_str!("../../packs/profiles/domains/frontend-ui.md");
 
+const BUILTIN_JIG_NAMES: &[&str] = &[
+    "python",
+    "rust",
+    "typescript",
+    "openapi",
+    "swift",
+    "sql-migrations",
+];
+
 const EMBEDDED_JIG_HINTS_PYTHON: &str = include_str!("../../packs/jigs/python/prompt-hints.md");
 const EMBEDDED_JIG_HINTS_RUST: &str = include_str!("../../packs/jigs/rust/prompt-hints.md");
 const EMBEDDED_JIG_HINTS_TYPESCRIPT: &str =
     include_str!("../../packs/jigs/typescript/prompt-hints.md");
+const EMBEDDED_JIG_HINTS_OPENAPI: &str = include_str!("../../packs/jigs/openapi/prompt-hints.md");
+const EMBEDDED_JIG_HINTS_SWIFT: &str = include_str!("../../packs/jigs/swift/prompt-hints.md");
+const EMBEDDED_JIG_HINTS_SQL_MIGRATIONS: &str =
+    include_str!("../../packs/jigs/sql-migrations/prompt-hints.md");
 
 const EMBEDDED_JIG_CHECK_PYTHON: &str = include_str!("../../packs/jigs/python/check");
 const EMBEDDED_JIG_CHECK_RUST: &str = include_str!("../../packs/jigs/rust/check");
 const EMBEDDED_JIG_CHECK_TYPESCRIPT: &str = include_str!("../../packs/jigs/typescript/check");
+const EMBEDDED_JIG_CHECK_OPENAPI: &str = include_str!("../../packs/jigs/openapi/check");
+const EMBEDDED_JIG_CHECK_SWIFT: &str = include_str!("../../packs/jigs/swift/check");
+const EMBEDDED_JIG_CHECK_SQL_MIGRATIONS: &str =
+    include_str!("../../packs/jigs/sql-migrations/check");
 
 fn embedded_role_persona(role: RoleId) -> Option<&'static str> {
     match role {
@@ -91,6 +110,9 @@ fn embedded_jig_hints(jig: &str) -> Option<&'static str> {
         "python" => Some(EMBEDDED_JIG_HINTS_PYTHON),
         "rust" => Some(EMBEDDED_JIG_HINTS_RUST),
         "typescript" => Some(EMBEDDED_JIG_HINTS_TYPESCRIPT),
+        "openapi" => Some(EMBEDDED_JIG_HINTS_OPENAPI),
+        "swift" => Some(EMBEDDED_JIG_HINTS_SWIFT),
+        "sql-migrations" => Some(EMBEDDED_JIG_HINTS_SQL_MIGRATIONS),
         _ => None,
     }
 }
@@ -100,6 +122,9 @@ fn embedded_jig_check_script(jig: &str) -> Option<&'static str> {
         "python" => Some(EMBEDDED_JIG_CHECK_PYTHON),
         "rust" => Some(EMBEDDED_JIG_CHECK_RUST),
         "typescript" => Some(EMBEDDED_JIG_CHECK_TYPESCRIPT),
+        "openapi" => Some(EMBEDDED_JIG_CHECK_OPENAPI),
+        "swift" => Some(EMBEDDED_JIG_CHECK_SWIFT),
+        "sql-migrations" => Some(EMBEDDED_JIG_CHECK_SQL_MIGRATIONS),
         _ => None,
     }
 }
@@ -160,7 +185,8 @@ impl PacksLoader {
 
         let principles_ok = BUILTIN_PRINCIPLE_NAMES
             .iter()
-            .all(|name| embedded_principle(name).is_some_and(|s| !s.trim().is_empty()));
+            .all(|name| embedded_principle(name).is_some_and(|s| !s.trim().is_empty()))
+            && !EMBEDDED_PRINCIPLE_JIG_OPERATOR.trim().is_empty();
 
         let profiles_ok = [
             ("architectures", "cli-library"),
@@ -171,12 +197,12 @@ impl PacksLoader {
         .into_iter()
         .all(|(sub, name)| embedded_profile(sub, name).is_some_and(|s| !s.trim().is_empty()));
 
-        let jig_hints_ok = ["python", "rust", "typescript"]
-            .into_iter()
+        let jig_hints_ok = BUILTIN_JIG_NAMES
+            .iter()
             .all(|jig| embedded_jig_hints(jig).is_some_and(|s| !s.trim().is_empty()));
 
-        let jig_scripts_ok = ["python", "rust", "typescript"]
-            .into_iter()
+        let jig_scripts_ok = BUILTIN_JIG_NAMES
+            .iter()
             .all(|jig| embedded_jig_check_script(jig).is_some_and(|s| !s.trim().is_empty()));
 
         roles_ok && principles_ok && profiles_ok && jig_hints_ok && jig_scripts_ok
@@ -215,6 +241,34 @@ impl PacksLoader {
             .iter()
             .filter_map(|name| self.load_principle(target, name))
             .collect()
+    }
+
+    /// Loads the `jig-operator` craft playbook with 3-tier precedence
+    /// (`<target>/.swarm/principles/jig-operator.md` -> `<packs_root>/principles/jig-operator.md` -> embedded).
+    pub fn load_jig_operator_playbook(&self, target: &Path) -> Option<String> {
+        let candidates = [
+            target.join(".swarm/principles/jig-operator.md"),
+            self.packs_root.join("principles/jig-operator.md"),
+        ];
+        for path in candidates {
+            if let Ok(content) = fs::read_to_string(&path) {
+                return Some(content);
+            }
+        }
+        Some(EMBEDDED_PRINCIPLE_JIG_OPERATOR.to_owned())
+    }
+
+    /// Returns `<packs_root>/jigs` when present on disk, or materializes all built-in jigs into
+    /// the private embedded jigs root and returns that directory.
+    pub fn builtin_jigs_root(&self) -> Option<PathBuf> {
+        let disk_jigs = self.packs_root.join("jigs");
+        if disk_jigs.is_dir() {
+            return Some(disk_jigs);
+        }
+        for jig in BUILTIN_JIG_NAMES {
+            materialize_embedded_jig_script(jig)?;
+        }
+        private_embedded_jigs_root()
     }
 
     pub fn load_role_persona(&self, target: &Path, role: RoleId) -> String {

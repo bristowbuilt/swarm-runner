@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use chrono::Utc;
+
 use crate::adapters::broker::{BrokerError, SwarmBroker};
 use crate::adapters::git;
 use crate::adapters::jigs::{
@@ -8,10 +10,24 @@ use crate::adapters::jigs::{
 };
 use crate::core::check_mode::CheckMode;
 use crate::core::checks::normalize_rel_path;
+use crate::core::completion::{ProofDetail, ProofKind, ProofRecord};
 use crate::core::error::CoreError;
 use crate::core::pdd::PddSpec;
 use crate::core::policy::{authorize_add_owned_paths, validate_owned_paths};
 use crate::core::types::{MemberName, RoleId};
+
+struct CheckPlan {
+    target_dir: PathBuf,
+    owned_paths: Vec<String>,
+    stored_base_sha: Option<String>,
+    eff_base: Option<String>,
+    specs: Vec<PddSpec>,
+    commit: Option<String>,
+    cache_key: Option<String>,
+    head: Option<String>,
+    credited: CheckMode,
+    on_repo_root: bool,
+}
 
 impl SwarmBroker {
     /// Lets a live member change more files: adds `paths` to its `owned_paths` and posts one
@@ -100,6 +116,149 @@ impl SwarmBroker {
         mode: CheckMode,
         force: bool,
     ) -> Result<CheckSuiteReport, BrokerError> {
+        let plan = self.resolve_check_plan(actor, base_sha, run_jigs, target_member, mode)?;
+
+        if mode.is_full()
+            && !force
+            && let Some(cached) = plan
+                .cache_key
+                .as_deref()
+                .and_then(|k| self.cached_full_pass(k))
+        {
+            self.record_cached_check_outcome_if_changed(
+                actor,
+                true,
+                plan.head.as_deref(),
+                plan.credited,
+                true,
+                plan.on_repo_root,
+            );
+            return Ok(cached);
+        }
+
+        let report = run_check_suite_with_fence_and_mode(
+            &plan.target_dir,
+            self.project_config(),
+            self.packs(),
+            plan.eff_base.as_deref(),
+            &plan.specs,
+            run_jigs,
+            OwnershipFence {
+                owned_paths: &plan.owned_paths,
+                base_sha: plan.stored_base_sha.as_deref(),
+            },
+            mode,
+        );
+        let head_after = self.check_head(&plan.target_dir);
+        if head_after != plan.head {
+            // HEAD moved under the check, so the result is of neither commit: record nothing,
+            // and say so, or the caller would wait on a pass that never counts.
+            let short = |sha: &Option<String>| {
+                let sha = sha.as_deref().unwrap_or("?");
+                sha.get(..8).unwrap_or(sha).to_owned()
+            };
+            return Err(CoreError::InvalidConfig(format!(
+                "the commit in {} changed from {} to {} while the check ran, so its result was not recorded; run the check again once nothing is committing there",
+                plan.target_dir.display(),
+                short(&plan.head),
+                short(&head_after)
+            ))
+            .into());
+        }
+        let passed = report.status == CheckStatus::Pass;
+        let still_clean =
+            plan.commit.is_some() && self.clean_commit(&plan.target_dir) == plan.commit;
+        self.record_check_outcome(
+            actor,
+            passed,
+            plan.head.as_deref(),
+            plan.credited,
+            still_clean,
+            plan.on_repo_root,
+        );
+        if passed
+            && mode.is_full()
+            && still_clean
+            && let Some(key) = &plan.cache_key
+            && let Ok(encoded) = serde_json::to_string(&report)
+            && let Ok(guard) = self.lock_store()
+        {
+            let _ = guard.set_meta(key, &encoded);
+        }
+        Ok(report)
+    }
+
+    /// Validates caller permissions and computes a canonical deduplication key for an in-flight
+    /// MCP `run_check` job.
+    ///
+    /// Returns `Ok(None)` when deduplication must be disabled (`force == true` or a dirty working
+    /// tree where `clean_commit == None`), or `Ok(Some((join_key, target_dir, commit, credited)))`.
+    pub(crate) fn check_job_dedup_info(
+        &self,
+        actor: &MemberName,
+        base_sha: Option<&str>,
+        run_jigs: bool,
+        target_member: Option<&MemberName>,
+        mode: CheckMode,
+        force: bool,
+    ) -> Result<Option<(String, PathBuf, String, CheckMode)>, BrokerError> {
+        let plan = self.resolve_check_plan(actor, base_sha, run_jigs, target_member, mode)?;
+        if force {
+            return Ok(None);
+        }
+        let (Some(commit), Some(cache_key)) = (plan.commit, plan.cache_key) else {
+            return Ok(None);
+        };
+        let join_key = serde_json::to_string(&(&plan.target_dir, mode.as_str(), &cache_key))?;
+        Ok(Some((join_key, plan.target_dir, commit, plan.credited)))
+    }
+
+    /// Verifies that `actor` is allowed to inspect or wait on a check job targeting
+    /// `effective_member`.
+    pub(crate) fn authorize_check_member(
+        &self,
+        actor: &MemberName,
+        effective_member: &MemberName,
+    ) -> Result<(), BrokerError> {
+        self.refuse_scout(
+            actor,
+            "run_check",
+            "a scout is read-only and cannot run or record checks; report what you found with write_notes",
+        )?;
+        let guard = self.lock_store()?;
+        authorize_cross_member_check(&guard, actor, effective_member)
+    }
+
+    /// Records `FullCheck` proof attribution for a caller that joined an in-flight check job.
+    pub(crate) fn record_joined_check_outcome(
+        &self,
+        actor: &MemberName,
+        report: &CheckSuiteReport,
+        target_dir: &Path,
+        commit: &str,
+        credited: CheckMode,
+    ) {
+        let passed = report.status == CheckStatus::Pass;
+        let still_clean = self.clean_commit(target_dir).as_deref() == Some(commit);
+        let on_repo_root = target_dir == self.repo_root();
+        self.record_cached_check_outcome_if_changed(
+            actor,
+            passed,
+            Some(commit),
+            credited,
+            still_clean,
+            on_repo_root,
+        );
+    }
+
+    fn resolve_check_plan(
+        &self,
+        actor: &MemberName,
+        base_sha: Option<&str>,
+        run_jigs: bool,
+        target_member: Option<&MemberName>,
+        mode: CheckMode,
+    ) -> Result<CheckPlan, BrokerError> {
         // A passing check counts toward the completion gate; a scout is not an independent checker.
         self.refuse_scout(
             actor,
@@ -121,7 +280,7 @@ impl SwarmBroker {
         let fallback_base = (!owned_paths.is_empty())
             .then_some(stored_base_sha.as_deref())
             .flatten();
-        let eff_base = base_sha.or(fallback_base);
+        let eff_base = base_sha.or(fallback_base).map(ToOwned::to_owned);
 
         // A result is credited to a commit (cached, and counted by the gate whatever workspace
         // ran it) only when the tree was exactly that commit from the check's start to its end.
@@ -130,7 +289,7 @@ impl SwarmBroker {
             full_check_cache_key(
                 commit,
                 run_jigs,
-                eff_base,
+                eff_base.as_deref(),
                 fallback_base,
                 &owned_paths,
                 &specs,
@@ -140,65 +299,71 @@ impl SwarmBroker {
         // A check that skipped the project's own checks is not a full check for the gate,
         // whatever mode it was asked for.
         let credited = if run_jigs { mode } else { CheckMode::Fast };
-
         let on_repo_root = target_dir == self.repo_root();
-        if mode.is_full()
-            && !force
-            && let Some(cached) = cache_key.as_deref().and_then(|k| self.cached_full_pass(k))
-        {
-            self.record_check_outcome(actor, true, head.as_deref(), credited, true, on_repo_root);
-            return Ok(cached);
-        }
 
-        let report = run_check_suite_with_fence_and_mode(
-            &target_dir,
-            self.project_config(),
-            self.packs(),
+        Ok(CheckPlan {
+            target_dir,
+            owned_paths,
+            stored_base_sha,
             eff_base,
-            &specs,
-            run_jigs,
-            OwnershipFence {
-                owned_paths: &owned_paths,
-                base_sha: stored_base_sha.as_deref(),
-            },
-            mode,
-        );
-        let head_after = self.check_head(&target_dir);
-        if head_after != head {
-            // HEAD moved under the check, so the result is of neither commit: record nothing,
-            // and say so, or the caller would wait on a pass that never counts.
-            let short = |sha: &Option<String>| {
-                let sha = sha.as_deref().unwrap_or("?");
-                sha.get(..8).unwrap_or(sha).to_owned()
-            };
-            return Err(CoreError::InvalidConfig(format!(
-                "the commit in {} changed from {} to {} while the check ran, so its result was not recorded; run the check again once nothing is committing there",
-                target_dir.display(),
-                short(&head),
-                short(&head_after)
-            ))
-            .into());
-        }
-        let passed = report.status == CheckStatus::Pass;
-        let still_clean = commit.is_some() && self.clean_commit(&target_dir) == commit;
-        self.record_check_outcome(
-            actor,
-            passed,
-            head.as_deref(),
+            specs,
+            commit,
+            cache_key,
+            head,
             credited,
-            still_clean,
             on_repo_root,
-        );
-        if passed
-            && mode.is_full()
-            && still_clean
-            && let Some(key) = &cache_key
-            && let Ok(encoded) = serde_json::to_string(&report)
-            && let Ok(guard) = self.lock_store()
-        {
-            let _ = guard.set_meta(key, &encoded);
-        }
-        Ok(report)
+        })
+    }
+
+    /// Appends a `FullCheck` proof record unless the latest `FullCheck` record for `head` in the
+    /// ledger already matches `(actor, head, passed, mode, clean_commit, on_repo_root)`.
+    ///
+    /// Checking the *latest* record preserves latest-wins gate semantics so an intervening failure
+    /// or a change in `clean_commit` / `on_repo_root` is never hidden behind an earlier pass.
+    fn record_cached_check_outcome_if_changed(
+        &self,
+        actor: &MemberName,
+        passed: bool,
+        head: Option<&str>,
+        mode: CheckMode,
+        clean_commit: bool,
+        on_repo_root: bool,
+    ) {
+        let runner_role = self.member_role(actor).unwrap_or(RoleId::Coordinator);
+        let desired_detail = ProofDetail::FullCheck {
+            mode,
+            clean_commit,
+            on_repo_root,
+        };
+        let _ = self.update_verification_ledger(|ledger| {
+            let latest_for_commit = ledger
+                .proofs
+                .iter()
+                .rev()
+                .find(|r| r.kind == ProofKind::FullCheck && r.commit_sha.as_deref() == head);
+            if latest_for_commit.is_some_and(|r| {
+                r.runner == *actor && r.passed == passed && r.detail == desired_detail
+            }) {
+                return;
+            }
+            let summary = match (mode, passed) {
+                (CheckMode::Full, true) => "Full check passed",
+                (CheckMode::Full, false) => "Full check failed",
+                (CheckMode::Fast, true) => "Fast check passed",
+                (CheckMode::Fast, false) => "Fast check failed",
+            }
+            .to_owned();
+            ledger.record(ProofRecord {
+                kind: ProofKind::FullCheck,
+                commit_sha: head.map(ToOwned::to_owned),
+                runner: actor.clone(),
+                runner_role,
+                passed,
+                summary,
+                recorded_at_utc: Utc::now().to_rfc3339(),
+                detail: desired_detail,
+            });
+        });
     }
 
     /// Where a worker's own worktree leaves the root's history: the newest commit both hold.
@@ -250,31 +415,7 @@ impl SwarmBroker {
         effective_member: &MemberName,
     ) -> Result<(PathBuf, Vec<String>, Option<String>), BrokerError> {
         let guard = self.lock_store()?;
-        if effective_member != actor {
-            let actor_rec = guard
-                .get_member(actor)?
-                .ok_or_else(|| CoreError::MemberNotFound {
-                    name: actor.clone(),
-                })?;
-            if !matches!(
-                actor_rec.role,
-                RoleId::Coordinator
-                    | RoleId::Reviewer
-                    | RoleId::FormalVerifier
-                    | RoleId::Qa
-                    | RoleId::VisualCritic
-            ) {
-                return Err(BrokerError::Core(CoreError::PermissionDenied {
-                    actor: actor.as_str().to_owned(),
-                    action: "run_check",
-                    reason: format!(
-                        "role '{}' cannot run checks targeting another member '@{}'",
-                        actor_rec.role.as_str(),
-                        effective_member
-                    ),
-                }));
-            }
-        }
+        authorize_cross_member_check(&guard, actor, effective_member)?;
         let member_rec =
             guard
                 .get_member(effective_member)?
@@ -291,6 +432,40 @@ impl SwarmBroker {
         };
         Ok((target, member_rec.owned_paths, worker_base.or(run_base)))
     }
+}
+
+fn authorize_cross_member_check(
+    store: &crate::adapters::store::BoardStore,
+    actor: &MemberName,
+    effective_member: &MemberName,
+) -> Result<(), BrokerError> {
+    if effective_member == actor {
+        return Ok(());
+    }
+    let actor_rec = store
+        .get_member(actor)?
+        .ok_or_else(|| CoreError::MemberNotFound {
+            name: actor.clone(),
+        })?;
+    if !matches!(
+        actor_rec.role,
+        RoleId::Coordinator
+            | RoleId::Reviewer
+            | RoleId::FormalVerifier
+            | RoleId::Qa
+            | RoleId::VisualCritic
+    ) {
+        return Err(BrokerError::Core(CoreError::PermissionDenied {
+            actor: actor.as_str().to_owned(),
+            action: "run_check",
+            reason: format!(
+                "role '{}' cannot run checks targeting another member '@{}'",
+                actor_rec.role.as_str(),
+                effective_member
+            ),
+        }));
+    }
+    Ok(())
 }
 
 /// Where a workspace may override a jig's check script.

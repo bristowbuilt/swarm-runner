@@ -23,6 +23,7 @@ mod mcp_verify;
 #[derive(Debug, Clone)]
 pub struct McpAppState {
     pub broker: Arc<SwarmBroker>,
+    check_jobs: Arc<mcp_qa::CheckJobRegistry>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,6 +80,7 @@ impl JsonRpcResponse {
 pub fn build_mcp_router(broker: Arc<SwarmBroker>) -> Router {
     let state = McpAppState {
         broker: Arc::clone(&broker),
+        check_jobs: Arc::new(mcp_qa::CheckJobRegistry::default()),
     };
     Router::new()
         .route("/health", get(health_handler))
@@ -308,7 +310,7 @@ async fn mcp_handler(
             }),
         ),
         "tools/list" => JsonRpcResponse::ok(id, json!({ "tools": tool_descriptors() })),
-        "tools/call" => dispatch_tool_call(&state.broker, &actor, id, &req.params).await,
+        "tools/call" => dispatch_tool_call(&state, &actor, id, &req.params).await,
         other => JsonRpcResponse::err(id, -32601, format!("unknown MCP method '{other}'")),
     };
 
@@ -321,11 +323,12 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 async fn dispatch_tool_call(
-    broker: &SwarmBroker,
+    state: &McpAppState,
     actor: &MemberName,
     id: Value,
     params: &Value,
 ) -> JsonRpcResponse {
+    let broker = state.broker.as_ref();
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return JsonRpcResponse::err(id, -32602, "missing tool 'name'");
     };
@@ -348,7 +351,9 @@ async fn dispatch_tool_call(
             "swarm_wait" => handle_swarm_wait(broker, actor, &args).await,
             "pdd" => handle_pdd_tool(broker, actor, &args),
             "verify" => mcp_verify::handle_verify_tool(broker, actor, &args),
-            "run_check" => off_the_async_threads(|| mcp_qa::handle_run_check(broker, actor, &args)),
+            "run_check" => {
+                mcp_qa::handle_run_check(&state.broker, &state.check_jobs, actor, &args).await
+            }
             "impact_scan" => off_the_async_threads(|| handle_impact_scan(broker, actor, &args)),
             "run_visual_qa" => mcp_qa::handle_run_visual_qa(broker, actor, &args).await,
             "run_verification_pack" => off_the_async_threads(|| {
