@@ -200,6 +200,18 @@ fn assert_spec_author_concurrency_rule(label: &str, doc: &str) {
             && contains_any_ascii_ci(&lower, &["never", "reject"]),
         "{label}: must explicitly reject idle-state or sequential tests as proof of in-flight cancel or race guards"
     );
+    assert!(
+        lower.contains("bounded")
+            && lower.contains("timeout")
+            && contains_any_ascii_ci(&lower, &["tokio::time::timeout", "xctest", "expectation"]),
+        "{label}: concurrency-barrier rule must require a bounded timeout on barrier awaits / expectation waits"
+    );
+    assert!(
+        lower.contains("sleep")
+            && contains_any_ascii_ci(&lower, &["never", "forbid", "do not", "don't", "no sleep"])
+            && contains_any_ascii_ci(&lower, &["fail fast", "fail-fast", "hang"]),
+        "{label}: concurrency-barrier rule must forbid `sleep` so buggy implementations fail fast instead of hanging"
+    );
 }
 
 fn assert_reviewer_concurrency_rule(label: &str, doc: &str) {
@@ -225,6 +237,10 @@ fn assert_reviewer_concurrency_rule(label: &str, doc: &str) {
     assert!(
         contains_any_ascii_ci(&lower, &["challenge", "reject"]),
         "{label}: `## Reviewing and challenging specs` must instruct reviewer to challenge/reject barrier-less specs"
+    );
+    assert!(
+        lower.contains("bounded") && lower.contains("timeout") && lower.contains("sleep"),
+        "{label}: `## Reviewing and challenging specs` must reject barrier specs omitting a bounded timeout or relying on `sleep`"
     );
 }
 
@@ -262,6 +278,21 @@ fn assert_reviewer_waiver_floor_rule(label: &str, doc: &str) {
             && lower.contains("block")
             && lower.contains("builder"),
         "{label}: `## Findings` waiver floor must state that `<=30`-line fixes block merge and must be fixed by the builder now"
+    );
+    let tail_after_never = lower
+        .split_once("never downgrade")
+        .map_or(lower.as_str(), |(_, tail)| tail);
+    assert!(
+        contains_any_ascii_ci(tail_after_never, &["defect", "real bug"])
+            && tail_after_never.contains("style")
+            && tail_after_never.contains("nit")
+            && tail_after_never.contains("speculative")
+            && tail_after_never.contains("refactor")
+            && contains_any_ascii_ci(
+                tail_after_never,
+                &["not ", "never ", "excluding ", "except "],
+            ),
+        "{label}: `## Findings` `<=30`-line blocking floor must scope to defects/real bugs and exclude style nits or speculative refactors"
     );
 }
 

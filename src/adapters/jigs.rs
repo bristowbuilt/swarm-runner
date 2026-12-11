@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -164,6 +164,7 @@ pub fn run_check_suite_with_fence_and_mode(
         config,
         base_sha,
         fence,
+        locked_specs,
         &source_files,
         &mut static_findings,
         &mut jig_steps,
@@ -232,11 +233,16 @@ pub fn run_check_suite_with_fence_and_mode(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit diff and ownership check parameters"
+)]
 fn run_diff_and_ownership_checks(
     target: &Path,
     config: &ProjectConfig,
     base_sha: Option<&str>,
     fence: OwnershipFence<'_>,
+    locked_specs: &[PddSpec],
     source_files: &[SourceFile],
     static_findings: &mut Vec<StaticFinding>,
     jig_steps: &mut Vec<JigStepReport>,
@@ -295,7 +301,20 @@ fn run_diff_and_ownership_checks(
                     blast_radius.modules_touched =
                         compute_modules_touched(&config.boundaries, &owner_changed);
                 }
-                let ownership_findings = verify_owned_paths(fence.owned_paths, &owner_changed);
+                let exempt_spec_paths = fence
+                    .base_sha
+                    .map(|owner_sha| exempt_locked_spec_paths(target, owner_sha, locked_specs))
+                    .unwrap_or_default();
+                let effective_owner_changed: Vec<String> = if exempt_spec_paths.is_empty() {
+                    owner_changed
+                } else {
+                    owner_changed
+                        .into_iter()
+                        .filter(|p| !exempt_spec_paths.contains(p))
+                        .collect()
+                };
+                let ownership_findings =
+                    verify_owned_paths(fence.owned_paths, &effective_owner_changed);
                 blast_radius.ownership_violations =
                     ownership_findings.iter().map(|f| f.path.clone()).collect();
                 static_findings.extend(ownership_findings);
@@ -315,6 +334,42 @@ fn run_diff_and_ownership_checks(
     }
 
     (blast_radius, diff_changed)
+}
+
+fn exempt_locked_spec_paths(
+    target: &Path,
+    owner_sha: &str,
+    locked_specs: &[PddSpec],
+) -> BTreeSet<String> {
+    let mut exempt = BTreeSet::new();
+    for spec in locked_specs {
+        let Some(lock_commit) = spec
+            .locked_commit
+            .as_deref()
+            .filter(|sha| !sha.trim().is_empty())
+        else {
+            continue;
+        };
+        if !git::is_ancestor(target, lock_commit, "HEAD") {
+            continue;
+        }
+        let Some(mb) = git::merge_base(target, owner_sha, lock_commit) else {
+            continue;
+        };
+        let Ok(spec_introduced) = git::committed_diff_files(target, &mb, lock_commit) else {
+            continue;
+        };
+        let Ok(changed_after_lock) = git::changed_files_since(target, lock_commit) else {
+            continue;
+        };
+        let changed_after_set: BTreeSet<String> = changed_after_lock.into_iter().collect();
+        for path in spec_introduced {
+            if !changed_after_set.contains(&path) {
+                exempt.insert(path);
+            }
+        }
+    }
+    exempt
 }
 
 fn apply_diff_scoped_checks(

@@ -1,4 +1,4 @@
-//! Read-only discovery of repository verification, formal, and benchmark levers under `.swarm/`.
+//! Read-only discovery of repository verification, formal, benchmark, and jig levers under `.swarm/`.
 
 use std::fs;
 use std::io::Read;
@@ -6,14 +6,16 @@ use std::path::{Path, PathBuf};
 
 use crate::adapters::platform::{canonicalize, is_executable_file};
 use crate::core::advisor::{
-    DiscoveredBenchLever, DiscoveredFormalLever, DiscoveredVerifyLever, RepoLeversSummary,
-    extract_formal_lever_summary, extract_skill_description,
+    DiscoveredBenchLever, DiscoveredFormalLever, DiscoveredJigLever, DiscoveredVerifyLever,
+    RepoLeversSummary, extract_formal_lever_summary, extract_skill_description,
+    normalize_jig_prompt_hints,
 };
 
 const MAX_SKILL_BYTES: u64 = 64 * 1024;
 
-/// Discovers symlink-contained `.swarm/verify/*/SKILL.md`, `.swarm/formal/SKILL.md`, and
-/// `.swarm/bench/*/SKILL.md` levers inside `repo_root`, capping every `SKILL.md` read to 64 KiB.
+/// Discovers symlink-contained `.swarm/verify/*/SKILL.md`, `.swarm/formal/SKILL.md`,
+/// `.swarm/bench/*/SKILL.md`, and `.swarm/jigs/*/prompt-hints.md` levers inside `repo_root`,
+/// capping every file read to 64 KiB.
 pub(crate) fn discover_repo_levers(repo_root: &Path) -> RepoLeversSummary {
     let Ok(canonical_repo) = canonicalize(repo_root) else {
         return RepoLeversSummary::default();
@@ -33,6 +35,7 @@ pub(crate) fn discover_repo_levers(repo_root: &Path) -> RepoLeversSummary {
         verify_packs: discover_verify_levers(&canonical_repo, &swarm_dir),
         formal: discover_formal_lever(&canonical_repo, &swarm_dir),
         benchmarks: discover_bench_levers(&canonical_repo, &swarm_dir),
+        jigs: discover_jig_levers(&canonical_repo, &swarm_dir),
     }
 }
 
@@ -195,6 +198,45 @@ fn discover_bench_levers(canonical_repo: &Path, swarm_dir: &Path) -> Vec<Discove
             name,
             has_bench,
             description,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+fn discover_jig_levers(canonical_repo: &Path, swarm_dir: &Path) -> Vec<DiscoveredJigLever> {
+    let Some(jigs_dir) = contained_canonical(canonical_repo, &swarm_dir.join("jigs")) else {
+        return Vec::new();
+    };
+    let Ok(rd) = fs::read_dir(&jigs_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in rd.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if !is_safe_lever_name(&name) {
+            continue;
+        }
+        let Some(item_dir) = contained_canonical(canonical_repo, &jigs_dir.join(&name)) else {
+            continue;
+        };
+        if !item_dir.is_dir() {
+            continue;
+        }
+        let Some(raw_hints) = read_capped_utf8(canonical_repo, &item_dir.join("prompt-hints.md"))
+        else {
+            continue;
+        };
+        let has_check = contained_canonical(canonical_repo, &item_dir.join("check"))
+            .is_some_and(|p| is_executable_file(&p));
+        let prompt_hints = normalize_jig_prompt_hints(&raw_hints);
+        out.push(DiscoveredJigLever {
+            hints_path: format!(".swarm/jigs/{name}/prompt-hints.md"),
+            name,
+            has_check,
+            prompt_hints,
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -374,5 +416,109 @@ mod tests {
             formal.spec_files.is_empty(),
             "escaped .tla symlink must be excluded"
         );
+    }
+
+    #[test]
+    fn discovers_sorted_repo_local_jigs_with_check_status_and_caps_hints() {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(repo.join(".swarm/jigs/zeta")).expect("mkdir zeta");
+        fs::create_dir_all(repo.join(".swarm/jigs/alpha")).expect("mkdir alpha");
+        fs::create_dir_all(repo.join(".swarm/jigs/.hidden")).expect("mkdir hidden");
+        fs::create_dir_all(repo.join(".swarm/jigs/no-hints")).expect("mkdir no-hints");
+
+        fs::write(
+            repo.join(".swarm/jigs/zeta/prompt-hints.md"),
+            "  Zeta rule\r\nSecond line  \r\n",
+        )
+        .expect("write zeta hints");
+
+        let oversized = format!(
+            "Alpha rule:\r\n{}\r\nTRAILING_TAIL",
+            "x".repeat(crate::core::advisor::MAX_JIG_HINTS_CHARS + 128)
+        );
+        fs::write(repo.join(".swarm/jigs/alpha/prompt-hints.md"), oversized)
+            .expect("write alpha hints");
+        fs::write(repo.join(".swarm/jigs/alpha/check"), "#!/bin/sh\nexit 0\n")
+            .expect("write alpha check");
+        make_executable(&repo.join(".swarm/jigs/alpha/check"));
+
+        fs::write(
+            repo.join(".swarm/jigs/.hidden/prompt-hints.md"),
+            "hidden should be skipped\n",
+        )
+        .expect("write hidden hints");
+        fs::write(
+            repo.join(".swarm/jigs/no-hints/check"),
+            "#!/bin/sh\nexit 0\n",
+        )
+        .expect("write no-hints check");
+        make_executable(&repo.join(".swarm/jigs/no-hints/check"));
+
+        let summary = discover_repo_levers(&repo);
+        assert!(!summary.is_empty());
+        assert_eq!(summary.jigs.len(), 2);
+        assert_eq!(summary.jigs[0].name, "alpha");
+        assert_eq!(
+            summary.jigs[0].hints_path,
+            ".swarm/jigs/alpha/prompt-hints.md"
+        );
+        assert!(summary.jigs[0].has_check);
+        let alpha_hints = summary.jigs[0].prompt_hints.as_deref().unwrap_or("");
+        assert!(alpha_hints.starts_with("Alpha rule:\n"));
+        assert!(!alpha_hints.contains('\r'));
+        assert!(!alpha_hints.contains("TRAILING_TAIL"));
+        assert!(alpha_hints.chars().count() <= crate::core::advisor::MAX_JIG_HINTS_CHARS);
+
+        assert_eq!(summary.jigs[1].name, "zeta");
+        assert_eq!(
+            summary.jigs[1].hints_path,
+            ".swarm/jigs/zeta/prompt-hints.md"
+        );
+        assert!(!summary.jigs[1].has_check);
+        assert_eq!(
+            summary.jigs[1].prompt_hints.as_deref(),
+            Some("Zeta rule\nSecond line")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_jig_symlinks_escaping_repo_root() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let outside = tmp.path().join("outside");
+        let repo = tmp.path().join("repo");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        fs::create_dir_all(repo.join(".swarm/jigs/escaped-hints")).expect("mkdir escaped-hints");
+        fs::create_dir_all(repo.join(".swarm/jigs/escaped-check")).expect("mkdir escaped-check");
+
+        fs::write(outside.join("prompt-hints.md"), "OUTSIDE_SECRET\n").expect("write outside");
+        fs::write(outside.join("check"), "#!/bin/sh\nexit 0\n").expect("write outside check");
+        make_executable(&outside.join("check"));
+
+        symlink(&outside, repo.join(".swarm/jigs/escaped-dir")).expect("symlink escaped-dir");
+        symlink(
+            outside.join("prompt-hints.md"),
+            repo.join(".swarm/jigs/escaped-hints/prompt-hints.md"),
+        )
+        .expect("symlink escaped-hints");
+        fs::write(
+            repo.join(".swarm/jigs/escaped-check/prompt-hints.md"),
+            "SAFE_HINT\n",
+        )
+        .expect("write safe hint");
+        symlink(
+            outside.join("check"),
+            repo.join(".swarm/jigs/escaped-check/check"),
+        )
+        .expect("symlink escaped-check");
+
+        let summary = discover_repo_levers(&repo);
+        assert_eq!(summary.jigs.len(), 1);
+        assert_eq!(summary.jigs[0].name, "escaped-check");
+        assert!(!summary.jigs[0].has_check);
+        assert_eq!(summary.jigs[0].prompt_hints.as_deref(), Some("SAFE_HINT"));
     }
 }

@@ -1143,6 +1143,9 @@ async function verify01CraftPlaybooks(state, _seed, evDir) {
   // 7. Tier-3 role-discipline rules & project-agnostic hygiene (live render-prompt with empty SWARM_RUNNER_PACKS)
   const specAuthLow = specAuthFormalOut.toLowerCase();
   const revLow = reviewerStandardOut.toLowerCase();
+  const revTailAfterNever = revLow.includes('never downgrade')
+    ? revLow.slice(revLow.indexOf('never downgrade') + 'never downgrade'.length)
+    : revLow;
   record(
     'tier3_role_discipline_concurrency_barrier',
     specAuthFormalOut.includes('FOR UPDATE')
@@ -1155,12 +1158,19 @@ async function verify01CraftPlaybooks(state, _seed, evDir) {
       && specAuthLow.includes('in-flight')
       && specAuthLow.includes('idle')
       && specAuthLow.includes('sequential')
+      && specAuthLow.includes('bounded')
+      && specAuthLow.includes('timeout')
+      && specAuthLow.includes('sleep')
+      && (specAuthLow.includes('fail fast') || specAuthLow.includes('hang'))
       && revLow.includes('in-flight')
       && revLow.includes('rate limit')
       && revLow.includes('sequential')
       && revLow.includes('idle')
-      && revLow.includes('concurrency barrier'),
-    'Tier-3 spec-author and reviewer prompts require real concurrency barriers for in-flight cancels, rate limits, and DB/row locks'
+      && revLow.includes('concurrency barrier')
+      && revLow.includes('bounded')
+      && revLow.includes('timeout')
+      && revLow.includes('sleep'),
+    'Tier-3 spec-author and reviewer prompts require real concurrency barriers with bounded timeouts and no sleep for in-flight cancels, rate limits, and DB/row locks'
   );
 
   record(
@@ -1173,8 +1183,13 @@ async function verify01CraftPlaybooks(state, _seed, evDir) {
       && revLow.includes('contradiction')
       && reviewerStandardOut.includes('catch { return }')
       && (revLow.includes('<=30') || revLow.includes('<= 30') || revLow.includes('≤30'))
-      && revLow.includes('block merge'),
-    'Tier-3 reviewer prompt enforces hard Never downgrade to non-blocking waiver floor and <=30-line merge block'
+      && revLow.includes('block merge')
+      && (revTailAfterNever.includes('defect') || revTailAfterNever.includes('real bug'))
+      && revTailAfterNever.includes('style')
+      && revTailAfterNever.includes('nit')
+      && revTailAfterNever.includes('speculative')
+      && revTailAfterNever.includes('refactor'),
+    'Tier-3 reviewer prompt enforces hard Never downgrade to non-blocking waiver floor and scoped <=30-line defect/real-bug merge block (excluding style nits and speculative refactors)'
   );
 
   const coordLow = coordFormalOut.toLowerCase();
