@@ -2459,9 +2459,43 @@ async function verify05BoardAndHubUi(state, seed, evDir) {
   Object.assign(ctx, { $: stubEl, wireDecisionCardActions: () => {} });
   vm.runInContext(fs.readFileSync(bannerJsPath, 'utf8'), ctx, { filename: bannerJsPath });
   const pendingSpecOk = vm.runInContext(
-    'isPendingPddSpec({ locked_commit: null, sign_off: null }) === true'
-    + ' && isPendingPddSpec({ locked_commit: null, sign_off: { approver: "rev-1" } }) === false'
-    + ' && isPendingPddSpec({ locked_commit: "abc1234", sign_off: null }) === false',
+    `(() => {
+      const basicOk = isPendingPddSpec({ locked_commit: null, sign_off: null }) === true
+        && isPendingPddSpec({ locked_commit: null, sign_off: { approver: 'rev-1' } }) === false
+        && isPendingPddSpec({ locked_commit: 'abc1234', sign_off: null }) === false
+        && isPendingPddSpec({ locked_commit: null, sign_off: null, superseded_by: 'm3a-identity-v2' }) === false
+        && isPendingPddSpec({ locked_commit: null, sign_off: null, superseded: true }) === false
+        && isPendingPddSpec({ locked_commit: null, sign_off: null, superseded_by: null, superseded: false }) === true;
+      const filtered = filterPendingPddSpecs([
+        { spec_id: 'm3a-identity-v1', locked_commit: null, sign_off: null },
+        { spec_id: 'm3a-identity-v2', locked_commit: 'deadbeef', sign_off: { approver: 'rev-1' } },
+        { spec_id: 'scale-v2', locked_commit: null, sign_off: null },
+        { spec_id: 'scale-v10', locked_commit: null, sign_off: null },
+        { spec_id: 'explicit-old', locked_commit: null, sign_off: null, superseded_by: 'explicit-new' },
+      ]).map((s) => s.spec_id);
+      const filterOk = JSON.stringify(filtered) === JSON.stringify(['scale-v10']);
+      const activeOk = isSelectedRunActiveForPdd(
+          { attention: { active_run_id: 'run-live' }, runs: [{ run_id: 'run-live', status: 'running' }] },
+          'run-live'
+        ) === true
+        && isSelectedRunActiveForPdd(
+          { attention: { active_run_id: 'run-live' }, runs: [] },
+          'run-live'
+        ) === true
+        && isSelectedRunActiveForPdd(
+          { attention: { active_run_id: null }, runs: [{ run_id: 'run-done', status: 'completed' }] },
+          'run-done'
+        ) === false
+        && isSelectedRunActiveForPdd(
+          { attention: { active_run_id: 'run-done' }, runs: [{ run_id: 'run-done', status: 'completed' }] },
+          'run-done'
+        ) === false
+        && isSelectedRunActiveForPdd(
+          { attention: { active_run_id: 'run-live' }, runs: [{ run_id: 'run-old', status: 'stopped' }] },
+          'run-old'
+        ) === false;
+      return basicOk && filterOk && activeOk;
+    })()`,
     ctx
   );
   record('blocker_banner_pending_pdd_spec_transitions', pendingSpecOk, `pendingSpecOk=${pendingSpecOk}`);

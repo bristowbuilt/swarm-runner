@@ -1,5 +1,61 @@
-function isPendingPddSpec(s) {
-  return Boolean(s && !s.locked_commit && !s.sign_off);
+const INACTIVE_RUN_STATUSES = new Set(['completed', 'stopped', 'failed', 'interrupted', 'paused']);
+
+function parseVersionedSpecId(specId) {
+  if (typeof specId !== 'string') return null;
+  const match = /^(.+)-v(\d+)$/.exec(specId);
+  if (!match) return null;
+  return { prefix: match[1], version: Number(match[2]) };
+}
+
+function isPendingPddSpec(s, allSpecs) {
+  if (!s || s.locked_commit || s.sign_off || s.superseded_by || s.superseded) {
+    return false;
+  }
+  if (Array.isArray(allSpecs)) {
+    const parsed = parseVersionedSpecId(s.spec_id);
+    if (parsed) {
+      for (const other of allSpecs) {
+        if (!other) continue;
+        const otherParsed = parseVersionedSpecId(other.spec_id);
+        if (otherParsed && otherParsed.prefix === parsed.prefix && otherParsed.version > parsed.version) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+function filterPendingPddSpecs(rawSpecs) {
+  if (!Array.isArray(rawSpecs) || !rawSpecs.length) return [];
+  const maxVersionByPrefix = new Map();
+  for (const spec of rawSpecs) {
+    if (!spec) continue;
+    const parsed = parseVersionedSpecId(spec.spec_id);
+    if (!parsed) continue;
+    const prev = maxVersionByPrefix.get(parsed.prefix);
+    if (prev === undefined || parsed.version > prev) {
+      maxVersionByPrefix.set(parsed.prefix, parsed.version);
+    }
+  }
+  return rawSpecs.filter(s => {
+    if (!isPendingPddSpec(s)) return false;
+    const parsed = parseVersionedSpecId(s.spec_id);
+    if (!parsed) return true;
+    return parsed.version >= maxVersionByPrefix.get(parsed.prefix);
+  });
+}
+
+function isSelectedRunActiveForPdd(snap, runId) {
+  if (!runId || !snap) return false;
+  const att = snap.attention;
+  if (!att || att.active_run_id !== runId) return false;
+  const runs = Array.isArray(snap.runs) ? snap.runs : [];
+  const run = runs.find(r => r && r.run_id === runId);
+  if (!run) return true;
+  const status = String(run.status || '').trim().toLowerCase();
+  if (!status) return true;
+  return status === 'running' && !INACTIVE_RUN_STATUSES.has(status);
 }
 
 function renderSpecInvariantsList(raw) {
@@ -77,10 +133,11 @@ function renderBlockerBanner() {
     return;
   }
 
-  const pendingSpecs = (runBoard && selectedRunId && Array.isArray(runBoard.pdd_specs))
-    ? runBoard.pdd_specs.filter(s => isPendingPddSpec(s))
+  const runIsActive = isSelectedRunActiveForPdd(repoSnap, selectedRunId);
+  const pendingSpecs = (runIsActive && runBoard && Array.isArray(runBoard.pdd_specs))
+    ? filterPendingPddSpecs(runBoard.pdd_specs)
     : [];
-  const needsHumanSignoff = Boolean(att && att.pending_pdd_approvals > 0 && pendingSpecs.length > 0);
+  const needsHumanSignoff = Boolean(runIsActive && att && att.pending_pdd_approvals > 0 && pendingSpecs.length > 0);
   const allEscalations = Array.isArray(repoSnap && repoSnap.escalations) ? repoSnap.escalations : [];
   // The run view shows the open run's own decisions on its Overview tab; not twice.
   const inRunView = e => activeTab === 'overview' && e.run_id === selectedRunId;
@@ -253,7 +310,8 @@ $('blocker-banner').addEventListener('click', async e => {
   }
   const appAll = e.target.closest('[data-approve-all-specs]');
   if (appAll) {
-    const specs = (runBoard && runBoard.pdd_specs || []).filter(s => isPendingPddSpec(s));
+    if (!isSelectedRunActiveForPdd(repoSnap, selectedRunId)) return;
+    const specs = filterPendingPddSpecs(runBoard && runBoard.pdd_specs);
     if (!specs.length) return;
     appAll.disabled = true;
     appAll.textContent = `Approving ${specs.length}…`;

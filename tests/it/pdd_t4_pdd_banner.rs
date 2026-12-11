@@ -887,3 +887,947 @@ async fn inv_t4_4_unresolved_human_or_owner_mention_surfaces_context_and_clears_
     let card_cleared = h.fetch_swarm_board_card(&repo_id).await;
     assert_eq!(card_cleared["column"].as_str(), Some("in_progress"));
 }
+
+// =========================================================================
+// GH #36 (`campaign-t2-fix-gh-36-hide-stale-pdd-revi`):
+// Hide stale Phase 1 PDD review banners on ended/inactive runs and skip
+// superseded specs in `ui/hub/js/04_blocker_banner.js`.
+// =========================================================================
+
+mod gh36_banner_harness {
+    use std::io::{BufRead, BufReader, Write};
+    use std::path::PathBuf;
+    use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+    use std::sync::{Mutex, OnceLock};
+
+    use serde_json::Value;
+
+    const BANNER_VM_HARNESS_JS: &str = r"
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const rl = require('node:readline');
+
+const jsDir = process.argv[1];
+const elements = new Map();
+function makeEl(id = '') {
+  const listeners = new Map();
+  const classes = new Set();
+  const attrs = new Map();
+  const el = {
+    id,
+    tagName: 'DIV',
+    dataset: {},
+    style: {},
+    disabled: false,
+    value: '',
+    textContent: '',
+    innerHTML: '',
+    get className() { return Array.from(classes).join(' '); },
+    set className(v) {
+      classes.clear();
+      String(v || '').split(/\s+/).filter(Boolean).forEach(c => classes.add(c));
+    },
+    classList: {
+      add: (...cs) => cs.forEach(c => classes.add(c)),
+      remove: (...cs) => cs.forEach(c => classes.delete(c)),
+      toggle: (c, force) => {
+        const on = force === undefined ? !classes.has(c) : Boolean(force);
+        if (on) classes.add(c); else classes.delete(c);
+        return on;
+      },
+      contains: c => classes.has(c),
+    },
+    setAttribute: (k, v) => attrs.set(String(k), String(v)),
+    getAttribute: k => (attrs.has(String(k)) ? attrs.get(String(k)) : null),
+    addEventListener: (type, fn) => {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    _listeners: listeners,
+    contains: () => false,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    closest: () => null,
+    focus: () => {},
+    blur: () => {},
+  };
+  return el;
+}
+
+function getEl(id) {
+  if (!elements.has(id)) elements.set(id, makeEl(id));
+  return elements.get(id);
+}
+
+const fetchCalls = [];
+const toasts = [];
+const storage = new Map();
+
+const ctxObj = {
+  document: {
+    documentElement: makeEl('html'),
+    activeElement: null,
+    getElementById: getEl,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+  },
+  localStorage: {
+    getItem: k => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(String(k), String(v)),
+    removeItem: k => storage.delete(k),
+  },
+  navigator: { platform: 'MacIntel', userAgent: 'node-test' },
+  fetch: async (url, opts = {}) => {
+    let body = null;
+    if (opts && typeof opts.body === 'string') {
+      try { body = JSON.parse(opts.body); } catch { body = opts.body; }
+    }
+    fetchCalls.push({ url: String(url), method: String(opts.method || 'GET'), body });
+    return { ok: true, status: 200, text: async () => 'ok', json: async () => ({}) };
+  },
+  wireDecisionCardActions: () => {},
+  loadRunBoard: async () => {},
+  loadRepos: async () => {},
+  loadBoardCards: async () => {},
+  loadRepoState: async () => {},
+  renderRepos: () => {},
+  setTimeout: () => 0,
+  clearTimeout: () => {},
+  console,
+  URL,
+  URLSearchParams,
+  Map,
+  Set,
+  Array,
+  Object,
+  String,
+  Number,
+  Boolean,
+  RegExp,
+  JSON,
+  Math,
+  Date,
+  Promise,
+  Error,
+  encodeURIComponent,
+  decodeURIComponent,
+};
+ctxObj.window = ctxObj;
+ctxObj.globalThis = ctxObj;
+
+const ctx = vm.createContext(ctxObj);
+for (const file of ['01_state_utils.js', '04b_decision_cards.js', '04_blocker_banner.js']) {
+  const full = path.join(jsDir, file);
+  vm.runInContext(fs.readFileSync(full, 'utf8'), ctx, { filename: full });
+}
+vm.runInContext(`
+  globalThis.__gh36 = {
+    isPending: (spec) => isPendingPddSpec(spec),
+    applyState: (s) => {
+      selectedRepoId = s.selectedRepoId !== undefined ? s.selectedRepoId : 'repo-1';
+      selectedRunId = s.selectedRunId !== undefined ? s.selectedRunId : null;
+      activeTab = s.activeTab !== undefined ? s.activeTab : 'overview';
+      repoSnap = s.repoSnap !== undefined ? s.repoSnap : null;
+      runBoard = s.runBoard !== undefined ? s.runBoard : null;
+    },
+    render: () => {
+      renderBlockerBanner();
+      const el = $('blocker-banner');
+      return { className: el.className, innerHTML: el.innerHTML };
+    },
+  };
+`, ctx);
+
+rl.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line', async (line) => {
+  if (!line.trim()) return;
+  try {
+    const req = JSON.parse(line);
+    const api = ctx.__gh36;
+    if (req.op === 'is_pending') {
+      const value = req.missing ? api.isPending(undefined) : api.isPending(req.spec);
+      process.stdout.write(JSON.stringify({ ok: true, value }) + '\n');
+    } else if (req.op === 'render') {
+      api.applyState(req);
+      const out = api.render();
+      process.stdout.write(JSON.stringify({ ok: true, ...out }) + '\n');
+    } else if (req.op === 'approve_all') {
+      fetchCalls.length = 0;
+      toasts.length = 0;
+      api.applyState(req);
+      const rendered = api.render();
+      const bannerEl = getEl('blocker-banner');
+      const fakeBtn = {
+        disabled: false,
+        textContent: '',
+        closest: (sel) => (sel === '[data-approve-all-specs]' ? fakeBtn : null),
+      };
+      const clickHandlers = bannerEl._listeners.get('click') || [];
+      for (const fn of clickHandlers) {
+        await fn({ target: fakeBtn, preventDefault() {}, stopPropagation() {} });
+      }
+      process.stdout.write(JSON.stringify({
+        ok: true,
+        className: rendered.className,
+        innerHTML: rendered.innerHTML,
+        fetchCalls: fetchCalls.slice(),
+      }) + '\n');
+    } else {
+      process.stdout.write(JSON.stringify({ ok: false, error: 'unknown op' }) + '\n');
+    }
+  } catch (err) {
+    process.stdout.write(JSON.stringify({ ok: false, error: String(err && err.stack || err) }) + '\n');
+  }
+});
+";
+
+    struct BannerNodeSandbox {
+        _child: Child,
+        stdin: ChildStdin,
+        stdout: BufReader<ChildStdout>,
+    }
+
+    impl BannerNodeSandbox {
+        fn start() -> Self {
+            let js_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/hub/js");
+            let mut child = Command::new("node")
+                .args(["-e", BANNER_VM_HARNESS_JS])
+                .arg(&js_dir)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::inherit())
+                .spawn()
+                .expect("spawn node banner sandbox");
+            let stdin = child.stdin.take().expect("node stdin");
+            let stdout = BufReader::new(child.stdout.take().expect("node stdout"));
+            Self {
+                _child: child,
+                stdin,
+                stdout,
+            }
+        }
+
+        fn call(&mut self, req: &Value) -> Value {
+            writeln!(
+                self.stdin,
+                "{}",
+                serde_json::to_string(req).expect("serialize request")
+            )
+            .expect("write stdin");
+            self.stdin.flush().expect("flush stdin");
+            let mut line = String::new();
+            assert!(
+                self.stdout.read_line(&mut line).expect("read stdout") > 0,
+                "node banner sandbox exited unexpectedly"
+            );
+            let val: Value =
+                serde_json::from_str(&line).expect("invalid JSON from node banner sandbox");
+            assert_eq!(
+                val["ok"].as_bool(),
+                Some(true),
+                "node banner sandbox error: {val}"
+            );
+            val
+        }
+    }
+
+    pub(super) fn call(req: &Value) -> Value {
+        static SANDBOX: OnceLock<Mutex<BannerNodeSandbox>> = OnceLock::new();
+        SANDBOX
+            .get_or_init(|| Mutex::new(BannerNodeSandbox::start()))
+            .lock()
+            .expect("lock banner sandbox")
+            .call(req)
+    }
+
+    pub(super) fn is_pending_1arg(spec: &Value) -> bool {
+        call(&serde_json::json!({ "op": "is_pending", "spec": spec }))["value"]
+            .as_bool()
+            .expect("boolean result")
+    }
+
+    pub(super) fn is_pending_undefined() -> bool {
+        call(&serde_json::json!({ "op": "is_pending", "missing": true }))["value"]
+            .as_bool()
+            .expect("boolean result")
+    }
+
+    pub(super) fn render_banner(state: Value) -> (String, String) {
+        let mut req = state;
+        req["op"] = Value::String("render".to_owned());
+        let res = call(&req);
+        (
+            res["className"].as_str().unwrap_or("").to_owned(),
+            res["innerHTML"].as_str().unwrap_or("").to_owned(),
+        )
+    }
+
+    pub(super) fn click_approve_all(state: Value) -> (String, String, Vec<Value>) {
+        let mut req = state;
+        req["op"] = Value::String("approve_all".to_owned());
+        let res = call(&req);
+        (
+            res["className"].as_str().unwrap_or("").to_owned(),
+            res["innerHTML"].as_str().unwrap_or("").to_owned(),
+            res["fetchCalls"].as_array().cloned().unwrap_or_default(),
+        )
+    }
+}
+
+#[test]
+fn inv_gh36_1_inactive_runs_hide_phase1_spec_banners_preserving_resume_and_decisions() {
+    let stale_specs = json!([
+        {
+            "spec_id": "stale-unlocked-spec",
+            "locked_commit": null,
+            "sign_off": null,
+            "tier": "standard",
+            "author": "spec-t2",
+            "invariants_summary": ["Stale spec must not show after run ends"],
+            "locked_paths": ["tests/it/pdd_t4_pdd_banner.rs"]
+        }
+    ]);
+
+    // 1. Ended/inactive runs (completed, stopped, failed, interrupted, paused) with no active run
+    //    must hide both Autonomous Phase 1 and Waiting for PDD Sign-Off banners.
+    for status in ["completed", "stopped", "failed", "interrupted", "paused"] {
+        for pending_pdd_approvals in [0_u64, 1_u64] {
+            let (cls, html) = gh36_banner_harness::render_banner(json!({
+                "selectedRepoId": "repo-1",
+                "selectedRunId": "run-ended",
+                "activeTab": "overview",
+                "repoSnap": {
+                    "attention": {
+                        "active_run_id": null,
+                        "interrupted_run_id": null,
+                        "pending_pdd_approvals": pending_pdd_approvals,
+                        "pending_escalations": 0,
+                        "triaging_escalations": 0
+                    },
+                    "runs": [{ "run_id": "run-ended", "status": status, "title": "Ended Run" }],
+                    "escalations": []
+                },
+                "runBoard": { "pdd_specs": stale_specs }
+            }));
+            assert_eq!(
+                cls, "blocker-banner",
+                "inactive status={status} (pending_pdd_approvals={pending_pdd_approvals}) must hide banner, got class='{cls}' html='{html}'"
+            );
+            assert!(
+                !html.contains("Autonomous review in progress")
+                    && !html.contains("Waiting for PDD Sign-Off")
+                    && !html.contains("stale-unlocked-spec"),
+                "inactive status={status} leaked Phase 1 spec banner: {html}"
+            );
+        }
+    }
+
+    // 2. Historical run selected while a DIFFERENT run is active must hide Phase 1 spec banners.
+    for pending_pdd_approvals in [0_u64, 1_u64] {
+        let (cls, html) = gh36_banner_harness::render_banner(json!({
+            "selectedRepoId": "repo-1",
+            "selectedRunId": "run-old",
+            "activeTab": "overview",
+            "repoSnap": {
+                "attention": {
+                    "active_run_id": "run-live",
+                    "interrupted_run_id": null,
+                    "pending_pdd_approvals": pending_pdd_approvals,
+                    "pending_escalations": 0,
+                    "triaging_escalations": 0
+                },
+                "runs": [
+                    { "run_id": "run-live", "status": "running", "title": "Live Run" },
+                    { "run_id": "run-old", "status": "completed", "title": "Old Run" }
+                ],
+                "escalations": []
+            },
+            "runBoard": { "pdd_specs": stale_specs }
+        }));
+        assert_eq!(
+            cls, "blocker-banner",
+            "non-active selectedRunId must hide Phase 1 banner, got class='{cls}' html='{html}'"
+        );
+        assert!(
+            !html.contains("Autonomous review in progress")
+                && !html.contains("Waiting for PDD Sign-Off"),
+            "non-active selectedRunId leaked Phase 1 banner: {html}"
+        );
+    }
+
+    // 3. Explicit inactive status overrides stale active_run_id match.
+    for status in ["completed", "stopped", "failed", "interrupted", "paused"] {
+        let (cls, html) = gh36_banner_harness::render_banner(json!({
+            "selectedRepoId": "repo-1",
+            "selectedRunId": "run-stale-att",
+            "activeTab": "overview",
+            "repoSnap": {
+                "attention": {
+                    "active_run_id": "run-stale-att",
+                    "interrupted_run_id": null,
+                    "pending_pdd_approvals": 1,
+                    "pending_escalations": 0,
+                    "triaging_escalations": 0
+                },
+                "runs": [{ "run_id": "run-stale-att", "status": status, "title": "Ended" }],
+                "escalations": []
+            },
+            "runBoard": { "pdd_specs": stale_specs }
+        }));
+        assert_eq!(
+            cls, "blocker-banner",
+            "explicit inactive status={status} must suppress Phase 1 banner even with stale active_run_id, got '{html}'"
+        );
+    }
+
+    // 4. Interrupted and paused runs keep the Resume Swarm banner working normally.
+    for (status, stage, expected_heading) in [
+        ("interrupted", "interrupted", "Swarm interrupted:"),
+        ("paused", "paused", "Paused"),
+    ] {
+        let (cls, html) = gh36_banner_harness::render_banner(json!({
+            "selectedRepoId": "repo-1",
+            "selectedRunId": "run-int",
+            "activeTab": "overview",
+            "repoSnap": {
+                "attention": {
+                    "active_run_id": null,
+                    "interrupted_run_id": "run-int",
+                    "stage": stage,
+                    "pending_pdd_approvals": 1,
+                    "pending_escalations": 0,
+                    "triaging_escalations": 0
+                },
+                "runs": [{
+                    "run_id": "run-int",
+                    "status": status,
+                    "title": "Interrupted Run",
+                    "summary": "Paused after 3 consecutive spawn failures for claude (program: /usr/local/bin/claude)"
+                }],
+                "escalations": []
+            },
+            "runBoard": { "pdd_specs": stale_specs }
+        }));
+        assert!(
+            cls.contains("show"),
+            "{status} run must still show Resume Swarm banner, got class='{cls}'"
+        );
+        assert!(
+            html.contains("Resume Swarm") && html.contains(expected_heading),
+            "{status} run missing Resume Swarm banner content: {html}"
+        );
+        assert!(
+            !html.contains("Autonomous review in progress")
+                && !html.contains("Waiting for PDD Sign-Off"),
+            "{status} run must not render Phase 1 spec banner alongside Resume Swarm: {html}"
+        );
+    }
+
+    // 5. Decision Needed escalation cards still render on inactive runs while Phase 1 spec banner
+    //    stays hidden.
+    let (cls, html) = gh36_banner_harness::render_banner(json!({
+        "selectedRepoId": "repo-1",
+        "selectedRunId": "run-ended",
+        "activeTab": "advisor",
+        "repoSnap": {
+            "attention": {
+                "active_run_id": null,
+                "interrupted_run_id": null,
+                "pending_pdd_approvals": 1,
+                "pending_escalations": 1,
+                "triaging_escalations": 0
+            },
+            "runs": [{ "run_id": "run-ended", "status": "completed", "title": "Completed Run" }],
+            "escalations": [{
+                "id": "esc-1",
+                "run_id": "advisor",
+                "status": "awaiting_user",
+                "category": "product_ambiguity",
+                "user_title": "Choose deployment target",
+                "user_summary": "Pick staging or production.",
+                "options": [{ "label": "Staging", "recommended": true }]
+            }]
+        },
+        "runBoard": { "pdd_specs": stale_specs }
+    }));
+    assert!(
+        cls.contains("show"),
+        "Decision Needed card must remain visible on inactive run, got class='{cls}'"
+    );
+    assert!(
+        html.contains("Decision Needed") && html.contains("Choose deployment target"),
+        "Decision Needed card content missing on inactive run: {html}"
+    );
+    assert!(
+        !html.contains("Waiting for PDD Sign-Off")
+            && !html.contains("Autonomous review in progress")
+            && !html.contains("stale-unlocked-spec"),
+        "Phase 1 spec banner must remain hidden alongside Decision Needed on inactive run: {html}"
+    );
+}
+
+#[test]
+fn inv_gh36_2_superseded_specs_excluded_and_1arg_compat() {
+    // 1. Backwards-compatible 1-arg `isPendingPddSpec(s)` contract (including verification pack ctl).
+    assert!(gh36_banner_harness::is_pending_1arg(&json!({
+        "locked_commit": null,
+        "sign_off": null
+    })));
+    assert!(!gh36_banner_harness::is_pending_1arg(&json!({
+        "locked_commit": null,
+        "sign_off": { "approver": "rev-1" }
+    })));
+    assert!(!gh36_banner_harness::is_pending_1arg(&json!({
+        "locked_commit": "abc1234",
+        "sign_off": null
+    })));
+    assert!(!gh36_banner_harness::is_pending_1arg(&Value::Null));
+    assert!(!gh36_banner_harness::is_pending_undefined());
+
+    // 2. Explicit `superseded_by` / `superseded` flags must return false.
+    assert!(!gh36_banner_harness::is_pending_1arg(&json!({
+        "spec_id": "m3a-identity-v1",
+        "locked_commit": null,
+        "sign_off": null,
+        "superseded_by": "m3a-identity-v2"
+    })));
+    assert!(!gh36_banner_harness::is_pending_1arg(&json!({
+        "spec_id": "m3a-identity-v1",
+        "locked_commit": null,
+        "sign_off": null,
+        "superseded": true
+    })));
+    assert!(gh36_banner_harness::is_pending_1arg(&json!({
+        "spec_id": "m3a-identity-v2",
+        "locked_commit": null,
+        "sign_off": null,
+        "superseded_by": null,
+        "superseded": false
+    })));
+
+    // 3. Active run where ALL unlocked specs are superseded (explicitly or by higher -vN sibling,
+    //    including multi-digit numeric v2 < v10) must NOT show any Phase 1 spec banner.
+    let all_superseded_specs = json!([
+        { "spec_id": "m3a-identity-v1", "locked_commit": null, "sign_off": null },
+        { "spec_id": "m3a-identity-v2", "locked_commit": "deadbeef", "sign_off": { "approver": "rev-1" } },
+        { "spec_id": "m3b2-verify-v1", "locked_commit": null, "sign_off": null },
+        { "spec_id": "m3b2-verify-v2", "locked_commit": null, "sign_off": null },
+        { "spec_id": "m3b2-verify-v3", "locked_commit": "cafebabe", "sign_off": { "approver": "rev-1" } },
+        { "spec_id": "scale-v2", "locked_commit": null, "sign_off": null },
+        { "spec_id": "scale-v10", "locked_commit": "1234abcd", "sign_off": { "approver": "rev-1" } },
+        { "spec_id": "explicit-old", "locked_commit": null, "sign_off": null, "superseded_by": "explicit-new" },
+        { "spec_id": "bool-old", "locked_commit": null, "sign_off": null, "superseded": true }
+    ]);
+    for pending_pdd_approvals in [0_u64, 2_u64] {
+        let (cls, html) = gh36_banner_harness::render_banner(json!({
+            "selectedRepoId": "repo-1",
+            "selectedRunId": "run-live",
+            "activeTab": "overview",
+            "repoSnap": {
+                "attention": {
+                    "active_run_id": "run-live",
+                    "interrupted_run_id": null,
+                    "pending_pdd_approvals": pending_pdd_approvals,
+                    "pending_escalations": 0,
+                    "triaging_escalations": 0
+                },
+                "runs": [{ "run_id": "run-live", "status": "running", "title": "Live Run" }],
+                "escalations": []
+            },
+            "runBoard": { "pdd_specs": all_superseded_specs }
+        }));
+        assert_eq!(
+            cls, "blocker-banner",
+            "all-superseded specs on active run must hide banner (pending_pdd_approvals={pending_pdd_approvals}), got class='{cls}' html='{html}'"
+        );
+        assert!(
+            !html.contains("Autonomous review in progress")
+                && !html.contains("Waiting for PDD Sign-Off"),
+            "all-superseded specs leaked Phase 1 banner: {html}"
+        );
+    }
+
+    // 4. Active run with MIXED genuine pending + superseded specs renders ONLY genuine specs,
+    //    does not conflate distinct prefixes (alpha-v1 vs beta-v2), and Approve All only approves
+    //    the non-superseded pending specs.
+    let mixed_specs = json!([
+        { "spec_id": "m3a-identity-v1", "locked_commit": null, "sign_off": null },
+        { "spec_id": "m3a-identity-v2", "locked_commit": "deadbeef", "sign_off": { "approver": "rev-1" } },
+        { "spec_id": "explicit-old", "locked_commit": null, "sign_off": null, "superseded_by": "explicit-new" },
+        { "spec_id": "flag-old", "locked_commit": null, "sign_off": null, "superseded": true },
+        { "spec_id": "draft-v1", "locked_commit": null, "sign_off": null },
+        { "spec_id": "draft-v2", "locked_commit": null, "sign_off": null, "author": "spec-t2" },
+        { "spec_id": "alpha-v1", "locked_commit": null, "sign_off": null, "author": "spec-t2" },
+        { "spec_id": "beta-v2", "locked_commit": "beefcafe", "sign_off": { "approver": "rev-1" } }
+    ]);
+
+    let (calm_cls, calm_html) = gh36_banner_harness::render_banner(json!({
+        "selectedRepoId": "repo-1",
+        "selectedRunId": "run-live",
+        "activeTab": "overview",
+        "repoSnap": {
+            "attention": {
+                "active_run_id": "run-live",
+                "interrupted_run_id": null,
+                "pending_pdd_approvals": 0,
+                "pending_escalations": 0,
+                "triaging_escalations": 0
+            },
+            "runs": [{ "run_id": "run-live", "status": "running", "title": "Live Run" }],
+            "escalations": []
+        },
+        "runBoard": { "pdd_specs": mixed_specs }
+    }));
+    assert!(
+        calm_cls.contains("show") && calm_cls.contains("calm"),
+        "expected calm Phase 1 banner for 2 genuine specs, got class='{calm_cls}'"
+    );
+    assert!(
+        calm_html.contains("Autonomous review in progress")
+            && calm_html.contains("2 specs in Phase 1")
+            && calm_html.contains("<code>draft-v2</code>")
+            && calm_html.contains("<code>alpha-v1</code>"),
+        "mixed calm banner missing genuine specs or wrong count: {calm_html}"
+    );
+    for hidden in ["m3a-identity-v1", "explicit-old", "flag-old", "draft-v1"] {
+        assert!(
+            !calm_html.contains(hidden),
+            "superseded spec '{hidden}' must be omitted from calm banner: {calm_html}"
+        );
+    }
+
+    let (urg_cls, urg_html, fetch_calls) = gh36_banner_harness::click_approve_all(json!({
+        "selectedRepoId": "repo-1",
+        "selectedRunId": "run-live",
+        "activeTab": "overview",
+        "repoSnap": {
+            "attention": {
+                "active_run_id": "run-live",
+                "interrupted_run_id": null,
+                "pending_pdd_approvals": 2,
+                "pending_escalations": 0,
+                "triaging_escalations": 0
+            },
+            "runs": [{ "run_id": "run-live", "status": "running", "title": "Live Run" }],
+            "escalations": []
+        },
+        "runBoard": { "pdd_specs": mixed_specs }
+    }));
+    assert!(
+        urg_cls.contains("show") && urg_cls.contains("multi") && !urg_cls.contains("calm"),
+        "expected urgent sign-off banner, got class='{urg_cls}'"
+    );
+    assert!(
+        urg_html.contains("Waiting for PDD Sign-Off (2 specs)")
+            && urg_html.contains("Approve All Ready (2)")
+            && urg_html.contains("<code>draft-v2</code>")
+            && urg_html.contains("<code>alpha-v1</code>"),
+        "mixed urgent banner missing genuine specs or wrong count: {urg_html}"
+    );
+    for hidden in ["m3a-identity-v1", "explicit-old", "flag-old", "draft-v1"] {
+        assert!(
+            !urg_html.contains(hidden),
+            "superseded spec '{hidden}' must be omitted from urgent sign-off banner: {urg_html}"
+        );
+    }
+    let approved_ids: Vec<&str> = fetch_calls
+        .iter()
+        .filter_map(|c| c["body"]["spec_id"].as_str())
+        .collect();
+    assert_eq!(
+        approved_ids,
+        vec!["draft-v2", "alpha-v1"],
+        "Approve All handler must only approve non-superseded pending specs, got {fetch_calls:?}"
+    );
+}
+
+#[test]
+fn inv_gh36_3_active_running_swarm_renders_phase1_banners_and_inv_a7() {
+    let active_spec = json!([
+        {
+            "spec_id": "campaign-t2-live-spec",
+            "locked_commit": null,
+            "sign_off": null,
+            "tier": "standard",
+            "author": "spec-t2",
+            "invariants_summary": ["Active running swarm shows Phase 1 banner"],
+            "locked_paths": ["tests/it/pdd_t4_pdd_banner.rs"]
+        }
+    ]);
+
+    // 1. Autonomous Phase 1 banner on active running swarm.
+    let (calm_cls, calm_html) = gh36_banner_harness::render_banner(json!({
+        "selectedRepoId": "repo-1",
+        "selectedRunId": "run-active",
+        "activeTab": "overview",
+        "repoSnap": {
+            "attention": {
+                "active_run_id": "run-active",
+                "interrupted_run_id": null,
+                "pending_pdd_approvals": 0,
+                "pending_escalations": 0,
+                "triaging_escalations": 0
+            },
+            "runs": [{ "run_id": "run-active", "status": "running", "title": "Active Swarm" }],
+            "escalations": []
+        },
+        "runBoard": { "pdd_specs": active_spec }
+    }));
+    assert!(
+        calm_cls.contains("show") && calm_cls.contains("calm"),
+        "active running swarm must show calm Phase 1 banner, got class='{calm_cls}'"
+    );
+    assert!(
+        calm_html.contains("Autonomous review in progress")
+            && calm_html.contains("1 spec in Phase 1")
+            && calm_html.contains("<code>campaign-t2-live-spec</code>")
+            && calm_html.contains("@spec-t2"),
+        "active calm Phase 1 banner missing expected content: {calm_html}"
+    );
+
+    // 2. Waiting for PDD Sign-Off banner on active running swarm when pending_pdd_approvals > 0.
+    let (urg_cls, urg_html) = gh36_banner_harness::render_banner(json!({
+        "selectedRepoId": "repo-1",
+        "selectedRunId": "run-active",
+        "activeTab": "overview",
+        "repoSnap": {
+            "attention": {
+                "active_run_id": "run-active",
+                "interrupted_run_id": null,
+                "pending_pdd_approvals": 1,
+                "pending_escalations": 0,
+                "triaging_escalations": 0
+            },
+            "runs": [{ "run_id": "run-active", "status": "running", "title": "Active Swarm" }],
+            "escalations": []
+        },
+        "runBoard": { "pdd_specs": active_spec }
+    }));
+    assert!(
+        urg_cls.contains("show") && urg_cls.contains("multi") && !urg_cls.contains("calm"),
+        "active running swarm needing sign-off must show urgent banner, got class='{urg_cls}'"
+    );
+    assert!(
+        urg_html.contains("Waiting for PDD Sign-Off (1 spec)")
+            && urg_html.contains("Approve &amp; Lock")
+            && urg_html.contains("Request Changes")
+            && urg_html.contains("<code>campaign-t2-live-spec</code>"),
+        "active urgent sign-off banner missing expected content: {urg_html}"
+    );
+
+    // 3. INV-A7: zero forbidden external URLs / @import / cdn. in ui/hub/js/04_blocker_banner.js
+    //    and valid JS syntax via `node --check`.
+    let banner_js =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/hub/js/04_blocker_banner.js");
+    let raw = std::fs::read_to_string(&banner_js).expect("read 04_blocker_banner.js");
+    for forbidden in ["http://", "https://", "@import", "cdn."] {
+        assert!(
+            !raw.contains(forbidden),
+            "INV-A7 violation in ui/hub/js/04_blocker_banner.js: found '{forbidden}'"
+        );
+    }
+    let check = Command::new("node")
+        .arg("--check")
+        .arg(&banner_js)
+        .output()
+        .expect("run node --check");
+    assert!(
+        check.status.success(),
+        "node --check failed on 04_blocker_banner.js: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SupersededMarker {
+    None,
+    SupersededBy,
+    SupersededBool,
+    Both,
+}
+
+#[derive(Debug, Clone)]
+struct SpecSpecGen {
+    family: &'static str,
+    version: u8,
+    locked: bool,
+    signed_off: bool,
+    marker: SupersededMarker,
+}
+
+fn arb_superseded_marker() -> impl Strategy<Value = SupersededMarker> {
+    prop_oneof![
+        Just(SupersededMarker::None),
+        Just(SupersededMarker::SupersededBy),
+        Just(SupersededMarker::SupersededBool),
+        Just(SupersededMarker::Both),
+    ]
+}
+
+fn arb_run_status() -> impl Strategy<Value = &'static str> {
+    prop_oneof![
+        Just("running"),
+        Just("completed"),
+        Just("stopped"),
+        Just("failed"),
+        Just("interrupted"),
+        Just("paused"),
+    ]
+}
+
+fn arb_spec_family(family: &'static str) -> impl Strategy<Value = Vec<SpecSpecGen>> {
+    prop::collection::btree_set(1_u8..=12, 0..=4).prop_flat_map(move |versions| {
+        let len = versions.len();
+        let vers: Vec<u8> = versions.into_iter().collect();
+        prop::collection::vec((any::<bool>(), any::<bool>(), arb_superseded_marker()), len)
+            .prop_map(move |flags| {
+                vers.iter()
+                    .zip(flags)
+                    .map(|(&version, (locked, signed_off, marker))| SpecSpecGen {
+                        family,
+                        version,
+                        locked,
+                        signed_off,
+                        marker,
+                    })
+                    .collect()
+            })
+    })
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 128,
+        rng_seed: RngSeed::Fixed(0x4748_3336_5044_4432),
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn inv_gh36_proptest_banner_run_activity_and_superseding_laws(
+        run_status in arb_run_status(),
+        active_matches in any::<bool>(),
+        pending_pdd_approvals in 0_u64..=2,
+        fam_a in arb_spec_family("fam-a"),
+        fam_b in arb_spec_family("fam-b"),
+    ) {
+        let mut all_gen = fam_a;
+        all_gen.extend(fam_b);
+
+        let mut max_ver: BTreeMap<&'static str, u8> = BTreeMap::new();
+        for g in &all_gen {
+            max_ver
+                .entry(g.family)
+                .and_modify(|m| *m = (*m).max(g.version))
+                .or_insert(g.version);
+        }
+
+        let specs_json: Vec<Value> = all_gen
+            .iter()
+            .map(|g| {
+                let id = format!("{}-v{}", g.family, g.version);
+                let mut obj = json!({
+                    "spec_id": id,
+                    "locked_commit": if g.locked { Value::String("deadbeef".to_owned()) } else { Value::Null },
+                    "sign_off": if g.signed_off { json!({ "approver": "rev" }) } else { Value::Null },
+                    "author": "spec-t2"
+                });
+                if matches!(g.marker, SupersededMarker::SupersededBy | SupersededMarker::Both) {
+                    obj["superseded_by"] = Value::String(format!("{}-v{}", g.family, g.version + 1));
+                }
+                if matches!(g.marker, SupersededMarker::SupersededBool | SupersededMarker::Both) {
+                    obj["superseded"] = Value::Bool(true);
+                }
+                obj
+            })
+            .collect();
+
+        let expected_pending_ids: Vec<String> = all_gen
+            .iter()
+            .filter(|g| {
+                !g.locked
+                    && !g.signed_off
+                    && g.marker == SupersededMarker::None
+                    && max_ver.get(g.family).copied() == Some(g.version)
+            })
+            .map(|g| format!("{}-v{}", g.family, g.version))
+            .collect();
+
+        let active_run_id = if active_matches {
+            Value::String("run-sel".to_owned())
+        } else {
+            Value::Null
+        };
+
+        let (_cls, html) = gh36_banner_harness::render_banner(json!({
+            "selectedRepoId": "repo-1",
+            "selectedRunId": "run-sel",
+            "activeTab": "overview",
+            "repoSnap": {
+                "attention": {
+                    "active_run_id": active_run_id,
+                    "interrupted_run_id": null,
+                    "pending_pdd_approvals": pending_pdd_approvals,
+                    "pending_escalations": 0,
+                    "triaging_escalations": 0
+                },
+                "runs": [{ "run_id": "run-sel", "status": run_status, "title": "Prop Run" }],
+                "escalations": []
+            },
+            "runBoard": { "pdd_specs": specs_json }
+        }));
+
+        let run_is_active = run_status == "running" && active_matches;
+
+        // Law A: Inactive runs NEVER render Phase 1 spec banners.
+        if !run_is_active {
+            prop_assert!(
+                !html.contains("Autonomous review in progress")
+                    && !html.contains("Waiting for PDD Sign-Off"),
+                "inactive run (status={}, active_matches={}) leaked Phase 1 banner: {}",
+                run_status,
+                active_matches,
+                html
+            );
+        } else if expected_pending_ids.is_empty() {
+            // Law B: Active run with zero genuine non-superseded pending specs hides Phase 1 banner.
+            prop_assert!(
+                !html.contains("Autonomous review in progress")
+                    && !html.contains("Waiting for PDD Sign-Off"),
+                "active run with only locked/superseded specs leaked Phase 1 banner: {}",
+                html
+            );
+        } else {
+            // Law C: Active run with genuine pending specs renders exact mode & exact spec set.
+            if pending_pdd_approvals > 0 {
+                prop_assert!(
+                    html.contains("Waiting for PDD Sign-Off")
+                        && !html.contains("Autonomous review in progress"),
+                    "expected Waiting for PDD Sign-Off banner, got: {}",
+                    html
+                );
+            } else {
+                prop_assert!(
+                    html.contains("Autonomous review in progress")
+                        && !html.contains("Waiting for PDD Sign-Off"),
+                    "expected Autonomous review in progress banner, got: {}",
+                    html
+                );
+            }
+            for g in &all_gen {
+                let id = format!("{}-v{}", g.family, g.version);
+                let tag = format!("<code>{id}</code>");
+                let should_show = expected_pending_ids.contains(&id);
+                prop_assert_eq!(
+                    html.contains(&tag),
+                    should_show,
+                    "spec {} visibility mismatch (expected {}) in: {}",
+                    id,
+                    should_show,
+                    html
+                );
+            }
+        }
+    }
+}
