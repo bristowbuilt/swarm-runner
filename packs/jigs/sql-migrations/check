@@ -1,0 +1,386 @@
+#!/bin/sh
+# SQL Migrations jig check [--mode fast|full] [--base <sha>] <dir>
+# Statically lints migrations/*.sql (no database required).
+# Exit codes: 0 = pass, 1 = migration lint failure, 2 = missing tool or invalid args.
+set -u
+
+base=""
+mode="${SWARM_CHECK_MODE:-full}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --base)
+      if [ "$#" -lt 2 ]; then
+        echo "usage: check [--mode fast|full] [--base <sha>] <dir>"
+        exit 2
+      fi
+      base="$2"
+      shift 2
+      ;;
+    --base=*)
+      base="${1#--base=}"
+      shift
+      ;;
+    --mode)
+      if [ "$#" -lt 2 ]; then
+        echo "usage: check [--mode fast|full] [--base <sha>] <dir>"
+        exit 2
+      fi
+      mode="$2"
+      shift 2
+      ;;
+    --mode=*)
+      mode="${1#--mode=}"
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      echo "sql-migrations jig: unknown option '$1' (usage: check [--mode fast|full] [--base <sha>] <dir>)"
+      exit 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+case "$mode" in
+  fast|full) ;;
+  *)
+    echo "sql-migrations jig: invalid --mode '$mode' (expected 'fast' or 'full')"
+    exit 2
+    ;;
+esac
+
+dir="${1:-.}"
+if [ ! -d "$dir" ]; then
+  echo "sql-migrations jig: target directory '$dir' does not exist"
+  exit 2
+fi
+dir=$(cd "$dir" && pwd)
+
+if [ -n "$base" ]; then
+  if ! git -C "$dir" rev-parse --verify "${base}^{commit}" >/dev/null 2>&1; then
+    echo "sql-migrations jig: --base '$base' does not resolve"
+    exit 2
+  fi
+fi
+
+mig_dir="$dir/migrations"
+if [ ! -d "$mig_dir" ]; then
+  exit 0
+fi
+
+py_bin=""
+if command -v python3 >/dev/null 2>&1; then
+  py_bin="python3"
+elif command -v python >/dev/null 2>&1 && python -c 'import sys; sys.exit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+  py_bin="python"
+fi
+
+if [ -n "$py_bin" ]; then
+  "$py_bin" - "$mig_dir" <<'PYEOF'
+import os
+import re
+import sys
+
+mig_dir = sys.argv[1]
+sql_files = sorted(
+    f for f in os.listdir(mig_dir)
+    if f.endswith(".sql") and os.path.isfile(os.path.join(mig_dir, f))
+)
+if not sql_files:
+    sys.exit(0)
+
+errors = []
+
+# 1. Monotonic numeric naming: ^\d+[_-].+\.sql$ with unique numeric prefix.
+NUM_PREFIX_RE = re.compile(r"^(\d+)[_-].+\.sql$")
+seen_prefixes = {}
+for fname in sql_files:
+    m = NUM_PREFIX_RE.match(fname)
+    if not m:
+        errors.append(
+            f"migrations/{fname}: unnumbered migration filename — prefix with a monotonic number (e.g. 0001_{fname})"
+        )
+        continue
+    num_val = int(m.group(1))
+    if num_val in seen_prefixes:
+        errors.append(
+            f"migrations/{fname}: duplicate numeric prefix '{m.group(1)}' "
+            f"(conflicts with '{seen_prefixes[num_val]}') — renumber to a strictly increasing prefix"
+        )
+    else:
+        seen_prefixes[num_val] = fname
+
+
+def strip_comments_and_strings(sql):
+    """Strip SQL comments and single-quoted string contents while preserving newlines."""
+    out = []
+    i = 0
+    n = len(sql)
+    while i < n:
+        ch = sql[i]
+        # Line comment: -- ...
+        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
+            i += 2
+            while i < n and sql[i] != "\n":
+                out.append(" ")
+                i += 1
+            continue
+        # Block comment: /* ... */
+        if ch == "/" and i + 1 < n and sql[i + 1] == "*":
+            out.append("  ")
+            i += 2
+            while i + 1 < n and not (sql[i] == "*" and sql[i + 1] == "/"):
+                out.append("\n" if sql[i] == "\n" else " ")
+                i += 1
+            if i + 1 < n:
+                out.append("  ")
+                i += 2
+            continue
+        # Single-quoted string literal
+        if ch == "'":
+            out.append("'")
+            i += 1
+            while i < n:
+                if sql[i] == "'":
+                    if i + 1 < n and sql[i + 1] == "'":
+                        out.append("  ")
+                        i += 2
+                        continue
+                    out.append("'")
+                    i += 1
+                    break
+                out.append("\n" if sql[i] == "\n" else " ")
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def norm_ident(raw):
+    s = raw.strip()
+    if "." in s:
+        s = s.split(".")[-1]
+    s = s.strip().strip('"').strip("`").strip("[]").lower()
+    return s
+
+
+def split_top_level(text, sep=","):
+    parts = []
+    buf = []
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == sep and depth == 0:
+            parts.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf))
+    return parts
+
+
+def extract_balanced_parens(text, open_idx):
+    depth = 0
+    for idx in range(open_idx, len(text)):
+        if text[idx] == "(":
+            depth += 1
+        elif text[idx] == ")":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1:idx], idx
+    return None, -1
+
+
+def parse_col_list(raw):
+    cols = []
+    for part in split_top_level(raw, ","):
+        tok = part.strip()
+        if not tok:
+            continue
+        # Extract leading identifier (strip ASC/DESC/NULLS/opclass).
+        m = re.match(r'^(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))', tok)
+        if m:
+            ident = m.group(1) or m.group(2) or m.group(3)
+            cols.append(ident.lower())
+    return tuple(cols)
+
+
+TIMESTAMP_RE = re.compile(
+    r"\bTIMESTAMP\b(?:\s*\(\s*\d+\s*\))?(\s+WITH(?:OUT)?\s+TIME\s+ZONE\b)?",
+    re.IGNORECASE,
+)
+DROP_RE = re.compile(
+    r"\bDROP\s+(MATERIALIZED\s+VIEW|TABLE|INDEX(?:\s+CONCURRENTLY)?|VIEW|SEQUENCE|TYPE|FUNCTION|PROCEDURE|TRIGGER|SCHEMA|EXTENSION|POLICY|DOMAIN|RULE|DATABASE|ROLE|USER|CONSTRAINT|COLUMN)\b",
+    re.IGNORECASE,
+)
+CREATE_TABLE_RE = re.compile(
+    r"\bCREATE\s+(?:TEMP(?:ORARY)?\s+|UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(]+)\s*\(",
+    re.IGNORECASE,
+)
+CREATE_INDEX_RE = re.compile(
+    r"\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:[^\s(]+\s+)?ON\s+(?:ONLY\s+)?([^\s(]+)(?:\s+USING\s+\S+)?\s*\(",
+    re.IGNORECASE,
+)
+ALTER_TABLE_RE = re.compile(
+    r"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?([^\s;]+)\s+(.*)",
+    re.IGNORECASE | re.DOTALL,
+)
+TABLE_FK_RE = re.compile(
+    r"^(?:CONSTRAINT\s+\S+\s+)?FOREIGN\s+KEY\s*\(([^)]+)\)\s*REFERENCES\b",
+    re.IGNORECASE,
+)
+TABLE_PK_UNIQ_RE = re.compile(
+    r"^(?:CONSTRAINT\s+\S+\s+)?(?:PRIMARY\s+KEY|UNIQUE)\s*\(([^)]+)\)",
+    re.IGNORECASE,
+)
+SKIP_TABLE_ITEM_RE = re.compile(
+    r"^(?:CONSTRAINT\s+\S+\s+)?(?:CHECK|EXCLUDE|LIKE)\b",
+    re.IGNORECASE,
+)
+
+foreign_keys = []      # list of (fname, table, cols_tuple)
+indexed_prefixes = {}  # table -> list of cols_tuple
+
+
+def add_index(table, cols):
+    if cols:
+        indexed_prefixes.setdefault(table, []).append(cols)
+
+
+for fname in sql_files:
+    full = os.path.join(mig_dir, fname)
+    with open(full, "r", encoding="utf-8") as fh:
+        raw_sql = fh.read()
+    cleaned = strip_comments_and_strings(raw_sql)
+
+    # 2. Bare TIMESTAMP check (must use TIMESTAMPTZ or TIMESTAMP WITH TIME ZONE).
+    for m in TIMESTAMP_RE.finditer(cleaned):
+        qual = m.group(1) or ""
+        norm_qual = " ".join(qual.upper().split())
+        if norm_qual != "WITH TIME ZONE":
+            line = cleaned.count("\n", 0, m.start()) + 1
+            errors.append(
+                f"migrations/{fname}:{line}: bare TIMESTAMP found — use TIMESTAMPTZ (or TIMESTAMP WITH TIME ZONE)"
+            )
+
+    # 3. Guarded DROP (IF EXISTS) check.
+    for m in DROP_RE.finditer(cleaned):
+        after = cleaned[m.end():]
+        if not re.match(r"\s+IF\s+EXISTS\b", after, re.IGNORECASE):
+            line = cleaned.count("\n", 0, m.start()) + 1
+            kind = " ".join(m.group(1).upper().split())
+            errors.append(
+                f"migrations/{fname}:{line}: unguarded DROP {kind} — add IF EXISTS (e.g. DROP {kind} IF EXISTS ...)"
+            )
+
+    # 4. Collect foreign keys and covering indexes across statements.
+    for stmt in cleaned.split(";"):
+        stmt = stmt.strip()
+        if not stmt:
+            continue
+
+        m_ct = CREATE_TABLE_RE.search(stmt)
+        if m_ct:
+            table = norm_ident(m_ct.group(1))
+            open_idx = m_ct.end() - 1
+            body, _ = extract_balanced_parens(stmt, open_idx)
+            if body is not None:
+                for item in split_top_level(body, ","):
+                    item = item.strip()
+                    if not item:
+                        continue
+                    m_fk = TABLE_FK_RE.match(item)
+                    if m_fk:
+                        cols = parse_col_list(m_fk.group(1))
+                        if cols:
+                            foreign_keys.append((fname, table, cols))
+                        continue
+                    m_pk = TABLE_PK_UNIQ_RE.match(item)
+                    if m_pk:
+                        add_index(table, parse_col_list(m_pk.group(1)))
+                        continue
+                    if SKIP_TABLE_ITEM_RE.match(item):
+                        continue
+                    m_col = re.match(r'^(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))\s+', item)
+                    if m_col:
+                        col = (m_col.group(1) or m_col.group(2) or m_col.group(3)).lower()
+                        if re.search(r"\bPRIMARY\s+KEY\b|\bUNIQUE\b", item, re.IGNORECASE):
+                            add_index(table, (col,))
+                        if re.search(r"\bREFERENCES\b", item, re.IGNORECASE):
+                            foreign_keys.append((fname, table, (col,)))
+            continue
+
+        m_ci = CREATE_INDEX_RE.search(stmt)
+        if m_ci:
+            table = norm_ident(m_ci.group(1))
+            open_idx = m_ci.end() - 1
+            cols_raw, _ = extract_balanced_parens(stmt, open_idx)
+            if cols_raw is not None:
+                add_index(table, parse_col_list(cols_raw))
+            continue
+
+        m_at = ALTER_TABLE_RE.search(stmt)
+        if m_at:
+            table = norm_ident(m_at.group(1))
+            rest = m_at.group(2)
+            for m_af in re.finditer(
+                r"\bADD\s+(?:CONSTRAINT\s+\S+\s+)?FOREIGN\s+KEY\s*\(([^)]+)\)\s*REFERENCES\b",
+                rest,
+                re.IGNORECASE,
+            ):
+                cols = parse_col_list(m_af.group(1))
+                if cols:
+                    foreign_keys.append((fname, table, cols))
+            for m_ap in re.finditer(
+                r"\bADD\s+(?:CONSTRAINT\s+\S+\s+)?(?:PRIMARY\s+KEY|UNIQUE)\s*\(([^)]+)\)",
+                rest,
+                re.IGNORECASE,
+            ):
+                add_index(table, parse_col_list(m_ap.group(1)))
+            for m_ac in re.finditer(
+                r'\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:"([^"]+)"|`([^`]+)`|([A-Za-z_][A-Za-z0-9_$]*))\s+([^,;]+)',
+                rest,
+                re.IGNORECASE,
+            ):
+                col = (m_ac.group(1) or m_ac.group(2) or m_ac.group(3)).lower()
+                defn = m_ac.group(4)
+                if re.search(r"\bPRIMARY\s+KEY\b|\bUNIQUE\b", defn, re.IGNORECASE):
+                    add_index(table, (col,))
+                if re.search(r"\bREFERENCES\b", defn, re.IGNORECASE):
+                    foreign_keys.append((fname, table, (col,)))
+
+for fname, table, fk_cols in foreign_keys:
+    idxs = indexed_prefixes.get(table, [])
+    covered = any(len(idx) >= len(fk_cols) and idx[:len(fk_cols)] == fk_cols for idx in idxs)
+    if not covered:
+        col_list = ", ".join(fk_cols)
+        idx_name = f"idx_{table}_{'_'.join(fk_cols)}"
+        errors.append(
+            f"migrations/{fname}: unindexed foreign key on {table}({col_list}) — "
+            f"add CREATE INDEX {idx_name} ON {table} ({col_list});"
+        )
+
+if errors:
+    for err in errors:
+        print(f"sql-migrations jig: {err}")
+    sys.exit(1)
+
+sys.exit(0)
+PYEOF
+  exit $?
+fi
+
+echo "sql-migrations jig: missing required runtime (python3) — install python3 to lint migrations/*.sql"
+exit 2

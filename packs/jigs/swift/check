@@ -1,0 +1,99 @@
+#!/bin/sh
+# Swift jig check [--mode fast|full] [--base <sha>] <dir>
+# Exit codes: 0 = pass, 1 = build/test failure, 2 = missing tool or invalid args.
+set -u
+
+base=""
+mode="${SWARM_CHECK_MODE:-full}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --base)
+      if [ "$#" -lt 2 ]; then
+        echo "usage: check [--mode fast|full] [--base <sha>] <dir>"
+        exit 2
+      fi
+      base="$2"
+      shift 2
+      ;;
+    --base=*)
+      base="${1#--base=}"
+      shift
+      ;;
+    --mode)
+      if [ "$#" -lt 2 ]; then
+        echo "usage: check [--mode fast|full] [--base <sha>] <dir>"
+        exit 2
+      fi
+      mode="$2"
+      shift 2
+      ;;
+    --mode=*)
+      mode="${1#--mode=}"
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      echo "swift jig: unknown option '$1' (usage: check [--mode fast|full] [--base <sha>] <dir>)"
+      exit 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+case "$mode" in
+  fast|full) ;;
+  *)
+    echo "swift jig: invalid --mode '$mode' (expected 'fast' or 'full')"
+    exit 2
+    ;;
+esac
+
+dir="${1:-.}"
+if [ ! -d "$dir" ]; then
+  echo "swift jig: target directory '$dir' does not exist"
+  exit 2
+fi
+dir=$(cd "$dir" && pwd)
+
+if [ -n "$base" ]; then
+  if ! git -C "$dir" rev-parse --verify "${base}^{commit}" >/dev/null 2>&1; then
+    echo "swift jig: --base '$base' does not resolve"
+    exit 2
+  fi
+fi
+
+if ! command -v swift >/dev/null 2>&1; then
+  echo "swift jig: missing required tool 'swift' — install the Swift toolchain or Xcode Command Line Tools"
+  exit 2
+fi
+
+pkg_dir=""
+if [ -f "$dir/Package.swift" ]; then
+  pkg_dir="$dir"
+elif [ -f "$dir/ios/Package.swift" ]; then
+  pkg_dir="$dir/ios"
+else
+  echo "swift jig: no Package.swift found at '$dir/Package.swift' or '$dir/ios/Package.swift'"
+  exit 2
+fi
+
+if [ "$mode" = "fast" ]; then
+  if ! out=$(cd "$pkg_dir" && swift build 2>&1 </dev/null); then
+    echo "swift jig: swift build failed in '$pkg_dir':"
+    printf '%s\n' "$out" | tail -n 40
+    exit 1
+  fi
+else
+  if ! out=$(cd "$pkg_dir" && swift test 2>&1 </dev/null); then
+    echo "swift jig: swift test failed in '$pkg_dir':"
+    printf '%s\n' "$out" | tail -n 40
+    exit 1
+  fi
+fi
+
+exit 0

@@ -1,0 +1,560 @@
+#!/bin/sh
+# OpenAPI jig check [--mode fast|full] [--base <sha>] <dir>
+# Exit codes: 0 = pass, 1 = spec/contract failure, 2 = missing tool or invalid args.
+set -u
+
+base=""
+mode="${SWARM_CHECK_MODE:-full}"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --base)
+      if [ "$#" -lt 2 ]; then
+        echo "usage: check [--mode fast|full] [--base <sha>] <dir>"
+        exit 2
+      fi
+      base="$2"
+      shift 2
+      ;;
+    --base=*)
+      base="${1#--base=}"
+      shift
+      ;;
+    --mode)
+      if [ "$#" -lt 2 ]; then
+        echo "usage: check [--mode fast|full] [--base <sha>] <dir>"
+        exit 2
+      fi
+      mode="$2"
+      shift 2
+      ;;
+    --mode=*)
+      mode="${1#--mode=}"
+      shift
+      ;;
+    --)
+      shift
+      break
+      ;;
+    -*)
+      echo "openapi jig: unknown option '$1' (usage: check [--mode fast|full] [--base <sha>] <dir>)"
+      exit 2
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+
+case "$mode" in
+  fast|full) ;;
+  *)
+    echo "openapi jig: invalid --mode '$mode' (expected 'fast' or 'full')"
+    exit 2
+    ;;
+esac
+
+dir="${1:-.}"
+if [ ! -d "$dir" ]; then
+  echo "openapi jig: target directory '$dir' does not exist"
+  exit 2
+fi
+dir=$(cd "$dir" && pwd)
+
+if [ -n "$base" ]; then
+  if ! git -C "$dir" rev-parse --verify "${base}^{commit}" >/dev/null 2>&1; then
+    echo "openapi jig: --base '$base' does not resolve"
+    exit 2
+  fi
+fi
+
+py_bin=""
+if command -v python3 >/dev/null 2>&1; then
+  py_bin="python3"
+elif command -v python >/dev/null 2>&1 && python -c 'import sys; sys.exit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+  py_bin="python"
+fi
+
+if [ -n "$py_bin" ]; then
+  "$py_bin" - "$dir" "$mode" "$base" <<'PYEOF'
+import json
+import os
+import re
+import subprocess
+import sys
+from urllib.parse import unquote
+
+root_dir = sys.argv[1]
+mode = sys.argv[2]
+base_sha = sys.argv[3]
+
+EXCLUDE_DIRS = {
+    ".git", "node_modules", "target", ".venv", "venv",
+    "dist", "build", ".swarm", ".next", ".turbo", "__pycache__",
+}
+HTTP_METHODS = {"get", "put", "post", "delete", "options", "head", "patch", "trace"}
+SEMVER_3_RE = re.compile(r"^3\.\d+\.\d+([+-].+)?$")
+
+
+def is_openapi_filename(name):
+    low = name.lower()
+    if not low.endswith(".json"):
+        return False
+    return (
+        low == "openapi.json"
+        or low.startswith("openapi.")
+        or low.startswith("openapi-")
+        or low.startswith("openapi_")
+        or low == "swagger.json"
+        or low.startswith("swagger.")
+        or low.startswith("swagger-")
+        or low.startswith("swagger_")
+    )
+
+
+def discover_specs(base_dir):
+    found = []
+    for cur, dirs, files in os.walk(base_dir):
+        dirs[:] = sorted(d for d in dirs if d not in EXCLUDE_DIRS)
+        for fname in sorted(files):
+            if is_openapi_filename(fname):
+                full = os.path.join(cur, fname)
+                rel = os.path.relpath(full, base_dir).replace(os.sep, "/")
+                found.append((rel, full))
+    return found
+
+
+def resolve_local_ref(doc, ref):
+    if ref == "#":
+        return True, doc
+    if not ref.startswith("#/"):
+        return False, None
+    cur = doc
+    for raw_tok in ref[2:].split("/"):
+        tok = unquote(raw_tok).replace("~1", "/").replace("~0", "~")
+        if isinstance(cur, dict):
+            if tok not in cur:
+                return False, None
+            cur = cur[tok]
+        elif isinstance(cur, list):
+            if not tok.isdigit():
+                return False, None
+            idx = int(tok)
+            if idx < 0 or idx >= len(cur):
+                return False, None
+            cur = cur[idx]
+        else:
+            return False, None
+    return True, cur
+
+
+def check_refs(doc, node, loc, rel, errors):
+    if isinstance(node, dict):
+        if "$ref" in node:
+            ref = node["$ref"]
+            if isinstance(ref, str) and ref.startswith("#"):
+                ok, _ = resolve_local_ref(doc, ref)
+                if not ok:
+                    errors.append(
+                        f"{rel}: broken local $ref '{ref}' at {loc} — define the referenced component or fix the $ref target"
+                    )
+        for k, v in node.items():
+            check_refs(doc, v, f"{loc}.{k}" if loc else str(k), rel, errors)
+    elif isinstance(node, list):
+        for i, item in enumerate(node):
+            check_refs(doc, item, f"{loc}[{i}]", rel, errors)
+
+
+def is_typed_schema(schema):
+    if not isinstance(schema, dict) or not schema:
+        return False
+    schema_keys = (
+        "type", "$ref", "oneOf", "anyOf", "allOf",
+        "properties", "items", "enum", "const", "additionalProperties",
+    )
+    return any(k in schema for k in schema_keys)
+
+
+def validate_spec(rel, full_path, errors):
+    try:
+        with open(full_path, "r", encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except Exception as exc:
+        errors.append(f"{rel}: invalid JSON ({exc}) — fix JSON syntax before continuing")
+        return None
+
+    if not isinstance(doc, dict):
+        errors.append(f"{rel}: root OpenAPI document must be a JSON object")
+        return None
+
+    is_oas3 = False
+    if "openapi" in doc:
+        ver = doc["openapi"]
+        if not isinstance(ver, str) or not SEMVER_3_RE.match(ver):
+            errors.append(
+                f"{rel}: invalid 'openapi' version {ver!r} (expected 3.x.y) — set a valid OpenAPI 3.x version"
+            )
+        else:
+            is_oas3 = True
+    elif "swagger" in doc:
+        ver = doc["swagger"]
+        if ver != "2.0":
+            errors.append(
+                f"{rel}: invalid 'swagger' version {ver!r} (expected '2.0') — upgrade to OpenAPI 3.x or set '2.0'"
+            )
+    else:
+        errors.append(
+            f"{rel}: missing required 'openapi' version field — add '\"openapi\": \"3.0.3\"' (or 3.1.0)"
+        )
+
+    check_refs(doc, doc, "", rel, errors)
+
+    paths = doc.get("paths")
+    if paths is not None and not isinstance(paths, dict):
+        errors.append(f"{rel}: 'paths' must be a JSON object")
+        return doc
+
+    seen_op_ids = {}
+    if isinstance(paths, dict):
+        for path_key, path_item in paths.items():
+            if not isinstance(path_item, dict):
+                errors.append(f"{rel}: path '{path_key}' must map to a JSON object")
+                continue
+            for method, op in path_item.items():
+                m_low = method.lower()
+                if m_low not in HTTP_METHODS or not isinstance(op, dict):
+                    continue
+                if "operationId" in op:
+                    op_id = op["operationId"]
+                    if not isinstance(op_id, str) or not op_id.strip():
+                        errors.append(
+                            f"{rel}: {m_low.upper()} {path_key} has empty/non-string operationId — assign a unique string"
+                        )
+                    elif op_id in seen_op_ids:
+                        prev_m, prev_p = seen_op_ids[op_id]
+                        errors.append(
+                            f"{rel}: duplicate operationId '{op_id}' on {m_low.upper()} {path_key} "
+                            f"(already defined on {prev_m.upper()} {prev_p}) — make each operationId unique"
+                        )
+                    else:
+                        seen_op_ids[op_id] = (m_low, path_key)
+
+                responses = op.get("responses")
+                if not isinstance(responses, dict) or not responses:
+                    errors.append(
+                        f"{rel}: {m_low.upper()} {path_key} is missing 'responses' — define typed response objects"
+                    )
+                    continue
+                for status_code, resp_raw in responses.items():
+                    resp = resp_raw
+                    if isinstance(resp, dict) and "$ref" in resp and isinstance(resp["$ref"], str):
+                        ok, resolved = resolve_local_ref(doc, resp["$ref"])
+                        if not ok:
+                            continue
+                        resp = resolved
+                    if not isinstance(resp, dict):
+                        errors.append(
+                            f"{rel}: response {status_code} on {m_low.upper()} {path_key} must be an object"
+                        )
+                        continue
+                    sc = str(status_code).upper()
+                    if sc.startswith("2") and sc not in ("204", "205"):
+                        if is_oas3 or "openapi" in doc:
+                            content = resp.get("content")
+                            if not isinstance(content, dict) or not content:
+                                errors.append(
+                                    f"{rel}: untyped response {status_code} on {m_low.upper()} {path_key} "
+                                    f"(missing 'content.<media-type>.schema') — add a typed response schema"
+                                )
+                            else:
+                                for media_type, media_obj in content.items():
+                                    schema = media_obj.get("schema") if isinstance(media_obj, dict) else None
+                                    if not is_typed_schema(schema):
+                                        errors.append(
+                                            f"{rel}: untyped response {status_code} ({media_type}) on "
+                                            f"{m_low.upper()} {path_key} — add a typed 'schema' definition"
+                                        )
+                        else:
+                            if not is_typed_schema(resp.get("schema")):
+                                errors.append(
+                                    f"{rel}: untyped response {status_code} on {m_low.upper()} {path_key} "
+                                    f"(missing 'schema') — add a typed response schema"
+                                )
+    return doc
+
+
+def check_breaking_vs_base(rel, cur_doc, errors):
+    proc = subprocess.run(
+        ["git", "-C", root_dir, "show", f"{base_sha}:{rel}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return
+    try:
+        base_doc = json.loads(proc.stdout)
+    except Exception:
+        return
+    if not isinstance(base_doc, dict):
+        return
+    base_paths = base_doc.get("paths")
+    if not isinstance(base_paths, dict):
+        return
+    cur_paths = cur_doc.get("paths") if isinstance(cur_doc, dict) and isinstance(cur_doc.get("paths"), dict) else {}
+    for b_path, b_item in base_paths.items():
+        if b_path not in cur_paths:
+            errors.append(
+                f"{rel}: breaking change vs {base_sha}: removed path '{b_path}' — restore '{b_path}' or version the API"
+            )
+            continue
+        if not isinstance(b_item, dict):
+            continue
+        cur_item = cur_paths.get(b_path)
+        cur_methods = {k.lower() for k in cur_item.keys()} if isinstance(cur_item, dict) else set()
+        for b_method in b_item.keys():
+            bm = b_method.lower()
+            if bm in HTTP_METHODS and bm not in cur_methods:
+                errors.append(
+                    f"{rel}: breaking change vs {base_sha}: removed method {bm.upper()} on '{b_path}' — "
+                    f"restore {bm.upper()} {b_path} or version the API"
+                )
+
+
+errors = []
+specs = discover_specs(root_dir)
+spec_rels = {rel for rel, _ in specs}
+
+for rel, full in specs:
+    doc = validate_spec(rel, full, errors)
+    if base_sha and doc is not None:
+        check_breaking_vs_base(rel, doc, errors)
+
+if base_sha:
+    diff_proc = subprocess.run(
+        ["git", "-C", root_dir, "diff", "--name-only", "--diff-filter=D", base_sha],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if diff_proc.returncode == 0:
+        for deleted in diff_proc.stdout.splitlines():
+            deleted = deleted.strip()
+            if deleted and deleted not in spec_rels and is_openapi_filename(os.path.basename(deleted)):
+                errors.append(
+                    f"{deleted}: breaking change vs {base_sha}: OpenAPI spec file was deleted — restore or deprecate explicitly"
+                )
+
+if errors:
+    for err in errors:
+        print(f"openapi jig: {err}")
+    sys.exit(1)
+
+sys.exit(0)
+PYEOF
+  exit $?
+fi
+
+if command -v node >/dev/null 2>&1; then
+  node - "$dir" "$mode" "$base" <<'JSEOF'
+const fs = require("fs");
+const path = require("path");
+const { spawnSync } = require("child_process");
+
+const rootDir = process.argv[2];
+const baseSha = process.argv[4] || "";
+const EXCLUDE = new Set([
+  ".git", "node_modules", "target", ".venv", "venv",
+  "dist", "build", ".swarm", ".next", ".turbo", "__pycache__",
+]);
+const HTTP_METHODS = new Set(["get", "put", "post", "delete", "options", "head", "patch", "trace"]);
+const SEMVER_3 = /^3\.\d+\.\d+([+-].+)?$/;
+
+function isOpenApiFile(name) {
+  const low = name.toLowerCase();
+  if (!low.endsWith(".json")) return false;
+  return (
+    low === "openapi.json" ||
+    low.startsWith("openapi.") ||
+    low.startsWith("openapi-") ||
+    low.startsWith("openapi_") ||
+    low === "swagger.json" ||
+    low.startsWith("swagger.") ||
+    low.startsWith("swagger-") ||
+    low.startsWith("swagger_")
+  );
+}
+
+function discover(dir, out = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    if (entry.isDirectory()) {
+      if (!EXCLUDE.has(entry.name)) discover(path.join(dir, entry.name), out);
+    } else if (entry.isFile() && isOpenApiFile(entry.name)) {
+      const full = path.join(dir, entry.name);
+      const rel = path.relative(rootDir, full).split(path.sep).join("/");
+      out.push([rel, full]);
+    }
+  }
+  return out;
+}
+
+function resolveRef(doc, ref) {
+  if (ref === "#") return [true, doc];
+  if (!ref.startsWith("#/")) return [false, null];
+  let cur = doc;
+  for (const raw of ref.slice(2).split("/")) {
+    let tok = raw;
+    try { tok = decodeURIComponent(raw); } catch (_) {}
+    tok = tok.replace(/~1/g, "/").replace(/~0/g, "~");
+    if (Array.isArray(cur)) {
+      const idx = Number(tok);
+      if (!Number.isInteger(idx) || idx < 0 || idx >= cur.length) return [false, null];
+      cur = cur[idx];
+    } else if (cur && typeof cur === "object") {
+      if (!Object.prototype.hasOwnProperty.call(cur, tok)) return [false, null];
+      cur = cur[tok];
+    } else {
+      return [false, null];
+    }
+  }
+  return [true, cur];
+}
+
+function checkRefs(doc, node, loc, rel, errors) {
+  if (Array.isArray(node)) {
+    node.forEach((item, i) => checkRefs(doc, item, `${loc}[${i}]`, rel, errors));
+  } else if (node && typeof node === "object") {
+    if (typeof node.$ref === "string" && node.$ref.startsWith("#")) {
+      const [ok] = resolveRef(doc, node.$ref);
+      if (!ok) {
+        errors.push(`${rel}: broken local $ref '${node.$ref}' at ${loc} — define the referenced component or fix the $ref target`);
+      }
+    }
+    for (const [k, v] of Object.entries(node)) {
+      checkRefs(doc, v, loc ? `${loc}.${k}` : k, rel, errors);
+    }
+  }
+}
+
+function isTypedSchema(schema) {
+  if (!schema || typeof schema !== "object" || Array.isArray(schema)) return false;
+  const keys = ["type", "$ref", "oneOf", "anyOf", "allOf", "properties", "items", "enum", "const", "additionalProperties"];
+  return keys.some((k) => Object.prototype.hasOwnProperty.call(schema, k));
+}
+
+const errors = [];
+const specs = discover(rootDir);
+
+for (const [rel, full] of specs) {
+  let doc;
+  try {
+    doc = JSON.parse(fs.readFileSync(full, "utf8"));
+  } catch (err) {
+    errors.push(`${rel}: invalid JSON (${err.message}) — fix JSON syntax before continuing`);
+    continue;
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    errors.push(`${rel}: root OpenAPI document must be a JSON object`);
+    continue;
+  }
+  let isOas3 = false;
+  if (Object.prototype.hasOwnProperty.call(doc, "openapi")) {
+    if (typeof doc.openapi !== "string" || !SEMVER_3.test(doc.openapi)) {
+      errors.push(`${rel}: invalid 'openapi' version ${JSON.stringify(doc.openapi)} (expected 3.x.y)`);
+    } else {
+      isOas3 = true;
+    }
+  } else if (Object.prototype.hasOwnProperty.call(doc, "swagger")) {
+    if (doc.swagger !== "2.0") errors.push(`${rel}: invalid 'swagger' version ${JSON.stringify(doc.swagger)}`);
+  } else {
+    errors.push(`${rel}: missing required 'openapi' version field — add '"openapi": "3.0.3"'`);
+  }
+
+  checkRefs(doc, doc, "", rel, errors);
+
+  const seenOpIds = new Map();
+  if (doc.paths && typeof doc.paths === "object" && !Array.isArray(doc.paths)) {
+    for (const [pathKey, pathItem] of Object.entries(doc.paths)) {
+      if (!pathItem || typeof pathItem !== "object") continue;
+      for (const [method, op] of Object.entries(pathItem)) {
+        const mLow = method.toLowerCase();
+        if (!HTTP_METHODS.has(mLow) || !op || typeof op !== "object") continue;
+        if (Object.prototype.hasOwnProperty.call(op, "operationId")) {
+          if (typeof op.operationId !== "string" || !op.operationId.trim()) {
+            errors.push(`${rel}: ${mLow.toUpperCase()} ${pathKey} has empty/non-string operationId`);
+          } else if (seenOpIds.has(op.operationId)) {
+            const [pm, pp] = seenOpIds.get(op.operationId);
+            errors.push(`${rel}: duplicate operationId '${op.operationId}' on ${mLow.toUpperCase()} ${pathKey} (already defined on ${pm.toUpperCase()} ${pp})`);
+          } else {
+            seenOpIds.set(op.operationId, [mLow, pathKey]);
+          }
+        }
+        if (!op.responses || typeof op.responses !== "object") {
+          errors.push(`${rel}: ${mLow.toUpperCase()} ${pathKey} is missing 'responses'`);
+          continue;
+        }
+        for (const [statusCode, respRaw] of Object.entries(op.responses)) {
+          let resp = respRaw;
+          if (resp && typeof resp === "object" && typeof resp.$ref === "string") {
+            const [ok, resolved] = resolveRef(doc, resp.$ref);
+            if (!ok) continue;
+            resp = resolved;
+          }
+          if (!resp || typeof resp !== "object") continue;
+          const sc = String(statusCode).toUpperCase();
+          if (sc.startsWith("2") && sc !== "204" && sc !== "205") {
+            if (isOas3 || Object.prototype.hasOwnProperty.call(doc, "openapi")) {
+              if (!resp.content || typeof resp.content !== "object" || Object.keys(resp.content).length === 0) {
+                errors.push(`${rel}: untyped response ${statusCode} on ${mLow.toUpperCase()} ${pathKey} — add content.<media-type>.schema`);
+              } else {
+                for (const [mt, mObj] of Object.entries(resp.content)) {
+                  if (!isTypedSchema(mObj && mObj.schema)) {
+                    errors.push(`${rel}: untyped response ${statusCode} (${mt}) on ${mLow.toUpperCase()} ${pathKey} — add a typed schema`);
+                  }
+                }
+              }
+            } else if (!isTypedSchema(resp.schema)) {
+              errors.push(`${rel}: untyped response ${statusCode} on ${mLow.toUpperCase()} ${pathKey} — add a typed schema`);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (baseSha) {
+    const show = spawnSync("git", ["-C", rootDir, "show", `${baseSha}:${rel}`], { encoding: "utf8" });
+    if (show.status === 0) {
+      try {
+        const baseDoc = JSON.parse(show.stdout);
+        const basePaths = baseDoc && baseDoc.paths && typeof baseDoc.paths === "object" ? baseDoc.paths : {};
+        const curPaths = doc.paths && typeof doc.paths === "object" ? doc.paths : {};
+        for (const [bPath, bItem] of Object.entries(basePaths)) {
+          if (!Object.prototype.hasOwnProperty.call(curPaths, bPath)) {
+            errors.push(`${rel}: breaking change vs ${baseSha}: removed path '${bPath}' — restore '${bPath}' or version the API`);
+            continue;
+          }
+          if (!bItem || typeof bItem !== "object") continue;
+          const curMethods = new Set(Object.keys(curPaths[bPath] || {}).map((k) => k.toLowerCase()));
+          for (const bMethod of Object.keys(bItem)) {
+            const bm = bMethod.toLowerCase();
+            if (HTTP_METHODS.has(bm) && !curMethods.has(bm)) {
+              errors.push(`${rel}: breaking change vs ${baseSha}: removed method ${bm.toUpperCase()} on '${bPath}' — restore ${bm.toUpperCase()} ${bPath}`);
+            }
+          }
+        }
+      } catch (_) {}
+    }
+  }
+}
+
+if (errors.length > 0) {
+  for (const e of errors) console.log(`openapi jig: ${e}`);
+  process.exit(1);
+}
+process.exit(0);
+JSEOF
+  exit $?
+fi
+
+echo "openapi jig: missing required parser runtime (python3 or node); install python3 or node"
+exit 2
