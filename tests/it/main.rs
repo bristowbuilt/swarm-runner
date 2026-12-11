@@ -52,6 +52,7 @@ mod pdd_mechanic_ux;
 mod pdd_pstack_verification;
 mod pdd_release_update;
 mod pdd_remote_auth;
+mod pdd_role_discipline;
 mod pdd_secrets_auth;
 mod pdd_standalone_desktop;
 mod pdd_t1_card_lifecycle;
