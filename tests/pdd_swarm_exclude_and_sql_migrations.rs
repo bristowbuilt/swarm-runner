@@ -721,6 +721,52 @@ fn inv_t1_4_sql_migrations_alter_table_add_constraint_and_foreign_key() {
         text.contains("notes(reviewer_id)"),
         "expected unindexed FK diagnostic on notes(reviewer_id); output={text}"
     );
+
+    // 7. Keyword-prefixed column names and quoted keywords must NOT be skipped by table-level
+    //    ADD lookaheads (catches missing word boundaries or overly broad keyword exclusion).
+    for (dir_name, alter_stmt, expected_fk) in [
+        (
+            "col-fk-prefix-foreign",
+            "ALTER TABLE notes ADD foreign_user_id BIGINT REFERENCES users(id);",
+            "notes(foreign_user_id)",
+        ),
+        (
+            "col-fk-prefix-constraint",
+            "ALTER TABLE notes ADD COLUMN constraint_id BIGINT REFERENCES users(id);",
+            "notes(constraint_id)",
+        ),
+        (
+            "col-fk-quoted-foreign",
+            "ALTER TABLE notes ADD \"foreign\" BIGINT REFERENCES users(id);",
+            "notes(foreign)",
+        ),
+    ] {
+        let proj = tmp.path().join(dir_name);
+        write_file(
+            &proj,
+            "migrations/0001_init.sql",
+            &format!(
+                "CREATE TABLE users (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL);\n\
+                 CREATE TABLE notes (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMPTZ NOT NULL);\n\
+                 {alter_stmt}\n"
+            ),
+        );
+        let out = Command::new(&script)
+            .args(["--mode", "full"])
+            .arg(&proj)
+            .output()
+            .expect("run keyword-prefix/quoted col fk");
+        let text = combined_output(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "unindexed '{alter_stmt}' must exit 1; output={text}"
+        );
+        assert!(
+            text.contains(expected_fk),
+            "expected unindexed FK diagnostic naming {expected_fk} for '{alter_stmt}'; output={text}"
+        );
+    }
 }
 
 // ===========================================================================
@@ -992,5 +1038,86 @@ fn inv_t1_5_sql_migrations_base_scoping_and_cross_migration_context() {
         Some(0),
         "unchanged historical duplicate prefix in baseline must not fail clean new migration under --base; output={}",
         combined_output(&hist_out)
+    );
+
+    // 10. Monorepo subdirectory target (`R/app` with `R/app/migrations/`):
+    //     `git -C R/app diff --name-only <base> -- migrations/` reports repo-root-relative
+    //     `app/migrations/...` whereas `git -C R/app ls-files --others` reports `migrations/...`.
+    //     Both tracked and untracked changes under `R/app/migrations/` must be linted while
+    //     unchanged baseline violations in `R/app/migrations/` remain ignored.
+    let mono_repo = tmp.path().join("mig-monorepo");
+    let mono_app = mono_repo.join("app");
+    fs::create_dir_all(&mono_app).expect("mkdir mig-monorepo/app");
+    init_git_repo(&mono_repo);
+    write_file(
+        &mono_repo,
+        "app/migrations/0001_sub_baseline.sql",
+        "CREATE TABLE sub_users (id BIGSERIAL PRIMARY KEY, created_at TIMESTAMP NOT NULL);\n",
+    );
+    let mono_base = git_commit_all(&mono_repo, "monorepo subdirectory baseline");
+
+    let mono_unchanged = Command::new(&script)
+        .args(["--mode", "full", "--base", &mono_base])
+        .arg(&mono_app)
+        .output()
+        .expect("run monorepo unchanged");
+    assert_eq!(
+        mono_unchanged.status.code(),
+        Some(0),
+        "unchanged baseline violation in subdirectory target R/app must be ignored under --base; output={}",
+        combined_output(&mono_unchanged)
+    );
+
+    write_file(
+        &mono_repo,
+        "app/migrations/0002_sub_tracked_drop.sql",
+        "DROP TABLE legacy_sub_tmp;\n",
+    );
+    let _mono_tracked = git_commit_all(&mono_repo, "add tracked bad migration in app/");
+
+    let mono_tracked_out = Command::new(&script)
+        .args(["--mode", "full", "--base", &mono_base])
+        .arg(&mono_app)
+        .output()
+        .expect("run monorepo tracked bad");
+    let mono_tracked_text = combined_output(&mono_tracked_out);
+    assert_eq!(
+        mono_tracked_out.status.code(),
+        Some(1),
+        "tracked bad migration in subdirectory target R/app must exit 1 under --base; output={mono_tracked_text}"
+    );
+    assert!(
+        mono_tracked_text.contains("0002_sub_tracked_drop.sql"),
+        "output must name tracked subdirectory migration 0002_sub_tracked_drop.sql; output={mono_tracked_text}"
+    );
+    assert!(
+        !mono_tracked_text.contains("0001_sub_baseline.sql"),
+        "output must NOT report unchanged baseline violation in R/app; output={mono_tracked_text}"
+    );
+
+    write_file(
+        &mono_repo,
+        "app/migrations/0003_sub_untracked_ts.sql",
+        "CREATE TABLE sub_events (id BIGSERIAL PRIMARY KEY, seen_at TIMESTAMP NOT NULL);\n",
+    );
+    let mono_both_out = Command::new(&script)
+        .args(["--mode", "full", "--base", &mono_base])
+        .arg(&mono_app)
+        .output()
+        .expect("run monorepo tracked+untracked bad");
+    let mono_both_text = combined_output(&mono_both_out);
+    assert_eq!(
+        mono_both_out.status.code(),
+        Some(1),
+        "tracked + untracked bad migrations in subdirectory target R/app must exit 1; output={mono_both_text}"
+    );
+    assert!(
+        mono_both_text.contains("0002_sub_tracked_drop.sql")
+            && mono_both_text.contains("0003_sub_untracked_ts.sql"),
+        "output must name both tracked and untracked subdirectory migrations; output={mono_both_text}"
+    );
+    assert!(
+        !mono_both_text.contains("0001_sub_baseline.sql"),
+        "output must NOT report unchanged baseline violation in R/app; output={mono_both_text}"
     );
 }
