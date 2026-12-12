@@ -53,9 +53,10 @@ fn inv_33_b1_completion_gate_blocks_unstarted_added_ticket() {
     let (repo, run_dir) = (tmp.path().join("repo-b1"), tmp.path().join("run-b1"));
     init_git_repo(&repo);
 
+    let mut models = ModelsConfig::default();
+    models.council.enabled = false;
     let (broker, _) =
-        SwarmBroker::open_in_memory_with_models_config(repo, run_dir, ModelsConfig::default())
-            .expect("open broker");
+        SwarmBroker::open_in_memory_with_models_config(repo, run_dir, models).expect("open broker");
     broker
         .set_workflow_mode(WorkflowMode::QuickFix)
         .expect("mode");
