@@ -67,6 +67,7 @@ use swarm_runner::core::council::{
     is_council_judge_path_allowed, resolve_council_trigger, select_council_judges,
     validate_anonymized_appeal_text, validate_appeal_bullets,
 };
+use swarm_runner::core::pdd::{InvariantSignOff, PddSpec, SignOffMode};
 use swarm_runner::core::providers::{
     FailoverConfig, ModelFamily, ModelsConfig, ProviderId, RoleModelTarget, classify_model_family,
 };
@@ -185,6 +186,25 @@ fn commit_all(dir: &Path, msg: &str) -> String {
     run_git(&["rev-parse", "HEAD"])
 }
 
+fn locked_standard_spec(spec_id: &str) -> PddSpec {
+    let author = MemberName::parse_any("spec-author").unwrap();
+    let mut spec = PddSpec::new(
+        spec_id.to_owned(),
+        ProofTier::Standard,
+        author,
+        vec!["council invariants".to_owned()],
+        vec!["tests/pdd_council_engine.rs".to_owned()],
+    );
+    spec.record_sign_off(InvariantSignOff {
+        mode: SignOffMode::Autonomous,
+        approver: "reviewer".to_owned(),
+        approved_at_utc: "2026-12-12T00:00:00Z".to_owned(),
+    })
+    .unwrap();
+    spec.lock("abc1234".to_owned()).unwrap();
+    spec
+}
+
 fn passing_hard_gates_ledger(head: &str) -> VerificationLedger {
     let mut ledger = VerificationLedger::default();
     let qa = MemberName::parse_any("qa").unwrap();
@@ -192,7 +212,7 @@ fn passing_hard_gates_ledger(head: &str) -> VerificationLedger {
     ledger.record(ProofRecord {
         kind: ProofKind::FullCheck,
         commit_sha: Some(head.to_owned()),
-        runner: qa,
+        runner: qa.clone(),
         runner_role: RoleId::Qa,
         passed: true,
         summary: "full check passed".to_owned(),
@@ -201,6 +221,20 @@ fn passing_hard_gates_ledger(head: &str) -> VerificationLedger {
             mode: CheckMode::Full,
             clean_commit: true,
             on_repo_root: true,
+        },
+    });
+    ledger.record(ProofRecord {
+        kind: ProofKind::SpecTests,
+        commit_sha: Some(head.to_owned()),
+        runner: qa,
+        runner_role: RoleId::Qa,
+        passed: true,
+        summary: "spec tests passed".to_owned(),
+        recorded_at_utc: "2026-12-12T00:00:00Z".to_owned(),
+        detail: ProofDetail::SpecTests {
+            spec_id: "s-council".to_owned(),
+            target_member: None,
+            command: Some("cargo test --test pdd_council_engine".to_owned()),
         },
     });
     ledger.record(ProofRecord {
@@ -1132,6 +1166,7 @@ fn inv_c2_5_state_machine_clean_pass_and_baseline_proven_bypass_stage3() {
     }
 
     // Completion gate integration: passes when council_gate == AllowDone & Hard Gates pass.
+    let specs = [locked_standard_spec("s-council")];
     let ledger = passing_hard_gates_ledger(head);
     let gate_ok = evaluate_completion_gate(&CompletionGateContext {
         workflow_mode: WorkflowMode::Standard,
@@ -1141,7 +1176,7 @@ fn inv_c2_5_state_machine_clean_pass_and_baseline_proven_bypass_stage3() {
         has_builders: true,
         builders: &[],
         tickets: &[],
-        specs: &[],
+        specs: &specs,
         ledger: &ledger,
         frontend_ui_active: false,
         ui_files_changed: false,
@@ -1354,6 +1389,7 @@ fn inv_c2_5_appeal_targeted_to_raising_judge_and_bounded_fix_round_escalation() 
     }
 
     // Completion gate MUST block [done] while TriggerRemediation is active.
+    let specs = [locked_standard_spec("s-council")];
     let ledger = passing_hard_gates_ledger(head);
     let gate_blocked = evaluate_completion_gate(&CompletionGateContext {
         workflow_mode: WorkflowMode::Standard,
@@ -1363,7 +1399,7 @@ fn inv_c2_5_appeal_targeted_to_raising_judge_and_bounded_fix_round_escalation() 
         has_builders: true,
         builders: &[],
         tickets: &[],
-        specs: &[],
+        specs: &specs,
         ledger: &ledger,
         frontend_ui_active: false,
         ui_files_changed: false,
