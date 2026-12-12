@@ -4,6 +4,7 @@ use std::process::Command;
 use chrono::Utc;
 
 use crate::adapters::broker::{BrokerError, SwarmBroker};
+use crate::adapters::check_jobs::{CheckJobClaim, CheckJobError, CheckJobGuard};
 use crate::adapters::git;
 use crate::adapters::jigs::{
     CheckStatus, CheckSuiteReport, OwnershipFence, run_check_suite_with_fence_and_mode,
@@ -16,7 +17,17 @@ use crate::core::pdd::PddSpec;
 use crate::core::policy::{authorize_add_owned_paths, validate_owned_paths};
 use crate::core::types::{MemberName, RoleId};
 
-struct CheckPlan {
+impl From<CheckJobError> for BrokerError {
+    fn from(err: CheckJobError) -> Self {
+        match err {
+            CheckJobError::InvalidConfig(msg) => Self::Core(CoreError::InvalidConfig(msg)),
+            CheckJobError::Other(msg) => Self::CheckJob(msg),
+        }
+    }
+}
+
+pub(crate) struct CheckPlan {
+    pub(crate) effective_member: MemberName,
     target_dir: PathBuf,
     owned_paths: Vec<String>,
     stored_base_sha: Option<String>,
@@ -24,9 +35,13 @@ struct CheckPlan {
     specs: Vec<PddSpec>,
     commit: Option<String>,
     cache_key: Option<String>,
+    pub(crate) join_key: Option<String>,
     head: Option<String>,
     credited: CheckMode,
     on_repo_root: bool,
+    run_jigs: bool,
+    mode: CheckMode,
+    force: bool,
 }
 
 impl SwarmBroker {
@@ -107,6 +122,10 @@ impl SwarmBroker {
     /// `HEAD` commit already passed `full` checks in this run (with identical `run_jigs`, base SHA,
     /// owned paths, and locked PDD specs) returns the cached passing report immediately instead of
     /// re-running the entire test suite redundantly.
+    ///
+    /// Clean-commit (`!force`) checks also coordinate through [`Self::check_jobs`] so synchronous
+    /// callers (such as `record_signoff` -> `check_builder_commit`) join an in-flight MCP
+    /// `run_check` on the same commit and vice versa.
     pub fn run_checks_with_options(
         &self,
         actor: &MemberName,
@@ -116,23 +135,132 @@ impl SwarmBroker {
         mode: CheckMode,
         force: bool,
     ) -> Result<CheckSuiteReport, BrokerError> {
-        let plan = self.resolve_check_plan(actor, base_sha, run_jigs, target_member, mode)?;
+        let plan =
+            self.prepare_check_plan(actor, base_sha, run_jigs, target_member, mode, force)?;
 
-        if mode.is_full()
-            && !force
-            && let Some(cached) = plan
-                .cache_key
-                .as_deref()
-                .and_then(|k| self.cached_full_pass(k))
+        if let Some(cached) = self.try_cached_full_pass(actor, &plan) {
+            return Ok(cached);
+        }
+
+        let Some(join_key) = plan.join_key.as_deref() else {
+            return self.execute_check_plan_inner(actor, &plan, None);
+        };
+
+        match self
+            .check_jobs()
+            .join_or_start(actor, plan.effective_member.clone(), Some(join_key))
+            .map_err(BrokerError::LockPoisoned)?
         {
-            self.record_cached_check_outcome_if_changed(
-                actor,
+            CheckJobClaim::Joined { waiter, .. } => {
+                waiter.wait_blocking().map_err(BrokerError::from)
+            }
+            CheckJobClaim::Started { guard, .. } => {
+                self.execute_check_plan_with_guard(actor, &plan, guard)
+            }
+        }
+    }
+
+    /// Validates caller permissions, resolves the check target and clean-commit metadata once,
+    /// and computes the canonical deduplication `join_key` (or `None` when `force` or dirty tree).
+    pub(crate) fn prepare_check_plan(
+        &self,
+        actor: &MemberName,
+        base_sha: Option<&str>,
+        run_jigs: bool,
+        target_member: Option<&MemberName>,
+        mode: CheckMode,
+        force: bool,
+    ) -> Result<CheckPlan, BrokerError> {
+        self.resolve_check_plan(actor, base_sha, run_jigs, target_member, mode, force)
+    }
+
+    /// Returns a cached clean-commit full-check pass for `plan` when eligible (`mode == Full`,
+    /// `!force`), recording proof attribution for `actor`.
+    pub(crate) fn try_cached_full_pass(
+        &self,
+        actor: &MemberName,
+        plan: &CheckPlan,
+    ) -> Option<CheckSuiteReport> {
+        if !plan.mode.is_full() || plan.force {
+            return None;
+        }
+        let cached = plan
+            .cache_key
+            .as_deref()
+            .and_then(|k| self.cached_full_pass(k))?;
+        self.record_cached_check_outcome_if_changed(
+            actor,
+            true,
+            plan.head.as_deref(),
+            plan.credited,
+            true,
+            plan.on_repo_root,
+        );
+        Some(cached)
+    }
+
+    /// Executes a previously prepared [`CheckPlan`] under an owned [`CheckJobGuard`], re-checking
+    /// the clean-commit SQLite cache after claiming `Started`, crediting both `actor` and any
+    /// joined callers via [`Self::record_joined_check_outcome`], and finalizing `guard`.
+    pub(crate) fn execute_check_plan_with_guard(
+        &self,
+        actor: &MemberName,
+        plan: &CheckPlan,
+        guard: CheckJobGuard,
+    ) -> Result<CheckSuiteReport, BrokerError> {
+        self.execute_check_plan_inner(actor, plan, Some(guard))
+    }
+
+    fn complete_from_cached_full_pass(
+        &self,
+        actor: &MemberName,
+        plan: &CheckPlan,
+        guard: &mut Option<CheckJobGuard>,
+    ) -> Option<CheckSuiteReport> {
+        if guard.is_none() || !plan.mode.is_full() || plan.force {
+            return None;
+        }
+        let cached = plan
+            .cache_key
+            .as_deref()
+            .and_then(|k| self.cached_full_pass(k))?;
+        let joined_actors = guard
+            .as_mut()
+            .map(CheckJobGuard::finish_in_flight)
+            .unwrap_or_default();
+        self.record_cached_check_outcome_if_changed(
+            actor,
+            true,
+            plan.head.as_deref(),
+            plan.credited,
+            true,
+            plan.on_repo_root,
+        );
+        for joined in &joined_actors {
+            self.record_joined_check_outcome(
+                joined,
                 true,
                 plan.head.as_deref(),
                 plan.credited,
                 true,
                 plan.on_repo_root,
             );
+        }
+        if let Some(g) = guard.take() {
+            g.complete(Ok(cached.clone()));
+        }
+        Some(cached)
+    }
+
+    fn execute_check_plan_inner(
+        &self,
+        actor: &MemberName,
+        plan: &CheckPlan,
+        mut guard: Option<CheckJobGuard>,
+    ) -> Result<CheckSuiteReport, BrokerError> {
+        // After claiming `Started`, re-check the clean-commit SQLite cache to avoid a TOCTOU
+        // redundant run if another check populated the cache just before `join_or_start`.
+        if let Some(cached) = self.complete_from_cached_full_pass(actor, plan, &mut guard) {
             return Ok(cached);
         }
 
@@ -142,12 +270,12 @@ impl SwarmBroker {
             self.packs(),
             plan.eff_base.as_deref(),
             &plan.specs,
-            run_jigs,
+            plan.run_jigs,
             OwnershipFence {
                 owned_paths: &plan.owned_paths,
                 base_sha: plan.stored_base_sha.as_deref(),
             },
-            mode,
+            plan.mode,
         );
         let head_after = self.check_head(&plan.target_dir);
         if head_after != plan.head {
@@ -157,17 +285,24 @@ impl SwarmBroker {
                 let sha = sha.as_deref().unwrap_or("?");
                 sha.get(..8).unwrap_or(sha).to_owned()
             };
-            return Err(CoreError::InvalidConfig(format!(
+            let msg = format!(
                 "the commit in {} changed from {} to {} while the check ran, so its result was not recorded; run the check again once nothing is committing there",
                 plan.target_dir.display(),
                 short(&plan.head),
                 short(&head_after)
-            ))
-            .into());
+            );
+            if let Some(g) = guard {
+                g.complete(Err(CheckJobError::InvalidConfig(msg.clone())));
+            }
+            return Err(CoreError::InvalidConfig(msg).into());
         }
         let passed = report.status == CheckStatus::Pass;
         let still_clean =
             plan.commit.is_some() && self.clean_commit(&plan.target_dir) == plan.commit;
+        let joined_actors = guard
+            .as_mut()
+            .map(CheckJobGuard::finish_in_flight)
+            .unwrap_or_default();
         self.record_check_outcome(
             actor,
             passed,
@@ -176,41 +311,29 @@ impl SwarmBroker {
             still_clean,
             plan.on_repo_root,
         );
+        for joined in &joined_actors {
+            self.record_joined_check_outcome(
+                joined,
+                passed,
+                plan.head.as_deref(),
+                plan.credited,
+                still_clean,
+                plan.on_repo_root,
+            );
+        }
         if passed
-            && mode.is_full()
+            && plan.mode.is_full()
             && still_clean
             && let Some(key) = &plan.cache_key
             && let Ok(encoded) = serde_json::to_string(&report)
-            && let Ok(guard) = self.lock_store()
+            && let Ok(store_guard) = self.lock_store()
         {
-            let _ = guard.set_meta(key, &encoded);
+            let _ = store_guard.set_meta(key, &encoded);
+        }
+        if let Some(g) = guard {
+            g.complete(Ok(report.clone()));
         }
         Ok(report)
-    }
-
-    /// Validates caller permissions and computes a canonical deduplication key for an in-flight
-    /// MCP `run_check` job.
-    ///
-    /// Returns `Ok(None)` when deduplication must be disabled (`force == true` or a dirty working
-    /// tree where `clean_commit == None`), or `Ok(Some((join_key, target_dir, commit, credited)))`.
-    pub(crate) fn check_job_dedup_info(
-        &self,
-        actor: &MemberName,
-        base_sha: Option<&str>,
-        run_jigs: bool,
-        target_member: Option<&MemberName>,
-        mode: CheckMode,
-        force: bool,
-    ) -> Result<Option<(String, PathBuf, String, CheckMode)>, BrokerError> {
-        let plan = self.resolve_check_plan(actor, base_sha, run_jigs, target_member, mode)?;
-        if force {
-            return Ok(None);
-        }
-        let (Some(commit), Some(cache_key)) = (plan.commit, plan.cache_key) else {
-            return Ok(None);
-        };
-        let join_key = serde_json::to_string(&(&plan.target_dir, mode.as_str(), &cache_key))?;
-        Ok(Some((join_key, plan.target_dir, commit, plan.credited)))
     }
 
     /// Verifies that `actor` is allowed to inspect or wait on a check job targeting
@@ -229,22 +352,21 @@ impl SwarmBroker {
         authorize_cross_member_check(&guard, actor, effective_member)
     }
 
-    /// Records `FullCheck` proof attribution for a caller that joined an in-flight check job.
-    pub(crate) fn record_joined_check_outcome(
+    /// Records `FullCheck` proof attribution for a caller that joined an in-flight check job,
+    /// reusing the job's already-verified cleanliness and repository-root flags.
+    fn record_joined_check_outcome(
         &self,
         actor: &MemberName,
-        report: &CheckSuiteReport,
-        target_dir: &Path,
-        commit: &str,
+        passed: bool,
+        head: Option<&str>,
         credited: CheckMode,
+        still_clean: bool,
+        on_repo_root: bool,
     ) {
-        let passed = report.status == CheckStatus::Pass;
-        let still_clean = self.clean_commit(target_dir).as_deref() == Some(commit);
-        let on_repo_root = target_dir == self.repo_root();
         self.record_cached_check_outcome_if_changed(
             actor,
             passed,
-            Some(commit),
+            head,
             credited,
             still_clean,
             on_repo_root,
@@ -258,6 +380,7 @@ impl SwarmBroker {
         run_jigs: bool,
         target_member: Option<&MemberName>,
         mode: CheckMode,
+        force: bool,
     ) -> Result<CheckPlan, BrokerError> {
         // A passing check counts toward the completion gate; a scout is not an independent checker.
         self.refuse_scout(
@@ -265,10 +388,10 @@ impl SwarmBroker {
             "run_check",
             "a scout is read-only and cannot run or record checks; report what you found with write_notes",
         )?;
-        let effective_member = target_member.unwrap_or(actor);
-        let specs = specs_for_member(self.list_pdd_specs()?, effective_member);
+        let effective_member = target_member.unwrap_or(actor).clone();
+        let specs = specs_for_member(self.list_pdd_specs()?, &effective_member);
         let (target_dir, owned_paths, stored_base_sha) =
-            self.resolve_check_target(actor, effective_member)?;
+            self.resolve_check_target(actor, &effective_member)?;
         // A builder that rebased onto the root (as the merge queue asks after a conflict) carries
         // other tickets' merged commits. Its own work starts where its branch leaves the root's
         // history, not where it was first forked.
@@ -295,6 +418,13 @@ impl SwarmBroker {
                 &specs,
             )
         });
+        let join_key = if force {
+            None
+        } else if let (Some(_), Some(key)) = (&commit, &cache_key) {
+            Some(serde_json::to_string(&(&target_dir, mode.as_str(), key))?)
+        } else {
+            None
+        };
         let head = commit.clone().or_else(|| self.check_head(&target_dir));
         // A check that skipped the project's own checks is not a full check for the gate,
         // whatever mode it was asked for.
@@ -302,6 +432,7 @@ impl SwarmBroker {
         let on_repo_root = target_dir == self.repo_root();
 
         Ok(CheckPlan {
+            effective_member,
             target_dir,
             owned_paths,
             stored_base_sha,
@@ -309,9 +440,13 @@ impl SwarmBroker {
             specs,
             commit,
             cache_key,
+            join_key,
             head,
             credited,
             on_repo_root,
+            run_jigs,
+            mode,
+            force,
         })
     }
 

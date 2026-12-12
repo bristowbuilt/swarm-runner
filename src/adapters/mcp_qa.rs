@@ -1,14 +1,11 @@
-use std::collections::{BTreeSet, HashMap};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-use tokio::sync::watch;
 
-use crate::adapters::broker::{BrokerError, LegacyPddVerificationArgs, SwarmBroker};
+use crate::adapters::broker::{LegacyPddVerificationArgs, SwarmBroker};
+use crate::adapters::check_jobs::{CheckJobClaim, CheckJobOutcome, CheckJobWaiter};
 use crate::adapters::git;
-use crate::adapters::jigs::CheckSuiteReport;
 use crate::adapters::visual_qa::resolve_visual_qa_out_dir;
 use crate::adapters::visual_qa_interactive::{InteractiveQaOptions, run_interactive_qa};
 use crate::core::check_mode::CheckMode;
@@ -306,196 +303,6 @@ pub(super) fn run_visual_qa_tool_descriptor() -> Value {
 const DEFAULT_RUN_CHECK_WAIT_SECS: u64 = 90;
 const MIN_RUN_CHECK_WAIT_SECS: u64 = 1;
 const MAX_RUN_CHECK_WAIT_SECS: u64 = 120;
-const MAX_RETAINED_COMPLETED_JOBS: usize = 128;
-
-type CheckJobOutcome = Result<Value, String>;
-type CheckDedupInfo = (String, PathBuf, String, CheckMode);
-
-#[derive(Debug)]
-struct CheckJobEntry {
-    effective_member: MemberName,
-    origin_actor: MemberName,
-    participants: BTreeSet<MemberName>,
-    started_at: Instant,
-    completed_at: Option<Instant>,
-    rx: watch::Receiver<Option<CheckJobOutcome>>,
-}
-
-#[derive(Debug, Default)]
-struct CheckJobRegistryInner {
-    next_id: u64,
-    jobs: HashMap<String, CheckJobEntry>,
-    in_flight: HashMap<String, String>,
-}
-
-/// In-memory registry of background `run_check` jobs for bounded-wait MCP calls.
-#[derive(Debug, Default)]
-pub(super) struct CheckJobRegistry {
-    inner: Mutex<CheckJobRegistryInner>,
-}
-
-struct InFlightGuard {
-    registry: Arc<CheckJobRegistry>,
-    job_id: String,
-    join_key: Option<String>,
-    disarmed: bool,
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        if !self.disarmed {
-            let _ = self
-                .registry
-                .finish_in_flight(&self.job_id, self.join_key.as_deref());
-            self.registry.mark_completed(&self.job_id);
-        }
-    }
-}
-
-enum JobLookup {
-    Joined {
-        job_id: String,
-        started_at: Instant,
-        rx: watch::Receiver<Option<CheckJobOutcome>>,
-    },
-    Started {
-        job_id: String,
-        started_at: Instant,
-        rx: watch::Receiver<Option<CheckJobOutcome>>,
-        tx: watch::Sender<Option<CheckJobOutcome>>,
-    },
-}
-
-struct JobHandle {
-    effective_member: MemberName,
-    is_participant: bool,
-    started_at: Instant,
-    rx: watch::Receiver<Option<CheckJobOutcome>>,
-}
-
-impl CheckJobRegistry {
-    fn lock_inner(&self) -> Result<MutexGuard<'_, CheckJobRegistryInner>, String> {
-        self.inner
-            .lock()
-            .map_err(|err| format!("check job registry lock poisoned: {err}"))
-    }
-
-    fn lookup_job(&self, job_id: &str, actor: &MemberName) -> Result<JobHandle, String> {
-        let guard = self.lock_inner()?;
-        let entry = guard.jobs.get(job_id).ok_or_else(|| {
-            format!("unknown check job_id '{job_id}'; start a new run_check without job_id")
-        })?;
-        Ok(JobHandle {
-            effective_member: entry.effective_member.clone(),
-            is_participant: entry.participants.contains(actor),
-            started_at: entry.started_at,
-            rx: entry.rx.clone(),
-        })
-    }
-
-    fn join_or_start(
-        &self,
-        actor: &MemberName,
-        effective_member: MemberName,
-        join_key: Option<&str>,
-    ) -> Result<JobLookup, String> {
-        let mut guard = self.lock_inner()?;
-        if let Some(key) = join_key
-            && let Some(existing_id) = guard.in_flight.get(key).cloned()
-            && let Some(entry) = guard.jobs.get_mut(&existing_id)
-        {
-            entry.participants.insert(actor.clone());
-            return Ok(JobLookup::Joined {
-                job_id: existing_id,
-                started_at: entry.started_at,
-                rx: entry.rx.clone(),
-            });
-        }
-
-        guard.next_id += 1;
-        let job_id = format!("check-{}", guard.next_id);
-        let (tx, rx) = watch::channel(None);
-        let started_at = Instant::now();
-        let mut participants = BTreeSet::new();
-        participants.insert(actor.clone());
-        let wait_rx = rx.clone();
-        guard.jobs.insert(
-            job_id.clone(),
-            CheckJobEntry {
-                effective_member,
-                origin_actor: actor.clone(),
-                participants,
-                started_at,
-                completed_at: None,
-                rx,
-            },
-        );
-        if let Some(key) = join_key {
-            guard.in_flight.insert(key.to_owned(), job_id.clone());
-        }
-        Ok(JobLookup::Started {
-            job_id,
-            started_at,
-            rx: wait_rx,
-            tx,
-        })
-    }
-
-    /// Removes the job from `in_flight` and returns all distinct joined actors (`!= origin_actor`).
-    fn finish_in_flight(&self, job_id: &str, join_key: Option<&str>) -> Vec<MemberName> {
-        let Ok(mut guard) = self.inner.lock() else {
-            return Vec::new();
-        };
-        if let Some(key) = join_key
-            && guard.in_flight.get(key).map(String::as_str) == Some(job_id)
-        {
-            guard.in_flight.remove(key);
-        }
-        let Some(entry) = guard.jobs.get(job_id) else {
-            return Vec::new();
-        };
-        entry
-            .participants
-            .iter()
-            .filter(|member| *member != &entry.origin_actor)
-            .cloned()
-            .collect()
-    }
-
-    fn mark_completed(&self, job_id: &str) {
-        let Ok(mut guard) = self.inner.lock() else {
-            return;
-        };
-        if let Some(entry) = guard.jobs.get_mut(job_id)
-            && entry.completed_at.is_none()
-        {
-            entry.completed_at = Some(Instant::now());
-        }
-        let completed_count = guard
-            .jobs
-            .values()
-            .filter(|entry| entry.completed_at.is_some())
-            .count();
-        if completed_count <= MAX_RETAINED_COMPLETED_JOBS {
-            return;
-        }
-        let to_evict = completed_count - MAX_RETAINED_COMPLETED_JOBS;
-        let mut completed: Vec<(String, Instant)> = guard
-            .jobs
-            .iter()
-            .filter_map(|(id, entry)| {
-                (id != job_id)
-                    .then_some(entry.completed_at)
-                    .flatten()
-                    .map(|ts| (id.clone(), ts))
-            })
-            .collect();
-        completed.sort_by_key(|(_, ts)| *ts);
-        for (evict_id, _) in completed.into_iter().take(to_evict) {
-            guard.jobs.remove(&evict_id);
-        }
-    }
-}
 
 fn parse_wait_secs(args: &Value) -> Result<u64, String> {
     match args.get("wait_secs") {
@@ -527,7 +334,7 @@ fn parse_job_id(args: &Value) -> Result<Option<String>, String> {
     }
 }
 
-fn format_check_outcome(raw: Result<CheckSuiteReport, BrokerError>) -> CheckJobOutcome {
+fn format_check_outcome(raw: CheckJobOutcome) -> Result<Value, String> {
     let report = raw.map_err(|e| e.to_string())?;
     if let Some(step) = report
         .jig_steps
@@ -542,27 +349,21 @@ fn format_check_outcome(raw: Result<CheckSuiteReport, BrokerError>) -> CheckJobO
 async fn await_check_job(
     job_id: &str,
     started_at: Instant,
-    mut rx: watch::Receiver<Option<CheckJobOutcome>>,
+    mut waiter: CheckJobWaiter,
     wait_secs: u64,
 ) -> Result<Value, String> {
-    match tokio::time::timeout(Duration::from_secs(wait_secs), rx.wait_for(Option::is_some)).await {
-        Ok(Ok(outcome_ref)) => outcome_ref
-            .clone()
-            .ok_or_else(|| "check job completed without a result".to_owned())?,
-        Ok(Err(closed)) => Err(format!(
-            "background run_check job '{job_id}' terminated unexpectedly ({closed})"
-        )),
-        Err(_elapsed) => {
-            let elapsed_secs = started_at.elapsed().as_secs();
-            Ok(json!({
-                "status": "in_progress",
-                "job_id": job_id,
-                "elapsed_secs": elapsed_secs,
-                "message": format!(
-                    "run_check is still running in the background (elapsed {elapsed_secs}s); call run_check again with job_id \"{job_id}\" to continue waiting for the result."
-                ),
-            }))
-        }
+    if let Some(outcome) = waiter.wait_async(Duration::from_secs(wait_secs)).await {
+        format_check_outcome(outcome)
+    } else {
+        let elapsed_secs = started_at.elapsed().as_secs();
+        Ok(json!({
+            "status": "in_progress",
+            "job_id": job_id,
+            "elapsed_secs": elapsed_secs,
+            "message": format!(
+                "run_check is still running in the background (elapsed {elapsed_secs}s); call run_check again with job_id \"{job_id}\" to continue waiting for the result."
+            ),
+        }))
     }
 }
 
@@ -603,51 +404,8 @@ fn parse_run_check_args(args: &Value) -> Result<RunCheckArgs, String> {
     })
 }
 
-fn spawn_check_job(
-    broker: &Arc<SwarmBroker>,
-    registry: &Arc<CheckJobRegistry>,
-    job_id: &str,
-    actor: &MemberName,
-    parsed: RunCheckArgs,
-    dedup_info: Option<CheckDedupInfo>,
-    tx: watch::Sender<Option<CheckJobOutcome>>,
-) {
-    let bg_broker = Arc::clone(broker);
-    let bg_registry = Arc::clone(registry);
-    let bg_job_id = job_id.to_owned();
-    let bg_actor = actor.clone();
-    tokio::task::spawn_blocking(move || {
-        let mut guard = InFlightGuard {
-            registry: Arc::clone(&bg_registry),
-            job_id: bg_job_id.clone(),
-            join_key: dedup_info.as_ref().map(|(k, ..)| k.clone()),
-            disarmed: false,
-        };
-        let raw = bg_broker.run_checks_with_options(
-            &bg_actor,
-            parsed.base_sha.as_deref(),
-            parsed.run_jigs,
-            parsed.target_member.as_ref(),
-            parsed.mode,
-            parsed.force,
-        );
-        let joined_actors = bg_registry.finish_in_flight(&bg_job_id, guard.join_key.as_deref());
-        if let (Ok(report), Some((_, target_dir, commit, credited))) = (&raw, &dedup_info) {
-            for joined in &joined_actors {
-                bg_broker
-                    .record_joined_check_outcome(joined, report, target_dir, commit, *credited);
-            }
-        }
-        let outcome = format_check_outcome(raw);
-        bg_registry.mark_completed(&bg_job_id);
-        guard.disarmed = true;
-        let _ = tx.send(Some(outcome));
-    });
-}
-
 pub(super) async fn handle_run_check(
     broker: &Arc<SwarmBroker>,
-    registry: &Arc<CheckJobRegistry>,
     actor: &MemberName,
     args: &Value,
 ) -> Result<Value, String> {
@@ -661,55 +419,64 @@ pub(super) async fn handle_run_check(
     let wait_secs = parse_wait_secs(args)?;
 
     if let Some(job_id) = parse_job_id(args)? {
-        let handle = registry.lookup_job(&job_id, actor)?;
-        if !handle.is_participant {
+        let lookup = broker.check_jobs().lookup_job(&job_id, actor)?;
+        if !lookup.is_participant {
             broker
-                .authorize_check_member(actor, &handle.effective_member)
+                .authorize_check_member(actor, &lookup.effective_member)
                 .map_err(|e| e.to_string())?;
         }
-        return await_check_job(&job_id, handle.started_at, handle.rx, wait_secs).await;
+        return await_check_job(&job_id, lookup.started_at, lookup.waiter, wait_secs).await;
     }
 
     let parsed = parse_run_check_args(args)?;
-    let effective_member = parsed
-        .target_member
-        .clone()
-        .unwrap_or_else(|| actor.clone());
-
     let preflight_broker = Arc::clone(broker);
     let preflight_actor = actor.clone();
     let preflight_base = parsed.base_sha.clone();
     let preflight_target = parsed.target_member.clone();
     let (run_jigs, mode, force) = (parsed.run_jigs, parsed.mode, parsed.force);
-    let dedup_info: Option<CheckDedupInfo> = tokio::task::spawn_blocking(move || {
-        preflight_broker.check_job_dedup_info(
+
+    let (plan, cached) = tokio::task::spawn_blocking(move || {
+        let plan = preflight_broker.prepare_check_plan(
             &preflight_actor,
             preflight_base.as_deref(),
             run_jigs,
             preflight_target.as_ref(),
             mode,
             force,
-        )
+        )?;
+        let cached = preflight_broker.try_cached_full_pass(&preflight_actor, &plan);
+        Ok::<_, crate::adapters::broker::BrokerError>((plan, cached))
     })
     .await
     .map_err(|err| format!("check preflight task failed: {err}"))?
     .map_err(|err| err.to_string())?;
 
-    let join_key = dedup_info.as_ref().map(|(k, ..)| k.as_str());
-    match registry.join_or_start(actor, effective_member, join_key)? {
-        JobLookup::Joined {
+    if let Some(report) = cached {
+        return format_check_outcome(Ok(report));
+    }
+
+    match broker.check_jobs().join_or_start(
+        actor,
+        plan.effective_member.clone(),
+        plan.join_key.as_deref(),
+    )? {
+        CheckJobClaim::Joined {
             job_id,
             started_at,
-            rx,
-        } => await_check_job(&job_id, started_at, rx, wait_secs).await,
-        JobLookup::Started {
+            waiter,
+        } => await_check_job(&job_id, started_at, waiter, wait_secs).await,
+        CheckJobClaim::Started {
             job_id,
             started_at,
-            rx,
-            tx,
+            waiter,
+            guard,
         } => {
-            spawn_check_job(broker, registry, &job_id, actor, parsed, dedup_info, tx);
-            await_check_job(&job_id, started_at, rx, wait_secs).await
+            let bg_broker = Arc::clone(broker);
+            let bg_actor = actor.clone();
+            tokio::task::spawn_blocking(move || {
+                let _ = bg_broker.execute_check_plan_with_guard(&bg_actor, &plan, guard);
+            });
+            await_check_job(&job_id, started_at, waiter, wait_secs).await
         }
     }
 }
@@ -769,7 +536,7 @@ mod tests {
 #[cfg(all(test, unix))]
 #[allow(clippy::unwrap_used, reason = "unit tests")]
 mod unix_tests {
-    use super::{CheckJobRegistry, handle_run_check};
+    use super::handle_run_check;
     use crate::adapters::broker::{AddWorkerParams, SwarmBroker};
     use crate::core::check_mode::CheckMode;
     use crate::core::completion::{ProofDetail, ProofKind};
@@ -858,7 +625,6 @@ mod unix_tests {
     async fn joined_distinct_caller_records_proof_attribution_and_cross_builder_job_id_is_refused()
     {
         let (_tmp, broker, release_file, runs_file) = setup_gated_broker();
-        let registry = Arc::new(CheckJobRegistry::default());
         let builder_1 = MemberName::parse_any("builder-1").unwrap();
         let builder_2 = MemberName::parse_any("builder-2").unwrap();
         let qa_1 = MemberName::parse_any("qa-1").unwrap();
@@ -866,8 +632,8 @@ mod unix_tests {
         let builder_args = json!({ "mode": "full", "wait_secs": 1 });
         let qa_args = json!({ "mode": "full", "member": "builder-1", "wait_secs": 1 });
         let (r_builder, r_qa) = tokio::join!(
-            handle_run_check(&broker, &registry, &builder_1, &builder_args),
-            handle_run_check(&broker, &registry, &qa_1, &qa_args),
+            handle_run_check(&broker, &builder_1, &builder_args),
+            handle_run_check(&broker, &qa_1, &qa_args),
         );
         let p_builder = r_builder.unwrap();
         let p_qa = r_qa.unwrap();
@@ -879,7 +645,6 @@ mod unix_tests {
         // An unrelated builder must NOT be able to poll builder-1's job_id.
         let cross_err = handle_run_check(
             &broker,
-            &registry,
             &builder_2,
             &json!({ "job_id": job_id, "wait_secs": 1 }),
         )
@@ -893,7 +658,6 @@ mod unix_tests {
         fs::write(&release_file, "go\n").unwrap();
         let done = handle_run_check(
             &broker,
-            &registry,
             &qa_1,
             &json!({ "job_id": job_id, "wait_secs": 10 }),
         )

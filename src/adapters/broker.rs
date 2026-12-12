@@ -83,6 +83,8 @@ pub enum BrokerError {
     Serde(#[from] serde_json::Error),
     #[error("internal lock poisoned: {0}")]
     LockPoisoned(String),
+    #[error("{0}")]
+    CheckJob(String),
 }
 
 /// Bounded per-member activity entry surfaced by `GET /board` for the Web Command Center.

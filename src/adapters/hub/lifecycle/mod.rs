@@ -129,28 +129,28 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         repo_id: &str,
         run_id: &str,
     ) -> Result<Arc<SwarmBroker>, HubError> {
-        if let Some(active) = self.active_swarm(repo_id) {
-            if active.run_id == run_id {
-                return Ok(active.broker);
-            }
+        if let Some(active) = self.active_swarm(repo_id)
+            && active.run_id == run_id
+        {
+            return Ok(active.broker);
         }
         let key = (repo_id.to_owned(), run_id.to_owned());
-        if let Some(cached) = self
-            .historical_brokers
-            .lock()
-            .ok()
-            .and_then(|m| m.get(&key).cloned())
-        {
-            // Its store was deleted or moved since it was opened: the run is gone, and nothing is
-            // answered from memory.
-            if cached.run_dir().join("run.db").is_file() {
-                return Ok(cached);
-            }
-            if let Ok(mut cache) = self.historical_brokers.lock() {
-                cache.remove(&key);
-            }
-            return Err(HubError::RunNotFound(run_id.to_owned()));
+        if let Some(cached) = self.cached_historical_broker(&key)? {
+            return Ok(cached);
         }
+
+        // Serialize cold opens so concurrent requests for an uncached run share one `SwarmBroker`
+        // (and its `CheckJobRegistry`) without blocking warm cache hits.
+        let _open_guard = lock_hub(&self.historical_broker_open)?;
+        if let Some(active) = self.active_swarm(repo_id)
+            && active.run_id == run_id
+        {
+            return Ok(active.broker);
+        }
+        if let Some(cached) = self.cached_historical_broker(&key)? {
+            return Ok(cached);
+        }
+
         let repo = self.get_repo(repo_id)?;
         let repo_path = PathBuf::from(&repo.path);
         // Reject path traversal in run_id.
@@ -177,10 +177,32 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         let (broker, _) =
             SwarmBroker::open_with_models_config(broker_repo_root, run_dir, models_cfg)?;
         let broker = Arc::new(broker);
-        if let Ok(mut cache) = self.historical_brokers.lock() {
-            cache.insert(key, Arc::clone(&broker));
+        let mut cache = lock_hub(&self.historical_brokers)?;
+        let entry = cache.entry(key).or_insert_with(|| Arc::clone(&broker));
+        Ok(Arc::clone(entry))
+    }
+
+    fn cached_historical_broker(
+        &self,
+        key: &(String, String),
+    ) -> Result<Option<Arc<SwarmBroker>>, HubError> {
+        let cached = self
+            .historical_brokers
+            .lock()
+            .ok()
+            .and_then(|m| m.get(key).cloned());
+        let Some(cached) = cached else {
+            return Ok(None);
+        };
+        // Its store was deleted or moved since it was opened: the run is gone, and nothing is
+        // answered from memory.
+        if cached.run_dir().join("run.db").is_file() {
+            return Ok(Some(cached));
         }
-        Ok(broker)
+        if let Ok(mut cache) = self.historical_brokers.lock() {
+            cache.remove(key);
+        }
+        Err(HubError::RunNotFound(key.1.clone()))
     }
 
     /// Acquires the active-swarms critical section and enforces bidirectional mutual exclusion
