@@ -3,13 +3,14 @@
 //!
 //! Strictly 100% pure: zero filesystem, subprocess, network, async runtime, or adapter imports.
 
-use std::collections::BTreeSet;
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::core::council::{CouncilPanelSelection, select_council_judges};
 use crate::core::error::CoreError;
-use crate::core::providers::{DiscoveredProvider, ModelFamily, classify_model_family};
+use crate::core::providers::{
+    DiscoveredProvider, ModelFamily, ModelsConfig, ProviderId, classify_model_family,
+};
 use crate::core::secrets::SecretSummary;
 
 /// MCP protocol version advertised by `swarm-runner hub-mcp`.
@@ -75,15 +76,11 @@ pub enum JsonRpcFrameOutcome {
 }
 
 /// Pure inputs used by [`build_doctor_report`] to compute structured Hub readiness.
-#[allow(
-    clippy::struct_excessive_bools,
-    reason = "models independent Hub probe flags collected from separate REST endpoints"
-)]
 #[derive(Debug, Clone)]
 pub struct HubDoctorInputs {
     pub hub_version: Option<String>,
     pub discovered_providers: Vec<DiscoveredProvider>,
-    pub models_configured: bool,
+    pub effective_models: Option<ModelsConfig>,
     pub secrets: Vec<SecretSummary>,
     pub github_integration_configured: bool,
     pub target_repo_requested: bool,
@@ -547,7 +544,7 @@ pub fn build_unreachable_doctor_report(hub_url: &str, reason: &str) -> HubDoctor
 #[must_use]
 pub fn build_doctor_report(inputs: &HubDoctorInputs) -> HubDoctorReport {
     let mut providers = Vec::with_capacity(inputs.discovered_providers.len());
-    let mut healthy_families: BTreeSet<String> = BTreeSet::new();
+    let mut healthy_providers: Vec<ProviderId> = Vec::new();
 
     for p in &inputs.discovered_providers {
         let primary_model = p
@@ -556,14 +553,7 @@ pub fn build_doctor_report(inputs: &HubDoctorInputs) -> HubDoctorReport {
             .map_or(p.id.fallback_model(), |m| m.id.as_str());
         let primary_family = family_label(&classify_model_family(p.id.as_str(), primary_model));
         if p.ready {
-            if p.models.is_empty() {
-                healthy_families.insert(primary_family.clone());
-            } else {
-                for m in &p.models {
-                    healthy_families
-                        .insert(family_label(&classify_model_family(p.id.as_str(), &m.id)));
-                }
-            }
+            healthy_providers.push(p.id);
         }
         providers.push(DoctorProviderStatus {
             id: p.id.as_str().to_owned(),
@@ -574,8 +564,17 @@ pub fn build_doctor_report(inputs: &HubDoctorInputs) -> HubDoctorReport {
         });
     }
 
-    let any_provider_ready = providers.iter().any(|p| p.ready);
-    let council_ready = healthy_families.len() >= 2;
+    let any_provider_ready = !healthy_providers.is_empty();
+    let models_configured = inputs.effective_models.as_ref().is_some_and(|cfg| {
+        !cfg.defaults.driver.trim().is_empty() && !cfg.defaults.model.trim().is_empty()
+    });
+    let council_ready = inputs.effective_models.as_ref().is_some_and(|cfg| {
+        cfg.council.enabled
+            && matches!(
+                select_council_judges(cfg, &healthy_providers, &[], true),
+                Ok(CouncilPanelSelection::Ready { judges }) if judges.len() >= 2
+            )
+    });
     let jev_configured = inputs
         .secrets
         .iter()
@@ -592,7 +591,7 @@ pub fn build_doctor_report(inputs: &HubDoctorInputs) -> HubDoctorReport {
             "Connect at least one AI coding provider via `hub_providers(action: \"login\")` (e.g. `claude`, `codex`, `antigravity`, or `omp`).".to_owned(),
         );
     }
-    if !inputs.models_configured {
+    if !models_configured {
         missing_steps.push(
             "Configure default role models via `hub_providers(action: \"set_models\")`.".to_owned(),
         );
@@ -621,7 +620,7 @@ pub fn build_doctor_report(inputs: &HubDoctorInputs) -> HubDoctorReport {
     }
 
     let ready = any_provider_ready
-        && inputs.models_configured
+        && models_configured
         && (!inputs.target_repo_requested || inputs.target_repo_registered);
 
     HubDoctorReport {
@@ -629,7 +628,7 @@ pub fn build_doctor_report(inputs: &HubDoctorInputs) -> HubDoctorReport {
         hub_version: inputs.hub_version.clone(),
         providers,
         council_ready,
-        models_configured: inputs.models_configured,
+        models_configured,
         jev_configured,
         github_ready,
         target_repo_registered: inputs.target_repo_registered,
@@ -679,7 +678,7 @@ mod tests {
 
     #[test]
     fn doctor_report_tracks_council_families_jev_and_missing_steps() {
-        use crate::core::providers::{DiscoveredModel, ProviderId};
+        use crate::core::providers::{DiscoveredModel, ProviderId, RoleModelTarget};
 
         let make_provider = |id: ProviderId, model_id: &str, ready: bool| DiscoveredProvider {
             id,
@@ -700,10 +699,28 @@ mod tests {
             accounts: Vec::new(),
         };
 
+        let make_target = |driver: &str, provider: &str, model: &str| RoleModelTarget {
+            driver: driver.to_owned(),
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            command: Vec::new(),
+            reasoning_effort: None,
+            billing: None,
+            fallbacks: Vec::new(),
+        };
+        let mut two_family_cfg = ModelsConfig {
+            defaults: make_target("claude", "claude", "opus"),
+            ..ModelsConfig::default()
+        };
+        two_family_cfg.roles.insert(
+            "reviewer".to_owned(),
+            make_target("acp", "antigravity", "neon"),
+        );
+
         let one_family = build_doctor_report(&HubDoctorInputs {
             hub_version: Some("0.2.0".to_owned()),
             discovered_providers: vec![make_provider(ProviderId::Claude, "opus", true)],
-            models_configured: true,
+            effective_models: Some(two_family_cfg.clone()),
             secrets: Vec::new(),
             github_integration_configured: false,
             target_repo_requested: true,
@@ -732,7 +749,7 @@ mod tests {
                 make_provider(ProviderId::Claude, "opus", true),
                 make_provider(ProviderId::Antigravity, "neon", true),
             ],
-            models_configured: true,
+            effective_models: Some(two_family_cfg),
             secrets: vec![SecretSummary {
                 key: "OPENROUTER_API_KEY".to_owned(),
                 configured: true,

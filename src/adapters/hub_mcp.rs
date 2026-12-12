@@ -18,7 +18,7 @@ use crate::core::hub_mcp::{
     hub_mcp_instructions, hub_mcp_prompt_definitions, hub_mcp_tool_definitions,
     parse_jsonrpc_frame, render_setup_playbook_prompt,
 };
-use crate::core::providers::ProviderCatalog;
+use crate::core::providers::{ModelsConfig, ProviderCatalog};
 use crate::core::secrets::{
     SecretSummary, redact_text_with_secrets, validate_secret_key, validate_secret_value,
 };
@@ -373,18 +373,9 @@ impl HubMcpServer {
             .map(|c| c.providers)
             .unwrap_or_default();
 
-        let models_configured = models_res.is_ok_and(|v| {
-            let defaults = v
-                .pointer("/effective_config/defaults")
-                .or_else(|| v.get("defaults"));
-            defaults.is_some_and(|d| {
-                d.get("driver")
-                    .and_then(Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty())
-                    && d.get("model")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !s.trim().is_empty())
-            })
+        let effective_models = models_res.ok().and_then(|v| {
+            let cfg_val = v.get("effective_config").cloned().unwrap_or(v);
+            serde_json::from_value::<ModelsConfig>(cfg_val).ok()
         });
 
         let secrets = secrets_res
@@ -401,7 +392,7 @@ impl HubMcpServer {
         let report = build_doctor_report(&HubDoctorInputs {
             hub_version,
             discovered_providers,
-            models_configured,
+            effective_models,
             secrets,
             github_integration_configured,
             target_repo_requested,
