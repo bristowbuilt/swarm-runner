@@ -142,9 +142,7 @@ async fn wait_for_condition_async(timeout: Duration, mut pred: impl FnMut() -> b
 }
 
 fn count_lines(path: &Path) -> usize {
-    fs::read_to_string(path)
-        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).count())
-        .unwrap_or(0)
+    fs::read_to_string(path).map_or(0, |s| s.lines().filter(|l| !l.trim().is_empty()).count())
 }
 
 struct GatedHubFixture {
@@ -1659,6 +1657,8 @@ async fn inv_cj7_force_true_bypasses_in_flight_and_cache() {
 
 #[test]
 fn inv_cj8_cold_resolve_run_broker_concurrent_single_instance() {
+    const THREADS: usize = 8;
+
     let tmp = TempDir::new().expect("tempdir");
     let hub_home = crate::with_saved_models(tmp.path().join("hub-home"));
     let repo_dir = tmp.path().join("repo");
@@ -1684,7 +1684,6 @@ fn inv_cj8_cold_resolve_run_broker_concurrent_single_instance() {
     let hub = Arc::new(SwarmHub::open(hub_home, Arc::new(NoopExecutor)).expect("open hub"));
     let registered = hub.register_repo(&repo_dir).expect("register repo");
 
-    const THREADS: usize = 8;
     for run_id in &run_ids {
         let barrier = Arc::new(StdBarrier::new(THREADS));
         let mut handles = Vec::with_capacity(THREADS);
