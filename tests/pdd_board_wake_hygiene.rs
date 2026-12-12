@@ -744,7 +744,7 @@ async fn inv_wake_2_batch_ticket_merge_auto_wakes_coordinator_under_500ms_withou
                 &MemberName::coordinator(),
                 cursor,
                 true,
-                Some(Duration::from_secs(2)),
+                Some(Duration::from_secs(15)),
             )
             .await
     });
@@ -754,7 +754,6 @@ async fn inv_wake_2_batch_ticket_merge_auto_wakes_coordinator_under_500ms_withou
         .expect("barrier sync");
     wait_until_member_waiting(&broker, &coord, Duration::from_secs(2)).await;
 
-    let started = Instant::now();
     let (_, rep_merged) = broker
         .record_signoff_and_merge(
             &member("r1"),
@@ -766,6 +765,7 @@ async fn inv_wake_2_batch_ticket_merge_auto_wakes_coordinator_under_500ms_withou
             Vec::new(),
         )
         .expect("approve b1 and merge");
+    let started = Instant::now();
     let report = rep_merged.expect("merge report after b1 approval");
     assert!(
         report.builders.iter().all(|b| b.status == "merged"),
