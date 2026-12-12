@@ -600,8 +600,11 @@ impl SwarmBroker {
 
         // A result is credited to a commit (cached, and counted by the gate whatever workspace
         // ran it) only when the tree was exactly that commit from the check's start to its end.
-        let commit = self.clean_commit(&target_dir);
-        let head = commit.clone().or_else(|| self.check_head(&target_dir));
+        let (commit, probed_head, known_wt_files) = self.probe_clean_commit_and_wt(&target_dir);
+        let head = commit
+            .clone()
+            .or(probed_head)
+            .or_else(|| self.check_head(&target_dir));
         // A check that skipped the project's own checks is not a full check for the gate,
         // whatever mode it was asked for.
         let credited = if run_jigs { mode } else { CheckMode::Fast };
@@ -617,6 +620,7 @@ impl SwarmBroker {
                 owned_paths: &owned_paths,
                 base_sha: stored_base_sha.as_deref(),
             },
+            known_wt_files.as_deref(),
         );
         let short_circuited = should_short_circuit_jigs(
             static_phase.static_findings.len(),
@@ -841,15 +845,24 @@ impl SwarmBroker {
     /// for it; the independent reviewer reading the diff is that defence. Check a clean export
     /// of the commit in a directory the worker cannot write if that ever has to hold.
     pub(super) fn clean_commit(&self, dir: &Path) -> Option<String> {
-        let probe = git::probe_repo_status(dir).ok()?;
-        let head = probe.head_sha?;
+        self.probe_clean_commit_and_wt(dir).0
+    }
+
+    fn probe_clean_commit_and_wt(
+        &self,
+        dir: &Path,
+    ) -> (Option<String>, Option<String>, Option<Vec<String>>) {
+        let Ok(probe) = git::probe_repo_status(dir) else {
+            return (None, None, None);
+        };
         let clean_outside_swarm = probe
             .working_tree_files
             .iter()
             .all(|path| path == ".swarm" || path.starts_with(".swarm/"));
         let clean = clean_outside_swarm
             && (dir == self.repo_root() || !git::has_uncommitted_under(dir, JIG_OVERRIDES));
-        clean.then_some(head)
+        let clean_head = if clean { probe.head_sha.clone() } else { None };
+        (clean_head, probe.head_sha, Some(probe.working_tree_files))
     }
 
     fn cached_jig_steps(

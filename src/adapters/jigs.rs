@@ -95,12 +95,16 @@ pub(crate) struct StaticCheckPhase {
 
 /// Runs all fast native static checks, ownership-fence verification, and locked-spec immutability
 /// checks live (<50ms). Never skipped by any cache.
+///
+/// When `known_wt_files` is supplied from a fresh `git::probe_repo_status` snapshot on `target`,
+/// locked-spec verification reuses it instead of re-spawning `git diff HEAD` + `git ls-files`.
 pub(crate) fn run_static_check_phase(
     target: &Path,
     config: &ProjectConfig,
     base_sha: Option<&str>,
     locked_specs: &[PddSpec],
     fence: OwnershipFence<'_>,
+    known_wt_files: Option<&[String]>,
 ) -> StaticCheckPhase {
     let source_files = collect_source_files(target, &config.ratchet.exclude_dirs);
     let manifest_files = collect_manifest_files(target, &config.ratchet.exclude_dirs);
@@ -127,10 +131,21 @@ pub(crate) fn run_static_check_phase(
     );
 
     let mut locked_spec_violations = Vec::new();
-    let wt_changed: BTreeSet<String> = git::working_tree_changed_files(target)
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
+    let has_locked_spec = locked_specs.iter().any(|s| {
+        s.locked_commit
+            .as_deref()
+            .is_some_and(|sha| !sha.trim().is_empty())
+    });
+    let wt_changed: BTreeSet<String> = if !has_locked_spec {
+        BTreeSet::new()
+    } else if let Some(known) = known_wt_files {
+        known.iter().cloned().collect()
+    } else {
+        git::working_tree_changed_files(target)
+            .unwrap_or_default()
+            .into_iter()
+            .collect()
+    };
     for spec in locked_specs {
         let Some(lock_commit) = spec
             .locked_commit
@@ -141,7 +156,12 @@ pub(crate) fn run_static_check_phase(
         };
         let spec_on_branch = git::is_ancestor(target, lock_commit, "HEAD")
             || git::is_cherry_picked(target, lock_commit, "HEAD");
-        if let Ok(mut changed) = git::changed_files_since(target, lock_commit) {
+        let changed_res = if spec_on_branch && known_wt_files.is_some() {
+            git::committed_diff_files(target, lock_commit, "HEAD")
+        } else {
+            git::changed_files_since(target, lock_commit)
+        };
+        if let Ok(mut changed) = changed_res {
             if spec_on_branch {
                 for dirty in &wt_changed {
                     if !changed.contains(dirty) {
@@ -241,7 +261,7 @@ pub fn run_check_suite_with_options(
     fence: OwnershipFence<'_>,
     options: CheckSuiteOptions,
 ) -> CheckSuiteReport {
-    let phase = run_static_check_phase(target, config, base_sha, locked_specs, fence);
+    let phase = run_static_check_phase(target, config, base_sha, locked_specs, fence, None);
     let short_circuit = should_short_circuit_jigs(
         phase.static_findings.len(),
         phase.locked_spec_violations.len(),
