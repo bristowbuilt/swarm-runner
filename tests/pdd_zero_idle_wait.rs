@@ -9,7 +9,9 @@
 //!   lazy / parked verifier spawning across all workflow modes and tiers.
 //! - `INV-T2-3`: Role-aware `diagnose_premature_park` suppresses false `SilentAfterWork` and
 //!   `ProgressFyiOnly` auto-continues on early-spawned verifiers (`reviewer`, `qa`,
-//!   `formal-verifier`, `visual-critic`) when no PDD spec or builder `[done]` exists yet.
+//!   `formal-verifier`, `visual-critic`) ONLY when no submitted PDD spec or builder `[done]`
+//!   exists yet; once a PDD spec is submitted or a builder posts `[done]`, a verifier that parks
+//!   on a progress-only `[fyi]` still receives its premature-park auto-continue.
 //! - `INV-T2-4`: Genuine builder premature-park auto-continues (`SilentAfterWork` and
 //!   `ProgressFyiOnly`) and deterministic builder / coordinator stall detection continue working
 //!   with zero regressions.
@@ -961,6 +963,320 @@ async fn inv_t2_3_and_4_role_aware_premature_park_suppresses_early_verifiers_and
 
     // Sanity check: tokens for all members remain resolvable in broker state.
     let _ = member_token(&broker, "rev-silent");
+}
+
+struct VerifierNegativeControlScript {
+    client: reqwest::Client,
+    verifier_name: String,
+    verifier_role: String,
+    verifier_brief: String,
+    trigger_token: String,
+    trigger_post: String,
+    spec_to_submit: Option<String>,
+    work_posted: Arc<Notify>,
+    verifier_continued: Arc<Notify>,
+    coord_turns: AtomicUsize,
+    turns: Mutex<BTreeMap<String, Vec<String>>>,
+}
+
+impl VerifierNegativeControlScript {
+    fn new(
+        verifier_name: &str,
+        verifier_role: &str,
+        verifier_brief: &str,
+        trigger_token: String,
+        trigger_post: String,
+        spec_to_submit: Option<String>,
+    ) -> Self {
+        Self {
+            client: reqwest::Client::new(),
+            verifier_name: verifier_name.to_owned(),
+            verifier_role: verifier_role.to_owned(),
+            verifier_brief: verifier_brief.to_owned(),
+            trigger_token,
+            trigger_post,
+            spec_to_submit,
+            work_posted: Arc::new(Notify::new()),
+            verifier_continued: Arc::new(Notify::new()),
+            coord_turns: AtomicUsize::new(0),
+            turns: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn turn_count(&self, member: &str) -> usize {
+        self.turns
+            .lock()
+            .expect("lock turns")
+            .get(member)
+            .map_or(0, Vec::len)
+    }
+
+    fn messages(&self, member: &str) -> Vec<String> {
+        self.turns
+            .lock()
+            .expect("lock turns")
+            .get(member)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+impl TurnExecutor for VerifierNegativeControlScript {
+    fn execute_turn(&self, req: TurnRequest) -> BoxTurnFuture<'_> {
+        let turn_idx = {
+            let mut map = self.turns.lock().expect("lock turns");
+            let entry = map.entry(req.member.as_str().to_owned()).or_default();
+            entry.push(req.user_message.clone());
+            entry.len()
+        };
+
+        Box::pin(async move {
+            if req.member.as_str() == "coordinator"
+                && self.coord_turns.fetch_add(1, Ordering::SeqCst) == 0
+            {
+                let add_res = mcp_call(
+                    &self.client,
+                    &req.mcp_url,
+                    &req.mcp_token,
+                    "swarm",
+                    json!({
+                        "action": "add",
+                        "name": self.verifier_name,
+                        "role": self.verifier_role,
+                        "brief": self.verifier_brief
+                    }),
+                )
+                .await;
+                assert_eq!(
+                    add_res["result"]["isError"], false,
+                    "failed to add verifier {}: {add_res}",
+                    self.verifier_name
+                );
+
+                if let Some(spec_id) = &self.spec_to_submit {
+                    let submit_res = mcp_call(
+                        &self.client,
+                        &req.mcp_url,
+                        &self.trigger_token,
+                        "pdd",
+                        json!({
+                            "action": "submit_spec",
+                            "spec_id": spec_id,
+                            "invariants": ["Submitted spec requires reviewer verification"],
+                            "locked_paths": ["tests/neg_ctrl.rs"],
+                            "test_command": "cargo test --test neg_ctrl"
+                        }),
+                    )
+                    .await;
+                    assert_eq!(
+                        submit_res["result"]["isError"], false,
+                        "failed to submit spec {spec_id}: {submit_res}"
+                    );
+                }
+
+                let post_res = mcp_call(
+                    &self.client,
+                    &req.mcp_url,
+                    &self.trigger_token,
+                    "post_message",
+                    json!({ "text": self.trigger_post }),
+                )
+                .await;
+                assert_eq!(
+                    post_res["result"]["isError"], false,
+                    "failed to post actionable trigger: {post_res}"
+                );
+                self.work_posted.notify_one();
+            } else if req.member.as_str() == self.verifier_name {
+                if turn_idx == 1 {
+                    tokio::time::timeout(Duration::from_secs(5), self.work_posted.notified())
+                        .await
+                        .expect("actionable work posted before verifier reads board");
+                    // Advance cursor past the actionable submission post so auto-continue tests
+                    // `diagnose_premature_park` rather than waking on an unread mention.
+                    let _ = mcp_call(
+                        &self.client,
+                        &req.mcp_url,
+                        &req.mcp_token,
+                        "read_board",
+                        json!({ "since": 0 }),
+                    )
+                    .await;
+                    // Park after a progress-only `[fyi]` with no `[done]` and no `@mention`.
+                    let _ = mcp_call(
+                        &self.client,
+                        &req.mcp_url,
+                        &req.mcp_token,
+                        "post_message",
+                        json!({
+                            "text": format!("[fyi] {} reviewing submitted work", req.member)
+                        }),
+                    )
+                    .await;
+                } else {
+                    self.verifier_continued.notify_one();
+                }
+            }
+
+            Ok(TurnOutcome {
+                session_id: Some(format!("sess-{}", req.member)),
+                final_text: "ok".to_owned(),
+                quota_exhausted: false,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn inv_t2_3_negative_control_reviewer_with_submitted_spec_still_auto_continues() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (broker, coord_token) = open_test_broker(&tmp);
+    let spec_auth = broker
+        .add_worker(
+            &MemberName::coordinator(),
+            AddWorkerParams {
+                name: "spec-auth".to_owned(),
+                role: RoleId::SpecAuthor,
+                brief: "Submit PDD spec for negative control".to_owned(),
+                model: None,
+                workspace: WorkspaceMode::Inherit,
+                channels: vec!["main".to_owned()],
+                fork: None,
+                owned_paths: Vec::new(),
+            },
+        )
+        .expect("add spec-auth");
+
+    let (mcp_url, board_url, server) = spawn_test_mcp_server(Arc::clone(&broker)).await;
+    let exec = Arc::new(VerifierNegativeControlScript::new(
+        "rev-active",
+        "reviewer",
+        "Review neg-ctrl-spec once submitted",
+        spec_auth.auth_token,
+        "@rev-active neg-ctrl-spec submitted; please review invariants".to_owned(),
+        Some("neg-ctrl-spec".to_owned()),
+    ));
+    let supervisor = SwarmSupervisor::new(Arc::clone(&exec));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let sup_broker = Arc::clone(&broker);
+    let sup_handle = tokio::spawn(async move {
+        supervisor
+            .run_attached(
+                sup_broker,
+                AttachedRunOptions {
+                    goal: "T2 negative control: submitted PDD spec".to_owned(),
+                    mcp_url,
+                    board_url,
+                    coord_token,
+                    driver_override: None,
+                    model_override: None,
+                    watchdog_interval: Duration::from_secs(60),
+                    resume: false,
+                },
+                shutdown_rx,
+            )
+            .await
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        exec.verifier_continued.notified(),
+    )
+    .await
+    .expect(
+        "reviewer with a submitted PDD spec who parks on progress-only [fyi] must still auto-continue (no blanket verifier exemption)",
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), sup_handle)
+        .await
+        .expect("supervisor shuts down cleanly");
+    server.abort();
+
+    assert!(exec.turn_count("rev-active") >= 2);
+    let turn2 = exec.messages("rev-active")[1].to_ascii_lowercase();
+    assert!(
+        turn2.contains("previous turn ended") && turn2.contains("[fyi]"),
+        "rev-active turn 2 must carry premature-park continuation prompt: {:?}",
+        exec.messages("rev-active")
+    );
+}
+
+#[tokio::test]
+async fn inv_t2_3_negative_control_qa_with_builder_done_still_auto_continues() {
+    let tmp = TempDir::new().expect("tempdir");
+    let (broker, coord_token) = open_test_broker(&tmp);
+    let builder = broker
+        .add_worker(
+            &MemberName::coordinator(),
+            AddWorkerParams {
+                name: "builder-done".to_owned(),
+                role: RoleId::Builder,
+                brief: "Implement feature and post done".to_owned(),
+                model: None,
+                workspace: WorkspaceMode::Inherit,
+                channels: vec!["main".to_owned()],
+                fork: None,
+                owned_paths: Vec::new(),
+            },
+        )
+        .expect("add builder-done");
+
+    let (mcp_url, board_url, server) = spawn_test_mcp_server(Arc::clone(&broker)).await;
+    let exec = Arc::new(VerifierNegativeControlScript::new(
+        "qa-active",
+        "qa",
+        "Verify builder-done once ready",
+        builder.auth_token,
+        "@qa-active [done] implementation ready for review and QA".to_owned(),
+        None,
+    ));
+    let supervisor = SwarmSupervisor::new(Arc::clone(&exec));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let sup_broker = Arc::clone(&broker);
+    let sup_handle = tokio::spawn(async move {
+        supervisor
+            .run_attached(
+                sup_broker,
+                AttachedRunOptions {
+                    goal: "T2 negative control: builder [done]".to_owned(),
+                    mcp_url,
+                    board_url,
+                    coord_token,
+                    driver_override: None,
+                    model_override: None,
+                    watchdog_interval: Duration::from_secs(60),
+                    resume: false,
+                },
+                shutdown_rx,
+            )
+            .await
+    });
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        exec.verifier_continued.notified(),
+    )
+    .await
+    .expect(
+        "QA woken by a builder [done] who parks on progress-only [fyi] must still auto-continue (no blanket verifier exemption)",
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), sup_handle)
+        .await
+        .expect("supervisor shuts down cleanly");
+    server.abort();
+
+    assert!(exec.turn_count("qa-active") >= 2);
+    let turn2 = exec.messages("qa-active")[1].to_ascii_lowercase();
+    assert!(
+        turn2.contains("previous turn ended") && turn2.contains("[fyi]"),
+        "qa-active turn 2 must carry premature-park continuation prompt: {:?}",
+        exec.messages("qa-active")
+    );
 }
 
 // ---------------------------------------------------------------------------
