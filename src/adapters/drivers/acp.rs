@@ -8,7 +8,7 @@ use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 
-use crate::adapters::config::default_hub_home;
+use crate::adapters::config::{default_hub_home, load_or_detect_project_config};
 use crate::adapters::drivers::{
     ActivityEvent, TurnAttachment, TurnOutcome, TurnRequest, looks_like_quota_error,
 };
@@ -536,7 +536,12 @@ pub(super) fn spawn_acp_child(
     } else {
         apply_vault_env_tokio(&mut cmd, hub_home);
     }
-    worktree_cache::apply_build_cache_env_tokio(&mut cmd, None, &req.cwd);
+    let project_config = load_or_detect_project_config(&req.cwd).ok();
+    worktree_cache::apply_build_cache_env_tokio(
+        &mut cmd,
+        project_config.as_ref().map(|cfg| &cfg.cache),
+        &req.cwd,
+    );
 
     cmd.spawn().map_err(|err| ProviderError::SpawnFailed {
         member: req.member.to_string(),

@@ -11,8 +11,10 @@ use chrono::Utc;
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::adapters::config::{CacheConfig, load_or_detect_project_config};
 use crate::adapters::git;
 use crate::adapters::platform::{self, canonicalize, is_executable_file};
+use crate::adapters::worktree_cache;
 use crate::core::error::CoreError;
 use crate::core::verify_pack::{
     VerificationPackRun, VerifyPackDescriptor, parse_leaked_processes, parse_verify_summary_json,
@@ -131,6 +133,8 @@ pub fn run_verification_pack(opts: VerifyPackRunOptions) -> Result<VerificationP
     validate_pack_name(&opts.pack_name)?;
     let target = validate_verify_target(&opts.target)?;
     let repo = canonicalize(&opts.repo_root)?;
+    let project_config = load_or_detect_project_config(&repo).ok();
+    let cache_cfg = project_config.as_ref().map(|cfg| &cfg.cache);
     let ctl = resolve_pack_ctl(&repo, &opts.pack_name)?;
     fs::create_dir_all(&opts.run_dir)?;
     let run_dir = canonicalize(&opts.run_dir)?;
@@ -150,12 +154,14 @@ pub fn run_verification_pack(opts: VerifyPackRunOptions) -> Result<VerificationP
     let lim = (secs > 0).then(|| Duration::from_secs(secs));
     let mut tags = Vec::new();
     let mut exec = |n: &'static str, a: &[&str]| -> Result<(bool, String), E> {
-        let (ok, tag, out) = run_ctl(&ctl, &repo, n, a, lim)?;
+        let (ok, tag, out) = run_ctl(&ctl, &repo, cache_cfg, n, a, lim)?;
         tags.push(format!("{n}={tag}"));
         Ok((ok, out))
     };
     let up_ok = exec("up", &["up", "--state-dir", &st])?.0;
-    let do_seed = opts.seed.unwrap_or_else(|| ctl_supports_seed(&ctl, &repo));
+    let do_seed = opts
+        .seed
+        .unwrap_or_else(|| ctl_supports_seed(&ctl, &repo, cache_cfg));
     let seed_ok = !do_seed || (up_ok && exec("seed", &["seed", "--state-dir", &st])?.0);
     let doctor_passed = up_ok && seed_ok && exec("doctor", &["doctor", "--state-dir", &st])?.0;
     let _ = fs::remove_file(ev_dir.join("summary.json"));
@@ -224,8 +230,15 @@ fn resolve_pack_ctl(repo: &Path, pack: &str) -> Result<PathBuf, E> {
     }
 }
 
-fn ctl_supports_seed(ctl: &Path, repo: &Path) -> bool {
-    if let Ok((ok, _, out)) = run_ctl(ctl, repo, "help", &["help"], Some(Duration::from_secs(15))) {
+fn ctl_supports_seed(ctl: &Path, repo: &Path, cache: Option<&CacheConfig>) -> bool {
+    if let Ok((ok, _, out)) = run_ctl(
+        ctl,
+        repo,
+        cache,
+        "help",
+        &["help"],
+        Some(Duration::from_secs(15)),
+    ) {
         let sep = |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-');
         if out.split(sep).any(|t| t == "seed") {
             return true;
@@ -244,6 +257,7 @@ fn ctl_supports_seed(ctl: &Path, repo: &Path) -> bool {
 fn run_ctl(
     ctl: &Path,
     cwd: &Path,
+    cache: Option<&CacheConfig>,
     step: &'static str,
     args: &[&str],
     limit: Option<Duration>,
@@ -255,6 +269,7 @@ fn run_ctl(
     cmd.args(args).current_dir(cwd).stdin(Stdio::null());
     cmd.stdout(Stdio::from(out_f)).stderr(Stdio::from(err_f));
     platform::configure_background_command(&mut cmd);
+    worktree_cache::apply_build_cache_env(&mut cmd, cache, cwd);
     #[cfg(unix)]
     if limit.is_some() {
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);

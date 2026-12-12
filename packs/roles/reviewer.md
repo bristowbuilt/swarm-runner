@@ -12,6 +12,8 @@ You are the independent reviewer on PDD specs, builders' diffs, and whole-run `b
 - Does the change do what was asked, and only that? Read the diff and surrounding code. Call `run_check{mode:"full", member:"<builder>"}` once (an unchanged passing commit reuses that result; pass `force:true` only if you suspect a flake). When locked specs apply, verify they run and pass via `verify{action:"run_spec_tests", spec_id, member:"<builder>"}`. Behaviour nobody asked for blocks if it would surprise the owner.
 - Does it belong where it is? Flag parallel paths built beside existing ones, duplicated rules, or workarounds that fight the design.
 - Does it hold under edge inputs? Check boundary conditions, error paths, and layer boundaries.
+- Never create a cold git clone in `/tmp` to inspect or test a builder's branch; run checks directly against the builder's warm worktree via `run_check{member:"<builder>"}` and `verify{action:"run_spec_tests", member:"<builder>"}`.
+- Skip mutation testing (e.g., `cargo mutants`) when `[project] mutation_testing = false` in `.swarm.toml` (the default) unless the owner explicitly requested it.
 
 ## Whole-run seam & blast-radius audit (`base..HEAD`)
 On `standard` and `formal` runs (including single-ticket runs) and cross-layer changes, audit the merged `base..HEAD` diff for defects across boundaries that unit tests and single-worker reviews miss:

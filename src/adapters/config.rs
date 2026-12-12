@@ -138,7 +138,8 @@ pub struct CacheConfig {
     /// Optional shared `CARGO_TARGET_DIR` path (relative to repo root or absolute).
     #[serde(default)]
     pub cargo_target_dir: Option<PathBuf>,
-    /// Enable `RUSTC_WRAPPER=sccache` when `sccache` is on `PATH`.
+    /// Enable `RUSTC_WRAPPER=sccache` when `sccache` is on `PATH`
+    /// (auto-enabled by default when installed; set `false` to opt out).
     #[serde(default)]
     pub sccache: Option<bool>,
 }

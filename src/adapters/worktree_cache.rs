@@ -2,13 +2,25 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::adapters::config::CacheConfig;
+use crate::adapters::config::{CacheConfig, load_or_detect_project_config};
 
 /// Directories pre-warmed from the root repo into new git worktrees when git-ignored.
-pub const WARM_CACHE_PATHS: &[&str] = &["target", "node_modules", ".next/cache", ".turbo", ".venv"];
+pub const WARM_CACHE_PATHS: &[&str] = &[
+    "target",
+    "node_modules",
+    ".next/cache",
+    ".turbo",
+    ".venv",
+    ".build",
+    "ios/.build",
+];
 
-/// Default maximum size (10 GiB) for cloning a root repo's `target/` into a new worktree.
-/// Skipping oversized `target/` trees prevents stale Cargo bloat from multiplying across worktrees.
+/// Mutable compiled-artifact directories subject to `max_target_bytes` warm-size capping.
+const SIZE_CAPPED_BUILD_PATHS: &[&str] = &["target", ".build", "ios/.build"];
+
+/// Default maximum size (10 GiB) for cloning a root repo's compiled build caches (`target/`,
+/// `.build/`, `ios/.build/`) into a new worktree.
+/// Skipping oversized build trees prevents stale artifact bloat from multiplying across worktrees.
 pub const DEFAULT_MAX_WARM_TARGET_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 
 const NODE_LOCKFILES: &[&str] = &[
@@ -46,9 +58,10 @@ pub struct WarmCacheOutcome {
 /// Best-effort cache warming for a newly created git worktree.
 ///
 /// On macOS APFS, uses `cp -cR` (Copy-on-Write clone) for `target/`, `node_modules/`,
-/// `.next/cache`, `.turbo`, and `.venv` when present in `repo` and git-ignored.
-/// On non-APFS filesystems (or if `cp -cR` fails), falls back to symlinking `node_modules`
-/// and `.venv` only when lockfiles match identically. Never symlinks `target/`.
+/// `.next/cache`, `.turbo`, `.venv`, `.build/`, and `ios/.build/` when present in `repo` and
+/// git-ignored. On non-APFS filesystems (or if `cp -cR` fails), falls back to symlinking
+/// `node_modules` and `.venv` only when lockfiles match identically. Never symlinks mutable
+/// compiled build directories (`target/`, `.build/`, `ios/.build/`).
 pub fn warm_worktree_caches(repo: &Path, worktree_dir: &Path) -> Vec<WarmCacheOutcome> {
     warm_worktree_caches_with_mode(repo, worktree_dir, cfg!(target_os = "macos"))
 }
@@ -140,12 +153,24 @@ pub fn warmer_links(repo: &Path, worktree_dir: &Path) -> Vec<&'static str> {
 
 /// Computes optional `CARGO_TARGET_DIR` and `RUSTC_WRAPPER` (sccache) environment overrides
 /// without overriding explicit caller environment variables.
+///
+/// When `config` is `None`, resolves `.swarm.toml` (or `.swarm/project.toml`) from `repo_root`
+/// so `[cache]` settings — including explicit `sccache = false` opt-outs — never leak through
+/// `None` callers.
 pub fn build_cache_env_overrides(
     config: Option<&CacheConfig>,
     repo_root: &Path,
 ) -> Vec<(&'static str, String)> {
+    let resolved_cfg = if config.is_none() {
+        load_or_detect_project_config(repo_root)
+            .ok()
+            .map(|cfg| cfg.cache)
+    } else {
+        None
+    };
+    let effective_cfg = config.or(resolved_cfg.as_ref());
     build_cache_env_overrides_with_env(
-        config,
+        effective_cfg,
         repo_root,
         std::env::var("CARGO_TARGET_DIR").ok().as_deref(),
         std::env::var("SWARM_CARGO_TARGET_DIR").ok().as_deref(),
@@ -186,7 +211,7 @@ pub fn build_cache_env_overrides_with_env(
     if existing_rustc_wrapper.is_none_or(|v| v.trim().is_empty()) {
         let sccache_enabled = parse_optional_bool(swarm_sccache_env)
             .or_else(|| config.and_then(|c| c.sccache))
-            .unwrap_or(false);
+            .unwrap_or(true);
         if sccache_enabled && let Some(bin) = sccache_path {
             out.push(("RUSTC_WRAPPER", bin.to_string_lossy().into_owned()));
         }
@@ -234,7 +259,7 @@ fn warm_single_cache(
 
     let canonical_src = crate::adapters::platform::canonicalize(&src).unwrap_or(src);
 
-    if rel_path == "target"
+    if SIZE_CAPPED_BUILD_PATHS.contains(&rel_path)
         && max_target_bytes.is_some_and(|limit| dir_exceeds_bytes(&canonical_src, limit))
     {
         return WarmCacheStrategy::Skipped;
@@ -422,11 +447,14 @@ fn parse_optional_bool(raw: Option<&str>) -> Option<bool> {
 
 fn find_executable_on_path(binary: &str) -> Option<PathBuf> {
     let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(binary);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+    let pathext = cfg!(windows)
+        .then(|| std::env::var("PATHEXT").ok())
+        .flatten();
+    crate::adapters::platform::find_executable_in_dirs(
+        binary,
+        &dirs,
+        pathext.as_deref(),
+        cfg!(windows),
+    )
 }

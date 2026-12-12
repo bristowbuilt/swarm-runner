@@ -1,0 +1,878 @@
+#!/usr/bin/env node
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const http = require('node:http');
+const net = require('node:net');
+const { spawn, execFileSync } = require('node:child_process');
+
+const RUN_ID = 'bench-worktree-cache-05';
+const NUM_DEP_CRATES = 8;
+const MIN_REDUCTION_PCT = 60.0;
+
+function usage() {
+  return [
+    'Usage: bench run --trials <N> --state-dir <DIR> --evidence-dir <DIR> [--baseline <PATH>] [--binary <PATH>] [--compare-binary <PATH>]',
+    '',
+    'Benchmarks Ticket T3 (`opt-05-worker-build-cache`):',
+    '  Secondary-worktree incremental Rust rebuild time with `[cache] cargo_target_dir`',
+    '  propagated by live `swarm-runner` (`verify_pack` + linked git worktree) vs cold/uncached',
+    '  secondary-worktree rebuild baseline (zero network access; local vendor dependency crates).',
+    '',
+    'Metrics:',
+    '  1. cached_worktree_rebuild_ms (ms, lower is better)  — secondary-worktree incremental `cargo build --lib` via live `swarm-runner` with `[cache]`',
+    '  2. cold_uncached_rebuild_ms   (ms, lower is better)  — secondary-worktree `cargo build --lib` without `[cache]` propagation (uncached control)',
+    '  3. rebuild_reduction_pct      (%, higher is better)  — wall-clock reduction vs cold/uncached baseline (gate: >= 60%)',
+  ].join('\n');
+}
+
+function fail(msg) {
+  process.stderr.write(`worktree-build-cache/bench error: ${msg}\n`);
+  process.exit(1);
+}
+
+function parseArgs(argv) {
+  const args = argv.slice(2);
+  if (args.includes('-h') || args.includes('--help')) {
+    process.stdout.write(`${usage()}\n`);
+    process.exit(0);
+  }
+  const sub = args[0];
+  if (sub !== 'run') {
+    fail(`unsupported subcommand '${sub || ''}'.\n${usage()}`);
+  }
+  const opts = {
+    trials: 5,
+    stateDir: null,
+    evidenceDir: null,
+    baseline: null,
+    binary: null,
+    compareBinary: null,
+  };
+  for (let i = 1; i < args.length; i += 1) {
+    const flag = args[i];
+    const next = () => {
+      if (i + 1 >= args.length) fail(`missing value for ${flag}`);
+      i += 1;
+      return args[i];
+    };
+    if (flag === '--trials') opts.trials = Number.parseInt(next(), 10);
+    else if (flag === '--state-dir') opts.stateDir = next();
+    else if (flag === '--evidence-dir') opts.evidenceDir = next();
+    else if (flag === '--baseline') opts.baseline = next();
+    else if (flag === '--binary') opts.binary = next();
+    else if (flag === '--compare-binary') opts.compareBinary = next();
+    else fail(`unknown option: ${flag}`);
+  }
+  if (!Number.isInteger(opts.trials) || opts.trials < 1) {
+    fail('--trials must be a positive integer');
+  }
+  if (!opts.stateDir) fail('--state-dir is required');
+  if (!opts.evidenceDir) fail('--evidence-dir is required');
+  return opts;
+}
+
+function isSubpath(parentReal, childReal) {
+  const rel = path.relative(parentReal, childReal);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function ensureExecutable(binPath, label) {
+  if (!binPath) fail(`missing ${label} binary path`);
+  const resolved = path.resolve(binPath);
+  if (!fs.existsSync(resolved)) {
+    fail(`${label} binary not found at ${resolved} (build with \`cargo build --release --bin swarm-runner\`)`);
+  }
+  const st = fs.statSync(resolved);
+  if (!st.isFile()) fail(`${label} path is not a file: ${resolved}`);
+  try {
+    fs.accessSync(resolved, fs.constants.X_OK);
+  } catch {
+    fail(`${label} binary is not executable: ${resolved}`);
+  }
+  const real = fs.realpathSync(resolved);
+  if (real.includes('/target/debug/') || real.includes('\\target\\debug\\')) {
+    fail(`${label} binary points to a debug build (${real}); release build required (\`cargo build --release --bin swarm-runner\`)`);
+  }
+  return real;
+}
+
+function round3(v) {
+  return Math.round(v * 1000) / 1000;
+}
+
+function computeStats(samples) {
+  const sorted = [...samples].sort((a, b) => a - b);
+  const n = sorted.length;
+  const min = sorted[0];
+  const max = sorted[n - 1];
+  const median = n % 2 === 1 ? sorted[(n - 1) / 2] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
+  const p95Idx = Math.max(0, Math.min(n - 1, Math.ceil(n * 0.95) - 1));
+  const p95 = sorted[p95Idx];
+  const mean = samples.reduce((a, b) => a + b, 0) / n;
+  let cvPct = 0;
+  if (n > 1 && Math.abs(mean) > Number.EPSILON) {
+    const variance = samples.reduce((acc, v) => acc + (v - mean) ** 2, 0) / (n - 1);
+    cvPct = (Math.sqrt(variance) / Math.abs(mean)) * 100;
+  }
+  return {
+    trials: n,
+    median: round3(median),
+    min: round3(min),
+    max: round3(max),
+    p95: round3(p95),
+    cv_pct: round3(cvPct),
+    samples: samples.map(round3),
+  };
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function pickPort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = addr && typeof addr === 'object' ? addr.port : null;
+      srv.close((err) => {
+        if (err) reject(err);
+        else if (!port) reject(new Error('failed to allocate ephemeral port'));
+        else resolve(port);
+      });
+    });
+  });
+}
+
+function httpRequest(agent, port, method, reqPath, headers, bodyObj, timeoutMs = 120000) {
+  return new Promise((resolve, reject) => {
+    const payload = bodyObj !== undefined ? JSON.stringify(bodyObj) : null;
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port,
+        path: reqPath,
+        method,
+        agent,
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
+          ...headers,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          resolve({ status: res.statusCode || 0, text });
+        });
+      },
+    );
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`HTTP timeout on ${method} ${reqPath}`)));
+    req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+async function stopProcess(proc, trackedPids) {
+  if (!proc || !proc.pid) return;
+  const pid = proc.pid;
+  if (proc.exitCode === null) {
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch {
+      // already exited
+    }
+    const deadline = Date.now() + 3000;
+    while (proc.exitCode === null && Date.now() < deadline) {
+      await sleepMs(40);
+    }
+    if (proc.exitCode === null) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // already exited
+      }
+      await sleepMs(50);
+    }
+  }
+  try {
+    process.kill(pid, 0);
+  } catch {
+    trackedPids.delete(pid);
+  }
+}
+
+function readMemberTokensFromDb(dbPath) {
+  const py = [
+    'import json, sqlite3, sys',
+    'conn = sqlite3.connect(sys.argv[1])',
+    'rows = conn.execute("SELECT name, auth_token FROM members").fetchall()',
+    'print(json.dumps({name: tok for name, tok in rows}))',
+  ].join('\n');
+  const out = execFileSync('python3', ['-c', py, dbPath], { encoding: 'utf8' });
+  return JSON.parse(out);
+}
+
+function gitIn(cwd, args) {
+  return execFileSync(
+    'git',
+    [
+      '-C', cwd,
+      '-c', 'user.name=Bench',
+      '-c', 'user.email=bench@local.invalid',
+      '-c', 'core.autocrlf=false',
+      '-c', 'core.eol=lf',
+      ...args,
+    ],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+  ).trim();
+}
+
+function writeFileEnsureDir(filePath, content) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, content);
+}
+
+function cleanCargoEnv(extra = {}) {
+  const env = { ...process.env, RUST_LOG: 'error' };
+  delete env.CARGO_TARGET_DIR;
+  delete env.SWARM_CARGO_TARGET_DIR;
+  delete env.RUSTC_WRAPPER;
+  delete env.SWARM_SCCACHE;
+  return { ...env, ...extra };
+}
+
+/**
+ * Generates a realistic offline Rust dependency crate with enough type-checking / borrow-checking
+ * and generic monomorphization work so compiling 8 crates cold takes ~1.5-2.5s while an
+ * incremental rebuild of only the leaf crate takes ~0.15-0.30s.
+ */
+function generateDepCrateSource(idx) {
+  const lines = [
+    `//! Synthetic offline dependency crate dep_${String(idx).padStart(2, '0')} for build-cache benchmarking.`,
+    '',
+    'use std::collections::BTreeMap;',
+    '',
+    `#[derive(Debug, Clone, PartialEq, Eq)]`,
+    `pub struct Record${idx} {`,
+    '    pub id: u64,',
+    '    pub tag: String,',
+    '    pub weights: Vec<u64>,',
+    '}',
+    '',
+    `#[derive(Debug, Clone, Copy, PartialEq, Eq)]`,
+    `pub enum Op${idx} {`,
+  ];
+  for (let v = 0; v < 24; v += 1) {
+    lines.push(`    Variant${v}(u32),`);
+  }
+  lines.push('}', '');
+  lines.push(`impl Op${idx} {`);
+  lines.push('    pub fn eval(self, seed: u64) -> u64 {');
+  lines.push('        match self {');
+  for (let v = 0; v < 24; v += 1) {
+    lines.push(`            Self::Variant${v}(x) => seed.wrapping_mul(${v + idx + 3}).wrapping_add(u64::from(x)),`);
+  }
+  lines.push('        }');
+  lines.push('    }');
+  lines.push('}', '');
+  lines.push(`pub fn transform_generic_${idx}<T, F>(items: &[T], mut f: F) -> BTreeMap<usize, u64>`);
+  lines.push('where');
+  lines.push('    F: FnMut(usize, &T) -> u64,');
+  lines.push('{');
+  lines.push('    let mut map = BTreeMap::new();');
+  lines.push('    for (i, item) in items.iter().enumerate() {');
+  lines.push('        map.insert(i, f(i, item));');
+  lines.push('    }');
+  lines.push('    map');
+  lines.push('}', '');
+  for (let fnIdx = 0; fnIdx < 24; fnIdx += 1) {
+    lines.push(`pub fn compute_${idx}_${fnIdx}(input: &[u64]) -> Record${idx} {`);
+    lines.push(`    let mut acc: u64 = ${(idx + 1) * 17 + fnIdx};`);
+    lines.push('    let mut weights = Vec::with_capacity(input.len());');
+    lines.push('    for (pos, &val) in input.iter().enumerate() {');
+    lines.push(`        let op = Op${idx}::Variant${fnIdx % 24}((pos as u32).wrapping_add(val as u32));`);
+    lines.push('        acc = acc.wrapping_add(op.eval(val));');
+    lines.push('        weights.push(acc);');
+    lines.push('    }');
+    lines.push(`    let mapped = transform_generic_${idx}(&weights, |i, w| w.wrapping_add(i as u64));`);
+    lines.push(`    let id = mapped.values().fold(acc, |a, b| a.wrapping_add(*b));`);
+    lines.push(`    Record${idx} { id, tag: format!("dep-${idx}-fn-${fnIdx}-{}", weights.len()), weights }`);
+    lines.push('}', '');
+  }
+  lines.push(`pub fn summary_${idx}(seed: u64) -> u64 {`);
+  lines.push('    let buf = [seed, seed ^ 0x55aa, seed.wrapping_add(13)];');
+  lines.push('    let mut total = 0u64;');
+  for (let fnIdx = 0; fnIdx < 24; fnIdx += 1) {
+    lines.push(`    total = total.wrapping_add(compute_${idx}_${fnIdx}(&buf).id);`);
+  }
+  lines.push('    total');
+  lines.push('}', '');
+  return `${lines.join('\n')}\n`;
+}
+
+function generateAppLibSource(nonce) {
+  const lines = [
+    `pub const TRIAL_NONCE: u64 = ${nonce};`,
+    '',
+    'pub fn run_workload(seed: u64) -> u64 {',
+    '    let mut total = seed.wrapping_add(TRIAL_NONCE);',
+  ];
+  for (let i = 1; i <= NUM_DEP_CRATES; i += 1) {
+    const pad = String(i).padStart(2, '0');
+    lines.push(`    total = total.wrapping_add(dep_${pad}::summary_${i}(total));`);
+  }
+  lines.push('    total');
+  lines.push('}', '');
+  return `${lines.join('\n')}\n`;
+}
+
+async function startIsolatedSlot(binPath, stateDir, label, trackedPids) {
+  const slotDir = path.join(stateDir, `slot-${label}`);
+  const vendorDir = path.join(slotDir, 'vendor-deps');
+  const benchRepo = path.join(slotDir, 'bench-repo');
+  const runDir = path.join(benchRepo, '.swarm', 'runs', RUN_ID);
+  const sharedTarget = path.join(benchRepo, '.shared-target');
+  const probeCfgPath = path.join(slotDir, 'probe-target.json');
+  const timingOutPath = path.join(slotDir, 'last-timing.json');
+
+  fs.rmSync(slotDir, { recursive: true, force: true });
+  fs.mkdirSync(vendorDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(benchRepo, { recursive: true, mode: 0o700 });
+
+  // 1. Create offline vendor dependency crates at a fixed path outside the repo
+  //    (mirroring `$CARGO_HOME/registry/src/...`, which stays path-identical across git worktrees).
+  const depEntries = [];
+  for (let i = 1; i <= NUM_DEP_CRATES; i += 1) {
+    const pad = String(i).padStart(2, '0');
+    const depName = `dep_${pad}`;
+    const depDir = path.join(vendorDir, depName);
+    writeFileEnsureDir(
+      path.join(depDir, 'Cargo.toml'),
+      [
+        '[package]',
+        `name = "${depName}"`,
+        'version = "0.1.0"',
+        'edition = "2021"',
+        '',
+      ].join('\n'),
+    );
+    writeFileEnsureDir(path.join(depDir, 'src/lib.rs'), generateDepCrateSource(i));
+    depEntries.push(`${depName} = { path = ${JSON.stringify(depDir)} }`);
+  }
+
+  // 2. Create the isolated Rust repo with `.swarm.toml` configuring `[cache] cargo_target_dir`.
+  writeFileEnsureDir(
+    path.join(benchRepo, '.gitignore'),
+    [
+      'target/',
+      '.shared-target/',
+      '.swarm/runs/',
+      '',
+    ].join('\n'),
+  );
+  writeFileEnsureDir(
+    path.join(benchRepo, '.swarm.toml'),
+    [
+      '[project]',
+      'name = "worktree-build-cache-bench"',
+      'posture = "greenfield"',
+      'jigs = ["rust"]',
+      '',
+      '[cache]',
+      'warm_worktrees = false',
+      'cargo_target_dir = ".shared-target"',
+      'sccache = false',
+      '',
+    ].join('\n'),
+  );
+  writeFileEnsureDir(
+    path.join(benchRepo, 'Cargo.toml'),
+    [
+      '[package]',
+      'name = "bench_app"',
+      'version = "0.1.0"',
+      'edition = "2021"',
+      '',
+      '[dependencies]',
+      ...depEntries,
+      '',
+    ].join('\n'),
+  );
+  writeFileEnsureDir(path.join(benchRepo, 'src/lib.rs'), generateAppLibSource(0));
+
+  // 3. Install `.swarm/verify/worktree-rebuild/ctl` that runs `cargo check --offline` against the
+  //    linked secondary worktree using whatever `CARGO_TARGET_DIR` `swarm-runner` propagated.
+  const ctlPath = path.join(benchRepo, '.swarm', 'verify', 'worktree-rebuild', 'ctl');
+  const ctlScript = [
+    '#!/usr/bin/env node',
+    "'use strict';",
+    "const fs = require('node:fs');",
+    "const path = require('node:path');",
+    "const { spawnSync } = require('node:child_process');",
+    `const probeCfgPath = ${JSON.stringify(probeCfgPath)};`,
+    `const timingOutPath = ${JSON.stringify(timingOutPath)};`,
+    'const cmd = process.argv[2] || "";',
+    'if (cmd === "help") {',
+    '  process.stdout.write("up doctor verify down\\n");',
+    '  process.exit(0);',
+    '}',
+    'if (cmd === "up" || cmd === "doctor") {',
+    '  process.exit(0);',
+    '}',
+    'if (cmd === "down") {',
+    '  process.stdout.write(JSON.stringify({ lingeringProcesses: 0 }) + "\\n");',
+    '  process.exit(0);',
+    '}',
+    'if (cmd === "verify") {',
+    '  const evIdx = process.argv.indexOf("--evidence-dir");',
+    '  const evDir = evIdx >= 0 ? process.argv[evIdx + 1] : null;',
+    '  const cfg = JSON.parse(fs.readFileSync(probeCfgPath, "utf8"));',
+    '  const manifest = path.join(cfg.worktree, "Cargo.toml");',
+    '  const t0 = process.hrtime.bigint();',
+    '  const res = spawnSync("cargo", ["build", "--lib", "--offline", "--quiet", "--manifest-path", manifest], {',
+    '    cwd: cfg.worktree,',
+    '    env: process.env,',
+    '    encoding: "utf8",',
+    '  });',
+    '  const elapsedMs = Number(process.hrtime.bigint() - t0) / 1e6;',
+    '  const passed = res.status === 0;',
+    '  fs.writeFileSync(timingOutPath, JSON.stringify({',
+    '    elapsed_ms: elapsedMs,',
+    '    passed,',
+    '    cargo_target_dir: process.env.CARGO_TARGET_DIR || null,',
+    '    rustc_wrapper: process.env.RUSTC_WRAPPER || null,',
+    '    stderr: res.stderr || "",',
+    '  }, null, 2));',
+    '  if (evDir) {',
+    '    fs.mkdirSync(evDir, { recursive: true });',
+    '    fs.writeFileSync(path.join(evDir, "summary.json"), JSON.stringify({',
+    '      features: [{ id: "worktree-rebuild", passed }],',
+    '    }));',
+    '  }',
+    '  process.exit(passed ? 0 : 1);',
+    '}',
+    'process.exit(1);',
+    '',
+  ].join('\n');
+  writeFileEnsureDir(ctlPath, ctlScript);
+  fs.chmodSync(ctlPath, 0o755);
+
+  // 4. Initialize git repo with deterministic LF settings and generate Cargo.lock offline.
+  gitIn(benchRepo, ['init', '-q']);
+  gitIn(benchRepo, ['config', 'core.autocrlf', 'false']);
+  gitIn(benchRepo, ['config', 'core.eol', 'lf']);
+
+  // Pre-warm root `.shared-target` once (untimed setup, mirroring a repo built once on main).
+  execFileSync('cargo', ['build', '--lib', '--offline', '--quiet'], {
+    cwd: benchRepo,
+    env: cleanCargoEnv({ CARGO_TARGET_DIR: sharedTarget }),
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+
+  gitIn(benchRepo, ['add', '-A']);
+  gitIn(benchRepo, ['commit', '-q', '-m', 'init offline rust worktree-cache bench repo']);
+
+  // 5. Boot real `swarm-runner mcp-serve` in hermetic env (no ambient CARGO_TARGET_DIR / RUSTC_WRAPPER).
+  const port = await pickPort();
+  const proc = spawn(
+    binPath,
+    ['mcp-serve', '--target', benchRepo, '--run-dir', runDir, '--port', String(port), '--watchdog-secs', '300'],
+    {
+      cwd: slotDir,
+      env: cleanCargoEnv(),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+  if (!proc.pid) throw new Error(`failed to spawn mcp-serve for ${label}`);
+  trackedPids.add(proc.pid);
+
+  let outBuf = '';
+  let errBuf = '';
+  let coordToken = null;
+  proc.stdout.on('data', (c) => {
+    outBuf += c.toString('utf8');
+    if (!coordToken) {
+      const m = outBuf.match(/coordinator_token:\s*([^\r\n]+)/);
+      if (m) coordToken = m[1].trim();
+    }
+  });
+  proc.stderr.on('data', (c) => {
+    errBuf += c.toString('utf8');
+  });
+
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 8 });
+  let ready = false;
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null) {
+      throw new Error(`mcp-serve (${label}) exited early (${proc.exitCode}): ${errBuf}`);
+    }
+    if (coordToken) {
+      try {
+        const res = await httpRequest(agent, port, 'GET', '/health', {}, undefined, 5000);
+        if (res.status === 200) {
+          ready = true;
+          break;
+        }
+      } catch {
+        // retry
+      }
+    }
+    await sleepMs(40);
+  }
+  if (!ready || !coordToken) {
+    await stopProcess(proc, trackedPids);
+    throw new Error(`mcp-serve (${label}) timed out waiting for /health: ${errBuf}`);
+  }
+
+  let rpcId = 1;
+  let tokens = { coordinator: coordToken };
+
+  async function callMcpOk(memberName, toolName, toolArgs) {
+    const tok = tokens[memberName];
+    if (!tok) throw new Error(`missing auth token for ${memberName}`);
+    const id = rpcId;
+    rpcId += 1;
+    const res = await httpRequest(
+      agent,
+      port,
+      'POST',
+      '/mcp',
+      { Authorization: `Bearer ${tok}` },
+      { jsonrpc: '2.0', id, method: 'tools/call', params: { name: toolName, arguments: toolArgs } },
+      120000,
+    );
+    if (res.status !== 200) {
+      throw new Error(`POST /mcp (${memberName} ${toolName}) HTTP ${res.status}: ${res.text}`);
+    }
+    const body = JSON.parse(res.text);
+    if (body.error) {
+      throw new Error(`${label} ${memberName} ${toolName} RPC error: ${body.error.message || JSON.stringify(body.error)}`);
+    }
+    const text = body.result && Array.isArray(body.result.content) && body.result.content[0]
+      ? body.result.content[0].text
+      : '{}';
+    if (body.result && body.result.isError) {
+      throw new Error(`${label} ${memberName} ${toolName} failed: ${text}`);
+    }
+    return JSON.parse(text);
+  }
+
+  // 6. Add a secondary-worktree builder and independent QA verifier via MCP.
+  const b1 = await callMcpOk('coordinator', 'swarm', {
+    action: 'add',
+    name: 'builder-1',
+    role: 'builder',
+    brief: 'Secondary worktree builder for build-cache benchmark',
+    workspace: 'share',
+    owned_paths: ['src/lib.rs'],
+  });
+  await callMcpOk('coordinator', 'swarm', {
+    action: 'add',
+    name: 'qa-1',
+    role: 'qa',
+    brief: 'Independent QA verifier for build-cache benchmark',
+    workspace: 'inherit',
+  });
+  tokens = readMemberTokensFromDb(path.join(runDir, 'run.db'));
+  if (!tokens['qa-1']) throw new Error('missing auth token for qa-1 in run.db');
+
+  const worktreeDir = b1.workspace_path;
+  writeFileEnsureDir(probeCfgPath, JSON.stringify({ worktree: worktreeDir }, null, 2));
+
+  return {
+    label,
+    slotDir,
+    benchRepo,
+    sharedTarget,
+    worktreeDir,
+    timingOutPath,
+    callMcpOk,
+    async stop() {
+      agent.destroy();
+      await stopProcess(proc, trackedPids);
+    },
+  };
+}
+
+function runColdSecondaryRebuild(slot, nonce) {
+  const coldTarget = path.join(slot.slotDir, `cold-target-${nonce}`);
+  fs.rmSync(coldTarget, { recursive: true, force: true });
+  writeFileEnsureDir(path.join(slot.worktreeDir, 'src/lib.rs'), generateAppLibSource(nonce));
+  const manifest = path.join(slot.worktreeDir, 'Cargo.toml');
+  const t0 = process.hrtime.bigint();
+  execFileSync('cargo', ['build', '--lib', '--offline', '--quiet', '--manifest-path', manifest], {
+    cwd: slot.worktreeDir,
+    env: cleanCargoEnv({ CARGO_TARGET_DIR: coldTarget }),
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const elapsedMs = Number(process.hrtime.bigint() - t0) / 1e6;
+  fs.rmSync(coldTarget, { recursive: true, force: true });
+  return elapsedMs;
+}
+
+async function runCachedSecondaryRebuildViaSwarmRunner(slot, nonce) {
+  // Remove local worktree target/ before each trial so a binary that ignores `[cache]` genuinely
+  // suffers a cold rebuild rather than reusing local state from a prior trial.
+  fs.rmSync(path.join(slot.worktreeDir, 'target'), { recursive: true, force: true });
+  fs.rmSync(slot.timingOutPath, { force: true });
+  writeFileEnsureDir(path.join(slot.worktreeDir, 'src/lib.rs'), generateAppLibSource(nonce));
+
+  const res = await slot.callMcpOk('qa-1', 'run_verification_pack', {
+    pack: 'worktree-rebuild',
+    target: 'all',
+    seed: false,
+  });
+  if (!res || res.passed !== true) {
+    throw new Error(`${slot.label} run_verification_pack failed: ${JSON.stringify(res)}`);
+  }
+  const timing = JSON.parse(fs.readFileSync(slot.timingOutPath, 'utf8'));
+  if (!timing.passed) {
+    throw new Error(`${slot.label} ctl cargo check failed: ${timing.stderr}`);
+  }
+  return {
+    elapsedMs: timing.elapsed_ms,
+    propagatedTargetDir: timing.cargo_target_dir,
+  };
+}
+
+async function runSingleTrial(slot, trialIdx, isPrimary) {
+  const cachedNonce = trialIdx * 10 + 1;
+  const coldNonce = trialIdx * 10 + 2;
+
+  let cachedRes;
+  let coldMs;
+  // Alternate cached vs cold execution order across trials to eliminate thermal/cache drift bias.
+  if (trialIdx % 2 === 1) {
+    cachedRes = await runCachedSecondaryRebuildViaSwarmRunner(slot, cachedNonce);
+    coldMs = runColdSecondaryRebuild(slot, coldNonce);
+  } else {
+    coldMs = runColdSecondaryRebuild(slot, coldNonce);
+    cachedRes = await runCachedSecondaryRebuildViaSwarmRunner(slot, cachedNonce);
+  }
+
+  const expectedTarget = fs.realpathSync(slot.sharedTarget);
+  const actualTarget = cachedRes.propagatedTargetDir && fs.existsSync(cachedRes.propagatedTargetDir)
+    ? fs.realpathSync(cachedRes.propagatedTargetDir)
+    : cachedRes.propagatedTargetDir;
+  const propagated = actualTarget === expectedTarget;
+  if (isPrimary && !propagated) {
+    throw new Error(
+      `primary binary did not propagate [cache] CARGO_TARGET_DIR (expected ${expectedTarget}, got ${actualTarget || 'MISSING'})`,
+    );
+  }
+
+  const reductionPct = coldMs > 0 ? ((coldMs - cachedRes.elapsedMs) / coldMs) * 100 : 0;
+  return {
+    cached_worktree_rebuild_ms: cachedRes.elapsedMs,
+    cold_uncached_rebuild_ms: coldMs,
+    rebuild_reduction_pct: reductionPct,
+    propagated,
+  };
+}
+
+function loadBaselineMap(baselinePath) {
+  if (!baselinePath) return null;
+  const resolved = path.resolve(baselinePath);
+  if (!fs.existsSync(resolved)) fail(`baseline file not found: ${resolved}`);
+  const parsed = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+  const map = new Map();
+  const fallbackLim = typeof parsed.max_regression_pct === 'number' ? parsed.max_regression_pct : null;
+  if (Array.isArray(parsed.metrics)) {
+    for (const m of parsed.metrics) {
+      if (m && typeof m.name === 'string' && typeof m.median === 'number') {
+        map.set(m.name, {
+          median: m.median,
+          lowerIsBetter: typeof m.lower_is_better === 'boolean' ? m.lower_is_better : true,
+          maxRegressionPct: typeof m.max_regression_pct === 'number' ? m.max_regression_pct : fallbackLim,
+        });
+      }
+    }
+  }
+  return { path: resolved, map, fallbackLim };
+}
+
+async function main() {
+  const opts = parseArgs(process.argv);
+  const repoRoot = fs.realpathSync(path.resolve(__dirname, '../../..'));
+  fs.mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(opts.evidenceDir, { recursive: true });
+  const stateReal = fs.realpathSync(opts.stateDir);
+  const evReal = fs.realpathSync(opts.evidenceDir);
+  if (isSubpath(repoRoot, stateReal)) {
+    fail(`--state-dir (${stateReal}) must be outside repo root (${repoRoot})`);
+  }
+
+  const defaultBin = process.env.SWARM_BENCH_BINARY || path.join(repoRoot, 'target/release/swarm-runner');
+  const primaryBin = ensureExecutable(opts.binary || defaultBin, 'primary');
+  const compareBin = opts.compareBinary ? ensureExecutable(opts.compareBinary, 'compare') : null;
+  const baselineInfo = loadBaselineMap(opts.baseline);
+
+  const trackedPids = new Set();
+  let slotA = null;
+  let slotB = null;
+  let errors = 0;
+  let errDetail = null;
+  let primaryPropagatedCount = 0;
+  let comparePropagatedCount = 0;
+
+  const metricSpecs = [
+    { name: 'cached_worktree_rebuild_ms', unit: 'ms', lower_is_better: true },
+    { name: 'cold_uncached_rebuild_ms', unit: 'ms', lower_is_better: true },
+    { name: 'rebuild_reduction_pct', unit: 'pct', lower_is_better: false },
+  ];
+  const samplesA = Object.fromEntries(metricSpecs.map((m) => [m.name, []]));
+  const samplesB = Object.fromEntries(metricSpecs.map((m) => [m.name, []]));
+
+  const cleanup = async () => {
+    if (slotA) {
+      try { await slotA.stop(); } catch { /* best-effort */ }
+      slotA = null;
+    }
+    if (slotB) {
+      try { await slotB.stop(); } catch { /* best-effort */ }
+      slotB = null;
+    }
+    for (const pid of [...trackedPids]) {
+      try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+      try { process.kill(pid, 0); } catch { trackedPids.delete(pid); }
+    }
+    for (const sub of ['slot-A', 'slot-B']) {
+      try { fs.rmSync(path.join(stateReal, sub), { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  };
+
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, () => {
+      cleanup().finally(() => process.exit(1));
+    });
+  }
+
+  try {
+    slotA = await startIsolatedSlot(primaryBin, stateReal, 'A', trackedPids);
+    if (compareBin) {
+      slotB = await startIsolatedSlot(compareBin, stateReal, 'B', trackedPids);
+    }
+
+    for (let t = 1; t <= opts.trials; t += 1) {
+      const order = compareBin ? (t % 2 === 1 ? ['A', 'B'] : ['B', 'A']) : ['A'];
+      for (const arm of order) {
+        if (arm === 'A') {
+          const r = await runSingleTrial(slotA, t, true);
+          if (r.propagated) primaryPropagatedCount += 1;
+          for (const m of metricSpecs) samplesA[m.name].push(r[m.name]);
+        } else {
+          const r = await runSingleTrial(slotB, t, false);
+          if (r.propagated) comparePropagatedCount += 1;
+          for (const m of metricSpecs) samplesB[m.name].push(r[m.name]);
+        }
+      }
+    }
+  } catch (err) {
+    errors += 1;
+    errDetail = err && err.stack ? String(err.message || err) : String(err);
+  } finally {
+    await cleanup();
+  }
+
+  const lingering = trackedPids.size;
+  let anyRegressed = false;
+  const metrics = metricSpecs.map(({ name, unit, lower_is_better }) => {
+    const raw = samplesA[name];
+    const stats = raw.length > 0
+      ? computeStats(raw)
+      : { trials: 0, median: 0, min: 0, max: 0, p95: 0, cv_pct: 0, samples: [] };
+    const entry = {
+      name,
+      unit,
+      lower_is_better,
+      errors: errors > 0 && raw.length === 0 ? errors : 0,
+      ...stats,
+    };
+    const base = baselineInfo ? baselineInfo.map.get(name) : null;
+    if (base && stats.trials > 0 && Math.abs(base.median) > Number.EPSILON) {
+      const delta = round3(((stats.median - base.median) / Math.abs(base.median)) * 100);
+      entry.baseline_median = round3(base.median);
+      entry.delta_pct = delta;
+      if (base.maxRegressionPct !== null) {
+        entry.max_regression_pct = base.maxRegressionPct;
+        const regression = lower_is_better ? delta : -delta;
+        entry.regressed = regression > base.maxRegressionPct;
+        if (entry.regressed) anyRegressed = true;
+      }
+    }
+    return entry;
+  });
+
+  const reductionMetric = metrics.find((m) => m.name === 'rebuild_reduction_pct');
+  if (errors === 0 && reductionMetric && reductionMetric.median < MIN_REDUCTION_PCT) {
+    errors += 1;
+    errDetail = `secondary-worktree rebuild reduction ${reductionMetric.median}% is below required >= ${MIN_REDUCTION_PCT}% gate`;
+  }
+
+  let abComparison;
+  if (compareBin && errors === 0) {
+    abComparison = {};
+    for (const { name, unit } of metricSpecs) {
+      const aStats = computeStats(samplesA[name]);
+      const bStats = computeStats(samplesB[name]);
+      const speedup = aStats.median > 0 ? round3(bStats.median / aStats.median) : null;
+      const pctChange = bStats.median > 0 ? round3(((aStats.median - bStats.median) / bStats.median) * 100) : null;
+      abComparison[name] = {
+        unit,
+        primary_median: aStats.median,
+        compare_median: bStats.median,
+        speedup_x: speedup,
+        delta_vs_compare_pct: pctChange,
+      };
+    }
+  }
+
+  const result = {
+    bench: 'worktree-build-cache',
+    binary: primaryBin,
+    compare_binary: compareBin,
+    trials: opts.trials,
+    errors,
+    error_detail: errDetail,
+    regressed: anyRegressed,
+    leaked_processes: lingering,
+    metrics,
+    ab_comparison: abComparison,
+    diagnostics: {
+      dep_crates: NUM_DEP_CRATES,
+      min_reduction_pct_gate: MIN_REDUCTION_PCT,
+      primary_cache_env_propagated_trials: primaryPropagatedCount,
+      compare_cache_env_propagated_trials: compareBin ? comparePropagatedCount : undefined,
+    },
+    explain: {
+      workload: `Real release \`swarm-runner mcp-serve\` over ${opts.trials} measured trials against an isolated offline Rust workspace (${NUM_DEP_CRATES} local vendor dependency crates + leaf crate) with a linked git worktree (\`swarm{action:"add", workspace:"share"}\`). Each trial mutates 1 line in the secondary worktree and times \`cargo build --lib --offline\` run through live \`run_verification_pack\` (with \`[cache] cargo_target_dir\` propagated from \`.swarm.toml\`) against a cold/uncached secondary-worktree control rebuild in alternating order.`,
+      dominant_limiter: 'Prior to T3 (`opt-05-worker-build-cache`), worker drivers (`acp.rs`, `claude_cli.rs`) passed `None` to `apply_build_cache_env_tokio` and `verify_pack.rs` omitted build-cache env propagation entirely, forcing secondary worktrees to recompile all dependency crates from scratch on every fresh worktree or verification-pack run.',
+      measurement_hygiene: `Isolated offline git repo + vendor crates + Cargo target directories strictly inside outside-repo --state-dir; ambient CARGO_TARGET_DIR/SWARM_CARGO_TARGET_DIR/RUSTC_WRAPPER/SWARM_SCCACHE stripped before spawning mcp-serve; release-only binary enforced; alternating cached/cold order per trial; lingeringProcesses: ${lingering}.`,
+    },
+    summary: errors === 0
+      ? metrics.map((m) => `${m.name}=${m.median}${m.unit === 'ms' ? 'ms' : '%'}`).join(', ')
+      : `failed: ${errDetail}`,
+  };
+
+  fs.writeFileSync(path.join(evReal, 'result.json'), `${JSON.stringify(result, null, 2)}\n`);
+  fs.writeFileSync(path.join(evReal, 'summary.json'), `${JSON.stringify(result, null, 2)}\n`);
+  process.stdout.write(`${result.summary}\n`);
+  process.stdout.write(`lingeringProcesses: ${lingering}\n`);
+  if (errors > 0 || lingering > 0 || anyRegressed) {
+    process.exit(1);
+  }
+}
+
+main().catch((err) => {
+  process.stderr.write(`fatal: ${err && err.stack ? err.stack : err}\n`);
+  process.exit(1);
+});
