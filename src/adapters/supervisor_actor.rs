@@ -10,7 +10,7 @@ use crate::adapters::broker::SwarmBroker;
 use crate::adapters::drivers::{ActivityEvent, TurnExecutor, TurnRequest};
 use crate::adapters::provider::ProviderError;
 use crate::core::board::{BoardPost, SpawnFailureAction, format_spawn_blocked_summary};
-use crate::core::packs::{PromptInputs, compose_worker_prompt};
+use crate::core::packs::{PromptInputs, compose_worker_first_message, compose_worker_prompt};
 use crate::core::types::{MemberName, MemberState, RoleId, Seq};
 
 #[path = "supervisor_turn_recovery.rs"]
@@ -153,7 +153,7 @@ async fn run_member_loop_inner<E: TurnExecutor>(
             auto_count = 0;
             turn_retries = 0;
             retry = None;
-            pending_message = Some(msg);
+            pending_message = Some(prepend_parked_brief_if_any(&ctx.broker, &ctx.name, msg));
             continue;
         };
 
@@ -626,6 +626,22 @@ fn build_member_system_prompt(broker: &SwarmBroker, name: &MemberName, role: Rol
         jig_hints: &jigs,
         brief: "",
     })
+}
+
+fn prepend_parked_brief_if_any(broker: &SwarmBroker, name: &MemberName, wakeup: String) -> String {
+    let Some((brief_seq, brief)) = broker.take_parked_brief(name) else {
+        return wakeup;
+    };
+    let goal = broker.get_goal().ok().flatten();
+    let project_notes = broker.repo_root().join(".swarm").join("advisor.md");
+    let first = compose_worker_first_message(
+        goal.as_deref(),
+        project_notes.is_file().then_some(project_notes.as_path()),
+        &broker.list_notes(),
+        brief_seq,
+        &brief,
+    );
+    format!("{first}\n\n{wakeup}")
 }
 
 fn format_wakeup_delta(posts: &[BoardPost]) -> String {

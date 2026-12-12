@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -26,6 +27,9 @@ pub(super) fn spawn_escalation_listener<E: TurnExecutor + 'static>(
     run_title: String,
     broker: Arc<SwarmBroker>,
 ) -> tokio::task::JoinHandle<()> {
+    // Reconcile persisted broker holds against authoritative Hub escalation state on every
+    // launch and cold resume so any escalation resolved while inactive cannot strand a channel.
+    hub.sync_escalation_channel_holds(&repo_id, &run_id, &broker);
     let mut rx = broker.subscribe_events();
     tokio::spawn(async move {
         // When to sync without waiting for an event, and the pause to use if that try fails too.
@@ -54,7 +58,13 @@ pub(super) fn spawn_escalation_listener<E: TurnExecutor + 'static>(
                         false
                     }
                     Ok(BrokerEvent::EscalationRequested(req)) => {
-                        hub.handle_broker_escalation_request(&repo_id, &run_id, &run_title, &req);
+                        hub.handle_broker_escalation_request(
+                            &repo_id,
+                            &run_id,
+                            &run_title,
+                            &broker,
+                            &req,
+                        );
                         false
                     }
                     Ok(BrokerEvent::WorkerKilled { .. }) => true,
@@ -139,11 +149,46 @@ pub(super) fn recover_pending_advisor_escalations<E: TurnExecutor + 'static>(
 }
 
 impl<E: TurnExecutor + 'static> SwarmHub<E> {
+    /// Syncs the broker's escalation channel holds to match the Hub store's currently open
+    /// (`PendingAdvisor` / `AwaitingUser`) non-design-check escalations on non-`main` ticket
+    /// channels for `run_id`.
+    pub(in crate::adapters::hub) fn sync_escalation_channel_holds(
+        &self,
+        repo_id: &str,
+        run_id: &str,
+        broker: &SwarmBroker,
+    ) {
+        let Ok((_, store)) = self.open_store(repo_id) else {
+            return;
+        };
+        let Ok(escalations) = store.list_escalations() else {
+            return;
+        };
+        let mut holds: BTreeMap<String, usize> = BTreeMap::new();
+        for esc in escalations {
+            if esc.run_id != run_id
+                || esc.design_check.is_some()
+                || !matches!(
+                    esc.status,
+                    EscalationStatus::PendingAdvisor | EscalationStatus::AwaitingUser
+                )
+            {
+                continue;
+            }
+            let ch = esc.channel.trim();
+            if !ch.is_empty() && ch != "main" {
+                *holds.entry(ch.to_owned()).or_insert(0) += 1;
+            }
+        }
+        let _ = broker.replace_escalation_channel_holds(holds);
+    }
+
     fn handle_broker_escalation_request(
         self: &Arc<Self>,
         repo_id: &str,
         run_id: &str,
         run_title: &str,
+        broker: &SwarmBroker,
         req: &EscalationRequest,
     ) {
         let esc = match self.open_store(repo_id).and_then(|(_, store)| {
@@ -167,6 +212,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             }
         };
 
+        self.sync_escalation_channel_holds(repo_id, run_id, broker);
         self.emit(HubEvent::EscalationCreated {
             repo_id: repo_id.to_owned(),
             escalation: esc.clone(),

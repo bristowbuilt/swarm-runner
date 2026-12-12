@@ -144,19 +144,38 @@ async fn end_to_end_mcp_board_wakeup_and_pdd_lock_flow() {
     assert_eq!(add_builder["result"]["isError"], false);
     let builder_token = member_token(&broker, "auth-builder");
 
-    // 3. Zero-cost `swarm_wait` wakes immediately when `@auth-builder` is mentioned.
-    let wait_client = client.clone();
-    let wait_url = mcp_url.clone();
-    let wait_tok = builder_token.clone();
+    // 3. Legacy worker MCP `swarm_wait` returns an immediate non-blocking park notice, while
+    //    internal `broker.swarm_wait` wakes immediately when `@auth-builder` is mentioned.
+    let legacy_wait = mcp_call(
+        &client,
+        &mcp_url,
+        &builder_token,
+        "swarm_wait",
+        json!({"since": 2, "mentions_only": true, "timeout_ms": 5000}),
+    )
+    .await;
+    assert_eq!(legacy_wait["result"]["isError"], false);
+    assert_eq!(
+        legacy_wait["result"]["structuredContent"]["posts"]
+            .as_array()
+            .expect("posts array")
+            .len(),
+        0
+    );
+
+    let wait_broker = Arc::clone(&broker);
     let waiter = tokio::spawn(async move {
-        mcp_call(
-            &wait_client,
-            &wait_url,
-            &wait_tok,
-            "swarm_wait",
-            json!({"since": 2, "mentions_only": true, "timeout_ms": 5000}),
-        )
-        .await
+        let builder_name =
+            swarm_runner::core::types::MemberName::parse_any("auth-builder").expect("builder name");
+        wait_broker
+            .swarm_wait(
+                &builder_name,
+                swarm_runner::core::types::Seq(2),
+                true,
+                Some(Duration::from_secs(5)),
+            )
+            .await
+            .expect("broker swarm_wait")
     });
 
     tokio::time::sleep(Duration::from_millis(40)).await;
@@ -169,12 +188,9 @@ async fn end_to_end_mcp_board_wakeup_and_pdd_lock_flow() {
     )
     .await;
 
-    let woke = waiter.await.expect("waiter completed");
-    let woken_posts = woke["result"]["structuredContent"]["posts"]
-        .as_array()
-        .expect("posts array");
+    let woken_posts = waiter.await.expect("waiter completed");
     assert_eq!(woken_posts.len(), 1);
-    assert_eq!(woken_posts[0]["sender"], "spec-auth");
+    assert_eq!(woken_posts[0].sender.as_str(), "spec-auth");
 
     // 4. PDD flow: submit spec -> retired probe call is ignored -> fail lock before sign-off -> sign-off -> lock!
     // A spec at a PDD tier must say how to run its tests.

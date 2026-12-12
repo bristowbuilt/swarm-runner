@@ -5,6 +5,23 @@ const TOP_LEVEL_FILE_EXTS: &[&str] = &[
     "html", "py", "go", "txt",
 ];
 
+const EXTENSIONLESS_PATH_ROOTS: &[&str] = &[
+    "packs", "scripts", "bin", ".swarm", ".github", "tools", "hooks", "cmd", "ci", "ops", "deploy",
+    "infra", "docker", "nix", "hack", "testdata", "fixtures",
+];
+
+const EXTENSIONLESS_SCRIPT_NAMES: &[&str] = &[
+    "check",
+    "ctl",
+    "bench",
+    "Makefile",
+    "Dockerfile",
+    "Justfile",
+    "Procfile",
+    "gradlew",
+    "mvnw",
+];
+
 /// Extracts normalized repo-relative file or directory-prefix paths mentioned in a brief's
 /// `goal` and `locked_decisions`, ignoring URLs, absolute routes, `..` traversal, and ratios.
 pub fn extract_brief_owned_paths(brief: &BriefProposal) -> Vec<String> {
@@ -101,7 +118,12 @@ fn extract_path_word(raw: &str) -> Option<String> {
                 && (1..=10).contains(&ext.len())
                 && ext.chars().all(|c| c.is_ascii_alphanumeric())
         });
-        (norm.ends_with('/') || norm.contains('*') || has_ext).then_some(norm)
+        let is_extensionless_script = !last.contains('.')
+            && last.chars().any(|c| c.is_ascii_alphabetic())
+            && ((segs.len() >= 2 && EXTENSIONLESS_PATH_ROOTS.contains(&segs[0]))
+                || (segs.len() >= 3 && EXTENSIONLESS_SCRIPT_NAMES.contains(&last)));
+        (norm.ends_with('/') || norm.contains('*') || has_ext || is_extensionless_script)
+            .then_some(norm)
     } else {
         last.rsplit_once('.')
             .is_some_and(|(stem, ext)| {

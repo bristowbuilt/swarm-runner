@@ -60,6 +60,35 @@ pub use broker_progress::{
 };
 
 pub const MAX_ACTIVITY_PER_MEMBER: usize = 50;
+const MAX_PIGGYBACK_POSTS: usize = 20;
+const MAX_PIGGYBACK_TEXT_CHARS: usize = 400;
+
+/// Concise summary of an unread peer post piggybacked onto a `post_message` response so workers
+/// immediately notice messages that crossed mid-turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct PiggybackedPost {
+    pub(crate) seq: Seq,
+    pub(crate) channel: ChannelName,
+    pub(crate) sender: MemberName,
+    pub(crate) text: String,
+}
+
+/// Unread peer posts collected right after `actor` posts a message on a channel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct PiggybackedUnread {
+    pub(crate) unread_in_channel: Vec<PiggybackedPost>,
+    pub(crate) unread_mentions: Vec<PiggybackedPost>,
+}
+
+fn truncate_piggyback_text(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
 
 /// Board meta key recording explicit owner consent to run builders/testers in `workspace: "inherit"`.
 pub const WORKTREE_INHERIT_CONSENT_META_KEY: &str = "worktree_inherit_consent";
@@ -105,6 +134,8 @@ pub struct AddedWorker {
     pub auth_token: String,
     pub brief_seq: Seq,
     pub fork_from: Option<MemberName>,
+    #[serde(default)]
+    pub start_parked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -719,6 +750,19 @@ impl SwarmBroker {
         params: AddWorkerParams,
         ticket: Option<&str>,
     ) -> Result<AddedWorker, BrokerError> {
+        self.add_worker_on_ticket_with_options(actor, params, ticket, false)
+    }
+
+    /// As [`Self::add_worker_on_ticket`], with optional `start_parked`: when `true`, registers the
+    /// worker directly in `MemberState::Waiting` with an informational `[fyi]` brief post so it
+    /// burns 0 idle turns and triggers 0 false stall findings until its first actionable `@mention`.
+    pub fn add_worker_on_ticket_with_options(
+        &self,
+        actor: &MemberName,
+        params: AddWorkerParams,
+        ticket: Option<&str>,
+        start_parked: bool,
+    ) -> Result<AddedWorker, BrokerError> {
         let worker_name = MemberName::parse_worker(&params.name)?;
         let mode = self.get_workflow_mode()?;
         self.authorize_add_on_ticket(actor, ticket, &worker_name, params.role, mode)?;
@@ -728,16 +772,7 @@ impl SwarmBroker {
             .filter(|m| !m.trim().is_empty())
             .unwrap_or_else(|| self.models_config.resolve(params.role).model);
 
-        let mut parsed_channels = Vec::new();
-        for ch_raw in &params.channels {
-            let ch = ChannelName::parse(ch_raw)?;
-            if !parsed_channels.contains(&ch) {
-                parsed_channels.push(ch);
-            }
-        }
-        if parsed_channels.is_empty() {
-            parsed_channels.push(ChannelName::main());
-        }
+        let parsed_channels = parse_worker_channels(&params.channels)?;
         let primary_channel = parsed_channels[0].clone();
         let fork_from = match params.fork.as_deref() {
             Some(raw) if !raw.trim().is_empty() => Some(MemberName::parse_any(raw)?),
@@ -750,12 +785,15 @@ impl SwarmBroker {
         } else {
             params.workspace
         };
+        let worktree_start =
+            self.resolve_builder_worktree_base(params.role, ticket, &parsed_channels, mode)?;
         let workspace_path = self.provision_worker_workspace(
             actor,
             &worker_name,
             params.role,
             workspace,
             &primary_channel,
+            &worktree_start,
         )?;
 
         let worker_base_sha = git::head_sha(Path::new(&workspace_path))
@@ -768,7 +806,7 @@ impl SwarmBroker {
                 guard.create_channel(ch, "", actor)?;
             }
             let head = guard.head_seq()?;
-            let record = MemberRecord {
+            let mut record = MemberRecord {
                 name: worker_name.clone(),
                 role: params.role,
                 parent: Some(actor.clone()),
@@ -776,8 +814,16 @@ impl SwarmBroker {
                 workspace_mode: workspace,
                 workspace_path: workspace_path.clone(),
                 channels: parsed_channels,
-                state: MemberState::Working,
-                wake_mode: WakeMode::Working,
+                state: if start_parked {
+                    MemberState::Waiting
+                } else {
+                    MemberState::Working
+                },
+                wake_mode: if start_parked {
+                    WakeMode::Mentions
+                } else {
+                    WakeMode::Working
+                },
                 wait_since: head,
                 last_read_seq: head,
                 last_post_seq: Seq::ZERO,
@@ -785,14 +831,22 @@ impl SwarmBroker {
                 owned_paths: params.owned_paths,
             };
             let token = guard.insert_member(&record)?;
-            // Read again under this guard so a concurrent add is not lost.
-            let tickets = Self::tickets_with(&guard, mode, ticket, &worker_name, params.role)?;
-            Self::save_tickets_in(&guard, &tickets)?;
-            if let Some(sha) = &worker_base_sha {
-                guard.set_meta(&format!("base_sha:{}", worker_name.as_str()), sha)?;
-            }
-            let brief_text = format!("@{} {}", worker_name, params.brief.trim());
-            let post = guard.append_post(&primary_channel, actor, &brief_text)?;
+            Self::record_worker_ticket_and_base_in(
+                &guard,
+                mode,
+                ticket,
+                &worker_name,
+                params.role,
+                worker_base_sha.as_deref(),
+            )?;
+            let post = Self::append_worker_brief_in(
+                &guard,
+                &primary_channel,
+                actor,
+                &mut record,
+                params.brief.trim(),
+                start_parked,
+            )?;
             (token, post)
         };
 
@@ -805,6 +859,7 @@ impl SwarmBroker {
             auth_token,
             brief_seq: brief_post.seq,
             fork_from,
+            start_parked,
         };
 
         let _ = self.events.send(BrokerEvent::PostCreated(brief_post));
@@ -812,6 +867,174 @@ impl SwarmBroker {
         self.notify.notify_waiters();
 
         Ok(added)
+    }
+
+    fn record_worker_ticket_and_base_in(
+        store: &BoardStore,
+        mode: WorkflowMode,
+        ticket: Option<&str>,
+        worker_name: &MemberName,
+        role: RoleId,
+        worker_base_sha: Option<&str>,
+    ) -> Result<(), BrokerError> {
+        // Read again under this guard so a concurrent add is not lost.
+        let tickets = Self::tickets_with(store, mode, ticket, worker_name, role)?;
+        let resolved_ticket_id = ticket
+            .map(ToOwned::to_owned)
+            .or_else(|| (tickets.len() == 1).then(|| tickets[0].id.clone()));
+        if let Some(tid) = resolved_ticket_id.as_deref() {
+            store.set_meta(&format!("ticket:{}", worker_name.as_str()), tid)?;
+        }
+        Self::save_tickets_in(store, &tickets)?;
+        if let Some(sha) = worker_base_sha {
+            store.set_meta(&format!("base_sha:{}", worker_name.as_str()), sha)?;
+        }
+        Ok(())
+    }
+
+    /// Appends the worker's spawn brief and, when `start_parked`, records its cursor past the
+    /// informational `[fyi]` brief and persists the deferred brief for its first woken turn.
+    fn append_worker_brief_in(
+        store: &BoardStore,
+        channel: &ChannelName,
+        actor: &MemberName,
+        record: &mut MemberRecord,
+        brief: &str,
+        start_parked: bool,
+    ) -> Result<BoardPost, BrokerError> {
+        let brief_text = if start_parked {
+            format!("[fyi] Added `@{}` (start_parked): {brief}", record.name)
+        } else {
+            format!("@{} {brief}", record.name)
+        };
+        let post = store.append_post(channel, actor, &brief_text)?;
+        if start_parked {
+            record.wait_since = post.seq;
+            record.last_read_seq = post.seq;
+            store.update_member(record)?;
+            let payload = serde_json::json!({
+                "brief_seq": post.seq.as_u64(),
+                "brief": brief,
+            });
+            store.set_meta(
+                &format!("parked_brief:{}", record.name.as_str()),
+                &payload.to_string(),
+            )?;
+        }
+        Ok(post)
+    }
+
+    /// Consumes and returns the deferred `(brief_seq, brief)` for a worker added with
+    /// `start_parked: true` so its first woken turn receives the owner goal and assignment brief.
+    pub(crate) fn take_parked_brief(&self, member: &MemberName) -> Option<(Seq, String)> {
+        let key = format!("parked_brief:{}", member.as_str());
+        let guard = self.lock_store().ok()?;
+        let raw = guard.get_meta(&key).ok()??;
+        if raw.trim().is_empty() {
+            return None;
+        }
+        let _ = guard.set_meta(&key, "");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let brief_seq = Seq(parsed.get("brief_seq")?.as_u64()?);
+        let brief = parsed.get("brief")?.as_str()?.to_owned();
+        Some((brief_seq, brief))
+    }
+
+    /// Resolves the git start point for a new worker worktree.
+    ///
+    /// For builders in a git repo, forks from the ticket's locked PDD spec commit when present
+    /// (unless root `HEAD` already contains that commit), so new builder worktrees start with
+    /// their ticket's locked spec already checked out instead of pre-spec `HEAD`. Falls back to
+    /// `"HEAD"` for non-builders or when the ticket has no locked spec yet.
+    fn resolve_builder_worktree_base(
+        &self,
+        role: RoleId,
+        ticket: Option<&str>,
+        channels: &[ChannelName],
+        mode: WorkflowMode,
+    ) -> Result<String, BrokerError> {
+        if role != RoleId::Builder || !git::is_git_repo(&self.repo_root) {
+            return Ok("HEAD".to_owned());
+        }
+        let candidates: Vec<String> = {
+            let guard = self.lock_store()?;
+            let tickets = Self::tickets_in(&guard, mode)?;
+            let specs = guard.list_pdd_specs()?;
+            let members = guard.list_members()?;
+            let target_ticket_id = ticket
+                .map(ToOwned::to_owned)
+                .or_else(|| (tickets.len() == 1).then(|| tickets[0].id.clone()));
+            let target_ticket = target_ticket_id
+                .as_deref()
+                .and_then(|tid| tickets.iter().find(|t| t.id == tid));
+
+            let mut out = Vec::new();
+            for spec in &specs {
+                let Some(lock_sha) = spec
+                    .locked_commit
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|sha| !sha.is_empty())
+                else {
+                    continue;
+                };
+                let belongs_to_ticket = if tickets.len() == 1 {
+                    true
+                } else if let Some(tid) = target_ticket_id.as_deref() {
+                    let author_ticket_matches = guard
+                        .get_meta(&format!("ticket:{}", spec.author.as_str()))?
+                        .as_deref()
+                        == Some(tid);
+                    let author_channel_matches = members
+                        .iter()
+                        .find(|m| m.name == spec.author)
+                        .is_some_and(|author| {
+                            author
+                                .channels
+                                .iter()
+                                .any(|ch| !ch.is_main() && channels.contains(ch))
+                        });
+                    let ticket_roster_matches = target_ticket.is_some_and(|t| {
+                        spec.assigned_builders
+                            .iter()
+                            .any(|b| t.builders.contains(b))
+                            || spec.sign_off.as_ref().is_some_and(|so| {
+                                t.reviewers.iter().any(|r| r.as_str() == so.approver)
+                            })
+                    });
+                    author_ticket_matches || author_channel_matches || ticket_roster_matches
+                } else {
+                    false
+                };
+                if belongs_to_ticket {
+                    out.push(lock_sha.to_owned());
+                }
+            }
+            out
+        };
+
+        let root_head = git::head_sha(&self.repo_root).ok();
+        let mut selected: Option<String> = None;
+        for sha in candidates {
+            let Ok(resolved) = git::resolve_commit_sha(&self.repo_root, &sha) else {
+                continue;
+            };
+            if root_head
+                .as_deref()
+                .is_some_and(|head| git::is_ancestor(&self.repo_root, &resolved, head))
+            {
+                continue;
+            }
+            match &selected {
+                None => selected = Some(resolved),
+                Some(prev) => {
+                    if !git::is_ancestor(&self.repo_root, &resolved, prev) {
+                        selected = Some(resolved);
+                    }
+                }
+            }
+        }
+        Ok(selected.unwrap_or_else(|| "HEAD".to_owned()))
     }
 
     /// Enforces worktree isolation for builders/testers, provisions a `share`/`branch` worktree
@@ -824,6 +1047,7 @@ impl SwarmBroker {
         role: RoleId,
         workspace: WorkspaceMode,
         channel: &ChannelName,
+        start_point: &str,
     ) -> Result<String, BrokerError> {
         let is_git = git::is_git_repo(&self.repo_root);
         let inherit_consented = self.has_inherit_workspace_consent()?;
@@ -868,7 +1092,12 @@ impl SwarmBroker {
                     worker_name.as_str(),
                     &uuid::Uuid::new_v4().to_string()[..8]
                 );
-                let created = match git::create_worktree(&self.repo_root, &wt_dir, &branch) {
+                let created = match git::create_worktree_at(
+                    &self.repo_root,
+                    &wt_dir,
+                    &branch,
+                    start_point,
+                ) {
                     Ok(path) => {
                         if let Ok(s) = self.lock_store() {
                             let _ = s.set_meta(LAST_WORKTREE_ERROR_META_KEY, "");
@@ -1080,6 +1309,64 @@ impl SwarmBroker {
         Ok(visible)
     }
 
+    /// Collects concise unread peer posts newer than `actor`'s `last_read_seq` and older than
+    /// `just_posted.seq`: mentions addressing `actor` across any channel (`unread_mentions`) plus
+    /// other unread posts in `just_posted.channel` (`unread_in_channel`). Advances `last_read_seq`
+    /// only up to what was actually delivered so no unread mention is ever silently swallowed.
+    pub(crate) fn collect_piggybacked_unread(
+        &self,
+        actor: &MemberName,
+        just_posted: &BoardPost,
+    ) -> Result<PiggybackedUnread, BrokerError> {
+        let guard = self.lock_store()?;
+        let Some(mut member) = guard.get_member(actor)? else {
+            return Ok(PiggybackedUnread::default());
+        };
+        let candidates = guard.read_posts(member.last_read_seq, Some("*"), 200)?;
+        let mut out = PiggybackedUnread::default();
+        let mut max_delivered: Option<Seq> = None;
+        let mut first_undelivered_mention: Option<Seq> = None;
+
+        for post in candidates {
+            if post.seq >= just_posted.seq || post.sender == *actor {
+                continue;
+            }
+            if member.is_addressed_by(&post) {
+                if out.unread_mentions.len() < MAX_PIGGYBACK_POSTS {
+                    max_delivered = Some(max_delivered.map_or(post.seq, |cur| cur.max(post.seq)));
+                    out.unread_mentions.push(PiggybackedPost {
+                        seq: post.seq,
+                        channel: post.channel,
+                        sender: post.sender,
+                        text: truncate_piggyback_text(&post.text, MAX_PIGGYBACK_TEXT_CHARS),
+                    });
+                } else if first_undelivered_mention.is_none() {
+                    first_undelivered_mention = Some(post.seq);
+                }
+            } else if post.channel == just_posted.channel
+                && out.unread_in_channel.len() < MAX_PIGGYBACK_POSTS
+            {
+                max_delivered = Some(max_delivered.map_or(post.seq, |cur| cur.max(post.seq)));
+                out.unread_in_channel.push(PiggybackedPost {
+                    seq: post.seq,
+                    channel: post.channel,
+                    sender: post.sender,
+                    text: truncate_piggyback_text(&post.text, MAX_PIGGYBACK_TEXT_CHARS),
+                });
+            }
+        }
+
+        if let Some(max_seq) = max_delivered {
+            let safe_seq = first_undelivered_mention
+                .map_or(max_seq, |u| Seq(u.as_u64().saturating_sub(1)).min(max_seq));
+            if safe_seq > member.last_read_seq {
+                member.last_read_seq = safe_seq;
+                guard.update_member(&member)?;
+            }
+        }
+        Ok(out)
+    }
+
     pub fn list_members(&self) -> Result<Vec<MemberRecord>, BrokerError> {
         let guard = self.lock_store()?;
         Ok(guard.list_members()?)
@@ -1116,11 +1403,16 @@ impl SwarmBroker {
                     }));
                 }
 
-                let candidates = guard.read_posts(since, Some("*"), 500)?;
-                let hits: Vec<BoardPost> = candidates
-                    .into_iter()
-                    .filter(|p| should_wake_member(&member, p, since, mentions_only))
-                    .collect();
+                let held = Self::is_member_held_by_escalation_in(&guard, &member)?;
+                let hits: Vec<BoardPost> = if held {
+                    Vec::new()
+                } else {
+                    let candidates = guard.read_posts(since, Some("*"), 500)?;
+                    candidates
+                        .into_iter()
+                        .filter(|p| should_wake_member(&member, p, since, mentions_only))
+                        .collect()
+                };
 
                 if hits.is_empty() {
                     if timeout.is_some() && member.state == MemberState::Working {
@@ -1332,18 +1624,42 @@ impl SwarmBroker {
         mode: SignOffMode,
         approver: String,
     ) -> Result<PddSpec, BrokerError> {
-        let guard = self.lock_store()?;
-        let mut spec = guard
-            .get_pdd_spec(spec_id)?
-            .ok_or_else(|| CoreError::PddSpecNotFound {
-                spec_id: spec_id.to_owned(),
+        let (spec, wake_post) = {
+            let guard = self.lock_store()?;
+            let mut spec =
+                guard
+                    .get_pdd_spec(spec_id)?
+                    .ok_or_else(|| CoreError::PddSpecNotFound {
+                        spec_id: spec_id.to_owned(),
+                    })?;
+            let mode_label = match mode {
+                SignOffMode::Autonomous => "autonomous",
+                SignOffMode::Interactive => "interactive",
+            };
+            let wake_text = format!(
+                "@coordinator PDD spec '{}' invariants approved by {approver} ({mode_label}); ready for `lock_spec`.",
+                spec.spec_id
+            );
+            spec.record_sign_off(InvariantSignOff {
+                mode,
+                approver,
+                approved_at_utc: Utc::now().to_rfc3339(),
             })?;
-        spec.record_sign_off(InvariantSignOff {
-            mode,
-            approver,
-            approved_at_utc: Utc::now().to_rfc3339(),
-        })?;
-        guard.save_pdd_spec(&spec)?;
+            guard.save_pdd_spec(&spec)?;
+            let post = match MemberName::parse_any("pdd") {
+                Ok(sender) => Some(Self::append_post_locked(
+                    &guard,
+                    &sender,
+                    Some("main"),
+                    &wake_text,
+                )?),
+                Err(_) => None,
+            };
+            (spec, post)
+        };
+        if let Some(post) = wake_post {
+            self.announce_post(&post);
+        }
         Ok(spec)
     }
 
@@ -1489,6 +1805,20 @@ impl SwarmBroker {
             .unwrap_or_else(|| self.repo_root.clone());
         Ok(path)
     }
+}
+
+fn parse_worker_channels(raw_channels: &[String]) -> Result<Vec<ChannelName>, BrokerError> {
+    let mut parsed = Vec::new();
+    for ch_raw in raw_channels {
+        let ch = ChannelName::parse(ch_raw)?;
+        if !parsed.contains(&ch) {
+            parsed.push(ch);
+        }
+    }
+    if parsed.is_empty() {
+        parsed.push(ChannelName::main());
+    }
+    Ok(parsed)
 }
 
 /// Loads `spec_id` for locking, refusing a builder (who must not choose its own commit).

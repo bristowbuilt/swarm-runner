@@ -124,27 +124,53 @@ pub(crate) fn run_static_check_phase(
     );
 
     let mut locked_spec_violations = Vec::new();
+    let wt_changed: BTreeSet<String> = git::working_tree_changed_files(target)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     for spec in locked_specs {
-        if let Some(lock_commit) = &spec.locked_commit {
-            if let Ok(mut changed) = git::changed_files_since(target, lock_commit) {
-                // A path a later lock re-pinned is that lock's to guard: a revised spec (v2)
-                // changes the file v1 locked, so checking v1 alone would always fail.
-                changed.retain(|path| {
-                    !locked_specs.iter().any(|later| {
-                        later.locked_commit.as_deref().is_some_and(|c| {
-                            c != lock_commit.as_str()
-                                && verify_locked_spec_unchanged(
-                                    &later.locked_paths,
-                                    std::slice::from_ref(path),
-                                )
-                                .is_err()
-                                && git::is_ancestor(target, lock_commit, c)
-                        })
-                    })
-                });
-                if let Err(err) = verify_locked_spec_unchanged(&spec.locked_paths, &changed) {
-                    locked_spec_violations.push(err.to_string());
+        let Some(lock_commit) = spec
+            .locked_commit
+            .as_deref()
+            .filter(|sha| !sha.trim().is_empty())
+        else {
+            continue;
+        };
+        let spec_on_branch = git::is_ancestor(target, lock_commit, "HEAD")
+            || git::is_cherry_picked(target, lock_commit, "HEAD");
+        if let Ok(mut changed) = git::changed_files_since(target, lock_commit) {
+            if spec_on_branch {
+                for dirty in &wt_changed {
+                    if !changed.contains(dirty) {
+                        changed.push(dirty.clone());
+                    }
                 }
+            }
+            // A path a later lock re-pinned is that lock's to guard: a revised spec (v2)
+            // changes the file v1 locked, so checking v1 alone would always fail.
+            changed.retain(|path| {
+                !locked_specs.iter().any(|later| {
+                    later.locked_commit.as_deref().is_some_and(|c| {
+                        c != lock_commit
+                            && verify_locked_spec_unchanged(
+                                &later.locked_paths,
+                                std::slice::from_ref(path),
+                            )
+                            .is_err()
+                            && git::is_ancestor(target, lock_commit, c)
+                    })
+                })
+            });
+            if !spec_on_branch {
+                // Unrelated branch where lock_commit is neither an ancestor nor cherry-picked:
+                // a locked file absent on this branch is not a deletion violation; only flag
+                // a locked file that actually exists on this branch with modified content.
+                changed.retain(|path| {
+                    target.join(path).exists() || git::blob_oid_at(target, "HEAD", path).is_some()
+                });
+            }
+            if let Err(err) = verify_locked_spec_unchanged(&spec.locked_paths, &changed) {
+                locked_spec_violations.push(err.to_string());
             }
         }
     }
@@ -350,6 +376,7 @@ fn run_diff_and_ownership_checks(
                     config,
                     sha,
                     &changed_files,
+                    locked_specs,
                     source_files,
                     static_findings,
                     &mut blast_radius,
@@ -431,6 +458,10 @@ fn exempt_locked_spec_paths(
     locked_specs: &[PddSpec],
 ) -> BTreeSet<String> {
     let mut exempt = BTreeSet::new();
+    let wt_changed: BTreeSet<String> = git::working_tree_changed_files(target)
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     for spec in locked_specs {
         let Some(lock_commit) = spec
             .locked_commit
@@ -439,7 +470,9 @@ fn exempt_locked_spec_paths(
         else {
             continue;
         };
-        if !git::is_ancestor(target, lock_commit, "HEAD") {
+        let spec_on_branch = git::is_ancestor(target, lock_commit, "HEAD")
+            || git::is_cherry_picked(target, lock_commit, "HEAD");
+        if !spec_on_branch {
             continue;
         }
         let Some(mb) = git::merge_base(target, owner_sha, lock_commit) else {
@@ -448,12 +481,13 @@ fn exempt_locked_spec_paths(
         let Ok(spec_introduced) = git::committed_diff_files(target, &mb, lock_commit) else {
             continue;
         };
-        let Ok(changed_after_lock) = git::changed_files_since(target, lock_commit) else {
-            continue;
-        };
-        let changed_after_set: BTreeSet<String> = changed_after_lock.into_iter().collect();
         for path in spec_introduced {
-            if !changed_after_set.contains(&path) {
+            if wt_changed.contains(&path) {
+                continue;
+            }
+            if git::blob_oid_at(target, "HEAD", &path)
+                == git::blob_oid_at(target, lock_commit, &path)
+            {
                 exempt.insert(path);
             }
         }
@@ -461,11 +495,25 @@ fn exempt_locked_spec_paths(
     exempt
 }
 
+fn is_locked_spec_file(path: &str, locked_specs: &[PddSpec]) -> bool {
+    locked_specs.iter().any(|spec| {
+        spec.locked_commit
+            .as_deref()
+            .is_some_and(|sha| !sha.trim().is_empty())
+            && verify_locked_spec_unchanged(&spec.locked_paths, &[path.to_owned()]).is_err()
+    })
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "diff-scoped checks need target, config, base sha, changed files, locked specs, and accumulators"
+)]
 fn apply_diff_scoped_checks(
     target: &Path,
     config: &ProjectConfig,
     sha: &str,
     changed_files: &[String],
+    locked_specs: &[PddSpec],
     source_files: &[SourceFile],
     static_findings: &mut Vec<StaticFinding>,
     blast_radius: &mut BlastRadiusFootprint,
@@ -480,11 +528,19 @@ fn apply_diff_scoped_checks(
         source_files,
     );
 
+    // Locked spec/test files are authored before builder work and do not count against
+    // `max_files_per_worker`, while `blast_radius.files_changed` stays unfiltered (INV-OF3)
+    // and unlocked test files + production files continue counting toward the cap.
+    let cap_changed_files: Vec<String> = changed_files
+        .iter()
+        .filter(|path| !is_locked_spec_file(path, locked_specs))
+        .cloned()
+        .collect();
     let (ratchet_findings, growths) = check_blast_radius_ratchet(
         &config.blast_radius,
         &before_files,
         &after_files,
-        changed_files,
+        &cap_changed_files,
     );
     blast_radius.oversized_files_grown = growths;
     static_findings.extend(ratchet_findings);

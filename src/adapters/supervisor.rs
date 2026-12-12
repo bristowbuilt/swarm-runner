@@ -524,7 +524,7 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
         spawn_guard: Arc<SpawnGuard>,
     ) -> (MemberName, JoinHandle<()>) {
         let name = added.name.clone();
-        let initial_message = worker_first_message(broker, &added);
+        let initial_message = (!added.start_parked).then(|| worker_first_message(broker, &added));
         let handle = self.spawn_member_actor(
             ActorSpawn {
                 broker: Arc::clone(broker),
@@ -535,7 +535,7 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
                 workspace_path: PathBuf::from(added.workspace_path),
                 mcp_url: mcp_url.to_owned(),
                 mcp_token: added.auth_token,
-                initial_message: Some(initial_message),
+                initial_message,
                 initial_cursor: added.brief_seq,
                 fork_from: added.fork_from,
                 sessions: Arc::clone(sessions),

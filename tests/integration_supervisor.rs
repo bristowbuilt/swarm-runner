@@ -124,7 +124,7 @@ impl TurnExecutor for ScriptedPddExecutor {
                                 }),
                             )
                             .await;
-                    } else {
+                    } else if req.user_message.contains("QA verified and signed off") {
                         // Coordinator woke on `@coordinator [done]` from qa -> post terminal `[done]`.
                         let done_res = self
                             .call_mcp(

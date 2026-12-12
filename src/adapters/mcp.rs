@@ -307,7 +307,7 @@ async fn mcp_handler(
                 "authenticatedAs": actor,
             }),
         ),
-        "tools/list" => JsonRpcResponse::ok(id, json!({ "tools": tool_descriptors() })),
+        "tools/list" => JsonRpcResponse::ok(id, json!({ "tools": tool_descriptors_for(&actor) })),
         "tools/call" => dispatch_tool_call(&state, &actor, id, &req.params).await,
         other => JsonRpcResponse::err(id, -32601, format!("unknown MCP method '{other}'")),
     };
@@ -522,10 +522,15 @@ fn handle_swarm_add(
         .and_then(Value::as_str)
         .map(ToOwned::to_owned);
     let owned_paths = strict_string_array(args, "owned_paths")?;
+    let start_parked = match args.get("start_parked") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("'start_parked' must be a boolean".to_owned()),
+    };
 
     let ticket = args.get("ticket").and_then(Value::as_str);
     let added = broker
-        .add_worker_on_ticket(
+        .add_worker_on_ticket_with_options(
             actor,
             AddWorkerParams {
                 name,
@@ -538,6 +543,7 @@ fn handle_swarm_add(
                 owned_paths: owned_paths.clone(),
             },
             ticket,
+            start_parked,
         )
         .map_err(|e| e.to_string())?;
     Ok(json!({
@@ -548,6 +554,7 @@ fn handle_swarm_add(
         "workspace_path": added.workspace_path,
         "brief_seq": added.brief_seq,
         "owned_paths": owned_paths,
+        "start_parked": added.start_parked,
     }))
 }
 
@@ -609,7 +616,25 @@ fn handle_post_message(
     let post = broker
         .post_message_with_gate(actor, channel, text, override_reason)
         .map_err(|e| e.to_string())?;
-    serde_json::to_value(post).map_err(|e| e.to_string())
+    let piggyback = broker
+        .collect_piggybacked_unread(actor, &post)
+        .unwrap_or_default();
+    let mut val = serde_json::to_value(&post).map_err(|e| e.to_string())?;
+    if let Value::Object(ref mut map) = val {
+        if !piggyback.unread_in_channel.is_empty() {
+            map.insert(
+                "unread_in_channel".to_owned(),
+                serde_json::to_value(&piggyback.unread_in_channel).map_err(|e| e.to_string())?,
+            );
+        }
+        if !piggyback.unread_mentions.is_empty() {
+            map.insert(
+                "unread_mentions".to_owned(),
+                serde_json::to_value(&piggyback.unread_mentions).map_err(|e| e.to_string())?,
+            );
+        }
+    }
+    Ok(val)
 }
 
 /// Scouts are read-only: they may read PDD status but never change PDD state, run checks, or
@@ -714,6 +739,12 @@ async fn handle_swarm_wait(
     actor: &MemberName,
     args: &Value,
 ) -> Result<Value, String> {
+    if !actor.is_coordinator() {
+        return Ok(json!({
+            "posts": [],
+            "notice": "Workers do not call `swarm_wait`. End your turn now to park at $0 cost; the supervisor automatically wakes you on your next `@mention`."
+        }));
+    }
     let since = Seq(args.get("since").and_then(Value::as_u64).unwrap_or(0));
     let mentions_only = args
         .get("mentions_only")
@@ -900,8 +931,16 @@ fn string_or_array_arg(args: &Value, key: &str) -> Result<Vec<String>, String> {
     }
 }
 
+fn tool_descriptors_for(actor: &MemberName) -> Vec<Value> {
+    tool_descriptors_with_wait(actor.is_coordinator())
+}
+
 fn tool_descriptors() -> Vec<Value> {
-    vec![
+    tool_descriptors_with_wait(true)
+}
+
+fn tool_descriptors_with_wait(include_swarm_wait: bool) -> Vec<Value> {
+    let mut tools = vec![
         json!({
             "name": "swarm",
             "description": "Manage the swarm: add, kill, status, model, title, channel, plan, own, merge. Only the coordinator adds workers, except that a worker may add a `helper` where the mode allows one. `own` (coordinator only) adds to the owned_paths of a live worker that has some. `merge` (coordinator only) runs the merge queue: each live builder in its own worktree whose current commit has a standing approval, and whose ticket's dependencies are merged, is merged into the repository root's branch, one at a time; the result says for each builder whether it was merged, waits on other tickets, did not merge (and why), or is not approved at its current commit.",
@@ -919,6 +958,7 @@ fn tool_descriptors() -> Vec<Value> {
                     "fork": { "type": "string" },
                     "owned_paths": { "type": "array", "items": { "type": "string" } },
                     "ticket": { "type": "string", "description": "add (coordinator only): ticket id (t1..tn) the builder or verifier works on; a verifier on a ticket signs off only its builders. Defaults to the only ticket; omit for a verifier who reviews the whole run." },
+                    "start_parked": { "type": "boolean", "description": "add: when true, register the worker in Waiting state without launching an upfront idle turn; wakes cleanly on its first @mention." },
                     "title": { "type": "string" },
                     "op": { "type": "string", "enum": ["create", "archive", "list"] },
                     "channel": { "type": "string" },
@@ -953,7 +993,9 @@ fn tool_descriptors() -> Vec<Value> {
                 }
             }
         }),
-        json!({
+    ];
+    if include_swarm_wait {
+        tools.push(json!({
             "name": "swarm_wait",
             "description": "Wait until a post after `since` addresses you (with `mentions_only: false`, any post in a channel you see), or until `timeout_ms` passes (default 15000, at most 60000).",
             "inputSchema": {
@@ -965,7 +1007,9 @@ fn tool_descriptors() -> Vec<Value> {
                     "timeout_ms": { "type": "integer" }
                 }
             }
-        }),
+        }));
+    }
+    tools.extend([
         mcp_qa::pdd_tool_descriptor(),
         mcp_verify::verify_tool_descriptor(),
         mcp_qa::run_check_tool_descriptor(),
@@ -985,7 +1029,8 @@ fn tool_descriptors() -> Vec<Value> {
                 "properties": { "text": { "type": "string" } }
             }
         }),
-    ]
+    ]);
+    tools
 }
 
 /// Names of the tools this server offers members, for drivers that gate tool calls by name.
@@ -1266,5 +1311,28 @@ mod schema_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn worker_tool_descriptors_omit_swarm_wait_and_expose_start_parked() {
+        let coord = crate::core::types::MemberName::coordinator();
+        let coord_tools = super::tool_descriptors_for(&coord);
+        assert!(coord_tools.iter().any(|t| t["name"] == "swarm_wait"));
+        let start_parked = coord_tools
+            .iter()
+            .find(|t| t["name"] == "swarm")
+            .and_then(|t| t["inputSchema"]["properties"].get("start_parked"));
+        assert_eq!(
+            start_parked.and_then(|v| v.get("type")),
+            Some(&serde_json::json!("boolean"))
+        );
+
+        let Ok(worker) = crate::core::types::MemberName::parse_worker("rev-1") else {
+            return;
+        };
+        let worker_tools = super::tool_descriptors_for(&worker);
+        assert!(!worker_tools.iter().any(|t| t["name"] == "swarm_wait"));
+        assert!(worker_tools.iter().any(|t| t["name"] == "post_message"));
+        assert!(worker_tools.iter().any(|t| t["name"] == "read_board"));
     }
 }

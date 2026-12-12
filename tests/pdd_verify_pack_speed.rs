@@ -1521,7 +1521,7 @@ impl TurnExecutor for ScriptedZeroQaExecutor {
                                 .await;
                             assert_eq!(add["result"]["isError"], false, "swarm add {name}: {add}");
                         }
-                    } else {
+                    } else if req.user_message.contains("reviewer approved on HEAD") {
                         // Coordinator posts terminal `[done]` WITHOUT ever spawning `@qa`.
                         let done_res = self
                             .call_mcp(

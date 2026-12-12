@@ -282,12 +282,12 @@ pub fn compose_campaign_goal(title: &str, tickets: &[CampaignTicket]) -> String 
 
     let (rule2, rule3) = if specs {
         (
-            "2. Keep each ticket's posts in its channel (`#t1-...` to `#tn-...`). Add one `@reviewer` per ticket with the same `ticket`: it audits that ticket's spec (which locks once approved) and reviews/signs off that ticket's builders.",
+            "2. Keep each ticket's posts in its channel (`#t1-...` to `#tn-...`). Add one `@reviewer` per ticket with the same `ticket` only when a spec or code is ready to review (or with `start_parked: true` so it burns 0 idle turns until mentioned): it audits that ticket's spec (which locks once approved) and reviews/signs off that ticket's builders.",
             "3. Keep the `tracks` in `plan.json` current as tickets move through `spec` -> `signoff` -> `building` -> `reviewing` -> `merged` or `blocked`.",
         )
     } else {
         (
-            "2. Keep each ticket's posts in its channel (`#t1-...` to `#tn-...`). This mode has no spec step. Add one `@reviewer` per ticket with the same `ticket`: it reviews and signs off only that ticket's builders.",
+            "2. Keep each ticket's posts in its channel (`#t1-...` to `#tn-...`). This mode has no spec step. Add one `@reviewer` per ticket with the same `ticket` only when code is ready to review (or with `start_parked: true` so it burns 0 idle turns until mentioned): it reviews and signs off only that ticket's builders.",
             "3. Keep the `tracks` in `plan.json` current as tickets move through `building` -> `reviewing` -> `merged` or `blocked`.",
         )
     };

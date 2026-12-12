@@ -277,6 +277,37 @@ pub fn read_file_at_rev(repo: &Path, rev: &str, rel_path: &str) -> Option<String
     run_git(repo, &["show", "--end-of-options", &spec]).ok()
 }
 
+/// Resolves the git blob OID at `<rev>:<rel_path>`, returning `None` when the file does not
+/// exist at `rev` or `rel_path` / `rev` is invalid.
+pub fn blob_oid_at(repo: &Path, rev: &str, rel_path: &str) -> Option<String> {
+    if rel_path.is_empty()
+        || rel_path.starts_with('/')
+        || rel_path.starts_with('\\')
+        || rel_path.bytes().any(|b| b.is_ascii_control())
+    {
+        return None;
+    }
+    let norm = rel_path.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    if norm.is_empty()
+        || norm.starts_with('-')
+        || norm.starts_with('/')
+        || norm.split('/').any(|seg| seg == "..")
+    {
+        return None;
+    }
+
+    let resolved_sha = resolve_or_accept_hex_sha(repo, rev).ok()?;
+    let spec = format!("{resolved_sha}:{norm}");
+    let out = run_git(repo, &["rev-parse", "--verify", "--end-of-options", &spec]).ok()?;
+    let oid = out.trim();
+    if (7..=64).contains(&oid.len()) && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(oid.to_owned())
+    } else {
+        None
+    }
+}
+
 /// Creates a `workspace: "share"` git worktree on a dedicated branch off `HEAD`,
 /// pre-warming git-ignored build caches via APFS Copy-on-Write clones or lockfile-matched symlinks.
 ///
@@ -288,11 +319,34 @@ pub fn create_worktree(
     worktree_dir: &Path,
     branch_name: &str,
 ) -> Result<PathBuf, GitError> {
+    create_worktree_at(repo, worktree_dir, branch_name, "HEAD")
+}
+
+/// As [`create_worktree`], basing the new branch on `start_point` (e.g. `"HEAD"` or a ticket's
+/// locked PDD spec commit SHA).
+pub fn create_worktree_at(
+    repo: &Path,
+    worktree_dir: &Path,
+    branch_name: &str,
+    start_point: &str,
+) -> Result<PathBuf, GitError> {
+    let resolved_start = if start_point == "HEAD" {
+        "HEAD".to_owned()
+    } else {
+        resolve_commit_sha(repo, start_point)?
+    };
     let existed_before = branch_exists(repo, branch_name);
     let wt_str = worktree_dir.to_string_lossy().to_string();
     if let Err(err) = run_git(
         repo,
-        &["worktree", "add", "-b", branch_name, &wt_str, "HEAD"],
+        &[
+            "worktree",
+            "add",
+            "-b",
+            branch_name,
+            &wt_str,
+            &resolved_start,
+        ],
     ) {
         if !existed_before
             && branch_exists(repo, branch_name)
@@ -540,6 +594,30 @@ pub fn merge_base(repo: &Path, a: &str, b: &str) -> Option<String> {
 /// Returns `true` when revision `ancestor` is reachable from revision `descendant`.
 pub fn is_ancestor(repo: &Path, ancestor: &str, descendant: &str) -> bool {
     run_git(repo, &["merge-base", "--is-ancestor", ancestor, descendant]).is_ok()
+}
+
+/// Returns `true` when `commit` (not an ancestor of `onto`) has an equivalent patch-id commit
+/// cherry-picked into `onto`'s history (`git cherry <onto> <commit>` marks it with `- `).
+pub fn is_cherry_picked(repo: &Path, commit: &str, onto: &str) -> bool {
+    let Ok(resolved_commit) = resolve_or_accept_hex_sha(repo, commit) else {
+        return false;
+    };
+    let Ok(resolved_onto) = resolve_or_accept_hex_sha(repo, onto) else {
+        return false;
+    };
+    let Ok(out) = run_git(repo, &["cherry", &resolved_onto, &resolved_commit]) else {
+        return false;
+    };
+    let lines: Vec<&str> = out
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return false;
+    }
+    let commit_marker = format!("- {resolved_commit}");
+    lines.iter().all(|l| l.starts_with("- ")) || lines.iter().any(|l| *l == commit_marker)
 }
 
 /// Commits reachable from `head` but from neither `base` nor any of `covered`, newest first. A
