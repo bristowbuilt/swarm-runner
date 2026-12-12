@@ -76,26 +76,36 @@ fn sh_path(path: &Path) -> String {
 }
 
 fn git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args([
-            "-c",
-            "user.name=pdd-spec",
-            "-c",
-            "user.email=pdd-spec@swarm-runner.local",
-            "-c",
-            "core.autocrlf=false",
-        ])
-        .args(args)
-        .current_dir(dir)
-        .output()
-        .expect("spawn git");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed in {}: {}",
-        dir.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    let run = |argv: &[&str]| {
+        let out = Command::new("git")
+            .args([
+                "-c",
+                "user.name=pdd-spec",
+                "-c",
+                "user.email=pdd-spec@swarm-runner.local",
+                "-c",
+                "core.autocrlf=false",
+            ])
+            .args(argv)
+            .current_dir(dir)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {argv:?} failed in {}: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    let stdout = run(args);
+    if args.first() == Some(&"init") {
+        // Persist LF settings into `.git/config` so linked worktrees spawned by SwarmBroker
+        // on Windows (`core.autocrlf=true` globally) never rewrite tracked files to CRLF.
+        run(&["config", "core.autocrlf", "false"]);
+        run(&["config", "core.eol", "lf"]);
+    }
+    stdout
 }
 
 fn write_file(path: &Path, content: &str) {
