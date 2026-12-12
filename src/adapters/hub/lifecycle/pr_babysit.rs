@@ -22,7 +22,7 @@ use crate::adapters::git;
 use crate::adapters::github::GitHubClient;
 use crate::adapters::hub::{AdvisorStore, HubError, HubEvent, SwarmHub};
 use crate::adapters::integrations::{detect_github_origin, resolve_github_token_for_repo};
-use crate::adapters::jev::{JevDecisionClient, load_repo_jev_config};
+use crate::adapters::jev::{JevDecisionClient, load_repo_jev_config, resolve_openrouter_api_key};
 use crate::adapters::jigs::{CheckStatus, OwnershipFence, run_check_suite_with_fence};
 use crate::adapters::packs_loader::PacksLoader;
 use crate::adapters::platform::background_tokio_command;
@@ -268,9 +268,20 @@ async fn run_babysitter_loop_inner<E: TurnExecutor + 'static>(
     interval: Duration,
     max_failures: u32,
 ) {
-    let jev_client = hub.open_store(&repo_id).ok().map(|(repo, _)| {
+    let jev_client = hub.open_store(&repo_id).ok().and_then(|(repo, _)| {
         let (policy, _) = load_repo_jev_config(Path::new(&repo.path));
-        JevDecisionClient::from_hub_home(hub.hub_home(), policy)
+        if !policy.enabled {
+            return None;
+        }
+        if resolve_openrouter_api_key(hub.hub_home()).is_none() {
+            tracing::warn!(
+                repo_id = %repo_id,
+                pr = key.pr_number(),
+                "Jev PR-comment triage disabled for babysitter loop: OPENROUTER_API_KEY not configured (falling back to deterministic rules)"
+            );
+            return None;
+        }
+        Some(JevDecisionClient::from_hub_home(hub.hub_home(), policy))
     });
     let mut consecutive_failures = 0u32;
     loop {
@@ -627,6 +638,7 @@ async fn poll_pr_babysitter_step<E: TurnExecutor + 'static>(
         key,
         &client,
         &binding,
+        &raw_obs,
         &obs,
         outcome,
         jev_dismissed_threads,
@@ -636,7 +648,7 @@ async fn poll_pr_babysitter_step<E: TurnExecutor + 'static>(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "evaluates strict live merge gate and executes sha-pinned auto-merge"
+    reason = "evaluates strict live merge gate against raw threads and executes sha-pinned auto-merge"
 )]
 async fn try_auto_merge_pr<E: TurnExecutor + 'static>(
     hub: &Arc<SwarmHub<E>>,
@@ -644,9 +656,24 @@ async fn try_auto_merge_pr<E: TurnExecutor + 'static>(
     key: &PrWatcherKey,
     client: &GitHubClient,
     binding: &GitHubRepoBinding,
+    raw_obs: &PrPollObservation,
     obs: &PrPollObservation,
     outcome: &mut crate::core::pr_babysit::PrPollStepOutcome,
 ) -> Result<(), HubError> {
+    // Safety gates stay 100% deterministic: count unresolved human/gating-bot threads from the
+    // raw GitHub observation so a Jev `non_blocking_nit`/`resolved` dismissal never authorizes
+    // unattended auto-merge over an open review thread.
+    let raw_unresolved_blocking_threads = raw_obs
+        .review_threads
+        .iter()
+        .filter(|t| {
+            !t.is_resolved
+                && matches!(
+                    classify_actor(&t.author, &raw_obs.pr_author, raw_obs.viewer.as_deref()),
+                    ActorKind::Human | ActorKind::GatingReviewBot
+                )
+        })
+        .count();
     let gate = MergeGateInput {
         pr_state: obs.pr_state.clone(),
         is_draft: obs.is_draft,
@@ -654,7 +681,7 @@ async fn try_auto_merge_pr<E: TurnExecutor + 'static>(
         check_gate_status: outcome.check_gate_status,
         expected_head_sha: outcome.next_state.head_sha.clone(),
         live_head_sha: obs.head_sha.clone(),
-        unresolved_blocking_threads: outcome.unresolved_blocking_threads,
+        unresolved_blocking_threads: raw_unresolved_blocking_threads,
         pending_gating_bots: outcome.pending_gating_bots.clone(),
         pr_files: obs.pr_files.clone(),
         post_green_base_changed_files: obs.base_diff_files.clone(),
@@ -687,7 +714,70 @@ async fn try_auto_merge_pr<E: TurnExecutor + 'static>(
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "dispatches the recommended BabysitAction with live client, binding, and triaged observation"
+    reason = "dispatches rebase or isolated-worktree fix round with live client, binding, and observation"
+)]
+async fn execute_fix_round_action<E: TurnExecutor + 'static>(
+    hub: &Arc<SwarmHub<E>>,
+    repo_id: &str,
+    key: &PrWatcherKey,
+    client: &GitHubClient,
+    binding: &GitHubRepoBinding,
+    obs: &PrPollObservation,
+    outcome: &mut crate::core::pr_babysit::PrPollStepOutcome,
+    blocker: ActionableBlocker,
+    jev_dismissed_threads: Vec<String>,
+) -> Result<PollStepResult, HubError> {
+    match blocker {
+        ActionableBlocker::BaseDriftConflict { .. } => {
+            let rebase_out = rebase_pr_babysit_branch(hub, repo_id, key).await?;
+            let reloaded = load_state(hub, repo_id, key)?;
+            let escalation_reason = match rebase_out {
+                BabysitRebaseOutcome::RebasedAndPushed { .. } => None,
+                BabysitRebaseOutcome::ConflictEscalated { escalation_id } => Some(
+                    lookup_escalation_reason(hub, repo_id, &escalation_id).unwrap_or_else(|| {
+                        "Automatic rebase encountered merge conflicts and was cleanly aborted."
+                            .to_owned()
+                    }),
+                ),
+            };
+            Ok(PollStepResult {
+                state: reloaded,
+                jev_dismissed_threads,
+                escalation_reason,
+            })
+        }
+        other => {
+            if matches!(other, ActionableBlocker::ReviewFeedback { .. })
+                && let Some(handled_key) = review_feedback_handled_key(
+                    &obs.head_sha,
+                    &obs.review_threads,
+                    &obs.pr_author,
+                    obs.viewer.as_deref(),
+                )
+            {
+                outcome.next_state.reported_keys.insert(handled_key);
+                outcome.next_state.updated_at_utc = Utc::now().to_rfc3339();
+                persist_state(hub, repo_id, &outcome.next_state)?;
+            }
+            let diag = collect_blocker_diagnostics(client, binding, obs, &other).await;
+            let updated = dispatch_pr_babysit_fix_round(hub, repo_id, key, &other, &diag).await?;
+            let escalation_reason = if updated.status == PrBabysitStatus::Blocked {
+                lookup_latest_escalation_reason(hub, repo_id, &updated.run_id)
+            } else {
+                None
+            };
+            Ok(PollStepResult {
+                state: updated,
+                jev_dismissed_threads,
+                escalation_reason,
+            })
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "dispatches the recommended BabysitAction with live client, binding, raw and triaged observations"
 )]
 async fn execute_poll_action<E: TurnExecutor + 'static>(
     hub: &Arc<SwarmHub<E>>,
@@ -695,11 +785,12 @@ async fn execute_poll_action<E: TurnExecutor + 'static>(
     key: &PrWatcherKey,
     client: &GitHubClient,
     binding: &GitHubRepoBinding,
+    raw_obs: &PrPollObservation,
     obs: &PrPollObservation,
     mut outcome: crate::core::pr_babysit::PrPollStepOutcome,
     jev_dismissed_threads: Vec<String>,
 ) -> Result<PollStepResult, HubError> {
-    match outcome.recommended_action {
+    match outcome.recommended_action.clone() {
         BabysitAction::ContinueWatching => Ok(PollStepResult {
             state: outcome.next_state,
             jev_dismissed_threads,
@@ -715,62 +806,37 @@ async fn execute_poll_action<E: TurnExecutor + 'static>(
             })
         }
         BabysitAction::AttemptAutoMerge => {
-            try_auto_merge_pr(hub, repo_id, key, client, binding, obs, &mut outcome).await?;
+            try_auto_merge_pr(
+                hub,
+                repo_id,
+                key,
+                client,
+                binding,
+                raw_obs,
+                obs,
+                &mut outcome,
+            )
+            .await?;
             Ok(PollStepResult {
                 state: outcome.next_state,
                 jev_dismissed_threads,
                 escalation_reason: None,
             })
         }
-        BabysitAction::DispatchFixRound { blocker, .. } => match blocker {
-            ActionableBlocker::BaseDriftConflict { .. } => {
-                let rebase_out = rebase_pr_babysit_branch(hub, repo_id, key).await?;
-                let reloaded = load_state(hub, repo_id, key)?;
-                let escalation_reason = match rebase_out {
-                    BabysitRebaseOutcome::RebasedAndPushed { .. } => None,
-                    BabysitRebaseOutcome::ConflictEscalated { escalation_id } => Some(
-                        lookup_escalation_reason(hub, repo_id, &escalation_id).unwrap_or_else(
-                            || {
-                                "Automatic rebase encountered merge conflicts and was cleanly aborted."
-                                    .to_owned()
-                            },
-                        ),
-                    ),
-                };
-                Ok(PollStepResult {
-                    state: reloaded,
-                    jev_dismissed_threads,
-                    escalation_reason,
-                })
-            }
-            other => {
-                if matches!(other, ActionableBlocker::ReviewFeedback { .. })
-                    && let Some(handled_key) = review_feedback_handled_key(
-                        &obs.head_sha,
-                        &obs.review_threads,
-                        &obs.pr_author,
-                        obs.viewer.as_deref(),
-                    )
-                {
-                    outcome.next_state.reported_keys.insert(handled_key);
-                    outcome.next_state.updated_at_utc = Utc::now().to_rfc3339();
-                    persist_state(hub, repo_id, &outcome.next_state)?;
-                }
-                let diag = collect_blocker_diagnostics(client, binding, obs, &other).await;
-                let updated =
-                    dispatch_pr_babysit_fix_round(hub, repo_id, key, &other, &diag).await?;
-                let escalation_reason = if updated.status == PrBabysitStatus::Blocked {
-                    lookup_latest_escalation_reason(hub, repo_id, &updated.run_id)
-                } else {
-                    None
-                };
-                Ok(PollStepResult {
-                    state: updated,
-                    jev_dismissed_threads,
-                    escalation_reason,
-                })
-            }
-        },
+        BabysitAction::DispatchFixRound { blocker, .. } => {
+            execute_fix_round_action(
+                hub,
+                repo_id,
+                key,
+                client,
+                binding,
+                obs,
+                &mut outcome,
+                blocker,
+                jev_dismissed_threads,
+            )
+            .await
+        }
         BabysitAction::EscalateToUser { reason, blocker } => {
             let title = format!("PR #{} needs your attention", key.pr_number());
             write_babysit_decision_card_in_hub(hub, repo_id, &outcome.next_state, &title, &reason)?;
@@ -2343,5 +2409,114 @@ mod tests {
         assert_eq!(exec.calls.load(Ordering::SeqCst), 0);
         let cards_b = store.list_escalations().unwrap();
         assert!(cards_b.len() > cards_a.len());
+    }
+
+    #[tokio::test]
+    async fn jev_dismissed_human_thread_never_opens_auto_merge_gate() {
+        use axum::routing::post;
+
+        use crate::core::jev::JevPolicy;
+
+        let tmp = TempDir::new().unwrap();
+        let branch = "swarm/run-b2-automerge";
+        let (home, repo, sha) = init_test_repo(&tmp, branch);
+        let (mock, gh_addr, gh_srv) = spawn_mock(sha.clone()).await;
+        // Unresolved human review thread stays open on GitHub.
+        mock.thread_resolved.store(false, Ordering::SeqCst);
+
+        // Hermetic Jev mock returning high-confidence `resolved` (0.95).
+        let jev_calls = Arc::new(AtomicUsize::new(0));
+        let jev_calls_srv = Arc::clone(&jev_calls);
+        let jev_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let jev_addr = jev_listener.local_addr().unwrap();
+        let jev_app = Router::new().route(
+            "/api/alpha/decisions",
+            post(move || {
+                let calls = Arc::clone(&jev_calls_srv);
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "id": "jev-b2-resolved",
+                        "model": "typesafe/jev-1.14",
+                        "answers": {
+                            "pr_comment_disposition": {
+                                "value": "resolved",
+                                "probabilities": {
+                                    "resolved": 0.95,
+                                    "non_blocking_nit": 0.03,
+                                    "actionable_fix": 0.01,
+                                    "needs_human_answer": 0.01
+                                }
+                            }
+                        }
+                    }))
+                }
+            }),
+        );
+        let jev_srv = tokio::spawn(async move {
+            let _ = axum::serve(jev_listener, jev_app).await;
+        });
+
+        set_secret(&home, "GITHUB_TOKEN", "ghp_B2AutoMergeToken123456").unwrap();
+        let exec = Arc::new(CountingExec::default());
+        let hub = Arc::new(SwarmHub::open(home, Arc::clone(&exec)).unwrap());
+        hub.set_integration_endpoints(IntegrationEndpoints::new(
+            format!("http://{gh_addr}"),
+            format!("http://{gh_addr}/graphql"),
+        ));
+        let reg = hub.register_repo(&repo).unwrap();
+        let store = AdvisorStore::open(&repo).unwrap();
+        store
+            .save_repo_integrations(&RepoIntegrationsConfig {
+                github: Some(GitHubRepoBinding {
+                    owner: "acme".into(),
+                    repo: "demo".into(),
+                    pr_per_swarm: true,
+                    base_branch: Some("main".into()),
+                    babysit_pr: PrBabysitMode::AutoMerge,
+                    babysit_auto_merge: true,
+                    babysit_merge_method: GitHubMergeMethod::Squash,
+                    ..Default::default()
+                }),
+                linear: None,
+            })
+            .unwrap();
+
+        let key = PrWatcherKey::new("acme", "demo", 58).unwrap();
+        seed_state(&store, &key, branch, &sha, PrBabysitStatus::Watching, true);
+        let mut st = store.get_pr_babysit_state(&key).unwrap().unwrap();
+        st.mode = PrBabysitMode::AutoMerge;
+        st.auto_merge_enabled = true;
+        store.upsert_pr_babysit_state(&st).unwrap();
+
+        let jev_client = JevDecisionClient::with_endpoint(
+            JevPolicy::default(),
+            Some("or-test-key-b2".to_owned()),
+            format!("http://{jev_addr}/api/alpha/decisions"),
+        );
+
+        // Jev dismisses the open human thread (`resolved @ 0.95`) so no fix round runs,
+        // YET the deterministic merge gate MUST still refuse unattended auto-merge!
+        let after_dismissed = poll_pr_babysitter_once_with_jev(&hub, &reg.id, &key, &jev_client)
+            .await
+            .unwrap();
+        assert_eq!(jev_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(exec.calls.load(Ordering::SeqCst), 0);
+        assert_ne!(after_dismissed.status, PrBabysitStatus::Merged);
+        assert!(
+            mock.merge_payloads.lock().unwrap().is_empty(),
+            "Jev dismissal must never authorize unattended auto-merge over an unresolved human thread"
+        );
+
+        // Once the human resolves the thread on GitHub, the deterministic gate allows auto-merge.
+        mock.thread_resolved.store(true, Ordering::SeqCst);
+        let after_resolved = poll_pr_babysitter_once_with_jev(&hub, &reg.id, &key, &jev_client)
+            .await
+            .unwrap();
+        assert_eq!(after_resolved.status, PrBabysitStatus::Merged);
+        assert_eq!(mock.merge_payloads.lock().unwrap().len(), 1);
+
+        jev_srv.abort();
+        gh_srv.abort();
     }
 }
