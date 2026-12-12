@@ -587,7 +587,15 @@ impl HubMcpServer {
         copy_optional_fields(
             args,
             &mut body,
-            &["title", "council", "no_council", "no_jev", "benchmark"],
+            &[
+                "title",
+                "council",
+                "no_council",
+                "no_jev",
+                "benchmark",
+                "open_pr",
+                "no_babysit_pr",
+            ],
         );
         if let Some(raw_deps) = opt_str(args, "depends_on_json") {
             match serde_json::from_str::<Value>(raw_deps) {

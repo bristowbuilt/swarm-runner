@@ -25,7 +25,6 @@ use crate::adapters::drivers::TurnExecutor;
 use crate::adapters::hub::{HubError, IncomingAttachment, ProviderSmokeTestRequest, SwarmHub};
 use crate::adapters::hub_integrations::build_integrations_router;
 use crate::adapters::impact::run_impact_scan;
-use crate::adapters::jev::{apply_launch_plan, load_repo_jev_config, merge_launch_overrides};
 use crate::adapters::mcp::build_mcp_router;
 use crate::adapters::platform::user_home_dir;
 use crate::adapters::remote_auth::{RemoteAuthError, now_epoch_secs};
@@ -35,7 +34,7 @@ use crate::adapters::update::UpdateChecker;
 use crate::adapters::{hub_github, hub_linear, hub_pr_babysit, hub_system};
 use crate::core::advisor::InterviewAnswer;
 use crate::core::error::CoreError;
-use crate::core::jev::{DeterministicDiffTriggers, JevPhase, LaunchOverrides, resolve_launch_plan};
+use crate::core::jev::LaunchOverrides;
 use crate::core::remote_auth::{
     DEFAULT_SESSION_MAX_AGE_SECS, RemoteAuthDecision, authorize_remote_request,
     build_session_cookie_header, is_loopback_ip,
@@ -889,7 +888,6 @@ async fn run_council_summary<E: TurnExecutor + 'static>(
     };
     let summary = match broker.get_council_summary() {
         Ok(s) => s,
-        Err(err) if err.to_string().contains("not implemented") => None,
         Err(err) => return hub_err_response(&HubError::Broker(err)),
     };
     let mut payload = json!({
@@ -1045,53 +1043,18 @@ fn resolve_council_override(
     Ok(if no_council { Some(false) } else { council })
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "applies explicit C0 launch override flags onto the newly created run broker"
-)]
-fn apply_direct_launch_overrides<E: TurnExecutor + 'static>(
-    hub: &Arc<SwarmHub<E>>,
-    repo_id: &str,
-    run_id: &str,
-    proof_tier: Option<ProofTier>,
-    workflow_mode: Option<WorkflowMode>,
-    benchmark: Option<bool>,
-    council: Option<bool>,
-    no_jev: bool,
+fn reject_unsupported_per_run_pr_overrides(
+    open_pr: Option<bool>,
+    no_babysit_pr: Option<bool>,
 ) -> Result<(), HubError> {
-    if council.is_none() && !no_jev && benchmark.is_none() {
-        return Ok(());
+    if open_pr.is_some() || no_babysit_pr.is_some() {
+        return Err(HubError::Core(CoreError::InvalidConfig(
+            "per-run `open_pr` and `no_babysit_pr` overrides are not supported on Hub launches; \
+             configure PR opening and babysitting on the repository's GitHub integration binding \
+             (`PUT /api/repos/{repo_id}/integrations`)"
+                .to_owned(),
+        )));
     }
-    let broker = hub.resolve_run_broker(repo_id, run_id)?;
-    let (mut policy, toml_overrides) = load_repo_jev_config(broker.repo_root());
-    let explicit = LaunchOverrides {
-        proof_tier,
-        workflow_mode,
-        benchmark,
-        council,
-        no_jev,
-        ..LaunchOverrides::default()
-    };
-    let merged = merge_launch_overrides(&toml_overrides, &explicit);
-    if merged.no_jev {
-        policy.enabled = false;
-        broker.set_jev_disabled(true)?;
-    }
-    let launch_receipt = if policy.enabled {
-        broker
-            .get_jev_receipts()?
-            .into_iter()
-            .find(|r| r.phase == JevPhase::Launch)
-    } else {
-        None
-    };
-    let plan = resolve_launch_plan(
-        &merged,
-        &DeterministicDiffTriggers::default(),
-        launch_receipt.as_ref(),
-        &policy,
-    );
-    apply_launch_plan(&broker, &plan)?;
     Ok(())
 }
 
@@ -1100,6 +1063,9 @@ async fn launch_swarm_direct<E: TurnExecutor + 'static>(
     Path(repo_id): Path<String>,
     Json(body): Json<DirectLaunchSwarmReq>,
 ) -> Response {
+    if let Err(err) = reject_unsupported_per_run_pr_overrides(body.open_pr, body.no_babysit_pr) {
+        return hub_err_response(&err);
+    }
     let council_override = match resolve_council_override(body.council, body.no_council) {
         Ok(ov) => ov,
         Err(err) => return hub_err_response(&err),
@@ -1123,12 +1089,6 @@ async fn launch_swarm_direct<E: TurnExecutor + 'static>(
         let mut decisions = body.locked_decisions;
         if !body.owned_paths.is_empty() {
             decisions.push(format!("Owned paths: {}", body.owned_paths.join(", ")));
-        }
-        if body.open_pr == Some(true) {
-            decisions.push("Open a pull request automatically upon completion.".to_owned());
-        }
-        if body.no_babysit_pr == Some(true) {
-            decisions.push("Do not auto-babysit the opened pull request.".to_owned());
         }
         if goal.trim().is_empty() && !title.trim().is_empty() {
             goal.clone_from(&title);
@@ -1156,31 +1116,26 @@ async fn launch_swarm_direct<E: TurnExecutor + 'static>(
         created.id
     };
 
-    let rec = match hub.launch_brief(
+    let extra_overrides = LaunchOverrides {
+        proof_tier: body.proof_tier,
+        workflow_mode: body.workflow_mode,
+        benchmark: body.benchmark,
+        council: council_override,
+        no_jev: body.no_jev,
+        ..LaunchOverrides::default()
+    };
+
+    match hub.launch_brief_with_overrides(
         &repo_id,
         &brief_id,
         body.title,
         body.prompt,
         body.proof_tier,
+        &extra_overrides,
     ) {
-        Ok(r) => r,
-        Err(err) => return hub_err_response(&err),
-    };
-
-    if let Err(err) = apply_direct_launch_overrides(
-        &hub,
-        &repo_id,
-        &rec.run_id,
-        Some(rec.proof_tier),
-        Some(rec.workflow_mode),
-        body.benchmark,
-        council_override,
-        body.no_jev,
-    ) {
-        return hub_err_response(&err);
+        Ok(rec) => Json(rec).into_response(),
+        Err(err) => hub_err_response(&err),
     }
-
-    Json(rec).into_response()
 }
 
 async fn repo_diff<E: TurnExecutor + 'static>(
@@ -1281,6 +1236,10 @@ struct LaunchBriefGroupReq {
     no_jev: bool,
     #[serde(default)]
     benchmark: Option<bool>,
+    #[serde(default)]
+    open_pr: Option<bool>,
+    #[serde(default)]
+    no_babysit_pr: Option<bool>,
 }
 
 async fn launch_brief_group<E: TurnExecutor + 'static>(
@@ -1288,26 +1247,27 @@ async fn launch_brief_group<E: TurnExecutor + 'static>(
     Path(repo_id): Path<String>,
     Json(body): Json<LaunchBriefGroupReq>,
 ) -> Response {
+    if let Err(err) = reject_unsupported_per_run_pr_overrides(body.open_pr, body.no_babysit_pr) {
+        return hub_err_response(&err);
+    }
     let council_override = match resolve_council_override(body.council, body.no_council) {
         Ok(ov) => ov,
         Err(err) => return hub_err_response(&err),
     };
-    match hub.launch_brief_group(&repo_id, &body.brief_ids, body.title, body.depends_on) {
-        Ok(run) => {
-            if let Err(err) = apply_direct_launch_overrides(
-                &hub,
-                &repo_id,
-                &run.run_id,
-                Some(run.proof_tier),
-                Some(run.workflow_mode),
-                body.benchmark,
-                council_override,
-                body.no_jev,
-            ) {
-                return hub_err_response(&err);
-            }
-            Json(run).into_response()
-        }
+    let extra_overrides = LaunchOverrides {
+        benchmark: body.benchmark,
+        council: council_override,
+        no_jev: body.no_jev,
+        ..LaunchOverrides::default()
+    };
+    match hub.launch_brief_group_with_overrides(
+        &repo_id,
+        &body.brief_ids,
+        body.title,
+        body.depends_on,
+        &extra_overrides,
+    ) {
+        Ok(run) => Json(run).into_response(),
         Err(err) => hub_err_response(&err),
     }
 }
@@ -1808,6 +1768,73 @@ mod tests {
         for id in [&pending[1].id, &pending[2].id] {
             assert_eq!(store.get_brief_proposal(id)?.status, BriefStatus::Pending);
         }
+        hub.stop_active_swarm(&reg.id)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_launch_applies_no_jev_and_council_before_launch_and_rejects_pr_flags()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use serde_json::json;
+
+        use crate::adapters::config::{ModelsConfig, save_global_models_config};
+        use crate::adapters::secrets::set_secret;
+        use crate::core::jev::{DecisionSource, ReviewGateMode};
+
+        let tmp = TempDir::new()?;
+        let repo_dir = tmp.path().join("repo-direct");
+        init_temp_git_repo(&repo_dir)?;
+        let home = tmp.path().join("hub-home");
+        save_global_models_config(&home, &ModelsConfig::default())?;
+        // Plant an OPENROUTER_API_KEY to prove `no_jev: true` prevents any Jev call before launch.
+        set_secret(&home, "OPENROUTER_API_KEY", "sk-or-test-never-called")?;
+
+        let hub = Arc::new(SwarmHub::open(home, Arc::new(NoopExecutor))?);
+        let reg = hub.register_repo(&repo_dir)?;
+        let router = build_hub_router(Arc::clone(&hub));
+        let launch_uri = format!("/api/repos/{}/swarm/launch", reg.id);
+
+        // Per-run `open_pr` and `no_babysit_pr` must fail loudly (400), never silently drop.
+        for bad_flag in [
+            json!({ "title": "PR flag", "prompt": "Goal", "open_pr": true }),
+            json!({ "title": "No babysit", "prompt": "Goal", "no_babysit_pr": true }),
+        ] {
+            assert_eq!(
+                post_json(&router, &launch_uri, &bad_flag).await?,
+                StatusCode::BAD_REQUEST
+            );
+            assert!(!hub.has_active_swarm(&reg.id));
+        }
+
+        // `no_jev: true` + `no_council: true` must apply pre-launch (zero Jev receipts!).
+        let req = Request::builder()
+            .method("POST")
+            .uri(&launch_uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(serde_json::to_vec(&json!({
+                "title": "No Jev Run",
+                "prompt": "Verify pre-launch overrides",
+                "proof_tier": "standard",
+                "no_council": true,
+                "no_jev": true
+            }))?))?;
+        let resp = router.clone().oneshot(req).await?;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await?;
+        let body: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let run_id = body["run_id"]
+            .as_str()
+            .ok_or("missing run_id in direct launch response")?;
+
+        let broker = hub.resolve_run_broker(&reg.id, run_id)?;
+        assert!(broker.is_jev_disabled()?);
+        assert_eq!(broker.get_jev_receipts()?.len(), 0);
+        let plan = broker
+            .get_jev_launch_plan()?
+            .ok_or("missing persisted launch plan")?;
+        assert_eq!(plan.review_gate, ReviewGateMode::SingleCrossFamilyReviewer);
+        assert_eq!(plan.review_gate_source, DecisionSource::ExplicitOverride);
+
         hub.stop_active_swarm(&reg.id)?;
         Ok(())
     }
