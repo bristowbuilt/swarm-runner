@@ -148,10 +148,13 @@ pub fn run_verification_pack(opts: VerifyPackRunOptions) -> Result<VerificationP
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(600u64);
     let lim = (secs > 0).then(|| Duration::from_secs(secs));
-    let mut tags = Vec::new();
+    let (mut tags, mut step_failures) = (Vec::new(), Vec::new());
     let mut exec = |n: &'static str, a: &[&str]| -> Result<(bool, String), E> {
         let (ok, tag, out) = run_ctl(&ctl, &repo, n, a, lim)?;
         tags.push(format!("{n}={tag}"));
+        if !ok && let Some(excerpt) = summarize_step_output(&out, 400) {
+            step_failures.push(format!("{n}: {excerpt}"));
+        }
         Ok((ok, out))
     };
     let up_ok = exec("up", &["up", "--state-dir", &st])?.0;
@@ -175,14 +178,41 @@ pub fn run_verification_pack(opts: VerifyPackRunOptions) -> Result<VerificationP
         Vec::new()
     };
     let git_clean = check_git_clean(&repo);
-    let passed =
-        up_ok && seed_ok && doctor_passed && verify_ok && teardown_clean && git_clean && ev_ok;
+    let passed = up_ok
+        && seed_ok
+        && doctor_passed
+        && verify_ok
+        && teardown_clean
+        && git_clean
+        && ev_ok
+        && features.iter().all(|f| f.passed);
     let (f_ok, f_len) = (features.iter().filter(|f| f.passed).count(), features.len());
-    let summary = format!(
+    let mut summary = format!(
         "pack '{}' target '{target}': {} (features={f_ok}/{f_len}, leaked={leaked_processes}, git_clean={git_clean}, ev_ok={ev_ok})",
         opts.pack_name,
         tags.join(", ")
     );
+    if !passed {
+        let failed: Vec<String> = features
+            .iter()
+            .filter(|f| !f.passed)
+            .map(|f| {
+                if f.detail.is_empty() {
+                    f.id.clone()
+                } else {
+                    format!("{} ({})", f.id, f.detail)
+                }
+            })
+            .collect();
+        if !failed.is_empty() {
+            summary.push_str("; failed features: ");
+            summary.push_str(&failed.join(", "));
+        }
+        if !step_failures.is_empty() {
+            summary.push_str("; step output: ");
+            summary.push_str(&step_failures.join(" | "));
+        }
+    }
     Ok(VerificationPackRun {
         pack_name: opts.pack_name,
         target,
@@ -197,6 +227,23 @@ pub fn run_verification_pack(opts: VerifyPackRunOptions) -> Result<VerificationP
         summary,
         recorded_at_utc: Utc::now().to_rfc3339(),
         runner: opts.runner,
+    })
+}
+
+fn summarize_step_output(raw: &str, max_chars: usize) -> Option<String> {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let joined = lines[lines.len().saturating_sub(6)..].join(" | ");
+    Some(if joined.chars().count() <= max_chars {
+        joined
+    } else {
+        format!("{}...", joined.chars().take(max_chars).collect::<String>())
     })
 }
 
