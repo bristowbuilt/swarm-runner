@@ -17,8 +17,8 @@ use crate::adapters::platform::{self, canonicalize, is_executable_file};
 use crate::adapters::worktree_cache;
 use crate::core::error::CoreError;
 use crate::core::verify_pack::{
-    VerificationPackRun, VerifyPackDescriptor, parse_leaked_processes, parse_verify_summary_json,
-    validate_pack_name, validate_verify_target,
+    VerificationPackRun, VerifyPackDescriptor, VerifyPackFeatureResult, parse_leaked_processes,
+    parse_verify_summary_json, validate_pack_name, validate_verify_target,
 };
 
 /// Options for executing a repository-local `.swarm/verify/<pack_name>/ctl` pack.
@@ -199,25 +199,7 @@ pub fn run_verification_pack(opts: VerifyPackRunOptions) -> Result<VerificationP
         tags.join(", ")
     );
     if !passed {
-        let failed: Vec<String> = features
-            .iter()
-            .filter(|f| !f.passed)
-            .map(|f| {
-                if f.detail.is_empty() {
-                    f.id.clone()
-                } else {
-                    format!("{} ({})", f.id, f.detail)
-                }
-            })
-            .collect();
-        if !failed.is_empty() {
-            summary.push_str("; failed features: ");
-            summary.push_str(&failed.join(", "));
-        }
-        if !step_failures.is_empty() {
-            summary.push_str("; step output: ");
-            summary.push_str(&step_failures.join(" | "));
-        }
+        append_failure_detail(&mut summary, &features, &step_failures);
     }
     Ok(VerificationPackRun {
         pack_name: opts.pack_name,
@@ -234,6 +216,32 @@ pub fn run_verification_pack(opts: VerifyPackRunOptions) -> Result<VerificationP
         recorded_at_utc: Utc::now().to_rfc3339(),
         runner: opts.runner,
     })
+}
+
+fn append_failure_detail(
+    summary: &mut String,
+    features: &[VerifyPackFeatureResult],
+    step_failures: &[String],
+) {
+    let failed: Vec<String> = features
+        .iter()
+        .filter(|f| !f.passed)
+        .map(|f| {
+            if f.detail.is_empty() {
+                f.id.clone()
+            } else {
+                format!("{} ({})", f.id, f.detail)
+            }
+        })
+        .collect();
+    if !failed.is_empty() {
+        summary.push_str("; failed features: ");
+        summary.push_str(&failed.join(", "));
+    }
+    if !step_failures.is_empty() {
+        summary.push_str("; step output: ");
+        summary.push_str(&step_failures.join(" | "));
+    }
 }
 
 fn summarize_step_output(raw: &str, max_chars: usize) -> Option<String> {
