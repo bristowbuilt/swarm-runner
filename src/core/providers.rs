@@ -8,6 +8,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::core::error::CoreError;
 use crate::core::reasoning::{
     ReasoningEffort, default_advisor_reasoning_effort, default_reasoning_effort_for_role,
 };
@@ -1183,6 +1184,255 @@ pub fn windows_executable_candidates(name: &str, pathext: Option<&str>) -> Vec<S
         .into_iter()
         .map(|ext| format!("{trimmed}{ext}"))
         .collect()
+}
+
+/// Canonical model family used to enforce cross-family diversity between
+/// a ticket `@reviewer` and the `whole-run-reviewer`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelFamily {
+    Anthropic,
+    Google,
+    OpenAi,
+    Other(String),
+}
+
+/// Selection outcome for a `whole-run-reviewer` relative to the ticket `@reviewer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WholeRunReviewerSelection {
+    /// Chosen target, drawn strictly from configured and healthy candidates in [`ModelsConfig`].
+    pub target: RoleModelTarget,
+    /// Model family of the ticket `@reviewer`.
+    pub ticket_reviewer_family: ModelFamily,
+    /// Model family of the chosen `whole-run-reviewer`.
+    pub selected_family: ModelFamily,
+    /// `true` when `selected_family != ticket_reviewer_family`.
+    pub cross_family: bool,
+    /// Explicit note when only a single healthy model family was configured and the selector
+    /// fell back to the same family instead of substituting an unavailable provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_note: Option<String>,
+}
+
+/// Classifies a `(provider, model)` pair into its canonical [`ModelFamily`].
+///
+/// Inspects the model identifier first (so multi-model harnesses like `omp`, `pi`, or `opencode`
+/// map to the actual underlying model family), falling back to provider identity.
+#[must_use]
+pub fn classify_model_family(provider: &str, model: &str) -> ModelFamily {
+    let m = model.trim().to_ascii_lowercase();
+    let p = provider.trim().to_ascii_lowercase();
+
+    let has_token = |tokens: &[&str]| {
+        m.split(['/', '-', '_', ':', '.', ' '])
+            .any(|seg| tokens.contains(&seg))
+    };
+
+    if m.contains("claude") || m.contains("anthropic") || has_token(&["opus", "sonnet", "haiku"]) {
+        return ModelFamily::Anthropic;
+    }
+    if m.contains("gemini")
+        || m.contains("google")
+        || m.contains("antigravity")
+        || has_token(&["neon", "carbon", "gemma"])
+    {
+        return ModelFamily::Google;
+    }
+    if m.contains("openai")
+        || m.contains("gpt")
+        || m.contains("codex")
+        || m.contains("chatgpt")
+        || has_token(&["o1", "o3", "o4"])
+    {
+        return ModelFamily::OpenAi;
+    }
+
+    match p.as_str() {
+        "claude" | "anthropic" => ModelFamily::Anthropic,
+        "antigravity" | "google" | "gemini" => ModelFamily::Google,
+        "codex" | "openai" => ModelFamily::OpenAi,
+        _ => ModelFamily::Other(if p.is_empty() { m } else { p }),
+    }
+}
+
+/// Selects a `whole-run-reviewer` target from `config` that uses a distinct flagship
+/// [`ModelFamily`] from `ticket_reviewer_model` whenever at least 2 healthy configured
+/// provider families exist.
+///
+/// When `healthy_providers` is `Some(slice)`, only configured targets whose provider is in `slice`
+/// are eligible; returns `Err` rather than substituting an unconfigured or unhealthy provider.
+/// When only a single healthy family is configured, falls back cleanly to it with a non-empty
+/// `fallback_note`.
+///
+/// # Errors
+/// Returns [`CoreError::InvalidConfig`] when no configured target in `config` belongs to a healthy
+/// provider.
+pub fn select_whole_run_reviewer(
+    config: &ModelsConfig,
+    ticket_reviewer_model: &str,
+    healthy_providers: Option<&[ProviderId]>,
+) -> Result<WholeRunReviewerSelection, CoreError> {
+    let rev_default = config.resolve(RoleId::Reviewer);
+    let ticket_target = config
+        .configured_target(&rev_default, ticket_reviewer_model)
+        .or_else(|| {
+            config
+                .roles
+                .values()
+                .flat_map(|t| t.fallbacks.iter())
+                .find(|t| t.model == ticket_reviewer_model)
+        });
+    let ticket_provider =
+        ticket_target.map_or(rev_default.provider.as_str(), |t| t.provider.as_str());
+    let ticket_reviewer_family = classify_model_family(ticket_provider, ticket_reviewer_model);
+
+    let is_healthy = |candidate: &RoleModelTarget| -> bool {
+        healthy_providers.is_none_or(|healthy| {
+            healthy
+                .iter()
+                .any(|p| p.as_str().eq_ignore_ascii_case(candidate.provider.as_str()))
+        })
+    };
+
+    // Ordered configured candidates: reviewer role first, then defaults, then remaining primary
+    // role targets — strictly drawn from `config` targets resolvable by `configured_target` and
+    // filtered by `healthy_providers`. Other roles' `fallbacks` are excluded because
+    // `configured_target` does not resolve them at spawn/turn time.
+    let mut candidates: Vec<&RoleModelTarget> = Vec::new();
+    let raw_candidates = config
+        .roles
+        .get("reviewer")
+        .into_iter()
+        .chain(std::iter::once(&config.defaults))
+        .chain(
+            config
+                .roles
+                .iter()
+                .filter(|(k, _)| k.as_str() != "reviewer")
+                .map(|(_, v)| v),
+        );
+
+    for cand in raw_candidates {
+        if !is_healthy(cand) {
+            continue;
+        }
+        let already = candidates.iter().any(|existing| {
+            existing.driver == cand.driver
+                && existing.provider == cand.provider
+                && existing.model == cand.model
+        });
+        if !already {
+            candidates.push(cand);
+        }
+    }
+
+    if candidates.is_empty() {
+        return Err(CoreError::InvalidConfig(
+            "no healthy configured provider target available for whole-run-reviewer".to_owned(),
+        ));
+    }
+
+    if let Some(cross_target) = candidates
+        .iter()
+        .copied()
+        .find(|cand| classify_model_family(&cand.provider, &cand.model) != ticket_reviewer_family)
+    {
+        let selected_family = classify_model_family(&cross_target.provider, &cross_target.model);
+        return Ok(WholeRunReviewerSelection {
+            target: cross_target.clone(),
+            ticket_reviewer_family,
+            selected_family,
+            cross_family: true,
+            fallback_note: None,
+        });
+    }
+
+    let fallback_target = candidates[0];
+    let selected_family = classify_model_family(&fallback_target.provider, &fallback_target.model);
+    let fallback_note = format!(
+        "Only a single healthy configured model family ({selected_family:?}) is available; reusing {}/{} for whole-run-reviewer instead of substituting an unavailable or unconfigured provider.",
+        fallback_target.provider, fallback_target.model
+    );
+    Ok(WholeRunReviewerSelection {
+        target: fallback_target.clone(),
+        ticket_reviewer_family,
+        selected_family,
+        cross_family: false,
+        fallback_note: Some(fallback_note),
+    })
+}
+
+#[cfg(test)]
+mod whole_run_reviewer_tests {
+    use super::*;
+
+    #[test]
+    fn does_not_pick_cross_family_target_only_in_another_roles_fallbacks() -> Result<(), CoreError>
+    {
+        let opus = RoleModelTarget {
+            driver: "claude".to_owned(),
+            provider: "claude".to_owned(),
+            model: "opus".to_owned(),
+            command: Vec::new(),
+            reasoning_effort: None,
+            billing: None,
+            fallbacks: Vec::new(),
+        };
+        let neon = RoleModelTarget {
+            driver: "acp".to_owned(),
+            provider: "antigravity".to_owned(),
+            model: "neon".to_owned(),
+            command: Vec::new(),
+            reasoning_effort: None,
+            billing: None,
+            fallbacks: Vec::new(),
+        };
+        let builder_with_fallback = RoleModelTarget {
+            driver: "claude".to_owned(),
+            provider: "claude".to_owned(),
+            model: "sonnet".to_owned(),
+            command: Vec::new(),
+            reasoning_effort: None,
+            billing: None,
+            fallbacks: vec![neon],
+        };
+        let mut roles = BTreeMap::new();
+        roles.insert("reviewer".to_owned(), opus.clone());
+        roles.insert("builder".to_owned(), builder_with_fallback);
+        let cfg = ModelsConfig {
+            defaults: opus,
+            roles,
+            failover: FailoverConfig::default(),
+            tools: BTreeMap::new(),
+        };
+
+        let rev_default = cfg.resolve(RoleId::Reviewer);
+        assert!(
+            cfg.configured_target(&rev_default, "neon").is_none(),
+            "precondition: another role's fallback is not resolvable by configured_target"
+        );
+
+        let sel = select_whole_run_reviewer(
+            &cfg,
+            "opus",
+            Some(&[ProviderId::Claude, ProviderId::Antigravity]),
+        )?;
+        assert_eq!(sel.target.provider, "claude");
+        assert_eq!(sel.target.model, "opus");
+        assert!(!sel.cross_family);
+        assert!(sel.fallback_note.is_some());
+        assert_eq!(
+            cfg.configured_target(&rev_default, &sel.target.model)
+                .map(|t| (t.driver.as_str(), t.provider.as_str(), t.model.as_str())),
+            Some((
+                sel.target.driver.as_str(),
+                sel.target.provider.as_str(),
+                sel.target.model.as_str(),
+            )),
+            "selected whole-run reviewer model must always resolve cleanly via configured_target"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]

@@ -28,6 +28,162 @@ pub use obligations::{compute_obligations, evaluate_obligations};
 /// Minimum length for an explicit `[done]` completion gate escape-hatch justification.
 pub const MIN_GATE_OVERRIDE_LEN: usize = 10;
 
+/// Domain profiles that activate default `@visual-critic` verification when UI files change.
+pub const UI_PROFILE_DOMAINS: [&str; 5] =
+    ["frontend-ui", "ios", "swiftui", "mobile-ui", "desktop-ui"];
+
+/// Returns `true` when `domain` names one of the UI/mobile/desktop profiles (`frontend-ui`,
+/// `ios`, `swiftui`, `mobile-ui`, `desktop-ui`), case-insensitively.
+#[must_use]
+pub fn is_ui_profile(domain: &str) -> bool {
+    let trimmed = domain.trim();
+    UI_PROFILE_DOMAINS
+        .iter()
+        .any(|profile| trimmed.eq_ignore_ascii_case(profile))
+}
+
+/// Returns `true` when any configured project domain is a UI profile.
+#[must_use]
+pub fn has_ui_profile(domains: &[String]) -> bool {
+    domains.iter().any(|domain| is_ui_profile(domain))
+}
+
+/// Returns `true` when `path` is a UI/screen/view file across web, iOS/SwiftUI, mobile, or
+/// desktop projects.
+#[must_use]
+pub fn is_ui_file(path: &str) -> bool {
+    let norm = path.replace('\\', "/");
+    let norm = norm.trim().trim_start_matches("./");
+    if norm.is_empty() {
+        return false;
+    }
+
+    let segments: Vec<&str> = norm.split('/').filter(|seg| !seg.is_empty()).collect();
+    if segments.is_empty() {
+        return false;
+    }
+
+    // Apple asset catalogs (e.g. `Resources/Assets.xcassets/Icon.imageset/Contents.json`).
+    if segments
+        .iter()
+        .any(|seg| seg.to_ascii_lowercase().ends_with(".xcassets"))
+    {
+        return true;
+    }
+
+    // Dedicated root `ui/` or `UI/` directory (e.g. `ui/hub/index.html`, `UI/App.swift`).
+    if segments.len() > 1 && segments[0].eq_ignore_ascii_case("ui") {
+        return true;
+    }
+
+    let file_name = segments[segments.len() - 1];
+    let Some((stem, ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    let ext_low = ext.to_ascii_lowercase();
+
+    if matches!(
+        ext_low.as_str(),
+        "html"
+            | "htm"
+            | "css"
+            | "scss"
+            | "sass"
+            | "less"
+            | "tsx"
+            | "jsx"
+            | "vue"
+            | "svelte"
+            | "astro"
+            | "storyboard"
+            | "xib"
+            | "nib"
+            | "xaml"
+            | "qml"
+    ) {
+        return true;
+    }
+
+    if ext_low == "swift" {
+        let stem_low = stem.to_ascii_lowercase();
+        let parent_dirs = &segments[..segments.len() - 1];
+        if stem_low.ends_with("test")
+            || stem_low.ends_with("tests")
+            || parent_dirs
+                .iter()
+                .any(|dir| dir.eq_ignore_ascii_case("tests"))
+        {
+            return false;
+        }
+        let in_ui_dir = parent_dirs.iter().any(|dir| {
+            matches!(
+                dir.to_ascii_lowercase().as_str(),
+                "ui" | "views"
+                    | "view"
+                    | "screens"
+                    | "screen"
+                    | "components"
+                    | "component"
+                    | "widgets"
+                    | "widget"
+                    | "pages"
+                    | "page"
+                    | "scenes"
+                    | "scene"
+                    | "modals"
+                    | "sheets"
+                    | "swiftui"
+                    | "designsystem"
+                    | "theme"
+                    | "themes"
+            )
+        });
+        let has_ui_stem = stem_low.ends_with("view")
+            || stem_low.ends_with("screen")
+            || stem_low.ends_with("viewcontroller")
+            || stem_low.ends_with("sheet")
+            || stem_low.ends_with("modal")
+            || stem_low.ends_with("cell")
+            || stem_low.ends_with("component")
+            || stem_low.ends_with("button")
+            || stem_low.ends_with("card")
+            || stem_low.ends_with("widget")
+            || stem_low.ends_with("scene");
+        return in_ui_dir || has_ui_stem;
+    }
+
+    false
+}
+
+/// Explicit coordinator `@visual-critic` waiver anchored to a specific `HEAD` commit SHA.
+///
+/// Just like verification proofs and sign-offs, a waiver applies only to the commit it was
+/// recorded for; advancing `HEAD` invalidates it (`Stale`) until re-waived or signed off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisualWaiver {
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+}
+
+/// Validates and trims an explicit coordinator `@visual-critic` waiver reason, rejecting
+/// empty or whitespace-only reasons.
+///
+/// # Errors
+/// Returns [`CoreError::InvalidConfig`] when `reason` is empty or contains only whitespace.
+pub fn validate_visual_waiver(reason: &str) -> Result<String, CoreError> {
+    let trimmed = reason.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidConfig(
+            "visual waiver reason must not be empty or whitespace-only".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Orthogonal verification proof kinds recorded in the unified [`VerificationLedger`].
 ///
 /// Designed so Milestone 3 (`Benchmark`) appends cleanly as a single new variant.
@@ -456,6 +612,10 @@ pub struct CompletionGateContext<'a> {
     pub ledger: &'a VerificationLedger,
     pub frontend_ui_active: bool,
     pub ui_files_changed: bool,
+    /// Optional explicit coordinator waiver anchored to a `HEAD` commit SHA, bypassing the
+    /// default `@visual-critic` gate for non-visual changes in UI profiles (empty/whitespace
+    /// reasons and stale/unanchored SHAs are rejected).
+    pub visual_waiver: Option<&'a VisualWaiver>,
     pub formal_files_changed: bool,
     pub override_reason: Option<&'a str>,
     /// Mutation kill-rate threshold; `Some(min)` only when `[project] mutation_testing = true`.

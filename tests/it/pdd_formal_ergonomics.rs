@@ -745,6 +745,7 @@ fn completion_gate_remediation_hints_name_formal_verifier_seam_reviewer_and_with
         ledger: &ledger,
         frontend_ui_active: false,
         ui_files_changed: false,
+        visual_waiver: None,
         formal_files_changed: false,
         override_reason: None,
         min_mutation_kill_rate: None,

@@ -560,6 +560,7 @@ fn universal_head_freshness_marks_stale_on_advance_and_failed_on_same_head_inval
             ledger: led,
             frontend_ui_active: true,
             ui_files_changed: true,
+            visual_waiver: None,
             formal_files_changed: false,
             override_reason: None,
             min_mutation_kill_rate: Some(90),
@@ -700,6 +701,7 @@ fn formal_model_triggers_only_on_formal_preset_or_formal_diff_not_untouched_file
             ledger: &ledger,
             frontend_ui_active: false,
             ui_files_changed: false,
+            visual_waiver: None,
             formal_files_changed: formal_changed,
             override_reason: None,
             min_mutation_kill_rate: None,
@@ -835,6 +837,7 @@ async fn mutation_check_triggers_only_when_enabled_and_enforces_90_percent_thres
             ledger: led,
             frontend_ui_active: false,
             ui_files_changed: false,
+            visual_waiver: None,
             formal_files_changed: false,
             override_reason: None,
             min_mutation_kill_rate: min,
@@ -990,8 +993,56 @@ async fn verify_mcp_tool_and_legacy_pdd_shims_work_end_to_end() {
             "status",
             "run_spec_tests",
             "record_blast_radius",
-            "record_signoff"
+            "record_signoff",
+            "record_visual_waiver",
         ]
+    );
+
+    // 1b. Coordinator-only `verify{action:"record_visual_waiver"}` dispatch works and enforces
+    //     both coordinator permission and non-empty reason validation.
+    assert_eq!(
+        mcp_call(
+            &app,
+            &rev_tok,
+            "verify",
+            json!({
+                "action": "record_visual_waiver",
+                "reason": "reviewer cannot waive"
+            }),
+        )
+        .await["result"]["isError"],
+        true
+    );
+    assert_eq!(
+        mcp_call(
+            &app,
+            &coord_tok,
+            "verify",
+            json!({
+                "action": "record_visual_waiver",
+                "reason": "   "
+            }),
+        )
+        .await["result"]["isError"],
+        true
+    );
+    let waiver_resp = mcp_call(
+        &app,
+        &coord_tok,
+        "verify",
+        json!({
+            "action": "record_visual_waiver",
+            "reason": "type/prop rename only, no visual/layout change"
+        }),
+    )
+    .await;
+    assert_eq!(waiver_resp["result"]["isError"], false);
+    assert_eq!(
+        broker
+            .get_visual_waiver()
+            .expect("get visual waiver")
+            .map(|w| w.reason),
+        Some("type/prop rename only, no visual/layout change".to_owned())
     );
 
     // 2. Submit, approve, lock spec, implement in builder worktree, merge via `verify{action:"record_signoff"}`.

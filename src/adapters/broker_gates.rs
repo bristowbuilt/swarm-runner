@@ -24,9 +24,10 @@ use crate::core::check_cache::{
 use crate::core::check_mode::CheckMode;
 use crate::core::completion::{
     BuilderTip, CompletionGateContext, CompletionGateResult, ProofDetail, ProofKind, ProofRecord,
-    QaSignOff, SafetyProof, SpecCommandOutcome, TicketGateStatus, VerificationLedger,
+    QaSignOff, SafetyProof, SpecCommandOutcome, TicketGateStatus, VerificationLedger, VisualWaiver,
     approved_commits, classify_command_outcome, evaluate_completion_gate, has_passing_step4_proof,
-    is_independent_qa_role, validate_safety_proofs,
+    has_ui_profile, is_independent_qa_role, is_ui_file, validate_safety_proofs,
+    validate_visual_waiver,
 };
 use crate::core::error::CoreError;
 use crate::core::formal::FormalCheckRun;
@@ -40,6 +41,9 @@ const LEDGER_META_KEY: &str = "verification_ledger";
 const TICKETS_META_KEY: &str = "tickets";
 const WORKFLOW_MODE_META_KEY: &str = "workflow_mode";
 const BENCHMARK_REQUIRED_META_KEY: &str = "benchmark_required";
+const VISUAL_WAIVER_META_KEY: &str = "visual_waiver";
+const JEV_LAUNCH_PLAN_META_KEY: &str = "jev_launch_plan";
+const JEV_DISABLED_META_KEY: &str = "jev_disabled";
 
 /// Legacy `pdd{action:"record_verification"}` shim arguments mapped onto Verification v2 proofs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -57,6 +61,7 @@ struct GateStoreSnapshot {
     base_sha: Option<String>,
     tickets: Vec<Ticket>,
     benchmark_required: bool,
+    visual_waiver: Option<VisualWaiver>,
 }
 
 /// All SQLite + git gate fields needed by `GET /board`, collected with minimal locks and git calls.
@@ -168,12 +173,128 @@ impl SwarmBroker {
         }
     }
 
+    /// Records an explicit coordinator-only `@visual-critic` waiver anchored to the current repo
+    /// `HEAD` commit SHA and persisted in `run.db`.
+    /// Rejects non-coordinator actors (`PermissionDenied`) and empty/whitespace reasons (`InvalidConfig`).
+    pub fn record_visual_waiver(
+        &self,
+        actor: &MemberName,
+        reason: &str,
+    ) -> Result<VisualWaiver, BrokerError> {
+        if !actor.is_coordinator() {
+            return Err(BrokerError::Core(CoreError::PermissionDenied {
+                actor: actor.as_str().to_owned(),
+                action: "record_visual_waiver",
+                reason: "only @coordinator may record a @visual-critic waiver".to_owned(),
+            }));
+        }
+        let trimmed = validate_visual_waiver(reason)?;
+        let commit_sha = self.current_head_sha();
+        let waiver = VisualWaiver {
+            reason: trimmed,
+            commit_sha,
+        };
+        let encoded = serde_json::to_string(&waiver)?;
+        let guard = self.lock_store()?;
+        guard.set_meta(VISUAL_WAIVER_META_KEY, &encoded)?;
+        Ok(waiver)
+    }
+
+    /// Returns the persisted coordinator `@visual-critic` waiver (reason + anchored `HEAD` SHA),
+    /// if any.
+    pub fn get_visual_waiver(&self) -> Result<Option<VisualWaiver>, BrokerError> {
+        let guard = self.lock_store()?;
+        match guard.get_meta(VISUAL_WAIVER_META_KEY)? {
+            Some(raw) => Ok(serde_json::from_str(&raw).ok()),
+            None => Ok(None),
+        }
+    }
+
     pub fn get_verification_ledger(&self) -> Result<VerificationLedger, BrokerError> {
         let guard = self.lock_store()?;
         match guard.get_meta(LEDGER_META_KEY)? {
             Some(raw) => Ok(serde_json::from_str(&raw).unwrap_or_default()),
             None => Ok(VerificationLedger::default()),
         }
+    }
+
+    /// Appends a Jev decision receipt to `run.db` (persisted across broker reopen) and refreshes
+    /// `plan.json` if it already exists on disk.
+    pub fn append_jev_receipt(
+        &self,
+        receipt: &crate::core::jev::JevDecisionReceipt,
+    ) -> Result<(), BrokerError> {
+        {
+            let guard = self.lock_store()?;
+            guard.append_jev_receipt(receipt)?;
+        }
+        let _ = self.refresh_plan_json_jev_if_present();
+        Ok(())
+    }
+
+    /// Returns all persisted Jev decision receipts from `run.db` in insertion order.
+    pub fn get_jev_receipts(
+        &self,
+    ) -> Result<Vec<crate::core::jev::JevDecisionReceipt>, BrokerError> {
+        let guard = self.lock_store()?;
+        Ok(guard.list_jev_receipts()?)
+    }
+
+    /// Persists the resolved `t=0` Jev launch plan into `run.db`.
+    pub fn set_jev_launch_plan(
+        &self,
+        plan: &crate::core::jev::ResolvedLaunchPlan,
+    ) -> Result<(), BrokerError> {
+        let encoded = serde_json::to_string(plan)?;
+        let guard = self.lock_store()?;
+        guard.set_meta(JEV_LAUNCH_PLAN_META_KEY, &encoded)?;
+        Ok(())
+    }
+
+    /// Loads the persisted `t=0` Jev launch plan from `run.db`, if present.
+    pub fn get_jev_launch_plan(
+        &self,
+    ) -> Result<Option<crate::core::jev::ResolvedLaunchPlan>, BrokerError> {
+        let guard = self.lock_store()?;
+        match guard.get_meta(JEV_LAUNCH_PLAN_META_KEY)? {
+            Some(raw) => Ok(serde_json::from_str(&raw).ok()),
+            None => Ok(None),
+        }
+    }
+
+    /// Records whether Jev classification was explicitly disabled for this run (`--no-jev`, etc.).
+    pub fn set_jev_disabled(&self, disabled: bool) -> Result<(), BrokerError> {
+        let encoded = serde_json::to_string(&disabled)?;
+        let guard = self.lock_store()?;
+        guard.set_meta(JEV_DISABLED_META_KEY, &encoded)?;
+        Ok(())
+    }
+
+    /// Returns whether Jev classification was explicitly disabled for this run.
+    pub fn is_jev_disabled(&self) -> Result<bool, BrokerError> {
+        let guard = self.lock_store()?;
+        match guard.get_meta(JEV_DISABLED_META_KEY)? {
+            Some(raw) => Ok(serde_json::from_str(&raw).unwrap_or(false)),
+            None => Ok(false),
+        }
+    }
+
+    /// Builds the compact Jev status summary for `plan.json` and `verify{action:"status"}`, or
+    /// `None` when no Jev receipts or launch plan have been recorded.
+    pub fn jev_status_summary(
+        &self,
+    ) -> Result<Option<crate::core::jev::JevStatusSummary>, BrokerError> {
+        let receipts = self.get_jev_receipts()?;
+        let launch_plan = self.get_jev_launch_plan()?;
+        if receipts.is_empty() && launch_plan.is_none() {
+            return Ok(None);
+        }
+        let (policy, _) = crate::adapters::jev::load_repo_jev_config(self.repo_root());
+        Ok(Some(crate::core::jev::summarize_jev_receipts(
+            &receipts,
+            policy.confidence_threshold,
+            launch_plan,
+        )))
     }
 
     /// The run's tickets: the stored list, else the implicit single ticket `t1`.
@@ -1372,6 +1493,10 @@ impl SwarmBroker {
             Some(raw) => serde_json::from_str(&raw).unwrap_or(false),
             None => false,
         };
+        let visual_waiver = match guard.get_meta(VISUAL_WAIVER_META_KEY)? {
+            Some(raw) => serde_json::from_str(&raw).ok(),
+            None => None,
+        };
         Ok(GateStoreSnapshot {
             workflow_mode,
             proof_tier,
@@ -1381,6 +1506,7 @@ impl SwarmBroker {
             base_sha,
             tickets,
             benchmark_required,
+            visual_waiver,
         })
     }
 
@@ -1399,12 +1525,7 @@ impl SwarmBroker {
             builders,
         ) = self.probe_gate_git_state(snap);
 
-        let frontend_ui_active = self
-            .project_config()
-            .project
-            .domains
-            .iter()
-            .any(|d| d.eq_ignore_ascii_case("frontend-ui"));
+        let frontend_ui_active = has_ui_profile(&self.project_config().project.domains);
         let ui_files_changed = changed_files.iter().any(|p| is_ui_file(p));
         let pack_names: Vec<String> =
             crate::adapters::verify_pack::discover_verification_packs(self.repo_root())
@@ -1439,6 +1560,7 @@ impl SwarmBroker {
             ledger: &snap.ledger,
             frontend_ui_active,
             ui_files_changed,
+            visual_waiver: snap.visual_waiver.as_ref(),
             formal_files_changed,
             override_reason,
             min_mutation_kill_rate: self
@@ -1933,22 +2055,6 @@ fn signoff_refused(actor: &MemberName, reason: String) -> BrokerError {
         action: "record_signoff",
         reason,
     })
-}
-
-fn is_ui_file(path: &str) -> bool {
-    if path.starts_with("ui/") || path.starts_with("UI/") {
-        return true;
-    }
-    let Some(ext) = std::path::Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-    else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "html" | "css" | "scss" | "tsx" | "jsx" | "vue" | "svelte"
-    )
 }
 
 /// Most of a command's output a refusal quotes; enough to show the failing lines.

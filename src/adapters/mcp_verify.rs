@@ -76,6 +76,19 @@ pub(super) fn handle_verify_tool(
             }))
         }
         "record_signoff" => super::mcp_qa::handle_pdd_record_signoff(broker, actor, args),
+        "record_visual_waiver" => {
+            let reason = args
+                .get("reason")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing 'reason' for record_visual_waiver".to_owned())?;
+            let waiver = broker
+                .record_visual_waiver(actor, reason)
+                .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "ok": true,
+                "waiver": waiver,
+            }))
+        }
         other => Err(format!("unsupported verify action '{other}'")),
     }
 }
@@ -124,7 +137,7 @@ fn handle_verify_status(broker: &SwarmBroker, args: &Value) -> Result<Value, Str
         (Value::Array(head_proofs), omitted)
     };
 
-    let mut out = serde_json::Map::with_capacity(5);
+    let mut out = serde_json::Map::with_capacity(6);
     out.insert("head_sha".to_owned(), json!(head_sha));
     out.insert(
         "obligations".to_owned(),
@@ -133,6 +146,12 @@ fn handle_verify_status(broker: &SwarmBroker, args: &Value) -> Result<Value, Str
     out.insert("proofs".to_owned(), proofs_json);
     if omitted_count > 0 {
         out.insert("historical_proofs_omitted".to_owned(), json!(omitted_count));
+    }
+    if let Some(jev_summary) = broker.jev_status_summary().map_err(|e| e.to_string())? {
+        out.insert(
+            "jev".to_owned(),
+            serde_json::to_value(&jev_summary).map_err(|e| e.to_string())?,
+        );
     }
     out.insert("gate".to_owned(), Value::Object(gate_obj));
     Ok(Value::Object(out))
@@ -153,14 +172,14 @@ fn compact_proof_summary(proof: &crate::core::completion::ProofRecord) -> Value 
 pub(super) fn verify_tool_descriptor() -> Value {
     json!({
         "name": "verify",
-        "description": "Unified Verification v2 tool (status, run_spec_tests, record_blast_radius, record_signoff). `status` returns live orthogonal obligations, a compact HEAD-relevant proof summary (pass `include_history: true` for the full historical ledger), and completion gate status anchored to HEAD. `run_spec_tests` executes a locked spec's build/test commands in the target workspace and records a `spec_tests` proof (plus optional `mutation_check` when `mutation_kill_rate_pct` is provided). `record_blast_radius` records executed Step-1..4 blast-radius safety proofs on HEAD (Standard/Formal runs require a passing Step-4 proof). `record_signoff` records an independent reviewer/QA sign-off on a builder tip or `whole_run: true` at HEAD (and triggers the merge queue on builder approval).",
+        "description": "Unified Verification v2 tool (status, run_spec_tests, record_blast_radius, record_signoff, record_visual_waiver). `status` returns live orthogonal obligations, a compact HEAD-relevant proof summary (pass `include_history: true` for the full historical ledger), and completion gate status anchored to HEAD. `run_spec_tests` executes a locked spec's build/test commands in the target workspace and records a `spec_tests` proof (plus optional `mutation_check` when `mutation_kill_rate_pct` is provided). `record_blast_radius` records executed Step-1..4 blast-radius safety proofs on HEAD (Standard/Formal runs require a passing Step-4 proof). `record_signoff` records an independent reviewer/QA sign-off on a builder tip or `whole_run: true` at HEAD (and triggers the merge queue on builder approval). `record_visual_waiver` (coordinator only) records an explicit non-empty `@visual-critic` waiver anchored to current repo HEAD for non-visual changes in UI profiles.",
         "inputSchema": {
             "type": "object",
             "required": ["action"],
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["status", "run_spec_tests", "record_blast_radius", "record_signoff"]
+                    "enum": ["status", "run_spec_tests", "record_blast_radius", "record_signoff", "record_visual_waiver"]
                 },
                 "include_history": {
                     "type": "boolean",
@@ -206,6 +225,10 @@ pub(super) fn verify_tool_descriptor() -> Value {
                     "type": "array",
                     "items": { "type": "string" },
                     "description": "record_signoff: commands/checks executed during review."
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "record_visual_waiver: explicit non-empty coordinator reason waiving the default @visual-critic gate on HEAD."
                 }
             }
         }

@@ -74,7 +74,7 @@ pub fn classify_desktop_launch(args: &[String]) -> DesktopLaunchMode {
         Some(
             "mcp-stdio" | "ui" | "service" | "check" | "doctor" | "status" | "auth" | "run"
             | "resume" | "board" | "mcp-serve" | "render-prompt" | "visual-qa" | "impact" | "pair"
-            | "gc" | "stop" | "help" | "--help" | "-h" | "--version" | "-V",
+            | "gc" | "stop" | "pr-babysit" | "help" | "--help" | "-h" | "--version" | "-V",
         ) => DesktopLaunchMode::HeadlessCli,
         _ => DesktopLaunchMode::Gui,
     }

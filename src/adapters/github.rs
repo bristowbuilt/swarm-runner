@@ -665,7 +665,7 @@ impl GitHubClient {
                             path
                             line
                             originalLine
-                            comments(first: 1) {
+                            comments(first: 50) {
                                 nodes {
                                     author { login }
                                     body
@@ -757,44 +757,7 @@ impl GitHubClient {
                 "expected JSON array for pull review comments".to_owned(),
             ));
         };
-        Ok(items
-            .into_iter()
-            .filter(|item| item.get("in_reply_to_id").is_none_or(Value::is_null))
-            .map(|item| {
-                let id = item
-                    .get("id")
-                    .and_then(Value::as_u64)
-                    .map_or_else(String::new, |n| n.to_string());
-                let line = item
-                    .get("line")
-                    .or_else(|| item.get("original_line"))
-                    .and_then(Value::as_u64)
-                    .and_then(|n| u32::try_from(n).ok());
-                PrReviewThread {
-                    id,
-                    is_resolved: item
-                        .get("is_resolved")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    author: item
-                        .get("user")
-                        .and_then(|u| u.get("login"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown")
-                        .to_owned(),
-                    path: item
-                        .get("path")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned),
-                    line,
-                    body: item
-                        .get("body")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                }
-            })
-            .collect())
+        Ok(parse_rest_review_threads(&items))
     }
 
     /// Fetches required status check names from base-branch rulesets and classic branch protection.
@@ -952,23 +915,50 @@ impl GitHubClient {
     }
 }
 
+fn format_thread_conversation<'a>(
+    first_body: &str,
+    replies: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> String {
+    let mut out = first_body.to_owned();
+    for (reply_author, reply_body) in replies {
+        out.push_str("\n\n@");
+        out.push_str(reply_author);
+        out.push_str(": ");
+        out.push_str(reply_body);
+    }
+    out
+}
+
 fn parse_graphql_review_thread(node: &Value) -> PrReviewThread {
-    let first_comment = node
+    let comments = node
         .get("comments")
         .and_then(|c| c.get("nodes"))
-        .and_then(Value::as_array)
-        .and_then(|a| a.first());
+        .and_then(Value::as_array);
+    let first_comment = comments.and_then(|a| a.first());
     let author = first_comment
         .and_then(|c| c.get("author"))
         .and_then(|a| a.get("login"))
         .and_then(Value::as_str)
         .unwrap_or("unknown")
         .to_owned();
-    let body = first_comment
+    let first_body = first_comment
         .and_then(|c| c.get("body"))
         .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
+        .unwrap_or_default();
+    let body = format_thread_conversation(
+        first_body,
+        comments.into_iter().flat_map(|nodes| {
+            nodes.iter().skip(1).map(|c| {
+                let reply_author = c
+                    .get("author")
+                    .and_then(|a| a.get("login"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let reply_body = c.get("body").and_then(Value::as_str).unwrap_or_default();
+                (reply_author, reply_body)
+            })
+        }),
+    );
     let line = node
         .get("line")
         .or_else(|| node.get("originalLine"))
@@ -992,6 +982,66 @@ fn parse_graphql_review_thread(node: &Value) -> PrReviewThread {
         line,
         body,
     }
+}
+
+fn parse_rest_review_threads(items: &[Value]) -> Vec<PrReviewThread> {
+    let mut replies_by_root: std::collections::BTreeMap<u64, Vec<(&str, &str)>> =
+        std::collections::BTreeMap::new();
+    for item in items {
+        if let Some(root_id) = item.get("in_reply_to_id").and_then(Value::as_u64) {
+            let reply_author = item
+                .get("user")
+                .and_then(|u| u.get("login"))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+            let reply_body = item.get("body").and_then(Value::as_str).unwrap_or_default();
+            replies_by_root
+                .entry(root_id)
+                .or_default()
+                .push((reply_author, reply_body));
+        }
+    }
+
+    items
+        .iter()
+        .filter(|item| item.get("in_reply_to_id").is_none_or(Value::is_null))
+        .map(|item| {
+            let numeric_id = item.get("id").and_then(Value::as_u64);
+            let id = numeric_id.map_or_else(String::new, |n| n.to_string());
+            let line = item
+                .get("line")
+                .or_else(|| item.get("original_line"))
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
+            let first_body = item.get("body").and_then(Value::as_str).unwrap_or_default();
+            let body = format_thread_conversation(
+                first_body,
+                numeric_id
+                    .and_then(|root| replies_by_root.get(&root))
+                    .into_iter()
+                    .flat_map(|v| v.iter().copied()),
+            );
+            PrReviewThread {
+                id,
+                is_resolved: item
+                    .get("is_resolved")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                author: item
+                    .get("user")
+                    .and_then(|u| u.get("login"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown")
+                    .to_owned(),
+                path: item
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned),
+                line,
+                body,
+            }
+        })
+        .collect()
 }
 
 fn normalize_gh_object(v: &mut Value) {
@@ -1076,5 +1126,92 @@ fn extract_error_message(body: &str) -> String {
         "empty upstream error response".to_owned()
     } else {
         t.chars().take(240).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::pr_babysit::pr_thread_triage_fingerprint;
+
+    #[test]
+    fn parse_graphql_review_thread_joins_replies_and_invalidates_triage_fingerprint() {
+        let initial = json!({
+            "id": "PRRT_1",
+            "isResolved": false,
+            "path": "src/lib.rs",
+            "line": 42,
+            "comments": {
+                "nodes": [
+                    { "author": { "login": "alice" }, "body": "nit: rename x" }
+                ]
+            }
+        });
+        let with_reply = json!({
+            "id": "PRRT_1",
+            "isResolved": false,
+            "path": "src/lib.rs",
+            "line": 42,
+            "comments": {
+                "nodes": [
+                    { "author": { "login": "alice" }, "body": "nit: rename x" },
+                    { "author": { "login": "bob" }, "body": "no, this is blocking, it panics on empty input" }
+                ]
+            }
+        });
+
+        let t1 = parse_graphql_review_thread(&initial);
+        let t2 = parse_graphql_review_thread(&with_reply);
+        assert_eq!(t1.author, "alice");
+        assert_eq!(t1.body, "nit: rename x");
+        assert_eq!(t2.author, "alice");
+        assert_eq!(
+            t2.body,
+            "nit: rename x\n\n@bob: no, this is blocking, it panics on empty input"
+        );
+        assert_ne!(
+            pr_thread_triage_fingerprint(&t1),
+            pr_thread_triage_fingerprint(&t2),
+            "appended reply must invalidate cached Jev triage fingerprint"
+        );
+    }
+
+    #[test]
+    fn parse_rest_review_threads_joins_replies_and_invalidates_triage_fingerprint() {
+        let root_only = vec![json!({
+            "id": 100,
+            "is_resolved": false,
+            "path": "src/lib.rs",
+            "line": 12,
+            "user": { "login": "alice" },
+            "body": "nit: rename x",
+            "in_reply_to_id": null
+        })];
+        let with_reply = vec![
+            root_only[0].clone(),
+            json!({
+                "id": 101,
+                "path": "src/lib.rs",
+                "line": 12,
+                "user": { "login": "bob" },
+                "body": "blocking: panics on empty input",
+                "in_reply_to_id": 100
+            }),
+        ];
+
+        let t1 = parse_rest_review_threads(&root_only);
+        let t2 = parse_rest_review_threads(&with_reply);
+        assert_eq!(t1.len(), 1);
+        assert_eq!(t2.len(), 1);
+        assert_eq!(t2[0].author, "alice");
+        assert_eq!(
+            t2[0].body,
+            "nit: rename x\n\n@bob: blocking: panics on empty input"
+        );
+        assert_ne!(
+            pr_thread_triage_fingerprint(&t1[0]),
+            pr_thread_triage_fingerprint(&t2[0]),
+            "REST reply must invalidate cached Jev triage fingerprint"
+        );
     }
 }
