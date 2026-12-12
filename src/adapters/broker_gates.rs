@@ -24,7 +24,7 @@ use crate::core::check_cache::{
 use crate::core::check_mode::CheckMode;
 use crate::core::completion::{
     BuilderTip, CompletionGateContext, CompletionGateResult, ProofDetail, ProofKind, ProofRecord,
-    QaSignOff, SafetyProof, SpecCommandOutcome, TicketGateStatus, VerificationLedger,
+    QaSignOff, SafetyProof, SpecCommandOutcome, TicketGateStatus, VerificationLedger, VisualWaiver,
     approved_commits, classify_command_outcome, evaluate_completion_gate, has_passing_step4_proof,
     is_independent_qa_role, validate_safety_proofs,
 };
@@ -170,7 +170,8 @@ impl SwarmBroker {
         }
     }
 
-    /// Records an explicit coordinator-only `@visual-critic` waiver reason persisted in `run.db`.
+    /// Records an explicit coordinator-only `@visual-critic` waiver anchored to the current repo
+    /// `HEAD` commit SHA and persisted in `run.db`.
     /// Rejects non-coordinator actors (`PermissionDenied`) and empty/whitespace reasons (`InvalidConfig`).
     #[allow(
         clippy::todo,
@@ -180,16 +181,17 @@ impl SwarmBroker {
         &self,
         _actor: &MemberName,
         _reason: &str,
-    ) -> Result<String, BrokerError> {
+    ) -> Result<VisualWaiver, BrokerError> {
         todo!("T2: SwarmBroker::record_visual_waiver")
     }
 
-    /// Returns the persisted coordinator `@visual-critic` waiver reason, if any.
+    /// Returns the persisted coordinator `@visual-critic` waiver (reason + anchored `HEAD` SHA),
+    /// if any.
     #[allow(
         clippy::todo,
         reason = "PDD spec outline stub — builder implements in T2"
     )]
-    pub fn get_visual_waiver(&self) -> Result<Option<String>, BrokerError> {
+    pub fn get_visual_waiver(&self) -> Result<Option<VisualWaiver>, BrokerError> {
         todo!("T2: SwarmBroker::get_visual_waiver")
     }
 

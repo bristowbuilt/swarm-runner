@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 pub use crate::core::verification::{
     BuilderTip, CompletionGateContext, CompletionGateResult, GateBlocker, GateCheckView,
     MIN_GATE_OVERRIDE_LEN, Obligation, ObligationStatus, ProofDetail, ProofKind, ProofRecord,
-    QaSignOff, SafetyProof, TicketGateStatus, UI_PROFILE_DOMAINS, VerificationLedger,
+    QaSignOff, SafetyProof, TicketGateStatus, UI_PROFILE_DOMAINS, VerificationLedger, VisualWaiver,
     approved_commits, compute_obligations, evaluate_obligations, has_passing_step4_proof,
     has_ui_profile, is_independent_qa_role, is_ui_file, is_ui_profile, latest_word,
     standing_whole_run_safety_proofs, validate_safety_proofs, validate_visual_waiver,

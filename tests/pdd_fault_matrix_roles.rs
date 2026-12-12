@@ -17,13 +17,21 @@
 //!      unhealthy provider.
 //!    - `SwarmBroker` spawn integration verifying cross-family resolution for `whole-run-reviewer`.
 //! 3. **Default `@visual-critic` on UI Profiles with Explicit Waiver (`INV-T2-3`)**:
-//!    - Pure `is_ui_profile`, `has_ui_profile`, `is_ui_file`, and `validate_visual_waiver`
-//!      unit + `proptest` invariants.
-//!    - Pure `CompletionGateContext` / `evaluate_completion_gate` invariants.
+//!    - Pure `is_ui_profile`, `has_ui_profile`, `is_ui_file`, `VisualWaiver`, and
+//!      `validate_visual_waiver` unit + `proptest` invariants.
+//!    - Note on harness detection: no separate visual/simulator harness config field exists in
+//!      `ProjectConfig` today, so configuring a UI-profile domain (`frontend-ui`, `ios`, `swiftui`,
+//!      `mobile-ui`, `desktop-ui`) in `[project] domains` counts as having the visual/simulator
+//!      harness configured by default.
+//!    - Note on single source of truth: `broker_gates.rs` must replace its private web-only
+//!      `is_ui_file` helper with `core::completion::is_ui_file` (never keep two).
+//!    - Pure `CompletionGateContext` / `evaluate_completion_gate` invariants, including HEAD-bound
+//!      waiver staleness and preserving `design_iteration`'s screenshot requirement (`ProofKind::VisualQa`).
 //!    - Real `SwarmBroker` + git repo integration tests for `frontend-ui`, `ios`, and `swiftui`
 //!      profiles (blocking without `@visual-critic`, passing on `@visual-critic` sign-off or
-//!      persisted non-empty coordinator waiver across broker reopen, rejecting empty waivers and
-//!      non-coordinator waiver attempts, and skipping non-UI edits).
+//!      HEAD-anchored persisted non-empty coordinator waiver across broker reopen, re-blocking as
+//!      stale when a later UI commit moves HEAD, rejecting empty waivers and non-coordinator
+//!      waiver attempts, and skipping non-UI Swift/TS logic edits).
 
 #![allow(
     clippy::unwrap_used,
@@ -46,7 +54,7 @@ use swarm_runner::adapters::packs_loader::PacksLoader;
 use swarm_runner::core::check_mode::CheckMode;
 use swarm_runner::core::completion::{
     BuilderTip, CompletionGateContext, ObligationStatus, ProofDetail, ProofKind, ProofRecord,
-    SafetyProof, TicketGateStatus, UI_PROFILE_DOMAINS, VerificationLedger,
+    SafetyProof, TicketGateStatus, UI_PROFILE_DOMAINS, VerificationLedger, VisualWaiver,
     evaluate_completion_gate, has_ui_profile, is_ui_file, is_ui_profile, validate_visual_waiver,
 };
 use swarm_runner::core::pdd::{InvariantSignOff, PddSpec, SignOffMode};
@@ -324,7 +332,7 @@ fn base_ui_ctx<'a>(
     tickets: &'a [TicketGateStatus],
     frontend_ui_active: bool,
     ui_files_changed: bool,
-    visual_waiver: Option<&'a str>,
+    visual_waiver: Option<&'a VisualWaiver>,
 ) -> CompletionGateContext<'a> {
     CompletionGateContext {
         workflow_mode: WorkflowMode::Standard,
@@ -924,8 +932,12 @@ fn inv_t2_broker_spawns_cross_family_whole_run_reviewer() {
     let tmp = TempDir::new().expect("tempdir");
     let repo = tmp.path().join("repo");
     init_repo_with_domains(&repo, &["cli-devtools"]);
+    let cfg = ModelsConfig::default();
+    let rev_default = cfg.resolve(RoleId::Reviewer);
 
-    // 1. Multi-family ModelsConfig::default(): reviewer defaults to claude/opus, defaults to antigravity/neon.
+    // 1. Multi-family ModelsConfig::default() forward case:
+    //    Ticket reviewer on t1 uses default claude/opus (Anthropic); no-ticket reviewer with a
+    //    neutral name (`seam-rev`, NOT named `whole-run-reviewer`) must resolve to Google (`neon`).
     let (broker, _) = SwarmBroker::open_in_memory_with_models_config(
         repo.clone(),
         tmp.path().join("run-multi"),
@@ -943,7 +955,7 @@ fn inv_t2_broker_spawns_cross_family_whole_run_reviewer() {
     );
     add_worker_with_model(
         &broker,
-        "whole-run-reviewer",
+        "seam-rev",
         RoleId::Reviewer,
         WorkspaceMode::Inherit,
         None,
@@ -957,11 +969,9 @@ fn inv_t2_broker_spawns_cross_family_whole_run_reviewer() {
         .expect("ticket reviewer");
     let whole_rev = members
         .iter()
-        .find(|m| m.name.as_str() == "whole-run-reviewer")
-        .expect("whole-run reviewer");
+        .find(|m| m.name.as_str() == "seam-rev")
+        .expect("no-ticket reviewer");
 
-    let cfg = ModelsConfig::default();
-    let rev_default = cfg.resolve(RoleId::Reviewer);
     let ticket_target = cfg
         .configured_target(&rev_default, &ticket_rev.model)
         .unwrap_or(&rev_default);
@@ -969,15 +979,70 @@ fn inv_t2_broker_spawns_cross_family_whole_run_reviewer() {
         .configured_target(&rev_default, &whole_rev.model)
         .expect("whole-run reviewer model must match a configured target");
 
-    assert_ne!(
+    assert_eq!(
         classify_model_family(&ticket_target.provider, &ticket_target.model),
+        ModelFamily::Anthropic
+    );
+    assert_eq!(
         classify_model_family(&whole_target.provider, &whole_target.model),
-        "broker must spawn whole-run-reviewer on a distinct model family (ticket={}, whole={})",
+        ModelFamily::Google,
+        "broker must spawn no-ticket reviewer on a distinct family from the ticket reviewer (ticket={}, whole={})",
         ticket_rev.model,
         whole_rev.model
     );
 
-    // 2. Single-family ModelsConfig: falls back cleanly without inventing an unconfigured model.
+    // 2. Owner's reverse case: ticket reviewer on t1 explicitly runs `neon` (Google);
+    //    no-ticket reviewer (`audit-rev`, model: None) MUST inspect the actual ticket reviewer's
+    //    model and resolve to Anthropic (`opus`), while `reviewer-t1` stays on `neon`.
+    let (rev_broker, _) = SwarmBroker::open_in_memory_with_models_config(
+        repo.clone(),
+        tmp.path().join("run-reverse"),
+        ModelsConfig::default(),
+    )
+    .expect("open reverse-case broker");
+
+    add_worker_with_model(
+        &rev_broker,
+        "reviewer-t1",
+        RoleId::Reviewer,
+        WorkspaceMode::Inherit,
+        Some("neon"),
+        Some("t1"),
+    );
+    add_worker_with_model(
+        &rev_broker,
+        "audit-rev",
+        RoleId::Reviewer,
+        WorkspaceMode::Inherit,
+        None,
+        None,
+    );
+
+    let rev_members = rev_broker.list_members().expect("reverse members");
+    let rev_ticket = rev_members
+        .iter()
+        .find(|m| m.name.as_str() == "reviewer-t1")
+        .expect("reverse ticket reviewer");
+    let rev_whole = rev_members
+        .iter()
+        .find(|m| m.name.as_str() == "audit-rev")
+        .expect("reverse no-ticket reviewer");
+
+    assert_eq!(
+        rev_ticket.model, "neon",
+        "ticket reviewer must keep its explicit Google model"
+    );
+    let rev_whole_target = cfg
+        .configured_target(&rev_default, &rev_whole.model)
+        .expect("reverse whole-run reviewer model must match a configured target");
+    assert_eq!(
+        classify_model_family(&rev_whole_target.provider, &rev_whole_target.model),
+        ModelFamily::Anthropic,
+        "when ticket reviewer used neon (Google), no-ticket reviewer must pick Anthropic (got {})",
+        rev_whole.model
+    );
+
+    // 3. Single-family ModelsConfig: falls back cleanly without inventing an unconfigured model.
     let opus = target("claude", "claude", "opus");
     let mut single_roles = BTreeMap::new();
     single_roles.insert("reviewer".to_owned(), opus.clone());
@@ -1003,7 +1068,7 @@ fn inv_t2_broker_spawns_cross_family_whole_run_reviewer() {
     );
     add_worker_with_model(
         &single_broker,
-        "whole-run-reviewer",
+        "seam-single",
         RoleId::Reviewer,
         WorkspaceMode::Inherit,
         None,
@@ -1013,8 +1078,8 @@ fn inv_t2_broker_spawns_cross_family_whole_run_reviewer() {
         .list_members()
         .expect("single members")
         .into_iter()
-        .find(|m| m.name.as_str() == "whole-run-reviewer")
-        .expect("whole-run reviewer");
+        .find(|m| m.name.as_str() == "seam-single")
+        .expect("single-family no-ticket reviewer");
     assert_eq!(single_whole.model, "opus");
 }
 
@@ -1070,6 +1135,11 @@ fn inv_t2_ui_profile_and_ui_file_detection() {
 
     for non_ui_path in [
         "src/core/auth.rs",
+        "src/api/client.ts",
+        "Sources/Networking/APIClient.swift",
+        "Sources/Models/User.swift",
+        "App/Services/AuthStore.swift",
+        "Package.swift",
         "Cargo.toml",
         "README.md",
         "Tests/AuthTests.swift",
@@ -1162,8 +1232,12 @@ fn inv_t2_completion_gate_pure_visual_critic_and_waiver_rules() {
         blocked.blockers
     );
 
-    // 2. Empty and whitespace-only waivers MUST be rejected (gate still blocks).
+    // 2. Empty, whitespace-only, and unanchored waivers MUST be rejected (gate still blocks).
     for bad_waiver in ["", "   ", "\t\n  "] {
+        let w = VisualWaiver {
+            reason: bad_waiver.to_owned(),
+            commit_sha: Some("h1".to_owned()),
+        };
         let still_blocked = evaluate_completion_gate(&base_ui_ctx(
             Some("h1"),
             &specs,
@@ -1172,7 +1246,7 @@ fn inv_t2_completion_gate_pure_visual_critic_and_waiver_rules() {
             &tickets,
             true,
             true,
-            Some(bad_waiver),
+            Some(&w),
         ));
         assert!(
             !still_blocked.passed,
@@ -1185,9 +1259,35 @@ fn inv_t2_completion_gate_pure_visual_critic_and_waiver_rules() {
                 .any(|b| b.code == "visual_qa_required")
         );
     }
+    let unanchored = VisualWaiver {
+        reason: "type/prop rename only, no visual/layout change".to_owned(),
+        commit_sha: None,
+    };
+    let unanchored_blocked = evaluate_completion_gate(&base_ui_ctx(
+        Some("h1"),
+        &specs,
+        &base_ledger,
+        &builders,
+        &tickets,
+        true,
+        true,
+        Some(&unanchored),
+    ));
+    assert!(
+        !unanchored_blocked.passed
+            && unanchored_blocked
+                .blockers
+                .iter()
+                .any(|b| b.code == "visual_qa_required"),
+        "waiver without commit_sha must NOT satisfy visual gate when HEAD is known"
+    );
 
-    // 3. Explicit non-empty coordinator waiver satisfies the visual gate cleanly.
+    // 3. Explicit non-empty coordinator waiver anchored to HEAD satisfies the visual gate cleanly.
     let waiver_reason = "type/prop rename only, no visual/layout change";
+    let h1_waiver = VisualWaiver {
+        reason: waiver_reason.to_owned(),
+        commit_sha: Some("h1".to_owned()),
+    };
     let waived = evaluate_completion_gate(&base_ui_ctx(
         Some("h1"),
         &specs,
@@ -1196,11 +1296,11 @@ fn inv_t2_completion_gate_pure_visual_critic_and_waiver_rules() {
         &tickets,
         true,
         true,
-        Some(waiver_reason),
+        Some(&h1_waiver),
     ));
     assert!(
         waived.passed,
-        "valid non-empty visual waiver must pass: {:?}",
+        "valid HEAD-anchored non-empty visual waiver must pass: {:?}",
         waived.blockers
     );
     assert!(
@@ -1226,6 +1326,52 @@ fn inv_t2_completion_gate_pure_visual_critic_and_waiver_rules() {
         vis_ob.detail.contains(waiver_reason),
         "waived visual obligation detail must record waiver reason: {}",
         vis_ob.detail
+    );
+
+    // 3b. Waiver bound to `h1` MUST go Stale and block when HEAD advances to `h2`.
+    let mut h2_ledger = base_ledger.clone();
+    h2_ledger.record(full_check_rec("h2", true));
+    h2_ledger.record(spec_test_rec("s1", "h2", true));
+    h2_ledger.record(blast_rec("h2"));
+    h2_ledger.record(signoff_rec(
+        "reviewer-1",
+        RoleId::Reviewer,
+        None,
+        "h2",
+        true,
+    ));
+    let h2_builders = [BuilderTip {
+        name: member("builder-1"),
+        live: true,
+        tip: Some("h2".to_owned()),
+        merged: true,
+    }];
+    let stale_waiver = evaluate_completion_gate(&base_ui_ctx(
+        Some("h2"),
+        &specs,
+        &h2_ledger,
+        &h2_builders,
+        &tickets,
+        true,
+        true,
+        Some(&h1_waiver),
+    ));
+    assert!(
+        !stale_waiver.passed
+            && stale_waiver
+                .blockers
+                .iter()
+                .any(|b| b.code == "visual_qa_required"),
+        "waiver bound to h1 must NOT cover later commit h2: {:?}",
+        stale_waiver.blockers
+    );
+    assert!(
+        stale_waiver
+            .obligations
+            .iter()
+            .any(|o| o.kind == ProofKind::VisualQa && o.status == ObligationStatus::Stale),
+        "expected Stale visual obligation when waiver commit_sha != HEAD: {:?}",
+        stale_waiver.obligations
     );
 
     // 4. Independent `@visual-critic` sign-off on HEAD satisfies the visual gate.
@@ -1383,6 +1529,37 @@ fn inv_t2_completion_gate_pure_visual_critic_and_waiver_rules() {
         ))
         .passed
     );
+
+    // 10. `WorkflowMode::DesignIteration` still requires `ProofKind::VisualQa` with screenshots;
+    //     a `@visual-critic` `ReviewSignOff` without screenshots must NOT weaken it.
+    let mut di_ledger = base_ledger.clone();
+    di_ledger.record(signoff_rec(
+        "visual-critic-1",
+        RoleId::VisualCritic,
+        None,
+        "h1",
+        true,
+    ));
+    let mut di_ctx = base_ui_ctx(
+        Some("h1"),
+        &[],
+        &di_ledger,
+        &builders,
+        &tickets,
+        false,
+        false,
+        None,
+    );
+    di_ctx.workflow_mode = WorkflowMode::DesignIteration;
+    let di_blocked = evaluate_completion_gate(&di_ctx);
+    assert!(
+        !di_blocked.passed
+            && di_blocked
+                .blockers
+                .iter()
+                .any(|b| b.code == "visual_qa_required"),
+        "design_iteration must still require ProofKind::VisualQa screenshots even with @visual-critic signoff"
+    );
 }
 
 fn setup_ui_repo_broker(
@@ -1527,7 +1704,8 @@ fn inv_t2_broker_completion_gate_ui_profiles_visual_critic_and_waiver() {
     assert!(done_fe.signals.is_done());
 
     // Case B: `ios` touching `Sources/Views/HomeView.swift`:
-    //   blocks without `@visual-critic`, passes cleanly via persisted coordinator waiver across broker reopen.
+    //   blocks without `@visual-critic`, passes cleanly via HEAD-anchored persisted coordinator
+    //   waiver across broker reopen, then RE-BLOCKS as stale when a later UI commit moves HEAD.
     let (repo_ios, run_ios, broker_ios) = setup_ui_repo_broker(
         &tmp,
         "ios",
@@ -1535,6 +1713,7 @@ fn inv_t2_broker_completion_gate_ui_profiles_visual_critic_and_waiver() {
         "Sources/Views/HomeView.swift",
         "import SwiftUI\nstruct HomeView: View { var body: some View { Text(\"Hi\") } }\n",
     );
+    let h1_ios = broker_ios.current_head_sha().expect("ios h1 head sha");
     let err_ios = broker_ios
         .post_message_with_gate(&coord, Some("main"), "[done] ios without critic", None)
         .expect_err("ios UI edit must block without @visual-critic");
@@ -1547,24 +1726,87 @@ fn inv_t2_broker_completion_gate_ui_profiles_visual_critic_and_waiver() {
     let recorded = broker_ios
         .record_visual_waiver(&coord, waiver)
         .expect("coordinator waiver must succeed");
-    assert_eq!(recorded, waiver);
+    assert_eq!(recorded.reason, waiver);
+    assert_eq!(
+        recorded.commit_sha.as_deref(),
+        Some(h1_ios.as_str()),
+        "waiver must be bound to current HEAD"
+    );
     drop(broker_ios);
 
-    // Cold reopen from disk: waiver MUST persist in run.db and allow `[done]`.
+    // Cold reopen from disk: HEAD-anchored waiver MUST persist in run.db and allow `[done]` at h1.
     let (reopened_ios, _) =
         SwarmBroker::open_with_models_config(repo_ios, run_ios, ModelsConfig::default())
             .expect("reopen ios broker");
     assert_eq!(
         reopened_ios
             .get_visual_waiver()
-            .expect("get persisted waiver")
-            .as_deref(),
-        Some(waiver)
+            .expect("get persisted waiver"),
+        Some(VisualWaiver {
+            reason: waiver.to_owned(),
+            commit_sha: Some(h1_ios.clone()),
+        })
     );
     let done_ios = reopened_ios
         .post_message_with_gate(&coord, Some("main"), "[done] ios waived cleanly", None)
-        .expect("ios UI edit must pass after persisted coordinator waiver");
+        .expect("ios UI edit must pass after persisted coordinator waiver on h1");
     assert!(done_ios.signals.is_done());
+
+    // Merge a second UI commit moving HEAD h1 -> h2: old waiver MUST become stale and block!
+    let wt_ios = reopened_ios
+        .member_workspace_path(&bld)
+        .expect("ios builder wt");
+    write_f(
+        &wt_ios.join("Sources/Views/HomeView.swift"),
+        "import SwiftUI\nstruct HomeView: View { var body: some View { VStack { Text(\"Layout change\") } } }\n",
+    );
+    git(&wt_ios, &["add", "."]);
+    git(&wt_ios, &["commit", "-q", "-m", "real layout change on h2"]);
+    reopened_ios
+        .record_qa_signoff(
+            &rev,
+            Some(&bld),
+            true,
+            "h2 diff reviewed",
+            "reviewed",
+            vec![],
+        )
+        .expect("reviewer signoff + merge h2");
+    reopened_ios
+        .run_checks(&rev, None, true, None)
+        .expect("full check pass on h2");
+    let h2_ios = reopened_ios.current_head_sha().expect("ios h2 head sha");
+    assert_ne!(h1_ios, h2_ios, "second builder commit must advance HEAD");
+
+    let stale_err = reopened_ios
+        .post_message_with_gate(
+            &coord,
+            Some("main"),
+            "[done] ios after h2 layout change",
+            None,
+        )
+        .expect_err("waiver recorded at h1 must NOT cover later UI commit h2");
+    assert!(
+        stale_err.to_string().contains("visual_qa_required"),
+        "expected visual_qa_required after HEAD moved past waived commit, got: {stale_err}"
+    );
+
+    // Fresh `@visual-critic` sign-off on h2 satisfies the visual gate again.
+    reopened_ios
+        .record_signoff_and_merge(
+            &critic,
+            None,
+            true,
+            true,
+            "h2 simulator layout verified",
+            "screenshots checked",
+            vec![],
+        )
+        .expect("visual critic signoff on h2");
+    let done_ios_h2 = reopened_ios
+        .post_message_with_gate(&coord, Some("main"), "[done] ios h2 verified", None)
+        .expect("ios h2 must pass after fresh @visual-critic signoff");
+    assert!(done_ios_h2.signals.is_done());
 
     // Case C: `swiftui` touching `App/Screens/ProfileScreen.swift`:
     //   blocks without `@visual-critic`, passes once `@visual-critic` signs off.
@@ -1598,17 +1840,17 @@ fn inv_t2_broker_completion_gate_ui_profiles_visual_critic_and_waiver() {
         .expect("swiftui must pass once @visual-critic signs off");
     assert!(done_sui.signals.is_done());
 
-    // Case D: `ios` touching ONLY non-UI test file `Tests/AuthTests.swift`:
+    // Case D: `ios` touching ONLY non-UI Swift networking file `Sources/Networking/APIClient.swift`:
     //   must NOT require `@visual-critic` or waiver.
     let (_repo_non_ui, _run_non_ui, broker_non_ui) = setup_ui_repo_broker(
         &tmp,
         "ios-non-ui",
         &["ios"],
-        "Tests/AuthTests.swift",
-        "final class AuthTests {}\n",
+        "Sources/Networking/APIClient.swift",
+        "struct APIClient {}\n",
     );
     let done_non_ui = broker_non_ui
-        .post_message_with_gate(&coord, Some("main"), "[done] non-ui swift test", None)
-        .expect("non-UI file edit in ios profile must not require @visual-critic");
+        .post_message_with_gate(&coord, Some("main"), "[done] non-ui swift networking", None)
+        .expect("non-UI Swift file edit in ios profile must not require @visual-critic");
     assert!(done_non_ui.signals.is_done());
 }

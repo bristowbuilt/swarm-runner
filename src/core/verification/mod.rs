@@ -61,6 +61,17 @@ pub fn is_ui_file(_path: &str) -> bool {
     todo!("T2: is_ui_file")
 }
 
+/// Explicit coordinator `@visual-critic` waiver anchored to a specific `HEAD` commit SHA.
+///
+/// Just like verification proofs and sign-offs, a waiver applies only to the commit it was
+/// recorded for; advancing `HEAD` invalidates it (`Stale`) until re-waived or signed off.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisualWaiver {
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_sha: Option<String>,
+}
+
 /// Validates and trims an explicit coordinator `@visual-critic` waiver reason, rejecting
 /// empty or whitespace-only reasons.
 #[allow(
@@ -499,9 +510,10 @@ pub struct CompletionGateContext<'a> {
     pub ledger: &'a VerificationLedger,
     pub frontend_ui_active: bool,
     pub ui_files_changed: bool,
-    /// Optional explicit coordinator waiver reason bypassing the default `@visual-critic` gate
-    /// for non-visual changes in UI profiles (empty/whitespace values are rejected).
-    pub visual_waiver: Option<&'a str>,
+    /// Optional explicit coordinator waiver anchored to a `HEAD` commit SHA, bypassing the
+    /// default `@visual-critic` gate for non-visual changes in UI profiles (empty/whitespace
+    /// reasons and stale/unanchored SHAs are rejected).
+    pub visual_waiver: Option<&'a VisualWaiver>,
     pub formal_files_changed: bool,
     pub override_reason: Option<&'a str>,
     /// Mutation kill-rate threshold; `Some(min)` only when `[project] mutation_testing = true`.
