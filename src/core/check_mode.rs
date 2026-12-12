@@ -409,15 +409,14 @@ pub fn is_host_cache_permission_error(output: &str) -> bool {
     {
         return true;
     }
-    let has_permission_err = HOST_PERMISSION_MARKERS
-        .iter()
-        .any(|marker| clean.contains(marker));
-    if !has_permission_err {
-        return false;
-    }
-    HOST_CACHE_PATH_MARKERS
-        .iter()
-        .any(|marker| clean.contains(marker))
+    clean.lines().any(|line| {
+        HOST_PERMISSION_MARKERS
+            .iter()
+            .any(|marker| line.contains(marker))
+            && HOST_CACHE_PATH_MARKERS
+                .iter()
+                .any(|marker| line.contains(marker))
+    })
 }
 
 /// Returns `true` when `path` lies strictly inside the runtime `.swarm/` metadata directory
@@ -720,5 +719,35 @@ mod tests {
         assert!(serde_json::from_str::<JigSpec>(r#"{"dir":"server"}"#).is_err());
         assert!(serde_json::from_str::<JigSpec>(r#"{"kind":"rust","path":"engine"}"#).is_err());
         assert!(serde_json::from_str::<JigSpec>(r#"{"kind":"rust","dir":null}"#).is_ok());
+    }
+
+    #[test]
+    fn host_cache_permission_error_requires_same_line_cooccurrence() {
+        // Real build logs mention DerivedData / .build/ / .cargo on build header or stack lines;
+        // unrelated app/test failures mentioning "Permission denied" on another line must NOT
+        // trigger EnvironmentFailure.
+        let xcode_xctest_failure = "\
+Building in /Users/dev/Library/Developer/Xcode/DerivedData/MyApp/Build/Products\n\
+Test Case 'CameraPermissionsTests.testDenied' failed: expected Permission denied alert";
+        assert!(!is_host_cache_permission_error(xcode_xctest_failure));
+
+        let swiftpm_test_failure = "\
+Building for debugging...\n\
+Linking /repo/.build/arm64-apple-macosx/debug/AppPackageTests.xctest\n\
+XCTAssertEqual failed: Operation not permitted";
+        assert!(!is_host_cache_permission_error(swiftpm_test_failure));
+
+        let rust_backtrace_failure = "\
+   at /Users/dev/.cargo/registry/src/crate-1.0/src/lib.rs:42\n\
+test auth::tests::rejects_read ... FAILED: Permission denied";
+        assert!(!is_host_cache_permission_error(rust_backtrace_failure));
+
+        // Same-line cache path + permission error and whole-output Code=513 still match.
+        assert!(is_host_cache_permission_error(
+            "xcodebuild: error: /Users/dev/Library/Developer/Xcode/DerivedData/App/ModuleCache: Permission denied"
+        ));
+        assert!(is_host_cache_permission_error(
+            "Error Domain=NSCocoaErrorDomain\nCode=513"
+        ));
     }
 }
