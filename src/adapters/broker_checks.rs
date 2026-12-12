@@ -663,34 +663,6 @@ impl SwarmBroker {
     }
 
     fn plan_execute_jigs(&self, input: JigPlanInput<'_>) -> Result<PlannedJigTuple, BrokerError> {
-        let jig_diff_changed = if let Some(files) = input.static_phase.diff_changed.as_ref() {
-            Some(
-                files
-                    .iter()
-                    .filter(|p| !is_swarm_runtime_artifact(p))
-                    .cloned()
-                    .collect::<Vec<_>>(),
-            )
-        } else if let Some(base) = input.stored_base_sha {
-            git::changed_files_since(input.target_dir, base)
-                .ok()
-                .map(|files| {
-                    files
-                        .into_iter()
-                        .filter(|p| !is_swarm_runtime_artifact(p))
-                        .collect::<Vec<_>>()
-                })
-                .filter(|files| is_docs_only_diff(Some(files.as_slice())))
-        } else {
-            None
-        };
-        let jp = prepare_jig_execution_plan(
-            input.target_dir,
-            self.project_config(),
-            self.packs(),
-            jig_diff_changed.as_deref(),
-            input.force,
-        );
         let tree = input
             .commit
             .and_then(|c| git::tree_sha(input.target_dir, c).ok());
@@ -706,9 +678,67 @@ impl SwarmBroker {
             (Some(base), _) => Some(base.to_owned()),
             (None, _) => None,
         };
-        let jkey = tree
+
+        let static_diff: Option<Vec<String>> =
+            input.static_phase.diff_changed.as_ref().map(|files| {
+                files
+                    .iter()
+                    .filter(|p| !is_swarm_runtime_artifact(p))
+                    .cloned()
+                    .collect()
+            });
+
+        let mut jp = prepare_jig_execution_plan(
+            input.target_dir,
+            self.project_config(),
+            self.packs(),
+            static_diff.as_deref(),
+            input.force,
+        );
+        let mut jkey = tree
             .as_deref()
             .map(|t| jig_cache_key(t, input.mode, &jp.selected_jigs_sig));
+
+        // Lazily check whether an unfenced, unforced check on a cache-missed tree is a pure
+        // docs-only diff relative to `stored_base_sha`. Checking only on cache miss avoids
+        // spawning extra `git diff` / `git ls-files` subprocesses on hot post-merge cache hits.
+        let unscoped_cache_hit = can_read_jig_cache(input.mode, tree.is_some(), input.force)
+            && jkey
+                .as_deref()
+                .and_then(|key| self.cached_jig_steps(key, eff_jig_base.as_deref()))
+                .is_some();
+        if static_diff.is_none()
+            && !input.force
+            && !unscoped_cache_hit
+            && let Some(base) = input.stored_base_sha
+        {
+            let diff_files = if let Some(head_sha) = input.commit {
+                self.cached_committed_diff_files(base, head_sha).ok()
+            } else {
+                git::changed_files_since(input.target_dir, base).ok()
+            };
+            let docs_diff = diff_files
+                .map(|files| {
+                    files
+                        .into_iter()
+                        .filter(|p| !is_swarm_runtime_artifact(p))
+                        .collect::<Vec<_>>()
+                })
+                .filter(|files| is_docs_only_diff(Some(files.as_slice())));
+            if let Some(docs_files) = docs_diff {
+                jp = prepare_jig_execution_plan(
+                    input.target_dir,
+                    self.project_config(),
+                    self.packs(),
+                    Some(docs_files.as_slice()),
+                    false,
+                );
+                jkey = tree
+                    .as_deref()
+                    .map(|t| jig_cache_key(t, input.mode, &jp.selected_jigs_sig));
+            }
+        }
+
         let join = if input.force {
             None
         } else if let (Some(commit_sha), Some(key)) = (input.commit, &jkey) {
