@@ -230,17 +230,7 @@ pub(super) fn eval_visual(
         ));
     }
 
-    let critic_signoff_on_head = (!always_visual_qa)
-        .then(|| {
-            ctx.ledger.proofs.iter().rev().find(|r| {
-                r.kind == ProofKind::ReviewSignOff
-                    && r.runner_role == RoleId::VisualCritic
-                    && !is_builder_member(ctx.builders, &r.runner)
-                    && matches_head(r.commit_sha.as_deref(), ctx.current_head_sha)
-            })
-        })
-        .flatten();
-
+    let critic_signoff_on_head = latest_visual_critic_signoff_on_head(ctx, always_visual_qa);
     if let Some(rec) = critic_signoff_on_head
         && rec.passed
     {
@@ -260,55 +250,19 @@ pub(super) fn eval_visual(
     }
 
     let mut stale_waiver = false;
-    if !always_visual_qa
-        && let Some(waiver) = ctx.visual_waiver
-        && let Ok(trimmed_reason) = validate_visual_waiver(&waiver.reason)
+    if let Some(waived_ob) =
+        eval_visual_waiver(ctx, always_visual_qa, ID, LABEL, trig, &mut stale_waiver)
     {
-        let anchored_sha = waiver
-            .commit_sha
-            .as_deref()
-            .map(str::trim)
-            .filter(|sha| !sha.is_empty());
-        if matches_head(anchored_sha, ctx.current_head_sha) {
-            return Some(Obligation::simple(
-                ProofKind::VisualQa,
-                ID,
-                LABEL,
-                false,
-                ObligationStatus::NotRequired,
-                trig,
-                format!("Waived by coordinator: {trimmed_reason}"),
-            ));
-        }
-        if anchored_sha.is_some() {
-            stale_waiver = true;
-        }
+        return Some(waived_ob);
     }
 
-    let has_prior_vqa = ctx.ledger.proofs.iter().any(|r| {
-        r.kind == ProofKind::VisualQa
-            && is_independent_qa_role(r.runner_role)
-            && !is_builder_member(ctx.builders, &r.runner)
-            && r.passed
-            && !r.visual_screenshots().is_empty()
-    });
-    let has_prior_critic_signoff = !always_visual_qa
-        && ctx.ledger.proofs.iter().any(|r| {
-            r.kind == ProofKind::ReviewSignOff
-                && r.runner_role == RoleId::VisualCritic
-                && !is_builder_member(ctx.builders, &r.runner)
-                && r.passed
-        });
-
-    let ob_status = if on_head.is_some_and(|r| !r.passed)
-        || critic_signoff_on_head.is_some_and(|r| !r.passed)
-    {
-        ObligationStatus::Failed
-    } else if has_prior_vqa || has_prior_critic_signoff || stale_waiver {
-        ObligationStatus::Stale
-    } else {
-        ObligationStatus::Pending
-    };
+    let ob_status = visual_unmet_status(
+        ctx,
+        always_visual_qa,
+        on_head,
+        critic_signoff_on_head,
+        stale_waiver,
+    );
     let detail = if always_visual_qa {
         "An independent @qa or @visual-critic (distinct from @builder) must run `run_visual_qa` in headless Chromium (with interactive steps & desktop/mobile light/dark views) and confirm `pass`."
     } else {
@@ -328,6 +282,87 @@ pub(super) fn eval_visual(
         trig,
         detail,
     ))
+}
+
+fn latest_visual_critic_signoff_on_head<'a>(
+    ctx: &CompletionGateContext<'a>,
+    always_visual_qa: bool,
+) -> Option<&'a super::ProofRecord> {
+    if always_visual_qa {
+        return None;
+    }
+    ctx.ledger.proofs.iter().rev().find(|r| {
+        r.kind == ProofKind::ReviewSignOff
+            && r.runner_role == RoleId::VisualCritic
+            && !is_builder_member(ctx.builders, &r.runner)
+            && matches_head(r.commit_sha.as_deref(), ctx.current_head_sha)
+    })
+}
+
+fn eval_visual_waiver(
+    ctx: &CompletionGateContext<'_>,
+    always_visual_qa: bool,
+    id: &'static str,
+    label: &'static str,
+    trig: &str,
+    stale_waiver: &mut bool,
+) -> Option<Obligation> {
+    if always_visual_qa {
+        return None;
+    }
+    let waiver = ctx.visual_waiver?;
+    let trimmed_reason = validate_visual_waiver(&waiver.reason).ok()?;
+    let anchored_sha = waiver
+        .commit_sha
+        .as_deref()
+        .map(str::trim)
+        .filter(|sha| !sha.is_empty());
+    if matches_head(anchored_sha, ctx.current_head_sha) {
+        return Some(Obligation::simple(
+            ProofKind::VisualQa,
+            id,
+            label,
+            false,
+            ObligationStatus::NotRequired,
+            trig,
+            format!("Waived by coordinator: {trimmed_reason}"),
+        ));
+    }
+    if anchored_sha.is_some() {
+        *stale_waiver = true;
+    }
+    None
+}
+
+fn visual_unmet_status(
+    ctx: &CompletionGateContext<'_>,
+    always_visual_qa: bool,
+    on_head: Option<&super::ProofRecord>,
+    critic_signoff_on_head: Option<&super::ProofRecord>,
+    stale_waiver: bool,
+) -> ObligationStatus {
+    if on_head.is_some_and(|r| !r.passed) || critic_signoff_on_head.is_some_and(|r| !r.passed) {
+        return ObligationStatus::Failed;
+    }
+    let has_prior_vqa = ctx.ledger.proofs.iter().any(|r| {
+        r.kind == ProofKind::VisualQa
+            && is_independent_qa_role(r.runner_role)
+            && !is_builder_member(ctx.builders, &r.runner)
+            && r.passed
+            && !r.visual_screenshots().is_empty()
+    });
+    let has_prior_critic_signoff = !always_visual_qa
+        && ctx.ledger.proofs.iter().any(|r| {
+            r.kind == ProofKind::ReviewSignOff
+                && r.runner_role == RoleId::VisualCritic
+                && !is_builder_member(ctx.builders, &r.runner)
+                && r.passed
+        });
+    if has_prior_vqa || has_prior_critic_signoff || stale_waiver {
+        ObligationStatus::Stale
+    } else {
+        ObligationStatus::Pending
+    }
 }
 
 pub(super) fn eval_formal(
