@@ -28,6 +28,49 @@ pub use obligations::{compute_obligations, evaluate_obligations};
 /// Minimum length for an explicit `[done]` completion gate escape-hatch justification.
 pub const MIN_GATE_OVERRIDE_LEN: usize = 10;
 
+/// Domain profiles that activate default `@visual-critic` verification when UI files change.
+pub const UI_PROFILE_DOMAINS: [&str; 5] =
+    ["frontend-ui", "ios", "swiftui", "mobile-ui", "desktop-ui"];
+
+/// Returns `true` when `domain` names one of the UI/mobile/desktop profiles (`frontend-ui`,
+/// `ios`, `swiftui`, `mobile-ui`, `desktop-ui`), case-insensitively.
+#[allow(
+    clippy::todo,
+    reason = "PDD spec outline stub — builder implements in T2"
+)]
+pub fn is_ui_profile(_domain: &str) -> bool {
+    todo!("T2: is_ui_profile")
+}
+
+/// Returns `true` when any configured project domain is a UI profile.
+#[allow(
+    clippy::todo,
+    reason = "PDD spec outline stub — builder implements in T2"
+)]
+pub fn has_ui_profile(_domains: &[String]) -> bool {
+    todo!("T2: has_ui_profile")
+}
+
+/// Returns `true` when `path` is a UI/screen/view file across web, iOS/SwiftUI, mobile, or
+/// desktop projects.
+#[allow(
+    clippy::todo,
+    reason = "PDD spec outline stub — builder implements in T2"
+)]
+pub fn is_ui_file(_path: &str) -> bool {
+    todo!("T2: is_ui_file")
+}
+
+/// Validates and trims an explicit coordinator `@visual-critic` waiver reason, rejecting
+/// empty or whitespace-only reasons.
+#[allow(
+    clippy::todo,
+    reason = "PDD spec outline stub — builder implements in T2"
+)]
+pub fn validate_visual_waiver(_reason: &str) -> Result<String, CoreError> {
+    todo!("T2: validate_visual_waiver")
+}
+
 /// Orthogonal verification proof kinds recorded in the unified [`VerificationLedger`].
 ///
 /// Designed so Milestone 3 (`Benchmark`) appends cleanly as a single new variant.
@@ -456,6 +499,9 @@ pub struct CompletionGateContext<'a> {
     pub ledger: &'a VerificationLedger,
     pub frontend_ui_active: bool,
     pub ui_files_changed: bool,
+    /// Optional explicit coordinator waiver reason bypassing the default `@visual-critic` gate
+    /// for non-visual changes in UI profiles (empty/whitespace values are rejected).
+    pub visual_waiver: Option<&'a str>,
     pub formal_files_changed: bool,
     pub override_reason: Option<&'a str>,
     /// Mutation kill-rate threshold; `Some(min)` only when `[project] mutation_testing = true`.

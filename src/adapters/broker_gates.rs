@@ -170,6 +170,29 @@ impl SwarmBroker {
         }
     }
 
+    /// Records an explicit coordinator-only `@visual-critic` waiver reason persisted in `run.db`.
+    /// Rejects non-coordinator actors (`PermissionDenied`) and empty/whitespace reasons (`InvalidConfig`).
+    #[allow(
+        clippy::todo,
+        reason = "PDD spec outline stub — builder implements in T2"
+    )]
+    pub fn record_visual_waiver(
+        &self,
+        _actor: &MemberName,
+        _reason: &str,
+    ) -> Result<String, BrokerError> {
+        todo!("T2: SwarmBroker::record_visual_waiver")
+    }
+
+    /// Returns the persisted coordinator `@visual-critic` waiver reason, if any.
+    #[allow(
+        clippy::todo,
+        reason = "PDD spec outline stub — builder implements in T2"
+    )]
+    pub fn get_visual_waiver(&self) -> Result<Option<String>, BrokerError> {
+        todo!("T2: SwarmBroker::get_visual_waiver")
+    }
+
     pub fn get_verification_ledger(&self) -> Result<VerificationLedger, BrokerError> {
         let guard = self.lock_store()?;
         match guard.get_meta(LEDGER_META_KEY)? {
@@ -1520,6 +1543,7 @@ impl SwarmBroker {
             ledger: &snap.ledger,
             frontend_ui_active,
             ui_files_changed,
+            visual_waiver: None,
             formal_files_changed,
             override_reason,
             min_mutation_kill_rate: self

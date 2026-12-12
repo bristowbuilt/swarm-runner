@@ -8,6 +8,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::core::error::CoreError;
 use crate::core::reasoning::{
     ReasoningEffort, default_advisor_reasoning_effort, default_reasoning_effort_for_role,
 };
@@ -1183,6 +1184,66 @@ pub fn windows_executable_candidates(name: &str, pathext: Option<&str>) -> Vec<S
         .into_iter()
         .map(|ext| format!("{trimmed}{ext}"))
         .collect()
+}
+
+/// Canonical model family used to enforce cross-family diversity between
+/// a ticket `@reviewer` and the `whole-run-reviewer`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelFamily {
+    Anthropic,
+    Google,
+    OpenAi,
+    Other(String),
+}
+
+/// Selection outcome for a `whole-run-reviewer` relative to the ticket `@reviewer`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WholeRunReviewerSelection {
+    /// Chosen target, drawn strictly from configured and healthy candidates in [`ModelsConfig`].
+    pub target: RoleModelTarget,
+    /// Model family of the ticket `@reviewer`.
+    pub ticket_reviewer_family: ModelFamily,
+    /// Model family of the chosen `whole-run-reviewer`.
+    pub selected_family: ModelFamily,
+    /// `true` when `selected_family != ticket_reviewer_family`.
+    pub cross_family: bool,
+    /// Explicit note when only a single healthy model family was configured and the selector
+    /// fell back to the same family instead of substituting an unavailable provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_note: Option<String>,
+}
+
+/// Classifies a `(provider, model)` pair into its canonical [`ModelFamily`].
+///
+/// Inspects the model identifier first (so multi-model harnesses like `omp`, `pi`, or `opencode`
+/// map to the actual underlying model family), falling back to provider identity.
+#[allow(
+    clippy::todo,
+    reason = "PDD spec outline stub — builder implements in T2"
+)]
+pub fn classify_model_family(_provider: &str, _model: &str) -> ModelFamily {
+    todo!("T2: classify_model_family")
+}
+
+/// Selects a `whole-run-reviewer` target from `config` that uses a distinct flagship
+/// [`ModelFamily`] from `ticket_reviewer_model` whenever at least 2 healthy configured
+/// provider families exist.
+///
+/// When `healthy_providers` is `Some(slice)`, only configured targets whose provider is in `slice`
+/// are eligible; returns `Err` rather than substituting an unconfigured or unhealthy provider.
+/// When only a single healthy family is configured, falls back cleanly to it with a non-empty
+/// `fallback_note`.
+#[allow(
+    clippy::todo,
+    reason = "PDD spec outline stub — builder implements in T2"
+)]
+pub fn select_whole_run_reviewer(
+    _config: &ModelsConfig,
+    _ticket_reviewer_model: &str,
+    _healthy_providers: Option<&[ProviderId]>,
+) -> Result<WholeRunReviewerSelection, CoreError> {
+    todo!("T2: select_whole_run_reviewer")
 }
 
 #[cfg(test)]
