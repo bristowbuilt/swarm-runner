@@ -268,10 +268,10 @@ role file, for example, holds the working rules for every mode.
 
 ## Status and known limits
 
-- Version 0.1.1. It is young.
-- It is developed and tested on macOS. `service` uses macOS `launchd` and works only there.
-  Releases also carry Linux and Windows builds of the app. They are built automatically and
-  nobody has run them yet.
+- Version 0.2.0. It is young.
+- It is developed on macOS and tested in CI on macOS and Windows. `service` uses macOS
+  `launchd` and works only there. Releases carry signed and notarized macOS builds, unsigned
+  Windows installers (`.msi` and `.exe`), and experimental Linux builds (`.AppImage` and `.deb`).
 - The merge queue does not run checks on the merged result. The finish gate's full check on the
   final `HEAD` is what catches two changes that pass alone and fail together.
 - Merges from all runs in one Hub wait on one lock.
