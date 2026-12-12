@@ -1378,12 +1378,14 @@ mod schema_tests {
         assert!(worker_tools.iter().any(|t| t["name"] == "post_message"));
         assert!(worker_tools.iter().any(|t| t["name"] == "read_board"));
 
-        let council_stages = coord_tools
+        let council_props = coord_tools
             .iter()
             .find(|t| t["name"] == "council_submit")
-            .and_then(|t| t["inputSchema"]["properties"]["stage"]["enum"].as_array());
+            .map(|t| &t["inputSchema"]["properties"]);
+        let council_stages = council_props.and_then(|p| p["stage"]["enum"].as_array());
         for stage in [
             "start",
+            "downgrade",
             "judge",
             "trace_audit",
             "appeal",
@@ -1395,5 +1397,11 @@ mod schema_tests {
                 "council_submit schema missing stage '{stage}'"
             );
         }
+        assert!(
+            council_props
+                .and_then(|p| p.get("healthy_providers"))
+                .is_none(),
+            "council_submit MCP schema must not let callers bypass live provider discovery"
+        );
     }
 }

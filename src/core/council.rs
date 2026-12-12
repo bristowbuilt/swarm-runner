@@ -379,7 +379,10 @@ pub fn check_council_judge_mcp_access(
     }
     if tool == "council_submit" {
         if let Some(stage) = args.get("stage").and_then(Value::as_str)
-            && matches!(stage, "trace_audit" | "start" | "start_fix_round")
+            && matches!(
+                stage,
+                "trace_audit" | "start" | "start_fix_round" | "downgrade"
+            )
         {
             return Err(CoreError::PermissionDenied {
                 actor: role_or_member.to_owned(),

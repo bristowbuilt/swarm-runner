@@ -989,22 +989,6 @@ impl SwarmBroker {
         Ok(added)
     }
 
-    /// Updates a live member's workspace path (used to re-point raising blind council judges to
-    /// the freshly materialized post-remediation snapshot for Fix Round verification).
-    pub(crate) fn update_member_workspace_path(
-        &self,
-        name: &MemberName,
-        workspace_path: &Path,
-    ) -> Result<(), BrokerError> {
-        let guard = self.lock_store()?;
-        let Some(mut member) = guard.get_member(name)? else {
-            return Ok(());
-        };
-        member.workspace_path = workspace_path.to_string_lossy().into_owned();
-        guard.update_member(&member)?;
-        Ok(())
-    }
-
     fn resolve_worker_model(
         &self,
         role: RoleId,

@@ -140,3 +140,95 @@ pub fn materialize_blind_snapshot(
         commit_sha,
     })
 }
+
+/// Allocates a fresh blind-snapshot directory strictly OUTSIDE `repo_root` (under the OS temp
+/// directory's `swarm-runner-council-snapshots/` folder) so walking up from the snapshot can never
+/// reach `repo_root/.git` or `<repo>/.swarm/runs/.../run.db`.
+pub fn allocate_blind_snapshot_dir(
+    repo_root: &Path,
+    run_dir: &Path,
+    label: &str,
+) -> Result<PathBuf, CouncilAdapterError> {
+    let base = std::env::temp_dir().join("swarm-runner-council-snapshots");
+    fs::create_dir_all(&base)?;
+    let run_slug: String = run_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("run")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let dir_name = format!("{run_slug}-{label}-{}", Uuid::new_v4().simple());
+    let candidate = base.join(dir_name);
+    let canon_repo = crate::adapters::platform::canonicalize(repo_root)
+        .unwrap_or_else(|_| repo_root.to_path_buf());
+    let canon_base =
+        crate::adapters::platform::canonicalize(&base).unwrap_or_else(|_| base.clone());
+    if canon_base.starts_with(&canon_repo) {
+        return Err(CouncilAdapterError::Git(format!(
+            "refusing to create blind snapshot inside repo_root '{}'",
+            canon_repo.display()
+        )));
+    }
+    Ok(candidate)
+}
+
+fn clear_dir_children(dir: &Path) -> Result<(), std::io::Error> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Refreshes an existing blind snapshot directory **in place** (preserving the directory path and
+/// inode so an already-spawned judge actor whose `cwd` is `existing_dir` immediately sees the
+/// updated fixed files). Materializes into a sibling staging directory first so a git failure
+/// never corrupts or empties `existing_dir`.
+pub fn refresh_blind_snapshot_in_place(
+    repo_root: &Path,
+    commit_ref: &str,
+    existing_dir: &Path,
+) -> Result<BlindSnapshot, CouncilAdapterError> {
+    if !existing_dir.is_dir() {
+        return materialize_blind_snapshot(repo_root, commit_ref, existing_dir);
+    }
+    let parent = existing_dir.parent().ok_or_else(|| {
+        CouncilAdapterError::Git(format!(
+            "blind snapshot '{}' has no parent directory",
+            existing_dir.display()
+        ))
+    })?;
+    let staging = parent.join(format!(".council-staging-{}", Uuid::new_v4().simple()));
+    let staged = materialize_blind_snapshot(repo_root, commit_ref, &staging)?;
+
+    let swap_res = (|| -> Result<(), std::io::Error> {
+        clear_dir_children(existing_dir)?;
+        for entry in fs::read_dir(&staging)? {
+            let entry = entry?;
+            let dest = existing_dir.join(entry.file_name());
+            fs::rename(entry.path(), dest)?;
+        }
+        Ok(())
+    })();
+
+    let _ = fs::remove_dir_all(&staging);
+    swap_res?;
+
+    Ok(BlindSnapshot {
+        root: existing_dir.to_path_buf(),
+        commit_sha: staged.commit_sha,
+    })
+}
