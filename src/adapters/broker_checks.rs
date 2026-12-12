@@ -299,6 +299,18 @@ impl SwarmBroker {
         let passed = report.status == CheckStatus::Pass;
         let still_clean =
             plan.commit.is_some() && self.clean_commit(&plan.target_dir) == plan.commit;
+        // Persist the clean-commit SQLite cache BEFORE clearing `in_flight` so any caller
+        // arriving right after `finish_in_flight()` immediately observes the cached pass
+        // instead of claiming `Started` on a cache miss and spawning a duplicate build.
+        if passed
+            && plan.mode.is_full()
+            && still_clean
+            && let Some(key) = &plan.cache_key
+            && let Ok(encoded) = serde_json::to_string(&report)
+            && let Ok(store_guard) = self.lock_store()
+        {
+            let _ = store_guard.set_meta(key, &encoded);
+        }
         let joined_actors = guard
             .as_mut()
             .map(CheckJobGuard::finish_in_flight)
@@ -320,15 +332,6 @@ impl SwarmBroker {
                 still_clean,
                 plan.on_repo_root,
             );
-        }
-        if passed
-            && plan.mode.is_full()
-            && still_clean
-            && let Some(key) = &plan.cache_key
-            && let Ok(encoded) = serde_json::to_string(&report)
-            && let Ok(store_guard) = self.lock_store()
-        {
-            let _ = store_guard.set_meta(key, &encoded);
         }
         if let Some(g) = guard {
             g.complete(Ok(report.clone()));
