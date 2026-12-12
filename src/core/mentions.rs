@@ -129,15 +129,14 @@ pub fn parse_post_signals(text: &str) -> ParsedPostSignals {
         if lower_head.starts_with("[quota]") {
             signals.tags.insert(PostTag::Quota);
         }
-        if is_no_wake_tag_prefix(&lower_head)
-            || (!first_prose_line_seen
-                && !trimmed.is_empty()
-                && !trimmed.starts_with("Screenshot:")
-                && is_informational_head(&lower_head))
+        let is_prose_line = !trimmed.is_empty() && !trimmed.starts_with("Screenshot:");
+        if !first_prose_line_seen
+            && is_prose_line
+            && (is_no_wake_tag_prefix(&lower_head) || is_informational_head(&lower_head))
         {
             signals.informational = true;
         }
-        if !trimmed.is_empty() && !trimmed.starts_with("Screenshot:") {
+        if is_prose_line {
             first_prose_line_seen = true;
         }
 
@@ -463,5 +462,22 @@ mod tests {
 
         let addressed = parse_post_signals("@reviewer @spec-challenger [done] ready");
         assert!(addressed.is_done());
+    }
+
+    #[test]
+    fn mid_body_or_trailing_fyi_does_not_suppress_addressed_wake() {
+        let trailing = parse_post_signals(
+            "@builder-t1 Blocking finding: handle empty input.\n\n[fyi] Not blocking: rename later.",
+        );
+        assert!(!trailing.informational);
+        assert_eq!(trailing.addressed_members, vec!["builder-t1"]);
+
+        let leading = parse_post_signals("[fyi] @builder-t1 status update only.");
+        assert!(leading.informational);
+
+        let after_shot = parse_post_signals(
+            "Screenshot: /tmp/preview.png | Preview\n[no-wake] @builder-t1 status only.",
+        );
+        assert!(after_shot.informational);
     }
 }

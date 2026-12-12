@@ -560,9 +560,9 @@ impl SwarmBroker {
             "a scout is read-only and cannot run or record checks; report what you found with write_notes",
         )?;
         let effective_member = target_member.unwrap_or(actor).clone();
-        let specs = specs_for_member(self.list_pdd_specs()?, &effective_member);
-        let (target_dir, owned_paths, stored_base_sha) =
+        let (target_dir, effective_role, owned_paths, stored_base_sha) =
             self.resolve_check_target(actor, &effective_member)?;
+        let specs = specs_for_member(self.list_pdd_specs()?, &effective_member, effective_role);
         // A builder that rebased onto the root (as the merge queue asks after a conflict) carries
         // other tickets' merged commits. Its own work starts where its branch leaves the root's
         // history, not where it was first forked.
@@ -815,7 +815,7 @@ impl SwarmBroker {
         &self,
         actor: &MemberName,
         effective_member: &MemberName,
-    ) -> Result<(PathBuf, Vec<String>, Option<String>), BrokerError> {
+    ) -> Result<(PathBuf, RoleId, Vec<String>, Option<String>), BrokerError> {
         let guard = self.lock_store()?;
         authorize_cross_member_check(&guard, actor, effective_member)?;
         let member_rec =
@@ -832,7 +832,12 @@ impl SwarmBroker {
         } else {
             self.repo_root().to_path_buf()
         };
-        Ok((target, member_rec.owned_paths, worker_base.or(run_base)))
+        Ok((
+            target,
+            member_rec.role,
+            member_rec.owned_paths,
+            worker_base.or(run_base),
+        ))
     }
 }
 
@@ -1020,10 +1025,15 @@ fn authorize_cross_member_check(
 pub(super) const JIG_OVERRIDES: &str = ".swarm/jigs";
 
 /// A builder's check holds only the specs assigned to it (or to nobody): another ticket's locked
-/// spec is not on that builder's branch, so checking it there always reports it changed.
-/// A member no spec is assigned to (the coordinator at the root) keeps every spec.
-fn specs_for_member(specs: Vec<PddSpec>, member: &MemberName) -> Vec<PddSpec> {
-    if !specs.iter().any(|s| s.assigned_builders.contains(member)) {
+/// spec is not on that builder's branch, so checking it there always reports it changed. Even a
+/// builder with 0 assigned specs must never inherit specs assigned to other builders.
+/// Non-builder members (such as the coordinator or a verifier at the repo root) keep every spec.
+pub(super) fn specs_for_member(
+    specs: Vec<PddSpec>,
+    member: &MemberName,
+    role: RoleId,
+) -> Vec<PddSpec> {
+    if role != RoleId::Builder && !specs.iter().any(|s| s.assigned_builders.contains(member)) {
         return specs;
     }
     specs
@@ -1037,7 +1047,7 @@ fn specs_for_member(specs: Vec<PddSpec>, member: &MemberName) -> Vec<PddSpec> {
 mod tests {
     use super::specs_for_member;
     use crate::core::pdd::PddSpec;
-    use crate::core::types::{MemberName, ProofTier};
+    use crate::core::types::{MemberName, ProofTier, RoleId};
 
     #[test]
     fn a_builder_is_checked_only_against_its_own_and_unassigned_specs() {
@@ -1063,15 +1073,35 @@ mod tests {
         let ids = |v: Vec<PddSpec>| v.into_iter().map(|s| s.spec_id).collect::<Vec<_>>();
 
         assert_eq!(
-            ids(specs_for_member(specs(), &who("builder-t1"))),
+            ids(specs_for_member(
+                specs(),
+                &who("builder-t1"),
+                RoleId::Builder
+            )),
             ["t1", "shared"]
         );
         assert_eq!(
-            ids(specs_for_member(specs(), &who("builder-t2"))),
+            ids(specs_for_member(
+                specs(),
+                &who("builder-t2"),
+                RoleId::Builder
+            )),
             ["t2", "shared"]
         );
         assert_eq!(
-            ids(specs_for_member(specs(), &MemberName::coordinator())),
+            ids(specs_for_member(
+                specs(),
+                &who("builder-t3"),
+                RoleId::Builder
+            )),
+            ["shared"]
+        );
+        assert_eq!(
+            ids(specs_for_member(
+                specs(),
+                &MemberName::coordinator(),
+                RoleId::Coordinator
+            )),
             ["t1", "t2", "shared"]
         );
     }

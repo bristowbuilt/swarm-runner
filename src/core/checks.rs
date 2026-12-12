@@ -484,11 +484,37 @@ fn dfs_cycle(
     None
 }
 
+/// Maps a companion lockfile basename to its required same-directory parent manifest basename.
+const COMPANION_LOCKFILE_MANIFESTS: &[(&str, &str)] = &[
+    ("Cargo.lock", "Cargo.toml"),
+    ("Package.resolved", "Package.swift"),
+    ("package-lock.json", "package.json"),
+    ("pnpm-lock.yaml", "package.json"),
+    ("bun.lock", "package.json"),
+    ("bun.lockb", "package.json"),
+];
+
+fn companion_manifest_for_lockfile(exact_path: &str) -> Option<String> {
+    let (dir_prefix, file_name) = match exact_path.rsplit_once('/') {
+        Some((dir, name)) => (Some(dir), name),
+        None => (None, exact_path),
+    };
+    let manifest = COMPANION_LOCKFILE_MANIFESTS
+        .iter()
+        .find_map(|(lock, manifest)| (*lock == file_name).then_some(*manifest))?;
+    Some(match dir_prefix {
+        Some(dir) => format!("{dir}/{manifest}"),
+        None => manifest.to_owned(),
+    })
+}
+
 /// Verifies that every changed file matches at least one glob in `owned_paths`.
 ///
 /// When `owned_paths` is empty, enforcement is disabled (backwards-compatible) and zero findings
-/// are returned. Any changed file not matching any owned glob produces
-/// `FindingKind::OwnershipViolation`.
+/// are returned. Companion lockfiles (`Cargo.lock`, `Package.resolved`, `package-lock.json`,
+/// `pnpm-lock.yaml`, `bun.lock`, `bun.lockb`) are automatically allowed when their same-directory
+/// parent manifest is covered by `owned_paths`. Any other changed file not matching any owned glob
+/// produces `FindingKind::OwnershipViolation`.
 pub fn verify_owned_paths(owned_paths: &[String], changed_files: &[String]) -> Vec<StaticFinding> {
     if owned_paths.is_empty() {
         return Vec::new();
@@ -510,7 +536,12 @@ pub fn verify_owned_paths(owned_paths: &[String], changed_files: &[String]) -> V
         let exact = changed.strip_prefix("./").unwrap_or(changed);
         let matched = normalized_patterns
             .iter()
-            .any(|pat| matches_simple_glob(pat, exact));
+            .any(|pat| matches_simple_glob(pat, exact))
+            || companion_manifest_for_lockfile(exact).is_some_and(|manifest| {
+                normalized_patterns
+                    .iter()
+                    .any(|pat| matches_simple_glob(pat, &manifest))
+            });
         if !matched {
             findings.push(StaticFinding {
                 kind: FindingKind::OwnershipViolation,

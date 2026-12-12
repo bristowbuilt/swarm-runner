@@ -1530,7 +1530,12 @@ fn many_queue_runs_at_once_merge_each_builder_once() {
     assert!(r.contains(&s1) && r.contains(&s2));
     let posts = r.queue_posts();
     assert_eq!(posts.len(), 2, "one merge line per builder: {posts:?}");
-    assert!(posts.iter().all(|p| p.starts_with("[fyi]")), "{posts:?}");
+    assert!(
+        posts
+            .iter()
+            .all(|p| p.starts_with("@coordinator Merge queue: merged")),
+        "{posts:?}"
+    );
 }
 
 #[test]

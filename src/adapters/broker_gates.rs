@@ -7,7 +7,9 @@ use chrono::Utc;
 use crate::adapters::broker::{BrokerError, MergeReport, SwarmBroker};
 use crate::adapters::config::CacheConfig;
 use crate::adapters::git;
-use crate::adapters::jigs::{CheckStatus, CheckSuiteReport, check_timeout, run_shell_within_limit};
+use crate::adapters::jigs::{
+    CheckStatus, CheckSuiteReport, check_timeout, collect_source_files, run_shell_within_limit,
+};
 use crate::adapters::store::{BoardStore, ChannelInfo};
 use crate::adapters::verify_pack::{
     VerifyPackRunOptions, discover_verification_packs, run_verification_pack,
@@ -29,7 +31,7 @@ use crate::core::completion::{
 use crate::core::error::CoreError;
 use crate::core::formal::FormalCheckRun;
 use crate::core::mentions::parse_post_signals;
-use crate::core::pdd::{PddSpec, validate_role_separation};
+use crate::core::pdd::{PddSpec, matches_simple_glob, validate_role_separation};
 use crate::core::ticket::{IMPLICIT_TICKET_ID, Ticket, assign_member, may_sign, ticket_of};
 use crate::core::types::{MemberName, MemberState, ProofTier, RoleId, Seq, WorkflowMode};
 use crate::core::verify_pack::{VerificationPackRun, evaluate_pack_runs};
@@ -1668,6 +1670,10 @@ impl SwarmBroker {
     /// backgrounded command or parking right after an `[fyi]` status post without `[done]` or an
     /// `@mention` handoff), so the supervisor can auto-continue it immediately instead of waiting
     /// 3–5 minutes for the stall watchdog.
+    ///
+    /// Role-aware: early-spawned verifiers (`reviewer`, `qa`, `visual-critic`, `formal-verifier`)
+    /// with no submitted PDD spec or peer `[done]` handoff to act on park cleanly (`None`) instead
+    /// of receiving false builder-style auto-continue nudges.
     pub(crate) fn diagnose_premature_park(
         &self,
         member: &MemberName,
@@ -1683,6 +1689,13 @@ impl SwarmBroker {
         let since = Seq(head.as_u64().saturating_sub(200));
         let posts = guard.read_posts(since, Some("*"), 200).ok()?;
 
+        let is_verifier = is_independent_qa_role(member_rec.role);
+        if is_verifier
+            && !Self::verifier_has_actionable_work(&guard, &member_rec, &posts).unwrap_or(false)
+        {
+            return None;
+        }
+
         let turn_posts: Vec<&BoardPost> = posts
             .iter()
             .filter(|p| p.seq > pre_turn_head_seq && &p.sender == member)
@@ -1694,7 +1707,7 @@ impl SwarmBroker {
             }
             let has_unanswered_assignment = posts.iter().rev().any(|p| {
                 !p.signals.is_stall()
-                    && !p.signals.is_done()
+                    && (is_verifier || !p.signals.is_done())
                     && !p.signals.informational
                     && member_rec.is_addressed_by(p)
                     && p.seq > member_rec.last_post_seq
@@ -1713,6 +1726,36 @@ impl SwarmBroker {
                 && !p.signals.mentions_all
         });
         all_progress_fyi.then_some(PrematureParkReason::ProgressFyiOnly)
+    }
+
+    /// Returns `true` when a verifier (`reviewer`, `qa`, `visual-critic`, `formal-verifier`) has
+    /// actionable verification work to act on: at least one submitted PDD spec, or a peer `[done]`
+    /// handoff post (excluding coordinator and read-only scouts) visible to this verifier.
+    fn verifier_has_actionable_work(
+        store: &BoardStore,
+        member: &MemberRecord,
+        posts: &[BoardPost],
+    ) -> Result<bool, crate::adapters::store::StoreError> {
+        if !store.list_pdd_specs()?.is_empty() {
+            return Ok(true);
+        }
+        let scoped_to_ticket_channel = member.channels.iter().any(|ch| !ch.is_main());
+        for post in posts.iter().rev() {
+            if !post.signals.is_done() || post.sender == member.name || post.sender.is_coordinator()
+            {
+                continue;
+            }
+            if scoped_to_ticket_channel
+                && !(member.sees_channel(&post.channel) || member.is_addressed_by(post))
+            {
+                continue;
+            }
+            let sender_role = store.get_member(&post.sender)?.map(|m| m.role);
+            if sender_role != Some(RoleId::Scout) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -1941,10 +1984,350 @@ fn format_exit_code(code: Option<i32>) -> String {
     code.map_or_else(|| "none".to_owned(), |c| c.to_string())
 }
 
+/// Build/cache output directory names whose untracked files generated during `lock_spec`'s
+/// `build_command` / `test_command` are tolerated (while pre-lock dirtiness and tracked-file
+/// mutations remain strictly refused).
+const LOCK_BUILD_ARTIFACT_DIRS: &[&str] = &[
+    ".build",
+    "target",
+    "build",
+    "dist",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".parcel-cache",
+    ".vite",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "DerivedData",
+    ".swiftpm",
+    "coverage",
+    ".nyc_output",
+    "out",
+];
+
+fn is_build_artifact_path(rel_path: &str) -> bool {
+    let trimmed = rel_path.trim_matches('"');
+    let norm = trimmed.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    norm.split('/')
+        .any(|seg| LOCK_BUILD_ARTIFACT_DIRS.contains(&seg))
+}
+
+fn shell_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+fn find_cargo_package_dir(workspace: &Path, rel_file: &str) -> Option<PathBuf> {
+    let mut cur = workspace.join(rel_file).parent()?.to_path_buf();
+    loop {
+        if cur.join("Cargo.toml").is_file() {
+            return Some(cur);
+        }
+        if cur == workspace {
+            return None;
+        }
+        if !cur.pop() || !cur.starts_with(workspace) {
+            return None;
+        }
+    }
+}
+
+fn parse_cargo_edition(cargo_toml: &Path) -> Option<&'static str> {
+    let text = std::fs::read_to_string(cargo_toml).ok()?;
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        if lhs.trim() != "edition" {
+            continue;
+        }
+        match rhs.trim().trim_matches('"') {
+            "2024" => return Some("2024"),
+            "2021" => return Some("2021"),
+            "2018" => return Some("2018"),
+            "2015" => return Some("2015"),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn detect_cargo_edition(pkg_dir: &Path, workspace: &Path) -> &'static str {
+    parse_cargo_edition(&pkg_dir.join("Cargo.toml"))
+        .or_else(|| {
+            (pkg_dir != workspace)
+                .then(|| parse_cargo_edition(&workspace.join("Cargo.toml")))
+                .flatten()
+        })
+        .unwrap_or("2021")
+}
+
+fn is_rust_source_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+}
+
+/// Collects locked `.rs` files in `workspace` grouped by their nearest enclosing Cargo package
+/// directory (`Cargo.toml`). Non-Rust repos or non-existent paths return an empty map.
+fn locked_cargo_rust_files(
+    workspace: &Path,
+    locked_paths: &[String],
+) -> BTreeMap<PathBuf, Vec<String>> {
+    let mut concrete_rs = BTreeSet::new();
+    let mut glob_patterns = Vec::new();
+    for raw in locked_paths {
+        let norm = raw
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_owned();
+        if norm.is_empty() || norm.contains("..") {
+            continue;
+        }
+        if norm.contains('*') || norm.contains('?') || norm.ends_with('/') {
+            glob_patterns.push(norm);
+        } else if is_rust_source_path(&norm) && workspace.join(&norm).is_file() {
+            concrete_rs.insert(norm);
+        }
+    }
+    if !glob_patterns.is_empty() {
+        for sf in collect_source_files(workspace, &[]) {
+            if is_rust_source_path(&sf.path)
+                && glob_patterns
+                    .iter()
+                    .any(|pat| matches_simple_glob(pat, &sf.path))
+            {
+                concrete_rs.insert(sf.path);
+            }
+        }
+    }
+    let mut by_pkg: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    for rel in concrete_rs {
+        if let Some(pkg_dir) = find_cargo_package_dir(workspace, &rel) {
+            by_pkg.entry(pkg_dir).or_default().push(rel);
+        }
+    }
+    by_pkg
+}
+
+fn integration_test_target_name(
+    pkg_dir: &Path,
+    workspace: &Path,
+    rel_file: &str,
+) -> Option<String> {
+    let full = workspace.join(rel_file);
+    let in_pkg = full.strip_prefix(pkg_dir).ok()?;
+    let norm = in_pkg.to_string_lossy().replace('\\', "/");
+    let rest = norm.strip_prefix("tests/")?;
+    if !rest.contains('/') {
+        return rest.strip_suffix(".rs").map(ToOwned::to_owned);
+    }
+    rest.strip_suffix("/main.rs")
+        .filter(|dir| !dir.contains('/'))
+        .map(ToOwned::to_owned)
+}
+
+fn is_missing_rust_lint_tool(tool: &str, code: Option<i32>, output: &str) -> bool {
+    if matches!(
+        classify_command_outcome(code, output),
+        SpecCommandOutcome::CommandNotRunnable { .. }
+    ) {
+        return true;
+    }
+    let lower = output.to_ascii_lowercase();
+    lower.contains("no such command: `clippy`")
+        || lower.contains("no such subcommand: `clippy`")
+        || (lower.contains("is not installed") && lower.contains(tool))
+        || (lower.contains("is not applicable") && lower.contains(tool))
+}
+
+fn clippy_locked_file_diagnostics(output: &str, locked_paths: &[String]) -> Vec<String> {
+    let normalized_locked: Vec<String> = locked_paths
+        .iter()
+        .map(|p| {
+            p.trim()
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_owned()
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
+    let mut hits = Vec::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        let norm_line = line.replace('\\', "/");
+        let norm_line = norm_line.strip_prefix("./").unwrap_or(&norm_line);
+        let matches_locked = normalized_locked.iter().any(|locked| {
+            norm_line
+                .strip_prefix(locked.as_str())
+                .is_some_and(|rest| rest.starts_with(':'))
+        });
+        if !matches_locked {
+            continue;
+        }
+        // `--message-format=short` emits `<path>:<line>:<col>: <level>: <msg>`.
+        // Refuse only on warnings/errors in locked files, not `note:` or `help:` lines.
+        let is_warn_or_err = norm_line.contains(": warning:")
+            || norm_line.contains(": error:")
+            || norm_line.contains(": error[");
+        if is_warn_or_err {
+            hits.push(line.to_owned());
+        }
+    }
+    hits
+}
+
+fn run_spec_command_full(
+    command: &str,
+    workspace: &Path,
+    cache: &CacheConfig,
+    limit: Option<Duration>,
+) -> Result<(Option<i32>, String), String> {
+    let out = run_shell_within_limit(command, workspace, cache, limit)
+        .map_err(|e| format!("command could not run (`{command}`): {e}"))?
+        .ok_or_else(|| {
+            format!(
+                "`{command}` did not finish within {}s and was stopped; make it finish faster (or raise SWARM_CHECK_TIMEOUT_SECS) and try again",
+                limit.unwrap_or_default().as_secs()
+            )
+        })?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if !text.is_empty() && !text.ends_with('\n') && !out.stderr.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    Ok((out.status.code(), text))
+}
+
+fn tail_output_bytes(text: &str, max_bytes: usize) -> String {
+    let mut start = text.len().saturating_sub(max_bytes);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].trim().to_owned()
+}
+
+fn check_locked_rust_fmt(
+    workspace: &Path,
+    rust_files_by_pkg: &BTreeMap<PathBuf, Vec<String>>,
+    cache: &CacheConfig,
+    limit: Option<Duration>,
+    refuse: &impl Fn(String) -> BrokerError,
+) -> Result<(), BrokerError> {
+    for (pkg_dir, files) in rust_files_by_pkg {
+        let edition = detect_cargo_edition(pkg_dir, workspace);
+        let quoted: Vec<String> = files.iter().map(|f| shell_quote(f)).collect();
+        let cmd = format!("rustfmt --edition {edition} --check {}", quoted.join(" "));
+        let (code, tail) = run_spec_command(&cmd, workspace, cache, limit).map_err(refuse)?;
+        if code != Some(0) {
+            if is_missing_rust_lint_tool("rustfmt", code, &tail) {
+                tracing::warn!(
+                    command = %cmd,
+                    "skipping pre-lock rustfmt check because rustfmt is not installed in this environment"
+                );
+                continue;
+            }
+            let code_label = format_exit_code(code);
+            return Err(refuse(format!(
+                "locked Rust spec file(s) failed rustfmt formatting check (`{cmd}`, exit {code_label}): run `cargo fmt`, commit, and lock again. Output tail:\n{tail}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_locked_rust_clippy(
+    workspace: &Path,
+    rust_files_by_pkg: &BTreeMap<PathBuf, Vec<String>>,
+    cache: &CacheConfig,
+    limit: Option<Duration>,
+    refuse: &impl Fn(String) -> BrokerError,
+) -> Result<(), BrokerError> {
+    for (pkg_dir, files) in rust_files_by_pkg {
+        let mut test_targets = BTreeSet::new();
+        let mut needs_all_tests = false;
+        let mut locked_candidates = Vec::new();
+        for rel in files {
+            locked_candidates.push(rel.clone());
+            if let Ok(in_pkg) = workspace.join(rel).strip_prefix(pkg_dir) {
+                let norm = in_pkg.to_string_lossy().replace('\\', "/");
+                if !locked_candidates.contains(&norm) {
+                    locked_candidates.push(norm);
+                }
+            }
+            if let Some(target_name) = integration_test_target_name(pkg_dir, workspace, rel) {
+                test_targets.insert(target_name);
+            } else {
+                needs_all_tests = true;
+            }
+        }
+        let manifest_arg = if pkg_dir == workspace {
+            String::new()
+        } else {
+            let manifest_path = pkg_dir.join("Cargo.toml");
+            let rel_manifest = manifest_path.strip_prefix(workspace).map_or_else(
+                |_| manifest_path.to_string_lossy().into_owned(),
+                |p| p.to_string_lossy().replace('\\', "/"),
+            );
+            format!(" --manifest-path {}", shell_quote(&rel_manifest))
+        };
+        let target_args = if needs_all_tests || test_targets.is_empty() {
+            " --tests".to_owned()
+        } else {
+            let mut args = String::new();
+            for target in &test_targets {
+                args.push_str(" --test ");
+                args.push_str(&shell_quote(target));
+            }
+            args
+        };
+        // Run clippy with `--message-format=short` and `--cap-lints=warn` (no `-D warnings`) so
+        // pre-existing warnings or stub outline unused-parameter warnings outside the locked spec
+        // files never block lock_spec, while any warning/error inside a locked file or real
+        // compile failure is still refused.
+        let cmd = format!(
+            "cargo clippy --message-format=short{manifest_arg}{target_args} -- --cap-lints=warn"
+        );
+        let (code, full_output) =
+            run_spec_command_full(&cmd, workspace, cache, limit).map_err(refuse)?;
+        if code != Some(0) && is_missing_rust_lint_tool("clippy", code, &full_output) {
+            tracing::warn!(
+                command = %cmd,
+                "skipping pre-lock cargo clippy check because clippy is not installed in this environment"
+            );
+            continue;
+        }
+        let locked_diags = clippy_locked_file_diagnostics(&full_output, &locked_candidates);
+        if !locked_diags.is_empty() {
+            let diag_text = tail_output_bytes(&locked_diags.join("\n"), OUTPUT_TAIL_BYTES);
+            return Err(refuse(format!(
+                "locked Rust spec file(s) failed clippy lint check (`{cmd}`): fix clippy warnings in the spec test(s), commit, and lock again. Diagnostics:\n{diag_text}"
+            )));
+        }
+        if code != Some(0) {
+            let code_label = format_exit_code(code);
+            let tail = tail_output_bytes(&full_output, OUTPUT_TAIL_BYTES);
+            return Err(refuse(format!(
+                "locked Rust spec file(s) failed clippy compilation check (`{cmd}`, exit {code_label}): fix compilation errors, commit, and lock again. Output tail:\n{tail}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Refuses a spec lock unless, in the author's `workspace` at exactly `commit` with nothing
-/// uncommitted or untracked, `build_command` (if any) succeeds and `test_command` fails: tests
-/// that pass before anything is implemented prove nothing. The workspace must still be at
-/// `commit` and untouched after the commands. A spec without `test_command` passes unchecked.
+/// uncommitted or untracked, locked Rust tests pass `rustfmt` and `cargo clippy`, `build_command`
+/// (if any) succeeds, and `test_command` fails: tests that pass before anything is implemented
+/// prove nothing. After the commands run, `HEAD` and tracked files must remain unchanged (untracked
+/// build output artifacts like `.build/` or `target/` created during the build are tolerated). A
+/// spec without `test_command` passes unchecked.
 pub(super) fn check_spec_fails_against_outlines(
     actor: &MemberName,
     repo_root: &Path,
@@ -1965,7 +2348,7 @@ pub(super) fn check_spec_fails_against_outlines(
         })
     };
     let where_ = workspace.display();
-    let at_commit_and_pristine = |after: &str| -> Result<(), BrokerError> {
+    let check_head = |after: &str| -> Result<(), BrokerError> {
         let head = git::head_sha(workspace).map_err(|e| {
             refuse(format!(
                 "cannot read the spec author's workspace {where_} ({e}); the spec's tests run there at lock"
@@ -1976,18 +2359,28 @@ pub(super) fn check_spec_fails_against_outlines(
                 "the spec author's workspace {where_} is at {head}, not {commit}{after}; lock at its HEAD, or check out {commit} there first"
             )));
         }
-        // An author on the main checkout has the untracked run directory `.swarm/`; a worktree
-        // has the harness's cache links. Ignored files (`target/`) are not listed.
-        let mut skip = worktree_cache::warmer_links(repo_root, workspace);
-        skip.push(".swarm");
-        if !git::is_worktree_pristine(workspace, &skip)? {
-            return Err(refuse(format!(
-                "the spec author's workspace {where_} has uncommitted or untracked files{after}; commit the spec and outlines (tests included), then lock at the new commit"
-            )));
-        }
         Ok(())
     };
-    at_commit_and_pristine("")?;
+    // An author on the main checkout has the untracked run directory `.swarm/`; a worktree
+    // has the harness's cache links. Ignored files (`target/`) are not listed.
+    let mut skip = worktree_cache::warmer_links(repo_root, workspace);
+    skip.push(".swarm");
+
+    // 1. Pre-lock cleanliness: refuse ANY uncommitted or untracked file before build/lint runs.
+    check_head("")?;
+    if !git::is_worktree_pristine(workspace, &skip)? {
+        return Err(refuse(format!(
+            "the spec author's workspace {where_} has uncommitted or untracked files; commit the spec and outlines (tests included), then lock at the new commit"
+        )));
+    }
+
+    // 2. Pre-lock rustfmt check on locked Rust test files inside Cargo crates.
+    let locked_rust_files = locked_cargo_rust_files(workspace, &spec.locked_paths);
+    if !locked_rust_files.is_empty() {
+        check_locked_rust_fmt(workspace, &locked_rust_files, cache, limit, &refuse)?;
+    }
+
+    // 3. Build check (if configured).
     let run = |command: &str| run_spec_command(command, workspace, cache, limit).map_err(refuse);
     if let Some(build) = spec.build_command.as_deref() {
         let (code, tail) = run(build)?;
@@ -2007,6 +2400,13 @@ pub(super) fn check_spec_fails_against_outlines(
             }
         }
     }
+
+    // 4. Pre-lock clippy check on locked Rust test targets (after build_command warms artifacts).
+    if !locked_rust_files.is_empty() {
+        check_locked_rust_clippy(workspace, &locked_rust_files, cache, limit, &refuse)?;
+    }
+
+    // 5. Verify spec tests fail against outlines (never lock a hollow spec).
     let (code, tail) = run(test_command)?;
     match classify_command_outcome(code, &tail) {
         SpecCommandOutcome::Passed => {
@@ -2022,8 +2422,26 @@ pub(super) fn check_spec_fails_against_outlines(
         }
         SpecCommandOutcome::TestFailed => {}
     }
-    // A result only counts for `commit` if nothing moved or wrote tracked files meanwhile.
-    at_commit_and_pristine(" after the spec's commands ran")
+
+    // 6. Post-command integrity check: HEAD and tracked files must be untouched, while untracked
+    //    build output artifacts (e.g. `ios/.build/`, `target/`) created by the build are tolerated.
+    check_head(" after the spec's commands ran")?;
+    if !git::is_working_tree_clean(workspace)? {
+        return Err(refuse(format!(
+            "the spec author's workspace {where_} has modified tracked files after the spec's commands ran; spec commands must not mutate tracked files during lock"
+        )));
+    }
+    let unexpected_untracked: Vec<String> = git::uncommitted_paths(workspace, &skip)?
+        .into_iter()
+        .filter(|p| !is_build_artifact_path(p))
+        .collect();
+    if !unexpected_untracked.is_empty() {
+        return Err(refuse(format!(
+            "the spec author's workspace {where_} has uncommitted or untracked files after the spec's commands ran ({}); commit or clean them, then lock again",
+            some_of(&unexpected_untracked)
+        )));
+    }
+    Ok(())
 }
 
 /// Refuses a Layer 1 pass unless, in `target`'s `workspace`, the spec's `build_command` (if any)
@@ -2363,5 +2781,234 @@ mod gate_cache_tests {
             "removing uncommitted .swarm/formal file must immediately clear formal_verification_required: {:?}",
             gate_clean_again.blockers
         );
+    }
+
+    #[test]
+    fn role_aware_premature_park_ignores_scout_done_and_unrelated_ticket_channels() {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let run_dir = tmp.path().join("run");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        fs::create_dir_all(&run_dir).expect("mkdir run");
+        git_cmd(&repo, &["init", "-q"]);
+        git_cmd(&repo, &["config", "core.autocrlf", "false"]);
+        git_cmd(&repo, &["config", "core.eol", "lf"]);
+        fs::write(repo.join("lib.rs"), "pub fn v() -> u32 { 1 }\n").expect("write lib.rs");
+        git_cmd(&repo, &["add", "."]);
+        git_cmd(&repo, &["commit", "-q", "-m", "initial"]);
+
+        let (broker, _) = SwarmBroker::open_in_memory(repo, run_dir).expect("open_in_memory");
+        broker
+            .set_inherit_workspace_consent(true)
+            .expect("inherit consent");
+        let coord = MemberName::coordinator();
+        let add = |name: &str, role: RoleId, ch: &str| {
+            broker
+                .add_worker(
+                    &coord,
+                    AddWorkerParams {
+                        name: name.to_owned(),
+                        role,
+                        brief: format!("Assignment for {name}"),
+                        model: None,
+                        workspace: WorkspaceMode::Inherit,
+                        channels: vec![ch.to_owned()],
+                        fork: None,
+                        owned_paths: Vec::new(),
+                    },
+                )
+                .expect("add worker")
+                .name
+        };
+
+        let scout = add("scout-1", RoleId::Scout, "main");
+        let builder_t1 = add("builder-t1", RoleId::Builder, "t1-alpha");
+        let rev_t2 = add("rev-t2", RoleId::Reviewer, "t2-beta");
+
+        // A scout `[done]` and an unrelated `#t1-alpha` builder `[done]` must NOT trigger a false
+        // premature-park continuation on `#t2-beta`'s reviewer.
+        broker
+            .post_message(&scout, Some("main"), "@coordinator [done] mapped files")
+            .expect("scout done");
+        broker
+            .post_message(
+                &builder_t1,
+                Some("t1-alpha"),
+                "@coordinator [done] T1 built",
+            )
+            .expect("builder-t1 done");
+
+        let before = broker.latest_seq().expect("latest seq");
+        broker
+            .post_message(&rev_t2, Some("t2-beta"), "[fyi] standing by for T2")
+            .expect("rev-t2 fyi");
+        assert_eq!(
+            broker.diagnose_premature_park(&rev_t2, before, true),
+            None,
+            "scout [done] and unrelated ticket channel [done] must not wake T2 reviewer"
+        );
+
+        // Once a builder posts `[done]` on `#t2-beta`, a progress-only `[fyi]` park DOES trigger.
+        let builder_t2 = add("builder-t2", RoleId::Builder, "t2-beta");
+        broker
+            .post_message(
+                &builder_t2,
+                Some("t2-beta"),
+                "@rev-t2 [done] T2 ready for review",
+            )
+            .expect("builder-t2 done");
+        let before_review = broker.latest_seq().expect("latest seq");
+        broker
+            .post_message(&rev_t2, Some("t2-beta"), "[fyi] starting review")
+            .expect("rev-t2 fyi");
+        assert_eq!(
+            broker.diagnose_premature_park(&rev_t2, before_review, true),
+            Some(super::PrematureParkReason::ProgressFyiOnly)
+        );
+    }
+
+    fn init_outline_warning_crate(repo: &Path) {
+        fs::create_dir_all(repo.join("src")).expect("mkdir src");
+        fs::write(repo.join(".gitignore"), "target/\n").expect("write .gitignore");
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname = \"pdd_outline_warn_fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .expect("write Cargo.toml");
+        // Outline with unused params (`a`, `b`) AND a pre-existing clippy warning (`v.len() == 0`)
+        // in `src/lib.rs` (outside locked files).
+        fs::write(
+            repo.join("src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 {\n    let v: Vec<i32> = Vec::new();\n    let _ = v.len() == 0;\n    todo!(\"outline\")\n}\n",
+        )
+        .expect("write src/lib.rs");
+        let lock_out = Command::new("cargo")
+            .arg("generate-lockfile")
+            .current_dir(repo)
+            .output()
+            .expect("cargo generate-lockfile");
+        assert!(
+            lock_out.status.success(),
+            "cargo generate-lockfile failed: {}",
+            String::from_utf8_lossy(&lock_out.stderr)
+        );
+        git_cmd(repo, &["init", "-q", "-b", "main"]);
+        git_cmd(repo, &["config", "core.autocrlf", "false"]);
+        git_cmd(repo, &["config", "core.eol", "lf"]);
+        git_cmd(repo, &["add", "-A"]);
+        git_cmd(repo, &["commit", "-q", "-m", "initial outline crate"]);
+    }
+
+    #[test]
+    fn lock_spec_clippy_ignores_warnings_outside_locked_files_and_catches_locked_defects() {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path().join("crate-repo");
+        let run_dir = tmp.path().join("run");
+        fs::create_dir_all(&run_dir).expect("mkdir run");
+        init_outline_warning_crate(&repo);
+
+        let (broker, _) =
+            SwarmBroker::open_in_memory(repo.clone(), run_dir).expect("open_in_memory");
+        broker
+            .set_proof_tier(crate::core::types::ProofTier::Standard)
+            .expect("set tier");
+        let coord = MemberName::coordinator();
+        let add = |name: &str, role: RoleId, workspace: WorkspaceMode| {
+            broker
+                .add_worker(
+                    &coord,
+                    AddWorkerParams {
+                        name: name.to_owned(),
+                        role,
+                        brief: format!("Brief for {name}"),
+                        model: None,
+                        workspace,
+                        channels: vec!["main".to_owned()],
+                        fork: None,
+                        owned_paths: Vec::new(),
+                    },
+                )
+                .expect("add worker")
+                .workspace_path
+        };
+        let spec_wt_str = add("spec-1", RoleId::SpecAuthor, WorkspaceMode::Share);
+        let spec_wt = Path::new(&spec_wt_str);
+        add("rev-1", RoleId::Reviewer, WorkspaceMode::Inherit);
+        let spec_author = MemberName::parse_any("spec-1").expect("spec-1");
+        let reviewer = MemberName::parse_any("rev-1").expect("rev-1");
+
+        let submit_and_lock = |spec_id: &str, body: &str| {
+            fs::create_dir_all(spec_wt.join("tests")).expect("mkdir spec tests");
+            fs::write(spec_wt.join("tests/pdd_outline_clean.rs"), body).expect("write test");
+            git_cmd(spec_wt, &["add", "-A"]);
+            git_cmd(spec_wt, &["commit", "-q", "-m", spec_id]);
+            let sha = git::head_sha(spec_wt).expect("sha");
+            broker
+                .submit_pdd_spec(
+                    &spec_author,
+                    spec_id.to_owned(),
+                    vec!["add sums ints".to_owned()],
+                    vec!["tests/pdd_outline_clean.rs".to_owned()],
+                    Some(crate::core::types::ProofTier::Standard),
+                    Some("cargo test --test pdd_outline_clean".to_owned()),
+                    Some("cargo test --test pdd_outline_clean --no-run".to_owned()),
+                )
+                .expect("submit");
+            broker
+                .approve_invariants_as_member(&reviewer, spec_id)
+                .expect("approve");
+            (
+                sha.clone(),
+                broker.lock_pdd_spec(&coord, spec_id, Some(sha)),
+            )
+        };
+
+        // 1) Clean locked test against stub outline with unused params + lib clippy warning MUST lock.
+        let (clean_sha, clean_res) = submit_and_lock(
+            "outline-clean",
+            "#[test]\nfn fails_against_outline() {\n    assert_eq!(pdd_outline_warn_fixture::add(1, 2), 3);\n}\n",
+        );
+        let locked = clean_res
+            .expect("clean locked test with stub outline warnings in src/lib.rs must lock");
+        assert_eq!(locked.locked_commit.as_deref(), Some(clean_sha.as_str()));
+
+        // 2) Clippy warning inside the locked test file itself MUST still be refused.
+        let (_, bad_res) = submit_and_lock(
+            "outline-bad-test",
+            "#[test]\nfn fails_against_outline() {\n    let xs: Vec<i32> = Vec::new();\n    assert!(xs.len() == 0);\n    assert_eq!(pdd_outline_warn_fixture::add(1, 2), 3);\n}\n",
+        );
+        let err = bad_res.expect_err("clippy warning inside locked test must still be refused");
+        let msg = err.to_string().to_ascii_lowercase();
+        assert!(
+            msg.contains("clippy") && msg.contains("pdd_outline_clean.rs"),
+            "expected locked-file clippy diagnostic, got: {err}"
+        );
+    }
+
+    #[test]
+    fn clippy_diagnostic_filter_and_missing_tool_detection_handle_edge_cases() {
+        let sample = "\
+src/lib.rs:1:12: warning: unused variable: `a`\n\
+src/lib.rs:3:13: warning: length comparison to zero\n\
+tests/pdd_demo.rs:5:1: note: related note\n\
+tests\\pdd_demo.rs:4:13: warning: length comparison to zero\n";
+        let hits = super::clippy_locked_file_diagnostics(sample, &["tests/pdd_demo.rs".to_owned()]);
+        assert_eq!(hits.len(), 1, "only warning/error in locked file: {hits:?}");
+        assert!(hits[0].contains("length comparison to zero"));
+        assert!(super::is_missing_rust_lint_tool(
+            "clippy",
+            Some(101),
+            "error: no such command: `clippy`"
+        ));
+        assert!(super::is_missing_rust_lint_tool(
+            "rustfmt",
+            Some(127),
+            "sh: rustfmt: command not found"
+        ));
+        assert!(!super::is_missing_rust_lint_tool(
+            "rustfmt",
+            Some(1),
+            "Diff in tests/pdd_demo.rs"
+        ));
     }
 }
