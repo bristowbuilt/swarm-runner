@@ -486,6 +486,23 @@ impl SwarmBroker {
         Ok((spec, proof))
     }
 
+    /// As [`Self::run_spec_tests`], with an explicit `force` bypass for clean-commit spec-test
+    /// caching keyed on `(spec_id, commit_sha, test_cmd_sig)`.
+    #[allow(
+        clippy::todo,
+        reason = "PDD spec outline; builder implements clean-commit run_spec_tests cache with force bypass"
+    )]
+    pub fn run_spec_tests_with_options(
+        &self,
+        _actor: &MemberName,
+        _spec_id: &str,
+        _member: Option<&MemberName>,
+        _mutation_kill_rate_pct: Option<u8>,
+        _force: bool,
+    ) -> Result<(PddSpec, ProofRecord), BrokerError> {
+        todo!("Ticket 02: implement clean-commit run_spec_tests cache with force bypass")
+    }
+
     /// Thin compatibility shim for legacy `pdd{action:"record_verification"}` callers.
     pub fn record_pdd_verification(
         &self,
