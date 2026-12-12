@@ -1294,8 +1294,10 @@ pub fn select_whole_run_reviewer(
         })
     };
 
-    // Ordered configured candidates: reviewer role first, then defaults, then remaining roles,
-    // then configured fallbacks — strictly drawn from `config` and filtered by `healthy_providers`.
+    // Ordered configured candidates: reviewer role first, then defaults, then remaining primary
+    // role targets — strictly drawn from `config` targets resolvable by `configured_target` and
+    // filtered by `healthy_providers`. Other roles' `fallbacks` are excluded because
+    // `configured_target` does not resolve them at spawn/turn time.
     let mut candidates: Vec<&RoleModelTarget> = Vec::new();
     let raw_candidates = config
         .roles
@@ -1308,9 +1310,7 @@ pub fn select_whole_run_reviewer(
                 .iter()
                 .filter(|(k, _)| k.as_str() != "reviewer")
                 .map(|(_, v)| v),
-        )
-        .chain(config.defaults.fallbacks.iter())
-        .chain(config.roles.values().flat_map(|t| t.fallbacks.iter()));
+        );
 
     for cand in raw_candidates {
         if !is_healthy(cand) {
@@ -1360,6 +1360,79 @@ pub fn select_whole_run_reviewer(
         cross_family: false,
         fallback_note: Some(fallback_note),
     })
+}
+
+#[cfg(test)]
+mod whole_run_reviewer_tests {
+    use super::*;
+
+    #[test]
+    fn does_not_pick_cross_family_target_only_in_another_roles_fallbacks() -> Result<(), CoreError>
+    {
+        let opus = RoleModelTarget {
+            driver: "claude".to_owned(),
+            provider: "claude".to_owned(),
+            model: "opus".to_owned(),
+            command: Vec::new(),
+            reasoning_effort: None,
+            billing: None,
+            fallbacks: Vec::new(),
+        };
+        let neon = RoleModelTarget {
+            driver: "acp".to_owned(),
+            provider: "antigravity".to_owned(),
+            model: "neon".to_owned(),
+            command: Vec::new(),
+            reasoning_effort: None,
+            billing: None,
+            fallbacks: Vec::new(),
+        };
+        let builder_with_fallback = RoleModelTarget {
+            driver: "claude".to_owned(),
+            provider: "claude".to_owned(),
+            model: "sonnet".to_owned(),
+            command: Vec::new(),
+            reasoning_effort: None,
+            billing: None,
+            fallbacks: vec![neon],
+        };
+        let mut roles = BTreeMap::new();
+        roles.insert("reviewer".to_owned(), opus.clone());
+        roles.insert("builder".to_owned(), builder_with_fallback);
+        let cfg = ModelsConfig {
+            defaults: opus,
+            roles,
+            failover: FailoverConfig::default(),
+            tools: BTreeMap::new(),
+        };
+
+        let rev_default = cfg.resolve(RoleId::Reviewer);
+        assert!(
+            cfg.configured_target(&rev_default, "neon").is_none(),
+            "precondition: another role's fallback is not resolvable by configured_target"
+        );
+
+        let sel = select_whole_run_reviewer(
+            &cfg,
+            "opus",
+            Some(&[ProviderId::Claude, ProviderId::Antigravity]),
+        )?;
+        assert_eq!(sel.target.provider, "claude");
+        assert_eq!(sel.target.model, "opus");
+        assert!(!sel.cross_family);
+        assert!(sel.fallback_note.is_some());
+        assert_eq!(
+            cfg.configured_target(&rev_default, &sel.target.model)
+                .map(|t| (t.driver.as_str(), t.provider.as_str(), t.model.as_str())),
+            Some((
+                sel.target.driver.as_str(),
+                sel.target.provider.as_str(),
+                sel.target.model.as_str(),
+            )),
+            "selected whole-run reviewer model must always resolve cleanly via configured_target"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]
