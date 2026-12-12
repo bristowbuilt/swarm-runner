@@ -1,13 +1,19 @@
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 
 use crate::adapters::broker::{BrokerError, SwarmBroker};
 use crate::adapters::check_jobs::{CheckJobClaim, CheckJobError, CheckJobGuard};
 use crate::adapters::git;
 use crate::adapters::jigs::{
-    CheckStatus, CheckSuiteReport, OwnershipFence, run_check_suite_with_fence_and_mode,
+    CheckStatus, CheckSuiteReport, JigExecutionPlan, JigStepReport, OwnershipFence,
+    StaticCheckPhase, finalize_check_suite_report, prepare_jig_execution_plan, run_planned_jigs,
+    run_static_check_phase,
+};
+use crate::core::check_cache::{
+    cached_jig_base_compatible, can_read_jig_cache, can_write_jig_cache, jig_cache_key,
+    should_short_circuit_jigs,
 };
 use crate::core::check_mode::CheckMode;
 use crate::core::checks::normalize_rel_path;
@@ -26,22 +32,41 @@ impl From<CheckJobError> for BrokerError {
     }
 }
 
+/// Cached passing jig steps for one `(tree_sha, mode, selected_jigs_sig)` entry, tagged with the
+/// effective `--base <sha>` it was produced against so diff-scoped jigs (`openapi`,
+/// `sql-migrations`, etc.) never falsely reuse a baseless or mismatched-base pass.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedJigEntry {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    produced_base: Option<String>,
+    jig_steps: Vec<JigStepReport>,
+}
+
+/// Cap distinct `produced_base` records stored per `(tree_sha, mode, selected_jigs_sig)` cache key.
+const MAX_CACHED_BASES_PER_TREE: usize = 8;
+
+enum JigPhasePlan {
+    SkipNoJigs,
+    ShortCircuited,
+    Execute(JigExecutionPlan),
+}
+
 pub(crate) struct CheckPlan {
     pub(crate) effective_member: MemberName,
     target_dir: PathBuf,
-    owned_paths: Vec<String>,
-    stored_base_sha: Option<String>,
     eff_base: Option<String>,
-    specs: Vec<PddSpec>,
+    effective_jig_base: Option<String>,
     commit: Option<String>,
-    cache_key: Option<String>,
+    tree_sha: Option<String>,
+    jig_cache_key: Option<String>,
     pub(crate) join_key: Option<String>,
     head: Option<String>,
     credited: CheckMode,
     on_repo_root: bool,
-    run_jigs: bool,
     mode: CheckMode,
     force: bool,
+    static_phase: StaticCheckPhase,
+    jig_phase: JigPhasePlan,
 }
 
 impl SwarmBroker {
@@ -116,12 +141,14 @@ impl SwarmBroker {
         self.run_checks_with_options(actor, base_sha, run_jigs, target_member, mode, false)
     }
 
-    /// Runs static checks + jigs in `fast` or `full` mode.
+    /// Runs live native static checks, ownership fences, and locked-spec verification (<50ms),
+    /// short-circuiting slow jigs whenever static or locked-spec checks fail.
     ///
-    /// When `mode == CheckMode::Full` and `force == false`, a clean git worktree whose current
-    /// `HEAD` commit already passed `full` checks in this run (with identical `run_jigs`, base SHA,
-    /// owned paths, and locked PDD specs) returns the cached passing report immediately instead of
-    /// re-running the entire test suite redundantly.
+    /// When `plan.credited.is_full()` (`mode == Full && run_jigs == true`), the git tree is clean,
+    /// and `force == false`, passing jig executions are cached strictly on
+    /// `(tree_sha, mode, selected_jigs_sig)` with `--base` compatibility, so identical trees
+    /// across `swarm.own` and fast-forward merges reuse verified jig passes while static/fence/spec
+    /// gates always run live.
     ///
     /// Clean-commit (`!force`) checks also coordinate through [`Self::check_jobs`] so synchronous
     /// callers (such as `record_signoff` -> `check_builder_commit`) join an in-flight MCP
@@ -138,8 +165,8 @@ impl SwarmBroker {
         let plan =
             self.prepare_check_plan(actor, base_sha, run_jigs, target_member, mode, force)?;
 
-        if let Some(cached) = self.try_cached_full_pass(actor, &plan) {
-            return Ok(cached);
+        if let Some(resolved) = self.try_cached_full_pass(actor, &plan)? {
+            return Ok(resolved);
         }
 
         let Some(join_key) = plan.join_key.as_deref() else {
@@ -160,8 +187,8 @@ impl SwarmBroker {
         }
     }
 
-    /// Validates caller permissions, resolves the check target and clean-commit metadata once,
-    /// and computes the canonical deduplication `join_key` (or `None` when `force` or dirty tree).
+    /// Validates caller permissions, runs live static/fence/locked-spec checks (<50ms), prepares
+    /// the resolved jig plan + script-content signature, and computes cache and dedup keys.
     pub(crate) fn prepare_check_plan(
         &self,
         actor: &MemberName,
@@ -174,34 +201,63 @@ impl SwarmBroker {
         self.resolve_check_plan(actor, base_sha, run_jigs, target_member, mode, force)
     }
 
-    /// Returns a cached clean-commit full-check pass for `plan` when eligible (`mode == Full`,
-    /// `!force`), recording proof attribution for `actor`.
+    /// Fast-resolves a prepared [`CheckPlan`] without spawning jigs when:
+    /// 1. Live static or locked-spec checks already failed (fail-fast short-circuit),
+    /// 2. `run_jigs == false` (no jigs requested), or
+    /// 3. A compatible passing jig execution is cached for `(tree_sha, mode, selected_jigs_sig)`.
+    ///
+    /// Live static/fence/locked-spec results from `plan.static_phase` are always preserved, and
+    /// proof attribution is recorded for `actor`.
     pub(crate) fn try_cached_full_pass(
         &self,
         actor: &MemberName,
         plan: &CheckPlan,
-    ) -> Option<CheckSuiteReport> {
-        if !plan.mode.is_full() || plan.force {
-            return None;
+    ) -> Result<Option<CheckSuiteReport>, BrokerError> {
+        if !matches!(plan.jig_phase, JigPhasePlan::Execute(_)) {
+            self.ensure_head_unchanged(plan)?;
+            let report =
+                finalize_check_suite_report(plan.static_phase.clone(), plan.mode, Vec::new());
+            let passed = report.status == CheckStatus::Pass;
+            let still_clean =
+                plan.commit.is_some() && self.clean_commit(&plan.target_dir) == plan.commit;
+            self.record_check_outcome(
+                actor,
+                passed,
+                plan.head.as_deref(),
+                plan.credited,
+                still_clean,
+                plan.on_repo_root,
+            );
+            return Ok(Some(report));
         }
-        let cached = plan
-            .cache_key
+
+        if !can_read_jig_cache(plan.credited, plan.tree_sha.is_some(), plan.force) {
+            return Ok(None);
+        }
+        let Some(cached_jigs) = plan
+            .jig_cache_key
             .as_deref()
-            .and_then(|k| self.cached_full_pass(k))?;
+            .and_then(|key| self.cached_jig_steps(key, plan.effective_jig_base.as_deref()))
+        else {
+            return Ok(None);
+        };
+        self.ensure_head_unchanged(plan)?;
+        let report = finalize_check_suite_report(plan.static_phase.clone(), plan.mode, cached_jigs);
+        let passed = report.status == CheckStatus::Pass;
         self.record_cached_check_outcome_if_changed(
             actor,
-            true,
+            passed,
             plan.head.as_deref(),
             plan.credited,
             true,
             plan.on_repo_root,
         );
-        Some(cached)
+        Ok(Some(report))
     }
 
     /// Executes a previously prepared [`CheckPlan`] under an owned [`CheckJobGuard`], re-checking
-    /// the clean-commit SQLite cache after claiming `Started`, crediting both `actor` and any
-    /// joined callers via [`Self::record_joined_check_outcome`], and finalizing `guard`.
+    /// the clean-tree jig cache after claiming `Started`, crediting both `actor` and any joined
+    /// callers via [`Self::record_joined_check_outcome`], and finalizing `guard`.
     pub(crate) fn execute_check_plan_with_guard(
         &self,
         actor: &MemberName,
@@ -211,26 +267,31 @@ impl SwarmBroker {
         self.execute_check_plan_inner(actor, plan, Some(guard))
     }
 
-    fn complete_from_cached_full_pass(
+    fn complete_from_cached_jig_pass(
         &self,
         actor: &MemberName,
         plan: &CheckPlan,
         guard: &mut Option<CheckJobGuard>,
     ) -> Option<CheckSuiteReport> {
-        if guard.is_none() || !plan.mode.is_full() || plan.force {
+        if guard.is_none()
+            || !matches!(plan.jig_phase, JigPhasePlan::Execute(_))
+            || !can_read_jig_cache(plan.credited, plan.tree_sha.is_some(), plan.force)
+        {
             return None;
         }
-        let cached = plan
-            .cache_key
+        let cached_jigs = plan
+            .jig_cache_key
             .as_deref()
-            .and_then(|k| self.cached_full_pass(k))?;
+            .and_then(|key| self.cached_jig_steps(key, plan.effective_jig_base.as_deref()))?;
+        let report = finalize_check_suite_report(plan.static_phase.clone(), plan.mode, cached_jigs);
+        let passed = report.status == CheckStatus::Pass;
         let joined_actors = guard
             .as_mut()
             .map(CheckJobGuard::finish_in_flight)
             .unwrap_or_default();
         self.record_cached_check_outcome_if_changed(
             actor,
-            true,
+            passed,
             plan.head.as_deref(),
             plan.credited,
             true,
@@ -239,7 +300,7 @@ impl SwarmBroker {
         for joined in &joined_actors {
             self.record_joined_check_outcome(
                 joined,
-                true,
+                passed,
                 plan.head.as_deref(),
                 plan.credited,
                 true,
@@ -247,9 +308,19 @@ impl SwarmBroker {
             );
         }
         if let Some(g) = guard.take() {
-            g.complete(Ok(cached.clone()));
+            g.complete(Ok(report.clone()));
         }
-        Some(cached)
+        Some(report)
+    }
+
+    fn ensure_head_unchanged(&self, plan: &CheckPlan) -> Result<(), BrokerError> {
+        let head_after = self.check_head(&plan.target_dir);
+        if head_after != plan.head {
+            return Err(
+                CoreError::InvalidConfig(head_moved_message(plan, head_after.as_deref())).into(),
+            );
+        }
+        Ok(())
     }
 
     fn execute_check_plan_inner(
@@ -258,59 +329,53 @@ impl SwarmBroker {
         plan: &CheckPlan,
         mut guard: Option<CheckJobGuard>,
     ) -> Result<CheckSuiteReport, BrokerError> {
-        // After claiming `Started`, re-check the clean-commit SQLite cache to avoid a TOCTOU
-        // redundant run if another check populated the cache just before `join_or_start`.
-        if let Some(cached) = self.complete_from_cached_full_pass(actor, plan, &mut guard) {
+        // After claiming `Started`, re-check the clean-tree jig cache to avoid a TOCTOU redundant
+        // run if another check populated the cache just before `join_or_start`.
+        if let Some(cached) = self.complete_from_cached_jig_pass(actor, plan, &mut guard) {
             return Ok(cached);
         }
 
-        let report = run_check_suite_with_fence_and_mode(
-            &plan.target_dir,
-            self.project_config(),
-            self.packs(),
-            plan.eff_base.as_deref(),
-            &plan.specs,
-            plan.run_jigs,
-            OwnershipFence {
-                owned_paths: &plan.owned_paths,
-                base_sha: plan.stored_base_sha.as_deref(),
-            },
-            plan.mode,
-        );
+        let executed_jigs = match &plan.jig_phase {
+            JigPhasePlan::Execute(jp) => run_planned_jigs(
+                self.project_config(),
+                self.packs(),
+                plan.eff_base.as_deref(),
+                plan.mode,
+                jp,
+            ),
+            JigPhasePlan::SkipNoJigs | JigPhasePlan::ShortCircuited => Vec::new(),
+        };
+
         let head_after = self.check_head(&plan.target_dir);
         if head_after != plan.head {
             // HEAD moved under the check, so the result is of neither commit: record nothing,
             // and say so, or the caller would wait on a pass that never counts.
-            let short = |sha: &Option<String>| {
-                let sha = sha.as_deref().unwrap_or("?");
-                sha.get(..8).unwrap_or(sha).to_owned()
-            };
-            let msg = format!(
-                "the commit in {} changed from {} to {} while the check ran, so its result was not recorded; run the check again once nothing is committing there",
-                plan.target_dir.display(),
-                short(&plan.head),
-                short(&head_after)
-            );
+            let msg = head_moved_message(plan, head_after.as_deref());
             if let Some(g) = guard {
                 g.complete(Err(CheckJobError::InvalidConfig(msg.clone())));
             }
             return Err(CoreError::InvalidConfig(msg).into());
         }
+
+        let jigs_passed = executed_jigs.iter().all(|s| s.status == CheckStatus::Pass);
+        let report = finalize_check_suite_report(
+            plan.static_phase.clone(),
+            plan.mode,
+            executed_jigs.clone(),
+        );
         let passed = report.status == CheckStatus::Pass;
         let still_clean =
             plan.commit.is_some() && self.clean_commit(&plan.target_dir) == plan.commit;
-        // Persist the clean-commit SQLite cache BEFORE clearing `in_flight` so any caller
-        // arriving right after `finish_in_flight()` immediately observes the cached pass
-        // instead of claiming `Started` on a cache miss and spawning a duplicate build.
-        if passed
-            && plan.mode.is_full()
-            && still_clean
-            && let Some(key) = &plan.cache_key
-            && let Ok(encoded) = serde_json::to_string(&report)
-            && let Ok(store_guard) = self.lock_store()
+
+        // Persist the clean-tree jig cache BEFORE clearing `in_flight` so any caller arriving
+        // right after `finish_in_flight()` immediately observes the cached jig pass instead of
+        // claiming `Started` on a cache miss and spawning a duplicate build.
+        if can_write_jig_cache(plan.credited, still_clean, jigs_passed && passed)
+            && let Some(key) = &plan.jig_cache_key
         {
-            let _ = store_guard.set_meta(key, &encoded);
+            self.store_cached_jig_steps(key, plan.effective_jig_base.as_deref(), &executed_jigs);
         }
+
         let joined_actors = guard
             .as_mut()
             .map(CheckJobGuard::finish_in_flight)
@@ -411,45 +476,94 @@ impl SwarmBroker {
         // A result is credited to a commit (cached, and counted by the gate whatever workspace
         // ran it) only when the tree was exactly that commit from the check's start to its end.
         let commit = self.clean_commit(&target_dir);
-        let cache_key = commit.as_deref().map(|commit| {
-            full_check_cache_key(
-                commit,
-                run_jigs,
-                eff_base.as_deref(),
-                fallback_base,
-                &owned_paths,
-                &specs,
-            )
-        });
-        let join_key = if force {
-            None
-        } else if let (Some(_), Some(key)) = (&commit, &cache_key) {
-            Some(serde_json::to_string(&(&target_dir, mode.as_str(), key))?)
-        } else {
-            None
-        };
         let head = commit.clone().or_else(|| self.check_head(&target_dir));
         // A check that skipped the project's own checks is not a full check for the gate,
         // whatever mode it was asked for.
         let credited = if run_jigs { mode } else { CheckMode::Fast };
         let on_repo_root = target_dir == self.repo_root();
 
+        // Native static checks, ownership fences, and locked-spec verification ALWAYS run live.
+        let static_phase = run_static_check_phase(
+            &target_dir,
+            self.project_config(),
+            eff_base.as_deref(),
+            &specs,
+            OwnershipFence {
+                owned_paths: &owned_paths,
+                base_sha: stored_base_sha.as_deref(),
+            },
+        );
+        let short_circuited = should_short_circuit_jigs(
+            static_phase.static_findings.len(),
+            static_phase.locked_spec_violations.len(),
+            false,
+        );
+
+        let (jig_phase, tree_sha, effective_jig_base, jig_cache_key, join_key) = if !run_jigs {
+            (JigPhasePlan::SkipNoJigs, None, None, None, None)
+        } else if short_circuited {
+            (JigPhasePlan::ShortCircuited, None, None, None, None)
+        } else {
+            let jp = prepare_jig_execution_plan(
+                &target_dir,
+                self.project_config(),
+                self.packs(),
+                static_phase.diff_changed.as_deref(),
+            );
+            let tree = commit
+                .as_deref()
+                .and_then(|c| git::tree_sha(&target_dir, c).ok());
+            // When `--base <sha>` points at the exact same tree as HEAD (e.g., an empty commit
+            // atop a fast-forwarded branch), `git diff <base> HEAD` is empty, so its effective
+            // diff base is `None` (no diff against base).
+            let eff_jig_base = match (eff_base.as_deref(), tree.as_deref()) {
+                (Some(base), Some(head_tree))
+                    if git::tree_sha(&target_dir, base).ok().as_deref() == Some(head_tree) =>
+                {
+                    None
+                }
+                (Some(base), _) => Some(base.to_owned()),
+                (None, _) => None,
+            };
+            let jkey = tree
+                .as_deref()
+                .map(|t| jig_cache_key(t, mode, &jp.selected_jigs_sig));
+            let join = if force {
+                None
+            } else if let (Some(commit_sha), Some(key)) = (&commit, &jkey) {
+                Some(serde_json::to_string(&(
+                    &target_dir,
+                    commit_sha,
+                    mode.as_str(),
+                    run_jigs,
+                    key,
+                    &eff_base,
+                    &fallback_base,
+                    &owned_paths,
+                    specs_signature(&specs),
+                ))?)
+            } else {
+                None
+            };
+            (JigPhasePlan::Execute(jp), tree, eff_jig_base, jkey, join)
+        };
+
         Ok(CheckPlan {
             effective_member,
             target_dir,
-            owned_paths,
-            stored_base_sha,
             eff_base,
-            specs,
+            effective_jig_base,
             commit,
-            cache_key,
+            tree_sha,
+            jig_cache_key,
             join_key,
             head,
             credited,
             on_repo_root,
-            run_jigs,
             mode,
             force,
+            static_phase,
+            jig_phase,
         })
     }
 
@@ -534,17 +648,64 @@ impl SwarmBroker {
     /// `node_modules/.bin`). A worker has a shell, so its own worktree cannot be made to vouch
     /// for it; the independent reviewer reading the diff is that defence. Check a clean export
     /// of the commit in a directory the worker cannot write if that ever has to hold.
-    fn clean_commit(&self, dir: &Path) -> Option<String> {
-        let clean = git::is_git_repo(dir)
-            && is_clean_ignoring_swarm(dir)
+    pub(super) fn clean_commit(&self, dir: &Path) -> Option<String> {
+        let probe = git::probe_repo_status(dir).ok()?;
+        let head = probe.head_sha?;
+        let clean_outside_swarm = probe
+            .working_tree_files
+            .iter()
+            .all(|path| path == ".swarm" || path.starts_with(".swarm/"));
+        let clean = clean_outside_swarm
             && (dir == self.repo_root() || !git::has_uncommitted_under(dir, JIG_OVERRIDES));
-        clean.then(|| git::head_sha(dir).ok()).flatten()
+        clean.then_some(head)
     }
 
-    fn cached_full_pass(&self, cache_key: &str) -> Option<CheckSuiteReport> {
+    fn cached_jig_steps(
+        &self,
+        cache_key: &str,
+        requested_base: Option<&str>,
+    ) -> Option<Vec<JigStepReport>> {
         let raw = self.lock_store().ok()?.get_meta(cache_key).ok()??;
-        let report: CheckSuiteReport = serde_json::from_str(&raw).ok()?;
-        (report.status == CheckStatus::Pass).then_some(report)
+        let entries: Vec<CachedJigEntry> = serde_json::from_str(&raw).ok()?;
+        entries
+            .into_iter()
+            .find(|entry| {
+                cached_jig_base_compatible(entry.produced_base.as_deref(), requested_base)
+                    && entry
+                        .jig_steps
+                        .iter()
+                        .all(|s| s.status == CheckStatus::Pass)
+            })
+            .map(|entry| entry.jig_steps)
+    }
+
+    fn store_cached_jig_steps(
+        &self,
+        cache_key: &str,
+        produced_base: Option<&str>,
+        jig_steps: &[JigStepReport],
+    ) {
+        let Ok(store_guard) = self.lock_store() else {
+            return;
+        };
+        let mut entries: Vec<CachedJigEntry> = store_guard
+            .get_meta(cache_key)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        entries.retain(|e| e.produced_base.as_deref() != produced_base);
+        entries.push(CachedJigEntry {
+            produced_base: produced_base.map(ToOwned::to_owned),
+            jig_steps: jig_steps.to_vec(),
+        });
+        if entries.len() > MAX_CACHED_BASES_PER_TREE {
+            let excess = entries.len() - MAX_CACHED_BASES_PER_TREE;
+            entries.drain(..excess);
+        }
+        if let Ok(encoded) = serde_json::to_string(&entries) {
+            let _ = store_guard.set_meta(cache_key, &encoded);
+        }
     }
 
     fn resolve_check_target(
@@ -570,6 +731,30 @@ impl SwarmBroker {
         };
         Ok((target, member_rec.owned_paths, worker_base.or(run_base)))
     }
+}
+
+fn head_moved_message(plan: &CheckPlan, head_after: Option<&str>) -> String {
+    let short = |sha: Option<&str>| {
+        let sha = sha.unwrap_or("?");
+        sha.get(..8).unwrap_or(sha).to_owned()
+    };
+    format!(
+        "the commit in {} changed from {} to {} while the check ran, so its result was not recorded; run the check again once nothing is committing there",
+        plan.target_dir.display(),
+        short(plan.head.as_deref()),
+        short(head_after)
+    )
+}
+
+fn specs_signature(specs: &[PddSpec]) -> String {
+    specs
+        .iter()
+        .map(|s| {
+            let locked = s.locked_commit.as_deref().unwrap_or("");
+            format!("{}:{locked}:{}", s.spec_id, s.locked_paths.join(","))
+        })
+        .collect::<Vec<_>>()
+        .join("|")
 }
 
 fn authorize_cross_member_check(
@@ -609,48 +794,6 @@ fn authorize_cross_member_check(
 /// Where a workspace may override a jig's check script.
 pub(super) const JIG_OVERRIDES: &str = ".swarm/jigs";
 
-/// `fence_base` is the base the `owned_paths` fence diffs against, when there is a fence.
-fn full_check_cache_key(
-    commit: &str,
-    run_jigs: bool,
-    base_sha: Option<&str>,
-    fence_base: Option<&str>,
-    owned_paths: &[String],
-    specs: &[PddSpec],
-) -> String {
-    let specs_sig: String = specs
-        .iter()
-        .map(|s| {
-            let locked = s.locked_commit.as_deref().unwrap_or("");
-            format!("{}:{locked}:{}", s.spec_id, s.locked_paths.join(","))
-        })
-        .collect::<Vec<_>>()
-        .join("|");
-    format!(
-        "full_check_cache:{commit}:{run_jigs}:{}:{}:{}:{specs_sig}",
-        base_sha.unwrap_or(""),
-        fence_base.unwrap_or(""),
-        owned_paths.join(","),
-    )
-}
-
-fn is_clean_ignoring_swarm(target_dir: &Path) -> bool {
-    let Ok(out) = Command::new("git")
-        .args(["status", "--porcelain", "--untracked-files=normal"])
-        .current_dir(target_dir)
-        .output()
-    else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
-    }
-    String::from_utf8_lossy(&out.stdout).lines().all(|line| {
-        let path = line.get(3..).unwrap_or("").trim();
-        path.is_empty() || path == ".swarm" || path.starts_with(".swarm/")
-    })
-}
-
 /// A builder's check holds only the specs assigned to it (or to nobody): another ticket's locked
 /// spec is not on that builder's branch, so checking it there always reports it changed.
 /// A member no spec is assigned to (the coordinator at the root) keeps every spec.
@@ -667,7 +810,7 @@ fn specs_for_member(specs: Vec<PddSpec>, member: &MemberName) -> Vec<PddSpec> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "unit tests")]
 mod tests {
-    use super::{full_check_cache_key, specs_for_member};
+    use super::specs_for_member;
     use crate::core::pdd::PddSpec;
     use crate::core::types::{MemberName, ProofTier};
 
@@ -706,14 +849,5 @@ mod tests {
             ids(specs_for_member(specs(), &MemberName::coordinator())),
             ["t1", "t2", "shared"]
         );
-    }
-
-    #[test]
-    fn a_saved_pass_is_not_shared_across_fences_with_different_bases() {
-        let owned = vec!["a.txt".to_owned()];
-        let key =
-            |fence_base| full_check_cache_key("c1", true, Some("c0"), fence_base, &owned, &[]);
-        assert_ne!(key(Some("c0")), key(Some("c1")));
-        assert_eq!(key(Some("c0")), key(Some("c0")));
     }
 }

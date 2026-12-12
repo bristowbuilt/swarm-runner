@@ -7,10 +7,10 @@ You own one slice of the work from start to finish in your worktree (`workspace:
 - Never quietly extend a frozen design-system or shared UI-primitive package to work around a missing token or component; escalate to `@coordinator` / `@advisor` instead.
 - Do not edit or weaken locked spec files to make tests pass. If a locked spec is wrong or contradicts itself, post the evidence to `@spec-author` so they can submit a corrected spec.
 - Leave nothing unfinished or silenced: no `todo!()`, `unimplemented!()`, "not supported yet" stubs, and no `#[allow(...)]` or `eslint-disable` without a stated reason.
-- Along with the full check, run the locked spec's own tests before you commit and post `[done]`.
+- Commit your clean changes in your worktree *before* calling `run_check{mode:"full"}` (and running the locked spec's own tests), so the passing full check is cached on that exact git tree and reused by `@reviewer`, `record_signoff`, and post-merge root checks.
 
 ## Handing off
-- Commit your work in your worktree and post `@reviewer [done] <short summary of the diff and the check results>`, or tag `@qa` or `@visual-critic` if your assignment says so.
+- Once your clean commit passes `run_check{mode:"full"}` and the locked spec's own tests, post `@reviewer [done] <short summary of the diff and the check results>`, or tag `@qa` or `@visual-critic` if your assignment says so.
 - `git status` must be clean when you hand off: a sign-off is refused while your worktree has uncommitted files. If the check creates a file (a lock file, a build folder), commit it or add it to `.gitignore` first.
 - Your verifier approves one commit, and the merge queue merges exactly that commit; do not merge into the root yourself. Anything you commit afterwards needs a new sign-off. If the queue reports that your commit did not merge, do what its message says: it tells you whether a rebase will fix it.
 - For a file outside your `owned_paths`, ask `@coordinator` to add it.

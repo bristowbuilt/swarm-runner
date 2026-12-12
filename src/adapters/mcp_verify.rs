@@ -46,8 +46,20 @@ pub(super) fn handle_verify_tool(
                 None => None,
             };
             let mutation_kill_rate_pct = super::mcp_qa::parse_mutation_kill_rate_pct(args)?;
+            let force = match args.get("force") {
+                None | Some(Value::Null) => false,
+                Some(v) => v
+                    .as_bool()
+                    .ok_or_else(|| "'force' must be a boolean".to_owned())?,
+            };
             let (spec, proof) = super::off_the_async_threads(|| {
-                broker.run_spec_tests(actor, &spec_id, member.as_ref(), mutation_kill_rate_pct)
+                broker.run_spec_tests_with_options(
+                    actor,
+                    &spec_id,
+                    member.as_ref(),
+                    mutation_kill_rate_pct,
+                    force,
+                )
             })
             .map_err(|e| e.to_string())?;
             Ok(json!({
@@ -106,6 +118,10 @@ pub(super) fn verify_tool_descriptor() -> Value {
                     "minimum": 0,
                     "maximum": 100,
                     "description": "run_spec_tests: optional observed mutation kill rate (0..=100) recorded when mutation testing is enabled."
+                },
+                "force": {
+                    "type": "boolean",
+                    "description": "run_spec_tests: bypass clean-commit spec-test cache and re-execute build/test commands from scratch."
                 },
                 "whole_run": {
                     "type": "boolean",
@@ -508,4 +524,150 @@ fn opt_raw_non_empty_str(args: &Value, key: &str) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(ToOwned::to_owned)
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "unit tests assert MCP verify force-bypass contract directly"
+)]
+mod tests {
+    use std::fs;
+    use std::process::Command;
+
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use super::{handle_verify_tool, verify_tool_descriptor};
+    use crate::adapters::broker::{AddWorkerParams, SwarmBroker};
+    use crate::adapters::config::ModelsConfig;
+    use crate::core::types::{MemberName, ProofTier, RoleId, WorkflowMode, WorkspaceMode};
+
+    fn git_in(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("git");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    fn setup_verify_force_fixture() -> (TempDir, SwarmBroker, std::path::PathBuf) {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let run_dir = tmp.path().join("run");
+        let log_file = tmp.path().join("spec.runs");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        fs::create_dir_all(&run_dir).expect("mkdir run");
+        git_in(&repo, &["init", "-q"]);
+        fs::write(repo.join("README.md"), "hi\n").expect("write");
+        git_in(&repo, &["add", "-A"]);
+        git_in(&repo, &["commit", "-q", "-m", "init"]);
+        let c0 = git_in(&repo, &["rev-parse", "HEAD"]);
+
+        let (broker, _tok) =
+            SwarmBroker::open_with_models_config(repo, run_dir, ModelsConfig::default())
+                .expect("broker");
+        broker.set_workflow_mode(WorkflowMode::Standard).unwrap();
+        broker.set_inherit_workspace_consent(true).unwrap();
+        let coord = MemberName::coordinator();
+        let add = |name: &str, role: RoleId, ws: WorkspaceMode| {
+            broker
+                .add_worker(
+                    &coord,
+                    AddWorkerParams {
+                        name: name.to_owned(),
+                        role,
+                        brief: name.to_owned(),
+                        model: None,
+                        workspace: ws,
+                        channels: vec!["main".to_owned()],
+                        fork: None,
+                        owned_paths: Vec::new(),
+                    },
+                )
+                .expect("add")
+                .workspace_path
+        };
+        add("spec-a", RoleId::SpecAuthor, WorkspaceMode::Inherit);
+        let b_ws = add("b1", RoleId::Builder, WorkspaceMode::Share);
+        add("qa1", RoleId::Qa, WorkspaceMode::Inherit);
+        add("rev1", RoleId::Reviewer, WorkspaceMode::Inherit);
+        let spec_a = MemberName::parse_any("spec-a").unwrap();
+        let b1 = MemberName::parse_any("b1").unwrap();
+        let rev1 = MemberName::parse_any("rev1").unwrap();
+
+        let cmd = format!(
+            "echo run >> \"{}\"; test -f ok.flag",
+            log_file.to_string_lossy().replace('\\', "/")
+        );
+        broker
+            .submit_pdd_spec(
+                &spec_a,
+                "s1".to_owned(),
+                vec!["INV".to_owned()],
+                vec!["README.md".to_owned()],
+                Some(ProofTier::Standard),
+                Some(cmd),
+                None,
+            )
+            .unwrap();
+        broker.approve_invariants_as_member(&rev1, "s1").unwrap();
+        broker.assign_pdd_builder(&coord, "s1", &b1).unwrap();
+        broker.lock_pdd_spec(&coord, "s1", Some(c0)).unwrap();
+
+        let b_path = std::path::PathBuf::from(&b_ws);
+        fs::write(b_path.join("ok.flag"), "1\n").unwrap();
+        git_in(&b_path, &["add", "-A"]);
+        git_in(&b_path, &["commit", "-q", "-m", "pass"]);
+        (tmp, broker, log_file)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn verify_schema_exposes_force_and_forwards_to_run_spec_tests() {
+        let schema = verify_tool_descriptor();
+        assert_eq!(
+            schema["inputSchema"]["properties"]["force"]["type"],
+            json!("boolean")
+        );
+
+        let (_tmp, broker, log_file) = setup_verify_force_fixture();
+        let qa1 = MemberName::parse_any("qa1").unwrap();
+        let rev1 = MemberName::parse_any("rev1").unwrap();
+        let count = || fs::read_to_string(&log_file).map_or(0, |s| s.lines().count());
+        let base_runs = count();
+
+        assert!(
+            handle_verify_tool(
+                &broker,
+                &qa1,
+                &json!({"action": "run_spec_tests", "spec_id": "s1", "member": "b1", "force": "yes"})
+            )
+            .is_err()
+        );
+        handle_verify_tool(
+            &broker,
+            &qa1,
+            &json!({"action": "run_spec_tests", "spec_id": "s1", "member": "b1"}),
+        )
+        .expect("first run");
+        assert_eq!(count(), base_runs + 1);
+        handle_verify_tool(
+            &broker,
+            &rev1,
+            &json!({"action": "run_spec_tests", "spec_id": "s1", "member": "b1", "force": false}),
+        )
+        .expect("cached run");
+        assert_eq!(count(), base_runs + 1);
+        handle_verify_tool(
+            &broker,
+            &qa1,
+            &json!({"action": "run_spec_tests", "spec_id": "s1", "member": "b1", "force": true}),
+        )
+        .expect("forced run");
+        assert_eq!(count(), base_runs + 2);
+    }
 }

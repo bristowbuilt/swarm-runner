@@ -7,11 +7,15 @@ use chrono::Utc;
 use crate::adapters::broker::{BrokerError, MergeReport, SwarmBroker};
 use crate::adapters::config::CacheConfig;
 use crate::adapters::git;
-use crate::adapters::jigs::{CheckStatus, check_timeout, run_shell_within_limit};
+use crate::adapters::jigs::{CheckStatus, CheckSuiteReport, check_timeout, run_shell_within_limit};
 use crate::adapters::store::{BoardStore, ChannelInfo};
 use crate::adapters::worktree_cache;
 use crate::core::benchmark::BenchmarkRun;
 use crate::core::board::{BoardPost, MemberRecord};
+use crate::core::check_cache::{
+    can_read_spec_tests_cache, can_write_spec_tests_cache, spec_test_command_signature,
+    spec_tests_cache_key,
+};
 use crate::core::check_mode::CheckMode;
 use crate::core::completion::{
     BuilderTip, CompletionGateContext, CompletionGateResult, ProofDetail, ProofKind, ProofRecord,
@@ -390,6 +394,19 @@ impl SwarmBroker {
         member: Option<&MemberName>,
         mutation_kill_rate_pct: Option<u8>,
     ) -> Result<(PddSpec, ProofRecord), BrokerError> {
+        self.run_spec_tests_with_options(actor, spec_id, member, mutation_kill_rate_pct, false)
+    }
+
+    /// As [`Self::run_spec_tests`], with an explicit `force` bypass for clean-commit spec-test
+    /// caching keyed on `(spec_id, commit_sha, test_cmd_sig)`.
+    pub fn run_spec_tests_with_options(
+        &self,
+        actor: &MemberName,
+        spec_id: &str,
+        member: Option<&MemberName>,
+        mutation_kill_rate_pct: Option<u8>,
+        force: bool,
+    ) -> Result<(PddSpec, ProofRecord), BrokerError> {
         if let Some(rate) = mutation_kill_rate_pct
             && rate > 100
         {
@@ -407,42 +424,90 @@ impl SwarmBroker {
             "run_spec_tests",
             "running spec tests executes the spec's commands where the built work is, so pass `member` to name a member whose workspace has it",
         )?;
-        let commit_sha = if git::is_git_repo(&workspace) {
-            git::head_sha(&workspace).ok()
-        } else if workspace == self.repo_root() {
-            self.current_head_sha()
-        } else {
-            None
-        };
+        let clean_commit = self.clean_commit(&workspace);
+        let commit_sha = clean_commit.clone().or_else(|| {
+            if git::is_git_repo(&workspace) {
+                git::head_sha(&workspace).ok()
+            } else if workspace == self.repo_root() {
+                self.current_head_sha()
+            } else {
+                None
+            }
+        });
+        let cache_key = clean_commit.as_deref().map(|sha| {
+            let cmd_sig = spec_test_command_signature(
+                spec.build_command.as_deref(),
+                spec.test_command.as_deref(),
+            );
+            spec_tests_cache_key(&spec.spec_id, sha, &cmd_sig)
+        });
 
-        if spec.test_command.is_some()
-            && let Err(err) = check_spec_passes(
+        let cache_hit = spec.test_command.is_some()
+            && can_read_spec_tests_cache(clean_commit.is_some(), force)
+            && cache_key.as_deref().is_some_and(|key| {
+                self.lock_store()
+                    .ok()
+                    .and_then(|guard| guard.get_meta(key).ok().flatten())
+                    .as_deref()
+                    == Some("pass")
+            });
+
+        if !cache_hit && spec.test_command.is_some() {
+            if let Err(err) = check_spec_passes(
                 actor,
                 &target,
                 &workspace,
                 &spec,
                 &self.project_config().cache,
                 check_timeout(),
-            )
-        {
-            let fail_rec = ProofRecord {
-                kind: ProofKind::SpecTests,
-                commit_sha,
-                runner: actor.clone(),
-                runner_role: role,
-                passed: false,
-                summary: format!("Spec '{}' tests failed: {err}", spec.spec_id),
-                recorded_at_utc: Utc::now().to_rfc3339(),
-                detail: ProofDetail::SpecTests {
-                    spec_id: spec.spec_id.clone(),
-                    target_member: Some(target),
-                    command: spec.test_command.clone(),
-                },
-            };
-            let _ = self.update_verification_ledger(|ledger| ledger.record(fail_rec));
-            return Err(err);
+            ) {
+                let fail_rec = ProofRecord {
+                    kind: ProofKind::SpecTests,
+                    commit_sha,
+                    runner: actor.clone(),
+                    runner_role: role,
+                    passed: false,
+                    summary: format!("Spec '{}' tests failed: {err}", spec.spec_id),
+                    recorded_at_utc: Utc::now().to_rfc3339(),
+                    detail: ProofDetail::SpecTests {
+                        spec_id: spec.spec_id.clone(),
+                        target_member: Some(target),
+                        command: spec.test_command.clone(),
+                    },
+                };
+                let _ = self.update_verification_ledger(|ledger| ledger.record(fail_rec));
+                return Err(err);
+            }
+            let still_clean =
+                clean_commit.is_some() && self.clean_commit(&workspace) == clean_commit;
+            if can_write_spec_tests_cache(still_clean, true)
+                && let Some(key) = cache_key.as_deref()
+                && let Ok(guard) = self.lock_store()
+            {
+                let _ = guard.set_meta(key, "pass");
+            }
         }
 
+        let proof = self.record_spec_test_pass_proofs(
+            actor,
+            role,
+            &spec,
+            target,
+            commit_sha,
+            mutation_kill_rate_pct,
+        )?;
+        Ok((spec, proof))
+    }
+
+    fn record_spec_test_pass_proofs(
+        &self,
+        actor: &MemberName,
+        role: RoleId,
+        spec: &PddSpec,
+        target: MemberName,
+        commit_sha: Option<String>,
+        mutation_kill_rate_pct: Option<u8>,
+    ) -> Result<ProofRecord, BrokerError> {
         let now = Utc::now().to_rfc3339();
         let proof = ProofRecord {
             kind: ProofKind::SpecTests,
@@ -483,24 +548,7 @@ impl SwarmBroker {
                 ledger.record(m_rec);
             }
         })?;
-        Ok((spec, proof))
-    }
-
-    /// As [`Self::run_spec_tests`], with an explicit `force` bypass for clean-commit spec-test
-    /// caching keyed on `(spec_id, commit_sha, test_cmd_sig)`.
-    #[allow(
-        clippy::todo,
-        reason = "PDD spec outline; builder implements clean-commit run_spec_tests cache with force bypass"
-    )]
-    pub fn run_spec_tests_with_options(
-        &self,
-        _actor: &MemberName,
-        _spec_id: &str,
-        _member: Option<&MemberName>,
-        _mutation_kill_rate_pct: Option<u8>,
-        _force: bool,
-    ) -> Result<(PddSpec, ProofRecord), BrokerError> {
-        todo!("Ticket 02: implement clean-commit run_spec_tests cache with force bypass")
+        Ok(proof)
     }
 
     /// Thin compatibility shim for legacy `pdd{action:"record_verification"}` callers.
@@ -1056,9 +1104,11 @@ impl SwarmBroker {
             false,
         )?;
         if report.status != CheckStatus::Pass {
+            let detail = format_check_failure_summary(&report);
             return Err(refuse(format!(
-                "the full check fails on '@{target}' at {}; run `run_check{{member:\"{target}\"}}` to see why",
-                commit.unwrap_or("HEAD")
+                "the full check fails on '@{target}' at {} ({:?}): {detail}",
+                commit.unwrap_or("HEAD"),
+                report.status,
             )));
         }
         // ponytail: a change made and undone while the check runs is not seen; check a clean
@@ -1582,6 +1632,108 @@ impl SwarmBroker {
 
 /// What to do about a file that makes a builder's worktree differ from its commit.
 const CHECK_MADE_FILE_HINT: &str = "A file the check itself creates comes back when deleted: commit it or add it to .gitignore (the coordinator can let the builder change that path with `swarm{action:\"own\"}`).";
+
+/// Maximum bytes of per-step failing output included in a `record_signoff` refusal.
+const SIGNOFF_STEP_TAIL_BYTES: usize = 1200;
+/// Maximum tail lines of per-step failing output included in a `record_signoff` refusal.
+const SIGNOFF_STEP_TAIL_LINES: usize = 20;
+
+fn bounded_output_tail(text: &str, max_lines: usize, max_bytes: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let tail_lines = if lines.len() > max_lines {
+        lines[lines.len() - max_lines..].join("\n")
+    } else {
+        trimmed.to_owned()
+    };
+    if tail_lines.len() <= max_bytes {
+        return tail_lines;
+    }
+    let mut start = tail_lines.len().saturating_sub(max_bytes);
+    while !tail_lines.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("...{}", tail_lines[start..].trim_start())
+}
+
+/// Concise, bounded failure diagnostic for `check_builder_commit` inside `record_signoff` so
+/// verifiers see failing step names + tail output (or static/locked-spec failures) immediately.
+fn format_check_failure_summary(report: &CheckSuiteReport) -> String {
+    let mut parts = Vec::new();
+    if !report.static_findings.is_empty() {
+        let items: Vec<String> = report
+            .static_findings
+            .iter()
+            .take(5)
+            .map(|f| format!("{:?} {}:{} ({})", f.kind, f.path, f.line, f.message))
+            .collect();
+        let extra = report.static_findings.len().saturating_sub(5);
+        let suffix = if extra > 0 {
+            format!(" (+{extra} more)")
+        } else {
+            String::new()
+        };
+        parts.push(format!("static finding(s): {}{suffix}", items.join("; ")));
+    }
+    if !report.locked_spec_violations.is_empty() {
+        let items: Vec<&str> = report
+            .locked_spec_violations
+            .iter()
+            .take(5)
+            .map(String::as_str)
+            .collect();
+        let extra = report.locked_spec_violations.len().saturating_sub(5);
+        let suffix = if extra > 0 {
+            format!(" (+{extra} more)")
+        } else {
+            String::new()
+        };
+        parts.push(format!(
+            "locked-spec violation(s): {}{suffix}",
+            items.join("; ")
+        ));
+    }
+    let failing_steps: Vec<_> = report
+        .jig_steps
+        .iter()
+        .filter(|s| s.status != CheckStatus::Pass)
+        .collect();
+    if !failing_steps.is_empty() {
+        let step_names: Vec<String> = failing_steps
+            .iter()
+            .map(|s| format!("{} (exit {})", s.name, s.exit_code))
+            .collect();
+        let mut step_details = Vec::new();
+        for step in failing_steps.iter().take(2) {
+            let tail = bounded_output_tail(
+                &step.output,
+                SIGNOFF_STEP_TAIL_LINES,
+                SIGNOFF_STEP_TAIL_BYTES,
+            );
+            if tail.is_empty() {
+                step_details.push(format!("{} (exit {})", step.name, step.exit_code));
+            } else {
+                step_details.push(format!(
+                    "{} (exit {}) tail:\n{tail}",
+                    step.name, step.exit_code
+                ));
+            }
+        }
+        parts.push(format!(
+            "failing step(s) [{}]:\n{}",
+            step_names.join(", "),
+            step_details.join("\n---\n")
+        ));
+    }
+    if parts.is_empty() {
+        "check returned non-passing status with no diagnostic details".to_owned()
+    } else {
+        parts.join("; ")
+    }
+}
 
 /// Up to five of `paths`, for one error line.
 fn some_of(paths: &[String]) -> String {

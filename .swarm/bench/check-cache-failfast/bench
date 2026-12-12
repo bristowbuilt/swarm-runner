@@ -1,0 +1,938 @@
+#!/usr/bin/env node
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const http = require('node:http');
+const net = require('node:net');
+const { spawn, execFileSync } = require('node:child_process');
+
+// Deterministic build+test jig duration (2.5s) and spec-test duration (1.0s)
+// scaling real Cargo/Xcode check and PDD spec-test runtimes while keeping
+// 5-trial alternating A/B runs fast (~90s total) with low CV.
+const JIG_WORK_SECS = '2.5';
+const SPEC_WORK_SECS = '1.0';
+const RUN_ID = 'bench-check-cache-02';
+
+function usage() {
+  return [
+    'Usage: bench run --trials <N> --state-dir <DIR> --evidence-dir <DIR> [--baseline <PATH>] [--binary <PATH>] [--compare-binary <PATH>]',
+    '',
+    'Benchmarks Ticket 02 (Tree-SHA jig cache + fail-fast static/locked-spec short-circuit + run_spec_tests cache):',
+    '  1. cache_reuse_total_ms        (post-swarm.own run_check + post-FF-merge root run_check + 2x repeated run_spec_tests)',
+    '  2. post_own_check_ms           (single post-swarm.own cache-hit run_check; target < 150ms)',
+    '  3. post_ff_merge_root_check_ms (single post-FF-merge root cache-hit run_check; target < 150ms)',
+    '  4. repeated_spec_tests_ms      (cross-verifier + post-FF-merge root repeated run_spec_tests)',
+    '  5. static_failfast_ms          (static-finding fail-fast run_check; target < 100ms, >= 95% reduction)',
+    '  6. locked_spec_failfast_ms     (locked-spec-violation fail-fast run_check; target < 100ms, >= 95% reduction)',
+    '  7. reuse_phase_jig_runs        (total jig executions across initial + post-own + signoff + post-FF-merge root; ideal = 1)',
+    '  8. failfast_jig_runs           (jig executions during static + locked-spec failures; ideal = 0)',
+    '  9. repeated_spec_test_runs     (spec-test executions during 2x repeated clean-commit run_spec_tests; ideal = 0)',
+  ].join('\n');
+}
+
+function fail(msg) {
+  process.stderr.write(`check-cache-failfast/bench error: ${msg}\n`);
+  process.exit(1);
+}
+
+function parseArgs(argv) {
+  const args = argv.slice(2);
+  if (args.includes('-h') || args.includes('--help')) {
+    process.stdout.write(`${usage()}\n`);
+    process.exit(0);
+  }
+  const sub = args[0];
+  if (sub !== 'run') {
+    fail(`unsupported subcommand '${sub || ''}'.\n${usage()}`);
+  }
+  const opts = {
+    trials: 5,
+    stateDir: null,
+    evidenceDir: null,
+    baseline: null,
+    binary: null,
+    compareBinary: null,
+  };
+  for (let i = 1; i < args.length; i += 1) {
+    const flag = args[i];
+    const next = () => {
+      if (i + 1 >= args.length) fail(`missing value for ${flag}`);
+      i += 1;
+      return args[i];
+    };
+    if (flag === '--trials') opts.trials = Number.parseInt(next(), 10);
+    else if (flag === '--state-dir') opts.stateDir = next();
+    else if (flag === '--evidence-dir') opts.evidenceDir = next();
+    else if (flag === '--baseline') opts.baseline = next();
+    else if (flag === '--binary') opts.binary = next();
+    else if (flag === '--compare-binary') opts.compareBinary = next();
+    else fail(`unknown option: ${flag}`);
+  }
+  if (!Number.isInteger(opts.trials) || opts.trials < 1) {
+    fail('--trials must be a positive integer');
+  }
+  if (!opts.stateDir) fail('--state-dir is required');
+  if (!opts.evidenceDir) fail('--evidence-dir is required');
+  return opts;
+}
+
+function isSubpath(parentReal, childReal) {
+  const rel = path.relative(parentReal, childReal);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function ensureExecutable(binPath, label) {
+  if (!binPath) fail(`missing ${label} binary path`);
+  const resolved = path.resolve(binPath);
+  if (!fs.existsSync(resolved)) {
+    fail(`${label} binary not found at ${resolved} (build with \`cargo build --release --bin swarm-runner\`)`);
+  }
+  const st = fs.statSync(resolved);
+  if (!st.isFile()) fail(`${label} path is not a file: ${resolved}`);
+  try {
+    fs.accessSync(resolved, fs.constants.X_OK);
+  } catch {
+    fail(`${label} binary is not executable: ${resolved}`);
+  }
+  const real = fs.realpathSync(resolved);
+  if (real.includes('/target/debug/') || real.includes('\\target\\debug\\')) {
+    fail(`${label} binary points to a debug build (${real}); release build required (\`cargo build --release --bin swarm-runner\`)`);
+  }
+  return real;
+}
+
+function round3(v) {
+  return Math.round(v * 1000) / 1000;
+}
+
+function computeStats(samples) {
+  const sorted = [...samples].sort((a, b) => a - b);
+  const n = sorted.length;
+  const min = sorted[0];
+  const max = sorted[n - 1];
+  const median = n % 2 === 1 ? sorted[(n - 1) / 2] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
+  const p95Idx = Math.max(0, Math.min(n - 1, Math.ceil(n * 0.95) - 1));
+  const p95 = sorted[p95Idx];
+  const mean = samples.reduce((a, b) => a + b, 0) / n;
+  let cvPct = 0;
+  if (n > 1 && Math.abs(mean) > Number.EPSILON) {
+    const variance = samples.reduce((acc, v) => acc + (v - mean) ** 2, 0) / (n - 1);
+    cvPct = (Math.sqrt(variance) / Math.abs(mean)) * 100;
+  }
+  return {
+    trials: n,
+    median: round3(median),
+    min: round3(min),
+    max: round3(max),
+    p95: round3(p95),
+    cv_pct: round3(cvPct),
+    samples: samples.map(round3),
+  };
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function pickPort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = addr && typeof addr === 'object' ? addr.port : null;
+      srv.close((err) => {
+        if (err) reject(err);
+        else if (!port) reject(new Error('failed to allocate ephemeral port'));
+        else resolve(port);
+      });
+    });
+  });
+}
+
+function httpRequest(agent, port, method, reqPath, headers, bodyObj, timeoutMs = 120000) {
+  return new Promise((resolve, reject) => {
+    const payload = bodyObj !== undefined ? JSON.stringify(bodyObj) : null;
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port,
+        path: reqPath,
+        method,
+        agent,
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
+          ...headers,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          resolve({ status: res.statusCode || 0, text });
+        });
+      },
+    );
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`HTTP timeout on ${method} ${reqPath}`)));
+    req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+async function stopProcess(proc, trackedPids) {
+  if (!proc || !proc.pid) return;
+  const pid = proc.pid;
+  if (proc.exitCode === null) {
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch {
+      // ignore if already gone
+    }
+    const deadline = Date.now() + 3000;
+    while (proc.exitCode === null && Date.now() < deadline) {
+      await sleepMs(40);
+    }
+    if (proc.exitCode === null) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // ignore
+      }
+      await sleepMs(50);
+    }
+  }
+  try {
+    process.kill(pid, 0);
+  } catch {
+    trackedPids.delete(pid);
+  }
+}
+
+function readMemberTokensFromDb(dbPath) {
+  const py = [
+    'import json, sqlite3, sys',
+    'conn = sqlite3.connect(sys.argv[1])',
+    'rows = conn.execute("SELECT name, auth_token FROM members").fetchall()',
+    'print(json.dumps({name: tok for name, tok in rows}))',
+  ].join('\n');
+  const out = execFileSync('python3', ['-c', py, dbPath], { encoding: 'utf8' });
+  return JSON.parse(out);
+}
+
+function countLines(filePath) {
+  if (!fs.existsSync(filePath)) return 0;
+  const text = fs.readFileSync(filePath, 'utf8').trim();
+  if (!text) return 0;
+  return text.split('\n').length;
+}
+
+function gitIn(cwd, args) {
+  return execFileSync(
+    'git',
+    ['-C', cwd, '-c', 'user.name=Bench', '-c', 'user.email=bench@local.invalid', '-c', 'core.autocrlf=false', ...args],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+  ).trim();
+}
+
+function writeFileEnsureDir(filePath, content) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  fs.writeFileSync(filePath, content);
+}
+
+async function startIsolatedServer(binPath, stateDir, label, trackedPids) {
+  const slotDir = path.join(stateDir, `slot-${label}`);
+  const benchRepo = path.join(slotDir, 'bench-repo');
+  const runDir = path.join(benchRepo, '.swarm', 'runs', RUN_ID);
+  const jigRunsLog = path.join(slotDir, 'jig-runs.log');
+  const specRunsLog = path.join(slotDir, 'spec-runs.log');
+
+  fs.rmSync(slotDir, { recursive: true, force: true });
+  fs.mkdirSync(benchRepo, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(benchRepo, '.swarm', 'jigs', 'build-test'), { recursive: true });
+
+  const jigPath = path.join(benchRepo, '.swarm', 'jigs', 'build-test', 'check');
+  const jigScript = [
+    '#!/bin/sh',
+    'set -eu',
+    `echo "$$" >> ${JSON.stringify(jigRunsLog)}`,
+    `sleep ${JIG_WORK_SECS}`,
+    'exit 0',
+    '',
+  ].join('\n');
+  fs.writeFileSync(jigPath, jigScript, { mode: 0o755 });
+  fs.chmodSync(jigPath, 0o755);
+
+  writeFileEnsureDir(
+    path.join(benchRepo, '.swarm.toml'),
+    [
+      '[project]',
+      'name = "check-cache-failfast-bench"',
+      'posture = "greenfield"',
+      'jigs = ["build-test"]',
+      '',
+    ].join('\n'),
+  );
+  writeFileEnsureDir(path.join(benchRepo, 'README.md'), '# Check Cache & Fail-Fast Benchmark Repo\n');
+  writeFileEnsureDir(path.join(benchRepo, 'src/owned/a.rs'), 'pub fn a() -> u32 { 0 }\n');
+  writeFileEnsureDir(path.join(benchRepo, 'src/unowned/other.rs'), 'pub fn other() -> u32 { 0 }\n');
+  writeFileEnsureDir(path.join(benchRepo, 'tests/locked_spec.rs'), '// locked spec v0\n');
+
+  gitIn(benchRepo, ['init', '-q']);
+  gitIn(benchRepo, ['add', '-A']);
+  gitIn(benchRepo, ['commit', '-q', '-m', 'init bench repo']);
+  const c0 = gitIn(benchRepo, ['rev-parse', 'HEAD']);
+
+  const port = await pickPort();
+  const proc = spawn(
+    binPath,
+    ['mcp-serve', '--target', benchRepo, '--run-dir', runDir, '--port', String(port), '--watchdog-secs', '300'],
+    {
+      cwd: slotDir,
+      env: { ...process.env, RUST_LOG: 'error' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+  if (!proc.pid) throw new Error(`failed to spawn mcp-serve for ${label}`);
+  trackedPids.add(proc.pid);
+
+  let outBuf = '';
+  let errBuf = '';
+  let coordToken = null;
+  proc.stdout.on('data', (c) => {
+    outBuf += c.toString('utf8');
+    if (!coordToken) {
+      const m = outBuf.match(/coordinator_token:\s*([^\r\n]+)/);
+      if (m) coordToken = m[1].trim();
+    }
+  });
+  proc.stderr.on('data', (c) => {
+    errBuf += c.toString('utf8');
+  });
+
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 8 });
+  let ready = false;
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null) {
+      throw new Error(`mcp-serve (${label}) exited early (${proc.exitCode}): ${errBuf}`);
+    }
+    if (coordToken) {
+      try {
+        const res = await httpRequest(agent, port, 'GET', '/health', {}, undefined, 5000);
+        if (res.status === 200) {
+          ready = true;
+          break;
+        }
+      } catch {
+        // retry
+      }
+    }
+    await sleepMs(40);
+  }
+  if (!ready || !coordToken) {
+    await stopProcess(proc, trackedPids);
+    throw new Error(`mcp-serve (${label}) timed out waiting for /health: ${errBuf}`);
+  }
+
+  let rpcId = 1;
+  let tokens = { coordinator: coordToken };
+
+  async function callMcpRaw(memberName, toolName, toolArgs) {
+    const tok = tokens[memberName];
+    if (!tok) throw new Error(`missing auth token for ${memberName}`);
+    const id = rpcId;
+    rpcId += 1;
+    const res = await httpRequest(
+      agent,
+      port,
+      'POST',
+      '/mcp',
+      { Authorization: `Bearer ${tok}` },
+      { jsonrpc: '2.0', id, method: 'tools/call', params: { name: toolName, arguments: toolArgs } },
+      120000,
+    );
+    if (res.status !== 200) {
+      throw new Error(`POST /mcp (${memberName} ${toolName}) HTTP ${res.status}: ${res.text}`);
+    }
+    const body = JSON.parse(res.text);
+    if (body.error) {
+      return { ok: false, errorText: body.error.message || JSON.stringify(body.error) };
+    }
+    const text = body.result && Array.isArray(body.result.content) && body.result.content[0]
+      ? body.result.content[0].text
+      : '{}';
+    if (body.result && body.result.isError) {
+      return { ok: false, errorText: text };
+    }
+    return { ok: true, payload: JSON.parse(text) };
+  }
+
+  async function callMcpOk(memberName, toolName, toolArgs) {
+    const res = await callMcpRaw(memberName, toolName, toolArgs);
+    if (!res.ok) {
+      throw new Error(`${label} ${memberName} ${toolName} failed: ${res.errorText}`);
+    }
+    return res.payload;
+  }
+
+  // Register spec-author, fenced builder-1, fenced builder-fenced, qa-1, reviewer-1.
+  await callMcpOk('coordinator', 'swarm', {
+    action: 'add',
+    name: 'spec-auth',
+    role: 'spec-author',
+    brief: 'Author locked spec for bench',
+    workspace: 'inherit',
+  });
+  const b1 = await callMcpOk('coordinator', 'swarm', {
+    action: 'add',
+    name: 'builder-1',
+    role: 'builder',
+    brief: 'Primary builder for bench',
+    workspace: 'share',
+    owned_paths: ['src/owned/a.rs', 'src/owned/ok.flag'],
+  });
+  const bFenced = await callMcpOk('coordinator', 'swarm', {
+    action: 'add',
+    name: 'builder-fenced',
+    role: 'builder',
+    brief: 'Fenced builder for freshness/fence bench check',
+    workspace: 'share',
+    owned_paths: ['src/owned/a.rs'],
+  });
+  await callMcpOk('coordinator', 'swarm', {
+    action: 'add',
+    name: 'qa-1',
+    role: 'qa',
+    brief: 'Independent QA verifier',
+    workspace: 'inherit',
+  });
+  await callMcpOk('coordinator', 'swarm', {
+    action: 'add',
+    name: 'reviewer-1',
+    role: 'reviewer',
+    brief: 'Independent Reviewer verifier',
+    workspace: 'inherit',
+  });
+
+  tokens = readMemberTokensFromDb(path.join(runDir, 'run.db'));
+  for (const name of ['coordinator', 'spec-auth', 'builder-1', 'builder-fenced', 'qa-1', 'reviewer-1']) {
+    if (!tokens[name]) throw new Error(`missing auth token for ${name} in run.db`);
+  }
+
+  // Submit, approve, assign, and lock `spec-perf` at `c0` (fails until `src/owned/ok.flag` exists).
+  const specCmd = `echo run >> ${JSON.stringify(specRunsLog)}; sleep ${SPEC_WORK_SECS}; test -f src/owned/ok.flag`;
+  await callMcpOk('spec-auth', 'pdd', {
+    action: 'submit_spec',
+    spec_id: 'spec-perf',
+    invariants: ['INV: src/owned/ok.flag exists and tests/locked_spec.rs stays immutable'],
+    locked_paths: ['tests/locked_spec.rs'],
+    tier: 'standard',
+    test_command: specCmd,
+  });
+  await callMcpOk('reviewer-1', 'pdd', {
+    action: 'approve_invariants',
+    spec_id: 'spec-perf',
+  });
+  await callMcpOk('coordinator', 'pdd', {
+    action: 'assign_builder',
+    spec_id: 'spec-perf',
+    builder: 'builder-1',
+  });
+  await callMcpOk('coordinator', 'pdd', {
+    action: 'lock_spec',
+    spec_id: 'spec-perf',
+    commit_sha: c0,
+  });
+
+  function commitIn(dir, files, msg) {
+    const rels = [];
+    for (const [rel, body] of files) {
+      writeFileEnsureDir(path.join(dir, rel), body);
+      rels.push(rel);
+    }
+    gitIn(dir, ['add', '--', ...rels]);
+    gitIn(dir, ['commit', '-q', '-m', msg]);
+    gitIn(dir, ['update-index', '-q', '--refresh']);
+    return gitIn(dir, ['rev-parse', 'HEAD']);
+  }
+
+  return {
+    label,
+    slotDir,
+    benchRepo,
+    b1Worktree: b1.workspace_path,
+    bFencedWorktree: bFenced.workspace_path,
+    jigRunsLog,
+    specRunsLog,
+    callMcpRaw,
+    callMcpOk,
+    commitIn,
+    async stop() {
+      agent.destroy();
+      await stopProcess(proc, trackedPids);
+    },
+  };
+}
+
+async function runSingleTrial(srv, trialIdx) {
+  // 1. Advance builder-1 to a fresh clean commit for this trial (untimed setup).
+  const okBody = `trial=${trialIdx}\n`;
+  const aBody = `pub fn a() -> u32 { ${trialIdx} }\n`;
+  const commitSha = srv.commitIn(
+    srv.b1Worktree,
+    [
+      ['src/owned/a.rs', aBody],
+      ['src/owned/ok.flag', okBody],
+    ],
+    `trial ${trialIdx} clean commit`,
+  );
+
+  // Baseline jig & spec-test counts right before initial builder check + initial spec test.
+  const jigsAtTrialStart = countLines(srv.jigRunsLog);
+
+  // Warmup: builder-1 runs initial full check on clean commit (1 jig run) + qa-1 runs initial spec test (1 spec run).
+  const initialCheck = await srv.callMcpOk('builder-1', 'run_check', { mode: 'full', wait_secs: 60 });
+  if (initialCheck.status !== 'pass') {
+    throw new Error(`${srv.label} trial ${trialIdx} initial builder check failed: ${JSON.stringify(initialCheck)}`);
+  }
+  const initialSpec = await srv.callMcpOk('qa-1', 'verify', {
+    action: 'run_spec_tests',
+    spec_id: 'spec-perf',
+    member: 'builder-1',
+  });
+  if (!initialSpec.ok) {
+    throw new Error(`${srv.label} trial ${trialIdx} initial spec test failed: ${JSON.stringify(initialSpec)}`);
+  }
+
+  // Phase A1: `swarm.own` adds a new owned path -> reviewer-1 runs full check on builder-1 (TIMED).
+  await srv.callMcpOk('coordinator', 'swarm', {
+    action: 'own',
+    name: 'builder-1',
+    owned_paths: [`src/owned/extra_${trialIdx}.rs`],
+  });
+  const tOwnStart = process.hrtime.bigint();
+  const postOwnCheck = await srv.callMcpOk('reviewer-1', 'run_check', {
+    mode: 'full',
+    member: 'builder-1',
+    wait_secs: 60,
+  });
+  const postOwnMs = Number(process.hrtime.bigint() - tOwnStart) / 1e6;
+  if (postOwnCheck.status !== 'pass') {
+    throw new Error(`${srv.label} trial ${trialIdx} post-own check failed: ${JSON.stringify(postOwnCheck)}`);
+  }
+
+  // Phase A2: Sign off builder-1 (FF-merges `commitSha` onto `main`), then coordinator runs root full check (TIMED).
+  const signoff = await srv.callMcpOk('qa-1', 'verify', {
+    action: 'record_signoff',
+    approved: true,
+    member: 'builder-1',
+    summary: `Bench signoff trial ${trialIdx}`,
+    evidence: `Verified ${commitSha.slice(0, 8)}`,
+    checks_run: ['build-test', 'spec-perf'],
+  });
+  if (!signoff || signoff.approved !== true) {
+    throw new Error(`${srv.label} trial ${trialIdx} signoff failed: ${JSON.stringify(signoff)}`);
+  }
+  const rootHead = gitIn(srv.benchRepo, ['rev-parse', 'HEAD']);
+  if (rootHead !== commitSha) {
+    throw new Error(`${srv.label} trial ${trialIdx} expected FF-merge root=${commitSha}, got ${rootHead}`);
+  }
+
+  const tRootStart = process.hrtime.bigint();
+  const postFfRootCheck = await srv.callMcpOk('coordinator', 'run_check', {
+    mode: 'full',
+    wait_secs: 60,
+  });
+  const postFfRootMs = Number(process.hrtime.bigint() - tRootStart) / 1e6;
+  if (postFfRootCheck.status !== 'pass') {
+    throw new Error(`${srv.label} trial ${trialIdx} post-FF root check failed: ${JSON.stringify(postFfRootCheck)}`);
+  }
+  const reusePhaseJigRuns = countLines(srv.jigRunsLog) - jigsAtTrialStart;
+
+  // Phase A3: Repeated `run_spec_tests` across independent verifier + FF-merged repo root (TIMED).
+  const specsBeforeRepeat = countLines(srv.specRunsLog);
+  const tSpecStart = process.hrtime.bigint();
+  const repRev = await srv.callMcpOk('reviewer-1', 'verify', {
+    action: 'run_spec_tests',
+    spec_id: 'spec-perf',
+    member: 'builder-1',
+  });
+  const repRoot = await srv.callMcpOk('qa-1', 'verify', {
+    action: 'run_spec_tests',
+    spec_id: 'spec-perf',
+    member: 'coordinator',
+  });
+  const repeatedSpecTestsMs = Number(process.hrtime.bigint() - tSpecStart) / 1e6;
+  if (!repRev.ok || !repRoot.ok) {
+    throw new Error(`${srv.label} trial ${trialIdx} repeated run_spec_tests failed`);
+  }
+  const repeatedSpecTestRuns = countLines(srv.specRunsLog) - specsBeforeRepeat;
+
+  // Phase B: Fail-fast static finding + locked-spec violation (TIMED).
+  const jigsBeforeFailfast = countLines(srv.jigRunsLog);
+
+  // B1: Bare `#[allow(dead_code)]` static finding in an owned file.
+  const aPath = path.join(srv.b1Worktree, 'src/owned/a.rs');
+  writeFileEnsureDir(aPath, `#[allow(dead_code)]\n${aBody}`);
+  const tStaticStart = process.hrtime.bigint();
+  const staticRes = await srv.callMcpOk('builder-1', 'run_check', { mode: 'full', wait_secs: 60 });
+  const staticFailMs = Number(process.hrtime.bigint() - tStaticStart) / 1e6;
+  writeFileEnsureDir(aPath, aBody);
+  if (staticRes.status !== 'code_failure' || !Array.isArray(staticRes.static_findings) || staticRes.static_findings.length === 0) {
+    throw new Error(`${srv.label} trial ${trialIdx} expected static CodeFailure, got ${JSON.stringify(staticRes)}`);
+  }
+
+  // B2: Locked-spec violation on `tests/locked_spec.rs`.
+  const lockedPath = path.join(srv.b1Worktree, 'tests/locked_spec.rs');
+  const origLocked = fs.readFileSync(lockedPath, 'utf8');
+  writeFileEnsureDir(lockedPath, `// tampered trial ${trialIdx}\n`);
+  const tLockedStart = process.hrtime.bigint();
+  const lockedRes = await srv.callMcpOk('builder-1', 'run_check', { mode: 'full', wait_secs: 60 });
+  const lockedFailMs = Number(process.hrtime.bigint() - tLockedStart) / 1e6;
+  writeFileEnsureDir(lockedPath, origLocked);
+  if (
+    lockedRes.status !== 'code_failure'
+    || !Array.isArray(lockedRes.locked_spec_violations)
+    || lockedRes.locked_spec_violations.length === 0
+  ) {
+    throw new Error(`${srv.label} trial ${trialIdx} expected locked-spec CodeFailure, got ${JSON.stringify(lockedRes)}`);
+  }
+
+  const failfastJigRuns = countLines(srv.jigRunsLog) - jigsBeforeFailfast;
+  const cacheReuseTotalMs = postOwnMs + postFfRootMs + repeatedSpecTestsMs;
+
+  return {
+    cache_reuse_total_ms: cacheReuseTotalMs,
+    post_own_check_ms: postOwnMs,
+    post_ff_merge_root_check_ms: postFfRootMs,
+    repeated_spec_tests_ms: repeatedSpecTestsMs,
+    static_failfast_ms: staticFailMs,
+    locked_spec_failfast_ms: lockedFailMs,
+    reuse_phase_jig_runs: reusePhaseJigRuns,
+    failfast_jig_runs: failfastJigRuns,
+    repeated_spec_test_runs: repeatedSpecTestRuns,
+  };
+}
+
+/**
+ * Freshness & invalidation assertions on the primary binary proving that:
+ * 1. A 1-byte tracked file change invalidates the jig cache (+1 jig execution).
+ * 2. `force=true` on `run_check` bypasses the jig cache (+1 jig execution).
+ * 3. `force=true` on `verify{action:"run_spec_tests"}` bypasses the spec-test cache (+1 spec execution).
+ * 4. An ownership fence violation on a WARM cached tree NEVER returns a false pass (returns code_failure, +0 jig runs).
+ */
+async function verifyFreshnessAndInvalidation(srv) {
+  // 1. 1-byte tracked file change MUST miss jig cache.
+  const jigsBeforeChange = countLines(srv.jigRunsLog);
+  srv.commitIn(
+    srv.b1Worktree,
+    [['src/owned/a.rs', 'pub fn a() -> u32 { 999 }\n']],
+    'freshness 1-byte tree change',
+  );
+  const resChange = await srv.callMcpOk('builder-1', 'run_check', { mode: 'full', wait_secs: 60 });
+  if (resChange.status !== 'pass') {
+    throw new Error(`freshness 1-byte change failed unexpectedly: ${JSON.stringify(resChange)}`);
+  }
+  const jigsAfterChange = countLines(srv.jigRunsLog);
+  if (jigsAfterChange !== jigsBeforeChange + 1) {
+    throw new Error(`1-byte tracked change must miss jig cache (expected +1, got +${jigsAfterChange - jigsBeforeChange})`);
+  }
+
+  // 2. `force=true` on clean cached commit MUST bypass jig cache.
+  const resForceJig = await srv.callMcpOk('builder-1', 'run_check', {
+    mode: 'full',
+    force: true,
+    wait_secs: 60,
+  });
+  if (resForceJig.status !== 'pass') {
+    throw new Error(`freshness force=true run_check failed: ${JSON.stringify(resForceJig)}`);
+  }
+  const jigsAfterForce = countLines(srv.jigRunsLog);
+  if (jigsAfterForce !== jigsAfterChange + 1) {
+    throw new Error(`force=true must bypass jig cache (expected +1, got +${jigsAfterForce - jigsAfterChange})`);
+  }
+
+  // 3. `force=true` on `verify{action:"run_spec_tests"}` MUST bypass spec-test cache.
+  const specsBefore = countLines(srv.specRunsLog);
+  await srv.callMcpOk('qa-1', 'verify', {
+    action: 'run_spec_tests',
+    spec_id: 'spec-perf',
+    member: 'builder-1',
+  });
+  const specsAfterWarm = countLines(srv.specRunsLog);
+  if (specsAfterWarm !== specsBefore + 1) {
+    throw new Error(`fresh commit run_spec_tests must run once (got +${specsAfterWarm - specsBefore})`);
+  }
+  await srv.callMcpOk('reviewer-1', 'verify', {
+    action: 'run_spec_tests',
+    spec_id: 'spec-perf',
+    member: 'builder-1',
+  });
+  const specsAfterHit = countLines(srv.specRunsLog);
+  if (specsAfterHit !== specsAfterWarm) {
+    throw new Error(`cached run_spec_tests should not re-execute (got +${specsAfterHit - specsAfterWarm})`);
+  }
+  await srv.callMcpOk('qa-1', 'verify', {
+    action: 'run_spec_tests',
+    spec_id: 'spec-perf',
+    member: 'builder-1',
+    force: true,
+  });
+  const specsAfterForce = countLines(srv.specRunsLog);
+  if (specsAfterForce !== specsAfterHit + 1) {
+    throw new Error(`force=true on run_spec_tests must bypass cache (expected +1, got +${specsAfterForce - specsAfterHit})`);
+  }
+
+  // 4. Ownership fence violation on a WARM cached tree MUST return `code_failure` with +0 jig runs.
+  //    Warm tree T_fence on unrestricted coordinator (editing `src/unowned/other.rs`), then give
+  //    `builder-fenced` (which owns only `src/owned/a.rs`) the EXACT SAME git tree T_fence.
+  const fenceTreeContent = 'pub fn other() -> u32 { 777 }\n';
+  srv.commitIn(
+    srv.benchRepo,
+    [['src/unowned/other.rs', fenceTreeContent]],
+    'warm tree with unowned file',
+  );
+  const rootWarm = await srv.callMcpOk('coordinator', 'run_check', { mode: 'full', wait_secs: 60 });
+  if (rootWarm.status !== 'pass') {
+    throw new Error(`coordinator warm tree check failed: ${JSON.stringify(rootWarm)}`);
+  }
+  const warmTreeSha = gitIn(srv.benchRepo, ['rev-parse', 'HEAD^{tree}']);
+
+  // Mirror all tracked files from benchRepo into builder-fenced so HEAD^{tree} matches exactly!
+  const rootA = fs.readFileSync(path.join(srv.benchRepo, 'src/owned/a.rs'), 'utf8');
+  const rootOk = fs.readFileSync(path.join(srv.benchRepo, 'src/owned/ok.flag'), 'utf8');
+  srv.commitIn(
+    srv.bFencedWorktree,
+    [
+      ['src/owned/a.rs', rootA],
+      ['src/owned/ok.flag', rootOk],
+      ['src/unowned/other.rs', fenceTreeContent],
+    ],
+    'fenced builder identical tree with unowned edit',
+  );
+  const fencedTreeSha = gitIn(srv.bFencedWorktree, ['rev-parse', 'HEAD^{tree}']);
+  if (fencedTreeSha !== warmTreeSha) {
+    throw new Error(`freshness precondition failed: expected identical tree ${warmTreeSha}, got ${fencedTreeSha}`);
+  }
+
+  const jigsBeforeFence = countLines(srv.jigRunsLog);
+  const fenceRes = await srv.callMcpOk('builder-fenced', 'run_check', {
+    mode: 'full',
+    wait_secs: 60,
+  });
+  const jigsAfterFence = countLines(srv.jigRunsLog);
+  if (fenceRes.status !== 'code_failure') {
+    throw new Error(`hot jig cache MUST NOT return false pass on ownership fence violation: ${JSON.stringify(fenceRes)}`);
+  }
+  if (jigsAfterFence !== jigsBeforeFence) {
+    throw new Error(`live ownership fence failure must short-circuit with 0 jig runs (got +${jigsAfterFence - jigsBeforeFence})`);
+  }
+
+  return {
+    tree_change_missed_cache: true,
+    force_jig_bypassed_cache: true,
+    force_spec_bypassed_cache: true,
+    hot_cache_fence_violation_blocked: true,
+  };
+}
+
+function loadBaselineMap(baselinePath) {
+  if (!baselinePath) return null;
+  const resolved = path.resolve(baselinePath);
+  if (!fs.existsSync(resolved)) fail(`baseline file not found: ${resolved}`);
+  const parsed = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+  const map = new Map();
+  const fallbackLim = typeof parsed.max_regression_pct === 'number' ? parsed.max_regression_pct : null;
+  if (Array.isArray(parsed.metrics)) {
+    for (const m of parsed.metrics) {
+      if (m && typeof m.name === 'string' && typeof m.median === 'number') {
+        map.set(m.name, {
+          median: m.median,
+          maxRegressionPct: typeof m.max_regression_pct === 'number' ? m.max_regression_pct : fallbackLim,
+        });
+      }
+    }
+  }
+  return { path: resolved, map, fallbackLim };
+}
+
+async function main() {
+  const opts = parseArgs(process.argv);
+  const repoRoot = fs.realpathSync(path.resolve(__dirname, '../../..'));
+  fs.mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(opts.evidenceDir, { recursive: true });
+  const stateReal = fs.realpathSync(opts.stateDir);
+  const evReal = fs.realpathSync(opts.evidenceDir);
+  if (isSubpath(repoRoot, stateReal)) {
+    fail(`--state-dir (${stateReal}) must be outside repo root (${repoRoot})`);
+  }
+
+  const defaultBin = process.env.SWARM_BENCH_BINARY || path.join(repoRoot, 'target/release/swarm-runner');
+  const primaryBin = ensureExecutable(opts.binary || defaultBin, 'primary');
+  const compareBin = opts.compareBinary ? ensureExecutable(opts.compareBinary, 'compare') : null;
+  const baselineInfo = loadBaselineMap(opts.baseline);
+
+  const trackedPids = new Set();
+  let srvA = null;
+  let srvB = null;
+  let errors = 0;
+  let errDetail = null;
+  let freshness = null;
+
+  const metricSpecs = [
+    { name: 'cache_reuse_total_ms', unit: 'ms' },
+    { name: 'post_own_check_ms', unit: 'ms' },
+    { name: 'post_ff_merge_root_check_ms', unit: 'ms' },
+    { name: 'repeated_spec_tests_ms', unit: 'ms' },
+    { name: 'static_failfast_ms', unit: 'ms' },
+    { name: 'locked_spec_failfast_ms', unit: 'ms' },
+    { name: 'reuse_phase_jig_runs', unit: 'count' },
+    { name: 'failfast_jig_runs', unit: 'count' },
+    { name: 'repeated_spec_test_runs', unit: 'count' },
+  ];
+  const samplesA = Object.fromEntries(metricSpecs.map((m) => [m.name, []]));
+  const samplesB = Object.fromEntries(metricSpecs.map((m) => [m.name, []]));
+
+  const cleanup = async () => {
+    if (srvA) {
+      try { await srvA.stop(); } catch { /* best-effort */ }
+      srvA = null;
+    }
+    if (srvB) {
+      try { await srvB.stop(); } catch { /* best-effort */ }
+      srvB = null;
+    }
+    for (const pid of [...trackedPids]) {
+      try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+      try { process.kill(pid, 0); } catch { trackedPids.delete(pid); }
+    }
+    for (const sub of ['slot-A', 'slot-B']) {
+      try { fs.rmSync(path.join(stateReal, sub), { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  };
+
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, () => {
+      cleanup().finally(() => process.exit(1));
+    });
+  }
+
+  try {
+    srvA = await startIsolatedServer(primaryBin, stateReal, 'A', trackedPids);
+    if (compareBin) {
+      srvB = await startIsolatedServer(compareBin, stateReal, 'B', trackedPids);
+    }
+
+    // Strict alternating A/B trial execution.
+    for (let t = 0; t < opts.trials; t += 1) {
+      const order = compareBin ? (t % 2 === 0 ? ['A', 'B'] : ['B', 'A']) : ['A'];
+      for (const arm of order) {
+        if (arm === 'A') {
+          const r = await runSingleTrial(srvA, t + 1);
+          for (const m of metricSpecs) samplesA[m.name].push(r[m.name]);
+        } else {
+          const r = await runSingleTrial(srvB, t + 1);
+          for (const m of metricSpecs) samplesB[m.name].push(r[m.name]);
+        }
+      }
+    }
+
+    // Freshness, force-bypass, and live-fence invalidation proofs on primary binary.
+    freshness = await verifyFreshnessAndInvalidation(srvA);
+  } catch (err) {
+    errors += 1;
+    errDetail = err && err.stack ? String(err.message || err) : String(err);
+  } finally {
+    await cleanup();
+  }
+
+  const lingering = trackedPids.size;
+  let anyRegressed = false;
+  const metrics = metricSpecs.map(({ name, unit }) => {
+    const raw = samplesA[name];
+    const stats = raw.length > 0
+      ? computeStats(raw)
+      : { trials: 0, median: 0, min: 0, max: 0, p95: 0, cv_pct: 0, samples: [] };
+    const entry = {
+      name,
+      unit,
+      lower_is_better: true,
+      errors: errors > 0 && raw.length === 0 ? errors : 0,
+      ...stats,
+    };
+    const base = baselineInfo ? baselineInfo.map.get(name) : null;
+    if (base && stats.trials > 0 && Math.abs(base.median) > Number.EPSILON) {
+      const delta = round3(((stats.median - base.median) / base.median) * 100);
+      entry.baseline_median = round3(base.median);
+      entry.delta_pct = delta;
+      if (base.maxRegressionPct !== null) {
+        entry.max_regression_pct = base.maxRegressionPct;
+        entry.regressed = delta > base.maxRegressionPct;
+        if (entry.regressed) anyRegressed = true;
+      }
+    }
+    return entry;
+  });
+
+  let abComparison = undefined;
+  if (compareBin && errors === 0) {
+    abComparison = {};
+    for (const { name, unit } of metricSpecs) {
+      const aStats = computeStats(samplesA[name]);
+      const bStats = computeStats(samplesB[name]);
+      const speedup = aStats.median > 0 ? round3(bStats.median / aStats.median) : null;
+      const pctChange = bStats.median > 0 ? round3(((aStats.median - bStats.median) / bStats.median) * 100) : null;
+      abComparison[name] = {
+        unit,
+        primary_median: aStats.median,
+        compare_median: bStats.median,
+        speedup_x: speedup,
+        delta_vs_compare_pct: pctChange,
+      };
+    }
+  }
+
+  const result = {
+    bench: 'check-cache-failfast',
+    binary: primaryBin,
+    compare_binary: compareBin,
+    trials: opts.trials,
+    errors,
+    error_detail: errDetail,
+    regressed: anyRegressed,
+    leaked_processes: lingering,
+    metrics,
+    ab_comparison: abComparison,
+    diagnostics: {
+      jig_work_secs: Number(JIG_WORK_SECS),
+      spec_work_secs: Number(SPEC_WORK_SECS),
+      freshness_invalidation: freshness,
+    },
+    explain: {
+      workload: `Real \`swarm-runner mcp-serve\` MCP server over ${opts.trials} measured trials against an isolated git repo with a deterministic ${JIG_WORK_SECS}s build-test jig and ${SPEC_WORK_SECS}s locked PDD spec test. Each trial measures (A) post-\`swarm.own\` \`run_check\`, post-FF-merge root \`run_check\`, and cross-verifier + post-FF-merge repeated \`verify{action:"run_spec_tests"}\`, and (B) static-finding (bare \`#[allow(dead_code)]\`) and locked-spec violation fail-fast \`run_check\` latency + jig execution counts, followed by freshness/force/hot-cache-fence invalidation assertions.`,
+      dominant_limiter: 'Prior full-check cache keys included owned_paths, eff_base, fallback_base, and specs_sig (invalidating identical trees on swarm.own and FF-merges), jigs ran unconditionally even after <50ms static/locked-spec failures, and run_spec_tests had no commit-keyed cache.',
+      measurement_hygiene: `Isolated git repo + SQLite run.db in outside-repo --state-dir; release-only binary enforcement; ${compareBin ? 'strict alternating A/B/B/A trial order on the same machine; ' : ''}freshness/invalidation proofs verified post-trials; lingeringProcesses: ${lingering}.`,
+    },
+    summary: errors === 0
+      ? metrics.map((m) => `${m.name}=${m.median}${m.unit === 'ms' ? 'ms' : ''}`).join(', ')
+      : `failed: ${errDetail}`,
+  };
+
+  fs.writeFileSync(path.join(evReal, 'result.json'), `${JSON.stringify(result, null, 2)}\n`);
+  fs.writeFileSync(path.join(evReal, 'summary.json'), `${JSON.stringify(result, null, 2)}\n`);
+  process.stdout.write(`${result.summary}\n`);
+  process.stdout.write(`lingeringProcesses: ${lingering}\n`);
+  if (errors > 0 || lingering > 0 || anyRegressed) {
+    process.exit(1);
+  }
+}
+
+main().catch((err) => {
+  process.stderr.write(`fatal: ${err && err.stack ? err.stack : err}\n`);
+  process.exit(1);
+});
