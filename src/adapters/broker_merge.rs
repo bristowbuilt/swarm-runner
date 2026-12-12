@@ -1,6 +1,7 @@
 //! The merge queue: merges each approved builder's exact commit into the branch the repository
 //! root had checked out when the run started, one merge at a time.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
@@ -11,8 +12,9 @@ use crate::adapters::git;
 use crate::core::board::MemberRecord;
 use crate::core::checks::verify_owned_paths;
 use crate::core::completion::{BuilderTip, VerificationLedger, latest_word};
+use crate::core::pdd::PddSpec;
 use crate::core::ticket::{Ticket, ticket_of};
-use crate::core::types::MemberName;
+use crate::core::types::{MemberName, RoleId};
 
 pub(super) const BASE_BRANCH_META_KEY: &str = "base_branch";
 const MERGE_QUEUE_SENDER: &str = "merge-queue";
@@ -273,8 +275,21 @@ impl SwarmBroker {
         let outside = if q.owned_paths.is_empty() {
             Ok(Vec::new())
         } else {
+            let specs = self
+                .list_pdd_specs()
+                .map(|all| super::broker_checks::specs_for_member(all, &q.name, RoleId::Builder))
+                .unwrap_or_default();
+            let exempt = exempt_locked_spec_paths_for_merge(root, &q.tip, &specs);
             git::merge_would_change(root, &q.tip).map(|changed| {
-                verify_owned_paths(&q.owned_paths, &changed)
+                let effective: Vec<String> = if exempt.is_empty() {
+                    changed
+                } else {
+                    changed
+                        .into_iter()
+                        .filter(|path| !exempt.contains(path))
+                        .collect()
+                };
+                verify_owned_paths(&q.owned_paths, &effective)
                     .into_iter()
                     .map(|finding| finding.path)
                     .collect::<Vec<String>>()
@@ -523,6 +538,43 @@ fn report(stopped: Option<(StopReason, String)>, builders: Vec<MergeStatus>) -> 
         stop_reason,
         builders,
     }
+}
+
+/// Paths introduced by a locked PDD spec (either ancestor or cherry-picked onto `tip`) whose blob
+/// at `tip` is byte-identical to its blob at `lock_commit`, so `merge_one` exempts untouched
+/// locked-spec files from the builder's `owned_paths` fence while still refusing any tampered file.
+fn exempt_locked_spec_paths_for_merge(
+    root: &Path,
+    tip: &str,
+    locked_specs: &[PddSpec],
+) -> BTreeSet<String> {
+    let mut exempt = BTreeSet::new();
+    for spec in locked_specs {
+        let Some(lock_commit) = spec
+            .locked_commit
+            .as_deref()
+            .filter(|sha| !sha.trim().is_empty())
+        else {
+            continue;
+        };
+        let spec_on_branch = git::is_ancestor(root, lock_commit, tip)
+            || git::is_cherry_picked(root, lock_commit, tip);
+        if !spec_on_branch {
+            continue;
+        }
+        let Some(mb) = git::merge_base(root, "HEAD", lock_commit) else {
+            continue;
+        };
+        let Ok(spec_introduced) = git::committed_diff_files(root, &mb, lock_commit) else {
+            continue;
+        };
+        for path in spec_introduced {
+            if git::blob_oid_at(root, tip, &path) == git::blob_oid_at(root, lock_commit, &path) {
+                exempt.insert(path);
+            }
+        }
+    }
+    exempt
 }
 
 fn short(sha: &str) -> &str {

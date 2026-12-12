@@ -7,7 +7,9 @@ use chrono::Utc;
 use crate::adapters::broker::{BrokerError, MergeReport, SwarmBroker};
 use crate::adapters::config::CacheConfig;
 use crate::adapters::git;
-use crate::adapters::jigs::{CheckStatus, CheckSuiteReport, check_timeout, run_shell_within_limit};
+use crate::adapters::jigs::{
+    CheckStatus, CheckSuiteReport, check_timeout, collect_source_files, run_shell_within_limit,
+};
 use crate::adapters::store::{BoardStore, ChannelInfo};
 use crate::adapters::verify_pack::{
     VerifyPackRunOptions, discover_verification_packs, run_verification_pack,
@@ -29,7 +31,7 @@ use crate::core::completion::{
 use crate::core::error::CoreError;
 use crate::core::formal::FormalCheckRun;
 use crate::core::mentions::parse_post_signals;
-use crate::core::pdd::{PddSpec, validate_role_separation};
+use crate::core::pdd::{PddSpec, matches_simple_glob, validate_role_separation};
 use crate::core::ticket::{IMPLICIT_TICKET_ID, Ticket, assign_member, may_sign, ticket_of};
 use crate::core::types::{MemberName, MemberState, ProofTier, RoleId, Seq, WorkflowMode};
 use crate::core::verify_pack::{VerificationPackRun, evaluate_pack_runs};
@@ -1982,10 +1984,233 @@ fn format_exit_code(code: Option<i32>) -> String {
     code.map_or_else(|| "none".to_owned(), |c| c.to_string())
 }
 
+/// Build/cache output directory names whose untracked files generated during `lock_spec`'s
+/// `build_command` / `test_command` are tolerated (while pre-lock dirtiness and tracked-file
+/// mutations remain strictly refused).
+const LOCK_BUILD_ARTIFACT_DIRS: &[&str] = &[
+    ".build",
+    "target",
+    "build",
+    "dist",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".turbo",
+    ".parcel-cache",
+    ".vite",
+    "node_modules",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "DerivedData",
+    ".swiftpm",
+    "coverage",
+    ".nyc_output",
+    "out",
+];
+
+fn is_build_artifact_path(rel_path: &str) -> bool {
+    let trimmed = rel_path.trim_matches('"');
+    let norm = trimmed.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    norm.split('/')
+        .any(|seg| LOCK_BUILD_ARTIFACT_DIRS.contains(&seg))
+}
+
+fn shell_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+fn find_cargo_package_dir(workspace: &Path, rel_file: &str) -> Option<PathBuf> {
+    let mut cur = workspace.join(rel_file).parent()?.to_path_buf();
+    loop {
+        if cur.join("Cargo.toml").is_file() {
+            return Some(cur);
+        }
+        if cur == workspace {
+            return None;
+        }
+        if !cur.pop() || !cur.starts_with(workspace) {
+            return None;
+        }
+    }
+}
+
+fn parse_cargo_edition(cargo_toml: &Path) -> Option<&'static str> {
+    let text = std::fs::read_to_string(cargo_toml).ok()?;
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        let Some((lhs, rhs)) = line.split_once('=') else {
+            continue;
+        };
+        if lhs.trim() != "edition" {
+            continue;
+        }
+        match rhs.trim().trim_matches('"') {
+            "2024" => return Some("2024"),
+            "2021" => return Some("2021"),
+            "2018" => return Some("2018"),
+            "2015" => return Some("2015"),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn detect_cargo_edition(pkg_dir: &Path, workspace: &Path) -> &'static str {
+    parse_cargo_edition(&pkg_dir.join("Cargo.toml"))
+        .or_else(|| {
+            (pkg_dir != workspace)
+                .then(|| parse_cargo_edition(&workspace.join("Cargo.toml")))
+                .flatten()
+        })
+        .unwrap_or("2021")
+}
+
+fn is_rust_source_path(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+}
+
+/// Collects locked `.rs` files in `workspace` grouped by their nearest enclosing Cargo package
+/// directory (`Cargo.toml`). Non-Rust repos or non-existent paths return an empty map.
+fn locked_cargo_rust_files(
+    workspace: &Path,
+    locked_paths: &[String],
+) -> BTreeMap<PathBuf, Vec<String>> {
+    let mut concrete_rs = BTreeSet::new();
+    let mut glob_patterns = Vec::new();
+    for raw in locked_paths {
+        let norm = raw
+            .trim()
+            .replace('\\', "/")
+            .trim_start_matches("./")
+            .to_owned();
+        if norm.is_empty() || norm.contains("..") {
+            continue;
+        }
+        if norm.contains('*') || norm.contains('?') || norm.ends_with('/') {
+            glob_patterns.push(norm);
+        } else if is_rust_source_path(&norm) && workspace.join(&norm).is_file() {
+            concrete_rs.insert(norm);
+        }
+    }
+    if !glob_patterns.is_empty() {
+        for sf in collect_source_files(workspace, &[]) {
+            if is_rust_source_path(&sf.path)
+                && glob_patterns
+                    .iter()
+                    .any(|pat| matches_simple_glob(pat, &sf.path))
+            {
+                concrete_rs.insert(sf.path);
+            }
+        }
+    }
+    let mut by_pkg: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+    for rel in concrete_rs {
+        if let Some(pkg_dir) = find_cargo_package_dir(workspace, &rel) {
+            by_pkg.entry(pkg_dir).or_default().push(rel);
+        }
+    }
+    by_pkg
+}
+
+fn integration_test_target_name(
+    pkg_dir: &Path,
+    workspace: &Path,
+    rel_file: &str,
+) -> Option<String> {
+    let full = workspace.join(rel_file);
+    let in_pkg = full.strip_prefix(pkg_dir).ok()?;
+    let norm = in_pkg.to_string_lossy().replace('\\', "/");
+    let rest = norm.strip_prefix("tests/")?;
+    if !rest.contains('/') {
+        return rest.strip_suffix(".rs").map(ToOwned::to_owned);
+    }
+    rest.strip_suffix("/main.rs")
+        .filter(|dir| !dir.contains('/'))
+        .map(ToOwned::to_owned)
+}
+
+fn check_locked_rust_fmt(
+    workspace: &Path,
+    rust_files_by_pkg: &BTreeMap<PathBuf, Vec<String>>,
+    cache: &CacheConfig,
+    limit: Option<Duration>,
+    refuse: &impl Fn(String) -> BrokerError,
+) -> Result<(), BrokerError> {
+    for (pkg_dir, files) in rust_files_by_pkg {
+        let edition = detect_cargo_edition(pkg_dir, workspace);
+        let quoted: Vec<String> = files.iter().map(|f| shell_quote(f)).collect();
+        let cmd = format!("rustfmt --edition {edition} --check {}", quoted.join(" "));
+        let (code, tail) = run_spec_command(&cmd, workspace, cache, limit).map_err(refuse)?;
+        if code != Some(0) {
+            let code_label = format_exit_code(code);
+            return Err(refuse(format!(
+                "locked Rust spec file(s) failed rustfmt formatting check (`{cmd}`, exit {code_label}): run `cargo fmt`, commit, and lock again. Output tail:\n{tail}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn check_locked_rust_clippy(
+    workspace: &Path,
+    rust_files_by_pkg: &BTreeMap<PathBuf, Vec<String>>,
+    cache: &CacheConfig,
+    limit: Option<Duration>,
+    refuse: &impl Fn(String) -> BrokerError,
+) -> Result<(), BrokerError> {
+    for (pkg_dir, files) in rust_files_by_pkg {
+        let mut test_targets = BTreeSet::new();
+        let mut needs_all_tests = false;
+        for rel in files {
+            if let Some(target_name) = integration_test_target_name(pkg_dir, workspace, rel) {
+                test_targets.insert(target_name);
+            } else {
+                needs_all_tests = true;
+            }
+        }
+        let manifest_arg = if pkg_dir == workspace {
+            String::new()
+        } else {
+            let manifest_path = pkg_dir.join("Cargo.toml");
+            let rel_manifest = manifest_path.strip_prefix(workspace).map_or_else(
+                |_| manifest_path.to_string_lossy().into_owned(),
+                |p| p.to_string_lossy().replace('\\', "/"),
+            );
+            format!(" --manifest-path {}", shell_quote(&rel_manifest))
+        };
+        let target_args = if needs_all_tests || test_targets.is_empty() {
+            " --tests".to_owned()
+        } else {
+            let mut args = String::new();
+            for target in &test_targets {
+                args.push_str(" --test ");
+                args.push_str(&shell_quote(target));
+            }
+            args
+        };
+        let cmd = format!("cargo clippy{manifest_arg}{target_args} -- -D warnings");
+        let (code, tail) = run_spec_command(&cmd, workspace, cache, limit).map_err(refuse)?;
+        if code != Some(0) {
+            let code_label = format_exit_code(code);
+            return Err(refuse(format!(
+                "locked Rust spec file(s) failed clippy lint check (`{cmd}`, exit {code_label}): fix clippy warnings in the spec test(s), commit, and lock again. Output tail:\n{tail}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Refuses a spec lock unless, in the author's `workspace` at exactly `commit` with nothing
-/// uncommitted or untracked, `build_command` (if any) succeeds and `test_command` fails: tests
-/// that pass before anything is implemented prove nothing. The workspace must still be at
-/// `commit` and untouched after the commands. A spec without `test_command` passes unchecked.
+/// uncommitted or untracked, locked Rust tests pass `rustfmt` and `cargo clippy`, `build_command`
+/// (if any) succeeds, and `test_command` fails: tests that pass before anything is implemented
+/// prove nothing. After the commands run, `HEAD` and tracked files must remain unchanged (untracked
+/// build output artifacts like `.build/` or `target/` created during the build are tolerated). A
+/// spec without `test_command` passes unchecked.
 pub(super) fn check_spec_fails_against_outlines(
     actor: &MemberName,
     repo_root: &Path,
@@ -2006,7 +2231,7 @@ pub(super) fn check_spec_fails_against_outlines(
         })
     };
     let where_ = workspace.display();
-    let at_commit_and_pristine = |after: &str| -> Result<(), BrokerError> {
+    let check_head = |after: &str| -> Result<(), BrokerError> {
         let head = git::head_sha(workspace).map_err(|e| {
             refuse(format!(
                 "cannot read the spec author's workspace {where_} ({e}); the spec's tests run there at lock"
@@ -2017,18 +2242,28 @@ pub(super) fn check_spec_fails_against_outlines(
                 "the spec author's workspace {where_} is at {head}, not {commit}{after}; lock at its HEAD, or check out {commit} there first"
             )));
         }
-        // An author on the main checkout has the untracked run directory `.swarm/`; a worktree
-        // has the harness's cache links. Ignored files (`target/`) are not listed.
-        let mut skip = worktree_cache::warmer_links(repo_root, workspace);
-        skip.push(".swarm");
-        if !git::is_worktree_pristine(workspace, &skip)? {
-            return Err(refuse(format!(
-                "the spec author's workspace {where_} has uncommitted or untracked files{after}; commit the spec and outlines (tests included), then lock at the new commit"
-            )));
-        }
         Ok(())
     };
-    at_commit_and_pristine("")?;
+    // An author on the main checkout has the untracked run directory `.swarm/`; a worktree
+    // has the harness's cache links. Ignored files (`target/`) are not listed.
+    let mut skip = worktree_cache::warmer_links(repo_root, workspace);
+    skip.push(".swarm");
+
+    // 1. Pre-lock cleanliness: refuse ANY uncommitted or untracked file before build/lint runs.
+    check_head("")?;
+    if !git::is_worktree_pristine(workspace, &skip)? {
+        return Err(refuse(format!(
+            "the spec author's workspace {where_} has uncommitted or untracked files; commit the spec and outlines (tests included), then lock at the new commit"
+        )));
+    }
+
+    // 2. Pre-lock rustfmt check on locked Rust test files inside Cargo crates.
+    let locked_rust_files = locked_cargo_rust_files(workspace, &spec.locked_paths);
+    if !locked_rust_files.is_empty() {
+        check_locked_rust_fmt(workspace, &locked_rust_files, cache, limit, &refuse)?;
+    }
+
+    // 3. Build check (if configured).
     let run = |command: &str| run_spec_command(command, workspace, cache, limit).map_err(refuse);
     if let Some(build) = spec.build_command.as_deref() {
         let (code, tail) = run(build)?;
@@ -2048,6 +2283,13 @@ pub(super) fn check_spec_fails_against_outlines(
             }
         }
     }
+
+    // 4. Pre-lock clippy check on locked Rust test targets (after build_command warms artifacts).
+    if !locked_rust_files.is_empty() {
+        check_locked_rust_clippy(workspace, &locked_rust_files, cache, limit, &refuse)?;
+    }
+
+    // 5. Verify spec tests fail against outlines (never lock a hollow spec).
     let (code, tail) = run(test_command)?;
     match classify_command_outcome(code, &tail) {
         SpecCommandOutcome::Passed => {
@@ -2063,8 +2305,26 @@ pub(super) fn check_spec_fails_against_outlines(
         }
         SpecCommandOutcome::TestFailed => {}
     }
-    // A result only counts for `commit` if nothing moved or wrote tracked files meanwhile.
-    at_commit_and_pristine(" after the spec's commands ran")
+
+    // 6. Post-command integrity check: HEAD and tracked files must be untouched, while untracked
+    //    build output artifacts (e.g. `ios/.build/`, `target/`) created by the build are tolerated.
+    check_head(" after the spec's commands ran")?;
+    if !git::is_working_tree_clean(workspace)? {
+        return Err(refuse(format!(
+            "the spec author's workspace {where_} has modified tracked files after the spec's commands ran; spec commands must not mutate tracked files during lock"
+        )));
+    }
+    let unexpected_untracked: Vec<String> = git::uncommitted_paths(workspace, &skip)?
+        .into_iter()
+        .filter(|p| !is_build_artifact_path(p))
+        .collect();
+    if !unexpected_untracked.is_empty() {
+        return Err(refuse(format!(
+            "the spec author's workspace {where_} has uncommitted or untracked files after the spec's commands ran ({}); commit or clean them, then lock again",
+            some_of(&unexpected_untracked)
+        )));
+    }
+    Ok(())
 }
 
 /// Refuses a Layer 1 pass unless, in `target`'s `workspace`, the spec's `build_command` (if any)
