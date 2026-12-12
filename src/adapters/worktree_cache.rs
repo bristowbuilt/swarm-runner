@@ -7,6 +7,10 @@ use crate::adapters::config::CacheConfig;
 /// Directories pre-warmed from the root repo into new git worktrees when git-ignored.
 pub const WARM_CACHE_PATHS: &[&str] = &["target", "node_modules", ".next/cache", ".turbo", ".venv"];
 
+/// Default maximum size (10 GiB) for cloning a root repo's `target/` into a new worktree.
+/// Skipping oversized `target/` trees prevents stale Cargo bloat from multiplying across worktrees.
+pub const DEFAULT_MAX_WARM_TARGET_BYTES: u64 = 10 * 1024 * 1024 * 1024;
+
 const NODE_LOCKFILES: &[&str] = &[
     "package-lock.json",
     "pnpm-lock.yaml",
@@ -54,9 +58,29 @@ pub fn warm_worktree_caches_with_mode(
     worktree_dir: &Path,
     allow_apfs_clone: bool,
 ) -> Vec<WarmCacheOutcome> {
+    warm_worktree_caches_with_limits(
+        repo,
+        worktree_dir,
+        allow_apfs_clone,
+        Some(max_warm_target_bytes()),
+    )
+}
+
+pub fn warm_worktree_caches_with_limits(
+    repo: &Path,
+    worktree_dir: &Path,
+    allow_apfs_clone: bool,
+    max_target_bytes: Option<u64>,
+) -> Vec<WarmCacheOutcome> {
     let mut outcomes = Vec::with_capacity(WARM_CACHE_PATHS.len());
     for &rel_path in WARM_CACHE_PATHS {
-        let strategy = warm_single_cache(repo, worktree_dir, rel_path, allow_apfs_clone);
+        let strategy = warm_single_cache(
+            repo,
+            worktree_dir,
+            rel_path,
+            allow_apfs_clone,
+            max_target_bytes,
+        );
         outcomes.push(WarmCacheOutcome { rel_path, strategy });
     }
     outcomes
@@ -194,6 +218,7 @@ fn warm_single_cache(
     worktree_dir: &Path,
     rel_path: &'static str,
     allow_apfs_clone: bool,
+    max_target_bytes: Option<u64>,
 ) -> WarmCacheStrategy {
     let src = repo.join(rel_path);
     if !src.is_dir() {
@@ -209,7 +234,16 @@ fn warm_single_cache(
 
     let canonical_src = crate::adapters::platform::canonicalize(&src).unwrap_or(src);
 
+    if rel_path == "target"
+        && max_target_bytes.is_some_and(|limit| dir_exceeds_bytes(&canonical_src, limit))
+    {
+        return WarmCacheStrategy::Skipped;
+    }
+
     if allow_apfs_clone && try_apfs_cow_clone(&canonical_src, &dst) {
+        if rel_path == "target" {
+            strip_cloned_target_incremental(&dst);
+        }
         return WarmCacheStrategy::ApfsClone;
     }
 
@@ -221,6 +255,72 @@ fn warm_single_cache(
     }
 
     WarmCacheStrategy::Skipped
+}
+
+fn max_warm_target_bytes() -> u64 {
+    std::env::var("SWARM_MAX_WARM_TARGET_GIB")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .and_then(|gib| gib.checked_mul(1024 * 1024 * 1024))
+        .unwrap_or(DEFAULT_MAX_WARM_TARGET_BYTES)
+}
+
+fn dir_exceeds_bytes(root: &Path, limit: u64) -> bool {
+    let mut total: u64 = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else {
+                total = total.saturating_add(meta.len());
+                if total > limit {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Removes Cargo `incremental/` session caches from a cloned worktree `target/` directory.
+/// Incremental caches are keyed to the original absolute path and cannot be reused across
+/// worktrees, so leaving them behind only pins gigabytes of stale APFS blocks.
+fn strip_cloned_target_incremental(dst_target: &Path) {
+    let Ok(level1) = fs::read_dir(dst_target) else {
+        return;
+    };
+    for entry in level1.flatten() {
+        let p1 = entry.path();
+        if !p1.is_dir() {
+            continue;
+        }
+        let inc1 = p1.join("incremental");
+        if inc1.is_dir() {
+            let _ = fs::remove_dir_all(&inc1);
+        }
+        if let Ok(level2) = fs::read_dir(&p1) {
+            for sub in level2.flatten() {
+                let p2 = sub.path();
+                if p2.is_dir() {
+                    let inc2 = p2.join("incremental");
+                    if inc2.is_dir() {
+                        let _ = fs::remove_dir_all(&inc2);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn is_git_ignored(repo: &Path, rel_path: &str) -> bool {
