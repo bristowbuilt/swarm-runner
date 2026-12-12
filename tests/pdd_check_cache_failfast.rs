@@ -611,8 +611,11 @@ fn inv_c1_runtime_tree_sha_cache_survives_own_ff_merge_and_freshness_invalidatio
     );
 
     // 8. Dirty tree neither READS from cache (on cached tree c2) nor WRITES to cache (on fresh c3).
-    let dirty_c2 = builder_ws.join("untracked.tmp");
-    write_file(&dirty_c2, "dirty\n");
+    //    Dirty an owned file (`src/b.rs`) so `clean_commit() == None` while the live ownership
+    //    fence passes.
+    let owned_b = builder_ws.join("src/b.rs");
+    let orig_b = fs::read_to_string(&owned_b).expect("read original src/b.rs");
+    write_file(&owned_b, "pub fn b() -> u32 { 200 }\n");
     let r_dirty_read = fix
         .broker
         .run_checks_with_options(&builder, None, true, None, CheckMode::Full, false)
@@ -623,7 +626,7 @@ fn inv_c1_runtime_tree_sha_cache_survives_own_ff_merge_and_freshness_invalidatio
         4,
         "dirty working tree must not read from jig cache"
     );
-    fs::remove_file(&dirty_c2).expect("remove dirty file");
+    write_file(&owned_b, &orig_b);
 
     // Fresh uncached commit `c3`: run while dirty first -> must NOT populate cache!
     let _c3 = commit_files(
@@ -631,15 +634,14 @@ fn inv_c1_runtime_tree_sha_cache_survives_own_ff_merge_and_freshness_invalidatio
         &[("src/a.rs", "pub fn a() -> u32 { 44 }\n")],
         "fresh commit c3",
     );
-    let dirty_c3 = builder_ws.join("dirty_c3.tmp");
-    write_file(&dirty_c3, "dirty on c3\n");
+    write_file(&owned_b, "pub fn b() -> u32 { 300 }\n");
     let r_dirty_write = fix
         .broker
         .run_checks_with_options(&builder, None, true, None, CheckMode::Full, false)
         .expect("dirty check on uncached c3");
     assert_eq!(r_dirty_write.status, CheckStatus::Pass);
     assert_eq!(count_lines(&fix.count_file), 5);
-    fs::remove_file(&dirty_c3).expect("clean c3");
+    write_file(&owned_b, &orig_b);
 
     let r_clean_c3_first = fix
         .broker
