@@ -17,6 +17,7 @@ pub mod hub_system;
 pub mod hub_web;
 pub mod impact;
 pub mod integrations;
+pub mod jev;
 pub mod jigs;
 pub mod linear;
 pub mod mcp;

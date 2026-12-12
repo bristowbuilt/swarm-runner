@@ -14,6 +14,7 @@ pub mod github;
 pub mod github_scope;
 pub mod impact;
 pub mod integrations;
+pub mod jev;
 pub mod linear;
 pub mod mechanic;
 pub mod mentions;

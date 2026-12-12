@@ -176,6 +176,22 @@ impl SwarmBroker {
         }
     }
 
+    /// Appends a Jev decision receipt to `run.db` (persisted across broker reopen).
+    pub fn append_jev_receipt(
+        &self,
+        receipt: &crate::core::jev::JevDecisionReceipt,
+    ) -> Result<(), BrokerError> {
+        let _ = receipt;
+        todo!("persist JevDecisionReceipt into run.db")
+    }
+
+    /// Returns all persisted Jev decision receipts from `run.db` in insertion order.
+    pub fn get_jev_receipts(
+        &self,
+    ) -> Result<Vec<crate::core::jev::JevDecisionReceipt>, BrokerError> {
+        todo!("load JevDecisionReceipt rows from run.db")
+    }
+
     /// The run's tickets: the stored list, else the implicit single ticket `t1`.
     pub fn get_tickets(&self) -> Result<Vec<Ticket>, BrokerError> {
         let mode = self.get_workflow_mode()?;
