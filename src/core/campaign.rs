@@ -292,7 +292,7 @@ pub fn compose_campaign_goal(title: &str, tickets: &[CampaignTicket]) -> String 
         )
     };
     let rule5 = if tickets.len() >= 2 {
-        "5. Once every ticket is merged, add one `@reviewer` + `@qa` audit of the whole campaign over `base..HEAD` (no `ticket`; `@reviewer` records `verify{action:\"record_blast_radius\", whole_run:true}` and `verify{action:\"record_signoff\", whole_run:true}`), then run `run_check{mode:\"full\"}` on the final HEAD before the final `[done]`. The broker refuses `[done]` without that whole-run approval at HEAD."
+        "5. Once every ticket is merged, add one `@reviewer` audit of the whole campaign over `base..HEAD` (no `ticket`; `@reviewer` records `verify{action:\"record_blast_radius\", whole_run:true}` and `verify{action:\"record_signoff\", whole_run:true}`), then run `run_check{mode:\"full\"}` on the final HEAD before the final `[done]`. The broker refuses `[done]` without that whole-run approval at HEAD, auto-executes deterministic verification packs at `[done]`, and reserves `@qa` only for pack failures or exploratory/UI QA."
             .to_owned()
     } else {
         "5. Once the ticket is approved and merged, ensure `@reviewer` records the Step-4 blast-radius proof (`verify{action:\"record_blast_radius\"}`) and confirm `run_check{mode:\"full\"}` passes on the final HEAD before the final `[done]` (no extra whole-run review is needed unless another ticket is added mid-run)."
