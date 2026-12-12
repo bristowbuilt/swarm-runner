@@ -35,6 +35,12 @@ tempfile = "3.19"
 [target.'cfg(windows)'.dependencies]
 win32job = "2.1"
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 [lints.rust]
 missing_debug_implementations = "warn"
 redundant_imports = "deny"

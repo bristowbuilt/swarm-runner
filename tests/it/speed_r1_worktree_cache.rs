@@ -14,7 +14,8 @@ use tempfile::TempDir;
 use swarm_runner::adapters::config::{CacheConfig, load_or_detect_project_config};
 use swarm_runner::adapters::git::{create_worktree, is_working_tree_clean, remove_worktree};
 use swarm_runner::adapters::worktree_cache::{
-    WarmCacheStrategy, build_cache_env_overrides_with_env, warm_worktree_caches_with_mode,
+    WarmCacheStrategy, build_cache_env_overrides_with_env, warm_worktree_caches_with_limits,
+    warm_worktree_caches_with_mode,
 };
 
 fn init_repo_with_caches(dir: &Path) {
@@ -217,4 +218,52 @@ fn cache_config_and_env_overrides_support_cargo_target_dir_and_sccache() {
         Some(fake_sccache),
     );
     assert_eq!(preserved, Vec::<(&str, String)>::new());
+}
+
+#[test]
+fn target_warming_strips_incremental_and_skips_oversized_targets() {
+    let tmp = TempDir::new().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    init_repo_with_caches(&repo);
+
+    // Populate a Cargo incremental cache inside root target/debug/incremental.
+    fs::create_dir_all(repo.join("target/debug/incremental/session-1")).expect("mkdir inc");
+    fs::write(
+        repo.join("target/debug/incremental/session-1/dep-graph.bin"),
+        vec![0_u8; 256],
+    )
+    .expect("write inc");
+
+    // 1. When target/ is within the size cap, target/ clones without incremental/,
+    //    while root repo incremental/ remains intact.
+    let wt_small = tmp.path().join("wt-small");
+    fs::create_dir_all(&wt_small).expect("mkdir wt-small");
+    let outcomes = warm_worktree_caches_with_limits(&repo, &wt_small, true, Some(1024 * 1024));
+    let target_outcome = outcomes
+        .iter()
+        .find(|o| o.rel_path == "target")
+        .expect("target outcome");
+    assert_eq!(target_outcome.strategy, WarmCacheStrategy::ApfsClone);
+    assert!(wt_small.join("target/debug/stamp.txt").is_file());
+    assert!(!wt_small.join("target/debug/incremental").exists());
+    assert!(
+        repo.join("target/debug/incremental/session-1/dep-graph.bin")
+            .is_file()
+    );
+
+    // 2. When target/ exceeds the size cap, target/ is skipped while other caches still warm.
+    let wt_capped = tmp.path().join("wt-capped");
+    fs::create_dir_all(&wt_capped).expect("mkdir wt-capped");
+    let capped = warm_worktree_caches_with_limits(&repo, &wt_capped, true, Some(64));
+    let capped_target = capped
+        .iter()
+        .find(|o| o.rel_path == "target")
+        .expect("target outcome");
+    let capped_node = capped
+        .iter()
+        .find(|o| o.rel_path == "node_modules")
+        .expect("node_modules outcome");
+    assert_eq!(capped_target.strategy, WarmCacheStrategy::Skipped);
+    assert!(!wt_capped.join("target").exists());
+    assert_eq!(capped_node.strategy, WarmCacheStrategy::ApfsClone);
 }
