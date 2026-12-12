@@ -330,8 +330,6 @@ fn base_ui_ctx<'a>(
     ledger: &'a VerificationLedger,
     builders: &'a [BuilderTip],
     tickets: &'a [TicketGateStatus],
-    frontend_ui_active: bool,
-    ui_files_changed: bool,
     visual_waiver: Option<&'a VisualWaiver>,
 ) -> CompletionGateContext<'a> {
     CompletionGateContext {
@@ -344,8 +342,8 @@ fn base_ui_ctx<'a>(
         tickets,
         specs,
         ledger,
-        frontend_ui_active,
-        ui_files_changed,
+        frontend_ui_active: true,
+        ui_files_changed: true,
         visual_waiver,
         formal_files_changed: false,
         override_reason: None,
@@ -389,20 +387,24 @@ fn add_worker_with_model(
 // =========================================================================
 
 fn assert_spec_author_t2_mandates(label: &str, doc: &str) {
-    let section = extract_h2_section(doc, "What gets a spec")
-        .unwrap_or_else(|| panic!("{label}: missing `## What gets a spec` section"));
+    let section_opt = extract_h2_section(doc, "What gets a spec");
+    assert!(
+        section_opt.is_some(),
+        "{label}: missing `## What gets a spec` section"
+    );
+    let section = section_opt.expect("checked above");
     let items = extract_markdown_items(&section);
 
     // 1. Compound-fault coverage mandate.
-    let compound_item = items
-        .iter()
-        .find(|item| {
-            let low = item.to_ascii_lowercase();
-            low.contains("compound") && low.contains("fault")
-        })
-        .unwrap_or_else(|| {
-            panic!("{label}: `## What gets a spec` must have a dedicated compound-fault mandate")
-        });
+    let compound_opt = items.iter().find(|item| {
+        let low = item.to_ascii_lowercase();
+        low.contains("compound") && low.contains("fault")
+    });
+    assert!(
+        compound_opt.is_some(),
+        "{label}: `## What gets a spec` must have a dedicated compound-fault mandate"
+    );
+    let compound_item = compound_opt.expect("checked above");
     let compound_low = compound_item.to_ascii_lowercase();
     assert!(
         compound_low.contains("must"),
@@ -427,18 +429,16 @@ fn assert_spec_author_t2_mandates(label: &str, doc: &str) {
     }
 
     // 2. Persistence-across-reopen coverage mandate.
-    let reopen_item = items
-        .iter()
-        .find(|item| {
-            let low = item.to_ascii_lowercase();
-            (low.contains("reopen") || low.contains("cold-reopen"))
-                && (low.contains("persist") || low.contains("cache") || low.contains("sqlite"))
-        })
-        .unwrap_or_else(|| {
-            panic!(
-                "{label}: `## What gets a spec` must have a dedicated persistence-across-reopen mandate"
-            )
-        });
+    let reopen_opt = items.iter().find(|item| {
+        let low = item.to_ascii_lowercase();
+        (low.contains("reopen") || low.contains("cold-reopen"))
+            && (low.contains("persist") || low.contains("cache") || low.contains("sqlite"))
+    });
+    assert!(
+        reopen_opt.is_some(),
+        "{label}: `## What gets a spec` must have a dedicated persistence-across-reopen mandate"
+    );
+    let reopen_item = reopen_opt.expect("checked above");
     let reopen_low = reopen_item.to_ascii_lowercase();
     assert!(
         reopen_low.contains("must"),
@@ -480,22 +480,24 @@ fn assert_spec_author_t2_mandates(label: &str, doc: &str) {
 }
 
 fn assert_reviewer_t2_mandates(label: &str, doc: &str) {
-    let section = extract_h2_section(doc, "Reviewing and challenging specs")
-        .unwrap_or_else(|| panic!("{label}: missing `## Reviewing and challenging specs` section"));
+    let section_opt = extract_h2_section(doc, "Reviewing and challenging specs");
+    assert!(
+        section_opt.is_some(),
+        "{label}: missing `## Reviewing and challenging specs` section"
+    );
+    let section = section_opt.expect("checked above");
     let items = extract_markdown_items(&section);
 
-    let fault_matrix_item = items
-        .iter()
-        .find(|item| {
-            let low = item.to_ascii_lowercase();
-            (low.contains("compound") && low.contains("fault"))
-                && (low.contains("reopen") || low.contains("persistence"))
-        })
-        .unwrap_or_else(|| {
-            panic!(
-                "{label}: `## Reviewing and challenging specs` must require blocking specs lacking compound-fault or reopen-persistence tests"
-            )
-        });
+    let fault_matrix_opt = items.iter().find(|item| {
+        let low = item.to_ascii_lowercase();
+        (low.contains("compound") && low.contains("fault"))
+            && (low.contains("reopen") || low.contains("persistence"))
+    });
+    assert!(
+        fault_matrix_opt.is_some(),
+        "{label}: `## Reviewing and challenging specs` must require blocking specs lacking compound-fault or reopen-persistence tests"
+    );
+    let fault_matrix_item = fault_matrix_opt.expect("checked above");
     let fm_low = fault_matrix_item.to_ascii_lowercase();
     assert!(
         contains_any_ci(&fm_low, &["block", "reject", "must"]),
@@ -1215,8 +1217,6 @@ fn inv_t2_completion_gate_pure_visual_critic_and_waiver_rules() {
         &base_ledger,
         &builders,
         &tickets,
-        true,
-        true,
         None,
     ));
     assert!(
@@ -1244,8 +1244,6 @@ fn inv_t2_completion_gate_pure_visual_critic_and_waiver_rules() {
             &base_ledger,
             &builders,
             &tickets,
-            true,
-            true,
             Some(&w),
         ));
         assert!(
@@ -1269,8 +1267,6 @@ fn inv_t2_completion_gate_pure_visual_critic_and_waiver_rules() {
         &base_ledger,
         &builders,
         &tickets,
-        true,
-        true,
         Some(&unanchored),
     ));
     assert!(
@@ -1294,8 +1290,6 @@ fn inv_t2_completion_gate_pure_visual_critic_and_waiver_rules() {
         &base_ledger,
         &builders,
         &tickets,
-        true,
-        true,
         Some(&h1_waiver),
     ));
     assert!(
@@ -1352,8 +1346,6 @@ fn inv_t2_completion_gate_pure_visual_critic_and_waiver_rules() {
         &h2_ledger,
         &h2_builders,
         &tickets,
-        true,
-        true,
         Some(&h1_waiver),
     ));
     assert!(
@@ -1389,8 +1381,6 @@ fn inv_t2_completion_gate_pure_visual_critic_and_waiver_rules() {
         &critic_ledger,
         &builders,
         &tickets,
-        true,
-        true,
         None,
     ));
     assert!(
@@ -1423,8 +1413,6 @@ fn inv_t2_completion_gate_pure_visual_critic_and_waiver_rules() {
         &stale_ledger,
         &stale_builders,
         &tickets,
-        true,
-        true,
         None,
     ));
     assert!(!stale.passed);
@@ -1451,8 +1439,6 @@ fn inv_t2_completion_gate_pure_visual_critic_and_waiver_rules() {
         &critic_ledger,
         &builders,
         &tickets,
-        true,
-        true,
         None,
     ));
     assert!(!rejected.passed);
@@ -1480,8 +1466,6 @@ fn inv_t2_completion_gate_pure_visual_critic_and_waiver_rules() {
         &self_sign_ledger,
         &builders,
         &tickets,
-        true,
-        true,
         None,
     ));
     assert!(
@@ -1508,27 +1492,15 @@ fn inv_t2_completion_gate_pure_visual_critic_and_waiver_rules() {
             &vqa_ledger,
             &builders,
             &tickets,
-            true,
-            true,
             None,
         ))
         .passed
     );
 
     // 9. UI-active with `ui_files_changed == false` does NOT require `@visual-critic`.
-    assert!(
-        evaluate_completion_gate(&base_ui_ctx(
-            Some("h1"),
-            &specs,
-            &base_ledger,
-            &builders,
-            &tickets,
-            true,
-            false,
-            None,
-        ))
-        .passed
-    );
+    let mut non_ui_ctx = base_ui_ctx(Some("h1"), &specs, &base_ledger, &builders, &tickets, None);
+    non_ui_ctx.ui_files_changed = false;
+    assert!(evaluate_completion_gate(&non_ui_ctx).passed);
 
     // 10. `WorkflowMode::DesignIteration` still requires `ProofKind::VisualQa` with screenshots;
     //     a `@visual-critic` `ReviewSignOff` without screenshots must NOT weaken it.
@@ -1540,16 +1512,9 @@ fn inv_t2_completion_gate_pure_visual_critic_and_waiver_rules() {
         "h1",
         true,
     ));
-    let mut di_ctx = base_ui_ctx(
-        Some("h1"),
-        &[],
-        &di_ledger,
-        &builders,
-        &tickets,
-        false,
-        false,
-        None,
-    );
+    let mut di_ctx = base_ui_ctx(Some("h1"), &[], &di_ledger, &builders, &tickets, None);
+    di_ctx.frontend_ui_active = false;
+    di_ctx.ui_files_changed = false;
     di_ctx.workflow_mode = WorkflowMode::DesignIteration;
     let di_blocked = evaluate_completion_gate(&di_ctx);
     assert!(
