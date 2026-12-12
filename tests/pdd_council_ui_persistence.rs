@@ -1141,8 +1141,7 @@ const rich = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
 const legacy = JSON.parse(fs.readFileSync(process.argv[4], 'utf8'));
 const richHtml = renderVerificationSection(rich, { repoId: 'r1', runId: 'run1' });
 const legacyHtml = renderVerificationSection(legacy, { repoId: 'r1', runId: 'run0' });
-process.stdout.write(JSON.stringify({ richHtml, legacyHtml }));
-process.exit(0);
+process.stdout.write(JSON.stringify({ richHtml, legacyHtml }), () => process.exit(0));
 ";
     fs::write(&harness_path, harness_code).expect("write verify_ui.js");
 
