@@ -277,6 +277,45 @@ impl SwarmBroker {
         Ok(guard.load_council_summary()?)
     }
 
+    /// Lists all persisted council judge/stage events for `round_id` from `run.db`.
+    pub fn list_council_judge_events(
+        &self,
+        round_id: &str,
+    ) -> Result<Vec<crate::core::council::CouncilJudgeEvent>, BrokerError> {
+        let guard = self.lock_store()?;
+        Ok(guard.list_council_judge_events(round_id)?)
+    }
+
+    /// Lists all persisted council Stage 2 triage entries for `round_id` from `run.db`.
+    pub fn list_council_triage(
+        &self,
+        round_id: &str,
+    ) -> Result<Vec<crate::core::council::TriageEntry>, BrokerError> {
+        let guard = self.lock_store()?;
+        Ok(guard.list_council_triage(round_id)?)
+    }
+
+    /// Initializes and persists a live 2-judge blind council on `head_sha` in `run.db`.
+    pub fn start_council(
+        &self,
+        head_sha: String,
+        max_fix_rounds: usize,
+        expected_judges: Vec<String>,
+    ) -> Result<crate::core::council::CouncilState, BrokerError> {
+        drop((head_sha, max_fix_rounds, expected_judges));
+        Err(BrokerError::Core(CoreError::InvalidConfig(
+            "not implemented: SwarmBroker::start_council".to_owned(),
+        )))
+    }
+
+    /// Loads the persisted live council state from `run.db`, if a council was started.
+    pub fn get_council_state(
+        &self,
+    ) -> Result<Option<crate::core::council::CouncilState>, BrokerError> {
+        let guard = self.lock_store()?;
+        Ok(guard.load_council_state()?)
+    }
+
     /// Persists the resolved `t=0` Jev launch plan into `run.db`.
     pub fn set_jev_launch_plan(
         &self,

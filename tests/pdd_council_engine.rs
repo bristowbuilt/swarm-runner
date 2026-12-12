@@ -504,6 +504,31 @@ fn inv_c2_1_trigger_policy_and_panel_selection_never_silently_substitute() {
         other => panic!("expected Ready with 2 distinct judges, got {other:?}"),
     }
 
+    // 6b. Reviewed families are DEPRIORITIZED, never excluded: healthy [Claude, Codex] with
+    //     ticket_reviewer_families=[Anthropic] must still produce Ready (Anthropic + OpenAI).
+    let deprioritized_sel = select_council_judges(
+        &cfg,
+        &[ProviderId::Claude, ProviderId::Codex],
+        &[ModelFamily::Anthropic],
+        false,
+    )
+    .expect("2 healthy families including reviewed family must still be Ready");
+    match deprioritized_sel {
+        CouncilPanelSelection::Ready { judges } => {
+            assert_eq!(judges.len(), 2);
+            let fams: BTreeSet<ModelFamily> = judges
+                .iter()
+                .map(|j| classify_model_family(&j.provider, &j.model))
+                .collect();
+            assert_eq!(
+                fams,
+                BTreeSet::from([ModelFamily::Anthropic, ModelFamily::OpenAi]),
+                "reviewed family must be deprioritized, not excluded: {fams:?}"
+            );
+        }
+        other => panic!("expected Ready with Anthropic + OpenAI, got {other:?}"),
+    }
+
     // 7. Missing provider + explicit --council -> PreflightError (fail loudly, never substitute!).
     let explicit_missing = select_council_judges(&cfg, &[ProviderId::Claude], &[], true)
         .expect("selection returns structured PreflightError");
@@ -761,6 +786,23 @@ async fn inv_c2_2_structural_blinding_omits_swarm_dir_and_blocks_judge_mcp_leaks
         .expect("add council-judge-1");
     let judge_token = judge_member.auth_token;
 
+    let normal_reviewer = broker
+        .add_worker(
+            &MemberName::coordinator(),
+            AddWorkerParams {
+                name: "reviewer-1".to_owned(),
+                role: RoleId::Reviewer,
+                model: Some("opus".to_owned()),
+                workspace: WorkspaceMode::Inherit,
+                brief: "ordinary ticket reviewer".to_owned(),
+                channels: vec![],
+                fork: None,
+                owned_paths: vec![],
+            },
+        )
+        .expect("add normal reviewer");
+    let normal_rev_token = normal_reviewer.auth_token;
+
     let router = build_mcp_router(Arc::clone(&broker));
     let (st, list_resp) = post_mcp(&router, &coord_token, "tools/list", json!({})).await;
     assert_eq!(st, StatusCode::OK);
@@ -786,6 +828,26 @@ async fn inv_c2_2_structural_blinding_omits_swarm_dir_and_blocks_judge_mcp_leaks
         json!(true),
         "live broker MCP must reject read_board for council judge: {rb_resp}"
     );
+
+    // Negative control: normal non-judge reviewer and coordinator STILL read the board cleanly!
+    for (label, tok) in [
+        ("normal reviewer", normal_rev_token.as_str()),
+        ("coordinator", coord_token.as_str()),
+    ] {
+        let (st_ok, ok_resp) = post_mcp(
+            &router,
+            tok,
+            "tools/call",
+            json!({ "name": "read_board", "arguments": {} }),
+        )
+        .await;
+        assert_eq!(st_ok, StatusCode::OK);
+        assert_eq!(
+            ok_resp["result"]["isError"],
+            json!(false),
+            "{label} must still be allowed to call read_board: {ok_resp}"
+        );
+    }
 }
 
 // =========================================================================
@@ -864,8 +926,12 @@ fn inv_c2_3_rubric_resolver_precedence_and_rule5_enforcement() {
     assert!(r1.content.contains("Explicit Override Criteria"));
     assert!(r1.content.contains("Inherited / Baseline Gap"));
 
-    // Idempotence of ensure_rule_5_enforced.
+    // Idempotence of ensure_rule_5_enforced (non-hollow: once must actually add Rule 5).
     let once = ensure_rule_5_enforced("# Plain Rubric\n");
+    assert!(
+        once.contains("Inherited / Baseline Gap") && once.contains("Spec Conflict"),
+        "ensure_rule_5_enforced must append Rule 5 when missing:\n{once}"
+    );
     let twice = ensure_rule_5_enforced(&once);
     assert_eq!(
         once, twice,
@@ -904,7 +970,56 @@ fn inv_c2_4_anonymizer_rejects_models_harness_and_roles_accepts_objective_citati
             validate_appeal_bullets(&bullets).is_err(),
             "validate_appeal_bullets must reject leaking bullet rationale: '{sample}'"
         );
+        let leaking_citation = vec![AppealBullet {
+            file: "src/core/council.rs".to_owned(),
+            line: Some(12),
+            citation: sample.to_owned(),
+            rationale: "Objective base comparison at line 12.".to_owned(),
+        }];
+        assert!(
+            validate_appeal_bullets(&leaking_citation).is_err(),
+            "validate_appeal_bullets must reject leaking bullet citation: '{sample}'"
+        );
     }
+
+    // Stage 2 submit_trace_audit MUST enforce anonymization on APPEAL_DEFENSIBLE bullets.
+    let mut leak_state = CouncilState::new(
+        "sha_leak_check".to_owned(),
+        1,
+        vec!["judge-1".to_owned(), "judge-2".to_owned()],
+    )
+    .expect("init leak state");
+    let mut j1 = clean_judge_submission("judge-1", ModelFamily::Google, 12);
+    j1.findings.push(p1_finding(
+        "f-leak-1",
+        "src/core/council.rs",
+        12,
+        "Boundary check issue",
+    ));
+    leak_state.submit_judge(j1).expect("j1");
+    leak_state
+        .submit_judge(clean_judge_submission("judge-2", ModelFamily::Anthropic, 4))
+        .expect("j2");
+    assert!(
+        leak_state
+            .submit_trace_audit(TraceAuditSubmission {
+                entries: vec![TriageEntry {
+                    finding_id: "f-leak-1".to_owned(),
+                    judge_id: "judge-1".to_owned(),
+                    severity: FindingSeverity::P1,
+                    disposition: TriageDisposition::AppealDefensible,
+                    rationale: "Spec conflict".to_owned(),
+                    appeal_bullets: vec![AppealBullet {
+                        file: "src/core/council.rs".to_owned(),
+                        line: Some(12),
+                        citation: "Claude Opus and swarm-runner verified line 12".to_owned(),
+                        rationale: "Pre-existing behavior".to_owned(),
+                    }],
+                }],
+            })
+            .is_err(),
+        "submit_trace_audit must reject APPEAL_DEFENSIBLE entries with non-anonymized bullets"
+    );
 
     // Objective, strictly anonymized citations pass cleanly.
     let clean_bullets = vec![
@@ -1101,26 +1216,56 @@ fn inv_c2_5_appeal_targeted_to_raising_judge_and_bounded_fix_round_escalation() 
             91,
             "Missing token scope check on refresh endpoint",
         ));
+        j1.findings.push(p1_finding(
+            "f-j1-base",
+            "src/legacy.rs",
+            10,
+            "Unchanged baseline helper",
+        ));
+        let mut j2 = clean_judge_submission("judge-2", ModelFamily::Anthropic, 6);
+        j2.findings.push(p1_finding(
+            "f-j2-base",
+            "src/old.rs",
+            22,
+            "Another unchanged baseline helper",
+        ));
         st.submit_judge(j1).expect("j1");
-        st.submit_judge(clean_judge_submission("judge-2", ModelFamily::Anthropic, 4))
-            .expect("j2");
+        st.submit_judge(j2).expect("j2");
         let outcome = st
             .submit_trace_audit(TraceAuditSubmission {
-                entries: vec![TriageEntry {
-                    finding_id: "f-app-1".to_owned(),
-                    judge_id: "judge-1".to_owned(),
-                    severity: FindingSeverity::P1,
-                    disposition: TriageDisposition::AppealDefensible,
-                    rationale: "Scope is validated at middleware boundary".to_owned(),
-                    appeal_bullets: vec![AppealBullet {
-                        file: "src/adapters/middleware.rs".to_owned(),
-                        line: Some(40),
-                        citation: "src/adapters/middleware.rs:40 enforces scope before handler"
-                            .to_owned(),
-                        rationale: "Handler is unreachable without verified token scope."
-                            .to_owned(),
-                    }],
-                }],
+                entries: vec![
+                    TriageEntry {
+                        finding_id: "f-app-1".to_owned(),
+                        judge_id: "judge-1".to_owned(),
+                        severity: FindingSeverity::P1,
+                        disposition: TriageDisposition::AppealDefensible,
+                        rationale: "Scope is validated at middleware boundary".to_owned(),
+                        appeal_bullets: vec![AppealBullet {
+                            file: "src/adapters/middleware.rs".to_owned(),
+                            line: Some(40),
+                            citation: "src/adapters/middleware.rs:40 enforces scope before handler"
+                                .to_owned(),
+                            rationale: "Handler is unreachable without verified token scope."
+                                .to_owned(),
+                        }],
+                    },
+                    TriageEntry {
+                        finding_id: "f-j1-base".to_owned(),
+                        judge_id: "judge-1".to_owned(),
+                        severity: FindingSeverity::P1,
+                        disposition: TriageDisposition::BaselineProven,
+                        rationale: "git show base:src/legacy.rs:10 matches".to_owned(),
+                        appeal_bullets: vec![],
+                    },
+                    TriageEntry {
+                        finding_id: "f-j2-base".to_owned(),
+                        judge_id: "judge-2".to_owned(),
+                        severity: FindingSeverity::P1,
+                        disposition: TriageDisposition::BaselineProven,
+                        rationale: "git show base:src/old.rs:22 matches".to_owned(),
+                        appeal_bullets: vec![],
+                    },
+                ],
             })
             .expect("trace audit");
         assert!(outcome.needs_stage3_appeal);
@@ -1129,6 +1274,11 @@ fn inv_c2_5_appeal_targeted_to_raising_judge_and_bounded_fix_round_escalation() 
             targeted,
             BTreeSet::from(["judge-1"]),
             "Stage 3 appeal MUST target ONLY the raising judge (judge-1), never judge-2"
+        );
+        assert_eq!(
+            outcome.appeal_targets.get("judge-1"),
+            Some(&vec!["f-app-1".to_owned()]),
+            "judge-1 appeal payload must scope strictly to its APPEAL_DEFENSIBLE finding"
         );
         st
     };
@@ -1349,4 +1499,455 @@ fn inv_c2_5_stage1_submission_rejects_invalid_strengths_weaknesses_and_scores() 
         state.submit_judge(inflated).is_err(),
         "category score sum > 100 must be rejected"
     );
+}
+
+#[test]
+fn inv_c2_5_concede_partial_panel_missing_triage_and_p2_non_blocking() {
+    let head = "sha_edge_001";
+    let expected = vec!["judge-1".to_owned(), "judge-2".to_owned()];
+
+    // 1. Partial panel (only 1 of 2 judges submitted) -> Pending, never AllowDone.
+    let mut partial = CouncilState::new(head.to_owned(), 1, expected.clone()).expect("init");
+    partial
+        .submit_judge(clean_judge_submission("judge-1", ModelFamily::Google, 2))
+        .expect("j1");
+    assert!(
+        matches!(
+            partial.evaluate_gate(true),
+            CouncilGateDecision::Pending { .. }
+        ),
+        "1 of 2 judges must remain Pending, got {:?}",
+        partial.evaluate_gate(true)
+    );
+
+    // 2. Both judges submitted, but BEFORE trace audit -> Pending, never AllowDone.
+    partial
+        .submit_judge(clean_judge_submission("judge-2", ModelFamily::Anthropic, 3))
+        .expect("j2");
+    assert!(
+        matches!(
+            partial.evaluate_gate(true),
+            CouncilGateDecision::Pending { .. }
+        ),
+        "2 of 2 judges before trace audit must remain Pending, got {:?}",
+        partial.evaluate_gate(true)
+    );
+
+    // 3. Missing triage entry for an existing Stage 1 P1 MUST return Err (never pass silently).
+    let mut missing_triage =
+        CouncilState::new(head.to_owned(), 1, expected.clone()).expect("init missing triage");
+    let mut j1_p1 = clean_judge_submission("judge-1", ModelFamily::Google, 12);
+    j1_p1.findings.push(p1_finding(
+        "f-missed-1",
+        "src/core/council.rs",
+        77,
+        "Unhandled edge case",
+    ));
+    missing_triage.submit_judge(j1_p1).expect("j1");
+    missing_triage
+        .submit_judge(clean_judge_submission("judge-2", ModelFamily::Anthropic, 4))
+        .expect("j2");
+    assert!(
+        missing_triage
+            .submit_trace_audit(TraceAuditSubmission { entries: vec![] })
+            .is_err(),
+        "submit_trace_audit omitting a Stage 1 P1 must fail"
+    );
+
+    // 4. CONCEDE disposition on a P1 -> bypasses Stage 3, records conceded id, triggers remediation.
+    let mut concede_state =
+        CouncilState::new(head.to_owned(), 1, expected.clone()).expect("init concede");
+    let mut j1_concede = clean_judge_submission("judge-1", ModelFamily::Google, 14);
+    j1_concede.findings.push(p1_finding(
+        "f-concede-1",
+        "src/adapters/council.rs",
+        33,
+        "Missing cleanup on failed archive extraction",
+    ));
+    concede_state.submit_judge(j1_concede).expect("j1");
+    concede_state
+        .submit_judge(clean_judge_submission("judge-2", ModelFamily::Anthropic, 5))
+        .expect("j2");
+    let c_out = concede_state
+        .submit_trace_audit(TraceAuditSubmission {
+            entries: vec![TriageEntry {
+                finding_id: "f-concede-1".to_owned(),
+                judge_id: "judge-1".to_owned(),
+                severity: FindingSeverity::P1,
+                disposition: TriageDisposition::Concede,
+                rationale: "Confirmed real cleanup bug".to_owned(),
+                appeal_bullets: vec![],
+            }],
+        })
+        .expect("concede trace audit");
+    assert!(
+        !c_out.needs_stage3_appeal,
+        "CONCEDE must go straight to remediation without Stage 3"
+    );
+    assert!(c_out.appeal_targets.is_empty());
+    assert_eq!(c_out.conceded, vec!["f-concede-1".to_owned()]);
+    match concede_state.evaluate_gate(true) {
+        CouncilGateDecision::TriggerRemediation {
+            fix_round,
+            surviving_findings,
+            raising_judges,
+        } => {
+            assert_eq!(fix_round, 1);
+            assert_eq!(surviving_findings.len(), 1);
+            assert_eq!(surviving_findings[0].finding_id, "f-concede-1");
+            assert_eq!(raising_judges, vec!["judge-1".to_owned()]);
+        }
+        other => panic!("CONCEDE P1 must return TriggerRemediation, got {other:?}"),
+    }
+
+    // 5. P2-only finding does NOT block [done] (AllowDone).
+    let mut p2_only = CouncilState::new(head.to_owned(), 1, expected).expect("init p2");
+    let mut j1_p2 = clean_judge_submission("judge-1", ModelFamily::Google, 4);
+    j1_p2.findings.push(CouncilFinding {
+        id: "f-nit-1".to_owned(),
+        severity: FindingSeverity::P2,
+        file: "src/core/council.rs".to_owned(),
+        line: Some(15),
+        mechanism: "Minor naming polish".to_owned(),
+        rule5_tag: Rule5Tag::None,
+    });
+    p2_only.submit_judge(j1_p2).expect("j1");
+    p2_only
+        .submit_judge(clean_judge_submission("judge-2", ModelFamily::Anthropic, 3))
+        .expect("j2");
+    p2_only
+        .submit_trace_audit(TraceAuditSubmission {
+            entries: vec![TriageEntry {
+                finding_id: "f-nit-1".to_owned(),
+                judge_id: "judge-1".to_owned(),
+                severity: FindingSeverity::P2,
+                disposition: TriageDisposition::Concede,
+                rationale: "Non-blocking nit".to_owned(),
+                appeal_bullets: vec![],
+            }],
+        })
+        .expect("p2 trace audit");
+    assert!(
+        matches!(
+            p2_only.evaluate_gate(true),
+            CouncilGateDecision::AllowDone { .. }
+        ),
+        "P2-only finding must allow [done], got {:?}",
+        p2_only.evaluate_gate(true)
+    );
+}
+
+#[tokio::test]
+async fn inv_c2_6_live_broker_council_submit_gate_wiring_and_cold_reopen_fail_closed() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("live-council-repo");
+    init_temp_git_repo(&repo);
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn v() -> u32 { 1 }\n").unwrap();
+    let _base_sha = commit_all(&repo, "base commit");
+
+    let run_dir = tmp.path().join("live-run");
+    let head_sha: String;
+
+    {
+        let (broker, _coord_token) =
+            SwarmBroker::open(repo.clone(), run_dir.clone()).expect("open live broker");
+        broker.set_proof_tier(ProofTier::Fast).expect("fast tier");
+        let broker = Arc::new(broker);
+
+        // Add builder, reviewer (to satisfy non-council Hard Gates), 2 blind judges, and trace-auditor.
+        let bld = broker
+            .add_worker(
+                &MemberName::coordinator(),
+                AddWorkerParams {
+                    name: "builder-1".to_owned(),
+                    role: RoleId::Builder,
+                    model: Some("neon".to_owned()),
+                    workspace: WorkspaceMode::Share,
+                    brief: "implement change".to_owned(),
+                    channels: vec![],
+                    fork: None,
+                    owned_paths: vec![],
+                },
+            )
+            .expect("add builder");
+        let rev = broker
+            .add_worker(
+                &MemberName::coordinator(),
+                AddWorkerParams {
+                    name: "reviewer-1".to_owned(),
+                    role: RoleId::Reviewer,
+                    model: Some("opus".to_owned()),
+                    workspace: WorkspaceMode::Inherit,
+                    brief: "review change".to_owned(),
+                    channels: vec![],
+                    fork: None,
+                    owned_paths: vec![],
+                },
+            )
+            .expect("add reviewer");
+
+        // Land a real commit and satisfy all non-council Hard Gates (FullCheck + whole-run signoff).
+        let wt = broker.member_workspace_path(&bld.name).expect("builder wt");
+        fs::write(wt.join("src/lib.rs"), "pub fn v() -> u32 { 2 }\n").unwrap();
+        let _ = commit_all(&wt, "feature change");
+        broker
+            .record_qa_signoff(
+                &rev.name,
+                Some(&bld.name),
+                true,
+                "approved",
+                "checked",
+                vec![],
+            )
+            .expect("builder signoff + merge");
+        broker
+            .record_qa_signoff(&rev.name, None, true, "whole run ok", "checked", vec![])
+            .expect("whole-run signoff");
+        broker
+            .run_checks(&rev.name, None, true, None)
+            .expect("full check pass");
+
+        // Precondition: BEFORE starting a council, completion gate passes cleanly.
+        let pre_gate = broker.evaluate_completion_gate(None).expect("pre gate");
+        assert!(
+            pre_gate.passed,
+            "precondition: all non-council Hard Gates must pass before starting council: {pre_gate:?}"
+        );
+
+        head_sha = broker.current_head_sha().expect("current HEAD sha");
+
+        let j1 = broker
+            .add_worker(
+                &MemberName::coordinator(),
+                AddWorkerParams {
+                    name: "council-judge-1".to_owned(),
+                    role: RoleId::Reviewer,
+                    model: Some("carbon".to_owned()),
+                    workspace: WorkspaceMode::Inherit,
+                    brief: "blind judge 1".to_owned(),
+                    channels: vec![],
+                    fork: None,
+                    owned_paths: vec![],
+                },
+            )
+            .expect("add judge-1");
+        let j2 = broker
+            .add_worker(
+                &MemberName::coordinator(),
+                AddWorkerParams {
+                    name: "council-judge-2".to_owned(),
+                    role: RoleId::Reviewer,
+                    model: Some("opus".to_owned()),
+                    workspace: WorkspaceMode::Inherit,
+                    brief: "blind judge 2".to_owned(),
+                    channels: vec![],
+                    fork: None,
+                    owned_paths: vec![],
+                },
+            )
+            .expect("add judge-2");
+        let auditor = broker
+            .add_worker(
+                &MemberName::coordinator(),
+                AddWorkerParams {
+                    name: "trace-auditor".to_owned(),
+                    role: RoleId::Reviewer,
+                    model: Some("opus".to_owned()),
+                    workspace: WorkspaceMode::Inherit,
+                    brief: "stage 2 trace auditor".to_owned(),
+                    channels: vec![],
+                    fork: None,
+                    owned_paths: vec![],
+                },
+            )
+            .expect("add trace-auditor");
+
+        // Start active 2-judge council on HEAD -> gate MUST now fail (Pending)!
+        broker
+            .start_council(
+                head_sha.clone(),
+                1,
+                vec!["council-judge-1".to_owned(), "council-judge-2".to_owned()],
+            )
+            .expect("start_council");
+        let pending_gate = broker.evaluate_completion_gate(None).expect("pending gate");
+        assert!(
+            !pending_gate.passed,
+            "active council before judge submissions MUST block completion gate: {pending_gate:?}"
+        );
+
+        let router = build_mcp_router(Arc::clone(&broker));
+
+        // 1. Valid Stage 1 submission from council-judge-1 raising a P1 -> accepted (`isError == false`).
+        let mut j1_payload = clean_judge_submission("council-judge-1", ModelFamily::Google, 14);
+        j1_payload.findings.push(p1_finding(
+            "f-live-p1",
+            "src/lib.rs",
+            1,
+            "Missing bounds check in v()",
+        ));
+        let mut j1_args = serde_json::to_value(&j1_payload).unwrap();
+        j1_args["stage"] = json!("judge");
+        let (st, r1) = post_mcp(
+            &router,
+            &j1.auth_token,
+            "tools/call",
+            json!({ "name": "council_submit", "arguments": j1_args }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            r1["result"]["isError"],
+            json!(false),
+            "valid Stage 1 council_submit must succeed: {r1}"
+        );
+
+        // 2. Malformed Stage 1 payload (4 strengths + sum > 100) -> rejected (`isError == true`).
+        let mut bad_sub = clean_judge_submission("council-judge-2", ModelFamily::Anthropic, 0);
+        bad_sub.strengths = vec![
+            "a".to_owned(),
+            "b".to_owned(),
+            "c".to_owned(),
+            "d".to_owned(),
+        ];
+        bad_sub
+            .category_scores
+            .insert("Spec & Product".to_owned(), 50);
+        let mut bad_args = serde_json::to_value(&bad_sub).unwrap();
+        bad_args["stage"] = json!("judge");
+        let (_, r_bad) = post_mcp(
+            &router,
+            &j2.auth_token,
+            "tools/call",
+            json!({ "name": "council_submit", "arguments": bad_args }),
+        )
+        .await;
+        assert_eq!(
+            r_bad["result"]["isError"],
+            json!(true),
+            "malformed Stage 1 payload must return isError=true: {r_bad}"
+        );
+
+        // 3. Spoofed judge_id: council-judge-2 sending judge_id="council-judge-1" -> rejected!
+        let mut spoof_args = serde_json::to_value(clean_judge_submission(
+            "council-judge-1",
+            ModelFamily::Anthropic,
+            3,
+        ))
+        .unwrap();
+        spoof_args["stage"] = json!("judge");
+        let (_, r_spoof) = post_mcp(
+            &router,
+            &j2.auth_token,
+            "tools/call",
+            json!({ "name": "council_submit", "arguments": spoof_args }),
+        )
+        .await;
+        assert_eq!(
+            r_spoof["result"]["isError"],
+            json!(true),
+            "spoofed judge_id mismatching bearer token identity must be rejected: {r_spoof}"
+        );
+
+        // 4. Judge trying to submit Stage 2 trace_audit -> rejected!
+        let (_, r_role) = post_mcp(
+            &router,
+            &j2.auth_token,
+            "tools/call",
+            json!({
+                "name": "council_submit",
+                "arguments": { "stage": "trace_audit", "entries": [] }
+            }),
+        )
+        .await;
+        assert_eq!(
+            r_role["result"]["isError"],
+            json!(true),
+            "blind council judge must not submit stage=trace_audit: {r_role}"
+        );
+
+        // 5. Valid Stage 1 submission from council-judge-2 -> accepted.
+        let mut j2_args = serde_json::to_value(clean_judge_submission(
+            "council-judge-2",
+            ModelFamily::Anthropic,
+            3,
+        ))
+        .unwrap();
+        j2_args["stage"] = json!("judge");
+        let (_, r2) = post_mcp(
+            &router,
+            &j2.auth_token,
+            "tools/call",
+            json!({ "name": "council_submit", "arguments": j2_args }),
+        )
+        .await;
+        assert_eq!(
+            r2["result"]["isError"],
+            json!(false),
+            "valid Stage 1 council-judge-2 submit must succeed: {r2}"
+        );
+
+        // 6. Trace auditor marks f-live-p1 as CONCEDE -> completion gate MUST STILL FAIL!
+        let (_, r_audit) = post_mcp(
+            &router,
+            &auditor.auth_token,
+            "tools/call",
+            json!({
+                "name": "council_submit",
+                "arguments": {
+                    "stage": "trace_audit",
+                    "entries": [{
+                        "finding_id": "f-live-p1",
+                        "judge_id": "council-judge-1",
+                        "severity": "p1",
+                        "disposition": "concede",
+                        "rationale": "Confirmed missing bounds check",
+                        "appeal_bullets": []
+                    }]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(
+            r_audit["result"]["isError"],
+            json!(false),
+            "trace-auditor CONCEDE submit must succeed: {r_audit}"
+        );
+
+        let blocked_gate = broker.evaluate_completion_gate(None).expect("blocked gate");
+        assert!(
+            !blocked_gate.passed,
+            "live broker completion gate MUST block [done] on surviving CONCEDE P1: {blocked_gate:?}"
+        );
+    }
+    // Broker dropped completely (cold teardown).
+
+    // 7. Cold reopen on the exact same run_dir: Stage 1 submissions survive AND gate fails closed!
+    {
+        let (reopened, _) =
+            SwarmBroker::open(repo, run_dir).expect("cold reopen broker mid-council");
+        let persisted_state = reopened
+            .get_council_state()
+            .expect("load council state")
+            .expect("active council state must survive broker restart");
+        assert_eq!(persisted_state.head_sha, head_sha);
+        assert!(
+            persisted_state
+                .judge_submissions
+                .contains_key("council-judge-1")
+                && persisted_state
+                    .judge_submissions
+                    .contains_key("council-judge-2"),
+            "Stage 1 submissions must survive cold broker reopen: {:?}",
+            persisted_state.judge_submissions.keys().collect::<Vec<_>>()
+        );
+        let reopened_gate = reopened
+            .evaluate_completion_gate(None)
+            .expect("reopened gate");
+        assert!(
+            !reopened_gate.passed,
+            "broker restart mid-council MUST fail closed: {reopened_gate:?}"
+        );
+    }
 }

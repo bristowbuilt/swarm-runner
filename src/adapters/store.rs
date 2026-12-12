@@ -674,4 +674,47 @@ impl BoardStore {
             "not implemented: BoardStore::load_council_summary".to_owned(),
         )))
     }
+
+    /// Lists all persisted judge/stage submission events for `round_id` from `council_judges`.
+    pub fn list_council_judge_events(
+        &self,
+        round_id: &str,
+    ) -> Result<Vec<crate::core::council::CouncilJudgeEvent>, StoreError> {
+        let _ = round_id;
+        Err(StoreError::Core(CoreError::InvalidConfig(
+            "not implemented: BoardStore::list_council_judge_events".to_owned(),
+        )))
+    }
+
+    /// Lists all persisted Stage 2 trace-audit triage entries for `round_id` from `council_triage`.
+    pub fn list_council_triage(
+        &self,
+        round_id: &str,
+    ) -> Result<Vec<crate::core::council::TriageEntry>, StoreError> {
+        let _ = round_id;
+        Err(StoreError::Core(CoreError::InvalidConfig(
+            "not implemented: BoardStore::list_council_triage".to_owned(),
+        )))
+    }
+
+    /// Persists the active [`crate::core::council::CouncilState`] in `run.db` so broker restarts
+    /// mid-council fail closed and retain Stage 1–3 submissions.
+    pub fn save_council_state(
+        &self,
+        state: &crate::core::council::CouncilState,
+    ) -> Result<(), StoreError> {
+        let _ = state;
+        Err(StoreError::Core(CoreError::InvalidConfig(
+            "not implemented: BoardStore::save_council_state".to_owned(),
+        )))
+    }
+
+    /// Loads the persisted [`crate::core::council::CouncilState`] from `run.db`, if active.
+    pub fn load_council_state(
+        &self,
+    ) -> Result<Option<crate::core::council::CouncilState>, StoreError> {
+        Err(StoreError::Core(CoreError::InvalidConfig(
+            "not implemented: BoardStore::load_council_state".to_owned(),
+        )))
+    }
 }

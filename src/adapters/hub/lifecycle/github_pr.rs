@@ -36,6 +36,21 @@ use crate::core::secrets::redact_text_with_secrets;
 
 const GIT_PUSH_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// Renders the Pull Request body for `run_id`, enriching [`build_swarm_pr_body`] with any
+/// persisted Council Scorecard and Jev Routing summary from the run's `run.db` (redacting
+/// vault secrets and omitting raw `.swarm/` paths).
+pub fn render_run_pr_body<E: TurnExecutor + 'static>(
+    hub: &Arc<SwarmHub<E>>,
+    repo_id: &str,
+    run_id: &str,
+    title: &str,
+    summary: &str,
+    linked_issue_numbers: &[u64],
+) -> String {
+    let _ = (hub, repo_id, run_id, title, summary, linked_issue_numbers);
+    String::new()
+}
+
 /// Result of running the post-completion PR-per-swarm hook.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PostCompletionPrOutcome {

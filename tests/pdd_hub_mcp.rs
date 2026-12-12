@@ -32,7 +32,6 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -43,6 +42,7 @@ use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 
 use swarm_runner::adapters::config::{ModelsConfig, save_global_models_config};
@@ -448,6 +448,12 @@ async fn inv_c5_3_notification_silence_and_malformed_json_parse_error_resilience
     );
     assert!(init_resp["result"]["capabilities"]["tools"].is_object());
     assert!(init_resp["result"]["capabilities"]["prompts"].is_object());
+    assert!(
+        init_resp["result"]["instructions"]
+            .as_str()
+            .is_some_and(|s| s.contains(SETUP_PLAYBOOK_PROMPT_NAME)),
+        "initialize.result.instructions must mention setup_playbook: {init_resp}"
+    );
 
     let ping_resp: Value = serde_json::from_str(lines[2]).unwrap();
     assert_eq!(ping_resp["id"], json!(2));
@@ -472,7 +478,7 @@ async fn inv_c5_3_notification_silence_and_malformed_json_parse_error_resilience
 // INV-C5-4 & INV-C5-5: Live In-Process Hub Proxy & Secret Safety Invariant
 // =========================================================================
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inv_c5_4_and_c5_5_live_hub_proxy_all_8_tools_and_zero_secret_leakage() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("demo-repo");
@@ -480,11 +486,34 @@ async fn inv_c5_4_and_c5_5_live_hub_proxy_all_8_tools_and_zero_secret_leakage() 
     let hub_home = tmp.path().join("hub-home");
     save_global_models_config(&hub_home, &ModelsConfig::default()).unwrap();
 
+    // 0. Unreachable Hub failure path: doctor must still return structured JSON with
+    //    hub_reachable=false, ready=false, and non-empty missing_steps.
+    let unreachable_mcp = HubMcpServer::new("http://127.0.0.1:1", None);
+    let (err, down_doc, _) = call_tool(
+        &unreachable_mcp,
+        1,
+        "hub_providers",
+        json!({ "action": "doctor" }),
+    )
+    .await;
+    assert!(
+        !err,
+        "doctor on unreachable Hub must return structured JSON report, not crash: {down_doc}"
+    );
+    assert_eq!(down_doc["hub_reachable"], json!(false));
+    assert_eq!(down_doc["ready"], json!(false));
+    assert!(
+        down_doc["missing_steps"]
+            .as_array()
+            .is_some_and(|arr| !arr.is_empty()),
+        "unreachable Hub doctor must populate missing_steps: {down_doc}"
+    );
+
     let hub = Arc::new(SwarmHub::open(hub_home.clone(), Arc::new(NoopExecutor)).expect("open hub"));
     let (hub_url, server_handle) = start_test_hub_server(Arc::clone(&hub)).await;
     let mcp = HubMcpServer::new(hub_url.clone(), None);
 
-    // 1. hub_repos: register -> list -> state -> diff
+    // 1. hub_repos: register -> list -> state -> diff (plus --repo default canonical path context)
     let (err, reg_val, _) = call_tool(
         &mcp,
         10,
@@ -513,6 +542,43 @@ async fn inv_c5_4_and_c5_5_live_hub_proxy_all_8_tools_and_zero_secret_leakage() 
     )
     .await;
     assert!(!err, "hub_repos state failed: {state_val}");
+    let state_raw = serde_json::to_string(&state_val).unwrap();
+    assert!(
+        state_raw.contains(&repo_id),
+        "hub_repos state must return real Hub snapshot naming repo_id: {state_val}"
+    );
+
+    let (err, diff_val, _) = call_tool(
+        &mcp,
+        121,
+        "hub_repos",
+        json!({ "action": "diff", "repo_id": repo_id }),
+    )
+    .await;
+    assert!(!err, "hub_repos diff failed: {diff_val}");
+    assert!(
+        diff_val.get("files").is_some_and(Value::is_array)
+            || diff_val.get("branch").is_some_and(Value::is_string),
+        "hub_repos diff must return real diff snapshot fields: {diff_val}"
+    );
+
+    // Default `--repo` context resolution by canonical path (omitting repo_id in tool args).
+    let scoped_mcp = HubMcpServer::new(
+        hub_url.clone(),
+        Some(repo_dir.to_string_lossy().into_owned()),
+    );
+    let (err, scoped_state, _) =
+        call_tool(&scoped_mcp, 122, "hub_repos", json!({ "action": "state" })).await;
+    assert!(
+        !err,
+        "default --repo canonical path context must resolve hub_repos state without repo_id: {scoped_state}"
+    );
+    assert!(
+        serde_json::to_string(&scoped_state)
+            .unwrap()
+            .contains(&repo_id),
+        "default --repo state must resolve to registered repo_id: {scoped_state}"
+    );
 
     // 2. hub_providers: doctor (initially jev_configured == false, flags Jev in recommended_steps)
     let (err, doc1, _) = call_tool(
@@ -525,6 +591,18 @@ async fn inv_c5_4_and_c5_5_live_hub_proxy_all_8_tools_and_zero_secret_leakage() 
     assert!(!err, "hub_providers doctor failed: {doc1}");
     assert_eq!(doc1["hub_reachable"], json!(true));
     assert!(doc1["hub_version"].as_str().is_some_and(|v| !v.is_empty()));
+    assert!(
+        doc1["ready"].is_boolean(),
+        "doctor.ready must be boolean: {doc1}"
+    );
+    assert!(
+        doc1["council_ready"].is_boolean(),
+        "doctor.council_ready must be boolean: {doc1}"
+    );
+    assert!(
+        doc1["missing_steps"].is_array(),
+        "doctor.missing_steps must be array: {doc1}"
+    );
     assert_eq!(doc1["target_repo_registered"], json!(true));
     assert_eq!(doc1["jev_configured"], json!(false));
     let rec_str = serde_json::to_string(&doc1["recommended_steps"])
@@ -535,10 +613,14 @@ async fn inv_c5_4_and_c5_5_live_hub_proxy_all_8_tools_and_zero_secret_leakage() 
         "doctor recommended_steps must flag missing Jev/OpenRouter key: {doc1}"
     );
 
-    // 3. hub_providers: discover & get_models
+    // 3. hub_providers: discover & get_models (assert real Hub payloads, not `{}`)
     let (err, disc, _) =
         call_tool(&mcp, 14, "hub_providers", json!({ "action": "discover" })).await;
     assert!(!err, "hub_providers discover failed: {disc}");
+    assert!(
+        disc.get("providers").is_some_and(Value::is_array) || disc.is_array(),
+        "hub_providers discover must return a providers array: {disc}"
+    );
     let (err, models, _) = call_tool(
         &mcp,
         15,
@@ -547,11 +629,40 @@ async fn inv_c5_4_and_c5_5_live_hub_proxy_all_8_tools_and_zero_secret_leakage() 
     )
     .await;
     assert!(!err, "hub_providers get_models failed: {models}");
+    assert!(
+        models.get("defaults").is_some_and(Value::is_object)
+            || models
+                .pointer("/effective_config/defaults")
+                .is_some_and(Value::is_object),
+        "hub_providers get_models must return real defaults config: {models}"
+    );
 
-    // 4. Secret safety invariant: import_secret from local file_path (NEVER echoes secret!)
+    // 4. Secret safety invariant: import_secret from local file_path (NEVER echoes secret on success OR error!)
     let file_sentinel = "sk-or-v1-C5-FILE-SENTINEL-44556677";
     let secret_file = tmp.path().join("openrouter.key");
     fs::write(&secret_file, format!("{file_sentinel}\n")).unwrap();
+
+    // Error-path non-leakage: invalid secret key name with real sentinel file returns isError=true
+    // and MUST NOT echo the raw secret bytes in the error text!
+    let (bad_key_err, _, bad_key_raw) = call_tool(
+        &mcp,
+        159,
+        "hub_providers",
+        json!({
+            "action": "import_secret",
+            "key": "bad key!",
+            "file_path": secret_file.to_string_lossy()
+        }),
+    )
+    .await;
+    assert!(
+        bad_key_err,
+        "import_secret with invalid key name must return isError=true: {bad_key_raw}"
+    );
+    assert!(
+        !bad_key_raw.contains(file_sentinel),
+        "CRITICAL: import_secret error message leaked raw secret: {bad_key_raw}"
+    );
 
     let (err, imp_val, imp_raw) = call_tool(
         &mcp,
@@ -625,15 +736,17 @@ async fn inv_c5_4_and_c5_5_live_hub_proxy_all_8_tools_and_zero_secret_leakage() 
         "CRITICAL: doctor output leaked raw secret!"
     );
 
-    // 5. Real compiled binary `swarm-runner hub-mcp` env_var secret import (zero unsafe!)
+    // 5. Real compiled binary `swarm-runner hub-mcp` env_var secret import (non-blocking async +
+    //    bounded 30s timeout + kill_on_drop so it never deadlocks or hangs CI!)
     let env_sentinel = "ghp_C5_ENV_SENTINEL_99112233";
     let bin = env!("CARGO_BIN_EXE_swarm-runner");
-    let mut child = Command::new(bin)
+    let mut child = tokio::process::Command::new(bin)
         .args(["hub-mcp", "--hub-url", &hub_url, "--repo", &repo_id])
         .env("SWARM_TEST_C5_GH_SECRET", env_sentinel)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .expect("spawn compiled swarm-runner hub-mcp");
     {
@@ -651,9 +764,14 @@ async fn inv_c5_4_and_c5_5_live_hub_proxy_all_8_tools_and_zero_secret_leakage() 
                 }
             }
         });
-        writeln!(stdin, "{req}").unwrap();
+        let line = format!("{req}\n");
+        stdin.write_all(line.as_bytes()).await.unwrap();
+        stdin.shutdown().await.unwrap();
     }
-    let output = child.wait_with_output().expect("wait hub-mcp child");
+    let output = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+        .await
+        .expect("compiled swarm-runner hub-mcp must exit within 30s (kill_on_drop cleans up)")
+        .expect("wait hub-mcp child");
     let child_stdout = String::from_utf8_lossy(&output.stdout);
     let child_stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -700,7 +818,7 @@ async fn inv_c5_4_and_c5_5_live_hub_proxy_all_8_tools_and_zero_secret_leakage() 
             .contains("Prefer pure core helpers")
     );
 
-    // 7. hub_impact: scan
+    // 7. hub_impact: scan (must name `src/lib.rs`)
     let (err, imp_scan, _) = call_tool(
         &mcp,
         22,
@@ -709,8 +827,14 @@ async fn inv_c5_4_and_c5_5_live_hub_proxy_all_8_tools_and_zero_secret_leakage() 
     )
     .await;
     assert!(!err, "hub_impact scan failed: {imp_scan}");
+    assert!(
+        serde_json::to_string(&imp_scan)
+            .unwrap()
+            .contains("src/lib.rs"),
+        "hub_impact scan must report target src/lib.rs: {imp_scan}"
+    );
 
-    // 8. hub_launch (create_brief + launch_swarm) & hub_swarm (status, council_summary, jev_receipts, stop)
+    // 8. hub_launch (create_brief + launch_swarm with no_council=true) & hub_swarm
     let (err, brief_val, _) = call_tool(
         &mcp,
         23,
@@ -725,6 +849,10 @@ async fn inv_c5_4_and_c5_5_live_hub_proxy_all_8_tools_and_zero_secret_leakage() 
     )
     .await;
     assert!(!err, "hub_launch create_brief failed: {brief_val}");
+    assert!(
+        brief_val["id"].as_str().is_some_and(|s| !s.is_empty()),
+        "create_brief must return created brief id: {brief_val}"
+    );
 
     let (err, launch_val, _) = call_tool(
         &mcp,
@@ -745,6 +873,27 @@ async fn inv_c5_4_and_c5_5_live_hub_proxy_all_8_tools_and_zero_secret_leakage() 
         .as_str()
         .expect("launch_swarm must return run_id")
         .to_owned();
+    assert_ne!(run_id, "");
+
+    // Confirm `no_council: true` actually propagated to the launched run's persisted launch plan
+    // with C0 ExplicitOverride provenance.
+    let active_broker = hub
+        .resolve_run_broker(&repo_id, &run_id)
+        .expect("launched swarm must be resolvable in Hub");
+    let launch_plan = active_broker
+        .get_jev_launch_plan()
+        .expect("read launch plan")
+        .expect("launch_swarm with no_council=true must persist resolved launch plan");
+    assert_eq!(
+        launch_plan.review_gate,
+        swarm_runner::core::jev::ReviewGateMode::SingleCrossFamilyReviewer,
+        "no_council=true must force SingleCrossFamilyReviewer on launch plan"
+    );
+    assert_eq!(
+        launch_plan.review_gate_source,
+        swarm_runner::core::jev::DecisionSource::ExplicitOverride,
+        "no_council=true must record ExplicitOverride provenance"
+    );
 
     let (err, st_val, _) = call_tool(
         &mcp,
@@ -754,6 +903,10 @@ async fn inv_c5_4_and_c5_5_live_hub_proxy_all_8_tools_and_zero_secret_leakage() 
     )
     .await;
     assert!(!err, "hub_swarm status failed: {st_val}");
+    assert!(
+        serde_json::to_string(&st_val).unwrap().contains(&run_id),
+        "hub_swarm status must echo run_id: {st_val}"
+    );
 
     let (err, cs_val, _) = call_tool(
         &mcp,
@@ -763,6 +916,10 @@ async fn inv_c5_4_and_c5_5_live_hub_proxy_all_8_tools_and_zero_secret_leakage() 
     )
     .await;
     assert!(!err, "hub_swarm council_summary failed: {cs_val}");
+    assert!(
+        cs_val.get("council").is_some_and(Value::is_null),
+        "council_summary on no-council run must return council: null: {cs_val}"
+    );
 
     let (err, jr_val, _) = call_tool(
         &mcp,
@@ -772,6 +929,10 @@ async fn inv_c5_4_and_c5_5_live_hub_proxy_all_8_tools_and_zero_secret_leakage() 
     )
     .await;
     assert!(!err, "hub_swarm jev_receipts failed: {jr_val}");
+    assert!(
+        jr_val.get("receipts").is_some_and(Value::is_array) || jr_val.is_array(),
+        "hub_swarm jev_receipts must return a receipts array: {jr_val}"
+    );
 
     // 9. hub_escalations: list
     let (err, esc_val, _) = call_tool(
@@ -782,6 +943,10 @@ async fn inv_c5_4_and_c5_5_live_hub_proxy_all_8_tools_and_zero_secret_leakage() 
     )
     .await;
     assert!(!err, "hub_escalations list failed: {esc_val}");
+    assert!(
+        esc_val.get("escalations").is_some_and(Value::is_array) || esc_val.is_array(),
+        "hub_escalations list must return an escalations array: {esc_val}"
+    );
 
     // 10. hub_pr_babysit: status
     let (err, pb_val, _) = call_tool(
@@ -792,6 +957,10 @@ async fn inv_c5_4_and_c5_5_live_hub_proxy_all_8_tools_and_zero_secret_leakage() 
     )
     .await;
     assert!(!err, "hub_pr_babysit status failed: {pb_val}");
+    assert!(
+        pb_val.get("babysitters").is_some_and(Value::is_array) || pb_val.is_array(),
+        "hub_pr_babysit status must return a babysitters array: {pb_val}"
+    );
 
     // Cleanly stop active swarm & shut down in-process Hub
     let (err, stop_val, _) = call_tool(

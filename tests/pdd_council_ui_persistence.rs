@@ -40,10 +40,11 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
-use swarm_runner::adapters::broker::SwarmBroker;
+use swarm_runner::adapters::broker::{AddWorkerParams, SwarmBroker};
 use swarm_runner::adapters::config::{ModelsConfig, save_global_models_config};
 use swarm_runner::adapters::drivers::{BoxTurnFuture, TurnExecutor, TurnOutcome, TurnRequest};
 use swarm_runner::adapters::hub::SwarmHub;
+use swarm_runner::adapters::hub::lifecycle::github_pr::render_run_pr_body;
 use swarm_runner::adapters::hub_web::{HUB_HTML, build_hub_router};
 use swarm_runner::adapters::secrets::set_secret;
 use swarm_runner::core::council::{
@@ -61,7 +62,7 @@ use swarm_runner::core::jev::{
     format_jev_pr_summary, summarize_jev_receipts,
 };
 use swarm_runner::core::providers::ModelFamily;
-use swarm_runner::core::types::{ProofTier, WorkflowMode};
+use swarm_runner::core::types::{MemberName, ProofTier, RoleId, WorkflowMode, WorkspaceMode};
 
 #[derive(Debug, Default)]
 struct NoopExecutor;
@@ -549,6 +550,59 @@ fn inv_c3_1_legacy_run_db_migration_and_cold_reopen_council_and_jev_persistence(
         assert_eq!(loaded_receipts[0].phase, JevPhase::Launch);
         assert_eq!(loaded_receipts[1].phase, JevPhase::Spec);
         assert_eq!(loaded_receipts[2].phase, JevPhase::PrTriage);
+
+        // 4. Verify normalized per-stage rows (`council_judges` & `council_triage`) survive cold reopen!
+        let r1_events = reopened
+            .list_council_judge_events("r1")
+            .expect("list r1 judge events");
+        assert_eq!(
+            r1_events.len(),
+            2,
+            "r1 must persist both Stage 1 (judge) and Stage 3 (appeal) rows: {r1_events:?}"
+        );
+        assert!(
+            r1_events
+                .iter()
+                .any(|e| e.stage == "judge" && e.judge_id == "judge-google"),
+            "missing persisted Stage 1 judge row: {r1_events:?}"
+        );
+        assert!(
+            r1_events
+                .iter()
+                .any(|e| e.stage == "appeal" && e.judge_id == "judge-google"),
+            "missing persisted Stage 3 appeal row: {r1_events:?}"
+        );
+
+        let r2_events = reopened
+            .list_council_judge_events("r2")
+            .expect("list r2 judge events");
+        assert_eq!(
+            r2_events.len(),
+            1,
+            "r2 must persist Fix Round fix_verify row: {r2_events:?}"
+        );
+        assert_eq!(r2_events[0].stage, "fix_verify");
+        assert_eq!(r2_events[0].judge_id, "judge-google");
+
+        let r1_triage = reopened
+            .list_council_triage("r1")
+            .expect("list r1 triage rows");
+        assert_eq!(
+            r1_triage.len(),
+            3,
+            "r1 must persist all 3 Stage 2 triage rows: {r1_triage:?}"
+        );
+        assert!(
+            r1_triage
+                .iter()
+                .any(|t| t.finding_id == "f-p1-1" && t.disposition == TriageDisposition::Concede)
+        );
+        assert!(r1_triage.iter().any(|t| {
+            t.finding_id == "f-base-2" && t.disposition == TriageDisposition::BaselineProven
+        }));
+        assert!(r1_triage.iter().any(|t| {
+            t.finding_id == "f-app-3" && t.disposition == TriageDisposition::AppealDefensible
+        }));
     }
 }
 
@@ -597,7 +651,7 @@ async fn inv_c3_2_hub_rest_council_and_jev_endpoints_active_historical_and_secre
             SwarmBroker::open(repo_dir.clone(), empty_dir).expect("open empty historical broker");
     }
 
-    // 3. Query historical `/council` endpoint.
+    // 3. Query historical `/council` endpoint (strict `{ run_id, council }` envelope).
     let (st_c, body_c) = get_json(
         &router,
         &format!("/api/repos/{}/runs/{hist_run_id}/council", reg.id),
@@ -609,7 +663,11 @@ async fn inv_c3_2_hub_rest_council_and_jev_endpoints_active_historical_and_secre
         !raw_c.contains(sentinel),
         "CRITICAL: /council leaked vault secret: {raw_c}"
     );
-    let council_obj = body_c.get("council").unwrap_or(&body_c);
+    assert_eq!(body_c["run_id"], json!(hist_run_id));
+    let council_obj = body_c
+        .get("council")
+        .filter(|v| v.is_object())
+        .expect("/council must return { run_id, council: { ... } } envelope");
     assert_eq!(council_obj["panel_mean"], json!(94.0));
     assert_eq!(council_obj["hard_gates_passed"], json!(true));
     assert_eq!(council_obj["judges"].as_array().map(Vec::len), Some(2));
@@ -636,13 +694,34 @@ async fn inv_c3_2_hub_rest_council_and_jev_endpoints_active_historical_and_secre
         .expect("/jev response must expose receipts array");
     assert_eq!(receipts_arr.len(), 3);
 
-    // 5. Legacy run with no council/Jev returns 200 cleanly (null/empty, no error).
+    // 4b. Real UI board endpoint `GET /runs/{repo_id}/{run_id}/board` (consumed by 06_run_overview_diff.js
+    //     and passed directly to `renderVerificationSection`) MUST expose redacted `council` & `jev`!
+    let (st_b, body_b) = get_json(&router, &format!("/runs/{}/{hist_run_id}/board", reg.id)).await;
+    assert_eq!(st_b, StatusCode::OK, "/runs/.../board failed: {body_b}");
+    let raw_b = serde_json::to_string(&body_b).unwrap();
+    assert!(
+        !raw_b.contains(sentinel),
+        "CRITICAL: /runs/.../board leaked vault secret: {raw_b}"
+    );
+    assert_eq!(
+        body_b["council"]["panel_mean"],
+        json!(94.0),
+        "live /runs/.../board must surface council summary for UI verification panel: {body_b}"
+    );
+    assert_eq!(
+        body_b["jev"]["receipts"].as_array().map(Vec::len),
+        Some(3),
+        "live /runs/.../board must surface jev summary for UI verification panel: {body_b}"
+    );
+
+    // 5. Legacy run with no council/Jev returns 200 cleanly (null/empty, no error) on API & /board.
     let (st_ec, body_ec) = get_json(
         &router,
         &format!("/api/repos/{}/runs/{empty_run_id}/council", reg.id),
     )
     .await;
     assert_eq!(st_ec, StatusCode::OK, "empty /council failed: {body_ec}");
+    assert_eq!(body_ec["run_id"], json!(empty_run_id));
     assert!(
         body_ec["council"].is_null(),
         "empty run must have council=null: {body_ec}"
@@ -660,6 +739,48 @@ async fn inv_c3_2_hub_rest_council_and_jev_endpoints_active_historical_and_secre
         .cloned()
         .unwrap_or_default();
     assert_eq!(empty_arr.len(), 0);
+
+    let (st_eb, body_eb) =
+        get_json(&router, &format!("/runs/{}/{empty_run_id}/board", reg.id)).await;
+    assert_eq!(
+        st_eb,
+        StatusCode::OK,
+        "empty /runs/.../board failed: {body_eb}"
+    );
+    assert!(
+        body_eb.get("council").is_none_or(Value::is_null),
+        "legacy run /board must have council=null or absent: {body_eb}"
+    );
+    assert!(
+        body_eb.get("jev").is_none_or(Value::is_null),
+        "legacy run /board must have jev=null or absent: {body_eb}"
+    );
+
+    // 5b. Lifecycle PR body seam (`render_run_pr_body`) wires persisted council + Jev summaries
+    //     from run.db into PR bodies with secret redaction and zero `.swarm/` leakage.
+    let lifecycle_pr_body = render_run_pr_body(
+        &hub,
+        &reg.id,
+        hist_run_id,
+        "Lifecycle PR Body",
+        "Delivered Batch B features",
+        &[71],
+    );
+    assert!(
+        lifecycle_pr_body.contains("## Lifecycle PR Body")
+            && lifecycle_pr_body.contains("Closes #71")
+            && lifecycle_pr_body.contains("94.0")
+            && lifecycle_pr_body.contains("87.5"),
+        "lifecycle render_run_pr_body must include council scorecard & remediation delta:\n{lifecycle_pr_body}"
+    );
+    assert!(
+        lifecycle_pr_body.contains("t=0") || lifecycle_pr_body.to_ascii_lowercase().contains("jev"),
+        "lifecycle render_run_pr_body must include Jev summary:\n{lifecycle_pr_body}"
+    );
+    assert!(
+        !lifecycle_pr_body.contains(sentinel) && !lifecycle_pr_body.contains(".swarm/"),
+        "lifecycle PR body must redact vault secrets and omit .swarm/ paths:\n{lifecycle_pr_body}"
+    );
 
     // 6. Launch an active run and verify live `/council` and `/jev` routes resolve from live broker.
     let brief = hub
@@ -689,7 +810,11 @@ async fn inv_c3_2_hub_rest_council_and_jev_endpoints_active_historical_and_secre
     .await;
     assert_eq!(st_ac, StatusCode::OK, "active /council failed: {body_ac}");
     assert!(!serde_json::to_string(&body_ac).unwrap().contains(sentinel));
-    let active_c = body_ac.get("council").unwrap_or(&body_ac);
+    assert_eq!(body_ac["run_id"], json!(launched.run_id));
+    let active_c = body_ac
+        .get("council")
+        .filter(|v| v.is_object())
+        .expect("active /council must return { run_id, council: { ... } } envelope");
     assert_eq!(active_c["panel_mean"], json!(94.0));
 
     let (st_aj, body_aj) = get_json(
@@ -823,6 +948,106 @@ fn inv_c3_3_markdown_pr_formatters_table_delta_redaction_and_graceful_omission()
         findings: Vec::new(),
     };
     assert_eq!(format_council_pr_summary(&empty_council, &[]), "");
+}
+
+#[test]
+fn inv_c3_3_main_done_post_appends_compact_council_and_jev_summary() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("done-repo");
+    init_temp_git_repo(&repo);
+    let hub_home = tmp.path().join("hub-home");
+    save_global_models_config(&hub_home, &ModelsConfig::default()).unwrap();
+    let sentinel = "sk-or-v1-C3-DONE-SENTINEL-443322";
+    set_secret(&hub_home, "OPENROUTER_API_KEY", sentinel).expect("save vault secret");
+
+    let run_dir = tmp.path().join("run-done");
+    let (broker, _) =
+        SwarmBroker::open_for_hub(repo.clone(), run_dir, &hub_home).expect("open_for_hub");
+    broker.set_proof_tier(ProofTier::Fast).expect("fast tier");
+
+    // Record a clean builder change + passing Hard Gates so terminal [done] succeeds.
+    let bld = broker
+        .add_worker(
+            &MemberName::coordinator(),
+            AddWorkerParams {
+                name: "builder-1".to_owned(),
+                role: RoleId::Builder,
+                model: Some("neon".to_owned()),
+                workspace: WorkspaceMode::Share,
+                brief: "build feature".to_owned(),
+                channels: vec![],
+                fork: None,
+                owned_paths: vec![],
+            },
+        )
+        .expect("add builder");
+    let rev = broker
+        .add_worker(
+            &MemberName::coordinator(),
+            AddWorkerParams {
+                name: "reviewer-1".to_owned(),
+                role: RoleId::Reviewer,
+                model: Some("opus".to_owned()),
+                workspace: WorkspaceMode::Inherit,
+                brief: "review feature".to_owned(),
+                channels: vec![],
+                fork: None,
+                owned_paths: vec![],
+            },
+        )
+        .expect("add reviewer");
+    let wt = broker.member_workspace_path(&bld.name).expect("wt");
+    fs::write(wt.join("README.md"), "# updated\n").unwrap();
+    for args in [
+        &["add", "-A"][..],
+        &["commit", "-q", "-m", "update readme"][..],
+    ] {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&wt)
+            .output()
+            .expect("git in wt");
+        assert!(out.status.success());
+    }
+    broker
+        .record_qa_signoff(&rev.name, Some(&bld.name), true, "ok", "verified", vec![])
+        .expect("builder signoff");
+    broker
+        .record_qa_signoff(&rev.name, None, true, "whole run ok", "verified", vec![])
+        .expect("whole run signoff");
+    broker
+        .run_checks(&rev.name, None, true, None)
+        .expect("full check pass");
+
+    // Persist council scorecard + Jev receipts (containing sentinel + `.swarm/` path).
+    populate_council_in_broker(&broker, &sample_council_summary(Some(sentinel)));
+    for r in &sample_jev_receipts(Some(sentinel)) {
+        broker.append_jev_receipt(r).expect("append jev");
+    }
+
+    let post = broker
+        .post_message_with_gate(
+            &MemberName::coordinator(),
+            Some("main"),
+            "[done] All Batch B tickets merged.",
+            None,
+        )
+        .expect("terminal [done] must succeed once gates pass");
+    assert!(
+        post.text.contains("94.0") && post.text.contains("87.5"),
+        "#main [done] closing summary must include council scorecard & remediation delta:\n{}",
+        post.text
+    );
+    assert!(
+        post.text.contains("t=0") || post.text.to_ascii_lowercase().contains("jev"),
+        "#main [done] closing summary must include Jev routing summary:\n{}",
+        post.text
+    );
+    assert!(
+        !post.text.contains(sentinel) && !post.text.contains(".swarm/"),
+        "#main [done] closing summary must redact secrets and omit raw .swarm/ paths:\n{}",
+        post.text
+    );
 }
 
 // =========================================================================
