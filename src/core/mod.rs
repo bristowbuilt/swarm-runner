@@ -2,6 +2,7 @@ pub mod advisor;
 pub mod benchmark;
 pub mod board;
 pub mod campaign;
+pub mod check_cache;
 pub mod check_mode;
 pub mod checks;
 pub mod completion;

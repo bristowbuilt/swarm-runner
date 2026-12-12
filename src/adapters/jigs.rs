@@ -10,6 +10,7 @@ use crate::adapters::git;
 use crate::adapters::packs_loader::PacksLoader;
 use crate::adapters::platform::find_executable_in_path;
 use crate::adapters::providers::{evaluate_provider_preflight, run_spawn_preflight};
+use crate::core::check_cache::should_short_circuit_jigs;
 pub use crate::core::check_mode::{CheckMode, JigSpec, select_jigs_for_diff};
 use crate::core::checks::{
     BlastRadiusFootprint, SourceFile, StaticFinding, check_blast_radius_ratchet,
@@ -22,7 +23,10 @@ use crate::core::providers::ProviderId;
 
 #[path = "jigs_exec.rs"]
 mod jigs_exec;
-pub(crate) use jigs_exec::{CHECK_TIMED_OUT_EXIT, check_timeout, drain, run_shell_within_limit};
+pub(crate) use jigs_exec::{
+    CHECK_TIMED_OUT_EXIT, JigExecutionPlan, check_timeout, drain, prepare_jig_execution_plan,
+    run_planned_jigs, run_shell_within_limit,
+};
 
 /// Wurkshop-compatible 3-way exit semantics:
 /// `Pass` (0), `CodeFailure` (1 — agent fixes), `MissingTool` (2 — escalate to owner).
@@ -63,6 +67,164 @@ pub struct OwnershipFence<'a> {
     /// Stored per-worker base revision used for `owned_paths` enforcement so caller-supplied
     /// `base_sha` values (e.g. `"HEAD"` or invalid refs) cannot weaken or bypass the fence.
     pub base_sha: Option<&'a str>,
+}
+
+/// Explicit execution options for [`run_check_suite_with_options`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CheckSuiteOptions {
+    pub mode: CheckMode,
+    pub run_jigs: bool,
+    /// Diagnostic override: when `true`, execute configured jigs even when native static findings
+    /// or locked-spec violations already failed. Defaults to `false` (fail-fast).
+    pub run_jigs_on_static_failure: bool,
+}
+
+/// Live static, ownership-fence, and locked-spec results computed before deciding whether to
+/// short-circuit, reuse cached jig results, or execute configured jigs.
+#[derive(Debug, Clone)]
+pub(crate) struct StaticCheckPhase {
+    pub(crate) static_findings: Vec<StaticFinding>,
+    pub(crate) locked_spec_violations: Vec<String>,
+    pub(crate) pre_jig_steps: Vec<JigStepReport>,
+    pub(crate) blast_radius: BlastRadiusFootprint,
+    pub(crate) diff_changed: Option<Vec<String>>,
+}
+
+/// Runs all fast native static checks, ownership-fence verification, and locked-spec immutability
+/// checks live (<50ms). Never skipped by any cache.
+pub(crate) fn run_static_check_phase(
+    target: &Path,
+    config: &ProjectConfig,
+    base_sha: Option<&str>,
+    locked_specs: &[PddSpec],
+    fence: OwnershipFence<'_>,
+) -> StaticCheckPhase {
+    let source_files = collect_source_files(target, &config.ratchet.exclude_dirs);
+    let manifest_files = collect_manifest_files(target, &config.ratchet.exclude_dirs);
+
+    let mut static_findings = scan_ratchet_and_deferrals(
+        &source_files,
+        config.project.posture,
+        config.ratchet.baseline_suppressions,
+    );
+    static_findings.extend(check_layer_boundaries(&config.boundaries, &source_files));
+    static_findings.extend(check_intra_layer_modules(&config.boundaries, &source_files));
+    static_findings.extend(check_manifest_purity(&config.boundaries, &manifest_files));
+
+    let mut pre_jig_steps = Vec::new();
+    let (blast_radius, diff_changed) = run_diff_and_ownership_checks(
+        target,
+        config,
+        base_sha,
+        fence,
+        locked_specs,
+        &source_files,
+        &mut static_findings,
+        &mut pre_jig_steps,
+    );
+
+    let mut locked_spec_violations = Vec::new();
+    for spec in locked_specs {
+        if let Some(lock_commit) = &spec.locked_commit {
+            if let Ok(mut changed) = git::changed_files_since(target, lock_commit) {
+                // A path a later lock re-pinned is that lock's to guard: a revised spec (v2)
+                // changes the file v1 locked, so checking v1 alone would always fail.
+                changed.retain(|path| {
+                    !locked_specs.iter().any(|later| {
+                        later.locked_commit.as_deref().is_some_and(|c| {
+                            c != lock_commit.as_str()
+                                && verify_locked_spec_unchanged(
+                                    &later.locked_paths,
+                                    std::slice::from_ref(path),
+                                )
+                                .is_err()
+                                && git::is_ancestor(target, lock_commit, c)
+                        })
+                    })
+                });
+                if let Err(err) = verify_locked_spec_unchanged(&spec.locked_paths, &changed) {
+                    locked_spec_violations.push(err.to_string());
+                }
+            }
+        }
+    }
+
+    StaticCheckPhase {
+        static_findings,
+        locked_spec_violations,
+        pre_jig_steps,
+        blast_radius,
+        diff_changed,
+    }
+}
+
+/// Combines a live [`StaticCheckPhase`] with executed or cached jig steps and computes the final
+/// 3-way [`CheckStatus`].
+pub(crate) fn finalize_check_suite_report(
+    phase: StaticCheckPhase,
+    mode: CheckMode,
+    executed_jig_steps: Vec<JigStepReport>,
+) -> CheckSuiteReport {
+    let mut jig_steps = phase.pre_jig_steps;
+    jig_steps.extend(executed_jig_steps);
+
+    let status = if jig_steps
+        .iter()
+        .any(|s| s.status == CheckStatus::MissingTool)
+    {
+        CheckStatus::MissingTool
+    } else if !phase.static_findings.is_empty()
+        || !phase.locked_spec_violations.is_empty()
+        || jig_steps
+            .iter()
+            .any(|s| s.status == CheckStatus::CodeFailure)
+    {
+        CheckStatus::CodeFailure
+    } else {
+        CheckStatus::Pass
+    };
+
+    CheckSuiteReport {
+        status,
+        mode,
+        static_findings: phase.static_findings,
+        locked_spec_violations: phase.locked_spec_violations,
+        jig_steps,
+        blast_radius: phase.blast_radius,
+    }
+}
+
+/// Runs the check suite with explicit [`OwnershipFence`] and [`CheckSuiteOptions`], defaulting to
+/// fail-fast jig short-circuiting while allowing diagnostic override via
+/// `options.run_jigs_on_static_failure`.
+pub fn run_check_suite_with_options(
+    target: &Path,
+    config: &ProjectConfig,
+    packs: &PacksLoader,
+    base_sha: Option<&str>,
+    locked_specs: &[PddSpec],
+    fence: OwnershipFence<'_>,
+    options: CheckSuiteOptions,
+) -> CheckSuiteReport {
+    let phase = run_static_check_phase(target, config, base_sha, locked_specs, fence);
+    let short_circuit = should_short_circuit_jigs(
+        phase.static_findings.len(),
+        phase.locked_spec_violations.len(),
+        options.run_jigs_on_static_failure,
+    );
+    let executed_jigs = if options.run_jigs && !short_circuit {
+        jigs_exec::run_configured_jigs(
+            target,
+            config,
+            packs,
+            base_sha,
+            phase.diff_changed.as_deref(),
+            options.mode,
+        )
+    } else {
+        Vec::new()
+    };
+    finalize_check_suite_report(phase, options.mode, executed_jigs)
 }
 
 /// Runs fast native Rust checks (suppression ratchet, anti-deferral, layer DAG, intra-layer
@@ -145,92 +307,19 @@ pub fn run_check_suite_with_fence_and_mode(
     fence: OwnershipFence<'_>,
     mode: CheckMode,
 ) -> CheckSuiteReport {
-    let source_files = collect_source_files(target, &config.ratchet.exclude_dirs);
-    let manifest_files = collect_manifest_files(target, &config.ratchet.exclude_dirs);
-
-    let mut static_findings = scan_ratchet_and_deferrals(
-        &source_files,
-        config.project.posture,
-        config.ratchet.baseline_suppressions,
-    );
-    static_findings.extend(check_layer_boundaries(&config.boundaries, &source_files));
-    static_findings.extend(check_intra_layer_modules(&config.boundaries, &source_files));
-    static_findings.extend(check_manifest_purity(&config.boundaries, &manifest_files));
-
-    let mut jig_steps = Vec::new();
-
-    let (blast_radius, diff_changed) = run_diff_and_ownership_checks(
+    run_check_suite_with_options(
         target,
         config,
+        packs,
         base_sha,
-        fence,
         locked_specs,
-        &source_files,
-        &mut static_findings,
-        &mut jig_steps,
-    );
-
-    let mut locked_spec_violations = Vec::new();
-    for spec in locked_specs {
-        if let Some(lock_commit) = &spec.locked_commit {
-            if let Ok(mut changed) = git::changed_files_since(target, lock_commit) {
-                // A path a later lock re-pinned is that lock's to guard: a revised spec (v2)
-                // changes the file v1 locked, so checking v1 alone would always fail.
-                changed.retain(|path| {
-                    !locked_specs.iter().any(|later| {
-                        later.locked_commit.as_deref().is_some_and(|c| {
-                            c != lock_commit.as_str()
-                                && verify_locked_spec_unchanged(
-                                    &later.locked_paths,
-                                    std::slice::from_ref(path),
-                                )
-                                .is_err()
-                                && git::is_ancestor(target, lock_commit, c)
-                        })
-                    })
-                });
-                if let Err(err) = verify_locked_spec_unchanged(&spec.locked_paths, &changed) {
-                    locked_spec_violations.push(err.to_string());
-                }
-            }
-        }
-    }
-
-    if run_jigs {
-        jig_steps.extend(jigs_exec::run_configured_jigs(
-            target,
-            config,
-            packs,
-            base_sha,
-            diff_changed.as_deref(),
+        fence,
+        CheckSuiteOptions {
             mode,
-        ));
-    }
-
-    let status = if jig_steps
-        .iter()
-        .any(|s| s.status == CheckStatus::MissingTool)
-    {
-        CheckStatus::MissingTool
-    } else if !static_findings.is_empty()
-        || !locked_spec_violations.is_empty()
-        || jig_steps
-            .iter()
-            .any(|s| s.status == CheckStatus::CodeFailure)
-    {
-        CheckStatus::CodeFailure
-    } else {
-        CheckStatus::Pass
-    };
-
-    CheckSuiteReport {
-        status,
-        mode,
-        static_findings,
-        locked_spec_violations,
-        jig_steps,
-        blast_radius,
-    }
+            run_jigs,
+            run_jigs_on_static_failure: false,
+        },
+    )
 }
 
 #[allow(

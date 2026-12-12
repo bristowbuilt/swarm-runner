@@ -29,6 +29,24 @@ pub fn head_sha(repo: &Path) -> Result<String, GitError> {
     Ok(out.trim().to_owned())
 }
 
+/// Resolves `rev` to its immutable git tree SHA (`<resolved_commit>^{tree}`).
+pub fn tree_sha(repo: &Path, rev: &str) -> Result<String, GitError> {
+    let commit = resolve_or_accept_hex_sha(repo, rev)?;
+    let tree_spec = format!("{commit}^{{tree}}");
+    let out = run_git(
+        repo,
+        &["rev-parse", "--verify", "--end-of-options", &tree_spec],
+    )?;
+    let sha = out.trim();
+    if sha.len() < 7 || sha.len() > 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(GitError::InvalidRevision {
+            rev: rev.to_owned(),
+            reason: "resolved object is not a hex tree SHA",
+        });
+    }
+    Ok(sha.to_owned())
+}
+
 pub fn is_git_repo(repo: &Path) -> bool {
     run_git(repo, &["rev-parse", "--is-inside-work-tree"]).is_ok_and(|s| s.trim() == "true")
 }

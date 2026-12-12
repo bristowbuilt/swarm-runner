@@ -444,7 +444,7 @@ pub(super) async fn handle_run_check(
             mode,
             force,
         )?;
-        let cached = preflight_broker.try_cached_full_pass(&preflight_actor, &plan);
+        let cached = preflight_broker.try_cached_full_pass(&preflight_actor, &plan)?;
         Ok::<_, crate::adapters::broker::BrokerError>((plan, cached))
     })
     .await

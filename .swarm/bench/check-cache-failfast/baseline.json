@@ -1,0 +1,71 @@
+{
+  "bench": "check-cache-failfast",
+  "recorded_at_utc": "2026-12-12T02:37:20Z",
+  "notes": "Post-Ticket-02 (opt/02-check-cache-failfast) ratcheted baseline. 5-trial alternating A/B vs saved main (7a7c302, swarm-runner-main-after-01): cache_reuse_total_ms=155.262ms vs 7390.621ms (-97.90%, 47.6x, CV 2.06%), post_own_check_ms=112.752ms vs 2704.186ms (-95.83%), post_ff_merge_root_check_ms=26.498ms vs 2597.143ms (-98.98%), repeated_spec_tests_ms=15.239ms vs 2092.150ms (-99.27%), static_failfast_ms=85.345ms vs 2655.758ms (-96.79%), locked_spec_failfast_ms=86.459ms vs 2644.531ms (-96.73%), reuse_phase_jig_runs=1 vs 3, failfast_jig_runs=0 vs 2, repeated_spec_test_runs=0 vs 2, leaked_processes=0, errors=0, all freshness/invalidation proofs passed.",
+  "max_regression_pct": 35.0,
+  "metrics": [
+    {
+      "name": "cache_reuse_total_ms",
+      "unit": "ms",
+      "lower_is_better": true,
+      "median": 155.262,
+      "max_regression_pct": 35.0
+    },
+    {
+      "name": "post_own_check_ms",
+      "unit": "ms",
+      "lower_is_better": true,
+      "median": 112.752,
+      "max_regression_pct": 35.0
+    },
+    {
+      "name": "post_ff_merge_root_check_ms",
+      "unit": "ms",
+      "lower_is_better": true,
+      "median": 26.498,
+      "max_regression_pct": 50.0
+    },
+    {
+      "name": "repeated_spec_tests_ms",
+      "unit": "ms",
+      "lower_is_better": true,
+      "median": 15.239,
+      "max_regression_pct": 50.0
+    },
+    {
+      "name": "static_failfast_ms",
+      "unit": "ms",
+      "lower_is_better": true,
+      "median": 85.345,
+      "max_regression_pct": 35.0
+    },
+    {
+      "name": "locked_spec_failfast_ms",
+      "unit": "ms",
+      "lower_is_better": true,
+      "median": 86.459,
+      "max_regression_pct": 35.0
+    },
+    {
+      "name": "reuse_phase_jig_runs",
+      "unit": "count",
+      "lower_is_better": true,
+      "median": 1,
+      "max_regression_pct": 0.0
+    },
+    {
+      "name": "failfast_jig_runs",
+      "unit": "count",
+      "lower_is_better": true,
+      "median": 0,
+      "max_regression_pct": 0.0
+    },
+    {
+      "name": "repeated_spec_test_runs",
+      "unit": "count",
+      "lower_is_better": true,
+      "median": 0,
+      "max_regression_pct": 0.0
+    }
+  ]
+}

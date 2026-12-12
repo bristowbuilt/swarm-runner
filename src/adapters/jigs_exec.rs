@@ -8,6 +8,7 @@ use crate::adapters::jigs::{CheckStatus, JigStepReport};
 use crate::adapters::packs_loader::PacksLoader;
 use crate::adapters::platform::win_compat::strip_verbatim_disk_prefix;
 use crate::adapters::worktree_cache;
+use crate::core::check_cache::{ResolvedJigIdentity, content_digest, selected_jigs_signature};
 use crate::core::check_mode::{CheckMode, JigSpec, select_jigs_for_diff};
 
 /// Default time limit for one check command; a deadlocked test must not hold a worker forever.
@@ -175,6 +176,7 @@ fn code_failure_step(name: String, output: String) -> JigStepReport {
     }
 }
 
+#[derive(Clone)]
 enum PlannedJig {
     Error(JigStepReport),
     Run {
@@ -182,6 +184,15 @@ enum PlannedJig {
         script: PathBuf,
         jig_target: PathBuf,
     },
+}
+
+/// Resolved jig execution plan together with its canonical `selected_jigs_sig`, computed directly
+/// from the exact script paths returned by [`PacksLoader::resolve_jig_check_script`].
+#[derive(Clone)]
+pub(crate) struct JigExecutionPlan {
+    normalized_target: PathBuf,
+    planned: Vec<PlannedJig>,
+    pub(crate) selected_jigs_sig: String,
 }
 
 #[derive(Clone, Copy)]
@@ -193,16 +204,33 @@ struct JigExecCtx<'a> {
     builtin_jigs_root: Option<&'a Path>,
 }
 
-fn plan_jigs(
+/// Resolves the active jigs for `changed_files`, computes each resolved script's content digest
+/// from `PacksLoader::resolve_jig_check_script`'s returned path, and builds the executable plan.
+pub(crate) fn prepare_jig_execution_plan(
     target: &Path,
     config: &ProjectConfig,
     packs: &PacksLoader,
     changed_files: Option<&[String]>,
-) -> Vec<PlannedJig> {
+) -> JigExecutionPlan {
+    let normalized_target = strip_verbatim_disk_prefix(target.to_path_buf());
+    let target = normalized_target.as_path();
     let selected_jigs = select_jigs_for_diff(&config.project.jigs, changed_files);
     let mut planned = Vec::with_capacity(selected_jigs.len());
+    let mut identities = Vec::with_capacity(selected_jigs.len());
+
     for jig in &selected_jigs {
         let step_name = jig.step_name();
+        let resolved_script =
+            packs.resolve_jig_check_script(target, &config.oracle.extra_jig_dirs, &jig.kind);
+        let script_digest = resolved_script
+            .as_deref()
+            .and_then(|script_path| std::fs::read(script_path).ok())
+            .map(|bytes| content_digest(&bytes));
+        identities.push(ResolvedJigIdentity {
+            spec: jig.clone(),
+            script_digest,
+        });
+
         if let Err(err) = jig.validate() {
             planned.push(PlannedJig::Error(code_failure_step(
                 step_name,
@@ -228,9 +256,7 @@ fn plan_jigs(
             )));
             continue;
         }
-        if let Some(script) =
-            packs.resolve_jig_check_script(target, &config.oracle.extra_jig_dirs, &jig.kind)
-        {
+        if let Some(script) = resolved_script {
             planned.push(PlannedJig::Run {
                 step_name,
                 script,
@@ -238,21 +264,25 @@ fn plan_jigs(
             });
         }
     }
-    planned
+
+    let selected_jigs_sig = selected_jigs_signature(&identities, &config.oracle.extra_checks);
+    JigExecutionPlan {
+        normalized_target,
+        planned,
+        selected_jigs_sig,
+    }
 }
 
-/// Executes configured jig scripts (in parallel when multiple jigs are active) and oracle commands
-/// with `SWARM_CHECK_MODE` + `--mode` and optional shared build-cache environment variables.
-pub(super) fn run_configured_jigs(
-    target: &Path,
+/// Executes a previously prepared [`JigExecutionPlan`] (in parallel when multiple jigs are active)
+/// plus configured `oracle.extra_checks`.
+pub(crate) fn run_planned_jigs(
     config: &ProjectConfig,
     packs: &PacksLoader,
     base_sha: Option<&str>,
-    changed_files: Option<&[String]>,
     mode: CheckMode,
+    plan: &JigExecutionPlan,
 ) -> Vec<JigStepReport> {
-    let normalized_target = strip_verbatim_disk_prefix(target.to_path_buf());
-    let target = normalized_target.as_path();
+    let target = plan.normalized_target.as_path();
     if !target.is_dir()
         && (!config.project.jigs.is_empty() || !config.oracle.extra_checks.is_empty())
     {
@@ -270,7 +300,7 @@ pub(super) fn run_configured_jigs(
         )];
     }
 
-    let planned = plan_jigs(target, config, packs, changed_files);
+    let planned = plan.planned.clone();
 
     let runnable_count = planned
         .iter()
@@ -342,6 +372,20 @@ pub(super) fn run_configured_jigs(
     }
 
     steps
+}
+
+/// Executes configured jig scripts (in parallel when multiple jigs are active) and oracle commands
+/// with `SWARM_CHECK_MODE` + `--mode` and optional shared build-cache environment variables.
+pub(super) fn run_configured_jigs(
+    target: &Path,
+    config: &ProjectConfig,
+    packs: &PacksLoader,
+    base_sha: Option<&str>,
+    changed_files: Option<&[String]>,
+    mode: CheckMode,
+) -> Vec<JigStepReport> {
+    let plan = prepare_jig_execution_plan(target, config, packs, changed_files);
+    run_planned_jigs(config, packs, base_sha, mode, &plan)
 }
 
 fn execute_jig_script(
@@ -451,10 +495,10 @@ fn truncate_lines(text: &str, max_lines: usize) -> String {
     if lines.len() <= max_lines {
         return text.trim().to_owned();
     }
+    let omitted = lines.len() - max_lines;
     format!(
-        "{}\n... ({} more lines)",
-        lines[..max_lines].join("\n"),
-        lines.len() - max_lines
+        "... ({omitted} earlier lines omitted)\n{}",
+        lines[omitted..].join("\n"),
     )
 }
 
