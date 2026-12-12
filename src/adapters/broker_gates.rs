@@ -26,7 +26,8 @@ use crate::core::completion::{
     BuilderTip, CompletionGateContext, CompletionGateResult, ProofDetail, ProofKind, ProofRecord,
     QaSignOff, SafetyProof, SpecCommandOutcome, TicketGateStatus, VerificationLedger, VisualWaiver,
     approved_commits, classify_command_outcome, evaluate_completion_gate, has_passing_step4_proof,
-    is_independent_qa_role, validate_safety_proofs,
+    has_ui_profile, is_independent_qa_role, is_ui_file, validate_safety_proofs,
+    validate_visual_waiver,
 };
 use crate::core::error::CoreError;
 use crate::core::formal::FormalCheckRun;
@@ -40,6 +41,7 @@ const LEDGER_META_KEY: &str = "verification_ledger";
 const TICKETS_META_KEY: &str = "tickets";
 const WORKFLOW_MODE_META_KEY: &str = "workflow_mode";
 const BENCHMARK_REQUIRED_META_KEY: &str = "benchmark_required";
+const VISUAL_WAIVER_META_KEY: &str = "visual_waiver";
 const JEV_LAUNCH_PLAN_META_KEY: &str = "jev_launch_plan";
 const JEV_DISABLED_META_KEY: &str = "jev_disabled";
 
@@ -59,6 +61,7 @@ struct GateStoreSnapshot {
     base_sha: Option<String>,
     tickets: Vec<Ticket>,
     benchmark_required: bool,
+    visual_waiver: Option<VisualWaiver>,
 }
 
 /// All SQLite + git gate fields needed by `GET /board`, collected with minimal locks and git calls.
@@ -173,26 +176,38 @@ impl SwarmBroker {
     /// Records an explicit coordinator-only `@visual-critic` waiver anchored to the current repo
     /// `HEAD` commit SHA and persisted in `run.db`.
     /// Rejects non-coordinator actors (`PermissionDenied`) and empty/whitespace reasons (`InvalidConfig`).
-    #[allow(
-        clippy::todo,
-        reason = "PDD spec outline stub — builder implements in T2"
-    )]
     pub fn record_visual_waiver(
         &self,
-        _actor: &MemberName,
-        _reason: &str,
+        actor: &MemberName,
+        reason: &str,
     ) -> Result<VisualWaiver, BrokerError> {
-        todo!("T2: SwarmBroker::record_visual_waiver")
+        if !actor.is_coordinator() {
+            return Err(BrokerError::Core(CoreError::PermissionDenied {
+                actor: actor.as_str().to_owned(),
+                action: "record_visual_waiver",
+                reason: "only @coordinator may record a @visual-critic waiver".to_owned(),
+            }));
+        }
+        let trimmed = validate_visual_waiver(reason)?;
+        let commit_sha = self.current_head_sha();
+        let waiver = VisualWaiver {
+            reason: trimmed,
+            commit_sha,
+        };
+        let encoded = serde_json::to_string(&waiver)?;
+        let guard = self.lock_store()?;
+        guard.set_meta(VISUAL_WAIVER_META_KEY, &encoded)?;
+        Ok(waiver)
     }
 
     /// Returns the persisted coordinator `@visual-critic` waiver (reason + anchored `HEAD` SHA),
     /// if any.
-    #[allow(
-        clippy::todo,
-        reason = "PDD spec outline stub — builder implements in T2"
-    )]
     pub fn get_visual_waiver(&self) -> Result<Option<VisualWaiver>, BrokerError> {
-        todo!("T2: SwarmBroker::get_visual_waiver")
+        let guard = self.lock_store()?;
+        match guard.get_meta(VISUAL_WAIVER_META_KEY)? {
+            Some(raw) => Ok(serde_json::from_str(&raw).ok()),
+            None => Ok(None),
+        }
     }
 
     pub fn get_verification_ledger(&self) -> Result<VerificationLedger, BrokerError> {
@@ -1478,6 +1493,10 @@ impl SwarmBroker {
             Some(raw) => serde_json::from_str(&raw).unwrap_or(false),
             None => false,
         };
+        let visual_waiver = match guard.get_meta(VISUAL_WAIVER_META_KEY)? {
+            Some(raw) => serde_json::from_str(&raw).ok(),
+            None => None,
+        };
         Ok(GateStoreSnapshot {
             workflow_mode,
             proof_tier,
@@ -1487,6 +1506,7 @@ impl SwarmBroker {
             base_sha,
             tickets,
             benchmark_required,
+            visual_waiver,
         })
     }
 
@@ -1505,12 +1525,7 @@ impl SwarmBroker {
             builders,
         ) = self.probe_gate_git_state(snap);
 
-        let frontend_ui_active = self
-            .project_config()
-            .project
-            .domains
-            .iter()
-            .any(|d| d.eq_ignore_ascii_case("frontend-ui"));
+        let frontend_ui_active = has_ui_profile(&self.project_config().project.domains);
         let ui_files_changed = changed_files.iter().any(|p| is_ui_file(p));
         let pack_names: Vec<String> =
             crate::adapters::verify_pack::discover_verification_packs(self.repo_root())
@@ -1545,7 +1560,7 @@ impl SwarmBroker {
             ledger: &snap.ledger,
             frontend_ui_active,
             ui_files_changed,
-            visual_waiver: None,
+            visual_waiver: snap.visual_waiver.as_ref(),
             formal_files_changed,
             override_reason,
             min_mutation_kill_rate: self
@@ -2040,22 +2055,6 @@ fn signoff_refused(actor: &MemberName, reason: String) -> BrokerError {
         action: "record_signoff",
         reason,
     })
-}
-
-fn is_ui_file(path: &str) -> bool {
-    if path.starts_with("ui/") || path.starts_with("UI/") {
-        return true;
-    }
-    let Some(ext) = std::path::Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-    else {
-        return false;
-    };
-    matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "html" | "css" | "scss" | "tsx" | "jsx" | "vue" | "svelte"
-    )
 }
 
 /// Most of a command's output a refusal quotes; enough to show the failing lines.

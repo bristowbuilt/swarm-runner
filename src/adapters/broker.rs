@@ -815,10 +815,10 @@ impl SwarmBroker {
         let mode = self.get_workflow_mode()?;
         self.authorize_add_on_ticket(actor, ticket, &worker_name, params.role, mode)?;
         validate_owned_paths(&params.owned_paths)?;
-        let model = params
-            .model
-            .filter(|m| !m.trim().is_empty())
-            .unwrap_or_else(|| self.models_config.resolve(params.role).model);
+        let model = match params.model.filter(|m| !m.trim().is_empty()) {
+            Some(explicit) => explicit,
+            None => self.resolve_worker_model(params.role, ticket)?,
+        };
 
         let parsed_channels = parse_worker_channels(&params.channels)?;
         let primary_channel = parsed_channels[0].clone();
@@ -915,6 +915,48 @@ impl SwarmBroker {
         self.notify.notify_waiters();
 
         Ok(added)
+    }
+
+    fn resolve_worker_model(
+        &self,
+        role: RoleId,
+        ticket: Option<&str>,
+    ) -> Result<String, BrokerError> {
+        if role == RoleId::Reviewer && ticket.is_none() {
+            let prior_reviewer_model = {
+                let guard = self.lock_store()?;
+                let members = guard.list_members()?;
+                let mut ticket_rev_model: Option<String> = None;
+                let mut any_rev_model: Option<String> = None;
+                for m in members.iter().rev() {
+                    if m.role != RoleId::Reviewer {
+                        continue;
+                    }
+                    if any_rev_model.is_none() {
+                        any_rev_model = Some(m.model.clone());
+                    }
+                    if ticket_rev_model.is_none()
+                        && guard
+                            .get_meta(&format!("ticket:{}", m.name.as_str()))?
+                            .is_some()
+                    {
+                        ticket_rev_model = Some(m.model.clone());
+                        break;
+                    }
+                }
+                ticket_rev_model.or(any_rev_model)
+            };
+            if let Some(ticket_model) = prior_reviewer_model
+                && let Ok(selection) = crate::core::providers::select_whole_run_reviewer(
+                    &self.models_config,
+                    &ticket_model,
+                    None,
+                )
+            {
+                return Ok(selection.target.model);
+            }
+        }
+        Ok(self.models_config.resolve(role).model)
     }
 
     fn record_worker_ticket_and_base_in(
