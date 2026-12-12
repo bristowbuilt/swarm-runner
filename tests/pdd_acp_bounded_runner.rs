@@ -18,26 +18,32 @@
 //!     refused.
 //!   - Concurrent builder requests synchronized on a `tokio::sync::Barrier` are bounded and
 //!     preserve cross-builder isolation under `CheckJobRegistry`.
-//! - `INV-T2-2`: Acceptance gate metrics (`<= 2` bounded-wait MCP calls per 120s build/test run,
-//!   `>= 85%` poll reduction, `>= 80%` repeated context-read reduction) verified both on live
-//!   `CheckJobRegistry` `run_check` runs (`spec_id` and `mode: "fast"`) and via seeded `proptest`
-//!   modeling an ACP 10s-cap `run_command` + `manage_task` poll loop vs `wait_secs: 90..=120`.
-//! - `INV-T2-3`: Security / proof-gate honesty invariant:
+//! - `INV-T2-2`: Live bounded-wait behavior under `CheckJobRegistry`:
+//!   - One-call completion: a gated `run_check{spec_id, wait_secs: 5}` released once `spec.started`
+//!     appears completes directly on the FIRST call with `status: "pass"` and `spec_runs == 1`.
+//!   - Honored wait window: gated `run_check{spec_id, wait_secs: 1}` (and `job_id` resume with
+//!     `wait_secs: 2`, and `mode: "fast"` with `wait_secs: 1`) waits at least ~90% of `wait_secs`
+//!     before returning `status: "in_progress"`, then completes on resume with 1 underlying run.
+//! - `INV-T2-3`: Security, proof-gate honesty, and join-key / cache isolation:
 //!   - Builder-invoked `run_check{spec_id}` (passing or failing, dirty or clean commit, even if
 //!     `mode: "full"` is supplied) NEVER records `ProofKind::SpecTests`, `ProofKind::ReviewSignOff`,
 //!     or `ProofKind::FullCheck { mode: Full }` in `VerificationLedger`, NEVER clears
 //!     `spec_tests_required` / `check_required` / `independent_signoff_required`, and NEVER
 //!     poisons or bypasses an independent verifier's `verify{action:"run_spec_tests"}`.
 //!   - `verify{action:"run_spec_tests"}` continues to refuse `RoleId::Builder`.
-//! - `INV-T2-4`: `src/adapters/drivers/acp.rs` stops counting pure `manage_task` / `swarm_wait`
-//!   status polls (including alternating polls and interleaved `agent_thought_chunk`) as
-//!   forward-progress heartbeats after a small constant consecutive cap (0 further `ActivityEvent`s
-//!   beyond the cap), without dropping legitimate work (`edit_file`, `read_file`, `run_check`,
-//!   `agent_message_chunk`, non-poll `agent_thought_chunk`) and resetting the cap on forward
-//!   progress.
+//!   - Join-key & cache isolation: on clean HEAD, an in-flight `run_check{spec_id}` gets a
+//!     distinct `job_id` from a concurrent `run_check{mode:"full"}` (which still executes
+//!     `jig:gate`), and a cached `run_check{mode:"full"}` pass NEVER answers `run_check{spec_id}`
+//!     without executing the spec's build & test commands.
+//! - `INV-T2-4`: `src/adapters/drivers/acp.rs` caps consecutive pure `manage_task` / `swarm_wait`
+//!   status polls (including alternating polls and interleaved `agent_thought_chunk`) so sustained
+//!   poll loops emit 0 further `ActivityEvent`s past a small constant cap (`>= 1` so isolated
+//!   single polls between real work still emit a heartbeat), without dropping legitimate work
+//!   (`edit_file`, `read_file`, `run_check`, `agent_message_chunk`, non-poll `agent_thought_chunk`)
+//!   and resetting the cap on forward progress.
 //! - `INV-T2-5`: Rendered builder role prompt (`PacksLoader::load_role_persona` on-disk & Tier-3
-//!   embedded + `compose_worker_prompt`) steers builders to use bounded-wait MCP `run_check`
-//!   (`spec_id` / `job_id`) for long builds/tests rather than shell poll loops (`manage_task`),
+//!   embedded + `compose_worker_prompt`) instructs builders to use bounded-wait MCP `run_check`
+//!   (`spec_id` / `job_id`) and explicitly contains a line prohibiting `manage_task`/poll loops,
 //!   while keeping `RoleId::Scout` free of `run_check` instructions.
 
 #![allow(
@@ -59,8 +65,6 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
-use proptest::prelude::*;
-use proptest::test_runner::RngSeed;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::sync::{Barrier, mpsc};
@@ -499,6 +503,12 @@ impl BoundedSpecFixture {
         write_file(&self.jig_gate_flag, "gate\n");
     }
 
+    fn disarm_jig_gate(&self) {
+        let _ = fs::remove_file(&self.jig_gate_flag);
+        let _ = fs::remove_file(&self.jig_started_file);
+        let _ = fs::remove_file(&self.jig_release_file);
+    }
+
     fn release_jig_gate(&self) {
         write_file(&self.jig_release_file, "go\n");
     }
@@ -826,38 +836,78 @@ async fn inv_t2_1_concurrent_builder_targeted_spec_runs_use_barrier_safely() {
 }
 
 // ============================================================================
-// INV-T2-2: Poll & context-read reduction acceptance gate (live + proptest)
+// INV-T2-2: Live bounded-wait behavior (one-call completion & honored wait_secs)
 // ============================================================================
 
-/// Simulates a 10s-cap `run_command` + `manage_task` poll loop over a build of `build_secs`
-/// with poll interval `poll_interval_secs`. Returns `(total_calls, repeated_context_read_turns)`.
-fn simulate_10s_cap_poll_loop(build_secs: u64, poll_interval_secs: u64) -> (u64, u64) {
-    let cap = 10;
-    if build_secs <= cap {
-        return (1, 0);
-    }
-    let remaining = build_secs - cap;
-    let manage_task_polls = remaining.div_ceil(poll_interval_secs);
-    // 1 initial run_command + N manage_task status polls; each poll re-reads the context window.
-    (1 + manage_task_polls, manage_task_polls)
-}
-
-/// Simulates bounded-wait MCP `run_check` with `wait_secs` + `job_id` resume over `build_secs`.
-/// Returns `(total_mcp_calls, repeated_context_read_turns)`.
-fn simulate_bounded_wait_mcp(build_secs: u64, wait_secs: u64) -> (u64, u64) {
-    let calls = build_secs.max(1).div_ceil(wait_secs.clamp(1, 120));
-    (calls, calls.saturating_sub(1))
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn inv_t2_2_live_bounded_wait_fast_and_spec_runs_complete_in_at_most_two_mcp_calls() {
+async fn inv_t2_2_bounded_wait_completes_in_one_call_when_finish_fits_within_wait_secs() {
     let fx = BoundedSpecFixture::new();
     let tok_b1 = fx.token("builder-1");
 
-    // 1. Live bounded-wait targeted spec_id run exceeding 1 wait window completes in 2 MCP calls.
     fx.enable_spec_pass();
     fx.arm_spec_gate();
-    let mut spec_calls = 0_u64;
+
+    let started_path = fx.spec_started_file.clone();
+    let release_path = fx.spec_release_file.clone();
+    let releaser = tokio::spawn(async move {
+        let saw_started = wait_for_file_bounded(&started_path, Duration::from_secs(5)).await;
+        write_file(&release_path, "go\n");
+        saw_started
+    });
+
+    // The FIRST bounded-wait call (`wait_secs: 5`) must stay on the line until the background
+    // spec finishes and return `status: "pass"` directly without forcing a follow-up poll.
+    let (err1, body1, text1) = mcp_call_tool(
+        &fx.router,
+        &tok_b1,
+        "run_check",
+        json!({ "spec_id": SPEC_ID, "wait_secs": 5 }),
+    )
+    .await;
+    let saw_started = tokio::time::timeout(BOUNDED_WAIT, releaser)
+        .await
+        .expect("releaser join timeout")
+        .expect("releaser task panicked");
+
+    assert!(
+        saw_started,
+        "spec test command must have started and hit the gate before release"
+    );
+    assert!(
+        !err1,
+        "first bounded-wait run_check{{spec_id}} call failed: {text1}"
+    );
+    assert_eq!(
+        body1["status"], "pass",
+        "when the spec finishes inside wait_secs=5, the FIRST call must return pass (not in_progress): {body1}"
+    );
+    assert_eq!(
+        fx.build_runs(),
+        1,
+        "spec build_command must execute exactly once"
+    );
+    assert_eq!(
+        fx.spec_runs(),
+        1,
+        "spec test_command must execute exactly once"
+    );
+    assert_eq!(
+        fx.jig_runs(),
+        0,
+        "targeted spec_id run must not execute unrelated full repo jigs"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inv_t2_2_bounded_wait_honors_wait_secs_before_returning_in_progress() {
+    let fx = BoundedSpecFixture::new();
+    let tok_b1 = fx.token("builder-1");
+
+    // 1. Targeted `spec_id` with `wait_secs: 1`: must wait >= 900ms before returning `in_progress`.
+    fx.enable_spec_pass();
+    fx.arm_spec_gate();
+
+    let t0 = Instant::now();
     let (e1, b1, t1) = mcp_call_tool(
         &fx.router,
         &tok_b1,
@@ -865,10 +915,37 @@ async fn inv_t2_2_live_bounded_wait_fast_and_spec_runs_complete_in_at_most_two_m
         json!({ "spec_id": SPEC_ID, "wait_secs": 1 }),
     )
     .await;
-    spec_calls += 1;
+    let elapsed1 = t0.elapsed();
     assert!(!e1, "spec call 1 failed: {t1}");
-    assert_eq!(b1["status"], "in_progress", "{b1}");
+    assert_eq!(
+        b1["status"], "in_progress",
+        "gated spec run must return in_progress after wait_secs=1: {b1}"
+    );
+    assert!(
+        elapsed1 >= Duration::from_millis(900),
+        "run_check{{spec_id, wait_secs:1}} returned in_progress too fast ({elapsed1:?}); wait_secs must be honored instead of pushing builders into rapid polling"
+    );
     let spec_job_id = b1["job_id"].as_str().expect("spec job_id").to_owned();
+
+    // 2. Resuming the still-gated job with `wait_secs: 2` must wait >= 1800ms before `in_progress`.
+    let t_resume = Instant::now();
+    let (e_mid, b_mid, t_mid) = mcp_call_tool(
+        &fx.router,
+        &tok_b1,
+        "run_check",
+        json!({ "job_id": spec_job_id, "wait_secs": 2 }),
+    )
+    .await;
+    let elapsed_mid = t_resume.elapsed();
+    assert!(!e_mid, "spec mid-wait resume failed: {t_mid}");
+    assert_eq!(
+        b_mid["status"], "in_progress",
+        "still-gated spec job must remain in_progress: {b_mid}"
+    );
+    assert!(
+        elapsed_mid >= Duration::from_millis(1800),
+        "run_check{{job_id, wait_secs:2}} returned in_progress too fast ({elapsed_mid:?}); resume wait_secs must be honored"
+    );
 
     fx.release_spec_gate();
     let (e2, b2, t2) = mcp_call_tool(
@@ -878,17 +955,17 @@ async fn inv_t2_2_live_bounded_wait_fast_and_spec_runs_complete_in_at_most_two_m
         json!({ "job_id": spec_job_id, "wait_secs": 10 }),
     )
     .await;
-    spec_calls += 1;
-    assert!(!e2, "spec call 2 failed: {t2}");
+    assert!(!e2, "spec final resume failed: {t2}");
     assert_eq!(b2["status"], "pass", "{b2}");
-    assert!(
-        spec_calls <= 2,
-        "bounded-wait spec_id run must finish in <= 2 MCP calls, took {spec_calls}"
+    assert_eq!(
+        fx.spec_runs(),
+        1,
+        "gated spec job must execute once across start + resumes"
     );
 
-    // 2. Live bounded-wait `mode: "fast"` run exceeding 1 wait window also completes in 2 MCP calls.
+    // 3. `mode: "fast"` with `wait_secs: 1` also honors >= 900ms wait before returning `in_progress`.
     fx.arm_jig_gate();
-    let mut fast_calls = 0_u64;
+    let tf0 = Instant::now();
     let (fe1, fb1, ft1) = mcp_call_tool(
         &fx.router,
         &tok_b1,
@@ -896,9 +973,13 @@ async fn inv_t2_2_live_bounded_wait_fast_and_spec_runs_complete_in_at_most_two_m
         json!({ "mode": "fast", "wait_secs": 1 }),
     )
     .await;
-    fast_calls += 1;
+    let fast_elapsed = tf0.elapsed();
     assert!(!fe1, "fast call 1 failed: {ft1}");
     assert_eq!(fb1["status"], "in_progress", "{fb1}");
+    assert!(
+        fast_elapsed >= Duration::from_millis(900),
+        "run_check{{mode:'fast', wait_secs:1}} returned in_progress too fast ({fast_elapsed:?})"
+    );
     let fast_job_id = fb1["job_id"].as_str().expect("fast job_id").to_owned();
 
     fx.release_jig_gate();
@@ -909,48 +990,13 @@ async fn inv_t2_2_live_bounded_wait_fast_and_spec_runs_complete_in_at_most_two_m
         json!({ "job_id": fast_job_id, "wait_secs": 10 }),
     )
     .await;
-    fast_calls += 1;
     assert!(!fe2, "fast call 2 failed: {ft2}");
     assert_eq!(fb2["status"], "pass", "{fb2}");
-    assert!(
-        fast_calls <= 2,
-        "bounded-wait fast check must finish in <= 2 MCP calls, took {fast_calls}"
+    assert_eq!(
+        fx.jig_runs(),
+        1,
+        "fast bounded-wait job must execute jig once"
     );
-}
-
-proptest! {
-    #![proptest_config(ProptestConfig {
-        cases: 64,
-        rng_seed: RngSeed::Fixed(0x7450_0004_u64),
-        ..ProptestConfig::default()
-    })]
-
-    #[test]
-    fn inv_t2_2_proptest_bounded_wait_meets_poll_and_context_read_reduction_gate(
-        build_secs in 95_u64..=120_u64,
-        wait_secs in 90_u64..=120_u64,
-        // Observed Antigravity 10s-cap poll loop cadence: 2..=5s -> ~20-50 polls per 120s build.
-        poll_interval_secs in 2_u64..=5_u64,
-    ) {
-        let (baseline_calls, baseline_rereads) = simulate_10s_cap_poll_loop(build_secs, poll_interval_secs);
-        let (bounded_calls, bounded_rereads) = simulate_bounded_wait_mcp(build_secs, wait_secs);
-
-        prop_assert!(
-            bounded_calls <= 2,
-            "120s build with wait_secs={wait_secs} must use <= 2 MCP calls, got {bounded_calls}"
-        );
-        // >= 85% poll reduction: (baseline_calls - bounded_calls) * 100 >= baseline_calls * 85
-        prop_assert!(
-            (baseline_calls.saturating_sub(bounded_calls)) * 100 >= baseline_calls * 85,
-            "poll reduction < 85%: baseline={baseline_calls}, bounded={bounded_calls} (build={build_secs}s, interval={poll_interval_secs}s, wait={wait_secs}s)"
-        );
-        // >= 80% repeated context-read turn reduction:
-        // (baseline_rereads - bounded_rereads) * 100 >= baseline_rereads * 80
-        prop_assert!(
-            (baseline_rereads.saturating_sub(bounded_rereads)) * 100 >= baseline_rereads * 80,
-            "context-read reduction < 80%: baseline={baseline_rereads}, bounded={bounded_rereads} (build={build_secs}s, interval={poll_interval_secs}s, wait={wait_secs}s)"
-        );
-    }
 }
 
 // ============================================================================
@@ -1130,6 +1176,153 @@ async fn inv_t2_3_builder_targeted_spec_runs_never_record_independent_proofs_or_
             .any(|b| b.code == "spec_tests_required"),
         "independent @qa run_spec_tests should clear spec_tests_required: {:?}",
         gate_after.blockers
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inv_t2_3_spec_id_and_full_check_isolate_join_keys_and_caches() {
+    let fx = BoundedSpecFixture::new();
+    let tok_b1 = fx.token("builder-1");
+
+    // (a) In-flight join-key isolation on clean HEAD:
+    // While builder-1's gated `run_check{spec_id}` is in flight, a concurrent
+    // `run_check{mode:"full"}` from builder-1 must get a DIFFERENT `job_id`,
+    // actually execute `jig:gate`, and return the `jig:gate` step.
+    fx.enable_spec_pass();
+    fx.arm_spec_gate();
+    fx.arm_jig_gate();
+
+    let (spec_err, spec_body, spec_text) = mcp_call_tool(
+        &fx.router,
+        &tok_b1,
+        "run_check",
+        json!({ "spec_id": SPEC_ID, "wait_secs": 1 }),
+    )
+    .await;
+    assert!(!spec_err, "spec_id start failed: {spec_text}");
+    assert_eq!(spec_body["status"], "in_progress", "{spec_body}");
+    let spec_job_id = spec_body["job_id"]
+        .as_str()
+        .expect("spec job_id")
+        .to_owned();
+    assert!(
+        wait_for_file_bounded(&fx.spec_started_file, Duration::from_secs(3)).await,
+        "spec job must be in flight"
+    );
+
+    let (full_err, full_body, full_text) = mcp_call_tool(
+        &fx.router,
+        &tok_b1,
+        "run_check",
+        json!({ "mode": "full", "wait_secs": 1 }),
+    )
+    .await;
+    assert!(!full_err, "full check start failed: {full_text}");
+    assert_eq!(full_body["status"], "in_progress", "{full_body}");
+    let full_job_id = full_body["job_id"]
+        .as_str()
+        .expect("full job_id")
+        .to_owned();
+
+    assert_ne!(
+        full_job_id, spec_job_id,
+        "run_check{{mode:'full'}} on clean HEAD must NOT join an in-flight run_check{{spec_id}} job"
+    );
+    assert!(
+        wait_for_file_bounded(&fx.jig_started_file, Duration::from_secs(3)).await,
+        "full check must launch its own repo jig independently of the in-flight spec_id job"
+    );
+
+    fx.release_spec_gate();
+    fx.release_jig_gate();
+
+    let (full_done_err, full_done_body, full_done_text) = mcp_call_tool(
+        &fx.router,
+        &tok_b1,
+        "run_check",
+        json!({ "job_id": full_job_id, "wait_secs": 10 }),
+    )
+    .await;
+    assert!(!full_done_err, "full check resume failed: {full_done_text}");
+    assert_eq!(full_done_body["status"], "pass", "{full_done_body}");
+    assert_eq!(
+        fx.jig_runs(),
+        1,
+        "full check must have executed repo jig exactly once"
+    );
+    let has_gate_jig = full_done_body["jig_steps"]
+        .as_array()
+        .is_some_and(|steps| steps.iter().any(|s| s["name"] == "jig:gate"));
+    assert!(
+        has_gate_jig,
+        "full check report must contain the `jig:gate` step: {full_done_body}"
+    );
+
+    let (spec_done_err, spec_done_body, spec_done_text) = mcp_call_tool(
+        &fx.router,
+        &tok_b1,
+        "run_check",
+        json!({ "job_id": spec_job_id, "wait_secs": 10 }),
+    )
+    .await;
+    assert!(!spec_done_err, "spec check resume failed: {spec_done_text}");
+    assert_eq!(spec_done_body["status"], "pass", "{spec_done_body}");
+    assert_eq!(fx.build_runs(), 1);
+    assert_eq!(fx.spec_runs(), 1);
+
+    // (b) Clean-commit full-check cache isolation:
+    // Now that `run_check{mode:"full"}` has passed and warmed the clean-tree jig cache on HEAD,
+    // verify the full cache IS warm (jig_runs stays 1), then call `run_check{spec_id}` on the
+    // same clean HEAD and verify both `build_runs` and `spec_runs` increment by 1!
+    fx.disarm_spec_gate();
+    fx.disarm_jig_gate();
+
+    let (cached_full_err, cached_full_body, cached_full_text) = mcp_call_tool(
+        &fx.router,
+        &tok_b1,
+        "run_check",
+        json!({ "mode": "full", "wait_secs": 10 }),
+    )
+    .await;
+    assert!(
+        !cached_full_err,
+        "cached full check failed: {cached_full_text}"
+    );
+    assert_eq!(cached_full_body["status"], "pass", "{cached_full_body}");
+    assert_eq!(
+        fx.jig_runs(),
+        1,
+        "second full check on clean HEAD should hit the full-check jig cache"
+    );
+
+    let builds_before = fx.build_runs();
+    let specs_before = fx.spec_runs();
+    let (after_cache_err, after_cache_body, after_cache_text) = mcp_call_tool(
+        &fx.router,
+        &tok_b1,
+        "run_check",
+        json!({ "spec_id": SPEC_ID, "wait_secs": 10 }),
+    )
+    .await;
+    assert!(
+        !after_cache_err,
+        "spec_id run after cached full pass failed: {after_cache_text}"
+    );
+    assert_eq!(after_cache_body["status"], "pass", "{after_cache_body}");
+    assert_eq!(
+        fx.build_runs(),
+        builds_before + 1,
+        "cached full-check pass must NEVER short-circuit run_check{{spec_id}} build_command"
+    );
+    assert_eq!(
+        fx.spec_runs(),
+        specs_before + 1,
+        "cached full-check pass must NEVER short-circuit run_check{{spec_id}} test_command"
+    );
+    assert_eq!(
+        fx.jig_runs(),
+        1,
+        "run_check{{spec_id}} must not execute unrelated full repo jigs"
     );
 }
 
@@ -1507,7 +1700,8 @@ async fn inv_t2_4_acp_preserves_legitimate_long_work_and_resets_poll_streak_on_p
         "agent_message_chunk text delta must emit heartbeat: {events:?}"
     );
 
-    // Verify Phase 1 pure thinking AND Phase 4 post-reset thinking emitted heartbeats.
+    // Verify Phase 1 pure thinking, Phase 2 isolated polls (cap >= 1, not a blanket drop),
+    // Phase 3 consecutive poll burst capping, and Phase 4 post-reset thinking.
     let first_edit = events
         .iter()
         .position(|e| e.summary.contains("edit_file"))
@@ -1521,10 +1715,32 @@ async fn inv_t2_4_acp_preserves_legitimate_long_work_and_resets_poll_streak_on_p
         "all 5 pre-poll legitimate thinking chunks must emit heartbeats"
     );
 
+    let last_run_check = events
+        .iter()
+        .rposition(|e| e.kind == "tool" && e.summary.contains("run_check"))
+        .expect("last run_check");
+    let isolated_phase2_polls = events[first_edit..last_run_check]
+        .iter()
+        .filter(|e| e.kind == "tool" && e.summary.to_ascii_lowercase().contains("manage_task"))
+        .count();
+    assert_eq!(
+        isolated_phase2_polls,
+        3,
+        "each of the 3 isolated single manage_task polls in Phase 2 (between legitimate work) must still emit an event — cap must be >= 1, not a blanket drop: {:?}",
+        &events[first_edit..last_run_check]
+    );
+
     let write_idx = events
         .iter()
         .position(|e| e.summary.contains("write_file"))
         .expect("write_file");
+    let phase3_burst = &events[last_run_check + 1..write_idx];
+    assert!(
+        phase3_burst.len() <= 12,
+        "Phase 3 burst of 20 consecutive manage_task poll cycles must be capped to <= 12 events before write_file reset, got {} ({phase3_burst:?})",
+        phase3_burst.len()
+    );
+
     let post_reset_thinking = events[write_idx + 1..]
         .iter()
         .filter(|e| e.kind == "thinking")
@@ -1578,9 +1794,19 @@ fn inv_t2_5_builder_prompt_guides_bounded_wait_mcp_checks_instead_of_poll_loops(
         lower.contains("job_id") || lower.contains("wait_secs"),
         "rendered builder prompt must explain bounded-wait `job_id` / `wait_secs` resumption:\n{rendered_builder}"
     );
+    let has_poll_prohibition_line = rendered_builder.lines().any(|line| {
+        let l = line.to_ascii_lowercase();
+        let mentions_poll = l.contains("manage_task") || l.contains("poll");
+        let has_prohibition = l.contains("never")
+            || l.contains("do not")
+            || l.contains("don't")
+            || l.contains("instead of")
+            || l.contains("avoid");
+        mentions_poll && has_prohibition
+    });
     assert!(
-        lower.contains("manage_task") || lower.contains("poll"),
-        "rendered builder prompt must steer builders away from shell/`manage_task` poll loops:\n{rendered_builder}"
+        has_poll_prohibition_line,
+        "rendered builder prompt must contain a line explicitly steering away from `manage_task`/poll loops (prohibition word + manage_task/poll on the same line):\n{rendered_builder}"
     );
 
     // Regression guard: read-only Scout must still never see `run_check` or `spec_id` instructions.
