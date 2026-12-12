@@ -1772,7 +1772,8 @@ fn inv_ds2_docs_only_full_check_skips_code_jigs_credits_full_check_and_never_wea
     );
 
     // 4. Uncommitted dirty code file on top of docs-only commit MUST run all 4 code jigs.
-    write_file(&repo.join("src/dirty_code.rs"), "pub fn d() -> u32 { 7 }\n");
+    //    Use a non-`pub` helper so native diff-scoped dead-export checks do not short-circuit jigs.
+    write_file(&repo.join("src/dirty_code.rs"), "fn d() -> u32 { 7 }\n");
     let rep_dirty_code = broker
         .run_checks_with_options(&coord, Some(&base_sha), true, None, CheckMode::Full, false)
         .expect("dirty code run_check");
