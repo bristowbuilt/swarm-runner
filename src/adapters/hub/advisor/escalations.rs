@@ -450,7 +450,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         if active.run_id != esc.run_id {
             return;
         }
-        let _ = active.broker.release_escalation_channel_hold(&esc.channel);
+        self.sync_escalation_channel_holds(repo_id, &esc.run_id, &active.broker);
         let sender = MemberName::parse_any(actor).unwrap_or_else(|_| MemberName::coordinator());
         let post_text = format_coordinator_resolution_post(esc, resolution, actor);
         let _ = active

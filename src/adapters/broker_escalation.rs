@@ -39,10 +39,16 @@ struct MemberDesignChecks {
 const DESIGN_CHECKS_KEY: &str = "design_checks";
 const ESCALATION_CHANNEL_HOLDS_KEY: &str = "escalation_channel_holds";
 
-/// Open escalation hold counts keyed by channel name. While a channel's hold count is `> 0`,
-/// non-coordinator workers subscribed to that channel stay parked in `swarm_wait` (without
-/// dropping or advancing past held mentions) until the escalation is resolved or dismissed.
+/// Open escalation hold counts keyed by non-`main` ticket channel name. While a ticket channel's
+/// hold count is `> 0`, non-coordinator workers subscribed to that channel stay parked in
+/// `swarm_wait` (without dropping or advancing past held mentions) until the escalation is
+/// resolved or dismissed.
 type EscalationChannelHolds = BTreeMap<String, usize>;
+
+fn is_holdable_escalation_channel(channel: &str) -> bool {
+    let ch = channel.trim();
+    !ch.is_empty() && ch != "main"
+}
 
 fn load_escalation_channel_holds(
     store: &BoardStore,
@@ -123,7 +129,6 @@ impl SwarmBroker {
             category.as_str(),
             sanitized_note_summary
         );
-        self.hold_escalation_channel(resolved_channel.as_str())?;
         let post = self.post_message(actor, Some(resolved_channel.as_str()), &note)?;
 
         let req = EscalationRequest {
@@ -377,50 +382,42 @@ impl SwarmBroker {
             .collect()
     }
 
-    /// Places an open-escalation hold on `channel` so non-coordinator workers subscribed to it
-    /// park without firing new turns until the escalation is resolved or dismissed.
-    pub(crate) fn hold_escalation_channel(&self, channel: &str) -> Result<(), BrokerError> {
-        let channel = channel.trim();
-        if channel.is_empty() {
-            return Ok(());
-        }
-        let guard = self.lock_store()?;
-        guard.atomically(|store| {
-            let mut holds = load_escalation_channel_holds(store)?;
-            *holds.entry(channel.to_owned()).or_insert(0) += 1;
-            save_escalation_channel_holds(store, &holds)
-        })
-    }
-
-    /// Decrements the open-escalation hold on `channel` and wakes parked workers when the hold
-    /// reaches zero so any mentions posted during the escalation are delivered without loss.
-    pub(crate) fn release_escalation_channel_hold(&self, channel: &str) -> Result<(), BrokerError> {
-        let channel = channel.trim();
-        if channel.is_empty() {
-            return Ok(());
-        }
-        let cleared = {
+    /// Replaces the persisted escalation-hold map with the authoritative Hub snapshot of open
+    /// non-`main` ticket channel holds. Empty names, `"main"`, and zero counts are never held.
+    /// Wakes parked waiters whenever any previously held channel is released.
+    pub(crate) fn replace_escalation_channel_holds(
+        &self,
+        holds: BTreeMap<String, usize>,
+    ) -> Result<(), BrokerError> {
+        let filtered: EscalationChannelHolds = holds
+            .into_iter()
+            .filter_map(|(ch, count)| {
+                let trimmed = ch.trim();
+                (count > 0 && is_holdable_escalation_channel(trimmed))
+                    .then(|| (trimmed.to_owned(), count))
+            })
+            .collect();
+        let released_any = {
             let guard = self.lock_store()?;
             guard.atomically(|store| {
-                let mut holds = load_escalation_channel_holds(store)?;
-                let remaining = holds.get(channel).copied().unwrap_or(0).saturating_sub(1);
-                if remaining == 0 {
-                    holds.remove(channel);
-                } else {
-                    holds.insert(channel.to_owned(), remaining);
+                let prev = load_escalation_channel_holds(store)?;
+                let released = prev
+                    .iter()
+                    .any(|(ch, &count)| count > 0 && filtered.get(ch).copied().unwrap_or(0) == 0);
+                if prev != filtered {
+                    save_escalation_channel_holds(store, &filtered)?;
                 }
-                save_escalation_channel_holds(store, &holds)?;
-                Ok::<bool, BrokerError>(remaining == 0)
+                Ok::<bool, BrokerError>(released)
             })?
         };
-        if cleared {
+        if released_any {
             self.notify.notify_waiters();
         }
         Ok(())
     }
 
-    /// Returns true iff `member` is a non-coordinator worker subscribed to a channel with an open
-    /// escalation hold.
+    /// Returns true iff `member` is a non-coordinator worker subscribed to a non-`main` ticket
+    /// channel with an open escalation hold.
     pub(super) fn is_member_held_by_escalation_in(
         store: &BoardStore,
         member: &MemberRecord,
@@ -432,10 +429,10 @@ impl SwarmBroker {
         if holds.is_empty() {
             return Ok(false);
         }
-        Ok(member
-            .channels
-            .iter()
-            .any(|ch| holds.get(ch.as_str()).copied().unwrap_or(0) > 0))
+        Ok(member.channels.iter().any(|ch| {
+            is_holdable_escalation_channel(ch.as_str())
+                && holds.get(ch.as_str()).copied().unwrap_or(0) > 0
+        }))
     }
 }
 
@@ -522,5 +519,148 @@ mod tests {
     fn sanitize_preserves_plain_summary_and_unicode() {
         let raw = "Should OAuth refresh tokens rotate on every use — e.g. dev@example.com?";
         assert_eq!(sanitize_board_note_summary(raw), raw);
+    }
+
+    #[tokio::test]
+    async fn main_and_none_escalations_never_freeze_main_workers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+
+        use tempfile::TempDir;
+
+        use crate::adapters::broker::{AddWorkerParams, SwarmBroker};
+        use crate::core::escalation::EscalationCategory;
+        use crate::core::providers::ModelsConfig;
+        use crate::core::types::{MemberName, RoleId, WorkspaceMode};
+
+        let tmp = TempDir::new()?;
+        let (broker, _tok) = SwarmBroker::open_in_memory_with_models_config(
+            tmp.path().to_path_buf(),
+            tmp.path().join("run"),
+            ModelsConfig::default(),
+        )?;
+        let coord = MemberName::coordinator();
+        broker.add_worker(
+            &coord,
+            AddWorkerParams {
+                name: "rev-main".to_owned(),
+                role: RoleId::Reviewer,
+                brief: "Review on main".to_owned(),
+                model: None,
+                workspace: WorkspaceMode::Inherit,
+                channels: vec!["main".to_owned()],
+                fork: None,
+                owned_paths: Vec::new(),
+            },
+        )?;
+        let rev = MemberName::parse_any("rev-main")?;
+
+        // Watchdog / channel-less (`None`), explicit `"main"`, and direct `"main"` hold attempts
+        // must never freeze non-coordinator workers on `main`.
+        broker.request_escalation(
+            &coord,
+            EscalationCategory::UnrecoverableFailure,
+            "Run stalled",
+            None,
+            None,
+        )?;
+        broker.request_escalation(
+            &coord,
+            EscalationCategory::ProductAmbiguity,
+            "Main question",
+            None,
+            Some("main"),
+        )?;
+        broker.replace_escalation_channel_holds(BTreeMap::from([("main".to_owned(), 2)]))?;
+
+        let cursor = broker.latest_seq()?;
+        let ping = broker.post_message(&coord, Some("main"), "@rev-main [done] build ready")?;
+        let woke = broker
+            .swarm_wait(&rev, cursor, true, Some(Duration::from_millis(300)))
+            .await?;
+        assert!(
+            woke.iter().any(|p| p.seq == ping.seq),
+            "main/None escalation must never block main worker wake, got {woke:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cli_escalation_never_strands_and_clearing_hold_delivers_mentions()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+
+        use tempfile::TempDir;
+
+        use crate::adapters::broker::{AddWorkerParams, SwarmBroker};
+        use crate::core::escalation::EscalationCategory;
+        use crate::core::providers::ModelsConfig;
+        use crate::core::types::{MemberName, RoleId, WorkspaceMode};
+
+        let tmp = TempDir::new()?;
+        let (broker, _tok) = SwarmBroker::open_in_memory_with_models_config(
+            tmp.path().to_path_buf(),
+            tmp.path().join("run"),
+            ModelsConfig::default(),
+        )?;
+        let coord = MemberName::coordinator();
+        broker.add_worker(
+            &coord,
+            AddWorkerParams {
+                name: "worker-t1".to_owned(),
+                role: RoleId::Builder,
+                brief: "Work on t1".to_owned(),
+                model: None,
+                workspace: WorkspaceMode::Inherit,
+                channels: vec!["t1".to_owned()],
+                fork: None,
+                owned_paths: Vec::new(),
+            },
+        )?;
+        let w1 = MemberName::parse_any("worker-t1")?;
+
+        // Standalone CLI `request_escalation` (no Hub) must not strand a hold on `t1`.
+        broker.request_escalation(
+            &coord,
+            EscalationCategory::ProductAmbiguity,
+            "CLI-only escalation on t1",
+            None,
+            Some("t1"),
+        )?;
+        let t1_cursor = broker.latest_seq()?;
+        let t1_ping = broker.post_message(&coord, Some("t1"), "@worker-t1 continue")?;
+        let woke_t1 = broker
+            .swarm_wait(&w1, t1_cursor, true, Some(Duration::from_millis(300)))
+            .await?;
+        assert!(
+            woke_t1.iter().any(|p| p.seq == t1_ping.seq),
+            "standalone CLI request_escalation must not strand a hold on t1, got {woke_t1:?}"
+        );
+
+        // Hub hold on non-`main` ticket channel parks `worker-t1`; clearing on resume delivers
+        // the held mention without loss.
+        broker.replace_escalation_channel_holds(BTreeMap::from([("t1".to_owned(), 1)]))?;
+        let held_cursor = broker.latest_seq()?;
+        let held_ping =
+            broker.post_message(&coord, Some("t1"), "@worker-t1 held during escalation")?;
+        let still_held = broker
+            .swarm_wait(&w1, held_cursor, true, Some(Duration::from_millis(80)))
+            .await?;
+        assert!(
+            still_held.is_empty(),
+            "worker-t1 must stay parked while t1 is held, got {still_held:?}"
+        );
+
+        broker.replace_escalation_channel_holds(BTreeMap::new())?;
+        let resumed = broker
+            .swarm_wait(&w1, held_cursor, true, Some(Duration::from_millis(300)))
+            .await?;
+        assert!(
+            resumed.iter().any(|p| p.seq == held_ping.seq),
+            "clearing stale hold must deliver held mention without loss, got {resumed:?}"
+        );
+        Ok(())
     }
 }
