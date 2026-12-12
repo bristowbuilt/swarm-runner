@@ -50,11 +50,12 @@ use tower::ServiceExt;
 
 use swarm_runner::adapters::broker::SwarmBroker;
 use swarm_runner::adapters::jev::{
-    JevDecisionClient, parse_swarm_jev_env, parse_swarm_toml_jev_config, resolve_openrouter_api_key,
+    JevDecisionClient, apply_launch_plan, parse_swarm_jev_env, parse_swarm_toml_jev_config,
+    resolve_openrouter_api_key,
 };
 use swarm_runner::adapters::mcp::build_mcp_router;
 use swarm_runner::adapters::secrets::set_secret;
-use swarm_runner::cli::Cli;
+use swarm_runner::cli::{Cli, launch_overrides_from_cli};
 use swarm_runner::core::jev::{
     DEFAULT_JEV_CONFIDENCE_THRESHOLD, DEFAULT_JEV_MODEL, DEFAULT_JEV_TIMEOUT_MS, DecisionSource,
     DeterministicDiffTriggers, JevAnswer, JevDecisionReceipt, JevGatedDecision, JevPhase,
@@ -624,9 +625,8 @@ async fn inv_jev_4_hermetic_mock_server_batched_launch_spec_and_pr_calls() {
     );
 
     // 1. Single batched t=0 launch call
-    let launch_receipt = client
-        .classify_launch("Redesign the dashboard layout with responsive mobile cards")
-        .await;
+    let launch_goal = "Redesign the dashboard layout with responsive mobile cards";
+    let launch_receipt = client.classify_launch(launch_goal).await;
     assert_eq!(
         state.calls.load(Ordering::SeqCst),
         1,
@@ -643,6 +643,13 @@ async fn inv_jev_4_hermetic_mock_server_batched_launch_spec_and_pr_calls() {
         .clone()
         .expect("captured body");
     assert_eq!(sent_body["model"], json!("typesafe/jev-1.14"));
+    let sent_launch_state = sent_body["state"]
+        .as_str()
+        .expect("t=0 request state must be a string");
+    assert!(
+        sent_launch_state.contains(launch_goal),
+        "t=0 request state must carry the launch goal text; got: {sent_launch_state:?}"
+    );
     assert_eq!(
         sent_body["questions"].as_object().expect("questions").len(),
         9
@@ -704,13 +711,40 @@ async fn inv_jev_4_hermetic_mock_server_batched_launch_spec_and_pr_calls() {
     ));
 
     // 2. Single batched t=spec call
-    let spec_receipt = client
-        .classify_spec_fault_matrix("Implement in-flight cancel with SQLite outbox sync")
-        .await;
+    let spec_brief = "Implement in-flight cancel with SQLite outbox sync";
+    let spec_receipt = client.classify_spec_fault_matrix(spec_brief).await;
     assert_eq!(
         state.calls.load(Ordering::SeqCst),
         2,
         "t=spec must be 1 batched HTTP call"
+    );
+    let sent_spec_body = state
+        .last_body
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("captured spec body");
+    let sent_spec_state = sent_spec_body["state"]
+        .as_str()
+        .expect("t=spec request state must be a string");
+    assert!(
+        sent_spec_state.contains(spec_brief),
+        "t=spec request state must carry the brief text; got: {sent_spec_state:?}"
+    );
+    let sent_spec_keys: BTreeSet<&str> = sent_spec_body["questions"]
+        .as_object()
+        .expect("t=spec questions object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        sent_spec_keys,
+        BTreeSet::from([
+            "needs_concurrency_barrier",
+            "needs_compound_fault",
+            "needs_reopen_persistence",
+        ]),
+        "t=spec request must contain exactly the 3 fault-matrix question keys"
     );
     assert!(!spec_receipt.fallback_used);
     assert_eq!(spec_receipt.phase, JevPhase::Spec);
@@ -722,10 +756,33 @@ async fn inv_jev_4_hermetic_mock_server_batched_launch_spec_and_pr_calls() {
     assert!(spec_receipt.answers["needs_concurrency_barrier"].confidence >= 0.80);
 
     // 3. t=pr comment triage call
-    let pr_receipt = client
-        .classify_pr_comment("Please handle the nil error return in parse_token before merging")
-        .await;
+    let pr_comment = "Please handle the nil error return in parse_token before merging";
+    let pr_receipt = client.classify_pr_comment(pr_comment).await;
     assert_eq!(state.calls.load(Ordering::SeqCst), 3);
+    let sent_pr_body = state
+        .last_body
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("captured pr body");
+    let sent_pr_state = sent_pr_body["state"]
+        .as_str()
+        .expect("t=pr request state must be a string");
+    assert!(
+        sent_pr_state.contains(pr_comment),
+        "t=pr request state must carry the PR comment text; got: {sent_pr_state:?}"
+    );
+    let sent_pr_keys: BTreeSet<&str> = sent_pr_body["questions"]
+        .as_object()
+        .expect("t=pr questions object")
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        sent_pr_keys,
+        BTreeSet::from(["pr_comment_disposition"]),
+        "t=pr request must contain only pr_comment_disposition"
+    );
     assert!(!pr_receipt.fallback_used);
     assert_eq!(pr_receipt.phase, JevPhase::PrTriage);
     let (disp, gated) = resolve_pr_comment_disposition(Some(&pr_receipt), &policy);
@@ -902,7 +959,8 @@ async fn inv_jev_5_fail_open_all_failure_modes_and_zero_secret_leakage() {
         assert_fail_open_no_leak(&client, &receipt, label);
     }
 
-    // 4. Timeout (> timeout_ms) using Notify gate + bounded outer 5s timeout (no blind sleep!)
+    // 4. Timeout (> timeout_ms) using Notify gate + outer bound <= 1200ms (well under the 3000ms
+    //    default so a client ignoring policy.timeout_ms fails fast).
     let fast_timeout_policy = JevPolicy {
         timeout_ms: 120,
         ..JevPolicy::default()
@@ -913,11 +971,13 @@ async fn inv_jev_5_fail_open_all_failure_modes_and_zero_secret_leakage() {
         format!("{base}/hang"),
     );
     let receipt_timeout = tokio::time::timeout(
-        Duration::from_secs(5),
+        Duration::from_millis(1_200),
         timeout_client.classify_launch("test timeout"),
     )
     .await
-    .expect("timeout client must fail open well within 5s instead of hanging");
+    .expect(
+        "timeout client must honour policy.timeout_ms (120ms) and fail open well within 1200ms",
+    );
     timeout_release.notify_waiters();
     assert_fail_open_no_leak(&timeout_client, &receipt_timeout, "timeout");
 
@@ -1050,6 +1110,11 @@ async fn inv_jev_6_run_db_receipt_persistence_across_reopen_and_surfacing() {
         plan_json.get("jev").is_some_and(|v| !v.is_null()),
         "plan.json must surface Jev decisions/receipts cleanly; got: {plan_json}"
     );
+    let plan_jev_text = serde_json::to_string(&plan_json["jev"]).expect("serialize plan jev");
+    assert!(
+        plan_jev_text.contains("dec_persist_launch") && plan_jev_text.contains("dec_persist_spec"),
+        "plan.json 'jev' must include both persisted receipt IDs (not an empty object); got: {plan_jev_text}"
+    );
 
     // Surface in verify{action:"status"}
     let status = call_mcp_verify_status(Arc::new(reopened), &token).await;
@@ -1062,6 +1127,52 @@ async fn inv_jev_6_run_db_receipt_persistence_across_reopen_and_surfacing() {
     assert!(
         jev_text.contains("dec_persist_launch") && jev_text.contains("dec_persist_spec"),
         "verify status 'jev' must include both persisted receipts; got: {jev_text}"
+    );
+
+    // Adapter application test: applying ResolvedLaunchPlan persists proof_tier, workflow_mode,
+    // and benchmark_required into run.db across a cold reopen.
+    let run_dir_apply = tmp.path().join("run_apply");
+    std::fs::create_dir_all(&run_dir_apply).expect("mkdir run_apply");
+    let applied_plan = resolve_launch_plan(
+        &LaunchOverrides {
+            proof_tier: Some(ProofTier::Formal),
+            workflow_mode: Some(WorkflowMode::DesignIteration),
+            benchmark: Some(true),
+            ..LaunchOverrides::default()
+        },
+        &DeterministicDiffTriggers::default(),
+        None,
+        &JevPolicy::default(),
+    );
+    {
+        let (broker, _tok) = SwarmBroker::open_with_models_config(
+            repo_dir.clone(),
+            run_dir_apply.clone(),
+            ModelsConfig::default(),
+        )
+        .expect("open broker apply 1");
+        apply_launch_plan(&broker, &applied_plan).expect("apply_launch_plan");
+    }
+    let (reopened_apply, _tok) = SwarmBroker::open_with_models_config(
+        repo_dir.clone(),
+        run_dir_apply.clone(),
+        ModelsConfig::default(),
+    )
+    .expect("reopen broker apply 2");
+    assert_eq!(
+        reopened_apply.get_proof_tier().expect("get proof_tier"),
+        ProofTier::Formal
+    );
+    assert_eq!(
+        reopened_apply
+            .get_workflow_mode()
+            .expect("get workflow_mode"),
+        WorkflowMode::DesignIteration
+    );
+    assert!(
+        reopened_apply
+            .get_benchmark_required()
+            .expect("get benchmark_required")
     );
 }
 
@@ -1269,6 +1380,38 @@ fn inv_jev_7_strict_override_precedence_unit_both_directions_and_toml_and_cli() 
         DecisionSource::DeterministicDiffTrigger
     );
 
+    // Pinned override vs diff-trigger conflict: touching .swarm/formal/** or .swarm/bench/**
+    // ALWAYS keeps needs_formal=true / needs_benchmark=true (source=DeterministicDiffTrigger)
+    // matching the completion gate, even if an explicit override sets proof_tier=Fast or benchmark=false.
+    let diff_vs_override = resolve_launch_plan(
+        &LaunchOverrides {
+            proof_tier: Some(ProofTier::Fast),
+            benchmark: Some(false),
+            ..LaunchOverrides::default()
+        },
+        &DeterministicDiffTriggers {
+            formal_files_changed: true,
+            bench_files_changed: true,
+        },
+        Some(&jev_all_off),
+        &policy,
+    );
+    assert_eq!(diff_vs_override.proof_tier, ProofTier::Fast);
+    assert_eq!(
+        diff_vs_override.proof_tier_source,
+        DecisionSource::ExplicitOverride
+    );
+    assert!(diff_vs_override.needs_formal);
+    assert_eq!(
+        diff_vs_override.needs_formal_source,
+        DecisionSource::DeterministicDiffTrigger
+    );
+    assert!(diff_vs_override.needs_benchmark);
+    assert_eq!(
+        diff_vs_override.needs_benchmark_source,
+        DecisionSource::DeterministicDiffTrigger
+    );
+
     // .swarm.toml explicit vs omitted settings
     let (p_empty, ov_empty) =
         parse_swarm_toml_jev_config("[project]\nname = \"demo\"\n").expect("parse minimal toml");
@@ -1310,28 +1453,63 @@ fn inv_jev_7_strict_override_precedence_unit_both_directions_and_toml_and_cli() 
     assert!(!res_toml_off.needs_formal);
     assert!(!res_toml_off.needs_benchmark);
 
-    // CLI flag surface contract (`--no-jev`, `--benchmark`, `--council`, `--no-council`, `--proof-tier`)
+    // CLI flag surface + mapping to LaunchOverrides contract
+    let cli_default =
+        Cli::try_parse_from(["swarm-runner", "run", "ship feature"]).expect("parse bare run");
+    let ov_default = launch_overrides_from_cli(&cli_default).expect("map bare run");
+    assert_eq!(ov_default, LaunchOverrides::default());
+
+    let cli_no_jev = Cli::try_parse_from(["swarm-runner", "run", "ship feature", "--no-jev"])
+        .expect("CLI must accept --no-jev on `run`");
+    let ov_no_jev = launch_overrides_from_cli(&cli_no_jev).expect("map --no-jev");
+    assert!(ov_no_jev.no_jev);
+    assert_eq!(ov_no_jev.proof_tier, None);
+    assert_eq!(ov_no_jev.benchmark, None);
+    assert_eq!(ov_no_jev.council, None);
+
+    let cli_on = Cli::try_parse_from([
+        "swarm-runner",
+        "run",
+        "ship feature",
+        "--benchmark",
+        "--council",
+        "--proof-tier",
+        "formal",
+    ])
+    .expect("CLI must accept --benchmark, --council, and --proof-tier on `run`");
+    let ov_cli_on = launch_overrides_from_cli(&cli_on).expect("map force-on flags");
+    assert!(!ov_cli_on.no_jev);
+    assert_eq!(ov_cli_on.benchmark, Some(true));
+    assert_eq!(ov_cli_on.council, Some(true));
+    assert_eq!(ov_cli_on.proof_tier, Some(ProofTier::Formal));
+
+    let cli_off = Cli::try_parse_from([
+        "swarm-runner",
+        "run",
+        "ship feature",
+        "--no-council",
+        "--proof-tier",
+        "fast",
+    ])
+    .expect("CLI must accept --no-council and --proof-tier fast on `run`");
+    let ov_cli_off = launch_overrides_from_cli(&cli_off).expect("map force-off flags");
+    assert_eq!(ov_cli_off.council, Some(false));
+    assert_eq!(ov_cli_off.proof_tier, Some(ProofTier::Fast));
+    assert_eq!(ov_cli_off.benchmark, None);
+
+    let cli_bad_tier = Cli::try_parse_from([
+        "swarm-runner",
+        "run",
+        "ship feature",
+        "--proof-tier",
+        "nonexistent",
+    ])
+    .expect("clap parses string before domain validation");
     assert!(
-        Cli::try_parse_from(["swarm-runner", "run", "ship feature", "--no-jev"]).is_ok(),
-        "CLI must accept --no-jev on `run`"
+        launch_overrides_from_cli(&cli_bad_tier).is_err(),
+        "invalid --proof-tier must return typed error"
     );
-    assert!(
-        Cli::try_parse_from([
-            "swarm-runner",
-            "run",
-            "ship feature",
-            "--benchmark",
-            "--council",
-            "--proof-tier",
-            "formal",
-        ])
-        .is_ok(),
-        "CLI must accept --benchmark, --council, and --proof-tier on `run`"
-    );
-    assert!(
-        Cli::try_parse_from(["swarm-runner", "run", "ship feature", "--no-council"]).is_ok(),
-        "CLI must accept --no-council on `run`"
-    );
+
     assert!(
         Cli::try_parse_from([
             "swarm-runner",
@@ -1445,13 +1623,25 @@ proptest! {
             prop_assert_ne!(plan.needs_scouts_source, DecisionSource::JevLocked);
         }
 
-        // Rule 1: Explicit workflow_mode override ALWAYS wins
+        // workflow_mode precedence (explicit override > Jev locked > deterministic default)
+        // Note: Jev workflow_mode="formal" maps to WorkflowMode::Standard (+ ProofTier::Formal when unoverridden).
         if let Some(m) = ov_mode {
             prop_assert_eq!(plan.workflow_mode, m);
             prop_assert_eq!(plan.workflow_mode_source, DecisionSource::ExplicitOverride);
+        } else if jev_active {
+            let expected_mode = match jev_mode {
+                "quick_fix" => WorkflowMode::QuickFix,
+                "design_iteration" => WorkflowMode::DesignIteration,
+                _ => WorkflowMode::Standard,
+            };
+            prop_assert_eq!(plan.workflow_mode, expected_mode);
+            prop_assert_eq!(plan.workflow_mode_source, DecisionSource::JevLocked);
+        } else {
+            prop_assert_eq!(plan.workflow_mode, WorkflowMode::Standard);
+            prop_assert_eq!(plan.workflow_mode_source, DecisionSource::DeterministicDefault);
         }
 
-        // Rule 1: Explicit council override ALWAYS wins in both directions
+        // Explicit council override ALWAYS wins in both directions
         if let Some(c) = ov_council {
             let expected = if c {
                 ReviewGateMode::TwoJudgeCouncil
@@ -1473,44 +1663,48 @@ proptest! {
             prop_assert_eq!(plan.review_gate_source, DecisionSource::DeterministicDefault);
         }
 
-        // Rule 1 & Rule 2: proof_tier / needs_formal precedence
+        // proof_tier precedence: ExplicitOverride > DeterministicDiffTrigger > JevLocked > DeterministicDefault
         if let Some(tier) = ov_tier {
             prop_assert_eq!(plan.proof_tier, tier);
             prop_assert_eq!(plan.proof_tier_source, DecisionSource::ExplicitOverride);
-            if tier == ProofTier::Formal {
-                prop_assert!(plan.needs_formal);
-            } else if !formal_diff {
-                prop_assert!(!plan.needs_formal);
-                prop_assert_eq!(plan.needs_formal_source, DecisionSource::ExplicitOverride);
-            }
         } else if formal_diff {
-            prop_assert!(plan.needs_formal);
             prop_assert_eq!(plan.proof_tier, ProofTier::Formal);
+            prop_assert_eq!(plan.proof_tier_source, DecisionSource::DeterministicDiffTrigger);
+        } else if jev_active && (jev_formal == "yes" || jev_mode == "formal") {
+            prop_assert_eq!(plan.proof_tier, ProofTier::Formal);
+            prop_assert_eq!(plan.proof_tier_source, DecisionSource::JevLocked);
+        } else {
+            prop_assert_eq!(plan.proof_tier, ProofTier::Standard);
+            prop_assert_eq!(plan.proof_tier_source, DecisionSource::DeterministicDefault);
+        }
+
+        // needs_formal precedence (pinned conflict): DeterministicDiffTrigger unconditionally stays ON
+        // to match the completion gate, even if proof_tier override is Fast/Standard.
+        if formal_diff {
+            prop_assert!(plan.needs_formal);
             prop_assert_eq!(plan.needs_formal_source, DecisionSource::DeterministicDiffTrigger);
+        } else if let Some(tier) = ov_tier {
+            prop_assert_eq!(plan.needs_formal, tier == ProofTier::Formal);
+            prop_assert_eq!(plan.needs_formal_source, DecisionSource::ExplicitOverride);
         } else if jev_active && (jev_formal == "yes" || jev_mode == "formal") {
             prop_assert!(plan.needs_formal);
-            prop_assert_eq!(plan.proof_tier, ProofTier::Formal);
             prop_assert_eq!(plan.needs_formal_source, DecisionSource::JevLocked);
         } else {
             prop_assert!(!plan.needs_formal);
-            prop_assert_eq!(plan.proof_tier, ProofTier::Standard);
+            prop_assert_eq!(plan.needs_formal_source, DecisionSource::DeterministicDefault);
         }
 
-        // Rule 1 & Rule 2: benchmark precedence
-        if let Some(b) = ov_bench {
-            if b {
-                prop_assert!(plan.needs_benchmark);
-                prop_assert_eq!(plan.needs_benchmark_source, DecisionSource::ExplicitOverride);
-            } else if !bench_diff {
-                prop_assert!(!plan.needs_benchmark);
-                prop_assert_eq!(plan.needs_benchmark_source, DecisionSource::ExplicitOverride);
-            }
-        } else if bench_diff {
+        // needs_benchmark precedence (pinned conflict): DeterministicDiffTrigger unconditionally stays ON
+        // to match the completion gate, even if benchmark override is Some(false).
+        if bench_diff {
             prop_assert!(plan.needs_benchmark);
             prop_assert_eq!(
                 plan.needs_benchmark_source,
                 DecisionSource::DeterministicDiffTrigger
             );
+        } else if let Some(b) = ov_bench {
+            prop_assert_eq!(plan.needs_benchmark, b);
+            prop_assert_eq!(plan.needs_benchmark_source, DecisionSource::ExplicitOverride);
         } else if jev_active {
             prop_assert_eq!(plan.needs_benchmark, jev_bench == "yes");
             prop_assert_eq!(plan.needs_benchmark_source, DecisionSource::JevLocked);

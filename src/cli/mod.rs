@@ -1200,3 +1200,12 @@ fn cmd_status(target: PathBuf, run_dir: PathBuf, as_json: bool) -> ExitCode {
     }
     ExitCode::SUCCESS
 }
+
+/// Extracts explicit [`crate::core::jev::LaunchOverrides`] from a parsed [`Commands::Run`]
+/// invocation (`--no-jev`, `--benchmark`, `--council`, `--no-council`, `--proof-tier`).
+pub fn launch_overrides_from_cli(
+    cli: &Cli,
+) -> Result<crate::core::jev::LaunchOverrides, crate::core::error::CoreError> {
+    let _ = cli;
+    todo!("extract LaunchOverrides from parsed CLI run flags")
+}

@@ -45,6 +45,11 @@ pub struct JevDecisionRequest {
 }
 
 /// Parsed answer for a single question returned by `OpenRouter` Decisions.
+///
+/// Note: `OpenRouter`'s `/api/alpha/decisions` wire response supplies `"value"` + `"probabilities"`
+/// without a top-level `"confidence"` key. The HTTP adapter (`src/adapters/jev.rs`) should parse
+/// the wire payload and populate `confidence` from `probabilities.get(&choice)` (or an explicit
+/// `"confidence"`/`"probability"` field when present).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JevAnswer {
     #[serde(alias = "value")]
@@ -232,12 +237,17 @@ pub fn gate_answer(
     todo!("gate Jev answer against confidence threshold")
 }
 
-/// Resolves `t=0` launch decisions using strict 4-tier override precedence:
-/// 1. Explicit user/CLI/config/brief overrides (`overrides`) ALWAYS win (force-ON & force-OFF).
-/// 2. Deterministic Rust diff triggers (`diff_triggers`) ALWAYS win over Jev.
-/// 3. Jev `Locked` (`confidence >= policy.confidence_threshold`, `!fallback_used`, enabled) applies
-///    only to unspecified/auto fields.
-/// 4. Borderline (`< threshold`) or fallback yields `Advisory` and deterministic Rust defaults.
+/// Resolves `t=0` launch decisions with strict deterministic precedence:
+/// - Deterministic diff triggers (`formal_files_changed`, `bench_files_changed`) unconditionally
+///   keep `needs_formal = true` / `needs_benchmark = true` with
+///   `DecisionSource::DeterministicDiffTrigger` (matching the completion gate in
+///   `src/core/verification/surface_evals.rs`), even if an explicit override or Jev says otherwise.
+/// - Explicit user/CLI/config/brief overrides (`overrides`) ALWAYS win over Jev in both directions
+///   (force-ON & force-OFF), even when Jev returns the opposite answer at `confidence == 1.00`.
+/// - Jev `Locked` (`confidence >= policy.confidence_threshold`, `!fallback_used`, enabled) applies
+///   only to unspecified/auto fields (`workflow_mode = "formal"` maps to
+///   `WorkflowMode::Standard` + `ProofTier::Formal` + `needs_formal = true`).
+/// - Borderline (`< threshold`) or fallback yields `Advisory` and deterministic Rust defaults.
 pub fn resolve_launch_plan(
     overrides: &LaunchOverrides,
     diff_triggers: &DeterministicDiffTriggers,

@@ -4,9 +4,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::adapters::broker::{BrokerError, SwarmBroker};
 use crate::core::error::CoreError;
 use crate::core::jev::{
     DEFAULT_JEV_ENDPOINT, JevDecisionReceipt, JevPhase, JevPolicy, JevQuestion, LaunchOverrides,
+    ResolvedLaunchPlan,
 };
 
 pub const OPENROUTER_API_KEY_ENV: &str = "OPENROUTER_API_KEY";
@@ -119,4 +121,14 @@ impl JevDecisionClient {
         let _ = state;
         todo!("classify t=pr PR review comment")
     }
+}
+
+/// Applies a [`ResolvedLaunchPlan`] to `broker`, persisting `proof_tier`, `workflow_mode`,
+/// and `benchmark_required` into `run.db`.
+pub fn apply_launch_plan(
+    broker: &SwarmBroker,
+    plan: &ResolvedLaunchPlan,
+) -> Result<(), BrokerError> {
+    let _ = (broker, plan);
+    todo!("apply ResolvedLaunchPlan to SwarmBroker and persist to run.db")
 }
