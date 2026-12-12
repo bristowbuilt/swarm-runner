@@ -1119,9 +1119,12 @@ const makeEl = () => ({
 });
 global.window = {
   addEventListener() {},
-  location: { protocol: 'http:', host: '127.0.0.1:7742', search: '', pathname: '/' },
+  location: { protocol: 'http:', host: '127.0.0.1:7742', search: '', pathname: '/', hash: '' },
   matchMedia: () => ({ matches: true, addEventListener() {} }),
 };
+global.location = global.window.location;
+global.WebSocket = class { constructor() {} close() {} send() {} addEventListener() {} };
+global.fetch = async () => ({ ok: false, status: 503, json: async () => ({}), text: async () => '' });
 global.localStorage = { getItem() { return null; }, setItem() {} };
 global.document = {
   documentElement: makeEl(),
@@ -1139,6 +1142,7 @@ const legacy = JSON.parse(fs.readFileSync(process.argv[4], 'utf8'));
 const richHtml = renderVerificationSection(rich, { repoId: 'r1', runId: 'run1' });
 const legacyHtml = renderVerificationSection(legacy, { repoId: 'r1', runId: 'run0' });
 process.stdout.write(JSON.stringify({ richHtml, legacyHtml }));
+process.exit(0);
 ";
     fs::write(&harness_path, harness_code).expect("write verify_ui.js");
 
