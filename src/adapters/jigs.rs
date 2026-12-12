@@ -23,19 +23,22 @@ use crate::core::providers::ProviderId;
 
 #[path = "jigs_exec.rs"]
 mod jigs_exec;
+pub use jigs_exec::classify_jig_outcome;
 pub(crate) use jigs_exec::{
     CHECK_TIMED_OUT_EXIT, JigExecutionPlan, check_timeout, drain, prepare_jig_execution_plan,
     run_planned_jigs, run_shell_within_limit,
 };
 
-/// Wurkshop-compatible 3-way exit semantics:
-/// `Pass` (0), `CodeFailure` (1 — agent fixes), `MissingTool` (2 — escalate to owner).
+/// Check exit semantics:
+/// `Pass` (0), `CodeFailure` (1 — agent fixes), `MissingTool` (2 — missing executable),
+/// `EnvironmentFailure` (2 — host filesystem/cache permission or mount error; escalate immediately).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckStatus {
     Pass,
     CodeFailure,
     MissingTool,
+    EnvironmentFailure,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

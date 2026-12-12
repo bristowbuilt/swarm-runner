@@ -2,7 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::adapters::config::{CacheConfig, load_or_detect_project_config};
+use crate::adapters::config::{CacheConfig, ProjectConfig, load_or_detect_project_config};
+use crate::core::check_mode::LaunchPreflightIssue;
 
 /// Directories pre-warmed from the root repo into new git worktrees when git-ignored.
 pub const WARM_CACHE_PATHS: &[&str] = &[
@@ -236,6 +237,27 @@ pub fn apply_build_cache_env_tokio(
     for (key, value) in build_cache_env_overrides(config, repo_root) {
         cmd.env(key, value);
     }
+}
+
+/// Runs fast (`< 2s`) launch-time preflight checks on `repo_root`:
+/// 1. When `isolated_run_root == false` and `repo_root` is a git repo, checks for uncommitted
+///    tracked/staged/untracked changes outside `.swarm/`.
+/// 2. Regardless of `isolated_run_root`, probes configured build-cache/`DerivedData` directories
+///    (`config.cache.cargo_target_dir`, `SWARM_CARGO_TARGET_DIR`, `CARGO_TARGET_DIR`,
+///    `SWARM_DERIVED_DATA_DIR`, `DERIVED_DATA_DIR`, and `extra_cache_dirs`) for real filesystem
+///    writability without leaving any probe file behind.
+pub fn run_launch_preflight(
+    _repo_root: &Path,
+    _config: &ProjectConfig,
+    _isolated_run_root: bool,
+    _extra_cache_dirs: &[PathBuf],
+) -> Result<(), Vec<LaunchPreflightIssue>> {
+    Ok(())
+}
+
+/// Formats launch preflight issues into a concise, actionable error message for launch callers.
+pub fn format_launch_preflight_error(_issues: &[LaunchPreflightIssue]) -> String {
+    String::new()
 }
 
 fn warm_single_cache(

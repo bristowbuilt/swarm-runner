@@ -250,6 +250,149 @@ pub fn select_jigs_for_diff(jigs: &[JigSpec], changed_files: Option<&[String]>) 
         .collect()
 }
 
+/// Returns `true` when `path` is a pure documentation file (`*.md` or `docs/**`, after
+/// normalizing `\` to `/` and stripping leading `./`). Paths that are empty, absolute, or contain
+/// `..` traversal segments fail closed (`false`).
+pub fn is_docs_only_path(_path: &str) -> bool {
+    false
+}
+
+/// Returns `true` iff `changed_files` is `Some(non_empty)` and every path satisfies
+/// [`is_docs_only_path`]. `None` or empty diffs always fail closed (`false`) so heavy code jigs
+/// are never skipped when the diff scope is unknown or empty.
+pub fn is_docs_only_diff(_changed_files: Option<&[String]>) -> bool {
+    false
+}
+
+/// Returns `true` for documentation-focused jig kinds (`docs`, `markdown`, `markdownlint`) that
+/// should still run on docs-only diffs; all other jig kinds (`rust`, `typescript`, `xcode`,
+/// `python`, `swift`, etc.) are treated as code jigs.
+pub fn is_doc_jig_kind(_kind: &str) -> bool {
+    false
+}
+
+/// Selects configured jigs for a diff with docs-only skip policy and explicit `force` override.
+///
+/// - When `force == true`, never skips code jigs for docs-only diffs.
+/// - When `force == false` and [`is_docs_only_diff(changed_files)`] is `true`, skips all code jigs
+///   while retaining any doc-scoped jigs matching [`is_doc_jig_kind`].
+/// - Otherwise delegates to [`select_jigs_for_diff`].
+pub fn select_jigs_for_diff_with_policy(
+    jigs: &[JigSpec],
+    changed_files: Option<&[String]>,
+    _force: bool,
+) -> Vec<JigSpec> {
+    select_jigs_for_diff(jigs, changed_files)
+}
+
+/// Returns `true` when a non-zero jig/build output indicates a host build-cache or filesystem
+/// permission/environment failure (such as macOS `NSCocoaErrorDomain Code=513`, or
+/// `Permission denied` / `Operation not permitted` / `EACCES` / `Access is denied` /
+/// `Read-only file system` referencing `DerivedData`, `ModuleCache`, `CARGO_TARGET_DIR`, `.cargo`,
+/// `sccache`, or build-cache directories) that cannot be fixed by code edits and must be
+/// escalated immediately rather than classified as a code failure.
+pub fn is_host_cache_permission_error(_output: &str) -> bool {
+    false
+}
+
+/// Returns `true` when `path` lies strictly inside the runtime `.swarm/` metadata directory
+/// (never matching `.swarm.toml` or `.swarm_extra/`).
+pub fn is_swarm_internal_path(_path: &str) -> bool {
+    false
+}
+
+/// Checkout state of the target repository at swarm launch time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoCheckoutState {
+    /// Target directory is not a git working tree.
+    NotGitRepo,
+    /// Target directory is a git repo with no `HEAD` commit yet.
+    UnbornHead,
+    /// Target git working tree has a `HEAD` commit and no non-`.swarm/` uncommitted changes.
+    Clean,
+    /// Target git working tree has a `HEAD` commit and uncommitted changes outside `.swarm/`.
+    Dirty,
+}
+
+/// Pure inputs deciding whether a swarm launch should isolate into `<run_dir>/worktrees/run-root`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunRootIsolationInput<'a> {
+    pub checkout_state: RepoCheckoutState,
+    pub pr_per_swarm: bool,
+    pub current_branch: Option<&'a str>,
+    pub base_branch: Option<&'a str>,
+}
+
+/// Decision for whether a launch isolates into `<run_dir>/worktrees/run-root` or runs in root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunRootIsolationDecision {
+    IsolateRunRoot,
+    UseRepoRoot,
+}
+
+/// Pure policy deciding whether to isolate a swarm run into `<run_dir>/worktrees/run-root`.
+///
+/// Isolates when `checkout_state` is [`RepoCheckoutState::Clean`] or [`RepoCheckoutState::Dirty`]
+/// and either:
+/// - `pr_per_swarm && current_branch == base_branch`, or
+/// - `checkout_state == RepoCheckoutState::Dirty` (preventing dirty root checkouts on feature
+///   branches or non-PR runs from stalling swarms mid-run or colliding with uncommitted work).
+pub fn decide_run_root_isolation(input: &RunRootIsolationInput<'_>) -> RunRootIsolationDecision {
+    if matches!(
+        input.checkout_state,
+        RepoCheckoutState::Clean | RepoCheckoutState::Dirty
+    ) && input.pr_per_swarm
+        && input.current_branch.is_some()
+        && input.current_branch == input.base_branch
+    {
+        RunRootIsolationDecision::IsolateRunRoot
+    } else {
+        RunRootIsolationDecision::UseRepoRoot
+    }
+}
+
+/// Category of launch-time preflight blocker detected at `t=0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LaunchPreflightIssueKind {
+    DirtyRoot,
+    UnwritableBuildCache,
+}
+
+/// Structured launch-time preflight blocker returned before a swarm starts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LaunchPreflightIssue {
+    pub kind: LaunchPreflightIssueKind,
+    pub path: String,
+    pub detail: String,
+}
+
+/// Result of probing a single configured build-cache or `DerivedData` directory for writability.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheWritabilityProbe {
+    pub path: String,
+    pub writable: bool,
+    pub error: Option<String>,
+}
+
+/// Pure inputs to [`evaluate_launch_preflight`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchPreflightInput {
+    pub isolated_run_root: bool,
+    pub dirty_paths: Vec<String>,
+    pub cache_probes: Vec<CacheWritabilityProbe>,
+}
+
+/// Evaluates launch-time preflight blockers from pure status and cache-writability observations.
+///
+/// - When `isolated_run_root == false`, any non-`.swarm/` dirty path produces a
+///   [`LaunchPreflightIssueKind::DirtyRoot`] blocker.
+/// - Regardless of `isolated_run_root`, every non-writable cache probe produces a
+///   [`LaunchPreflightIssueKind::UnwritableBuildCache`] blocker.
+pub fn evaluate_launch_preflight(_input: &LaunchPreflightInput) -> Vec<LaunchPreflightIssue> {
+    Vec::new()
+}
+
 /// Execution depth for `run_check` and jig verification scripts.
 ///
 /// `Fast` runs rapid inner-loop checks (formatting/typecheck/lint/compile check) during

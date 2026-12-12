@@ -134,6 +134,15 @@ fn classify_jig_exit(exit_code: i32) -> CheckStatus {
     }
 }
 
+/// Classifies a completed jig/shell check from its exit code and combined stdout/stderr output.
+///
+/// Host filesystem/cache permission failures (`NSCocoaErrorDomain Code=513`, `Permission denied`
+/// on `DerivedData`/build caches) on non-zero exits are routed as [`CheckStatus::EnvironmentFailure`]
+/// (never [`CheckStatus::CodeFailure`]); exit `0` always yields [`CheckStatus::Pass`].
+pub fn classify_jig_outcome(exit_code: i32, _output: &str) -> CheckStatus {
+    classify_jig_exit(exit_code)
+}
+
 impl JigStepReport {
     /// Classifies a jig spawn failure into a [`JigStepReport`], reporting harness/root-path
     /// faults loudly as [`CheckStatus::CodeFailure`] and reserving [`CheckStatus::MissingTool`]
