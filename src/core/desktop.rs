@@ -72,9 +72,9 @@ impl MacOsBundleConfig {
 pub fn classify_desktop_launch(args: &[String]) -> DesktopLaunchMode {
     match args.first().map(String::as_str) {
         Some(
-            "mcp-stdio" | "ui" | "service" | "check" | "doctor" | "status" | "auth" | "run"
-            | "resume" | "board" | "mcp-serve" | "render-prompt" | "visual-qa" | "impact" | "pair"
-            | "gc" | "stop" | "pr-babysit" | "help" | "--help" | "-h" | "--version" | "-V",
+            "mcp-stdio" | "hub-mcp" | "ui" | "service" | "check" | "doctor" | "status" | "auth"
+            | "run" | "resume" | "board" | "mcp-serve" | "render-prompt" | "visual-qa" | "impact"
+            | "pair" | "gc" | "stop" | "pr-babysit" | "help" | "--help" | "-h" | "--version" | "-V",
         ) => DesktopLaunchMode::HeadlessCli,
         _ => DesktopLaunchMode::Gui,
     }
@@ -782,6 +782,10 @@ mod tests {
         );
         assert_eq!(
             classify_desktop_launch(&["ui".to_owned(), "--port".to_owned(), "7742".to_owned()]),
+            DesktopLaunchMode::HeadlessCli
+        );
+        assert_eq!(
+            classify_desktop_launch(&["hub-mcp".to_owned()]),
             DesktopLaunchMode::HeadlessCli
         );
         assert_eq!(

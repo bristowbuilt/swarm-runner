@@ -20,22 +20,27 @@ use tokio::sync::broadcast::error::RecvError;
 use tower::ServiceExt;
 
 use crate::adapters::advisor_mcp::advisor_mcp_handler;
-use crate::adapters::config::{ConfigError, ModelsConfig};
+use crate::adapters::config::{ConfigError, ModelsConfig, load_or_detect_project_config};
 use crate::adapters::drivers::TurnExecutor;
 use crate::adapters::hub::{HubError, IncomingAttachment, ProviderSmokeTestRequest, SwarmHub};
 use crate::adapters::hub_integrations::build_integrations_router;
+use crate::adapters::impact::run_impact_scan;
+use crate::adapters::jev::{apply_launch_plan, load_repo_jev_config, merge_launch_overrides};
 use crate::adapters::mcp::build_mcp_router;
 use crate::adapters::platform::user_home_dir;
 use crate::adapters::remote_auth::{RemoteAuthError, now_epoch_secs};
-use crate::adapters::secrets::SecretsError;
+use crate::adapters::secrets::{SecretsError, load_secret_env_map};
 use crate::adapters::ui_override::{hub_page_route, ui_dir_from_env};
 use crate::adapters::update::UpdateChecker;
 use crate::adapters::{hub_github, hub_linear, hub_pr_babysit, hub_system};
 use crate::core::advisor::InterviewAnswer;
+use crate::core::error::CoreError;
+use crate::core::jev::{DeterministicDiffTriggers, JevPhase, LaunchOverrides, resolve_launch_plan};
 use crate::core::remote_auth::{
     DEFAULT_SESSION_MAX_AGE_SECS, RemoteAuthDecision, authorize_remote_request,
     build_session_cookie_header, is_loopback_ip,
 };
+use crate::core::secrets::redact_text_with_secrets;
 use crate::core::service::expand_home_tilde;
 use crate::core::types::{ProofTier, WorkflowMode};
 use crate::core::update::UpdateCheckResult;
@@ -789,12 +794,26 @@ async fn repo_state<E: TurnExecutor + 'static>(
     json_or_err(hub.repo_snapshot(&repo_id))
 }
 
-/// Routes for one run of a repository.
+/// Routes for one run of a repository plus autonomous brief/launch/impact endpoints.
 fn run_routes<E: TurnExecutor + 'static>() -> Router<Arc<SwarmHub<E>>> {
     Router::new()
+        .route("/api/repos/{repo_id}/impact", post(repo_impact_scan::<E>))
+        .route("/api/repos/{repo_id}/briefs", post(create_brief::<E>))
+        .route(
+            "/api/repos/{repo_id}/swarm/launch",
+            post(launch_swarm_direct::<E>),
+        )
         .route(
             "/api/repos/{repo_id}/runs/{run_id}/progress",
             get(run_progress::<E>),
+        )
+        .route(
+            "/api/repos/{repo_id}/runs/{run_id}/council",
+            get(run_council_summary::<E>),
+        )
+        .route(
+            "/api/repos/{repo_id}/runs/{run_id}/jev",
+            get(run_jev_summary::<E>),
         )
         .route(
             "/api/repos/{repo_id}/runs/{run_id}/resume",
@@ -830,6 +849,338 @@ async fn run_progress<E: TurnExecutor + 'static>(
         Ok(view) => json_or_err(view),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
+}
+
+fn redact_json_with_vault(hub_home: &std::path::Path, val: &mut serde_json::Value) {
+    let secret_map = load_secret_env_map(hub_home);
+    if secret_map.is_empty() {
+        return;
+    }
+    let secrets: Vec<&str> = secret_map.values().map(String::as_str).collect();
+    redact_json_recursive(val, &secrets);
+}
+
+fn redact_json_recursive(val: &mut serde_json::Value, secrets: &[&str]) {
+    match val {
+        serde_json::Value::String(s) => {
+            *s = redact_text_with_secrets(s, secrets);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                redact_json_recursive(item, secrets);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for v in map.values_mut() {
+                redact_json_recursive(v, secrets);
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn run_council_summary<E: TurnExecutor + 'static>(
+    State(hub): State<Arc<SwarmHub<E>>>,
+    Path((repo_id, run_id)): Path<(String, String)>,
+) -> Response {
+    let broker = match hub.resolve_run_broker(&repo_id, &run_id) {
+        Ok(b) => b,
+        Err(err) => return hub_err_response(&err),
+    };
+    let summary = match broker.get_council_summary() {
+        Ok(s) => s,
+        Err(err) if err.to_string().contains("not implemented") => None,
+        Err(err) => return hub_err_response(&HubError::Broker(err)),
+    };
+    let mut payload = json!({
+        "run_id": run_id,
+        "council": summary,
+    });
+    redact_json_with_vault(hub.hub_home(), &mut payload);
+    Json(payload).into_response()
+}
+
+async fn run_jev_summary<E: TurnExecutor + 'static>(
+    State(hub): State<Arc<SwarmHub<E>>>,
+    Path((repo_id, run_id)): Path<(String, String)>,
+) -> Response {
+    let broker = match hub.resolve_run_broker(&repo_id, &run_id) {
+        Ok(b) => b,
+        Err(err) => return hub_err_response(&err),
+    };
+    let jev_status = match broker.jev_status_summary() {
+        Ok(s) => s,
+        Err(err) => return hub_err_response(&HubError::Broker(err)),
+    };
+    let receipts = jev_status
+        .as_ref()
+        .map(|s| s.receipts.clone())
+        .unwrap_or_default();
+    let launch_plan = jev_status.as_ref().and_then(|s| s.launch_plan.clone());
+    let mut payload = json!({
+        "run_id": run_id,
+        "receipts": receipts,
+        "launch_plan": launch_plan,
+        "jev": jev_status,
+    });
+    redact_json_with_vault(hub.hub_home(), &mut payload);
+    Json(payload).into_response()
+}
+
+#[derive(Deserialize)]
+struct RepoImpactReq {
+    #[serde(default)]
+    targets: Vec<String>,
+    #[serde(default)]
+    max_results: Option<usize>,
+}
+
+async fn repo_impact_scan<E: TurnExecutor + 'static>(
+    State(hub): State<Arc<SwarmHub<E>>>,
+    Path(repo_id): Path<String>,
+    Json(body): Json<RepoImpactReq>,
+) -> Response {
+    let repo = match hub.get_repo(&repo_id) {
+        Ok(r) => r,
+        Err(err) => return hub_err_response(&err),
+    };
+    let root = PathBuf::from(&repo.path);
+    let targets = body.targets;
+    let max_results = body.max_results;
+    match tokio::task::spawn_blocking(move || {
+        let cfg = load_or_detect_project_config(&root).unwrap_or_default();
+        run_impact_scan(&root, &cfg, &targets, max_results)
+    })
+    .await
+    {
+        Ok(report) => Json(report).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct CreateBriefReq {
+    title: String,
+    #[serde(alias = "prompt")]
+    goal: String,
+    #[serde(default)]
+    locked_decisions: Vec<String>,
+    #[serde(default)]
+    proof_tier: Option<ProofTier>,
+    #[serde(default)]
+    workflow_mode: Option<WorkflowMode>,
+    #[serde(default)]
+    benchmark: Option<bool>,
+}
+
+async fn create_brief<E: TurnExecutor + 'static>(
+    State(hub): State<Arc<SwarmHub<E>>>,
+    Path(repo_id): Path<String>,
+    Json(body): Json<CreateBriefReq>,
+) -> Response {
+    let mut brief = match hub.create_brief_proposal(
+        &repo_id,
+        &body.title,
+        &body.goal,
+        &body.locked_decisions,
+        body.proof_tier.unwrap_or(ProofTier::Standard),
+    ) {
+        Ok(b) => b,
+        Err(err) => return hub_err_response(&err),
+    };
+    if let Some(mode) = body.workflow_mode {
+        match hub.set_brief_workflow_mode(&repo_id, &brief.id, mode) {
+            Ok(updated) => brief = updated,
+            Err(err) => return hub_err_response(&err),
+        }
+    }
+    if let Some(bench) = body.benchmark {
+        match hub.set_brief_benchmark_required(&repo_id, &brief.id, bench) {
+            Ok(updated) => brief = updated,
+            Err(err) => return hub_err_response(&err),
+        }
+    }
+    Json(brief).into_response()
+}
+
+#[derive(Deserialize, Default)]
+struct DirectLaunchSwarmReq {
+    #[serde(default)]
+    brief_id: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default, alias = "goal")]
+    prompt: Option<String>,
+    #[serde(default)]
+    locked_decisions: Vec<String>,
+    #[serde(default)]
+    owned_paths: Vec<String>,
+    #[serde(default)]
+    proof_tier: Option<ProofTier>,
+    #[serde(default)]
+    workflow_mode: Option<WorkflowMode>,
+    #[serde(default)]
+    council: Option<bool>,
+    #[serde(default)]
+    no_council: bool,
+    #[serde(default)]
+    no_jev: bool,
+    #[serde(default)]
+    benchmark: Option<bool>,
+    #[serde(default)]
+    open_pr: Option<bool>,
+    #[serde(default)]
+    no_babysit_pr: Option<bool>,
+}
+
+fn resolve_council_override(
+    council: Option<bool>,
+    no_council: bool,
+) -> Result<Option<bool>, HubError> {
+    if council == Some(true) && no_council {
+        return Err(HubError::Core(CoreError::InvalidConfig(
+            "cannot set both `council: true` and `no_council: true`".to_owned(),
+        )));
+    }
+    Ok(if no_council { Some(false) } else { council })
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "applies explicit C0 launch override flags onto the newly created run broker"
+)]
+fn apply_direct_launch_overrides<E: TurnExecutor + 'static>(
+    hub: &Arc<SwarmHub<E>>,
+    repo_id: &str,
+    run_id: &str,
+    proof_tier: Option<ProofTier>,
+    workflow_mode: Option<WorkflowMode>,
+    benchmark: Option<bool>,
+    council: Option<bool>,
+    no_jev: bool,
+) -> Result<(), HubError> {
+    if council.is_none() && !no_jev && benchmark.is_none() {
+        return Ok(());
+    }
+    let broker = hub.resolve_run_broker(repo_id, run_id)?;
+    let (mut policy, toml_overrides) = load_repo_jev_config(broker.repo_root());
+    let explicit = LaunchOverrides {
+        proof_tier,
+        workflow_mode,
+        benchmark,
+        council,
+        no_jev,
+        ..LaunchOverrides::default()
+    };
+    let merged = merge_launch_overrides(&toml_overrides, &explicit);
+    if merged.no_jev {
+        policy.enabled = false;
+        broker.set_jev_disabled(true)?;
+    }
+    let launch_receipt = if policy.enabled {
+        broker
+            .get_jev_receipts()?
+            .into_iter()
+            .find(|r| r.phase == JevPhase::Launch)
+    } else {
+        None
+    };
+    let plan = resolve_launch_plan(
+        &merged,
+        &DeterministicDiffTriggers::default(),
+        launch_receipt.as_ref(),
+        &policy,
+    );
+    apply_launch_plan(&broker, &plan)?;
+    Ok(())
+}
+
+async fn launch_swarm_direct<E: TurnExecutor + 'static>(
+    State(hub): State<Arc<SwarmHub<E>>>,
+    Path(repo_id): Path<String>,
+    Json(body): Json<DirectLaunchSwarmReq>,
+) -> Response {
+    let council_override = match resolve_council_override(body.council, body.no_council) {
+        Ok(ov) => ov,
+        Err(err) => return hub_err_response(&err),
+    };
+
+    let brief_id = if let Some(id) = body.brief_id.filter(|s| !s.trim().is_empty()) {
+        if let Some(mode) = body.workflow_mode
+            && let Err(err) = hub.set_brief_workflow_mode(&repo_id, &id, mode)
+        {
+            return hub_err_response(&err);
+        }
+        if let Some(bench) = body.benchmark
+            && let Err(err) = hub.set_brief_benchmark_required(&repo_id, &id, bench)
+        {
+            return hub_err_response(&err);
+        }
+        id
+    } else {
+        let title = body.title.clone().unwrap_or_default();
+        let mut goal = body.prompt.clone().unwrap_or_default();
+        let mut decisions = body.locked_decisions;
+        if !body.owned_paths.is_empty() {
+            decisions.push(format!("Owned paths: {}", body.owned_paths.join(", ")));
+        }
+        if body.open_pr == Some(true) {
+            decisions.push("Open a pull request automatically upon completion.".to_owned());
+        }
+        if body.no_babysit_pr == Some(true) {
+            decisions.push("Do not auto-babysit the opened pull request.".to_owned());
+        }
+        if goal.trim().is_empty() && !title.trim().is_empty() {
+            goal.clone_from(&title);
+        }
+        let created = match hub.create_brief_proposal(
+            &repo_id,
+            &title,
+            &goal,
+            &decisions,
+            body.proof_tier.unwrap_or(ProofTier::Standard),
+        ) {
+            Ok(b) => b,
+            Err(err) => return hub_err_response(&err),
+        };
+        if let Some(mode) = body.workflow_mode
+            && let Err(err) = hub.set_brief_workflow_mode(&repo_id, &created.id, mode)
+        {
+            return hub_err_response(&err);
+        }
+        if let Some(bench) = body.benchmark
+            && let Err(err) = hub.set_brief_benchmark_required(&repo_id, &created.id, bench)
+        {
+            return hub_err_response(&err);
+        }
+        created.id
+    };
+
+    let rec = match hub.launch_brief(
+        &repo_id,
+        &brief_id,
+        body.title,
+        body.prompt,
+        body.proof_tier,
+    ) {
+        Ok(r) => r,
+        Err(err) => return hub_err_response(&err),
+    };
+
+    if let Err(err) = apply_direct_launch_overrides(
+        &hub,
+        &repo_id,
+        &rec.run_id,
+        Some(rec.proof_tier),
+        Some(rec.workflow_mode),
+        body.benchmark,
+        council_override,
+        body.no_jev,
+    ) {
+        return hub_err_response(&err);
+    }
+
+    Json(rec).into_response()
 }
 
 async fn repo_diff<E: TurnExecutor + 'static>(
@@ -922,6 +1273,14 @@ struct LaunchBriefGroupReq {
     title: Option<String>,
     #[serde(default)]
     depends_on: Option<BTreeMap<String, Vec<String>>>,
+    #[serde(default)]
+    council: Option<bool>,
+    #[serde(default)]
+    no_council: bool,
+    #[serde(default)]
+    no_jev: bool,
+    #[serde(default)]
+    benchmark: Option<bool>,
 }
 
 async fn launch_brief_group<E: TurnExecutor + 'static>(
@@ -929,8 +1288,26 @@ async fn launch_brief_group<E: TurnExecutor + 'static>(
     Path(repo_id): Path<String>,
     Json(body): Json<LaunchBriefGroupReq>,
 ) -> Response {
+    let council_override = match resolve_council_override(body.council, body.no_council) {
+        Ok(ov) => ov,
+        Err(err) => return hub_err_response(&err),
+    };
     match hub.launch_brief_group(&repo_id, &body.brief_ids, body.title, body.depends_on) {
-        Ok(run) => Json(run).into_response(),
+        Ok(run) => {
+            if let Err(err) = apply_direct_launch_overrides(
+                &hub,
+                &repo_id,
+                &run.run_id,
+                Some(run.proof_tier),
+                Some(run.workflow_mode),
+                body.benchmark,
+                council_override,
+                body.no_jev,
+            ) {
+                return hub_err_response(&err);
+            }
+            Json(run).into_response()
+        }
         Err(err) => hub_err_response(&err),
     }
 }
