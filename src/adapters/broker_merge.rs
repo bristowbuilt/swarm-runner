@@ -88,25 +88,42 @@ impl SwarmBroker {
         let mut failed: Vec<(MemberName, String)> = Vec::new();
         // Each builder is tried once per call, so the loop ends whatever git does.
         let mut tried: Vec<MemberName> = Vec::new();
+        let mut cached_queued: Option<Vec<Queued>> = None;
         let stopped = loop {
             // Before every merge: the owner may switch branches between two of them.
             if let Some(stop) = self.off_base_branch(root, true)? {
+                cached_queued = None;
                 break Some(stop);
             }
-            let next = self.queued(root)?.into_iter().find(|q| {
+            let queued = match cached_queued.take() {
+                Some(q) => q,
+                None => self.queued(root)?,
+            };
+            let next_idx = queued.iter().position(|q| {
                 q.approved && !q.merged && q.waiting_on.is_empty() && !tried.contains(&q.name)
             });
-            let Some(next) = next else { break None };
+            let Some(idx) = next_idx else {
+                cached_queued = Some(queued);
+                break None;
+            };
+            let next = &queued[idx];
             tried.push(next.name.clone());
-            if let Err(reason) = self.merge_one(root, &next) {
-                failed.push((next.name, reason));
+            match self.merge_one(root, next) {
+                Ok(updated) => cached_queued = updated,
+                Err(reason) => {
+                    failed.push((next.name.clone(), reason));
+                    // Failed merge left the root unchanged; reuse the snapshot on the next pass.
+                    cached_queued = Some(queued);
+                }
             }
         };
-        let builders = self
-            .queued(root)?
-            .into_iter()
-            .map(|q| status_of(q, stopped.as_ref().map(|s| s.1.as_str()), &failed))
-            .collect();
+        let builders = match cached_queued {
+            Some(q) => q,
+            None => self.queued(root)?,
+        }
+        .into_iter()
+        .map(|q| status_of(q, stopped.as_ref().map(|s| s.1.as_str()), &failed))
+        .collect();
         Ok(report(stopped, builders))
     }
 
@@ -128,13 +145,17 @@ impl SwarmBroker {
     /// Each builder's tip, landed or not on the run's branch: the branch a merge moves, wherever
     /// the owner, or a hook of theirs, has left the root's HEAD since. In a git repository.
     fn queue_tips(&self) -> Result<Vec<BuilderTip>, BrokerError> {
+        self.queue_tips_for(&self.list_members()?)
+    }
+
+    fn queue_tips_for(&self, members: &[MemberRecord]) -> Result<Vec<BuilderTip>, BrokerError> {
         let base = self.lock_store()?.get_meta(BASE_BRANCH_META_KEY)?;
         // A branch the owner has since renamed or deleted holds nothing to read: HEAD then.
         let target = base
             .map(|b| format!("refs/heads/{b}"))
             .filter(|r| git::resolve_commit_sha(self.repo_root(), r).is_ok())
             .unwrap_or_else(|| "HEAD".to_owned());
-        Ok(self.builder_tips_on(&self.list_members()?, true, &target))
+        Ok(self.builder_tips_on(members, true, &target))
     }
 
     /// [`Self::merge_status`] from facts already read, in a git repository.
@@ -238,7 +259,7 @@ impl SwarmBroker {
     }
 
     /// Merges `q`'s tip into the root. On failure the root is as it was and the reason is returned.
-    fn merge_one(&self, root: &Path, q: &Queued) -> Result<(), String> {
+    fn merge_one(&self, root: &Path, q: &Queued) -> Result<Option<Vec<Queued>>, String> {
         let tip = short(&q.tip);
         let ticket = q.ticket.as_deref().unwrap_or("no ticket");
         let msg = format!(
@@ -274,17 +295,17 @@ impl SwarmBroker {
         });
         match merged {
             Ok(head) => {
-                let _ = self.after_merge(q, &head);
+                let updated = self.after_merge(root, q, &head).ok();
                 let _ = self.post_message(
                     &queue_sender(),
                     q.channel.as_deref(),
                     &format!(
-                        "[fyi] Merge queue: merged builder {}'s commit {tip} (ticket {ticket}) into {branch} at {}.",
+                        "@coordinator Merge queue: merged builder {}'s commit {tip} (ticket {ticket}) into {branch} at {}.",
                         q.name,
                         short(&head)
                     ),
                 );
-                Ok(())
+                Ok(updated)
             }
             Err(e) => {
                 let full = match e {
@@ -319,30 +340,35 @@ impl SwarmBroker {
         }
     }
 
-    /// Records the queue's merge commit and sets `merged_sha` on a ticket this merge completed.
-    fn after_merge(&self, q: &Queued, head: &str) -> Result<(), BrokerError> {
+    /// Records the queue's merge commit, sets `merged_sha` on a ticket this merge completed,
+    /// and returns the refreshed queue snapshot so `merge_ready` avoids redundant git tip scans.
+    fn after_merge(&self, root: &Path, q: &Queued, head: &str) -> Result<Vec<Queued>, BrokerError> {
         if head != q.tip {
             self.update_verification_ledger(|l| l.queue_merges.push(head.to_owned()))?;
         }
-        let tips = self.queue_tips()?;
+        let members = self.list_members()?;
+        let tips = self.queue_tips_for(&members)?;
         let ledger = self.get_verification_ledger()?;
         let mode = self.get_workflow_mode()?;
-        let guard = self.lock_store()?;
-        let mut tickets = Self::tickets_in(&guard, mode)?;
-        let mut changed = false;
-        for t in &mut tickets {
-            if Some(&t.id) == q.ticket.as_ref()
-                && t.merged_sha.is_none()
-                && ticket_merged(t, &tips, &ledger)
-            {
-                t.merged_sha = Some(head.to_owned());
-                changed = true;
+        let tickets = {
+            let guard = self.lock_store()?;
+            let mut tickets = Self::tickets_in(&guard, mode)?;
+            let mut changed = false;
+            for t in &mut tickets {
+                if Some(&t.id) == q.ticket.as_ref()
+                    && t.merged_sha.is_none()
+                    && ticket_merged(t, &tips, &ledger)
+                {
+                    t.merged_sha = Some(head.to_owned());
+                    changed = true;
+                }
             }
-        }
-        if changed {
-            Self::save_tickets_in(&guard, &tickets)?;
-        }
-        Ok(())
+            if changed {
+                Self::save_tickets_in(&guard, &tickets)?;
+            }
+            tickets
+        };
+        Ok(queued_from(root, &tips, &ledger, &tickets, members))
     }
 
     /// Tells the builder once per tip that it did not merge and what to do.

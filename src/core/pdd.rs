@@ -157,7 +157,7 @@ pub fn authorize_unlocked_spec_mutation(
 ) -> Result<(), CoreError> {
     if existing.is_locked() {
         return Err(CoreError::InvalidConfig(format!(
-            "PDD spec '{}' is already locked at {} and cannot be modified, superseded, or withdrawn; submit a new spec_id if a locked spec must be replaced",
+            "PDD spec '{}' is already locked at {} and cannot be modified, superseded, or withdrawn; escalate the contradiction to @coordinator before submitting any replacement spec",
             existing.spec_id,
             existing.locked_commit.as_deref().unwrap_or("locked")
         )));
@@ -488,7 +488,8 @@ mod tests {
             for action in ["revise_spec", "supersede_spec", "withdraw_spec"] {
                 assert!(matches!(
                     authorize_unlocked_spec_mutation(&locked, &actor, role, action),
-                    Err(CoreError::InvalidConfig(ref msg)) if msg.contains("deadbeef")
+                    Err(CoreError::InvalidConfig(ref msg))
+                        if msg.contains("deadbeef") && msg.contains("@coordinator")
                 ));
             }
         }

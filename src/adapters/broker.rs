@@ -60,6 +60,35 @@ pub use broker_progress::{
 };
 
 pub const MAX_ACTIVITY_PER_MEMBER: usize = 50;
+const MAX_PIGGYBACK_POSTS: usize = 20;
+const MAX_PIGGYBACK_TEXT_CHARS: usize = 400;
+
+/// Concise summary of an unread peer post piggybacked onto a `post_message` response so workers
+/// immediately notice messages that crossed mid-turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct PiggybackedPost {
+    pub(crate) seq: Seq,
+    pub(crate) channel: ChannelName,
+    pub(crate) sender: MemberName,
+    pub(crate) text: String,
+}
+
+/// Unread peer posts collected right after `actor` posts a message on a channel.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct PiggybackedUnread {
+    pub(crate) unread_in_channel: Vec<PiggybackedPost>,
+    pub(crate) unread_mentions: Vec<PiggybackedPost>,
+}
+
+fn truncate_piggyback_text(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let prefix: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{prefix}...")
+    } else {
+        prefix
+    }
+}
 
 /// Board meta key recording explicit owner consent to run builders/testers in `workspace: "inherit"`.
 pub const WORKTREE_INHERIT_CONSENT_META_KEY: &str = "worktree_inherit_consent";
@@ -1158,6 +1187,64 @@ impl SwarmBroker {
         Ok(visible)
     }
 
+    /// Collects concise unread peer posts newer than `actor`'s `last_read_seq` and older than
+    /// `just_posted.seq`: mentions addressing `actor` across any channel (`unread_mentions`) plus
+    /// other unread posts in `just_posted.channel` (`unread_in_channel`). Advances `last_read_seq`
+    /// only up to what was actually delivered so no unread mention is ever silently swallowed.
+    pub(crate) fn collect_piggybacked_unread(
+        &self,
+        actor: &MemberName,
+        just_posted: &BoardPost,
+    ) -> Result<PiggybackedUnread, BrokerError> {
+        let guard = self.lock_store()?;
+        let Some(mut member) = guard.get_member(actor)? else {
+            return Ok(PiggybackedUnread::default());
+        };
+        let candidates = guard.read_posts(member.last_read_seq, Some("*"), 200)?;
+        let mut out = PiggybackedUnread::default();
+        let mut max_delivered: Option<Seq> = None;
+        let mut first_undelivered_mention: Option<Seq> = None;
+
+        for post in candidates {
+            if post.seq >= just_posted.seq || post.sender == *actor {
+                continue;
+            }
+            if member.is_addressed_by(&post) {
+                if out.unread_mentions.len() < MAX_PIGGYBACK_POSTS {
+                    max_delivered = Some(max_delivered.map_or(post.seq, |cur| cur.max(post.seq)));
+                    out.unread_mentions.push(PiggybackedPost {
+                        seq: post.seq,
+                        channel: post.channel,
+                        sender: post.sender,
+                        text: truncate_piggyback_text(&post.text, MAX_PIGGYBACK_TEXT_CHARS),
+                    });
+                } else if first_undelivered_mention.is_none() {
+                    first_undelivered_mention = Some(post.seq);
+                }
+            } else if post.channel == just_posted.channel
+                && out.unread_in_channel.len() < MAX_PIGGYBACK_POSTS
+            {
+                max_delivered = Some(max_delivered.map_or(post.seq, |cur| cur.max(post.seq)));
+                out.unread_in_channel.push(PiggybackedPost {
+                    seq: post.seq,
+                    channel: post.channel,
+                    sender: post.sender,
+                    text: truncate_piggyback_text(&post.text, MAX_PIGGYBACK_TEXT_CHARS),
+                });
+            }
+        }
+
+        if let Some(max_seq) = max_delivered {
+            let safe_seq = first_undelivered_mention
+                .map_or(max_seq, |u| Seq(u.as_u64().saturating_sub(1)).min(max_seq));
+            if safe_seq > member.last_read_seq {
+                member.last_read_seq = safe_seq;
+                guard.update_member(&member)?;
+            }
+        }
+        Ok(out)
+    }
+
     pub fn list_members(&self) -> Result<Vec<MemberRecord>, BrokerError> {
         let guard = self.lock_store()?;
         Ok(guard.list_members()?)
@@ -1194,11 +1281,16 @@ impl SwarmBroker {
                     }));
                 }
 
-                let candidates = guard.read_posts(since, Some("*"), 500)?;
-                let hits: Vec<BoardPost> = candidates
-                    .into_iter()
-                    .filter(|p| should_wake_member(&member, p, since, mentions_only))
-                    .collect();
+                let held = Self::is_member_held_by_escalation_in(&guard, &member)?;
+                let hits: Vec<BoardPost> = if held {
+                    Vec::new()
+                } else {
+                    let candidates = guard.read_posts(since, Some("*"), 500)?;
+                    candidates
+                        .into_iter()
+                        .filter(|p| should_wake_member(&member, p, since, mentions_only))
+                        .collect()
+                };
 
                 if hits.is_empty() {
                     if timeout.is_some() && member.state == MemberState::Working {
@@ -1410,18 +1502,42 @@ impl SwarmBroker {
         mode: SignOffMode,
         approver: String,
     ) -> Result<PddSpec, BrokerError> {
-        let guard = self.lock_store()?;
-        let mut spec = guard
-            .get_pdd_spec(spec_id)?
-            .ok_or_else(|| CoreError::PddSpecNotFound {
-                spec_id: spec_id.to_owned(),
+        let (spec, wake_post) = {
+            let guard = self.lock_store()?;
+            let mut spec =
+                guard
+                    .get_pdd_spec(spec_id)?
+                    .ok_or_else(|| CoreError::PddSpecNotFound {
+                        spec_id: spec_id.to_owned(),
+                    })?;
+            let mode_label = match mode {
+                SignOffMode::Autonomous => "autonomous",
+                SignOffMode::Interactive => "interactive",
+            };
+            let wake_text = format!(
+                "@coordinator PDD spec '{}' invariants approved by {approver} ({mode_label}); ready for `lock_spec`.",
+                spec.spec_id
+            );
+            spec.record_sign_off(InvariantSignOff {
+                mode,
+                approver,
+                approved_at_utc: Utc::now().to_rfc3339(),
             })?;
-        spec.record_sign_off(InvariantSignOff {
-            mode,
-            approver,
-            approved_at_utc: Utc::now().to_rfc3339(),
-        })?;
-        guard.save_pdd_spec(&spec)?;
+            guard.save_pdd_spec(&spec)?;
+            let post = match MemberName::parse_any("pdd") {
+                Ok(sender) => Some(Self::append_post_locked(
+                    &guard,
+                    &sender,
+                    Some("main"),
+                    &wake_text,
+                )?),
+                Err(_) => None,
+            };
+            (spec, post)
+        };
+        if let Some(post) = wake_post {
+            self.announce_post(&post);
+        }
         Ok(spec)
     }
 

@@ -616,7 +616,25 @@ fn handle_post_message(
     let post = broker
         .post_message_with_gate(actor, channel, text, override_reason)
         .map_err(|e| e.to_string())?;
-    serde_json::to_value(post).map_err(|e| e.to_string())
+    let piggyback = broker
+        .collect_piggybacked_unread(actor, &post)
+        .unwrap_or_default();
+    let mut val = serde_json::to_value(&post).map_err(|e| e.to_string())?;
+    if let Value::Object(ref mut map) = val {
+        if !piggyback.unread_in_channel.is_empty() {
+            map.insert(
+                "unread_in_channel".to_owned(),
+                serde_json::to_value(&piggyback.unread_in_channel).map_err(|e| e.to_string())?,
+            );
+        }
+        if !piggyback.unread_mentions.is_empty() {
+            map.insert(
+                "unread_mentions".to_owned(),
+                serde_json::to_value(&piggyback.unread_mentions).map_err(|e| e.to_string())?,
+            );
+        }
+    }
+    Ok(val)
 }
 
 /// Scouts are read-only: they may read PDD status but never change PDD state, run checks, or

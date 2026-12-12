@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{BrokerError, BrokerEvent, SwarmBroker};
 use crate::adapters::store::BoardStore;
+use crate::core::board::MemberRecord;
 use crate::core::error::CoreError;
 use crate::core::escalation::{DesignCheck, EscalationCategory, validate_coordinator_escalation};
 use crate::core::mentions::{ScreenshotFlag, parse_post_signals};
@@ -36,6 +37,29 @@ struct MemberDesignChecks {
 }
 
 const DESIGN_CHECKS_KEY: &str = "design_checks";
+const ESCALATION_CHANNEL_HOLDS_KEY: &str = "escalation_channel_holds";
+
+/// Open escalation hold counts keyed by channel name. While a channel's hold count is `> 0`,
+/// non-coordinator workers subscribed to that channel stay parked in `swarm_wait` (without
+/// dropping or advancing past held mentions) until the escalation is resolved or dismissed.
+type EscalationChannelHolds = BTreeMap<String, usize>;
+
+fn load_escalation_channel_holds(
+    store: &BoardStore,
+) -> Result<EscalationChannelHolds, BrokerError> {
+    match store.get_meta(ESCALATION_CHANNEL_HOLDS_KEY)? {
+        Some(raw) => Ok(serde_json::from_str(&raw)?),
+        None => Ok(EscalationChannelHolds::new()),
+    }
+}
+
+fn save_escalation_channel_holds(
+    store: &BoardStore,
+    holds: &EscalationChannelHolds,
+) -> Result<(), BrokerError> {
+    store.set_meta(ESCALATION_CHANNEL_HOLDS_KEY, &serde_json::to_string(holds)?)?;
+    Ok(())
+}
 
 /// Every member's design checks. A killed member has no open check: nobody is left to answer
 /// it, so every reader (and the next save) treats it as closed.
@@ -99,6 +123,7 @@ impl SwarmBroker {
             category.as_str(),
             sanitized_note_summary
         );
+        self.hold_escalation_channel(resolved_channel.as_str())?;
         let post = self.post_message(actor, Some(resolved_channel.as_str()), &note)?;
 
         let req = EscalationRequest {
@@ -350,6 +375,67 @@ impl SwarmBroker {
             .iter()
             .filter_map(|c| MemberName::parse_any(&c.target_member).ok())
             .collect()
+    }
+
+    /// Places an open-escalation hold on `channel` so non-coordinator workers subscribed to it
+    /// park without firing new turns until the escalation is resolved or dismissed.
+    pub(crate) fn hold_escalation_channel(&self, channel: &str) -> Result<(), BrokerError> {
+        let channel = channel.trim();
+        if channel.is_empty() {
+            return Ok(());
+        }
+        let guard = self.lock_store()?;
+        guard.atomically(|store| {
+            let mut holds = load_escalation_channel_holds(store)?;
+            *holds.entry(channel.to_owned()).or_insert(0) += 1;
+            save_escalation_channel_holds(store, &holds)
+        })
+    }
+
+    /// Decrements the open-escalation hold on `channel` and wakes parked workers when the hold
+    /// reaches zero so any mentions posted during the escalation are delivered without loss.
+    pub(crate) fn release_escalation_channel_hold(&self, channel: &str) -> Result<(), BrokerError> {
+        let channel = channel.trim();
+        if channel.is_empty() {
+            return Ok(());
+        }
+        let cleared = {
+            let guard = self.lock_store()?;
+            guard.atomically(|store| {
+                let mut holds = load_escalation_channel_holds(store)?;
+                let remaining = holds.get(channel).copied().unwrap_or(0).saturating_sub(1);
+                if remaining == 0 {
+                    holds.remove(channel);
+                } else {
+                    holds.insert(channel.to_owned(), remaining);
+                }
+                save_escalation_channel_holds(store, &holds)?;
+                Ok::<bool, BrokerError>(remaining == 0)
+            })?
+        };
+        if cleared {
+            self.notify.notify_waiters();
+        }
+        Ok(())
+    }
+
+    /// Returns true iff `member` is a non-coordinator worker subscribed to a channel with an open
+    /// escalation hold.
+    pub(super) fn is_member_held_by_escalation_in(
+        store: &BoardStore,
+        member: &MemberRecord,
+    ) -> Result<bool, BrokerError> {
+        if member.name.is_coordinator() {
+            return Ok(false);
+        }
+        let holds = load_escalation_channel_holds(store)?;
+        if holds.is_empty() {
+            return Ok(false);
+        }
+        Ok(member
+            .channels
+            .iter()
+            .any(|ch| holds.get(ch.as_str()).copied().unwrap_or(0) > 0))
     }
 }
 
