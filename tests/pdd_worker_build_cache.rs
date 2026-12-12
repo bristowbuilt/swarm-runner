@@ -3,7 +3,9 @@
 //! Covers:
 //! - `INV-T3-1`: Auto-enable `sccache` when installed on `PATH` unless explicitly opted out via
 //!   `[cache] sccache = false` in `.swarm.toml` or `SWARM_SCCACHE=false`, plus seeded `proptest`
-//!   over full `CARGO_TARGET_DIR` & `RUSTC_WRAPPER` precedence rules.
+//!   over full `CARGO_TARGET_DIR` & `RUSTC_WRAPPER` precedence rules, AND `None`-config callers
+//!   (`apply_build_cache_env` / `apply_build_cache_env_tokio` used by `codex_cli`, `pi_pool`, etc.)
+//!   resolving `.swarm.toml` from `repo_root` so `sccache = false` never leaks through `None`.
 //! - `INV-T3-2`: `CacheConfig` (`Some(&project_config.cache)`) propagated into `claude_cli.rs`
 //!   (`prepare_claude_command` cross-platform + live `ClaudeCliDriver` subprocesses on Unix),
 //!   including explicit `sccache = false` opt-out and caller env preservation.
@@ -43,8 +45,8 @@ use swarm_runner::adapters::drivers::claude_cli::prepare_claude_command;
 use swarm_runner::adapters::packs_loader::PacksLoader;
 use swarm_runner::adapters::platform::canonicalize;
 use swarm_runner::adapters::worktree_cache::{
-    WARM_CACHE_PATHS, WarmCacheStrategy, build_cache_env_overrides_with_env,
-    warm_worktree_caches_with_limits,
+    WARM_CACHE_PATHS, WarmCacheStrategy, apply_build_cache_env, apply_build_cache_env_tokio,
+    build_cache_env_overrides_with_env, warm_worktree_caches_with_limits,
 };
 use swarm_runner::core::providers::Billing;
 use swarm_runner::core::types::{MemberName, RoleId};
@@ -469,6 +471,138 @@ fn inv_t3_1_proptest_build_cache_env_precedence() {
     });
 }
 
+#[test]
+fn inv_t3_1_none_config_callers_resolve_repo_swarm_toml_and_respect_sccache_opt_out() {
+    let (_tmp, root) = canonical_tempdir();
+    let fake_bin = root.join("fake-bin");
+    create_fake_sccache_bin(&fake_bin);
+    let bin_str = fake_bin.to_string_lossy().into_owned();
+
+    run_hermetic_probe(
+        "probe_none_config_callers_resolve_project_cache",
+        Some(&fake_bin),
+        &[("SWARM_T3_FAKE_BIN", &bin_str)],
+    );
+}
+
+#[test]
+#[ignore = "hermetic child probe executed by inv_t3_1_none_config_callers_resolve_repo_swarm_toml_and_respect_sccache_opt_out"]
+fn probe_none_config_callers_resolve_project_cache() {
+    if std::env::var_os(PROBE_ENV_KEY).is_none() {
+        return;
+    }
+    let fake_bin = PathBuf::from(std::env::var("SWARM_T3_FAKE_BIN").expect("SWARM_T3_FAKE_BIN"));
+    let (_tmp, root) = canonical_tempdir();
+
+    let collect_std_envs = |cmd: &Command| -> BTreeMap<String, Option<String>> {
+        cmd.get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+    };
+
+    // Case 1: `.swarm.toml` sets `cargo_target_dir` and omits `sccache` -> both `apply_build_cache_env`
+    // and `apply_build_cache_env_tokio` with `None` resolve `.swarm.toml` and auto-enable sccache.
+    let repo_auto = root.join("repo-none-auto");
+    fs::create_dir_all(&repo_auto).expect("mkdir repo_auto");
+    write_cache_toml(&repo_auto, Some(Path::new(".none-caller-target")), None);
+
+    let mut std_auto = Command::new("cargo");
+    apply_build_cache_env(&mut std_auto, None, &repo_auto);
+    let mut tokio_auto = tokio::process::Command::new("cargo");
+    apply_build_cache_env_tokio(&mut tokio_auto, None, &repo_auto);
+
+    for (label, envs) in [
+        ("apply_build_cache_env(None)", collect_std_envs(&std_auto)),
+        (
+            "apply_build_cache_env_tokio(None)",
+            collect_std_envs(tokio_auto.as_std()),
+        ),
+    ] {
+        let target = envs
+            .get("CARGO_TARGET_DIR")
+            .and_then(Option::as_deref)
+            .unwrap_or_else(|| {
+                panic!("{label} must resolve CARGO_TARGET_DIR from repo .swarm.toml")
+            });
+        assert!(
+            paths_match(target, &repo_auto.join(".none-caller-target")),
+            "{label} expected CARGO_TARGET_DIR={}, got {target}",
+            repo_auto.join(".none-caller-target").display()
+        );
+        let wrapper = envs
+            .get("RUSTC_WRAPPER")
+            .and_then(Option::as_deref)
+            .unwrap_or_else(|| {
+                panic!("{label} must auto-enable RUSTC_WRAPPER when sccache is on PATH")
+            });
+        assert!(
+            is_fake_sccache_path(wrapper, &fake_bin),
+            "{label} expected RUSTC_WRAPPER inside {}, got {wrapper}",
+            fake_bin.display()
+        );
+    }
+
+    // Case 2: `.swarm.toml` explicitly opts out (`sccache = false`) -> `None` callers (such as
+    // `codex_cli.rs` and `pi_pool.rs`) MUST NOT leak `RUSTC_WRAPPER`, while keeping `CARGO_TARGET_DIR`.
+    let repo_opt_out = root.join("repo-none-opt-out");
+    fs::create_dir_all(&repo_opt_out).expect("mkdir repo_opt_out");
+    write_cache_toml(
+        &repo_opt_out,
+        Some(Path::new(".none-opt-out-target")),
+        Some(false),
+    );
+
+    let mut std_opt_out = Command::new("cargo");
+    apply_build_cache_env(&mut std_opt_out, None, &repo_opt_out);
+    let mut tokio_opt_out = tokio::process::Command::new("cargo");
+    apply_build_cache_env_tokio(&mut tokio_opt_out, None, &repo_opt_out);
+
+    for (label, envs) in [
+        (
+            "apply_build_cache_env(None, opt-out)",
+            collect_std_envs(&std_opt_out),
+        ),
+        (
+            "apply_build_cache_env_tokio(None, opt-out)",
+            collect_std_envs(tokio_opt_out.as_std()),
+        ),
+    ] {
+        let target = envs
+            .get("CARGO_TARGET_DIR")
+            .and_then(Option::as_deref)
+            .unwrap_or_else(|| {
+                panic!("{label} must resolve CARGO_TARGET_DIR from repo .swarm.toml")
+            });
+        assert!(
+            paths_match(target, &repo_opt_out.join(".none-opt-out-target")),
+            "{label} expected CARGO_TARGET_DIR={}, got {target}",
+            repo_opt_out.join(".none-opt-out-target").display()
+        );
+        assert!(
+            !envs.contains_key("RUSTC_WRAPPER"),
+            "{label} must NOT set or remove RUSTC_WRAPPER when .swarm.toml sets sccache = false; got {envs:?}"
+        );
+    }
+
+    // Case 3: Repo without `.swarm.toml` -> `None` callers still auto-enable sccache.
+    let repo_bare = root.join("repo-none-bare");
+    fs::create_dir_all(&repo_bare).expect("mkdir repo_bare");
+    let mut tokio_bare = tokio::process::Command::new("cargo");
+    apply_build_cache_env_tokio(&mut tokio_bare, None, &repo_bare);
+    let bare_envs = collect_std_envs(tokio_bare.as_std());
+    assert!(!bare_envs.contains_key("CARGO_TARGET_DIR"));
+    let bare_wrapper = bare_envs
+        .get("RUSTC_WRAPPER")
+        .and_then(Option::as_deref)
+        .expect("bare repo must auto-enable RUSTC_WRAPPER when sccache is on PATH");
+    assert!(is_fake_sccache_path(bare_wrapper, &fake_bin));
+}
+
 // ============================================================================
 // INV-T3-2: `claude_cli.rs` propagates `[cache]` env (cross-platform + Unix live)
 // ============================================================================
@@ -570,11 +704,8 @@ fn probe_claude_prepare_command_cache_env() {
         &repo.join(".claude-target")
     ));
     assert!(
-        opt_out_envs
-            .get("RUSTC_WRAPPER")
-            .and_then(Option::as_deref)
-            .is_none(),
-        "RUSTC_WRAPPER must NOT be set when .swarm.toml sets sccache = false; got {:?}",
+        !opt_out_envs.contains_key("RUSTC_WRAPPER"),
+        "RUSTC_WRAPPER must NOT be set or removed when .swarm.toml sets sccache = false; got {:?}",
         opt_out_envs.get("RUSTC_WRAPPER")
     );
 }
@@ -608,18 +739,12 @@ fn probe_claude_prepare_command_preserves_caller_env() {
         })
         .collect();
     assert!(
-        overrides
-            .get("CARGO_TARGET_DIR")
-            .and_then(Option::as_deref)
-            .is_none(),
-        "explicit caller CARGO_TARGET_DIR must not be overwritten: {overrides:?}"
+        !overrides.contains_key("CARGO_TARGET_DIR"),
+        "explicit caller CARGO_TARGET_DIR must not be overwritten or removed: {overrides:?}"
     );
     assert!(
-        overrides
-            .get("RUSTC_WRAPPER")
-            .and_then(Option::as_deref)
-            .is_none(),
-        "explicit caller RUSTC_WRAPPER must not be overwritten: {overrides:?}"
+        !overrides.contains_key("RUSTC_WRAPPER"),
+        "explicit caller RUSTC_WRAPPER must not be overwritten or removed: {overrides:?}"
     );
 }
 
@@ -1239,24 +1364,25 @@ fn inv_t3_6_reviewer_role_forbids_tmp_cold_clones_and_unrequested_mutation_testi
         );
     }
 
-    let lower = embedded.to_ascii_lowercase();
+    let lines_lower: Vec<String> = embedded.lines().map(str::to_ascii_lowercase).collect();
 
-    // 1. Must explicitly forbid `/tmp` cold git clones.
+    // 1. A single line must explicitly forbid cold `/tmp` git clones.
     assert!(
-        lower.contains("/tmp")
-            && lower.contains("clone")
-            && contains_any_ci(&lower, &["never", "do not", "don't", "forbid", "avoid"]),
-        "packs/roles/reviewer.md must explicitly forbid cold `/tmp` git clones"
+        lines_lower.iter().any(|line| {
+            line.contains("/tmp")
+                && line.contains("clone")
+                && contains_any_ci(line, &["never", "do not", "don't", "forbid"])
+        }),
+        "packs/roles/reviewer.md must have a line explicitly forbidding cold `/tmp` git clones (`/tmp` + `clone` + never/do not/don't/forbid)"
     );
 
-    // 2. Must clarify skipping unrequested mutation testing when `mutation_testing = false`.
+    // 2. A single line must clarify skipping unrequested mutation testing when `mutation_testing = false`.
     assert!(
-        lower.contains("mutation_testing")
-            && contains_any_ci(
-                &lower,
-                &["false", "not enabled", "disabled", "opted in", "opt in"]
-            )
-            && contains_any_ci(&lower, &["skip", "do not", "don't", "never", "only"]),
-        "packs/roles/reviewer.md must clarify skipping unrequested mutation testing when `mutation_testing = false`"
+        lines_lower.iter().any(|line| {
+            line.contains("mutation_testing")
+                && line.contains("false")
+                && contains_any_ci(line, &["skip", "do not", "don't"])
+        }),
+        "packs/roles/reviewer.md must have a line clarifying skipping mutation testing when `mutation_testing = false` (`mutation_testing` + `false` + skip/do not/don't)"
     );
 }
