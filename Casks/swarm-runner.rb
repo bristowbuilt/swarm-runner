@@ -8,9 +8,9 @@
 cask "swarm-runner" do
   arch arm: "arm64", intel: "x86_64"
 
-  version "0.1.1"
-  sha256 arm:   "f89a0210bb5bacdfc2ad5a79709788c8d4b8420f33ba22126352ab5d616e203a",
-         intel: "0203aa234e551ed9f98bd4ae33a9147fa5fb8ebb5705cbadacead62944161d33"
+  version "0.2.0"
+  sha256 arm:   "7d2676f4204c31a9fa19eed90ed922e44ef7cebdc25b2be5d02535b187c00a95",
+         intel: "a4181f2ff8c92c2501f8fdd2595bd8ab83f9b4712df90dade0f0c113349f617d"
 
   url "https://github.com/bristowbuilt/swarm-runner/releases/download/v#{version}/Swarm-Runner-#{version}-#{arch}.dmg"
   name "Swarm Runner"
