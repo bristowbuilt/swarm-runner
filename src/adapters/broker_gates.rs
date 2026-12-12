@@ -2134,6 +2134,86 @@ fn integration_test_target_name(
         .map(ToOwned::to_owned)
 }
 
+fn is_missing_rust_lint_tool(tool: &str, code: Option<i32>, output: &str) -> bool {
+    if matches!(
+        classify_command_outcome(code, output),
+        SpecCommandOutcome::CommandNotRunnable { .. }
+    ) {
+        return true;
+    }
+    let lower = output.to_ascii_lowercase();
+    lower.contains("no such command: `clippy`")
+        || lower.contains("no such subcommand: `clippy`")
+        || (lower.contains("is not installed") && lower.contains(tool))
+        || (lower.contains("is not applicable") && lower.contains(tool))
+}
+
+fn clippy_locked_file_diagnostics(output: &str, locked_paths: &[String]) -> Vec<String> {
+    let normalized_locked: Vec<String> = locked_paths
+        .iter()
+        .map(|p| {
+            p.trim()
+                .replace('\\', "/")
+                .trim_start_matches("./")
+                .to_owned()
+        })
+        .filter(|p| !p.is_empty())
+        .collect();
+    let mut hits = Vec::new();
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        let norm_line = line.replace('\\', "/");
+        let norm_line = norm_line.strip_prefix("./").unwrap_or(&norm_line);
+        let matches_locked = normalized_locked.iter().any(|locked| {
+            norm_line
+                .strip_prefix(locked.as_str())
+                .is_some_and(|rest| rest.starts_with(':'))
+        });
+        if !matches_locked {
+            continue;
+        }
+        // `--message-format=short` emits `<path>:<line>:<col>: <level>: <msg>`.
+        // Refuse only on warnings/errors in locked files, not `note:` or `help:` lines.
+        let is_warn_or_err = norm_line.contains(": warning:")
+            || norm_line.contains(": error:")
+            || norm_line.contains(": error[");
+        if is_warn_or_err {
+            hits.push(line.to_owned());
+        }
+    }
+    hits
+}
+
+fn run_spec_command_full(
+    command: &str,
+    workspace: &Path,
+    cache: &CacheConfig,
+    limit: Option<Duration>,
+) -> Result<(Option<i32>, String), String> {
+    let out = run_shell_within_limit(command, workspace, cache, limit)
+        .map_err(|e| format!("command could not run (`{command}`): {e}"))?
+        .ok_or_else(|| {
+            format!(
+                "`{command}` did not finish within {}s and was stopped; make it finish faster (or raise SWARM_CHECK_TIMEOUT_SECS) and try again",
+                limit.unwrap_or_default().as_secs()
+            )
+        })?;
+    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
+    if !text.is_empty() && !text.ends_with('\n') && !out.stderr.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    Ok((out.status.code(), text))
+}
+
+fn tail_output_bytes(text: &str, max_bytes: usize) -> String {
+    let mut start = text.len().saturating_sub(max_bytes);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].trim().to_owned()
+}
+
 fn check_locked_rust_fmt(
     workspace: &Path,
     rust_files_by_pkg: &BTreeMap<PathBuf, Vec<String>>,
@@ -2147,6 +2227,13 @@ fn check_locked_rust_fmt(
         let cmd = format!("rustfmt --edition {edition} --check {}", quoted.join(" "));
         let (code, tail) = run_spec_command(&cmd, workspace, cache, limit).map_err(refuse)?;
         if code != Some(0) {
+            if is_missing_rust_lint_tool("rustfmt", code, &tail) {
+                tracing::warn!(
+                    command = %cmd,
+                    "skipping pre-lock rustfmt check because rustfmt is not installed in this environment"
+                );
+                continue;
+            }
             let code_label = format_exit_code(code);
             return Err(refuse(format!(
                 "locked Rust spec file(s) failed rustfmt formatting check (`{cmd}`, exit {code_label}): run `cargo fmt`, commit, and lock again. Output tail:\n{tail}"
@@ -2166,7 +2253,15 @@ fn check_locked_rust_clippy(
     for (pkg_dir, files) in rust_files_by_pkg {
         let mut test_targets = BTreeSet::new();
         let mut needs_all_tests = false;
+        let mut locked_candidates = Vec::new();
         for rel in files {
+            locked_candidates.push(rel.clone());
+            if let Ok(in_pkg) = workspace.join(rel).strip_prefix(pkg_dir) {
+                let norm = in_pkg.to_string_lossy().replace('\\', "/");
+                if !locked_candidates.contains(&norm) {
+                    locked_candidates.push(norm);
+                }
+            }
             if let Some(target_name) = integration_test_target_name(pkg_dir, workspace, rel) {
                 test_targets.insert(target_name);
             } else {
@@ -2193,12 +2288,34 @@ fn check_locked_rust_clippy(
             }
             args
         };
-        let cmd = format!("cargo clippy{manifest_arg}{target_args} -- -D warnings");
-        let (code, tail) = run_spec_command(&cmd, workspace, cache, limit).map_err(refuse)?;
+        // Run clippy with `--message-format=short` and `--cap-lints=warn` (no `-D warnings`) so
+        // pre-existing warnings or stub outline unused-parameter warnings outside the locked spec
+        // files never block lock_spec, while any warning/error inside a locked file or real
+        // compile failure is still refused.
+        let cmd = format!(
+            "cargo clippy --message-format=short{manifest_arg}{target_args} -- --cap-lints=warn"
+        );
+        let (code, full_output) =
+            run_spec_command_full(&cmd, workspace, cache, limit).map_err(refuse)?;
+        if code != Some(0) && is_missing_rust_lint_tool("clippy", code, &full_output) {
+            tracing::warn!(
+                command = %cmd,
+                "skipping pre-lock cargo clippy check because clippy is not installed in this environment"
+            );
+            continue;
+        }
+        let locked_diags = clippy_locked_file_diagnostics(&full_output, &locked_candidates);
+        if !locked_diags.is_empty() {
+            let diag_text = tail_output_bytes(&locked_diags.join("\n"), OUTPUT_TAIL_BYTES);
+            return Err(refuse(format!(
+                "locked Rust spec file(s) failed clippy lint check (`{cmd}`): fix clippy warnings in the spec test(s), commit, and lock again. Diagnostics:\n{diag_text}"
+            )));
+        }
         if code != Some(0) {
             let code_label = format_exit_code(code);
+            let tail = tail_output_bytes(&full_output, OUTPUT_TAIL_BYTES);
             return Err(refuse(format!(
-                "locked Rust spec file(s) failed clippy lint check (`{cmd}`, exit {code_label}): fix clippy warnings in the spec test(s), commit, and lock again. Output tail:\n{tail}"
+                "locked Rust spec file(s) failed clippy compilation check (`{cmd}`, exit {code_label}): fix compilation errors, commit, and lock again. Output tail:\n{tail}"
             )));
         }
     }
@@ -2748,5 +2865,150 @@ mod gate_cache_tests {
             broker.diagnose_premature_park(&rev_t2, before_review, true),
             Some(super::PrematureParkReason::ProgressFyiOnly)
         );
+    }
+
+    fn init_outline_warning_crate(repo: &Path) {
+        fs::create_dir_all(repo.join("src")).expect("mkdir src");
+        fs::write(repo.join(".gitignore"), "target/\n").expect("write .gitignore");
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname = \"pdd_outline_warn_fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        )
+        .expect("write Cargo.toml");
+        // Outline with unused params (`a`, `b`) AND a pre-existing clippy warning (`v.len() == 0`)
+        // in `src/lib.rs` (outside locked files).
+        fs::write(
+            repo.join("src/lib.rs"),
+            "pub fn add(a: i32, b: i32) -> i32 {\n    let v: Vec<i32> = Vec::new();\n    let _ = v.len() == 0;\n    todo!(\"outline\")\n}\n",
+        )
+        .expect("write src/lib.rs");
+        let lock_out = Command::new("cargo")
+            .arg("generate-lockfile")
+            .current_dir(repo)
+            .output()
+            .expect("cargo generate-lockfile");
+        assert!(
+            lock_out.status.success(),
+            "cargo generate-lockfile failed: {}",
+            String::from_utf8_lossy(&lock_out.stderr)
+        );
+        git_cmd(repo, &["init", "-q", "-b", "main"]);
+        git_cmd(repo, &["config", "core.autocrlf", "false"]);
+        git_cmd(repo, &["config", "core.eol", "lf"]);
+        git_cmd(repo, &["add", "-A"]);
+        git_cmd(repo, &["commit", "-q", "-m", "initial outline crate"]);
+    }
+
+    #[test]
+    fn lock_spec_clippy_ignores_warnings_outside_locked_files_and_catches_locked_defects() {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path().join("crate-repo");
+        let run_dir = tmp.path().join("run");
+        fs::create_dir_all(&run_dir).expect("mkdir run");
+        init_outline_warning_crate(&repo);
+
+        let (broker, _) =
+            SwarmBroker::open_in_memory(repo.clone(), run_dir).expect("open_in_memory");
+        broker
+            .set_proof_tier(crate::core::types::ProofTier::Standard)
+            .expect("set tier");
+        let coord = MemberName::coordinator();
+        let add = |name: &str, role: RoleId, workspace: WorkspaceMode| {
+            broker
+                .add_worker(
+                    &coord,
+                    AddWorkerParams {
+                        name: name.to_owned(),
+                        role,
+                        brief: format!("Brief for {name}"),
+                        model: None,
+                        workspace,
+                        channels: vec!["main".to_owned()],
+                        fork: None,
+                        owned_paths: Vec::new(),
+                    },
+                )
+                .expect("add worker")
+                .workspace_path
+        };
+        let spec_wt_str = add("spec-1", RoleId::SpecAuthor, WorkspaceMode::Share);
+        let spec_wt = Path::new(&spec_wt_str);
+        add("rev-1", RoleId::Reviewer, WorkspaceMode::Inherit);
+        let spec_author = MemberName::parse_any("spec-1").expect("spec-1");
+        let reviewer = MemberName::parse_any("rev-1").expect("rev-1");
+
+        let submit_and_lock = |spec_id: &str, body: &str| {
+            fs::create_dir_all(spec_wt.join("tests")).expect("mkdir spec tests");
+            fs::write(spec_wt.join("tests/pdd_outline_clean.rs"), body).expect("write test");
+            git_cmd(spec_wt, &["add", "-A"]);
+            git_cmd(spec_wt, &["commit", "-q", "-m", spec_id]);
+            let sha = git::head_sha(spec_wt).expect("sha");
+            broker
+                .submit_pdd_spec(
+                    &spec_author,
+                    spec_id.to_owned(),
+                    vec!["add sums ints".to_owned()],
+                    vec!["tests/pdd_outline_clean.rs".to_owned()],
+                    Some(crate::core::types::ProofTier::Standard),
+                    Some("cargo test --test pdd_outline_clean".to_owned()),
+                    Some("cargo test --test pdd_outline_clean --no-run".to_owned()),
+                )
+                .expect("submit");
+            broker
+                .approve_invariants_as_member(&reviewer, spec_id)
+                .expect("approve");
+            (
+                sha.clone(),
+                broker.lock_pdd_spec(&coord, spec_id, Some(sha)),
+            )
+        };
+
+        // 1) Clean locked test against stub outline with unused params + lib clippy warning MUST lock.
+        let (clean_sha, clean_res) = submit_and_lock(
+            "outline-clean",
+            "#[test]\nfn fails_against_outline() {\n    assert_eq!(pdd_outline_warn_fixture::add(1, 2), 3);\n}\n",
+        );
+        let locked = clean_res
+            .expect("clean locked test with stub outline warnings in src/lib.rs must lock");
+        assert_eq!(locked.locked_commit.as_deref(), Some(clean_sha.as_str()));
+
+        // 2) Clippy warning inside the locked test file itself MUST still be refused.
+        let (_, bad_res) = submit_and_lock(
+            "outline-bad-test",
+            "#[test]\nfn fails_against_outline() {\n    let xs: Vec<i32> = Vec::new();\n    assert!(xs.len() == 0);\n    assert_eq!(pdd_outline_warn_fixture::add(1, 2), 3);\n}\n",
+        );
+        let err = bad_res.expect_err("clippy warning inside locked test must still be refused");
+        let msg = err.to_string().to_ascii_lowercase();
+        assert!(
+            msg.contains("clippy") && msg.contains("pdd_outline_clean.rs"),
+            "expected locked-file clippy diagnostic, got: {err}"
+        );
+    }
+
+    #[test]
+    fn clippy_diagnostic_filter_and_missing_tool_detection_handle_edge_cases() {
+        let sample = "\
+src/lib.rs:1:12: warning: unused variable: `a`\n\
+src/lib.rs:3:13: warning: length comparison to zero\n\
+tests/pdd_demo.rs:5:1: note: related note\n\
+tests\\pdd_demo.rs:4:13: warning: length comparison to zero\n";
+        let hits = super::clippy_locked_file_diagnostics(sample, &["tests/pdd_demo.rs".to_owned()]);
+        assert_eq!(hits.len(), 1, "only warning/error in locked file: {hits:?}");
+        assert!(hits[0].contains("length comparison to zero"));
+        assert!(super::is_missing_rust_lint_tool(
+            "clippy",
+            Some(101),
+            "error: no such command: `clippy`"
+        ));
+        assert!(super::is_missing_rust_lint_tool(
+            "rustfmt",
+            Some(127),
+            "sh: rustfmt: command not found"
+        ));
+        assert!(!super::is_missing_rust_lint_tool(
+            "rustfmt",
+            Some(1),
+            "Diff in tests/pdd_demo.rs"
+        ));
     }
 }
