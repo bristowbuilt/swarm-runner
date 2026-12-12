@@ -188,7 +188,8 @@ pub(crate) fn run_static_check_phase(
 }
 
 /// Combines a live [`StaticCheckPhase`] with executed or cached jig steps and computes the final
-/// 3-way [`CheckStatus`].
+/// [`CheckStatus`], giving [`CheckStatus::EnvironmentFailure`] precedence over code failures so
+/// host permission/mount faults escalate immediately.
 pub(crate) fn finalize_check_suite_report(
     phase: StaticCheckPhase,
     mode: CheckMode,
@@ -198,6 +199,11 @@ pub(crate) fn finalize_check_suite_report(
     jig_steps.extend(executed_jig_steps);
 
     let status = if jig_steps
+        .iter()
+        .any(|s| s.status == CheckStatus::EnvironmentFailure)
+    {
+        CheckStatus::EnvironmentFailure
+    } else if jig_steps
         .iter()
         .any(|s| s.status == CheckStatus::MissingTool)
     {
@@ -249,6 +255,7 @@ pub fn run_check_suite_with_options(
             base_sha,
             phase.diff_changed.as_deref(),
             options.mode,
+            false,
         )
     } else {
         Vec::new()

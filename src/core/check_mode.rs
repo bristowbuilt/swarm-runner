@@ -250,6 +250,11 @@ pub fn select_jigs_for_diff(jigs: &[JigSpec], changed_files: Option<&[String]>) 
         .collect()
 }
 
+/// Extensions treated as pure documentation/assets strictly under `docs/`.
+const DOCS_DIR_ALLOWED_EXTENSIONS: &[&str] = &[
+    "md", "mdx", "markdown", "txt", "rst", "adoc", "png", "jpg", "jpeg", "gif", "svg", "webp",
+];
+
 /// Returns `true` when `path` is a pure documentation file (after normalizing `\` to `/` and
 /// stripping leading `./`):
 /// - any `*.md` file anywhere in the repo (case-insensitive), or
@@ -259,22 +264,65 @@ pub fn select_jigs_for_diff(jigs: &[JigSpec], changed_files: Option<&[String]>) 
 /// Code/config files under `docs/` (such as `docs/src/index.tsx`, `docs/conf.py`,
 /// `docs/package.json`) and paths that are empty, absolute, or contain `..` traversal segments
 /// fail closed (`false`).
-pub fn is_docs_only_path(_path: &str) -> bool {
-    false
+pub fn is_docs_only_path(path: &str) -> bool {
+    if path.is_empty() || path.trim() != path {
+        return false;
+    }
+    let replaced = path.replace('\\', "/");
+    let bytes = replaced.as_bytes();
+    if replaced.starts_with('/')
+        || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    {
+        return false;
+    }
+    let mut trimmed = replaced.as_str();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    if trimmed.is_empty() || trimmed.ends_with('/') {
+        return false;
+    }
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    if segments
+        .iter()
+        .any(|seg| seg.is_empty() || *seg == "." || *seg == "..")
+    {
+        return false;
+    }
+    let Some(file_name) = segments.last() else {
+        return false;
+    };
+    let Some((stem, raw_ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() || raw_ext.is_empty() {
+        return false;
+    }
+    let ext = raw_ext.to_ascii_lowercase();
+    if ext == "md" {
+        return true;
+    }
+    segments.len() >= 2
+        && segments[0] == "docs"
+        && DOCS_DIR_ALLOWED_EXTENSIONS.contains(&ext.as_str())
 }
 
 /// Returns `true` iff `changed_files` is `Some(non_empty)` and every path satisfies
 /// [`is_docs_only_path`]. `None` or empty diffs always fail closed (`false`) so heavy code jigs
 /// are never skipped when the diff scope is unknown or empty.
-pub fn is_docs_only_diff(_changed_files: Option<&[String]>) -> bool {
-    false
+pub fn is_docs_only_diff(changed_files: Option<&[String]>) -> bool {
+    changed_files
+        .is_some_and(|files| !files.is_empty() && files.iter().all(|p| is_docs_only_path(p)))
 }
 
 /// Returns `true` for documentation-focused jig kinds (`docs`, `markdown`, `markdownlint`) that
 /// should still run on docs-only diffs; all other jig kinds (`rust`, `typescript`, `xcode`,
 /// `python`, `swift`, etc.) are treated as code jigs.
-pub fn is_doc_jig_kind(_kind: &str) -> bool {
-    false
+pub fn is_doc_jig_kind(kind: &str) -> bool {
+    matches!(
+        kind.trim().to_ascii_lowercase().as_str(),
+        "docs" | "markdown" | "markdownlint"
+    )
 }
 
 /// Selects configured jigs for a diff with docs-only skip policy and explicit `force` override.
@@ -286,10 +334,62 @@ pub fn is_doc_jig_kind(_kind: &str) -> bool {
 pub fn select_jigs_for_diff_with_policy(
     jigs: &[JigSpec],
     changed_files: Option<&[String]>,
-    _force: bool,
+    force: bool,
 ) -> Vec<JigSpec> {
-    select_jigs_for_diff(jigs, changed_files)
+    let selected = select_jigs_for_diff(jigs, changed_files);
+    if !force && is_docs_only_diff(changed_files) {
+        selected
+            .into_iter()
+            .filter(|jig| is_doc_jig_kind(&jig.kind))
+            .collect()
+    } else {
+        selected
+    }
 }
+
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            let _ = chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+const HOST_PERMISSION_MARKERS: &[&str] = &[
+    "permission denied",
+    "operation not permitted",
+    "eacces",
+    "eperm",
+    "read-only file system",
+    "erofs",
+    "access is denied",
+];
+
+const HOST_CACHE_PATH_MARKERS: &[&str] = &[
+    "deriveddata",
+    "modulecache",
+    "cargo_target_dir",
+    "cargo-target",
+    ".cargo",
+    "sccache",
+    "build-cache",
+    "build_cache",
+    "library/caches",
+    "/var/cache",
+    "node_modules/.cache",
+    ".next/cache",
+    ".build/",
+];
 
 /// Returns `true` when a non-zero jig/build output indicates a host build-cache or filesystem
 /// permission/environment failure (such as macOS `NSCocoaErrorDomain Code=513`, or
@@ -297,14 +397,38 @@ pub fn select_jigs_for_diff_with_policy(
 /// `Read-only file system` referencing `DerivedData`, `ModuleCache`, `CARGO_TARGET_DIR`, `.cargo`,
 /// `sccache`, or build-cache directories) that cannot be fixed by code edits and must be
 /// escalated immediately rather than classified as a code failure.
-pub fn is_host_cache_permission_error(_output: &str) -> bool {
-    false
+pub fn is_host_cache_permission_error(output: &str) -> bool {
+    if output.is_empty() {
+        return false;
+    }
+    let clean = strip_ansi_escapes(output)
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    if clean.contains("nscocoaerrordomain")
+        && (clean.contains("code=513") || clean.contains("code = 513"))
+    {
+        return true;
+    }
+    let has_permission_err = HOST_PERMISSION_MARKERS
+        .iter()
+        .any(|marker| clean.contains(marker));
+    if !has_permission_err {
+        return false;
+    }
+    HOST_CACHE_PATH_MARKERS
+        .iter()
+        .any(|marker| clean.contains(marker))
 }
 
 /// Returns `true` when `path` lies strictly inside the runtime `.swarm/` metadata directory
 /// (never matching `.swarm.toml` or `.swarm_extra/`).
-pub fn is_swarm_internal_path(_path: &str) -> bool {
-    false
+pub fn is_swarm_internal_path(path: &str) -> bool {
+    let replaced = path.replace('\\', "/");
+    let mut trimmed = replaced.as_str();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    trimmed == ".swarm" || trimmed.starts_with(".swarm/")
 }
 
 /// Checkout state of the target repository at swarm launch time.
@@ -344,16 +468,21 @@ pub enum RunRootIsolationDecision {
 /// - `checkout_state == RepoCheckoutState::Dirty` (preventing dirty root checkouts on feature
 ///   branches or non-PR runs from stalling swarms mid-run or colliding with uncommitted work).
 pub fn decide_run_root_isolation(input: &RunRootIsolationInput<'_>) -> RunRootIsolationDecision {
-    if matches!(
-        input.checkout_state,
-        RepoCheckoutState::Clean | RepoCheckoutState::Dirty
-    ) && input.pr_per_swarm
-        && input.current_branch.is_some()
-        && input.current_branch == input.base_branch
-    {
-        RunRootIsolationDecision::IsolateRunRoot
-    } else {
-        RunRootIsolationDecision::UseRepoRoot
+    match input.checkout_state {
+        RepoCheckoutState::NotGitRepo | RepoCheckoutState::UnbornHead => {
+            RunRootIsolationDecision::UseRepoRoot
+        }
+        RepoCheckoutState::Dirty => RunRootIsolationDecision::IsolateRunRoot,
+        RepoCheckoutState::Clean => {
+            if input.pr_per_swarm
+                && input.current_branch.is_some()
+                && input.current_branch == input.base_branch
+            {
+                RunRootIsolationDecision::IsolateRunRoot
+            } else {
+                RunRootIsolationDecision::UseRepoRoot
+            }
+        }
     }
 }
 
@@ -395,8 +524,68 @@ pub struct LaunchPreflightInput {
 ///   [`LaunchPreflightIssueKind::DirtyRoot`] blocker.
 /// - Regardless of `isolated_run_root`, every non-writable cache probe produces a
 ///   [`LaunchPreflightIssueKind::UnwritableBuildCache`] blocker.
-pub fn evaluate_launch_preflight(_input: &LaunchPreflightInput) -> Vec<LaunchPreflightIssue> {
-    Vec::new()
+pub fn evaluate_launch_preflight(input: &LaunchPreflightInput) -> Vec<LaunchPreflightIssue> {
+    let mut issues = Vec::new();
+    if !input.isolated_run_root {
+        let dirty: Vec<&str> = input
+            .dirty_paths
+            .iter()
+            .map(String::as_str)
+            .filter(|p| !p.trim().is_empty() && !is_swarm_internal_path(p))
+            .collect();
+        if let Some(&first) = dirty.first() {
+            let preview_limit = 20;
+            let preview = dirty
+                .iter()
+                .take(preview_limit)
+                .copied()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let extra = dirty.len().saturating_sub(preview_limit);
+            let detail = if extra > 0 {
+                format!(
+                    "dirty root checkout has {} uncommitted file(s) outside .swarm/: {preview} (+{extra} more); commit/stash them or run in an isolated run-root worktree",
+                    dirty.len()
+                )
+            } else {
+                format!(
+                    "dirty root checkout has {} uncommitted file(s) outside .swarm/: {preview}; commit/stash them or run in an isolated run-root worktree",
+                    dirty.len()
+                )
+            };
+            issues.push(LaunchPreflightIssue {
+                kind: LaunchPreflightIssueKind::DirtyRoot,
+                path: first.to_owned(),
+                detail,
+            });
+        }
+    }
+
+    for probe in &input.cache_probes {
+        if !probe.writable {
+            let detail = probe
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(
+                    || {
+                        format!(
+                            "configured build cache directory '{}' is not writable",
+                            probe.path
+                        )
+                    },
+                    ToOwned::to_owned,
+                );
+            issues.push(LaunchPreflightIssue {
+                kind: LaunchPreflightIssueKind::UnwritableBuildCache,
+                path: probe.path.clone(),
+                detail,
+            });
+        }
+    }
+
+    issues
 }
 
 /// Execution depth for `run_check` and jig verification scripts.

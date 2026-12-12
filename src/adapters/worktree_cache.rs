@@ -1,9 +1,16 @@
+use std::collections::HashSet;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use uuid::Uuid;
+
 use crate::adapters::config::{CacheConfig, ProjectConfig, load_or_detect_project_config};
-use crate::core::check_mode::LaunchPreflightIssue;
+use crate::core::check_mode::{
+    CacheWritabilityProbe, LaunchPreflightInput, LaunchPreflightIssue, LaunchPreflightIssueKind,
+    evaluate_launch_preflight,
+};
 
 /// Directories pre-warmed from the root repo into new git worktrees when git-ignored.
 pub const WARM_CACHE_PATHS: &[&str] = &[
@@ -247,17 +254,230 @@ pub fn apply_build_cache_env_tokio(
 ///    `SWARM_DERIVED_DATA_DIR`, `DERIVED_DATA_DIR`, and `extra_cache_dirs`) for real filesystem
 ///    writability without leaving any probe file behind.
 pub fn run_launch_preflight(
-    _repo_root: &Path,
-    _config: &ProjectConfig,
-    _isolated_run_root: bool,
-    _extra_cache_dirs: &[PathBuf],
+    repo_root: &Path,
+    config: &ProjectConfig,
+    isolated_run_root: bool,
+    extra_cache_dirs: &[PathBuf],
 ) -> Result<(), Vec<LaunchPreflightIssue>> {
-    Ok(())
+    let dirty_paths = if isolated_run_root {
+        Vec::new()
+    } else {
+        probe_git_dirty_paths(repo_root)
+    };
+
+    let candidate_dirs = collect_preflight_cache_dirs(repo_root, config, extra_cache_dirs);
+    let cache_probes: Vec<CacheWritabilityProbe> = candidate_dirs
+        .iter()
+        .map(|dir| probe_cache_dir_writable(dir))
+        .collect();
+
+    let issues = evaluate_launch_preflight(&LaunchPreflightInput {
+        isolated_run_root,
+        dirty_paths,
+        cache_probes,
+    });
+    if issues.is_empty() {
+        Ok(())
+    } else {
+        Err(issues)
+    }
 }
 
 /// Formats launch preflight issues into a concise, actionable error message for launch callers.
-pub fn format_launch_preflight_error(_issues: &[LaunchPreflightIssue]) -> String {
-    String::new()
+pub fn format_launch_preflight_error(issues: &[LaunchPreflightIssue]) -> String {
+    if issues.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::with_capacity(issues.len() + 1);
+    lines.push("Launch preflight failed:".to_owned());
+    for issue in issues {
+        let label = match issue.kind {
+            LaunchPreflightIssueKind::DirtyRoot => "dirty root checkout",
+            LaunchPreflightIssueKind::UnwritableBuildCache => "unwritable build cache",
+        };
+        lines.push(format!("- [{label}] {}: {}", issue.path, issue.detail));
+    }
+    lines.join("\n")
+}
+
+fn probe_git_dirty_paths(repo_root: &Path) -> Vec<String> {
+    let Ok(out) = Command::new("git")
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain=v2",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ])
+        .current_dir(repo_root)
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut files = Vec::new();
+    let mut tokens = stdout.split('\0');
+    while let Some(record) = tokens.next() {
+        if record.is_empty() || record.starts_with("# ") || record.starts_with("! ") {
+            continue;
+        }
+        if record.starts_with("1 ") {
+            if let Some(path) = record.splitn(9, ' ').nth(8)
+                && !path.is_empty()
+            {
+                files.push(path.to_owned());
+            }
+        } else if record.starts_with("2 ") {
+            if let Some(path) = record.splitn(10, ' ').nth(9)
+                && !path.is_empty()
+            {
+                files.push(path.to_owned());
+            }
+            let _orig_path = tokens.next();
+        } else if record.starts_with("u ") {
+            if let Some(path) = record.splitn(11, ' ').nth(10)
+                && !path.is_empty()
+            {
+                files.push(path.to_owned());
+            }
+        } else if let Some(path) = record.strip_prefix("? ")
+            && !path.is_empty()
+        {
+            files.push(path.to_owned());
+        }
+    }
+    files.sort();
+    files.dedup();
+    files
+}
+
+fn collect_preflight_cache_dirs(
+    repo_root: &Path,
+    config: &ProjectConfig,
+    extra_cache_dirs: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_unique = |raw: PathBuf| {
+        let resolved = if raw.is_absolute() {
+            raw
+        } else {
+            repo_root.join(raw)
+        };
+        if seen.insert(resolved.clone()) {
+            out.push(resolved);
+        }
+    };
+
+    if let Some(dir) = &config.cache.cargo_target_dir
+        && !dir.as_os_str().is_empty()
+    {
+        push_unique(dir.clone());
+    }
+    for var in [
+        "SWARM_CARGO_TARGET_DIR",
+        "CARGO_TARGET_DIR",
+        "SWARM_DERIVED_DATA_DIR",
+        "DERIVED_DATA_DIR",
+    ] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                push_unique(PathBuf::from(trimmed));
+            }
+        }
+    }
+    for dir in extra_cache_dirs {
+        if !dir.as_os_str().is_empty() {
+            push_unique(dir.clone());
+        }
+    }
+    out
+}
+
+fn probe_cache_dir_writable(path: &Path) -> CacheWritabilityProbe {
+    let display = path.display().to_string();
+    let probe_dir = match fs::metadata(path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                path.to_path_buf()
+            } else {
+                return CacheWritabilityProbe {
+                    path: display,
+                    writable: false,
+                    error: Some("path exists and is not a directory".to_owned()),
+                };
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let Some(existing_ancestor) = path.ancestors().skip(1).find(|anc| anc.exists()) else {
+                return CacheWritabilityProbe {
+                    path: display,
+                    writable: false,
+                    error: Some("no existing parent directory found".to_owned()),
+                };
+            };
+            match fs::metadata(existing_ancestor) {
+                Ok(meta) if meta.is_dir() => existing_ancestor.to_path_buf(),
+                Ok(_) => {
+                    return CacheWritabilityProbe {
+                        path: display,
+                        writable: false,
+                        error: Some(format!(
+                            "parent path '{}' exists and is not a directory",
+                            existing_ancestor.display()
+                        )),
+                    };
+                }
+                Err(anc_err) => {
+                    return CacheWritabilityProbe {
+                        path: display,
+                        writable: false,
+                        error: Some(format!(
+                            "cannot stat parent '{}': {anc_err}",
+                            existing_ancestor.display()
+                        )),
+                    };
+                }
+            }
+        }
+        Err(err) => {
+            return CacheWritabilityProbe {
+                path: display,
+                writable: false,
+                error: Some(format!("cannot access build cache path: {err}")),
+            };
+        }
+    };
+
+    let probe_file = probe_dir.join(format!(
+        ".swarm-preflight-probe-{}-{}",
+        std::process::id(),
+        Uuid::new_v4().simple()
+    ));
+    let write_res = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe_file)
+        .and_then(|mut f| f.write_all(b"ok"));
+    let _ = fs::remove_file(&probe_file);
+
+    match write_res {
+        Ok(()) => CacheWritabilityProbe {
+            path: display,
+            writable: true,
+            error: None,
+        },
+        Err(err) => CacheWritabilityProbe {
+            path: display,
+            writable: false,
+            error: Some(format!("build cache directory is not writable: {err}")),
+        },
+    }
 }
 
 fn warm_single_cache(

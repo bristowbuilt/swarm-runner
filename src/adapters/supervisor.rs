@@ -91,6 +91,20 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
     pub async fn run(&self, opts: RunOptions) -> Result<RunSummary, BrokerError> {
         let abs_target = crate::adapters::platform::canonicalize(&opts.target)
             .unwrap_or_else(|_| opts.target.clone());
+        let project_cfg =
+            crate::adapters::config::load_or_detect_project_config(&abs_target).unwrap_or_default();
+        if let Err(issues) = crate::adapters::worktree_cache::run_launch_preflight(
+            &abs_target,
+            &project_cfg,
+            false,
+            &[],
+        ) {
+            return Err(BrokerError::Core(
+                crate::core::error::CoreError::InvalidConfig(
+                    crate::adapters::worktree_cache::format_launch_preflight_error(&issues),
+                ),
+            ));
+        }
         let abs_run_dir = if opts.run_dir.is_absolute() {
             opts.run_dir.clone()
         } else {
