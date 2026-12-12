@@ -40,6 +40,7 @@ use crate::core::remote_auth::{DEFAULT_PAIR_TTL_SECS, is_loopback_ip};
 mod bind;
 mod check;
 pub mod gc;
+pub mod pr_babysit;
 pub mod stop;
 use crate::core::types::{MemberName, ProofTier, RoleId, Seq, WorkflowMode};
 use crate::core::visual_qa::VisualQaStatus;
@@ -90,6 +91,21 @@ pub enum Commands {
         port: u16,
         #[arg(long, default_value_t = 180)]
         watchdog_secs: u64,
+        /// Open a pull request automatically when the swarm completes.
+        #[arg(long)]
+        open_pr: bool,
+        /// Target base branch for the opened pull request (defaults to repo binding or `main`).
+        #[arg(long)]
+        pr_base: Option<String>,
+        /// Explicitly enable built-in PR babysitting (enabled by default whenever `--open-pr` is set).
+        #[arg(long, conflicts_with = "no_babysit_pr")]
+        babysit_pr: bool,
+        /// Opt out of built-in PR babysitting even when `--open-pr` is set.
+        #[arg(long, conflicts_with = "babysit_pr")]
+        no_babysit_pr: bool,
+        /// Maximum autonomous fix rounds during PR babysitting (default: 3, max: 20).
+        #[arg(long)]
+        babysit_max_fix_rounds: Option<u32>,
     },
     /// Internal stdio-to-HTTP MCP bridge invoked by worker configs.
     McpStdio {
@@ -254,6 +270,8 @@ pub enum Commands {
     Gc(gc::GcArgs),
     /// Gracefully stop a running local `swarm-runner ui` Hub instance.
     Stop(stop::StopArgs),
+    /// Babysit an open Pull Request (CI checks, review threads, rebases, bounded fix rounds).
+    PrBabysit(pr_babysit::PrBabysitArgs),
     /// Manage the persistent macOS `LaunchAgent` daemon for `swarm-runner ui`.
     Service {
         #[command(subcommand)]
@@ -404,6 +422,7 @@ pub async fn run_cli(cli: Cli) -> ExitCode {
         } => cmd_resume(target, run_dir, driver, model, port, watchdog_secs).await,
         Commands::Service { action } => cmd_service(action).await,
         Commands::Stop(args) => stop::cmd_stop(&args).await,
+        Commands::PrBabysit(args) => pr_babysit::cmd_pr_babysit(&args).await,
         Commands::Gc(args) => gc::cmd_gc(&args),
     }
 }
@@ -424,6 +443,11 @@ async fn dispatch_run_cli(cli: Cli) -> ExitCode {
         model,
         port,
         watchdog_secs,
+        open_pr,
+        pr_base,
+        babysit_pr,
+        no_babysit_pr,
+        babysit_max_fix_rounds,
         ..
     } = cli.command
     else {
@@ -438,6 +462,13 @@ async fn dispatch_run_cli(cli: Cli) -> ExitCode {
         launch_overrides,
         port,
         watchdog_secs,
+        pr_babysit::RunPrOptions {
+            open_pr,
+            pr_base,
+            babysit_pr,
+            no_babysit_pr,
+            babysit_max_fix_rounds,
+        },
     )
     .await
 }
@@ -455,12 +486,24 @@ async fn cmd_run(
     launch_overrides: crate::core::jev::LaunchOverrides,
     port: u16,
     watchdog_secs: u64,
+    run_pr: pr_babysit::RunPrOptions,
 ) -> ExitCode {
+    if let Err(err) = crate::core::pr_babysit::resolve_cli_pr_babysit_plan(
+        run_pr.open_pr,
+        run_pr.babysit_pr,
+        run_pr.no_babysit_pr,
+        run_pr.babysit_max_fix_rounds,
+    ) {
+        eprintln!("error: invalid PR babysit options: {err}");
+        return ExitCode::from(2);
+    }
     let resolved_run_dir = run_dir.unwrap_or_else(|| {
         let short_id = &uuid::Uuid::new_v4().to_string()[..8];
         target.join(".swarm").join("runs").join(short_id)
     });
 
+    let target_for_pr = target.clone();
+    let goal_for_pr = goal.clone();
     let supervisor = SwarmSupervisor::new(Arc::new(MultiDriverExecutor::new()));
     let opts = RunOptions {
         target,
@@ -481,6 +524,10 @@ async fn cmd_run(
         Ok(summary) => {
             println!("swarm completed={}", summary.completed);
             println!("total_posts={}", summary.total_posts);
+            let final_text = summary
+                .final_post
+                .as_ref()
+                .map_or_else(String::new, |p| p.text.clone());
             if let Some(post) = summary.final_post {
                 println!("final_post ({}): {}", post.seq, post.text);
             }
@@ -488,6 +535,16 @@ async fn cmd_run(
                 println!("cleanup: {notice}");
             }
             if summary.completed {
+                if run_pr.open_pr || run_pr.babysit_pr {
+                    return run_post_completion_cli_pr(
+                        &resolved_run_dir,
+                        &target_for_pr,
+                        &goal_for_pr,
+                        &final_text,
+                        &run_pr,
+                    )
+                    .await;
+                }
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
@@ -495,6 +552,58 @@ async fn cmd_run(
         }
         Err(err) => {
             eprintln!("error: swarm run failed: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn run_post_completion_cli_pr(
+    resolved_run_dir: &Path,
+    target_for_pr: &Path,
+    goal_for_pr: &str,
+    final_text: &str,
+    run_pr: &pr_babysit::RunPrOptions,
+) -> ExitCode {
+    let run_id = resolved_run_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("cli-run")
+        .to_owned();
+    let hub_home = default_hub_home();
+    let (hub, repo_id) = match SwarmHub::open(hub_home, Arc::new(MultiDriverExecutor::new()))
+        .and_then(|hub| {
+            let hub = Arc::new(hub);
+            let reg = hub.register_repo(target_for_pr)?;
+            Ok((hub, reg.id))
+        }) {
+        Ok(pair) => pair,
+        Err(err) => {
+            eprintln!("error: failed to initialize hub for PR lifecycle: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    match pr_babysit::handle_post_run_pr_lifecycle(
+        &hub,
+        &repo_id,
+        &run_id,
+        goal_for_pr,
+        final_text,
+        run_pr,
+    )
+    .await
+    {
+        Ok(outcome) => {
+            if let Some(pr_num) = outcome.pr_number {
+                println!(
+                    "pr_opened=#{pr_num} babysit_mode={}",
+                    outcome.babysit_mode.as_str()
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: post-run PR lifecycle failed: {err}");
             ExitCode::from(1)
         }
     }

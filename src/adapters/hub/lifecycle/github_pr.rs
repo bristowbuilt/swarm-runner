@@ -11,18 +11,23 @@ use tokio::time::timeout;
 use crate::adapters::drivers::TurnExecutor;
 use crate::adapters::git;
 use crate::adapters::github::{GitHubClient, GitHubError};
-use crate::adapters::hub::SwarmHub;
 use crate::adapters::hub::store::AdvisorStore;
 use crate::adapters::hub::types::HubEvent;
-use crate::adapters::integrations::{ResolvedGitHubToken, resolve_github_token_for_repo};
+use crate::adapters::hub::{HubError, SwarmHub};
+use crate::adapters::integrations::{
+    ResolvedGitHubToken, detect_github_origin, resolve_github_token_for_repo,
+};
 use crate::adapters::platform::background_tokio_command;
 use crate::adapters::secrets::redact_with_vault_secrets;
+use crate::core::error::CoreError;
 use crate::core::escalation::{PR_FALLBACK_BLOCKED_MARKER, PR_FALLBACK_PUSH_OPTION};
 use crate::core::github::{
     CreatePrInput, build_swarm_pr_body, build_swarm_pr_branch, validate_safe_branch_name,
 };
 use crate::core::github_scope::repo_github_token_secret_key;
-use crate::core::integrations::{ExternalIssueLink, GitHubRepoBinding, IntegrationProvider};
+use crate::core::integrations::{
+    ExternalIssueLink, GitHubRepoBinding, IntegrationProvider, PrBabysitMode,
+};
 use crate::core::policy::{
     FallbackPrContext, FallbackPrDecision, evaluate_fallback_pr_safety,
     format_local_base_merge_advice,
@@ -265,6 +270,118 @@ pub async fn push_and_open_pr_for_run<E: TurnExecutor + 'static>(
         },
     )
     .await
+}
+
+/// Metadata for a Pull Request opened by the CLI `swarm-runner run --open-pr` lifecycle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliOpenedPr {
+    pub pr_number: u64,
+    pub pr_url: Option<String>,
+    pub branch: String,
+    pub head_sha: String,
+}
+
+/// Pushes the run's swarm branch and opens (or reuses) a Pull Request for CLI `--open-pr`,
+/// honoring `pr_base_override` over the repository binding's default base branch and deferring
+/// babysitter registration to the caller's resolved CLI plan.
+pub async fn open_pr_for_cli_run<E: TurnExecutor + 'static>(
+    hub: &Arc<SwarmHub<E>>,
+    repo_id: &str,
+    run_id: &str,
+    title: &str,
+    summary: &str,
+    pr_base_override: Option<&str>,
+) -> Result<CliOpenedPr, HubError> {
+    let (repo, store) = hub.open_store(repo_id)?;
+    let repo_path = Path::new(&repo.path);
+    let binding = if let Some(saved) = store.get_repo_integrations()?.github {
+        saved
+    } else if let Some((owner, repo_name)) = detect_github_origin(repo_path) {
+        GitHubRepoBinding {
+            owner,
+            repo: repo_name,
+            auto_detected: true,
+            ..Default::default()
+        }
+    } else {
+        return Err(HubError::Core(CoreError::InvalidConfig(
+            "GitHub repository binding is not configured".to_owned(),
+        )));
+    };
+
+    let base = pr_base_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| effective_base_branch(&binding).to_owned(), str::to_owned);
+    let expected_branch = build_swarm_pr_branch(run_id, title);
+    let branch = resolve_pr_target_branch(repo_path, &expected_branch, &base).await;
+    if branch == base {
+        return Err(HubError::Core(CoreError::InvalidConfig(format!(
+            "resolved target branch `{branch}` matches base branch `{base}`"
+        ))));
+    }
+
+    let resolved = resolve_github_token_for_repo(hub.hub_home(), Some(repo_id))
+        .await
+        .ok_or_else(|| {
+            HubError::Core(CoreError::InvalidConfig(
+                "GitHub token is not configured".to_owned(),
+            ))
+        })?;
+
+    if !git::branch_exists(repo_path, &branch) {
+        let head_sha = git::head_sha(repo_path)
+            .map_err(|err| HubError::InvalidPath(format!("failed to resolve HEAD: {err}")))?;
+        if let Err(notice) = materialize_fallback_branch(
+            repo_path,
+            &branch,
+            Some(&head_sha),
+            hub.hub_home(),
+            &resolved.token,
+        ) {
+            return Err(HubError::InvalidPath(notice));
+        }
+    }
+
+    // Defer babysitter registration to the CLI lifecycle caller so CLI overrides
+    // (`--no-babysit-pr`, `--babysit-max-fix-rounds`, `auto_merge_enabled = false`) govern.
+    let mut pr_binding = binding.clone();
+    pr_binding.babysit_pr = PrBabysitMode::Off;
+
+    let branch_copy = branch.clone();
+    let outcome = push_and_create_pull_for_branch(
+        hub,
+        store,
+        PushPrParams {
+            repo_id,
+            repo_path,
+            run_id,
+            title,
+            summary,
+            branch,
+            base,
+            binding: &pr_binding,
+            resolved: &resolved,
+            include_local_base_merge_advice: false,
+        },
+    )
+    .await;
+
+    let Some(pr_number) = outcome.pr_number else {
+        return Err(HubError::InvalidPath(
+            outcome
+                .notice
+                .unwrap_or_else(|| "failed to open pull request".to_owned()),
+        ));
+    };
+    let head_sha = git::resolve_commit_sha(repo_path, &format!("refs/heads/{branch_copy}"))
+        .unwrap_or_default();
+    Ok(CliOpenedPr {
+        pr_number,
+        pr_url: outcome.pr_url,
+        branch: branch_copy,
+        head_sha,
+    })
 }
 
 struct PushPrParams<'a> {

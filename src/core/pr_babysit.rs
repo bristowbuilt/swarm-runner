@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::error::CoreError;
 use crate::core::github::{GitHubCheckRun, validate_safe_branch_name};
+use crate::core::jev::PrCommentDisposition;
 use crate::core::secrets::redact_text_with_secrets;
 
 /// Default bounded autonomous CI/review repair budget per PR (`3` rounds).
@@ -949,7 +950,11 @@ fn scrub_x_access_token(text: &str) -> String {
     let mut i = 0usize;
     while i < text.len() {
         let rest = &text[i..];
-        if rest.len() >= MARKER.len() && rest[..MARKER.len()].eq_ignore_ascii_case(MARKER) {
+        if rest
+            .as_bytes()
+            .get(..MARKER.len())
+            .is_some_and(|b| b.eq_ignore_ascii_case(MARKER.as_bytes()))
+        {
             out.push_str(&rest[..MARKER.len()]);
             let after = &rest[MARKER.len()..];
             if let Some(at_pos) = after.find('@') {
@@ -984,7 +989,10 @@ fn scrub_bearer_tokens(text: &str) -> String {
                 .is_none_or(|c| !c.is_ascii_alphanumeric());
         if at_word_boundary
             && rest.len() > MARKER.len()
-            && rest[..MARKER.len()].eq_ignore_ascii_case(MARKER)
+            && rest
+                .as_bytes()
+                .get(..MARKER.len())
+                .is_some_and(|b| b.eq_ignore_ascii_case(MARKER.as_bytes()))
         {
             let prefix = &rest[..MARKER.len()];
             let after = &rest[MARKER.len()..];
@@ -1706,5 +1714,260 @@ fn compute_recommended_action(
             emit_pr_ready(next, &obs.head_sha, baseline, events);
             BabysitAction::MarkReady
         }
+    }
+}
+
+/// Resolved PR-open and babysitting lifecycle plan derived from CLI `run` flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliPrBabysitPlan {
+    pub open_pr: bool,
+    pub mode: PrBabysitMode,
+    pub auto_merge_enabled: bool,
+    pub max_fix_rounds: u32,
+}
+
+/// Pure resolver for CLI PR-open and babysitting flags (`--open-pr`, `--babysit-pr`,
+/// `--no-babysit-pr`, `--babysit-max-fix-rounds`).
+///
+/// Defaults to safe watch+fix mode (`PrBabysitMode::UntilReady`, `auto_merge_enabled == false`)
+/// whenever a PR is opened or babysitting is enabled, preserves explicit `--no-babysit-pr`
+/// opt-out as `PrBabysitMode::Off`, never enables silent auto-merge, and rejects contradictory
+/// flags or out-of-range fix-round budgets.
+pub fn resolve_cli_pr_babysit_plan(
+    open_pr: bool,
+    babysit_pr: bool,
+    no_babysit_pr: bool,
+    max_fix_rounds: Option<u32>,
+) -> Result<CliPrBabysitPlan, CoreError> {
+    if babysit_pr && no_babysit_pr {
+        return Err(CoreError::InvalidConfig(
+            "cannot combine --babysit-pr and --no-babysit-pr".to_owned(),
+        ));
+    }
+    if let Some(rounds) = max_fix_rounds
+        && rounds > MAX_BABYSIT_FIX_ROUNDS
+    {
+        return Err(CoreError::InvalidConfig(format!(
+            "babysit_max_fix_rounds ({rounds}) exceeds maximum allowed ({MAX_BABYSIT_FIX_ROUNDS})"
+        )));
+    }
+
+    let mode = if no_babysit_pr {
+        PrBabysitMode::Off
+    } else if open_pr || babysit_pr {
+        PrBabysitMode::UntilReady
+    } else {
+        PrBabysitMode::Off
+    };
+
+    Ok(CliPrBabysitPlan {
+        open_pr,
+        mode,
+        auto_merge_enabled: false,
+        max_fix_rounds: max_fix_rounds.unwrap_or(DEFAULT_BABYSIT_MAX_FIX_ROUNDS),
+    })
+}
+
+/// Triage verdict for a single unresolved PR review thread, using T1's
+/// [`crate::core::jev::PrCommentDisposition`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrCommentTriageVerdict {
+    pub thread_id: String,
+    pub disposition: PrCommentDisposition,
+    pub confidence: f64,
+    pub locked: bool,
+    pub fallback_used: bool,
+}
+
+/// Result of applying confidence-gated PR-comment triage verdicts onto a `PrPollObservation`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrCommentTriageOutcome {
+    pub observation: PrPollObservation,
+    pub skipped_nit_thread_ids: Vec<String>,
+    pub human_answer_threads: Vec<String>,
+    pub actionable_thread_ids: Vec<String>,
+    pub fallback_thread_ids: Vec<String>,
+}
+
+/// Pure confidence-gated application of `PrCommentTriageVerdict`s onto a live `PrPollObservation`.
+///
+/// - Locked verdicts (`!fallback_used && locked && confidence >= confidence_threshold`):
+///   - `NonBlockingNit` / `Resolved`: marks the matching unresolved thread resolved so it does not
+///     trigger a needless fix round, and records its id in `skipped_nit_thread_ids`.
+///   - `ActionableFix`: keeps the thread unresolved/blocking and records its id in
+///     `actionable_thread_ids`.
+///   - `NeedsHumanAnswer`: records its id in `human_answer_threads` for clean escalation.
+/// - Borderline (`confidence < confidence_threshold` or `!locked`) or `fallback_used == true`
+///   verdicts NEVER suppress a thread: the thread remains untouched so deterministic
+///   `classify_actor` / review-gate rules govern, and its id is recorded in `fallback_thread_ids`.
+pub fn apply_comment_triage_to_observation(
+    obs: &PrPollObservation,
+    verdicts: &[PrCommentTriageVerdict],
+    confidence_threshold: f64,
+) -> PrCommentTriageOutcome {
+    let mut observation = obs.clone();
+    let mut skipped_nit_thread_ids = Vec::new();
+    let mut human_answer_threads = Vec::new();
+    let mut actionable_thread_ids = Vec::new();
+    let mut fallback_thread_ids = Vec::new();
+
+    let threshold_valid =
+        confidence_threshold.is_finite() && (0.0..=1.0).contains(&confidence_threshold);
+
+    for verdict in verdicts {
+        let confidence_valid =
+            verdict.confidence.is_finite() && (0.0..=1.0).contains(&verdict.confidence);
+        let is_effective_lock = !verdict.fallback_used
+            && verdict.locked
+            && threshold_valid
+            && confidence_valid
+            && verdict.confidence >= confidence_threshold;
+
+        if is_effective_lock {
+            match verdict.disposition {
+                PrCommentDisposition::NonBlockingNit | PrCommentDisposition::Resolved => {
+                    for thread in &mut observation.review_threads {
+                        if !thread.is_resolved && thread.id == verdict.thread_id {
+                            thread.is_resolved = true;
+                        }
+                    }
+                    if !skipped_nit_thread_ids.contains(&verdict.thread_id) {
+                        skipped_nit_thread_ids.push(verdict.thread_id.clone());
+                    }
+                }
+                PrCommentDisposition::ActionableFix => {
+                    if !actionable_thread_ids.contains(&verdict.thread_id) {
+                        actionable_thread_ids.push(verdict.thread_id.clone());
+                    }
+                }
+                PrCommentDisposition::NeedsHumanAnswer => {
+                    if !human_answer_threads.contains(&verdict.thread_id) {
+                        human_answer_threads.push(verdict.thread_id.clone());
+                    }
+                }
+            }
+        } else if !fallback_thread_ids.contains(&verdict.thread_id) {
+            fallback_thread_ids.push(verdict.thread_id.clone());
+        }
+    }
+
+    PrCommentTriageOutcome {
+        observation,
+        skipped_nit_thread_ids,
+        human_answer_threads,
+        actionable_thread_ids,
+        fallback_thread_ids,
+    }
+}
+
+fn disposition_cache_token(disposition: PrCommentDisposition) -> &'static str {
+    match disposition {
+        PrCommentDisposition::ActionableFix => "actionable_fix",
+        PrCommentDisposition::NeedsHumanAnswer => "needs_human_answer",
+        PrCommentDisposition::NonBlockingNit => "non_blocking_nit",
+        PrCommentDisposition::Resolved => "resolved",
+    }
+}
+
+/// Deterministic 128-bit FNV-1a fingerprint of a review thread's content so cached Jev
+/// triage verdicts survive cold reopen while any new or edited comment on the same thread
+/// invalidates the earlier cached verdict.
+pub fn pr_thread_triage_fingerprint(thread: &PrReviewThread) -> String {
+    const FNV_OFFSET_BASIS_128: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const FNV_PRIME_128: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+
+    fn update(mut h: u128, bytes: &[u8]) -> u128 {
+        for &b in bytes {
+            h ^= u128::from(b);
+            h = h.wrapping_mul(FNV_PRIME_128);
+        }
+        h ^= 0xff;
+        h.wrapping_mul(FNV_PRIME_128)
+    }
+
+    let mut hash = FNV_OFFSET_BASIS_128;
+    hash = update(hash, thread.author.trim().as_bytes());
+    hash = update(hash, thread.path.as_deref().unwrap_or("").as_bytes());
+    let line_str = thread.line.map_or_else(String::new, |l| l.to_string());
+    hash = update(hash, line_str.as_bytes());
+    hash = update(hash, thread.body.as_bytes());
+    format!("{hash:032x}")
+}
+
+/// Encodes a persisted `state.reported_keys` cache entry for a locked Jev thread disposition.
+pub fn encode_cached_triage_key(
+    head_sha: &str,
+    thread: &PrReviewThread,
+    disposition: PrCommentDisposition,
+) -> String {
+    let fp = pr_thread_triage_fingerprint(thread);
+    format!(
+        "jev_triage_v1:{}:{}:{fp}:{}",
+        head_sha.trim(),
+        thread.id.trim(),
+        disposition_cache_token(disposition)
+    )
+}
+
+/// Looks up a previously locked Jev thread disposition from `state.reported_keys` for the exact
+/// `(head_sha, thread_id, content_fingerprint)` tuple.
+pub fn lookup_cached_triage_disposition(
+    reported_keys: &BTreeSet<String>,
+    head_sha: &str,
+    thread: &PrReviewThread,
+) -> Option<PrCommentDisposition> {
+    let fp = pr_thread_triage_fingerprint(thread);
+    let prefix = format!(
+        "jev_triage_v1:{}:{}:{fp}:",
+        head_sha.trim(),
+        thread.id.trim()
+    );
+    reported_keys.iter().find_map(|key| {
+        key.strip_prefix(&prefix)
+            .and_then(PrCommentDisposition::parse)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_outbound_pr_text_handles_multibyte_utf8_across_marker_boundaries() {
+        let input =
+            "Actually, this panics on empty slices — please fix! bearer sk-1234567890abcdef";
+        let scrubbed = sanitize_outbound_pr_text(input, &[]);
+        assert!(scrubbed.contains("empty slices — please fix!"));
+        assert!(!scrubbed.contains("sk-1234567890abcdef"));
+    }
+
+    #[test]
+    fn cached_triage_key_hits_for_same_body_and_invalidates_on_edit() {
+        let mut thread = PrReviewThread {
+            id: "rt-1".to_owned(),
+            is_resolved: false,
+            author: "alice".to_owned(),
+            path: Some("src/lib.rs".to_owned()),
+            line: Some(10),
+            body: "tiny nit".to_owned(),
+        };
+        let key = encode_cached_triage_key("abc123", &thread, PrCommentDisposition::NonBlockingNit);
+        let mut reported = BTreeSet::new();
+        reported.insert(key);
+
+        assert_eq!(
+            lookup_cached_triage_disposition(&reported, "abc123", &thread),
+            Some(PrCommentDisposition::NonBlockingNit)
+        );
+        assert_eq!(
+            lookup_cached_triage_disposition(&reported, "def456", &thread),
+            None
+        );
+
+        thread.body = "Actually this panics — please fix!".to_owned();
+        assert_eq!(
+            lookup_cached_triage_disposition(&reported, "abc123", &thread),
+            None
+        );
     }
 }

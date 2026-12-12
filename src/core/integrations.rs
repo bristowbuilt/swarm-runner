@@ -66,6 +66,10 @@ pub struct IntegrationAuthSummary {
     pub masked_hint: Option<String>,
 }
 
+fn default_babysit_pr_mode() -> PrBabysitMode {
+    PrBabysitMode::UntilReady
+}
+
 /// Per-repository GitHub binding and PR automation preferences.
 #[allow(
     clippy::struct_excessive_bools,
@@ -83,7 +87,7 @@ pub struct GitHubRepoBinding {
     pub base_branch: Option<String>,
     #[serde(default)]
     pub auto_detected: bool,
-    #[serde(default)]
+    #[serde(default = "default_babysit_pr_mode")]
     pub babysit_pr: PrBabysitMode,
     #[serde(default = "default_babysit_max_fix_rounds")]
     pub babysit_max_fix_rounds: u32,
@@ -102,7 +106,7 @@ impl Default for GitHubRepoBinding {
             draft_pr_default: false,
             base_branch: None,
             auto_detected: false,
-            babysit_pr: PrBabysitMode::Off,
+            babysit_pr: PrBabysitMode::UntilReady,
             babysit_max_fix_rounds: DEFAULT_BABYSIT_MAX_FIX_ROUNDS,
             babysit_auto_merge: false,
             babysit_merge_method: GitHubMergeMethod::Squash,

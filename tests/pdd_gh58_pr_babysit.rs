@@ -837,7 +837,8 @@ fn test_macroscope_gating_review_coderabbit_advisory_and_regular_comment_edit_su
 
 #[test]
 fn test_github_binding_babysit_safe_defaults_double_lock_and_validation() {
-    // Legacy persisted JSON without babysit_* fields must deserialize with safe opt-in defaults.
+    // Persisted JSON without babysit_* fields defaults to safe watch+fix (`UntilReady`)
+    // with `babysit_auto_merge == false`, while explicit `"off"` opts out cleanly.
     let legacy_json = r#"{
         "owner": "bristowbuilt",
         "repo": "swarm-runner",
@@ -847,7 +848,7 @@ fn test_github_binding_babysit_safe_defaults_double_lock_and_validation() {
         "auto_detected": false
     }"#;
     let binding: GitHubRepoBinding = serde_json::from_str(legacy_json).expect("legacy json");
-    assert_eq!(binding.babysit_pr, PrBabysitMode::Off);
+    assert_eq!(binding.babysit_pr, PrBabysitMode::UntilReady);
     assert_eq!(
         binding.babysit_max_fix_rounds,
         DEFAULT_BABYSIT_MAX_FIX_ROUNDS
