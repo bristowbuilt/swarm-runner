@@ -105,6 +105,8 @@ pub struct AddedWorker {
     pub auth_token: String,
     pub brief_seq: Seq,
     pub fork_from: Option<MemberName>,
+    #[serde(default)]
+    pub start_parked: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -719,6 +721,19 @@ impl SwarmBroker {
         params: AddWorkerParams,
         ticket: Option<&str>,
     ) -> Result<AddedWorker, BrokerError> {
+        self.add_worker_on_ticket_with_options(actor, params, ticket, false)
+    }
+
+    /// As [`Self::add_worker_on_ticket`], with optional `start_parked`: when `true`, registers the
+    /// worker directly in `MemberState::Waiting` with an informational `[fyi]` brief post so it
+    /// burns 0 idle turns and triggers 0 false stall findings until its first actionable `@mention`.
+    pub fn add_worker_on_ticket_with_options(
+        &self,
+        actor: &MemberName,
+        params: AddWorkerParams,
+        ticket: Option<&str>,
+        start_parked: bool,
+    ) -> Result<AddedWorker, BrokerError> {
         let worker_name = MemberName::parse_worker(&params.name)?;
         let mode = self.get_workflow_mode()?;
         self.authorize_add_on_ticket(actor, ticket, &worker_name, params.role, mode)?;
@@ -768,7 +783,7 @@ impl SwarmBroker {
                 guard.create_channel(ch, "", actor)?;
             }
             let head = guard.head_seq()?;
-            let record = MemberRecord {
+            let mut record = MemberRecord {
                 name: worker_name.clone(),
                 role: params.role,
                 parent: Some(actor.clone()),
@@ -776,8 +791,16 @@ impl SwarmBroker {
                 workspace_mode: workspace,
                 workspace_path: workspace_path.clone(),
                 channels: parsed_channels,
-                state: MemberState::Working,
-                wake_mode: WakeMode::Working,
+                state: if start_parked {
+                    MemberState::Waiting
+                } else {
+                    MemberState::Working
+                },
+                wake_mode: if start_parked {
+                    WakeMode::Mentions
+                } else {
+                    WakeMode::Working
+                },
                 wait_since: head,
                 last_read_seq: head,
                 last_post_seq: Seq::ZERO,
@@ -791,8 +814,14 @@ impl SwarmBroker {
             if let Some(sha) = &worker_base_sha {
                 guard.set_meta(&format!("base_sha:{}", worker_name.as_str()), sha)?;
             }
-            let brief_text = format!("@{} {}", worker_name, params.brief.trim());
-            let post = guard.append_post(&primary_channel, actor, &brief_text)?;
+            let post = Self::append_worker_brief_in(
+                &guard,
+                &primary_channel,
+                actor,
+                &mut record,
+                params.brief.trim(),
+                start_parked,
+            )?;
             (token, post)
         };
 
@@ -805,6 +834,7 @@ impl SwarmBroker {
             auth_token,
             brief_seq: brief_post.seq,
             fork_from,
+            start_parked,
         };
 
         let _ = self.events.send(BrokerEvent::PostCreated(brief_post));
@@ -812,6 +842,54 @@ impl SwarmBroker {
         self.notify.notify_waiters();
 
         Ok(added)
+    }
+
+    /// Appends the worker's spawn brief and, when `start_parked`, records its cursor past the
+    /// informational `[fyi]` brief and persists the deferred brief for its first woken turn.
+    fn append_worker_brief_in(
+        store: &BoardStore,
+        channel: &ChannelName,
+        actor: &MemberName,
+        record: &mut MemberRecord,
+        brief: &str,
+        start_parked: bool,
+    ) -> Result<BoardPost, BrokerError> {
+        let brief_text = if start_parked {
+            format!("[fyi] Added `@{}` (start_parked): {brief}", record.name)
+        } else {
+            format!("@{} {brief}", record.name)
+        };
+        let post = store.append_post(channel, actor, &brief_text)?;
+        if start_parked {
+            record.wait_since = post.seq;
+            record.last_read_seq = post.seq;
+            store.update_member(record)?;
+            let payload = serde_json::json!({
+                "brief_seq": post.seq.as_u64(),
+                "brief": brief,
+            });
+            store.set_meta(
+                &format!("parked_brief:{}", record.name.as_str()),
+                &payload.to_string(),
+            )?;
+        }
+        Ok(post)
+    }
+
+    /// Consumes and returns the deferred `(brief_seq, brief)` for a worker added with
+    /// `start_parked: true` so its first woken turn receives the owner goal and assignment brief.
+    pub(crate) fn take_parked_brief(&self, member: &MemberName) -> Option<(Seq, String)> {
+        let key = format!("parked_brief:{}", member.as_str());
+        let guard = self.lock_store().ok()?;
+        let raw = guard.get_meta(&key).ok()??;
+        if raw.trim().is_empty() {
+            return None;
+        }
+        let _ = guard.set_meta(&key, "");
+        let parsed: serde_json::Value = serde_json::from_str(&raw).ok()?;
+        let brief_seq = Seq(parsed.get("brief_seq")?.as_u64()?);
+        let brief = parsed.get("brief")?.as_str()?.to_owned();
+        Some((brief_seq, brief))
     }
 
     /// Enforces worktree isolation for builders/testers, provisions a `share`/`branch` worktree

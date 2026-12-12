@@ -1668,6 +1668,10 @@ impl SwarmBroker {
     /// backgrounded command or parking right after an `[fyi]` status post without `[done]` or an
     /// `@mention` handoff), so the supervisor can auto-continue it immediately instead of waiting
     /// 3–5 minutes for the stall watchdog.
+    ///
+    /// Role-aware: early-spawned verifiers (`reviewer`, `qa`, `visual-critic`, `formal-verifier`)
+    /// with no submitted PDD spec or peer `[done]` handoff to act on park cleanly (`None`) instead
+    /// of receiving false builder-style auto-continue nudges.
     pub(crate) fn diagnose_premature_park(
         &self,
         member: &MemberName,
@@ -1683,6 +1687,13 @@ impl SwarmBroker {
         let since = Seq(head.as_u64().saturating_sub(200));
         let posts = guard.read_posts(since, Some("*"), 200).ok()?;
 
+        let is_verifier = is_independent_qa_role(member_rec.role);
+        if is_verifier
+            && !Self::verifier_has_actionable_work(&guard, &member_rec, &posts).unwrap_or(false)
+        {
+            return None;
+        }
+
         let turn_posts: Vec<&BoardPost> = posts
             .iter()
             .filter(|p| p.seq > pre_turn_head_seq && &p.sender == member)
@@ -1694,7 +1705,7 @@ impl SwarmBroker {
             }
             let has_unanswered_assignment = posts.iter().rev().any(|p| {
                 !p.signals.is_stall()
-                    && !p.signals.is_done()
+                    && (is_verifier || !p.signals.is_done())
                     && !p.signals.informational
                     && member_rec.is_addressed_by(p)
                     && p.seq > member_rec.last_post_seq
@@ -1713,6 +1724,36 @@ impl SwarmBroker {
                 && !p.signals.mentions_all
         });
         all_progress_fyi.then_some(PrematureParkReason::ProgressFyiOnly)
+    }
+
+    /// Returns `true` when a verifier (`reviewer`, `qa`, `visual-critic`, `formal-verifier`) has
+    /// actionable verification work to act on: at least one submitted PDD spec, or a peer `[done]`
+    /// handoff post (excluding coordinator and read-only scouts) visible to this verifier.
+    fn verifier_has_actionable_work(
+        store: &BoardStore,
+        member: &MemberRecord,
+        posts: &[BoardPost],
+    ) -> Result<bool, crate::adapters::store::StoreError> {
+        if !store.list_pdd_specs()?.is_empty() {
+            return Ok(true);
+        }
+        let scoped_to_ticket_channel = member.channels.iter().any(|ch| !ch.is_main());
+        for post in posts.iter().rev() {
+            if !post.signals.is_done() || post.sender == member.name || post.sender.is_coordinator()
+            {
+                continue;
+            }
+            if scoped_to_ticket_channel
+                && !(member.sees_channel(&post.channel) || member.is_addressed_by(post))
+            {
+                continue;
+            }
+            let sender_role = store.get_member(&post.sender)?.map(|m| m.role);
+            if sender_role != Some(RoleId::Scout) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -2362,6 +2403,90 @@ mod gate_cache_tests {
                 .any(|b| b.code == "formal_verification_required"),
             "removing uncommitted .swarm/formal file must immediately clear formal_verification_required: {:?}",
             gate_clean_again.blockers
+        );
+    }
+
+    #[test]
+    fn role_aware_premature_park_ignores_scout_done_and_unrelated_ticket_channels() {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let run_dir = tmp.path().join("run");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        fs::create_dir_all(&run_dir).expect("mkdir run");
+        git_cmd(&repo, &["init", "-q"]);
+        git_cmd(&repo, &["config", "core.autocrlf", "false"]);
+        git_cmd(&repo, &["config", "core.eol", "lf"]);
+        fs::write(repo.join("lib.rs"), "pub fn v() -> u32 { 1 }\n").expect("write lib.rs");
+        git_cmd(&repo, &["add", "."]);
+        git_cmd(&repo, &["commit", "-q", "-m", "initial"]);
+
+        let (broker, _) = SwarmBroker::open_in_memory(repo, run_dir).expect("open_in_memory");
+        broker
+            .set_inherit_workspace_consent(true)
+            .expect("inherit consent");
+        let coord = MemberName::coordinator();
+        let add = |name: &str, role: RoleId, ch: &str| {
+            broker
+                .add_worker(
+                    &coord,
+                    AddWorkerParams {
+                        name: name.to_owned(),
+                        role,
+                        brief: format!("Assignment for {name}"),
+                        model: None,
+                        workspace: WorkspaceMode::Inherit,
+                        channels: vec![ch.to_owned()],
+                        fork: None,
+                        owned_paths: Vec::new(),
+                    },
+                )
+                .expect("add worker")
+                .name
+        };
+
+        let scout = add("scout-1", RoleId::Scout, "main");
+        let builder_t1 = add("builder-t1", RoleId::Builder, "t1-alpha");
+        let rev_t2 = add("rev-t2", RoleId::Reviewer, "t2-beta");
+
+        // A scout `[done]` and an unrelated `#t1-alpha` builder `[done]` must NOT trigger a false
+        // premature-park continuation on `#t2-beta`'s reviewer.
+        broker
+            .post_message(&scout, Some("main"), "@coordinator [done] mapped files")
+            .expect("scout done");
+        broker
+            .post_message(
+                &builder_t1,
+                Some("t1-alpha"),
+                "@coordinator [done] T1 built",
+            )
+            .expect("builder-t1 done");
+
+        let before = broker.latest_seq().expect("latest seq");
+        broker
+            .post_message(&rev_t2, Some("t2-beta"), "[fyi] standing by for T2")
+            .expect("rev-t2 fyi");
+        assert_eq!(
+            broker.diagnose_premature_park(&rev_t2, before, true),
+            None,
+            "scout [done] and unrelated ticket channel [done] must not wake T2 reviewer"
+        );
+
+        // Once a builder posts `[done]` on `#t2-beta`, a progress-only `[fyi]` park DOES trigger.
+        let builder_t2 = add("builder-t2", RoleId::Builder, "t2-beta");
+        broker
+            .post_message(
+                &builder_t2,
+                Some("t2-beta"),
+                "@rev-t2 [done] T2 ready for review",
+            )
+            .expect("builder-t2 done");
+        let before_review = broker.latest_seq().expect("latest seq");
+        broker
+            .post_message(&rev_t2, Some("t2-beta"), "[fyi] starting review")
+            .expect("rev-t2 fyi");
+        assert_eq!(
+            broker.diagnose_premature_park(&rev_t2, before_review, true),
+            Some(super::PrematureParkReason::ProgressFyiOnly)
         );
     }
 }
