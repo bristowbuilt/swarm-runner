@@ -10,14 +10,15 @@
 //!   header and Craft playbook routing (excluding `## Craft playbooks` under `quick_fix` even on
 //!   `proof_tier = standard|formal`), and rejects unknown modes with exit code `1` and stderr
 //!   diagnostics.
-//! - `INV-VP2`: `.swarm/verify/swarm-runner-verification/ctl` executes Features `01`, `02`, and `06`
-//!   against a prebuilt `SWARM_RUNNER_BIN` with **0** nested `cargo` / `cargo test --lib` spawns
-//!   (proven via a poisoned `cargo` shim prepended to `PATH`), passes `doctor` and all selected
-//!   features, and tears down cleanly with `lingeringProcesses == 0`.
+//! - `INV-VP2`: `.swarm/verify/swarm-runner-verification/ctl` executes Features `01`, `02`, `03`,
+//!   `05`, and `06` against a prebuilt `SWARM_RUNNER_BIN` with **0** nested `cargo` / `cargo test
+//!   --lib` spawns (proven via a poisoned `cargo` shim prepended to `PATH`), passes `doctor` and
+//!   all selected features, and tears down cleanly with `lingeringProcesses == 0`.
 //! - `INV-VP3`: Feature `04` of `.swarm/verify/swarm-runner-verification/ctl` launches independent
 //!   TLC `run_formal_check` calls concurrently (proven via a bounded-timeout synchronization barrier
 //!   across distinct falsification specs in a mock `JAVA` executable, asserting peak simultaneous
-//!   distinct checks `>= 2` with zero timing-threshold flakiness and 0 nested `cargo` spawns).
+//!   distinct checks `>= 2` with zero timing-threshold flakiness, **0** nested `cargo` spawns, and
+//!   clean teardown `lingeringProcesses == 0`), completing all 6 features (`01..06`) across VP2 + VP3.
 //! - `INV-VP4`: Deterministic broker auto-execution of discovered `.swarm/verify/*/ctl` packs on
 //!   terminal `[done]` (`SwarmBroker::post_message_with_gate` and live `SwarmSupervisor` over MCP):
 //!   - Runs all missing/stale packs at **$0 extra `@qa` LLM turns** (`0` `RoleId::Qa` members /
@@ -28,9 +29,16 @@
 //!     advances and marks the pack obligation `Stale`.
 //!   - Fails closed on any dishonesty (`doctor` exit non-zero, `verify` exit non-zero,
 //!     `leaked_processes > 0`, `git_clean == false`), unconditionally runs `down`, records the
-//!     failing `ProofKind::VerificationPack`, and surfaces exact pack failure details in the error.
-//!   - Never invokes packs when another non-pack blocker is active, when `ProofTier::Fast` or
-//!     `WorkflowMode::QuickFix` exempts packs, or when `override_gate_reason` is explicitly supplied.
+//!     failing `ProofKind::VerificationPack`, and surfaces exact pack failure diagnostics (including
+//!     the failing step's stderr / failing feature detail) in the error.
+//!   - Never invokes packs when another non-pack blocker is active, when terminal `[done]` is
+//!     posted under `ProofTier::Fast` or `WorkflowMode::QuickFix`, or when `override_gate_reason`
+//!     is explicitly supplied.
+//! - `INV-VP5`: Coordinator prompt (`packs/roles/coordinator.md`, Tier-3 embedded `PacksLoader` +
+//!   live `render-prompt`) and Batch campaign goal (`src/core/campaign.rs` `compose_campaign_goal`
+//!   / `validate_and_build_campaign`) eliminate routine `@qa` spawns for deterministic verification
+//!   packs, stating line-by-line that the broker auto-executes deterministic packs at `[done]` and
+//!   reserving `@qa` for pack failures or exploratory/UI QA.
 
 #![allow(
     clippy::unwrap_used,
@@ -40,20 +48,22 @@
     reason = "PDD proof suite assertions use expect/unwrap/panic for counterexample diagnostics"
 )]
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 use tempfile::TempDir;
 
+use swarm_runner::adapters::packs_loader::PacksLoader;
+use swarm_runner::core::advisor::{BriefProposal, BriefStatus};
+use swarm_runner::core::campaign::{compose_campaign_goal, validate_and_build_campaign};
 use swarm_runner::core::packs::principle_names_for_role;
 use swarm_runner::core::types::{ProofTier, RoleId, WorkflowMode};
 use swarm_runner::core::verify_pack::{VerificationPackRun, evaluate_pack_runs};
 
-#[cfg(unix)]
-use std::path::PathBuf;
 #[cfg(unix)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(unix)]
@@ -526,112 +536,14 @@ fn build_poison_cargo_env(tmp_dir: &Path) -> (PathBuf, String) {
 }
 
 #[cfg(unix)]
-#[test]
-fn inv_vp2_ctl_executes_without_nested_cargo_test_spawns() {
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let ctl = repo_root.join(".swarm/verify/swarm-runner-verification/ctl");
-    assert!(
-        ctl.is_file(),
-        "missing verification pack ctl at {}",
-        ctl.display()
-    );
-
-    let tmp = TempDir::new().expect("tempdir");
-    let state_dir = tmp.path().join("state");
-    let ev_dir = tmp.path().join("evidence");
-    let (cargo_log, poisoned_path) = build_poison_cargo_env(tmp.path());
-
-    let mut stack = CtlStackGuard::new(
-        ctl,
-        repo_root,
-        state_dir.clone(),
-        vec![("PATH".to_owned(), poisoned_path)],
-    );
-
-    let st_s = state_dir.to_str().expect("state utf8");
-    let ev_s = ev_dir.to_str().expect("ev utf8");
-
-    for step in [
-        &["up", "--state-dir", st_s][..],
-        &["seed", "--state-dir", st_s][..],
-        &["doctor", "--state-dir", st_s][..],
-    ] {
-        let out = stack.run(step);
-        assert!(
-            out.status.success(),
-            "ctl {step:?} failed: stdout={} stderr={}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
-
-    // Features 01, 02, and 06 previously shelled out to `cargo test --lib`.
-    // Every one of them MUST pass via live binary / live mcp-serve with 0 nested cargo spawns.
-    for feature_num in ["01", "02", "06"] {
-        let out = stack.run(&[
-            "verify",
-            feature_num,
-            "--state-dir",
-            st_s,
-            "--evidence-dir",
-            ev_s,
-        ]);
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        let spawned = fs::read_to_string(&cargo_log).unwrap_or_default();
-        assert!(
-            spawned.trim().is_empty(),
-            "ctl verify {feature_num} MUST spawn 0 nested cargo commands; observed:\n{spawned}\nstdout={stdout}"
-        );
-        assert!(
-            out.status.success(),
-            "ctl verify {feature_num} failed (exit {:?}): stdout={stdout} stderr={stderr}",
-            out.status.code()
-        );
-        let summary: Value = serde_json::from_str(stdout.trim()).expect("verify summary json");
-        assert_eq!(
-            summary["passed"],
-            json!(true),
-            "ctl verify {feature_num} summary.passed must be true: {stdout}"
-        );
-    }
-
-    stack.down_and_assert_clean();
-
-    let final_spawns = fs::read_to_string(&cargo_log).unwrap_or_default();
-    assert!(
-        final_spawns.trim().is_empty(),
-        "expected 0 total cargo spawns across up/seed/doctor/verify 01,02,06/down; got:\n{final_spawns}"
-    );
-}
-
-#[cfg(unix)]
-#[test]
-fn inv_vp3_ctl_feature04_runs_independent_tlc_checks_in_parallel() {
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let ctl = repo_root.join(".swarm/verify/swarm-runner-verification/ctl");
-    assert!(
-        ctl.is_file(),
-        "missing verification pack ctl at {}",
-        ctl.display()
-    );
-
-    let tmp = TempDir::new().expect("tempdir");
-    let state_dir = tmp.path().join("state");
-    let ev_dir = tmp.path().join("evidence");
-    let barrier_dir = tmp.path().join("tlc-barrier");
-    fs::create_dir_all(&barrier_dir).expect("mkdir barrier");
-
-    let (cargo_log, poisoned_path) = build_poison_cargo_env(tmp.path());
-
-    // Deterministic mock `tla2tools.jar`, mock `statechart`, and mock `java` with a
-    // bounded-timeout concurrency barrier across distinct falsification specs (`syntax`,
-    // `over500_broken`, `gate_broken`, `inline_broken`). Each tag corresponds to a DIFFERENT
-    // `run_formal_check` MCP call in Feature 04, so a single call can never satisfy peak >= 2.
-    let dummy_jar = tmp.path().join("tla2tools.jar");
+fn write_mock_formal_tools(
+    tmp_dir: &Path,
+    barrier_dir: Option<&Path>,
+) -> (PathBuf, PathBuf, PathBuf) {
+    let dummy_jar = tmp_dir.join("tla2tools.jar");
     write_file(&dummy_jar, "mock-tlc-jar\n");
 
-    let mock_statechart = tmp.path().join("mock-statechart");
+    let mock_statechart = tmp_dir.join("mock-statechart");
     let mock_statechart_src = r"#!/usr/bin/env node
 'use strict';
 const fs = require('node:fs');
@@ -677,14 +589,19 @@ process.exit(0);
 ";
     write_executable(&mock_statechart, mock_statechart_src);
 
-    let mock_java = tmp.path().join("mock-java");
+    let barrier_json = barrier_dir.map_or_else(
+        || "null".to_owned(),
+        |d| serde_json::to_string(d.to_str().expect("barrier utf8")).expect("json barrier path"),
+    );
+
+    let mock_java = tmp_dir.join("mock-java");
     let mock_java_src = format!(
         r#"#!/usr/bin/env node
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
 
-const BARRIER_DIR = {barrier_dir_json};
+const BARRIER_DIR = {barrier_json};
 const args = process.argv.slice(2);
 const tlaArg = [...args].reverse().find((a) => a.endsWith('.tla')) || '';
 const specText = tlaArg && fs.existsSync(tlaArg) ? fs.readFileSync(tlaArg, 'utf8') : '';
@@ -698,7 +615,7 @@ else if (specText.includes("Next == x' = x + 1") && !specText.includes('% 3')) t
 const sab = new Int32Array(new SharedArrayBuffer(4));
 const sleepMs = (ms) => Atomics.wait(sab, 0, 0, ms);
 
-if (tag) {{
+if (BARRIER_DIR && tag) {{
   const activeFile = path.join(BARRIER_DIR, `active.${{tag}}`);
   const peakFile = path.join(BARRIER_DIR, 'peak.txt');
   const releasedFile = path.join(BARRIER_DIR, 'released');
@@ -735,11 +652,126 @@ if (tag) {{
 }}
 process.stdout.write('Model checking completed. No error has been found.\n4 states generated, 3 distinct states found\n');
 process.exit(0);
-"#,
-        barrier_dir_json = serde_json::to_string(barrier_dir.to_str().expect("barrier utf8"))
-            .expect("json barrier path"),
+"#
     );
     write_executable(&mock_java, &mock_java_src);
+    (mock_java, dummy_jar, mock_statechart)
+}
+
+#[cfg(unix)]
+#[test]
+fn inv_vp2_ctl_executes_without_nested_cargo_test_spawns() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let ctl = repo_root.join(".swarm/verify/swarm-runner-verification/ctl");
+    assert!(
+        ctl.is_file(),
+        "missing verification pack ctl at {}",
+        ctl.display()
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let ev_dir = tmp.path().join("evidence");
+    let (cargo_log, poisoned_path) = build_poison_cargo_env(tmp.path());
+    let (mock_java, dummy_jar, mock_statechart) = write_mock_formal_tools(tmp.path(), None);
+
+    let mut stack = CtlStackGuard::new(
+        ctl,
+        repo_root,
+        state_dir.clone(),
+        vec![
+            ("PATH".to_owned(), poisoned_path),
+            ("JAVA".to_owned(), mock_java.display().to_string()),
+            ("TLA2TOOLS".to_owned(), dummy_jar.display().to_string()),
+            (
+                "STATECHART_BIN".to_owned(),
+                mock_statechart.display().to_string(),
+            ),
+        ],
+    );
+
+    let st_s = state_dir.to_str().expect("state utf8");
+    let ev_s = ev_dir.to_str().expect("ev utf8");
+
+    for step in [
+        &["up", "--state-dir", st_s][..],
+        &["seed", "--state-dir", st_s][..],
+        &["doctor", "--state-dir", st_s][..],
+    ] {
+        let out = stack.run(step);
+        assert!(
+            out.status.success(),
+            "ctl {step:?} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Features 01, 02, and 06 previously shelled out to `cargo test --lib`; Features 03 and 05 are
+    // also exercised here (Feature 04 is exercised in INV-VP3 with the concurrency barrier) so all
+    // 6 features (01..06) are proven to execute with 0 nested cargo spawns.
+    for feature_num in ["01", "02", "03", "05", "06"] {
+        let out = stack.run(&[
+            "verify",
+            feature_num,
+            "--state-dir",
+            st_s,
+            "--evidence-dir",
+            ev_s,
+        ]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let spawned = fs::read_to_string(&cargo_log).unwrap_or_default();
+        assert!(
+            spawned.trim().is_empty(),
+            "ctl verify {feature_num} MUST spawn 0 nested cargo commands; observed:\n{spawned}\nstdout={stdout}"
+        );
+        assert!(
+            out.status.success(),
+            "ctl verify {feature_num} failed (exit {:?}): stdout={stdout} stderr={stderr}",
+            out.status.code()
+        );
+        let summary: Value = serde_json::from_str(stdout.trim()).expect("verify summary json");
+        assert_eq!(
+            summary["passed"],
+            json!(true),
+            "ctl verify {feature_num} summary.passed must be true: {stdout}"
+        );
+    }
+
+    stack.down_and_assert_clean();
+
+    let final_spawns = fs::read_to_string(&cargo_log).unwrap_or_default();
+    assert!(
+        final_spawns.trim().is_empty(),
+        "expected 0 total cargo spawns across up/seed/doctor/verify 01,02,03,05,06/down; got:\n{final_spawns}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn inv_vp3_ctl_feature04_runs_independent_tlc_checks_in_parallel() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let ctl = repo_root.join(".swarm/verify/swarm-runner-verification/ctl");
+    assert!(
+        ctl.is_file(),
+        "missing verification pack ctl at {}",
+        ctl.display()
+    );
+
+    let tmp = TempDir::new().expect("tempdir");
+    let state_dir = tmp.path().join("state");
+    let ev_dir = tmp.path().join("evidence");
+    let barrier_dir = tmp.path().join("tlc-barrier");
+    fs::create_dir_all(&barrier_dir).expect("mkdir barrier");
+
+    let (cargo_log, poisoned_path) = build_poison_cargo_env(tmp.path());
+    // Deterministic mock `tla2tools.jar`, mock `statechart`, and mock `java` with a
+    // bounded-timeout concurrency barrier across distinct falsification specs (`syntax`,
+    // `over500_broken`, `gate_broken`, `inline_broken`). Each tag corresponds to a DIFFERENT
+    // `run_formal_check` MCP call in Feature 04, so a single call can never satisfy peak >= 2.
+    let (mock_java, dummy_jar, mock_statechart) =
+        write_mock_formal_tools(tmp.path(), Some(&barrier_dir));
 
     let mut stack = CtlStackGuard::new(
         ctl,
@@ -773,8 +805,8 @@ process.exit(0);
     }
 
     let verify04 = stack.run(&["verify", "04", "--state-dir", st_s, "--evidence-dir", ev_s]);
-    let stdout = String::from_utf8_lossy(&verify04.stdout);
-    let stderr = String::from_utf8_lossy(&verify04.stderr);
+    let stdout04 = String::from_utf8_lossy(&verify04.stdout);
+    let stderr04 = String::from_utf8_lossy(&verify04.stderr);
 
     stack.down_and_assert_clean();
 
@@ -785,14 +817,14 @@ process.exit(0);
     );
     assert!(
         verify04.status.success(),
-        "ctl verify 04 failed (exit {:?}): stdout={stdout} stderr={stderr}",
+        "ctl verify 04 failed (exit {:?}): stdout={stdout04} stderr={stderr04}",
         verify04.status.code()
     );
-    let summary: Value = serde_json::from_str(stdout.trim()).expect("verify 04 json");
+    let summary04: Value = serde_json::from_str(stdout04.trim()).expect("verify 04 json");
     assert_eq!(
-        summary["passed"],
+        summary04["passed"],
         json!(true),
-        "Feature 04 must pass: {stdout}"
+        "Feature 04 must pass: {stdout04}"
     );
 
     let peak: usize = fs::read_to_string(barrier_dir.join("peak.txt"))
@@ -1288,30 +1320,8 @@ fn inv_vp4_broker_auto_verify_fails_closed_with_exact_details_and_honesty() {
     // Now satisfy all non-pack gates on HEAD (still 0 @qa members).
     satisfy_non_pack_gates_on_head(&broker, &rev);
 
-    // Precondition guard 2: ProofTier::Fast and WorkflowMode::QuickFix never execute packs.
-    broker.set_proof_tier(ProofTier::Fast).expect("fast");
-    assert!(
-        broker
-            .evaluate_completion_gate(None)
-            .expect("fast gate")
-            .passed
-    );
-    broker.set_proof_tier(ProofTier::Standard).expect("std");
-    broker
-        .set_workflow_mode(WorkflowMode::QuickFix)
-        .expect("qf");
-    assert!(
-        broker
-            .evaluate_completion_gate(None)
-            .expect("qf gate")
-            .passed
-    );
-    broker
-        .set_workflow_mode(WorkflowMode::Standard)
-        .expect("std mode");
-    assert_eq!(count_lines(&run_count), 0);
-
-    // 1. doctor fails -> unconditional down, fails closed, records doctor_passed=false, surfaces detail.
+    // 1. doctor fails -> unconditional down, fails closed, records doctor_passed=false,
+    //    and surfaces the mock's exact stderr diagnostic ("doctor health probe failed").
     write_file(&mode_file, "doctor_fail");
     let _ = fs::remove_file(&down_marker);
     let doc_err = broker
@@ -1323,8 +1333,8 @@ fn inv_vp4_broker_auto_verify_fails_closed_with_exact_details_and_honesty() {
         "down must run unconditionally on doctor fail"
     );
     assert!(
-        doc_err.contains("honesty-pack") && doc_err.to_ascii_lowercase().contains("doctor"),
-        "doctor failure error must surface pack name and doctor failure detail: {doc_err}"
+        doc_err.contains("honesty-pack") && doc_err.contains("doctor health probe failed"),
+        "doctor failure error must surface pack name and exact stderr detail ('doctor health probe failed'): {doc_err}"
     );
     let last_run = broker
         .get_verification_ledger()
@@ -1334,7 +1344,8 @@ fn inv_vp4_broker_auto_verify_fails_closed_with_exact_details_and_honesty() {
         .expect("recorded pack run");
     assert!(!last_run.passed && !last_run.doctor_passed && last_run.teardown_clean);
 
-    // 2. verify fails -> unconditional down, fails closed, surfaces verify/feature failure detail.
+    // 2. verify fails -> unconditional down, fails closed, and surfaces the exact failing feature
+    //    or stderr detail ("auth-regression" or "expected 200 got 500").
     write_file(&mode_file, "verify_fail");
     let _ = fs::remove_file(&down_marker);
     let ver_err = broker
@@ -1345,13 +1356,10 @@ fn inv_vp4_broker_auto_verify_fails_closed_with_exact_details_and_honesty() {
         down_marker.is_file(),
         "down must run unconditionally on verify fail"
     );
-    let ver_low = ver_err.to_ascii_lowercase();
     assert!(
         ver_err.contains("honesty-pack")
-            && (ver_low.contains("verify")
-                || ver_low.contains("auth-regression")
-                || ver_low.contains("expected 200 got 500")),
-        "verify failure error must surface pack name and concrete verify/feature failure detail: {ver_err}"
+            && (ver_err.contains("auth-regression") || ver_err.contains("expected 200 got 500")),
+        "verify failure error must surface pack name and exact failure detail ('auth-regression' or 'expected 200 got 500'): {ver_err}"
     );
     let last_run = broker
         .get_verification_ledger()
@@ -1786,4 +1794,255 @@ async fn inv_vp4_supervisor_e2e_zero_qa_llm_turns_on_passing_pack() {
         pack_run.passed && pack_run.doctor_passed && pack_run.teardown_clean && pack_run.git_clean
     );
     assert_eq!(pack_run.leaked_processes, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn inv_vp4_fast_and_quickfix_done_never_auto_execute_packs() {
+    for (label, mode, tier) in [
+        ("fast-tier", WorkflowMode::Standard, ProofTier::Fast),
+        ("quick-fix", WorkflowMode::QuickFix, ProofTier::Standard),
+    ] {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let run_dir = tmp.path().join("run");
+        let mode_file = tmp.path().join("mode.txt");
+        let run_count = tmp.path().join("skip.runs");
+        let down_marker = tmp.path().join("skip.down");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        fs::create_dir_all(&run_dir).expect("mkdir run");
+        write_file(&mode_file, "ok");
+
+        write_file(&repo.join("README.md"), &format!("# {label}\n"));
+        write_file(
+            &repo.join(".swarm/project.toml"),
+            &format!(
+                "[project]\nname = \"{label}\"\nproof_tier = \"{}\"\njigs = []\n",
+                tier.as_str()
+            ),
+        );
+        git(&repo, &["init", "-q"]);
+        write_mock_pack_ctl(&repo, "skip-pack", &mode_file, &run_count, &down_marker);
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "init with skip-pack"]);
+
+        let (broker, _) = SwarmBroker::open_in_memory_with_models_config(
+            repo.clone(),
+            run_dir,
+            ModelsConfig::default(),
+        )
+        .expect("broker");
+        broker.set_workflow_mode(mode).expect("mode");
+        broker.set_proof_tier(tier).expect("tier");
+
+        let coord = MemberName::coordinator();
+        broker
+            .add_worker(
+                &coord,
+                AddWorkerParams {
+                    name: "rev-1".to_owned(),
+                    role: RoleId::Reviewer,
+                    brief: "Review".to_owned(),
+                    model: None,
+                    workspace: WorkspaceMode::Inherit,
+                    channels: vec!["main".to_owned()],
+                    fork: None,
+                    owned_paths: Vec::new(),
+                },
+            )
+            .expect("add reviewer");
+        let rev = member("rev-1");
+        broker.run_checks(&rev, None, true, None).expect("check");
+        broker
+            .record_signoff_with_proofs(
+                &rev,
+                None,
+                true,
+                true,
+                "Approved",
+                "checked",
+                vec!["run_check".to_owned()],
+                vec![],
+            )
+            .expect("whole-run signoff");
+
+        let done = broker
+            .post_message_with_gate(
+                &coord,
+                Some("main"),
+                &format!("[done] Shipped under {label}"),
+                None,
+            )
+            .unwrap_or_else(|e| panic!("terminal [done] under {label} must succeed: {e}"));
+        assert!(done.signals.is_done(), "{label}: expected [done] post");
+        assert_eq!(
+            count_lines(&run_count),
+            0,
+            "{label}: terminal [done] must NOT auto-execute verification packs (ran {} time(s))",
+            count_lines(&run_count)
+        );
+    }
+}
+
+// ============================================================================
+// INV-VP5: Coordinator prompt & campaign goal eliminate routine `@qa` spawns
+// ============================================================================
+
+fn line_mentions_broker_auto_packs_at_done(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    low.contains("broker")
+        && (low.contains("pack") || low.contains(".swarm/verify"))
+        && (low.contains("auto")
+            || low.contains("deterministic")
+            || low.contains("runs")
+            || low.contains("executes"))
+        && low.contains("[done]")
+}
+
+fn line_reserves_qa_for_failure_or_exploratory_ui(line: &str) -> bool {
+    let low = line.to_ascii_lowercase();
+    low.contains("@qa")
+        && (low.contains("fail") || low.contains("failure"))
+        && (low.contains("exploratory") || low.contains("ui") || low.contains("visual"))
+        && (low.contains("only")
+            || low.contains("reserve")
+            || low.contains("when")
+            || low.contains("if ")
+            || low.contains("unless")
+            || low.contains("do not")
+            || low.contains("never"))
+}
+
+#[test]
+fn inv_vp5_coordinator_prompt_and_campaign_goal_eliminate_routine_qa_spawn() {
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let on_disk_path = repo_root.join("packs/roles/coordinator.md");
+    let on_disk = fs::read_to_string(&on_disk_path)
+        .unwrap_or_else(|e| panic!("read {}: {e}", on_disk_path.display()));
+
+    let tmp = TempDir::new().expect("tempdir");
+    let empty_packs = tmp.path().join("empty-packs");
+    let fake_repo = tmp.path().join("repo-standard");
+    fs::create_dir_all(&empty_packs).expect("mkdir empty-packs");
+    write_file(
+        &fake_repo.join(".swarm/project.toml"),
+        "[project]\nproof_tier = \"standard\"\njigs = []\n",
+    );
+
+    // (a) Tier-3 embedded `PacksLoader::load_role_persona(Coordinator)` equals on-disk
+    // `packs/roles/coordinator.md`, and live `render-prompt --role coordinator` embeds it.
+    let loader = PacksLoader::new(empty_packs.clone());
+    let embedded = loader.load_role_persona(&fake_repo, RoleId::Coordinator);
+    assert_eq!(
+        embedded, on_disk,
+        "Tier-3 embedded coordinator persona must match packs/roles/coordinator.md"
+    );
+
+    let rendered_out = run_render_prompt(&fake_repo, &empty_packs, "coordinator", None);
+    assert!(
+        rendered_out.status.success(),
+        "render-prompt --role coordinator failed: {}",
+        String::from_utf8_lossy(&rendered_out.stderr)
+    );
+    let rendered = String::from_utf8(rendered_out.stdout).expect("utf8");
+    assert!(
+        rendered.contains(embedded.trim()),
+        "live render-prompt output must contain the embedded coordinator persona"
+    );
+
+    // Line-by-line checks on the coordinator persona:
+    // 1. No line pairs `@qa` with `run_verification_pack` or `.swarm/verify`.
+    for (idx, line) in embedded.lines().enumerate() {
+        let low = line.to_ascii_lowercase();
+        let pairs_qa_with_pack = low.contains("@qa")
+            && (low.contains("run_verification_pack") || low.contains(".swarm/verify"));
+        assert!(
+            !pairs_qa_with_pack,
+            "coordinator.md line {} must NOT pair `@qa` with `run_verification_pack` or `.swarm/verify`: {line}",
+            idx + 1
+        );
+    }
+
+    // 2. Some line states the broker runs deterministic packs at `[done]` AND reserves `@qa` for
+    //    pack failures or exploratory/UI QA.
+    let has_broker_and_qa_reserve_line = embedded.lines().any(|line| {
+        line_mentions_broker_auto_packs_at_done(line)
+            && line_reserves_qa_for_failure_or_exploratory_ui(line)
+    });
+    assert!(
+        has_broker_and_qa_reserve_line,
+        "coordinator.md must have a line stating the broker deterministically runs packs at `[done]` and that `@qa` is reserved for pack failures or exploratory/UI QA"
+    );
+
+    // (b) `src/core/campaign.rs` (`validate_and_build_campaign` / `compose_campaign_goal`):
+    let mk_brief = |id: &str, title: &str, goal: &str| BriefProposal {
+        id: id.to_owned(),
+        title: title.to_owned(),
+        goal: goal.to_owned(),
+        locked_decisions: vec!["Keep verification honest".to_owned()],
+        proof_tier: ProofTier::Standard,
+        workflow_mode: WorkflowMode::Standard,
+        benchmark_required: false,
+        status: BriefStatus::Pending,
+        launched_run_id: None,
+        created_at_utc: "2026-12-11T00:00:00Z".to_owned(),
+    };
+
+    let solo = validate_and_build_campaign(
+        &[mk_brief("b1", "Solo Ticket", "Implement solo feature.")],
+        None,
+        &BTreeMap::new(),
+    )
+    .expect("valid solo campaign");
+    let solo_goal = compose_campaign_goal(&solo.title, &solo.tickets);
+    assert_eq!(solo.composed_goal, solo_goal);
+    assert!(
+        !solo_goal.contains("@qa"),
+        "solo campaign goal must not spawn @qa: {solo_goal}"
+    );
+
+    let batch = validate_and_build_campaign(
+        &[
+            mk_brief("b1", "Core Logic", "Implement core logic."),
+            mk_brief("b2", "CLI Wiring", "Wire CLI command."),
+        ],
+        Some("Two-Ticket Batch"),
+        &BTreeMap::new(),
+    )
+    .expect("valid batch campaign");
+    let batch_goal = compose_campaign_goal(&batch.title, &batch.tickets);
+    assert_eq!(batch.composed_goal, batch_goal);
+
+    // Line-by-line checks on the batch campaign goal:
+    for (idx, line) in batch_goal.lines().enumerate() {
+        let normalized = line.replace('`', "").to_ascii_lowercase();
+        let compact: String = normalized.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            !compact.contains("@reviewer + @qa")
+                && !compact.contains("@reviewer+@qa")
+                && !compact.contains("@qa + @reviewer"),
+            "campaign goal line {} must NOT unconditionally pair `@reviewer` + `@qa`: {line}",
+            idx + 1
+        );
+        if normalized.contains("@qa") {
+            assert!(
+                !(normalized.contains("run_verification_pack")
+                    || normalized.contains(".swarm/verify")),
+                "campaign goal line {} must NOT pair `@qa` with `run_verification_pack` or `.swarm/verify`: {line}",
+                idx + 1
+            );
+            assert!(
+                line_reserves_qa_for_failure_or_exploratory_ui(line),
+                "campaign goal line {} mentions `@qa` without restricting it to pack failure or exploratory/UI QA: {line}",
+                idx + 1
+            );
+        }
+    }
+
+    assert!(
+        batch_goal
+            .lines()
+            .any(line_mentions_broker_auto_packs_at_done),
+        "batch campaign goal must state on a line that the broker runs deterministic packs at `[done]`: {batch_goal}"
+    );
 }
