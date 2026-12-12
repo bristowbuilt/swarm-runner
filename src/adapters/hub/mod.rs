@@ -53,6 +53,9 @@ pub struct SwarmHub<E: TurnExecutor + 'static> {
     active_swarms: Mutex<HashMap<String, ActiveSwarm>>,
     active_logins: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     historical_brokers: Mutex<HashMap<(String, String), Arc<SwarmBroker>>>,
+    /// Serializes cold-cache `SwarmBroker` opens in `resolve_run_broker` so concurrent requests
+    /// share a single broker instance without blocking warm cache hits.
+    historical_broker_open: Mutex<()>,
     update_in_progress: Arc<AtomicBool>,
     integration_endpoints: RwLock<IntegrationEndpoints>,
     events_tx: broadcast::Sender<HubEvent>,
@@ -109,6 +112,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             active_swarms: Mutex::new(HashMap::new()),
             active_logins: Mutex::new(HashMap::new()),
             historical_brokers: Mutex::new(HashMap::new()),
+            historical_broker_open: Mutex::new(()),
             update_in_progress: Arc::new(AtomicBool::new(false)),
             integration_endpoints: RwLock::new(IntegrationEndpoints::from_env()),
             events_tx,

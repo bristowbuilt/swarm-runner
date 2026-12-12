@@ -43,6 +43,7 @@ mod pdd_desktop;
 mod pdd_escalation_hierarchy;
 mod pdd_formal_ergonomics;
 mod pdd_github_integration;
+mod pdd_hub_check_jobs;
 mod pdd_integrations_core;
 mod pdd_invariants;
 mod pdd_launchd_service;

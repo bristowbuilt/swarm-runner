@@ -1,0 +1,50 @@
+{
+  "bench": "hub-check-jobs",
+  "recorded_at_utc": "2026-12-12T01:44:28Z",
+  "notes": "Post-Ticket-01 (opt/01-hub-check-jobs @ 8d19675) ratcheted baseline. Independent 5-trial alternating A/B vs origin/main (9ba1170): hub_workflow_total_ms=6149.483ms vs 21229.291ms (-71.03%, 3.45x, CV 0.69%), jig_executions_per_trial=3 vs 20 (-85%), unknown_job_id_errors=0 vs 18 (-100%), orphaned_after_return=0, leaked_processes=0.",
+  "max_regression_pct": 15.0,
+  "metrics": [
+    {
+      "name": "hub_workflow_total_ms",
+      "unit": "ms",
+      "lower_is_better": true,
+      "median": 6149.483,
+      "max_regression_pct": 15.0
+    },
+    {
+      "name": "hub_builder1_verify_ms",
+      "unit": "ms",
+      "lower_is_better": true,
+      "median": 2125.743,
+      "max_regression_pct": 20.0
+    },
+    {
+      "name": "hub_builder2_verify_ms",
+      "unit": "ms",
+      "lower_is_better": true,
+      "median": 2127.757,
+      "max_regression_pct": 20.0
+    },
+    {
+      "name": "hub_coordinator_gate_ms",
+      "unit": "ms",
+      "lower_is_better": true,
+      "median": 1888.475,
+      "max_regression_pct": 20.0
+    },
+    {
+      "name": "jig_executions_per_trial",
+      "unit": "count",
+      "lower_is_better": true,
+      "median": 3,
+      "max_regression_pct": 0.0
+    },
+    {
+      "name": "unknown_job_id_errors",
+      "unit": "count",
+      "lower_is_better": true,
+      "median": 0,
+      "max_regression_pct": 0.0
+    }
+  ]
+}
