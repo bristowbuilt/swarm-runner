@@ -1601,7 +1601,17 @@ async fn inv_wake_4_escalation_holds_channel_workers_until_resolved_and_resumes_
         .await;
     wait_until_member_waiting(&broker, &coord, Duration::from_secs(5)).await;
 
-    // Coordinator directs `worker-t1` on `t1` now that the escalation is resolved -> MUST resume!
+    // Resolving the escalation MUST deliver the held mention to `worker-t1` (never drop it),
+    // and subsequent posts on `t1` must also wake `worker-t1` cleanly.
+    h.executor
+        .wait_for_message(
+            "worker-t1",
+            "Please rush a -v2 spec right now!",
+            Duration::from_secs(5),
+        )
+        .await;
+    wait_until_member_waiting(&broker, &member("worker-t1"), Duration::from_secs(5)).await;
+
     broker
         .post_message(
             &coord,
@@ -1684,10 +1694,19 @@ async fn inv_wake_4_escalation_holds_channel_workers_until_resolved_and_resumes_
         "worker-t1 on paused channel t1 MUST fire 0 new turns while AwaitingUser escalation is open"
     );
 
-    // Owner resolves the Decision Card -> channel `t1` resumes cleanly!
+    // Owner resolves the Decision Card -> channel `t1` resumes cleanly, delivering the held
+    // mention without dropping it, followed by fresh post-resolution traffic.
     h.hub
         .resolve_escalation_by_user(&repo_id, &esc2_id, None, None, None, true)
         .expect("resolve_escalation_by_user");
+    h.executor
+        .wait_for_message(
+            "worker-t1",
+            "Do not wait for the owner!",
+            Duration::from_secs(5),
+        )
+        .await;
+    wait_until_member_waiting(&broker, &member("worker-t1"), Duration::from_secs(5)).await;
     broker
         .post_message(
             &coord,
