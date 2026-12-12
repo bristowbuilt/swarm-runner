@@ -378,12 +378,14 @@ pub fn check_council_judge_mcp_access(
         });
     }
     if tool == "council_submit" {
-        if args.get("stage").and_then(Value::as_str) == Some("trace_audit") {
+        if let Some(stage) = args.get("stage").and_then(Value::as_str)
+            && matches!(stage, "trace_audit" | "start" | "start_fix_round")
+        {
             return Err(CoreError::PermissionDenied {
                 actor: role_or_member.to_owned(),
                 action: "council_submit",
                 reason: format!(
-                    "blind council judge '{role_or_member}' may not submit stage='trace_audit'"
+                    "blind council judge '{role_or_member}' may not submit stage='{stage}'"
                 ),
             });
         }

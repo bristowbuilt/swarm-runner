@@ -64,10 +64,12 @@ fn run_with_check(mode: WorkflowMode, check: Option<&str>) -> Run {
         let config = format!("[project]\nname = \"t11\"\n\n[oracle]\nextra_checks = [\"{cmd}\"]\n");
         std::fs::write(repo.join(".swarm/project.toml"), config).expect("write");
     }
+    let mut models = ModelsConfig::default();
+    models.council.enabled = false;
     let (broker, _) = SwarmBroker::open_in_memory_with_models_config(
         repo.clone(),
         tmp.path().join("run"),
-        ModelsConfig::default(),
+        models,
     )
     .unwrap();
     broker.set_workflow_mode(mode).unwrap();

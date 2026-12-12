@@ -369,7 +369,9 @@ async fn dispatch_tool_call(
             "run_benchmark" => {
                 off_the_async_threads(|| mcp_verify::handle_run_benchmark(broker, actor, &args))
             }
-            "council_submit" => mcp_council::handle_council_submit(broker, actor, &args),
+            "council_submit" => {
+                off_the_async_threads(|| mcp_council::handle_council_submit(broker, actor, &args))
+            }
             "escalate" => mcp_escalate::handle_escalate(broker, actor, &args),
             "request_design_check" => {
                 mcp_escalate::handle_request_design_check(broker, actor, &args).await
@@ -1375,5 +1377,23 @@ mod schema_tests {
         assert!(!worker_tools.iter().any(|t| t["name"] == "swarm_wait"));
         assert!(worker_tools.iter().any(|t| t["name"] == "post_message"));
         assert!(worker_tools.iter().any(|t| t["name"] == "read_board"));
+
+        let council_stages = coord_tools
+            .iter()
+            .find(|t| t["name"] == "council_submit")
+            .and_then(|t| t["inputSchema"]["properties"]["stage"]["enum"].as_array());
+        for stage in [
+            "start",
+            "judge",
+            "trace_audit",
+            "appeal",
+            "start_fix_round",
+            "fix_verify",
+        ] {
+            assert!(
+                council_stages.is_some_and(|list| list.iter().any(|v| v == stage)),
+                "council_submit schema missing stage '{stage}'"
+            );
+        }
     }
 }

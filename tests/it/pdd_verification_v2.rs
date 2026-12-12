@@ -64,10 +64,12 @@ fn init_repo(dir: &Path) -> String {
 }
 
 fn open_broker(repo: &Path, run_dir: &Path) -> SwarmBroker {
+    let mut models = ModelsConfig::default();
+    models.council.enabled = false;
     SwarmBroker::open_in_memory_with_models_config(
         repo.to_path_buf(),
         run_dir.to_path_buf(),
-        ModelsConfig::default(),
+        models,
     )
     .expect("open broker")
     .0
