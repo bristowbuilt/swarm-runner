@@ -11,12 +11,14 @@ use chrono::Utc;
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::adapters::config::{CacheConfig, load_or_detect_project_config};
 use crate::adapters::git;
 use crate::adapters::platform::{self, canonicalize, is_executable_file};
+use crate::adapters::worktree_cache;
 use crate::core::error::CoreError;
 use crate::core::verify_pack::{
-    VerificationPackRun, VerifyPackDescriptor, parse_leaked_processes, parse_verify_summary_json,
-    validate_pack_name, validate_verify_target,
+    VerificationPackRun, VerifyPackDescriptor, VerifyPackFeatureResult, parse_leaked_processes,
+    parse_verify_summary_json, validate_pack_name, validate_verify_target,
 };
 
 /// Options for executing a repository-local `.swarm/verify/<pack_name>/ctl` pack.
@@ -131,6 +133,8 @@ pub fn run_verification_pack(opts: VerifyPackRunOptions) -> Result<VerificationP
     validate_pack_name(&opts.pack_name)?;
     let target = validate_verify_target(&opts.target)?;
     let repo = canonicalize(&opts.repo_root)?;
+    let project_config = load_or_detect_project_config(&repo).ok();
+    let cache_cfg = project_config.as_ref().map(|cfg| &cfg.cache);
     let ctl = resolve_pack_ctl(&repo, &opts.pack_name)?;
     fs::create_dir_all(&opts.run_dir)?;
     let run_dir = canonicalize(&opts.run_dir)?;
@@ -148,14 +152,19 @@ pub fn run_verification_pack(opts: VerifyPackRunOptions) -> Result<VerificationP
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(600u64);
     let lim = (secs > 0).then(|| Duration::from_secs(secs));
-    let mut tags = Vec::new();
+    let (mut tags, mut step_failures) = (Vec::new(), Vec::new());
     let mut exec = |n: &'static str, a: &[&str]| -> Result<(bool, String), E> {
-        let (ok, tag, out) = run_ctl(&ctl, &repo, n, a, lim)?;
+        let (ok, tag, out) = run_ctl(&ctl, &repo, cache_cfg, n, a, lim)?;
         tags.push(format!("{n}={tag}"));
+        if !ok && let Some(excerpt) = summarize_step_output(&out, 400) {
+            step_failures.push(format!("{n}: {excerpt}"));
+        }
         Ok((ok, out))
     };
     let up_ok = exec("up", &["up", "--state-dir", &st])?.0;
-    let do_seed = opts.seed.unwrap_or_else(|| ctl_supports_seed(&ctl, &repo));
+    let do_seed = opts
+        .seed
+        .unwrap_or_else(|| ctl_supports_seed(&ctl, &repo, cache_cfg));
     let seed_ok = !do_seed || (up_ok && exec("seed", &["seed", "--state-dir", &st])?.0);
     let doctor_passed = up_ok && seed_ok && exec("doctor", &["doctor", "--state-dir", &st])?.0;
     let _ = fs::remove_file(ev_dir.join("summary.json"));
@@ -175,14 +184,23 @@ pub fn run_verification_pack(opts: VerifyPackRunOptions) -> Result<VerificationP
         Vec::new()
     };
     let git_clean = check_git_clean(&repo);
-    let passed =
-        up_ok && seed_ok && doctor_passed && verify_ok && teardown_clean && git_clean && ev_ok;
+    let passed = up_ok
+        && seed_ok
+        && doctor_passed
+        && verify_ok
+        && teardown_clean
+        && git_clean
+        && ev_ok
+        && features.iter().all(|f| f.passed);
     let (f_ok, f_len) = (features.iter().filter(|f| f.passed).count(), features.len());
-    let summary = format!(
+    let mut summary = format!(
         "pack '{}' target '{target}': {} (features={f_ok}/{f_len}, leaked={leaked_processes}, git_clean={git_clean}, ev_ok={ev_ok})",
         opts.pack_name,
         tags.join(", ")
     );
+    if !passed {
+        append_failure_detail(&mut summary, &features, &step_failures);
+    }
     Ok(VerificationPackRun {
         pack_name: opts.pack_name,
         target,
@@ -197,6 +215,49 @@ pub fn run_verification_pack(opts: VerifyPackRunOptions) -> Result<VerificationP
         summary,
         recorded_at_utc: Utc::now().to_rfc3339(),
         runner: opts.runner,
+    })
+}
+
+fn append_failure_detail(
+    summary: &mut String,
+    features: &[VerifyPackFeatureResult],
+    step_failures: &[String],
+) {
+    let failed: Vec<String> = features
+        .iter()
+        .filter(|f| !f.passed)
+        .map(|f| {
+            if f.detail.is_empty() {
+                f.id.clone()
+            } else {
+                format!("{} ({})", f.id, f.detail)
+            }
+        })
+        .collect();
+    if !failed.is_empty() {
+        summary.push_str("; failed features: ");
+        summary.push_str(&failed.join(", "));
+    }
+    if !step_failures.is_empty() {
+        summary.push_str("; step output: ");
+        summary.push_str(&step_failures.join(" | "));
+    }
+}
+
+fn summarize_step_output(raw: &str, max_chars: usize) -> Option<String> {
+    let lines: Vec<&str> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let joined = lines[lines.len().saturating_sub(6)..].join(" | ");
+    Some(if joined.chars().count() <= max_chars {
+        joined
+    } else {
+        format!("{}...", joined.chars().take(max_chars).collect::<String>())
     })
 }
 
@@ -224,8 +285,15 @@ fn resolve_pack_ctl(repo: &Path, pack: &str) -> Result<PathBuf, E> {
     }
 }
 
-fn ctl_supports_seed(ctl: &Path, repo: &Path) -> bool {
-    if let Ok((ok, _, out)) = run_ctl(ctl, repo, "help", &["help"], Some(Duration::from_secs(15))) {
+fn ctl_supports_seed(ctl: &Path, repo: &Path, cache: Option<&CacheConfig>) -> bool {
+    if let Ok((ok, _, out)) = run_ctl(
+        ctl,
+        repo,
+        cache,
+        "help",
+        &["help"],
+        Some(Duration::from_secs(15)),
+    ) {
         let sep = |c: char| !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-');
         if out.split(sep).any(|t| t == "seed") {
             return true;
@@ -244,6 +312,7 @@ fn ctl_supports_seed(ctl: &Path, repo: &Path) -> bool {
 fn run_ctl(
     ctl: &Path,
     cwd: &Path,
+    cache: Option<&CacheConfig>,
     step: &'static str,
     args: &[&str],
     limit: Option<Duration>,
@@ -255,6 +324,7 @@ fn run_ctl(
     cmd.args(args).current_dir(cwd).stdin(Stdio::null());
     cmd.stdout(Stdio::from(out_f)).stderr(Stdio::from(err_f));
     platform::configure_background_command(&mut cmd);
+    worktree_cache::apply_build_cache_env(&mut cmd, cache, cwd);
     #[cfg(unix)]
     if limit.is_some() {
         std::os::unix::process::CommandExt::process_group(&mut cmd, 0);

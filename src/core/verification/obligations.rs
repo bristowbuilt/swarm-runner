@@ -276,7 +276,9 @@ fn eval_spec_tests(
         .filter(|s| !s.is_locked())
         .map(|s| s.spec_id.as_str())
         .collect();
-    if !unlocked.is_empty() {
+    let unlocked_detail = if unlocked.is_empty() {
+        None
+    } else {
         let detail = format!(
             "PDD spec(s) not yet locked (need reviewer sign-off + `lock_spec`): {}. Unlocked drafts that were superseded can be revised in place with `submit_spec`, cleared via `supersedes`, or removed with `pdd{{action:\"withdraw_spec\", spec_id:\"...\"}}`.",
             unlocked.join(", ")
@@ -286,6 +288,13 @@ fn eval_spec_tests(
             title: "PDD spec(s) are not locked".to_owned(),
             detail: detail.clone(),
         });
+        Some(detail)
+    };
+
+    let locked_specs: Vec<&crate::core::pdd::PddSpec> =
+        ctx.specs.iter().filter(|s| s.is_locked()).collect();
+    if locked_specs.is_empty() {
+        let detail = unlocked_detail.unwrap_or_default();
         return Obligation::simple(
             ProofKind::SpecTests,
             ID,
@@ -297,11 +306,26 @@ fn eval_spec_tests(
         );
     }
 
-    eval_locked_spec_tests(ctx, &trig, blockers)
+    let locked_ob = eval_locked_spec_tests(ctx, &locked_specs, &trig, blockers);
+    if let Some(unlocked_msg) = unlocked_detail {
+        let status = if locked_ob.status == ObligationStatus::Pass {
+            ObligationStatus::Pending
+        } else {
+            locked_ob.status
+        };
+        let detail = if locked_ob.status == ObligationStatus::Pass {
+            unlocked_msg
+        } else {
+            format!("{unlocked_msg} {}", locked_ob.detail)
+        };
+        return Obligation::simple(ProofKind::SpecTests, ID, LABEL, true, status, trig, detail);
+    }
+    locked_ob
 }
 
 fn eval_locked_spec_tests(
     ctx: &CompletionGateContext<'_>,
+    locked_specs: &[&crate::core::pdd::PddSpec],
     trig: &str,
     blockers: &mut Vec<GateBlocker>,
 ) -> Obligation {
@@ -310,7 +334,7 @@ fn eval_locked_spec_tests(
 
     let (mut missing, mut any_failed, mut any_stale, mut last_pass) =
         (Vec::new(), false, false, None);
-    for spec in ctx.specs {
+    for spec in locked_specs {
         let on_head = ctx.ledger.proofs.iter().rev().find(|r| {
             r.kind == ProofKind::SpecTests
                 && is_independent_qa_role(r.runner_role)
@@ -347,7 +371,7 @@ fn eval_locked_spec_tests(
     if missing.is_empty() {
         let detail = format!(
             "{} locked spec(s) verified by executed spec tests on HEAD.",
-            ctx.specs.len()
+            locked_specs.len()
         );
         return Obligation::with_record(
             ProofKind::SpecTests,

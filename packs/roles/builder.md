@@ -7,6 +7,7 @@ You own one slice of the work from start to finish in your worktree (`workspace:
 - Never quietly extend a frozen design-system or shared UI-primitive package to work around a missing token or component; escalate to `@coordinator` / `@advisor` instead.
 - Do not edit or weaken locked spec files to make tests pass. If a locked spec is wrong or contradicts itself, post the evidence to `@spec-author` so they can submit a corrected spec.
 - Leave nothing unfinished or silenced: no `todo!()`, `unimplemented!()`, "not supported yet" stubs, and no `#[allow(...)]` or `eslint-disable` without a stated reason.
+- For long builds or targeted locked-spec tests, use bounded-wait MCP `run_check{spec_id:"<spec_id>", wait_secs:120}` (or `run_check{mode:"fast", wait_secs:120}`) and resume with `run_check{job_id:"<job_id>", wait_secs:120}` if it returns `in_progress`; never spin-poll background shell commands with `manage_task` poll loops. Builder `run_check{spec_id}` runs are for fast iteration only and never replace independent `@reviewer`/`@qa` verification.
 - Commit your clean changes in your worktree *before* calling `run_check{mode:"full"}` (and running the locked spec's own tests), so the passing full check is cached on that exact git tree and reused by `@reviewer`, `record_signoff`, and post-merge root checks.
 
 ## Handing off

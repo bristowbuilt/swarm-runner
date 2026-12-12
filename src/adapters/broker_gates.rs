@@ -9,6 +9,9 @@ use crate::adapters::config::CacheConfig;
 use crate::adapters::git;
 use crate::adapters::jigs::{CheckStatus, CheckSuiteReport, check_timeout, run_shell_within_limit};
 use crate::adapters::store::{BoardStore, ChannelInfo};
+use crate::adapters::verify_pack::{
+    VerifyPackRunOptions, discover_verification_packs, run_verification_pack,
+};
 use crate::adapters::worktree_cache;
 use crate::core::benchmark::BenchmarkRun;
 use crate::core::board::{BoardPost, MemberRecord};
@@ -29,7 +32,7 @@ use crate::core::mentions::parse_post_signals;
 use crate::core::pdd::{PddSpec, validate_role_separation};
 use crate::core::ticket::{IMPLICIT_TICKET_ID, Ticket, assign_member, may_sign, ticket_of};
 use crate::core::types::{MemberName, MemberState, ProofTier, RoleId, Seq, WorkflowMode};
-use crate::core::verify_pack::VerificationPackRun;
+use crate::core::verify_pack::{VerificationPackRun, evaluate_pack_runs};
 
 const LEDGER_META_KEY: &str = "verification_ledger";
 const TICKETS_META_KEY: &str = "tickets";
@@ -66,6 +69,17 @@ pub(crate) struct BoardSnapshotData {
     pub(crate) ledger: VerificationLedger,
     pub(crate) head_sha: Option<String>,
     pub(crate) completion_gate: CompletionGateResult,
+}
+
+fn off_async_threads<T>(f: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    if let Ok(handle) = Handle::try_current()
+        && handle.runtime_flavor() == RuntimeFlavor::MultiThread
+    {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
 }
 
 fn resolve_builder_tip(
@@ -1549,13 +1563,29 @@ impl SwarmBroker {
         // Hold the batch lifecycle lock across gate evaluation and posting so a mid-run
         // ticket add cannot interleave between checking tickets and posting `[done]`.
         let _lifecycle_guard = self.lock_batch_lifecycle()?;
-        let gate = self.evaluate_completion_gate(override_gate_reason)?;
+        let mut gate = self.evaluate_completion_gate(override_gate_reason)?;
+        let mut auto_pack_failures = Vec::new();
+        if !gate.passed
+            && !gate.blockers.is_empty()
+            && gate
+                .blockers
+                .iter()
+                .all(|b| b.code == "verification_pack_required")
+        {
+            auto_pack_failures = self.auto_run_missing_verification_packs()?;
+            gate = self.evaluate_completion_gate(override_gate_reason)?;
+        }
         if !gate.passed {
-            let reasons: Vec<String> = gate
+            let mut reasons: Vec<String> = gate
                 .blockers
                 .iter()
                 .map(|b| format!("- [{}] {}: {}", b.code, b.title, b.detail))
                 .collect();
+            for detail in auto_pack_failures {
+                reasons.push(format!(
+                    "- [verification_pack_failed] Broker auto-verify failed: {detail}"
+                ));
+            }
             return Err(BrokerError::Core(CoreError::PermissionDenied {
                 actor: sender.as_str().to_owned(),
                 action: "close_swarm",
@@ -1576,6 +1606,62 @@ impl SwarmBroker {
         };
 
         self.post_message(sender, channel, &final_text)
+    }
+
+    /// Deterministically executes all discovered `.swarm/verify/*/ctl` packs that are missing a
+    /// clean `target="all"` pass on `HEAD` at $0 extra `@qa` LLM turns, recording each run as
+    /// [`ProofKind::VerificationPack`] in the unified verification ledger.
+    fn auto_run_missing_verification_packs(&self) -> Result<Vec<String>, BrokerError> {
+        let pack_names: Vec<String> = discover_verification_packs(self.repo_root())
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        if pack_names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let current_head = self.current_head_sha();
+        let existing_runs = self.get_verification_ledger()?.verification_pack_runs();
+        let status = evaluate_pack_runs(&pack_names, &existing_runs, current_head.as_deref());
+        if status.missing_packs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let broker_runner =
+            MemberName::parse_any("broker").unwrap_or_else(|_| MemberName::coordinator());
+        let repo_root = self.repo_root().to_path_buf();
+        let run_dir = self.run_dir().to_path_buf();
+
+        off_async_threads(|| {
+            let mut failures = Vec::new();
+            for pack_name in status.missing_packs {
+                let res = run_verification_pack(VerifyPackRunOptions {
+                    repo_root: repo_root.clone(),
+                    run_dir: run_dir.clone(),
+                    pack_name: pack_name.clone(),
+                    target: "all".to_owned(),
+                    seed: None,
+                    runner: Some(broker_runner.as_str().to_owned()),
+                });
+                match res {
+                    Ok(run) => {
+                        let satisfied = run.satisfies_gate(current_head.as_deref());
+                        let summary = run.summary.clone();
+                        self.record_verification_pack_run_by(
+                            &broker_runner,
+                            RoleId::Coordinator,
+                            run,
+                        )?;
+                        if !satisfied {
+                            failures.push(summary);
+                        }
+                    }
+                    Err(err) => {
+                        failures.push(format!("pack '{pack_name}' execution error: {err}"));
+                    }
+                }
+            }
+            Ok(failures)
+        })
     }
 
     /// Diagnoses whether a non-coordinator worker just ended a turn prematurely (e.g. waiting on a

@@ -1,0 +1,29 @@
+{
+  "bench": "worktree-build-cache",
+  "recorded_at_utc": "2026-12-12T06:22:08Z",
+  "notes": "Post-T3 (`opt-05-worker-build-cache`) release baseline. 5-trial alternating cached-via-live-swarm-runner vs cold-uncached secondary-worktree Rust rebuild (`cargo build --lib --offline`, 8 local vendor dependency crates + leaf crate): cached_worktree_rebuild_ms=51.096ms vs cold_uncached_rebuild_ms=367.831ms (86.197% wall-clock reduction, 7.20x faster, CV 1.10%, >= 60% acceptance gate), 5/5 trials propagated CARGO_TARGET_DIR, leaked_processes=0, errors=0.",
+  "max_regression_pct": 80.0,
+  "metrics": [
+    {
+      "name": "cached_worktree_rebuild_ms",
+      "unit": "ms",
+      "lower_is_better": true,
+      "median": 51.096,
+      "max_regression_pct": 80.0
+    },
+    {
+      "name": "cold_uncached_rebuild_ms",
+      "unit": "ms",
+      "lower_is_better": true,
+      "median": 367.831,
+      "max_regression_pct": 80.0
+    },
+    {
+      "name": "rebuild_reduction_pct",
+      "unit": "pct",
+      "lower_is_better": false,
+      "median": 86.197,
+      "max_regression_pct": 25.0
+    }
+  ]
+}

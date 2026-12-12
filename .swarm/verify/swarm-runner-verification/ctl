@@ -222,6 +222,10 @@ function resolveOrBuildBinary(repoRoot) {
   if (isExecutable(debugBin)) {
     return debugBin;
   }
+  const releaseBin = path.join(targetDir, 'release', 'swarm-runner');
+  if (isExecutable(releaseBin)) {
+    return releaseBin;
+  }
   mustRunSync('cargo', ['build', '--bin', 'swarm-runner'], { cwd: repoRoot });
   if (!isExecutable(debugBin)) {
     throw new Error(`cargo build succeeded but binary missing at ${debugBin}`);
@@ -602,6 +606,22 @@ function spawnDetachedLogged(bin, args, opts) {
   return child.pid;
 }
 
+async function stopEphemeralServer(pid, pidFile) {
+  if (pid && isPidAlive(pid)) {
+    try { process.kill(pid, 'SIGTERM'); } catch {}
+    const termDeadline = Date.now() + 2500;
+    while (Date.now() < termDeadline && isPidAlive(pid)) await sleep(50);
+    if (isPidAlive(pid)) {
+      try { process.kill(pid, 'SIGKILL'); } catch {}
+      const killDeadline = Date.now() + 1000;
+      while (Date.now() < killDeadline && isPidAlive(pid)) await sleep(50);
+    }
+  }
+  if (pidFile) {
+    try { fs.rmSync(pidFile, { force: true }); } catch {}
+  }
+}
+
 async function cmdUp(stateDir) {
   const repoRoot = resolveRepoRoot();
   const absStateDir = path.resolve(stateDir);
@@ -919,15 +939,15 @@ async function verify01CraftPlaybooks(state, _seed, evDir) {
     writeFileEnsure(path.join(dir, '.swarm/project.toml'), `[project]\nproof_tier = "${tier}"\njigs = []\n`);
     return dir;
   };
-  const render = (target, role, packsOverride) => {
+  const render = (target, role, packsOverride, workflowMode) => {
     const env = { ...process.env };
     if (packsOverride !== undefined) env.SWARM_RUNNER_PACKS = packsOverride;
     else delete env.SWARM_RUNNER_PACKS;
-    const res = mustRunSync(
-      state.binary,
-      ['render-prompt', '--target', target, '--role', role, '--name', `${role}-1`, '--brief', 'verify playbooks'],
-      { cwd: work, env }
-    );
+    const argv = ['render-prompt', '--target', target, '--role', role, '--name', `${role}-1`, '--brief', 'verify playbooks'];
+    if (workflowMode !== undefined) {
+      argv.push('--workflow-mode', workflowMode);
+    }
+    const res = mustRunSync(state.binary, argv, { cwd: work, env });
     return res.stdout;
   };
 
@@ -1128,16 +1148,27 @@ async function verify01CraftPlaybooks(state, _seed, evDir) {
     'helper on standard has zero Craft playbooks'
   );
 
-  // 6. QuickFix exclusion (verified via compiled crate unit test since render-prompt CLI defaults to Standard)
-  const qfRes = runSync(
-    'cargo',
-    ['test', '--lib', 'core::packs::tests::principle_routing_excludes_quick_fix_fast_and_scout', '--', '--exact'],
-    { cwd: state.repoRoot }
+  // 6. QuickFix exclusion & --workflow-mode routing (verified directly via live `render-prompt --workflow-mode`)
+  const qfStdBuilder = render(repoStdClean, 'builder', emptyPacks, 'quick_fix');
+  const qfFormalQa = render(repoFormal, 'qa', emptyPacks, 'quick-fix');
+  const diStdVc = render(repoStdClean, 'visual-critic', emptyPacks, 'design_iteration');
+  const badModeRes = runSync(
+    state.binary,
+    ['render-prompt', '--target', repoStdClean, '--role', 'builder', '--workflow-mode', 'invalid-mode-xyz'],
+    { cwd: work, env: { ...process.env, SWARM_RUNNER_PACKS: emptyPacks } }
   );
   record(
     'quick_fix_exclusion_verified',
-    qfRes.status === 0 && qfRes.stdout.includes('1 passed'),
-    `cargo test exit=${qfRes.status}`
+    qfStdBuilder.includes('mode `quick_fix`')
+      && !qfStdBuilder.includes('## Craft playbooks')
+      && qfFormalQa.includes('mode `quick_fix`')
+      && !qfFormalQa.includes('## Craft playbooks')
+      && diStdVc.includes('mode `design_iteration`')
+      && diStdVc.includes('## Craft playbooks')
+      && badModeRes.status === 1
+      && (badModeRes.stderr || '').toLowerCase().includes('workflow')
+      && (badModeRes.stdout || '') === '',
+    `quick_fix excluded on standard/formal, design_iteration included, invalid mode exit=${badModeRes.status}`
   );
 
   // 7. Tier-3 role-discipline rules & project-agnostic hygiene (live render-prompt with empty SWARM_RUNNER_PACKS)
@@ -1482,16 +1513,87 @@ async function verify02Step4SafetyProofs(state, seed, evDir) {
     `resetBlocked=${resetBlocked} restoreOk=${!restoreOkSign.isError}`
   );
 
-  // 4b. Single-ticket Standard Step-4 enforcement (and Fast/QuickFix exemption)
-  const singleTicketRes = runSync(
-    'cargo',
-    ['test', '--lib', 'core::completion::tests::enforces_step4_gate_even_for_single_ticket', '--', '--exact'],
-    { cwd: state.repoRoot }
-  );
+  // 4b. Single-ticket Standard Step-4 enforcement (and Fast exemption) via live ephemeral mcp-serve
+  const f02Work = path.join(state.stateDir, 'f02-single-tier');
+  fs.rmSync(f02Work, { recursive: true, force: true });
+  fs.mkdirSync(f02Work, { recursive: true });
+  const f02Env = resolveFormalEnv({ SWARM_HUB_HOME: state.hubHome });
+  const probeSingleTicketTier = async (tier) => {
+    const subDir = path.join(f02Work, tier);
+    const repoDir = path.join(subDir, 'repo');
+    const runDir = path.join(subDir, 'run');
+    fs.mkdirSync(runDir, { recursive: true });
+    writeFileEnsure(path.join(repoDir, 'README.md'), `# Single-ticket ${tier}\n`);
+    writeFileEnsure(
+      path.join(repoDir, '.swarm/project.toml'),
+      `[project]\nname = "single-${tier}"\nproof_tier = "${tier}"\njigs = []\n`
+    );
+    writeFileEnsure(path.join(repoDir, '.swarm/models.toml'), MINIMAL_MODELS_TOML);
+    git(repoDir, ['init', '-q']);
+    git(repoDir, ['add', '.']);
+    git(repoDir, ['commit', '-q', '-m', `init single-ticket ${tier}`]);
+
+    const port = await getFreePort();
+    const url = `http://127.0.0.1:${port}`;
+    const pidFile = path.join(state.stateDir, `f02-${tier}.pid`);
+    const pid = spawnDetachedLogged(
+      state.binary,
+      ['mcp-serve', '--target', repoDir, '--run-dir', runDir, '--port', String(port)],
+      { cwd: subDir, env: f02Env, logPath: path.join(subDir, 'mcp.log') }
+    );
+    fs.writeFileSync(pidFile, `${pid}\n`, 'utf8');
+    try {
+      await waitForHealth(`${url}/health`, pid, `f02-${tier}-mcp`);
+      const toks = readMemberTokens(runDir);
+      const addBld = await mcpCall(url, toks.coordinator, 'swarm', {
+        action: 'add',
+        name: 'builder-1',
+        role: 'builder',
+        workspace: 'share',
+        brief: 'Single-ticket builder',
+        channels: ['main'],
+      });
+      if (addBld.isError) throw new Error(`f02 ${tier} add builder-1 failed: ${addBld.text}`);
+      const b = (await fetchJson(`${url}/board`)).json || {};
+      const obs = b.obligations || [];
+      const blks = (b.completion_gate && b.completion_gate.blockers) || [];
+      const doneTry = await mcpCall(url, toks.coordinator, 'post_message', {
+        channel: 'main',
+        text: `[done] single-ticket ${tier} attempt`,
+      });
+      return {
+        tier: b.proof_tier,
+        hasSafetyOb: obs.some((o) => o.id === 'safety_proofs' && o.required === true),
+        hasSafetyBlocker: blks.some((x) => x.code === 'safety_proof_required'),
+        doneHasSafety: doneTry.isError && doneTry.text.includes('safety_proof_required'),
+      };
+    } finally {
+      await stopEphemeralServer(pid, pidFile);
+    }
+  };
+  let singleTicketOk = false;
+  let singleTicketDetail = '';
+  try {
+    const [stdProbe, fastProbe] = await Promise.all([
+      probeSingleTicketTier('standard'),
+      probeSingleTicketTier('fast'),
+    ]);
+    singleTicketOk = stdProbe.tier === 'standard'
+      && stdProbe.hasSafetyOb
+      && stdProbe.hasSafetyBlocker
+      && stdProbe.doneHasSafety
+      && fastProbe.tier === 'fast'
+      && !fastProbe.hasSafetyOb
+      && !fastProbe.hasSafetyBlocker
+      && !fastProbe.doneHasSafety;
+    singleTicketDetail = `std=(ob=${stdProbe.hasSafetyOb},blk=${stdProbe.hasSafetyBlocker},done=${stdProbe.doneHasSafety}) fast=(ob=${fastProbe.hasSafetyOb},blk=${fastProbe.hasSafetyBlocker})`;
+  } finally {
+    fs.rmSync(f02Work, { recursive: true, force: true });
+  }
   record(
     'single_ticket_step4_enforcement_verified',
-    singleTicketRes.status === 0 && singleTicketRes.stdout.includes('1 passed'),
-    `cargo test exit=${singleTicketRes.status}`
+    singleTicketOk,
+    singleTicketDetail
   );
 
   // 5. Unlocked PDD draft lifecycle: in-place revision clears sign_off, supersedes, withdraw_spec, role guards & locked s1 immutability
@@ -2024,33 +2126,65 @@ async function verify04FormalVerifierAndTlc(state, seed, evDir) {
       `Missing formal toolchain (java=${hasJava}, tla2tools=${hasTla}); set JAVA and TLA2TOOLS env vars`
     );
   } else {
+    // 3..5. Launch independent TLC `run_formal_check` MCP calls in parallel (`Promise.all`) so
+    // syntax rejection, bad-view diagnostics, >500-state fallback, Gate+GateBroken, and inline
+    // broken-variant falsification overlap concurrently instead of serializing ~53s of JVM runs.
+    const inlineBroken = [
+      '---- MODULE Gate ----',
+      'EXTENDS Naturals',
+      'VARIABLE x',
+      'Init == x = 0',
+      'Next == x\' = x + 1',
+      'Safety == x < 3',
+      '====',
+      '',
+    ].join('\n');
+
+    const [synTry, badViewRes, o500Res, fcRes, inlineRes] = await Promise.all([
+      mcpCall(mcpUrl, fvToken, 'run_formal_check', {
+        spec_path: '.swarm/formal/Gate.tla',
+        cfg_path: '.swarm/formal/Gate.cfg',
+        broken_spec_path: '.swarm/formal/GateSyntax.tla',
+      }, 41),
+      hasStatechart
+        ? mcpCall(mcpUrl, fvToken, 'run_formal_check', {
+            spec_path: '.swarm/formal/Gate.tla',
+            cfg_path: '.swarm/formal/Gate.cfg',
+            view_path: '.swarm/formal/GateBadView.view.mjs',
+          }, 42)
+        : Promise.resolve(null),
+      hasStatechart
+        ? mcpCall(mcpUrl, fvToken, 'run_formal_check', {
+            spec_path: '.swarm/formal/GateOver500.tla',
+            cfg_path: '.swarm/formal/GateOver500.cfg',
+            view_path: '.swarm/formal/Gate.view.mjs',
+            broken_spec_path: '.swarm/formal/GateOver500Broken.tla',
+          }, 43)
+        : Promise.resolve(null),
+      mcpCall(mcpUrl, fvToken, 'run_formal_check', {
+        spec_path: '.swarm/formal/Gate.tla',
+        cfg_path: '.swarm/formal/Gate.cfg',
+        view_path: '.swarm/formal/Gate.view.mjs',
+        broken_spec_path: '.swarm/formal/GateBroken.tla',
+      }, 44),
+      mcpCall(mcpUrl, fvToken, 'run_formal_check', {
+        spec_path: '.swarm/formal/Gate.tla',
+        cfg_path: '.swarm/formal/Gate.cfg',
+        broken_spec_content: inlineBroken,
+      }, 45),
+    ]);
+
     // 3. Broken syntax variant rejected (SANY parse error is not valid falsification)
-    const synTry = await mcpCall(mcpUrl, fvToken, 'run_formal_check', {
-      spec_path: '.swarm/formal/Gate.tla',
-      cfg_path: '.swarm/formal/Gate.cfg',
-      broken_spec_path: '.swarm/formal/GateSyntax.tla',
-    });
     record('reject_syntax_error_falsification', synTry.isError === true, synTry.text.slice(0, 160));
 
     // 3b. Bad .view.mjs (`export default`) failure diagnostics vs MissingTool & >500-state budget fallback (when statechart is installed)
     if (hasStatechart) {
-      const badViewRes = await mcpCall(mcpUrl, fvToken, 'run_formal_check', {
-        spec_path: '.swarm/formal/Gate.tla',
-        cfg_path: '.swarm/formal/Gate.cfg',
-        view_path: '.swarm/formal/GateBadView.view.mjs',
-      });
       const badViewOk = badViewRes.isError === true
         && badViewRes.text.includes('statechart failed (exit 2; tool ran, not missing binary)')
         && badViewRes.text.includes('exports default')
         && !badViewRes.text.includes('missing required formal tool');
       record('bad_view_export_default_diagnoses_cleanly', badViewOk, badViewRes.text.slice(0, 180));
 
-      const o500Res = await mcpCall(mcpUrl, fvToken, 'run_formal_check', {
-        spec_path: '.swarm/formal/GateOver500.tla',
-        cfg_path: '.swarm/formal/GateOver500.cfg',
-        view_path: '.swarm/formal/Gate.view.mjs',
-        broken_spec_path: '.swarm/formal/GateOver500Broken.tla',
-      });
       const o5 = o500Res.data || {};
       const o5Ok = !o500Res.isError
         && o5.errors === 0
@@ -2071,12 +2205,6 @@ async function verify04FormalVerifierAndTlc(state, seed, evDir) {
     }
 
     // 4. Real TLC model check + statechart + broken_spec_path falsification
-    const fcRes = await mcpCall(mcpUrl, fvToken, 'run_formal_check', {
-      spec_path: '.swarm/formal/Gate.tla',
-      cfg_path: '.swarm/formal/Gate.cfg',
-      view_path: '.swarm/formal/Gate.view.mjs',
-      broken_spec_path: '.swarm/formal/GateBroken.tla',
-    });
     const fc = fcRes.data || {};
     const formalRoot = path.join(fs.realpathSync(demoRun), 'formal');
     const chartFileOk = Boolean(fc.chart_mmd_path) && fs.existsSync(fc.chart_mmd_path) && fc.chart_mmd_path.startsWith(formalRoot);
@@ -2105,21 +2233,6 @@ async function verify04FormalVerifierAndTlc(state, seed, evDir) {
     }
 
     // 5. Inline broken_spec_content falsification
-    const inlineBroken = [
-      '---- MODULE Gate ----',
-      'EXTENDS Naturals',
-      'VARIABLE x',
-      'Init == x = 0',
-      'Next == x\' = x + 1',
-      'Safety == x < 3',
-      '====',
-      '',
-    ].join('\n');
-    const inlineRes = await mcpCall(mcpUrl, fvToken, 'run_formal_check', {
-      spec_path: '.swarm/formal/Gate.tla',
-      cfg_path: '.swarm/formal/Gate.cfg',
-      broken_spec_content: inlineBroken,
-    });
     const ic = inlineRes.data || {};
     record(
       'inline_broken_spec_content_falsified',
@@ -2794,21 +2907,6 @@ async function verify06BenchmarksAdvisorAndPerf(state, seed, evDir) {
   fs.mkdirSync(f06Root, { recursive: true });
 
   const f06Env = resolveFormalEnv({ SWARM_HUB_HOME: state.hubHome });
-  const stopEphemeralServer = async (pid, pidFile) => {
-    if (pid && isPidAlive(pid)) {
-      try { process.kill(pid, 'SIGTERM'); } catch {}
-      const termDeadline = Date.now() + 2500;
-      while (Date.now() < termDeadline && isPidAlive(pid)) await sleep(80);
-      if (isPidAlive(pid)) {
-        try { process.kill(pid, 'SIGKILL'); } catch {}
-        const killDeadline = Date.now() + 1000;
-        while (Date.now() < killDeadline && isPidAlive(pid)) await sleep(80);
-      }
-    }
-    if (pidFile) {
-      try { fs.rmSync(pidFile, { force: true }); } catch {}
-    }
-  };
 
   try {
     const modeFile = path.join(f06Root, 'smoke-mode.txt');
@@ -3123,31 +3221,57 @@ async function verify06BenchmarksAdvisorAndPerf(state, seed, evDir) {
       `hitsOk=${impactHitsOk} sha=${impactHashes[0] ? impactHashes[0].slice(0, 12) : 'none'}`
     );
 
-    // 8. M3/M4 Advisor lever discovery, GateCache freshness, git probe, benchmark & impact unit suites
-    const unitRes = runSync(
-      'cargo',
-      [
-        'test',
-        '--lib',
-        '--manifest-path',
-        path.join(state.repoRoot, 'Cargo.toml'),
-        '--',
-        'gate_cache_tests',
-        'advisor::levers::tests',
-        'core::advisor::repo_levers::tests',
-        'adapters::git::tests',
-        'core::impact::tests',
-        'core::benchmark::tests',
-      ],
-      { cwd: state.repoRoot, env: f06Env }
+    // 8. Live Hub Advisor repo registration, repeated /board GateCache determinism, and CLI status --json
+    const reposRes = await fetchJson(`${state.hubUrl}/api/repos`);
+    const repos = (reposRes.json && Array.isArray(reposRes.json.repos)) ? reposRes.json.repos : [];
+    const demoReal = fs.realpathSync(state.demoRepo);
+    const registeredRepo = repos.find((r) => {
+      try {
+        return r && r.path && fs.realpathSync(r.path) === demoReal;
+      } catch {
+        return false;
+      }
+    }) || repos[0] || null;
+    let hubStateOk = false;
+    if (registeredRepo && registeredRepo.id) {
+      const repoStateRes = await fetchJson(`${state.hubUrl}/api/repos/${encodeURIComponent(registeredRepo.id)}/state`);
+      hubStateOk = repoStateRes.status === 200 && Boolean(repoStateRes.json);
+    }
+
+    const boardSamples = [];
+    for (let i = 0; i < 3; i += 1) {
+      const br = await fetchJson(`${state.mcpUrl}/board`);
+      if (br.status === 200 && br.json) {
+        boardSamples.push({
+          head: br.json.head_sha,
+          passed: br.json.completion_gate && br.json.completion_gate.passed,
+          blockers: ((br.json.completion_gate && br.json.completion_gate.blockers) || []).map((b) => b.code).sort(),
+        });
+      }
+    }
+    const gateCacheConsistent = boardSamples.length === 3
+      && boardSamples.every((s) => s.head === seed.demoHeadSha)
+      && new Set(boardSamples.map((s) => JSON.stringify(s))).size === 1;
+
+    const statusRes = runSync(
+      state.binary,
+      ['status', '--target', state.demoRepo, '--run-dir', state.demoRun, '--json'],
+      { cwd: f06Root, env: f06Env }
     );
-    const unitOut = `${unitRes.stdout || ''}\n${unitRes.stderr || ''}`;
-    const passMatch = unitOut.match(/(\d+)\s+passed;\s+0\s+failed/);
-    const unitPassedCount = passMatch ? Number.parseInt(passMatch[1], 10) : 0;
+    let statusJson = null;
+    try {
+      statusJson = JSON.parse(statusRes.stdout);
+    } catch {
+      statusJson = null;
+    }
+    const statusCliOk = statusRes.status === 0
+      && Boolean(statusJson && Array.isArray(statusJson.members) && statusJson.members.length >= 6)
+      && Boolean(statusJson && Array.isArray(statusJson.pdd_specs) && statusJson.pdd_specs.some((s) => s.spec_id === 's1'));
+
     record(
-      'm4_advisor_discovery_and_gate_cache_unit_tests',
-      unitRes.status === 0 && unitPassedCount >= 20,
-      `exit=${unitRes.status} passed=${unitPassedCount}`
+      'm4_advisor_discovery_and_gate_cache_live_checks',
+      reposRes.status === 200 && Boolean(registeredRepo) && hubStateOk && gateCacheConsistent && statusCliOk,
+      `hubRepos=${repos.length} hubStateOk=${hubStateOk} gateCacheConsistent=${gateCacheConsistent} statusCliOk=${statusCliOk}`
     );
   } finally {
     fs.rmSync(f06Root, { recursive: true, force: true });

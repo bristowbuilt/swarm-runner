@@ -135,7 +135,7 @@ fn campaign_goal_names_only_roles_and_steps_the_mode_has() {
                 "{mode:?} goal mentions {word}:\n{goal}"
             );
         }
-        assert!(goal.contains("`@reviewer` + `@qa` audit"), "{goal}");
+        assert!(goal.contains("`@reviewer` audit"), "{goal}");
     }
     // All-standard and mixed batches run as standard and keep the spec wording.
     for modes in [

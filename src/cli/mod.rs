@@ -41,7 +41,7 @@ mod bind;
 mod check;
 pub mod gc;
 pub mod stop;
-use crate::core::types::{MemberName, ProofTier, RoleId, Seq};
+use crate::core::types::{MemberName, ProofTier, RoleId, Seq, WorkflowMode};
 use crate::core::visual_qa::VisualQaStatus;
 
 #[derive(Debug, Parser)]
@@ -153,6 +153,9 @@ pub enum Commands {
         name: String,
         #[arg(long, default_value = "")]
         brief: String,
+        /// Workflow mode (`standard`, `quick_fix`/`quick-fix`, `design_iteration`/`design-iteration`).
+        #[arg(long, default_value = "standard")]
+        workflow_mode: String,
     },
     /// Start the local MCP 4-tool board + PDD server for a swarm run.
     McpServe {
@@ -365,7 +368,8 @@ pub async fn run_cli(cli: Cli) -> ExitCode {
             role,
             name,
             brief,
-        } => cmd_render_prompt(&target, &role, &name, &brief),
+            workflow_mode,
+        } => cmd_render_prompt(&target, &role, &name, &brief, &workflow_mode),
         Commands::McpServe {
             target,
             run_dir,
@@ -700,9 +704,21 @@ fn cmd_impact(
     ExitCode::SUCCESS
 }
 
-fn cmd_render_prompt(target: &Path, role_raw: &str, name_raw: &str, brief: &str) -> ExitCode {
+fn cmd_render_prompt(
+    target: &Path,
+    role_raw: &str,
+    name_raw: &str,
+    brief: &str,
+    workflow_mode_raw: &str,
+) -> ExitCode {
     let Some(role) = RoleId::parse(role_raw) else {
         eprintln!("error: unknown role '{role_raw}'");
+        return ExitCode::from(1);
+    };
+    let Some(workflow_mode) = WorkflowMode::parse(workflow_mode_raw) else {
+        eprintln!(
+            "error: unknown --workflow-mode '{workflow_mode_raw}' (expected standard|quick_fix|design_iteration)"
+        );
         return ExitCode::from(1);
     };
     let member_name = match MemberName::parse_any(name_raw) {
@@ -721,7 +737,6 @@ fn cmd_render_prompt(target: &Path, role_raw: &str, name_raw: &str, brief: &str)
     };
     let packs = PacksLoader::default_from_env_or_cwd();
     let proof_tier = config.project.proof_tier;
-    let workflow_mode = crate::core::types::WorkflowMode::Standard;
     let role_persona = packs.load_role_persona(target, role);
     let profile_hints = packs.load_profile_hints(
         target,
