@@ -13,6 +13,8 @@ use crate::core::check_mode::CheckMode;
 use crate::core::completion::{ProofDetail, ProofKind, QaSignOff};
 use crate::core::types::{MemberName, ProofTier, RoleId, Seq, SwarmPlan, WorkspaceMode};
 
+#[path = "mcp_council.rs"]
+mod mcp_council;
 #[path = "mcp_escalate.rs"]
 mod mcp_escalate;
 #[path = "mcp_qa.rs"]
@@ -343,7 +345,8 @@ async fn dispatch_tool_call(
     // A tool call in flight is turn activity; keeps a long `run_check` from tripping the idle timeout.
     // Parking in `swarm_wait` is not activity.
     let _heartbeat = (name != "swarm_wait").then(|| broker.tool_call_heartbeat(actor));
-    let refused = refuse_scout_tool(broker, actor, name, &args);
+    let refused = refuse_blind_council_judge_tool(broker, actor, name, &args)
+        .and_then(|()| refuse_scout_tool(broker, actor, name, &args));
     let result: Result<Value, String> = if let Err(msg) = refused {
         Err(msg)
     } else {
@@ -366,6 +369,7 @@ async fn dispatch_tool_call(
             "run_benchmark" => {
                 off_the_async_threads(|| mcp_verify::handle_run_benchmark(broker, actor, &args))
             }
+            "council_submit" => mcp_council::handle_council_submit(broker, actor, &args),
             "escalate" => mcp_escalate::handle_escalate(broker, actor, &args),
             "request_design_check" => {
                 mcp_escalate::handle_request_design_check(broker, actor, &args).await
@@ -646,6 +650,31 @@ fn handle_post_message(
         }
     }
     Ok(val)
+}
+
+/// Defense-in-depth blinding guard for blind council judges: refuses board-history reads
+/// (`read_board`, `swarm_wait`, etc.), `.swarm/**` path arguments, and `stage: "trace_audit"`
+/// submissions. Normal reviewers and coordinator are unaffected.
+fn refuse_blind_council_judge_tool(
+    broker: &SwarmBroker,
+    actor: &MemberName,
+    tool: &str,
+    args: &Value,
+) -> Result<(), String> {
+    let actor_str = actor.as_str();
+    let by_name = crate::core::council::is_council_judge_identity(actor_str);
+    let by_state = !by_name
+        && broker
+            .get_council_state()
+            .ok()
+            .flatten()
+            .is_some_and(|st| st.expected_judges.iter().any(|j| j == actor_str));
+    if !by_name && !by_state {
+        return Ok(());
+    }
+    let identity = if by_name { actor_str } else { "council-judge" };
+    crate::core::council::check_council_judge_mcp_access(identity, tool, args)
+        .map_err(|err| err.to_string())
 }
 
 /// Scouts are read-only: they may read PDD status but never change PDD state, run checks, or
@@ -1029,6 +1058,7 @@ fn tool_descriptors_with_wait(include_swarm_wait: bool) -> Vec<Value> {
         mcp_verify::run_verification_pack_tool_descriptor(),
         mcp_verify::run_formal_check_tool_descriptor(),
         mcp_verify::run_benchmark_tool_descriptor(),
+        mcp_council::council_submit_tool_descriptor(),
         mcp_escalate::escalate_tool_descriptor(),
         mcp_escalate::request_design_check_tool_descriptor(),
         json!({

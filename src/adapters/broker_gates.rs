@@ -62,6 +62,7 @@ struct GateStoreSnapshot {
     tickets: Vec<Ticket>,
     benchmark_required: bool,
     visual_waiver: Option<VisualWaiver>,
+    council_state: Option<crate::core::council::CouncilState>,
 }
 
 /// All SQLite + git gate fields needed by `GET /board`, collected with minimal locks and git calls.
@@ -302,10 +303,11 @@ impl SwarmBroker {
         max_fix_rounds: usize,
         expected_judges: Vec<String>,
     ) -> Result<crate::core::council::CouncilState, BrokerError> {
-        drop((head_sha, max_fix_rounds, expected_judges));
-        Err(BrokerError::Core(CoreError::InvalidConfig(
-            "not implemented: SwarmBroker::start_council".to_owned(),
-        )))
+        let state =
+            crate::core::council::CouncilState::new(head_sha, max_fix_rounds, expected_judges)?;
+        let guard = self.lock_store()?;
+        guard.save_council_state(&state)?;
+        Ok(state)
     }
 
     /// Loads the persisted live council state from `run.db`, if a council was started.
@@ -314,6 +316,25 @@ impl SwarmBroker {
     ) -> Result<Option<crate::core::council::CouncilState>, BrokerError> {
         let guard = self.lock_store()?;
         Ok(guard.load_council_state()?)
+    }
+
+    /// Validates caller identity/role separation, applies a typed [`crate::core::council::CouncilSubmitPayload`]
+    /// to the active council state machine, and persists the updated state atomically in `run.db`.
+    pub fn submit_council(
+        &self,
+        actor: &MemberName,
+        payload: crate::core::council::CouncilSubmitPayload,
+    ) -> Result<serde_json::Value, BrokerError> {
+        let actor_role = self.member_role(actor)?;
+        let guard = self.lock_store()?;
+        let mut state = guard.load_council_state()?.ok_or_else(|| {
+            BrokerError::Core(CoreError::InvalidConfig(
+                "no active council evaluation in this run; call start_council first".to_owned(),
+            ))
+        })?;
+        let response = apply_council_submission(&mut state, actor, actor_role, payload)?;
+        guard.save_council_state(&state)?;
+        Ok(response)
     }
 
     /// Persists the resolved `t=0` Jev launch plan into `run.db`.
@@ -1573,6 +1594,7 @@ impl SwarmBroker {
             Some(raw) => serde_json::from_str(&raw).ok(),
             None => None,
         };
+        let council_state = guard.load_council_state()?;
         Ok(GateStoreSnapshot {
             workflow_mode,
             proof_tier,
@@ -1583,6 +1605,7 @@ impl SwarmBroker {
             tickets,
             benchmark_required,
             visual_waiver,
+            council_state,
         })
     }
 
@@ -1624,34 +1647,59 @@ impl SwarmBroker {
                 merged: t.merged_sha.is_some(),
             })
             .collect();
-        let gate = evaluate_completion_gate(&CompletionGateContext {
-            workflow_mode: snap.workflow_mode,
-            proof_tier: snap.proof_tier,
-            current_head_sha: current_head_sha.as_deref(),
-            changed_files_count: changed_files.len(),
-            has_builders,
-            builders: &builders,
-            tickets: &tickets,
-            specs: &snap.specs,
-            ledger: &snap.ledger,
-            frontend_ui_active,
-            ui_files_changed,
-            visual_waiver: snap.visual_waiver.as_ref(),
-            formal_files_changed,
-            override_reason,
-            min_mutation_kill_rate: self
-                .project_config()
-                .project
-                .mutation_testing
-                .then(|| snap.proof_tier.min_mutation_kill_rate())
-                .flatten(),
-            unreviewed_commits: &unreviewed,
-            discovered_verification_packs: &pack_names,
-            bench_files_changed,
-            benchmark_opt_in,
-            discovered_benchmarks: &benchmark_names,
-            council_gate: None,
-        });
+        let min_mutation_kill_rate = self
+            .project_config()
+            .project
+            .mutation_testing
+            .then(|| snap.proof_tier.min_mutation_kill_rate())
+            .flatten();
+
+        let eval_with = |council_gate: Option<&crate::core::council::CouncilGateDecision>,
+                         override_arg: Option<&str>| {
+            evaluate_completion_gate(&CompletionGateContext {
+                workflow_mode: snap.workflow_mode,
+                proof_tier: snap.proof_tier,
+                current_head_sha: current_head_sha.as_deref(),
+                changed_files_count: changed_files.len(),
+                has_builders,
+                builders: &builders,
+                tickets: &tickets,
+                specs: &snap.specs,
+                ledger: &snap.ledger,
+                frontend_ui_active,
+                ui_files_changed,
+                visual_waiver: snap.visual_waiver.as_ref(),
+                formal_files_changed,
+                override_reason: override_arg,
+                min_mutation_kill_rate,
+                unreviewed_commits: &unreviewed,
+                discovered_verification_packs: &pack_names,
+                bench_files_changed,
+                benchmark_opt_in,
+                discovered_benchmarks: &benchmark_names,
+                council_gate,
+            })
+        };
+
+        let gate = if let Some(ref council_state) = snap.council_state {
+            let base_gate = eval_with(None, None);
+            let decision = if current_head_sha
+                .as_deref()
+                .is_some_and(|head| head != council_state.head_sha)
+            {
+                crate::core::council::CouncilGateDecision::Pending {
+                    reason: format!(
+                        "Active council evaluation is anchored to {}, not current HEAD.",
+                        council_state.head_sha
+                    ),
+                }
+            } else {
+                council_state.evaluate_gate(base_gate.passed)
+            };
+            eval_with(Some(&decision), override_reason)
+        } else {
+            eval_with(None, override_reason)
+        };
         (current_head_sha, gate)
     }
 
@@ -2124,6 +2172,110 @@ fn is_benchmark_file(path: &str) -> bool {
     let norm = norm.trim_start_matches("./");
     norm.strip_prefix(".swarm/bench/")
         .is_some_and(|rest| !rest.split('/').any(|seg| matches!(seg, "out" | "tmp")))
+}
+
+fn council_denied(actor: &MemberName, reason: String) -> BrokerError {
+    BrokerError::Core(CoreError::PermissionDenied {
+        actor: actor.as_str().to_owned(),
+        action: "council_submit",
+        reason,
+    })
+}
+
+fn ensure_matching_judge_id(
+    actor: &MemberName,
+    submitted_judge_id: &str,
+) -> Result<(), BrokerError> {
+    if submitted_judge_id != actor.as_str() {
+        return Err(council_denied(
+            actor,
+            format!(
+                "spoofed judge_id '{submitted_judge_id}': authenticated bearer token belongs to '{}'",
+                actor.as_str()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn apply_council_submission(
+    state: &mut crate::core::council::CouncilState,
+    actor: &MemberName,
+    actor_role: RoleId,
+    payload: crate::core::council::CouncilSubmitPayload,
+) -> Result<serde_json::Value, BrokerError> {
+    use crate::core::council::{CouncilSubmitPayload, is_council_judge_identity};
+
+    let actor_name = actor.as_str();
+    let is_judge = is_council_judge_identity(actor_name)
+        || state.expected_judges.iter().any(|j| j == actor_name);
+
+    match payload {
+        CouncilSubmitPayload::Judge(sub) => {
+            ensure_matching_judge_id(actor, &sub.judge_id)?;
+            if !is_independent_qa_role(actor_role) {
+                return Err(council_denied(
+                    actor,
+                    format!(
+                        "role '{}' cannot submit Stage 1 council judge evaluations",
+                        actor_role.as_str()
+                    ),
+                ));
+            }
+            state.submit_judge(sub)?;
+            Ok(serde_json::json!({
+                "status": "accepted",
+                "stage": "judge",
+                "judge_id": actor_name,
+                "submitted_judges": state.judge_submissions.len(),
+                "expected_judges": state.expected_judges.len(),
+            }))
+        }
+        CouncilSubmitPayload::TraceAudit(sub) => {
+            if is_judge {
+                return Err(council_denied(
+                    actor,
+                    format!(
+                        "blind council judge '{actor_name}' may not submit Stage 2 trace_audit"
+                    ),
+                ));
+            }
+            if !is_independent_qa_role(actor_role) && !actor.is_coordinator() {
+                return Err(council_denied(
+                    actor,
+                    format!(
+                        "role '{}' cannot submit Stage 2 trace_audit",
+                        actor_role.as_str()
+                    ),
+                ));
+            }
+            let outcome = state.submit_trace_audit(sub)?;
+            Ok(serde_json::json!({
+                "status": "accepted",
+                "stage": "trace_audit",
+                "outcome": outcome,
+            }))
+        }
+        CouncilSubmitPayload::Appeal(sub) => {
+            ensure_matching_judge_id(actor, &sub.judge_id)?;
+            state.submit_appeal(sub)?;
+            Ok(serde_json::json!({
+                "status": "accepted",
+                "stage": "appeal",
+                "judge_id": actor_name,
+            }))
+        }
+        CouncilSubmitPayload::FixVerify(sub) => {
+            ensure_matching_judge_id(actor, &sub.judge_id)?;
+            state.submit_fix_verify(sub)?;
+            Ok(serde_json::json!({
+                "status": "accepted",
+                "stage": "fix_verify",
+                "judge_id": actor_name,
+                "fix_round": state.fix_round,
+            }))
+        }
+    }
 }
 
 fn signoff_refused(actor: &MemberName, reason: String) -> BrokerError {

@@ -703,18 +703,17 @@ impl BoardStore {
         &self,
         state: &crate::core::council::CouncilState,
     ) -> Result<(), StoreError> {
-        let _ = state;
-        Err(StoreError::Core(CoreError::InvalidConfig(
-            "not implemented: BoardStore::save_council_state".to_owned(),
-        )))
+        let encoded = serde_json::to_string(state)?;
+        self.set_meta("council_state", &encoded)
     }
 
     /// Loads the persisted [`crate::core::council::CouncilState`] from `run.db`, if active.
     pub fn load_council_state(
         &self,
     ) -> Result<Option<crate::core::council::CouncilState>, StoreError> {
-        Err(StoreError::Core(CoreError::InvalidConfig(
-            "not implemented: BoardStore::load_council_state".to_owned(),
-        )))
+        match self.get_meta("council_state")? {
+            Some(raw) => Ok(Some(serde_json::from_str(&raw)?)),
+            None => Ok(None),
+        }
     }
 }

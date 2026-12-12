@@ -3,24 +3,19 @@
 //!
 //! Strictly 100% pure: zero filesystem, subprocess, network, async runtime, or adapter imports.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::core::error::CoreError;
-use crate::core::providers::{Billing, ModelFamily, ModelsConfig, ProviderId};
-use crate::core::reasoning::ReasoningEffort;
+pub use crate::core::providers::{
+    CouncilConfig, CouncilJudgeSpec, DEFAULT_MAX_FIX_ROUNDS, HARD_MAX_FIX_ROUNDS,
+    MAX_COUNCIL_JUDGES, validate_repo_relative_rubric_path,
+};
+use crate::core::providers::{ModelFamily, ModelsConfig, ProviderId, classify_model_family};
 use crate::core::types::ProofTier;
-
-/// Hard upper bound on council panel size (never 3 redundant judges like opus + fable).
-pub const MAX_COUNCIL_JUDGES: usize = 2;
-
-/// Default maximum remediation fix rounds after Stage 2/3 before escalating to the owner.
-pub const DEFAULT_MAX_FIX_ROUNDS: usize = 1;
-
-/// Hard upper bound on remediation fix rounds to prevent infinite review loops.
-pub const HARD_MAX_FIX_ROUNDS: usize = 3;
 
 /// Maximum score of the built-in 7-category council rubric.
 pub const DEFAULT_RUBRIC_MAX_SCORE: u32 = 100;
@@ -45,75 +40,6 @@ pub const RULE_5_BASELINE_DELTA_TEXT: &str = "\
 - Pre-existing gaps unchanged from `base` MUST be tagged `Inherited / Baseline Gap` (`0 pt` deduction).\n\
 - Contradictions between visual boards and authoritative backend specs MUST be tagged `Spec Conflict` (`0 pt` deduction).\n\
 - Guard-forced minimal design-system tokens/primitives MUST be separated from feature-view boundary creep.\n";
-
-const fn default_council_enabled() -> bool {
-    true
-}
-
-const fn default_max_judges() -> usize {
-    MAX_COUNCIL_JUDGES
-}
-
-const fn default_max_fix_rounds() -> usize {
-    DEFAULT_MAX_FIX_ROUNDS
-}
-
-/// Explicit judge target in `[council]` configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CouncilJudgeSpec {
-    pub driver: String,
-    pub provider: String,
-    pub model: String,
-    #[serde(default)]
-    pub command: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reasoning_effort: Option<ReasoningEffort>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub billing: Option<Billing>,
-}
-
-/// `[council]` configuration block inside `ModelsConfig` (`.swarm/models.toml` or global `models.toml`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CouncilConfig {
-    #[serde(default = "default_council_enabled")]
-    pub enabled: bool,
-    #[serde(default = "default_max_judges")]
-    pub max_judges: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub judges: Vec<CouncilJudgeSpec>,
-    #[serde(default = "default_max_fix_rounds")]
-    pub max_fix_rounds: usize,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rubric_path: Option<String>,
-}
-
-impl Default for CouncilConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            max_judges: MAX_COUNCIL_JUDGES,
-            judges: Vec::new(),
-            max_fix_rounds: DEFAULT_MAX_FIX_ROUNDS,
-            rubric_path: None,
-        }
-    }
-}
-
-impl CouncilConfig {
-    /// Returns `true` when this config equals `Self::default()` (used for clean TOML/JSON serialization).
-    pub fn is_default(&self) -> bool {
-        *self == Self::default()
-    }
-
-    /// Validates hard council caps (`max_judges` in `1..=2`, `judges.len() <= max_judges`,
-    /// distinct model families for explicit pairs, bounded `max_fix_rounds`, safe `rubric_path`).
-    pub fn validate(&self) -> Result<(), CoreError> {
-        let _ = self;
-        Err(CoreError::InvalidConfig(
-            "not implemented: CouncilConfig::validate".to_owned(),
-        ))
-    }
-}
 
 /// Pure inputs determining whether a run uses the single cross-family reviewer or the 2-judge council.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,9 +66,53 @@ pub enum CouncilTriggerDecision {
 
 /// Resolves whether the run triggers the 2-judge blind council or keeps the single cross-family reviewer.
 pub fn resolve_council_trigger(input: &CouncilTriggerInput) -> CouncilTriggerDecision {
-    let _ = input;
-    CouncilTriggerDecision::SingleCrossFamilyReviewer {
-        reason: "not implemented: resolve_council_trigger".to_owned(),
+    match input.cli_council {
+        Some(false) => CouncilTriggerDecision::SingleCrossFamilyReviewer {
+            reason: "Explicit --no-council override disables the 2-judge blind council.".to_owned(),
+        },
+        Some(true) => CouncilTriggerDecision::TwoJudgeCouncil {
+            explicit: true,
+            reason: "Explicit --council override requires the 2-judge blind council.".to_owned(),
+        },
+        None => {
+            if !input.config_enabled {
+                return CouncilTriggerDecision::SingleCrossFamilyReviewer {
+                    reason: "[council].enabled is false in effective models config.".to_owned(),
+                };
+            }
+            if input.merged_ticket_count >= 2 {
+                return CouncilTriggerDecision::TwoJudgeCouncil {
+                    explicit: false,
+                    reason: format!(
+                        "Multi-ticket batch ({} merged tickets) auto-triggers 2-judge blind council.",
+                        input.merged_ticket_count
+                    ),
+                };
+            }
+            if input.hardened_tier {
+                return CouncilTriggerDecision::TwoJudgeCouncil {
+                    explicit: false,
+                    reason: "Hardened proof tier auto-triggers 2-judge blind council.".to_owned(),
+                };
+            }
+            if input.proof_tier == ProofTier::Formal {
+                return CouncilTriggerDecision::TwoJudgeCouncil {
+                    explicit: false,
+                    reason: "Formal proof tier auto-triggers 2-judge blind council.".to_owned(),
+                };
+            }
+            if input.jev_council == Some(true) {
+                return CouncilTriggerDecision::TwoJudgeCouncil {
+                    explicit: false,
+                    reason: "Locked Jev routing recommendation selected 2-judge blind council."
+                        .to_owned(),
+                };
+            }
+            CouncilTriggerDecision::SingleCrossFamilyReviewer {
+                reason: "Single-ticket non-hardened run keeps the single cross-family reviewer."
+                    .to_owned(),
+            }
+        }
     }
 }
 
@@ -165,6 +135,13 @@ pub enum CouncilPanelSelection {
     },
 }
 
+fn is_provider_healthy(provider: &str, healthy_providers: &[ProviderId]) -> bool {
+    let trimmed = provider.trim();
+    healthy_providers
+        .iter()
+        .any(|p| p.as_str().eq_ignore_ascii_case(trimmed))
+}
+
 /// Selects at most 2 distinct flagship model-family judges from healthy configured providers,
 /// prioritizing families that did not review the individual tickets and never silently substituting
 /// an unavailable provider.
@@ -174,21 +151,207 @@ pub fn select_council_judges(
     ticket_reviewer_families: &[ModelFamily],
     explicit_request: bool,
 ) -> Result<CouncilPanelSelection, CoreError> {
-    let _ = (
+    config.council.validate()?;
+    if !config.council.judges.is_empty() {
+        return Ok(select_explicit_council_judges(
+            &config.council,
+            healthy_providers,
+            explicit_request,
+        ));
+    }
+    Ok(select_auto_council_judges(
         config,
         healthy_providers,
         ticket_reviewer_families,
         explicit_request,
-    );
-    Err(CoreError::InvalidConfig(
-        "not implemented: select_council_judges".to_owned(),
     ))
+}
+
+fn select_explicit_council_judges(
+    council: &CouncilConfig,
+    healthy_providers: &[ProviderId],
+    explicit_request: bool,
+) -> CouncilPanelSelection {
+    let mut healthy_explicit = Vec::new();
+    let mut unavailable = Vec::new();
+    for judge in &council.judges {
+        if is_provider_healthy(&judge.provider, healthy_providers) {
+            healthy_explicit.push(judge.clone());
+        } else {
+            unavailable.push(format!("{}/{}", judge.provider, judge.model));
+        }
+    }
+    let available_families: Vec<ModelFamily> = healthy_explicit
+        .iter()
+        .map(|j| classify_model_family(&j.provider, &j.model))
+        .collect();
+
+    if !unavailable.is_empty() {
+        if explicit_request || healthy_explicit.is_empty() {
+            return CouncilPanelSelection::PreflightError {
+                message: format!(
+                    "Configured [council].judges provider(s) unavailable ({}); refusing to silently substitute another provider. Authenticate the missing provider or update [council].judges.",
+                    unavailable.join(", ")
+                ),
+                available_families,
+            };
+        }
+        return if let Some(single_candidate) = healthy_explicit.into_iter().next() {
+            let family = classify_model_family(&single_candidate.provider, &single_candidate.model);
+            CouncilPanelSelection::EscalateSingleFamily {
+                single_candidate,
+                family,
+                reason: format!(
+                    "Configured [council].judges provider(s) unavailable ({}); escalate to confirm downgrading to the single healthy configured judge rather than silently substituting.",
+                    unavailable.join(", ")
+                ),
+            }
+        } else {
+            CouncilPanelSelection::PreflightError {
+                message: format!(
+                    "Configured [council].judges provider(s) unavailable ({}).",
+                    unavailable.join(", ")
+                ),
+                available_families,
+            }
+        };
+    }
+
+    let target_count = council.max_judges.min(MAX_COUNCIL_JUDGES);
+    if healthy_explicit.len() >= target_count {
+        healthy_explicit.truncate(target_count);
+        return CouncilPanelSelection::Ready {
+            judges: healthy_explicit,
+        };
+    }
+    if let Some(single_candidate) = healthy_explicit.into_iter().next() {
+        let family = classify_model_family(&single_candidate.provider, &single_candidate.model);
+        if explicit_request {
+            return CouncilPanelSelection::PreflightError {
+                message: format!(
+                    "Explicit --council requires 2 distinct healthy flagship model families, but [council].judges only configures 1 ({family:?})."
+                ),
+                available_families: vec![family],
+            };
+        }
+        return CouncilPanelSelection::EscalateSingleFamily {
+            single_candidate,
+            family,
+            reason: "Only 1 configured [council].judges entry is present; escalate to confirm single-reviewer downgrade.".to_owned(),
+        };
+    }
+    CouncilPanelSelection::PreflightError {
+        message: "No healthy providers are available for [council].judges.".to_owned(),
+        available_families: Vec::new(),
+    }
+}
+
+fn select_auto_council_judges(
+    config: &ModelsConfig,
+    healthy_providers: &[ProviderId],
+    ticket_reviewer_families: &[ModelFamily],
+    explicit_request: bool,
+) -> CouncilPanelSelection {
+    let mut by_family: Vec<(ModelFamily, CouncilJudgeSpec)> = Vec::new();
+    let configured_targets = std::iter::once(&config.defaults).chain(config.roles.values());
+    for target in configured_targets {
+        if !is_provider_healthy(&target.provider, healthy_providers) {
+            continue;
+        }
+        let family = classify_model_family(&target.provider, &target.model);
+        if by_family.iter().any(|(existing, _)| existing == &family) {
+            continue;
+        }
+        by_family.push((
+            family,
+            CouncilJudgeSpec {
+                driver: target.driver.clone(),
+                provider: target.provider.clone(),
+                model: target.model.clone(),
+                command: target.command.clone(),
+                reasoning_effort: target.reasoning_effort,
+                billing: target.billing,
+            },
+        ));
+    }
+
+    // Prioritize families that did NOT review the tickets, while keeping reviewed families
+    // eligible (deprioritized, never excluded).
+    let (unreviewed, reviewed): (Vec<_>, Vec<_>) = by_family
+        .into_iter()
+        .partition(|(fam, _)| !ticket_reviewer_families.contains(fam));
+    let mut ordered = unreviewed;
+    ordered.extend(reviewed);
+
+    let target_count = config.council.max_judges.min(MAX_COUNCIL_JUDGES);
+    if ordered.len() >= target_count {
+        let judges = ordered
+            .into_iter()
+            .take(target_count)
+            .map(|(_, spec)| spec)
+            .collect();
+        return CouncilPanelSelection::Ready { judges };
+    }
+
+    if let Some((family, single_candidate)) = ordered.into_iter().next() {
+        if explicit_request {
+            return CouncilPanelSelection::PreflightError {
+                message: format!(
+                    "Explicit --council requires 2 distinct healthy flagship model families, but only 1 ({family:?} via {}/{}) is configured and healthy. Connect a second provider or pass --no-council.",
+                    single_candidate.provider, single_candidate.model
+                ),
+                available_families: vec![family],
+            };
+        }
+        return CouncilPanelSelection::EscalateSingleFamily {
+            single_candidate,
+            family,
+            reason: "Auto-triggered 2-judge council found only 1 healthy configured model family; escalate to confirm single-reviewer downgrade instead of faking a 2-judge panel.".to_owned(),
+        };
+    }
+
+    CouncilPanelSelection::PreflightError {
+        message: "No healthy configured provider families are available for the 2-judge council. Authenticate at least two providers in distinct model families.".to_owned(),
+        available_families: Vec::new(),
+    }
+}
+
+/// Returns `true` when `role_or_member` names a blind council judge identity.
+pub fn is_council_judge_identity(role_or_member: &str) -> bool {
+    let lower = role_or_member.trim().to_ascii_lowercase();
+    lower == "council-judge"
+        || lower == "council_judge"
+        || lower.starts_with("council-judge-")
+        || lower.starts_with("council_judge_")
 }
 
 /// Returns `false` if `path` targets or traverses `.swarm` / `.swarm/**` (hard blinding guard).
 pub fn is_council_judge_path_allowed(path: &str) -> bool {
-    let _ = path;
+    if path.contains('\0') {
+        return false;
+    }
+    let normalized = path.replace('\\', "/");
+    for seg in normalized.split('/') {
+        if seg.trim().eq_ignore_ascii_case(".swarm") {
+            return false;
+        }
+    }
     true
+}
+
+fn value_contains_forbidden_swarm_path(val: &Value) -> bool {
+    match val {
+        Value::String(s) => {
+            if !is_council_judge_path_allowed(s) {
+                return true;
+            }
+            let lower = s.to_ascii_lowercase();
+            lower.contains(".swarm/") || lower.contains(".swarm\\") || lower.trim() == ".swarm"
+        }
+        Value::Array(items) => items.iter().any(value_contains_forbidden_swarm_path),
+        Value::Object(map) => map.values().any(value_contains_forbidden_swarm_path),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
 }
 
 /// Defense-in-depth MCP/tool access guard for blind council judge roles: rejects `.swarm/**`
@@ -198,7 +361,43 @@ pub fn check_council_judge_mcp_access(
     tool_name: &str,
     args: &Value,
 ) -> Result<(), CoreError> {
-    let _ = (role_or_member, tool_name, args);
+    if !is_council_judge_identity(role_or_member) {
+        return Ok(());
+    }
+    let tool = tool_name.trim();
+    if matches!(
+        tool,
+        "read_board" | "swarm_wait" | "write_notes" | "pdd" | "swarm" | "escalate"
+    ) {
+        return Err(CoreError::PermissionDenied {
+            actor: role_or_member.to_owned(),
+            action: "council_blind_guard",
+            reason: format!(
+                "blind council judge '{role_or_member}' is prohibited from calling '{tool}' (board/run metadata is blinded)"
+            ),
+        });
+    }
+    if tool == "council_submit" {
+        if args.get("stage").and_then(Value::as_str) == Some("trace_audit") {
+            return Err(CoreError::PermissionDenied {
+                actor: role_or_member.to_owned(),
+                action: "council_submit",
+                reason: format!(
+                    "blind council judge '{role_or_member}' may not submit stage='trace_audit'"
+                ),
+            });
+        }
+        return Ok(());
+    }
+    if value_contains_forbidden_swarm_path(args) {
+        return Err(CoreError::PermissionDenied {
+            actor: role_or_member.to_owned(),
+            action: "council_blind_guard",
+            reason: format!(
+                "blind council judge '{role_or_member}' may not reference '.swarm/**' paths in '{tool}'"
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -230,14 +429,44 @@ pub struct ResolvedRubric {
     pub categories: Vec<RubricCategory>,
 }
 
+/// Returns the built-in 7 rubric categories summing to [`DEFAULT_RUBRIC_MAX_SCORE`].
+pub fn default_council_rubric_categories() -> Vec<RubricCategory> {
+    DEFAULT_COUNCIL_RUBRIC_CATEGORIES
+        .iter()
+        .map(|(name, max_points)| RubricCategory {
+            name: (*name).to_owned(),
+            max_points: *max_points,
+        })
+        .collect()
+}
+
 /// Renders the built-in 100-point 7-category council rubric including Rule 5.
 pub fn default_council_rubric_markdown() -> String {
-    String::new()
+    let mut md = String::from("# Default 100-Point Council Rubric\n\n## Categories\n");
+    for (name, max_pts) in DEFAULT_COUNCIL_RUBRIC_CATEGORIES {
+        let _ = writeln!(md, "- **{name}**: {max_pts} pts");
+    }
+    md.push('\n');
+    md.push_str(RULE_5_BASELINE_DELTA_TEXT);
+    md
 }
 
 /// Guarantees Rule 5 (Baseline-Delta & Spec-Conflict Rule) is present in `rubric_markdown`.
 pub fn ensure_rule_5_enforced(rubric_markdown: &str) -> String {
-    rubric_markdown.to_owned()
+    if rubric_markdown.contains("Inherited / Baseline Gap")
+        && rubric_markdown.contains("Spec Conflict")
+    {
+        return rubric_markdown.to_owned();
+    }
+    let mut out = rubric_markdown.to_owned();
+    if !out.is_empty() {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+    out.push_str(RULE_5_BASELINE_DELTA_TEXT);
+    out
 }
 
 /// Stage 1 judge verdict.
@@ -397,16 +626,107 @@ pub enum CouncilSubmitPayload {
     FixVerify(FixVerifySubmission),
 }
 
+/// Forbidden substrings (case-insensitive) that leak harness, model, or internal role metadata.
+const FORBIDDEN_APPEAL_SUBSTRINGS: &[&str] = &[
+    "swarm-runner",
+    "swarm_runner",
+    "trace-auditor",
+    "trace_auditor",
+    "council-judge",
+    "council_judge",
+    "whole-run-reviewer",
+    "gpt-5",
+    "gpt-4",
+    "run.db",
+    "plan.json",
+    ".swarm/",
+    ".swarm\\",
+    "@builder",
+    "@coordinator",
+    "@reviewer",
+    "@qa",
+    "@scout",
+    "@spec-author",
+    "@visual-critic",
+    "@formal-verifier",
+    "@mechanic",
+    "@advisor",
+    "@trace-auditor",
+];
+
+/// Forbidden whole-word tokens (case-insensitive) that leak model or provider identities.
+const FORBIDDEN_APPEAL_WORDS: &[&str] = &[
+    "claude",
+    "anthropic",
+    "opus",
+    "sonnet",
+    "haiku",
+    "fable",
+    "gemini",
+    "google",
+    "carbon",
+    "neon",
+    "gemma",
+    "openai",
+    "chatgpt",
+    "codex",
+    "deepseek",
+    "antigravity",
+    "opencode",
+];
+
 /// Rejects any model/provider names, `swarm-runner` harness references, or agent role labels
 /// (`@builder`, `@coordinator`, `@reviewer`, etc.) in Stage 3 appeal text.
 pub fn validate_anonymized_appeal_text(text: &str) -> Result<(), CoreError> {
-    let _ = text;
+    let lower = text.to_ascii_lowercase();
+    for needle in FORBIDDEN_APPEAL_SUBSTRINGS {
+        if lower.contains(needle) {
+            return Err(CoreError::InvalidConfig(format!(
+                "Stage 3 appeal text must be strictly anonymized; forbidden token '{needle}' detected"
+            )));
+        }
+    }
+    for word in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if word.is_empty() {
+            continue;
+        }
+        if FORBIDDEN_APPEAL_WORDS.contains(&word) {
+            return Err(CoreError::InvalidConfig(format!(
+                "Stage 3 appeal text must be strictly anonymized; forbidden model/provider token '{word}' detected"
+            )));
+        }
+    }
     Ok(())
 }
 
 /// Validates every [`AppealBullet`] for objective `file` + `citation` presence and strict anonymization.
 pub fn validate_appeal_bullets(bullets: &[AppealBullet]) -> Result<(), CoreError> {
-    let _ = bullets;
+    for (idx, bullet) in bullets.iter().enumerate() {
+        if bullet.file.trim().is_empty() {
+            return Err(CoreError::InvalidConfig(format!(
+                "appeal_bullets[{idx}].file must not be empty"
+            )));
+        }
+        if !is_council_judge_path_allowed(&bullet.file) {
+            return Err(CoreError::InvalidConfig(format!(
+                "appeal_bullets[{idx}].file must not reference '.swarm/**': '{}'",
+                bullet.file
+            )));
+        }
+        if bullet.citation.trim().is_empty() {
+            return Err(CoreError::InvalidConfig(format!(
+                "appeal_bullets[{idx}].citation must not be empty"
+            )));
+        }
+        if bullet.rationale.trim().is_empty() {
+            return Err(CoreError::InvalidConfig(format!(
+                "appeal_bullets[{idx}].rationale must not be empty"
+            )));
+        }
+        validate_anonymized_appeal_text(&bullet.file)?;
+        validate_anonymized_appeal_text(&bullet.citation)?;
+        validate_anonymized_appeal_text(&bullet.rationale)?;
+    }
     Ok(())
 }
 
@@ -604,18 +924,127 @@ impl CouncilState {
         max_fix_rounds: usize,
         expected_judges: Vec<String>,
     ) -> Result<Self, CoreError> {
-        let _ = (head_sha, max_fix_rounds, expected_judges);
-        Err(CoreError::InvalidConfig(
-            "not implemented: CouncilState::new".to_owned(),
-        ))
+        if head_sha.trim().is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "council head_sha must not be empty".to_owned(),
+            ));
+        }
+        if max_fix_rounds > HARD_MAX_FIX_ROUNDS {
+            return Err(CoreError::InvalidConfig(format!(
+                "council max_fix_rounds ({max_fix_rounds}) exceeds hard cap {HARD_MAX_FIX_ROUNDS}"
+            )));
+        }
+        if expected_judges.is_empty() || expected_judges.len() > MAX_COUNCIL_JUDGES {
+            return Err(CoreError::InvalidConfig(format!(
+                "council expected_judges must have 1..={MAX_COUNCIL_JUDGES} entries (got {})",
+                expected_judges.len()
+            )));
+        }
+        let mut unique = BTreeSet::new();
+        for judge in &expected_judges {
+            let trimmed = judge.trim();
+            if trimmed.is_empty() {
+                return Err(CoreError::InvalidConfig(
+                    "council expected_judges must not contain empty judge_id".to_owned(),
+                ));
+            }
+            if !unique.insert(trimmed.to_owned()) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "duplicate judge_id '{trimmed}' in council expected_judges"
+                )));
+            }
+        }
+        Ok(Self {
+            head_sha,
+            max_fix_rounds,
+            fix_round: 0,
+            expected_judges,
+            judge_submissions: BTreeMap::new(),
+            trace_audit: None,
+            appeals: BTreeMap::new(),
+            fix_verifications: BTreeMap::new(),
+        })
     }
 
     /// Records a Stage 1 blind judge submission.
     pub fn submit_judge(&mut self, submission: JudgeSubmission) -> Result<(), CoreError> {
-        drop(submission);
-        Err(CoreError::InvalidConfig(
-            "not implemented: CouncilState::submit_judge".to_owned(),
-        ))
+        if !self.expected_judges.contains(&submission.judge_id) {
+            return Err(CoreError::InvalidConfig(format!(
+                "unexpected judge_id '{}'; expected one of {:?}",
+                submission.judge_id, self.expected_judges
+            )));
+        }
+        if submission.strengths.len() > 3 {
+            return Err(CoreError::InvalidConfig(format!(
+                "Stage 1 judge '{}' submitted {} strengths (max 3)",
+                submission.judge_id,
+                submission.strengths.len()
+            )));
+        }
+        if submission.weaknesses.len() > 3 {
+            return Err(CoreError::InvalidConfig(format!(
+                "Stage 1 judge '{}' submitted {} weaknesses (max 3)",
+                submission.judge_id,
+                submission.weaknesses.len()
+            )));
+        }
+        if submission.category_scores.is_empty() {
+            return Err(CoreError::InvalidConfig(format!(
+                "Stage 1 judge '{}' must provide category_scores",
+                submission.judge_id
+            )));
+        }
+        let mut total_score: u32 = 0;
+        for (cat, &pts) in &submission.category_scores {
+            if let Some((_, max_pts)) = DEFAULT_COUNCIL_RUBRIC_CATEGORIES
+                .iter()
+                .find(|(name, _)| *name == cat.as_str())
+                && pts > *max_pts
+            {
+                return Err(CoreError::InvalidConfig(format!(
+                    "Stage 1 judge '{}' category '{}' score {} exceeds max {max_pts}",
+                    submission.judge_id, cat, pts
+                )));
+            }
+            total_score = total_score.checked_add(pts).ok_or_else(|| {
+                CoreError::InvalidConfig("category_scores overflowed u32".to_owned())
+            })?;
+        }
+        if total_score > DEFAULT_RUBRIC_MAX_SCORE {
+            return Err(CoreError::InvalidConfig(format!(
+                "Stage 1 judge '{}' category_scores sum ({total_score}) exceeds rubric max ({DEFAULT_RUBRIC_MAX_SCORE})",
+                submission.judge_id
+            )));
+        }
+        let mut seen_finding_ids = BTreeSet::new();
+        for finding in &submission.findings {
+            if finding.id.trim().is_empty() {
+                return Err(CoreError::InvalidConfig(
+                    "Stage 1 finding id must not be empty".to_owned(),
+                ));
+            }
+            if finding.file.trim().is_empty() {
+                return Err(CoreError::InvalidConfig(format!(
+                    "Stage 1 finding '{}' file must not be empty",
+                    finding.id
+                )));
+            }
+            if finding.mechanism.trim().is_empty() {
+                return Err(CoreError::InvalidConfig(format!(
+                    "Stage 1 finding '{}' mechanism must not be empty",
+                    finding.id
+                )));
+            }
+            if !seen_finding_ids.insert(finding.id.as_str()) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "duplicate Stage 1 finding id '{}' from judge '{}'",
+                    finding.id, submission.judge_id
+                )));
+            }
+        }
+        self.judge_submissions
+            .insert(submission.judge_id.clone(), submission);
+        Ok(())
     }
 
     /// Records a Stage 2 read-only trace audit classification and determines Stage 3 appeal routing.
@@ -623,57 +1052,681 @@ impl CouncilState {
         &mut self,
         submission: TraceAuditSubmission,
     ) -> Result<TraceAuditOutcome, CoreError> {
-        drop(submission);
-        Err(CoreError::InvalidConfig(
-            "not implemented: CouncilState::submit_trace_audit".to_owned(),
-        ))
+        let missing_judges: Vec<&str> = self
+            .expected_judges
+            .iter()
+            .filter(|j| !self.judge_submissions.contains_key(j.as_str()))
+            .map(String::as_str)
+            .collect();
+        if !missing_judges.is_empty() {
+            return Err(CoreError::InvalidConfig(format!(
+                "cannot submit Stage 2 trace_audit before all expected Stage 1 judges submit (missing: {})",
+                missing_judges.join(", ")
+            )));
+        }
+
+        // Map (judge_id, finding_id) -> &CouncilFinding from Stage 1 submissions.
+        let mut stage1_findings: BTreeMap<(&str, &str), &CouncilFinding> = BTreeMap::new();
+        for (judge_id, sub) in &self.judge_submissions {
+            for finding in &sub.findings {
+                stage1_findings.insert((judge_id.as_str(), finding.id.as_str()), finding);
+            }
+        }
+
+        let mut seen_entries: BTreeSet<(&str, &str)> = BTreeSet::new();
+        let mut baseline_withdrawn = Vec::new();
+        let mut conceded = Vec::new();
+        let mut appeal_targets: BTreeMap<String, Vec<String>> = BTreeMap::new();
+
+        for entry in &submission.entries {
+            let key = (entry.judge_id.as_str(), entry.finding_id.as_str());
+            let Some(&finding) = stage1_findings.get(&key) else {
+                return Err(CoreError::InvalidConfig(format!(
+                    "trace_audit entry references unknown finding '{}' for judge '{}'",
+                    entry.finding_id, entry.judge_id
+                )));
+            };
+            if !seen_entries.insert(key) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "duplicate trace_audit entry for ({}, {})",
+                    entry.judge_id, entry.finding_id
+                )));
+            }
+            if entry.rationale.trim().is_empty() {
+                return Err(CoreError::InvalidConfig(format!(
+                    "trace_audit entry for '{}' must include a non-empty rationale",
+                    entry.finding_id
+                )));
+            }
+            match entry.disposition {
+                TriageDisposition::BaselineProven => {
+                    baseline_withdrawn.push(entry.finding_id.clone());
+                }
+                TriageDisposition::Concede => {
+                    conceded.push(entry.finding_id.clone());
+                }
+                TriageDisposition::AppealDefensible => {
+                    if entry.appeal_bullets.is_empty() {
+                        return Err(CoreError::InvalidConfig(format!(
+                            "APPEAL_DEFENSIBLE entry '{}' must include at least one anonymized appeal bullet",
+                            entry.finding_id
+                        )));
+                    }
+                    validate_appeal_bullets(&entry.appeal_bullets)?;
+                    if matches!(finding.severity, FindingSeverity::P0 | FindingSeverity::P1) {
+                        appeal_targets
+                            .entry(entry.judge_id.clone())
+                            .or_default()
+                            .push(entry.finding_id.clone());
+                    }
+                }
+            }
+        }
+
+        // Every Stage 1 P0 and P1 finding MUST be triaged.
+        for ((judge_id, finding_id), finding) in &stage1_findings {
+            if matches!(finding.severity, FindingSeverity::P0 | FindingSeverity::P1)
+                && !seen_entries.contains(&(*judge_id, *finding_id))
+            {
+                return Err(CoreError::InvalidConfig(format!(
+                    "trace_audit is missing mandatory triage entry for {:?} finding '{}' raised by '{}'",
+                    finding.severity, finding_id, judge_id
+                )));
+            }
+        }
+
+        let outcome = TraceAuditOutcome {
+            needs_stage3_appeal: !appeal_targets.is_empty(),
+            appeal_targets,
+            baseline_withdrawn,
+            conceded,
+        };
+        self.trace_audit = Some(submission);
+        self.appeals.clear();
+        self.fix_verifications.clear();
+        Ok(outcome)
     }
 
     /// Records a Stage 3 appeal ruling from a targeted raising judge.
     pub fn submit_appeal(&mut self, submission: AppealSubmission) -> Result<(), CoreError> {
-        drop(submission);
-        Err(CoreError::InvalidConfig(
-            "not implemented: CouncilState::submit_appeal".to_owned(),
-        ))
+        if self.trace_audit.is_none() {
+            return Err(CoreError::InvalidConfig(
+                "cannot submit Stage 3 appeal before Stage 2 trace_audit".to_owned(),
+            ));
+        }
+        let targets = self.appeal_targets_map();
+        let Some(expected_ids) = targets.get(&submission.judge_id) else {
+            return Err(CoreError::PermissionDenied {
+                actor: submission.judge_id,
+                action: "submit_appeal",
+                reason: "judge has no APPEAL_DEFENSIBLE P0/P1 findings targeted for Stage 3 appeal"
+                    .to_owned(),
+            });
+        };
+
+        let expected_set: BTreeSet<&str> = expected_ids.iter().map(String::as_str).collect();
+        let mut seen = BTreeSet::new();
+        for dec in &submission.decisions {
+            if !expected_set.contains(dec.finding_id.as_str()) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "Stage 3 appeal from '{}' references finding '{}' not targeted for this judge",
+                    submission.judge_id, dec.finding_id
+                )));
+            }
+            if !seen.insert(dec.finding_id.as_str()) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "duplicate Stage 3 appeal decision for finding '{}'",
+                    dec.finding_id
+                )));
+            }
+        }
+        for exp in &expected_set {
+            if !seen.contains(exp) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "Stage 3 appeal from '{}' is missing decision for targeted finding '{exp}'",
+                    submission.judge_id
+                )));
+            }
+        }
+        if let Some(adj) = submission.adjusted_total_score
+            && adj > DEFAULT_RUBRIC_MAX_SCORE
+        {
+            return Err(CoreError::InvalidConfig(format!(
+                "adjusted_total_score ({adj}) exceeds rubric max ({DEFAULT_RUBRIC_MAX_SCORE})"
+            )));
+        }
+
+        self.appeals.insert(submission.judge_id.clone(), submission);
+        Ok(())
     }
 
     /// Transitions into bounded remediation Fix Round `fix_round + 1` targeting ONLY raising judges.
     pub fn start_fix_round(&mut self, new_head_sha: String) -> Result<FixRoundDispatch, CoreError> {
-        drop(new_head_sha);
-        Err(CoreError::InvalidConfig(
-            "not implemented: CouncilState::start_fix_round".to_owned(),
-        ))
+        if new_head_sha.trim().is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "new_head_sha must not be empty when starting a fix round".to_owned(),
+            ));
+        }
+        if self.fix_round >= self.max_fix_rounds {
+            return Err(CoreError::InvalidConfig(format!(
+                "max_fix_rounds ({}) already reached; escalate to owner instead of looping",
+                self.max_fix_rounds
+            )));
+        }
+        if !self.is_stage1_complete() || self.trace_audit.is_none() || !self.is_stage3_complete() {
+            return Err(CoreError::InvalidConfig(
+                "cannot start fix round before Stage 1, Stage 2, and required Stage 3 appeals finish"
+                    .to_owned(),
+            ));
+        }
+
+        let surviving = self.surviving_findings(true);
+        if surviving.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "no surviving P0/P1 findings require remediation".to_owned(),
+            ));
+        }
+
+        let mut target_judges: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for sf in &surviving {
+            target_judges
+                .entry(sf.judge_id.clone())
+                .or_default()
+                .push(sf.finding_id.clone());
+        }
+
+        self.fix_round += 1;
+        self.head_sha.clone_from(&new_head_sha);
+        self.fix_verifications.clear();
+
+        Ok(FixRoundDispatch {
+            fix_round: self.fix_round,
+            head_sha: new_head_sha,
+            target_judges,
+        })
     }
 
     /// Records a narrow `fix_verify` submission for surviving findings after remediation.
     pub fn submit_fix_verify(&mut self, submission: FixVerifySubmission) -> Result<(), CoreError> {
-        drop(submission);
-        Err(CoreError::InvalidConfig(
-            "not implemented: CouncilState::submit_fix_verify".to_owned(),
-        ))
+        if self.fix_round == 0 {
+            return Err(CoreError::InvalidConfig(
+                "cannot submit fix_verify before start_fix_round".to_owned(),
+            ));
+        }
+        if submission.fix_round != self.fix_round {
+            return Err(CoreError::InvalidConfig(format!(
+                "fix_verify fix_round ({}) does not match active fix_round ({})",
+                submission.fix_round, self.fix_round
+            )));
+        }
+
+        let pre_fix = self.surviving_findings(false);
+        let mut expected_by_judge: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for sf in &pre_fix {
+            expected_by_judge
+                .entry(sf.judge_id.as_str())
+                .or_default()
+                .insert(sf.finding_id.as_str());
+        }
+
+        let Some(expected_ids) = expected_by_judge.get(submission.judge_id.as_str()) else {
+            return Err(CoreError::PermissionDenied {
+                actor: submission.judge_id,
+                action: "submit_fix_verify",
+                reason: "judge has no surviving P0/P1 findings targeted in this fix round"
+                    .to_owned(),
+            });
+        };
+
+        let mut seen = BTreeSet::new();
+        for item in &submission.items {
+            if !expected_ids.contains(item.finding_id.as_str()) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "fix_verify from '{}' references finding '{}' not targeted for this judge",
+                    submission.judge_id, item.finding_id
+                )));
+            }
+            if !seen.insert(item.finding_id.as_str()) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "duplicate fix_verify item for finding '{}'",
+                    item.finding_id
+                )));
+            }
+        }
+        for exp in expected_ids {
+            if !seen.contains(exp) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "fix_verify from '{}' is missing verification for finding '{exp}'",
+                    submission.judge_id
+                )));
+            }
+        }
+
+        self.fix_verifications
+            .insert(submission.judge_id.clone(), submission);
+        Ok(())
     }
 
     /// Evaluates whether `[done]` is allowed, remediation must trigger, or owner escalation is required.
     pub fn evaluate_gate(&self, hard_gates_passed: bool) -> CouncilGateDecision {
-        let _ = hard_gates_passed;
-        CouncilGateDecision::Pending {
-            reason: "not implemented: CouncilState::evaluate_gate".to_owned(),
+        if !self.is_stage1_complete() {
+            let missing: Vec<&str> = self
+                .expected_judges
+                .iter()
+                .filter(|j| !self.judge_submissions.contains_key(j.as_str()))
+                .map(String::as_str)
+                .collect();
+            return CouncilGateDecision::Pending {
+                reason: format!(
+                    "Waiting for Stage 1 blind judge submission(s) from: {}",
+                    missing.join(", ")
+                ),
+            };
+        }
+        if self.trace_audit.is_none() {
+            return CouncilGateDecision::Pending {
+                reason: "Waiting for Stage 2 read-only trace audit submission.".to_owned(),
+            };
+        }
+        if !self.is_stage3_complete() {
+            let targets = self.appeal_targets_map();
+            let missing: Vec<&str> = targets
+                .keys()
+                .filter(|j| !self.appeals.contains_key(j.as_str()))
+                .map(String::as_str)
+                .collect();
+            return CouncilGateDecision::Pending {
+                reason: format!(
+                    "Waiting for Stage 3 appeal ruling(s) from: {}",
+                    missing.join(", ")
+                ),
+            };
+        }
+        if self.fix_round > 0 && !self.is_fix_verify_complete() {
+            let pre_fix = self.surviving_findings(false);
+            let missing: BTreeSet<&str> = pre_fix
+                .iter()
+                .map(|sf| sf.judge_id.as_str())
+                .filter(|j| {
+                    self.fix_verifications
+                        .get(*j)
+                        .is_none_or(|fv| fv.fix_round != self.fix_round)
+                })
+                .collect();
+            let list: Vec<&str> = missing.into_iter().collect();
+            return CouncilGateDecision::Pending {
+                reason: format!(
+                    "Waiting for Fix Round {} targeted fix_verify from: {}",
+                    self.fix_round,
+                    list.join(", ")
+                ),
+            };
+        }
+        if !hard_gates_passed {
+            return CouncilGateDecision::BlockedHardGates {
+                reason: "Hard Gates (run_check full / blast-radius / verification packs) must pass on HEAD before council approval.".to_owned(),
+            };
+        }
+
+        let surviving = self.surviving_findings(true);
+        if surviving.is_empty() {
+            return CouncilGateDecision::AllowDone {
+                panel_mean: self.panel_mean(),
+                hard_gates_passed: true,
+            };
+        }
+
+        if self.fix_round < self.max_fix_rounds {
+            let raising_judges: Vec<String> = surviving
+                .iter()
+                .map(|sf| sf.judge_id.clone())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            return CouncilGateDecision::TriggerRemediation {
+                fix_round: self.fix_round + 1,
+                surviving_findings: surviving,
+                raising_judges,
+            };
+        }
+
+        let count = surviving.len();
+        CouncilGateDecision::EscalateToOwner {
+            surviving_findings: surviving,
+            summary: self.to_run_summary_inner(hard_gates_passed, CouncilFinalVerdict::Escalated),
+            reason: format!(
+                "{count} P0/P1 finding(s) remain unresolved after {} bounded remediation round(s) (max_fix_rounds={}). Escalating to owner instead of looping.",
+                self.fix_round, self.max_fix_rounds
+            ),
         }
     }
 
     /// Builds a [`CouncilRunSummary`] snapshot suitable for persistence, Hub UI, and PR bodies.
     pub fn to_run_summary(&self, hard_gates_passed: bool) -> CouncilRunSummary {
-        let _ = hard_gates_passed;
+        let verdict = match self.evaluate_gate(hard_gates_passed) {
+            CouncilGateDecision::Pending { .. } => CouncilFinalVerdict::Pending,
+            CouncilGateDecision::BlockedHardGates { .. }
+            | CouncilGateDecision::TriggerRemediation { .. } => CouncilFinalVerdict::Rework,
+            CouncilGateDecision::EscalateToOwner { .. } => CouncilFinalVerdict::Escalated,
+            CouncilGateDecision::AllowDone { .. } => {
+                let all_ship = !self.judge_submissions.is_empty()
+                    && self
+                        .judge_submissions
+                        .values()
+                        .all(|s| s.verdict == CouncilVerdict::Ship);
+                if all_ship {
+                    CouncilFinalVerdict::Ship
+                } else {
+                    CouncilFinalVerdict::ShipWithCleanup
+                }
+            }
+        };
+        self.to_run_summary_inner(hard_gates_passed, verdict)
+    }
+
+    fn is_stage1_complete(&self) -> bool {
+        self.expected_judges
+            .iter()
+            .all(|j| self.judge_submissions.contains_key(j.as_str()))
+    }
+
+    fn appeal_targets_map(&self) -> BTreeMap<String, Vec<String>> {
+        let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let Some(ref audit) = self.trace_audit else {
+            return map;
+        };
+        for entry in &audit.entries {
+            if entry.disposition != TriageDisposition::AppealDefensible {
+                continue;
+            }
+            let stage1_sev = self
+                .judge_submissions
+                .get(&entry.judge_id)
+                .and_then(|sub| sub.findings.iter().find(|f| f.id == entry.finding_id))
+                .map_or(entry.severity, |f| f.severity);
+            if matches!(stage1_sev, FindingSeverity::P0 | FindingSeverity::P1) {
+                map.entry(entry.judge_id.clone())
+                    .or_default()
+                    .push(entry.finding_id.clone());
+            }
+        }
+        map
+    }
+
+    fn is_stage3_complete(&self) -> bool {
+        let targets = self.appeal_targets_map();
+        targets
+            .keys()
+            .all(|judge_id| self.appeals.contains_key(judge_id.as_str()))
+    }
+
+    fn is_fix_verify_complete(&self) -> bool {
+        let pre_fix = self.surviving_findings(false);
+        pre_fix.iter().all(|sf| {
+            self.fix_verifications
+                .get(&sf.judge_id)
+                .is_some_and(|fv| fv.fix_round == self.fix_round)
+        })
+    }
+
+    fn surviving_findings(&self, apply_fix_verify: bool) -> Vec<SurvivingFinding> {
+        let Some(ref audit) = self.trace_audit else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for entry in &audit.entries {
+            let Some(finding) = self
+                .judge_submissions
+                .get(&entry.judge_id)
+                .and_then(|sub| sub.findings.iter().find(|f| f.id == entry.finding_id))
+            else {
+                continue;
+            };
+            if !matches!(finding.severity, FindingSeverity::P0 | FindingSeverity::P1) {
+                continue;
+            }
+            let stands_after_triage = match entry.disposition {
+                TriageDisposition::BaselineProven => false,
+                TriageDisposition::Concede => true,
+                TriageDisposition::AppealDefensible => {
+                    let ruling = self
+                        .appeals
+                        .get(&entry.judge_id)
+                        .and_then(|a| {
+                            a.decisions
+                                .iter()
+                                .find(|d| d.finding_id == entry.finding_id)
+                        })
+                        .map(|d| d.ruling);
+                    matches!(ruling, Some(AppealRuling::Dismiss))
+                }
+            };
+            if !stands_after_triage {
+                continue;
+            }
+            if apply_fix_verify && self.fix_round > 0 {
+                let resolved = self
+                    .fix_verifications
+                    .get(&entry.judge_id)
+                    .filter(|fv| fv.fix_round == self.fix_round)
+                    .and_then(|fv| fv.items.iter().find(|i| i.finding_id == entry.finding_id))
+                    .is_some_and(|i| i.status == FixVerifyStatus::Resolved);
+                if resolved {
+                    continue;
+                }
+            }
+            out.push(SurvivingFinding {
+                finding_id: finding.id.clone(),
+                judge_id: entry.judge_id.clone(),
+                severity: finding.severity,
+                file: finding.file.clone(),
+                line: finding.line,
+                mechanism: finding.mechanism.clone(),
+                disposition: entry.disposition,
+            });
+        }
+        out
+    }
+
+    fn judge_initial_and_final_scores(&self, judge_id: &str, sub: &JudgeSubmission) -> (u32, u32) {
+        let initial: u32 = sub.category_scores.values().copied().sum();
+        let final_score = if let Some(appeal) = self.appeals.get(judge_id) {
+            if let Some(adj) = appeal.adjusted_total_score {
+                adj.min(DEFAULT_RUBRIC_MAX_SCORE)
+            } else {
+                let delta: i32 = appeal.decisions.iter().map(|d| d.score_delta).sum();
+                initial
+                    .saturating_add_signed(delta)
+                    .min(DEFAULT_RUBRIC_MAX_SCORE)
+            }
+        } else {
+            initial
+        };
+        (initial, final_score)
+    }
+
+    fn panel_mean(&self) -> f64 {
+        let mut total = 0.0;
+        let mut count: u32 = 0;
+        for judge_id in &self.expected_judges {
+            if let Some(sub) = self.judge_submissions.get(judge_id) {
+                let (_, final_score) = self.judge_initial_and_final_scores(judge_id, sub);
+                total += f64::from(final_score);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            0.0
+        } else {
+            total / f64::from(count)
+        }
+    }
+
+    fn initial_panel_mean(&self) -> f64 {
+        let mut total = 0.0;
+        let mut count: u32 = 0;
+        for judge_id in &self.expected_judges {
+            if let Some(sub) = self.judge_submissions.get(judge_id) {
+                let (initial_score, _) = self.judge_initial_and_final_scores(judge_id, sub);
+                total += f64::from(initial_score);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            0.0
+        } else {
+            total / f64::from(count)
+        }
+    }
+
+    fn collect_judge_summaries(&self) -> Vec<CouncilJudgeSummary> {
+        let mut judges = Vec::new();
+        for judge_id in &self.expected_judges {
+            if let Some(sub) = self.judge_submissions.get(judge_id) {
+                let (initial_score, final_score) =
+                    self.judge_initial_and_final_scores(judge_id, sub);
+                judges.push(CouncilJudgeSummary {
+                    judge_id: sub.judge_id.clone(),
+                    family: sub.family.clone(),
+                    verdict: sub.verdict,
+                    initial_score,
+                    final_score,
+                    category_scores: sub.category_scores.clone(),
+                    strengths: sub.strengths.clone(),
+                    weaknesses: sub.weaknesses.clone(),
+                });
+            }
+        }
+        judges
+    }
+
+    fn collect_triage_counts(&self) -> CouncilTriageCounts {
+        let mut triage_counts = CouncilTriageCounts::default();
+        if let Some(ref audit) = self.trace_audit {
+            for entry in &audit.entries {
+                match entry.disposition {
+                    TriageDisposition::Concede => triage_counts.conceded += 1,
+                    TriageDisposition::BaselineProven => triage_counts.baseline_proven += 1,
+                    TriageDisposition::AppealDefensible => {
+                        match self
+                            .appeals
+                            .get(&entry.judge_id)
+                            .and_then(|a| {
+                                a.decisions
+                                    .iter()
+                                    .find(|d| d.finding_id == entry.finding_id)
+                            })
+                            .map(|d| d.ruling)
+                        {
+                            Some(AppealRuling::Uphold) => triage_counts.appealed_upheld += 1,
+                            Some(AppealRuling::Dismiss) => triage_counts.appealed_dismissed += 1,
+                            None => {}
+                        }
+                    }
+                }
+            }
+        }
+        triage_counts
+    }
+
+    fn collect_finding_views(&self) -> Vec<CouncilFindingView> {
+        let mut findings = Vec::new();
+        for judge_id in &self.expected_judges {
+            let Some(sub) = self.judge_submissions.get(judge_id) else {
+                continue;
+            };
+            for f in &sub.findings {
+                let disposition = self.trace_audit.as_ref().and_then(|audit| {
+                    audit
+                        .entries
+                        .iter()
+                        .find(|e| e.judge_id == *judge_id && e.finding_id == f.id)
+                        .map(|e| e.disposition)
+                });
+                let appeal_ruling = self.appeals.get(judge_id).and_then(|a| {
+                    a.decisions
+                        .iter()
+                        .find(|d| d.finding_id == f.id)
+                        .map(|d| d.ruling)
+                });
+                let fix_status = self.fix_verifications.get(judge_id).and_then(|fv| {
+                    fv.items
+                        .iter()
+                        .find(|i| i.finding_id == f.id)
+                        .map(|i| i.status)
+                });
+                findings.push(CouncilFindingView {
+                    id: f.id.clone(),
+                    judge_id: judge_id.clone(),
+                    severity: f.severity,
+                    file: f.file.clone(),
+                    line: f.line,
+                    mechanism: f.mechanism.clone(),
+                    rule5_tag: f.rule5_tag,
+                    disposition,
+                    appeal_ruling,
+                    fix_status,
+                });
+            }
+        }
+        findings
+    }
+
+    fn to_run_summary_inner(
+        &self,
+        hard_gates_passed: bool,
+        final_verdict: CouncilFinalVerdict,
+    ) -> CouncilRunSummary {
+        let judges = self.collect_judge_summaries();
+        let triage_counts = self.collect_triage_counts();
+        let findings = self.collect_finding_views();
+
+        let panel_mean = self.panel_mean();
+        let remediation_delta = (self.fix_round > 0).then(|| {
+            let mut resolved_count = 0;
+            let mut still_open_count = 0;
+            for fv in self.fix_verifications.values() {
+                for item in &fv.items {
+                    match item.status {
+                        FixVerifyStatus::Resolved => resolved_count += 1,
+                        FixVerifyStatus::StillOpen => still_open_count += 1,
+                    }
+                }
+            }
+            CouncilRemediationDelta {
+                fix_round: self.fix_round,
+                resolved_count,
+                still_open_count,
+                initial_mean: self.initial_panel_mean(),
+                final_mean: panel_mean,
+            }
+        });
+
+        let status = match final_verdict {
+            CouncilFinalVerdict::Ship | CouncilFinalVerdict::ShipWithCleanup => "passed",
+            CouncilFinalVerdict::Rework => "remediation_required",
+            CouncilFinalVerdict::Escalated => "escalated",
+            CouncilFinalVerdict::Pending => "pending",
+        };
+        let rounds = vec![CouncilRoundSummary {
+            round_id: format!("r{}", self.fix_round + 1),
+            head_sha: self.head_sha.clone(),
+            fix_round: self.fix_round,
+            panel_mean,
+            hard_gates_passed,
+            status: status.to_owned(),
+        }];
+
         CouncilRunSummary {
             head_sha: self.head_sha.clone(),
-            rounds: Vec::new(),
-            judges: Vec::new(),
-            panel_mean: 0.0,
-            hard_gates_passed: false,
-            triage_counts: CouncilTriageCounts::default(),
-            remediation_delta: None,
-            final_verdict: CouncilFinalVerdict::Pending,
-            findings: Vec::new(),
+            rounds,
+            judges,
+            panel_mean,
+            hard_gates_passed,
+            triage_counts,
+            remediation_delta,
+            final_verdict,
+            findings,
         }
     }
 }
