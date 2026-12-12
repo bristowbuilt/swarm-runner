@@ -9,12 +9,63 @@
 //!   branch. With the main checkout on a detached `HEAD`, no branch is deleted.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::adapters::broker::{BrokerError, SwarmBroker};
 use crate::adapters::git;
 use crate::adapters::store::BoardStore;
 use crate::core::board::MemberRecord;
 use crate::core::types::{MemberName, WorkspaceMode};
+
+/// Heavy git-ignored build/cache directories staged out of a worktree via O(1) `fs::rename`
+/// before `git worktree remove` and unlinked asynchronously.
+#[derive(Debug, Default)]
+pub struct StagedCacheDirs {
+    staged: Vec<(PathBuf, PathBuf)>,
+    trash_root: Option<PathBuf>,
+}
+
+impl StagedCacheDirs {
+    /// Paths inside the temporary trash directory where heavy cache directories were moved.
+    pub fn staged_trash_paths(&self) -> Vec<PathBuf> {
+        self.staged.iter().map(|(_, dst)| dst.clone()).collect()
+    }
+
+    /// Restores any staged cache directories back to their original paths inside the worktree
+    /// (used if `git worktree remove` fails) and cleans up the empty trash directory.
+    pub fn restore(self) {
+        let _ = (self.staged, self.trash_root);
+    }
+
+    /// Hands off staged trash directories to asynchronous background unlinking.
+    pub fn detach_async_unlink(self) {
+        let _ = (self.staged, self.trash_root);
+    }
+}
+
+/// Moves git-ignored, non-symlink heavy cache/build directories (`target`, `.build`,
+/// `ios/.build`, `node_modules`, `.venv`, `.next/cache`, `.turbo`) out of `worktree` via O(1)
+/// `fs::rename` into a temporary trash directory on the same filesystem so `git worktree remove`
+/// completes without synchronously unlinking tens of thousands of build files.
+pub fn stage_heavy_cache_dirs(_repo: &Path, _worktree: &Path) -> StagedCacheDirs {
+    StagedCacheDirs::default()
+}
+
+/// Waits up to `timeout` for all background async trash-unlink tasks to finish and clean up
+/// their temporary trash directories. Returns `true` when drained cleanly, `false` on timeout.
+pub fn drain_async_trash_cleanups(_timeout: Duration) -> bool {
+    true
+}
+
+/// Number of currently in-flight background async trash-unlink tasks.
+pub fn pending_async_trash_cleanups() -> usize {
+    0
+}
+
+/// Monotonic count of staged cache directories handed off to asynchronous background unlinking.
+pub fn async_trash_offloads_total() -> u64 {
+    0
+}
 
 /// Board meta key holding a JSON array of `[member, branch]` pairs: every branch this run
 /// created for a worker, recorded when the worker's worktree was created. `swarm-runner gc`

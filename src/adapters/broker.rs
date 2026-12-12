@@ -50,7 +50,11 @@ mod broker_notes;
 mod broker_progress;
 #[path = "broker_watchdog.rs"]
 mod broker_watchdog;
-pub use broker_cleanup::{RunCleanup, WORKER_BRANCHES_META_KEY, parse_worker_branches};
+pub use broker_cleanup::{
+    RunCleanup, StagedCacheDirs, WORKER_BRANCHES_META_KEY, async_trash_offloads_total,
+    drain_async_trash_cleanups, parse_worker_branches, pending_async_trash_cleanups,
+    stage_heavy_cache_dirs,
+};
 pub use broker_escalation::{DesignCheckAnswer, EscalationRequest};
 pub use broker_gates::LegacyPddVerificationArgs;
 pub use broker_merge::{MergeReport, MergeStatus, StopReason};
