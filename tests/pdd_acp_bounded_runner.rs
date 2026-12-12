@@ -1427,6 +1427,9 @@ async fn run_mock_acp_and_collect_activity(updates: &[String]) -> Vec<ActivityEv
 
     let sh = shell_program().to_string_lossy().into_owned();
     let script = build_mock_acp_script(updates);
+    let script_path = tmp.path().join("mock_acp.sh");
+    write_file(&script_path, &script);
+    let script_arg = script_path.to_string_lossy().replace('\\', "/");
     let (tx, mut rx) = mpsc::unbounded_channel::<ActivityEvent>();
 
     let req = TurnRequest {
@@ -1434,7 +1437,7 @@ async fn run_mock_acp_and_collect_activity(updates: &[String]) -> Vec<ActivityEv
         role: RoleId::Builder,
         driver: "acp".to_owned(),
         model: String::new(),
-        acp_command: vec![sh, "-c".to_owned(), script],
+        acp_command: vec![sh, script_arg],
         billing: None,
         cwd: tmp.path().to_path_buf(),
         run_dir: tmp.path().to_path_buf(),
