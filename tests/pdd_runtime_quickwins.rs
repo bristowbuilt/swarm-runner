@@ -1179,12 +1179,6 @@ fn inv_qw2_cleanup_safety_preserves_uncommitted_work_tracked_dirs_symlinks_and_r
     // git-ignored and MUST be preserved on the saved branch (never staged into trash!).
     init_git_repo(&repo, Some("target/\nnode_modules/\n"));
 
-    // Create a root-repo `node_modules` with a sentinel file to verify symlinks never harm root.
-    write_file(
-        &repo.join("node_modules/sentinel.js"),
-        "module.exports = 42;\n",
-    );
-
     let (broker, _tok) =
         SwarmBroker::open_with_models_config(repo.clone(), run_dir, ModelsConfig::default())
             .expect("open broker");
@@ -1287,6 +1281,12 @@ fn inv_qw2_cleanup_safety_preserves_uncommitted_work_tracked_dirs_symlinks_and_r
 
     // 4. Symlinked `node_modules` pointing at root repo must NEVER move or delete root's cache,
     //    and `StagedCacheDirs::restore()` restores moved dirs cleanly on failure.
+    //    Create root-repo `node_modules/sentinel.js` here (after `add_worker` in Part 1/2) so
+    //    macOS APFS worktree warming does not clone `node_modules/` into `wt_dirty`.
+    write_file(
+        &repo.join("node_modules/sentinel.js"),
+        "module.exports = 42;\n",
+    );
     let wt_restore = tmp.path().join("wt-restore");
     git_cmd(
         &repo,
