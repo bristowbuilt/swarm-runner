@@ -907,13 +907,16 @@ fn cleanup_run_root_worktree(
     match git::remove_clean_worktree(repo_path, &run_root) {
         Ok(()) => {
             staged.detach_async_unlink();
-            let notice = saved.then(|| {
-                format!("Saved uncommitted changes in run-root as a commit on: {expected_branch}.")
-            });
-            if let Some(ref msg) = notice {
+            let notice = if saved {
+                let msg = format!(
+                    "Saved uncommitted changes in run-root as a commit on: {expected_branch}."
+                );
                 tracing::warn!(run_dir = %run_dir.display(), "{msg}");
-            }
-            notice
+                msg
+            } else {
+                format!("Isolated run work retained on branch `{expected_branch}`.")
+            };
+            Some(notice)
         }
         Err(e) => {
             staged.restore();
