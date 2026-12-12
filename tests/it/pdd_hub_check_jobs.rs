@@ -24,7 +24,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, Barrier as StdBarrier};
+use std::sync::{Arc, Barrier as StdBarrier, mpsc};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -34,7 +34,7 @@ use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::sync::Barrier as AsyncBarrier;
+use tokio::sync::oneshot;
 use tower::ServiceExt;
 
 use swarm_runner::adapters::broker::{AddWorkerParams, BrokerError, SwarmBroker};
@@ -391,12 +391,11 @@ async fn inv_cj1_registry_async_and_blocking_waiter_dedup_under_barrier() {
         "blocking waiter must time out to None while job is in flight"
     );
 
-    // Synchronize async waiter + blocking waiter + lookup_job waiter before completing.
-    let async_ready = Arc::new(AsyncBarrier::new(2));
-    let blocking_ready = Arc::new(StdBarrier::new(2));
+    // Bounded handshakes (never hang if a broken implementation panics before joining).
+    let (async_ready_tx, async_ready_rx) = oneshot::channel::<()>();
+    let (blocking_ready_tx, blocking_ready_rx) = mpsc::sync_channel::<()>(0);
 
     let reg_async = Arc::clone(&registry);
-    let ready_async = Arc::clone(&async_ready);
     let rev_name = reviewer.clone();
     let bld_name = builder.clone();
     let expected_id = job_id.clone();
@@ -414,9 +413,7 @@ async fn inv_cj1_registry_async_and_blocking_waiter_dedup_under_barrier() {
             .expect("lookup joined job");
         assert!(lookup.is_participant);
         assert_eq!(lookup.effective_member, member("builder-1"));
-        tokio::time::timeout(BOUNDED_WAIT, ready_async.wait())
-            .await
-            .expect("async barrier timed out");
+        let _ = async_ready_tx.send(());
         waiter
             .wait_async(BOUNDED_WAIT)
             .await
@@ -424,7 +421,6 @@ async fn inv_cj1_registry_async_and_blocking_waiter_dedup_under_barrier() {
     });
 
     let reg_block = Arc::clone(&registry);
-    let ready_block = Arc::clone(&blocking_ready);
     let coord_name = coordinator.clone();
     let bld_name_2 = builder.clone();
     let expected_id_2 = job_id.clone();
@@ -439,16 +435,21 @@ async fn inv_cj1_registry_async_and_blocking_waiter_dedup_under_barrier() {
             }
         };
         assert_eq!(joined_id, expected_id_2);
-        ready_block.wait();
+        blocking_ready_tx
+            .send(())
+            .expect("main must receive blocking joiner ready signal");
         waiter
             .wait_blocking_timeout(BOUNDED_WAIT)
             .expect("blocking Condvar waiter must wake within timeout")
     });
 
-    tokio::time::timeout(BOUNDED_WAIT, async_ready.wait())
+    tokio::time::timeout(BOUNDED_WAIT, async_ready_rx)
         .await
-        .expect("main async barrier timed out");
-    blocking_ready.wait();
+        .expect("main async ready handshake timed out")
+        .expect("async joiner task dropped/panicked before joining");
+    blocking_ready_rx
+        .recv_timeout(BOUNDED_WAIT)
+        .expect("blocking joiner ready handshake timed out or panicked before joining");
 
     // finish_in_flight clears in_flight and returns distinct joined actors (!= origin_actor).
     let joined_actors: BTreeSet<MemberName> = guard.finish_in_flight().into_iter().collect();
@@ -533,8 +534,18 @@ async fn inv_cj2_raii_drop_and_panic_cleanup_clears_in_flight_before_waking_and_
     let reviewer = member("reviewer-1");
     let coordinator = MemberName::coordinator();
 
-    for (case_label, trigger_panic) in [("early_drop", false), ("producer_panic", true)] {
+    for (case_idx, (case_label, trigger_panic)) in [("early_drop", false), ("producer_panic", true)]
+        .into_iter()
+        .enumerate()
+    {
         let key = format!("key-{case_label}");
+        let expected_before = 2 * case_idx;
+        let expected_after_abort = expected_before + 1;
+        assert_eq!(
+            registry.completed_count(),
+            expected_before,
+            "{case_label}: unexpected baseline completed_count"
+        );
         let claim = registry
             .join_or_start(&builder, builder.clone(), Some(&key))
             .expect("starter claim");
@@ -543,52 +554,63 @@ async fn inv_cj2_raii_drop_and_panic_cleanup_clears_in_flight_before_waking_and_
             CheckJobClaim::Joined { .. } => panic!("{case_label}: expected Started"),
         };
 
-        let async_ready = Arc::new(AsyncBarrier::new(2));
-        let blocking_ready = Arc::new(StdBarrier::new(2));
+        // Bounded handshakes so a broken joiner cannot hang the test runner.
+        let (async_ready_tx, async_ready_rx) = oneshot::channel::<()>();
+        let (blocking_ready_tx, blocking_ready_rx) = mpsc::sync_channel::<()>(0);
 
         let reg_async = Arc::clone(&registry);
-        let ready_a = Arc::clone(&async_ready);
         let key_a = key.clone();
         let rev_a = reviewer.clone();
         let bld_a = builder.clone();
+        let job_id_a = first_job_id.clone();
         let async_waiter = tokio::spawn(async move {
             let mut waiter = match reg_async
-                .join_or_start(&rev_a, bld_a, Some(&key_a))
+                .join_or_start(&rev_a, bld_a.clone(), Some(&key_a))
                 .expect("async join")
             {
                 CheckJobClaim::Joined { waiter, .. } => waiter,
                 CheckJobClaim::Started { .. } => panic!("expected Joined"),
             };
-            tokio::time::timeout(BOUNDED_WAIT, ready_a.wait())
-                .await
-                .expect("async ready barrier");
+            let _ = async_ready_tx.send(());
             let outcome = waiter
                 .wait_async(BOUNDED_WAIT)
                 .await
                 .expect("async waiter must wake immediately on drop/panic");
-            // Critical ordering invariant: in_flight MUST already be 0 the instant waiter wakes.
+            // Critical ordering invariant: in_flight MUST be cleared AND completion MUST be
+            // marked BEFORE waking async waiters.
             assert_eq!(
                 reg_async.in_flight_count(),
                 0,
                 "{case_label}: in_flight must be cleared BEFORE waking async waiters"
             );
+            assert_eq!(
+                reg_async.completed_count(),
+                expected_after_abort,
+                "{case_label}: job must be marked completed BEFORE waking async waiters"
+            );
+            assert!(
+                reg_async.lookup_job(&job_id_a, &bld_a).is_ok(),
+                "{case_label}: terminated job '{job_id_a}' must remain lookable when async waiter wakes"
+            );
             outcome
         });
 
         let reg_block = Arc::clone(&registry);
-        let ready_b = Arc::clone(&blocking_ready);
         let key_b = key.clone();
         let coord_b = coordinator.clone();
         let bld_b = builder.clone();
+        let job_id_b = first_job_id.clone();
         let blocking_waiter = std::thread::spawn(move || {
             let waiter = match reg_block
-                .join_or_start(&coord_b, bld_b, Some(&key_b))
+                .join_or_start(&coord_b, bld_b.clone(), Some(&key_b))
                 .expect("blocking join")
             {
                 CheckJobClaim::Joined { waiter, .. } => waiter,
                 CheckJobClaim::Started { .. } => panic!("expected Joined"),
             };
-            ready_b.wait();
+            blocking_ready_tx
+                .send(())
+                .expect("main must receive blocking waiter ready signal");
             let outcome = waiter
                 .wait_blocking_timeout(BOUNDED_WAIT)
                 .expect("blocking Condvar waiter must wake immediately on drop/panic");
@@ -597,13 +619,25 @@ async fn inv_cj2_raii_drop_and_panic_cleanup_clears_in_flight_before_waking_and_
                 0,
                 "{case_label}: in_flight must be cleared BEFORE waking blocking waiters"
             );
+            assert_eq!(
+                reg_block.completed_count(),
+                expected_after_abort,
+                "{case_label}: job must be marked completed BEFORE waking blocking waiters"
+            );
+            assert!(
+                reg_block.lookup_job(&job_id_b, &bld_b).is_ok(),
+                "{case_label}: terminated job '{job_id_b}' must remain lookable when blocking waiter wakes"
+            );
             outcome
         });
 
-        tokio::time::timeout(BOUNDED_WAIT, async_ready.wait())
+        tokio::time::timeout(BOUNDED_WAIT, async_ready_rx)
             .await
-            .expect("main async ready barrier");
-        blocking_ready.wait();
+            .expect("main async ready handshake timed out")
+            .expect("async waiter dropped/panicked before joining");
+        blocking_ready_rx
+            .recv_timeout(BOUNDED_WAIT)
+            .expect("blocking waiter ready handshake timed out or panicked before joining");
 
         if trigger_panic {
             let producer = std::thread::spawn(move || {
@@ -634,7 +668,7 @@ async fn inv_cj2_raii_drop_and_panic_cleanup_clears_in_flight_before_waking_and_
         );
 
         assert_eq!(registry.in_flight_count(), 0);
-        assert!(registry.completed_count() >= 1);
+        assert_eq!(registry.completed_count(), expected_after_abort);
 
         // Immediate retry on the exact same join_key must start a fresh job and succeed.
         let retry_claim = registry
@@ -1153,6 +1187,31 @@ async fn inv_cj5a_reverse_sync_record_signoff_starts_and_mcp_run_check_joins() {
         fx.jig_runs(),
         1,
         "sync record_signoff + joined MCP run_check must execute jig exactly once"
+    );
+
+    // Joined MCP caller (builder-1) must receive FullCheck proof attribution in the ledger
+    // even when the synchronous record_signoff path started the shared check job.
+    let ledger = fx.broker.get_verification_ledger().expect("ledger");
+    let full_passes: BTreeSet<MemberName> = ledger
+        .proofs
+        .iter()
+        .filter(|r| {
+            r.kind == ProofKind::FullCheck
+                && r.passed
+                && matches!(
+                    r.detail,
+                    ProofDetail::FullCheck {
+                        mode: CheckMode::Full,
+                        clean_commit: true,
+                        ..
+                    }
+                )
+        })
+        .map(|r| r.runner.clone())
+        .collect();
+    assert!(
+        full_passes.contains(&member("builder-1")),
+        "joined MCP builder-1 must receive FullCheck proof attribution when sync record_signoff starts the job: {full_passes:?}"
     );
 }
 
