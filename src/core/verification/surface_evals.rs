@@ -3,13 +3,13 @@
 
 use crate::core::benchmark::{MIN_BENCHMARK_TRIALS, evaluate_benchmark_runs};
 use crate::core::formal::{FormalCheckRun, evaluate_formal_runs};
-use crate::core::types::ProofTier;
+use crate::core::types::{ProofTier, RoleId};
 use crate::core::verify_pack::evaluate_pack_runs;
 
 use super::{
     CompletionGateContext, GateBlocker, Obligation, ObligationStatus, ProofKind,
     has_passing_step4_proof, is_builder_member, is_independent_qa_role, is_passing_step4_proof,
-    latest_word, matches_head, standing_whole_run_safety_proofs,
+    latest_word, matches_head, standing_whole_run_safety_proofs, validate_visual_waiver,
 };
 
 pub(super) fn eval_blast_radius(
@@ -183,8 +183,8 @@ pub(super) fn eval_visual(
 ) -> Option<Obligation> {
     const ID: &str = "visual_qa";
     const LABEL: &str = "Live Browser & Visual QA";
-    let required = ctx.workflow_mode.gates().always_visual_qa
-        || (ctx.frontend_ui_active && ctx.ui_files_changed);
+    let always_visual_qa = ctx.workflow_mode.gates().always_visual_qa;
+    let required = always_visual_qa || (ctx.frontend_ui_active && ctx.ui_files_changed);
     let on_head = ctx.ledger.proofs.iter().rev().find(|r| {
         r.kind == ProofKind::VisualQa
             && is_independent_qa_role(r.runner_role)
@@ -206,10 +206,10 @@ pub(super) fn eval_visual(
         ));
     }
 
-    let trig = if ctx.workflow_mode.gates().always_visual_qa {
+    let trig = if always_visual_qa {
         "workflow_mode is design_iteration"
     } else {
-        "frontend-ui domain active and UI files changed"
+        "UI profile active and UI files changed"
     };
     if let Some(rec) = on_head
         && rec.passed
@@ -230,17 +230,90 @@ pub(super) fn eval_visual(
         ));
     }
 
-    let ob_status =
-        if on_head.is_some_and(|r| !r.passed) {
-            ObligationStatus::Failed
-        } else if ctx.ledger.proofs.iter().any(|r| {
-            r.kind == ProofKind::VisualQa && r.passed && !r.visual_screenshots().is_empty()
-        }) {
-            ObligationStatus::Stale
-        } else {
-            ObligationStatus::Pending
-        };
-    let detail = "An independent @qa or @visual-critic (distinct from @builder) must run `run_visual_qa` in headless Chromium (with interactive steps & desktop/mobile light/dark views) and confirm `pass`.";
+    let critic_signoff_on_head = (!always_visual_qa)
+        .then(|| {
+            ctx.ledger.proofs.iter().rev().find(|r| {
+                r.kind == ProofKind::ReviewSignOff
+                    && r.runner_role == RoleId::VisualCritic
+                    && !is_builder_member(ctx.builders, &r.runner)
+                    && matches_head(r.commit_sha.as_deref(), ctx.current_head_sha)
+            })
+        })
+        .flatten();
+
+    if let Some(rec) = critic_signoff_on_head
+        && rec.passed
+    {
+        return Some(Obligation::with_record(
+            ProofKind::VisualQa,
+            ID,
+            LABEL,
+            true,
+            ObligationStatus::Pass,
+            trig,
+            format!(
+                "Independent @visual-critic `{}` signed off on HEAD.",
+                rec.runner
+            ),
+            Some(rec),
+        ));
+    }
+
+    let mut stale_waiver = false;
+    if !always_visual_qa
+        && let Some(waiver) = ctx.visual_waiver
+        && let Ok(trimmed_reason) = validate_visual_waiver(&waiver.reason)
+    {
+        let anchored_sha = waiver
+            .commit_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|sha| !sha.is_empty());
+        if matches_head(anchored_sha, ctx.current_head_sha) {
+            return Some(Obligation::simple(
+                ProofKind::VisualQa,
+                ID,
+                LABEL,
+                false,
+                ObligationStatus::NotRequired,
+                trig,
+                format!("Waived by coordinator: {trimmed_reason}"),
+            ));
+        }
+        if anchored_sha.is_some() {
+            stale_waiver = true;
+        }
+    }
+
+    let has_prior_vqa = ctx.ledger.proofs.iter().any(|r| {
+        r.kind == ProofKind::VisualQa
+            && is_independent_qa_role(r.runner_role)
+            && !is_builder_member(ctx.builders, &r.runner)
+            && r.passed
+            && !r.visual_screenshots().is_empty()
+    });
+    let has_prior_critic_signoff = !always_visual_qa
+        && ctx.ledger.proofs.iter().any(|r| {
+            r.kind == ProofKind::ReviewSignOff
+                && r.runner_role == RoleId::VisualCritic
+                && !is_builder_member(ctx.builders, &r.runner)
+                && r.passed
+        });
+
+    let ob_status = if on_head.is_some_and(|r| !r.passed)
+        || critic_signoff_on_head.is_some_and(|r| !r.passed)
+    {
+        ObligationStatus::Failed
+    } else if has_prior_vqa || has_prior_critic_signoff || stale_waiver {
+        ObligationStatus::Stale
+    } else {
+        ObligationStatus::Pending
+    };
+    let detail = if always_visual_qa {
+        "An independent @qa or @visual-critic (distinct from @builder) must run `run_visual_qa` in headless Chromium (with interactive steps & desktop/mobile light/dark views) and confirm `pass`."
+    } else {
+        "An independent @visual-critic (distinct from @builder) must sign off or pass `run_visual_qa` on HEAD, or @coordinator must record an explicit non-empty waiver anchored to HEAD."
+    };
     blockers.push(GateBlocker {
         code: "visual_qa_required".to_owned(),
         title: "Interactive Visual QA has not passed".to_owned(),

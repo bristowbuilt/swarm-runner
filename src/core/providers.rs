@@ -1218,12 +1218,41 @@ pub struct WholeRunReviewerSelection {
 ///
 /// Inspects the model identifier first (so multi-model harnesses like `omp`, `pi`, or `opencode`
 /// map to the actual underlying model family), falling back to provider identity.
-#[allow(
-    clippy::todo,
-    reason = "PDD spec outline stub — builder implements in T2"
-)]
-pub fn classify_model_family(_provider: &str, _model: &str) -> ModelFamily {
-    todo!("T2: classify_model_family")
+#[must_use]
+pub fn classify_model_family(provider: &str, model: &str) -> ModelFamily {
+    let m = model.trim().to_ascii_lowercase();
+    let p = provider.trim().to_ascii_lowercase();
+
+    let has_token = |tokens: &[&str]| {
+        m.split(['/', '-', '_', ':', '.', ' '])
+            .any(|seg| tokens.contains(&seg))
+    };
+
+    if m.contains("claude") || m.contains("anthropic") || has_token(&["opus", "sonnet", "haiku"]) {
+        return ModelFamily::Anthropic;
+    }
+    if m.contains("gemini")
+        || m.contains("google")
+        || m.contains("antigravity")
+        || has_token(&["neon", "carbon", "gemma"])
+    {
+        return ModelFamily::Google;
+    }
+    if m.contains("openai")
+        || m.contains("gpt")
+        || m.contains("codex")
+        || m.contains("chatgpt")
+        || has_token(&["o1", "o3", "o4"])
+    {
+        return ModelFamily::OpenAi;
+    }
+
+    match p.as_str() {
+        "claude" | "anthropic" => ModelFamily::Anthropic,
+        "antigravity" | "google" | "gemini" => ModelFamily::Google,
+        "codex" | "openai" => ModelFamily::OpenAi,
+        _ => ModelFamily::Other(if p.is_empty() { m } else { p }),
+    }
 }
 
 /// Selects a `whole-run-reviewer` target from `config` that uses a distinct flagship
@@ -1234,16 +1263,103 @@ pub fn classify_model_family(_provider: &str, _model: &str) -> ModelFamily {
 /// are eligible; returns `Err` rather than substituting an unconfigured or unhealthy provider.
 /// When only a single healthy family is configured, falls back cleanly to it with a non-empty
 /// `fallback_note`.
-#[allow(
-    clippy::todo,
-    reason = "PDD spec outline stub — builder implements in T2"
-)]
+///
+/// # Errors
+/// Returns [`CoreError::InvalidConfig`] when no configured target in `config` belongs to a healthy
+/// provider.
 pub fn select_whole_run_reviewer(
-    _config: &ModelsConfig,
-    _ticket_reviewer_model: &str,
-    _healthy_providers: Option<&[ProviderId]>,
+    config: &ModelsConfig,
+    ticket_reviewer_model: &str,
+    healthy_providers: Option<&[ProviderId]>,
 ) -> Result<WholeRunReviewerSelection, CoreError> {
-    todo!("T2: select_whole_run_reviewer")
+    let rev_default = config.resolve(RoleId::Reviewer);
+    let ticket_target = config
+        .configured_target(&rev_default, ticket_reviewer_model)
+        .or_else(|| {
+            config
+                .roles
+                .values()
+                .flat_map(|t| t.fallbacks.iter())
+                .find(|t| t.model == ticket_reviewer_model)
+        });
+    let ticket_provider =
+        ticket_target.map_or(rev_default.provider.as_str(), |t| t.provider.as_str());
+    let ticket_reviewer_family = classify_model_family(ticket_provider, ticket_reviewer_model);
+
+    let is_healthy = |candidate: &RoleModelTarget| -> bool {
+        healthy_providers.is_none_or(|healthy| {
+            healthy
+                .iter()
+                .any(|p| p.as_str().eq_ignore_ascii_case(candidate.provider.as_str()))
+        })
+    };
+
+    // Ordered configured candidates: reviewer role first, then defaults, then remaining roles,
+    // then configured fallbacks — strictly drawn from `config` and filtered by `healthy_providers`.
+    let mut candidates: Vec<&RoleModelTarget> = Vec::new();
+    let raw_candidates = config
+        .roles
+        .get("reviewer")
+        .into_iter()
+        .chain(std::iter::once(&config.defaults))
+        .chain(
+            config
+                .roles
+                .iter()
+                .filter(|(k, _)| k.as_str() != "reviewer")
+                .map(|(_, v)| v),
+        )
+        .chain(config.defaults.fallbacks.iter())
+        .chain(config.roles.values().flat_map(|t| t.fallbacks.iter()));
+
+    for cand in raw_candidates {
+        if !is_healthy(cand) {
+            continue;
+        }
+        let already = candidates.iter().any(|existing| {
+            existing.driver == cand.driver
+                && existing.provider == cand.provider
+                && existing.model == cand.model
+        });
+        if !already {
+            candidates.push(cand);
+        }
+    }
+
+    if candidates.is_empty() {
+        return Err(CoreError::InvalidConfig(
+            "no healthy configured provider target available for whole-run-reviewer".to_owned(),
+        ));
+    }
+
+    if let Some(cross_target) = candidates
+        .iter()
+        .copied()
+        .find(|cand| classify_model_family(&cand.provider, &cand.model) != ticket_reviewer_family)
+    {
+        let selected_family = classify_model_family(&cross_target.provider, &cross_target.model);
+        return Ok(WholeRunReviewerSelection {
+            target: cross_target.clone(),
+            ticket_reviewer_family,
+            selected_family,
+            cross_family: true,
+            fallback_note: None,
+        });
+    }
+
+    let fallback_target = candidates[0];
+    let selected_family = classify_model_family(&fallback_target.provider, &fallback_target.model);
+    let fallback_note = format!(
+        "Only a single healthy configured model family ({selected_family:?}) is available; reusing {}/{} for whole-run-reviewer instead of substituting an unavailable or unconfigured provider.",
+        fallback_target.provider, fallback_target.model
+    );
+    Ok(WholeRunReviewerSelection {
+        target: fallback_target.clone(),
+        ticket_reviewer_family,
+        selected_family,
+        cross_family: false,
+        fallback_note: Some(fallback_note),
+    })
 }
 
 #[cfg(test)]
