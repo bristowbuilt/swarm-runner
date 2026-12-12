@@ -8,6 +8,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::core::council::CouncilConfig;
 use crate::core::error::CoreError;
 use crate::core::reasoning::{
     ReasoningEffort, default_advisor_reasoning_effort, default_reasoning_effort_for_role,
@@ -96,6 +97,9 @@ pub struct ModelsConfig {
     /// missing means all. Pure data for the UI; nothing enforces it at run time.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tools: BTreeMap<String, ToolSettings>,
+    /// 2-judge blind whole-run council configuration (`[council]` block).
+    #[serde(default, skip_serializing_if = "CouncilConfig::is_default")]
+    pub council: CouncilConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -169,6 +173,7 @@ impl Default for ModelsConfig {
                 chain: vec!["neon".to_owned(), "opus".to_owned(), "sonnet".to_owned()],
             },
             tools: BTreeMap::new(),
+            council: CouncilConfig::default(),
         }
     }
 }
@@ -920,6 +925,7 @@ fn recommend_models_config_from_providers(providers: &[DiscoveredProvider]) -> M
                 chain: failover_chain,
             },
             tools: BTreeMap::new(),
+            council: CouncilConfig::default(),
         };
     }
 
@@ -942,6 +948,7 @@ fn recommend_models_config_from_providers(providers: &[DiscoveredProvider]) -> M
             chain: failover_chain,
         },
         tools: BTreeMap::new(),
+        council: CouncilConfig::default(),
     }
 }
 
@@ -1404,6 +1411,7 @@ mod whole_run_reviewer_tests {
             roles,
             failover: FailoverConfig::default(),
             tools: BTreeMap::new(),
+            council: CouncilConfig::default(),
         };
 
         let rev_default = cfg.resolve(RoleId::Reviewer);

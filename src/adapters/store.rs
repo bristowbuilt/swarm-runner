@@ -629,4 +629,49 @@ impl BoardStore {
         }
         Ok(out)
     }
+
+    /// Persists a council round summary row into `run.db` (`council_rounds`).
+    pub fn record_council_round(
+        &self,
+        round: &crate::core::council::CouncilRoundRecord,
+    ) -> Result<(), StoreError> {
+        let _ = round;
+        Err(StoreError::Core(CoreError::InvalidConfig(
+            "not implemented: BoardStore::record_council_round".to_owned(),
+        )))
+    }
+
+    /// Persists a council judge/stage submission event into `run.db` (`council_judges`).
+    pub fn record_council_judge_event(
+        &self,
+        event: &crate::core::council::CouncilJudgeEvent,
+    ) -> Result<(), StoreError> {
+        let _ = event;
+        Err(StoreError::Core(CoreError::InvalidConfig(
+            "not implemented: BoardStore::record_council_judge_event".to_owned(),
+        )))
+    }
+
+    /// Persists Stage 2 trace-audit triage dispositions into `run.db` (`council_triage`).
+    pub fn record_council_triage(
+        &self,
+        round_id: &str,
+        head_sha: &str,
+        entries: &[crate::core::council::TriageEntry],
+    ) -> Result<(), StoreError> {
+        let _ = (round_id, head_sha, entries);
+        Err(StoreError::Core(CoreError::InvalidConfig(
+            "not implemented: BoardStore::record_council_triage".to_owned(),
+        )))
+    }
+
+    /// Reconstructs the persisted [`crate::core::council::CouncilRunSummary`] from `run.db`,
+    /// or `Ok(None)` when no council evaluation was recorded for this run.
+    pub fn load_council_summary(
+        &self,
+    ) -> Result<Option<crate::core::council::CouncilRunSummary>, StoreError> {
+        Err(StoreError::Core(CoreError::InvalidConfig(
+            "not implemented: BoardStore::load_council_summary".to_owned(),
+        )))
+    }
 }

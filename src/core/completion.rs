@@ -125,6 +125,7 @@ mod tests {
             bench_files_changed: false,
             benchmark_opt_in: false,
             discovered_benchmarks: &[],
+            council_gate: None,
         }
     }
 

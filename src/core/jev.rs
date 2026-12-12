@@ -794,3 +794,10 @@ pub fn summarize_jev_receipts(
         launch_plan,
     }
 }
+
+/// Formats a compact Markdown Jev routing & classifier summary for `#main [done]` and
+/// auto-opened PR bodies, redacting any secrets and omitting raw `.swarm/` paths.
+pub fn format_jev_pr_summary(summary: &JevStatusSummary, secrets: &[String]) -> String {
+    let _ = (summary, secrets);
+    String::new()
+}

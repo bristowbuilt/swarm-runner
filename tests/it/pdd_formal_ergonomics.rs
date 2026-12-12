@@ -754,6 +754,7 @@ fn completion_gate_remediation_hints_name_formal_verifier_seam_reviewer_and_with
         bench_files_changed: false,
         benchmark_opt_in: false,
         discovered_benchmarks: &[],
+        council_gate: None,
     });
     let blocker = |code: &str| {
         gate.blockers

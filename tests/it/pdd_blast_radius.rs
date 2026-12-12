@@ -1609,8 +1609,10 @@ proptest! {
         let cfg = ModelsConfig {
             defaults: mk(&default_model),
             roles,
-            failover: FailoverConfig::default(), tools: std::collections::BTreeMap::new(),
-};
+            failover: FailoverConfig::default(),
+            tools: std::collections::BTreeMap::new(),
+            council: swarm_runner::core::council::CouncilConfig::default(),
+        };
 
         let resolved = cfg.resolve(RoleId::Qa);
         let expected = if has_qa {

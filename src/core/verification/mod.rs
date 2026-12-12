@@ -631,4 +631,6 @@ pub struct CompletionGateContext<'a> {
     pub benchmark_opt_in: bool,
     /// Repository-local `.swarm/bench/<name>/bench` levers discovered on disk.
     pub discovered_benchmarks: &'a [String],
+    /// Optional 2-judge blind council gate decision anchored to `HEAD`.
+    pub council_gate: Option<&'a crate::core::council::CouncilGateDecision>,
 }

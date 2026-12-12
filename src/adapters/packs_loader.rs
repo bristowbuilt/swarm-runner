@@ -520,6 +520,23 @@ fn ensure_executable_mode(path: &Path) {
 #[cfg(not(unix))]
 fn ensure_executable_mode(_path: &Path) {}
 
+/// Resolves the council scoring rubric in strict precedence order:
+/// 1. configured `council.rubric_path` (repo-relative)
+/// 2. `<repo>/.swarm/council-rubric.md`
+/// 3. `<repo>/docs/BAKEOFF-RUBRIC.md`
+/// 4. Built-in 100-point 7-category default rubric
+///
+/// Guarantees Rule 5 (Baseline-Delta & Spec-Conflict Rule) is always present in the returned content.
+pub fn resolve_council_rubric(
+    repo_root: &Path,
+    configured_path: Option<&str>,
+) -> Result<crate::core::council::ResolvedRubric, crate::adapters::config::ConfigError> {
+    let _ = (repo_root, configured_path);
+    Err(crate::adapters::config::ConfigError::Invalid {
+        reason: "not implemented: resolve_council_rubric".to_owned(),
+    })
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,

@@ -240,6 +240,43 @@ impl SwarmBroker {
         Ok(guard.list_jev_receipts()?)
     }
 
+    /// Persists a council round summary row into `run.db`.
+    pub fn record_council_round(
+        &self,
+        round: &crate::core::council::CouncilRoundRecord,
+    ) -> Result<(), BrokerError> {
+        let guard = self.lock_store()?;
+        Ok(guard.record_council_round(round)?)
+    }
+
+    /// Persists a council judge/stage submission event into `run.db`.
+    pub fn record_council_judge_event(
+        &self,
+        event: &crate::core::council::CouncilJudgeEvent,
+    ) -> Result<(), BrokerError> {
+        let guard = self.lock_store()?;
+        Ok(guard.record_council_judge_event(event)?)
+    }
+
+    /// Persists Stage 2 trace-audit triage entries into `run.db`.
+    pub fn record_council_triage(
+        &self,
+        round_id: &str,
+        head_sha: &str,
+        entries: &[crate::core::council::TriageEntry],
+    ) -> Result<(), BrokerError> {
+        let guard = self.lock_store()?;
+        Ok(guard.record_council_triage(round_id, head_sha, entries)?)
+    }
+
+    /// Loads the persisted council summary for this run from `run.db`, if any.
+    pub fn get_council_summary(
+        &self,
+    ) -> Result<Option<crate::core::council::CouncilRunSummary>, BrokerError> {
+        let guard = self.lock_store()?;
+        Ok(guard.load_council_summary()?)
+    }
+
     /// Persists the resolved `t=0` Jev launch plan into `run.db`.
     pub fn set_jev_launch_plan(
         &self,
@@ -1574,6 +1611,7 @@ impl SwarmBroker {
             bench_files_changed,
             benchmark_opt_in,
             discovered_benchmarks: &benchmark_names,
+            council_gate: None,
         });
         (current_head_sha, gate)
     }

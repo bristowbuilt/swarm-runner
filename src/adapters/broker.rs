@@ -1989,6 +1989,7 @@ mod tests {
                 chain: vec!["global-builder-gpt5".to_owned(), "o3".to_owned()],
             },
             tools: std::collections::BTreeMap::new(),
+            council: crate::core::council::CouncilConfig::default(),
         };
         save_global_models_config(&hub_home, &global_cfg).expect("save global models");
 
