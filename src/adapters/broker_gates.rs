@@ -2148,6 +2148,24 @@ fn is_missing_rust_lint_tool(tool: &str, code: Option<i32>, output: &str) -> boo
         || (lower.contains("is not applicable") && lower.contains(tool))
 }
 
+fn strip_ansi_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for seq_c in chars.by_ref() {
+                if ('@'..='~').contains(&seq_c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 fn clippy_locked_file_diagnostics(output: &str, locked_paths: &[String]) -> Vec<String> {
     let normalized_locked: Vec<String> = locked_paths
         .iter()
@@ -2161,7 +2179,8 @@ fn clippy_locked_file_diagnostics(output: &str, locked_paths: &[String]) -> Vec<
         .collect();
     let mut hits = Vec::new();
     for raw_line in output.lines() {
-        let line = raw_line.trim();
+        let stripped = strip_ansi_escapes(raw_line);
+        let line = stripped.trim();
         let norm_line = line.replace('\\', "/");
         let norm_line = norm_line.strip_prefix("./").unwrap_or(&norm_line);
         let matches_locked = normalized_locked.iter().any(|locked| {
@@ -2293,7 +2312,7 @@ fn check_locked_rust_clippy(
         // files never block lock_spec, while any warning/error inside a locked file or real
         // compile failure is still refused.
         let cmd = format!(
-            "cargo clippy --message-format=short{manifest_arg}{target_args} -- --cap-lints=warn"
+            "cargo clippy --color=never --message-format=short{manifest_arg}{target_args} -- --cap-lints=warn"
         );
         let (code, full_output) =
             run_spec_command_full(&cmd, workspace, cache, limit).map_err(refuse)?;
