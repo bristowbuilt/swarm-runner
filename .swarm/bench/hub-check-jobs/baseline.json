@@ -1,0 +1,50 @@
+{
+  "bench": "hub-check-jobs",
+  "recorded_at_utc": "2026-12-11T22:36:56Z",
+  "notes": "BEFORE baseline on origin/main (9ba1170) prior to Ticket 01 optimization. Update after achieving >= 70% reduction on hub_workflow_total_ms, jig_executions_per_trial=3, and unknown_job_id_errors=0.",
+  "max_regression_pct": 15.0,
+  "metrics": [
+    {
+      "name": "hub_workflow_total_ms",
+      "unit": "ms",
+      "lower_is_better": true,
+      "median": 21314.683,
+      "max_regression_pct": 15.0
+    },
+    {
+      "name": "hub_builder1_verify_ms",
+      "unit": "ms",
+      "lower_is_better": true,
+      "median": 5833.023,
+      "max_regression_pct": 20.0
+    },
+    {
+      "name": "hub_builder2_verify_ms",
+      "unit": "ms",
+      "lower_is_better": true,
+      "median": 7668.874,
+      "max_regression_pct": 20.0
+    },
+    {
+      "name": "hub_coordinator_gate_ms",
+      "unit": "ms",
+      "lower_is_better": true,
+      "median": 6191.906,
+      "max_regression_pct": 20.0
+    },
+    {
+      "name": "jig_executions_per_trial",
+      "unit": "count",
+      "lower_is_better": true,
+      "median": 20,
+      "max_regression_pct": 0.0
+    },
+    {
+      "name": "unknown_job_id_errors",
+      "unit": "count",
+      "lower_is_better": true,
+      "median": 18,
+      "max_regression_pct": 0.0
+    }
+  ]
+}

@@ -1,0 +1,907 @@
+#!/usr/bin/env node
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const http = require('node:http');
+const net = require('node:net');
+const { spawn, execFileSync } = require('node:child_process');
+
+// Deterministic build+test jig duration (1.8s) relative to wait_secs=1 (1.8x ratio),
+// faithfully scaling the ~160-220s cargo/xcodebuild checks vs 90-120s wait_secs seen
+// in production Hub swarms while keeping multi-trial A/B runs fast (~1-2 min total).
+const JIG_WORK_SECS = '1.8';
+const WAIT_SECS = 1;
+const REVIEWER_STAGGER_MS = 150;
+const SIGNOFF_STAGGER_MS = 300;
+const RUN_ID = 'bench-hub-check-01';
+
+function usage() {
+  return [
+    'Usage: bench run --trials <N> --state-dir <DIR> --evidence-dir <DIR> [--baseline <PATH>] [--binary <PATH>] [--compare-binary <PATH>]',
+    '',
+    'Benchmarks Hub-proxied (/runs/{repo_id}/{run_id}/mcp) slow run_check resume, concurrent',
+    'caller deduplication, record_signoff in-flight joining, and shared build-lock contention',
+    'across a complete 2-builder + coordinator completion-gate swarm verification workflow:',
+    '  1. hub_workflow_total_ms    (end-to-end Phase 1 + Phase 2 + Phase 3 wall-clock duration)',
+    '  2. hub_builder1_verify_ms   (Phase 1: builder-1 + reviewer-1 run_check + qa-1 record_signoff)',
+    '  3. hub_builder2_verify_ms   (Phase 2: builder-2 + reviewer-1 run_check + qa-1 record_signoff)',
+    '  4. hub_coordinator_gate_ms  (Phase 3: coordinator post-merge full run_check on main)',
+    '  5. jig_executions_per_trial (total jig script invocations per trial; ideal = 3)',
+    '  6. unknown_job_id_errors    (count of "unknown check job_id" errors per trial; ideal = 0)',
+  ].join('\n');
+}
+
+function fail(msg) {
+  process.stderr.write(`hub-check-jobs/bench error: ${msg}\n`);
+  process.exit(1);
+}
+
+function parseArgs(argv) {
+  const args = argv.slice(2);
+  if (args.includes('-h') || args.includes('--help')) {
+    process.stdout.write(`${usage()}\n`);
+    process.exit(0);
+  }
+  const sub = args[0];
+  if (sub !== 'run') {
+    fail(`unsupported subcommand '${sub || ''}'.\n${usage()}`);
+  }
+  const opts = {
+    trials: 5,
+    stateDir: null,
+    evidenceDir: null,
+    baseline: null,
+    binary: null,
+    compareBinary: null,
+  };
+  for (let i = 1; i < args.length; i += 1) {
+    const flag = args[i];
+    const next = () => {
+      if (i + 1 >= args.length) fail(`missing value for ${flag}`);
+      i += 1;
+      return args[i];
+    };
+    if (flag === '--trials') opts.trials = Number.parseInt(next(), 10);
+    else if (flag === '--state-dir') opts.stateDir = next();
+    else if (flag === '--evidence-dir') opts.evidenceDir = next();
+    else if (flag === '--baseline') opts.baseline = next();
+    else if (flag === '--binary') opts.binary = next();
+    else if (flag === '--compare-binary') opts.compareBinary = next();
+    else fail(`unknown option: ${flag}`);
+  }
+  if (!Number.isInteger(opts.trials) || opts.trials < 1) {
+    fail('--trials must be a positive integer');
+  }
+  if (!opts.stateDir) fail('--state-dir is required');
+  if (!opts.evidenceDir) fail('--evidence-dir is required');
+  return opts;
+}
+
+function isSubpath(parentReal, childReal) {
+  const rel = path.relative(parentReal, childReal);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function ensureExecutable(binPath, label) {
+  if (!binPath) fail(`missing ${label} binary path`);
+  const resolved = path.resolve(binPath);
+  if (!fs.existsSync(resolved)) {
+    fail(`${label} binary not found at ${resolved} (build with \`cargo build --release --bin swarm-runner\`)`);
+  }
+  const st = fs.statSync(resolved);
+  if (!st.isFile()) fail(`${label} path is not a file: ${resolved}`);
+  try {
+    fs.accessSync(resolved, fs.constants.X_OK);
+  } catch {
+    fail(`${label} binary is not executable: ${resolved}`);
+  }
+  const real = fs.realpathSync(resolved);
+  if (real.includes('/target/debug/') || real.includes('\\target\\debug\\')) {
+    fail(`${label} binary points to a debug build (${real}); release build required (\`cargo build --release --bin swarm-runner\`)`);
+  }
+  return real;
+}
+
+function round3(v) {
+  return Math.round(v * 1000) / 1000;
+}
+
+function computeStats(samples) {
+  const sorted = [...samples].sort((a, b) => a - b);
+  const n = sorted.length;
+  const min = sorted[0];
+  const max = sorted[n - 1];
+  const median = n % 2 === 1 ? sorted[(n - 1) / 2] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
+  const p95Idx = Math.max(0, Math.min(n - 1, Math.ceil(n * 0.95) - 1));
+  const p95 = sorted[p95Idx];
+  const mean = samples.reduce((a, b) => a + b, 0) / n;
+  let cvPct = 0;
+  if (n > 1 && Math.abs(mean) > Number.EPSILON) {
+    const variance = samples.reduce((acc, v) => acc + (v - mean) ** 2, 0) / (n - 1);
+    cvPct = (Math.sqrt(variance) / Math.abs(mean)) * 100;
+  }
+  return {
+    trials: n,
+    median: round3(median),
+    min: round3(min),
+    max: round3(max),
+    p95: round3(p95),
+    cv_pct: round3(cvPct),
+    samples: samples.map(round3),
+  };
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function pickPort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = addr && typeof addr === 'object' ? addr.port : null;
+      srv.close((err) => {
+        if (err) reject(err);
+        else if (!port) reject(new Error('failed to allocate ephemeral port'));
+        else resolve(port);
+      });
+    });
+  });
+}
+
+function httpRequest(agent, port, method, reqPath, headers, bodyObj, timeoutMs = 120000) {
+  return new Promise((resolve, reject) => {
+    const payload = bodyObj !== undefined ? JSON.stringify(bodyObj) : null;
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port,
+        path: reqPath,
+        method,
+        agent,
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
+          ...headers,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          resolve({ status: res.statusCode || 0, text });
+        });
+      },
+    );
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`HTTP timeout on ${method} ${reqPath}`)));
+    req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+async function stopProcess(proc, trackedPids) {
+  if (!proc || !proc.pid) return;
+  const pid = proc.pid;
+  if (proc.exitCode === null) {
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch {
+      // ignore if already gone
+    }
+    const deadline = Date.now() + 3000;
+    while (proc.exitCode === null && Date.now() < deadline) {
+      await sleepMs(40);
+    }
+    if (proc.exitCode === null) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // ignore
+      }
+      await sleepMs(50);
+    }
+  }
+  try {
+    process.kill(pid, 0);
+  } catch {
+    trackedPids.delete(pid);
+  }
+}
+
+function readMemberTokensFromDb(dbPath) {
+  const py = [
+    'import json, sqlite3, sys',
+    'conn = sqlite3.connect(sys.argv[1])',
+    'rows = conn.execute("SELECT name, auth_token FROM members").fetchall()',
+    'print(json.dumps({name: tok for name, tok in rows}))',
+  ].join('\n');
+  const out = execFileSync('python3', ['-c', py, dbPath], { encoding: 'utf8' });
+  return JSON.parse(out);
+}
+
+function countLines(filePath) {
+  if (!fs.existsSync(filePath)) return 0;
+  const text = fs.readFileSync(filePath, 'utf8').trim();
+  if (!text) return 0;
+  return text.split('\n').length;
+}
+
+function countActiveJigs(activeDir) {
+  if (!fs.existsSync(activeDir)) return 0;
+  return fs.readdirSync(activeDir).length;
+}
+
+async function waitForActiveJigsToDrain(activeDir, lockDir, timeoutMs = 45000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const active = countActiveJigs(activeDir);
+    const locked = fs.existsSync(lockDir);
+    if (active === 0 && !locked) {
+      // Allow any orphaned post-jig git status thread (BEFORE binary) to finish before next trial commits.
+      await sleepMs(200);
+      if (countActiveJigs(activeDir) === 0 && !fs.existsSync(lockDir)) return;
+    }
+    await sleepMs(50);
+  }
+  throw new Error(
+    `timed out draining background jig processes (active=${countActiveJigs(activeDir)}, locked=${fs.existsSync(lockDir)})`,
+  );
+}
+
+async function startIsolatedHub(binPath, stateDir, label, trackedPids) {
+  const slotDir = path.join(stateDir, `slot-${label}`);
+  const benchRepo = path.join(slotDir, 'bench-repo');
+  const hubHome = path.join(slotDir, 'hub-home');
+  const runDir = path.join(benchRepo, '.swarm', 'runs', RUN_ID);
+  const runsLog = path.join(slotDir, 'jig-runs.log');
+  const lockDir = path.join(slotDir, 'shared-build.lock');
+  const activeDir = path.join(slotDir, 'active-jigs');
+
+  fs.rmSync(slotDir, { recursive: true, force: true });
+  fs.mkdirSync(benchRepo, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(hubHome, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(activeDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(path.join(benchRepo, '.swarm', 'jigs', 'build-test'), { recursive: true });
+
+  // Realistic lock-contending build+test jig script mirroring cargo (.cargo-lock) / xcodebuild.
+  const jigPath = path.join(benchRepo, '.swarm', 'jigs', 'build-test', 'check');
+  const jigScript = [
+    '#!/bin/sh',
+    'set -eu',
+    `LOCK_DIR=${JSON.stringify(lockDir)}`,
+    `ACTIVE_DIR=${JSON.stringify(activeDir)}`,
+    `RUNS_LOG=${JSON.stringify(runsLog)}`,
+    'ACTIVE_FILE="$ACTIVE_DIR/$$"',
+    'HELD=0',
+    'cleanup() {',
+    '  rm -f "$ACTIVE_FILE" 2>/dev/null || true',
+    '  if [ "$HELD" = "1" ]; then',
+    '    rmdir "$LOCK_DIR" 2>/dev/null || true',
+    '  fi',
+    '}',
+    'trap cleanup EXIT INT TERM',
+    ': > "$ACTIVE_FILE"',
+    'while ! mkdir "$LOCK_DIR" 2>/dev/null; do',
+    '  sleep 0.02',
+    'done',
+    'HELD=1',
+    'echo "$$" >> "$RUNS_LOG"',
+    `sleep ${JIG_WORK_SECS}`,
+    'exit 0',
+    '',
+  ].join('\n');
+  fs.writeFileSync(jigPath, jigScript, { mode: 0o755 });
+  fs.chmodSync(jigPath, 0o755);
+
+  fs.writeFileSync(
+    path.join(benchRepo, '.swarm.toml'),
+    ['[project]', 'name = "hub-check-bench"', 'jigs = ["build-test"]', ''].join('\n'),
+  );
+  fs.writeFileSync(path.join(benchRepo, 'README.md'), '# Hub Check Jobs Benchmark Repo\n');
+
+  const git = (cwd, args) => {
+    execFileSync('git', ['-C', cwd, '-c', 'user.name=Bench', '-c', 'user.email=bench@local.invalid', ...args], {
+      stdio: 'pipe',
+    });
+  };
+  git(benchRepo, ['init', '-q']);
+  git(benchRepo, ['add', '-A']);
+  git(benchRepo, ['commit', '-q', '-m', 'init bench repo']);
+
+  // Seed run.db and builder/reviewer/qa members using mcp-serve, then stop it before starting Hub.
+  const seedPort = await pickPort();
+  const seedProc = spawn(
+    binPath,
+    ['mcp-serve', '--target', benchRepo, '--run-dir', runDir, '--port', String(seedPort), '--watchdog-secs', '300'],
+    {
+      cwd: slotDir,
+      env: { ...process.env, RUST_LOG: 'error' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+  if (!seedProc.pid) throw new Error(`failed to spawn seed mcp-serve for ${label}`);
+  trackedPids.add(seedProc.pid);
+
+  let seedOut = '';
+  let seedErr = '';
+  let coordToken = null;
+  seedProc.stdout.on('data', (c) => {
+    seedOut += c.toString('utf8');
+    if (!coordToken) {
+      const m = seedOut.match(/coordinator_token:\s*([^\r\n]+)/);
+      if (m) coordToken = m[1].trim();
+    }
+  });
+  seedProc.stderr.on('data', (c) => {
+    seedErr += c.toString('utf8');
+  });
+
+  const seedAgent = new http.Agent({ keepAlive: true, maxSockets: 4 });
+  let seedReady = false;
+  const seedDeadline = Date.now() + 15000;
+  while (Date.now() < seedDeadline) {
+    if (seedProc.exitCode !== null) {
+      throw new Error(`seed mcp-serve (${label}) exited early (${seedProc.exitCode}): ${seedErr}`);
+    }
+    if (coordToken) {
+      try {
+        const res = await httpRequest(seedAgent, seedPort, 'GET', '/health', {}, undefined, 5000);
+        if (res.status === 200) {
+          seedReady = true;
+          break;
+        }
+      } catch {
+        // retry
+      }
+    }
+    await sleepMs(40);
+  }
+  if (!seedReady || !coordToken) {
+    await stopProcess(seedProc, trackedPids);
+    throw new Error(`seed mcp-serve (${label}) timed out: ${seedErr}`);
+  }
+
+  let seedRpcId = 1;
+  async function seedCall(toolName, toolArgs) {
+    const id = seedRpcId;
+    seedRpcId += 1;
+    const res = await httpRequest(
+      seedAgent,
+      seedPort,
+      'POST',
+      '/mcp',
+      { Authorization: `Bearer ${coordToken}` },
+      { jsonrpc: '2.0', id, method: 'tools/call', params: { name: toolName, arguments: toolArgs } },
+      30000,
+    );
+    if (res.status !== 200) throw new Error(`seed ${toolName} HTTP ${res.status}: ${res.text}`);
+    const body = JSON.parse(res.text);
+    if (body.error || (body.result && body.result.isError)) {
+      throw new Error(`seed ${toolName} failed: ${res.text}`);
+    }
+    return JSON.parse(body.result.content[0].text);
+  }
+
+  const b1 = await seedCall('swarm', {
+    action: 'add',
+    name: 'builder-1',
+    role: 'builder',
+    brief: 'Builder 1 benchmark ticket',
+    workspace: 'share',
+  });
+  const b2 = await seedCall('swarm', {
+    action: 'add',
+    name: 'builder-2',
+    role: 'builder',
+    brief: 'Builder 2 benchmark ticket',
+    workspace: 'share',
+  });
+  await seedCall('swarm', {
+    action: 'add',
+    name: 'reviewer-1',
+    role: 'reviewer',
+    brief: 'Reviewer benchmark role',
+    workspace: 'inherit',
+  });
+  await seedCall('swarm', {
+    action: 'add',
+    name: 'qa-1',
+    role: 'qa',
+    brief: 'QA benchmark role',
+    workspace: 'inherit',
+  });
+
+  seedAgent.destroy();
+  await stopProcess(seedProc, trackedPids);
+
+  const tokens = readMemberTokensFromDb(path.join(runDir, 'run.db'));
+  for (const name of ['coordinator', 'builder-1', 'builder-2', 'reviewer-1', 'qa-1']) {
+    if (!tokens[name]) throw new Error(`missing auth token for ${name} in run.db`);
+  }
+
+  // Launch the real `swarm-runner ui` Hub server on an ephemeral port.
+  const hubPort = await pickPort();
+  const hubProc = spawn(
+    binPath,
+    ['ui', '--port', String(hubPort), '--hub-home', hubHome, '--repo', benchRepo],
+    {
+      cwd: slotDir,
+      env: { ...process.env, RUST_LOG: 'error' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+  if (!hubProc.pid) throw new Error(`failed to spawn Hub ui for ${label}`);
+  trackedPids.add(hubProc.pid);
+
+  let hubErr = '';
+  hubProc.stderr.on('data', (c) => {
+    hubErr += c.toString('utf8');
+  });
+
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 16 });
+  let hubReady = false;
+  const hubDeadline = Date.now() + 15000;
+  while (Date.now() < hubDeadline) {
+    if (hubProc.exitCode !== null) {
+      throw new Error(`Hub ui (${label}) exited early (${hubProc.exitCode}): ${hubErr}`);
+    }
+    try {
+      const res = await httpRequest(agent, hubPort, 'GET', '/health', {}, undefined, 5000);
+      if (res.status === 200) {
+        hubReady = true;
+        break;
+      }
+    } catch {
+      // retry
+    }
+    await sleepMs(40);
+  }
+  if (!hubReady) {
+    await stopProcess(hubProc, trackedPids);
+    throw new Error(`Hub ui (${label}) timed out waiting for /health: ${hubErr}`);
+  }
+
+  // Discover the registered repo_id from Hub /api/repos.
+  const reposRes = await httpRequest(agent, hubPort, 'GET', '/api/repos', {}, undefined, 10000);
+  if (reposRes.status !== 200) {
+    throw new Error(`GET /api/repos returned ${reposRes.status}: ${reposRes.text}`);
+  }
+  const reposBody = JSON.parse(reposRes.text);
+  const reposList = Array.isArray(reposBody) ? reposBody : (reposBody.repos || []);
+  const benchRepoReal = fs.realpathSync(benchRepo);
+  const repoEntry = reposList.find((r) => {
+    const p = r && r.path ? r.path : (r && r.repo && r.repo.path);
+    try {
+      return p && fs.realpathSync(p) === benchRepoReal;
+    } catch {
+      return false;
+    }
+  });
+  const repoId = repoEntry ? (repoEntry.id || (repoEntry.repo && repoEntry.repo.id)) : null;
+  if (!repoId) {
+    throw new Error(`could not find registered bench repo in /api/repos: ${reposRes.text}`);
+  }
+
+  const mcpPath = `/runs/${repoId}/${RUN_ID}/mcp`;
+  const boardPath = `/runs/${repoId}/${RUN_ID}/board`;
+
+  // Verify Hub proxy reaches the run board cleanly.
+  const boardCheck = await httpRequest(agent, hubPort, 'GET', boardPath, {}, undefined, 10000);
+  if (boardCheck.status !== 200) {
+    throw new Error(`GET ${boardPath} returned ${boardCheck.status}: ${boardCheck.text}`);
+  }
+
+  let rpcId = 1;
+  async function callMcpRaw(memberName, toolName, toolArgs) {
+    const id = rpcId;
+    rpcId += 1;
+    const res = await httpRequest(
+      agent,
+      hubPort,
+      'POST',
+      mcpPath,
+      { Authorization: `Bearer ${tokens[memberName]}` },
+      { jsonrpc: '2.0', id, method: 'tools/call', params: { name: toolName, arguments: toolArgs } },
+      120000,
+    );
+    if (res.status !== 200) {
+      throw new Error(`POST ${mcpPath} (${memberName} ${toolName}) HTTP ${res.status}: ${res.text}`);
+    }
+    const body = JSON.parse(res.text);
+    if (body.error) {
+      return { ok: false, errorText: body.error.message || JSON.stringify(body.error) };
+    }
+    const text = body.result && Array.isArray(body.result.content) && body.result.content[0]
+      ? body.result.content[0].text
+      : '{}';
+    if (body.result && body.result.isError) {
+      return { ok: false, errorText: text };
+    }
+    return { ok: true, payload: JSON.parse(text) };
+  }
+
+  function advanceWorktree(wtPath, fileName, content, msg) {
+    fs.writeFileSync(path.join(wtPath, fileName), content);
+    git(wtPath, ['add', fileName]);
+    git(wtPath, ['commit', '-q', '-m', msg]);
+    git(wtPath, ['update-index', '-q', '--refresh']);
+    return execFileSync('git', ['-C', wtPath, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  }
+
+  return {
+    label,
+    slotDir,
+    benchRepo,
+    b1Worktree: b1.workspace_path,
+    b2Worktree: b2.workspace_path,
+    runsLog,
+    lockDir,
+    activeDir,
+    callMcpRaw,
+    advanceWorktree,
+    async drain() {
+      await waitForActiveJigsToDrain(activeDir, lockDir);
+    },
+    async stop() {
+      agent.destroy();
+      await stopProcess(hubProc, trackedPids);
+      // Wait briefly for any in-flight jig scripts to exit after Hub shutdown.
+      try {
+        await waitForActiveJigsToDrain(activeDir, lockDir, 15000);
+      } catch {
+        // best-effort; cleanup will kill any remaining lock
+      }
+    },
+  };
+}
+
+/**
+ * Simulates the exact agent `run_check` checkpoint/resume loop observed in Hub swarm traces:
+ * - Starts `run_check{mode:"full", wait_secs:1, ...}`
+ * - On `in_progress`, polls `run_check{job_id, wait_secs:1}`
+ * - On `unknown check job_id` (the Hub per-request router bug), obeys the server's own error
+ *   instruction ("start a new run_check without job_id") and restarts without `job_id`.
+ */
+async function runCheckUntilPass(hub, memberName, targetMember) {
+  let jobId = null;
+  let unknownJobIdErrors = 0;
+  let calls = 0;
+  const maxCalls = 40;
+
+  while (calls < maxCalls) {
+    calls += 1;
+    const args = jobId
+      ? { job_id: jobId, wait_secs: WAIT_SECS }
+      : {
+          mode: 'full',
+          wait_secs: WAIT_SECS,
+          ...(targetMember ? { member: targetMember } : {}),
+        };
+    const res = await hub.callMcpRaw(memberName, 'run_check', args);
+    if (!res.ok) {
+      if (res.errorText && res.errorText.includes('unknown check job_id')) {
+        unknownJobIdErrors += 1;
+        jobId = null;
+        continue;
+      }
+      throw new Error(`unexpected run_check error for ${memberName}: ${res.errorText}`);
+    }
+    const p = res.payload;
+    if (p.status === 'in_progress') {
+      if (!p.job_id) throw new Error(`in_progress missing job_id: ${JSON.stringify(p)}`);
+      jobId = p.job_id;
+      continue;
+    }
+    if (p.status === 'pass') {
+      return { payload: p, unknownJobIdErrors, calls };
+    }
+    throw new Error(`run_check for ${memberName} returned non-pass status: ${JSON.stringify(p)}`);
+  }
+  throw new Error(`run_check for ${memberName} exceeded ${maxCalls} calls without passing`);
+}
+
+async function runBuilderVerifyAndSignoff(hub, builderName, commitSha, trialIdx) {
+  const start = process.hrtime.bigint();
+  const builderPromise = runCheckUntilPass(hub, builderName, null);
+  const reviewerPromise = sleepMs(REVIEWER_STAGGER_MS).then(() =>
+    runCheckUntilPass(hub, 'reviewer-1', builderName),
+  );
+  const signoffPromise = sleepMs(SIGNOFF_STAGGER_MS).then(async () => {
+    const res = await hub.callMcpRaw('qa-1', 'verify', {
+      action: 'record_signoff',
+      approved: true,
+      member: builderName,
+      summary: `Bench signoff ${builderName} trial ${trialIdx}`,
+      evidence: `Independent Hub verification for ${commitSha.slice(0, 8)}`,
+      checks_run: ['build-test'],
+    });
+    if (!res.ok) {
+      throw new Error(`qa-1 record_signoff (${builderName}) failed: ${res.errorText}`);
+    }
+    return res.payload;
+  });
+
+  const [bRes, revRes, signoffRes] = await Promise.all([
+    builderPromise,
+    reviewerPromise,
+    signoffPromise,
+  ]);
+  const elapsedMs = Number(process.hrtime.bigint() - start) / 1e6;
+
+  if (!signoffRes || signoffRes.approved !== true || signoffRes.builder !== builderName) {
+    throw new Error(`invalid record_signoff result for ${builderName}: ${JSON.stringify(signoffRes)}`);
+  }
+  if (!Array.isArray(bRes.payload.jig_steps) || bRes.payload.jig_steps.length === 0) {
+    throw new Error(`${builderName} pass missing jig_steps: ${JSON.stringify(bRes.payload)}`);
+  }
+  return {
+    elapsedMs,
+    unknownJobIdErrors: bRes.unknownJobIdErrors + revRes.unknownJobIdErrors,
+  };
+}
+
+async function runSingleTrial(hub, trialIdx) {
+  // Ensure clean build lock before timing starts (outside timed window).
+  await hub.drain();
+
+  // Advance builder-1 and builder-2 to fresh uncached clean commits on disjoint files.
+  const b1Commit = hub.advanceWorktree(
+    hub.b1Worktree,
+    `b1_trial_${trialIdx}.txt`,
+    `builder-1 trial ${trialIdx}\n`,
+    `builder-1 trial ${trialIdx}`,
+  );
+  const b2Commit = hub.advanceWorktree(
+    hub.b2Worktree,
+    `b2_trial_${trialIdx}.txt`,
+    `builder-2 trial ${trialIdx}\n`,
+    `builder-2 trial ${trialIdx}`,
+  );
+
+  const runsBefore = countLines(hub.runsLog);
+  const totalStart = process.hrtime.bigint();
+
+  // Phase 1: Concurrent Hub verification + sign-off + merge of builder-1.
+  const phase1 = await runBuilderVerifyAndSignoff(hub, 'builder-1', b1Commit, trialIdx);
+
+  // Phase 2: Concurrent Hub verification + sign-off + merge of builder-2 (shares build lock).
+  const phase2 = await runBuilderVerifyAndSignoff(hub, 'builder-2', b2Commit, trialIdx);
+
+  // Phase 3: Mandatory coordinator post-merge full check on main for the completion gate.
+  const phase3Start = process.hrtime.bigint();
+  const coordRes = await runCheckUntilPass(hub, 'coordinator', null);
+  const phase3Ms = Number(process.hrtime.bigint() - phase3Start) / 1e6;
+
+  const totalMs = Number(process.hrtime.bigint() - totalStart) / 1e6;
+  const orphanedAfterReturn = countActiveJigs(hub.activeDir);
+
+  if (!Array.isArray(coordRes.payload.jig_steps) || coordRes.payload.jig_steps.length === 0) {
+    throw new Error(`coordinator post-merge pass missing jig_steps: ${JSON.stringify(coordRes.payload)}`);
+  }
+
+  // Wait outside the timed window for any orphaned background jigs from BEFORE to finish
+  // so we count the true total jig executions triggered by this trial and avoid contaminating trial t+1.
+  await hub.drain();
+  const runsAfter = countLines(hub.runsLog);
+  const jigExecutions = runsAfter - runsBefore;
+  const unknownJobIdErrors =
+    phase1.unknownJobIdErrors + phase2.unknownJobIdErrors + coordRes.unknownJobIdErrors;
+
+  return {
+    hub_workflow_total_ms: totalMs,
+    hub_builder1_verify_ms: phase1.elapsedMs,
+    hub_builder2_verify_ms: phase2.elapsedMs,
+    hub_coordinator_gate_ms: phase3Ms,
+    jig_executions_per_trial: jigExecutions,
+    unknown_job_id_errors: unknownJobIdErrors,
+    orphaned_after_return: orphanedAfterReturn,
+    b1Commit,
+    b2Commit,
+  };
+}
+
+function loadBaselineMap(baselinePath) {
+  if (!baselinePath) return null;
+  const resolved = path.resolve(baselinePath);
+  if (!fs.existsSync(resolved)) fail(`baseline file not found: ${resolved}`);
+  const parsed = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+  const map = new Map();
+  const fallbackLim = typeof parsed.max_regression_pct === 'number' ? parsed.max_regression_pct : null;
+  if (Array.isArray(parsed.metrics)) {
+    for (const m of parsed.metrics) {
+      if (m && typeof m.name === 'string' && typeof m.median === 'number') {
+        map.set(m.name, {
+          median: m.median,
+          maxRegressionPct: typeof m.max_regression_pct === 'number' ? m.max_regression_pct : fallbackLim,
+        });
+      }
+    }
+  }
+  return { path: resolved, map, fallbackLim };
+}
+
+async function main() {
+  const opts = parseArgs(process.argv);
+  const repoRoot = fs.realpathSync(path.resolve(__dirname, '../../..'));
+  fs.mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(opts.evidenceDir, { recursive: true });
+  const stateReal = fs.realpathSync(opts.stateDir);
+  const evReal = fs.realpathSync(opts.evidenceDir);
+  if (isSubpath(repoRoot, stateReal)) {
+    fail(`--state-dir (${stateReal}) must be outside repo root (${repoRoot})`);
+  }
+
+  const defaultBin = process.env.SWARM_BENCH_BINARY || path.join(repoRoot, 'target/release/swarm-runner');
+  const primaryBin = ensureExecutable(opts.binary || defaultBin, 'primary');
+  const compareBin = opts.compareBinary ? ensureExecutable(opts.compareBinary, 'compare') : null;
+  const baselineInfo = loadBaselineMap(opts.baseline);
+
+  const trackedPids = new Set();
+  let hubA = null;
+  let hubB = null;
+  let errors = 0;
+  let errDetail = null;
+
+  const metricSpecs = [
+    { name: 'hub_workflow_total_ms', unit: 'ms' },
+    { name: 'hub_builder1_verify_ms', unit: 'ms' },
+    { name: 'hub_builder2_verify_ms', unit: 'ms' },
+    { name: 'hub_coordinator_gate_ms', unit: 'ms' },
+    { name: 'jig_executions_per_trial', unit: 'count' },
+    { name: 'unknown_job_id_errors', unit: 'count' },
+  ];
+  const samplesA = Object.fromEntries(metricSpecs.map((m) => [m.name, []]));
+  const samplesB = Object.fromEntries(metricSpecs.map((m) => [m.name, []]));
+  const orphanedA = [];
+  const orphanedB = [];
+
+  const cleanup = async () => {
+    if (hubA) {
+      try { await hubA.stop(); } catch { /* best-effort */ }
+      hubA = null;
+    }
+    if (hubB) {
+      try { await hubB.stop(); } catch { /* best-effort */ }
+      hubB = null;
+    }
+    for (const pid of [...trackedPids]) {
+      try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+      try { process.kill(pid, 0); } catch { trackedPids.delete(pid); }
+    }
+    for (const sub of ['slot-A', 'slot-B']) {
+      try { fs.rmSync(path.join(stateReal, sub), { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  };
+
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, () => {
+      cleanup().finally(() => process.exit(1));
+    });
+  }
+
+  try {
+    hubA = await startIsolatedHub(primaryBin, stateReal, 'A', trackedPids);
+    if (compareBin) {
+      hubB = await startIsolatedHub(compareBin, stateReal, 'B', trackedPids);
+    }
+
+    // Strict alternating A/B trial execution.
+    for (let t = 0; t < opts.trials; t += 1) {
+      const order = compareBin ? (t % 2 === 0 ? ['A', 'B'] : ['B', 'A']) : ['A'];
+      for (const arm of order) {
+        if (arm === 'A') {
+          const r = await runSingleTrial(hubA, t + 1);
+          for (const m of metricSpecs) samplesA[m.name].push(r[m.name]);
+          orphanedA.push(r.orphaned_after_return);
+        } else {
+          const r = await runSingleTrial(hubB, t + 1);
+          for (const m of metricSpecs) samplesB[m.name].push(r[m.name]);
+          orphanedB.push(r.orphaned_after_return);
+        }
+      }
+    }
+
+    // Verify ledger integrity on primary Hub after trials.
+    const statusRes = await hubA.callMcpRaw('coordinator', 'verify', { action: 'status' });
+    if (!statusRes.ok || !statusRes.payload || !statusRes.payload.gate) {
+      throw new Error(`post-trial verify status check failed: ${JSON.stringify(statusRes)}`);
+    }
+  } catch (err) {
+    errors += 1;
+    errDetail = err && err.stack ? String(err.message || err) : String(err);
+  } finally {
+    await cleanup();
+  }
+
+  const lingering = trackedPids.size;
+  let anyRegressed = false;
+  const metrics = metricSpecs.map(({ name, unit }) => {
+    const raw = samplesA[name];
+    const stats = raw.length > 0
+      ? computeStats(raw)
+      : { trials: 0, median: 0, min: 0, max: 0, p95: 0, cv_pct: 0, samples: [] };
+    const entry = {
+      name,
+      unit,
+      lower_is_better: true,
+      errors: errors > 0 && raw.length === 0 ? errors : 0,
+      ...stats,
+    };
+    const base = baselineInfo ? baselineInfo.map.get(name) : null;
+    if (base && stats.trials > 0 && Math.abs(base.median) > Number.EPSILON) {
+      const delta = round3(((stats.median - base.median) / base.median) * 100);
+      entry.baseline_median = round3(base.median);
+      entry.delta_pct = delta;
+      if (base.maxRegressionPct !== null) {
+        entry.max_regression_pct = base.maxRegressionPct;
+        entry.regressed = delta > base.maxRegressionPct;
+        if (entry.regressed) anyRegressed = true;
+      }
+    }
+    return entry;
+  });
+
+  let abComparison = undefined;
+  if (compareBin && errors === 0) {
+    abComparison = {};
+    for (const { name, unit } of metricSpecs) {
+      const aStats = computeStats(samplesA[name]);
+      const bStats = computeStats(samplesB[name]);
+      const speedup = aStats.median > 0 ? round3(bStats.median / aStats.median) : null;
+      const pctChange = bStats.median > 0 ? round3(((aStats.median - bStats.median) / bStats.median) * 100) : null;
+      abComparison[name] = {
+        unit,
+        primary_median: aStats.median,
+        compare_median: bStats.median,
+        speedup_x: speedup,
+        delta_vs_compare_pct: pctChange,
+      };
+    }
+  }
+
+  const result = {
+    bench: 'hub-check-jobs',
+    binary: primaryBin,
+    compare_binary: compareBin,
+    trials: opts.trials,
+    errors,
+    error_detail: errDetail,
+    regressed: anyRegressed,
+    leaked_processes: lingering,
+    metrics,
+    ab_comparison: abComparison,
+    diagnostics: {
+      jig_work_secs: Number(JIG_WORK_SECS),
+      wait_secs: WAIT_SECS,
+      orphaned_after_return_primary: orphanedA,
+      orphaned_after_return_compare: compareBin ? orphanedB : undefined,
+    },
+    explain: {
+      workload: `Real \`swarm-runner ui\` Hub server proxying \`POST /runs/{repo_id}/{run_id}/mcp\` over ${opts.trials} measured trials. Each trial executes the complete 2-builder + coordinator completion-gate verification lifecycle against a deterministic ${JIG_WORK_SECS}s lock-contending jig (modeling Cargo .cargo-lock / Xcode DerivedData contention with wait_secs=${WAIT_SECS}): Phase 1 verifies & signs off builder-1 (builder-1 run_check, reviewer-1 run_check at t+${REVIEWER_STAGGER_MS}ms, qa-1 record_signoff at t+${SIGNOFF_STAGGER_MS}ms -> merges to main); Phase 2 verifies & signs off builder-2 identically -> merges to main; Phase 3 runs the coordinator post-merge full run_check on main.`,
+      dominant_limiter: 'Per-request CheckJobRegistry recreation in hub_web::forward_to_run_router -> build_mcp_router wipes job_id state and in_flight dedup between Hub HTTP requests, and record_signoff bypasses CheckJobRegistry; together they trigger retry storms, duplicate lock-contending builds, and lock starvation on subsequent checks.',
+      measurement_hygiene: `Isolated git repo + hub-home in outside-repo --state-dir; strict active-jig & lock drain between trials; ${compareBin ? 'alternating A/B/A/B trial order on the same machine; ' : ''}full pass + signoff correctness verified every trial; lingeringProcesses: ${lingering}.`,
+    },
+    summary: errors === 0
+      ? metrics.map((m) => `${m.name}=${m.median}${m.unit === 'ms' ? 'ms' : ''}`).join(', ')
+      : `failed: ${errDetail}`,
+  };
+
+  fs.writeFileSync(path.join(evReal, 'result.json'), `${JSON.stringify(result, null, 2)}\n`);
+  fs.writeFileSync(path.join(evReal, 'summary.json'), `${JSON.stringify(result, null, 2)}\n`);
+  process.stdout.write(`${result.summary}\n`);
+  process.stdout.write(`lingeringProcesses: ${lingering}\n`);
+  if (errors > 0 || lingering > 0 || anyRegressed) {
+    process.exit(1);
+  }
+}
+
+main().catch((err) => {
+  process.stderr.write(`fatal: ${err && err.stack ? err.stack : err}\n`);
+  process.exit(1);
+});
