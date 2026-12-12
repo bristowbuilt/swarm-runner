@@ -325,16 +325,22 @@ pub fn build_swarm_pr_body_with_reports(
     jev: Option<&crate::core::jev::JevStatusSummary>,
     secrets: &[String],
 ) -> String {
-    let _ = (
-        title,
-        run_id,
-        summary,
-        linked_issue_numbers,
-        council,
-        jev,
-        secrets,
-    );
-    String::new()
+    let mut body = build_swarm_pr_body(title, run_id, summary, linked_issue_numbers);
+    if let Some(council_summary) = council {
+        let md = crate::core::council::format_council_pr_summary(council_summary, secrets);
+        if !md.is_empty() {
+            body.push_str("\n\n");
+            body.push_str(&md);
+        }
+    }
+    if let Some(jev_summary) = jev {
+        let md = crate::core::jev::format_jev_pr_summary(jev_summary, secrets);
+        if !md.is_empty() {
+            body.push_str("\n\n");
+            body.push_str(&md);
+        }
+    }
+    crate::core::jev::sanitize_report_markdown(body.trim_end(), secrets)
 }
 
 fn invalid(msg: impl Into<String>) -> CoreError {

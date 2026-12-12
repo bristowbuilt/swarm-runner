@@ -1469,7 +1469,20 @@ async fn forward_to_run_router<E: TurnExecutor + 'static>(
     }
     let router = build_mcp_router(broker);
     match router.oneshot(req).await {
-        Ok(resp) => resp,
+        Ok(resp) => {
+            if sub_path == "/board" && resp.status().is_success() {
+                let status = resp.status();
+                if let Ok(bytes) = axum::body::to_bytes(resp.into_body(), 32 * 1024 * 1024).await {
+                    if let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        redact_json_with_vault(hub.hub_home(), &mut val);
+                        return (status, Json(val)).into_response();
+                    }
+                    return (status, bytes).into_response();
+                }
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
+            resp
+        }
     }
 }
 

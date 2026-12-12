@@ -82,6 +82,8 @@ pub(crate) struct BoardSnapshotData {
     pub(crate) ledger: VerificationLedger,
     pub(crate) head_sha: Option<String>,
     pub(crate) completion_gate: CompletionGateResult,
+    pub(crate) council: Option<crate::core::council::CouncilRunSummary>,
+    pub(crate) jev: Option<crate::core::jev::JevStatusSummary>,
 }
 
 fn off_async_threads<T>(f: impl FnOnce() -> T) -> T {
@@ -717,8 +719,69 @@ impl SwarmBroker {
                 "no active council evaluation in this run; call start_council first".to_owned(),
             ))
         })?;
+        let payload_copy = payload.clone();
         let response = apply_council_submission(&mut state, actor, actor_role, payload)?;
         guard.save_council_state(&state)?;
+
+        let now = chrono::Utc::now().to_rfc3339();
+        let round_id = format!("r{}", state.fix_round + 1);
+        match &payload_copy {
+            crate::core::council::CouncilSubmitPayload::Judge(sub) => {
+                guard.record_council_judge_event(&crate::core::council::CouncilJudgeEvent {
+                    round_id: round_id.clone(),
+                    stage: "judge".to_owned(),
+                    head_sha: state.head_sha.clone(),
+                    judge_id: sub.judge_id.clone(),
+                    payload: payload_copy.clone(),
+                    recorded_at_utc: now.clone(),
+                })?;
+            }
+            crate::core::council::CouncilSubmitPayload::TraceAudit(audit) => {
+                guard.record_council_triage(&round_id, &state.head_sha, &audit.entries)?;
+            }
+            crate::core::council::CouncilSubmitPayload::Appeal(appeal) => {
+                guard.record_council_judge_event(&crate::core::council::CouncilJudgeEvent {
+                    round_id: round_id.clone(),
+                    stage: "appeal".to_owned(),
+                    head_sha: state.head_sha.clone(),
+                    judge_id: appeal.judge_id.clone(),
+                    payload: payload_copy.clone(),
+                    recorded_at_utc: now.clone(),
+                })?;
+            }
+            crate::core::council::CouncilSubmitPayload::FixVerify(fv) => {
+                guard.record_council_judge_event(&crate::core::council::CouncilJudgeEvent {
+                    round_id: round_id.clone(),
+                    stage: "fix_verify".to_owned(),
+                    head_sha: state.head_sha.clone(),
+                    judge_id: fv.judge_id.clone(),
+                    payload: payload_copy.clone(),
+                    recorded_at_utc: now.clone(),
+                })?;
+            }
+        }
+        let ledger: VerificationLedger = guard
+            .get_meta(LEDGER_META_KEY)?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let hard_gates_passed = ledger
+            .passed_full_check_commits()
+            .iter()
+            .any(|sha| sha == &state.head_sha);
+        let summary = state.to_run_summary(hard_gates_passed);
+        let round_status = summary
+            .rounds
+            .last()
+            .map_or_else(|| "pending".to_owned(), |r| r.status.clone());
+        guard.record_council_round(&crate::core::council::CouncilRoundRecord {
+            round_id,
+            head_sha: state.head_sha.clone(),
+            fix_round: state.fix_round,
+            hard_gates_passed,
+            status: round_status,
+            created_at_utc: now,
+            summary,
+        })?;
         Ok(response)
     }
 
@@ -1927,7 +1990,7 @@ impl SwarmBroker {
     /// Reads all board snapshot fields under a single SQLite store lock and evaluates the
     /// completion gate from that snapshot, avoiding duplicate store locks and git probes.
     pub(crate) fn board_snapshot_data(&self) -> Result<BoardSnapshotData, BrokerError> {
-        let (channels, posts, title, snap) = {
+        let (channels, posts, title, snap, council, jev_receipts) = {
             let guard = self.lock_store()?;
             let channels = guard.list_channels()?;
             let head = guard.head_seq()?.as_u64();
@@ -1935,9 +1998,21 @@ impl SwarmBroker {
             let posts = guard.read_posts(since, Some("*"), 500)?;
             let title = guard.get_meta("title")?;
             let snap = Self::read_gate_store_snapshot(&guard)?;
-            (channels, posts, title, snap)
+            let council = guard.load_council_summary()?;
+            let jev_receipts = guard.list_jev_receipts()?;
+            (channels, posts, title, snap, council, jev_receipts)
         };
         let (head_sha, completion_gate) = self.evaluate_completion_gate_from_snapshot(&snap, None);
+        let jev = if jev_receipts.is_empty() && snap.jev_launch_plan.is_none() {
+            None
+        } else {
+            let (policy, _) = crate::adapters::jev::load_repo_jev_config(self.repo_root());
+            Some(crate::core::jev::summarize_jev_receipts(
+                &jev_receipts,
+                policy.confidence_threshold,
+                snap.jev_launch_plan,
+            ))
+        };
         Ok(BoardSnapshotData {
             members: snap.members,
             channels,
@@ -1949,6 +2024,8 @@ impl SwarmBroker {
             ledger: snap.ledger,
             head_sha,
             completion_gate,
+            council,
+            jev,
         })
     }
 
@@ -2272,7 +2349,7 @@ impl SwarmBroker {
             }));
         }
 
-        let final_text = if let Some(reason) = gate.override_reason {
+        let mut final_text = if let Some(reason) = gate.override_reason {
             let _ = self.update_verification_ledger(|ledger| {
                 ledger.gate_override_reason = Some(reason.clone());
             });
@@ -2280,6 +2357,25 @@ impl SwarmBroker {
         } else {
             text.to_owned()
         };
+
+        let secrets: Vec<String> =
+            crate::adapters::secrets::load_secret_env_map(&self.effective_hub_home())
+                .into_values()
+                .collect();
+        if let Ok(Some(council)) = self.get_council_summary() {
+            let md = crate::core::council::format_council_pr_summary(&council, &secrets);
+            if !md.is_empty() {
+                final_text.push_str("\n\n");
+                final_text.push_str(&md);
+            }
+        }
+        if let Ok(Some(jev)) = self.jev_status_summary() {
+            let md = crate::core::jev::format_jev_pr_summary(&jev, &secrets);
+            if !md.is_empty() {
+                final_text.push_str("\n\n");
+                final_text.push_str(&md);
+            }
+        }
 
         let post = self.post_message(sender, channel, &final_text)?;
         self.cleanup_blind_council_snapshot();

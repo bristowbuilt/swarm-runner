@@ -220,6 +220,25 @@ fn project_board_verification(
     }
 }
 
+fn redact_board_json_recursive(val: &mut Value, secrets: &[&str]) {
+    match val {
+        Value::String(s) => {
+            *s = crate::core::secrets::redact_text_with_secrets(s, secrets);
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_board_json_recursive(item, secrets);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                redact_board_json_recursive(v, secrets);
+            }
+        }
+        _ => {}
+    }
+}
+
 async fn board_snapshot_handler(
     State(state): State<McpAppState>,
 ) -> Result<Json<Value>, StatusCode> {
@@ -234,7 +253,7 @@ async fn board_snapshot_handler(
     let proj =
         project_board_verification(snap.head_sha.as_deref(), &obligations, Some(&snap.ledger));
 
-    Ok(Json(json!({
+    let mut payload = json!({
         "title": snap.title,
         "stall": stall,
         "workflow_mode": snap.workflow_mode,
@@ -244,6 +263,8 @@ async fn board_snapshot_handler(
         "proofs": proj.proofs,
         "completion_gate": snap.completion_gate,
         "verification": proj.verification_view,
+        "council": snap.council,
+        "jev": snap.jev,
         "qa_sign_offs": proj.qa_sign_offs,
         "safety_proofs": proj.safety_proofs,
         "verification_packs": proj.verification_packs,
@@ -263,7 +284,14 @@ async fn board_snapshot_handler(
         "posts": snap.posts,
         "pdd_specs": snap.specs,
         "activity": activity,
-    })))
+    });
+    let vault = crate::adapters::secrets::load_secret_env_map(&state.broker.effective_hub_home());
+    if !vault.is_empty() {
+        let refs: Vec<&str> = vault.values().map(String::as_str).collect();
+        redact_board_json_recursive(&mut payload, &refs);
+    }
+
+    Ok(Json(payload))
 }
 
 async fn mcp_handler(

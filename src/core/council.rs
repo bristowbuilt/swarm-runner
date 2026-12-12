@@ -1736,9 +1736,129 @@ impl CouncilState {
     }
 }
 
+fn council_verdict_label(v: CouncilVerdict) -> &'static str {
+    match v {
+        CouncilVerdict::Ship => "ship",
+        CouncilVerdict::ShipWithCleanup => "ship_with_cleanup",
+        CouncilVerdict::Rework => "rework",
+    }
+}
+
+fn council_final_verdict_label(v: CouncilFinalVerdict) -> &'static str {
+    match v {
+        CouncilFinalVerdict::Pending => "pending",
+        CouncilFinalVerdict::Ship => "ship",
+        CouncilFinalVerdict::ShipWithCleanup => "ship_with_cleanup",
+        CouncilFinalVerdict::Rework => "rework",
+        CouncilFinalVerdict::Escalated => "escalated",
+    }
+}
+
+fn finding_severity_label(s: FindingSeverity) -> &'static str {
+    match s {
+        FindingSeverity::P0 => "P0",
+        FindingSeverity::P1 => "P1",
+        FindingSeverity::P2 => "P2",
+    }
+}
+
+fn model_family_label(family: &ModelFamily) -> String {
+    match family {
+        ModelFamily::Anthropic => "Anthropic".to_owned(),
+        ModelFamily::OpenAi => "OpenAI".to_owned(),
+        ModelFamily::Google => "Google".to_owned(),
+        ModelFamily::Other(other) => other.clone(),
+    }
+}
+
 /// Formats a compact Markdown council scorecard for `#main [done]` and auto-opened PR bodies,
 /// redacting any secrets and omitting raw `.swarm/` paths.
 pub fn format_council_pr_summary(summary: &CouncilRunSummary, secrets: &[String]) -> String {
-    let _ = (summary, secrets);
-    String::new()
+    if summary.rounds.is_empty() && summary.judges.is_empty() && summary.findings.is_empty() {
+        return String::new();
+    }
+
+    let mut out = String::new();
+    let hard_gates = if summary.hard_gates_passed {
+        "PASS"
+    } else {
+        "FAIL"
+    };
+    let _ = writeln!(out, "### Council Scorecard\n");
+    let _ = writeln!(
+        out,
+        "- **Panel Mean:** **{:.1} / 100** · **Verdict:** `{}` · **Hard Gates:** {}",
+        summary.panel_mean,
+        council_final_verdict_label(summary.final_verdict),
+        hard_gates
+    );
+
+    if let Some(ref delta) = summary.remediation_delta {
+        let diff = delta.final_mean - delta.initial_mean;
+        let sign = if diff >= 0.0 { "+" } else { "" };
+        let _ = writeln!(
+            out,
+            "- **Remediation Delta (Fix Round {}):** {:.1} -> {:.1} / 100 ({}{:.1} pts; {} resolved, {} still open)",
+            delta.fix_round,
+            delta.initial_mean,
+            delta.final_mean,
+            sign,
+            diff,
+            delta.resolved_count,
+            delta.still_open_count
+        );
+    }
+
+    let t = &summary.triage_counts;
+    let _ = writeln!(
+        out,
+        "- **Triage:** {} conceded · {} baseline-proven · {} appealed upheld · {} appealed dismissed",
+        t.conceded, t.baseline_proven, t.appealed_upheld, t.appealed_dismissed
+    );
+
+    if !summary.judges.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n| Judge | Family | Verdict | Score |\n| --- | --- | --- | ---: |"
+        );
+        for judge in summary.judges.iter().take(MAX_COUNCIL_JUDGES) {
+            let score_col = if judge.initial_score == judge.final_score {
+                format!("{} / 100", judge.final_score)
+            } else {
+                format!(
+                    "{} / 100 (initial {})",
+                    judge.final_score, judge.initial_score
+                )
+            };
+            let _ = writeln!(
+                out,
+                "| `{}` | {} | `{}` | {} |",
+                judge.judge_id,
+                model_family_label(&judge.family),
+                council_verdict_label(judge.verdict),
+                score_col
+            );
+        }
+    }
+
+    if !summary.findings.is_empty() {
+        let _ = writeln!(out, "\n#### Key Findings ({})", summary.findings.len());
+        for f in summary.findings.iter().take(10) {
+            let loc = match f.line {
+                Some(line) => format!("{}:{line}", f.file),
+                None => f.file.clone(),
+            };
+            let clean_mech = f.mechanism.replace('\n', " ");
+            let _ = writeln!(
+                out,
+                "- **[{}]** `{}` (`{}`): {}",
+                finding_severity_label(f.severity),
+                loc,
+                f.judge_id,
+                clean_mech
+            );
+        }
+    }
+
+    crate::core::jev::sanitize_report_markdown(out.trim_end(), secrets)
 }

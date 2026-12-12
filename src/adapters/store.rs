@@ -107,7 +107,42 @@ impl BoardStore {
                 receipt_id TEXT NOT NULL,
                 phase TEXT NOT NULL,
                 receipt_json TEXT NOT NULL
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS council_rounds (
+                round_id TEXT PRIMARY KEY,
+                head_sha TEXT NOT NULL,
+                fix_round INTEGER NOT NULL,
+                hard_gates_passed INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                created_at_utc TEXT NOT NULL,
+                summary_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_council_rounds_order
+                ON council_rounds (fix_round ASC, created_at_utc ASC, round_id ASC);
+            CREATE TABLE IF NOT EXISTS council_judges (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                round_id TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                head_sha TEXT NOT NULL,
+                judge_id TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                recorded_at_utc TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_council_judges_round
+                ON council_judges (round_id, seq ASC);
+            CREATE INDEX IF NOT EXISTS idx_council_judges_lookup
+                ON council_judges (round_id, stage, head_sha, judge_id);
+            CREATE TABLE IF NOT EXISTS council_triage (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                round_id TEXT NOT NULL,
+                head_sha TEXT NOT NULL,
+                finding_id TEXT NOT NULL,
+                judge_id TEXT NOT NULL,
+                disposition TEXT NOT NULL,
+                entry_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_council_triage_round
+                ON council_triage (round_id, seq ASC);",
         )?;
 
         self.ensure_members_owned_paths_column()?;
@@ -635,10 +670,29 @@ impl BoardStore {
         &self,
         round: &crate::core::council::CouncilRoundRecord,
     ) -> Result<(), StoreError> {
-        let _ = round;
-        Err(StoreError::Core(CoreError::InvalidConfig(
-            "not implemented: BoardStore::record_council_round".to_owned(),
-        )))
+        let summary_json = serde_json::to_string(&round.summary)?;
+        self.conn.execute(
+            "INSERT INTO council_rounds (
+                round_id, head_sha, fix_round, hard_gates_passed, status, created_at_utc, summary_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(round_id) DO UPDATE SET
+                head_sha = excluded.head_sha,
+                fix_round = excluded.fix_round,
+                hard_gates_passed = excluded.hard_gates_passed,
+                status = excluded.status,
+                created_at_utc = excluded.created_at_utc,
+                summary_json = excluded.summary_json",
+            params![
+                &round.round_id,
+                &round.head_sha,
+                i64::try_from(round.fix_round).unwrap_or(0),
+                i64::from(round.hard_gates_passed),
+                &round.status,
+                &round.created_at_utc,
+                summary_json,
+            ],
+        )?;
+        Ok(())
     }
 
     /// Persists a council judge/stage submission event into `run.db` (`council_judges`).
@@ -646,10 +700,21 @@ impl BoardStore {
         &self,
         event: &crate::core::council::CouncilJudgeEvent,
     ) -> Result<(), StoreError> {
-        let _ = event;
-        Err(StoreError::Core(CoreError::InvalidConfig(
-            "not implemented: BoardStore::record_council_judge_event".to_owned(),
-        )))
+        let payload_json = serde_json::to_string(&event.payload)?;
+        self.conn.execute(
+            "INSERT INTO council_judges (
+                round_id, stage, head_sha, judge_id, payload_json, recorded_at_utc
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                &event.round_id,
+                &event.stage,
+                &event.head_sha,
+                &event.judge_id,
+                payload_json,
+                &event.recorded_at_utc,
+            ],
+        )?;
+        Ok(())
     }
 
     /// Persists Stage 2 trace-audit triage dispositions into `run.db` (`council_triage`).
@@ -659,10 +724,30 @@ impl BoardStore {
         head_sha: &str,
         entries: &[crate::core::council::TriageEntry],
     ) -> Result<(), StoreError> {
-        let _ = (round_id, head_sha, entries);
-        Err(StoreError::Core(CoreError::InvalidConfig(
-            "not implemented: BoardStore::record_council_triage".to_owned(),
-        )))
+        self.atomically(|store| {
+            store.conn.execute(
+                "DELETE FROM council_triage WHERE round_id = ?1",
+                params![round_id],
+            )?;
+            for entry in entries {
+                let disposition = serde_json::to_string(&entry.disposition)?;
+                let entry_json = serde_json::to_string(entry)?;
+                store.conn.execute(
+                    "INSERT INTO council_triage (
+                        round_id, head_sha, finding_id, judge_id, disposition, entry_json
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        round_id,
+                        head_sha,
+                        &entry.finding_id,
+                        &entry.judge_id,
+                        disposition,
+                        entry_json,
+                    ],
+                )?;
+            }
+            Ok::<(), StoreError>(())
+        })
     }
 
     /// Reconstructs the persisted [`crate::core::council::CouncilRunSummary`] from `run.db`,
@@ -670,9 +755,59 @@ impl BoardStore {
     pub fn load_council_summary(
         &self,
     ) -> Result<Option<crate::core::council::CouncilRunSummary>, StoreError> {
-        Err(StoreError::Core(CoreError::InvalidConfig(
-            "not implemented: BoardStore::load_council_summary".to_owned(),
-        )))
+        let mut stmt = self.conn.prepare(
+            "SELECT round_id, head_sha, fix_round, hard_gates_passed, status, summary_json
+             FROM council_rounds
+             ORDER BY fix_round ASC, created_at_utc ASC, round_id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let round_id: String = row.get(0)?;
+            let head_sha: String = row.get(1)?;
+            let fix_round: i64 = row.get(2)?;
+            let hard_gates_passed: i64 = row.get(3)?;
+            let status: String = row.get(4)?;
+            let summary_json: String = row.get(5)?;
+            Ok((
+                round_id,
+                head_sha,
+                fix_round,
+                hard_gates_passed != 0,
+                status,
+                summary_json,
+            ))
+        })?;
+
+        let mut parsed_rows: Vec<(
+            crate::core::council::CouncilRoundSummary,
+            crate::core::council::CouncilRunSummary,
+        )> = Vec::new();
+        for row in rows {
+            let (round_id, head_sha, fix_round, hard_gates_passed, status, summary_json) = row?;
+            let summary: crate::core::council::CouncilRunSummary =
+                serde_json::from_str(&summary_json)?;
+            let round_summary = crate::core::council::CouncilRoundSummary {
+                round_id,
+                head_sha,
+                fix_round: usize::try_from(fix_round).unwrap_or(0),
+                panel_mean: summary.panel_mean,
+                hard_gates_passed,
+                status,
+            };
+            parsed_rows.push((round_summary, summary));
+        }
+
+        if let Some((_, mut latest)) = parsed_rows.last().cloned() {
+            if latest.rounds.len() < parsed_rows.len() {
+                latest.rounds = parsed_rows.into_iter().map(|(r, _)| r).collect();
+            }
+            return Ok(Some(latest));
+        }
+
+        if let Some(state) = self.load_council_state()? {
+            return Ok(Some(state.to_run_summary(false)));
+        }
+
+        Ok(None)
     }
 
     /// Lists all persisted judge/stage submission events for `round_id` from `council_judges`.
@@ -680,10 +815,42 @@ impl BoardStore {
         &self,
         round_id: &str,
     ) -> Result<Vec<crate::core::council::CouncilJudgeEvent>, StoreError> {
-        let _ = round_id;
-        Err(StoreError::Core(CoreError::InvalidConfig(
-            "not implemented: BoardStore::list_council_judge_events".to_owned(),
-        )))
+        let mut stmt = self.conn.prepare(
+            "SELECT round_id, stage, head_sha, judge_id, payload_json, recorded_at_utc
+             FROM council_judges
+             WHERE round_id = ?1
+             ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![round_id], |row| {
+            let rid: String = row.get(0)?;
+            let stage: String = row.get(1)?;
+            let head_sha: String = row.get(2)?;
+            let judge_id: String = row.get(3)?;
+            let payload_json: String = row.get(4)?;
+            let recorded_at_utc: String = row.get(5)?;
+            Ok((
+                rid,
+                stage,
+                head_sha,
+                judge_id,
+                payload_json,
+                recorded_at_utc,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (rid, stage, head_sha, judge_id, payload_json, recorded_at_utc) = row?;
+            let payload = serde_json::from_str(&payload_json)?;
+            out.push(crate::core::council::CouncilJudgeEvent {
+                round_id: rid,
+                stage,
+                head_sha,
+                judge_id,
+                payload,
+                recorded_at_utc,
+            });
+        }
+        Ok(out)
     }
 
     /// Lists all persisted Stage 2 trace-audit triage entries for `round_id` from `council_triage`.
@@ -691,10 +858,18 @@ impl BoardStore {
         &self,
         round_id: &str,
     ) -> Result<Vec<crate::core::council::TriageEntry>, StoreError> {
-        let _ = round_id;
-        Err(StoreError::Core(CoreError::InvalidConfig(
-            "not implemented: BoardStore::list_council_triage".to_owned(),
-        )))
+        let mut stmt = self.conn.prepare(
+            "SELECT entry_json
+             FROM council_triage
+             WHERE round_id = ?1
+             ORDER BY seq ASC",
+        )?;
+        let rows = stmt.query_map(params![round_id], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(serde_json::from_str(&row?)?);
+        }
+        Ok(out)
     }
 
     /// Persists the active [`crate::core::council::CouncilState`] in `run.db` so broker restarts

@@ -4,6 +4,7 @@
 //! Zero I/O, zero network, zero async runtime, and zero adapter imports.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 
@@ -795,9 +796,152 @@ pub fn summarize_jev_receipts(
     }
 }
 
+/// Redacts all known secret values and strips raw `.swarm/` paths from report Markdown.
+pub(crate) fn sanitize_report_markdown(text: &str, secrets: &[String]) -> String {
+    let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let redacted = crate::core::secrets::redact_text_with_secrets(text, &refs);
+    strip_dot_swarm_paths(&redacted)
+}
+
+fn is_path_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'/' | b'\\' | b'.' | b'_' | b'-' | b':' | b'~' | b'@')
+}
+
+fn strip_dot_swarm_paths(text: &str) -> String {
+    let mut current = text.to_owned();
+    loop {
+        let lower = current.to_ascii_lowercase();
+        let needle_pos = lower
+            .find(".swarm/")
+            .into_iter()
+            .chain(lower.find(".swarm\\"))
+            .min();
+        let Some(pos) = needle_pos else {
+            break;
+        };
+        let bytes = current.as_bytes();
+        let mut start = pos;
+        while start > 0 && is_path_char(bytes[start - 1]) {
+            start -= 1;
+        }
+        let mut end = pos + ".swarm/".len();
+        while end < bytes.len() && is_path_char(bytes[end]) {
+            end += 1;
+        }
+        while end > pos + ".swarm/".len() && matches!(bytes[end - 1], b'.' | b':') {
+            end -= 1;
+        }
+        current.replace_range(start..end, "[internal]");
+    }
+    current
+}
+
+fn jev_phase_label(phase: JevPhase) -> &'static str {
+    match phase {
+        JevPhase::Launch => "`t=0` (launch)",
+        JevPhase::Spec => "`t=spec` (spec)",
+        JevPhase::PrTriage => "`t=pr` (pr_triage)",
+    }
+}
+
+fn collect_explicit_override_fields(plan: &ResolvedLaunchPlan) -> Vec<&'static str> {
+    let checks: [(&'static str, DecisionSource); 10] = [
+        ("workflow_mode", plan.workflow_mode_source),
+        ("proof_tier", plan.proof_tier_source),
+        ("needs_formal", plan.needs_formal_source),
+        ("needs_benchmark", plan.needs_benchmark_source),
+        ("review_gate", plan.review_gate_source),
+        ("needs_scouts", plan.needs_scouts_source),
+        ("needs_visual_critic", plan.needs_visual_critic_source),
+        (
+            "needs_verify_pack_extension",
+            plan.needs_verify_pack_extension_source,
+        ),
+        ("needs_exploratory_qa", plan.needs_exploratory_qa_source),
+        ("multi_ticket_batch", plan.multi_ticket_batch_source),
+    ];
+    checks
+        .into_iter()
+        .filter_map(|(name, src)| (src == DecisionSource::ExplicitOverride).then_some(name))
+        .collect()
+}
+
 /// Formats a compact Markdown Jev routing & classifier summary for `#main [done]` and
 /// auto-opened PR bodies, redacting any secrets and omitting raw `.swarm/` paths.
 pub fn format_jev_pr_summary(summary: &JevStatusSummary, secrets: &[String]) -> String {
-    let _ = (summary, secrets);
-    String::new()
+    if summary.receipts.is_empty() && summary.launch_plan.is_none() {
+        return String::new();
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "### Jev Routing & Classifier Summary\n");
+
+    let total_latency: u64 = summary.receipts.iter().map(|r| r.latency_ms).sum();
+    let total_cost: f64 = summary.receipts.iter().map(|r| r.cost_usd).sum();
+    let _ = writeln!(
+        out,
+        "- **Receipts:** {} · **Total Latency:** {}ms · **Total Cost:** ${:.5}",
+        summary.receipts.len(),
+        total_latency,
+        total_cost
+    );
+
+    if let Some(ref plan) = summary.launch_plan {
+        let overrides = collect_explicit_override_fields(plan);
+        if !overrides.is_empty() {
+            let _ = writeln!(
+                out,
+                "- **Explicit Overrides:** {}",
+                overrides
+                    .iter()
+                    .map(|f| format!("`{f}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+    }
+
+    if !summary.receipts.is_empty() {
+        let _ = writeln!(
+            out,
+            "\n| Phase | Status | Decisions | Latency | Cost |\n| --- | --- | --- | ---: | ---: |"
+        );
+        for receipt in &summary.receipts {
+            let mut locked = 0usize;
+            let mut advisory = 0usize;
+            for dec in receipt.decisions.values() {
+                match dec {
+                    JevGatedDecision::Locked { .. } => locked += 1,
+                    JevGatedDecision::Advisory { .. } => advisory += 1,
+                }
+            }
+            let status = if receipt.fallback_used {
+                "Fallback"
+            } else {
+                "OK"
+            };
+            let detail = if receipt.fallback_used {
+                match receipt.fallback_reason.as_deref() {
+                    Some(reason) if !reason.trim().is_empty() => {
+                        let clean = reason.replace('|', "/").replace('\n', " ");
+                        format!("fallback ({clean})")
+                    }
+                    _ => "fallback".to_owned(),
+                }
+            } else {
+                format!("{locked} locked, {advisory} advisory")
+            };
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {}ms | ${:.5} |",
+                jev_phase_label(receipt.phase),
+                status,
+                detail,
+                receipt.latency_ms,
+                receipt.cost_usd
+            );
+        }
+    }
+
+    sanitize_report_markdown(out.trim_end(), secrets)
 }
