@@ -20,6 +20,11 @@ mod mcp_qa;
 #[path = "mcp_verify.rs"]
 mod mcp_verify;
 
+/// Omit redundant `structuredContent` double-serialization once serialized JSON text reaches this
+/// byte threshold; full JSON remains available in `content[0].text` while small payloads keep
+/// `structuredContent` for backward MCP client compatibility.
+const MAX_STRUCTURED_CONTENT_BYTES: usize = 14 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct McpAppState {
     pub broker: Arc<SwarmBroker>,
@@ -371,14 +376,20 @@ async fn dispatch_tool_call(
     };
 
     match result {
-        Ok(payload) => JsonRpcResponse::ok(
-            id,
-            json!({
-                "content": [{ "type": "text", "text": serde_json::to_string(&payload).unwrap_or_default() }],
-                "structuredContent": payload,
-                "isError": false,
-            }),
-        ),
+        Ok(payload) => {
+            let text = serde_json::to_string(&payload).unwrap_or_default();
+            let include_structured = text.len() < MAX_STRUCTURED_CONTENT_BYTES;
+            let mut result_obj = serde_json::Map::with_capacity(3);
+            result_obj.insert(
+                "content".to_owned(),
+                json!([{ "type": "text", "text": text }]),
+            );
+            if include_structured {
+                result_obj.insert("structuredContent".to_owned(), payload);
+            }
+            result_obj.insert("isError".to_owned(), Value::Bool(false));
+            JsonRpcResponse::ok(id, Value::Object(result_obj))
+        }
         Err(msg) => JsonRpcResponse::ok(
             id,
             json!({

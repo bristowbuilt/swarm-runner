@@ -24,20 +24,7 @@ pub(super) fn handle_verify_tool(
         .and_then(Value::as_str)
         .ok_or_else(|| "missing verify 'action'".to_owned())?;
     match action {
-        "status" => {
-            let (head_sha, gate) = broker
-                .evaluate_completion_gate_with_head(None)
-                .map_err(|e| e.to_string())?;
-            let ledger = broker
-                .get_verification_ledger()
-                .map_err(|e| e.to_string())?;
-            Ok(json!({
-                "head_sha": head_sha,
-                "obligations": gate.obligations,
-                "proofs": ledger.proofs,
-                "gate": gate,
-            }))
-        }
+        "status" => handle_verify_status(broker, args),
         "run_spec_tests" => {
             let spec_id =
                 opt_trimmed_str(args, "spec_id").ok_or_else(|| "missing 'spec_id'".to_owned())?;
@@ -93,10 +80,80 @@ pub(super) fn handle_verify_tool(
     }
 }
 
+fn handle_verify_status(broker: &SwarmBroker, args: &Value) -> Result<Value, String> {
+    let include_history = match args.get("include_history") {
+        None | Some(Value::Null) => false,
+        Some(v) => v
+            .as_bool()
+            .ok_or_else(|| "'include_history' must be a boolean".to_owned())?,
+    };
+    let (head_sha, gate) = broker
+        .evaluate_completion_gate_with_head(None)
+        .map_err(|e| e.to_string())?;
+    let ledger = broker
+        .get_verification_ledger()
+        .map_err(|e| e.to_string())?;
+    let mut gate_obj = serde_json::Map::with_capacity(4);
+    gate_obj.insert("passed".to_owned(), Value::Bool(gate.passed));
+    gate_obj.insert("overridden".to_owned(), Value::Bool(gate.overridden));
+    if let Some(reason) = gate.override_reason {
+        gate_obj.insert("override_reason".to_owned(), Value::String(reason));
+    }
+    gate_obj.insert(
+        "blockers".to_owned(),
+        serde_json::to_value(&gate.blockers).map_err(|e| e.to_string())?,
+    );
+
+    let (proofs_json, omitted_count) = if include_history {
+        (
+            serde_json::to_value(&ledger.proofs).map_err(|e| e.to_string())?,
+            0usize,
+        )
+    } else {
+        let head_proofs: Vec<Value> = ledger
+            .proofs
+            .iter()
+            .filter(|p| {
+                head_sha
+                    .as_deref()
+                    .is_none_or(|sha| p.commit_sha.as_deref() == Some(sha))
+            })
+            .map(compact_proof_summary)
+            .collect();
+        let omitted = ledger.proofs.len().saturating_sub(head_proofs.len());
+        (Value::Array(head_proofs), omitted)
+    };
+
+    let mut out = serde_json::Map::with_capacity(5);
+    out.insert("head_sha".to_owned(), json!(head_sha));
+    out.insert(
+        "obligations".to_owned(),
+        serde_json::to_value(&gate.obligations).map_err(|e| e.to_string())?,
+    );
+    out.insert("proofs".to_owned(), proofs_json);
+    if omitted_count > 0 {
+        out.insert("historical_proofs_omitted".to_owned(), json!(omitted_count));
+    }
+    out.insert("gate".to_owned(), Value::Object(gate_obj));
+    Ok(Value::Object(out))
+}
+
+fn compact_proof_summary(proof: &crate::core::completion::ProofRecord) -> Value {
+    json!({
+        "kind": proof.kind,
+        "commit_sha": proof.commit_sha,
+        "runner": proof.runner,
+        "runner_role": proof.runner_role,
+        "passed": proof.passed,
+        "summary": proof.summary,
+        "recorded_at_utc": proof.recorded_at_utc,
+    })
+}
+
 pub(super) fn verify_tool_descriptor() -> Value {
     json!({
         "name": "verify",
-        "description": "Unified Verification v2 tool (status, run_spec_tests, record_blast_radius, record_signoff). `status` returns live orthogonal obligations, recorded proofs, and completion gate status anchored to HEAD. `run_spec_tests` executes a locked spec's build/test commands in the target workspace and records a `spec_tests` proof (plus optional `mutation_check` when `mutation_kill_rate_pct` is provided). `record_blast_radius` records executed Step-1..4 blast-radius safety proofs on HEAD (Standard/Formal runs require a passing Step-4 proof). `record_signoff` records an independent reviewer/QA sign-off on a builder tip or `whole_run: true` at HEAD (and triggers the merge queue on builder approval).",
+        "description": "Unified Verification v2 tool (status, run_spec_tests, record_blast_radius, record_signoff). `status` returns live orthogonal obligations, a compact HEAD-relevant proof summary (pass `include_history: true` for the full historical ledger), and completion gate status anchored to HEAD. `run_spec_tests` executes a locked spec's build/test commands in the target workspace and records a `spec_tests` proof (plus optional `mutation_check` when `mutation_kill_rate_pct` is provided). `record_blast_radius` records executed Step-1..4 blast-radius safety proofs on HEAD (Standard/Formal runs require a passing Step-4 proof). `record_signoff` records an independent reviewer/QA sign-off on a builder tip or `whole_run: true` at HEAD (and triggers the merge queue on builder approval).",
         "inputSchema": {
             "type": "object",
             "required": ["action"],
@@ -104,6 +161,10 @@ pub(super) fn verify_tool_descriptor() -> Value {
                 "action": {
                     "type": "string",
                     "enum": ["status", "run_spec_tests", "record_blast_radius", "record_signoff"]
+                },
+                "include_history": {
+                    "type": "boolean",
+                    "description": "status: when true, return the full historical ledger proofs array instead of the compact HEAD-relevant summary (default: false)."
                 },
                 "spec_id": {
                     "type": "string",

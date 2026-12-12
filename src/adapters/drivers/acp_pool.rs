@@ -20,7 +20,7 @@ use crate::core::types::MemberName;
 
 const MAX_STDERR_LINES: usize = 200;
 const DEFAULT_MAX_WARM_WORKERS: usize = 4;
-const DEFAULT_WARM_IDLE_TTL_SECS: u64 = 600;
+const DEFAULT_WARM_IDLE_TTL_SECS: u64 = 3600;
 
 type PoolKey = (PathBuf, MemberName);
 
@@ -83,7 +83,10 @@ pub fn select_warm_pool_evictions(
     let mut evict = Vec::new();
     if !idle_ttl.is_zero() {
         remaining.retain(|e| {
-            if now.saturating_duration_since(e.last_used) > idle_ttl {
+            // Keep an active run's coordinator warm while sibling workers in the same run are
+            // parking; `shutdown_run` terminates it cleanly when the run finishes.
+            let active_run_coordinator = e.member.is_coordinator() && e.run_dir == incoming.0;
+            if !active_run_coordinator && now.saturating_duration_since(e.last_used) > idle_ttl {
                 evict.push((e.run_dir.clone(), e.member.clone()));
                 false
             } else {
@@ -92,10 +95,11 @@ pub fn select_warm_pool_evictions(
         });
     }
     while remaining.len() >= max_workers {
+        // Prefer evicting non-coordinator workers before evicting a warm coordinator.
         let Some((idx, _)) = remaining
             .iter()
             .enumerate()
-            .min_by_key(|(_, e)| e.last_used)
+            .min_by_key(|(_, e)| (e.member.is_coordinator(), e.last_used))
         else {
             break;
         };

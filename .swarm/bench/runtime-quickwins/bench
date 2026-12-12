@@ -1,0 +1,1148 @@
+#!/usr/bin/env node
+'use strict';
+
+const fs = require('node:fs');
+const path = require('node:path');
+const http = require('node:http');
+const net = require('node:net');
+const { spawn, execFileSync } = require('node:child_process');
+
+const MCP_RUN_ID = 'bench-runtime-quickwins-mcp';
+const NUM_HISTORICAL_PROOFS = 45;
+const NUM_HEAD_PROOFS = 5;
+const TARGET_SUBDIRS = 100;
+const FILES_PER_SUBDIR = 200; // 20,000 mock build files
+const MIN_MCP_REDUCTION_PCT = 75.0;
+const MIN_TEARDOWN_REDUCTION_PCT = 90.0;
+const MAX_POST_DONE_MS = 2000.0;
+
+function usage() {
+  return [
+    'Usage: bench run --trials <N> --state-dir <DIR> --evidence-dir <DIR> [--baseline <PATH>] [--binary <PATH>] [--compare-binary <PATH>]',
+    '',
+    'Benchmarks Ticket T2 (`opt-10-runtime-quickwins`) against a real release `swarm-runner` binary:',
+    '  1. mcp_combined_envelope_bytes (bytes, lower is better) — live `verify{action:"status"}` + `run_check` JSON-RPC bytes on a 50-proof ledger',
+    '  2. mcp_payload_reduction_pct   (%, higher is better)    — byte reduction vs uncompacted legacy envelope (gate: >= 75%)',
+    '  3. post_done_teardown_ms       (ms, lower is better)    — live Hub post-`[done]` to `completed` latency with 20,000-file mock `target/` (gate: < 2000ms)',
+    '  4. sync_worktree_remove_ms     (ms, lower is better)    — matched synchronous `git worktree remove` baseline on identical 20,000-file mock `target/`',
+    '  5. teardown_reduction_pct      (%, higher is better)    — blocking teardown latency reduction vs sync baseline (gate: >= 90%)',
+  ].join('\n');
+}
+
+function fail(msg) {
+  process.stderr.write(`runtime-quickwins/bench error: ${msg}\n`);
+  process.exit(1);
+}
+
+function parseArgs(argv) {
+  const args = argv.slice(2);
+  if (args.includes('-h') || args.includes('--help')) {
+    process.stdout.write(`${usage()}\n`);
+    process.exit(0);
+  }
+  const sub = args[0];
+  if (sub !== 'run') {
+    fail(`unsupported subcommand '${sub || ''}'.\n${usage()}`);
+  }
+  const opts = {
+    trials: 5,
+    stateDir: null,
+    evidenceDir: null,
+    baseline: null,
+    binary: null,
+    compareBinary: null,
+  };
+  for (let i = 1; i < args.length; i += 1) {
+    const flag = args[i];
+    const next = () => {
+      if (i + 1 >= args.length) fail(`missing value for ${flag}`);
+      i += 1;
+      return args[i];
+    };
+    if (flag === '--trials') opts.trials = Number.parseInt(next(), 10);
+    else if (flag === '--state-dir') opts.stateDir = next();
+    else if (flag === '--evidence-dir') opts.evidenceDir = next();
+    else if (flag === '--baseline') opts.baseline = next();
+    else if (flag === '--binary') opts.binary = next();
+    else if (flag === '--compare-binary') opts.compareBinary = next();
+    else fail(`unknown option: ${flag}`);
+  }
+  if (!Number.isInteger(opts.trials) || opts.trials < 1) {
+    fail('--trials must be a positive integer');
+  }
+  if (!opts.stateDir) fail('--state-dir is required');
+  if (!opts.evidenceDir) fail('--evidence-dir is required');
+  return opts;
+}
+
+function isSubpath(parentReal, childReal) {
+  const rel = path.relative(parentReal, childReal);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function ensureExecutable(binPath, label) {
+  if (!binPath) fail(`missing ${label} binary path`);
+  const resolved = path.resolve(binPath);
+  if (!fs.existsSync(resolved)) {
+    fail(`${label} binary not found at ${resolved} (build with \`cargo build --release --bin swarm-runner\`)`);
+  }
+  const st = fs.statSync(resolved);
+  if (!st.isFile()) fail(`${label} path is not a file: ${resolved}`);
+  try {
+    fs.accessSync(resolved, fs.constants.X_OK);
+  } catch {
+    fail(`${label} binary is not executable: ${resolved}`);
+  }
+  const real = fs.realpathSync(resolved);
+  if (real.includes('/target/debug/') || real.includes('\\target\\debug\\')) {
+    fail(`${label} binary points to a debug build (${real}); release build required (\`cargo build --release --bin swarm-runner\`)`);
+  }
+  return real;
+}
+
+function round3(v) {
+  return Math.round(v * 1000) / 1000;
+}
+
+function computeStats(samples) {
+  const sorted = [...samples].sort((a, b) => a - b);
+  const n = sorted.length;
+  const min = sorted[0];
+  const max = sorted[n - 1];
+  const median = n % 2 === 1 ? sorted[(n - 1) / 2] : (sorted[n / 2 - 1] + sorted[n / 2]) / 2;
+  const p95Idx = Math.max(0, Math.min(n - 1, Math.ceil(n * 0.95) - 1));
+  const p95 = sorted[p95Idx];
+  const mean = samples.reduce((a, b) => a + b, 0) / n;
+  let cvPct = 0;
+  if (n > 1 && Math.abs(mean) > Number.EPSILON) {
+    const variance = samples.reduce((acc, v) => acc + (v - mean) ** 2, 0) / (n - 1);
+    cvPct = (Math.sqrt(variance) / Math.abs(mean)) * 100;
+  }
+  return {
+    trials: n,
+    median: round3(median),
+    min: round3(min),
+    max: round3(max),
+    p95: round3(p95),
+    cv_pct: round3(cvPct),
+    samples: samples.map(round3),
+  };
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function pickPort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      const port = addr && typeof addr === 'object' ? addr.port : null;
+      srv.close((err) => {
+        if (err) reject(err);
+        else if (!port) reject(new Error('failed to allocate ephemeral port'));
+        else resolve(port);
+      });
+    });
+  });
+}
+
+function httpRequest(agent, port, method, reqPath, headers, bodyObj, timeoutMs = 60000) {
+  return new Promise((resolve, reject) => {
+    const payload = bodyObj !== undefined ? JSON.stringify(bodyObj) : null;
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port,
+        path: reqPath,
+        method,
+        agent,
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          ...(payload ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) } : {}),
+          ...headers,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => {
+          const buf = Buffer.concat(chunks);
+          resolve({ status: res.statusCode || 0, bytes: buf.length, text: buf.toString('utf8') });
+        });
+      },
+    );
+    req.setTimeout(timeoutMs, () => req.destroy(new Error(`HTTP timeout on ${method} ${reqPath}`)));
+    req.on('error', reject);
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+async function stopProcess(proc, trackedPids) {
+  if (!proc || !proc.pid) return;
+  const pid = proc.pid;
+  if (proc.exitCode === null) {
+    try {
+      process.kill(pid, 'SIGTERM');
+    } catch {
+      // already exited
+    }
+    const deadline = Date.now() + 3000;
+    while (proc.exitCode === null && Date.now() < deadline) {
+      await sleepMs(30);
+    }
+    if (proc.exitCode === null) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch {
+        // already exited
+      }
+      await sleepMs(50);
+    }
+  }
+  try {
+    process.kill(pid, 0);
+  } catch {
+    trackedPids.delete(pid);
+  }
+}
+
+function gitIn(cwd, args) {
+  return execFileSync(
+    'git',
+    [
+      '-C', cwd,
+      '-c', 'user.name=Bench',
+      '-c', 'user.email=bench@local.invalid',
+      '-c', 'core.autocrlf=false',
+      '-c', 'core.eol=lf',
+      ...args,
+    ],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+  ).trim();
+}
+
+function initGitRepo(repoDir) {
+  fs.mkdirSync(repoDir, { recursive: true });
+  gitIn(repoDir, ['init', '-q', '-b', 'main']);
+  gitIn(repoDir, ['config', 'core.autocrlf', 'false']);
+  gitIn(repoDir, ['config', 'core.eol', 'lf']);
+  gitIn(repoDir, ['config', 'user.name', 'Bench']);
+  gitIn(repoDir, ['config', 'user.email', 'bench@local.invalid']);
+  fs.writeFileSync(path.join(repoDir, 'README.md'), '# runtime-quickwins benchmark\n');
+  fs.writeFileSync(path.join(repoDir, '.gitignore'), 'target/\n.build/\nnode_modules/\n.swarm/\n');
+  gitIn(repoDir, ['add', '.']);
+  gitIn(repoDir, ['commit', '-q', '-m', 'initial commit']);
+  return gitIn(repoDir, ['rev-parse', 'HEAD']);
+}
+
+function readMemberTokensFromDb(dbPath) {
+  const py = [
+    'import json, sqlite3, sys',
+    'conn = sqlite3.connect(sys.argv[1])',
+    'rows = conn.execute("SELECT name, auth_token FROM members").fetchall()',
+    'print(json.dumps({name: tok for name, tok in rows}))',
+  ].join('\n');
+  const out = execFileSync('python3', ['-c', py, dbPath], { encoding: 'utf8' });
+  return JSON.parse(out);
+}
+
+function writeMetaToRunDb(dbPath, key, valueStr) {
+  const py = [
+    'import sqlite3, sys',
+    'conn = sqlite3.connect(sys.argv[1])',
+    'conn.execute("INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", (sys.argv[2], sys.argv[3]))',
+    'conn.commit()',
+    'conn.close()',
+  ].join('\n');
+  execFileSync('python3', ['-c', py, dbPath, key, valueStr], { stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+function insertPendingBrief(advisorDbPath, briefId, title) {
+  const py = [
+    'import sqlite3, sys',
+    'conn = sqlite3.connect(sys.argv[1])',
+    'conn.execute("INSERT OR REPLACE INTO brief_proposals(id, title, goal, locked_decisions_json, proof_tier, status, launched_run_id, created_at_utc) VALUES (?, ?, ?, ?, ?, ?, NULL, ?)", (sys.argv[2], sys.argv[3], "Benchmark async teardown run.", "[]", \'"fast"\', \'"pending"\', "2026-12-12T00:00:00Z"))',
+    'conn.commit()',
+    'conn.close()',
+  ].join('\n');
+  execFileSync('python3', ['-c', py, advisorDbPath, briefId, title], { stdio: ['ignore', 'pipe', 'pipe'] });
+}
+
+function buildRealistic50ProofLedger(headSha) {
+  const proofs = [];
+  for (let i = 0; i < NUM_HISTORICAL_PROOFS; i += 1) {
+    const oldSha = i.toString(16).padStart(40, '0');
+    const ts = `2026-12-12T0${i % 4}:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}Z`;
+    if (i % 4 === 0) {
+      proofs.push({
+        kind: 'full_check',
+        commit_sha: oldSha,
+        runner: 'qa-1',
+        runner_role: 'qa',
+        passed: true,
+        summary: `Historical full check #${i}: cargo fmt + clippy + workspace unit tests passed across 42 targets with zero warnings`,
+        recorded_at_utc: ts,
+        detail: { type: 'full_check', mode: 'full', clean_commit: true, on_repo_root: true },
+      });
+    } else if (i % 4 === 1) {
+      proofs.push({
+        kind: 'blast_radius',
+        commit_sha: oldSha,
+        runner: 'rev-1',
+        runner_role: 'reviewer',
+        passed: true,
+        summary: `Historical Step-4 blast-radius proof #${i} across adapter seams`,
+        recorded_at_utc: ts,
+        detail: {
+          type: 'blast_radius',
+          proofs: [{
+            surface: `mcp-envelope-surface-${i}`,
+            safety_fact: 'Verified all callers and downstream JSON consumers handle compact response envelope without truncation',
+            proof_step: 4,
+            command: `cargo test --test integration_board_mcp -- --nocapture # run ${i}`,
+            exit_code: 0,
+            observed: `ok: 38 passed; 0 failed; verified clean envelope on historical commit #${i}`,
+          }],
+        },
+      });
+    } else if (i % 4 === 2) {
+      proofs.push({
+        kind: 'review_sign_off',
+        commit_sha: oldSha,
+        runner: 'rev-1',
+        runner_role: 'reviewer',
+        passed: true,
+        summary: `Historical independent sign-off #${i} on builder-1 tip`,
+        recorded_at_utc: ts,
+        detail: {
+          type: 'review_sign_off',
+          builder: 'builder-1',
+          ticket: 't1',
+          evidence: `Audited diff, checked layer boundaries, confirmed zero regressions on commit #${i}`,
+          checks_run: [
+            'cargo fmt --check',
+            'cargo clippy --all-targets -- -D warnings',
+            'cargo test --workspace',
+          ],
+        },
+      });
+    } else {
+      proofs.push({
+        kind: 'spec_tests',
+        commit_sha: oldSha,
+        runner: 'qa-1',
+        runner_role: 'qa',
+        passed: true,
+        summary: `Historical spec test run #${i} for opt-10-spec`,
+        recorded_at_utc: ts,
+        detail: {
+          type: 'spec_tests',
+          spec_id: 'opt-10-spec',
+          target_member: 'builder-1',
+          command: 'cargo test --test pdd_runtime_quickwins',
+        },
+      });
+    }
+  }
+
+  const headProofs = [
+    {
+      kind: 'full_check',
+      commit_sha: headSha,
+      runner: 'qa-1',
+      runner_role: 'qa',
+      passed: true,
+      summary: 'HEAD full check passed',
+      recorded_at_utc: '2026-12-12T09:00:00Z',
+      detail: { type: 'full_check', mode: 'full', clean_commit: true, on_repo_root: true },
+    },
+    {
+      kind: 'spec_tests',
+      commit_sha: headSha,
+      runner: 'qa-1',
+      runner_role: 'qa',
+      passed: true,
+      summary: 'HEAD spec tests passed',
+      recorded_at_utc: '2026-12-12T09:01:00Z',
+      detail: {
+        type: 'spec_tests',
+        spec_id: 'opt-10-spec',
+        target_member: 'builder-1',
+        command: 'cargo test --test pdd_runtime_quickwins',
+      },
+    },
+    {
+      kind: 'blast_radius',
+      commit_sha: headSha,
+      runner: 'rev-1',
+      runner_role: 'reviewer',
+      passed: true,
+      summary: 'HEAD Step-4 safety proof passed',
+      recorded_at_utc: '2026-12-12T09:02:00Z',
+      detail: {
+        type: 'blast_radius',
+        proofs: [{
+          surface: 'head-surface',
+          safety_fact: 'HEAD invariant holds',
+          proof_step: 4,
+          command: 'cargo test',
+          exit_code: 0,
+          observed: 'all passed',
+        }],
+      },
+    },
+    {
+      kind: 'review_sign_off',
+      commit_sha: headSha,
+      runner: 'rev-1',
+      runner_role: 'reviewer',
+      passed: true,
+      summary: 'HEAD whole-run sign-off approved',
+      recorded_at_utc: '2026-12-12T09:03:00Z',
+      detail: {
+        type: 'review_sign_off',
+        builder: null,
+        ticket: null,
+        evidence: 'verified HEAD',
+        checks_run: ['cargo test'],
+      },
+    },
+    {
+      kind: 'visual_qa',
+      commit_sha: headSha,
+      runner: 'qa-1',
+      runner_role: 'qa',
+      passed: true,
+      summary: 'HEAD visual QA passed',
+      recorded_at_utc: '2026-12-12T09:04:00Z',
+      detail: { type: 'visual_qa', screenshots: [] },
+    },
+  ];
+  for (let i = 0; i < NUM_HEAD_PROOFS; i += 1) {
+    proofs.push(headProofs[i]);
+  }
+  return { proofs, gate_override_reason: null, queue_merges: [] };
+}
+
+function legacyEnvelopeBytes(payload) {
+  const text = JSON.stringify(payload);
+  const envelope = {
+    jsonrpc: '2.0',
+    id: 1,
+    result: {
+      content: [{ type: 'text', text }],
+      structuredContent: payload,
+      isError: false,
+    },
+  };
+  return Buffer.byteLength(JSON.stringify(envelope), 'utf8');
+}
+
+function build20kTargetTemplate(templateDir) {
+  fs.rmSync(templateDir, { recursive: true, force: true });
+  fs.mkdirSync(templateDir, { recursive: true });
+  const payload = Buffer.from('0123456789abcdef');
+  for (let d = 0; d < TARGET_SUBDIRS; d += 1) {
+    const sub = path.join(templateDir, `d${String(d).padStart(3, '0')}`);
+    fs.mkdirSync(sub, { recursive: true });
+    for (let f = 0; f < FILES_PER_SUBDIR; f += 1) {
+      fs.writeFileSync(path.join(sub, `obj_${String(f).padStart(4, '0')}.o`), payload);
+    }
+  }
+}
+
+function cloneTargetInto(templateDir, dstTargetDir) {
+  fs.rmSync(dstTargetDir, { recursive: true, force: true });
+  if (process.platform === 'darwin') {
+    execFileSync('cp', ['-cR', templateDir, dstTargetDir], { stdio: ['ignore', 'pipe', 'pipe'] });
+  } else {
+    fs.cpSync(templateDir, dstTargetDir, { recursive: true });
+  }
+}
+
+function writeMockAcpScript(scriptPath) {
+  const body = [
+    '#!/bin/sh',
+    'while IFS= read -r line; do',
+    '  id=$(printf \'%s\' "$line" | sed -n \'s/.*"id":\\([0-9][0-9]*\\).*/\\1/p\')',
+    '  [ -z "$id" ] && id=1',
+    '  case "$line" in',
+    '    *\'"method":"initialize"\'*)',
+    '      printf \'{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"authMethods":[]}}\\n\' "$id"',
+    '      ;;',
+    '    *\'"method":"session/new"\'*)',
+    '      printf \'{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"bench-sess-1"}}\\n\' "$id"',
+    '      ;;',
+    '    *\'"method":"session/prompt"\'*)',
+    '      printf \'{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\\n\' "$id"',
+    '      ;;',
+    '    *)',
+    '      printf \'{"jsonrpc":"2.0","id":%s,"result":{}}\\n\' "$id"',
+    '      ;;',
+    '  esac',
+    'done',
+    '',
+  ].join('\n');
+  fs.writeFileSync(scriptPath, body, { mode: 0o755 });
+}
+
+function writeHubModelsConfig(hubHome, mockScriptPath) {
+  fs.mkdirSync(hubHome, { recursive: true });
+  const escaped = mockScriptPath.replace(/\\/g, '/');
+  const toml = [
+    '[defaults]',
+    'driver = "acp"',
+    'provider = "omp"',
+    'model = "bench-mock"',
+    `command = ["/bin/sh", "${escaped}"]`,
+    '',
+    '[roles.coordinator]',
+    'driver = "acp"',
+    'provider = "omp"',
+    'model = "bench-mock"',
+    `command = ["/bin/sh", "${escaped}"]`,
+    '',
+    '[roles.builder]',
+    'driver = "acp"',
+    'provider = "omp"',
+    'model = "bench-mock"',
+    `command = ["/bin/sh", "${escaped}"]`,
+    '',
+  ].join('\n');
+  fs.writeFileSync(path.join(hubHome, 'models.toml'), toml);
+}
+
+async function startMcpSlot(binPath, stateReal, label, trackedPids) {
+  const slotDir = path.join(stateReal, `mcp-${label}`);
+  const repoDir = path.join(slotDir, 'repo');
+  const runDir = path.join(slotDir, 'run');
+  fs.rmSync(slotDir, { recursive: true, force: true });
+  fs.mkdirSync(runDir, { recursive: true });
+  const headSha = initGitRepo(repoDir);
+
+  const port = await pickPort();
+  const proc = spawn(
+    binPath,
+    ['mcp-serve', '--target', repoDir, '--run-dir', runDir, '--port', String(port)],
+    {
+      cwd: slotDir,
+      env: { ...process.env, RUST_LOG: 'error' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+  if (!proc.pid) throw new Error(`failed to spawn mcp-serve (${label})`);
+  trackedPids.add(proc.pid);
+
+  let coordToken = null;
+  let stderrBuf = '';
+  proc.stdout.on('data', (chunk) => {
+    const text = chunk.toString('utf8');
+    const m = text.match(/coordinator_token=([A-Za-z0-9._-]+)/);
+    if (m) coordToken = m[1];
+  });
+  proc.stderr.on('data', (chunk) => {
+    stderrBuf += chunk.toString('utf8');
+  });
+
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 8 });
+  const deadline = Date.now() + 15000;
+  let ready = false;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null) {
+      throw new Error(`mcp-serve (${label}) exited early (${proc.exitCode}): ${stderrBuf}`);
+    }
+    try {
+      const res = await httpRequest(agent, port, 'GET', '/health', {}, undefined, 2000);
+      if (res.status === 200) {
+        ready = true;
+        break;
+      }
+    } catch {
+      // retry
+    }
+    await sleepMs(30);
+  }
+  if (!ready) {
+    agent.destroy();
+    await stopProcess(proc, trackedPids);
+    throw new Error(`mcp-serve (${label}) did not become healthy: ${stderrBuf}`);
+  }
+  if (!coordToken) {
+    const tokens = readMemberTokensFromDb(path.join(runDir, 'run.db'));
+    coordToken = tokens.coordinator;
+  }
+  if (!coordToken) {
+    agent.destroy();
+    await stopProcess(proc, trackedPids);
+    throw new Error(`missing coordinator token for mcp-serve (${label})`);
+  }
+
+  let rpcId = 1;
+  async function callMcpRaw(toolName, args) {
+    const id = rpcId;
+    rpcId += 1;
+    const res = await httpRequest(
+      agent,
+      port,
+      'POST',
+      '/mcp',
+      { Authorization: `Bearer ${coordToken}` },
+      { jsonrpc: '2.0', id, method: 'tools/call', params: { name: toolName, arguments: args } },
+      60000,
+    );
+    if (res.status !== 200) throw new Error(`${toolName} HTTP ${res.status}: ${res.text}`);
+    const rpc = JSON.parse(res.text);
+    if (rpc.error || (rpc.result && rpc.result.isError)) {
+      throw new Error(`${toolName} MCP error: ${res.text}`);
+    }
+    return { bytes: res.bytes, rpc, payload: JSON.parse(rpc.result.content[0].text) };
+  }
+
+  // Register workers and seed 50-proof ledger (45 historical + 5 HEAD).
+  await callMcpRaw('swarm', { action: 'add', name: 'builder-1', role: 'builder', brief: 'b1', workspace: 'share' });
+  await callMcpRaw('swarm', { action: 'add', name: 'qa-1', role: 'qa', brief: 'qa1', workspace: 'inherit' });
+  await callMcpRaw('swarm', { action: 'add', name: 'rev-1', role: 'reviewer', brief: 'rev1', workspace: 'inherit' });
+  const ledger = buildRealistic50ProofLedger(headSha);
+  const ledgerJson = JSON.stringify(ledger);
+  const runDbPath = path.join(runDir, 'run.db');
+  writeMetaToRunDb(runDbPath, 'verification_ledger', ledgerJson);
+
+  return {
+    headSha,
+    ledger,
+    resetLedger() {
+      writeMetaToRunDb(runDbPath, 'verification_ledger', ledgerJson);
+    },
+    callMcpRaw,
+    async stop() {
+      agent.destroy();
+      await stopProcess(proc, trackedPids);
+    },
+  };
+}
+
+async function startHubSlot(binPath, stateReal, label, trackedPids) {
+  const slotDir = path.join(stateReal, `hub-${label}`);
+  const hubHome = path.join(slotDir, 'hub');
+  const repoDir = path.join(slotDir, 'repo');
+  const mockScript = path.join(slotDir, 'mock_acp.sh');
+  fs.rmSync(slotDir, { recursive: true, force: true });
+  fs.mkdirSync(hubHome, { recursive: true });
+  initGitRepo(repoDir);
+  writeMockAcpScript(mockScript);
+  writeHubModelsConfig(hubHome, mockScript);
+
+  const port = await pickPort();
+  const proc = spawn(
+    binPath,
+    ['ui', '--port', String(port), '--hub-home', hubHome, '--repo', repoDir],
+    {
+      cwd: slotDir,
+      env: { ...process.env, RUST_LOG: 'error' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+  if (!proc.pid) throw new Error(`failed to spawn hub ui (${label})`);
+  trackedPids.add(proc.pid);
+
+  let stderrBuf = '';
+  proc.stderr.on('data', (c) => { stderrBuf += c.toString('utf8'); });
+
+  const agent = new http.Agent({ keepAlive: true, maxSockets: 8 });
+  const deadline = Date.now() + 15000;
+  let repoId = null;
+  while (Date.now() < deadline) {
+    if (proc.exitCode !== null) {
+      throw new Error(`hub ui (${label}) exited early (${proc.exitCode}): ${stderrBuf}`);
+    }
+    try {
+      const res = await httpRequest(agent, port, 'GET', '/api/repos', {}, undefined, 2000);
+      if (res.status === 200) {
+        const parsed = JSON.parse(res.text);
+        const list = Array.isArray(parsed) ? parsed : (parsed.repos || []);
+        if (list.length > 0 && list[0].id) {
+          repoId = list[0].id;
+          break;
+        }
+      }
+    } catch {
+      // retry
+    }
+    await sleepMs(40);
+  }
+  if (!repoId) {
+    agent.destroy();
+    await stopProcess(proc, trackedPids);
+    throw new Error(`hub ui (${label}) did not register repo: ${stderrBuf}`);
+  }
+
+  return {
+    port,
+    agent,
+    repoId,
+    repoDir,
+    advisorDbPath: path.join(repoDir, '.swarm', 'advisor.db'),
+    trashRoot: path.join(repoDir, '.git', 'swarm-trash'),
+    slotDir,
+    async stop() {
+      agent.destroy();
+      await stopProcess(proc, trackedPids);
+    },
+  };
+}
+
+async function runMcpTrial(mcpSlot, isPrimary) {
+  // Reset ledger to exact 50-proof fixture before each trial (run_check appends a FullCheck proof).
+  mcpSlot.resetLedger();
+  const verifyRes = await mcpSlot.callMcpRaw('verify', { action: 'status' });
+  if (isPrimary) {
+    if (verifyRes.payload.gate && (verifyRes.payload.gate.obligations !== undefined || verifyRes.payload.gate.checks !== undefined)) {
+      throw new Error('compact verify status duplicated obligations or checks inside gate');
+    }
+    if (!Array.isArray(verifyRes.payload.proofs) || verifyRes.payload.proofs.length !== NUM_HEAD_PROOFS) {
+      throw new Error(`expected ${NUM_HEAD_PROOFS} HEAD proofs in compact status, got ${verifyRes.payload.proofs && verifyRes.payload.proofs.length}`);
+    }
+    const histRes = await mcpSlot.callMcpRaw('verify', { action: 'status', include_history: true });
+    if (!Array.isArray(histRes.payload.proofs) || histRes.payload.proofs.length !== NUM_HISTORICAL_PROOFS + NUM_HEAD_PROOFS) {
+      throw new Error(`include_history: true expected 50 proofs, got ${histRes.payload.proofs && histRes.payload.proofs.length}`);
+    }
+    if (histRes.rpc.result && histRes.rpc.result.structuredContent !== undefined) {
+      throw new Error('large include_history response must omit redundant structuredContent');
+    }
+  }
+  const checkRes = await mcpSlot.callMcpRaw('run_check', { mode: 'full', run_jigs: false });
+
+  // Exact legacy uncompacted envelope bytes (50 proofs + 3x obligations/checks + double structuredContent).
+  const legacyGate = {
+    passed: verifyRes.payload.gate.passed,
+    overridden: verifyRes.payload.gate.overridden,
+    blockers: verifyRes.payload.gate.blockers,
+    checks: verifyRes.payload.obligations,
+    obligations: verifyRes.payload.obligations,
+  };
+  const legacyVerifyPayload = {
+    head_sha: mcpSlot.headSha,
+    obligations: verifyRes.payload.obligations,
+    proofs: mcpSlot.ledger.proofs,
+    gate: legacyGate,
+  };
+  const legacyCombinedBytes = legacyEnvelopeBytes(legacyVerifyPayload) + legacyEnvelopeBytes(checkRes.payload);
+  const actualCombinedBytes = verifyRes.bytes + checkRes.bytes;
+  const reductionPct = legacyCombinedBytes > 0
+    ? ((legacyCombinedBytes - actualCombinedBytes) / legacyCombinedBytes) * 100
+    : 0;
+
+  return {
+    mcp_combined_envelope_bytes: actualCombinedBytes,
+    mcp_payload_reduction_pct: reductionPct,
+    legacyCombinedBytes,
+  };
+}
+
+function runSyncWorktreeRemoveTrial(hubSlot, targetTemplateDir, trialIdx) {
+  const wtDir = path.join(hubSlot.slotDir, `wt-sync-${trialIdx}`);
+  const branch = `bench/sync-${trialIdx}`;
+  gitIn(hubSlot.repoDir, ['worktree', 'add', '-q', '-b', branch, wtDir]);
+  cloneTargetInto(targetTemplateDir, path.join(wtDir, 'target'));
+  cloneTargetInto(targetTemplateDir, path.join(wtDir, 'node_modules'));
+  const t0 = process.hrtime.bigint();
+  gitIn(hubSlot.repoDir, ['worktree', 'remove', wtDir]);
+  const elapsedMs = Number(process.hrtime.bigint() - t0) / 1e6;
+  gitIn(hubSlot.repoDir, ['branch', '-D', branch]);
+  return elapsedMs;
+}
+
+async function runPostDoneHubTeardownTrial(hubSlot, targetTemplateDir, trialIdx, isPrimary) {
+  const briefId = `bench-brief-${trialIdx}`;
+  insertPendingBrief(hubSlot.advisorDbPath, briefId, `Teardown Trial ${trialIdx}`);
+
+  const launchRes = await httpRequest(
+    hubSlot.agent,
+    hubSlot.port,
+    'POST',
+    `/api/repos/${hubSlot.repoId}/briefs/${briefId}/launch`,
+    {},
+    {},
+    30000,
+  );
+  if (launchRes.status !== 200) {
+    throw new Error(`launch brief failed (${launchRes.status}): ${launchRes.text}`);
+  }
+  const runRec = JSON.parse(launchRes.text);
+  const runId = runRec.run_id;
+  const runDir = runRec.run_dir;
+
+  // Wait until coordinator turn #1 finishes and parks in `waiting`.
+  const waitMember = async (memberName) => {
+    const dl = Date.now() + 15000;
+    while (Date.now() < dl) {
+      const bRes = await httpRequest(
+        hubSlot.agent,
+        hubSlot.port,
+        'GET',
+        `/runs/${hubSlot.repoId}/${runId}/board`,
+        {},
+        undefined,
+        5000,
+      );
+      if (bRes.status === 200) {
+        const snap = JSON.parse(bRes.text);
+        const m = (snap.members || []).find((x) => x.name === memberName);
+        if (m && m.state === 'waiting') return m;
+      }
+      await sleepMs(20);
+    }
+    throw new Error(`timed out waiting for ${memberName} to park in trial ${trialIdx}`);
+  };
+
+  await waitMember('coordinator');
+  const tokens = readMemberTokensFromDb(path.join(runDir, 'run.db'));
+  const coordToken = tokens.coordinator;
+  if (!coordToken) throw new Error(`missing coordinator token in ${runDir}/run.db`);
+
+  // Add builder-1 with dedicated share worktree and wait for it to park.
+  const addRes = await httpRequest(
+    hubSlot.agent,
+    hubSlot.port,
+    'POST',
+    `/runs/${hubSlot.repoId}/${runId}/mcp`,
+    { Authorization: `Bearer ${coordToken}` },
+    {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: {
+        name: 'swarm',
+        arguments: {
+          action: 'add',
+          name: 'builder-1',
+          role: 'builder',
+          brief: 'bench builder',
+          workspace: 'share',
+        },
+      },
+    },
+    30000,
+  );
+  if (addRes.status !== 200) throw new Error(`add builder-1 failed: ${addRes.text}`);
+  const addRpc = JSON.parse(addRes.text);
+  const addPayload = JSON.parse(addRpc.result.content[0].text);
+  const workerWt = addPayload.workspace_path;
+  await waitMember('builder-1');
+
+  // Populate 20,000-file mock target/ + 20,000-file mock node_modules/ inside builder-1 worktree.
+  cloneTargetInto(targetTemplateDir, path.join(workerWt, 'target'));
+  cloneTargetInto(targetTemplateDir, path.join(workerWt, 'node_modules'));
+
+  // Measure blocking post-[done] -> completed wall-clock latency.
+  const t0 = process.hrtime.bigint();
+  const doneRes = await httpRequest(
+    hubSlot.agent,
+    hubSlot.port,
+    'POST',
+    `/runs/${hubSlot.repoId}/${runId}/mcp`,
+    { Authorization: `Bearer ${coordToken}` },
+    {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: {
+        name: 'post_message',
+        arguments: {
+          text: '[done] benchmark run complete',
+          override_gate_reason: 'Synthetic benchmark workload measuring post-done worktree teardown latency',
+        },
+      },
+    },
+    30000,
+  );
+  if (doneRes.status !== 200) throw new Error(`post [done] failed: ${doneRes.text}`);
+  const doneRpc = JSON.parse(doneRes.text);
+  if (doneRpc.error || (doneRpc.result && doneRpc.result.isError)) {
+    throw new Error(`post [done] rejected by gate: ${doneRes.text}`);
+  }
+
+  const compDeadline = Date.now() + 20000;
+  let completed = false;
+  while (Date.now() < compDeadline) {
+    const stRes = await httpRequest(
+      hubSlot.agent,
+      hubSlot.port,
+      'GET',
+      `/api/repos/${hubSlot.repoId}/state`,
+      {},
+      undefined,
+      5000,
+    );
+    if (stRes.status === 200) {
+      const state = JSON.parse(stRes.text);
+      const rec = (state.runs || []).find((r) => r.run_id === runId && r.status === 'completed');
+      if (rec) {
+        completed = true;
+        break;
+      }
+    }
+    await sleepMs(10);
+  }
+  const postDoneMs = Number(process.hrtime.bigint() - t0) / 1e6;
+  if (!completed) {
+    throw new Error(`run ${runId} did not transition to completed within 20s`);
+  }
+  if (fs.existsSync(workerWt)) {
+    throw new Error(`builder-1 worktree still exists after completed: ${workerWt}`);
+  }
+
+  // Wait for background async trash unlink thread to drain completely and assert 0 leaked dirs.
+  const drainDeadline = Date.now() + 30000;
+  while (fs.existsSync(hubSlot.trashRoot) && Date.now() < drainDeadline) {
+    await sleepMs(25);
+  }
+  if (isPrimary && fs.existsSync(hubSlot.trashRoot)) {
+    throw new Error(`leaked trash root remained after 30s drain: ${hubSlot.trashRoot}`);
+  }
+  return postDoneMs;
+}
+
+function loadBaselineMap(baselinePath) {
+  if (!baselinePath) return null;
+  const resolved = path.resolve(baselinePath);
+  if (!fs.existsSync(resolved)) fail(`baseline file not found: ${resolved}`);
+  const parsed = JSON.parse(fs.readFileSync(resolved, 'utf8'));
+  const map = new Map();
+  const fallbackLim = typeof parsed.max_regression_pct === 'number' ? parsed.max_regression_pct : null;
+  if (Array.isArray(parsed.metrics)) {
+    for (const m of parsed.metrics) {
+      if (m && typeof m.name === 'string' && typeof m.median === 'number') {
+        map.set(m.name, {
+          median: m.median,
+          lowerIsBetter: typeof m.lower_is_better === 'boolean' ? m.lower_is_better : true,
+          maxRegressionPct: typeof m.max_regression_pct === 'number' ? m.max_regression_pct : fallbackLim,
+        });
+      }
+    }
+  }
+  return { path: resolved, map, fallbackLim };
+}
+
+async function main() {
+  const opts = parseArgs(process.argv);
+  const repoRoot = fs.realpathSync(path.resolve(__dirname, '../../..'));
+  fs.mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
+  fs.mkdirSync(opts.evidenceDir, { recursive: true });
+  const stateReal = fs.realpathSync(opts.stateDir);
+  const evReal = fs.realpathSync(opts.evidenceDir);
+  if (isSubpath(repoRoot, stateReal)) {
+    fail(`--state-dir (${stateReal}) must be outside repo root (${repoRoot})`);
+  }
+
+  const defaultBin = process.env.SWARM_BENCH_BINARY || path.join(repoRoot, 'target/release/swarm-runner');
+  const primaryBin = ensureExecutable(opts.binary || defaultBin, 'primary');
+  const compareBin = opts.compareBinary ? ensureExecutable(opts.compareBinary, 'compare') : null;
+  const baselineInfo = loadBaselineMap(opts.baseline);
+
+  const trackedPids = new Set();
+  const targetTemplateDir = path.join(stateReal, 'target-template-20k');
+  let mcpA = null;
+  let hubA = null;
+  let mcpB = null;
+  let hubB = null;
+  let errors = 0;
+  let errDetail = null;
+  let lastLegacyCombinedBytes = 0;
+
+  const metricSpecs = [
+    { name: 'mcp_combined_envelope_bytes', unit: 'bytes', lower_is_better: true },
+    { name: 'mcp_payload_reduction_pct', unit: 'pct', lower_is_better: false },
+    { name: 'post_done_teardown_ms', unit: 'ms', lower_is_better: true },
+    { name: 'sync_worktree_remove_ms', unit: 'ms', lower_is_better: true },
+    { name: 'teardown_reduction_pct', unit: 'pct', lower_is_better: false },
+  ];
+  const samplesA = Object.fromEntries(metricSpecs.map((m) => [m.name, []]));
+  const samplesB = Object.fromEntries(metricSpecs.map((m) => [m.name, []]));
+
+  const cleanup = async () => {
+    for (const slot of [mcpA, hubA, mcpB, hubB]) {
+      if (slot) {
+        try { await slot.stop(); } catch { /* best-effort */ }
+      }
+    }
+    mcpA = null;
+    hubA = null;
+    mcpB = null;
+    hubB = null;
+    for (const pid of [...trackedPids]) {
+      try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+      try { process.kill(pid, 0); } catch { trackedPids.delete(pid); }
+    }
+    for (const sub of ['mcp-A', 'hub-A', 'mcp-B', 'hub-B', 'target-template-20k']) {
+      try { fs.rmSync(path.join(stateReal, sub), { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+  };
+
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, () => {
+      cleanup().finally(() => process.exit(1));
+    });
+  }
+
+  try {
+    build20kTargetTemplate(targetTemplateDir);
+    mcpA = await startMcpSlot(primaryBin, stateReal, 'A', trackedPids);
+    hubA = await startHubSlot(primaryBin, stateReal, 'A', trackedPids);
+    if (compareBin) {
+      mcpB = await startMcpSlot(compareBin, stateReal, 'B', trackedPids);
+      hubB = await startHubSlot(compareBin, stateReal, 'B', trackedPids);
+    }
+
+    const runArm = async (mcpSlot, hubSlot, trialIdx, isPrimary, bucket) => {
+      const mcpRes = await runMcpTrial(mcpSlot, isPrimary);
+      if (isPrimary) lastLegacyCombinedBytes = mcpRes.legacyCombinedBytes;
+      let postDoneMs;
+      let syncMs;
+      // Alternate async Hub teardown vs sync git worktree remove to cancel OS cache bias.
+      if (trialIdx % 2 === 1) {
+        postDoneMs = await runPostDoneHubTeardownTrial(hubSlot, targetTemplateDir, trialIdx, isPrimary);
+        syncMs = runSyncWorktreeRemoveTrial(hubSlot, targetTemplateDir, trialIdx);
+      } else {
+        syncMs = runSyncWorktreeRemoveTrial(hubSlot, targetTemplateDir, trialIdx);
+        postDoneMs = await runPostDoneHubTeardownTrial(hubSlot, targetTemplateDir, trialIdx, isPrimary);
+      }
+      const teardownReductionPct = syncMs > 0 ? ((syncMs - postDoneMs) / syncMs) * 100 : 0;
+      bucket.mcp_combined_envelope_bytes.push(mcpRes.mcp_combined_envelope_bytes);
+      bucket.mcp_payload_reduction_pct.push(mcpRes.mcp_payload_reduction_pct);
+      bucket.post_done_teardown_ms.push(postDoneMs);
+      bucket.sync_worktree_remove_ms.push(syncMs);
+      bucket.teardown_reduction_pct.push(teardownReductionPct);
+    };
+
+    for (let t = 1; t <= opts.trials; t += 1) {
+      const order = compareBin ? (t % 2 === 1 ? ['A', 'B'] : ['B', 'A']) : ['A'];
+      for (const arm of order) {
+        if (arm === 'A') {
+          await runArm(mcpA, hubA, t, true, samplesA);
+        } else {
+          await runArm(mcpB, hubB, t, false, samplesB);
+        }
+      }
+    }
+  } catch (err) {
+    errors += 1;
+    errDetail = err && err.stack ? String(err.message || err) : String(err);
+  } finally {
+    await cleanup();
+  }
+
+  const lingering = trackedPids.size;
+  let anyRegressed = false;
+  const metrics = metricSpecs.map(({ name, unit, lower_is_better }) => {
+    const raw = samplesA[name];
+    const stats = raw.length > 0
+      ? computeStats(raw)
+      : { trials: 0, median: 0, min: 0, max: 0, p95: 0, cv_pct: 0, samples: [] };
+    const entry = {
+      name,
+      unit,
+      lower_is_better,
+      errors: errors > 0 && raw.length === 0 ? errors : 0,
+      ...stats,
+    };
+    const base = baselineInfo ? baselineInfo.map.get(name) : null;
+    if (base && stats.trials > 0 && Math.abs(base.median) > Number.EPSILON) {
+      const delta = round3(((stats.median - base.median) / Math.abs(base.median)) * 100);
+      entry.baseline_median = round3(base.median);
+      entry.delta_pct = delta;
+      if (base.maxRegressionPct !== null) {
+        entry.max_regression_pct = base.maxRegressionPct;
+        const regression = lower_is_better ? delta : -delta;
+        entry.regressed = regression > base.maxRegressionPct;
+        if (entry.regressed) anyRegressed = true;
+      }
+    }
+    return entry;
+  });
+
+  if (errors === 0) {
+    const mcpRed = metrics.find((m) => m.name === 'mcp_payload_reduction_pct');
+    const postDone = metrics.find((m) => m.name === 'post_done_teardown_ms');
+    const tdRed = metrics.find((m) => m.name === 'teardown_reduction_pct');
+    if (mcpRed && mcpRed.median < MIN_MCP_REDUCTION_PCT) {
+      errors += 1;
+      errDetail = `MCP payload reduction ${mcpRed.median}% is below required >= ${MIN_MCP_REDUCTION_PCT}% gate`;
+    } else if (postDone && postDone.median >= MAX_POST_DONE_MS) {
+      errors += 1;
+      errDetail = `post-[done] teardown median ${postDone.median}ms exceeded < ${MAX_POST_DONE_MS}ms gate`;
+    } else if (tdRed && tdRed.median < MIN_TEARDOWN_REDUCTION_PCT) {
+      errors += 1;
+      errDetail = `teardown reduction ${tdRed.median}% is below required >= ${MIN_TEARDOWN_REDUCTION_PCT}% gate`;
+    }
+  }
+
+  let abComparison;
+  if (compareBin && errors === 0) {
+    abComparison = {};
+    for (const { name, unit } of metricSpecs) {
+      const aStats = computeStats(samplesA[name]);
+      const bStats = computeStats(samplesB[name]);
+      const speedup = aStats.median > 0 ? round3(bStats.median / aStats.median) : null;
+      const pctChange = bStats.median > 0 ? round3(((aStats.median - bStats.median) / bStats.median) * 100) : null;
+      abComparison[name] = {
+        unit,
+        primary_median: aStats.median,
+        compare_median: bStats.median,
+        speedup_x: speedup,
+        delta_vs_compare_pct: pctChange,
+      };
+    }
+  }
+
+  const result = {
+    bench: 'runtime-quickwins',
+    binary: primaryBin,
+    compare_binary: compareBin,
+    trials: opts.trials,
+    errors,
+    error_detail: errDetail,
+    regressed: anyRegressed,
+    leaked_processes: lingering,
+    metrics,
+    ab_comparison: abComparison,
+    diagnostics: {
+      mcp_run_id: MCP_RUN_ID,
+      ledger_proofs: NUM_HISTORICAL_PROOFS + NUM_HEAD_PROOFS,
+      legacy_combined_envelope_bytes: lastLegacyCombinedBytes,
+      mock_target_files: TARGET_SUBDIRS * FILES_PER_SUBDIR,
+      mock_total_cache_files: TARGET_SUBDIRS * FILES_PER_SUBDIR * 2,
+      gates: {
+        min_mcp_reduction_pct: MIN_MCP_REDUCTION_PCT,
+        max_post_done_ms: MAX_POST_DONE_MS,
+        min_teardown_reduction_pct: MIN_TEARDOWN_REDUCTION_PCT,
+      },
+    },
+    explain: {
+      workload: `Real release \`swarm-runner mcp-serve\` and \`swarm-runner ui\` Hub over ${opts.trials} measured trials in isolated outside-repo temp directories: (1) live HTTP \`verify{action:"status"}\` + \`run_check{mode:"full", run_jigs:false}\` on a 50-proof ledger (45 historical + 5 HEAD), plus (2) live Hub post-\`[done]\` to \`status=completed\` teardown of a \`workspace:"share"\` builder worktree containing ${TARGET_SUBDIRS * FILES_PER_SUBDIR} mock \`target/\` + ${TARGET_SUBDIRS * FILES_PER_SUBDIR} mock \`node_modules/\` files contrasted against synchronous \`git worktree remove\` in alternating order.`,
+      dominant_limiter: 'Prior to T2 (`opt-10-runtime-quickwins`), `verify{action:"status"}` duplicated `obligations` 3x and dumped all historical `ledger.proofs` while `mcp.rs` double-serialized every payload into both `content[0].text` and `structuredContent`; and end-of-run worktree teardown synchronously unlinked tens of thousands of APFS-cloned `target/` files inside `git worktree remove` before marking the run `completed`.',
+      measurement_hygiene: `Isolated git repos, SQLite stores, Hub home, and 20,000-file mock \`target/\` trees strictly inside outside-repo --state-dir; release-only binary enforced; alternating async/sync teardown order per trial; verified 0 leaked \`.git/swarm-trash\` directories after background drain; lingeringProcesses: ${lingering}.`,
+    },
+    summary: errors === 0
+      ? metrics.map((m) => `${m.name}=${m.median}${m.unit === 'ms' ? 'ms' : (m.unit === 'pct' ? '%' : 'B')}`).join(', ')
+      : `failed: ${errDetail}`,
+  };
+
+  fs.writeFileSync(path.join(evReal, 'result.json'), `${JSON.stringify(result, null, 2)}\n`);
+  fs.writeFileSync(path.join(evReal, 'summary.json'), `${JSON.stringify(result, null, 2)}\n`);
+  process.stdout.write(`${result.summary}\n`);
+  process.stdout.write(`lingeringProcesses: ${lingering}\n`);
+  if (errors > 0 || lingering > 0 || anyRegressed) {
+    process.exit(1);
+  }
+}
+
+main().catch((err) => {
+  process.stderr.write(`fatal: ${err && err.stack ? err.stack : err}\n`);
+  process.exit(1);
+});
