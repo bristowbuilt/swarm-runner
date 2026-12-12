@@ -348,7 +348,36 @@ fn inv_t3_1a_builder_with_zero_assigned_specs_ignores_other_tickets_locked_specs
         )
         .expect("assign builder-t1");
 
-    // Ticket 2 builder has 0 assigned specs and works on its own branch off baseline `c0`.
+    // Ticket 2 also locks an UNASSIGNED spec (`assigned_builders == []`) on `spec-t2`'s branch.
+    let spec_t2_wt = add_member(
+        &broker,
+        "spec-t2",
+        RoleId::SpecAuthor,
+        WorkspaceMode::Share,
+        &["t2-beta"],
+        &[],
+        Some("t2"),
+    );
+    let l2_unassigned = commit_files(
+        &spec_t2_wt,
+        &[(
+            "tests/pdd_t2_unassigned.rs",
+            "#[test] fn t2_unassigned() {}\n",
+        )],
+        "lock unassigned spec t2",
+    );
+    submit_approve_and_lock(
+        &broker,
+        "spec-t2",
+        "rev-t2",
+        "campaign-t2-beta",
+        &["tests/pdd_t2_unassigned.rs"],
+        &l2_unassigned,
+        "echo t2 fails && exit 1",
+    );
+
+    // Ticket 2 builder has 0 assigned specs (`campaign-t2-beta` stays unassigned) and carries
+    // `l2_unassigned` on its branch (while `l1` from Ticket 1 is NOT on its branch).
     let b2_wt = add_member(
         &broker,
         "builder-t2",
@@ -358,6 +387,9 @@ fn inv_t3_1a_builder_with_zero_assigned_specs_ignores_other_tickets_locked_specs
         &["src/cli/**"],
         Some("t2"),
     );
+    if !git::is_ancestor(&b2_wt, &l2_unassigned, "HEAD") {
+        git_cmd(&b2_wt, &["merge", "-q", "--no-edit", &l2_unassigned]);
+    }
     commit_files(
         &b2_wt,
         &[("src/cli/main_cmd.rs", "pub fn cli_val() -> u32 { 2 }\n")],
@@ -390,6 +422,31 @@ fn inv_t3_1a_builder_with_zero_assigned_specs_ignores_other_tickets_locked_specs
         rev_report.locked_spec_violations
     );
     assert_eq!(rev_report.status, CheckStatus::Pass);
+
+    // Negative control: builder-t2 STILL has 0 assigned specs, yet tampering with an unassigned
+    // locked spec that IS on its branch MUST be caught (defeating a lazy `specs_for_member` that
+    // returns `[]` for 0-assigned builders).
+    write_file(
+        &b2_wt.join("tests/pdd_t2_unassigned.rs"),
+        "#[test] fn t2_unassigned() { /* tampered by unassigned builder */ }\n",
+    );
+    let b2_tampered = broker
+        .run_checks(&member("builder-t2"), None, false, None)
+        .expect("run_checks tampered builder-t2");
+    assert!(
+        !b2_tampered.locked_spec_violations.is_empty(),
+        "builder with 0 assigned specs must still enforce unassigned locked specs present on its branch"
+    );
+    assert_eq!(b2_tampered.status, CheckStatus::CodeFailure);
+
+    let rev_tampered = broker
+        .run_checks(&member("rev-t2"), None, false, Some(&member("builder-t2")))
+        .expect("rev-t2 run_checks on tampered builder-t2");
+    assert!(
+        !rev_tampered.locked_spec_violations.is_empty(),
+        "reviewer checking builder-t2 must catch tampering on unassigned locked spec"
+    );
+    assert_eq!(rev_tampered.status, CheckStatus::CodeFailure);
 
     // Meanwhile, tampering with Ticket 1's locked spec on builder-t1 MUST still be caught 100%.
     if !b1_wt.join("tests/pdd_t1_only.rs").exists() {
@@ -1096,7 +1153,12 @@ fn inv_t3_2c_broker_merge_exempts_untouched_locked_spec_ancestor_and_cherry_pick
 #[test]
 fn inv_t3_3a_lock_spec_tolerates_post_build_untracked_artifacts_but_refuses_dirty_pre_lock_and_tracked_edits()
  {
-    let (tmp, repo, c0) = init_standard_repo();
+    let (tmp, repo, _base) = init_standard_repo();
+    let c0 = commit_files(
+        &repo,
+        &[("tests/non_rust_spec.txt", "non-rust spec placeholder\n")],
+        "commit non-rust spec placeholder",
+    );
     let broker = open_broker(
         &repo,
         &tmp.path().join("run"),
@@ -1645,7 +1707,10 @@ fn inv_t3_4c_locked_spec_test_files_excluded_from_max_files_per_worker_preservin
         },
         ..ProjectConfig::default()
     };
-    let owned = vec!["src/core/**".to_owned()];
+    let owned = vec![
+        "src/core/**".to_owned(),
+        "tests/pdd_unlocked_helper.rs".to_owned(),
+    ];
     let specs = [locked_spec(
         "cap-spec",
         Some(&l1),
@@ -1676,7 +1741,39 @@ fn inv_t3_4c_locked_spec_test_files_excluded_from_max_files_per_worker_preservin
     );
     assert_eq!(within_cap.status, CheckStatus::Pass);
 
-    // Touching a 3rd production file MUST still trip `max_files_per_worker = 2`.
+    // Negative control: an UNLOCKED test file (`tests/pdd_unlocked_helper.rs`, owned so ownership
+    // stays clean) MUST still count toward `max_files_per_worker = 2`, defeating a lazy exclusion
+    // of all `tests/**` or `tests/pdd_*` files.
+    let before_over_cap = git::head_sha(&repo).expect("head before over-cap");
+    commit_files(
+        &repo,
+        &[(
+            "tests/pdd_unlocked_helper.rs",
+            "#[test] fn unlocked_helper() {}\n",
+        )],
+        "builder adds unlocked test file",
+    );
+    let over_cap_unlocked_test = run_fence_check(&repo, &cfg, Some(&c0), &c0, &owned, &specs);
+    assert!(
+        over_cap_unlocked_test
+            .blast_radius
+            .ownership_violations
+            .is_empty(),
+        "owned unlocked test must not fail ownership, got {:?}",
+        over_cap_unlocked_test.blast_radius.ownership_violations
+    );
+    assert!(
+        over_cap_unlocked_test
+            .static_findings
+            .iter()
+            .any(|f| f.kind == FindingKind::BlastRadiusExceeded),
+        "2 production + 1 unlocked test file must exceed max_files_per_worker = 2, got {:?}",
+        over_cap_unlocked_test.static_findings
+    );
+    assert_eq!(over_cap_unlocked_test.status, CheckStatus::CodeFailure);
+
+    // Reset back to the 2-prod-file commit and verify a 3rd production file also trips the cap.
+    git_cmd(&repo, &["reset", "-q", "--hard", &before_over_cap]);
     commit_files(
         &repo,
         &[("src/core/third.rs", "fn third_val() -> u32 { 30 }\n")],
