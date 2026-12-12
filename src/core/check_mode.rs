@@ -250,9 +250,15 @@ pub fn select_jigs_for_diff(jigs: &[JigSpec], changed_files: Option<&[String]>) 
         .collect()
 }
 
-/// Returns `true` when `path` is a pure documentation file (`*.md` or `docs/**`, after
-/// normalizing `\` to `/` and stripping leading `./`). Paths that are empty, absolute, or contain
-/// `..` traversal segments fail closed (`false`).
+/// Returns `true` when `path` is a pure documentation file (after normalizing `\` to `/` and
+/// stripping leading `./`):
+/// - any `*.md` file anywhere in the repo (case-insensitive), or
+/// - a file under `docs/` with a pure documentation or image extension (`md`, `mdx`, `markdown`,
+///   `txt`, `rst`, `adoc`, `png`, `jpg`, `jpeg`, `gif`, `svg`, `webp`, case-insensitive).
+///
+/// Code/config files under `docs/` (such as `docs/src/index.tsx`, `docs/conf.py`,
+/// `docs/package.json`) and paths that are empty, absolute, or contain `..` traversal segments
+/// fail closed (`false`).
 pub fn is_docs_only_path(_path: &str) -> bool {
     false
 }

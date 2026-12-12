@@ -21,10 +21,12 @@
 //!   metadata, and leaves zero probe files behind on pass.
 //! - `INV-LP3`: End-to-end Hub (`SwarmHub::launch_brief` / `launch_brief_group`) isolates dirty
 //!   feature-branch and non-PR root checkouts into `<run_dir>/worktrees/run-root` without
-//!   touching the owner's uncommitted files, rejects unwritable `[cache] cargo_target_dir` at
-//!   launch in `< 2s` with zero side effects (brief stays `Pending`, no active swarm, no leftover
-//!   run dirs or worktrees), and CLI `SwarmSupervisor::run` fails fast in `< 2s` on dirty root
-//!   or unwritable build cache with 0 agent turns.
+//!   touching the owner's uncommitted files, retains commits made inside `run-root` on the
+//!   `swarm/...` branch after cleanup and surfaces that branch name in the final run summary &
+//!   `run_summary` advisor message for non-PR runs, rejects unwritable `[cache] cargo_target_dir`
+//!   at launch in `< 2s` with zero side effects (brief stays `Pending`, no active swarm, no
+//!   leftover `.swarm/runs/` entries or worktrees), and CLI `SwarmSupervisor::run` fails fast in
+//!   `< 2s` on dirty root or unwritable build cache with 0 agent turns.
 //! - `INV-EF1`: Pure `is_host_cache_permission_error` and `classify_jig_outcome` route
 //!   `NSCocoaErrorDomain Code=513` and `Permission denied` / `EACCES` / `Operation not permitted`
 //!   / `Access is denied` / `Read-only file system` on build-cache / `DerivedData` / `ModuleCache` /
@@ -33,23 +35,27 @@
 //!   `CheckStatus::Pass`, normal compile/test/HTTP-403 failures stay `CheckStatus::CodeFailure`,
 //!   and non-cache exit 2 stays `CheckStatus::MissingTool`.
 //! - `INV-EF2`: End-to-end jig execution (`run_check_suite_with_mode`, `SwarmBroker::run_checks_with_options`,
-//!   and `swarm-runner check --json` CLI) classifies real `Code=513` and `CARGO_TARGET_DIR`
-//!   permission failures (even when followed by >60 lines of output) as `EnvironmentFailure`
-//!   with CLI exit code `2` and JSON `"environment_failure"`, while normal test failures remain
-//!   `CodeFailure` with CLI exit code `1`.
+//!   `oracle.extra_checks`, and `swarm-runner check --json` CLI) classifies real `Code=513` and
+//!   `CARGO_TARGET_DIR` permission failures (even when followed by >60 lines of output) as
+//!   `EnvironmentFailure` with CLI exit code `2` and JSON `"environment_failure"`, gives
+//!   `EnvironmentFailure` precedence over `CodeFailure` in multi-jig suites, and keeps normal
+//!   test failures as `CodeFailure` with CLI exit code `1`.
 //! - `INV-DS1`: Pure `is_docs_only_path`, `is_docs_only_diff`, `is_doc_jig_kind`, and
 //!   `select_jigs_for_diff_with_policy` skip code jigs (`rust`, `typescript`, `xcode`, `python`,
-//!   `swift`, etc.) iff `!force` and `changed_files` is non-empty and every path matches `*.md`
-//!   or `docs/**` (failing closed on `None`, empty diff, mixed doc+code diff, sibling prefixes
-//!   like `docs-code/lib.rs`, `README.md.rs`, path traversal `docs/../src/lib.rs`, or `force=true`),
-//!   while retaining doc-scoped jigs (`docs`, `markdown`, `markdownlint`) and preserving
-//!   `select_jigs_for_diff` backward compatibility.
+//!   `swift`, etc.) iff `!force` and `changed_files` is non-empty and every path is `*.md` or a
+//!   doc/image file under `docs/` (`md`, `mdx`, `markdown`, `txt`, `rst`, `adoc`, `png`, `jpg`,
+//!   `jpeg`, `gif`, `svg`, `webp`) — failing closed on code/config files under `docs/` (such as
+//!   `docs/src/index.tsx`, `docs/conf.py`, `docs/package.json`), `None`, empty diff, mixed
+//!   doc+code diff, sibling prefixes like `docs-code/lib.rs`, `README.md.rs`, path traversal
+//!   `docs/../src/lib.rs`, or `force=true` — while retaining doc-scoped jigs (`docs`, `markdown`,
+//!   `markdownlint`) and preserving `select_jigs_for_diff` backward compatibility.
 //! - `INV-DS2`: End-to-end docs-only `run_check{mode:"full"}` executes **0** code jigs on clean
 //!   docs-only diffs (both fenced workers and unfenced coordinator/reviewer), still runs native
 //!   static/ownership/locked-spec checks (failing on violations), still credits `FullCheck`
-//!   honestly on pass, still runs doc-scoped jigs when configured, and NEVER skips code jigs
-//!   when `force=true`, when any non-doc file changed, or when an uncommitted dirty code file
-//!   exists.
+//!   honestly on pass, still runs doc-scoped jigs when configured, runs sub-package code jigs
+//!   (e.g. `typescript@docs`) when code files under `docs/` (`docs/src/index.tsx`) change, and
+//!   NEVER skips code jigs when `force=true`, when any non-doc file changed, or when an
+//!   uncommitted dirty code file exists.
 
 #![allow(
     clippy::unwrap_used,
@@ -733,6 +739,16 @@ async fn inv_lp3_hub_isolates_dirty_feature_and_non_pr_roots_and_rejects_unwrita
         git_ops::is_working_tree_clean(&expected_run_root_a).expect("clean run-root"),
         "isolated run-root worktree must start with a clean working tree"
     );
+    // Commit real work inside run-root before stopping to prove the commit survives cleanup
+    // AND the non-PR run surfaces the retained `swarm/...` branch name in its final summary.
+    let isolated_commit_sha = commit_files(
+        &expected_run_root_a,
+        &[("isolated_delivery.txt", "delivered in run-root\n")],
+        "feat: isolated delivery on dirty feature branch",
+    );
+    assert_ne!(isolated_commit_sha, head_a);
+    assert!(!repo_dirty_feat.join("isolated_delivery.txt").exists());
+
     // Owner's checkout stays on feat/wip-dirty with uncommitted edit intact.
     assert_eq!(
         git_ops::current_branch(&repo_dirty_feat).as_deref(),
@@ -747,6 +763,37 @@ async fn inv_lp3_hub_isolates_dirty_feature_and_non_pr_roots_and_rejects_unwrita
     hub.stop_active_swarm(&reg_a.id).expect("stop swarm");
     wait_for_run_status(&repo_dirty_feat, &run_a.run_id, "stopped").await;
     assert!(!expected_run_root_a.exists(), "stop must clean up run-root");
+    assert!(
+        git_ops::branch_exists(&repo_dirty_feat, &expected_branch_a),
+        "isolated non-PR branch {expected_branch_a} must remain intact after cleanup"
+    );
+    assert_eq!(
+        git_ops::resolve_commit_sha(&repo_dirty_feat, &format!("refs/heads/{expected_branch_a}"))
+            .expect("resolve isolated branch tip"),
+        isolated_commit_sha,
+        "isolated non-PR branch must retain the commit made inside run-root"
+    );
+    let store_a = AdvisorStore::open(&repo_dirty_feat).expect("open store a");
+    let finished_a = store_a
+        .list_run_records()
+        .expect("list runs a")
+        .into_iter()
+        .find(|r| r.run_id == run_a.run_id)
+        .expect("finished run record a");
+    assert!(
+        finished_a.summary.contains(&expected_branch_a),
+        "non-PR isolated run summary must tell the owner which branch holds their work ({expected_branch_a}): {:?}",
+        finished_a.summary
+    );
+    let summary_msgs_a = store_a.list_messages(50).expect("list messages a");
+    assert!(
+        summary_msgs_a.iter().any(|m| {
+            m.card_type.as_deref() == Some("run_summary")
+                && m.card_id.as_deref() == Some(run_a.run_id.as_str())
+                && m.content.contains(&expected_branch_a)
+        }),
+        "run_summary system message must name retained isolated branch {expected_branch_a}: {summary_msgs_a:?}"
+    );
     assert_eq!(
         fs::read_to_string(repo_dirty_feat.join("src/lib.rs")).expect("read owner file after stop"),
         dirty_body,
@@ -907,6 +954,20 @@ async fn inv_lp3_hub_isolates_dirty_feature_and_non_pr_roots_and_rejects_unwrita
             .len(),
         1,
         "rejected launch must leave zero extra worktrees"
+    );
+    let runs_dir_c = repo_bad_cache.join(".swarm/runs");
+    let leftover_runs_c: Vec<PathBuf> = if runs_dir_c.exists() {
+        fs::read_dir(&runs_dir_c)
+            .expect("read .swarm/runs")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    assert!(
+        leftover_runs_c.is_empty(),
+        "rejected launch must leave zero leftover run dirs under .swarm/runs: {leftover_runs_c:?}"
     );
 }
 
@@ -1293,6 +1354,40 @@ fn inv_ef2_end_to_end_jig_and_cli_route_code513_and_cache_eacces_as_environment_
         "oracle.extra_checks Code=513 must classify as EnvironmentFailure: {oracle_rep:?}"
     );
 
+    // 4c. Combined precedence: when one jig reports EnvironmentFailure and another reports
+    //     CodeFailure, EnvironmentFailure wins so agents escalate host mounts immediately.
+    let repo_mixed_fail = tmp.path().join("repo-mixed-env-code-fail");
+    init_git_repo(&repo_mixed_fail);
+    write_executable(
+        &repo_mixed_fail.join(".swarm/jigs/rust/check"),
+        "#!/bin/sh\necho 'error[E0308]: mismatched types' >&2\nexit 1\n",
+    );
+    write_executable(
+        &repo_mixed_fail.join(".swarm/jigs/xcode/check"),
+        "#!/bin/sh\necho 'Error Domain=NSCocoaErrorDomain Code=513 DerivedData' >&2\nexit 65\n",
+    );
+    write_file(
+        &repo_mixed_fail.join(".swarm.toml"),
+        "[project]\nname = \"mixed-fail\"\njigs = [\"rust\", \"xcode\"]\n",
+    );
+    git(&repo_mixed_fail, &["add", "-A"]);
+    git(&repo_mixed_fail, &["commit", "-q", "-m", "add mixed jigs"]);
+    let cfg_mixed = load_or_detect_project_config(&repo_mixed_fail).expect("load mixed cfg");
+    let mixed_rep = run_check_suite_with_mode(
+        &repo_mixed_fail,
+        &cfg_mixed,
+        &packs,
+        None,
+        &[],
+        true,
+        CheckMode::Full,
+    );
+    assert_eq!(
+        mixed_rep.status,
+        CheckStatus::EnvironmentFailure,
+        "EnvironmentFailure must take precedence over CodeFailure in combined suite status: {mixed_rep:?}"
+    );
+
     // 5. Contrast: ordinary code/test failure still yields CodeFailure and CLI exit code 1.
     let repo_code_fail = tmp.path().join("repo-code-fail");
     init_git_repo(&repo_code_fail);
@@ -1342,8 +1437,17 @@ fn inv_ds1_docs_only_path_and_policy_concrete_boundaries() {
         "notes/design.md",
         "./README.md",
         "docs/guide.md",
+        "docs/page.mdx",
+        "docs/readme.markdown",
         "docs/sub/architecture.txt",
+        "docs/api.rst",
+        "docs/manual.adoc",
         "docs/images/diagram.svg",
+        "docs/images/shot.png",
+        "docs/images/photo.jpg",
+        "docs/images/hero.jpeg",
+        "docs/images/anim.gif",
+        "docs/images/icon.webp",
         "./docs/getting-started.md",
         r"docs\windows\setup.md",
         r".\docs\intro.md",
@@ -1367,6 +1471,12 @@ fn inv_ds1_docs_only_path_and_policy_concrete_boundaries() {
         "/docs/absolute.md",
         r"C:\docs\guide.md",
         "migrations/001_init.sql",
+        "docs/src/index.tsx",
+        "docs/src/pages/index.tsx",
+        "docs/conf.py",
+        "docs/package.json",
+        "docs/build.sh",
+        "docs/Makefile",
     ] {
         assert!(
             !is_docs_only_path(non_doc),
@@ -1431,6 +1541,7 @@ proptest! {
                 Just(JigSpec::root("markdown")),
                 Just(JigSpec::in_dir("rust", "engine")),
                 Just(JigSpec::in_dir("typescript", "server")),
+                Just(JigSpec::in_dir("typescript", "docs")),
             ],
             0..=6
         ),
@@ -1439,21 +1550,30 @@ proptest! {
                 Just("README.md".to_owned()),
                 Just("CHANGELOG.MD".to_owned()),
                 Just("docs/guide.md".to_owned()),
+                Just("docs/page.mdx".to_owned()),
                 Just("docs/api/overview.txt".to_owned()),
+                Just("docs/api/spec.rst".to_owned()),
+                Just("docs/images/shot.png".to_owned()),
                 Just(r"docs\win\notes.md".to_owned()),
                 Just("./docs/arch.svg".to_owned()),
             ],
             1..=4
         ),
-        non_doc_file in prop_oneof![
-            Just("src/lib.rs".to_owned()),
-            Just("Cargo.toml".to_owned()),
-            Just("server/src/index.ts".to_owned()),
-            Just("engine/src/lib.rs".to_owned()),
-            Just("docs-code/lib.rs".to_owned()),
-            Just("docs/../src/lib.rs".to_owned()),
-            Just("README.md.rs".to_owned()),
-        ],
+        non_doc_file in prop::collection::vec(
+            prop_oneof![
+                Just("src/lib.rs".to_owned()),
+                Just("Cargo.toml".to_owned()),
+                Just("server/src/index.ts".to_owned()),
+                Just("engine/src/lib.rs".to_owned()),
+                Just("docs-code/lib.rs".to_owned()),
+                Just("docs/../src/lib.rs".to_owned()),
+                Just("README.md.rs".to_owned()),
+                Just("docs/src/index.tsx".to_owned()),
+                Just("docs/conf.py".to_owned()),
+                Just("docs/package.json".to_owned()),
+            ],
+            1..=1
+        ).prop_map(|mut v| v.pop().expect("one non_doc_file")),
         force in any::<bool>(),
     ) {
         // 1. Pure docs-only diff.
@@ -1874,5 +1994,73 @@ fn inv_ds2_docs_only_full_check_skips_code_jigs_credits_full_check_and_never_wea
         count_lines(&doc_count_file),
         1,
         "doc-scoped jig (`docs`) must still run on docs-only diff"
+    );
+
+    // 9. Code file under `docs/` (e.g. Docusaurus `docs/src/index.tsx`) MUST NOT be treated
+    //    as docs-only: a sub-package jig `in_dir("typescript", "docs")` MUST run.
+    let repo_docs_site = tmp.path().join("repo-docs-site");
+    init_git_repo(&repo_docs_site);
+    let docs_ts_count = tmp.path().join("docs_ts.count");
+    write_executable(
+        &repo_docs_site.join(".swarm/jigs/typescript/check"),
+        &counter_jig_script(&docs_ts_count, "typescript@docs"),
+    );
+    write_file(
+        &repo_docs_site.join(".swarm.toml"),
+        "[project]\nname = \"docs-site\"\njigs = [{ kind = \"typescript\", dir = \"docs\" }]\n",
+    );
+    write_file(&repo_docs_site.join("docs/guide.md"), "# Site v0\n");
+    write_file(
+        &repo_docs_site.join("docs/src/index.tsx"),
+        "export const Home = () => null;\n",
+    );
+    git(&repo_docs_site, &["add", "-A"]);
+    git(&repo_docs_site, &["commit", "-q", "-m", "init docs site"]);
+    let docs_site_base = git(&repo_docs_site, &["rev-parse", "HEAD"]);
+
+    let cfg_docs_site = load_or_detect_project_config(&repo_docs_site).expect("load docs site cfg");
+
+    // Pure markdown edit under docs/ skips `typescript@docs`.
+    commit_files(
+        &repo_docs_site,
+        &[("docs/guide.md", "# Site v1\n")],
+        "docs: markdown edit only",
+    );
+    let md_only_rep = run_check_suite_with_mode(
+        &repo_docs_site,
+        &cfg_docs_site,
+        &packs,
+        Some(&docs_site_base),
+        &[],
+        true,
+        CheckMode::Full,
+    );
+    assert_eq!(md_only_rep.status, CheckStatus::Pass);
+    assert_eq!(
+        count_lines(&docs_ts_count),
+        0,
+        "pure docs/guide.md edit must skip typescript@docs code jig"
+    );
+
+    // Code edit `docs/src/index.tsx` MUST run `typescript@docs`.
+    commit_files(
+        &repo_docs_site,
+        &[("docs/src/index.tsx", "export const Home = () => 1;\n")],
+        "feat(docs): update Docusaurus TSX page",
+    );
+    let tsx_rep = run_check_suite_with_mode(
+        &repo_docs_site,
+        &cfg_docs_site,
+        &packs,
+        Some(&docs_site_base),
+        &[],
+        true,
+        CheckMode::Full,
+    );
+    assert_eq!(tsx_rep.status, CheckStatus::Pass);
+    assert_eq!(
+        count_lines(&docs_ts_count),
+        1,
+        "editing docs/src/index.tsx must run jig:typescript@docs (never skip code files under docs/)"
     );
 }
