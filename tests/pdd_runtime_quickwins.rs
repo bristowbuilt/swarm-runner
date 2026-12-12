@@ -55,6 +55,7 @@
     reason = "PDD specification tests assert failure diagnostics and invariants directly"
 )]
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -69,12 +70,12 @@ use proptest::prelude::*;
 use proptest::test_runner::RngSeed;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::sync::Notify;
+use tokio::sync::{Mutex as AsyncMutex, Notify};
 use tower::ServiceExt;
 
 use swarm_runner::adapters::broker::{
     AddWorkerParams, SwarmBroker, async_trash_offloads_total, drain_async_trash_cleanups,
-    pending_async_trash_cleanups, stage_heavy_cache_dirs,
+    pending_async_trash_cleanups, stage_heavy_cache_dirs, worktree_trash_root,
 };
 use swarm_runner::adapters::config::save_global_models_config;
 use swarm_runner::adapters::drivers::acp::{
@@ -100,6 +101,9 @@ use swarm_runner::core::types::{
 
 const BOUNDED_WAIT: Duration = Duration::from_secs(15);
 const LEDGER_META_KEY: &str = "verification_ledger";
+
+/// Serializes QW-2 tests that observe process-wide async trash counters and pending task drains.
+static QW2_SERIAL: AsyncMutex<()> = AsyncMutex::const_new(());
 
 // ============================================================================
 // Shared Cross-Platform Helpers
@@ -592,19 +596,53 @@ async fn inv_qw1_verify_status_and_run_check_envelope_size_reduced_75_pct_on_50_
         gate.obligations.len(),
         "top-level obligations must match live evaluated obligations"
     );
-    // Historical non-HEAD SHAs must NOT be dumped in the default status response.
+    // Historical non-HEAD SHAs must NOT be dumped in the default status response, while ALL 5
+    // HEAD-relevant proofs MUST be present at `head_sha` (so dropping all proofs cannot pass).
     let stale_sha = format!("{:040x}", 0usize);
     assert!(
         !verify_text.contains(&stale_sha),
         "default verify status must omit historical non-HEAD proofs (found stale SHA {stale_sha})"
     );
-    if let Some(proofs) = verify_payload.get("proofs").and_then(Value::as_array) {
-        assert!(
-            proofs.len() <= 5,
-            "default verify status must return only HEAD-relevant proofs (<= 5), got {}",
-            proofs.len()
+    let head_proofs = verify_payload["proofs"]
+        .as_array()
+        .expect("default verify status must include a HEAD-relevant 'proofs' array");
+    assert_eq!(
+        head_proofs.len(),
+        5,
+        "default verify status must return all 5 HEAD-relevant proofs, got {}: {head_proofs:?}",
+        head_proofs.len()
+    );
+    let mut seen_kinds = BTreeSet::new();
+    for entry in head_proofs {
+        assert_eq!(
+            entry["commit_sha"].as_str(),
+            Some(head_sha.as_str()),
+            "every default verify proof entry must be anchored to HEAD ({head_sha}): {entry}"
         );
+        assert_eq!(
+            entry["passed"].as_bool(),
+            Some(true),
+            "every HEAD proof entry must preserve passed=true: {entry}"
+        );
+        let kind = entry["kind"]
+            .as_str()
+            .expect("HEAD proof summary entry must include string 'kind'");
+        seen_kinds.insert(kind.to_owned());
     }
+    let expected_kinds: BTreeSet<String> = [
+        "full_check",
+        "spec_tests",
+        "blast_radius",
+        "review_sign_off",
+        "visual_qa",
+    ]
+    .into_iter()
+    .map(ToOwned::to_owned)
+    .collect();
+    assert_eq!(
+        seen_kinds, expected_kinds,
+        "default verify status must include all 5 HEAD proof kinds"
+    );
 
     // 4. Call `verify{action:"status", include_history: true}` -> full 50-proof history accessible,
     //    AND redundant `structuredContent` omitted because the payload is large.
@@ -789,6 +827,23 @@ fn inv_qw1_proptest_verify_status_size_bounded_independent_of_historical_proof_c
 
             prop_assert!(payload["gate"].get("obligations").is_none());
             prop_assert!(payload["gate"].get("checks").is_none());
+            let head_proofs = payload["proofs"]
+                .as_array()
+                .ok_or_else(|| TestCaseError::fail("default verify status missing 'proofs' array"))?;
+            prop_assert_eq!(
+                head_proofs.len(),
+                head_count,
+                "default verify status must return exactly {} HEAD proofs, got {}",
+                head_count,
+                head_proofs.len()
+            );
+            for entry in head_proofs {
+                prop_assert_eq!(
+                    entry["commit_sha"].as_str(),
+                    Some(head_sha.as_str()),
+                    "every default proof entry must match head_sha"
+                );
+            }
             prop_assert!(
                 actual_bytes.len() < 8192,
                 "default verify status must stay O(1) bounded (< 8192 B) even with {hist_count} historical proofs, got {} B",
@@ -821,9 +876,13 @@ fn inv_qw1_proptest_verify_status_size_bounded_independent_of_historical_proof_c
 
 #[test]
 fn inv_qw2_staged_20k_target_teardown_reduces_blocking_latency_90_pct_with_zero_leaks() {
+    let _qw2_guard = QW2_SERIAL.blocking_lock();
+    assert!(drain_async_trash_cleanups(Duration::from_secs(30)));
+
     let tmp = TempDir::new().expect("tempdir");
     let repo = tmp.path().join("repo");
     init_git_repo(&repo, Some("target/\n.build/\nnode_modules/\n"));
+    let trash_root = worktree_trash_root(&repo);
 
     let wt_sync = tmp.path().join("wt-sync");
     let wt_async = tmp.path().join("wt-async");
@@ -874,6 +933,14 @@ fn inv_qw2_staged_20k_target_teardown_reduces_blocking_latency_90_pct_with_zero_
         trash_paths.len() >= 3,
         "stage_heavy_cache_dirs must stage target/, .build/, and node_modules/ (staged: {trash_paths:?})"
     );
+    for p in &trash_paths {
+        assert!(
+            p.starts_with(&trash_root),
+            "staged trash path {} must live inside fixed per-repo trash root {}",
+            p.display(),
+            trash_root.display()
+        );
+    }
     assert!(
         !wt_async.join("target").exists(),
         "target/ must be O(1)-renamed out of worktree before git worktree remove"
@@ -924,6 +991,11 @@ fn inv_qw2_staged_20k_target_teardown_reduces_blocking_latency_90_pct_with_zero_
             p.display()
         );
     }
+    assert!(
+        !trash_root.exists(),
+        "per-repo trash root {} must be removed once empty after drain",
+        trash_root.display()
+    );
     let leftover_trash = find_trash_entries(tmp.path());
     assert!(
         leftover_trash.is_empty(),
@@ -957,6 +1029,9 @@ impl TurnExecutor for GatedDoneExec {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inv_qw2_post_done_hub_and_broker_teardown_completes_under_2s_with_zero_leaked_trash() {
+    let _qw2_guard = QW2_SERIAL.lock().await;
+    assert!(drain_async_trash_cleanups(Duration::from_secs(30)));
+
     let tmp = TempDir::new().expect("tempdir");
     let home = tmp.path().join("hub");
     save_global_models_config(&home, &ModelsConfig::default()).expect("save models config");
@@ -1078,6 +1153,12 @@ async fn inv_qw2_post_done_hub_and_broker_teardown_completes_under_2s_with_zero_
         "async trash cleanup must drain cleanly"
     );
     assert_eq!(pending_async_trash_cleanups(), 0);
+    let trash_root = worktree_trash_root(&repo_dir);
+    assert!(
+        !trash_root.exists(),
+        "per-repo trash root {} must be removed once empty after drain",
+        trash_root.display()
+    );
     let leaked = find_trash_entries(tmp.path());
     assert!(
         leaked.is_empty(),
@@ -1087,11 +1168,16 @@ async fn inv_qw2_post_done_hub_and_broker_teardown_completes_under_2s_with_zero_
 
 #[test]
 fn inv_qw2_cleanup_safety_preserves_uncommitted_work_tracked_dirs_symlinks_and_restore() {
+    let _qw2_guard = QW2_SERIAL.blocking_lock();
+    assert!(drain_async_trash_cleanups(Duration::from_secs(30)));
+
     let tmp = TempDir::new().expect("tempdir");
     let repo = tmp.path().join("repo-safety");
     let run_dir = tmp.path().join("run");
     fs::create_dir_all(&run_dir).expect("mkdir run");
-    init_git_repo(&repo, Some("target/\n.build/\nnode_modules/\n"));
+    // Deliberately omit `.build/` from `.gitignore` so an untracked `.build/keep.txt` is NOT
+    // git-ignored and MUST be preserved on the saved branch (never staged into trash!).
+    init_git_repo(&repo, Some("target/\nnode_modules/\n"));
 
     // Create a root-repo `node_modules` with a sentinel file to verify symlinks never harm root.
     write_file(
@@ -1103,9 +1189,14 @@ fn inv_qw2_cleanup_safety_preserves_uncommitted_work_tracked_dirs_symlinks_and_r
         SwarmBroker::open_with_models_config(repo.clone(), run_dir, ModelsConfig::default())
             .expect("open broker");
 
-    // 1. Dirty worker worktree: uncommitted file + git-ignored target/ -> work saved, target offloaded.
+    // 1. Dirty worker worktree: uncommitted file + untracked NON-ignored `.build/keep.txt` +
+    //    git-ignored `target/` -> work & `.build/keep.txt` saved, ONLY `target/` offloaded.
     let wt_dirty = add_worker(&broker, "b-dirty", RoleId::Builder, WorkspaceMode::Share);
     write_file(&wt_dirty.join("unsaved_feature.rs"), "pub fn saved() {}\n");
+    write_file(
+        &wt_dirty.join(".build/keep.txt"),
+        "precious untracked non-ignored build asset\n",
+    );
     populate_mock_files(&wt_dirty.join("target"), 4, 25);
 
     // 2. Kept worktree (detached HEAD): worktree & its target/ MUST remain untouched.
@@ -1136,6 +1227,16 @@ fn inv_qw2_cleanup_safety_preserves_uncommitted_work_tracked_dirs_symlinks_and_r
         Some("pub fn saved() {}\n"),
         "saved branch must contain uncommitted work"
     );
+    assert_eq!(
+        git::read_file_at_rev(
+            &repo,
+            &format!("refs/heads/{saved_branch}"),
+            ".build/keep.txt"
+        )
+        .as_deref(),
+        Some("precious untracked non-ignored build asset\n"),
+        "untracked non-git-ignored .build/ must NEVER be trashed and MUST land on the saved branch"
+    );
     assert!(
         git::read_file_at_rev(
             &repo,
@@ -1145,16 +1246,17 @@ fn inv_qw2_cleanup_safety_preserves_uncommitted_work_tracked_dirs_symlinks_and_r
         .is_none(),
         "git-ignored target/ must NOT be committed onto saved branch"
     );
-    assert!(
-        async_trash_offloads_total() > offloads_before,
-        "dirty worktree's ignored target/ must still offload via async trash"
+    assert_eq!(
+        async_trash_offloads_total(),
+        offloads_before + 1,
+        "dirty worktree must offload ONLY git-ignored target/ (not non-ignored .build/)"
     );
     assert!(
         wt_detached.is_dir() && wt_detached.join("target/keep_me.bin").is_file(),
         "kept detached worktree and its target/ must remain untouched"
     );
 
-    // 3. Tracked/non-ignored `target/` must NEVER be staged or moved.
+    // 3. Tracked AND untracked non-ignored heavy dirs must NEVER be staged or moved.
     let tracked_repo = tmp.path().join("repo-tracked-target");
     init_git_repo(&tracked_repo, None);
     write_file(&tracked_repo.join("target/tracked.txt"), "do not delete\n");
@@ -1172,13 +1274,16 @@ fn inv_qw2_cleanup_safety_preserves_uncommitted_work_tracked_dirs_symlinks_and_r
             &wt_tracked.to_string_lossy(),
         ],
     );
+    // Untracked, non-ignored `.build/untracked.txt` in the same worktree.
+    write_file(&wt_tracked.join(".build/untracked.txt"), "keep untracked\n");
     let staged_tracked = stage_heavy_cache_dirs(&tracked_repo, &wt_tracked);
     assert!(
         staged_tracked.staged_trash_paths().is_empty(),
-        "tracked non-ignored target/ must NEVER be staged for trash: {:?}",
+        "tracked and untracked non-ignored heavy dirs must NEVER be staged for trash: {:?}",
         staged_tracked.staged_trash_paths()
     );
     assert!(wt_tracked.join("target/tracked.txt").is_file());
+    assert!(wt_tracked.join(".build/untracked.txt").is_file());
 
     // 4. Symlinked `node_modules` pointing at root repo must NEVER move or delete root's cache,
     //    and `StagedCacheDirs::restore()` restores moved dirs cleanly on failure.
@@ -1219,11 +1324,33 @@ fn inv_qw2_cleanup_safety_preserves_uncommitted_work_tracked_dirs_symlinks_and_r
         "root repo node_modules must stay intact"
     );
 
+    // 5. Crash-recovery orphan sweep: a stale trash dir left in `worktree_trash_root(&repo)`
+    //    from a prior crashed Hub process MUST be swept on the next `stage_heavy_cache_dirs`
+    //    and fully removed once drained.
+    assert!(drain_async_trash_cleanups(Duration::from_secs(30)));
+    let trash_root = worktree_trash_root(&repo);
+    let orphan_dir = trash_root.join("orphan-from-crashed-hub");
+    write_file(&orphan_dir.join("target/stale_orphan.o"), "stale\n");
+    assert!(orphan_dir.is_dir(), "orphan fixture created");
+
+    let staged_sweep = stage_heavy_cache_dirs(&repo, &wt_restore);
+    staged_sweep.detach_async_unlink();
+
     assert!(drain_async_trash_cleanups(Duration::from_secs(30)));
     assert_eq!(pending_async_trash_cleanups(), 0);
     assert!(
+        !orphan_dir.exists(),
+        "stale orphan trash dir from a prior crash must be swept on next stage_heavy_cache_dirs: {}",
+        orphan_dir.display()
+    );
+    assert!(
+        !trash_root.exists(),
+        "per-repo trash root {} must be removed once empty after sweep + drain",
+        trash_root.display()
+    );
+    assert!(
         find_trash_entries(tmp.path()).is_empty(),
-        "0 temp trash dirs may remain after restore + drain: {:?}",
+        "0 temp trash dirs may remain after restore + sweep + drain: {:?}",
         find_trash_entries(tmp.path())
     );
 }
@@ -1234,6 +1361,13 @@ fn inv_qw2_cleanup_safety_preserves_uncommitted_work_tracked_dirs_symlinks_and_r
 
 #[test]
 fn inv_qw3_proptest_warm_coordinator_never_evicted_prematurely_over_30m_idle() {
+    let default_ttl = default_warm_idle_ttl();
+    assert!(
+        (1800..=3600).contains(&default_ttl.as_secs()),
+        "default warm ACP idle TTL must be 30–60m (1800..=3600s) so TTL=0 or u64::MAX cannot \
+         disable worker eviction, got {default_ttl:?}"
+    );
+
     let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
         cases: 64,
         rng_seed: RngSeed::Fixed(0x1003_2026),
@@ -1241,7 +1375,6 @@ fn inv_qw3_proptest_warm_coordinator_never_evicted_prematurely_over_30m_idle() {
     });
 
     let base = Instant::now();
-    let default_ttl = default_warm_idle_ttl();
 
     runner
         .run(
@@ -1274,7 +1407,7 @@ fn inv_qw3_proptest_warm_coordinator_never_evicted_prematurely_over_30m_idle() {
                 );
 
                 // 2. Negative control: an idle non-coordinator worker exceeding a configured
-                //    short TTL (60s) MUST still be evicted.
+                //    short TTL (60s) OR exceeding `default_ttl` MUST still be evicted.
                 let short_ttl = Duration::from_secs(60);
                 let worker_now = base + Duration::from_secs(stale_worker_secs);
                 let stale_entries = vec![WarmPoolEntry {
@@ -1289,6 +1422,20 @@ fn inv_qw3_proptest_warm_coordinator_never_evicted_prematurely_over_30m_idle() {
                         .iter()
                         .any(|(_, m)| m.as_str() == "stale-builder"),
                     "idle non-coordinator worker ({stale_worker_secs}s > 60s) must be evicted"
+                );
+                let past_default_now = base + default_ttl + Duration::from_secs(1);
+                let evicted_past_default = select_warm_pool_evictions(
+                    &stale_entries,
+                    &incoming,
+                    past_default_now,
+                    4,
+                    default_ttl,
+                );
+                prop_assert!(
+                    evicted_past_default
+                        .iter()
+                        .any(|(_, m)| m.as_str() == "stale-builder"),
+                    "idle non-coordinator worker past default TTL ({default_ttl:?}) must be evicted"
                 );
                 Ok(())
             },

@@ -53,7 +53,7 @@ mod broker_watchdog;
 pub use broker_cleanup::{
     RunCleanup, StagedCacheDirs, WORKER_BRANCHES_META_KEY, async_trash_offloads_total,
     drain_async_trash_cleanups, parse_worker_branches, pending_async_trash_cleanups,
-    stage_heavy_cache_dirs,
+    stage_heavy_cache_dirs, worktree_trash_root,
 };
 pub use broker_escalation::{DesignCheckAnswer, EscalationRequest};
 pub use broker_gates::LegacyPddVerificationArgs;

@@ -43,10 +43,44 @@ impl StagedCacheDirs {
     }
 }
 
+/// Fixed per-repo trash root under the repository's `.git` common directory where staged worktree
+/// cache directories are renamed for asynchronous unlinking and crash-recovery sweeping.
+pub fn worktree_trash_root(repo: &Path) -> PathBuf {
+    let dot_git = repo.join(".git");
+    if dot_git.is_dir() {
+        return dot_git.join("swarm-trash");
+    }
+    // Linked worktree (e.g., `run-root`): `.git` is a file containing `gitdir: <path>`.
+    if let Ok(raw) = std::fs::read_to_string(&dot_git)
+        && let Some(gitdir_raw) = raw.lines().find_map(|l| l.strip_prefix("gitdir:"))
+    {
+        let gitdir_trimmed = gitdir_raw.trim();
+        let gitdir = if Path::new(gitdir_trimmed).is_absolute() {
+            PathBuf::from(gitdir_trimmed)
+        } else {
+            repo.join(gitdir_trimmed)
+        };
+        if let Ok(common_raw) = std::fs::read_to_string(gitdir.join("commondir")) {
+            let common_trimmed = common_raw.trim();
+            if !common_trimmed.is_empty() {
+                let common = if Path::new(common_trimmed).is_absolute() {
+                    PathBuf::from(common_trimmed)
+                } else {
+                    gitdir.join(common_trimmed)
+                };
+                return common.join("swarm-trash");
+            }
+        }
+        return gitdir.join("swarm-trash");
+    }
+    dot_git.join("swarm-trash")
+}
+
 /// Moves git-ignored, non-symlink heavy cache/build directories (`target`, `.build`,
 /// `ios/.build`, `node_modules`, `.venv`, `.next/cache`, `.turbo`) out of `worktree` via O(1)
-/// `fs::rename` into a temporary trash directory on the same filesystem so `git worktree remove`
-/// completes without synchronously unlinking tens of thousands of build files.
+/// `fs::rename` into [`worktree_trash_root`] on the same filesystem so `git worktree remove`
+/// completes without synchronously unlinking tens of thousands of build files. Also sweeps any
+/// orphaned trash entries left behind in [`worktree_trash_root`] from a prior crashed process.
 pub fn stage_heavy_cache_dirs(_repo: &Path, _worktree: &Path) -> StagedCacheDirs {
     StagedCacheDirs::default()
 }
