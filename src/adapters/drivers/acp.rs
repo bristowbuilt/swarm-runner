@@ -838,6 +838,85 @@ impl<'a> ReadOpts<'a> {
     }
 }
 
+/// Maximum consecutive pure status-poll tool calls (`manage_task` / `swarm_wait`)
+/// that emit activity heartbeats before further consecutive poll frames (including
+/// interleaved `agent_thought_chunk`s) are suppressed until real forward progress
+/// resets the streak. Must remain `>= 1` so isolated polls between legitimate work
+/// still emit heartbeats.
+const MAX_CONSECUTIVE_POLL_HEARTBEATS: usize = 3;
+
+/// Returns `true` when an ACP tool title represents a pure status-poll call
+/// (`manage_task` or `swarm_wait`, optionally prefixed with `Run ` or `mcp_<server>_`).
+fn is_poll_tool_title(title: &str) -> bool {
+    let trimmed = title.trim().to_ascii_lowercase();
+    let without_run = trimmed
+        .strip_prefix("run ")
+        .unwrap_or(&trimmed)
+        .trim_start();
+    let token = without_run.split_whitespace().next().unwrap_or("");
+    matches!(token, "manage_task" | "swarm_wait")
+        || token.ends_with("_manage_task")
+        || token.ends_with("_swarm_wait")
+}
+
+/// Caps consecutive pure status-poll heartbeats in a single ACP turn while preserving
+/// isolated polls between legitimate work and resetting cleanly on forward progress.
+#[derive(Debug, Default)]
+struct PollHeartbeatLimiter {
+    consecutive_polls: usize,
+    last_poll_call_id: Option<String>,
+}
+
+impl PollHeartbeatLimiter {
+    fn reset(&mut self) {
+        self.consecutive_polls = 0;
+        self.last_poll_call_id = None;
+    }
+
+    fn record_forward_progress(&mut self) {
+        self.reset();
+    }
+
+    fn should_emit_update(&mut self, msg: &Value) -> bool {
+        let Some(update) = msg.pointer("/params/update") else {
+            return true;
+        };
+        let Some(kind) = update.get("sessionUpdate").and_then(Value::as_str) else {
+            return true;
+        };
+        match kind {
+            "tool_call" | "tool_call_update" => {
+                let title = update.get("title").and_then(Value::as_str);
+                let call_id = update.get("toolCallId").and_then(Value::as_str);
+                let is_poll = title.is_some_and(is_poll_tool_title)
+                    || (title.is_none()
+                        && call_id.is_some()
+                        && call_id == self.last_poll_call_id.as_deref());
+                if !is_poll {
+                    self.reset();
+                    return true;
+                }
+                let same_poll_call = match (call_id, self.last_poll_call_id.as_deref()) {
+                    (Some(id), Some(prev)) => id == prev,
+                    (None, _) => kind == "tool_call_update" && self.consecutive_polls > 0,
+                    _ => false,
+                };
+                if !same_poll_call {
+                    self.consecutive_polls = self.consecutive_polls.saturating_add(1);
+                    self.last_poll_call_id = call_id.map(ToOwned::to_owned);
+                }
+                self.consecutive_polls <= MAX_CONSECUTIVE_POLL_HEARTBEATS
+            }
+            "agent_thought_chunk" => self.consecutive_polls < MAX_CONSECUTIVE_POLL_HEARTBEATS,
+            "agent_message_chunk" => {
+                self.reset();
+                true
+            }
+            _ => true,
+        }
+    }
+}
+
 /// Reads ACP stdout lines until the response matching `target_id` arrives, handling
 /// `session/request_permission` (enforcing read-only mode when set) and streaming
 /// `session/update` activity deltas live.
@@ -847,6 +926,7 @@ pub(super) async fn read_until_id(
     target_id: u64,
     mut opts: ReadOpts<'_>,
 ) -> Result<Value, ProviderError> {
+    let mut poll_limiter = PollHeartbeatLimiter::default();
     while let Ok(Some(line)) = lines.next_line().await {
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -863,18 +943,20 @@ pub(super) async fn read_until_id(
                 if let Some(buf) = opts.collected_text.as_deref_mut() {
                     buf.push_str(text);
                 }
-                if let Some(tx) = opts.activity_tx {
-                    if !text.is_empty() {
+                if !text.is_empty() {
+                    poll_limiter.record_forward_progress();
+                    if let Some(tx) = opts.activity_tx {
                         let _ = tx.send(ActivityEvent {
                             kind: "text_delta".to_owned(),
                             summary: text.to_owned(),
                         });
                     }
                 }
-            } else if let Some(tx) = opts.activity_tx {
-                if let Some(ev) = extract_acp_activity(&msg) {
-                    let _ = tx.send(ev);
-                }
+            } else if poll_limiter.should_emit_update(&msg)
+                && let Some(tx) = opts.activity_tx
+                && let Some(ev) = extract_acp_activity(&msg)
+            {
+                let _ = tx.send(ev);
             }
             continue;
         }
@@ -1278,6 +1360,37 @@ mod tests {
             "omp"
         );
         assert_eq!(acp_binary_label(&[]), "antigravity-acp");
+    }
+
+    #[test]
+    fn poll_tool_title_matching_identifies_manage_task_and_swarm_wait_only() {
+        for poll in [
+            "manage_task",
+            "Run manage_task",
+            "mcp_swarm_manage_task",
+            "swarm_wait",
+            "Run mcp_swarm_swarm_wait",
+            "mcp_swarm_swarm_wait",
+            "Run mcp_swarm_swarm_wait (Swarm MCP Server)",
+        ] {
+            assert!(
+                super::is_poll_tool_title(poll),
+                "expected poll title: {poll}"
+            );
+        }
+        for work in [
+            "edit_file",
+            "write_file",
+            "read_file",
+            "Run mcp_swarm_run_check",
+            "Run mcp_swarm_post_message",
+            "File manage_task.rs",
+        ] {
+            assert!(
+                !super::is_poll_tool_title(work),
+                "unexpected poll title match: {work}"
+            );
+        }
     }
 
     #[test]

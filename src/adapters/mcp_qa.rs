@@ -334,6 +334,21 @@ fn parse_job_id(args: &Value) -> Result<Option<String>, String> {
     }
 }
 
+fn parse_spec_id(args: &Value) -> Result<Option<String>, String> {
+    match args.get("spec_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                Err("invalid empty 'spec_id'".to_owned())
+            } else {
+                Ok(Some(trimmed.to_owned()))
+            }
+        }
+        Some(_) => Err("'spec_id' must be a string".to_owned()),
+    }
+}
+
 fn format_check_outcome(raw: CheckJobOutcome) -> Result<Value, String> {
     let report = raw.map_err(|e| e.to_string())?;
     if let Some(step) = report
@@ -373,6 +388,7 @@ struct RunCheckArgs {
     mode: CheckMode,
     target_member: Option<MemberName>,
     force: bool,
+    spec_id: Option<String>,
 }
 
 fn parse_run_check_args(args: &Value) -> Result<RunCheckArgs, String> {
@@ -395,13 +411,62 @@ fn parse_run_check_args(args: &Value) -> Result<RunCheckArgs, String> {
         _ => None,
     };
     let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
+    let spec_id = parse_spec_id(args)?;
     Ok(RunCheckArgs {
         base_sha,
         run_jigs,
         mode,
         target_member,
         force,
+        spec_id,
     })
+}
+
+async fn handle_targeted_spec_check(
+    broker: &Arc<SwarmBroker>,
+    actor: &MemberName,
+    spec_id: String,
+    target_member: Option<MemberName>,
+    force: bool,
+    wait_secs: u64,
+) -> Result<Value, String> {
+    let preflight_broker = Arc::clone(broker);
+    let preflight_actor = actor.clone();
+    let plan = tokio::task::spawn_blocking(move || {
+        preflight_broker.prepare_spec_check_plan(
+            &preflight_actor,
+            &spec_id,
+            target_member.as_ref(),
+            force,
+        )
+    })
+    .await
+    .map_err(|err| format!("spec check preflight task failed: {err}"))?
+    .map_err(|err| err.to_string())?;
+
+    match broker.check_jobs().join_or_start(
+        actor,
+        plan.effective_member.clone(),
+        plan.join_key.as_deref(),
+    )? {
+        CheckJobClaim::Joined {
+            job_id,
+            started_at,
+            waiter,
+        } => await_check_job(&job_id, started_at, waiter, wait_secs).await,
+        CheckJobClaim::Started {
+            job_id,
+            started_at,
+            waiter,
+            guard,
+        } => {
+            let bg_broker = Arc::clone(broker);
+            tokio::task::spawn_blocking(move || {
+                bg_broker.execute_spec_check_plan_with_guard(&plan, guard);
+            });
+            await_check_job(&job_id, started_at, waiter, wait_secs).await
+        }
+    }
 }
 
 pub(super) async fn handle_run_check(
@@ -429,6 +494,17 @@ pub(super) async fn handle_run_check(
     }
 
     let parsed = parse_run_check_args(args)?;
+    if let Some(spec_id) = parsed.spec_id {
+        return handle_targeted_spec_check(
+            broker,
+            actor,
+            spec_id,
+            parsed.target_member,
+            parsed.force,
+            wait_secs,
+        )
+        .await;
+    }
     let preflight_broker = Arc::clone(broker);
     let preflight_actor = actor.clone();
     let preflight_base = parsed.base_sha.clone();
@@ -484,7 +560,7 @@ pub(super) async fn handle_run_check(
 pub(super) fn run_check_tool_descriptor() -> Value {
     json!({
         "name": "run_check",
-        "description": "Run native static checks (ratchet, anti-deferral, layer boundaries, intra-layer modularity, manifest purity, blast-radius/dead-export/contracts, owned_paths fence, locked PDD specs) + active jigs. Supports mode 'fast' (rapid iteration checks) or 'full' (default; mandatory for [done] completion gate). Clean commits that already passed 'full' return an instant cached pass unless force=true. Long checks return an `in_progress` checkpoint after `wait_secs` (default 90, clamped 1..=120) with a `job_id` that you can pass back to continue waiting without restarting the check.",
+        "description": "Run native static checks (ratchet, anti-deferral, layer boundaries, intra-layer modularity, manifest purity, blast-radius/dead-export/contracts, owned_paths fence, locked PDD specs) + active jigs, or pass `spec_id` to run only a locked PDD spec's build/test commands for fast builder iteration (never records independent verifier or completion-gate proofs). Supports mode 'fast' (rapid iteration checks) or 'full' (default; mandatory for [done] completion gate). Clean commits that already passed 'full' return an instant cached pass unless force=true. Long checks return an `in_progress` checkpoint after `wait_secs` (default 90, clamped 1..=120) with a `job_id` that you can pass back to continue waiting without restarting the check.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -499,6 +575,10 @@ pub(super) fn run_check_tool_descriptor() -> Value {
                 "force": {
                     "type": "boolean",
                     "description": "Bypass clean-commit full-check cache and re-execute all checks from scratch."
+                },
+                "spec_id": {
+                    "type": "string",
+                    "description": "Optional locked PDD spec_id to run only that spec's build_command and test_command via bounded-wait CheckJobRegistry (works on dirty or clean worktrees, skips unrelated repo jigs, and never records independent SpecTests or FullCheck completion-gate proofs)."
                 },
                 "job_id": {
                     "type": "string",
@@ -518,7 +598,7 @@ pub(super) fn run_check_tool_descriptor() -> Value {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "unit tests")]
 mod tests {
-    use super::parse_wait_secs;
+    use super::{parse_spec_id, parse_wait_secs};
     use serde_json::json;
 
     #[test]
@@ -530,6 +610,18 @@ mod tests {
         assert_eq!(parse_wait_secs(&json!({ "wait_secs": 45 })).unwrap(), 45);
         assert_eq!(parse_wait_secs(&json!({ "wait_secs": 999 })).unwrap(), 120);
         assert!(parse_wait_secs(&json!({ "wait_secs": "fast" })).is_err());
+    }
+
+    #[test]
+    fn parse_spec_id_trims_and_rejects_empty_or_non_string() {
+        assert_eq!(parse_spec_id(&json!({})).unwrap(), None);
+        assert_eq!(parse_spec_id(&json!({ "spec_id": null })).unwrap(), None);
+        assert_eq!(
+            parse_spec_id(&json!({ "spec_id": "  spec-t2  " })).unwrap(),
+            Some("spec-t2".to_owned())
+        );
+        assert!(parse_spec_id(&json!({ "spec_id": "   " })).is_err());
+        assert!(parse_spec_id(&json!({ "spec_id": 42 })).is_err());
     }
 }
 

@@ -7,17 +7,19 @@ use crate::adapters::broker::{BrokerError, SwarmBroker};
 use crate::adapters::check_jobs::{CheckJobClaim, CheckJobError, CheckJobGuard};
 use crate::adapters::git;
 use crate::adapters::jigs::{
-    CheckStatus, CheckSuiteReport, JigExecutionPlan, JigStepReport, OwnershipFence,
-    StaticCheckPhase, finalize_check_suite_report, prepare_jig_execution_plan, run_planned_jigs,
-    run_static_check_phase,
+    CHECK_TIMED_OUT_EXIT, CheckStatus, CheckSuiteReport, JigExecutionPlan, JigStepReport,
+    OwnershipFence, StaticCheckPhase, check_timeout, finalize_check_suite_report,
+    prepare_jig_execution_plan, run_planned_jigs, run_shell_within_limit, run_static_check_phase,
 };
 use crate::core::check_cache::{
     cached_jig_base_compatible, can_read_jig_cache, can_write_jig_cache, jig_cache_key,
-    should_short_circuit_jigs,
+    should_short_circuit_jigs, spec_test_command_signature,
 };
 use crate::core::check_mode::CheckMode;
-use crate::core::checks::normalize_rel_path;
-use crate::core::completion::{ProofDetail, ProofKind, ProofRecord};
+use crate::core::checks::{BlastRadiusFootprint, normalize_rel_path};
+use crate::core::completion::{
+    ProofDetail, ProofKind, ProofRecord, SpecCommandOutcome, classify_command_outcome,
+};
 use crate::core::error::CoreError;
 use crate::core::pdd::PddSpec;
 use crate::core::policy::{authorize_add_owned_paths, validate_owned_paths};
@@ -67,6 +69,15 @@ pub(crate) struct CheckPlan {
     force: bool,
     static_phase: StaticCheckPhase,
     jig_phase: JigPhasePlan,
+}
+
+/// Prepared targeted locked-spec check plan for bounded-wait builder iteration via
+/// [`CheckJobRegistry`](crate::adapters::check_jobs::CheckJobRegistry).
+pub(crate) struct SpecCheckPlan {
+    pub(crate) effective_member: MemberName,
+    target_dir: PathBuf,
+    spec: PddSpec,
+    pub(crate) join_key: Option<String>,
 }
 
 impl SwarmBroker {
@@ -265,6 +276,98 @@ impl SwarmBroker {
         guard: CheckJobGuard,
     ) -> Result<CheckSuiteReport, BrokerError> {
         self.execute_check_plan_inner(actor, plan, Some(guard))
+    }
+
+    /// Validates caller permissions and target locked PDD spec, resolves the target member's
+    /// workspace (working on both dirty and clean worktrees), and computes a spec-scoped
+    /// dedup `join_key` on clean commits strictly isolated from full/fast check join keys.
+    pub(crate) fn prepare_spec_check_plan(
+        &self,
+        actor: &MemberName,
+        spec_id: &str,
+        target_member: Option<&MemberName>,
+        force: bool,
+    ) -> Result<SpecCheckPlan, BrokerError> {
+        self.refuse_scout(
+            actor,
+            "run_check",
+            "a scout is read-only and cannot run or record checks; report what you found with write_notes",
+        )?;
+        let effective_member = target_member.unwrap_or(actor).clone();
+        let (target_dir, spec) = {
+            let guard = self.lock_store()?;
+            authorize_cross_member_check(&guard, actor, &effective_member)?;
+            let member_rec =
+                guard
+                    .get_member(&effective_member)?
+                    .ok_or_else(|| CoreError::MemberNotFound {
+                        name: effective_member.clone(),
+                    })?;
+            let spec = guard
+                .get_pdd_spec(spec_id)?
+                .ok_or_else(|| CoreError::PddSpecNotFound {
+                    spec_id: spec_id.to_owned(),
+                })?;
+            if !spec.is_locked() {
+                return Err(BrokerError::Core(CoreError::InvalidConfig(format!(
+                    "PDD spec '{}' must be locked before running targeted spec checks",
+                    spec.spec_id
+                ))));
+            }
+            let target = PathBuf::from(&member_rec.workspace_path);
+            let target_dir = if target.is_dir() {
+                target
+            } else {
+                self.repo_root().to_path_buf()
+            };
+            (target_dir, spec)
+        };
+
+        let commit = self.clean_commit(&target_dir);
+        let join_key = if force {
+            None
+        } else if let Some(commit_sha) = commit.as_deref() {
+            let cmd_sig = spec_test_command_signature(
+                spec.build_command.as_deref(),
+                spec.test_command.as_deref(),
+            );
+            Some(serde_json::to_string(&(
+                "spec_check",
+                &target_dir,
+                commit_sha,
+                &spec.spec_id,
+                cmd_sig,
+            ))?)
+        } else {
+            None
+        };
+
+        Ok(SpecCheckPlan {
+            effective_member,
+            target_dir,
+            spec,
+            join_key,
+        })
+    }
+
+    /// Executes a locked PDD spec's `build_command` and `test_command` in `plan.target_dir`
+    /// under `guard`, returning a structured [`CheckSuiteReport`].
+    ///
+    /// Security invariant: targeted `run_check{spec_id}` NEVER records any proof in
+    /// `VerificationLedger` (`SpecTests`, `ReviewSignOff`, or `FullCheck`) and NEVER reads or
+    /// writes the full-check jig cache or the independent verifier `spec_tests` cache.
+    pub(crate) fn execute_spec_check_plan_with_guard(
+        &self,
+        plan: &SpecCheckPlan,
+        guard: CheckJobGuard,
+    ) {
+        let report = run_targeted_spec_commands(
+            &plan.spec,
+            &plan.target_dir,
+            &self.project_config().cache,
+            check_timeout(),
+        );
+        guard.complete(Ok(report));
     }
 
     fn complete_from_cached_jig_pass(
@@ -730,6 +833,128 @@ impl SwarmBroker {
             self.repo_root().to_path_buf()
         };
         Ok((target, member_rec.owned_paths, worker_base.or(run_base)))
+    }
+}
+
+/// Maximum bytes of combined stdout/stderr retained per targeted spec command step.
+const SPEC_CHECK_OUTPUT_TAIL_BYTES: usize = 8192;
+
+fn tail_spec_output(stdout: &[u8], stderr: &[u8]) -> String {
+    let mut text = String::from_utf8_lossy(stdout).into_owned();
+    let err = String::from_utf8_lossy(stderr);
+    if !text.is_empty() && !text.ends_with('\n') && !err.is_empty() {
+        text.push('\n');
+    }
+    text.push_str(&err);
+    let mut start = text.len().saturating_sub(SPEC_CHECK_OUTPUT_TAIL_BYTES);
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    text[start..].trim().to_owned()
+}
+
+fn run_one_spec_step(
+    step_name: String,
+    command: &str,
+    workspace: &Path,
+    cache: &crate::adapters::config::CacheConfig,
+    limit: Option<std::time::Duration>,
+) -> JigStepReport {
+    let start = std::time::Instant::now();
+    let duration_ms = || u64::try_from(start.elapsed().as_millis()).ok();
+    match run_shell_within_limit(command, workspace, cache, limit) {
+        Err(err) => JigStepReport::from_jig_launch_error(
+            step_name,
+            workspace,
+            err.kind(),
+            &format!("command could not run (`{command}`): {err}"),
+        ),
+        Ok(None) => JigStepReport {
+            name: step_name,
+            status: CheckStatus::CodeFailure,
+            exit_code: CHECK_TIMED_OUT_EXIT,
+            output: format!(
+                "check timed out after {}s and was killed (SWARM_CHECK_TIMEOUT_SECS)",
+                limit.unwrap_or_default().as_secs()
+            ),
+            duration_ms: duration_ms(),
+        },
+        Ok(Some(out)) => {
+            let tail = tail_spec_output(&out.stdout, &out.stderr);
+            let exit_code = out.status.code().unwrap_or(1);
+            let status = match classify_command_outcome(out.status.code(), &tail) {
+                SpecCommandOutcome::Passed => CheckStatus::Pass,
+                SpecCommandOutcome::CommandNotRunnable { .. } => CheckStatus::MissingTool,
+                SpecCommandOutcome::TestFailed => CheckStatus::CodeFailure,
+            };
+            JigStepReport {
+                name: step_name,
+                status,
+                exit_code,
+                output: tail,
+                duration_ms: duration_ms(),
+            }
+        }
+    }
+}
+
+fn run_targeted_spec_commands(
+    spec: &PddSpec,
+    workspace: &Path,
+    cache: &crate::adapters::config::CacheConfig,
+    limit: Option<std::time::Duration>,
+) -> CheckSuiteReport {
+    let mut steps = Vec::new();
+
+    if let Some(build_cmd) = spec.build_command.as_deref() {
+        let step = run_one_spec_step(
+            format!("spec:{}:build", spec.spec_id),
+            build_cmd,
+            workspace,
+            cache,
+            limit,
+        );
+        let passed = step.status == CheckStatus::Pass;
+        let failed_status = step.status;
+        steps.push(step);
+        if !passed {
+            return CheckSuiteReport {
+                status: failed_status,
+                mode: CheckMode::Fast,
+                static_findings: Vec::new(),
+                locked_spec_violations: Vec::new(),
+                jig_steps: steps,
+                blast_radius: BlastRadiusFootprint::default(),
+            };
+        }
+    }
+
+    if let Some(test_cmd) = spec.test_command.as_deref() {
+        let step = run_one_spec_step(
+            format!("spec:{}:test", spec.spec_id),
+            test_cmd,
+            workspace,
+            cache,
+            limit,
+        );
+        steps.push(step);
+    }
+
+    let status = if steps.iter().any(|s| s.status == CheckStatus::MissingTool) {
+        CheckStatus::MissingTool
+    } else if steps.iter().any(|s| s.status == CheckStatus::CodeFailure) {
+        CheckStatus::CodeFailure
+    } else {
+        CheckStatus::Pass
+    };
+
+    CheckSuiteReport {
+        status,
+        mode: CheckMode::Fast,
+        static_findings: Vec::new(),
+        locked_spec_violations: Vec::new(),
+        jig_steps: steps,
+        blast_radius: BlastRadiusFootprint::default(),
     }
 }
 
