@@ -11,6 +11,7 @@ use crate::adapters::broker::{AddedWorker, BrokerError, BrokerEvent, SwarmBroker
 use crate::adapters::drivers::TurnExecutor;
 use crate::adapters::mcp::build_mcp_router;
 use crate::core::board::{BoardPost, SpawnFailureSnapshot};
+use crate::core::jev::{DeterministicDiffTriggers, LaunchOverrides};
 use crate::core::packs::{compose_coordinator_kickoff_prompt, compose_worker_first_message};
 use crate::core::types::{MemberName, MemberState, ProofTier, RoleId, Seq};
 
@@ -89,6 +90,20 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
     }
 
     pub async fn run(&self, opts: RunOptions) -> Result<RunSummary, BrokerError> {
+        let overrides = LaunchOverrides {
+            proof_tier: opts.proof_tier_override,
+            ..LaunchOverrides::default()
+        };
+        self.run_with_overrides(opts, overrides).await
+    }
+
+    /// Launches a standalone swarm run with explicit [`LaunchOverrides`] (CLI flags / brief overrides)
+    /// resolved against `.swarm.toml` and `t=0` Jev classification.
+    pub async fn run_with_overrides(
+        &self,
+        opts: RunOptions,
+        mut explicit_overrides: LaunchOverrides,
+    ) -> Result<RunSummary, BrokerError> {
         let abs_target = crate::adapters::platform::canonicalize(&opts.target)
             .unwrap_or_else(|_| opts.target.clone());
         let project_cfg =
@@ -112,10 +127,17 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
                 .map_or_else(|_| opts.run_dir.clone(), |cwd| cwd.join(&opts.run_dir))
         };
         let (broker, coord_token) = SwarmBroker::open(abs_target.clone(), abs_run_dir)?;
-        if let Some(tier) = opts.proof_tier_override {
-            broker.set_proof_tier(tier)?;
-        }
         let _ = broker.set_goal(&opts.goal);
+        explicit_overrides.proof_tier = explicit_overrides.proof_tier.or(opts.proof_tier_override);
+        let hub_home = crate::adapters::config::default_hub_home();
+        let _ = crate::adapters::jev::classify_and_apply_launch(
+            &broker,
+            &hub_home,
+            &opts.goal,
+            &explicit_overrides,
+            &DeterministicDiffTriggers::default(),
+        )
+        .await?;
         let broker = Arc::new(broker);
 
         let app = build_mcp_router(Arc::clone(&broker));

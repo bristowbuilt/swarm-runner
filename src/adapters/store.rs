@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 use crate::core::board::{BoardPost, MemberRecord};
 use crate::core::error::CoreError;
+use crate::core::jev::JevDecisionReceipt;
 use crate::core::mentions::parse_post_signals;
 use crate::core::pdd::PddSpec;
 use crate::core::types::{
@@ -100,6 +101,12 @@ impl BoardStore {
             CREATE TABLE IF NOT EXISTS pdd_specs (
                 spec_id TEXT PRIMARY KEY,
                 spec_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS jev_receipts (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                receipt_id TEXT NOT NULL,
+                phase TEXT NOT NULL,
+                receipt_json TEXT NOT NULL
             );",
         )?;
 
@@ -599,5 +606,27 @@ impl BoardStore {
             .conn
             .execute("DELETE FROM pdd_specs WHERE spec_id = ?1", params![spec_id])?;
         Ok(rows > 0)
+    }
+
+    pub fn append_jev_receipt(&self, receipt: &JevDecisionReceipt) -> Result<(), StoreError> {
+        let json = serde_json::to_string(receipt)?;
+        let phase = serde_json::to_string(&receipt.phase)?;
+        self.conn.execute(
+            "INSERT INTO jev_receipts (receipt_id, phase, receipt_json) VALUES (?1, ?2, ?3)",
+            params![&receipt.id, phase, json],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_jev_receipts(&self) -> Result<Vec<JevDecisionReceipt>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT receipt_json FROM jev_receipts ORDER BY seq ASC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(serde_json::from_str(&row?)?);
+        }
+        Ok(out)
     }
 }

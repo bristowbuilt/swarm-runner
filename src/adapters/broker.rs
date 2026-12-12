@@ -204,6 +204,7 @@ pub struct SwarmBroker {
     check_jobs: Arc<CheckJobRegistry>,
     repo_root: PathBuf,
     run_dir: PathBuf,
+    hub_home: Option<PathBuf>,
     project_config: ProjectConfig,
     models_config: ModelsConfig,
     packs: PacksLoader,
@@ -222,7 +223,9 @@ impl SwarmBroker {
     ) -> Result<(Self, String), BrokerError> {
         let (models_config, _source) =
             resolve_effective_models_config_blocking(Some(&repo_root), hub_home)?;
-        Self::open_with_models_config(repo_root, run_dir, models_config)
+        let (mut broker, tok) = Self::open_with_models_config(repo_root, run_dir, models_config)?;
+        broker.hub_home = Some(hub_home.to_path_buf());
+        Ok((broker, tok))
     }
 
     pub fn open_with_models_config(
@@ -290,6 +293,7 @@ impl SwarmBroker {
                 check_jobs: Arc::new(CheckJobRegistry::new()),
                 repo_root,
                 run_dir,
+                hub_home: None,
                 project_config,
                 models_config,
                 packs,
@@ -313,7 +317,10 @@ impl SwarmBroker {
     ) -> Result<(Self, String), BrokerError> {
         let (models_config, _source) =
             resolve_effective_models_config_blocking(Some(&repo_root), hub_home)?;
-        Self::open_in_memory_with_models_config(repo_root, run_dir, models_config)
+        let (mut broker, tok) =
+            Self::open_in_memory_with_models_config(repo_root, run_dir, models_config)?;
+        broker.hub_home = Some(hub_home.to_path_buf());
+        Ok((broker, tok))
     }
 
     pub fn open_in_memory_with_models_config(
@@ -366,6 +373,7 @@ impl SwarmBroker {
                 check_jobs: Arc::new(CheckJobRegistry::new()),
                 repo_root,
                 run_dir,
+                hub_home: None,
                 project_config,
                 models_config,
                 packs,
@@ -663,7 +671,44 @@ impl SwarmBroker {
         _lifecycle_guard: &MutexGuard<'_, ()>,
     ) -> Result<SwarmPlan, BrokerError> {
         authorize_set_plan(actor)?;
-        let bytes = serde_json::to_vec_pretty(&plan)?;
+        let mut plan_value = serde_json::to_value(&plan)?;
+        if let Some(jev_summary) = self.jev_status_summary()?
+            && let Some(obj) = plan_value.as_object_mut()
+        {
+            obj.insert("jev".to_owned(), serde_json::to_value(&jev_summary)?);
+        }
+        let bytes = serde_json::to_vec_pretty(&plan_value)?;
+        self.write_plan_json_bytes(&bytes)?;
+        let _ = self.events.send(BrokerEvent::PlanUpdated(plan.clone()));
+        Ok(plan)
+    }
+
+    /// Best-effort atomic refresh of the `"jev"` section in an already-written `plan.json` when
+    /// new Jev receipts are appended mid-run (e.g. `t=spec` after initial `plan.json` creation).
+    pub(crate) fn refresh_plan_json_jev_if_present(&self) -> Result<(), BrokerError> {
+        let final_path = self.run_dir.join("plan.json");
+        if !final_path.is_file() {
+            return Ok(());
+        }
+        let _guard = self.lock_batch_lifecycle()?;
+        let Some(jev_summary) = self.jev_status_summary()? else {
+            return Ok(());
+        };
+        let Ok(raw) = std::fs::read(&final_path) else {
+            return Ok(());
+        };
+        let Ok(mut val) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+            return Ok(());
+        };
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("jev".to_owned(), serde_json::to_value(&jev_summary)?);
+            let bytes = serde_json::to_vec_pretty(&val)?;
+            self.write_plan_json_bytes(&bytes)?;
+        }
+        Ok(())
+    }
+
+    fn write_plan_json_bytes(&self, bytes: &[u8]) -> Result<(), BrokerError> {
         std::fs::create_dir_all(&self.run_dir)?;
         let tmp_path = self
             .run_dir
@@ -674,8 +719,7 @@ impl SwarmBroker {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(BrokerError::Io(err));
         }
-        let _ = self.events.send(BrokerEvent::PlanUpdated(plan.clone()));
-        Ok(plan)
+        Ok(())
     }
 
     pub fn create_channel(
@@ -1515,7 +1559,7 @@ impl SwarmBroker {
             )));
         }
         let guard = self.lock_store()?;
-        guard.atomically(|store| {
+        let spec = guard.atomically(|store| {
             // A caller may ask for a stricter tier than the run's, never a looser one: a spec at
             // tier `none` locks with no approval.
             let run_tier = store.get_proof_tier()?;
@@ -1569,7 +1613,20 @@ impl SwarmBroker {
                 store.delete_pdd_spec(old_id)?;
             }
             Ok(spec)
-        })
+        })?;
+        drop(guard);
+        if spec.tier.requires_pdd()
+            && let Some(hub_home) = &self.hub_home
+        {
+            let _ = crate::adapters::jev::classify_and_record_spec_fault_matrix_blocking(
+                self,
+                hub_home,
+                &spec.spec_id,
+                &spec.invariants_summary,
+                &spec.locked_paths,
+            );
+        }
+        Ok(spec)
     }
 
     pub fn withdraw_pdd_spec(

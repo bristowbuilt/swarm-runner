@@ -290,11 +290,21 @@ fn prepare_campaign_broker(
     let workflow_mode = campaign.workflow_mode();
     let (broker, coord_token) =
         SwarmBroker::open_for_hub(broker_repo_root, run_dir.to_path_buf(), hub_home)?;
-    broker.set_proof_tier(campaign.proof_tier)?;
-    broker.set_workflow_mode(workflow_mode)?;
-    if briefs.iter().any(|b| b.benchmark_required) {
-        broker.set_benchmark_required(true)?;
-    }
+    let explicit_overrides = crate::core::jev::LaunchOverrides {
+        proof_tier: Some(campaign.proof_tier),
+        workflow_mode: Some(workflow_mode),
+        benchmark: briefs.iter().any(|b| b.benchmark_required).then_some(true),
+        ..crate::core::jev::LaunchOverrides::default()
+    };
+    let resolved_launch = crate::adapters::jev::classify_and_apply_launch_blocking(
+        &broker,
+        hub_home,
+        &campaign.composed_goal,
+        &explicit_overrides,
+        &crate::core::jev::DeterministicDiffTriggers::default(),
+    )?;
+    let effective_proof_tier = resolved_launch.proof_tier;
+    let effective_workflow_mode = resolved_launch.workflow_mode;
     let coordinator = MemberName::coordinator();
     broker.set_title(&coordinator, &campaign.title)?;
     for ticket in &campaign.tickets {
@@ -316,8 +326,8 @@ fn prepare_campaign_broker(
         title: campaign.title.clone(),
         goal: effective_goal,
         run_dir: run_dir.to_string_lossy().into_owned(),
-        proof_tier: campaign.proof_tier,
-        workflow_mode,
+        proof_tier: effective_proof_tier,
+        workflow_mode: effective_workflow_mode,
         status: "running".to_owned(),
         started_at_utc,
         finished_at_utc: None,

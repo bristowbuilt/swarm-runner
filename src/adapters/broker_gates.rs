@@ -40,6 +40,8 @@ const LEDGER_META_KEY: &str = "verification_ledger";
 const TICKETS_META_KEY: &str = "tickets";
 const WORKFLOW_MODE_META_KEY: &str = "workflow_mode";
 const BENCHMARK_REQUIRED_META_KEY: &str = "benchmark_required";
+const JEV_LAUNCH_PLAN_META_KEY: &str = "jev_launch_plan";
+const JEV_DISABLED_META_KEY: &str = "jev_disabled";
 
 /// Legacy `pdd{action:"record_verification"}` shim arguments mapped onto Verification v2 proofs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -176,20 +178,83 @@ impl SwarmBroker {
         }
     }
 
-    /// Appends a Jev decision receipt to `run.db` (persisted across broker reopen).
+    /// Appends a Jev decision receipt to `run.db` (persisted across broker reopen) and refreshes
+    /// `plan.json` if it already exists on disk.
     pub fn append_jev_receipt(
         &self,
         receipt: &crate::core::jev::JevDecisionReceipt,
     ) -> Result<(), BrokerError> {
-        let _ = receipt;
-        todo!("persist JevDecisionReceipt into run.db")
+        {
+            let guard = self.lock_store()?;
+            guard.append_jev_receipt(receipt)?;
+        }
+        let _ = self.refresh_plan_json_jev_if_present();
+        Ok(())
     }
 
     /// Returns all persisted Jev decision receipts from `run.db` in insertion order.
     pub fn get_jev_receipts(
         &self,
     ) -> Result<Vec<crate::core::jev::JevDecisionReceipt>, BrokerError> {
-        todo!("load JevDecisionReceipt rows from run.db")
+        let guard = self.lock_store()?;
+        Ok(guard.list_jev_receipts()?)
+    }
+
+    /// Persists the resolved `t=0` Jev launch plan into `run.db`.
+    pub fn set_jev_launch_plan(
+        &self,
+        plan: &crate::core::jev::ResolvedLaunchPlan,
+    ) -> Result<(), BrokerError> {
+        let encoded = serde_json::to_string(plan)?;
+        let guard = self.lock_store()?;
+        guard.set_meta(JEV_LAUNCH_PLAN_META_KEY, &encoded)?;
+        Ok(())
+    }
+
+    /// Loads the persisted `t=0` Jev launch plan from `run.db`, if present.
+    pub fn get_jev_launch_plan(
+        &self,
+    ) -> Result<Option<crate::core::jev::ResolvedLaunchPlan>, BrokerError> {
+        let guard = self.lock_store()?;
+        match guard.get_meta(JEV_LAUNCH_PLAN_META_KEY)? {
+            Some(raw) => Ok(serde_json::from_str(&raw).ok()),
+            None => Ok(None),
+        }
+    }
+
+    /// Records whether Jev classification was explicitly disabled for this run (`--no-jev`, etc.).
+    pub fn set_jev_disabled(&self, disabled: bool) -> Result<(), BrokerError> {
+        let encoded = serde_json::to_string(&disabled)?;
+        let guard = self.lock_store()?;
+        guard.set_meta(JEV_DISABLED_META_KEY, &encoded)?;
+        Ok(())
+    }
+
+    /// Returns whether Jev classification was explicitly disabled for this run.
+    pub fn is_jev_disabled(&self) -> Result<bool, BrokerError> {
+        let guard = self.lock_store()?;
+        match guard.get_meta(JEV_DISABLED_META_KEY)? {
+            Some(raw) => Ok(serde_json::from_str(&raw).unwrap_or(false)),
+            None => Ok(false),
+        }
+    }
+
+    /// Builds the compact Jev status summary for `plan.json` and `verify{action:"status"}`, or
+    /// `None` when no Jev receipts or launch plan have been recorded.
+    pub fn jev_status_summary(
+        &self,
+    ) -> Result<Option<crate::core::jev::JevStatusSummary>, BrokerError> {
+        let receipts = self.get_jev_receipts()?;
+        let launch_plan = self.get_jev_launch_plan()?;
+        if receipts.is_empty() && launch_plan.is_none() {
+            return Ok(None);
+        }
+        let (policy, _) = crate::adapters::jev::load_repo_jev_config(self.repo_root());
+        Ok(Some(crate::core::jev::summarize_jev_receipts(
+            &receipts,
+            policy.confidence_threshold,
+            launch_plan,
+        )))
     }
 
     /// The run's tickets: the stored list, else the implicit single ticket `t1`.

@@ -124,7 +124,7 @@ fn handle_verify_status(broker: &SwarmBroker, args: &Value) -> Result<Value, Str
         (Value::Array(head_proofs), omitted)
     };
 
-    let mut out = serde_json::Map::with_capacity(5);
+    let mut out = serde_json::Map::with_capacity(6);
     out.insert("head_sha".to_owned(), json!(head_sha));
     out.insert(
         "obligations".to_owned(),
@@ -133,6 +133,12 @@ fn handle_verify_status(broker: &SwarmBroker, args: &Value) -> Result<Value, Str
     out.insert("proofs".to_owned(), proofs_json);
     if omitted_count > 0 {
         out.insert("historical_proofs_omitted".to_owned(), json!(omitted_count));
+    }
+    if let Some(jev_summary) = broker.jev_status_summary().map_err(|e| e.to_string())? {
+        out.insert(
+            "jev".to_owned(),
+            serde_json::to_value(&jev_summary).map_err(|e| e.to_string())?,
+        );
     }
     out.insert("gate".to_owned(), Value::Object(gate_obj));
     Ok(Value::Object(out))
