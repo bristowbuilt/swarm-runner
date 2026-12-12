@@ -65,6 +65,35 @@ pub struct OwnershipFence<'a> {
     pub base_sha: Option<&'a str>,
 }
 
+/// Explicit execution options for [`run_check_suite_with_options`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CheckSuiteOptions {
+    pub mode: CheckMode,
+    pub run_jigs: bool,
+    /// Diagnostic override: when `true`, execute configured jigs even when native static findings
+    /// or locked-spec violations already failed. Defaults to `false` (fail-fast).
+    pub run_jigs_on_static_failure: bool,
+}
+
+/// Runs the check suite with explicit [`OwnershipFence`] and [`CheckSuiteOptions`], defaulting to
+/// fail-fast jig short-circuiting while allowing diagnostic override via
+/// `options.run_jigs_on_static_failure`.
+#[allow(
+    clippy::todo,
+    reason = "PDD spec outline; builder wires CheckSuiteOptions into check suite execution"
+)]
+pub fn run_check_suite_with_options(
+    _target: &Path,
+    _config: &ProjectConfig,
+    _packs: &PacksLoader,
+    _base_sha: Option<&str>,
+    _locked_specs: &[PddSpec],
+    _fence: OwnershipFence<'_>,
+    _options: CheckSuiteOptions,
+) -> CheckSuiteReport {
+    todo!("Ticket 02: run check suite honoring options.run_jigs_on_static_failure")
+}
+
 /// Runs fast native Rust checks (suppression ratchet, anti-deferral, layer DAG, intra-layer
 /// modularity, manifest purity, diff-scoped blast-radius/dead-export/contract checks, locked PDD
 /// specs) PLUS configured executable jigs (`--base <sha>` when supplied) and optional external

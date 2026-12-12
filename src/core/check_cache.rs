@@ -1,31 +1,77 @@
 //! Pure caching and fail-fast short-circuit policy for `run_check` jigs and `run_spec_tests`.
 //!
-//! Zero I/O: key derivation and cache eligibility rules live here so adapters (`broker_checks`,
-//! `jigs`, `broker_gates`) share one deterministic, property-tested source of truth.
+//! Zero I/O: key derivation, base compatibility, script-content digesting, and cache eligibility
+//! rules live here so adapters (`broker_checks`, `jigs`, `broker_gates`) share one deterministic,
+//! property-tested source of truth.
 
 use crate::core::check_mode::{CheckMode, JigSpec};
 
-/// Computes a canonical, collision-free signature for the selected jigs and configured oracle
-/// `extra_checks` that would execute for a check invocation.
+/// Pure identity of one resolved jig entry included in `selected_jigs_sig`:
+/// its `JigSpec` (`kind` + optional `dir`) plus the content digest of the resolved executable
+/// script (or `None` if no script resolved).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedJigIdentity {
+    pub spec: JigSpec,
+    /// Stable hex digest of the resolved jig script bytes (covers repo `.swarm/jigs` overrides and
+    /// builtin pack script updates), or `None` when no script resolved.
+    pub script_digest: Option<String>,
+}
+
+/// Computes a deterministic hex content digest for a resolved jig script's raw bytes.
+#[allow(
+    clippy::todo,
+    reason = "PDD spec outline; builder implements deterministic script content digest"
+)]
+pub fn content_digest(_bytes: &[u8]) -> String {
+    todo!("Ticket 02: compute deterministic hex content digest of script bytes")
+}
+
+/// Computes a canonical, collision-free signature for the resolved selected jigs (covering each
+/// jig's `kind`, `dir`, and resolved script content digest) and configured `oracle.extra_checks`.
 #[allow(
     clippy::todo,
     reason = "PDD spec outline; builder implements canonical selected-jigs signature"
 )]
-pub fn selected_jigs_signature(_selected_jigs: &[JigSpec], _extra_checks: &[String]) -> String {
-    todo!("Ticket 02: encode selected_jigs and extra_checks into a collision-free signature")
+pub fn selected_jigs_signature(
+    _selected_jigs: &[ResolvedJigIdentity],
+    _extra_checks: &[String],
+) -> String {
+    todo!(
+        "Ticket 02: encode selected_jigs (kind, dir, script_digest) and extra_checks into a collision-free signature"
+    )
 }
 
 /// Derives the jig-execution cache key solely from `(tree_sha, mode, selected_jigs_sig)`.
 ///
-/// Intentionally excludes `owned_paths`, `base_sha`, `fence_base`, `locked_specs`, and commit SHA
-/// so identical git trees reuse passing jig executions across `swarm.own` and fast-forward merges
-/// while native static checks, ownership fences, and locked-spec verification always run live.
+/// Intentionally excludes `owned_paths`, `fence_base`, `locked_specs`, and commit SHA so identical
+/// git trees reuse passing jig executions across `swarm.own` and fast-forward merges while native
+/// static checks, ownership fences, and locked-spec verification always run live.
 #[allow(
     clippy::todo,
     reason = "PDD spec outline; builder implements tree-SHA jig cache key"
 )]
 pub fn jig_cache_key(_tree_sha: &str, _mode: CheckMode, _selected_jigs_sig: &str) -> String {
     todo!("Ticket 02: build collision-free jig cache key from (tree_sha, mode, selected_jigs_sig)")
+}
+
+/// Returns `true` iff a cached jig execution produced with `produced_base` (`--base <sha>`) may
+/// satisfy a request with `requested_base`.
+///
+/// Jigs receive `--base <sha>` (used by e.g. `openapi` and `sql-migrations` diff checks), so a
+/// base-less (`None`) cached run must never satisfy a base-scoped (`Some(sha)`) request, nor may
+/// a different base SHA satisfy it. A base-less request (`None`, such as a post-FF-merge root
+/// check) may reuse a pass produced on the same tree with or without a base.
+#[allow(
+    clippy::todo,
+    reason = "PDD spec outline; builder implements base compatibility gate for cached jig results"
+)]
+pub fn cached_jig_base_compatible(
+    _produced_base: Option<&str>,
+    _requested_base: Option<&str>,
+) -> bool {
+    todo!(
+        "Ticket 02: allow cached jig reuse iff requested_base.is_none() || requested_base == produced_base"
+    )
 }
 
 /// Returns `true` iff a check invocation may read a previously cached passing jig execution.
