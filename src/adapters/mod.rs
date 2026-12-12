@@ -1,6 +1,7 @@
 pub mod advisor_mcp;
 pub mod benchmark;
 pub mod broker;
+pub mod check_jobs;
 pub mod config;
 pub mod drivers;
 pub mod formal;

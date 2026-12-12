@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{Notify, broadcast};
 
+use crate::adapters::check_jobs::CheckJobRegistry;
 use crate::adapters::config::{
     ConfigError, ModelsConfig, ProjectConfig, default_hub_home, load_or_detect_project_config,
 };
@@ -163,6 +164,7 @@ pub struct SwarmBroker {
     /// Serializes mid-run ticket adds, terminal `[done]` gate+post, and `plan.json` writes.
     batch_lifecycle_lock: Arc<Mutex<()>>,
     pub(crate) git_gate_cache: Arc<Mutex<GitGateCache>>,
+    check_jobs: Arc<CheckJobRegistry>,
     repo_root: PathBuf,
     run_dir: PathBuf,
     project_config: ProjectConfig,
@@ -248,6 +250,7 @@ impl SwarmBroker {
                 awaiting_user_hook: Arc::new(broker_watchdog::AwaitingUserHook::default()),
                 batch_lifecycle_lock: Arc::new(Mutex::new(())),
                 git_gate_cache: Arc::new(Mutex::new(GitGateCache::default())),
+                check_jobs: Arc::new(CheckJobRegistry::new()),
                 repo_root,
                 run_dir,
                 project_config,
@@ -323,6 +326,7 @@ impl SwarmBroker {
                 awaiting_user_hook: Arc::new(broker_watchdog::AwaitingUserHook::default()),
                 batch_lifecycle_lock: Arc::new(Mutex::new(())),
                 git_gate_cache: Arc::new(Mutex::new(GitGateCache::default())),
+                check_jobs: Arc::new(CheckJobRegistry::new()),
                 repo_root,
                 run_dir,
                 project_config,
@@ -347,6 +351,11 @@ impl SwarmBroker {
 
     pub fn models_config(&self) -> &ModelsConfig {
         &self.models_config
+    }
+
+    /// Persistent per-broker registry coordinating in-flight and recently completed check jobs.
+    pub fn check_jobs(&self) -> &Arc<CheckJobRegistry> {
+        &self.check_jobs
     }
 
     pub fn packs(&self) -> &PacksLoader {
