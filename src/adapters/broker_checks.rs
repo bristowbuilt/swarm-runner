@@ -15,7 +15,7 @@ use crate::core::check_cache::{
     cached_jig_base_compatible, can_read_jig_cache, can_write_jig_cache, jig_cache_key,
     should_short_circuit_jigs, spec_test_command_signature,
 };
-use crate::core::check_mode::CheckMode;
+use crate::core::check_mode::{CheckMode, is_docs_only_diff, is_host_cache_permission_error};
 use crate::core::checks::{BlastRadiusFootprint, normalize_rel_path};
 use crate::core::completion::{
     ProofDetail, ProofKind, ProofRecord, SpecCommandOutcome, classify_command_outcome,
@@ -51,6 +51,28 @@ enum JigPhasePlan {
     SkipNoJigs,
     ShortCircuited,
     Execute(JigExecutionPlan),
+}
+
+type PlannedJigTuple = (
+    JigPhasePlan,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+#[derive(Clone, Copy)]
+struct JigPlanInput<'a> {
+    target_dir: &'a Path,
+    mode: CheckMode,
+    force: bool,
+    static_phase: &'a StaticCheckPhase,
+    stored_base_sha: Option<&'a str>,
+    eff_base: Option<&'a str>,
+    fallback_base: Option<&'a str>,
+    commit: Option<&'a str>,
+    owned_paths: &'a [String],
+    specs: &'a [PddSpec],
 }
 
 pub(crate) struct CheckPlan {
@@ -578,8 +600,11 @@ impl SwarmBroker {
 
         // A result is credited to a commit (cached, and counted by the gate whatever workspace
         // ran it) only when the tree was exactly that commit from the check's start to its end.
-        let commit = self.clean_commit(&target_dir);
-        let head = commit.clone().or_else(|| self.check_head(&target_dir));
+        let (commit, probed_head, known_wt_files) = self.probe_clean_commit_and_wt(&target_dir);
+        let head = commit
+            .clone()
+            .or(probed_head)
+            .or_else(|| self.check_head(&target_dir));
         // A check that skipped the project's own checks is not a full check for the gate,
         // whatever mode it was asked for.
         let credited = if run_jigs { mode } else { CheckMode::Fast };
@@ -595,6 +620,7 @@ impl SwarmBroker {
                 owned_paths: &owned_paths,
                 base_sha: stored_base_sha.as_deref(),
             },
+            known_wt_files.as_deref(),
         );
         let short_circuited = should_short_circuit_jigs(
             static_phase.static_findings.len(),
@@ -607,48 +633,18 @@ impl SwarmBroker {
         } else if short_circuited {
             (JigPhasePlan::ShortCircuited, None, None, None, None)
         } else {
-            let jp = prepare_jig_execution_plan(
-                &target_dir,
-                self.project_config(),
-                self.packs(),
-                static_phase.diff_changed.as_deref(),
-            );
-            let tree = commit
-                .as_deref()
-                .and_then(|c| git::tree_sha(&target_dir, c).ok());
-            // When `--base <sha>` points at the exact same tree as HEAD (e.g., an empty commit
-            // atop a fast-forwarded branch), `git diff <base> HEAD` is empty, so its effective
-            // diff base is `None` (no diff against base).
-            let eff_jig_base = match (eff_base.as_deref(), tree.as_deref()) {
-                (Some(base), Some(head_tree))
-                    if git::tree_sha(&target_dir, base).ok().as_deref() == Some(head_tree) =>
-                {
-                    None
-                }
-                (Some(base), _) => Some(base.to_owned()),
-                (None, _) => None,
-            };
-            let jkey = tree
-                .as_deref()
-                .map(|t| jig_cache_key(t, mode, &jp.selected_jigs_sig));
-            let join = if force {
-                None
-            } else if let (Some(commit_sha), Some(key)) = (&commit, &jkey) {
-                Some(serde_json::to_string(&(
-                    &target_dir,
-                    commit_sha,
-                    mode.as_str(),
-                    run_jigs,
-                    key,
-                    &eff_base,
-                    &fallback_base,
-                    &owned_paths,
-                    specs_signature(&specs),
-                ))?)
-            } else {
-                None
-            };
-            (JigPhasePlan::Execute(jp), tree, eff_jig_base, jkey, join)
+            self.plan_execute_jigs(JigPlanInput {
+                target_dir: &target_dir,
+                mode,
+                force,
+                static_phase: &static_phase,
+                stored_base_sha: stored_base_sha.as_deref(),
+                eff_base: eff_base.as_deref(),
+                fallback_base,
+                commit: commit.as_deref(),
+                owned_paths: &owned_paths,
+                specs: &specs,
+            })?
         };
 
         Ok(CheckPlan {
@@ -668,6 +664,103 @@ impl SwarmBroker {
             static_phase,
             jig_phase,
         })
+    }
+
+    fn plan_execute_jigs(&self, input: JigPlanInput<'_>) -> Result<PlannedJigTuple, BrokerError> {
+        let tree = input
+            .commit
+            .and_then(|c| git::tree_sha(input.target_dir, c).ok());
+        // When `--base <sha>` points at the exact same tree as HEAD (e.g., an empty commit
+        // atop a fast-forwarded branch), `git diff <base> HEAD` is empty, so its effective
+        // diff base is `None` (no diff against base).
+        let eff_jig_base = match (input.eff_base, tree.as_deref()) {
+            (Some(base), Some(head_tree))
+                if git::tree_sha(input.target_dir, base).ok().as_deref() == Some(head_tree) =>
+            {
+                None
+            }
+            (Some(base), _) => Some(base.to_owned()),
+            (None, _) => None,
+        };
+
+        let static_diff: Option<Vec<String>> =
+            input.static_phase.diff_changed.as_ref().map(|files| {
+                files
+                    .iter()
+                    .filter(|p| !is_swarm_runtime_artifact(p))
+                    .cloned()
+                    .collect()
+            });
+
+        let mut jp = prepare_jig_execution_plan(
+            input.target_dir,
+            self.project_config(),
+            self.packs(),
+            static_diff.as_deref(),
+            input.force,
+        );
+        let mut jkey = tree
+            .as_deref()
+            .map(|t| jig_cache_key(t, input.mode, &jp.selected_jigs_sig));
+
+        // Lazily check whether an unfenced, unforced check on a cache-missed tree is a pure
+        // docs-only diff relative to `stored_base_sha`. Checking only on cache miss avoids
+        // spawning extra `git diff` / `git ls-files` subprocesses on hot post-merge cache hits.
+        let unscoped_cache_hit = can_read_jig_cache(input.mode, tree.is_some(), input.force)
+            && jkey
+                .as_deref()
+                .and_then(|key| self.cached_jig_steps(key, eff_jig_base.as_deref()))
+                .is_some();
+        if static_diff.is_none()
+            && !input.force
+            && !unscoped_cache_hit
+            && let Some(base) = input.stored_base_sha
+        {
+            let diff_files = if let Some(head_sha) = input.commit {
+                self.cached_committed_diff_files(base, head_sha).ok()
+            } else {
+                git::changed_files_since(input.target_dir, base).ok()
+            };
+            let docs_diff = diff_files
+                .map(|files| {
+                    files
+                        .into_iter()
+                        .filter(|p| !is_swarm_runtime_artifact(p))
+                        .collect::<Vec<_>>()
+                })
+                .filter(|files| is_docs_only_diff(Some(files.as_slice())));
+            if let Some(docs_files) = docs_diff {
+                jp = prepare_jig_execution_plan(
+                    input.target_dir,
+                    self.project_config(),
+                    self.packs(),
+                    Some(docs_files.as_slice()),
+                    false,
+                );
+                jkey = tree
+                    .as_deref()
+                    .map(|t| jig_cache_key(t, input.mode, &jp.selected_jigs_sig));
+            }
+        }
+
+        let join = if input.force {
+            None
+        } else if let (Some(commit_sha), Some(key)) = (input.commit, &jkey) {
+            Some(serde_json::to_string(&(
+                input.target_dir,
+                commit_sha,
+                input.mode.as_str(),
+                true,
+                key,
+                input.eff_base,
+                input.fallback_base,
+                input.owned_paths,
+                specs_signature(input.specs),
+            ))?)
+        } else {
+            None
+        };
+        Ok((JigPhasePlan::Execute(jp), tree, eff_jig_base, jkey, join))
     }
 
     /// Appends a `FullCheck` proof record unless the latest `FullCheck` record for `head` in the
@@ -752,15 +845,24 @@ impl SwarmBroker {
     /// for it; the independent reviewer reading the diff is that defence. Check a clean export
     /// of the commit in a directory the worker cannot write if that ever has to hold.
     pub(super) fn clean_commit(&self, dir: &Path) -> Option<String> {
-        let probe = git::probe_repo_status(dir).ok()?;
-        let head = probe.head_sha?;
+        self.probe_clean_commit_and_wt(dir).0
+    }
+
+    fn probe_clean_commit_and_wt(
+        &self,
+        dir: &Path,
+    ) -> (Option<String>, Option<String>, Option<Vec<String>>) {
+        let Ok(probe) = git::probe_repo_status(dir) else {
+            return (None, None, None);
+        };
         let clean_outside_swarm = probe
             .working_tree_files
             .iter()
             .all(|path| path == ".swarm" || path.starts_with(".swarm/"));
         let clean = clean_outside_swarm
             && (dir == self.repo_root() || !git::has_uncommitted_under(dir, JIG_OVERRIDES));
-        clean.then_some(head)
+        let clean_head = if clean { probe.head_sha.clone() } else { None };
+        (clean_head, probe.head_sha, Some(probe.working_tree_files))
     }
 
     fn cached_jig_steps(
@@ -885,12 +987,21 @@ fn run_one_spec_step(
             duration_ms: duration_ms(),
         },
         Ok(Some(out)) => {
+            let full_out = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
             let tail = tail_spec_output(&out.stdout, &out.stderr);
             let exit_code = out.status.code().unwrap_or(1);
-            let status = match classify_command_outcome(out.status.code(), &tail) {
-                SpecCommandOutcome::Passed => CheckStatus::Pass,
-                SpecCommandOutcome::CommandNotRunnable { .. } => CheckStatus::MissingTool,
-                SpecCommandOutcome::TestFailed => CheckStatus::CodeFailure,
+            let status = if exit_code != 0 && is_host_cache_permission_error(&full_out) {
+                CheckStatus::EnvironmentFailure
+            } else {
+                match classify_command_outcome(out.status.code(), &tail) {
+                    SpecCommandOutcome::Passed => CheckStatus::Pass,
+                    SpecCommandOutcome::CommandNotRunnable { .. } => CheckStatus::MissingTool,
+                    SpecCommandOutcome::TestFailed => CheckStatus::CodeFailure,
+                }
             };
             JigStepReport {
                 name: step_name,
@@ -945,7 +1056,12 @@ fn run_targeted_spec_commands(
         steps.push(step);
     }
 
-    let status = if steps.iter().any(|s| s.status == CheckStatus::MissingTool) {
+    let status = if steps
+        .iter()
+        .any(|s| s.status == CheckStatus::EnvironmentFailure)
+    {
+        CheckStatus::EnvironmentFailure
+    } else if steps.iter().any(|s| s.status == CheckStatus::MissingTool) {
         CheckStatus::MissingTool
     } else if steps.iter().any(|s| s.status == CheckStatus::CodeFailure) {
         CheckStatus::CodeFailure
@@ -961,6 +1077,18 @@ fn run_targeted_spec_commands(
         jig_steps: steps,
         blast_radius: BlastRadiusFootprint::default(),
     }
+}
+
+fn is_swarm_runtime_artifact(path: &str) -> bool {
+    let replaced = path.replace('\\', "/");
+    let mut trimmed = replaced.as_str();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    trimmed == ".swarm/runs"
+        || trimmed.starts_with(".swarm/runs/")
+        || trimmed == ".swarm/advisor.db"
+        || trimmed.starts_with(".swarm/advisor.db-")
 }
 
 fn head_moved_message(plan: &CheckPlan, head_after: Option<&str>) -> String {

@@ -370,7 +370,10 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
                 .is_ok_and(|escalations| {
                     escalations.iter().any(|esc| {
                         esc.run_id == awaiting_run_id
-                            && esc.status == EscalationStatus::AwaitingUser
+                            && matches!(
+                                esc.status,
+                                EscalationStatus::AwaitingUser | EscalationStatus::PendingAdvisor
+                            )
                     })
                 })
         });
@@ -900,17 +903,23 @@ fn cleanup_run_root_worktree(
             unlinked.push((path, target));
         }
     }
+    let staged = crate::adapters::broker::stage_heavy_cache_dirs(repo_path, &run_root);
     match git::remove_clean_worktree(repo_path, &run_root) {
         Ok(()) => {
-            let notice = saved.then(|| {
-                format!("Saved uncommitted changes in run-root as a commit on: {expected_branch}.")
-            });
-            if let Some(ref msg) = notice {
+            staged.detach_async_unlink();
+            let notice = if saved {
+                let msg = format!(
+                    "Saved uncommitted changes in run-root as a commit on: {expected_branch}."
+                );
                 tracing::warn!(run_dir = %run_dir.display(), "{msg}");
-            }
-            notice
+                msg
+            } else {
+                format!("Isolated run work retained on branch `{expected_branch}`.")
+            };
+            Some(notice)
         }
         Err(e) => {
+            staged.restore();
             #[cfg(unix)]
             for (path, target) in unlinked {
                 let _ = std::os::unix::fs::symlink(target, path);

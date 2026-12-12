@@ -25,7 +25,10 @@ use crate::core::types::MemberName;
 
 #[path = "acp_pool.rs"]
 mod acp_pool;
-pub(crate) use acp_pool::{effective_max_warm_workers, effective_warm_idle_ttl};
+pub use acp_pool::{
+    AcpPoolConfig, PoolClock, WarmPoolEntry, default_warm_idle_ttl, effective_max_warm_workers,
+    effective_warm_idle_ttl, select_warm_pool_evictions,
+};
 
 const STRIPPED_ENV_KEYS: &[&str] = &[
     "GEMINI_API_KEY",
@@ -58,6 +61,21 @@ impl AcpDriver {
             hub_home: RwLock::new(Some(hub_home)),
             pool: acp_pool::AcpWorkerPool::default(),
         }
+    }
+
+    pub fn with_pool_config(hub_home: PathBuf, config: AcpPoolConfig) -> Self {
+        Self {
+            hub_home: RwLock::new(Some(hub_home)),
+            pool: acp_pool::AcpWorkerPool::with_config(config),
+        }
+    }
+
+    pub async fn has_warm_worker(&self, run_dir: &Path, member: &MemberName) -> bool {
+        self.pool.has_warm_worker(run_dir, member).await
+    }
+
+    pub async fn warm_worker_count(&self) -> usize {
+        self.pool.warm_worker_count().await
     }
 
     pub fn bind_hub_home(&self, hub_home: &Path) {

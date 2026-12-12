@@ -71,6 +71,6 @@ pub(super) fn cmd_check(
     match report.status {
         CheckStatus::Pass => ExitCode::SUCCESS,
         CheckStatus::CodeFailure => ExitCode::from(1),
-        CheckStatus::MissingTool => ExitCode::from(2),
+        CheckStatus::MissingTool | CheckStatus::EnvironmentFailure => ExitCode::from(2),
     }
 }

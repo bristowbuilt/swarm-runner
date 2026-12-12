@@ -1,0 +1,43 @@
+{
+  "bench": "runtime-quickwins",
+  "recorded_at_utc": "2026-12-12T17:23:22Z",
+  "notes": "Post-T2 (`opt-10-runtime-quickwins`) release baseline. 5-trial live `swarm-runner mcp-serve` + `swarm-runner ui` Hub run: mcp_combined_envelope_bytes=7466B vs 60492B legacy (mcp_payload_reduction_pct=87.658%, CV 0.002%, >= 75% gate), post_done_teardown_ms=185.579ms vs sync_worktree_remove_ms=2276.758ms (teardown_reduction_pct=91.739%, 12.27x faster, CV 3.816%, < 2000ms and >= 90% gates), 0 leaked `.git/swarm-trash` dirs, leaked_processes=0, errors=0.",
+  "max_regression_pct": 80.0,
+  "metrics": [
+    {
+      "name": "mcp_combined_envelope_bytes",
+      "unit": "bytes",
+      "lower_is_better": true,
+      "median": 7466,
+      "max_regression_pct": 15.0
+    },
+    {
+      "name": "mcp_payload_reduction_pct",
+      "unit": "pct",
+      "lower_is_better": false,
+      "median": 87.658,
+      "max_regression_pct": 10.0
+    },
+    {
+      "name": "post_done_teardown_ms",
+      "unit": "ms",
+      "lower_is_better": true,
+      "median": 185.579,
+      "max_regression_pct": 150.0
+    },
+    {
+      "name": "sync_worktree_remove_ms",
+      "unit": "ms",
+      "lower_is_better": true,
+      "median": 2276.758,
+      "max_regression_pct": 150.0
+    },
+    {
+      "name": "teardown_reduction_pct",
+      "unit": "pct",
+      "lower_is_better": false,
+      "median": 91.739,
+      "max_regression_pct": 10.0
+    }
+  ]
+}

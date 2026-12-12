@@ -8,6 +8,7 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::adapters::broker::{BrokerError, SwarmBroker};
+use crate::adapters::config::load_or_detect_project_config;
 use crate::adapters::drivers::TurnExecutor;
 use crate::adapters::git;
 use crate::adapters::hub::SwarmHub;
@@ -20,6 +21,10 @@ use crate::core::advisor::{BriefProposal, BriefStatus, validate_brief_proposal};
 use crate::core::campaign::{
     CampaignTicket, MAX_CAMPAIGN_TICKETS, MIN_CAMPAIGN_TICKETS, ValidatedCampaign,
     validate_and_build_campaign,
+};
+use crate::core::check_mode::{
+    RepoCheckoutState, RunRootIsolationDecision, RunRootIsolationInput, decide_run_root_isolation,
+    is_swarm_internal_path,
 };
 use crate::core::error::CoreError;
 use crate::core::github::build_swarm_pr_branch;
@@ -207,6 +212,27 @@ impl Drop for CreatedRunRootRollback<'_> {
     }
 }
 
+fn detect_repo_checkout_state(repo_path: &Path) -> RepoCheckoutState {
+    if !git::is_git_repo(repo_path) {
+        return RepoCheckoutState::NotGitRepo;
+    }
+    let Ok(probe) = git::probe_repo_status(repo_path) else {
+        return RepoCheckoutState::NotGitRepo;
+    };
+    if probe.head_sha.is_none() {
+        return RepoCheckoutState::UnbornHead;
+    }
+    if probe
+        .working_tree_files
+        .iter()
+        .any(|p| !is_swarm_internal_path(p))
+    {
+        RepoCheckoutState::Dirty
+    } else {
+        RepoCheckoutState::Clean
+    }
+}
+
 fn prepare_campaign_broker(
     repo_path: &Path,
     run_dir: &Path,
@@ -217,29 +243,46 @@ fn prepare_campaign_broker(
     store: &AdvisorStore,
 ) -> Result<(Arc<SwarmBroker>, String, RunRecord, Vec<BriefProposal>), HubError> {
     let gh_binding = store.get_repo_integrations().ok().and_then(|c| c.github);
+    let checkout_state = detect_repo_checkout_state(repo_path);
+    let pr_per_swarm = gh_binding.as_ref().is_some_and(|g| g.pr_per_swarm);
+    let current_branch = git::current_branch(repo_path);
+    let base_branch = gh_binding
+        .as_ref()
+        .map(|gh| super::github_pr::effective_base_branch(gh).to_owned());
+    let isolate_run_root = decide_run_root_isolation(&RunRootIsolationInput {
+        checkout_state,
+        pr_per_swarm,
+        current_branch: current_branch.as_deref(),
+        base_branch: base_branch.as_deref(),
+    }) == RunRootIsolationDecision::IsolateRunRoot;
+
+    let project_cfg = load_or_detect_project_config(repo_path).unwrap_or_default();
+    if let Err(issues) =
+        worktree_cache::run_launch_preflight(repo_path, &project_cfg, isolate_run_root, &[])
+    {
+        return Err(HubError::Core(CoreError::InvalidConfig(
+            worktree_cache::format_launch_preflight_error(&issues),
+        )));
+    }
+
     let mut run_root_rollback: Option<CreatedRunRootRollback<'_>> = None;
-    let broker_repo_root = if let Some(gh) = gh_binding.as_ref().filter(|g| g.pr_per_swarm) {
-        let base = super::github_pr::effective_base_branch(gh);
-        if git::is_git_repo(repo_path) && git::current_branch(repo_path).as_deref() == Some(base) {
-            let branch = build_swarm_pr_branch(run_id, &campaign.title);
-            let run_root = super::run_root_worktree_dir(run_dir);
-            if let Some(parent) = run_root.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let branch_existed_before = git::branch_exists(repo_path, &branch);
-            let created =
-                git::create_worktree(repo_path, &run_root, &branch).map_err(BrokerError::Git)?;
-            run_root_rollback = Some(CreatedRunRootRollback {
-                repo_path,
-                worktree_dir: created.clone(),
-                branch_name: branch,
-                branch_existed_before,
-                armed: true,
-            });
-            created
-        } else {
-            repo_path.to_path_buf()
+    let broker_repo_root = if isolate_run_root {
+        let branch = build_swarm_pr_branch(run_id, &campaign.title);
+        let run_root = super::run_root_worktree_dir(run_dir);
+        if let Some(parent) = run_root.parent() {
+            fs::create_dir_all(parent)?;
         }
+        let branch_existed_before = git::branch_exists(repo_path, &branch);
+        let created =
+            git::create_worktree(repo_path, &run_root, &branch).map_err(BrokerError::Git)?;
+        run_root_rollback = Some(CreatedRunRootRollback {
+            repo_path,
+            worktree_dir: created.clone(),
+            branch_name: branch,
+            branch_existed_before,
+            armed: true,
+        });
+        created
     } else {
         repo_path.to_path_buf()
     };

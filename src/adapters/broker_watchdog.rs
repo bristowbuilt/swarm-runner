@@ -107,7 +107,7 @@ impl WatchdogActivityState {
 type AwaitingUserCheckFn = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Optional read-only hook installed by the Hub so the stall watchdog can check whether the
-/// persisted escalation store has an active `EscalationStatus::AwaitingUser` item for this run.
+/// persisted escalation store has an active `AwaitingUser` or `PendingAdvisor` item for this run.
 #[derive(Default)]
 pub(super) struct AwaitingUserHook {
     check: Mutex<Option<AwaitingUserCheckFn>>,
@@ -350,6 +350,22 @@ impl SwarmBroker {
                     continue;
                 };
 
+                // Only real progress restores the whole-swarm budget; see `swarm_progress`.
+                let progress = broker.swarm_progress().ok();
+                if let Some((current, _)) = &progress
+                    && last_progress.as_ref() != Some(current)
+                {
+                    last_progress = Some(*current);
+                    swarm_alerts = 0;
+                }
+                let awaiting_human = progress.is_some_and(|(_, waiting)| waiting);
+                // A run waiting on the human or Advisor triage is left alone — check BEFORE firing
+                // `report.stuck` alerts so an unanswered mention does not trigger false worker or
+                // coordinator `[stall]` nudges while paused on human/advisor guidance.
+                if awaiting_human {
+                    continue;
+                }
+
                 let mut escalate: Vec<StuckMention> = Vec::new();
                 let mut worker_alerted = false;
                 for stuck in report.stuck {
@@ -383,19 +399,9 @@ impl SwarmBroker {
                     );
                 }
 
-                // Only real progress restores the whole-swarm budget; see `swarm_progress`.
-                let progress = broker.swarm_progress().ok();
-                if let Some((current, _)) = &progress
-                    && last_progress.as_ref() != Some(current)
-                {
-                    last_progress = Some(*current);
-                    swarm_alerts = 0;
-                }
-                let awaiting_human = progress.is_some_and(|(_, waiting)| waiting);
                 // A worker alert this tick already woke someone; give it a tick before also
-                // nudging the coordinator about the whole swarm. A run waiting on the human after
-                // an escalation is left alone.
-                if worker_alerted || awaiting_human || swarm_alerts > MAX_ALERTS_PER_STALL {
+                // nudging the coordinator about the whole swarm.
+                if worker_alerted || swarm_alerts > MAX_ALERTS_PER_STALL {
                     continue;
                 }
                 let text = match report.swarm {

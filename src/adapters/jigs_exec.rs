@@ -9,7 +9,9 @@ use crate::adapters::packs_loader::PacksLoader;
 use crate::adapters::platform::win_compat::strip_verbatim_disk_prefix;
 use crate::adapters::worktree_cache;
 use crate::core::check_cache::{ResolvedJigIdentity, content_digest, selected_jigs_signature};
-use crate::core::check_mode::{CheckMode, JigSpec, select_jigs_for_diff};
+use crate::core::check_mode::{
+    CheckMode, JigSpec, is_host_cache_permission_error, select_jigs_for_diff_with_policy,
+};
 
 /// Default time limit for one check command; a deadlocked test must not hold a worker forever.
 const DEFAULT_CHECK_TIMEOUT_SECS: u64 = 30 * 60;
@@ -134,6 +136,21 @@ fn classify_jig_exit(exit_code: i32) -> CheckStatus {
     }
 }
 
+/// Classifies a completed jig/shell check from its exit code and combined stdout/stderr output.
+///
+/// Host filesystem/cache permission failures (`NSCocoaErrorDomain Code=513`, `Permission denied`
+/// on `DerivedData`/build caches) on non-zero exits are routed as [`CheckStatus::EnvironmentFailure`]
+/// (never [`CheckStatus::CodeFailure`]); exit `0` always yields [`CheckStatus::Pass`].
+pub fn classify_jig_outcome(exit_code: i32, output: &str) -> CheckStatus {
+    if exit_code == 0 {
+        return CheckStatus::Pass;
+    }
+    if is_host_cache_permission_error(output) {
+        return CheckStatus::EnvironmentFailure;
+    }
+    classify_jig_exit(exit_code)
+}
+
 impl JigStepReport {
     /// Classifies a jig spawn failure into a [`JigStepReport`], reporting harness/root-path
     /// faults loudly as [`CheckStatus::CodeFailure`] and reserving [`CheckStatus::MissingTool`]
@@ -211,10 +228,12 @@ pub(crate) fn prepare_jig_execution_plan(
     config: &ProjectConfig,
     packs: &PacksLoader,
     changed_files: Option<&[String]>,
+    force: bool,
 ) -> JigExecutionPlan {
     let normalized_target = strip_verbatim_disk_prefix(target.to_path_buf());
     let target = normalized_target.as_path();
-    let selected_jigs = select_jigs_for_diff(&config.project.jigs, changed_files);
+    let selected_jigs =
+        select_jigs_for_diff_with_policy(&config.project.jigs, changed_files, force);
     let mut planned = Vec::with_capacity(selected_jigs.len());
     let mut identities = Vec::with_capacity(selected_jigs.len());
 
@@ -383,8 +402,9 @@ pub(super) fn run_configured_jigs(
     base_sha: Option<&str>,
     changed_files: Option<&[String]>,
     mode: CheckMode,
+    force: bool,
 ) -> Vec<JigStepReport> {
-    let plan = prepare_jig_execution_plan(target, config, packs, changed_files);
+    let plan = prepare_jig_execution_plan(target, config, packs, changed_files, force);
     run_planned_jigs(config, packs, base_sha, mode, &plan)
 }
 
@@ -425,7 +445,7 @@ fn execute_jig_script(
             );
             JigStepReport {
                 name: step_name,
-                status: classify_jig_exit(code),
+                status: classify_jig_outcome(code, &combined),
                 exit_code: code,
                 output: truncate_lines(&combined, 60),
                 duration_ms: Some(elapsed_ms),
@@ -478,7 +498,7 @@ fn execute_shell_check(
             );
             JigStepReport {
                 name: step_name,
-                status: classify_jig_exit(code),
+                status: classify_jig_outcome(code, &combined),
                 exit_code: code,
                 output: truncate_lines(&combined, 60),
                 duration_ms: Some(elapsed_ms),

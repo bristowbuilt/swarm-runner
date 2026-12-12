@@ -1077,7 +1077,7 @@ async fn run_check_join_key_excludes_dirty_tree_force_and_distinct_base_sha() {
         let script = gated_jig_script(&runs_file, &started_file, &release_file);
         let (h, _scratch) = CheckTestHarness::new("slow_base", &script).await;
         let commit_1 = h.head_sha.clone();
-        fs::write(h.repo_dir.join("README.md"), "hello v2\n").expect("update readme");
+        fs::write(h.repo_dir.join("change.txt"), "hello v2\n").expect("update non-doc fixture");
         h.git(&["add", "-A"]);
         h.git(&["commit", "-q", "-m", "second commit"]);
         let commit_2 = h.git(&["rev-parse", "HEAD"]);

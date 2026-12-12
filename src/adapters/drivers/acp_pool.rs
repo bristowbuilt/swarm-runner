@@ -20,11 +20,101 @@ use crate::core::types::MemberName;
 
 const MAX_STDERR_LINES: usize = 200;
 const DEFAULT_MAX_WARM_WORKERS: usize = 4;
-const DEFAULT_WARM_IDLE_TTL_SECS: u64 = 600;
+const DEFAULT_WARM_IDLE_TTL_SECS: u64 = 3600;
 
 type PoolKey = (PathBuf, MemberName);
 
-pub(crate) fn effective_max_warm_workers() -> usize {
+/// Injectable monotonic clock used by [`AcpPoolConfig`] for deterministic TTL/eviction tests.
+pub type PoolClock = Arc<dyn Fn() -> Instant + Send + Sync>;
+
+/// Optional configuration overrides for [`crate::adapters::drivers::acp::AcpDriver`]'s warm pool.
+#[derive(Clone, Default)]
+pub struct AcpPoolConfig {
+    pub max_workers: Option<usize>,
+    pub idle_ttl: Option<Duration>,
+    pub clock: Option<PoolClock>,
+}
+
+impl fmt::Debug for AcpPoolConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcpPoolConfig")
+            .field("max_workers", &self.max_workers)
+            .field("idle_ttl", &self.idle_ttl)
+            .field("has_custom_clock", &self.clock.is_some())
+            .finish()
+    }
+}
+
+impl AcpPoolConfig {
+    fn now(&self) -> Instant {
+        self.clock.as_ref().map_or_else(Instant::now, |clk| clk())
+    }
+
+    fn effective_max_workers(&self) -> usize {
+        self.max_workers.unwrap_or_else(effective_max_warm_workers)
+    }
+
+    fn effective_idle_ttl(&self) -> Duration {
+        self.idle_ttl.unwrap_or_else(effective_warm_idle_ttl)
+    }
+}
+
+/// Snapshot metadata for a parked warm ACP worker evaluated by [`select_warm_pool_evictions`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WarmPoolEntry {
+    pub run_dir: PathBuf,
+    pub member: MemberName,
+    pub last_used: Instant,
+}
+
+/// Selects warm pool keys to evict before parking `incoming` at timestamp `now` under the
+/// given `(max_workers, idle_ttl)` policy.
+pub fn select_warm_pool_evictions(
+    entries: &[WarmPoolEntry],
+    incoming: &(PathBuf, MemberName),
+    now: Instant,
+    max_workers: usize,
+    idle_ttl: Duration,
+) -> Vec<(PathBuf, MemberName)> {
+    let mut remaining: Vec<&WarmPoolEntry> = entries
+        .iter()
+        .filter(|e| (&e.run_dir, &e.member) != (&incoming.0, &incoming.1))
+        .collect();
+    let mut evict = Vec::new();
+    if !idle_ttl.is_zero() {
+        remaining.retain(|e| {
+            // Keep an active run's coordinator warm while sibling workers in the same run are
+            // parking; `shutdown_run` terminates it cleanly when the run finishes.
+            let active_run_coordinator = e.member.is_coordinator() && e.run_dir == incoming.0;
+            if !active_run_coordinator && now.saturating_duration_since(e.last_used) > idle_ttl {
+                evict.push((e.run_dir.clone(), e.member.clone()));
+                false
+            } else {
+                true
+            }
+        });
+    }
+    while remaining.len() >= max_workers {
+        // Prefer evicting non-coordinator workers before evicting a warm coordinator.
+        let Some((idx, _)) = remaining
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, e)| (e.member.is_coordinator(), e.last_used))
+        else {
+            break;
+        };
+        let oldest = remaining.remove(idx);
+        evict.push((oldest.run_dir.clone(), oldest.member.clone()));
+    }
+    evict
+}
+
+/// Default warm ACP worker idle TTL (ignoring environment overrides).
+pub const fn default_warm_idle_ttl() -> Duration {
+    Duration::from_secs(DEFAULT_WARM_IDLE_TTL_SECS)
+}
+
+pub fn effective_max_warm_workers() -> usize {
     if let Ok(raw) = std::env::var("SWARM_MAX_WARM_WORKERS")
         && let Ok(n) = raw.trim().parse::<usize>()
     {
@@ -33,13 +123,13 @@ pub(crate) fn effective_max_warm_workers() -> usize {
     DEFAULT_MAX_WARM_WORKERS
 }
 
-pub(crate) fn effective_warm_idle_ttl() -> Duration {
+pub fn effective_warm_idle_ttl() -> Duration {
     if let Ok(raw) = std::env::var("SWARM_WARM_IDLE_TTL_SECS")
         && let Ok(secs) = raw.trim().parse::<u64>()
     {
         return Duration::from_secs(secs);
     }
-    Duration::from_secs(DEFAULT_WARM_IDLE_TTL_SECS)
+    default_warm_idle_ttl()
 }
 
 pub(super) struct WarmAcpWorker {
@@ -122,15 +212,34 @@ impl Drop for WarmAcpWorker {
 #[derive(Default)]
 pub(super) struct AcpWorkerPool {
     workers: Mutex<HashMap<PoolKey, WarmAcpWorker>>,
+    config: AcpPoolConfig,
 }
 
 impl fmt::Debug for AcpWorkerPool {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AcpWorkerPool").finish_non_exhaustive()
+        f.debug_struct("AcpWorkerPool")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
     }
 }
 
 impl AcpWorkerPool {
+    pub(super) fn with_config(config: AcpPoolConfig) -> Self {
+        Self {
+            workers: Mutex::new(HashMap::new()),
+            config,
+        }
+    }
+
+    pub(super) async fn has_warm_worker(&self, run_dir: &Path, member: &MemberName) -> bool {
+        let key = (run_dir.to_path_buf(), member.clone());
+        self.workers.lock().await.contains_key(&key)
+    }
+
+    pub(super) async fn warm_worker_count(&self) -> usize {
+        self.workers.lock().await.len()
+    }
+
     pub(super) async fn run_turn(
         &self,
         req: TurnRequest,
@@ -199,7 +308,7 @@ impl AcpWorkerPool {
 
         match outcome {
             Ok(ok) if req.keep_warm && !ok.quota_exhausted && worker.is_alive() => {
-                worker.last_used = Instant::now();
+                worker.last_used = self.config.now();
                 self.park_with_eviction(key, worker).await;
                 Ok(ok)
             }
@@ -215,35 +324,27 @@ impl AcpWorkerPool {
     }
 
     async fn park_with_eviction(&self, key: PoolKey, worker: WarmAcpWorker) {
-        let max_workers = effective_max_warm_workers();
+        let max_workers = self.config.effective_max_workers();
         if max_workers == 0 {
             let _ = worker.teardown().await;
             return;
         }
-        let ttl = effective_warm_idle_ttl();
-        let now = Instant::now();
+        let ttl = self.config.effective_idle_ttl();
+        let now = self.config.now();
         let evicted: Vec<WarmAcpWorker> = {
             let mut guard = self.workers.lock().await;
-            let mut to_remove = Vec::new();
-            let expired_keys: Vec<PoolKey> = guard
+            let snapshot: Vec<WarmPoolEntry> = guard
                 .iter()
-                .filter(|(_, w)| !ttl.is_zero() && now.saturating_duration_since(w.last_used) > ttl)
-                .map(|(k, _)| k.clone())
+                .map(|((run_dir, member), w)| WarmPoolEntry {
+                    run_dir: run_dir.clone(),
+                    member: member.clone(),
+                    last_used: w.last_used,
+                })
                 .collect();
-            for k in expired_keys {
+            let evict_keys = select_warm_pool_evictions(&snapshot, &key, now, max_workers, ttl);
+            let mut to_remove = Vec::with_capacity(evict_keys.len());
+            for k in evict_keys {
                 if let Some(w) = guard.remove(&k) {
-                    to_remove.push(w);
-                }
-            }
-            while guard.len() >= max_workers {
-                let Some(oldest_key) = guard
-                    .iter()
-                    .min_by_key(|(_, w)| w.last_used)
-                    .map(|(k, _)| k.clone())
-                else {
-                    break;
-                };
-                if let Some(w) = guard.remove(&oldest_key) {
                     to_remove.push(w);
                 }
             }
