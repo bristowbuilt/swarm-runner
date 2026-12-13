@@ -92,7 +92,9 @@ Commands (each has `--help`):
 | --- | --- |
 | `ui` | Start the Hub (default port 7742) |
 | `stop` | Ask a running local Hub to shut down cleanly (default port 7742) |
-| `run` | Start one run from the terminal |
+| `run` | Start one run from the terminal (with optional `--open-pr` and PR babysitting) |
+| `pr-babysit` | Monitor an open PR (CI checks, review threads, rebases, bounded fix rounds) |
+| `hub-mcp` | Start the local Hub stdio MCP server (`2024-11-05`) for external agents |
 | `resume` | Resume an interrupted run from its run folder |
 | `status` | Show a run's board, members and checks |
 | `doctor` | Check the programs it needs; with `--json`, also the model setting in use |
@@ -108,18 +110,33 @@ Commands (each has `--help`):
 `swarm-runner ui` serves a web page on `127.0.0.1`, port 7742 unless you pass `--port`.
 `--hub-home <dir>` picks the folder it keeps its data in (default `~/.swarm-runner`).
 
-In the Hub you:
+### Hub quickstart
 
-- add repositories;
-- talk to the Advisor, one agent per repository that reads your code and proposes briefs;
-- launch a brief as a run, or several as a batch (2 to 16 tickets in one run), and say which
-  brief in a batch starts after which;
-- watch each run's board, diff and activity, send it a message, or stop it;
-- answer decision cards when the Advisor needs you, and look at screenshots in design runs;
-- choose which model each role uses, test a model, and see what is installed.
-
-For a small change (at most eight files) the Advisor can send a Mechanic instead of a full
-run. It works in its own worktree, runs the checks, merges, and can be undone from the Hub.
+1. **Start the Hub.** Open **Swarm Runner.app** or run `swarm-runner ui` (on macOS you can keep it
+   running across logins with `swarm-runner service install`).
+2. **Connect providers and models.** Open **Setup & Settings** (`http://127.0.0.1:7742`):
+   - Check which CLI providers (`claude`, `codex`, `agy`, `pi`, `omp`, `opencode`) are installed
+     and signed in, sign in to any missing ones, and run a smoke test.
+   - Assign role models and click **Save** (writes `~/.swarm-runner/models.toml`). Connecting at
+     least two distinct flagship model families unlocks cross-family review and the 2-judge blind
+     council on multi-ticket batches.
+   - **Recommended:** add an `OPENROUTER_API_KEY` under **Settings → Secrets** to enable
+     TypeSafe Jev (`typesafe/jev-1.14`) for fast (~300 ms, ~$0.0003/run) brief routing,
+     verification-lever selection, PDD fault-matrix checks, and PR-comment triage. It fails open
+     cleanly to deterministic Rust rules if omitted or unreachable.
+3. **Add a repository.** Click **+ Add** and point to a local git checkout.
+4. **Plan and launch.** Talk to the repository's **Advisor** to propose briefs, then launch a
+   single brief or a multi-ticket batch (2 to 16 tickets with optional dependency order).
+   For a small change (at most eight files) the Advisor can send a **Mechanic** instead of a full
+   run; it works in its own worktree, runs checks, merges, and can be undone from the Hub.
+5. **Monitor, review, and ship.**
+   - Watch each run's live board, diff, activity, **Council Scorecard**, and **Jev Routing
+     Receipts** cards in the verification panel.
+   - Answer decision cards when a run escalates, steer active runs, or stop/resume them.
+   - When GitHub integration is enabled for a repo (`pr_per_swarm`), swarm-opened PRs default to
+     built-in PR babysitting (`UntilReady` with `babysit_auto_merge: false` — never silent
+     auto-merge). Control active babysitters (`status`, `stop`, `resume`, `merge_now`) directly
+     from the Hub's GitHub tab.
 
 Stopping the Hub cleanly (`swarm-runner stop`, `Ctrl-C`, `SIGTERM`, or tray **Quit** in the
 desktop app) shuts down active swarms and marks those runs as interrupted; their worktrees are
@@ -128,6 +145,131 @@ descendant agent processes exit automatically if the Hub is forcibly terminated,
 `swarm-runner stop` requests a clean shutdown over loopback HTTP. On macOS, `launchd` only
 restarts the installed `service` after a crash, so a clean `swarm-runner stop` will stay stopped
 until you run `swarm-runner service restart`.
+
+## CLI guide
+
+Every feature in the Hub can also be driven from the terminal (or scripts).
+
+### Launch a run
+
+```sh
+# Standard PDD run (locks spec before building)
+swarm-runner run --target /path/to/repo --proof-tier standard "Add pagination cursor persistence"
+
+# Fast run (skip PDD spec authoring for small, well-defined changes)
+swarm-runner run --target /path/to/repo --proof-tier fast "Fix typo in CLI help text"
+
+# Explicit verification & review overrides (always override Jev classification)
+swarm-runner run --target /path/to/repo --proof-tier formal --benchmark --council "Harden lock ordering"
+swarm-runner run --target /path/to/repo --no-council --no-jev "Quick refactor"
+
+# Open a PR on completion and babysit CI + review threads automatically (never auto-merges)
+swarm-runner run --target /path/to/repo --open-pr --pr-base main "Implement feature X"
+
+# Open a PR without babysitting, or customize max autonomous fix rounds (default 3, max 20)
+swarm-runner run --target /path/to/repo --open-pr --no-babysit-pr "Draft PR only"
+swarm-runner run --target /path/to/repo --open-pr --babysit-max-fix-rounds 5 "Feature Y"
+```
+
+Explicit CLI flags (`--proof-tier`, `--benchmark`, `--council`, `--no-council`, `--no-jev`) and
+deterministic diff triggers (`.swarm/formal/**`, `.swarm/bench/**`) always win over Jev
+classification in both directions.
+
+### Babysit an existing pull request
+
+```sh
+swarm-runner pr-babysit --target /path/to/repo --pr 42
+swarm-runner pr-babysit --target /path/to/repo --pr 42 --max-fix-rounds 3 --json
+swarm-runner pr-babysit --target /path/to/repo --pr 42 --no-jev
+```
+
+`pr-babysit` monitors CI checks, review threads (using Jev `pr_comment_disposition` with
+deterministic fallback), and base-branch drift (`behindBy == 0`), runs bounded isolated-worktree
+fix/rebase rounds, and reports ready-to-merge or escalates cleanly on blockers.
+
+### Day-to-day CLI checks
+
+```sh
+swarm-runner doctor --target /path/to/repo --json       # verify toolchain, providers, and models.toml
+swarm-runner check --target /path/to/repo               # run native static checks + configured jigs
+swarm-runner status --run-dir /path/to/repo/.swarm/runs/<id>
+swarm-runner resume --run-dir /path/to/repo/.swarm/runs/<id>
+swarm-runner gc --target /path/to/repo                  # inspect leftover worktrees/branches
+```
+
+## MCP guide (`swarm-runner hub-mcp`)
+
+`swarm-runner hub-mcp` exposes your running local Hub as a standard, model-agnostic **MCP
+`2024-11-05` JSON-RPC 2.0 server over stdio**. It is strictly additive: an external orchestrator
+(Hermes, Claude Code, Codex, Cursor, or any MCP-capable agent) keeps full autonomy over its own
+shell, files, and multi-repo workflow while orchestrating `swarm-runner` directly without UI click
+gates.
+
+### 1. Make sure the local Hub is running
+
+```sh
+swarm-runner ui            # or open Swarm Runner.app / `swarm-runner service install`
+```
+
+By default `hub-mcp` connects to `SWARM_HUB_URL` or `http://127.0.0.1:7742`.
+
+### 2. Add `swarm-runner` to your agent's MCP config
+
+```json
+{
+  "mcpServers": {
+    "swarm-runner": {
+      "command": "swarm-runner",
+      "args": ["hub-mcp"]
+    }
+  }
+}
+```
+
+Optional flags:
+
+- `--hub-url http://127.0.0.1:7742` — override the local Hub address
+- `--repo /path/to/your/repo` — pin a default repository (any tool call can still pass `repo_id`
+  or `repo_path` for multi-repo orchestration)
+
+If you installed the macOS app without Homebrew, set `"command"` to
+`"/Applications/Swarm Runner.app/Contents/MacOS/swarm-runner-desktop"`.
+
+### 3. Run the interactive onboarding playbook
+
+`hub-mcp` ships a built-in MCP prompt called **`setup_playbook`** (`prompts/list` & `prompts/get`).
+Ask your agent to run `setup_playbook` (or say *"set up swarm-runner"*):
+
+1. It calls `hub_providers(action: "doctor")` silently first and skips anything already configured.
+2. For any missing CLI/OAuth provider, it runs `hub_providers(action: "login")`, waits for you to
+   approve in the browser, and verifies with `test`.
+3. If `OPENROUTER_API_KEY` is not configured, it recommends enabling **TypeSafe Jev**
+   (`typesafe/jev-1.14` via OpenRouter) for ~300 ms verification-lever selection, brief/team
+   routing, PDD fault-matrix checks, and PR-comment triage, and imports the key safely via
+   `hub_providers(action: "import_secret")` using a local `env_var` name or `file_path` (so raw
+   secret bytes never enter your agent's prompt or transcript) or gives you the Hub Settings URL.
+4. It applies role and 2-judge council model assignments (`set_models`) and registers your
+   repository (`hub_repos(action: "register")`).
+
+### Available MCP tools (8 compact, flat-schema tools)
+
+All 8 tools use flat JSON schemas (no `$ref`, `oneOf`, `anyOf`, or `allOf`) so every model family
+and MCP client parses them reliably:
+
+| Tool | Actions |
+| --- | --- |
+| `hub_repos` | `list`, `register`, `remove`, `state`, `diff` |
+| `hub_providers` | `doctor`, `discover`, `login`, `test`, `get_models`, `set_models`, `list_secrets`, `import_secret` |
+| `hub_launch` | `launch_swarm`, `launch_batch`, `create_brief`, `revise_brief` (supports `proof_tier`, `council`, `no_council`, `no_jev`, `benchmark`, `workflow_mode`) |
+| `hub_swarm` | `status`, `board`, `steer`, `stop`, `council_summary`, `jev_receipts` |
+| `hub_escalations` | `list`, `resolve` |
+| `hub_pr_babysit` | `status`, `stop`, `resume`, `merge_now` |
+| `hub_impact` | `scan` |
+| `hub_memory` | `get`, `put` |
+
+Every swarm launched through `hub-mcp` appears live in the Hub and Desktop UI, honors `run-root`
+isolation, runs Jev `t=0` classification (with explicit caller overrides winning), triggers the
+2-judge blind council when configured, and uses the repository's PR babysit settings.
 
 ## How a run works
 
@@ -192,6 +334,12 @@ model = "gpt-5.4"
 
 [failover]
 chain = ["sonnet", "opus"]   # models to switch to when one runs out of quota
+
+[council]
+enabled = true               # 2-judge blind council on multi-ticket / hardened / --council runs
+max_judges = 2               # capped at 2 distinct flagship model families
+max_fix_rounds = 1           # bounded remediation rounds before escalating
+# rubric_path = ".swarm/council-rubric.md"
 ```
 
 For an ACP agent add `command`, for example `command = ["omp", "acp"]`.
@@ -268,7 +416,7 @@ role file, for example, holds the working rules for every mode.
 
 ## Status and known limits
 
-- Version 0.2.0. It is young.
+- Version 0.2.1. It is young.
 - It is developed on macOS and tested in CI on macOS and Windows. `service` uses macOS
   `launchd` and works only there. Releases carry signed and notarized macOS builds, unsigned
   Windows installers (`.msi` and `.exe`), and experimental Linux builds (`.AppImage` and `.deb`).
