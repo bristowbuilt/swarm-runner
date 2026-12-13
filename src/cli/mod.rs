@@ -40,6 +40,7 @@ use crate::core::remote_auth::{DEFAULT_PAIR_TTL_SECS, is_loopback_ip};
 mod bind;
 mod check;
 pub mod gc;
+pub mod hub_mcp;
 pub mod pr_babysit;
 pub mod stop;
 use crate::core::types::{MemberName, ProofTier, RoleId, Seq, WorkflowMode};
@@ -272,6 +273,15 @@ pub enum Commands {
     Stop(stop::StopArgs),
     /// Babysit an open Pull Request (CI checks, review threads, rebases, bounded fix rounds).
     PrBabysit(pr_babysit::PrBabysitArgs),
+    /// Start an autonomous model-agnostic stdio MCP server (2024-11-05) over the local Hub REST API.
+    HubMcp {
+        /// Base URL of the local Swarm Runner Hub (defaults to `SWARM_HUB_URL` or `http://127.0.0.1:7742`).
+        #[arg(long)]
+        hub_url: Option<String>,
+        /// Optional default repository ID or canonical path for multi-repo orchestration.
+        #[arg(long)]
+        repo: Option<String>,
+    },
     /// Manage the persistent macOS `LaunchAgent` daemon for `swarm-runner ui`.
     Service {
         #[command(subcommand)]
@@ -423,6 +433,7 @@ pub async fn run_cli(cli: Cli) -> ExitCode {
         Commands::Service { action } => cmd_service(action).await,
         Commands::Stop(args) => stop::cmd_stop(&args).await,
         Commands::PrBabysit(args) => pr_babysit::cmd_pr_babysit(&args).await,
+        Commands::HubMcp { hub_url, repo } => hub_mcp::run_hub_mcp_cli(hub_url, repo).await,
         Commands::Gc(args) => gc::cmd_gc(&args),
     }
 }

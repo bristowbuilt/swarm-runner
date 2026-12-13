@@ -313,6 +313,36 @@ pub fn build_swarm_pr_body(
     out.trim_end().to_owned()
 }
 
+/// Builds a deterministic Markdown Pull Request body combining [`build_swarm_pr_body`] with
+/// optional compact Council Scorecard and Jev Routing summary sections, redacting secrets and
+/// omitting raw `.swarm/` paths.
+pub fn build_swarm_pr_body_with_reports(
+    title: &str,
+    run_id: &str,
+    summary: &str,
+    linked_issue_numbers: &[u64],
+    council: Option<&crate::core::council::CouncilRunSummary>,
+    jev: Option<&crate::core::jev::JevStatusSummary>,
+    secrets: &[String],
+) -> String {
+    let mut body = build_swarm_pr_body(title, run_id, summary, linked_issue_numbers);
+    if let Some(council_summary) = council {
+        let md = crate::core::council::format_council_pr_summary(council_summary, secrets);
+        if !md.is_empty() {
+            body.push_str("\n\n");
+            body.push_str(&md);
+        }
+    }
+    if let Some(jev_summary) = jev {
+        let md = crate::core::jev::format_jev_pr_summary(jev_summary, secrets);
+        if !md.is_empty() {
+            body.push_str("\n\n");
+            body.push_str(&md);
+        }
+    }
+    crate::core::jev::sanitize_report_markdown(body.trim_end(), secrets)
+}
+
 fn invalid(msg: impl Into<String>) -> CoreError {
     CoreError::InvalidConfig(msg.into())
 }

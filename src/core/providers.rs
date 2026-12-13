@@ -14,6 +14,168 @@ use crate::core::reasoning::{
 };
 use crate::core::types::RoleId;
 
+/// Hard upper bound on council panel size (never 3 redundant judges like opus + fable).
+pub const MAX_COUNCIL_JUDGES: usize = 2;
+
+/// Default maximum remediation fix rounds after Stage 2/3 before escalating to the owner.
+pub const DEFAULT_MAX_FIX_ROUNDS: usize = 1;
+
+/// Hard upper bound on remediation fix rounds to prevent infinite review loops.
+pub const HARD_MAX_FIX_ROUNDS: usize = 3;
+
+const fn default_council_enabled() -> bool {
+    true
+}
+
+const fn default_max_judges() -> usize {
+    MAX_COUNCIL_JUDGES
+}
+
+const fn default_max_fix_rounds() -> usize {
+    DEFAULT_MAX_FIX_ROUNDS
+}
+
+/// Explicit judge target in `[council]` configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CouncilJudgeSpec {
+    pub driver: String,
+    pub provider: String,
+    pub model: String,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub billing: Option<Billing>,
+}
+
+/// `[council]` configuration block inside `ModelsConfig` (`.swarm/models.toml` or global `models.toml`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CouncilConfig {
+    #[serde(default = "default_council_enabled")]
+    pub enabled: bool,
+    #[serde(default = "default_max_judges")]
+    pub max_judges: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub judges: Vec<CouncilJudgeSpec>,
+    #[serde(default = "default_max_fix_rounds")]
+    pub max_fix_rounds: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rubric_path: Option<String>,
+}
+
+impl Default for CouncilConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_judges: MAX_COUNCIL_JUDGES,
+            judges: Vec::new(),
+            max_fix_rounds: DEFAULT_MAX_FIX_ROUNDS,
+            rubric_path: None,
+        }
+    }
+}
+
+impl CouncilConfig {
+    /// Returns `true` when this config equals `Self::default()` (used for clean TOML/JSON serialization).
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Validates hard council caps (`max_judges` in `1..=2`, `judges.len() <= max_judges`,
+    /// distinct model families for explicit pairs, bounded `max_fix_rounds`, safe `rubric_path`).
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.max_judges == 0 || self.max_judges > MAX_COUNCIL_JUDGES {
+            return Err(CoreError::InvalidConfig(format!(
+                "[council].max_judges must be in 1..={MAX_COUNCIL_JUDGES} (got {})",
+                self.max_judges
+            )));
+        }
+        if self.max_fix_rounds > HARD_MAX_FIX_ROUNDS {
+            return Err(CoreError::InvalidConfig(format!(
+                "[council].max_fix_rounds must be <= {HARD_MAX_FIX_ROUNDS} (got {})",
+                self.max_fix_rounds
+            )));
+        }
+        if self.judges.len() > self.max_judges || self.judges.len() > MAX_COUNCIL_JUDGES {
+            return Err(CoreError::InvalidConfig(format!(
+                "[council].judges cannot exceed max_judges={} (hard cap {MAX_COUNCIL_JUDGES}, got {})",
+                self.max_judges,
+                self.judges.len()
+            )));
+        }
+        let mut seen_families = BTreeSet::new();
+        for (idx, judge) in self.judges.iter().enumerate() {
+            if judge.driver.trim().is_empty() {
+                return Err(CoreError::InvalidConfig(format!(
+                    "[council].judges[{idx}].driver must not be empty"
+                )));
+            }
+            if judge.provider.trim().is_empty() {
+                return Err(CoreError::InvalidConfig(format!(
+                    "[council].judges[{idx}].provider must not be empty"
+                )));
+            }
+            if judge.model.trim().is_empty() {
+                return Err(CoreError::InvalidConfig(format!(
+                    "[council].judges[{idx}].model must not be empty"
+                )));
+            }
+            let family = classify_model_family(&judge.provider, &judge.model);
+            if !seen_families.insert(family.clone()) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "[council].judges must belong to distinct model families; duplicate family {family:?} at judges[{idx}] ({}/{})",
+                    judge.provider, judge.model
+                )));
+            }
+        }
+        if let Some(ref raw_path) = self.rubric_path {
+            validate_repo_relative_rubric_path(raw_path)?;
+        }
+        Ok(())
+    }
+}
+
+/// Validates that a configured council rubric path is a clean repo-relative path without
+/// absolute prefixes, drive letters, NUL bytes, or `..` traversal segments.
+pub fn validate_repo_relative_rubric_path(raw: &str) -> Result<String, CoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidConfig(
+            "[council].rubric_path must not be empty".to_owned(),
+        ));
+    }
+    if trimmed.contains('\0') {
+        return Err(CoreError::InvalidConfig(
+            "[council].rubric_path must not contain NUL bytes".to_owned(),
+        ));
+    }
+    if trimmed.starts_with('/') || trimmed.starts_with('\\') {
+        return Err(CoreError::InvalidConfig(format!(
+            "[council].rubric_path must be repo-relative, got absolute path '{trimmed}'"
+        )));
+    }
+    if trimmed.as_bytes().get(1) == Some(&b':')
+        && trimmed
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+    {
+        return Err(CoreError::InvalidConfig(format!(
+            "[council].rubric_path must be repo-relative, got drive-qualified path '{trimmed}'"
+        )));
+    }
+    let normalized = trimmed.replace('\\', "/");
+    for seg in normalized.split('/') {
+        if seg == ".." {
+            return Err(CoreError::InvalidConfig(format!(
+                "[council].rubric_path must not traverse parent directories ('..'): '{trimmed}'"
+            )));
+        }
+    }
+    Ok(normalized)
+}
+
 /// Supported universal CLI / ACP agent harnesses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -96,6 +258,9 @@ pub struct ModelsConfig {
     /// missing means all. Pure data for the UI; nothing enforces it at run time.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub tools: BTreeMap<String, ToolSettings>,
+    /// 2-judge blind whole-run council configuration (`[council]` block).
+    #[serde(default, skip_serializing_if = "CouncilConfig::is_default")]
+    pub council: CouncilConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -169,6 +334,7 @@ impl Default for ModelsConfig {
                 chain: vec!["neon".to_owned(), "opus".to_owned(), "sonnet".to_owned()],
             },
             tools: BTreeMap::new(),
+            council: CouncilConfig::default(),
         }
     }
 }
@@ -322,7 +488,15 @@ impl ModelsConfig {
                     }
                     validate_target(&at, f, models)
                 })
-            })
+            })?;
+        self.council.validate().map_err(|err| err.to_string())?;
+        if models {
+            for (idx, judge) in self.council.judges.iter().enumerate() {
+                model_fits_driver(&judge.driver, &judge.model)
+                    .map_err(|err| format!("council.judges[{idx}]: {err}"))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -920,6 +1094,7 @@ fn recommend_models_config_from_providers(providers: &[DiscoveredProvider]) -> M
                 chain: failover_chain,
             },
             tools: BTreeMap::new(),
+            council: CouncilConfig::default(),
         };
     }
 
@@ -942,6 +1117,7 @@ fn recommend_models_config_from_providers(providers: &[DiscoveredProvider]) -> M
             chain: failover_chain,
         },
         tools: BTreeMap::new(),
+        council: CouncilConfig::default(),
     }
 }
 
@@ -1404,6 +1580,7 @@ mod whole_run_reviewer_tests {
             roles,
             failover: FailoverConfig::default(),
             tools: BTreeMap::new(),
+            council: CouncilConfig::default(),
         };
 
         let rev_default = cfg.resolve(RoleId::Reviewer);

@@ -44,6 +44,7 @@ use swarm_runner::core::desktop::{
 
 const HEADLESS_CLI_FIRST_ARGS: &[&str] = &[
     "mcp-stdio",
+    "hub-mcp",
     "ui",
     "service",
     "check",

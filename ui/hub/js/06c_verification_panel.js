@@ -431,13 +431,13 @@ function renderVerificationSection(board, opts) {
   const headSha = String(board.head_sha || (gate && gate.head_sha) || '').trim(), shortHead = vfShortSha(headSha);
   const obligations = vfPickArray(board.obligations, gate && gate.obligations);
   const proofs = vfCollectUnifiedProofs(board), postShots = vfCollectPostScreenshots(board, opts);
-  const formalProofs = proofs.filter(r => r.kind === 'formal_model');
-  const blastProofs = proofs.filter(r => r.kind === 'blast_radius');
-  const packProofs = proofs.filter(r => r.kind === 'verification_pack');
-  const benchProofs = proofs.filter(r => r.kind === 'benchmark');
+  const formalProofs = proofs.filter(r => r.kind === 'formal_model'), blastProofs = proofs.filter(r => r.kind === 'blast_radius');
+  const packProofs = proofs.filter(r => r.kind === 'verification_pack'), benchProofs = proofs.filter(r => r.kind === 'benchmark');
   const visualProofs = proofs.filter(r => r.kind === 'visual_qa');
   const otherProofs = proofs.filter(r => !['formal_model', 'blast_radius', 'verification_pack', 'benchmark', 'visual_qa'].includes(r.kind));
-  if (!obligations.length && !proofs.length && !postShots.length) return '';
+  const councilHtml = typeof renderCouncilScorecardGroup === 'function' ? renderCouncilScorecardGroup(board.council, headSha) : '';
+  const jevHtml = typeof renderJevReceiptsGroup === 'function' ? renderJevReceiptsGroup(board.jev) : '';
+  if (!obligations.length && !proofs.length && !postShots.length && !councilHtml && !jevHtml) return '';
 
   const badges = [];
   if (shortHead) badges.push(`<span class="pill mut vf-mono" title="Current HEAD ${vfEsc(headSha)}">HEAD ${vfEsc(shortHead)}</span>`);
@@ -454,6 +454,8 @@ function renderVerificationSection(board, opts) {
 
   const parts = [
     obligations.length ? renderObligationsGroup(obligations, headSha, gate) : '',
+    councilHtml,
+    jevHtml,
     formalProofs.length ? renderFormalProofsGroup(formalProofs, headSha) : '',
     blastProofs.length ? renderBlastRadiusGroup(blastProofs, headSha) : '',
     packProofs.length ? renderPackProofsGroup(packProofs, headSha) : '',

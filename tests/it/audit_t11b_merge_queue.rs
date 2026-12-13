@@ -91,10 +91,12 @@ fn run_at(mode: WorkflowMode, detached: bool) -> Run {
         git(&repo, &["commit", "-q", "-m", "second"]);
         git(&repo, &["checkout", "-q", "--detach"]);
     }
+    let mut models = ModelsConfig::default();
+    models.council.enabled = false;
     let (broker, _) = SwarmBroker::open_in_memory_with_models_config(
         repo.clone(),
         tmp.path().join("run"),
-        ModelsConfig::default(),
+        models,
     )
     .unwrap();
     broker.set_workflow_mode(mode).unwrap();

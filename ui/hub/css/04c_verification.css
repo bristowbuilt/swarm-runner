@@ -52,7 +52,7 @@
 .vf-ob-detail { font-size: 12px; color: var(--fg-soft); overflow-wrap: anywhere; }
 .vf-ob-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
 
-.vf-subcard, .vf-pack-card, .vf-bench-card {
+.vf-subcard, .vf-pack-card, .vf-bench-card, .vf-council-card, .vf-jev-card {
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -61,6 +61,44 @@
   background: var(--card-alt);
   border: 1px solid var(--bd);
 }
+
+.vf-council-mean { font-size: 15px; font-weight: 700; color: var(--fg); }
+.vf-council-judges, .vf-council-findings, .vf-jev-list, .vf-jev-decisions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.vf-council-judge, .vf-council-delta, .vf-jev-dec-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: var(--card);
+  border: 1px solid var(--bd);
+  font-size: 12px;
+}
+.vf-council-judge { justify-content: space-between; }
+.vf-council-judge-main { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.vf-council-judge-id, .vf-jev-dec-key { font-weight: 600; color: var(--fg); }
+.vf-council-judge-score { font-weight: 700; color: var(--fg); }
+.vf-council-findings { margin-top: 8px; }
+.vf-council-finding, .vf-jev-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: 10px;
+  background: var(--card);
+  border: 1px solid var(--bd);
+}
+.vf-council-loc {
+  font-size: 11.5px;
+  color: var(--fg-soft);
+  margin-left: auto;
+}
+.vf-jev-dec-key { margin-right: auto; }
 
 .vf-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .vf-head-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; font-weight: 600; font-size: 13px; color: var(--fg); }
@@ -220,10 +258,11 @@
 }
 
 @media (max-width: 640px) {
-  .vf-ob-row, .vf-subcard, .vf-pack-card, .vf-bench-card, .vf-proof-row, .vf-ledger-row { padding: 10px; }
+  .vf-ob-row, .vf-subcard, .vf-pack-card, .vf-bench-card, .vf-council-card, .vf-jev-card, .vf-proof-row, .vf-ledger-row { padding: 10px; }
   .vf-head { flex-direction: column; align-items: flex-start; }
   .vf-svg-wrap { padding: 6px; }
-  .vf-feature-row, .vf-bench-metric { align-items: flex-start; }
-  .vf-bench-metric-name { width: 100%; margin-right: 0; }
+  .vf-feature-row, .vf-bench-metric, .vf-council-judge, .vf-jev-dec-row { align-items: flex-start; }
+  .vf-bench-metric-name, .vf-jev-dec-key { width: 100%; margin-right: 0; }
+  .vf-council-loc { margin-left: 0; }
   .vf-explain-row { grid-template-columns: 1fr; gap: 2px; }
 }

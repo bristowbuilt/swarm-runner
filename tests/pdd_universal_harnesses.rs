@@ -1176,6 +1176,7 @@ async fn inv_u5_global_model_settings_and_diagnostics_apis() {
             chain: vec!["repo-b-default".to_owned()],
         },
         tools: std::collections::BTreeMap::new(),
+        council: swarm_runner::core::council::CouncilConfig::default(),
     };
     fs::write(
         h.repo_b.join(".swarm/models.toml"),
@@ -1246,6 +1247,7 @@ async fn inv_u5_global_model_settings_and_diagnostics_apis() {
             chain: vec!["sonnet-builder".to_owned(), "opus".to_owned()],
         },
         tools: std::collections::BTreeMap::new(),
+        council: swarm_runner::core::council::CouncilConfig::default(),
     };
 
     let put_ok = h
@@ -1516,6 +1518,7 @@ async fn resolve_effective_models_config_prefers_repo_then_global_then_auto() {
         roles: BTreeMap::new(),
         failover: FailoverConfig::default(),
         tools: std::collections::BTreeMap::new(),
+        council: swarm_runner::core::council::CouncilConfig::default(),
     };
 
     // 2. Global exists -> Global

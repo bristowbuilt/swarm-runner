@@ -250,6 +250,7 @@ async fn hub_settings_api_and_ui_expose_per_role_reasoning_effort() {
             chain: vec!["neon".to_owned()],
         },
         tools: std::collections::BTreeMap::new(),
+        council: swarm_runner::core::council::CouncilConfig::default(),
     };
 
     let mut put_req = Request::builder()

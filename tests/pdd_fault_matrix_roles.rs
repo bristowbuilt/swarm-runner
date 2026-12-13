@@ -353,6 +353,7 @@ fn base_ui_ctx<'a>(
         bench_files_changed: false,
         benchmark_opt_in: false,
         discovered_benchmarks: &[],
+        council_gate: None,
     }
 }
 
@@ -743,6 +744,7 @@ fn inv_t2_cross_family_whole_run_reviewer_unit_scenarios() {
         roles,
         failover: FailoverConfig::default(),
         tools: BTreeMap::new(),
+        council: swarm_runner::core::council::CouncilConfig::default(),
     };
     let rev_sel = select_whole_run_reviewer(
         &reverse_cfg,
@@ -765,6 +767,7 @@ fn inv_t2_cross_family_whole_run_reviewer_unit_scenarios() {
         roles: same_fam_roles,
         failover: FailoverConfig::default(),
         tools: BTreeMap::new(),
+        council: swarm_runner::core::council::CouncilConfig::default(),
     };
     let same_fam_sel = select_whole_run_reviewer(
         &same_fam_cfg,
@@ -867,6 +870,7 @@ proptest! {
             roles,
             failover: FailoverConfig::default(),
             tools: BTreeMap::new(),
+            council: swarm_runner::core::council::CouncilConfig::default(),
         };
         let ticket_model = reviewer_pair.1.model.clone();
         let ticket_family = classify_model_family(&reviewer_pair.1.provider, &ticket_model);
@@ -1053,6 +1057,7 @@ fn inv_t2_broker_spawns_cross_family_whole_run_reviewer() {
         roles: single_roles,
         failover: FailoverConfig::default(),
         tools: BTreeMap::new(),
+        council: swarm_runner::core::council::CouncilConfig::default(),
     };
     let (single_broker, _) = SwarmBroker::open_in_memory_with_models_config(
         repo,

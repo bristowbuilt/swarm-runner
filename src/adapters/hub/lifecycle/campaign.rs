@@ -44,6 +44,28 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         goal_override: Option<String>,
         proof_tier_override: Option<ProofTier>,
     ) -> Result<RunRecord, HubError> {
+        self.launch_brief_with_overrides(
+            repo_id,
+            brief_id,
+            title_override,
+            goal_override,
+            proof_tier_override,
+            &crate::core::jev::LaunchOverrides::default(),
+        )
+    }
+
+    /// Launches a single brief as a Batch of 1 while forwarding explicit C0 [`crate::core::jev::LaunchOverrides`]
+    /// (`council`, `no_jev`, `benchmark`, etc.) into `classify_and_apply_launch_blocking` BEFORE
+    /// any external Jev request is issued or the coordinator starts its first turn.
+    pub fn launch_brief_with_overrides(
+        self: &Arc<Self>,
+        repo_id: &str,
+        brief_id: &str,
+        title_override: Option<String>,
+        goal_override: Option<String>,
+        proof_tier_override: Option<ProofTier>,
+        extra_overrides: &crate::core::jev::LaunchOverrides,
+    ) -> Result<RunRecord, HubError> {
         let (repo, store) = self.open_store(repo_id)?;
         let active_guard = self.acquire_launch_slot(repo_id, &repo.name)?;
         let mut brief = store.get_brief_proposal(brief_id)?;
@@ -66,7 +88,15 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
 
         let briefs = [brief];
         let campaign = validate_and_build_campaign(&briefs, None, &BTreeMap::new())?;
-        self.finish_campaign_launch(repo_id, &repo, &store, active_guard, &briefs, &campaign)
+        self.finish_campaign_launch_with_overrides(
+            repo_id,
+            &repo,
+            &store,
+            active_guard,
+            &briefs,
+            &campaign,
+            extra_overrides,
+        )
     }
 
     /// Launches a validated Batch campaign atomically from 1..=16 pending brief proposals
@@ -77,6 +107,25 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         brief_ids: &[String],
         title_override: Option<String>,
         depends_on: Option<BTreeMap<String, Vec<String>>>,
+    ) -> Result<RunRecord, HubError> {
+        self.launch_brief_group_with_overrides(
+            repo_id,
+            brief_ids,
+            title_override,
+            depends_on,
+            &crate::core::jev::LaunchOverrides::default(),
+        )
+    }
+
+    /// Launches a validated Batch campaign atomically with explicit C0 [`crate::core::jev::LaunchOverrides`]
+    /// applied prior to `t=0` Jev classification and coordinator spawn.
+    pub fn launch_brief_group_with_overrides(
+        self: &Arc<Self>,
+        repo_id: &str,
+        brief_ids: &[String],
+        title_override: Option<String>,
+        depends_on: Option<BTreeMap<String, Vec<String>>>,
+        extra_overrides: &crate::core::jev::LaunchOverrides,
     ) -> Result<RunRecord, HubError> {
         let (repo, store) = self.open_store(repo_id)?;
         // Hold the active-swarm guard across validation and launch so self-update mutual exclusion
@@ -91,10 +140,43 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         let deps_map = depends_on.unwrap_or_default();
         let campaign = validate_and_build_campaign(&briefs, clean_title.as_deref(), &deps_map)?;
 
-        self.finish_campaign_launch(repo_id, &repo, &store, active_guard, &briefs, &campaign)
+        self.finish_campaign_launch_with_overrides(
+            repo_id,
+            &repo,
+            &store,
+            active_guard,
+            &briefs,
+            &campaign,
+            extra_overrides,
+        )
     }
 
+    #[cfg(test)]
     pub(in crate::adapters::hub) fn finish_campaign_launch(
+        self: &Arc<Self>,
+        repo_id: &str,
+        repo: &RegisteredRepo,
+        store: &AdvisorStore,
+        active_guard: std::sync::MutexGuard<'_, HashMap<String, ActiveSwarm>>,
+        briefs: &[BriefProposal],
+        campaign: &ValidatedCampaign,
+    ) -> Result<RunRecord, HubError> {
+        self.finish_campaign_launch_with_overrides(
+            repo_id,
+            repo,
+            store,
+            active_guard,
+            briefs,
+            campaign,
+            &crate::core::jev::LaunchOverrides::default(),
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal launch pipeline carries active lock guard, validated briefs, campaign, and explicit overrides"
+    )]
+    fn finish_campaign_launch_with_overrides(
         self: &Arc<Self>,
         repo_id: &str,
         repo: &RegisteredRepo,
@@ -102,6 +184,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         mut active_guard: std::sync::MutexGuard<'_, HashMap<String, ActiveSwarm>>,
         briefs: &[BriefProposal],
         campaign: &ValidatedCampaign,
+        extra_overrides: &crate::core::jev::LaunchOverrides,
     ) -> Result<RunRecord, HubError> {
         if self.is_update_in_progress() {
             return Err(HubError::SelfUpdateConflict(
@@ -117,15 +200,16 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         let run_dir = repo_path.join(".swarm").join("runs").join(&run_id);
 
         let setup_res: Result<(Arc<SwarmBroker>, String, RunRecord, Vec<BriefProposal>), HubError> =
-            prepare_campaign_broker(
-                &repo_path,
-                &run_dir,
-                &self.hub_home,
-                &run_id,
+            prepare_campaign_broker(&PrepareBrokerInput {
+                repo_path: &repo_path,
+                run_dir: &run_dir,
+                hub_home: &self.hub_home,
+                run_id: &run_id,
                 briefs,
                 campaign,
                 store,
-            );
+                extra_overrides,
+            });
 
         let (broker, coord_token, rec, updated_briefs) = setup_res.inspect_err(|_| {
             let _ = fs::remove_dir_all(&run_dir);
@@ -233,19 +317,28 @@ fn detect_repo_checkout_state(repo_path: &Path) -> RepoCheckoutState {
     }
 }
 
+struct PrepareBrokerInput<'a> {
+    repo_path: &'a Path,
+    run_dir: &'a Path,
+    hub_home: &'a Path,
+    run_id: &'a str,
+    briefs: &'a [BriefProposal],
+    campaign: &'a ValidatedCampaign,
+    store: &'a AdvisorStore,
+    extra_overrides: &'a crate::core::jev::LaunchOverrides,
+}
+
 fn prepare_campaign_broker(
-    repo_path: &Path,
-    run_dir: &Path,
-    hub_home: &Path,
-    run_id: &str,
-    briefs: &[BriefProposal],
-    campaign: &ValidatedCampaign,
-    store: &AdvisorStore,
+    input: &PrepareBrokerInput<'_>,
 ) -> Result<(Arc<SwarmBroker>, String, RunRecord, Vec<BriefProposal>), HubError> {
-    let gh_binding = store.get_repo_integrations().ok().and_then(|c| c.github);
-    let checkout_state = detect_repo_checkout_state(repo_path);
+    let gh_binding = input
+        .store
+        .get_repo_integrations()
+        .ok()
+        .and_then(|c| c.github);
+    let checkout_state = detect_repo_checkout_state(input.repo_path);
     let pr_per_swarm = gh_binding.as_ref().is_some_and(|g| g.pr_per_swarm);
-    let current_branch = git::current_branch(repo_path);
+    let current_branch = git::current_branch(input.repo_path);
     let base_branch = gh_binding
         .as_ref()
         .map(|gh| super::github_pr::effective_base_branch(gh).to_owned());
@@ -256,9 +349,9 @@ fn prepare_campaign_broker(
         base_branch: base_branch.as_deref(),
     }) == RunRootIsolationDecision::IsolateRunRoot;
 
-    let project_cfg = load_or_detect_project_config(repo_path).unwrap_or_default();
+    let project_cfg = load_or_detect_project_config(input.repo_path).unwrap_or_default();
     if let Err(issues) =
-        worktree_cache::run_launch_preflight(repo_path, &project_cfg, isolate_run_root, &[])
+        worktree_cache::run_launch_preflight(input.repo_path, &project_cfg, isolate_run_root, &[])
     {
         return Err(HubError::Core(CoreError::InvalidConfig(
             worktree_cache::format_launch_preflight_error(&issues),
@@ -267,16 +360,16 @@ fn prepare_campaign_broker(
 
     let mut run_root_rollback: Option<CreatedRunRootRollback<'_>> = None;
     let broker_repo_root = if isolate_run_root {
-        let branch = build_swarm_pr_branch(run_id, &campaign.title);
-        let run_root = super::run_root_worktree_dir(run_dir);
+        let branch = build_swarm_pr_branch(input.run_id, &input.campaign.title);
+        let run_root = super::run_root_worktree_dir(input.run_dir);
         if let Some(parent) = run_root.parent() {
             fs::create_dir_all(parent)?;
         }
-        let branch_existed_before = git::branch_exists(repo_path, &branch);
+        let branch_existed_before = git::branch_exists(input.repo_path, &branch);
         let created =
-            git::create_worktree(repo_path, &run_root, &branch).map_err(BrokerError::Git)?;
+            git::create_worktree(input.repo_path, &run_root, &branch).map_err(BrokerError::Git)?;
         run_root_rollback = Some(CreatedRunRootRollback {
-            repo_path,
+            repo_path: input.repo_path,
             worktree_dir: created.clone(),
             branch_name: branch,
             branch_existed_before,
@@ -284,63 +377,73 @@ fn prepare_campaign_broker(
         });
         created
     } else {
-        repo_path.to_path_buf()
+        input.repo_path.to_path_buf()
     };
 
-    let workflow_mode = campaign.workflow_mode();
-    let (broker, coord_token) =
-        SwarmBroker::open_for_hub(broker_repo_root, run_dir.to_path_buf(), hub_home)?;
-    let explicit_overrides = crate::core::jev::LaunchOverrides {
-        proof_tier: Some(campaign.proof_tier),
-        workflow_mode: Some(workflow_mode),
-        benchmark: briefs.iter().any(|b| b.benchmark_required).then_some(true),
-        ..crate::core::jev::LaunchOverrides::default()
-    };
+    let (broker, coord_token) = SwarmBroker::open_for_hub(
+        broker_repo_root,
+        input.run_dir.to_path_buf(),
+        input.hub_home,
+    )?;
+    let explicit_overrides = build_campaign_launch_overrides(input);
     let resolved_launch = crate::adapters::jev::classify_and_apply_launch_blocking(
         &broker,
-        hub_home,
-        &campaign.composed_goal,
+        input.hub_home,
+        &input.campaign.composed_goal,
         &explicit_overrides,
         &crate::core::jev::DeterministicDiffTriggers::default(),
     )?;
-    let effective_proof_tier = resolved_launch.proof_tier;
-    let effective_workflow_mode = resolved_launch.workflow_mode;
     let coordinator = MemberName::coordinator();
-    broker.set_title(&coordinator, &campaign.title)?;
-    for ticket in &campaign.tickets {
+    broker.set_title(&coordinator, &input.campaign.title)?;
+    for ticket in &input.campaign.tickets {
         broker.create_channel(&coordinator, &ticket.channel, &ticket.title)?;
     }
-    broker.set_tickets(&campaign.run_tickets())?;
-    broker.set_plan(&coordinator, build_campaign_initial_plan(campaign))?;
+    broker.set_tickets(&input.campaign.run_tickets())?;
+    broker.set_plan(&coordinator, build_campaign_initial_plan(input.campaign))?;
     let broker = Arc::new(broker);
 
-    let started_at_utc = Utc::now().to_rfc3339();
     let effective_goal = super::github_pr::augment_goal_for_pr_per_swarm(
-        &campaign.composed_goal,
+        &input.campaign.composed_goal,
         gh_binding.as_ref(),
-        run_id,
-        &campaign.title,
+        input.run_id,
+        &input.campaign.title,
     );
     let rec = RunRecord {
-        run_id: run_id.to_owned(),
-        title: campaign.title.clone(),
+        run_id: input.run_id.to_owned(),
+        title: input.campaign.title.clone(),
         goal: effective_goal,
-        run_dir: run_dir.to_string_lossy().into_owned(),
-        proof_tier: effective_proof_tier,
-        workflow_mode: effective_workflow_mode,
+        run_dir: input.run_dir.to_string_lossy().into_owned(),
+        proof_tier: resolved_launch.proof_tier,
+        workflow_mode: resolved_launch.workflow_mode,
         status: "running".to_owned(),
-        started_at_utc,
+        started_at_utc: Utc::now().to_rfc3339(),
         finished_at_utc: None,
         summary: String::new(),
     };
-    let updated_briefs = store.record_campaign_launch(&rec, briefs)?;
-    for brief in briefs {
-        super::github_pr::attach_run_to_brief_issue_link(store, &brief.id, run_id);
+    let updated_briefs = input.store.record_campaign_launch(&rec, input.briefs)?;
+    for brief in input.briefs {
+        super::github_pr::attach_run_to_brief_issue_link(input.store, &brief.id, input.run_id);
     }
     if let Some(rollback) = run_root_rollback.as_mut() {
         rollback.disarm();
     }
     Ok((broker, coord_token, rec, updated_briefs))
+}
+
+fn build_campaign_launch_overrides(
+    input: &PrepareBrokerInput<'_>,
+) -> crate::core::jev::LaunchOverrides {
+    let brief_overrides = crate::core::jev::LaunchOverrides {
+        proof_tier: Some(input.campaign.proof_tier),
+        workflow_mode: Some(input.campaign.workflow_mode()),
+        benchmark: input
+            .briefs
+            .iter()
+            .any(|b| b.benchmark_required)
+            .then_some(true),
+        ..crate::core::jev::LaunchOverrides::default()
+    };
+    crate::adapters::jev::merge_launch_overrides(&brief_overrides, input.extra_overrides)
 }
 
 pub(super) fn spawn_linear_launch_sync<E: TurnExecutor + 'static>(

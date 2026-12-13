@@ -421,6 +421,7 @@ mod tests {
             roles: BTreeMap::new(),
             failover: FailoverConfig::default(),
             tools: std::collections::BTreeMap::new(),
+            council: crate::core::council::CouncilConfig::default(),
         };
         let err = save_global_models_config(&hub_home, &bad);
         assert!(matches!(err, Err(ConfigError::Invalid { .. })));
@@ -442,6 +443,7 @@ mod tests {
                 chain: vec!["sonnet".to_owned(), "gpt-5.4".to_owned()],
             },
             tools: std::collections::BTreeMap::new(),
+            council: crate::core::council::CouncilConfig::default(),
         };
 
         let saved_path = save_global_models_config(&hub_home, &cfg).expect("save global");
@@ -470,6 +472,7 @@ mod tests {
             roles: BTreeMap::new(),
             failover: FailoverConfig::default(),
             tools: std::collections::BTreeMap::new(),
+            council: crate::core::council::CouncilConfig::default(),
         };
 
         // 1. Neither repo nor global -> Auto
@@ -486,6 +489,7 @@ mod tests {
             roles: global_roles,
             failover: FailoverConfig::default(),
             tools: std::collections::BTreeMap::new(),
+            council: crate::core::council::CouncilConfig::default(),
         };
         save_global_models_config(&hub_home, &global_cfg).expect("save global");
 
@@ -500,6 +504,7 @@ mod tests {
             roles: BTreeMap::new(),
             failover: FailoverConfig::default(),
             tools: std::collections::BTreeMap::new(),
+            council: crate::core::council::CouncilConfig::default(),
         };
         fs::write(
             repo.join(".swarm/models.toml"),

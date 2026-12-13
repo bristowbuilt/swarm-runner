@@ -56,8 +56,11 @@ fn init_repo(dir: &Path) {
     git(dir, &["commit", "-q", "-m", "init"]);
 }
 fn open_b(r: &Path, d: &Path) -> SwarmBroker {
-    let f = SwarmBroker::open_in_memory_with_models_config;
-    f(r.into(), d.into(), ModelsConfig::default()).unwrap().0
+    let mut models = ModelsConfig::default();
+    models.council.enabled = false;
+    SwarmBroker::open_in_memory_with_models_config(r.into(), d.into(), models)
+        .unwrap()
+        .0
 }
 fn add_res(b: &SwarmBroker, n: &str, role: RoleId, workspace: WorkspaceMode) -> Result<(), String> {
     let p = AddWorkerParams {

@@ -44,6 +44,9 @@ const BENCHMARK_REQUIRED_META_KEY: &str = "benchmark_required";
 const VISUAL_WAIVER_META_KEY: &str = "visual_waiver";
 const JEV_LAUNCH_PLAN_META_KEY: &str = "jev_launch_plan";
 const JEV_DISABLED_META_KEY: &str = "jev_disabled";
+const COUNCIL_OVERRIDE_META_KEY: &str = "council_override";
+const COUNCIL_SNAPSHOT_PATH_META_KEY: &str = "council_snapshot_path";
+const COUNCIL_DOWNGRADE_REASON_META_KEY: &str = "council_downgrade_reason";
 
 /// Legacy `pdd{action:"record_verification"}` shim arguments mapped onto Verification v2 proofs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -62,6 +65,9 @@ struct GateStoreSnapshot {
     tickets: Vec<Ticket>,
     benchmark_required: bool,
     visual_waiver: Option<VisualWaiver>,
+    council_state: Option<crate::core::council::CouncilState>,
+    jev_launch_plan: Option<crate::core::jev::ResolvedLaunchPlan>,
+    council_override: Option<bool>,
 }
 
 /// All SQLite + git gate fields needed by `GET /board`, collected with minimal locks and git calls.
@@ -76,6 +82,8 @@ pub(crate) struct BoardSnapshotData {
     pub(crate) ledger: VerificationLedger,
     pub(crate) head_sha: Option<String>,
     pub(crate) completion_gate: CompletionGateResult,
+    pub(crate) council: Option<crate::core::council::CouncilRunSummary>,
+    pub(crate) jev: Option<crate::core::jev::JevStatusSummary>,
 }
 
 fn off_async_threads<T>(f: impl FnOnce() -> T) -> T {
@@ -238,6 +246,543 @@ impl SwarmBroker {
     ) -> Result<Vec<crate::core::jev::JevDecisionReceipt>, BrokerError> {
         let guard = self.lock_store()?;
         Ok(guard.list_jev_receipts()?)
+    }
+
+    /// Persists a council round summary row into `run.db`.
+    pub fn record_council_round(
+        &self,
+        round: &crate::core::council::CouncilRoundRecord,
+    ) -> Result<(), BrokerError> {
+        let guard = self.lock_store()?;
+        Ok(guard.record_council_round(round)?)
+    }
+
+    /// Persists a council judge/stage submission event into `run.db`.
+    pub fn record_council_judge_event(
+        &self,
+        event: &crate::core::council::CouncilJudgeEvent,
+    ) -> Result<(), BrokerError> {
+        let guard = self.lock_store()?;
+        Ok(guard.record_council_judge_event(event)?)
+    }
+
+    /// Persists Stage 2 trace-audit triage entries into `run.db`.
+    pub fn record_council_triage(
+        &self,
+        round_id: &str,
+        head_sha: &str,
+        entries: &[crate::core::council::TriageEntry],
+    ) -> Result<(), BrokerError> {
+        let guard = self.lock_store()?;
+        Ok(guard.record_council_triage(round_id, head_sha, entries)?)
+    }
+
+    /// Loads the persisted council summary for this run from `run.db`, if any.
+    pub fn get_council_summary(
+        &self,
+    ) -> Result<Option<crate::core::council::CouncilRunSummary>, BrokerError> {
+        let guard = self.lock_store()?;
+        Ok(guard.load_council_summary()?)
+    }
+
+    /// Lists all persisted council judge/stage events for `round_id` from `run.db`.
+    pub fn list_council_judge_events(
+        &self,
+        round_id: &str,
+    ) -> Result<Vec<crate::core::council::CouncilJudgeEvent>, BrokerError> {
+        let guard = self.lock_store()?;
+        Ok(guard.list_council_judge_events(round_id)?)
+    }
+
+    /// Lists all persisted council Stage 2 triage entries for `round_id` from `run.db`.
+    pub fn list_council_triage(
+        &self,
+        round_id: &str,
+    ) -> Result<Vec<crate::core::council::TriageEntry>, BrokerError> {
+        let guard = self.lock_store()?;
+        Ok(guard.list_council_triage(round_id)?)
+    }
+
+    /// Initializes and persists a live 2-judge blind council on `head_sha` in `run.db`.
+    pub fn start_council(
+        &self,
+        head_sha: String,
+        max_fix_rounds: usize,
+        expected_judges: Vec<String>,
+    ) -> Result<crate::core::council::CouncilState, BrokerError> {
+        let state =
+            crate::core::council::CouncilState::new(head_sha, max_fix_rounds, expected_judges)?;
+        let guard = self.lock_store()?;
+        guard.save_council_state(&state)?;
+        Ok(state)
+    }
+
+    /// Loads the persisted live council state from `run.db`, if a council was started.
+    pub fn get_council_state(
+        &self,
+    ) -> Result<Option<crate::core::council::CouncilState>, BrokerError> {
+        let guard = self.lock_store()?;
+        Ok(guard.load_council_state()?)
+    }
+
+    /// Persists an explicit CLI/run council override (`Some(true)` for `--council`,
+    /// `Some(false)` for `--no-council`, `None` to clear).
+    pub fn set_council_override(&self, enabled: Option<bool>) -> Result<(), BrokerError> {
+        let encoded = serde_json::to_string(&enabled)?;
+        let guard = self.lock_store()?;
+        guard.set_meta(COUNCIL_OVERRIDE_META_KEY, &encoded)?;
+        Ok(())
+    }
+
+    /// Loads any persisted explicit CLI/run council override.
+    pub fn get_council_override(&self) -> Result<Option<bool>, BrokerError> {
+        let guard = self.lock_store()?;
+        match guard.get_meta(COUNCIL_OVERRIDE_META_KEY)? {
+            Some(raw) => Ok(serde_json::from_str(&raw).unwrap_or(None)),
+            None => Ok(None),
+        }
+    }
+
+    /// Coordinator-only end-to-end 2-judge blind council launcher:
+    /// 1. Selects 2 distinct flagship model families from healthy providers via `select_council_judges`
+    ///    (`PreflightError` -> error; `EscalateSingleFamily` -> structured `escalate` offering downgrade).
+    /// 2. Resolves the scoring rubric with mandatory Rule 5 via `resolve_council_rubric`.
+    /// 3. Materializes a physically `.swarm/`-free blind snapshot of `HEAD` under `run_dir/council/`.
+    /// 4. Initializes `CouncilState` in `run.db` and spawns both judges into that blind snapshot.
+    pub fn launch_blind_council(
+        &self,
+        actor: &MemberName,
+        healthy_providers_override: Option<&[crate::core::providers::ProviderId]>,
+        explicit_override: Option<bool>,
+    ) -> Result<serde_json::Value, BrokerError> {
+        use crate::core::council::{CouncilPanelSelection, select_council_judges};
+
+        if !actor.is_coordinator() {
+            return Err(council_denied(
+                actor,
+                "only @coordinator may start the 2-judge blind council".to_owned(),
+            ));
+        }
+        let head_sha = self.current_head_sha().ok_or_else(|| {
+            BrokerError::Core(CoreError::InvalidConfig(
+                "cannot start 2-judge blind council outside a git repository".to_owned(),
+            ))
+        })?;
+        let explicit_request = explicit_override.unwrap_or_else(|| self.is_council_explicit());
+        let ticket_reviewer_families = self.collect_ticket_reviewer_families()?;
+        let healthy_providers = match healthy_providers_override {
+            Some(list) => list.to_vec(),
+            None => discover_healthy_providers_blocking(&self.effective_hub_home()),
+        };
+
+        match select_council_judges(
+            self.models_config(),
+            &healthy_providers,
+            &ticket_reviewer_families,
+            explicit_request,
+        )? {
+            CouncilPanelSelection::PreflightError { message, .. } => {
+                Err(BrokerError::Core(CoreError::InvalidConfig(message)))
+            }
+            CouncilPanelSelection::EscalateSingleFamily {
+                single_candidate,
+                family,
+                reason,
+            } => self.escalate_single_family_council(actor, &single_candidate, &family, &reason),
+            CouncilPanelSelection::Ready { judges } => {
+                self.spawn_ready_blind_council(actor, &head_sha, &judges)
+            }
+        }
+    }
+
+    /// Coordinator-only transition into bounded remediation Fix Round `fix_round + 1` on `HEAD`:
+    /// validates the state transition first, refreshes the existing `.swarm/`-free blind snapshot
+    /// **in place** (so already-spawned judge actors immediately see the fixed files at their
+    /// live `cwd`), saves the updated `CouncilState` ONLY after the refreshed snapshot exists, and
+    /// posts targeted `@judge` fix-verify dispatches (propagating all errors without swallowing).
+    pub fn start_council_fix_round(
+        &self,
+        actor: &MemberName,
+        new_head_sha: Option<String>,
+    ) -> Result<crate::core::council::FixRoundDispatch, BrokerError> {
+        if !actor.is_coordinator() {
+            return Err(council_denied(
+                actor,
+                "only @coordinator may start a council remediation fix round".to_owned(),
+            ));
+        }
+        let target_head = new_head_sha
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.current_head_sha())
+            .ok_or_else(|| {
+                BrokerError::Core(CoreError::InvalidConfig(
+                    "cannot determine HEAD commit SHA for start_fix_round".to_owned(),
+                ))
+            })?;
+
+        // 1. Validate transition on a cloned state BEFORE mutating run.db or disk.
+        let (mut next_state, recorded_snap) = {
+            let guard = self.lock_store()?;
+            let state = guard.load_council_state()?.ok_or_else(|| {
+                BrokerError::Core(CoreError::InvalidConfig(
+                    "no active council evaluation in this run; start council first".to_owned(),
+                ))
+            })?;
+            let snap = guard.get_meta(COUNCIL_SNAPSHOT_PATH_META_KEY)?;
+            (state, snap)
+        };
+        let dispatch = next_state.start_fix_round(target_head)?;
+
+        // 2. Refresh the existing blind snapshot IN PLACE (fail before persisting state if git/IO fails).
+        let snap_dir = self.resolve_active_blind_snapshot_dir(
+            recorded_snap.as_deref(),
+            &dispatch.target_judges,
+            &dispatch.head_sha,
+        )?;
+        let refreshed = crate::adapters::council::refresh_blind_snapshot_in_place(
+            self.repo_root(),
+            &dispatch.head_sha,
+            &snap_dir,
+        )
+        .map_err(|err| BrokerError::Core(CoreError::InvalidConfig(err.to_string())))?;
+
+        // 3. Persist updated state + snapshot path ONLY after the refreshed snapshot exists on disk.
+        {
+            let guard = self.lock_store()?;
+            guard.set_meta(
+                COUNCIL_SNAPSHOT_PATH_META_KEY,
+                &refreshed.root.to_string_lossy(),
+            )?;
+            guard.save_council_state(&next_state)?;
+        }
+
+        // 4. Notify ONLY the raising judges (propagating any board post error).
+        for (judge_id, finding_ids) in &dispatch.target_judges {
+            let msg = format!(
+                "@{judge_id} Fix Round {} landed at `{}` (your blind snapshot workspace has been refreshed in place) — perform narrow `fix_verify` ONLY for your surviving P0/P1 finding(s): [{}]. Submit via `council_submit{{stage:\"fix_verify\", judge_id:\"{judge_id}\", fix_round:{}, items:[...]}}`.",
+                dispatch.fix_round,
+                dispatch.head_sha,
+                finding_ids.join(", "),
+                dispatch.fix_round
+            );
+            self.post_message(actor, Some("main"), &msg)?;
+        }
+
+        Ok(dispatch)
+    }
+
+    /// Coordinator-only explicit downgrade from a 2-judge blind council to a single cross-family
+    /// reviewer (used after owner confirms `EscalateSingleFamily`). Records the justification in
+    /// `run.db`, posts a transparent `[fyi]` audit line on `#main`, and sets `council_override = false`.
+    pub fn downgrade_council_to_single_reviewer(
+        &self,
+        actor: &MemberName,
+        reason: &str,
+    ) -> Result<serde_json::Value, BrokerError> {
+        if !actor.is_coordinator() {
+            return Err(council_denied(
+                actor,
+                "only @coordinator may downgrade the 2-judge council to a single reviewer"
+                    .to_owned(),
+            ));
+        }
+        let trimmed = reason.trim();
+        if trimmed.chars().count() < crate::core::completion::MIN_GATE_OVERRIDE_LEN {
+            return Err(BrokerError::Core(CoreError::InvalidConfig(format!(
+                "council downgrade reason must be at least {} characters",
+                crate::core::completion::MIN_GATE_OVERRIDE_LEN
+            ))));
+        }
+        {
+            let guard = self.lock_store()?;
+            guard.set_meta(COUNCIL_DOWNGRADE_REASON_META_KEY, trimmed)?;
+            let encoded = serde_json::to_string(&Some(false))?;
+            guard.set_meta(COUNCIL_OVERRIDE_META_KEY, &encoded)?;
+        }
+        let audit_msg = format!(
+            "[fyi] 2-judge blind council explicitly downgraded to single cross-family reviewer: {trimmed}"
+        );
+        self.post_message(actor, Some("main"), &audit_msg)?;
+        Ok(serde_json::json!({
+            "status": "downgraded",
+            "stage": "downgrade",
+            "reason": trimmed,
+        }))
+    }
+
+    /// Removes the temporary out-of-repo blind snapshot directory created for this run, if any.
+    pub fn cleanup_blind_council_snapshot(&self) {
+        let recorded = self
+            .lock_store()
+            .ok()
+            .and_then(|g| g.get_meta(COUNCIL_SNAPSHOT_PATH_META_KEY).ok().flatten());
+        let Some(raw_path) = recorded else {
+            return;
+        };
+        let path = PathBuf::from(&raw_path);
+        let expected_root = std::env::temp_dir().join("swarm-runner-council-snapshots");
+        let canon_expected =
+            crate::adapters::platform::canonicalize(&expected_root).unwrap_or(expected_root);
+        let canon_path =
+            crate::adapters::platform::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        if canon_path.starts_with(&canon_expected) && canon_path != canon_expected {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+
+    fn resolve_active_blind_snapshot_dir(
+        &self,
+        recorded_snap: Option<&str>,
+        target_judges: &BTreeMap<String, Vec<String>>,
+        head_sha: &str,
+    ) -> Result<PathBuf, BrokerError> {
+        let canon_repo = crate::adapters::platform::canonicalize(self.repo_root())
+            .unwrap_or_else(|_| self.repo_root().to_path_buf());
+        let is_outside_repo = |p: &Path| {
+            let canon_p =
+                crate::adapters::platform::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            !canon_p.starts_with(&canon_repo)
+        };
+        if let Some(raw) = recorded_snap {
+            let p = PathBuf::from(raw);
+            if is_outside_repo(&p) {
+                return Ok(p);
+            }
+        }
+        for judge_id in target_judges.keys() {
+            if let Ok(member_name) = MemberName::parse_any(judge_id)
+                && let Ok(ws) = self.member_workspace_path(&member_name)
+                && is_outside_repo(&ws)
+            {
+                return Ok(ws);
+            }
+        }
+        let short = &head_sha[..head_sha.len().min(12)];
+        crate::adapters::council::allocate_blind_snapshot_dir(
+            self.repo_root(),
+            self.run_dir(),
+            short,
+        )
+        .map_err(|err| BrokerError::Core(CoreError::InvalidConfig(err.to_string())))
+    }
+
+    fn is_council_explicit(&self) -> bool {
+        use crate::core::jev::{DecisionSource, ReviewGateMode};
+        if let Ok(Some(ov)) = self.get_council_override() {
+            return ov;
+        }
+        self.get_jev_launch_plan().ok().flatten().is_some_and(|p| {
+            p.review_gate_source == DecisionSource::ExplicitOverride
+                && p.review_gate == ReviewGateMode::TwoJudgeCouncil
+        })
+    }
+
+    fn collect_ticket_reviewer_families(
+        &self,
+    ) -> Result<Vec<crate::core::providers::ModelFamily>, BrokerError> {
+        use crate::core::council::is_council_judge_identity;
+        use crate::core::providers::classify_model_family;
+
+        let members = self.list_members()?;
+        let rev_default = self.models_config().resolve(RoleId::Reviewer);
+        let mut families = Vec::new();
+        for m in members {
+            if m.role != RoleId::Reviewer || is_council_judge_identity(m.name.as_str()) {
+                continue;
+            }
+            let provider = self
+                .models_config()
+                .configured_target(&rev_default, &m.model)
+                .map_or(rev_default.provider.as_str(), |t| t.provider.as_str());
+            let fam = classify_model_family(provider, &m.model);
+            if !families.contains(&fam) {
+                families.push(fam);
+            }
+        }
+        Ok(families)
+    }
+
+    fn escalate_single_family_council(
+        &self,
+        actor: &MemberName,
+        single_candidate: &crate::core::council::CouncilJudgeSpec,
+        family: &crate::core::providers::ModelFamily,
+        reason: &str,
+    ) -> Result<serde_json::Value, BrokerError> {
+        let details = format!(
+            "{reason} Only 1 healthy family ({family:?} via {}/{}) is available. Connect a second distinct provider family, or confirm downgrading this run to a single cross-family reviewer so @coordinator can run `council_submit{{stage:\"downgrade\", reason:\"<owner approval>\"}}`.",
+            single_candidate.provider, single_candidate.model
+        );
+        let esc = self.request_escalation(
+            actor,
+            crate::core::escalation::EscalationCategory::ExternalActionRequired,
+            "2-judge council found only 1 healthy model family; confirm single-reviewer downgrade",
+            Some(&details),
+            Some("main"),
+        )?;
+        Ok(serde_json::json!({
+            "status": "escalated",
+            "stage": "start",
+            "outcome": "escalate_single_family",
+            "family": family,
+            "single_candidate": single_candidate,
+            "reason": reason,
+            "escalation_post_seq": esc.post_seq,
+        }))
+    }
+
+    fn spawn_ready_blind_council(
+        &self,
+        actor: &MemberName,
+        head_sha: &str,
+        judges: &[crate::core::council::CouncilJudgeSpec],
+    ) -> Result<serde_json::Value, BrokerError> {
+        let rubric = crate::adapters::packs_loader::resolve_council_rubric(
+            self.repo_root(),
+            self.models_config().council.rubric_path.as_deref(),
+        )
+        .map_err(|err| BrokerError::Core(CoreError::InvalidConfig(err.to_string())))?;
+
+        let short = &head_sha[..head_sha.len().min(12)];
+        let snap_dir = crate::adapters::council::allocate_blind_snapshot_dir(
+            self.repo_root(),
+            self.run_dir(),
+            short,
+        )
+        .map_err(|err| BrokerError::Core(CoreError::InvalidConfig(err.to_string())))?;
+        let snap = crate::adapters::council::materialize_blind_snapshot(
+            self.repo_root(),
+            head_sha,
+            &snap_dir,
+        )
+        .map_err(|err| BrokerError::Core(CoreError::InvalidConfig(err.to_string())))?;
+
+        {
+            let guard = self.lock_store()?;
+            guard.set_meta(COUNCIL_SNAPSHOT_PATH_META_KEY, &snap.root.to_string_lossy())?;
+        }
+
+        let expected_judges: Vec<String> = (1..=judges.len())
+            .map(|i| format!("council-judge-{i}"))
+            .collect();
+        self.start_council(
+            head_sha.to_owned(),
+            self.models_config().council.max_fix_rounds,
+            expected_judges.clone(),
+        )?;
+
+        let mut spawned = Vec::with_capacity(judges.len());
+        for (idx, spec) in judges.iter().enumerate() {
+            let judge_id = &expected_judges[idx];
+            let family = crate::core::providers::classify_model_family(&spec.provider, &spec.model);
+            let brief = format!(
+                "You are blind council judge `{judge_id}` (family `{family:?}`) reviewing commit `{head_sha}`.\n\
+                 Your workspace is a read-only `.swarm/`-free snapshot. Perform static inspection ONLY (do not run heavy builds; Hard Gates already ran on HEAD).\n\
+                 Submit your structured Stage 1 evaluation via `council_submit{{stage:\"judge\", judge_id:\"{judge_id}\", ...}}`.\n\n\
+                 {}",
+                rubric.content
+            );
+            let added =
+                self.add_council_judge_worker(actor, judge_id, &spec.model, &snap.root, &brief)?;
+            spawned.push(serde_json::json!({
+                "judge_id": added.name,
+                "model": added.model,
+                "provider": spec.provider,
+                "family": family,
+                "workspace_path": added.workspace_path,
+                "brief_seq": added.brief_seq,
+            }));
+        }
+
+        Ok(serde_json::json!({
+            "status": "started",
+            "stage": "start",
+            "head_sha": head_sha,
+            "snapshot_path": snap.root,
+            "rubric_source": rubric.source,
+            "judges": spawned,
+        }))
+    }
+
+    /// Validates caller identity/role separation, applies a typed [`crate::core::council::CouncilSubmitPayload`]
+    /// to the active council state machine, and persists the updated state atomically in `run.db`.
+    pub fn submit_council(
+        &self,
+        actor: &MemberName,
+        payload: crate::core::council::CouncilSubmitPayload,
+    ) -> Result<serde_json::Value, BrokerError> {
+        let actor_role = self.member_role(actor)?;
+        let guard = self.lock_store()?;
+        let mut state = guard.load_council_state()?.ok_or_else(|| {
+            BrokerError::Core(CoreError::InvalidConfig(
+                "no active council evaluation in this run; call start_council first".to_owned(),
+            ))
+        })?;
+        let payload_copy = payload.clone();
+        let response = apply_council_submission(&mut state, actor, actor_role, payload)?;
+        guard.save_council_state(&state)?;
+
+        let now = chrono::Utc::now().to_rfc3339();
+        let round_id = format!("r{}", state.fix_round + 1);
+        match &payload_copy {
+            crate::core::council::CouncilSubmitPayload::Judge(sub) => {
+                guard.record_council_judge_event(&crate::core::council::CouncilJudgeEvent {
+                    round_id: round_id.clone(),
+                    stage: "judge".to_owned(),
+                    head_sha: state.head_sha.clone(),
+                    judge_id: sub.judge_id.clone(),
+                    payload: payload_copy.clone(),
+                    recorded_at_utc: now.clone(),
+                })?;
+            }
+            crate::core::council::CouncilSubmitPayload::TraceAudit(audit) => {
+                guard.record_council_triage(&round_id, &state.head_sha, &audit.entries)?;
+            }
+            crate::core::council::CouncilSubmitPayload::Appeal(appeal) => {
+                guard.record_council_judge_event(&crate::core::council::CouncilJudgeEvent {
+                    round_id: round_id.clone(),
+                    stage: "appeal".to_owned(),
+                    head_sha: state.head_sha.clone(),
+                    judge_id: appeal.judge_id.clone(),
+                    payload: payload_copy.clone(),
+                    recorded_at_utc: now.clone(),
+                })?;
+            }
+            crate::core::council::CouncilSubmitPayload::FixVerify(fv) => {
+                guard.record_council_judge_event(&crate::core::council::CouncilJudgeEvent {
+                    round_id: round_id.clone(),
+                    stage: "fix_verify".to_owned(),
+                    head_sha: state.head_sha.clone(),
+                    judge_id: fv.judge_id.clone(),
+                    payload: payload_copy.clone(),
+                    recorded_at_utc: now.clone(),
+                })?;
+            }
+        }
+        let ledger: VerificationLedger = guard
+            .get_meta(LEDGER_META_KEY)?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        let hard_gates_passed = ledger
+            .passed_full_check_commits()
+            .iter()
+            .any(|sha| sha == &state.head_sha);
+        let summary = state.to_run_summary(hard_gates_passed);
+        let round_status = summary
+            .rounds
+            .last()
+            .map_or_else(|| "pending".to_owned(), |r| r.status.clone());
+        guard.record_council_round(&crate::core::council::CouncilRoundRecord {
+            round_id,
+            head_sha: state.head_sha.clone(),
+            fix_round: state.fix_round,
+            hard_gates_passed,
+            status: round_status,
+            created_at_utc: now,
+            summary,
+        })?;
+        Ok(response)
     }
 
     /// Persists the resolved `t=0` Jev launch plan into `run.db`.
@@ -1445,7 +1990,7 @@ impl SwarmBroker {
     /// Reads all board snapshot fields under a single SQLite store lock and evaluates the
     /// completion gate from that snapshot, avoiding duplicate store locks and git probes.
     pub(crate) fn board_snapshot_data(&self) -> Result<BoardSnapshotData, BrokerError> {
-        let (channels, posts, title, snap) = {
+        let (channels, posts, title, snap, council, jev_receipts) = {
             let guard = self.lock_store()?;
             let channels = guard.list_channels()?;
             let head = guard.head_seq()?.as_u64();
@@ -1453,9 +1998,21 @@ impl SwarmBroker {
             let posts = guard.read_posts(since, Some("*"), 500)?;
             let title = guard.get_meta("title")?;
             let snap = Self::read_gate_store_snapshot(&guard)?;
-            (channels, posts, title, snap)
+            let council = guard.load_council_summary()?;
+            let jev_receipts = guard.list_jev_receipts()?;
+            (channels, posts, title, snap, council, jev_receipts)
         };
         let (head_sha, completion_gate) = self.evaluate_completion_gate_from_snapshot(&snap, None);
+        let jev = if jev_receipts.is_empty() && snap.jev_launch_plan.is_none() {
+            None
+        } else {
+            let (policy, _) = crate::adapters::jev::load_repo_jev_config(self.repo_root());
+            Some(crate::core::jev::summarize_jev_receipts(
+                &jev_receipts,
+                policy.confidence_threshold,
+                snap.jev_launch_plan,
+            ))
+        };
         Ok(BoardSnapshotData {
             members: snap.members,
             channels,
@@ -1467,6 +2024,8 @@ impl SwarmBroker {
             ledger: snap.ledger,
             head_sha,
             completion_gate,
+            council,
+            jev,
         })
     }
 
@@ -1497,6 +2056,15 @@ impl SwarmBroker {
             Some(raw) => serde_json::from_str(&raw).ok(),
             None => None,
         };
+        let council_state = guard.load_council_state()?;
+        let jev_launch_plan = match guard.get_meta(JEV_LAUNCH_PLAN_META_KEY)? {
+            Some(raw) => serde_json::from_str(&raw).ok(),
+            None => None,
+        };
+        let council_override = match guard.get_meta(COUNCIL_OVERRIDE_META_KEY)? {
+            Some(raw) => serde_json::from_str(&raw).unwrap_or(None),
+            None => None,
+        };
         Ok(GateStoreSnapshot {
             workflow_mode,
             proof_tier,
@@ -1507,6 +2075,9 @@ impl SwarmBroker {
             tickets,
             benchmark_required,
             visual_waiver,
+            council_state,
+            jev_launch_plan,
+            council_override,
         })
     }
 
@@ -1548,34 +2119,92 @@ impl SwarmBroker {
                 merged: t.merged_sha.is_some(),
             })
             .collect();
-        let gate = evaluate_completion_gate(&CompletionGateContext {
-            workflow_mode: snap.workflow_mode,
-            proof_tier: snap.proof_tier,
-            current_head_sha: current_head_sha.as_deref(),
-            changed_files_count: changed_files.len(),
-            has_builders,
-            builders: &builders,
-            tickets: &tickets,
-            specs: &snap.specs,
-            ledger: &snap.ledger,
-            frontend_ui_active,
-            ui_files_changed,
-            visual_waiver: snap.visual_waiver.as_ref(),
-            formal_files_changed,
-            override_reason,
-            min_mutation_kill_rate: self
-                .project_config()
-                .project
-                .mutation_testing
-                .then(|| snap.proof_tier.min_mutation_kill_rate())
-                .flatten(),
-            unreviewed_commits: &unreviewed,
-            discovered_verification_packs: &pack_names,
-            bench_files_changed,
-            benchmark_opt_in,
-            discovered_benchmarks: &benchmark_names,
-        });
+        let min_mutation_kill_rate = self
+            .project_config()
+            .project
+            .mutation_testing
+            .then(|| snap.proof_tier.min_mutation_kill_rate())
+            .flatten();
+
+        let eval_with = |council_gate: Option<&crate::core::council::CouncilGateDecision>,
+                         override_arg: Option<&str>| {
+            evaluate_completion_gate(&CompletionGateContext {
+                workflow_mode: snap.workflow_mode,
+                proof_tier: snap.proof_tier,
+                current_head_sha: current_head_sha.as_deref(),
+                changed_files_count: changed_files.len(),
+                has_builders,
+                builders: &builders,
+                tickets: &tickets,
+                specs: &snap.specs,
+                ledger: &snap.ledger,
+                frontend_ui_active,
+                ui_files_changed,
+                visual_waiver: snap.visual_waiver.as_ref(),
+                formal_files_changed,
+                override_reason: override_arg,
+                min_mutation_kill_rate,
+                unreviewed_commits: &unreviewed,
+                discovered_verification_packs: &pack_names,
+                bench_files_changed,
+                benchmark_opt_in,
+                discovered_benchmarks: &benchmark_names,
+                council_gate,
+            })
+        };
+
+        let gate = if let Some(decision) = self.resolve_council_gate_decision(
+            snap,
+            current_head_sha.as_deref(),
+            has_builders || !changed_files.is_empty(),
+            || eval_with(None, None).passed,
+        ) {
+            eval_with(Some(&decision), override_reason)
+        } else {
+            eval_with(None, override_reason)
+        };
         (current_head_sha, gate)
+    }
+
+    fn resolve_council_gate_decision(
+        &self,
+        snap: &GateStoreSnapshot,
+        current_head_sha: Option<&str>,
+        has_work: bool,
+        base_gate_passed: impl FnOnce() -> bool,
+    ) -> Option<crate::core::council::CouncilGateDecision> {
+        use crate::core::council::{
+            CouncilGateDecision, CouncilTriggerDecision, resolve_council_trigger,
+        };
+
+        if let Some(ref council_state) = snap.council_state {
+            let decision = if current_head_sha.is_some_and(|head| head != council_state.head_sha) {
+                CouncilGateDecision::Pending {
+                    reason: format!(
+                        "Active council evaluation is anchored to {}, not current HEAD.",
+                        council_state.head_sha
+                    ),
+                }
+            } else {
+                council_state.evaluate_gate(base_gate_passed())
+            };
+            return Some(decision);
+        }
+        if !has_work {
+            return None;
+        }
+        let trigger_input =
+            council_trigger_input_from_snapshot(snap, self.models_config().council.enabled);
+        match resolve_council_trigger(&trigger_input) {
+            CouncilTriggerDecision::TwoJudgeCouncil { reason, .. } => {
+                Some(CouncilGateDecision::Pending {
+                    reason: format!(
+                        "2-judge blind council required ({reason}) but not started; run `council_submit{{stage:\"start\"}}` (or, with owner approval when only 1 provider family is available, `council_submit{{stage:\"downgrade\", reason:\"...\"}}`)."
+                    ),
+                })
+            }
+            CouncilTriggerDecision::SingleCrossFamilyReviewer { .. } => None,
+        }
     }
 
     fn probe_gate_git_state(
@@ -1720,7 +2349,7 @@ impl SwarmBroker {
             }));
         }
 
-        let final_text = if let Some(reason) = gate.override_reason {
+        let mut final_text = if let Some(reason) = gate.override_reason {
             let _ = self.update_verification_ledger(|ledger| {
                 ledger.gate_override_reason = Some(reason.clone());
             });
@@ -1729,7 +2358,28 @@ impl SwarmBroker {
             text.to_owned()
         };
 
-        self.post_message(sender, channel, &final_text)
+        let secrets: Vec<String> =
+            crate::adapters::secrets::load_secret_env_map(&self.effective_hub_home())
+                .into_values()
+                .collect();
+        if let Ok(Some(council)) = self.get_council_summary() {
+            let md = crate::core::council::format_council_pr_summary(&council, &secrets);
+            if !md.is_empty() {
+                final_text.push_str("\n\n");
+                final_text.push_str(&md);
+            }
+        }
+        if let Ok(Some(jev)) = self.jev_status_summary() {
+            let md = crate::core::jev::format_jev_pr_summary(&jev, &secrets);
+            if !md.is_empty() {
+                final_text.push_str("\n\n");
+                final_text.push_str(&md);
+            }
+        }
+
+        let post = self.post_message(sender, channel, &final_text)?;
+        self.cleanup_blind_council_snapshot();
+        Ok(post)
     }
 
     /// Deterministically executes all discovered `.swarm/verify/*/ctl` packs that are missing a
@@ -2047,6 +2697,172 @@ fn is_benchmark_file(path: &str) -> bool {
     let norm = norm.trim_start_matches("./");
     norm.strip_prefix(".swarm/bench/")
         .is_some_and(|rest| !rest.split('/').any(|seg| matches!(seg, "out" | "tmp")))
+}
+
+fn council_trigger_input_from_snapshot(
+    snap: &GateStoreSnapshot,
+    config_enabled: bool,
+) -> crate::core::council::CouncilTriggerInput {
+    use crate::core::jev::{DecisionSource, ReviewGateMode};
+
+    let merged_ticket_count = snap
+        .tickets
+        .iter()
+        .filter(|t| t.merged_sha.is_some())
+        .count();
+    let (plan_cli, jev_council) = match snap.jev_launch_plan.as_ref() {
+        Some(plan) => match plan.review_gate_source {
+            DecisionSource::ExplicitOverride => (
+                Some(plan.review_gate == ReviewGateMode::TwoJudgeCouncil),
+                None,
+            ),
+            DecisionSource::JevLocked => (
+                None,
+                Some(plan.review_gate == ReviewGateMode::TwoJudgeCouncil),
+            ),
+            DecisionSource::DeterministicDiffTrigger | DecisionSource::DeterministicDefault => {
+                (None, None)
+            }
+        },
+        None => (None, None),
+    };
+    let cli_council = snap.council_override.or(plan_cli);
+    crate::core::council::CouncilTriggerInput {
+        merged_ticket_count,
+        proof_tier: snap.proof_tier,
+        cli_council,
+        jev_council,
+        config_enabled,
+        hardened_tier: snap.proof_tier == ProofTier::Formal,
+    }
+}
+
+fn discover_healthy_providers_blocking(hub_home: &Path) -> Vec<crate::core::providers::ProviderId> {
+    let hub_owned = hub_home.to_path_buf();
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()
+            .map(|rt| {
+                rt.block_on(crate::adapters::providers::discover_providers_in(
+                    &hub_owned,
+                ))
+                .providers
+                .into_iter()
+                .filter(|p| p.ready)
+                .map(|p| p.id)
+                .collect::<Vec<_>>()
+            })
+    })
+    .join()
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
+fn council_denied(actor: &MemberName, reason: String) -> BrokerError {
+    BrokerError::Core(CoreError::PermissionDenied {
+        actor: actor.as_str().to_owned(),
+        action: "council_submit",
+        reason,
+    })
+}
+
+fn ensure_matching_judge_id(
+    actor: &MemberName,
+    submitted_judge_id: &str,
+) -> Result<(), BrokerError> {
+    if submitted_judge_id != actor.as_str() {
+        return Err(council_denied(
+            actor,
+            format!(
+                "spoofed judge_id '{submitted_judge_id}': authenticated bearer token belongs to '{}'",
+                actor.as_str()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn apply_council_submission(
+    state: &mut crate::core::council::CouncilState,
+    actor: &MemberName,
+    actor_role: RoleId,
+    payload: crate::core::council::CouncilSubmitPayload,
+) -> Result<serde_json::Value, BrokerError> {
+    use crate::core::council::{CouncilSubmitPayload, is_council_judge_identity};
+
+    let actor_name = actor.as_str();
+    let is_judge = is_council_judge_identity(actor_name)
+        || state.expected_judges.iter().any(|j| j == actor_name);
+
+    match payload {
+        CouncilSubmitPayload::Judge(sub) => {
+            ensure_matching_judge_id(actor, &sub.judge_id)?;
+            if !is_independent_qa_role(actor_role) {
+                return Err(council_denied(
+                    actor,
+                    format!(
+                        "role '{}' cannot submit Stage 1 council judge evaluations",
+                        actor_role.as_str()
+                    ),
+                ));
+            }
+            state.submit_judge(sub)?;
+            Ok(serde_json::json!({
+                "status": "accepted",
+                "stage": "judge",
+                "judge_id": actor_name,
+                "submitted_judges": state.judge_submissions.len(),
+                "expected_judges": state.expected_judges.len(),
+            }))
+        }
+        CouncilSubmitPayload::TraceAudit(sub) => {
+            if is_judge {
+                return Err(council_denied(
+                    actor,
+                    format!(
+                        "blind council judge '{actor_name}' may not submit Stage 2 trace_audit"
+                    ),
+                ));
+            }
+            if !is_independent_qa_role(actor_role) && !actor.is_coordinator() {
+                return Err(council_denied(
+                    actor,
+                    format!(
+                        "role '{}' cannot submit Stage 2 trace_audit",
+                        actor_role.as_str()
+                    ),
+                ));
+            }
+            let outcome = state.submit_trace_audit(sub)?;
+            Ok(serde_json::json!({
+                "status": "accepted",
+                "stage": "trace_audit",
+                "outcome": outcome,
+            }))
+        }
+        CouncilSubmitPayload::Appeal(sub) => {
+            ensure_matching_judge_id(actor, &sub.judge_id)?;
+            state.submit_appeal(sub)?;
+            Ok(serde_json::json!({
+                "status": "accepted",
+                "stage": "appeal",
+                "judge_id": actor_name,
+            }))
+        }
+        CouncilSubmitPayload::FixVerify(sub) => {
+            ensure_matching_judge_id(actor, &sub.judge_id)?;
+            state.submit_fix_verify(sub)?;
+            Ok(serde_json::json!({
+                "status": "accepted",
+                "stage": "fix_verify",
+                "judge_id": actor_name,
+                "fix_round": state.fix_round,
+            }))
+        }
+    }
 }
 
 fn signoff_refused(actor: &MemberName, reason: String) -> BrokerError {
@@ -3135,5 +3951,596 @@ tests\\pdd_demo.rs:4:13: warning: length comparison to zero\n";
             Some(1),
             "Diff in tests/pdd_demo.rs"
         ));
+    }
+
+    fn init_council_test_repo(dir: &Path) {
+        fs::create_dir_all(dir.join("src")).expect("mkdir src");
+        fs::write(dir.join("src/lib.rs"), "pub fn v() -> u32 { 1 }\n").expect("write lib.rs");
+        fs::create_dir_all(dir.join(".swarm")).expect("mkdir .swarm");
+        fs::write(dir.join(".swarm/advisor.md"), "SECRET INTERNAL ADVISOR").expect("advisor");
+        git_cmd(dir, &["init", "-q", "-b", "main"]);
+        git_cmd(dir, &["config", "core.autocrlf", "false"]);
+        git_cmd(dir, &["config", "core.eol", "lf"]);
+        git_cmd(dir, &["add", "-A"]);
+        git_cmd(dir, &["commit", "-q", "-m", "initial commit"]);
+        // Also drop untracked run.db inside .swarm
+        fs::write(dir.join(".swarm/run.db"), "untracked-db").expect("run.db");
+    }
+
+    fn council_two_family_models() -> crate::core::providers::ModelsConfig {
+        use crate::core::providers::{FailoverConfig, ModelsConfig, RoleModelTarget};
+        use std::collections::BTreeMap;
+        let mut roles = BTreeMap::new();
+        roles.insert(
+            "reviewer".to_owned(),
+            RoleModelTarget {
+                driver: "claude".to_owned(),
+                provider: "claude".to_owned(),
+                model: "opus".to_owned(),
+                command: Vec::new(),
+                reasoning_effort: None,
+                billing: None,
+                fallbacks: Vec::new(),
+            },
+        );
+        ModelsConfig {
+            defaults: RoleModelTarget {
+                driver: "acp".to_owned(),
+                provider: "antigravity".to_owned(),
+                model: "carbon".to_owned(),
+                command: Vec::new(),
+                reasoning_effort: None,
+                billing: None,
+                fallbacks: Vec::new(),
+            },
+            roles,
+            failover: FailoverConfig::default(),
+            tools: BTreeMap::new(),
+            council: crate::core::council::CouncilConfig::default(),
+        }
+    }
+
+    fn add_council_test_worker(
+        broker: &SwarmBroker,
+        name: &str,
+        role: RoleId,
+        workspace: WorkspaceMode,
+        ticket: Option<&str>,
+    ) -> crate::adapters::broker::AddedWorker {
+        broker
+            .add_worker_on_ticket(
+                &MemberName::coordinator(),
+                AddWorkerParams {
+                    name: name.to_owned(),
+                    role,
+                    brief: format!("Brief for {name}"),
+                    model: None,
+                    workspace,
+                    channels: vec!["main".to_owned()],
+                    fork: None,
+                    owned_paths: Vec::new(),
+                },
+                ticket,
+            )
+            .expect("add worker")
+    }
+
+    fn no_council_override_plan() -> crate::core::jev::ResolvedLaunchPlan {
+        use crate::core::jev::{DecisionSource, ResolvedLaunchPlan, ReviewGateMode};
+        use crate::core::types::{ProofTier, WorkflowMode};
+        use std::collections::BTreeMap;
+
+        ResolvedLaunchPlan {
+            workflow_mode: WorkflowMode::Standard,
+            workflow_mode_source: DecisionSource::DeterministicDefault,
+            proof_tier: ProofTier::Fast,
+            proof_tier_source: DecisionSource::ExplicitOverride,
+            needs_formal: false,
+            needs_formal_source: DecisionSource::DeterministicDefault,
+            needs_benchmark: false,
+            needs_benchmark_source: DecisionSource::DeterministicDefault,
+            review_gate: ReviewGateMode::SingleCrossFamilyReviewer,
+            review_gate_source: DecisionSource::ExplicitOverride,
+            needs_scouts: false,
+            needs_scouts_source: DecisionSource::DeterministicDefault,
+            needs_visual_critic: false,
+            needs_visual_critic_source: DecisionSource::DeterministicDefault,
+            needs_verify_pack_extension: false,
+            needs_verify_pack_extension_source: DecisionSource::DeterministicDefault,
+            needs_exploratory_qa: false,
+            needs_exploratory_qa_source: DecisionSource::DeterministicDefault,
+            multi_ticket_batch: true,
+            multi_ticket_batch_source: DecisionSource::DeterministicDefault,
+            gated: BTreeMap::new(),
+        }
+    }
+
+    fn setup_two_ticket_merged_run(repo: &Path, run_dir: &Path) -> (SwarmBroker, MemberName) {
+        use crate::core::ticket::Ticket;
+        use crate::core::types::{ProofTier, WorkflowMode};
+
+        init_council_test_repo(repo);
+        let (broker, _) = SwarmBroker::open_with_models_config(
+            repo.to_path_buf(),
+            run_dir.to_path_buf(),
+            council_two_family_models(),
+        )
+        .expect("open broker");
+        broker.set_proof_tier(ProofTier::Fast).expect("fast tier");
+        let coord = MemberName::coordinator();
+        broker
+            .set_tickets(&[
+                Ticket::new("t1", "first", WorkflowMode::Standard, Vec::new()),
+                Ticket::new("t2", "second", WorkflowMode::Standard, Vec::new()),
+            ])
+            .expect("set 2 tickets");
+        let b1 = add_council_test_worker(
+            &broker,
+            "b1",
+            RoleId::Builder,
+            WorkspaceMode::Share,
+            Some("t1"),
+        );
+        let b2 = add_council_test_worker(
+            &broker,
+            "b2",
+            RoleId::Builder,
+            WorkspaceMode::Share,
+            Some("t2"),
+        );
+        let r1 = add_council_test_worker(
+            &broker,
+            "r1",
+            RoleId::Reviewer,
+            WorkspaceMode::Inherit,
+            Some("t1"),
+        );
+        let r2 = add_council_test_worker(
+            &broker,
+            "r2",
+            RoleId::Reviewer,
+            WorkspaceMode::Inherit,
+            Some("t2"),
+        );
+        let qa = add_council_test_worker(
+            &broker,
+            "qa-whole",
+            RoleId::Qa,
+            WorkspaceMode::Inherit,
+            None,
+        );
+        for (b, file, body) in [(&b1, "a.txt", "a\n"), (&b2, "b.txt", "b\n")] {
+            let wt = broker.member_workspace_path(&b.name).expect("wt");
+            fs::write(wt.join(file), body).expect("write");
+            git_cmd(&wt, &["add", "."]);
+            git_cmd(&wt, &["commit", "-q", "-m", file]);
+        }
+        broker
+            .record_qa_signoff(&r1.name, Some(&b1.name), true, "ok1", "", Vec::new())
+            .expect("sign b1");
+        broker
+            .record_qa_signoff(&r2.name, Some(&b2.name), true, "ok2", "", Vec::new())
+            .expect("sign b2");
+        broker
+            .record_signoff_and_merge(&qa.name, None, true, true, "whole ok", "", Vec::new())
+            .expect("whole signoff");
+        broker.run_checks(&coord, None, true, None).expect("checks");
+        (broker, r1.name)
+    }
+
+    #[test]
+    fn council_gate_fails_closed_on_two_ticket_run_and_respects_no_council_override() {
+        let tmp = TempDir::new().expect("tempdir");
+        let (broker, r1_name) =
+            setup_two_ticket_merged_run(&tmp.path().join("repo"), &tmp.path().join("run"));
+        let coord = MemberName::coordinator();
+
+        // 2 merged tickets with no council started -> MUST fail closed (`council_pending`).
+        let blocked = broker.evaluate_completion_gate(None).expect("gate eval");
+        assert!(
+            !blocked.passed,
+            "2-ticket run without council must fail closed: {blocked:?}"
+        );
+        assert!(
+            blocked.blockers.iter().any(|b| b.code == "council_pending"),
+            "expected council_pending blocker, got: {:?}",
+            blocked.blockers
+        );
+
+        // Coordinator downgrade requires >= 10 char reason and coordinator identity; non-coordinator rejected.
+        assert!(
+            broker
+                .downgrade_council_to_single_reviewer(&r1_name, "reviewer trying to downgrade")
+                .is_err()
+        );
+        assert!(
+            broker
+                .downgrade_council_to_single_reviewer(&coord, "too short")
+                .is_err()
+        );
+        let downgraded = broker
+            .downgrade_council_to_single_reviewer(
+                &coord,
+                "Owner confirmed single healthy provider downgrade for this run",
+            )
+            .expect("coordinator downgrade");
+        assert_eq!(downgraded["status"], "downgraded");
+        assert!(
+            broker
+                .evaluate_completion_gate(None)
+                .expect("gate after downgrade")
+                .passed,
+            "explicit downgrade must allow gate to pass"
+        );
+
+        // Clearing downgrade re-blocks, then explicit `--no-council` via launch plan passes cleanly.
+        broker.set_council_override(None).expect("clear override");
+        assert!(
+            !broker
+                .evaluate_completion_gate(None)
+                .expect("reblocked")
+                .passed
+        );
+        broker
+            .set_jev_launch_plan(&no_council_override_plan())
+            .expect("set no-council plan");
+        let passed = broker.evaluate_completion_gate(None).expect("gate eval");
+        assert!(
+            passed.passed,
+            "explicit --no-council must allow gate to pass: {passed:?}"
+        );
+    }
+
+    #[test]
+    fn launch_blind_council_enforces_snapshot_blinding_and_missing_provider_policy() {
+        use crate::core::providers::ProviderId;
+        use crate::core::types::Seq;
+        use std::path::PathBuf;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        init_council_test_repo(&repo);
+        // Production layout: run_dir lives INSIDE `<repo>/.swarm/runs/<id>` (gitignored).
+        fs::write(repo.join(".gitignore"), ".swarm/\n").expect("gitignore");
+        let run_dir = repo.join(".swarm/runs/live-test");
+        let (broker, _) = SwarmBroker::open_with_models_config(
+            repo.clone(),
+            run_dir,
+            council_two_family_models(),
+        )
+        .expect("open broker");
+        let coord = MemberName::coordinator();
+
+        // 1. Explicit `--council` with only 1 healthy provider -> PreflightError (Err).
+        let err = broker
+            .launch_blind_council(&coord, Some(&[ProviderId::Claude]), Some(true))
+            .expect_err("explicit --council with 1 provider must error loudly");
+        assert!(
+            err.to_string().contains("2 distinct healthy"),
+            "unexpected preflight error: {err}"
+        );
+
+        // 2. Auto-triggered with only 1 healthy provider -> escalation pointing to live `stage:"downgrade"`.
+        let esc = broker
+            .launch_blind_council(&coord, Some(&[ProviderId::Claude]), Some(false))
+            .expect("auto-trigger 1 family escalates");
+        assert_eq!(esc["status"], "escalated");
+        assert_eq!(esc["outcome"], "escalate_single_family");
+        let posts = broker
+            .read_board(&coord, Seq::ZERO, Some("main"), 50)
+            .expect("board");
+        assert!(
+            posts
+                .iter()
+                .any(|p| p.text.contains("[escalation:external_action_required]")),
+            "expected escalation post on board"
+        );
+
+        // 3. Two distinct healthy families -> blind snapshot STRICTLY OUTSIDE repo_root,
+        //    no `.swarm/`, `git -C <snapshot> rev-parse` FAILS, judges work in snapshot with Rule 5.
+        let started = broker
+            .launch_blind_council(
+                &coord,
+                Some(&[ProviderId::Antigravity, ProviderId::Claude]),
+                Some(true),
+            )
+            .expect("launch 2-judge blind council");
+        assert_eq!(started["status"], "started");
+        let snap_path = PathBuf::from(
+            started["snapshot_path"]
+                .as_str()
+                .expect("snapshot_path string"),
+        );
+        let canon_repo = crate::adapters::platform::canonicalize(&repo).expect("canon repo");
+        let canon_snap = crate::adapters::platform::canonicalize(&snap_path).expect("canon snap");
+        assert!(
+            !canon_snap.starts_with(&canon_repo),
+            "blind snapshot MUST live outside repo_root ({} vs {})",
+            canon_snap.display(),
+            canon_repo.display()
+        );
+        let git_probe = Command::new("git")
+            .args([
+                "-C",
+                &snap_path.to_string_lossy(),
+                "rev-parse",
+                "--show-toplevel",
+            ])
+            .output()
+            .expect("git probe");
+        assert!(
+            !git_probe.status.success(),
+            "git -C <snapshot> rev-parse MUST fail so judge cannot reach real repo: stdout={}",
+            String::from_utf8_lossy(&git_probe.stdout)
+        );
+        assert!(snap_path.join("src/lib.rs").is_file());
+        assert!(!snap_path.join(".swarm").exists());
+        assert!(!snap_path.join("../../run.db").exists());
+
+        for judge_name in ["council-judge-1", "council-judge-2"] {
+            let member = MemberName::parse_any(judge_name).expect("judge name");
+            let ws = broker.member_workspace_path(&member).expect("judge ws");
+            assert_eq!(ws, snap_path, "{judge_name} must work in blind snapshot");
+        }
+        let posts_after = broker
+            .read_board(&coord, Seq::ZERO, Some("main"), 50)
+            .expect("board after start");
+        assert!(
+            posts_after
+                .iter()
+                .any(|p| p.text.contains("Inherited / Baseline Gap")
+                    && p.text.contains("@council-judge-1")),
+            "judge brief must embed rubric with Rule 5"
+        );
+        broker.cleanup_blind_council_snapshot();
+        assert!(
+            !snap_path.exists(),
+            "cleanup must remove temp blind snapshot"
+        );
+    }
+
+    fn submit_conceded_p1_round(broker: &SwarmBroker, auditor: &MemberName) {
+        use crate::core::council::{
+            CouncilFinding, CouncilSubmitPayload, CouncilVerdict,
+            DEFAULT_COUNCIL_RUBRIC_CATEGORIES, FindingSeverity, JudgeSubmission, Rule5Tag,
+            TraceAuditSubmission, TriageDisposition, TriageEntry,
+        };
+        use crate::core::providers::ModelFamily;
+        use std::collections::BTreeMap;
+
+        let scores = |ded: u32| -> BTreeMap<String, u32> {
+            let mut m = BTreeMap::new();
+            let mut rem = ded;
+            for (k, max) in DEFAULT_COUNCIL_RUBRIC_CATEGORIES {
+                let d = rem.min(max);
+                rem -= d;
+                m.insert(k.to_owned(), max - d);
+            }
+            m
+        };
+        let j1 = MemberName::parse_any("council-judge-1").expect("j1");
+        let j2 = MemberName::parse_any("council-judge-2").expect("j2");
+        broker
+            .submit_council(
+                &j1,
+                CouncilSubmitPayload::Judge(JudgeSubmission {
+                    judge_id: "council-judge-1".to_owned(),
+                    family: ModelFamily::Google,
+                    verdict: CouncilVerdict::Rework,
+                    category_scores: scores(15),
+                    findings: vec![CouncilFinding {
+                        id: "f-p1".to_owned(),
+                        severity: FindingSeverity::P1,
+                        file: "src/lib.rs".to_owned(),
+                        line: Some(1),
+                        mechanism: "v() returns 2 instead of 3".to_owned(),
+                        rule5_tag: Rule5Tag::None,
+                    }],
+                    strengths: vec!["Clean".to_owned()],
+                    weaknesses: Vec::new(),
+                }),
+            )
+            .expect("j1 submit");
+        broker
+            .submit_council(
+                &j2,
+                CouncilSubmitPayload::Judge(JudgeSubmission {
+                    judge_id: "council-judge-2".to_owned(),
+                    family: ModelFamily::Anthropic,
+                    verdict: CouncilVerdict::Ship,
+                    category_scores: scores(3),
+                    findings: Vec::new(),
+                    strengths: vec!["Clean".to_owned()],
+                    weaknesses: Vec::new(),
+                }),
+            )
+            .expect("j2 submit");
+        broker
+            .submit_council(
+                auditor,
+                CouncilSubmitPayload::TraceAudit(TraceAuditSubmission {
+                    entries: vec![TriageEntry {
+                        finding_id: "f-p1".to_owned(),
+                        judge_id: "council-judge-1".to_owned(),
+                        severity: FindingSeverity::P1,
+                        disposition: TriageDisposition::Concede,
+                        rationale: "Confirmed bug".to_owned(),
+                        appeal_bullets: Vec::new(),
+                    }],
+                }),
+            )
+            .expect("trace audit");
+    }
+
+    fn land_and_verify_builder_change(
+        broker: &SwarmBroker,
+        builder: &MemberName,
+        reviewer: &MemberName,
+        body: &str,
+        msg: &str,
+    ) {
+        let wt = broker.member_workspace_path(builder).expect("wt");
+        fs::write(wt.join("src/lib.rs"), body).expect("write lib.rs");
+        git_cmd(&wt, &["add", "."]);
+        git_cmd(&wt, &["commit", "-q", "-m", msg]);
+        broker
+            .record_qa_signoff(reviewer, Some(builder), true, msg, "", Vec::new())
+            .expect("sign b1");
+        broker
+            .record_qa_signoff(reviewer, None, true, msg, "", Vec::new())
+            .expect("whole signoff");
+        broker
+            .run_checks(&MemberName::coordinator(), None, true, None)
+            .expect("checks");
+    }
+
+    fn submit_fix_verify_resolved(broker: &SwarmBroker, judge: &MemberName, finding_id: &str) {
+        use crate::core::council::{
+            CouncilSubmitPayload, FixVerifyItem, FixVerifyStatus, FixVerifySubmission,
+        };
+        broker
+            .submit_council(
+                judge,
+                CouncilSubmitPayload::FixVerify(FixVerifySubmission {
+                    judge_id: judge.as_str().to_owned(),
+                    fix_round: 1,
+                    items: vec![FixVerifyItem {
+                        finding_id: finding_id.to_owned(),
+                        status: FixVerifyStatus::Resolved,
+                        note: "verified fixed".to_owned(),
+                    }],
+                }),
+            )
+            .expect("fix_verify resolved");
+    }
+
+    fn setup_remediation_council_run(
+        repo: &Path,
+        run_dir: &Path,
+    ) -> (SwarmBroker, MemberName, MemberName) {
+        use crate::core::providers::ProviderId;
+
+        init_council_test_repo(repo);
+        let (broker, _) = SwarmBroker::open_with_models_config(
+            repo.to_path_buf(),
+            run_dir.to_path_buf(),
+            council_two_family_models(),
+        )
+        .expect("open broker");
+        broker
+            .set_proof_tier(crate::core::types::ProofTier::Fast)
+            .expect("fast tier");
+        let coord = MemberName::coordinator();
+        let b1 =
+            add_council_test_worker(&broker, "b1", RoleId::Builder, WorkspaceMode::Share, None);
+        let rev = add_council_test_worker(
+            &broker,
+            "rev",
+            RoleId::Reviewer,
+            WorkspaceMode::Inherit,
+            None,
+        );
+        let aud = add_council_test_worker(
+            &broker,
+            "aud",
+            RoleId::Reviewer,
+            WorkspaceMode::Inherit,
+            None,
+        );
+        land_and_verify_builder_change(
+            &broker,
+            &b1.name,
+            &rev.name,
+            "pub fn v() -> u32 { 2 }\n",
+            "v2",
+        );
+        broker
+            .launch_blind_council(
+                &coord,
+                Some(&[ProviderId::Antigravity, ProviderId::Claude]),
+                Some(true),
+            )
+            .expect("launch council");
+        submit_conceded_p1_round(&broker, &aud.name);
+        (broker, b1.name, rev.name)
+    }
+
+    #[test]
+    fn council_remediation_merge_start_fix_round_and_fix_verify_unblocks_gate() {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let (broker, b1, rev) =
+            setup_remediation_council_run(&repo, &repo.join(".swarm/runs/fix-test"));
+        let coord = MemberName::coordinator();
+        assert!(
+            !broker
+                .evaluate_completion_gate(None)
+                .expect("pre fix")
+                .passed
+        );
+
+        land_and_verify_builder_change(&broker, &b1, &rev, "pub fn v() -> u32 { 3 }\n", "fix v3");
+        assert!(
+            !broker
+                .evaluate_completion_gate(None)
+                .expect("drifted")
+                .passed
+        );
+
+        let j1 = MemberName::parse_any("council-judge-1").expect("j1");
+        let j1_live_cwd = broker.member_workspace_path(&j1).expect("j1 live cwd");
+        assert!(
+            fs::read_to_string(j1_live_cwd.join("src/lib.rs"))
+                .expect("pre")
+                .contains('2')
+        );
+
+        // Bad commit SHA MUST fail without advancing fix_round in run.db!
+        assert!(
+            broker
+                .start_council_fix_round(
+                    &coord,
+                    Some("0000000000000000000000000000000000000000".to_owned())
+                )
+                .is_err()
+        );
+        assert_eq!(
+            broker
+                .get_council_state()
+                .expect("st")
+                .expect("some")
+                .fix_round,
+            0
+        );
+
+        let dispatch = broker
+            .start_council_fix_round(&coord, None)
+            .expect("start_fix_round");
+        assert_eq!(dispatch.fix_round, 1);
+        assert_eq!(
+            Some(dispatch.head_sha.as_str()),
+            broker.current_head_sha().as_deref()
+        );
+        assert_eq!(
+            dispatch.target_judges.keys().cloned().collect::<Vec<_>>(),
+            vec!["council-judge-1".to_owned()]
+        );
+
+        // The EXACT SAME directory where the running judge works is refreshed in place!
+        assert!(
+            fs::read_to_string(j1_live_cwd.join("src/lib.rs"))
+                .expect("snap")
+                .contains('3')
+        );
+        assert!(!j1_live_cwd.join(".swarm").exists());
+
+        submit_fix_verify_resolved(&broker, &j1, "f-p1");
+        broker
+            .post_message_with_gate(&coord, Some("main"), "[done] council verified", None)
+            .expect("terminal done must pass after fix_verify Resolved");
+        assert!(
+            !j1_live_cwd.exists(),
+            "terminal [done] must clean up temp blind snapshot"
+        );
     }
 }

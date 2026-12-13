@@ -22,7 +22,8 @@ use crate::adapters::secrets::redact_with_vault_secrets;
 use crate::core::error::CoreError;
 use crate::core::escalation::{PR_FALLBACK_BLOCKED_MARKER, PR_FALLBACK_PUSH_OPTION};
 use crate::core::github::{
-    CreatePrInput, build_swarm_pr_body, build_swarm_pr_branch, validate_safe_branch_name,
+    CreatePrInput, build_swarm_pr_body_with_reports, build_swarm_pr_branch,
+    validate_safe_branch_name,
 };
 use crate::core::github_scope::repo_github_token_secret_key;
 use crate::core::integrations::{
@@ -35,6 +36,39 @@ use crate::core::policy::{
 use crate::core::secrets::redact_text_with_secrets;
 
 const GIT_PUSH_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Renders the Pull Request body for `run_id`, enriching [`crate::core::github::build_swarm_pr_body`] with any
+/// persisted Council Scorecard and Jev Routing summary from the run's `run.db` (redacting
+/// vault secrets and omitting raw `.swarm/` paths).
+pub fn render_run_pr_body<E: TurnExecutor + 'static>(
+    hub: &Arc<SwarmHub<E>>,
+    repo_id: &str,
+    run_id: &str,
+    title: &str,
+    summary: &str,
+    linked_issue_numbers: &[u64],
+) -> String {
+    let secrets: Vec<String> = crate::adapters::secrets::load_secret_env_map(hub.hub_home())
+        .into_values()
+        .collect();
+    let (council, jev) = match hub.resolve_run_broker(repo_id, run_id) {
+        Ok(broker) => {
+            let council = broker.get_council_summary().ok().flatten();
+            let jev = broker.jev_status_summary().ok().flatten();
+            (council, jev)
+        }
+        Err(_) => (None, None),
+    };
+    build_swarm_pr_body_with_reports(
+        title,
+        run_id,
+        summary,
+        linked_issue_numbers,
+        council.as_ref(),
+        jev.as_ref(),
+        &secrets,
+    )
+}
 
 /// Result of running the post-completion PR-per-swarm hook.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -425,7 +459,14 @@ async fn push_and_create_pull_for_branch<E: TurnExecutor + 'static>(
     } else {
         p.title.trim().to_owned()
     };
-    let mut pr_body = build_swarm_pr_body(&pr_title, p.run_id, p.summary, &issue_numbers);
+    let mut pr_body = render_run_pr_body(
+        hub,
+        p.repo_id,
+        p.run_id,
+        &pr_title,
+        p.summary,
+        &issue_numbers,
+    );
     if p.include_local_base_merge_advice {
         pr_body.push_str("\n\n");
         pr_body.push_str(&format_local_base_merge_advice(&p.base));

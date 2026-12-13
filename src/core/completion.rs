@@ -15,7 +15,121 @@ pub use crate::core::verification::{
 
 /// Evaluates whether the coordinator may legally close a swarm with terminal `[done]`.
 pub fn evaluate_completion_gate(ctx: &CompletionGateContext<'_>) -> CompletionGateResult {
-    evaluate_obligations(ctx)
+    let mut result = evaluate_obligations(ctx);
+    apply_council_gate(ctx, &mut result);
+    result
+}
+
+fn apply_council_gate(ctx: &CompletionGateContext<'_>, result: &mut CompletionGateResult) {
+    let Some(decision) = ctx.council_gate else {
+        return;
+    };
+
+    let (check, blocker) = council_gate_check_and_blocker(decision);
+    result.checks.push(check);
+    let Some(blocker) = blocker else {
+        return;
+    };
+    result.blockers.push(blocker);
+
+    if let Some(reason) = ctx
+        .override_reason
+        .map(str::trim)
+        .filter(|r| r.chars().count() >= MIN_GATE_OVERRIDE_LEN)
+    {
+        result.passed = true;
+        result.overridden = true;
+        result.override_reason = Some(reason.to_owned());
+    } else {
+        result.passed = false;
+        result.overridden = false;
+        result.override_reason = None;
+    }
+}
+
+fn council_gate_check_and_blocker(
+    decision: &crate::core::council::CouncilGateDecision,
+) -> (GateCheckView, Option<GateBlocker>) {
+    use crate::core::council::CouncilGateDecision;
+
+    let make = |status: &str, detail: String, blocker: Option<(&str, &str)>| {
+        let check = GateCheckView {
+            id: "council".to_owned(),
+            label: "2-Judge Blind Council".to_owned(),
+            status: status.to_owned(),
+            detail: detail.clone(),
+        };
+        let gate_blocker = blocker.map(|(code, title)| GateBlocker {
+            code: code.to_owned(),
+            title: title.to_owned(),
+            detail,
+        });
+        (check, gate_blocker)
+    };
+
+    match decision {
+        CouncilGateDecision::AllowDone {
+            panel_mean,
+            hard_gates_passed: true,
+        } => make(
+            "pass",
+            format!(
+                "2-judge blind council passed with 0 surviving P0/P1 findings (mean {panel_mean:.1}/100)."
+            ),
+            None,
+        ),
+        CouncilGateDecision::AllowDone {
+            hard_gates_passed: false,
+            ..
+        } => make(
+            "pending",
+            "2-judge blind council requires Hard Gates to pass on HEAD before closing.".to_owned(),
+            Some((
+                "council_hard_gates_required",
+                "Council blocked by failing Hard Gates",
+            )),
+        ),
+        CouncilGateDecision::Pending { reason } => make(
+            "pending",
+            reason.clone(),
+            Some((
+                "council_pending",
+                "2-judge blind council evaluation incomplete",
+            )),
+        ),
+        CouncilGateDecision::BlockedHardGates { reason } => make(
+            "pending",
+            reason.clone(),
+            Some((
+                "council_hard_gates_required",
+                "Council blocked by failing Hard Gates",
+            )),
+        ),
+        CouncilGateDecision::TriggerRemediation {
+            fix_round,
+            surviving_findings,
+            raising_judges,
+        } => make(
+            "pending",
+            format!(
+                "{} surviving P0/P1 finding(s) require bounded Fix Round {fix_round} and targeted fix_verify from [{}].",
+                surviving_findings.len(),
+                raising_judges.join(", ")
+            ),
+            Some((
+                "council_remediation_required",
+                "Council remediation required for surviving P0/P1 findings",
+            )),
+        ),
+        CouncilGateDecision::EscalateToOwner { reason, .. } => make(
+            "pending",
+            reason.clone(),
+            Some((
+                "council_escalate_to_owner",
+                "Council remediation budget exhausted; escalate to owner",
+            )),
+        ),
+    }
 }
 
 /// Classification of running a PDD spec `build_command` or `test_command`.
@@ -125,6 +239,7 @@ mod tests {
             bench_files_changed: false,
             benchmark_opt_in: false,
             discovered_benchmarks: &[],
+            council_gate: None,
         }
     }
 

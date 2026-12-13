@@ -64,10 +64,12 @@ fn init_repo(dir: &Path) -> String {
 }
 
 fn open_broker(repo: &Path, run_dir: &Path) -> SwarmBroker {
+    let mut models = ModelsConfig::default();
+    models.council.enabled = false;
     SwarmBroker::open_in_memory_with_models_config(
         repo.to_path_buf(),
         run_dir.to_path_buf(),
-        ModelsConfig::default(),
+        models,
     )
     .expect("open broker")
     .0
@@ -569,6 +571,7 @@ fn universal_head_freshness_marks_stale_on_advance_and_failed_on_same_head_inval
             bench_files_changed: false,
             benchmark_opt_in: false,
             discovered_benchmarks: &[],
+            council_gate: None,
         })
     };
 
@@ -710,6 +713,7 @@ fn formal_model_triggers_only_on_formal_preset_or_formal_diff_not_untouched_file
             bench_files_changed: false,
             benchmark_opt_in: false,
             discovered_benchmarks: &[],
+            council_gate: None,
         });
         obs.into_iter().find(|o| o.kind == ProofKind::FormalModel)
     };
@@ -846,6 +850,7 @@ async fn mutation_check_triggers_only_when_enabled_and_enforces_90_percent_thres
             bench_files_changed: false,
             benchmark_opt_in: false,
             discovered_benchmarks: &[],
+            council_gate: None,
         })
     };
 

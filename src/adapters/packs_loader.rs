@@ -520,6 +520,84 @@ fn ensure_executable_mode(path: &Path) {
 #[cfg(not(unix))]
 fn ensure_executable_mode(_path: &Path) {}
 
+/// Resolves the council scoring rubric in strict precedence order:
+/// 1. configured `council.rubric_path` (repo-relative)
+/// 2. `<repo>/.swarm/council-rubric.md`
+/// 3. `<repo>/docs/BAKEOFF-RUBRIC.md`
+/// 4. Built-in 100-point 7-category default rubric
+///
+/// Guarantees Rule 5 (Baseline-Delta & Spec-Conflict Rule) is always present in the returned content.
+pub fn resolve_council_rubric(
+    repo_root: &Path,
+    configured_path: Option<&str>,
+) -> Result<crate::core::council::ResolvedRubric, crate::adapters::config::ConfigError> {
+    use crate::adapters::config::ConfigError;
+    use crate::core::council::{
+        DEFAULT_RUBRIC_MAX_SCORE, ResolvedRubric, RubricSource, default_council_rubric_categories,
+        default_council_rubric_markdown, ensure_rule_5_enforced,
+        validate_repo_relative_rubric_path,
+    };
+
+    let categories = default_council_rubric_categories();
+
+    if let Some(raw_rel) = configured_path {
+        let rel =
+            validate_repo_relative_rubric_path(raw_rel).map_err(|err| ConfigError::Invalid {
+                reason: err.to_string(),
+            })?;
+        let full_path = repo_root.join(&rel);
+        let raw = fs::read_to_string(&full_path).map_err(|source| ConfigError::Read {
+            path: full_path,
+            source,
+        })?;
+        return Ok(ResolvedRubric {
+            source: RubricSource::ConfiguredPath,
+            path: Some(rel),
+            content: ensure_rule_5_enforced(&raw),
+            max_score: DEFAULT_RUBRIC_MAX_SCORE,
+            categories,
+        });
+    }
+
+    let swarm_rubric = repo_root.join(".swarm/council-rubric.md");
+    if swarm_rubric.is_file() {
+        let raw = fs::read_to_string(&swarm_rubric).map_err(|source| ConfigError::Read {
+            path: swarm_rubric,
+            source,
+        })?;
+        return Ok(ResolvedRubric {
+            source: RubricSource::RepoSwarmRubric,
+            path: Some(".swarm/council-rubric.md".to_owned()),
+            content: ensure_rule_5_enforced(&raw),
+            max_score: DEFAULT_RUBRIC_MAX_SCORE,
+            categories,
+        });
+    }
+
+    let bakeoff_rubric = repo_root.join("docs/BAKEOFF-RUBRIC.md");
+    if bakeoff_rubric.is_file() {
+        let raw = fs::read_to_string(&bakeoff_rubric).map_err(|source| ConfigError::Read {
+            path: bakeoff_rubric,
+            source,
+        })?;
+        return Ok(ResolvedRubric {
+            source: RubricSource::RepoBakeoffRubric,
+            path: Some("docs/BAKEOFF-RUBRIC.md".to_owned()),
+            content: ensure_rule_5_enforced(&raw),
+            max_score: DEFAULT_RUBRIC_MAX_SCORE,
+            categories,
+        });
+    }
+
+    Ok(ResolvedRubric {
+        source: RubricSource::BuiltinDefault,
+        path: None,
+        content: ensure_rule_5_enforced(&default_council_rubric_markdown()),
+        max_score: DEFAULT_RUBRIC_MAX_SCORE,
+        categories,
+    })
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,

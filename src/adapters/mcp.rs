@@ -13,6 +13,8 @@ use crate::core::check_mode::CheckMode;
 use crate::core::completion::{ProofDetail, ProofKind, QaSignOff};
 use crate::core::types::{MemberName, ProofTier, RoleId, Seq, SwarmPlan, WorkspaceMode};
 
+#[path = "mcp_council.rs"]
+mod mcp_council;
 #[path = "mcp_escalate.rs"]
 mod mcp_escalate;
 #[path = "mcp_qa.rs"]
@@ -218,6 +220,25 @@ fn project_board_verification(
     }
 }
 
+fn redact_board_json_recursive(val: &mut Value, secrets: &[&str]) {
+    match val {
+        Value::String(s) => {
+            *s = crate::core::secrets::redact_text_with_secrets(s, secrets);
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_board_json_recursive(item, secrets);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                redact_board_json_recursive(v, secrets);
+            }
+        }
+        _ => {}
+    }
+}
+
 async fn board_snapshot_handler(
     State(state): State<McpAppState>,
 ) -> Result<Json<Value>, StatusCode> {
@@ -232,7 +253,7 @@ async fn board_snapshot_handler(
     let proj =
         project_board_verification(snap.head_sha.as_deref(), &obligations, Some(&snap.ledger));
 
-    Ok(Json(json!({
+    let mut payload = json!({
         "title": snap.title,
         "stall": stall,
         "workflow_mode": snap.workflow_mode,
@@ -242,6 +263,8 @@ async fn board_snapshot_handler(
         "proofs": proj.proofs,
         "completion_gate": snap.completion_gate,
         "verification": proj.verification_view,
+        "council": snap.council,
+        "jev": snap.jev,
         "qa_sign_offs": proj.qa_sign_offs,
         "safety_proofs": proj.safety_proofs,
         "verification_packs": proj.verification_packs,
@@ -261,7 +284,14 @@ async fn board_snapshot_handler(
         "posts": snap.posts,
         "pdd_specs": snap.specs,
         "activity": activity,
-    })))
+    });
+    let vault = crate::adapters::secrets::load_secret_env_map(&state.broker.effective_hub_home());
+    if !vault.is_empty() {
+        let refs: Vec<&str> = vault.values().map(String::as_str).collect();
+        redact_board_json_recursive(&mut payload, &refs);
+    }
+
+    Ok(Json(payload))
 }
 
 async fn mcp_handler(
@@ -343,7 +373,8 @@ async fn dispatch_tool_call(
     // A tool call in flight is turn activity; keeps a long `run_check` from tripping the idle timeout.
     // Parking in `swarm_wait` is not activity.
     let _heartbeat = (name != "swarm_wait").then(|| broker.tool_call_heartbeat(actor));
-    let refused = refuse_scout_tool(broker, actor, name, &args);
+    let refused = refuse_blind_council_judge_tool(broker, actor, name, &args)
+        .and_then(|()| refuse_scout_tool(broker, actor, name, &args));
     let result: Result<Value, String> = if let Err(msg) = refused {
         Err(msg)
     } else {
@@ -365,6 +396,9 @@ async fn dispatch_tool_call(
             }
             "run_benchmark" => {
                 off_the_async_threads(|| mcp_verify::handle_run_benchmark(broker, actor, &args))
+            }
+            "council_submit" => {
+                off_the_async_threads(|| mcp_council::handle_council_submit(broker, actor, &args))
             }
             "escalate" => mcp_escalate::handle_escalate(broker, actor, &args),
             "request_design_check" => {
@@ -646,6 +680,31 @@ fn handle_post_message(
         }
     }
     Ok(val)
+}
+
+/// Defense-in-depth blinding guard for blind council judges: refuses board-history reads
+/// (`read_board`, `swarm_wait`, etc.), `.swarm/**` path arguments, and `stage: "trace_audit"`
+/// submissions. Normal reviewers and coordinator are unaffected.
+fn refuse_blind_council_judge_tool(
+    broker: &SwarmBroker,
+    actor: &MemberName,
+    tool: &str,
+    args: &Value,
+) -> Result<(), String> {
+    let actor_str = actor.as_str();
+    let by_name = crate::core::council::is_council_judge_identity(actor_str);
+    let by_state = !by_name
+        && broker
+            .get_council_state()
+            .ok()
+            .flatten()
+            .is_some_and(|st| st.expected_judges.iter().any(|j| j == actor_str));
+    if !by_name && !by_state {
+        return Ok(());
+    }
+    let identity = if by_name { actor_str } else { "council-judge" };
+    crate::core::council::check_council_judge_mcp_access(identity, tool, args)
+        .map_err(|err| err.to_string())
 }
 
 /// Scouts are read-only: they may read PDD status but never change PDD state, run checks, or
@@ -1029,6 +1088,7 @@ fn tool_descriptors_with_wait(include_swarm_wait: bool) -> Vec<Value> {
         mcp_verify::run_verification_pack_tool_descriptor(),
         mcp_verify::run_formal_check_tool_descriptor(),
         mcp_verify::run_benchmark_tool_descriptor(),
+        mcp_council::council_submit_tool_descriptor(),
         mcp_escalate::escalate_tool_descriptor(),
         mcp_escalate::request_design_check_tool_descriptor(),
         json!({
@@ -1345,5 +1405,31 @@ mod schema_tests {
         assert!(!worker_tools.iter().any(|t| t["name"] == "swarm_wait"));
         assert!(worker_tools.iter().any(|t| t["name"] == "post_message"));
         assert!(worker_tools.iter().any(|t| t["name"] == "read_board"));
+
+        let council_props = coord_tools
+            .iter()
+            .find(|t| t["name"] == "council_submit")
+            .map(|t| &t["inputSchema"]["properties"]);
+        let council_stages = council_props.and_then(|p| p["stage"]["enum"].as_array());
+        for stage in [
+            "start",
+            "downgrade",
+            "judge",
+            "trace_audit",
+            "appeal",
+            "start_fix_round",
+            "fix_verify",
+        ] {
+            assert!(
+                council_stages.is_some_and(|list| list.iter().any(|v| v == stage)),
+                "council_submit schema missing stage '{stage}'"
+            );
+        }
+        assert!(
+            council_props
+                .and_then(|p| p.get("healthy_providers"))
+                .is_none(),
+            "council_submit MCP schema must not let callers bypass live provider discovery"
+        );
     }
 }

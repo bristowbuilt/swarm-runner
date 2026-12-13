@@ -407,6 +407,10 @@ impl SwarmBroker {
         &self.packs
     }
 
+    pub(crate) fn effective_hub_home(&self) -> PathBuf {
+        self.hub_home.clone().unwrap_or_else(default_hub_home)
+    }
+
     pub fn set_goal(&self, goal: &str) -> Result<(), BrokerError> {
         let store = self.lock_store()?;
         store.set_meta("goal", goal)?;
@@ -914,6 +918,74 @@ impl SwarmBroker {
         let _ = self.events.send(BrokerEvent::WorkerAdded(added.clone()));
         self.notify.notify_waiters();
 
+        Ok(added)
+    }
+
+    /// Registers a blind council judge directly in a physically `.swarm/`-free materialized
+    /// snapshot workspace (never the repo root) and broadcasts `WorkerAdded` for supervision.
+    pub(crate) fn add_council_judge_worker(
+        &self,
+        actor: &MemberName,
+        name: &str,
+        model: &str,
+        snapshot_dir: &Path,
+        brief: &str,
+    ) -> Result<AddedWorker, BrokerError> {
+        if !actor.is_coordinator() {
+            return Err(BrokerError::Core(CoreError::PermissionDenied {
+                actor: actor.as_str().to_owned(),
+                action: "council_start",
+                reason: "only @coordinator may spawn blind council judges".to_owned(),
+            }));
+        }
+        let worker_name = MemberName::parse_worker(name)?;
+        let workspace_path = snapshot_dir.to_string_lossy().into_owned();
+        let primary_channel = ChannelName::main();
+        let (auth_token, brief_post) = {
+            let guard = self.lock_store()?;
+            let head = guard.head_seq()?;
+            let mut record = MemberRecord {
+                name: worker_name.clone(),
+                role: RoleId::Reviewer,
+                parent: Some(actor.clone()),
+                model: model.to_owned(),
+                workspace_mode: WorkspaceMode::Inherit,
+                workspace_path: workspace_path.clone(),
+                channels: vec![primary_channel.clone()],
+                state: MemberState::Working,
+                wake_mode: WakeMode::Working,
+                wait_since: head,
+                last_read_seq: head,
+                last_post_seq: Seq::ZERO,
+                last_error: None,
+                owned_paths: Vec::new(),
+            };
+            let token = guard.insert_member(&record)?;
+            let post = Self::append_worker_brief_in(
+                &guard,
+                &primary_channel,
+                actor,
+                &mut record,
+                brief.trim(),
+                false,
+            )?;
+            (token, post)
+        };
+
+        let added = AddedWorker {
+            name: worker_name,
+            role: RoleId::Reviewer,
+            brief: brief.to_owned(),
+            model: model.to_owned(),
+            workspace_path,
+            auth_token,
+            brief_seq: brief_post.seq,
+            fork_from: None,
+            start_parked: false,
+        };
+        let _ = self.events.send(BrokerEvent::PostCreated(brief_post));
+        let _ = self.events.send(BrokerEvent::WorkerAdded(added.clone()));
+        self.notify.notify_waiters();
         Ok(added)
     }
 
@@ -1989,6 +2061,7 @@ mod tests {
                 chain: vec!["global-builder-gpt5".to_owned(), "o3".to_owned()],
             },
             tools: std::collections::BTreeMap::new(),
+            council: crate::core::council::CouncilConfig::default(),
         };
         save_global_models_config(&hub_home, &global_cfg).expect("save global models");
 
