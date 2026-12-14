@@ -112,22 +112,26 @@ pub fn compose_worker_prompt(inputs: &PromptInputs<'_>) -> String {
         ));
     }
 
-    if !inputs.principles.is_empty() && inputs.role != RoleId::Scout {
+    let is_council_judge =
+        crate::core::council::is_council_judge_identity(inputs.member_name.as_str());
+    let skip_check_sections = inputs.role == RoleId::Scout || is_council_judge;
+
+    if !inputs.principles.is_empty() && !skip_check_sections {
         sections.push(format!(
             "## Craft playbooks\n\n{}",
             inputs.principles.join("\n\n")
         ));
     }
 
-    // Jig hints say how to run and pass the checks; a scout runs none.
-    if !inputs.jig_hints.is_empty() && inputs.role != RoleId::Scout {
+    // Jig hints say how to run and pass the checks; scouts and blind council judges run none.
+    if !inputs.jig_hints.is_empty() && !skip_check_sections {
         sections.push(format!(
             "## Checks for this project\n\n{}",
             inputs.jig_hints.join("\n\n")
         ));
     }
 
-    sections.push(board_rules(inputs.role));
+    sections.push(board_rules(inputs.role, is_council_judge));
 
     if !inputs.brief.trim().is_empty() {
         sections.push(format!("## Your assignment\n\n{}", inputs.brief.trim()));
@@ -184,10 +188,10 @@ const BOARD_RULES: &[(Audience, &str)] = &[
     ),
 ];
 
-fn board_rules(role: RoleId) -> String {
+fn board_rules(role: RoleId, is_council_judge: bool) -> String {
     let wants = |audience: Audience| match audience {
         Audience::Everyone => true,
-        Audience::Checkers => role != RoleId::Scout,
+        Audience::Checkers => role != RoleId::Scout && !is_council_judge,
         Audience::Workers => role != RoleId::Coordinator,
         Audience::Scouts => role == RoleId::Scout,
     };
@@ -345,6 +349,58 @@ mod tests {
             brief: "task",
         });
         assert!(!scout.contains("## Craft playbooks"), "{scout}");
+    }
+
+    #[test]
+    fn council_judge_prompt_omits_playbooks_jigs_and_checker_board_rules() {
+        let judge =
+            MemberName::parse_any("council-judge-1").unwrap_or_else(|_| MemberName::coordinator());
+        let reviewer =
+            MemberName::parse_any("reviewer").unwrap_or_else(|_| MemberName::coordinator());
+        let principles = vec!["playbook A".to_owned()];
+        let jigs = vec!["jig hint".to_owned()];
+
+        let judge_prompt = compose_worker_prompt(&PromptInputs {
+            member_name: &judge,
+            role: RoleId::Reviewer,
+            proof_tier: ProofTier::Standard,
+            workflow_mode: WorkflowMode::Standard,
+            role_persona: "judge persona",
+            profile_hints: &[],
+            principles: &principles,
+            jig_hints: &jigs,
+            brief: "",
+        });
+        assert!(
+            !judge_prompt.contains("## Craft playbooks"),
+            "{judge_prompt}"
+        );
+        assert!(
+            !judge_prompt.contains("## Checks for this project"),
+            "{judge_prompt}"
+        );
+        assert!(!judge_prompt.contains("run_check"), "{judge_prompt}");
+
+        let rev_prompt = compose_worker_prompt(&PromptInputs {
+            member_name: &reviewer,
+            role: RoleId::Reviewer,
+            proof_tier: ProofTier::Standard,
+            workflow_mode: WorkflowMode::Standard,
+            role_persona: "reviewer persona",
+            profile_hints: &[],
+            principles: &principles,
+            jig_hints: &jigs,
+            brief: "",
+        });
+        assert!(rev_prompt.contains("## Craft playbooks"), "{rev_prompt}");
+        assert!(
+            rev_prompt.contains("## Checks for this project"),
+            "{rev_prompt}"
+        );
+        assert!(
+            rev_prompt.contains("run_check{mode:\"full\"}"),
+            "{rev_prompt}"
+        );
     }
 
     #[test]

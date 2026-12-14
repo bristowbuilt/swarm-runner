@@ -607,14 +607,27 @@ pub fn build_member_system_prompt(broker: &SwarmBroker, name: &MemberName, role:
     let repo = broker.repo_root();
     let proof_tier = broker.get_proof_tier().unwrap_or(cfg.project.proof_tier);
     let workflow_mode = broker.get_workflow_mode().unwrap_or_default();
-    let persona = packs.load_role_persona(repo, role);
+    let is_council_judge = crate::core::council::is_council_judge_identity(name.as_str());
+    let persona = if is_council_judge {
+        packs.load_council_judge_persona(repo)
+    } else {
+        packs.load_role_persona(repo, role)
+    };
     let profiles = packs.load_profile_hints(
         repo,
         &cfg.project.domains,
         cfg.project.architecture.as_deref(),
     );
-    let principles = packs.load_principles_for_role(repo, role, workflow_mode, proof_tier);
-    let jigs = packs.load_jig_hints(repo, &cfg.project.jigs);
+    let principles = if is_council_judge {
+        Vec::new()
+    } else {
+        packs.load_principles_for_role(repo, role, workflow_mode, proof_tier)
+    };
+    let jigs = if is_council_judge {
+        Vec::new()
+    } else {
+        packs.load_jig_hints(repo, &cfg.project.jigs)
+    };
     compose_worker_prompt(&PromptInputs {
         member_name: name,
         role,

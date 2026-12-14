@@ -13,6 +13,7 @@ use crate::core::types::{ProofTier, RoleId, WorkflowMode};
 
 const EMBEDDED_ROLE_BUILDER: &str = include_str!("../../packs/roles/builder.md");
 const EMBEDDED_ROLE_COORDINATOR: &str = include_str!("../../packs/roles/coordinator.md");
+const EMBEDDED_ROLE_COUNCIL_JUDGE: &str = include_str!("../../packs/roles/council-judge.md");
 const EMBEDDED_ROLE_FORMAL_VERIFIER: &str = include_str!("../../packs/roles/formal-verifier.md");
 const EMBEDDED_ROLE_MECHANIC: &str = include_str!("../../packs/roles/mechanic.md");
 const EMBEDDED_ROLE_QA: &str = include_str!("../../packs/roles/qa.md");
@@ -181,7 +182,8 @@ impl PacksLoader {
             RoleId::VisualCritic,
         ]
         .into_iter()
-        .all(|role| embedded_role_persona(role).is_some_and(|s| !s.trim().is_empty()));
+        .all(|role| embedded_role_persona(role).is_some_and(|s| !s.trim().is_empty()))
+            && !EMBEDDED_ROLE_COUNCIL_JUDGE.trim().is_empty();
 
         let principles_ok = BUILTIN_PRINCIPLE_NAMES
             .iter()
@@ -294,8 +296,17 @@ impl PacksLoader {
     /// Loads the dedicated blind council judge persona (`council-judge.md`) with 3-tier
     /// precedence: `<target>/.swarm/roles/council-judge.md` -> `<packs_root>/roles/council-judge.md`
     /// -> embedded `EMBEDDED_ROLE_COUNCIL_JUDGE`.
-    pub fn load_council_judge_persona(&self, _target: &Path) -> String {
-        String::new()
+    pub fn load_council_judge_persona(&self, target: &Path) -> String {
+        let candidates = [
+            target.join(".swarm/roles/council-judge.md"),
+            self.packs_root.join("roles/council-judge.md"),
+        ];
+        for path in candidates {
+            if let Ok(content) = fs::read_to_string(&path) {
+                return content;
+            }
+        }
+        EMBEDDED_ROLE_COUNCIL_JUDGE.to_owned()
     }
 
     pub fn load_profile_hints(

@@ -38,7 +38,8 @@ pub const DEFAULT_COUNCIL_RUBRIC_CATEGORIES: [(&str, u32); 7] = [
 pub const RULE_5_BASELINE_DELTA_TEXT: &str = "\
 ## Rule 5: Baseline-Delta & Spec-Conflict Rule\n\
 - Pre-existing gaps unchanged from `base` MUST be tagged `Inherited / Baseline Gap` (`0 pt` deduction).\n\
-- Contradictions between visual boards and authoritative backend specs MUST be tagged `Spec Conflict` (`0 pt` deduction).\n\
+- `Spec Conflict` (`0 pt` deduction) applies **ONLY** when an approved visual design board / UI mockup contradicts an authoritative written backend/product spec (in which case the implementation MUST follow the authoritative written spec).\n\
+- A contradiction between a ticket brief, plan, implementation, or unit test and an authoritative repository spec is **NEVER** a `Spec Conflict` — it is a real `P0`/`P1` spec violation and MUST be deducted normally unless the authoritative spec itself was explicitly amended.\n\
 - Guard-forced minimal design-system tokens/primitives MUST be separated from feature-view boundary creep.\n";
 
 /// Pure inputs determining whether a run uses the single cross-family reviewer or the 2-judge council.
@@ -456,11 +457,19 @@ pub fn default_council_rubric_markdown() -> String {
     md
 }
 
-/// Guarantees Rule 5 (Baseline-Delta & Spec-Conflict Rule) is present in `rubric_markdown`.
-pub fn ensure_rule_5_enforced(rubric_markdown: &str) -> String {
-    if rubric_markdown.contains("Inherited / Baseline Gap")
+fn has_strict_rule_5(rubric_markdown: &str) -> bool {
+    let low = rubric_markdown.to_ascii_lowercase();
+    rubric_markdown.contains("Inherited / Baseline Gap")
         && rubric_markdown.contains("Spec Conflict")
-    {
+        && low.contains("only")
+        && low.contains("never")
+        && low.contains("p0")
+        && low.contains("p1")
+}
+
+/// Guarantees strict Rule 5 (Baseline-Delta & Spec-Conflict Rule) is present in `rubric_markdown`.
+pub fn ensure_rule_5_enforced(rubric_markdown: &str) -> String {
+    if has_strict_rule_5(rubric_markdown) {
         return rubric_markdown.to_owned();
     }
     let mut out = rubric_markdown.to_owned();
