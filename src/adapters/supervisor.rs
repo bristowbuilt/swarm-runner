@@ -17,6 +17,7 @@ use crate::core::types::{MemberName, MemberState, ProofTier, RoleId, Seq};
 
 #[path = "supervisor_actor.rs"]
 mod supervisor_actor;
+pub use supervisor_actor::build_member_system_prompt;
 use supervisor_actor::{
     ActorSpawn, SpawnGuard, build_resume_coordinator_prompt, is_terminal_coordinator_done,
     run_member_loop,

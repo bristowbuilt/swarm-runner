@@ -291,6 +291,13 @@ impl PacksLoader {
         )
     }
 
+    /// Loads the dedicated blind council judge persona (`council-judge.md`) with 3-tier
+    /// precedence: `<target>/.swarm/roles/council-judge.md` -> `<packs_root>/roles/council-judge.md`
+    /// -> embedded `EMBEDDED_ROLE_COUNCIL_JUDGE`.
+    pub fn load_council_judge_persona(&self, _target: &Path) -> String {
+        String::new()
+    }
+
     pub fn load_profile_hints(
         &self,
         target: &Path,

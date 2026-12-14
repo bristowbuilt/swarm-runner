@@ -232,3 +232,32 @@ pub fn refresh_blind_snapshot_in_place(
         commit_sha: staged.commit_sha,
     })
 }
+
+/// Materializes a clean detached snapshot of `commit_ref` into `dest_dir` with `.swarm/`
+/// physically excluded, and when `base_ref` is `Some(base)` and valid, emits
+/// `.council-diff/CHANGED_FILES.txt` and `.council-diff/DIFF.patch` for `base..commit_sha`
+/// strictly excluding `.swarm/**`.
+pub fn materialize_blind_snapshot_with_base(
+    _repo_root: &Path,
+    _base_ref: Option<&str>,
+    _commit_ref: &str,
+    _dest_dir: &Path,
+) -> Result<BlindSnapshot, CouncilAdapterError> {
+    Err(CouncilAdapterError::Unimplemented(
+        "materialize_blind_snapshot_with_base",
+    ))
+}
+
+/// Refreshes an existing blind snapshot directory **in place** while regenerating
+/// `.council-diff/CHANGED_FILES.txt` and `.council-diff/DIFF.patch` against `base_ref`
+/// (strictly excluding `.swarm/**`).
+pub fn refresh_blind_snapshot_with_base_in_place(
+    _repo_root: &Path,
+    _base_ref: Option<&str>,
+    _commit_ref: &str,
+    _existing_dir: &Path,
+) -> Result<BlindSnapshot, CouncilAdapterError> {
+    Err(CouncilAdapterError::Unimplemented(
+        "refresh_blind_snapshot_with_base_in_place",
+    ))
+}

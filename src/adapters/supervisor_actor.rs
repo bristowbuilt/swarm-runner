@@ -601,7 +601,7 @@ fn handle_quota_failover(
     None
 }
 
-fn build_member_system_prompt(broker: &SwarmBroker, name: &MemberName, role: RoleId) -> String {
+pub fn build_member_system_prompt(broker: &SwarmBroker, name: &MemberName, role: RoleId) -> String {
     let cfg = broker.project_config();
     let packs = broker.packs();
     let repo = broker.repo_root();
