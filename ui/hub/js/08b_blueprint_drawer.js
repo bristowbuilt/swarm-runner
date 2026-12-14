@@ -187,14 +187,19 @@ function renderBpBatchTab(bp) {
     const stageBtn = canStageWaves ? `<button type="button" class="btn primary sm" data-bp-stage-wave="${w}">Stage Wave ${w} in Batch</button>` : '';
     return `<div class="bp-wave-group">
       <div class="bp-wave-head"><strong>Wave ${w} <span class="pill mut">${wTickets.length} ticket${wTickets.length === 1 ? '' : 's'}</span></strong>${stageBtn}</div>
-      ${wTickets.map(tk => `<div class="bp-ticket-card">
+      ${wTickets.map(tk => {
+        const tierLabel = `Proof: ${tk.proof_tier || 'standard'}`;
+        const modeRaw = tk.workflow_mode || 'standard';
+        const modeLabel = typeof getWorkflowGuide === 'function' ? getWorkflowGuide(modeRaw).short : modeRaw;
+        return `<div class="bp-ticket-card">
         <div class="bp-ticket-top">
           <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap"><span class="track-id-badge">${esc(tk.key)}</span><strong>${esc(tk.title)}</strong></div>
-          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap"><span class="pill acc">${esc(tk.proof_tier || 'standard')}</span><span class="pill mut">${esc(tk.workflow_mode || 'standard')}</span></div>
+          <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap"><span class="pill acc">${esc(tierLabel)}</span><span class="pill mut">${esc(modeLabel)}</span></div>
         </div>
         ${tk.goal ? `<div style="font-size:12.2px;color:var(--fg-soft)">${esc(tk.goal)}</div>` : ''}
         <div class="bp-ticket-paths">Paths: ${esc((tk.owned_paths || []).join(', ') || '—')}${(tk.depends_on || []).length ? ` · Depends on: ${esc(tk.depends_on.join(', '))}` : ''}</div>
-      </div>`).join('')}
+      </div>`;
+      }).join('')}
     </div>`;
   }).join('');
 

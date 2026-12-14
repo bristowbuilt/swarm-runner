@@ -40,9 +40,10 @@
     </form>
 
     <form class="add-repo-form new-project-form" id="new-project-form">
-      <div class="field-label">New Project</div>
-      <input class="input" id="new-project-name" name="name" placeholder="Project name (e.g. ledger-engine)" required>
-      <input class="input mono" id="new-project-path" name="path" placeholder="Parent folder (e.g. ~/projects)" required>
+      <label class="field-label" for="new-project-name">Project name</label>
+      <input class="input" id="new-project-name" name="name" placeholder="e.g. ledger-engine" required>
+      <label class="field-label" for="new-project-path">Parent folder</label>
+      <input class="input mono" id="new-project-path" name="path" placeholder="e.g. ~/projects" required>
       <div class="new-project-error" id="new-project-error" role="alert"></div>
       <div style="display:flex;gap:6px">
         <button class="btn primary sm" id="submit-new-project" type="submit" style="flex:1;justify-content:center">Create Project</button>

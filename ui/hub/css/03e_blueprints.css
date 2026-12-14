@@ -265,7 +265,9 @@
   .bp-drawer { width: 100vw; }
   .bp-edit-grid { grid-template-columns: 1fr; }
   .bp-drawer-head { padding: 12px 14px 10px; }
-  .bp-drawer-tabs { padding: 0 12px; }
+  .bp-drawer-tabs { flex-wrap: wrap; overflow-x: visible; row-gap: 2px; padding: 4px 12px; }
+  .bp-drawer-tabs .tab-btn { padding: 7px 9px; font-size: 12px; }
   .bp-drawer-body { padding: 12px 14px 18px; }
   .bp-drawer-foot { padding: 10px 14px; }
+  .toast { bottom: 138px; }
 }

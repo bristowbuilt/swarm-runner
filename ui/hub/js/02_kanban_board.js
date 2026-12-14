@@ -423,12 +423,19 @@ function renderKanbanBoard() {
             selectable && batchStagingMode ? 'staging-card' : '',
             isOtherRepo ? 'k-card-other-repo' : ''
           ].filter(Boolean).join(' ');
+          let cardSub = String(c.subtitle || '');
+          if (c.kind === 'brief' && c.blueprint_link && c.brief && c.brief.goal) {
+            const goalLines = String(c.brief.goal).split('\n').map(l => l.trim()).filter(Boolean);
+            const descLine = goalLines.find(l => !/^Blueprint\s+`/.test(l) && !/^#/.test(l));
+            if (descLine) cardSub = descLine;
+          }
+          cardSub = cardSub.replace(/`/g, '');
           return `<div class="${cardClasses}" data-bcard-id="${esc(c.id)}" data-bcard-col="${esc(c.column)}" data-bcard-kind="${esc(c.kind)}" data-bcard-repo="${esc(c.repo_id)}" data-bcard-repo-name="${esc(c.repo_name)}" data-bcard-brief="${esc(c.id)}" data-bcard-selectable="${selectable ? '1' : '0'}" data-bcard-tab="${esc(c.target_tab)}" data-bcard-run="${esc(c.run_id || '')}"${cardTitleAttr}>
             ${bar}
             <div class="k-card-head">
               <div class="k-card-title">${esc(c.title)}</div>
             </div>
-            <div class="k-card-sub">${esc(c.subtitle)}</div>
+            <div class="k-card-sub">${esc(cardSub)}</div>
             ${metaRow}
             <div class="k-card-foot">
               <span>${esc(c.repo_name)}</span>

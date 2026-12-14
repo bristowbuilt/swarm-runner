@@ -66,6 +66,17 @@ $('add-repo-form').onsubmit = async e => {
   await registerRepoPath($('add-repo-path').value);
 };
 
+function formatNewProjectError(raw) {
+  const cleaned = String(raw || '').replace(/^(?:invalid path|invalid configuration):\s*/gi, '').trim();
+  if (/invalid project name/i.test(cleaned)) {
+    return 'Project names can only use letters, numbers, - and _ (no leading dots or slashes).';
+  }
+  if (/already contains a git repository/i.test(cleaned)) {
+    return 'That folder already contains a git repository.';
+  }
+  return cleaned || 'Failed to create project.';
+}
+
 function setNewProjectError(msg) {
   const errEl = $('new-project-error');
   if (!errEl) return;
@@ -139,9 +150,10 @@ if ($('new-project-form')) {
         setViewMode('repo');
         await loadRepoState(repo.id, { forceTab: 'advisor' });
       } else {
-        const msg = typeof extractApiErrorMessage === 'function'
+        const rawErr = typeof extractApiErrorMessage === 'function'
           ? extractApiErrorMessage(await r.text(), `Create project failed (HTTP ${r.status})`)
           : ((await r.text()).trim() || `Create project failed (HTTP ${r.status})`);
+        const msg = formatNewProjectError(rawErr);
         setNewProjectError(msg);
         toast(msg, 'err');
       }
