@@ -11,7 +11,8 @@ use crate::core::blueprint::{
 
 use super::AdvisorStore;
 
-pub(super) fn init_blueprints_schema(_conn: &Connection) -> Result<(), HubError> {
+pub(super) fn init_blueprints_schema(conn: &Connection) -> Result<(), HubError> {
+    conn.execute_batch("")?;
     Ok(())
 }
 

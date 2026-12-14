@@ -102,7 +102,7 @@ fn inv_t1_1_blueprint_validation_and_project_name_properties() {
         sp.tickets[0].depends_on = vec![s("t3")];
     });
     reject("unknown dep", |sp| {
-        sp.tickets[2].depends_on = vec![s("t99")]
+        sp.tickets[2].depends_on = vec![s("t99")];
     });
     reject("bad jig", |sp| sp.rules.jigs = vec![s("../escape")]);
     reject("zero tickets", |sp| sp.tickets.clear());
@@ -188,18 +188,18 @@ fn inv_t1_3_blueprint_state_machine_invariants() {
     use ChallengeSeverity::{Blocker, Major, Minor};
     use ChallengeVerdict::{Pass, Reject, Revise};
 
-    let st_s = prop_oneof![
+    let status_gen = prop_oneof![
         Just(Draft),
         Just(Challenging),
         Just(Locked),
         Just(Materialized),
         Just(Dismissed)
     ];
-    let vd_s = prop_oneof![Just(Pass), Just(Revise), Just(Reject)];
-    let sv_s = prop_oneof![Just(Blocker), Just(Major), Just(Minor)];
+    let verdict_gen = prop_oneof![Just(Pass), Just(Revise), Just(Reject)];
+    let severity_gen = prop_oneof![Just(Blocker), Just(Major), Just(Minor)];
     let strat = (
-        st_s,
-        prop::option::of((vd_s, prop::collection::vec(sv_s, 0..=4))),
+        status_gen,
+        prop::option::of((verdict_gen, prop::collection::vec(severity_gen, 0..=4))),
         any::<bool>(),
     );
 
@@ -268,7 +268,8 @@ fn inv_t1_4_acp_allowlist_repo_levers_and_prompt_builders() {
     assert!(!lev.is_empty() && ctx.contains(".swarm/specs/ledger-v1.md"));
     assert!(ctx.to_ascii_lowercase().contains("greenfield"));
 
-    assert!(!BLUEPRINT_WORKSHOP_ADVISOR_RULE.trim().is_empty());
+    let advisor_rule = BLUEPRINT_WORKSHOP_ADVISOR_RULE.trim();
+    assert_ne!(advisor_rule, "");
     let sp = sample_spec("ledger-v1", BlueprintKind::Greenfield);
     let ch = format_architecture_challenger_prompt("demo", &sp, &[], None);
     assert!(ch.contains(&sp.title) && ch.contains("submit_blueprint_challenge"));
@@ -305,11 +306,7 @@ fn inv_t1_5_project_init_and_hub_create_register() {
         git_out(&target, &["log", "-1", "--pretty=%s"]).trim(),
         "chore: initialize repository"
     );
-    assert!(
-        git_out(&target, &["status", "--porcelain"])
-            .trim()
-            .is_empty()
-    );
+    assert_eq!(git_out(&target, &["status", "--porcelain"]).trim(), "");
 
     // Rejects non-empty directory without clobbering existing files.
     let ne = tmp.path().join("existing-files");
@@ -385,10 +382,10 @@ fn inv_t1_6_store_blueprint_crud_challenges_and_materialization_survive_reopen()
                 .is_err()
         );
         assert_eq!(st.get_blueprint(&bp.id).expect("still draft").status, Draft);
-        assert!(
+        assert_eq!(
             st.list_blueprint_brief_links(Some(&bp.id))
-                .expect("no links")
-                .is_empty()
+                .expect("no links"),
+            Vec::new()
         );
 
         assert!(
