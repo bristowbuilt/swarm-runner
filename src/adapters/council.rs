@@ -7,6 +7,19 @@ use std::process::Command;
 use thiserror::Error;
 use uuid::Uuid;
 
+/// Maximum size of `.council-diff/DIFF.patch` before clean line-boundary truncation with footer.
+const MAX_COUNCIL_DIFF_PATCH_BYTES: usize = 512 * 1024;
+
+/// Pathspecs excluding top-level and nested `.swarm/**` paths from blind council diff artifacts.
+const SWARM_DIFF_EXCLUDE_PATHSPECS: &[&str] = &[
+    "--",
+    ".",
+    ":(exclude).swarm",
+    ":(exclude).swarm/**",
+    ":(glob,exclude)**/.swarm",
+    ":(glob,exclude)**/.swarm/**",
+];
+
 /// Errors raised while preparing blind council snapshots or running council adapter steps.
 #[derive(Debug, Error)]
 pub enum CouncilAdapterError {
@@ -14,8 +27,6 @@ pub enum CouncilAdapterError {
     Io(#[from] std::io::Error),
     #[error("git error in council adapter: {0}")]
     Git(String),
-    #[error("council adapter operation not implemented: {0}")]
-    Unimplemented(&'static str),
 }
 
 /// Detached read-only snapshot of `commit_ref` with `.swarm/` physically excluded.
@@ -77,11 +88,113 @@ fn strip_forbidden_dirs_recursive(dir: &Path) -> Result<(), std::io::Error> {
     Ok(())
 }
 
+fn run_git_capture_raw(repo_root: &Path, args: &[&str]) -> Result<String, CouncilAdapterError> {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(repo_root)
+        .output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(CouncilAdapterError::Git(format!(
+            "git {} failed (exit {:?}): {stderr}",
+            args.join(" "),
+            output.status.code()
+        )));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn truncate_diff_patch(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_owned();
+    }
+    let mut end = max_bytes.min(raw.len());
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    if let Some(last_nl) = raw[..end].rfind('\n') {
+        end = last_nl + 1;
+    }
+    let prefix = &raw[..end];
+    format!(
+        "{prefix}\n... [DIFF.patch truncated at {} of {} bytes; inspect `.council-diff/CHANGED_FILES.txt` and read individual files in the snapshot for full contents.]\n",
+        prefix.len(),
+        raw.len()
+    )
+}
+
+fn write_council_diff_artifacts(
+    repo_root: &Path,
+    base_ref: &str,
+    commit_sha: &str,
+    dest_dir: &Path,
+) -> Result<(), CouncilAdapterError> {
+    let trimmed_base = base_ref.trim();
+    if trimmed_base.is_empty() {
+        return Ok(());
+    }
+    let base_rev_spec = format!("{trimmed_base}^{{commit}}");
+    let base_sha =
+        match run_git_capture(repo_root, &["rev-parse", "--verify", &base_rev_spec], None) {
+            Ok(sha) if !sha.is_empty() => sha,
+            Ok(_) => {
+                tracing::warn!(
+                    base_ref = %trimmed_base,
+                    "skipping .council-diff artifact because base_ref resolved to an empty SHA"
+                );
+                return Ok(());
+            }
+            Err(err) => {
+                tracing::warn!(
+                    base_ref = %trimmed_base,
+                    error = %err,
+                    "skipping .council-diff artifact because base_ref could not be resolved"
+                );
+                return Ok(());
+            }
+        };
+
+    let range = format!("{base_sha}..{commit_sha}");
+    let mut name_status_args = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--name-status",
+        range.as_str(),
+    ];
+    name_status_args.extend_from_slice(SWARM_DIFF_EXCLUDE_PATHSPECS);
+    let changed_files = run_git_capture_raw(repo_root, &name_status_args)?;
+
+    let mut patch_args = vec!["diff", "--no-color", "--no-ext-diff", range.as_str()];
+    patch_args.extend_from_slice(SWARM_DIFF_EXCLUDE_PATHSPECS);
+    let raw_patch = run_git_capture_raw(repo_root, &patch_args)?;
+    let bounded_patch = truncate_diff_patch(&raw_patch, MAX_COUNCIL_DIFF_PATCH_BYTES);
+
+    let diff_dir = dest_dir.join(".council-diff");
+    fs::create_dir_all(&diff_dir)?;
+    fs::write(diff_dir.join("CHANGED_FILES.txt"), changed_files.as_bytes())?;
+    fs::write(diff_dir.join("DIFF.patch"), bounded_patch.as_bytes())?;
+    Ok(())
+}
+
 /// Materializes a clean detached snapshot of `commit_ref` into `dest_dir` with `.swarm/`
 /// physically excluded/removed so blind judges cannot access `run.db`, `plan.json`,
 /// `notes/*.md`, `.swarm/advisor.md`, or board chatter.
 pub fn materialize_blind_snapshot(
     repo_root: &Path,
+    commit_ref: &str,
+    dest_dir: &Path,
+) -> Result<BlindSnapshot, CouncilAdapterError> {
+    materialize_blind_snapshot_with_base(repo_root, None, commit_ref, dest_dir)
+}
+
+/// Materializes a clean detached snapshot of `commit_ref` into `dest_dir` with `.swarm/`
+/// physically excluded, and when `base_ref` is `Some(base)` and valid, emits
+/// `.council-diff/CHANGED_FILES.txt` and `.council-diff/DIFF.patch` for `base..commit_sha`
+/// strictly excluding `.swarm/**`.
+pub fn materialize_blind_snapshot_with_base(
+    repo_root: &Path,
+    base_ref: Option<&str>,
     commit_ref: &str,
     dest_dir: &Path,
 ) -> Result<BlindSnapshot, CouncilAdapterError> {
@@ -127,6 +240,9 @@ pub fn materialize_blind_snapshot(
             Some(&tmp_idx),
         )?;
         strip_forbidden_dirs_recursive(dest_dir)?;
+        if let Some(base) = base_ref.map(str::trim).filter(|s| !s.is_empty()) {
+            write_council_diff_artifacts(repo_root, base, &commit_sha, dest_dir)?;
+        }
         Ok(())
     })();
 
@@ -202,8 +318,20 @@ pub fn refresh_blind_snapshot_in_place(
     commit_ref: &str,
     existing_dir: &Path,
 ) -> Result<BlindSnapshot, CouncilAdapterError> {
+    refresh_blind_snapshot_with_base_in_place(repo_root, None, commit_ref, existing_dir)
+}
+
+/// Refreshes an existing blind snapshot directory **in place** while regenerating
+/// `.council-diff/CHANGED_FILES.txt` and `.council-diff/DIFF.patch` against `base_ref`
+/// (strictly excluding `.swarm/**`).
+pub fn refresh_blind_snapshot_with_base_in_place(
+    repo_root: &Path,
+    base_ref: Option<&str>,
+    commit_ref: &str,
+    existing_dir: &Path,
+) -> Result<BlindSnapshot, CouncilAdapterError> {
     if !existing_dir.is_dir() {
-        return materialize_blind_snapshot(repo_root, commit_ref, existing_dir);
+        return materialize_blind_snapshot_with_base(repo_root, base_ref, commit_ref, existing_dir);
     }
     let parent = existing_dir.parent().ok_or_else(|| {
         CouncilAdapterError::Git(format!(
@@ -212,7 +340,7 @@ pub fn refresh_blind_snapshot_in_place(
         ))
     })?;
     let staging = parent.join(format!(".council-staging-{}", Uuid::new_v4().simple()));
-    let staged = materialize_blind_snapshot(repo_root, commit_ref, &staging)?;
+    let staged = materialize_blind_snapshot_with_base(repo_root, base_ref, commit_ref, &staging)?;
 
     let swap_res = (|| -> Result<(), std::io::Error> {
         clear_dir_children(existing_dir)?;
@@ -231,4 +359,24 @@ pub fn refresh_blind_snapshot_in_place(
         root: existing_dir.to_path_buf(),
         commit_sha: staged.commit_sha,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_diff_patch;
+
+    #[test]
+    fn truncate_diff_patch_handles_utf8_boundaries_and_missing_newlines() {
+        assert_eq!(truncate_diff_patch("short\n", 100), "short\n");
+        let multi_byte = "é".repeat(20); // 40 bytes, no newlines
+        let truncated = truncate_diff_patch(&multi_byte, 15);
+        assert!(truncated.starts_with(&"é".repeat(7)));
+        assert!(truncated.contains("DIFF.patch truncated"));
+        assert!(truncated.contains("14 of 40 bytes"));
+
+        let lined = "line1\nline2\nline3\n";
+        let line_bounded = truncate_diff_patch(lined, 14);
+        assert!(line_bounded.starts_with("line1\nline2\n"));
+        assert!(line_bounded.contains("12 of 18 bytes"));
+    }
 }

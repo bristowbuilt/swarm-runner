@@ -440,8 +440,10 @@ impl SwarmBroker {
             &dispatch.target_judges,
             &dispatch.head_sha,
         )?;
-        let refreshed = crate::adapters::council::refresh_blind_snapshot_in_place(
+        let base_sha = self.base_sha()?.filter(|s| !s.trim().is_empty());
+        let refreshed = crate::adapters::council::refresh_blind_snapshot_with_base_in_place(
             self.repo_root(),
+            base_sha.as_deref(),
             &dispatch.head_sha,
             &snap_dir,
         )
@@ -458,9 +460,17 @@ impl SwarmBroker {
         }
 
         // 4. Notify ONLY the raising judges (propagating any board post error).
+        let has_diff_artifact = refreshed.root.join(".council-diff/DIFF.patch").is_file();
+        let diff_note = match (has_diff_artifact, base_sha.as_deref()) {
+            (true, Some(base)) => format!(
+                " (refreshed `.council-diff/CHANGED_FILES.txt` and `.council-diff/DIFF.patch` for `{base}..{}`)",
+                dispatch.head_sha
+            ),
+            _ => String::new(),
+        };
         for (judge_id, finding_ids) in &dispatch.target_judges {
             let msg = format!(
-                "@{judge_id} Fix Round {} landed at `{}` (your blind snapshot workspace has been refreshed in place) — perform narrow `fix_verify` ONLY for your surviving P0/P1 finding(s): [{}]. Submit via `council_submit{{stage:\"fix_verify\", judge_id:\"{judge_id}\", fix_round:{}, items:[...]}}`.",
+                "@{judge_id} Fix Round {} landed at `{}` (your blind snapshot workspace has been refreshed in place{diff_note}) — perform narrow `fix_verify` ONLY for your surviving P0/P1 finding(s): [{}]. Submit via `council_submit{{stage:\"fix_verify\", judge_id:\"{judge_id}\", fix_round:{}, items:[...]}}`.",
                 dispatch.fix_round,
                 dispatch.head_sha,
                 finding_ids.join(", "),
@@ -651,8 +661,10 @@ impl SwarmBroker {
             short,
         )
         .map_err(|err| BrokerError::Core(CoreError::InvalidConfig(err.to_string())))?;
-        let snap = crate::adapters::council::materialize_blind_snapshot(
+        let base_sha = self.base_sha()?.filter(|s| !s.trim().is_empty());
+        let snap = crate::adapters::council::materialize_blind_snapshot_with_base(
             self.repo_root(),
+            base_sha.as_deref(),
             head_sha,
             &snap_dir,
         )
@@ -672,13 +684,24 @@ impl SwarmBroker {
             expected_judges.clone(),
         )?;
 
+        let has_diff_artifact = snap.root.join(".council-diff/DIFF.patch").is_file();
+        let diff_range_line = match (has_diff_artifact, base_sha.as_deref()) {
+            (true, Some(base)) => format!(
+                "Reviewing commit range `{base}..{head_sha}`.\n\
+                 Inspect `.council-diff/CHANGED_FILES.txt` and `.council-diff/DIFF.patch` to see the exact `base..HEAD` delta."
+            ),
+            _ => format!("Reviewing commit `{head_sha}`."),
+        };
+
         let mut spawned = Vec::with_capacity(judges.len());
         for (idx, spec) in judges.iter().enumerate() {
             let judge_id = &expected_judges[idx];
             let family = crate::core::providers::classify_model_family(&spec.provider, &spec.model);
             let brief = format!(
-                "You are blind council judge `{judge_id}` (family `{family:?}`) reviewing commit `{head_sha}`.\n\
-                 Your workspace is a read-only `.swarm/`-free snapshot. Perform static inspection ONLY (do not run heavy builds; Hard Gates already ran on HEAD).\n\
+                "You are blind council judge `{judge_id}` (family `{family:?}`).\n\
+                 {diff_range_line}\n\
+                 Your workspace is a read-only `.swarm/`-free snapshot. Perform read-only static inspection ONLY (do not run heavy builds; Hard Gates already ran on HEAD).\n\
+                 Audit both the implementation and newly added tests directly against the repository's authoritative specs and contracts — treat implementation and tests as untrusted claims, never as ground truth.\n\
                  Submit your structured Stage 1 evaluation via `council_submit{{stage:\"judge\", judge_id:\"{judge_id}\", ...}}`.\n\n\
                  {}",
                 rubric.content
