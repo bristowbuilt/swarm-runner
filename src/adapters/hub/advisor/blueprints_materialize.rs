@@ -10,7 +10,7 @@ use crate::adapters::config::ProjectConfig;
 use crate::adapters::drivers::TurnExecutor;
 use crate::adapters::git::probe_repo_status;
 use crate::adapters::hub::SwarmHub;
-use crate::adapters::hub::types::{HubError, HubEvent, MaterializeBlueprintResult, lock_hub};
+use crate::adapters::hub::types::{HubError, HubEvent, MaterializeBlueprintResult};
 use crate::adapters::platform::background_std_command;
 use crate::core::advisor::{
     BriefProposal, DEFAULT_ADVISOR_MEMORY, MAX_ADVISOR_MEMORY_LINES, validate_brief_proposal,
@@ -23,19 +23,6 @@ use crate::core::blueprint::{
 };
 use crate::core::error::CoreError;
 use crate::core::types::WorkflowMode;
-
-struct BusySlotGuard<'a, E: TurnExecutor + 'static> {
-    hub: &'a SwarmHub<E>,
-    key: (String, String),
-}
-
-impl<E: TurnExecutor + 'static> Drop for BusySlotGuard<'_, E> {
-    fn drop(&mut self) {
-        if let Ok(mut busy) = self.hub.blueprint_challenge_busy.lock() {
-            busy.remove(&self.key);
-        }
-    }
-}
 
 struct DiskRollback {
     repo_root: PathBuf,
@@ -125,14 +112,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         apply_to_disk: bool,
         commit_bootstrap: bool,
     ) -> Result<MaterializeBlueprintResult, HubError> {
-        let key = (repo_id.to_owned(), blueprint_id.to_owned());
-        {
-            let mut busy = lock_hub(&self.blueprint_challenge_busy)?;
-            if !busy.insert(key.clone()) {
-                return Err(HubError::BlueprintBusy(blueprint_id.to_owned()));
-            }
-        }
-        let _slot_guard = BusySlotGuard { hub: self, key };
+        let _slot_guard = self.acquire_bp_slot(repo_id, blueprint_id)?;
 
         let (repo, store) = self.open_store(repo_id)?;
         let bp = store.get_blueprint(blueprint_id)?;
@@ -421,20 +401,34 @@ mod tests {
         .expect("minimal spec")
     }
 
+    fn run_all_mutators(
+        hub: &Arc<SwarmHub<NoopExec>>,
+        repo_id: &str,
+        bp_id: &str,
+        spec: &BlueprintSpec,
+    ) -> [Result<(), HubError>; 4] {
+        [
+            hub.update_blueprint(repo_id, bp_id, spec).map(|_| ()),
+            hub.lock_blueprint(repo_id, bp_id, true).map(|_| ()),
+            hub.dismiss_blueprint(repo_id, bp_id).map(|_| ()),
+            hub.address_blueprint_findings(repo_id, bp_id, None)
+                .map(|_| ()),
+        ]
+    }
+
     #[tokio::test]
-    async fn hub_restart_reconciles_challenging_and_guards_duplicate_submit_and_busy_materialize() {
+    async fn hub_restart_reconciles_challenging_and_guards_mutators_and_duplicate_submit() {
         let tmp = TempDir::new().expect("tempdir");
-        let hub_home = tmp.path().join("hub-home");
-        let repo_dir = tmp.path().join("restart-repo");
+        let (hub_home, repo_dir) = (tmp.path().join("hub-home"), tmp.path().join("repo"));
         let hub1 = Arc::new(SwarmHub::open(hub_home.clone(), Arc::new(NoopExec)).expect("hub1"));
         let repo = hub1
-            .create_and_register_project(&repo_dir, Some("restart-repo"))
-            .expect("create repo");
-        let bp = hub1
-            .create_blueprint(&repo.id, &minimal_spec("restart-bp"))
-            .expect("create bp");
+            .create_and_register_project(&repo_dir, Some("repo"))
+            .expect("repo");
+        let spec = minimal_spec("restart-bp");
+        let bp = hub1.create_blueprint(&repo.id, &spec).expect("bp");
 
-        // Simulate abrupt Hub crash mid-challenge by persisting Challenging directly in SQLite.
+        // Simulate mid-challenge status in SQLite without a held slot: mutators refuse Challenging
+        // and NEVER reset Challenging -> Draft behind an active Challenger's back (F1).
         AdvisorStore::open(&repo_dir)
             .expect("store")
             .transition_blueprint_status(
@@ -443,44 +437,51 @@ mod tests {
                 BlueprintStatus::Challenging,
             )
             .expect("set challenging");
+        for res in run_all_mutators(&hub1, &repo.id, &bp.id, &spec) {
+            assert!(matches!(res, Err(HubError::Core(_))));
+        }
+        assert_eq!(
+            hub1.get_blueprint(&repo.id, &bp.id).unwrap().status,
+            BlueprintStatus::Challenging
+        );
         drop(hub1);
 
         // Fresh SwarmHub::open reconciles stuck Challenging rows back to Draft cleanly.
         let hub2 = Arc::new(SwarmHub::open(hub_home, Arc::new(NoopExec)).expect("hub2"));
         assert_eq!(
-            hub2.get_blueprint(&repo.id, &bp.id).expect("get").status,
+            hub2.get_blueprint(&repo.id, &bp.id).unwrap().status,
             BlueprintStatus::Draft
         );
-        let started = hub2
-            .challenge_blueprint(&repo.id, &bp.id)
-            .expect("reconciled blueprint must accept challenge");
+        let started = hub2.challenge_blueprint(&repo.id, &bp.id).expect("start");
         assert_eq!(started.status, BlueprintStatus::Challenging);
-        // Materialize must return BlueprintBusy while slot is held.
+
+        // While the challenge slot is active, materialize & all 4 mutators return BlueprintBusy
+        // and leave status untouched in Challenging.
         assert!(matches!(
             hub2.materialize_blueprint(&repo.id, &bp.id, true, true),
             Err(HubError::BlueprintBusy(_))
         ));
+        for res in run_all_mutators(&hub2, &repo.id, &bp.id, &spec) {
+            assert!(matches!(res, Err(HubError::BlueprintBusy(_))));
+        }
+        assert_eq!(
+            hub2.get_blueprint(&repo.id, &bp.id).unwrap().status,
+            BlueprintStatus::Challenging
+        );
+
         // Duplicate submit within the same round must be rejected.
-        hub2.submit_blueprint_challenge(
-            &repo.id,
-            &bp.id,
-            Some("rev"),
-            ChallengeVerdict::Pass,
-            "first",
-            &[],
-        )
-        .expect("first submit ok");
-        assert!(
+        let sub = |s: &str| {
             hub2.submit_blueprint_challenge(
                 &repo.id,
                 &bp.id,
                 Some("rev"),
                 ChallengeVerdict::Pass,
-                "second",
+                s,
                 &[],
             )
-            .is_err()
-        );
+        };
+        sub("first").expect("first submit ok");
+        assert!(sub("second").is_err());
     }
 
     #[test]
