@@ -56,6 +56,7 @@ mod pdd_remote_auth;
 mod pdd_role_discipline;
 mod pdd_secrets_auth;
 mod pdd_standalone_desktop;
+mod pdd_t1_blueprints;
 mod pdd_t1_card_lifecycle;
 mod pdd_t2_board_drawer;
 mod pdd_t2_self_update;

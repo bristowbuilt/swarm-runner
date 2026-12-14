@@ -45,12 +45,23 @@ pub struct DiscoveredBenchLever {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DiscoveredSpecLever {
+    pub slug: String,
+    pub path: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RepoLeversSummary {
     pub verify_packs: Vec<DiscoveredVerifyLever>,
     pub formal: Option<DiscoveredFormalLever>,
     pub benchmarks: Vec<DiscoveredBenchLever>,
     #[serde(default)]
     pub jigs: Vec<DiscoveredJigLever>,
+    #[serde(default)]
+    pub specs: Vec<DiscoveredSpecLever>,
+    #[serde(default)]
+    pub is_greenfield_empty: bool,
 }
 
 impl RepoLeversSummary {

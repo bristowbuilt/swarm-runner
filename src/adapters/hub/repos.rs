@@ -68,6 +68,15 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         Ok(entry)
     }
 
+    /// Initializes a brand-new greenfield git project at `target_dir` and registers it in the Hub.
+    pub fn create_and_register_project(
+        &self,
+        _target_dir: &Path,
+        _name: Option<&str>,
+    ) -> Result<RegisteredRepo, HubError> {
+        todo!("SwarmHub::create_and_register_project")
+    }
+
     pub fn remove_repo(&self, repo_id: &str) -> Result<(), HubError> {
         if self.has_active_swarm(repo_id) {
             return Err(HubError::SwarmAlreadyActive(repo_id.to_owned()));

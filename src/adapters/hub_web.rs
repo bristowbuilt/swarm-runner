@@ -542,9 +542,11 @@ fn hub_err_response(err: &HubError) -> Response {
         | HubError::CardNotFound(_)
         | HubError::BriefNotFound(_)
         | HubError::AttachmentNotFound(_)
-        | HubError::EscalationNotFound(_) => StatusCode::NOT_FOUND,
+        | HubError::EscalationNotFound(_)
+        | HubError::BlueprintNotFound(_) => StatusCode::NOT_FOUND,
         HubError::SwarmAlreadyActive(_)
         | HubError::AdvisorBusy(_)
+        | HubError::BlueprintBusy(_)
         | HubError::SelfUpdateConflict(_)
         | HubError::BatchAddConflict(_) => StatusCode::CONFLICT,
         HubError::Core(_)

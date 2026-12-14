@@ -1,3 +1,4 @@
+mod blueprints;
 mod cards;
 mod escalations;
 mod integrations;
@@ -349,6 +350,7 @@ fn init_advisor_schema(conn: &Connection) -> Result<(), HubError> {
     )?;
     integrations::init_integrations_schema(conn)?;
     pr_babysit::init_pr_babysit_schema(conn)?;
+    blueprints::init_blueprints_schema(conn)?;
     Ok(())
 }
 

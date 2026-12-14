@@ -10,6 +10,7 @@ use crate::adapters::jigs::ToolCheck;
 use crate::adapters::remote_auth::{PairingGrant, RemoteAuthError, RemoteSettingsView};
 use crate::adapters::secrets::SecretsError;
 use crate::core::advisor::{BriefProposal, InterviewCard};
+use crate::core::blueprint::BlueprintRecord;
 use crate::core::error::CoreError;
 use crate::core::escalation::SwarmEscalation;
 use crate::core::mechanic::MechanicRun;
@@ -66,6 +67,12 @@ pub enum HubError {
 
     #[error("escalation '{0}' not found")]
     EscalationNotFound(String),
+
+    #[error("blueprint '{0}' not found")]
+    BlueprintNotFound(String),
+
+    #[error("blueprint '{0}' is currently being challenged")]
+    BlueprintBusy(String),
 
     #[error(
         "a swarm is already active for repository '{0}'; steer or stop it before launching another"
@@ -277,6 +284,21 @@ pub enum HubEvent {
     BriefUpdated {
         repo_id: String,
         brief: BriefProposal,
+    },
+    BlueprintCreated {
+        repo_id: String,
+        blueprint: BlueprintRecord,
+    },
+    BlueprintUpdated {
+        repo_id: String,
+        blueprint: BlueprintRecord,
+    },
+    BlueprintChallengeState {
+        repo_id: String,
+        blueprint_id: String,
+        busy: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     EscalationCreated {
         repo_id: String,

@@ -36,6 +36,7 @@ pub(crate) fn discover_repo_levers(repo_root: &Path) -> RepoLeversSummary {
         formal: discover_formal_lever(&canonical_repo, &swarm_dir),
         benchmarks: discover_bench_levers(&canonical_repo, &swarm_dir),
         jigs: discover_jig_levers(&canonical_repo, &swarm_dir),
+        ..RepoLeversSummary::default()
     }
 }
 
