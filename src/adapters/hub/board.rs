@@ -1,9 +1,13 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 
 use crate::adapters::drivers::TurnExecutor;
 use crate::core::advisor::{BriefProposal, BriefStatus, CardStatus, InterviewCard};
+use crate::core::blueprint::{
+    BlueprintBriefLink, BlueprintRecord, BlueprintStatus, ChallengeVerdict,
+};
 use crate::core::escalation::{EscalationStatus, SwarmEscalation};
 use crate::core::pdd::{
     MemberStatusSummary, PddSignoffContext, PddSpec, SignOffMode, spec_needs_human_signoff,
@@ -35,6 +39,8 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         };
         let interviews = store.list_interview_cards().unwrap_or_default();
         let briefs = store.list_brief_proposals().unwrap_or_default();
+        let blueprints = store.list_blueprints().unwrap_or_default();
+        let blueprint_links = store.list_blueprint_brief_links(None).unwrap_or_default();
         let mut runs = store.list_run_records().unwrap_or_default();
         let escalations = store.list_escalations().unwrap_or_default();
         drop(store);
@@ -45,10 +51,11 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             active.as_ref(),
             &interviews,
             &briefs,
+            &blueprints,
             &runs,
             escalations,
         );
-        collect_plan_cards(repo, interviews, briefs, cards);
+        collect_plan_cards(repo, interviews, briefs, blueprints, blueprint_links, cards);
         if let Some(active) = active {
             cards.push(build_active_swarm_card(repo, &att, active));
         }
@@ -58,15 +65,16 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
     }
 
     pub fn repo_attention(&self, repo_id: &str) -> RepoAttention {
-        let (interviews, briefs, runs, all_escalations) = self
+        let (interviews, briefs, blueprints, runs, all_escalations) = self
             .open_store(repo_id)
             .ok()
             .map_or_else(Default::default, |(_, store)| {
                 let ints = store.list_interview_cards().unwrap_or_default();
                 let briefs = store.list_brief_proposals().unwrap_or_default();
+                let blueprints = store.list_blueprints().unwrap_or_default();
                 let runs = store.list_run_records().unwrap_or_default();
                 let escalations = store.list_escalations().unwrap_or_default();
-                (ints, briefs, runs, escalations)
+                (ints, briefs, blueprints, runs, escalations)
             });
         let active = self.active_swarm(repo_id);
         self.build_repo_attention(
@@ -74,17 +82,23 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             active.as_ref(),
             &interviews,
             &briefs,
+            &blueprints,
             &runs,
             all_escalations,
         )
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "aggregates persisted per-repo attention inputs directly without an intermediate wrapper struct"
+    )]
     fn build_repo_attention(
         &self,
         repo_id: &str,
         active: Option<&ActiveSwarm>,
         interviews: &[InterviewCard],
         briefs: &[BriefProposal],
+        blueprints: &[BlueprintRecord],
         runs: &[RunRecord],
         all_escalations: Vec<SwarmEscalation>,
     ) -> RepoAttention {
@@ -96,6 +110,15 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         let pending_briefs = briefs
             .iter()
             .filter(|b| b.status == BriefStatus::Pending)
+            .count();
+        let pending_blueprints = blueprints
+            .iter()
+            .filter(|b| {
+                !matches!(
+                    b.status,
+                    BlueprintStatus::Materialized | BlueprintStatus::Dismissed
+                )
+            })
             .count();
         let latest_completed = runs.first().is_some_and(|r| r.status == "completed");
         let (interrupted_run_id, resumable_status) = runs
@@ -110,6 +133,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
                 resumable_status,
                 pending_interviews,
                 pending_briefs,
+                pending_blueprints,
                 latest_completed,
             );
             return RepoAttention {
@@ -123,7 +147,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
                 active_escalations: Vec::new(),
                 pending_interviews,
                 pending_briefs,
-                pending_blueprints: 0,
+                pending_blueprints,
                 stage: stage.to_owned(),
                 advisor_busy,
             };
@@ -169,7 +193,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             active_escalations,
             pending_interviews,
             pending_briefs,
-            pending_blueprints: 0,
+            pending_blueprints,
             stage: stage.to_owned(),
             advisor_busy,
         }
@@ -207,6 +231,7 @@ fn derive_inactive_stage(
     resumable_status: Option<&str>,
     pending_interviews: usize,
     pending_briefs: usize,
+    pending_blueprints: usize,
     latest_completed: bool,
 ) -> &'static str {
     if let Some(status) = resumable_status {
@@ -219,6 +244,8 @@ fn derive_inactive_stage(
         "needs_interview"
     } else if pending_briefs > 0 {
         "brief_ready"
+    } else if pending_blueprints > 0 {
+        "blueprint_draft"
     } else if latest_completed {
         "ready"
     } else {
@@ -277,8 +304,14 @@ fn collect_plan_cards(
     repo: &RegisteredRepo,
     interviews: Vec<InterviewCard>,
     briefs: Vec<BriefProposal>,
+    blueprints: Vec<BlueprintRecord>,
+    blueprint_links: Vec<BlueprintBriefLink>,
     cards: &mut Vec<HubBoardCard>,
 ) {
+    let mut links_by_brief: HashMap<String, BlueprintBriefLink> = blueprint_links
+        .into_iter()
+        .map(|link| (link.brief_id.clone(), link))
+        .collect();
     for card in interviews
         .into_iter()
         .filter(|c| c.status == CardStatus::Pending)
@@ -306,10 +339,44 @@ fn collect_plan_cards(
             blueprint_link: None,
         });
     }
+    for bp in blueprints.into_iter().filter(|b| {
+        !matches!(
+            b.status,
+            BlueprintStatus::Materialized | BlueprintStatus::Dismissed
+        )
+    }) {
+        let badge = blueprint_plan_badge(&bp);
+        let subtitle_src = if bp.spec.summary.trim().is_empty() {
+            bp.spec.problem.as_str()
+        } else {
+            bp.spec.summary.as_str()
+        };
+        let subtitle = truncate_chars(subtitle_src.lines().next().unwrap_or(""), 90);
+        let timestamp_utc = bp.updated_at_utc.clone();
+        cards.push(HubBoardCard {
+            id: bp.id.clone(),
+            column: "plan".to_owned(),
+            kind: "blueprint".to_owned(),
+            repo_id: repo.id.clone(),
+            repo_name: repo.name.clone(),
+            title: bp.spec.title.clone(),
+            subtitle,
+            badge: badge.to_owned(),
+            target_tab: "advisor".to_owned(),
+            run_id: None,
+            brief: None,
+            interview: None,
+            escalation: None,
+            blueprint: Some(bp),
+            blueprint_link: None,
+            timestamp_utc,
+        });
+    }
     for brief in briefs
         .into_iter()
         .filter(|b| b.status == BriefStatus::Pending)
     {
+        let blueprint_link = links_by_brief.remove(&brief.id);
         cards.push(HubBoardCard {
             id: brief.id.clone(),
             column: "plan".to_owned(),
@@ -324,10 +391,25 @@ fn collect_plan_cards(
             interview: None,
             escalation: None,
             blueprint: None,
-            blueprint_link: None,
+            blueprint_link,
             timestamp_utc: brief.created_at_utc.clone(),
             brief: Some(brief),
         });
+    }
+}
+
+fn blueprint_plan_badge(bp: &BlueprintRecord) -> &'static str {
+    match bp.status {
+        BlueprintStatus::Challenging => "Challenging",
+        BlueprintStatus::Locked => "Blueprint locked",
+        BlueprintStatus::Draft => match bp.challenges.last().map(|r| r.verdict) {
+            Some(ChallengeVerdict::Pass) => "Challenge passed",
+            Some(ChallengeVerdict::Revise) => "Needs revision",
+            Some(ChallengeVerdict::Reject) => "Rejected",
+            None => "Blueprint draft",
+        },
+        BlueprintStatus::Materialized => "Materialized",
+        BlueprintStatus::Dismissed => "Dismissed",
     }
 }
 

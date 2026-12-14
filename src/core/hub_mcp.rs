@@ -107,15 +107,15 @@ pub fn hub_mcp_instructions() -> String {
         "Autonomous Swarm Runner Hub MCP server ({HUB_MCP_PROTOCOL_VERSION}). \
          For onboarding or readiness checks, run the `{SETUP_PLAYBOOK_PROMPT_NAME}` prompt or call \
          `hub_providers(action: \"doctor\")` first. \
-         Available tools (8): `hub_repos`, `hub_providers`, `hub_launch`, `hub_swarm`, \
-         `hub_escalations`, `hub_pr_babysit`, `hub_impact`, and `hub_memory`. \
+         Available tools (9): `hub_repos`, `hub_providers`, `hub_launch`, `hub_swarm`, \
+         `hub_escalations`, `hub_pr_babysit`, `hub_impact`, `hub_memory`, and `hub_blueprints`. \
          Use `hub_providers(action: \"import_secret\")` with `env_var` or `file_path` so raw \
-         secrets never enter prompts or transcripts, and use `hub_launch` / `hub_swarm` / \
-         `hub_escalations` directly without UI click gates."
+         secrets never enter prompts or transcripts, and use `hub_blueprints` / `hub_launch` / \
+         `hub_swarm` / `hub_escalations` directly without UI click gates."
     )
 }
 
-/// Returns the compact 8-tool autonomous MCP surface with strictly flat JSON schemas.
+/// Returns the compact 9-tool autonomous MCP surface with strictly flat JSON schemas.
 #[must_use]
 pub fn hub_mcp_tool_definitions() -> Vec<Value> {
     vec![
@@ -127,19 +127,21 @@ pub fn hub_mcp_tool_definitions() -> Vec<Value> {
         tool_hub_pr_babysit(),
         tool_hub_impact(),
         tool_hub_memory(),
+        tool_hub_blueprints(),
     ]
 }
 
 fn tool_hub_repos() -> Value {
     tool_def(
         "hub_repos",
-        "List, register, remove, inspect state, or view git diff for repositories in the local Swarm Runner Hub.",
+        "List, register, create (greenfield git init + register), remove, inspect state, or view git diff for repositories in the local Swarm Runner Hub.",
         &json!({
             "type": "object",
             "properties": {
-                "action": { "type": "string", "enum": ["list", "register", "remove", "state", "diff"], "description": "Repository operation to execute." },
+                "action": { "type": "string", "enum": ["list", "register", "create", "remove", "state", "diff"], "description": "Repository operation to execute." },
                 "repo_id": { "type": "string", "description": "Registered repository ID (optional if default --repo or repo_path is provided)." },
-                "repo_path": { "type": "string", "description": "Local filesystem path of the repository (required for register, optional resolver for other actions)." }
+                "repo_path": { "type": "string", "description": "Local filesystem path of the repository (required for register/create, optional resolver for other actions)." },
+                "name": { "type": "string", "description": "Optional project/display name when action is create." }
             },
             "required": ["action"],
             "additionalProperties": false
@@ -296,6 +298,33 @@ fn tool_hub_memory() -> Value {
                 "repo_path": { "type": "string", "description": "Optional target repository path." },
                 "scope": { "type": "string", "enum": ["repo", "user"], "description": "Target memory scope for put." },
                 "content": { "type": "string", "description": "Markdown memory contents for put." }
+            },
+            "required": ["action"],
+            "additionalProperties": false
+        }),
+    )
+}
+
+fn tool_hub_blueprints() -> Value {
+    tool_def(
+        "hub_blueprints",
+        "Create, inspect, update, adversarially challenge, address findings on, lock, materialize into wave briefs, or dismiss Architecture Blueprints.",
+        &json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["create", "list", "get", "update", "challenge", "address_findings", "lock", "materialize", "dismiss"],
+                    "description": "Blueprint workshop action to execute."
+                },
+                "repo_id": { "type": "string", "description": "Target registered repository ID." },
+                "repo_path": { "type": "string", "description": "Optional target repository path." },
+                "blueprint_id": { "type": "string", "description": "Target blueprint ID (required for get, update, challenge, address_findings, lock, materialize, dismiss)." },
+                "spec_json": { "type": "string", "description": "JSON-serialized BlueprintSpec string (required for create and update)." },
+                "feedback": { "type": "string", "description": "Optional owner guidance note for address_findings." },
+                "force": { "type": "boolean", "description": "Allow locking an unchallenged or blocker-failing blueprint." },
+                "apply_to_disk": { "type": "boolean", "description": "Write .swarm.toml and .swarm/specs/<slug>.md to disk on clean local repos during materialize." },
+                "commit_bootstrap": { "type": "boolean", "description": "Create one bootstrap commit for applied blueprint files during materialize." }
             },
             "required": ["action"],
             "additionalProperties": false
@@ -670,7 +699,7 @@ mod tests {
     #[test]
     fn all_tool_schemas_are_strictly_flat() {
         let tools = hub_mcp_tool_definitions();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 9);
         for tool in tools {
             assert!(validate_flat_mcp_schema(&tool["inputSchema"]).is_ok());
         }

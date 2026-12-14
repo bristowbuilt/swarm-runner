@@ -271,6 +271,8 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         let messages = store.list_messages(200)?;
         let interviews = store.list_interview_cards()?;
         let briefs = store.list_brief_proposals()?;
+        let blueprints = store.list_blueprints()?;
+        let blueprint_links = store.list_blueprint_brief_links(None)?;
         let escalations = store.list_escalations()?;
         let mut runs = store.list_run_records()?;
         merge_discovered_disk_runs(Path::new(&repo.path), &mut runs);
@@ -284,8 +286,8 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             messages,
             interviews,
             briefs,
-            blueprints: Vec::new(),
-            blueprint_links: Vec::new(),
+            blueprints,
+            blueprint_links,
             escalations,
             runs,
             mechanic_runs,

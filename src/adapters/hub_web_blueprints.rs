@@ -2,24 +2,23 @@
 //! (`/api/repos/{repo_id}/blueprints/**`), and the fail-closed Challenger MCP endpoint
 //! (`/challenger-mcp/{repo_id}/{blueprint_id}`).
 
-#![allow(
-    clippy::todo,
-    clippy::unused_async,
-    reason = "PDD outline stub awaiting T2 builder implementation"
-)]
-
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::response::Response;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Deserialize;
+use serde_json::json;
 
 use crate::adapters::advisor_mcp::challenger_mcp_handler;
 use crate::adapters::drivers::TurnExecutor;
 use crate::adapters::hub::SwarmHub;
+use crate::adapters::platform::user_home_dir;
 use crate::core::blueprint::BlueprintSpec;
+use crate::core::service::expand_home_tilde;
 
 #[derive(Deserialize)]
 struct CreateRepoReq {
@@ -104,82 +103,101 @@ pub(super) fn build_blueprints_router<E: TurnExecutor + 'static>(hub: Arc<SwarmH
 }
 
 async fn create_repo<E: TurnExecutor + 'static>(
-    State(_hub): State<Arc<SwarmHub<E>>>,
+    State(hub): State<Arc<SwarmHub<E>>>,
     Json(body): Json<CreateRepoReq>,
 ) -> Response {
-    let _ = (body.path, body.name);
-    todo!("POST /api/repos/create")
+    let trimmed = body.path.trim();
+    if trimmed.is_empty() {
+        return (StatusCode::BAD_REQUEST, "path must not be empty").into_response();
+    }
+    let home = user_home_dir().map(|p| p.to_string_lossy().into_owned());
+    let expanded = home
+        .as_deref()
+        .map_or_else(|| trimmed.to_owned(), |h| expand_home_tilde(trimmed, h));
+    match hub.create_and_register_project(&PathBuf::from(&expanded), body.name.as_deref()) {
+        Ok(repo) => (StatusCode::CREATED, Json(repo)).into_response(),
+        Err(err) => super::hub_err_response(&err),
+    }
 }
 
 async fn list_blueprints<E: TurnExecutor + 'static>(
-    State(_hub): State<Arc<SwarmHub<E>>>,
-    Path(_repo_id): Path<String>,
+    State(hub): State<Arc<SwarmHub<E>>>,
+    Path(repo_id): Path<String>,
 ) -> Response {
-    todo!("GET /api/repos/{{repo_id}}/blueprints")
+    match hub.list_blueprints(&repo_id) {
+        Ok(blueprints) => Json(json!({ "blueprints": blueprints })).into_response(),
+        Err(err) => super::hub_err_response(&err),
+    }
 }
 
 async fn create_blueprint<E: TurnExecutor + 'static>(
-    State(_hub): State<Arc<SwarmHub<E>>>,
-    Path(_repo_id): Path<String>,
+    State(hub): State<Arc<SwarmHub<E>>>,
+    Path(repo_id): Path<String>,
     Json(body): Json<BlueprintSpecPayload>,
 ) -> Response {
-    let _ = body.into_spec();
-    todo!("POST /api/repos/{{repo_id}}/blueprints")
+    match hub.create_blueprint(&repo_id, &body.into_spec()) {
+        Ok(bp) => (StatusCode::CREATED, Json(bp)).into_response(),
+        Err(err) => super::hub_err_response(&err),
+    }
 }
 
 async fn get_blueprint<E: TurnExecutor + 'static>(
-    State(_hub): State<Arc<SwarmHub<E>>>,
-    Path((_repo_id, _bp_id)): Path<(String, String)>,
+    State(hub): State<Arc<SwarmHub<E>>>,
+    Path((repo_id, bp_id)): Path<(String, String)>,
 ) -> Response {
-    todo!("GET /api/repos/{{repo_id}}/blueprints/{{bp_id}}")
+    super::json_or_err(hub.get_blueprint(&repo_id, &bp_id))
 }
 
 async fn update_blueprint<E: TurnExecutor + 'static>(
-    State(_hub): State<Arc<SwarmHub<E>>>,
-    Path((_repo_id, _bp_id)): Path<(String, String)>,
+    State(hub): State<Arc<SwarmHub<E>>>,
+    Path((repo_id, bp_id)): Path<(String, String)>,
     Json(body): Json<BlueprintSpecPayload>,
 ) -> Response {
-    let _ = body.into_spec();
-    todo!("PUT /api/repos/{{repo_id}}/blueprints/{{bp_id}}")
+    super::json_or_err(hub.update_blueprint(&repo_id, &bp_id, &body.into_spec()))
 }
 
 async fn challenge_blueprint<E: TurnExecutor + 'static>(
-    State(_hub): State<Arc<SwarmHub<E>>>,
-    Path((_repo_id, _bp_id)): Path<(String, String)>,
+    State(hub): State<Arc<SwarmHub<E>>>,
+    Path((repo_id, bp_id)): Path<(String, String)>,
 ) -> Response {
-    todo!("POST /api/repos/{{repo_id}}/blueprints/{{bp_id}}/challenge")
+    match hub.challenge_blueprint(&repo_id, &bp_id) {
+        Ok(bp) => (StatusCode::ACCEPTED, Json(bp)).into_response(),
+        Err(err) => super::hub_err_response(&err),
+    }
 }
 
 async fn address_blueprint_findings<E: TurnExecutor + 'static>(
-    State(_hub): State<Arc<SwarmHub<E>>>,
-    Path((_repo_id, _bp_id)): Path<(String, String)>,
+    State(hub): State<Arc<SwarmHub<E>>>,
+    Path((repo_id, bp_id)): Path<(String, String)>,
     body: Option<Json<AddressFindingsReq>>,
 ) -> Response {
-    let _ = body.map(|Json(b)| (b.note, b.feedback));
-    todo!("POST /api/repos/{{repo_id}}/blueprints/{{bp_id}}/address-findings")
+    let extra_note = body.and_then(|Json(b)| b.note.or(b.feedback));
+    super::json_or_err(hub.address_blueprint_findings(&repo_id, &bp_id, extra_note.as_deref()))
 }
 
 async fn lock_blueprint<E: TurnExecutor + 'static>(
-    State(_hub): State<Arc<SwarmHub<E>>>,
-    Path((_repo_id, _bp_id)): Path<(String, String)>,
+    State(hub): State<Arc<SwarmHub<E>>>,
+    Path((repo_id, bp_id)): Path<(String, String)>,
     body: Option<Json<LockBlueprintReq>>,
 ) -> Response {
-    let _ = body.map(|Json(b)| b.force);
-    todo!("POST /api/repos/{{repo_id}}/blueprints/{{bp_id}}/lock")
+    let force = body.is_some_and(|Json(b)| b.force);
+    super::json_or_err(hub.lock_blueprint(&repo_id, &bp_id, force))
 }
 
 async fn materialize_blueprint<E: TurnExecutor + 'static>(
-    State(_hub): State<Arc<SwarmHub<E>>>,
-    Path((_repo_id, _bp_id)): Path<(String, String)>,
+    State(hub): State<Arc<SwarmHub<E>>>,
+    Path((repo_id, bp_id)): Path<(String, String)>,
     body: Option<Json<MaterializeBlueprintReq>>,
 ) -> Response {
-    let _ = body.map(|Json(b)| (b.apply_to_disk, b.commit_bootstrap));
-    todo!("POST /api/repos/{{repo_id}}/blueprints/{{bp_id}}/materialize")
+    let (apply_to_disk, commit_bootstrap) = body.map_or((false, false), |Json(b)| {
+        (b.apply_to_disk, b.commit_bootstrap)
+    });
+    super::json_or_err(hub.materialize_blueprint(&repo_id, &bp_id, apply_to_disk, commit_bootstrap))
 }
 
 async fn dismiss_blueprint<E: TurnExecutor + 'static>(
-    State(_hub): State<Arc<SwarmHub<E>>>,
-    Path((_repo_id, _bp_id)): Path<(String, String)>,
+    State(hub): State<Arc<SwarmHub<E>>>,
+    Path((repo_id, bp_id)): Path<(String, String)>,
 ) -> Response {
-    todo!("POST /api/repos/{{repo_id}}/blueprints/{{bp_id}}/dismiss")
+    super::json_or_err(hub.dismiss_blueprint(&repo_id, &bp_id))
 }

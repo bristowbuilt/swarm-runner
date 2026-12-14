@@ -1,4 +1,5 @@
 mod blueprints;
+mod blueprints_materialize;
 mod cards;
 mod design_check;
 mod escalations;
