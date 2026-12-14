@@ -416,7 +416,7 @@ role file, for example, holds the working rules for every mode.
 
 ## Status and known limits
 
-- Version 0.2.1. It is young.
+- Version 0.2.2. It is young.
 - It is developed on macOS and tested in CI on macOS and Windows. `service` uses macOS
   `launchd` and works only there. Releases carry signed and notarized macOS builds, unsigned
   Windows installers (`.msi` and `.exe`), and experimental Linux builds (`.AppImage` and `.deb`).
