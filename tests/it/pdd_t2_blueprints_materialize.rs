@@ -22,7 +22,8 @@ use swarm_runner::adapters::hub::{
     AdvisorStore, HubBoardCard, MaterializeBlueprintResult, RepoSnapshot, SwarmHub,
 };
 use swarm_runner::core::blueprint::{
-    BlueprintKind, BlueprintStatus, render_blueprint_markdown, render_blueprint_toml,
+    BlueprintKind, BlueprintStatus, ChallengeVerdict, render_blueprint_markdown,
+    render_blueprint_toml,
 };
 use swarm_runner::core::integrations::{GitHubRepoBinding, RepoIntegrationsConfig};
 
@@ -87,15 +88,18 @@ async fn inv_t2_3_materialize_safety_board_snapshot_and_greenfield_levers() {
     assert_eq!(git_out(&pr_dir, &["rev-parse", "HEAD"]), pr_head_before);
     assert_eq!(git_out(&pr_dir, &["status", "--porcelain"]).trim(), "");
     assert_eq!((pr_mat.briefs.len(), pr_mat.links.len()), (3, 3));
-    assert!(
-        pr_mat.briefs[0]
-            .goal
-            .contains(&render_blueprint_toml(&pr_spec))
-    );
+    let pr_toml = render_blueprint_toml(&pr_spec);
+    assert!(pr_mat.briefs[0].goal.contains(&pr_toml));
     assert!(
         pr_mat.briefs[0]
             .goal
             .contains(&render_blueprint_markdown(&pr_spec))
+    );
+    assert!(
+        pr_mat.briefs[1..]
+            .iter()
+            .all(|b| !b.goal.contains(&pr_toml)),
+        "only Wave 1's root ticket should embed .swarm.toml"
     );
     let t1_link = pr_mat
         .links
@@ -208,6 +212,12 @@ async fn inv_t2_3_materialize_safety_board_snapshot_and_greenfield_levers() {
     assert!(!clean_mat.embedded_in_wave1 && clean_mat.bootstrap_commit_sha.is_some());
     assert!(clean_dir.join(".swarm.toml").is_file());
     assert!(clean_dir.join(".swarm/specs/clean-ledger.md").is_file());
+    assert!(
+        fs::read_to_string(clean_dir.join(".swarm/advisor.md"))
+            .unwrap()
+            .contains("clean-ledger"),
+        ".swarm/advisor.md must be updated with locked blueprint slug on disk apply"
+    );
     let parsed_cfg: ProjectConfig =
         toml::from_str(&fs::read_to_string(clean_dir.join(".swarm.toml")).unwrap())
             .expect("written .swarm.toml must parse cleanly");
@@ -240,10 +250,31 @@ async fn inv_t2_3_materialize_safety_board_snapshot_and_greenfield_levers() {
         .count();
     assert_eq!(linked_brief_cards, 3);
 
-    // Re-materializing already-Materialized blueprint fails without duplicating briefs.
+    // Re-materializing or challenging an already-Materialized blueprint fails without mutating status.
     assert!(
         hub.materialize_blueprint(&clean_repo.id, &clean_bp.id, true, true)
             .is_err()
+    );
+    assert!(
+        hub.challenge_blueprint(&clean_repo.id, &clean_bp.id)
+            .is_err()
+    );
+    assert!(
+        hub.submit_blueprint_challenge(
+            &clean_repo.id,
+            &clean_bp.id,
+            Some("reviewer"),
+            ChallengeVerdict::Pass,
+            "late",
+            &[],
+        )
+        .is_err()
+    );
+    assert_eq!(
+        hub.get_blueprint(&clean_repo.id, &clean_bp.id)
+            .unwrap()
+            .status,
+        BlueprintStatus::Materialized
     );
 
     // Discovered `.swarm/specs/clean-ledger.md` appears in Advisor boot context; escaped symlinks are ignored.
@@ -285,6 +316,7 @@ async fn inv_t2_3_materialize_safety_board_snapshot_and_greenfield_levers() {
         .expect("bf bp");
     hub.lock_blueprint(&bf_repo.id, &bf_bp.id, true)
         .expect("bf lock");
+    let bf_head_before = git_out(&bf_dir, &["rev-parse", "HEAD"]);
     let _ = hub
         .materialize_blueprint(&bf_repo.id, &bf_bp.id, true, false)
         .expect("bf mat");
@@ -294,5 +326,82 @@ async fn inv_t2_3_materialize_safety_board_snapshot_and_greenfield_levers() {
         "existing brownfield .swarm.toml must NEVER be overwritten"
     );
     assert!(bf_dir.join(".swarm/specs/feat-x.md").is_file());
+    assert_eq!(
+        git_out(&bf_dir, &["rev-parse", "HEAD"]),
+        bf_head_before,
+        "commit_bootstrap=false must not create a commit"
+    );
+
+    // Case E: Multi-step materialization disk-write fault rolls back cleanly and retry succeeds.
+    let fault_dir = tmp.path().join("fault-mat-repo");
+    let fault_repo = hub
+        .create_and_register_project(&fault_dir, Some("fault-mat-repo"))
+        .expect("fault repo");
+    fs::write(fault_dir.join(".swarm/specs"), "blocking regular file").expect("write obstacle");
+    git_out(&fault_dir, &["add", "-f", ".swarm/specs"]);
+    git_out(&fault_dir, &["commit", "-q", "-m", "commit specs obstacle"]);
+    assert_eq!(git_out(&fault_dir, &["status", "--porcelain"]).trim(), "");
+    let fault_head_before = git_out(&fault_dir, &["rev-parse", "HEAD"]);
+
+    let fault_bp = hub
+        .create_blueprint(
+            &fault_repo.id,
+            &sample_spec("fault-bp", BlueprintKind::Greenfield),
+        )
+        .expect("fault bp");
+    hub.lock_blueprint(&fault_repo.id, &fault_bp.id, true)
+        .expect("lock fault bp");
+
+    assert!(
+        hub.materialize_blueprint(&fault_repo.id, &fault_bp.id, true, true)
+            .is_err(),
+        "materialization MUST fail when .swarm/specs is a blocking regular file"
+    );
+    assert_eq!(
+        hub.get_blueprint(&fault_repo.id, &fault_bp.id)
+            .unwrap()
+            .status,
+        BlueprintStatus::Locked,
+        "failed materialization must leave blueprint Locked"
+    );
+    let fault_store = AdvisorStore::open(&fault_dir).expect("fault store");
+    assert!(
+        fault_store
+            .list_blueprint_brief_links(Some(&fault_bp.id))
+            .unwrap()
+            .is_empty(),
+        "failed materialization must persist 0 links"
+    );
+    assert!(
+        fault_store.list_brief_proposals().unwrap().is_empty(),
+        "failed materialization must persist 0 orphan briefs"
+    );
+    drop(fault_store);
+    assert_eq!(
+        git_out(&fault_dir, &["rev-parse", "HEAD"]),
+        fault_head_before
+    );
+    assert_eq!(
+        git_out(&fault_dir, &["status", "--porcelain"]).trim(),
+        "",
+        "failed materialization must leave working tree clean with no partial .swarm.toml"
+    );
+
+    git_out(&fault_dir, &["rm", ".swarm/specs"]);
+    git_out(&fault_dir, &["commit", "-q", "-m", "remove specs obstacle"]);
+    let retry_mat = hub
+        .materialize_blueprint(&fault_repo.id, &fault_bp.id, true, true)
+        .expect("retry after removing obstacle must succeed");
+    assert_eq!(retry_mat.blueprint.status, BlueprintStatus::Materialized);
+    assert_eq!((retry_mat.briefs.len(), retry_mat.links.len()), (3, 3));
+    assert_eq!(
+        AdvisorStore::open(&fault_dir)
+            .unwrap()
+            .list_brief_proposals()
+            .unwrap()
+            .len(),
+        3,
+        "retry must produce exactly 3 briefs with zero duplicates"
+    );
     server.abort();
 }

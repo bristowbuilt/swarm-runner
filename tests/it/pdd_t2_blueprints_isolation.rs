@@ -226,6 +226,18 @@ async fn inv_t2_2_challenger_isolation_and_mcp_endpoints() {
     );
     assert!(!req.system_prompt.contains("ADVISOR_PRIVATE_CHAT_SENTINEL"));
     assert!(!req.user_message.contains("ADVISOR_PRIVATE_CHAT_SENTINEL"));
+    let challenger_prompt = format!("{}\n{}", req.system_prompt, req.user_message);
+    for needle in [
+        "Ledger Blueprint",
+        "iso-bp",
+        "Double-entry ledger balances to zero",
+        "submit_blueprint_challenge",
+    ] {
+        assert!(
+            challenger_prompt.contains(needle),
+            "challenger prompt missing expected blueprint content '{needle}'"
+        );
+    }
 
     // Fail-closed /challenger-mcp auth: missing token, bad token, and Advisor's token -> 401.
     for bad_tok in [None, Some("wrong-token"), Some(advisor_token.as_str())] {

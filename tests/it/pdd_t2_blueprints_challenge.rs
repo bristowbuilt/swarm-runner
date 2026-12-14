@@ -191,6 +191,55 @@ async fn inv_t2_1_challenge_concurrency_barrier_cleanup_and_fault_recovery() {
     .await;
     assert_eq!(stale_st, StatusCode::UNAUTHORIZED);
 
+    // Status guard: direct submit_blueprint_challenge on Draft (not Challenging) MUST fail.
+    assert!(
+        hub.submit_blueprint_challenge(
+            &repo.id,
+            &bp.id,
+            Some("reviewer"),
+            ChallengeVerdict::Pass,
+            "out-of-state",
+            &[],
+        )
+        .is_err(),
+        "submit_blueprint_challenge must reject non-Challenging blueprint"
+    );
+
+    // Silent / non-submitting Challenger: finishes with plain prose (no tool call, no JSON).
+    // MUST surface explicit error, restore Draft, leave challenges.len() unchanged, & revoke token.
+    exec.push(ScriptedTurn::immediate("Looks fine to me."));
+    assert_eq!(
+        client
+            .post(&challenge_url)
+            .send()
+            .await
+            .expect("no-submit post")
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let no_sub_err = wait_for_challenge_done(&mut events, &bp.id).await;
+    assert!(
+        no_sub_err.as_deref().is_some_and(|e| !e.trim().is_empty()),
+        "non-submitting Challenger MUST surface explicit error, got {no_sub_err:?}"
+    );
+    let after_no_sub = hub.get_blueprint(&repo.id, &bp.id).expect("after no-sub");
+    assert_eq!(after_no_sub.status, BlueprintStatus::Draft);
+    assert_eq!(after_no_sub.challenges.len(), 1);
+    let token_no_sub = exec
+        .captured()
+        .last()
+        .expect("no-sub req")
+        .mcp_token
+        .clone();
+    let (no_sub_stale_st, _) = mcp_http_post(
+        &client,
+        &mcp_endpoint,
+        Some(&token_no_sub),
+        &json!({ "jsonrpc": "2.0", "id": 20, "method": "tools/list", "params": {} }),
+    )
+    .await;
+    assert_eq!(no_sub_stale_st, StatusCode::UNAUTHORIZED);
+
     // Compound fault: mid-flight transport error MUST restore Draft, clear slot/token, & surface error.
     let entered_err = Arc::new(Barrier::new(2));
     let release_err = Arc::new(Barrier::new(2));
