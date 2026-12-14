@@ -61,6 +61,7 @@ mod pdd_t1_card_lifecycle;
 mod pdd_t2_blueprints;
 mod pdd_t2_board_drawer;
 mod pdd_t2_self_update;
+mod pdd_t3_blueprints_ui;
 mod pdd_t3_brief_revision;
 mod pdd_t3_modularize;
 mod pdd_t4_pdd_banner;
