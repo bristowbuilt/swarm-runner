@@ -86,6 +86,13 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         Ok(bp)
     }
 
+    fn ensure_bp_idle(&self, repo_id: &str, blueprint_id: &str) -> Result<(), HubError> {
+        if self.is_blueprint_challenge_busy(repo_id, blueprint_id) {
+            return Err(HubError::BlueprintBusy(blueprint_id.to_owned()));
+        }
+        Ok(())
+    }
+
     /// Updates a Draft Blueprint's spec in place, incrementing `revision` and emitting
     /// `BlueprintUpdated` + `ReposUpdated`.
     pub fn update_blueprint(
@@ -94,11 +101,9 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         blueprint_id: &str,
         spec: &BlueprintSpec,
     ) -> Result<BlueprintRecord, HubError> {
-        if self.is_blueprint_challenge_busy(repo_id, blueprint_id) {
-            return Err(HubError::BlueprintBusy(blueprint_id.to_owned()));
-        }
+        self.ensure_bp_idle(repo_id, blueprint_id)?;
         let (_repo, store) = self.open_store(repo_id)?;
-        let current = store.get_blueprint(blueprint_id)?;
+        let current = recover_stale_challenging(&store, blueprint_id)?;
         if !can_edit_blueprint(current.status) {
             return Err(HubError::Core(CoreError::InvalidConfig(format!(
                 "blueprint '{blueprint_id}' cannot be edited in status {:?}",
@@ -106,11 +111,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             ))));
         }
         let bp = store.update_blueprint_spec(blueprint_id, spec)?;
-        self.emit(HubEvent::BlueprintUpdated {
-            repo_id: repo_id.to_owned(),
-            blueprint: bp.clone(),
-        });
-        self.emit(HubEvent::ReposUpdated);
+        self.emit_bp_updated(repo_id, &bp);
         Ok(bp)
     }
 
@@ -120,14 +121,12 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         repo_id: &str,
         blueprint_id: &str,
     ) -> Result<BlueprintRecord, HubError> {
-        let (_repo, store) = self.open_store(repo_id)?;
-        store.get_blueprint(blueprint_id)
+        self.open_store(repo_id)?.1.get_blueprint(blueprint_id)
     }
 
     /// Lists all persisted Blueprints for `repo_id`.
     pub fn list_blueprints(&self, repo_id: &str) -> Result<Vec<BlueprintRecord>, HubError> {
-        let (_repo, store) = self.open_store(repo_id)?;
-        store.list_blueprints()
+        self.open_store(repo_id)?.1.list_blueprints()
     }
 
     /// Dismisses a Draft, Locked, or already-Dismissed Blueprint (refuses Materialized/Challenging).
@@ -136,11 +135,9 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         repo_id: &str,
         blueprint_id: &str,
     ) -> Result<BlueprintRecord, HubError> {
-        if self.is_blueprint_challenge_busy(repo_id, blueprint_id) {
-            return Err(HubError::BlueprintBusy(blueprint_id.to_owned()));
-        }
+        self.ensure_bp_idle(repo_id, blueprint_id)?;
         let (_repo, store) = self.open_store(repo_id)?;
-        let current = store.get_blueprint(blueprint_id)?;
+        let current = recover_stale_challenging(&store, blueprint_id)?;
         if !can_dismiss_blueprint(current.status) {
             return Err(HubError::Core(CoreError::InvalidConfig(format!(
                 "blueprint '{blueprint_id}' cannot be dismissed in status {:?}",
@@ -148,11 +145,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             ))));
         }
         let bp = store.dismiss_blueprint(blueprint_id)?;
-        self.emit(HubEvent::BlueprintUpdated {
-            repo_id: repo_id.to_owned(),
-            blueprint: bp.clone(),
-        });
-        self.emit(HubEvent::ReposUpdated);
+        self.emit_bp_updated(repo_id, &bp);
         Ok(bp)
     }
 
@@ -164,22 +157,16 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         blueprint_id: &str,
         force: bool,
     ) -> Result<BlueprintRecord, HubError> {
-        if self.is_blueprint_challenge_busy(repo_id, blueprint_id) {
-            return Err(HubError::BlueprintBusy(blueprint_id.to_owned()));
-        }
+        self.ensure_bp_idle(repo_id, blueprint_id)?;
         let (_repo, store) = self.open_store(repo_id)?;
-        let current = store.get_blueprint(blueprint_id)?;
+        let current = recover_stale_challenging(&store, blueprint_id)?;
         can_lock_blueprint(current.status, current.challenges.last(), force)?;
         let bp = store.transition_blueprint_status(
             blueprint_id,
             BlueprintStatus::Draft,
             BlueprintStatus::Locked,
         )?;
-        self.emit(HubEvent::BlueprintUpdated {
-            repo_id: repo_id.to_owned(),
-            blueprint: bp.clone(),
-        });
-        self.emit(HubEvent::ReposUpdated);
+        self.emit_bp_updated(repo_id, &bp);
         Ok(bp)
     }
 
@@ -201,7 +188,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
 
         let setup = (|| -> Result<(RegisteredRepo, BlueprintRecord, String, usize), HubError> {
             let (repo, store) = self.open_store(repo_id)?;
-            let current = store.get_blueprint(blueprint_id)?;
+            let current = recover_stale_challenging(&store, blueprint_id)?;
             if !can_challenge_blueprint(current.status) {
                 return Err(HubError::Core(CoreError::InvalidConfig(format!(
                     "blueprint '{blueprint_id}' cannot be challenged in status {:?}",
@@ -215,7 +202,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
                 BlueprintStatus::Challenging,
             )?;
             let token = Uuid::new_v4().to_string();
-            lock_hub(&self.challenger_tokens)?.insert(key.clone(), token.clone());
+            lock_hub(&self.challenger_tokens)?.insert(key.clone(), (token.clone(), false));
             Ok((repo, challenging, token, pre_rounds))
         })();
 
@@ -403,23 +390,49 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
                 "challenge summary must not be empty".to_owned(),
             )));
         }
+        let key = (repo_id.to_owned(), blueprint_id.to_owned());
+        {
+            let mut tokens = lock_hub(&self.challenger_tokens)?;
+            if let Some((_, submitted)) = tokens.get_mut(&key) {
+                if *submitted {
+                    return Err(HubError::Core(CoreError::InvalidConfig(format!(
+                        "challenge round for blueprint '{blueprint_id}' was already submitted"
+                    ))));
+                }
+                *submitted = true;
+            }
+        }
         let resolved_model = model.map(str::trim).filter(|s| !s.is_empty()).map_or_else(
             || self.resolve_reviewer_model_name(Path::new(&repo.path)),
             ToOwned::to_owned,
         );
-        let updated = store.record_blueprint_challenge(
+        let updated = match store.record_blueprint_challenge(
             blueprint_id,
             &resolved_model,
             verdict,
             summary,
             findings,
-        )?;
+        ) {
+            Ok(bp) => bp,
+            Err(err) => {
+                if let Ok(mut tokens) = self.challenger_tokens.lock()
+                    && let Some((_, submitted)) = tokens.get_mut(&key)
+                {
+                    *submitted = false;
+                }
+                return Err(err);
+            }
+        };
+        self.emit_bp_updated(repo_id, &updated);
+        Ok(updated)
+    }
+
+    fn emit_bp_updated(&self, repo_id: &str, bp: &BlueprintRecord) {
         self.emit(HubEvent::BlueprintUpdated {
             repo_id: repo_id.to_owned(),
-            blueprint: updated.clone(),
+            blueprint: bp.clone(),
         });
         self.emit(HubEvent::ReposUpdated);
-        Ok(updated)
     }
 
     fn resolve_reviewer_model_name(&self, repo_path: &Path) -> String {
@@ -441,11 +454,9 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         blueprint_id: &str,
         extra_note: Option<&str>,
     ) -> Result<ChatMessage, HubError> {
-        if self.is_blueprint_challenge_busy(repo_id, blueprint_id) {
-            return Err(HubError::BlueprintBusy(blueprint_id.to_owned()));
-        }
+        self.ensure_bp_idle(repo_id, blueprint_id)?;
         let (_repo, store) = self.open_store(repo_id)?;
-        let bp = store.get_blueprint(blueprint_id)?;
+        let bp = recover_stale_challenging(&store, blueprint_id)?;
         if !can_edit_blueprint(bp.status) {
             return Err(HubError::Core(CoreError::InvalidConfig(format!(
                 "blueprint '{blueprint_id}' cannot address findings in status {:?}",
@@ -462,11 +473,23 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
     }
 }
 
+fn recover_stale_challenging(
+    store: &crate::adapters::hub::store::AdvisorStore,
+    blueprint_id: &str,
+) -> Result<BlueprintRecord, HubError> {
+    let current = store.get_blueprint(blueprint_id)?;
+    if current.status == BlueprintStatus::Challenging {
+        return store.transition_blueprint_status(
+            blueprint_id,
+            BlueprintStatus::Challenging,
+            BlueprintStatus::Draft,
+        );
+    }
+    Ok(current)
+}
+
 fn parse_challenger_json_fallback(raw: &str) -> Option<ChallengerSubmissionPayload> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
     let body = trimmed
         .strip_prefix("```json")
         .or_else(|| trimmed.strip_prefix("```"))

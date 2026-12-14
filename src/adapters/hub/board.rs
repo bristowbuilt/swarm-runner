@@ -1,13 +1,12 @@
-use std::collections::HashMap;
+#[path = "board_blueprints.rs"]
+mod board_blueprints;
+
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 
 use crate::adapters::drivers::TurnExecutor;
-use crate::core::advisor::{BriefProposal, BriefStatus, CardStatus, InterviewCard};
-use crate::core::blueprint::{
-    BlueprintBriefLink, BlueprintRecord, BlueprintStatus, ChallengeVerdict,
-};
+use crate::core::advisor::{BriefStatus, CardStatus};
 use crate::core::escalation::{EscalationStatus, SwarmEscalation};
 use crate::core::pdd::{
     MemberStatusSummary, PddSignoffContext, PddSpec, SignOffMode, spec_needs_human_signoff,
@@ -20,6 +19,7 @@ use super::types::{
     ActiveSwarm, HubBoardCard, HubError, RegisteredRepo, RepoAttention, RunRecord, lock_hub,
     truncate_chars,
 };
+pub(super) use board_blueprints::reconcile_interrupted_blueprint_challenges;
 
 impl<E: TurnExecutor + 'static> SwarmHub<E> {
     /// Derives the cross-repo 4-column Kanban board (`plan`, `in_progress`, `needs_you`, `done`)
@@ -37,91 +37,52 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         let Ok((_, store)) = self.open_store(&repo.id) else {
             return;
         };
-        let interviews = store.list_interview_cards().unwrap_or_default();
-        let briefs = store.list_brief_proposals().unwrap_or_default();
-        let blueprints = store.list_blueprints().unwrap_or_default();
-        let blueprint_links = store.list_blueprint_brief_links(None).unwrap_or_default();
-        let mut runs = store.list_run_records().unwrap_or_default();
-        let escalations = store.list_escalations().unwrap_or_default();
+        let mut snap = board_blueprints::load_repo_board_snapshot(&store);
         drop(store);
 
         let active = self.active_swarm(&repo.id);
-        let att = self.build_repo_attention(
-            &repo.id,
-            active.as_ref(),
-            &interviews,
-            &briefs,
-            &blueprints,
-            &runs,
-            escalations,
-        );
-        collect_plan_cards(repo, interviews, briefs, blueprints, blueprint_links, cards);
+        let att = self.build_repo_attention(&repo.id, active.as_ref(), &snap);
+        collect_plan_cards(repo, &mut snap, cards);
         if let Some(active) = active {
             cards.push(build_active_swarm_card(repo, &att, active));
         }
-        collect_interrupted_run_cards(repo, &runs, att.active_run_id.as_deref(), cards);
-        merge_discovered_disk_runs(Path::new(&repo.path), &mut runs);
-        collect_done_run_cards(repo, runs, att.active_run_id.as_deref(), cards);
+        collect_interrupted_run_cards(repo, &snap.runs, att.active_run_id.as_deref(), cards);
+        merge_discovered_disk_runs(Path::new(&repo.path), &mut snap.runs);
+        collect_done_run_cards(repo, snap.runs, att.active_run_id.as_deref(), cards);
     }
 
     pub fn repo_attention(&self, repo_id: &str) -> RepoAttention {
-        let (interviews, briefs, blueprints, runs, all_escalations) = self
+        let snap = self
             .open_store(repo_id)
             .ok()
             .map_or_else(Default::default, |(_, store)| {
-                let ints = store.list_interview_cards().unwrap_or_default();
-                let briefs = store.list_brief_proposals().unwrap_or_default();
-                let blueprints = store.list_blueprints().unwrap_or_default();
-                let runs = store.list_run_records().unwrap_or_default();
-                let escalations = store.list_escalations().unwrap_or_default();
-                (ints, briefs, blueprints, runs, escalations)
+                board_blueprints::load_repo_board_snapshot(&store)
             });
         let active = self.active_swarm(repo_id);
-        self.build_repo_attention(
-            repo_id,
-            active.as_ref(),
-            &interviews,
-            &briefs,
-            &blueprints,
-            &runs,
-            all_escalations,
-        )
+        self.build_repo_attention(repo_id, active.as_ref(), &snap)
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "aggregates persisted per-repo attention inputs directly without an intermediate wrapper struct"
-    )]
     fn build_repo_attention(
         &self,
         repo_id: &str,
         active: Option<&ActiveSwarm>,
-        interviews: &[InterviewCard],
-        briefs: &[BriefProposal],
-        blueprints: &[BlueprintRecord],
-        runs: &[RunRecord],
-        all_escalations: Vec<SwarmEscalation>,
+        snap: &board_blueprints::RepoBoardSnapshot,
     ) -> RepoAttention {
         let advisor_busy = self.advisor_busy.lock().is_ok_and(|s| s.contains(repo_id));
-        let pending_interviews = interviews
+        let pending_interviews = snap
+            .interviews
             .iter()
             .filter(|c| c.status == CardStatus::Pending)
             .count();
-        let pending_briefs = briefs
+        let pending_briefs = snap
+            .briefs
             .iter()
             .filter(|b| b.status == BriefStatus::Pending)
             .count();
-        let pending_blueprints = blueprints
-            .iter()
-            .filter(|b| {
-                !matches!(
-                    b.status,
-                    BlueprintStatus::Materialized | BlueprintStatus::Dismissed
-                )
-            })
-            .count();
-        let latest_completed = runs.first().is_some_and(|r| r.status == "completed");
-        let (interrupted_run_id, resumable_status) = runs
+        let pending_blueprints = board_blueprints::count_pending_blueprints(&snap.blueprints);
+        let latest_completed = snap.runs.first().is_some_and(|r| r.status == "completed");
+        let (interrupted_run_id, resumable_status) = snap
+            .runs
             .iter()
             .find(|r| is_resumable_run_status(&r.status))
             .map_or((None, None), |r| {
@@ -153,8 +114,9 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             };
         };
         let (specs, members) = active.broker.specs_and_members().unwrap_or_default();
-        let active_escalations: Vec<SwarmEscalation> = all_escalations
-            .into_iter()
+        let active_escalations: Vec<SwarmEscalation> = snap
+            .escalations
+            .iter()
             .filter(|e| {
                 e.run_id == active.run_id
                     && matches!(
@@ -162,6 +124,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
                         EscalationStatus::PendingAdvisor | EscalationStatus::AwaitingUser
                     )
             })
+            .cloned()
             .collect();
         let pending_escalations = active_escalations
             .iter()
@@ -302,17 +265,12 @@ fn derive_active_stage(
 
 fn collect_plan_cards(
     repo: &RegisteredRepo,
-    interviews: Vec<InterviewCard>,
-    briefs: Vec<BriefProposal>,
-    blueprints: Vec<BlueprintRecord>,
-    blueprint_links: Vec<BlueprintBriefLink>,
+    snap: &mut board_blueprints::RepoBoardSnapshot,
     cards: &mut Vec<HubBoardCard>,
 ) {
-    let mut links_by_brief: HashMap<String, BlueprintBriefLink> = blueprint_links
-        .into_iter()
-        .map(|link| (link.brief_id.clone(), link))
-        .collect();
-    for card in interviews
+    let mut links_by_brief =
+        board_blueprints::index_blueprint_links(std::mem::take(&mut snap.blueprint_links));
+    for card in std::mem::take(&mut snap.interviews)
         .into_iter()
         .filter(|c| c.status == CardStatus::Pending)
     {
@@ -339,40 +297,12 @@ fn collect_plan_cards(
             blueprint_link: None,
         });
     }
-    for bp in blueprints.into_iter().filter(|b| {
-        !matches!(
-            b.status,
-            BlueprintStatus::Materialized | BlueprintStatus::Dismissed
-        )
-    }) {
-        let badge = blueprint_plan_badge(&bp);
-        let subtitle_src = if bp.spec.summary.trim().is_empty() {
-            bp.spec.problem.as_str()
-        } else {
-            bp.spec.summary.as_str()
-        };
-        let subtitle = truncate_chars(subtitle_src.lines().next().unwrap_or(""), 90);
-        let timestamp_utc = bp.updated_at_utc.clone();
-        cards.push(HubBoardCard {
-            id: bp.id.clone(),
-            column: "plan".to_owned(),
-            kind: "blueprint".to_owned(),
-            repo_id: repo.id.clone(),
-            repo_name: repo.name.clone(),
-            title: bp.spec.title.clone(),
-            subtitle,
-            badge: badge.to_owned(),
-            target_tab: "advisor".to_owned(),
-            run_id: None,
-            brief: None,
-            interview: None,
-            escalation: None,
-            blueprint: Some(bp),
-            blueprint_link: None,
-            timestamp_utc,
-        });
-    }
-    for brief in briefs
+    board_blueprints::collect_blueprint_plan_cards(
+        repo,
+        std::mem::take(&mut snap.blueprints),
+        cards,
+    );
+    for brief in std::mem::take(&mut snap.briefs)
         .into_iter()
         .filter(|b| b.status == BriefStatus::Pending)
     {
@@ -395,21 +325,6 @@ fn collect_plan_cards(
             timestamp_utc: brief.created_at_utc.clone(),
             brief: Some(brief),
         });
-    }
-}
-
-fn blueprint_plan_badge(bp: &BlueprintRecord) -> &'static str {
-    match bp.status {
-        BlueprintStatus::Challenging => "Challenging",
-        BlueprintStatus::Locked => "Blueprint locked",
-        BlueprintStatus::Draft => match bp.challenges.last().map(|r| r.verdict) {
-            Some(ChallengeVerdict::Pass) => "Challenge passed",
-            Some(ChallengeVerdict::Revise) => "Needs revision",
-            Some(ChallengeVerdict::Reject) => "Rejected",
-            None => "Blueprint draft",
-        },
-        BlueprintStatus::Materialized => "Materialized",
-        BlueprintStatus::Dismissed => "Dismissed",
     }
 }
 

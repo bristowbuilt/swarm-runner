@@ -28,7 +28,7 @@ use crate::adapters::integrations::IntegrationEndpoints;
 use crate::core::advisor::DEFAULT_USER_MEMORY;
 use crate::core::pr_babysit::{PrWatcherKey, PrWatcherRegistry};
 
-use board::reconcile_interrupted_runs;
+use board::{reconcile_interrupted_blueprint_challenges, reconcile_interrupted_runs};
 use repos::load_repos_file;
 
 pub use store::AdvisorStore;
@@ -52,7 +52,9 @@ pub struct SwarmHub<E: TurnExecutor + 'static> {
     advisor_tokens: Mutex<HashMap<String, String>>,
     advisor_busy: Mutex<HashSet<String>>,
     blueprint_challenge_busy: Mutex<HashSet<(String, String)>>,
-    challenger_tokens: Mutex<HashMap<(String, String), String>>,
+    /// Per-blueprint active Challenger Bearer token paired with whether a submission was recorded
+    /// during this round (preventing duplicate rounds from a single Challenger turn).
+    challenger_tokens: Mutex<HashMap<(String, String), (String, bool)>>,
     active_swarms: Mutex<HashMap<String, ActiveSwarm>>,
     active_logins: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     historical_brokers: Mutex<HashMap<(String, String), Arc<SwarmBroker>>>,
@@ -100,6 +102,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         }
         let repos = load_repos_file(&hub_home.join("repos.json"))?;
         reconcile_interrupted_runs(&repos);
+        reconcile_interrupted_blueprint_challenges(&repos);
         let mut tokens = HashMap::new();
         for repo in &repos {
             tokens.insert(repo.id.clone(), Uuid::new_v4().to_string());
@@ -181,7 +184,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             .ok()
             .and_then(|map| {
                 map.get(&(repo_id.to_owned(), blueprint_id.to_owned()))
-                    .cloned()
+                    .map(|(expected, _)| expected.clone())
             })
             .is_some_and(|expected| expected == token)
     }
