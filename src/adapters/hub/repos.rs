@@ -26,7 +26,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         self.register_repo_with_name(path, None)
     }
 
-    fn register_repo_with_name(
+    pub(crate) fn register_repo_with_name(
         &self,
         path: &Path,
         name_override: Option<&str>,

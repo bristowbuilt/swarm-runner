@@ -63,7 +63,7 @@ pub fn cmd_init(args: &InitArgs) -> ExitCode {
     let registered = if args.register {
         let hub_home = args.hub_home.clone().unwrap_or_else(default_hub_home);
         match SwarmHub::open(hub_home, Arc::new(MultiDriverExecutor::new()))
-            .and_then(|hub| hub.register_repo(&project.path))
+            .and_then(|hub| hub.register_repo_with_name(&project.path, Some(&project.name)))
         {
             Ok(repo) => Some(repo),
             Err(err) => {
@@ -124,7 +124,7 @@ mod tests {
     #[test]
     fn cli_init_parses_flags_initializes_registers_and_rejects_non_empty() {
         let tmp = TempDir::new().expect("tempdir");
-        let repo_dir = tmp.path().join("demo-init-cli");
+        let repo_dir = tmp.path().join("folder-init-cli");
         let hub_home = tmp.path().join("hub");
 
         let parsed = Cli::try_parse_from([
@@ -132,7 +132,7 @@ mod tests {
             "init",
             repo_dir.to_str().expect("utf8"),
             "--name",
-            "demo-init-cli",
+            "display-init-name",
             "--register",
             "--hub-home",
             hub_home.to_str().expect("utf8"),
@@ -146,7 +146,11 @@ mod tests {
         assert_eq!(cmd_init(&args), ExitCode::SUCCESS);
         assert!(repo_dir.join(".git").exists());
         assert!(repo_dir.join(".swarm/advisor.md").is_file());
-        assert!(hub_home.join("repos.json").is_file());
+        let repos_json = fs::read_to_string(hub_home.join("repos.json")).expect("read repos.json");
+        let registered: Vec<RegisteredRepo> =
+            serde_json::from_str(&repos_json).expect("parse repos.json");
+        assert_eq!(registered.len(), 1);
+        assert_eq!(registered[0].name, "display-init-name");
 
         // Re-running init on an existing repo returns domain exit code 1.
         assert_eq!(cmd_init(&args), ExitCode::from(1));
