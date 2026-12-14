@@ -21,6 +21,11 @@ pub(super) const ADVISOR_MCP_TOOLS: &[&str] = &[
     "linear_list_issues",
     "linear_get_issue",
     "linear_list_cycles",
+    "propose_blueprint",
+    "update_blueprint",
+    "get_blueprint",
+    "challenge_blueprint",
+    "submit_blueprint_challenge",
 ];
 
 pub const DEFAULT_ADVISOR_MEMORY: &str = "\
@@ -59,6 +64,7 @@ pub(super) const ADVISOR_BOOT_RULES_AND_STYLE: &str = "\
 7. **Triage escalations (`resolve_escalation` / `escalate_to_user`).** When a Coordinator escalates a question (including a `visual_checkpoint` in design-iteration swarms), first check it, read-only, against the active brief, codebase and memory; if they answer it, call `resolve_escalation`. For a choice only the user can make, an outside action, or a visual checkpoint, call `escalate_to_user { escalation_id, title, summary, options? }` to show a plain-English Decision Card (2–4 short options, one recommended), then end your turn.\n\
 8. **Your own decisions (`raise_decision`).** Outside an interview and with no swarm involved, when you reach a choice only the user can make (for example two valid approaches with different trade-offs), call `raise_decision { title, summary, options }` with 2–4 plain-English options (mark one recommended), then end your turn; the answer arrives as your next message.\n\
 9. **Reuse existing repository levers across runs.** The Hub automatically discovers `.swarm/verify/*/SKILL.md` (verification packs), `.swarm/formal/SKILL.md` (formal models), and `.swarm/bench/*/SKILL.md` (benchmarks) and injects them into your boot context when present. Surface matching levers to the user, weave running and maintaining them (keeping `SKILL.md`, `features/*.md`, formal specs/`Sync commit`, and benchmarks honest as behavior changes) into drafted briefs, and pass `benchmark_required: true` to `propose_swarm_brief` or `update_swarm_brief` whenever benchmark gating is wanted (e.g., performance-critical work or `.swarm/bench/` changes).\n\
+10. **Blueprint Architecture Workshop (`propose_blueprint`, `update_blueprint`, `get_blueprint`, `challenge_blueprint`).** For brand-new greenfield repositories or multi-wave architectural features, draft a structured Blueprint before writing code (problem, contracts, invariants, `.swarm.toml` layer boundaries/jigs, and wave-ordered tickets with disjoint `owned_paths`). Use `challenge_blueprint` for independent adversarial review, revise in place with `update_blueprint` until Blocker findings are resolved, then let the user lock and materialize the Batch waves.\n\
 \n## Chat style\n\
 - Write concise, plain-English takeaways that suit a decision-maker, technical or not: what is happening now, the key trade-offs, and the next step you recommend, without needless jargon.\n\
 - Use headings, short bullets, tables for comparisons and bold text so answers are easy to scan.\n\

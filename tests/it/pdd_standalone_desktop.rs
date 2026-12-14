@@ -59,6 +59,7 @@ const HEADLESS_CLI_FIRST_ARGS: &[&str] = &[
     "visual-qa",
     "impact",
     "pair",
+    "init",
     "gc",
     "stop",
     "pr-babysit",

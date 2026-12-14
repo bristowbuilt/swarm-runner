@@ -8,6 +8,7 @@ use crate::adapters::drivers::TurnExecutor;
 use crate::adapters::platform::{
     background_std_command, win_compat::strip_verbatim_disk_prefix, write_file_atomic,
 };
+use crate::adapters::project_init::{ProjectInitError, init_greenfield_project};
 use crate::core::advisor::{
     DEFAULT_ADVISOR_MEMORY, DEFAULT_USER_MEMORY, MAX_ADVISOR_MEMORY_LINES, MAX_USER_MEMORY_LINES,
     derive_repo_id, validate_memory_update,
@@ -22,6 +23,14 @@ use super::types::{
 
 impl<E: TurnExecutor + 'static> SwarmHub<E> {
     pub fn register_repo(&self, path: &Path) -> Result<RegisteredRepo, HubError> {
+        self.register_repo_with_name(path, None)
+    }
+
+    fn register_repo_with_name(
+        &self,
+        path: &Path,
+        name_override: Option<&str>,
+    ) -> Result<RegisteredRepo, HubError> {
         if !path.is_dir() {
             return Err(HubError::InvalidPath(format!(
                 "'{}' is not an existing directory",
@@ -31,9 +40,17 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         let canonical = crate::adapters::platform::canonicalize(path)?;
         let path_str = canonical.to_string_lossy().into_owned();
         let id = derive_repo_id(&path_str);
-        let name = canonical
-            .file_name()
-            .map_or_else(|| id.clone(), |n| n.to_string_lossy().into_owned());
+        let name = name_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || {
+                    canonical
+                        .file_name()
+                        .map_or_else(|| id.clone(), |n| n.to_string_lossy().into_owned())
+                },
+                ToOwned::to_owned,
+            );
 
         // Initialize `.swarm/advisor.md` and `.swarm/advisor.db` on registration.
         let swarm_dir = canonical.join(".swarm");
@@ -71,10 +88,18 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
     /// Initializes a brand-new greenfield git project at `target_dir` and registers it in the Hub.
     pub fn create_and_register_project(
         &self,
-        _target_dir: &Path,
-        _name: Option<&str>,
+        target_dir: &Path,
+        name: Option<&str>,
     ) -> Result<RegisteredRepo, HubError> {
-        todo!("SwarmHub::create_and_register_project")
+        let initialized = init_greenfield_project(target_dir, name).map_err(|err| match err {
+            ProjectInitError::InvalidName(_)
+            | ProjectInitError::DirectoryNotEmpty(_)
+            | ProjectInitError::AlreadyGitRepo(_)
+            | ProjectInitError::NotADirectory(_) => HubError::InvalidPath(err.to_string()),
+            ProjectInitError::Io(io_err) => HubError::Io(io_err),
+            ProjectInitError::GitFailed(msg) => HubError::Io(std::io::Error::other(msg)),
+        })?;
+        self.register_repo_with_name(&initialized.path, Some(&initialized.name))
     }
 
     pub fn remove_repo(&self, repo_id: &str) -> Result<(), HubError> {

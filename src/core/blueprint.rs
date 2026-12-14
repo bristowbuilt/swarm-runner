@@ -1,253 +1,277 @@
-use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use crate::core::check_mode::JigSpec;
 use crate::core::error::CoreError;
-use crate::core::types::{ProofTier, RepoPosture, WorkflowMode};
+use crate::core::path_overlap::paths_overlap;
 
-/// Whether a Blueprint designs a brand-new repository or an architectural feature on an existing one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BlueprintKind {
-    Greenfield,
-    Feature,
-}
+#[path = "blueprint_render.rs"]
+mod blueprint_render;
+#[path = "blueprint_types.rs"]
+mod blueprint_types;
 
-/// Lifecycle state of a persisted Blueprint in the Architecture/Spec Workshop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BlueprintStatus {
-    Draft,
-    Challenging,
-    Locked,
-    Materialized,
-    Dismissed,
-}
+pub use blueprint_render::{
+    render_blueprint_markdown, render_blueprint_toml, synthesize_blueprint_briefs,
+};
+pub use blueprint_types::{
+    BlueprintBriefLink, BlueprintChallengeRound, BlueprintKind, BlueprintLayer, BlueprintRecord,
+    BlueprintRulesDraft, BlueprintSpec, BlueprintStatus, BlueprintTicketDraft, ChallengeFinding,
+    ChallengeSeverity, ChallengeVerdict, SynthesizedBlueprintBrief,
+};
 
-/// Architectural layer declaration within a Blueprint's `.swarm.toml` rules draft.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlueprintLayer {
-    pub name: String,
-    #[serde(default)]
-    pub paths: Vec<String>,
-    #[serde(default)]
-    pub pure: bool,
-    #[serde(default)]
-    pub responsibility: String,
-}
+const MAX_BLUEPRINT_TICKETS: usize = 16;
+const MAX_SLUG_LEN: usize = 48;
+const MAX_PROJECT_NAME_LEN: usize = 64;
 
-/// Drafted `.swarm.toml` boundary, jig, posture, and blast-radius rules for a Blueprint.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct BlueprintRulesDraft {
-    #[serde(default)]
-    pub posture: RepoPosture,
-    #[serde(default)]
-    pub proof_tier: ProofTier,
-    #[serde(default)]
-    pub domains: Vec<String>,
-    #[serde(default)]
-    pub architecture: Option<String>,
-    #[serde(default)]
-    pub jigs: Vec<String>,
-    #[serde(default)]
-    pub layers: Vec<BlueprintLayer>,
-    #[serde(default)]
-    pub allowed_edges: Vec<[String; 2]>,
-    #[serde(default)]
-    pub forbidden_edges: Vec<[String; 2]>,
-    #[serde(default)]
-    pub forbidden_core_imports: Vec<String>,
-    #[serde(default)]
-    pub max_file_lines: Option<usize>,
-    #[serde(default)]
-    pub max_files_per_worker: Option<usize>,
-}
-
-/// One planned Batch ticket in a Blueprint's Wave DAG.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlueprintTicketDraft {
-    pub key: String,
-    pub wave: u32,
-    pub title: String,
-    pub goal: String,
-    #[serde(default)]
-    pub owned_paths: Vec<String>,
-    #[serde(default)]
-    pub depends_on: Vec<String>,
-    #[serde(default)]
-    pub locked_decisions: Vec<String>,
-    #[serde(default)]
-    pub proof_tier: ProofTier,
-    #[serde(default)]
-    pub workflow_mode: WorkflowMode,
-}
-
-/// Complete architectural and implementation specification for a Blueprint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlueprintSpec {
-    pub title: String,
-    pub slug: String,
-    pub kind: BlueprintKind,
-    pub summary: String,
-    pub problem: String,
-    #[serde(default)]
-    pub goals: Vec<String>,
-    #[serde(default)]
-    pub non_goals: Vec<String>,
-    pub architecture_overview: String,
-    #[serde(default)]
-    pub contracts: Vec<String>,
-    #[serde(default)]
-    pub invariants: Vec<String>,
-    pub verification_plan: String,
-    #[serde(default)]
-    pub rules: BlueprintRulesDraft,
-    #[serde(default)]
-    pub tickets: Vec<BlueprintTicketDraft>,
-}
-
-/// Severity of an adversarial architecture challenger finding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChallengeSeverity {
-    Blocker,
-    Major,
-    Minor,
-}
-
-/// Overall verdict emitted by an independent adversarial challenge round.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChallengeVerdict {
-    Pass,
-    Revise,
-    Reject,
-}
-
-/// Individual finding raised during a Blueprint architecture challenge round.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChallengeFinding {
-    pub severity: ChallengeSeverity,
-    pub category: String,
-    pub title: String,
-    pub detail: String,
-    pub recommendation: String,
-}
-
-/// Persisted record of one adversarial challenge round against a Blueprint.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlueprintChallengeRound {
-    pub round: u32,
-    pub model: String,
-    pub verdict: ChallengeVerdict,
-    pub summary: String,
-    #[serde(default)]
-    pub findings: Vec<ChallengeFinding>,
-    pub created_at_utc: String,
-}
-
-/// Linkage between a materialized Blueprint ticket and its created `BriefProposal`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlueprintBriefLink {
-    pub blueprint_id: String,
-    pub brief_id: String,
-    pub ticket_key: String,
-    pub wave: u32,
-    #[serde(default)]
-    pub depends_on_brief_ids: Vec<String>,
-}
-
-/// Full persisted Blueprint record including challenge rounds and materialized brief links.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlueprintRecord {
-    pub id: String,
-    pub spec: BlueprintSpec,
-    pub status: BlueprintStatus,
-    pub revision: u32,
-    #[serde(default)]
-    pub challenges: Vec<BlueprintChallengeRound>,
-    #[serde(default)]
-    pub materialized_links: Vec<BlueprintBriefLink>,
-    #[serde(default)]
-    pub applied_files: Vec<String>,
-    pub created_at_utc: String,
-    pub updated_at_utc: String,
-}
-
-/// Self-contained brief payload synthesized from a `BlueprintTicketDraft`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SynthesizedBlueprintBrief {
-    pub ticket_key: String,
-    pub wave: u32,
-    pub title: String,
-    pub goal: String,
-    #[serde(default)]
-    pub depends_on_keys: Vec<String>,
-    #[serde(default)]
-    pub locked_decisions: Vec<String>,
-    pub proof_tier: ProofTier,
-    pub workflow_mode: WorkflowMode,
+fn invalid(msg: impl Into<String>) -> CoreError {
+    CoreError::InvalidConfig(msg.into())
 }
 
 /// Validates a `BlueprintSpec` (slug, required prose, layer DAG, ticket DAG/waves/disjoint paths,
 /// and `JigSpec` names).
-pub fn validate_blueprint_spec(_spec: &BlueprintSpec) -> Result<(), CoreError> {
-    todo!("validate_blueprint_spec")
+pub fn validate_blueprint_spec(spec: &BlueprintSpec) -> Result<(), CoreError> {
+    for (field, val) in [
+        ("blueprint title", spec.title.as_str()),
+        ("blueprint problem", spec.problem.as_str()),
+        (
+            "blueprint architecture_overview",
+            spec.architecture_overview.as_str(),
+        ),
+        (
+            "blueprint verification_plan",
+            spec.verification_plan.as_str(),
+        ),
+    ] {
+        if val.trim().is_empty() {
+            return Err(invalid(format!("{field} must not be empty")));
+        }
+    }
+    let slug_b = spec.slug.as_bytes();
+    let slug_ok = !slug_b.is_empty()
+        && slug_b.len() <= MAX_SLUG_LEN
+        && (slug_b[0].is_ascii_lowercase() || slug_b[0].is_ascii_digit())
+        && slug_b
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'));
+    if !slug_ok {
+        return Err(invalid(format!("invalid blueprint slug '{}'", spec.slug)));
+    }
+    for jig in &spec.rules.jigs {
+        JigSpec::root(jig).validate()?;
+    }
+    validate_layers(&spec.rules)?;
+    validate_tickets(&spec.tickets)
 }
 
 /// Pure transition guard: whether a Blueprint in `status` may have its spec edited in place.
-pub fn can_edit_blueprint(_status: BlueprintStatus) -> bool {
-    todo!("can_edit_blueprint")
+pub const fn can_edit_blueprint(status: BlueprintStatus) -> bool {
+    matches!(status, BlueprintStatus::Draft)
 }
 
 /// Pure transition guard: whether a Blueprint in `status` may start an adversarial challenge round.
-pub fn can_challenge_blueprint(_status: BlueprintStatus) -> bool {
-    todo!("can_challenge_blueprint")
+pub const fn can_challenge_blueprint(status: BlueprintStatus) -> bool {
+    matches!(status, BlueprintStatus::Draft)
 }
 
 /// Pure transition guard: whether a Blueprint may lock given its current `status`, optional latest
 /// challenge round, and explicit `force` override.
-///
-/// Refuses locking without `force == true` if unchallenged or if the latest challenge has any
-/// `ChallengeSeverity::Blocker` finding or `ChallengeVerdict::Reject` verdict.
 pub fn can_lock_blueprint(
-    _status: BlueprintStatus,
-    _latest_challenge: Option<&BlueprintChallengeRound>,
-    _force: bool,
+    status: BlueprintStatus,
+    latest_challenge: Option<&BlueprintChallengeRound>,
+    force: bool,
 ) -> Result<(), CoreError> {
-    todo!("can_lock_blueprint")
+    if status != BlueprintStatus::Draft {
+        return Err(invalid(format!(
+            "cannot lock blueprint in status {status:?}"
+        )));
+    }
+    if force {
+        return Ok(());
+    }
+    let round = latest_challenge
+        .ok_or_else(|| invalid("cannot lock unchallenged blueprint without force=true"))?;
+    if round.verdict == ChallengeVerdict::Reject {
+        return Err(invalid("cannot lock rejected blueprint without force=true"));
+    }
+    if round
+        .findings
+        .iter()
+        .any(|f| f.severity == ChallengeSeverity::Blocker)
+    {
+        return Err(invalid(
+            "cannot lock blueprint with blocker findings without force=true",
+        ));
+    }
+    Ok(())
 }
 
 /// Pure transition guard: whether a Blueprint in `status` may be materialized into Batch briefs.
-pub fn can_materialize_blueprint(_status: BlueprintStatus) -> bool {
-    todo!("can_materialize_blueprint")
+pub const fn can_materialize_blueprint(status: BlueprintStatus) -> bool {
+    matches!(status, BlueprintStatus::Locked)
 }
 
-/// Pure transition guard: whether a Blueprint in `status` may be dismissed (`Dismissed` is
-/// idempotent; `Materialized` and `Challenging` cannot be dismissed).
-pub fn can_dismiss_blueprint(_status: BlueprintStatus) -> bool {
-    todo!("can_dismiss_blueprint")
-}
-
-/// Renders a deterministic, valid `.swarm.toml` matching `ProjectConfig` schema.
-pub fn render_blueprint_toml(_spec: &BlueprintSpec) -> String {
-    todo!("render_blueprint_toml")
-}
-
-/// Renders a durable `.swarm/specs/<slug>.md` architecture specification document.
-pub fn render_blueprint_markdown(_spec: &BlueprintSpec) -> String {
-    todo!("render_blueprint_markdown")
-}
-
-/// Synthesizes wave-ordered self-contained briefs from `spec.tickets`, optionally embedding
-/// `.swarm/specs/<slug>.md` and `.swarm.toml` into Wave 1's root ticket.
-pub fn synthesize_blueprint_briefs(
-    _spec: &BlueprintSpec,
-    _embed_config_in_wave1: bool,
-) -> Vec<SynthesizedBlueprintBrief> {
-    todo!("synthesize_blueprint_briefs")
+/// Pure transition guard: whether a Blueprint in `status` may be dismissed.
+pub const fn can_dismiss_blueprint(status: BlueprintStatus) -> bool {
+    matches!(
+        status,
+        BlueprintStatus::Draft | BlueprintStatus::Locked | BlueprintStatus::Dismissed
+    )
 }
 
 /// Validates a new greenfield project directory/name slug, rejecting empty input, `..`, `/`, `\`,
 /// leading `.`, and control characters.
-pub fn validate_new_project_name(_raw: &str) -> Result<String, CoreError> {
-    todo!("validate_new_project_name")
+pub fn validate_new_project_name(raw: &str) -> Result<String, CoreError> {
+    let t = raw.trim();
+    let bad = t.is_empty()
+        || t.len() > MAX_PROJECT_NAME_LEN
+        || t.starts_with('.')
+        || t.contains("..")
+        || !t.as_bytes()[0].is_ascii_alphanumeric()
+        || t.chars().any(|c| {
+            c.is_control() || matches!(c, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
+        })
+        || !t
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if bad {
+        return Err(invalid(format!("invalid project name '{t}'")));
+    }
+    Ok(t.to_owned())
+}
+
+fn validate_layers(rules: &BlueprintRulesDraft) -> Result<(), CoreError> {
+    let mut names = BTreeSet::new();
+    for l in &rules.layers {
+        let name = l.name.trim();
+        if name.is_empty() || !names.insert(name) {
+            return Err(invalid(format!("invalid or duplicate layer '{name}'")));
+        }
+    }
+    for [from, to] in rules.allowed_edges.iter().chain(&rules.forbidden_edges) {
+        if !names.contains(from.as_str()) || !names.contains(to.as_str()) {
+            return Err(invalid(format!(
+                "edge [{from}, {to}] references unknown layer"
+            )));
+        }
+    }
+    let edges: Vec<(&str, &str)> = rules
+        .allowed_edges
+        .iter()
+        .map(|[a, b]| (a.as_str(), b.as_str()))
+        .collect();
+    if has_cycle(&names, &edges) {
+        return Err(invalid("blueprint allowed_edges contain a cycle"));
+    }
+    Ok(())
+}
+
+fn validate_tickets(tickets: &[BlueprintTicketDraft]) -> Result<(), CoreError> {
+    if tickets.is_empty() || tickets.len() > MAX_BLUEPRINT_TICKETS {
+        return Err(invalid(format!(
+            "expected 1..={MAX_BLUEPRINT_TICKETS} tickets, got {}",
+            tickets.len()
+        )));
+    }
+    let mut by_key: BTreeMap<&str, &BlueprintTicketDraft> = BTreeMap::new();
+    for tk in tickets {
+        let key = tk.key.trim();
+        if key.is_empty()
+            || key != tk.key
+            || tk.wave == 0
+            || tk.title.trim().is_empty()
+            || tk.goal.trim().is_empty()
+        {
+            return Err(invalid(format!("invalid ticket definition '{}'", tk.key)));
+        }
+        if by_key.insert(key, tk).is_some() {
+            return Err(invalid(format!("duplicate ticket key '{key}'")));
+        }
+    }
+    let nodes: BTreeSet<&str> = by_key.keys().copied().collect();
+    let mut edges = Vec::new();
+    for tk in tickets {
+        for dep in &tk.depends_on {
+            let dep_tk = by_key
+                .get(dep.as_str())
+                .ok_or_else(|| invalid(format!("unknown dependency '{dep}'")))?;
+            if dep_tk.wave > tk.wave {
+                return Err(invalid(format!(
+                    "ticket '{}' cannot depend on later wave '{}'",
+                    tk.key, dep_tk.key
+                )));
+            }
+            edges.push((tk.key.as_str(), dep.as_str()));
+        }
+    }
+    if has_cycle(&nodes, &edges) {
+        return Err(invalid("blueprint ticket dependencies contain a cycle"));
+    }
+    for (i, a) in tickets.iter().enumerate() {
+        for b in &tickets[i + 1..] {
+            if a.wave == b.wave
+                && a.owned_paths
+                    .iter()
+                    .any(|pa| b.owned_paths.iter().any(|pb| paths_overlap(pa, pb)))
+                && !depends_transitively(&by_key, &a.key, &b.key)
+                && !depends_transitively(&by_key, &b.key, &a.key)
+            {
+                return Err(invalid(format!(
+                    "same-wave tickets '{}' and '{}' overlap owned_paths without depends_on",
+                    a.key, b.key
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn has_cycle(nodes: &BTreeSet<&str>, edges: &[(&str, &str)]) -> bool {
+    let mut in_deg: BTreeMap<&str, usize> = nodes.iter().map(|&n| (n, 0)).collect();
+    let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for &(u, v) in edges {
+        if u == v {
+            return true;
+        }
+        adj.entry(u).or_default().push(v);
+        *in_deg.entry(v).or_insert(0) += 1;
+    }
+    let mut q: VecDeque<&str> = in_deg
+        .iter()
+        .filter_map(|(&n, &d)| (d == 0).then_some(n))
+        .collect();
+    let mut visited = 0usize;
+    while let Some(u) = q.pop_front() {
+        visited += 1;
+        if let Some(nexts) = adj.get(u) {
+            for &v in nexts {
+                if let Some(d) = in_deg.get_mut(v) {
+                    *d -= 1;
+                    if *d == 0 {
+                        q.push_back(v);
+                    }
+                }
+            }
+        }
+    }
+    visited != nodes.len()
+}
+
+fn depends_transitively(
+    by_key: &BTreeMap<&str, &BlueprintTicketDraft>,
+    from: &str,
+    target: &str,
+) -> bool {
+    let (mut seen, mut stack) = (BTreeSet::new(), vec![from]);
+    while let Some(cur) = stack.pop() {
+        if let Some(tk) = by_key.get(cur) {
+            for dep in &tk.depends_on {
+                if dep == target {
+                    return true;
+                }
+                if seen.insert(dep.as_str()) {
+                    stack.push(dep.as_str());
+                }
+            }
+        }
+    }
+    false
 }
