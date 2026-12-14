@@ -433,6 +433,8 @@ pub struct RepoSnapshot {
     pub mechanic_runs: Vec<MechanicRun>,
     pub repo_memory: String,
     pub user_memory: String,
+    #[serde(default)]
+    pub is_greenfield_empty: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

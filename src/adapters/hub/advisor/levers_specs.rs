@@ -55,7 +55,7 @@ pub(super) fn discover_spec_levers(
     out
 }
 
-pub(super) fn detect_is_greenfield_empty(canonical_repo: &Path) -> bool {
+pub(in crate::adapters::hub) fn detect_is_greenfield_empty(canonical_repo: &Path) -> bool {
     let Ok(rd) = fs::read_dir(canonical_repo) else {
         return false;
     };

@@ -1,6 +1,14 @@
 // =========================================================
 // BLUEPRINT CHAT CARDS, KANBAN CARDS & 1-CLICK WAVE STAGING
 // =========================================================
+let blueprintDrawer = {
+  open: false, repoId: null, repoName: '', id: null, blueprint: null,
+  tab: 'spec', editing: false, draftSpec: null, saving: false,
+  challenging: false, addressing: false, locking: false,
+  materializing: false, dismissing: false, forceLock: false,
+  applyToDisk: true, commitBootstrap: false, error: ''
+};
+
 function extractApiErrorMessage(rawText, fallback = 'Request failed') {
   const trimmed = String(rawText || '').trim();
   if (!trimmed) return fallback;
@@ -133,11 +141,7 @@ function blueprintNeedsForceLock(bp) {
 }
 
 function isGreenfieldEmptySnap(snap) {
-  if (!snap) return false;
-  if (snap.is_greenfield_empty) return true;
-  const noRuns = !Array.isArray(snap.runs) || snap.runs.length === 0;
-  const noBriefs = !Array.isArray(snap.briefs) || snap.briefs.length === 0;
-  return noRuns && noBriefs && Boolean(snap.attention && snap.attention.stage === 'idle');
+  return Boolean(snap && snap.is_greenfield_empty);
 }
 
 function renderAdvisorStarterChips(snap) {

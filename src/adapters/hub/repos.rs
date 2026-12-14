@@ -280,6 +280,9 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         let repo_memory = self.read_repo_memory(repo_id)?;
         let user_memory = self.read_user_memory()?;
         let attention = self.repo_attention(repo_id);
+        let canonical_repo = crate::adapters::platform::canonicalize(Path::new(&repo.path))
+            .unwrap_or_else(|_| PathBuf::from(&repo.path));
+        let is_greenfield_empty = super::advisor::detect_is_greenfield_empty(&canonical_repo);
         Ok(RepoSnapshot {
             repo,
             attention,
@@ -293,6 +296,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             mechanic_runs,
             repo_memory,
             user_memory,
+            is_greenfield_empty,
         })
     }
 }
@@ -394,5 +398,43 @@ mod tests {
         let persisted: Vec<RegisteredRepo> =
             serde_json::from_str(&fs::read_to_string(&repos_path).expect("read")).expect("parse");
         assert_eq!(persisted, loaded);
+    }
+
+    #[test]
+    fn repo_snapshot_reports_is_greenfield_empty_only_without_source_files() {
+        use crate::adapters::drivers::{BoxTurnFuture, TurnExecutor, TurnOutcome, TurnRequest};
+        use std::sync::Arc;
+
+        #[derive(Debug, Default)]
+        struct NoopExec;
+        impl TurnExecutor for NoopExec {
+            fn execute_turn(&self, _req: TurnRequest) -> BoxTurnFuture<'_> {
+                Box::pin(async {
+                    Ok(TurnOutcome {
+                        session_id: None,
+                        final_text: String::new(),
+                        quota_exhausted: false,
+                    })
+                })
+            }
+        }
+
+        let tmp = TempDir::new().expect("tempdir");
+        let repo_dir = tmp.path().join("greenfield-repo");
+        fs::create_dir_all(&repo_dir).expect("mkdir");
+        fs::write(repo_dir.join("README.md"), "# demo\n").expect("readme");
+        fs::write(repo_dir.join(".gitignore"), "target/\n").expect("gitignore");
+
+        let hub = SwarmHub::open(tmp.path().join("hub"), Arc::new(NoopExec)).expect("open hub");
+        let reg = hub.register_repo(&repo_dir).expect("register");
+
+        let empty_snap = hub.repo_snapshot(&reg.id).expect("snapshot empty");
+        assert!(empty_snap.is_greenfield_empty);
+
+        fs::create_dir_all(repo_dir.join("src")).expect("mkdir src");
+        fs::write(repo_dir.join("src/main.rs"), "fn main() {}\n").expect("write main.rs");
+
+        let non_empty_snap = hub.repo_snapshot(&reg.id).expect("snapshot non-empty");
+        assert!(!non_empty_snap.is_greenfield_empty);
     }
 }

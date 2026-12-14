@@ -50,26 +50,6 @@ let planDrawer = {
   reviseStatus: '',
   reviseFeedback: ''
 };
-let blueprintDrawer = {
-  open: false,
-  repoId: null,
-  repoName: '',
-  id: null,
-  blueprint: null,
-  tab: 'spec',
-  editing: false,
-  draftSpec: null,
-  saving: false,
-  challenging: false,
-  addressing: false,
-  locking: false,
-  materializing: false,
-  dismissing: false,
-  forceLock: false,
-  applyToDisk: true,
-  commitBootstrap: false,
-  error: ''
-};
 
 const DESKTOP_REPO_TABS = new Set(['advisor', 'overview', 'diff', 'activity', 'github', 'linear']);
 let pendingDesktopNav = null;

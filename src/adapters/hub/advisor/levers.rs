@@ -2,7 +2,7 @@
 
 #[path = "levers_specs.rs"]
 mod levers_specs;
-
+pub(in crate::adapters::hub) use levers_specs::detect_is_greenfield_empty;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
