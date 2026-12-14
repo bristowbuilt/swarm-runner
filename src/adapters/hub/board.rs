@@ -123,6 +123,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
                 active_escalations: Vec::new(),
                 pending_interviews,
                 pending_briefs,
+                pending_blueprints: 0,
                 stage: stage.to_owned(),
                 advisor_busy,
             };
@@ -168,6 +169,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             active_escalations,
             pending_interviews,
             pending_briefs,
+            pending_blueprints: 0,
             stage: stage.to_owned(),
             advisor_busy,
         }
@@ -300,6 +302,8 @@ fn collect_plan_cards(
             timestamp_utc: card.created_at_utc.clone(),
             interview: Some(card),
             escalation: None,
+            blueprint: None,
+            blueprint_link: None,
         });
     }
     for brief in briefs
@@ -319,6 +323,8 @@ fn collect_plan_cards(
             run_id: None,
             interview: None,
             escalation: None,
+            blueprint: None,
+            blueprint_link: None,
             timestamp_utc: brief.created_at_utc.clone(),
             brief: Some(brief),
         });
@@ -396,6 +402,8 @@ fn build_active_swarm_card(
         brief: None,
         interview: None,
         escalation,
+        blueprint: None,
+        blueprint_link: None,
         timestamp_utc: active.started_at_utc,
     }
 }
@@ -497,6 +505,8 @@ fn collect_interrupted_run_cards(
             brief: None,
             interview: None,
             escalation: None,
+            blueprint: None,
+            blueprint_link: None,
             timestamp_utc: run
                 .finished_at_utc
                 .clone()
@@ -543,6 +553,8 @@ fn collect_done_run_cards(
             brief: None,
             interview: None,
             escalation: None,
+            blueprint: None,
+            blueprint_link: None,
             timestamp_utc: run.finished_at_utc.unwrap_or(run.started_at_utc),
         });
     }

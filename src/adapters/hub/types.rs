@@ -10,7 +10,7 @@ use crate::adapters::jigs::ToolCheck;
 use crate::adapters::remote_auth::{PairingGrant, RemoteAuthError, RemoteSettingsView};
 use crate::adapters::secrets::SecretsError;
 use crate::core::advisor::{BriefProposal, InterviewCard};
-use crate::core::blueprint::BlueprintRecord;
+use crate::core::blueprint::{BlueprintBriefLink, BlueprintRecord};
 use crate::core::error::CoreError;
 use crate::core::escalation::SwarmEscalation;
 use crate::core::mechanic::MechanicRun;
@@ -25,75 +25,52 @@ pub const BUILD_TIME_UTC: &str = env!("SWARM_BUILD_TIME");
 pub enum HubError {
     #[error("core error: {0}")]
     Core(#[from] CoreError),
-
     #[error("broker error: {0}")]
     Broker(#[from] BrokerError),
-
     #[error("sqlite error: {0}")]
     Sql(#[from] rusqlite::Error),
-
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
-
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
-
     #[error("config error: {0}")]
     Config(#[from] ConfigError),
-
     #[error("secrets error: {0}")]
     Secrets(#[from] SecretsError),
-
     #[error("remote auth error: {0}")]
     RemoteAuth(#[from] RemoteAuthError),
-
     #[error("repository '{0}' not found")]
     RepoNotFound(String),
-
     #[error("provider '{0}' not found")]
     ProviderNotFound(String),
-
     #[error("run '{0}' not found")]
     RunNotFound(String),
-
     #[error("card '{0}' not found")]
     CardNotFound(String),
-
     #[error("brief '{0}' not found")]
     BriefNotFound(String),
-
     #[error("attachment '{0}' not found")]
     AttachmentNotFound(String),
-
     #[error("escalation '{0}' not found")]
     EscalationNotFound(String),
-
     #[error("blueprint '{0}' not found")]
     BlueprintNotFound(String),
-
     #[error("blueprint '{0}' is currently being challenged")]
     BlueprintBusy(String),
-
     #[error(
         "a swarm is already active for repository '{0}'; steer or stop it before launching another"
     )]
     SwarmAlreadyActive(String),
-
     #[error("advisor for repository '{0}' is currently busy")]
     AdvisorBusy(String),
-
     #[error("self-update conflict: {0}")]
     SelfUpdateConflict(String),
-
     #[error("{0}")]
     BatchAddConflict(String),
-
     #[error("{0}")]
     BatchAddInvalid(String),
-
     #[error("self-update unavailable: {0}")]
     SelfUpdateInvalid(String),
-
     #[error("invalid path: {0}")]
     InvalidPath(String),
 }
@@ -194,6 +171,8 @@ pub struct RepoAttention {
     pub active_escalations: Vec<SwarmEscalation>,
     pub pending_interviews: usize,
     pub pending_briefs: usize,
+    #[serde(default)]
+    pub pending_blueprints: usize,
     pub stage: String,
     pub advisor_busy: bool,
 }
@@ -243,6 +222,10 @@ pub struct HubBoardCard {
     pub interview: Option<InterviewCard>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation: Option<SwarmEscalation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blueprint: Option<BlueprintRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blueprint_link: Option<BlueprintBriefLink>,
     pub timestamp_utc: String,
 }
 
@@ -440,12 +423,29 @@ pub struct RepoSnapshot {
     pub interviews: Vec<InterviewCard>,
     pub briefs: Vec<BriefProposal>,
     #[serde(default)]
+    pub blueprints: Vec<BlueprintRecord>,
+    #[serde(default)]
+    pub blueprint_links: Vec<BlueprintBriefLink>,
+    #[serde(default)]
     pub escalations: Vec<SwarmEscalation>,
     pub runs: Vec<RunRecord>,
     #[serde(default)]
     pub mechanic_runs: Vec<MechanicRun>,
     pub repo_memory: String,
     pub user_memory: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaterializeBlueprintResult {
+    pub blueprint: BlueprintRecord,
+    pub briefs: Vec<BriefProposal>,
+    pub links: Vec<BlueprintBriefLink>,
+    #[serde(default)]
+    pub applied_files: Vec<String>,
+    #[serde(default)]
+    pub embedded_in_wave1: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_commit_sha: Option<String>,
 }
 
 #[derive(Debug, Clone)]

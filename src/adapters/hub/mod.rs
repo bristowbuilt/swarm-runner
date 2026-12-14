@@ -35,11 +35,12 @@ pub use store::AdvisorStore;
 pub use types::{
     ActiveSwarm, AddedBatchTicket, BUILD_GIT_SHA, BUILD_TIME_UTC, ChatAttachment, ChatMessage,
     DaemonDiagnostics, DeleteSecretResponse, DiagnosticsReport, DiffFileStat, HubBoardCard,
-    HubError, HubEvent, HumanMentionSummary, IncomingAttachment, ModelsSettingsResponse,
-    ProviderLoginResponse, ProviderSmokeTestRequest, ProviderSmokeTestResult, ProvidersSummary,
-    RegisteredRepo, RemoteSettingsUpdateResponse, RepoAttention, RepoDiffSnapshot, RepoListEntry,
-    RepoSnapshot, RunRecord, SaveModelsSettingsResponse, SaveSecretResponse,
-    SelfUpdateStartResponse, StoredAttachment, SystemRestartResponse,
+    HubError, HubEvent, HumanMentionSummary, IncomingAttachment, MaterializeBlueprintResult,
+    ModelsSettingsResponse, ProviderLoginResponse, ProviderSmokeTestRequest,
+    ProviderSmokeTestResult, ProvidersSummary, RegisteredRepo, RemoteSettingsUpdateResponse,
+    RepoAttention, RepoDiffSnapshot, RepoListEntry, RepoSnapshot, RunRecord,
+    SaveModelsSettingsResponse, SaveSecretResponse, SelfUpdateStartResponse, StoredAttachment,
+    SystemRestartResponse,
 };
 
 /// Multi-repo persistent Advisor & concurrent Swarm Hub runtime.
@@ -50,6 +51,8 @@ pub struct SwarmHub<E: TurnExecutor + 'static> {
     repos: Mutex<Vec<RegisteredRepo>>,
     advisor_tokens: Mutex<HashMap<String, String>>,
     advisor_busy: Mutex<HashSet<String>>,
+    blueprint_challenge_busy: Mutex<HashSet<(String, String)>>,
+    challenger_tokens: Mutex<HashMap<(String, String), String>>,
     active_swarms: Mutex<HashMap<String, ActiveSwarm>>,
     active_logins: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     historical_brokers: Mutex<HashMap<(String, String), Arc<SwarmBroker>>>,
@@ -109,6 +112,8 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             repos: Mutex::new(repos),
             advisor_tokens: Mutex::new(tokens),
             advisor_busy: Mutex::new(HashSet::new()),
+            blueprint_challenge_busy: Mutex::new(HashSet::new()),
+            challenger_tokens: Mutex::new(HashMap::new()),
             active_swarms: Mutex::new(HashMap::new()),
             active_logins: Mutex::new(HashMap::new()),
             historical_brokers: Mutex::new(HashMap::new()),
@@ -168,6 +173,23 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             .lock()
             .ok()
             .and_then(|map| map.get(repo_id).cloned())
+    }
+
+    pub fn verify_challenger_token(&self, repo_id: &str, blueprint_id: &str, token: &str) -> bool {
+        self.challenger_tokens
+            .lock()
+            .ok()
+            .and_then(|map| {
+                map.get(&(repo_id.to_owned(), blueprint_id.to_owned()))
+                    .cloned()
+            })
+            .is_some_and(|expected| expected == token)
+    }
+
+    pub fn is_blueprint_challenge_busy(&self, repo_id: &str, blueprint_id: &str) -> bool {
+        self.blueprint_challenge_busy
+            .lock()
+            .is_ok_and(|set| set.contains(&(repo_id.to_owned(), blueprint_id.to_owned())))
     }
 
     pub fn has_active_swarm(&self, repo_id: &str) -> bool {

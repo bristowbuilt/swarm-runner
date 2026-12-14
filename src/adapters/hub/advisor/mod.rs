@@ -1,3 +1,4 @@
+mod blueprints;
 mod cards;
 mod design_check;
 mod escalations;

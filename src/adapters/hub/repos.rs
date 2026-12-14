@@ -284,6 +284,8 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             messages,
             interviews,
             briefs,
+            blueprints: Vec::new(),
+            blueprint_links: Vec::new(),
             escalations,
             runs,
             mechanic_runs,
