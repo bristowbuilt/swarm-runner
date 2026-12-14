@@ -57,15 +57,15 @@ impl TurnExecutor for NoopExecutor {
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
-fn low(val: &Value, key: &str) -> String {
+pub(crate) fn low(val: &Value, key: &str) -> String {
     val[key].as_str().unwrap_or("").to_ascii_lowercase()
 }
-fn assert_all(hay: &str, needles: &str, ctx: &str) {
+pub(crate) fn assert_all(hay: &str, needles: &str, ctx: &str) {
     for n in needles.split('\u{1f}') {
         assert!(hay.contains(n), "{ctx}: missing '{n}' in:\n{hay}");
     }
 }
-fn assert_true(out: &Value, keys: &str) {
+pub(crate) fn assert_true(out: &Value, keys: &str) {
     for k in keys.split('|') {
         assert_eq!(out[k], json!(true), "expected '{k}'==true, got {}", out[k]);
     }
@@ -125,13 +125,13 @@ async fn fetch_served_hub_html() -> (StatusCode, String, String) {
 const NODE_DOM_BOOT: &str = r"
 const origSetAttr=El.prototype.setAttribute;El.prototype.setAttribute=function(k,v){origSetAttr.call(this,k,v);const lk=String(k).toLowerCase();if(lk==='value')this.value=String(v);if(lk==='checked')this.checked=true;if(lk==='disabled')this.disabled=true;};Object.defineProperties(El.prototype,{name:{get(){return this.attrs.get('name')||'';}},type:{get(){return this.attrs.get('type')||'';}},placeholder:{get(){return this.attrs.get('placeholder')||'';}}});El.prototype.removeEventListener=function(t,fn){const l=this._l.get(t)||[],i=l.indexOf(fn);if(i>=0)l.splice(i,1);};El.prototype.focus=function(){doc.activeElement=this;};El.prototype.click=function(){return dispatch(this,'click');};El.prototype.requestSubmit=function(){return dispatch(this,'submit');};
 const htmlSrc=fs.readFileSync(process.argv[3],'utf8'),bm=htmlSrc.match(/<body[^>]*>([\s\S]*?)<\/body>/i),rootBody=new El('body');parseHtml((bm?bm[1]:htmlSrc).replace(/<script[\s\S]*?<\/script>/gi,''),rootBody);const els=new Map(),docL=new Map(),copied=[],store=new Map(),fetchLog=[],wsList=[];let booting=true;const findId=(n,id)=>{for(const c of n.children)if(c.nodeType===1){if(c.id===id)return c;const f=findId(c,id);if(f)return f;}return null;};const doc={documentElement:new El('html'),body:rootBody,activeElement:null,visibilityState:'visible',createElement:t=>new El(t),createTextNode:t=>new Txt(t),getElementById:id=>{const r=findId(rootBody,id);if(r)return r;if(els.has(id))return els.get(id);if(booting){const e=new El('div',id);els.set(id,e);return e;}return null;},querySelector:s=>rootBody.querySelector(s),querySelectorAll:s=>rootBody.querySelectorAll(s),addEventListener:(t,fn)=>{if(!docL.has(t))docL.set(t,[]);docL.get(t).push(fn);},removeEventListener:(t,fn)=>{const l=docL.get(t)||[],i=l.indexOf(fn);if(i>=0)l.splice(i,1);}};
-async function dispatch(target,type){if(!target)return;if(type==='click'&&target.tagName==='INPUT'&&target.type==='checkbox')target.checked=!target.checked;const ev={target,currentTarget:target,stopped:false,defaultPrevented:false,preventDefault(){this.defaultPrevented=true;},stopPropagation(){this.stopped=true;}};for(let c=target;c&&c.nodeType===1&&!ev.stopped;c=c.parentNode){ev.currentTarget=c;if(typeof c['on'+type]==='function')await c['on'+type](ev);for(const fn of(c._l.get(type)||[]).slice()){if(ev.stopped)break;await fn(ev);}}if(!ev.stopped)for(const fn of(docL.get(type)||[]).slice())await fn(ev);}let fetchHandler=async()=>({ok:true,status:200,json:async()=>({}),text:async()=>'{}'});class MockWS{static OPEN=1;static CONNECTING=0;static CLOSED=3;constructor(u){this.url=u;this.readyState=1;wsList.push(this);}close(){this.readyState=3;}send(){}}
+async function dispatch(target,type){if(!target)return;if(type==='click'&&target.disabled)return;if(type==='click'&&target.tagName==='INPUT'&&target.type==='checkbox')target.checked=!target.checked;const ev={target,currentTarget:target,stopped:false,defaultPrevented:false,preventDefault(){this.defaultPrevented=true;},stopPropagation(){this.stopped=true;}};for(let c=target;c&&c.nodeType===1&&!ev.stopped;c=c.parentNode){ev.currentTarget=c;if(typeof c['on'+type]==='function')await c['on'+type](ev);for(const fn of(c._l.get(type)||[]).slice()){if(ev.stopped)break;await fn(ev);}}if(!ev.stopped)for(const fn of(docL.get(type)||[]).slice())await fn(ev);if(type==='click'&&!ev.defaultPrevented&&target.tagName==='BUTTON'&&target.type!=='button'){const fm=target.closest('form');if(fm)await dispatch(fm,'submit');}}let fetchHandler=async()=>({ok:true,status:200,json:async()=>({}),text:async()=>'{}'});class MockWS{static OPEN=1;static CONNECTING=0;static CLOSED=3;constructor(u){this.url=u;this.readyState=1;wsList.push(this);}close(){this.readyState=3;}send(){}}
 const ctxObj={document:doc,localStorage:{getItem:k=>store.has(k)?store.get(k):null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)},location:{protocol:'http:',host:'127.0.0.1:7742',hash:'',reload(){}},navigator:{clipboard:{writeText:async t=>{copied.push(String(t));}}},WebSocket:MockWS,fetch:async(url,opts)=>{const rec={url:String(url),method:(opts&&opts.method)||'GET',body:opts&&opts.body?String(opts.body):null};fetchLog.push(rec);return fetchHandler(rec);},setTimeout:()=>0,clearTimeout:()=>{},setInterval:()=>0,clearInterval:()=>{},requestAnimationFrame:fn=>fn(),console,URL,URLSearchParams,Map,Set,Array,Object,String,Number,Boolean,RegExp,JSON,Math,Date,Promise,Error,encodeURIComponent,decodeURIComponent};ctxObj.window=ctxObj;ctxObj.window.addEventListener=()=>{};ctxObj.globalThis=ctxObj;const ctx=vm.createContext(ctxObj);vm.runInContext(src,ctx);booting=false;const run=code=>vm.runInContext(code,ctx);
 ";
 
-const SAMPLE_BP_JSON: &str = r#"{"id":"bp-1","status":"draft","revision":1,"created_at_utc":"2026-12-14T00:00:00Z","updated_at_utc":"2026-12-14T00:01:00Z","applied_files":[],"materialized_links":[],"spec":{"title":"Ledger Engine <script>alert(1)</script>","slug":"ledger-engine","kind":"greenfield","summary":"Deterministic double-entry ledger","problem":"Need auditable double-entry posting with zero race conditions","goals":["Zero-float integer cents","Replayable journal"],"non_goals":["Multi-currency FX trading"],"architecture_overview":"Pure core posting engine isolated behind SQLite storage adapter","contracts":["POST /entries returns balanced receipt"],"invariants":["Sum of debits equals sum of credits"],"verification_plan":"Property tests for balance conservation plus crash-reopen tests","rules":{"posture":"greenfield","proof_tier":"standard","domains":["cli-devtools"],"architecture":"cli-library","jigs":["rust"],"layers":[{"name":"core","paths":["src/core/**"],"pure":true,"responsibility":"Pure ledger rules"},{"name":"adapters","paths":["src/adapters/**"],"pure":false,"responsibility":"SQLite & HTTP"}],"allowed_edges":[["adapters","core"]],"forbidden_edges":[["core","adapters"]],"forbidden_core_imports":["std::fs","tokio"],"max_file_lines":500,"max_files_per_worker":12},"tickets":[{"key":"t1","wave":1,"title":"Core Ledger Model","goal":"Pure posting math","owned_paths":["src/core/**"],"depends_on":[],"locked_decisions":["Integer cents only"],"proof_tier":"standard","workflow_mode":"standard"},{"key":"t2","wave":1,"title":"SQLite Store","goal":"Persist atomically","owned_paths":["src/adapters/store.rs"],"depends_on":["t1"],"locked_decisions":["WAL mode"],"proof_tier":"standard","workflow_mode":"standard"},{"key":"t3","wave":2,"title":"HTTP API","goal":"Posting endpoints","owned_paths":["src/adapters/http.rs"],"depends_on":["t2"],"locked_decisions":[],"proof_tier":"formal","workflow_mode":"standard"}]},"challenges":[{"round":1,"model":"claude-opus-challenger","verdict":"revise","summary":"Missing idempotency key constraint on retry","created_at_utc":"2026-12-14T00:00:30Z","findings":[{"severity":"blocker","category":"concurrency","title":"Duplicate posting on retry","detail":"Retries could post twice","recommendation":"Enforce unique idempotency_key column"},{"severity":"major","category":"persistence","title":"Missing journal checksum","detail":"Corruption undetected","recommendation":"Store SHA-256 chain hash per entry"},{"severity":"minor","category":"ergonomics","title":"Clarify CLI exit codes","detail":"Document exit code 2","recommendation":"Add exit code table to spec"}]}]}"#;
+pub(crate) const SAMPLE_BP_JSON: &str = r#"{"id":"bp-1","status":"draft","revision":1,"created_at_utc":"2026-12-14T00:00:00Z","updated_at_utc":"2026-12-14T00:01:00Z","applied_files":[],"materialized_links":[],"spec":{"title":"Ledger Engine <script>alert(1)</script>","slug":"ledger-engine","kind":"greenfield","summary":"Deterministic double-entry ledger","problem":"Need auditable double-entry posting with zero race conditions","goals":["Zero-float integer cents","Replayable journal"],"non_goals":["Multi-currency FX trading"],"architecture_overview":"Pure core posting engine isolated behind SQLite storage adapter","contracts":["POST /entries returns balanced receipt"],"invariants":["Sum of debits equals sum of credits"],"verification_plan":"Property tests for balance conservation plus crash-reopen tests","rules":{"posture":"greenfield","proof_tier":"standard","domains":["cli-devtools"],"architecture":"cli-library","jigs":["rust"],"layers":[{"name":"core","paths":["src/core/**"],"pure":true,"responsibility":"Pure ledger rules"},{"name":"adapters","paths":["src/adapters/**"],"pure":false,"responsibility":"SQLite & HTTP"}],"allowed_edges":[["adapters","core"]],"forbidden_edges":[["core","adapters"]],"forbidden_core_imports":["std::fs","tokio"],"max_file_lines":500,"max_files_per_worker":12},"tickets":[{"key":"t1","wave":1,"title":"Core Ledger Model","goal":"Pure posting math","owned_paths":["src/core/**"],"depends_on":[],"locked_decisions":["Integer cents only"],"proof_tier":"standard","workflow_mode":"standard"},{"key":"t2","wave":1,"title":"SQLite Store","goal":"Persist atomically","owned_paths":["src/adapters/store.rs"],"depends_on":["t1"],"locked_decisions":["WAL mode"],"proof_tier":"standard","workflow_mode":"standard"},{"key":"t3","wave":2,"title":"HTTP API","goal":"Posting endpoints","owned_paths":["src/adapters/http.rs"],"depends_on":["t2"],"locked_decisions":[],"proof_tier":"formal","workflow_mode":"standard"}]},"challenges":[{"round":1,"model":"claude-opus-challenger","verdict":"revise","summary":"Missing idempotency key constraint on retry","created_at_utc":"2026-12-14T00:00:30Z","findings":[{"severity":"blocker","category":"concurrency","title":"Duplicate posting on retry","detail":"Retries could post twice","recommendation":"Enforce unique idempotency_key column"},{"severity":"major","category":"persistence","title":"Missing journal checksum","detail":"Corruption undetected","recommendation":"Store SHA-256 chain hash per entry"},{"severity":"minor","category":"ergonomics","title":"Clarify CLI exit codes","detail":"Document exit code 2","recommendation":"Add exit code table to spec"}]}]}"#;
 
-fn run_node_scenario(scenario: &str) -> Value {
+pub(crate) fn run_node_scenario(scenario: &str) -> Value {
     let tmp = TempDir::new().unwrap();
     let scripts = extract_tag_blocks(HUB_HTML, "script");
     assert!(!scripts.is_empty(), "HUB_HTML must contain inline <script>");
@@ -270,7 +270,11 @@ if (out.hasChatFn && out.hasKanbanFn) {{
             && kb_card.contains("data-bcard-kind=\"blueprint\"")
     );
     let board = low(&out, "boardHtml");
-    assert!(board.contains("ledger engine") && (board.contains("wave 1") || board.contains("w1")));
+    assert_all(
+        &board,
+        "data-bcard-kind=\"blueprint\"\x1fledger engine\x1fwave 1",
+        "board",
+    );
 }
 
 #[test]
@@ -281,35 +285,19 @@ const bp = {SAMPLE_BP_JSON};
 out.hasOpenFn = typeof ctx.openBlueprintDrawer === 'function';
 if (out.hasOpenFn) {{
   ctx.__bp = bp;
-  fetchHandler = async rec => rec.url.includes('/blueprints/bp-1')
-    ? {{ ok:true, status:200, json:async()=>ctx.__bp, text:async()=>JSON.stringify(ctx.__bp) }}
-    : {{ ok:true, status:200, json:async()=>({{}}), text:async()=>'{{}}' }};
+  fetchHandler = async rec => rec.url.includes('/blueprints/bp-1') ? {{ ok:true, status:200, json:async()=>ctx.__bp, text:async()=>JSON.stringify(ctx.__bp) }} : {{ ok:true, status:200, json:async()=>({{}}), text:async()=>'{{}}' }};
   run(`selectedRepoId='repo-1';repos=[{{id:'repo-1',name:'demo',attention:{{}}}}];repoSnap={{repo:{{id:'repo-1',name:'demo'}},blueprints:[__bp],blueprint_links:[],briefs:[],interviews:[],messages:[],attention:{{}}}};`);
   await ctx.openBlueprintDrawer('repo-1', 'bp-1');
-  const drawer = doc.getElementById('blueprint-drawer');
-  out.isOpen = drawer.classList.contains('open'); out.specHtml = drawer.innerHTML;
-  const findTab = re => {{
-    const skip = /^(run |edit |save |copy|close|dismiss|lock |materialize |stage |address )/i;
-    const btns = drawer.querySelectorAll('button');
-    return btns.find(b => (b.hasAttribute('data-bp-tab')||b.hasAttribute('data-tab')||b.getAttribute('role')==='tab'||b.classList.contains('tab-btn'))&&re.test(b.textContent))
-      || btns.find(b => !skip.test(b.textContent.trim()) && re.test(b.textContent));
-  }};
-  const editBtn = drawer.querySelectorAll('button').find(b => /edit/i.test(b.textContent));
-  out.hasEditBtn = Boolean(editBtn);
+  const drawer = doc.getElementById('blueprint-drawer'); out.isOpen = drawer.classList.contains('open'); out.specHtml = drawer.innerHTML;
+  const findTab = re => {{ const skip = /^(run |edit |save |copy|close|dismiss|lock |materialize |stage |address )/i; const btns = drawer.querySelectorAll('button'); return btns.find(b => (b.hasAttribute('data-bp-tab')||b.hasAttribute('data-tab')||b.getAttribute('role')==='tab'||b.classList.contains('tab-btn'))&&re.test(b.textContent)) || btns.find(b => !skip.test(b.textContent.trim()) && re.test(b.textContent)); }};
+  const editBtn = drawer.querySelectorAll('button').find(b => /edit/i.test(b.textContent)); out.hasEditBtn = Boolean(editBtn);
   if (editBtn) {{ await dispatch(editBtn, 'click'); out.editInputCount = drawer.querySelectorAll('input, textarea').length; }}
-  for (const [k, re] of [['Rules',/rules|\.swarm\.toml/i],['Chal',/challenge/i],['Batch',/batch|plan/i]]) {{
-    const t = findTab(re); out['has'+k+'Tab'] = Boolean(t);
-    if (t) {{ await dispatch(t, 'click'); out[k.toLowerCase()+'Html'] = drawer.innerHTML; if (k==='Batch') out.hasForceCheckbox = drawer.querySelectorAll('input[type="checkbox"]').length > 0; }}
-  }}
-  ctx.__bp = {{ ...bp, status:'challenging' }}; run(`repoSnap.blueprints=[__bp];`);
-  await ctx.openBlueprintDrawer('repo-1', 'bp-1', 'challenge');
+  for (const [k, re] of [['Rules',/rules|\.swarm\.toml/i],['Chal',/challenge/i],['Batch',/batch|plan/i]]) {{ const t = findTab(re); out['has'+k+'Tab'] = Boolean(t); if (t) {{ await dispatch(t, 'click'); out[k.toLowerCase()+'Html'] = drawer.innerHTML; if (k==='Batch') out.hasForceCheckbox = drawer.querySelectorAll('input[type="checkbox"]').length > 0; }} }}
+  ctx.__bp = {{ ...bp, status:'challenging' }}; run(`repoSnap.blueprints=[__bp];`); await ctx.openBlueprintDrawer('repo-1', 'bp-1', 'challenge');
   const c2 = findTab(/challenge/i); if (c2) await dispatch(c2, 'click'); out.challengingHtml = drawer.innerHTML;
-  ctx.__bp = {{ ...bp, status:'locked' }}; run(`repoSnap.blueprints=[__bp];`);
-  await ctx.openBlueprintDrawer('repo-1', 'bp-1', 'batch');
+  ctx.__bp = {{ ...bp, status:'locked' }}; run(`repoSnap.blueprints=[__bp];`); await ctx.openBlueprintDrawer('repo-1', 'bp-1', 'batch');
   const b2 = findTab(/batch|plan/i); if (b2) await dispatch(b2, 'click'); out.batchLockedHtml = drawer.innerHTML;
-  ctx.__bp = {{ ...bp, status:'materialized', materialized_links:[{{blueprint_id:'bp-1',brief_id:'brief-a',ticket_key:'t1',wave:1,depends_on_brief_ids:[]}}] }};
-  run(`repoSnap.blueprints=[__bp];`);
-  await ctx.openBlueprintDrawer('repo-1', 'bp-1', 'batch');
+  ctx.__bp = {{ ...bp, status:'materialized', materialized_links:[{{blueprint_id:'bp-1',brief_id:'brief-a',ticket_key:'t1',wave:1,depends_on_brief_ids:[]}}] }}; run(`repoSnap.blueprints=[__bp];`); await ctx.openBlueprintDrawer('repo-1', 'bp-1', 'batch');
   const b3 = findTab(/batch|plan/i); if (b3) await dispatch(b3, 'click'); out.batchMatHtml = drawer.innerHTML;
 }}"#
     );
@@ -368,12 +356,11 @@ const bp = {SAMPLE_BP_JSON};
 out.hasStageFn = typeof ctx.stageBlueprintWave === 'function';
 if (out.hasStageFn) {{
   const mkB = (id, key, wave, deps, bpId='bp-1') => ({{ id, column:'plan', kind:'brief', repo_id:'repo-1', repo_name:'demo', title:'Ticket '+key, subtitle:'sub', badge:'Brief ready', target_tab:'advisor', brief:{{ id, title:'Ticket '+key, goal:'g', locked_decisions:[], proof_tier:'standard', workflow_mode:'standard', status:'pending', created_at_utc:'2026-12-14T00:00:00Z' }}, blueprint_link: bpId ? {{ blueprint_id:bpId, brief_id:id, ticket_key:key, wave, depends_on_brief_ids:deps }} : null, timestamp_utc:'2026-12-14T00:00:00Z' }});
-  ctx.__cards = [mkB('brief-a','t1',1,[]), mkB('brief-b','t2',1,['brief-a']), mkB('brief-c','t3',1,['brief-a','brief-b']), mkB('brief-d','t4',2,['brief-c']), mkB('brief-e','t5',2,['brief-d']), mkB('brief-other','x1',1,[],null)];
+  ctx.__cards = [mkB('brief-a','t1',1,[]), mkB('brief-b','t2',1,['brief-a']), mkB('brief-c','t3',1,['brief-a','brief-b']), mkB('brief-g','t6',1,[]), mkB('brief-f','t7',1,['brief-a','brief-g']), mkB('brief-d','t4',2,['brief-c']), mkB('brief-e','t5',2,['brief-d']), mkB('brief-other','x1',1,[],null)];
   run(`repos=[{{id:'repo-1',name:'demo',attention:{{}}}}];boardCards=__cards;`);
   ctx.stageBlueprintWave('repo-1', 'demo', 'bp-1', 1);
   out.w1Staging = run(`batchStagingMode`); out.w1Repo = run(`selectedCampaignRepoId`);
-  out.w1Ids = run(`Array.from(selectedCampaignBriefIds).sort()`);
-  out.w1After = run(`Object.fromEntries(batchStartsAfter.entries())`);
+  out.w1Ids = run(`Array.from(selectedCampaignBriefIds).sort()`); out.w1After = run(`Object.fromEntries(batchStartsAfter.entries())`);
   let launchPayload = null;
   fetchHandler = async rec => {{
     if (rec.url.includes('/briefs/launch-group')) {{ launchPayload = JSON.parse(rec.body || '{{}}'); return {{ ok:true, status:200, json:async()=>({{run_id:'run-w1',title:'Wave 1'}}), text:async()=>'' }}; }}
@@ -385,8 +372,7 @@ if (out.hasStageFn) {{
   }};
   await ctx.launchSelectedCampaign(); out.launchPayload = launchPayload;
   ctx.stageBlueprintWave('repo-1', 'demo', 'bp-1', 2);
-  out.w2Ids = run(`Array.from(selectedCampaignBriefIds).sort()`);
-  out.w2After = run(`Object.fromEntries(batchStartsAfter.entries())`);
+  out.w2Ids = run(`Array.from(selectedCampaignBriefIds).sort()`); out.w2After = run(`Object.fromEntries(batchStartsAfter.entries())`);
   const form = doc.getElementById('new-project-form'); out.hasNewForm = Boolean(form);
   if (form) {{
     const ins = form.querySelectorAll('input');
@@ -397,8 +383,7 @@ if (out.hasStageFn) {{
     out.createReq = fetchLog.find(r => r.url === '/api/repos/create' && r.method === 'POST') || null;
     out.afterCreateRepo = run(`selectedRepoId`); out.afterCreateView = run(`viewMode`); out.afterCreateTab = run(`activeTab`);
   }}
-  ctx.__bp = bp;
-  run(`selectedRepoId='repo-1';viewMode='repo';repoSnap={{repo:{{id:'repo-1',name:'demo'}},attention:{{}},messages:[],interviews:[],briefs:[],blueprints:[],blueprint_links:[],runs:[]}};`);
+  ctx.__bp = bp; run(`selectedRepoId='repo-1';viewMode='repo';repoSnap={{repo:{{id:'repo-1',name:'demo'}},attention:{{}},messages:[],interviews:[],briefs:[],blueprints:[],blueprint_links:[],runs:[]}};`);
   ctx.connectWs(); const ws = wsList[wsList.length - 1]; fetchLog.length = 0;
   await ws.onmessage({{ data: JSON.stringify({{ type:'blueprint_created', repo_id:'repo-1', blueprint:bp }}) }});
   out.createdHandled = run(`(repoSnap.blueprints||[]).some(b=>b.id==='bp-1')`) || fetchLog.some(r => r.url.includes('/board') || r.url.includes('/state'));
@@ -426,15 +411,22 @@ if (out.hasStageFn) {{
         "hasStageFn|w1Staging|hasNewForm|createdHandled|preservedAttached|preservedFocus",
     );
     assert_eq!(out["w1Repo"], json!("repo-1"));
-    assert_eq!(out["w1Ids"], json!(["brief-a", "brief-b", "brief-c"]));
-    assert!(out["w1After"].get("brief-a").is_none());
-    assert!(
-        dep_has(&out["w1After"], "brief-b", "brief-a")
-            && dep_has(&out["w1After"], "brief-c", "brief-b")
+    assert_eq!(
+        out["w1Ids"],
+        json!(["brief-a", "brief-b", "brief-c", "brief-f", "brief-g"])
     );
+    assert!(out["w1After"].get("brief-a").is_none() && out["w1After"].get("brief-g").is_none());
+    let lp_deps = &out["launchPayload"]["depends_on"];
+    let w1_ok = dep_has(&out["w1After"], "brief-b", "brief-a")
+        && dep_has(&out["w1After"], "brief-c", "brief-b");
+    let lp_ok = dep_has(lp_deps, "brief-b", "brief-a")
+        && dep_has(lp_deps, "brief-c", "brief-b")
+        && dep_has(lp_deps, "brief-f", "brief-a")
+        && dep_has(lp_deps, "brief-f", "brief-g");
     assert!(
-        dep_has(&out["launchPayload"]["depends_on"], "brief-b", "brief-a")
-            && dep_has(&out["launchPayload"]["depends_on"], "brief-c", "brief-b")
+        w1_ok && lp_ok,
+        "Wave 1 chain + diamond multi-deps failed: w1={} lp={lp_deps}",
+        out["w1After"]
     );
     assert_eq!(out["w2Ids"], json!(["brief-d", "brief-e"]));
     assert!(
