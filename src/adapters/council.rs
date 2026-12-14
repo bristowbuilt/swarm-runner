@@ -134,13 +134,25 @@ fn write_council_diff_artifacts(
         return Ok(());
     }
     let base_rev_spec = format!("{trimmed_base}^{{commit}}");
-    let Ok(base_sha) = run_git_capture(repo_root, &["rev-parse", "--verify", &base_rev_spec], None)
-    else {
-        return Ok(());
-    };
-    if base_sha.is_empty() {
-        return Ok(());
-    }
+    let base_sha =
+        match run_git_capture(repo_root, &["rev-parse", "--verify", &base_rev_spec], None) {
+            Ok(sha) if !sha.is_empty() => sha,
+            Ok(_) => {
+                tracing::warn!(
+                    base_ref = %trimmed_base,
+                    "skipping .council-diff artifact because base_ref resolved to an empty SHA"
+                );
+                return Ok(());
+            }
+            Err(err) => {
+                tracing::warn!(
+                    base_ref = %trimmed_base,
+                    error = %err,
+                    "skipping .council-diff artifact because base_ref could not be resolved"
+                );
+                return Ok(());
+            }
+        };
 
     let range = format!("{base_sha}..{commit_sha}");
     let mut name_status_args = vec![

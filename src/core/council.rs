@@ -34,6 +34,10 @@ pub const DEFAULT_COUNCIL_RUBRIC_CATEGORIES: [(&str, u32); 7] = [
     ("Code Quality", 10),
 ];
 
+/// Exact strict Rule 5 clause required before treating a rubric as already carrying strict Rule 5.
+const RULE_5_STRICT_SPEC_CONFLICT_MARKER: &str =
+    "is **NEVER** a `Spec Conflict` — it is a real `P0`/`P1` spec violation";
+
 /// Mandatory Rule 5 text always present/appended to every resolved council rubric.
 pub const RULE_5_BASELINE_DELTA_TEXT: &str = "\
 ## Rule 5: Baseline-Delta & Spec-Conflict Rule\n\
@@ -458,13 +462,9 @@ pub fn default_council_rubric_markdown() -> String {
 }
 
 fn has_strict_rule_5(rubric_markdown: &str) -> bool {
-    let low = rubric_markdown.to_ascii_lowercase();
     rubric_markdown.contains("Inherited / Baseline Gap")
         && rubric_markdown.contains("Spec Conflict")
-        && low.contains("only")
-        && low.contains("never")
-        && low.contains("p0")
-        && low.contains("p1")
+        && rubric_markdown.contains(RULE_5_STRICT_SPEC_CONFLICT_MARKER)
 }
 
 /// Guarantees strict Rule 5 (Baseline-Delta & Spec-Conflict Rule) is present in `rubric_markdown`.
@@ -1870,4 +1870,31 @@ pub fn format_council_pr_summary(summary: &CouncilRunSummary, secrets: &[String]
     }
 
     crate::core::jev::sanitize_report_markdown(out.trim_end(), secrets)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        RULE_5_BASELINE_DELTA_TEXT, RULE_5_STRICT_SPEC_CONFLICT_MARKER, ensure_rule_5_enforced,
+    };
+
+    #[test]
+    fn ensure_rule_5_enforced_upgrades_legacy_loose_rubric_containing_unrelated_keywords() {
+        assert!(RULE_5_BASELINE_DELTA_TEXT.contains(RULE_5_STRICT_SPEC_CONFLICT_MARKER));
+
+        let legacy_loose_rubric = "\
+# Legacy Rubric\n\
+- Report only verified P0/P1 issues; never invent speculation.\n\
+## Rule 5\n\
+- Pre-existing gaps unchanged from base are `Inherited / Baseline Gap` (0 pt).\n\
+- If visual board contradicts spec, mark it `Spec Conflict` (0 pt).\n";
+
+        let upgraded = ensure_rule_5_enforced(legacy_loose_rubric);
+        assert!(
+            upgraded.contains(RULE_5_STRICT_SPEC_CONFLICT_MARKER),
+            "legacy loose rubric must receive strict Rule 5 block:\n{upgraded}"
+        );
+        assert!(upgraded.starts_with(legacy_loose_rubric));
+        assert_eq!(ensure_rule_5_enforced(&upgraded), upgraded);
+    }
 }

@@ -460,12 +460,13 @@ impl SwarmBroker {
         }
 
         // 4. Notify ONLY the raising judges (propagating any board post error).
-        let diff_note = match base_sha.as_deref() {
-            Some(base) => format!(
+        let has_diff_artifact = refreshed.root.join(".council-diff/DIFF.patch").is_file();
+        let diff_note = match (has_diff_artifact, base_sha.as_deref()) {
+            (true, Some(base)) => format!(
                 " (refreshed `.council-diff/CHANGED_FILES.txt` and `.council-diff/DIFF.patch` for `{base}..{}`)",
                 dispatch.head_sha
             ),
-            None => String::new(),
+            _ => String::new(),
         };
         for (judge_id, finding_ids) in &dispatch.target_judges {
             let msg = format!(
@@ -683,12 +684,13 @@ impl SwarmBroker {
             expected_judges.clone(),
         )?;
 
-        let diff_range_line = match base_sha.as_deref() {
-            Some(base) => format!(
+        let has_diff_artifact = snap.root.join(".council-diff/DIFF.patch").is_file();
+        let diff_range_line = match (has_diff_artifact, base_sha.as_deref()) {
+            (true, Some(base)) => format!(
                 "Reviewing commit range `{base}..{head_sha}`.\n\
                  Inspect `.council-diff/CHANGED_FILES.txt` and `.council-diff/DIFF.patch` to see the exact `base..HEAD` delta."
             ),
-            None => format!("Reviewing commit `{head_sha}`."),
+            _ => format!("Reviewing commit `{head_sha}`."),
         };
 
         let mut spawned = Vec::with_capacity(judges.len());
