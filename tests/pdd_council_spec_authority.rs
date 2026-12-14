@@ -372,17 +372,20 @@ fn inv_csa_1_council_judge_role_pack_parity_precedence_and_mandates() {
             && contains_any_ci(&low, &["appeal", "fix_verify"]),
         "council-judge.md must enforce read-only static inspection and submission via council_submit (judge/appeal/fix_verify):\n{on_disk}"
     );
+    let prohibition_markers = [
+        "never", "do not", "don't", "must not", "no ", "forbid", "prohibit",
+    ];
+    let has_prohibition_line = |needle: &str| {
+        on_disk.lines().any(|line| {
+            let line_low = line.to_ascii_lowercase();
+            line_low.contains(needle) && contains_any_ci(&line_low, &prohibition_markers)
+        })
+    };
     assert!(
-        contains_any_ci(
-            &low,
-            &[
-                "no heavy build",
-                "no `record_signoff`",
-                "record_signoff",
-                "run_check"
-            ]
-        ),
-        "council-judge.md must forbid heavy builds, record_signoff, and run_check:\n{on_disk}"
+        has_prohibition_line("record_signoff")
+            && has_prohibition_line("run_check")
+            && has_prohibition_line("build"),
+        "council-judge.md must explicitly prohibit `record_signoff`, `run_check`, and heavy builds on the line(s) referencing them:\n{on_disk}"
     );
 }
 
@@ -680,8 +683,10 @@ fn inv_csa_2_materialize_and_refresh_blind_snapshot_with_base_emit_swarm_free_di
         "refreshed CHANGED_FILES.txt must use `git diff --name-status` for full base..head2 delta:\n{refreshed_changed}"
     );
     assert!(
-        refreshed_patch.contains("fix_round_guard") && refreshed_patch.contains("fix_extra_symbol"),
-        "refreshed DIFF.patch must include head2 fix diff hunks:\n{refreshed_patch}"
+        refreshed_patch.contains("+pub fn audit_email_login_event()")
+            && refreshed_patch.contains("+pub fn fix_round_guard()")
+            && refreshed_patch.contains("fix_extra_symbol"),
+        "refreshed DIFF.patch must cover full base..head2 delta (including head1 additions as `+` lines plus head2 fixes):\n{refreshed_patch}"
     );
     for leaked in [
         ".swarm",
@@ -958,10 +963,12 @@ fn inv_csa_2_broker_launch_and_fix_round_populate_council_diff_and_judge_briefs(
         "fix round CHANGED_FILES.txt must reflect base..head2 without .swarm/:\n{changed2}"
     );
     assert!(
-        patch2.contains("live_broker_fix")
+        patch2.contains("-pub fn login() -> u32 { 0 }")
+            && patch2.contains("+pub fn live_broker_change() -> u32 { 1 }")
+            && patch2.contains("+pub fn live_broker_fix() -> u32 { 2 }")
             && !patch2.contains(".swarm")
             && !patch2.contains("SWARM_BROKER_SECRET"),
-        "fix round DIFF.patch must reflect base..head2 without .swarm/:\n{patch2}"
+        "fix round DIFF.patch must diff from run base_sha..head2 (not head1..head2) and exclude .swarm/:\n{patch2}"
     );
 }
 
