@@ -54,17 +54,17 @@ Exits `0` only when every check passes.
 
 ## Drive
 
-Run the complete 5-feature verification suite or any single feature by number or slug:
+Run the complete 7-feature verification suite or any single feature by number or slug:
 
 ```bash
-# Run all 5 features end-to-end and write proof artifacts + summary.json into $EVIDENCE_DIR
+# Run all 7 features end-to-end and write proof artifacts + summary.json into $EVIDENCE_DIR
 .swarm/verify/swarm-runner-verification/ctl verify all \
   --state-dir "$STATE_DIR" \
   --evidence-dir "$EVIDENCE_DIR"
 
 # Or drive a single feature by number or full slug
 .swarm/verify/swarm-runner-verification/ctl verify 01 --state-dir "$STATE_DIR" --evidence-dir "$EVIDENCE_DIR"
-.swarm/verify/swarm-runner-verification/ctl verify 04-formal-verifier-and-tlc --state-dir "$STATE_DIR" --evidence-dir "$EVIDENCE_DIR"
+.swarm/verify/swarm-runner-verification/ctl verify 07-blueprint-workshop --state-dir "$STATE_DIR" --evidence-dir "$EVIDENCE_DIR"
 ```
 
 ### Feature Map
@@ -76,6 +76,8 @@ Run the complete 5-feature verification suite or any single feature by number or
 | `03` | [`features/03-verification-pack-runner.md`](./features/03-verification-pack-runner.md) | `run_verification_pack` lifecycle (`up -> seed -> doctor -> verify all -> down`) for the 4 active verifier roles on `Standard`/`Formal` runs, unified `ProofRecord` (`kind: "verification_pack"`) + `obligations` + `verify{action:"status"}`, `summary.json` `"features"` and `"steps"` fallback parsing, `tools/list` schema, path/role security, stale `summary.json` clearing, daemon-FD non-hang, isolated `--state-dir`, surviving `--evidence-dir`, `git_clean`, and `0` leaked processes |
 | `04` | [`features/04-formal-verifier-and-tlc.md`](./features/04-formal-verifier-and-tlc.md) | `swarm-runner doctor --json` formal probes (native `~/.swarm-runner/tools/` auto-resolution + optional `statechart` w/ DOT fallback), `tools/list` 4-role + named-only `.view.mjs` + `.swarm/formal/**` contract, diff-only `.swarm/formal/**` trigger on `Standard` runs, bad-view diagnostics vs `MissingTool`, >500-state `report_md` + bounded summary `chart.mmd`, unified `FormalModel` proof + `obligations`, `formal-verifier` role separation & `verify{action:"record_signoff"}`, and broken-variant falsification |
 | `05` | [`features/05-board-and-hub-ui.md`](./features/05-board-and-hub-ui.md) | Live `GET /board` Verification v2 payload (`head_sha`, `proof_tier`, `obligations[]`, unified `proofs[]` alongside `safety_proofs`, `verification_packs`, `formal_checks` + `chart_mmd` + `report_md`), live Hub UI `GET /` & Board `GET /` `INV-A7` cleanliness, `Obligations & Proof Ledger` rendering (`renderVerificationSection`, staleness pills, >500-state summary chart, `Passed`/`Failed` pills, Step-4 table, `"features"`/`"steps"` packs, `Recorded Proof Ledger`), `01c_ux_glossary.js` (`PROOF_TIER_PRESETS`, `LEGACY_ROLE_FALLBACK`, `renderQualityGateCard`), `10_settings_state.js` (`ROUTING_ROLE_KEYS`, `ROLE_FOLLOWS`), and `isPendingPddSpec` |
+| `06` | [`features/06-benchmarks-advisor-and-perf.md`](./features/06-benchmarks-advisor-and-perf.md) | `run_benchmark` MCP containment/stats/`ExplainTheNumber`/regression gating, orthogonal `benchmark_required` triggers, Advisor lever discovery, `.swarm/bench/hotpaths/`, parallel `impact_scan` determinism, and `GitGateCache`/batched `/board` freshness |
+| `07` | [`features/07-blueprint-workshop.md`](./features/07-blueprint-workshop.md) | `swarm-runner init` day-0 project scaffolding, live Hub `POST /api/repos/create`, `hub-mcp` stdio `hub_blueprints` (`create`/`get`/`lock`/`materialize`) across 9 flat-schema tools, materialized `.swarm.toml` + `.swarm/specs/<slug>.md` + Wave-linked Kanban briefs, and live Hub `GET /` Blueprint Drawer / `+ New` form hooks (`INV-A7` clean) |
 
 ## Evidence
 
@@ -87,6 +89,8 @@ Every `verify` run writes raw, inspectable proof artifacts under `--evidence-dir
 - `<evidence-dir>/03-verification-pack-runner/pack-runner-proof.json` — `tools/list` check, injection/role rejection checks, unconditional `down` proof, dirty git & leaked-process failure proofs, `"steps"` summary fallback proof, unified `verification_pack` proof + obligation check, and clean `calls.log` + passing pack run
 - `<evidence-dir>/04-formal-verifier-and-tlc/formal-tlc-proof.json` & `chart.mmd` — `doctor --json` resolved & native auto-resolution reports, `tools/list` contract check, 4-role/path rejections, diff-only `.swarm/formal/**` trigger check, SANY syntax & bad `export default` `.view.mjs` diagnostics, >500-state `report_md` + bounded chart check, TLC state counts, falsification counterexample, unified `formal_model` proof + obligation check, and generated Mermaid statechart
 - `<evidence-dir>/05-board-and-hub-ui/board-and-hub-ui-proof.json`, `live-board.json`, & `rendered-verification-panel.html` — live `/board` snapshot (`head_sha`, `proof_tier`, `obligations[]`, `proofs[]`, `report_md`, `chart_mmd`), Hub `GET /` & Board `GET /` `INV-A7` audit, `Obligations & Proof Ledger` + staleness pill rendering, `01c_ux_glossary.js`/`10_settings_state.js` v2 contracts, `steps`-pack & >500-state summary rendering, `isPendingPddSpec` transitions, and rendered verification panel HTML with inline `<svg>`
+- `<evidence-dir>/06-benchmarks-advisor-and-perf/benchmarks-advisor-perf-proof.json` — `run_benchmark` stats/ExplainTheNumber/regression proofs, hotpaths lever, deterministic impact scan, and GitGateCache checks
+- `<evidence-dir>/07-blueprint-workshop/blueprint-workshop-proof.json` — `swarm-runner init` day-0 scaffolding & rollback check, live `POST /api/repos/create`, `hub-mcp` stdio 9-tool schema & `hub_blueprints` lifecycle, materialized `.swarm.toml`/`.swarm/specs/<slug>.md`/Wave-linked board cards, and live Hub `GET /` Blueprint UI + `INV-A7` audit
 
 ### Proof Standards
 
@@ -113,7 +117,7 @@ Always tear down after every run (including failed runs):
 
 | Helper | Path | Subcommands & Options |
 | --- | --- | --- |
-| `ctl` | [`ctl`](./ctl) | `up [--state-dir <dir>]`, `seed [--state-dir <dir>]`, `doctor\|status [--state-dir <dir>]`, `verify <01..05\|slug\|all> [--state-dir <dir>] [--evidence-dir <dir>]`, `down [--state-dir <dir>]`, `help` |
+| `ctl` | [`ctl`](./ctl) | `up [--state-dir <dir>]`, `seed [--state-dir <dir>]`, `doctor\|status [--state-dir <dir>]`, `verify <01..07\|slug\|all> [--state-dir <dir>] [--evidence-dir <dir>]`, `down [--state-dir <dir>]`, `help` |
 
 Environment overrides: `SWARM_RUNNER_BIN`, `SWARM_REPO_ROOT`, `CARGO_TARGET_DIR`, `SWARM_VERIFY_STATE_DIR`, `SWARM_VERIFY_EVIDENCE_DIR`, `SWARM_VERIFY_PACK_TIMEOUT_SECS`, `SWARM_FORMAL_TIMEOUT_SECS`, `JAVA`, `TLA2TOOLS`, `STATECHART_BIN`.
 

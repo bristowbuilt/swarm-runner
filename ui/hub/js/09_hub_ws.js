@@ -315,6 +315,46 @@ function connectWs() {
       }
       return;
     }
+    if ((ev.type === 'blueprint_created' || ev.type === 'blueprint_updated') && ev.blueprint) {
+      if (repoSnap && ev.repo_id === selectedRepoId) {
+        const list = Array.isArray(repoSnap.blueprints) ? repoSnap.blueprints.slice() : [];
+        const idx = list.findIndex(b => b && b.id === ev.blueprint.id);
+        if (idx >= 0) list[idx] = ev.blueprint;
+        else list.unshift(ev.blueprint);
+        repoSnap.blueprints = list;
+        if (repoSnap.attention) {
+          repoSnap.attention.pending_blueprints = list.filter(b => b && b.status !== 'materialized' && b.status !== 'dismissed').length;
+        }
+        if (viewMode === 'repo') {
+          renderHeader();
+          renderAdvisorChat();
+        }
+      }
+      if (typeof syncOpenBlueprintDrawer === 'function') {
+        syncOpenBlueprintDrawer(ev.repo_id, ev.blueprint);
+      }
+      await loadBoardCards();
+      return;
+    }
+    if (ev.type === 'blueprint_challenge_state') {
+      if (repoSnap && ev.repo_id === selectedRepoId && Array.isArray(repoSnap.blueprints)) {
+        const idx = repoSnap.blueprints.findIndex(b => b && b.id === ev.blueprint_id);
+        if (idx >= 0) {
+          const cur = repoSnap.blueprints[idx];
+          const nextStatus = ev.busy ? 'challenging' : (cur.status === 'challenging' ? 'draft' : cur.status);
+          repoSnap.blueprints[idx] = Object.assign({}, cur, { status: nextStatus });
+        }
+        if (viewMode === 'repo') renderAdvisorChat();
+      }
+      if (typeof handleBlueprintChallengeStateWs === 'function') {
+        handleBlueprintChallengeStateWs(ev);
+      }
+      if (!ev.busy) {
+        if (ev.error) toast(`Challenge error: ${ev.error}`, 'err');
+        await loadBoardCards();
+      }
+      return;
+    }
     if (
       ev.type === 'escalation_created'
       || ev.type === 'escalation_updated'

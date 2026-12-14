@@ -1,0 +1,271 @@
+/* =========================================================
+   BLUEPRINT ARCHITECTURE WORKSHOP, + NEW PROJECT & DRAWER
+   ========================================================= */
+.side-brand-actions { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
+.new-project-form .field-label { margin-bottom: 2px; }
+.new-project-error {
+  display: none;
+  padding: 7px 9px;
+  border-radius: 8px;
+  background: var(--bad-soft);
+  border: 1px solid rgba(248, 113, 113, 0.35);
+  color: var(--bad);
+  font-size: 11.5px;
+  line-height: 1.4;
+  word-break: break-word;
+}
+.new-project-error.show { display: block; }
+
+/* Inline Blueprint Chat Card */
+.card.blueprint {
+  background: var(--glow-blue), var(--card);
+  border: 1px solid rgba(63, 94, 251, 0.28);
+  border-radius: 16px;
+  padding: 15px 17px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.card.blueprint.dismissed { opacity: 0.56; background: var(--card); border-color: var(--bd); }
+.bp-card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.bp-card-title-wrap { min-width: 0; flex: 1; }
+.bp-card-title { font-weight: 700; font-size: 14.5px; letter-spacing: -0.015em; color: var(--fg); }
+.bp-card-badges { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 5px; }
+.bp-card-summary { font-size: 12.8px; color: var(--fg-soft); line-height: 1.5; }
+.bp-card-stats { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 11.5px; color: var(--mut); font-family: var(--mono); }
+.bp-card-verdict {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 11px;
+  border-radius: 10px;
+  background: var(--card-alt);
+  border: 1px solid var(--bd);
+  font-size: 12px;
+}
+.bp-card-verdict-left { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; min-width: 0; }
+.bp-card-verdict-summary { color: var(--fg-soft); font-size: 12px; }
+
+/* Severity & Verdict Pills */
+.bp-sev-blocker, .bp-verdict-reject { background: var(--bad-soft); color: var(--bad); }
+.bp-sev-major, .bp-verdict-revise { background: var(--warn-soft); color: var(--warn); }
+.bp-sev-minor { background: var(--acc-soft); color: #8da2ff; }
+.bp-verdict-pass { background: var(--ok-soft); color: var(--ok); }
+:root[data-theme="light"] .bp-sev-minor { color: #2843d6; }
+
+/* Kanban Blueprint Card & Wave Pill */
+.k-card.k-card-blueprint { background: var(--glow-blue), var(--card); border-color: rgba(63, 94, 251, 0.30); }
+.k-card.k-card-blueprint:hover { border-color: var(--acc); }
+.k-wave-pill { font-family: var(--mono); font-size: 10.5px; }
+.k-batch-extra-deps { font-size: 11px; color: var(--mut); font-family: var(--mono); }
+.starter-chip.blueprint-chip { border-color: rgba(63, 94, 251, 0.38); background: var(--acc-soft); color: var(--fg); }
+
+/* Spinner */
+.bp-spinner {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 2px solid var(--acc-soft);
+  border-top-color: var(--acc);
+  animation: bp-spin 0.8s linear infinite;
+  flex-shrink: 0;
+}
+@keyframes bp-spin { to { transform: rotate(360deg); } }
+
+/* 4-Tab Blueprint Drawer */
+.bp-drawer { width: min(840px, 96vw); border-left: 1px solid var(--bd-strong); }
+.bp-drawer-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 18px 12px;
+  border-bottom: 1px solid var(--bd);
+}
+.bp-drawer-head-left { display: flex; flex-direction: column; gap: 6px; min-width: 0; flex: 1; }
+.bp-drawer-title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.bp-drawer-head-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.bp-drawer-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 18px;
+  border-bottom: 1px solid var(--bd);
+  background: var(--bg-elev);
+  overflow-x: auto;
+}
+.bp-drawer-tabs .tab-btn { padding: 10px 12px; font-size: 12.5px; white-space: nowrap; }
+.bp-drawer-alert {
+  display: none;
+  margin: 12px 18px 0;
+  padding: 10px 13px;
+  border-radius: 10px;
+  background: var(--bad-soft);
+  border: 1px solid rgba(248, 113, 113, 0.35);
+  color: var(--bad);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.bp-drawer-alert.show { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.bp-drawer-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px 18px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+.bp-drawer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--bd);
+  background: var(--bg-elev);
+  flex-wrap: wrap;
+}
+.bp-drawer-foot-right { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+/* Spec & Edit Tab */
+.bp-tab-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.bp-spec-surface { background: var(--card); border: 1px solid var(--bd); border-radius: 14px; padding: 16px 18px; }
+.bp-edit-form { display: flex; flex-direction: column; gap: 12px; }
+.bp-edit-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.bp-edit-field { display: flex; flex-direction: column; gap: 4px; }
+.bp-edit-field textarea { min-height: 82px; font-family: var(--sans); font-size: 12.5px; line-height: 1.5; resize: vertical; }
+
+/* Rules (.swarm.toml) Tab */
+.bp-rules-pills { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.bp-layer-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 10px; }
+.bp-layer-card {
+  background: var(--card);
+  border: 1px solid var(--bd);
+  border-radius: 12px;
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.bp-layer-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+.bp-layer-paths { font-family: var(--mono); font-size: 11px; color: var(--mut); word-break: break-word; }
+.bp-toml-wrap { background: var(--code-bg); border: 1px solid var(--bd); border-radius: 14px; overflow: hidden; }
+.bp-toml-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 13px;
+  border-bottom: 1px solid var(--bd);
+  background: var(--card-alt);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--fg-soft);
+}
+.bp-toml-pre {
+  margin: 0;
+  padding: 13px 15px;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  overflow-x: auto;
+  white-space: pre;
+  color: var(--fg);
+}
+
+/* Challenge Report Tab */
+.bp-challenge-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 11px 14px;
+  border-radius: 12px;
+  background: var(--acc-soft);
+  border: 1px solid rgba(63, 94, 251, 0.35);
+  font-size: 12.5px;
+}
+.bp-challenge-banner-left { display: flex; align-items: center; gap: 9px; }
+.bp-round-card {
+  background: var(--card);
+  border: 1px solid var(--bd);
+  border-radius: 14px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.bp-round-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.bp-finding-group { display: flex; flex-direction: column; gap: 7px; }
+.bp-finding-group-label { font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--mut); }
+.bp-finding-card {
+  background: var(--card-alt);
+  border: 1px solid var(--bd);
+  border-left: 3px solid var(--acc);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12.2px;
+}
+.bp-finding-card.sev-blocker { border-left-color: var(--bad); }
+.bp-finding-card.sev-major { border-left-color: var(--warn); }
+.bp-finding-card.sev-minor { border-left-color: var(--acc); }
+.bp-finding-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.bp-finding-rec { color: var(--fg-soft); font-size: 12px; margin-top: 2px; }
+
+/* Batch Plan Tab */
+.bp-wave-group {
+  background: var(--card);
+  border: 1px solid var(--bd);
+  border-radius: 14px;
+  padding: 13px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.bp-wave-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.bp-ticket-card {
+  background: var(--card-alt);
+  border: 1px solid var(--bd);
+  border-radius: 11px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.bp-ticket-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.bp-ticket-paths { font-family: var(--mono); font-size: 11px; color: var(--mut); word-break: break-word; }
+.bp-gate-box {
+  background: var(--card);
+  border: 1px solid var(--bd-strong);
+  border-radius: 14px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.bp-check-row { display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px; color: var(--fg-soft); cursor: pointer; }
+.bp-check-row input[type="checkbox"] { margin-top: 2px; flex-shrink: 0; }
+.bp-pr-note {
+  font-size: 11.8px;
+  color: var(--mut);
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--card-alt);
+  border: 1px solid var(--bd);
+  line-height: 1.45;
+}
+
+@media (max-width: 760px) {
+  .bp-drawer { width: 100vw; }
+  .bp-edit-grid { grid-template-columns: 1fr; }
+  .bp-drawer-head { padding: 12px 14px 10px; }
+  .bp-drawer-tabs { padding: 0 12px; }
+  .bp-drawer-body { padding: 12px 14px 18px; }
+  .bp-drawer-foot { padding: 10px 14px; }
+}

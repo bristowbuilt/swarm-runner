@@ -17,7 +17,10 @@
         <span class="brand-orb" aria-hidden="true"></span>
         <span>swarm-runner</span>
       </div>
-      <button class="btn sm" id="toggle-add-repo" data-action="add-repo">+ Add</button>
+      <div class="side-brand-actions">
+        <button class="btn sm primary" id="toggle-new-project" data-action="new-project">+ New</button>
+        <button class="btn sm" id="toggle-add-repo" data-action="add-repo">+ Add</button>
+      </div>
     </div>
 
     <div class="side-primary">
@@ -33,6 +36,17 @@
       <div style="display:flex;gap:6px">
         <button class="btn primary sm" id="submit-add-repo" type="submit" style="flex:1;justify-content:center">Add Repo</button>
         <button class="btn sm" type="button" id="cancel-add-repo">Cancel</button>
+      </div>
+    </form>
+
+    <form class="add-repo-form new-project-form" id="new-project-form">
+      <div class="field-label">New Project</div>
+      <input class="input" id="new-project-name" name="name" placeholder="Project name (e.g. ledger-engine)" required>
+      <input class="input mono" id="new-project-path" name="path" placeholder="Parent folder (e.g. ~/projects)" required>
+      <div class="new-project-error" id="new-project-error" role="alert"></div>
+      <div style="display:flex;gap:6px">
+        <button class="btn primary sm" id="submit-new-project" type="submit" style="flex:1;justify-content:center">Create Project</button>
+        <button class="btn sm" type="button" id="cancel-new-project">Cancel</button>
       </div>
     </form>
 
@@ -229,6 +243,18 @@
     <div class="plan-drawer-body" id="plan-drawer-body"></div>
     <div class="plan-revise-bar" id="plan-revise-bar" style="display:none"></div>
     <div class="plan-drawer-foot" id="plan-drawer-foot"></div>
+  </div>
+</div>
+
+<!-- BLUEPRINT ARCHITECTURE WORKSHOP DRAWER -->
+<div class="drawer-backdrop" id="blueprint-drawer" data-modal="blueprint-drawer" role="dialog" aria-modal="true" aria-labelledby="bp-drawer-title">
+  <div class="drawer bp-drawer">
+    <div class="spectrum-line"></div>
+    <div class="bp-drawer-head" id="bp-drawer-head"></div>
+    <nav class="bp-drawer-tabs" id="bp-drawer-tabs" role="tablist"></nav>
+    <div class="bp-drawer-alert" id="bp-drawer-alert" role="alert"></div>
+    <div class="bp-drawer-body" id="bp-drawer-body"></div>
+    <div class="bp-drawer-foot" id="bp-drawer-foot"></div>
   </div>
 </div>
 

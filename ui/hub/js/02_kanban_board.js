@@ -14,16 +14,38 @@ function getBatchOrderMap() {
   return map;
 }
 
-// The brief `id` starts after, if that one is still in the Batch.
+// The brief(s) `id` starts after (supports both single string and multi-dep arrays).
+function batchAfterList(id) {
+  const raw = batchStartsAfter.get(id);
+  if (!raw) return [];
+  const arr = Array.isArray(raw) ? raw : [raw];
+  const seen = new Set();
+  const out = [];
+  for (const dep of arr) {
+    if (dep && dep !== id && selectedCampaignBriefIds.has(dep) && !seen.has(dep)) {
+      seen.add(dep);
+      out.push(dep);
+    }
+  }
+  return out;
+}
+
 function batchAfter(id) {
-  const after = batchStartsAfter.get(id);
-  return after && selectedCampaignBriefIds.has(after) ? after : '';
+  const list = batchAfterList(id);
+  return list.length ? list[list.length - 1] : '';
 }
 
 // Whether starting `id` after `after` would make a loop (`after` already waits on `id`).
 function batchOrderLoops(id, after) {
-  for (let cur = after, n = 0; cur && n <= MAX_CAMPAIGN_TICKETS; cur = batchAfter(cur), n++) {
+  if (!after) return false;
+  const seen = new Set();
+  const stack = [after];
+  while (stack.length) {
+    const cur = stack.pop();
     if (cur === id) return true;
+    if (seen.has(cur)) continue;
+    seen.add(cur);
+    for (const dep of batchAfterList(cur)) stack.push(dep);
   }
   return false;
 }
@@ -31,8 +53,16 @@ function batchOrderLoops(id, after) {
 // Forgets the order of, and any order pointing at, a brief that has left the Batch, so putting
 // the brief back cannot bring back a choice that now makes a loop.
 function pruneBatchOrder() {
-  for (const [id, after] of batchStartsAfter) {
-    if (!selectedCampaignBriefIds.has(id) || !selectedCampaignBriefIds.has(after)) batchStartsAfter.delete(id);
+  for (const [id, raw] of Array.from(batchStartsAfter.entries())) {
+    if (!selectedCampaignBriefIds.has(id)) {
+      batchStartsAfter.delete(id);
+      continue;
+    }
+    const list = Array.isArray(raw) ? raw : [raw];
+    const kept = list.filter(dep => dep && dep !== id && selectedCampaignBriefIds.has(dep));
+    if (!kept.length) batchStartsAfter.delete(id);
+    else if (kept.length === 1 && !Array.isArray(raw)) batchStartsAfter.set(id, kept[0]);
+    else batchStartsAfter.set(id, kept);
   }
 }
 
@@ -206,7 +236,9 @@ async function launchSelectedCampaign() {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         brief_ids: briefIds,
-        depends_on: Object.fromEntries(briefIds.filter(batchAfter).map(id => [id, [batchAfter(id)]]))
+        depends_on: Object.fromEntries(
+          briefIds.map(id => [id, batchAfterList(id)]).filter(([, deps]) => deps.length > 0)
+        )
       })
     });
     if (!r) return;
@@ -334,6 +366,9 @@ function renderKanbanBoard() {
 
     const body = items.length
       ? items.map(c => {
+          if (col.key === 'plan' && c.kind === 'blueprint' && typeof renderKanbanBlueprintCard === 'function') {
+            return renderKanbanBlueprintCard(c);
+          }
           const pillCls = col.key === 'needs_you' ? 'warn' : col.key === 'in_progress' ? 'acc' : col.key === 'done' ? 'ok' : 'mut';
           const bar = col.key === 'in_progress' ? '<div class="spectrum-line"></div>' : '';
           const selectable = isSelectableBriefCard(c);
@@ -373,7 +408,13 @@ function renderKanbanBoard() {
             const tierShort = typeof getPddGuide === 'function' ? getPddGuide(tier).short : tier;
             const modeShort = typeof getWorkflowGuide === 'function' ? getWorkflowGuide(mode).short : mode;
             const decCount = Array.isArray(c.brief.locked_decisions) ? c.brief.locked_decisions.length : 0;
-            metaRow = `<div class="k-card-meta"><span class="pill acc">${esc(modeShort)} · ${esc(tierShort)}</span><span class="pill mut">${decCount} locked</span></div>`;
+            const wavePill = c.blueprint_link
+              ? `<span class="pill acc k-wave-pill">Wave ${esc(c.blueprint_link.wave)}${c.blueprint_link.ticket_key ? ` · ${esc(c.blueprint_link.ticket_key)}` : ''}</span>`
+              : '';
+            const extraDeps = isSelected && batchAfterList(c.id).length > 1
+              ? `<span class="k-batch-extra-deps">DAG: ${batchAfterList(c.id).map(d => `#${orderMap.get(d) || '?'}`).join(', ')}</span>`
+              : '';
+            metaRow = `<div class="k-card-meta">${wavePill}<span class="pill acc">${esc(modeShort)} · ${esc(tierShort)}</span><span class="pill mut">${decCount} locked</span>${extraDeps}</div>`;
           }
           const cardClasses = [
             'k-card',

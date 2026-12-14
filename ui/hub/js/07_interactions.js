@@ -51,6 +51,7 @@ async function pickRepoFolderNative() {
 
 $('toggle-add-repo').onclick = () => {
   syncDesktopUi();
+  if ($('new-project-form')) $('new-project-form').classList.remove('open');
   $('add-repo-form').classList.toggle('open');
   if ($('add-repo-form').classList.contains('open')) {
     if (isDesktopApp() && $('browse-repo-btn')) $('browse-repo-btn').focus();
@@ -64,6 +65,91 @@ $('add-repo-form').onsubmit = async e => {
   e.preventDefault();
   await registerRepoPath($('add-repo-path').value);
 };
+
+function setNewProjectError(msg) {
+  const errEl = $('new-project-error');
+  if (!errEl) return;
+  const text = String(msg || '').trim();
+  errEl.textContent = text;
+  errEl.classList.toggle('show', Boolean(text));
+}
+
+function resolveNewProjectTargetPath(parentPath, projectName) {
+  const cleanParent = String(parentPath || '').trim().replace(/[\\/]+$/, '');
+  const cleanName = String(projectName || '').trim();
+  if (!cleanParent) return cleanName;
+  if (!cleanName) return cleanParent;
+  const sep = cleanParent.includes('\\') && !cleanParent.includes('/') ? '\\' : '/';
+  const lowerParent = cleanParent.toLowerCase();
+  const suffix = (sep + cleanName).toLowerCase();
+  return lowerParent.endsWith(suffix) ? cleanParent : `${cleanParent}${sep}${cleanName}`;
+}
+
+if ($('toggle-new-project')) {
+  $('toggle-new-project').onclick = () => {
+    $('add-repo-form').classList.remove('open');
+    const form = $('new-project-form');
+    if (!form) return;
+    form.classList.toggle('open');
+    setNewProjectError('');
+    if (form.classList.contains('open') && $('new-project-name')) $('new-project-name').focus();
+  };
+}
+if ($('cancel-new-project')) {
+  $('cancel-new-project').onclick = () => {
+    setNewProjectError('');
+    if ($('new-project-form')) $('new-project-form').classList.remove('open');
+  };
+}
+if ($('new-project-form')) {
+  $('new-project-form').onsubmit = async e => {
+    e.preventDefault();
+    const rawName = $('new-project-name') ? $('new-project-name').value.trim() : '';
+    const rawPath = $('new-project-path') ? $('new-project-path').value.trim() : '';
+    if (!rawPath) {
+      setNewProjectError('Parent folder / path is required.');
+      return;
+    }
+    const targetPath = resolveNewProjectTargetPath(rawPath, rawName);
+    setNewProjectError('');
+    const submitBtn = $('submit-new-project');
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      const payload = rawName ? { path: targetPath, name: rawName } : { path: targetPath };
+      const r = await apiFetch('/api/repos/create', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      if (!r) return;
+      if (r.ok) {
+        const repo = await r.json();
+        if ($('new-project-name')) $('new-project-name').value = '';
+        if ($('new-project-path')) $('new-project-path').value = '';
+        setNewProjectError('');
+        $('new-project-form').classList.remove('open');
+        selectedRepoId = repo.id;
+        toast(`Created ${repo.name}`);
+        const reposResp = await apiFetch('/api/repos');
+        if (reposResp && reposResp.ok) {
+          repos = (await reposResp.json()).repos || [];
+          renderRepos();
+        }
+        await loadBoardCards();
+        setViewMode('repo');
+        await loadRepoState(repo.id, { forceTab: 'advisor' });
+      } else {
+        const msg = typeof extractApiErrorMessage === 'function'
+          ? extractApiErrorMessage(await r.text(), `Create project failed (HTTP ${r.status})`)
+          : ((await r.text()).trim() || `Create project failed (HTTP ${r.status})`);
+        setNewProjectError(msg);
+        toast(msg, 'err');
+      }
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  };
+}
 
 $('repo-list').addEventListener('click', async e => {
   const del = e.target.closest('[data-del-repo]');
@@ -253,6 +339,21 @@ $('chat-feed').addEventListener('click', async e => {
   if (dismissInt) {
     const cid = dismissInt.dataset.dismissInterview;
     await dismissInterviewFromAction(selectedRepoId, cid);
+    return;
+  }
+  const bpOpen = e.target.closest('[data-bp-open]');
+  if (bpOpen && typeof openBlueprintDrawer === 'function') {
+    await openBlueprintDrawer(selectedRepoId, bpOpen.dataset.bpOpen, bpOpen.dataset.bpTab || 'spec');
+    return;
+  }
+  const bpChal = e.target.closest('[data-bp-challenge]');
+  if (bpChal && typeof challengeBlueprintFromAction === 'function') {
+    await challengeBlueprintFromAction(selectedRepoId, bpChal.dataset.bpChallenge);
+    return;
+  }
+  const bpAddr = e.target.closest('[data-bp-address]');
+  if (bpAddr && typeof addressBlueprintFindingsFromAction === 'function') {
+    await addressBlueprintFindingsFromAction(selectedRepoId, bpAddr.dataset.bpAddress);
     return;
   }
   const review = e.target.closest('[data-review-brief]');

@@ -74,6 +74,7 @@ function renderAdvisorChat() {
   const prevDetailsOpen = Boolean($('live-advisor-msg')?.querySelector('details.tool-fold')?.open);
   const interviewsById = Object.fromEntries((repoSnap.interviews || []).map(c => [c.id, c]));
   const briefsById = Object.fromEntries((repoSnap.briefs || []).map(b => [b.id, b]));
+  const blueprintsById = Object.fromEntries((repoSnap.blueprints || []).map(b => [b.id, b]));
   const escalationsById = Object.fromEntries((repoSnap.escalations || []).map(e => [e.id, e]));
   const mechanicsById = Object.fromEntries((repoSnap.mechanic_runs || []).map(r => [r.id, r]));
   const msgs = repoSnap.messages || [];
@@ -81,17 +82,17 @@ function renderAdvisorChat() {
 
   let html = '';
   if (!msgs.length && !liveStream.text && !liveStream.steps.length) {
+    const chipsHtml = typeof renderAdvisorStarterChips === 'function' ? renderAdvisorStarterChips(repoSnap) : '';
     html = `<div class="empty-state">
       <h3>Advisor ready for ${esc(repoSnap.repo.name)}</h3>
-      <p>Describe what you want in plain English or paste a screenshot. For <strong>small tweaks</strong>, the Advisor dispatches its <strong>Mechanic</strong> to apply, verify, and safely merge in seconds (with 1-click Undo). For <strong>bigger features or visual iterations</strong>, it prepares a clear Brief Preview before launching your AI team.</p>
-      <div class="starter-chips">
-        <button type="button" class="starter-chip" data-starter-prompt="Quick tweak with Mechanic: ">Quick tweak (Mechanic)</button>
-        <button type="button" class="starter-chip" data-starter-prompt="Let's do a design &amp; UI iteration on ">Design / UI iteration</button>
-        <button type="button" class="starter-chip" data-starter-prompt="Help me plan a new feature: ">Plan a new feature</button>
-      </div>
+      <p>Describe what you want in plain English or paste a screenshot. For <strong>small tweaks</strong>, the Advisor dispatches its <strong>Mechanic</strong> to apply, verify, and safely merge in seconds (with 1-click Undo). For <strong>new projects or major features</strong>, start a <strong>Blueprint</strong> or Brief Preview before launching your AI team.</p>
+      ${chipsHtml}
     </div>`;
   } else {
     html = msgs.map((m, idx) => {
+      if (m.card_type === 'blueprint' && m.card_id && blueprintsById[m.card_id] && typeof renderBlueprintChatCard === 'function') {
+        return renderBlueprintChatCard(blueprintsById[m.card_id]);
+      }
       if (m.card_type === 'mechanic' && m.card_id && mechanicsById[m.card_id] && typeof renderMechanicCard === 'function') {
         return renderMechanicCard(mechanicsById[m.card_id]);
       }
