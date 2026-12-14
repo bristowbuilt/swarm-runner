@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::error::CoreError;
 
+/// Vault-only opt-in for direct `OpenAI` routing. Never inject this into agent processes.
+pub const OPENAI_ROUTING_KEY: &str = "SWARM_OPENAI_ROUTING_KEY";
+
 /// Canonical set of known provider API secret environment variable keys,
 /// ordered for standard display in secret summaries.
 pub const KNOWN_PROVIDER_SECRET_KEYS: &[&str] = &[

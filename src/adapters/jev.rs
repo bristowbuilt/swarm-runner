@@ -1,6 +1,8 @@
 //! Fail-open HTTP adapter client, key/config resolution, and env toggle for `TypeSafe` Jev
 //! (`POST https://openrouter.ai/api/alpha/decisions`).
 
+mod openai;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -275,8 +277,18 @@ impl JevDecisionClient {
         if parse_swarm_jev_env(std::env::var(SWARM_JEV_ENV).ok().as_deref()) == Some(false) {
             policy.enabled = false;
         }
+        if let Some(key) =
+            load_secret_env_map(hub_home).remove(crate::core::secrets::OPENAI_ROUTING_KEY)
+        {
+            openai::MODEL.clone_into(&mut policy.model);
+            return Self::with_endpoint(policy, Some(key), openai::ENDPOINT);
+        }
         let api_key = resolve_openrouter_api_key(hub_home);
         Self::new(policy, api_key)
+    }
+
+    pub(crate) fn configured(&self) -> bool {
+        self.policy.enabled && self.api_key.is_some()
     }
 
     pub fn policy(&self) -> &JevPolicy {
@@ -365,16 +377,21 @@ impl JevDecisionClient {
             questions,
         };
 
+        let direct = self.endpoint == openai::ENDPOINT;
         let request_fut = async {
-            let resp = client
-                .post(&self.endpoint)
-                .bearer_auth(api_key)
-                .header(
-                    "HTTP-Referer",
-                    "https://github.com/bristowbuilt/swarm-runner",
-                )
-                .header("X-Title", "swarm-runner")
-                .json(&payload)
+            let request = client.post(&self.endpoint).bearer_auth(api_key);
+            let request = if direct {
+                request.json(&openai::payload(&payload))
+            } else {
+                request
+                    .header(
+                        "HTTP-Referer",
+                        "https://github.com/bristowbuilt/swarm-runner",
+                    )
+                    .header("X-Title", "swarm-runner")
+                    .json(&payload)
+            };
+            let resp = request
                 .send()
                 .await
                 .map_err(|err| format!("request failed: {}", err.without_url()))?;
@@ -386,10 +403,17 @@ impl JevDecisionClient {
                 .map_err(|err| format!("response read failed: {}", err.without_url()))?;
 
             if !status.is_success() {
+                if direct {
+                    return Err(format!("OpenAI HTTP {}", status.as_u16()));
+                }
                 let snippet: String = body.chars().take(240).collect();
                 return Err(format!("HTTP {}: {}", status.as_u16(), snippet.trim()));
             }
-            Ok(body)
+            if direct {
+                openai::normalize(&body, &payload)
+            } else {
+                Ok(body)
+            }
         };
 
         tokio::time::timeout(timeout, request_fut)

@@ -22,7 +22,7 @@ use crate::adapters::git;
 use crate::adapters::github::GitHubClient;
 use crate::adapters::hub::{AdvisorStore, HubError, HubEvent, SwarmHub};
 use crate::adapters::integrations::{detect_github_origin, resolve_github_token_for_repo};
-use crate::adapters::jev::{JevDecisionClient, load_repo_jev_config, resolve_openrouter_api_key};
+use crate::adapters::jev::{JevDecisionClient, load_repo_jev_config};
 use crate::adapters::jigs::{CheckStatus, OwnershipFence, run_check_suite_with_fence};
 use crate::adapters::packs_loader::PacksLoader;
 use crate::adapters::platform::background_tokio_command;
@@ -273,15 +273,16 @@ async fn run_babysitter_loop_inner<E: TurnExecutor + 'static>(
         if !policy.enabled {
             return None;
         }
-        if resolve_openrouter_api_key(hub.hub_home()).is_none() {
+        let client = JevDecisionClient::from_hub_home(hub.hub_home(), policy);
+        if !client.configured() {
             tracing::warn!(
                 repo_id = %repo_id,
                 pr = key.pr_number(),
-                "Jev PR-comment triage disabled for babysitter loop: OPENROUTER_API_KEY not configured (falling back to deterministic rules)"
+                "Jev PR-comment triage disabled for babysitter loop: routing unavailable (falling back to deterministic rules)"
             );
             return None;
         }
-        Some(JevDecisionClient::from_hub_home(hub.hub_home(), policy))
+        Some(client)
     });
     let mut consecutive_failures = 0u32;
     loop {

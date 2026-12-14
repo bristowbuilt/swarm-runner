@@ -575,10 +575,12 @@ pub fn build_doctor_report(inputs: &HubDoctorInputs) -> HubDoctorReport {
                 Ok(CouncilPanelSelection::Ready { judges }) if judges.len() >= 2
             )
     });
-    let jev_configured = inputs
-        .secrets
-        .iter()
-        .any(|s| s.key == "OPENROUTER_API_KEY" && s.configured);
+    let jev_configured = inputs.secrets.iter().any(|s| {
+        matches!(
+            s.key.as_str(),
+            "OPENROUTER_API_KEY" | crate::core::secrets::OPENAI_ROUTING_KEY
+        ) && s.configured
+    });
     let github_secret_configured = inputs
         .secrets
         .iter()
@@ -743,7 +745,7 @@ mod tests {
                 .any(|s| s.contains("OPENROUTER_API_KEY"))
         );
 
-        let two_families = build_doctor_report(&HubDoctorInputs {
+        let mut inputs = HubDoctorInputs {
             hub_version: Some("0.2.0".to_owned()),
             discovered_providers: vec![
                 make_provider(ProviderId::Claude, "opus", true),
@@ -759,7 +761,10 @@ mod tests {
             github_integration_configured: true,
             target_repo_requested: true,
             target_repo_registered: true,
-        });
+        };
+        let two_families = build_doctor_report(&inputs);
+        inputs.secrets[0].key = crate::core::secrets::OPENAI_ROUTING_KEY.into();
+        assert!(build_doctor_report(&inputs).jev_configured);
         assert!(two_families.council_ready);
         assert!(two_families.jev_configured);
         assert!(two_families.github_ready);

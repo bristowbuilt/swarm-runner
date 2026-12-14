@@ -222,7 +222,8 @@ pub fn apply_env_map_tokio(
     excluded_keys: &[&str],
 ) {
     for (key, value) in vault {
-        if excluded_keys.contains(&key.as_str()) {
+        if key == crate::core::secrets::OPENAI_ROUTING_KEY || excluded_keys.contains(&key.as_str())
+        {
             continue;
         }
         let has_explicit_override = std::env::var(key).is_ok_and(|v| !v.trim().is_empty());
