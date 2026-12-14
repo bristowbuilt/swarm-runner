@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -36,8 +37,20 @@ pub struct InitializedProject {
 /// Safely initializes a brand-new greenfield git repository with `.gitignore`, `README.md`,
 /// `.swarm/advisor.md`, and an initial commit, rolling back any newly created directory on error.
 pub fn init_greenfield_project(
+    target_dir: &Path,
+    project_name: Option<&str>,
+) -> Result<InitializedProject, ProjectInitError> {
+    init_greenfield_project_with_git(target_dir, project_name, OsStr::new("git"))
+}
+
+/// Same as [`init_greenfield_project`], parameterized over `git_program` so tests can inject
+/// post-mkdir git failures deterministically; git spawn or non-zero exit failures return
+/// [`ProjectInitError::GitFailed`] after rolling back any newly created directory (never deleting
+/// pre-existing directories).
+pub fn init_greenfield_project_with_git(
     _target_dir: &Path,
     _project_name: Option<&str>,
+    _git_program: &OsStr,
 ) -> Result<InitializedProject, ProjectInitError> {
-    todo!("init_greenfield_project")
+    todo!("init_greenfield_project_with_git")
 }

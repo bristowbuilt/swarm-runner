@@ -2,11 +2,14 @@
 //! Blueprint Workshop Core Domain, SQLite Store, Project Init & Fresh `.swarm.toml` Reload.
 //!
 //! - INV-T1.1: `validate_blueprint_spec` & `validate_new_project_name` properties + edge rejections.
-//! - INV-T1.2: `render_blueprint_toml` determinism & `ProjectConfig` round-trip, markdown, synthesis.
+//! - INV-T1.2: `render_blueprint_toml` determinism, full `ProjectConfig` round-trip + escaping,
+//!   markdown rendering, and exact Wave-1 brief synthesis.
 //! - INV-T1.3: Blueprint state-machine guards across seeded proptest combinations.
 //! - INV-T1.4: Read-only ACP allowlist, `RepoLeversSummary` specs/greenfield, and prompt builders.
-//! - INV-T1.5: `init_greenfield_project` (happy path, reject non-empty/git, rollback) & Hub create.
-//! - INV-T1.6: `AdvisorStore` blueprint CRUD, challenges, atomic materialization across cold reopen.
+//! - INV-T1.5: `init_greenfield_project` (happy path, reject non-empty/git without clobbering,
+//!   post-mkdir git-failure rollback) & `SwarmHub::create_and_register_project`.
+//! - INV-T1.6: `AdvisorStore` blueprint CRUD, challenges, transactional materialization +
+//!   compound-fault rollback checks across SQLite cold reopen.
 //! - INV-T1.7: `broker_checks` fresh `.swarm.toml` reload after open + malformed-TOML fallback.
 
 #![allow(
@@ -20,6 +23,7 @@
 #[path = "pdd_t1_blueprints_fixtures.rs"]
 mod fixtures;
 
+use std::ffi::OsStr;
 use std::fs;
 use std::sync::Arc;
 
@@ -27,14 +31,16 @@ use proptest::prelude::*;
 use tempfile::TempDir;
 
 use fixtures::{
-    NoopExecutor, finding, git_out, init_plain_git_repo, link, runner, s, sample_spec, ticket,
-    valid_spec_strat,
+    NoopExecutor, check_toml_fields, finding, git_out, init_plain_git_repo, link, runner, s,
+    sample_spec, ticket, valid_spec_strat,
 };
 use swarm_runner::adapters::broker::SwarmBroker;
 use swarm_runner::adapters::config::{ModelsConfig, ProjectConfig};
 use swarm_runner::adapters::hub::{AdvisorStore, HubError, SwarmHub};
 use swarm_runner::adapters::jigs::CheckStatus;
-use swarm_runner::adapters::project_init::{ProjectInitError, init_greenfield_project};
+use swarm_runner::adapters::project_init::{
+    ProjectInitError, init_greenfield_project, init_greenfield_project_with_git,
+};
 use swarm_runner::core::advisor::{
     DiscoveredSpecLever, RepoLeversSummary, format_repo_levers_context,
     is_read_only_acp_tool_allowed as acp_ok,
@@ -50,7 +56,7 @@ use swarm_runner::core::blueprint_prompts::{
     format_architecture_challenger_prompt,
 };
 use swarm_runner::core::checks::FindingKind;
-use swarm_runner::core::types::{MemberName, RepoPosture};
+use swarm_runner::core::types::MemberName;
 
 #[test]
 fn inv_t1_1_blueprint_validation_and_project_name_properties() {
@@ -62,23 +68,52 @@ fn inv_t1_1_blueprint_validation_and_project_name_properties() {
         })
         .expect("proptest valid specs");
 
-    let mut cyc_l = sample_spec("cyclic-layers", BlueprintKind::Greenfield);
-    cyc_l.rules.allowed_edges = vec![[s("core"), s("adapters")], [s("adapters"), s("core")]];
-    assert!(validate_blueprint_spec(&cyc_l).is_err());
+    // Boundary acceptance: slug of exactly 48 characters is valid; 49 is rejected below.
+    let max_slug = sample_spec(&"a".repeat(48), BlueprintKind::Feature);
+    assert!(validate_blueprint_spec(&max_slug).is_ok());
 
-    let mut cyc_t = sample_spec("cyclic-tickets", BlueprintKind::Feature);
-    cyc_t.tickets[0].depends_on = vec![s("t2")];
-    cyc_t.tickets[1].depends_on = vec![s("t1")];
-    assert!(validate_blueprint_spec(&cyc_t).is_err());
+    let reject = |label: &str, mutate: fn(&mut swarm_runner::core::blueprint::BlueprintSpec)| {
+        let mut sp = sample_spec("valid-slug", BlueprintKind::Feature);
+        mutate(&mut sp);
+        assert!(validate_blueprint_spec(&sp).is_err(), "must reject {label}");
+    };
+    reject("empty title", |sp| sp.title = s("   "));
+    reject("empty problem", |sp| sp.problem.clear());
+    reject("empty architecture_overview", |sp| {
+        sp.architecture_overview.clear();
+    });
+    reject("empty verification_plan", |sp| sp.verification_plan.clear());
+    reject("empty ticket key", |sp| sp.tickets[0].key = s("  "));
+    reject("duplicate ticket key", |sp| sp.tickets[1].key = s("t1"));
+    reject("unknown layer in allowed_edges", |sp| {
+        sp.rules.allowed_edges.push([s("adapters"), s("ghost")]);
+    });
+    reject("unknown layer in forbidden_edges", |sp| {
+        sp.rules.forbidden_edges.push([s("ghost"), s("core")]);
+    });
+    reject("cyclic layers", |sp| {
+        sp.rules.allowed_edges = vec![[s("core"), s("adapters")], [s("adapters"), s("core")]];
+    });
+    reject("cyclic tickets", |sp| {
+        sp.tickets[0].depends_on = vec![s("t2")];
+        sp.tickets[1].depends_on = vec![s("t1")];
+    });
+    reject("backward wave dep", |sp| {
+        sp.tickets[0].depends_on = vec![s("t3")];
+    });
+    reject("unknown dep", |sp| {
+        sp.tickets[2].depends_on = vec![s("t99")]
+    });
+    reject("bad jig", |sp| sp.rules.jigs = vec![s("../escape")]);
+    reject("zero tickets", |sp| sp.tickets.clear());
+    reject(">16 tickets", |sp| {
+        sp.tickets = (1..=17)
+            .map(|i| ticket(&format!("t{i}"), 1, &format!("src/f{i}.rs"), &[]))
+            .collect();
+    });
+    reject("wave 0", |sp| sp.tickets[0].wave = 0);
 
-    let mut back_w = sample_spec("backward-wave", BlueprintKind::Feature);
-    back_w.tickets[0].depends_on = vec![s("t3")];
-    assert!(validate_blueprint_spec(&back_w).is_err());
-
-    let mut unk = sample_spec("unknown-dep", BlueprintKind::Feature);
-    unk.tickets[2].depends_on = vec![s("t99")];
-    assert!(validate_blueprint_spec(&unk).is_err());
-
+    // Same-wave overlapping owned_paths WITHOUT depends_on fails; WITH depends_on passes.
     let mut ov = sample_spec("overlap-wave", BlueprintKind::Feature);
     ov.tickets[0].owned_paths = vec![s("src/core/**")];
     ov.tickets[1].owned_paths = vec![s("src/core/ledger.rs")];
@@ -92,24 +127,6 @@ fn inv_t1_1_blueprint_validation_and_project_name_properties() {
         sp.slug = s(bad);
         assert!(validate_blueprint_spec(&sp).is_err(), "slug '{bad}'");
     }
-    let mut bad_jig = sample_spec("bad-jig", BlueprintKind::Feature);
-    bad_jig.rules.jigs = vec![s("../escape")];
-    assert!(validate_blueprint_spec(&bad_jig).is_err());
-
-    let mut no_tk = sample_spec("no-tk", BlueprintKind::Feature);
-    no_tk.tickets.clear();
-    assert!(validate_blueprint_spec(&no_tk).is_err());
-
-    let mut many = sample_spec("many", BlueprintKind::Feature);
-    many.tickets = (1..=17)
-        .map(|i| ticket(&format!("t{i}"), 1, &format!("src/f{i}.rs"), &[]))
-        .collect();
-    assert!(validate_blueprint_spec(&many).is_err());
-
-    let mut w0 = sample_spec("w0", BlueprintKind::Feature);
-    w0.tickets[0].wave = 0;
-    assert!(validate_blueprint_spec(&w0).is_err());
-
     for bad in ["", "   ", "..", "../foo", "a/b", r"a\b", ".hidden", "a\0b"] {
         assert!(validate_new_project_name(bad).is_err(), "name '{bad}'");
     }
@@ -123,22 +140,25 @@ fn inv_t1_2_render_toml_roundtrip_markdown_and_brief_synthesis() {
             prop_assert_eq!(&toml_out, &render_blueprint_toml(&sp));
             let cfg: ProjectConfig = toml::from_str(&toml_out)
                 .map_err(|e| TestCaseError::fail(format!("bad TOML:\n{toml_out}\n{e}")))?;
-            if sp.kind == BlueprintKind::Greenfield {
-                prop_assert_eq!(cfg.project.posture, RepoPosture::Greenfield);
-            }
-            prop_assert_eq!(cfg.project.proof_tier, sp.rules.proof_tier);
-            prop_assert_eq!(cfg.boundaries.layers.len(), sp.rules.layers.len());
-            prop_assert_eq!(cfg.blast_radius.max_file_lines, sp.rules.max_file_lines);
-            prop_assert_eq!(
-                cfg.blast_radius.max_files_per_worker,
-                sp.rules.max_files_per_worker
-            );
-            Ok(())
+            check_toml_fields(&sp, &cfg)
         })
         .expect("proptest render_blueprint_toml");
 
+    // Tricky characters (`"`, `\`, `\n`) must escape cleanly and still parse as valid TOML.
+    let mut tricky = sample_spec("escape-test", BlueprintKind::Feature);
+    tricky.title = s("Quote \"and\" \\backslash\nline2");
+    tricky.rules.layers[0].responsibility = s("Pure \"core\" \\path\nnotes");
+    tricky.rules.architecture = Some(s("cli-\"lib\"\\v1\nstrict"));
+    let tricky_toml = render_blueprint_toml(&tricky);
+    let parsed_tricky: ProjectConfig = toml::from_str(&tricky_toml).expect("parse escaped TOML");
+    assert_eq!(
+        parsed_tricky.project.architecture,
+        tricky.rules.architecture
+    );
+
     let sp = sample_spec("ledger-v1", BlueprintKind::Greenfield);
     let md = render_blueprint_markdown(&sp);
+    let toml_doc = render_blueprint_toml(&sp);
     for needle in [
         &sp.title,
         &sp.problem,
@@ -151,9 +171,14 @@ fn inv_t1_2_render_toml_roundtrip_markdown_and_brief_synthesis() {
     let plain = synthesize_blueprint_briefs(&sp, false);
     assert_eq!(emb.len(), sp.tickets.len());
     assert!(emb.windows(2).all(|w| w[0].wave <= w[1].wave));
-    assert!(emb[0].goal.contains(".swarm.toml"));
-    assert!(emb[0].goal.contains(".swarm/specs/ledger-v1.md"));
-    assert!(!plain[0].goal.contains("[boundaries]"));
+    assert!(emb[0].goal.contains(&toml_doc) && emb[0].goal.contains(&md));
+    assert!(!emb[1].goal.contains(&toml_doc) && !emb[1].goal.contains(&md));
+    assert!(!plain[0].goal.contains(&toml_doc));
+    for (b, tk) in emb.iter().zip(&sp.tickets) {
+        assert!(b.goal.contains(&tk.owned_paths[0]), "missing owned_path");
+        assert!(b.goal.contains(&sp.invariants[0]), "missing invariant");
+        assert!(b.goal.contains(&sp.contracts[0]), "missing contract");
+    }
     assert_eq!(emb[2].depends_on_keys, vec![s("t1")]);
 }
 
@@ -187,7 +212,6 @@ fn inv_t1_3_blueprint_state_machine_invariants() {
                 can_dismiss_blueprint(st),
                 matches!(st, Draft | Locked | Dismissed)
             );
-
             let rnd = mr.map(|(verdict, sevs)| BlueprintChallengeRound {
                 round: 1,
                 model: s("reviewer"),
@@ -209,17 +233,18 @@ fn inv_t1_3_blueprint_state_machine_invariants() {
 
 #[test]
 fn inv_t1_4_acp_allowlist_repo_levers_and_prompt_builders() {
-    let tools = [
+    for tool in [
         "propose_blueprint",
         "update_blueprint",
         "get_blueprint",
         "challenge_blueprint",
         "submit_blueprint_challenge",
-    ];
-    for tool in tools {
-        let p = format!("mcp_swarm_{tool}");
-        let rp = format!("Run mcp_swarm_{tool}");
-        let bad = format!("write_file {tool}");
+    ] {
+        let (p, rp, bad) = (
+            format!("mcp_swarm_{tool}"),
+            format!("Run mcp_swarm_{tool}"),
+            format!("write_file {tool}"),
+        );
         assert!(acp_ok(None, Some(tool)) && acp_ok(Some("other"), Some(&p)));
         assert!(acp_ok(Some("other"), Some(&rp)) && !acp_ok(Some("other"), Some(&bad)));
     }
@@ -272,13 +297,21 @@ fn inv_t1_5_project_init_and_hub_create_register() {
     for pat in [".swarm/runs/", ".swarm/mechanics/", ".swarm/advisor.db*"] {
         assert!(gi.contains(pat), ".gitignore missing {pat}");
     }
-    assert!(!git_out(&target, &["rev-parse", "HEAD"]).trim().is_empty());
+    assert_eq!(
+        git_out(&target, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
+        "main"
+    );
+    assert_eq!(
+        git_out(&target, &["log", "-1", "--pretty=%s"]).trim(),
+        "chore: initialize repository"
+    );
     assert!(
         git_out(&target, &["status", "--porcelain"])
             .trim()
             .is_empty()
     );
 
+    // Rejects non-empty directory without clobbering existing files.
     let ne = tmp.path().join("existing-files");
     fs::create_dir_all(&ne).expect("mkdir");
     fs::write(ne.join("keep.txt"), "precious").expect("write");
@@ -289,9 +322,20 @@ fn inv_t1_5_project_init_and_hub_create_register() {
         "precious"
     );
 
+    // Rejects existing git repo AND never deletes pre-existing repo contents.
     assert!(init_greenfield_project(&target, None).is_err());
-    let orphan = tmp.path().join("should-not-exist");
-    assert!(init_greenfield_project(&orphan, Some("../bad")).is_err() && !orphan.exists());
+    assert!(target.join(".git").exists() && target.join("README.md").is_file());
+
+    // Post-mkdir failure (missing git binary) rolls back newly created dir with zero orphan.
+    let orphan = tmp.path().join("rollback-after-mkdir");
+    let git_err = init_greenfield_project_with_git(
+        &orphan,
+        Some("rollback-after-mkdir"),
+        OsStr::new("git-does-not-exist-t1"),
+    )
+    .expect_err("must fail with missing git");
+    assert!(matches!(git_err, ProjectInitError::GitFailed(_)));
+    assert!(!orphan.exists(), "newly created dir must be rolled back");
 
     let hub = SwarmHub::open(tmp.path().join("hub-home"), Arc::new(NoopExecutor)).expect("hub");
     let hp = tmp.path().join("hub-created-app");
@@ -330,6 +374,23 @@ fn inv_t1_6_store_blueprint_crud_challenges_and_materialization_survive_reopen()
         assert_eq!((r1.challenges.len(), r1.challenges[0].round), (1, 1));
         assert_eq!((r2.challenges.len(), r2.challenges[1].round), (2, 2));
 
+        // Compound fault (a): materializing a Draft fails atomically with 0 links written.
+        let links = vec![
+            link(&bp.id, "brief-1", "t1", 1, &[]),
+            link(&bp.id, "brief-2", "t3", 2, &["brief-1"]),
+        ];
+        let files = vec![s(".swarm.toml"), s(".swarm/specs/store-spec.md")];
+        assert!(
+            st.record_blueprint_materialization(&bp.id, &links, &files)
+                .is_err()
+        );
+        assert_eq!(st.get_blueprint(&bp.id).expect("still draft").status, Draft);
+        assert!(
+            st.list_blueprint_brief_links(Some(&bp.id))
+                .expect("no links")
+                .is_empty()
+        );
+
         assert!(
             st.transition_blueprint_status(&bp.id, Locked, Draft)
                 .is_err()
@@ -340,11 +401,6 @@ fn inv_t1_6_store_blueprint_crud_challenges_and_materialization_survive_reopen()
         assert_eq!(lkd.status, Locked);
         assert!(st.update_blueprint_spec(&bp.id, &sp1).is_err());
 
-        let links = vec![
-            link(&bp.id, "brief-1", "t1", 1, &[]),
-            link(&bp.id, "brief-2", "t3", 2, &["brief-1"]),
-        ];
-        let files = vec![s(".swarm.toml"), s(".swarm/specs/store-spec.md")];
         let mat = st
             .record_blueprint_materialization(&bp.id, &links, &files)
             .expect("mat");
@@ -354,6 +410,13 @@ fn inv_t1_6_store_blueprint_crud_challenges_and_materialization_survive_reopen()
             (&links, &files)
         );
         assert!(st.dismiss_blueprint(&bp.id).is_err());
+
+        // Compound fault (b): second materialization on Materialized fails without duplicating links.
+        let extra = vec![link(&bp.id, "brief-3", "t4", 3, &[])];
+        assert!(
+            st.record_blueprint_materialization(&bp.id, &extra, &files)
+                .is_err()
+        );
 
         let b2 = st.create_blueprint(&sp1).expect("second");
         assert_eq!(st.dismiss_blueprint(&b2.id).expect("d1").status, Dismissed);
@@ -367,6 +430,7 @@ fn inv_t1_6_store_blueprint_crud_challenges_and_materialization_survive_reopen()
         (got.status, got.revision, got.challenges.len()),
         (Materialized, 2, 2)
     );
+    assert_eq!(got.materialized_links.len(), 2);
     assert_eq!(
         got.materialized_links[1].depends_on_brief_ids,
         vec![s("brief-1")]

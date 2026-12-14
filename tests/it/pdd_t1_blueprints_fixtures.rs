@@ -11,6 +11,7 @@ use std::process::Command;
 use proptest::prelude::*;
 use proptest::test_runner::{Config as ProptestConfig, RngSeed, TestRunner};
 
+use swarm_runner::adapters::config::ProjectConfig;
 use swarm_runner::adapters::drivers::{BoxTurnFuture, TurnExecutor, TurnOutcome, TurnRequest};
 use swarm_runner::core::blueprint::{
     BlueprintBriefLink, BlueprintKind, BlueprintLayer, BlueprintRulesDraft, BlueprintSpec,
@@ -195,4 +196,40 @@ pub(super) fn valid_spec_strat() -> impl Strategy<Value = BlueprintSpec> {
                 .collect();
             sp
         })
+}
+
+pub(super) fn check_toml_fields(
+    sp: &BlueprintSpec,
+    cfg: &ProjectConfig,
+) -> Result<(), TestCaseError> {
+    let expected_posture = if sp.kind == BlueprintKind::Greenfield {
+        RepoPosture::Greenfield
+    } else {
+        sp.rules.posture
+    };
+    prop_assert_eq!(cfg.project.posture, expected_posture);
+    prop_assert_eq!(cfg.project.proof_tier, sp.rules.proof_tier);
+    prop_assert_eq!(&cfg.project.domains, &sp.rules.domains);
+    prop_assert_eq!(&cfg.project.architecture, &sp.rules.architecture);
+    let parsed_jigs: Vec<&str> = cfg.project.jigs.iter().map(|j| j.kind.as_str()).collect();
+    let expected_jigs: Vec<&str> = sp.rules.jigs.iter().map(String::as_str).collect();
+    prop_assert_eq!(parsed_jigs, expected_jigs);
+    prop_assert_eq!(cfg.boundaries.layers.len(), sp.rules.layers.len());
+    for (got, want) in cfg.boundaries.layers.iter().zip(&sp.rules.layers) {
+        prop_assert_eq!(&got.name, &want.name);
+        prop_assert_eq!(&got.paths, &want.paths);
+        prop_assert_eq!(got.pure, want.pure);
+    }
+    prop_assert_eq!(&cfg.boundaries.allowed_edges, &sp.rules.allowed_edges);
+    prop_assert_eq!(&cfg.boundaries.forbidden_edges, &sp.rules.forbidden_edges);
+    prop_assert_eq!(
+        &cfg.boundaries.forbidden_core_imports,
+        &sp.rules.forbidden_core_imports
+    );
+    prop_assert_eq!(cfg.blast_radius.max_file_lines, sp.rules.max_file_lines);
+    prop_assert_eq!(
+        cfg.blast_radius.max_files_per_worker,
+        sp.rules.max_files_per_worker
+    );
+    Ok(())
 }
