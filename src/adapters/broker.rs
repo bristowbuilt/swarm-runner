@@ -434,6 +434,22 @@ impl SwarmBroker {
         Ok(store.get_meta(broker_merge::BASE_BRANCH_META_KEY)?)
     }
 
+    /// Stamps `meta["finished_at_utc"]` and `meta["run_outcome"]` (`completed`, `interrupted`,
+    /// `stopped`, or `failed`) when the swarm run terminates.
+    pub fn record_run_finished(&self, _outcome: &str) -> Result<(), BrokerError> {
+        Err(BrokerError::Core(CoreError::InvalidConfig(
+            "record_run_finished outline pending implementation".to_owned(),
+        )))
+    }
+
+    /// Increments the integer `meta["premature_parks"]` counter in `run.db` and returns the
+    /// updated total.
+    pub fn increment_premature_parks(&self) -> Result<u64, BrokerError> {
+        Err(BrokerError::Core(CoreError::InvalidConfig(
+            "increment_premature_parks outline pending implementation".to_owned(),
+        )))
+    }
+
     /// Returns commits in `base..head` that are not covered by any standing independent approval
     /// and were not created by the swarm merge queue.
     pub fn unapproved_commits_since_base(

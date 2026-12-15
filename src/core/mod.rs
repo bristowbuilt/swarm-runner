@@ -10,6 +10,7 @@ pub mod council;
 pub mod desktop;
 pub mod error;
 pub mod escalation;
+pub mod eval;
 pub mod formal;
 pub mod github;
 pub mod github_scope;
