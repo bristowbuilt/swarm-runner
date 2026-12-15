@@ -45,12 +45,23 @@ pub struct DiscoveredBenchLever {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DiscoveredSpecLever {
+    pub slug: String,
+    pub path: String,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct RepoLeversSummary {
     pub verify_packs: Vec<DiscoveredVerifyLever>,
     pub formal: Option<DiscoveredFormalLever>,
     pub benchmarks: Vec<DiscoveredBenchLever>,
     #[serde(default)]
     pub jigs: Vec<DiscoveredJigLever>,
+    #[serde(default)]
+    pub specs: Vec<DiscoveredSpecLever>,
+    #[serde(default)]
+    pub is_greenfield_empty: bool,
 }
 
 impl RepoLeversSummary {
@@ -59,6 +70,8 @@ impl RepoLeversSummary {
             && self.formal.is_none()
             && self.benchmarks.is_empty()
             && self.jigs.is_empty()
+            && self.specs.is_empty()
+            && !self.is_greenfield_empty
     }
 }
 
@@ -275,6 +288,7 @@ pub fn format_repo_levers_context(levers: &RepoLeversSummary) -> String {
             }
         }
     }
+    append_spec_and_greenfield_levers(&mut out, levers);
     out.push_str(
         "\n### Advisor Lever Guidance\n\
          - Surface matching existing levers to the user so prior verification, formal, and benchmark investments stay active across runs.\n\
@@ -283,6 +297,18 @@ pub fn format_repo_levers_context(levers: &RepoLeversSummary) -> String {
          - Set `benchmark_required: true` in `propose_swarm_brief` (or `update_swarm_brief`) on performance-critical briefs or work touching `.swarm/bench/`.\n",
     );
     out
+}
+
+fn append_spec_and_greenfield_levers(out: &mut String, levers: &RepoLeversSummary) {
+    if levers.is_greenfield_empty {
+        out.push_str("\n### Greenfield Repository\n- No source files yet (greenfield). Guide the owner through the Blueprint Workshop (`propose_blueprint`) first.\n");
+    }
+    if !levers.specs.is_empty() {
+        out.push_str("\n### Architecture Specs\n");
+        for s in &levers.specs {
+            let _ = writeln!(out, "- **{}** (`{}`, slug: `{}`)", s.title, s.path, s.slug);
+        }
+    }
 }
 
 fn push_inv(out: &mut Vec<String>, seen: &mut BTreeSet<String>, raw: &str) {

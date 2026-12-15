@@ -1,5 +1,7 @@
 pub mod advisor;
 pub mod benchmark;
+pub mod blueprint;
+pub mod blueprint_prompts;
 pub mod board;
 pub mod campaign;
 pub mod check_cache;

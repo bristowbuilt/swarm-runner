@@ -1,5 +1,7 @@
 #[path = "advisor_mcp_batch.rs"]
 mod advisor_mcp_batch;
+#[path = "advisor_mcp_blueprints.rs"]
+mod advisor_mcp_blueprints;
 #[path = "advisor_mcp_escalations.rs"]
 mod advisor_mcp_escalations;
 #[path = "advisor_mcp_github.rs"]
@@ -26,6 +28,8 @@ use crate::adapters::impact::run_impact_scan;
 use crate::adapters::mcp::{JsonRpcError, JsonRpcRequest, JsonRpcResponse};
 use crate::core::advisor::{InterviewOption, InterviewQuestion};
 use crate::core::types::{MemberName, ProofTier, Seq};
+
+pub use advisor_mcp_blueprints::{challenger_mcp_handler, challenger_tool_definitions};
 
 pub async fn advisor_mcp_handler<E: TurnExecutor + 'static>(
     State(hub): State<Arc<SwarmHub<E>>>,
@@ -123,6 +127,9 @@ async fn handle_advisor_tool_call<E: TurnExecutor + 'static>(
         }
         "linear_list_issues" | "linear_get_issue" | "linear_list_cycles" => {
             advisor_mcp_linear::dispatch_linear_tool(hub, repo_id, name, &args).await
+        }
+        "propose_blueprint" | "update_blueprint" | "get_blueprint" | "challenge_blueprint" => {
+            advisor_mcp_blueprints::handle_blueprint_tool(hub, repo_id, name, &args)
         }
         other => Err(HubError::InvalidPath(format!(
             "unknown advisor tool '{other}'"
@@ -333,9 +340,13 @@ fn tool_dismiss_card<E: TurnExecutor + 'static>(
             let brief = hub.dismiss_brief(repo_id, card_id)?;
             (brief.id, serde_json::to_value(brief.status)?)
         }
+        "blueprint" => {
+            let bp = hub.dismiss_blueprint(repo_id, card_id)?;
+            (bp.id, serde_json::to_value(bp.status)?)
+        }
         other => {
             return Err(HubError::InvalidPath(format!(
-                "invalid card_type '{other}'; expected 'interview' or 'brief'"
+                "invalid card_type '{other}'; expected 'interview', 'brief', or 'blueprint'"
             )));
         }
     };
@@ -593,7 +604,8 @@ pub fn advisor_tool_definitions() -> Value {
     ]));
     let with_mech = advisor_mcp_mechanic::append_mechanic_tool_definitions(base);
     let with_gh = advisor_mcp_github::append_github_tool_definitions(with_mech);
-    advisor_mcp_linear::append_linear_tool_definitions(with_gh)
+    let with_lin = advisor_mcp_linear::append_linear_tool_definitions(with_gh);
+    advisor_mcp_blueprints::append_blueprint_tool_definitions(with_lin)
 }
 
 fn impact_scan_tool_definition() -> Value {

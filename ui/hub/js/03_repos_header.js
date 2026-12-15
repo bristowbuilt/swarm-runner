@@ -9,18 +9,20 @@ function stageLabel(att) {
   if (s === 'needs_human') return 'Waiting on @human';
   if (s === 'needs_interview') return 'Answer interview';
   if (s === 'brief_ready') return 'Brief ready to launch';
+  if (s === 'blueprint_draft') return 'Blueprint draft';
   if (s === 'planning') return 'Sizing swarm…';
   if (s === 'spec') return 'Spec & review…';
   if (s === 'building') return 'Building…';
   if (s === 'reviewing') return 'Opus reviewing…';
   if (s === 'ready') return 'Ready · latest run done';
+  if (att && (att.pending_blueprints || 0) > 0) return 'Blueprint workshop';
   if (att && att.advisor_busy) return 'Advisor thinking…';
   return 'Idle';
 }
 
 function bucketFor(att) {
   const s = (att && att.stage) || 'idle';
-  if (s === 'interrupted' || s === 'paused' || s === 'needs_signoff' || s === 'needs_human' || s === 'needs_interview' || s === 'brief_ready') return 'need';
+  if (s === 'interrupted' || s === 'paused' || s === 'needs_signoff' || s === 'needs_human' || s === 'needs_interview' || s === 'brief_ready' || s === 'blueprint_draft') return 'need';
   if (att && att.active_run_id) return 'run';
   return 'idle';
 }
@@ -168,10 +170,10 @@ function renderHeader() {
     advBadge.style.display = 'inline-flex';
     advBadge.className = 'pill acc';
     advBadge.textContent = 'streaming';
-  } else if ((att.pending_interviews || 0) + (att.pending_briefs || 0) > 0) {
+  } else if ((att.pending_interviews || 0) + (att.pending_briefs || 0) + (att.pending_blueprints || 0) > 0) {
     advBadge.style.display = 'inline-flex';
     advBadge.className = 'pill warn';
-    advBadge.textContent = att.pending_interviews ? 'interview' : 'brief';
+    advBadge.textContent = att.pending_interviews ? 'interview' : att.pending_briefs ? 'brief' : 'blueprint';
   } else {
     advBadge.style.display = 'none';
   }

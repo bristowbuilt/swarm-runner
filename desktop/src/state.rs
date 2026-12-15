@@ -192,6 +192,8 @@ impl DesktopRuntimeState {
             | HubEvent::InterviewCardUpdated { .. }
             | HubEvent::BriefCreated { .. }
             | HubEvent::BriefUpdated { .. }
+            | HubEvent::BlueprintCreated { .. }
+            | HubEvent::BlueprintUpdated { .. }
             | HubEvent::EscalationCreated { .. }
             | HubEvent::EscalationUpdated { .. } => WsUpdate {
                 notification: None,
@@ -201,6 +203,7 @@ impl DesktopRuntimeState {
             | HubEvent::AdvisorActivity { .. }
             | HubEvent::AdvisorTextDelta { .. }
             | HubEvent::AdvisorTurnState { .. }
+            | HubEvent::BlueprintChallengeState { .. }
             | HubEvent::MemoryUpdated { .. }
             | HubEvent::SettingsUpdated
             | HubEvent::SystemUpdateProgress { .. } => WsUpdate {
@@ -363,6 +366,7 @@ mod tests {
                 active_escalations: Vec::new(),
                 pending_interviews: 0,
                 pending_briefs: 0,
+                pending_blueprints: 0,
                 stage: stage.to_owned(),
                 advisor_busy: false,
             },
@@ -382,6 +386,8 @@ mod tests {
             target_tab: "overview".to_owned(),
             run_id: run.map(ToOwned::to_owned),
             brief: None,
+            blueprint: None,
+            blueprint_link: None,
             interview: None,
             escalation: None,
             timestamp_utc: ts.to_owned(),

@@ -68,6 +68,10 @@ $('kanban-grid').addEventListener('click', async e => {
     await openPlanInterviewDrawer(repoId, cardId);
     return;
   }
+  if (col === 'plan' && kind === 'blueprint' && cardId && typeof openBlueprintDrawer === 'function') {
+    await openBlueprintDrawer(repoId, cardId, 'spec');
+    return;
+  }
   const targetTab = card.dataset.bcardTab || 'overview';
   const runId = card.dataset.bcardRun || null;
   setViewMode('repo');

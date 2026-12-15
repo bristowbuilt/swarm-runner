@@ -8,6 +8,7 @@ use crate::adapters::drivers::TurnExecutor;
 use crate::adapters::platform::{
     background_std_command, win_compat::strip_verbatim_disk_prefix, write_file_atomic,
 };
+use crate::adapters::project_init::{ProjectInitError, init_greenfield_project};
 use crate::core::advisor::{
     DEFAULT_ADVISOR_MEMORY, DEFAULT_USER_MEMORY, MAX_ADVISOR_MEMORY_LINES, MAX_USER_MEMORY_LINES,
     derive_repo_id, validate_memory_update,
@@ -22,6 +23,14 @@ use super::types::{
 
 impl<E: TurnExecutor + 'static> SwarmHub<E> {
     pub fn register_repo(&self, path: &Path) -> Result<RegisteredRepo, HubError> {
+        self.register_repo_with_name(path, None)
+    }
+
+    pub(crate) fn register_repo_with_name(
+        &self,
+        path: &Path,
+        name_override: Option<&str>,
+    ) -> Result<RegisteredRepo, HubError> {
         if !path.is_dir() {
             return Err(HubError::InvalidPath(format!(
                 "'{}' is not an existing directory",
@@ -31,9 +40,17 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         let canonical = crate::adapters::platform::canonicalize(path)?;
         let path_str = canonical.to_string_lossy().into_owned();
         let id = derive_repo_id(&path_str);
-        let name = canonical
-            .file_name()
-            .map_or_else(|| id.clone(), |n| n.to_string_lossy().into_owned());
+        let name = name_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map_or_else(
+                || {
+                    canonical
+                        .file_name()
+                        .map_or_else(|| id.clone(), |n| n.to_string_lossy().into_owned())
+                },
+                ToOwned::to_owned,
+            );
 
         // Initialize `.swarm/advisor.md` and `.swarm/advisor.db` on registration.
         let swarm_dir = canonical.join(".swarm");
@@ -66,6 +83,23 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         }
         self.emit(HubEvent::ReposUpdated);
         Ok(entry)
+    }
+
+    /// Initializes a brand-new greenfield git project at `target_dir` and registers it in the Hub.
+    pub fn create_and_register_project(
+        &self,
+        target_dir: &Path,
+        name: Option<&str>,
+    ) -> Result<RegisteredRepo, HubError> {
+        let initialized = init_greenfield_project(target_dir, name).map_err(|err| match err {
+            ProjectInitError::InvalidName(_)
+            | ProjectInitError::DirectoryNotEmpty(_)
+            | ProjectInitError::AlreadyGitRepo(_)
+            | ProjectInitError::NotADirectory(_) => HubError::InvalidPath(err.to_string()),
+            ProjectInitError::Io(io_err) => HubError::Io(io_err),
+            ProjectInitError::GitFailed(msg) => HubError::Io(std::io::Error::other(msg)),
+        })?;
+        self.register_repo_with_name(&initialized.path, Some(&initialized.name))
     }
 
     pub fn remove_repo(&self, repo_id: &str) -> Result<(), HubError> {
@@ -237,6 +271,8 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         let messages = store.list_messages(200)?;
         let interviews = store.list_interview_cards()?;
         let briefs = store.list_brief_proposals()?;
+        let blueprints = store.list_blueprints()?;
+        let blueprint_links = store.list_blueprint_brief_links(None)?;
         let escalations = store.list_escalations()?;
         let mut runs = store.list_run_records()?;
         merge_discovered_disk_runs(Path::new(&repo.path), &mut runs);
@@ -244,17 +280,23 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
         let repo_memory = self.read_repo_memory(repo_id)?;
         let user_memory = self.read_user_memory()?;
         let attention = self.repo_attention(repo_id);
+        let canonical_repo = crate::adapters::platform::canonicalize(Path::new(&repo.path))
+            .unwrap_or_else(|_| PathBuf::from(&repo.path));
+        let is_greenfield_empty = super::advisor::detect_is_greenfield_empty(&canonical_repo);
         Ok(RepoSnapshot {
             repo,
             attention,
             messages,
             interviews,
             briefs,
+            blueprints,
+            blueprint_links,
             escalations,
             runs,
             mechanic_runs,
             repo_memory,
             user_memory,
+            is_greenfield_empty,
         })
     }
 }
@@ -356,5 +398,43 @@ mod tests {
         let persisted: Vec<RegisteredRepo> =
             serde_json::from_str(&fs::read_to_string(&repos_path).expect("read")).expect("parse");
         assert_eq!(persisted, loaded);
+    }
+
+    #[test]
+    fn repo_snapshot_reports_is_greenfield_empty_only_without_source_files() {
+        use crate::adapters::drivers::{BoxTurnFuture, TurnExecutor, TurnOutcome, TurnRequest};
+        use std::sync::Arc;
+
+        #[derive(Debug, Default)]
+        struct NoopExec;
+        impl TurnExecutor for NoopExec {
+            fn execute_turn(&self, _req: TurnRequest) -> BoxTurnFuture<'_> {
+                Box::pin(async {
+                    Ok(TurnOutcome {
+                        session_id: None,
+                        final_text: String::new(),
+                        quota_exhausted: false,
+                    })
+                })
+            }
+        }
+
+        let tmp = TempDir::new().expect("tempdir");
+        let repo_dir = tmp.path().join("greenfield-repo");
+        fs::create_dir_all(&repo_dir).expect("mkdir");
+        fs::write(repo_dir.join("README.md"), "# demo\n").expect("readme");
+        fs::write(repo_dir.join(".gitignore"), "target/\n").expect("gitignore");
+
+        let hub = SwarmHub::open(tmp.path().join("hub"), Arc::new(NoopExec)).expect("open hub");
+        let reg = hub.register_repo(&repo_dir).expect("register");
+
+        let empty_snap = hub.repo_snapshot(&reg.id).expect("snapshot empty");
+        assert!(empty_snap.is_greenfield_empty);
+
+        fs::create_dir_all(repo_dir.join("src")).expect("mkdir src");
+        fs::write(repo_dir.join("src/main.rs"), "fn main() {}\n").expect("write main.rs");
+
+        let non_empty_snap = hub.repo_snapshot(&reg.id).expect("snapshot non-empty");
+        assert!(!non_empty_snap.is_greenfield_empty);
     }
 }

@@ -90,6 +90,7 @@ Commands (each has `--help`):
 
 | Command | What it does |
 | --- | --- |
+| `init` | Safely initialize a day-0 greenfield git repository (`.gitignore`, `README.md`, `.swarm/advisor.md`) and optionally `--register` it with the Hub |
 | `ui` | Start the Hub (default port 7742) |
 | `stop` | Ask a running local Hub to shut down cleanly (default port 7742) |
 | `run` | Start one run from the terminal (with optional `--open-pr` and PR babysitting) |
@@ -124,11 +125,23 @@ Commands (each has `--help`):
      TypeSafe Jev (`typesafe/jev-1.14`) for fast (~300 ms, ~$0.0003/run) brief routing,
      verification-lever selection, PDD fault-matrix checks, and PR-comment triage. It fails open
      cleanly to deterministic Rust rules if omitted or unreachable.
-3. **Add a repository.** Click **+ Add** and point to a local git checkout.
-4. **Plan and launch.** Talk to the repository's **Advisor** to propose briefs, then launch a
-   single brief or a multi-ticket batch (2 to 16 tickets with optional dependency order).
-   For a small change (at most eight files) the Advisor can send a **Mechanic** instead of a full
-   run; it works in its own worktree, runs checks, merges, and can be undone from the Hub.
+3. **Add or create a repository.** Click **+ Add** to point to an existing local git checkout, or
+   click **+ New** to safely scaffold and register a brand-new greenfield project (creating an
+   initial commit, `.gitignore`, `README.md`, and `.swarm/advisor.md`).
+4. **Architect with Blueprints, plan, and launch.**
+   - Talk to the repository's **Advisor** (or click the **Blueprint** starter chip on greenfield
+     projects) to draft a structured **Blueprint** covering layers, contracts, invariants,
+     `.swarm.toml` boundary rules, and Wave-sequenced Batch tickets.
+   - Open the 4-tab **Blueprint Drawer** (**Spec**, **Rules (`.swarm.toml`)**, **Challenge
+     Report**, **Batch Plan**) to edit specs, run an **Independent Adversarial Challenge** (driven
+     by the configured `reviewer` role model with zero Advisor chat history), ask the Advisor to
+     address findings, **Lock** the Blueprint, and **Materialize** it into Wave-linked Batch briefs
+     (writing `.swarm.toml` and `.swarm/specs/<slug>.md` on clean local repos, or embedding them
+     into Wave 1's brief automatically when `pr_per_swarm` is enabled or the tree is dirty).
+   - Click **Stage Wave N in Batch** to pre-select an entire Wave on the Kanban Board with its
+     intra-wave `depends_on` DAG already wired, or launch any single brief or custom 2–16 ticket
+     batch. For small changes (at most eight files) the Advisor can dispatch a **Mechanic** in its
+     own worktree with 1-click Undo.
 5. **Monitor, review, and ship.**
    - Watch each run's live board, diff, activity, **Council Scorecard**, and **Jev Routing
      Receipts** cards in the verification panel.
@@ -190,11 +203,12 @@ fix/rebase rounds, and reports ready-to-merge or escalates cleanly on blockers.
 ### Day-to-day CLI checks
 
 ```sh
-swarm-runner doctor --target /path/to/repo --json       # verify toolchain, providers, and models.toml
-swarm-runner check --target /path/to/repo               # run native static checks + configured jigs
+swarm-runner init ~/projects/my-app --name my-app --register --json   # initialize & register a greenfield repo
+swarm-runner doctor --target /path/to/repo --json                     # verify toolchain, providers, and models.toml
+swarm-runner check --target /path/to/repo                             # run native static checks + configured jigs
 swarm-runner status --run-dir /path/to/repo/.swarm/runs/<id>
 swarm-runner resume --run-dir /path/to/repo/.swarm/runs/<id>
-swarm-runner gc --target /path/to/repo                  # inspect leftover worktrees/branches
+swarm-runner gc --target /path/to/repo                                # inspect leftover worktrees/branches
 ```
 
 ## MCP guide (`swarm-runner hub-mcp`)
@@ -251,14 +265,15 @@ Ask your agent to run `setup_playbook` (or say *"set up swarm-runner"*):
 4. It applies role and 2-judge council model assignments (`set_models`) and registers your
    repository (`hub_repos(action: "register")`).
 
-### Available MCP tools (8 compact, flat-schema tools)
+### Available MCP tools (9 compact, flat-schema tools)
 
-All 8 tools use flat JSON schemas (no `$ref`, `oneOf`, `anyOf`, or `allOf`) so every model family
+All 9 tools use flat JSON schemas (no `$ref`, `oneOf`, `anyOf`, or `allOf`) so every model family
 and MCP client parses them reliably:
 
 | Tool | Actions |
 | --- | --- |
-| `hub_repos` | `list`, `register`, `remove`, `state`, `diff` |
+| `hub_repos` | `list`, `register`, `create`, `remove`, `state`, `diff` |
+| `hub_blueprints` | `create`, `list`, `get`, `update`, `challenge`, `address_findings`, `lock`, `materialize`, `dismiss` |
 | `hub_providers` | `doctor`, `discover`, `login`, `test`, `get_models`, `set_models`, `list_secrets`, `import_secret` |
 | `hub_launch` | `launch_swarm`, `launch_batch`, `create_brief`, `revise_brief` (supports `proof_tier`, `council`, `no_council`, `no_jev`, `benchmark`, `workflow_mode`) |
 | `hub_swarm` | `status`, `board`, `steer`, `stop`, `council_summary`, `jev_receipts` |

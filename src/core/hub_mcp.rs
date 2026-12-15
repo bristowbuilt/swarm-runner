@@ -3,6 +3,9 @@
 //!
 //! Strictly 100% pure: zero filesystem, subprocess, network, async runtime, or adapter imports.
 
+#[path = "hub_mcp_blueprints.rs"]
+mod hub_mcp_blueprints;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -107,19 +110,19 @@ pub fn hub_mcp_instructions() -> String {
         "Autonomous Swarm Runner Hub MCP server ({HUB_MCP_PROTOCOL_VERSION}). \
          For onboarding or readiness checks, run the `{SETUP_PLAYBOOK_PROMPT_NAME}` prompt or call \
          `hub_providers(action: \"doctor\")` first. \
-         Available tools (8): `hub_repos`, `hub_providers`, `hub_launch`, `hub_swarm`, \
-         `hub_escalations`, `hub_pr_babysit`, `hub_impact`, and `hub_memory`. \
+         Available tools (9): `hub_repos`, `hub_providers`, `hub_launch`, `hub_swarm`, \
+         `hub_escalations`, `hub_pr_babysit`, `hub_impact`, `hub_memory`, and `hub_blueprints`. \
          Use `hub_providers(action: \"import_secret\")` with `env_var` or `file_path` so raw \
-         secrets never enter prompts or transcripts, and use `hub_launch` / `hub_swarm` / \
-         `hub_escalations` directly without UI click gates."
+         secrets never enter prompts or transcripts, and use `hub_blueprints` / `hub_launch` / \
+         `hub_swarm` / `hub_escalations` directly without UI click gates."
     )
 }
 
-/// Returns the compact 8-tool autonomous MCP surface with strictly flat JSON schemas.
+/// Returns the compact 9-tool autonomous MCP surface with strictly flat JSON schemas.
 #[must_use]
 pub fn hub_mcp_tool_definitions() -> Vec<Value> {
     vec![
-        tool_hub_repos(),
+        hub_mcp_blueprints::tool_hub_repos(),
         tool_hub_providers(),
         tool_hub_launch(),
         tool_hub_swarm(),
@@ -127,24 +130,8 @@ pub fn hub_mcp_tool_definitions() -> Vec<Value> {
         tool_hub_pr_babysit(),
         tool_hub_impact(),
         tool_hub_memory(),
+        hub_mcp_blueprints::tool_hub_blueprints(),
     ]
-}
-
-fn tool_hub_repos() -> Value {
-    tool_def(
-        "hub_repos",
-        "List, register, remove, inspect state, or view git diff for repositories in the local Swarm Runner Hub.",
-        &json!({
-            "type": "object",
-            "properties": {
-                "action": { "type": "string", "enum": ["list", "register", "remove", "state", "diff"], "description": "Repository operation to execute." },
-                "repo_id": { "type": "string", "description": "Registered repository ID (optional if default --repo or repo_path is provided)." },
-                "repo_path": { "type": "string", "description": "Local filesystem path of the repository (required for register, optional resolver for other actions)." }
-            },
-            "required": ["action"],
-            "additionalProperties": false
-        }),
-    )
 }
 
 fn tool_hub_providers() -> Value {
@@ -670,7 +657,7 @@ mod tests {
     #[test]
     fn all_tool_schemas_are_strictly_flat() {
         let tools = hub_mcp_tool_definitions();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 9);
         for tool in tools {
             assert!(validate_flat_mcp_schema(&tool["inputSchema"]).is_ok());
         }

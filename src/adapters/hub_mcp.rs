@@ -1,6 +1,9 @@
 //! Autonomous model-agnostic stdio MCP (`2024-11-05`) server proxying the local Swarm Runner Hub
 //! REST API for external orchestrators (Hermes, Claude Code, Codex, custom MCP clients).
 
+#[path = "hub_mcp_blueprints.rs"]
+mod hub_mcp_blueprints;
+
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -212,47 +215,8 @@ impl HubMcpServer {
             "hub_pr_babysit" => self.tool_pr_babysit(action, args).await,
             "hub_impact" => self.tool_impact(action, args).await,
             "hub_memory" => self.tool_memory(action, args).await,
+            "hub_blueprints" => self.tool_blueprints(action, args).await,
             _ => ToolOutcome::err(format!("unknown tool '{name}'")),
-        }
-    }
-
-    async fn tool_repos(&self, action: &str, args: &Value) -> ToolOutcome {
-        match action {
-            "list" => self.proxy_result(self.req_json(Method::GET, "/api/repos", None).await),
-            "register" => {
-                let Some(path) = opt_str(args, "repo_path").or(self.default_repo.as_deref()) else {
-                    return ToolOutcome::err("hub_repos(register) requires `repo_path`");
-                };
-                self.proxy_result(
-                    self.req_json(Method::POST, "/api/repos", Some(&json!({ "path": path })))
-                        .await,
-                )
-            }
-            "remove" => {
-                let repo_id = match self.resolve_repo_id(args).await {
-                    Ok(id) => id,
-                    Err(e) => return ToolOutcome::err(e),
-                };
-                let path = format!("/api/repos/{}", encode_seg(&repo_id));
-                self.proxy_result(self.req_json(Method::DELETE, &path, None).await)
-            }
-            "state" => {
-                let repo_id = match self.resolve_repo_id(args).await {
-                    Ok(id) => id,
-                    Err(e) => return ToolOutcome::err(e),
-                };
-                let path = format!("/api/repos/{}/state", encode_seg(&repo_id));
-                self.proxy_result(self.req_json(Method::GET, &path, None).await)
-            }
-            "diff" => {
-                let repo_id = match self.resolve_repo_id(args).await {
-                    Ok(id) => id,
-                    Err(e) => return ToolOutcome::err(e),
-                };
-                let path = format!("/api/repos/{}/diff", encode_seg(&repo_id));
-                self.proxy_result(self.req_json(Method::GET, &path, None).await)
-            }
-            other => ToolOutcome::err(format!("unknown hub_repos action '{other}'")),
         }
     }
 

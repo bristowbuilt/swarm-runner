@@ -1,3 +1,5 @@
+#[path = "hub_web_blueprints.rs"]
+mod hub_web_blueprints;
 #[path = "hub_web_escalations.rs"]
 mod hub_web_escalations;
 #[path = "hub_web_mechanic.rs"]
@@ -147,19 +149,27 @@ pub fn build_hub_router_with_updater<E: TurnExecutor + 'static>(
         .route("/api/update-check", get(get_update_check))
         .with_state(updater);
     spawn_startup_babysit_resume(&hub);
-    main_router
-        .merge(build_escalation_router(Arc::clone(&hub)))
-        .merge(hub_web_mechanic::build_mechanic_router(Arc::clone(&hub)))
-        .merge(build_integrations_router(Arc::clone(&hub)))
-        .merge(hub_github::build_github_router(Arc::clone(&hub)))
-        .merge(hub_pr_babysit::build_pr_babysit_router(Arc::clone(&hub)))
-        .merge(hub_linear::build_linear_router(Arc::clone(&hub)))
-        .merge(hub_system::build_system_router(Arc::clone(&hub)))
+    merge_feature_routers(main_router, &hub)
         .merge(update_rt)
         .layer(middleware::from_fn_with_state(
             hub,
             remote_auth_and_host_guard::<E>,
         ))
+}
+
+fn merge_feature_routers<E: TurnExecutor + 'static>(
+    router: Router,
+    hub: &Arc<SwarmHub<E>>,
+) -> Router {
+    router
+        .merge(build_escalation_router(Arc::clone(hub)))
+        .merge(hub_web_mechanic::build_mechanic_router(Arc::clone(hub)))
+        .merge(hub_web_blueprints::build_blueprints_router(Arc::clone(hub)))
+        .merge(build_integrations_router(Arc::clone(hub)))
+        .merge(hub_github::build_github_router(Arc::clone(hub)))
+        .merge(hub_pr_babysit::build_pr_babysit_router(Arc::clone(hub)))
+        .merge(hub_linear::build_linear_router(Arc::clone(hub)))
+        .merge(hub_system::build_system_router(Arc::clone(hub)))
 }
 
 fn spawn_startup_babysit_resume<E: TurnExecutor + 'static>(hub: &Arc<SwarmHub<E>>) {
@@ -284,6 +294,9 @@ fn is_scoped_mcp_route(method: &Method, path: &str) -> bool {
         segs.next(),
     ) {
         (Some("advisor-mcp"), Some(repo), None, None, None) => repo != "." && repo != "..",
+        (Some("challenger-mcp"), Some(repo), Some(bp), None, None) => {
+            repo != "." && repo != ".." && bp != "." && bp != ".."
+        }
         (Some("runs"), Some(repo), Some(run), Some("mcp"), None) => {
             repo != "." && repo != ".." && run != "." && run != ".."
         }
@@ -542,9 +555,11 @@ fn hub_err_response(err: &HubError) -> Response {
         | HubError::CardNotFound(_)
         | HubError::BriefNotFound(_)
         | HubError::AttachmentNotFound(_)
-        | HubError::EscalationNotFound(_) => StatusCode::NOT_FOUND,
+        | HubError::EscalationNotFound(_)
+        | HubError::BlueprintNotFound(_) => StatusCode::NOT_FOUND,
         HubError::SwarmAlreadyActive(_)
         | HubError::AdvisorBusy(_)
+        | HubError::BlueprintBusy(_)
         | HubError::SelfUpdateConflict(_)
         | HubError::BatchAddConflict(_) => StatusCode::CONFLICT,
         HubError::Core(_)

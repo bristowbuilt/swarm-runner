@@ -1,5 +1,8 @@
 //! Read-only discovery of repository verification, formal, benchmark, and jig levers under `.swarm/`.
 
+#[path = "levers_specs.rs"]
+mod levers_specs;
+pub(in crate::adapters::hub) use levers_specs::detect_is_greenfield_empty;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -17,25 +20,21 @@ const MAX_SKILL_BYTES: u64 = 64 * 1024;
 /// `.swarm/bench/*/SKILL.md`, and `.swarm/jigs/*/prompt-hints.md` levers inside `repo_root`,
 /// capping every file read to 64 KiB.
 pub(crate) fn discover_repo_levers(repo_root: &Path) -> RepoLeversSummary {
-    let Ok(canonical_repo) = canonicalize(repo_root) else {
+    let Some(canonical_repo) = canonicalize(repo_root).ok().filter(|p| p.is_dir()) else {
         return RepoLeversSummary::default();
     };
-    if !canonical_repo.is_dir() {
-        return RepoLeversSummary::default();
-    }
-    let Some(swarm_dir) = contained_canonical(&canonical_repo, &canonical_repo.join(".swarm"))
+    let Some(swarm_dir) =
+        contained_canonical(&canonical_repo, &canonical_repo.join(".swarm")).filter(|p| p.is_dir())
     else {
         return RepoLeversSummary::default();
     };
-    if !swarm_dir.is_dir() {
-        return RepoLeversSummary::default();
-    }
-
     RepoLeversSummary {
         verify_packs: discover_verify_levers(&canonical_repo, &swarm_dir),
         formal: discover_formal_lever(&canonical_repo, &swarm_dir),
         benchmarks: discover_bench_levers(&canonical_repo, &swarm_dir),
         jigs: discover_jig_levers(&canonical_repo, &swarm_dir),
+        specs: levers_specs::discover_spec_levers(&canonical_repo, &swarm_dir),
+        is_greenfield_empty: levers_specs::detect_is_greenfield_empty(&canonical_repo),
     }
 }
 

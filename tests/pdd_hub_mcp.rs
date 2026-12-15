@@ -213,8 +213,8 @@ fn inv_c5_1_eight_compact_tools_with_strictly_flat_schemas() {
     );
     assert_eq!(
         tools.len(),
-        8,
-        "expected exactly 8 autonomous Hub MCP tools"
+        9,
+        "expected exactly 9 autonomous Hub MCP tools"
     );
 
     let names: BTreeSet<&str> = tools
@@ -230,6 +230,7 @@ fn inv_c5_1_eight_compact_tools_with_strictly_flat_schemas() {
         "hub_pr_babysit",
         "hub_impact",
         "hub_memory",
+        "hub_blueprints",
     ]);
     assert_eq!(names, expected, "tool roster mismatch");
 

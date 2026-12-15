@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::adapters::broker::{BrokerError, SwarmBroker};
 use crate::adapters::check_jobs::{CheckJobClaim, CheckJobError, CheckJobGuard};
+use crate::adapters::config::{ProjectConfig, load_or_detect_project_config};
 use crate::adapters::git;
 use crate::adapters::jigs::{
     CHECK_TIMED_OUT_EXIT, CheckStatus, CheckSuiteReport, JigExecutionPlan, JigStepReport,
@@ -64,6 +65,7 @@ type PlannedJigTuple = (
 #[derive(Clone, Copy)]
 struct JigPlanInput<'a> {
     target_dir: &'a Path,
+    project_config: &'a ProjectConfig,
     mode: CheckMode,
     force: bool,
     static_phase: &'a StaticCheckPhase,
@@ -78,6 +80,7 @@ struct JigPlanInput<'a> {
 pub(crate) struct CheckPlan {
     pub(crate) effective_member: MemberName,
     target_dir: PathBuf,
+    project_config: ProjectConfig,
     eff_base: Option<String>,
     effective_jig_base: Option<String>,
     commit: Option<String>,
@@ -462,7 +465,7 @@ impl SwarmBroker {
 
         let executed_jigs = match &plan.jig_phase {
             JigPhasePlan::Execute(jp) => run_planned_jigs(
-                self.project_config(),
+                &plan.project_config,
                 self.packs(),
                 plan.eff_base.as_deref(),
                 plan.mode,
@@ -566,6 +569,34 @@ impl SwarmBroker {
         );
     }
 
+    fn load_fresh_project_config(&self, target_dir: &Path) -> ProjectConfig {
+        let base = self.project_config();
+        let has_config_file = |dir: &Path| {
+            dir.join(".swarm.toml").is_file() || dir.join(".swarm/project.toml").is_file()
+        };
+        let config_dir = if has_config_file(target_dir) {
+            target_dir
+        } else if target_dir != self.repo_root() && has_config_file(self.repo_root()) {
+            self.repo_root()
+        } else {
+            target_dir
+        };
+        match load_or_detect_project_config(config_dir) {
+            Ok(mut fresh) => {
+                fresh.cache = base.cache.clone();
+                fresh
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target_dir = %config_dir.display(),
+                    error = %err,
+                    "failed to reload .swarm.toml fresh; falling back to broker startup config"
+                );
+                base.clone()
+            }
+        }
+    }
+
     fn resolve_check_plan(
         &self,
         actor: &MemberName,
@@ -609,11 +640,12 @@ impl SwarmBroker {
         // whatever mode it was asked for.
         let credited = if run_jigs { mode } else { CheckMode::Fast };
         let on_repo_root = target_dir == self.repo_root();
+        let project_config = self.load_fresh_project_config(&target_dir);
 
         // Native static checks, ownership fences, and locked-spec verification ALWAYS run live.
         let static_phase = run_static_check_phase(
             &target_dir,
-            self.project_config(),
+            &project_config,
             eff_base.as_deref(),
             &specs,
             OwnershipFence {
@@ -635,6 +667,7 @@ impl SwarmBroker {
         } else {
             self.plan_execute_jigs(JigPlanInput {
                 target_dir: &target_dir,
+                project_config: &project_config,
                 mode,
                 force,
                 static_phase: &static_phase,
@@ -650,6 +683,7 @@ impl SwarmBroker {
         Ok(CheckPlan {
             effective_member,
             target_dir,
+            project_config,
             eff_base,
             effective_jig_base,
             commit,
@@ -694,7 +728,7 @@ impl SwarmBroker {
 
         let mut jp = prepare_jig_execution_plan(
             input.target_dir,
-            self.project_config(),
+            input.project_config,
             self.packs(),
             static_diff.as_deref(),
             input.force,
@@ -732,7 +766,7 @@ impl SwarmBroker {
             if let Some(docs_files) = docs_diff {
                 jp = prepare_jig_execution_plan(
                     input.target_dir,
-                    self.project_config(),
+                    input.project_config,
                     self.packs(),
                     Some(docs_files.as_slice()),
                     false,

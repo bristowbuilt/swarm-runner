@@ -41,6 +41,7 @@ mod bind;
 mod check;
 pub mod gc;
 pub mod hub_mcp;
+pub mod init;
 pub mod pr_babysit;
 pub mod stop;
 use crate::core::types::{MemberName, ProofTier, RoleId, Seq, WorkflowMode};
@@ -264,6 +265,8 @@ pub enum Commands {
         #[arg(long, default_value_t = 180)]
         watchdog_secs: u64,
     },
+    /// Safely initialize a brand-new greenfield git repository (and optionally register it in the Hub).
+    Init(init::InitArgs),
     /// Report `swarm/*` branches, run worktrees and directories left under `.swarm/runs`.
     ///
     /// A report only: it changes nothing. Each item says whether it looks safe to remove and why;
@@ -434,6 +437,7 @@ pub async fn run_cli(cli: Cli) -> ExitCode {
         Commands::Stop(args) => stop::cmd_stop(&args).await,
         Commands::PrBabysit(args) => pr_babysit::cmd_pr_babysit(&args).await,
         Commands::HubMcp { hub_url, repo } => hub_mcp::run_hub_mcp_cli(hub_url, repo).await,
+        Commands::Init(args) => init::cmd_init(&args),
         Commands::Gc(args) => gc::cmd_gc(&args),
     }
 }

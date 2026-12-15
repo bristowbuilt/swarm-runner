@@ -37,6 +37,7 @@ const FEATURE_LIST = [
   { num: '04', id: '04-formal-verifier-and-tlc', fn: verify04FormalVerifierAndTlc },
   { num: '05', id: '05-board-and-hub-ui', fn: verify05BoardAndHubUi },
   { num: '06', id: '06-benchmarks-advisor-and-perf', fn: verify06BenchmarksAdvisorAndPerf },
+  { num: '07', id: '07-blueprint-workshop', fn: verify07BlueprintWorkshop },
 ];
 
 const INV_A7_FORBIDDEN = ['http://', 'https://', '@import', 'cdn.'];
@@ -49,7 +50,7 @@ Usage:
   ctl seed   [--state-dir <dir>]
   ctl doctor [--state-dir <dir>]
   ctl status [--state-dir <dir>]
-  ctl verify <01..06|slug|all> [--state-dir <dir>] [--evidence-dir <dir>]
+  ctl verify <01..07|slug|all> [--state-dir <dir>] [--evidence-dir <dir>]
   ctl down   [--state-dir <dir>]
   ctl help
 
@@ -61,6 +62,7 @@ Targets for verify:
   04 | 04-formal-verifier-and-tlc
   05 | 05-board-and-hub-ui
   06 | 06-benchmarks-advisor-and-perf
+  07 | 07-blueprint-workshop
 
 Environment overrides:
   SWARM_RUNNER_BIN           Prebuilt swarm-runner binary path
@@ -3297,6 +3299,239 @@ async function verify06BenchmarksAdvisorAndPerf(state, seed, evDir) {
   };
 }
 
+function runHubMcpBatch(binary, hubUrl, frames) {
+  const res = spawnSync(binary, ['hub-mcp', '--hub-url', hubUrl], {
+    input: frames.map((f) => JSON.stringify(f)).join('\n') + '\n',
+    encoding: 'utf8',
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  if (res.error) throw new Error(`hub-mcp failed: ${res.error.message}`);
+  const lines = String(res.stdout || '').split('\n').map((l) => l.trim()).filter(Boolean);
+  const parsed = lines.map((l) => {
+    try { return JSON.parse(l); } catch { return { raw: l }; }
+  });
+  return { status: res.status, stderr: res.stderr || '', responses: parsed };
+}
+
+function parseHubMcpToolPayload(resp) {
+  if (!resp || !resp.result) return { isError: true, data: null };
+  const isError = Boolean(resp.result.isError);
+  const txt = resp.result.content && resp.result.content[0] ? resp.result.content[0].text : '';
+  let data = resp.result.structuredContent !== undefined ? resp.result.structuredContent : null;
+  if (data === null && txt) {
+    try { data = JSON.parse(txt); } catch { data = { text: txt }; }
+  }
+  return { isError, data };
+}
+
+async function verify07BlueprintWorkshop(state, _seed, evidenceDir) {
+  const outDir = path.join(evidenceDir, '07-blueprint-workshop');
+  fs.mkdirSync(outDir, { recursive: true });
+  const checks = [];
+  const record = (name, ok, detail) => checks.push({ name, ok: Boolean(ok), detail });
+
+  const f07Root = path.join(state.stateDir, `f07-blueprint-${Date.now()}`);
+  fs.mkdirSync(f07Root, { recursive: true });
+  const createdRepoIds = [];
+
+  try {
+    // 1. CLI `swarm-runner init` creates valid day-0 git repo and rejects non-empty dir.
+    const cliRepo = path.join(f07Root, 'cli-greenfield');
+    const initOkRes = runSync(state.binary, ['init', cliRepo, '--name', 'cli-greenfield', '--json'], { cwd: f07Root });
+    let initJson = null;
+    try { initJson = JSON.parse(initOkRes.stdout); } catch {}
+    const initProj = initJson && (initJson.project || initJson);
+    const hasGitFiles = fs.existsSync(path.join(cliRepo, '.git'))
+      && fs.existsSync(path.join(cliRepo, '.gitignore'))
+      && fs.existsSync(path.join(cliRepo, 'README.md'))
+      && fs.existsSync(path.join(cliRepo, '.swarm/advisor.md'));
+    const headSha = hasGitFiles ? git(cliRepo, ['rev-parse', 'HEAD']) : '';
+    const initDupRes = runSync(state.binary, ['init', cliRepo, '--name', 'cli-greenfield', '--json'], { cwd: f07Root });
+    record(
+      'cli_init_greenfield_and_reject_non_empty',
+      initOkRes.status === 0 && Boolean(initProj && initProj.name === 'cli-greenfield') && hasGitFiles && headSha.length >= 7 && initDupRes.status !== 0,
+      `exit=${initOkRes.status} head=${headSha.slice(0, 8)} dupExit=${initDupRes.status}`
+    );
+
+    // 2. Live Hub `POST /api/repos/create` creates & registers a project, rejects non-empty path (400).
+    const hubRepoDir = path.join(f07Root, 'hub-workshop-app');
+    const createRes = await fetchJson(`${state.hubUrl}/api/repos/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: hubRepoDir, name: 'hub-workshop-app' }),
+    });
+    const hubRepoId = createRes.json && createRes.json.id ? createRes.json.id : '';
+    if (hubRepoId) createdRepoIds.push(hubRepoId);
+    const dupCreateRes = await fetchJson(`${state.hubUrl}/api/repos/create`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: hubRepoDir, name: 'hub-workshop-app' }),
+    });
+    record(
+      'hub_api_repos_create_and_reject_non_empty',
+      createRes.status === 201 && Boolean(hubRepoId) && dupCreateRes.status === 400,
+      `createStatus=${createRes.status} repoId=${hubRepoId} dupStatus=${dupCreateRes.status}`
+    );
+
+    // 3. `hub-mcp` stdio: 9 flat-schema tools including `hub_repos(create)` and `hub_blueprints`,
+    //    plus create -> get -> lock(force) -> materialize(apply_to_disk, commit_bootstrap).
+    const bpSpec = {
+      title: 'Workshop Ledger',
+      slug: 'workshop-ledger',
+      kind: 'greenfield',
+      summary: 'Deterministic double-entry ledger built from Blueprint Workshop',
+      problem: 'Need clean day-0 architecture rules and wave-sequenced briefs',
+      goals: ['Pure core domain', 'Atomic SQLite persistence'],
+      non_goals: ['Multi-currency FX'],
+      architecture_overview: 'Pure core module behind thin adapters layer',
+      contracts: ['POST /entries returns balanced receipt'],
+      invariants: ['Debits equal credits on every committed entry'],
+      verification_plan: 'Property tests + SQLite crash-reopen tests',
+      rules: {
+        posture: 'greenfield',
+        proof_tier: 'standard',
+        domains: ['cli-devtools'],
+        architecture: 'cli-library',
+        jigs: ['rust'],
+        layers: [
+          { name: 'core', paths: ['src/core/**'], pure: true, responsibility: 'Pure ledger math' },
+          { name: 'adapters', paths: ['src/adapters/**'], pure: false, responsibility: 'SQLite & CLI' },
+        ],
+        allowed_edges: [['adapters', 'core']],
+        forbidden_edges: [['core', 'adapters']],
+        forbidden_core_imports: ['std::fs', 'tokio'],
+        max_file_lines: 500,
+        max_files_per_worker: 12,
+      },
+      tickets: [
+        {
+          key: 't1', wave: 1, title: 'Core Ledger Math', goal: 'Implement pure ledger postings',
+          owned_paths: ['src/core/**'], depends_on: [], locked_decisions: ['Integer cents only'],
+          proof_tier: 'standard', workflow_mode: 'standard',
+        },
+        {
+          key: 't2', wave: 1, title: 'SQLite Store', goal: 'Persist entries atomically',
+          owned_paths: ['src/adapters/store.rs'], depends_on: ['t1'], locked_decisions: ['WAL mode'],
+          proof_tier: 'standard', workflow_mode: 'standard',
+        },
+      ],
+    };
+
+    const mcpInitAndCreate = runHubMcpBatch(state.binary, state.hubUrl, [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: {} },
+      { jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} },
+      {
+        jsonrpc: '2.0', id: 3, method: 'tools/call',
+        params: {
+          name: 'hub_blueprints',
+          arguments: { action: 'create', repo_id: hubRepoId, spec_json: JSON.stringify(bpSpec) },
+        },
+      },
+    ]);
+    const listResp = mcpInitAndCreate.responses.find((r) => r.id === 2);
+    const tools = (listResp && listResp.result && Array.isArray(listResp.result.tools)) ? listResp.result.tools : [];
+    const schemaStr = JSON.stringify(tools);
+    const flatClean = !/"\$ref"|"oneOf"|"anyOf"|"allOf"/.test(schemaStr);
+    const reposTool = tools.find((t) => t.name === 'hub_repos');
+    const bpTool = tools.find((t) => t.name === 'hub_blueprints');
+    const reposHasCreate = Boolean(
+      reposTool && reposTool.inputSchema && reposTool.inputSchema.properties
+      && reposTool.inputSchema.properties.action && Array.isArray(reposTool.inputSchema.properties.action.enum)
+      && reposTool.inputSchema.properties.action.enum.includes('create')
+    );
+    record(
+      'hub_mcp_nine_flat_tools_with_blueprints',
+      mcpInitAndCreate.status === 0 && tools.length === 9 && flatClean && reposHasCreate && Boolean(bpTool),
+      `tools=${tools.length} flatClean=${flatClean} reposCreate=${reposHasCreate} hasBlueprints=${Boolean(bpTool)}`
+    );
+
+    const createBpOut = parseHubMcpToolPayload(mcpInitAndCreate.responses.find((r) => r.id === 3));
+    const bpId = createBpOut.data && createBpOut.data.id ? createBpOut.data.id : '';
+    const mcpLifecycle = bpId ? runHubMcpBatch(state.binary, state.hubUrl, [
+      { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'hub_blueprints', arguments: { action: 'get', repo_id: hubRepoId, blueprint_id: bpId } } },
+      { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'hub_blueprints', arguments: { action: 'lock', repo_id: hubRepoId, blueprint_id: bpId, force: true } } },
+      { jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'hub_blueprints', arguments: { action: 'materialize', repo_id: hubRepoId, blueprint_id: bpId, apply_to_disk: true, commit_bootstrap: true } } },
+    ]) : { status: 1, responses: [] };
+    const getOut = parseHubMcpToolPayload(mcpLifecycle.responses.find((r) => r.id === 10));
+    const lockOut = parseHubMcpToolPayload(mcpLifecycle.responses.find((r) => r.id === 11));
+    const matOut = parseHubMcpToolPayload(mcpLifecycle.responses.find((r) => r.id === 12));
+    record(
+      'hub_mcp_blueprint_create_get_lock_materialize',
+      Boolean(bpId) && !createBpOut.isError && !getOut.isError && !lockOut.isError && !matOut.isError
+        && lockOut.data && lockOut.data.status === 'locked'
+        && matOut.data && matOut.data.blueprint && matOut.data.blueprint.status === 'materialized',
+      `bpId=${bpId} lockStatus=${lockOut.data && lockOut.data.status} matLinks=${matOut.data && Array.isArray(matOut.data.links) ? matOut.data.links.length : 0}`
+    );
+
+    // 4. Materialized bootstrap files on disk + clean git commit + Wave-linked Kanban board cards.
+    const tomlOnDisk = fs.existsSync(path.join(hubRepoDir, '.swarm.toml'));
+    const specOnDisk = fs.existsSync(path.join(hubRepoDir, '.swarm/specs/workshop-ledger.md'));
+    const gitPorcelain = git(hubRepoDir, ['status', '--porcelain']);
+    const lastSubject = git(hubRepoDir, ['log', '-1', '--pretty=%s']);
+    const boardRes = await fetchJson(`${state.hubUrl}/api/board`);
+    const cards = (boardRes.json && Array.isArray(boardRes.json.cards)) ? boardRes.json.cards : [];
+    const linkedCards = cards.filter((c) => c.repo_id === hubRepoId && c.kind === 'brief' && c.blueprint_link && c.blueprint_link.blueprint_id === bpId);
+    const t2Card = linkedCards.find((c) => c.blueprint_link.ticket_key === 't2');
+    const t1Card = linkedCards.find((c) => c.blueprint_link.ticket_key === 't1');
+    const depResolved = Boolean(t1Card && t2Card && Array.isArray(t2Card.blueprint_link.depends_on_brief_ids) && t2Card.blueprint_link.depends_on_brief_ids.includes(t1Card.id));
+    record(
+      'materialized_files_commit_and_linked_board_cards',
+      tomlOnDisk && specOnDisk && gitPorcelain === '' && lastSubject.includes('workshop-ledger') && linkedCards.length === 2 && depResolved,
+      `toml=${tomlOnDisk} spec=${specOnDisk} clean=${gitPorcelain === ''} linked=${linkedCards.length} depResolved=${depResolved}`
+    );
+
+    // 5. Live Hub `GET /` has Blueprint Drawer, + New form, JS hooks, zero unexpanded placeholders, and INV-A7 clean.
+    const hubHtmlRes = await fetchJson(`${state.hubUrl}/`);
+    const html = hubHtmlRes.text || '';
+    const htmlLower = html.toLowerCase();
+    const invA7Ok = INV_A7_FORBIDDEN.every((tok) => !htmlLower.includes(tok))
+      && !htmlLower.includes('<link rel="stylesheet"')
+      && !htmlLower.includes('<script src=');
+    const requiredHooks = [
+      '+ New',
+      'id="new-project-form"',
+      'id="blueprint-drawer"',
+      'renderBlueprintChatCard',
+      'renderKanbanBlueprintCard',
+      'openBlueprintDrawer',
+      'stageBlueprintWave',
+    ];
+    const missingHooks = requiredHooks.filter((h) => !html.includes(h));
+    const hasPlaceholder = /\{\{[A-Z0-9_.-]+\}\}/.test(html);
+    record(
+      'live_hub_ui_blueprint_hooks_and_inv_a7',
+      hubHtmlRes.status === 200 && missingHooks.length === 0 && !hasPlaceholder && invA7Ok,
+      `status=${hubHtmlRes.status} missingHooks=${missingHooks.join(',') || 'none'} invA7=${invA7Ok}`
+    );
+  } finally {
+    for (const rid of createdRepoIds) {
+      try {
+        await fetch(`${state.hubUrl}/api/repos/${encodeURIComponent(rid)}`, { method: 'DELETE' });
+      } catch {}
+    }
+    fs.rmSync(f07Root, { recursive: true, force: true });
+  }
+
+  const passed = checks.every((c) => c.ok);
+  writeFileEnsure(
+    path.join(outDir, 'blueprint-workshop-proof.json'),
+    JSON.stringify({
+      feature: '07-blueprint-workshop',
+      passed,
+      checksCount: checks.length,
+      checks,
+    }, null, 2) + '\n'
+  );
+  return {
+    id: '07-blueprint-workshop',
+    passed,
+    checks: checks.length,
+    detail: passed
+      ? `All ${checks.length} Blueprint Workshop CLI init, Hub create, hub-mcp lifecycle, materialization, and INV-A7 UI checks passed`
+      : `Failed: ${checks.filter((c) => !c.ok).map((c) => c.name).join(', ')}`,
+  };
+}
+
 async function cmdVerify(targetRaw, stateDir, evidenceDir) {
   const absStateDir = path.resolve(stateDir);
   const absEvDir = path.resolve(evidenceDir);
@@ -3312,7 +3547,7 @@ async function cmdVerify(targetRaw, stateDir, evidenceDir) {
   } else {
     const match = FEATURE_LIST.find((f) => f.num === target || f.id === target);
     if (!match) {
-      throw new Error(`Unknown verify target '${target}'. Expected 'all', 01..06, or feature slug.`);
+      throw new Error(`Unknown verify target '${target}'. Expected 'all', 01..07, or feature slug.`);
     }
     selected = [match];
   }
