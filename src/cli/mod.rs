@@ -1353,6 +1353,7 @@ pub fn launch_overrides_from_cli(
             benchmark,
             council,
             no_council,
+            no_spec_council,
             no_jev,
             ..
         } => {
@@ -1375,6 +1376,7 @@ pub fn launch_overrides_from_cli(
                 proof_tier: parsed_tier,
                 benchmark: (*benchmark).then_some(true),
                 council: parsed_council,
+                spec_council: (*no_spec_council).then_some(false),
                 no_jev: *no_jev,
                 ..crate::core::jev::LaunchOverrides::default()
             })

@@ -608,7 +608,11 @@ pub fn build_member_system_prompt(broker: &SwarmBroker, name: &MemberName, role:
     let proof_tier = broker.get_proof_tier().unwrap_or(cfg.project.proof_tier);
     let workflow_mode = broker.get_workflow_mode().unwrap_or_default();
     let is_council_judge = crate::core::council::is_council_judge_identity(name.as_str());
-    let persona = if is_council_judge {
+    let is_spec_challenger = crate::core::council::is_spec_challenger_name(name.as_str());
+    let is_blind_reviewer = is_council_judge || is_spec_challenger;
+    let persona = if is_spec_challenger {
+        packs.load_spec_challenger_persona(repo)
+    } else if is_council_judge {
         packs.load_council_judge_persona(repo)
     } else {
         packs.load_role_persona(repo, role)
@@ -618,12 +622,12 @@ pub fn build_member_system_prompt(broker: &SwarmBroker, name: &MemberName, role:
         &cfg.project.domains,
         cfg.project.architecture.as_deref(),
     );
-    let principles = if is_council_judge {
+    let principles = if is_blind_reviewer {
         Vec::new()
     } else {
         packs.load_principles_for_role(repo, role, workflow_mode, proof_tier)
     };
-    let jigs = if is_council_judge {
+    let jigs = if is_blind_reviewer {
         Vec::new()
     } else {
         packs.load_jig_hints(repo, &cfg.project.jigs)

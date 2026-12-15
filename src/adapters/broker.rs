@@ -994,31 +994,52 @@ impl SwarmBroker {
         role: RoleId,
         ticket: Option<&str>,
     ) -> Result<String, BrokerError> {
-        if role == RoleId::Reviewer && ticket.is_none() {
-            let prior_reviewer_model = {
+        if role == RoleId::Reviewer {
+            let (prior_reviewer_model, spec_author_model) = {
                 let guard = self.lock_store()?;
                 let members = guard.list_members()?;
                 let mut ticket_rev_model: Option<String> = None;
                 let mut any_rev_model: Option<String> = None;
+                let mut same_ticket_author_model: Option<String> = None;
+                let mut any_author_model: Option<String> = None;
                 for m in members.iter().rev() {
-                    if m.role != RoleId::Reviewer {
-                        continue;
-                    }
-                    if any_rev_model.is_none() {
-                        any_rev_model = Some(m.model.clone());
-                    }
-                    if ticket_rev_model.is_none()
-                        && guard
-                            .get_meta(&format!("ticket:{}", m.name.as_str()))?
-                            .is_some()
+                    if m.role == RoleId::Reviewer
+                        && !crate::core::council::is_council_judge_identity(m.name.as_str())
+                        && !crate::core::council::is_spec_challenger_name(m.name.as_str())
                     {
-                        ticket_rev_model = Some(m.model.clone());
-                        break;
+                        if any_rev_model.is_none() {
+                            any_rev_model = Some(m.model.clone());
+                        }
+                        if ticket_rev_model.is_none()
+                            && guard
+                                .get_meta(&format!("ticket:{}", m.name.as_str()))?
+                                .is_some()
+                        {
+                            ticket_rev_model = Some(m.model.clone());
+                        }
+                    } else if m.role == RoleId::SpecAuthor {
+                        if any_author_model.is_none() {
+                            any_author_model = Some(m.model.clone());
+                        }
+                        if let Some(tid) = ticket
+                            && same_ticket_author_model.is_none()
+                            && guard
+                                .get_meta(&format!("ticket:{}", m.name.as_str()))?
+                                .as_deref()
+                                == Some(tid)
+                        {
+                            same_ticket_author_model = Some(m.model.clone());
+                        }
                     }
                 }
-                ticket_rev_model.or(any_rev_model)
+                (
+                    ticket_rev_model.or(any_rev_model),
+                    same_ticket_author_model.or(any_author_model),
+                )
             };
-            if let Some(ticket_model) = prior_reviewer_model
+
+            if ticket.is_none()
+                && let Some(ticket_model) = prior_reviewer_model
                 && let Ok(selection) = crate::core::providers::select_whole_run_reviewer(
                     &self.models_config,
                     &ticket_model,
@@ -1026,6 +1047,22 @@ impl SwarmBroker {
                 )
             {
                 return Ok(selection.target.model);
+            }
+
+            if let Some(author_model) = spec_author_model {
+                let author_default = self.models_config.resolve(RoleId::SpecAuthor);
+                let author_target = self
+                    .models_config
+                    .configured_target(&author_default, &author_model)
+                    .cloned()
+                    .unwrap_or(author_default);
+                if let Ok(selection) = crate::core::providers::select_spec_reviewer(
+                    &self.models_config,
+                    &author_target,
+                    None,
+                ) {
+                    return Ok(selection.target.model);
+                }
             }
         }
         Ok(self.models_config.resolve(role).model)
@@ -1778,6 +1815,18 @@ impl SwarmBroker {
         actor: &MemberName,
         spec_id: &str,
     ) -> Result<PddSpec, BrokerError> {
+        if crate::core::council::is_spec_challenger_name(actor.as_str())
+            || crate::core::council::is_council_judge_identity(actor.as_str())
+        {
+            return Err(BrokerError::Core(CoreError::PermissionDenied {
+                actor: actor.as_str().to_owned(),
+                action: "approve_invariants",
+                reason: format!(
+                    "blind council member '{}' cannot approve spec invariants; only an independent @reviewer may call approve_invariants",
+                    actor.as_str()
+                ),
+            }));
+        }
         let role = self.member_role(actor)?;
         if !is_independent_qa_role(role) {
             return Err(BrokerError::Core(CoreError::PermissionDenied {

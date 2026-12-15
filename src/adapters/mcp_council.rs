@@ -3,24 +3,28 @@
 use serde_json::{Value, json};
 
 use crate::adapters::broker::SwarmBroker;
-use crate::core::council::CouncilSubmitPayload;
+use crate::core::council::{CouncilSubmitPayload, SpecReviewSubmission};
 use crate::core::types::MemberName;
 
 pub(super) fn council_submit_tool_descriptor() -> Value {
     json!({
         "name": "council_submit",
-        "description": "Coordinate and submit structured 2-judge blind council stages (`start`, `downgrade`, `judge`, `trace_audit`, `appeal`, `start_fix_round`, `fix_verify`). `start`, `downgrade`, and `start_fix_round` are coordinator-only (`start` probes live providers and materializes an out-of-repo `.swarm/`-free blind snapshot; `downgrade` records an owner-confirmed single-reviewer fallback; `start_fix_round` refreshes the blind snapshot in place for raising judges). Judge stages enforce bearer-token identity and stage/role separation.",
+        "description": "Coordinate and submit structured 2-judge blind council stages (`start`, `downgrade`, `judge`, `trace_audit`, `appeal`, `start_fix_round`, `fix_verify`) and lightweight parallel spec-council stages (`spec_start`, `spec_review`). `start`, `spec_start`, `downgrade`, and `start_fix_round` are coordinator-only; delegate/judge stages enforce bearer-token identity and stage/role separation.",
         "inputSchema": {
             "type": "object",
             "required": ["stage"],
             "properties": {
                 "stage": {
                     "type": "string",
-                    "enum": ["start", "downgrade", "judge", "trace_audit", "appeal", "start_fix_round", "fix_verify"]
+                    "enum": ["start", "downgrade", "judge", "trace_audit", "appeal", "start_fix_round", "fix_verify", "spec_start", "spec_review"]
                 },
                 "explicit": { "type": "boolean" },
                 "reason": { "type": "string" },
                 "head_sha": { "type": "string" },
+                "spec_id": { "type": "string" },
+                "commit": { "type": "string" },
+                "delegate_id": { "type": "string" },
+                "score_out_of_10": { "type": "integer" },
                 "judge_id": { "type": "string" },
                 "family": { "type": "string" },
                 "verdict": {
@@ -54,6 +58,23 @@ pub(super) fn handle_council_submit(
             let explicit = args.get("explicit").and_then(Value::as_bool);
             broker
                 .launch_blind_council(actor, None, explicit)
+                .map_err(|err| err.to_string())
+        }
+        Some("spec_start") => {
+            let spec_id = args
+                .get("spec_id")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "missing 'spec_id' for stage='spec_start'".to_owned())?;
+            let commit = args.get("commit").and_then(Value::as_str);
+            broker
+                .launch_spec_council(actor, spec_id, commit, None)
+                .map_err(|err| err.to_string())
+        }
+        Some("spec_review") => {
+            let submission: SpecReviewSubmission = serde_json::from_value(args.clone())
+                .map_err(|err| format!("invalid spec_review payload: {err}"))?;
+            broker
+                .submit_spec_council_review(actor, submission)
                 .map_err(|err| err.to_string())
         }
         Some("downgrade") => {

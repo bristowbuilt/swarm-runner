@@ -47,6 +47,8 @@ const JEV_DISABLED_META_KEY: &str = "jev_disabled";
 const COUNCIL_OVERRIDE_META_KEY: &str = "council_override";
 const COUNCIL_SNAPSHOT_PATH_META_KEY: &str = "council_snapshot_path";
 const COUNCIL_DOWNGRADE_REASON_META_KEY: &str = "council_downgrade_reason";
+const SPEC_COUNCIL_OVERRIDE_META_KEY: &str = "spec_council_override";
+const SPEC_COUNCIL_STATES_META_KEY: &str = "spec_council_states";
 
 /// Legacy `pdd{action:"record_verification"}` shim arguments mapped onto Verification v2 proofs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -345,39 +347,278 @@ impl SwarmBroker {
 
     /// Persists an explicit CLI/run override for lightweight parallel `/council` spec review
     /// (`Some(false)` for `--no-spec-council`, `None` to clear).
-    pub fn set_spec_council_override(&self, _enabled: Option<bool>) -> Result<(), BrokerError> {
-        Err(BrokerError::Core(CoreError::InvalidConfig(
-            "set_spec_council_override outline pending implementation".to_owned(),
-        )))
+    pub fn set_spec_council_override(&self, enabled: Option<bool>) -> Result<(), BrokerError> {
+        let encoded = serde_json::to_string(&enabled)?;
+        let guard = self.lock_store()?;
+        guard.set_meta(SPEC_COUNCIL_OVERRIDE_META_KEY, &encoded)?;
+        Ok(())
     }
 
     /// Loads any persisted explicit CLI/run spec-council override from `run.db` `meta`.
     pub fn get_spec_council_override(&self) -> Result<Option<bool>, BrokerError> {
-        Err(BrokerError::Core(CoreError::InvalidConfig(
-            "get_spec_council_override outline pending implementation".to_owned(),
-        )))
+        let guard = self.lock_store()?;
+        match guard.get_meta(SPEC_COUNCIL_OVERRIDE_META_KEY)? {
+            Some(raw) => Ok(serde_json::from_str(&raw).unwrap_or(None)),
+            None => Ok(None),
+        }
     }
 
     /// Resolves whether lightweight parallel `/council` spec review is active for this run.
     pub fn resolve_spec_council_trigger(
         &self,
     ) -> Result<crate::core::council::SpecCouncilTriggerDecision, BrokerError> {
-        Err(BrokerError::Core(CoreError::InvalidConfig(
-            "resolve_spec_council_trigger outline pending implementation".to_owned(),
-        )))
+        let proof_tier = self.get_proof_tier()?;
+        let workflow_mode = self.get_workflow_mode()?;
+        let override_opt = self.get_spec_council_override()?;
+        let cli_no_spec_council = override_opt == Some(false);
+        let config_spec_council = match override_opt {
+            Some(true) => true,
+            _ => self.models_config().council.spec_council,
+        };
+        Ok(crate::core::council::resolve_spec_council_trigger(
+            proof_tier,
+            workflow_mode,
+            cli_no_spec_council,
+            config_spec_council,
+        ))
+    }
+
+    fn load_spec_council_states_locked(
+        guard: &BoardStore,
+    ) -> Result<BTreeMap<String, crate::core::council::SpecCouncilState>, BrokerError> {
+        match guard.get_meta(SPEC_COUNCIL_STATES_META_KEY)? {
+            Some(raw) if !raw.trim().is_empty() => Ok(serde_json::from_str(&raw)?),
+            _ => Ok(BTreeMap::new()),
+        }
+    }
+
+    fn save_spec_council_states_locked(
+        guard: &BoardStore,
+        states: &BTreeMap<String, crate::core::council::SpecCouncilState>,
+    ) -> Result<(), BrokerError> {
+        let encoded = serde_json::to_string(states)?;
+        guard.set_meta(SPEC_COUNCIL_STATES_META_KEY, &encoded)?;
+        Ok(())
+    }
+
+    fn next_spec_council_delegate_index(&self) -> Result<usize, BrokerError> {
+        let guard = self.lock_store()?;
+        let members = guard.list_members()?;
+        let states = Self::load_spec_council_states_locked(&guard)?;
+        let mut max_idx: usize = 0;
+        let consider = |name: &str, max_idx: &mut usize| {
+            if let Some(rest) = name.strip_prefix("spec-council-")
+                && let Ok(n) = rest.parse::<usize>()
+                && n > *max_idx
+            {
+                *max_idx = n;
+            }
+        };
+        for m in &members {
+            consider(m.name.as_str(), &mut max_idx);
+        }
+        for state in states.values() {
+            for d in &state.expected_delegates {
+                consider(d, &mut max_idx);
+            }
+        }
+        Ok(max_idx.saturating_add(1))
     }
 
     /// Coordinator-only lightweight parallel `/council` spec-review launcher (`stage: "spec_start"`).
     pub fn launch_spec_council(
         &self,
-        _actor: &MemberName,
-        _spec_id: &str,
-        _commit_override: Option<&str>,
-        _healthy_providers_override: Option<&[crate::core::providers::ProviderId]>,
+        actor: &MemberName,
+        spec_id: &str,
+        commit_override: Option<&str>,
+        healthy_providers_override: Option<&[crate::core::providers::ProviderId]>,
     ) -> Result<serde_json::Value, BrokerError> {
-        Err(BrokerError::Core(CoreError::InvalidConfig(
-            "launch_spec_council outline pending implementation".to_owned(),
-        )))
+        use crate::core::council::{
+            SpecCouncilPanelSelection, SpecCouncilState, SpecCouncilTriggerDecision,
+            select_spec_council_delegates,
+        };
+
+        if !actor.is_coordinator() {
+            return Err(council_denied(
+                actor,
+                "only @coordinator may start lightweight parallel spec council review".to_owned(),
+            ));
+        }
+        let spec_id = spec_id.trim();
+        if spec_id.is_empty() {
+            return Err(BrokerError::Core(CoreError::InvalidConfig(
+                "spec_id must not be empty for stage='spec_start'".to_owned(),
+            )));
+        }
+
+        if let SpecCouncilTriggerDecision::Off { reason } = self.resolve_spec_council_trigger()? {
+            return Ok(serde_json::json!({
+                "status": "off",
+                "stage": "spec_start",
+                "spec_id": spec_id,
+                "reason": reason,
+            }));
+        }
+
+        let commit_ref = commit_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| self.current_head_sha())
+            .ok_or_else(|| {
+                BrokerError::Core(CoreError::InvalidConfig(
+                    "cannot start spec council outside a git repository".to_owned(),
+                ))
+            })?;
+        let commit_sha = git::resolve_commit_sha(self.repo_root(), &commit_ref).map_err(|err| {
+            BrokerError::Core(CoreError::InvalidConfig(format!(
+                "failed to resolve spec_start commit '{commit_ref}': {err}"
+            )))
+        })?;
+
+        let healthy_providers = match healthy_providers_override {
+            Some(list) => list.to_vec(),
+            None => discover_healthy_providers_blocking(&self.effective_hub_home()),
+        };
+
+        match select_spec_council_delegates(self.models_config(), &healthy_providers) {
+            SpecCouncilPanelSelection::SingleFamilySkipped {
+                available_families,
+                reason,
+            } => {
+                let state = SpecCouncilState::new_single_family_skipped(
+                    spec_id.to_owned(),
+                    commit_sha.clone(),
+                    reason.clone(),
+                );
+                let note_post = {
+                    let guard = self.lock_store()?;
+                    let mut states = Self::load_spec_council_states_locked(&guard)?;
+                    states.insert(spec_id.to_owned(), state);
+                    Self::save_spec_council_states_locked(&guard, &states)?;
+                    let note = format!(
+                        "[fyi] Lightweight spec council skipped for `{spec_id}` (`single_family_skipped`): {reason}"
+                    );
+                    match MemberName::parse_any("spec-council") {
+                        Ok(sender) => Some(Self::append_post_locked(
+                            &guard,
+                            &sender,
+                            Some("main"),
+                            &note,
+                        )?),
+                        Err(_) => None,
+                    }
+                };
+                if let Some(post) = note_post {
+                    self.announce_post(&post);
+                }
+                Ok(serde_json::json!({
+                    "status": "single_family_skipped",
+                    "stage": "spec_start",
+                    "spec_id": spec_id,
+                    "commit_sha": commit_sha,
+                    "available_families": available_families,
+                    "reason": reason,
+                }))
+            }
+            SpecCouncilPanelSelection::Ready { delegates } => {
+                self.spawn_ready_spec_council(actor, spec_id, &commit_sha, &delegates)
+            }
+        }
+    }
+
+    fn spawn_ready_spec_council(
+        &self,
+        actor: &MemberName,
+        spec_id: &str,
+        commit_sha: &str,
+        delegates: &[crate::core::council::CouncilJudgeSpec],
+    ) -> Result<serde_json::Value, BrokerError> {
+        use crate::core::council::SpecCouncilState;
+        use crate::core::providers::classify_model_family;
+
+        let run_base = self.base_sha()?.filter(|s| !s.trim().is_empty());
+        let diff_base = match run_base {
+            Some(base) if base != commit_sha => Some(base),
+            _ => git::resolve_commit_sha(self.repo_root(), &format!("{commit_sha}^")).ok(),
+        };
+        let short = &commit_sha[..commit_sha.len().min(12)];
+        let snap_dir = crate::adapters::council::allocate_blind_snapshot_dir(
+            self.repo_root(),
+            self.run_dir(),
+            &format!("spec-{short}"),
+        )
+        .map_err(|err| BrokerError::Core(CoreError::InvalidConfig(err.to_string())))?;
+        let snap = crate::adapters::council::materialize_blind_snapshot_with_base(
+            self.repo_root(),
+            diff_base.as_deref(),
+            commit_sha,
+            &snap_dir,
+        )
+        .map_err(|err| BrokerError::Core(CoreError::InvalidConfig(err.to_string())))?;
+
+        let start_idx = self.next_spec_council_delegate_index()?;
+        let expected_delegates: Vec<String> = (0..delegates.len())
+            .map(|offset| format!("spec-council-{}", start_idx + offset))
+            .collect();
+        let mut delegate_families = BTreeMap::new();
+        for (delegate_id, spec) in expected_delegates.iter().zip(delegates.iter()) {
+            delegate_families.insert(
+                delegate_id.clone(),
+                classify_model_family(&spec.provider, &spec.model),
+            );
+        }
+
+        let state = SpecCouncilState::new_pending(
+            spec_id.to_owned(),
+            snap.commit_sha.clone(),
+            expected_delegates.clone(),
+            delegate_families,
+            Some(snap.root.to_string_lossy().into_owned()),
+        );
+        {
+            let guard = self.lock_store()?;
+            let mut states = Self::load_spec_council_states_locked(&guard)?;
+            states.insert(spec_id.to_owned(), state);
+            Self::save_spec_council_states_locked(&guard, &states)?;
+        }
+
+        let has_diff_artifact = snap.root.join(".council-diff/DIFF.patch").is_file();
+        let diff_line = if has_diff_artifact {
+            "Inspect `.council-diff/CHANGED_FILES.txt` and `.council-diff/DIFF.patch` first alongside authoritative repo specs."
+        } else {
+            "Inspect authoritative repo specs and the submitted spec/outline files in your snapshot."
+        };
+
+        let mut spawned = Vec::with_capacity(delegates.len());
+        for (delegate_id, spec) in expected_delegates.iter().zip(delegates.iter()) {
+            let family = classify_model_family(&spec.provider, &spec.model);
+            let brief = format!(
+                "You are blind spec-council delegate `{delegate_id}` (family `{family:?}`) auditing PDD spec `{spec_id}` at commit `{}`.\n\
+                 {diff_line}\n\
+                 Your workspace is a read-only `.swarm/`-free snapshot. Complete a 1-turn read-only static audit and submit your `/10` score and at most 3 blocking findings via `council_submit{{stage:\"spec_review\", spec_id:\"{spec_id}\", delegate_id:\"{delegate_id}\", score_out_of_10:<0..10>, findings:[...]}}`.",
+                snap.commit_sha
+            );
+            let added =
+                self.add_council_judge_worker(actor, delegate_id, &spec.model, &snap.root, &brief)?;
+            spawned.push(serde_json::json!({
+                "delegate_id": added.name,
+                "model": added.model,
+                "provider": spec.provider,
+                "family": family,
+                "workspace_path": added.workspace_path,
+                "brief_seq": added.brief_seq,
+            }));
+        }
+
+        Ok(serde_json::json!({
+            "status": "started",
+            "stage": "spec_start",
+            "spec_id": spec_id,
+            "commit_sha": snap.commit_sha,
+            "snapshot_path": snap.root,
+            "delegates": spawned,
+        }))
     }
 
     /// Validates bearer-token identity and applies a `spec-council-*` delegate review submission
@@ -385,35 +626,115 @@ impl SwarmBroker {
     /// all expected delegates have submitted.
     pub fn submit_spec_council_review(
         &self,
-        _actor: &MemberName,
-        _submission: crate::core::council::SpecReviewSubmission,
+        actor: &MemberName,
+        submission: crate::core::council::SpecReviewSubmission,
     ) -> Result<serde_json::Value, BrokerError> {
-        Err(BrokerError::Core(CoreError::InvalidConfig(
-            "submit_spec_council_review outline pending implementation".to_owned(),
-        )))
+        let (
+            spec_id,
+            delegate_id,
+            submitted_count,
+            expected_count,
+            review_status,
+            advisory,
+            advisory_post,
+        ) = {
+            let guard = self.lock_store()?;
+            let mut states = Self::load_spec_council_states_locked(&guard)?;
+            let state = states.get_mut(submission.spec_id.trim()).ok_or_else(|| {
+                BrokerError::Core(CoreError::InvalidConfig(format!(
+                    "no active spec-council review for spec_id '{}'",
+                    submission.spec_id
+                )))
+            })?;
+            let spec_id = state.spec_id.clone();
+            let delegate_id = submission.delegate_id.clone();
+            let advisory = state.apply_submission(actor.as_str(), submission)?;
+            let submitted_count = state.submissions.len();
+            let expected_count = state.expected_delegates.len();
+            let review_status = state.status;
+            let delegate_families = state.delegate_families.clone();
+            Self::save_spec_council_states_locked(&guard, &states)?;
+
+            let advisory_post = if let Some(ref adv) = advisory {
+                let text = crate::core::council::format_spec_council_advisory_post(
+                    adv,
+                    &delegate_families,
+                );
+                match MemberName::parse_any("spec-council") {
+                    Ok(sender) => Some(Self::append_post_locked(
+                        &guard,
+                        &sender,
+                        Some("main"),
+                        &text,
+                    )?),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            (
+                spec_id,
+                delegate_id,
+                submitted_count,
+                expected_count,
+                review_status,
+                advisory,
+                advisory_post,
+            )
+        };
+        if let Some(post) = advisory_post {
+            self.announce_post(&post);
+        }
+        Ok(serde_json::json!({
+            "status": review_status,
+            "stage": "spec_review",
+            "spec_id": spec_id,
+            "delegate_id": delegate_id,
+            "submitted_count": submitted_count,
+            "expected_count": expected_count,
+            "advisory": advisory,
+        }))
     }
 
     /// Loads the persisted [`crate::core::council::SpecCouncilState`] for `spec_id`, if any.
     pub fn get_spec_council_state(
         &self,
-        _spec_id: &str,
+        spec_id: &str,
     ) -> Result<Option<crate::core::council::SpecCouncilState>, BrokerError> {
-        Err(BrokerError::Core(CoreError::InvalidConfig(
-            "get_spec_council_state outline pending implementation".to_owned(),
-        )))
+        let guard = self.lock_store()?;
+        let mut states = Self::load_spec_council_states_locked(&guard)?;
+        Ok(states.remove(spec_id.trim()))
     }
 
     /// Lists all persisted per-spec lightweight `/council` states in this run.
     pub fn list_spec_council_states(
         &self,
     ) -> Result<Vec<crate::core::council::SpecCouncilState>, BrokerError> {
-        Err(BrokerError::Core(CoreError::InvalidConfig(
-            "list_spec_council_states outline pending implementation".to_owned(),
-        )))
+        let guard = self.lock_store()?;
+        let states = Self::load_spec_council_states_locked(&guard)?;
+        Ok(states.into_values().collect())
     }
 
     /// Removes any temporary out-of-repo blind snapshot directories created by spec-council runs.
-    pub fn cleanup_spec_council_snapshots(&self) {}
+    pub fn cleanup_spec_council_snapshots(&self) {
+        let Ok(states) = self.list_spec_council_states() else {
+            return;
+        };
+        let expected_root = std::env::temp_dir().join("swarm-runner-council-snapshots");
+        let canon_expected =
+            crate::adapters::platform::canonicalize(&expected_root).unwrap_or(expected_root);
+        for state in states {
+            let Some(raw_path) = state.snapshot_path else {
+                continue;
+            };
+            let path = PathBuf::from(&raw_path);
+            let canon_path =
+                crate::adapters::platform::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if canon_path.starts_with(&canon_expected) && canon_path != canon_expected {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+    }
 
     /// Coordinator-only end-to-end 2-judge blind council launcher:
     /// 1. Selects 2 distinct flagship model families from healthy providers via `select_council_judges`
@@ -670,7 +991,10 @@ impl SwarmBroker {
         let rev_default = self.models_config().resolve(RoleId::Reviewer);
         let mut families = Vec::new();
         for m in members {
-            if m.role != RoleId::Reviewer || is_council_judge_identity(m.name.as_str()) {
+            if m.role != RoleId::Reviewer
+                || is_council_judge_identity(m.name.as_str())
+                || crate::core::council::is_spec_challenger_name(m.name.as_str())
+            {
                 continue;
             }
             let provider = self
@@ -2474,6 +2798,7 @@ impl SwarmBroker {
 
         let post = self.post_message(sender, channel, &final_text)?;
         self.cleanup_blind_council_snapshot();
+        self.cleanup_spec_council_snapshots();
         Ok(post)
     }
 

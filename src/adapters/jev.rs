@@ -509,6 +509,9 @@ pub async fn classify_and_apply_launch(
 ) -> Result<ResolvedLaunchPlan, BrokerError> {
     let (mut policy, toml_overrides) = load_repo_jev_config(broker.repo_root());
     let overrides = merge_launch_overrides(&toml_overrides, explicit_overrides);
+    if overrides.spec_council.is_some() {
+        broker.set_spec_council_override(overrides.spec_council)?;
+    }
     if overrides.no_jev
         || parse_swarm_jev_env(std::env::var(SWARM_JEV_ENV).ok().as_deref()) == Some(false)
     {
@@ -542,6 +545,9 @@ pub fn classify_and_apply_launch_blocking(
 ) -> Result<ResolvedLaunchPlan, BrokerError> {
     let (mut policy, toml_overrides) = load_repo_jev_config(broker.repo_root());
     let overrides = merge_launch_overrides(&toml_overrides, explicit_overrides);
+    if overrides.spec_council.is_some() {
+        broker.set_spec_council_override(overrides.spec_council)?;
+    }
     if overrides.no_jev
         || parse_swarm_jev_env(std::env::var(SWARM_JEV_ENV).ok().as_deref()) == Some(false)
     {

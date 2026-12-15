@@ -110,8 +110,13 @@ impl CouncilConfig {
     /// Returns `spec_council_max_delegates` clamped strictly into `2..=3`.
     #[must_use]
     pub const fn effective_spec_council_max_delegates(&self) -> usize {
-        let _ = self.spec_council_max_delegates;
-        0
+        if self.spec_council_max_delegates < MIN_SPEC_COUNCIL_DELEGATES {
+            MIN_SPEC_COUNCIL_DELEGATES
+        } else if self.spec_council_max_delegates > MAX_SPEC_COUNCIL_DELEGATES {
+            MAX_SPEC_COUNCIL_DELEGATES
+        } else {
+            self.spec_council_max_delegates
+        }
     }
 
     /// Validates hard council caps (`max_judges` in `1..=2`, `judges.len() <= max_judges`,
@@ -1595,13 +1600,87 @@ pub struct SpecReviewerSelection {
 /// Returns [`CoreError::InvalidConfig`] when no configured target in `config` belongs to a healthy
 /// provider.
 pub fn select_spec_reviewer(
-    _config: &ModelsConfig,
-    _spec_author_target: &RoleModelTarget,
-    _healthy_providers: Option<&[ProviderId]>,
+    config: &ModelsConfig,
+    spec_author_target: &RoleModelTarget,
+    healthy_providers: Option<&[ProviderId]>,
 ) -> Result<SpecReviewerSelection, CoreError> {
-    Err(CoreError::InvalidConfig(
-        "select_spec_reviewer outline pending implementation".to_owned(),
-    ))
+    let spec_author_family =
+        classify_model_family(&spec_author_target.provider, &spec_author_target.model);
+
+    let is_healthy = |candidate: &RoleModelTarget| -> bool {
+        healthy_providers.is_none_or(|healthy| {
+            healthy
+                .iter()
+                .any(|p| p.as_str().eq_ignore_ascii_case(candidate.provider.as_str()))
+        })
+    };
+
+    // Ordered configured candidates: reviewer role first, then defaults, then remaining primary
+    // role targets — strictly drawn from `config` targets resolvable by `configured_target` and
+    // filtered by `healthy_providers`. Other roles' `fallbacks` are excluded because
+    // `configured_target` does not resolve them at spawn/turn time.
+    let mut candidates: Vec<&RoleModelTarget> = Vec::new();
+    let raw_candidates = config
+        .roles
+        .get("reviewer")
+        .into_iter()
+        .chain(std::iter::once(&config.defaults))
+        .chain(
+            config
+                .roles
+                .iter()
+                .filter(|(k, _)| k.as_str() != "reviewer")
+                .map(|(_, v)| v),
+        );
+
+    for cand in raw_candidates {
+        if !is_healthy(cand) {
+            continue;
+        }
+        let already = candidates.iter().any(|existing| {
+            existing.driver == cand.driver
+                && existing.provider == cand.provider
+                && existing.model == cand.model
+        });
+        if !already {
+            candidates.push(cand);
+        }
+    }
+
+    if candidates.is_empty() {
+        return Err(CoreError::InvalidConfig(
+            "no healthy configured provider target available for ticket spec reviewer".to_owned(),
+        ));
+    }
+
+    if let Some(cross_target) = candidates
+        .iter()
+        .copied()
+        .find(|cand| classify_model_family(&cand.provider, &cand.model) != spec_author_family)
+    {
+        let selected_family = classify_model_family(&cross_target.provider, &cross_target.model);
+        return Ok(SpecReviewerSelection {
+            target: cross_target.clone(),
+            spec_author_family,
+            selected_family,
+            cross_family: true,
+            fallback_note: None,
+        });
+    }
+
+    let fallback_target = candidates[0];
+    let selected_family = classify_model_family(&fallback_target.provider, &fallback_target.model);
+    let fallback_note = format!(
+        "Only a single healthy configured model family ({selected_family:?}) is available; reusing {}/{} for ticket @reviewer instead of substituting an unavailable or unconfigured provider.",
+        fallback_target.provider, fallback_target.model
+    );
+    Ok(SpecReviewerSelection {
+        target: fallback_target.clone(),
+        spec_author_family,
+        selected_family,
+        cross_family: false,
+        fallback_note: Some(fallback_note),
+    })
 }
 
 #[cfg(test)]

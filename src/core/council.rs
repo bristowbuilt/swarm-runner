@@ -1906,13 +1906,38 @@ impl SpecCouncilTriggerDecision {
 /// Off on [`ProofTier::Fast`], [`WorkflowMode::QuickFix`], and [`WorkflowMode::DesignIteration`].
 #[must_use]
 pub fn resolve_spec_council_trigger(
-    _proof_tier: ProofTier,
-    _workflow_mode: WorkflowMode,
-    _cli_no_spec_council: bool,
-    _config_spec_council: bool,
+    proof_tier: ProofTier,
+    workflow_mode: WorkflowMode,
+    cli_no_spec_council: bool,
+    config_spec_council: bool,
 ) -> SpecCouncilTriggerDecision {
-    SpecCouncilTriggerDecision::Off {
-        reason: String::new(),
+    if cli_no_spec_council {
+        return SpecCouncilTriggerDecision::Off {
+            reason: "Spec council explicitly disabled via --no-spec-council.".to_owned(),
+        };
+    }
+    if !config_spec_council {
+        return SpecCouncilTriggerDecision::Off {
+            reason: "Spec council disabled via [council].spec_council = false.".to_owned(),
+        };
+    }
+    if workflow_mode != WorkflowMode::Standard {
+        return SpecCouncilTriggerDecision::Off {
+            reason: format!(
+                "Spec council is off for workflow_mode '{}'.",
+                workflow_mode.as_str()
+            ),
+        };
+    }
+    match proof_tier {
+        ProofTier::Fast => SpecCouncilTriggerDecision::Off {
+            reason: "Spec council is off for ProofTier::Fast.".to_owned(),
+        },
+        ProofTier::Standard | ProofTier::Formal => SpecCouncilTriggerDecision::Active {
+            reason: format!(
+                "Lightweight parallel /council spec review active for {proof_tier:?} run in standard mode."
+            ),
+        },
     }
 }
 
@@ -1933,30 +1958,124 @@ pub enum SpecCouncilPanelSelection {
 /// distinct healthy model-family delegates for lightweight parallel spec review.
 #[must_use]
 pub fn select_spec_council_delegates(
-    _config: &ModelsConfig,
-    _healthy_providers: &[ProviderId],
+    config: &ModelsConfig,
+    healthy_providers: &[ProviderId],
 ) -> SpecCouncilPanelSelection {
+    let mut by_family: Vec<(ModelFamily, CouncilJudgeSpec)> = Vec::new();
+    let configured_targets = config
+        .roles
+        .get("reviewer")
+        .into_iter()
+        .chain(std::iter::once(&config.defaults))
+        .chain(
+            config
+                .roles
+                .iter()
+                .filter(|(k, _)| k.as_str() != "reviewer")
+                .map(|(_, v)| v),
+        );
+
+    for target in configured_targets {
+        if !is_provider_healthy(&target.provider, healthy_providers) {
+            continue;
+        }
+        let family = classify_model_family(&target.provider, &target.model);
+        if by_family.iter().any(|(existing, _)| existing == &family) {
+            continue;
+        }
+        by_family.push((
+            family,
+            CouncilJudgeSpec {
+                driver: target.driver.clone(),
+                provider: target.provider.clone(),
+                model: target.model.clone(),
+                command: target.command.clone(),
+                reasoning_effort: target.reasoning_effort,
+                billing: target.billing,
+            },
+        ));
+    }
+
+    let max_delegates = config.council.effective_spec_council_max_delegates();
+    if by_family.len() >= MIN_SPEC_COUNCIL_DELEGATES {
+        let delegates = by_family
+            .into_iter()
+            .take(max_delegates)
+            .map(|(_, spec)| spec)
+            .collect();
+        return SpecCouncilPanelSelection::Ready { delegates };
+    }
+
+    let available_families: Vec<ModelFamily> = by_family.into_iter().map(|(f, _)| f).collect();
+    let reason = if available_families.is_empty() {
+        "No healthy configured provider families are available for lightweight spec council; skipping cleanly so @reviewer can review without deadlock.".to_owned()
+    } else {
+        format!(
+            "Only 1 healthy configured model family ({:?}) is available for lightweight spec council; skipping cleanly instead of faking a same-family panel.",
+            available_families[0]
+        )
+    };
     SpecCouncilPanelSelection::SingleFamilySkipped {
-        available_families: Vec::new(),
-        reason: String::new(),
+        available_families,
+        reason,
     }
 }
 
 /// Returns `true` when `role_or_member` names a lightweight spec-council delegate (`spec-council-*`
 /// or `spec-challenger`).
 #[must_use]
-pub fn is_spec_challenger_name(_role_or_member: &str) -> bool {
-    false
+pub fn is_spec_challenger_name(role_or_member: &str) -> bool {
+    let lower = role_or_member.trim().to_ascii_lowercase();
+    lower == "spec-challenger"
+        || lower == "spec_challenger"
+        || lower == "spec-council"
+        || lower == "spec_council"
+        || lower.starts_with("spec-council-")
+        || lower.starts_with("spec_council_")
+        || lower.starts_with("spec-challenger-")
+        || lower.starts_with("spec_challenger_")
 }
 
 /// Defense-in-depth MCP read-only/blind guard for `spec-council-*` delegates: blocks `read_board`,
 /// `pdd`, `run_check`, `verify`, and all non-`spec_review` tools/stages; allows only
 /// `council_submit{stage:"spec_review", ...}` without `.swarm/**` path references.
 pub fn check_spec_challenger_mcp_access(
-    _role_or_member: &str,
-    _tool_name: &str,
-    _args: &Value,
+    role_or_member: &str,
+    tool_name: &str,
+    args: &Value,
 ) -> Result<(), CoreError> {
+    if !is_spec_challenger_name(role_or_member) {
+        return Ok(());
+    }
+    let tool = tool_name.trim();
+    if tool != "council_submit" {
+        return Err(CoreError::PermissionDenied {
+            actor: role_or_member.to_owned(),
+            action: "spec_challenger_blind_guard",
+            reason: format!(
+                "spec-council delegate '{role_or_member}' is read-only/blind and may call only council_submit{{stage:\"spec_review\"}}, never '{tool}'"
+            ),
+        });
+    }
+    let stage = args.get("stage").and_then(Value::as_str).unwrap_or("");
+    if stage != "spec_review" {
+        return Err(CoreError::PermissionDenied {
+            actor: role_or_member.to_owned(),
+            action: "council_submit",
+            reason: format!(
+                "spec-council delegate '{role_or_member}' may submit only stage='spec_review', got '{stage}'"
+            ),
+        });
+    }
+    if value_contains_forbidden_swarm_path(args) {
+        return Err(CoreError::PermissionDenied {
+            actor: role_or_member.to_owned(),
+            action: "spec_challenger_blind_guard",
+            reason: format!(
+                "spec-council delegate '{role_or_member}' may not reference '.swarm/**' paths in '{tool}'"
+            ),
+        });
+    }
     Ok(())
 }
 
@@ -2076,13 +2195,190 @@ impl SpecCouncilState {
     /// once all expected delegates have submitted.
     pub fn apply_submission(
         &mut self,
-        _actor: &str,
-        _submission: SpecReviewSubmission,
+        actor: &str,
+        submission: SpecReviewSubmission,
     ) -> Result<Option<SpecCouncilAdvisory>, CoreError> {
-        Err(CoreError::InvalidConfig(
-            "SpecCouncilState::apply_submission outline pending implementation".to_owned(),
-        ))
+        if self.status != SpecCouncilStatus::Pending {
+            return Err(CoreError::InvalidConfig(format!(
+                "spec-council review for '{}' is not pending (status={:?})",
+                self.spec_id, self.status
+            )));
+        }
+        let actor_trimmed = actor.trim();
+        let delegate_trimmed = submission.delegate_id.trim();
+        if submission.spec_id.trim() != self.spec_id {
+            return Err(CoreError::InvalidConfig(format!(
+                "spec_review spec_id '{}' does not match active spec '{}'",
+                submission.spec_id, self.spec_id
+            )));
+        }
+        if actor_trimmed.is_empty() || actor_trimmed != delegate_trimmed {
+            return Err(CoreError::PermissionDenied {
+                actor: actor_trimmed.to_owned(),
+                action: "spec_review",
+                reason: format!(
+                    "bearer-token identity '{}' must match delegate_id '{}'",
+                    actor_trimmed, submission.delegate_id
+                ),
+            });
+        }
+        if !self.expected_delegates.iter().any(|d| d == actor_trimmed) {
+            return Err(CoreError::PermissionDenied {
+                actor: actor_trimmed.to_owned(),
+                action: "spec_review",
+                reason: format!(
+                    "member '{}' is not in the expected spec-council panel for '{}'",
+                    actor_trimmed, self.spec_id
+                ),
+            });
+        }
+        if submission.score_out_of_10 > MAX_SPEC_COUNCIL_SCORE {
+            return Err(CoreError::InvalidConfig(format!(
+                "score_out_of_10 {} exceeds maximum {}",
+                submission.score_out_of_10, MAX_SPEC_COUNCIL_SCORE
+            )));
+        }
+        if submission.findings.len() > MAX_SPEC_COUNCIL_FINDINGS {
+            return Err(CoreError::InvalidConfig(format!(
+                "spec_review findings count {} exceeds maximum {}",
+                submission.findings.len(),
+                MAX_SPEC_COUNCIL_FINDINGS
+            )));
+        }
+        for finding in &submission.findings {
+            let file_trimmed = finding.file.trim();
+            if file_trimmed.is_empty() {
+                return Err(CoreError::InvalidConfig(
+                    "spec_review finding 'file' must not be empty".to_owned(),
+                ));
+            }
+            if finding.summary.trim().is_empty() {
+                return Err(CoreError::InvalidConfig(
+                    "spec_review finding 'summary' must not be empty".to_owned(),
+                ));
+            }
+            let lower_file = file_trimmed.to_ascii_lowercase();
+            if !is_council_judge_path_allowed(file_trimmed)
+                || lower_file.contains(".swarm/")
+                || lower_file.contains(".swarm\\")
+                || lower_file == ".swarm"
+            {
+                return Err(CoreError::PermissionDenied {
+                    actor: actor_trimmed.to_owned(),
+                    action: "spec_review",
+                    reason: format!(
+                        "spec-council finding file '{}' must not reference '.swarm/**'",
+                        finding.file
+                    ),
+                });
+            }
+        }
+
+        self.submissions
+            .insert(delegate_trimmed.to_owned(), submission);
+
+        let all_submitted = !self.expected_delegates.is_empty()
+            && self
+                .expected_delegates
+                .iter()
+                .all(|d| self.submissions.contains_key(d));
+        if !all_submitted {
+            return Ok(None);
+        }
+
+        let mut delegate_scores = BTreeMap::new();
+        let mut score_sum: u32 = 0;
+        let mut seen = BTreeSet::new();
+        let mut deduped_findings = Vec::new();
+
+        for delegate_id in &self.expected_delegates {
+            if let Some(sub) = self.submissions.get(delegate_id) {
+                delegate_scores.insert(delegate_id.clone(), sub.score_out_of_10);
+                score_sum = score_sum.saturating_add(u32::from(sub.score_out_of_10));
+                for finding in &sub.findings {
+                    let key = (
+                        finding.category,
+                        finding.file.trim().replace('\\', "/").to_ascii_lowercase(),
+                        finding.line,
+                        finding.summary.trim().to_ascii_lowercase(),
+                    );
+                    if seen.insert(key) {
+                        deduped_findings.push(finding.clone());
+                    }
+                }
+            }
+        }
+
+        let count = u32::try_from(delegate_scores.len()).unwrap_or(u32::MAX);
+        let mean_score = if count == 0 {
+            0.0
+        } else {
+            f64::from(score_sum) / f64::from(count)
+        };
+        let advisory = SpecCouncilAdvisory {
+            spec_id: self.spec_id.clone(),
+            mean_score,
+            delegate_scores,
+            findings: deduped_findings,
+        };
+        self.status = SpecCouncilStatus::Completed;
+        self.advisory = Some(advisory.clone());
+        Ok(Some(advisory))
     }
+}
+
+/// Formats the compact synthesized advisory packet posted to `@reviewer` once all spec-council
+/// delegates have submitted.
+#[must_use]
+pub fn format_spec_council_advisory_post(
+    advisory: &SpecCouncilAdvisory,
+    delegate_families: &BTreeMap<String, ModelFamily>,
+) -> String {
+    let mut out = String::new();
+    let scores_summary: Vec<String> = advisory
+        .delegate_scores
+        .iter()
+        .map(|(delegate, score)| {
+            if let Some(fam) = delegate_families.get(delegate) {
+                format!("{delegate} ({fam:?}): {score}/10")
+            } else {
+                format!("{delegate}: {score}/10")
+            }
+        })
+        .collect();
+    let _ = writeln!(
+        out,
+        "@reviewer Spec-council advisory packet for `{}` — mean {:.1}/10 ({}).",
+        advisory.spec_id,
+        advisory.mean_score,
+        scores_summary.join(", ")
+    );
+    if advisory.findings.is_empty() {
+        out.push_str("- No blocking findings raised by the parallel delegates.\n");
+    } else {
+        let _ = writeln!(
+            out,
+            "- Deduplicated blocking findings ({}):",
+            advisory.findings.len()
+        );
+        for finding in &advisory.findings {
+            let loc = match finding.line {
+                Some(line) => format!("{}:{line}", finding.file),
+                None => finding.file.clone(),
+            };
+            let _ = writeln!(
+                out,
+                "  - [{:?}] `{}`: {}",
+                finding.category, loc, finding.summary
+            );
+        }
+    }
+    let _ = write!(
+        out,
+        "Advisory only: filter out any nits or scope creep, send one consolidated fix list to `@spec-author` if real blockers remain, and call `pdd{{action:\"approve_invariants\", spec_id:\"{}\"}}` once solid.",
+        advisory.spec_id
+    );
+    out
 }
 
 #[cfg(test)]

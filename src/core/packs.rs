@@ -112,9 +112,10 @@ pub fn compose_worker_prompt(inputs: &PromptInputs<'_>) -> String {
         ));
     }
 
-    let is_council_judge =
-        crate::core::council::is_council_judge_identity(inputs.member_name.as_str());
-    let skip_check_sections = inputs.role == RoleId::Scout || is_council_judge;
+    let is_blind_reviewer =
+        crate::core::council::is_council_judge_identity(inputs.member_name.as_str())
+            || crate::core::council::is_spec_challenger_name(inputs.member_name.as_str());
+    let skip_check_sections = inputs.role == RoleId::Scout || is_blind_reviewer;
 
     if !inputs.principles.is_empty() && !skip_check_sections {
         sections.push(format!(
@@ -123,7 +124,7 @@ pub fn compose_worker_prompt(inputs: &PromptInputs<'_>) -> String {
         ));
     }
 
-    // Jig hints say how to run and pass the checks; scouts and blind council judges run none.
+    // Jig hints say how to run and pass the checks; scouts and blind reviewers run none.
     if !inputs.jig_hints.is_empty() && !skip_check_sections {
         sections.push(format!(
             "## Checks for this project\n\n{}",
@@ -131,7 +132,7 @@ pub fn compose_worker_prompt(inputs: &PromptInputs<'_>) -> String {
         ));
     }
 
-    sections.push(board_rules(inputs.role, is_council_judge));
+    sections.push(board_rules(inputs.role, is_blind_reviewer));
 
     if !inputs.brief.trim().is_empty() {
         sections.push(format!("## Your assignment\n\n{}", inputs.brief.trim()));
