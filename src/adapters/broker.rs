@@ -20,6 +20,11 @@ use crate::core::board::{BoardPost, MemberRecord, should_wake_member};
 use crate::core::completion::is_independent_qa_role;
 use crate::core::error::CoreError;
 use crate::core::escalation::{EscalationCategory, WORKTREE_FALLBACK_MARKER};
+use crate::core::eval::{
+    FINISHED_AT_UTC_META_KEY, PREMATURE_PARKS_META_KEY, RUN_OUTCOME_META_KEY,
+    SPEC_REVISIONS_META_KEY, STARTED_AT_UTC_META_KEY, SWARM_RUNNER_VERSION_META_KEY,
+    validate_run_outcome,
+};
 use crate::core::pdd::{
     InvariantSignOff, PddSpec, SignOffMode, authorize_unlocked_spec_mutation,
     validate_role_separation,
@@ -252,7 +257,11 @@ impl SwarmBroker {
         }
 
         let coord_name = MemberName::coordinator();
-        let coord_token = if store.get_member(&coord_name)?.is_none() {
+        let is_new_run = store.get_member(&coord_name)?.is_none();
+        if is_new_run {
+            stamp_initial_telemetry_meta(&store)?;
+        }
+        let coord_token = if is_new_run {
             let coord_model = models_config.resolve(RoleId::Coordinator).model;
             let coord = MemberRecord {
                 name: coord_name,
@@ -332,6 +341,7 @@ impl SwarmBroker {
         let project_config = load_or_detect_project_config(&repo_root).unwrap_or_default();
         let packs = PacksLoader::default_from_env_or_cwd();
         store.set_proof_tier(project_config.project.proof_tier)?;
+        stamp_initial_telemetry_meta(&store)?;
         if let Ok(head) = git::head_sha(&repo_root) {
             store.set_meta("base_sha", &head)?;
         }
@@ -432,6 +442,34 @@ impl SwarmBroker {
     pub fn base_branch(&self) -> Result<Option<String>, BrokerError> {
         let store = self.lock_store()?;
         Ok(store.get_meta(broker_merge::BASE_BRANCH_META_KEY)?)
+    }
+
+    /// Stamps `meta["finished_at_utc"]` and `meta["run_outcome"]` (`completed`, `interrupted`,
+    /// `stopped`, or `failed`) when the swarm run terminates.
+    pub fn record_run_finished(&self, outcome: &str) -> Result<(), BrokerError> {
+        let canonical = validate_run_outcome(outcome)?;
+        let finished_at = Utc::now().to_rfc3339();
+        let guard = self.lock_store()?;
+        guard.atomically(|store| {
+            store.set_meta(RUN_OUTCOME_META_KEY, canonical)?;
+            store.set_meta(FINISHED_AT_UTC_META_KEY, &finished_at)?;
+            Ok(())
+        })
+    }
+
+    /// Increments the integer `meta["premature_parks"]` counter in `run.db` and returns the
+    /// updated total.
+    pub fn increment_premature_parks(&self) -> Result<u64, BrokerError> {
+        let guard = self.lock_store()?;
+        guard.atomically(|store| {
+            let current = store
+                .get_meta(PREMATURE_PARKS_META_KEY)?
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let next = current.saturating_add(1);
+            store.set_meta(PREMATURE_PARKS_META_KEY, &next.to_string())?;
+            Ok(next)
+        })
     }
 
     /// Returns commits in `base..head` that are not covered by any standing independent approval
@@ -994,31 +1032,52 @@ impl SwarmBroker {
         role: RoleId,
         ticket: Option<&str>,
     ) -> Result<String, BrokerError> {
-        if role == RoleId::Reviewer && ticket.is_none() {
-            let prior_reviewer_model = {
+        if role == RoleId::Reviewer {
+            let (prior_reviewer_model, spec_author_model) = {
                 let guard = self.lock_store()?;
                 let members = guard.list_members()?;
                 let mut ticket_rev_model: Option<String> = None;
                 let mut any_rev_model: Option<String> = None;
+                let mut same_ticket_author_model: Option<String> = None;
+                let mut any_author_model: Option<String> = None;
                 for m in members.iter().rev() {
-                    if m.role != RoleId::Reviewer {
-                        continue;
-                    }
-                    if any_rev_model.is_none() {
-                        any_rev_model = Some(m.model.clone());
-                    }
-                    if ticket_rev_model.is_none()
-                        && guard
-                            .get_meta(&format!("ticket:{}", m.name.as_str()))?
-                            .is_some()
+                    if m.role == RoleId::Reviewer
+                        && !crate::core::council::is_council_judge_identity(m.name.as_str())
+                        && !crate::core::council::is_spec_challenger_name(m.name.as_str())
                     {
-                        ticket_rev_model = Some(m.model.clone());
-                        break;
+                        if any_rev_model.is_none() {
+                            any_rev_model = Some(m.model.clone());
+                        }
+                        if ticket_rev_model.is_none()
+                            && guard
+                                .get_meta(&format!("ticket:{}", m.name.as_str()))?
+                                .is_some()
+                        {
+                            ticket_rev_model = Some(m.model.clone());
+                        }
+                    } else if m.role == RoleId::SpecAuthor {
+                        if any_author_model.is_none() {
+                            any_author_model = Some(m.model.clone());
+                        }
+                        if let Some(tid) = ticket
+                            && same_ticket_author_model.is_none()
+                            && guard
+                                .get_meta(&format!("ticket:{}", m.name.as_str()))?
+                                .as_deref()
+                                == Some(tid)
+                        {
+                            same_ticket_author_model = Some(m.model.clone());
+                        }
                     }
                 }
-                ticket_rev_model.or(any_rev_model)
+                (
+                    ticket_rev_model.or(any_rev_model),
+                    same_ticket_author_model.or(any_author_model),
+                )
             };
-            if let Some(ticket_model) = prior_reviewer_model
+
+            if ticket.is_none()
+                && let Some(ticket_model) = prior_reviewer_model
                 && let Ok(selection) = crate::core::providers::select_whole_run_reviewer(
                     &self.models_config,
                     &ticket_model,
@@ -1026,6 +1085,22 @@ impl SwarmBroker {
                 )
             {
                 return Ok(selection.target.model);
+            }
+
+            if let Some(author_model) = spec_author_model {
+                let author_default = self.models_config.resolve(RoleId::SpecAuthor);
+                let author_target = self
+                    .models_config
+                    .configured_target(&author_default, &author_model)
+                    .cloned()
+                    .unwrap_or(author_default);
+                if let Ok(selection) = crate::core::providers::select_spec_reviewer(
+                    &self.models_config,
+                    &author_target,
+                    None,
+                ) {
+                    return Ok(selection.target.model);
+                }
             }
         }
         Ok(self.models_config.resolve(role).model)
@@ -1687,6 +1762,7 @@ impl SwarmBroker {
             }
             let actor_role = store.get_member(author)?.map(|m| m.role);
             let existing = store.get_pdd_spec(&spec_id)?;
+            let is_in_place_revision = existing.is_some();
             if let Some(prev) = &existing {
                 authorize_unlocked_spec_mutation(prev, author, actor_role, "revise_spec")?;
             }
@@ -1725,6 +1801,16 @@ impl SwarmBroker {
             store.save_pdd_spec(&spec)?;
             for old_id in &to_remove {
                 store.delete_pdd_spec(old_id)?;
+            }
+            if is_in_place_revision {
+                let mut revisions: BTreeMap<String, u64> = store
+                    .get_meta(SPEC_REVISIONS_META_KEY)?
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default();
+                let count = revisions.entry(spec.spec_id.clone()).or_insert(0);
+                *count = count.saturating_add(1);
+                let encoded = serde_json::to_string(&revisions).map_err(StoreError::from)?;
+                store.set_meta(SPEC_REVISIONS_META_KEY, &encoded)?;
             }
             Ok(spec)
         })?;
@@ -1778,6 +1864,18 @@ impl SwarmBroker {
         actor: &MemberName,
         spec_id: &str,
     ) -> Result<PddSpec, BrokerError> {
+        if crate::core::council::is_spec_challenger_name(actor.as_str())
+            || crate::core::council::is_council_judge_identity(actor.as_str())
+        {
+            return Err(BrokerError::Core(CoreError::PermissionDenied {
+                actor: actor.as_str().to_owned(),
+                action: "approve_invariants",
+                reason: format!(
+                    "blind council member '{}' cannot approve spec invariants; only an independent @reviewer may call approve_invariants",
+                    actor.as_str()
+                ),
+            }));
+        }
         let role = self.member_role(actor)?;
         if !is_independent_qa_role(role) {
             return Err(BrokerError::Core(CoreError::PermissionDenied {
@@ -2023,6 +2121,24 @@ fn lockable_pdd_spec(
     Ok(spec)
 }
 
+fn stamp_initial_telemetry_meta(store: &BoardStore) -> Result<(), StoreError> {
+    store.atomically(|s| {
+        if s.get_meta(SWARM_RUNNER_VERSION_META_KEY)?.is_none() {
+            s.set_meta(SWARM_RUNNER_VERSION_META_KEY, env!("CARGO_PKG_VERSION"))?;
+        }
+        if s.get_meta(STARTED_AT_UTC_META_KEY)?.is_none() {
+            s.set_meta(STARTED_AT_UTC_META_KEY, &Utc::now().to_rfc3339())?;
+        }
+        if s.get_meta(PREMATURE_PARKS_META_KEY)?.is_none() {
+            s.set_meta(PREMATURE_PARKS_META_KEY, "0")?;
+        }
+        if s.get_meta(SPEC_REVISIONS_META_KEY)?.is_none() {
+            s.set_meta(SPEC_REVISIONS_META_KEY, "{}")?;
+        }
+        Ok(())
+    })
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -2108,5 +2224,56 @@ mod tests {
             matches!(err, Err(BrokerError::Config(ConfigError::Parse { .. }))),
             "expected ConfigError::Parse on malformed repo models.toml, got {err:?}"
         );
+    }
+
+    #[test]
+    fn reopening_legacy_run_without_telemetry_meta_does_not_stamp_fake_keys() {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let run_dir = repo.join(".swarm/runs/legacy-run");
+        std::fs::create_dir_all(&run_dir).expect("mkdir legacy run dir");
+        let db_path = run_dir.join("run.db");
+
+        // Pre-populate an existing run.db that already has a coordinator member but NONE of the
+        // T2 telemetry keys (simulating a pre-T2 run opened via `swarm-runner status`, Hub
+        // history, or `resume`).
+        {
+            let store = BoardStore::open(&db_path).expect("open BoardStore");
+            let coord = MemberRecord {
+                name: MemberName::coordinator(),
+                role: RoleId::Coordinator,
+                parent: None,
+                model: "claude".to_owned(),
+                workspace_mode: WorkspaceMode::Inherit,
+                workspace_path: repo.to_string_lossy().into_owned(),
+                channels: vec![ChannelName::main()],
+                state: MemberState::Waiting,
+                wake_mode: WakeMode::Mentions,
+                wait_since: Seq::ZERO,
+                last_read_seq: Seq::ZERO,
+                last_post_seq: Seq::ZERO,
+                last_error: None,
+                owned_paths: Vec::new(),
+            };
+            store.insert_member(&coord).expect("insert coordinator");
+        }
+
+        let (_broker, _tok) =
+            SwarmBroker::open_with_models_config(repo, run_dir, ModelsConfig::default())
+                .expect("reopen legacy run");
+
+        let reopened_store = BoardStore::open(&db_path).expect("reopen store");
+        for key in [
+            SWARM_RUNNER_VERSION_META_KEY,
+            STARTED_AT_UTC_META_KEY,
+            PREMATURE_PARKS_META_KEY,
+            SPEC_REVISIONS_META_KEY,
+        ] {
+            assert_eq!(
+                reopened_store.get_meta(key).expect("read meta"),
+                None,
+                "reopening an existing pre-T2 run must NOT stamp fake '{key}'"
+            );
+        }
     }
 }

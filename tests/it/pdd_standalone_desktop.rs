@@ -60,6 +60,7 @@ const HEADLESS_CLI_FIRST_ARGS: &[&str] = &[
     "impact",
     "pair",
     "gc",
+    "eval",
     "stop",
     "pr-babysit",
     "help",

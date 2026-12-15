@@ -5,6 +5,7 @@ pub mod check_jobs;
 pub mod config;
 pub mod council;
 pub mod drivers;
+pub mod eval;
 pub mod formal;
 pub mod git;
 pub mod github;

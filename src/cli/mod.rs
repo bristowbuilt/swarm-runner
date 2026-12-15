@@ -39,6 +39,7 @@ use crate::core::remote_auth::{DEFAULT_PAIR_TTL_SECS, is_loopback_ip};
 
 mod bind;
 mod check;
+pub mod eval;
 pub mod gc;
 pub mod hub_mcp;
 pub mod pr_babysit;
@@ -85,6 +86,9 @@ pub enum Commands {
         /// Force a single cross-family reviewer instead of a two-judge council.
         #[arg(long, conflicts_with = "council")]
         no_council: bool,
+        /// Disable lightweight parallel `/council` spec review on Standard/Formal runs.
+        #[arg(long)]
+        no_spec_council: bool,
         /// Disable `TypeSafe` Jev classification and use deterministic Rust defaults.
         #[arg(long)]
         no_jev: bool,
@@ -269,6 +273,8 @@ pub enum Commands {
     /// A report only: it changes nothing. Each item says whether it looks safe to remove and why;
     /// removing anything is left to you.
     Gc(gc::GcArgs),
+    /// Roll up zero-cost longitudinal swarm telemetry from local `.swarm/runs/*/run.db` databases.
+    Eval(eval::EvalArgs),
     /// Gracefully stop a running local `swarm-runner ui` Hub instance.
     Stop(stop::StopArgs),
     /// Babysit an open Pull Request (CI checks, review threads, rebases, bounded fix rounds).
@@ -435,6 +441,7 @@ pub async fn run_cli(cli: Cli) -> ExitCode {
         Commands::PrBabysit(args) => pr_babysit::cmd_pr_babysit(&args).await,
         Commands::HubMcp { hub_url, repo } => hub_mcp::run_hub_mcp_cli(hub_url, repo).await,
         Commands::Gc(args) => gc::cmd_gc(&args),
+        Commands::Eval(args) => eval::cmd_eval(&args),
     }
 }
 
@@ -1350,6 +1357,7 @@ pub fn launch_overrides_from_cli(
             benchmark,
             council,
             no_council,
+            no_spec_council,
             no_jev,
             ..
         } => {
@@ -1372,6 +1380,7 @@ pub fn launch_overrides_from_cli(
                 proof_tier: parsed_tier,
                 benchmark: (*benchmark).then_some(true),
                 council: parsed_council,
+                spec_council: (*no_spec_council).then_some(false),
                 no_jev: *no_jev,
                 ..crate::core::jev::LaunchOverrides::default()
             })

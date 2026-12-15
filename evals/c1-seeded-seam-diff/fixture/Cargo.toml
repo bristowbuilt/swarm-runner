@@ -1,0 +1,7 @@
+[package]
+name = "chat_session_store"
+version = "0.1.0"
+edition = "2021"
+description = "Chat timeline, session management, and request rate-limiting utilities."
+
+[dependencies]

@@ -20,6 +20,7 @@ const EMBEDDED_ROLE_QA: &str = include_str!("../../packs/roles/qa.md");
 const EMBEDDED_ROLE_REVIEWER: &str = include_str!("../../packs/roles/reviewer.md");
 const EMBEDDED_ROLE_SCOUT: &str = include_str!("../../packs/roles/scout.md");
 const EMBEDDED_ROLE_SPEC_AUTHOR: &str = include_str!("../../packs/roles/spec-author.md");
+const EMBEDDED_ROLE_SPEC_CHALLENGER: &str = include_str!("../../packs/roles/spec-challenger.md");
 const EMBEDDED_ROLE_VISUAL_CRITIC: &str = include_str!("../../packs/roles/visual-critic.md");
 
 const EMBEDDED_PRINCIPLE_PROVE_IT_WORKS: &str =
@@ -183,7 +184,8 @@ impl PacksLoader {
         ]
         .into_iter()
         .all(|role| embedded_role_persona(role).is_some_and(|s| !s.trim().is_empty()))
-            && !EMBEDDED_ROLE_COUNCIL_JUDGE.trim().is_empty();
+            && !EMBEDDED_ROLE_COUNCIL_JUDGE.trim().is_empty()
+            && !EMBEDDED_ROLE_SPEC_CHALLENGER.trim().is_empty();
 
         let principles_ok = BUILTIN_PRINCIPLE_NAMES
             .iter()
@@ -307,6 +309,22 @@ impl PacksLoader {
             }
         }
         EMBEDDED_ROLE_COUNCIL_JUDGE.to_owned()
+    }
+
+    /// Loads the dedicated lightweight spec-challenger persona (`spec-challenger.md`) with 3-tier
+    /// precedence: `<target>/.swarm/roles/spec-challenger.md` -> `<packs_root>/roles/spec-challenger.md`
+    /// -> embedded `EMBEDDED_ROLE_SPEC_CHALLENGER`.
+    pub fn load_spec_challenger_persona(&self, target: &Path) -> String {
+        let candidates = [
+            target.join(".swarm/roles/spec-challenger.md"),
+            self.packs_root.join("roles/spec-challenger.md"),
+        ];
+        for path in candidates {
+            if let Ok(content) = fs::read_to_string(&path) {
+                return content;
+            }
+        }
+        EMBEDDED_ROLE_SPEC_CHALLENGER.to_owned()
     }
 
     pub fn load_profile_hints(
