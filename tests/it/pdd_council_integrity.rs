@@ -50,11 +50,12 @@ use swarm_runner::adapters::broker::{AddWorkerParams, AddedWorker, SwarmBroker};
 use swarm_runner::adapters::council::{
     materialize_blind_snapshot_with_artifacts, materialize_blind_snapshot_with_base,
 };
-use swarm_runner::adapters::drivers::TurnRequest;
 use swarm_runner::adapters::drivers::acp::is_acp_turn_tool_allowed;
 use swarm_runner::adapters::drivers::claude_cli::prepare_claude_command;
 use swarm_runner::adapters::drivers::codex_cli::build_codex_exec_args;
 use swarm_runner::adapters::drivers::pi_rpc::build_pi_rpc_args;
+use swarm_runner::adapters::drivers::{BoxTurnFuture, TurnExecutor, TurnOutcome, TurnRequest};
+use swarm_runner::adapters::hub::SwarmHub;
 use swarm_runner::adapters::mcp::build_mcp_router;
 use swarm_runner::adapters::supervisor::{
     is_member_read_only, prepend_parked_brief_if_any, resolve_member_turn_target,
@@ -2667,8 +2668,22 @@ fn probed(id: ProviderId, ready: bool) -> DiscoveredProvider {
     }
 }
 
-#[test]
-fn a4_reviewer_model_selection_skips_unhealthy_providers() {
+struct HubNoopExecutor;
+
+impl TurnExecutor for HubNoopExecutor {
+    fn execute_turn(&self, _req: TurnRequest) -> BoxTurnFuture<'_> {
+        Box::pin(async move {
+            Ok(TurnOutcome {
+                session_id: Some("idle".to_owned()),
+                final_text: "end_turn".to_owned(),
+                quota_exhausted: false,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn a4_reviewer_model_selection_skips_unhealthy_providers() {
     let (_tmp, broker) = reviewer_selection_broker();
     let coord = MemberName::coordinator();
     let pick = |ticket: Option<&str>, healthy: Option<&[ProviderId]>| {
@@ -2777,6 +2792,53 @@ fn a4_reviewer_model_selection_skips_unhealthy_providers() {
             broker.known_healthy_providers()
         ),
     );
+
+    // Hub pre-launch propagation: a catalog discovered before any run launches must be
+    // applied automatically to the newly launched run's broker without spawning CLIs.
+    let hub_tmp = TempDir::new().expect("hub tempdir");
+    let hub_repo = hub_tmp.path().join("hub-repo");
+    init_repo(&hub_repo);
+    let hub = Arc::new(
+        SwarmHub::open(
+            crate::with_saved_models(hub_tmp.path().join("hub-home")),
+            Arc::new(HubNoopExecutor),
+        )
+        .expect("open hub"),
+    );
+    hub.record_provider_catalog(&ProviderCatalog::from_providers(vec![
+        probed(ProviderId::Claude, true),
+        probed(ProviderId::Antigravity, false),
+        probed(ProviderId::Codex, true),
+    ]));
+    let reg = hub.register_repo(&hub_repo).expect("register hub repo");
+    let brief = hub
+        .create_brief_proposal(
+            &reg.id,
+            "Hub pre-launch catalog propagation",
+            "Verify pre-launch healthy provider catalog reaches run broker",
+            &[],
+            ProofTier::Standard,
+        )
+        .expect("create brief");
+    let rec = hub
+        .launch_brief_group(&reg.id, &[brief.id], None, None)
+        .expect("launch hub run");
+    let hub_broker = hub
+        .resolve_run_broker(&reg.id, &rec.run_id)
+        .expect("resolve launched broker");
+    let hub_known = hub_broker.known_healthy_providers();
+    c.check(
+        hub_known.as_ref().is_some_and(|k| {
+            k.len() == 2
+                && k.contains(&ProviderId::Claude)
+                && k.contains(&ProviderId::Codex)
+                && !k.contains(&ProviderId::Antigravity)
+        }),
+        format!(
+            "SwarmHub must propagate a pre-launch provider catalog to a newly launched run's broker, got {hub_known:?}"
+        ),
+    );
+    hub.stop_active_swarm(&reg.id).expect("stop hub run");
     c.finish();
 }
 

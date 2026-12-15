@@ -23,15 +23,39 @@ use crate::core::types::{MemberName, RoleId};
 const SMOKE_TEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 impl<E: TurnExecutor + 'static> SwarmHub<E> {
-    /// Probes the provider CLIs and tells every active run which ones are ready
-    /// ([`crate::adapters::broker::SwarmBroker::record_provider_catalog`]).
-    pub async fn discover_providers(&self) -> ProviderCatalog {
-        let catalog = discover_providers_in(&self.hub_home).await;
+    /// Stores the latest discovered `ProviderCatalog` so runs launched or resumed later receive it,
+    /// and pushes it into every active run broker. Drops `last_provider_catalog` before locking
+    /// `active_swarms` to keep lock ordering acyclic.
+    pub fn record_provider_catalog(&self, catalog: &ProviderCatalog) {
+        if let Ok(mut guard) = self.last_provider_catalog.lock() {
+            *guard = Some(catalog.clone());
+        }
         if let Ok(active) = self.active_swarms.lock() {
             for swarm in active.values() {
-                swarm.broker.record_provider_catalog(&catalog);
+                swarm.broker.record_provider_catalog(catalog);
             }
         }
+    }
+
+    pub(super) fn apply_cached_provider_catalog(
+        &self,
+        broker: &crate::adapters::broker::SwarmBroker,
+    ) {
+        let cached = self
+            .last_provider_catalog
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(catalog) = cached {
+            broker.record_provider_catalog(&catalog);
+        }
+    }
+
+    /// Probes the provider CLIs, caches the catalog for subsequent launches, and tells every active
+    /// run which ones are ready ([`crate::adapters::broker::SwarmBroker::record_provider_catalog`]).
+    pub async fn discover_providers(&self) -> ProviderCatalog {
+        let catalog = discover_providers_in(&self.hub_home).await;
+        self.record_provider_catalog(&catalog);
         catalog
     }
 

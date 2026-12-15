@@ -287,6 +287,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             },
         );
         drop(active_guard);
+        self.apply_cached_provider_catalog(&broker);
 
         if let Ok(mut cache) = self.historical_brokers.lock() {
             cache.remove(&(repo_id.to_owned(), run_id.to_owned()));

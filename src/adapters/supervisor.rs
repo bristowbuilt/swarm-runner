@@ -80,6 +80,7 @@ pub struct RunSummary {
 /// 5. Auto-fails-over models on quota exhaustion and exits cleanly once coordinator posts `[done]`.
 pub struct SwarmSupervisor<E: TurnExecutor + 'static> {
     executor: Arc<E>,
+    probe_providers_in_background: bool,
 }
 
 impl<E: TurnExecutor + 'static> std::fmt::Debug for SwarmSupervisor<E> {
@@ -90,7 +91,18 @@ impl<E: TurnExecutor + 'static> std::fmt::Debug for SwarmSupervisor<E> {
 
 impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
     pub fn new(executor: Arc<E>) -> Self {
-        Self { executor }
+        Self {
+            executor,
+            probe_providers_in_background: false,
+        }
+    }
+
+    /// Opts this standalone CLI supervisor run into a background provider health probe on
+    /// startup so early ticket reviewers can skip unready providers without delaying startup.
+    #[must_use]
+    pub fn with_background_provider_probe(mut self) -> Self {
+        self.probe_providers_in_background = true;
+        self
     }
 
     pub async fn run(&self, opts: RunOptions) -> Result<RunSummary, BrokerError> {
@@ -143,6 +155,7 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
         )
         .await?;
         let broker = Arc::new(broker);
+        maybe_spawn_provider_probe(self.probe_providers_in_background, &broker);
 
         let app = build_mcp_router(Arc::clone(&broker));
         let addr = SocketAddr::from(([127, 0, 0, 1], opts.port));
@@ -207,6 +220,7 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
             .get_goal()?
             .unwrap_or_else(|| "Continue the interrupted swarm run from the board.".to_owned());
         let broker = Arc::new(broker);
+        maybe_spawn_provider_probe(self.probe_providers_in_background, &broker);
 
         let app = build_mcp_router(Arc::clone(&broker));
         let addr = SocketAddr::from(([127, 0, 0, 1], opts.port));
@@ -602,6 +616,16 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
             run_member_loop(executor, ctx, Some(spawn_guard)).await;
         })
     }
+}
+
+fn maybe_spawn_provider_probe(enabled: bool, broker: &Arc<SwarmBroker>) {
+    if !enabled {
+        return;
+    }
+    let probe_broker = Arc::clone(broker);
+    tokio::task::spawn_blocking(move || {
+        let _ = probe_broker.refresh_known_healthy_providers();
+    });
 }
 
 /// A new worker's first message. A blind council member

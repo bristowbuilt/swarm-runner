@@ -522,7 +522,8 @@ async fn cmd_run(
 
     let target_for_pr = target.clone();
     let goal_for_pr = goal.clone();
-    let supervisor = SwarmSupervisor::new(Arc::new(MultiDriverExecutor::new()));
+    let supervisor =
+        SwarmSupervisor::new(Arc::new(MultiDriverExecutor::new())).with_background_provider_probe();
     let opts = RunOptions {
         target,
         run_dir: resolved_run_dir.clone(),
@@ -1019,6 +1020,10 @@ async fn cmd_ui(
             return ExitCode::from(1);
         }
     };
+    let probe_hub = Arc::clone(&hub);
+    tokio::spawn(async move {
+        let _ = probe_hub.discover_providers().await;
+    });
     if remote_mode {
         if let Err(err) = update_remote_settings(&home, Some(true), Some(&bind_ip.to_string())) {
             eprintln!("error: failed to initialize remote access config: {err}");
@@ -1149,7 +1154,8 @@ async fn cmd_resume(
     port: u16,
     watchdog_secs: u64,
 ) -> ExitCode {
-    let supervisor = SwarmSupervisor::new(Arc::new(MultiDriverExecutor::new()));
+    let supervisor =
+        SwarmSupervisor::new(Arc::new(MultiDriverExecutor::new())).with_background_provider_probe();
     let opts = ResumeOptions {
         target,
         run_dir: run_dir.clone(),

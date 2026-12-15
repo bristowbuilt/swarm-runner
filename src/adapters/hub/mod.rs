@@ -51,6 +51,7 @@ pub struct SwarmHub<E: TurnExecutor + 'static> {
     advisor_tokens: Mutex<HashMap<String, String>>,
     advisor_busy: Mutex<HashSet<String>>,
     active_swarms: Mutex<HashMap<String, ActiveSwarm>>,
+    last_provider_catalog: Mutex<Option<crate::core::providers::ProviderCatalog>>,
     active_logins: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     historical_brokers: Mutex<HashMap<(String, String), Arc<SwarmBroker>>>,
     /// Serializes cold-cache `SwarmBroker` opens in `resolve_run_broker` so concurrent requests
@@ -110,6 +111,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             advisor_tokens: Mutex::new(tokens),
             advisor_busy: Mutex::new(HashSet::new()),
             active_swarms: Mutex::new(HashMap::new()),
+            last_provider_catalog: Mutex::new(None),
             active_logins: Mutex::new(HashMap::new()),
             historical_brokers: Mutex::new(HashMap::new()),
             historical_broker_open: Mutex::new(()),
