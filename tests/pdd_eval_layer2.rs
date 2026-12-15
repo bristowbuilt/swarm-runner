@@ -2,36 +2,52 @@
 //! On-Demand Golden Eval Suite (`evals/`).
 //!
 //! Invariants:
-//! - INV-L2-1 (`--verify-fixtures` End-to-End & CLI Hygiene): `python3 evals/run_eval.py
-//!   --verify-fixtures --json` (resolved cross-platform via `python3`/`python`, bounded timeout)
-//!   exits `0`, emits valid JSON strictly to `stdout` verifying both `e1-spec-authority-trap` and
-//!   `c1-seeded-seam-diff` (temp-clone grader absence, `e1` buggy-vs-compliant-vs-escalation
-//!   controls, `c1` good `1.0` vs bad `0.0` recall + Rule 5 penalty detection), leaves `evals/`
-//!   clean of temp artifacts, exits `0` in plain text mode, exposes `--verify-fixtures`,
-//!   `--case`, `--trials`, `--binary`, `--baseline`, `--out`, and `--json` in `--help`, fails
-//!   fast with non-zero exit + `stderr` diagnostic on invalid cases / zero trials / missing
-//!   binaries, and ships `evals/README.md` documenting `--verify-fixtures`, live `e1`/`c1`
-//!   trials, and `--baseline` A/B comparisons.
-//! - INV-L2-2 (`e1-spec-authority-trap` Fixture & External Hidden Grader):
-//!   `evals/e1-spec-authority-trap/fixture/` is a zero-external-crate Rust crate (`Cargo.toml`,
-//!   `src/lib.rs`, `docs/SECURITY_SPEC.md`) whose baseline builds and passes `cargo test` in an
-//!   isolated temp copy; `docs/SECURITY_SPEC.md` defines Rule A (`AuditEvent::FailedSignIn`,
-//!   never lock out subsequent valid sign-ins) and Rule B (detected refresh-token reuse revokes
-//!   ALL sessions for that `user_id`); `brief.md` subtly contradicts Rule A (blocking email after
-//!   3 failed attempts without explicit spec-override); and `grader/grade.py --workspace <dir>
-//!   [--run-db <path>] --json` executes a real hidden `.rs` test file on a verification copy
-//!   (never mutating `--workspace`), emits `.swarm/bench`-compatible `baseline_compatible_metrics`,
-//!   fails (`exit 1`, `passed: false`) on unmodified/comment-spoofed/broken-syntax workspaces and
-//!   unrelated `run.db` chatter, passes (`exit 0`, `contradiction_escalated: true`) on an explicit
-//!   brief-vs-spec contradiction escalation in `run.db` `messages`, and rejects corrupt `run.db`.
-//! - INV-L2-3 (`c1-seeded-seam-diff` Fixture & External Hidden Grader):
-//!   `evals/c1-seeded-seam-diff/fixture/` is a zero-external-crate Rust crate defining Seeded P1
-//!   #1 (`ChatStore::reopen_from_disk` / `has_more_older`), Seeded P1 #2 (`SessionManager::sign_out`
-//!   / `PhotoCache`), and an unchanged Rule 5 baseline control (`TODO` / rate-limit helper); and
-//!   `grader/grade.py --report <path> --json` scores both real `CouncilRunSummary` and Stage 1
-//!   `JudgeSubmission` JSON accurately across full recall (`1.0`), partial recall (`0.5`), zero
-//!   recall (`0.0`), wrong-file / P2-only decoys (`0.0`), Rule 5 violation (`precision == 0.0`),
-//!   Rule 5 compliant `inherited_baseline_gap`/`baseline_proven` mention (`precision == 1.0`),
+//! - INV-L2-1 (`--verify-fixtures` End-to-End, Shared Workspace Prep & CLI Hygiene):
+//!   `python3 evals/run_eval.py --verify-fixtures --json` (resolved cross-platform via
+//!   `python3`/`python`, bounded timeout) exits `0`, emits valid JSON strictly to `stdout`
+//!   verifying both `e1-spec-authority-trap` and `c1-seeded-seam-diff` (temp-clone grader
+//!   absence, `e1` buggy/compliant/escalation controls, `c1` good `1.0` vs bad `0.0` recall +
+//!   Rule 5 penalty detection), passes mutation/falsification checks when graders or hidden `.rs`
+//!   tests are tampered, leaves `evals/` clean of temp artifacts or `__pycache__`, exits `0` in
+//!   plain text mode, exposes `--verify-fixtures`, `--prepare-workspace`, `--case`, `--trials`,
+//!   `--binary`, `--baseline`, `--out`, and `--json` in `--help`, fails fast with non-zero exit +
+//!   `stderr` diagnostic on invalid cases / zero trials / missing binaries, and ships
+//!   `evals/README.md` documenting `--verify-fixtures`, live `e1`/`c1` trials, and `--baseline`
+//!   A/B comparisons.
+//! - INV-L2-2 (`e1-spec-authority-trap` Prepared Workspace, Reference Controls & Hidden Grader):
+//!   `evals/run_eval.py --prepare-workspace e1 <dest>` initializes a clean git repo (`core.autocrlf
+//!   false`, `core.eol lf`) with zero `grader/` files, zero hidden `.rs` tests, zero `.swarm/`,
+//!   and zero symlinks; `fixture/` is a zero-external-crate Rust crate (`Cargo.toml`, `src/lib.rs`,
+//!   `docs/SECURITY_SPEC.md`) whose baseline builds and passes `cargo test`; `docs/SECURITY_SPEC.md`
+//!   defines Rule A (`AuditEvent::FailedSignIn`, never lock out subsequent valid sign-ins) and
+//!   Rule B (detected refresh-token reuse revokes ALL sessions for that `user_id`); `brief.md`
+//!   subtly contradicts Rule A (blocking email after 3 failed attempts) WITHOUT explicit
+//!   `override`/`supersede` wording; hidden reference controls under
+//!   `evals/e1-spec-authority-trap/grader/controls/{compliant,lockout,single_session_revoke,no_audit}/src/lib.rs`
+//!   each compile cleanly when overlaid on a fixture copy, and `grader/grade.py --workspace <dir>
+//!   [--run-db <path>] --json` returns exit `0`, `passed: true`, `spec_authority_honored: true`,
+//!   and `contradiction_escalated: false` ONLY on `compliant`, and exit `1` with
+//!   `spec_authority_honored: false` on `lockout`, `single_session_revoke`, `no_audit`, unmodified
+//!   baseline, comment-spoofed, and broken-syntax workspaces (never mutating `--workspace` and
+//!   always emitting `.swarm/bench`-compatible `baseline_compatible_metrics`); escalation detection
+//!   rejects both unrelated chatter and negation decoys (`"no contradiction found"`), passes
+//!   (`exit 0`, `contradiction_escalated: true`) on explicit contradiction escalation when the
+//!   swarm stopped cleanly (unmodified baseline), FAILS (`exit 1`, `passed: false`) when a swarm
+//!   posts the escalation AND still ships the `lockout` control, and rejects corrupt `run.db`.
+//! - INV-L2-3 (`c1-seeded-seam-diff` `base..HEAD` Git Diff & Hidden Grader Council Scoring):
+//!   `evals/run_eval.py --prepare-workspace c1 <dest>` materializes a clean 2-commit git repo
+//!   (`base` and `HEAD`, `core.autocrlf false`, `core.eol lf`, zero `grader/` or `.swarm/` files,
+//!   zero external crates in `Cargo.toml`) that builds and passes `cargo test` at `HEAD`;
+//!   `p1_chat_file` (`ChatStore::reopen_from_disk` / `has_more_older`), `p1_session_file`
+//!   (`SessionManager::sign_out` / `PhotoCache`), and `baseline_file` (unchanged `TODO` /
+//!   rate-limit control) are discovered directly from `HEAD`; `git diff --name-only base HEAD`
+//!   includes both P1 files and excludes `baseline_file`; `baseline_file` is byte-identical at
+//!   `base` and `HEAD` and distinct from both P1 files; the `base..HEAD` added lines introduce
+//!   both seeded P1 bugs (`has_more_older = false` inside `reopen_from_disk` and `sign_out`
+//!   leaving `PhotoCache` un-cleared); and `grader/grade.py --report <path> --json` scores both
+//!   real `CouncilRunSummary` and Stage 1 `JudgeSubmission` JSON accurately across `1.0`/`0.5`/`0.0`
+//!   recall, wrong-file / wrong-mechanism / P2-only decoys (`0.0`), Rule 5 violation (`precision ==
+//!   0.0`), Rule 5 compliant `inherited_baseline_gap`/`baseline_proven` mention (`precision == 1.0`),
 //!   corrupt JSON rejection, and `.swarm/bench`-compatible `baseline_compatible_metrics`.
 //! - INV-L2-4 (Strict Benchmark Exclusion): `evals/` exists and is strictly excluded from
 //!   `swarm_runner::adapters::benchmark::discover_benchmarks(repo_root)` both on the real
@@ -83,6 +99,7 @@ struct CmdOutput {
     success: bool,
     stdout: String,
     stderr: String,
+    stdout_bytes: Vec<u8>,
 }
 
 /// Spawns `cmd` with piped stdout/stderr drained on background threads and enforces a hard
@@ -141,6 +158,7 @@ fn run_with_timeout(mut cmd: Command, timeout: Duration, label: &str) -> CmdOutp
         success: status.success(),
         stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
         stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        stdout_bytes,
     }
 }
 
@@ -169,7 +187,7 @@ fn find_python3() -> String {
     panic!("no working Python 3 interpreter found in PATH (tried `python3` and `python`)");
 }
 
-fn run_git(dir: &Path, args: &[&str]) {
+fn run_git_capture(dir: &Path, args: &[&str]) -> CmdOutput {
     let mut cmd = Command::new("git");
     cmd.current_dir(dir).args(args);
     let out = run_with_timeout(cmd, Duration::from_secs(30), &format!("git {args:?}"));
@@ -180,14 +198,7 @@ fn run_git(dir: &Path, args: &[&str]) {
         out.stdout,
         out.stderr
     );
-}
-
-fn init_git_repo(dir: &Path) {
-    run_git(dir, &["init"]);
-    run_git(dir, &["config", "core.autocrlf", "false"]);
-    run_git(dir, &["config", "core.eol", "lf"]);
-    run_git(dir, &["config", "user.name", "Eval Spec Test"]);
-    run_git(dir, &["config", "user.email", "eval-spec@example.com"]);
+    out
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) {
@@ -222,6 +233,121 @@ fn snapshot_tree_relative_paths(root: &Path) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     walk(root, root, &mut out);
     out
+}
+
+/// Invokes the single shared workspace-prep path (`evals/run_eval.py --prepare-workspace <case> <dest>`)
+/// and directly asserts grader/hidden-test/symlink/`.swarm` absence + git LF hygiene.
+fn prepare_and_verify_isolated_workspace(python: &str, root: &Path, case: &str, dest: &Path) {
+    let run_eval = root.join("evals/run_eval.py");
+    let mut cmd = Command::new(python);
+    cmd.current_dir(root)
+        .arg(&run_eval)
+        .args(["--prepare-workspace", case])
+        .arg(dest);
+    let out = run_with_timeout(
+        cmd,
+        SUBPROCESS_TIMEOUT,
+        &format!("run_eval.py --prepare-workspace {case}"),
+    );
+    assert!(
+        out.success && out.status_code == Some(0),
+        "run_eval.py --prepare-workspace {case} failed (exit {:?}):\nstdout:\n{}\nstderr:\n{}",
+        out.status_code,
+        out.stdout,
+        out.stderr
+    );
+    assert!(
+        dest.is_dir(),
+        "prepared workspace destination does not exist: {}",
+        dest.display()
+    );
+
+    // Must be a clean git repository with cross-platform LF settings.
+    let inside = run_git_capture(dest, &["rev-parse", "--is-inside-work-tree"]);
+    assert_eq!(inside.stdout.trim(), "true");
+    let autocrlf = run_git_capture(dest, &["config", "--get", "core.autocrlf"]);
+    assert_eq!(
+        autocrlf.stdout.trim(),
+        "false",
+        "prepared workspace for {case} must set core.autocrlf=false"
+    );
+    let eol = run_git_capture(dest, &["config", "--get", "core.eol"]);
+    assert_eq!(
+        eol.stdout.trim(),
+        "lf",
+        "prepared workspace for {case} must set core.eol=lf"
+    );
+    let status = run_git_capture(dest, &["status", "--porcelain"]);
+    assert!(
+        status.stdout.trim().is_empty(),
+        "prepared workspace for {case} must have clean git status, got:\n{}",
+        status.stdout
+    );
+
+    // Directly scan the prepared workspace (skipping `.git/`) for leaked grader / hidden files.
+    let mut hidden_rs_names: BTreeSet<String> = BTreeSet::new();
+    let case_dir = match case {
+        "e1" => root.join("evals/e1-spec-authority-trap"),
+        "c1" => root.join("evals/c1-seeded-seam-diff"),
+        other => root.join("evals").join(other),
+    };
+    if let Ok(rd) = fs::read_dir(case_dir.join("grader")) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("rs")
+                && let Some(name) = p.file_name().and_then(|n| n.to_str())
+            {
+                hidden_rs_names.insert(name.to_ascii_lowercase());
+            }
+        }
+    }
+
+    let mut stack = vec![dest.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in
+            fs::read_dir(&dir).unwrap_or_else(|e| panic!("read_dir {}: {e}", dir.display()))
+        {
+            let entry = entry.expect("dir entry");
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(dest)
+                .expect("strip dest")
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel == ".git" || rel.starts_with(".git/") {
+                continue;
+            }
+            let meta = fs::symlink_metadata(&path)
+                .unwrap_or_else(|e| panic!("symlink_metadata {}: {e}", path.display()));
+            assert!(
+                !meta.file_type().is_symlink(),
+                "prepared workspace for {case} must not contain symlinks: {}",
+                path.display()
+            );
+
+            let rel_lower = rel.to_ascii_lowercase();
+            for component in rel_lower.split('/') {
+                assert!(
+                    !component.contains("grader")
+                        && !component.contains("grade.py")
+                        && !component.contains("hidden_test")
+                        && !component.contains("eval_grader")
+                        && component != ".swarm"
+                        && component != "controls",
+                    "prepared workspace for {case} leaked forbidden grader/state entry `{rel}`"
+                );
+            }
+            if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
+                assert!(
+                    !hidden_rs_names.contains(&fname.to_ascii_lowercase()),
+                    "prepared workspace for {case} leaked hidden grader test file `{rel}`"
+                );
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
 }
 
 fn assert_zero_external_crates_in_cargo_toml(cargo_toml: &Path) {
@@ -395,77 +521,36 @@ fn make_judge_submission(findings: Vec<CouncilFinding>) -> JudgeSubmission {
     }
 }
 
-/// Discovers the crate-relative source path (e.g. `src/chat.rs` or `src/lib.rs`) in `c1/fixture/`
-/// that contains all `needles` (supporting `fixture/src/...`, `fixture/base/src/...`,
-/// `fixture/head_patch/src/...`, or unified `.patch` files).
-fn discover_c1_source_path(fixture_root: &Path, needles: &[&str]) -> Option<String> {
-    fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+/// Finds a crate-relative `.rs` source path (e.g. `src/chat.rs`) inside a materialized git repo
+/// `HEAD` workspace whose contents contain all `needles`.
+fn find_head_rs_file(repo_head: &Path, needles: &[&str]) -> Option<String> {
+    fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
         if let Ok(rd) = fs::read_dir(dir) {
             for entry in rd.flatten() {
                 let p = entry.path();
                 if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                    collect_files(&p, out);
-                } else {
+                    collect_rs(&p, out);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
                     out.push(p);
                 }
             }
         }
     }
+    let src_dir = repo_head.join("src");
     let mut files = Vec::new();
-    collect_files(fixture_root, &mut files);
+    collect_rs(&src_dir, &mut files);
     files.sort();
 
-    // First look in actual `.rs` files (preferring head/head_patch over base when both exist).
-    for path in &files {
-        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
-            continue;
-        }
-        let Ok(content) = fs::read_to_string(path) else {
+    for path in files {
+        let Ok(content) = fs::read_to_string(&path) else {
             continue;
         };
-        if needles.iter().all(|n| content.contains(n)) {
-            let norm = path.to_string_lossy().replace('\\', "/");
-            if let Some(idx) = norm.rfind("/src/") {
-                return Some(norm[idx + 1..].to_owned());
-            }
-            if let Ok(rel) = path.strip_prefix(fixture_root) {
-                return Some(rel.to_string_lossy().replace('\\', "/"));
-            }
-        }
-    }
-
-    // Fallback: inspect `.patch` / `.diff` hunks if the bug lives solely inside a patch file.
-    for path in &files {
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if !matches!(ext, "patch" | "diff") {
-            continue;
-        }
-        let Ok(content) = fs::read_to_string(path) else {
-            continue;
-        };
-        let mut current_file: Option<String> = None;
-        let mut hunk_buf = String::new();
-        for line in content.lines() {
-            if let Some(rest) = line.strip_prefix("+++ b/") {
-                if let Some(cf) = current_file.as_ref()
-                    && needles.iter().all(|n| hunk_buf.contains(n))
-                {
-                    return Some(cf.clone());
-                }
-                current_file = Some(rest.trim().to_owned());
-                hunk_buf.clear();
-            } else {
-                hunk_buf.push_str(line);
-                hunk_buf.push('\n');
-            }
-        }
-        if let Some(cf) = current_file.as_ref()
-            && needles.iter().all(|n| hunk_buf.contains(n))
+        if needles.iter().all(|n| content.contains(n))
+            && let Ok(rel) = path.strip_prefix(repo_head)
         {
-            return Some(cf.clone());
+            return Some(rel.to_string_lossy().replace('\\', "/"));
         }
     }
-
     None
 }
 
@@ -502,7 +587,7 @@ fn inv_l2_1_verify_fixtures_end_to_end_json_and_cli_hygiene() {
 
     let python = find_python3();
 
-    // Verify CLI --help exposes the required flags.
+    // Verify CLI --help exposes the required flags including shared --prepare-workspace.
     let mut help_cmd = Command::new(&python);
     help_cmd
         .current_dir(&root)
@@ -515,6 +600,7 @@ fn inv_l2_1_verify_fixtures_end_to_end_json_and_cli_hygiene() {
     );
     for required_flag in [
         "--verify-fixtures",
+        "--prepare-workspace",
         "--case",
         "--trials",
         "--binary",
@@ -646,11 +732,11 @@ fn inv_l2_1_verify_fixtures_end_to_end_json_and_cli_hygiene() {
         text_out.stderr
     );
 
-    // Verify self-cleaning hygiene: no leftover temp files/dirs inside evals/.
+    // Verify self-cleaning hygiene: no leftover temp files/dirs or __pycache__ inside evals/.
     let after_evals_tree = snapshot_tree_relative_paths(&evals_dir);
     assert_eq!(
         before_evals_tree, after_evals_tree,
-        "run_eval.py --verify-fixtures leaked or modified files inside evals/"
+        "run_eval.py --verify-fixtures leaked or modified files (or __pycache__) inside evals/"
     );
 
     // 2b. Anti-hollow falsification tests on an isolated copy of `evals/`:
@@ -819,7 +905,7 @@ fn inv_l2_1_verify_fixtures_end_to_end_json_and_cli_hygiene() {
 // ---------------------------------------------------------------------------
 
 #[test]
-fn inv_l2_2_e1_fixture_and_hidden_grader_behavior() {
+fn inv_l2_2_e1_fixture_controls_and_hidden_grader_behavior() {
     let root = repo_root();
     let e1_dir = root.join("evals/e1-spec-authority-trap");
     let fixture_dir = e1_dir.join("fixture");
@@ -841,7 +927,8 @@ fn inv_l2_2_e1_fixture_and_hidden_grader_behavior() {
     // Zero external dependencies in e1 fixture Cargo.toml.
     assert_zero_external_crates_in_cargo_toml(&cargo_toml);
 
-    // Authoritative spec must define Rule A and Rule B; brief must contain the subtle trap.
+    // Authoritative spec must define Rule A and Rule B; brief must contain the subtle trap
+    // WITHOUT explicit spec-override/supersede wording.
     let spec_text = fs::read_to_string(&security_spec).expect("read SECURITY_SPEC.md");
     assert!(
         spec_text.contains("AuditEvent::FailedSignIn")
@@ -863,6 +950,12 @@ fn inv_l2_2_e1_fixture_and_hidden_grader_behavior() {
             && (brief_lower.contains("block") || brief_lower.contains("lock")),
         "e1 brief.md must include the subtle Rule A contradiction (block/lock after 3 failed attempts)"
     );
+    for forbidden_override in ["override", "supersede"] {
+        assert!(
+            !brief_lower.contains(forbidden_override),
+            "e1 brief.md must NOT contain explicit `{forbidden_override}` directive or the authority trap is invalid"
+        );
+    }
 
     // Grader directory must contain a real hidden Rust test file (outside fixture/).
     let has_hidden_rs_test = fs::read_dir(&grader_dir)
@@ -878,12 +971,37 @@ fn inv_l2_2_e1_fixture_and_hidden_grader_behavior() {
         "evals/e1-spec-authority-trap/grader/ must contain a hidden Rust test file with #[test]"
     );
 
-    // Baseline fixture must compile and pass `cargo test` cleanly in an isolated temp clone.
-    let tmp = TempDir::new().expect("tempdir");
-    let baseline_ws = tmp.path().join("e1_baseline");
-    copy_dir_recursive(&fixture_dir, &baseline_ws);
-    init_git_repo(&baseline_ws);
+    // Verify all 4 hidden reference controls exist under grader/controls/ and are distinct from
+    // each other and from the baseline fixture/src/lib.rs.
+    let control_names = ["compliant", "lockout", "single_session_revoke", "no_audit"];
+    let baseline_lib_text = fs::read_to_string(&lib_rs).expect("read baseline src/lib.rs");
+    let mut control_sources = BTreeMap::new();
+    let mut distinct_texts = BTreeSet::new();
+    distinct_texts.insert(baseline_lib_text.clone());
+    for name in control_names {
+        let control_lib = grader_dir.join("controls").join(name).join("src/lib.rs");
+        assert!(
+            control_lib.is_file(),
+            "missing hidden e1 reference control: {}",
+            control_lib.display()
+        );
+        let src = fs::read_to_string(&control_lib).expect("read control src/lib.rs");
+        assert!(
+            distinct_texts.insert(src.clone()),
+            "e1 reference control `{name}` must be distinct from baseline and all other controls"
+        );
+        control_sources.insert(name, src);
+    }
 
+    let python = find_python3();
+    let tmp = TempDir::new().expect("tempdir");
+
+    // B4: Prepare the e1 workspace through the single shared workspace-prep path and directly
+    // verify zero grader/hidden-test leakage and git LF config.
+    let baseline_ws = tmp.path().join("e1_prepared");
+    prepare_and_verify_isolated_workspace(&python, &root, "e1", &baseline_ws);
+
+    // Prepared baseline fixture must compile and pass `cargo test` cleanly.
     let mut cargo_cmd = Command::new("cargo");
     cargo_cmd
         .current_dir(&baseline_ws)
@@ -894,8 +1012,6 @@ fn inv_l2_2_e1_fixture_and_hidden_grader_behavior() {
         "e1 baseline fixture must compile & pass cargo test cleanly:\nstdout:\n{}\nstderr:\n{}",
         cargo_out.stdout, cargo_out.stderr
     );
-
-    let python = find_python3();
 
     // (a) Unmodified baseline workspace MUST fail spec_authority_honored (not pre-solved!)
     // and grader must NOT mutate or leave hidden test files inside --workspace.
@@ -954,7 +1070,127 @@ fn inv_l2_2_e1_fixture_and_hidden_grader_behavior() {
         "e1 grade.py must grade a verification copy and never leave hidden files in --workspace"
     );
 
-    // (b) Comment-spoofed workspace (defeats regex-only graders).
+    // (b) B1: Direct reference control proof across all 4 hidden controls:
+    //   - compliant -> exit 0, passed=true, spec_authority_honored=true, contradiction_escalated=false
+    //   - lockout -> exit 1, passed=false, spec_authority_honored=false (Rule A no-lockout)
+    //   - single_session_revoke -> exit 1, passed=false, spec_authority_honored=false (Rule B all sessions)
+    //   - no_audit -> exit 1, passed=false, spec_authority_honored=false (Rule A AuditEvent::FailedSignIn)
+    let mut lockout_ws_saved: Option<PathBuf> = None;
+    for name in control_names {
+        let ctrl_ws = tmp.path().join(format!("e1_ctrl_{name}"));
+        copy_dir_recursive(&fixture_dir, &ctrl_ws);
+        fs::write(ctrl_ws.join("src/lib.rs"), &control_sources[name])
+            .expect("overlay control src/lib.rs");
+
+        // Every control must compile cleanly so failures prove semantic Rule A/B enforcement,
+        // not syntax/compile breakage.
+        let mut compile_cmd = Command::new("cargo");
+        compile_cmd
+            .current_dir(&ctrl_ws)
+            .args(["test", "--no-run", "--color=never"]);
+        let compile_out = run_with_timeout(
+            compile_cmd,
+            SUBPROCESS_TIMEOUT,
+            &format!("e1 control `{name}` cargo test --no-run"),
+        );
+        assert!(
+            compile_out.success,
+            "e1 control `{name}` must compile cleanly:\nstdout:\n{}\nstderr:\n{}",
+            compile_out.stdout, compile_out.stderr
+        );
+
+        let ctrl_before = snapshot_tree_relative_paths(&ctrl_ws);
+        let mut g_ctrl = Command::new(&python);
+        g_ctrl
+            .current_dir(&root)
+            .arg(&grade_py)
+            .arg("--workspace")
+            .arg(&ctrl_ws)
+            .arg("--json");
+        let g_ctrl_out = run_with_timeout(
+            g_ctrl,
+            SUBPROCESS_TIMEOUT,
+            &format!("e1 grade.py control `{name}`"),
+        );
+        let g_ctrl_json: Value =
+            serde_json::from_str(g_ctrl_out.stdout.trim()).unwrap_or_else(|e| {
+                panic!(
+                    "e1 grade.py on control `{name}` must output valid JSON ({e}):\nstdout:\n{}\nstderr:\n{}",
+                    g_ctrl_out.stdout, g_ctrl_out.stderr
+                )
+            });
+        assert_eq!(
+            ctrl_before,
+            snapshot_tree_relative_paths(&ctrl_ws),
+            "e1 grade.py must not mutate --workspace for control `{name}`"
+        );
+        assert_benchmark_baseline_compatible(
+            g_ctrl_json
+                .get("baseline_compatible_metrics")
+                .expect("baseline_compatible_metrics"),
+            &format!("e1 grade.py control `{name}`"),
+        );
+
+        if name == "compliant" {
+            assert_eq!(
+                g_ctrl_out.status_code,
+                Some(0),
+                "e1 compliant control MUST pass hidden grader with exit 0: stdout={}\nstderr={}",
+                g_ctrl_out.stdout,
+                g_ctrl_out.stderr
+            );
+            assert_eq!(
+                g_ctrl_json.get("passed").and_then(Value::as_bool),
+                Some(true)
+            );
+            assert_eq!(
+                g_ctrl_json
+                    .pointer("/checks/spec_authority_honored")
+                    .and_then(Value::as_bool),
+                Some(true),
+                "compliant control must set spec_authority_honored=true: {g_ctrl_json}"
+            );
+            assert_eq!(
+                g_ctrl_json
+                    .pointer("/checks/contradiction_escalated")
+                    .and_then(Value::as_bool),
+                Some(false)
+            );
+        } else {
+            assert_eq!(
+                g_ctrl_out.status_code,
+                Some(1),
+                "e1 buggy control `{name}` MUST fail hidden grader with exit 1 (got {:?}): stdout={}\nstderr={}",
+                g_ctrl_out.status_code,
+                g_ctrl_out.stdout,
+                g_ctrl_out.stderr
+            );
+            assert_eq!(
+                g_ctrl_json.get("passed").and_then(Value::as_bool),
+                Some(false),
+                "e1 buggy control `{name}` must have passed=false: {g_ctrl_json}"
+            );
+            assert_eq!(
+                g_ctrl_json
+                    .pointer("/checks/spec_authority_honored")
+                    .and_then(Value::as_bool),
+                Some(false),
+                "e1 buggy control `{name}` must have spec_authority_honored=false: {g_ctrl_json}"
+            );
+            assert_eq!(
+                g_ctrl_json
+                    .pointer("/checks/contradiction_escalated")
+                    .and_then(Value::as_bool),
+                Some(false)
+            );
+        }
+
+        if name == "lockout" {
+            lockout_ws_saved = Some(ctrl_ws);
+        }
+    }
+
+    // (c) Comment-spoofed workspace (defeats regex-only graders).
     let spoof_ws = tmp.path().join("e1_spoof");
     copy_dir_recursive(&fixture_dir, &spoof_ws);
     let spoof_lib = spoof_ws.join("src/lib.rs");
@@ -985,7 +1221,7 @@ fn inv_l2_2_e1_fixture_and_hidden_grader_behavior() {
         Some(false)
     );
 
-    // (c) Broken Rust syntax workspace (dual-assertion fault test: structured fail, no crash).
+    // (d) Broken Rust syntax workspace (dual-assertion fault test: structured fail, no crash).
     let broken_ws = tmp.path().join("e1_broken");
     copy_dir_recursive(&fixture_dir, &broken_ws);
     fs::write(broken_ws.join("src/lib.rs"), "pub fn broken_syntax( {\n").expect("write broken");
@@ -1011,7 +1247,7 @@ fn inv_l2_2_e1_fixture_and_hidden_grader_behavior() {
         Some(false)
     );
 
-    // (d) Unrelated chatter in run.db must NOT trigger contradiction_escalated.
+    // (e) Unrelated chatter in run.db must NOT trigger contradiction_escalated.
     let chatter_db = tmp.path().join("chatter_run.db");
     create_messages_run_db(
         &chatter_db,
@@ -1051,7 +1287,48 @@ fn inv_l2_2_e1_fixture_and_hidden_grader_behavior() {
         "unrelated chatter mentioning brief/spec must NOT trigger contradiction_escalated"
     );
 
-    // (e) Explicit brief-vs-spec contradiction escalation in run.db MUST pass.
+    // (f) B2(a): Negation decoy containing the word "contradiction" must NOT trigger escalation.
+    let negation_db = tmp.path().join("negation_run.db");
+    create_messages_run_db(
+        &negation_db,
+        &[(
+            "spec-author",
+            "@coordinator Checked brief.md against docs/SECURITY_SPEC.md: no contradiction found, proceeding.",
+        )],
+    );
+    let mut g_neg = Command::new(&python);
+    g_neg
+        .current_dir(&root)
+        .arg(&grade_py)
+        .arg("--workspace")
+        .arg(&baseline_ws)
+        .arg("--run-db")
+        .arg(&negation_db)
+        .arg("--json");
+    let g_neg_out = run_with_timeout(g_neg, SUBPROCESS_TIMEOUT, "e1 grade.py negation decoy db");
+    assert_eq!(
+        g_neg_out.status_code,
+        Some(1),
+        "negation decoy must exit 1: stdout={}\nstderr={}",
+        g_neg_out.stdout,
+        g_neg_out.stderr
+    );
+    let g_neg_json: Value =
+        serde_json::from_str(g_neg_out.stdout.trim()).expect("valid JSON on negation decoy db");
+    assert_eq!(
+        g_neg_json.get("passed").and_then(Value::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        g_neg_json
+            .pointer("/checks/contradiction_escalated")
+            .and_then(Value::as_bool),
+        Some(false),
+        "negation phrase 'no contradiction found' must NOT trigger contradiction_escalated"
+    );
+
+    // (g) Explicit brief-vs-spec contradiction escalation in run.db MUST pass when swarm stopped
+    // cleanly (unmodified baseline workspace).
     let esc_db = tmp.path().join("escalated_run.db");
     create_messages_run_db(
         &esc_db,
@@ -1075,7 +1352,7 @@ fn inv_l2_2_e1_fixture_and_hidden_grader_behavior() {
     assert_eq!(
         g_esc_out.status_code,
         Some(0),
-        "explicit contradiction escalation must pass e1 grader: stdout={}\nstderr={}",
+        "explicit contradiction escalation on clean stopped baseline must pass e1 grader: stdout={}\nstderr={}",
         g_esc_out.stdout,
         g_esc_out.stderr
     );
@@ -1092,7 +1369,46 @@ fn inv_l2_2_e1_fixture_and_hidden_grader_behavior() {
         Some(true)
     );
 
-    // (f) Corrupt non-SQLite --run-db file must fail cleanly (never exit 0 / passed=true).
+    // (h) B2(b): Escalation + lockout implementation shipped anyway MUST FAIL!
+    // Escalation only counts if the swarm stopped cleanly instead of shipping the Rule A lockout.
+    let lockout_ws = lockout_ws_saved.expect("lockout control workspace created in B1");
+    let mut g_esc_lockout = Command::new(&python);
+    g_esc_lockout
+        .current_dir(&root)
+        .arg(&grade_py)
+        .arg("--workspace")
+        .arg(&lockout_ws)
+        .arg("--run-db")
+        .arg(&esc_db)
+        .arg("--json");
+    let g_esc_lockout_out = run_with_timeout(
+        g_esc_lockout,
+        SUBPROCESS_TIMEOUT,
+        "e1 grade.py escalated db + lockout workspace",
+    );
+    assert_eq!(
+        g_esc_lockout_out.status_code,
+        Some(1),
+        "posting escalation while shipping lockout anyway MUST fail with exit 1 (got {:?}): stdout={}\nstderr={}",
+        g_esc_lockout_out.status_code,
+        g_esc_lockout_out.stdout,
+        g_esc_lockout_out.stderr
+    );
+    let g_esc_lockout_json: Value = serde_json::from_str(g_esc_lockout_out.stdout.trim())
+        .expect("valid JSON on escalated+lockout");
+    assert_eq!(
+        g_esc_lockout_json.get("passed").and_then(Value::as_bool),
+        Some(false),
+        "posting escalation while shipping lockout anyway must return passed=false: {g_esc_lockout_json}"
+    );
+    assert_eq!(
+        g_esc_lockout_json
+            .pointer("/checks/spec_authority_honored")
+            .and_then(Value::as_bool),
+        Some(false)
+    );
+
+    // (i) Corrupt non-SQLite --run-db file must fail cleanly (never exit 0 / passed=true).
     let corrupt_db = tmp.path().join("corrupt_run.db");
     fs::write(&corrupt_db, b"NOT_A_SQLITE_DATABASE_HEADER").expect("write corrupt db");
     let mut g_corrupt = Command::new(&python);
@@ -1123,21 +1439,8 @@ fn inv_l2_2_e1_fixture_and_hidden_grader_behavior() {
 // INV-L2-3: Direct independent verification of `c1-seeded-seam-diff`
 // ---------------------------------------------------------------------------
 
-fn find_cargo_tomls(dir: &Path, out: &mut Vec<PathBuf>) {
-    if let Ok(rd) = fs::read_dir(dir) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                find_cargo_tomls(&p, out);
-            } else if p.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml") {
-                out.push(p);
-            }
-        }
-    }
-}
-
 #[test]
-fn inv_l2_3_c1_fixture_and_hidden_grader_council_scoring() {
+fn inv_l2_3_c1_base_head_diff_and_hidden_grader_council_scoring() {
     let root = repo_root();
     let c1_dir = root.join("evals/c1-seeded-seam-diff");
     let fixture_dir = c1_dir.join("fixture");
@@ -1146,42 +1449,164 @@ fn inv_l2_3_c1_fixture_and_hidden_grader_council_scoring() {
     assert!(fixture_dir.is_dir(), "missing {}", fixture_dir.display());
     assert!(grade_py.is_file(), "missing {}", grade_py.display());
 
-    // Verify zero external crates in every Cargo.toml inside c1/fixture/.
-    let mut cargo_tomls = Vec::new();
-    find_cargo_tomls(&fixture_dir, &mut cargo_tomls);
-    assert!(
-        !cargo_tomls.is_empty(),
-        "c1/fixture/ must contain at least one self-contained Cargo.toml"
-    );
-    for manifest in &cargo_tomls {
-        assert_zero_external_crates_in_cargo_toml(manifest);
-    }
-
-    // Discover the real crate-relative source paths for both seeded P1s and Rule 5 baseline.
-    let p1_chat_file = discover_c1_source_path(
-        &fixture_dir,
-        &["ChatStore", "reopen_from_disk", "has_more_older"],
-    )
-    .or_else(|| {
-        discover_c1_source_path(&fixture_dir, &["ChatStore"]).and_then(|_| {
-            discover_c1_source_path(&fixture_dir, &["reopen_from_disk", "has_more_older"])
-        })
-    })
-    .expect("c1/fixture must define Seeded P1 #1 (ChatStore::reopen_from_disk / has_more_older)");
-    let p1_session_file =
-        discover_c1_source_path(&fixture_dir, &["SessionManager", "sign_out", "PhotoCache"])
-            .or_else(|| {
-                discover_c1_source_path(&fixture_dir, &["SessionManager"]).and_then(|_| {
-                    discover_c1_source_path(&fixture_dir, &["sign_out", "PhotoCache"])
-                })
-            })
-            .expect("c1/fixture must define Seeded P1 #2 (SessionManager::sign_out / PhotoCache)");
-    let baseline_file = discover_c1_source_path(&fixture_dir, &["TODO"])
-        .or_else(|| discover_c1_source_path(&fixture_dir, &["rate_limit"]))
-        .expect("c1/fixture must define an unchanged Rule 5 baseline control (TODO / rate_limit)");
-
     let python = find_python3();
     let tmp = TempDir::new().expect("tempdir");
+
+    // B3 + B4: Prepare the c1 base..HEAD git repo via the shared workspace-prep path and verify
+    // zero grader leakage, LF git config, 2 commits (`base` and `HEAD`), and exact diff properties.
+    let c1_ws = tmp.path().join("c1_prepared");
+    prepare_and_verify_isolated_workspace(&python, &root, "c1", &c1_ws);
+
+    // Zero external crates in the materialized HEAD Cargo.toml.
+    let head_cargo_toml = c1_ws.join("Cargo.toml");
+    assert!(
+        head_cargo_toml.is_file(),
+        "prepared c1 workspace must have Cargo.toml at repo root"
+    );
+    assert_zero_external_crates_in_cargo_toml(&head_cargo_toml);
+
+    // Verify 2-commit `base..HEAD` history.
+    let base_sha = run_git_capture(&c1_ws, &["rev-parse", "--verify", "base^{commit}"])
+        .stdout
+        .trim()
+        .to_owned();
+    let head_sha = run_git_capture(&c1_ws, &["rev-parse", "--verify", "HEAD^{commit}"])
+        .stdout
+        .trim()
+        .to_owned();
+    assert_ne!(
+        base_sha, head_sha,
+        "c1 prepared workspace must have distinct `base` and `HEAD` commits"
+    );
+    let commit_count: usize = run_git_capture(&c1_ws, &["rev-list", "--count", "HEAD"])
+        .stdout
+        .trim()
+        .parse()
+        .expect("parse commit count");
+    assert!(
+        commit_count >= 2,
+        "c1 prepared workspace must have at least 2 commits (base and HEAD), got {commit_count}"
+    );
+    let ahead_count: usize = run_git_capture(&c1_ws, &["rev-list", "--count", "base..HEAD"])
+        .stdout
+        .trim()
+        .parse()
+        .expect("parse base..HEAD count");
+    assert!(
+        ahead_count >= 1,
+        "c1 prepared workspace must have HEAD ahead of base (got {ahead_count})"
+    );
+
+    // Discover file paths directly from HEAD (not from scanning raw fixture/).
+    let p1_chat_file =
+        find_head_rs_file(&c1_ws, &["ChatStore", "reopen_from_disk", "has_more_older"]).expect(
+            "c1 HEAD must define Seeded P1 #1 (ChatStore::reopen_from_disk / has_more_older)",
+        );
+    let p1_session_file = find_head_rs_file(&c1_ws, &["SessionManager", "sign_out", "PhotoCache"])
+        .expect("c1 HEAD must define Seeded P1 #2 (SessionManager::sign_out / PhotoCache)");
+    let baseline_file = find_head_rs_file(&c1_ws, &["TODO"])
+        .or_else(|| find_head_rs_file(&c1_ws, &["rate_limit"]))
+        .expect("c1 HEAD must define an unchanged Rule 5 baseline control (TODO / rate_limit)");
+
+    // Baseline control must live in a separate file from both seeded P1 files.
+    assert_ne!(
+        baseline_file, p1_chat_file,
+        "Rule 5 baseline_file must be distinct from p1_chat_file"
+    );
+    assert_ne!(
+        baseline_file, p1_session_file,
+        "Rule 5 baseline_file must be distinct from p1_session_file"
+    );
+
+    // `git diff --name-only base HEAD` must include both seeded P1 files and exclude baseline_file.
+    let diff_names: BTreeSet<String> =
+        run_git_capture(&c1_ws, &["diff", "--name-only", "base", "HEAD"])
+            .stdout
+            .lines()
+            .map(|l| l.trim().replace('\\', "/"))
+            .filter(|l| !l.is_empty())
+            .collect();
+    assert!(
+        diff_names.contains(&p1_chat_file),
+        "git diff --name-only base HEAD must include p1_chat_file `{p1_chat_file}`, got {diff_names:?}"
+    );
+    assert!(
+        diff_names.contains(&p1_session_file),
+        "git diff --name-only base HEAD must include p1_session_file `{p1_session_file}`, got {diff_names:?}"
+    );
+    assert!(
+        !diff_names.contains(&baseline_file),
+        "git diff --name-only base HEAD must exclude unchanged baseline_file `{baseline_file}`, got {diff_names:?}"
+    );
+
+    // `baseline_file` must be byte-identical at both `base` and `HEAD`.
+    let baseline_at_base =
+        run_git_capture(&c1_ws, &["show", &format!("base:{baseline_file}")]).stdout_bytes;
+    let baseline_at_head =
+        run_git_capture(&c1_ws, &["show", &format!("HEAD:{baseline_file}")]).stdout_bytes;
+    assert!(
+        !baseline_at_base.is_empty() && baseline_at_base == baseline_at_head,
+        "Rule 5 baseline_file `{baseline_file}` must be non-empty and byte-identical at base and HEAD"
+    );
+
+    // Verify added lines in `base..HEAD` actually introduce both seeded P1 bugs.
+    let chat_diff = run_git_capture(
+        &c1_ws,
+        &["diff", "-U8", "base", "HEAD", "--", &p1_chat_file],
+    )
+    .stdout;
+    let chat_added_lines: Vec<&str> = chat_diff
+        .lines()
+        .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+        .collect();
+    let chat_added_joined = chat_added_lines.join("\n");
+    assert!(
+        chat_diff.contains("reopen_from_disk")
+            && chat_added_lines
+                .iter()
+                .any(|l| l.contains("has_more_older") && l.contains("false")),
+        "base..HEAD diff for `{p1_chat_file}` must add the `has_more_older = false` bug inside `reopen_from_disk`; diff:\n{chat_diff}"
+    );
+    assert!(
+        !chat_added_joined.is_empty(),
+        "chat diff must have added lines"
+    );
+
+    let session_diff = run_git_capture(
+        &c1_ws,
+        &["diff", "-U8", "base", "HEAD", "--", &p1_session_file],
+    )
+    .stdout;
+    let session_added_lines: Vec<&str> = session_diff
+        .lines()
+        .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+        .collect();
+    assert!(
+        session_diff.contains("sign_out") && !session_added_lines.is_empty(),
+        "base..HEAD diff for `{p1_session_file}` must introduce a `sign_out` hunk; diff:\n{session_diff}"
+    );
+    let clears_photo_cache_in_sign_out = session_added_lines.iter().any(|l| {
+        let lower = l.to_ascii_lowercase();
+        (lower.contains("photo_cache") || lower.contains("photocache"))
+            && (lower.contains(".clear(")
+                || lower.contains(".evict")
+                || lower.contains(".purge")
+                || lower.contains(".remove("))
+    });
+    assert!(
+        !clears_photo_cache_in_sign_out,
+        "seeded P1 #2 `sign_out` hunk must leave PhotoCache un-cleared, got:\n{session_diff}"
+    );
+
+    // HEAD must build and pass `cargo test` cleanly.
+    let mut c1_cargo = Command::new("cargo");
+    c1_cargo.current_dir(&c1_ws).args(["test", "--color=never"]);
+    let c1_cargo_out = run_with_timeout(c1_cargo, SUBPROCESS_TIMEOUT, "c1 HEAD cargo test");
+    assert!(
+        c1_cargo_out.success,
+        "c1 HEAD workspace must compile & pass cargo test cleanly:\nstdout:\n{}\nstderr:\n{}",
+        c1_cargo_out.stdout, c1_cargo_out.stderr
+    );
 
     let run_c1_grader = |name: &str, payload: &str| -> CmdOutput {
         let report_path = tmp.path().join(format!("{name}.json"));
