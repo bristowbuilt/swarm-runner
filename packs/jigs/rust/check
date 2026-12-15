@@ -14,6 +14,9 @@ usage: check [--mode fast|full] [--base <sha>] <dir>
 Rust jig commands (run in <dir>):
   fast: cargo fmt --check
         cargo check --all-targets --color never
+  fast --base <sha>: rustfmt --check on the .rs files changed since <sha> (committed,
+        uncommitted or untracked), then cargo check; skips when no .rs file or Cargo
+        manifest changed
   full: cargo fmt --check
         cargo clippy --all-targets -- -D warnings
         cargo nextest run --workspace --no-fail-fast --no-tests=pass --color never (when cargo-nextest is installed)
@@ -66,11 +69,47 @@ fi
 
 failed=""
 
-echo "+ cargo fmt --check"
-if ! out=$(cd "$dir" && cargo fmt --check 2>&1); then
-  echo "cargo fmt --check failed:"
-  printf '%s\n' "$out" | head -n 30
-  failed=1
+# Files under <dir> changed since --base: committed, uncommitted or untracked, deletions left
+# out; one path per line, relative to <dir>.
+changed_since_base() {
+  (cd "$dir" && {
+    git -c core.quotePath=false diff --name-only --relative --diff-filter=d "$base" -- .
+    git -c core.quotePath=false ls-files --others --exclude-standard -- .
+  } | sort -u)
+}
+
+if [ "$mode" = "fast" ] && [ -n "$base" ]; then
+  manifest_changed=""
+  set --
+  while IFS= read -r f; do
+    case "$f" in
+      Cargo.toml|*/Cargo.toml|Cargo.lock|*/Cargo.lock) manifest_changed=1 ;;
+      *.rs) if [ -f "$dir/$f" ]; then set -- "$@" "$f"; fi ;;
+    esac
+  done <<EOF
+$(changed_since_base)
+EOF
+  if [ "$#" -eq 0 ] && [ -z "$manifest_changed" ]; then
+    echo "rust jig: no .rs file or Cargo manifest changed since $base; skipping"
+    exit 0
+  fi
+  if [ "$#" -gt 0 ]; then
+    # ponytail: rustfmt also checks the modules a changed file declares; skip_children is nightly-only.
+    edition=$(sed -n 's/^edition *= *"\([0-9]*\)".*/\1/p' "$dir/Cargo.toml" 2>/dev/null | head -n 1)
+    echo "+ rustfmt --check ($# changed file(s))"
+    if ! out=$(cd "$dir" && rustfmt --check ${edition:+--edition "$edition"} -- "$@" 2>&1); then
+      echo "rustfmt --check failed:"
+      printf '%s\n' "$out" | head -n 30
+      failed=1
+    fi
+  fi
+else
+  echo "+ cargo fmt --check"
+  if ! out=$(cd "$dir" && cargo fmt --check 2>&1); then
+    echo "cargo fmt --check failed:"
+    printf '%s\n' "$out" | head -n 30
+    failed=1
+  fi
 fi
 
 if [ "$mode" = "fast" ]; then

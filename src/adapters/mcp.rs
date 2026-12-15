@@ -122,12 +122,7 @@ fn project_board_verification(
         .map(|ledger| ledger.proofs.clone())
         .unwrap_or_default();
     let qa_sign_offs: Vec<QaSignOff> = verification
-        .map(|ledger| {
-            ledger
-                .sign_offs()
-                .filter_map(|r| r.to_qa_signoff(Vec::new()))
-                .collect()
-        })
+        .map(crate::core::completion::VerificationLedger::qa_signoffs)
         .unwrap_or_default();
     let safety_proofs: Vec<Value> = verification
         .map(|ledger| {
@@ -560,6 +555,8 @@ fn handle_swarm_add(
     let workspace = match args.get("workspace").and_then(Value::as_str) {
         Some("share") => WorkspaceMode::Share,
         Some("branch") => WorkspaceMode::Branch,
+        // A spec author commits its spec and outlines, so by default it gets its own worktree.
+        None if role == RoleId::SpecAuthor => WorkspaceMode::Share,
         _ => WorkspaceMode::Inherit,
     };
     let channels = string_array_arg(args, "channels");
@@ -863,7 +860,8 @@ fn handle_pdd_tool(
     match action {
         "status" => {
             let specs = broker.list_pdd_specs().map_err(|e| e.to_string())?;
-            Ok(json!({ "specs": specs }))
+            let receipts = broker.jev_spec_receipts().map_err(|e| e.to_string())?;
+            Ok(json!({ "specs": specs, "jev_spec_receipts": receipts }))
         }
         "submit_spec" => {
             let spec_id = req_str(args, "spec_id")?.to_owned();
@@ -874,6 +872,8 @@ fn handle_pdd_tool(
                 .get("tier")
                 .and_then(|v| serde_json::from_value::<ProofTier>(v.clone()).ok());
             let command = |key: &str| args.get(key).and_then(Value::as_str).map(ToOwned::to_owned);
+            let latest_receipt = |id: &str| broker.jev_spec_receipt(id).ok().flatten();
+            let before = latest_receipt(&spec_id).map(|r| r.receipt.id);
             let spec = broker
                 .submit_pdd_spec_with_supersedes(
                     actor,
@@ -886,7 +886,14 @@ fn handle_pdd_tool(
                     &supersedes,
                 )
                 .map_err(|e| e.to_string())?;
-            serde_json::to_value(spec).map_err(|e| e.to_string())
+            let mut body = serde_json::to_value(&spec).map_err(|e| e.to_string())?;
+            // Only a receipt this submission recorded; an older one belongs to an earlier revision.
+            if let Some(receipt) = latest_receipt(&spec.spec_id)
+                .filter(|r| before.as_deref() != Some(r.receipt.id.as_str()))
+            {
+                body["jev_receipt"] = serde_json::to_value(receipt).map_err(|e| e.to_string())?;
+            }
+            Ok(body)
         }
         // Retired: spec lock no longer needs vacuity probes. Accepted so older clients don't error.
         "record_probe" => Ok(json!({
@@ -1056,7 +1063,7 @@ fn tool_descriptors_with_wait(include_swarm_wait: bool) -> Vec<Value> {
                     "role": { "type": "string" },
                     "brief": { "type": "string" },
                     "model": { "type": "string" },
-                    "workspace": { "type": "string", "enum": ["inherit", "share", "branch"] },
+                    "workspace": { "type": "string", "enum": ["inherit", "share", "branch"], "description": "Defaults to share (own worktree) for a spec-author, inherit otherwise." },
                     "channels": { "type": "array", "items": { "type": "string" } },
                     "fork": { "type": "string" },
                     "owned_paths": { "type": "array", "items": { "type": "string" } },

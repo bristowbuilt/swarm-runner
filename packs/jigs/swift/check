@@ -82,18 +82,60 @@ else
   exit 2
 fi
 
+failed=""
+
+# Files under <dir> changed since --base: committed, uncommitted or untracked, deletions left
+# out; one path per line, relative to <dir>.
+changed_since_base() {
+  (cd "$dir" && {
+    git -c core.quotePath=false diff --name-only --relative --diff-filter=d "$base" -- .
+    git -c core.quotePath=false ls-files --others --exclude-standard -- .
+  } | sort -u)
+}
+
+# SwiftLint runs when it is installed and <dir> configures it; in fast mode with --base, on the
+# .swift files changed since the base only.
+if command -v swiftlint >/dev/null 2>&1 && { [ -f "$dir/.swiftlint.yml" ] || [ -f "$dir/.swiftlint.yaml" ]; }; then
+  set --
+  lint=1
+  if [ "$mode" = "fast" ] && [ -n "$base" ]; then
+    while IFS= read -r f; do
+      case "$f" in
+        *.swift) if [ -f "$dir/$f" ]; then set -- "$@" "./$f"; fi ;;
+      esac
+    done <<EOF
+$(changed_since_base)
+EOF
+    if [ "$#" -eq 0 ]; then
+      echo "swift jig: no .swift file changed since $base; skipping swiftlint"
+      lint=""
+    fi
+  fi
+  if [ -n "$lint" ]; then
+    echo "+ swiftlint lint"
+    if ! out=$(cd "$dir" && swiftlint lint "$@" 2>&1 </dev/null); then
+      echo "swift jig: swiftlint lint failed in '$dir':"
+      printf '%s\n' "$out" | tail -n 40
+      failed=1
+    fi
+  fi
+fi
+
 if [ "$mode" = "fast" ]; then
   if ! out=$(cd "$pkg_dir" && swift build 2>&1 </dev/null); then
     echo "swift jig: swift build failed in '$pkg_dir':"
     printf '%s\n' "$out" | tail -n 40
-    exit 1
+    failed=1
   fi
 else
   if ! out=$(cd "$pkg_dir" && swift test 2>&1 </dev/null); then
     echo "swift jig: swift test failed in '$pkg_dir':"
     printf '%s\n' "$out" | tail -n 40
-    exit 1
+    failed=1
   fi
 fi
 
+if [ -n "$failed" ]; then
+  exit 1
+fi
 exit 0

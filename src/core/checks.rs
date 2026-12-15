@@ -320,11 +320,18 @@ pub struct BlastRadiusFootprint {
 /// `oversized_files_grown`, naming its path and line counts, and one per symbol of
 /// `unwired_new_exports`, naming the symbol. Empty when the footprint has neither. Advisory
 /// only: they never change the check's status.
-///
-/// Outline: always empty.
 pub fn blast_radius_advisory_warnings(footprint: &BlastRadiusFootprint) -> Vec<String> {
-    let _ = footprint;
-    Vec::new()
+    let grown = footprint.oversized_files_grown.iter().map(|g| {
+        format!(
+            "`{}` grew from {} to {} lines, over the {}-line cap; split it rather than grow it",
+            g.path, g.before_lines, g.after_lines, g.max_file_lines
+        )
+    });
+    let unwired = footprint
+        .unwired_new_exports
+        .iter()
+        .map(|symbol| format!("new export `{symbol}` is used nowhere; wire it in or remove it"));
+    grown.chain(unwired).collect()
 }
 
 /// Pure static layer-boundary & pure-core import checker (supports Rust `use crate::`,

@@ -430,15 +430,27 @@ pub struct ReviewFinding {
 /// The non-blocking note `verify{action:"record_signoff"}` returns as `advisory_warning` for a
 /// sign-off that says too little: an approval with no evidence, or a rejection with no
 /// structured findings. `None` otherwise. It never refuses the sign-off.
-///
-/// Outline: always `None`.
 pub fn signoff_advisory_warning(
     approved: bool,
     evidence: &str,
     findings: &[ReviewFinding],
 ) -> Option<String> {
-    let _ = (approved, evidence, findings);
-    None
+    if approved && evidence.trim().is_empty() {
+        Some("recorded, but this approval has no evidence: say in `evidence` what you ran or read to check the work".to_owned())
+    } else if !approved && findings.is_empty() {
+        Some("recorded, but this rejection has no structured findings: pass `findings` (severity, file, line, issue, suggested_fix, regression_test) so the builder knows what to fix and test".to_owned())
+    } else {
+        None
+    }
+}
+
+/// The structured findings of one sign-off, kept beside its [`ProofKind::ReviewSignOff`] record
+/// (matched by runner and time) so [`ProofRecord`] keeps its shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignOffFindings {
+    pub runner: MemberName,
+    pub recorded_at_utc: String,
+    pub findings: Vec<ReviewFinding>,
 }
 
 /// Independent verifier or QA sign-off summary returned by `record_signoff`.
@@ -482,6 +494,9 @@ pub struct VerificationLedger {
     /// Merge commits the merge queue made on the repo root's branch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queue_merges: Vec<String>,
+    /// The structured findings of sign-offs recorded with some.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signoff_findings: Vec<SignOffFindings>,
 }
 
 /// Evaluation status for one verification obligation against `HEAD`.

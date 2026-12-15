@@ -229,6 +229,22 @@ pub(super) fn verify_tool_descriptor() -> Value {
                     "items": { "type": "string" },
                     "description": "record_signoff: commands/checks executed during review."
                 },
+                "findings": {
+                    "type": "array",
+                    "description": "record_signoff: the review's structured findings; a rejection without any is recorded with an advisory_warning.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "severity": { "type": "string", "enum": ["P0", "P1", "P2"] },
+                            "file": { "type": "string" },
+                            "line": { "type": "integer", "minimum": 1 },
+                            "issue": { "type": "string" },
+                            "suggested_fix": { "type": "string" },
+                            "regression_test": { "type": "string", "description": "the test that would have caught it" }
+                        },
+                        "required": ["severity", "file", "issue"]
+                    }
+                },
                 "reason": {
                     "type": "string",
                     "description": "record_visual_waiver: explicit non-empty coordinator reason waiving the default @visual-critic gate on HEAD."

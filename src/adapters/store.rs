@@ -644,7 +644,40 @@ impl BoardStore {
     }
 
     pub fn append_jev_receipt(&self, receipt: &JevDecisionReceipt) -> Result<(), StoreError> {
-        let json = serde_json::to_string(receipt)?;
+        self.insert_jev_receipt(receipt, receipt)
+    }
+
+    /// Appends a `t=spec` receipt with the spec it classified; the row's JSON is the receipt's
+    /// own fields plus `spec_id`, so [`Self::list_jev_receipts`] still reads it as a receipt.
+    pub fn append_jev_spec_receipt(
+        &self,
+        receipt: &crate::core::jev::JevSpecReceipt,
+    ) -> Result<(), StoreError> {
+        self.insert_jev_receipt(&receipt.receipt, receipt)
+    }
+
+    /// Every `t=spec` receipt, oldest first; one stored without a spec has `spec_id: None`.
+    pub fn list_jev_spec_receipts(
+        &self,
+    ) -> Result<Vec<crate::core::jev::JevSpecReceipt>, StoreError> {
+        let phase = serde_json::to_string(&crate::core::jev::JevPhase::Spec)?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT receipt_json FROM jev_receipts WHERE phase = ?1 ORDER BY seq ASC")?;
+        let rows = stmt.query_map(params![phase], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(serde_json::from_str(&row?)?);
+        }
+        Ok(out)
+    }
+
+    fn insert_jev_receipt(
+        &self,
+        receipt: &JevDecisionReceipt,
+        row: &impl serde::Serialize,
+    ) -> Result<(), StoreError> {
+        let json = serde_json::to_string(row)?;
         let phase = serde_json::to_string(&receipt.phase)?;
         self.conn.execute(
             "INSERT INTO jev_receipts (receipt_id, phase, receipt_json) VALUES (?1, ?2, ?3)",

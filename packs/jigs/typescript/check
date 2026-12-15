@@ -14,6 +14,9 @@ usage: check [--mode fast|full] [--base <sha>] <dir>
 TypeScript jig commands (run in <dir>, auto-detecting bun/pnpm/yarn/npm):
   fast: <pm> run typecheck | <pm> run type-check | tsc --noEmit (if tsconfig.json exists)
         <pm> run lint (if script exists, in parallel with typecheck)
+  fast --base <sha>: the lint step runs node_modules/.bin/eslint or biome on the
+        .ts/.tsx/.js/.jsx files changed since <sha> (committed, uncommitted or untracked),
+        else <pm> run lint; it is skipped when no such file changed
   full: fast steps plus:
         <pm> run test (if script exists)
         <pm> run build (if script exists)
@@ -197,11 +200,47 @@ elif [ -f "$dir/tsconfig.json" ]; then
   fi
 fi
 
-lint_pid=""
-if has_pkg_script "lint"; then
-  echo "+ ${pm} run lint"
-  (cd "$dir" && CI=true "$pm" run lint >"$tmp_dir/lint.out" 2>&1 </dev/null) &
+# Files under <dir> changed since --base: committed, uncommitted or untracked, deletions left
+# out; one path per line, relative to <dir>.
+changed_since_base() {
+  (cd "$dir" && {
+    git -c core.quotePath=false diff --name-only --relative --diff-filter=d "$base" -- .
+    git -c core.quotePath=false ls-files --others --exclude-standard -- .
+  } | sort -u)
+}
+
+# Runs lint command "$@" in the background as step `lint_label`.
+start_lint() {
+  echo "+ ${lint_label}"
+  (cd "$dir" && CI=true "$@" >"$tmp_dir/lint.out" 2>&1 </dev/null) &
   lint_pid=$!
+}
+
+lint_pid=""
+lint_label="${pm} run lint"
+if [ "$mode" = "fast" ] && [ -n "$base" ]; then
+  set --
+  while IFS= read -r f; do
+    case "$f" in
+      *.ts|*.tsx|*.js|*.jsx) if [ -f "$dir/$f" ]; then set -- "$@" "./$f"; fi ;;
+    esac
+  done <<EOF
+$(changed_since_base)
+EOF
+  bin="$dir/node_modules/.bin"
+  if [ "$#" -eq 0 ]; then
+    echo "typescript jig: no .ts/.tsx/.js/.jsx file changed since $base; skipping lint"
+  elif [ -x "$bin/eslint" ]; then
+    lint_label="eslint ($# changed file(s))"
+    start_lint "$bin/eslint" "$@"
+  elif [ -x "$bin/biome" ]; then
+    lint_label="biome lint ($# changed file(s))"
+    start_lint "$bin/biome" lint "$@"
+  elif has_pkg_script "lint"; then
+    start_lint "$pm" run lint
+  fi
+elif has_pkg_script "lint"; then
+  start_lint "$pm" run lint
 fi
 
 if [ -n "$tc_pid" ]; then
@@ -214,7 +253,7 @@ fi
 
 if [ -n "$lint_pid" ]; then
   if ! wait "$lint_pid"; then
-    echo "typescript jig: ${pm} run lint failed:"
+    echo "typescript jig: ${lint_label} failed:"
     tail -n 40 "$tmp_dir/lint.out"
     failed=1
   fi

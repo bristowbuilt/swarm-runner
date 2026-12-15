@@ -25,6 +25,7 @@ pub(super) struct VerificationLedgerWire {
     qa_sign_offs: Vec<QaSignOff>,
     gate_override_reason: Option<String>,
     queue_merges: Vec<String>,
+    signoff_findings: Vec<super::SignOffFindings>,
     verification_packs: Vec<VerificationPackRun>,
     formal_checks: Vec<FormalCheckRun>,
 }
@@ -43,6 +44,7 @@ impl From<VerificationLedgerWire> for VerificationLedger {
             qa_sign_offs,
             gate_override_reason,
             queue_merges,
+            signoff_findings,
             verification_packs,
             formal_checks,
         } = wire;
@@ -51,6 +53,7 @@ impl From<VerificationLedgerWire> for VerificationLedger {
             proofs,
             gate_override_reason,
             queue_merges,
+            signoff_findings,
         };
         if !ledger.proofs.is_empty() {
             return ledger;

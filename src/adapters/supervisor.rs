@@ -646,11 +646,53 @@ pub fn coordinator_kickoff_prompt(
 /// coordinator's kickoff and to a spec author's first message (on both first-message paths:
 /// [`worker_first_message`] and [`prepend_parked_brief_if_any`]); never to a builder, and never
 /// to a blind council member.
-///
-/// Outline: gathers nothing; the spec-author first message is not wired yet.
 fn repo_context(broker: &SwarmBroker) -> String {
-    let _ = broker;
-    compose_repo_context(&RepoContext::default())
+    let notes = advisor_notes_path(broker).and_then(|p| std::fs::read_to_string(p).ok());
+    let boundaries = &broker.project_config().boundaries;
+    let launch_plan = broker.get_jev_launch_plan().ok().flatten();
+    let jev_status = jev_status_line(broker);
+    compose_repo_context(&RepoContext {
+        advisor_notes: notes.as_deref(),
+        boundaries: Some(boundaries),
+        launch_plan: launch_plan.as_ref(),
+        jev_status: jev_status.as_deref(),
+    })
+}
+
+/// `.swarm/advisor.md` of the run's repository. A Hub run works in a worktree under
+/// `<repo>/.swarm/runs/<id>/`, where the untracked notes of the main checkout are absent, so
+/// that checkout (found from the run directory) is tried next.
+fn advisor_notes_path(broker: &SwarmBroker) -> Option<std::path::PathBuf> {
+    let rel = std::path::Path::new(".swarm").join("advisor.md");
+    let in_repo = broker.repo_root().join(&rel);
+    if in_repo.is_file() {
+        return Some(in_repo);
+    }
+    broker
+        .run_dir()
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|n| n == ".swarm"))
+        .and_then(std::path::Path::parent)
+        .map(|main| main.join(&rel))
+        .filter(|p| p.is_file())
+}
+
+/// One line on the Jev classifier as `run.db` records it, or `None` when nothing is recorded.
+fn jev_status_line(broker: &SwarmBroker) -> Option<String> {
+    if broker.is_jev_disabled().unwrap_or(false) {
+        return Some("disabled".to_owned());
+    }
+    let last = broker.get_jev_receipts().ok()?.pop()?;
+    Some(if last.fallback_used {
+        format!(
+            "fallback: {}",
+            last.fallback_reason
+                .as_deref()
+                .unwrap_or("no reason recorded")
+        )
+    } else {
+        format!("answered by `{}`", last.model)
+    })
 }
 
 /// A new worker's first message. A blind council member
@@ -673,14 +715,24 @@ fn member_first_message(
     }
     // ponytail: a campaign goal holds every ticket; trim it to the worker's own ticket if size hurts.
     let goal = broker.get_goal().ok().flatten();
-    let project_notes = broker.repo_root().join(".swarm").join("advisor.md");
-    compose_worker_first_message(
+    let project_notes = advisor_notes_path(broker);
+    let first = compose_worker_first_message(
         goal.as_deref(),
-        project_notes.is_file().then_some(project_notes.as_path()),
+        project_notes.as_deref(),
         &broker.list_notes(),
         brief_seq,
         brief,
-    )
+    );
+    let context = if broker.member_role(name).ok() == Some(RoleId::SpecAuthor) {
+        repo_context(broker)
+    } else {
+        String::new()
+    };
+    if context.is_empty() {
+        first
+    } else {
+        format!("{first}\n\n{context}")
+    }
 }
 
 fn first_line_preview(text: &str, max_chars: usize) -> String {

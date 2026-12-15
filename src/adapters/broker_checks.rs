@@ -18,7 +18,7 @@ use crate::core::check_cache::{
 use crate::core::check_mode::{CheckMode, is_docs_only_diff, is_host_cache_permission_error};
 use crate::core::checks::{BlastRadiusFootprint, normalize_rel_path};
 use crate::core::completion::{
-    ProofDetail, ProofKind, ProofRecord, SpecCommandOutcome, classify_command_outcome,
+    ProofDetail, ProofKind, ProofRecord, SpecCommandOutcome, classify_command_exit,
 };
 use crate::core::error::CoreError;
 use crate::core::pdd::PddSpec;
@@ -997,7 +997,7 @@ fn run_one_spec_step(
             let status = if exit_code != 0 && is_host_cache_permission_error(&full_out) {
                 CheckStatus::EnvironmentFailure
             } else {
-                match classify_command_outcome(out.status.code(), &tail) {
+                match classify_command_exit(out.status.code(), &tail) {
                     SpecCommandOutcome::Passed => CheckStatus::Pass,
                     SpecCommandOutcome::CommandNotRunnable { .. } => CheckStatus::MissingTool,
                     SpecCommandOutcome::TestFailed => CheckStatus::CodeFailure,

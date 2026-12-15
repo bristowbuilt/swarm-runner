@@ -10,7 +10,9 @@ use crate::adapters::broker::SwarmBroker;
 use crate::adapters::drivers::{ActivityEvent, TurnExecutor, TurnRequest};
 use crate::adapters::provider::ProviderError;
 use crate::core::board::{BoardPost, SpawnFailureAction, format_spawn_blocked_summary};
-use crate::core::packs::{PromptInputs, compose_wakeup_delta, compose_worker_prompt};
+use crate::core::packs::{
+    PromptInputs, compose_authoritative_specs_section, compose_wakeup_delta, compose_worker_prompt,
+};
 use crate::core::types::{MemberName, MemberState, RoleId, Seq};
 
 #[path = "supervisor_turn_recovery.rs"]
@@ -636,7 +638,7 @@ pub fn build_member_system_prompt(broker: &SwarmBroker, name: &MemberName, role:
     } else {
         packs.load_jig_hints(repo, &cfg.project.jigs)
     };
-    compose_worker_prompt(&PromptInputs {
+    let prompt = compose_worker_prompt(&PromptInputs {
         member_name: name,
         role,
         proof_tier,
@@ -646,7 +648,11 @@ pub fn build_member_system_prompt(broker: &SwarmBroker, name: &MemberName, role:
         principles: &principles,
         jig_hints: &jigs,
         brief: "",
-    })
+    });
+    match compose_authoritative_specs_section(name, role, &cfg.project.authoritative_specs) {
+        Some(specs) => format!("{prompt}\n\n---\n\n{specs}"),
+        None => prompt,
+    }
 }
 
 /// Whether a member's turns run in a read-only sandbox: every scout, and every blind council

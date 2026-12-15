@@ -17,6 +17,9 @@ use crate::adapters::packs_loader::PacksLoader;
 use crate::adapters::providers::resolve_effective_models_config_blocking;
 use crate::adapters::store::{BoardStore, ChannelInfo, StoreError};
 use crate::core::board::{BoardPost, MemberRecord, should_wake_member};
+use crate::core::checks::{
+    SourceFile, check_intra_layer_modules, check_layer_boundaries, check_manifest_purity,
+};
 use crate::core::completion::is_independent_qa_role;
 use crate::core::error::CoreError;
 use crate::core::escalation::{EscalationCategory, WORKTREE_FALLBACK_MARKER};
@@ -2047,6 +2050,23 @@ impl SwarmBroker {
         spec_id: &str,
         commit_sha: Option<String>,
     ) -> Result<PddSpec, BrokerError> {
+        Ok(self
+            .lock_pdd_spec_with_report(actor, spec_id, commit_sha)?
+            .spec)
+    }
+
+    /// As [`Self::lock_pdd_spec`], also returning the counts of the spec's failing test run
+    /// ([`crate::core::completion::parse_spec_test_summary`] of its output). Before the spec's
+    /// commands run, a project with `[boundaries]` has its layer, module and manifest rules
+    /// checked on the files changed between the run's base commit (else the lock commit's
+    /// parent) and the lock commit; a finding in one of those files refuses the lock, and a
+    /// finding in a file the range does not touch never does.
+    pub fn lock_pdd_spec_with_report(
+        &self,
+        actor: &MemberName,
+        spec_id: &str,
+        commit_sha: Option<String>,
+    ) -> Result<crate::core::completion::SpecLockReport, BrokerError> {
         // The store guard is released while the spec's commands run: a build can take minutes
         // and every board call needs that guard.
         let spec = lockable_pdd_spec(&*self.lock_store()?, actor, spec_id)?;
@@ -2072,8 +2092,11 @@ impl SwarmBroker {
         };
         // Refuse an unapproved or already-locked spec before spending minutes on its commands.
         spec.clone().lock(resolved_sha.clone())?;
-        if let Some(workspace) = &author_workspace {
-            broker_gates::check_spec_fails_against_outlines(
+        if git::is_git_repo(git_dir) {
+            self.check_lock_boundaries(actor, git_dir, &resolved_sha)?;
+        }
+        let test_tail = match &author_workspace {
+            Some(workspace) => broker_gates::check_spec_fails_against_outlines(
                 actor,
                 &self.repo_root,
                 workspace,
@@ -2081,8 +2104,9 @@ impl SwarmBroker {
                 &spec,
                 &self.project_config.cache,
                 crate::adapters::jigs::check_timeout(),
-            )?;
-        }
+            )?,
+            None => None,
+        };
         let guard = self.lock_store()?;
         let mut reloaded = lockable_pdd_spec(&guard, actor, spec_id)?;
         if reloaded.author != spec.author
@@ -2098,28 +2122,62 @@ impl SwarmBroker {
         }
         reloaded.lock(resolved_sha)?;
         guard.save_pdd_spec(&reloaded)?;
-        Ok(reloaded)
+        Ok(crate::core::completion::SpecLockReport {
+            spec: reloaded,
+            test_summary: test_tail
+                .as_deref()
+                .and_then(crate::core::completion::parse_spec_test_summary),
+        })
     }
 
-    /// As [`Self::lock_pdd_spec`], also returning the counts of the spec's failing test run
-    /// ([`crate::core::completion::parse_spec_test_summary`] of its output). Before the spec's
-    /// commands run, a project with `[boundaries]` has its layer, module and manifest rules
-    /// checked on the files changed between the run's base commit (else the lock commit's
-    /// parent) and the lock commit; a finding in one of those files refuses the lock, and a
-    /// finding in a file the range does not touch never does.
-    ///
-    /// Outline: locks as [`Self::lock_pdd_spec`] does, with no summary and no boundary check.
-    pub fn lock_pdd_spec_with_report(
+    /// Refuses the lock when a file changed between the run's base (else `commit`'s parent) and
+    /// `commit` breaks a `[boundaries]` rule. Contents are read at `commit` from `git_dir`, the
+    /// spec author's workspace, so a worktree's own commits are seen.
+    fn check_lock_boundaries(
         &self,
         actor: &MemberName,
-        spec_id: &str,
-        commit_sha: Option<String>,
-    ) -> Result<crate::core::completion::SpecLockReport, BrokerError> {
-        let spec = self.lock_pdd_spec(actor, spec_id, commit_sha)?;
-        Ok(crate::core::completion::SpecLockReport {
-            spec,
-            test_summary: None,
-        })
+        git_dir: &Path,
+        commit: &str,
+    ) -> Result<(), BrokerError> {
+        let rules = &self.project_config.boundaries;
+        if rules.layers.is_empty() && rules.forbidden_manifest_deps.is_empty() {
+            return Ok(());
+        }
+        let base = match self.base_sha()? {
+            Some(base) => base,
+            None => match git::resolve_commit_sha(git_dir, &format!("{commit}^")) {
+                Ok(parent) => parent,
+                Err(_) => return Ok(()), // a root commit has no range to check
+            },
+        };
+        let touched = git::committed_diff_files(git_dir, &base, commit)?;
+        let (manifests, sources): (Vec<SourceFile>, Vec<SourceFile>) = touched
+            .iter()
+            .filter_map(|path| {
+                git::read_file_at_rev(git_dir, commit, path).map(|content| SourceFile {
+                    path: path.clone(),
+                    content,
+                })
+            })
+            .partition(|f| f.path.ends_with("Cargo.toml") || f.path.ends_with("package.json"));
+        let findings: Vec<String> = check_layer_boundaries(rules, &sources)
+            .into_iter()
+            .chain(check_intra_layer_modules(rules, &sources))
+            .chain(check_manifest_purity(rules, &manifests))
+            .filter(|f| touched.contains(&f.path))
+            .map(|f| format!("- {}:{}: {}", f.path, f.line, f.message))
+            .collect();
+        if findings.is_empty() {
+            return Ok(());
+        }
+        Err(BrokerError::Core(CoreError::PermissionDenied {
+            actor: actor.as_str().to_owned(),
+            action: "lock_spec",
+            reason: format!(
+                "files this spec changed since {base} break `[boundaries]` rules of .swarm.toml; fix them, commit, and lock again:\n{}",
+                findings.join("\n")
+            ),
+        }))
     }
 
     pub fn list_pdd_specs(&self) -> Result<Vec<PddSpec>, BrokerError> {

@@ -177,10 +177,59 @@ pub enum SpecCommandOutcome {
     CommandNotRunnable { code: Option<i32>, reason: String },
 }
 
-/// Classifies the outcome of a PDD spec command from its exit code (`None` on signal
+/// Classifies the outcome of a PDD spec test command from its exit code (`None` on signal
 /// termination; real spawn `Err` is handled before calling this function) and combined
-/// stdout/stderr tail.
+/// stdout/stderr tail: as [`classify_command_exit`], and a non-zero run that executed no test
+/// (a compile, syntax or import error, no test collected, a summary counting no test, or a
+/// pytest exit `2`/`4`/`5` with pytest's own output) is `CommandNotRunnable` too.
 pub fn classify_command_outcome(exit_code: Option<i32>, output_tail: &str) -> SpecCommandOutcome {
+    match (classify_command_exit(exit_code, output_tail), exit_code) {
+        (SpecCommandOutcome::TestFailed, Some(code)) => match no_test_ran(code, output_tail) {
+            Some(reason) => SpecCommandOutcome::CommandNotRunnable {
+                code: Some(code),
+                reason,
+            },
+            None => SpecCommandOutcome::TestFailed,
+        },
+        (outcome, _) => outcome,
+    }
+}
+
+/// Output that shows a test command stopped before any test ran, and what it means.
+const NO_TEST_MARKERS: &[(&str, &str)] = &[
+    ("error[E", "the code does not compile"),
+    ("could not compile", "the code does not compile"),
+    ("SyntaxError", "a syntax error"),
+    ("IndentationError", "a syntax error"),
+    ("ModuleNotFoundError", "a module could not be imported"),
+    ("ImportError", "a module could not be imported"),
+    ("Cannot find module", "a module could not be found"),
+    ("No test files found", "no test file was found"),
+    ("No tests found", "no test was found"),
+    ("running 0 tests", "no test was run"),
+    ("collected 0 items", "no test was collected"),
+    ("no tests ran", "no test was run"),
+];
+
+/// Why a run that exited `code` with `output` executed no test, or `None` when tests ran (a
+/// summary counts at least one) or nothing says otherwise.
+fn no_test_ran(code: i32, output: &str) -> Option<String> {
+    if let Some(summary) = parse_spec_test_summary(output) {
+        return (summary.passed + summary.failed == 0)
+            .then(|| format!("the {} summary counts no test that ran", summary.framework));
+    }
+    if let Some((_, why)) = NO_TEST_MARKERS.iter().find(|(m, _)| output.contains(m)) {
+        return Some(format!("{why}, so no test ran"));
+    }
+    let pytest = output.contains("pytest") || output.contains("test session starts");
+    (pytest && matches!(code, 2 | 4 | 5))
+        .then(|| format!("pytest exited {code}: interrupted, usage error or no test collected"))
+}
+
+/// Classifies a command from its exit code alone (`126`/`127`/`9009`, or Windows `cmd.exe`
+/// command-not-recognized output, cannot run); every other non-zero exit is `TestFailed`. For
+/// commands that are not test runs: builds, lints and jig steps.
+pub fn classify_command_exit(exit_code: Option<i32>, output_tail: &str) -> SpecCommandOutcome {
     match exit_code {
         Some(0) => SpecCommandOutcome::Passed,
         None => SpecCommandOutcome::TestFailed,
@@ -233,11 +282,100 @@ pub struct SpecTestSummary {
 /// - Jest: `Tests: 2 failed, 1 skipped, 3 passed, 6 total`; Vitest: `Tests 2 failed | 3 passed (5)`;
 /// - Swift: `Executed 5 tests, with 2 failures (0 unexpected) in ...`, taking the last such line,
 ///   which is the total.
-///
-/// Outline: always `None`.
 pub fn parse_spec_test_summary(output: &str) -> Option<SpecTestSummary> {
-    let _ = output;
-    None
+    let lines: Vec<&str> = output.lines().map(str::trim).collect();
+    // Rust: one `test result:` line per target, summed.
+    let rust: Vec<SpecTestSummary> = lines
+        .iter()
+        .filter_map(|l| l.split_once("test result:"))
+        .filter_map(|(_, rest)| rest.split_once('.'))
+        .filter_map(|(_, counts)| tally(&count_pairs(counts, ';'), "rust"))
+        .collect();
+    if let Some(first) = rust.first() {
+        return Some(rust.iter().skip(1).fold(first.clone(), |mut sum, s| {
+            sum.passed += s.passed;
+            sum.failed += s.failed;
+            sum.ignored += s.ignored;
+            sum
+        }));
+    }
+    let last =
+        |parse: &dyn Fn(&str) -> Option<SpecTestSummary>| lines.iter().rev().find_map(|l| parse(l));
+    last(&|l| {
+        let (_, counts) = l.strip_prefix("Summary [")?.split_once(" run:")?;
+        tally(&count_pairs(counts, ','), "nextest")
+    })
+    .or_else(|| last(&|l| tally(&count_pairs(l.strip_prefix("Tests:")?, ','), "jest")))
+    .or_else(|| {
+        last(&|l| {
+            let counts = l.strip_prefix("Tests ")?.split('(').next()?;
+            tally(&count_pairs(counts, '|'), "vitest")
+        })
+    })
+    .or_else(|| last(&pytest_summary))
+    .or_else(|| last(&swift_summary))
+}
+
+/// `N word` pairs of `text` split on `sep`; parts that are not one are skipped.
+fn count_pairs(text: &str, sep: char) -> Vec<(u32, &str)> {
+    text.split(sep)
+        .filter_map(|part| {
+            let mut words = part.split_whitespace();
+            let n = words.next()?.parse().ok()?;
+            Some((n, words.next()?))
+        })
+        .collect()
+}
+
+/// The summary of `pairs`; `None` when none of them counts passed, failed or skipped tests.
+fn tally(pairs: &[(u32, &str)], framework: &str) -> Option<SpecTestSummary> {
+    let mut sum = SpecTestSummary {
+        passed: 0,
+        failed: 0,
+        ignored: 0,
+        framework: framework.to_owned(),
+    };
+    let mut counted = false;
+    for &(n, word) in pairs {
+        let slot = match word {
+            "passed" => &mut sum.passed,
+            "failed" => &mut sum.failed,
+            "ignored" | "skipped" => &mut sum.ignored,
+            _ => continue,
+        };
+        *slot += n;
+        counted = true;
+    }
+    counted.then_some(sum)
+}
+
+/// pytest's closing line, `=== 2 failed, 3 passed in 0.12s ===` (or the same without the rule
+/// in `-q` mode): every part before ` in <seconds>s` must be a count.
+fn pytest_summary(line: &str) -> Option<SpecTestSummary> {
+    let (counts, secs) = line.trim_matches('=').trim().rsplit_once(" in ")?;
+    let secs = secs.strip_suffix('s')?;
+    if secs.parse::<f64>().is_err() {
+        return None;
+    }
+    let pairs = count_pairs(counts, ',');
+    if pairs.len() != counts.split(',').count() {
+        return None;
+    }
+    tally(&pairs, "pytest")
+}
+
+/// `XCTest`'s `Executed 5 tests, with 2 failures (0 unexpected) in ...`.
+fn swift_summary(line: &str) -> Option<SpecTestSummary> {
+    let rest = line.strip_prefix("Executed ")?;
+    let executed: u32 = rest.split_whitespace().next()?.parse().ok()?;
+    let (_, after) = rest.split_once(", with ")?;
+    let failed: u32 = after.split_whitespace().next()?.parse().ok()?;
+    Some(SpecTestSummary {
+        passed: executed.saturating_sub(failed),
+        failed,
+        ignored: 0,
+        framework: "swift".to_owned(),
+    })
 }
 
 /// What `pdd{action:"lock_spec"}` returns: the locked spec, with its fields at the top level,

@@ -85,10 +85,27 @@ pub struct RepoContext<'a> {
 /// `notes` cut to at most [`ADVISOR_CONTEXT_MAX_BYTES`]: the longest run of whole lines that
 /// fits, followed by a notice that names `.swarm/advisor.md` and says the notes were truncated.
 /// Notes that already fit are returned unchanged, with no notice.
-///
-/// Outline: returns `notes` whole.
 pub fn truncate_advisor_notes(notes: &str) -> String {
-    notes.to_owned()
+    if notes.len() <= ADVISOR_CONTEXT_MAX_BYTES {
+        return notes.to_owned();
+    }
+    let mut kept = String::new();
+    for line in notes.split_inclusive('\n') {
+        if kept.len() + line.len() > ADVISOR_CONTEXT_MAX_BYTES {
+            break;
+        }
+        kept.push_str(line);
+    }
+    let _ = write!(
+        kept,
+        "{}[truncated: `.swarm/advisor.md` is longer than {ADVISOR_CONTEXT_MAX_BYTES} bytes; read the file for the rest]",
+        if kept.is_empty() || kept.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        }
+    );
+    kept
 }
 
 /// The curated repository context for a first message: the project notes (through
@@ -96,54 +113,127 @@ pub fn truncate_advisor_notes(notes: &str) -> String {
 /// is pure, `forbidden_edges` as `from -> to`, `forbidden_core_imports`, `forbidden_manifest_deps`)
 /// and a launch-plan summary (`review_gate`, `proof_tier`, `workflow_mode` and the Jev status).
 /// Empty when `ctx` holds nothing to say.
-///
-/// Outline: always empty.
 pub fn compose_repo_context(ctx: &RepoContext<'_>) -> String {
-    let _ = ctx;
-    String::new()
+    let mut parts = Vec::new();
+    if let Some(notes) = ctx.advisor_notes.filter(|n| !n.trim().is_empty()) {
+        parts.push(format!(
+            "### Project notes (`.swarm/advisor.md`)\n\n{}",
+            truncate_advisor_notes(notes).trim_end()
+        ));
+    }
+    if let Some(b) = ctx
+        .boundaries
+        .filter(|b| !b.layers.is_empty() || !b.forbidden_manifest_deps.is_empty())
+    {
+        parts.push(boundaries_summary(b));
+    }
+    if let Some(plan) = ctx.launch_plan {
+        let gate = match plan.review_gate {
+            crate::core::jev::ReviewGateMode::SingleCrossFamilyReviewer => {
+                "single_cross_family_reviewer"
+            }
+            crate::core::jev::ReviewGateMode::TwoJudgeCouncil => "two_judge_council",
+        };
+        let mut s = format!(
+            "### Launch plan\n\n- review_gate: {gate}\n- proof_tier: {}\n- workflow_mode: {}",
+            plan.proof_tier.as_str(),
+            plan.workflow_mode.as_str()
+        );
+        if let Some(jev) = ctx.jev_status {
+            let _ = write!(s, "\n- jev: {jev}");
+        }
+        parts.push(s);
+    }
+    if parts.is_empty() {
+        return String::new();
+    }
+    format!("## Repository context\n\n{}", parts.join("\n\n"))
+}
+
+/// The `[boundaries]` part of [`compose_repo_context`], one rule per line.
+fn boundaries_summary(b: &BoundaryConfig) -> String {
+    let mut s = "### `.swarm.toml` [boundaries]\n".to_owned();
+    for layer in &b.layers {
+        let pure = if layer.pure { " (pure)" } else { "" };
+        let _ = write!(
+            s,
+            "\n- layer `{}`{pure}: {}",
+            layer.name,
+            layer.paths.join(", ")
+        );
+    }
+    for [from, to] in &b.forbidden_edges {
+        let _ = write!(s, "\n- forbidden edge: {from} -> {to}");
+    }
+    if !b.forbidden_core_imports.is_empty() {
+        let _ = write!(
+            s,
+            "\n- forbidden imports in pure layers: {}",
+            b.forbidden_core_imports.join(", ")
+        );
+    }
+    for (layer, deps) in &b.forbidden_manifest_deps {
+        let _ = write!(
+            s,
+            "\n- forbidden manifest deps of `{layer}`: {}",
+            deps.join(", ")
+        );
+    }
+    s
 }
 
 /// [`compose_coordinator_kickoff_prompt`] followed by `repo_context` (the output of
 /// [`compose_repo_context`]) when that is not empty.
-///
-/// Outline: ignores `repo_context`.
 pub fn compose_coordinator_kickoff_with_context(
     workflow_mode: WorkflowMode,
     goal: &str,
     repo_context: &str,
 ) -> String {
-    let _ = repo_context;
-    compose_coordinator_kickoff_prompt(workflow_mode, goal)
+    let kickoff = compose_coordinator_kickoff_prompt(workflow_mode, goal);
+    if repo_context.trim().is_empty() {
+        kickoff
+    } else {
+        format!("{kickoff}\n\n{}", repo_context.trim_end())
+    }
 }
 
 /// The standing-instructions section that lists `[project].authoritative_specs`, one path per
 /// line under [`AUTHORITATIVE_SPECS_HEADING`]. `None` when the list is empty, or when the member
 /// is neither a spec author, a reviewer nor a blind council member
 /// ([`crate::core::council::is_blind_council_member`]).
-///
-/// Outline: always `None`.
 pub fn compose_authoritative_specs_section(
     member_name: &MemberName,
     role: RoleId,
     authoritative_specs: &[String],
 ) -> Option<String> {
-    let _ = (member_name, role, authoritative_specs);
-    None
+    let judges = matches!(role, RoleId::SpecAuthor | RoleId::Reviewer)
+        || crate::core::council::is_blind_council_member(member_name.as_str());
+    if !judges || authoritative_specs.is_empty() {
+        return None;
+    }
+    let mut s = format!(
+        "{AUTHORITATIVE_SPECS_HEADING}\n\nRead these before you write or judge a spec; they govern this project:\n"
+    );
+    for path in authoritative_specs {
+        let _ = write!(s, "\n- `{path}`");
+    }
+    Some(s)
 }
 
 /// The wake-up message for `posts`. A blind council member
 /// ([`crate::core::council::is_blind_council_member`]) is told to submit through `council_submit`
 /// and end its turn, and is never told to use `post_message`, a tool it does not have; every
 /// other member is told to answer with `post_message`.
-///
-/// Outline: every member gets the `post_message` instruction.
 pub fn compose_wakeup_delta(member_name: &MemberName, post_lines: &[String]) -> String {
-    let _ = member_name;
     let mut lines = vec!["New swarm board posts addressing you:".to_owned()];
     lines.extend(post_lines.iter().cloned());
     lines.push(
-        "Act on these posts, post your response via `post_message`, and end your turn to park."
-            .to_owned(),
+        if crate::core::council::is_blind_council_member(member_name.as_str()) {
+            "Act on these posts, submit your result via `council_submit`, and end your turn."
+        } else {
+            "Act on these posts, post your response via `post_message`, and end your turn to park."
+        }
+        .to_owned(),
     );
     lines.join("\n")
 }

@@ -25,9 +25,9 @@ use crate::core::check_mode::CheckMode;
 use crate::core::completion::{
     BuilderTip, CompletionGateContext, CompletionGateResult, ProofDetail, ProofKind, ProofRecord,
     QaSignOff, SafetyProof, SpecCommandOutcome, TicketGateStatus, VerificationLedger, VisualWaiver,
-    approved_commits, classify_command_outcome, evaluate_completion_gate, has_passing_step4_proof,
-    has_ui_profile, is_independent_qa_role, is_ui_file, validate_safety_proofs,
-    validate_visual_waiver,
+    approved_commits, classify_command_exit, classify_command_outcome, evaluate_completion_gate,
+    has_passing_step4_proof, has_ui_profile, is_independent_qa_role, is_ui_file,
+    validate_safety_proofs, validate_visual_waiver,
 };
 use crate::core::error::CoreError;
 use crate::core::formal::FormalCheckRun;
@@ -264,23 +264,27 @@ impl SwarmBroker {
 
     /// Appends the `t=spec` receipt of spec `spec_id` to `run.db` and records which spec it
     /// classified, so [`Self::jev_spec_receipt`] and [`Self::jev_spec_receipts`] can return it.
-    ///
-    /// Outline: appends the receipt without recording the spec.
     pub fn record_jev_spec_receipt(
         &self,
         spec_id: &str,
         receipt: &crate::core::jev::JevDecisionReceipt,
     ) -> Result<(), BrokerError> {
-        let _ = spec_id;
-        self.append_jev_receipt(receipt)
+        {
+            let guard = self.lock_store()?;
+            guard.append_jev_spec_receipt(&crate::core::jev::JevSpecReceipt {
+                spec_id: Some(spec_id.to_owned()),
+                receipt: receipt.clone(),
+            })?;
+        }
+        let _ = self.refresh_plan_json_jev_if_present();
+        Ok(())
     }
 
     /// Every `t=spec` receipt in `run.db`, oldest first, each with the spec it classified when
     /// that was recorded.
-    ///
-    /// Outline: always empty.
     pub fn jev_spec_receipts(&self) -> Result<Vec<crate::core::jev::JevSpecReceipt>, BrokerError> {
-        Ok(Vec::new())
+        let guard = self.lock_store()?;
+        Ok(guard.list_jev_spec_receipts()?)
     }
 
     /// The latest `t=spec` receipt recorded for spec `spec_id`, if any.
@@ -2095,40 +2099,6 @@ impl SwarmBroker {
         )
     }
 
-    /// As [`Self::record_signoff_with_proofs`], keeping the review's structured `findings` on
-    /// the sign-off: the returned [`QaSignOff`] carries them, and so does the sign-off that
-    /// `verify{action:"status"}` lists afterwards.
-    ///
-    /// Outline: drops `findings`.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the sign-off's fields, safety proofs and findings as the tool takes them"
-    )]
-    pub fn record_signoff_with_findings(
-        &self,
-        actor: &MemberName,
-        member: Option<&MemberName>,
-        whole_run: bool,
-        approved: bool,
-        summary: &str,
-        evidence: &str,
-        checks_run: Vec<String>,
-        safety_proofs: Vec<SafetyProof>,
-        findings: Vec<crate::core::completion::ReviewFinding>,
-    ) -> Result<(QaSignOff, Option<MergeReport>), BrokerError> {
-        drop(findings);
-        self.record_signoff_with_proofs(
-            actor,
-            member,
-            whole_run,
-            approved,
-            summary,
-            evidence,
-            checks_run,
-            safety_proofs,
-        )
-    }
-
     /// As [`Self::record_signoff_and_merge`], attaching validated blast-radius [`SafetyProof`]
     /// records to the persisted [`QaSignOff`].
     #[allow(
@@ -2145,6 +2115,38 @@ impl SwarmBroker {
         evidence: &str,
         checks_run: Vec<String>,
         safety_proofs: Vec<SafetyProof>,
+    ) -> Result<(QaSignOff, Option<MergeReport>), BrokerError> {
+        self.record_signoff_with_findings(
+            actor,
+            member,
+            whole_run,
+            approved,
+            summary,
+            evidence,
+            checks_run,
+            safety_proofs,
+            Vec::new(),
+        )
+    }
+
+    /// As [`Self::record_signoff_with_proofs`], keeping the review's structured `findings` on
+    /// the sign-off: the returned [`QaSignOff`] carries them, and so does the sign-off that
+    /// `verify{action:"status"}` lists afterwards.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the sign-off's fields, safety proofs and findings as the tool takes them"
+    )]
+    pub fn record_signoff_with_findings(
+        &self,
+        actor: &MemberName,
+        member: Option<&MemberName>,
+        whole_run: bool,
+        approved: bool,
+        summary: &str,
+        evidence: &str,
+        checks_run: Vec<String>,
+        safety_proofs: Vec<SafetyProof>,
+        findings: Vec<crate::core::completion::ReviewFinding>,
     ) -> Result<(QaSignOff, Option<MergeReport>), BrokerError> {
         if summary.trim().is_empty() {
             return Err(BrokerError::Core(CoreError::InvalidConfig(
@@ -2233,12 +2235,14 @@ impl SwarmBroker {
             if let Some(blast) = blast_record {
                 ledger.record(blast);
             }
+            ledger.attach_findings(&signoff_record, findings.clone());
         })?;
-        let signoff = signoff_record.to_qa_signoff(safety_proofs).ok_or_else(|| {
+        let mut signoff = signoff_record.to_qa_signoff(safety_proofs).ok_or_else(|| {
             BrokerError::Core(CoreError::InvalidConfig(
                 "failed to project ReviewSignOff ProofRecord".to_owned(),
             ))
         })?;
+        signoff.findings = findings;
         // A merge that fails or waits never fails the sign-off. A whole-run approval makes no
         // builder ready, and a merge after it would move HEAD off the commit just approved.
         let merged = (approved && !whole_run)
@@ -3716,7 +3720,7 @@ fn integration_test_target_name(
 
 fn is_missing_rust_lint_tool(tool: &str, code: Option<i32>, output: &str) -> bool {
     if matches!(
-        classify_command_outcome(code, output),
+        classify_command_exit(code, output),
         SpecCommandOutcome::CommandNotRunnable { .. }
     ) {
         return true;
@@ -3935,9 +3939,9 @@ pub(super) fn check_spec_fails_against_outlines(
     spec: &PddSpec,
     cache: &CacheConfig,
     limit: Option<Duration>,
-) -> Result<(), BrokerError> {
+) -> Result<Option<String>, BrokerError> {
     let Some(test_command) = spec.test_command.as_deref() else {
-        return Ok(());
+        return Ok(None);
     };
     let refuse = |reason: String| {
         BrokerError::Core(CoreError::PermissionDenied {
@@ -3983,7 +3987,7 @@ pub(super) fn check_spec_fails_against_outlines(
     let run = |command: &str| run_spec_command(command, workspace, cache, limit).map_err(refuse);
     if let Some(build) = spec.build_command.as_deref() {
         let (code, tail) = run(build)?;
-        match classify_command_outcome(code, &tail) {
+        match classify_command_exit(code, &tail) {
             SpecCommandOutcome::Passed => {}
             SpecCommandOutcome::CommandNotRunnable { code, reason } => {
                 let code_label = format_exit_code(code);
@@ -4040,7 +4044,7 @@ pub(super) fn check_spec_fails_against_outlines(
             some_of(&unexpected_untracked)
         )));
     }
-    Ok(())
+    Ok(Some(tail))
 }
 
 /// Refuses a Layer 1 pass unless, in `target`'s `workspace`, the spec's `build_command` (if any)
@@ -4065,7 +4069,7 @@ pub(super) fn check_spec_passes(
     };
     for command in spec.build_command.iter().chain([test_command]) {
         let (code, tail) = run_spec_command(command, workspace, cache, limit).map_err(refuse)?;
-        match classify_command_outcome(code, &tail) {
+        match classify_command_exit(code, &tail) {
             SpecCommandOutcome::Passed => {}
             SpecCommandOutcome::CommandNotRunnable { code, reason } => {
                 let code_label = format_exit_code(code);

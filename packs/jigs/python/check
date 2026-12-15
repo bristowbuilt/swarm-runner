@@ -15,6 +15,8 @@ Python jig commands (run in <dir>):
   fast: ruff check . (when installed)
         mypy . / pyright (when installed or configured)
         python -m compileall -q . (fallback if no linter/typechecker ran)
+  fast --base <sha>: ruff / mypy / pyright on the .py files changed since <sha>
+        (committed, uncommitted or untracked); skips when no .py file changed
   full: fast steps plus:
         pytest -q (when installed)
 EOF
@@ -74,6 +76,34 @@ if [ -n "$base" ]; then
   if ! git -C "$dir" rev-parse --verify "${base}^{commit}" >/dev/null 2>&1; then
     echo "python jig: --base '$base' does not resolve"
     exit 2
+  fi
+fi
+
+# Files under <dir> changed since --base: committed, uncommitted or untracked, deletions left
+# out; one path per line, relative to <dir>.
+changed_since_base() {
+  (cd "$dir" && {
+    git -c core.quotePath=false diff --name-only --relative --diff-filter=d "$base" -- .
+    git -c core.quotePath=false ls-files --others --exclude-standard -- .
+  } | sort -u)
+}
+
+# The paths the linters check: the .py files changed since --base in fast mode, else `.`.
+scoped=""
+set -- .
+if [ "$mode" = "fast" ] && [ -n "$base" ]; then
+  scoped=1
+  set --
+  while IFS= read -r f; do
+    case "$f" in
+      *.py) if [ -f "$dir/$f" ]; then set -- "$@" "./$f"; fi ;;
+    esac
+  done <<EOF
+$(changed_since_base)
+EOF
+  if [ "$#" -eq 0 ]; then
+    echo "python jig: no .py file changed since $base; skipping"
+    exit 0
   fi
 fi
 
@@ -163,7 +193,7 @@ trap 'rm -rf "$tmp_dir"' EXIT
 
 (
   cmd_log="$tmp_dir/ruff.cmd"
-  run_py_tool "ruff" "0" check . >"$tmp_dir/ruff.out" 2>&1
+  run_py_tool "ruff" "0" check "$@" >"$tmp_dir/ruff.out" 2>&1
   rc=$?
   echo "$rc" >"$tmp_dir/ruff.rc"
 ) &
@@ -182,7 +212,7 @@ ruff_pid=$!
   type_ran=""
   type_fail=""
   type_missing=""
-  run_py_tool "mypy" "0" . >"$tmp_dir/type.out" 2>&1
+  run_py_tool "mypy" "0" "$@" >"$tmp_dir/type.out" 2>&1
   rc_mypy=$?
   if [ "$rc_mypy" -eq 127 ] && [ -n "$has_mypy_cfg" ]; then
     echo "python jig: mypy config present but mypy is not installed" >>"$tmp_dir/type.out"
@@ -192,7 +222,11 @@ ruff_pid=$!
     if [ "$rc_mypy" -ne 0 ]; then type_fail=1; fi
   fi
   if [ -z "$type_missing" ] && { [ -n "$has_pyright_cfg" ] || [ "$rc_mypy" -eq 127 ]; }; then
-    run_py_tool "pyright" "0" >>"$tmp_dir/type.out" 2>&1
+    if [ -n "$scoped" ]; then
+      run_py_tool "pyright" "0" "$@" >>"$tmp_dir/type.out" 2>&1
+    else
+      run_py_tool "pyright" "0" >>"$tmp_dir/type.out" 2>&1
+    fi
     rc_pyright=$?
     if [ "$rc_pyright" -eq 127 ] && [ -n "$has_pyright_cfg" ]; then
       echo "python jig: pyright config present but pyright is not installed" >>"$tmp_dir/type.out"
