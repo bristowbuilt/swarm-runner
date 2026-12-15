@@ -1121,6 +1121,37 @@ async fn b3_pdd_status_lists_every_spec_receipt() {
             .is_none(),
         "a spec with no receipt has none",
     );
+
+    let (reopened, _) = SwarmBroker::open_with_models_config(
+        run.repo.clone(),
+        run.tmp.path().join("run"),
+        ModelsConfig::default(),
+    )
+    .expect("reopen broker");
+    let persisted = reopened
+        .jev_spec_receipts()
+        .expect("reopened spec receipts");
+    let persisted_ids: Vec<&str> = persisted.iter().map(|r| r.receipt.id.as_str()).collect();
+    let persisted_specs: Vec<Option<&str>> =
+        persisted.iter().map(|r| r.spec_id.as_deref()).collect();
+    c.check(
+        persisted_ids == ["jev_legacy", "jev_a1", "jev_b1", "jev_a2"]
+            && persisted_specs == [None, Some("s-a"), Some("s-b"), Some("s-a")],
+        format!(
+            "reopened broker must preserve linked t=spec receipts in run.db: ids={persisted_ids:?}, specs={persisted_specs:?}"
+        ),
+    );
+    let summary_ids: Vec<String> = reopened
+        .jev_status_summary()
+        .expect("reopened jev summary")
+        .map(|s| s.receipts.into_iter().map(|r| r.id).collect())
+        .unwrap_or_default();
+    c.check(
+        summary_ids == ["jev_launch", "jev_legacy", "jev_a1", "jev_b1", "jev_a2"],
+        format!(
+            "reopened jev_status_summary() must keep all 5 receipts across run.db reopen: {summary_ids:?}"
+        ),
+    );
     c.finish();
 }
 
@@ -1626,7 +1657,7 @@ fn brownfield_run() -> Run {
         ("src/core/Cargo.toml", CORE_MANIFEST_CLEAN),
         ("src/adapters/io.rs", "pub fn read() {}\n"),
     ]);
-    run.add("sam-spec", RoleId::SpecAuthor, WorkspaceMode::Inherit);
+    run.add("sam-spec", RoleId::SpecAuthor, WorkspaceMode::Share);
     run.add("rita-reviewer", RoleId::Reviewer, WorkspaceMode::Inherit);
     run
 }
@@ -1661,7 +1692,7 @@ fn b5_lock_spec_checks_boundaries_on_the_files_the_run_touched_only() {
     // (a) A violation in a file the run did not touch does not block the lock.
     let run = brownfield_run();
     let head = commit(
-        &run.repo,
+        &run.workspace("sam-spec"),
         &[
             ("tests/export_spec.txt", "export is lossless\n"),
             (
@@ -1682,7 +1713,7 @@ fn b5_lock_spec_checks_boundaries_on_the_files_the_run_touched_only() {
 
     // (b) A violation in a file the spec commit touched does.
     let head = commit(
-        &run.repo,
+        &run.workspace("sam-spec"),
         &[("src/core/outline.rs", CORE_OUTLINE_RS)],
         "outline that breaks a layer rule",
     );
@@ -1709,7 +1740,7 @@ fn b5_lock_spec_checks_boundaries_on_the_files_the_run_touched_only() {
     // (c) A forbidden dependency added to a touched manifest does too.
     let run = brownfield_run();
     let head = commit(
-        &run.repo,
+        &run.workspace("sam-spec"),
         &[
             ("tests/export_spec.txt", "export is lossless\n"),
             ("src/core/Cargo.toml", CORE_MANIFEST_IMPURE),
@@ -1836,18 +1867,6 @@ fn embedded_jig(c: &mut Checks, jig: &str) -> PathBuf {
         format!("the embedded `{jig}` jig must match packs/jigs/{jig}/check"),
     );
     script
-}
-
-/// Removes the per-process folder the embedded jig scripts were written to.
-fn remove_embedded_jigs(script: &Path) {
-    if let Some(root) = script.parent().and_then(Path::parent)
-        && root.file_name().is_some_and(|n| {
-            n.to_string_lossy()
-                .starts_with("swarm-runner-embedded-jigs-")
-        })
-    {
-        let _ = fs::remove_dir_all(root);
-    }
 }
 
 /// A project in a fresh repository; `base` is its first commit.
@@ -2169,7 +2188,6 @@ fn b6_rust_jig_fast_with_base_formats_only_the_changed_files() {
         "rust fast, base that does not resolve",
     );
 
-    remove_embedded_jigs(&script);
     c.finish();
 }
 
@@ -2303,7 +2321,6 @@ fn b6_python_jig_fast_with_base_checks_only_the_changed_files() {
         ),
     );
 
-    remove_embedded_jigs(&script);
     c.finish();
 }
 
@@ -2490,7 +2507,6 @@ fn b6_typescript_jig_fast_with_base_lints_only_the_changed_files() {
         ),
     );
 
-    remove_embedded_jigs(&script);
     c.finish();
 }
 
@@ -2650,7 +2666,6 @@ fn b6_swift_jig_runs_swiftlint_when_installed_and_configured() {
         );
     }
 
-    remove_embedded_jigs(&script);
     c.finish();
 }
 
