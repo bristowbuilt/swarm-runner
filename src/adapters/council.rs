@@ -388,6 +388,25 @@ pub fn refresh_blind_snapshot_with_base_in_place(
     })
 }
 
+/// As [`refresh_blind_snapshot_with_base_in_place`], and the refreshed `.council-diff/` holds
+/// every file [`materialize_blind_snapshot_with_artifacts`] writes for `base_ref..commit_ref`:
+/// `DIFF_STAT.txt`, `base/` and, when `check_results` is `Some`, `CHECK_RESULTS.txt`. A fix
+/// round uses it, so the judges verifying a fix see the checks recorded on the fix `HEAD` and
+/// never the results of the round before.
+///
+/// Slice A outline: `check_results` is ignored and only what
+/// [`refresh_blind_snapshot_with_base_in_place`] writes is refreshed until implemented.
+pub fn refresh_blind_snapshot_with_artifacts_in_place(
+    repo_root: &Path,
+    base_ref: Option<&str>,
+    commit_ref: &str,
+    existing_dir: &Path,
+    check_results: Option<&str>,
+) -> Result<BlindSnapshot, CouncilAdapterError> {
+    let _ = check_results;
+    refresh_blind_snapshot_with_base_in_place(repo_root, base_ref, commit_ref, existing_dir)
+}
+
 #[cfg(test)]
 mod tests {
     use super::truncate_diff_patch;

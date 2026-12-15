@@ -83,23 +83,18 @@ impl TurnModel {
         Some(entry.model)
     }
 
-    /// The target for `current`: its place in the role's fallback list, else any configured
-    /// target naming it (on the role's own effort, as that target is another role's). Also
-    /// records that place.
+    /// The target for `current`: its place in the role's fallback list, else
+    /// [`resolve_member_turn_target`]: another role's target on this role's effort and billing,
+    /// or a `[council].judges` entry with its own. Also records that place.
     fn lookup(
         &mut self,
         cfg: &ModelsConfig,
         role_target: &RoleModelTarget,
     ) -> Option<RoleModelTarget> {
         self.pos = self.chain.iter().position(|t| t.model == self.current);
-        self.pos.map(|i| self.chain[i].clone()).or_else(|| {
-            let mut t = cfg.configured_target_for_member(role_target, &self.current)?;
-            t.reasoning_effort = None;
-            // Another role's target: keep this role's billing, so a switch never moves a
-            // subscription role onto a key.
-            t.billing = role_target.billing;
-            Some(t)
-        })
+        self.pos
+            .map(|i| self.chain[i].clone())
+            .or_else(|| resolve_member_turn_target(cfg, role_target, &self.current))
     }
 
     /// Picks up model switches made by the coordinator or by quota failover. Only a change in
@@ -159,6 +154,28 @@ impl TurnModel {
             },
         }
     }
+}
+
+/// The target a member's turn runs on when `model` is not in its role's fallback list
+/// ([`ModelsConfig::configured_target_for_member`]); `None` when nothing configured names it.
+///
+/// - Another role's or the defaults' target (`cfg.configured_target(role_target, model)` is
+///   `Some`): its effort is dropped (`reasoning_effort` `None`, so the member's own role effort
+///   applies) and its billing replaced by `role_target.billing`, so a switch never moves a
+///   subscription role onto a key.
+/// - A `[council].judges` entry (only `configured_target_for_member` names the model): the
+///   judge's own `reasoning_effort` and `billing` are kept as configured.
+///
+/// Slice A outline: effort and billing are replaced for every target until implemented.
+pub fn resolve_member_turn_target(
+    cfg: &ModelsConfig,
+    role_target: &RoleModelTarget,
+    model: &str,
+) -> Option<RoleModelTarget> {
+    let mut t = cfg.configured_target_for_member(role_target, model)?;
+    t.reasoning_effort = None;
+    t.billing = role_target.billing;
+    Some(t)
 }
 
 pub(super) fn member_model(broker: &SwarmBroker, name: &MemberName) -> Option<String> {

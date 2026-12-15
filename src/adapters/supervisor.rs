@@ -23,6 +23,7 @@ use supervisor_actor::{
 };
 pub use supervisor_actor::{
     build_member_system_prompt, is_member_read_only, prepend_parked_brief_if_any,
+    resolve_member_turn_target,
 };
 
 #[derive(Debug, Clone)]

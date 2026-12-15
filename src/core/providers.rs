@@ -503,7 +503,8 @@ impl ModelsConfig {
     /// The target that runs a member's `model`: [`Self::configured_target`] first, then the
     /// `[council].judges` entry naming `model` (as a target with that judge's driver, provider,
     /// command, effort and billing, and no fallbacks), so a council judge on a tool no role is
-    /// configured for runs on its own tool instead of the reviewer's.
+    /// configured for runs on its own tool instead of the reviewer's. The judge entry's
+    /// `reasoning_effort` and `billing` are returned as configured, `None` included.
     ///
     /// Slice A outline: only [`Self::configured_target`] is consulted until implemented.
     pub fn configured_target_for_member(

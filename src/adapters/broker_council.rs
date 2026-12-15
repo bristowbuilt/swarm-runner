@@ -73,6 +73,9 @@ impl SwarmBroker {
     /// A restart must leave the run consistent when it fails part-way: spawn the new judges
     /// first (or remove the ones already added), and only then save the new council state, so a
     /// failed restart never replaces the earlier state with one naming judges that do not exist.
+    /// When adding a judge fails after others were added, the ones already added are removed or
+    /// marked killed, and the earlier attempt keeps its saved state, its live judges and its
+    /// snapshot directory: this is called only once every new judge exists.
     /// A retired judge's later submission is refused.
     pub fn retire_council_judges_except(
         &self,
@@ -80,6 +83,33 @@ impl SwarmBroker {
     ) -> Result<Vec<String>, BrokerError> {
         let _ = keep;
         Ok(Vec::new())
+    }
+
+    /// Refuses a council submission from a member that is killed, whatever the council state
+    /// says: a judge killed while it is still an expected judge can no longer submit `judge`,
+    /// `appeal` or `fix_verify`, and nothing is recorded. A member with no record, such as
+    /// `@coordinator` under another name in a test, is not refused here.
+    ///
+    /// Slice A outline: nobody is refused until implemented.
+    pub fn check_council_submitter_live(&self, actor: &MemberName) -> Result<(), BrokerError> {
+        let _ = actor;
+        Ok(())
+    }
+
+    /// Marks every post so far as answered by `actor` when it is a blind council member
+    /// ([`crate::core::council::is_blind_council_member`]): its `last_post_seq` becomes the
+    /// board's newest sequence number. A blind member cannot call `post_message`, so its
+    /// accepted `council_submit` is its answer; without this the stall watchdog would report it
+    /// stuck on its brief (an unanswered mention) as soon as it parks, and nudge it with
+    /// `[stall]` posts. A later post that addresses it, such as an appeal or fix-verify
+    /// dispatch, is unanswered again until its next accepted submission. Does nothing for any
+    /// other member. Called by `submit_council` and `submit_spec_council_review` after the
+    /// submission is saved and before any post that submission triggers; a failure is logged,
+    /// never returned.
+    ///
+    /// Slice A outline: does nothing until implemented.
+    pub fn record_council_member_answered(&self, actor: &MemberName) {
+        let _ = actor;
     }
 
     /// Refuses a `trace_audit` from `@coordinator` while the run has a live (not killed)

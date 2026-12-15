@@ -20,6 +20,18 @@ pub fn evaluate_completion_gate(ctx: &CompletionGateContext<'_>) -> CompletionGa
     result
 }
 
+/// Adds the council's check and, for a blocking decision, its blocker.
+///
+/// Slice A contract: a blocking council decision (`pending`, `trigger_remediation`,
+/// `escalate_to_owner`, `blocked_hard_gates`) ignores `override_reason`: the result is not
+/// passed and not overridden, and records no override reason, whatever the other gates say. The
+/// blocker's detail sends `@coordinator` to `council_submit` with `stage:"start"`,
+/// `stage:"start_fix_round"` or `stage:"downgrade"`, or to escalate surviving P0/P1 findings to
+/// the owner. With no council decision or `allow_done`, `override_reason` keeps passing the
+/// other gates.
+///
+/// Slice A outline: an override reason of the minimum length still passes a blocking council
+/// decision until implemented.
 fn apply_council_gate(ctx: &CompletionGateContext<'_>, result: &mut CompletionGateResult) {
     let Some(decision) = ctx.council_gate else {
         return;

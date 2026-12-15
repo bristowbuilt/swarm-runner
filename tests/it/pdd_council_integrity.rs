@@ -2,22 +2,28 @@
 //!
 //! - A1 Blinding and sandbox: a blind council member (`council-judge-*` on any restart attempt,
 //!   `spec-council-*`) gets a first message with its assignment only (no run goal, no project
-//!   notes path, no member notes), runs read-only, and is offered a reduced tool list
-//!   (`council_submit` + `impact_scan` for a judge, `council_submit` for a spec delegate).
+//!   notes path, no member notes), runs read-only with no shell on every driver (ACP, Claude
+//!   Code, Codex, pi), and is offered and allowed a reduced tool list (`council_submit` +
+//!   `impact_scan` for a judge, `council_submit` for a spec delegate; never `verify`,
+//!   `post_message` or a `.swarm` argument). Its accepted submission answers its mentions, so
+//!   the stall watchdog does not report it stuck once it parks.
 //! - A2 Restart, launch guard, no override: a restart on a new `HEAD` uses the next unused judge
 //!   prefix (`council-judge-r2-*`, `-r3-*`), retires the earlier judges, replaces the snapshot and
-//!   refuses a retired judge's submission; `stage:"start"` is refused while the repository root
+//!   refuses a retired or killed judge's submission; a restart that fails part-way changes
+//!   nothing; `stage:"start"` is refused while the repository root
 //!   is dirty or a live builder has unmerged or uncommitted work; `override_gate_reason` never
 //!   passes a council gate that is pending, needs remediation, escalates or lacks hard gates.
 //! - A3 Plumbing: `council_submit{stage:"status"}` and the `council` field of
 //!   `verify{action:"status"}`; board posts that wake the next actor after Stage 1, after a trace
 //!   audit that needs appeals, and after appeals or fix verification complete; typed item schemas.
 //! - A4 Routing: `ModelsConfig::configured_target_for_member` resolves a `[council].judges`
-//!   model to its own driver; reviewer model selection skips an unhealthy provider.
+//!   model to its own driver, effort and billing; reviewer model selection skips an unhealthy
+//!   provider, as recorded from a provider catalog.
 //! - A5 Integrity gates: P0/P1 findings need `trigger_scenario` and `root_cause`;
 //!   `BaselineProven` is refused on a file the run changed; `@coordinator` may not trace-audit
 //!   while an independent verifier lives; `.council-diff/` gains `DIFF_STAT.txt`, `base/`,
-//!   `CHECK_RESULTS.txt` and lockfiles-last ordering; a fix round needs a regression test.
+//!   `CHECK_RESULTS.txt` and lockfiles-last ordering, at launch and after a fix round; a fix
+//!   round needs a regression test.
 //!
 //! Each test gathers every contract point it finds broken and fails once, listing them all.
 
@@ -44,9 +50,15 @@ use swarm_runner::adapters::broker::{AddWorkerParams, AddedWorker, SwarmBroker};
 use swarm_runner::adapters::council::{
     materialize_blind_snapshot_with_artifacts, materialize_blind_snapshot_with_base,
 };
+use swarm_runner::adapters::drivers::TurnRequest;
+use swarm_runner::adapters::drivers::acp::is_acp_turn_tool_allowed;
+use swarm_runner::adapters::drivers::claude_cli::prepare_claude_command;
+use swarm_runner::adapters::drivers::codex_cli::build_codex_exec_args;
+use swarm_runner::adapters::drivers::pi_rpc::build_pi_rpc_args;
 use swarm_runner::adapters::mcp::build_mcp_router;
 use swarm_runner::adapters::supervisor::{
-    is_member_read_only, prepend_parked_brief_if_any, worker_first_message,
+    is_member_read_only, prepend_parked_brief_if_any, resolve_member_turn_target,
+    worker_first_message,
 };
 use swarm_runner::core::board::{BoardPost, MemberRecord};
 use swarm_runner::core::completion::{
@@ -56,14 +68,16 @@ use swarm_runner::core::council::{
     AppealBullet, AppealDecision, AppealRuling, AppealSubmission, CouncilFinding,
     CouncilGateDecision, CouncilState, CouncilSubmitPayload, CouncilVerdict,
     DEFAULT_COUNCIL_RUBRIC_CATEGORIES, FindingSeverity, FixVerifyItem, FixVerifyStatus,
-    FixVerifySubmission, JudgeSubmission, Rule5Tag, TraceAuditSubmission, TriageDisposition,
-    TriageEntry, allocate_council_judge_ids, check_council_judge_mcp_access,
+    FixVerifySubmission, JudgeSubmission, Rule5Tag, SpecReviewSubmission, TraceAuditSubmission,
+    TriageDisposition, TriageEntry, allocate_council_judge_ids, check_council_judge_mcp_access,
     fix_round_has_regression_test, is_blind_council_member, is_council_judge_identity,
     is_council_lockfile_path, is_safe_council_base_rel_path,
 };
 use swarm_runner::core::providers::{
-    CouncilConfig, CouncilJudgeSpec, ModelFamily, ModelsConfig, ProviderId, RoleModelTarget,
+    Billing, CouncilConfig, CouncilJudgeSpec, DiscoveredProvider, ModelFamily, ModelsConfig,
+    ProviderCatalog, ProviderId, RoleModelTarget,
 };
+use swarm_runner::core::reasoning::ReasoningEffort;
 use swarm_runner::core::ticket::Ticket;
 use swarm_runner::core::types::{
     MemberName, MemberState, ProofTier, RoleId, Seq, WorkflowMode, WorkspaceMode,
@@ -194,6 +208,31 @@ fn worker(
         channels: vec!["main".to_owned()],
         fork: None,
         owned_paths: Vec::new(),
+    }
+}
+
+/// A read-only turn of member `name` in `dir`, as the supervisor or the Hub builds it.
+fn read_only_turn(dir: &Path, role: RoleId, name: &str) -> TurnRequest {
+    TurnRequest {
+        member: member(name),
+        role,
+        driver: "claude".to_owned(),
+        model: "opus".to_owned(),
+        acp_command: Vec::new(),
+        billing: None,
+        cwd: dir.to_path_buf(),
+        run_dir: dir.join("run"),
+        system_prompt: String::new(),
+        user_message: "next".to_owned(),
+        attachments: Vec::new(),
+        mcp_url: "http://127.0.0.1:9/mcp".to_owned(),
+        mcp_token: "token".to_owned(),
+        resume_session_id: None,
+        fork_session: false,
+        read_only: true,
+        keep_warm: false,
+        reasoning_effort: None,
+        activity_tx: None,
     }
 }
 
@@ -716,6 +755,106 @@ fn a1_blind_members_run_in_a_read_only_sandbox() {
             format!("is_member_read_only({role:?}, {name:?}) must be {read_only}"),
         );
     }
+
+    // What each driver does with a blind member's read-only turn: no shell and no edits, while
+    // reads, searches and its own swarm tools still run.
+    let tmp = TempDir::new().expect("tempdir");
+    let dir = tmp.path();
+    let args_with = |args: &[String], flag: &str, value: &str| {
+        args.windows(2).any(|w| w[0] == flag && w[1] == value)
+    };
+    let has_flag = |args: &[String], flag: &str| args.iter().any(|a| a == flag);
+    let claude_args = |req: &TurnRequest| -> Vec<String> {
+        prepare_claude_command(req, &dir.join("mcp.json"), &dir.join("hub"), false)
+            .expect("prepare claude command")
+            .command
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    };
+    let submit_title = "Run mcp_swarm_council_submit";
+    let scan_title = "Run mcp_swarm_impact_scan";
+    let scout = read_only_turn(dir, RoleId::Scout, "scout-1");
+    assert!(
+        is_acp_turn_tool_allowed(&scout, Some("other"), Some(submit_title))
+            && is_acp_turn_tool_allowed(&scout, None, Some(scan_title))
+            && !is_acp_turn_tool_allowed(&scout, Some("execute"), Some("ls")),
+        "fixture: a scout's turn allows swarm tool titles and no shell"
+    );
+
+    for (name, is_judge) in [
+        (J1, true),
+        ("council-judge-r2-1", true),
+        ("spec-council-1", false),
+    ] {
+        let req = read_only_turn(dir, RoleId::Reviewer, name);
+        let mut allowed = vec![
+            (Some("other"), submit_title),
+            (None, submit_title),
+            (Some("read"), "Read src/lib.rs"),
+            (Some("search"), "Search for `fn v`"),
+        ];
+        if is_judge {
+            allowed.push((Some("other"), scan_title));
+            allowed.push((None, scan_title));
+        }
+        for (kind, title) in allowed {
+            c.check(
+                is_acp_turn_tool_allowed(&req, kind, Some(title)),
+                format!("ACP: blind `{name}` must be allowed {kind:?} `{title}`"),
+            );
+        }
+        for (kind, title) in [
+            ("execute", "ls"),
+            ("execute", "cat run.db"),
+            ("execute", "git status"),
+            ("edit", "Edit src/lib.rs"),
+        ] {
+            c.check(
+                !is_acp_turn_tool_allowed(&req, Some(kind), Some(title)),
+                format!("ACP: blind `{name}` must be denied {kind} `{title}`"),
+            );
+        }
+
+        let claude = claude_args(&req);
+        c.check(
+            args_with(&claude, "--tools", "Read,Glob,Grep"),
+            format!(
+                "Claude Code: blind `{name}` must get `--tools Read,Glob,Grep` (no Bash), got {claude:?}"
+            ),
+        );
+        let codex = build_codex_exec_args(&req, None);
+        c.check(
+            args_with(&codex, "--sandbox", "read-only"),
+            format!("Codex: blind `{name}` must get `--sandbox read-only`, got {codex:?}"),
+        );
+        let pi = build_pi_rpc_args(&req, None);
+        c.check(
+            args_with(&pi, "--tools", "read,grep,find,ls") && has_flag(&pi, "--no-extensions"),
+            format!(
+                "pi: blind `{name}` must get `--tools read,grep,find,ls` and `--no-extensions`, got {pi:?}"
+            ),
+        );
+    }
+
+    // The Advisor's read-only turn keeps its shell for read-only commands on every driver.
+    let advisor = read_only_turn(dir, RoleId::Coordinator, "advisor");
+    c.check(
+        is_acp_turn_tool_allowed(&advisor, Some("execute"), Some("git status"))
+            && !is_acp_turn_tool_allowed(&advisor, Some("edit"), Some("Edit src/lib.rs")),
+        "ACP: the Advisor must keep `git status` and stay denied edits",
+    );
+    let claude = claude_args(&advisor);
+    c.check(
+        !has_flag(&claude, "--tools") && has_flag(&claude, "--disallowedTools"),
+        format!("Claude Code: the Advisor must keep its shell (no `--tools`), got {claude:?}"),
+    );
+    let pi = build_pi_rpc_args(&advisor, None);
+    c.check(
+        !has_flag(&pi, "--no-extensions"),
+        format!("pi: the Advisor must not get `--no-extensions`, got {pi:?}"),
+    );
     c.finish();
 }
 
@@ -764,6 +903,184 @@ async fn a1_tools_list_is_reduced_for_blind_members() {
             format!("an ordinary reviewer must still be offered `{tool}`, got {names:?}"),
         );
     }
+
+    // tools/call follows the same allowlist: nothing but council_submit and impact_scan, and no
+    // `.swarm` argument in either.
+    let swarm_path_submission = |judge_id: &str| {
+        let mut payload = serde_json::to_value(judge_sub(
+            judge_id,
+            vec![finding("f-swarm", FindingSeverity::P2, ".swarm/advisor.md")],
+        ))
+        .expect("judge json");
+        payload["stage"] = json!("judge");
+        payload
+    };
+    for judge_id in [J1, "council-judge-r2-1"] {
+        for (tool, args) in [
+            ("verify", json!({ "action": "status" })),
+            ("post_message", json!({ "text": "hi" })),
+            ("council_submit", swarm_path_submission(judge_id)),
+        ] {
+            c.check(
+                check_council_judge_mcp_access(judge_id, tool, &args).is_err(),
+                format!("check_council_judge_mcp_access must refuse `{judge_id}` `{tool}` {args}"),
+            );
+        }
+        for (tool, args) in [
+            (
+                "council_submit",
+                json!({ "stage": "judge", "judge_id": judge_id, "findings": [] }),
+            ),
+            ("impact_scan", json!({ "targets": ["src/lib.rs"] })),
+        ] {
+            c.check(
+                check_council_judge_mcp_access(judge_id, tool, &args).is_ok(),
+                format!("check_council_judge_mcp_access must allow `{judge_id}` `{tool}` {args}"),
+            );
+        }
+    }
+    let token = run.token(J1);
+    let since = run.last_seq();
+    let resp = call(&router, &token, "verify", json!({ "action": "status" })).await;
+    c.check(
+        is_error(&resp),
+        format!("`{J1}` must be refused verify{{action:\"status\"}}: {resp}"),
+    );
+    let resp = call(&router, &token, "post_message", json!({ "text": "hi" })).await;
+    c.check(
+        is_error(&resp)
+            && !run
+                .posts_after(since)
+                .iter()
+                .any(|p| p.sender.as_str() == J1),
+        format!("`{J1}` must be refused post_message and post nothing: {resp}"),
+    );
+    let resp = call(&router, &token, "council_submit", swarm_path_submission(J1)).await;
+    c.check(
+        is_error(&resp) && tool_text(&resp).contains(".swarm"),
+        format!(
+            "`{J1}` must be refused a council_submit that references `.swarm/advisor.md`, with an \
+             error naming `.swarm`: {resp}"
+        ),
+    );
+    drop(run);
+
+    // A blind member cannot post, so its accepted submission answers its brief: once it parks,
+    // the stall watchdog must not report it stuck.
+    let run = Run::open("a1-parked");
+    run.broker
+        .set_proof_tier(ProofTier::Standard)
+        .expect("standard tier");
+    let author = run
+        .broker
+        .add_worker(
+            &run.coord,
+            worker(
+                "sam-author",
+                RoleId::SpecAuthor,
+                WorkspaceMode::Inherit,
+                None,
+            ),
+        )
+        .expect("add spec author");
+    run.broker
+        .submit_pdd_spec(
+            &author.name,
+            "pdd_integrity_spec".to_owned(),
+            vec!["INV-1".to_owned()],
+            vec!["tests/t1.rs".to_owned()],
+            Some(ProofTier::Standard),
+            Some("cargo test --test t1".to_owned()),
+            Some("cargo test --test t1 --no-run".to_owned()),
+        )
+        .expect("submit spec");
+    let spec_started = run
+        .broker
+        .launch_spec_council(&run.coord, "pdd_integrity_spec", None, Some(&TWO_FAMILIES))
+        .expect("launch spec council");
+    assert_eq!(
+        spec_started["status"], "started",
+        "fixture: spec council started"
+    );
+    run.launch().expect("launch council");
+    let blind = [J1, J2, "spec-council-1", "spec-council-2"];
+    let park = |names: &[&str]| {
+        for name in names {
+            run.broker
+                .set_member_state(&member(name), MemberState::Waiting, None)
+                .expect("park member");
+        }
+    };
+    let stuck = || -> Vec<String> {
+        run.broker
+            .stall_report_with_window(std::time::Duration::ZERO)
+            .expect("stall report")
+            .stuck
+            .into_iter()
+            .map(|s| s.target.as_str().to_owned())
+            .collect()
+    };
+    park(&blind);
+    let before = stuck();
+    assert!(
+        blind.iter().all(|name| before.iter().any(|s| s == name)),
+        "fixture: a blind member parked before it submits owes an answer to its brief: {before:?}"
+    );
+
+    run.submit(J1, judge(J1, Vec::new())).expect("stage 1");
+    run.broker
+        .submit_spec_council_review(
+            &member("spec-council-1"),
+            SpecReviewSubmission {
+                spec_id: "pdd_integrity_spec".to_owned(),
+                delegate_id: "spec-council-1".to_owned(),
+                score_out_of_10: 9,
+                findings: Vec::new(),
+            },
+        )
+        .expect("spec review");
+    park(&[J1, "spec-council-1"]);
+    let after = stuck();
+    for name in [J1, "spec-council-1"] {
+        c.check(
+            run.record(name)
+                .is_some_and(|m| m.state == MemberState::Waiting),
+            format!("fixture: `{name}` is parked (waiting)"),
+        );
+        c.check(
+            !after.iter().any(|s| s == name),
+            format!(
+                "`{name}` submitted and parked: the stall report must not list it as stuck, got {after:?}"
+            ),
+        );
+    }
+    for name in [J2, "spec-council-2"] {
+        c.check(
+            after.iter().any(|s| s == name),
+            format!("`{name}` has not submitted: it must still be reported stuck, got {after:?}"),
+        );
+    }
+    // A later post that addresses the judge is unanswered until its next submission.
+    run.broker
+        .post_message(
+            &run.coord,
+            Some("main"),
+            &format!("@{J1} one of your findings is appealed"),
+        )
+        .expect("post to judge");
+    assert!(
+        run.posts()
+            .last()
+            .is_some_and(|post| { run.record(J1).is_some_and(|rec| rec.is_addressed_by(post)) }),
+        "fixture: the coordinator's post addresses the judge"
+    );
+    let later = stuck();
+    c.check(
+        later.iter().any(|s| s == J1),
+        format!(
+            "`{J1}` addressed after its submission must be reported stuck again, got {later:?}"
+        ),
+    );
     c.finish();
 }
 
@@ -988,9 +1305,117 @@ async fn a2_restart_on_new_head_spawns_fresh_judges_and_retires_the_old() {
         prev_judges = judges;
         prev_head = head;
     }
+    let on_attempt_3 =
+        run.state().is_some_and(|s| s.head_sha == prev_head) && prev_judges[0].contains("-r3-");
     c.check(
-        run.state().is_some_and(|s| s.head_sha == prev_head) && prev_judges[0].contains("-r3-"),
+        on_attempt_3,
         "the run must end on the third attempt's council",
+    );
+
+    // A restart that fails part-way changes nothing. Adding the second judge of attempt 4 fails
+    // in the store, after the first one was added.
+    if on_attempt_3 {
+        let head4 = run.land(&[("src/lib.rs", "pub fn v() -> u32 { 5 }\n")], "v5");
+        let before3 = run.state();
+        let db =
+            rusqlite::Connection::open(run.broker.run_dir().join("run.db")).expect("open run.db");
+        db.execute_batch(
+            "CREATE TRIGGER fail_r4_2 BEFORE INSERT ON members \
+             WHEN NEW.name = 'council-judge-r4-2' \
+             BEGIN SELECT RAISE(ABORT, 'mid-loop failure'); END;",
+        )
+        .expect("install failing trigger");
+        let failed = run.launch();
+        db.execute_batch("DROP TRIGGER IF EXISTS fail_r4_2;")
+            .expect("drop failing trigger");
+        drop(db);
+
+        c.check(
+            failed.is_err(),
+            format!("a restart whose second judge cannot be added must fail, got {failed:?}"),
+        );
+        c.check(
+            run.state() == before3,
+            format!(
+                "a failed restart must leave the attempt 3 council state untouched; it is now {:?}",
+                run.state()
+            ),
+        );
+        for old in &prev_judges {
+            c.check(
+                run.record(old)
+                    .is_some_and(|m| m.state != MemberState::Killed),
+                format!("a failed restart must leave `{old}` live"),
+            );
+            c.check(
+                run.broker.member_workspace_path(&member(old)).ok() == Some(prev_snap.clone()),
+                format!("a failed restart must leave `{old}` in the attempt 3 snapshot"),
+            );
+        }
+        c.check(
+            prev_snap.is_dir(),
+            format!(
+                "a failed restart must keep the attempt 3 snapshot {}",
+                prev_snap.display()
+            ),
+        );
+        c.check(
+            run.record("council-judge-r4-1")
+                .is_none_or(|m| m.state == MemberState::Killed),
+            "a failed restart must not leave `council-judge-r4-1` live",
+        );
+
+        // With the fault gone the restart works, on fresh names.
+        let retried = run.launch();
+        let state = run.state();
+        c.check(
+            retried.is_ok()
+                && state.as_ref().is_some_and(|s| {
+                    s.head_sha == head4
+                        && s.expected_judges.len() == 2
+                        && s.expected_judges.iter().all(|j| {
+                            is_council_judge_identity(j)
+                                && !prev_judges.contains(j)
+                                && run
+                                    .record(j)
+                                    .is_some_and(|m| m.state != MemberState::Killed)
+                        })
+                }),
+            format!(
+                "the restart must succeed on {head4} once the fault is gone: {retried:?}, state {state:?}"
+            ),
+        );
+        for old in &prev_judges {
+            c.check(
+                run.record(old)
+                    .is_some_and(|m| m.state == MemberState::Killed),
+                format!("the restart that succeeded must retire `{old}`"),
+            );
+        }
+    }
+    drop(run);
+
+    // A judge killed while the council still expects it can no longer submit.
+    let run = Run::open("a2-killed-judge");
+    run.land(&[("src/lib.rs", "pub fn v() -> u32 { 2 }\n")], "v2");
+    run.launch().expect("launch council");
+    run.broker
+        .kill_worker(&run.coord, J1)
+        .expect("kill an expected judge");
+    assert!(
+        run.state()
+            .is_some_and(|s| s.expected_judges == [J1, J2] && s.judge_submissions.is_empty()),
+        "fixture: the killed judge is still an expected judge"
+    );
+    let late = run.submit(J1, judge(J1, Vec::new()));
+    c.check(
+        late.is_err() && run.state().is_some_and(|s| s.judge_submissions.is_empty()),
+        format!("a submission from killed `{J1}` must be refused and not recorded, got {late:?}"),
+    );
+    let live = run.submit(J2, judge(J2, Vec::new()));
+    c.check(
+        live.is_ok(),
+        format!("the live judge `{J2}` must still be accepted: {live:?}"),
     );
     c.finish();
 }
@@ -1893,9 +2318,24 @@ async fn a3_council_submit_schema_types_every_item_and_lists_the_status_stage() 
     // Every array of objects names its fields; `required` never rejects a valid item.
     let judge_finding = serde_json::to_value(finding("f1", FindingSeverity::P1, "src/lib.rs"))
         .expect("finding json");
+    // Valid items that leave every optional field out.
+    let mut bare_finding = finding("f2", FindingSeverity::P2, "src/lib.rs");
+    bare_finding.line = None;
+    bare_finding.trigger_scenario = None;
+    bare_finding.root_cause = None;
+    let bare_finding = serde_json::to_value(bare_finding).expect("finding json");
     let spec_finding = json!({
-        "category": "hollow_test", "file": "tests/t1.rs", "line": 3, "summary": "asserts nothing"
+        "category": "hollow_test", "file": "tests/t1.rs", "summary": "asserts nothing"
     });
+    let conceded_entry =
+        serde_json::to_value(triage("f2", J1, TriageDisposition::Concede, Vec::new()))
+            .expect("entry json");
+    assert!(
+        bare_finding.get("line").is_none()
+            && spec_finding.get("line").is_none()
+            && conceded_entry.get("appeal_bullets").is_none(),
+        "fixture: the optional `line` and `appeal_bullets` are left out"
+    );
     let triage_entry = serde_json::to_value(triage(
         "f1",
         J1,
@@ -1921,7 +2361,7 @@ async fn a3_council_submit_schema_types_every_item_and_lists_the_status_stage() 
                 "suggested_fix",
                 "rule5_tag",
             ],
-            vec![&judge_finding, &spec_finding],
+            vec![&judge_finding, &bare_finding, &spec_finding],
         ),
         (
             "entries",
@@ -1933,7 +2373,7 @@ async fn a3_council_submit_schema_types_every_item_and_lists_the_status_stage() 
                 "rationale",
                 "appeal_bullets",
             ],
-            vec![&triage_entry],
+            vec![&triage_entry, &conceded_entry],
         ),
         (
             "decisions",
@@ -1989,6 +2429,10 @@ async fn a3_council_submit_schema_types_every_item_and_lists_the_status_stage() 
             format!("appeal_bullets items must describe `{prop}`: {bullets}"),
         );
     }
+    c.check(
+        !strings(&bullets["required"]).iter().any(|k| k == "line"),
+        format!("appeal_bullets items must not require the optional `line`: {bullets}"),
+    );
     let severities =
         strings(&schema["properties"]["findings"]["items"]["properties"]["severity"]["enum"]);
     c.check(
@@ -2002,9 +2446,12 @@ async fn a3_council_submit_schema_types_every_item_and_lists_the_status_stage() 
 // A4. Model routing and healthy-provider wiring
 // ---------------------------------------------------------------------------------------------
 
-/// Reviewer on Claude; two explicit council judges on tools no role is configured for.
+/// Reviewer on Claude; two explicit council judges on tools no role is configured for, each with
+/// its own effort and billing. The defaults carry an effort and billing no reviewer may inherit.
 fn judge_routing_models() -> ModelsConfig {
     let mut models = two_family_models();
+    models.defaults.reasoning_effort = Some(ReasoningEffort::Low);
+    models.defaults.billing = Some(Billing::ApiKey);
     models.council = CouncilConfig {
         judges: vec![
             CouncilJudgeSpec {
@@ -2012,16 +2459,16 @@ fn judge_routing_models() -> ModelsConfig {
                 provider: "pi".to_owned(),
                 model: "vendorx/judge-model".to_owned(),
                 command: vec!["pi".to_owned(), "--rpc".to_owned()],
-                reasoning_effort: None,
-                billing: None,
+                reasoning_effort: Some(ReasoningEffort::Xhigh),
+                billing: Some(Billing::ApiKey),
             },
             CouncilJudgeSpec {
                 driver: "codex".to_owned(),
                 provider: "codex".to_owned(),
                 model: "gpt-judge".to_owned(),
                 command: Vec::new(),
-                reasoning_effort: None,
-                billing: None,
+                reasoning_effort: Some(ReasoningEffort::High),
+                billing: Some(Billing::Subscription),
             },
         ],
         ..CouncilConfig::default()
@@ -2056,12 +2503,60 @@ fn a4_member_target_resolves_a_council_judge_model_to_its_own_driver() {
         }),
         format!("a [council].judges model must resolve to that judge's own target, got {pi:?}"),
     );
+    c.check(
+        pi.as_ref().is_some_and(|t| {
+            t.reasoning_effort == Some(ReasoningEffort::Xhigh) && t.billing == Some(Billing::ApiKey)
+        }),
+        format!("the judge's own effort (xhigh) and billing (api key) must be kept, got {pi:?}"),
+    );
     let codex = models.configured_target_for_member(&reviewer, "gpt-judge");
     c.check(
-        codex
-            .as_ref()
-            .is_some_and(|t| t.driver == "codex" && t.provider == "codex"),
-        format!("the second judge must resolve to codex, got {codex:?}"),
+        codex.as_ref().is_some_and(|t| {
+            t.driver == "codex"
+                && t.provider == "codex"
+                && t.reasoning_effort == Some(ReasoningEffort::High)
+                && t.billing == Some(Billing::Subscription)
+        }),
+        format!(
+            "the second judge must resolve to codex with its effort (high) and billing \
+             (subscription), got {codex:?}"
+        ),
+    );
+
+    // The target a turn runs on: a judge entry keeps its own effort and billing, while another
+    // role's target still runs on the member's own role effort and billing.
+    for (model, effort, billing) in [
+        (
+            "vendorx/judge-model",
+            ReasoningEffort::Xhigh,
+            Billing::ApiKey,
+        ),
+        ("gpt-judge", ReasoningEffort::High, Billing::Subscription),
+    ] {
+        let turn = resolve_member_turn_target(&models, &reviewer, model);
+        c.check(
+            turn.as_ref()
+                .is_some_and(|t| t.reasoning_effort == Some(effort) && t.billing == Some(billing)),
+            format!(
+                "a turn on judge model `{model}` must keep the judge's effort {effort:?} and \
+                 billing {billing:?}, got {turn:?}"
+            ),
+        );
+    }
+    let borrowed = resolve_member_turn_target(&models, &reviewer, "carbon");
+    c.check(
+        borrowed.as_ref().is_some_and(|t| {
+            t.driver == "acp" && t.reasoning_effort.is_none() && t.billing == reviewer.billing
+        }),
+        format!(
+            "a turn on another role's model must drop that target's effort and keep the \
+             reviewer's billing ({:?}), got {borrowed:?}",
+            reviewer.billing
+        ),
+    );
+    c.check(
+        resolve_member_turn_target(&models, &reviewer, "no-such-model").is_none(),
+        "a turn on an unconfigured model resolves to no target",
     );
 
     // Role and default targets still win, and an unknown model resolves to nothing.
@@ -2108,8 +2603,9 @@ fn a4_member_target_resolves_a_council_judge_model_to_its_own_driver() {
     c.finish();
 }
 
-#[test]
-fn a4_reviewer_model_selection_skips_unhealthy_providers() {
+/// Antigravity by default, reviewers and spec authors on Claude, builders on Codex; a ticket
+/// reviewer on `t1` and a spec author on `t2`, both on Claude.
+fn reviewer_selection_broker() -> (TempDir, SwarmBroker) {
     let mut models = two_family_models();
     models.roles.insert(
         "builder".to_owned(),
@@ -2154,6 +2650,27 @@ fn a4_reviewer_model_selection_skips_unhealthy_providers() {
             Some("t2"),
         )
         .expect("spec author on claude");
+    (tmp, broker)
+}
+
+/// One provider of a probe result.
+fn probed(id: ProviderId, ready: bool) -> DiscoveredProvider {
+    DiscoveredProvider {
+        id,
+        label: id.as_str().to_owned(),
+        driver: id.default_driver().to_owned(),
+        installed: true,
+        ready,
+        detail: String::new(),
+        models: Vec::new(),
+        accounts: Vec::new(),
+    }
+}
+
+#[test]
+fn a4_reviewer_model_selection_skips_unhealthy_providers() {
+    let (_tmp, broker) = reviewer_selection_broker();
+    let coord = MemberName::coordinator();
     let pick = |ticket: Option<&str>, healthy: Option<&[ProviderId]>| {
         broker
             .resolve_worker_model_with_healthy(RoleId::Reviewer, ticket, healthy)
@@ -2212,6 +2729,52 @@ fn a4_reviewer_model_selection_skips_unhealthy_providers() {
         format!(
             "a reviewer added with antigravity known unhealthy must not get its model, got `{}`",
             added.model
+        ),
+    );
+
+    // A probe result is recorded the same way: its ready providers, and nothing when none is.
+    let (_tmp2, broker) = reviewer_selection_broker();
+    broker.record_provider_catalog(&ProviderCatalog::from_providers(vec![
+        probed(ProviderId::Claude, true),
+        probed(ProviderId::Antigravity, false),
+        probed(ProviderId::Codex, true),
+    ]));
+    let known = broker.known_healthy_providers();
+    c.check(
+        known.as_ref().is_some_and(|k| {
+            k.len() == 2 && k.contains(&ProviderId::Claude) && k.contains(&ProviderId::Codex)
+        }),
+        format!(
+            "a recorded catalog must make its ready providers (claude, codex) known, got {known:?}"
+        ),
+    );
+    let added = broker
+        .add_worker(
+            &coord,
+            worker(
+                "catalog-rev",
+                RoleId::Reviewer,
+                WorkspaceMode::Inherit,
+                None,
+            ),
+        )
+        .expect("add whole-run reviewer");
+    c.check(
+        added.model == "gpt-5.3-codex",
+        format!(
+            "a reviewer added after a catalog with antigravity not ready must not get its model, got `{}`",
+            added.model
+        ),
+    );
+    broker.record_provider_catalog(&ProviderCatalog::from_providers(vec![
+        probed(ProviderId::Claude, false),
+        probed(ProviderId::Antigravity, false),
+    ]));
+    c.check(
+        broker.known_healthy_providers().is_none(),
+        format!(
+            "a catalog with no ready provider must record nothing known (no provider skipped), got {:?}",
+            broker.known_healthy_providers()
         ),
     );
     c.finish();
@@ -2732,6 +3295,71 @@ fn a5_launched_snapshot_carries_check_results_from_the_ledger() {
                 .as_deref()
                 == Some("pub fn v() -> u32 { 1 }\n"),
         "the launched snapshot must carry DIFF_STAT.txt and base/src/lib.rs",
+    );
+
+    // A fix round refreshes the snapshot in place and must write the same files for the fix.
+    run.submit(
+        J1,
+        judge(J1, vec![finding("f1", FindingSeverity::P1, "src/lib.rs")]),
+    )
+    .expect("stage 1 with a P1");
+    run.submit(J2, judge(J2, Vec::new())).expect("stage 1");
+    run.submit(
+        "rita-reviewer",
+        audit(vec![triage(
+            "f1",
+            J1,
+            TriageDisposition::Concede,
+            Vec::new(),
+        )]),
+    )
+    .expect("trace audit");
+    let fix_head = run.land(
+        &[
+            ("src/lib.rs", "pub fn v() -> u32 { 3 }\n"),
+            ("tests/v_regression.rs", "#[test]\nfn v_is_three() {}\n"),
+        ],
+        "fix with regression test",
+    );
+    let dispatch = run
+        .broker
+        .start_council_fix_round(&run.coord, None)
+        .expect("fix round on a fix that carries a regression test");
+    assert_eq!(
+        (dispatch.fix_round, dispatch.head_sha.as_str()),
+        (1, fix_head.as_str()),
+        "fixture: fix round 1 on the fix HEAD"
+    );
+    assert_eq!(
+        run.broker.member_workspace_path(&member(J1)).ok(),
+        diff_dir.parent().map(Path::to_path_buf),
+        "fixture: the judges' snapshot was refreshed in place"
+    );
+    let read = |rel: &str| fs::read_to_string(diff_dir.join(rel)).unwrap_or_default();
+    let what = "after the fix round";
+    c.has(&read("DIFF.patch"), "+pub fn v() -> u32 { 3 }", what);
+    let results = read("CHECK_RESULTS.txt").to_ascii_lowercase();
+    c.check(
+        results.contains("full check") && results.contains("pass"),
+        format!(
+            "{what}: CHECK_RESULTS.txt must report the full check that passed on the fix HEAD, got:\n{results}"
+        ),
+    );
+    for leak in [".swarm", "rita-reviewer", "bob-builder", "coordinator"] {
+        c.lacks(&results, leak, "CHECK_RESULTS.txt after the fix round");
+    }
+    let stat = read("DIFF_STAT.txt");
+    c.check(
+        stat.contains("src/lib.rs") && stat.contains("tests/v_regression.rs"),
+        format!("{what}: DIFF_STAT.txt must cover base..fix HEAD, got:\n{stat}"),
+    );
+    c.check(
+        read("base/src/lib.rs") == "pub fn v() -> u32 { 1 }\n",
+        format!("{what}: base/src/lib.rs must still hold the base content"),
+    );
+    c.check(
+        !diff_dir.join("base/tests/v_regression.rs").exists(),
+        format!("{what}: base/ must not hold a file the fix added"),
     );
     c.finish();
 }

@@ -840,16 +840,42 @@ fn tool_allowed(
     }
 }
 
+/// Whether a tool call that asked permission may run on `req`'s turn. A turn that is not
+/// read-only allows everything. A read-only turn of a scout or of a blind council member
+/// ([`crate::core::council::is_blind_council_member`] of `req.member`) is judged by
+/// [`is_scout_tool_allowed`]: no shell at all. Any other read-only turn, such as the Advisor's,
+/// is judged by [`crate::core::advisor::is_read_only_acp_tool_allowed`].
+///
+/// Slice A outline: a blind council member still keeps the Advisor's rules until implemented
+/// (in `ReadOpts::from_req`), so its `council_submit` call is denied and its read-only shell
+/// commands are allowed.
+pub fn is_acp_turn_tool_allowed(
+    req: &TurnRequest,
+    kind: Option<&str>,
+    title: Option<&str>,
+) -> bool {
+    let opts = ReadOpts::from_req(req);
+    tool_allowed(opts.read_only, opts.allow_shell, kind, title)
+}
+
 pub(super) struct ReadOpts<'a> {
     pub(super) member: &'a crate::core::types::MemberName,
     pub(super) activity_tx: Option<&'a mpsc::UnboundedSender<ActivityEvent>>,
     pub(super) read_only: bool,
-    /// False for a scout's turn: shell commands are denied outright.
+    /// False for a scout's or a blind council member's turn: shell commands are denied outright.
     pub(super) allow_shell: bool,
     pub(super) collected_text: Option<&'a mut String>,
 }
 
 impl<'a> ReadOpts<'a> {
+    /// `allow_shell` is `false` for a scout and for a blind council member
+    /// ([`crate::core::council::is_blind_council_member`] of `req.member`): on a read-only turn
+    /// those are judged by [`is_scout_tool_allowed`], so reads, searches and the swarm's own
+    /// tools (`council_submit`, `impact_scan`) run and every shell command or edit is denied.
+    /// Any other read-only turn, such as the Advisor's (`member` `advisor`), keeps its shell
+    /// for read-only commands.
+    ///
+    /// Slice A outline: only scouts lose the shell until implemented.
     pub(super) fn from_req(req: &'a TurnRequest) -> Self {
         Self {
             member: &req.member,

@@ -20,6 +20,7 @@ use turn_recovery::{PendingRetry, TurnRecoveryPolicy, await_turn_with_idle_timeo
 
 #[path = "supervisor_turn_model.rs"]
 mod turn_model;
+pub use turn_model::resolve_member_turn_target;
 use turn_model::{TurnModel, TurnTarget, member_model};
 
 /// Default debounce window collapsing rapid back-to-back board mentions into a single turn.

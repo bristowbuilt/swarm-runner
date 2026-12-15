@@ -388,6 +388,13 @@ pub fn compose_pi_prompt(
 }
 
 /// Builds the CLI argument vector for `pi --mode rpc`.
+///
+/// A read-only turn gets `--tools read,grep,find,ls`. A scout and a blind council member
+/// ([`crate::core::council::is_blind_council_member`] of `req.member`) also get
+/// `--no-extensions`, so no discovered extension can add a tool; the explicit `-e` board bridge
+/// still loads.
+///
+/// Slice A outline: only scouts get `--no-extensions` until implemented.
 pub fn build_pi_rpc_args(req: &TurnRequest, extension_path: Option<&Path>) -> Vec<String> {
     let mut args = vec!["--mode".to_owned(), "rpc".to_owned()];
 

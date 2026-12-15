@@ -929,6 +929,12 @@ async fn cmd_mcp_serve(
         };
     let broker = Arc::new(broker);
     let _watchdog = broker.spawn_stall_watchdog(Duration::from_secs(watchdog_secs.max(5)));
+    // Which providers are ready is probed in the background; worker model selection uses the
+    // result once it is recorded.
+    let probe_broker = Arc::clone(&broker);
+    tokio::task::spawn_blocking(move || {
+        probe_broker.refresh_known_healthy_providers();
+    });
     let app = build_mcp_router(Arc::clone(&broker));
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));

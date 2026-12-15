@@ -23,8 +23,16 @@ use crate::core::types::{MemberName, RoleId};
 const SMOKE_TEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 impl<E: TurnExecutor + 'static> SwarmHub<E> {
+    /// Probes the provider CLIs and tells every active run which ones are ready
+    /// ([`crate::adapters::broker::SwarmBroker::record_provider_catalog`]).
     pub async fn discover_providers(&self) -> ProviderCatalog {
-        discover_providers_in(&self.hub_home).await
+        let catalog = discover_providers_in(&self.hub_home).await;
+        if let Ok(active) = self.active_swarms.lock() {
+            for swarm in active.values() {
+                swarm.broker.record_provider_catalog(&catalog);
+            }
+        }
+        catalog
     }
 
     /// Triggers an interactive OAuth login flow for a supported provider (`omp`, `antigravity`,

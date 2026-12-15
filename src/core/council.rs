@@ -418,6 +418,14 @@ fn value_contains_forbidden_swarm_path(val: &Value) -> bool {
 
 /// Defense-in-depth MCP/tool access guard for blind council judge roles: rejects `.swarm/**`
 /// path arguments and board-history reads (`read_board`).
+///
+/// Slice A contract, an allowlist: a judge may call only `council_submit` (stages `judge`,
+/// `appeal` and `fix_verify`) and `impact_scan`. Every other tool is refused, `verify` and
+/// `post_message` included, whatever its arguments. An argument that references `.swarm/**` is
+/// refused in both allowed tools, so the check also runs on `council_submit`.
+///
+/// Slice A outline: `verify`, `post_message` and other unlisted tools are still allowed, and
+/// `council_submit` arguments are not checked for `.swarm/**`, until implemented.
 pub fn check_council_judge_mcp_access(
     role_or_member: &str,
     tool_name: &str,

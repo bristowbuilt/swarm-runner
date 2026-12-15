@@ -283,6 +283,13 @@ pub struct PreparedClaudeCommand {
 /// `keep_api_key`: Claude Code said no subscription is signed in, so a saved key is what it runs
 /// on. Otherwise (a subscription, or no clear answer) the key is left out, so nothing is billed
 /// per use without that being certain.
+///
+/// A scout and a blind council member
+/// ([`crate::core::council::is_blind_council_member`] of `req.member`) get `--tools
+/// Read,Glob,Grep`: no shell, edits, subagents or worktrees, while MCP tools stay available. Any
+/// other read-only turn, such as the Advisor's, keeps its shell and loses only the edit tools.
+///
+/// Slice A outline: only scouts get `--tools Read,Glob,Grep` until implemented.
 pub fn prepare_claude_command(
     req: &TurnRequest,
     mcp_config_path: &Path,

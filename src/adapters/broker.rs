@@ -1051,6 +1051,41 @@ impl SwarmBroker {
             .and_then(|known| known.clone())
     }
 
+    /// Records the ready providers of a probe result (`catalog.providers` with `ready`) through
+    /// [`Self::set_known_healthy_providers`]. A catalog with no ready provider records `None`
+    /// (nothing known, so nothing is skipped): a machine or test with no provider CLI on `PATH`
+    /// must select worker models as it did before any probe, never treat every provider as
+    /// unhealthy.
+    ///
+    /// Production callers, none of which adds a probe of its own: the Hub's provider discovery
+    /// (`SwarmHub::discover_providers`, for every active run) and
+    /// [`Self::refresh_known_healthy_providers`]. Tests record a hand-built catalog here or call
+    /// [`Self::set_known_healthy_providers`]; nothing probes a provider CLI unless one of those
+    /// production callers runs.
+    ///
+    /// Slice A outline: records nothing until implemented.
+    pub fn record_provider_catalog(&self, catalog: &crate::core::providers::ProviderCatalog) {
+        let _ = catalog;
+    }
+
+    /// Probes the provider CLIs for this run's Hub home (blocking, bounded per probe, on a
+    /// helper thread so it is safe inside a Tokio runtime), records the result with
+    /// [`Self::record_provider_catalog`] and returns the ready providers.
+    ///
+    /// Called where a run already pays for a probe or starts for real:
+    /// `council_submit{stage:"start"}` and `{stage:"spec_start"}` when the caller passes no
+    /// provider list, and `swarm-runner mcp-serve` once at start, in the background. Opening a
+    /// broker, `SwarmSupervisor::run` / `resume` and the Hub's run lifecycle do not call it, so
+    /// a run under test never spawns provider CLIs and its model selection does not depend on
+    /// what is installed on the machine; a council launch given a provider list (every test)
+    /// neither probes nor records.
+    ///
+    /// Slice A outline: probes and returns the ready providers, but records nothing, until
+    /// implemented.
+    pub fn refresh_known_healthy_providers(&self) -> Vec<crate::core::providers::ProviderId> {
+        broker_gates::discover_healthy_providers_blocking(&self.effective_hub_home())
+    }
+
     fn resolve_worker_model(
         &self,
         role: RoleId,

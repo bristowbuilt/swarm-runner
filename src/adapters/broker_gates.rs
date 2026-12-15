@@ -498,7 +498,7 @@ impl SwarmBroker {
 
         let healthy_providers = match healthy_providers_override {
             Some(list) => list.to_vec(),
-            None => discover_healthy_providers_blocking(&self.effective_hub_home()),
+            None => self.refresh_known_healthy_providers(),
         };
 
         match select_spec_council_delegates(self.models_config(), &healthy_providers) {
@@ -780,6 +780,7 @@ impl SwarmBroker {
                 advisory_post,
             )
         };
+        self.record_council_member_answered(actor);
         if let Some(post) = advisory_post {
             self.announce_post(&post);
         }
@@ -855,7 +856,7 @@ impl SwarmBroker {
         let ticket_reviewer_families = self.collect_ticket_reviewer_families()?;
         let healthy_providers = match healthy_providers_override {
             Some(list) => list.to_vec(),
-            None => discover_healthy_providers_blocking(&self.effective_hub_home()),
+            None => self.refresh_known_healthy_providers(),
         };
 
         match select_council_judges(
@@ -926,11 +927,13 @@ impl SwarmBroker {
             &dispatch.head_sha,
         )?;
         let base_sha = self.base_sha()?.filter(|s| !s.trim().is_empty());
-        let refreshed = crate::adapters::council::refresh_blind_snapshot_with_base_in_place(
+        let check_results = self.council_check_results(&dispatch.head_sha);
+        let refreshed = crate::adapters::council::refresh_blind_snapshot_with_artifacts_in_place(
             self.repo_root(),
             base_sha.as_deref(),
             &dispatch.head_sha,
             &snap_dir,
+            check_results.as_deref(),
         )
         .map_err(|err| BrokerError::Core(CoreError::InvalidConfig(err.to_string())))?;
 
@@ -1130,6 +1133,19 @@ impl SwarmBroker {
         }))
     }
 
+    /// Starts a council attempt on `head_sha`: snapshot, judges, council state. On a restart it
+    /// then retires the earlier attempt's judges and removes the earlier snapshot.
+    ///
+    /// Slice A contract: a start that fails part-way changes nothing. When adding a judge
+    /// fails after others were added (a store error on the second judge, say), every judge
+    /// this call added is removed or marked killed, the new snapshot directory is removed, and
+    /// the earlier attempt stays exactly as it was: the same saved `CouncilState`, its judges
+    /// still live, its snapshot directory and recorded snapshot path still in place. So the
+    /// earlier judges are retired, the earlier snapshot removed and the new state and snapshot
+    /// path saved only after every new judge exists.
+    ///
+    /// Slice A outline: the snapshot path and the council state are still saved before the
+    /// judges are added, and nothing is undone on a failure, until implemented.
     fn spawn_ready_blind_council(
         &self,
         actor: &MemberName,
@@ -1224,6 +1240,7 @@ impl SwarmBroker {
         payload: crate::core::council::CouncilSubmitPayload,
     ) -> Result<serde_json::Value, BrokerError> {
         let actor_role = self.member_role(actor)?;
+        self.check_council_submitter_live(actor)?;
         // Git and member lookups for a trace audit run before the store lock is taken.
         let changed_files = if matches!(
             payload,
@@ -1305,6 +1322,7 @@ impl SwarmBroker {
             summary,
         })?;
         drop(guard);
+        self.record_council_member_answered(actor);
         self.post_council_auto_wakeup(&payload_copy, &state, &response);
         Ok(response)
     }
@@ -3265,7 +3283,9 @@ fn council_trigger_input_from_snapshot(
     }
 }
 
-fn discover_healthy_providers_blocking(hub_home: &Path) -> Vec<crate::core::providers::ProviderId> {
+pub(super) fn discover_healthy_providers_blocking(
+    hub_home: &Path,
+) -> Vec<crate::core::providers::ProviderId> {
     let hub_owned = hub_home.to_path_buf();
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
@@ -4731,6 +4751,9 @@ tests\\pdd_demo.rs:4:13: warning: length comparison to zero\n";
         init_council_test_repo(&repo);
         // Production layout: run_dir lives INSIDE `<repo>/.swarm/runs/<id>` (gitignored).
         fs::write(repo.join(".gitignore"), ".swarm/\n").expect("gitignore");
+        // Committed, so the launch guard finds a clean repository root.
+        git_cmd(&repo, &["add", ".gitignore"]);
+        git_cmd(&repo, &["commit", "-q", "-m", "gitignore"]);
         let run_dir = repo.join(".swarm/runs/live-test");
         let (broker, _) = SwarmBroker::open_with_models_config(
             repo.clone(),
