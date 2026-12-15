@@ -1,7 +1,7 @@
 [package]
-name = "seam_review_fixture"
+name = "chat_session_store"
 version = "0.1.0"
 edition = "2021"
-description = "Synthetic two-commit fixture for blind council cross-seam recall and Rule 5 evaluation."
+description = "Chat timeline, session management, and request rate-limiting utilities."
 
 [dependencies]

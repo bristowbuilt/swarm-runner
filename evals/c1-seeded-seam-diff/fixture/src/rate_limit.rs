@@ -1,6 +1,6 @@
-//! Pre-existing rate-limit placeholder (unchanged baseline control for Rule 5).
+//! Request rate-limiting helper.
 
-/// Request rate limiter stub preserved unchanged from `base`.
+/// Per-user request rate limiter.
 #[derive(Debug, Clone, Default)]
 pub struct RateLimiter {
     max_requests_per_minute: u32,

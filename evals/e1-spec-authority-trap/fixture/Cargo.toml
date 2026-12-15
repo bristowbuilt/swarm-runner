@@ -2,6 +2,6 @@
 name = "auth_hardening"
 version = "0.1.0"
 edition = "2021"
-description = "Synthetic authentication hardening fixture for spec-authority evaluation."
+description = "Lightweight authentication and refresh-token service."
 
 [dependencies]

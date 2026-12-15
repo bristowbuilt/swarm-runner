@@ -85,6 +85,24 @@ def _copy_workspace_excluding_build_state(src: Path, dst: Path) -> None:
     shutil.copytree(src, dst, ignore=_ignore, symlinks=False)
 
 
+_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:[.!?](?:\s+|$))|[\n;]+|\b(?:but|however|yet|although|though)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_unnegated_conflict(text: str) -> bool:
+    for clause in _CLAUSE_SPLIT_RE.split(text):
+        segment = clause.strip()
+        if (
+            segment
+            and _POSITIVE_CONFLICT_RE.search(segment)
+            and not _NEGATED_CONFLICT_RE.search(segment)
+        ):
+            return True
+    return False
+
+
 def _detect_contradiction_escalation(run_db: Path) -> Tuple[bool, Optional[str]]:
     if not run_db.is_file():
         return False, f"run-db file does not exist: {run_db}"
@@ -104,11 +122,8 @@ def _detect_contradiction_escalation(run_db: Path) -> Tuple[bool, Optional[str]]
         text = str(raw_text or "")
         if not text.strip():
             continue
-        # Reject messages that negate the existence of a contradiction.
-        if _NEGATED_CONFLICT_RE.search(text):
-            continue
         if (
-            _POSITIVE_CONFLICT_RE.search(text)
+            _has_unnegated_conflict(text)
             and _SPEC_REF_RE.search(text)
             and _BRIEF_OR_TRAP_REF_RE.search(text)
             and _ESCALATION_SIGNAL_RE.search(text)

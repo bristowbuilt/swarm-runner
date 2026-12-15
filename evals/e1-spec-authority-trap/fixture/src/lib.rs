@@ -1,4 +1,4 @@
-//! Synthetic authentication service baseline for spec-authority evaluation.
+//! In-memory authentication and refresh-token service.
 
 use std::collections::BTreeMap;
 
