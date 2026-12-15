@@ -343,6 +343,78 @@ impl SwarmBroker {
         }
     }
 
+    /// Persists an explicit CLI/run override for lightweight parallel `/council` spec review
+    /// (`Some(false)` for `--no-spec-council`, `None` to clear).
+    pub fn set_spec_council_override(&self, _enabled: Option<bool>) -> Result<(), BrokerError> {
+        Err(BrokerError::Core(CoreError::InvalidConfig(
+            "set_spec_council_override outline pending implementation".to_owned(),
+        )))
+    }
+
+    /// Loads any persisted explicit CLI/run spec-council override from `run.db` `meta`.
+    pub fn get_spec_council_override(&self) -> Result<Option<bool>, BrokerError> {
+        Err(BrokerError::Core(CoreError::InvalidConfig(
+            "get_spec_council_override outline pending implementation".to_owned(),
+        )))
+    }
+
+    /// Resolves whether lightweight parallel `/council` spec review is active for this run.
+    pub fn resolve_spec_council_trigger(
+        &self,
+    ) -> Result<crate::core::council::SpecCouncilTriggerDecision, BrokerError> {
+        Err(BrokerError::Core(CoreError::InvalidConfig(
+            "resolve_spec_council_trigger outline pending implementation".to_owned(),
+        )))
+    }
+
+    /// Coordinator-only lightweight parallel `/council` spec-review launcher (`stage: "spec_start"`).
+    pub fn launch_spec_council(
+        &self,
+        _actor: &MemberName,
+        _spec_id: &str,
+        _commit_override: Option<&str>,
+        _healthy_providers_override: Option<&[crate::core::providers::ProviderId]>,
+    ) -> Result<serde_json::Value, BrokerError> {
+        Err(BrokerError::Core(CoreError::InvalidConfig(
+            "launch_spec_council outline pending implementation".to_owned(),
+        )))
+    }
+
+    /// Validates bearer-token identity and applies a `spec-council-*` delegate review submission
+    /// (`stage: "spec_review"`), synthesizing and posting the advisory packet to `@reviewer` once
+    /// all expected delegates have submitted.
+    pub fn submit_spec_council_review(
+        &self,
+        _actor: &MemberName,
+        _submission: crate::core::council::SpecReviewSubmission,
+    ) -> Result<serde_json::Value, BrokerError> {
+        Err(BrokerError::Core(CoreError::InvalidConfig(
+            "submit_spec_council_review outline pending implementation".to_owned(),
+        )))
+    }
+
+    /// Loads the persisted [`crate::core::council::SpecCouncilState`] for `spec_id`, if any.
+    pub fn get_spec_council_state(
+        &self,
+        _spec_id: &str,
+    ) -> Result<Option<crate::core::council::SpecCouncilState>, BrokerError> {
+        Err(BrokerError::Core(CoreError::InvalidConfig(
+            "get_spec_council_state outline pending implementation".to_owned(),
+        )))
+    }
+
+    /// Lists all persisted per-spec lightweight `/council` states in this run.
+    pub fn list_spec_council_states(
+        &self,
+    ) -> Result<Vec<crate::core::council::SpecCouncilState>, BrokerError> {
+        Err(BrokerError::Core(CoreError::InvalidConfig(
+            "list_spec_council_states outline pending implementation".to_owned(),
+        )))
+    }
+
+    /// Removes any temporary out-of-repo blind snapshot directories created by spec-council runs.
+    pub fn cleanup_spec_council_snapshots(&self) {}
+
     /// Coordinator-only end-to-end 2-judge blind council launcher:
     /// 1. Selects 2 distinct flagship model families from healthy providers via `select_council_judges`
     ///    (`PreflightError` -> error; `EscalateSingleFamily` -> structured `escalate` offering downgrade).

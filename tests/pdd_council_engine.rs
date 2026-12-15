@@ -407,6 +407,7 @@ fn inv_c2_1_council_config_validation_hard_caps_and_toml_roundtrip() {
             ],
             max_fix_rounds: 1,
             rubric_path: Some(".swarm/custom-rubric.md".to_owned()),
+            ..CouncilConfig::default()
         },
         ..ModelsConfig::default()
     };

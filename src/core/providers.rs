@@ -17,6 +17,15 @@ use crate::core::types::RoleId;
 /// Hard upper bound on council panel size (never 3 redundant judges like opus + fable).
 pub const MAX_COUNCIL_JUDGES: usize = 2;
 
+/// Minimum delegate count for lightweight parallel `/council` spec review.
+pub const MIN_SPEC_COUNCIL_DELEGATES: usize = 2;
+
+/// Maximum delegate count for lightweight parallel `/council` spec review.
+pub const MAX_SPEC_COUNCIL_DELEGATES: usize = 3;
+
+/// Default maximum delegate count for lightweight parallel `/council` spec review.
+pub const DEFAULT_SPEC_COUNCIL_MAX_DELEGATES: usize = 3;
+
 /// Default maximum remediation fix rounds after Stage 2/3 before escalating to the owner.
 pub const DEFAULT_MAX_FIX_ROUNDS: usize = 1;
 
@@ -33,6 +42,14 @@ const fn default_max_judges() -> usize {
 
 const fn default_max_fix_rounds() -> usize {
     DEFAULT_MAX_FIX_ROUNDS
+}
+
+const fn default_spec_council_enabled() -> bool {
+    true
+}
+
+const fn default_spec_council_max_delegates() -> usize {
+    DEFAULT_SPEC_COUNCIL_MAX_DELEGATES
 }
 
 /// Explicit judge target in `[council]` configuration.
@@ -62,6 +79,12 @@ pub struct CouncilConfig {
     pub max_fix_rounds: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rubric_path: Option<String>,
+    /// Enable lightweight parallel `/council` spec review on every Standard/Formal ticket.
+    #[serde(default = "default_spec_council_enabled")]
+    pub spec_council: bool,
+    /// Maximum number of distinct-family parallel delegates for spec review (clamped `2..=3`).
+    #[serde(default = "default_spec_council_max_delegates")]
+    pub spec_council_max_delegates: usize,
 }
 
 impl Default for CouncilConfig {
@@ -72,6 +95,8 @@ impl Default for CouncilConfig {
             judges: Vec::new(),
             max_fix_rounds: DEFAULT_MAX_FIX_ROUNDS,
             rubric_path: None,
+            spec_council: default_spec_council_enabled(),
+            spec_council_max_delegates: default_spec_council_max_delegates(),
         }
     }
 }
@@ -80,6 +105,13 @@ impl CouncilConfig {
     /// Returns `true` when this config equals `Self::default()` (used for clean TOML/JSON serialization).
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Returns `spec_council_max_delegates` clamped strictly into `2..=3`.
+    #[must_use]
+    pub const fn effective_spec_council_max_delegates(&self) -> usize {
+        let _ = self.spec_council_max_delegates;
+        0
     }
 
     /// Validates hard council caps (`max_judges` in `1..=2`, `judges.len() <= max_judges`,
@@ -1536,6 +1568,40 @@ pub fn select_whole_run_reviewer(
         cross_family: false,
         fallback_note: Some(fallback_note),
     })
+}
+
+/// Selection outcome for a ticket `@reviewer` relative to `@spec-author`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecReviewerSelection {
+    /// Chosen target, drawn strictly from configured and healthy candidates in [`ModelsConfig`].
+    pub target: RoleModelTarget,
+    /// Model family of `@spec-author`.
+    pub spec_author_family: ModelFamily,
+    /// Model family of the chosen `@reviewer`.
+    pub selected_family: ModelFamily,
+    /// `true` when `selected_family != spec_author_family`.
+    pub cross_family: bool,
+    /// Explicit note when only a single healthy model family was configured and the selector
+    /// fell back to the same family instead of substituting an unavailable provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_note: Option<String>,
+}
+
+/// Selects a ticket `@reviewer` target from `config` that uses a distinct flagship
+/// [`ModelFamily`] from `spec_author_target` whenever at least 2 healthy configured provider
+/// families exist, reusing the same resolvable-target discipline as [`select_whole_run_reviewer`].
+///
+/// # Errors
+/// Returns [`CoreError::InvalidConfig`] when no configured target in `config` belongs to a healthy
+/// provider.
+pub fn select_spec_reviewer(
+    _config: &ModelsConfig,
+    _spec_author_target: &RoleModelTarget,
+    _healthy_providers: Option<&[ProviderId]>,
+) -> Result<SpecReviewerSelection, CoreError> {
+    Err(CoreError::InvalidConfig(
+        "select_spec_reviewer outline pending implementation".to_owned(),
+    ))
 }
 
 #[cfg(test)]

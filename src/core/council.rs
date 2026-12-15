@@ -11,11 +11,12 @@ use serde_json::Value;
 
 use crate::core::error::CoreError;
 pub use crate::core::providers::{
-    CouncilConfig, CouncilJudgeSpec, DEFAULT_MAX_FIX_ROUNDS, HARD_MAX_FIX_ROUNDS,
-    MAX_COUNCIL_JUDGES, validate_repo_relative_rubric_path,
+    CouncilConfig, CouncilJudgeSpec, DEFAULT_MAX_FIX_ROUNDS, DEFAULT_SPEC_COUNCIL_MAX_DELEGATES,
+    HARD_MAX_FIX_ROUNDS, MAX_COUNCIL_JUDGES, MAX_SPEC_COUNCIL_DELEGATES,
+    MIN_SPEC_COUNCIL_DELEGATES, validate_repo_relative_rubric_path,
 };
 use crate::core::providers::{ModelFamily, ModelsConfig, ProviderId, classify_model_family};
-use crate::core::types::ProofTier;
+use crate::core::types::{ProofTier, WorkflowMode};
 
 /// Maximum score of the built-in 7-category council rubric.
 pub const DEFAULT_RUBRIC_MAX_SCORE: u32 = 100;
@@ -1870,6 +1871,218 @@ pub fn format_council_pr_summary(summary: &CouncilRunSummary, secrets: &[String]
     }
 
     crate::core::jev::sanitize_report_markdown(out.trim_end(), secrets)
+}
+
+// =========================================================================
+// Lightweight Parallel `/council` Spec Review (T1: `feat-spec-council`)
+// =========================================================================
+
+/// Maximum score on the lightweight spec-council `/10` scale.
+pub const MAX_SPEC_COUNCIL_SCORE: u8 = 10;
+
+/// Hard cap on concrete blocking findings per spec-council delegate.
+pub const MAX_SPEC_COUNCIL_FINDINGS: usize = 3;
+
+/// Resolved trigger decision for lightweight parallel `/council` spec review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum SpecCouncilTriggerDecision {
+    Active { reason: String },
+    Off { reason: String },
+}
+
+impl SpecCouncilTriggerDecision {
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        matches!(self, Self::Active { .. })
+    }
+}
+
+/// Resolves whether a PDD ticket triggers the lightweight parallel `/council` spec review.
+///
+/// Active on every [`ProofTier::Standard`] and [`ProofTier::Formal`] run in
+/// [`WorkflowMode::Standard`] unless explicitly disabled by `--no-spec-council`
+/// (`cli_no_spec_council == true`) or `[council].spec_council = false`.
+/// Off on [`ProofTier::Fast`], [`WorkflowMode::QuickFix`], and [`WorkflowMode::DesignIteration`].
+#[must_use]
+pub fn resolve_spec_council_trigger(
+    _proof_tier: ProofTier,
+    _workflow_mode: WorkflowMode,
+    _cli_no_spec_council: bool,
+    _config_spec_council: bool,
+) -> SpecCouncilTriggerDecision {
+    SpecCouncilTriggerDecision::Off {
+        reason: String::new(),
+    }
+}
+
+/// Outcome of selecting 2..=3 distinct healthy model-family delegates for lightweight spec council.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum SpecCouncilPanelSelection {
+    /// 2..=3 distinct healthy flagship model families selected.
+    Ready { delegates: Vec<CouncilJudgeSpec> },
+    /// Fewer than 2 distinct healthy families exist; skip cleanly without deadlocking or faking a panel.
+    SingleFamilySkipped {
+        available_families: Vec<ModelFamily>,
+        reason: String,
+    },
+}
+
+/// Selects up to `config.council.effective_spec_council_max_delegates()` (clamped `2..=3`)
+/// distinct healthy model-family delegates for lightweight parallel spec review.
+#[must_use]
+pub fn select_spec_council_delegates(
+    _config: &ModelsConfig,
+    _healthy_providers: &[ProviderId],
+) -> SpecCouncilPanelSelection {
+    SpecCouncilPanelSelection::SingleFamilySkipped {
+        available_families: Vec::new(),
+        reason: String::new(),
+    }
+}
+
+/// Returns `true` when `role_or_member` names a lightweight spec-council delegate (`spec-council-*`
+/// or `spec-challenger`).
+#[must_use]
+pub fn is_spec_challenger_name(_role_or_member: &str) -> bool {
+    false
+}
+
+/// Defense-in-depth MCP read-only/blind guard for `spec-council-*` delegates: blocks `read_board`,
+/// `pdd`, `run_check`, `verify`, and all non-`spec_review` tools/stages; allows only
+/// `council_submit{stage:"spec_review", ...}` without `.swarm/**` path references.
+pub fn check_spec_challenger_mcp_access(
+    _role_or_member: &str,
+    _tool_name: &str,
+    _args: &Value,
+) -> Result<(), CoreError> {
+    Ok(())
+}
+
+/// Strict blocking finding category permitted in lightweight spec-council reviews.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecCouncilFindingCategory {
+    SpecContradiction,
+    HollowTest,
+    MissingAssertion,
+    ContractMismatch,
+}
+
+/// Concrete blocking finding submitted by a spec-council delegate (max 3 per delegate).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecCouncilFinding {
+    pub category: SpecCouncilFindingCategory,
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    pub summary: String,
+}
+
+/// Lightweight spec-council delegate submission (`stage: "spec_review"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecReviewSubmission {
+    pub spec_id: String,
+    pub delegate_id: String,
+    pub score_out_of_10: u8,
+    #[serde(default)]
+    pub findings: Vec<SpecCouncilFinding>,
+}
+
+/// Lifecycle status of a per-spec lightweight `/council` review.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecCouncilStatus {
+    Pending,
+    Completed,
+    SingleFamilySkipped,
+}
+
+/// Compact synthesized advisory packet produced once all spec-council delegates submit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpecCouncilAdvisory {
+    pub spec_id: String,
+    pub mean_score: f64,
+    pub delegate_scores: BTreeMap<String, u8>,
+    pub findings: Vec<SpecCouncilFinding>,
+}
+
+/// Persisted per-spec lightweight `/council` state stored in `run.db` `meta` keyed by `spec_id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpecCouncilState {
+    pub spec_id: String,
+    pub commit_sha: String,
+    pub status: SpecCouncilStatus,
+    #[serde(default)]
+    pub expected_delegates: Vec<String>,
+    #[serde(default)]
+    pub delegate_families: BTreeMap<String, ModelFamily>,
+    #[serde(default)]
+    pub submissions: BTreeMap<String, SpecReviewSubmission>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisory: Option<SpecCouncilAdvisory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skip_note: Option<String>,
+}
+
+impl SpecCouncilState {
+    /// Initializes a pending spec-council state for `spec_id`.
+    #[must_use]
+    pub fn new_pending(
+        spec_id: String,
+        commit_sha: String,
+        expected_delegates: Vec<String>,
+        delegate_families: BTreeMap<String, ModelFamily>,
+        snapshot_path: Option<String>,
+    ) -> Self {
+        Self {
+            spec_id,
+            commit_sha,
+            status: SpecCouncilStatus::Pending,
+            expected_delegates,
+            delegate_families,
+            submissions: BTreeMap::new(),
+            advisory: None,
+            snapshot_path,
+            skip_note: None,
+        }
+    }
+
+    /// Initializes a single-family-skipped spec-council state for `spec_id`.
+    #[must_use]
+    pub fn new_single_family_skipped(
+        spec_id: String,
+        commit_sha: String,
+        skip_note: String,
+    ) -> Self {
+        Self {
+            spec_id,
+            commit_sha,
+            status: SpecCouncilStatus::SingleFamilySkipped,
+            expected_delegates: Vec::new(),
+            delegate_families: BTreeMap::new(),
+            submissions: BTreeMap::new(),
+            advisory: None,
+            snapshot_path: None,
+            skip_note: Some(skip_note),
+        }
+    }
+
+    /// Validates bearer-token identity (`actor == submission.delegate_id`), score bounds (`0..=10`),
+    /// finding cap (`<= 3`), and path blinding, then records the submission and returns `Some(advisory)`
+    /// once all expected delegates have submitted.
+    pub fn apply_submission(
+        &mut self,
+        _actor: &str,
+        _submission: SpecReviewSubmission,
+    ) -> Result<Option<SpecCouncilAdvisory>, CoreError> {
+        Err(CoreError::InvalidConfig(
+            "SpecCouncilState::apply_submission outline pending implementation".to_owned(),
+        ))
+    }
 }
 
 #[cfg(test)]

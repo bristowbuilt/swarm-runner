@@ -85,6 +85,9 @@ pub enum Commands {
         /// Force a single cross-family reviewer instead of a two-judge council.
         #[arg(long, conflicts_with = "council")]
         no_council: bool,
+        /// Disable lightweight parallel `/council` spec review on Standard/Formal runs.
+        #[arg(long)]
+        no_spec_council: bool,
         /// Disable `TypeSafe` Jev classification and use deterministic Rust defaults.
         #[arg(long)]
         no_jev: bool,
@@ -1378,4 +1381,9 @@ pub fn launch_overrides_from_cli(
         }
         _ => Ok(crate::core::jev::LaunchOverrides::default()),
     }
+}
+
+/// Returns `true` when the parsed CLI invocation explicitly passed `--no-spec-council`.
+pub fn cli_no_spec_council(_cli: &Cli) -> bool {
+    false
 }
