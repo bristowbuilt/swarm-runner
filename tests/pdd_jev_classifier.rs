@@ -1246,6 +1246,7 @@ fn inv_jev_7_strict_override_precedence_unit_both_directions_and_toml_and_cli() 
         needs_visual_critic: Some(true),
         needs_verify_pack_extension: Some(true),
         needs_exploratory_qa: Some(true),
+        ..LaunchOverrides::default()
     };
     let resolved_on = resolve_launch_plan(
         &force_on,
@@ -1294,6 +1295,7 @@ fn inv_jev_7_strict_override_precedence_unit_both_directions_and_toml_and_cli() 
         needs_visual_critic: Some(false),
         needs_verify_pack_extension: Some(false),
         needs_exploratory_qa: Some(false),
+        ..LaunchOverrides::default()
     };
     let resolved_off = resolve_launch_plan(
         &force_off,

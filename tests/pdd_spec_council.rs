@@ -63,10 +63,11 @@ use tower::ServiceExt;
 
 use swarm_runner::adapters::broker::{AddWorkerParams, SwarmBroker};
 use swarm_runner::adapters::config::{load_effective_models_config, save_global_models_config};
+use swarm_runner::adapters::jev::classify_and_apply_launch;
 use swarm_runner::adapters::mcp::build_mcp_router;
 use swarm_runner::adapters::packs_loader::PacksLoader;
 use swarm_runner::adapters::supervisor::build_member_system_prompt;
-use swarm_runner::cli::{Cli, cli_no_spec_council};
+use swarm_runner::cli::{Cli, launch_overrides_from_cli};
 use swarm_runner::core::council::{
     DEFAULT_SPEC_COUNCIL_MAX_DELEGATES, MAX_SPEC_COUNCIL_DELEGATES, MAX_SPEC_COUNCIL_FINDINGS,
     MAX_SPEC_COUNCIL_SCORE, MIN_SPEC_COUNCIL_DELEGATES, SpecCouncilFinding,
@@ -74,6 +75,7 @@ use swarm_runner::core::council::{
     SpecCouncilTriggerDecision, SpecReviewSubmission, check_spec_challenger_mcp_access,
     is_spec_challenger_name, resolve_spec_council_trigger, select_spec_council_delegates,
 };
+use swarm_runner::core::jev::DeterministicDiffTriggers;
 use swarm_runner::core::providers::{
     CouncilConfig, FailoverConfig, ModelFamily, ModelsConfig, ProviderId, RoleModelTarget,
     classify_model_family, select_spec_reviewer,
@@ -631,30 +633,46 @@ fn inv_sc_2_council_config_spec_fields_clamping_and_toml_roundtrip() {
     assert_eq!(loaded.council.effective_spec_council_max_delegates(), 2);
 }
 
-#[test]
-fn inv_sc_2_cli_no_spec_council_flag_and_run_db_meta_persistence() {
+#[tokio::test]
+async fn inv_sc_2_cli_no_spec_council_flag_and_run_db_meta_persistence() {
+    // B5: `--no-spec-council` flows through the real `launch_overrides_from_cli` -> `LaunchOverrides`
+    // -> `classify_and_apply_launch` pipeline (the exact path `cmd_run` -> `supervisor.run_with_overrides` uses).
     let default_cli = Cli::try_parse_from(["swarm-runner", "run", "Ship feature"])
         .expect("parse default run CLI");
-    assert!(
-        !cli_no_spec_council(&default_cli),
-        "default `swarm-runner run` must not set no_spec_council"
+    let default_overrides =
+        launch_overrides_from_cli(&default_cli).expect("extract default launch overrides");
+    assert_eq!(
+        default_overrides.spec_council, None,
+        "default `swarm-runner run` must leave LaunchOverrides::spec_council as None"
     );
 
-    let disabled_cli =
-        Cli::try_parse_from(["swarm-runner", "run", "Ship feature", "--no-spec-council"])
-            .expect("parse --no-spec-council CLI");
-    assert!(
-        cli_no_spec_council(&disabled_cli),
-        "`--no-spec-council` flag must be parsed and surfaced"
+    let disabled_cli = Cli::try_parse_from([
+        "swarm-runner",
+        "run",
+        "Ship feature",
+        "--proof-tier",
+        "formal",
+        "--no-jev",
+        "--no-spec-council",
+    ])
+    .expect("parse --no-spec-council CLI");
+    let disabled_overrides =
+        launch_overrides_from_cli(&disabled_cli).expect("extract --no-spec-council overrides");
+    assert_eq!(
+        disabled_overrides.spec_council,
+        Some(false),
+        "`--no-spec-council` must map to LaunchOverrides::spec_council = Some(false)"
     );
 
-    // Persisted run.db meta override survives cold reopen and enforces C0 precedence.
+    // Persisted run.db meta override via `classify_and_apply_launch` survives cold reopen,
+    // enforces C0 precedence, and is honored by `launch_spec_council` (B2).
     let tmp = TempDir::new().expect("tempdir");
     let repo = tmp.path().join("repo");
     init_temp_git_repo(&repo);
     write_f(&repo.join("README.md"), "# Test\n");
-    commit_all(&repo, "init");
+    let spec_sha = commit_all(&repo, "init");
     let run_dir = tmp.path().join("run-persist");
+    let hub_home = tmp.path().join("hub-home");
 
     {
         let (broker, _) = SwarmBroker::open_with_models_config(
@@ -663,12 +681,7 @@ fn inv_sc_2_cli_no_spec_council_flag_and_run_db_meta_persistence() {
             three_family_models_config(3),
         )
         .expect("open broker");
-        broker
-            .set_proof_tier(ProofTier::Formal)
-            .expect("set formal tier");
-        broker
-            .set_workflow_mode(WorkflowMode::Standard)
-            .expect("set standard mode");
+        let _cleanup = SpecSnapshotCleanupGuard(&broker);
 
         assert_eq!(
             broker
@@ -676,20 +689,22 @@ fn inv_sc_2_cli_no_spec_council_flag_and_run_db_meta_persistence() {
                 .expect("read default override"),
             None
         );
-        assert!(
-            broker
-                .resolve_spec_council_trigger()
-                .expect("default formal trigger")
-                .is_active(),
-            "Formal + Standard must default to Active"
-        );
 
-        broker
-            .set_spec_council_override(Some(false))
-            .expect("persist --no-spec-council override");
+        // Apply CLI overrides through the exact launch pipeline used by `cmd_run`.
+        classify_and_apply_launch(
+            &broker,
+            &hub_home,
+            "Ship feature",
+            &disabled_overrides,
+            &DeterministicDiffTriggers::default(),
+        )
+        .await
+        .expect("classify_and_apply_launch with --no-jev --no-spec-council");
+
         assert_eq!(
             broker.get_spec_council_override().expect("read override"),
-            Some(false)
+            Some(false),
+            "classify_and_apply_launch must persist LaunchOverrides::spec_council=Some(false) in run.db"
         );
         assert!(
             !broker
@@ -698,12 +713,67 @@ fn inv_sc_2_cli_no_spec_council_flag_and_run_db_meta_persistence() {
                 .is_active(),
             "explicit --no-spec-council must override Formal + config spec_council=true (C0)"
         );
+
+        // B2: `launch_spec_council` MUST respect the disabled trigger (no delegates, no state).
+        let coord = MemberName::coordinator();
+        let spec_author = add_ticket_worker(
+            &broker,
+            "spec-author",
+            RoleId::SpecAuthor,
+            "Author spec",
+            Some("t1"),
+        );
+        broker
+            .submit_pdd_spec(
+                &spec_author.name,
+                "pdd_override_off".to_owned(),
+                vec!["INV-1".to_owned()],
+                vec!["tests/off.rs".to_owned()],
+                Some(ProofTier::Formal),
+                Some("cargo test --test off".to_owned()),
+                Some("cargo test --test off --no-run".to_owned()),
+            )
+            .expect("submit spec");
+
+        let off_res = broker.launch_spec_council(
+            &coord,
+            "pdd_override_off",
+            Some(&spec_sha),
+            Some(&[ProviderId::Claude, ProviderId::Codex]),
+        );
+        if let Ok(ref val) = off_res {
+            let st = val
+                .get("status")
+                .or_else(|| val.get("outcome"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            assert_eq!(
+                st, "off",
+                "launch_spec_council under --no-spec-council must return status='off' or Err, got {val}"
+            );
+        }
+        assert!(
+            !broker
+                .list_members()
+                .expect("members")
+                .iter()
+                .any(|m| is_spec_challenger_name(m.name.as_str())),
+            "launch_spec_council under --no-spec-council must spawn 0 spec-council delegates"
+        );
+        assert_eq!(
+            broker
+                .get_spec_council_state("pdd_override_off")
+                .expect("read state"),
+            None,
+            "launch_spec_council under --no-spec-council must not persist a spec-council state"
+        );
     }
 
     // Cold reopen from disk must preserve the override and keep spec council Off.
     let (reopened, _) =
-        SwarmBroker::open_with_models_config(repo, run_dir, three_family_models_config(3))
+        SwarmBroker::open_with_models_config(repo.clone(), run_dir, three_family_models_config(3))
             .expect("cold reopen broker");
+    let _cleanup_reopened = SpecSnapshotCleanupGuard(&reopened);
     assert_eq!(
         reopened
             .get_spec_council_override()
@@ -718,7 +788,7 @@ fn inv_sc_2_cli_no_spec_council_flag_and_run_db_meta_persistence() {
         "persisted --no-spec-council override must survive cold reopen"
     );
 
-    // Clearing the override restores tier/mode resolution.
+    // Clearing the override restores Formal -> Active; switching to Fast disables trigger AND `launch_spec_council` (B2).
     reopened
         .set_spec_council_override(None)
         .expect("clear override");
@@ -736,6 +806,78 @@ fn inv_sc_2_cli_no_spec_council_flag_and_run_db_meta_persistence() {
             .resolve_spec_council_trigger()
             .expect("fast tier trigger")
             .is_active()
+    );
+    let fast_res = reopened.launch_spec_council(
+        &MemberName::coordinator(),
+        "pdd_fast_off",
+        Some(&spec_sha),
+        Some(&[ProviderId::Claude, ProviderId::Codex]),
+    );
+    if let Ok(ref val) = fast_res {
+        let st = val
+            .get("status")
+            .or_else(|| val.get("outcome"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert_eq!(
+            st, "off",
+            "launch_spec_council on ProofTier::Fast must return status='off' or Err, got {val}"
+        );
+    }
+    assert!(
+        !reopened
+            .list_members()
+            .expect("members")
+            .iter()
+            .any(|m| is_spec_challenger_name(m.name.as_str())),
+        "launch_spec_council on ProofTier::Fast must spawn 0 spec-council delegates"
+    );
+    assert_eq!(
+        reopened
+            .get_spec_council_state("pdd_fast_off")
+            .expect("read fast state"),
+        None
+    );
+
+    // B2: `council.spec_council = false` in config must also keep `launch_spec_council` Off.
+    let mut cfg_off = three_family_models_config(3);
+    cfg_off.council.spec_council = false;
+    let (cfg_off_broker, _) = SwarmBroker::open_in_memory_with_models_config(
+        repo,
+        tmp.path().join("run-cfg-off"),
+        cfg_off,
+    )
+    .expect("open cfg-off broker");
+    let cfg_off_res = cfg_off_broker.launch_spec_council(
+        &MemberName::coordinator(),
+        "pdd_cfg_off",
+        Some(&spec_sha),
+        Some(&[ProviderId::Claude, ProviderId::Codex]),
+    );
+    if let Ok(ref val) = cfg_off_res {
+        let st = val
+            .get("status")
+            .or_else(|| val.get("outcome"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        assert_eq!(
+            st, "off",
+            "launch_spec_council with council.spec_council=false must return status='off' or Err, got {val}"
+        );
+    }
+    assert!(
+        !cfg_off_broker
+            .list_members()
+            .expect("members")
+            .iter()
+            .any(|m| is_spec_challenger_name(m.name.as_str())),
+        "launch_spec_council with council.spec_council=false must spawn 0 delegates"
+    );
+    assert_eq!(
+        cfg_off_broker
+            .get_spec_council_state("pdd_cfg_off")
+            .expect("read cfg-off state"),
+        None
     );
 }
 
@@ -1264,6 +1406,56 @@ async fn inv_sc_3_mcp_guard_blocks_forbidden_tools_and_allows_only_spec_review()
         !mcp_is_error(&ok_resp),
         "spec-council-1 valid spec_review must succeed over MCP: {ok_resp}"
     );
+
+    // B3: Live coordinator MCP route for `council_submit{stage:"spec_start", spec_id}` with no
+    // explicit `commit` and no provider override must succeed, default `commit_sha` to repo HEAD,
+    // and persist either `Pending` (when >=2 live providers are healthy on host) or
+    // `SingleFamilySkipped` (when <2 live providers are healthy on host).
+    broker
+        .submit_pdd_spec(
+            &spec_author.name,
+            "pdd_mcp_start_spec".to_owned(),
+            vec!["INV-MCP-1".to_owned()],
+            vec!["tests/spec_sample.rs".to_owned()],
+            Some(ProofTier::Standard),
+            Some("cargo test --test spec_sample".to_owned()),
+            Some("cargo test --test spec_sample --no-run".to_owned()),
+        )
+        .expect("submit pdd_mcp_start_spec");
+    let (start_code, start_resp) = mcp_call(
+        &router,
+        &coord_tok,
+        "tools/call",
+        json!({
+            "name": "council_submit",
+            "arguments": {
+                "stage": "spec_start",
+                "spec_id": "pdd_mcp_start_spec"
+            }
+        }),
+    )
+    .await;
+    assert_eq!(start_code, StatusCode::OK);
+    assert!(
+        !mcp_is_error(&start_resp),
+        "coordinator MCP council_submit stage='spec_start' must succeed: {start_resp}"
+    );
+    let mcp_state = broker
+        .get_spec_council_state("pdd_mcp_start_spec")
+        .expect("read mcp_start state")
+        .expect("MCP spec_start must persist SpecCouncilState");
+    assert!(
+        matches!(
+            mcp_state.status,
+            SpecCouncilStatus::Pending | SpecCouncilStatus::SingleFamilySkipped
+        ),
+        "MCP spec_start must persist Pending or SingleFamilySkipped, got {:?}",
+        mcp_state.status
+    );
+    assert_eq!(
+        mcp_state.commit_sha, spec_sha,
+        "MCP spec_start with omitted `commit` must resolve to the spec/repo HEAD SHA"
+    );
 }
 
 // =========================================================================
@@ -1428,17 +1620,100 @@ async fn inv_sc_4_live_broker_spec_council_end_to_end_cold_reopen_and_single_gat
             "all 3 parallel delegates must belong to distinct model families"
         );
 
-        let tokens: BTreeMap<String, String> = broker_arc
-            .list_members_with_tokens()
-            .expect("members")
+        // B1: Verify each spawned `spec-council-N` member actually runs on the distinct model
+        // family recorded in `state.delegate_families` AND inside the detached blind snapshot
+        // (`canon_snap`), not on the default model or repo root.
+        let members_with_tokens = broker_arc.list_members_with_tokens().expect("members");
+        let rev_default = cfg.resolve(RoleId::Reviewer);
+        let mut live_member_families = BTreeSet::new();
+        for delegate_name in ["spec-council-1", "spec-council-2", "spec-council-3"] {
+            let rec = members_with_tokens
+                .iter()
+                .find(|(m, _)| m.name.as_str() == delegate_name)
+                .map(|(m, _)| m)
+                .expect("expected live spec-council delegate member");
+            let resolved_target = cfg
+                .configured_target(&rev_default, &rec.model)
+                .expect("delegate model must resolve to a configured target");
+            let live_family =
+                classify_model_family(&resolved_target.provider, &resolved_target.model);
+            let expected_family = state
+                .delegate_families
+                .get(delegate_name)
+                .expect("missing delegate_families entry for delegate");
+            assert_eq!(
+                &live_family, expected_family,
+                "delegate '{delegate_name}' live model '{}' family must match delegate_families",
+                rec.model
+            );
+            live_member_families.insert(live_family);
+
+            let ws = broker_arc
+                .member_workspace_path(&member(delegate_name))
+                .expect("member workspace path");
+            let canon_ws = fs::canonicalize(&ws).expect("canon member workspace");
+            assert_eq!(
+                canon_ws, canon_snap,
+                "delegate '{delegate_name}' must be spawned strictly inside the .swarm/-free blind snapshot"
+            );
+        }
+        assert_eq!(
+            live_member_families.len(),
+            3,
+            "all 3 live spawned delegates must execute on 3 distinct model families"
+        );
+
+        let tokens: BTreeMap<String, String> = members_with_tokens
             .into_iter()
             .map(|(m, tok)| (m.name.as_str().to_owned(), tok))
             .collect();
         d1_tok = tokens.get("spec-council-1").expect("d1 token").clone();
         d2_tok = tokens.get("spec-council-2").expect("d2 token").clone();
         d3_tok = tokens.get("spec-council-3").expect("d3 token").clone();
+        let reviewer_tok = tokens.get("reviewer").expect("reviewer token").clone();
+        let spec_author_tok = tokens
+            .get("spec-author")
+            .expect("spec-author token")
+            .clone();
 
         let router = build_mcp_router(Arc::clone(&broker_arc));
+
+        // B4 (MCP): Non-panel members (`@reviewer`, `@spec-author`) submitting `spec_review`
+        // (even matching their own `delegate_id`) MUST be rejected without poisoning state.
+        for (outsider_name, outsider_tok) in [
+            ("reviewer", reviewer_tok.as_str()),
+            ("spec-author", spec_author_tok.as_str()),
+        ] {
+            let (_, outsider_resp) = mcp_call(
+                &router,
+                outsider_tok,
+                "tools/call",
+                json!({
+                    "name": "council_submit",
+                    "arguments": {
+                        "stage": "spec_review",
+                        "spec_id": "pdd_auth_spec",
+                        "delegate_id": outsider_name,
+                        "score_out_of_10": 10,
+                        "findings": []
+                    }
+                }),
+            )
+            .await;
+            assert!(
+                mcp_is_error(&outsider_resp),
+                "non-panel member '{outsider_name}' must be rejected from submitting spec_review: {outsider_resp}"
+            );
+            assert!(
+                broker_arc
+                    .get_spec_council_state("pdd_auth_spec")
+                    .expect("state")
+                    .expect("some")
+                    .submissions
+                    .is_empty(),
+                "rejected non-panel submission from '{outsider_name}' must not mutate persisted state"
+            );
+        }
 
         // Dual-assertion fault #1: Bearer-token spoofing (d1 tries to submit as d2).
         let (_, spoof_resp) = mcp_call(
@@ -1710,7 +1985,9 @@ async fn inv_sc_4_live_broker_spec_council_end_to_end_cold_reopen_and_single_gat
             Some("reviewer")
         );
 
-        // Multi-spec batch isolation: launching a second spec preserves the first spec's state!
+        // Multi-spec batch isolation: launching a second spec preserves the first spec's state
+        // and allocates non-clashing run-wide delegate names starting at the next free index
+        // (`spec-council-4`, `spec-council-5`, ...).
         broker_arc
             .submit_pdd_spec(
                 &member("spec-author"),
@@ -1740,11 +2017,15 @@ async fn inv_sc_4_live_broker_spec_council_end_to_end_cold_reopen_and_single_gat
                 .any(|s| s.spec_id == "pdd_auth_spec" && s.status == SpecCouncilStatus::Completed),
             "first spec's Completed state must remain intact when a second spec launches"
         );
-        assert!(
-            all_states
-                .iter()
-                .any(|s| s.spec_id == "pdd_second_spec" && s.status == SpecCouncilStatus::Pending),
-            "second spec must persist independently under its own spec_id key"
+        let second_state = all_states
+            .iter()
+            .find(|s| s.spec_id == "pdd_second_spec")
+            .expect("second spec must persist independently under its own spec_id key");
+        assert_eq!(second_state.status, SpecCouncilStatus::Pending);
+        assert_eq!(
+            second_state.expected_delegates,
+            vec!["spec-council-4", "spec-council-5"],
+            "subsequent specs in a batch must allocate non-clashing run-wide spec-council-N indices"
         );
     }
 }
@@ -1884,6 +2165,49 @@ fn inv_sc_4_pure_spec_council_state_validation_and_deduplication() {
         findings: vec![],
     };
     assert!(state.apply_submission("spec-council-1", spoof).is_err());
+
+    // B4: Reject callers outside `expected_delegates` (even when `actor == delegate_id`)
+    // AND reject submissions targeting a mismatched `spec_id`.
+    let outside_delegate = SpecReviewSubmission {
+        spec_id: "spec-pure".to_owned(),
+        delegate_id: "spec-council-9".to_owned(),
+        score_out_of_10: 9,
+        findings: vec![],
+    };
+    assert!(
+        state
+            .apply_submission("spec-council-9", outside_delegate)
+            .is_err(),
+        "delegate outside expected_delegates must be rejected"
+    );
+    let outside_reviewer = SpecReviewSubmission {
+        spec_id: "spec-pure".to_owned(),
+        delegate_id: "reviewer".to_owned(),
+        score_out_of_10: 9,
+        findings: vec![],
+    };
+    assert!(
+        state
+            .apply_submission("reviewer", outside_reviewer)
+            .is_err(),
+        "non-delegate actor matching its own delegate_id must be rejected"
+    );
+    let wrong_spec = SpecReviewSubmission {
+        spec_id: "other-spec".to_owned(),
+        delegate_id: "spec-council-1".to_owned(),
+        score_out_of_10: 9,
+        findings: vec![],
+    };
+    assert!(
+        state
+            .apply_submission("spec-council-1", wrong_spec)
+            .is_err(),
+        "submission with mismatched spec_id must be rejected"
+    );
+    assert!(
+        state.submissions.is_empty(),
+        "rejected outside-panel and wrong-spec submissions must leave submissions unchanged"
+    );
 
     // Reject score > 10.
     let over_score = SpecReviewSubmission {

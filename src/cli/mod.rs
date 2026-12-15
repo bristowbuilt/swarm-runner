@@ -1382,8 +1382,3 @@ pub fn launch_overrides_from_cli(
         _ => Ok(crate::core::jev::LaunchOverrides::default()),
     }
 }
-
-/// Returns `true` when the parsed CLI invocation explicitly passed `--no-spec-council`.
-pub fn cli_no_spec_council(_cli: &Cli) -> bool {
-    false
-}

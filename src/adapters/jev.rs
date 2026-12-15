@@ -187,6 +187,7 @@ pub fn merge_launch_overrides(
         workflow_mode: high_priority.workflow_mode.or(base.workflow_mode),
         benchmark: high_priority.benchmark.or(base.benchmark),
         council: high_priority.council.or(base.council),
+        spec_council: high_priority.spec_council.or(base.spec_council),
         no_jev: high_priority.no_jev || base.no_jev,
         needs_scouts: high_priority.needs_scouts.or(base.needs_scouts),
         needs_visual_critic: high_priority

@@ -182,6 +182,8 @@ pub struct LaunchOverrides {
     pub workflow_mode: Option<WorkflowMode>,
     pub benchmark: Option<bool>,
     pub council: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_council: Option<bool>,
     pub no_jev: bool,
     pub needs_scouts: Option<bool>,
     pub needs_visual_critic: Option<bool>,
