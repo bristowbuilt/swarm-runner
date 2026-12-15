@@ -2101,6 +2101,27 @@ impl SwarmBroker {
         Ok(reloaded)
     }
 
+    /// As [`Self::lock_pdd_spec`], also returning the counts of the spec's failing test run
+    /// ([`crate::core::completion::parse_spec_test_summary`] of its output). Before the spec's
+    /// commands run, a project with `[boundaries]` has its layer, module and manifest rules
+    /// checked on the files changed between the run's base commit (else the lock commit's
+    /// parent) and the lock commit; a finding in one of those files refuses the lock, and a
+    /// finding in a file the range does not touch never does.
+    ///
+    /// Outline: locks as [`Self::lock_pdd_spec`] does, with no summary and no boundary check.
+    pub fn lock_pdd_spec_with_report(
+        &self,
+        actor: &MemberName,
+        spec_id: &str,
+        commit_sha: Option<String>,
+    ) -> Result<crate::core::completion::SpecLockReport, BrokerError> {
+        let spec = self.lock_pdd_spec(actor, spec_id, commit_sha)?;
+        Ok(crate::core::completion::SpecLockReport {
+            spec,
+            test_summary: None,
+        })
+    }
+
     pub fn list_pdd_specs(&self) -> Result<Vec<PddSpec>, BrokerError> {
         let guard = self.lock_store()?;
         Ok(guard.list_pdd_specs()?)

@@ -12,7 +12,10 @@ use crate::adapters::drivers::TurnExecutor;
 use crate::adapters::mcp::build_mcp_router;
 use crate::core::board::{BoardPost, SpawnFailureSnapshot};
 use crate::core::jev::{DeterministicDiffTriggers, LaunchOverrides};
-use crate::core::packs::{compose_coordinator_kickoff_prompt, compose_worker_first_message};
+use crate::core::packs::{
+    RepoContext, compose_coordinator_kickoff_with_context, compose_repo_context,
+    compose_worker_first_message,
+};
 use crate::core::types::{MemberName, MemberState, ProofTier, RoleId, Seq};
 
 #[path = "supervisor_actor.rs"]
@@ -22,8 +25,8 @@ use supervisor_actor::{
     run_member_loop,
 };
 pub use supervisor_actor::{
-    build_member_system_prompt, is_member_read_only, prepend_parked_brief_if_any,
-    resolve_member_turn_target,
+    build_member_system_prompt, format_wakeup_delta_for_member, is_member_read_only,
+    prepend_parked_brief_if_any, resolve_member_turn_target,
 };
 
 #[derive(Debug, Clone)]
@@ -447,7 +450,7 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
         let initial_message = if resume {
             build_resume_coordinator_prompt(broker, goal, latest)
         } else {
-            compose_coordinator_kickoff_prompt(workflow_mode, goal)
+            coordinator_kickoff_prompt(broker, workflow_mode, goal)
         };
         let initial_cursor = if resume { latest } else { Seq::ZERO };
 
@@ -626,6 +629,28 @@ fn maybe_spawn_provider_probe(enabled: bool, broker: &Arc<SwarmBroker>) {
     tokio::task::spawn_blocking(move || {
         let _ = probe_broker.refresh_known_healthy_providers();
     });
+}
+
+/// The coordinator's first message of a new run: the mode and the owner's request, then the
+/// repository context of [`repo_context`].
+pub fn coordinator_kickoff_prompt(
+    broker: &SwarmBroker,
+    workflow_mode: crate::core::types::WorkflowMode,
+    goal: &str,
+) -> String {
+    compose_coordinator_kickoff_with_context(workflow_mode, goal, &repo_context(broker))
+}
+
+/// The curated repository context of this run ([`compose_repo_context`]): `.swarm/advisor.md`,
+/// `[boundaries]`, and the launch plan and Jev status recorded in `run.db`. It goes to the
+/// coordinator's kickoff and to a spec author's first message (on both first-message paths:
+/// [`worker_first_message`] and [`prepend_parked_brief_if_any`]); never to a builder, and never
+/// to a blind council member.
+///
+/// Outline: gathers nothing; the spec-author first message is not wired yet.
+fn repo_context(broker: &SwarmBroker) -> String {
+    let _ = broker;
+    compose_repo_context(&RepoContext::default())
 }
 
 /// A new worker's first message. A blind council member

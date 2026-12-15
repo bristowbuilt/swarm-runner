@@ -316,6 +316,17 @@ pub struct BlastRadiusFootprint {
     pub ownership_violations: Vec<String>,
 }
 
+/// The advisory notes `run_check` returns as `advisory_warnings`: one line per file of
+/// `oversized_files_grown`, naming its path and line counts, and one per symbol of
+/// `unwired_new_exports`, naming the symbol. Empty when the footprint has neither. Advisory
+/// only: they never change the check's status.
+///
+/// Outline: always empty.
+pub fn blast_radius_advisory_warnings(footprint: &BlastRadiusFootprint) -> Vec<String> {
+    let _ = footprint;
+    Vec::new()
+}
+
 /// Pure static layer-boundary & pure-core import checker (supports Rust `use crate::`,
 /// TypeScript/JS `import ... from`, and Python `from ... import` / `import ...`).
 pub fn check_layer_boundaries(config: &BoundaryConfig, files: &[SourceFile]) -> Vec<StaticFinding> {

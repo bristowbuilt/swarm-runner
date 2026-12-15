@@ -614,7 +614,7 @@ pub fn classify_and_record_spec_fault_matrix_blocking(
         &client,
         JevPhase::Spec,
     );
-    let _ = broker.append_jev_receipt(&receipt);
+    let _ = broker.record_jev_spec_receipt(spec_id, &receipt);
     Some(receipt)
 }
 

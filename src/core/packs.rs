@@ -1,6 +1,8 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use crate::core::checks::BoundaryConfig;
+use crate::core::jev::ResolvedLaunchPlan;
 use crate::core::types::{MemberName, ProofTier, RoleId, Seq, WorkflowMode};
 
 /// Built-in craft playbook names loaded from `packs/principles/<name>.md`.
@@ -55,6 +57,95 @@ pub fn compose_coordinator_kickoff_prompt(workflow_mode: WorkflowMode, goal: &st
         goal.trim(),
         workflow_mode.allowed_roles_list(),
     )
+}
+
+/// Most bytes of `.swarm/advisor.md` inlined into a first message; see [`truncate_advisor_notes`].
+pub const ADVISOR_CONTEXT_MAX_BYTES: usize = 4096;
+
+/// The heading of the section [`compose_authoritative_specs_section`] renders.
+pub const AUTHORITATIVE_SPECS_HEADING: &str = "## Authoritative specs for this repository";
+
+/// What the repository says about itself, inlined for the members who plan and specify the work:
+/// the coordinator's kickoff and a spec author's first message. Builders keep the project-notes
+/// path only, and a blind council member gets none of it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RepoContext<'a> {
+    /// The text of `.swarm/advisor.md`, when the file exists.
+    pub advisor_notes: Option<&'a str>,
+    /// `[boundaries]` of `.swarm.toml`; summarised only when it has layers or
+    /// `forbidden_manifest_deps`.
+    pub boundaries: Option<&'a BoundaryConfig>,
+    /// The launch plan recorded in `run.db`, when there is one.
+    pub launch_plan: Option<&'a ResolvedLaunchPlan>,
+    /// One line on the Jev classifier as `run.db` records it (`disabled`, `fallback: <reason>`
+    /// or the model that answered); `None` when nothing is recorded.
+    pub jev_status: Option<&'a str>,
+}
+
+/// `notes` cut to at most [`ADVISOR_CONTEXT_MAX_BYTES`]: the longest run of whole lines that
+/// fits, followed by a notice that names `.swarm/advisor.md` and says the notes were truncated.
+/// Notes that already fit are returned unchanged, with no notice.
+///
+/// Outline: returns `notes` whole.
+pub fn truncate_advisor_notes(notes: &str) -> String {
+    notes.to_owned()
+}
+
+/// The curated repository context for a first message: the project notes (through
+/// [`truncate_advisor_notes`]), a `[boundaries]` summary (each layer with its paths and whether it
+/// is pure, `forbidden_edges` as `from -> to`, `forbidden_core_imports`, `forbidden_manifest_deps`)
+/// and a launch-plan summary (`review_gate`, `proof_tier`, `workflow_mode` and the Jev status).
+/// Empty when `ctx` holds nothing to say.
+///
+/// Outline: always empty.
+pub fn compose_repo_context(ctx: &RepoContext<'_>) -> String {
+    let _ = ctx;
+    String::new()
+}
+
+/// [`compose_coordinator_kickoff_prompt`] followed by `repo_context` (the output of
+/// [`compose_repo_context`]) when that is not empty.
+///
+/// Outline: ignores `repo_context`.
+pub fn compose_coordinator_kickoff_with_context(
+    workflow_mode: WorkflowMode,
+    goal: &str,
+    repo_context: &str,
+) -> String {
+    let _ = repo_context;
+    compose_coordinator_kickoff_prompt(workflow_mode, goal)
+}
+
+/// The standing-instructions section that lists `[project].authoritative_specs`, one path per
+/// line under [`AUTHORITATIVE_SPECS_HEADING`]. `None` when the list is empty, or when the member
+/// is neither a spec author, a reviewer nor a blind council member
+/// ([`crate::core::council::is_blind_council_member`]).
+///
+/// Outline: always `None`.
+pub fn compose_authoritative_specs_section(
+    member_name: &MemberName,
+    role: RoleId,
+    authoritative_specs: &[String],
+) -> Option<String> {
+    let _ = (member_name, role, authoritative_specs);
+    None
+}
+
+/// The wake-up message for `posts`. A blind council member
+/// ([`crate::core::council::is_blind_council_member`]) is told to submit through `council_submit`
+/// and end its turn, and is never told to use `post_message`, a tool it does not have; every
+/// other member is told to answer with `post_message`.
+///
+/// Outline: every member gets the `post_message` instruction.
+pub fn compose_wakeup_delta(member_name: &MemberName, post_lines: &[String]) -> String {
+    let _ = member_name;
+    let mut lines = vec!["New swarm board posts addressing you:".to_owned()];
+    lines.extend(post_lines.iter().cloned());
+    lines.push(
+        "Act on these posts, post your response via `post_message`, and end your turn to park."
+            .to_owned(),
+    );
+    lines.join("\n")
 }
 
 /// A new worker's first message: the owner's request exactly as stored, a pointer to the project

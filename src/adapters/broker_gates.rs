@@ -262,6 +262,39 @@ impl SwarmBroker {
         Ok(guard.list_jev_receipts()?)
     }
 
+    /// Appends the `t=spec` receipt of spec `spec_id` to `run.db` and records which spec it
+    /// classified, so [`Self::jev_spec_receipt`] and [`Self::jev_spec_receipts`] can return it.
+    ///
+    /// Outline: appends the receipt without recording the spec.
+    pub fn record_jev_spec_receipt(
+        &self,
+        spec_id: &str,
+        receipt: &crate::core::jev::JevDecisionReceipt,
+    ) -> Result<(), BrokerError> {
+        let _ = spec_id;
+        self.append_jev_receipt(receipt)
+    }
+
+    /// Every `t=spec` receipt in `run.db`, oldest first, each with the spec it classified when
+    /// that was recorded.
+    ///
+    /// Outline: always empty.
+    pub fn jev_spec_receipts(&self) -> Result<Vec<crate::core::jev::JevSpecReceipt>, BrokerError> {
+        Ok(Vec::new())
+    }
+
+    /// The latest `t=spec` receipt recorded for spec `spec_id`, if any.
+    pub fn jev_spec_receipt(
+        &self,
+        spec_id: &str,
+    ) -> Result<Option<crate::core::jev::JevSpecReceipt>, BrokerError> {
+        Ok(self
+            .jev_spec_receipts()?
+            .into_iter()
+            .rev()
+            .find(|r| r.spec_id.as_deref() == Some(spec_id)))
+    }
+
     /// Persists a council round summary row into `run.db`.
     pub fn record_council_round(
         &self,
@@ -2059,6 +2092,40 @@ impl SwarmBroker {
             evidence,
             checks_run,
             Vec::new(),
+        )
+    }
+
+    /// As [`Self::record_signoff_with_proofs`], keeping the review's structured `findings` on
+    /// the sign-off: the returned [`QaSignOff`] carries them, and so does the sign-off that
+    /// `verify{action:"status"}` lists afterwards.
+    ///
+    /// Outline: drops `findings`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the sign-off's fields, safety proofs and findings as the tool takes them"
+    )]
+    pub fn record_signoff_with_findings(
+        &self,
+        actor: &MemberName,
+        member: Option<&MemberName>,
+        whole_run: bool,
+        approved: bool,
+        summary: &str,
+        evidence: &str,
+        checks_run: Vec<String>,
+        safety_proofs: Vec<SafetyProof>,
+        findings: Vec<crate::core::completion::ReviewFinding>,
+    ) -> Result<(QaSignOff, Option<MergeReport>), BrokerError> {
+        drop(findings);
+        self.record_signoff_with_proofs(
+            actor,
+            member,
+            whole_run,
+            approved,
+            summary,
+            evidence,
+            checks_run,
+            safety_proofs,
         )
     }
 

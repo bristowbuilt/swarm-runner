@@ -935,9 +935,11 @@ fn handle_pdd_tool(
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
             // Locking runs the spec's build and tests, which can take minutes.
-            let spec = off_the_async_threads(|| broker.lock_pdd_spec(actor, spec_id, commit_sha))
-                .map_err(|e| e.to_string())?;
-            serde_json::to_value(spec).map_err(|e| e.to_string())
+            let report = off_the_async_threads(|| {
+                broker.lock_pdd_spec_with_report(actor, spec_id, commit_sha)
+            })
+            .map_err(|e| e.to_string())?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
         }
         "withdraw_spec" => {
             let spec_id = req_str(args, "spec_id")?;

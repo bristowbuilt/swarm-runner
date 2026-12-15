@@ -76,6 +76,11 @@ pub struct ProjectMeta {
     /// Opt in to the performance benchmark gate (`.swarm/bench/<name>/bench`).
     #[serde(default)]
     pub benchmarks: bool,
+    /// Repository-relative paths of the specs that govern this project (product, API, security,
+    /// architecture). Listed in the standing instructions of `@spec-author`, `@reviewer` and
+    /// every blind council member; see [`crate::core::packs::compose_authoritative_specs_section`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authoritative_specs: Vec<String>,
 }
 
 impl Default for ProjectMeta {
@@ -89,6 +94,7 @@ impl Default for ProjectMeta {
             jigs: Vec::new(),
             mutation_testing: false,
             benchmarks: false,
+            authoritative_specs: Vec::new(),
         }
     }
 }

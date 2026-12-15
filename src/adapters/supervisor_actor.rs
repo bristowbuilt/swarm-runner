@@ -10,7 +10,7 @@ use crate::adapters::broker::SwarmBroker;
 use crate::adapters::drivers::{ActivityEvent, TurnExecutor, TurnRequest};
 use crate::adapters::provider::ProviderError;
 use crate::core::board::{BoardPost, SpawnFailureAction, format_spawn_blocked_summary};
-use crate::core::packs::{PromptInputs, compose_worker_prompt};
+use crate::core::packs::{PromptInputs, compose_wakeup_delta, compose_worker_prompt};
 use crate::core::types::{MemberName, MemberState, RoleId, Seq};
 
 #[path = "supervisor_turn_recovery.rs"]
@@ -396,7 +396,7 @@ async fn maybe_auto_continue(
                 *cursor = last.seq;
             }
             *consecutive = 0;
-            return Some(format_wakeup_delta(&posts));
+            return Some(format_wakeup_delta_for_member(&ctx.name, &posts));
         }
     }
 
@@ -568,7 +568,7 @@ pub(super) async fn wait_for_next_wakeup(
             }
         }
 
-        return Some(format_wakeup_delta(&posts));
+        return Some(format_wakeup_delta_for_member(name, &posts));
     }
 }
 
@@ -669,19 +669,20 @@ pub fn prepend_parked_brief_if_any(
     format!("{first}\n\n{wakeup}")
 }
 
-fn format_wakeup_delta(posts: &[BoardPost]) -> String {
-    let mut lines = vec!["New swarm board posts addressing you:".to_owned()];
-    for post in posts {
-        lines.push(format!(
-            "[{} {}] @{}: {}",
-            post.seq, post.channel, post.sender, post.text
-        ));
-    }
-    lines.push(
-        "Act on these posts, post your response via `post_message`, and end your turn to park."
-            .to_owned(),
-    );
-    lines.join("\n")
+/// The wake-up message for `posts`, worded for `name`: a blind council member is pointed at
+/// `council_submit`, everyone else at `post_message`
+/// (see [`crate::core::packs::compose_wakeup_delta`]).
+pub fn format_wakeup_delta_for_member(name: &MemberName, posts: &[BoardPost]) -> String {
+    let lines: Vec<String> = posts
+        .iter()
+        .map(|post| {
+            format!(
+                "[{} {}] @{}: {}",
+                post.seq, post.channel, post.sender, post.text
+            )
+        })
+        .collect();
+    compose_wakeup_delta(name, &lines)
 }
 
 pub(super) fn is_terminal_coordinator_done(post: &BoardPost) -> bool {

@@ -78,6 +78,17 @@ pub struct JevDecisionReceipt {
     pub fallback_reason: Option<String>,
 }
 
+/// A `t=spec` receipt together with the PDD spec it classified, as `pdd{action:"submit_spec"}`
+/// (`jev_receipt`) and `pdd{action:"status"}` (`jev_spec_receipts`) return it. `spec_id` is
+/// `None` for a receipt recorded before specs and receipts were linked.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JevSpecReceipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_id: Option<String>,
+    #[serde(flatten)]
+    pub receipt: JevDecisionReceipt,
+}
+
 /// Compact summary of one persisted Jev receipt for `plan.json` and `verify{action:"status"}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JevReceiptSummary {

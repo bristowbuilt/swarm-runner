@@ -4,13 +4,15 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::pdd::PddSpec;
 pub use crate::core::verification::{
     BuilderTip, CompletionGateContext, CompletionGateResult, GateBlocker, GateCheckView,
     MIN_GATE_OVERRIDE_LEN, Obligation, ObligationStatus, ProofDetail, ProofKind, ProofRecord,
-    QaSignOff, SafetyProof, TicketGateStatus, UI_PROFILE_DOMAINS, VerificationLedger, VisualWaiver,
-    approved_commits, compute_obligations, evaluate_obligations, has_passing_step4_proof,
-    has_ui_profile, is_independent_qa_role, is_ui_file, is_ui_profile, latest_word,
-    standing_whole_run_safety_proofs, validate_safety_proofs, validate_visual_waiver,
+    QaSignOff, ReviewFinding, SafetyProof, TicketGateStatus, UI_PROFILE_DOMAINS,
+    VerificationLedger, VisualWaiver, approved_commits, compute_obligations, evaluate_obligations,
+    has_passing_step4_proof, has_ui_profile, is_independent_qa_role, is_ui_file, is_ui_profile,
+    latest_word, signoff_advisory_warning, standing_whole_run_safety_proofs,
+    validate_safety_proofs, validate_visual_waiver,
 };
 
 /// Evaluates whether the coordinator may legally close a swarm with terminal `[done]`.
@@ -210,12 +212,50 @@ pub fn classify_command_outcome(exit_code: Option<i32>, output_tail: &str) -> Sp
     }
 }
 
+/// Counts read from a test command's own summary line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecTestSummary {
+    pub passed: u32,
+    pub failed: u32,
+    /// Tests the runner skipped or ignored.
+    pub ignored: u32,
+    /// The runner whose summary was read: `rust`, `nextest`, `pytest`, `jest`, `vitest` or
+    /// `swift`.
+    pub framework: String,
+}
+
+/// Reads the pass/fail counts a test runner printed in `output`; `None` when no summary line is
+/// found. Understands:
+/// - Rust: `test result: FAILED. 3 passed; 2 failed; 1 ignored; ...` (and `ok.`), summed over
+///   every such line, because `cargo test` prints one per target;
+/// - nextest: `Summary [ 0.5s] 5 tests run: 3 passed, 2 failed, 1 skipped`;
+/// - pytest: `=== 2 failed, 3 passed, 1 skipped in 0.12s ===`, with any part absent;
+/// - Jest: `Tests: 2 failed, 1 skipped, 3 passed, 6 total`; Vitest: `Tests 2 failed | 3 passed (5)`;
+/// - Swift: `Executed 5 tests, with 2 failures (0 unexpected) in ...`, taking the last such line,
+///   which is the total.
+///
+/// Outline: always `None`.
+pub fn parse_spec_test_summary(output: &str) -> Option<SpecTestSummary> {
+    let _ = output;
+    None
+}
+
+/// What `pdd{action:"lock_spec"}` returns: the locked spec, with its fields at the top level,
+/// and the counts of the spec's failing test run when the runner printed a summary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpecLockReport {
+    #[serde(flatten)]
+    pub spec: PddSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_summary: Option<SpecTestSummary>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::core::check_mode::CheckMode;
     use crate::core::formal::FormalCheckRun;
-    use crate::core::pdd::{InvariantSignOff, PddSpec, SignOffMode};
+    use crate::core::pdd::{InvariantSignOff, SignOffMode};
     use crate::core::types::{MemberName, ProofTier, RoleId, WorkflowMode};
     use crate::core::verify_pack::VerificationPackRun;
 
