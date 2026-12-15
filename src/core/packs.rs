@@ -371,9 +371,16 @@ const BOARD_RULES: &[(Audience, &str)] = &[
 ];
 
 fn board_rules(role: RoleId, is_council_judge: bool) -> String {
+    if is_council_judge {
+        return String::from(
+            "## Working on the board\n\n\
+             - You are read-only: do not edit files, commit, or change the repository in any other way.\n\
+             - Finish your review in one turn and submit your structured result via `council_submit`; do not call `post_message`.",
+        );
+    }
     let wants = |audience: Audience| match audience {
         Audience::Everyone => true,
-        Audience::Checkers => role != RoleId::Scout && !is_council_judge,
+        Audience::Checkers => role != RoleId::Scout,
         Audience::Workers => role != RoleId::Coordinator,
         Audience::Scouts => role == RoleId::Scout,
     };

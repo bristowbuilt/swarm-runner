@@ -418,7 +418,7 @@ pub fn check_layer_boundaries(config: &BoundaryConfig, files: &[SourceFile]) -> 
     findings
 }
 
-fn classify_layer<'a>(layers: &'a [LayerSpec], path: &str) -> Option<&'a LayerSpec> {
+pub(crate) fn classify_layer<'a>(layers: &'a [LayerSpec], path: &str) -> Option<&'a LayerSpec> {
     let norm = path.replace('\\', "/");
     layers.iter().find(|layer| {
         layer

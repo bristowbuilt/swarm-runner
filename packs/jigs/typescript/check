@@ -232,7 +232,7 @@ EOF
     echo "typescript jig: no .ts/.tsx/.js/.jsx file changed since $base; skipping lint"
   elif [ -x "$bin/eslint" ]; then
     lint_label="eslint ($# changed file(s))"
-    start_lint "$bin/eslint" "$@"
+    start_lint "$bin/eslint" --no-error-on-unmatched-pattern "$@"
   elif [ -x "$bin/biome" ]; then
     lint_label="biome lint ($# changed file(s))"
     start_lint "$bin/biome" lint "$@"

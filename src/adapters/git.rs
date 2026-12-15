@@ -149,23 +149,59 @@ fn resolve_or_accept_hex_sha(repo: &Path, rev: &str) -> Result<String, GitError>
 
 /// Files modified, added, or deleted between two commits (`git diff --name-only <base>..<head>`).
 pub fn committed_diff_files(repo: &Path, base: &str, head: &str) -> Result<Vec<String>, GitError> {
+    committed_diff_files_filtered(repo, base, head, None)
+}
+
+/// Files added or modified between two commits (`git diff --diff-filter=AM --name-only <base>..<head>`).
+pub fn committed_added_or_modified_files(
+    repo: &Path,
+    base: &str,
+    head: &str,
+) -> Result<Vec<String>, GitError> {
+    committed_diff_files_filtered(repo, base, head, Some("--diff-filter=AM"))
+}
+
+fn committed_diff_files_filtered(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    diff_filter: Option<&str>,
+) -> Result<Vec<String>, GitError> {
     let resolved_base = resolve_or_accept_hex_sha(repo, base)?;
     let resolved_head = resolve_or_accept_hex_sha(repo, head)?;
     let range = format!("{resolved_base}..{resolved_head}");
-    let diff = run_git(
+    let mut args = vec![
+        "diff",
+        "--relative",
+        "--name-only",
+        "--ignore-submodules=none",
+    ];
+    if let Some(filter) = diff_filter {
+        args.push(filter);
+    }
+    args.extend(["-z", &range, "--", "."]);
+    let diff = run_git(repo, &args)?;
+    let mut files = nul_separated(&diff);
+    files.sort();
+    files.dedup();
+    Ok(files)
+}
+
+/// All tracked repo-relative file paths present at `rev` (`git ls-tree --full-tree -r --name-only -z`).
+pub fn list_files_at_rev(repo: &Path, rev: &str) -> Result<Vec<String>, GitError> {
+    let resolved_sha = resolve_or_accept_hex_sha(repo, rev)?;
+    let out = run_git(
         repo,
         &[
-            "diff",
-            "--relative",
+            "ls-tree",
+            "--full-tree",
+            "-r",
             "--name-only",
-            "--ignore-submodules=none",
             "-z",
-            &range,
-            "--",
-            ".",
+            &resolved_sha,
         ],
     )?;
-    let mut files = nul_separated(&diff);
+    let mut files = nul_separated(&out);
     files.sort();
     files.dedup();
     Ok(files)

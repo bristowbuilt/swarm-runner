@@ -889,6 +889,7 @@ impl SwarmBroker {
             ))
         })?;
         self.check_council_launch_ready()?;
+        self.check_council_restart_allowed(&head_sha)?;
         let explicit_request = explicit_override.unwrap_or_else(|| self.is_council_explicit());
         let ticket_reviewer_families = self.collect_ticket_reviewer_families()?;
         let healthy_providers = match healthy_providers_override {
@@ -974,14 +975,17 @@ impl SwarmBroker {
         )
         .map_err(|err| BrokerError::Core(CoreError::InvalidConfig(err.to_string())))?;
 
-        // 3. Persist updated state + snapshot path ONLY after the refreshed snapshot exists on disk.
+        // 3. Persist updated state + snapshot path atomically ONLY after the refreshed snapshot exists on disk.
         {
             let guard = self.lock_store()?;
-            guard.set_meta(
-                COUNCIL_SNAPSHOT_PATH_META_KEY,
-                &refreshed.root.to_string_lossy(),
-            )?;
-            guard.save_council_state(&next_state)?;
+            guard.atomically(|store| -> Result<(), BrokerError> {
+                store.set_meta(
+                    COUNCIL_SNAPSHOT_PATH_META_KEY,
+                    &refreshed.root.to_string_lossy(),
+                )?;
+                store.save_council_state(&next_state)?;
+                Ok(())
+            })?;
         }
 
         // 4. Notify ONLY the raising judges (propagating any board post error).
@@ -1031,10 +1035,18 @@ impl SwarmBroker {
         }
         {
             let guard = self.lock_store()?;
-            guard.set_meta(COUNCIL_DOWNGRADE_REASON_META_KEY, trimmed)?;
-            let encoded = serde_json::to_string(&Some(false))?;
-            guard.set_meta(COUNCIL_OVERRIDE_META_KEY, &encoded)?;
+            guard.atomically(|store| -> Result<(), BrokerError> {
+                store.set_meta(COUNCIL_DOWNGRADE_REASON_META_KEY, trimmed)?;
+                let encoded = serde_json::to_string(&Some(false))?;
+                store.set_meta(COUNCIL_OVERRIDE_META_KEY, &encoded)?;
+                store.delete_meta("council_state")?;
+                Ok(())
+            })?;
         }
+        if let Err(err) = self.retire_council_judges_except(&[]) {
+            tracing::warn!(error = %err, "could not retire blind council judges after downgrade");
+        }
+        self.cleanup_blind_council_snapshot();
         let audit_msg = format!(
             "[fyi] 2-judge blind council explicitly downgraded to single cross-family reviewer: {trimmed}"
         );
@@ -1261,15 +1273,10 @@ impl SwarmBroker {
             }));
         }
 
-        // 2. Every judge exists: save the new snapshot path and state together.
-        let prior_snapshot = (|| -> Result<Option<String>, BrokerError> {
-            let guard = self.lock_store()?;
-            let prior = guard.get_meta(COUNCIL_SNAPSHOT_PATH_META_KEY)?;
-            guard.set_meta(COUNCIL_SNAPSHOT_PATH_META_KEY, &new_snap_str)?;
-            guard.save_council_state(&state)?;
-            Ok(prior)
-        })()
-        .map_err(|err| rollback(&added_names, err))?;
+        // 2. Every judge exists: atomically clear prior tables and save the new snapshot path + state.
+        let prior_snapshot = self
+            .commit_launched_council(&new_snap_str, &state)
+            .map_err(|err| rollback(&added_names, err))?;
 
         // 3. Retire the earlier attempt's judges and remove its snapshot.
         if let Err(err) = self.retire_council_judges_except(&expected_judges) {
@@ -1287,6 +1294,29 @@ impl SwarmBroker {
             "rubric_source": rubric.source,
             "judges": spawned,
         }))
+    }
+
+    fn commit_launched_council(
+        &self,
+        new_snap_str: &str,
+        state: &crate::core::council::CouncilState,
+    ) -> Result<Option<String>, BrokerError> {
+        let guard = self.lock_store()?;
+        guard.atomically(|store| -> Result<Option<String>, BrokerError> {
+            let prior = store.get_meta(COUNCIL_SNAPSHOT_PATH_META_KEY)?;
+            store.clear_council_tables()?;
+            let downgraded = store
+                .get_meta(COUNCIL_OVERRIDE_META_KEY)?
+                .and_then(|raw| serde_json::from_str::<Option<bool>>(&raw).ok())
+                .flatten()
+                == Some(false);
+            if downgraded {
+                store.delete_meta(COUNCIL_OVERRIDE_META_KEY)?;
+            }
+            store.set_meta(COUNCIL_SNAPSHOT_PATH_META_KEY, new_snap_str)?;
+            store.save_council_state(state)?;
+            Ok(prior)
+        })
     }
 
     /// Validates caller identity/role separation, applies a typed [`crate::core::council::CouncilSubmitPayload`]
@@ -1317,66 +1347,72 @@ impl SwarmBroker {
         let payload_copy = payload.clone();
         let response =
             apply_council_submission(&mut state, actor, actor_role, payload, &changed_files)?;
-        guard.save_council_state(&state)?;
-
         let now = chrono::Utc::now().to_rfc3339();
         let round_id = format!("r{}", state.fix_round + 1);
-        match &payload_copy {
-            crate::core::council::CouncilSubmitPayload::Judge(sub) => {
-                guard.record_council_judge_event(&crate::core::council::CouncilJudgeEvent {
-                    round_id: round_id.clone(),
-                    stage: "judge".to_owned(),
-                    head_sha: state.head_sha.clone(),
-                    judge_id: sub.judge_id.clone(),
-                    payload: payload_copy.clone(),
-                    recorded_at_utc: now.clone(),
-                })?;
+        guard.atomically(|store| -> Result<(), BrokerError> {
+            store.save_council_state(&state)?;
+            match &payload_copy {
+                crate::core::council::CouncilSubmitPayload::Judge(sub) => {
+                    store.record_council_judge_event(&crate::core::council::CouncilJudgeEvent {
+                        round_id: round_id.clone(),
+                        stage: "judge".to_owned(),
+                        head_sha: state.head_sha.clone(),
+                        judge_id: sub.judge_id.clone(),
+                        payload: payload_copy.clone(),
+                        recorded_at_utc: now.clone(),
+                    })?;
+                }
+                crate::core::council::CouncilSubmitPayload::TraceAudit(audit) => {
+                    store.record_council_triage_in_tx(
+                        &round_id,
+                        &state.head_sha,
+                        &audit.entries,
+                    )?;
+                }
+                crate::core::council::CouncilSubmitPayload::Appeal(appeal) => {
+                    store.record_council_judge_event(&crate::core::council::CouncilJudgeEvent {
+                        round_id: round_id.clone(),
+                        stage: "appeal".to_owned(),
+                        head_sha: state.head_sha.clone(),
+                        judge_id: appeal.judge_id.clone(),
+                        payload: payload_copy.clone(),
+                        recorded_at_utc: now.clone(),
+                    })?;
+                }
+                crate::core::council::CouncilSubmitPayload::FixVerify(fv) => {
+                    store.record_council_judge_event(&crate::core::council::CouncilJudgeEvent {
+                        round_id: round_id.clone(),
+                        stage: "fix_verify".to_owned(),
+                        head_sha: state.head_sha.clone(),
+                        judge_id: fv.judge_id.clone(),
+                        payload: payload_copy.clone(),
+                        recorded_at_utc: now.clone(),
+                    })?;
+                }
             }
-            crate::core::council::CouncilSubmitPayload::TraceAudit(audit) => {
-                guard.record_council_triage(&round_id, &state.head_sha, &audit.entries)?;
-            }
-            crate::core::council::CouncilSubmitPayload::Appeal(appeal) => {
-                guard.record_council_judge_event(&crate::core::council::CouncilJudgeEvent {
-                    round_id: round_id.clone(),
-                    stage: "appeal".to_owned(),
-                    head_sha: state.head_sha.clone(),
-                    judge_id: appeal.judge_id.clone(),
-                    payload: payload_copy.clone(),
-                    recorded_at_utc: now.clone(),
-                })?;
-            }
-            crate::core::council::CouncilSubmitPayload::FixVerify(fv) => {
-                guard.record_council_judge_event(&crate::core::council::CouncilJudgeEvent {
-                    round_id: round_id.clone(),
-                    stage: "fix_verify".to_owned(),
-                    head_sha: state.head_sha.clone(),
-                    judge_id: fv.judge_id.clone(),
-                    payload: payload_copy.clone(),
-                    recorded_at_utc: now.clone(),
-                })?;
-            }
-        }
-        let ledger: VerificationLedger = guard
-            .get_meta(LEDGER_META_KEY)?
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
-        let hard_gates_passed = ledger
-            .passed_full_check_commits()
-            .iter()
-            .any(|sha| sha == &state.head_sha);
-        let summary = state.to_run_summary(hard_gates_passed);
-        let round_status = summary
-            .rounds
-            .last()
-            .map_or_else(|| "pending".to_owned(), |r| r.status.clone());
-        guard.record_council_round(&crate::core::council::CouncilRoundRecord {
-            round_id,
-            head_sha: state.head_sha.clone(),
-            fix_round: state.fix_round,
-            hard_gates_passed,
-            status: round_status,
-            created_at_utc: now,
-            summary,
+            let ledger: VerificationLedger = store
+                .get_meta(LEDGER_META_KEY)?
+                .and_then(|raw| serde_json::from_str(&raw).ok())
+                .unwrap_or_default();
+            let hard_gates_passed = ledger
+                .passed_full_check_commits()
+                .iter()
+                .any(|sha| sha == &state.head_sha);
+            let summary = state.to_run_summary(hard_gates_passed);
+            let round_status = summary
+                .rounds
+                .last()
+                .map_or_else(|| "pending".to_owned(), |r| r.status.clone());
+            store.record_council_round(&crate::core::council::CouncilRoundRecord {
+                round_id,
+                head_sha: state.head_sha.clone(),
+                fix_round: state.fix_round,
+                hard_gates_passed,
+                status: round_status,
+                created_at_utc: now,
+                summary,
+            })?;
+            Ok(())
         })?;
         drop(guard);
         self.record_council_member_answered(actor);
@@ -2836,6 +2872,9 @@ impl SwarmBroker {
             CouncilGateDecision, CouncilTriggerDecision, resolve_council_trigger,
         };
 
+        if snap.council_override == Some(false) {
+            return None;
+        }
         if let Some(ref council_state) = snap.council_state {
             let decision = if current_head_sha.is_some_and(|head| head != council_state.head_sha) {
                 CouncilGateDecision::Pending {

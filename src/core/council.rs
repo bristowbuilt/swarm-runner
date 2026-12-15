@@ -586,8 +586,11 @@ pub enum CouncilVerdict {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingSeverity {
+    #[serde(alias = "P0")]
     P0,
+    #[serde(alias = "P1")]
     P1,
+    #[serde(alias = "P2")]
     P2,
 }
 
@@ -1017,7 +1020,6 @@ pub enum CouncilGateDecision {
     },
 }
 
-/// Pure 3-stage surgical council state machine.
 /// The submission a council waits on next, and who owes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CouncilAwaiting {
@@ -1033,6 +1035,7 @@ pub enum CouncilAwaiting {
     Nothing,
 }
 
+/// Pure 3-stage surgical council state machine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CouncilState {
     pub head_sha: String,

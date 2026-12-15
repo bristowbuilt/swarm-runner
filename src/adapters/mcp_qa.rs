@@ -149,20 +149,33 @@ pub(super) fn handle_pdd_record_signoff(
 }
 
 /// The `findings` argument of `record_signoff`: absent or `null` is none; anything but a list of
-/// findings with a non-empty `severity`, `file` and `issue` is refused.
+/// findings with a valid `severity` (`P0`/`P1`/`P2`, case-insensitive) and non-empty `file` and
+/// `issue` is refused.
 fn review_findings_arg(args: &Value) -> Result<Vec<ReviewFinding>, String> {
-    let findings: Vec<ReviewFinding> = match args.get("findings") {
+    let mut findings: Vec<ReviewFinding> = match args.get("findings") {
         None | Some(Value::Null) => return Ok(Vec::new()),
         Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
             format!("invalid 'findings': {e}; expected a list of {{severity, file, line?, issue, suggested_fix?, regression_test?}}")
         })?,
     };
-    if let Some(i) = findings.iter().position(|f| {
-        f.severity.trim().is_empty() || f.file.trim().is_empty() || f.issue.trim().is_empty()
-    }) {
-        return Err(format!(
-            "invalid 'findings': finding {i} needs a non-empty severity, file and issue"
-        ));
+    for (i, f) in findings.iter_mut().enumerate() {
+        if f.severity.trim().is_empty() || f.file.trim().is_empty() || f.issue.trim().is_empty() {
+            return Err(format!(
+                "invalid 'findings': finding {i} needs a non-empty severity, file and issue"
+            ));
+        }
+        let normalized = match f.severity.trim().to_ascii_uppercase().as_str() {
+            "P0" => "P0",
+            "P1" => "P1",
+            "P2" => "P2",
+            _ => {
+                return Err(format!(
+                    "invalid 'findings': finding {i} has invalid severity {:?}; expected P0, P1 or P2",
+                    f.severity
+                ));
+            }
+        };
+        f.severity.replace_range(.., normalized);
     }
     Ok(findings)
 }

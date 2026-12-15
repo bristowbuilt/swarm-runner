@@ -38,8 +38,7 @@ impl SwarmBroker {
     /// - `next_action`: one sentence naming the next `council_submit` stage and who calls it
     ///   (the judges still owed, `trace_audit`, the judges owing an `appeal` or `fix_verify`,
     ///   `start` or `start_fix_round` to re-anchor on a new `HEAD`, `downgrade`, or nothing).
-    pub fn council_status(&self, actor: &MemberName) -> Result<Value, BrokerError> {
-        let _ = actor;
+    pub fn council_status(&self, _actor: &MemberName) -> Result<Value, BrokerError> {
         let (state, decision) = self.council_gate_view()?;
         let mut out = self.council_summary(state.as_ref(), decision.as_ref());
         let spec_council: Vec<Value> = self
@@ -143,6 +142,31 @@ impl SwarmBroker {
                 _ => "@coordinator: pass the hard gates on HEAD (a full run_check and the other completion checks); nothing more to submit to the council.".to_owned(),
             },
         }
+    }
+
+    /// Refuses a same-HEAD council restart when the active council already completed on
+    /// `head_sha` with surviving P0/P1 findings (`TriggerRemediation` or `EscalateToOwner`),
+    /// because overwriting `CouncilState` on the same `HEAD` would erase findings and reset
+    /// `fix_round`. Restarting on a new `HEAD`, or recovering a `Pending` council, remains allowed.
+    pub(crate) fn check_council_restart_allowed(&self, head_sha: &str) -> Result<(), BrokerError> {
+        let Some(existing) = self.get_council_state()? else {
+            return Ok(());
+        };
+        if existing.head_sha != head_sha {
+            return Ok(());
+        }
+        let decision = existing.evaluate_gate(true);
+        if matches!(
+            decision,
+            CouncilGateDecision::TriggerRemediation { .. }
+                | CouncilGateDecision::EscalateToOwner { .. }
+        ) {
+            return Err(launch_refused(&format!(
+                "active council on HEAD `{head_sha}` already completed with surviving P0/P1 findings (`{}`); land a fix with a regression test and call `council_submit{{stage:\"start_fix_round\"}}`, or escalate to the owner / call `council_submit{{stage:\"downgrade\"}}` with owner approval — restarting on the same HEAD would wipe findings and reset fix_round",
+                gate_tag(&decision)
+            )));
+        }
+        Ok(())
     }
 
     /// Refuses `council_submit{stage:"start"}` while the work is not all at the repository
@@ -342,28 +366,33 @@ impl SwarmBroker {
 
     /// Refuses `start_fix_round` from `prev_head` to `target_head` unless the change between
     /// them carries a regression test
-    /// ([`crate::core::council::fix_round_has_regression_test`]), with an error that asks for
-    /// one before `start_fix_round` is called again.
+    /// ([`crate::core::council::fix_round_has_regression_test`]), counting only added or modified
+    /// files with at least one added non-whitespace line so deleting a test file or committing a
+    /// blank test change cannot satisfy the gate.
     pub fn check_fix_round_regression_test(
         &self,
         prev_head: &str,
         target_head: &str,
     ) -> Result<(), BrokerError> {
         let repo = self.repo_root();
-        let files = git::committed_diff_files(repo, prev_head, target_head)?;
+        let files = git::committed_added_or_modified_files(repo, prev_head, target_head)?;
         let patch = git::diff_patch_between(repo, prev_head, target_head)?;
-        if fix_round_has_regression_test(&files, &patch) {
+        let adds_non_empty_line = patch.lines().any(|line| {
+            line.strip_prefix('+')
+                .is_some_and(|added| !line.starts_with("+++") && !added.trim().is_empty())
+        });
+        if adds_non_empty_line && fix_round_has_regression_test(&files, &patch) {
             return Ok(());
         }
         Err(BrokerError::Core(CoreError::InvalidConfig(format!(
-            "the fix in {prev_head}..{target_head} carries no regression test (no test file changed and no #[test] added); land a regression test for the surviving P0/P1 findings, then call council_submit{{stage:\"start_fix_round\"}} again"
+            "the fix in {prev_head}..{target_head} carries no regression test (no test file changed with added lines and no #[test] added); land a regression test for the surviving P0/P1 findings, then call council_submit{{stage:\"start_fix_round\"}} again"
         ))))
     }
 
     /// The text of `.council-diff/CHECK_RESULTS.txt`: one line per check or proof the
     /// verification ledger records on `head_sha` (kind, `pass` or `fail`, summary; a full
-    /// `run_check` is the kind `full check`), with no member names and no `.swarm` paths. `None`
-    /// when the ledger records nothing on `head_sha`.
+    /// `run_check` is the kind `full check`), with no member names, host paths, or `.swarm` paths.
+    /// `None` when the ledger records nothing on `head_sha`.
     pub fn council_check_results(&self, head_sha: &str) -> Option<String> {
         use crate::core::completion::ProofKind;
 
@@ -372,6 +401,7 @@ impl SwarmBroker {
             .list_members()
             .map(|ms| ms.into_iter().map(|m| m.name.as_str().to_owned()).collect())
             .unwrap_or_default();
+        let host_paths = self.host_redaction_paths();
         let lines: Vec<String> = ledger
             .proofs
             .iter()
@@ -391,12 +421,35 @@ impl SwarmBroker {
                     ProofKind::Benchmark => "benchmark",
                 };
                 let verdict = if p.passed { "pass" } else { "fail" };
-                let summary = redact_check_summary(&p.summary, &names);
+                let summary = redact_check_summary(&p.summary, &names, &host_paths);
                 format!("- {kind}: {verdict} - {summary}")
             })
             .collect();
         (!lines.is_empty())
             .then(|| format!("Checks recorded on {head_sha}:\n{}\n", lines.join("\n")))
+    }
+
+    fn host_redaction_paths(&self) -> Vec<(String, &'static str)> {
+        let mut pairs: Vec<(String, &'static str)> = Vec::new();
+        for (path, label) in [
+            (self.run_dir().to_path_buf(), "[run-dir]"),
+            (self.repo_root().to_path_buf(), "[repo]"),
+        ] {
+            let raw = path.to_string_lossy().into_owned();
+            if raw.len() > 1 {
+                pairs.push((raw, label));
+            }
+            if let Ok(canon) = crate::adapters::platform::canonicalize(&path) {
+                let canon_str = canon.to_string_lossy().into_owned();
+                if canon_str.len() > 1 {
+                    pairs.push((canon_str, label));
+                }
+            }
+        }
+        // Longer prefixes first so a run_dir nested under repo_root maps to `[run-dir]`.
+        pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        pairs.dedup_by(|a, b| a.0 == b.0);
+        pairs
     }
 
     /// Posts the `#main` message that moves the council on after `payload` was applied and
@@ -410,7 +463,8 @@ impl SwarmBroker {
     /// 2. A `trace_audit` that needs Stage 3: one post per judge in `appeal_targets`, addressing
     ///    only that judge, holding only its findings' ids and anonymized appeal bullets (`file`,
     ///    `line`, `citation`, `rationale`) and the `council_submit{stage:"appeal", ...}` call.
-    ///    Never the auditor's own rationale or anything else from the board.
+    ///    Never the auditor's own rationale or anything else from the board. When a `trace_audit`
+    ///    needs no Stage 3 appeals, posts the gate outcome addressing `@coordinator`.
     /// 3. The `appeal` that completes Stage 3, and the `fix_verify` that completes a fix round:
     ///    one post addressing `@coordinator` with the gate decision tag (`allow_done`,
     ///    `trigger_remediation`, `escalate_to_owner` or `blocked_hard_gates`) and the next step.
@@ -429,10 +483,15 @@ impl SwarmBroker {
             {
                 self.stage1_complete_post(state).map(|p| vec![p])
             }
-            CouncilSubmitPayload::TraceAudit(audit) => Ok(appeal_posts(
-                &audit.entries,
-                response.get("outcome").cloned(),
-            )),
+            CouncilSubmitPayload::TraceAudit(audit) => {
+                let appeals = appeal_posts(&audit.entries, response.get("outcome").cloned());
+                if appeals.is_empty() {
+                    self.gate_outcome_post("Stage 2 trace audit is complete")
+                        .map(|p| vec![p])
+                } else {
+                    Ok(appeals)
+                }
+            }
             CouncilSubmitPayload::Appeal(_)
                 if !matches!(state.awaiting(), CouncilAwaiting::Appeals(_)) =>
             {
@@ -567,9 +626,16 @@ fn at_list(names: &[String]) -> String {
         .join(" ")
 }
 
-/// A ledger summary with member names and `.swarm` paths replaced, for blind judges.
-fn redact_check_summary(summary: &str, member_names: &[String]) -> String {
+/// A ledger summary with host paths, member names, and `.swarm` paths replaced, for blind judges.
+fn redact_check_summary(
+    summary: &str,
+    member_names: &[String],
+    host_paths: &[(String, &str)],
+) -> String {
     let mut out = summary.replace(['\n', '\r'], " ");
+    for (path, label) in host_paths {
+        out = replace_ignore_ascii_case(&out, path, label);
+    }
     for name in member_names {
         out = replace_ignore_ascii_case(&out, name, "[member]");
     }

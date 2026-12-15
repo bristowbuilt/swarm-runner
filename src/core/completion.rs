@@ -24,9 +24,9 @@ pub fn evaluate_completion_gate(ctx: &CompletionGateContext<'_>) -> CompletionGa
 
 /// What `@coordinator` can do about a blocking council decision; an override reason is not one.
 const COUNCIL_REMEDIATION_HINT: &str = "override_gate_reason does not pass the council gate. Next: \
-council_submit{stage:\"start\"} to (re)start the council on the current HEAD, \
-council_submit{stage:\"start_fix_round\"} after landing a fix for surviving P0/P1 findings, \
-council_submit{stage:\"downgrade\"} with a reason to fall back to a single reviewer, or escalate \
+council_submit{stage:\"start\"} to start the council (or restart after HEAD advances), \
+council_submit{stage:\"start_fix_round\"} after landing a fix with a regression test for surviving P0/P1 findings, \
+council_submit{stage:\"downgrade\"} with owner approval to fall back to a single reviewer, or escalate \
 the surviving P0/P1 findings to the owner.";
 
 /// Adds the council's check and, for a blocking decision, its blocker.
@@ -313,6 +313,7 @@ pub fn parse_spec_test_summary(output: &str) -> Option<SpecTestSummary> {
         })
     })
     .or_else(|| last(&pytest_summary))
+    .or_else(|| last(&swift_testing_summary))
     .or_else(|| last(&swift_summary))
 }
 
@@ -362,6 +363,51 @@ fn pytest_summary(line: &str) -> Option<SpecTestSummary> {
         return None;
     }
     tally(&pairs, "pytest")
+}
+
+/// Swift Testing's `✘ Test run with 3 tests in 1 suite failed after 0.002 seconds with 1 issue.`
+/// (or `✔ Test run with 3 tests in 1 suite passed after ...`). Checked before `XCTest`'s
+/// `Executed 0 tests, with 0 failures` fallback so pure Swift Testing packages never appear
+/// runnable with 0 tests.
+fn swift_testing_summary(line: &str) -> Option<SpecTestSummary> {
+    let (_, rest) = line.split_once("Test run with ")?;
+    let mut words = rest.split_whitespace();
+    let total: u32 = words.next()?.parse().ok()?;
+    let unit = words.next()?;
+    if unit != "test" && unit != "tests" {
+        return None;
+    }
+    if rest.contains(" passed") {
+        return Some(SpecTestSummary {
+            passed: total,
+            failed: 0,
+            ignored: 0,
+            framework: "swift".to_owned(),
+        });
+    }
+    if !rest.contains(" failed") {
+        return None;
+    }
+    let issues = rest
+        .rsplit_once(" with ")
+        .and_then(|(_, tail)| {
+            let mut w = tail.split_whitespace();
+            let n: u32 = w.next()?.parse().ok()?;
+            let kind = w.next()?.trim_end_matches('.');
+            (kind == "issue" || kind == "issues").then_some(n)
+        })
+        .unwrap_or(1);
+    let failed = if total > 0 {
+        issues.min(total).max(1)
+    } else {
+        issues.max(1)
+    };
+    Some(SpecTestSummary {
+        passed: total.saturating_sub(failed),
+        failed,
+        ignored: 0,
+        framework: "swift".to_owned(),
+    })
 }
 
 /// `XCTest`'s `Executed 5 tests, with 2 failures (0 unexpected) in ...`.

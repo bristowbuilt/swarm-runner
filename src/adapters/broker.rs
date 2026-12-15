@@ -2132,7 +2132,9 @@ impl SwarmBroker {
 
     /// Refuses the lock when a file changed between the run's base (else `commit`'s parent) and
     /// `commit` breaks a `[boundaries]` rule. Contents are read at `commit` from `git_dir`, the
-    /// spec author's workspace, so a worktree's own commits are seen.
+    /// spec author's workspace, so a worktree's own commits are seen. Intra-layer checks evaluate
+    /// full touched layers at `commit` vs `base` so cycles involving untouched siblings are caught
+    /// without blaming pre-existing cycles on the spec.
     fn check_lock_boundaries(
         &self,
         actor: &MemberName,
@@ -2160,11 +2162,59 @@ impl SwarmBroker {
                 })
             })
             .partition(|f| f.path.ends_with("Cargo.toml") || f.path.ends_with("package.json"));
+
+        let affected_layers: std::collections::HashSet<&str> = touched
+            .iter()
+            .filter_map(|path| {
+                crate::core::checks::classify_layer(&rules.layers, path)
+                    .map(|layer| layer.name.as_str())
+            })
+            .collect();
+        let new_intra_findings = if affected_layers.is_empty() {
+            Vec::new()
+        } else {
+            let load_layer_sources = |rev: &str, paths: &[String]| -> Vec<SourceFile> {
+                paths
+                    .iter()
+                    .filter(|path| {
+                        crate::core::checks::classify_layer(&rules.layers, path)
+                            .is_some_and(|layer| affected_layers.contains(layer.name.as_str()))
+                    })
+                    .filter_map(|path| {
+                        git::read_file_at_rev(git_dir, rev, path).map(|content| SourceFile {
+                            path: path.clone(),
+                            content,
+                        })
+                    })
+                    .collect()
+            };
+            let commit_paths = git::list_files_at_rev(git_dir, commit)?;
+            let commit_layer_sources = load_layer_sources(commit, &commit_paths);
+            let commit_intra = check_intra_layer_modules(rules, &commit_layer_sources);
+            if commit_intra.is_empty() {
+                Vec::new()
+            } else {
+                let base_paths = git::list_files_at_rev(git_dir, &base).unwrap_or_default();
+                let base_layer_sources = load_layer_sources(&base, &base_paths);
+                let base_existing: std::collections::HashSet<(
+                    crate::core::checks::FindingKind,
+                    String,
+                )> = check_intra_layer_modules(rules, &base_layer_sources)
+                    .into_iter()
+                    .map(|f| (f.kind, f.message))
+                    .collect();
+                commit_intra
+                    .into_iter()
+                    .filter(|f| !base_existing.contains(&(f.kind, f.message.clone())))
+                    .collect()
+            }
+        };
+
         let findings: Vec<String> = check_layer_boundaries(rules, &sources)
             .into_iter()
-            .chain(check_intra_layer_modules(rules, &sources))
             .chain(check_manifest_purity(rules, &manifests))
             .filter(|f| touched.contains(&f.path))
+            .chain(new_intra_findings)
             .map(|f| format!("- {}:{}: {}", f.path, f.line, f.message))
             .collect();
         if findings.is_empty() {

@@ -118,10 +118,16 @@ fn handle_verify_status(broker: &SwarmBroker, args: &Value) -> Result<Value, Str
     );
 
     let (proofs_json, omitted_count) = if include_history {
-        (
-            serde_json::to_value(&ledger.proofs).map_err(|e| e.to_string())?,
-            0usize,
-        )
+        let proofs = ledger
+            .proofs
+            .iter()
+            .map(|p| {
+                let mut val = serde_json::to_value(p).map_err(|e| e.to_string())?;
+                attach_signoff_findings(p, &mut val, &ledger)?;
+                Ok(val)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        (Value::Array(proofs), 0usize)
     } else {
         let head_proofs: Vec<Value> = ledger
             .proofs
@@ -131,8 +137,12 @@ fn handle_verify_status(broker: &SwarmBroker, args: &Value) -> Result<Value, Str
                     .as_deref()
                     .is_none_or(|sha| p.commit_sha.as_deref() == Some(sha))
             })
-            .map(compact_proof_summary)
-            .collect();
+            .map(|p| {
+                let mut val = compact_proof_summary(p);
+                attach_signoff_findings(p, &mut val, &ledger)?;
+                Ok(val)
+            })
+            .collect::<Result<Vec<_>, String>>()?;
         let omitted = ledger.proofs.len().saturating_sub(head_proofs.len());
         (Value::Array(head_proofs), omitted)
     };
@@ -170,6 +180,29 @@ fn compact_proof_summary(proof: &crate::core::completion::ProofRecord) -> Value 
         "summary": proof.summary,
         "recorded_at_utc": proof.recorded_at_utc,
     })
+}
+
+fn attach_signoff_findings(
+    proof: &crate::core::completion::ProofRecord,
+    obj: &mut Value,
+    ledger: &crate::core::completion::VerificationLedger,
+) -> Result<(), String> {
+    if proof.kind != crate::core::completion::ProofKind::ReviewSignOff {
+        return Ok(());
+    }
+    if let Some(sf) = ledger
+        .signoff_findings
+        .iter()
+        .find(|f| f.runner == proof.runner && f.recorded_at_utc == proof.recorded_at_utc)
+        && !sf.findings.is_empty()
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert(
+            "findings".to_owned(),
+            serde_json::to_value(&sf.findings).map_err(|e| e.to_string())?,
+        );
+    }
+    Ok(())
 }
 
 pub(super) fn verify_tool_descriptor() -> Value {
