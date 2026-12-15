@@ -403,6 +403,7 @@ async fn maybe_auto_continue(
         return None;
     }
     *consecutive = consecutive.saturating_add(1);
+    let _ = ctx.broker.increment_premature_parks();
     eprintln!(
         "[worker @{} ({})] auto-continuing after premature park ({reason:?}, attempt {}/{max_auto_continues})",
         ctx.name,

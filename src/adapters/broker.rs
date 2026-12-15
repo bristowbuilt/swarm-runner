@@ -20,6 +20,11 @@ use crate::core::board::{BoardPost, MemberRecord, should_wake_member};
 use crate::core::completion::is_independent_qa_role;
 use crate::core::error::CoreError;
 use crate::core::escalation::{EscalationCategory, WORKTREE_FALLBACK_MARKER};
+use crate::core::eval::{
+    FINISHED_AT_UTC_META_KEY, PREMATURE_PARKS_META_KEY, RUN_OUTCOME_META_KEY,
+    SPEC_REVISIONS_META_KEY, STARTED_AT_UTC_META_KEY, SWARM_RUNNER_VERSION_META_KEY,
+    validate_run_outcome,
+};
 use crate::core::pdd::{
     InvariantSignOff, PddSpec, SignOffMode, authorize_unlocked_spec_mutation,
     validate_role_separation,
@@ -250,6 +255,7 @@ impl SwarmBroker {
         if store.get_meta("proof_tier")?.is_none() {
             store.set_proof_tier(project_config.project.proof_tier)?;
         }
+        stamp_initial_telemetry_meta(&store)?;
 
         let coord_name = MemberName::coordinator();
         let coord_token = if store.get_member(&coord_name)?.is_none() {
@@ -332,6 +338,7 @@ impl SwarmBroker {
         let project_config = load_or_detect_project_config(&repo_root).unwrap_or_default();
         let packs = PacksLoader::default_from_env_or_cwd();
         store.set_proof_tier(project_config.project.proof_tier)?;
+        stamp_initial_telemetry_meta(&store)?;
         if let Ok(head) = git::head_sha(&repo_root) {
             store.set_meta("base_sha", &head)?;
         }
@@ -436,18 +443,30 @@ impl SwarmBroker {
 
     /// Stamps `meta["finished_at_utc"]` and `meta["run_outcome"]` (`completed`, `interrupted`,
     /// `stopped`, or `failed`) when the swarm run terminates.
-    pub fn record_run_finished(&self, _outcome: &str) -> Result<(), BrokerError> {
-        Err(BrokerError::Core(CoreError::InvalidConfig(
-            "record_run_finished outline pending implementation".to_owned(),
-        )))
+    pub fn record_run_finished(&self, outcome: &str) -> Result<(), BrokerError> {
+        let canonical = validate_run_outcome(outcome)?;
+        let finished_at = Utc::now().to_rfc3339();
+        let guard = self.lock_store()?;
+        guard.atomically(|store| {
+            store.set_meta(RUN_OUTCOME_META_KEY, canonical)?;
+            store.set_meta(FINISHED_AT_UTC_META_KEY, &finished_at)?;
+            Ok(())
+        })
     }
 
     /// Increments the integer `meta["premature_parks"]` counter in `run.db` and returns the
     /// updated total.
     pub fn increment_premature_parks(&self) -> Result<u64, BrokerError> {
-        Err(BrokerError::Core(CoreError::InvalidConfig(
-            "increment_premature_parks outline pending implementation".to_owned(),
-        )))
+        let guard = self.lock_store()?;
+        guard.atomically(|store| {
+            let current = store
+                .get_meta(PREMATURE_PARKS_META_KEY)?
+                .and_then(|raw| raw.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let next = current.saturating_add(1);
+            store.set_meta(PREMATURE_PARKS_META_KEY, &next.to_string())?;
+            Ok(next)
+        })
     }
 
     /// Returns commits in `base..head` that are not covered by any standing independent approval
@@ -1740,6 +1759,7 @@ impl SwarmBroker {
             }
             let actor_role = store.get_member(author)?.map(|m| m.role);
             let existing = store.get_pdd_spec(&spec_id)?;
+            let is_in_place_revision = existing.is_some();
             if let Some(prev) = &existing {
                 authorize_unlocked_spec_mutation(prev, author, actor_role, "revise_spec")?;
             }
@@ -1778,6 +1798,16 @@ impl SwarmBroker {
             store.save_pdd_spec(&spec)?;
             for old_id in &to_remove {
                 store.delete_pdd_spec(old_id)?;
+            }
+            if is_in_place_revision {
+                let mut revisions: BTreeMap<String, u64> = store
+                    .get_meta(SPEC_REVISIONS_META_KEY)?
+                    .and_then(|raw| serde_json::from_str(&raw).ok())
+                    .unwrap_or_default();
+                let count = revisions.entry(spec.spec_id.clone()).or_insert(0);
+                *count = count.saturating_add(1);
+                let encoded = serde_json::to_string(&revisions).map_err(StoreError::from)?;
+                store.set_meta(SPEC_REVISIONS_META_KEY, &encoded)?;
             }
             Ok(spec)
         })?;
@@ -2086,6 +2116,24 @@ fn lockable_pdd_spec(
         }));
     }
     Ok(spec)
+}
+
+fn stamp_initial_telemetry_meta(store: &BoardStore) -> Result<(), StoreError> {
+    store.atomically(|s| {
+        if s.get_meta(SWARM_RUNNER_VERSION_META_KEY)?.is_none() {
+            s.set_meta(SWARM_RUNNER_VERSION_META_KEY, env!("CARGO_PKG_VERSION"))?;
+        }
+        if s.get_meta(STARTED_AT_UTC_META_KEY)?.is_none() {
+            s.set_meta(STARTED_AT_UTC_META_KEY, &Utc::now().to_rfc3339())?;
+        }
+        if s.get_meta(PREMATURE_PARKS_META_KEY)?.is_none() {
+            s.set_meta(PREMATURE_PARKS_META_KEY, "0")?;
+        }
+        if s.get_meta(SPEC_REVISIONS_META_KEY)?.is_none() {
+            s.set_meta(SPEC_REVISIONS_META_KEY, "{}")?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

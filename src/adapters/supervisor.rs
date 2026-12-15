@@ -306,7 +306,7 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
 
         let watchdog_handle = broker.spawn_stall_watchdog(opts.watchdog_interval);
 
-        let (final_post, spawn_paused) = self
+        let (final_post, spawn_paused, outcome) = self
             .drive_event_loop(
                 &broker,
                 &mut events,
@@ -334,6 +334,8 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
         }
         watchdog_handle.abort();
         self.executor.shutdown_run(broker.run_dir()).await;
+
+        let _ = broker.record_run_finished(outcome);
 
         let cleanup_notice = final_post
             .as_ref()
@@ -470,18 +472,22 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
         spawn_guard: &Arc<SpawnGuard>,
         mut pause_rx: watch::Receiver<Option<SpawnFailureSnapshot>>,
         listen_ctrl_c: bool,
-    ) -> (Option<BoardPost>, Option<SpawnFailureSnapshot>) {
+    ) -> (
+        Option<BoardPost>,
+        Option<SpawnFailureSnapshot>,
+        &'static str,
+    ) {
         loop {
             if let Some(snap) = pause_rx.borrow().clone() {
-                return (None, Some(snap));
+                return (None, Some(snap), "interrupted");
             }
             if *external_shutdown_rx.borrow() {
-                return (None, None);
+                return (None, None, "stopped");
             }
             tokio::select! {
                 _ = tokio::signal::ctrl_c(), if listen_ctrl_c => {
                     eprintln!("[swarm-runner] received Ctrl-C, shutting down workers cleanly...");
-                    return (None, None);
+                    return (None, None, "interrupted");
                 }
                 changed = pause_rx.changed() => {
                     if let Some(snap) = pause_rx.borrow().clone() {
@@ -489,15 +495,15 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
                             "[swarm-runner] paused run after {} consecutive spawn failures ({}): {}",
                             snap.failures, snap.program_path, snap.error
                         );
-                        return (None, Some(snap));
+                        return (None, Some(snap), "interrupted");
                     }
                     if changed.is_err() {
-                        return (None, None);
+                        return (None, None, "interrupted");
                     }
                 }
                 changed = external_shutdown_rx.changed() => {
                     if changed.is_err() || *external_shutdown_rx.borrow() {
-                        return (None, None);
+                        return (None, None, "stopped");
                     }
                 }
                 ev = events.recv() => {
@@ -529,7 +535,7 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
                                 first_line_preview(&post.text, 140)
                             );
                             if is_terminal_coordinator_done(&post) {
-                                return (Some(post), None);
+                                return (Some(post), None, "completed");
                             }
                         }
                         Ok(BrokerEvent::ModelSwitched { name, model }) => {
@@ -539,7 +545,9 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                             tracing::warn!(skipped = n, "supervisor event stream lagged");
                         }
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return (None, None),
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            return (None, None, "interrupted");
+                        }
                     }
                 }
             }

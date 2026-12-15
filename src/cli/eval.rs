@@ -3,6 +3,13 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use chrono::Utc;
+
+use crate::adapters::eval::scan_repo_eval_snapshots_with_warnings;
+use crate::core::eval::{
+    EvalReportOptions, build_eval_report, format_eval_report_table, normalize_workflow_mode_filter,
+};
+
 /// Command-line arguments for `swarm-runner eval`.
 #[derive(Debug, Clone, clap::Args)]
 pub struct EvalArgs {
@@ -27,7 +34,50 @@ pub struct EvalArgs {
 }
 
 /// Entry point for `swarm-runner eval`.
-pub fn cmd_eval(_args: &EvalArgs) -> ExitCode {
-    eprintln!("error: eval CLI outline pending implementation");
-    ExitCode::from(2)
+pub fn cmd_eval(args: &EvalArgs) -> ExitCode {
+    let workflow_mode = match args.workflow_mode.as_deref() {
+        Some(raw) => match normalize_workflow_mode_filter(raw) {
+            Ok(norm) => Some(norm.to_owned()),
+            Err(err) => {
+                eprintln!("error: {err}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+
+    let (snapshots, warnings) = match scan_repo_eval_snapshots_with_warnings(&args.target) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    for warning in &warnings {
+        eprintln!("warning: {warning}");
+    }
+
+    let options = EvalReportOptions {
+        by_version: args.by_version,
+        workflow_mode,
+        since_days: args.since_days,
+        last: args.last,
+        now_utc: args.since_days.map(|_| Utc::now().to_rfc3339()),
+    };
+    let report = build_eval_report(&snapshots, options);
+
+    if args.json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(encoded) => println!("{encoded}"),
+            Err(err) => {
+                eprintln!("error: failed to serialize eval report: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else {
+        print!("{}", format_eval_report_table(&report));
+    }
+
+    ExitCode::SUCCESS
 }

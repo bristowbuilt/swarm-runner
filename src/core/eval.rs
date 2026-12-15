@@ -6,6 +6,10 @@
 //! Guiding truthfulness invariant: unrecorded or un-run gates MUST remain `None` (`null` in JSON)
 //! and MUST NEVER be coerced to `0` or `0.0` when computing cohort medians/p90s or rendering tables.
 
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::core::error::CoreError;
@@ -27,24 +31,42 @@ pub const PREMATURE_PARKS_META_KEY: &str = "premature_parks";
 pub const VALID_RUN_OUTCOMES: [&str; 4] = ["completed", "interrupted", "stopped", "failed"];
 
 /// Validates and canonicalizes a terminal run outcome (`completed`, `interrupted`, `stopped`, `failed`).
-pub fn validate_run_outcome(_raw: &str) -> Result<&'static str, CoreError> {
-    Err(CoreError::InvalidConfig(
-        "validate_run_outcome outline pending implementation".to_owned(),
-    ))
+pub fn validate_run_outcome(raw: &str) -> Result<&'static str, CoreError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "completed" => Ok("completed"),
+        "interrupted" => Ok("interrupted"),
+        "stopped" => Ok("stopped"),
+        "failed" => Ok("failed"),
+        _ => Err(CoreError::InvalidConfig(format!(
+            "invalid run outcome '{raw}'; expected one of: {}",
+            VALID_RUN_OUTCOMES.join(", ")
+        ))),
+    }
 }
 
 /// Validates and normalizes a `--workflow-mode` CLI filter (`standard`, `quick_fix`, `design_iteration`,
 /// accepting hyphen aliases `quick-fix` and `design-iteration`).
-pub fn normalize_workflow_mode_filter(_raw: &str) -> Result<&'static str, CoreError> {
-    Err(CoreError::InvalidConfig(
-        "normalize_workflow_mode_filter outline pending implementation".to_owned(),
-    ))
+pub fn normalize_workflow_mode_filter(raw: &str) -> Result<&'static str, CoreError> {
+    match raw.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+        "standard" => Ok("standard"),
+        "quick_fix" => Ok("quick_fix"),
+        "design_iteration" => Ok("design_iteration"),
+        _ => Err(CoreError::InvalidConfig(format!(
+            "invalid workflow mode '{raw}'; expected one of: standard, quick_fix, design_iteration"
+        ))),
+    }
 }
 
 /// Returns `true` when `spec_id` represents a `-v2` (or higher `-v<N>` with `N >= 2`) descendant
 /// repin spec identifier (e.g. `pdd_auth-v2`, `pdd_auth-v3`), and `false` otherwise.
-pub fn is_spec_repin_id(_spec_id: &str) -> bool {
-    false
+pub fn is_spec_repin_id(spec_id: &str) -> bool {
+    let Some((prefix, suffix)) = spec_id.rsplit_once("-v") else {
+        return false;
+    };
+    if prefix.is_empty() || suffix.is_empty() || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    suffix.parse::<u64>().is_ok_and(|n| n >= 2)
 }
 
 /// Deterministic median/p90 summary over recorded (non-`None`, finite) metric observations.
@@ -140,33 +162,389 @@ pub struct EvalReport {
     pub runs: Vec<RunEvalSnapshot>,
 }
 
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "telemetry counts and durations converted to f64 for quantile aggregation"
+)]
+const fn usize_to_f64(value: usize) -> f64 {
+    value as f64
+}
+
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "telemetry counts and durations converted to f64 for quantile aggregation"
+)]
+const fn u64_to_f64(value: u64) -> f64 {
+    value as f64
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "value is clamped non-negative and bounded by slice length minus one before casting"
+)]
+fn clamped_index(pos: f64, max_idx: usize) -> usize {
+    if pos <= 0.0 {
+        0
+    } else {
+        (pos as usize).min(max_idx)
+    }
+}
+
 /// Pure, deterministic linear-interpolation quantile helper (`q` clamped to `[0.0, 1.0]`).
 /// Ignores non-finite values and returns `None` if no finite values are present.
-pub fn quantile(_values: &[f64], _q: f64) -> Option<f64> {
-    None
+pub fn quantile(values: &[f64], q: f64) -> Option<f64> {
+    if q.is_nan() {
+        return None;
+    }
+    let mut sorted: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if sorted.is_empty() {
+        return None;
+    }
+    sorted.sort_by(f64::total_cmp);
+    if sorted.len() == 1 {
+        return Some(sorted[0]);
+    }
+    let q = q.clamp(0.0, 1.0);
+    let max_idx = sorted.len() - 1;
+    let pos = q * usize_to_f64(max_idx);
+    let lo = clamped_index(pos.floor(), max_idx);
+    let hi = clamped_index(pos.ceil(), max_idx);
+    if lo == hi {
+        return Some(sorted[lo]);
+    }
+    let frac = pos - usize_to_f64(lo);
+    let interp = sorted[lo] + frac * (sorted[hi] - sorted[lo]);
+    Some(interp.clamp(sorted[lo], sorted[hi]))
 }
 
 /// Computes median and p90 over `Option<f64>` observations, strictly omitting `None` and non-finite
 /// values so unrecorded runs NEVER pull medians toward `0.0`.
-pub fn summarize_optional_f64(_values: &[Option<f64>]) -> Option<MetricStats> {
-    None
+pub fn summarize_optional_f64(values: &[Option<f64>]) -> Option<MetricStats> {
+    let finite: Vec<f64> = values
+        .iter()
+        .copied()
+        .flatten()
+        .filter(|v| v.is_finite())
+        .collect();
+    if finite.is_empty() {
+        return None;
+    }
+    let median = quantile(&finite, 0.5)?;
+    let p90 = quantile(&finite, 0.9)?;
+    Some(MetricStats {
+        count: finite.len(),
+        median,
+        p90,
+    })
 }
 
 /// Filters `snapshots` according to `options`, groups into deterministic cohorts (by
 /// `swarm_runner_version` with `"unknown"` fallback when `options.by_version` is true, or a single
 /// `"all"` cohort otherwise), and computes median/p90 summaries without fabricating zeros for `None`.
-pub fn build_eval_report(_snapshots: &[RunEvalSnapshot], options: EvalReportOptions) -> EvalReport {
+pub fn build_eval_report(snapshots: &[RunEvalSnapshot], options: EvalReportOptions) -> EvalReport {
+    let total_scanned = snapshots.len();
+
+    let mode_filter = match options.workflow_mode.as_deref() {
+        Some(raw) => match normalize_workflow_mode_filter(raw) {
+            Ok(norm) => Some(norm),
+            Err(_) => {
+                return EvalReport {
+                    total_scanned,
+                    total_matched: 0,
+                    options,
+                    cohorts: Vec::new(),
+                    runs: Vec::new(),
+                };
+            }
+        },
+        None => None,
+    };
+
+    let cutoff = options.since_days.map(|days| {
+        let reference = options
+            .now_utc
+            .as_deref()
+            .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+            .map_or_else(Utc::now, |dt| dt.with_timezone(&Utc));
+        let clamped_days = i64::try_from(days.min(365_000)).unwrap_or(365_000);
+        reference - Duration::days(clamped_days)
+    });
+
+    let mut matched: Vec<RunEvalSnapshot> = snapshots
+        .iter()
+        .filter(|snap| {
+            if let Some(expected_mode) = mode_filter {
+                let actual = normalize_workflow_mode_filter(&snap.workflow_mode).ok();
+                if actual != Some(expected_mode) {
+                    return false;
+                }
+            }
+            if let Some(cutoff_dt) = cutoff {
+                let started_ok = snap
+                    .started_at_utc
+                    .as_deref()
+                    .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+                    .is_some_and(|dt| dt.with_timezone(&Utc) >= cutoff_dt);
+                if !started_ok {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
+
+    matched.sort_by(|a, b| {
+        let ta = snapshot_sort_timestamp(a);
+        let tb = snapshot_sort_timestamp(b);
+        tb.cmp(&ta).then_with(|| b.run_id.cmp(&a.run_id))
+    });
+
+    if let Some(limit) = options.last {
+        matched.truncate(limit);
+    }
+
+    let cohorts = if matched.is_empty() {
+        Vec::new()
+    } else if !options.by_version {
+        let refs: Vec<&RunEvalSnapshot> = matched.iter().collect();
+        vec![summarize_cohort("all".to_owned(), &refs)]
+    } else {
+        let mut buckets: BTreeMap<CohortSortKey, (String, Vec<&RunEvalSnapshot>)> = BTreeMap::new();
+        for snap in &matched {
+            let label = version_cohort_label(snap);
+            let key = CohortSortKey::from_label(label);
+            buckets
+                .entry(key)
+                .or_insert_with(|| (label.to_owned(), Vec::new()))
+                .1
+                .push(snap);
+        }
+        buckets
+            .into_values()
+            .map(|(label, bucket)| summarize_cohort(label, &bucket))
+            .collect()
+    };
+
     EvalReport {
-        total_scanned: 0,
-        total_matched: 0,
+        total_scanned,
+        total_matched: matched.len(),
         options,
-        cohorts: Vec::new(),
-        runs: Vec::new(),
+        cohorts,
+        runs: matched,
     }
 }
 
 /// Formats an [`EvalReport`] as a deterministic Markdown/CLI summary table, rendering `None`
 /// metrics as `"-"` (never fabricating `0.0`).
-pub fn format_eval_report_table(_report: &EvalReport) -> String {
-    String::new()
+pub fn format_eval_report_table(report: &EvalReport) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Swarm Eval Summary (matched {}/{} runs)",
+        report.total_matched, report.total_scanned
+    );
+    if report.cohorts.is_empty() {
+        out.push_str("No matching swarm runs found.\n");
+        return out;
+    }
+
+    out.push_str(
+        "| Cohort | N | Done | Wall s (med/p90) | Posts/Tkt (med/p90) | SpecC (med/p90) | Council (med/p90) | SpecRev (med/p90) | Repins | Rej | Overrides | Parks (med/p90) | Nudges | Escal (med/p90) | Jev ms (med/p90) | PR Fix (med/p90) |\n",
+    );
+    out.push_str(
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
+    );
+
+    for c in &report.cohorts {
+        let done = c.completion_rate.map_or_else(
+            || "-".to_owned(),
+            |rate| format!("{}/{} ({:.0}%)", c.completed_count, c.n, rate * 100.0),
+        );
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            c.cohort,
+            c.n,
+            done,
+            format_metric_stats(c.wall_clock_secs, 0),
+            format_metric_stats(c.posts_per_ticket, 1),
+            format_metric_stats(c.spec_council_mean, 1),
+            format_metric_stats(c.council_panel_mean, 1),
+            format_metric_stats(c.spec_revisions_total, 1),
+            c.spec_v2_repins_total,
+            c.builder_rejections_total,
+            c.gate_override_count,
+            format_metric_stats(c.premature_parks, 1),
+            c.stall_nudges_total,
+            format_metric_stats(c.human_escalations, 1),
+            format_metric_stats(c.jev_avg_latency_ms, 0),
+            format_metric_stats(c.pr_fix_rounds, 1),
+        );
+    }
+
+    out
+}
+
+fn format_metric_stats(stats: Option<MetricStats>, decimals: usize) -> String {
+    match stats {
+        None => "-".to_owned(),
+        Some(s) => format!("{:.prec$}/{:.prec$}", s.median, s.p90, prec = decimals),
+    }
+}
+
+fn snapshot_sort_timestamp(snap: &RunEvalSnapshot) -> Option<DateTime<Utc>> {
+    snap.started_at_utc
+        .as_deref()
+        .or(snap.finished_at_utc.as_deref())
+        .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+        .map(|dt| dt.with_timezone(&Utc))
+}
+
+fn version_cohort_label(snap: &RunEvalSnapshot) -> &str {
+    snap.swarm_runner_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CohortSortKey {
+    bucket_rank: u8,
+    semver: Option<(u64, u64, u64, String)>,
+    label: String,
+}
+
+impl CohortSortKey {
+    fn from_label(label: &str) -> Self {
+        if label == "unknown" {
+            return Self {
+                bucket_rank: 2,
+                semver: None,
+                label: label.to_owned(),
+            };
+        }
+        if let Some(parsed) = parse_semver_key(label) {
+            Self {
+                bucket_rank: 0,
+                semver: Some(parsed),
+                label: label.to_owned(),
+            }
+        } else {
+            Self {
+                bucket_rank: 1,
+                semver: None,
+                label: label.to_owned(),
+            }
+        }
+    }
+}
+
+fn parse_semver_key(raw: &str) -> Option<(u64, u64, u64, String)> {
+    let trimmed = raw.strip_prefix('v').unwrap_or(raw);
+    let (core, rest) = match trimmed.split_once('-') {
+        Some((c, r)) => (c, r),
+        None => (trimmed, ""),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch, rest.to_owned()))
+}
+
+fn summarize_cohort(cohort: String, bucket: &[&RunEvalSnapshot]) -> EvalCohortSummary {
+    let n = bucket.len();
+    let completed_count = bucket.iter().filter(|s| s.outcome == "completed").count();
+    let completion_rate = (n > 0).then(|| {
+        let raw = usize_to_f64(completed_count) / usize_to_f64(n);
+        (raw * 10_000.0).round() / 10_000.0
+    });
+
+    let wall_clock_vals: Vec<Option<f64>> = bucket
+        .iter()
+        .map(|s| s.wall_clock_secs.map(u64_to_f64))
+        .collect();
+    let board_post_vals: Vec<Option<f64>> = bucket
+        .iter()
+        .map(|s| Some(u64_to_f64(s.total_board_posts)))
+        .collect();
+    let posts_per_ticket_vals: Vec<Option<f64>> =
+        bucket.iter().map(|s| Some(s.posts_per_ticket)).collect();
+    let spec_council_vals: Vec<Option<f64>> = bucket.iter().map(|s| s.spec_council_mean).collect();
+    let council_panel_vals: Vec<Option<f64>> =
+        bucket.iter().map(|s| s.council_panel_mean).collect();
+    let spec_rev_vals: Vec<Option<f64>> = bucket
+        .iter()
+        .map(|s| s.spec_revisions_total.map(u64_to_f64))
+        .collect();
+    let premature_park_vals: Vec<Option<f64>> = bucket
+        .iter()
+        .map(|s| s.premature_parks.map(u64_to_f64))
+        .collect();
+    let human_escalation_vals: Vec<Option<f64>> = bucket
+        .iter()
+        .map(|s| s.human_escalations.map(u64_to_f64))
+        .collect();
+    let jev_latency_vals: Vec<Option<f64>> = bucket.iter().map(|s| s.jev_avg_latency_ms).collect();
+    let pr_fix_vals: Vec<Option<f64>> = bucket
+        .iter()
+        .map(|s| s.pr_fix_rounds.map(u64_to_f64))
+        .collect();
+
+    EvalCohortSummary {
+        cohort,
+        n,
+        completed_count,
+        completion_rate,
+        wall_clock_secs: summarize_optional_f64(&wall_clock_vals),
+        total_board_posts: summarize_optional_f64(&board_post_vals),
+        posts_per_ticket: summarize_optional_f64(&posts_per_ticket_vals),
+        spec_council_mean: summarize_optional_f64(&spec_council_vals),
+        council_panel_mean: summarize_optional_f64(&council_panel_vals),
+        spec_revisions_total: summarize_optional_f64(&spec_rev_vals),
+        spec_v2_repins_total: bucket.iter().map(|s| s.spec_v2_repins).sum(),
+        builder_rejections_total: bucket.iter().map(|s| s.builder_rejections).sum(),
+        gate_override_count: bucket.iter().filter(|s| s.gate_override_used).count(),
+        premature_parks: summarize_optional_f64(&premature_park_vals),
+        stall_nudges_total: bucket.iter().map(|s| s.stall_nudges).sum(),
+        human_escalations: summarize_optional_f64(&human_escalation_vals),
+        jev_avg_latency_ms: summarize_optional_f64(&jev_latency_vals),
+        pr_fix_rounds: summarize_optional_f64(&pr_fix_vals),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quantile_handles_boundary_and_nan_q() {
+        assert_eq!(quantile(&[5.0, 15.0], f64::NAN), None);
+        assert_eq!(quantile(&[5.0, 15.0], -0.5), Some(5.0));
+        assert_eq!(quantile(&[5.0, 15.0], 1.5), Some(15.0));
+        assert_eq!(quantile(&[42.0], 0.9), Some(42.0));
+    }
+
+    #[test]
+    fn cohort_sort_orders_semver_numerically_with_unknown_last() {
+        let mut keys = [
+            CohortSortKey::from_label("unknown"),
+            CohortSortKey::from_label("0.2.10"),
+            CohortSortKey::from_label("0.2.2"),
+            CohortSortKey::from_label("0.2.9"),
+            CohortSortKey::from_label("custom-dev"),
+        ];
+        keys.sort();
+        let labels: Vec<&str> = keys.iter().map(|k| k.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            vec!["0.2.2", "0.2.9", "0.2.10", "custom-dev", "unknown"]
+        );
+    }
 }
