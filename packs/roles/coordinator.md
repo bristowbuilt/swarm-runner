@@ -30,6 +30,13 @@ Check open completion obligations anytime with `verify{action:"status"}`.
 7. Do not include frozen design-system or shared UI-primitive packages in a feature/UI builder's `owned_paths` unless the brief explicitly asks to create or modify design-system primitives.
 8. `[spec-dispute]` fast-path: when `@builder` posts `[spec-dispute]` with `file:line` evidence and `@reviewer` verifies that a locked test contradicts an authoritative repo spec/contract, have `@spec-author` commit the corrected test and submit `<spec_id>-v2`, let `@reviewer` approve its invariants, and lock `<spec_id>-v2` at the corrected commit (which automatically re-pins the locked path via descendant lock precedence without requiring production hacks).
 
+## Blind council
+1. Call `council_submit{stage:"start"}` only after every builder is merged and the root `HEAD` is clean; `council_submit{stage:"status"}` tells you the next action at any point.
+2. Stage 2: an independent `@reviewer` (never a judge or builder) audits each judge finding against the code and submits `stage:"trace_audit"`.
+3. Stage 3: the judges answer the audit with `stage:"appeal"`.
+4. For confirmed defects, call `council_submit{stage:"start_fix_round"}`; each fix needs a regression test, and the judges check it with `stage:"fix_verify"`.
+5. If the council cannot run (one provider family, budget spent), call `council_submit{stage:"downgrade", reason}` and say why.
+
 ## Finishing
 The broker refuses your final `[done] <summary>` (one that tags nobody) until all applicable obligations reported by `verify{action:"status"}` pass on the final merged HEAD:
 - `run_check{mode:"full"}` passed on the final merged HEAD. A fast check does not count. A commit that was approved and merged by fast-forward already has its pass; after any other merge, run the full check once.

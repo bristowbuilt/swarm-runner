@@ -1701,6 +1701,9 @@ fn inv_l2_3_c1_base_head_diff_and_hidden_grader_council_scoring() {
             file: p1_chat_file.clone(),
             line: Some(42),
             mechanism: "ChatStore::reopen_from_disk drops persisted has_more_older flag and hardcodes false".to_owned(),
+            trigger_scenario: Some("Reopen a chat that has older pages on disk".to_owned()),
+            root_cause: Some("reopen_from_disk hardcodes has_more_older = false".to_owned()),
+            suggested_fix: None,
             rule5_tag: Rule5Tag::None,
         },
         CouncilFinding {
@@ -1709,6 +1712,9 @@ fn inv_l2_3_c1_base_head_diff_and_hidden_grader_council_scoring() {
             file: p1_session_file.clone(),
             line: Some(78),
             mechanism: "SessionManager::sign_out leaves PhotoCache entries populated across logout".to_owned(),
+            trigger_scenario: Some("Sign out, then sign in as another user".to_owned()),
+            root_cause: Some("sign_out never clears PhotoCache".to_owned()),
+            suggested_fix: None,
             rule5_tag: Rule5Tag::None,
         },
     ]);

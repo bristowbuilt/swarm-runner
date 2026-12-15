@@ -9,7 +9,9 @@ use crate::adapters::git;
 use crate::adapters::visual_qa::resolve_visual_qa_out_dir;
 use crate::adapters::visual_qa_interactive::{InteractiveQaOptions, run_interactive_qa};
 use crate::core::check_mode::CheckMode;
-use crate::core::completion::{SafetyProof, is_independent_qa_role};
+use crate::core::completion::{
+    ReviewFinding, SafetyProof, is_independent_qa_role, signoff_advisory_warning,
+};
 use crate::core::qa::{ApiSmokeCheck, VisualQaStep};
 use crate::core::types::MemberName;
 use crate::core::visual_qa::VisualQaStatus;
@@ -113,9 +115,11 @@ pub(super) fn handle_pdd_record_signoff(
         Some(v) => serde_json::from_value(v.clone())
             .map_err(|e| format!("invalid 'safety_proofs': {e}"))?,
     };
+    let findings = review_findings_arg(args)?;
+    let warning = signoff_advisory_warning(approved, evidence, &findings);
     // An approval runs the full check on the signed worktree, which can take minutes.
     let (signoff, merge) = super::off_the_async_threads(|| {
-        broker.record_signoff_with_proofs(
+        broker.record_signoff_with_findings(
             actor,
             member.as_ref(),
             whole_run,
@@ -124,10 +128,14 @@ pub(super) fn handle_pdd_record_signoff(
             evidence,
             checks_run,
             safety_proofs,
+            findings,
         )
     })
     .map_err(|e| e.to_string())?;
     let mut out = serde_json::to_value(&signoff).map_err(|e| e.to_string())?;
+    if let Some(warning) = warning {
+        out["advisory_warning"] = json!(warning);
+    }
     // What the merge queue did with the builder just signed.
     let merge = merge.map(|report| {
         report
@@ -138,6 +146,38 @@ pub(super) fn handle_pdd_record_signoff(
     });
     out["merge"] = json!(merge);
     Ok(out)
+}
+
+/// The `findings` argument of `record_signoff`: absent or `null` is none; anything but a list of
+/// findings with a valid `severity` (`P0`/`P1`/`P2`, case-insensitive) and non-empty `file` and
+/// `issue` is refused.
+fn review_findings_arg(args: &Value) -> Result<Vec<ReviewFinding>, String> {
+    let mut findings: Vec<ReviewFinding> = match args.get("findings") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
+            format!("invalid 'findings': {e}; expected a list of {{severity, file, line?, issue, suggested_fix?, regression_test?}}")
+        })?,
+    };
+    for (i, f) in findings.iter_mut().enumerate() {
+        if f.severity.trim().is_empty() || f.file.trim().is_empty() || f.issue.trim().is_empty() {
+            return Err(format!(
+                "invalid 'findings': finding {i} needs a non-empty severity, file and issue"
+            ));
+        }
+        let normalized = match f.severity.trim().to_ascii_uppercase().as_str() {
+            "P0" => "P0",
+            "P1" => "P1",
+            "P2" => "P2",
+            _ => {
+                return Err(format!(
+                    "invalid 'findings': finding {i} has invalid severity {:?}; expected P0, P1 or P2",
+                    f.severity
+                ));
+            }
+        };
+        f.severity.replace_range(.., normalized);
+    }
+    Ok(findings)
 }
 
 pub(super) async fn handle_run_visual_qa(
@@ -358,7 +398,12 @@ fn format_check_outcome(raw: CheckJobOutcome) -> Result<Value, String> {
     {
         return Err(format!("run_check failed: `{}` {}", step.name, step.output));
     }
-    serde_json::to_value(report).map_err(|e| e.to_string())
+    let warnings = crate::core::checks::blast_radius_advisory_warnings(&report.blast_radius);
+    let mut out = serde_json::to_value(report).map_err(|e| e.to_string())?;
+    if !warnings.is_empty() {
+        out["advisory_warnings"] = json!(warnings);
+    }
+    Ok(out)
 }
 
 async fn await_check_job(

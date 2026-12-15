@@ -17,6 +17,9 @@ use crate::adapters::packs_loader::PacksLoader;
 use crate::adapters::providers::resolve_effective_models_config_blocking;
 use crate::adapters::store::{BoardStore, ChannelInfo, StoreError};
 use crate::core::board::{BoardPost, MemberRecord, should_wake_member};
+use crate::core::checks::{
+    SourceFile, check_intra_layer_modules, check_layer_boundaries, check_manifest_purity,
+};
 use crate::core::completion::is_independent_qa_role;
 use crate::core::error::CoreError;
 use crate::core::escalation::{EscalationCategory, WORKTREE_FALLBACK_MARKER};
@@ -207,6 +210,8 @@ pub struct SwarmBroker {
     batch_lifecycle_lock: Arc<Mutex<()>>,
     pub(crate) git_gate_cache: Arc<Mutex<GitGateCache>>,
     check_jobs: Arc<CheckJobRegistry>,
+    /// Providers the last probe found ready; `None` until a probe result is recorded.
+    known_healthy_providers: Arc<Mutex<Option<Vec<crate::core::providers::ProviderId>>>>,
     repo_root: PathBuf,
     run_dir: PathBuf,
     hub_home: Option<PathBuf>,
@@ -300,6 +305,7 @@ impl SwarmBroker {
                 batch_lifecycle_lock: Arc::new(Mutex::new(())),
                 git_gate_cache: Arc::new(Mutex::new(GitGateCache::default())),
                 check_jobs: Arc::new(CheckJobRegistry::new()),
+                known_healthy_providers: Arc::new(Mutex::new(None)),
                 repo_root,
                 run_dir,
                 hub_home: None,
@@ -381,6 +387,7 @@ impl SwarmBroker {
                 batch_lifecycle_lock: Arc::new(Mutex::new(())),
                 git_gate_cache: Arc::new(Mutex::new(GitGateCache::default())),
                 check_jobs: Arc::new(CheckJobRegistry::new()),
+                known_healthy_providers: Arc::new(Mutex::new(None)),
                 repo_root,
                 run_dir,
                 hub_home: None,
@@ -1027,10 +1034,81 @@ impl SwarmBroker {
         Ok(added)
     }
 
+    /// Records which providers the last probe found ready, for worker model selection
+    /// ([`Self::resolve_worker_model_with_healthy`]). `None` clears it: nothing is known, so no
+    /// provider is skipped.
+    pub fn set_known_healthy_providers(
+        &self,
+        healthy: Option<Vec<crate::core::providers::ProviderId>>,
+    ) {
+        if let Ok(mut known) = self.known_healthy_providers.lock() {
+            *known = healthy;
+        }
+    }
+
+    /// The providers recorded by [`Self::set_known_healthy_providers`].
+    pub fn known_healthy_providers(&self) -> Option<Vec<crate::core::providers::ProviderId>> {
+        self.known_healthy_providers
+            .lock()
+            .ok()
+            .and_then(|known| known.clone())
+    }
+
+    /// Records the ready providers of a probe result (`catalog.providers` with `ready`) through
+    /// [`Self::set_known_healthy_providers`]. A catalog with no ready provider records `None`
+    /// (nothing known, so nothing is skipped): a machine or test with no provider CLI on `PATH`
+    /// must select worker models as it did before any probe, never treat every provider as
+    /// unhealthy.
+    ///
+    /// Production callers, none of which adds a probe of its own: the Hub's provider discovery
+    /// (`SwarmHub::discover_providers`, for every active run) and
+    /// [`Self::refresh_known_healthy_providers`]. Tests record a hand-built catalog here or call
+    /// [`Self::set_known_healthy_providers`]; nothing probes a provider CLI unless one of those
+    /// production callers runs.
+    pub fn record_provider_catalog(&self, catalog: &crate::core::providers::ProviderCatalog) {
+        let ready = ready_providers(catalog);
+        self.set_known_healthy_providers((!ready.is_empty()).then_some(ready));
+    }
+
+    /// Probes the provider CLIs for this run's Hub home (blocking, bounded per probe, on a
+    /// helper thread so it is safe inside a Tokio runtime), records the result with
+    /// [`Self::record_provider_catalog`] and returns the ready providers.
+    ///
+    /// Called where a run already pays for a probe or starts for real:
+    /// `council_submit{stage:"start"}` and `{stage:"spec_start"}` when the caller passes no
+    /// provider list, and `swarm-runner mcp-serve` once at start, in the background. Opening a
+    /// broker, `SwarmSupervisor::run` / `resume` and the Hub's run lifecycle do not call it, so
+    /// a run under test never spawns provider CLIs and its model selection does not depend on
+    /// what is installed on the machine; a council launch given a provider list (every test)
+    /// neither probes nor records.
+    pub fn refresh_known_healthy_providers(&self) -> Vec<crate::core::providers::ProviderId> {
+        let Some(catalog) =
+            broker_gates::discover_provider_catalog_blocking(&self.effective_hub_home())
+        else {
+            return Vec::new();
+        };
+        self.record_provider_catalog(&catalog);
+        ready_providers(&catalog)
+    }
+
     fn resolve_worker_model(
         &self,
         role: RoleId,
         ticket: Option<&str>,
+    ) -> Result<String, BrokerError> {
+        let healthy = self.known_healthy_providers();
+        self.resolve_worker_model_with_healthy(role, ticket, healthy.as_deref())
+    }
+
+    /// The model a new worker of `role` on `ticket` gets when the coordinator names none. For a
+    /// reviewer this picks a model family other than the ticket reviewer's (whole-run reviewer)
+    /// or the spec author's (ticket reviewer); with `healthy_providers` given, a candidate whose
+    /// provider is not in the list is skipped. `None` skips nothing.
+    pub fn resolve_worker_model_with_healthy(
+        &self,
+        role: RoleId,
+        ticket: Option<&str>,
+        healthy_providers: Option<&[crate::core::providers::ProviderId]>,
     ) -> Result<String, BrokerError> {
         if role == RoleId::Reviewer {
             let (prior_reviewer_model, spec_author_model) = {
@@ -1081,7 +1159,7 @@ impl SwarmBroker {
                 && let Ok(selection) = crate::core::providers::select_whole_run_reviewer(
                     &self.models_config,
                     &ticket_model,
-                    None,
+                    healthy_providers,
                 )
             {
                 return Ok(selection.target.model);
@@ -1097,7 +1175,7 @@ impl SwarmBroker {
                 if let Ok(selection) = crate::core::providers::select_spec_reviewer(
                     &self.models_config,
                     &author_target,
-                    None,
+                    healthy_providers,
                 ) {
                     return Ok(selection.target.model);
                 }
@@ -1453,10 +1531,8 @@ impl SwarmBroker {
         let role_target = self.models_config.resolve(target.role);
         let driver = self
             .models_config
-            .configured_target(&role_target, trimmed_model)
-            .unwrap_or(&role_target)
-            .driver
-            .clone();
+            .configured_target_for_member(&role_target, trimmed_model)
+            .map_or_else(|| role_target.driver.clone(), |t| t.driver);
         model_fits_driver(&driver, trimmed_model).map_err(|e| {
             CoreError::InvalidConfig(format!(
                 "cannot switch @{} to '{trimmed_model}' on {driver}: {e}",
@@ -1974,6 +2050,23 @@ impl SwarmBroker {
         spec_id: &str,
         commit_sha: Option<String>,
     ) -> Result<PddSpec, BrokerError> {
+        Ok(self
+            .lock_pdd_spec_with_report(actor, spec_id, commit_sha)?
+            .spec)
+    }
+
+    /// As [`Self::lock_pdd_spec`], also returning the counts of the spec's failing test run
+    /// ([`crate::core::completion::parse_spec_test_summary`] of its output). Before the spec's
+    /// commands run, a project with `[boundaries]` has its layer, module and manifest rules
+    /// checked on the files changed between the run's base commit (else the lock commit's
+    /// parent) and the lock commit; a finding in one of those files refuses the lock, and a
+    /// finding in a file the range does not touch never does.
+    pub fn lock_pdd_spec_with_report(
+        &self,
+        actor: &MemberName,
+        spec_id: &str,
+        commit_sha: Option<String>,
+    ) -> Result<crate::core::completion::SpecLockReport, BrokerError> {
         // The store guard is released while the spec's commands run: a build can take minutes
         // and every board call needs that guard.
         let spec = lockable_pdd_spec(&*self.lock_store()?, actor, spec_id)?;
@@ -1999,8 +2092,11 @@ impl SwarmBroker {
         };
         // Refuse an unapproved or already-locked spec before spending minutes on its commands.
         spec.clone().lock(resolved_sha.clone())?;
-        if let Some(workspace) = &author_workspace {
-            broker_gates::check_spec_fails_against_outlines(
+        if git::is_git_repo(git_dir) {
+            self.check_lock_boundaries(actor, git_dir, &resolved_sha)?;
+        }
+        let test_tail = match &author_workspace {
+            Some(workspace) => broker_gates::check_spec_fails_against_outlines(
                 actor,
                 &self.repo_root,
                 workspace,
@@ -2008,8 +2104,9 @@ impl SwarmBroker {
                 &spec,
                 &self.project_config.cache,
                 crate::adapters::jigs::check_timeout(),
-            )?;
-        }
+            )?,
+            None => None,
+        };
         let guard = self.lock_store()?;
         let mut reloaded = lockable_pdd_spec(&guard, actor, spec_id)?;
         if reloaded.author != spec.author
@@ -2025,7 +2122,112 @@ impl SwarmBroker {
         }
         reloaded.lock(resolved_sha)?;
         guard.save_pdd_spec(&reloaded)?;
-        Ok(reloaded)
+        Ok(crate::core::completion::SpecLockReport {
+            spec: reloaded,
+            test_summary: test_tail
+                .as_deref()
+                .and_then(crate::core::completion::parse_spec_test_summary),
+        })
+    }
+
+    /// Refuses the lock when a file changed between the run's base (else `commit`'s parent) and
+    /// `commit` breaks a `[boundaries]` rule. Contents are read at `commit` from `git_dir`, the
+    /// spec author's workspace, so a worktree's own commits are seen. Intra-layer checks evaluate
+    /// full touched layers at `commit` vs `base` so cycles involving untouched siblings are caught
+    /// without blaming pre-existing cycles on the spec.
+    fn check_lock_boundaries(
+        &self,
+        actor: &MemberName,
+        git_dir: &Path,
+        commit: &str,
+    ) -> Result<(), BrokerError> {
+        let rules = &self.project_config.boundaries;
+        if rules.layers.is_empty() && rules.forbidden_manifest_deps.is_empty() {
+            return Ok(());
+        }
+        let base = match self.base_sha()? {
+            Some(base) => base,
+            None => match git::resolve_commit_sha(git_dir, &format!("{commit}^")) {
+                Ok(parent) => parent,
+                Err(_) => return Ok(()), // a root commit has no range to check
+            },
+        };
+        let touched = git::committed_diff_files(git_dir, &base, commit)?;
+        let (manifests, sources): (Vec<SourceFile>, Vec<SourceFile>) = touched
+            .iter()
+            .filter_map(|path| {
+                git::read_file_at_rev(git_dir, commit, path).map(|content| SourceFile {
+                    path: path.clone(),
+                    content,
+                })
+            })
+            .partition(|f| f.path.ends_with("Cargo.toml") || f.path.ends_with("package.json"));
+
+        let affected_layers: std::collections::HashSet<&str> = touched
+            .iter()
+            .filter_map(|path| {
+                crate::core::checks::classify_layer(&rules.layers, path)
+                    .map(|layer| layer.name.as_str())
+            })
+            .collect();
+        let new_intra_findings = if affected_layers.is_empty() {
+            Vec::new()
+        } else {
+            let load_layer_sources = |rev: &str, paths: &[String]| -> Vec<SourceFile> {
+                paths
+                    .iter()
+                    .filter(|path| {
+                        crate::core::checks::classify_layer(&rules.layers, path)
+                            .is_some_and(|layer| affected_layers.contains(layer.name.as_str()))
+                    })
+                    .filter_map(|path| {
+                        git::read_file_at_rev(git_dir, rev, path).map(|content| SourceFile {
+                            path: path.clone(),
+                            content,
+                        })
+                    })
+                    .collect()
+            };
+            let commit_paths = git::list_files_at_rev(git_dir, commit)?;
+            let commit_layer_sources = load_layer_sources(commit, &commit_paths);
+            let commit_intra = check_intra_layer_modules(rules, &commit_layer_sources);
+            if commit_intra.is_empty() {
+                Vec::new()
+            } else {
+                let base_paths = git::list_files_at_rev(git_dir, &base).unwrap_or_default();
+                let base_layer_sources = load_layer_sources(&base, &base_paths);
+                let base_existing: std::collections::HashSet<(
+                    crate::core::checks::FindingKind,
+                    String,
+                )> = check_intra_layer_modules(rules, &base_layer_sources)
+                    .into_iter()
+                    .map(|f| (f.kind, f.message))
+                    .collect();
+                commit_intra
+                    .into_iter()
+                    .filter(|f| !base_existing.contains(&(f.kind, f.message.clone())))
+                    .collect()
+            }
+        };
+
+        let findings: Vec<String> = check_layer_boundaries(rules, &sources)
+            .into_iter()
+            .chain(check_manifest_purity(rules, &manifests))
+            .filter(|f| touched.contains(&f.path))
+            .chain(new_intra_findings)
+            .map(|f| format!("- {}:{}: {}", f.path, f.line, f.message))
+            .collect();
+        if findings.is_empty() {
+            return Ok(());
+        }
+        Err(BrokerError::Core(CoreError::PermissionDenied {
+            actor: actor.as_str().to_owned(),
+            action: "lock_spec",
+            reason: format!(
+                "files this spec changed since {base} break `[boundaries]` rules of .swarm.toml; fix them, commit, and lock again:\n{}",
+                findings.join("\n")
+            ),
+        }))
     }
 
     pub fn list_pdd_specs(&self) -> Result<Vec<PddSpec>, BrokerError> {
@@ -2137,6 +2339,17 @@ fn stamp_initial_telemetry_meta(store: &BoardStore) -> Result<(), StoreError> {
         }
         Ok(())
     })
+}
+
+fn ready_providers(
+    catalog: &crate::core::providers::ProviderCatalog,
+) -> Vec<crate::core::providers::ProviderId> {
+    catalog
+        .providers
+        .iter()
+        .filter(|p| p.ready)
+        .map(|p| p.id)
+        .collect()
 }
 
 #[cfg(test)]

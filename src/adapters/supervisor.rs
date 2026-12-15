@@ -12,15 +12,21 @@ use crate::adapters::drivers::TurnExecutor;
 use crate::adapters::mcp::build_mcp_router;
 use crate::core::board::{BoardPost, SpawnFailureSnapshot};
 use crate::core::jev::{DeterministicDiffTriggers, LaunchOverrides};
-use crate::core::packs::{compose_coordinator_kickoff_prompt, compose_worker_first_message};
+use crate::core::packs::{
+    RepoContext, compose_coordinator_kickoff_with_context, compose_repo_context,
+    compose_worker_first_message,
+};
 use crate::core::types::{MemberName, MemberState, ProofTier, RoleId, Seq};
 
 #[path = "supervisor_actor.rs"]
 mod supervisor_actor;
-pub use supervisor_actor::build_member_system_prompt;
 use supervisor_actor::{
     ActorSpawn, SpawnGuard, build_resume_coordinator_prompt, is_terminal_coordinator_done,
     run_member_loop,
+};
+pub use supervisor_actor::{
+    build_member_system_prompt, format_wakeup_delta_for_member, is_member_read_only,
+    prepend_parked_brief_if_any, resolve_member_turn_target,
 };
 
 #[derive(Debug, Clone)]
@@ -77,6 +83,7 @@ pub struct RunSummary {
 /// 5. Auto-fails-over models on quota exhaustion and exits cleanly once coordinator posts `[done]`.
 pub struct SwarmSupervisor<E: TurnExecutor + 'static> {
     executor: Arc<E>,
+    probe_providers_in_background: bool,
 }
 
 impl<E: TurnExecutor + 'static> std::fmt::Debug for SwarmSupervisor<E> {
@@ -87,7 +94,18 @@ impl<E: TurnExecutor + 'static> std::fmt::Debug for SwarmSupervisor<E> {
 
 impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
     pub fn new(executor: Arc<E>) -> Self {
-        Self { executor }
+        Self {
+            executor,
+            probe_providers_in_background: false,
+        }
+    }
+
+    /// Opts this standalone CLI supervisor run into a background provider health probe on
+    /// startup so early ticket reviewers can skip unready providers without delaying startup.
+    #[must_use]
+    pub fn with_background_provider_probe(mut self) -> Self {
+        self.probe_providers_in_background = true;
+        self
     }
 
     pub async fn run(&self, opts: RunOptions) -> Result<RunSummary, BrokerError> {
@@ -140,6 +158,7 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
         )
         .await?;
         let broker = Arc::new(broker);
+        maybe_spawn_provider_probe(self.probe_providers_in_background, &broker);
 
         let app = build_mcp_router(Arc::clone(&broker));
         let addr = SocketAddr::from(([127, 0, 0, 1], opts.port));
@@ -204,6 +223,7 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
             .get_goal()?
             .unwrap_or_else(|| "Continue the interrupted swarm run from the board.".to_owned());
         let broker = Arc::new(broker);
+        maybe_spawn_provider_probe(self.probe_providers_in_background, &broker);
 
         let app = build_mcp_router(Arc::clone(&broker));
         let addr = SocketAddr::from(([127, 0, 0, 1], opts.port));
@@ -430,7 +450,7 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
         let initial_message = if resume {
             build_resume_coordinator_prompt(broker, goal, latest)
         } else {
-            compose_coordinator_kickoff_prompt(workflow_mode, goal)
+            coordinator_kickoff_prompt(broker, workflow_mode, goal)
         };
         let initial_cursor = if resume { latest } else { Seq::ZERO };
 
@@ -601,17 +621,118 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
     }
 }
 
-fn worker_first_message(broker: &SwarmBroker, added: &AddedWorker) -> String {
+fn maybe_spawn_provider_probe(enabled: bool, broker: &Arc<SwarmBroker>) {
+    if !enabled {
+        return;
+    }
+    let probe_broker = Arc::clone(broker);
+    tokio::task::spawn_blocking(move || {
+        let _ = probe_broker.refresh_known_healthy_providers();
+    });
+}
+
+/// The coordinator's first message of a new run: the mode and the owner's request, then the
+/// repository context of [`repo_context`].
+pub fn coordinator_kickoff_prompt(
+    broker: &SwarmBroker,
+    workflow_mode: crate::core::types::WorkflowMode,
+    goal: &str,
+) -> String {
+    compose_coordinator_kickoff_with_context(workflow_mode, goal, &repo_context(broker))
+}
+
+/// The curated repository context of this run ([`compose_repo_context`]): `.swarm/advisor.md`,
+/// `[boundaries]`, and the launch plan and Jev status recorded in `run.db`. It goes to the
+/// coordinator's kickoff and to a spec author's first message (on both first-message paths:
+/// [`worker_first_message`] and [`prepend_parked_brief_if_any`]); never to a builder, and never
+/// to a blind council member.
+fn repo_context(broker: &SwarmBroker) -> String {
+    let notes = advisor_notes_path(broker).and_then(|p| std::fs::read_to_string(p).ok());
+    let boundaries = &broker.project_config().boundaries;
+    let launch_plan = broker.get_jev_launch_plan().ok().flatten();
+    let jev_status = jev_status_line(broker);
+    compose_repo_context(&RepoContext {
+        advisor_notes: notes.as_deref(),
+        boundaries: Some(boundaries),
+        launch_plan: launch_plan.as_ref(),
+        jev_status: jev_status.as_deref(),
+    })
+}
+
+/// `.swarm/advisor.md` of the run's repository. A Hub run works in a worktree under
+/// `<repo>/.swarm/runs/<id>/`, where the untracked notes of the main checkout are absent, so
+/// that checkout (found from the run directory) is tried next.
+fn advisor_notes_path(broker: &SwarmBroker) -> Option<std::path::PathBuf> {
+    let rel = std::path::Path::new(".swarm").join("advisor.md");
+    let in_repo = broker.repo_root().join(&rel);
+    if in_repo.is_file() {
+        return Some(in_repo);
+    }
+    broker
+        .run_dir()
+        .ancestors()
+        .find(|dir| dir.file_name().is_some_and(|n| n == ".swarm"))
+        .and_then(std::path::Path::parent)
+        .map(|main| main.join(&rel))
+        .filter(|p| p.is_file())
+}
+
+/// One line on the Jev classifier as `run.db` records it, or `None` when nothing is recorded.
+fn jev_status_line(broker: &SwarmBroker) -> Option<String> {
+    if broker.is_jev_disabled().unwrap_or(false) {
+        return Some("disabled".to_owned());
+    }
+    let last = broker.get_jev_receipts().ok()?.pop()?;
+    Some(if last.fallback_used {
+        format!(
+            "fallback: {}",
+            last.fallback_reason
+                .as_deref()
+                .unwrap_or("no reason recorded")
+        )
+    } else {
+        format!("answered by `{}`", last.model)
+    })
+}
+
+/// A new worker's first message. A blind council member
+/// ([`crate::core::council::is_blind_council_member`]) gets its assignment only: no run goal, no
+/// project-notes path and no member notes.
+pub fn worker_first_message(broker: &SwarmBroker, added: &AddedWorker) -> String {
+    member_first_message(broker, &added.name, added.brief_seq, &added.brief)
+}
+
+/// The first message of member `name` with brief `brief`: the run goal, project notes and member
+/// notes, except for a blind council member, which gets its assignment only.
+fn member_first_message(
+    broker: &SwarmBroker,
+    name: &MemberName,
+    brief_seq: Seq,
+    brief: &str,
+) -> String {
+    if crate::core::council::is_blind_council_member(name.as_str()) {
+        return compose_worker_first_message(None, None, &[], brief_seq, brief);
+    }
     // ponytail: a campaign goal holds every ticket; trim it to the worker's own ticket if size hurts.
     let goal = broker.get_goal().ok().flatten();
-    let project_notes = broker.repo_root().join(".swarm").join("advisor.md");
-    compose_worker_first_message(
+    let project_notes = advisor_notes_path(broker);
+    let first = compose_worker_first_message(
         goal.as_deref(),
-        project_notes.is_file().then_some(project_notes.as_path()),
+        project_notes.as_deref(),
         &broker.list_notes(),
-        added.brief_seq,
-        &added.brief,
-    )
+        brief_seq,
+        brief,
+    );
+    let context = if broker.member_role(name).ok() == Some(RoleId::SpecAuthor) {
+        repo_context(broker)
+    } else {
+        String::new()
+    };
+    if context.is_empty() {
+        first
+    } else {
+        format!("{first}\n\n{context}")
+    }
 }
 
 fn first_line_preview(text: &str, max_chars: usize) -> String {

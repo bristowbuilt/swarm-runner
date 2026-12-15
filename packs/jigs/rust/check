@@ -14,6 +14,9 @@ usage: check [--mode fast|full] [--base <sha>] <dir>
 Rust jig commands (run in <dir>):
   fast: cargo fmt --check
         cargo check --all-targets --color never
+  fast --base <sha>: rustfmt --check on the .rs files changed since <sha> (committed,
+        uncommitted or untracked), then cargo check; skips when no .rs file or Cargo
+        manifest changed
   full: cargo fmt --check
         cargo clippy --all-targets -- -D warnings
         cargo nextest run --workspace --no-fail-fast --no-tests=pass --color never (when cargo-nextest is installed)
@@ -66,11 +69,111 @@ fi
 
 failed=""
 
-echo "+ cargo fmt --check"
-if ! out=$(cd "$dir" && cargo fmt --check 2>&1); then
-  echo "cargo fmt --check failed:"
-  printf '%s\n' "$out" | head -n 30
-  failed=1
+# Files under <dir> changed since --base: committed, uncommitted or untracked, deletions left
+# out; one path per line, relative to <dir>.
+changed_since_base() {
+  (cd "$dir" && {
+    git -c core.quotePath=false diff --name-only --relative --diff-filter=d "$base" -- .
+    git -c core.quotePath=false ls-files --others --exclude-standard -- .
+  } | sort -u)
+}
+
+extract_cargo_edition() {
+  sed -n 's/^[[:space:]]*edition[[:space:]]*=[[:space:]]*["'\'']\([0-9][0-9]*\)["'\''].*/\1/p' "$1" 2>/dev/null | head -n 1
+}
+
+edition_for_rs() {
+  rel_dir=$(dirname "$1")
+  cur="$rel_dir"
+  while :; do
+    if [ "$cur" = "." ] || [ "$cur" = "/" ]; then
+      manifest="$dir/Cargo.toml"
+    else
+      manifest="$dir/$cur/Cargo.toml"
+    fi
+    if [ -f "$manifest" ]; then
+      ed=$(extract_cargo_edition "$manifest")
+      if [ -n "$ed" ]; then
+        printf '%s\n' "$ed"
+        return 0
+      fi
+    fi
+    if [ "$cur" = "." ] || [ "$cur" = "/" ]; then
+      break
+    fi
+    next_dir=$(dirname "$cur")
+    if [ "$next_dir" = "$cur" ]; then
+      break
+    fi
+    cur="$next_dir"
+  done
+  return 1
+}
+
+if [ "$mode" = "fast" ] && [ -n "$base" ]; then
+  manifest_changed=""
+  set --
+  while IFS= read -r f; do
+    case "$f" in
+      Cargo.toml|*/Cargo.toml|Cargo.lock|*/Cargo.lock) manifest_changed=1 ;;
+      *.rs) if [ -f "$dir/$f" ]; then set -- "$@" "$f"; fi ;;
+    esac
+  done <<EOF
+$(changed_since_base)
+EOF
+  if [ "$#" -eq 0 ] && [ -z "$manifest_changed" ]; then
+    echo "rust jig: no .rs file or Cargo manifest changed since $base; skipping"
+    exit 0
+  fi
+  if [ "$#" -gt 0 ]; then
+    # ponytail: rustfmt also checks the modules a changed file declares; skip_children is nightly-only.
+    common_ed=""
+    mixed=""
+    missing=""
+    for f in "$@"; do
+      ed=$(edition_for_rs "$f" || true)
+      if [ -z "$ed" ]; then
+        missing=1
+        break
+      elif [ -z "$common_ed" ]; then
+        common_ed="$ed"
+      elif [ "$ed" != "$common_ed" ]; then
+        mixed=1
+      fi
+    done
+    if [ -n "$missing" ]; then
+      echo "+ cargo fmt --check"
+      if ! out=$(cd "$dir" && cargo fmt --check 2>&1); then
+        echo "cargo fmt --check failed:"
+        printf '%s\n' "$out" | head -n 30
+        failed=1
+      fi
+    elif [ -z "$mixed" ]; then
+      echo "+ rustfmt --check ($# changed file(s))"
+      if ! out=$(cd "$dir" && rustfmt --check --edition "$common_ed" -- "$@" 2>&1); then
+        echo "rustfmt --check failed:"
+        printf '%s\n' "$out" | head -n 30
+        failed=1
+      fi
+    else
+      echo "+ rustfmt --check ($# changed file(s), mixed editions)"
+      for f in "$@"; do
+        ed=$(edition_for_rs "$f")
+        if ! out=$(cd "$dir" && rustfmt --check --edition "$ed" -- "$f" 2>&1); then
+          echo "rustfmt --check failed ($f):"
+          printf '%s\n' "$out" | head -n 30
+          failed=1
+        fi
+      done
+    fi
+  fi
+else
+  echo "+ cargo fmt --check"
+  if ! out=$(cd "$dir" && cargo fmt --check 2>&1); then
+    echo "cargo fmt --check failed:"
+    printf '%s\n' "$out" | head -n 30
+    failed=1
+  fi
 fi
 
 if [ "$mode" = "fast" ]; then

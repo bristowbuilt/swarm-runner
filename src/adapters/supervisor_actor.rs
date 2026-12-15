@@ -10,7 +10,9 @@ use crate::adapters::broker::SwarmBroker;
 use crate::adapters::drivers::{ActivityEvent, TurnExecutor, TurnRequest};
 use crate::adapters::provider::ProviderError;
 use crate::core::board::{BoardPost, SpawnFailureAction, format_spawn_blocked_summary};
-use crate::core::packs::{PromptInputs, compose_worker_first_message, compose_worker_prompt};
+use crate::core::packs::{
+    PromptInputs, compose_authoritative_specs_section, compose_wakeup_delta, compose_worker_prompt,
+};
 use crate::core::types::{MemberName, MemberState, RoleId, Seq};
 
 #[path = "supervisor_turn_recovery.rs"]
@@ -20,6 +22,7 @@ use turn_recovery::{PendingRetry, TurnRecoveryPolicy, await_turn_with_idle_timeo
 
 #[path = "supervisor_turn_model.rs"]
 mod turn_model;
+pub use turn_model::resolve_member_turn_target;
 use turn_model::{TurnModel, TurnTarget, member_model};
 
 /// Default debounce window collapsing rapid back-to-back board mentions into a single turn.
@@ -395,7 +398,7 @@ async fn maybe_auto_continue(
                 *cursor = last.seq;
             }
             *consecutive = 0;
-            return Some(format_wakeup_delta(&posts));
+            return Some(format_wakeup_delta_for_member(&ctx.name, &posts));
         }
     }
 
@@ -481,7 +484,7 @@ async fn execute_member_turn<E: TurnExecutor>(
         mcp_token: ctx.mcp_token.clone(),
         resume_session_id: session_id,
         fork_session,
-        read_only: ctx.role == RoleId::Scout,
+        read_only: is_member_read_only(ctx.role, &ctx.name),
         keep_warm: true,
         reasoning_effort: Some(target.reasoning_effort),
         activity_tx: Some(activity_tx),
@@ -567,7 +570,7 @@ pub(super) async fn wait_for_next_wakeup(
             }
         }
 
-        return Some(format_wakeup_delta(&posts));
+        return Some(format_wakeup_delta_for_member(name, &posts));
     }
 }
 
@@ -635,7 +638,7 @@ pub fn build_member_system_prompt(broker: &SwarmBroker, name: &MemberName, role:
     } else {
         packs.load_jig_hints(repo, &cfg.project.jigs)
     };
-    compose_worker_prompt(&PromptInputs {
+    let prompt = compose_worker_prompt(&PromptInputs {
         member_name: name,
         role,
         proof_tier,
@@ -645,38 +648,47 @@ pub fn build_member_system_prompt(broker: &SwarmBroker, name: &MemberName, role:
         principles: &principles,
         jig_hints: &jigs,
         brief: "",
-    })
+    });
+    match compose_authoritative_specs_section(name, role, &cfg.project.authoritative_specs) {
+        Some(specs) => format!("{prompt}\n\n---\n\n{specs}"),
+        None => prompt,
+    }
 }
 
-fn prepend_parked_brief_if_any(broker: &SwarmBroker, name: &MemberName, wakeup: String) -> String {
+/// Whether a member's turns run in a read-only sandbox: every scout, and every blind council
+/// member ([`crate::core::council::is_blind_council_member`]) whatever its role.
+pub fn is_member_read_only(role: RoleId, name: &MemberName) -> bool {
+    role == RoleId::Scout || crate::core::council::is_blind_council_member(name.as_str())
+}
+
+/// Puts a parked worker's deferred first message in front of its first `wakeup`. A blind council
+/// member gets its assignment only, as in [`super::worker_first_message`].
+pub fn prepend_parked_brief_if_any(
+    broker: &SwarmBroker,
+    name: &MemberName,
+    wakeup: String,
+) -> String {
     let Some((brief_seq, brief)) = broker.take_parked_brief(name) else {
         return wakeup;
     };
-    let goal = broker.get_goal().ok().flatten();
-    let project_notes = broker.repo_root().join(".swarm").join("advisor.md");
-    let first = compose_worker_first_message(
-        goal.as_deref(),
-        project_notes.is_file().then_some(project_notes.as_path()),
-        &broker.list_notes(),
-        brief_seq,
-        &brief,
-    );
+    let first = super::member_first_message(broker, name, brief_seq, &brief);
     format!("{first}\n\n{wakeup}")
 }
 
-fn format_wakeup_delta(posts: &[BoardPost]) -> String {
-    let mut lines = vec!["New swarm board posts addressing you:".to_owned()];
-    for post in posts {
-        lines.push(format!(
-            "[{} {}] @{}: {}",
-            post.seq, post.channel, post.sender, post.text
-        ));
-    }
-    lines.push(
-        "Act on these posts, post your response via `post_message`, and end your turn to park."
-            .to_owned(),
-    );
-    lines.join("\n")
+/// The wake-up message for `posts`, worded for `name`: a blind council member is pointed at
+/// `council_submit`, everyone else at `post_message`
+/// (see [`crate::core::packs::compose_wakeup_delta`]).
+pub fn format_wakeup_delta_for_member(name: &MemberName, posts: &[BoardPost]) -> String {
+    let lines: Vec<String> = posts
+        .iter()
+        .map(|post| {
+            format!(
+                "[{} {}] @{}: {}",
+                post.seq, post.channel, post.sender, post.text
+            )
+        })
+        .collect();
+    compose_wakeup_delta(name, &lines)
 }
 
 pub(super) fn is_terminal_coordinator_done(post: &BoardPost) -> bool {

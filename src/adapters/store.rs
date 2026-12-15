@@ -203,6 +203,12 @@ impl BoardStore {
         Ok(val)
     }
 
+    pub fn delete_meta(&self, key: &str) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
     pub fn set_proof_tier(&self, tier: ProofTier) -> Result<(), StoreError> {
         let json = serde_json::to_string(&tier)?;
         self.set_meta("proof_tier", &json)
@@ -644,7 +650,40 @@ impl BoardStore {
     }
 
     pub fn append_jev_receipt(&self, receipt: &JevDecisionReceipt) -> Result<(), StoreError> {
-        let json = serde_json::to_string(receipt)?;
+        self.insert_jev_receipt(receipt, receipt)
+    }
+
+    /// Appends a `t=spec` receipt with the spec it classified; the row's JSON is the receipt's
+    /// own fields plus `spec_id`, so [`Self::list_jev_receipts`] still reads it as a receipt.
+    pub fn append_jev_spec_receipt(
+        &self,
+        receipt: &crate::core::jev::JevSpecReceipt,
+    ) -> Result<(), StoreError> {
+        self.insert_jev_receipt(&receipt.receipt, receipt)
+    }
+
+    /// Every `t=spec` receipt, oldest first; one stored without a spec has `spec_id: None`.
+    pub fn list_jev_spec_receipts(
+        &self,
+    ) -> Result<Vec<crate::core::jev::JevSpecReceipt>, StoreError> {
+        let phase = serde_json::to_string(&crate::core::jev::JevPhase::Spec)?;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT receipt_json FROM jev_receipts WHERE phase = ?1 ORDER BY seq ASC")?;
+        let rows = stmt.query_map(params![phase], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(serde_json::from_str(&row?)?);
+        }
+        Ok(out)
+    }
+
+    fn insert_jev_receipt(
+        &self,
+        receipt: &JevDecisionReceipt,
+        row: &impl serde::Serialize,
+    ) -> Result<(), StoreError> {
+        let json = serde_json::to_string(row)?;
         let phase = serde_json::to_string(&receipt.phase)?;
         self.conn.execute(
             "INSERT INTO jev_receipts (receipt_id, phase, receipt_json) VALUES (?1, ?2, ?3)",
@@ -717,6 +756,15 @@ impl BoardStore {
         Ok(())
     }
 
+    /// Clears persisted council round history, judge events, and triage dispositions so a
+    /// restarted council attempt never serves retired rows.
+    pub fn clear_council_tables(&self) -> Result<(), StoreError> {
+        self.conn.execute("DELETE FROM council_rounds", [])?;
+        self.conn.execute("DELETE FROM council_judges", [])?;
+        self.conn.execute("DELETE FROM council_triage", [])?;
+        Ok(())
+    }
+
     /// Persists Stage 2 trace-audit triage dispositions into `run.db` (`council_triage`).
     pub fn record_council_triage(
         &self,
@@ -724,30 +772,38 @@ impl BoardStore {
         head_sha: &str,
         entries: &[crate::core::council::TriageEntry],
     ) -> Result<(), StoreError> {
-        self.atomically(|store| {
-            store.conn.execute(
-                "DELETE FROM council_triage WHERE round_id = ?1",
-                params![round_id],
+        self.atomically(|store| store.record_council_triage_in_tx(round_id, head_sha, entries))
+    }
+
+    /// Executes [`Self::record_council_triage`] inside a caller-managed SQLite transaction.
+    pub(crate) fn record_council_triage_in_tx(
+        &self,
+        round_id: &str,
+        head_sha: &str,
+        entries: &[crate::core::council::TriageEntry],
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM council_triage WHERE round_id = ?1",
+            params![round_id],
+        )?;
+        for entry in entries {
+            let disposition = serde_json::to_string(&entry.disposition)?;
+            let entry_json = serde_json::to_string(entry)?;
+            self.conn.execute(
+                "INSERT INTO council_triage (
+                    round_id, head_sha, finding_id, judge_id, disposition, entry_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    round_id,
+                    head_sha,
+                    &entry.finding_id,
+                    &entry.judge_id,
+                    disposition,
+                    entry_json,
+                ],
             )?;
-            for entry in entries {
-                let disposition = serde_json::to_string(&entry.disposition)?;
-                let entry_json = serde_json::to_string(entry)?;
-                store.conn.execute(
-                    "INSERT INTO council_triage (
-                        round_id, head_sha, finding_id, judge_id, disposition, entry_json
-                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    params![
-                        round_id,
-                        head_sha,
-                        &entry.finding_id,
-                        &entry.judge_id,
-                        disposition,
-                        entry_json,
-                    ],
-                )?;
-            }
-            Ok::<(), StoreError>(())
-        })
+        }
+        Ok(())
     }
 
     /// Reconstructs the persisted [`crate::core::council::CouncilRunSummary`] from `run.db`,

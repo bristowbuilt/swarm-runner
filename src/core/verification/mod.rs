@@ -406,8 +406,51 @@ impl ProofRecord {
             builder: builder.clone(),
             commit_sha: self.commit_sha.clone(),
             safety_proofs,
+            findings: Vec::new(),
         })
     }
+}
+
+/// One structured finding of a review, attached to a sign-off through the `findings` argument of
+/// `verify{action:"record_signoff"}` so the builder gets the fix and the regression test to add.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewFinding {
+    /// `P0`, `P1` or `P2`, as the reviewer ranks it.
+    pub severity: String,
+    pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    pub issue: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_fix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regression_test: Option<String>,
+}
+
+/// The non-blocking note `verify{action:"record_signoff"}` returns as `advisory_warning` for a
+/// sign-off that says too little: an approval with no evidence, or a rejection with no
+/// structured findings. `None` otherwise. It never refuses the sign-off.
+pub fn signoff_advisory_warning(
+    approved: bool,
+    evidence: &str,
+    findings: &[ReviewFinding],
+) -> Option<String> {
+    if approved && evidence.trim().is_empty() {
+        Some("recorded, but this approval has no evidence: say in `evidence` what you ran or read to check the work".to_owned())
+    } else if !approved && findings.is_empty() {
+        Some("recorded, but this rejection has no structured findings: pass `findings` (severity, file, line, issue, suggested_fix, regression_test) so the builder knows what to fix and test".to_owned())
+    } else {
+        None
+    }
+}
+
+/// The structured findings of one sign-off, kept beside its [`ProofKind::ReviewSignOff`] record
+/// (matched by runner and time) so [`ProofRecord`] keeps its shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignOffFindings {
+    pub runner: MemberName,
+    pub recorded_at_utc: String,
+    pub findings: Vec<ReviewFinding>,
 }
 
 /// Independent verifier or QA sign-off summary returned by `record_signoff`.
@@ -433,6 +476,9 @@ pub struct QaSignOff {
     pub commit_sha: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub safety_proofs: Vec<SafetyProof>,
+    /// The review's structured findings; empty for a sign-off recorded without any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub findings: Vec<ReviewFinding>,
 }
 
 /// Persisted run-level verification ledger storing uniform [`ProofRecord`] entries.
@@ -448,6 +494,9 @@ pub struct VerificationLedger {
     /// Merge commits the merge queue made on the repo root's branch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queue_merges: Vec<String>,
+    /// The structured findings of sign-offs recorded with some.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signoff_findings: Vec<SignOffFindings>,
 }
 
 /// Evaluation status for one verification obligation against `HEAD`.

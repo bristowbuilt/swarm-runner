@@ -331,6 +331,101 @@ pub fn is_council_judge_identity(role_or_member: &str) -> bool {
         || lower.starts_with("council_judge_")
 }
 
+/// Returns `true` when `name` is a blind council member: a whole-run judge (`council-judge-*`,
+/// every restart attempt such as `council-judge-r2-1`) or a spec-council delegate
+/// (`spec-council-*`). Blind members get no run goal, project notes or member notes, a read-only
+/// sandbox and a reduced tool list.
+pub fn is_blind_council_member(name: &str) -> bool {
+    is_council_judge_identity(name) || is_spec_challenger_name(name)
+}
+
+/// Judge member names for a new `council_submit{stage:"start"}`: the first attempt prefix that no
+/// name in `existing_member_names` (every member ever added to the run, killed ones included)
+/// uses. Attempt 1 is `council-judge-1..=count`, attempt 2 `council-judge-r2-1..=count`, attempt
+/// 3 `council-judge-r3-1..=count`, and so on; every name satisfies [`is_council_judge_identity`].
+pub fn allocate_council_judge_ids(existing_member_names: &[String], count: usize) -> Vec<String> {
+    let prefix = |attempt: usize| {
+        if attempt == 1 {
+            "council-judge-".to_owned()
+        } else {
+            format!("council-judge-r{attempt}-")
+        }
+    };
+    // Attempt 1 names are `council-judge-<digits>`; attempt n names start with `council-judge-rn-`.
+    let uses = |attempt: usize, name: &str| {
+        let lower = name.trim().to_ascii_lowercase();
+        lower.strip_prefix(&prefix(attempt)).is_some_and(|rest| {
+            attempt != 1 || (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+        })
+    };
+    // n names use at most n prefixes, so one of the first n + 1 attempts is free.
+    let attempt = (1..=existing_member_names.len() + 1)
+        .find(|&a| !existing_member_names.iter().any(|n| uses(a, n)))
+        .unwrap_or(1);
+    let prefix = prefix(attempt);
+    (1..=count).map(|i| format!("{prefix}{i}")).collect()
+}
+
+/// Whether a fix round's change carries a regression test: `changed_files` (repo-relative paths
+/// from `git diff --name-only prev_head..target_head`) holds a test file (a `tests/`, `test/` or
+/// `__tests__/` path segment, or a file named `*_test.*`, `*.test.*`, `*.spec.*`, `*Tests.swift`
+/// or `test_*.py`), or `diff_patch` (`git diff prev_head..target_head`) adds a line holding
+/// `#[test]` or `#[cfg(test)]`. Removed and context lines do not count; `\` in a path counts as
+/// `/`.
+pub fn fix_round_has_regression_test(changed_files: &[String], diff_patch: &str) -> bool {
+    changed_files.iter().any(|f| is_test_file_path(f))
+        || diff_patch.lines().any(|line| {
+            line.strip_prefix('+').is_some_and(|added| {
+                !line.starts_with("+++")
+                    && (added.contains("#[test]") || added.contains("#[cfg(test)]"))
+            })
+        })
+}
+
+fn is_test_file_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let mut segments: Vec<&str> = normalized.split('/').collect();
+    let name = segments.pop().unwrap_or_default();
+    segments
+        .iter()
+        .any(|seg| matches!(*seg, "tests" | "test" | "__tests__"))
+        || name.contains("_test.")
+        || name.contains(".test.")
+        || name.contains(".spec.")
+        || (name.len() > "Tests.swift".len() && name.ends_with("Tests.swift"))
+        || (name.starts_with("test_") && name.to_ascii_lowercase().ends_with(".py"))
+}
+
+/// Whether `path` is a dependency lockfile (`Cargo.lock`, `package-lock.json`, `pnpm-lock.yaml`,
+/// `yarn.lock`, `bun.lock`, `Package.resolved`, at any depth), whose hunks go last in
+/// `.council-diff/DIFF.patch` so they never push source hunks past the size cap.
+pub fn is_council_lockfile_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let name = normalized.rsplit('/').next().unwrap_or_default();
+    matches!(
+        name,
+        "Cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "Package.resolved"
+    )
+}
+
+/// Whether the repo-relative `path` may be written under `.council-diff/base/`: not empty, not
+/// absolute (no leading `/` or `\`, no drive prefix), no NUL, no `..` segment, and not under
+/// `.swarm` (see [`is_council_judge_path_allowed`]).
+pub fn is_safe_council_base_rel_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let has_drive = normalized.as_bytes().get(1) == Some(&b':');
+    !normalized.is_empty()
+        && !normalized.starts_with('/')
+        && !has_drive
+        && !normalized.split('/').any(|seg| seg == "..")
+        && is_council_judge_path_allowed(&normalized)
+}
+
 /// Returns `false` if `path` targets or traverses `.swarm` / `.swarm/**` (hard blinding guard).
 pub fn is_council_judge_path_allowed(path: &str) -> bool {
     if path.contains('\0') {
@@ -360,8 +455,10 @@ fn value_contains_forbidden_swarm_path(val: &Value) -> bool {
     }
 }
 
-/// Defense-in-depth MCP/tool access guard for blind council judge roles: rejects `.swarm/**`
-/// path arguments and board-history reads (`read_board`).
+/// Defense-in-depth MCP/tool access guard for blind council judge roles, an allowlist: a judge
+/// may call only `council_submit` (stages `judge`, `appeal` and `fix_verify`) and `impact_scan`.
+/// Every other tool is refused, `verify`, `post_message` and `read_board` included, whatever its
+/// arguments. An argument that references `.swarm/**` is refused in both allowed tools.
 pub fn check_council_judge_mcp_access(
     role_or_member: &str,
     tool_name: &str,
@@ -371,34 +468,26 @@ pub fn check_council_judge_mcp_access(
         return Ok(());
     }
     let tool = tool_name.trim();
-    if matches!(
-        tool,
-        "read_board" | "swarm_wait" | "write_notes" | "pdd" | "swarm" | "escalate"
-    ) {
+    if !matches!(tool, "council_submit" | "impact_scan") {
         return Err(CoreError::PermissionDenied {
             actor: role_or_member.to_owned(),
             action: "council_blind_guard",
             reason: format!(
-                "blind council judge '{role_or_member}' is prohibited from calling '{tool}' (board/run metadata is blinded)"
+                "blind council judge '{role_or_member}' may call only council_submit and impact_scan, never '{tool}' (board/run metadata is blinded)"
             ),
         });
     }
     if tool == "council_submit" {
-        if let Some(stage) = args.get("stage").and_then(Value::as_str)
-            && matches!(
-                stage,
-                "trace_audit" | "start" | "start_fix_round" | "downgrade"
-            )
-        {
+        let stage = args.get("stage").and_then(Value::as_str).unwrap_or("");
+        if !matches!(stage, "judge" | "appeal" | "fix_verify") {
             return Err(CoreError::PermissionDenied {
                 actor: role_or_member.to_owned(),
                 action: "council_submit",
                 reason: format!(
-                    "blind council judge '{role_or_member}' may not submit stage='{stage}'"
+                    "blind council judge '{role_or_member}' may submit only stage judge, appeal or fix_verify, not stage='{stage}'"
                 ),
             });
         }
-        return Ok(());
     }
     if value_contains_forbidden_swarm_path(args) {
         return Err(CoreError::PermissionDenied {
@@ -497,8 +586,11 @@ pub enum CouncilVerdict {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingSeverity {
+    #[serde(alias = "P0")]
     P0,
+    #[serde(alias = "P1")]
     P1,
+    #[serde(alias = "P2")]
     P2,
 }
 
@@ -522,6 +614,15 @@ pub struct CouncilFinding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
     pub mechanism: String,
+    /// The concrete input or sequence that triggers the defect. Required (non-empty) on P0/P1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_scenario: Option<String>,
+    /// Why the defect happens. Required (non-empty) on P0/P1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_cause: Option<String>,
+    /// Optional on every severity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_fix: Option<String>,
     #[serde(default)]
     pub rule5_tag: Rule5Tag,
 }
@@ -919,6 +1020,21 @@ pub enum CouncilGateDecision {
     },
 }
 
+/// The submission a council waits on next, and who owes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CouncilAwaiting {
+    /// Stage 1 `judge` submissions still owed by these judges.
+    Judges(Vec<String>),
+    /// The Stage 2 `trace_audit`.
+    TraceAudit,
+    /// Stage 3 `appeal` rulings still owed by these judges.
+    Appeals(Vec<String>),
+    /// `fix_verify` for the current fix round still owed by these judges.
+    FixVerify(Vec<String>),
+    /// No submission is owed; the gate decision says what follows.
+    Nothing,
+}
+
 /// Pure 3-stage surgical council state machine.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CouncilState {
@@ -1050,6 +1166,19 @@ impl CouncilState {
                     finding.id
                 )));
             }
+            if matches!(finding.severity, FindingSeverity::P0 | FindingSeverity::P1) {
+                for (field, value) in [
+                    ("trigger_scenario", &finding.trigger_scenario),
+                    ("root_cause", &finding.root_cause),
+                ] {
+                    if value.as_deref().is_none_or(|v| v.trim().is_empty()) {
+                        return Err(CoreError::InvalidConfig(format!(
+                            "Stage 1 {:?} finding '{}' must include a non-empty {field}",
+                            finding.severity, finding.id
+                        )));
+                    }
+                }
+            }
             if !seen_finding_ids.insert(finding.id.as_str()) {
                 return Err(CoreError::InvalidConfig(format!(
                     "duplicate Stage 1 finding id '{}' from judge '{}'",
@@ -1063,10 +1192,30 @@ impl CouncilState {
     }
 
     /// Records a Stage 2 read-only trace audit classification and determines Stage 3 appeal routing.
+    /// Same as [`Self::submit_trace_audit_with_changed_files`] with no changed files.
     pub fn submit_trace_audit(
         &mut self,
         submission: TraceAuditSubmission,
     ) -> Result<TraceAuditOutcome, CoreError> {
+        self.submit_trace_audit_with_changed_files(submission, &[])
+    }
+
+    /// As [`Self::submit_trace_audit`], and refuses `BaselineProven` on a P0/P1 finding whose
+    /// `file` (with `\` as `/` and a leading `./` dropped) is one of `changed_files`, the
+    /// repo-relative paths the run changed in `base..head`: a file the run touched is not
+    /// baseline, so the auditor must use `AppealDefensible` or `Concede`. Nothing is recorded
+    /// when a submission is refused.
+    pub fn submit_trace_audit_with_changed_files(
+        &mut self,
+        submission: TraceAuditSubmission,
+        changed_files: &[String],
+    ) -> Result<TraceAuditOutcome, CoreError> {
+        let normalize = |p: &str| {
+            let p = p.trim().replace('\\', "/");
+            p.strip_prefix("./")
+                .map_or_else(|| p.clone(), ToOwned::to_owned)
+        };
+        let changed: BTreeSet<String> = changed_files.iter().map(|f| normalize(f)).collect();
         let missing_judges: Vec<&str> = self
             .expected_judges
             .iter()
@@ -1115,6 +1264,14 @@ impl CouncilState {
             }
             match entry.disposition {
                 TriageDisposition::BaselineProven => {
+                    if matches!(finding.severity, FindingSeverity::P0 | FindingSeverity::P1)
+                        && changed.contains(&normalize(&finding.file))
+                    {
+                        return Err(CoreError::InvalidConfig(format!(
+                            "trace_audit entry '{}' is BASELINE_PROVEN on '{}', a file this run changed; use APPEAL_DEFENSIBLE (appeal_defensible) or CONCEDE (concede) instead",
+                            entry.finding_id, finding.file
+                        )));
+                    }
                     baseline_withdrawn.push(entry.finding_id.clone());
                 }
                 TriageDisposition::Concede => {
@@ -1437,6 +1594,48 @@ impl CouncilState {
             }
         };
         self.to_run_summary_inner(hard_gates_passed, verdict)
+    }
+
+    /// The submission this council waits on next, and who owes it.
+    pub fn awaiting(&self) -> CouncilAwaiting {
+        let owed: Vec<String> = self
+            .expected_judges
+            .iter()
+            .filter(|j| !self.judge_submissions.contains_key(j.as_str()))
+            .cloned()
+            .collect();
+        if !owed.is_empty() {
+            return CouncilAwaiting::Judges(owed);
+        }
+        if self.trace_audit.is_none() {
+            return CouncilAwaiting::TraceAudit;
+        }
+        let owed: Vec<String> = self
+            .appeal_targets_map()
+            .into_keys()
+            .filter(|j| !self.appeals.contains_key(j.as_str()))
+            .collect();
+        if !owed.is_empty() {
+            return CouncilAwaiting::Appeals(owed);
+        }
+        if self.fix_round > 0 {
+            let mut owed: Vec<String> = self
+                .surviving_findings(false)
+                .into_iter()
+                .map(|sf| sf.judge_id)
+                .filter(|j| {
+                    self.fix_verifications
+                        .get(j)
+                        .is_none_or(|fv| fv.fix_round != self.fix_round)
+                })
+                .collect();
+            owed.sort();
+            owed.dedup();
+            if !owed.is_empty() {
+                return CouncilAwaiting::FixVerify(owed);
+            }
+        }
+        CouncilAwaiting::Nothing
     }
 
     fn is_stage1_complete(&self) -> bool {

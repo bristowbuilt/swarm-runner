@@ -227,6 +227,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             },
         );
         drop(active_guard);
+        self.apply_cached_provider_catalog(&broker);
 
         for brief in updated_briefs {
             self.emit(HubEvent::BriefUpdated {

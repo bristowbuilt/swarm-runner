@@ -23,7 +23,7 @@ use crate::adapters::secrets::{apply_vault_env_tokio, redact_with_vault_secrets}
 use crate::adapters::worktree_cache;
 use crate::core::advisor::{AttachmentPromptMeta, format_attachment_context};
 use crate::core::providers::Billing;
-use crate::core::types::{MemberName, RoleId};
+use crate::core::types::MemberName;
 
 /// Headless Claude Code CLI driver (`claude -p --output-format stream-json --mcp-config ...`).
 /// Gives every worker full workspace tools + our scoped board MCP server, delivers prompts over
@@ -283,6 +283,11 @@ pub struct PreparedClaudeCommand {
 /// `keep_api_key`: Claude Code said no subscription is signed in, so a saved key is what it runs
 /// on. Otherwise (a subscription, or no clear answer) the key is left out, so nothing is billed
 /// per use without that being certain.
+///
+/// A scout and a blind council member
+/// ([`crate::core::council::is_blind_council_member`] of `req.member`) get `--tools
+/// Read,Glob,Grep`: no shell, edits, subagents or worktrees, while MCP tools stay available. Any
+/// other read-only turn, such as the Advisor's, keeps its shell and loses only the edit tools.
 pub fn prepare_claude_command(
     req: &TurnRequest,
     mcp_config_path: &Path,
@@ -314,9 +319,10 @@ pub fn prepare_claude_command(
     if let Some(effort) = req.reasoning_effort {
         cmd.arg("--effort").arg(effort.claude_flag_value());
     }
-    if req.role == RoleId::Scout {
-        // A scout gets only the built-in tools that read and search (`--tools` lists built-ins
-        // and leaves MCP tools alone), so no shell, edits, subagents or worktrees.
+    if req.is_shell_denied() {
+        // A scout or blind council member gets only the built-in tools that read and search
+        // (`--tools` lists built-ins and leaves MCP tools alone), so no shell, edits, subagents
+        // or worktrees.
         cmd.arg("--tools").arg("Read,Glob,Grep");
     } else if req.read_only {
         // The Advisor keeps its shell for `git log`-style reads.

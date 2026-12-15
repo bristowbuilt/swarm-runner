@@ -901,6 +901,11 @@ fn inv_csa_2_broker_launch_and_fix_round_populate_council_diff_and_judge_briefs(
                     file: "src/auth.rs".to_owned(),
                     line: Some(2),
                     mechanism: "contradicts docs/SECURITY_SPEC.md".to_owned(),
+                    trigger_scenario: Some(
+                        "Call login() and compare with docs/SECURITY_SPEC.md".to_owned(),
+                    ),
+                    root_cause: Some("login() returns a value the spec forbids".to_owned()),
+                    suggested_fix: None,
                     rule5_tag: Rule5Tag::None,
                 }],
                 strengths: vec![],
@@ -945,6 +950,11 @@ fn inv_csa_2_broker_launch_and_fix_round_populate_council_diff_and_judge_briefs(
     write_f(
         &repo.join(".swarm/advisor.md"),
         "SWARM_BROKER_SECRET_HEAD2\n",
+    );
+    // A fix round must carry a regression test.
+    write_f(
+        &repo.join("tests/auth_regression.rs"),
+        "#[test]\nfn live_broker_fix_returns_two() {}\n",
     );
     let head2 = commit_all(&repo, "head2 fix");
 

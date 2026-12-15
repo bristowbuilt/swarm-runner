@@ -59,6 +59,16 @@ pub struct TurnRequest {
     pub activity_tx: Option<mpsc::UnboundedSender<ActivityEvent>>,
 }
 
+impl TurnRequest {
+    /// Whether this turn runs with no shell at all and only read/search tools: a scout's, or a
+    /// blind council member's ([`crate::core::council::is_blind_council_member`]). Other
+    /// read-only turns, such as the Advisor's, keep a shell for read-only commands.
+    pub fn is_shell_denied(&self) -> bool {
+        self.role == RoleId::Scout
+            || crate::core::council::is_blind_council_member(self.member.as_str())
+    }
+}
+
 /// Outcome of a single worker turn.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TurnOutcome {

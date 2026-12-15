@@ -9,6 +9,33 @@ use crate::core::verify_pack::VerificationPackRun;
 use super::{BuilderTip, ProofDetail, ProofKind, ProofRecord, SafetyProof, VerificationLedger};
 
 impl VerificationLedger {
+    /// Keeps `findings` beside sign-off `record`; nothing is stored for none.
+    pub fn attach_findings(&mut self, record: &ProofRecord, findings: Vec<super::ReviewFinding>) {
+        if !findings.is_empty() {
+            self.signoff_findings.push(super::SignOffFindings {
+                runner: record.runner.clone(),
+                recorded_at_utc: record.recorded_at_utc.clone(),
+                findings,
+            });
+        }
+    }
+
+    /// Every sign-off as a [`super::QaSignOff`], each with the findings recorded with it.
+    pub fn qa_signoffs(&self) -> Vec<super::QaSignOff> {
+        self.sign_offs()
+            .filter_map(|r| {
+                let mut signoff = r.to_qa_signoff(Vec::new())?;
+                signoff.findings = self
+                    .signoff_findings
+                    .iter()
+                    .find(|f| f.runner == r.runner && f.recorded_at_utc == r.recorded_at_utc)
+                    .map(|f| f.findings.clone())
+                    .unwrap_or_default();
+                Some(signoff)
+            })
+            .collect()
+    }
+
     /// Appends a proof record while keeping bulky check/pack/formal records bounded.
     pub fn record(&mut self, record: ProofRecord) {
         let kind = record.kind;

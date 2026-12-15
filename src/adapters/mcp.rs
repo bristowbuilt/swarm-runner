@@ -122,12 +122,7 @@ fn project_board_verification(
         .map(|ledger| ledger.proofs.clone())
         .unwrap_or_default();
     let qa_sign_offs: Vec<QaSignOff> = verification
-        .map(|ledger| {
-            ledger
-                .sign_offs()
-                .filter_map(|r| r.to_qa_signoff(Vec::new()))
-                .collect()
-        })
+        .map(crate::core::completion::VerificationLedger::qa_signoffs)
         .unwrap_or_default();
     let safety_proofs: Vec<Value> = verification
         .map(|ledger| {
@@ -560,6 +555,8 @@ fn handle_swarm_add(
     let workspace = match args.get("workspace").and_then(Value::as_str) {
         Some("share") => WorkspaceMode::Share,
         Some("branch") => WorkspaceMode::Branch,
+        // A spec author commits its spec and outlines, so by default it gets its own worktree.
+        None if role == RoleId::SpecAuthor => WorkspaceMode::Share,
         _ => WorkspaceMode::Inherit,
     };
     let channels = string_array_arg(args, "channels");
@@ -683,9 +680,10 @@ fn handle_post_message(
     Ok(val)
 }
 
-/// Defense-in-depth blinding guard for blind council judges: refuses board-history reads
-/// (`read_board`, `swarm_wait`, etc.), `.swarm/**` path arguments, and `stage: "trace_audit"`
-/// submissions. Normal reviewers and coordinator are unaffected.
+/// Defense-in-depth blinding guard for blind council judges: an allowlist of `council_submit`
+/// (stages `judge`, `appeal`, `fix_verify`) and `impact_scan`, with no `.swarm/**` path
+/// argument ([`crate::core::council::check_council_judge_mcp_access`]). Normal reviewers and
+/// coordinator are unaffected.
 fn refuse_blind_council_judge_tool(
     broker: &SwarmBroker,
     actor: &MemberName,
@@ -862,7 +860,8 @@ fn handle_pdd_tool(
     match action {
         "status" => {
             let specs = broker.list_pdd_specs().map_err(|e| e.to_string())?;
-            Ok(json!({ "specs": specs }))
+            let receipts = broker.jev_spec_receipts().map_err(|e| e.to_string())?;
+            Ok(json!({ "specs": specs, "jev_spec_receipts": receipts }))
         }
         "submit_spec" => {
             let spec_id = req_str(args, "spec_id")?.to_owned();
@@ -873,6 +872,8 @@ fn handle_pdd_tool(
                 .get("tier")
                 .and_then(|v| serde_json::from_value::<ProofTier>(v.clone()).ok());
             let command = |key: &str| args.get(key).and_then(Value::as_str).map(ToOwned::to_owned);
+            let latest_receipt = |id: &str| broker.jev_spec_receipt(id).ok().flatten();
+            let before = latest_receipt(&spec_id).map(|r| r.receipt.id);
             let spec = broker
                 .submit_pdd_spec_with_supersedes(
                     actor,
@@ -885,7 +886,14 @@ fn handle_pdd_tool(
                     &supersedes,
                 )
                 .map_err(|e| e.to_string())?;
-            serde_json::to_value(spec).map_err(|e| e.to_string())
+            let mut body = serde_json::to_value(&spec).map_err(|e| e.to_string())?;
+            // Only a receipt this submission recorded; an older one belongs to an earlier revision.
+            if let Some(receipt) = latest_receipt(&spec.spec_id)
+                .filter(|r| before.as_deref() != Some(r.receipt.id.as_str()))
+            {
+                body["jev_receipt"] = serde_json::to_value(receipt).map_err(|e| e.to_string())?;
+            }
+            Ok(body)
         }
         // Retired: spec lock no longer needs vacuity probes. Accepted so older clients don't error.
         "record_probe" => Ok(json!({
@@ -934,9 +942,11 @@ fn handle_pdd_tool(
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned);
             // Locking runs the spec's build and tests, which can take minutes.
-            let spec = off_the_async_threads(|| broker.lock_pdd_spec(actor, spec_id, commit_sha))
-                .map_err(|e| e.to_string())?;
-            serde_json::to_value(spec).map_err(|e| e.to_string())
+            let report = off_the_async_threads(|| {
+                broker.lock_pdd_spec_with_report(actor, spec_id, commit_sha)
+            })
+            .map_err(|e| e.to_string())?;
+            serde_json::to_value(report).map_err(|e| e.to_string())
         }
         "withdraw_spec" => {
             let spec_id = req_str(args, "spec_id")?;
@@ -1014,8 +1024,25 @@ fn string_or_array_arg(args: &Value, key: &str) -> Result<Vec<String>, String> {
     }
 }
 
+/// The tools `actor` is offered. A blind council member gets only what its guard allows: a
+/// whole-run judge `council_submit` and `impact_scan`, a spec-council delegate `council_submit`.
 fn tool_descriptors_for(actor: &MemberName) -> Vec<Value> {
-    tool_descriptors_with_wait(actor.is_coordinator())
+    let name = actor.as_str();
+    let blind_allowed: &[&str] = if crate::core::council::is_council_judge_identity(name) {
+        &["council_submit", "impact_scan"]
+    } else if crate::core::council::is_spec_challenger_name(name) {
+        &["council_submit"]
+    } else {
+        return tool_descriptors_with_wait(actor.is_coordinator());
+    };
+    tool_descriptors_with_wait(false)
+        .into_iter()
+        .filter(|t| {
+            t["name"]
+                .as_str()
+                .is_some_and(|n| blind_allowed.contains(&n))
+        })
+        .collect()
 }
 
 fn tool_descriptors() -> Vec<Value> {
@@ -1036,7 +1063,7 @@ fn tool_descriptors_with_wait(include_swarm_wait: bool) -> Vec<Value> {
                     "role": { "type": "string" },
                     "brief": { "type": "string" },
                     "model": { "type": "string" },
-                    "workspace": { "type": "string", "enum": ["inherit", "share", "branch"] },
+                    "workspace": { "type": "string", "enum": ["inherit", "share", "branch"], "description": "Defaults to share (own worktree) for a spec-author, inherit otherwise." },
                     "channels": { "type": "array", "items": { "type": "string" } },
                     "fork": { "type": "string" },
                     "owned_paths": { "type": "array", "items": { "type": "string" } },

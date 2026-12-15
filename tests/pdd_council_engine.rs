@@ -139,6 +139,11 @@ fn p1_finding(id: &str, file: &str, line: u32, mechanism: &str) -> CouncilFindin
         file: file.to_owned(),
         line: Some(line),
         mechanism: mechanism.to_owned(),
+        trigger_scenario: Some(
+            "Call the cited code path with the input the mechanism names".to_owned(),
+        ),
+        root_cause: Some("The cited line does not enforce the stated contract".to_owned()),
+        suggested_fix: None,
         rule5_tag: Rule5Tag::None,
     }
 }
@@ -1646,6 +1651,9 @@ fn inv_c2_5_concede_partial_panel_missing_triage_and_p2_non_blocking() {
         file: "src/core/council.rs".to_owned(),
         line: Some(15),
         mechanism: "Minor naming polish".to_owned(),
+        trigger_scenario: None,
+        root_cause: None,
+        suggested_fix: None,
         rule5_tag: Rule5Tag::None,
     });
     p2_only.submit_judge(j1_p2).expect("j1");

@@ -287,6 +287,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             },
         );
         drop(active_guard);
+        self.apply_cached_provider_catalog(&broker);
 
         if let Ok(mut cache) = self.historical_brokers.lock() {
             cache.remove(&(repo_id.to_owned(), run_id.to_owned()));
@@ -787,7 +788,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             let role = rec.as_ref().map_or(RoleId::Coordinator, |m| m.role);
             let role_target = cfg.resolve(role);
             rec.as_ref()
-                .and_then(|m| cfg.configured_target(&role_target, &m.model).cloned())
+                .and_then(|m| cfg.configured_target_for_member(&role_target, &m.model))
                 .unwrap_or(role_target)
         })
     }
