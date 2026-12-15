@@ -631,9 +631,21 @@ fn maybe_spawn_provider_probe(enabled: bool, broker: &Arc<SwarmBroker>) {
 /// A new worker's first message. A blind council member
 /// ([`crate::core::council::is_blind_council_member`]) gets its assignment only: no run goal, no
 /// project-notes path and no member notes.
-///
-/// Slice A outline: blind members still get all three until implemented.
 pub fn worker_first_message(broker: &SwarmBroker, added: &AddedWorker) -> String {
+    member_first_message(broker, &added.name, added.brief_seq, &added.brief)
+}
+
+/// The first message of member `name` with brief `brief`: the run goal, project notes and member
+/// notes, except for a blind council member, which gets its assignment only.
+fn member_first_message(
+    broker: &SwarmBroker,
+    name: &MemberName,
+    brief_seq: Seq,
+    brief: &str,
+) -> String {
+    if crate::core::council::is_blind_council_member(name.as_str()) {
+        return compose_worker_first_message(None, None, &[], brief_seq, brief);
+    }
     // ponytail: a campaign goal holds every ticket; trim it to the worker's own ticket if size hurts.
     let goal = broker.get_goal().ok().flatten();
     let project_notes = broker.repo_root().join(".swarm").join("advisor.md");
@@ -641,8 +653,8 @@ pub fn worker_first_message(broker: &SwarmBroker, added: &AddedWorker) -> String
         goal.as_deref(),
         project_notes.is_file().then_some(project_notes.as_path()),
         &broker.list_notes(),
-        added.brief_seq,
-        &added.brief,
+        brief_seq,
+        brief,
     )
 }
 

@@ -7,16 +7,76 @@ use crate::core::council::{CouncilSubmitPayload, SpecReviewSubmission};
 use crate::core::types::MemberName;
 
 pub(super) fn council_submit_tool_descriptor() -> Value {
+    let severity = json!({ "type": "string", "enum": ["p0", "p1", "p2"] });
+    let finding = json!({
+        "type": "object",
+        "description": "A judge finding (`judge`: id, severity, file, line, mechanism; P0/P1 also need trigger_scenario and root_cause) or a spec-council finding (`spec_review`: category, file, line, summary).",
+        "required": ["file"],
+        "properties": {
+            "id": { "type": "string" },
+            "severity": severity,
+            "category": { "type": "string", "enum": ["spec_contradiction", "hollow_test", "missing_assertion", "contract_mismatch"] },
+            "file": { "type": "string" },
+            "line": { "type": "integer" },
+            "mechanism": { "type": "string" },
+            "summary": { "type": "string" },
+            "trigger_scenario": { "type": "string", "description": "Required on P0/P1: the concrete input or sequence that triggers the defect." },
+            "root_cause": { "type": "string", "description": "Required on P0/P1: why the defect happens." },
+            "suggested_fix": { "type": "string" },
+            "rule5_tag": { "type": "string", "enum": ["none", "inherited_baseline_gap", "spec_conflict", "guard_forced_primitive"] }
+        }
+    });
+    let appeal_bullet = json!({
+        "type": "object",
+        "required": ["file", "citation", "rationale"],
+        "properties": {
+            "file": { "type": "string" },
+            "line": { "type": "integer" },
+            "citation": { "type": "string" },
+            "rationale": { "type": "string" }
+        }
+    });
+    let entry = json!({
+        "type": "object",
+        "required": ["finding_id", "judge_id", "severity", "disposition", "rationale"],
+        "properties": {
+            "finding_id": { "type": "string" },
+            "judge_id": { "type": "string" },
+            "severity": severity,
+            "disposition": { "type": "string", "enum": ["concede", "baseline_proven", "appeal_defensible"] },
+            "rationale": { "type": "string" },
+            "appeal_bullets": { "type": "array", "items": appeal_bullet }
+        }
+    });
+    let decision = json!({
+        "type": "object",
+        "required": ["finding_id", "ruling", "rationale"],
+        "properties": {
+            "finding_id": { "type": "string" },
+            "ruling": { "type": "string", "enum": ["uphold", "dismiss"] },
+            "rationale": { "type": "string" },
+            "score_delta": { "type": "integer" }
+        }
+    });
+    let verify_item = json!({
+        "type": "object",
+        "required": ["finding_id", "status", "note"],
+        "properties": {
+            "finding_id": { "type": "string" },
+            "status": { "type": "string", "enum": ["resolved", "still_open"] },
+            "note": { "type": "string" }
+        }
+    });
     json!({
         "name": "council_submit",
-        "description": "Coordinate and submit structured 2-judge blind council stages (`start`, `downgrade`, `judge`, `trace_audit`, `appeal`, `start_fix_round`, `fix_verify`) and lightweight parallel spec-council stages (`spec_start`, `spec_review`). `start`, `spec_start`, `downgrade`, and `start_fix_round` are coordinator-only; delegate/judge stages enforce bearer-token identity and stage/role separation.",
+        "description": "Coordinate and submit structured 2-judge blind council stages (`start`, `status`, `downgrade`, `judge`, `trace_audit`, `appeal`, `start_fix_round`, `fix_verify`) and lightweight parallel spec-council stages (`spec_start`, `spec_review`). `status` (read-only) reports where the council stands and the next action. `start`, `spec_start`, `downgrade`, and `start_fix_round` are coordinator-only; delegate/judge stages enforce bearer-token identity and stage/role separation.",
         "inputSchema": {
             "type": "object",
             "required": ["stage"],
             "properties": {
                 "stage": {
                     "type": "string",
-                    "enum": ["start", "downgrade", "judge", "trace_audit", "appeal", "start_fix_round", "fix_verify", "spec_start", "spec_review"]
+                    "enum": ["start", "status", "downgrade", "judge", "trace_audit", "appeal", "start_fix_round", "fix_verify", "spec_start", "spec_review"]
                 },
                 "explicit": { "type": "boolean" },
                 "reason": { "type": "string" },
@@ -35,14 +95,14 @@ pub(super) fn council_submit_tool_descriptor() -> Value {
                     "type": "object",
                     "additionalProperties": { "type": "integer" }
                 },
-                "findings": { "type": "array", "items": { "type": "object" } },
+                "findings": { "type": "array", "items": finding },
                 "strengths": { "type": "array", "items": { "type": "string" } },
                 "weaknesses": { "type": "array", "items": { "type": "string" } },
-                "entries": { "type": "array", "items": { "type": "object" } },
-                "decisions": { "type": "array", "items": { "type": "object" } },
+                "entries": { "type": "array", "items": entry },
+                "decisions": { "type": "array", "items": decision },
                 "adjusted_total_score": { "type": "integer" },
                 "fix_round": { "type": "integer" },
-                "items": { "type": "array", "items": { "type": "object" } }
+                "items": { "type": "array", "items": verify_item }
             }
         }
     })

@@ -505,14 +505,31 @@ impl ModelsConfig {
     /// command, effort and billing, and no fallbacks), so a council judge on a tool no role is
     /// configured for runs on its own tool instead of the reviewer's. The judge entry's
     /// `reasoning_effort` and `billing` are returned as configured, `None` included.
-    ///
-    /// Slice A outline: only [`Self::configured_target`] is consulted until implemented.
     pub fn configured_target_for_member(
         &self,
         role_target: &RoleModelTarget,
         model: &str,
     ) -> Option<RoleModelTarget> {
-        self.configured_target(role_target, model).cloned()
+        self.configured_target(role_target, model)
+            .cloned()
+            .or_else(|| self.council_judge_target(model))
+    }
+
+    /// The `[council].judges` entry naming `model`, as a target with no fallbacks.
+    fn council_judge_target(&self, model: &str) -> Option<RoleModelTarget> {
+        self.council
+            .judges
+            .iter()
+            .find(|j| j.model == model)
+            .map(|j| RoleModelTarget {
+                driver: j.driver.clone(),
+                provider: j.provider.clone(),
+                model: j.model.clone(),
+                command: j.command.clone(),
+                reasoning_effort: j.reasoning_effort,
+                billing: j.billing,
+                fallbacks: Vec::new(),
+            })
     }
 
     /// Validates that `defaults`, every role and every fallback name a non-empty `driver` and

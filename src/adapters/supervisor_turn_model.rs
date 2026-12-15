@@ -165,17 +165,19 @@ impl TurnModel {
 ///   subscription role onto a key.
 /// - A `[council].judges` entry (only `configured_target_for_member` names the model): the
 ///   judge's own `reasoning_effort` and `billing` are kept as configured.
-///
-/// Slice A outline: effort and billing are replaced for every target until implemented.
 pub fn resolve_member_turn_target(
     cfg: &ModelsConfig,
     role_target: &RoleModelTarget,
     model: &str,
 ) -> Option<RoleModelTarget> {
-    let mut t = cfg.configured_target_for_member(role_target, model)?;
-    t.reasoning_effort = None;
-    t.billing = role_target.billing;
-    Some(t)
+    if let Some(t) = cfg.configured_target(role_target, model) {
+        return Some(RoleModelTarget {
+            reasoning_effort: None,
+            billing: role_target.billing,
+            ..t.clone()
+        });
+    }
+    cfg.configured_target_for_member(role_target, model)
 }
 
 pub(super) fn member_model(broker: &SwarmBroker, name: &MemberName) -> Option<String> {

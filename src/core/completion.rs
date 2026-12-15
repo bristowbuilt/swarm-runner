@@ -20,43 +20,57 @@ pub fn evaluate_completion_gate(ctx: &CompletionGateContext<'_>) -> CompletionGa
     result
 }
 
+/// What `@coordinator` can do about a blocking council decision; an override reason is not one.
+const COUNCIL_REMEDIATION_HINT: &str = "override_gate_reason does not pass the council gate. Next: \
+council_submit{stage:\"start\"} to (re)start the council on the current HEAD, \
+council_submit{stage:\"start_fix_round\"} after landing a fix for surviving P0/P1 findings, \
+council_submit{stage:\"downgrade\"} with a reason to fall back to a single reviewer, or escalate \
+the surviving P0/P1 findings to the owner.";
+
 /// Adds the council's check and, for a blocking decision, its blocker.
 ///
-/// Slice A contract: a blocking council decision (`pending`, `trigger_remediation`,
-/// `escalate_to_owner`, `blocked_hard_gates`) ignores `override_reason`: the result is not
-/// passed and not overridden, and records no override reason, whatever the other gates say. The
-/// blocker's detail sends `@coordinator` to `council_submit` with `stage:"start"`,
-/// `stage:"start_fix_round"` or `stage:"downgrade"`, or to escalate surviving P0/P1 findings to
-/// the owner. With no council decision or `allow_done`, `override_reason` keeps passing the
-/// other gates.
-///
-/// Slice A outline: an override reason of the minimum length still passes a blocking council
-/// decision until implemented.
+/// A blocking council decision (`pending`, `trigger_remediation`, `escalate_to_owner`,
+/// `blocked_hard_gates`) ignores `override_reason`: the result is not passed and not overridden,
+/// and records no override reason, whatever the other gates say. The blocker's detail sends
+/// `@coordinator` to `council_submit` with `stage:"start"`, `stage:"start_fix_round"` or
+/// `stage:"downgrade"`, or to escalate surviving P0/P1 findings to the owner. With no council
+/// decision or `allow_done`, `override_reason` keeps passing the other gates.
 fn apply_council_gate(ctx: &CompletionGateContext<'_>, result: &mut CompletionGateResult) {
+    use crate::core::council::CouncilGateDecision;
+
     let Some(decision) = ctx.council_gate else {
         return;
     };
 
     let (check, blocker) = council_gate_check_and_blocker(decision);
     result.checks.push(check);
-    let Some(blocker) = blocker else {
+    let Some(mut blocker) = blocker else {
         return;
     };
-    result.blockers.push(blocker);
 
-    if let Some(reason) = ctx
-        .override_reason
-        .map(str::trim)
-        .filter(|r| r.chars().count() >= MIN_GATE_OVERRIDE_LEN)
-    {
-        result.passed = true;
-        result.overridden = true;
-        result.override_reason = Some(reason.to_owned());
-    } else {
-        result.passed = false;
-        result.overridden = false;
-        result.override_reason = None;
+    if matches!(decision, CouncilGateDecision::AllowDone { .. }) {
+        result.blockers.push(blocker);
+        if let Some(reason) = ctx
+            .override_reason
+            .map(str::trim)
+            .filter(|r| r.chars().count() >= MIN_GATE_OVERRIDE_LEN)
+        {
+            result.passed = true;
+            result.overridden = true;
+            result.override_reason = Some(reason.to_owned());
+        } else {
+            result.passed = false;
+            result.overridden = false;
+            result.override_reason = None;
+        }
+        return;
     }
+
+    blocker.detail = format!("{} {COUNCIL_REMEDIATION_HINT}", blocker.detail);
+    result.blockers.push(blocker);
+    result.passed = false;
+    result.overridden = false;
+    result.override_reason = None;
 }
 
 fn council_gate_check_and_blocker(

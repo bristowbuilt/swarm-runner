@@ -845,10 +845,6 @@ fn tool_allowed(
 /// ([`crate::core::council::is_blind_council_member`] of `req.member`) is judged by
 /// [`is_scout_tool_allowed`]: no shell at all. Any other read-only turn, such as the Advisor's,
 /// is judged by [`crate::core::advisor::is_read_only_acp_tool_allowed`].
-///
-/// Slice A outline: a blind council member still keeps the Advisor's rules until implemented
-/// (in `ReadOpts::from_req`), so its `council_submit` call is denied and its read-only shell
-/// commands are allowed.
 pub fn is_acp_turn_tool_allowed(
     req: &TurnRequest,
     kind: Option<&str>,
@@ -874,14 +870,12 @@ impl<'a> ReadOpts<'a> {
     /// tools (`council_submit`, `impact_scan`) run and every shell command or edit is denied.
     /// Any other read-only turn, such as the Advisor's (`member` `advisor`), keeps its shell
     /// for read-only commands.
-    ///
-    /// Slice A outline: only scouts lose the shell until implemented.
     pub(super) fn from_req(req: &'a TurnRequest) -> Self {
         Self {
             member: &req.member,
             activity_tx: req.activity_tx.as_ref(),
             read_only: req.read_only,
-            allow_shell: req.role != crate::core::types::RoleId::Scout,
+            allow_shell: !req.is_shell_denied(),
             collected_text: None,
         }
     }

@@ -10,7 +10,7 @@ use crate::adapters::broker::SwarmBroker;
 use crate::adapters::drivers::{ActivityEvent, TurnExecutor, TurnRequest};
 use crate::adapters::provider::ProviderError;
 use crate::core::board::{BoardPost, SpawnFailureAction, format_spawn_blocked_summary};
-use crate::core::packs::{PromptInputs, compose_worker_first_message, compose_worker_prompt};
+use crate::core::packs::{PromptInputs, compose_worker_prompt};
 use crate::core::types::{MemberName, MemberState, RoleId, Seq};
 
 #[path = "supervisor_turn_recovery.rs"]
@@ -651,17 +651,12 @@ pub fn build_member_system_prompt(broker: &SwarmBroker, name: &MemberName, role:
 
 /// Whether a member's turns run in a read-only sandbox: every scout, and every blind council
 /// member ([`crate::core::council::is_blind_council_member`]) whatever its role.
-///
-/// Slice A outline: only scouts are read-only until implemented.
 pub fn is_member_read_only(role: RoleId, name: &MemberName) -> bool {
-    let _ = name;
-    role == RoleId::Scout
+    role == RoleId::Scout || crate::core::council::is_blind_council_member(name.as_str())
 }
 
 /// Puts a parked worker's deferred first message in front of its first `wakeup`. A blind council
 /// member gets its assignment only, as in [`super::worker_first_message`].
-///
-/// Slice A outline: blind members still get the goal and notes until implemented.
 pub fn prepend_parked_brief_if_any(
     broker: &SwarmBroker,
     name: &MemberName,
@@ -670,15 +665,7 @@ pub fn prepend_parked_brief_if_any(
     let Some((brief_seq, brief)) = broker.take_parked_brief(name) else {
         return wakeup;
     };
-    let goal = broker.get_goal().ok().flatten();
-    let project_notes = broker.repo_root().join(".swarm").join("advisor.md");
-    let first = compose_worker_first_message(
-        goal.as_deref(),
-        project_notes.is_file().then_some(project_notes.as_path()),
-        &broker.list_notes(),
-        brief_seq,
-        &brief,
-    );
+    let first = super::member_first_message(broker, name, brief_seq, &brief);
     format!("{first}\n\n{wakeup}")
 }
 

@@ -789,12 +789,21 @@ pub fn is_worktree_pristine(dir: &Path, skip: &[&str]) -> Result<bool, GitError>
 
 /// The paths that keep [`is_worktree_pristine`] from holding, as `git status` names them.
 pub fn uncommitted_paths(dir: &Path, skip: &[&str]) -> Result<Vec<String>, GitError> {
+    status_paths(dir, skip, "--untracked-files=all")
+}
+
+/// As [`uncommitted_paths`], counting only tracked files: untracked files are left out.
+pub fn uncommitted_tracked_paths(dir: &Path, skip: &[&str]) -> Result<Vec<String>, GitError> {
+    status_paths(dir, skip, "--untracked-files=no")
+}
+
+fn status_paths(dir: &Path, skip: &[&str], untracked: &str) -> Result<Vec<String>, GitError> {
     // `--no-optional-locks`: a plain `git status` rewrites the index file to refresh it.
     let mut args = vec![
         "--no-optional-locks",
         "status",
         "--porcelain",
-        "--untracked-files=all",
+        untracked,
         "--ignore-submodules=none",
     ];
     let excludes = exclude_pathspecs(skip);
@@ -934,6 +943,13 @@ pub fn remove_clean_worktree(repo: &Path, worktree_dir: &Path) -> Result<(), Git
     let wt_str = worktree_dir.to_string_lossy().to_string();
     run_git(repo, &["worktree", "remove", "--", &wt_str])?;
     Ok(())
+}
+
+/// The unified patch between two commits (`git diff --no-color --no-ext-diff <base> <head>`).
+pub fn diff_patch_between(repo: &Path, base: &str, head: &str) -> Result<String, GitError> {
+    let base = resolve_or_accept_hex_sha(repo, base)?;
+    let head = resolve_or_accept_hex_sha(repo, head)?;
+    run_git(repo, &["diff", "--no-color", "--no-ext-diff", &base, &head])
 }
 
 /// Computes total `(added_lines, removed_lines)` between `base_sha` and `head_rev`.

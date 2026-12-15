@@ -393,8 +393,6 @@ pub fn compose_pi_prompt(
 /// ([`crate::core::council::is_blind_council_member`] of `req.member`) also get
 /// `--no-extensions`, so no discovered extension can add a tool; the explicit `-e` board bridge
 /// still loads.
-///
-/// Slice A outline: only scouts get `--no-extensions` until implemented.
 pub fn build_pi_rpc_args(req: &TurnRequest, extension_path: Option<&Path>) -> Vec<String> {
     let mut args = vec!["--mode".to_owned(), "rpc".to_owned()];
 
@@ -416,7 +414,7 @@ pub fn build_pi_rpc_args(req: &TurnRequest, extension_path: Option<&Path>) -> Ve
         args.push("--tools".to_owned());
         args.push("read,grep,find,ls".to_owned());
     }
-    if req.role == crate::core::types::RoleId::Scout {
+    if req.is_shell_denied() {
         // No discovered extensions, so none can add tools; the explicit `-e` board bridge still loads.
         args.push("--no-extensions".to_owned());
     }

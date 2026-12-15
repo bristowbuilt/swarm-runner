@@ -683,9 +683,10 @@ fn handle_post_message(
     Ok(val)
 }
 
-/// Defense-in-depth blinding guard for blind council judges: refuses board-history reads
-/// (`read_board`, `swarm_wait`, etc.), `.swarm/**` path arguments, and `stage: "trace_audit"`
-/// submissions. Normal reviewers and coordinator are unaffected.
+/// Defense-in-depth blinding guard for blind council judges: an allowlist of `council_submit`
+/// (stages `judge`, `appeal`, `fix_verify`) and `impact_scan`, with no `.swarm/**` path
+/// argument ([`crate::core::council::check_council_judge_mcp_access`]). Normal reviewers and
+/// coordinator are unaffected.
 fn refuse_blind_council_judge_tool(
     broker: &SwarmBroker,
     actor: &MemberName,
@@ -1014,8 +1015,25 @@ fn string_or_array_arg(args: &Value, key: &str) -> Result<Vec<String>, String> {
     }
 }
 
+/// The tools `actor` is offered. A blind council member gets only what its guard allows: a
+/// whole-run judge `council_submit` and `impact_scan`, a spec-council delegate `council_submit`.
 fn tool_descriptors_for(actor: &MemberName) -> Vec<Value> {
-    tool_descriptors_with_wait(actor.is_coordinator())
+    let name = actor.as_str();
+    let blind_allowed: &[&str] = if crate::core::council::is_council_judge_identity(name) {
+        &["council_submit", "impact_scan"]
+    } else if crate::core::council::is_spec_challenger_name(name) {
+        &["council_submit"]
+    } else {
+        return tool_descriptors_with_wait(actor.is_coordinator());
+    };
+    tool_descriptors_with_wait(false)
+        .into_iter()
+        .filter(|t| {
+            t["name"]
+                .as_str()
+                .is_some_and(|n| blind_allowed.contains(&n))
+        })
+        .collect()
 }
 
 fn tool_descriptors() -> Vec<Value> {

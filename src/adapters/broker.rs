@@ -1062,10 +1062,9 @@ impl SwarmBroker {
     /// [`Self::refresh_known_healthy_providers`]. Tests record a hand-built catalog here or call
     /// [`Self::set_known_healthy_providers`]; nothing probes a provider CLI unless one of those
     /// production callers runs.
-    ///
-    /// Slice A outline: records nothing until implemented.
     pub fn record_provider_catalog(&self, catalog: &crate::core::providers::ProviderCatalog) {
-        let _ = catalog;
+        let ready = ready_providers(catalog);
+        self.set_known_healthy_providers((!ready.is_empty()).then_some(ready));
     }
 
     /// Probes the provider CLIs for this run's Hub home (blocking, bounded per probe, on a
@@ -1079,11 +1078,14 @@ impl SwarmBroker {
     /// a run under test never spawns provider CLIs and its model selection does not depend on
     /// what is installed on the machine; a council launch given a provider list (every test)
     /// neither probes nor records.
-    ///
-    /// Slice A outline: probes and returns the ready providers, but records nothing, until
-    /// implemented.
     pub fn refresh_known_healthy_providers(&self) -> Vec<crate::core::providers::ProviderId> {
-        broker_gates::discover_healthy_providers_blocking(&self.effective_hub_home())
+        let Some(catalog) =
+            broker_gates::discover_provider_catalog_blocking(&self.effective_hub_home())
+        else {
+            return Vec::new();
+        };
+        self.record_provider_catalog(&catalog);
+        ready_providers(&catalog)
     }
 
     fn resolve_worker_model(
@@ -1099,15 +1101,12 @@ impl SwarmBroker {
     /// reviewer this picks a model family other than the ticket reviewer's (whole-run reviewer)
     /// or the spec author's (ticket reviewer); with `healthy_providers` given, a candidate whose
     /// provider is not in the list is skipped. `None` skips nothing.
-    ///
-    /// Slice A outline: `healthy_providers` is ignored until implemented.
     pub fn resolve_worker_model_with_healthy(
         &self,
         role: RoleId,
         ticket: Option<&str>,
         healthy_providers: Option<&[crate::core::providers::ProviderId]>,
     ) -> Result<String, BrokerError> {
-        let _ = healthy_providers;
         if role == RoleId::Reviewer {
             let (prior_reviewer_model, spec_author_model) = {
                 let guard = self.lock_store()?;
@@ -1157,7 +1156,7 @@ impl SwarmBroker {
                 && let Ok(selection) = crate::core::providers::select_whole_run_reviewer(
                     &self.models_config,
                     &ticket_model,
-                    None,
+                    healthy_providers,
                 )
             {
                 return Ok(selection.target.model);
@@ -1173,7 +1172,7 @@ impl SwarmBroker {
                 if let Ok(selection) = crate::core::providers::select_spec_reviewer(
                     &self.models_config,
                     &author_target,
-                    None,
+                    healthy_providers,
                 ) {
                     return Ok(selection.target.model);
                 }
@@ -2211,6 +2210,17 @@ fn stamp_initial_telemetry_meta(store: &BoardStore) -> Result<(), StoreError> {
         }
         Ok(())
     })
+}
+
+fn ready_providers(
+    catalog: &crate::core::providers::ProviderCatalog,
+) -> Vec<crate::core::providers::ProviderId> {
+    catalog
+        .providers
+        .iter()
+        .filter(|p| p.ready)
+        .map(|p| p.id)
+        .collect()
 }
 
 #[cfg(test)]
