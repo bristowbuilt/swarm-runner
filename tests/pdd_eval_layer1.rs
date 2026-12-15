@@ -3,10 +3,12 @@
 //!
 //! Invariants:
 //! - INV-EV-1 (Runtime Truth Stamps): `SwarmBroker::open_with_models_config` stamps
-//!   `meta["swarm_runner_version"] = env!("CARGO_PKG_VERSION")` and RFC3339
-//!   `meta["started_at_utc"]` idempotently (preserving prior values on cold reopen);
-//!   in-place `submit_pdd_spec_with_supersedes` revisions increment per-`spec_id` counts
-//!   in `meta["spec_revisions"]` (`BTreeMap<String, u64>`) without counting initial
+//!   `meta["swarm_runner_version"] = env!("CARGO_PKG_VERSION")`, RFC3339
+//!   `meta["started_at_utc"]`, `meta["premature_parks"] = "0"`, and
+//!   `meta["spec_revisions"] = "{}"` idempotently (preserving prior values on cold reopen so
+//!   clean instrumented runs record real zeros without skewing medians, while pre-T2 legacy runs
+//!   stay `None`); in-place `submit_pdd_spec_with_supersedes` revisions increment per-`spec_id`
+//!   counts in `meta["spec_revisions"]` (`BTreeMap<String, u64>`) without counting initial
 //!   submissions or rejected mutations; `SwarmBroker::record_run_finished(outcome)` stamps
 //!   `meta["finished_at_utc"]` and `meta["run_outcome"]` (`completed | interrupted | stopped | failed`)
 //!   and rejects invalid outcomes without clobbering prior state; and live `SwarmSupervisor`
@@ -18,10 +20,12 @@
 //!   when absent, or creating a 3rd SQLite DB), survive pre-v0.2 databases lacking
 //!   `council_*`, `jev_receipts`, `pdd_specs`, `members.owned_paths_json`, or `advisor.db`,
 //!   emit `None` (NEVER fake `0`/`0.0`) for unrecorded gates, derive `wall_clock_secs` from
-//!   `messages.timestamp_utc` on legacy runs, accurately extract all 30 `RunEvalSnapshot`
-//!   fields + `advisor.db` left-joins (`run_records`, `swarm_escalations`, `pr_babysit_state`)
-//!   on modern runs, and isolate corrupt `run.db` files with visible warnings while preserving
-//!   all healthy runs.
+//!   `messages.timestamp_utc` on legacy runs, preserve real observed zeros (`Some(0)`) for
+//!   `premature_parks`, `spec_revisions_total`, and `human_escalations` on modern instrumented
+//!   runs (and when `advisor.db` has `swarm_escalations`), accurately extract all 30
+//!   `RunEvalSnapshot` fields + `advisor.db` left-joins (`run_records`, `swarm_escalations`,
+//!   `pr_babysit_state`), and isolate corrupt `run.db` files with visible warnings while
+//!   preserving all healthy runs.
 //! - INV-EV-3 (Pure Rollup, Quantiles & Formatting): `quantile`, `summarize_optional_f64`,
 //!   `is_spec_repin_id`, `build_eval_report`, and `format_eval_report_table` in `src/core/eval.rs`
 //!   are 100% pure and deterministic: `None` observations never pull medians/p90s toward `0.0`,
@@ -361,22 +365,33 @@ fn inv_ev1_broker_stamps_version_and_started_at_idempotently_across_cold_reopen(
         DateTime::parse_from_rfc3339(&stamped_started).is_ok(),
         "started_at_utc must be valid RFC3339, got: {stamped_started}"
     );
+    assert_eq!(
+        read_meta_cold(&db_path, PREMATURE_PARKS_META_KEY).as_deref(),
+        Some("0"),
+        "fresh broker open must stamp premature_parks = \"0\" so clean instrumented runs report real Some(0)"
+    );
+    assert_eq!(
+        read_meta_cold(&db_path, SPEC_REVISIONS_META_KEY).as_deref(),
+        Some("{}"),
+        "fresh broker open must stamp spec_revisions = \"{{}}\" so clean instrumented runs report real Some(0)"
+    );
 
     // Overwrite meta with older sentinel values and verify reopen is strictly idempotent.
     let sentinel_ver = "0.1.9-sentinel";
     let sentinel_ts = "2025-06-15T12:34:56+00:00";
+    let sentinel_parks = "4";
+    let sentinel_revs = "{\"pdd_x\":3}";
     {
         let conn = Connection::open(&db_path).expect("open run.db rw");
-        conn.execute(
-            "UPDATE meta SET value = ?1 WHERE key = ?2",
-            params![sentinel_ver, SWARM_RUNNER_VERSION_META_KEY],
-        )
-        .expect("set sentinel version");
-        conn.execute(
-            "UPDATE meta SET value = ?1 WHERE key = ?2",
-            params![sentinel_ts, STARTED_AT_UTC_META_KEY],
-        )
-        .expect("set sentinel started_at_utc");
+        for (k, v) in [
+            (SWARM_RUNNER_VERSION_META_KEY, sentinel_ver),
+            (STARTED_AT_UTC_META_KEY, sentinel_ts),
+            (PREMATURE_PARKS_META_KEY, sentinel_parks),
+            (SPEC_REVISIONS_META_KEY, sentinel_revs),
+        ] {
+            conn.execute("UPDATE meta SET value = ?1 WHERE key = ?2", params![v, k])
+                .expect("set sentinel meta");
+        }
     }
 
     {
@@ -397,6 +412,16 @@ fn inv_ev1_broker_stamps_version_and_started_at_idempotently_across_cold_reopen(
         read_meta_cold(&db_path, STARTED_AT_UTC_META_KEY).as_deref(),
         Some(sentinel_ts),
         "reopening broker must NOT overwrite existing started_at_utc"
+    );
+    assert_eq!(
+        read_meta_cold(&db_path, PREMATURE_PARKS_META_KEY).as_deref(),
+        Some(sentinel_parks),
+        "reopening broker must NOT overwrite existing premature_parks"
+    );
+    assert_eq!(
+        read_meta_cold(&db_path, SPEC_REVISIONS_META_KEY).as_deref(),
+        Some(sentinel_revs),
+        "reopening broker must NOT overwrite existing spec_revisions"
     );
 }
 
@@ -951,7 +976,9 @@ fn inv_ev2_legacy_db_resilience_strictly_readonly_and_truthful_nones() {
 #[test]
 fn inv_ev2_modern_run_full_extraction_advisor_join_and_corrupt_db_isolation() {
     let tmp = TempDir::new().expect("tempdir");
+    init_git_repo(tmp.path());
     let run_id = "modern-full-01";
+    let clean_run_id = "modern-clean-02";
     let run_dir = tmp.path().join(".swarm").join("runs").join(run_id);
     fs::create_dir_all(&run_dir).expect("create run dir");
     let db_path = run_dir.join("run.db");
@@ -1343,7 +1370,20 @@ fn inv_ev2_modern_run_full_extraction_advisor_join_and_corrupt_db_isolation() {
             .expect("upsert pr_babysit_state");
     }
 
-    // Add a corrupt run.db alongside the healthy run + a stray non-dir file under .swarm/runs/.
+    // Create a second healthy run via the real broker with zero events (no premature parks,
+    // no spec revisions, and no escalations in advisor.db) to prove real observed zeros (`Some(0)`)
+    // do not get dropped as `None`.
+    {
+        let clean_dir = tmp.path().join(".swarm").join("runs").join(clean_run_id);
+        let (_clean_broker, _tok) = SwarmBroker::open_with_models_config(
+            tmp.path().to_path_buf(),
+            clean_dir,
+            ModelsConfig::default(),
+        )
+        .expect("open clean modern broker");
+    }
+
+    // Add a corrupt run.db alongside the healthy runs + a stray non-dir file under .swarm/runs/.
     let corrupt_dir = tmp.path().join(".swarm").join("runs").join("corrupt-run");
     fs::create_dir_all(&corrupt_dir).expect("create corrupt dir");
     fs::write(corrupt_dir.join("run.db"), b"definitely not sqlite bytes")
@@ -1358,15 +1398,46 @@ fn inv_ev2_modern_run_full_extraction_advisor_join_and_corrupt_db_isolation() {
         .expect("healthy runs must scan even when another run.db is corrupt");
     assert_eq!(
         snaps.len(),
-        1,
-        "only healthy modern-full-01 should be returned"
+        2,
+        "both healthy runs (modern-full-01 and modern-clean-02) should be returned"
     );
     assert!(
         warnings.iter().any(|w| w.contains("corrupt-run")),
         "dual-assertion fault check: corrupt run.db must emit a visible warning naming 'corrupt-run', got: {warnings:?}"
     );
 
-    let s = &snaps[0];
+    let clean = snaps
+        .iter()
+        .find(|snap| snap.run_id == clean_run_id)
+        .expect("modern-clean-02 snapshot present");
+    assert_eq!(
+        clean.swarm_runner_version.as_deref(),
+        Some(env!("CARGO_PKG_VERSION"))
+    );
+    assert_eq!(
+        clean.premature_parks,
+        Some(0),
+        "clean broker-created run must report real premature_parks == Some(0) (not None)"
+    );
+    assert_eq!(
+        clean.spec_revisions_total,
+        Some(0),
+        "clean broker-created run must report real spec_revisions_total == Some(0) (not None)"
+    );
+    assert_eq!(
+        clean.human_escalations,
+        Some(0),
+        "run under advisor.db with swarm_escalations table and 0 rows must report Some(0)"
+    );
+    assert_eq!(clean.council_panel_mean, None);
+    assert_eq!(clean.jev_receipt_count, None);
+    assert_eq!(clean.pr_fix_rounds, None);
+    assert_eq!(clean.pr_babysit_outcome, None);
+
+    let s = snaps
+        .iter()
+        .find(|snap| snap.run_id == run_id)
+        .expect("modern-full-01 snapshot present");
     assert_eq!(s.run_id, run_id);
     assert_eq!(s.swarm_runner_version.as_deref(), Some("0.2.2"));
     assert_eq!(
@@ -1472,6 +1543,32 @@ fn inv_ev3_quantile_none_omission_and_repin_id_proptest() {
     assert_eq!(summarize_optional_f64(&[None, None, None]), None);
     assert_eq!(quantile(&[10.0, 20.0, 30.0], 0.5), Some(20.0));
     assert_eq!(quantile(&[10.0, 20.0, 30.0, 40.0], 0.5), Some(25.0));
+
+    // Exact linear-interpolation p90 checks (defeats `if q > 0.5 { max }` lazy implementations).
+    let p90_four = quantile(&[10.0, 20.0, 30.0, 40.0], 0.9).expect("p90 of 4 elements");
+    assert!(
+        (p90_four - 37.0).abs() < 1e-9,
+        "expected linear-interpolated p90 == 37.0, got {p90_four}"
+    );
+    let zero_to_ten: Vec<f64> = (0..=10).map(f64::from).collect();
+    let p90_eleven = quantile(&zero_to_ten, 0.9).expect("p90 of 0..=10");
+    assert!(
+        (p90_eleven - 9.0).abs() < 1e-9,
+        "expected linear-interpolated p90 of 0..=10 == 9.0, got {p90_eleven}"
+    );
+
+    // Non-finite values are strictly ignored.
+    assert_eq!(quantile(&[f64::NAN, 1.0], 0.5), Some(1.0));
+    assert_eq!(
+        quantile(&[f64::INFINITY, f64::NEG_INFINITY, f64::NAN], 0.5),
+        None
+    );
+    let finite_only =
+        summarize_optional_f64(&[Some(f64::NAN), Some(f64::INFINITY), Some(42.0), None])
+            .expect("single finite observation");
+    assert_eq!(finite_only.count, 1);
+    assert!((finite_only.median - 42.0).abs() < 1e-9);
+    assert!((finite_only.p90 - 42.0).abs() < 1e-9);
 
     assert!(is_spec_repin_id("pdd_auth-v2"));
     assert!(is_spec_repin_id("pdd_auth-v3"));
@@ -1580,7 +1677,8 @@ fn inv_ev3_rollup_cohorts_filters_and_deterministic_table_proptest() {
                 })
                 .collect();
 
-            // 1. Grouped by version.
+            // 1. Grouped by version: verify exact cohort ordering, counts, completion counts,
+            // and exact per-bucket median/p90 oracle values.
             let by_ver = build_eval_report(
                 &snapshots,
                 EvalReportOptions {
@@ -1591,25 +1689,85 @@ fn inv_ev3_rollup_cohorts_filters_and_deterministic_table_proptest() {
             prop_assert_eq!(by_ver.total_scanned, snapshots.len());
             prop_assert_eq!(by_ver.total_matched, snapshots.len());
             prop_assert_eq!(by_ver.runs.len(), snapshots.len());
-            let cohort_sum: usize = by_ver.cohorts.iter().map(|c| c.n).sum();
-            prop_assert_eq!(cohort_sum, snapshots.len());
 
-            // "unknown" must appear last if present, and council median must never be pulled below 80.0 by None runs.
-            if let Some(unknown_pos) = by_ver.cohorts.iter().position(|c| c.cohort == "unknown") {
-                prop_assert_eq!(unknown_pos, by_ver.cohorts.len() - 1);
-            }
-            for c in &by_ver.cohorts {
-                if let Some(stats) = c.council_panel_mean {
-                    prop_assert!(
-                        stats.median >= 80.0 && stats.p90 >= 80.0,
-                        "None runs must never pull council_panel_mean toward 0.0: {stats:?}"
-                    );
+            let expected_buckets: Vec<(&str, Vec<&RunEvalSnapshot>)> =
+                ["0.2.1", "0.2.2", "unknown"]
+                    .into_iter()
+                    .filter_map(|label| {
+                        let members: Vec<&RunEvalSnapshot> = snapshots
+                            .iter()
+                            .filter(|s| {
+                                s.swarm_runner_version.as_deref().unwrap_or("unknown") == label
+                            })
+                            .collect();
+                        (!members.is_empty()).then_some((label, members))
+                    })
+                    .collect();
+
+            let actual_labels: Vec<&str> =
+                by_ver.cohorts.iter().map(|c| c.cohort.as_str()).collect();
+            let expected_labels: Vec<&str> = expected_buckets.iter().map(|(l, _)| *l).collect();
+            prop_assert_eq!(actual_labels, expected_labels);
+
+            for (cohort, (_, bucket)) in by_ver.cohorts.iter().zip(expected_buckets.iter()) {
+                prop_assert_eq!(cohort.n, bucket.len());
+                let exp_completed = bucket.iter().filter(|s| s.outcome == "completed").count();
+                prop_assert_eq!(cohort.completed_count, exp_completed);
+
+                let council_vals: Vec<Option<f64>> =
+                    bucket.iter().map(|s| s.council_panel_mean).collect();
+                let exp_council = summarize_optional_f64(&council_vals);
+                match (cohort.council_panel_mean, exp_council) {
+                    (Some(got), Some(exp)) => {
+                        prop_assert_eq!(got.count, exp.count);
+                        prop_assert!((got.median - exp.median).abs() < 1e-9);
+                        prop_assert!((got.p90 - exp.p90).abs() < 1e-9);
+                        prop_assert!(got.median >= 80.0 && got.p90 >= 80.0);
+                    }
+                    (None, None) => {}
+                    (got, exp) => {
+                        prop_assert!(
+                            false,
+                            "council_panel_mean mismatch for cohort {}: got={got:?} exp={exp:?}",
+                            cohort.cohort
+                        );
+                    }
                 }
+
+                let wall_vals: Vec<Option<f64>> = bucket
+                    .iter()
+                    .map(|s| {
+                        s.wall_clock_secs
+                            .and_then(|v| u32::try_from(v).ok())
+                            .map(f64::from)
+                    })
+                    .collect();
+                let exp_wall = summarize_optional_f64(&wall_vals);
+                match (cohort.wall_clock_secs, exp_wall) {
+                    (Some(got), Some(exp)) => {
+                        prop_assert_eq!(got.count, exp.count);
+                        prop_assert!((got.median - exp.median).abs() < 1e-9);
+                        prop_assert!((got.p90 - exp.p90).abs() < 1e-9);
+                    }
+                    (None, None) => {}
+                    (got, exp) => {
+                        prop_assert!(
+                            false,
+                            "wall_clock_secs mismatch for cohort {}: got={got:?} exp={exp:?}",
+                            cohort.cohort
+                        );
+                    }
+                }
+
                 // All runs have human_escalations == None -> cohort summary MUST be None!
-                prop_assert_eq!(c.human_escalations, None);
+                prop_assert_eq!(cohort.human_escalations, None);
             }
 
-            // 2. Ungrouped (`by_version: false`) + `--workflow-mode quick-fix` + `--last 3`.
+            // 2. Ungrouped (`by_version: false`) + `--workflow-mode quick-fix` + `--since-days 10` + `--last 3`:
+            // verify exact eligible count, eligibility of every matched run, and recency ordering of `--last`.
+            let now_str = "2026-12-20T23:59:59+00:00";
+            let cutoff = DateTime::parse_from_rfc3339(now_str).expect("valid now_utc")
+                - chrono::Duration::days(10);
             let filtered = build_eval_report(
                 &snapshots,
                 EvalReportOptions {
@@ -1617,14 +1775,66 @@ fn inv_ev3_rollup_cohorts_filters_and_deterministic_table_proptest() {
                     workflow_mode: Some("quick-fix".to_owned()),
                     since_days: Some(10),
                     last: Some(3),
-                    now_utc: Some("2026-12-20T23:59:59+00:00".to_owned()),
+                    now_utc: Some(now_str.to_owned()),
                 },
             );
-            prop_assert!(filtered.total_matched <= 3);
-            prop_assert!(filtered.runs.iter().all(|r| r.workflow_mode == "quick_fix"));
-            if filtered.total_matched > 0 {
+            let eligible: Vec<&RunEvalSnapshot> = snapshots
+                .iter()
+                .filter(|s| {
+                    s.workflow_mode == "quick_fix"
+                        && s.started_at_utc
+                            .as_deref()
+                            .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+                            .is_some_and(|dt| dt >= cutoff)
+                })
+                .collect();
+            let expected_matched = eligible.len().min(3);
+            prop_assert_eq!(filtered.total_scanned, snapshots.len());
+            prop_assert_eq!(filtered.total_matched, expected_matched);
+            prop_assert_eq!(filtered.runs.len(), expected_matched);
+
+            let eligible_ids: BTreeSet<&str> = eligible.iter().map(|s| s.run_id.as_str()).collect();
+            let matched_ids: BTreeSet<&str> =
+                filtered.runs.iter().map(|r| r.run_id.as_str()).collect();
+            for run in &filtered.runs {
+                prop_assert!(
+                    eligible_ids.contains(run.run_id.as_str()),
+                    "matched run {} is not eligible under workflow_mode=quick_fix & since_days=10",
+                    run.run_id
+                );
+            }
+
+            let oldest_matched_ts = filtered
+                .runs
+                .iter()
+                .filter_map(|r| {
+                    r.started_at_utc
+                        .as_deref()
+                        .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+                })
+                .min();
+            let newest_excluded_ts = eligible
+                .iter()
+                .filter(|s| !matched_ids.contains(s.run_id.as_str()))
+                .filter_map(|s| {
+                    s.started_at_utc
+                        .as_deref()
+                        .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
+                })
+                .max();
+            if let (Some(oldest_kept), Some(newest_dropped)) =
+                (oldest_matched_ts, newest_excluded_ts)
+            {
+                prop_assert!(
+                    oldest_kept >= newest_dropped,
+                    "--last must keep the newest eligible runs: oldest_kept={oldest_kept} < newest_dropped={newest_dropped}"
+                );
+            }
+
+            if expected_matched > 0 {
                 prop_assert_eq!(filtered.cohorts.len(), 1);
                 prop_assert_eq!(filtered.cohorts[0].cohort.as_str(), "all");
+                prop_assert_eq!(filtered.cohorts[0].n, expected_matched);
             } else {
                 prop_assert!(filtered.cohorts.is_empty());
             }
@@ -1731,19 +1941,32 @@ fn inv_ev4_cli_eval_binary_and_desktop_dispatch() {
     // Legacy unversioned run (no council/Jev/advisor).
     create_synthetic_legacy_run_db(tmp.path(), "run-legacy");
 
-    // Version 0.2.1 quick_fix run.
-    {
-        let dir = tmp.path().join(".swarm").join("runs").join("run-v021");
-        fs::create_dir_all(&dir).expect("mkdir run-v021");
-        let store = BoardStore::open(&dir.join("run.db")).expect("open run-v021");
+    // Version 0.2.1 quick_fix run (older) and second quick_fix run (newer) to verify `--last 1` ordering.
+    for (run_id, ver, start_ts, finish_ts) in [
+        (
+            "run-v021-older",
+            "0.2.1",
+            "2026-12-01T10:00:00+00:00",
+            "2026-12-01T10:03:00+00:00",
+        ),
+        (
+            "run-v021-newer",
+            "0.2.1",
+            "2026-12-13T10:00:00+00:00",
+            "2026-12-13T10:04:00+00:00",
+        ),
+    ] {
+        let dir = tmp.path().join(".swarm").join("runs").join(run_id);
+        fs::create_dir_all(&dir).expect("mkdir quick_fix run");
+        let store = BoardStore::open(&dir.join("run.db")).expect("open quick_fix run");
         store
-            .set_meta(SWARM_RUNNER_VERSION_META_KEY, "0.2.1")
+            .set_meta(SWARM_RUNNER_VERSION_META_KEY, ver)
             .expect("ver");
         store
-            .set_meta(STARTED_AT_UTC_META_KEY, "2026-12-01T10:00:00+00:00")
+            .set_meta(STARTED_AT_UTC_META_KEY, start_ts)
             .expect("start");
         store
-            .set_meta(FINISHED_AT_UTC_META_KEY, "2026-12-01T10:03:00+00:00")
+            .set_meta(FINISHED_AT_UTC_META_KEY, finish_ts)
             .expect("finish");
         store
             .set_meta(RUN_OUTCOME_META_KEY, "completed")
@@ -1828,7 +2051,7 @@ fn inv_ev4_cli_eval_binary_and_desktop_dispatch() {
         .expect("stdout must contain strictly valid JSON with zero diagnostics");
     let report: EvalReport =
         serde_json::from_value(raw_json.clone()).expect("JSON must deserialize into EvalReport");
-    assert_eq!(report.total_matched, 3);
+    assert_eq!(report.total_matched, 4);
     let cohort_names: Vec<&str> = report.cohorts.iter().map(|c| c.cohort.as_str()).collect();
     assert_eq!(cohort_names, vec!["0.2.1", "0.2.2", "unknown"]);
 
@@ -1889,7 +2112,7 @@ fn inv_ev4_cli_eval_binary_and_desktop_dispatch() {
     let filt_report: EvalReport =
         serde_json::from_slice(&filt_out.stdout).expect("valid filtered EvalReport JSON");
     assert_eq!(filt_report.total_matched, 1);
-    assert_eq!(filt_report.runs[0].run_id, "run-v021");
+    assert_eq!(filt_report.runs[0].run_id, "run-v021-newer");
 
     // 3d. Exit code 2 on nonexistent target and invalid workflow mode (`cli-devtools` contract).
     let missing_target = tmp.path().join("does-not-exist");
