@@ -2327,14 +2327,26 @@ impl SpecCouncilState {
     }
 }
 
-/// Formats the compact synthesized advisory packet posted to `@reviewer` once all spec-council
-/// delegates have submitted.
+/// Formats the compact synthesized advisory packet posted to the ticket reviewer(s) once all
+/// spec-council delegates have submitted.
 #[must_use]
 pub fn format_spec_council_advisory_post(
     advisory: &SpecCouncilAdvisory,
     delegate_families: &BTreeMap<String, ModelFamily>,
+    reviewer_handles: &[String],
 ) -> String {
     let mut out = String::new();
+    let mentions: Vec<String> = reviewer_handles
+        .iter()
+        .map(|h| h.trim().trim_start_matches('@'))
+        .filter(|h| !h.is_empty())
+        .map(|h| format!("@{h}"))
+        .collect();
+    let address_prefix = if mentions.is_empty() {
+        "@reviewer".to_owned()
+    } else {
+        mentions.join(" ")
+    };
     let scores_summary: Vec<String> = advisory
         .delegate_scores
         .iter()
@@ -2348,7 +2360,7 @@ pub fn format_spec_council_advisory_post(
         .collect();
     let _ = writeln!(
         out,
-        "@reviewer Spec-council advisory packet for `{}` — mean {:.1}/10 ({}).",
+        "{address_prefix} Spec-council advisory packet for `{}` — mean {:.1}/10 ({}).",
         advisory.spec_id,
         advisory.mean_score,
         scores_summary.join(", ")

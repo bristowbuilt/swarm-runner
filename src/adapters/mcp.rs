@@ -374,7 +374,7 @@ async fn dispatch_tool_call(
     // Parking in `swarm_wait` is not activity.
     let _heartbeat = (name != "swarm_wait").then(|| broker.tool_call_heartbeat(actor));
     let refused = refuse_blind_council_judge_tool(broker, actor, name, &args)
-        .and_then(|()| refuse_spec_challenger_tool(broker, actor, name, &args))
+        .and_then(|()| refuse_spec_challenger_tool(actor, name, &args))
         .and_then(|()| refuse_scout_tool(broker, actor, name, &args));
     let result: Result<Value, String> = if let Err(msg) = refused {
         Err(msg)
@@ -711,25 +711,12 @@ fn refuse_blind_council_judge_tool(
 /// Defense-in-depth read-only/blinding guard for lightweight parallel spec-council delegates:
 /// blocks `read_board`, `pdd`, `run_check`, `verify`, and all tools/stages except
 /// `council_submit{stage:"spec_review"}` without `.swarm/**` path references.
-fn refuse_spec_challenger_tool(
-    broker: &SwarmBroker,
-    actor: &MemberName,
-    tool: &str,
-    args: &Value,
-) -> Result<(), String> {
+fn refuse_spec_challenger_tool(actor: &MemberName, tool: &str, args: &Value) -> Result<(), String> {
     let actor_str = actor.as_str();
-    let by_name = crate::core::council::is_spec_challenger_name(actor_str);
-    let by_state = !by_name
-        && broker.list_spec_council_states().is_ok_and(|states| {
-            states
-                .iter()
-                .any(|st| st.expected_delegates.iter().any(|d| d == actor_str))
-        });
-    if !by_name && !by_state {
+    if !crate::core::council::is_spec_challenger_name(actor_str) {
         return Ok(());
     }
-    let identity = if by_name { actor_str } else { "spec-council" };
-    crate::core::council::check_spec_challenger_mcp_access(identity, tool, args)
+    crate::core::council::check_spec_challenger_mcp_access(actor_str, tool, args)
         .map_err(|err| err.to_string())
 }
 

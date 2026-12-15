@@ -88,6 +88,18 @@ pub(crate) struct BoardSnapshotData {
     pub(crate) jev: Option<crate::core::jev::JevStatusSummary>,
 }
 
+fn remove_council_snapshot_path(raw_path: &str) {
+    let path = PathBuf::from(raw_path);
+    let expected_root = std::env::temp_dir().join("swarm-runner-council-snapshots");
+    let canon_expected =
+        crate::adapters::platform::canonicalize(&expected_root).unwrap_or(expected_root);
+    let canon_path =
+        crate::adapters::platform::canonicalize(&path).unwrap_or_else(|_| path.clone());
+    if canon_path.starts_with(&canon_expected) && canon_path != canon_expected {
+        let _ = std::fs::remove_dir_all(&path);
+    }
+}
+
 fn off_async_threads<T>(f: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor};
     if let Ok(handle) = Handle::try_current()
@@ -434,8 +446,7 @@ impl SwarmBroker {
         healthy_providers_override: Option<&[crate::core::providers::ProviderId]>,
     ) -> Result<serde_json::Value, BrokerError> {
         use crate::core::council::{
-            SpecCouncilPanelSelection, SpecCouncilState, SpecCouncilTriggerDecision,
-            select_spec_council_delegates,
+            SpecCouncilPanelSelection, SpecCouncilTriggerDecision, select_spec_council_delegates,
         };
 
         if !actor.is_coordinator() {
@@ -458,6 +469,15 @@ impl SwarmBroker {
                 "spec_id": spec_id,
                 "reason": reason,
             }));
+        }
+
+        {
+            let guard = self.lock_store()?;
+            if guard.get_pdd_spec(spec_id)?.is_none() {
+                return Err(BrokerError::Core(CoreError::PddSpecNotFound {
+                    spec_id: spec_id.to_owned(),
+                }));
+            }
         }
 
         let commit_ref = commit_override
@@ -485,46 +505,65 @@ impl SwarmBroker {
             SpecCouncilPanelSelection::SingleFamilySkipped {
                 available_families,
                 reason,
-            } => {
-                let state = SpecCouncilState::new_single_family_skipped(
-                    spec_id.to_owned(),
-                    commit_sha.clone(),
-                    reason.clone(),
-                );
-                let note_post = {
-                    let guard = self.lock_store()?;
-                    let mut states = Self::load_spec_council_states_locked(&guard)?;
-                    states.insert(spec_id.to_owned(), state);
-                    Self::save_spec_council_states_locked(&guard, &states)?;
-                    let note = format!(
-                        "[fyi] Lightweight spec council skipped for `{spec_id}` (`single_family_skipped`): {reason}"
-                    );
-                    match MemberName::parse_any("spec-council") {
-                        Ok(sender) => Some(Self::append_post_locked(
-                            &guard,
-                            &sender,
-                            Some("main"),
-                            &note,
-                        )?),
-                        Err(_) => None,
-                    }
-                };
-                if let Some(post) = note_post {
-                    self.announce_post(&post);
-                }
-                Ok(serde_json::json!({
-                    "status": "single_family_skipped",
-                    "stage": "spec_start",
-                    "spec_id": spec_id,
-                    "commit_sha": commit_sha,
-                    "available_families": available_families,
-                    "reason": reason,
-                }))
-            }
+            } => self.record_single_family_skipped_spec_council(
+                spec_id,
+                &commit_sha,
+                &available_families,
+                &reason,
+            ),
             SpecCouncilPanelSelection::Ready { delegates } => {
                 self.spawn_ready_spec_council(actor, spec_id, &commit_sha, &delegates)
             }
         }
+    }
+
+    fn record_single_family_skipped_spec_council(
+        &self,
+        spec_id: &str,
+        commit_sha: &str,
+        available_families: &[crate::core::providers::ModelFamily],
+        reason: &str,
+    ) -> Result<serde_json::Value, BrokerError> {
+        let state = crate::core::council::SpecCouncilState::new_single_family_skipped(
+            spec_id.to_owned(),
+            commit_sha.to_owned(),
+            reason.to_owned(),
+        );
+        let (prior_snapshot, note_post) = {
+            let guard = self.lock_store()?;
+            let mut states = Self::load_spec_council_states_locked(&guard)?;
+            let prior = states
+                .insert(spec_id.to_owned(), state)
+                .and_then(|old| old.snapshot_path);
+            Self::save_spec_council_states_locked(&guard, &states)?;
+            let note = format!(
+                "[fyi] Lightweight spec council skipped for `{spec_id}` (`single_family_skipped`): {reason}"
+            );
+            let post = match MemberName::parse_any("spec-council") {
+                Ok(sender) => Some(Self::append_post_locked(
+                    &guard,
+                    &sender,
+                    Some("main"),
+                    &note,
+                )?),
+                Err(_) => None,
+            };
+            (prior, post)
+        };
+        if let Some(old_snap) = prior_snapshot {
+            remove_council_snapshot_path(&old_snap);
+        }
+        if let Some(post) = note_post {
+            self.announce_post(&post);
+        }
+        Ok(serde_json::json!({
+            "status": "single_family_skipped",
+            "stage": "spec_start",
+            "spec_id": spec_id,
+            "commit_sha": commit_sha,
+            "available_families": available_families,
+            "reason": reason,
+        }))
     }
 
     fn spawn_ready_spec_council(
@@ -569,18 +608,27 @@ impl SwarmBroker {
             );
         }
 
+        let new_snap_str = snap.root.to_string_lossy().into_owned();
         let state = SpecCouncilState::new_pending(
             spec_id.to_owned(),
             snap.commit_sha.clone(),
             expected_delegates.clone(),
             delegate_families,
-            Some(snap.root.to_string_lossy().into_owned()),
+            Some(new_snap_str.clone()),
         );
-        {
+        let prior_snapshot = {
             let guard = self.lock_store()?;
             let mut states = Self::load_spec_council_states_locked(&guard)?;
-            states.insert(spec_id.to_owned(), state);
+            let prior = states
+                .insert(spec_id.to_owned(), state)
+                .and_then(|old| old.snapshot_path);
             Self::save_spec_council_states_locked(&guard, &states)?;
+            prior
+        };
+        if let Some(old_snap) = prior_snapshot
+            && old_snap != new_snap_str
+        {
+            remove_council_snapshot_path(&old_snap);
         }
 
         let has_diff_artifact = snap.root.join(".council-diff/DIFF.patch").is_file();
@@ -621,9 +669,56 @@ impl SwarmBroker {
         }))
     }
 
+    fn resolve_spec_reviewer_handles_locked(
+        guard: &BoardStore,
+        spec_id: &str,
+    ) -> Result<Vec<String>, BrokerError> {
+        let spec_ticket = match guard.get_pdd_spec(spec_id)? {
+            Some(spec) => guard.get_meta(&format!("ticket:{}", spec.author.as_str()))?,
+            None => None,
+        };
+        let members = guard.list_members()?;
+        let live_reviewers: Vec<&MemberRecord> = members
+            .iter()
+            .filter(|m| {
+                m.role == RoleId::Reviewer
+                    && m.state != MemberState::Killed
+                    && !crate::core::council::is_council_judge_identity(m.name.as_str())
+                    && !crate::core::council::is_spec_challenger_name(m.name.as_str())
+            })
+            .collect();
+
+        if let Some(tid) = spec_ticket.as_deref() {
+            let mut matched = Vec::new();
+            for rev in &live_reviewers {
+                if guard
+                    .get_meta(&format!("ticket:{}", rev.name.as_str()))?
+                    .as_deref()
+                    == Some(tid)
+                {
+                    matched.push(rev.name.as_str().to_owned());
+                }
+            }
+            if !matched.is_empty() {
+                return Ok(matched);
+            }
+        }
+
+        if live_reviewers.len() == 1 {
+            return Ok(vec![live_reviewers[0].name.as_str().to_owned()]);
+        }
+        if let Some(rev) = live_reviewers
+            .iter()
+            .find(|m| m.name.as_str() == "reviewer")
+        {
+            return Ok(vec![rev.name.as_str().to_owned()]);
+        }
+        Ok(vec!["reviewer".to_owned()])
+    }
+
     /// Validates bearer-token identity and applies a `spec-council-*` delegate review submission
-    /// (`stage: "spec_review"`), synthesizing and posting the advisory packet to `@reviewer` once
-    /// all expected delegates have submitted.
+    /// (`stage: "spec_review"`), synthesizing and posting the advisory packet to the ticket's
+    /// reviewer(s) (falling back to `@reviewer`) once all expected delegates have submitted.
     pub fn submit_spec_council_review(
         &self,
         actor: &MemberName,
@@ -656,9 +751,12 @@ impl SwarmBroker {
             Self::save_spec_council_states_locked(&guard, &states)?;
 
             let advisory_post = if let Some(ref adv) = advisory {
+                let reviewer_handles =
+                    Self::resolve_spec_reviewer_handles_locked(&guard, &spec_id)?;
                 let text = crate::core::council::format_spec_council_advisory_post(
                     adv,
                     &delegate_families,
+                    &reviewer_handles,
                 );
                 match MemberName::parse_any("spec-council") {
                     Ok(sender) => Some(Self::append_post_locked(
@@ -720,18 +818,9 @@ impl SwarmBroker {
         let Ok(states) = self.list_spec_council_states() else {
             return;
         };
-        let expected_root = std::env::temp_dir().join("swarm-runner-council-snapshots");
-        let canon_expected =
-            crate::adapters::platform::canonicalize(&expected_root).unwrap_or(expected_root);
         for state in states {
-            let Some(raw_path) = state.snapshot_path else {
-                continue;
-            };
-            let path = PathBuf::from(&raw_path);
-            let canon_path =
-                crate::adapters::platform::canonicalize(&path).unwrap_or_else(|_| path.clone());
-            if canon_path.starts_with(&canon_expected) && canon_path != canon_expected {
-                let _ = std::fs::remove_dir_all(&path);
+            if let Some(raw_path) = state.snapshot_path {
+                remove_council_snapshot_path(&raw_path);
             }
         }
     }
@@ -2872,7 +2961,10 @@ impl SwarmBroker {
         pre_turn_head_seq: Seq,
         had_activity: bool,
     ) -> Option<PrematureParkReason> {
-        if member.is_coordinator() {
+        if member.is_coordinator()
+            || crate::core::council::is_spec_challenger_name(member.as_str())
+            || crate::core::council::is_council_judge_identity(member.as_str())
+        {
             return None;
         }
         let guard = self.lock_store().ok()?;
@@ -4962,5 +5054,143 @@ tests\\pdd_demo.rs:4:13: warning: length comparison to zero\n";
             !j1_live_cwd.exists(),
             "terminal [done] must clean up temp blind snapshot"
         );
+    }
+
+    fn setup_spec_council_t1_broker(tmp: &TempDir) -> (SwarmBroker, MemberName) {
+        use crate::core::types::ProofTier;
+
+        let repo = tmp.path().join("repo");
+        init_council_test_repo(&repo);
+        let run_dir = tmp.path().join("run-sc-regressions");
+        let (broker, _) =
+            SwarmBroker::open_with_models_config(repo, run_dir, council_two_family_models())
+                .expect("open broker");
+        let author = add_council_test_worker(
+            &broker,
+            "spec-author",
+            RoleId::SpecAuthor,
+            WorkspaceMode::Inherit,
+            Some("t1"),
+        );
+        let rev_t1 = add_council_test_worker(
+            &broker,
+            "reviewer-t1",
+            RoleId::Reviewer,
+            WorkspaceMode::Inherit,
+            Some("t1"),
+        );
+        broker
+            .submit_pdd_spec(
+                &author.name,
+                "pdd_t1_spec".to_owned(),
+                vec!["INV-1".to_owned()],
+                vec!["tests/t1.rs".to_owned()],
+                Some(ProofTier::Standard),
+                Some("cargo test --test t1".to_owned()),
+                Some("cargo test --test t1 --no-run".to_owned()),
+            )
+            .expect("submit pdd_t1_spec");
+        (broker, rev_t1.name)
+    }
+
+    #[test]
+    fn spec_council_delegates_do_not_premature_park_and_relaunch_cleans_prior_snapshot() {
+        use std::path::PathBuf;
+
+        use crate::adapters::broker::BrokerError;
+        use crate::core::error::CoreError;
+        use crate::core::providers::ProviderId;
+        use crate::core::types::Seq;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let (broker, _) = setup_spec_council_t1_broker(&tmp);
+        let coord = MemberName::coordinator();
+        let providers = [ProviderId::Claude, ProviderId::Antigravity];
+
+        let missing =
+            broker.launch_spec_council(&coord, "nonexistent_spec", None, Some(&providers));
+        assert!(matches!(
+            missing,
+            Err(BrokerError::Core(CoreError::PddSpecNotFound { .. }))
+        ));
+
+        let first = broker
+            .launch_spec_council(&coord, "pdd_t1_spec", None, Some(&providers))
+            .expect("first launch");
+        let snap1 = PathBuf::from(first["snapshot_path"].as_str().expect("snap1"));
+        assert!(snap1.is_dir());
+
+        // B1: Spawned spec-council-1 (with submitted spec, had_activity=true, zero posts) -> None.
+        let d1 = MemberName::parse_any("spec-council-1").expect("d1");
+        assert_eq!(broker.diagnose_premature_park(&d1, Seq::ZERO, true), None);
+
+        // B3: Re-launching spec_start for the same spec_id removes the prior snapshot directory.
+        let second = broker
+            .launch_spec_council(&coord, "pdd_t1_spec", None, Some(&providers))
+            .expect("second launch");
+        let snap2 = PathBuf::from(second["snapshot_path"].as_str().expect("snap2"));
+        assert!(snap2.is_dir());
+        assert!(
+            !snap1.exists(),
+            "prior snapshot must be removed on relaunch"
+        );
+
+        broker.cleanup_spec_council_snapshots();
+        assert!(!snap2.exists());
+    }
+
+    #[test]
+    fn spec_council_advisory_wakes_ticket_reviewer_handle() {
+        use crate::core::council::SpecReviewSubmission;
+        use crate::core::providers::ProviderId;
+        use crate::core::types::Seq;
+
+        let tmp = TempDir::new().expect("tempdir");
+        let (broker, rev_t1_name) = setup_spec_council_t1_broker(&tmp);
+        let coord = MemberName::coordinator();
+        let providers = [ProviderId::Claude, ProviderId::Antigravity];
+
+        broker
+            .launch_spec_council(&coord, "pdd_t1_spec", None, Some(&providers))
+            .expect("launch");
+        for (id, score) in [("spec-council-1", 8), ("spec-council-2", 10)] {
+            let actor = MemberName::parse_any(id).expect("delegate");
+            broker
+                .submit_spec_council_review(
+                    &actor,
+                    SpecReviewSubmission {
+                        spec_id: "pdd_t1_spec".to_owned(),
+                        delegate_id: id.to_owned(),
+                        score_out_of_10: score,
+                        findings: Vec::new(),
+                    },
+                )
+                .expect("submit review");
+        }
+
+        let posts = broker
+            .read_board(&coord, Seq::ZERO, Some("main"), 100)
+            .expect("read board");
+        let rev_rec = broker
+            .list_members()
+            .expect("members")
+            .into_iter()
+            .find(|m| m.name == rev_t1_name)
+            .expect("reviewer-t1");
+        let advisory_post = posts
+            .iter()
+            .find(|p| p.text.contains("pdd_t1_spec") && p.text.contains("9.0/10"))
+            .expect("synthesized advisory post");
+        assert!(
+            advisory_post
+                .signals
+                .addressed_members
+                .iter()
+                .any(|m| m == "reviewer-t1"),
+            "advisory post must address @reviewer-t1: {:?}",
+            advisory_post.text
+        );
+        assert!(rev_rec.is_addressed_by(advisory_post));
+        broker.cleanup_spec_council_snapshots();
     }
 }
