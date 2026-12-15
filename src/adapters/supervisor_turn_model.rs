@@ -93,7 +93,7 @@ impl TurnModel {
     ) -> Option<RoleModelTarget> {
         self.pos = self.chain.iter().position(|t| t.model == self.current);
         self.pos.map(|i| self.chain[i].clone()).or_else(|| {
-            let mut t = cfg.configured_target(role_target, &self.current)?.clone();
+            let mut t = cfg.configured_target_for_member(role_target, &self.current)?;
             t.reasoning_effort = None;
             // Another role's target: keep this role's billing, so a switch never moves a
             // subscription role onto a key.

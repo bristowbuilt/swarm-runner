@@ -17,10 +17,12 @@ use crate::core::types::{MemberName, MemberState, ProofTier, RoleId, Seq};
 
 #[path = "supervisor_actor.rs"]
 mod supervisor_actor;
-pub use supervisor_actor::build_member_system_prompt;
 use supervisor_actor::{
     ActorSpawn, SpawnGuard, build_resume_coordinator_prompt, is_terminal_coordinator_done,
     run_member_loop,
+};
+pub use supervisor_actor::{
+    build_member_system_prompt, is_member_read_only, prepend_parked_brief_if_any,
 };
 
 #[derive(Debug, Clone)]
@@ -601,7 +603,12 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
     }
 }
 
-fn worker_first_message(broker: &SwarmBroker, added: &AddedWorker) -> String {
+/// A new worker's first message. A blind council member
+/// ([`crate::core::council::is_blind_council_member`]) gets its assignment only: no run goal, no
+/// project-notes path and no member notes.
+///
+/// Slice A outline: blind members still get all three until implemented.
+pub fn worker_first_message(broker: &SwarmBroker, added: &AddedWorker) -> String {
     // ponytail: a campaign goal holds every ticket; trim it to the worker's own ticket if size hurts.
     let goal = broker.get_goal().ok().flatten();
     let project_notes = broker.repo_root().join(".swarm").join("advisor.md");

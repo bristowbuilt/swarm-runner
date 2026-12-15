@@ -481,7 +481,7 @@ async fn execute_member_turn<E: TurnExecutor>(
         mcp_token: ctx.mcp_token.clone(),
         resume_session_id: session_id,
         fork_session,
-        read_only: ctx.role == RoleId::Scout,
+        read_only: is_member_read_only(ctx.role, &ctx.name),
         keep_warm: true,
         reasoning_effort: Some(target.reasoning_effort),
         activity_tx: Some(activity_tx),
@@ -648,7 +648,24 @@ pub fn build_member_system_prompt(broker: &SwarmBroker, name: &MemberName, role:
     })
 }
 
-fn prepend_parked_brief_if_any(broker: &SwarmBroker, name: &MemberName, wakeup: String) -> String {
+/// Whether a member's turns run in a read-only sandbox: every scout, and every blind council
+/// member ([`crate::core::council::is_blind_council_member`]) whatever its role.
+///
+/// Slice A outline: only scouts are read-only until implemented.
+pub fn is_member_read_only(role: RoleId, name: &MemberName) -> bool {
+    let _ = name;
+    role == RoleId::Scout
+}
+
+/// Puts a parked worker's deferred first message in front of its first `wakeup`. A blind council
+/// member gets its assignment only, as in [`super::worker_first_message`].
+///
+/// Slice A outline: blind members still get the goal and notes until implemented.
+pub fn prepend_parked_brief_if_any(
+    broker: &SwarmBroker,
+    name: &MemberName,
+    wakeup: String,
+) -> String {
     let Some((brief_seq, brief)) = broker.take_parked_brief(name) else {
         return wakeup;
     };

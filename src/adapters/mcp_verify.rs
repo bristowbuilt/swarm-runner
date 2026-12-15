@@ -153,6 +153,9 @@ fn handle_verify_status(broker: &SwarmBroker, args: &Value) -> Result<Value, Str
             serde_json::to_value(&jev_summary).map_err(|e| e.to_string())?,
         );
     }
+    if let Some(council) = broker.council_status_compact().map_err(|e| e.to_string())? {
+        out.insert("council".to_owned(), council);
+    }
     out.insert("gate".to_owned(), Value::Object(gate_obj));
     Ok(Value::Object(out))
 }

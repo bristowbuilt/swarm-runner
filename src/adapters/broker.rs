@@ -207,6 +207,8 @@ pub struct SwarmBroker {
     batch_lifecycle_lock: Arc<Mutex<()>>,
     pub(crate) git_gate_cache: Arc<Mutex<GitGateCache>>,
     check_jobs: Arc<CheckJobRegistry>,
+    /// Providers the last probe found ready; `None` until a probe result is recorded.
+    known_healthy_providers: Arc<Mutex<Option<Vec<crate::core::providers::ProviderId>>>>,
     repo_root: PathBuf,
     run_dir: PathBuf,
     hub_home: Option<PathBuf>,
@@ -300,6 +302,7 @@ impl SwarmBroker {
                 batch_lifecycle_lock: Arc::new(Mutex::new(())),
                 git_gate_cache: Arc::new(Mutex::new(GitGateCache::default())),
                 check_jobs: Arc::new(CheckJobRegistry::new()),
+                known_healthy_providers: Arc::new(Mutex::new(None)),
                 repo_root,
                 run_dir,
                 hub_home: None,
@@ -381,6 +384,7 @@ impl SwarmBroker {
                 batch_lifecycle_lock: Arc::new(Mutex::new(())),
                 git_gate_cache: Arc::new(Mutex::new(GitGateCache::default())),
                 check_jobs: Arc::new(CheckJobRegistry::new()),
+                known_healthy_providers: Arc::new(Mutex::new(None)),
                 repo_root,
                 run_dir,
                 hub_home: None,
@@ -1027,11 +1031,48 @@ impl SwarmBroker {
         Ok(added)
     }
 
+    /// Records which providers the last probe found ready, for worker model selection
+    /// ([`Self::resolve_worker_model_with_healthy`]). `None` clears it: nothing is known, so no
+    /// provider is skipped.
+    pub fn set_known_healthy_providers(
+        &self,
+        healthy: Option<Vec<crate::core::providers::ProviderId>>,
+    ) {
+        if let Ok(mut known) = self.known_healthy_providers.lock() {
+            *known = healthy;
+        }
+    }
+
+    /// The providers recorded by [`Self::set_known_healthy_providers`].
+    pub fn known_healthy_providers(&self) -> Option<Vec<crate::core::providers::ProviderId>> {
+        self.known_healthy_providers
+            .lock()
+            .ok()
+            .and_then(|known| known.clone())
+    }
+
     fn resolve_worker_model(
         &self,
         role: RoleId,
         ticket: Option<&str>,
     ) -> Result<String, BrokerError> {
+        let healthy = self.known_healthy_providers();
+        self.resolve_worker_model_with_healthy(role, ticket, healthy.as_deref())
+    }
+
+    /// The model a new worker of `role` on `ticket` gets when the coordinator names none. For a
+    /// reviewer this picks a model family other than the ticket reviewer's (whole-run reviewer)
+    /// or the spec author's (ticket reviewer); with `healthy_providers` given, a candidate whose
+    /// provider is not in the list is skipped. `None` skips nothing.
+    ///
+    /// Slice A outline: `healthy_providers` is ignored until implemented.
+    pub fn resolve_worker_model_with_healthy(
+        &self,
+        role: RoleId,
+        ticket: Option<&str>,
+        healthy_providers: Option<&[crate::core::providers::ProviderId]>,
+    ) -> Result<String, BrokerError> {
+        let _ = healthy_providers;
         if role == RoleId::Reviewer {
             let (prior_reviewer_model, spec_author_model) = {
                 let guard = self.lock_store()?;
@@ -1453,10 +1494,8 @@ impl SwarmBroker {
         let role_target = self.models_config.resolve(target.role);
         let driver = self
             .models_config
-            .configured_target(&role_target, trimmed_model)
-            .unwrap_or(&role_target)
-            .driver
-            .clone();
+            .configured_target_for_member(&role_target, trimmed_model)
+            .map_or_else(|| role_target.driver.clone(), |t| t.driver);
         model_fits_driver(&driver, trimmed_model).map_err(|e| {
             CoreError::InvalidConfig(format!(
                 "cannot switch @{} to '{trimmed_model}' on {driver}: {e}",

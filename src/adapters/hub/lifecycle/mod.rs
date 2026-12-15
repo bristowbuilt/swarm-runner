@@ -787,7 +787,7 @@ impl<E: TurnExecutor + 'static> SwarmHub<E> {
             let role = rec.as_ref().map_or(RoleId::Coordinator, |m| m.role);
             let role_target = cfg.resolve(role);
             rec.as_ref()
-                .and_then(|m| cfg.configured_target(&role_target, &m.model).cloned())
+                .and_then(|m| cfg.configured_target_for_member(&role_target, &m.model))
                 .unwrap_or(role_target)
         })
     }

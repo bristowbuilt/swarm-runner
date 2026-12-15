@@ -60,6 +60,7 @@ pub(super) fn handle_council_submit(
                 .launch_blind_council(actor, None, explicit)
                 .map_err(|err| err.to_string())
         }
+        Some("status") => broker.council_status(actor).map_err(|err| err.to_string()),
         Some("spec_start") => {
             let spec_id = args
                 .get("spec_id")

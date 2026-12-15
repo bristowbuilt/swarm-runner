@@ -331,6 +331,62 @@ pub fn is_council_judge_identity(role_or_member: &str) -> bool {
         || lower.starts_with("council_judge_")
 }
 
+/// Returns `true` when `name` is a blind council member: a whole-run judge (`council-judge-*`,
+/// every restart attempt such as `council-judge-r2-1`) or a spec-council delegate
+/// (`spec-council-*`). Blind members get no run goal, project notes or member notes, a read-only
+/// sandbox and a reduced tool list.
+///
+/// Slice A outline: returns `false` until implemented as
+/// `is_council_judge_identity(name) || is_spec_challenger_name(name)`.
+pub fn is_blind_council_member(name: &str) -> bool {
+    let _ = name;
+    false
+}
+
+/// Judge member names for a new `council_submit{stage:"start"}`: the first attempt prefix that no
+/// name in `existing_member_names` (every member ever added to the run, killed ones included)
+/// uses. Attempt 1 is `council-judge-1..=count`, attempt 2 `council-judge-r2-1..=count`, attempt
+/// 3 `council-judge-r3-1..=count`, and so on; every name satisfies [`is_council_judge_identity`].
+///
+/// Slice A outline: always returns the attempt 1 names until implemented.
+pub fn allocate_council_judge_ids(existing_member_names: &[String], count: usize) -> Vec<String> {
+    let _ = existing_member_names;
+    (1..=count).map(|i| format!("council-judge-{i}")).collect()
+}
+
+/// Whether a fix round's change carries a regression test: `changed_files` (repo-relative paths
+/// from `git diff --name-only prev_head..target_head`) holds a test file (a `tests/`, `test/` or
+/// `__tests__/` path segment, or a file named `*_test.*`, `*.test.*`, `*.spec.*`, `*Tests.swift`
+/// or `test_*.py`), or `diff_patch` (`git diff prev_head..target_head`) adds a line holding
+/// `#[test]` or `#[cfg(test)]`. Removed and context lines do not count; `\` in a path counts as
+/// `/`.
+///
+/// Slice A outline: returns `false` until implemented.
+pub fn fix_round_has_regression_test(changed_files: &[String], diff_patch: &str) -> bool {
+    let _ = (changed_files, diff_patch);
+    false
+}
+
+/// Whether `path` is a dependency lockfile (`Cargo.lock`, `package-lock.json`, `pnpm-lock.yaml`,
+/// `yarn.lock`, `bun.lock`, `Package.resolved`, at any depth), whose hunks go last in
+/// `.council-diff/DIFF.patch` so they never push source hunks past the size cap.
+///
+/// Slice A outline: returns `false` until implemented.
+pub fn is_council_lockfile_path(path: &str) -> bool {
+    let _ = path;
+    false
+}
+
+/// Whether the repo-relative `path` may be written under `.council-diff/base/`: not empty, not
+/// absolute (no leading `/` or `\`, no drive prefix), no NUL, no `..` segment, and not under
+/// `.swarm` (see [`is_council_judge_path_allowed`]).
+///
+/// Slice A outline: returns `false` until implemented.
+pub fn is_safe_council_base_rel_path(path: &str) -> bool {
+    let _ = path;
+    false
+}
+
 /// Returns `false` if `path` targets or traverses `.swarm` / `.swarm/**` (hard blinding guard).
 pub fn is_council_judge_path_allowed(path: &str) -> bool {
     if path.contains('\0') {
@@ -522,6 +578,15 @@ pub struct CouncilFinding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub line: Option<u32>,
     pub mechanism: String,
+    /// The concrete input or sequence that triggers the defect. Required (non-empty) on P0/P1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_scenario: Option<String>,
+    /// Why the defect happens. Required (non-empty) on P0/P1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_cause: Option<String>,
+    /// Optional on every severity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_fix: Option<String>,
     #[serde(default)]
     pub rule5_tag: Rule5Tag,
 }
@@ -1063,10 +1128,27 @@ impl CouncilState {
     }
 
     /// Records a Stage 2 read-only trace audit classification and determines Stage 3 appeal routing.
+    /// Same as [`Self::submit_trace_audit_with_changed_files`] with no changed files.
     pub fn submit_trace_audit(
         &mut self,
         submission: TraceAuditSubmission,
     ) -> Result<TraceAuditOutcome, CoreError> {
+        self.submit_trace_audit_with_changed_files(submission, &[])
+    }
+
+    /// As [`Self::submit_trace_audit`], and refuses `BaselineProven` on a P0/P1 finding whose
+    /// `file` (with `\` as `/` and a leading `./` dropped) is one of `changed_files`, the
+    /// repo-relative paths the run changed in `base..head`: a file the run touched is not
+    /// baseline, so the auditor must use `AppealDefensible` or `Concede`. Nothing is recorded
+    /// when a submission is refused.
+    ///
+    /// Slice A outline: `changed_files` is ignored until implemented.
+    pub fn submit_trace_audit_with_changed_files(
+        &mut self,
+        submission: TraceAuditSubmission,
+        changed_files: &[String],
+    ) -> Result<TraceAuditOutcome, CoreError> {
+        let _ = changed_files;
         let missing_judges: Vec<&str> = self
             .expected_judges
             .iter()

@@ -39,6 +39,7 @@ mod pdd_blast_radius;
 mod pdd_campaigns;
 mod pdd_command_center;
 mod pdd_completion_qa;
+mod pdd_council_integrity;
 mod pdd_desktop;
 mod pdd_escalation_hierarchy;
 mod pdd_formal_ergonomics;

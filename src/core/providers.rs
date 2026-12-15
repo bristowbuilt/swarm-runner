@@ -500,6 +500,20 @@ impl ModelsConfig {
             .find(|t| t.model == model)
     }
 
+    /// The target that runs a member's `model`: [`Self::configured_target`] first, then the
+    /// `[council].judges` entry naming `model` (as a target with that judge's driver, provider,
+    /// command, effort and billing, and no fallbacks), so a council judge on a tool no role is
+    /// configured for runs on its own tool instead of the reviewer's.
+    ///
+    /// Slice A outline: only [`Self::configured_target`] is consulted until implemented.
+    pub fn configured_target_for_member(
+        &self,
+        role_target: &RoleModelTarget,
+        model: &str,
+    ) -> Option<RoleModelTarget> {
+        self.configured_target(role_target, model).cloned()
+    }
+
     /// Validates that `defaults`, every role and every fallback name a non-empty `driver` and
     /// `model`, and that fallbacks have no fallbacks of their own. Run on every load, so it
     /// must never refuse a file older versions accepted; see [`Self::validate_for_save`].

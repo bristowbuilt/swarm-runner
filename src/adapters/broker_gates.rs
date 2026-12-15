@@ -850,6 +850,7 @@ impl SwarmBroker {
                 "cannot start 2-judge blind council outside a git repository".to_owned(),
             ))
         })?;
+        self.check_council_launch_ready()?;
         let explicit_request = explicit_override.unwrap_or_else(|| self.is_council_explicit());
         let ticket_reviewer_families = self.collect_ticket_reviewer_families()?;
         let healthy_providers = match healthy_providers_override {
@@ -914,7 +915,9 @@ impl SwarmBroker {
             let snap = guard.get_meta(COUNCIL_SNAPSHOT_PATH_META_KEY)?;
             (state, snap)
         };
+        let prev_head = next_state.head_sha.clone();
         let dispatch = next_state.start_fix_round(target_head)?;
+        self.check_fix_round_regression_test(&prev_head, &dispatch.head_sha)?;
 
         // 2. Refresh the existing blind snapshot IN PLACE (fail before persisting state if git/IO fails).
         let snap_dir = self.resolve_active_blind_snapshot_dir(
@@ -1088,9 +1091,9 @@ impl SwarmBroker {
             }
             let provider = self
                 .models_config()
-                .configured_target(&rev_default, &m.model)
-                .map_or(rev_default.provider.as_str(), |t| t.provider.as_str());
-            let fam = classify_model_family(provider, &m.model);
+                .configured_target_for_member(&rev_default, &m.model)
+                .map_or_else(|| rev_default.provider.clone(), |t| t.provider);
+            let fam = classify_model_family(&provider, &m.model);
             if !families.contains(&fam) {
                 families.push(fam);
             }
@@ -1147,11 +1150,13 @@ impl SwarmBroker {
         )
         .map_err(|err| BrokerError::Core(CoreError::InvalidConfig(err.to_string())))?;
         let base_sha = self.base_sha()?.filter(|s| !s.trim().is_empty());
-        let snap = crate::adapters::council::materialize_blind_snapshot_with_base(
+        let check_results = self.council_check_results(head_sha);
+        let snap = crate::adapters::council::materialize_blind_snapshot_with_artifacts(
             self.repo_root(),
             base_sha.as_deref(),
             head_sha,
             &snap_dir,
+            check_results.as_deref(),
         )
         .map_err(|err| BrokerError::Core(CoreError::InvalidConfig(err.to_string())))?;
 
@@ -1160,9 +1165,7 @@ impl SwarmBroker {
             guard.set_meta(COUNCIL_SNAPSHOT_PATH_META_KEY, &snap.root.to_string_lossy())?;
         }
 
-        let expected_judges: Vec<String> = (1..=judges.len())
-            .map(|i| format!("council-judge-{i}"))
-            .collect();
+        let expected_judges = self.next_council_judge_ids(judges.len())?;
         self.start_council(
             head_sha.to_owned(),
             self.models_config().council.max_fix_rounds,
@@ -1221,6 +1224,16 @@ impl SwarmBroker {
         payload: crate::core::council::CouncilSubmitPayload,
     ) -> Result<serde_json::Value, BrokerError> {
         let actor_role = self.member_role(actor)?;
+        // Git and member lookups for a trace audit run before the store lock is taken.
+        let changed_files = if matches!(
+            payload,
+            crate::core::council::CouncilSubmitPayload::TraceAudit(_)
+        ) {
+            self.check_trace_audit_actor(actor)?;
+            self.council_changed_files()?
+        } else {
+            Vec::new()
+        };
         let guard = self.lock_store()?;
         let mut state = guard.load_council_state()?.ok_or_else(|| {
             BrokerError::Core(CoreError::InvalidConfig(
@@ -1228,7 +1241,8 @@ impl SwarmBroker {
             ))
         })?;
         let payload_copy = payload.clone();
-        let response = apply_council_submission(&mut state, actor, actor_role, payload)?;
+        let response =
+            apply_council_submission(&mut state, actor, actor_role, payload, &changed_files)?;
         guard.save_council_state(&state)?;
 
         let now = chrono::Utc::now().to_rfc3339();
@@ -1290,6 +1304,8 @@ impl SwarmBroker {
             created_at_utc: now,
             summary,
         })?;
+        drop(guard);
+        self.post_council_auto_wakeup(&payload_copy, &state, &response);
         Ok(response)
     }
 
@@ -3302,6 +3318,7 @@ fn apply_council_submission(
     actor: &MemberName,
     actor_role: RoleId,
     payload: crate::core::council::CouncilSubmitPayload,
+    changed_files: &[String],
 ) -> Result<serde_json::Value, BrokerError> {
     use crate::core::council::{CouncilSubmitPayload, is_council_judge_identity};
 
@@ -3348,7 +3365,7 @@ fn apply_council_submission(
                     ),
                 ));
             }
-            let outcome = state.submit_trace_audit(sub)?;
+            let outcome = state.submit_trace_audit_with_changed_files(sub, changed_files)?;
             Ok(serde_json::json!({
                 "status": "accepted",
                 "stage": "trace_audit",
@@ -4846,6 +4863,9 @@ tests\\pdd_demo.rs:4:13: warning: length comparison to zero\n";
                         file: "src/lib.rs".to_owned(),
                         line: Some(1),
                         mechanism: "v() returns 2 instead of 3".to_owned(),
+                        trigger_scenario: Some("Any caller of v() after the change".to_owned()),
+                        root_cause: Some("v() returns the wrong constant".to_owned()),
+                        suggested_fix: None,
                         rule5_tag: Rule5Tag::None,
                     }],
                     strengths: vec!["Clean".to_owned()],
@@ -4893,6 +4913,9 @@ tests\\pdd_demo.rs:4:13: warning: length comparison to zero\n";
     ) {
         let wt = broker.member_workspace_path(builder).expect("wt");
         fs::write(wt.join("src/lib.rs"), body).expect("write lib.rs");
+        // A council fix round must carry a regression test.
+        fs::create_dir_all(wt.join("tests")).expect("mkdir tests");
+        fs::write(wt.join("tests/v.rs"), format!("// covers: {msg}\n")).expect("write test");
         git_cmd(&wt, &["add", "."]);
         git_cmd(&wt, &["commit", "-q", "-m", msg]);
         broker

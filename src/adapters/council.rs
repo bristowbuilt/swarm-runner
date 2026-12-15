@@ -257,6 +257,33 @@ pub fn materialize_blind_snapshot_with_base(
     })
 }
 
+/// As [`materialize_blind_snapshot_with_base`], and writes `.council-diff/CHECK_RESULTS.txt` with
+/// `check_results` (the broker's summary of the checks recorded on `commit_ref`) when it is
+/// `Some` and a diff base resolved. For `base..commit_sha`, `.council-diff/` then holds:
+///
+/// - `CHANGED_FILES.txt` and `DIFF.patch`, as before, with the hunks of dependency lockfiles
+///   ([`crate::core::council::is_council_lockfile_path`]) placed after every other file's so the
+///   512 KB cap cuts lockfiles first;
+/// - `DIFF_STAT.txt`: `git diff --stat --no-color`, without `.swarm/**`;
+/// - `base/<rel-path>`: each changed file as it was at the base commit, for files that existed
+///   there, are text (no NUL byte, valid UTF-8), are at most 256 KB and whose path passes
+///   [`crate::core::council::is_safe_council_base_rel_path`];
+/// - `CHECK_RESULTS.txt`, only when `check_results` is `Some`.
+///
+/// [`materialize_blind_snapshot_with_base`] writes the same files except `CHECK_RESULTS.txt`.
+///
+/// Slice A outline: only `CHANGED_FILES.txt` and `DIFF.patch` are written until implemented.
+pub fn materialize_blind_snapshot_with_artifacts(
+    repo_root: &Path,
+    base_ref: Option<&str>,
+    commit_ref: &str,
+    dest_dir: &Path,
+    check_results: Option<&str>,
+) -> Result<BlindSnapshot, CouncilAdapterError> {
+    let _ = check_results;
+    materialize_blind_snapshot_with_base(repo_root, base_ref, commit_ref, dest_dir)
+}
+
 /// Allocates a fresh blind-snapshot directory strictly OUTSIDE `repo_root` (under the OS temp
 /// directory's `swarm-runner-council-snapshots/` folder) so walking up from the snapshot can never
 /// reach `repo_root/.git` or `<repo>/.swarm/runs/.../run.db`.
