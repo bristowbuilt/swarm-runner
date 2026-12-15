@@ -403,7 +403,9 @@ async fn maybe_auto_continue(
         return None;
     }
     *consecutive = consecutive.saturating_add(1);
-    let _ = ctx.broker.increment_premature_parks();
+    if let Err(err) = ctx.broker.increment_premature_parks() {
+        tracing::warn!(%err, member = %ctx.name, "failed to increment premature_parks telemetry");
+    }
     eprintln!(
         "[worker @{} ({})] auto-continuing after premature park ({reason:?}, attempt {}/{max_auto_continues})",
         ctx.name,

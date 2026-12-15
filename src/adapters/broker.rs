@@ -255,10 +255,13 @@ impl SwarmBroker {
         if store.get_meta("proof_tier")?.is_none() {
             store.set_proof_tier(project_config.project.proof_tier)?;
         }
-        stamp_initial_telemetry_meta(&store)?;
 
         let coord_name = MemberName::coordinator();
-        let coord_token = if store.get_member(&coord_name)?.is_none() {
+        let is_new_run = store.get_member(&coord_name)?.is_none();
+        if is_new_run {
+            stamp_initial_telemetry_meta(&store)?;
+        }
+        let coord_token = if is_new_run {
             let coord_model = models_config.resolve(RoleId::Coordinator).model;
             let coord = MemberRecord {
                 name: coord_name,
@@ -2221,5 +2224,56 @@ mod tests {
             matches!(err, Err(BrokerError::Config(ConfigError::Parse { .. }))),
             "expected ConfigError::Parse on malformed repo models.toml, got {err:?}"
         );
+    }
+
+    #[test]
+    fn reopening_legacy_run_without_telemetry_meta_does_not_stamp_fake_keys() {
+        let tmp = TempDir::new().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        let run_dir = repo.join(".swarm/runs/legacy-run");
+        std::fs::create_dir_all(&run_dir).expect("mkdir legacy run dir");
+        let db_path = run_dir.join("run.db");
+
+        // Pre-populate an existing run.db that already has a coordinator member but NONE of the
+        // T2 telemetry keys (simulating a pre-T2 run opened via `swarm-runner status`, Hub
+        // history, or `resume`).
+        {
+            let store = BoardStore::open(&db_path).expect("open BoardStore");
+            let coord = MemberRecord {
+                name: MemberName::coordinator(),
+                role: RoleId::Coordinator,
+                parent: None,
+                model: "claude".to_owned(),
+                workspace_mode: WorkspaceMode::Inherit,
+                workspace_path: repo.to_string_lossy().into_owned(),
+                channels: vec![ChannelName::main()],
+                state: MemberState::Waiting,
+                wake_mode: WakeMode::Mentions,
+                wait_since: Seq::ZERO,
+                last_read_seq: Seq::ZERO,
+                last_post_seq: Seq::ZERO,
+                last_error: None,
+                owned_paths: Vec::new(),
+            };
+            store.insert_member(&coord).expect("insert coordinator");
+        }
+
+        let (_broker, _tok) =
+            SwarmBroker::open_with_models_config(repo, run_dir, ModelsConfig::default())
+                .expect("reopen legacy run");
+
+        let reopened_store = BoardStore::open(&db_path).expect("reopen store");
+        for key in [
+            SWARM_RUNNER_VERSION_META_KEY,
+            STARTED_AT_UTC_META_KEY,
+            PREMATURE_PARKS_META_KEY,
+            SPEC_REVISIONS_META_KEY,
+        ] {
+            assert_eq!(
+                reopened_store.get_meta(key).expect("read meta"),
+                None,
+                "reopening an existing pre-T2 run must NOT stamp fake '{key}'"
+            );
+        }
     }
 }

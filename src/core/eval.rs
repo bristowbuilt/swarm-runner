@@ -261,14 +261,15 @@ pub fn build_eval_report(snapshots: &[RunEvalSnapshot], options: EvalReportOptio
         None => None,
     };
 
-    let cutoff = options.since_days.map(|days| {
+    let cutoff = options.since_days.and_then(|days| {
         let reference = options
             .now_utc
             .as_deref()
             .and_then(|ts| DateTime::parse_from_rfc3339(ts).ok())
-            .map_or_else(Utc::now, |dt| dt.with_timezone(&Utc));
+            .map(|dt| dt.with_timezone(&Utc))
+            .or_else(|| snapshots.iter().filter_map(snapshot_sort_timestamp).max())?;
         let clamped_days = i64::try_from(days.min(365_000)).unwrap_or(365_000);
-        reference - Duration::days(clamped_days)
+        Some(reference - Duration::days(clamped_days))
     });
 
     let mut matched: Vec<RunEvalSnapshot> = snapshots
@@ -413,7 +414,7 @@ fn version_cohort_label(snap: &RunEvalSnapshot) -> &str {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct CohortSortKey {
     bucket_rank: u8,
-    semver: Option<(u64, u64, u64, String)>,
+    semver: Option<(u64, u64, u64, bool, String)>,
     label: String,
 }
 
@@ -442,7 +443,7 @@ impl CohortSortKey {
     }
 }
 
-fn parse_semver_key(raw: &str) -> Option<(u64, u64, u64, String)> {
+fn parse_semver_key(raw: &str) -> Option<(u64, u64, u64, bool, String)> {
     let trimmed = raw.strip_prefix('v').unwrap_or(raw);
     let (core, rest) = match trimmed.split_once('-') {
         Some((c, r)) => (c, r),
@@ -455,7 +456,8 @@ fn parse_semver_key(raw: &str) -> Option<(u64, u64, u64, String)> {
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch, rest.to_owned()))
+    // Semver: pre-release identifiers (`is_release = false`) sort before final release (`true`).
+    Some((major, minor, patch, rest.is_empty(), rest.to_owned()))
 }
 
 fn summarize_cohort(cohort: String, bucket: &[&RunEvalSnapshot]) -> EvalCohortSummary {
@@ -537,6 +539,7 @@ mod tests {
             CohortSortKey::from_label("unknown"),
             CohortSortKey::from_label("0.2.10"),
             CohortSortKey::from_label("0.2.2"),
+            CohortSortKey::from_label("0.2.2-rc1"),
             CohortSortKey::from_label("0.2.9"),
             CohortSortKey::from_label("custom-dev"),
         ];
@@ -544,7 +547,14 @@ mod tests {
         let labels: Vec<&str> = keys.iter().map(|k| k.label.as_str()).collect();
         assert_eq!(
             labels,
-            vec!["0.2.2", "0.2.9", "0.2.10", "custom-dev", "unknown"]
+            vec![
+                "0.2.2-rc1",
+                "0.2.2",
+                "0.2.9",
+                "0.2.10",
+                "custom-dev",
+                "unknown"
+            ]
         );
     }
 }

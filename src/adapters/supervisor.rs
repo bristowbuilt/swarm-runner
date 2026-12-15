@@ -335,7 +335,9 @@ impl<E: TurnExecutor + 'static> SwarmSupervisor<E> {
         watchdog_handle.abort();
         self.executor.shutdown_run(broker.run_dir()).await;
 
-        let _ = broker.record_run_finished(outcome);
+        if let Err(err) = broker.record_run_finished(outcome) {
+            tracing::warn!(%err, outcome, "failed to persist terminal run telemetry outcome");
+        }
 
         let cleanup_notice = final_post
             .as_ref()
