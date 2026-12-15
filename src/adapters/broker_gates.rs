@@ -1036,10 +1036,23 @@ impl SwarmBroker {
         {
             let guard = self.lock_store()?;
             guard.atomically(|store| -> Result<(), BrokerError> {
+                if let Some(existing) = store.load_council_state()? {
+                    let decision = existing.evaluate_gate(true);
+                    if !matches!(
+                        decision,
+                        crate::core::council::CouncilGateDecision::EscalateToOwner { .. }
+                    ) {
+                        return Err(council_denied(
+                            actor,
+                            "cannot downgrade an active council before remediation is exhausted; finish the council or bounded fix rounds first, and only downgrade after `escalate_to_owner` with owner approval".to_owned(),
+                        ));
+                    }
+                }
                 store.set_meta(COUNCIL_DOWNGRADE_REASON_META_KEY, trimmed)?;
                 let encoded = serde_json::to_string(&Some(false))?;
                 store.set_meta(COUNCIL_OVERRIDE_META_KEY, &encoded)?;
                 store.delete_meta("council_state")?;
+                store.clear_council_tables()?;
                 Ok(())
             })?;
         }

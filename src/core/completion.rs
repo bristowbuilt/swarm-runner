@@ -313,8 +313,19 @@ pub fn parse_spec_test_summary(output: &str) -> Option<SpecTestSummary> {
         })
     })
     .or_else(|| last(&pytest_summary))
-    .or_else(|| last(&swift_testing_summary))
-    .or_else(|| last(&swift_summary))
+    .or_else(
+        || match (last(&swift_testing_summary), last(&swift_summary)) {
+            (Some(st), Some(xc)) => Some(SpecTestSummary {
+                passed: st.passed + xc.passed,
+                failed: st.failed + xc.failed,
+                ignored: st.ignored + xc.ignored,
+                framework: "swift".to_owned(),
+            }),
+            (Some(st), None) => Some(st),
+            (None, Some(xc)) => Some(xc),
+            (None, None) => None,
+        },
+    )
 }
 
 /// `N word` pairs of `text` split on `sep`; parts that are not one are skipped.

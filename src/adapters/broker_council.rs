@@ -367,8 +367,8 @@ impl SwarmBroker {
     /// Refuses `start_fix_round` from `prev_head` to `target_head` unless the change between
     /// them carries a regression test
     /// ([`crate::core::council::fix_round_has_regression_test`]), counting only added or modified
-    /// files with at least one added non-whitespace line so deleting a test file or committing a
-    /// blank test change cannot satisfy the gate.
+    /// test files that themselves contain at least one added non-whitespace line so deleting a
+    /// test file or committing a blank/delete-only test change cannot satisfy the gate.
     pub fn check_fix_round_regression_test(
         &self,
         prev_head: &str,
@@ -377,11 +377,12 @@ impl SwarmBroker {
         let repo = self.repo_root();
         let files = git::committed_added_or_modified_files(repo, prev_head, target_head)?;
         let patch = git::diff_patch_between(repo, prev_head, target_head)?;
-        let adds_non_empty_line = patch.lines().any(|line| {
-            line.strip_prefix('+')
-                .is_some_and(|added| !line.starts_with("+++") && !added.trim().is_empty())
-        });
-        if adds_non_empty_line && fix_round_has_regression_test(&files, &patch) {
+        let added_files = files_with_non_empty_additions(&patch);
+        let files_with_additions: Vec<String> = files
+            .into_iter()
+            .filter(|f| added_files.contains(f))
+            .collect();
+        if !added_files.is_empty() && fix_round_has_regression_test(&files_with_additions, &patch) {
             return Ok(());
         }
         Err(BrokerError::Core(CoreError::InvalidConfig(format!(
@@ -656,6 +657,38 @@ fn replace_ignore_ascii_case(haystack: &str, needle: &str, with: &str) -> String
         last = idx + needle.len();
     }
     out.push_str(&haystack[last..]);
+    out
+}
+
+fn files_with_non_empty_additions(patch: &str) -> std::collections::HashSet<String> {
+    let mut out = std::collections::HashSet::new();
+    let mut current: Option<String> = None;
+    for line in patch.lines() {
+        if line.starts_with("diff --git ") {
+            current = None;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            let trimmed = rest.trim();
+            let rel_path = trimmed.strip_prefix("b/").map(str::to_owned).or_else(|| {
+                trimmed
+                    .strip_prefix("\"b/")
+                    .and_then(|s| s.strip_suffix('"'))
+                    .map(str::to_owned)
+            });
+            current = (trimmed != "/dev/null").then_some(rel_path).flatten();
+            continue;
+        }
+        if line.starts_with("--- ") {
+            continue;
+        }
+        if let Some(ref file) = current
+            && let Some(added) = line.strip_prefix('+')
+            && !added.trim().is_empty()
+        {
+            out.insert(file.clone());
+        }
+    }
     out
 }
 

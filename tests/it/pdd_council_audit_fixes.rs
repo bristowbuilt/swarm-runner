@@ -415,6 +415,44 @@ fn audit_p1_1_same_head_restart_refused_after_remediation_or_escalation() {
 
 #[test]
 fn audit_p1_2_downgrade_after_council_start_supersedes_gate_and_retires_judges() {
+    // 1. Mid-evaluation (`Pending`) and remediable (`TriggerRemediation`) councils must refuse
+    //    `downgrade` so a coordinator cannot self-bypass active P0/P1 review.
+    let guarded = AuditRun::open("p1-2-downgrade-guard", 2);
+    guarded.land(&[("src/lib.rs", "pub fn v() -> u32 { 2 }\n")], "v2");
+    guarded.launch().expect("launch");
+    assert!(
+        guarded
+            .broker
+            .downgrade_council_to_single_reviewer(
+                &guarded.coord,
+                "Trying to downgrade while council is still Pending",
+            )
+            .is_err(),
+        "Pending council must refuse downgrade"
+    );
+    guarded
+        .submit(J1, judge_p1("council-judge-1", "f-1"))
+        .expect("j1");
+    guarded
+        .submit(J2, judge_clean("council-judge-2"))
+        .expect("j2");
+    guarded
+        .submit("rita-reviewer", concede_p1("f-1", "council-judge-1"))
+        .expect("audit");
+    assert!(
+        guarded
+            .broker
+            .downgrade_council_to_single_reviewer(
+                &guarded.coord,
+                "Trying to downgrade before bounded fix round is exhausted",
+            )
+            .is_err(),
+        "TriggerRemediation council must refuse downgrade before escalate_to_owner"
+    );
+    drop(guarded);
+
+    // 2. Once `EscalateToOwner` is reached, `downgrade` supersedes the active council, clears
+    //    superseded council tables/state, retires live judges, and unblocks the gate.
     let run = AuditRun::open("p1-2-downgrade", 0);
     run.land(&[("src/lib.rs", "pub fn v() -> u32 { 2 }\n")], "v2");
     run.launch().expect("launch");
@@ -440,7 +478,7 @@ fn audit_p1_2_downgrade_after_council_start_supersedes_gate_and_retires_judges()
             &run.coord,
             "Owner reviewed f-1 and approved single cross-family reviewer fallback",
         )
-        .expect("downgrade after start");
+        .expect("downgrade after escalate_to_owner");
     assert_eq!(downgraded["status"], "downgraded");
 
     let status = run
@@ -449,6 +487,13 @@ fn audit_p1_2_downgrade_after_council_start_supersedes_gate_and_retires_judges()
         .expect("council status");
     assert_eq!(status["active"], json!(false));
     assert!(status["gate"].is_null());
+    assert!(
+        run.broker
+            .get_council_summary()
+            .expect("summary query")
+            .is_none(),
+        "downgrade must clear superseded council_rounds so stale Escalated scorecards are not served"
+    );
 
     for j in [J1, J2] {
         assert_eq!(
@@ -735,6 +780,7 @@ fn audit_p1_4_rust_jig_fast_base_resolves_virtual_workspace_and_inherited_editio
 
 #[test]
 fn audit_p2_1_fix_round_regression_gate_rejects_deleted_test_file() {
+    // Case A: Deleting a test file while editing src/ must be refused.
     let run = AuditRun::open("p2-1-del-test", 2);
     let head1 = run.land(&[("src/lib.rs", "pub fn v() -> u32 { 2 }\n")], "v2");
     run.launch().expect("launch");
@@ -773,10 +819,50 @@ fn audit_p2_1_fix_round_regression_gate_rejects_deleted_test_file() {
         err.to_string().to_lowercase().contains("regression test"),
         "unexpected error: {err}"
     );
+    drop(run);
+
+    // Case B: Whitespace-only or delete-only edit inside an existing test file alongside added
+    // lines in `src/lib.rs` must also be refused (checks are scoped per test file).
+    let run = AuditRun::open("p2-1-ws-test", 2);
+    run.land(&[("src/lib.rs", "pub fn v() -> u32 { 2 }\n")], "v2");
+    run.launch().expect("launch");
+    run.submit(J1, judge_p1("council-judge-1", "f-1"))
+        .expect("j1");
+    run.submit(J2, judge_clean("council-judge-2")).expect("j2");
+    run.submit("rita-reviewer", concede_p1("f-1", "council-judge-1"))
+        .expect("audit");
+
+    let wt = run
+        .broker
+        .member_workspace_path(&run.builder)
+        .expect("builder wt");
+    write_f(&wt.join("tests/existing.rs"), "\n");
+    write_f(&wt.join("src/lib.rs"), "pub fn v() -> u32 { 3 }\n");
+    git(&wt, &["add", "-A"]);
+    git(&wt, &["commit", "-q", "-m", "whitespace-only test edit"]);
+    run.broker
+        .record_qa_signoff(
+            &run.reviewer,
+            Some(&run.builder),
+            true,
+            "merged",
+            "ok",
+            Vec::new(),
+        )
+        .expect("signoff");
+    let err = run
+        .broker
+        .start_council_fix_round(&run.coord, Some(run.head()))
+        .expect_err("whitespace-only/delete-only test edit must not pass regression-test gate");
+    assert!(
+        err.to_string().to_lowercase().contains("regression test"),
+        "unexpected error: {err}"
+    );
 }
 
 #[test]
 fn audit_p2_2_swift_testing_red_spec_classified_as_test_failed() {
+    // 1. Swift Testing red output paired with XCTest 0/0 fallback.
     let swift_testing_out = "\
 Test Suite 'All tests' passed at 2026-12-15 00:00:00.000.\n\
 \t Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.000) seconds\n\
@@ -789,6 +875,140 @@ Test Suite 'All tests' passed at 2026-12-15 00:00:00.000.\n\
         classify_command_outcome(Some(1), swift_testing_out),
         SpecCommandOutcome::TestFailed,
         "red Swift Testing spec must classify as TestFailed, not CommandNotRunnable"
+    );
+
+    // 2. XCTest-only failure paired with Swift 6's `✔ Test run with 0 tests ... passed`.
+    let xctest_only_out = "\
+Test Case '-[DemoTests.FooTests testBar]' failed (0.001 seconds).\n\
+\t Executed 5 tests, with 2 failures (0 unexpected) in 0.003 (0.004) seconds\n\
+✔ Test run with 0 tests in 0 suites passed after 0.000 seconds.";
+    let xc_summary = parse_spec_test_summary(xctest_only_out).expect("xctest summary parsed");
+    assert_eq!(xc_summary.framework, "swift");
+    assert_eq!(xc_summary.passed, 3);
+    assert_eq!(xc_summary.failed, 2);
+    assert_eq!(
+        classify_command_outcome(Some(1), xctest_only_out),
+        SpecCommandOutcome::TestFailed,
+        "red XCTest spec in Swift 6 must classify as TestFailed"
+    );
+
+    // 3. Mixed XCTest + Swift Testing failures sum cleanly.
+    let mixed_out = "\
+Executed 2 tests, with 1 failure (0 unexpected) in 0.001 (0.002) seconds\n\
+✘ Test run with 3 tests in 1 suite failed after 0.002 seconds with 1 issue.";
+    let mixed_summary = parse_spec_test_summary(mixed_out).expect("mixed summary parsed");
+    assert_eq!(mixed_summary.passed, 3);
+    assert_eq!(mixed_summary.failed, 2);
+    assert_eq!(
+        classify_command_outcome(Some(1), mixed_out),
+        SpecCommandOutcome::TestFailed
+    );
+
+    // 4. Both reporting 0 tests stays CommandNotRunnable.
+    let empty_swift_out = "\
+Executed 0 tests, with 0 failures (0 unexpected) in 0.000 (0.000) seconds\n\
+✔ Test run with 0 tests in 0 suites passed after 0.000 seconds.";
+    assert!(matches!(
+        classify_command_outcome(Some(1), empty_swift_out),
+        SpecCommandOutcome::CommandNotRunnable { .. }
+    ));
+}
+
+#[test]
+fn audit_p2_4_typescript_jig_fast_base_passes_no_error_on_unmatched_pattern_to_eslint() {
+    let tmp = TempDir::new().expect("tempdir");
+    let no_packs = tmp.path().join("no-packs");
+    let empty_target = tmp.path().join("target");
+    fs::create_dir_all(&empty_target).expect("mkdir");
+    let script = PacksLoader::new(no_packs)
+        .resolve_jig_check_script(&empty_target, &[], "typescript")
+        .expect("embedded typescript jig");
+
+    let shims_dir = TempDir::new().expect("shims");
+    let bin = shims_dir.path().join("bin");
+    let log = shims_dir.path().join("calls.log");
+    let real_git = std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .map(|p| p.join("git"))
+        .find(|p| p.is_file())
+        .expect("git");
+    write_f(
+        &bin.join("git"),
+        &format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", real_git.display()),
+    );
+    fs::set_permissions(bin.join("git"), fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let npm_shim = bin.join("npm");
+    write_f(
+        &npm_shim,
+        &format!(
+            "#!/bin/sh\nline='npm'\nfor a in \"$@\"; do line=\"$line$(printf '\\037')$a\"; done\nprintf '%s\\n' \"$line\" >> '{}'\nexit 0\n",
+            log.display()
+        ),
+    );
+    fs::set_permissions(&npm_shim, fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    let ts_dir = tmp.path().join("ts-proj");
+    let eslint_bin = ts_dir.join("node_modules/.bin/eslint");
+    let base = init_lf_repo(
+        &ts_dir,
+        &[
+            (
+                "package.json",
+                "{\"name\":\"ts-proj\",\"scripts\":{\"typecheck\":\"tsc --noEmit\",\"lint\":\"eslint .\"}}\n",
+            ),
+            ("package-lock.json", "{}\n"),
+            ("src/a.ts", "export const a = 1;\n"),
+            ("src/untouched.ts", "export const u = 2;\n"),
+        ],
+    );
+    write_f(
+        &eslint_bin,
+        &format!(
+            "#!/bin/sh\nline='eslint'\nfor a in \"$@\"; do line=\"$line$(printf '\\037')$a\"; done\nprintf '%s\\n' \"$line\" >> '{}'\nexit 0\n",
+            log.display()
+        ),
+    );
+    fs::set_permissions(&eslint_bin, fs::Permissions::from_mode(0o755)).expect("chmod");
+    commit(
+        &ts_dir,
+        &[("src/a.ts", "export const a = 2;\n")],
+        "edit a.ts",
+    );
+
+    let path_env = format!("{}:/usr/bin:/bin", bin.display());
+    let out = Command::new("/bin/sh")
+        .arg(&script)
+        .args(["--mode", "fast", "--base", &base])
+        .arg(&ts_dir)
+        .env("PATH", &path_env)
+        .env_remove("SWARM_CHECK_MODE")
+        .output()
+        .expect("run ts jig");
+    assert!(
+        out.status.success(),
+        "typescript fast --base failed: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let calls: Vec<Vec<String>> = fs::read_to_string(&log)
+        .expect("log")
+        .lines()
+        .map(|l| l.split('\u{1f}').map(ToOwned::to_owned).collect())
+        .collect();
+    let eslint_calls: Vec<&Vec<String>> = calls.iter().filter(|c| c[0] == "eslint").collect();
+    assert_eq!(
+        eslint_calls.len(),
+        1,
+        "expected 1 eslint call: {eslint_calls:?}"
+    );
+    let args = eslint_calls[0];
+    assert!(
+        args.iter().any(|a| a == "--no-error-on-unmatched-pattern")
+            && args.iter().any(|a| a == "./src/a.ts")
+            && !args.iter().any(|a| a.contains("untouched.ts")),
+        "expected eslint --no-error-on-unmatched-pattern ./src/a.ts, got {args:?}"
     );
 }
 
