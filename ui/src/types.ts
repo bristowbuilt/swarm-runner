@@ -1,5 +1,11 @@
 // Wire types for the swarm-app Hub HTTP + WebSocket API. Keep 1-for-1 with crates/swarm-app.
 
+export type ModelFamily = "claude" | "open_ai" | "gemini" | "deep_seek" | { other: string };
+
+export function formatModelFamily(family: ModelFamily): string {
+  return typeof family === "string" ? family : family.other;
+}
+
 export type Rigour = "tweak" | "fast" | "standard" | "formal";
 export type RunState =
   | "planning"
@@ -102,9 +108,9 @@ export interface ProofRecord {
 }
 
 export interface CouncilFinding {
-  id: string;
+  id: number;
   judge_member: string;
-  judge_family: string;
+  judge_family: ModelFamily;
   severity: "P0" | "P1" | "P2";
   file_path: string | null;
   summary: string;
@@ -119,7 +125,7 @@ export interface CouncilRound {
   code_tree_oid: string;
   fix_round: number;
   max_fix_rounds: number;
-  expected_judges: string[];
+  expected_judges: [string, ModelFamily][];
   submitted_judges: string[];
   degraded_single_family: boolean;
   status: "judging" | "auditing" | "fixing" | "passed" | "escalated";
@@ -164,7 +170,7 @@ export interface RunSnapshot {
   council: CouncilRound | null;
   decisions: DecisionCard[];
   required_project_checks: string[];
-  healthy_families: string[];
+  healthy_families: ModelFamily[];
   budget: {
     max_cost_usd: number | null;
     max_turns_per_worker: number;
@@ -237,7 +243,7 @@ export interface PullRequestInfo {
   head_ref: string;
   base_ref: string;
   head_sha: string;
-  mergeable: boolean | null;
+  mergeable: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
   is_draft: boolean;
 }
 

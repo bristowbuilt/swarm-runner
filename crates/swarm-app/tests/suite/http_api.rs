@@ -372,3 +372,39 @@ async fn websocket_streams_domain_events() -> Res<()> {
     h.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn serves_the_compiled_in_ui_without_leaving_it() -> Res<()> {
+    let h = Hub::new().await?;
+    let page = |uri: &'static str| {
+        let router = h.router.clone();
+        async move {
+            let req = axum::http::Request::get(uri).body(axum::body::Body::empty())?;
+            let resp = tower::ServiceExt::oneshot(router, req).await?;
+            let kind = resp.headers().get("content-type").cloned();
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await?;
+            Res::Ok((kind, String::from_utf8_lossy(&body).into_owned()))
+        }
+    };
+    let (kind, root) = page("/").await?;
+    assert!(kind.is_some_and(|k| k.to_str().is_ok_and(|k| k.starts_with("text/html"))));
+    assert!(
+        root.to_ascii_lowercase().starts_with("<!doctype html>"),
+        "{root}"
+    );
+    let built = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ui/dist/index.html");
+    match std::fs::read_to_string(built) {
+        // The build is what `cargo` compiled in, so the page is exactly that file.
+        Ok(index) => {
+            assert_eq!(root, index);
+            assert!(root.contains(r#"<div id="root">"#));
+        }
+        Err(_) => assert!(root.contains("Swarm Runner Hub is running"), "{root}"),
+    }
+    for escape in ["/../../etc/passwd", "/%2e%2e/%2e%2e/etc/passwd", "/runs/r1"] {
+        let (_, body) = page(escape).await?;
+        assert_eq!(body, root, "{escape} falls back to the UI's index page");
+    }
+    h.shutdown().await;
+    Ok(())
+}

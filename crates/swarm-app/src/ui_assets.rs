@@ -1,5 +1,6 @@
-//! The web UI: files of a configured SPA build (`index.html` for unknown paths), else a small
-//! built-in status page. Paths never escape the build folder.
+//! The web UI: files of a configured SPA build folder, else the build compiled into the binary
+//! (`index.html` for unknown paths in both), else a small built-in status page. Paths never
+//! escape the build.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,6 +12,10 @@ use axum::response::{Html, IntoResponse, Response};
 
 use crate::error::AppError;
 use crate::service_facade::AppService;
+
+mod embedded {
+    include!(concat!(env!("OUT_DIR"), "/embedded_ui.rs"));
+}
 
 const STATUS_PAGE: &str = r#"<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>Swarm Runner Hub</title>
@@ -34,7 +39,28 @@ pub(crate) async fn serve(State(s): State<Arc<AppService>>, method: Method, uri:
     }
     match s.ui_dist_dir.as_deref() {
         Some(dir) if dir.join("index.html").is_file() => serve_file(dir, path).await,
-        _ => Html(STATUS_PAGE).into_response(),
+        _ => serve_embedded(embedded::EMBEDDED_UI, path),
+    }
+}
+
+/// From the compiled-in build (`index.html` for unknown paths), or the status page without one.
+fn serve_embedded(files: &[(&str, &'static [u8])], path: &str) -> Response {
+    let wanted = safe_relative(path).map(|rel| {
+        rel.components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/")
+    });
+    let find = |name: &str| files.iter().find(|(rel, _)| *rel == name);
+    match wanted
+        .as_deref()
+        .and_then(find)
+        .or_else(|| find("index.html"))
+    {
+        Some((rel, bytes)) => {
+            ([(CONTENT_TYPE, content_type(Path::new(rel)))], *bytes).into_response()
+        }
+        None => Html(STATUS_PAGE).into_response(),
     }
 }
 
@@ -80,5 +106,48 @@ fn content_type(file: &Path) -> &'static str {
         "woff" => "font/woff",
         "txt" => "text/plain; charset=utf-8",
         _ => "application/octet-stream",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{STATUS_PAGE, serve_embedded};
+
+    async fn body(files: &[(&str, &'static [u8])], path: &str) -> Option<(String, String)> {
+        let resp = serve_embedded(files, path);
+        let kind = resp
+            .headers()
+            .get("content-type")?
+            .to_str()
+            .ok()?
+            .to_owned();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .ok()?;
+        Some((kind, String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
+    #[tokio::test]
+    async fn embedded_files_index_fallback_and_status_page() {
+        let files: &[(&str, &[u8])] = &[("assets/a.js", b"A"), ("index.html", b"I")];
+        let js = body(files, "/assets/a.js").await;
+        assert_eq!(
+            js,
+            Some(("text/javascript; charset=utf-8".into(), "A".into()))
+        );
+        for path in [
+            "/",
+            "/runs/r1",
+            "/../index.html",
+            "/assets/../../a.js",
+            "/a\\b",
+        ] {
+            assert_eq!(
+                body(files, path).await.map(|b| b.1),
+                Some("I".into()),
+                "{path}"
+            );
+        }
+        assert_eq!(body(&[], "/").await.map(|b| b.1), Some(STATUS_PAGE.into()));
     }
 }

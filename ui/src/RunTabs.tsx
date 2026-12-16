@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
-import type { CouncilRound, ProofKind, RunSnapshotResponse } from "./types";
+import { formatModelFamily, type CouncilRound, type ProofKind, type RunSnapshotResponse } from "./types";
 import { Badge, ErrorLine, StateBadge, label, num, short, usd, useAction, when } from "./ui";
 
 type TabProps = { data: RunSnapshotResponse; reload: () => void };
@@ -194,7 +194,7 @@ export function ProofsTab({ data }: { data: RunSnapshotResponse }) {
             <span>
               Fix round {r.fix_round} / {r.max_fix_rounds}
             </span>
-            <span className="muted">
+            <span className="muted" title={r.expected_judges.map(([m, f]) => `${m} (${formatModelFamily(f)})`).join(", ")}>
               judges {r.submitted_judges.length}/{r.expected_judges.length}
             </span>
             <span className="muted mono">head {short(r.head_sha)}</span>
@@ -222,7 +222,7 @@ export function ProofsTab({ data }: { data: RunSnapshotResponse }) {
                     <td>{f.summary}</td>
                     <td className="mono small">{f.file_path ?? "—"}</td>
                     <td>
-                      {f.judge_member} <span className="muted">({f.judge_family})</span>
+                      {f.judge_member} <span className="muted">({formatModelFamily(f.judge_family)})</span>
                     </td>
                     <td>
                       {f.audit_verdict ? (
