@@ -1,0 +1,216 @@
+//! Failure classification, recovery decisions, provider probes, and the mock executor.
+
+use std::time::Duration;
+
+use swarm_core::ports::{DriverKind, TurnStatus};
+use swarm_core::types::{ModelFamily, UsageMetrics};
+use swarm_drivers::providers::{discover_provider, discover_providers};
+use swarm_drivers::recovery::{
+    FailureClass, RecoveryDecision, RecoveryPolicy, classify_turn_failure, looks_like_quota_error,
+    looks_like_rate_limit,
+};
+use swarm_drivers::{DriverError, DriverExecutor, MockDriverExecutor};
+use tokio::sync::watch;
+
+use crate::support::{R, Scene};
+
+fn failed(reason: &str) -> Result<swarm_core::ports::TurnOutcome, DriverError> {
+    Ok(MockDriverExecutor::completed(
+        "s",
+        "",
+        UsageMetrics::default(),
+    ))
+    .map(|mut o| {
+        o.status = TurnStatus::Failed(reason.to_owned());
+        o
+    })
+}
+
+#[test]
+fn failures_classify_by_status_error_and_text() {
+    let ok = Ok(MockDriverExecutor::completed(
+        "s",
+        "done",
+        UsageMetrics::default(),
+    ));
+    assert_eq!(classify_turn_failure(&ok), None);
+    assert_eq!(
+        classify_turn_failure(&Ok(MockDriverExecutor::quota_exhausted())),
+        Some(FailureClass::QuotaExhausted)
+    );
+    assert_eq!(
+        classify_turn_failure(&failed("HTTP 429 Too Many Requests")),
+        Some(FailureClass::RateLimited)
+    );
+    assert_eq!(
+        classify_turn_failure(&failed("insufficient_quota")),
+        Some(FailureClass::QuotaExhausted)
+    );
+    assert_eq!(
+        classify_turn_failure(&failed("stream closed")),
+        Some(FailureClass::Transient)
+    );
+    let spawn = Err(DriverError::Sandbox(
+        swarm_sandbox::SandboxError::ExecutableNotFound("x".into()),
+    ));
+    assert_eq!(
+        classify_turn_failure(&spawn),
+        Some(FailureClass::SpawnFailure)
+    );
+    assert_eq!(
+        classify_turn_failure(&Err(DriverError::Timeout { duration_ms: 1 })),
+        Some(FailureClass::TimedOut)
+    );
+    assert_eq!(
+        classify_turn_failure(&Err(DriverError::Cancelled)),
+        Some(FailureClass::Cancelled)
+    );
+}
+
+#[test]
+fn quota_backs_off_then_fails_over_and_transient_retries_once() {
+    let policy = RecoveryPolicy::default();
+    let retry = |secs| RecoveryDecision::Retry {
+        delay: Duration::from_secs(secs),
+    };
+    assert_eq!(policy.decide(FailureClass::QuotaExhausted, 0), retry(15));
+    assert_eq!(policy.decide(FailureClass::QuotaExhausted, 2), retry(60));
+    assert_eq!(
+        policy.decide(FailureClass::QuotaExhausted, 3),
+        RecoveryDecision::FailOver
+    );
+    assert_eq!(policy.decide(FailureClass::RateLimited, 1), retry(30));
+    assert_eq!(
+        policy.decide(FailureClass::RateLimited, 3),
+        RecoveryDecision::Escalate
+    );
+    assert_eq!(policy.decide(FailureClass::Transient, 0), retry(2));
+    assert_eq!(
+        policy.decide(FailureClass::Transient, 1),
+        RecoveryDecision::Escalate
+    );
+    assert_eq!(
+        policy.decide(FailureClass::SpawnFailure, 0),
+        RecoveryDecision::FailOver
+    );
+    assert_eq!(
+        policy.decide(FailureClass::TimedOut, 0),
+        RecoveryDecision::Escalate
+    );
+    assert_eq!(
+        policy.decide(FailureClass::Cancelled, 0),
+        RecoveryDecision::Abort
+    );
+}
+
+#[test]
+fn throttle_heuristics_ignore_incidental_numbers() {
+    assert!(looks_like_rate_limit("HTTP/1.1 429 Too Many Requests"));
+    assert!(looks_like_rate_limit("529 Overloaded"));
+    assert!(!looks_like_rate_limit("panicked at src/foo.rs:429:7"));
+    assert!(!looks_like_rate_limit("transport error for builder-429"));
+    assert!(looks_like_quota_error("Your credit balance is too low"));
+    assert!(!looks_like_rate_limit(
+        "429 RESOURCE_EXHAUSTED (check quota)"
+    ));
+}
+
+#[cfg(unix)]
+#[test]
+fn provider_probe_reports_version_family_and_failures() -> R {
+    let scene = Scene::new()?;
+    let ok = scene.script("claude", "echo 'fake-claude 1.2.3'\necho extra\n")?;
+    let health = discover_provider(DriverKind::ClaudeCli, Some(&ok));
+    assert!(health.available, "{health:?}");
+    assert_eq!(health.version.as_deref(), Some("fake-claude 1.2.3"));
+    assert_eq!(health.family, ModelFamily::Claude);
+    assert!(health.path.is_some());
+
+    let broken = scene.script("codex", "exit 2\n")?;
+    let health = discover_provider(DriverKind::CodexCli, Some(&broken));
+    assert!(!health.available);
+    assert_eq!(health.family, ModelFamily::OpenAi);
+    assert!(health.detail.contains("exited"), "{health:?}");
+
+    let missing = discover_provider(DriverKind::PiRpc, Some("/nonexistent/pi"));
+    assert!(!missing.available && missing.path.is_none());
+    assert!(missing.detail.contains("not found"));
+
+    let all = discover_providers();
+    let drivers: Vec<DriverKind> = all.iter().map(|h| h.driver).collect();
+    assert_eq!(
+        drivers,
+        [
+            DriverKind::ClaudeCli,
+            DriverKind::CodexCli,
+            DriverKind::PiRpc,
+            DriverKind::Acp
+        ]
+    );
+    assert_eq!(
+        all.last().map(|h| h.family.clone()),
+        Some(ModelFamily::Gemini)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mock_scripts_handlers_records_and_cancels() -> R {
+    let scene = Scene::new()?;
+    let req = scene.request(DriverKind::ClaudeCli, "claude", "do it")?;
+    let usage = UsageMetrics {
+        input_tokens: 5,
+        output_tokens: 6,
+        cache_read_tokens: 1,
+        cost_usd: Some(0.1),
+        duration_ms: 0,
+    };
+    let mock = MockDriverExecutor::new();
+    mock.push_outcome(MockDriverExecutor::completed(
+        "s-1",
+        "scripted",
+        usage.clone(),
+    ))
+    .push_outcome(MockDriverExecutor::quota_exhausted())
+    .push_error(DriverError::Protocol("boom".into()));
+    let idle = || watch::channel(false).1;
+    let first = mock
+        .execute_turn(&req, Duration::from_secs(1), idle())
+        .await?;
+    assert_eq!(
+        (first.final_text.as_str(), first.usage),
+        ("scripted", usage)
+    );
+    let second = mock
+        .execute_turn(&req, Duration::from_secs(1), idle())
+        .await?;
+    assert_eq!(second.status, TurnStatus::QuotaExhausted);
+    assert!(
+        mock.execute_turn(&req, Duration::from_secs(1), idle())
+            .await
+            .is_err()
+    );
+    let echo = mock
+        .execute_turn(&req, Duration::from_secs(1), idle())
+        .await?;
+    assert_eq!(echo.final_text, "mock builder-1: do it");
+    let (tx, rx) = watch::channel(true);
+    let cancelled = mock.execute_turn(&req, Duration::from_secs(1), rx).await?;
+    drop(tx);
+    assert_eq!(cancelled.status, TurnStatus::Cancelled);
+    assert_eq!(mock.requests().len(), 5);
+
+    let handled = MockDriverExecutor::with_handler(|r| {
+        Ok(MockDriverExecutor::completed(
+            "h",
+            &r.prompt.to_uppercase(),
+            UsageMetrics::default(),
+        ))
+    });
+    let dyn_exec: &dyn DriverExecutor = &handled;
+    let out = dyn_exec
+        .execute_turn(&req, Duration::from_secs(1), idle())
+        .await?;
+    assert_eq!(out.final_text, "DO IT");
+    Ok(())
+}

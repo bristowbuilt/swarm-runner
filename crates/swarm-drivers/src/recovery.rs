@@ -1,0 +1,181 @@
+//! Pure failure classification and retry/failover decisions for agent turns.
+
+use std::time::Duration;
+
+use swarm_core::ports::{TurnOutcome, TurnStatus};
+use swarm_sandbox::SandboxError;
+
+use crate::error::DriverError;
+
+/// Why a turn did not complete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FailureClass {
+    /// The model's allowance or credits look used up.
+    QuotaExhausted,
+    /// Transient provider throttling (429/529, overload) that is not quota exhaustion.
+    RateLimited,
+    /// Any other error that may pass on a retry (stream closed, non-zero exit).
+    Transient,
+    /// The agent could not start (missing binary, sandbox unavailable, bad command).
+    SpawnFailure,
+    /// The turn hit its deadline.
+    TimedOut,
+    /// The caller cancelled the turn.
+    Cancelled,
+}
+
+/// What to do after a failed turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryDecision {
+    /// Retry on the same model after `delay`.
+    Retry { delay: Duration },
+    /// Move the member to the next configured model/provider.
+    FailOver,
+    /// Stop retrying and hand the failure to the coordinator / owner.
+    Escalate,
+    /// Do nothing further (the turn was cancelled on purpose).
+    Abort,
+}
+
+/// Retry budget and backoff for [`RecoveryPolicy::decide`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryPolicy {
+    /// Backoff before the single retry of a transient failure.
+    pub retry_backoff: Duration,
+    /// First backoff for a throttled turn; doubles on every further attempt.
+    pub rate_limit_backoff: Duration,
+    /// Throttled retries on the same model before failing over or escalating.
+    pub max_rate_limit_retries: u8,
+}
+
+impl Default for RecoveryPolicy {
+    fn default() -> Self {
+        Self {
+            retry_backoff: Duration::from_secs(2),
+            rate_limit_backoff: Duration::from_secs(15),
+            max_rate_limit_retries: 3,
+        }
+    }
+}
+
+impl RecoveryPolicy {
+    /// Decides the next step for a failure that already had `attempts` retries.
+    ///
+    /// Quota errors back off like rate limits first, because short per-minute throttles often
+    /// mention "quota" too; only when those retries are used up does the member fail over. A
+    /// timed-out turn never retries: it already used its whole budget.
+    pub fn decide(&self, class: FailureClass, attempts: u8) -> RecoveryDecision {
+        match class {
+            FailureClass::QuotaExhausted | FailureClass::RateLimited
+                if attempts < self.max_rate_limit_retries =>
+            {
+                RecoveryDecision::Retry {
+                    delay: self.rate_limit_backoff.saturating_mul(1 << attempts.min(8)),
+                }
+            }
+            FailureClass::QuotaExhausted | FailureClass::SpawnFailure => RecoveryDecision::FailOver,
+            FailureClass::Transient if attempts == 0 => RecoveryDecision::Retry {
+                delay: self.retry_backoff,
+            },
+            FailureClass::RateLimited | FailureClass::Transient | FailureClass::TimedOut => {
+                RecoveryDecision::Escalate
+            }
+            FailureClass::Cancelled => RecoveryDecision::Abort,
+        }
+    }
+}
+
+/// Classifies a turn result; `None` means the turn completed.
+pub fn classify_turn_failure(result: &Result<TurnOutcome, DriverError>) -> Option<FailureClass> {
+    match result {
+        Ok(outcome) => classify_status(&outcome.status),
+        Err(err) => Some(classify_error(err)),
+    }
+}
+
+fn classify_status(status: &TurnStatus) -> Option<FailureClass> {
+    match status {
+        TurnStatus::Completed => None,
+        TurnStatus::QuotaExhausted => Some(FailureClass::QuotaExhausted),
+        TurnStatus::TimedOut => Some(FailureClass::TimedOut),
+        TurnStatus::Cancelled => Some(FailureClass::Cancelled),
+        TurnStatus::Failed(reason) => Some(classify_text(reason)),
+    }
+}
+
+fn classify_error(err: &DriverError) -> FailureClass {
+    match err {
+        DriverError::Timeout { .. } => FailureClass::TimedOut,
+        DriverError::Cancelled => FailureClass::Cancelled,
+        DriverError::SpawnFailed(_)
+        | DriverError::UnsupportedDriver(_)
+        | DriverError::Sandbox(
+            SandboxError::ExecutableNotFound(_)
+            | SandboxError::InvalidPolicy(_)
+            | SandboxError::SandboxUnavailable(_)
+            | SandboxError::SpawnFailed(_),
+        ) => FailureClass::SpawnFailure,
+        DriverError::Protocol(reason) => classify_text(reason),
+        DriverError::Io(io) | DriverError::Sandbox(SandboxError::Io(io)) => {
+            classify_text(&io.to_string())
+        }
+    }
+}
+
+fn classify_text(reason: &str) -> FailureClass {
+    if looks_like_quota_error(reason) {
+        FailureClass::QuotaExhausted
+    } else if looks_like_rate_limit(reason) {
+        FailureClass::RateLimited
+    } else {
+        FailureClass::Transient
+    }
+}
+
+/// True when provider text reports an exhausted quota, credit balance or usage limit.
+pub fn looks_like_quota_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("quota") || lower.contains("credit balance") || lower.contains("usage limit")
+}
+
+/// True when provider text reports transient throttling that is not quota exhaustion.
+///
+/// A bare `429`/`529` counts only in an HTTP or status context (`HTTP 429`, `status: 529`,
+/// `529 Overloaded`), so `builder-429` or `src/foo.rs:429` does not.
+pub fn looks_like_rate_limit(text: &str) -> bool {
+    if looks_like_quota_error(text) {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let has_status_code = tokens.iter().enumerate().any(|(i, code)| {
+        if !matches!(*code, "429" | "529") {
+            return false;
+        }
+        // Skip an HTTP version (`HTTP/1.1 429`) back to the word before the code.
+        let before = tokens
+            .get(..i)
+            .unwrap_or_default()
+            .iter()
+            .rev()
+            .find(|t| !matches!(**t, "0" | "1" | "2" | "3"));
+        before.is_some_and(|t| matches!(*t, "http" | "status" | "code" | "error" | "statuscode"))
+            || tokens.get(i + 1) == Some(&"overloaded")
+    });
+    has_status_code
+        || [
+            "rate limit",
+            "rate_limit",
+            "rate-limit",
+            "too many requests",
+            "resource_exhausted",
+            "overloaded_error",
+            "is overloaded",
+            "is currently overloaded",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+}
