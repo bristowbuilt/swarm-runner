@@ -171,8 +171,8 @@ fn apply_item(acc: &mut TurnAccumulator, item: &Value) {
 }
 
 /// Runs one Codex CLI turn. Codex has no read-only tool mode under our sandbox (it runs with
-/// `danger-full-access` there) and keeps transcripts we cannot switch off, so blind and Scout
-/// turns are refused.
+/// `danger-full-access` there) and keeps transcripts we cannot switch off, so blind turns are
+/// refused.
 pub async fn run_turn(
     req: &TurnRequest,
     timeout: Duration,
@@ -180,7 +180,7 @@ pub async fn run_turn(
 ) -> Result<TurnOutcome, DriverError> {
     if is_shell_denied(req) {
         return Err(DriverError::Protocol(
-            "codex cannot serve blind or scout turns (no shell-free tool mode)".to_owned(),
+            "codex cannot serve blind turns (no shell-free tool mode)".to_owned(),
         ));
     }
     let (program, mut args) = split_command(req, DEFAULT_PROGRAM, &[])?;

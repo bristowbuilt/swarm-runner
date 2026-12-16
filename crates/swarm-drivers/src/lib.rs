@@ -26,6 +26,7 @@ pub mod stream;
 
 use std::time::Duration;
 
+use swarm_core::ids::RunId;
 use swarm_core::ports::{TurnOutcome, TurnRequest};
 use tokio::sync::watch;
 
@@ -51,4 +52,14 @@ pub trait DriverExecutor: Send + Sync {
         timeout: Duration,
         cancel: watch::Receiver<bool>,
     ) -> BoxFuture<'a, Result<TurnOutcome, DriverError>>;
+
+    /// Closes whatever the executor keeps warm for `run_id` (called when a run loop exits).
+    fn release_run<'a>(&'a self, _run_id: &'a RunId) -> BoxFuture<'a, ()> {
+        Box::pin(async {})
+    }
+
+    /// Closes everything the executor keeps warm (called on engine shutdown).
+    fn shutdown(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }

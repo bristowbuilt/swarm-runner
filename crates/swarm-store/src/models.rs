@@ -84,6 +84,8 @@ pub struct HubDecisionEntry {
 pub enum PrBabysitterState {
     Watching,
     Fixing,
+    /// Green and reviewed: waiting for a human to merge.
+    Ready,
     Merged,
     Closed,
     Failed,

@@ -138,6 +138,7 @@ pub(crate) fn thread(id: &str, resolved: bool, outdated: bool) -> ReviewThreadSu
         body: format!("please change {id}"),
         is_resolved: resolved,
         is_outdated: outdated,
+        trusted: true,
     }
 }
 

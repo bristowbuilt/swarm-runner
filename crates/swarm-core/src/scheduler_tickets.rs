@@ -109,6 +109,9 @@ pub(crate) fn handle_red_test_evaluated(
     let spec_commit = spec.commit_sha.clone();
     if valid {
         spec.record_red_test(evidence)?;
+    } else {
+        // A failed red test ends this draft: only a pending red test leaves a `Draft` behind.
+        spec.supersede();
     }
     let ticket = find_ticket_mut(&mut snapshot.tickets, ticket_id)?;
     if valid {

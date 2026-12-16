@@ -176,20 +176,16 @@ async fn claude_result_ends_the_turn_even_if_the_cli_lingers() -> R {
 }
 
 #[tokio::test]
-async fn codex_refuses_blind_and_scout_turns() -> R {
+async fn codex_refuses_blind_turns() -> R {
     let scene = Scene::new()?;
     let fake = scene.script("codex", FAKE_CODEX)?;
     let mut blind = scene.request(DriverKind::CodexCli, &fake, "judge")?;
     blind.blinded = true;
-    let mut scout = scene.request(DriverKind::CodexCli, &fake, "look")?;
-    scout.role = swarm_core::types::RoleId::Scout;
     let exec = LiveDriverExecutor::default();
-    for req in [blind, scout] {
-        let err = exec.execute_turn(&req, TURN, idle()).await;
-        assert!(
-            matches!(err, Err(swarm_drivers::DriverError::Protocol(_))),
-            "{err:?}"
-        );
-    }
+    let err = exec.execute_turn(&blind, TURN, idle()).await;
+    assert!(
+        matches!(err, Err(swarm_drivers::DriverError::Protocol(_))),
+        "{err:?}"
+    );
     Ok(())
 }

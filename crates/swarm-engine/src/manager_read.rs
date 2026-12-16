@@ -1,0 +1,111 @@
+//! The read side of the engine control surface: snapshots, runs, decisions and the per-run
+//! records (members, board, usage, events, council rounds), live or from `run.db` on disk.
+
+use swarm_core::council::CouncilRound;
+use swarm_core::ids::{RepoId, RunId};
+use swarm_core::ports::DomainEvent;
+use swarm_core::scheduler::RunSnapshot;
+use swarm_core::types::MemberRecord;
+use swarm_store::{
+    BoardMessage, HubDecisionEntry, HubRunEntry, HubStore, RunStore, StoredEvent, TurnUsageRow,
+};
+use tokio::sync::broadcast;
+
+use crate::error::EngineError;
+use crate::manager::EngineManager;
+use crate::options::EngineOptions;
+
+impl EngineManager {
+    /// The Hub registry this engine writes.
+    pub fn hub(&self) -> &HubStore {
+        &self.shared.hub
+    }
+
+    pub fn options(&self) -> &EngineOptions {
+        &self.shared.opts
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<DomainEvent> {
+        self.shared.events.subscribe()
+    }
+
+    /// The run's `RunStore`: the live one while the run runs, else opened from disk.
+    pub(crate) async fn run_store(&self, run_id: &RunId) -> Result<RunStore, EngineError> {
+        if let Ok(ctx) = self.live(run_id).await {
+            return Ok(ctx.store.clone());
+        }
+        let db = self.shared.run_db_dir(run_id).join("run.db");
+        if !db.exists() {
+            return Err(EngineError::NotFound(format!("run '{run_id}'")));
+        }
+        Ok(RunStore::open(&db).await?)
+    }
+
+    /// The authoritative snapshot (live, else from `run.db`).
+    pub async fn snapshot(&self, run_id: &RunId) -> Result<RunSnapshot, EngineError> {
+        if let Ok(ctx) = self.live(run_id).await {
+            return Ok(ctx.snap());
+        }
+        self.run_store(run_id)
+            .await?
+            .load_snapshot()
+            .await?
+            .ok_or_else(|| EngineError::NotFound(format!("snapshot of '{run_id}'")))
+    }
+
+    pub async fn list_runs(
+        &self,
+        repo_id: Option<&RepoId>,
+    ) -> Result<Vec<HubRunEntry>, EngineError> {
+        self.reap().await;
+        Ok(self.shared.hub.list_runs(repo_id).await?)
+    }
+
+    pub async fn get_run(&self, run_id: &RunId) -> Result<HubRunEntry, EngineError> {
+        self.run_entry(run_id).await
+    }
+
+    pub async fn list_decisions(
+        &self,
+        run_id: Option<&RunId>,
+    ) -> Result<Vec<HubDecisionEntry>, EngineError> {
+        Ok(self.shared.hub.list_decisions(run_id).await?)
+    }
+
+    /// The run's members (never their MCP tokens).
+    pub async fn list_members(&self, run_id: &RunId) -> Result<Vec<MemberRecord>, EngineError> {
+        let rows = self.run_store(run_id).await?.list_members().await?;
+        Ok(rows.into_iter().map(|row| row.record).collect())
+    }
+
+    /// Board messages, optionally of one `channel` and after `after_seq`.
+    pub async fn list_messages(
+        &self,
+        run_id: &RunId,
+        channel: Option<&str>,
+        after_seq: Option<i64>,
+    ) -> Result<Vec<BoardMessage>, EngineError> {
+        let store = self.run_store(run_id).await?;
+        Ok(store.list_messages(channel, after_seq).await?)
+    }
+
+    pub async fn list_turn_usage(&self, run_id: &RunId) -> Result<Vec<TurnUsageRow>, EngineError> {
+        Ok(self.run_store(run_id).await?.list_turn_usage().await?)
+    }
+
+    /// The run's persisted domain events after `after_seq`.
+    pub async fn list_events(
+        &self,
+        run_id: &RunId,
+        after_seq: Option<i64>,
+    ) -> Result<Vec<StoredEvent>, EngineError> {
+        Ok(self.run_store(run_id).await?.list_events(after_seq).await?)
+    }
+
+    pub async fn list_council_rounds(
+        &self,
+        run_id: &RunId,
+    ) -> Result<Vec<CouncilRound>, EngineError> {
+        Ok(self.run_store(run_id).await?.list_council_rounds().await?)
+    }
+}

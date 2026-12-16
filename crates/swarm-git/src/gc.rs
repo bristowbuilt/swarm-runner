@@ -9,7 +9,9 @@ use swarm_core::ids::{RepoId, RunId};
 
 use crate::cmd::{git, git_bool, remove_path};
 use crate::error::GitError;
-use crate::layout::{BLIND_EXPORTS_DIR, WorkspaceRoot, repo_id_from_path, run_branch_name};
+use crate::layout::{
+    BLIND_EXPORTS_DIR, PR_BABYSIT_DIR, WorkspaceRoot, repo_id_from_path, run_branch_name,
+};
 
 /// One `<root>/<repo-id>/<run-id>/` directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,14 +35,14 @@ pub struct GcReport {
 }
 
 /// Lists every run directory under `layout`; folders whose names are not valid ids (and the
-/// `blind-exports` folder) are skipped.
+/// reserved `blind-exports` and `pr-babysit` folders) are skipped.
 pub async fn scan_workspaces(layout: &WorkspaceRoot) -> Result<Vec<WorkspaceEntry>, GitError> {
     let mut found = Vec::new();
     for (repo_name, repo_dir) in subdirs(layout.path()).await? {
         let Ok(repo_id) = RepoId::parse(&repo_name) else {
             continue;
         };
-        if repo_name == BLIND_EXPORTS_DIR {
+        if repo_name == BLIND_EXPORTS_DIR || repo_name == PR_BABYSIT_DIR {
             continue;
         }
         for (run_name, path) in subdirs(&repo_dir).await? {

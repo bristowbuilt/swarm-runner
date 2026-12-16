@@ -195,7 +195,7 @@ pub enum AppCommand {
     ResumeRun {
         run_id: RunId,
     },
-    StopRun {
+    CancelRun {
         run_id: RunId,
     },
     SteerTarget {
@@ -226,6 +226,8 @@ pub enum AppCommand {
     PruneWorkspaces {
         repo_id: Option<RepoId>,
         older_than_days: Option<u32>,
+        #[serde(default)]
+        dry_run: bool,
     },
 }
 

@@ -21,6 +21,9 @@ async fn prune_preserves_active_runs_and_honours_dry_run() -> TestResult {
     old.create_ticket_worktree(&tid("t1")?, &base, false)
         .await?;
     std::fs::create_dir_all(fx.ws_root.join("not a valid id"))?;
+    // A PR babysitter repair worktree looks like `<repo-id>/<run-id>` but is never a run.
+    let babysit = fx.ws_root.join(swarm_git::PR_BABYSIT_DIR).join("r1-pr-7");
+    std::fs::create_dir_all(&babysit)?;
 
     let entries = scan_workspaces(&fx.layout()).await?;
     assert_eq!(entries.len(), 2);
@@ -47,6 +50,7 @@ async fn prune_preserves_active_runs_and_honours_dry_run() -> TestResult {
     assert!(sh_git(&fx.repo, &["show-ref", "--verify", "refs/heads/swarm/old"]).is_err());
 
     assert!(keep.run_root_path().is_dir());
+    assert!(babysit.is_dir(), "pr-babysit worktrees are never GC'd");
     sh_git(&fx.repo, &["show-ref", "--verify", "refs/heads/swarm/keep"])?;
     let listing = sh_git(&fx.repo, &["worktree", "list", "--porcelain"])?;
     assert_eq!(

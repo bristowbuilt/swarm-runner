@@ -52,18 +52,6 @@ impl LiveDriverExecutor {
         Arc::clone(&self.acp)
     }
 
-    /// Closes the warm workers of one run.
-    pub async fn release_run(&self, run_id: &RunId) {
-        self.pi.release_run(run_id).await;
-        self.acp.release_run(run_id).await;
-    }
-
-    /// Closes every warm worker.
-    pub async fn shutdown(&self) {
-        self.pi.shutdown().await;
-        self.acp.shutdown().await;
-    }
-
     async fn run(
         &self,
         request: &TurnRequest,
@@ -100,5 +88,21 @@ impl DriverExecutor for LiveDriverExecutor {
         cancel: watch::Receiver<bool>,
     ) -> BoxFuture<'a, Result<TurnOutcome, DriverError>> {
         Box::pin(self.run(request, timeout, cancel))
+    }
+
+    /// Closes the warm Pi/ACP workers of one run.
+    fn release_run<'a>(&'a self, run_id: &'a RunId) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.pi.release_run(run_id).await;
+            self.acp.release_run(run_id).await;
+        })
+    }
+
+    /// Closes every warm worker.
+    fn shutdown(&self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            self.pi.shutdown().await;
+            self.acp.shutdown().await;
+        })
     }
 }

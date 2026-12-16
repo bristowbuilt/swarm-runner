@@ -10,9 +10,9 @@ use tokio::net::TcpStream;
 use crate::error::EngineError;
 
 /// Env var naming the run's MCP endpoint for the bridge.
-pub const MCP_URL_ENV: &str = "SWARM_MCP_URL";
+pub(crate) const MCP_URL_ENV: &str = "SWARM_MCP_URL";
 /// Env var holding the member's bearer token for the bridge.
-pub const MCP_TOKEN_ENV: &str = "SWARM_MCP_TOKEN";
+pub(crate) const MCP_TOKEN_ENV: &str = "SWARM_MCP_TOKEN";
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -120,7 +120,11 @@ pub(crate) async fn write_response<W: AsyncWrite + Unpin>(
 
 /// POSTs `body` to `url` (`http://host:port/path`) with a bearer token; returns
 /// `(status, body)`.
-pub async fn post_json(url: &str, token: &str, body: &str) -> Result<(u16, String), EngineError> {
+pub(crate) async fn post_json(
+    url: &str,
+    token: &str,
+    body: &str,
+) -> Result<(u16, String), EngineError> {
     let rest = url
         .strip_prefix("http://")
         .ok_or_else(|| bad(format!("unsupported MCP url {url:?}")))?;
@@ -145,8 +149,10 @@ pub async fn post_json(url: &str, token: &str, body: &str) -> Result<(u16, Strin
 }
 
 /// Relays newline-delimited JSON-RPC from `input` to the MCP endpoint and writes each
-/// non-empty reply as one line to `output` (stdio transport for agent CLIs).
-pub async fn bridge_stdio<R, W>(
+/// non-empty reply as one line to `output` (stdio transport for agent CLIs). An HTTP error
+/// on a request (one with an `id`) becomes a JSON-RPC error, so the client never waits for
+/// a reply that is not coming.
+pub(crate) async fn bridge_stdio<R, W>(
     input: R,
     mut output: W,
     url: &str,
@@ -161,8 +167,20 @@ where
         if line.trim().is_empty() {
             continue;
         }
-        let (_status, reply) = post_json(url, token, &line).await?;
-        let reply = reply.trim();
+        let (status, reply) = post_json(url, token, &line).await?;
+        let id = serde_json::from_str::<serde_json::Value>(&line)
+            .ok()
+            .and_then(|v| v.get("id").cloned());
+        let refused = match id {
+            Some(id) if status >= 400 => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": -32001, "message": format!("MCP endpoint refused the request (HTTP {status})")},
+            })
+            .to_string(),
+            _ => reply,
+        };
+        let reply = refused.trim();
         if !reply.is_empty() {
             output.write_all(reply.as_bytes()).await?;
             output.write_all(b"\n").await?;

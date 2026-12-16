@@ -19,7 +19,7 @@ use crate::common::{
 };
 
 /// An agent that overwrites `src/lib.rs` with `body` (or changes nothing for `None`).
-fn agent_writing(body: Option<&'static str>) -> Arc<MockDriverExecutor> {
+pub(crate) fn agent_writing(body: Option<&'static str>) -> Arc<MockDriverExecutor> {
     Arc::new(MockDriverExecutor::with_handler(move |req| {
         if let Some(body) = body {
             std::fs::write(Path::new(&req.workspace_path).join("src/lib.rs"), body)?;
@@ -32,7 +32,8 @@ fn agent_writing(body: Option<&'static str>) -> Arc<MockDriverExecutor> {
     }))
 }
 
-fn service(
+/// A babysitter with no post-push grace (each test drives GitHub's state explicitly).
+pub(crate) fn service(
     fx: &Fixture,
     mock: &Arc<MockGithubClient>,
     exec: &Arc<MockDriverExecutor>,
@@ -45,6 +46,9 @@ fn service(
         env: BTreeMap::new(),
         writable_session_dirs: Vec::new(),
         turn_timeout: Duration::from_secs(60),
+        sandbox_mode: SandboxMode::Enforced,
+        hub_home: fx.tmp.path().to_path_buf(),
+        shutdown: tokio::sync::watch::channel(false).1,
     };
     let ws = WorkspaceRoot::from_path(fx.tmp.path().join("ws"));
     PrBabysitterService::new(
@@ -54,10 +58,11 @@ fn service(
         ws,
         agent,
     )
+    .with_post_push_grace(Duration::ZERO)
 }
 
 /// The owner's checkout stayed on a clean `main`.
-fn assert_owner_untouched(fx: &Fixture) -> TestResult {
+pub(crate) fn assert_owner_untouched(fx: &Fixture) -> TestResult {
     assert_eq!(
         sh_git(&fx.repo, &["symbolic-ref", "--short", "HEAD"])?,
         "main"
@@ -160,7 +165,7 @@ async fn failing_ci_is_repaired_in_isolation_then_ready_without_merging() -> Tes
         .ok_or("record missing")?;
     assert_eq!(
         (rec.state, rec.fix_rounds_used),
-        (PrBabysitterState::Watching, 1)
+        (PrBabysitterState::Ready, 1)
     );
     assert_eq!(exec.requests().len(), 1);
     assert!(mock.calls().iter().all(|c| !c.contains("merge")));
@@ -208,7 +213,7 @@ async fn actionable_review_thread_is_addressed_then_ready() -> TestResult {
         .ok_or("record missing")?;
     assert_eq!(
         (rec.fix_rounds_used, rec.state),
-        (1, PrBabysitterState::Watching)
+        (1, PrBabysitterState::Ready)
     );
     assert_owner_untouched(&fx)
 }

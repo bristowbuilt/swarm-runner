@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use swarm_core::ports::{TurnOutcome, TurnRequest};
-use swarm_core::types::{RoleId, SandboxMode};
+use swarm_core::types::SandboxMode;
 use tokio::sync::watch;
 
 use crate::error::DriverError;
@@ -15,9 +15,9 @@ use crate::stream::{TurnAccumulator, run_cli_turn, split_command};
 /// Default executable.
 pub const DEFAULT_PROGRAM: &str = "claude";
 
-/// A scout or blind member gets only built-in read/search tools (MCP tools stay available).
-pub(crate) fn is_shell_denied(req: &TurnRequest) -> bool {
-    req.blinded || req.role == RoleId::Scout
+/// A blind member gets only built-in read/search tools (MCP tools stay available).
+pub(crate) const fn is_shell_denied(req: &TurnRequest) -> bool {
+    req.blinded
 }
 
 /// Arguments after the program and any `request.command` prefix. The prompt is not on argv

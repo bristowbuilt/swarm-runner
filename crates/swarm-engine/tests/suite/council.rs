@@ -12,7 +12,7 @@ use swarm_core::ticket::TicketState;
 use swarm_core::types::{Rigour, RoleId, VerifierLens};
 use swarm_store::RunStore;
 
-use crate::common::{Harness, Res, Script, WAIT};
+use crate::common::{Harness, Res, Script, WAIT, spec};
 
 /// Cross-family blind judges, cross-family reviews, the trace audit and the fix builder.
 fn assert_turn_topology(reqs: &[TurnRequest]) {
@@ -66,14 +66,13 @@ async fn standard_pipeline_with_two_family_council_and_fix_round() -> Res<()> {
     let h = Harness::new(true, script).await?;
     let run = h
         .engine
-        .launch_run(
+        .launch_run(spec(
             &h.repo_entry.id,
             "std",
             "tickets: s1 s2",
             Rigour::Standard,
             None,
-            None,
-        )
+        ))
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
@@ -134,14 +133,13 @@ async fn single_family_degrades_to_one_blinded_judge() -> Res<()> {
     let h = Harness::new(false, Script::default()).await?;
     let run = h
         .engine
-        .launch_run(
+        .launch_run(spec(
             &h.repo_entry.id,
             "solo",
             "tickets: d1",
             Rigour::Standard,
             None,
-            None,
-        )
+        ))
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,

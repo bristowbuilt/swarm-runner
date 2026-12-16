@@ -15,6 +15,8 @@ pub const RUN_ROOT_DIR: &str = "run-root";
 pub const BUILDERS_DIR: &str = "builders";
 /// Top-level folder (beside the repo folders) holding every `.git`-free blind export.
 pub const BLIND_EXPORTS_DIR: &str = "blind-exports";
+/// `<root>/pr-babysit/<watcher-id>`: PR repair worktrees (never a repo dir, never GC'd).
+pub const PR_BABYSIT_DIR: &str = "pr-babysit";
 /// The detached worktree holding a speculative merge candidate.
 pub const MERGE_TMP_DIR: &str = "merge-tmp";
 

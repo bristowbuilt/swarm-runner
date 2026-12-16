@@ -1,21 +1,34 @@
 //! One repair round in `<workspaces>/pr-babysit/<id>/`: a detached worktree at the PR head
-//! (the owner's checkout is never touched), a sandboxed agent turn, a hub-side commit, and a
-//! plain (never forced) push back to the PR branch.
+//! (the owner's checkout is never touched), a sandboxed agent turn that cannot read hub
+//! secrets or the user's credentials, a hub-side commit that refuses CI/config/submodule
+//! edits, and a plain (never forced) push back to the PR branch.
 
 use std::fmt::Write as _;
 use std::path::Path;
 
 use swarm_core::ids::{CommitSha, MemberName, RunId};
+use swarm_core::paths::is_protected_swarm_config;
 use swarm_core::ports::{TurnRequest, TurnStatus};
-use swarm_core::types::{RoleId, SandboxMode, SandboxPolicy};
+use swarm_core::types::{RoleId, SandboxPolicy};
 use swarm_store::PrBabysitterRecord;
-use tokio::sync::watch;
 
 use crate::babysit::{PrBabysitterService, parse_sha};
 use crate::client::PrDetails;
 use crate::error::GithubError;
 use crate::git::{BOT_IDENTITY, Git, check_branch, push};
 use crate::policy::PrAction;
+
+/// Hub-home entries a repair agent may never read (run stores and MCP tokens).
+const HUB_SECRETS: [&str; 5] = ["runs", "mcp", "hub.db", "hub.db-wal", "hub.db-shm"];
+/// User credential stores (under the home dir) a repair agent may never read.
+const USER_SECRETS: [&str; 6] = [
+    ".ssh",
+    ".config/gh",
+    ".git-credentials",
+    ".netrc",
+    ".aws",
+    ".npmrc",
+];
 
 impl PrBabysitterService {
     /// Runs one repair round for `action` and returns the pushed head.
@@ -133,6 +146,11 @@ impl PrBabysitterService {
         };
         let path = wt.to_string_lossy().into_owned();
         let agent = &self.agent;
+        let mut denied = vec![wt.join(".git")];
+        denied.extend(HUB_SECRETS.iter().map(|p| agent.hub_home.join(p)));
+        if let Some(home) = swarm_sandbox::platform::user_home_dir() {
+            denied.extend(USER_SECRETS.iter().map(|p| home.join(p)));
+        }
         let request = TurnRequest {
             run_id,
             member: MemberName::parse("pr-babysitter").map_err(bad)?,
@@ -148,18 +166,21 @@ impl PrBabysitterService {
             prompt,
             session_id: None,
             sandbox: SandboxPolicy {
-                mode: SandboxMode::Enforced,
+                mode: agent.sandbox_mode,
                 read_only: false,
                 writable_worktree: path,
                 extra_writable_caches: Vec::new(),
-                denied_read_paths: Vec::new(),
+                denied_read_paths: denied
+                    .iter()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .collect(),
                 writable_session_dirs: agent.writable_session_dirs.clone(),
+                allowed_read_paths: Vec::new(),
             },
         };
-        let (_cancel_tx, cancel) = watch::channel(false);
         let outcome = self
             .executor
-            .execute_turn(&request, agent.turn_timeout, cancel)
+            .execute_turn(&request, agent.turn_timeout, agent.shutdown.clone())
             .await?;
         if outcome.status != TurnStatus::Completed {
             return Err(GithubError::InvalidState(format!(
@@ -216,8 +237,45 @@ impl PrBabysitterService {
     }
 }
 
-/// Stages everything and commits as `swarm-runner`; refuses an empty round and leftover
-/// conflict markers.
+/// CI workflows, swarm config and submodule wiring: never edited by a repair agent.
+fn is_protected(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower == ".github"
+        || lower.starts_with(".github/")
+        || lower == ".gitmodules"
+        || is_protected_swarm_config(&lower)
+}
+
+/// Staged protected paths the agent changed. During a base merge a protected path may only
+/// carry the base branch's version.
+async fn protected_changes(git: &Git, merging: bool) -> Result<Vec<String>, GithubError> {
+    let literal = [("GIT_LITERAL_PATHSPECS", "1")];
+    let staged = git
+        .run(
+            &["diff", "--cached", "--name-only", "--no-renames", "-z"],
+            &[],
+        )
+        .await?;
+    let mut touched = Vec::new();
+    for path in staged.split('\0').filter(|p| is_protected(p)) {
+        let from_base = merging
+            && git
+                .output(
+                    &["diff", "--cached", "--quiet", "MERGE_HEAD", "--", path],
+                    &literal,
+                )
+                .await?
+                .status
+                .success();
+        if !from_base {
+            touched.push(path.to_owned());
+        }
+    }
+    Ok(touched)
+}
+
+/// Stages everything and commits as `swarm-runner`; refuses an empty round, leftover conflict
+/// markers, and any edit of a protected path.
 async fn commit_all(git: &Git, message: &str) -> Result<(), GithubError> {
     git.run(&["add", "-A", "--", "."], &[]).await?;
     let unchanged = git
@@ -234,6 +292,13 @@ async fn commit_all(git: &Git, message: &str) -> Result<(), GithubError> {
         return Err(GithubError::InvalidState(
             "the repair agent made no changes".to_owned(),
         ));
+    }
+    let touched = protected_changes(git, merging).await?;
+    if !touched.is_empty() {
+        return Err(GithubError::InvalidState(format!(
+            "the repair touched protected paths (CI, swarm config, submodules): {}",
+            touched.join(", ")
+        )));
     }
     if merging {
         let check = git.output(&["diff", "--cached", "--check"], &[]).await?;

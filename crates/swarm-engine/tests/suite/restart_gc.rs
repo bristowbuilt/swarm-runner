@@ -10,7 +10,7 @@ use swarm_core::types::{Rigour, RoleId};
 use swarm_engine::DecisionResolution;
 use swarm_store::HubStore;
 
-use crate::common::{Harness, Res, Script, WAIT, open_engine};
+use crate::common::{Harness, Res, Script, WAIT, open_engine, spec};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restart_reconciles_and_gc_protects_unapplied_runs() -> Res<()> {
@@ -22,7 +22,7 @@ async fn restart_reconciles_and_gc_protects_unapplied_runs() -> Res<()> {
     let id = &h.repo_entry.id;
     let done = h
         .engine
-        .launch_run(id, "done", "tickets: r1", Rigour::Fast, None, None)
+        .launch_run(spec(id, "done", "tickets: r1", Rigour::Fast, None))
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&done, WAIT).await?,
@@ -30,7 +30,7 @@ async fn restart_reconciles_and_gc_protects_unapplied_runs() -> Res<()> {
     );
     let paused = h
         .engine
-        .launch_run(id, "paused", "tickets: r2", Rigour::Fast, Some(1.5), None)
+        .launch_run(spec(id, "paused", "tickets: r2", Rigour::Fast, Some(1.5)))
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&paused, WAIT).await?,
@@ -38,9 +38,9 @@ async fn restart_reconciles_and_gc_protects_unapplied_runs() -> Res<()> {
     );
     let cancelled = h
         .engine
-        .launch_run(id, "gone", "tickets: r3", Rigour::Fast, None, None)
+        .launch_run(spec(id, "gone", "tickets: r3", Rigour::Fast, None))
         .await?;
-    h.engine.stop_run(&cancelled).await?;
+    h.engine.cancel_run(&cancelled).await?;
     assert_eq!(
         h.engine.wait_for_run(&cancelled, WAIT).await?,
         RunState::Cancelled
@@ -101,14 +101,14 @@ async fn restart_reconciles_and_gc_protects_unapplied_runs() -> Res<()> {
     let done_dir = dir_of(&engine.get_run(&done).await?.run_root_path).ok_or("dir")?;
     let paused_dir = dir_of(&engine.get_run(&paused).await?.run_root_path).ok_or("dir")?;
     let gone_dir = dir_of(&engine.get_run(&cancelled).await?.run_root_path).ok_or("dir")?;
-    let report = engine.gc_workspaces(false).await?;
+    let report = engine.gc_workspaces(None, None, false).await?;
     assert!(done_dir.exists() && paused_dir.exists());
     assert!(!gone_dir.exists());
     assert!(report.removed_dirs.contains(&gone_dir));
 
     // Once applied, a finished run is no longer protected.
     engine.apply_run(&done).await?;
-    let report = engine.gc_workspaces(false).await?;
+    let report = engine.gc_workspaces(None, None, false).await?;
     assert!(!done_dir.exists());
     assert!(report.removed_dirs.contains(&done_dir));
     assert!(paused_dir.exists());

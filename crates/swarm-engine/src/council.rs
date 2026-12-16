@@ -1,21 +1,24 @@
 //! `CouncilRunner`: blind judges on a `.git`-free export, the Stage-2 trace audit, and the
 //! bounded council fix round.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use swarm_core::council::{AuditVerdict, CouncilFinding, CouncilRound};
 use swarm_core::ids::{CommitSha, MemberName, TicketId};
+use swarm_core::paths::verify_builder_paths;
 use swarm_core::scheduler::{CoordinatorException, SchedulerEvent};
+use swarm_core::spec::SpecState;
 use swarm_core::types::{ModelFamily, RoleId, VerifierLens};
-use swarm_git::tree::unified_diff;
+use swarm_git::tree::{changed_files_between, hash_spec_files, unified_diff};
 use tokio::task::JoinSet;
 
 use crate::context::{RunCtx, clip, lock};
 use crate::error::EngineError;
 use crate::flow_build::MAX_DIFF_BYTES;
-use crate::merge::{Landing, land};
+use crate::merge::{Landing, land, locked_spec_paths};
 use crate::prompts::{
     AuditReply, BuildReply, JudgeReply, SUBMIT_AUDIT_VERDICTS, SUBMIT_BLIND_FINDINGS, SUBMIT_BUILD,
     parse_reply, reply_contract,
@@ -80,10 +83,9 @@ async fn judge_turn(
         SUBMIT_BLIND_FINDINGS,
         r#"{"findings": [{"severity": "P1", "file_path": "src/x.rs", "summary": "..."}]}"#,
     );
-    let Some(reply) = ctx.run_turn(&turn).await? else {
+    let Some(parsed) = ctx.run_turn_parsed::<JudgeReply>(&turn).await? else {
         return Ok(());
     };
-    let parsed: JudgeReply = parse_reply(reply.submission.as_ref(), &reply.text)?;
     ctx.send(SchedulerEvent::CouncilJudgeSubmitted {
         round_id: round_id.to_owned(),
         judge,
@@ -138,10 +140,9 @@ pub(crate) async fn audit(
         SUBMIT_AUDIT_VERDICTS,
         r#"{"verdicts": [{"finding_id": 1, "verdict": "confirmed", "note": "..."}]}"#,
     );
-    let Some(reply) = ctx.run_turn(&turn).await? else {
+    let Some(parsed) = ctx.run_turn_parsed::<AuditReply>(&turn).await? else {
         return Ok(());
     };
-    let parsed: AuditReply = parse_reply(reply.submission.as_ref(), &reply.text)?;
     for id in finding_ids {
         let item = parsed.verdicts.iter().find(|v| v.finding_id == *id);
         ctx.send(SchedulerEvent::CouncilAuditSubmitted {
@@ -155,8 +156,10 @@ pub(crate) async fn audit(
     Ok(())
 }
 
-/// `StartCouncilFixRound`: one builder fixes the confirmed findings off the run-root head;
-/// the fix lands through the speculative merge train like any ticket.
+/// `StartCouncilFixRound`: one builder fixes the confirmed findings in a fresh worktree off
+/// the round's head; the fix must pass the path fence (no locked spec file touched, no swarm
+/// config) and lands through the speculative merge train like any ticket. A bounce or error
+/// leaves no fix head or worktree behind.
 pub(crate) async fn fix(
     ctx: &Arc<RunCtx>,
     round_id: &str,
@@ -165,13 +168,57 @@ pub(crate) async fn fix(
     let Some(round) = active_round(ctx, round_id) else {
         return Ok(());
     };
+    let fix_id = TicketId::parse(&scoped_name("fix", round_id))?;
+    if ctx.workspaces.builders_dir().join(fix_id.as_str()).exists() {
+        ctx.workspaces.remove_ticket_worktree(&fix_id).await?;
+    }
+    let mut head = None;
+    let landed = fix_round(ctx, &round, confirmed, &fix_id, &mut head).await;
+    let landed = match landed {
+        Ok(Some(Landing::Landed(run_root))) => {
+            ctx.send(SchedulerEvent::CouncilFixMerged {
+                round_id: round_id.to_owned(),
+                run_root,
+            });
+            Ok(true)
+        }
+        Ok(Some(Landing::Bounced(detail))) => {
+            ctx.send(SchedulerEvent::CoordinatorExceptionRaised(
+                CoordinatorException::FinalCheckFailed {
+                    check_id: "council_fix".to_owned(),
+                    detail,
+                },
+            ));
+            Ok(false)
+        }
+        Ok(None) => Ok(false),
+        Err(err) => Err(err),
+    };
+    if !matches!(landed, Ok(true))
+        && let Some(head) = &head
+    {
+        lock(&ctx.fix_heads).retain(|h| h != head);
+    }
+    if let Err(err) = ctx.workspaces.remove_ticket_worktree(&fix_id).await {
+        tracing::debug!(%err, "fix worktree cleanup failed");
+    }
+    landed.map(drop)
+}
+
+/// The fix turn, fence and landing; `None` when the turn was parked.
+async fn fix_round(
+    ctx: &RunCtx,
+    round: &CouncilRound,
+    confirmed: &[u64],
+    fix_id: &TicketId,
+    fix_head: &mut Option<CommitSha>,
+) -> Result<Option<Landing>, EngineError> {
     let findings: Vec<&CouncilFinding> = round
         .findings
         .iter()
         .filter(|f| confirmed.contains(&f.id))
         .collect();
-    let fix_id = TicketId::parse(&scoped_name("fix", round_id))?;
-    let worktree = ctx.ticket_worktree(&fix_id, Some(&round.head_sha)).await?;
+    let worktree = ctx.ticket_worktree(fix_id, Some(&round.head_sha)).await?;
     let member = MemberName::parse(fix_id.as_str())?;
     let mut turn = TurnSpec::new(member.clone(), RoleId::Builder, worktree.clone());
     turn.brief = format!(
@@ -181,43 +228,57 @@ pub(crate) async fn fix(
     );
     turn.contract = reply_contract(SUBMIT_BUILD, r#"{"summary": "what was fixed"}"#);
     let Some(reply) = ctx.run_turn(&turn).await? else {
-        return Ok(());
+        return Ok(None);
     };
     let summary = parse_reply::<BuildReply>(reply.submission.as_ref(), &reply.text)
         .map(|r| r.summary)
         .unwrap_or_default();
     let message = format!(
-        "council fix({round_id}): {}",
+        "council fix({}): {}",
+        round.id,
         summary.lines().next().unwrap_or("")
     );
     let head = ctx.commit_or_head(&worktree, &member, &message).await?;
+    if head == round.head_sha {
+        return Ok(Some(Landing::Bounced("the fix changed nothing".to_owned())));
+    }
+    let violations = fix_violations(ctx, &round.head_sha, &head).await?;
+    if !violations.is_empty() {
+        let detail = format!("the fix broke the path fence: {}", violations.join("; "));
+        return Ok(Some(Landing::Bounced(detail)));
+    }
     // The fix is reviewed by the next blind council round, which must pass before the run
     // completes; it counts as reviewed from the moment it lands.
-    let landing = if head == round.head_sha {
-        Landing::Bounced("the fix changed nothing".to_owned())
-    } else {
-        lock(&ctx.fix_heads).push(head.clone());
-        land(ctx, &head).await?
-    };
-    match landing {
-        Landing::Landed(run_root) => {
-            if let Err(err) = ctx.workspaces.remove_ticket_worktree(&fix_id).await {
-                tracing::debug!(%err, "fix worktree cleanup failed");
-            }
-            ctx.send(SchedulerEvent::CouncilFixMerged {
-                round_id: round_id.to_owned(),
-                run_root,
-            });
-        }
-        Landing::Bounced(detail) => {
-            lock(&ctx.fix_heads).retain(|h| h != &head);
-            ctx.send(SchedulerEvent::CoordinatorExceptionRaised(
-                CoordinatorException::FinalCheckFailed {
-                    check_id: "council_fix".to_owned(),
-                    detail,
-                },
-            ));
+    lock(&ctx.fix_heads).push(head.clone());
+    *fix_head = Some(head.clone());
+    land(ctx, &head).await.map(Some)
+}
+
+/// Locked spec files changed or deleted, or swarm config touched, by `from..head`.
+async fn fix_violations(
+    ctx: &RunCtx,
+    from: &CommitSha,
+    head: &CommitSha,
+) -> Result<Vec<String>, EngineError> {
+    let repo = ctx.repo_path();
+    let changed = changed_files_between(repo, from.as_str(), head.as_str()).await?;
+    let snap = ctx.snap();
+    let locked = locked_spec_paths(&snap);
+    let mut violations: Vec<String> = verify_builder_paths(&changed, &["**".to_owned()], &locked)
+        .err()
+        .unwrap_or_default()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let hashes: BTreeMap<String, String> = hash_spec_files(repo, head.as_str(), &locked)
+        .await?
+        .into_iter()
+        .map(|(path, oid)| (path, String::from(oid)))
+        .collect();
+    for spec in snap.specs.iter().filter(|s| s.state == SpecState::Locked) {
+        if let Err(broken) = spec.verify_locked_hashes(&hashes) {
+            violations.extend(broken.into_iter().map(|p| format!("locked spec file {p}")));
         }
     }
-    Ok(())
+    Ok(violations)
 }

@@ -213,6 +213,29 @@ pub(crate) fn handle_turn_usage(
     }
 }
 
+/// Adds diff-triggered project checks (deduplicated) to the run's required set.
+pub(crate) fn handle_required_checks(
+    snapshot: &mut RunSnapshot,
+    check_ids: Vec<String>,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    if !matches!(
+        snapshot.state,
+        RunState::Running | RunState::FinalVerification
+    ) {
+        return Err(CoreError::InvalidTransition {
+            from: snapshot.state.as_str().to_owned(),
+            event: "RequiredChecksUpdated".to_owned(),
+            reason: "required checks change only while Running or FinalVerification".to_owned(),
+        });
+    }
+    for id in check_ids {
+        if !snapshot.required_project_checks.contains(&id) {
+            snapshot.required_project_checks.push(id);
+        }
+    }
+    Ok(Vec::new())
+}
+
 pub(crate) fn handle_owner_paused(snapshot: &mut RunSnapshot) -> Vec<SchedulerAction> {
     if snapshot.state == RunState::Paused {
         return Vec::new();

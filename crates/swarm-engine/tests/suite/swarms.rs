@@ -7,7 +7,7 @@ use swarm_core::ticket::TicketState;
 use swarm_core::types::Rigour;
 use swarm_git::ApplyOutcome;
 
-use crate::common::{Harness, Res, Script, WAIT, git};
+use crate::common::{Harness, Res, Script, WAIT, git, spec};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_concurrent_fast_swarms_complete_and_apply() -> Res<()> {
@@ -15,9 +15,9 @@ async fn two_concurrent_fast_swarms_complete_and_apply() -> Res<()> {
     let id = &h.repo_entry.id;
     let (a, b) = tokio::try_join!(
         h.engine
-            .launch_run(id, "A", "tickets: a1 a2", Rigour::Fast, None, None),
+            .launch_run(spec(id, "A", "tickets: a1 a2", Rigour::Fast, None)),
         h.engine
-            .launch_run(id, "B", "tickets: b1 b2", Rigour::Fast, None, None),
+            .launch_run(spec(id, "B", "tickets: b1 b2", Rigour::Fast, None)),
     )?;
     let (sa, sb) = tokio::try_join!(
         h.engine.wait_for_run(&a, WAIT),

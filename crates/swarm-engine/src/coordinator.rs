@@ -5,18 +5,16 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use swarm_core::ids::MemberName;
-use swarm_core::scheduler::{CoordinatorException, SchedulerEvent};
-use swarm_core::ticket::Ticket;
-use swarm_core::types::RoleId;
-use tokio::sync::oneshot;
-
-use crate::context::{Msg, RunCtx};
+use crate::context::RunCtx;
 use crate::error::EngineError;
 use crate::prompts::{
     ExceptionReply, PlanReply, PlanTicket, SUBMIT_PLAN, parse_reply, reply_contract,
 };
 use crate::supervisor::TurnSpec;
+use swarm_core::ids::MemberName;
+use swarm_core::scheduler::{CoordinatorException, SchedulerEvent};
+use swarm_core::ticket::Ticket;
+use swarm_core::types::RoleId;
 
 /// Planning attempts before the run reports an error.
 const PLAN_ATTEMPTS: usize = 2;
@@ -94,10 +92,9 @@ pub(crate) async fn exception(
         "retry_ticket | cancel_ticket | append_tickets | request_gate_override | escalate",
         r#"{"action": "retry_ticket", "ticket_id": "t1"}"#,
     );
-    let Some(reply) = ctx.run_turn(&spec).await? else {
+    let Some(decision) = ctx.run_turn_parsed::<ExceptionReply>(&spec).await? else {
         return Ok(());
     };
-    let decision: ExceptionReply = parse_reply(reply.submission.as_ref(), &reply.text)?;
     match decision {
         ExceptionReply::RetryTicket { ticket_id } => {
             ctx.submit(SchedulerEvent::TicketRetried { ticket_id })
@@ -114,18 +111,8 @@ pub(crate) async fn exception(
             ctx.submit(event).await
         }
         ExceptionReply::RequestGateOverride { gate_id, reason } => {
-            let (reply, verdict) = oneshot::channel();
-            let msg = Msg::GateOverride {
-                gate_id,
-                reason,
-                reply,
-            };
-            ctx.tx
-                .send(msg)
-                .map_err(|e| EngineError::Conflict(format!("run stopped: {e}")))?;
-            verdict
+            ctx.submit(SchedulerEvent::GateOverrideRequested { gate_id, reason })
                 .await
-                .map_err(|e| EngineError::Conflict(format!("run stopped: {e}")))?
         }
         ExceptionReply::Escalate { reason } => Err(EngineError::Conflict(format!(
             "@coordinator escalated to the owner: {reason}"

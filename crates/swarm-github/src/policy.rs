@@ -62,9 +62,10 @@ impl PrAction {
     }
 }
 
-/// A thread the babysitter should act on: open and still pointing at current code.
+/// A thread the babysitter should act on: open, still pointing at current code, and written
+/// only by trusted accounts (a stranger's comment on a public PR is never an instruction).
 pub fn is_actionable(thread: &ReviewThreadSummary) -> bool {
-    !thread.is_resolved && !thread.is_outdated
+    thread.trusted && !thread.is_resolved && !thread.is_outdated
 }
 
 /// Priority rules, first match wins:

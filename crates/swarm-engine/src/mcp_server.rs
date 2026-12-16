@@ -3,8 +3,9 @@
 //! Every request carries a member bearer token, verified against `MemberSessionRow` in the
 //! run's `RunStore`. Tools are filtered by role and blindness in both `tools/list` and
 //! `tools/call`: a blind judge sees only `submit_blind_findings`; no member, the coordinator
-//! included, has a gate-waiving tool (owners decide through decision cards). Submissions are
-//! accepted only from a member whose turn is running and are handed to that turn's handler.
+//! included, has a gate-waiving tool (owners decide through decision cards). Every tool, the
+//! board included, works only while the member's own turn is running (tokens are stable per
+//! member, so an idle token is worthless); submissions are handed to that turn's handler.
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
@@ -90,7 +91,7 @@ const TOOL_DOCS: [(&str, &str); 14] = [
 ];
 
 /// Tools `record` may list and call.
-pub fn allowed_tools(record: &MemberRecord) -> Vec<&'static str> {
+pub(crate) fn allowed_tools(record: &MemberRecord) -> Vec<&'static str> {
     if record.blinded || record.lens == Some(VerifierLens::BlindJudge) {
         return vec![SUBMIT_BLIND_FINDINGS];
     }
@@ -105,7 +106,7 @@ pub fn allowed_tools(record: &MemberRecord) -> Vec<&'static str> {
         (RoleId::Verifier, Some(VerifierLens::SpecReview)) => tools.push(SUBMIT_SPEC_VERDICT),
         (RoleId::Verifier, Some(VerifierLens::DiffReview)) => tools.push(SUBMIT_DIFF_SIGNOFF),
         (RoleId::Verifier, Some(VerifierLens::TraceAudit)) => tools.push(SUBMIT_AUDIT_VERDICTS),
-        (RoleId::Scout | RoleId::Verifier, _) => {}
+        (RoleId::Verifier, _) => {}
     }
     tools
 }
@@ -139,7 +140,7 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 /// The run's MCP endpoint plus its private per-member config files.
 #[derive(Debug)]
-pub struct AgentMcpServer {
+pub(crate) struct AgentMcpServer {
     addr: SocketAddr,
     scratch_dir: PathBuf,
     bridge_command: Vec<String>,
@@ -148,9 +149,10 @@ pub struct AgentMcpServer {
 }
 
 impl AgentMcpServer {
-    /// Binds `127.0.0.1:0` and creates a fresh private config dir under `scratch_root`.
+    /// Binds `127.0.0.1:0` and creates a fresh private config dir under `scratch_root` (stale
+    /// dirs of the same run, left by a crash, are removed first).
     /// `bridge_command` (program + args) is what agent CLIs launch as their stdio MCP server.
-    pub async fn start(
+    pub(crate) async fn start(
         run_id: RunId,
         store: RunStore,
         scratch_root: &Path,
@@ -162,6 +164,7 @@ impl AgentMcpServer {
             ));
         }
         tokio::fs::create_dir_all(scratch_root).await?;
+        purge_stale_dirs(scratch_root, &run_id).await?;
         let scratch_dir =
             swarm_sandbox::platform::create_private_dir(scratch_root, run_id.as_str())?;
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -187,22 +190,18 @@ impl AgentMcpServer {
         })
     }
 
-    pub fn url(&self) -> String {
+    pub(crate) fn url(&self) -> String {
         format!("http://{}/mcp", self.addr)
     }
 
-    pub fn scratch_dir(&self) -> &Path {
-        &self.scratch_dir
-    }
-
     /// Config path of `member` (whether or not written yet).
-    pub fn config_path(&self, member: &MemberName) -> PathBuf {
+    pub(crate) fn config_path(&self, member: &MemberName) -> PathBuf {
         self.scratch_dir.join(format!("{member}.json"))
     }
 
     /// Writes `member`'s `0600` `{"mcpServers": {"swarm": {...}}}` file (the
     /// `swarm_drivers::mcp::McpServer` schema) and returns its path.
-    pub async fn write_member_config(
+    pub(crate) async fn write_member_config(
         &self,
         row: &MemberSessionRow,
     ) -> Result<PathBuf, EngineError> {
@@ -221,19 +220,19 @@ impl AgentMcpServer {
     }
 
     /// Opens `member`'s submission window (clearing any stale submission).
-    pub fn begin_turn(&self, member: &MemberName) {
+    pub(crate) fn begin_turn(&self, member: &MemberName) {
         lock(&self.state.submissions).remove(member);
         lock(&self.state.active).insert(member.clone());
     }
 
     /// Closes the window and returns what the member submitted, if anything.
-    pub fn end_turn(&self, member: &MemberName) -> Option<Value> {
+    pub(crate) fn end_turn(&self, member: &MemberName) -> Option<Value> {
         lock(&self.state.active).remove(member);
         lock(&self.state.submissions).remove(member)
     }
 
     /// Stops serving and removes every config file.
-    pub async fn shutdown(&self) {
+    pub(crate) async fn shutdown(&self) {
         self.task.abort();
         if let Err(err) = tokio::fs::remove_dir_all(&self.scratch_dir).await {
             tracing::debug!(%err, "MCP scratch dir already gone");
@@ -245,6 +244,19 @@ impl Drop for AgentMcpServer {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+/// Removes `<scratch_root>/<run-id>-*` (private dirs get a unique suffix).
+async fn purge_stale_dirs(scratch_root: &Path, run_id: &RunId) -> Result<(), EngineError> {
+    let prefix = format!("{run_id}-");
+    let mut entries = tokio::fs::read_dir(scratch_root).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == run_id.as_str() || name.starts_with(&prefix) {
+            tokio::fs::remove_dir_all(entry.path()).await?;
+        }
+    }
+    Ok(())
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
@@ -344,6 +356,9 @@ async fn call_tool(
             format!("tool '{name}' is not available to @{}", record.name),
         ));
     }
+    if !lock(&state.active).contains(&record.name) {
+        return Err((-32600, format!("@{} has no running turn", record.name)));
+    }
     let mut args = params
         .get("arguments")
         .cloned()
@@ -375,9 +390,6 @@ async fn call_tool(
             Ok(text_result(text))
         }
         _ => {
-            if !lock(&state.active).contains(&record.name) {
-                return Err((-32600, format!("@{} has no running turn", record.name)));
-            }
             if COORDINATOR_ACTIONS.contains(&name)
                 && let Some(obj) = args.as_object_mut()
             {

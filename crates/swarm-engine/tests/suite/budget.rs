@@ -9,7 +9,7 @@ use swarm_core::types::{Rigour, RoleId};
 use swarm_engine::DecisionResolution;
 use swarm_store::RunStore;
 
-use crate::common::{Harness, Res, Script, WAIT};
+use crate::common::{Harness, Res, Script, WAIT, spec};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn budget_pause_keeps_session_and_resumes_warm() -> Res<()> {
@@ -20,14 +20,13 @@ async fn budget_pause_keeps_session_and_resumes_warm() -> Res<()> {
     let h = Harness::new(true, script).await?;
     let run = h
         .engine
-        .launch_run(
+        .launch_run(spec(
             &h.repo_entry.id,
             "budget",
             "tickets: a1",
             Rigour::Fast,
             Some(1.5),
-            None,
-        )
+        ))
         .await?;
     // Kickoff spends 1.0, the builder's turn reaches 2.0 >= 1.5: paused mid-ticket.
     assert_eq!(h.engine.wait_for_run(&run, WAIT).await?, RunState::Paused);

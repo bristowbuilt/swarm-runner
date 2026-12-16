@@ -58,12 +58,11 @@ impl Rigour {
     }
 }
 
-/// Exactly five first-class swarm roles.
+/// The four first-class swarm roles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RoleId {
     Coordinator,
-    Scout,
     SpecAuthor,
     Builder,
     Verifier,
@@ -73,7 +72,6 @@ impl RoleId {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Coordinator => "coordinator",
-            Self::Scout => "scout",
             Self::SpecAuthor => "spec_author",
             Self::Builder => "builder",
             Self::Verifier => "verifier",
@@ -95,9 +93,6 @@ pub enum VerifierLens {
     DiffReview,
     BlindJudge,
     TraceAudit,
-    Visual,
-    Formal,
-    Qa,
 }
 
 impl VerifierLens {
@@ -107,9 +102,6 @@ impl VerifierLens {
             Self::DiffReview => "diff_review",
             Self::BlindJudge => "blind_judge",
             Self::TraceAudit => "trace_audit",
-            Self::Visual => "visual",
-            Self::Formal => "formal",
-            Self::Qa => "qa",
         }
     }
 }
@@ -329,6 +321,10 @@ pub struct SandboxPolicy {
     /// `read_only`; never config files. Empty for checks and blind turns.
     #[serde(default)]
     pub writable_session_dirs: Vec<String>,
+    /// Files readable again inside a `denied_read_paths` entry (a turn's own MCP config in the
+    /// otherwise unreadable `<hub_home>/mcp`).
+    #[serde(default)]
+    pub allowed_read_paths: Vec<String>,
 }
 
 impl SandboxPolicy {
@@ -341,6 +337,7 @@ impl SandboxPolicy {
             extra_writable_caches: Vec::new(),
             denied_read_paths: Vec::new(),
             writable_session_dirs: Vec::new(),
+            allowed_read_paths: Vec::new(),
         }
     }
 }

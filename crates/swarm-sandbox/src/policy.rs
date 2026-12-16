@@ -78,6 +78,15 @@ pub(crate) fn denied_paths(policy: &SandboxPolicy) -> Result<Vec<PathBuf>, Sandb
         .collect()
 }
 
+/// Validated `allowed_read_paths` (readable even inside a denied path).
+pub(crate) fn allowed_paths(policy: &SandboxPolicy) -> Result<Vec<PathBuf>, SandboxError> {
+    policy
+        .allowed_read_paths
+        .iter()
+        .map(|raw| check_path("allowed_read_path", raw))
+        .collect()
+}
+
 /// Validated `writable_session_dirs` (writable even under `read_only`).
 pub(crate) fn session_dirs(policy: &SandboxPolicy) -> Result<Vec<PathBuf>, SandboxError> {
     policy

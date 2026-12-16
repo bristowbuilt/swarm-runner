@@ -13,7 +13,7 @@ use crate::error::EngineError;
 
 /// One resolved model for a turn.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelChoice {
+pub(crate) struct ModelChoice {
     pub driver: DriverKind,
     pub provider: String,
     pub model: String,
@@ -39,7 +39,7 @@ impl ModelChoice {
 
 /// What a turn needs from the router.
 #[derive(Debug, Clone, Copy)]
-pub struct RouteRequest<'a> {
+pub(crate) struct RouteRequest<'a> {
     pub role: RoleId,
     pub lens: Option<VerifierLens>,
     pub blinded: bool,
@@ -52,7 +52,7 @@ pub struct RouteRequest<'a> {
 }
 
 /// Every configured model: the default first, then per-role overrides, de-duplicated.
-pub fn configured_models(config: &EffectiveConfig) -> Vec<ModelChoice> {
+pub(crate) fn configured_models(config: &EffectiveConfig) -> Vec<ModelChoice> {
     let mut out: Vec<ModelChoice> = Vec::new();
     for o in config
         .default_model
@@ -68,21 +68,21 @@ pub fn configured_models(config: &EffectiveConfig) -> Vec<ModelChoice> {
 }
 
 /// Families of configured models whose driver is available on this host.
-pub fn healthy_families(
+pub(crate) fn healthy_families(
     config: &EffectiveConfig,
     available_drivers: &[DriverKind],
 ) -> BTreeSet<ModelFamily> {
     configured_models(config)
         .into_iter()
         .filter(|c| available_drivers.contains(&c.driver))
-        .filter(|c| driver_allowed(c.driver, RoleId::Verifier, true))
+        .filter(|c| driver_allowed(c.driver, true))
         .map(|c| c.family)
         .collect()
 }
 
-/// Codex has no shell-free tool mode, so it never serves blind or Scout turns.
-fn driver_allowed(driver: DriverKind, role: RoleId, blinded: bool) -> bool {
-    !(driver == DriverKind::CodexCli && (blinded || role == RoleId::Scout))
+/// Codex has no shell-free tool mode, so it never serves blind turns.
+fn driver_allowed(driver: DriverKind, blinded: bool) -> bool {
+    !(driver == DriverKind::CodexCli && blinded)
 }
 
 /// Lenses that must not share a family with the work they review (when another is healthy).
@@ -95,7 +95,7 @@ const fn cross_family_lens(lens: Option<VerifierLens>) -> bool {
 
 /// Picks the model for one turn: the role's configured model (else the default), switching to
 /// another healthy family for reviewing verifiers and to the exact family for bound judges.
-pub fn route(
+pub(crate) fn route(
     config: &EffectiveConfig,
     available_drivers: &[DriverKind],
     req: &RouteRequest<'_>,
@@ -108,7 +108,7 @@ pub fn route(
     let mut pool: Vec<ModelChoice> = Vec::new();
     for choice in preferred.into_iter().chain(configured_models(config)) {
         let usable = available_drivers.contains(&choice.driver)
-            && driver_allowed(choice.driver, req.role, req.blinded)
+            && driver_allowed(choice.driver, req.blinded)
             && !req.exclude.iter().any(|x| x.same_model(&choice))
             && !pool.iter().any(|c| c.same_model(&choice));
         if usable {

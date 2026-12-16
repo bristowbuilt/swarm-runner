@@ -92,7 +92,7 @@ pub fn finish_prompt(mut acc: TurnAccumulator, response: &Value, stderr: &str) -
 }
 
 /// Whether a turn may run a tool the agent asks permission for. Reads, searches and MCP tools
-/// always pass; a scout or blind member gets nothing else; a read-only turn keeps its shell but
+/// always pass; a blind member gets nothing else; a read-only turn keeps its shell but
 /// no edits (the OS sandbox still blocks writes).
 pub fn tool_allowed(req: &TurnRequest, kind: Option<&str>, title: Option<&str>) -> bool {
     let kind = kind.unwrap_or("").trim().to_ascii_lowercase();

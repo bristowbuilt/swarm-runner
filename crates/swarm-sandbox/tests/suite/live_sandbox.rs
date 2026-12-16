@@ -149,6 +149,24 @@ async fn denied_read_paths_are_unreadable_and_unwritable() -> R {
     assert!(!git.join("HEAD").exists());
     let ok = sh(&p, &s.wt, "cat allowed.txt").await?;
     assert!(ok.status.success(), "allowed read broke: {ok:?}");
+
+    // One file inside a denied dir can be re-opened; its siblings stay hidden.
+    std::fs::write(run_dir.join("own.json"), "own-config")?;
+    p.allowed_read_paths = vec![path_str(&run_dir.join("own.json"))?];
+    let own = sh(
+        &p,
+        &s.wt,
+        &format!("cat '{}'", run_dir.join("own.json").display()),
+    )
+    .await?;
+    assert!(own.status.success(), "own file unreadable: {own:?}");
+    assert!(String::from_utf8_lossy(&own.stdout).contains("own-config"));
+    let sibling = format!("cat '{}'", run_dir.join("verdicts.json").display());
+    let out = sh(&p, &s.wt, &sibling).await?;
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("secret"),
+        "{out:?}"
+    );
     Ok(())
 }
 

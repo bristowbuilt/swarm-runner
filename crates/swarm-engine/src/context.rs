@@ -1,6 +1,6 @@
 //! Shared engine services and the per-run context every action task works against.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
@@ -62,12 +62,6 @@ pub(crate) enum Msg {
     Failed {
         message: String,
     },
-    /// `@coordinator` asked the owner to decide on a gate.
-    GateOverride {
-        gate_id: String,
-        reason: String,
-        reply: oneshot::Sender<Result<(), EngineError>>,
-    },
     /// Re-dispatch whatever the snapshot shows as pending.
     Recover,
     Shutdown,
@@ -80,6 +74,9 @@ pub(crate) struct RunCtx {
     pub repo_id: RepoId,
     pub goal: String,
     pub base_sha: CommitSha,
+    /// Owner opt-in check flags of this launch (empty after a restart: the checks they
+    /// triggered are already in the snapshot's required checks).
+    pub opt_in_flags: BTreeSet<String>,
     pub config: EffectiveConfig,
     pub rules: Vec<(String, String)>,
     pub jig_hints: Vec<String>,
@@ -144,36 +141,30 @@ impl RunCtx {
         Arc::clone(lock(&self.member_locks).entry(member.clone()).or_default())
     }
 
-    /// The sandbox every check subprocess runs under.
+    /// The sandbox every check subprocess runs under (hub secrets are listed even when the
+    /// sandbox is off, so the policy is the same either way).
     pub(crate) fn check_sandbox(&self, worktree: &Path) -> SandboxPolicy {
         let worktree = worktree.to_string_lossy().into_owned();
-        match self.config.sandbox_mode {
-            SandboxMode::Off => SandboxPolicy::off(worktree),
-            SandboxMode::Enforced => SandboxPolicy {
-                mode: SandboxMode::Enforced,
-                read_only: false,
-                writable_worktree: worktree,
-                extra_writable_caches: self.config.extra_writable_caches.clone(),
-                denied_read_paths: self.hub_secret_paths(),
-                writable_session_dirs: Vec::new(),
+        let mode = self.config.sandbox_mode;
+        SandboxPolicy {
+            mode,
+            read_only: false,
+            extra_writable_caches: match mode {
+                SandboxMode::Off => Vec::new(),
+                SandboxMode::Enforced => self.config.extra_writable_caches.clone(),
             },
+            denied_read_paths: self.hub_secret_paths(),
+            allowed_read_paths: Vec::new(),
+            writable_session_dirs: Vec::new(),
+            ..SandboxPolicy::off(worktree)
         }
     }
 
-    /// Hub files no agent or check may read (`run.db` holds every member token).
+    /// Hub files no agent or check may read: `run.db` and `hub.db` hold every member token,
+    /// `mcp/` every member's MCP config. Listed whether or not they exist yet, so a member's
+    /// policy (part of its warm-pool key) never changes between turns.
     pub(crate) fn hub_secret_paths(&self) -> Vec<String> {
-        let home = &self.shared.opts.hub_home;
-        let paths = [
-            home.join("runs"),
-            home.join("hub.db"),
-            home.join("hub.db-wal"),
-            home.join("hub.db-shm"),
-        ];
-        paths
-            .iter()
-            .filter(|p| p.exists())
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect()
+        hub_secret_paths(&self.shared.opts.hub_home)
     }
 
     /// A check context for `commit` checked out at `worktree`.
@@ -195,7 +186,7 @@ impl RunCtx {
             rigour: self.snap().rigour,
             effective_config: self.config.clone(),
             changed_files,
-            opt_in_flags: std::collections::BTreeSet::new(),
+            opt_in_flags: self.opt_in_flags.clone(),
             sandbox: self.check_sandbox(worktree),
             timeout: self.shared.opts.check_timeout,
         })
@@ -288,6 +279,14 @@ impl RunCtx {
             .commit_worktree(worktree, author.as_str(), &email, message)
             .await?)
     }
+}
+
+/// See [`RunCtx::hub_secret_paths`].
+pub(crate) fn hub_secret_paths(home: &Path) -> Vec<String> {
+    ["runs", "mcp", "hub.db", "hub.db-wal", "hub.db-shm"]
+        .iter()
+        .map(|p| home.join(p).to_string_lossy().into_owned())
+        .collect()
 }
 
 /// The member name hub-run checks are recorded under.

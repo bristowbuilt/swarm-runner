@@ -1,5 +1,5 @@
-//! Lands a completed run as a GitHub pull request: push `swarm/<run-id>`, open or refresh the
-//! PR, stamp the run applied.
+//! Lands a completed run as a GitHub pull request: push `swarm/<run-id>` and open or refresh
+//! the PR. Opening a PR does not stamp the run applied: that happens on a local apply or merge.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -98,8 +98,8 @@ impl PrLandingService {
         Self { hub, client }
     }
 
-    /// Pushes `run.run_branch` to `origin`, opens its PR (or refreshes the open one's title and
-    /// body), and stamps the run applied. Safe to repeat: it never opens a second PR.
+    /// Pushes `run.run_branch` to `origin` and opens its PR (or refreshes the open one's title
+    /// and body). Safe to repeat: it never opens a second PR.
     pub async fn land_run_as_pr(
         &self,
         repo_path: &Path,
@@ -138,9 +138,6 @@ impl PrLandingService {
             };
             self.client.create_pr(repo_path, &req).await?
         };
-        if run.applied_at_utc.is_none() {
-            self.hub.mark_run_applied(&run.id, &now_utc()).await?;
-        }
         Ok(pr)
     }
 

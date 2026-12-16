@@ -14,14 +14,18 @@ mod final_checks;
 mod flow_build;
 mod flow_spec;
 mod gitx;
+mod hub_lock;
 mod launch;
 mod manager;
-pub mod mcp_http;
+mod manager_read;
+mod mcp_http;
 mod mcp_server;
+#[cfg(test)]
+mod mcp_tests;
 mod merge;
-pub mod model_router;
+mod model_router;
 mod options;
-pub mod prompts;
+mod prompts;
 mod recover;
 mod runtime;
 mod supervisor;
@@ -29,9 +33,7 @@ mod sync;
 mod time;
 
 pub use error::EngineError;
+pub use launch::LaunchSpec;
 pub use manager::{DecisionResolution, DoctorReport, EngineManager};
-pub use mcp_http::{
-    MCP_TOKEN_ENV, MCP_URL_ENV, bridge_stdio, post_json, run_stdio_bridge_from_env,
-};
-pub use mcp_server::{AgentMcpServer, allowed_tools};
-pub use options::{DEFAULT_TURN_TIMEOUT, EngineOptions};
+pub use mcp_http::run_stdio_bridge_from_env;
+pub use options::EngineOptions;

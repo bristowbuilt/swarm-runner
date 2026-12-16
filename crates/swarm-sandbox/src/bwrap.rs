@@ -6,7 +6,8 @@ use swarm_core::types::SandboxPolicy;
 
 use crate::error::SandboxError;
 use crate::policy::{
-    cache_roots, check_path, denied_paths, protected_bin_dirs, session_dirs, worktree,
+    allowed_paths, cache_roots, check_path, denied_paths, protected_bin_dirs, session_dirs,
+    worktree,
 };
 use crate::win::canonicalize;
 
@@ -15,8 +16,10 @@ use crate::win::canonicalize;
 /// `/tmp`) with an existing `<worktree>/.git` re-bound read-only, existing cache roots bound
 /// writable unless `read_only` (login-`PATH` dirs inside them re-bound read-only), existing
 /// `writable_session_dirs` bound writable, then each existing `denied_read_paths` entry masked
-/// (dir -> empty read-only tmpfs, file -> `/dev/null`; missing entries are skipped),
-/// `--chdir <cwd>`, `--`, the program and its arguments. Masks come after binds so they win.
+/// (dir -> empty tmpfs, file -> `/dev/null`; missing entries are skipped), each existing
+/// `allowed_read_paths` file re-bound read-only on top of its mask, the masked dirs remounted
+/// read-only, `--chdir <cwd>`, `--`, the program and its arguments. Masks come after binds so
+/// they win.
 pub fn render_bwrap_args(
     policy: &SandboxPolicy,
     default_caches: &[PathBuf],
@@ -84,21 +87,27 @@ pub fn render_bwrap_args(
     for dir in sessions.iter().filter(|d| d.is_dir()) {
         bind(&mut out, "--bind", dir, dir)?;
     }
+    let mut masked_dirs = Vec::new();
     for path in &denied {
         let Ok(real) = canonicalize(path) else {
             continue;
         };
         if real.is_dir() {
-            let real = utf8(&real)?;
-            out.extend([
-                "--tmpfs".to_owned(),
-                real.clone(),
-                "--remount-ro".to_owned(),
-                real,
-            ]);
+            out.extend(["--tmpfs".to_owned(), utf8(&real)?]);
+            masked_dirs.push(utf8(&real)?);
         } else {
             bind(&mut out, "--ro-bind", Path::new("/dev/null"), &real)?;
         }
+    }
+    for path in allowed_paths(policy)? {
+        if let Ok(real) = canonicalize(&path)
+            && real.is_file()
+        {
+            bind(&mut out, "--ro-bind", &real, &real)?;
+        }
+    }
+    for dir in masked_dirs {
+        out.extend(["--remount-ro".to_owned(), dir]);
     }
     out.extend([
         "--chdir".to_owned(),

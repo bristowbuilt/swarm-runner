@@ -9,7 +9,7 @@ use swarm_core::scheduler::RunState;
 use swarm_core::ticket::TicketState;
 use swarm_core::types::{Rigour, RoleId};
 
-use crate::common::{Harness, Res, Script, git};
+use crate::common::{Harness, Res, Script, git, spec};
 
 fn builder_turns(h: &Harness, member: &str) -> Vec<TurnRequest> {
     h.requests_of(RoleId::Builder)
@@ -24,14 +24,13 @@ async fn conflict_bounces_then_retargeted_builder_lands() -> Res<()> {
     let mut events = h.engine.subscribe_events();
     let run = h
         .engine
-        .launch_run(
+        .launch_run(spec(
             &h.repo_entry.id,
             "conflict",
             "tickets: c1:conflict",
             Rigour::Fast,
             None,
-            None,
-        )
+        ))
         .await?;
     let c1 = TicketId::parse("c1")?;
     let snap = h
@@ -69,7 +68,7 @@ async fn conflict_bounces_then_retargeted_builder_lands() -> Res<()> {
         }
     }
     assert!(saw_bounce);
-    h.engine.stop_run(&run).await?;
+    h.engine.cancel_run(&run).await?;
     assert_eq!(h.engine.snapshot(&run).await?.state, RunState::Cancelled);
     h.engine.shutdown().await;
     Ok(())
@@ -80,14 +79,13 @@ async fn failing_speculative_check_bounces_and_rebuilt_ticket_lands() -> Res<()>
     let h = Harness::new(true, Script::default()).await?;
     let run = h
         .engine
-        .launch_run(
+        .launch_run(spec(
             &h.repo_entry.id,
             "flags",
             "tickets: f1:flag f2:flag",
             Rigour::Fast,
             None,
-            None,
-        )
+        ))
         .await?;
     let state = h.engine.wait_for_run(&run, crate::common::WAIT).await?;
     assert_eq!(state, RunState::Completed);

@@ -97,7 +97,10 @@ async fn lands_pushes_and_updates_one_pr_idempotently() -> TestResult {
     assert!(body.contains("`spec.lock`"));
     assert!(body.contains("| standard | 3 | 1200 / 340 | $0.50 |"));
     let stored = fx.hub.get_run(&run.id).await?.ok_or("run missing")?;
-    let applied = stored.applied_at_utc.clone().ok_or("applied_at not set")?;
+    assert!(
+        stored.applied_at_utc.is_none(),
+        "opening a PR does not apply the run"
+    );
 
     summary.degraded_single_family = false;
     summary.waived_gates.clear();
@@ -116,7 +119,7 @@ async fn lands_pushes_and_updates_one_pr_idempotently() -> TestResult {
     assert!(calls.contains(&"update_pr_body #1".to_owned()));
     assert!(calls.iter().all(|c| !c.contains("merge")));
     let restored = fx.hub.get_run(&run.id).await?.ok_or("run missing")?;
-    assert_eq!(restored.applied_at_utc, Some(applied));
+    assert_eq!(restored.applied_at_utc, None);
     Ok(())
 }
 

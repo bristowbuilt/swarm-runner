@@ -4,6 +4,8 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use std::collections::BTreeMap;
+use std::path::Path;
 use swarm_core::ids::{CommitSha, MemberName, TicketId};
 use swarm_core::paths::verify_builder_paths;
 use swarm_core::ports::CheckStatus;
@@ -11,9 +13,9 @@ use swarm_core::scheduler::{CoordinatorException, SchedulerEvent};
 use swarm_core::spec::{SpecRecord, SpecState};
 use swarm_core::ticket::{Ticket, compose_ticket_prompt};
 use swarm_core::types::{RoleId, VerifierLens};
+
 use swarm_git::tree::{
-    changed_files_between, compute_code_tree_oid, hash_spec_files, list_commits_between,
-    unified_diff,
+    changed_files_between, compute_code_tree_oid, hash_spec_files, unified_diff,
 };
 
 use crate::context::{RunCtx, clip, hub_actor};
@@ -45,11 +47,14 @@ fn locked_spec(ctx: &RunCtx, ticket: &TicketId) -> Option<SpecRecord> {
 pub(crate) async fn build(ctx: &Arc<RunCtx>, ticket_id: &TicketId) -> Result<(), EngineError> {
     let snap = ctx.snap();
     let ticket = ctx.ticket(ticket_id)?;
-    let worktree = ctx
-        .ticket_worktree(ticket_id, ticket.base_sha.as_ref())
-        .await?;
-    let member = builder_name(ticket_id)?;
     let locked = locked_spec(ctx, ticket_id);
+    // A fresh worktree (first build, or after a retry) starts on the locked spec commit.
+    let start = locked
+        .as_ref()
+        .map(|s| s.commit_sha.clone())
+        .or_else(|| ticket.base_sha.clone());
+    let worktree = ctx.ticket_worktree(ticket_id, start.as_ref()).await?;
+    let member = builder_name(ticket_id)?;
     let mut brief = compose_ticket_prompt(&ticket, &snap.tickets);
     if let Some(spec) = &locked {
         let _ = write!(
@@ -103,29 +108,42 @@ pub(crate) async fn build(ctx: &Arc<RunCtx>, ticket_id: &TicketId) -> Result<(),
     Ok(())
 }
 
-/// Where the ticket's own changes start: the run-root head once merged into the ticket
-/// (conflict retarget), else the ticket base.
+/// Where the ticket's own changes start: its merge base with the run-root head (so siblings
+/// merged into a retargeted ticket are not counted as its changes), else the ticket base.
 async fn ticket_diff_base(
     ctx: &RunCtx,
     ticket: &Ticket,
     head: &CommitSha,
 ) -> Result<CommitSha, EngineError> {
-    let repo = ctx.repo_path();
-    if let Some(run_head) = ctx.snap().run_root_head
-        && list_commits_between(repo, head.as_str(), run_head.as_str())
-            .await?
-            .is_empty()
-    {
-        return Ok(run_head);
-    }
-    Ok(ticket
+    let fallback = ticket
         .base_sha
         .clone()
-        .unwrap_or_else(|| ctx.base_sha.clone()))
+        .unwrap_or_else(|| ctx.base_sha.clone());
+    diff_base(
+        ctx.repo_path(),
+        head,
+        ctx.snap().run_root_head.as_ref(),
+        fallback,
+    )
+    .await
+}
+
+async fn diff_base(
+    repo: &Path,
+    head: &CommitSha,
+    run_root_head: Option<&CommitSha>,
+    fallback: CommitSha,
+) -> Result<CommitSha, EngineError> {
+    Ok(match run_root_head {
+        Some(run_head) => crate::gitx::merge_base(repo, head, run_head)
+            .await?
+            .unwrap_or(fallback),
+        None => fallback,
+    })
 }
 
 /// Path-fence violations of `head` (empty = clean): files outside `owned_paths`, any locked
-/// spec file whose blob changed, or no change at all.
+/// spec file changed or deleted, or no change at all.
 async fn fence(
     ctx: &RunCtx,
     ticket: &Ticket,
@@ -151,14 +169,24 @@ async fn fence(
             "no code changes: the ticket head changes nothing".to_owned(),
         ]);
     }
-    Ok(
+    let mut violations: Vec<String> =
         verify_builder_paths(&candidate, &ticket.owned_paths, &locked_paths)
             .err()
             .unwrap_or_default()
             .iter()
             .map(ToString::to_string)
-            .collect(),
-    )
+            .collect();
+    // A deleted spec file may not show in the diff (the spec commit came after the base).
+    if let Some(spec) = locked {
+        let hashes: BTreeMap<String, String> = current
+            .into_iter()
+            .map(|(path, oid)| (path, String::from(oid)))
+            .collect();
+        if let Err(broken) = spec.verify_locked_hashes(&hashes) {
+            violations.extend(broken.into_iter().map(|p| format!("locked spec file {p}")));
+        }
+    }
+    Ok(violations)
 }
 
 /// `RunFastCheck`: the jigs' fast mode on the ticket head.
@@ -221,10 +249,9 @@ pub(crate) async fn diff_review(
         SUBMIT_DIFF_SIGNOFF,
         r#"{"approved": true, "summary": "why"}"#,
     );
-    let Some(reply) = ctx.run_turn(&turn).await? else {
+    let Some(parsed) = ctx.run_turn_parsed::<DiffReviewReply>(&turn).await? else {
         return Ok(());
     };
-    let parsed: DiffReviewReply = parse_reply(reply.submission.as_ref(), &reply.text)?;
     if !parsed.approved {
         let body = format!("diff review rejected {commit}: {}", parsed.summary);
         ctx.feedback(builder.as_str(), &body).await;
@@ -240,4 +267,66 @@ pub(crate) async fn diff_review(
         timestamp_utc: now_utc(),
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    use swarm_core::ids::CommitSha;
+
+    use super::diff_base;
+
+    type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    fn git(dir: &Path, args: &[&str]) -> R<String> {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+    }
+
+    fn commit(dir: &Path, file: &str, msg: &str) -> R<CommitSha> {
+        std::fs::write(dir.join(file), msg)?;
+        git(dir, &["add", "-A"])?;
+        git(dir, &["commit", "-q", "-m", msg])?;
+        Ok(CommitSha::parse(&git(dir, &["rev-parse", "HEAD"])?)?)
+    }
+
+    /// The ticket merged run-root once (conflict retarget), then a sibling landed: the
+    /// ticket's own changes start at the run-root it merged, not at its original base.
+    #[tokio::test]
+    async fn diff_base_after_a_sibling_merge_is_the_merge_base() -> R {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path();
+        git(repo, &["init", "-q", "-b", "run"])?;
+        let base = commit(repo, "base.txt", "base")?;
+        let first_sibling = commit(repo, "a.txt", "sibling a")?;
+        git(repo, &["checkout", "-q", "-b", "ticket", base.as_str()])?;
+        commit(repo, "t.txt", "ticket work")?;
+        git(repo, &["merge", "-q", "--no-edit", "run"])?;
+        let head = commit(repo, "t.txt", "ticket fix")?;
+        git(repo, &["checkout", "-q", "run"])?;
+        let run_head = commit(repo, "b.txt", "sibling b")?;
+        let from = diff_base(repo, &head, Some(&run_head), base.clone()).await?;
+        assert_eq!(from, first_sibling);
+        let changed = git(repo, &["diff", "--name-only", from.as_str(), head.as_str()])?;
+        assert_eq!(changed, "t.txt", "sibling files are not the ticket's");
+        assert_eq!(diff_base(repo, &head, None, base.clone()).await?, base);
+        Ok(())
+    }
 }

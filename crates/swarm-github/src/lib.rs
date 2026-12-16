@@ -21,7 +21,7 @@ mod mock;
 pub mod policy;
 mod remediate;
 
-pub use babysit::{PrBabysitterService, RemediationAgent};
+pub use babysit::{DEFAULT_POST_PUSH_GRACE, PrBabysitterService, RemediationAgent};
 pub use client::{
     CiCheckSummary, CreatePrRequest, GithubClient, MergeableState, PrDetails, PrState,
     PullRequestInfo, ReviewThreadSummary,

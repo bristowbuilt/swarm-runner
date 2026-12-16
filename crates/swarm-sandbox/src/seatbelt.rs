@@ -8,8 +8,8 @@ use swarm_core::types::SandboxPolicy;
 use crate::error::SandboxError;
 use crate::platform::runtime_scratch_root;
 use crate::policy::{
-    cache_roots, check_path, denied_paths, protected_bin_dirs, session_dirs, with_canonical,
-    worktree,
+    allowed_paths, cache_roots, check_path, denied_paths, protected_bin_dirs, session_dirs,
+    with_canonical, worktree,
 };
 
 const DEV_LITERALS: [&str; 5] = [
@@ -27,7 +27,8 @@ const TEMP_ROOTS: [&str; 4] = ["/dev/fd", "/tmp", "/private/tmp", "/private/var/
 /// dirs inside caches, `<worktree>/.git` (file or directory), the hub's runtime scratch root and
 /// the profile directory itself stay unwritable. Each `denied_read_paths` entry gets trailing
 /// `(deny file-read*)` and `(deny file-write*)` rules (raw and canonical), which override the
-/// earlier allows because later SBPL rules win.
+/// earlier allows because later SBPL rules win. Each `allowed_read_paths` file then gets a final
+/// `(allow file-read*)` literal, so one file inside a denied directory stays readable.
 ///
 /// Paths must be absolute and free of control characters (`InvalidPolicy` otherwise); `\` and
 /// `"` are escaped inside SBPL strings.
@@ -79,6 +80,11 @@ pub fn render_seatbelt_profile(
         .flat_map(|p| with_canonical(p))
         .map(|p| subpath(&p))
         .collect();
+    let readable: Vec<String> = allowed_paths(policy)?
+        .iter()
+        .flat_map(|p| with_canonical(p))
+        .map(|p| literal(&p.to_string_lossy()))
+        .collect();
 
     let mut out = String::from("(version 1)\n(allow default)\n(deny file-write*)\n");
     // An SBPL rule with no filters matches everything, so empty groups are never emitted.
@@ -87,6 +93,7 @@ pub fn render_seatbelt_profile(
         ("deny file-write*", &locked),
         ("deny file-read*", &denied),
         ("deny file-write*", &denied),
+        ("allow file-read*", &readable),
     ] {
         if !filters.is_empty() {
             let _ = writeln!(out, "({action}\n    {})", filters.join("\n    "));

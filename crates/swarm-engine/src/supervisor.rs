@@ -1,6 +1,7 @@
 //! `ActorSupervisor`: parked members cost nothing; a turn runs as a Tokio task on demand.
 //!
-//! Each turn persists the member row (warm `session_id`, rotated MCP token), runs under a
+//! Each turn persists the member row (warm `session_id`, a stable MCP token that only works
+//! while the member's turn runs), runs under a
 //! strict `SandboxPolicy` with a stall watchdog, records usage in `RunStore`, and asks the run
 //! loop (via `TurnUsageRecorded`) whether its output may still be acted on: a turn that ends
 //! after a budget or owner pause is parked and re-dispatched, warm, on resume. Transient
@@ -11,6 +12,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use swarm_core::ids::{MemberName, TicketId};
 use swarm_core::ports::{DomainEvent, TurnOutcome, TurnRequest, TurnStatus};
@@ -27,7 +29,7 @@ use tokio::sync::oneshot;
 use crate::context::{Msg, RunCtx};
 use crate::error::EngineError;
 use crate::model_router::{ModelChoice, RouteRequest, route};
-use crate::prompts::{PromptInput, compose_prompt};
+use crate::prompts::{PromptInput, compose_prompt, parse_reply};
 use crate::time::{now_utc, short_uuid};
 
 /// Extra time past the driver's own deadline before the watchdog gives up on it.
@@ -173,7 +175,7 @@ impl RunCtx {
         Ok(record)
     }
 
-    /// One driver call with a rotated token, fresh MCP config and the stall watchdog.
+    /// One driver call with the member's MCP config and the stall watchdog.
     async fn attempt(
         &self,
         spec: &TurnSpec,
@@ -209,9 +211,14 @@ impl RunCtx {
         choice: &ModelChoice,
     ) -> Result<TurnRequest, EngineError> {
         record.state = MemberState::Working;
+        // Stable per member: warm ACP/Pi workers keep the MCP config they were started with.
+        let auth_token = match self.store.get_member(&spec.member).await? {
+            Some(row) => row.auth_token,
+            None => short_uuid(32),
+        };
         let row = MemberSessionRow {
             record: record.clone(),
-            auth_token: short_uuid(32),
+            auth_token,
         };
         self.store.upsert_member(&row).await?;
         self.emit(DomainEvent::MemberUpdated {
@@ -269,28 +276,27 @@ impl RunCtx {
         }))
     }
 
-    /// `<worktree>/.git` and hub secrets are always unreadable; other members' MCP configs
-    /// too; a blind turn additionally loses the repo, every run dir of the repo and `run.db`.
+    /// `<worktree>/.git` and hub secrets (all MCP configs included) are always unreadable,
+    /// except the member's own MCP config; a blind turn also loses the repo, its git dir,
+    /// every run dir of the repo and `run.db`. The policy is the same on every turn of a
+    /// member, so warm workers keyed by it survive.
     async fn turn_sandbox(&self, spec: &TurnSpec) -> Result<SandboxPolicy, EngineError> {
         let read_only = spec.read_only();
         let mut denied = vec![spec.workspace.join(".git")];
-        let own_config = self.mcp.config_path(&spec.member);
-        let mut entries = tokio::fs::read_dir(self.mcp.scratch_dir()).await?;
-        while let Some(entry) = entries.next_entry().await? {
-            if entry.path() != own_config {
-                denied.push(entry.path());
-            }
-        }
         if spec.blinded {
-            denied.push(self.repo_path().to_path_buf());
+            let repo = self.repo_path();
+            denied.push(repo.to_path_buf());
+            if let Some(common) = crate::gitx::git_common_dir(repo).await? {
+                denied.push(common);
+            }
             denied.push(self.shared.opts.workspace_root.repo_dir(&self.repo_id));
         }
         let mut denied: Vec<String> = denied
             .iter()
-            .filter(|p| p.exists())
             .map(|p| p.to_string_lossy().into_owned())
             .collect();
         denied.extend(self.hub_secret_paths());
+        let own_config = self.mcp.config_path(&spec.member);
         Ok(SandboxPolicy {
             mode: self.config.sandbox_mode,
             read_only,
@@ -301,8 +307,34 @@ impl RunCtx {
                 self.config.extra_writable_caches.clone()
             },
             denied_read_paths: denied,
+            allowed_read_paths: vec![own_config.to_string_lossy().into_owned()],
             writable_session_dirs: Vec::new(),
         })
+    }
+
+    /// [`Self::run_turn`] and parse its reply as `T`; a reply that does not parse gets one
+    /// corrective turn that quotes the problem.
+    pub(crate) async fn run_turn_parsed<T: DeserializeOwned>(
+        &self,
+        spec: &TurnSpec,
+    ) -> Result<Option<T>, EngineError> {
+        let Some(reply) = self.run_turn(spec).await? else {
+            return Ok(None);
+        };
+        let err = match parse_reply(reply.submission.as_ref(), &reply.text) {
+            Ok(parsed) => return Ok(Some(parsed)),
+            Err(err) => err,
+        };
+        let mut retry = spec.clone();
+        let _ = write!(
+            retry.brief,
+            "\n\n## Your previous reply was rejected\n{err}\nAnswer again, exactly as the reply \
+             contract below says.\n"
+        );
+        let Some(reply) = self.run_turn(&retry).await? else {
+            return Ok(None);
+        };
+        parse_reply(reply.submission.as_ref(), &reply.text).map(Some)
     }
 
     /// Records the attempt and asks the loop whether to act on it (`false` = parked).

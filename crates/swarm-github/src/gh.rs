@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use swarm_drivers::BoxFuture;
+use tokio::io::AsyncWriteExt as _;
 
 use crate::client::{
     CiCheckSummary, CreatePrRequest, GithubClient, PrDetails, PullRequestInfo, ReviewThreadSummary,
@@ -23,7 +24,7 @@ const THREADS_QUERY: &str = "query($owner: String!, $name: String!, $number: Int
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
     reviewThreads(first: 100) { nodes {
       id isResolved isOutdated path line
-      comments(first: 20) { nodes { author { login } body } }
+      comments(first: 20) { nodes { author { login } authorAssociation body } }
     } }
   } }
 }";
@@ -47,11 +48,27 @@ impl GhCliClient {
     }
 
     async fn gh(&self, repo: &Path, args: &[&str]) -> Result<String, GithubError> {
+        self.gh_with_input(repo, args, None).await
+    }
+
+    /// Runs `gh`; `input` (a PR or comment body for `--body-file=-`) is written to its stdin,
+    /// which is then closed. Bodies never go on argv (size limits, `ps` visibility).
+    async fn gh_with_input(
+        &self,
+        repo: &Path,
+        args: &[&str],
+        input: Option<&str>,
+    ) -> Result<String, GithubError> {
         let owned = || args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>();
         let mut cmd = swarm_sandbox::platform::command_with_path("gh");
+        let stdin = if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        };
         cmd.current_dir(repo)
             .args(args)
-            .stdin(Stdio::null())
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -60,11 +77,19 @@ impl GhCliClient {
             .env("GH_PAGER", "")
             .env("NO_COLOR", "1")
             .env("GIT_TERMINAL_PROMPT", "0");
-        let child = cmd.spawn().map_err(|e| match e.kind() {
+        let mut child = cmd.spawn().map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => GithubError::GhNotFound,
             _ => GithubError::Io(e),
         })?;
-        let Ok(out) = tokio::time::timeout(self.timeout, child.wait_with_output()).await else {
+        let pipe = child.stdin.take();
+        let run = async move {
+            if let (Some(mut pipe), Some(body)) = (pipe, input) {
+                pipe.write_all(body.as_bytes()).await?;
+                pipe.shutdown().await?;
+            }
+            child.wait_with_output().await
+        };
+        let Ok(out) = tokio::time::timeout(self.timeout, run).await else {
             return Err(GithubError::CommandFailed {
                 args: owned(),
                 status: None,
@@ -273,6 +298,13 @@ fn parse_thread(node: &Value) -> ReviewThreadSummary {
         let text = str_at(reply, "body").unwrap_or_default();
         let _ = write!(body, "\n\n-- {}: {text}", login(reply));
     }
+    let trusted = !comments.is_empty()
+        && comments.iter().all(|c| {
+            matches!(
+                str_at(c, "authorAssociation"),
+                Some("OWNER" | "MEMBER" | "COLLABORATOR")
+            )
+        });
     ReviewThreadSummary {
         id: str_at(node, "id").unwrap_or_default().to_owned(),
         path: str_at(node, "path").unwrap_or_default().to_owned(),
@@ -290,6 +322,7 @@ fn parse_thread(node: &Value) -> ReviewThreadSummary {
             .get("isOutdated")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        trusted,
     }
 }
 
@@ -331,20 +364,20 @@ impl GithubClient for GhCliClient {
         req: &'a CreatePrRequest,
     ) -> BoxFuture<'a, Result<PullRequestInfo, GithubError>> {
         Box::pin(async move {
-            // ponytail: body passed as an argument; switch to --body-file if bodies near ARG_MAX.
             // `--flag=value` so a value starting with `-` is never read as a flag.
             let flags = [
                 format!("--head={}", req.head_branch),
                 format!("--base={}", req.base_branch),
                 format!("--title={}", req.title),
-                format!("--body={}", req.body),
             ];
-            let mut args = vec!["pr", "create"];
+            let mut args = vec!["pr", "create", "--body-file=-"];
             args.extend(flags.iter().map(String::as_str));
             if req.draft {
                 args.push("--draft");
             }
-            let url = self.gh(repo_path, &args).await?;
+            let url = self
+                .gh_with_input(repo_path, &args, Some(&req.body))
+                .await?;
             let url = url.lines().last().unwrap_or_default().trim().to_owned();
             let view = self.view(repo_path, &url, PR_FIELDS).await?;
             Ok(serde_json::from_value(view)?)
@@ -360,9 +393,11 @@ impl GithubClient for GhCliClient {
     ) -> BoxFuture<'a, Result<(), GithubError>> {
         Box::pin(async move {
             let num = pr_arg(pr_number);
-            let (title, body) = (format!("--title={title}"), format!("--body={body}"));
-            let args = ["pr", "edit", &num, &title, &body];
-            self.gh(repo_path, &args).await.map(drop)
+            let title = format!("--title={title}");
+            let args = ["pr", "edit", &num, &title, "--body-file=-"];
+            self.gh_with_input(repo_path, &args, Some(body))
+                .await
+                .map(drop)
         })
     }
 
@@ -391,9 +426,10 @@ impl GithubClient for GhCliClient {
     ) -> BoxFuture<'a, Result<(), GithubError>> {
         Box::pin(async move {
             let num = pr_arg(pr_number);
-            let body = format!("--body={body}");
-            let args = ["pr", "comment", &num, &body];
-            self.gh(repo_path, &args).await.map(drop)
+            let args = ["pr", "comment", &num, "--body-file=-"];
+            self.gh_with_input(repo_path, &args, Some(body))
+                .await
+                .map(drop)
         })
     }
 }

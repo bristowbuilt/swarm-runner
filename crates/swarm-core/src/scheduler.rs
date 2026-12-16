@@ -1,11 +1,13 @@
 use crate::error::CoreError;
+use crate::gates::DecisionKind;
 use crate::ids::TicketId;
 use crate::scheduler_council::{
     handle_council_audit, handle_council_fix_merged, handle_council_judge,
 };
 use crate::scheduler_final::{
     enter_final_verification_if_done, handle_decision_resolved, handle_final_check_completed,
-    handle_owner_paused, handle_owner_resumed, handle_turn_usage,
+    handle_owner_paused, handle_owner_resumed, handle_required_checks, handle_turn_usage,
+    open_pause_decision,
 };
 use crate::scheduler_tickets::{
     find_ticket_mut, handle_builder_committed, handle_diff_signoff, handle_fast_check_completed,
@@ -237,6 +239,24 @@ impl WorkflowScheduler {
             SchedulerEvent::TicketCancelled { ticket_id } => {
                 require_state(snapshot, running, "TicketCancelled")?;
                 handle_ticket_cancelled(snapshot, &ticket_id)
+            }
+            SchedulerEvent::RequiredChecksUpdated { check_ids } => {
+                handle_required_checks(snapshot, check_ids)
+            }
+            SchedulerEvent::GateOverrideRequested { gate_id, reason } => {
+                require_state(
+                    snapshot,
+                    RunState::FinalVerification,
+                    "GateOverrideRequested",
+                )?;
+                open_pause_decision(
+                    snapshot,
+                    DecisionKind::GateOverride,
+                    PauseReason::GateOverridePending,
+                    Some(gate_id.clone()),
+                    format!("@coordinator asks the owner to decide gate '{gate_id}'"),
+                    reason,
+                )
             }
             SchedulerEvent::OwnerPaused => Ok(handle_owner_paused(snapshot)),
             SchedulerEvent::OwnerResumed => handle_owner_resumed(snapshot),

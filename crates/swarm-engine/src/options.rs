@@ -10,7 +10,7 @@ use swarm_git::WorkspaceRoot;
 use crate::error::EngineError;
 
 /// Default stall watchdog for one agent turn.
-pub const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(45 * 60);
+pub(crate) const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(45 * 60);
 
 /// Engine configuration.
 #[derive(Debug, Clone)]

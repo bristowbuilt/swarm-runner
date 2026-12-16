@@ -3,17 +3,17 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use swarm_checks::ProjectCheckRegistry;
-use swarm_core::ids::RunId;
+use swarm_core::ids::{RepoId, RunId};
 use swarm_core::ports::{DriverKind, TurnOutcome, TurnRequest};
 use swarm_core::scheduler::RunSnapshot;
-use swarm_core::types::{RoleId, UsageMetrics, VerifierLens};
+use swarm_core::types::{Rigour, RoleId, UsageMetrics, VerifierLens};
 use swarm_drivers::recovery::RecoveryPolicy;
 use swarm_drivers::{DriverError, MockDriverExecutor};
-use swarm_engine::{EngineManager, EngineOptions};
+use swarm_engine::{EngineManager, EngineOptions, LaunchSpec};
 use swarm_store::HubRepoEntry;
 use tempfile::TempDir;
 
@@ -68,6 +68,24 @@ pub(crate) fn commit_all(dir: &Path, msg: &str) -> Res<()> {
     Ok(())
 }
 
+/// A launch of `goal` (tickets in the `tickets:` line) on `repo`.
+pub(crate) fn spec(
+    repo: &RepoId,
+    title: &str,
+    goal: &str,
+    rigour: Rigour,
+    max_cost_usd: Option<f64>,
+) -> LaunchSpec {
+    LaunchSpec {
+        repo_id: repo.clone(),
+        title: title.to_owned(),
+        goal: goal.to_owned(),
+        rigour,
+        max_cost_usd,
+        opt_in_flags: std::collections::BTreeSet::new(),
+    }
+}
+
 /// Test-specific behaviour layered on the default role play.
 #[derive(Clone, Default)]
 pub(crate) struct Script {
@@ -75,6 +93,21 @@ pub(crate) struct Script {
     pub cost_per_turn: f64,
     /// `judge-1-1` reports one P1 in council round 1.
     pub p1_in_first_council: bool,
+    /// The first diff review of each ticket answers in prose (no JSON).
+    pub garbled_first_review: bool,
+    /// Commits a passing `.swarm/bench/check` on the base.
+    pub bench_on_base: bool,
+    /// `(member, MCP token)` of every turn, read from the member's MCP config.
+    pub tokens: Arc<Mutex<Vec<(String, String)>>>,
+}
+
+/// The MCP token in the config file a turn was handed.
+fn turn_token(req: &TurnRequest) -> Option<String> {
+    let path = req.env.get(swarm_drivers::mcp::MCP_CONFIG_ENV)?;
+    let doc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    doc["mcpServers"]["swarm"]["env"]["SWARM_MCP_TOKEN"]
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// One engine on a fresh repo and Hub home.
@@ -89,6 +122,14 @@ pub(crate) struct Harness {
 
 impl Harness {
     pub(crate) async fn new(two_families: bool, script: Script) -> Res<Self> {
+        Self::with_checks(two_families, script, ProjectCheckRegistry::new()).await
+    }
+
+    pub(crate) async fn with_checks(
+        two_families: bool,
+        script: Script,
+        checks: ProjectCheckRegistry,
+    ) -> Res<Self> {
         let tmp = tempfile::tempdir()?;
         let repo = tmp.path().join("repo");
         let home = tmp.path().join("hub");
@@ -104,6 +145,9 @@ impl Harness {
         write(&repo, ".swarm.toml", "[project]\njigs = [\"sh\"]\n")?;
         write(&repo, ".swarm/jigs/sh/check", JIG)?;
         write(&repo, "src/base.txt", "base\n")?;
+        if script.bench_on_base {
+            write(&repo, ".swarm/bench/check", "#!/bin/sh\nexit 0\n")?;
+        }
         commit_all(&repo, "initial")?;
         let config = home.join("owner-config.toml");
         write(
@@ -118,8 +162,8 @@ impl Harness {
         let mock = Arc::new(MockDriverExecutor::with_handler(move |req| {
             respond(req, &script)
         }));
-        let engine = open_engine(&home, &config, Arc::clone(&mock)).await?;
-        let repo_entry = engine.register_repo(&repo).await?;
+        let engine = open_engine_with(&home, &config, Arc::clone(&mock), checks).await?;
+        let repo_entry = engine.register_repo(&repo, None).await?;
         Ok(Self {
             _tmp: tmp,
             repo,
@@ -165,6 +209,11 @@ pub(crate) async fn open_engine(
     config: &Path,
     mock: Arc<MockDriverExecutor>,
 ) -> Res<EngineManager> {
+    open_engine_with(home, config, mock, ProjectCheckRegistry::new()).await
+}
+
+/// The options `open_engine` uses.
+pub(crate) fn engine_options(home: &Path, config: &Path) -> EngineOptions {
     let mut opts = EngineOptions::new(home);
     opts.global_config_path = Some(config.to_path_buf());
     opts.available_drivers = Some(vec![DriverKind::ClaudeCli, DriverKind::Acp]);
@@ -177,7 +226,17 @@ pub(crate) async fn open_engine(
     };
     opts.spec_test_command = Some(vec!["sh".to_owned(), "-c".to_owned(), TEST_CMD.to_owned()]);
     opts.mcp_bridge_command = Some(vec!["/bin/false".to_owned()]);
-    Ok(EngineManager::open(opts, mock, ProjectCheckRegistry::new()).await?)
+    opts
+}
+
+async fn open_engine_with(
+    home: &Path,
+    config: &Path,
+    mock: Arc<MockDriverExecutor>,
+    checks: ProjectCheckRegistry,
+) -> Res<EngineManager> {
+    let opts = engine_options(home, config);
+    Ok(EngineManager::open(opts, mock, checks).await?)
 }
 
 fn usage(cost: f64) -> UsageMetrics {
@@ -197,8 +256,16 @@ fn reply(req: &TurnRequest, script: &Script, text: &str) -> TurnOutcome {
     MockDriverExecutor::completed(&session, text, usage(script.cost_per_turn))
 }
 
-/// Kickoff goals carry `tickets: a1 a2:flag a3:conflict`; each ticket owns `src/<id>.*`.
+/// Kickoff goals carry `tickets: a1 a2:flag a3:conflict`; each ticket owns `src/<id>.*` and
+/// its spec test `tests/<id>.sh` (a `bench` ticket also owns `.swarm/bench/**`). A goal with
+/// `kickoff: refuse` never gets a plan; exceptions are always escalated.
 fn plan(prompt: &str) -> String {
+    if prompt.contains("# Exception") {
+        return r#"{"action":"escalate","reason":"mock coordinator escalates"}"#.to_owned();
+    }
+    if prompt.contains("kickoff: refuse") {
+        return "I would rather not plan this.".to_owned();
+    }
     let line = prompt
         .lines()
         .find_map(|l| l.trim().strip_prefix("tickets:"))
@@ -207,8 +274,13 @@ fn plan(prompt: &str) -> String {
         .split_whitespace()
         .map(|tok| {
             let (id, mode) = tok.split_once(':').unwrap_or((tok, "plain"));
+            let bench = if mode == "bench" {
+                r#",".swarm/bench/**""#
+            } else {
+                ""
+            };
             format!(
-                r#"{{"id":"{id}","title":"Ticket {id}","goal":"MODE:{mode} build {id}","owned_paths":["src/{id}.*"]}}"#
+                r#"{{"id":"{id}","title":"Ticket {id}","goal":"MODE:{mode} build {id}","owned_paths":["src/{id}.*","tests/{id}.sh"{bench}]}}"#
             )
         })
         .collect();
@@ -240,6 +312,18 @@ fn build(req: &TurnRequest, id: &str) -> Result<(), DriverError> {
         }
         return std::fs::write(own, "flag\n").map_err(io);
     }
+    if req.prompt.contains("MODE:stray") {
+        write(ws, &format!("other/{id}.txt"), "outside\n").map_err(io)?;
+    }
+    if req.prompt.contains("MODE:delspec") {
+        let spec = ws.join("tests").join(format!("{id}.sh"));
+        if spec.exists() {
+            std::fs::remove_file(spec).map_err(io)?;
+        }
+    }
+    if req.prompt.contains("MODE:bench") {
+        write(ws, ".swarm/bench/data.txt", "faster\n").map_err(io)?;
+    }
     if req.prompt.contains("MODE:conflict") {
         let file = src.join(format!("{id}.txt"));
         let run_root = ws
@@ -262,6 +346,10 @@ fn build(req: &TurnRequest, id: &str) -> Result<(), DriverError> {
 /// Plays every role.
 pub(crate) fn respond(req: &TurnRequest, script: &Script) -> Result<TurnOutcome, DriverError> {
     let member = req.member.as_str();
+    if let Some(token) = turn_token(req) {
+        let mut tokens = script.tokens.lock().unwrap_or_else(PoisonError::into_inner);
+        tokens.push((member.to_owned(), token));
+    }
     let ws = Path::new(&req.workspace_path);
     let text = match (req.role, req.lens) {
         (RoleId::Coordinator, _) => plan(&req.prompt),
@@ -294,8 +382,13 @@ pub(crate) fn respond(req: &TurnRequest, script: &Script) -> Result<TurnOutcome,
         (RoleId::Verifier, Some(VerifierLens::TraceAudit)) => {
             r#"{"verdicts":[{"finding_id":1,"verdict":"confirmed","note":"traced"}]}"#.to_owned()
         }
+        (RoleId::Verifier, _)
+            if script.garbled_first_review
+                && !req.prompt.contains("previous reply was rejected") =>
+        {
+            "Looks right to me {} - ship it.".to_owned()
+        }
         (RoleId::Verifier, _) => r#"{"approved":true,"summary":"looks right"}"#.to_owned(),
-        (RoleId::Scout, _) => "{}".to_owned(),
     };
     Ok(reply(req, script, &text))
 }

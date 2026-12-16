@@ -7,4 +7,5 @@ mod gates;
 mod paths_config;
 mod scheduler_flows;
 mod support;
+mod surface_events;
 mod ticket_lifecycle;

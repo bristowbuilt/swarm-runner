@@ -23,6 +23,6 @@ pub use apply::{ApplyOutcome, apply_run_branch};
 pub use blind::BlindExport;
 pub use error::GitError;
 pub use gc::{GcReport, WorkspaceEntry, prune_workspaces, scan_workspaces};
-pub use layout::{WorkspaceRoot, repo_id_from_path, run_branch_name};
+pub use layout::{PR_BABYSIT_DIR, WorkspaceRoot, repo_id_from_path, run_branch_name};
 pub use merge::{MergePrep, SpeculativeMerge};
 pub use workspaces::RunWorkspaces;

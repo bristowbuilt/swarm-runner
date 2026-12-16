@@ -10,18 +10,20 @@ use swarm_checks::{BuildJobLimiter, CheckCache, ProjectCheckRegistry, default_ma
 use swarm_core::gates::DecisionStatus;
 use swarm_core::ids::{DecisionCardId, MemberName, RepoId, RunId, TicketId};
 use swarm_core::ports::DomainEvent;
-use swarm_core::scheduler::{RunSnapshot, RunState, SchedulerEvent};
-use swarm_core::types::Rigour;
+use swarm_core::scheduler::{RunState, SchedulerEvent, WorkflowScheduler};
 use swarm_drivers::DriverExecutor;
 use swarm_drivers::providers::ProviderHealth;
-use swarm_git::{ApplyOutcome, GcReport, apply_run_branch, prune_workspaces, repo_id_from_path};
-use swarm_store::{HubDecisionEntry, HubRepoEntry, HubRunEntry, HubStore, RunStore};
+use swarm_git::{
+    ApplyOutcome, GcReport, apply_run_branch, prune_workspaces, repo_id_from_path, scan_workspaces,
+};
+use swarm_store::{HubRepoEntry, HubRunEntry, HubStore, PrBabysitterState};
 use tokio::sync::{Mutex, broadcast};
 
-use crate::context::{Msg, RunCtx, Shared};
+use crate::context::{Msg, RunCtx, Shared, lock};
 use crate::error::EngineError;
 use crate::gitx;
-use crate::launch::{self, LaunchRequest};
+use crate::hub_lock::HubLock;
+use crate::launch::{self, LaunchRequest, LaunchSpec};
 use crate::options::EngineOptions;
 use crate::runtime::RunRuntime;
 use crate::time::now_utc;
@@ -52,10 +54,12 @@ pub struct DoctorReport {
     pub live_runs: usize,
 }
 
-/// Owns every live run of one Hub home.
+/// Owns every live run of one Hub home (exclusively: see `hub.lock`).
 pub struct EngineManager {
-    shared: Arc<Shared>,
-    runs: Mutex<HashMap<RunId, RunRuntime>>,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) runs: Mutex<HashMap<RunId, RunRuntime>>,
+    /// Released by `shutdown` (or drop), so the same home can be opened again.
+    hub_lock: std::sync::Mutex<Option<HubLock>>,
 }
 
 impl fmt::Debug for EngineManager {
@@ -67,14 +71,22 @@ impl fmt::Debug for EngineManager {
 }
 
 impl EngineManager {
-    /// Opens `<hub_home>/hub.db`, reconciles every unfinished run from its `run.db`, and
-    /// resumes the ones still live.
+    /// Takes `<hub_home>/hub.lock` (failing while another engine holds it), opens
+    /// `<hub_home>/hub.db`, reconciles every unfinished run from its `run.db`, and resumes the
+    /// ones still live.
     pub async fn open(
         opts: EngineOptions,
         driver: Arc<dyn DriverExecutor>,
         project_checks: ProjectCheckRegistry,
     ) -> Result<Self, EngineError> {
         tokio::fs::create_dir_all(&opts.hub_home).await?;
+        let hub_lock = HubLock::acquire(&opts.hub_home)?;
+        // MCP configs of a previous engine are dead (their servers are gone).
+        match tokio::fs::remove_dir_all(opts.hub_home.join("mcp")).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
         let hub = HubStore::open(opts.hub_home.join("hub.db")).await?;
         let shared = Arc::new(Shared {
             hub,
@@ -101,11 +113,17 @@ impl EngineManager {
         Ok(Self {
             shared,
             runs: Mutex::new(runs),
+            hub_lock: std::sync::Mutex::new(Some(hub_lock)),
         })
     }
 
-    /// Registers (or returns the existing entry for) the git checkout at `path`.
-    pub async fn register_repo(&self, path: &Path) -> Result<HubRepoEntry, EngineError> {
+    /// Registers (or returns the existing entry for) the git checkout at `path`; `name`
+    /// defaults to the folder name.
+    pub async fn register_repo(
+        &self,
+        path: &Path,
+        name: Option<&str>,
+    ) -> Result<HubRepoEntry, EngineError> {
         let canonical = tokio::fs::canonicalize(path).await?;
         swarm_git::tree::rev_parse_head(&canonical).await?;
         let path_str = canonical.to_string_lossy().into_owned();
@@ -114,9 +132,12 @@ impl EngineManager {
         }
         let entry = HubRepoEntry {
             id: repo_id_from_path(&canonical)?,
-            name: canonical
-                .file_name()
-                .map_or_else(|| path_str.clone(), |n| n.to_string_lossy().into_owned()),
+            name: match name.map(str::trim).filter(|n| !n.is_empty()) {
+                Some(name) => name.to_owned(),
+                None => canonical
+                    .file_name()
+                    .map_or_else(|| path_str.clone(), |n| n.to_string_lossy().into_owned()),
+            },
             path: path_str,
             default_base_branch: gitx::current_branch(&canonical)
                 .await?
@@ -132,29 +153,56 @@ impl EngineManager {
         Ok(self.shared.hub.list_repos().await?)
     }
 
-    /// Launches a run. `cli_override_reason` is the audited local-CLI waiver for
-    /// owner-decision-only gates; remote callers must pass `None`.
-    pub async fn launch_run(
+    /// Turns the GitHub integration (PR landing, babysitting) of a repo on or off.
+    pub async fn update_repo_github(
         &self,
         repo_id: &RepoId,
-        title: &str,
-        goal: &str,
-        rigour: Rigour,
-        max_cost_usd: Option<f64>,
-        cli_override_reason: Option<String>,
-    ) -> Result<RunId, EngineError> {
-        let repo = self
-            .shared
+        github_enabled: bool,
+    ) -> Result<HubRepoEntry, EngineError> {
+        let repo = self.repo(repo_id).await?;
+        let hub = &self.shared.hub;
+        hub.update_repo_settings(repo_id, &repo.default_base_branch, github_enabled)
+            .await?;
+        self.repo(repo_id).await
+    }
+
+    pub(crate) async fn repo(&self, repo_id: &RepoId) -> Result<HubRepoEntry, EngineError> {
+        self.shared
             .hub
             .get_repo(repo_id)
             .await?
-            .ok_or_else(|| EngineError::NotFound(format!("repo '{repo_id}'")))?;
+            .ok_or_else(|| EngineError::NotFound(format!("repo '{repo_id}'")))
+    }
+
+    /// Launches a run.
+    pub async fn launch_run(&self, spec: LaunchSpec) -> Result<RunId, EngineError> {
+        self.launch(spec, None).await
+    }
+
+    /// Launches a run with the audited local-CLI waiver for owner-decision-only gates. Only
+    /// the local CLI may call this; remote surfaces use [`Self::launch_run`].
+    pub async fn launch_run_with_cli_override(
+        &self,
+        spec: LaunchSpec,
+        reason: String,
+    ) -> Result<RunId, EngineError> {
+        if reason.trim().is_empty() {
+            return Err(EngineError::InvalidInput(
+                "a CLI override needs a reason".to_owned(),
+            ));
+        }
+        self.launch(spec, Some(reason)).await
+    }
+
+    async fn launch(
+        &self,
+        spec: LaunchSpec,
+        cli_override_reason: Option<String>,
+    ) -> Result<RunId, EngineError> {
+        self.reap().await;
         let req = LaunchRequest {
-            repo,
-            title: title.to_owned(),
-            goal: goal.to_owned(),
-            rigour,
-            max_cost_usd,
+            repo: self.repo(&spec.repo_id).await?,
+            spec,
             cli_override_reason,
         };
         let runtime = launch::launch(&self.shared, req).await?;
@@ -163,15 +211,18 @@ impl EngineManager {
         Ok(run_id)
     }
 
+    /// Forgets run loops that have ended (their state lives on in `run.db`).
+    pub(crate) async fn reap(&self) {
+        self.runs.lock().await.retain(|_, r| !r.task.is_finished());
+    }
+
     /// The live context of `run_id`.
-    async fn live(&self, run_id: &RunId) -> Result<Arc<RunCtx>, EngineError> {
+    pub(crate) async fn live(&self, run_id: &RunId) -> Result<Arc<RunCtx>, EngineError> {
+        self.reap().await;
         let runs = self.runs.lock().await;
         let runtime = runs
             .get(run_id)
             .ok_or_else(|| EngineError::run_closed(run_id))?;
-        if runtime.task.is_finished() {
-            return Err(EngineError::run_closed(run_id));
-        }
         Ok(Arc::clone(&runtime.ctx))
     }
 
@@ -188,9 +239,33 @@ impl EngineManager {
         self.submit(run_id, SchedulerEvent::OwnerResumed).await
     }
 
-    /// Cancels the run; in-flight turns are interrupted.
-    pub async fn stop_run(&self, run_id: &RunId) -> Result<(), EngineError> {
-        self.submit(run_id, SchedulerEvent::OwnerCancelled).await
+    /// Cancels the run; in-flight turns are interrupted. A stored run that is not live (say
+    /// its driver is missing after a restart) is cancelled directly in `run.db` and `hub.db`.
+    pub async fn cancel_run(&self, run_id: &RunId) -> Result<(), EngineError> {
+        if let Ok(ctx) = self.live(run_id).await {
+            return ctx.submit(SchedulerEvent::OwnerCancelled).await;
+        }
+        let store = self.run_store(run_id).await?;
+        let mut snap = store
+            .load_snapshot()
+            .await?
+            .ok_or_else(|| EngineError::NotFound(format!("snapshot of '{run_id}'")))?;
+        if snap.state.is_terminal() {
+            return Err(EngineError::Conflict(format!(
+                "run '{run_id}' is already {}",
+                snap.state.as_str()
+            )));
+        }
+        WorkflowScheduler::advance(&mut snap, SchedulerEvent::OwnerCancelled)?;
+        store.save_snapshot(&snap).await?;
+        crate::sync::reconcile(&self.shared.hub, &snap).await?;
+        let event = DomainEvent::RunStateChanged {
+            run_id: run_id.clone(),
+            state: snap.state,
+        };
+        store.append_event(&event, &now_utc()).await?;
+        let _no_subscribers = self.shared.events.send(event);
+        Ok(())
     }
 
     pub async fn retry_ticket(&self, run_id: &RunId, ticket: &TicketId) -> Result<(), EngineError> {
@@ -271,12 +346,7 @@ impl EngineManager {
                 "run '{run_id}' is already applied"
             )));
         }
-        let repo = self
-            .shared
-            .hub
-            .get_repo(&entry.repo_id)
-            .await?
-            .ok_or_else(|| EngineError::NotFound(format!("repo '{}'", entry.repo_id)))?;
+        let repo = self.repo(&entry.repo_id).await?;
         let outcome = apply_run_branch(
             Path::new(&repo.path),
             &entry.run_branch,
@@ -288,72 +358,69 @@ impl EngineManager {
         Ok(outcome)
     }
 
-    /// Removes workspaces of finished runs. Live runs and completed-but-unapplied runs are
-    /// always kept; only cancelled runs may lose their branches.
-    pub async fn gc_workspaces(&self, dry_run: bool) -> Result<GcReport, EngineError> {
-        let runs = self.shared.hub.list_runs(None).await?;
+    /// Removes workspaces of finished runs (of `repo_id` only, when given; untouched for
+    /// `older_than_days` when given). Live runs, completed-but-unapplied runs and runs with an
+    /// active PR babysitter are always kept; only cancelled runs may lose their branches.
+    pub async fn gc_workspaces(
+        &self,
+        repo_id: Option<&RepoId>,
+        older_than_days: Option<u32>,
+        dry_run: bool,
+    ) -> Result<GcReport, EngineError> {
+        self.reap().await;
+        let hub = &self.shared.hub;
+        let layout = &self.shared.opts.workspace_root;
         let mut protected: BTreeSet<RunId> = self.runs.lock().await.keys().cloned().collect();
         let mut cancelled = BTreeSet::new();
-        for run in runs {
+        for run in hub.list_runs(None).await? {
+            let other_repo = repo_id.is_some_and(|r| *r != run.repo_id);
             let unapplied = run.state == RunState::Completed && run.applied_at_utc.is_none();
-            if !run.state.is_terminal() || unapplied {
+            if other_repo || !run.state.is_terminal() || unapplied {
                 protected.insert(run.id);
             } else if run.state == RunState::Cancelled {
                 cancelled.insert(run.id);
             }
         }
-        let repos: Vec<PathBuf> = self
-            .shared
-            .hub
+        for watcher in hub.list_pr_babysitters().await? {
+            let active = matches!(
+                watcher.state,
+                PrBabysitterState::Watching | PrBabysitterState::Fixing | PrBabysitterState::Ready
+            );
+            if let Some(run) = watcher.run_id.filter(|_| active) {
+                protected.insert(run);
+            }
+        }
+        if let Some(repo_id) = repo_id {
+            for entry in scan_workspaces(layout).await? {
+                if entry.repo_id != *repo_id {
+                    protected.insert(entry.run_id);
+                }
+            }
+        }
+        let repos: Vec<PathBuf> = hub
             .list_repos()
             .await?
             .into_iter()
+            .filter(|r| repo_id.is_none_or(|id| *id == r.id))
             .map(|r| PathBuf::from(r.path))
             .collect();
-        let layout = &self.shared.opts.workspace_root;
-        Ok(prune_workspaces(layout, &protected, &cancelled, &repos, None, dry_run).await?)
+        Ok(prune_workspaces(
+            layout,
+            &protected,
+            &cancelled,
+            &repos,
+            older_than_days,
+            dry_run,
+        )
+        .await?)
     }
 
-    async fn run_entry(&self, run_id: &RunId) -> Result<HubRunEntry, EngineError> {
+    pub(crate) async fn run_entry(&self, run_id: &RunId) -> Result<HubRunEntry, EngineError> {
         self.shared
             .hub
             .get_run(run_id)
             .await?
             .ok_or_else(|| EngineError::NotFound(format!("run '{run_id}'")))
-    }
-
-    /// The authoritative snapshot (live, else from `run.db`).
-    pub async fn snapshot(&self, run_id: &RunId) -> Result<RunSnapshot, EngineError> {
-        if let Some(runtime) = self.runs.lock().await.get(run_id) {
-            return Ok(runtime.ctx.snap());
-        }
-        let db = self.shared.run_db_dir(run_id).join("run.db");
-        if !db.exists() {
-            return Err(EngineError::NotFound(format!("run '{run_id}'")));
-        }
-        RunStore::open(&db)
-            .await?
-            .load_snapshot()
-            .await?
-            .ok_or_else(|| EngineError::NotFound(format!("snapshot of '{run_id}'")))
-    }
-
-    pub async fn list_runs(
-        &self,
-        repo_id: Option<&RepoId>,
-    ) -> Result<Vec<HubRunEntry>, EngineError> {
-        Ok(self.shared.hub.list_runs(repo_id).await?)
-    }
-
-    pub async fn get_run(&self, run_id: &RunId) -> Result<HubRunEntry, EngineError> {
-        self.run_entry(run_id).await
-    }
-
-    pub async fn list_decisions(
-        &self,
-        run_id: Option<&RunId>,
-    ) -> Result<Vec<HubDecisionEntry>, EngineError> {
-        Ok(self.shared.hub.list_decisions(run_id).await?)
     }
 
     /// git and provider health.
@@ -366,12 +433,8 @@ impl EngineManager {
         let providers = tokio::task::spawn_blocking(swarm_drivers::providers::discover_providers)
             .await
             .map_err(|e| EngineError::Preflight(format!("provider probe failed: {e}")))?;
-        let mut live_runs = 0;
-        for runtime in self.runs.lock().await.values() {
-            if !runtime.task.is_finished() {
-                live_runs += 1;
-            }
-        }
+        self.reap().await;
+        let live_runs = self.runs.lock().await.len();
         Ok(DoctorReport {
             git_version,
             git_ok,
@@ -400,11 +463,8 @@ impl EngineManager {
         }
     }
 
-    pub fn subscribe_events(&self) -> broadcast::Receiver<DomainEvent> {
-        self.shared.events.subscribe()
-    }
-
-    /// Stops every run loop (runs stay resumable from `run.db`).
+    /// Stops every run loop (runs stay resumable from `run.db`), shuts the driver pools
+    /// down and releases `hub.lock`.
     pub async fn shutdown(&self) {
         let runs: Vec<RunRuntime> = self.runs.lock().await.drain().map(|(_, r)| r).collect();
         for runtime in runs {
@@ -414,5 +474,7 @@ impl EngineManager {
                 tracing::warn!(%err, "run loop ended abnormally");
             }
         }
+        self.shared.driver.shutdown().await;
+        lock(&self.hub_lock).take();
     }
 }

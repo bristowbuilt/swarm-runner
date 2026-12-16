@@ -5,20 +5,21 @@
 //! actions become Tokio tasks keyed so the same work is never in flight twice; their result
 //! events come back through the same channel. While the run is paused, task results the
 //! scheduler cannot take yet are deferred and replayed on resume, and pending work is
-//! re-derived from the snapshot (the same path as restart recovery).
+//! re-derived from the snapshot (the same path as restart recovery). A failed task, or an
+//! active run with nothing left in flight, is reported and paused rather than left hanging.
 
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use swarm_core::error::CoreError;
-use swarm_core::gates::{DecisionCard, DecisionKind, DecisionStatus};
-use swarm_core::ids::DecisionCardId;
+use swarm_core::ids::TicketId;
 use swarm_core::ports::DomainEvent;
 use swarm_core::scheduler::{
-    PauseReason, RunSnapshot, RunState, SchedulerAction, SchedulerEvent, WorkflowScheduler,
+    CoordinatorException, RunSnapshot, RunState, SchedulerAction, SchedulerEvent, WorkflowScheduler,
 };
+use swarm_core::types::Rigour;
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::context::{Msg, RunCtx};
 use crate::error::EngineError;
@@ -46,6 +47,21 @@ struct RunLoop {
     ctx: Arc<RunCtx>,
     inflight: HashSet<String>,
     deferred: Vec<SchedulerEvent>,
+    /// Every action task of the run, aborted when the run ends or the engine shuts down.
+    tasks: JoinSet<()>,
+    /// Why the scheduler last refused a task's event (the likely cause of a stall).
+    last_rejection: Option<String>,
+}
+
+/// States in which the run must always have work in flight.
+const fn is_active(state: RunState) -> bool {
+    matches!(
+        state,
+        RunState::Planning
+            | RunState::Running
+            | RunState::FinalVerification
+            | RunState::BlindCouncil
+    )
 }
 
 async fn run_loop(ctx: Arc<RunCtx>, mut rx: mpsc::UnboundedReceiver<Msg>) {
@@ -53,6 +69,8 @@ async fn run_loop(ctx: Arc<RunCtx>, mut rx: mpsc::UnboundedReceiver<Msg>) {
         ctx: Arc::clone(&ctx),
         inflight: HashSet::new(),
         deferred: Vec::new(),
+        tasks: JoinSet::new(),
+        last_rejection: None,
     };
     while let Some(msg) = rx.recv().await {
         match msg {
@@ -64,6 +82,7 @@ async fn run_loop(ctx: Arc<RunCtx>, mut rx: mpsc::UnboundedReceiver<Msg>) {
                     None => {
                         if let Err(err) = result {
                             tracing::debug!(run = %ctx.run_id, %err, "stale task event dropped");
+                            lp.last_rejection = Some(err.to_string());
                         }
                     }
                 }
@@ -86,13 +105,10 @@ async fn run_loop(ctx: Arc<RunCtx>, mut rx: mpsc::UnboundedReceiver<Msg>) {
             }
             Msg::Done { key } => {
                 lp.inflight.remove(&key);
+                while lp.tasks.try_join_next().is_some() {}
+                lp.check_stall().await;
             }
-            Msg::Failed { message } => lp.report(message).await,
-            Msg::GateOverride {
-                gate_id,
-                reason,
-                reply,
-            } => drop(reply.send(lp.gate_override(gate_id, reason).await)),
+            Msg::Failed { message } => lp.halt(message).await,
             Msg::Recover => lp.recover().await,
             Msg::Shutdown => break,
         }
@@ -100,7 +116,9 @@ async fn run_loop(ctx: Arc<RunCtx>, mut rx: mpsc::UnboundedReceiver<Msg>) {
             break;
         }
     }
-    ctx.cancel.send_replace(true);
+    lp.stop_tasks();
+    while lp.tasks.join_next().await.is_some() {}
+    ctx.shared.driver.release_run(&ctx.run_id).await;
     ctx.mcp.shutdown().await;
 }
 
@@ -112,6 +130,9 @@ impl RunLoop {
         match WorkflowScheduler::advance(&mut next, event.clone()) {
             Ok(actions) => {
                 self.commit(&prev, next).await?;
+                if let SchedulerEvent::TicketRetried { ticket_id } = &event {
+                    self.reset_worktree(ticket_id).await;
+                }
                 for action in actions {
                     self.execute(action).await;
                 }
@@ -139,6 +160,27 @@ impl RunLoop {
         Ok(())
     }
 
+    /// A retried ticket starts over in a fresh `builders/<ticket>` (unless one of its tasks
+    /// is still running in it; that task's result is then dropped as stale).
+    async fn reset_worktree(&self, ticket: &TicketId) {
+        let busy = self.inflight.iter().any(|key| {
+            !key.starts_with("exc:") && key.split(':').any(|part| part == ticket.as_str())
+        });
+        if busy
+            || !self
+                .ctx
+                .workspaces
+                .builders_dir()
+                .join(ticket.as_str())
+                .exists()
+        {
+            return;
+        }
+        if let Err(err) = self.ctx.workspaces.remove_ticket_worktree(ticket).await {
+            tracing::warn!(%err, %ticket, "cannot reset the retried ticket's worktree");
+        }
+    }
+
     async fn execute(&mut self, action: SchedulerAction) {
         match action {
             // Cards, pauses and spec locks are already in the snapshot `commit` mirrored.
@@ -161,13 +203,18 @@ impl RunLoop {
                     };
                     self.ctx.emit(event).await;
                 }
-                self.ctx.cancel.send_replace(true);
+                self.stop_tasks();
             }
-            SchedulerAction::CancelRun => {
-                self.ctx.cancel.send_replace(true);
-            }
+            SchedulerAction::CancelRun => self.stop_tasks(),
             other => self.spawn(other),
         }
+    }
+
+    /// Interrupts every turn and aborts every action task (the loop drains them on exit).
+    fn stop_tasks(&mut self) {
+        self.ctx.cancel.send_replace(true);
+        self.tasks.abort_all();
+        self.inflight.clear();
     }
 
     fn spawn(&mut self, action: SchedulerAction) {
@@ -177,7 +224,7 @@ impl RunLoop {
             return;
         }
         let ctx = Arc::clone(&self.ctx);
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             if let Err(err) = run_action(&ctx, action).await {
                 let msg = Msg::Failed {
                     message: format!("{key}: {err}"),
@@ -190,7 +237,25 @@ impl RunLoop {
 
     /// Replays deferred task events, then re-dispatches whatever the snapshot shows pending.
     async fn recover(&mut self) {
-        if self.ctx.snap().state == RunState::Paused {
+        let snap = self.ctx.snap();
+        if snap.state == RunState::Paused {
+            return;
+        }
+        if snap.state == RunState::Planning && snap.rigour == Rigour::Tweak {
+            // Stopped before its pre-split ticket was recorded: launch it again.
+            let launched = match crate::launch::tweak_tickets(&self.ctx.goal) {
+                Ok(tickets) => {
+                    let event = SchedulerEvent::RunLaunched {
+                        pre_split_tickets: Some(tickets),
+                    };
+                    self.apply(event, false).await
+                }
+                Err(err) => Err(err),
+            };
+            if let Err(err) = launched {
+                self.halt(format!("cannot relaunch the tweak ticket: {err}"))
+                    .await;
+            }
             return;
         }
         for event in std::mem::take(&mut self.deferred) {
@@ -201,10 +266,25 @@ impl RunLoop {
         for action in recover::pending_actions(&self.ctx.snap()) {
             self.spawn(action);
         }
+        self.check_stall().await;
     }
 
-    async fn report(&self, message: String) {
-        tracing::warn!(run = %self.ctx.run_id, %message, "run task failed");
+    /// An active run with nothing in flight can never progress on its own: halt it.
+    async fn check_stall(&mut self) {
+        if !self.inflight.is_empty() || !is_active(self.ctx.snap().state) {
+            return;
+        }
+        let why = self.last_rejection.take().map_or_else(
+            || "nothing is left in flight".to_owned(),
+            |e| format!("the last task result was refused: {e}"),
+        );
+        self.halt(format!("the run stalled: {why}")).await;
+    }
+
+    /// Surfaces `message` (board + `RunError`) and pauses an active run, so nothing hangs
+    /// silently; `resume_run` re-drives it from the snapshot.
+    async fn halt(&mut self, message: String) {
+        tracing::warn!(run = %self.ctx.run_id, %message, "run halted");
         let posted = self
             .ctx
             .store
@@ -218,37 +298,11 @@ impl RunLoop {
             error: message,
         };
         self.ctx.emit(event).await;
-    }
-
-    /// `request_gate_override`: an owner `DecisionCard` and a pause; never a waiver.
-    async fn gate_override(&mut self, gate_id: String, reason: String) -> Result<(), EngineError> {
-        let prev = self.ctx.snap();
-        if prev.state != RunState::FinalVerification {
-            return Err(EngineError::Conflict(format!(
-                "gate overrides can only be requested in final verification (run is {})",
-                prev.state.as_str()
-            )));
+        if is_active(self.ctx.snap().state)
+            && let Err(err) = self.apply(SchedulerEvent::OwnerPaused, false).await
+        {
+            tracing::warn!(%err, "cannot pause the halted run");
         }
-        let mut next = prev.clone();
-        let id = DecisionCardId::parse(&format!("dc-{}", next.next_decision_seq))?;
-        next.next_decision_seq += 1;
-        next.decisions.push(DecisionCard {
-            id,
-            run_id: next.run_id.clone(),
-            kind: DecisionKind::GateOverride,
-            gate_id: Some(gate_id.clone()),
-            code_tree_oid: next.code_tree_oid.clone(),
-            title: format!("@coordinator asks the owner to decide gate '{gate_id}'"),
-            body: reason,
-            options: vec!["Approve & Resume".to_owned(), "Cancel Run".to_owned()],
-            status: DecisionStatus::Pending,
-            resolution_choice: None,
-            resolution_note: None,
-        });
-        next.paused_from = Some(next.state);
-        next.state = RunState::Paused;
-        next.pause_reason = Some(PauseReason::GateOverridePending);
-        self.commit(&prev, next).await
     }
 }
 
@@ -258,6 +312,17 @@ impl RunLoop {
 fn action_key(action: &SchedulerAction) -> String {
     match action {
         SchedulerAction::WakeCoordinatorKickoff => "kickoff".to_owned(),
+        SchedulerAction::WakeCoordinatorException(exc) => match exc {
+            CoordinatorException::FenceExpansionRequested { ticket_id, .. }
+            | CoordinatorException::ReviewRoundsExceeded { ticket_id, .. }
+            | CoordinatorException::SpecDispute { ticket_id, .. }
+            | CoordinatorException::MergeConflictEscalated { ticket_id, .. } => {
+                format!("exc:{ticket_id}")
+            }
+            CoordinatorException::FinalCheckFailed { check_id, .. } => {
+                format!("exc:check:{check_id}")
+            }
+        },
         SchedulerAction::DispatchSpecAuthor { ticket_id } => format!("spec:{ticket_id}"),
         SchedulerAction::RunRedTestCheck {
             ticket_id, spec_id, ..

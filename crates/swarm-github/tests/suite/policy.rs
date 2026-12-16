@@ -1,5 +1,6 @@
 //! The pure decision table and the details -> snapshot reduction.
 
+use swarm_github::policy::is_actionable;
 use swarm_github::{MergeableState, PrAction, PrState, PrWatchSnapshot, evaluate_pr_state};
 
 use crate::common::{TestResult, check, green, pr, thread};
@@ -62,6 +63,16 @@ fn only_open_current_threads_are_actionable() {
     s.unresolved_threads.push(thread("live", false, false));
     let threads = vec![thread("live", false, false)];
     assert_eq!(evaluate_pr_state(&s), PrAction::AddressReview { threads });
+}
+
+#[test]
+fn untrusted_commenters_are_never_actionable() {
+    let mut s = snap();
+    let mut stranger = thread("drive-by", false, false);
+    stranger.trusted = false;
+    assert!(!is_actionable(&stranger));
+    s.unresolved_threads = vec![stranger];
+    assert_eq!(evaluate_pr_state(&s), PrAction::ReadyToMerge);
 }
 
 #[test]

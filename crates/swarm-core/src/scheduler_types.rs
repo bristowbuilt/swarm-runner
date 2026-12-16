@@ -355,6 +355,15 @@ pub enum SchedulerEvent {
     TicketCancelled {
         ticket_id: TicketId,
     },
+    /// Project checks the run's diff triggered (path globs) on top of the launch set.
+    RequiredChecksUpdated {
+        check_ids: Vec<String>,
+    },
+    /// `@coordinator` asks the owner to decide on a final-verification gate.
+    GateOverrideRequested {
+        gate_id: String,
+        reason: String,
+    },
     OwnerPaused,
     OwnerResumed,
     OwnerCancelled,

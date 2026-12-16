@@ -2,6 +2,7 @@
 //! babysitting against real temp repos with a bare `origin`.
 
 mod babysit;
+mod babysit_guards;
 mod common;
 mod gh_json;
 mod landing;

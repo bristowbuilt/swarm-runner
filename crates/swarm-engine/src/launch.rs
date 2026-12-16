@@ -12,6 +12,7 @@ use swarm_core::config::{EffectiveConfig, validate_cost_cap};
 use swarm_core::ids::{CommitSha, RepoId, RunId, TicketId, TreeOid};
 use swarm_core::ports::DriverKind;
 use swarm_core::scheduler::{RunSnapshot, SchedulerEvent};
+use swarm_core::ticket::Ticket;
 use swarm_core::types::{Rigour, SandboxPolicy};
 use swarm_git::RunWorkspaces;
 use swarm_git::tree::compute_code_tree_oid;
@@ -38,15 +39,38 @@ pub(crate) struct Prepared {
     pub available: Vec<DriverKind>,
 }
 
-/// Owner input for one launch.
+/// What the owner asks for in one launch.
 #[derive(Debug, Clone)]
-pub(crate) struct LaunchRequest {
-    pub repo: HubRepoEntry,
+pub struct LaunchSpec {
+    pub repo_id: RepoId,
     pub title: String,
     pub goal: String,
     pub rigour: Rigour,
+    /// Overrides the configured cost cap for this run.
     pub max_cost_usd: Option<f64>,
+    /// Opt-in project check flags (`benchmark`, `verify`, ...).
+    pub opt_in_flags: BTreeSet<String>,
+}
+
+/// One launch: the owner's spec on a registered repo.
+#[derive(Debug, Clone)]
+pub(crate) struct LaunchRequest {
+    pub repo: HubRepoEntry,
+    pub spec: LaunchSpec,
+    /// The audited local-CLI waiver for owner-decision-only gates.
     pub cli_override_reason: Option<String>,
+}
+
+/// Tweak is one builder on the whole tree: its single pre-split ticket.
+pub(crate) fn tweak_tickets(goal: &str) -> Result<Vec<Ticket>, EngineError> {
+    let ticket = PlanTicket {
+        id: TicketId::parse("tweak")?,
+        title: "Tweak".to_owned(),
+        goal: goal.to_owned(),
+        owned_paths: vec!["**".to_owned()],
+        depends_on: Vec::new(),
+    };
+    Ok(vec![ticket.into_ticket()])
 }
 
 fn preflight(msg: impl Into<String>) -> EngineError {
@@ -148,50 +172,81 @@ pub(crate) struct RunIdentity {
     pub repo_id: RepoId,
     pub goal: String,
     pub base_sha: CommitSha,
+    pub opt_in_flags: BTreeSet<String>,
+}
+
+/// Everything a run loop starts from; built (fallibly) before the run is recorded.
+pub(crate) struct RunParts {
+    pub prepared: Prepared,
+    pub workspaces: RunWorkspaces,
+    pub store: RunStore,
+    pub snapshot: RunSnapshot,
+    mcp: AgentMcpServer,
+    checks: CheckRunner,
+}
+
+impl RunParts {
+    pub(crate) async fn new(
+        shared: &Shared,
+        run_id: &RunId,
+        prepared: Prepared,
+        workspaces: RunWorkspaces,
+        store: RunStore,
+        snapshot: RunSnapshot,
+    ) -> Result<Self, EngineError> {
+        let checks = check_runner(shared, prepared.jigs.clone())?;
+        let mcp = AgentMcpServer::start(
+            run_id.clone(),
+            store.clone(),
+            &shared.opts.hub_home.join("mcp"),
+            shared.opts.bridge_command()?,
+        )
+        .await?;
+        Ok(Self {
+            prepared,
+            workspaces,
+            store,
+            snapshot,
+            mcp,
+            checks,
+        })
+    }
 }
 
 /// Builds the run context and starts its loop with `first`.
-pub(crate) async fn start_run(
+pub(crate) fn start_run(
     shared: &Arc<Shared>,
     id: RunIdentity,
-    prepared: Prepared,
-    workspaces: RunWorkspaces,
-    store: RunStore,
-    snapshot: RunSnapshot,
+    parts: RunParts,
     first: Msg,
-) -> Result<RunRuntime, EngineError> {
-    let mcp = AgentMcpServer::start(
-        id.run_id.clone(),
-        store.clone(),
-        &shared.opts.hub_home.join("mcp"),
-        shared.opts.bridge_command()?,
-    )
-    .await?;
+) -> RunRuntime {
     let (tx, rx) = mpsc::unbounded_channel();
-    let state = snapshot.state;
+    let state = parts.snapshot.state;
+    let prepared = parts.prepared;
     let ctx = Arc::new(RunCtx {
         shared: Arc::clone(shared),
         run_id: id.run_id,
         repo_id: id.repo_id,
         goal: id.goal,
         base_sha: id.base_sha,
-        checks: check_runner(shared, prepared.jigs)?,
+        opt_in_flags: id.opt_in_flags,
+        checks: parts.checks,
         config: prepared.config,
         rules: prepared.rules,
         jig_hints: prepared.jig_hints,
         test_command: prepared.test_command,
         available: prepared.available,
-        workspaces: Arc::new(workspaces),
-        store,
-        mcp,
-        snapshot: RwLock::new(snapshot),
+        workspaces: Arc::new(parts.workspaces),
+        store: parts.store,
+        mcp: parts.mcp,
+        snapshot: RwLock::new(parts.snapshot),
         tx,
         cancel: watch::channel(false).0,
         state: watch::channel(state).0,
         member_locks: Mutex::new(HashMap::new()),
         fix_heads: Mutex::new(Vec::new()),
     });
-    Ok(RunRuntime::start(ctx, rx, first))
+    RunRuntime::start(ctx, rx, first)
 }
 
 /// Project checks triggered on the base commit (formal for `Formal`, configured plugins).
@@ -210,10 +265,10 @@ async fn required_checks(
         base_sha: base_sha.clone(),
         commit_sha: base_sha.clone(),
         code_tree_oid: tree.clone(),
-        rigour: req.rigour,
+        rigour: req.spec.rigour,
         effective_config: prepared.config.clone(),
         changed_files: Vec::new(),
-        opt_in_flags: BTreeSet::new(),
+        opt_in_flags: req.spec.opt_in_flags.clone(),
         sandbox: SandboxPolicy::off(run_root.to_string_lossy()),
         timeout: shared.opts.check_timeout,
     };
@@ -234,9 +289,9 @@ async fn record_run(
     let entry = HubRunEntry {
         id: snapshot.run_id.clone(),
         repo_id: req.repo.id.clone(),
-        title: req.title.clone(),
-        goal: req.goal.clone(),
-        rigour: req.rigour,
+        title: req.spec.title.clone(),
+        goal: req.spec.goal.clone(),
+        rigour: req.spec.rigour,
         state: snapshot.state,
         base_branch,
         base_sha: workspaces.base_sha().clone(),
@@ -255,36 +310,38 @@ async fn record_run(
     Ok(shared.hub.create_run(&entry).await?)
 }
 
-/// Every preflight, then the run root, both stores, and `RunLaunched`.
+/// Every preflight, then the run root, both stores, and `RunLaunched`. A failure after the
+/// run root exists removes it again (workspaces, branch and `run.db`).
 pub(crate) async fn launch(
     shared: &Arc<Shared>,
     req: LaunchRequest,
 ) -> Result<RunRuntime, EngineError> {
     gitx::require_git().await?;
-    let max_cost_usd = validate_cost_cap(req.max_cost_usd)?;
-    if req.goal.trim().is_empty() {
+    let max_cost_usd = validate_cost_cap(req.spec.max_cost_usd)?;
+    if req.spec.goal.trim().is_empty() {
         return Err(EngineError::InvalidInput(
             "the run goal is empty".to_owned(),
         ));
     }
+    let rigour = req.spec.rigour;
     let repo = Path::new(&req.repo.path);
     let base_sha = swarm_git::tree::rev_parse_head(repo).await?;
     let floor = load_repo_config_at_base(repo, &base_sha)
         .await?
         .project
         .rigour;
-    if let Some(floor) = floor.filter(|f| req.rigour < *f) {
+    if let Some(floor) = floor.filter(|f| rigour < *f) {
         return Err(preflight(format!(
             "this repository requires rigour '{}' or higher (asked for '{}')",
             floor.as_str(),
-            req.rigour.as_str()
+            rigour.as_str()
         )));
     }
-    let prepared = prepare(shared, repo, &base_sha, req.rigour).await?;
+    let prepared = prepare(shared, repo, &base_sha, rigour).await?;
     let families: Vec<_> = healthy_families(&prepared.config, &prepared.available)
         .into_iter()
         .collect();
-    if req.rigour.requires_blind_council() && families.is_empty() {
+    if rigour.requires_blind_council() && families.is_empty() {
         return Err(preflight(
             "this rigour needs a blind council but no blind-capable model family is healthy",
         ));
@@ -298,48 +355,54 @@ pub(crate) async fn launch(
         base_sha.as_str(),
     )
     .await?;
-    let tree = compute_code_tree_oid(repo, base_sha.as_str()).await?;
-    let required = required_checks(shared, &req, &prepared, &workspaces, &base_sha, &tree).await?;
-    let mut budget = prepared.config.budget.clone();
-    if max_cost_usd.is_some() {
-        budget.max_cost_usd = max_cost_usd;
-    }
-    let mut snapshot = RunSnapshot::new(
-        req.repo.id.clone(),
-        run_id.clone(),
-        req.rigour,
-        base_sha.clone(),
-        tree,
-        families,
-        required,
-        budget,
-    )?;
-    snapshot
-        .cli_override_reason
-        .clone_from(&req.cli_override_reason);
-    let db_dir = shared.run_db_dir(&run_id);
-    tokio::fs::create_dir_all(&db_dir).await?;
-    let store = RunStore::open(db_dir.join("run.db")).await?;
-    store.save_snapshot(&snapshot).await?;
-    record_run(shared, &req, &workspaces, &snapshot).await?;
-    // Tweak is one builder on the whole tree: no planning turn.
-    let pre_split = if req.rigour == Rigour::Tweak {
-        let ticket = PlanTicket {
-            id: TicketId::parse("tweak")?,
-            title: "Tweak".to_owned(),
-            goal: req.goal.clone(),
-            owned_paths: vec!["**".to_owned()],
-            depends_on: Vec::new(),
+    let launched = async {
+        let tree = compute_code_tree_oid(repo, base_sha.as_str()).await?;
+        let required =
+            required_checks(shared, &req, &prepared, &workspaces, &base_sha, &tree).await?;
+        let mut budget = prepared.config.budget.clone();
+        if max_cost_usd.is_some() {
+            budget.max_cost_usd = max_cost_usd;
+        }
+        let mut snapshot = RunSnapshot::new(
+            req.repo.id.clone(),
+            run_id.clone(),
+            rigour,
+            base_sha.clone(),
+            tree,
+            families,
+            required,
+            budget,
+        )?;
+        snapshot
+            .cli_override_reason
+            .clone_from(&req.cli_override_reason);
+        let db_dir = shared.run_db_dir(&run_id);
+        tokio::fs::create_dir_all(&db_dir).await?;
+        let store = RunStore::open(db_dir.join("run.db")).await?;
+        store.save_snapshot(&snapshot).await?;
+        let pre_split = if rigour == Rigour::Tweak {
+            Some(tweak_tickets(&req.spec.goal)?)
+        } else {
+            None
         };
-        Some(vec![ticket.into_ticket()])
-    } else {
-        None
+        let parts = RunParts::new(shared, &run_id, prepared, workspaces, store, snapshot).await?;
+        record_run(shared, &req, &parts.workspaces, &parts.snapshot).await?;
+        Ok::<_, EngineError>((parts, pre_split))
+    }
+    .await;
+    let (parts, pre_split) = match launched {
+        Ok(done) => done,
+        Err(err) => {
+            discard_run(shared, repo, &req.repo.id, &run_id, &base_sha).await;
+            return Err(err);
+        }
     };
     let id = RunIdentity {
         run_id,
         repo_id: req.repo.id.clone(),
-        goal: req.goal,
+        goal: req.spec.goal,
         base_sha,
+        opt_in_flags: req.spec.opt_in_flags,
     };
     let first = Msg::Event {
         event: SchedulerEvent::RunLaunched {
@@ -347,7 +410,31 @@ pub(crate) async fn launch(
         },
         reply: None,
     };
-    start_run(shared, id, prepared, workspaces, store, snapshot, first).await
+    Ok(start_run(shared, id, parts, first))
+}
+
+/// Best-effort removal of a launch that failed after its run root was created.
+async fn discard_run(
+    shared: &Shared,
+    repo: &Path,
+    repo_id: &RepoId,
+    run_id: &RunId,
+    base_sha: &CommitSha,
+) {
+    let layout = shared.opts.workspace_root.clone();
+    let removed =
+        match RunWorkspaces::open_existing(layout, repo, repo_id, run_id, base_sha.clone()).await {
+            Ok(ws) => ws.remove_run_workspaces().await,
+            Err(err) => Err(err),
+        };
+    if let Err(err) = removed {
+        tracing::warn!(run = %run_id, %err, "cannot remove the failed launch's workspaces");
+    }
+    if let Err(err) = tokio::fs::remove_dir_all(shared.run_db_dir(run_id)).await
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(run = %run_id, %err, "cannot remove the failed launch's run.db");
+    }
 }
 
 /// Restart path: reconcile `hub.db` from `run.db` and resume a live run (`None` if finished).
@@ -388,15 +475,8 @@ pub(crate) async fn resume(
         repo_id: entry.repo_id.clone(),
         goal: entry.goal.clone(),
         base_sha: entry.base_sha.clone(),
+        opt_in_flags: BTreeSet::new(),
     };
-    let runtime = start_run(
-        shared,
-        id,
-        prepared,
-        workspaces,
-        store,
-        snapshot,
-        Msg::Recover,
-    );
-    Ok(Some(runtime.await?))
+    let parts = RunParts::new(shared, &entry.id, prepared, workspaces, store, snapshot).await?;
+    Ok(Some(start_run(shared, id, parts, Msg::Recover)))
 }

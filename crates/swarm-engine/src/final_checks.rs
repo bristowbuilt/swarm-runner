@@ -1,5 +1,6 @@
 //! `RunFinalChecks`: full check, locked spec tests and required project checks on the
-//! `run-root` head, each reported as its own `FinalCheckCompleted`.
+//! `run-root` head, each reported as its own `FinalCheckCompleted`. Checks the run's whole
+//! diff triggers (say a `.swarm/bench/**` change) become required first.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -26,6 +27,18 @@ pub(crate) async fn run(
     if &check.code_tree_oid != tree {
         tracing::debug!(run = %ctx.run_id, "run-root moved; a newer final check pass follows");
         return Ok(());
+    }
+    // `check.changed_files` is the run's whole diff (`base..head`).
+    let triggered = ctx.shared.project_checks.triggered_checks(&check).await?;
+    let added: Vec<String> = triggered
+        .into_iter()
+        .filter(|id| !required_project_checks.contains(id))
+        .collect();
+    if !added.is_empty() {
+        // Applied before any result below (same channel), so completion waits for them.
+        ctx.send(SchedulerEvent::RequiredChecksUpdated {
+            check_ids: added.clone(),
+        });
     }
     report(ctx, ctx.checks.run_full_check(&check).await?)?;
     let snap = ctx.snap();
@@ -61,7 +74,7 @@ pub(crate) async fn run(
             .await?;
         report(ctx, outcome)?;
     }
-    for id in required_project_checks {
+    for id in required_project_checks.iter().chain(&added) {
         report(ctx, ctx.checks.run_project_check(&check, id).await?)?;
     }
     Ok(())

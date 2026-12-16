@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use swarm_core::ids::{CommitSha, MemberName, SpecId, TicketId};
-use swarm_core::paths::verify_owned_paths;
+use swarm_core::paths::{is_protected_swarm_config, normalize_repo_path, verify_owned_paths};
 use swarm_core::scheduler::{CoordinatorException, SchedulerEvent};
 use swarm_core::spec::{SpecRecord, SpecState, SpecVerdict};
 use swarm_core::ticket::compose_ticket_prompt;
@@ -16,7 +16,7 @@ use swarm_git::tree::{changed_files_between, hash_spec_files};
 use crate::context::RunCtx;
 use crate::error::EngineError;
 use crate::prompts::{
-    SUBMIT_SPEC, SUBMIT_SPEC_VERDICT, SpecReply, SpecVerdictReply, parse_reply, reply_contract,
+    SUBMIT_SPEC, SUBMIT_SPEC_VERDICT, SpecReply, SpecVerdictReply, reply_contract,
 };
 use crate::supervisor::TurnSpec;
 use crate::time::{now_utc, scoped_name, short_uuid};
@@ -26,6 +26,8 @@ pub(crate) fn spec_author_name(ticket: &TicketId) -> Result<MemberName, EngineEr
 }
 
 /// `DispatchSpecAuthor`: one spec-author turn, hub commit, test-path fence, `SpecSubmitted`.
+/// The author may only write its declared test files, inside the ticket's owned paths, and
+/// never `.swarm/**` or `.swarm.toml`.
 pub(crate) async fn author(ctx: &Arc<RunCtx>, ticket_id: &TicketId) -> Result<(), EngineError> {
     let snap = ctx.snap();
     let ticket = ctx.ticket(ticket_id)?;
@@ -43,23 +45,15 @@ pub(crate) async fn author(ctx: &Arc<RunCtx>, ticket_id: &TicketId) -> Result<()
         SUBMIT_SPEC,
         r#"{"test_paths": ["tests/feature_test.rs"], "non_goals": []}"#,
     );
-    let Some(reply) = ctx.run_turn(&spec).await? else {
+    let Some(parsed) = ctx.run_turn_parsed::<SpecReply>(&spec).await? else {
         return Ok(());
     };
-    let parsed: SpecReply = parse_reply(reply.submission.as_ref(), &reply.text)?;
     let message = format!("spec({ticket_id}): failing tests");
     let commit = ctx.commit_or_head(&worktree, &member, &message).await?;
     let changed = changed_files_between(ctx.repo_path(), base.as_str(), commit.as_str()).await?;
-    let fenced = verify_owned_paths(&changed, &parsed.test_paths);
-    if changed.is_empty() || fenced.is_err() {
-        let detail = match fenced {
-            Err(errors) => errors
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("; "),
-            Ok(()) => "no test files were written".to_owned(),
-        };
+    let problems = spec_fence(&changed, &parsed.test_paths, &ticket.owned_paths);
+    if !problems.is_empty() {
+        let detail = problems.join("; ");
         ctx.feedback(member.as_str(), &format!("spec rejected: {detail}"))
             .await;
         ctx.send(SchedulerEvent::CoordinatorExceptionRaised(
@@ -79,6 +73,31 @@ pub(crate) async fn author(ctx: &Arc<RunCtx>, ticket_id: &TicketId) -> Result<()
         non_goals: parsed.non_goals,
     });
     Ok(())
+}
+
+/// Spec-author fence violations (empty = clean).
+fn spec_fence(changed: &[String], test_paths: &[String], owned_paths: &[String]) -> Vec<String> {
+    if changed.is_empty() {
+        return vec!["no test files were written".to_owned()];
+    }
+    let mut problems: Vec<String> = [
+        verify_owned_paths(changed, test_paths),
+        verify_owned_paths(changed, owned_paths),
+        verify_owned_paths(test_paths, owned_paths),
+    ]
+    .into_iter()
+    .filter_map(Result::err)
+    .flatten()
+    .map(|e| e.to_string())
+    .collect();
+    for path in changed.iter().chain(test_paths) {
+        if normalize_repo_path(path).is_none_or(|p| is_protected_swarm_config(&p)) {
+            problems.push(format!("{path}: spec authors never write swarm config"));
+        }
+    }
+    problems.sort();
+    problems.dedup();
+    problems
 }
 
 fn find_spec(ctx: &RunCtx, spec_id: &SpecId) -> Result<SpecRecord, EngineError> {
@@ -152,10 +171,9 @@ pub(crate) async fn review(
         SUBMIT_SPEC_VERDICT,
         r#"{"correctness": "pass", "simplicity": "pass", "scope_fit": {"revise": "..."}}"#,
     );
-    let Some(reply) = ctx.run_turn(&turn).await? else {
+    let Some(parsed) = ctx.run_turn_parsed::<SpecVerdictReply>(&turn).await? else {
         return Ok(());
     };
-    let parsed: SpecVerdictReply = parse_reply(reply.submission.as_ref(), &reply.text)?;
     let verdict = SpecVerdict {
         correctness: parsed.correctness,
         simplicity: parsed.simplicity,
@@ -179,4 +197,40 @@ pub(crate) async fn review(
         file_hashes,
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::spec_fence;
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn spec_author_is_confined_to_its_tests_and_the_ticket() {
+        let owned = v(&["src/a.*", "tests/a.sh"]);
+        assert_eq!(
+            spec_fence(&v(&["tests/a.sh"]), &v(&["tests/a.sh"]), &owned),
+            Vec::<String>::new()
+        );
+        // A declared test outside the ticket.
+        let outside = spec_fence(&v(&["tests/b.sh"]), &v(&["tests/b.sh"]), &owned);
+        assert_ne!(outside, Vec::<String>::new());
+        // An undeclared write.
+        let stray = spec_fence(&v(&["tests/a.sh", "src/a.rs"]), &v(&["tests/a.sh"]), &owned);
+        assert_ne!(stray, Vec::<String>::new());
+        // Swarm config, even when the ticket explicitly owns it.
+        let all = v(&["**", ".swarm/**", ".swarm.toml"]);
+        for path in [".swarm/verify/check", ".swarm.toml"] {
+            assert!(
+                !spec_fence(&v(&[path]), &v(&[path]), &all).is_empty(),
+                "{path}"
+            );
+        }
+        assert!(
+            !spec_fence(&[], &v(&["tests/a.sh"]), &owned).is_empty(),
+            "nothing written"
+        );
+    }
 }

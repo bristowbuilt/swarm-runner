@@ -108,19 +108,27 @@ fn denied_paths_are_masked_after_binds_and_missing_ones_skipped() -> R {
     let file = tmp.path().join("secret.txt");
     std::fs::create_dir(&dir)?;
     std::fs::write(&file, "s3cret")?;
+    let own = dir.join("own.json");
+    std::fs::write(&own, "mine")?;
     let (dir_c, file_c) = (std::fs::canonicalize(&dir)?, std::fs::canonicalize(&file)?);
     let (dir_s, file_s) = (path_str(&dir_c)?, path_str(&file_c)?);
+    let own_s = path_str(&std::fs::canonicalize(&own)?)?;
     let mut p = policy(SandboxMode::Enforced, WT, false);
     p.denied_read_paths = vec![
         path_str(&dir)?,
         path_str(&file)?,
         "/nonexistent-swarm/missing".to_owned(),
     ];
+    p.allowed_read_paths = vec![path_str(&own)?, "/nonexistent-swarm/own".to_owned()];
     let out = render(&p, &[])?;
-    assert!(
-        has_seq(&out, &["--tmpfs", &dir_s, "--remount-ro", &dir_s]),
-        "{out:?}"
-    );
+    let at = |seq: &[&str]| {
+        out.windows(seq.len())
+            .position(|w| w.iter().zip(seq).all(|(a, b)| a == b))
+    };
+    let tmpfs = at(&["--tmpfs", &dir_s]).ok_or("no tmpfs mask")?;
+    let reopened = at(&["--ro-bind", &own_s, &own_s]).ok_or("own file not re-bound")?;
+    let remount = at(&["--remount-ro", &dir_s]).ok_or("no remount")?;
+    assert!(tmpfs < reopened && reopened < remount, "{out:?}");
     assert!(
         has_seq(&out, &["--ro-bind", "/dev/null", &file_s]),
         "{out:?}"

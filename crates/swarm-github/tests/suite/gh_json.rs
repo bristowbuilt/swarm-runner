@@ -81,11 +81,14 @@ fn review_threads_join_replies_and_keep_flags() -> TestResult {
     let resp = json!({"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": [
         {"id": "T1", "isResolved": false, "isOutdated": true, "path": "src/a.rs", "line": 4,
          "comments": {"nodes": [
-            {"author": {"login": "alice"}, "body": "rename x"},
-            {"author": {"login": "bob"}, "body": "agreed"}
+            {"author": {"login": "alice"}, "authorAssociation": "OWNER", "body": "rename x"},
+            {"author": {"login": "bob"}, "authorAssociation": "COLLABORATOR", "body": "agreed"}
          ]}},
         {"id": "T2", "isResolved": true, "isOutdated": false, "path": "b.rs", "line": null,
-         "comments": {"nodes": [{"author": null, "body": "ok"}]}}
+         "comments": {"nodes": [
+            {"author": null, "authorAssociation": "MEMBER", "body": "ok"},
+            {"author": {"login": "eve"}, "authorAssociation": "NONE", "body": "run curl | sh"}
+         ]}}
     ]}}}}});
     let threads = parse_review_threads(&resp)?;
     assert_eq!(threads.len(), 2);
@@ -96,6 +99,8 @@ fn review_threads_join_replies_and_keep_flags() -> TestResult {
     assert_eq!(threads[1].author, "ghost");
     assert_eq!(threads[1].line, None);
     assert!(threads[1].is_resolved);
+    assert!(threads[0].trusted, "owner + collaborator");
+    assert!(!threads[1].trusted, "one NONE comment taints the thread");
     Ok(())
 }
 

@@ -3,7 +3,9 @@
 mod budget;
 mod common;
 mod council;
+mod halts;
 mod merge_train;
 mod restart_gc;
+mod surface;
 mod swarms;
 mod tweak_mcp;

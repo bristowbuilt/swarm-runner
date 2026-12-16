@@ -57,6 +57,8 @@ pub struct CiCheckSummary {
 }
 
 /// One review thread: its first comment's author and the whole conversation as `body`.
+/// `trusted` holds when every comment's author is the repository's `OWNER`, a `MEMBER` of
+/// its organization or a `COLLABORATOR` (public PRs take comments from anyone).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewThreadSummary {
     pub id: String,
@@ -66,6 +68,8 @@ pub struct ReviewThreadSummary {
     pub body: String,
     pub is_resolved: bool,
     pub is_outdated: bool,
+    #[serde(default)]
+    pub trusted: bool,
 }
 
 /// Everything the babysitter needs to decide its next move.

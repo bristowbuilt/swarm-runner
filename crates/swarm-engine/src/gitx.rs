@@ -1,7 +1,10 @@
-//! The few git queries `swarm-git` does not expose: the host git version and current branch.
+//! The few git queries `swarm-git` does not expose: the host git version, current branch,
+//! shared git dir and merge base.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+
+use swarm_core::ids::CommitSha;
 
 use crate::error::EngineError;
 
@@ -60,6 +63,25 @@ pub(crate) async fn require_git() -> Result<(), EngineError> {
 /// The branch checked out at `repo`, `None` on a detached HEAD.
 pub(crate) async fn current_branch(repo: &Path) -> Result<Option<String>, EngineError> {
     git_stdout(Some(repo), &["symbolic-ref", "--quiet", "--short", "HEAD"]).await
+}
+
+/// The repository's shared git dir (outside the checkout when `repo` is a linked worktree).
+pub(crate) async fn git_common_dir(repo: &Path) -> Result<Option<PathBuf>, EngineError> {
+    let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+    Ok(git_stdout(Some(repo), &args)
+        .await?
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from))
+}
+
+/// The best common ancestor of `a` and `b`, `None` when they share no history.
+pub(crate) async fn merge_base(
+    repo: &Path,
+    a: &CommitSha,
+    b: &CommitSha,
+) -> Result<Option<CommitSha>, EngineError> {
+    let out = git_stdout(Some(repo), &["merge-base", a.as_str(), b.as_str()]).await?;
+    Ok(out.and_then(|sha| CommitSha::parse(&sha).ok()))
 }
 
 #[cfg(test)]

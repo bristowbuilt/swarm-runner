@@ -60,6 +60,7 @@ impl RunWorkspaces {
             utf8(&ws.run_root)?,
             ws.base_sha.as_str(),
         ];
+        let _serialized = WORKTREE_ADD.lock().await;
         git(repo_path, &args).await?;
         Ok(ws)
     }
@@ -298,6 +299,12 @@ impl RunWorkspaces {
     }
 }
 
+/// `git worktree add` picks its admin dir (`.git/worktrees/<basename>[N]`) racily: two
+/// concurrent adds of same-named dirs (every run's `run-root`) can collide. Adds are
+/// serialized process-wide.
+// ponytail: one global lock; key it by repo if worktree creation ever becomes a bottleneck.
+static WORKTREE_ADD: Mutex<()> = Mutex::const_new(());
+
 /// `git worktree add --detach <path> <commit>`.
 pub(crate) async fn add_detached_worktree(
     repo: &Path,
@@ -305,6 +312,7 @@ pub(crate) async fn add_detached_worktree(
     commit: &CommitSha,
 ) -> Result<(), GitError> {
     let args = ["worktree", "add", "--detach", utf8(path)?, commit.as_str()];
+    let _serialized = WORKTREE_ADD.lock().await;
     git(repo, &args).await.map(drop)
 }
 

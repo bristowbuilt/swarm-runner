@@ -183,9 +183,9 @@ fn match_glob_part(text: &str, pat: &str) -> bool {
     pi == p.len()
 }
 
-/// ASCII-case-insensitive so `.SWARM.TOML` / `.Swarm/x` cannot slip past on
-/// case-insensitive filesystems (macOS, Windows).
-fn is_protected_swarm_config(norm_path: &str) -> bool {
+/// `.swarm`, `.swarm/**` or `.swarm.toml` (of a normalized path). ASCII-case-insensitive so
+/// `.SWARM.TOML` / `.Swarm/x` cannot slip past on case-insensitive filesystems (macOS, Windows).
+pub fn is_protected_swarm_config(norm_path: &str) -> bool {
     let lower = norm_path.to_ascii_lowercase();
     lower == ".swarm" || lower.starts_with(".swarm/") || lower == ".swarm.toml"
 }

@@ -3,15 +3,16 @@
 
 use swarm_core::council::{AuditVerdict, CouncilPlan, CouncilStatus};
 use swarm_core::gates::ProofKind;
-use swarm_core::scheduler::{RunSnapshot, RunState, SchedulerAction};
+use swarm_core::scheduler::{CoordinatorException, RunSnapshot, RunState, SchedulerAction};
 use swarm_core::spec::SpecState;
 use swarm_core::ticket::{MAX_REVISION_ROUNDS, Ticket, TicketState};
-use swarm_core::types::VerifierLens;
+use swarm_core::types::{Rigour, VerifierLens};
 
 /// The actions that would make progress from `snapshot` right now.
 pub(crate) fn pending_actions(snapshot: &RunSnapshot) -> Vec<SchedulerAction> {
     match snapshot.state {
-        RunState::Planning if snapshot.tickets.is_empty() => {
+        // A Tweak run never plans: the run loop relaunches its pre-split ticket instead.
+        RunState::Planning if snapshot.tickets.is_empty() && snapshot.rigour != Rigour::Tweak => {
             vec![SchedulerAction::WakeCoordinatorKickoff]
         }
         RunState::Running => snapshot
@@ -28,11 +29,21 @@ pub(crate) fn pending_actions(snapshot: &RunSnapshot) -> Vec<SchedulerAction> {
 }
 
 fn ticket_action(snapshot: &RunSnapshot, ticket: &Ticket) -> Option<SchedulerAction> {
-    // Past the revision cap the ticket waits for @coordinator or the owner.
-    if ticket.revision_count > MAX_REVISION_ROUNDS {
-        return None;
-    }
     let ticket_id = ticket.id.clone();
+    // Past the revision cap the ticket needs @coordinator (re-woken: the first wake may have
+    // been lost to a restart).
+    let settled = matches!(
+        ticket.state,
+        TicketState::WaitingDeps | TicketState::Merged | TicketState::Cancelled
+    );
+    if ticket.revision_count > MAX_REVISION_ROUNDS && !settled {
+        return Some(SchedulerAction::WakeCoordinatorException(
+            CoordinatorException::ReviewRoundsExceeded {
+                ticket_id,
+                stage: ticket.state.as_str().to_owned(),
+            },
+        ));
+    }
     let spec_in = |state: SpecState| {
         snapshot
             .specs
@@ -41,7 +52,16 @@ fn ticket_action(snapshot: &RunSnapshot, ticket: &Ticket) -> Option<SchedulerAct
             .find(|s| s.ticket_id == ticket.id && s.state == state)
     };
     match ticket.state {
-        TicketState::SpecAuthoring => Some(SchedulerAction::DispatchSpecAuthor { ticket_id }),
+        // A draft spec is waiting for its mechanical red test.
+        TicketState::SpecAuthoring => Some(match spec_in(SpecState::Draft) {
+            Some(spec) => SchedulerAction::RunRedTestCheck {
+                ticket_id,
+                spec_id: spec.id.clone(),
+                commit_sha: spec.commit_sha.clone(),
+                test_paths: spec.test_paths.clone(),
+            },
+            None => SchedulerAction::DispatchSpecAuthor { ticket_id },
+        }),
         TicketState::SpecReview => {
             spec_in(SpecState::Reviewing).map(|spec| SchedulerAction::DispatchVerifier {
                 ticket_id,

@@ -1,4 +1,4 @@
-//! The five embedded role prompts, O(N) turn prompt composition, and typed parsing of agent
+//! The four embedded role prompts, O(N) turn prompt composition, and typed parsing of agent
 //! replies. A reply arrives either as an MCP tool submission or as JSON in the turn's final
 //! text; both decode through [`parse_reply`] into the same typed structs, so mock turns and
 //! live CLIs drive identical handlers.
@@ -16,17 +16,15 @@ use swarm_core::types::{RoleId, VerifierLens};
 
 use crate::error::EngineError;
 
-pub const COORDINATOR_PROMPT: &str = include_str!("../../../packs/roles/coordinator.md");
-pub const SCOUT_PROMPT: &str = include_str!("../../../packs/roles/scout.md");
-pub const SPEC_AUTHOR_PROMPT: &str = include_str!("../../../packs/roles/spec-author.md");
-pub const BUILDER_PROMPT: &str = include_str!("../../../packs/roles/builder.md");
-pub const VERIFIER_PROMPT: &str = include_str!("../../../packs/roles/verifier.md");
+pub(crate) const COORDINATOR_PROMPT: &str = include_str!("../../../packs/roles/coordinator.md");
+pub(crate) const SPEC_AUTHOR_PROMPT: &str = include_str!("../../../packs/roles/spec-author.md");
+pub(crate) const BUILDER_PROMPT: &str = include_str!("../../../packs/roles/builder.md");
+pub(crate) const VERIFIER_PROMPT: &str = include_str!("../../../packs/roles/verifier.md");
 
 /// The embedded prompt of `role`.
-pub const fn role_prompt(role: RoleId) -> &'static str {
+pub(crate) const fn role_prompt(role: RoleId) -> &'static str {
     match role {
         RoleId::Coordinator => COORDINATOR_PROMPT,
-        RoleId::Scout => SCOUT_PROMPT,
         RoleId::SpecAuthor => SPEC_AUTHOR_PROMPT,
         RoleId::Builder => BUILDER_PROMPT,
         RoleId::Verifier => VERIFIER_PROMPT,
@@ -35,7 +33,7 @@ pub const fn role_prompt(role: RoleId) -> &'static str {
 
 /// Everything one turn prompt is built from.
 #[derive(Debug, Clone, Copy)]
-pub struct PromptInput<'a> {
+pub(crate) struct PromptInput<'a> {
     pub role: RoleId,
     pub lens: Option<VerifierLens>,
     /// `(path, body)` of the base-commit `.swarm/rules/*.md`.
@@ -49,7 +47,7 @@ pub struct PromptInput<'a> {
 }
 
 /// Role prompt, lens, project rules, jig hints, brief and reply contract, each appended once.
-pub fn compose_prompt(input: &PromptInput<'_>) -> String {
+pub(crate) fn compose_prompt(input: &PromptInput<'_>) -> String {
     let mut out = String::from(role_prompt(input.role));
     if let Some(lens) = input.lens {
         let _ = write!(
@@ -81,16 +79,16 @@ pub fn compose_prompt(input: &PromptInput<'_>) -> String {
     out
 }
 
-pub const SUBMIT_PLAN: &str = "submit_plan";
-pub const SUBMIT_SPEC: &str = "submit_spec";
-pub const SUBMIT_BUILD: &str = "submit_build";
-pub const SUBMIT_SPEC_VERDICT: &str = "submit_spec_verdict";
-pub const SUBMIT_DIFF_SIGNOFF: &str = "submit_diff_signoff";
-pub const SUBMIT_BLIND_FINDINGS: &str = "submit_blind_findings";
-pub const SUBMIT_AUDIT_VERDICTS: &str = "submit_audit_verdicts";
+pub(crate) const SUBMIT_PLAN: &str = "submit_plan";
+pub(crate) const SUBMIT_SPEC: &str = "submit_spec";
+pub(crate) const SUBMIT_BUILD: &str = "submit_build";
+pub(crate) const SUBMIT_SPEC_VERDICT: &str = "submit_spec_verdict";
+pub(crate) const SUBMIT_DIFF_SIGNOFF: &str = "submit_diff_signoff";
+pub(crate) const SUBMIT_BLIND_FINDINGS: &str = "submit_blind_findings";
+pub(crate) const SUBMIT_AUDIT_VERDICTS: &str = "submit_audit_verdicts";
 
 /// "Call `tool` or reply with only `example`".
-pub fn reply_contract(tool: &str, example: &str) -> String {
+pub(crate) fn reply_contract(tool: &str, example: &str) -> String {
     format!(
         "When you are done, call the MCP tool `{tool}` with the result, or end your reply with \
          ONLY this JSON object (no prose, no code fence):\n{example}"
@@ -99,7 +97,7 @@ pub fn reply_contract(tool: &str, example: &str) -> String {
 
 /// A ticket as written by `@coordinator`; progress fields are always reset by the scheduler.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct PlanTicket {
+pub(crate) struct PlanTicket {
     pub id: TicketId,
     pub title: String,
     pub goal: String,
@@ -109,7 +107,7 @@ pub struct PlanTicket {
 }
 
 impl PlanTicket {
-    pub fn into_ticket(self) -> Ticket {
+    pub(crate) fn into_ticket(self) -> Ticket {
         Ticket {
             id: self.id,
             title: self.title,
@@ -127,14 +125,14 @@ impl PlanTicket {
 
 /// `submit_plan`.
 #[derive(Debug, Clone, Deserialize)]
-pub struct PlanReply {
+pub(crate) struct PlanReply {
     pub tickets: Vec<PlanTicket>,
 }
 
 /// `@coordinator`'s answer to one exception.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
-pub enum ExceptionReply {
+pub(crate) enum ExceptionReply {
     RetryTicket { ticket_id: TicketId },
     CancelTicket { ticket_id: TicketId },
     AppendTickets { tickets: Vec<PlanTicket> },
@@ -144,7 +142,7 @@ pub enum ExceptionReply {
 
 /// `submit_spec`.
 #[derive(Debug, Clone, Deserialize)]
-pub struct SpecReply {
+pub(crate) struct SpecReply {
     pub test_paths: Vec<String>,
     #[serde(default)]
     pub non_goals: Vec<String>,
@@ -152,14 +150,14 @@ pub struct SpecReply {
 
 /// `submit_build`.
 #[derive(Debug, Clone, Default, Deserialize)]
-pub struct BuildReply {
+pub(crate) struct BuildReply {
     #[serde(default)]
     pub summary: String,
 }
 
 /// `submit_spec_verdict`: `"pass"` or `{"revise": "..."}` per axis.
 #[derive(Debug, Clone, Deserialize)]
-pub struct SpecVerdictReply {
+pub(crate) struct SpecVerdictReply {
     pub correctness: CriterionVerdict,
     pub simplicity: CriterionVerdict,
     pub scope_fit: CriterionVerdict,
@@ -167,22 +165,22 @@ pub struct SpecVerdictReply {
 
 /// `submit_diff_signoff`.
 #[derive(Debug, Clone, Deserialize)]
-pub struct DiffReviewReply {
+pub(crate) struct DiffReviewReply {
     pub approved: bool,
     #[serde(default)]
     pub summary: String,
 }
 
-/// `submit_blind_findings`.
+/// `submit_blind_findings`. `findings` is required: prose that happens to contain `{}` must
+/// never read as a clean pass.
 #[derive(Debug, Clone, Deserialize)]
-pub struct JudgeReply {
-    #[serde(default)]
+pub(crate) struct JudgeReply {
     pub findings: Vec<JudgeFindingInput>,
 }
 
 /// One `submit_audit_verdicts` entry.
 #[derive(Debug, Clone, Deserialize)]
-pub struct AuditItem {
+pub(crate) struct AuditItem {
     pub finding_id: u64,
     pub verdict: AuditVerdict,
     #[serde(default)]
@@ -191,51 +189,68 @@ pub struct AuditItem {
 
 /// `submit_audit_verdicts`.
 #[derive(Debug, Clone, Deserialize)]
-pub struct AuditReply {
+pub(crate) struct AuditReply {
     pub verdicts: Vec<AuditItem>,
 }
 
-/// Decodes a reply: the MCP `submission` when present, else the JSON object in `final_text`.
-pub fn parse_reply<T: DeserializeOwned>(
+/// Decodes a reply: the MCP `submission` when present, else the JSON object in `final_text`
+/// that matches `T`.
+pub(crate) fn parse_reply<T: DeserializeOwned>(
     submission: Option<&Value>,
     final_text: &str,
 ) -> Result<T, EngineError> {
-    let value = match submission {
-        Some(v) => v.clone(),
-        None => extract_json(final_text).ok_or_else(|| {
-            EngineError::InvalidInput(format!(
-                "agent reply has no JSON object: {}",
-                excerpt(final_text)
-            ))
-        })?,
-    };
-    serde_json::from_value(value).map_err(|e| {
+    let contract = |e: serde_json::Error| {
         EngineError::InvalidInput(format!("agent reply does not match the contract: {e}"))
-    })
+    };
+    if let Some(value) = submission {
+        return serde_json::from_value(value.clone()).map_err(contract);
+    }
+    match extract_json(final_text) {
+        Ok(parsed) => Ok(parsed),
+        Err(Some(err)) => Err(contract(err)),
+        Err(None) => Err(EngineError::InvalidInput(format!(
+            "agent reply has no JSON object: {}",
+            excerpt(final_text)
+        ))),
+    }
 }
 
-/// The JSON object in `text`: the whole text, a fenced block, or the last `{...}` span that
-/// parses (agents often put prose before the object).
-pub fn extract_json(text: &str) -> Option<Value> {
+/// The JSON object in `text` that deserializes as `T`: the whole text, a fenced block, else
+/// the last-starting `{...}` object that does (agents often wrap the object in prose, and
+/// prose may hold stray objects). `Err(Some(_))` carries why the last object did not match;
+/// `Err(None)` means there was no JSON object at all.
+pub(crate) fn extract_json<T: DeserializeOwned>(
+    text: &str,
+) -> Result<T, Option<serde_json::Error>> {
     let trimmed = text.trim();
-    if let Ok(v @ Value::Object(_)) = serde_json::from_str(trimmed) {
-        return Some(v);
-    }
     let unfenced = trimmed
         .rsplit_once("```")
         .and_then(|(head, _)| head.rsplit_once("```"))
         .map(|(_, body)| body.trim_start_matches("json").trim());
-    if let Some(Ok(v @ Value::Object(_))) = unfenced.map(serde_json::from_str) {
-        return Some(v);
+    let mut mismatch = None;
+    let mut matches = |value: Value| match serde_json::from_value::<T>(value) {
+        Ok(parsed) => Some(parsed),
+        Err(err) => {
+            mismatch.get_or_insert(err);
+            None
+        }
+    };
+    for whole in std::iter::once(trimmed).chain(unfenced) {
+        if let Ok(value @ Value::Object(_)) = serde_json::from_str(whole)
+            && let Some(parsed) = matches(value)
+        {
+            return Ok(parsed);
+        }
     }
-    let end = trimmed.rfind('}')?;
-    trimmed[..=end]
-        .match_indices('{')
-        .map(|(start, _)| &trimmed[start..=end])
-        .find_map(|candidate| match serde_json::from_str(candidate) {
-            Ok(v @ Value::Object(_)) => Some(v),
-            _ => None,
-        })
+    for (start, _) in trimmed.rmatch_indices('{') {
+        let mut values = serde_json::Deserializer::from_str(&trimmed[start..]).into_iter::<Value>();
+        if let Some(Ok(value @ Value::Object(_))) = values.next()
+            && let Some(parsed) = matches(value)
+        {
+            return Ok(parsed);
+        }
+    }
+    Err(mismatch)
 }
 
 fn excerpt(text: &str) -> String {
@@ -243,5 +258,83 @@ fn excerpt(text: &str) -> String {
     match t.char_indices().nth(200) {
         Some((idx, _)) => format!("{}...", &t[..idx]),
         None => t.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{
+        BuildReply, DiffReviewReply, ExceptionReply, JudgeReply, PromptInput, compose_prompt,
+        parse_reply,
+    };
+    use swarm_core::types::{RoleId, VerifierLens};
+
+    type R = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn prose_with_an_empty_object_is_never_a_clean_pass() {
+        for text in [
+            "Looks fine to me {}",
+            "I checked {} and everything else.",
+            "{}",
+            "```json\n{}\n```",
+            "No findings: {\"ok\": true}",
+        ] {
+            assert!(
+                parse_reply::<JudgeReply>(None, text).is_err(),
+                "{text:?} must not parse as zero findings"
+            );
+        }
+    }
+
+    #[test]
+    fn the_last_object_matching_the_contract_wins() -> R {
+        let text = "Plan: {\"findings\": [{\"severity\": \"P1\", \"file_path\": \"a.rs\", \
+                    \"summary\": \"old\"}]}\nFinal answer:\n{\"findings\": [{\"severity\": \
+                    \"P0\", \"file_path\": \"b.rs\", \"summary\": \"new\"}]} (see {} above)";
+        let parsed: JudgeReply = parse_reply(None, text)?;
+        assert_eq!(parsed.findings.len(), 1);
+        assert_eq!(parsed.findings[0].file_path, "b.rs");
+        let clean: JudgeReply = parse_reply(None, "Done.\n{\"findings\": []}")?;
+        assert_eq!(clean.findings.len(), 0);
+        let review: DiffReviewReply = parse_reply(
+            None,
+            "```json\n{\"approved\": false, \"summary\": \"no\"}\n```",
+        )?;
+        assert!(!review.approved);
+        let action: ExceptionReply = parse_reply(
+            Some(&json!({"action": "escalate", "reason": "stuck"})),
+            "ignored",
+        )?;
+        assert!(matches!(action, ExceptionReply::Escalate { .. }));
+        Ok(())
+    }
+
+    #[test]
+    fn errors_say_whether_json_was_missing_or_off_contract() {
+        let missing = parse_reply::<BuildReply>(None, "no json here").err();
+        assert!(missing.is_some_and(|e| e.to_string().contains("no JSON object")));
+        let off = parse_reply::<DiffReviewReply>(None, "{\"summary\": \"x\"}").err();
+        assert!(off.is_some_and(|e| e.to_string().contains("does not match the contract")));
+    }
+
+    #[test]
+    fn prompt_has_each_part_once() {
+        let rules = vec![("rules/style.md".to_owned(), "Rule-q7.".to_owned())];
+        let hints = vec!["Hint-q7.".to_owned(), "  ".to_owned()];
+        let prompt = compose_prompt(&PromptInput {
+            role: RoleId::Verifier,
+            lens: Some(VerifierLens::DiffReview),
+            rules: &rules,
+            jig_hints: &hints,
+            brief: "Brief-q7.",
+            contract: "Contract-q7.",
+        });
+        let lens = "acting through the `diff_review` lens";
+        for part in [lens, "Rule-q7.", "Hint-q7.", "Brief-q7.", "Contract-q7."] {
+            assert_eq!(prompt.matches(part).count(), 1, "{part}");
+        }
     }
 }
