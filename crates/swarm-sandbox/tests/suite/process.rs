@@ -1,0 +1,216 @@
+//! Executable resolution, `SandboxMode::Off` execution, input validation, and process-tree
+//! termination.
+
+use std::collections::BTreeMap;
+
+use swarm_core::types::SandboxMode;
+use swarm_sandbox::platform::{default_toolchain_cache_dirs, resolve_executable};
+use swarm_sandbox::{
+    ResolvedSandboxBackend, SandboxError, build_sandboxed_command, detect_backend,
+};
+
+use crate::support::{R, policy};
+
+#[test]
+fn resolve_executable_rejects_blank_nul_and_unknown_names() {
+    for bad in ["", "   ", "a\0b", "swarm-sandbox-no-such-tool-xyz"] {
+        assert_eq!(resolve_executable(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn cache_dirs_are_absolute_and_unique() {
+    let dirs = default_toolchain_cache_dirs();
+    assert!(dirs.iter().all(|d| d.is_absolute()), "{dirs:?}");
+    let mut sorted = dirs.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), dirs.len());
+}
+
+#[test]
+fn build_rejects_bad_program_cwd_and_missing_tools() -> R {
+    let tmp = tempfile::tempdir()?;
+    let env = BTreeMap::new();
+    for mode in [SandboxMode::Off, SandboxMode::Enforced] {
+        let p = policy(mode, &tmp.path().to_string_lossy(), false);
+        for bad in ["", "sh\0"] {
+            let res = build_sandboxed_command(&p, bad, &[], tmp.path(), &env);
+            assert!(
+                matches!(res, Err(SandboxError::InvalidPolicy(_))),
+                "{res:?}"
+            );
+        }
+        let gone = tmp.path().join("missing-dir");
+        let res = build_sandboxed_command(&p, "sh", &[], &gone, &env);
+        assert!(
+            matches!(res, Err(SandboxError::InvalidPolicy(_))),
+            "{res:?}"
+        );
+        let res = build_sandboxed_command(&p, "swarm-no-such-tool-xyz", &[], tmp.path(), &env);
+        assert!(
+            matches!(res, Err(SandboxError::ExecutableNotFound(_))),
+            "{res:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn enforced_never_silently_downgrades() -> R {
+    let tmp = tempfile::tempdir()?;
+    let p = policy(SandboxMode::Enforced, &tmp.path().to_string_lossy(), false);
+    let program = if cfg!(windows) { "cmd" } else { "sh" };
+    let res = build_sandboxed_command(&p, program, &[], tmp.path(), &BTreeMap::new());
+    match detect_backend() {
+        ResolvedSandboxBackend::Off => {
+            assert!(
+                matches!(res, Err(SandboxError::SandboxUnavailable(_))),
+                "{res:?}"
+            );
+        }
+        backend => assert_eq!(res?.backend, backend),
+    }
+    if cfg!(target_os = "macos") {
+        assert_eq!(detect_backend(), ResolvedSandboxBackend::MacOsSeatbelt);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+mod unix {
+    use std::path::Path;
+    use std::process::Stdio;
+
+    use swarm_sandbox::platform::login_shell_path;
+
+    use swarm_sandbox::ManagedChild;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    use super::*;
+    use crate::support::strs;
+
+    #[test]
+    fn login_path_finds_sh_and_drops_transient_dirs() -> R {
+        let path = login_shell_path();
+        assert!(
+            path.split(':').any(|e| e == "/usr/bin" || e == "/bin"),
+            "{path}"
+        );
+        assert!(
+            !path
+                .split(':')
+                .any(|e| e == "/tmp" || e.starts_with("/tmp/")),
+            "{path}"
+        );
+        let sh = resolve_executable("sh").ok_or("sh not found")?;
+        assert!(sh.is_absolute());
+        assert_eq!(resolve_executable(&sh.to_string_lossy()), Some(sh));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn off_mode_runs_in_cwd_with_extra_env() -> R {
+        let tmp = tempfile::tempdir()?;
+        let p = policy(SandboxMode::Off, "", false);
+        let env = BTreeMap::from([("SWARM_TEST_VAR".to_owned(), "hello world".to_owned())]);
+        let args = strs(&["-c", r#"printf '%s|%s' "$SWARM_TEST_VAR" "$(pwd -P)""#]);
+        let mut prepared = build_sandboxed_command(&p, "sh", &args, tmp.path(), &env)?;
+        assert_eq!(prepared.backend, ResolvedSandboxBackend::Off);
+        assert!(prepared.profile_guard.is_none());
+        let out = prepared.command.output().await?;
+        assert!(out.status.success(), "{out:?}");
+        let expected = format!(
+            "hello world|{}",
+            std::fs::canonicalize(tmp.path())?.display()
+        );
+        assert_eq!(String::from_utf8(out.stdout)?, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn relative_program_path_resolves_against_cwd() -> R {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let script = tmp.path().join("tool.sh");
+        std::fs::write(&script, "#!/bin/sh\nprintf ok\n")?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        let p = policy(SandboxMode::Off, "", false);
+        let mut prepared =
+            build_sandboxed_command(&p, "./tool.sh", &[], tmp.path(), &BTreeMap::new())?;
+        let out = prepared.command.output().await?;
+        assert_eq!(out.stdout, b"ok");
+        Ok(())
+    }
+
+    async fn spawn_with_grandchild(cmd_dir: &Path) -> R<(ManagedChild, u32)> {
+        let p = policy(SandboxMode::Off, "", false);
+        let args = strs(&["-c", "sleep 30 & echo $!; wait"]);
+        let mut prepared = build_sandboxed_command(&p, "sh", &args, cmd_dir, &BTreeMap::new())?;
+        prepared.command.stdout(Stdio::piped()).stdin(Stdio::null());
+        let mut child = ManagedChild::spawn(&mut prepared.command)?;
+        let stdout = child.child_mut().stdout.take().ok_or("no stdout")?;
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line).await?;
+        Ok((child, line.trim().parse()?))
+    }
+
+    async fn is_alive(pid: u32) -> R<bool> {
+        let status = tokio::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stderr(Stdio::null())
+            .status()
+            .await?;
+        Ok(status.success())
+    }
+
+    async fn wait_until_dead(pid: u32) -> R<bool> {
+        for _ in 0..100 {
+            if !is_alive(pid).await? {
+                return Ok(true);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        Ok(false)
+    }
+
+    #[tokio::test]
+    async fn terminate_kills_the_whole_process_tree() -> R {
+        let tmp = tempfile::tempdir()?;
+        let (mut child, grandchild) = spawn_with_grandchild(tmp.path()).await?;
+        assert!(is_alive(grandchild).await?);
+        child.terminate().await?;
+        assert!(child.id().is_none(), "child must be reaped");
+        assert!(
+            wait_until_dead(grandchild).await?,
+            "grandchild {grandchild} survived"
+        );
+        // Terminating an already-reaped child is a no-op.
+        child.terminate().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dropping_a_running_managed_child_kills_its_tree() -> R {
+        let tmp = tempfile::tempdir()?;
+        let (child, grandchild) = spawn_with_grandchild(tmp.path()).await?;
+        drop(child);
+        assert!(
+            wait_until_dead(grandchild).await?,
+            "grandchild {grandchild} survived"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn managed_child_reports_exit_status() -> R {
+        let mut cmd = swarm_sandbox::platform::command_with_path("sh");
+        cmd.args(["-c", "exit 3"]);
+        let mut child = ManagedChild::spawn(&mut cmd)?;
+        assert_eq!(child.wait().await?.code(), Some(3));
+        let mut missing = tokio::process::Command::new("/nonexistent-swarm/bin");
+        let res = ManagedChild::spawn(&mut missing);
+        assert!(matches!(res, Err(SandboxError::SpawnFailed(_))), "{res:?}");
+        Ok(())
+    }
+}

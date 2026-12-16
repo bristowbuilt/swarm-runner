@@ -1,0 +1,183 @@
+//! Live kernel-enforced tests: real `sandbox-exec` on macOS (always), real `bwrap` on Linux
+//! (skipped when `bwrap --ro-bind / / /bin/true` fails, e.g. no user namespaces).
+//!
+//! Scenes live under `CARGO_TARGET_TMPDIR`, outside every temp root the sandbox allows.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+
+use swarm_core::types::{SandboxMode, SandboxPolicy};
+use swarm_sandbox::{ResolvedSandboxBackend, build_sandboxed_command, detect_backend};
+use tempfile::TempDir;
+
+use crate::support::{R, path_str, policy, strs};
+
+fn usable() -> bool {
+    if cfg!(target_os = "macos") {
+        return true;
+    }
+    let ok = std::process::Command::new("bwrap")
+        .args(["--ro-bind", "/", "/", "/bin/true"])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !ok {
+        eprintln!("skipping live bwrap test: bwrap unusable on this host");
+    }
+    ok
+}
+
+struct Scene {
+    _guard: TempDir,
+    base: PathBuf,
+    wt: PathBuf,
+}
+
+impl Scene {
+    fn new() -> R<Self> {
+        let guard = tempfile::Builder::new()
+            .prefix("swarm-sbx-")
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+        let base = std::fs::canonicalize(guard.path())?;
+        let wt = base.join("wt");
+        std::fs::create_dir_all(&wt)?;
+        std::fs::create_dir_all(base.join("outside"))?;
+        std::fs::write(wt.join("allowed.txt"), "allowed")?;
+        Ok(Self {
+            _guard: guard,
+            base,
+            wt,
+        })
+    }
+
+    fn policy(&self, read_only: bool) -> R<SandboxPolicy> {
+        Ok(policy(
+            SandboxMode::Enforced,
+            &path_str(&self.wt)?,
+            read_only,
+        ))
+    }
+}
+
+async fn sh(p: &SandboxPolicy, cwd: &Path, script: &str) -> R<Output> {
+    let args = strs(&["-c", script]);
+    let mut prepared = build_sandboxed_command(p, "/bin/sh", &args, cwd, &BTreeMap::new())?;
+    assert_ne!(prepared.backend, ResolvedSandboxBackend::Off);
+    assert_eq!(prepared.backend, detect_backend());
+    Ok(prepared.command.output().await?)
+}
+
+#[tokio::test]
+async fn worktree_is_writable_but_siblings_are_not() -> R {
+    if !usable() {
+        return Ok(());
+    }
+    let s = Scene::new()?;
+    let p = s.policy(false)?;
+    let ok = sh(&p, &s.wt, "printf hi > new.txt && cat new.txt allowed.txt").await?;
+    assert!(ok.status.success(), "{ok:?}");
+    assert_eq!(ok.stdout, b"hiallowed");
+
+    let bad = sh(&p, &s.wt, "printf x > ../outside/escape.txt").await?;
+    assert!(
+        !bad.status.success(),
+        "write outside worktree succeeded: {bad:?}"
+    );
+    assert!(!s.base.join("outside/escape.txt").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn read_only_blocks_writes_inside_the_worktree() -> R {
+    if !usable() {
+        return Ok(());
+    }
+    let s = Scene::new()?;
+    let p = s.policy(true)?;
+    let read = sh(&p, &s.wt, "cat allowed.txt").await?;
+    assert!(read.status.success(), "{read:?}");
+    assert_eq!(read.stdout, b"allowed");
+    for script in ["printf x > new.txt", "mkdir newdir", "rm allowed.txt"] {
+        let out = sh(&p, &s.wt, script).await?;
+        assert!(
+            !out.status.success(),
+            "{script} succeeded read-only: {out:?}"
+        );
+    }
+    assert!(!s.wt.join("new.txt").exists() && !s.wt.join("newdir").exists());
+    assert!(s.wt.join("allowed.txt").exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn denied_read_paths_are_unreadable_and_unwritable() -> R {
+    if !usable() {
+        return Ok(());
+    }
+    let s = Scene::new()?;
+    let git = s.wt.join(".git");
+    let run_dir = s.base.join("run-dir");
+    std::fs::create_dir_all(&git)?;
+    std::fs::create_dir_all(&run_dir)?;
+    std::fs::write(git.join("config"), "git-secret")?;
+    std::fs::write(run_dir.join("verdicts.json"), "run-secret")?;
+    // A denied path under the system temp root, which is otherwise writable.
+    let tmp = tempfile::tempdir()?;
+    std::fs::write(tmp.path().join("token.txt"), "tmp-secret")?;
+
+    let mut p = s.policy(false)?;
+    p.denied_read_paths = vec![path_str(&git)?, path_str(&run_dir)?, path_str(tmp.path())?];
+    let probes = [
+        format!("cat '{}'", git.join("config").display()),
+        "cat .git/config".to_owned(),
+        // Linux masks dirs with an empty tmpfs: listable, but nothing leaks.
+        "ls .git | grep -q config".to_owned(),
+        format!("cat '{}'", run_dir.join("verdicts.json").display()),
+        format!("cat '{}'", tmp.path().join("token.txt").display()),
+        format!("printf x > '{}'", tmp.path().join("planted.txt").display()),
+        "printf x > .git/HEAD".to_owned(),
+    ];
+    for probe in &probes {
+        let out = sh(&p, &s.wt, probe).await?;
+        assert!(!out.status.success(), "{probe} succeeded: {out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(!stdout.contains("secret"), "{probe} leaked: {stdout}");
+    }
+    assert!(!tmp.path().join("planted.txt").exists());
+    assert!(!git.join("HEAD").exists());
+    let ok = sh(&p, &s.wt, "cat allowed.txt").await?;
+    assert!(ok.status.success(), "allowed read broke: {ok:?}");
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn profile_is_removed_on_drop_and_profiles_dir_is_sandbox_proof() -> R {
+    let s = Scene::new()?;
+    let p = s.policy(false)?;
+    let prepared = build_sandboxed_command(&p, "/bin/sh", &[], &s.wt, &BTreeMap::new())?;
+    let profile = prepared
+        .profile_guard
+        .as_ref()
+        .ok_or("no guard")?
+        .path()
+        .to_path_buf();
+    assert!(profile.is_file());
+    drop(prepared);
+    assert!(!profile.exists(), "profile not cleaned up");
+
+    let dir = profile.parent().ok_or("no parent")?;
+    let evil = dir.join("evil.sb");
+    let out = sh(
+        &p,
+        &s.wt,
+        &format!("printf '(allow default)' > '{}'", evil.display()),
+    )
+    .await?;
+    assert!(
+        !out.status.success(),
+        "sandbox wrote into profile dir: {out:?}"
+    );
+    assert!(!evil.exists());
+    Ok(())
+}
