@@ -3,12 +3,11 @@
 use std::path::Path;
 
 use rusqlite::{Connection, Row, params};
-use swarm_core::config::ConfigLayer;
 use swarm_core::ids::{RepoId, RunId};
 use swarm_core::scheduler::RunState;
 use swarm_core::types::UsageMetrics;
 
-use crate::codec::{Cols, enc, int, json, query_all, query_opt, real};
+use crate::codec::{Cols, enc, int, query_all, query_opt, real};
 use crate::db::{DEFAULT_READ_POOL_SIZE, Db};
 use crate::error::StoreError;
 use crate::migrations::HUB_MIGRATIONS;
@@ -20,11 +19,10 @@ pub struct HubStore {
     pub(crate) db: Db,
 }
 
-const REPO_COLS: &str =
-    "id, name, path, default_base_branch, github_enabled, config_overrides_json, created_at";
+const REPO_COLS: &str = "id, name, path, default_base_branch, github_enabled, created_at";
 const RUN_COLS: &str = "id, repo_id, title, goal, rigour, state, base_branch, base_sha, \
     run_branch, run_root_path, max_cost_usd, max_turns_per_worker, total_input_tokens, \
-    total_output_tokens, total_cost_usd, created_at, updated_at, finished_at";
+    total_output_tokens, total_cost_usd, created_at, updated_at, finished_at, applied_at";
 
 impl HubStore {
     /// Opens (creating parent dirs and the file if needed) and migrates `hub.db`.
@@ -46,14 +44,13 @@ impl HubStore {
         self.db
             .write(move |conn| {
                 conn.execute(
-                    &format!("INSERT INTO repos ({REPO_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"),
+                    &format!("INSERT INTO repos ({REPO_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6)"),
                     params![
                         repo.id.as_str(),
                         repo.name,
                         repo.path,
                         repo.default_base_branch,
                         repo.github_enabled,
-                        json(&repo.config_overrides)?,
                         repo.created_at_utc,
                     ],
                 )?;
@@ -96,16 +93,13 @@ impl HubStore {
         id: &RepoId,
         default_base_branch: &str,
         github_enabled: bool,
-        config_overrides: &ConfigLayer,
     ) -> Result<(), StoreError> {
         let (id, branch) = (id.as_str().to_owned(), default_base_branch.to_owned());
-        let overrides = json(config_overrides)?;
         self.db
             .write(move |conn| {
                 let changed = conn.execute(
-                    "UPDATE repos SET default_base_branch = ?2, github_enabled = ?3, \
-                     config_overrides_json = ?4 WHERE id = ?1",
-                    params![id, branch, github_enabled, overrides],
+                    "UPDATE repos SET default_base_branch = ?2, github_enabled = ?3 WHERE id = ?1",
+                    params![id, branch, github_enabled],
                 )?;
                 expect_one(changed, "repo", id)
             })
@@ -198,6 +192,24 @@ impl HubStore {
             .await
     }
 
+    /// Stamps `applied_at` once the run branch has landed on the repo's base branch.
+    pub async fn mark_run_applied(
+        &self,
+        id: &RunId,
+        applied_at_utc: &str,
+    ) -> Result<(), StoreError> {
+        let (id, applied) = (id.as_str().to_owned(), applied_at_utc.to_owned());
+        self.db
+            .write(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE runs SET applied_at = ?2, updated_at = ?2 WHERE id = ?1",
+                    params![id, applied],
+                )?;
+                expect_one(changed, "run", id)
+            })
+            .await
+    }
+
     pub async fn update_run_budget(
         &self,
         id: &RunId,
@@ -240,7 +252,7 @@ fn insert_run(conn: &Connection, run: &HubRunEntry) -> Result<(), StoreError> {
     conn.execute(
         &format!(
             "INSERT INTO runs ({RUN_COLS}) VALUES \
-             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)"
+             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)"
         ),
         params![
             run.id.as_str(),
@@ -261,6 +273,7 @@ fn insert_run(conn: &Connection, run: &HubRunEntry) -> Result<(), StoreError> {
             run.created_at_utc,
             run.updated_at_utc,
             run.finished_at_utc,
+            run.applied_at_utc,
         ],
     )?;
     Ok(())
@@ -274,7 +287,6 @@ fn repo_from_row(row: &Row<'_>) -> Result<HubRepoEntry, StoreError> {
         path: c.text("path")?,
         default_base_branch: c.text("default_base_branch")?,
         github_enabled: c.bool("github_enabled")?,
-        config_overrides: c.json("config_overrides_json")?,
         created_at_utc: c.text("created_at")?,
     })
 }
@@ -300,5 +312,6 @@ fn run_from_row(row: &Row<'_>) -> Result<HubRunEntry, StoreError> {
         created_at_utc: c.text("created_at")?,
         updated_at_utc: c.text("updated_at")?,
         finished_at_utc: c.opt_text("finished_at")?,
+        applied_at_utc: c.opt_text("applied_at")?,
     })
 }

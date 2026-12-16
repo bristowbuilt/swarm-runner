@@ -3,8 +3,7 @@
 use std::time::Duration;
 
 use swarm_core::ports::{DriverKind, TurnStatus};
-use swarm_core::types::{ModelFamily, UsageMetrics};
-use swarm_drivers::providers::{discover_provider, discover_providers};
+use swarm_core::types::UsageMetrics;
 use swarm_drivers::recovery::{
     FailureClass, RecoveryDecision, RecoveryPolicy, classify_turn_failure, looks_like_quota_error,
     looks_like_rate_limit,
@@ -57,12 +56,18 @@ fn failures_classify_by_status_error_and_text() {
         classify_turn_failure(&spawn),
         Some(FailureClass::SpawnFailure)
     );
+    let interrupted = |status| {
+        failed("").map(|mut o| {
+            o.status = status;
+            o
+        })
+    };
     assert_eq!(
-        classify_turn_failure(&Err(DriverError::Timeout { duration_ms: 1 })),
+        classify_turn_failure(&interrupted(TurnStatus::TimedOut)),
         Some(FailureClass::TimedOut)
     );
     assert_eq!(
-        classify_turn_failure(&Err(DriverError::Cancelled)),
+        classify_turn_failure(&interrupted(TurnStatus::Cancelled)),
         Some(FailureClass::Cancelled)
     );
 }
@@ -117,19 +122,18 @@ fn throttle_heuristics_ignore_incidental_numbers() {
 
 #[cfg(unix)]
 #[test]
-fn provider_probe_reports_version_family_and_failures() -> R {
+fn provider_probe_reports_version_and_failures() -> R {
+    use swarm_drivers::providers::{discover_provider, discover_providers};
     let scene = Scene::new()?;
     let ok = scene.script("claude", "echo 'fake-claude 1.2.3'\necho extra\n")?;
     let health = discover_provider(DriverKind::ClaudeCli, Some(&ok));
     assert!(health.available, "{health:?}");
     assert_eq!(health.version.as_deref(), Some("fake-claude 1.2.3"));
-    assert_eq!(health.family, ModelFamily::Claude);
     assert!(health.path.is_some());
 
     let broken = scene.script("codex", "exit 2\n")?;
     let health = discover_provider(DriverKind::CodexCli, Some(&broken));
     assert!(!health.available);
-    assert_eq!(health.family, ModelFamily::OpenAi);
     assert!(health.detail.contains("exited"), "{health:?}");
 
     let missing = discover_provider(DriverKind::PiRpc, Some("/nonexistent/pi"));
@@ -146,10 +150,6 @@ fn provider_probe_reports_version_family_and_failures() -> R {
             DriverKind::PiRpc,
             DriverKind::Acp
         ]
-    );
-    assert_eq!(
-        all.last().map(|h| h.family.clone()),
-        Some(ModelFamily::Gemini)
     );
     Ok(())
 }

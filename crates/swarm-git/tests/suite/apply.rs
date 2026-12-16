@@ -1,7 +1,5 @@
 //! Landing `swarm/<run-id>` onto the owner's checkout.
 
-use std::collections::BTreeSet;
-
 use swarm_git::{ApplyOutcome, GitError, MergePrep, apply_run_branch};
 
 use crate::common::{Fixture, Res, TestResult, commit_all, head, sh_git, ticket_commit, write};
@@ -14,7 +12,7 @@ async fn finished_run(fx: &Fixture) -> Res<swarm_git::RunWorkspaces> {
     let MergePrep::Ready(m) = ws.prepare_speculative_merge(&t1).await? else {
         return Err("conflict".into());
     };
-    m.commit(&BTreeSet::new(), &[]).await?;
+    m.commit(&[], &[]).await?;
     Ok(ws)
 }
 
@@ -25,12 +23,12 @@ async fn refuses_modified_and_untracked_owner_files() -> TestResult {
     let base = head(&fx.repo)?;
 
     write(&fx.repo, "src/lib.rs", "owner edit\n")?;
-    let err = apply_run_branch(&fx.repo, ws.run_branch(), None).await;
+    let err = apply_run_branch(&fx.repo, ws.run_branch(), None, None).await;
     assert!(matches!(err, Err(GitError::DirtyWorktree(_))), "{err:?}");
     sh_git(&fx.repo, &["checkout", "--", "src/lib.rs"])?;
 
     write(&fx.repo, "scratch.txt", "untracked\n")?;
-    let err = apply_run_branch(&fx.repo, ws.run_branch(), None).await;
+    let err = apply_run_branch(&fx.repo, ws.run_branch(), None, None).await;
     assert!(matches!(err, Err(GitError::DirtyWorktree(_))), "{err:?}");
     assert_eq!(head(&fx.repo)?, base);
     assert_eq!(
@@ -41,9 +39,9 @@ async fn refuses_modified_and_untracked_owner_files() -> TestResult {
     // Ignored files are not the owner's work-in-progress and do not block.
     std::fs::remove_file(fx.repo.join("scratch.txt"))?;
     write(&fx.repo, "target/debug/out", "x")?;
-    let err = apply_run_branch(&fx.repo, ws.run_branch(), Some("other")).await;
+    let err = apply_run_branch(&fx.repo, ws.run_branch(), Some("other"), None).await;
     assert!(matches!(err, Err(GitError::InvalidRef(_))), "{err:?}");
-    apply_run_branch(&fx.repo, ws.run_branch(), Some("main")).await?;
+    apply_run_branch(&fx.repo, ws.run_branch(), Some("main"), None).await?;
     Ok(())
 }
 
@@ -53,7 +51,7 @@ async fn clean_fast_forward_apply() -> TestResult {
     let ws = finished_run(&fx).await?;
     let run_head = sh_git(&fx.repo, &["rev-parse", ws.run_branch()])?;
 
-    let out = apply_run_branch(&fx.repo, ws.run_branch(), None).await?;
+    let out = apply_run_branch(&fx.repo, ws.run_branch(), None, None).await?;
     let ApplyOutcome::FastForwarded {
         target_branch,
         head_sha,
@@ -68,7 +66,7 @@ async fn clean_fast_forward_apply() -> TestResult {
     assert!(swarm_git::tree::is_clean_worktree(&fx.repo).await?);
 
     // Applying again is a no-op.
-    let again = apply_run_branch(&fx.repo, ws.run_branch(), None).await?;
+    let again = apply_run_branch(&fx.repo, ws.run_branch(), None, None).await?;
     assert_eq!(serde_json::to_value(&again)?["kind"], "fast_forwarded");
     Ok(())
 }
@@ -81,7 +79,7 @@ async fn diverged_owner_branch_merges_or_rolls_back() -> TestResult {
     let owner = commit_all(&fx.repo, "owner work")?;
 
     let ApplyOutcome::Merged { head_sha, .. } =
-        apply_run_branch(&fx.repo, ws.run_branch(), None).await?
+        apply_run_branch(&fx.repo, ws.run_branch(), None, None).await?
     else {
         return Err("expected merge".into());
     };
@@ -94,9 +92,28 @@ async fn diverged_owner_branch_merges_or_rolls_back() -> TestResult {
     sh_git(&fx.repo, &["reset", "-q", "--hard", owner.as_str()])?;
     write(&fx.repo, "src/feature.rs", "owner version\n")?;
     let conflicted = commit_all(&fx.repo, "owner feature")?;
-    let err = apply_run_branch(&fx.repo, ws.run_branch(), None).await;
+    let err = apply_run_branch(&fx.repo, ws.run_branch(), None, None).await;
     assert!(matches!(err, Err(GitError::Conflict(_))), "{err:?}");
     assert_eq!(head(&fx.repo)?, conflicted);
     assert!(swarm_git::tree::is_clean_worktree(&fx.repo).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn moved_head_fails_without_rewinding_owner_commits() -> TestResult {
+    let fx = Fixture::new()?;
+    let ws = finished_run(&fx).await?;
+    let reviewed = head(&fx.repo)?;
+    write(&fx.repo, "README.md", "owner\n")?;
+    let owner = commit_all(&fx.repo, "owner after review")?;
+    let err = apply_run_branch(&fx.repo, ws.run_branch(), None, Some(&reviewed)).await;
+    assert!(matches!(err, Err(GitError::InvalidRef(_))), "{err:?}");
+    assert_eq!(head(&fx.repo)?, owner, "owner commit is never reset away");
+    let ApplyOutcome::Merged { head_sha, .. } =
+        apply_run_branch(&fx.repo, ws.run_branch(), None, Some(&owner)).await?
+    else {
+        return Err("expected merge".into());
+    };
+    assert_eq!(head(&fx.repo)?, head_sha, "reported head is the real HEAD");
     Ok(())
 }

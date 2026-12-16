@@ -2,7 +2,6 @@
 //! worktree while the run's merge lock is held; only [`SpeculativeMerge::commit`] advances
 //! `run-root`.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -13,9 +12,9 @@ use tokio::sync::OwnedMutexGuard;
 use crate::cmd::{SWARM_IDENTITY, git, git_env, git_output};
 use crate::error::GitError;
 use crate::tree::{
-    changed_files_between, commits_in_range, compute_code_tree_oid, hash_spec_files, is_ancestor,
-    rev_parse, rev_parse_head,
+    changed_files_between, compute_code_tree_oid, hash_spec_files, is_ancestor, rev_parse,
 };
+use crate::trusted::WorktreeGit;
 use crate::workspaces::{RunWorkspaces, add_detached_worktree, remove_worktree};
 
 /// Result of [`RunWorkspaces::prepare_speculative_merge`].
@@ -23,7 +22,7 @@ use crate::workspaces::{RunWorkspaces, add_detached_worktree, remove_worktree};
 pub enum MergePrep {
     /// A candidate is checked out in `merge-tmp`; the run's merge lock is held until it is
     /// committed, aborted or dropped.
-    Ready(SpeculativeMerge),
+    Ready(Box<SpeculativeMerge>),
     /// The 3-way merge conflicts (git's report); nothing was changed and the lock is released.
     Conflict(String),
 }
@@ -59,8 +58,7 @@ pub(crate) async fn merge_commit(
         _ => return Err(crate::cmd::failure(&args, &out)),
     }
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let tree = TreeOid::parse(stdout.lines().next().unwrap_or_default().trim())
-        .map_err(|e| GitError::InvalidRef(e.to_string()))?;
+    let tree = parse_tree(&stdout)?;
     let mut args = vec!["commit-tree"];
     if as_swarm {
         args.push("--no-gpg-sign");
@@ -81,6 +79,67 @@ pub(crate) async fn merge_commit(
         .map_err(|e| GitError::InvalidRef(e.to_string()))
 }
 
+fn parse_tree(merge_tree_stdout: &str) -> Result<TreeOid, GitError> {
+    let first = merge_tree_stdout.lines().next().unwrap_or_default();
+    TreeOid::parse(first.trim()).map_err(|e| GitError::InvalidRef(e.to_string()))
+}
+
+/// Commits in `head ^base ^reviewed...` (merges included), minus mechanical two-parent merges
+/// whose tree is exactly `merge-tree` of their parents: those introduce nothing to review. A
+/// hand-made merge that also changes code is counted, and so is every commit it brings in
+/// that no reviewed head covers.
+async fn count_unreviewed(
+    repo: &Path,
+    base: &CommitSha,
+    head: &CommitSha,
+    reviewed_heads: &[CommitSha],
+) -> Result<usize, GitError> {
+    let excluded: Vec<String> = std::iter::once(base)
+        .chain(reviewed_heads)
+        .map(|c| format!("^{c}"))
+        .collect();
+    let mut args = vec!["rev-list", "--parents", head.as_str()];
+    args.extend(excluded.iter().map(String::as_str));
+    let listing = git(repo, &args).await?;
+    let mut count = 0;
+    for line in listing.lines() {
+        let shas: Vec<&str> = line.split_whitespace().collect();
+        let mechanical = match shas.as_slice() {
+            [commit, first, second] => is_mechanical_merge(repo, commit, first, second).await?,
+            _ => false,
+        };
+        if !mechanical {
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+async fn is_mechanical_merge(
+    repo: &Path,
+    commit: &str,
+    first: &str,
+    second: &str,
+) -> Result<bool, GitError> {
+    let out = git_output(
+        repo,
+        &["merge-tree", "--write-tree", first, second],
+        &[],
+        false,
+    )
+    .await?;
+    if !out.status.success() {
+        return Ok(false);
+    }
+    let merged = parse_tree(&String::from_utf8_lossy(&out.stdout))?;
+    let actual = git(
+        repo,
+        &["rev-parse", "--verify", &format!("{commit}^{{tree}}")],
+    )
+    .await?;
+    Ok(actual.trim() == merged.as_str())
+}
+
 impl RunWorkspaces {
     /// Prepares `ticket_head` for merging onto `run-root` without moving `run-root`.
     ///
@@ -99,7 +158,7 @@ impl RunWorkspaces {
         // A previous candidate dropped without cleanup leaves only its directory behind.
         remove_worktree(&self.repo_path, &merge_tmp).await?;
         let ticket_head = rev_parse(&self.repo_path, ticket_head.as_str()).await?;
-        let run_head = rev_parse_head(&self.run_root).await?;
+        let run_head = self.run_head().await?;
 
         let (candidate, ff) = if is_ancestor(&self.repo_path, &run_head, &ticket_head).await? {
             (ticket_head, true)
@@ -114,10 +173,11 @@ impl RunWorkspaces {
         };
         let tree = compute_code_tree_oid(&self.repo_path, candidate.as_str()).await?;
         add_detached_worktree(&self.repo_path, &merge_tmp, &candidate).await?;
-        Ok(MergePrep::Ready(SpeculativeMerge {
+        Ok(MergePrep::Ready(Box::new(SpeculativeMerge {
             _guard: guard,
             repo_path: self.repo_path.clone(),
             run_root: self.run_root.clone(),
+            run_ref: format!("refs/heads/{}", self.run_branch),
             base_sha: self.base_sha.clone(),
             merge_tmp,
             expected_run_head: run_head,
@@ -125,7 +185,7 @@ impl RunWorkspaces {
             tree,
             ff,
             armed: true,
-        }))
+        })))
     }
 }
 
@@ -138,6 +198,7 @@ pub struct SpeculativeMerge {
     _guard: OwnedMutexGuard<()>,
     repo_path: PathBuf,
     run_root: PathBuf,
+    run_ref: String,
     base_sha: CommitSha,
     merge_tmp: PathBuf,
     expected_run_head: CommitSha,
@@ -167,16 +228,17 @@ impl SpeculativeMerge {
 
     /// Fast-forwards `run-root` (`swarm/<run-id>`) to the candidate and reports its new state.
     ///
-    /// `unreviewed_commits` counts the non-merge commits in `base_sha..new_head` whose SHA is not
-    /// in `reviewed_commits`. Merge commits are excluded because `swarm-git` only ever creates
-    /// conflict-free mechanical merges of commits that are themselves counted.
-    /// `spec_file_hashes` covers every path in `locked_spec_paths` that exists on the new head.
+    /// `unreviewed_commits` counts the commits of `base_sha..new_head` that are not ancestors
+    /// of (or equal to) any of `reviewed_heads` (the approved ticket tips, which cover their
+    /// spec and revision commits), merge commits included; only mechanical merges that add
+    /// nothing beyond their parents are skipped. `spec_file_hashes` covers every path in
+    /// `locked_spec_paths` that exists on the new head.
     pub async fn commit(
         mut self,
-        reviewed_commits: &BTreeSet<CommitSha>,
+        reviewed_heads: &[CommitSha],
         locked_spec_paths: &[String],
     ) -> Result<MergeOutcome, GitError> {
-        let head = rev_parse_head(&self.run_root).await?;
+        let head = rev_parse(&self.repo_path, &self.run_ref).await?;
         if head != self.expected_run_head {
             self.cleanup().await?;
             return Err(GitError::InvalidRef(format!(
@@ -194,28 +256,26 @@ impl SpeculativeMerge {
             "--no-edit",
             self.candidate.as_str(),
         ];
-        let merged = git(&self.run_root, &args).await;
+        let merged = match WorktreeGit::resolve(&self.repo_path, &self.run_root).await {
+            Ok(wt) => wt.run(&args, &[]).await.map(drop),
+            Err(err) => Err(err),
+        };
         self.cleanup().await?;
         merged?;
-        let new_head = rev_parse_head(&self.run_root).await?;
+        let new_head = rev_parse(&self.repo_path, &self.run_ref).await?;
         if new_head != self.candidate {
             return Err(GitError::InvalidRef(format!(
                 "run-root is at {new_head}, expected {}",
                 self.candidate
             )));
         }
+        let repo = &self.repo_path;
+        let unreviewed = count_unreviewed(repo, &self.base_sha, &new_head, reviewed_heads).await?;
         let (base, head) = (self.base_sha.as_str(), new_head.as_str());
-        let unreviewed = commits_in_range(&self.run_root, base, head, true)
-            .await?
-            .iter()
-            .filter(|c| !reviewed_commits.contains(*c))
-            .count();
         let state = RunRootState {
             unreviewed_commits: u32::try_from(unreviewed).unwrap_or(u32::MAX),
-            changed_file_count: changed_files_between(&self.run_root, base, head)
-                .await?
-                .len(),
-            spec_file_hashes: hash_spec_files(&self.run_root, head, locked_spec_paths).await?,
+            changed_file_count: changed_files_between(repo, base, head).await?.len(),
+            spec_file_hashes: hash_spec_files(repo, head, locked_spec_paths).await?,
             code_tree_oid: self.tree.clone(),
             run_root_head: new_head,
         };

@@ -9,13 +9,15 @@ use std::time::Duration;
 use swarm_core::gates::ProofKind;
 use swarm_core::ids::CommitSha;
 use swarm_core::ports::CheckOutcome;
-use swarm_core::spec::SpecRecord;
+use swarm_core::spec::{RedTestEvidence, SpecRecord};
 
 use crate::cache::{BuildJobLimiter, CheckCache, CheckCacheKey};
 use crate::error::CheckError;
 use crate::jigs::{JigMode, JigRegistry};
 use crate::project_check::{CheckContext, ProjectCheckRegistry};
-use crate::spec_runner::{integrity_failure, run_spec_command, verify_spec_integrity};
+use crate::spec_runner::{
+    integrity_failure, red_test_evidence, run_spec_command, verify_spec_integrity,
+};
 
 /// Default per-command limit: a deadlocked test must not hold a build slot forever.
 pub const DEFAULT_CHECK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -96,14 +98,38 @@ impl CheckRunner {
             .await
     }
 
+    /// The mechanical red-test + anti-hollow check of `spec` in `ctx.worktree_path`: runs
+    /// `test_command` under one build-job slot and `ctx.sandbox` (never cached: the evidence
+    /// is about this exact checkout).
+    pub async fn verify_red_test(
+        &self,
+        ctx: &CheckContext,
+        spec: &SpecRecord,
+        test_command: &[String],
+    ) -> Result<RedTestEvidence, CheckError> {
+        let ctx = self.resolve(ctx);
+        let _slot = self.limiter.acquire().await?;
+        red_test_evidence(
+            &ctx.worktree_path,
+            spec,
+            test_command,
+            &ctx.sandbox,
+            ctx.timeout,
+        )
+        .await
+    }
+
     /// Locked spec tests: integrity is verified live on every call (never cached), then
-    /// `test_command` runs (cached per code tree and command) under `ctx.sandbox`.
+    /// `test_command` runs (cached per code tree and command) under `ctx.sandbox`. A run that
+    /// reports fewer than `expected_min_tests` tests (e.g. the sum of the locked specs'
+    /// red-test `total_tests`) fails.
     pub async fn run_spec_tests(
         &self,
         ctx: &CheckContext,
         specs: &[SpecRecord],
         current_hashes: &BTreeMap<String, String>,
         test_command: &[String],
+        expected_min_tests: usize,
     ) -> Result<CheckOutcome, CheckError> {
         if let Err(violation) = verify_spec_integrity(specs, current_hashes) {
             return Ok(integrity_failure(
@@ -120,7 +146,10 @@ impl CheckRunner {
         let key = Self::key(
             &ctx,
             ProofKind::SpecTests,
-            format!("cmd={test_command:?};specs={}", ids.join(",")),
+            format!(
+                "cmd={test_command:?};specs={};min={expected_min_tests}",
+                ids.join(",")
+            ),
         );
         let run = || async {
             let _slot = self.limiter.acquire().await?;
@@ -129,7 +158,8 @@ impl CheckRunner {
                 &ctx.commit_sha,
                 &ctx.code_tree_oid,
                 test_command,
-                ctx.sandbox.as_ref(),
+                expected_min_tests,
+                &ctx.sandbox,
                 ctx.timeout,
             )
             .await

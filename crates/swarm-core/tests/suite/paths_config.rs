@@ -281,6 +281,45 @@ fn untrusted_repo_layer_cannot_weaken_sandbox_or_set_driver_commands() -> R {
 }
 
 #[test]
+fn untrusted_repo_layer_may_only_tighten_rigour_and_caps() -> R {
+    let base = EffectiveConfig::default();
+    let global: ConfigLayer = toml::from_str(
+        "[project]\nrigour = \"formal\"\n[budget]\nmax_cost_usd = 10.0\nmax_turns_per_worker = 20\n",
+    )?;
+    for loosen in [
+        "[project]\nrigour = \"standard\"\n",
+        "[budget]\nmax_cost_usd = 10.5\n",
+        "[budget]\nmax_turns_per_worker = 21\n",
+        "[budget]\nmax_concurrent_agent_turns = 9\n",
+        "[budget]\nmax_concurrent_build_jobs = 5\n",
+        "[ratchet]\nmax_file_lines = 501\n",
+    ] {
+        let layer: ConfigLayer = toml::from_str(loosen)?;
+        assert!(
+            matches!(
+                merge_config_layers(&base, &global, &layer),
+                Err(CoreError::InvalidConfig(_))
+            ),
+            "repo {loosen:?} must be rejected"
+        );
+        merge_config_layers(&base, &layer, &ConfigLayer::default())?;
+    }
+    let tighten: ConfigLayer = toml::from_str(
+        "[project]\nrigour = \"formal\"\njigs = [\"rust\"]\n[budget]\nmax_cost_usd = 2.0\nmax_turns_per_worker = 5\nmax_concurrent_agent_turns = 2\nmax_concurrent_build_jobs = 1\n[ratchet]\nmax_file_lines = 300\nexclude_dirs = [\"gen\"]\n",
+    )?;
+    let merged = merge_config_layers(&base, &global, &tighten)?;
+    assert_eq!(merged.rigour, Rigour::Formal);
+    assert_eq!(merged.budget.max_cost_usd, Some(2.0));
+    assert_eq!(merged.budget.max_concurrent_build_jobs, 1);
+    assert_eq!(merged.ratchet.max_file_lines, 300);
+    // Without a global cost cap the repo may set one.
+    let capped: ConfigLayer = toml::from_str("[budget]\nmax_cost_usd = 99.0\n")?;
+    let merged = merge_config_layers(&base, &ConfigLayer::default(), &capped)?;
+    assert_eq!(merged.budget.max_cost_usd, Some(99.0));
+    Ok(())
+}
+
+#[test]
 fn config_rejects_unknown_keys_and_invalid_limits() -> R {
     assert!(toml::from_str::<ConfigLayer>("[budget]\nmax_turns = 3\n").is_err());
     assert!(toml::from_str::<ConfigLayer>("[mystery]\nx = 1\n").is_err());

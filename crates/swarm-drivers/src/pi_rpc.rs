@@ -57,6 +57,9 @@ pub fn build_args(req: &TurnRequest) -> Vec<String> {
     if is_shell_denied(req) {
         args.push("--no-extensions".to_owned());
     }
+    if req.blinded {
+        args.push("--no-session".to_owned());
+    }
     args
 }
 

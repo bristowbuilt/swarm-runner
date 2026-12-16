@@ -1,5 +1,7 @@
-//! On-disk layout: `<root>/<repo-id>/<run-id>/{run-root, builders/<ticket>, blind-export/<id>,
-//! merge-tmp}` and the `swarm/<run-id>` branch name.
+//! On-disk layout: `<root>/<repo-id>/<run-id>/{run-root, builders/<ticket>, merge-tmp}`, blind
+//! exports under `<root>/blind-exports/<repo-id>/<run-id>/<id>` (outside the run dir, so denying
+//! a blind judge reads of the run dir never hides its own export), and the `swarm/<run-id>`
+//! branch name.
 
 use std::path::{Path, PathBuf};
 
@@ -11,8 +13,8 @@ use crate::error::GitError;
 pub const RUN_ROOT_DIR: &str = "run-root";
 /// Parent of per-ticket builder worktrees.
 pub const BUILDERS_DIR: &str = "builders";
-/// Parent of `.git`-free blind exports.
-pub const BLIND_EXPORT_DIR: &str = "blind-export";
+/// Top-level folder (beside the repo folders) holding every `.git`-free blind export.
+pub const BLIND_EXPORTS_DIR: &str = "blind-exports";
 /// The detached worktree holding a speculative merge candidate.
 pub const MERGE_TMP_DIR: &str = "merge-tmp";
 
@@ -49,6 +51,14 @@ impl WorkspaceRoot {
     /// `<root>/<repo-id>/<run-id>/`.
     pub fn run_dir(&self, repo_id: &RepoId, run_id: &RunId) -> PathBuf {
         self.repo_dir(repo_id).join(run_id.as_str())
+    }
+
+    /// `<root>/blind-exports/<repo-id>/<run-id>/`.
+    pub fn blind_export_dir(&self, repo_id: &RepoId, run_id: &RunId) -> PathBuf {
+        self.root
+            .join(BLIND_EXPORTS_DIR)
+            .join(repo_id.as_str())
+            .join(run_id.as_str())
     }
 }
 

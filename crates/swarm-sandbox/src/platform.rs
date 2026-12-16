@@ -228,17 +228,23 @@ pub fn command_with_path(program: &str) -> tokio::process::Command {
     tokio::process::Command::from(std_command_with_path(program))
 }
 
-/// Per-user toolchain cache directories a build needs to write: `~/.cargo`, `~/.npm`,
-/// `~/.pnpm-store`, `~/.cache`, `~/.local/share`, plus `~/Library/Caches` and
-/// `~/Library/Developer` on macOS and `%LOCALAPPDATA%`/`%APPDATA%` on Windows. `~/.rustup` is
-/// deliberately excluded so a sandboxed agent cannot overwrite host toolchains. Only absolute,
-/// de-duplicated paths are returned; they need not exist yet.
+/// Per-user toolchain cache directories a build needs to write: `~/.cargo/registry`,
+/// `~/.cargo/git`, `~/.npm`, `~/.pnpm-store`, `~/.cache`, plus `~/Library/Caches` on macOS and
+/// `%LOCALAPPDATA%`/`%APPDATA%` on Windows. `~/.cargo` itself (its `config.toml` and `bin/`) and
+/// `~/.rustup` are deliberately excluded so a sandboxed agent cannot reconfigure or replace host
+/// toolchains. Only absolute, de-duplicated paths are returned; they need not exist yet.
 pub fn default_toolchain_cache_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(home) = user_home_dir() {
-        let mut rels = vec![".cargo", ".npm", ".pnpm-store", ".cache", ".local/share"];
+        let mut rels = vec![
+            ".cargo/registry",
+            ".cargo/git",
+            ".npm",
+            ".pnpm-store",
+            ".cache",
+        ];
         if cfg!(target_os = "macos") {
-            rels.extend(["Library/Caches", "Library/Developer"]);
+            rels.push("Library/Caches");
         }
         dirs.extend(rels.into_iter().map(|r| home.join(r)));
     }
@@ -258,6 +264,51 @@ pub fn default_toolchain_cache_dirs() -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// `~/.swarm-runner/runtime-scratch` (else `<temp>/swarm-runner-runtime-scratch` without a home):
+/// hub-owned scratch for generated scripts and temporary git index files. It sits outside every
+/// writable sandbox root and every rendered profile denies writes to it, so a sandboxed child can
+/// read and execute what the hub put there but never plant or rewrite it.
+pub fn runtime_scratch_root() -> PathBuf {
+    user_home_dir().map_or_else(
+        || std::env::temp_dir().join("swarm-runner-runtime-scratch"),
+        |home| home.join(".swarm-runner").join("runtime-scratch"),
+    )
+}
+
+/// Creates a fresh, private (`0700` on Unix) directory `<runtime scratch>/<tag>-<unique>`.
+/// Creation fails if the name already exists, so nothing can be pre-planted there.
+pub fn create_runtime_scratch_dir(tag: &str) -> std::io::Result<PathBuf> {
+    let root = runtime_scratch_root();
+    std::fs::create_dir_all(&root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
+    }
+    create_private_dir(&root, tag)
+}
+
+/// Creates a fresh, private (`0700` on Unix) directory `<parent>/<tag>-<pid>-<nanos>-<n>`. Uses
+/// `create` (not `create_all`), so it fails if the name already exists: nothing can be
+/// pre-planted there.
+pub fn create_private_dir(parent: &Path, tag: &str) -> std::io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let path = parent.join(format!(
+        "{tag}-{}-{nanos}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&path)?;
+    #[cfg(not(unix))]
+    std::fs::DirBuilder::new().create(&path)?;
+    Ok(path)
 }
 
 /// Sends a kill to the whole tree rooted at `pid` without waiting: the process group
@@ -341,9 +392,18 @@ impl ManagedChild {
         &mut self.child
     }
 
-    /// Waits for the child to exit.
+    /// Waits for the child to exit, then (Unix) kills any grandchildren still in its process
+    /// group so a leaked daemon cannot outlive the tree or hold its pipes open.
     pub async fn wait(&mut self) -> Result<ExitStatus, SandboxError> {
-        Ok(self.child.wait().await?)
+        let pid = self.child.id();
+        let status = self.child.wait().await?;
+        #[cfg(unix)]
+        if let Some(pid) = pid {
+            signal_tree(pid);
+        }
+        #[cfg(not(unix))]
+        let _ = pid;
+        Ok(status)
     }
 
     /// Kills the whole tree and reaps the child.

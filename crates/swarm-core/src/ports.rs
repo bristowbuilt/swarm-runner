@@ -127,14 +127,6 @@ pub struct ProjectCheckSpec {
     pub trigger: ProjectCheckTrigger,
 }
 
-/// How a completed run's `swarm/<run-id>` branch lands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LandingMode {
-    LocalApply,
-    GitHubPr,
-}
-
 /// Post-merge state of `run-root`, reported by `swarm-git` after a ticket or council fix merge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunRootState {

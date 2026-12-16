@@ -5,15 +5,18 @@ use std::path::{Path, PathBuf};
 use swarm_core::types::SandboxPolicy;
 
 use crate::error::SandboxError;
-use crate::policy::{cache_roots, check_path, denied_paths, protected_bin_dirs, worktree};
+use crate::policy::{
+    cache_roots, check_path, denied_paths, protected_bin_dirs, session_dirs, worktree,
+};
 use crate::win::canonicalize;
 
 /// Renders `bwrap` arguments: read-only host root, fresh `/dev`, `/proc` and `/tmp` tmpfs,
 /// the worktree bound writable (read-only under `read_only`, so it stays visible even below
-/// `/tmp`), existing cache roots bound writable unless `read_only` (login-`PATH` dirs inside
-/// them re-bound read-only), then each existing `denied_read_paths` entry masked (dir ->
-/// empty read-only tmpfs, file -> `/dev/null`; missing entries are skipped), `--chdir <cwd>`, `--`,
-/// the program and its arguments. Masks come after binds so they win.
+/// `/tmp`) with an existing `<worktree>/.git` re-bound read-only, existing cache roots bound
+/// writable unless `read_only` (login-`PATH` dirs inside them re-bound read-only), existing
+/// `writable_session_dirs` bound writable, then each existing `denied_read_paths` entry masked
+/// (dir -> empty read-only tmpfs, file -> `/dev/null`; missing entries are skipped),
+/// `--chdir <cwd>`, `--`, the program and its arguments. Masks come after binds so they win.
 pub fn render_bwrap_args(
     policy: &SandboxPolicy,
     default_caches: &[PathBuf],
@@ -35,6 +38,7 @@ pub fn render_bwrap_args(
     let worktree = worktree(policy)?;
     let caches = cache_roots(policy, default_caches)?;
     let denied = denied_paths(policy)?;
+    let sessions = session_dirs(policy)?;
 
     let mut out: Vec<String> = [
         "--die-with-parent",
@@ -57,12 +61,28 @@ pub fn render_bwrap_args(
             "--bind"
         };
         bind(&mut out, flag, wt, wt)?;
+        let git = wt.join(".git");
+        if std::fs::symlink_metadata(&git).is_ok() {
+            bind(&mut out, "--ro-bind", &git, &git)?;
+        }
     }
     for cache in caches.iter().filter(|c| c.exists()) {
         bind(&mut out, "--bind", cache, cache)?;
     }
-    for dir in protected_bin_dirs(&caches).iter().filter(|d| d.is_dir()) {
+    let mut protected: Vec<PathBuf> = Vec::new();
+    for dir in protected_bin_dirs(&caches) {
+        if let Ok(real) = canonicalize(&dir)
+            && real.is_dir()
+            && !protected.contains(&real)
+        {
+            protected.push(real);
+        }
+    }
+    for dir in &protected {
         bind(&mut out, "--ro-bind", dir, dir)?;
+    }
+    for dir in sessions.iter().filter(|d| d.is_dir()) {
+        bind(&mut out, "--bind", dir, dir)?;
     }
     for path in &denied {
         let Ok(real) = canonicalize(path) else {

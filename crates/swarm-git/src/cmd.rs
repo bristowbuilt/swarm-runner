@@ -2,7 +2,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::GitError;
 
@@ -33,7 +32,8 @@ pub(crate) const SWARM_IDENTITY: &[(&str, &str)] = &[
 ///
 /// `hooks: false` (every internal workspace operation) points `core.hooksPath` at a path that
 /// can hold no hooks; `true` keeps the owner's hooks (landing onto their checkout). Auto-gc is
-/// always off so concurrent runs never race a background repack.
+/// always off so concurrent runs never race a background repack, and `core.fsmonitor` is always
+/// off so no configured monitor command ever runs.
 pub(crate) async fn git_output(
     dir: &Path,
     args: &[&str],
@@ -46,7 +46,14 @@ pub(crate) async fn git_output(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
-        .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"]);
+        .args([
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "core.fsmonitor=false",
+        ]);
     if !hooks {
         cmd.arg("-c").arg(format!("core.hooksPath={NO_HOOKS}"));
     }
@@ -142,28 +149,29 @@ pub(crate) async fn remove_path(path: &Path) -> Result<(), GitError> {
     }
 }
 
-/// A unique, not-yet-existing path in the system temp dir, deleted (best effort) on drop.
+/// A unique, not-yet-existing file path inside a fresh private directory under the hub's
+/// runtime scratch root (never writable by sandboxed children); the directory is deleted
+/// (best effort) on drop.
 #[derive(Debug)]
-pub(crate) struct TempPath(PathBuf);
+pub(crate) struct TempPath {
+    dir: PathBuf,
+    file: PathBuf,
+}
 
 impl TempPath {
-    pub(crate) fn new(tag: &str) -> Self {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let name = format!("swarm-git-{tag}-{}-{n}-{nanos}", std::process::id());
-        Self(std::env::temp_dir().join(name))
+    pub(crate) fn new(tag: &str) -> Result<Self, GitError> {
+        let dir = swarm_sandbox::platform::create_runtime_scratch_dir(&format!("swarm-git-{tag}"))?;
+        let file = dir.join(tag);
+        Ok(Self { dir, file })
     }
 
     pub(crate) fn path(&self) -> &Path {
-        &self.0
+        &self.file
     }
 }
 
 impl Drop for TempPath {
     fn drop(&mut self) {
-        let _ignored = std::fs::remove_file(&self.0);
+        let _ignored = std::fs::remove_dir_all(&self.dir);
     }
 }

@@ -5,6 +5,7 @@
 mod acp_pool;
 #[cfg(unix)]
 mod cli_drivers;
+mod driver_args;
 mod limiter;
 #[cfg(unix)]
 mod pi_pool;

@@ -7,12 +7,11 @@ use std::sync::Arc;
 use swarm_core::ids::{CommitSha, RepoId, RunId, TicketId};
 use tokio::sync::Mutex;
 
-use crate::cmd::{git, remove_path, utf8};
+use crate::cmd::{SWARM_IDENTITY, git, remove_path, utf8};
 use crate::error::GitError;
-use crate::layout::{
-    BLIND_EXPORT_DIR, BUILDERS_DIR, MERGE_TMP_DIR, RUN_ROOT_DIR, WorkspaceRoot, run_branch_name,
-};
-use crate::tree::{is_ancestor, is_work_tree, rev_parse, rev_parse_head};
+use crate::layout::{BUILDERS_DIR, MERGE_TMP_DIR, RUN_ROOT_DIR, WorkspaceRoot, run_branch_name};
+use crate::tree::{is_ancestor, is_work_tree, rev_parse};
+use crate::trusted::WorktreeGit;
 
 /// The workspaces of one run on one repository.
 ///
@@ -23,6 +22,7 @@ pub struct RunWorkspaces {
     pub(crate) repo_path: PathBuf,
     pub(crate) run_dir: PathBuf,
     pub(crate) run_root: PathBuf,
+    pub(crate) blind_root: PathBuf,
     pub(crate) run_branch: String,
     pub(crate) base_sha: CommitSha,
     pub(crate) merge_lock: Arc<Mutex<()>>,
@@ -75,14 +75,11 @@ impl RunWorkspaces {
         base_sha: CommitSha,
     ) -> Result<Self, GitError> {
         let ws = Self::new(&layout, repo_path, repo_id, run_id, base_sha);
-        if !is_work_tree(&ws.run_root).await? {
-            return Err(GitError::NotARepo(ws.run_root.clone()));
-        }
-        let branch = git(
-            &ws.run_root,
-            &["symbolic-ref", "--quiet", "--short", "HEAD"],
-        )
-        .await;
+        // Through the registered admin dir only: `run-root/.git` itself is never trusted.
+        let wt = WorktreeGit::resolve(&ws.repo_path, &ws.run_root).await?;
+        let branch = wt
+            .run(&["symbolic-ref", "--quiet", "--short", "HEAD"], &[])
+            .await;
         if !branch.is_ok_and(|b| b.trim() == ws.run_branch) {
             return Err(GitError::InvalidRef(format!(
                 "{} is not on {}",
@@ -90,8 +87,8 @@ impl RunWorkspaces {
                 ws.run_branch
             )));
         }
-        let head = rev_parse_head(&ws.run_root).await?;
-        if !is_ancestor(&ws.run_root, &ws.base_sha, &head).await? {
+        let head = ws.run_head().await?;
+        if !is_ancestor(&ws.repo_path, &ws.base_sha, &head).await? {
             return Err(GitError::InvalidRef(format!(
                 "base {} is not an ancestor of {}",
                 ws.base_sha, ws.run_branch
@@ -111,6 +108,7 @@ impl RunWorkspaces {
         Self {
             repo_path: repo_path.to_path_buf(),
             run_root: run_dir.join(RUN_ROOT_DIR),
+            blind_root: layout.blind_export_dir(repo_id, run_id),
             run_dir,
             run_branch: run_branch_name(run_id),
             base_sha,
@@ -142,8 +140,14 @@ impl RunWorkspaces {
         self.run_dir.join(BUILDERS_DIR)
     }
 
+    /// `<workspaces root>/blind-exports/<repo-id>/<run-id>`, outside [`Self::run_dir`].
     pub fn blind_export_root(&self) -> PathBuf {
-        self.run_dir.join(BLIND_EXPORT_DIR)
+        self.blind_root.clone()
+    }
+
+    /// The `swarm/<run-id>` tip, read from the owner's repository (not from `run-root`).
+    pub(crate) async fn run_head(&self) -> Result<CommitSha, GitError> {
+        rev_parse(&self.repo_path, &format!("refs/heads/{}", self.run_branch)).await
     }
 
     pub(crate) fn merge_tmp_path(&self) -> PathBuf {
@@ -185,9 +189,108 @@ impl RunWorkspaces {
         remove_worktree(&self.repo_path, &path).await
     }
 
+    /// Stages and commits everything in the builder worktree `worktree_path` from the hub, via
+    /// the trusted admin dir (agents keep `<worktree>/.git` and the index read-only). Author is
+    /// `author_name <author_email>`, committer is `swarm-runner`; hooks and signing are off. A
+    /// merge left by [`Self::retarget_ticket_worktree`] is concluded as a merge commit. Fails
+    /// with [`GitError::InvalidRef`] when there is nothing to commit.
+    pub async fn commit_worktree(
+        &self,
+        worktree_path: &Path,
+        author_name: &str,
+        author_email: &str,
+        message: &str,
+    ) -> Result<CommitSha, GitError> {
+        let wt = self.builder_git(worktree_path).await?;
+        wt.run(&["add", "-A", "--", "."], &[]).await?;
+        let staged = wt
+            .output(&["diff", "--cached", "--quiet", "--no-ext-diff"], &[])
+            .await?;
+        let merging = wt
+            .output(&["rev-parse", "--verify", "--quiet", "MERGE_HEAD"], &[])
+            .await?
+            .status
+            .success();
+        if staged.status.success() && !merging {
+            return Err(GitError::InvalidRef(format!(
+                "nothing to commit in {}",
+                worktree_path.display()
+            )));
+        }
+        let mut env: Vec<(&str, &str)> = vec![
+            ("GIT_AUTHOR_NAME", author_name),
+            ("GIT_AUTHOR_EMAIL", author_email),
+        ];
+        env.extend(
+            SWARM_IDENTITY
+                .iter()
+                .filter(|(k, _)| k.starts_with("GIT_COMMITTER")),
+        );
+        let args = [
+            "commit",
+            "--quiet",
+            "--no-verify",
+            "--no-gpg-sign",
+            "--no-edit",
+            "-m",
+            message,
+        ];
+        wt.run(&args, &env).await?;
+        wt.head().await
+    }
+
+    /// Conflict recovery: merges `new_base_sha` (usually the current `run-root` head) into the
+    /// clean ticket worktree without committing. A clean merge is staged; a conflict leaves
+    /// markers for the builder to resolve. Either way the next [`Self::commit_worktree`] records
+    /// the merge commit, so the ticket head then descends from `new_base_sha`.
+    pub async fn retarget_ticket_worktree(
+        &self,
+        ticket_id: &TicketId,
+        new_base_sha: &CommitSha,
+    ) -> Result<PathBuf, GitError> {
+        let path = self.builders_dir().join(ticket_id.as_str());
+        let wt = self.builder_git(&path).await?;
+        let base = rev_parse(&self.repo_path, new_base_sha.as_str()).await?;
+        if wt.dirty().await? {
+            return Err(GitError::DirtyWorktree(format!(
+                "commit or discard changes in {} before retargeting",
+                path.display()
+            )));
+        }
+        let args = [
+            "-c",
+            "merge.autoStash=false",
+            "merge",
+            "--no-ff",
+            "--no-commit",
+            "--no-edit",
+            base.as_str(),
+        ];
+        let out = wt.output(&args, SWARM_IDENTITY).await?;
+        match out.status.code() {
+            Some(0 | 1) => Ok(path),
+            _ => Err(crate::cmd::failure(&args, &out)),
+        }
+    }
+
+    /// The trusted git handle of a worktree directly under this run's `builders/`.
+    async fn builder_git(&self, worktree_path: &Path) -> Result<WorktreeGit, GitError> {
+        let wt = WorktreeGit::resolve(&self.repo_path, worktree_path).await?;
+        let builders = tokio::fs::canonicalize(self.builders_dir()).await?;
+        if wt.path().parent() != Some(builders.as_path()) {
+            return Err(GitError::InvalidPath(format!(
+                "{} is not a builder worktree of {}",
+                worktree_path.display(),
+                self.run_branch
+            )));
+        }
+        Ok(wt)
+    }
+
     /// Removes every workspace of the run, the `swarm/<run-id>` branch and the run directory.
     pub async fn remove_run_workspaces(self) -> Result<(), GitError> {
         let _guard = self.merge_lock.lock().await;
+        remove_path(&self.blind_root).await?;
         remove_path(&self.run_dir).await?;
         prune_worktrees(&self.repo_path).await?;
         delete_branch_if_exists(&self.repo_path, &self.run_branch).await?;

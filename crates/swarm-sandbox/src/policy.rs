@@ -78,15 +78,29 @@ pub(crate) fn denied_paths(policy: &SandboxPolicy) -> Result<Vec<PathBuf>, Sandb
         .collect()
 }
 
-/// Login-`PATH` directories that sit inside a writable cache root (e.g. `~/.cargo/bin`).
-/// They stay read-only so a sandboxed child cannot plant binaries that later run unsandboxed.
+/// Validated `writable_session_dirs` (writable even under `read_only`).
+pub(crate) fn session_dirs(policy: &SandboxPolicy) -> Result<Vec<PathBuf>, SandboxError> {
+    policy
+        .writable_session_dirs
+        .iter()
+        .map(|raw| check_path("writable_session_dir", raw))
+        .collect()
+}
+
+/// Login-`PATH` directories (raw and canonical) that sit inside a writable cache root (e.g.
+/// `~/.local/bin` under an extra `~/.local` cache). They stay read-only so a sandboxed child
+/// cannot plant binaries that later run unsandboxed. Missing dirs are kept raw (harmless).
 pub(crate) fn protected_bin_dirs(cache_roots: &[PathBuf]) -> Vec<PathBuf> {
     let roots: Vec<PathBuf> = cache_roots.iter().flat_map(|r| with_canonical(r)).collect();
-    std::env::split_paths(&login_shell_path())
-        .filter(|dir| {
-            dir.is_absolute()
-                && !dir.to_string_lossy().chars().any(char::is_control)
-                && roots.iter().any(|root| dir.starts_with(root))
-        })
-        .collect()
+    let mut out: Vec<PathBuf> = Vec::new();
+    let path = login_shell_path();
+    let dirs = std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute() && !dir.to_string_lossy().chars().any(char::is_control))
+        .flat_map(|dir| with_canonical(&dir));
+    for dir in dirs {
+        if roots.iter().any(|root| dir.starts_with(root)) && !out.contains(&dir) {
+            out.push(dir);
+        }
+    }
+    out
 }

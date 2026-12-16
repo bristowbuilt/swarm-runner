@@ -6,7 +6,6 @@ use std::time::Duration;
 
 use swarm_checks::{
     BuildJobLimiter, CheckCache, CheckError, CheckRunner, JigRegistry, ProjectCheckRegistry,
-    run_locked_spec_tests, verify_red_test,
 };
 use swarm_core::ids::{CommitSha, MemberName, SpecId, TicketId};
 use swarm_core::ports::CheckStatus;
@@ -15,6 +14,31 @@ use swarm_core::spec::{CriterionVerdict, RedTestEvidence, SpecRecord, SpecState,
 use crate::common::{Repo, Res, TestResult, write};
 
 const T: Duration = Duration::from_secs(300);
+
+fn runner() -> Res<CheckRunner> {
+    Ok(CheckRunner::new(
+        JigRegistry::default(),
+        ProjectCheckRegistry::new(),
+        BuildJobLimiter::new(1)?,
+        Arc::new(CheckCache::new()),
+    )
+    .with_default_timeout(T))
+}
+
+/// `CheckRunner::verify_red_test` on the repo checkout at `commit`.
+async fn verify_red_test(
+    repo: &Repo,
+    commit: &CommitSha,
+    spec: &SpecRecord,
+    cmd: &[String],
+) -> Result<RedTestEvidence, CheckError> {
+    let ctx = repo
+        .ctx(commit, commit)
+        .await
+        .map_err(|e| CheckError::InvalidInput(e.to_string()))?;
+    let runner = runner().map_err(|e| CheckError::InvalidInput(e.to_string()))?;
+    runner.verify_red_test(&ctx, spec, cmd).await
+}
 const TEST_PATH: &str = "tests/red.rs";
 const RED_TEST: &str = "#[test]\nfn adds() {\n    assert_eq!(red::add(1, 2), 3);\n}\n";
 const HOLLOW_TEST: &str = "#[test]\nfn adds() {\n    assert_eq!(2, 2);\n}\n";
@@ -64,7 +88,7 @@ async fn real_failing_non_hollow_test_is_valid_red_evidence() -> TestResult {
         RED_TEST,
     )?;
     let commit = repo.commit("red")?;
-    let ev = verify_red_test(&repo.path, &draft(&commit)?, &cmd, T).await?;
+    let ev = verify_red_test(&repo, &commit, &draft(&commit)?, &cmd).await?;
     assert!(ev.compiled, "{}", ev.detail);
     assert!(ev.failed_tests >= 1 && ev.total_tests >= 1, "{}", ev.detail);
     assert!(ev.non_hollow, "{}", ev.detail);
@@ -81,7 +105,7 @@ async fn compile_failure_is_not_compiled() -> TestResult {
         RED_TEST,
     )?;
     let commit = repo.commit("broken")?;
-    let ev = verify_red_test(&repo.path, &draft(&commit)?, &cmd, T).await?;
+    let ev = verify_red_test(&repo, &commit, &draft(&commit)?, &cmd).await?;
     assert!(!ev.compiled, "{}", ev.detail);
     assert!(ev.non_hollow);
     assert!(!ev.is_valid_red_test());
@@ -99,7 +123,7 @@ async fn hollow_test_is_rejected_even_when_it_fails() -> TestResult {
         "echo 'test result: FAILED. 0 passed; 1 failed; 0 ignored'; exit 101",
     ]
     .map(str::to_owned);
-    let ev = verify_red_test(&repo.path, &draft(&commit)?, &fake, T).await?;
+    let ev = verify_red_test(&repo, &commit, &draft(&commit)?, &fake).await?;
     assert!(ev.compiled && ev.failed_tests == 1);
     assert!(!ev.non_hollow, "{}", ev.detail);
     assert!(!ev.is_valid_red_test());
@@ -112,19 +136,19 @@ async fn missing_escaping_or_empty_inputs_fail_cleanly() -> TestResult {
     let commit = repo.commit("nothing")?;
     let spec = draft(&commit)?;
     let ok = ["true".to_owned()];
-    let res = verify_red_test(&repo.path, &spec, &ok, T).await;
+    let res = verify_red_test(&repo, &commit, &spec, &ok).await;
     assert!(matches!(res, Err(CheckError::InvalidInput(_))), "{res:?}");
 
     write(repo.scratch(), "outside.rs", RED_TEST)?;
     std::fs::create_dir_all(repo.path.join("tests"))?;
     #[cfg(unix)]
     std::os::unix::fs::symlink(repo.scratch().join("outside.rs"), repo.path.join(TEST_PATH))?;
-    let res = verify_red_test(&repo.path, &spec, &ok, T).await;
+    let res = verify_red_test(&repo, &commit, &spec, &ok).await;
     assert!(matches!(res, Err(CheckError::InvalidInput(m)) if m.contains("escapes")));
 
     std::fs::remove_file(repo.path.join(TEST_PATH))?;
     write(&repo.path, TEST_PATH, RED_TEST)?;
-    let res = verify_red_test(&repo.path, &spec, &[], T).await;
+    let res = verify_red_test(&repo, &commit, &spec, &[]).await;
     assert!(matches!(res, Err(CheckError::InvalidInput(_))), "{res:?}");
     Ok(())
 }
@@ -164,10 +188,13 @@ async fn tampered_or_deleted_locked_spec_never_runs_the_tests() -> TestResult {
         format!("touch '{}'", sentinel.display()),
     ];
 
+    let ctx = repo.ctx(&commit, &commit).await?;
+    let runner = runner()?;
     let tampered = BTreeMap::from([(TEST_PATH.to_owned(), "bbbb".to_owned())]);
     for hashes in [tampered, BTreeMap::new()] {
-        let out =
-            run_locked_spec_tests(&repo.path, &commit, &tree, &specs, &hashes, &cmd, T).await?;
+        let out = runner
+            .run_spec_tests(&ctx, &specs, &hashes, &cmd, 0)
+            .await?;
         assert_eq!(out.status, CheckStatus::Failed);
         assert!(
             out.summary.starts_with("locked spec integrity violation"),
@@ -181,7 +208,10 @@ async fn tampered_or_deleted_locked_spec_never_runs_the_tests() -> TestResult {
     }
 
     let intact = BTreeMap::from([(TEST_PATH.to_owned(), "aaaa".to_owned())]);
-    let out = run_locked_spec_tests(&repo.path, &commit, &tree, &specs, &intact, &cmd, T).await?;
+    let out = runner
+        .run_spec_tests(&ctx, &specs, &intact, &cmd, 0)
+        .await?;
+    assert_eq!(out.code_tree_oid, tree);
     assert_eq!(out.status, CheckStatus::Passed, "{}", out.summary);
     assert!(sentinel.exists());
     Ok(())
@@ -199,15 +229,12 @@ async fn runner_spec_tests_verify_integrity_before_the_cache() -> TestResult {
         "-c".to_owned(),
         crate::common::bump(&counter),
     ];
-    let runner = CheckRunner::new(
-        JigRegistry::default(),
-        ProjectCheckRegistry::new(),
-        BuildJobLimiter::new(1)?,
-        Arc::new(CheckCache::new()),
-    );
+    let runner = runner()?;
     let intact = BTreeMap::from([(TEST_PATH.to_owned(), "aaaa".to_owned())]);
     for _ in 0..2 {
-        let out = runner.run_spec_tests(&ctx, &specs, &intact, &cmd).await?;
+        let out = runner
+            .run_spec_tests(&ctx, &specs, &intact, &cmd, 0)
+            .await?;
         assert_eq!(out.status, CheckStatus::Passed);
     }
     assert_eq!(
@@ -216,11 +243,39 @@ async fn runner_spec_tests_verify_integrity_before_the_cache() -> TestResult {
         "second run is a cache hit"
     );
     let tampered = BTreeMap::from([(TEST_PATH.to_owned(), "cccc".to_owned())]);
-    let out = runner.run_spec_tests(&ctx, &specs, &tampered, &cmd).await?;
+    let out = runner
+        .run_spec_tests(&ctx, &specs, &tampered, &cmd, 0)
+        .await?;
     assert_eq!(
         out.status,
         CheckStatus::Failed,
         "integrity is checked even on a cache hit"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn spec_tests_that_run_fewer_than_the_locked_tests_fail() -> TestResult {
+    let repo = Repo::new()?;
+    let commit = repo.commit("locked")?;
+    let ctx = repo.ctx(&commit, &commit).await?;
+    let specs = [locked(&commit, "aaaa")?];
+    let intact = BTreeMap::from([(TEST_PATH.to_owned(), "aaaa".to_owned())]);
+    let runner = runner()?;
+    let say = |line: &str| ["sh".to_owned(), "-c".to_owned(), format!("echo '{line}'")];
+    // `--no-tests=pass` style: exit 0 with nothing run, or no parsable count at all.
+    for cmd in [
+        say("test result: ok. 0 passed; 0 failed; 0 ignored"),
+        say("done"),
+    ] {
+        let out = runner
+            .run_spec_tests(&ctx, &specs, &intact, &cmd, 1)
+            .await?;
+        assert_eq!(out.status, CheckStatus::Failed, "{}", out.summary);
+        assert!(out.summary.contains("expect at least 1"), "{}", out.summary);
+    }
+    let ok = say("test result: ok. 1 passed; 0 failed; 0 ignored");
+    let out = runner.run_spec_tests(&ctx, &specs, &intact, &ok, 1).await?;
+    assert_eq!(out.status, CheckStatus::Passed, "{}", out.summary);
     Ok(())
 }

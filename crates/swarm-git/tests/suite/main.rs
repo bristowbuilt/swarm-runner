@@ -2,6 +2,7 @@
 
 mod apply;
 mod blind;
+mod builders;
 mod common;
 mod gc;
 mod merge;

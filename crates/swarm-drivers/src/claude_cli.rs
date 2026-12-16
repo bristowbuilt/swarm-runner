@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 use swarm_core::ports::{TurnOutcome, TurnRequest};
-use swarm_core::types::RoleId;
+use swarm_core::types::{RoleId, SandboxMode};
 use tokio::sync::watch;
 
 use crate::error::DriverError;
@@ -20,8 +20,8 @@ pub(crate) fn is_shell_denied(req: &TurnRequest) -> bool {
     req.blinded || req.role == RoleId::Scout
 }
 
-/// Arguments after the program and any `request.command` prefix; the prompt goes last, after
-/// `--`, so stdin can stay closed.
+/// Arguments after the program and any `request.command` prefix. The prompt is not on argv
+/// (other local users could read it there): `-p` reads it from stdin.
 pub fn build_args(req: &TurnRequest) -> Vec<String> {
     let mut args: Vec<String> = [
         "-p",
@@ -49,15 +49,20 @@ pub fn build_args(req: &TurnRequest) -> Vec<String> {
             path.to_owned(),
         ]);
     }
+    if req.blinded {
+        args.push("--no-session-persistence".to_owned());
+    }
     if is_shell_denied(req) {
         args.extend(["--tools".to_owned(), "Read,Glob,Grep".to_owned()]);
     } else if req.sandbox.read_only {
-        args.extend([
-            "--disallowedTools".to_owned(),
-            "Write,Edit,MultiEdit,NotebookEdit".to_owned(),
-        ]);
+        // Without an OS sandbox nothing else stops a read-only turn's shell from writing.
+        let denied = if req.sandbox.mode == SandboxMode::Off {
+            "Bash,Write,Edit,MultiEdit,NotebookEdit"
+        } else {
+            "Write,Edit,MultiEdit,NotebookEdit"
+        };
+        args.extend(["--disallowedTools".to_owned(), denied.to_owned()]);
     }
-    args.extend(["--".to_owned(), req.prompt.clone()]);
     args
 }
 

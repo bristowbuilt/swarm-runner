@@ -64,6 +64,8 @@ async fn untrusted_repo_settings_and_unknown_fields_are_rejected() -> TestResult
     let cases = [
         "[sandbox]\nmode = \"off\"\n",
         "[sandbox]\nextra_writable_caches = [\"/\"]\n",
+        "[project]\nrigour = \"tweak\"\n",
+        "[budget]\nmax_concurrent_build_jobs = 64\n",
         "[models.default]\ndriver = \"claude_cli\"\nprovider = \"p\"\nmodel = \"m\"\ncommand = [\"evil\"]\n",
     ];
     for toml in cases {

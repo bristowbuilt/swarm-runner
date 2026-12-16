@@ -1,5 +1,9 @@
 //! PDD spec evidence: the mechanical red-test + anti-hollow check before a spec is reviewed,
 //! and locked-spec test runs that verify spec file hashes **before** executing anything.
+//!
+//! Nothing here is public: every spec and red-test command runs through [`crate::CheckRunner`]
+//! (`verify_red_test`, `run_spec_tests`), under its build-job limiter and the context's
+//! required `SandboxPolicy`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -17,14 +21,16 @@ use crate::exec::{ExecResult, Exit, excerpt, run_process};
 use crate::test_counts::{has_build_error, parse_test_counts};
 
 /// Reads every `spec.test_paths` file from `worktree` (each must exist and stay inside it),
-/// runs the anti-hollow check on each, then runs `test_command` and parses its test counts.
+/// runs the anti-hollow check on each, then runs `test_command` under `sandbox` and parses its
+/// test counts.
 ///
 /// A valid red test (see [`RedTestEvidence::is_valid_red_test`]) compiled, ran at least one
 /// test, had at least one failure, and every spec file is non-hollow.
-pub async fn verify_red_test(
+pub(crate) async fn red_test_evidence(
     worktree: &Path,
     spec: &SpecRecord,
     test_command: &[String],
+    sandbox: &SandboxPolicy,
     timeout: Duration,
 ) -> Result<RedTestEvidence, CheckError> {
     let mut hollow = Vec::new();
@@ -34,7 +40,7 @@ pub async fn verify_red_test(
             hollow.push(reason);
         }
     }
-    let res = run_test_command(worktree, test_command, None, timeout).await?;
+    let res = run_test_command(worktree, test_command, sandbox, timeout).await?;
     if let Exit::Error(msg) = &res.exit {
         return Err(CheckError::InvalidInput(format!(
             "test command could not run: {msg}"
@@ -68,32 +74,6 @@ pub async fn verify_red_test(
         non_hollow: hollow.is_empty(),
         detail,
     })
-}
-
-/// Verifies every `Locked` spec's pinned blob OIDs against `current_hashes`, then (only if all
-/// match) runs `test_command` in `worktree`. A missing, unexpected or modified spec file returns
-/// a `Failed` `SpecTests` outcome without executing anything.
-pub async fn run_locked_spec_tests(
-    worktree: &Path,
-    commit_sha: &CommitSha,
-    code_tree_oid: &TreeOid,
-    specs: &[SpecRecord],
-    current_hashes: &BTreeMap<String, String>,
-    test_command: &[String],
-    timeout: Duration,
-) -> Result<CheckOutcome, CheckError> {
-    if let Err(violation) = verify_spec_integrity(specs, current_hashes) {
-        return Ok(integrity_failure(commit_sha, code_tree_oid, &violation));
-    }
-    run_spec_command(
-        worktree,
-        commit_sha,
-        code_tree_oid,
-        test_command,
-        None,
-        timeout,
-    )
-    .await
 }
 
 /// `Err(description)` when any `Locked` spec's files no longer match their locked hashes.
@@ -135,30 +115,42 @@ pub(crate) fn integrity_failure(
 }
 
 /// Runs `test_command` and maps it to a `SpecTests` outcome (exit 0 passes; a timeout, signal
-/// or spawn error is an environment failure). Callers must verify integrity first.
+/// or spawn error is an environment failure). With `expected_min_tests > 0`, a run reporting
+/// fewer tests (or no parsable count) fails even on exit 0, so `--no-tests=pass`, a filtered
+/// run or an uncompiled spec file cannot pass vacuously. Callers must verify integrity first.
 pub(crate) async fn run_spec_command(
     worktree: &Path,
     commit_sha: &CommitSha,
     code_tree_oid: &TreeOid,
     test_command: &[String],
-    sandbox: Option<&SandboxPolicy>,
+    expected_min_tests: usize,
+    sandbox: &SandboxPolicy,
     timeout: Duration,
 ) -> Result<CheckOutcome, CheckError> {
     let res = run_test_command(worktree, test_command, sandbox, timeout).await?;
-    let status = match res.exit {
+    let mut status = match res.exit {
         Exit::Code(0) => CheckStatus::Passed,
         Exit::Code(_) => CheckStatus::Failed,
         Exit::Signal | Exit::TimedOut | Exit::Error(_) => CheckStatus::EnvironmentFailure,
     };
-    let counts = parse_test_counts(&res.output)
+    let parsed = parse_test_counts(&res.output);
+    let ran = parsed.map_or(0, |c| usize::try_from(c.total).unwrap_or(usize::MAX));
+    let counts = parsed
         .map(|c| format!(", {} tests, {} failed", c.total, c.failed))
         .unwrap_or_default();
+    let mut summary = format!("spec tests {}{counts}", exit_word(&res.exit));
+    if status == CheckStatus::Passed && expected_min_tests > 0 && ran < expected_min_tests {
+        status = CheckStatus::Failed;
+        summary = format!(
+            "{summary}; only {ran} test(s) ran, locked specs expect at least {expected_min_tests}"
+        );
+    }
     Ok(CheckOutcome {
         kind: ProofKind::SpecTests,
         commit_sha: commit_sha.clone(),
         code_tree_oid: code_tree_oid.clone(),
         status,
-        summary: format!("spec tests {}{counts}", exit_word(&res.exit)),
+        summary,
         output_excerpt: excerpt(&res.output),
         duration_ms: res.duration_ms,
         artifact_commit: None,
@@ -168,7 +160,7 @@ pub(crate) async fn run_spec_command(
 async fn run_test_command(
     worktree: &Path,
     test_command: &[String],
-    sandbox: Option<&SandboxPolicy>,
+    sandbox: &SandboxPolicy,
     timeout: Duration,
 ) -> Result<ExecResult, CheckError> {
     let Some((program, args)) = test_command.split_first() else {

@@ -16,7 +16,9 @@ use crate::support::{
     two_families, usage,
 };
 
-/// Standard run whose merge reports a tampered spec file and an unreviewed commit.
+/// Standard run whose merge reports a tampered spec file and an unreviewed commit; the
+/// passing blind council on the final tree covers the unreviewed commit, so only the
+/// tampered spec is left to waive.
 fn run_with_two_waivable_blockers() -> R<(RunSnapshot, Vec<SchedulerAction>)> {
     let mut snap = snapshot(Rigour::Standard, &two_families(), &[])?;
     launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
@@ -33,7 +35,7 @@ fn run_with_two_waivable_blockers() -> R<(RunSnapshot, Vec<SchedulerAction>)> {
 }
 
 #[test]
-fn approving_one_gate_card_opens_the_next_blocker_then_completes() -> R {
+fn approving_the_gate_card_completes_once_council_covers_unreviewed_commits() -> R {
     let (mut snap, actions) = run_with_two_waivable_blockers()?;
     let first = opened_card(&actions)?;
     assert_eq!(snap.state, RunState::Paused);
@@ -42,33 +44,21 @@ fn approving_one_gate_card_opens_the_next_blocker_then_completes() -> R {
     assert_eq!(card.gate_id.as_deref(), Some("locked_spec_tests"));
     assert_eq!(card.kind, DecisionKind::GateOverride);
 
-    let next = resolve(&mut snap, &first, DecisionStatus::Approved, None)?;
-    let second = opened_card(&next)?;
-    assert_ne!(first, second);
+    let done = resolve(&mut snap, &first, DecisionStatus::Approved, None)?;
     assert_eq!(
-        snap.decisions.last().and_then(|c| c.gate_id.as_deref()),
-        Some("no_unreviewed_commits")
+        done,
+        vec![SchedulerAction::CompleteRun {
+            waived_gates: vec!["locked_spec_tests".to_owned()]
+        }]
     );
-    assert_eq!(snap.paused_from, Some(RunState::BlindCouncil));
     assert!(matches!(
         resolve(&mut snap, &first, DecisionStatus::Approved, None),
         Err(CoreError::InvalidTransition { .. })
     ));
-
-    let done = resolve(&mut snap, &second, DecisionStatus::Approved, None)?;
-    assert_eq!(
-        done,
-        vec![SchedulerAction::CompleteRun {
-            waived_gates: vec![
-                "locked_spec_tests".to_owned(),
-                "no_unreviewed_commits".to_owned()
-            ]
-        }]
-    );
     assert_eq!(snap.state, RunState::Completed);
     let gate = evaluate_completion_gate(&snap.gate_input());
     assert!(gate.passed);
-    assert_eq!(gate.approved_overrides.len(), 2);
+    assert_eq!(gate.approved_overrides.len(), 1);
     Ok(())
 }
 

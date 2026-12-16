@@ -325,4 +325,22 @@ pub struct SandboxPolicy {
     pub writable_worktree: String,
     pub extra_writable_caches: Vec<String>,
     pub denied_read_paths: Vec<String>,
+    /// Narrow agent session/log dirs (e.g. `~/.claude/projects`) that stay writable even under
+    /// `read_only`; never config files. Empty for checks and blind turns.
+    #[serde(default)]
+    pub writable_session_dirs: Vec<String>,
+}
+
+impl SandboxPolicy {
+    /// No OS sandbox: `worktree` is recorded but nothing is confined.
+    pub fn off(worktree: impl Into<String>) -> Self {
+        Self {
+            mode: SandboxMode::Off,
+            read_only: false,
+            writable_worktree: worktree.into(),
+            extra_writable_caches: Vec::new(),
+            denied_read_paths: Vec::new(),
+            writable_session_dirs: Vec::new(),
+        }
+    }
 }

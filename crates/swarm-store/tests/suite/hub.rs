@@ -1,6 +1,5 @@
 //! `HubStore`: repos, runs, `(run_id, card_id)`-scoped decision cards, PR babysitters.
 
-use swarm_core::config::ConfigLayer;
 use swarm_core::gates::{DecisionCard, DecisionKind, DecisionStatus};
 use swarm_core::ids::{DecisionCardId, RepoId, RunId};
 use swarm_core::scheduler::RunState;
@@ -18,7 +17,6 @@ fn repo(id: &str, path: &str) -> Res<HubRepoEntry> {
         path: path.to_owned(),
         default_base_branch: "main".to_owned(),
         github_enabled: false,
-        config_overrides: ConfigLayer::default(),
         created_at_utc: format!("2026-12-0{}T00:00:00Z", path.len() % 9),
     })
 }
@@ -43,6 +41,7 @@ fn run(id: &str, repo: &str) -> Res<HubRunEntry> {
         created_at_utc: format!("2026-12-10T00:00:0{}Z", id.len() % 10),
         updated_at_utc: "2026-12-10T00:00:00Z".to_owned(),
         finished_at_utc: None,
+        applied_at_utc: None,
     })
 }
 
@@ -92,20 +91,16 @@ async fn repo_crud() -> TestResult {
         .ok_or("dup path")?;
     assert!(matches!(dup, StoreError::ConstraintViolation(_)), "{dup:?}");
 
-    let overrides: ConfigLayer =
-        serde_json::from_str(r#"{"budget":{"max_cost_usd":0.1},"project":{"rigour":"formal"}}"#)?;
-    hub.update_repo_settings(&a.id, "develop", true, &overrides)
-        .await?;
+    hub.update_repo_settings(&a.id, "develop", true).await?;
     let updated = hub.get_repo(&a.id).await?.ok_or("repo")?;
     assert_eq!(
         (updated.default_base_branch.as_str(), updated.github_enabled),
         ("develop", true)
     );
-    assert_eq!(updated.config_overrides, overrides);
 
     let ghost = RepoId::parse("ghost")?;
     let err = hub
-        .update_repo_settings(&ghost, "x", false, &overrides)
+        .update_repo_settings(&ghost, "x", false)
         .await
         .err()
         .ok_or("missing")?;
@@ -167,11 +162,13 @@ async fn run_crud() -> TestResult {
         ..UsageMetrics::default()
     };
     hub.update_run_usage(&a1.id, &usage, "t3").await?;
+    hub.mark_run_applied(&a1.id, "t3a").await?;
     hub.update_run_budget(&a1.id, None, 99, "t4").await?;
     let got = hub.get_run(&a1.id).await?.ok_or("run")?;
     let mut want = a1;
     want.state = RunState::Completed;
     want.finished_at_utc = Some("t2".to_owned());
+    want.applied_at_utc = Some("t3a".to_owned());
     (
         want.total_input_tokens,
         want.total_output_tokens,

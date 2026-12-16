@@ -339,19 +339,23 @@ fn check_blind_council(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
     if !input.rigour.requires_blind_council() {
         return;
     }
-    let passed = match (input.council, input.current_code_tree_oid) {
-        (Some(round), Some(tree)) => {
-            round.code_tree_oid == *tree
-                && matches!(round.evaluate(), CouncilOutcome::Passed { .. })
-        }
-        _ => false,
-    };
-    if !passed {
+    if !blind_council_passed_on_current_tree(input) {
         out.push(blocker(
             "blind_council_passed",
             "Blind council review required",
             "no passing BlindCouncil round matches current code_tree_oid",
         ));
+    }
+}
+
+/// A `Passed` blind council round anchored to the current `code_tree_oid`.
+fn blind_council_passed_on_current_tree(input: &GateInput<'_>) -> bool {
+    match (input.council, input.current_code_tree_oid) {
+        (Some(round), Some(tree)) => {
+            round.code_tree_oid == *tree
+                && matches!(round.evaluate(), CouncilOutcome::Passed { .. })
+        }
+        _ => false,
     }
 }
 
@@ -390,7 +394,11 @@ fn check_project_checks(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
 }
 
 fn check_unreviewed_commits(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
-    if input.rigour.requires_ticket_review() && input.unreviewed_commits > 0 {
+    // A blind council that passed on the current tree reviewed the whole run diff, which
+    // covers `CouncilFixMerged` commits no ticket sign-off owns.
+    let council_reviewed =
+        input.rigour.requires_blind_council() && blind_council_passed_on_current_tree(input);
+    if input.rigour.requires_ticket_review() && input.unreviewed_commits > 0 && !council_reviewed {
         out.push(blocker(
             "no_unreviewed_commits",
             "Unreviewed commits on run-root",

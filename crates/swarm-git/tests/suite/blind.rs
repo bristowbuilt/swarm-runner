@@ -32,6 +32,10 @@ async fn export_has_files_and_zero_git_metadata() -> TestResult {
     let export = ws.export_blind_tree(c1.as_str(), "judge-1").await?;
     let root = export.path().to_path_buf();
     assert!(root.starts_with(ws.blind_export_root()));
+    assert!(
+        !root.starts_with(ws.run_dir()),
+        "exports live outside the run dir"
+    );
     assert_eq!(
         std::fs::read_to_string(root.join("nested/deep/file.txt"))?,
         "deep\n"
@@ -54,5 +58,33 @@ async fn export_has_files_and_zero_git_metadata() -> TestResult {
     let path = dropped.path().to_path_buf();
     drop(dropped);
     assert!(!path.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn escaping_symlinks_fail_the_export_closed() -> TestResult {
+    let fx = Fixture::new()?;
+    std::os::unix::fs::symlink("../../../../../../etc/hosts", fx.repo.join("escape"))?;
+    std::os::unix::fs::symlink("src/lib.rs", fx.repo.join("inside"))?;
+    let bad = commit_all(&fx.repo, "escaping link")?;
+    let ws = fx.run("run-s").await?;
+    let err = ws.export_blind_tree(bad.as_str(), "judge-1").await;
+    assert!(
+        matches!(err, Err(swarm_git::GitError::InvalidPath(_))),
+        "{err:?}"
+    );
+    assert!(
+        !ws.blind_export_root().join("judge-1").exists(),
+        "failed export is removed"
+    );
+
+    std::fs::remove_file(fx.repo.join("escape"))?;
+    let ok = commit_all(&fx.repo, "inside link only")?;
+    let export = ws.export_blind_tree(ok.as_str(), "judge-2").await?;
+    assert_eq!(
+        std::fs::read_to_string(export.path().join("inside"))?,
+        "pub fn a() {}\n"
+    );
     Ok(())
 }

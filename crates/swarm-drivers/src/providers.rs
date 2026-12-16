@@ -6,7 +6,6 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use swarm_core::ports::DriverKind;
-use swarm_core::types::{ModelFamily, classify_model_family};
 use swarm_sandbox::platform::{resolve_executable, std_command_with_path};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -23,8 +22,6 @@ pub struct ProviderHealth {
     pub version: Option<String>,
     /// Found and answered `--version` successfully.
     pub available: bool,
-    /// Model family the provider serves, for cross-family review independence.
-    pub family: ModelFamily,
     /// Human-readable status.
     pub detail: String,
 }
@@ -41,16 +38,13 @@ pub const fn default_binary(driver: DriverKind) -> (&'static str, &'static str) 
 
 /// Probes `custom_bin` (or the driver's default binary): resolves it on the login `PATH` and runs
 /// `--version` with a 5 s limit and stdin closed.
+///
+/// Model families are not guessed from binary names here: they come only from the resolved
+/// `(provider, model)` config pairs via `swarm_core::types::classify_model_family`.
 pub fn discover_provider(driver: DriverKind, custom_bin: Option<&str>) -> ProviderHealth {
-    let (default_bin, default_label) = default_binary(driver);
+    let (default_bin, _label) = default_binary(driver);
     let custom = custom_bin.map(str::trim).filter(|b| !b.is_empty());
     let binary = custom.unwrap_or(default_bin).to_owned();
-    let label = custom.map_or(default_label.to_owned(), |bin| {
-        Path::new(bin)
-            .file_stem()
-            .map_or_else(|| bin.to_owned(), |s| s.to_string_lossy().into_owned())
-    });
-    let family = classify_model_family(&label, "");
     let Some(path) = resolve_executable(&binary) else {
         return ProviderHealth {
             driver,
@@ -59,7 +53,6 @@ pub fn discover_provider(driver: DriverKind, custom_bin: Option<&str>) -> Provid
             path: None,
             version: None,
             available: false,
-            family,
         };
     };
     let (version, detail) = match probe_version(&path) {
@@ -72,7 +65,6 @@ pub fn discover_provider(driver: DriverKind, custom_bin: Option<&str>) -> Provid
         binary,
         path: Some(path),
         version,
-        family,
         detail,
     }
 }

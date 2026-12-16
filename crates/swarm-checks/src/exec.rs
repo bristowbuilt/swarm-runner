@@ -1,18 +1,17 @@
-//! Subprocess execution under a time limit (null stdin, own process tree, optional sandbox),
-//! plus the private `0700` scratch directory scripts are materialized into before they run.
+//! Subprocess execution under a time limit (null stdin, own process tree, the context's
+//! sandbox policy), plus the private `0700` scratch directories scripts are materialized into.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use swarm_core::gates::ProofKind;
 use swarm_core::ports::{CheckOutcome, CheckStatus};
 use swarm_core::types::SandboxPolicy;
-use swarm_sandbox::platform::{command_with_path, resolve_executable};
-use swarm_sandbox::{ManagedChild, SandboxError, build_sandboxed_command};
+use swarm_sandbox::platform::{create_private_dir, create_runtime_scratch_dir};
+use swarm_sandbox::{ManagedChild, SandboxError, TempProfileGuard, build_sandboxed_command};
 use tokio::io::AsyncReadExt as _;
 
 use crate::error::CheckError;
@@ -22,6 +21,8 @@ use crate::project_check::CheckContext;
 const PIPE_GRACE: Duration = Duration::from_secs(2);
 /// Bytes of combined output kept in a [`CheckOutcome::output_excerpt`].
 const EXCERPT_BYTES: usize = 8 * 1024;
+/// Per-pipe capture cap: the first and last `CAPTURE_HALF` bytes are kept (4 MiB in all).
+const CAPTURE_HALF: usize = 2 * 1024 * 1024;
 
 /// How a subprocess ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,13 +43,13 @@ pub(crate) struct ExecResult {
 }
 
 /// Runs `program args...` in `cwd` with `env`, stdin null, killing its whole process tree at
-/// `timeout`. With `sandbox`, the command is wrapped by [`build_sandboxed_command`].
+/// `timeout`, wrapped by [`build_sandboxed_command`] under `sandbox` (`Off` runs it directly).
 pub(crate) async fn run_process(
     program: &str,
     args: &[String],
     cwd: &Path,
     env: &BTreeMap<String, String>,
-    sandbox: Option<&SandboxPolicy>,
+    sandbox: &SandboxPolicy,
     timeout: Duration,
 ) -> ExecResult {
     let start = Instant::now();
@@ -63,23 +64,22 @@ pub(crate) async fn run_process(
     }
 }
 
+/// A running check process plus the Seatbelt profile it was launched with: `sandbox-exec`
+/// reads the profile after it starts, so the profile must outlive the whole process.
+struct ExecChild {
+    child: ManagedChild,
+    _profile: Option<TempProfileGuard>,
+}
+
 fn spawn(
     program: &str,
     args: &[String],
     cwd: &Path,
     env: &BTreeMap<String, String>,
-    sandbox: Option<&SandboxPolicy>,
-) -> Result<ManagedChild, SandboxError> {
-    let (mut cmd, guard) = if let Some(policy) = sandbox {
-        let prepared = build_sandboxed_command(policy, program, args, cwd, env)?;
-        (prepared.command, prepared.profile_guard)
-    } else {
-        let resolved = resolve_executable(program)
-            .ok_or_else(|| SandboxError::ExecutableNotFound(program.to_owned()))?;
-        let mut cmd = command_with_path(&resolved.to_string_lossy());
-        cmd.args(args).current_dir(cwd).envs(env);
-        (cmd, None)
-    };
+    sandbox: &SandboxPolicy,
+) -> Result<ExecChild, SandboxError> {
+    let prepared = build_sandboxed_command(sandbox, program, args, cwd, env)?;
+    let mut cmd = prepared.command;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -92,14 +92,17 @@ fn spawn(
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(20));
             }
-            other => break other,
+            other => break other?,
         }
     };
-    drop(guard);
-    child
+    Ok(ExecChild {
+        child,
+        _profile: prepared.profile_guard,
+    })
 }
 
-async fn wait_with_output(mut child: ManagedChild, timeout: Duration) -> (Exit, String) {
+async fn wait_with_output(mut exec: ExecChild, timeout: Duration) -> (Exit, String) {
+    let child = &mut exec.child;
     let stdout = drain(child.child_mut().stdout.take());
     let stderr = drain(child.child_mut().stderr.take());
     let exit = match tokio::time::timeout(timeout, child.wait()).await {
@@ -111,22 +114,49 @@ async fn wait_with_output(mut child: ManagedChild, timeout: Duration) -> (Exit, 
         },
     };
     let mut output = collect(stdout).await;
+    // Keep line-anchored summaries on stderr (e.g. `test result:`) on a line of their own.
+    if !output.is_empty() && !output.ends_with('\n') {
+        output.push('\n');
+    }
     output.push_str(&collect(stderr).await);
+    drop(exec);
     (exit, output)
 }
 
+/// Reads `pipe` to EOF keeping at most its first and last [`CAPTURE_HALF`] bytes.
 fn drain<R>(pipe: Option<R>) -> tokio::task::JoinHandle<Vec<u8>>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = pipe
-            && let Err(err) = pipe.read_to_end(&mut buf).await
-        {
-            tracing::debug!(%err, "check output pipe closed with an error");
+        let (mut head, mut tail, mut dropped) = (Vec::new(), VecDeque::<u8>::new(), 0usize);
+        let Some(mut pipe) = pipe else {
+            return head;
+        };
+        let mut chunk = vec![0u8; 64 * 1024];
+        loop {
+            let n = match pipe.read(&mut chunk).await {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) => {
+                    tracing::debug!(%err, "check output pipe closed with an error");
+                    break;
+                }
+            };
+            let mut data = chunk.get(..n).unwrap_or_default();
+            let room = CAPTURE_HALF.saturating_sub(head.len()).min(data.len());
+            head.extend_from_slice(data.get(..room).unwrap_or_default());
+            data = data.get(room..).unwrap_or_default();
+            tail.extend(data);
+            let excess = tail.len().saturating_sub(CAPTURE_HALF);
+            tail.drain(..excess);
+            dropped = dropped.saturating_add(excess);
         }
-        buf
+        if dropped > 0 {
+            head.extend_from_slice(format!("\n[... {dropped} bytes elided ...]\n").as_bytes());
+        }
+        head.extend(tail);
+        head
     })
 }
 
@@ -134,8 +164,8 @@ async fn collect(mut task: tokio::task::JoinHandle<Vec<u8>>) -> String {
     if let Ok(Ok(bytes)) = tokio::time::timeout(PIPE_GRACE, &mut task).await {
         String::from_utf8_lossy(&bytes).into_owned()
     } else {
-        // ponytail: a daemon still holding the pipe loses its output; kill the group after
-        // exit if that ever matters.
+        // `ManagedChild::wait` already killed the group, so only a process that left it
+        // (setsid) can still hold the pipe; its output is dropped.
         task.abort();
         String::new()
     }
@@ -253,35 +283,37 @@ async fn run_script(
         &full_args,
         &ctx.worktree_path,
         env,
-        ctx.sandbox.as_ref(),
+        &ctx.sandbox,
         ctx.timeout,
     )
     .await
 }
 
-/// A fresh, private (`0700` on Unix) temp directory removed on drop. Scripts loaded from the
-/// immutable base commit are written here, never into a worktree a builder can modify.
+/// A fresh, private (`0700` on Unix) directory removed on drop.
 #[derive(Debug)]
 pub(crate) struct ScratchDir(PathBuf);
 
 impl ScratchDir {
+    /// Hub-owned scratch under `~/.swarm-runner/runtime-scratch`: sandboxed checks can read and
+    /// run what is written here (scripts loaded from the immutable base commit) but never
+    /// modify it, unlike a worktree a builder controls or the shared temp dir.
     pub(crate) fn new(tag: &str) -> std::io::Result<Self> {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.subsec_nanos());
-        let name = format!(
-            "swarm-checks-{tag}-{}-{nanos}-{}",
-            std::process::id(),
-            COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        let path = std::env::temp_dir().join(name);
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        // `create` (not `create_all`) fails if the path already exists, so nobody can pre-plant it.
-        builder.create(&path)?;
-        Ok(Self(path))
+        create_runtime_scratch_dir(&format!("swarm-checks-{tag}")).map(Self)
+    }
+
+    /// A private dir in the system temp dir for a check's own output; grant it with
+    /// [`Self::grant`] so a sandboxed check (and Linux `bwrap`, which hides `/tmp`) can write it.
+    pub(crate) fn writable(tag: &str) -> std::io::Result<Self> {
+        create_private_dir(&std::env::temp_dir(), &format!("swarm-checks-{tag}")).map(Self)
+    }
+
+    /// `policy` plus this directory as an extra writable cache.
+    pub(crate) fn grant(&self, policy: &SandboxPolicy) -> SandboxPolicy {
+        let mut granted = policy.clone();
+        granted
+            .extra_writable_caches
+            .push(self.0.to_string_lossy().into_owned());
+        granted
     }
 
     pub(crate) fn path(&self) -> &Path {

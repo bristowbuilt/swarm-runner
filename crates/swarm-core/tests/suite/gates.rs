@@ -187,6 +187,23 @@ fn gates_pass_with_current_proofs_and_list_every_missing_obligation() -> R {
 }
 
 #[test]
+fn passed_council_on_current_tree_covers_council_fix_commits() -> R {
+    let f = Fixture::new()?;
+    let fixed = |rigour| GateInput {
+        unreviewed_commits: 2,
+        ..f.input(rigour)
+    };
+    assert!(evaluate_completion_gate(&fixed(Rigour::Standard)).passed);
+    assert_eq!(codes(&fixed(Rigour::Fast)), vec!["no_unreviewed_commits"]);
+    let no_council = GateInput {
+        council: None,
+        ..fixed(Rigour::Standard)
+    };
+    assert!(codes(&no_council).contains(&"no_unreviewed_commits".to_owned()));
+    Ok(())
+}
+
+#[test]
 fn unmerged_tickets_are_never_waivable() -> R {
     let mut f = Fixture::new()?;
     f.tickets[0].state = TicketState::Building;

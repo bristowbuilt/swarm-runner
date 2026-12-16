@@ -3,6 +3,10 @@
 //!
 //! Every `rev` argument is first resolved to a full [`CommitSha`] by [`rev_parse`], which
 //! rejects option-like input, so later commands only ever see validated hex.
+//!
+//! `repo`/`repo_or_wt` must be the owner's repository or a hub-only checkout: git discovers
+//! its git dir from that path, so never pass an agent-writable worktree (its `.git` pointer is
+//! untrusted). Run-root and builder worktrees go through `RunWorkspaces` instead.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -104,7 +108,7 @@ pub(crate) async fn status_paths(path: &Path) -> Result<Vec<String>, GitError> {
 /// excluded paths therefore never changes the result.
 pub async fn compute_code_tree_oid(repo_or_wt: &Path, rev: &str) -> Result<TreeOid, GitError> {
     let sha = rev_parse(repo_or_wt, rev).await?;
-    let index = TempPath::new("code-index");
+    let index = TempPath::new("code-index")?;
     let env = [("GIT_INDEX_FILE", utf8(index.path())?)];
     git_env(repo_or_wt, &["read-tree", sha.as_str()], &env).await?;
     let mut rm = vec![
@@ -266,28 +270,16 @@ pub async fn list_commits_between(
     from: &str,
     to: &str,
 ) -> Result<Vec<CommitSha>, GitError> {
-    commits_in_range(repo_or_wt, from, to, false).await
-}
-
-/// [`list_commits_between`], optionally skipping merge commits.
-pub(crate) async fn commits_in_range(
-    repo: &Path,
-    from: &str,
-    to: &str,
-    no_merges: bool,
-) -> Result<Vec<CommitSha>, GitError> {
-    let (a, b) = resolve_pair(repo, from, to).await?;
+    let (a, b) = resolve_pair(repo_or_wt, from, to).await?;
     let exclude = format!("^{a}");
-    let mut args = vec!["rev-list", "--reverse"];
-    if no_merges {
-        args.push("--no-merges");
-    }
-    args.extend([b.as_str(), exclude.as_str()]);
-    git(repo, &args)
-        .await?
-        .lines()
-        .map(|l| CommitSha::parse(l.trim()).map_err(|e| GitError::InvalidRef(e.to_string())))
-        .collect()
+    git(
+        repo_or_wt,
+        &["rev-list", "--reverse", b.as_str(), exclude.as_str()],
+    )
+    .await?
+    .lines()
+    .map(|l| CommitSha::parse(l.trim()).map_err(|e| GitError::InvalidRef(e.to_string())))
+    .collect()
 }
 
 async fn resolve_pair(

@@ -7,10 +7,9 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 use swarm_core::ids::{RepoId, RunId};
 
-use crate::cmd::{git, remove_path};
+use crate::cmd::{git, git_bool, remove_path};
 use crate::error::GitError;
-use crate::layout::{WorkspaceRoot, repo_id_from_path, run_branch_name};
-use crate::workspaces::delete_branch_if_exists;
+use crate::layout::{BLIND_EXPORTS_DIR, WorkspaceRoot, repo_id_from_path, run_branch_name};
 
 /// One `<root>/<repo-id>/<run-id>/` directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,15 +27,22 @@ pub struct GcReport {
     pub removed_dirs: Vec<PathBuf>,
     pub pruned_worktrees: Vec<PathBuf>,
     pub deleted_branches: Vec<String>,
+    /// Branches of removed runs kept because they are neither merged into `HEAD` nor listed
+    /// as deletable cancelled runs (their commits may still need applying).
+    pub kept_branches: Vec<String>,
 }
 
-/// Lists every run directory under `layout`; folders whose names are not valid ids are skipped.
+/// Lists every run directory under `layout`; folders whose names are not valid ids (and the
+/// `blind-exports` folder) are skipped.
 pub async fn scan_workspaces(layout: &WorkspaceRoot) -> Result<Vec<WorkspaceEntry>, GitError> {
     let mut found = Vec::new();
     for (repo_name, repo_dir) in subdirs(layout.path()).await? {
         let Ok(repo_id) = RepoId::parse(&repo_name) else {
             continue;
         };
+        if repo_name == BLIND_EXPORTS_DIR {
+            continue;
+        }
         for (run_name, path) in subdirs(&repo_dir).await? {
             let Ok(run_id) = RunId::parse(&run_name) else {
                 continue;
@@ -72,16 +78,18 @@ async fn subdirs(dir: &Path) -> Result<Vec<(String, PathBuf)>, GitError> {
     Ok(out)
 }
 
-/// Removes run directories not in `active_runs` (and, with `older_than_days`, not modified in
-/// that many days), then for each of `repo_paths` prunes worktree registrations that pointed
-/// into them (or anywhere already gone) and deletes the removed runs' `swarm/<run-id>`
-/// branches.
+/// Removes run directories (and their blind exports) not in `active_runs` (and, with
+/// `older_than_days`, not modified in that many days), then for each of `repo_paths` prunes
+/// worktree registrations that pointed into them (or anywhere already gone).
 ///
-/// `active_runs` must include every run whose branch still matters, e.g. a finished run not yet
-/// applied: its branch is deleted here. `dry_run` reports without changing anything.
+/// A removed run's `swarm/<run-id>` branch of a matching repo is deleted only when it is
+/// already an ancestor of that repo's `HEAD` (merged or applied) or the run is listed in
+/// `deletable_cancelled_runs`; any other branch (say, a finished run not applied yet) is kept
+/// and reported in `kept_branches`. `dry_run` reports without changing anything.
 pub async fn prune_workspaces(
     layout: &WorkspaceRoot,
     active_runs: &BTreeSet<RunId>,
+    deletable_cancelled_runs: &BTreeSet<RunId>,
     repo_paths: &[PathBuf],
     older_than_days: Option<u32>,
     dry_run: bool,
@@ -105,6 +113,7 @@ pub async fn prune_workspaces(
         let canonical = std::fs::canonicalize(&entry.path)?;
         if !dry_run {
             remove_path(&entry.path).await?;
+            remove_path(&layout.blind_export_dir(&entry.repo_id, &entry.run_id)).await?;
         }
         report.removed_dirs.push(entry.path.clone());
         removed.push((entry, canonical));
@@ -124,15 +133,19 @@ pub async fn prune_workspaces(
         }
         for (entry, _) in removed.iter().filter(|(e, _)| e.repo_id == repo_id) {
             let branch = run_branch_name(&entry.run_id);
-            let exists = if dry_run {
-                let full = format!("refs/heads/{branch}");
-                crate::cmd::git_bool(repo, &["show-ref", "--verify", "--quiet", &full]).await?
-            } else {
-                delete_branch_if_exists(repo, &branch).await?
-            };
-            if exists {
-                report.deleted_branches.push(branch);
+            let full = format!("refs/heads/{branch}");
+            if !git_bool(repo, &["show-ref", "--verify", "--quiet", &full]).await? {
+                continue;
             }
+            let landed = git_bool(repo, &["merge-base", "--is-ancestor", &full, "HEAD"]).await?;
+            if !landed && !deletable_cancelled_runs.contains(&entry.run_id) {
+                report.kept_branches.push(branch);
+                continue;
+            }
+            if !dry_run {
+                git(repo, &["update-ref", "-d", &full]).await?;
+            }
+            report.deleted_branches.push(branch);
         }
     }
     Ok(report)

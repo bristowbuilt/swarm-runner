@@ -106,8 +106,9 @@ pub struct EffectiveConfig {
 /// then validates the resolved budget and ratchet limits.
 ///
 /// The repo layer is untrusted (it ships with the code under review), so it may not
-/// disable the sandbox, widen writable caches, or set driver `command` argv; only the
-/// owner's global layer can.
+/// disable the sandbox, widen writable caches, set driver `command` argv, lower rigour, or
+/// loosen any budget/ratchet cap set by defaults + the owner's global layer. It may only
+/// tighten them (or add jigs, models without `command`, and extra `exclude_dirs`).
 pub fn merge_config_layers(
     base: &EffectiveConfig,
     global: &ConfigLayer,
@@ -116,6 +117,7 @@ pub fn merge_config_layers(
     reject_untrusted_repo_settings(repo)?;
     let mut resolved = base.clone();
     apply_layer(&mut resolved, global);
+    reject_repo_loosening(&resolved, repo)?;
     apply_layer(&mut resolved, repo);
     validate_cost_cap(resolved.budget.max_cost_usd)?;
     let budget = &resolved.budget;
@@ -157,6 +159,53 @@ fn reject_untrusted_repo_settings(repo: &ConfigLayer) -> Result<(), CoreError> {
         .any(|m| m.command.is_some())
     {
         return reject("models.*.command");
+    }
+    Ok(())
+}
+
+fn reject_repo_loosening(target: &EffectiveConfig, repo: &ConfigLayer) -> Result<(), CoreError> {
+    let reject = |what: &str| {
+        Err(CoreError::InvalidConfig(format!(
+            "repo .swarm.toml cannot loosen {what} beyond ~/.swarm-runner/config.toml; it may only tighten it"
+        )))
+    };
+    if repo.project.rigour.is_some_and(|r| r < target.rigour) {
+        return reject("project.rigour");
+    }
+    let (budget, cap) = (&repo.budget, &target.budget);
+    if let (Some(repo_cap), Some(global_cap)) = (budget.max_cost_usd, cap.max_cost_usd) {
+        // A NaN cap is incomparable and rejected too.
+        if !matches!(
+            repo_cap.partial_cmp(&global_cap),
+            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
+        ) {
+            return reject("budget.max_cost_usd");
+        }
+    }
+    if budget
+        .max_turns_per_worker
+        .is_some_and(|v| v > cap.max_turns_per_worker)
+    {
+        return reject("budget.max_turns_per_worker");
+    }
+    if budget
+        .max_concurrent_agent_turns
+        .is_some_and(|v| v > cap.max_concurrent_agent_turns)
+    {
+        return reject("budget.max_concurrent_agent_turns");
+    }
+    if budget
+        .max_concurrent_build_jobs
+        .is_some_and(|v| v > cap.max_concurrent_build_jobs)
+    {
+        return reject("budget.max_concurrent_build_jobs");
+    }
+    if repo
+        .ratchet
+        .max_file_lines
+        .is_some_and(|v| v > target.ratchet.max_file_lines)
+    {
+        return reject("ratchet.max_file_lines");
     }
     Ok(())
 }

@@ -7,10 +7,11 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use swarm_core::ports::{TurnOutcome, TurnRequest, TurnStatus};
-use swarm_core::types::UsageMetrics;
+use swarm_core::ports::{DriverKind, TurnOutcome, TurnRequest, TurnStatus};
+use swarm_core::types::{SandboxMode, SandboxPolicy, UsageMetrics};
+use swarm_sandbox::platform::user_home_dir;
 use swarm_sandbox::{ManagedChild, TempProfileGuard, build_sandboxed_command};
-use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -118,29 +119,61 @@ pub(crate) struct Spawned {
     pub(crate) stderr: StderrTail,
 }
 
-/// Spawns `program args` in the request's workspace under its sandbox policy, with stdout and
-/// stderr piped and stdin piped only when `interactive`.
+/// Every agent's transcript store under the home dir; a blind turn may read none of them.
+const TRANSCRIPT_STORES: [&str; 3] = [".claude/projects", ".codex/sessions", ".pi/agent/sessions"];
+
+/// The session and log dirs (under the home dir) each driver's agent must be able to write.
+fn session_stores(driver: DriverKind) -> &'static [&'static str] {
+    match driver {
+        DriverKind::ClaudeCli => &[".claude/projects", ".claude/debug", ".claude/todos"],
+        DriverKind::CodexCli => &[".codex/sessions", ".codex/log"],
+        DriverKind::PiRpc => &[".pi/agent/sessions"],
+        DriverKind::Acp => &[],
+    }
+}
+
+/// The request's sandbox policy plus agent session stores: a blind turn is denied every agent's
+/// transcripts; any other turn may write its own driver's session and log dirs, even when
+/// read-only (created up front under `Enforced`, since bwrap binds only existing dirs).
+pub fn turn_policy(req: &TurnRequest) -> SandboxPolicy {
+    let mut policy = req.sandbox.clone();
+    let Some(home) = user_home_dir() else {
+        return policy;
+    };
+    let path = |rel: &str| home.join(rel).to_str().map(str::to_owned);
+    if req.blinded {
+        let denied = TRANSCRIPT_STORES.iter().filter_map(|rel| path(rel));
+        policy.denied_read_paths.extend(denied);
+        return policy;
+    }
+    for rel in session_stores(req.driver) {
+        if policy.mode == SandboxMode::Enforced
+            && let Err(err) = std::fs::create_dir_all(home.join(rel))
+        {
+            tracing::debug!(%err, rel, "cannot create agent session dir");
+        }
+        policy.writable_session_dirs.extend(path(rel));
+    }
+    policy
+}
+
+/// Spawns `program args` in the request's workspace under [`turn_policy`], with stdin, stdout
+/// and stderr piped.
 pub(crate) fn spawn_agent(
     req: &TurnRequest,
     program: &str,
     args: &[String],
-    interactive: bool,
 ) -> Result<Spawned, DriverError> {
     let mut prepared = build_sandboxed_command(
-        &req.sandbox,
+        &turn_policy(req),
         program,
         args,
         Path::new(&req.workspace_path),
         &req.env,
     )?;
-    let stdin = if interactive {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    };
     prepared
         .command
-        .stdin(stdin)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = ManagedChild::spawn(&mut prepared.command)?;
@@ -150,6 +183,53 @@ pub(crate) fn spawn_agent(
         _profile: prepared.profile_guard,
         stderr,
     })
+}
+
+/// Longest line an agent may send; the excess is dropped (so the line no longer parses).
+pub const MAX_LINE_BYTES: usize = 1024 * 1024;
+
+/// Cancel-safe line reader that keeps at most [`MAX_LINE_BYTES`] of any one line.
+#[derive(Debug)]
+pub struct LineReader<R> {
+    inner: BufReader<R>,
+    buf: Vec<u8>,
+}
+
+impl<R: AsyncRead + Unpin> LineReader<R> {
+    pub fn new(pipe: R) -> Self {
+        Self {
+            inner: BufReader::new(pipe),
+            buf: Vec::new(),
+        }
+    }
+
+    /// The next line without its newline (lossy UTF-8), or `None` at EOF.
+    pub async fn next_line(&mut self) -> std::io::Result<Option<String>> {
+        loop {
+            let chunk = self.inner.fill_buf().await?;
+            if chunk.is_empty() {
+                if self.buf.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            let newline = chunk.iter().position(|b| *b == b'\n');
+            let part = chunk.get(..newline.unwrap_or(chunk.len())).unwrap_or(chunk);
+            let room = MAX_LINE_BYTES.saturating_sub(self.buf.len());
+            self.buf
+                .extend_from_slice(part.get(..room.min(part.len())).unwrap_or(part));
+            let used = part.len() + usize::from(newline.is_some());
+            self.inner.consume(used);
+            if newline.is_some() {
+                break;
+            }
+        }
+        let line = String::from_utf8_lossy(&self.buf)
+            .trim_end_matches('\r')
+            .to_owned();
+        self.buf.clear();
+        Ok(Some(line))
+    }
 }
 
 /// The last lines a child wrote to stderr, collected in the background.
@@ -165,7 +245,7 @@ impl StderrTail {
         let sink = Arc::clone(&lines);
         let task = pipe.map(|pipe| {
             tokio::spawn(async move {
-                let mut reader = BufReader::new(pipe).lines();
+                let mut reader = LineReader::new(pipe);
                 while let Ok(Some(line)) = reader.next_line().await {
                     let mut buf = sink.lock().unwrap_or_else(PoisonError::into_inner);
                     if buf.len() >= STDERR_TAIL_LINES {
@@ -212,9 +292,14 @@ pub(crate) async fn cancelled(cancel: &mut watch::Receiver<bool>) {
     }
 }
 
-/// Runs a one-shot CLI turn: spawns it with null stdin, feeds every stdout line to `apply`, and
-/// kills the process tree on timeout or cancellation (returning a `TimedOut`/`Cancelled`
-/// outcome that keeps whatever session and usage were seen).
+/// How long a CLI may linger after reporting the end of its turn before it is killed.
+const DONE_GRACE: Duration = Duration::from_secs(2);
+
+/// Runs a one-shot CLI turn: spawns it, writes the prompt to its stdin and closes it, feeds
+/// every stdout line to `apply`, and kills the process tree on timeout or cancellation
+/// (returning a `TimedOut`/`Cancelled` outcome that keeps whatever session and usage were
+/// seen). Once `apply` marks the turn done, the CLI gets [`DONE_GRACE`] to exit before it is
+/// killed and the turn counts as finished.
 pub(crate) async fn run_cli_turn(
     req: &TurnRequest,
     program: &str,
@@ -223,35 +308,70 @@ pub(crate) async fn run_cli_turn(
     timeout: Duration,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<TurnOutcome, DriverError> {
-    let mut spawned = spawn_agent(req, program, args, false)?;
+    let mut spawned = spawn_agent(req, program, args)?;
+    let pipe_err = || DriverError::Protocol(format!("{program}: stdio pipes unavailable"));
+    let mut stdin = spawned
+        .child
+        .child_mut()
+        .stdin
+        .take()
+        .ok_or_else(pipe_err)?;
     let stdout = spawned
         .child
         .child_mut()
         .stdout
         .take()
-        .ok_or_else(|| DriverError::Protocol(format!("{program}: stdout pipe unavailable")))?;
-    let mut lines = BufReader::new(stdout).lines();
+        .ok_or_else(pipe_err)?;
+    let prompt = req.prompt.clone().into_bytes();
+    // A writer task, so a prompt larger than the pipe buffer cannot stall the stdout loop;
+    // dropping `stdin` at its end closes it. A CLI that exits early breaks the pipe: its exit
+    // status tells the story.
+    let writer = tokio::spawn(async move {
+        if let Err(err) = async {
+            stdin.write_all(&prompt).await?;
+            stdin.flush().await
+        }
+        .await
+        {
+            tracing::debug!(%err, "agent stdin closed early");
+        }
+    });
+    let mut lines = LineReader::new(stdout);
     let mut acc = TurnAccumulator::resuming(req.session_id.as_deref());
     let deadline = tokio::time::Instant::now() + timeout;
     let interrupted = loop {
         tokio::select! {
             line = lines.next_line() => match line? {
-                Some(line) => apply(&mut acc, &line),
+                Some(line) => {
+                    apply(&mut acc, &line);
+                    if acc.done {
+                        break None;
+                    }
+                }
                 None => break None,
             },
             () = tokio::time::sleep_until(deadline) => break Some(TurnStatus::TimedOut),
             () = cancelled(&mut cancel) => break Some(TurnStatus::Cancelled),
         }
     };
+    writer.abort();
     if let Some(status) = interrupted {
         spawned.child.terminate().await?;
         return Ok(acc.into_outcome(status));
     }
-    let Ok(exit) = tokio::time::timeout_at(deadline, spawned.child.wait()).await else {
+    let exit_ok = if acc.done {
+        if let Ok(exit) = tokio::time::timeout(DONE_GRACE, spawned.child.wait()).await {
+            exit?.success()
+        } else {
+            spawned.child.terminate().await?;
+            true
+        }
+    } else if let Ok(exit) = tokio::time::timeout_at(deadline, spawned.child.wait()).await {
+        exit?.success()
+    } else {
         spawned.child.terminate().await?;
         return Ok(acc.into_outcome(TurnStatus::TimedOut));
     };
-    let exit = exit?;
     let stderr = spawned.stderr.finish().await;
-    Ok(acc.finish(exit.success(), &stderr))
+    Ok(acc.finish(exit_ok, &stderr))
 }

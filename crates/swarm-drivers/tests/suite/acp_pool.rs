@@ -70,6 +70,11 @@ async fn acp_new_session_then_warm_reuse_then_load() -> R {
         !third.final_text.contains("old history"),
         "replayed history is not this turn's text"
     );
+    assert_eq!(
+        third.usage.cost_usd,
+        Some(0.75),
+        "the replayed running cost belongs to earlier turns"
+    );
     exec.shutdown().await;
     Ok(())
 }

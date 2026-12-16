@@ -20,7 +20,6 @@ CREATE TABLE repos (
     path TEXT NOT NULL UNIQUE,
     default_base_branch TEXT NOT NULL,
     github_enabled INTEGER NOT NULL DEFAULT 0,
-    config_overrides_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
 );
 CREATE TABLE runs (
@@ -41,7 +40,8 @@ CREATE TABLE runs (
     total_cost_usd REAL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    finished_at TEXT
+    finished_at TEXT,
+    applied_at TEXT
 );
 CREATE INDEX idx_runs_repo ON runs(repo_id);
 CREATE TABLE decision_cards (

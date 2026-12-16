@@ -4,6 +4,8 @@ mod cache;
 mod common;
 mod config;
 mod counts;
+#[cfg(unix)]
+mod golden;
 mod jigs;
 mod plugins;
 mod spec;

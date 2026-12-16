@@ -69,9 +69,11 @@ impl VisualQaCheck {
                 0,
             ));
         };
+        // The runner script stays in read-only hub scratch; only `out` is writable to it.
         let dir = ScratchDir::new("visual")?;
-        let result_path = dir.path().join("result.json");
-        let config = runner_config(&serde_json::from_slice(&raw)?, &dir, &result_path)?;
+        let out = ScratchDir::writable("visual-out")?;
+        let result_path = out.path().join("result.json");
+        let config = runner_config(&serde_json::from_slice(&raw)?, &out, &result_path)?;
         let script = dir.write("visual_qa.cjs", VISUAL_QA_SCRIPT.as_bytes(), false)?;
         let config_path = dir.write("config.json", &serde_json::to_vec(&config)?, false)?;
         let args = [script, config_path].map(|p| p.to_string_lossy().into_owned());
@@ -81,7 +83,7 @@ impl VisualQaCheck {
             &args,
             &ctx.worktree_path,
             &BTreeMap::new(),
-            ctx.sandbox.as_ref(),
+            &out.grant(&ctx.sandbox),
             ctx.timeout,
         )
         .await;

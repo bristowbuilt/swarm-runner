@@ -45,7 +45,8 @@ pub fn windows_executable_candidates(name: &str, pathext: Option<&str>) -> Vec<S
 }
 
 /// Augments a `;`-separated Windows `PATH`: drops transient temp entries, de-duplicates
-/// case-insensitively, then appends `%APPDATA%\npm`, Node, Git and `<home>\.bun|.cargo|.local\bin`.
+/// case-insensitively, then appends `%APPDATA%\npm`, Node, Git (`cmd`, `bin`, and `usr\bin`
+/// so `sh.exe` resolves) and `<home>\.bun|.cargo|.local\bin`.
 pub fn augment_windows_path(
     current_path: &str,
     home: Option<&str>,
@@ -62,7 +63,9 @@ pub fn augment_windows_path(
         extras.push(format!(r"{appdata}\npm"));
     }
     extras.push(format!(r"{pf}\nodejs"));
-    extras.push(format!(r"{pf}\Git\cmd"));
+    for rel in [r"Git\cmd", r"Git\bin", r"Git\usr\bin"] {
+        extras.push(format!(r"{pf}\{rel}"));
+    }
     if let Some(home) = clean(home) {
         for rel in [r".bun\bin", r".cargo\bin", r".local\bin"] {
             extras.push(format!(r"{home}\{rel}"));
@@ -315,6 +318,8 @@ pub(crate) fn windows_fallback_dirs(home: Option<&Path>) -> Vec<PathBuf> {
         }
         dirs.push(programs);
     }
+    let pf = env_dir("ProgramFiles").unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    dirs.extend([r"Git\cmd", r"Git\bin", r"Git\usr\bin"].map(|rel| pf.join(rel)));
     if let Some(home) = home {
         dirs.extend([".cargo", ".bun", ".local"].map(|d| home.join(d).join("bin")));
     }

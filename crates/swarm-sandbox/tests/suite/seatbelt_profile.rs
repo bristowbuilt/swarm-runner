@@ -57,6 +57,31 @@ fn read_only_profile_omits_worktree_and_cache_write_rules() -> R {
 }
 
 #[test]
+fn git_pointer_scratch_and_session_dirs_are_handled() -> R {
+    let mut p = policy(SandboxMode::Enforced, WT, false);
+    p.writable_session_dirs = vec!["/nonexistent-swarm/home/.claude/projects".to_owned()];
+    let out = render_seatbelt_profile(&p, &caches())?;
+    let locked = out.rfind("(deny file-write*").ok_or("no locked block")?;
+    let tail = out.get(locked..).ok_or("slice")?;
+    assert!(tail.contains(&format!(r#"(subpath "{WT}/.git")"#)), "{out}");
+    let scratch = swarm_sandbox::platform::runtime_scratch_root();
+    assert!(
+        tail.contains(&format!("(subpath \"{}\")", scratch.display())),
+        "{out}"
+    );
+    let session = r#"(subpath "/nonexistent-swarm/home/.claude/projects")"#;
+    assert!(
+        out.get(..locked).is_some_and(|head| head.contains(session)),
+        "{out}"
+    );
+    // Session dirs stay writable for a read-only (non-blind) turn; nothing else does.
+    p.read_only = true;
+    let ro = render_seatbelt_profile(&p, &caches())?;
+    assert!(ro.contains(session) && !ro.contains(".cargo"), "{ro}");
+    Ok(())
+}
+
+#[test]
 fn denied_read_paths_get_read_and_write_denies_after_the_allows() -> R {
     let mut p = policy(SandboxMode::Enforced, WT, false);
     p.denied_read_paths = vec![

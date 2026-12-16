@@ -152,6 +152,46 @@ async fn denied_read_paths_are_unreadable_and_unwritable() -> R {
     Ok(())
 }
 
+#[tokio::test]
+async fn worktree_git_pointer_and_runtime_scratch_are_unwritable() -> R {
+    if !usable() {
+        return Ok(());
+    }
+    let s = Scene::new()?;
+    std::fs::write(s.wt.join(".git"), "gitdir: /trusted\n")?;
+    let p = s.policy(false)?;
+    for probe in [
+        "printf 'gitdir: /evil' > .git",
+        "rm -f .git",
+        "mv .git moved",
+    ] {
+        let out = sh(&p, &s.wt, probe).await?;
+        assert!(!out.status.success(), "{probe} succeeded: {out:?}");
+    }
+    assert_eq!(
+        std::fs::read_to_string(s.wt.join(".git"))?,
+        "gitdir: /trusted\n"
+    );
+    let ok = sh(&p, &s.wt, "printf y > src.txt").await?;
+    assert!(ok.status.success(), "{ok:?}");
+
+    let scratch = swarm_sandbox::platform::create_runtime_scratch_dir("sbx-test")?;
+    std::fs::write(scratch.join("hub.sh"), "echo hub")?;
+    let probe = format!(
+        "cat '{0}/hub.sh' && printf x > '{0}/hub.sh'",
+        scratch.display()
+    );
+    let out = sh(&p, &s.wt, &probe).await?;
+    let body = std::fs::read_to_string(scratch.join("hub.sh"));
+    std::fs::remove_dir_all(&scratch)?;
+    assert!(
+        !out.status.success() && out.stdout == b"echo hub",
+        "{out:?}"
+    );
+    assert_eq!(body?, "echo hub");
+    Ok(())
+}
+
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn profile_is_removed_on_drop_and_profiles_dir_is_sandbox_proof() -> R {

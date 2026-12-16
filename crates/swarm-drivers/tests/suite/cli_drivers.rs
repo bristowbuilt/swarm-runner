@@ -75,7 +75,7 @@ async fn claude_runs_under_enforced_sandbox() -> R {
         .await?;
     assert_eq!(out.status, TurnStatus::Completed, "{out:?}");
     assert!(out.final_text.ends_with("inside=yes outside=no"), "{out:?}");
-    assert!(scene.wt.join("inside.txt").exists());
+    assert!(scene.wt().join("inside.txt").exists());
     assert!(!scene.base.join("outside/escape.txt").exists());
     Ok(())
 }
@@ -124,7 +124,7 @@ async fn claude_cancel_keeps_session_and_stops_fast() -> R {
     let fake = scene.script("claude", FAKE_CLAUDE)?;
     let req = scene.request(DriverKind::ClaudeCli, &fake, "sleep")?;
     let (tx, rx) = watch::channel(false);
-    let started_marker = scene.wt.join("started");
+    let started_marker = scene.wt().join("started");
     tokio::spawn(async move {
         // Cancel only once the fake has printed its session line and is sleeping.
         while !started_marker.exists() {
@@ -154,5 +154,42 @@ async fn missing_binary_is_a_sandbox_error() -> R {
         matches!(err, Err(swarm_drivers::DriverError::Sandbox(_))),
         "{err:?}"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn claude_result_ends_the_turn_even_if_the_cli_lingers() -> R {
+    let scene = Scene::new()?;
+    let fake = scene.script("claude", FAKE_CLAUDE)?;
+    let req = scene.request(DriverKind::ClaudeCli, &fake, "linger")?;
+    let started = Instant::now();
+    let out = LiveDriverExecutor::default()
+        .execute_turn(&req, TURN, idle())
+        .await?;
+    assert_eq!(out.status, TurnStatus::Completed, "{out:?}");
+    assert!(
+        out.final_text.starts_with("resume= prompt=linger"),
+        "{out:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(10));
+    Ok(())
+}
+
+#[tokio::test]
+async fn codex_refuses_blind_and_scout_turns() -> R {
+    let scene = Scene::new()?;
+    let fake = scene.script("codex", FAKE_CODEX)?;
+    let mut blind = scene.request(DriverKind::CodexCli, &fake, "judge")?;
+    blind.blinded = true;
+    let mut scout = scene.request(DriverKind::CodexCli, &fake, "look")?;
+    scout.role = swarm_core::types::RoleId::Scout;
+    let exec = LiveDriverExecutor::default();
+    for req in [blind, scout] {
+        let err = exec.execute_turn(&req, TURN, idle()).await;
+        assert!(
+            matches!(err, Err(swarm_drivers::DriverError::Protocol(_))),
+            "{err:?}"
+        );
+    }
     Ok(())
 }

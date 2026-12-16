@@ -26,7 +26,7 @@ async fn concurrent_runs_are_isolated_from_each_other_and_the_owner() -> TestRes
     let (swarm_git::MergePrep::Ready(ma), swarm_git::MergePrep::Ready(mb)) = (ma, mb) else {
         return Err("unexpected conflict".into());
     };
-    let none = std::collections::BTreeSet::new();
+    let none: [swarm_core::ids::CommitSha; 0] = [];
     tokio::try_join!(ma.commit(&none, &[]), mb.commit(&none, &[]))?;
 
     assert!(a.run_root_path().join("src/a.rs").is_file());

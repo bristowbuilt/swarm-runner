@@ -186,17 +186,16 @@ async fn corrupt_hub_rows_fail_loud() -> TestResult {
     let (_dir, path, hub) = hub_store().await?;
     let conn = raw(&path)?;
     conn.execute_batch(
-        "INSERT INTO repos (id, name, path, default_base_branch, config_overrides_json, created_at) \
-         VALUES ('repo-1', 'r', '/r', 'main', '{\"unknown_table\": {}}', 't')",
+        "INSERT INTO repos (id, name, path, default_base_branch, github_enabled, created_at) \
+         VALUES ('repo-1', 'r', '/r', 'main', 7, 't')",
     )?;
     assert_corrupt(
         hub.get_repo(&repo_id()?).await.err(),
         "repos",
-        "config_overrides_json",
+        "github_enabled",
     )?;
     conn.execute_batch(
-        "UPDATE repos SET config_overrides_json = '{}', github_enabled = 7; \
-         INSERT INTO runs (id, repo_id, title, goal, rigour, state, base_branch, base_sha, \
+        "INSERT INTO runs (id, repo_id, title, goal, rigour, state, base_branch, base_sha, \
            run_branch, run_root_path, max_turns_per_worker, created_at, updated_at) \
          VALUES ('run-1', 'repo-1', 't', 'g', 'extreme', 'running', 'main', \
            '0101010101010101010101010101010101010101', 'swarm/run-1', '/x', 40, 't', 't')",

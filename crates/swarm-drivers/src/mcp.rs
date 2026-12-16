@@ -1,6 +1,7 @@
 //! MCP server passthrough: a turn names a Claude-style `{"mcpServers": {...}}` JSON file in
-//! `TurnRequest.env[SWARM_MCP_CONFIG]`; each driver hands those servers to its agent
-//! (`--mcp-config`, `-c mcp_servers.*`, or ACP `mcpServers`), blind turns included.
+//! `TurnRequest.env[SWARM_MCP_CONFIG]`. Claude (`--mcp-config`), Codex (`-c mcp_servers.*`)
+//! and ACP (`mcpServers`) hand those servers to their agent, blind turns included. Pi RPC does
+//! **not**: pi has no MCP client, so the variable is only passed through in its environment.
 
 use std::collections::BTreeMap;
 

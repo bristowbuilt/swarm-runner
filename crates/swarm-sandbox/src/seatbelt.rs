@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use swarm_core::types::SandboxPolicy;
 
 use crate::error::SandboxError;
+use crate::platform::runtime_scratch_root;
 use crate::policy::{
-    cache_roots, check_path, denied_paths, protected_bin_dirs, with_canonical, worktree,
+    cache_roots, check_path, denied_paths, protected_bin_dirs, session_dirs, with_canonical,
+    worktree,
 };
 
 const DEV_LITERALS: [&str; 5] = [
@@ -20,9 +22,10 @@ const DEV_LITERALS: [&str; 5] = [
 const TEMP_ROOTS: [&str; 4] = ["/dev/fd", "/tmp", "/private/tmp", "/private/var/folders"];
 
 /// Renders an SBPL profile: `(allow default)` with every file write denied except the device
-/// nodes, temp roots (`/tmp`, `/private/tmp`, `/private/var/folders`, `$TMPDIR`) and, unless
-/// `read_only`, the worktree and cache roots. Login-`PATH` dirs inside caches and the profile
-/// directory itself stay unwritable. Each `denied_read_paths` entry gets trailing
+/// nodes, temp roots (`/tmp`, `/private/tmp`, `/private/var/folders`, `$TMPDIR`), the
+/// `writable_session_dirs` and, unless `read_only`, the worktree and cache roots. Login-`PATH`
+/// dirs inside caches, `<worktree>/.git` (file or directory), the hub's runtime scratch root and
+/// the profile directory itself stay unwritable. Each `denied_read_paths` entry gets trailing
 /// `(deny file-read*)` and `(deny file-write*)` rules (raw and canonical), which override the
 /// earlier allows because later SBPL rules win.
 ///
@@ -35,6 +38,7 @@ pub fn render_seatbelt_profile(
     let worktree = worktree(policy)?;
     let caches = cache_roots(policy, default_caches)?;
     let denied = denied_paths(policy)?;
+    let sessions = session_dirs(policy)?;
 
     let mut allow: Vec<String> = DEV_LITERALS.iter().map(|p| literal(p)).collect();
     allow.extend(TEMP_ROOTS.iter().map(|p| subpath(Path::new(p))));
@@ -47,11 +51,22 @@ pub fn render_seatbelt_profile(
         let roots = worktree.iter().chain(&caches);
         allow.extend(roots.flat_map(|r| with_canonical(r)).map(|p| subpath(&p)));
     }
+    allow.extend(
+        sessions
+            .iter()
+            .flat_map(|r| with_canonical(r))
+            .map(|p| subpath(&p)),
+    );
 
     let mut locked: Vec<PathBuf> = with_canonical(&std::env::temp_dir())
         .into_iter()
         .map(|t| t.join(PROFILE_DIR_NAME))
         .collect();
+    locked.push(runtime_scratch_root());
+    // A builder must never swap the worktree's `.git` pointer for one that runs hub-side code.
+    if !policy.read_only {
+        locked.extend(worktree.iter().map(|wt| wt.join(".git")));
+    }
     locked.extend(protected_bin_dirs(&caches));
     let locked: Vec<String> = locked
         .iter()

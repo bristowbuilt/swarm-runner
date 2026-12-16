@@ -4,7 +4,7 @@
 //! and PDD spec evidence (red-test + anti-hollow, locked-hash verified spec test runs).
 //!
 //! Every subprocess runs with stdin null in its own process tree, is killed at its time limit,
-//! and runs under the caller's `SandboxPolicy` when one is given.
+//! and runs under the context's required `SandboxPolicy` (`SandboxPolicy::off` when unsandboxed).
 
 #![forbid(unsafe_code)]
 
@@ -31,5 +31,5 @@ pub use project_check::{
     BoxFuture, CheckContext, ProjectCheck, ProjectCheckRegistry, trigger_matches,
 };
 pub use runner::{CheckRunner, DEFAULT_CHECK_TIMEOUT};
-pub use spec_runner::{run_locked_spec_tests, verify_red_test, verify_spec_integrity};
+pub use spec_runner::verify_spec_integrity;
 pub use test_counts::{TestCounts, parse_test_counts};

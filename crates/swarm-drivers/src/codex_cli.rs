@@ -8,6 +8,7 @@ use swarm_core::ports::{TurnOutcome, TurnRequest};
 use swarm_core::types::SandboxMode;
 use tokio::sync::watch;
 
+use crate::claude_cli::is_shell_denied;
 use crate::error::DriverError;
 use crate::mcp::{McpServer, load_mcp_servers};
 use crate::stream::{TurnAccumulator, run_cli_turn, split_command};
@@ -46,8 +47,8 @@ fn mcp_overrides(servers: &[McpServer]) -> Vec<String> {
     out
 }
 
-/// Arguments after the program and any `request.command` prefix; the prompt goes last, after
-/// `--` (and the resumed session id), so stdin can stay closed.
+/// Arguments after the program and any `request.command` prefix. The prompt is not on argv:
+/// the trailing `-` (after the resumed session id) makes codex read it from stdin.
 pub fn build_args(req: &TurnRequest, mcp: &[McpServer]) -> Vec<String> {
     let resume = req
         .session_id
@@ -87,7 +88,7 @@ pub fn build_args(req: &TurnRequest, mcp: &[McpServer]) -> Vec<String> {
     if let Some(session) = resume {
         args.push(session.to_owned());
     }
-    args.push(req.prompt.clone());
+    args.push("-".to_owned());
     args
 }
 
@@ -169,12 +170,19 @@ fn apply_item(acc: &mut TurnAccumulator, item: &Value) {
     }
 }
 
-/// Runs one Codex CLI turn.
+/// Runs one Codex CLI turn. Codex has no read-only tool mode under our sandbox (it runs with
+/// `danger-full-access` there) and keeps transcripts we cannot switch off, so blind and Scout
+/// turns are refused.
 pub async fn run_turn(
     req: &TurnRequest,
     timeout: Duration,
     cancel: watch::Receiver<bool>,
 ) -> Result<TurnOutcome, DriverError> {
+    if is_shell_denied(req) {
+        return Err(DriverError::Protocol(
+            "codex cannot serve blind or scout turns (no shell-free tool mode)".to_owned(),
+        ));
+    }
     let (program, mut args) = split_command(req, DEFAULT_PROGRAM, &[])?;
     args.extend(build_args(req, &load_mcp_servers(req)?));
     run_cli_turn(req, &program, &args, apply_line, timeout, cancel).await

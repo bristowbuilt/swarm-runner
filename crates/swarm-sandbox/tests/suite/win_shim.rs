@@ -57,6 +57,8 @@ fn windows_path_is_augmented_deduplicated_and_cleaned() {
     for expected in [
         r"C:\Program Files\nodejs",
         r"C:\Program Files\Git\cmd",
+        r"C:\Program Files\Git\bin",
+        r"C:\Program Files\Git\usr\bin",
         r"C:\Users\al\.cargo\bin",
         r"C:\Users\al\.local\bin",
     ] {

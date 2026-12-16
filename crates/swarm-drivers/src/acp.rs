@@ -162,11 +162,18 @@ async fn align_session(
     let cwd = req.workspace_path.as_str();
     let mcp = mcp_servers_json(&load_mcp_servers(req)?);
     let mut opened = None;
+    // A loaded session replays its history, including the running cost it had reached: that
+    // cost belongs to earlier turns, so it seeds `cost_seen` instead of being charged again.
+    let mut replayed_cost = 0.0;
     if let Some(want) = wanted.filter(|_| session.load_session) {
         let params = json!({ "sessionId": want, "cwd": cwd, "mcpServers": mcp });
-        let reply = call(io, session, req, "session/load", params).await?;
+        let id = session.next_id();
+        io.send(&request(id, "session/load", &params)).await?;
+        let mut history = TurnAccumulator::default();
+        let reply = read_until(io, id, Some(req), Some(&mut history)).await?;
         if reply.get("error").is_none() {
             opened = Some(want.to_owned());
+            replayed_cost = history.usage.cost_usd.unwrap_or(0.0);
         }
     }
     let id = if let Some(id) = opened {
@@ -183,7 +190,7 @@ async fn align_session(
             })?
     };
     session.session_id = Some(id.clone());
-    session.cost_seen = 0.0;
+    session.cost_seen = replayed_cost;
     session.used = false;
     let model = req.model.trim();
     if !model.is_empty() {

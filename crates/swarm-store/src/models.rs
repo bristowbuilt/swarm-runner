@@ -1,7 +1,6 @@
 //! Row models for `hub.db` and the operational (non-snapshot) tables of `run.db`.
 
 use serde::{Deserialize, Serialize};
-use swarm_core::config::ConfigLayer;
 use swarm_core::gates::DecisionCard;
 use swarm_core::ids::{CommitSha, MemberName, RepoId, RunId, TicketId};
 use swarm_core::ports::{DomainEvent, RepoRecord, RunRecord, TurnStatus};
@@ -16,8 +15,6 @@ pub struct HubRepoEntry {
     pub path: String,
     pub default_base_branch: String,
     pub github_enabled: bool,
-    /// Per-repo config layer overrides (`config_overrides_json`).
-    pub config_overrides: ConfigLayer,
     pub created_at_utc: String,
 }
 
@@ -53,6 +50,8 @@ pub struct HubRunEntry {
     pub created_at_utc: String,
     pub updated_at_utc: String,
     pub finished_at_utc: Option<String>,
+    /// When the run branch was applied onto the repo's base branch (local landing).
+    pub applied_at_utc: Option<String>,
 }
 
 impl HubRunEntry {

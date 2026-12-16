@@ -8,9 +8,7 @@ pub(crate) fn policy(mode: SandboxMode, worktree: &str, read_only: bool) -> Sand
     SandboxPolicy {
         mode,
         read_only,
-        writable_worktree: worktree.to_owned(),
-        extra_writable_caches: Vec::new(),
-        denied_read_paths: Vec::new(),
+        ..SandboxPolicy::off(worktree)
     }
 }
 

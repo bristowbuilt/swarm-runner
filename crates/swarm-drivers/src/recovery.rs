@@ -105,10 +105,7 @@ fn classify_status(status: &TurnStatus) -> Option<FailureClass> {
 
 fn classify_error(err: &DriverError) -> FailureClass {
     match err {
-        DriverError::Timeout { .. } => FailureClass::TimedOut,
-        DriverError::Cancelled => FailureClass::Cancelled,
         DriverError::SpawnFailed(_)
-        | DriverError::UnsupportedDriver(_)
         | DriverError::Sandbox(
             SandboxError::ExecutableNotFound(_)
             | SandboxError::InvalidPolicy(_)

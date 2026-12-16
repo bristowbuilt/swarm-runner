@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use swarm_core::ids::{MemberName, RunId};
 use swarm_core::ports::{DriverKind, TurnRequest};
-use swarm_core::types::{RoleId, SandboxMode, SandboxPolicy};
+use swarm_core::types::{RoleId, SandboxPolicy};
 use tempfile::TempDir;
 
 pub(crate) type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -15,7 +15,6 @@ pub(crate) type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 pub(crate) struct Scene {
     _guard: TempDir,
     pub(crate) base: PathBuf,
-    pub(crate) wt: PathBuf,
 }
 
 impl Scene {
@@ -28,10 +27,14 @@ impl Scene {
             std::fs::create_dir_all(base.join(dir))?;
         }
         Ok(Self {
-            wt: base.join("wt"),
             base,
             _guard: guard,
         })
+    }
+
+    /// The workspace dir.
+    pub(crate) fn wt(&self) -> PathBuf {
+        self.base.join("wt")
     }
 
     /// Writes an executable `/bin/sh` script named `name` into `bin/`.
@@ -59,18 +62,12 @@ impl Scene {
             driver,
             provider: format!("{driver:?}").to_ascii_lowercase(),
             model: "test-model".to_owned(),
-            workspace_path: path_str(&self.wt)?,
+            workspace_path: path_str(&self.wt())?,
             command: Some(vec![program.to_owned()]),
             env: BTreeMap::new(),
             prompt: prompt.to_owned(),
             session_id: None,
-            sandbox: SandboxPolicy {
-                mode: SandboxMode::Off,
-                read_only: false,
-                writable_worktree: path_str(&self.wt)?,
-                extra_writable_caches: Vec::new(),
-                denied_read_paths: Vec::new(),
-            },
+            sandbox: SandboxPolicy::off(path_str(&self.wt())?),
         })
     }
 }
@@ -80,6 +77,7 @@ pub(crate) fn path_str(path: &Path) -> R<String> {
 }
 
 /// Live kernel sandboxing works here: always on macOS, on Linux only when `bwrap` runs.
+#[cfg(unix)]
 pub(crate) fn sandbox_usable() -> bool {
     if cfg!(target_os = "macos") {
         return true;
@@ -92,15 +90,17 @@ pub(crate) fn sandbox_usable() -> bool {
             .is_ok_and(|s| s.success())
 }
 
-/// Fake `claude -p --output-format stream-json`: echoes `--resume`, the prompt, and whether it
-/// could write inside (`$PWD`) and outside (`$OUTSIDE`) the workspace; `sleep` prompts hang.
+/// Fake `claude -p --output-format stream-json`: echoes `--resume`, the prompt (read from
+/// stdin), and whether it could write inside (`$PWD`) and outside (`$OUTSIDE`) the workspace;
+/// `sleep` prompts hang before answering, `linger` prompts hang after their result.
+#[cfg(unix)]
 pub(crate) const FAKE_CLAUDE: &str = r#"
 resume=""; prev=""
 for a in "$@"; do
   [ "$prev" = "--resume" ] && resume="$a"
   prev="$a"
 done
-prompt="$a"
+prompt=$(cat)
 sid="${resume:-claude-sess-1}"
 printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$sid"
 case "$prompt" in
@@ -114,9 +114,12 @@ touch "$PWD/inside.txt" 2>/dev/null && inside=yes
 [ -n "$OUTSIDE" ] && touch "$OUTSIDE/escape.txt" 2>/dev/null && outside=yes
 printf '{"type":"assistant","message":{"content":[{"type":"text","text":"partial"}]},"session_id":"%s"}\n' "$sid"
 printf '{"type":"result","subtype":"success","is_error":false,"result":"resume=%s prompt=%s inside=%s outside=%s","session_id":"%s","total_cost_usd":0.25,"usage":{"input_tokens":100,"cache_creation_input_tokens":20,"output_tokens":50,"cache_read_input_tokens":30}}\n' "$resume" "$prompt" "$inside" "$outside" "$sid"
+case "$prompt" in *linger*) sleep 30 ;; esac
 "#;
 
-/// Fake `codex exec --json`: reports `mode=new|resume`, the resumed thread id, and usage.
+/// Fake `codex exec --json`: reports `mode=new|resume`, the resumed thread id, and usage; the
+/// prompt must come from stdin (argv ends with `-`).
+#[cfg(unix)]
 pub(crate) const FAKE_CODEX: &str = r#"
 mode=new; [ "$2" = "resume" ] && mode=resume
 after=0; first=""
@@ -124,7 +127,8 @@ for a in "$@"; do
   if [ "$after" = 1 ] && [ -z "$first" ]; then first="$a"; fi
   [ "$a" = "--" ] && after=1
 done
-prompt="$a"
+[ "$a" = "-" ] || { echo "prompt on argv: $a" >&2; exit 9; }
+prompt=$(cat)
 if [ "$mode" = resume ]; then sid="$first"; else sid="codex-thread-1"; fi
 case "$prompt" in *sleep*) sleep 30 ;; esac
 printf '{"type":"thread.started","thread_id":"%s"}\n' "$sid"
@@ -136,6 +140,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":120,"cached_input_token
 
 /// Fake `pi --mode rpc`: answers `get_state`, session commands and prompts with its PID; a
 /// prompt containing `die` exits before replying.
+#[cfg(unix)]
 pub(crate) const FAKE_PI: &str = r#"
 sid="pi-sess-$$"; n=0
 while IFS= read -r line; do
@@ -158,9 +163,11 @@ while IFS= read -r line; do
 done
 "#;
 
-/// Fake ACP agent: `initialize` (with `loadSession`), `session/new|load`, model config, and
+/// Fake ACP agent: `initialize` (with `loadSession`), `session/new|load` (a load replays two
+/// turns and their 1.25 running cost), model config, and
 /// `session/prompt` replying `pid`, session, MCP and permission details plus usage; a `slow`
 /// prompt waits for `session/cancel`; a `perm` prompt asks to run a shell command first.
+#[cfg(unix)]
 pub(crate) const FAKE_ACP: &str = r#"
 pending=""; n=0; loaded=no; mcp=no; turns=0
 while IFS= read -r line; do
@@ -173,8 +180,9 @@ while IFS= read -r line; do
       case "$line" in *'"command":"mcp-bridge"'*) mcp=yes ;; esac
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"acp-%s-%s"}}\n' "$id" "$$" "$n" ;;
     *'"method":"session/load"'*)
-      loaded=yes
+      loaded=yes; turns=2
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old history"}}}}\n'
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":10,"size":100,"cost":{"amount":1.25,"currency":"USD"}}}}\n'
       printf '{"jsonrpc":"2.0","id":%s,"result":null}\n' "$id" ;;
     *'"method":"session/set_config_option"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
@@ -190,7 +198,7 @@ while IFS= read -r line; do
         perm=$(printf '%s' "$answer" | sed -n 's/.*"optionId":"\([^"]*\)".*/\1/p') ;;
       esac
       turns=$((turns+1))
-      case $turns in 1) cost=0.5 ;; *) cost=1.25 ;; esac
+      case $turns in 1) cost=0.5 ;; 2) cost=1.25 ;; *) cost=2 ;; esac
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"pid=%s "}}}}\n' "$$"
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"session=%s loaded=%s mcp=%s perm=%s"}}}}\n' "$sid" "$loaded" "$mcp" "$perm"
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":10,"size":100,"cost":{"amount":%s,"currency":"USD"}}}}\n' "$cost"

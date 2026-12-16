@@ -102,7 +102,8 @@ impl FormalCheck {
                 0,
             ));
         };
-        let meta = ScratchDir::new("tlc")?;
+        let meta = ScratchDir::writable("tlc")?;
+        let sandbox = meta.grant(&ctx.sandbox);
         let (mut status, mut lines, mut logs, mut ms) = (CheckStatus::Passed, vec![], vec![], 0u64);
         for (tla, cfg) in &specs {
             let mut args = lead.clone();
@@ -121,7 +122,7 @@ impl FormalCheck {
                 &args,
                 cwd,
                 &BTreeMap::new(),
-                ctx.sandbox.as_ref(),
+                &sandbox,
                 ctx.timeout,
             )
             .await;

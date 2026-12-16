@@ -39,14 +39,18 @@ const IN_PROGRESS: &[&str] = &[
 /// Lands `run_branch` onto the branch checked out at `repo_path`.
 ///
 /// `target_branch`, when given, must be that checked-out branch (this never switches the
-/// owner's branch). Refuses with [`GitError::DirtyWorktree`] when the checkout has modified,
-/// staged or untracked files, or an operation in progress. A fast-forward moves the checkout
-/// with `merge --ff-only`; otherwise the merge is computed without touching the checkout and a
-/// conflict fails with [`GitError::Conflict`] leaving everything as it was. Owner hooks run.
+/// owner's branch). `expected_head`, when given, must still be the checkout's `HEAD`. Refuses
+/// with [`GitError::DirtyWorktree`] when the checkout has modified, staged or untracked files,
+/// or an operation in progress. A fast-forward moves the checkout with `merge --ff-only`;
+/// otherwise the merge is computed without touching the checkout and a conflict fails with
+/// [`GitError::Conflict`] leaving everything as it was. Owner hooks run. Nothing is ever reset:
+/// if `HEAD` moves before or during the apply, it fails with [`GitError::InvalidRef`] and the
+/// owner's commits stay where they are. The returned `head_sha` is the real post-apply `HEAD`.
 pub async fn apply_run_branch(
     repo_path: &Path,
     run_branch: &str,
     target_branch: Option<&str>,
+    expected_head: Option<&CommitSha>,
 ) -> Result<ApplyOutcome, GitError> {
     let run_sha = rev_parse(repo_path, &format!("refs/heads/{run_branch}")).await?;
     let current = git(repo_path, &["symbolic-ref", "--quiet", "--short", "HEAD"])
@@ -62,6 +66,11 @@ pub async fn apply_run_branch(
     refuse_unclean(repo_path).await?;
 
     let head = rev_parse_head(repo_path).await?;
+    if let Some(expected) = expected_head.filter(|e| **e != head) {
+        return Err(GitError::InvalidRef(format!(
+            "{current} moved from {expected} to {head}; review the new state before applying"
+        )));
+    }
     if is_ancestor(repo_path, &run_sha, &head).await? {
         return Ok(ApplyOutcome::FastForwarded {
             target_branch: current,
@@ -77,6 +86,15 @@ pub async fn apply_run_branch(
             TreeMerge::Conflict(detail) => return Err(GitError::Conflict(detail)),
         }
     };
+    let moved = |now: &CommitSha| {
+        GitError::InvalidRef(format!(
+            "{current} moved to {now} during the apply; nothing was rewound"
+        ))
+    };
+    let now = rev_parse_head(repo_path).await?;
+    if now != head {
+        return Err(moved(&now));
+    }
     // `target` always has `head` as an ancestor, so moving the checkout is a fast-forward:
     // git refuses (changing nothing) rather than overwrite an ignored or untracked file.
     let args = [
@@ -92,21 +110,21 @@ pub async fn apply_run_branch(
     ];
     let out = git_output(repo_path, &args, &[], true).await?;
     let new_head = rev_parse_head(repo_path).await?;
-    if !is_ancestor(repo_path, &target, &new_head).await? {
-        if new_head != head {
-            git(repo_path, &["reset", "--keep", head.as_str()]).await?;
-        }
+    if new_head == head {
         return Err(GitError::Conflict(failure(&args, &out).to_string()));
+    }
+    if new_head != target {
+        return Err(moved(&new_head));
     }
     Ok(if merged {
         ApplyOutcome::Merged {
             target_branch: current,
-            head_sha: target,
+            head_sha: new_head,
         }
     } else {
         ApplyOutcome::FastForwarded {
             target_branch: current,
-            head_sha: target,
+            head_sha: new_head,
         }
     })
 }

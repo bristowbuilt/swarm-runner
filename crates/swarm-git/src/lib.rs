@@ -16,6 +16,7 @@ pub mod gc;
 pub mod layout;
 pub mod merge;
 pub mod tree;
+mod trusted;
 pub mod workspaces;
 
 pub use apply::{ApplyOutcome, apply_run_branch};

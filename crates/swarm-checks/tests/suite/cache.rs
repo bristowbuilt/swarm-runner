@@ -151,6 +151,27 @@ async fn concurrent_identical_requests_run_once_and_transients_are_not_cached() 
     }
     assert_eq!(runs.load(Ordering::SeqCst), 2);
     assert!(cache.get(&key("env")).is_none());
+
+    // A `Failed` run may be flaky and an artifact commit is tied to its commit: neither sticks.
+    let failed = cache
+        .get_or_run(key("f"), slow(CheckStatus::Failed))
+        .await?;
+    assert_eq!(failed.status, CheckStatus::Failed);
+    let mut with_artifact = outcome(&ctx, CheckStatus::Passed);
+    with_artifact.artifact_commit = Some(ctx.commit_sha.clone());
+    cache
+        .get_or_run(key("a"), || async { Ok(with_artifact) })
+        .await?;
+    let err = cache
+        .get_or_run(key("e"), || async {
+            Err(CheckError::InvalidInput("boom".to_owned()))
+        })
+        .await;
+    assert!(err.is_err());
+    for k in ["f", "a", "e"] {
+        assert!(cache.get(&key(k)).is_none(), "{k} must not stay cached");
+    }
+    assert_eq!(cache.len(), 1, "only the clean pass remains");
     Ok(())
 }
 

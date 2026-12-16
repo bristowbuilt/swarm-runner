@@ -9,7 +9,7 @@ use std::time::Duration;
 use swarm_checks::CheckContext;
 use swarm_core::config::EffectiveConfig;
 use swarm_core::ids::CommitSha;
-use swarm_core::types::Rigour;
+use swarm_core::types::{Rigour, SandboxPolicy};
 use swarm_git::tree::compute_code_tree_oid;
 use tempfile::TempDir;
 
@@ -74,7 +74,7 @@ impl Repo {
             effective_config: EffectiveConfig::default(),
             changed_files: Vec::new(),
             opt_in_flags: BTreeSet::new(),
-            sandbox: None,
+            sandbox: SandboxPolicy::off(self.path.to_string_lossy()),
             timeout: Duration::from_secs(60),
         })
     }

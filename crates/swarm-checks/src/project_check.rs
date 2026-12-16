@@ -38,8 +38,9 @@ pub struct CheckContext {
     /// Repo-relative files changed in `base_sha..commit_sha`.
     pub changed_files: Vec<String>,
     pub opt_in_flags: BTreeSet<String>,
-    /// When set, check subprocesses run under this OS sandbox policy.
-    pub sandbox: Option<SandboxPolicy>,
+    /// The OS sandbox policy every check subprocess runs under
+    /// ([`SandboxPolicy::off`] when unsandboxed).
+    pub sandbox: SandboxPolicy,
     /// Per-command time limit (`Duration::ZERO` = the `CheckRunner` default).
     pub timeout: Duration,
 }

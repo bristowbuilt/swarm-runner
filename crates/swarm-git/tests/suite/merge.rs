@@ -1,16 +1,14 @@
 //! Merge train: fast-forward, 3-way merge, conflict, abort and drop.
 
-use std::collections::BTreeSet;
-
 use swarm_core::ports::MergeOutcome;
 use swarm_git::MergePrep;
 use swarm_git::tree::{compute_code_tree_oid, rev_parse_head};
 
-use crate::common::{Fixture, Res, TestResult, head, ticket_commit};
+use crate::common::{Fixture, Res, TestResult, commit_all, head, sh_git, ticket_commit, write};
 
 fn ready(prep: MergePrep) -> Res<swarm_git::SpeculativeMerge> {
     match prep {
-        MergePrep::Ready(m) => Ok(m),
+        MergePrep::Ready(m) => Ok(*m),
         MergePrep::Conflict(d) => Err(format!("unexpected conflict: {d}").into()),
     }
 }
@@ -28,7 +26,7 @@ async fn fast_forward_then_three_way_merge() -> TestResult {
     assert!(m1.is_fast_forward());
     assert_eq!(m1.candidate_head(), &t1);
     assert!(m1.worktree_path().join("src/one.rs").is_file());
-    let reviewed: BTreeSet<_> = [t1.clone()].into();
+    let reviewed = [t1.clone()];
     let MergeOutcome::FastForwarded(s1) = m1.commit(&reviewed, &specs).await? else {
         return Err("expected fast-forward".into());
     };
@@ -73,7 +71,7 @@ async fn conflict_leaves_run_root_untouched() -> TestResult {
     let t1 = ticket_commit(&ws, "t1", &base, "src/lib.rs", "pub fn one() {}\n").await?;
     let t2 = ticket_commit(&ws, "t2", &base, "src/lib.rs", "pub fn two() {}\n").await?;
     ready(ws.prepare_speculative_merge(&t1).await?)?
-        .commit(&BTreeSet::new(), &[])
+        .commit(&[], &[])
         .await?;
 
     let MergePrep::Conflict(detail) = ws.prepare_speculative_merge(&t2).await? else {
@@ -129,5 +127,61 @@ async fn merge_lock_serializes_one_run() -> TestResult {
     .await;
     assert!(second.is_err(), "second merge must wait for the lock");
     held.abort().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn reviewed_heads_cover_ancestry_but_hand_made_merges_are_counted() -> TestResult {
+    let fx = Fixture::new()?;
+    let base = head(&fx.repo)?;
+    let ws = fx.run("run-r").await?;
+    // t1: a spec commit then an implementation commit; approving the tip covers both.
+    let t1 = ticket_commit(&ws, "t1", &base, "tests/spec.rs", "spec\n").await?;
+    let wt1 = ws.builders_dir().join("t1");
+    write(&wt1, "src/one.rs", "1\n")?;
+    let t1_tip = commit_all(&wt1, "impl")?;
+    assert_ne!(t1, t1_tip);
+    let MergeOutcome::FastForwarded(s1) = ready(ws.prepare_speculative_merge(&t1_tip).await?)?
+        .commit(std::slice::from_ref(&t1_tip), &[])
+        .await?
+    else {
+        return Err("expected fast-forward".into());
+    };
+    assert_eq!(s1.unreviewed_commits, 0);
+
+    // t2 hides an unreviewed side commit behind a hand-made merge that also edits code.
+    let wt2 = ws
+        .create_ticket_worktree(&crate::common::tid("t2")?, &base, false)
+        .await?;
+    write(&wt2, "src/side.rs", "side\n")?;
+    let side = commit_all(&wt2, "side")?;
+    sh_git(&wt2, &["checkout", "-q", "--detach", base.as_str()])?;
+    write(&wt2, "src/two.rs", "2\n")?;
+    commit_all(&wt2, "two")?;
+    sh_git(
+        &wt2,
+        &["merge", "-q", "--no-ff", "--no-commit", side.as_str()],
+    )?;
+    write(&wt2, "src/evil.rs", "evil\n")?;
+    let t2_tip = commit_all(&wt2, "evil merge")?;
+    let MergeOutcome::Merged(s2) = ready(ws.prepare_speculative_merge(&t2_tip).await?)?
+        .commit(std::slice::from_ref(&t1_tip), &[])
+        .await?
+    else {
+        return Err("expected merge".into());
+    };
+    // side + two + the evil merge; the swarm's own mechanical merge is not counted.
+    assert_eq!(s2.unreviewed_commits, 3);
+    let t3 = ticket_commit(&ws, "t3", &s2.run_root_head, "src/three.rs", "3\n").await?;
+    let MergeOutcome::FastForwarded(s3) = ready(ws.prepare_speculative_merge(&t3).await?)?
+        .commit(&[t1_tip, t2_tip, t3], &[])
+        .await?
+    else {
+        return Err("expected fast-forward".into());
+    };
+    assert_eq!(
+        s3.unreviewed_commits, 0,
+        "approved tips cover their whole ancestry"
+    );
     Ok(())
 }

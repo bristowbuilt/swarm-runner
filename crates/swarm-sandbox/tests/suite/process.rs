@@ -205,6 +205,26 @@ mod unix {
     }
 
     #[tokio::test]
+    async fn wait_reaps_grandchildren_left_in_the_group() -> R {
+        let p = policy(SandboxMode::Off, "", false);
+        let tmp = tempfile::tempdir()?;
+        let args = strs(&["-c", "sleep 30 >/dev/null 2>&1 & echo $!"]);
+        let mut prepared = build_sandboxed_command(&p, "sh", &args, tmp.path(), &BTreeMap::new())?;
+        prepared.command.stdout(Stdio::piped()).stdin(Stdio::null());
+        let mut child = ManagedChild::spawn(&mut prepared.command)?;
+        let stdout = child.child_mut().stdout.take().ok_or("no stdout")?;
+        let mut line = String::new();
+        BufReader::new(stdout).read_line(&mut line).await?;
+        let grandchild: u32 = line.trim().parse()?;
+        assert!(child.wait().await?.success());
+        assert!(
+            wait_until_dead(grandchild).await?,
+            "grandchild {grandchild} outlived wait()"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn managed_child_reports_exit_status() -> R {
         let mut cmd = swarm_sandbox::platform::command_with_path("sh");
         cmd.args(["-c", "exit 3"]);

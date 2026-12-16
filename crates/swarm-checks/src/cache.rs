@@ -68,8 +68,10 @@ pub struct CheckCacheKey {
 }
 
 /// In-memory check cache with singleflight: concurrent callers for one key run the check once
-/// and all receive its outcome. Only deterministic results (`Passed`, `Failed`) stay cached;
-/// `MissingTool` and `EnvironmentFailure` are handed to the waiting callers, then forgotten.
+/// and all receive its outcome. Only a `Passed` outcome without an `artifact_commit` stays
+/// cached; any other outcome (a `Failed` run may be flaky, an artifact commit is tied to the
+/// commit it was made on) is handed to the waiting callers, then forgotten, and so is a cell
+/// whose run errored or was cancelled.
 #[derive(Debug, Default)]
 pub struct CheckCache {
     // ponytail: unbounded; add LRU eviction if a long-lived hub accumulates too many trees.
@@ -107,14 +109,17 @@ impl CheckCache {
         Fut: Future<Output = Result<CheckOutcome, CheckError>>,
     {
         let cell = Arc::clone(self.lock().entry(key.clone()).or_default());
-        let outcome = cell.get_or_try_init(run).await?.clone();
-        if !matches!(outcome.status, CheckStatus::Passed | CheckStatus::Failed) {
+        let result = cell.get_or_try_init(run).await.cloned();
+        let keep = result
+            .as_ref()
+            .is_ok_and(|o| o.status == CheckStatus::Passed && o.artifact_commit.is_none());
+        if !keep {
             let mut cells = self.lock();
             if cells.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
                 cells.remove(&key);
             }
         }
-        Ok(outcome)
+        result
     }
 
     fn lock(

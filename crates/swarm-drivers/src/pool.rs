@@ -12,14 +12,14 @@ use serde_json::Value;
 use swarm_core::ids::{MemberName, RunId};
 use swarm_core::ports::{TurnOutcome, TurnRequest, TurnStatus};
 use swarm_sandbox::{ManagedChild, TempProfileGuard};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::AsyncWriteExt;
 use tokio::process::{ChildStdin, ChildStdout};
 use tokio::sync::{Mutex, watch};
 use tokio::time::Instant;
 
 use crate::BoxFuture;
 use crate::error::DriverError;
-use crate::stream::{Spawned, StderrTail, TurnAccumulator, cancelled, spawn_agent};
+use crate::stream::{LineReader, Spawned, StderrTail, TurnAccumulator, cancelled, spawn_agent};
 
 /// Identity of a reusable worker: a turn may reuse a process only when all of these match.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -54,7 +54,7 @@ impl PoolKey {
 #[derive(Debug)]
 pub struct WorkerIo {
     stdin: ChildStdin,
-    lines: Lines<BufReader<ChildStdout>>,
+    lines: LineReader<ChildStdout>,
     stderr: StderrTail,
 }
 
@@ -267,13 +267,13 @@ impl<P: WireProtocol> StdioRpcPool<P> {
             mut child,
             _profile: profile,
             stderr,
-        } = spawn_agent(req, &program, &args, true)?;
+        } = spawn_agent(req, &program, &args)?;
         let pipe_err = || DriverError::Protocol(format!("{program}: stdio pipes unavailable"));
         let stdin = child.child_mut().stdin.take().ok_or_else(pipe_err)?;
         let stdout = child.child_mut().stdout.take().ok_or_else(pipe_err)?;
         let mut io = WorkerIo {
             stdin,
-            lines: BufReader::new(stdout).lines(),
+            lines: LineReader::new(stdout),
             stderr,
         };
         let session = self.protocol.initialize(&mut io, req).await?;
