@@ -1,0 +1,153 @@
+//! `gc --prune`: removing workspaces of runs that are no longer needed.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use serde::{Deserialize, Serialize};
+use swarm_core::ids::{RepoId, RunId};
+
+use crate::cmd::{git, remove_path};
+use crate::error::GitError;
+use crate::layout::{WorkspaceRoot, repo_id_from_path, run_branch_name};
+use crate::workspaces::delete_branch_if_exists;
+
+/// One `<root>/<repo-id>/<run-id>/` directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceEntry {
+    pub repo_id: RepoId,
+    pub run_id: RunId,
+    pub path: PathBuf,
+    pub modified: SystemTime,
+}
+
+/// What [`prune_workspaces`] removed (or, with `dry_run`, would remove).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcReport {
+    pub scanned_runs: usize,
+    pub removed_dirs: Vec<PathBuf>,
+    pub pruned_worktrees: Vec<PathBuf>,
+    pub deleted_branches: Vec<String>,
+}
+
+/// Lists every run directory under `layout`; folders whose names are not valid ids are skipped.
+pub async fn scan_workspaces(layout: &WorkspaceRoot) -> Result<Vec<WorkspaceEntry>, GitError> {
+    let mut found = Vec::new();
+    for (repo_name, repo_dir) in subdirs(layout.path()).await? {
+        let Ok(repo_id) = RepoId::parse(&repo_name) else {
+            continue;
+        };
+        for (run_name, path) in subdirs(&repo_dir).await? {
+            let Ok(run_id) = RunId::parse(&run_name) else {
+                continue;
+            };
+            let modified = tokio::fs::metadata(&path).await?.modified()?;
+            found.push(WorkspaceEntry {
+                repo_id: repo_id.clone(),
+                run_id,
+                path,
+                modified,
+            });
+        }
+    }
+    found.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(found)
+}
+
+async fn subdirs(dir: &Path) -> Result<Vec<(String, PathBuf)>, GitError> {
+    let mut out = Vec::new();
+    let mut entries = match tokio::fs::read_dir(dir).await {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(e.into()),
+    };
+    while let Some(entry) = entries.next_entry().await? {
+        if entry.file_type().await?.is_dir() {
+            out.push((
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.path(),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+/// Removes run directories not in `active_runs` (and, with `older_than_days`, not modified in
+/// that many days), then for each of `repo_paths` prunes worktree registrations that pointed
+/// into them (or anywhere already gone) and deletes the removed runs' `swarm/<run-id>`
+/// branches.
+///
+/// `active_runs` must include every run whose branch still matters, e.g. a finished run not yet
+/// applied: its branch is deleted here. `dry_run` reports without changing anything.
+pub async fn prune_workspaces(
+    layout: &WorkspaceRoot,
+    active_runs: &BTreeSet<RunId>,
+    repo_paths: &[PathBuf],
+    older_than_days: Option<u32>,
+    dry_run: bool,
+) -> Result<GcReport, GitError> {
+    let entries = scan_workspaces(layout).await?;
+    let cutoff = older_than_days.map(|d| {
+        let age = Duration::from_secs(u64::from(d) * 86_400);
+        SystemTime::now()
+            .checked_sub(age)
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+    });
+    let mut report = GcReport {
+        scanned_runs: entries.len(),
+        ..GcReport::default()
+    };
+    let mut removed = Vec::new();
+    for entry in entries {
+        if active_runs.contains(&entry.run_id) || cutoff.is_some_and(|c| entry.modified > c) {
+            continue;
+        }
+        let canonical = std::fs::canonicalize(&entry.path)?;
+        if !dry_run {
+            remove_path(&entry.path).await?;
+        }
+        report.removed_dirs.push(entry.path.clone());
+        removed.push((entry, canonical));
+    }
+    for repo in repo_paths {
+        let repo_id = repo_id_from_path(repo)?;
+        let dirs: Vec<&Path> = removed
+            .iter()
+            .filter(|(e, _)| e.repo_id == repo_id)
+            .map(|(_, c)| c.as_path())
+            .collect();
+        report
+            .pruned_worktrees
+            .extend(stale_worktrees(repo, &dirs).await?);
+        if !dry_run {
+            git(repo, &["worktree", "prune"]).await?;
+        }
+        for (entry, _) in removed.iter().filter(|(e, _)| e.repo_id == repo_id) {
+            let branch = run_branch_name(&entry.run_id);
+            let exists = if dry_run {
+                let full = format!("refs/heads/{branch}");
+                crate::cmd::git_bool(repo, &["show-ref", "--verify", "--quiet", &full]).await?
+            } else {
+                delete_branch_if_exists(repo, &branch).await?
+            };
+            if exists {
+                report.deleted_branches.push(branch);
+            }
+        }
+    }
+    Ok(report)
+}
+
+/// Registered worktrees of `repo` that live under one of `removed` or are already missing.
+async fn stale_worktrees(repo: &Path, removed: &[&Path]) -> Result<Vec<PathBuf>, GitError> {
+    let listing = git(repo, &["worktree", "list", "--porcelain"]).await?;
+    Ok(listing
+        .lines()
+        .filter_map(|l| l.strip_prefix("worktree "))
+        .map(PathBuf::from)
+        .filter(|p| match std::fs::canonicalize(p) {
+            Ok(real) => removed.iter().any(|r| real.starts_with(r)),
+            Err(_missing) => true,
+        })
+        .collect())
+}
