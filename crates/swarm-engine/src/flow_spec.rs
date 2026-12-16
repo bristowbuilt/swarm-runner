@@ -1,0 +1,182 @@
+//! PDD spec stage: `@spec-author` writes failing tests -> mechanical red test -> 3-point
+//! cross-family `@verifier(SpecReview)` (whose approval locks the spec in the scheduler).
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use swarm_core::ids::{CommitSha, MemberName, SpecId, TicketId};
+use swarm_core::paths::verify_owned_paths;
+use swarm_core::scheduler::{CoordinatorException, SchedulerEvent};
+use swarm_core::spec::{SpecRecord, SpecState, SpecVerdict};
+use swarm_core::ticket::compose_ticket_prompt;
+use swarm_core::types::{RoleId, VerifierLens};
+use swarm_git::tree::{changed_files_between, hash_spec_files};
+
+use crate::context::RunCtx;
+use crate::error::EngineError;
+use crate::prompts::{
+    SUBMIT_SPEC, SUBMIT_SPEC_VERDICT, SpecReply, SpecVerdictReply, parse_reply, reply_contract,
+};
+use crate::supervisor::TurnSpec;
+use crate::time::{now_utc, scoped_name, short_uuid};
+
+pub(crate) fn spec_author_name(ticket: &TicketId) -> Result<MemberName, EngineError> {
+    Ok(MemberName::parse(&scoped_name("spec", ticket.as_str()))?)
+}
+
+/// `DispatchSpecAuthor`: one spec-author turn, hub commit, test-path fence, `SpecSubmitted`.
+pub(crate) async fn author(ctx: &Arc<RunCtx>, ticket_id: &TicketId) -> Result<(), EngineError> {
+    let snap = ctx.snap();
+    let ticket = ctx.ticket(ticket_id)?;
+    let base = ticket
+        .base_sha
+        .clone()
+        .or(snap.run_root_head.clone())
+        .ok_or_else(|| EngineError::Conflict("ticket has no base".to_owned()))?;
+    let worktree = ctx.ticket_worktree(ticket_id, Some(&base)).await?;
+    let member = spec_author_name(ticket_id)?;
+    let mut spec = TurnSpec::new(member.clone(), RoleId::SpecAuthor, worktree.clone());
+    spec.ticket_id = Some(ticket_id.clone());
+    spec.brief = compose_ticket_prompt(&ticket, &snap.tickets);
+    spec.contract = reply_contract(
+        SUBMIT_SPEC,
+        r#"{"test_paths": ["tests/feature_test.rs"], "non_goals": []}"#,
+    );
+    let Some(reply) = ctx.run_turn(&spec).await? else {
+        return Ok(());
+    };
+    let parsed: SpecReply = parse_reply(reply.submission.as_ref(), &reply.text)?;
+    let message = format!("spec({ticket_id}): failing tests");
+    let commit = ctx.commit_or_head(&worktree, &member, &message).await?;
+    let changed = changed_files_between(ctx.repo_path(), base.as_str(), commit.as_str()).await?;
+    let fenced = verify_owned_paths(&changed, &parsed.test_paths);
+    if changed.is_empty() || fenced.is_err() {
+        let detail = match fenced {
+            Err(errors) => errors
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("; "),
+            Ok(()) => "no test files were written".to_owned(),
+        };
+        ctx.feedback(member.as_str(), &format!("spec rejected: {detail}"))
+            .await;
+        ctx.send(SchedulerEvent::CoordinatorExceptionRaised(
+            CoordinatorException::SpecDispute {
+                ticket_id: ticket_id.clone(),
+                evidence: detail,
+            },
+        ));
+        return Ok(());
+    }
+    ctx.send(SchedulerEvent::SpecSubmitted {
+        ticket_id: ticket_id.clone(),
+        spec_id: SpecId::parse(&format!("spec-{}", short_uuid(12)))?,
+        author: member,
+        commit_sha: commit,
+        test_paths: parsed.test_paths,
+        non_goals: parsed.non_goals,
+    });
+    Ok(())
+}
+
+fn find_spec(ctx: &RunCtx, spec_id: &SpecId) -> Result<SpecRecord, EngineError> {
+    ctx.snap()
+        .specs
+        .into_iter()
+        .find(|s| &s.id == spec_id)
+        .ok_or_else(|| EngineError::NotFound(format!("spec '{spec_id}'")))
+}
+
+/// `RunRedTestCheck`: anti-hollow + must-fail evidence in the spec author's worktree.
+pub(crate) async fn red_test(
+    ctx: &Arc<RunCtx>,
+    ticket_id: &TicketId,
+    spec_id: &SpecId,
+    commit: &CommitSha,
+) -> Result<(), EngineError> {
+    let spec = find_spec(ctx, spec_id)?;
+    let worktree = ctx.ticket_worktree(ticket_id, Some(commit)).await?;
+    let check = ctx.check_ctx(&worktree, commit).await?;
+    let evidence = ctx
+        .checks
+        .verify_red_test(&check, &spec, ctx.spec_test_command()?)
+        .await?;
+    if !evidence.is_valid_red_test() {
+        let channel = spec_author_name(ticket_id)?;
+        let body = format!("red test rejected: {}", evidence.detail);
+        ctx.feedback(channel.as_str(), &body).await;
+    }
+    ctx.send(SchedulerEvent::RedTestEvaluated {
+        ticket_id: ticket_id.clone(),
+        spec_id: spec_id.clone(),
+        evidence,
+    });
+    Ok(())
+}
+
+/// `DispatchVerifier(SpecReview)`: a 3-point verdict from a family other than the author's.
+pub(crate) async fn review(
+    ctx: &Arc<RunCtx>,
+    ticket_id: &TicketId,
+    commit: &CommitSha,
+) -> Result<(), EngineError> {
+    let snap = ctx.snap();
+    let spec = snap
+        .specs
+        .iter()
+        .rev()
+        .find(|s| &s.ticket_id == ticket_id && s.state == SpecState::Reviewing)
+        .cloned()
+        .ok_or_else(|| EngineError::NotFound(format!("reviewing spec for '{ticket_id}'")))?;
+    let ticket = ctx.ticket(ticket_id)?;
+    let worktree = ctx.ticket_worktree(ticket_id, Some(commit)).await?;
+    let member = MemberName::parse(&scoped_name("specrev", ticket_id.as_str()))?;
+    let mut turn = TurnSpec::new(member.clone(), RoleId::Verifier, worktree);
+    turn.lens = Some(VerifierLens::SpecReview);
+    turn.ticket_id = Some(ticket_id.clone());
+    turn.avoid_family = ctx.member_family(&spec.author).await?;
+    let mut brief = compose_ticket_prompt(&ticket, &snap.tickets);
+    let _ = write!(
+        brief,
+        "\n## Spec under review (commit {commit})\nTest files:\n- {}\nNon-goals:\n- {}\n",
+        spec.test_paths.join("\n- "),
+        spec.non_goals.join("\n- ")
+    );
+    if let Some(red) = &spec.red_test {
+        let _ = write!(brief, "\nMechanical red-test evidence: {}\n", red.detail);
+    }
+    turn.brief = brief;
+    turn.contract = reply_contract(
+        SUBMIT_SPEC_VERDICT,
+        r#"{"correctness": "pass", "simplicity": "pass", "scope_fit": {"revise": "..."}}"#,
+    );
+    let Some(reply) = ctx.run_turn(&turn).await? else {
+        return Ok(());
+    };
+    let parsed: SpecVerdictReply = parse_reply(reply.submission.as_ref(), &reply.text)?;
+    let verdict = SpecVerdict {
+        correctness: parsed.correctness,
+        simplicity: parsed.simplicity,
+        scope_fit: parsed.scope_fit,
+        reviewer: member,
+        reviewed_at_utc: now_utc(),
+    };
+    if !verdict.all_pass() {
+        let body = format!("spec review: {}", verdict.revision_reasons().join("; "));
+        ctx.feedback(spec.author.as_str(), &body).await;
+    }
+    let hashes = hash_spec_files(ctx.repo_path(), commit.as_str(), &spec.test_paths).await?;
+    let file_hashes: BTreeMap<String, String> = hashes
+        .into_iter()
+        .map(|(path, oid)| (path, String::from(oid)))
+        .collect();
+    ctx.send(SchedulerEvent::SpecVerdictSubmitted {
+        ticket_id: ticket_id.clone(),
+        spec_id: spec.id,
+        verdict,
+        file_hashes,
+    });
+    Ok(())
+}
