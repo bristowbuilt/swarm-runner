@@ -46,3 +46,62 @@ fn unrecognized_output_and_build_errors() {
     assert!(has_build_error("error: could not compile `red` (lib)"));
     assert!(!has_build_error("test result: ok. 1 passed; 0 failed"));
 }
+
+const XCTEST_PASS: &str = "\
+Test Suite 'All tests' started at 2026-12-16 10:00:00.000.
+Test Suite 'AppPackageTests.xctest' started at 2026-12-16 10:00:00.000.
+Test Suite 'ParserTests' started at 2026-12-16 10:00:00.000.
+Test Case '-[AppTests.ParserTests testA]' passed (0.001 seconds).
+Test Suite 'ParserTests' passed at 2026-12-16 10:00:00.100.
+\t Executed 400 tests, with 1 test skipped and 0 failures (0 unexpected) in 0.1 (0.1) seconds
+Test Suite 'StoreTests' passed at 2026-12-16 10:00:00.200.
+\t Executed 8 tests, with 0 failures (0 unexpected) in 0.1 (0.1) seconds
+Test Suite 'AppPackageTests.xctest' passed at 2026-12-16 10:00:00.200.
+\t Executed 408 tests, with 1 test skipped and 0 failures (0 unexpected) in 0.2 (0.2) seconds
+Test Suite 'All tests' passed at 2026-12-16 10:00:00.200.
+\t Executed 408 tests, with 1 test skipped and 0 failures (0 unexpected) in 0.2 (0.2) seconds
+";
+
+#[test]
+fn swift6_xctest_counts_the_outermost_suite_plus_empty_swift_testing() {
+    // Skipped tests did not run (as with cargo's `ignored`): 408 - 1.
+    let out = format!(
+        "{XCTEST_PASS}\u{2714} Test run with 0 tests in 0 suites passed after 0.001 seconds.\n"
+    );
+    assert_eq!(parse_test_counts(&out), Some(counts(407, 0)));
+    // Without `All tests`, the `.xctest` bundles are summed, never the per-class suites.
+    let bundles = XCTEST_PASS.replace("'All tests'", "'MoreTests.xctest'");
+    assert_eq!(parse_test_counts(&bundles), Some(counts(407 + 407, 0)));
+}
+
+#[test]
+fn xctest_and_swift_testing_failures_add_up() {
+    let xctest = "Test Suite 'Selected tests' failed at 2026-12-16.\n\
+                  \t Executed 1 test, with 1 failure (0 unexpected) in 0.001 (0.001) seconds\n";
+    assert_eq!(parse_test_counts(xctest), Some(counts(1, 1)));
+    let testing =
+        "\u{2718} Test run with 3 tests in 1 suite failed after 0.004 seconds with 2 issues.";
+    assert_eq!(parse_test_counts(testing), Some(counts(3, 2)));
+    let both = format!("{xctest}{testing}\n");
+    assert_eq!(parse_test_counts(&both), Some(counts(4, 3)));
+    let bare = "Test run with 2 tests in 1 suite failed after 0.1 seconds.";
+    assert_eq!(parse_test_counts(bare), Some(counts(2, 1)));
+}
+
+#[test]
+fn swift_build_errors_are_not_test_failures() {
+    assert!(has_build_error(
+        "/r/Sources/App/Parser.swift:12:5: error: cannot find 'x' in scope"
+    ));
+    assert!(has_build_error(
+        "error: compile command failed due to signal 6"
+    ));
+    assert!(has_build_error(
+        "error: Invalid manifest (compiled with: ...)"
+    ));
+    let failure = "/r/Tests/AppTests/ParserTests.swift:9: error: -[AppTests.ParserTests testA] : \
+                   XCTAssertEqual failed: (\"1\") is not equal to (\"2\")\n\
+                   \u{2718} Test a() recorded an issue at ParserTests.swift:4:5: Expectation failed";
+    assert!(!has_build_error(failure));
+    assert_eq!(parse_test_counts("Building for debugging...\n"), None);
+}

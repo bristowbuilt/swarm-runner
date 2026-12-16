@@ -101,6 +101,55 @@ fn blind_turns_cannot_read_transcripts_and_others_may_write_their_own() -> R {
     Ok(())
 }
 
+#[test]
+fn acp_turns_write_their_session_stores_and_blind_turns_read_none() -> R {
+    let Some(home) = swarm_sandbox::platform::user_home_dir() else {
+        return Ok(());
+    };
+    let scene = Scene::new()?;
+    let home = |rel: &str| home.join(rel).to_string_lossy().into_owned();
+    let mut req = scene.request(DriverKind::Acp, "antigravity", PROMPT)?;
+    let open = turn_policy(&req);
+    for rel in [
+        "conversations",
+        "brain",
+        "log",
+        "annotations",
+        "crashes",
+        "cache",
+    ] {
+        let dir = home(&format!(".gemini/antigravity-cli/{rel}"));
+        assert!(
+            open.writable_session_dirs.contains(&dir),
+            "{dir} in {open:?}"
+        );
+    }
+    for rel in ["bin", "settings.json"] {
+        let dir = home(&format!(".gemini/antigravity-cli/{rel}"));
+        assert!(
+            !open.writable_session_dirs.contains(&dir),
+            "{dir} in {open:?}"
+        );
+    }
+
+    req.blinded = true;
+    let blind = turn_policy(&req);
+    assert_eq!(blind.writable_session_dirs, Vec::<String>::new());
+    for rel in [
+        "conversations",
+        "brain",
+        "annotations",
+        "conversation_summaries.db",
+    ] {
+        let store = home(&format!(".gemini/antigravity-cli/{rel}"));
+        assert!(
+            blind.denied_read_paths.contains(&store),
+            "{store} in {blind:?}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn agent_lines_are_capped_at_one_mebibyte() -> R {
     use swarm_drivers::stream::{LineReader, MAX_LINE_BYTES};

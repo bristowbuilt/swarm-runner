@@ -1,4 +1,5 @@
-//! Structured test-count parsing for `cargo test`, `JUnit` XML, `pytest` and TAP output.
+//! Structured test-count parsing for `cargo test`, `swift test` (`XCTest` and Swift Testing),
+//! `JUnit` XML, `pytest` and TAP output.
 
 /// Tests run and tests failed, as reported by a test runner's own summary.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -9,12 +10,14 @@ pub struct TestCounts {
 }
 
 /// Parses the first recognized summary format, in order: `cargo test` (`test result:` lines,
-/// summed across binaries), `JUnit` `<testsuite tests= failures= errors=>`, `pytest`
+/// summed across binaries), `swift test` (`XCTest` `Executed …` plus Swift Testing `Test run with …`,
+/// summed), `JUnit` `<testsuite tests= failures= errors=>`, `pytest`
 /// (`1 failed, 2 passed in 0.1s`), TAP (`1..N` plus `not ok` lines).
 ///
 /// `None` means no runner summary was found, i.e. the tests never ran (build/collection error).
 pub fn parse_test_counts(output: &str) -> Option<TestCounts> {
     parse_cargo(output)
+        .or_else(|| parse_swift(output))
         .or_else(|| parse_junit(output))
         .or_else(|| parse_pytest(output))
         .or_else(|| parse_tap(output))
@@ -30,7 +33,29 @@ pub fn has_build_error(output: &str) -> bool {
         "error TS",
         "SyntaxError:",
     ];
-    MARKERS.iter().any(|m| output.contains(m))
+    const SWIFT_MARKERS: [&str; 3] = [
+        "error: compile command failed",
+        "error: emit-module command failed",
+        "error: Invalid manifest",
+    ];
+    MARKERS
+        .iter()
+        .chain(&SWIFT_MARKERS)
+        .any(|m| output.contains(m))
+        || output.lines().any(is_swift_compiler_error)
+}
+
+/// `Foo.swift:12:5: error: …` (a compiler diagnostic has line *and* column; an `XCTest` failure
+/// prints `Foo.swift:12: error: …` with only a line, so it never matches).
+fn is_swift_compiler_error(line: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
+    line.match_indices(".swift:").any(|(idx, m)| {
+        let mut parts = line.get(idx + m.len()..).unwrap_or_default().splitn(3, ':');
+        matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some(l), Some(c), Some(tail)) if digits(l) && digits(c) && tail.starts_with(" error:")
+        )
+    })
 }
 
 /// The integer immediately before the first `label` in `text`, else 0.
@@ -54,6 +79,111 @@ fn parse_cargo(output: &str) -> Option<TestCounts> {
         c.failed = c.failed.saturating_add(failed);
     }
     counts
+}
+
+/// The number before the first word in `words` that `is_label` accepts, if any.
+fn number_before<'a>(words: &[&'a str], is_label: impl Fn(&'a str) -> bool) -> Option<u32> {
+    words.windows(2).find_map(|pair| match pair {
+        [n, w] if is_label(w) => n.parse().ok(),
+        _ => None,
+    })
+}
+
+const fn is_test_word(w: &str) -> bool {
+    matches!(w.as_bytes(), b"test" | b"tests")
+}
+
+/// `Executed <N> test(s), with [<S> test(s) skipped and ]<F> failure(s) …` as (ran, failed).
+fn parse_executed(line: &str) -> Option<TestCounts> {
+    let rest = line.trim().strip_prefix("Executed ")?;
+    let words: Vec<&str> = rest
+        .split_whitespace()
+        .map(|w| w.trim_end_matches(','))
+        .collect();
+    let executed = number_before(&words, is_test_word)?;
+    let failed = number_before(&words, |w| matches!(w, "failure" | "failures"))?;
+    let skipped = words
+        .windows(3)
+        .find_map(|w| match w {
+            [n, t, "skipped"] if is_test_word(t) => n.parse().ok(),
+            _ => None,
+        })
+        .unwrap_or(0u32);
+    Some(TestCounts {
+        total: executed.saturating_sub(skipped),
+        failed,
+    })
+}
+
+/// `XCTest` prints an `Executed …` line after every suite (each class, each `.xctest` bundle,
+/// then `Selected tests` / `All tests`). Counts the outermost one so classes are not
+/// double-counted: `All tests`, else `Selected tests`, else the sum of the bundles, else the
+/// last `Executed` line.
+fn parse_xctest(output: &str) -> Option<TestCounts> {
+    let mut suite = "";
+    let mut executed: Vec<(&str, TestCounts)> = Vec::new();
+    for line in output.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Test Suite '") {
+            suite = rest.split('\'').next().unwrap_or_default();
+        } else if let Some(counts) = parse_executed(line) {
+            executed.push((suite, counts));
+        }
+    }
+    let last_named = |name: &str| executed.iter().rev().find(|(s, _)| *s == name);
+    if let Some((_, counts)) = last_named("All tests").or_else(|| last_named("Selected tests")) {
+        return Some(*counts);
+    }
+    let bundles: Vec<TestCounts> = executed
+        .iter()
+        .filter(|(s, _)| s.ends_with(".xctest"))
+        .map(|(_, c)| *c)
+        .collect();
+    if bundles.is_empty() {
+        return executed.last().map(|(_, c)| *c);
+    }
+    Some(bundles.into_iter().fold(TestCounts::default(), sum))
+}
+
+/// Swift Testing's `✔ Test run with <N> tests in <M> suites passed …` /
+/// `✘ Test run with <N> tests in <M> suites failed … with <K> issues.` (summed if repeated).
+fn parse_swift_testing(output: &str) -> Option<TestCounts> {
+    let mut counts: Option<TestCounts> = None;
+    for line in output.lines() {
+        let Some((_, rest)) = line.split_once("Test run with ") else {
+            continue;
+        };
+        let words: Vec<&str> = rest
+            .split_whitespace()
+            .map(|w| w.trim_end_matches(['.', ',']))
+            .collect();
+        let Some(total) = number_before(&words, is_test_word) else {
+            continue;
+        };
+        let failed = if words.contains(&"failed") {
+            number_before(&words, |w| matches!(w, "issue" | "issues")).unwrap_or(1)
+        } else {
+            0
+        };
+        let run = TestCounts { total, failed };
+        counts = Some(sum(counts.unwrap_or_default(), run));
+    }
+    counts
+}
+
+const fn sum(a: TestCounts, b: TestCounts) -> TestCounts {
+    TestCounts {
+        total: a.total.saturating_add(b.total),
+        failed: a.failed.saturating_add(b.failed),
+    }
+}
+
+/// `swift test` runs `XCTest` and then Swift Testing; both summaries add up. `None` when
+/// neither printed one.
+fn parse_swift(output: &str) -> Option<TestCounts> {
+    match (parse_xctest(output), parse_swift_testing(output)) {
+        (None, None) => None,
+        (a, b) => Some(sum(a.unwrap_or_default(), b.unwrap_or_default())),
+    }
 }
 
 fn xml_attr(tag: &str, name: &str) -> u32 {

@@ -1,6 +1,6 @@
 //! Host-level engine settings (owner-trusted; never read from a repository).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use swarm_core::ports::DriverKind;
@@ -77,14 +77,122 @@ impl EngineOptions {
 
 const PYTHON_TESTS: &str = "if python3 -c \"import pytest\" 2>/dev/null; then exec python3 -m pytest -q; else exec python3 -B -m unittest discover -s . -v; fi";
 
+const RUST_TESTS: [&str; 5] = ["cargo", "test", "--quiet", "--color", "never"];
+const NPM_TESTS: [&str; 3] = ["npm", "test", "--silent"];
+
+fn argv(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// `swift test` for the package at `<worktree>` or, failing that, `<worktree>/ios` (the
+/// swift jig's discovery order). `--disable-sandbox`: macOS forbids the nested
+/// `sandbox-exec` `SwiftPM` uses for `Package.swift` inside the Seatbelt sandbox.
+fn swift_test_command(worktree: &Path) -> Vec<String> {
+    let mut cmd = argv(&["swift", "test", "--disable-sandbox"]);
+    if !worktree.join("Package.swift").exists() && worktree.join("ios/Package.swift").exists() {
+        cmd.extend(argv(&["--package-path", "ios"]));
+    }
+    cmd
+}
+
 /// The spec test command implied by the run's jigs (first jig with a known runner).
-pub(crate) fn default_test_command(jig_ids: &[String]) -> Option<Vec<String>> {
-    let argv: &[&str] = jig_ids.iter().find_map(|id| match id.as_str() {
-        "rust" => Some(&["cargo", "test", "--quiet", "--color", "never"][..]),
+pub(crate) fn default_test_command(jig_ids: &[String], worktree: &Path) -> Option<Vec<String>> {
+    jig_ids.iter().find_map(|id| match id.as_str() {
+        "rust" => Some(argv(&RUST_TESTS)),
         // Same fallback as `packs/jigs/python/check`: pytest when installed, else unittest.
-        "python" => Some(&["sh", "-c", PYTHON_TESTS][..]),
-        "typescript" => Some(&["npm", "test", "--silent"][..]),
+        "python" => Some(argv(&["sh", "-c", PYTHON_TESTS])),
+        "typescript" => Some(argv(&NPM_TESTS)),
+        "swift" => Some(swift_test_command(worktree)),
         _ => None,
-    })?;
-    Some(argv.iter().map(|s| (*s).to_owned()).collect())
+    })
+}
+
+/// The spec test commands for `paths` (one per language, in first-seen order): `.rs` cargo,
+/// `.swift` `swift test`, `.py` pytest/unittest, `.ts`/`.tsx`/`.js`/`.jsx` npm. An
+/// `explicit_override` (the owner's `spec_test_command`) always wins; paths in no known
+/// language fall back to `fallback` (the jig-implied command).
+pub(crate) fn spec_test_commands_for_paths(
+    worktree: &Path,
+    paths: &[String],
+    explicit_override: Option<&[String]>,
+    fallback: Option<&[String]>,
+) -> Result<Vec<Vec<String>>, EngineError> {
+    let mut cmds: Vec<Vec<String>> = Vec::new();
+    if explicit_override.is_none() {
+        for path in paths {
+            let ext = Path::new(path).extension().and_then(|e| e.to_str());
+            let cmd = match ext.unwrap_or_default() {
+                "rs" => argv(&RUST_TESTS),
+                "swift" => swift_test_command(worktree),
+                "py" => argv(&["sh", "-c", PYTHON_TESTS]),
+                "ts" | "tsx" | "js" | "jsx" => argv(&NPM_TESTS),
+                _ => continue,
+            };
+            if !cmds.contains(&cmd) {
+                cmds.push(cmd);
+            }
+        }
+    }
+    if cmds.is_empty() {
+        let cmd = explicit_override
+            .or(fallback)
+            .filter(|c| !c.is_empty())
+            .ok_or_else(|| {
+                EngineError::Preflight("no spec test command for this run".to_owned())
+            })?;
+        cmds.push(cmd.to_vec());
+    }
+    Ok(cmds)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{default_test_command, spec_test_commands_for_paths};
+    use crate::error::EngineError;
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn spec_test_commands_follow_the_test_file_languages() -> Result<(), EngineError> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let cargo = v(&["cargo", "test", "--quiet", "--color", "never"]);
+        let swift = v(&["swift", "test", "--disable-sandbox"]);
+        let ios = v(&[
+            "swift",
+            "test",
+            "--disable-sandbox",
+            "--package-path",
+            "ios",
+        ]);
+        let paths = v(&["tests/a.rs", "Tests/A.swift", "tests/b.rs", "Tests/B.swift"]);
+        let fallback = v(&["make", "test"]);
+
+        // No package manifest at all: plain `swift test`.
+        let none = spec_test_commands_for_paths(root, &paths, None, Some(&fallback))?;
+        assert_eq!(none, vec![cargo.clone(), swift.clone()]);
+
+        std::fs::create_dir_all(root.join("ios"))?;
+        std::fs::write(root.join("ios/Package.swift"), "")?;
+        let nested = spec_test_commands_for_paths(root, &paths[1..2], None, None)?;
+        assert_eq!(nested, vec![ios.clone()]);
+        assert_eq!(default_test_command(&v(&["swift"]), root), Some(ios));
+
+        std::fs::write(root.join("Package.swift"), "")?;
+        let rooted = spec_test_commands_for_paths(root, &paths[1..2], None, None)?;
+        assert_eq!(rooted, vec![swift.clone()]);
+        assert_eq!(default_test_command(&v(&["swift"]), root), Some(swift));
+
+        // Unknown languages use the jig command; an explicit command always wins.
+        let other = spec_test_commands_for_paths(root, &v(&["t/a.sh"]), None, Some(&fallback))?;
+        assert_eq!(other, vec![fallback.clone()]);
+        let explicit = v(&["sh", "-c", "true"]);
+        let forced = spec_test_commands_for_paths(root, &paths, Some(&explicit), Some(&fallback))?;
+        assert_eq!(forced, vec![explicit]);
+        assert!(spec_test_commands_for_paths(root, &paths, Some(&[]), None).is_err());
+        assert!(spec_test_commands_for_paths(root, &[], None, None).is_err());
+        Ok(())
+    }
 }

@@ -124,7 +124,7 @@ pub(crate) async fn prepare(
         .opts
         .spec_test_command
         .clone()
-        .or_else(|| default_test_command(&jig_ids));
+        .or_else(|| default_test_command(&jig_ids, repo));
     if rigour.requires_spec() && test_command.is_none() {
         return Err(preflight(format!(
             "rigour '{}' needs a spec test command and none is known for jigs {jig_ids:?}",

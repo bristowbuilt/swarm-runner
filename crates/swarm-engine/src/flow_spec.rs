@@ -8,7 +8,7 @@ use std::sync::Arc;
 use swarm_core::ids::{CommitSha, MemberName, SpecId, TicketId};
 use swarm_core::paths::{is_protected_swarm_config, normalize_repo_path, verify_owned_paths};
 use swarm_core::scheduler::{CoordinatorException, SchedulerEvent};
-use swarm_core::spec::{SpecRecord, SpecState, SpecVerdict};
+use swarm_core::spec::{RedTestEvidence, SpecRecord, SpecState, SpecVerdict};
 use swarm_core::ticket::compose_ticket_prompt;
 use swarm_core::types::{RoleId, VerifierLens};
 use swarm_git::tree::{changed_files_between, hash_spec_files};
@@ -118,10 +118,12 @@ pub(crate) async fn red_test(
     let spec = find_spec(ctx, spec_id)?;
     let worktree = ctx.ticket_worktree(ticket_id, Some(commit)).await?;
     let check = ctx.check_ctx(&worktree, commit).await?;
-    let evidence = ctx
-        .checks
-        .verify_red_test(&check, &spec, ctx.spec_test_command()?)
-        .await?;
+    let commands = ctx.spec_test_commands(&worktree, &spec.test_paths)?;
+    let mut runs = Vec::with_capacity(commands.len());
+    for cmd in &commands {
+        runs.push(ctx.checks.verify_red_test(&check, &spec, cmd).await?);
+    }
+    let evidence = combine_red_tests(&commands, runs);
     if !evidence.is_valid_red_test() {
         let channel = spec_author_name(ticket_id)?;
         let body = format!("red test rejected: {}", evidence.detail);
@@ -133,6 +135,33 @@ pub(crate) async fn red_test(
         evidence,
     });
     Ok(())
+}
+
+/// One red test per language: compiled and non-hollow only if every run was (and one ran),
+/// test counts summed, details labelled by command when there are several.
+fn combine_red_tests(commands: &[Vec<String>], runs: Vec<RedTestEvidence>) -> RedTestEvidence {
+    let labelled = runs.len() > 1;
+    let mut out = RedTestEvidence {
+        compiled: !runs.is_empty(),
+        total_tests: 0,
+        failed_tests: 0,
+        non_hollow: true,
+        detail: String::new(),
+    };
+    let mut details = Vec::with_capacity(runs.len());
+    for (cmd, run) in commands.iter().zip(runs) {
+        out.compiled &= run.compiled;
+        out.non_hollow &= run.non_hollow;
+        out.total_tests = out.total_tests.saturating_add(run.total_tests);
+        out.failed_tests = out.failed_tests.saturating_add(run.failed_tests);
+        details.push(if labelled {
+            format!("`{}`: {}", cmd.join(" "), run.detail)
+        } else {
+            run.detail
+        });
+    }
+    out.detail = details.join("; ");
+    out
 }
 
 /// `DispatchVerifier(SpecReview)`: a 3-point verdict from a family other than the author's.
@@ -201,7 +230,28 @@ pub(crate) async fn review(
 
 #[cfg(test)]
 mod tests {
-    use super::spec_fence;
+    use swarm_core::spec::RedTestEvidence;
+
+    use super::{combine_red_tests, spec_fence};
+
+    #[test]
+    fn red_tests_across_languages_sum_counts_and_need_every_run_to_compile() {
+        let ev = |compiled, total, failed, detail: &str| RedTestEvidence {
+            compiled,
+            total_tests: total,
+            failed_tests: failed,
+            non_hollow: true,
+            detail: detail.to_owned(),
+        };
+        let cmds = vec![v(&["cargo", "test"]), v(&["swift", "test"])];
+        let both = combine_red_tests(&cmds, vec![ev(true, 3, 1, "a"), ev(true, 2, 2, "b")]);
+        assert_eq!(both, ev(true, 5, 3, "`cargo test`: a; `swift test`: b"));
+        let broken = combine_red_tests(&cmds, vec![ev(true, 3, 1, "a"), ev(false, 0, 0, "b")]);
+        assert!(!broken.compiled && !broken.is_valid_red_test());
+        let one = combine_red_tests(&cmds[..1], vec![ev(true, 3, 1, "a")]);
+        assert_eq!(one, ev(true, 3, 1, "a"));
+        assert!(!combine_red_tests(&[], vec![]).compiled);
+    }
 
     fn v(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()

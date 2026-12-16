@@ -229,8 +229,8 @@ pub fn command_with_path(program: &str) -> tokio::process::Command {
 }
 
 /// Per-user toolchain cache directories a build needs to write: `~/.cargo/registry`,
-/// `~/.cargo/git`, `~/.npm`, `~/.pnpm-store`, `~/.cache`, plus `~/Library/Caches` on macOS and
-/// `%LOCALAPPDATA%`/`%APPDATA%` on Windows. `~/.cargo` itself (its `config.toml` and `bin/`) and
+/// `~/.cargo/git`, `~/.npm`, `~/.pnpm-store`, `~/.cache`, plus `~/Library/Caches` and `~/Library/org.swift.swiftpm`
+/// (`SwiftPM`'s package cache) on macOS and `%LOCALAPPDATA%`/`%APPDATA%` on Windows. `~/.cargo` itself (its `config.toml` and `bin/`) and
 /// `~/.rustup` are deliberately excluded so a sandboxed agent cannot reconfigure or replace host
 /// toolchains. Only absolute, de-duplicated paths are returned; they need not exist yet.
 pub fn default_toolchain_cache_dirs() -> Vec<PathBuf> {
@@ -244,7 +244,7 @@ pub fn default_toolchain_cache_dirs() -> Vec<PathBuf> {
             ".cache",
         ];
         if cfg!(target_os = "macos") {
-            rels.push("Library/Caches");
+            rels.extend(["Library/Caches", "Library/org.swift.swiftpm"]);
         }
         dirs.extend(rels.into_iter().map(|r| home.join(r)));
     }

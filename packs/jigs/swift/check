@@ -131,13 +131,13 @@ if command -v swiftlint >/dev/null 2>&1 && { [ -f "$dir/.swiftlint.yml" ] || [ -
 fi
 
 if [ "$mode" = "fast" ]; then
-  if ! out=$(cd "$pkg_dir" && swift build 2>&1 </dev/null); then
+  if ! out=$(cd "$pkg_dir" && swift build --disable-sandbox 2>&1 </dev/null); then
     echo "swift jig: swift build failed in '$pkg_dir':"
     printf '%s\n' "$out" | tail -n 40
     failed=1
   fi
 else
-  if ! out=$(cd "$pkg_dir" && swift test 2>&1 </dev/null); then
+  if ! out=$(cd "$pkg_dir" && swift test --disable-sandbox 2>&1 </dev/null); then
     echo "swift jig: swift test failed in '$pkg_dir':"
     printf '%s\n' "$out" | tail -n 40
     failed=1

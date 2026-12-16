@@ -128,13 +128,55 @@ fn anti_hollow_check_ignores_comments_and_constant_assertions() {
         "#[test] fn f() { assert!(false, \"todo\"); }",
         "#[test] fn f() { // assert_eq!(add(1, 2), 3);\n }",
         "#[test] fn f() { /* assert!(x == y) */ }",
-        "def test_f():\n    # assert add(1, 2) == 3\n    pass",
     ] {
         assert!(
             check_non_hollow_test_source("tests/a.rs", hollow).is_err(),
             "{hollow:?}"
         );
     }
+}
+
+#[test]
+fn anti_hollow_check_understands_xctest_and_swift_testing() {
+    for real in [
+        "func testAdd() { XCTAssertEqual(result, 42) }",
+        "func testAdd() { XCTAssertEqual(foo(1), 42) }",
+        "func testThrows() { XCTAssertThrowsError(try decode(raw)) }",
+        "func testNil() { XCTAssertNil(cache.lookup(key)) }",
+        "func testGuard() { guard case .ok = r else { XCTFail(\"bad\"); return } }",
+        "@Test func body() { #expect(msg.body == \"hi\") }",
+        "@Test func first() throws { let id = try #require(items.first?.id == 1) }",
+        "@Test func throwing() { #expect(throws: DecodeError.self) { try decode(raw) } }",
+    ] {
+        assert!(
+            check_non_hollow_test_source("Tests/AppTests/a.swift", real).is_ok(),
+            "{real:?}"
+        );
+    }
+    for hollow in [
+        "func testA() { XCTAssert(true) }",
+        "func testA() { XCTAssertTrue(true) }",
+        "func testA() { XCTAssertFalse(false) }",
+        "func testA() { XCTAssertEqual(1, 1) }",
+        "func testA() { XCTAssertNotEqual(1, 2, \"msg\") }",
+        "func testA() { XCTAssertNil(nil) }",
+        "@Test func a() { #expect(true) }",
+        "@Test func a() { #expect(1 == 1) }",
+        "@Test func a() throws { try #require(true) }",
+        "@Test func a() { let _ = \"#expect(x == y)\" }",
+        "@Test func a() { // #expect(add(1, 2) == 3)\n }",
+        "func testA() { /* XCTAssertEqual(add(1, 2), 3) */ }",
+    ] {
+        assert!(
+            check_non_hollow_test_source("Tests/AppTests/a.swift", hollow).is_err(),
+            "{hollow:?}"
+        );
+    }
+    // `#` still comments out Python and shell assertions.
+    let py = "def test_a():\n    # assert add(1, 2) == 3\n    pass\n";
+    assert!(check_non_hollow_test_source("tests/test_a.py", py).is_err());
+    let py_real = "def test_a():\n    assert add(1, 2) == 3  # sum\n";
+    assert!(check_non_hollow_test_source("tests/test_a.py", py_real).is_ok());
 }
 
 #[test]

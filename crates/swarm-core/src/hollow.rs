@@ -1,12 +1,16 @@
 //! Deterministic anti-hollow check for PDD spec test sources.
 
-const ASSERTION_TOKENS: [&str; 6] = [
+const ASSERTION_TOKENS: [&str; 10] = [
     "assert",
     "expect(",
     ".should",
     "check(",
     "prop_assert",
     "verify(",
+    "XCTAssert",
+    "XCTFail(",
+    "#expect(",
+    "#require(",
 ];
 
 const ASSERT_MACROS: [&str; 9] = [
@@ -21,6 +25,34 @@ const ASSERT_MACROS: [&str; 9] = [
     "prop_assert_ne",
 ];
 
+/// `XCTest` assertion functions checking one operand.
+const XCT_UNARY: [&str; 5] = [
+    "XCTAssert",
+    "XCTAssertTrue",
+    "XCTAssertFalse",
+    "XCTAssertNil",
+    "XCTAssertNotNil",
+];
+
+/// `XCTest` assertion functions comparing two operands.
+const XCT_BINARY: [&str; 8] = [
+    "XCTAssertEqual",
+    "XCTAssertNotEqual",
+    "XCTAssertIdentical",
+    "XCTAssertNotIdentical",
+    "XCTAssertGreaterThan",
+    "XCTAssertGreaterThanOrEqual",
+    "XCTAssertLessThan",
+    "XCTAssertLessThanOrEqual",
+];
+
+/// C-family extensions, where `#` never starts a comment (Rust attributes, Swift `#expect`,
+/// C preprocessor, JS private fields).
+const NO_HASH_COMMENT_EXTS: [&str; 17] = [
+    "rs", "swift", "ts", "tsx", "js", "jsx", "mjs", "cjs", "c", "cc", "cpp", "h", "hpp", "go",
+    "java", "kt", "cs",
+];
+
 const TRIVIAL_JS_ASSERTIONS: [&str; 3] = [
     "expect(true).toBe(true)",
     "expect(false).toBe(true)",
@@ -33,10 +65,12 @@ pub fn check_non_hollow_test_source(path: &str, source: &str) -> Result<(), Stri
     if path.trim().is_empty() {
         return Err("spec test path must not be empty".to_owned());
     }
-    let rust = path
+    let ext = path
         .rsplit_once('.')
-        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("rs"));
-    let code = strip_comments_and_literals(source, rust);
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    let hash_comments = !NO_HASH_COMMENT_EXTS.contains(&ext.as_str());
+    let code = strip_comments_and_literals(source, ext == "rs", hash_comments);
     if code.trim().is_empty() {
         return Err(format!("spec test file '{path}' contains no code"));
     }
@@ -56,17 +90,19 @@ pub fn check_non_hollow_test_source(path: &str, source: &str) -> Result<(), Stri
     Ok(())
 }
 
-/// Drops `//`, `/* */`, and `#` line comments (keeping `#[` / `#!` attributes), and
-/// collapses string literals to `""` and Rust char literals to `''`. Outside Rust,
+/// Drops `//`, `/* */`, and (when `hash_comments`) `#` line comments (keeping `#[` / `#!`),
+/// and collapses string literals to `""` and Rust char literals to `''`. Outside Rust,
 /// `'` and `` ` `` also delimit strings.
-fn strip_comments_and_literals(source: &str, rust: bool) -> String {
+fn strip_comments_and_literals(source: &str, rust: bool, hash_comments: bool) -> String {
     let chars: Vec<char> = source.chars().collect();
     let mut out = String::with_capacity(source.len());
     let mut i = 0usize;
     while i < chars.len() {
         let c = chars[i];
         let next = chars.get(i + 1).copied();
-        if (c == '/' && next == Some('/')) || (c == '#' && !matches!(next, Some('[' | '!'))) {
+        if (c == '/' && next == Some('/'))
+            || (hash_comments && c == '#' && !matches!(next, Some('[' | '!')))
+        {
             while i < chars.len() && chars[i] != '\n' {
                 i += 1;
             }
@@ -154,7 +190,8 @@ fn rust_char_end(chars: &[char], i: usize) -> Option<usize> {
     (chars.get(i + 2) == Some(&'\'')).then_some(i + 3)
 }
 
-/// Removes assert-family macro calls whose asserted operands are only literals/constants.
+/// Removes assertion calls (Rust `assert…!`, `XCTest` `XCTAssert…`, Swift Testing `#expect` /
+/// `#require`) whose asserted operands are only literals/constants.
 fn strip_constant_assert_macros(code: &str) -> String {
     let chars: Vec<char> = code.chars().collect();
     let mut out = String::with_capacity(code.len());
@@ -170,16 +207,12 @@ fn strip_constant_assert_macros(code: &str) -> String {
             i += 1;
         }
         let name: String = chars[start..i].iter().collect();
-        if ASSERT_MACROS.contains(&name.as_str())
-            && let Some((open, close)) = macro_call_parens(&chars, i)
-        {
+        if let Some(((open, close), operands)) = assertion_call(&chars, start, i, &name) {
             let args: String = chars[open + 1..close].iter().collect();
-            let operands = if name.ends_with("_eq") || name.ends_with("_ne") {
-                2
-            } else {
-                1
-            };
             if is_constant_assertion(&args, operands) {
+                if out.ends_with('#') {
+                    out.pop();
+                }
                 i = close + 1;
                 continue;
             }
@@ -196,13 +229,47 @@ fn skip_ws(chars: &[char], mut i: usize) -> usize {
     i
 }
 
-/// For `name ! ( … )` with `i` just past `name`, returns the indices of `(` and its match.
-fn macro_call_parens(chars: &[char], i: usize) -> Option<(usize, usize)> {
-    let bang = skip_ws(chars, i);
-    if chars.get(bang) != Some(&'!') {
-        return None;
+/// The parens and asserted operand count of an assertion call whose name spans
+/// `start..i`: a Rust `name!(…)` macro, an `XCTest` `XCTAssert…(…)` function, or a Swift
+/// Testing `#expect(…)` / `#require(…)` macro.
+fn assertion_call(
+    chars: &[char],
+    start: usize,
+    i: usize,
+    name: &str,
+) -> Option<((usize, usize), usize)> {
+    if ASSERT_MACROS.contains(&name) {
+        let operands = if name.ends_with("_eq") || name.ends_with("_ne") {
+            2
+        } else {
+            1
+        };
+        return call_parens(chars, i, true).map(|parens| (parens, operands));
     }
-    let open = skip_ws(chars, bang + 1);
+    let hashed = start
+        .checked_sub(1)
+        .is_some_and(|k| chars.get(k) == Some(&'#'));
+    let operands = if XCT_UNARY.contains(&name) || (hashed && matches!(name, "expect" | "require"))
+    {
+        1
+    } else if XCT_BINARY.contains(&name) {
+        2
+    } else {
+        return None;
+    };
+    call_parens(chars, i, false).map(|parens| (parens, operands))
+}
+
+/// For `name ( … )` (or `name ! ( … )` when `bang`) with `i` just past `name`, returns the
+/// indices of `(` and its match.
+fn call_parens(chars: &[char], i: usize, bang: bool) -> Option<(usize, usize)> {
+    let mut open = skip_ws(chars, i);
+    if bang {
+        if chars.get(open) != Some(&'!') {
+            return None;
+        }
+        open = skip_ws(chars, open + 1);
+    }
     if chars.get(open) != Some(&'(') {
         return None;
     }
@@ -240,13 +307,13 @@ fn is_constant_assertion(args: &str, operands: usize) -> bool {
     parts.len() >= operands && parts[..operands].iter().all(|p| is_constant_expr(p))
 }
 
-/// `true` when every atom of `expr` is a literal (`""`, `''`, number, bool) or a
+/// `true` when every atom of `expr` is a literal (`""`, `''`, number, bool, `nil`) or a
 /// `SCREAMING_CASE` constant, e.g. `2`, `false`, `1 == 1`, `MAX_LEN`.
 fn is_constant_expr(expr: &str) -> bool {
     expr.split(|c: char| c.is_whitespace() || "()[]{}=!<>&|+-*/%^".contains(c))
         .filter(|atom| !atom.is_empty())
         .all(|atom| {
-            matches!(atom, "\"\"" | "''" | "true" | "false")
+            matches!(atom, "\"\"" | "''" | "true" | "false" | "nil")
                 || atom.starts_with(|c: char| c.is_ascii_digit())
                 || (atom.chars().any(|c| c.is_ascii_uppercase())
                     && atom

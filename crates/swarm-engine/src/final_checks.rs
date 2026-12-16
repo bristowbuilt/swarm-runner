@@ -3,10 +3,14 @@
 //! diff triggers (say a `.swarm/bench/**` change) become required first.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
+use swarm_checks::{CheckContext, verify_spec_integrity};
+
+use swarm_core::gates::ProofKind;
 use swarm_core::ids::{CommitSha, TreeOid};
-use swarm_core::ports::CheckOutcome;
+use swarm_core::ports::{CheckOutcome, CheckStatus};
 use swarm_core::scheduler::SchedulerEvent;
 use swarm_core::spec::{SpecRecord, SpecState};
 use swarm_git::tree::hash_spec_files;
@@ -56,28 +60,106 @@ pub(crate) async fn run(
                 .into_iter()
                 .map(|(path, oid)| (path, String::from(oid)))
                 .collect();
-        // Each red test ran the whole suite of its ticket, so the largest is a safe floor.
-        let min_tests = specs
-            .iter()
-            .filter_map(|s| s.red_test.as_ref().map(|r| r.total_tests))
-            .max()
-            .unwrap_or(0);
-        let outcome = ctx
-            .checks
-            .run_spec_tests(
-                &check,
-                &specs,
-                &hashes,
-                ctx.spec_test_command()?,
-                usize::try_from(min_tests).unwrap_or(usize::MAX),
-            )
-            .await?;
+        let outcome = spec_tests(ctx, &check, &worktree, &specs, &hashes).await?;
         report(ctx, outcome)?;
     }
     for id in required_project_checks.iter().chain(&added) {
         report(ctx, ctx.checks.run_project_check(&check, id).await?)?;
     }
     Ok(())
+}
+
+/// Locked spec tests, one run per test command the specs' files need (cargo for `.rs`,
+/// `swift test` for `.swift`, …), folded into one `SpecTests` outcome. Integrity is checked
+/// across every locked spec before anything runs.
+async fn spec_tests(
+    ctx: &RunCtx,
+    check: &CheckContext,
+    worktree: &Path,
+    specs: &[SpecRecord],
+    hashes: &BTreeMap<String, String>,
+) -> Result<CheckOutcome, EngineError> {
+    let mut groups: Vec<(Vec<String>, Vec<SpecRecord>)> = Vec::new();
+    for spec in specs {
+        let cmds = ctx.spec_test_commands(worktree, &spec.test_paths)?;
+        let single = cmds.len() == 1;
+        for cmd in cmds {
+            // A red test ran its command's whole suite, so the largest is a safe floor. A
+            // multi-language spec's red total spans several commands, so it sets no floor.
+            // ponytail: per-command red totals would let it set one.
+            let mut floored = spec.clone();
+            if !single {
+                floored.red_test = None;
+            }
+            match groups.iter_mut().find(|(c, _)| *c == cmd) {
+                Some((_, group)) => group.push(floored),
+                None => groups.push((cmd, vec![floored])),
+            }
+        }
+    }
+    if groups.is_empty() || verify_spec_integrity(specs, hashes).is_err() {
+        // No specs (min 0), or a violation `run_spec_tests` reports before running anything.
+        let cmd = ctx.spec_test_command()?;
+        return Ok(ctx
+            .checks
+            .run_spec_tests(check, specs, hashes, cmd, 0)
+            .await?);
+    }
+    let mut outcomes = Vec::with_capacity(groups.len());
+    for (cmd, group) in &groups {
+        let min_tests = group
+            .iter()
+            .filter_map(|s| s.red_test.as_ref().map(|r| r.total_tests))
+            .max()
+            .unwrap_or(0);
+        let min_tests = usize::try_from(min_tests).unwrap_or(usize::MAX);
+        let outcome = ctx
+            .checks
+            .run_spec_tests(check, group, hashes, cmd, min_tests)
+            .await?;
+        outcomes.push(outcome);
+    }
+    Ok(combine_outcomes(check, outcomes))
+}
+
+/// Worst status wins (`Failed` > `MissingTool` > `EnvironmentFailure` > `Passed`); summaries
+/// and excerpts are joined, durations summed.
+fn combine_outcomes(check: &CheckContext, mut outcomes: Vec<CheckOutcome>) -> CheckOutcome {
+    const fn rank(status: CheckStatus) -> u8 {
+        match status {
+            CheckStatus::Passed => 0,
+            CheckStatus::EnvironmentFailure => 1,
+            CheckStatus::MissingTool => 2,
+            CheckStatus::Failed => 3,
+        }
+    }
+    if outcomes.len() == 1
+        && let Some(only) = outcomes.pop()
+    {
+        return only;
+    }
+    let mut out = CheckOutcome {
+        kind: ProofKind::SpecTests,
+        commit_sha: check.commit_sha.clone(),
+        code_tree_oid: check.code_tree_oid.clone(),
+        status: CheckStatus::Passed,
+        summary: String::new(),
+        output_excerpt: None,
+        duration_ms: 0,
+        artifact_commit: None,
+    };
+    let (mut summaries, mut excerpts) = (Vec::new(), Vec::new());
+    for o in outcomes {
+        if rank(o.status) > rank(out.status) {
+            out.status = o.status;
+        }
+        out.duration_ms = out.duration_ms.saturating_add(o.duration_ms);
+        summaries.push(o.summary);
+        excerpts.extend(o.output_excerpt);
+    }
+    out.summary = summaries.join("; ");
+    out.output_excerpt = (!excerpts.is_empty()).then(|| excerpts.join("\n"));
+    out
 }
 
 fn report(ctx: &RunCtx, outcome: CheckOutcome) -> Result<(), EngineError> {

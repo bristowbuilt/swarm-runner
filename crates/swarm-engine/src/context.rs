@@ -18,7 +18,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::error::EngineError;
 use crate::mcp_server::AgentMcpServer;
-use crate::options::EngineOptions;
+use crate::options::{EngineOptions, spec_test_commands_for_paths};
 use crate::time::now_utc;
 
 /// Services shared by every run of one engine.
@@ -212,6 +212,21 @@ impl RunCtx {
             .as_deref()
             .filter(|c| !c.is_empty())
             .ok_or_else(|| EngineError::Preflight("no spec test command for this run".to_owned()))
+    }
+
+    /// The spec test commands for test files `paths` in `worktree` (one per language; the
+    /// owner's explicit `spec_test_command` always wins, the run's command is the fallback).
+    pub(crate) fn spec_test_commands(
+        &self,
+        worktree: &Path,
+        paths: &[String],
+    ) -> Result<Vec<Vec<String>>, EngineError> {
+        spec_test_commands_for_paths(
+            worktree,
+            paths,
+            self.shared.opts.spec_test_command.as_deref(),
+            self.test_command.as_deref(),
+        )
     }
 }
 
