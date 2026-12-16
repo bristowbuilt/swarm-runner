@@ -1,6 +1,7 @@
 //! Shared builders and event drivers for the `swarm-core` integration tests.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use swarm_core::council::{AuditVerdict, FindingSeverity, JudgeFindingInput};
 use swarm_core::error::CoreError;
@@ -8,7 +9,7 @@ use swarm_core::gates::{DecisionStatus, ProofKind};
 use swarm_core::ids::{
     CommitSha, DecisionCardId, MemberName, RepoId, RunId, SpecId, TicketId, TreeOid,
 };
-use swarm_core::ports::CheckStatus;
+use swarm_core::ports::{CheckStatus, RunRootState};
 use swarm_core::scheduler::{RunSnapshot, SchedulerAction, SchedulerEvent, WorkflowScheduler};
 use swarm_core::spec::{CriterionVerdict, RedTestEvidence, SpecState, SpecVerdict};
 use swarm_core::ticket::{Ticket, TicketState};
@@ -112,8 +113,13 @@ pub(crate) fn test_path(ticket_id: &str) -> String {
     format!("tests/{ticket_id}_spec.rs")
 }
 
+/// Deterministic 40-hex blob OID derived from a (short) path.
 pub(crate) fn blob(path: &str) -> String {
-    format!("blob:{path}")
+    let hex = path.bytes().fold(String::new(), |mut acc, b| {
+        let _ = write!(acc, "{b:02x}");
+        acc
+    });
+    format!("{hex:0<40}").chars().take(40).collect()
 }
 
 /// Submits, red-tests, and locks a spec for `ticket_id`.
@@ -219,21 +225,37 @@ pub(crate) fn merge_with(
     snap: &mut RunSnapshot,
     ticket_id: &str,
     seed: char,
-    unreviewed_commits: Vec<CommitSha>,
-    spec_file_hashes: BTreeMap<String, String>,
+    unreviewed_commits: u32,
+    spec_file_hashes: &BTreeMap<String, String>,
 ) -> Result<Actions, CoreError> {
+    let run_root = run_root(seed, unreviewed_commits, 1, spec_file_hashes)?;
     adv(
         snap,
         SchedulerEvent::MergeCompleted {
             ticket_id: tid(ticket_id)?,
             merged_sha: sha(seed)?,
-            new_run_root_head: sha(seed)?,
-            new_code_tree_oid: tree(seed)?,
-            unreviewed_commits,
-            changed_file_count: 1,
-            spec_file_hashes,
+            run_root,
         },
     )
+}
+
+/// Post-merge run-root at `seed`, parsing every spec blob OID.
+pub(crate) fn run_root(
+    seed: char,
+    unreviewed_commits: u32,
+    changed_file_count: usize,
+    spec_file_hashes: &BTreeMap<String, String>,
+) -> Result<RunRootState, CoreError> {
+    Ok(RunRootState {
+        run_root_head: sha(seed)?,
+        code_tree_oid: tree(seed)?,
+        unreviewed_commits,
+        changed_file_count,
+        spec_file_hashes: spec_file_hashes
+            .iter()
+            .map(|(path, oid)| Ok((path.clone(), CommitSha::parse(oid)?)))
+            .collect::<Result<_, CoreError>>()?,
+    })
 }
 
 /// Drives one ticket from dispatch to merge with an untampered run-root.
@@ -252,7 +274,7 @@ pub(crate) fn finish_ticket(
         signoff(snap, ticket_id, seed, true)?;
     }
     let hashes = locked_hashes(snap);
-    Ok(merge_with(snap, ticket_id, seed, vec![], hashes)?)
+    Ok(merge_with(snap, ticket_id, seed, 0, &hashes)?)
 }
 
 pub(crate) fn final_check(
@@ -269,6 +291,7 @@ pub(crate) fn final_check(
         SchedulerEvent::FinalCheckCompleted {
             kind,
             commit_sha: head,
+            new_run_root_head: None,
             code_tree_oid: code_tree,
             actor: member("broker")?,
             status,

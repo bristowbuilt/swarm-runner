@@ -13,23 +13,33 @@ ALLOWED_CORE_DEPS = frozenset({"serde", "thiserror"})
 FORBIDDEN_CORE_STD_MODULES = ("fs", "process", "net", "env", "thread", "io", "os", "time")
 FORBIDDEN_TEST_PREFIXES = ("audit_t", "pdd_t", "pdd_gh")
 FORBIDDEN_TEST_PR_RE = re.compile(r"^pr\d+")
-BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
-LINE_COMMENT_RE = re.compile(r"//[^\n]*")
+# Comments and string/char literals, leftmost-first so `//` inside a string or `"`
+# inside a comment is handled correctly.
+COMMENT_OR_LITERAL_RE = re.compile(
+    r"/\*.*?\*/"
+    r"|//[^\n]*"
+    r'|(?<![A-Za-z0-9_])b?r(?P<hashes>#*)".*?"(?P=hashes)'
+    r'|"(?:\\.|[^"\\])*"'
+    r"|'(?:\\.|[^'\\])'",
+    re.DOTALL,
+)
 STD_DIRECT_RE = re.compile(
-    rf"\bstd::(?:{'|'.join(FORBIDDEN_CORE_STD_MODULES)})\b"
+    rf"\bstd\s*::\s*(?:{'|'.join(FORBIDDEN_CORE_STD_MODULES)})\b"
 )
-STD_GROUPED_RE = re.compile(
-    rf"\bstd::\{{[^}}]*\b(?:{'|'.join(FORBIDDEN_CORE_STD_MODULES)})\b"
-)
+STD_GROUP_START_RE = re.compile(r"\bstd\s*::\s*\{")
+STD_ALIAS_RE = re.compile(r"\bstd\s+as\b")
 
 
-def read_max_file_lines(root: pathlib.Path, errors: list[str]) -> int:
+def read_ratchet(root: pathlib.Path, errors: list[str]) -> dict:
     swarm_toml = root / ".swarm.toml"
     if not swarm_toml.is_file():
         errors.append("missing .swarm.toml")
-        return HARD_CAP_MAX_LINES
-    data = tomllib.loads(swarm_toml.read_text(encoding="utf-8"))
-    val = data.get("ratchet", {}).get("max_file_lines")
+        return {}
+    return tomllib.loads(swarm_toml.read_text(encoding="utf-8")).get("ratchet", {})
+
+
+def read_max_file_lines(ratchet: dict, errors: list[str]) -> int:
+    val = ratchet.get("max_file_lines")
     if not isinstance(val, int) or val <= 0 or val > HARD_CAP_MAX_LINES:
         errors.append(
             f".swarm.toml [ratchet].max_file_lines must be an integer in 1..={HARD_CAP_MAX_LINES} (got {val!r})"
@@ -38,21 +48,65 @@ def read_max_file_lines(root: pathlib.Path, errors: list[str]) -> int:
     return val
 
 
-def iter_checked_files(root: pathlib.Path) -> list[pathlib.Path]:
+def iter_checked_files(root: pathlib.Path, exclude_dirs: list[str]) -> list[pathlib.Path]:
+    excluded = [pathlib.PurePosixPath(d.strip("/")).parts for d in exclude_dirs]
     files: list[pathlib.Path] = []
     for base_name in ("crates", "ui/src"):
         base = root / base_name
         if not base.exists():
             continue
         for path in sorted(base.rglob("*")):
+            parts = path.relative_to(root).parts
+            if any(parts[: len(ex)] == ex for ex in excluded):
+                continue
             if path.is_file() and path.suffix in {".rs", ".ts", ".tsx"}:
                 files.append(path)
     return files
 
 
-def strip_rust_comments(text: str) -> str:
-    no_blocks = BLOCK_COMMENT_RE.sub("", text)
-    return LINE_COMMENT_RE.sub("", no_blocks)
+def strip_rust_comments_and_literals(text: str) -> str:
+    return COMMENT_OR_LITERAL_RE.sub(" ", text)
+
+
+def std_group_items(code: str):
+    """Yields top-level items of every `std::{...}` group, e.g. `fs`, `collections::{A, B}`."""
+    for match in STD_GROUP_START_RE.finditer(code):
+        depth, item_start = 1, match.end()
+        for idx in range(match.end(), len(code)):
+            ch = code[idx]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    yield code[item_start:idx].strip()
+                    break
+            elif ch == "," and depth == 1:
+                yield code[item_start:idx].strip()
+                item_start = idx + 1
+
+
+def forbidden_std_use(code: str) -> str | None:
+    if STD_DIRECT_RE.search(code):
+        return "references forbidden std I/O/runtime module"
+    if STD_ALIAS_RE.search(code):
+        return "aliases `std` (forbidden: hides std module paths from this check)"
+    for item in std_group_items(code):
+        head = re.split(r"\s*::\s*|\s+|\{", item, maxsplit=1)[0]
+        if head in FORBIDDEN_CORE_STD_MODULES:
+            return "references forbidden std I/O/runtime module"
+        if re.match(r"self\s+as\b", item):
+            return "aliases `std` (forbidden: hides std module paths from this check)"
+    return None
+
+
+def disallowed_core_deps(cargo_data: dict) -> list[str]:
+    tables = [cargo_data.get("dependencies", {}), cargo_data.get("build-dependencies", {})]
+    for target in cargo_data.get("target", {}).values():
+        tables.append(target.get("dependencies", {}))
+        tables.append(target.get("build-dependencies", {}))
+    deps = {name for table in tables for name in table}
+    return sorted(deps - ALLOWED_CORE_DEPS)
 
 
 def count_lines(path: pathlib.Path) -> int:
@@ -63,9 +117,10 @@ def count_lines(path: pathlib.Path) -> int:
 def main() -> int:
     root = pathlib.Path(__file__).resolve().parent.parent
     errors: list[str] = []
-    max_lines = read_max_file_lines(root, errors)
+    ratchet = read_ratchet(root, errors)
+    max_lines = read_max_file_lines(ratchet, errors)
 
-    files = iter_checked_files(root)
+    files = iter_checked_files(root, ratchet.get("exclude_dirs", []))
     if not files:
         print("check_v2_limits: no files found under crates/ or ui/src/", file=sys.stderr)
         return 1
@@ -89,8 +144,7 @@ def main() -> int:
         errors.append("missing crates/swarm-core/Cargo.toml")
     else:
         cargo_data = tomllib.loads(core_cargo.read_text(encoding="utf-8"))
-        deps = set(cargo_data.get("dependencies", {}).keys())
-        extra = sorted(deps - ALLOWED_CORE_DEPS)
+        extra = disallowed_core_deps(cargo_data)
         if extra:
             errors.append(
                 f"crates/swarm-core/Cargo.toml has disallowed dependencies: {', '.join(extra)}"
@@ -101,12 +155,11 @@ def main() -> int:
         errors.append("missing crates/swarm-core/src/")
     else:
         for rs_file in sorted(core_src.rglob("*.rs")):
-            code = strip_rust_comments(rs_file.read_text(encoding="utf-8"))
+            code = strip_rust_comments_and_literals(rs_file.read_text(encoding="utf-8"))
             rel = rs_file.relative_to(root)
-            if STD_DIRECT_RE.search(code) or STD_GROUPED_RE.search(code):
-                errors.append(
-                    f"pure core violation in {rel}: references forbidden std I/O/runtime module"
-                )
+            violation = forbidden_std_use(code)
+            if violation:
+                errors.append(f"pure core violation in {rel}: {violation}")
 
     crates_dir = root / "crates"
     if crates_dir.is_dir():

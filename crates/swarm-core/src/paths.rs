@@ -183,13 +183,15 @@ fn match_glob_part(text: &str, pat: &str) -> bool {
     pi == p.len()
 }
 
+/// ASCII-case-insensitive so `.SWARM.TOML` / `.Swarm/x` cannot slip past on
+/// case-insensitive filesystems (macOS, Windows).
 fn is_protected_swarm_config(norm_path: &str) -> bool {
-    norm_path == ".swarm" || norm_path.starts_with(".swarm/") || norm_path == ".swarm.toml"
+    let lower = norm_path.to_ascii_lowercase();
+    lower == ".swarm" || lower.starts_with(".swarm/") || lower == ".swarm.toml"
 }
 
 fn pattern_explicitly_grants_swarm(pattern: &str) -> bool {
-    normalize_repo_path(pattern)
-        .is_some_and(|p| p == ".swarm" || p.starts_with(".swarm/") || p == ".swarm.toml")
+    normalize_repo_path(pattern).is_some_and(|p| is_protected_swarm_config(&p))
 }
 
 /// Validates that every changed file falls inside `owned_paths` and protects `.swarm/**`
@@ -250,6 +252,10 @@ pub fn verify_owned_paths(
 }
 
 /// Validates builder changes against both `owned_paths` and locked spec test files.
+///
+/// `changed_files` MUST be diffed across `spec.commit_sha..builder_commit_sha` (not
+/// `base_sha..builder_commit_sha`), so the spec author's own test-file commit is never
+/// mistaken for a builder edit of a locked spec file.
 pub fn verify_builder_paths(
     changed_files: &[String],
     owned_paths: &[String],

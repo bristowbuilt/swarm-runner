@@ -24,8 +24,8 @@ fn run_with_two_waivable_blockers() -> R<(RunSnapshot, Vec<SchedulerAction>)> {
     commit(&mut snap, "t1", '1')?;
     fast_check(&mut snap, "t1", '1', CheckStatus::Passed)?;
     signoff(&mut snap, "t1", '1', true)?;
-    let tampered = BTreeMap::from([(test_path("t1"), "blob:edited".to_owned())]);
-    merge_with(&mut snap, "t1", '1', vec![sha('e')?], tampered)?;
+    let tampered = BTreeMap::from([(test_path("t1"), "e".repeat(40))]);
+    merge_with(&mut snap, "t1", '1', 1, &tampered)?;
     pass_final_checks(&mut snap)?;
     judge(&mut snap, 0, vec![])?;
     let actions = judge(&mut snap, 1, vec![])?;
@@ -56,7 +56,15 @@ fn approving_one_gate_card_opens_the_next_blocker_then_completes() -> R {
     ));
 
     let done = resolve(&mut snap, &second, DecisionStatus::Approved, None)?;
-    assert_eq!(done, vec![SchedulerAction::CompleteRun]);
+    assert_eq!(
+        done,
+        vec![SchedulerAction::CompleteRun {
+            waived_gates: vec![
+                "locked_spec_tests".to_owned(),
+                "no_unreviewed_commits".to_owned()
+            ]
+        }]
+    );
     assert_eq!(snap.state, RunState::Completed);
     let gate = evaluate_completion_gate(&snap.gate_input());
     assert!(gate.passed);
@@ -161,6 +169,7 @@ fn populated_snapshot_and_events_round_trip_through_json() -> R {
         SchedulerEvent::FinalCheckCompleted {
             kind: ProofKind::ProjectCheck("bench".to_owned()),
             commit_sha: sha('a')?,
+            new_run_root_head: Some(sha('c')?),
             code_tree_oid: crate::support::tree('b')?,
             actor: member("broker")?,
             status: CheckStatus::EnvironmentFailure,
@@ -181,7 +190,7 @@ fn run_random_ops(ops: Vec<u8>) -> R {
         let _ = match op {
             0 => commit(&mut snap, "t1", 'a'),
             1 => fast_check(&mut snap, "t1", 'a', CheckStatus::Passed),
-            2 => merge_with(&mut snap, "t1", 'a', vec![], BTreeMap::new()),
+            2 => merge_with(&mut snap, "t1", 'a', 0, &BTreeMap::new()),
             3 => final_check(&mut snap, ProofKind::FullCheck, CheckStatus::Passed)
                 .map_err(|e| CoreError::CorruptState(e.to_string())),
             4 => adv(&mut snap, SchedulerEvent::OwnerPaused),

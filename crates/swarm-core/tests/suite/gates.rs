@@ -96,7 +96,7 @@ impl Fixture {
             current_head_sha: Some(&self.head),
             current_code_tree_oid: Some(&self.tree),
             current_spec_file_hashes: &self.spec_hashes,
-            unreviewed_commits: &[],
+            unreviewed_commits: 0,
             changed_file_count: 1,
             cli_override_reason: None,
         }
@@ -157,13 +157,12 @@ fn gates_pass_with_current_proofs_and_list_every_missing_obligation() -> R {
     let f = Fixture::new()?;
     assert!(evaluate_completion_gate(&f.input(Rigour::Standard)).passed);
 
-    let unreviewed = [sha('f')?];
     let bare = GateInput {
         specs: &[],
         proofs: &[],
         council: None,
         required_project_checks: &["bench".to_owned()],
-        unreviewed_commits: &unreviewed,
+        unreviewed_commits: 1,
         ..f.input(Rigour::Formal)
     };
     let result = evaluate_completion_gate(&bare);
@@ -322,9 +321,53 @@ fn council_escalation_card_waives_only_the_council_gate() -> R {
 }
 
 #[test]
+fn escalation_cards_cannot_waive_other_gates_and_a_missing_tree_never_matches() -> R {
+    let mut f = Fixture::new()?;
+    let without_full: Vec<ProofRecord> = f
+        .proofs
+        .iter()
+        .filter(|p| p.kind != ProofKind::FullCheck)
+        .cloned()
+        .collect();
+    f.decisions = vec![f.card(
+        "dc-esc",
+        "full_check_on_head",
+        DecisionKind::CouncilEscalation,
+        DecisionStatus::Approved,
+    )?];
+    assert_eq!(
+        codes(&GateInput {
+            proofs: &without_full,
+            ..f.input(Rigour::Fast)
+        }),
+        vec!["full_check_on_head"]
+    );
+
+    let mut untreed = f.card(
+        "dc-none",
+        "blind_council_passed",
+        DecisionKind::GateOverride,
+        DecisionStatus::Approved,
+    )?;
+    untreed.code_tree_oid = None;
+    f.decisions = vec![untreed];
+    let result = evaluate_completion_gate(&GateInput {
+        council: None,
+        current_code_tree_oid: None,
+        ..f.input(Rigour::Standard)
+    });
+    assert!(!result.passed);
+    assert_eq!(
+        result.approved_overrides,
+        Vec::<(String, DecisionCardId)>::new()
+    );
+    Ok(())
+}
+
+#[test]
 fn tampered_or_missing_spec_files_block_completion() -> R {
     let f = Fixture::new()?;
-    let tampered = BTreeMap::from([(SPEC_PATH.to_owned(), "blob:edited".to_owned())]);
+    let tampered = BTreeMap::from([(SPEC_PATH.to_owned(), "e".repeat(40))]);
     let missing = BTreeMap::new();
     for hashes in [&tampered, &missing] {
         assert_eq!(

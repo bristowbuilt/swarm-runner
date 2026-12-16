@@ -4,8 +4,9 @@ use crate::council::{
 use crate::error::CoreError;
 use crate::gates::DecisionKind;
 use crate::ids::MemberName;
-use crate::scheduler_final::{apply_run_root_update, open_pause_decision, try_complete_run};
-use crate::scheduler_types::{PauseReason, RunRootUpdate, RunSnapshot, RunState, SchedulerAction};
+use crate::ports::RunRootState;
+use crate::scheduler_final::{apply_run_root_state, open_pause_decision, try_complete_run};
+use crate::scheduler_types::{PauseReason, RunSnapshot, RunState, SchedulerAction};
 use crate::types::ModelFamily;
 
 const DEFAULT_MAX_COUNCIL_FIX_ROUNDS: u32 = 1;
@@ -147,7 +148,7 @@ fn apply_council_outcome(
 pub(crate) fn handle_council_fix_merged(
     snapshot: &mut RunSnapshot,
     round_id: &str,
-    update: RunRootUpdate,
+    run_root: RunRootState,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     let round = active_round_mut(snapshot, round_id)?;
     if round.status != CouncilStatus::Fixing {
@@ -157,9 +158,9 @@ pub(crate) fn handle_council_fix_merged(
             reason: "council fixes are only accepted while Fixing".to_owned(),
         });
     }
-    let head_sha = update.new_run_root_head.clone();
-    let code_tree_oid = update.new_code_tree_oid.clone();
-    apply_run_root_update(snapshot, update);
+    let head_sha = run_root.run_root_head.clone();
+    let code_tree_oid = run_root.code_tree_oid.clone();
+    apply_run_root_state(snapshot, run_root);
     snapshot.completed_council_fix_rounds += 1;
     snapshot.council = None;
     snapshot.state = RunState::FinalVerification;

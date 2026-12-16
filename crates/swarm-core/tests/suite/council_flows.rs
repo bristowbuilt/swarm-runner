@@ -6,7 +6,7 @@ use swarm_core::types::{ModelFamily, Rigour};
 
 use crate::support::{
     BUILDER, R, SPEC_AUTHOR, adv, audit, finding, finish_ticket, judge, launch, locked_hashes,
-    member, opened_card, pass_final_checks, resolve, round_id, sha, snapshot, ticket, tree,
+    member, opened_card, pass_final_checks, resolve, round_id, snapshot, ticket, tree,
     two_families, usage,
 };
 
@@ -71,7 +71,12 @@ fn multi_finding_trace_audit_starts_once_and_blocks_conflicted_auditors() -> R {
     ));
 
     let done = audit(&mut snap, 2, "auditor-1", AuditVerdict::OutOfScope)?;
-    assert_eq!(done, vec![SchedulerAction::CompleteRun]);
+    assert_eq!(
+        done,
+        vec![SchedulerAction::CompleteRun {
+            waived_gates: vec![]
+        }]
+    );
     assert_eq!(snap.state, RunState::Completed);
     Ok(())
 }
@@ -91,16 +96,12 @@ fn fix_round_then_escalation_card_waives_the_council_gate() -> R {
     );
 
     let fix_merged = |snap: &mut RunSnapshot, round_id: &str| {
-        let hashes = locked_hashes(snap);
+        let run_root = crate::support::run_root('7', 0, 2, &locked_hashes(snap))?;
         adv(
             snap,
             SchedulerEvent::CouncilFixMerged {
                 round_id: round_id.to_owned(),
-                new_run_root_head: sha('7')?,
-                new_code_tree_oid: tree('7')?,
-                unreviewed_commits: vec![],
-                changed_file_count: 2,
-                spec_file_hashes: hashes,
+                run_root,
             },
         )
     };
@@ -141,7 +142,12 @@ fn fix_round_then_escalation_card_waives_the_council_gate() -> R {
 
     assert!(adv(&mut snap, SchedulerEvent::OwnerResumed).is_err());
     let done = resolve(&mut snap, &card_id, DecisionStatus::Approved, None)?;
-    assert_eq!(done, vec![SchedulerAction::CompleteRun]);
+    assert_eq!(
+        done,
+        vec![SchedulerAction::CompleteRun {
+            waived_gates: vec!["blind_council_passed".to_owned()]
+        }]
+    );
     assert_eq!(snap.state, RunState::Completed);
     Ok(())
 }
@@ -174,6 +180,11 @@ fn formal_single_family_degrades_cleanly_after_budget_raise() -> R {
     assert!(plan.is_degraded_single_family());
     assert_eq!(judges.len(), 1);
     let done = judge(&mut snap, 0, vec![])?;
-    assert_eq!(done, vec![SchedulerAction::CompleteRun]);
+    assert_eq!(
+        done,
+        vec![SchedulerAction::CompleteRun {
+            waived_gates: vec![]
+        }]
+    );
     Ok(())
 }

@@ -263,9 +263,9 @@ impl BudgetConfig {
         member_turns: u32,
         total_cost_usd: f64,
     ) -> BudgetStatus {
+        // A non-finite spend under a cost cap fails closed: it can never prove we are under budget.
         if let Some(limit_usd) = self.max_cost_usd
-            && total_cost_usd.is_finite()
-            && total_cost_usd >= limit_usd
+            && (!total_cost_usd.is_finite() || total_cost_usd >= limit_usd)
         {
             return BudgetStatus::CostLimitReached {
                 spent_usd: total_cost_usd,

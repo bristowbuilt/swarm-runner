@@ -35,13 +35,18 @@ fn tweak_happy_path_completes_without_coordinator_turns() -> R {
             commit_sha: sha('a')?,
         }]
     );
-    let merged = crate::support::merge_with(&mut snap, "t1", 'b', vec![], BTreeMap::new())?;
+    let merged = crate::support::merge_with(&mut snap, "t1", 'b', 0, &BTreeMap::new())?;
     assert!(matches!(
         merged.as_slice(),
         [SchedulerAction::RunFinalChecks { .. }]
     ));
     let done = final_check(&mut snap, ProofKind::FullCheck, CheckStatus::Passed)?;
-    assert_eq!(done, vec![SchedulerAction::CompleteRun]);
+    assert_eq!(
+        done,
+        vec![SchedulerAction::CompleteRun {
+            waived_gates: vec![]
+        }]
+    );
     assert_eq!(snap.state, RunState::Completed);
     assert!(no_coordinator_wake(&launched) && no_coordinator_wake(&done));
     Ok(())
@@ -57,13 +62,18 @@ fn fast_happy_path_requires_diff_review_then_completes() -> R {
     finish_merge_after_review(&mut snap)?;
     assert_eq!(snap.state, RunState::FinalVerification);
     let done = pass_final_checks(&mut snap)?;
-    assert_eq!(done, vec![SchedulerAction::CompleteRun]);
+    assert_eq!(
+        done,
+        vec![SchedulerAction::CompleteRun {
+            waived_gates: vec![]
+        }]
+    );
     Ok(())
 }
 
 fn finish_merge_after_review(snap: &mut RunSnapshot) -> R {
     signoff(snap, "t1", 'c', true)?;
-    crate::support::merge_with(snap, "t1", 'd', vec![], BTreeMap::new())?;
+    crate::support::merge_with(snap, "t1", 'd', 0, &BTreeMap::new())?;
     Ok(())
 }
 
@@ -105,7 +115,12 @@ fn standard_dag_promotes_dependents_on_current_run_root() -> R {
     assert_eq!(names, vec!["judge-1-1", "judge-1-2"]);
     crate::support::judge(&mut snap, 0, vec![])?;
     let done = crate::support::judge(&mut snap, 1, vec![])?;
-    assert_eq!(done, vec![SchedulerAction::CompleteRun]);
+    assert_eq!(
+        done,
+        vec![SchedulerAction::CompleteRun {
+            waived_gates: vec![]
+        }]
+    );
     Ok(())
 }
 
@@ -280,6 +295,7 @@ fn failed_final_check_stays_in_verification_and_appended_ticket_recovers() -> R 
         SchedulerEvent::FinalCheckCompleted {
             kind: ProofKind::FullCheck,
             commit_sha: sha('9')?,
+            new_run_root_head: None,
             code_tree_oid: tree('9')?,
             actor: member("broker")?,
             status: CheckStatus::Passed,
@@ -307,6 +323,11 @@ fn failed_final_check_stays_in_verification_and_appended_ticket_recovers() -> R 
     finish_ticket(&mut snap, "fix-1", "unused", '2')?;
     assert_eq!(snap.state, RunState::FinalVerification);
     let done = pass_final_checks(&mut snap)?;
-    assert_eq!(done, vec![SchedulerAction::CompleteRun]);
+    assert_eq!(
+        done,
+        vec![SchedulerAction::CompleteRun {
+            waived_gates: vec![]
+        }]
+    );
     Ok(())
 }

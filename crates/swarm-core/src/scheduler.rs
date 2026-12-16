@@ -12,9 +12,7 @@ use crate::scheduler_tickets::{
     handle_merge_completed, handle_merge_conflict, handle_red_test_evaluated,
     handle_spec_submitted, handle_spec_verdict, locked_spec, schedule_ready_tickets,
 };
-use crate::scheduler_types::{
-    DiffSignoffPayload, FastCheckPayload, FinalCheckPayload, RunRootUpdate,
-};
+use crate::scheduler_types::{DiffSignoffPayload, FastCheckPayload, FinalCheckPayload};
 use crate::ticket::{Ticket, TicketDag, TicketState};
 
 pub use crate::scheduler_types::{
@@ -35,6 +33,11 @@ impl WorkflowScheduler {
         event: SchedulerEvent,
     ) -> Result<Vec<SchedulerAction>, CoreError> {
         if snapshot.state.is_terminal() {
+            // Spend from a turn that finished after the run ended is still recorded.
+            if let SchedulerEvent::TurnUsageRecorded { usage, .. } = &event {
+                snapshot.usage.accumulate(usage);
+                return Ok(Vec::new());
+            }
             return Err(CoreError::InvalidTransition {
                 from: snapshot.state.as_str().to_owned(),
                 event: "any".to_owned(),
@@ -141,21 +144,10 @@ impl WorkflowScheduler {
             SchedulerEvent::MergeCompleted {
                 ticket_id,
                 merged_sha,
-                new_run_root_head,
-                new_code_tree_oid,
-                unreviewed_commits,
-                changed_file_count,
-                spec_file_hashes,
+                run_root,
             } => {
                 require_state(snapshot, running, "MergeCompleted")?;
-                let update = RunRootUpdate {
-                    new_run_root_head,
-                    new_code_tree_oid,
-                    unreviewed_commits,
-                    changed_file_count,
-                    spec_file_hashes,
-                };
-                handle_merge_completed(snapshot, &ticket_id, merged_sha, update)
+                handle_merge_completed(snapshot, &ticket_id, merged_sha, run_root)
             }
             SchedulerEvent::MergeConflict { ticket_id, detail } => {
                 require_state(snapshot, running, "MergeConflict")?;
@@ -164,6 +156,7 @@ impl WorkflowScheduler {
             SchedulerEvent::FinalCheckCompleted {
                 kind,
                 commit_sha,
+                new_run_root_head,
                 code_tree_oid,
                 actor,
                 status,
@@ -174,6 +167,7 @@ impl WorkflowScheduler {
                 let payload = FinalCheckPayload {
                     kind,
                     commit_sha,
+                    new_run_root_head,
                     code_tree_oid,
                     actor,
                     status,
@@ -201,23 +195,9 @@ impl WorkflowScheduler {
                 require_state(snapshot, RunState::BlindCouncil, "CouncilAuditSubmitted")?;
                 handle_council_audit(snapshot, &round_id, finding_id, &auditor, verdict, note)
             }
-            SchedulerEvent::CouncilFixMerged {
-                round_id,
-                new_run_root_head,
-                new_code_tree_oid,
-                unreviewed_commits,
-                changed_file_count,
-                spec_file_hashes,
-            } => {
+            SchedulerEvent::CouncilFixMerged { round_id, run_root } => {
                 require_state(snapshot, RunState::BlindCouncil, "CouncilFixMerged")?;
-                let update = RunRootUpdate {
-                    new_run_root_head,
-                    new_code_tree_oid,
-                    unreviewed_commits,
-                    changed_file_count,
-                    spec_file_hashes,
-                };
-                handle_council_fix_merged(snapshot, &round_id, update)
+                handle_council_fix_merged(snapshot, &round_id, run_root)
             }
             SchedulerEvent::TurnUsageRecorded {
                 member,
@@ -225,6 +205,13 @@ impl WorkflowScheduler {
                 member_turns,
             } => handle_turn_usage(snapshot, &member, &usage, member_turns),
             SchedulerEvent::CoordinatorExceptionRaised(exc) => {
+                if snapshot.state == RunState::Paused {
+                    return Err(CoreError::InvalidTransition {
+                        from: snapshot.state.as_str().to_owned(),
+                        event: "CoordinatorExceptionRaised".to_owned(),
+                        reason: "@coordinator is not woken while the run is paused".to_owned(),
+                    });
+                }
                 Ok(vec![SchedulerAction::WakeCoordinatorException(exc)])
             }
             SchedulerEvent::DecisionResolved {
@@ -330,6 +317,11 @@ fn handle_tickets_appended(
             event: "TicketsAppended".to_owned(),
             reason: "tickets can only be appended while Running or FinalVerification".to_owned(),
         });
+    }
+    if tickets.is_empty() {
+        return Err(CoreError::InvalidConfig(
+            "TicketsAppended must carry at least one ticket".to_owned(),
+        ));
     }
     let mut combined = snapshot.tickets.clone();
     combined.extend(sanitize_new_tickets(snapshot, tickets));

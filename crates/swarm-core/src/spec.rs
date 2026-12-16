@@ -7,6 +7,8 @@ use crate::ids::{CommitSha, MemberName, SpecId, TicketId};
 use crate::paths::normalize_repo_path;
 use crate::types::RoleId;
 
+pub use crate::hollow::check_non_hollow_test_source;
+
 /// Verdict for one axis of the 3-point cross-family spec review.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -284,114 +286,6 @@ impl SpecRecord {
     pub fn supersede(&mut self) {
         self.state = SpecState::Superseded;
     }
-}
-
-/// Deterministic anti-hollow check stripping comments and trivial true/false placeholders.
-pub fn check_non_hollow_test_source(path: &str, source: &str) -> Result<(), String> {
-    if path.trim().is_empty() {
-        return Err("spec test path must not be empty".to_owned());
-    }
-    let stripped_comments = strip_comments(source);
-    let trimmed = stripped_comments.trim();
-    if trimmed.is_empty() {
-        return Err(format!("spec test file '{path}' contains no code"));
-    }
-
-    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    let without_trivial = strip_trivial_assertions(&compact);
-
-    let assertion_tokens = [
-        "assert",
-        "expect(",
-        ".should",
-        "check(",
-        "prop_assert",
-        "verify(",
-    ];
-    let has_real_assertion = assertion_tokens
-        .iter()
-        .any(|tok| without_trivial.contains(tok));
-
-    if !has_real_assertion {
-        return Err(format!(
-            "spec test file '{path}' contains no non-trivial observable assertion"
-        ));
-    }
-    Ok(())
-}
-
-fn strip_comments(source: &str) -> String {
-    let bytes = source.as_bytes();
-    let mut out = String::with_capacity(source.len());
-    let mut i = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_string {
-            out.push(b as char);
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'"' {
-            in_string = true;
-            out.push('"');
-            i += 1;
-        } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
-            }
-            i = (i + 2).min(bytes.len());
-        } else if b == b'#' && !matches!(bytes.get(i + 1), Some(b'[' | b'!')) {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else {
-            out.push(b as char);
-            i += 1;
-        }
-    }
-    out
-}
-
-fn strip_trivial_assertions(compact: &str) -> String {
-    let mut cleaned = compact.to_owned();
-    for literal in [
-        "assert!(true)",
-        "assert!(false)",
-        "assert_eq!(1,1)",
-        "assert_eq!(true,true)",
-        "assert_eq!(true,false)",
-        "assert_eq!(false,true)",
-        "expect(true).toBe(true)",
-        "expect(false).toBe(true)",
-        "expect(true).toBe(false)",
-    ] {
-        cleaned = cleaned.replace(literal, "");
-    }
-    for prefix in ["assert!(false,", "assert!(true,"] {
-        while let Some(start) = cleaned.find(prefix) {
-            if let Some(rel_end) = cleaned[start..].find(')') {
-                cleaned.replace_range(start..=start + rel_end, "");
-            } else {
-                break;
-            }
-        }
-    }
-    cleaned
 }
 
 fn normalize_test_paths(test_paths: &[String]) -> Result<Vec<String>, CoreError> {

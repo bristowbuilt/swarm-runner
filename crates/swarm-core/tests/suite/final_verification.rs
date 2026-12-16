@@ -1,0 +1,181 @@
+use std::collections::BTreeMap;
+
+use swarm_core::error::CoreError;
+use swarm_core::gates::{DecisionStatus, ProofKind};
+use swarm_core::ids::{CommitSha, RunId};
+use swarm_core::ports::CheckStatus;
+use swarm_core::scheduler::{
+    CoordinatorException, PauseReason, RunSnapshot, RunState, SchedulerAction, SchedulerEvent,
+};
+use swarm_core::types::{BudgetConfig, BudgetStatus, ModelFamily, Rigour};
+
+use crate::support::{
+    Actions, R, TS, adv, commit, fast_check, final_check, finish_ticket, launch, member,
+    merge_with, opened_card, pass_final_checks, resolve, sha, signoff, snapshot, ticket,
+    two_families, usage,
+};
+
+fn project_check(
+    snap: &mut RunSnapshot,
+    id: &str,
+    ran_on: char,
+    new_run_root_head: Option<CommitSha>,
+) -> R<Actions> {
+    let code_tree_oid = snap.code_tree_oid.clone().ok_or("no tree")?;
+    Ok(adv(
+        snap,
+        SchedulerEvent::FinalCheckCompleted {
+            kind: ProofKind::ProjectCheck(id.to_owned()),
+            commit_sha: sha(ran_on)?,
+            new_run_root_head,
+            code_tree_oid,
+            actor: member("broker")?,
+            status: CheckStatus::Passed,
+            summary: id.to_owned(),
+            timestamp_utc: TS.to_owned(),
+        },
+    )?)
+}
+
+#[test]
+fn concurrent_project_check_cannot_rewind_an_artifact_commit_head() -> R {
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &["formal", "bench"])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    finish_ticket(&mut snap, "t1", "unused", '1')?;
+    final_check(&mut snap, ProofKind::FullCheck, CheckStatus::Passed)?;
+
+    // `formal` commits its artifacts as C2 on top of C1.
+    project_check(&mut snap, "formal", '1', Some(sha('2')?))?;
+    assert_eq!(snap.run_root_head, Some(sha('2')?));
+
+    // `bench` ran concurrently on C1 and committed nothing.
+    let done = project_check(&mut snap, "bench", '1', None)?;
+    assert_eq!(
+        done,
+        vec![SchedulerAction::CompleteRun {
+            waived_gates: vec![]
+        }]
+    );
+    assert_eq!(snap.run_root_head, Some(sha('2')?));
+    let bench = snap.proofs.last().ok_or("no proof")?;
+    assert_eq!(bench.commit_sha, sha('1')?);
+    Ok(())
+}
+
+#[test]
+fn approving_a_gate_card_with_an_unwaivable_blocker_wakes_coordinator_instead_of_deadlocking() -> R
+{
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    commit(&mut snap, "t1", '1')?;
+    fast_check(&mut snap, "t1", '1', CheckStatus::Passed)?;
+    signoff(&mut snap, "t1", '1', true)?;
+    merge_with(&mut snap, "t1", '1', 1, &BTreeMap::new())?;
+    let opened = pass_final_checks(&mut snap)?;
+    let card = opened_card(&opened)?;
+    assert_eq!(snap.pause_reason, Some(PauseReason::GateOverridePending));
+    assert_eq!(snap.paused_from, Some(RunState::FinalVerification));
+
+    // An unmerged ticket (unwaivable) appears while the owner is deciding.
+    snap.tickets.push(ticket("t2", &["src/b.rs"], &[])?);
+    let actions = resolve(&mut snap, &card, DecisionStatus::Approved, None)?;
+    assert_eq!(actions.first(), Some(&SchedulerAction::ResumeRun));
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        SchedulerAction::WakeCoordinatorException(CoordinatorException::FinalCheckFailed {
+            check_id, ..
+        }) if check_id == "all_tickets_merged"
+    )));
+    assert!(
+        !actions
+            .iter()
+            .any(|a| matches!(a, SchedulerAction::OpenDecisionCard { .. }))
+    );
+    assert_eq!(snap.state, RunState::FinalVerification);
+    assert_eq!((snap.pause_reason, snap.paused_from), (None, None));
+    Ok(())
+}
+
+#[test]
+fn usage_after_completion_is_kept_and_other_events_are_rejected() -> R {
+    let mut snap = snapshot(Rigour::Tweak, &[ModelFamily::Claude], &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    finish_ticket(&mut snap, "t1", "unused", 'a')?;
+    final_check(&mut snap, ProofKind::FullCheck, CheckStatus::Passed)?;
+    assert_eq!(snap.state, RunState::Completed);
+
+    let late = SchedulerEvent::TurnUsageRecorded {
+        member: member("builder-1")?,
+        usage: usage(0.75),
+        member_turns: 99,
+    };
+    assert_eq!(adv(&mut snap, late)?, Vec::new());
+    assert_eq!(snap.usage.cost_usd, Some(0.75));
+    assert!(adv(&mut snap, SchedulerEvent::OwnerPaused).is_err());
+    Ok(())
+}
+
+#[test]
+fn coordinator_exception_is_rejected_while_paused() -> R {
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    adv(&mut snap, SchedulerEvent::OwnerPaused)?;
+    let raised = adv(
+        &mut snap,
+        SchedulerEvent::CoordinatorExceptionRaised(CoordinatorException::FinalCheckFailed {
+            check_id: "x".to_owned(),
+            detail: "y".to_owned(),
+        }),
+    );
+    assert!(matches!(raised, Err(CoreError::InvalidTransition { .. })));
+    Ok(())
+}
+
+#[test]
+fn non_finite_spend_fails_closed_only_under_a_cost_cap() -> R {
+    let who = member("builder-1")?;
+    let capped = BudgetConfig {
+        max_cost_usd: Some(1.0),
+        ..BudgetConfig::default()
+    };
+    for spend in [f64::NAN, f64::INFINITY] {
+        assert!(matches!(
+            capped.check(&who, 0, spend),
+            BudgetStatus::CostLimitReached { .. }
+        ));
+        assert_eq!(
+            BudgetConfig::default().check(&who, 0, spend),
+            BudgetStatus::Ok
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn decision_resolution_validates_before_mutating_card_or_budget() -> R {
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
+    snap.budget.max_cost_usd = Some(1.0);
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    let paused = adv(
+        &mut snap,
+        SchedulerEvent::TurnUsageRecorded {
+            member: member("builder-1")?,
+            usage: usage(1.5),
+            member_turns: 1,
+        },
+    )?;
+    let card = opened_card(&paused)?;
+
+    snap.decisions[0].run_id = RunId::parse("run-other")?;
+    assert!(resolve(&mut snap, &card, DecisionStatus::Approved, Some(3.0)).is_err());
+    snap.decisions[0].run_id = snap.run_id.clone();
+
+    snap.paused_from = None;
+    assert!(matches!(
+        resolve(&mut snap, &card, DecisionStatus::Approved, Some(3.0)),
+        Err(CoreError::CorruptState(_))
+    ));
+    assert_eq!(snap.decisions[0].status, DecisionStatus::Pending);
+    assert_eq!(snap.budget.max_cost_usd, Some(1.0));
+    Ok(())
+}

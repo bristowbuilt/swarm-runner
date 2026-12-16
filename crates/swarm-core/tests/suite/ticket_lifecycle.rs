@@ -2,8 +2,8 @@ use swarm_core::error::CoreError;
 use swarm_core::ports::CheckStatus;
 use swarm_core::scheduler::{CoordinatorException, RunState, SchedulerAction, SchedulerEvent};
 use swarm_core::spec::SpecState;
-use swarm_core::ticket::TicketState;
-use swarm_core::types::Rigour;
+use swarm_core::ticket::{MAX_BATCH_TICKETS, MAX_TOTAL_TICKETS, TicketDag, TicketState};
+use swarm_core::types::{ModelFamily, Rigour};
 
 use crate::support::{
     R, adv, commit, fast_check, finish_ticket, launch, lock_spec, signoff, snapshot, ticket, tid,
@@ -175,6 +175,71 @@ fn cancel_rejects_merged_tickets_and_finishes_when_rest_are_merged() -> R {
     assert!(matches!(
         actions.as_slice(),
         [SchedulerAction::RunFinalChecks { .. }]
+    ));
+    Ok(())
+}
+
+#[test]
+fn appends_reject_empty_batches_and_cancelled_deps_but_allow_fixes_after_a_full_batch() -> R {
+    let mut snap = snapshot(Rigour::Tweak, &[ModelFamily::Claude], &[])?;
+    let batch = (0..MAX_BATCH_TICKETS)
+        .map(|i| ticket(&format!("t{i}"), &[&format!("src/f{i}.rs")], &[]))
+        .collect::<Result<Vec<_>, _>>()?;
+    launch(&mut snap, batch)?;
+    for i in 0..MAX_BATCH_TICKETS {
+        finish_ticket(&mut snap, &format!("t{i}"), "unused", 'a')?;
+    }
+    assert_eq!(snap.state, RunState::FinalVerification);
+
+    let empty = adv(
+        &mut snap,
+        SchedulerEvent::TicketsAppended { tickets: vec![] },
+    );
+    assert!(matches!(empty, Err(CoreError::InvalidConfig(_))));
+    let fix = adv(
+        &mut snap,
+        SchedulerEvent::TicketsAppended {
+            tickets: vec![ticket("fix-1", &["src/f0.rs"], &[])?],
+        },
+    )?;
+    assert_eq!(
+        fix,
+        vec![SchedulerAction::DispatchBuilder {
+            ticket_id: tid("fix-1")?
+        }]
+    );
+
+    let mut cancelled = ticket("c1", &["src/c.rs"], &[])?;
+    cancelled.state = TicketState::Cancelled;
+    let orphan = ticket("c2", &["src/d.rs"], &["c1"])?;
+    assert!(matches!(
+        TicketDag::new(vec![cancelled.clone(), orphan.clone()]),
+        Err(CoreError::InvalidConfig(_))
+    ));
+    let mut cancelled_orphan = orphan;
+    cancelled_orphan.state = TicketState::Cancelled;
+    TicketDag::new(vec![cancelled, cancelled_orphan])?;
+    Ok(())
+}
+
+#[test]
+fn ticket_dag_caps_total_tickets_including_finished_ones() -> R {
+    let merged = |n: usize| {
+        (0..n)
+            .map(|i| {
+                let mut t = ticket(&format!("m{i}"), &[&format!("src/m{i}.rs")], &[])?;
+                t.state = TicketState::Merged;
+                Ok(t)
+            })
+            .collect::<Result<Vec<_>, CoreError>>()
+    };
+    let mut at_cap = merged(MAX_TOTAL_TICKETS - 1)?;
+    at_cap.push(ticket("fix", &["src/fix.rs"], &[])?);
+    TicketDag::new(at_cap.clone())?;
+    at_cap.push(ticket("fix-2", &["src/fix2.rs"], &[])?);
+    assert!(matches!(
+        TicketDag::new(at_cap),
+        Err(CoreError::InvalidConfig(_))
     ));
     Ok(())
 }

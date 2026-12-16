@@ -2,6 +2,7 @@
 
 mod council_flows;
 mod decisions;
+mod final_verification;
 mod gates;
 mod paths_config;
 mod scheduler_flows;

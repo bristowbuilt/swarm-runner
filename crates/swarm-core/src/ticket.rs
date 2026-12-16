@@ -7,8 +7,11 @@ use crate::error::CoreError;
 use crate::ids::{CommitSha, TicketId};
 use crate::paths::{normalize_repo_path, paths_overlap};
 
-/// Maximum tickets allowed in a single batch DAG.
+/// Maximum active (not `Merged` / `Cancelled`) tickets allowed in a run's DAG at once.
 pub const MAX_BATCH_TICKETS: usize = 16;
+
+/// Maximum tickets (including finished ones) a run may accumulate across appends.
+pub const MAX_TOTAL_TICKETS: usize = 64;
 
 /// Maximum review/fix revision rounds before waking `@coordinator`.
 pub const MAX_REVISION_ROUNDS: u32 = 3;
@@ -65,9 +68,11 @@ pub struct TicketDag {
 
 impl TicketDag {
     pub fn new(mut tickets: Vec<Ticket>) -> Result<Self, CoreError> {
-        if tickets.is_empty() || tickets.len() > MAX_BATCH_TICKETS {
+        let active = tickets.iter().filter(|t| !is_finished(t)).count();
+        if tickets.is_empty() || active > MAX_BATCH_TICKETS || tickets.len() > MAX_TOTAL_TICKETS {
             return Err(CoreError::InvalidConfig(format!(
-                "ticket batch must contain 1..={MAX_BATCH_TICKETS} tickets (got {})",
+                "ticket DAG must hold 1..={MAX_TOTAL_TICKETS} tickets with at most \
+                 {MAX_BATCH_TICKETS} active (got {} total, {active} active)",
                 tickets.len()
             )));
         }
@@ -87,6 +92,19 @@ impl TicketDag {
                 )));
             }
             normalize_ticket_owned_paths(ticket)?;
+        }
+
+        for ticket in tickets.iter().filter(|t| t.state != TicketState::Cancelled) {
+            if let Some(dep) = ticket.depends_on.iter().find(|d| {
+                index_by_id
+                    .get(*d)
+                    .is_some_and(|&i| tickets[i].state == TicketState::Cancelled)
+            }) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "ticket '{}' depends on cancelled ticket '{dep}'",
+                    ticket.id
+                )));
+            }
         }
 
         let topo_order = topological_order(&tickets, &index_by_id)?;
@@ -149,6 +167,10 @@ pub fn compose_ticket_prompt(ticket: &Ticket, all_tickets: &[Ticket]) -> String 
         }
     }
     out
+}
+
+const fn is_finished(ticket: &Ticket) -> bool {
+    matches!(ticket.state, TicketState::Merged | TicketState::Cancelled)
 }
 
 fn normalize_ticket_owned_paths(ticket: &mut Ticket) -> Result<(), CoreError> {
@@ -255,9 +277,7 @@ fn check_parallel_owned_paths(
     for i in 0..n {
         for j in (i + 1)..n {
             let ordered = ancestors[i].contains(&j) || ancestors[j].contains(&i);
-            let finished =
-                |t: &Ticket| matches!(t.state, TicketState::Merged | TicketState::Cancelled);
-            if ordered || finished(&tickets[i]) || finished(&tickets[j]) {
+            if ordered || is_finished(&tickets[i]) || is_finished(&tickets[j]) {
                 continue;
             }
             for path_a in &tickets[i].owned_paths {

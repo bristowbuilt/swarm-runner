@@ -6,7 +6,7 @@ use crate::council::{AuditVerdict, CouncilPlan, CouncilRound, JudgeFindingInput}
 use crate::error::CoreError;
 use crate::gates::{DecisionCard, DecisionStatus, GateInput, ProofKind, ProofRecord};
 use crate::ids::{CommitSha, DecisionCardId, MemberName, RepoId, RunId, SpecId, TicketId, TreeOid};
-use crate::ports::CheckStatus;
+use crate::ports::{CheckStatus, RunRootState};
 use crate::spec::{RedTestEvidence, SpecRecord, SpecVerdict};
 use crate::ticket::Ticket;
 use crate::types::{BudgetConfig, ModelFamily, Rigour, UsageMetrics, VerifierLens};
@@ -102,9 +102,13 @@ pub struct RunSnapshot {
     /// Blob OIDs of locked spec test files on the current run-root HEAD.
     pub current_spec_file_hashes: BTreeMap<String, String>,
     pub ticket_builders: BTreeMap<TicketId, MemberName>,
-    pub unreviewed_commits: Vec<CommitSha>,
+    /// Count of commits on `base_sha..run_root_head` not covered by a ticket sign-off.
+    pub unreviewed_commits: u32,
     pub changed_file_count: usize,
     pub completed_council_fix_rounds: u32,
+    /// Audited CLI waiver for `OwnerDecisionOnly` gates. Intentionally absent from the shared
+    /// `AppCommand::LaunchRun` so remote/MCP callers can never set it; only a local human
+    /// CLI launch populates it.
     pub cli_override_reason: Option<String>,
     pub next_decision_seq: u64,
     pub next_council_seq: u64,
@@ -151,7 +155,7 @@ impl RunSnapshot {
             code_tree_oid: Some(base_code_tree_oid),
             current_spec_file_hashes: BTreeMap::new(),
             ticket_builders: BTreeMap::new(),
-            unreviewed_commits: Vec::new(),
+            unreviewed_commits: 0,
             changed_file_count: 0,
             completed_council_fix_rounds: 0,
             cli_override_reason: None,
@@ -173,7 +177,7 @@ impl RunSnapshot {
             current_head_sha: self.run_root_head.as_ref(),
             current_code_tree_oid: self.code_tree_oid.as_ref(),
             current_spec_file_hashes: &self.current_spec_file_hashes,
-            unreviewed_commits: &self.unreviewed_commits,
+            unreviewed_commits: self.unreviewed_commits,
             changed_file_count: self.changed_file_count,
             cli_override_reason: self.cli_override_reason.as_deref(),
         }
@@ -199,16 +203,6 @@ impl RunSnapshot {
         }
         checks
     }
-}
-
-/// Run-root update reported after a ticket merge or a council fix merge.
-#[derive(Debug)]
-pub(crate) struct RunRootUpdate {
-    pub new_run_root_head: CommitSha,
-    pub new_code_tree_oid: TreeOid,
-    pub unreviewed_commits: Vec<CommitSha>,
-    pub changed_file_count: usize,
-    pub spec_file_hashes: BTreeMap<String, String>,
 }
 
 #[derive(Debug)]
@@ -238,6 +232,7 @@ pub(crate) struct DiffSignoffPayload {
 pub(crate) struct FinalCheckPayload {
     pub kind: ProofKind,
     pub commit_sha: CommitSha,
+    pub new_run_root_head: Option<CommitSha>,
     pub code_tree_oid: TreeOid,
     pub actor: MemberName,
     pub status: CheckStatus,
@@ -304,11 +299,7 @@ pub enum SchedulerEvent {
     MergeCompleted {
         ticket_id: TicketId,
         merged_sha: CommitSha,
-        new_run_root_head: CommitSha,
-        new_code_tree_oid: TreeOid,
-        unreviewed_commits: Vec<CommitSha>,
-        changed_file_count: usize,
-        spec_file_hashes: BTreeMap<String, String>,
+        run_root: RunRootState,
     },
     MergeConflict {
         ticket_id: TicketId,
@@ -316,7 +307,11 @@ pub enum SchedulerEvent {
     },
     FinalCheckCompleted {
         kind: ProofKind,
+        /// Commit the proof ran on.
         commit_sha: CommitSha,
+        /// Artifact commit a passing `ProjectCheck` added on top of `run_root_head`
+        /// (`CheckOutcome::artifact_commit`); `None` leaves `run_root_head` untouched.
+        new_run_root_head: Option<CommitSha>,
         code_tree_oid: TreeOid,
         actor: MemberName,
         status: CheckStatus,
@@ -338,11 +333,7 @@ pub enum SchedulerEvent {
     },
     CouncilFixMerged {
         round_id: String,
-        new_run_root_head: CommitSha,
-        new_code_tree_oid: TreeOid,
-        unreviewed_commits: Vec<CommitSha>,
-        changed_file_count: usize,
-        spec_file_hashes: BTreeMap<String, String>,
+        run_root: RunRootState,
     },
     TurnUsageRecorded {
         member: MemberName,
@@ -431,6 +422,9 @@ pub enum SchedulerAction {
         reason: PauseReason,
     },
     ResumeRun,
-    CompleteRun,
+    CompleteRun {
+        /// Owner-decision and CLI-waived gate codes, persisted for audit.
+        waived_gates: Vec<String>,
+    },
     CancelRun,
 }

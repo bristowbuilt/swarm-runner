@@ -3,11 +3,10 @@ use std::collections::BTreeMap;
 use crate::error::CoreError;
 use crate::gates::{ProofKind, ProofRecord};
 use crate::ids::{CommitSha, MemberName, SpecId, TicketId};
-use crate::ports::CheckStatus;
-use crate::scheduler_final::{apply_run_root_update, enter_final_verification_if_done};
+use crate::ports::{CheckStatus, RunRootState};
+use crate::scheduler_final::{apply_run_root_state, enter_final_verification_if_done};
 use crate::scheduler_types::{
-    CoordinatorException, DiffSignoffPayload, FastCheckPayload, RunRootUpdate, RunSnapshot,
-    SchedulerAction,
+    CoordinatorException, DiffSignoffPayload, FastCheckPayload, RunSnapshot, SchedulerAction,
 };
 use crate::spec::{RedTestEvidence, SpecRecord, SpecState, SpecVerdict};
 use crate::ticket::{MAX_REVISION_ROUNDS, Ticket, TicketState, ready_ticket_ids};
@@ -300,7 +299,7 @@ pub(crate) fn handle_merge_completed(
     snapshot: &mut RunSnapshot,
     ticket_id: &TicketId,
     merged_sha: CommitSha,
-    update: RunRootUpdate,
+    run_root: RunRootState,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     expect_ticket(
         snapshot,
@@ -311,7 +310,7 @@ pub(crate) fn handle_merge_completed(
     let ticket = find_ticket_mut(&mut snapshot.tickets, ticket_id)?;
     ticket.state = TicketState::Merged;
     ticket.merged_sha = Some(merged_sha);
-    apply_run_root_update(snapshot, update);
+    apply_run_root_state(snapshot, run_root);
     let mut actions = Vec::new();
     schedule_ready_tickets(snapshot, &mut actions);
     enter_final_verification_if_done(snapshot, &mut actions);

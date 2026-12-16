@@ -41,8 +41,13 @@ jobs:
       - name: Cache Cargo artifacts
         uses: swatinem/rust-cache@v2
 
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Enforce v2 anti-bloat and purity limits
-        run: python3 scripts/check_v2_limits.py
+        run: python -B scripts/check_v2_limits.py
 
       - name: Check formatting (workspace)
         run: cargo fmt --all -- --check

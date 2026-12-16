@@ -109,7 +109,7 @@ pub struct GateInput<'a> {
     pub current_code_tree_oid: Option<&'a TreeOid>,
     /// Git blob OIDs of locked spec test files on the current run-root HEAD.
     pub current_spec_file_hashes: &'a BTreeMap<String, String>,
-    pub unreviewed_commits: &'a [CommitSha],
+    pub unreviewed_commits: u32,
     pub changed_file_count: usize,
     pub cli_override_reason: Option<&'a str>,
 }
@@ -165,19 +165,25 @@ pub fn latest_proof_passed(proofs: &[ProofRecord], pred: impl Fn(&ProofRecord) -
         .is_some_and(|p| p.passed)
 }
 
+/// An approved card waives a gate only on the exact tree it was opened against; a
+/// `CouncilEscalation` card can only ever waive the blind-council gate.
 fn approved_gate_card_id(input: &GateInput<'_>, gate_code: &str) -> Option<DecisionCardId> {
+    // `None == None` must never match: no current tree means no override applies.
+    let current_tree = input.current_code_tree_oid?;
     input
         .decisions
         .iter()
         .find(|d| {
-            d.run_id == *input.run_id
+            let kind_ok = match d.kind {
+                DecisionKind::GateOverride => true,
+                DecisionKind::CouncilEscalation => gate_code == "blind_council_passed",
+                DecisionKind::BudgetPause => false,
+            };
+            kind_ok
+                && d.run_id == *input.run_id
                 && d.status == DecisionStatus::Approved
-                && matches!(
-                    d.kind,
-                    DecisionKind::GateOverride | DecisionKind::CouncilEscalation
-                )
                 && d.gate_id.as_deref() == Some(gate_code)
-                && d.code_tree_oid.as_ref() == input.current_code_tree_oid
+                && d.code_tree_oid.as_ref() == Some(current_tree)
         })
         .map(|d| d.id.clone())
 }
@@ -384,16 +390,14 @@ fn check_project_checks(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
 }
 
 fn check_unreviewed_commits(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
-    if input.rigour.requires_ticket_review() && !input.unreviewed_commits.is_empty() {
-        let shas: Vec<&str> = input
-            .unreviewed_commits
-            .iter()
-            .map(CommitSha::as_str)
-            .collect();
+    if input.rigour.requires_ticket_review() && input.unreviewed_commits > 0 {
         out.push(blocker(
             "no_unreviewed_commits",
             "Unreviewed commits on run-root",
-            format!("unreviewed commits: {}", shas.join(", ")),
+            format!(
+                "{} unreviewed commit(s) on run-root",
+                input.unreviewed_commits
+            ),
         ));
     }
 }

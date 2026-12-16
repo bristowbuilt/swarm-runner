@@ -2,14 +2,16 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::CoreError;
 use crate::gates::{DecisionKind, DecisionStatus, ProofKind, ProofRecord};
 use crate::ids::{CommitSha, DecisionCardId, MemberName, RepoId, RunId, TicketId, TreeOid};
 use crate::scheduler_types::RunState;
 use crate::ticket::TicketState;
-use crate::types::{
-    BudgetConfig, MemberRecord, Rigour, RoleId, SandboxMode, SandboxPolicy, UsageMetrics,
-    VerifierLens,
+use crate::types::{MemberRecord, Rigour, RoleId, SandboxPolicy, UsageMetrics, VerifierLens};
+
+pub use crate::config::{
+    BudgetConfigLayer, ConfigLayer, EffectiveConfig, ModelsConfigLayer, ProjectConfigLayer,
+    RatchetConfig, RatchetConfigLayer, RoleModelOverride, SandboxConfigLayer, merge_config_layers,
+    validate_cost_cap,
 };
 
 /// Supported agent execution backends salvaged into `swarm-drivers`.
@@ -82,6 +84,9 @@ pub struct CheckOutcome {
     pub summary: String,
     pub output_excerpt: Option<String>,
     pub duration_ms: u64,
+    /// Commit a `ProjectCheck` produced by committing artifacts excluded from
+    /// `code_tree_oid` (e.g. `.swarm/formal/**`); `None` when the check committed nothing.
+    pub artifact_commit: Option<CommitSha>,
 }
 
 impl CheckOutcome {
@@ -130,187 +135,28 @@ pub enum LandingMode {
     GitHubPr,
 }
 
+/// Post-merge state of `run-root`, reported by `swarm-git` after a ticket or council fix merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunRootState {
+    pub run_root_head: CommitSha,
+    pub code_tree_oid: TreeOid,
+    /// Commits in `base_sha..run_root_head` not covered by a ticket sign-off, computed by `swarm-git`.
+    pub unreviewed_commits: u32,
+    /// Files changed across `base_sha..run_root_head`, computed by `swarm-git`.
+    pub changed_file_count: usize,
+    /// MUST be the complete post-merge map of git blob OIDs on `run_root_head` for **all**
+    /// locked spec test files across `snapshot.specs` (not just the merging ticket's spec);
+    /// any locked path missing from this map is treated as tampered.
+    pub spec_file_hashes: BTreeMap<String, CommitSha>,
+}
+
 /// Outcome of attempting to merge one ticket commit onto `run-root`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MergeOutcome {
-    FastForwarded {
-        run_root_head: CommitSha,
-        code_tree_oid: TreeOid,
-    },
-    Merged {
-        run_root_head: CommitSha,
-        code_tree_oid: TreeOid,
-    },
+    FastForwarded(RunRootState),
+    Merged(RunRootState),
     Conflict(String),
-}
-
-/// Per-role or default model selection override.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RoleModelOverride {
-    pub driver: DriverKind,
-    pub provider: String,
-    pub model: String,
-    pub command: Option<Vec<String>>,
-}
-
-/// `[project]` table of a config layer.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ProjectConfigLayer {
-    pub name: Option<String>,
-    pub rigour: Option<Rigour>,
-    pub jigs: Option<Vec<String>>,
-}
-
-/// `[sandbox]` table of a config layer.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct SandboxConfigLayer {
-    pub mode: Option<SandboxMode>,
-    pub extra_writable_caches: Option<Vec<String>>,
-}
-
-/// `[budget]` table of a config layer.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct BudgetConfigLayer {
-    pub max_cost_usd: Option<f64>,
-    pub max_turns_per_worker: Option<u32>,
-    pub max_concurrent_agent_turns: Option<usize>,
-    pub max_concurrent_build_jobs: Option<usize>,
-}
-
-/// `[ratchet]` table of a config layer.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct RatchetConfigLayer {
-    pub exclude_dirs: Option<Vec<String>>,
-    pub max_file_lines: Option<usize>,
-}
-
-/// `[models]` table of a config layer: a default plus per-role overrides.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ModelsConfigLayer {
-    pub default: Option<RoleModelOverride>,
-    pub roles: BTreeMap<RoleId, RoleModelOverride>,
-}
-
-/// Sparse hierarchical config layer (global or per-repo `.swarm.toml`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ConfigLayer {
-    pub project: ProjectConfigLayer,
-    pub sandbox: SandboxConfigLayer,
-    pub budget: BudgetConfigLayer,
-    pub ratchet: RatchetConfigLayer,
-    pub models: ModelsConfigLayer,
-}
-
-/// Resolved file-size ratchet settings.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RatchetConfig {
-    pub exclude_dirs: Vec<String>,
-    pub max_file_lines: usize,
-}
-
-impl Default for RatchetConfig {
-    fn default() -> Self {
-        Self {
-            exclude_dirs: Vec::new(),
-            max_file_lines: 500,
-        }
-    }
-}
-
-/// Fully resolved configuration after deep-merging defaults -> global -> repo.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct EffectiveConfig {
-    pub rigour: Rigour,
-    pub jigs: Vec<String>,
-    pub sandbox_mode: SandboxMode,
-    pub budget: BudgetConfig,
-    pub ratchet: RatchetConfig,
-    pub extra_writable_caches: Vec<String>,
-    pub default_model: Option<RoleModelOverride>,
-    pub role_models: BTreeMap<RoleId, RoleModelOverride>,
-}
-
-/// Deep-merges built-in defaults, `~/.swarm-runner/config.toml`, and `<repo>/.swarm.toml`,
-/// then validates the resolved budget and ratchet limits.
-pub fn merge_config_layers(
-    base: &EffectiveConfig,
-    global: &ConfigLayer,
-    repo: &ConfigLayer,
-) -> Result<EffectiveConfig, CoreError> {
-    let mut resolved = base.clone();
-    apply_layer(&mut resolved, global);
-    apply_layer(&mut resolved, repo);
-    validate_cost_cap(resolved.budget.max_cost_usd)?;
-    let budget = &resolved.budget;
-    if budget.max_turns_per_worker == 0
-        || budget.max_concurrent_agent_turns == 0
-        || budget.max_concurrent_build_jobs == 0
-        || resolved.ratchet.max_file_lines == 0
-    {
-        return Err(CoreError::InvalidConfig(
-            "max_turns_per_worker, max_concurrent_agent_turns, max_concurrent_build_jobs, and max_file_lines must be > 0"
-                .to_owned(),
-        ));
-    }
-    Ok(resolved)
-}
-
-fn union_into(target: &mut Vec<String>, extra: Option<&Vec<String>>) {
-    for item in extra.into_iter().flatten() {
-        if !target.contains(item) {
-            target.push(item.clone());
-        }
-    }
-}
-
-fn apply_layer(target: &mut EffectiveConfig, layer: &ConfigLayer) {
-    if let Some(rigour) = layer.project.rigour {
-        target.rigour = rigour;
-    }
-    if let Some(jigs) = &layer.project.jigs {
-        target.jigs.clone_from(jigs);
-    }
-    if let Some(mode) = layer.sandbox.mode {
-        target.sandbox_mode = mode;
-    }
-    union_into(
-        &mut target.extra_writable_caches,
-        layer.sandbox.extra_writable_caches.as_ref(),
-    );
-    let budget = &layer.budget;
-    if let Some(max_cost_usd) = budget.max_cost_usd {
-        target.budget.max_cost_usd = Some(max_cost_usd);
-    }
-    if let Some(turns) = budget.max_turns_per_worker {
-        target.budget.max_turns_per_worker = turns;
-    }
-    if let Some(concurrent_turns) = budget.max_concurrent_agent_turns {
-        target.budget.max_concurrent_agent_turns = concurrent_turns;
-    }
-    if let Some(concurrent_builds) = budget.max_concurrent_build_jobs {
-        target.budget.max_concurrent_build_jobs = concurrent_builds;
-    }
-    union_into(
-        &mut target.ratchet.exclude_dirs,
-        layer.ratchet.exclude_dirs.as_ref(),
-    );
-    if let Some(max_file_lines) = layer.ratchet.max_file_lines {
-        target.ratchet.max_file_lines = max_file_lines;
-    }
-    if let Some(default_model) = &layer.models.default {
-        target.default_model = Some(default_model.clone());
-    }
-    for (role, model) in &layer.models.roles {
-        target.role_models.insert(*role, model.clone());
-    }
 }
 
 /// Persisted registered repository (`swarm-store`).
@@ -438,20 +284,11 @@ pub enum DomainEvent {
         run_id: RunId,
         repo_id: RepoId,
         head_sha: CommitSha,
+        /// Owner-decision and CLI-waived gate codes, persisted for audit.
+        waived_gates: Vec<String>,
     },
     RunError {
         run_id: RunId,
         error: String,
     },
-}
-
-/// Validates a non-empty budget cap (`> 0.0` and finite) when configured.
-pub fn validate_cost_cap(cap: Option<f64>) -> Result<Option<f64>, CoreError> {
-    match cap {
-        None => Ok(None),
-        Some(v) if v.is_finite() && v > 0.0 => Ok(Some(v)),
-        Some(v) => Err(CoreError::InvalidConfig(format!(
-            "max_cost_usd must be a positive finite number (got {v})"
-        ))),
-    }
 }

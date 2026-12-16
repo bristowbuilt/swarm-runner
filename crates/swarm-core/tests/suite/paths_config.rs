@@ -49,6 +49,19 @@ fn owned_paths_protect_swarm_config_and_locked_specs() {
     let owned = |p: &[&str]| p.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
     assert!(verify_owned_paths(&owned(&[".swarm/jigs/rust/check"]), &owned(&["**"])).is_err());
     assert!(verify_owned_paths(&owned(&[".swarm.toml"]), &owned(&["**"])).is_err());
+    for sneaky in [".SWARM.TOML", ".Swarm/formal/a.tla", ".sWaRm/jigs/x"] {
+        assert!(
+            verify_owned_paths(&owned(&[sneaky]), &owned(&["**"])).is_err(),
+            "{sneaky}"
+        );
+    }
+    assert!(
+        verify_owned_paths(
+            &owned(&[".Swarm/formal/a.tla"]),
+            &owned(&[".swarm/formal/**"])
+        )
+        .is_err()
+    );
     assert!(
         verify_owned_paths(
             &owned(&[".swarm/formal/Spec.tla"]),
@@ -81,9 +94,34 @@ fn owned_paths_protect_swarm_config_and_locked_specs() {
 
 #[test]
 fn anti_hollow_check_ignores_comments_and_constant_assertions() {
-    let real = "#[test] fn f() { assert_eq!(add(1, 2), 3); }";
-    assert!(check_non_hollow_test_source("tests/a.rs", real).is_ok());
+    for real in [
+        "#[test] fn f() { assert_eq!(add(1, 2), 3); }",
+        "#[test] fn f() { assert!(is_valid(&input)); }",
+        "#[test] fn f() { assert_eq!(parse(\"1\"), Ok(1)); }",
+        "#[test] fn f() { assert_ne!(x, 0, \"nonzero\"); }",
+        "#[test] fn f() { assert_eq!(2, compute()); }",
+        "fn f<'a>(s: &'a str) { let c = 'x'; assert_eq!(s.len(), LEN); }",
+    ] {
+        assert!(
+            check_non_hollow_test_source("tests/a.rs", real).is_ok(),
+            "{real:?}"
+        );
+    }
+    let ts = "test('adds', () => { expect(add(1, 2)).toBe(3); });";
+    assert!(check_non_hollow_test_source("tests/a.test.ts", ts).is_ok());
+    let ts_hollow = "test('adds', () => { const s = 'expect(add(1, 2))'; });";
+    assert!(check_non_hollow_test_source("tests/a.test.ts", ts_hollow).is_err());
     for hollow in [
+        "#[test] fn f() { let _ = \"assert\"; }",
+        "#[test] fn f() { let _ = \"esc \\\" assert!(x)\"; }",
+        "#[test] fn f() { let _ = r#\"assert_eq!(a, b)\"#; }",
+        "#[test] fn f() { let _ = '\\''; let _ = b\"assert\"; }",
+        "#[test] fn f() { assert_eq!(2, 2); }",
+        "#[test] fn f() { assert_eq!(false, false); }",
+        "#[test] fn f() { assert!(1 == 1); }",
+        "#[test] fn f() { assert_ne!(1, 2); }",
+        "#[test] fn f() { debug_assert_eq!(MAX_LEN, 3, \"msg {}\", x); }",
+        "#[test] fn f() { assert_eq!(\"a\", \"b\"); assert!(!false); }",
         "fn f() {}",
         "#[test] fn f() { assert!(true); }",
         "#[test] fn f() { assert!(false); }",
@@ -211,6 +249,34 @@ fn repo_swarm_toml_parses_and_merges_over_global_layer() -> R {
         merged.default_model.map(|m| m.model).as_deref(),
         Some("sonnet")
     );
+    Ok(())
+}
+
+#[test]
+fn untrusted_repo_layer_cannot_weaken_sandbox_or_set_driver_commands() -> R {
+    let base = EffectiveConfig::default();
+    let none = ConfigLayer::default();
+    for risky in [
+        "[sandbox]\nmode = \"off\"\n",
+        "[sandbox]\nextra_writable_caches = [\"~/.ssh\"]\n",
+        "[models.default]\ndriver = \"claude_cli\"\nprovider = \"claude\"\nmodel = \"m\"\ncommand = [\"sh\"]\n",
+        "[models.roles.builder]\ndriver = \"pi_rpc\"\nprovider = \"pi\"\nmodel = \"m\"\ncommand = [\"sh\"]\n",
+    ] {
+        let layer: ConfigLayer = toml::from_str(risky)?;
+        assert!(
+            matches!(
+                merge_config_layers(&base, &none, &layer),
+                Err(CoreError::InvalidConfig(_))
+            ),
+            "repo {risky:?} must be rejected"
+        );
+        merge_config_layers(&base, &layer, &none)?;
+    }
+    let benign: ConfigLayer = toml::from_str(
+        "[sandbox]\nmode = \"enforced\"\nextra_writable_caches = []\n\n[models.default]\ndriver = \"acp\"\nprovider = \"x\"\nmodel = \"m\"\n",
+    )?;
+    let merged = merge_config_layers(&base, &none, &benign)?;
+    assert_eq!(merged.sandbox_mode, SandboxMode::Enforced);
     Ok(())
 }
 

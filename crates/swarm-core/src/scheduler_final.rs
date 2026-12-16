@@ -4,12 +4,11 @@ use crate::gates::{
     evaluate_completion_gate, latest_proof_passed,
 };
 use crate::ids::{DecisionCardId, MemberName};
-use crate::ports::{CheckStatus, validate_cost_cap};
+use crate::ports::{CheckStatus, RunRootState, validate_cost_cap};
 use crate::scheduler::require_state;
 use crate::scheduler_council::start_blind_council;
 use crate::scheduler_types::{
-    CoordinatorException, FinalCheckPayload, PauseReason, RunRootUpdate, RunSnapshot, RunState,
-    SchedulerAction,
+    CoordinatorException, FinalCheckPayload, PauseReason, RunSnapshot, RunState, SchedulerAction,
 };
 use crate::ticket::TicketState;
 use crate::types::{BudgetStatus, UsageMetrics};
@@ -38,8 +37,13 @@ pub(crate) fn handle_final_check_completed(
         )));
     }
     let passed = payload.status == CheckStatus::Passed;
-    if passed && matches!(payload.kind, ProofKind::ProjectCheck(_)) {
-        snapshot.run_root_head = Some(payload.commit_sha.clone());
+    // Only an explicit artifact commit moves the head, so a concurrent check that ran on an
+    // older commit can never rewind `run_root_head`.
+    if passed
+        && matches!(payload.kind, ProofKind::ProjectCheck(_))
+        && let Some(new_head) = payload.new_run_root_head
+    {
+        snapshot.run_root_head = Some(new_head);
     }
     snapshot.proofs.push(ProofRecord {
         ticket_id: None,
@@ -85,42 +89,54 @@ fn final_checks_satisfied(snapshot: &RunSnapshot) -> bool {
             .all(|id| on_tree(&ProofKind::ProjectCheck(id)))
 }
 
-/// Completes the run when the gate passes; otherwise opens an owner card for the
-/// first waivable blocker, or wakes `@coordinator` when only unwaivable blockers remain.
+/// Completes the run when the gate passes. Any unwaivable blocker hands the run back to
+/// `@coordinator` in `FinalVerification` (its fix changes the tree, so asking the owner to
+/// waive a gate first would be wasted); otherwise opens an owner card for the first blocker.
 pub(crate) fn try_complete_run(
     snapshot: &mut RunSnapshot,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     let gate = evaluate_completion_gate(&snapshot.gate_input());
     if gate.passed {
+        let mut waived_gates = gate.cli_waived_gates;
+        waived_gates.extend(gate.approved_overrides.into_iter().map(|(code, _)| code));
         snapshot.state = RunState::Completed;
         snapshot.pause_reason = None;
         snapshot.paused_from = None;
-        return Ok(vec![SchedulerAction::CompleteRun]);
+        return Ok(vec![SchedulerAction::CompleteRun { waived_gates }]);
     }
-    if let Some(blocker) = gate
+    if gate
         .blockers
         .iter()
-        .find(|b| b.override_policy == OverridePolicy::OwnerDecisionOnly)
+        .any(|b| b.override_policy == OverridePolicy::None)
     {
-        return open_pause_decision(
-            snapshot,
-            DecisionKind::GateOverride,
-            PauseReason::GateOverridePending,
-            Some(blocker.code.clone()),
-            format!("Gate blocked completion: {}", blocker.title),
-            blocker.detail.clone(),
-        );
-    }
-    Ok(gate
-        .blockers
-        .into_iter()
-        .map(|b| {
+        let mut actions = Vec::new();
+        if snapshot.state == RunState::Paused {
+            actions.push(SchedulerAction::ResumeRun);
+        }
+        snapshot.state = RunState::FinalVerification;
+        snapshot.pause_reason = None;
+        snapshot.paused_from = None;
+        actions.extend(gate.blockers.into_iter().map(|b| {
             SchedulerAction::WakeCoordinatorException(CoordinatorException::FinalCheckFailed {
                 check_id: b.code,
                 detail: b.detail,
             })
-        })
-        .collect())
+        }));
+        return Ok(actions);
+    }
+    let Some(blocker) = gate.blockers.first() else {
+        return Err(CoreError::CorruptState(
+            "failed completion gate reported no blockers".to_owned(),
+        ));
+    };
+    open_pause_decision(
+        snapshot,
+        DecisionKind::GateOverride,
+        PauseReason::GateOverridePending,
+        Some(blocker.code.clone()),
+        format!("Gate blocked completion: {}", blocker.title),
+        blocker.detail.clone(),
+    )
 }
 
 pub(crate) fn open_pause_decision(
@@ -247,11 +263,18 @@ pub(crate) fn handle_decision_resolved(
     new_max_turns_per_worker: Option<u32>,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     require_state(snapshot, RunState::Paused, "DecisionResolved")?;
+    let has_paused_from = snapshot.paused_from.is_some();
     let card = snapshot
         .decisions
         .iter_mut()
         .find(|c| &c.id == card_id)
         .ok_or_else(|| CoreError::InvalidConfig(format!("unknown decision card '{card_id}'")))?;
+    if card.run_id != snapshot.run_id {
+        return Err(CoreError::CorruptState(format!(
+            "decision card '{card_id}' belongs to run '{}'",
+            card.run_id
+        )));
+    }
     if card.status != DecisionStatus::Pending || status == DecisionStatus::Pending {
         return Err(CoreError::InvalidTransition {
             from: format!("{:?}", card.status),
@@ -265,6 +288,11 @@ pub(crate) fn handle_decision_resolved(
         if new_max_turns_per_worker == Some(0) {
             return Err(CoreError::InvalidConfig(
                 "new_max_turns_per_worker must be > 0".to_owned(),
+            ));
+        }
+        if !has_paused_from {
+            return Err(CoreError::CorruptState(
+                "paused run has no paused_from state".to_owned(),
             ));
         }
     }
@@ -292,12 +320,16 @@ pub(crate) fn handle_decision_resolved(
     }
 }
 
-pub(crate) fn apply_run_root_update(snapshot: &mut RunSnapshot, update: RunRootUpdate) {
-    snapshot.run_root_head = Some(update.new_run_root_head);
-    snapshot.code_tree_oid = Some(update.new_code_tree_oid);
-    snapshot.unreviewed_commits = update.unreviewed_commits;
-    snapshot.changed_file_count = update.changed_file_count;
-    snapshot.current_spec_file_hashes = update.spec_file_hashes;
+pub(crate) fn apply_run_root_state(snapshot: &mut RunSnapshot, run_root: RunRootState) {
+    snapshot.run_root_head = Some(run_root.run_root_head);
+    snapshot.code_tree_oid = Some(run_root.code_tree_oid);
+    snapshot.unreviewed_commits = run_root.unreviewed_commits;
+    snapshot.changed_file_count = run_root.changed_file_count;
+    snapshot.current_spec_file_hashes = run_root
+        .spec_file_hashes
+        .into_iter()
+        .map(|(path, oid)| (path, String::from(oid)))
+        .collect();
 }
 
 /// Moves to `FinalVerification` once every non-cancelled ticket is merged.
