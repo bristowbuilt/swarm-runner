@@ -1,0 +1,313 @@
+// Wire types for the swarm-app Hub HTTP + WebSocket API. Keep 1-for-1 with crates/swarm-app.
+
+export type Rigour = "tweak" | "fast" | "standard" | "formal";
+export type RunState =
+  | "planning"
+  | "running"
+  | "final_verification"
+  | "blind_council"
+  | "paused"
+  | "completed"
+  | "cancelled";
+export type PauseReason = "budget_exceeded" | "gate_override_pending" | "council_escalated" | "owner_requested";
+export type TicketState =
+  | "waiting_deps"
+  | "spec_authoring"
+  | "spec_review"
+  | "building"
+  | "diff_review"
+  | "merge_queued"
+  | "merged"
+  | "cancelled";
+
+export interface ApiError {
+  error: string;
+  code: string;
+}
+
+export interface Health {
+  ok: boolean;
+  service: string;
+  version: string;
+  hub_home: string;
+  active_runs: number;
+}
+
+export interface HubRepoEntry {
+  id: string;
+  name: string;
+  path: string;
+  default_base_branch: string;
+  github_enabled: boolean;
+  created_at_utc: string;
+}
+
+export interface HubRunEntry {
+  id: string;
+  repo_id: string;
+  title: string;
+  goal: string;
+  rigour: Rigour;
+  state: RunState;
+  base_branch: string;
+  base_sha: string;
+  run_branch: string;
+  run_root_path: string;
+  max_cost_usd: number | null;
+  max_turns_per_worker: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_cost_usd: number | null;
+  created_at_utc: string;
+  updated_at_utc: string;
+  finished_at_utc: string | null;
+  applied_at_utc: string | null;
+}
+
+export interface Ticket {
+  id: string;
+  title: string;
+  goal: string;
+  state: TicketState;
+  owned_paths: string[];
+  depends_on: string[];
+  base_sha: string | null;
+  head_sha: string | null;
+  merged_sha: string | null;
+  revision_count: number;
+}
+
+export interface SpecRecord {
+  id: string;
+  ticket_id: string;
+  version: number;
+  author: string;
+  commit_sha: string;
+  test_paths: string[];
+  non_goals: string[];
+  state: "draft" | "reviewing" | "locked" | "superseded";
+}
+
+export type ProofKind = "full_check" | "fast_check" | "spec_tests" | "diff_signoff" | { project_check: string };
+
+export interface ProofRecord {
+  ticket_id: string | null;
+  kind: ProofKind;
+  commit_sha: string;
+  code_tree_oid: string;
+  actor: string;
+  passed: boolean;
+  summary: string;
+  created_at_utc: string;
+}
+
+export interface CouncilFinding {
+  id: string;
+  judge_member: string;
+  judge_family: string;
+  severity: "P0" | "P1" | "P2";
+  file_path: string | null;
+  summary: string;
+  auditor: string | null;
+  audit_verdict: "confirmed" | "false_positive" | "out_of_scope" | null;
+  audit_note: string | null;
+}
+
+export interface CouncilRound {
+  id: string;
+  head_sha: string;
+  code_tree_oid: string;
+  fix_round: number;
+  max_fix_rounds: number;
+  expected_judges: string[];
+  submitted_judges: string[];
+  degraded_single_family: boolean;
+  status: "judging" | "auditing" | "fixing" | "passed" | "escalated";
+  findings: CouncilFinding[];
+}
+
+export type DecisionKind = "gate_override" | "budget_pause" | "council_escalation";
+export type DecisionStatus = "pending" | "approved" | "rejected";
+
+export interface DecisionCard {
+  id: string;
+  run_id: string;
+  kind: DecisionKind;
+  gate_id: string | null;
+  code_tree_oid: string | null;
+  title: string;
+  body: string;
+  options: string[];
+  status: DecisionStatus;
+  resolution_choice: string | null;
+  resolution_note: string | null;
+}
+
+export interface Usage {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cost_usd: number | null;
+  duration_ms: number;
+}
+
+export interface RunSnapshot {
+  repo_id: string;
+  run_id: string;
+  rigour: Rigour;
+  state: RunState;
+  pause_reason: PauseReason | null;
+  paused_from: RunState | null;
+  tickets: Ticket[];
+  specs: SpecRecord[];
+  proofs: ProofRecord[];
+  council: CouncilRound | null;
+  decisions: DecisionCard[];
+  required_project_checks: string[];
+  healthy_families: string[];
+  budget: {
+    max_cost_usd: number | null;
+    max_turns_per_worker: number;
+    max_concurrent_agent_turns: number;
+    max_concurrent_build_jobs: number;
+  };
+  usage: Usage;
+  run_root_head: string | null;
+  code_tree_oid: string | null;
+  unreviewed_commits: number;
+  changed_file_count: number;
+  completed_council_fix_rounds: number;
+  cli_override_reason: string | null;
+}
+
+export interface MemberRecord {
+  name: string;
+  role: "coordinator" | "spec_author" | "builder" | "verifier";
+  lens: "spec_review" | "diff_review" | "blind_judge" | "trace_audit" | null;
+  blinded: boolean;
+  ticket_id: string | null;
+  provider: string;
+  model: string;
+  worktree_path: string | null;
+  state: "waiting" | "working" | "paused" | "retired";
+  session_id: string | null;
+  turns_used: number;
+}
+
+export interface BoardMessage {
+  seq: number;
+  channel: string;
+  sender: string;
+  body: string;
+  created_at_utc: string;
+}
+
+export type TurnStatus = "completed" | "timed_out" | "cancelled" | "quota_exhausted" | { failed: string };
+
+export interface TurnUsageRow {
+  member: string;
+  ticket_id: string | null;
+  provider: string;
+  model: string;
+  usage: Usage;
+  outcome: TurnStatus;
+  created_at_utc: string;
+}
+
+export interface RunSnapshotResponse {
+  run: HubRunEntry;
+  snapshot: RunSnapshot;
+  members: MemberRecord[];
+  messages: BoardMessage[];
+  turn_usage: TurnUsageRow[];
+  council_rounds: CouncilRound[];
+}
+
+export interface ApplyResult {
+  kind: "fast_forwarded" | "merged";
+  target_branch: string;
+  head_sha: string;
+}
+
+export interface PullRequestInfo {
+  number: number;
+  url: string;
+  title: string;
+  state: string;
+  head_ref: string;
+  base_ref: string;
+  head_sha: string;
+  mergeable: boolean | null;
+  is_draft: boolean;
+}
+
+export interface HubDecisionEntry {
+  card: DecisionCard;
+  created_at_utc: string;
+  resolved_at_utc: string | null;
+}
+
+export interface ResolveDecisionBody {
+  approved: boolean;
+  choice?: string | null;
+  note?: string | null;
+  new_max_cost_usd?: number | null;
+  new_max_turns_per_worker?: number | null;
+}
+
+export interface PrBabysitterRecord {
+  id: string;
+  repo_id: string;
+  run_id: string | null;
+  pr_number: number;
+  head_sha: string | null;
+  base_branch: string;
+  state: "watching" | "fixing" | "ready" | "merged" | "closed" | "failed";
+  fix_rounds_used: number;
+  max_fix_rounds: number;
+  last_error: string | null;
+  updated_at_utc: string;
+}
+
+export interface GcReport {
+  scanned_runs: number;
+  removed_dirs: string[];
+  pruned_worktrees: string[];
+  deleted_branches: string[];
+  kept_branches: string[];
+}
+
+export interface ProviderHealth {
+  driver: string;
+  binary: string;
+  path: string | null;
+  version: string | null;
+  available: boolean;
+  detail: string | null;
+}
+
+export interface DoctorResponse {
+  git_version: string | null;
+  git_ok: boolean;
+  providers: ProviderHealth[];
+  hub_home: string;
+  live_runs: number;
+  sandbox_backend: string;
+  repo_jigs?: unknown;
+}
+
+export type DomainEventName =
+  | "run_state_changed"
+  | "member_updated"
+  | "ticket_state_changed"
+  | "decision_opened"
+  | "decision_resolved"
+  | "usage_recorded"
+  | "run_completed"
+  | "run_error";
+
+export interface DomainEvent {
+  event: DomainEventName;
+  run_id: string;
+  [key: string]: unknown;
+}
