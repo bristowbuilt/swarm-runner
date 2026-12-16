@@ -1227,6 +1227,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs4"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8640e34b88f7652208ce9e88b1a37a2ae95227d84abec377ccd3c5cfeb141ed4"
+dependencies = [
+ "rustix",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "futures-channel"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3790,6 +3800,7 @@ dependencies = [
  "axum",
  "chrono",
  "futures-util",
+ "getrandom 0.2.17",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -3833,6 +3844,7 @@ dependencies = [
  "swarm-core",
  "swarm-engine",
  "swarm-git",
+ "swarm-sandbox",
  "swarm-store",
  "tokio",
  "tracing",
@@ -3865,6 +3877,7 @@ name = "swarm-engine"
 version = "2.0.0-alpha.1"
 dependencies = [
  "chrono",
+ "fs4",
  "serde",
  "serde_json",
  "swarm-checks",

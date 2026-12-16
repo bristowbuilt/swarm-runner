@@ -1,13 +1,13 @@
 import { useEffect, useState } from "react";
 import { api } from "./api";
-import type { DomainEvent, HubRepoEntry } from "./types";
-import { ErrorLine, StateBadge, short, useAction, useLive, when } from "./ui";
+import type { HubRepoEntry } from "./types";
+import { ErrorLine, StateBadge, short, useAction, useLive, when, type LiveBus } from "./ui";
 
 const LIVE = new Set(["watching", "fixing"]);
 
-export function Babysit(props: { repo: HubRepoEntry; event: DomainEvent | null }) {
+export function Babysit(props: { repo: HubRepoEntry; live: LiveBus }) {
   const { repo } = props;
-  const [data, loadErr, reload] = useLive(() => api.listBabysitters(repo.id), [repo.id], props.event, () => false);
+  const [data, loadErr, reload] = useLive(() => api.listBabysitters(repo.id), [repo.id], props.live, () => false);
   const [pr, setPr] = useState("");
   const [rounds, setRounds] = useState("3");
   const [busy, error, run] = useAction();

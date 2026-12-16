@@ -72,8 +72,8 @@ impl fmt::Debug for EngineManager {
 
 impl EngineManager {
     /// Takes `<hub_home>/hub.lock` (failing while another engine holds it), opens
-    /// `<hub_home>/hub.db`, reconciles every unfinished run from its `run.db`, and resumes the
-    /// ones still live.
+    /// `<hub_home>/hub.db`, reconciles every unfinished run from its `run.db`, and (when
+    /// `opts.resume_runs`) resumes the ones still live.
     pub async fn open(
         opts: EngineOptions,
         driver: Arc<dyn DriverExecutor>,
@@ -98,8 +98,9 @@ impl EngineManager {
             events: broadcast::channel(EVENT_CAPACITY).0,
         });
         let mut runs = HashMap::new();
+        let resume = shared.opts.resume_runs;
         for entry in shared.hub.list_runs(None).await? {
-            if entry.state.is_terminal() {
+            if !resume || entry.state.is_terminal() {
                 continue;
             }
             match launch::resume(&shared, &entry).await {
@@ -230,8 +231,9 @@ impl EngineManager {
         self.live(run_id).await?.submit(event).await
     }
 
+    /// Pauses the run (directly in its stores when no loop drives it here).
     pub async fn pause_run(&self, run_id: &RunId) -> Result<(), EngineError> {
-        self.submit(run_id, SchedulerEvent::OwnerPaused).await
+        self.advance(run_id, SchedulerEvent::OwnerPaused).await
     }
 
     /// Resumes an owner pause (budget and gate pauses resolve through their decision card).
@@ -242,8 +244,13 @@ impl EngineManager {
     /// Cancels the run; in-flight turns are interrupted. A stored run that is not live (say
     /// its driver is missing after a restart) is cancelled directly in `run.db` and `hub.db`.
     pub async fn cancel_run(&self, run_id: &RunId) -> Result<(), EngineError> {
+        self.advance(run_id, SchedulerEvent::OwnerCancelled).await
+    }
+
+    /// `event` to the live run loop, else applied to the stored snapshot (`run.db` first).
+    async fn advance(&self, run_id: &RunId, event: SchedulerEvent) -> Result<(), EngineError> {
         if let Ok(ctx) = self.live(run_id).await {
-            return ctx.submit(SchedulerEvent::OwnerCancelled).await;
+            return ctx.submit(event).await;
         }
         let store = self.run_store(run_id).await?;
         let mut snap = store
@@ -256,7 +263,7 @@ impl EngineManager {
                 snap.state.as_str()
             )));
         }
-        WorkflowScheduler::advance(&mut snap, SchedulerEvent::OwnerCancelled)?;
+        WorkflowScheduler::advance(&mut snap, event)?;
         store.save_snapshot(&snap).await?;
         crate::sync::reconcile(&self.shared.hub, &snap).await?;
         let event = DomainEvent::RunStateChanged {
@@ -302,8 +309,11 @@ impl EngineManager {
                 "empty steering message".to_owned(),
             ));
         }
-        let ctx = self.live(run_id).await?;
-        ctx.store
+        if self.run_entry(run_id).await?.state.is_terminal() {
+            return Err(EngineError::run_closed(run_id));
+        }
+        self.run_store(run_id)
+            .await?
             .post_message(channel, "owner", message, &now_utc())
             .await?;
         Ok(())

@@ -228,3 +228,102 @@ async fn commands_reach_a_live_hub_over_http() -> Res<()> {
     service.shutdown().await;
     Ok(())
 }
+
+/// `hub.db` says `running`, but `run.db` says the run was cancelled: a resume would reconcile
+/// (touch) the run, and a live one would start agent turns.
+async fn seed_stale_running_run(home: &Path) -> Res<()> {
+    use swarm_core::ids::{CommitSha, RepoId, RunId, TreeOid};
+    use swarm_core::scheduler::{RunSnapshot, RunState};
+    use swarm_core::types::{BudgetConfig, Rigour};
+    use swarm_store::{HubRepoEntry, HubRunEntry, HubStore, RunStore};
+    let (repo, run) = (RepoId::parse("repo-1")?, RunId::parse("run-1")?);
+    let sha = CommitSha::parse(&"a".repeat(40))?;
+    let at = "2026-01-01T00:00:00Z".to_owned();
+    let hub = HubStore::open(home.join("hub.db")).await?;
+    hub.register_repo(&HubRepoEntry {
+        id: repo.clone(),
+        name: "repo".to_owned(),
+        path: home.join("repo").to_string_lossy().into_owned(),
+        default_base_branch: "main".to_owned(),
+        github_enabled: false,
+        created_at_utc: at.clone(),
+    })
+    .await?;
+    hub.create_run(&HubRunEntry {
+        id: run.clone(),
+        repo_id: repo.clone(),
+        title: "t".to_owned(),
+        goal: "g".to_owned(),
+        rigour: Rigour::Fast,
+        state: RunState::Running,
+        base_branch: "main".to_owned(),
+        base_sha: sha.clone(),
+        run_branch: "swarm/run-1".to_owned(),
+        run_root_path: home.join("wt").to_string_lossy().into_owned(),
+        max_cost_usd: None,
+        max_turns_per_worker: 40,
+        total_input_tokens: 0,
+        total_output_tokens: 0,
+        total_cost_usd: None,
+        created_at_utc: at.clone(),
+        updated_at_utc: at,
+        finished_at_utc: None,
+        applied_at_utc: None,
+    })
+    .await?;
+    let dir = home.join("runs").join("run-1");
+    std::fs::create_dir_all(&dir)?;
+    let tree = TreeOid::parse(&"b".repeat(40))?;
+    let mut snap = RunSnapshot::new(
+        repo,
+        run,
+        Rigour::Fast,
+        sha,
+        tree,
+        Vec::new(),
+        Vec::new(),
+        BudgetConfig::default(),
+    )?;
+    snap.state = RunState::Cancelled;
+    RunStore::open(dir.join("run.db"))
+        .await?
+        .save_snapshot(&snap)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn read_only_commands_never_resume_unfinished_runs() -> Res<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("hub");
+    std::fs::create_dir_all(&home)?;
+    seed_stale_running_run(&home).await?;
+    let h = home_arg(&home)?;
+    let doctor = json(&["--hub-home", h, "--json", "doctor"]).await?;
+    assert_eq!(doctor["live_runs"], 0, "{doctor}");
+    let status = json(&["--hub-home", h, "--json", "status"]).await?;
+    assert_eq!(status["runs"][0]["state"], "running", "untouched: {status}");
+    assert!(!home.join("hub.token").exists(), "token removed on exit");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hub_exits_cleanly_when_its_home_is_already_served() -> Res<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("hub");
+    let service = Arc::new(AppService::open_live(EngineOptions::new(&home)).await?);
+    let listener = bind_loopback(0).await?;
+    let port = listener.local_addr()?.port().to_string();
+    let server = tokio::spawn(serve_loopback(Arc::clone(&service), listener));
+    let h = home_arg(&home)?;
+    let out = run_cli_output(argv(&["--hub-home", h, "hub", "--port", &port])).await?;
+    assert_eq!(out, None, "a second Hub for the same home exits 0");
+    // Another home on that port is a real conflict.
+    let other = tmp.path().join("other");
+    let other = home_arg(&other)?;
+    let err = run_cli_output(argv(&["--hub-home", other, "hub", "--port", &port])).await;
+    assert!(err.is_err(), "{err:?}");
+    server.abort();
+    service.shutdown().await;
+    Ok(())
+}

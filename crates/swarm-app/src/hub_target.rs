@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use swarm_core::gates::DecisionKind;
 use swarm_core::ids::{DecisionCardId, RepoId, RunId, TicketId};
 use swarm_git::{ApplyOutcome, GcReport};
 use swarm_github::PullRequestInfo;
@@ -73,4 +74,34 @@ forward! {
     fn restart_pr_babysitter(id: &str) -> PrBabysitterRecord;
     fn gc(req: GcRequest) -> GcReport;
     fn doctor(repo_id: Option<&RepoId>) -> DoctorResponse;
+}
+
+impl HubMcpTarget {
+    /// [`Self::resolve_decision`] for an agent (`hub-mcp`): it may reject any card and
+    /// approve a budget pause, but never approve a gate override or council escalation.
+    pub async fn resolve_decision_as_agent(
+        &self,
+        run_id: &RunId,
+        card_id: &DecisionCardId,
+        req: ResolveDecisionRequest,
+    ) -> Result<OkResponse, AppError> {
+        if req.approved {
+            let cards = self.list_decisions(Some(run_id)).await?.decisions;
+            let card = cards
+                .iter()
+                .find(|d| d.card.id == *card_id)
+                .ok_or_else(|| AppError::NotFound(format!("decision card '{card_id}'")))?;
+            if matches!(
+                card.card.kind,
+                DecisionKind::GateOverride | DecisionKind::CouncilEscalation
+            ) {
+                return Err(AppError::Conflict(format!(
+                    "decision card '{card_id}' is an owner gate decision: approve it as a human \
+                     in the Hub UI or with the local `swarm-runner decisions approve`, never \
+                     through MCP"
+                )));
+            }
+        }
+        self.resolve_decision(run_id, card_id, req).await
+    }
 }

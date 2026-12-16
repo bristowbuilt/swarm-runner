@@ -1,6 +1,7 @@
 //! The loopback HTTP + WebSocket Hub: JSON routes over `AppService`, a `/ws` domain event
-//! stream, and the web UI. It only ever binds `127.0.0.1`, and a guard rejects requests whose
-//! `Host` or `Origin` is not loopback (DNS rebinding, cross-site forms and sockets).
+//! stream, and the web UI. It only ever binds `127.0.0.1`; a guard rejects requests whose
+//! `Host` is not loopback or whose `Origin` is not that same `host:port` (DNS rebinding,
+//! cross-site and cross-port forms and sockets), and `/api/*` + `/ws` need the Hub token.
 
 use std::net::Ipv4Addr;
 use std::sync::Arc;
@@ -8,8 +9,10 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
-use axum::http::header::{HOST, ORIGIN};
+use axum::extract::{
+    FromRequest, FromRequestParts, OptionalFromRequest, Path, Query, Request, State,
+};
+use axum::http::header::{CONTENT_TYPE, HOST, ORIGIN};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
@@ -26,6 +29,7 @@ use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
 
+use crate::auth;
 use crate::dto::{
     BabysitterStepResponse, BabysittersResponse, DecisionsResponse, DeletedResponse,
     DoctorResponse, ErrorBody, GcRequest, HealthResponse, LaunchRunRequest, LaunchRunResponse,
@@ -44,6 +48,7 @@ type R<T> = Result<Json<T>, AppError>;
 pub fn build_router(service: Arc<AppService>) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/auth", get(auth::auth_get).post(auth::auth_post))
         .route("/api/repos", get(list_repos).post(register_repo))
         .route("/api/repos/{id}", patch(update_repo).delete(delete_repo))
         .route("/api/runs", get(list_runs).post(launch_run))
@@ -78,6 +83,10 @@ pub fn build_router(service: Arc<AppService>) -> Router {
         .route("/api/doctor", get(doctor))
         .route("/ws", get(ws))
         .fallback(ui_assets::serve)
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&service),
+            auth::require_token,
+        ))
         .layer(middleware::from_fn(loopback_guard))
         .with_state(service)
 }
@@ -115,31 +124,49 @@ pub(crate) fn is_loopback_authority(authority: &str) -> bool {
         })
 }
 
-fn is_loopback_origin(origin: &str) -> bool {
-    matches!(
-        origin,
-        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
-    ) || origin
-        .strip_prefix("http://")
-        .is_some_and(is_loopback_authority)
+/// `host:port`, lowercased, with the default port 80 when none is given.
+fn normalize_authority(authority: &str) -> String {
+    let lower = authority.to_ascii_lowercase();
+    let has_port = lower.rsplit_once(':').is_some_and(|(host, port)| {
+        !port.is_empty() && !host.ends_with('[') && !port.contains(']')
+    });
+    if has_port {
+        lower
+    } else {
+        format!("{lower}:80")
+    }
 }
 
-fn header_ok(headers: &HeaderMap, name: axum::http::HeaderName, ok: fn(&str) -> bool) -> bool {
-    headers
-        .get(name)
-        .is_none_or(|value| value.to_str().is_ok_and(ok))
+/// The `Host` must be loopback; an `Origin`, when sent, must be `http://` + that same
+/// authority (so another loopback port, e.g. a dev server, cannot drive the Hub).
+fn origin_allowed(headers: &HeaderMap) -> bool {
+    let header = |name| {
+        headers
+            .get(name)
+            .map(|v: &axum::http::HeaderValue| v.to_str())
+    };
+    let host = match header(HOST) {
+        None => None,
+        Some(Ok(host)) if is_loopback_authority(host) => Some(host),
+        Some(_) => return false,
+    };
+    match header(ORIGIN) {
+        None => true,
+        Some(Ok(origin)) => origin
+            .strip_prefix("http://")
+            .zip(host)
+            .is_some_and(|(o, h)| normalize_authority(o) == normalize_authority(h)),
+        Some(Err(_)) => false,
+    }
 }
 
-/// Rejects any request carrying a non-loopback `Host` or `Origin` with 403.
+/// Rejects a request with a non-loopback `Host` or a foreign `Origin` with 403.
 async fn loopback_guard(req: Request, next: Next) -> Response {
-    let headers = req.headers();
-    if header_ok(headers, HOST, is_loopback_authority)
-        && header_ok(headers, ORIGIN, is_loopback_origin)
-    {
+    if origin_allowed(req.headers()) {
         return next.run(req).await;
     }
     let body = ErrorBody {
-        error: "the Hub only accepts loopback requests".to_owned(),
+        error: "the Hub only accepts same-origin loopback requests".to_owned(),
         code: "forbidden".to_owned(),
     };
     (StatusCode::FORBIDDEN, Json(body)).into_response()
@@ -152,9 +179,33 @@ impl<T: DeserializeOwned, St: Send + Sync> FromRequest<St> for Body<T> {
     type Rejection = AppError;
 
     async fn from_request(req: Request, state: &St) -> Result<Self, Self::Rejection> {
-        match Json::<T>::from_request(req, state).await {
+        match <Json<T> as FromRequest<St>>::from_request(req, state).await {
             Ok(Json(value)) => Ok(Self(value)),
             Err(rejection) => Err(AppError::InvalidInput(JsonRejection::body_text(&rejection))),
+        }
+    }
+}
+
+/// An optional body: none without a `Content-Type` and an empty body; anything else must be
+/// valid JSON sent as `application/json`.
+impl<T: DeserializeOwned, St: Send + Sync> OptionalFromRequest<St> for Body<T> {
+    type Rejection = AppError;
+
+    async fn from_request(req: Request, state: &St) -> Result<Option<Self>, Self::Rejection> {
+        if req.headers().contains_key(CONTENT_TYPE) {
+            return <Self as FromRequest<St>>::from_request(req, state)
+                .await
+                .map(Some);
+        }
+        let bytes = Bytes::from_request(req, state)
+            .await
+            .map_err(|e| AppError::InvalidInput(e.body_text()))?;
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            Ok(None)
+        } else {
+            Err(AppError::InvalidInput(
+                "a request body must be sent as application/json".to_owned(),
+            ))
         }
     }
 }
@@ -243,13 +294,13 @@ async fn steer_run(
     Ok(Json(s.steer_run(&run(&id)?, req).await?))
 }
 
-async fn land_pr(State(s): S, Path(id): Path<String>, body: Bytes) -> R<PullRequestInfo> {
+async fn land_pr(
+    State(s): S,
+    Path(id): Path<String>,
+    body: Option<Body<PrLandRequest>>,
+) -> R<PullRequestInfo> {
     // The body is optional: an empty POST lands a ready (non-draft) PR.
-    let req: PrLandRequest = if body.iter().all(u8::is_ascii_whitespace) {
-        PrLandRequest::default()
-    } else {
-        serde_json::from_slice(&body).map_err(|e| AppError::InvalidInput(e.to_string()))?
-    };
+    let req = body.map(|Body(req)| req).unwrap_or_default();
     Ok(Json(s.land_pr(&run(&id)?, req).await?))
 }
 
@@ -334,7 +385,12 @@ async fn stream_events(mut socket: WebSocket, mut events: broadcast::Receiver<Do
                     }
                 }
                 Err(RecvError::Lagged(missed)) => {
+                    // Clients refetch everything on this marker instead of missing changes.
                     tracing::warn!(missed, "websocket subscriber lagged");
+                    let lagged = Message::Text(r#"{"event":"lagged"}"#.into());
+                    if socket.send(lagged).await.is_err() {
+                        return;
+                    }
                 }
                 Err(RecvError::Closed) => return,
             },

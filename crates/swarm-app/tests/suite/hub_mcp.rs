@@ -155,7 +155,14 @@ async fn stdio_server_talks_to_a_live_loopback_hub() -> Res<()> {
     let listener = bind_loopback(0).await?;
     let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
     let server = tokio::spawn(serve_loopback(Arc::clone(&h.service), listener));
-    let client = HubHttpClient::connect(&url)
+    assert!(
+        HubHttpClient::connect(&url).await?.is_some(),
+        "/health needs no token"
+    );
+    let anon = HubHttpClient::new(&url)?;
+    let err = anon.list_repos().await.err().ok_or("no token accepted")?;
+    assert!(err.to_string().contains("unauthorized"), "{err}");
+    let client = HubHttpClient::connect_for_home(&url, &h.home)
         .await?
         .ok_or("hub not reachable")?;
     let t = HubMcpTarget::Http(client);
@@ -207,6 +214,69 @@ async fn stdio_server_talks_to_a_live_loopback_hub() -> Res<()> {
     assert!(HubHttpClient::new("http://example.com:7742").is_err());
     assert!(HubHttpClient::new("https://127.0.0.1:7742").is_err());
     server.abort();
+    h.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agents_cannot_approve_owner_gate_decisions() -> Res<()> {
+    use swarm_core::gates::{DecisionCard, DecisionKind, DecisionStatus};
+    use swarm_core::ids::{DecisionCardId, RunId};
+    let h = Hub::new().await?;
+    let t = HubMcpTarget::Local(Arc::clone(&h.service));
+    let repo = h.register().await?;
+    // Every turn costs 1.0: kickoff + builder trip the 1.5 cap.
+    let args = json!({ "repo_id": repo, "goal": "g", "rigour": "fast", "max_cost_usd": 1.5 });
+    let run = call(&t, "launch_run", args).await?["run_id"]
+        .as_str()
+        .ok_or("no run id")?
+        .to_owned();
+    h.wait_state(&run, |s| s == RunState::Paused).await?;
+    let budget =
+        call(&t, "list_decisions", json!({ "run_id": run })).await?["decisions"][0]["card"]["id"]
+            .as_str()
+            .ok_or("no budget card")?
+            .to_owned();
+    for (id, kind) in [
+        ("dc-gate", DecisionKind::GateOverride),
+        ("dc-council", DecisionKind::CouncilEscalation),
+    ] {
+        let card = DecisionCard {
+            id: DecisionCardId::parse(id)?,
+            run_id: RunId::parse(&run)?,
+            kind,
+            gate_id: None,
+            code_tree_oid: None,
+            title: id.to_owned(),
+            body: String::new(),
+            options: Vec::new(),
+            status: DecisionStatus::Pending,
+            resolution_choice: None,
+            resolution_note: None,
+        };
+        let hub = h.service.engine().hub();
+        hub.upsert_decision_card(&card, "2026-12-16T00:00:00Z")
+            .await?;
+        let approve = json!({ "run_id": run, "card_id": id, "approved": true });
+        let err = call(&t, "resolve_decision", approve).await.err();
+        assert!(
+            err.is_some_and(|e| e.to_string().contains("owner gate decision")),
+            "{id} approved over MCP"
+        );
+        let reject = json!({ "run_id": run, "card_id": id, "approved": false });
+        let err = call(&t, "resolve_decision", reject).await.err();
+        assert!(!err.is_some_and(|e| e.to_string().contains("owner gate decision")));
+    }
+    let empty = json!({ "run_id": run, "card_id": budget, "approved": true });
+    let err = call(&t, "resolve_decision", empty).await.err();
+    assert!(
+        err.is_some_and(|e| e.to_string().contains("new_max_cost_usd")),
+        "an empty budget approval is refused"
+    );
+    let raise = json!({ "run_id": run, "card_id": budget, "approved": true,
+                        "new_max_cost_usd": 100.0 });
+    assert_eq!(call(&t, "resolve_decision", raise).await?["ok"], true);
+    h.wait_state(&run, RunState::is_terminal).await?;
     h.shutdown().await;
     Ok(())
 }

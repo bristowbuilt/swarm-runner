@@ -20,6 +20,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1.16", features = ["v4"] }
+fs4 = "0.13"
 tracing = "0.1"
 
 [dev-dependencies]

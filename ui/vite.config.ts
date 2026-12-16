@@ -10,6 +10,7 @@ export default defineConfig({
     proxy: {
       "/api": hub,
       "/health": hub,
+      "/auth": hub,
       "/ws": { target: "ws://127.0.0.1:7742", ws: true },
     },
   },

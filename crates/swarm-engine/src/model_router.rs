@@ -51,14 +51,50 @@ pub(crate) struct RouteRequest<'a> {
     pub exclude: &'a [ModelChoice],
 }
 
-/// Every configured model: the default first, then per-role overrides, de-duplicated.
-pub(crate) fn configured_models(config: &EffectiveConfig) -> Vec<ModelChoice> {
-    let mut out: Vec<ModelChoice> = Vec::new();
-    for o in config
+/// The model a zero-config Hub uses for an installed agent CLI.
+fn default_model_for(driver: DriverKind) -> RoleModelOverride {
+    let (provider, model) = match driver {
+        DriverKind::CodexCli => ("openai", "gpt-5-codex"),
+        DriverKind::Acp => ("antigravity", "gemini-3-pro"),
+        DriverKind::ClaudeCli | DriverKind::PiRpc => ("anthropic", "sonnet"),
+    };
+    RoleModelOverride {
+        driver,
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        command: None,
+    }
+}
+
+/// Every configured model: the default first, then per-role overrides, de-duplicated. With no
+/// `[models]` config at all, one default model per available agent CLI (Claude, Codex,
+/// Antigravity, Pi) instead; any explicit config is authoritative.
+pub(crate) fn configured_models(
+    config: &EffectiveConfig,
+    available: &[DriverKind],
+) -> Vec<ModelChoice> {
+    let explicit: Vec<RoleModelOverride> = config
         .default_model
         .iter()
         .chain(config.role_models.values())
-    {
+        .cloned()
+        .collect();
+    let overrides = if explicit.is_empty() {
+        [
+            DriverKind::ClaudeCli,
+            DriverKind::CodexCli,
+            DriverKind::Acp,
+            DriverKind::PiRpc,
+        ]
+        .into_iter()
+        .filter(|d| available.contains(d))
+        .map(default_model_for)
+        .collect()
+    } else {
+        explicit
+    };
+    let mut out: Vec<ModelChoice> = Vec::new();
+    for o in &overrides {
         let choice = ModelChoice::from_override(o);
         if !out.iter().any(|c| c.same_model(&choice)) {
             out.push(choice);
@@ -72,7 +108,7 @@ pub(crate) fn healthy_families(
     config: &EffectiveConfig,
     available_drivers: &[DriverKind],
 ) -> BTreeSet<ModelFamily> {
-    configured_models(config)
+    configured_models(config, available_drivers)
         .into_iter()
         .filter(|c| available_drivers.contains(&c.driver))
         .filter(|c| driver_allowed(c.driver, true))
@@ -106,7 +142,10 @@ pub(crate) fn route(
         .or(config.default_model.as_ref())
         .map(ModelChoice::from_override);
     let mut pool: Vec<ModelChoice> = Vec::new();
-    for choice in preferred.into_iter().chain(configured_models(config)) {
+    for choice in preferred
+        .into_iter()
+        .chain(configured_models(config, available_drivers))
+    {
         let usable = available_drivers.contains(&choice.driver)
             && driver_allowed(choice.driver, req.blinded)
             && !req.exclude.iter().any(|x| x.same_model(&choice))
@@ -136,4 +175,50 @@ pub(crate) fn route(
             req.role
         ))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use swarm_core::config::EffectiveConfig;
+    use swarm_core::ports::DriverKind;
+    use swarm_core::types::RoleId;
+
+    use super::{RouteRequest, configured_models, default_model_for, route};
+
+    #[test]
+    fn zero_config_synthesizes_one_model_per_installed_cli() -> Result<(), crate::EngineError> {
+        let config = EffectiveConfig::default();
+        assert_eq!(configured_models(&config, &[]).len(), 0);
+        let found = configured_models(&config, &[DriverKind::Acp, DriverKind::ClaudeCli]);
+        let pairs: Vec<_> = found.iter().map(|c| (c.driver, c.model.as_str())).collect();
+        assert_eq!(
+            pairs,
+            [
+                (DriverKind::ClaudeCli, "sonnet"),
+                (DriverKind::Acp, "gemini-3-pro")
+            ]
+        );
+        let req = RouteRequest {
+            role: RoleId::Builder,
+            lens: None,
+            blinded: false,
+            avoid_family: None,
+            want_family: None,
+            exclude: &[],
+        };
+        let picked = route(&config, &[DriverKind::CodexCli], &req)?;
+        assert_eq!(picked.model, "gpt-5-codex");
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_models_stay_authoritative() {
+        let config = EffectiveConfig {
+            default_model: Some(default_model_for(DriverKind::CodexCli)),
+            ..EffectiveConfig::default()
+        };
+        let found = configured_models(&config, &[DriverKind::ClaudeCli, DriverKind::CodexCli]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].driver, DriverKind::CodexCli);
+    }
 }

@@ -2,5 +2,6 @@
 
 mod common;
 mod http_api;
+mod http_auth;
 mod hub_mcp;
 mod service_desktop;

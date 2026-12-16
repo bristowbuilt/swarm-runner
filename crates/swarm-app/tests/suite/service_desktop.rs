@@ -151,7 +151,7 @@ fn startup_attaches_only_to_a_healthy_swarm_hub() {
         status_code: 200,
         body: body.to_owned(),
     };
-    let decision = select_startup_mode(&healthy, 7742);
+    let decision = select_startup_mode(&healthy, 7742, Path::new("/h"));
     assert_eq!(
         decision,
         StartupDecision::Attach {
@@ -166,9 +166,14 @@ fn startup_attaches_only_to_a_healthy_swarm_hub() {
     let down = HealthProbeOutcome::Unreachable {
         reason: "refused".to_owned(),
     };
-    for probe in [other, down] {
+    // Another `--hub-home` owning the port is not ours to attach to.
+    let foreign = HealthProbeOutcome::HttpResponse {
+        status_code: 200,
+        body: body.replace("\"/h\"", "\"/elsewhere\""),
+    };
+    for probe in [other, down, foreign] {
         assert_eq!(
-            select_startup_mode(&probe, 7742),
+            select_startup_mode(&probe, 7742, Path::new("/h")),
             StartupDecision::Embed {
                 preferred_port: 7742
             }

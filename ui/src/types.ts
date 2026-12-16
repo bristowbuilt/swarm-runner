@@ -112,7 +112,7 @@ export interface CouncilFinding {
   judge_member: string;
   judge_family: ModelFamily;
   severity: "P0" | "P1" | "P2";
-  file_path: string | null;
+  file_path: string;
   summary: string;
   auditor: string | null;
   audit_verdict: "confirmed" | "false_positive" | "out_of_scope" | null;
@@ -266,7 +266,7 @@ export interface PrBabysitterRecord {
   repo_id: string;
   run_id: string | null;
   pr_number: number;
-  head_sha: string | null;
+  head_sha: string;
   base_branch: string;
   state: "watching" | "fixing" | "ready" | "merged" | "closed" | "failed";
   fix_rounds_used: number;
@@ -289,7 +289,7 @@ export interface ProviderHealth {
   path: string | null;
   version: string | null;
   available: boolean;
-  detail: string | null;
+  detail: string;
 }
 
 export interface DoctorResponse {
@@ -299,7 +299,7 @@ export interface DoctorResponse {
   hub_home: string;
   live_runs: number;
   sandbox_backend: string;
-  repo_jigs?: unknown;
+  repo_jigs: string[] | null;
 }
 
 export type DomainEventName =
@@ -310,7 +310,8 @@ export type DomainEventName =
   | "decision_resolved"
   | "usage_recorded"
   | "run_completed"
-  | "run_error";
+  | "run_error"
+  | "lagged";
 
 export interface DomainEvent {
   event: DomainEventName;

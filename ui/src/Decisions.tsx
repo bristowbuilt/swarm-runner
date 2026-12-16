@@ -1,13 +1,13 @@
 import { useState } from "react";
 import { api } from "./api";
-import type { DomainEvent, HubDecisionEntry } from "./types";
-import { Badge, ErrorLine, StateBadge, label, useAction, useLive, when } from "./ui";
+import type { HubDecisionEntry } from "./types";
+import { Badge, ErrorLine, StateBadge, label, useAction, useLive, when, type LiveBus } from "./ui";
 
-export function Decisions(props: { event: DomainEvent | null; onOpenRun: (runId: string) => void }) {
+export function Decisions(props: { live: LiveBus; onOpenRun: (runId: string) => void }) {
   const [data, error, reload] = useLive(
     () => api.listDecisions(),
     [],
-    props.event,
+    props.live,
     (e) => e.event.startsWith("decision_"),
   );
   const all = [...(data?.decisions ?? [])].sort((a, b) => b.created_at_utc.localeCompare(a.created_at_utc));
@@ -48,6 +48,8 @@ function DecisionCardView(props: { entry: HubDecisionEntry; onDone: () => void; 
   const invalid =
     (costN !== null && (!Number.isFinite(costN) || costN <= 0)) ||
     (turnsN !== null && (!Number.isInteger(turnsN) || turnsN <= 0));
+  // The Hub refuses a budget approval that raises nothing (it would only pause again).
+  const noRaise = isBudget && costN === null && turnsN === null;
 
   const resolve = (approved: boolean) =>
     run(() =>
@@ -95,11 +97,11 @@ function DecisionCardView(props: { entry: HubDecisionEntry; onDone: () => void; 
             <div className="row">
               <label>
                 New spending cap (USD)
-                <input inputMode="decimal" placeholder="keep current" value={cost} onChange={(e) => setCost(e.target.value)} />
+                <input inputMode="decimal" placeholder="e.g. 20" value={cost} onChange={(e) => setCost(e.target.value)} />
               </label>
               <label>
                 New max turns per worker
-                <input inputMode="numeric" placeholder="keep current" value={turns} onChange={(e) => setTurns(e.target.value)} />
+                <input inputMode="numeric" placeholder="e.g. 60" value={turns} onChange={(e) => setTurns(e.target.value)} />
               </label>
             </div>
           )}
@@ -108,8 +110,11 @@ function DecisionCardView(props: { entry: HubDecisionEntry; onDone: () => void; 
             <input value={note} onChange={(e) => setNote(e.target.value)} />
           </label>
           {invalid && <div className="error">Limits must be positive numbers (turns: whole number).</div>}
+          {noRaise && !invalid && (
+            <p className="muted">To approve, raise the spending cap above what was spent, or the turn limit.</p>
+          )}
           <div className="row">
-            <button className="primary" disabled={busy || invalid} onClick={() => resolve(true)}>
+            <button className="primary" disabled={busy || invalid || noRaise} onClick={() => resolve(true)}>
               Approve
             </button>
             <button className="danger" disabled={busy} onClick={() => resolve(false)}>

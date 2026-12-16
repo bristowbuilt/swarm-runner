@@ -55,6 +55,9 @@ fn markers_select_jigs() {
         ["rust", "python", "swift", "openapi", "sql-migrations"]
     );
     assert_eq!(detect_jigs(&["README.md".to_owned()]).len(), 0);
+    // A bare `.py` tree (no packaging marker) is still Python.
+    let bare = ["README.md", "src/buggy_counter.py"].map(str::to_owned);
+    assert_eq!(detect_jigs(&bare), ["python"]);
 }
 
 #[tokio::test]

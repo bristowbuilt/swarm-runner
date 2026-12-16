@@ -108,6 +108,14 @@ VERSION="$(parse_package_version "$MANIFEST_PATH")"
 [[ -n "$VERSION" ]] || die 1 "failed to parse [package] version from $MANIFEST_PATH"
 VERSION_XML="$(xml_escape "$VERSION")"
 
+build_web_ui() {
+  command -v npm >/dev/null 2>&1 || die 2 "npm not found in PATH; install Node.js 22 to build the web UI"
+  printf '==> Building the web UI (ui/dist)...\n' >&2
+  (cd "$REPO_ROOT/ui" && npm ci && npm run build)
+  [[ -f "$REPO_ROOT/ui/dist/index.html" ]] || die 1 "web UI build produced no ui/dist/index.html"
+}
+
+build_web_ui
 printf '==> Building %s v%s (release)...\n' "$BINARY_NAME" "$VERSION" >&2
 cargo build --manifest-path "$MANIFEST_PATH" --release
 
@@ -178,8 +186,14 @@ fi
 # macOS lists every app bundle it finds, so the build copy would show up as a second Swarm Runner.
 rm -rf "$APP_BUNDLE"
 
-LAUNCH_AGENT_PLIST="${HOME:-}/Library/LaunchAgents/dev.swarm-runner.hub.plist"
+LAUNCH_AGENT_PLIST="${HOME:-}/Library/LaunchAgents/com.swarmrunner.hub.plist"
+LEGACY_LAUNCH_AGENT_PLIST="${HOME:-}/Library/LaunchAgents/dev.swarm-runner.hub.plist"
 INSTALLED_BIN="$INSTALL_DEST/Contents/MacOS/$BINARY_NAME"
+if [[ "$NO_SERVICE_REFRESH" -eq 0 && -n "${HOME:-}" && -f "$LEGACY_LAUNCH_AGENT_PLIST" ]]; then
+  printf '==> Unloading the legacy launchd daemon (%s)...\n' "$LEGACY_LAUNCH_AGENT_PLIST" >&2
+  launchctl bootout "gui/$(id -u)" "$LEGACY_LAUNCH_AGENT_PLIST" >/dev/null 2>&1 || true
+  rm -f "$LEGACY_LAUNCH_AGENT_PLIST"
+fi
 if [[ "$NO_SERVICE_REFRESH" -eq 0 && -n "${HOME:-}" && -f "$LAUNCH_AGENT_PLIST" ]]; then
   printf '==> Refreshing existing launchd daemon (%s)...\n' "$LAUNCH_AGENT_PLIST" >&2
   if ! "$INSTALLED_BIN" service install >&2; then

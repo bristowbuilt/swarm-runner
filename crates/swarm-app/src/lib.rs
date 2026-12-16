@@ -4,6 +4,7 @@
 //! desktop-shell helpers.
 #![forbid(unsafe_code)]
 
+mod auth;
 mod client;
 pub mod desktop_support;
 mod dto;
@@ -16,7 +17,8 @@ mod service_facade;
 mod service_ops;
 mod ui_assets;
 
-pub use client::{HubHttpClient, PROBE_TIMEOUT};
+pub use auth::{hub_token_path, read_hub_token};
+pub use client::{HubHttpClient, PROBE_TIMEOUT, hub_serves_home, same_hub_home};
 pub use dto::*;
 pub use error::AppError;
 pub use http::{bind_loopback, build_router, serve_loopback};

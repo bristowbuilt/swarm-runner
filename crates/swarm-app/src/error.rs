@@ -24,6 +24,9 @@ pub enum AppError {
     Preflight(String),
     #[error("unavailable: {0}")]
     Unavailable(String),
+    /// The Hub token was missing or wrong.
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
     #[error(transparent)]
     Github(#[from] GithubError),
     #[error(transparent)]
@@ -60,6 +63,7 @@ const BAD: Class = (StatusCode::BAD_REQUEST, "invalid_input");
 const MISSING: Class = (StatusCode::NOT_FOUND, "not_found");
 const CONFLICT: Class = (StatusCode::CONFLICT, "conflict");
 const PREFLIGHT: Class = (StatusCode::PRECONDITION_FAILED, "preflight");
+const UNAUTHORIZED: Class = (StatusCode::UNAUTHORIZED, "unauthorized");
 const UNAVAILABLE: Class = (StatusCode::SERVICE_UNAVAILABLE, "unavailable");
 const INTERNAL: Class = (StatusCode::INTERNAL_SERVER_ERROR, "internal");
 
@@ -124,6 +128,7 @@ impl AppError {
             Self::Conflict(_) => CONFLICT,
             Self::Preflight(_) => PREFLIGHT,
             Self::Unavailable(_) => UNAVAILABLE,
+            Self::Unauthorized(_) => UNAUTHORIZED,
             Self::Github(e) => github_class(e),
             Self::Engine(e) => engine_class(e),
             Self::Store(e) => store_class(e),
@@ -142,6 +147,10 @@ impl AppError {
             "conflict" => Self::Conflict(bare("conflict: ")),
             "preflight" => Self::Preflight(bare("preflight failed: ")),
             "unavailable" => Self::Unavailable(bare("unavailable: ")),
+            "unauthorized" => Self::Unauthorized(format!(
+                "{} (the Hub token in <hub_home>/hub.token was missing or wrong)",
+                bare("unauthorized: ")
+            )),
             _ => Self::Http(message.to_owned()),
         }
     }

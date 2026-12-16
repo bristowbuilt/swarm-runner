@@ -2,6 +2,7 @@
 //! `launchd` service, a direct jig check and the eval harness.
 
 use std::collections::BTreeSet;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use swarm_app::desktop_support::loopback_base_url;
-use swarm_app::{AppError, AppService, bind_loopback, launchd, serve_loopback};
+use swarm_app::{AppError, AppService, bind_loopback, hub_serves_home, launchd, serve_loopback};
 use swarm_checks::{
     BuildJobLimiter, CheckCache, CheckContext, CheckRunner, JigRegistry, ProjectCheckRegistry,
     default_max_build_jobs, load_effective_config_at_base,
@@ -24,29 +25,70 @@ use crate::{Conn, engine_options};
 /// Serves a SPA build from this folder instead of the built-in status page.
 const UI_DIST_ENV: &str = "SWARM_UI_DIST_DIR";
 
-/// Serves the Hub on `127.0.0.1:<port>` until Ctrl-C, then shuts it down cleanly.
+/// Serves the Hub on `127.0.0.1:<port>` until Ctrl-C or `SIGTERM`, then shuts it down
+/// cleanly. When this Hub home is already served on `port` (its lock is held or the port is
+/// taken), it says so and exits 0, so `launchd`'s `KeepAlive` never crash-loops.
 pub(crate) async fn hub(g: &Global, port: u16) -> Result<Option<Value>, AppError> {
     let ui = std::env::var_os(UI_DIST_ENV).map(Into::into);
-    let service = AppService::open_live(engine_options(g)?).await?;
+    let opts = engine_options(g)?;
+    let home = opts.hub_home.clone();
+    let service = match AppService::open_live(opts).await {
+        Ok(service) => service,
+        Err(err) if err.class().1 == "conflict" && already_serving(port, &home).await => {
+            return Ok(None);
+        }
+        Err(err) => return Err(err),
+    };
     let service = Arc::new(service.with_ui_dist_dir(ui));
     let listener = match bind_loopback(port).await {
         Ok(listener) => listener,
         Err(err) => {
             service.shutdown().await;
+            let in_use = matches!(&err, AppError::Io(e) if e.kind() == ErrorKind::AddrInUse);
+            if in_use && already_serving(port, &home).await {
+                return Ok(None);
+            }
             return Err(err);
         }
     };
-    let addr = listener.local_addr()?;
-    eprintln!(
-        "swarm-runner Hub listening on {}",
-        loopback_base_url(addr.port())
-    );
+    let base = loopback_base_url(listener.local_addr()?.port());
+    eprintln!("swarm-runner Hub listening on {base}");
+    eprintln!("open the web UI: {base}/auth?token={}", service.hub_token());
     let served = tokio::select! {
         served = serve_loopback(Arc::clone(&service), listener) => served,
-        signal = tokio::signal::ctrl_c() => signal.map_err(AppError::from),
+        signal = shutdown_signal() => signal,
     };
     service.shutdown().await;
     served.map(|()| None)
+}
+
+/// Whether a healthy Hub of `home` already answers on `port` (logged when it does).
+pub(crate) async fn already_serving(port: u16, home: &Path) -> bool {
+    let base = loopback_base_url(port);
+    let serving = hub_serves_home(&base, home).await;
+    if serving {
+        eprintln!(
+            "a swarm-runner Hub for {} is already serving {base}; nothing to do",
+            home.display()
+        );
+    }
+    serving
+}
+
+/// Ctrl-C, or `SIGTERM` on Unix (`launchd` restarts and logout).
+async fn shutdown_signal() -> Result<(), AppError> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut term = signal(SignalKind::terminate())?;
+        tokio::select! {
+            ctrl_c = tokio::signal::ctrl_c() => ctrl_c?,
+            _ = term.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await?;
+    Ok(())
 }
 
 /// `run --allow-override-reason`: launches in-process with the audited gate waiver.
@@ -62,7 +104,7 @@ pub(crate) async fn run_with_override(g: &Global, a: &RunArgs) -> Result<Option<
             "--allow-override-reason needs a non-empty reason".to_owned(),
         ));
     }
-    let conn = Conn::local(g).await?;
+    let conn = Conn::local(g, false).await?;
     let result = async {
         let service = conn
             .local
@@ -114,17 +156,13 @@ pub(crate) async fn check(
         BuildJobLimiter::new(default_max_build_jobs())?,
         Arc::new(CheckCache::new()),
     );
-    let hub_secrets = ["runs", "mcp", "hub.db", "hub.db-wal", "hub.db-shm"]
-        .iter()
-        .map(|p| opts.hub_home.join(p).to_string_lossy().into_owned())
-        .collect();
     let sandbox = SandboxPolicy {
         mode: config.sandbox_mode,
         extra_writable_caches: match config.sandbox_mode {
             SandboxMode::Enforced => config.extra_writable_caches.clone(),
             SandboxMode::Off => Vec::new(),
         },
-        denied_read_paths: hub_secrets,
+        denied_read_paths: swarm_sandbox::default_denied_read_paths(Some(&opts.hub_home)),
         ..SandboxPolicy::off(repo.to_string_lossy())
     };
     let ctx = CheckContext {

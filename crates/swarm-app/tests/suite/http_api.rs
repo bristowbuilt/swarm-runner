@@ -237,6 +237,13 @@ async fn pr_babysitter_start_step_stop_restart() -> Res<()> {
     h.github
         .set_pr_state(green_pr(7, &git(&h.repo, &["rev-parse", "HEAD"])?));
     let start = json!({ "repo_id": repo, "pr_number": 7 });
+    let (status, err) = h
+        .call(Method::POST, "/api/pr-babysitters", Some(start.clone()))
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT, "GitHub is off: {err}");
+    let on = json!({ "github_enabled": true });
+    let repo_uri = format!("/api/repos/{repo}");
+    h.call(Method::PATCH, &repo_uri, Some(on)).await?;
     let (status, rec) = h
         .call(Method::POST, "/api/pr-babysitters", Some(start))
         .await?;
@@ -264,6 +271,8 @@ async fn pr_babysitter_start_step_stop_restart() -> Res<()> {
         .call(Method::POST, &format!("{base}/restart"), None)
         .await?;
     assert_eq!(restarted["state"], "watching");
+    let (status, err) = h.call(Method::DELETE, &repo_uri, None).await?;
+    assert_eq!(status, StatusCode::CONFLICT, "a watching babysitter: {err}");
     let (status, _) = h
         .call(Method::POST, "/api/pr-babysitters/nope/step", None)
         .await?;
@@ -306,11 +315,27 @@ async fn loopback_guard_and_ui_assets() -> Res<()> {
             ("origin", "http://127.0.0.1:7742"),
             ("host", "127.0.0.1:7742"),
         ],
-        [("origin", "tauri://localhost"), ("host", "localhost:7742")],
+        [
+            ("origin", "http://LOCALHOST:7742"),
+            ("host", "localhost:7742"),
+        ],
         [("origin", "http://[::1]:7742"), ("host", "[::1]:7742")],
     ] {
         let (status, _) = h.call_with(Method::POST, "/api/gc", gc(), &headers).await?;
         assert_eq!(status, StatusCode::OK, "{headers:?}");
+    }
+
+    // Another loopback port (a dev server, another app) and the dropped Tauri origins.
+    for origin in [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "tauri://localhost",
+    ] {
+        let headers = [("origin", origin), ("host", "127.0.0.1:7742")];
+        let (status, _) = h.call_with(Method::POST, "/api/gc", gc(), &headers).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{origin}");
+        let (status, _) = h.call_with(Method::GET, "/ws", None, &headers).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{origin} socket");
     }
 
     let (status, err) = h.call(Method::GET, "/api/nope", None).await?;
@@ -348,8 +373,9 @@ async fn websocket_streams_domain_events() -> Res<()> {
     let listener = bind_loopback(0).await?;
     let port = listener.local_addr()?.port();
     let server = tokio::spawn(serve_loopback(std::sync::Arc::clone(&h.service), listener));
-    let (mut socket, _) =
-        tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{port}/ws")).await?;
+    let token = h.service.hub_token();
+    let url = format!("ws://127.0.0.1:{port}/ws?token={token}");
+    let (mut socket, _) = tokio_tungstenite::connect_async(url).await?;
 
     let launch = json!({ "repo_id": repo, "goal": "g", "rigour": "tweak" });
     let (_, launched) = h.call(Method::POST, "/api/runs", Some(launch)).await?;

@@ -208,15 +208,15 @@ fn handle_menu_event(app: &AppHandle, id: &str) {
 async fn restart_hub(app: &AppHandle) {
     let (mode, base_url) = with_runtime(app, |rt| (rt.daemon_mode(), rt.base_url().to_owned()));
     if cfg!(target_os = "macos") && mode == DaemonMode::Attached {
-        let restarted = match engine_options() {
-            Ok(opts) => {
-                tokio::task::spawn_blocking(move || restart_service(None, &opts.hub_home)).await
-            }
+        let hub_home = match engine_options() {
+            Ok(opts) => opts.hub_home,
             Err(err) => {
                 warn!("{err}");
                 return;
             }
         };
+        let home = hub_home.clone();
+        let restarted = tokio::task::spawn_blocking(move || restart_service(None, &home)).await;
         let failure = match restarted {
             Ok(Ok(pid)) => {
                 info!(?pid, "restarted the launchd Hub");
@@ -231,6 +231,7 @@ async fn restart_hub(app: &AppHandle) {
         }
         wait_for_daemon_health(
             DEFAULT_HUB_PORT,
+            &hub_home,
             LAUNCHD_HEALTH_TIMEOUT,
             LAUNCHD_HEALTH_POLL,
         )
@@ -305,6 +306,7 @@ async fn enable_start_at_login(
     if installed
         && let Some(url) = wait_for_daemon_health(
             DEFAULT_HUB_PORT,
+            &opts.hub_home,
             LAUNCHD_HEALTH_TIMEOUT,
             LAUNCHD_HEALTH_POLL,
         )
@@ -344,7 +346,7 @@ async fn disable_start_at_login(
         }
     }
     let attached = with_runtime(app, |rt| rt.daemon_mode()) == DaemonMode::Attached;
-    if attached && !hub_answers(DEFAULT_HUB_PORT).await {
+    if attached && !hub_answers(DEFAULT_HUB_PORT, &opts.hub_home).await {
         restore_embedded(app, handles, opts).await;
     }
 }

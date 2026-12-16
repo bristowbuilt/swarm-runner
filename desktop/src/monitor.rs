@@ -6,12 +6,13 @@
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use swarm_app::HubHttpClient;
 use tauri::AppHandle;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tracing::debug;
 
+use crate::hub::{current_token, hub_client};
 use crate::state::{parse_ws_event, ws_url_from_base};
 use crate::tray::{TrayHandles, apply_tray_and_notifications};
 use crate::{runtime_base_url, with_runtime};
@@ -37,7 +38,7 @@ pub(crate) async fn run_monitor(app: AppHandle, handles: TrayHandles) {
 
 async fn poll_once(app: &AppHandle, handles: &TrayHandles) {
     let base_url = runtime_base_url(app);
-    let Ok(client) = HubHttpClient::new(&base_url) else {
+    let Some(client) = hub_client(&base_url) else {
         return;
     };
     let fetched = tokio::time::timeout(POLL_TIMEOUT, async {
@@ -78,8 +79,9 @@ async fn poll_once(app: &AppHandle, handles: &TrayHandles) {
 /// Streams `/ws` forever, reconnecting (to the current base URL) whenever it drops.
 async fn listen_events(app: AppHandle, handles: TrayHandles, refresh: mpsc::UnboundedSender<()>) {
     loop {
-        if let Some(url) = ws_url_from_base(&runtime_base_url(&app)) {
-            match tokio_tungstenite::connect_async(&url).await {
+        let url = ws_url_from_base(&runtime_base_url(&app));
+        if let Some((url, req)) = url.and_then(|u| authorized(&u).map(|r| (u, r))) {
+            match tokio_tungstenite::connect_async(req).await {
                 Ok((socket, _)) => {
                     let (_, mut frames) = socket.split();
                     while let Some(Ok(frame)) = frames.next().await {
@@ -99,6 +101,15 @@ async fn listen_events(app: AppHandle, handles: TrayHandles, refresh: mpsc::Unbo
         }
         tokio::time::sleep(WS_RECONNECT_DELAY).await;
     }
+}
+
+/// The socket request with the Hub token (re-read per connect) as a bearer header.
+fn authorized(url: &str) -> Option<tokio_tungstenite::tungstenite::handshake::client::Request> {
+    let mut req = url.into_client_request().ok()?;
+    if let Some(value) = current_token().and_then(|t| format!("Bearer {t}").parse().ok()) {
+        req.headers_mut().insert("authorization", value);
+    }
+    Some(req)
 }
 
 /// Notifies at once for a notable event; `true` when a poll should follow.

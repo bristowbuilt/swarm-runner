@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use swarm_core::types::SandboxPolicy;
 
 use crate::error::SandboxError;
-use crate::platform::login_shell_path;
+use crate::platform::{login_shell_path, user_home_dir};
 use crate::win::canonicalize;
 
 /// Parses a policy path: non-empty, absolute, and free of NUL/newline/control characters
@@ -112,4 +112,45 @@ pub(crate) fn protected_bin_dirs(cache_roots: &[PathBuf]) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// User credential stores (under the home dir) no agent or check may read.
+const USER_SECRETS: [&str; 10] = [
+    ".ssh",
+    ".config/gh",
+    ".git-credentials",
+    ".netrc",
+    ".aws",
+    ".npmrc",
+    ".gnupg",
+    ".kube",
+    ".docker/config.json",
+    ".pypirc",
+];
+/// Hub-home entries no agent or check may read: run stores, MCP configs, `hub.db` (every
+/// member token), the Hub bearer token, its lock and stored secrets.
+const HUB_SECRETS: [&str; 8] = [
+    "runs",
+    "mcp",
+    "hub.db",
+    "hub.db-wal",
+    "hub.db-shm",
+    "hub.token",
+    "hub.lock",
+    "secrets.json",
+];
+
+/// The canonical read-deny list for every sandboxed agent turn and check: the user's
+/// credential stores plus, with `hub_home`, the Hub's secrets. Listed whether or not they
+/// exist, so a policy (part of a warm worker's key) never changes between turns.
+pub fn default_denied_read_paths(hub_home: Option<&Path>) -> Vec<String> {
+    let user = user_home_dir()
+        .into_iter()
+        .flat_map(|home| USER_SECRETS.map(|p| home.join(p)));
+    let hub = hub_home
+        .into_iter()
+        .flat_map(|home| HUB_SECRETS.map(|p| home.join(p)));
+    user.chain(hub)
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
 }

@@ -225,8 +225,13 @@ pub fn detect_jigs(files: &[String]) -> Vec<String> {
     };
     add(root(&["Cargo.toml"]), "rust");
     add(root(&["package.json", "tsconfig.json"]), "typescript");
+    let py_source = files.iter().any(|f| {
+        Path::new(f)
+            .extension()
+            .is_some_and(|x| x.eq_ignore_ascii_case("py"))
+    });
     add(
-        root(&["pyproject.toml", "requirements.txt", "setup.py"]),
+        root(&["pyproject.toml", "requirements.txt", "setup.py"]) || py_source,
         "python",
     );
     let xcode = files.iter().any(|f| {

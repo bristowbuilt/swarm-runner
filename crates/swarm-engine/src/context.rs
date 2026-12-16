@@ -160,8 +160,8 @@ impl RunCtx {
         }
     }
 
-    /// Hub files no agent or check may read: `run.db` and `hub.db` hold every member token,
-    /// `mcp/` every member's MCP config. Listed whether or not they exist yet, so a member's
+    /// Hub files and user credentials no agent or check may read: `run.db` and `hub.db` hold
+    /// every member token, `mcp/` every member's MCP config, `hub.token` the Hub's. Listed whether or not they exist yet, so a member's
     /// policy (part of its warm-pool key) never changes between turns.
     pub(crate) fn hub_secret_paths(&self) -> Vec<String> {
         hub_secret_paths(&self.shared.opts.hub_home)
@@ -283,10 +283,28 @@ impl RunCtx {
 
 /// See [`RunCtx::hub_secret_paths`].
 pub(crate) fn hub_secret_paths(home: &Path) -> Vec<String> {
-    ["runs", "mcp", "hub.db", "hub.db-wal", "hub.db-shm"]
-        .iter()
-        .map(|p| home.join(p).to_string_lossy().into_owned())
-        .collect()
+    swarm_sandbox::default_denied_read_paths(Some(home))
+}
+
+/// Every existing entry under the workspaces `root` except the chains leading to `keep`
+/// (this run's dirs): other runs' and repos' worktrees stay unreadable to a member.
+pub(crate) fn sibling_workspace_dirs(root: &Path, keep: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return out;
+    };
+    for path in entries.flatten().map(|e| e.path()) {
+        if keep.contains(&path) {
+            continue;
+        }
+        if keep.iter().any(|k| k.starts_with(&path)) {
+            out.extend(sibling_workspace_dirs(&path, keep));
+        } else {
+            out.push(path);
+        }
+    }
+    out.sort();
+    out
 }
 
 /// The member name hub-run checks are recorded under.

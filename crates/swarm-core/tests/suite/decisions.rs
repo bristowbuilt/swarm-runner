@@ -97,6 +97,14 @@ fn budget_pause_resumes_only_through_its_card_with_a_valid_cap() -> R {
         Err(CoreError::InvalidConfig(_))
     ));
     assert_eq!(snap.decisions[0].status, DecisionStatus::Pending);
+    // An approval that does not lift the tripped cap above the $1.50 spent is refused.
+    for cap in [None, Some(1.5), Some(1.2)] {
+        assert!(matches!(
+            resolve(&mut snap, &card, DecisionStatus::Approved, cap),
+            Err(CoreError::InvalidTransition { .. })
+        ));
+    }
+    assert_eq!(snap.decisions[0].status, DecisionStatus::Pending);
 
     let resumed = resolve(&mut snap, &card, DecisionStatus::Approved, Some(3.0))?;
     assert_eq!(resumed, vec![SchedulerAction::ResumeRun]);

@@ -1,13 +1,17 @@
-//! The Hub behind the window: attach to a healthy loopback Hub, or serve one in-process
-//! (`swarm_app::AppService` + `build_router`), on the preferred port or an ephemeral one.
+//! The Hub behind the window: attach to a healthy loopback Hub of the owner's Hub home, or
+//! serve one in-process (`swarm_app::AppService` + `build_router`), on the preferred port or
+//! an ephemeral one. Either way the Hub's token is read back from `<hub_home>/hub.token`.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use swarm_app::desktop_support::{
     EmbeddedBindOutcome, loopback_base_url, resolve_embedded_endpoint,
 };
-use swarm_app::{AppService, HubHttpClient, bind_loopback, build_router};
+use swarm_app::{
+    AppService, HubHttpClient, bind_loopback, build_router, hub_serves_home, read_hub_token,
+};
 use swarm_engine::EngineOptions;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -23,23 +27,40 @@ pub(crate) fn engine_options() -> Result<EngineOptions, String> {
     EngineOptions::default_home().map_err(|err| format!("cannot find the Hub home: {err}"))
 }
 
-/// Whether a healthy swarm-runner Hub answers `GET /health` on `127.0.0.1:<port>`.
-pub(crate) async fn hub_answers(port: u16) -> bool {
-    match HubHttpClient::new(&loopback_base_url(port)) {
-        Ok(client) => client.probe_health(HEALTH_PROBE_TIMEOUT).await.is_ok(),
-        Err(_) => false,
-    }
+/// The current token of the owner's Hub (re-read each time: an attached Hub may restart).
+pub(crate) fn current_token() -> Option<String> {
+    let opts = engine_options().ok()?;
+    read_hub_token(&opts.hub_home).ok().flatten()
 }
 
-/// Polls `port` until a healthy Hub answers (its base URL) or `timeout` passes (`None`).
+/// An authenticated client of the Hub at `base_url`.
+pub(crate) fn hub_client(base_url: &str) -> Option<HubHttpClient> {
+    Some(
+        HubHttpClient::new(base_url)
+            .ok()?
+            .with_token(current_token()),
+    )
+}
+
+/// Whether a healthy swarm-runner Hub of `hub_home` answers `GET /health` on
+/// `127.0.0.1:<port>` (another Hub home on that port is not ours).
+pub(crate) async fn hub_answers(port: u16, hub_home: &Path) -> bool {
+    let base = loopback_base_url(port);
+    tokio::time::timeout(HEALTH_PROBE_TIMEOUT, hub_serves_home(&base, hub_home))
+        .await
+        .unwrap_or(false)
+}
+
+/// Polls `port` until a healthy Hub of `hub_home` answers (its base URL) or `timeout` passes.
 pub(crate) async fn wait_for_daemon_health(
     port: u16,
+    hub_home: &Path,
     timeout: Duration,
     poll_interval: Duration,
 ) -> Option<String> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
-        if hub_answers(port).await {
+        if hub_answers(port, hub_home).await {
             return Some(loopback_base_url(port));
         }
         let now = tokio::time::Instant::now();
@@ -172,8 +193,12 @@ mod tests {
         let port: u16 = hub.base_url.rsplit(':').next().ok_or("no port")?.parse()?;
         assert_eq!(hub.base_url, loopback_base_url(port));
         assert!(
-            hub_answers(port).await,
+            hub_answers(port, home.path()).await,
             "a swarm-runner Hub answers /health"
+        );
+        assert!(
+            !hub_answers(port, std::path::Path::new("/elsewhere")).await,
+            "another Hub home is not ours"
         );
         let page = http_get(port, "/").await?;
         assert!(page.to_ascii_lowercase().starts_with("<!doctype html>"));
@@ -182,10 +207,15 @@ mod tests {
         let _open = TcpStream::connect(("127.0.0.1", port)).await?;
         hub.shutdown(Duration::from_millis(200)).await;
         drop(TcpListener::bind(("127.0.0.1", port)).await?);
-        assert!(!hub_answers(port).await);
+        assert!(!hub_answers(port, home.path()).await);
         assert_eq!(
-            wait_for_daemon_health(port, Duration::from_millis(150), Duration::from_millis(40))
-                .await,
+            wait_for_daemon_health(
+                port,
+                home.path(),
+                Duration::from_millis(150),
+                Duration::from_millis(40)
+            )
+            .await,
             None
         );
 
@@ -193,7 +223,13 @@ mod tests {
         let again = EmbeddedHub::start(options(home.path()), port).await?;
         assert_eq!(again.base_url, loopback_base_url(port), "port reused");
         assert_eq!(
-            wait_for_daemon_health(port, Duration::from_secs(2), Duration::from_millis(40)).await,
+            wait_for_daemon_health(
+                port,
+                home.path(),
+                Duration::from_secs(2),
+                Duration::from_millis(40)
+            )
+            .await,
             Some(loopback_base_url(port))
         );
         again.shutdown(Duration::from_secs(1)).await;
@@ -208,7 +244,11 @@ mod tests {
         assert!(endpoint.used_fallback_port);
         assert_ne!(endpoint.actual_port, port);
         assert_ne!(endpoint.actual_port, 0);
-        assert!(!hub_answers(port).await, "a bare listener is not a Hub");
+        let home = std::path::Path::new("/h");
+        assert!(
+            !hub_answers(port, home).await,
+            "a bare listener is not a Hub"
+        );
         Ok(())
     }
 

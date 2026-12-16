@@ -241,3 +241,38 @@ async fn profile_is_removed_on_drop_and_profiles_dir_is_sandbox_proof() -> R {
     assert!(!evil.exists());
     Ok(())
 }
+
+#[tokio::test]
+async fn default_denied_read_paths_hide_hub_token_and_user_secrets() -> R {
+    if !usable() {
+        return Ok(());
+    }
+    let s = Scene::new()?;
+    let hub = s.base.join("hub-home");
+    std::fs::create_dir_all(hub.join("runs"))?;
+    std::fs::write(hub.join("hub.token"), "token-secret")?;
+    std::fs::write(hub.join("runs").join("run.db"), "run-secret")?;
+    let mut p = s.policy(false)?;
+    p.denied_read_paths = swarm_sandbox::default_denied_read_paths(Some(&hub));
+    let mut probes = vec![
+        format!("cat '{}'", hub.join("hub.token").display()),
+        format!("cat '{}'", hub.join("runs").join("run.db").display()),
+    ];
+    // The real user stores are probed read-only, and only when present on this host.
+    if let Some(home) = swarm_sandbox::platform::user_home_dir() {
+        for rel in [".ssh", ".config/gh", ".aws", ".gnupg"] {
+            let path = home.join(rel);
+            if path.is_dir() && std::fs::read_dir(&path)?.next().is_some() {
+                probes.push(format!("ls -A '{}' | grep -q .", path.display()));
+            }
+        }
+    }
+    for probe in &probes {
+        let out = sh(&p, &s.wt, probe).await?;
+        assert!(!out.status.success(), "{probe} succeeded: {out:?}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("secret"));
+    }
+    let ok = sh(&p, &s.wt, "cat allowed.txt").await?;
+    assert!(ok.status.success(), "allowed read broke: {ok:?}");
+    Ok(())
+}

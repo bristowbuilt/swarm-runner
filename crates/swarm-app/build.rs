@@ -1,5 +1,6 @@
 //! Embeds the built web UI (`ui/dist`) into the binary when it exists. Without a build, the
-//! Hub serves its built-in status page instead.
+//! Hub serves its built-in status page instead, except in a release build, which fails unless
+//! `SWARM_ALLOW_EMPTY_UI=1` (so a shipped binary never lacks its UI by accident).
 
 use std::fmt::Write as _;
 use std::io;
@@ -9,10 +10,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
     let dist_dir = manifest_dir.join("../../ui/dist");
     println!("cargo:rerun-if-changed={}", dist_dir.display());
+    println!("cargo:rerun-if-env-changed=SWARM_ALLOW_EMPTY_UI");
 
     let mut files = Vec::new();
     if dist_dir.join("index.html").is_file() {
         collect(&dist_dir, &dist_dir, &mut files)?;
+    } else if std::env::var("PROFILE").as_deref() == Ok("release")
+        && std::env::var("SWARM_ALLOW_EMPTY_UI").as_deref() != Ok("1")
+    {
+        return Err(format!(
+            "release build without the web UI ({} is missing): run \
+             `npm --prefix ui ci && npm --prefix ui run build` first, or set \
+             SWARM_ALLOW_EMPTY_UI=1 to ship the status page only",
+            dist_dir.join("index.html").display()
+        )
+        .into());
     }
     files.sort();
 

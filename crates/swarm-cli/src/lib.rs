@@ -1,7 +1,11 @@
 //! `swarm-runner`, the command line of swarm-runner v2.
 //!
-//! Hub commands go to a running loopback Hub when one answers (it holds `hub.lock`), else they
-//! open the Hub home in-process and shut it down cleanly before returning. `hub`,
+//! Hub commands go to a running loopback Hub when one answers (it holds `hub.lock`; the CLI
+//! sends its `hub.token`), else they open the Hub home in-process and shut it down cleanly
+//! before returning. In-process, only commands that drive a run (`resume`, `decisions
+//! approve|reject`, `ticket`, `hub-mcp`) resume unfinished runs, and they wait for them to
+//! settle; everything else never starts an agent turn. An explicit `--hub-url` that does not
+//! answer is an error, never a silent fallback. `hub`,
 //! `mcp-bridge`, `check`, `eval`, `service` and `run --allow-override-reason` always run in
 //! this process: the gate override never crosses HTTP.
 #![forbid(unsafe_code)]
@@ -19,7 +23,7 @@ use swarm_app::desktop_support::{DEFAULT_HUB_PORT, loopback_base_url};
 use swarm_app::{AppError, AppService, HubHttpClient, HubMcpTarget};
 use swarm_engine::EngineOptions;
 
-pub use args::{Cli, Command, Global};
+pub use args::{Cli, Command, DecisionsCommand, Global};
 
 /// Parses `args` (program name first), runs the command and prints its result.
 pub async fn run_cli(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
@@ -63,7 +67,7 @@ async fn dispatch(cli: &Cli) -> Result<Option<Value>, AppError> {
             local::run_with_override(g, run).await
         }
         command => {
-            let conn = Conn::open(g).await?;
+            let conn = Conn::open(g, drives_runs(command)).await?;
             let result = match command {
                 Command::HubMcp => swarm_app::run_hub_mcp_stdio(conn.target.clone())
                     .await
@@ -74,6 +78,19 @@ async fn dispatch(cli: &Cli) -> Result<Option<Value>, AppError> {
             result
         }
     }
+}
+
+/// Whether an in-process `command` needs the run loops of unfinished runs.
+fn drives_runs(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Resume { .. }
+            | Command::Ticket(_)
+            | Command::HubMcp
+            | Command::Decisions(
+                DecisionsCommand::Approve { .. } | DecisionsCommand::Reject { .. }
+            )
+    )
 }
 
 /// Engine options for `--hub-home` (default `~/.swarm-runner`).
@@ -93,27 +110,36 @@ pub(crate) struct Conn {
 
 impl Conn {
     /// A running Hub at `--hub-url` (default `127.0.0.1:7742` unless only `--hub-home` is
-    /// given), else the Hub home opened in-process.
-    pub(crate) async fn open(g: &Global) -> Result<Self, AppError> {
+    /// given), else the Hub home opened in-process (resuming unfinished runs only when
+    /// `resume_runs`).
+    pub(crate) async fn open(g: &Global, resume_runs: bool) -> Result<Self, AppError> {
         let url = match (&g.hub_url, &g.hub_home) {
             (Some(url), _) => Some(url.clone()),
             (None, None) => Some(loopback_base_url(DEFAULT_HUB_PORT)),
             (None, Some(_)) => None,
         };
-        if let Some(url) = url
-            && let Some(client) = HubHttpClient::connect(&url).await?
-        {
-            return Ok(Self {
-                target: HubMcpTarget::Http(client),
-                local: None,
-            });
+        if let Some(url) = url {
+            let home = engine_options(g)?.hub_home;
+            if let Some(client) = HubHttpClient::connect_for_home(&url, &home).await? {
+                return Ok(Self {
+                    target: HubMcpTarget::Http(client),
+                    local: None,
+                });
+            }
+            if g.hub_url.is_some() {
+                return Err(AppError::Unavailable(format!(
+                    "no swarm-runner Hub answers at {url}"
+                )));
+            }
         }
-        Self::local(g).await
+        Self::local(g, resume_runs).await
     }
 
     /// Always the Hub home in-process (fails while a running Hub holds `hub.lock`).
-    pub(crate) async fn local(g: &Global) -> Result<Self, AppError> {
-        let service = Arc::new(AppService::open_live(engine_options(g)?).await?);
+    pub(crate) async fn local(g: &Global, resume_runs: bool) -> Result<Self, AppError> {
+        let mut opts = engine_options(g)?;
+        opts.resume_runs = resume_runs;
+        let service = Arc::new(AppService::open_live(opts).await?);
         Ok(Self {
             target: HubMcpTarget::Local(Arc::clone(&service)),
             local: Some(service),

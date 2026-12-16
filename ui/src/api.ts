@@ -24,12 +24,22 @@ export class HubError extends Error {
   }
 }
 
+export const isUnauthorizedError = (e: unknown) => e instanceof HubError && e.status === 401;
+
+let unauthorized: (() => void) | null = null;
+/** Called whenever the Hub answers 401 (no or wrong Hub token). */
+export function onUnauthorized(fn: (() => void) | null) {
+  unauthorized = fn;
+}
+
 async function req<T>(method: string, path: string, body?: unknown): Promise<T> {
   const res = await fetch(path, {
     method,
+    credentials: "same-origin",
     headers: body === undefined ? undefined : { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
+  if (res.status === 401) unauthorized?.();
   const text = await res.text();
   let data: unknown = null;
   try {
@@ -55,6 +65,8 @@ type Ok = { ok: true };
 
 export const api = {
   health: () => req<Health>("GET", "/health"),
+  /** Swaps the Hub token (`<hub_home>/hub.token`) for the Hub's HttpOnly session cookie. */
+  authWithToken: (token: string) => req<Ok>("POST", "/auth", { token: token.trim() }),
 
   listRepos: () => req<{ repos: HubRepoEntry[] }>("GET", "/api/repos"),
   addRepo: (path: string, name?: string | null) => req<HubRepoEntry>("POST", "/api/repos", { path, name: name ?? null }),
@@ -101,8 +113,12 @@ export const api = {
 
 export type WsStatus = "connecting" | "open" | "closed";
 
-/** Subscribes to `/ws` with exponential-backoff reconnect. Returns an unsubscribe function. */
-export function connectEvents(onEvent: (e: DomainEvent) => void, onStatus: (s: WsStatus) => void): () => void {
+/**
+ * Subscribes to `/ws` with exponential-backoff reconnect. `onEvent(null)` means "events may have
+ * been missed, refetch everything": sent on every (re)open and when the Hub reports `lagged`.
+ * Returns an unsubscribe function.
+ */
+export function connectEvents(onEvent: (e: DomainEvent | null) => void, onStatus: (s: WsStatus) => void): () => void {
   let ws: WebSocket | null = null;
   let delay = 500;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -116,11 +132,13 @@ export function connectEvents(onEvent: (e: DomainEvent) => void, onStatus: (s: W
     ws.onopen = () => {
       delay = 500;
       onStatus("open");
+      onEvent(null);
     };
     ws.onmessage = (m) => {
       try {
         const e = JSON.parse(String(m.data)) as DomainEvent;
-        if (e && typeof e.event === "string") onEvent(e);
+        if (e && e.event === "lagged") onEvent(null);
+        else if (e && typeof e.event === "string") onEvent(e);
       } catch {
         // ignore malformed frames
       }

@@ -1,11 +1,11 @@
-import { useEffect, useState } from "react";
-import { api, connectEvents, HubError, type WsStatus } from "./api";
+import { useEffect, useMemo, useState } from "react";
+import { api, connectEvents, errMsg, HubError, onUnauthorized, type WsStatus } from "./api";
 import { Babysit } from "./Babysit";
 import { Decisions } from "./Decisions";
 import { Doctor } from "./Doctor";
 import { Runs } from "./Runs";
-import type { DomainEvent, HubRepoEntry } from "./types";
-import { Badge, ErrorLine, useAction, useLive } from "./ui";
+import type { HubRepoEntry } from "./types";
+import { Badge, createLiveBus, ErrorLine, useAction, useLive } from "./ui";
 
 type Tab = "runs" | "decisions" | "babysit" | "doctor";
 const TABS: [Tab, string][] = [
@@ -39,23 +39,46 @@ const tabFor = (t: string | undefined): Tab => {
   return "runs";
 };
 
+/** `#desktop?repo=<id>&run=<id>`: the desktop shell's deep link, read once on load. */
+function initialTarget(): { repo: string | null; run: string | null } {
+  const hash = window.location.hash;
+  if (!hash.startsWith("#desktop?")) return { repo: null, run: null };
+  const params = new URLSearchParams(hash.slice("#desktop?".length));
+  return { repo: params.get("repo"), run: params.get("run") };
+}
+
 export function App() {
   const [ws, setWs] = useState<WsStatus>("connecting");
-  const [event, setEvent] = useState<DomainEvent | null>(null);
+  const live = useMemo(createLiveBus, []);
   const [tab, setTab] = useState<Tab>("runs");
-  const [repoId, setRepoId] = useState<string | null>(null);
-  const [runId, setRunId] = useState<string | null>(null);
+  const [repoId, setRepoId] = useState<string | null>(() => initialTarget().repo);
+  const [runId, setRunId] = useState<string | null>(() => initialTarget().run);
+  const [needsAuth, setNeedsAuth] = useState(false);
 
-  useEffect(() => connectEvents(setEvent, setWs), []);
+  useEffect(() => connectEvents(live.emit, setWs), [live]);
+  useEffect(() => {
+    onUnauthorized(() => setNeedsAuth(true));
+    return () => onUnauthorized(null);
+  }, []);
 
-  const [health, healthErr, reloadHealth] = useLive(api.health, [], event, (e) => e.event === "run_state_changed" || e.event === "run_completed");
+  /** Shows a run and selects its repo in the sidebar. */
+  const openRun = (id: string) => {
+    setTab("runs");
+    setRunId(id);
+    api.snapshot(id).then(
+      (s) => setRepoId(s.run.repo_id),
+      () => undefined,
+    );
+  };
+
+  const [health, healthErr, reloadHealth] = useLive(api.health, [], live, (e) => e.event === "run_state_changed" || e.event === "run_completed");
   useEffect(() => {
     const t = setInterval(reloadHealth, 15_000);
     return () => clearInterval(t);
   }, [reloadHealth]);
-  const [repoData, repoErr, reloadRepos] = useLive(api.listRepos, [], null, () => false);
+  const [repoData, repoErr, reloadRepos] = useLive(api.listRepos, [], live, () => false);
   const repos = repoData?.repos ?? [];
-  const [decData] = useLive(() => api.listDecisions(), [], event, (e) => e.event.startsWith("decision_"));
+  const [decData] = useLive(() => api.listDecisions(), [], live, (e) => e.event.startsWith("decision_"));
   const pending = decData?.decisions.filter((d) => d.card.status === "pending").length ?? 0;
 
   useEffect(() => {
@@ -87,6 +110,8 @@ export function App() {
 
   const repo = repos.find((r) => r.id === repoId) ?? null;
   const healthy = health?.ok && !healthErr;
+
+  if (needsAuth) return <SignIn />;
 
   return (
     <div className="shell">
@@ -126,13 +151,13 @@ export function App() {
         <section className="content">
           {tab === "runs" &&
             (repo ? (
-              <Runs repo={repo} runId={runId} setRunId={setRunId} event={event} />
+              <Runs repo={repo} runId={runId} setRunId={setRunId} live={live} />
             ) : (
               <p className="muted">Register a repo to start.</p>
             ))}
-          {tab === "decisions" && <Decisions event={event} onOpenRun={(id) => (setTab("runs"), setRunId(id))} />}
+          {tab === "decisions" && <Decisions live={live} onOpenRun={openRun} />}
           {tab === "babysit" &&
-            (repo ? <Babysit repo={repo} event={event} /> : <p className="muted">Select a repo.</p>)}
+            (repo ? <Babysit repo={repo} live={live} /> : <p className="muted">Select a repo.</p>)}
           {tab === "doctor" && <Doctor repo={repo} />}
         </section>
       </main>
@@ -236,5 +261,48 @@ function RegisterRepo({ onAdded }: { onAdded: (r: HubRepoEntry) => void }) {
       </button>
       <ErrorLine error={error} />
     </form>
+  );
+}
+
+/** Shown when the Hub answers 401: trade the Hub token for its session cookie, then reload. */
+function SignIn() {
+  const [token, setToken] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const submit = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.authWithToken(token);
+      window.location.reload();
+    } catch (e) {
+      setError(e instanceof HubError && e.status === 401 ? "That token is not this Hub's." : errMsg(e));
+      setBusy(false);
+    }
+  };
+  return (
+    <div className="modal-backdrop">
+      <form
+        className="modal"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (token.trim()) submit();
+        }}
+      >
+        <h2>Sign in to the Hub</h2>
+        <p>
+          Paste the Hub token from <code>&lt;hub_home&gt;/hub.token</code> (by default{" "}
+          <code>~/.swarm-runner/hub.token</code>), or open the <code>/auth?token=…</code> link that{" "}
+          <code>swarm-runner hub</code> printed.
+        </p>
+        <input autoFocus placeholder="Hub token" value={token} onChange={(e) => setToken(e.target.value)} />
+        <ErrorLine error={error} />
+        <div className="row end">
+          <button className="primary" disabled={busy || !token.trim()}>
+            Sign in
+          </button>
+        </div>
+      </form>
+    </div>
   );
 }

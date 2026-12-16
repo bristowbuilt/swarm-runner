@@ -287,6 +287,7 @@ pub(crate) fn handle_decision_resolved(
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     require_state(snapshot, RunState::Paused, "DecisionResolved")?;
     let has_paused_from = snapshot.paused_from.is_some();
+    let raised = check_budget_raise(snapshot, new_max_cost_usd, new_max_turns_per_worker);
     let card = snapshot
         .decisions
         .iter_mut()
@@ -318,6 +319,7 @@ pub(crate) fn handle_decision_resolved(
                 "paused run has no paused_from state".to_owned(),
             ));
         }
+        raised?;
     }
     card.status = status;
     card.resolution_choice = choice;
@@ -341,6 +343,40 @@ pub(crate) fn handle_decision_resolved(
             Ok(vec![SchedulerAction::CancelRun])
         }
     }
+}
+
+/// A budget approval must lift the cap that tripped: a cost cap above the spend so far, else
+/// a turn cap above the current one. An empty approval would only re-trip it at once.
+fn check_budget_raise(
+    snapshot: &RunSnapshot,
+    new_max_cost_usd: Option<f64>,
+    new_max_turns_per_worker: Option<u32>,
+) -> Result<(), CoreError> {
+    let spent = snapshot.usage.cost_usd.unwrap_or(0.0);
+    let cost_tripped = snapshot
+        .budget
+        .max_cost_usd
+        .is_some_and(|cap| !spent.is_finite() || spent >= cap);
+    let (raised, need) = if cost_tripped {
+        (
+            new_max_cost_usd.is_some_and(|cap| cap > spent),
+            format!("new_max_cost_usd above the ${spent:.2} spent"),
+        )
+    } else {
+        let turns = snapshot.budget.max_turns_per_worker;
+        (
+            new_max_turns_per_worker.is_some_and(|t| t > turns),
+            format!("new_max_turns_per_worker above the current {turns}"),
+        )
+    };
+    if raised {
+        return Ok(());
+    }
+    Err(CoreError::InvalidTransition {
+        from: RunState::Paused.as_str().to_owned(),
+        event: "DecisionResolved".to_owned(),
+        reason: format!("approving a budget pause needs {need}"),
+    })
 }
 
 pub(crate) fn apply_run_root_state(snapshot: &mut RunSnapshot, run_root: RunRootState) {

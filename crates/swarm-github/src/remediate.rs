@@ -18,18 +18,6 @@ use crate::error::GithubError;
 use crate::git::{BOT_IDENTITY, Git, check_branch, push};
 use crate::policy::PrAction;
 
-/// Hub-home entries a repair agent may never read (run stores and MCP tokens).
-const HUB_SECRETS: [&str; 5] = ["runs", "mcp", "hub.db", "hub.db-wal", "hub.db-shm"];
-/// User credential stores (under the home dir) a repair agent may never read.
-const USER_SECRETS: [&str; 6] = [
-    ".ssh",
-    ".config/gh",
-    ".git-credentials",
-    ".netrc",
-    ".aws",
-    ".npmrc",
-];
-
 impl PrBabysitterService {
     /// Runs one repair round for `action` and returns the pushed head.
     pub(crate) async fn remediate(
@@ -146,11 +134,10 @@ impl PrBabysitterService {
         };
         let path = wt.to_string_lossy().into_owned();
         let agent = &self.agent;
-        let mut denied = vec![wt.join(".git")];
-        denied.extend(HUB_SECRETS.iter().map(|p| agent.hub_home.join(p)));
-        if let Some(home) = swarm_sandbox::platform::user_home_dir() {
-            denied.extend(USER_SECRETS.iter().map(|p| home.join(p)));
-        }
+        let mut denied = vec![wt.join(".git").to_string_lossy().into_owned()];
+        denied.extend(swarm_sandbox::default_denied_read_paths(Some(
+            &agent.hub_home,
+        )));
         let request = TurnRequest {
             run_id,
             member: MemberName::parse("pr-babysitter").map_err(bad)?,
@@ -170,10 +157,7 @@ impl PrBabysitterService {
                 read_only: false,
                 writable_worktree: path,
                 extra_writable_caches: Vec::new(),
-                denied_read_paths: denied
-                    .iter()
-                    .map(|p| p.to_string_lossy().into_owned())
-                    .collect(),
+                denied_read_paths: denied,
                 writable_session_dirs: agent.writable_session_dirs.clone(),
                 allowed_read_paths: Vec::new(),
             },

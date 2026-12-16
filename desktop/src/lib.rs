@@ -1,10 +1,12 @@
 //! Native Tauri v2 desktop shell for the swarm-runner Hub.
 //!
-//! - Probes `http://127.0.0.1:7742/health` at startup: attaches to a healthy Hub, or serves
-//!   one in-process (`swarm_app`), on an ephemeral loopback port when 7742 is taken.
-//! - The window shows the Hub's own web UI at its loopback URL; `dist/index.html` is only the
-//!   splash shown until then.
-//! - Closing the window hides it; only Tray → Quit exits.
+//! - Probes `http://127.0.0.1:7742/health` at startup: attaches to a healthy Hub of the
+//!   owner's Hub home, or serves one in-process (`swarm_app`), on an ephemeral loopback port
+//!   when 7742 is taken. When neither works (a CLI holds `hub.lock`, say), the splash shows
+//!   why and it retries every 3s.
+//! - The window shows the Hub's own web UI, entered through `/auth?token=` so the Hub's
+//!   `HttpOnly` cookie is set; `dist/index.html` is only the splash shown until then.
+//! - Closing the window hides it; Tray → Quit and Cmd+Q stop the embedded Hub first.
 //! - Tray status, Open Window, Jump to Latest Alert, Start at Login (`launchd`), Restart
 //!   Daemon and Quit; native notifications from `NotificationTracker`; the
 //!   `pick_repo_folder` command; deep links via `swarm:navigate` and
@@ -25,7 +27,7 @@ use tauri::{AppHandle, Emitter, Manager, WebviewWindow, WindowEvent};
 use tauri_plugin_dialog::DialogExt;
 use tracing::{error, info, warn};
 
-use crate::hub::{EmbeddedHub, engine_options, hub_answers};
+use crate::hub::{EmbeddedHub, current_token, engine_options, hub_answers};
 use crate::state::{DesktopRuntimeState, build_navigate_js_script};
 use crate::tray::{TrayHandles, apply_tray_and_notifications, build_tray, sync_start_at_login};
 
@@ -35,6 +37,8 @@ pub const MAIN_WINDOW_LABEL: &str = "main";
 pub const NAVIGATE_EVENT: &str = "swarm:navigate";
 
 pub(crate) const EMBEDDED_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+/// How often startup retries when it can neither attach to nor serve a Hub.
+const STARTUP_RETRY: Duration = Duration::from_secs(3);
 
 /// App-wide state managed by Tauri.
 #[derive(Debug)]
@@ -113,11 +117,16 @@ pub(crate) fn focus_and_navigate(app: &AppHandle, target: &DeepLinkTarget) -> Re
         .map_err(|err| format!("cannot run the deep-link script: {err}"))
 }
 
-/// Shows the window and loads the Hub UI at `base_url`.
+/// Shows the window and loads the Hub UI at `base_url`, through `/auth?token=` when the Hub
+/// token is known (the Hub sets its session cookie and redirects to `/`).
 pub(crate) fn navigate_main_window(app: &AppHandle, base_url: &str) -> Result<(), String> {
     let window = show_and_focus_main_window(app)?;
-    let url = tauri::Url::parse(base_url)
+    let mut url = tauri::Url::parse(base_url)
         .map_err(|err| format!("invalid Hub URL '{base_url}': {err}"))?;
+    if let Some(token) = current_token() {
+        url.set_path("/auth");
+        url.query_pairs_mut().clear().append_pair("token", &token);
+    }
     window
         .navigate(url)
         .map_err(|err| format!("cannot load '{base_url}': {err}"))
@@ -164,32 +173,61 @@ async fn pick_repo_folder(app: AppHandle) -> Result<Option<String>, String> {
         .map(|path| path.to_string_lossy().into_owned()))
 }
 
-/// Attaches to a healthy Hub on 7742 or serves one, then starts the tray monitor.
+/// Attaches to a healthy Hub of the owner's home on 7742, or serves one.
+async fn connect_hub(app: &AppHandle) -> Result<(DaemonMode, String), String> {
+    let opts = engine_options()?;
+    if hub_answers(DEFAULT_HUB_PORT, &opts.hub_home).await {
+        return Ok((DaemonMode::Attached, loopback_base_url(DEFAULT_HUB_PORT)));
+    }
+    let hub = EmbeddedHub::start(opts, DEFAULT_HUB_PORT).await?;
+    let url = hub.base_url.clone();
+    *app.state::<SharedDesktopState>().embedded.lock().await = Some(hub);
+    Ok((DaemonMode::Embedded, url))
+}
+
+/// Puts `message` on the splash page (the window is still on `dist/index.html`).
+fn show_startup_error(app: &AppHandle, message: &str) {
+    let Ok(window) = show_and_focus_main_window(app) else {
+        return;
+    };
+    let Ok(text) = serde_json::to_string(message) else {
+        return;
+    };
+    let script = format!(
+        "(function(m){{var e=document.getElementById('swarm-startup-error');\
+         if(!e){{e=document.createElement('p');e.id='swarm-startup-error';\
+         e.style.color='#f87171';document.body.appendChild(e);}}e.textContent=m;}})({text});"
+    );
+    if let Err(err) = window.eval(&script) {
+        warn!("cannot show the startup error: {err}");
+    }
+}
+
+/// Connects to a Hub (retrying every 3s with the reason on the splash), then starts the tray
+/// monitor.
 async fn initialize_session(app: AppHandle, handles: TrayHandles) {
     sync_start_at_login(&handles).await;
     let shared = app.state::<SharedDesktopState>();
-    let _lifecycle = shared.lifecycle.lock().await;
-    let (mode, base_url) = if hub_answers(DEFAULT_HUB_PORT).await {
-        (DaemonMode::Attached, loopback_base_url(DEFAULT_HUB_PORT))
-    } else {
-        let started = match engine_options() {
-            Ok(opts) => EmbeddedHub::start(opts, DEFAULT_HUB_PORT).await,
-            Err(err) => Err(err),
+    loop {
+        let attempt = {
+            let _lifecycle = shared.lifecycle.lock().await;
+            connect_hub(&app).await
         };
-        match started {
-            Ok(hub) => {
-                let url = hub.base_url.clone();
-                *shared.embedded.lock().await = Some(hub);
-                (DaemonMode::Embedded, url)
+        match attempt {
+            Ok((mode, base_url)) => {
+                switch_endpoint(&app, &handles, mode, &base_url);
+                break;
             }
             Err(err) => {
                 error!("cannot start or attach to a Hub: {err}");
-                let _ = show_and_focus_main_window(&app);
-                return;
+                show_startup_error(
+                    &app,
+                    &format!("Cannot start the Hub: {err}. Retrying every 3 seconds…"),
+                );
+                tokio::time::sleep(STARTUP_RETRY).await;
             }
         }
-    };
-    switch_endpoint(&app, &handles, mode, &base_url);
+    }
     tauri::async_runtime::spawn(monitor::run_monitor(app.clone(), handles));
 }
 
@@ -259,13 +297,12 @@ pub fn run() -> Result<(), String> {
         .build(tauri::generate_context!())
         .map_err(|err| format!("cannot build the desktop app: {err}"))?;
 
-    app.run(|app, event| {
+    app.run(|app, event| match event {
         #[cfg(target_os = "macos")]
-        if let tauri::RunEvent::Reopen { .. } = event {
-            handle_reopen(app);
-        }
-        #[cfg(not(target_os = "macos"))]
-        let _ = (app, event);
+        tauri::RunEvent::Reopen { .. } => handle_reopen(app),
+        // Cmd+Q, logout and Tray → Quit: release `hub.lock`, stop workers, drop `hub.token`.
+        tauri::RunEvent::Exit => tauri::async_runtime::block_on(shutdown_embedded(app)),
+        _ => {}
     });
     Ok(())
 }

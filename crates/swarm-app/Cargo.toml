@@ -19,6 +19,7 @@ swarm-github = { path = "../swarm-github" }
 axum = { version = "0.8", features = ["ws", "json"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 futures-util = "0.3"
+getrandom = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

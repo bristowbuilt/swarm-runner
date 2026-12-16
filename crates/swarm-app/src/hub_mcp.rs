@@ -361,7 +361,7 @@ async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, A
                 new_max_cost_usd: a.opt_f64("new_max_cost_usd")?,
                 new_max_turns_per_worker: a.opt_u32("new_max_turns_per_worker")?,
             };
-            out(t.resolve_decision(&run()?, &card, req).await?)
+            out(t.resolve_decision_as_agent(&run()?, &card, req).await?)
         }
         "apply_run" => out(t.apply_run(&run()?).await?),
         "land_pr" => {

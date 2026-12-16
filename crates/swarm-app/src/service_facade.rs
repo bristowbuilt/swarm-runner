@@ -1,9 +1,11 @@
 //! `AppService`: the one facade the HTTP Hub, the CLI and `hub-mcp` drive. It owns the engine,
-//! PR landing and the PR babysitter, and lands completed runs of GitHub-enabled repos as PRs.
+//! PR landing and the PR babysitter, lands completed runs of GitHub-enabled repos as PRs, steps
+//! watching PR babysitters every 45s, and owns the Hub token (`<hub_home>/hub.token`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use swarm_checks::{ProjectCheckRegistry, load_global_config_layer};
 use swarm_core::config::{ConfigLayer, EffectiveConfig, RoleModelOverride, merge_config_layers};
@@ -16,10 +18,12 @@ use swarm_github::{
     GhCliClient, GithubClient, PrBabysitterService, PrLandingService, RemediationAgent,
     RunPrSummary,
 };
+use swarm_store::{HubStore, PrBabysitterState};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
+use crate::auth::{generate_token, remove_hub_token, write_hub_token};
 use crate::dto::{
     AppCommandResult, AppQueryResult, GcRequest, LaunchRunRequest, RegisterRepoRequest,
     ResolveDecisionRequest, SteerRequest,
@@ -33,9 +37,15 @@ pub struct AppService {
     pub(crate) landing: PrLandingService,
     pub(crate) babysitter: PrBabysitterService,
     shutdown: watch::Sender<bool>,
-    lander: Mutex<Option<JoinHandle<()>>>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
     pub(crate) ui_dist_dir: Option<PathBuf>,
+    token: String,
 }
+
+/// How often watching PR babysitters are polled.
+const BABYSIT_TICK: Duration = Duration::from_secs(45);
+/// How long shutdown waits for the background tasks before aborting them.
+const TASK_JOIN_LIMIT: Duration = Duration::from_secs(5);
 
 impl AppService {
     /// Opens the engine of `opts.hub_home` (taking `hub.lock`) with injectable collaborators.
@@ -53,21 +63,35 @@ impl AppService {
         let events = engine.subscribe_events();
         let hub = engine.hub().clone();
         let landing = PrLandingService::new(hub.clone(), Arc::clone(&github));
-        let babysitter = PrBabysitterService::new(hub, github, driver, workspaces, agent);
+        let babysitter = PrBabysitterService::new(hub.clone(), github, driver, workspaces, agent);
+        // Written only now that `hub.lock` is ours, so a refused open never clobbers the
+        // running Hub's token.
+        let token = generate_token()?;
+        if let Err(err) = write_hub_token(&engine.options().hub_home, &token) {
+            engine.shutdown().await;
+            return Err(err);
+        }
         let lander = tokio::spawn(land_completed_runs(
             Arc::clone(&engine),
             landing.clone(),
             events,
-            shutdown_rx,
+            shutdown_rx.clone(),
         ));
+        let ticker = tokio::spawn(tick_babysitters(hub, babysitter.clone(), shutdown_rx));
         Ok(Self {
             engine,
             landing,
             babysitter,
             shutdown,
-            lander: Mutex::new(Some(lander)),
+            tasks: Mutex::new(vec![lander, ticker]),
             ui_dist_dir: None,
+            token,
         })
+    }
+
+    /// The bearer token `/api/*` and `/ws` require (also in `<hub_home>/hub.token`).
+    pub fn hub_token(&self) -> &str {
+        &self.token
     }
 
     /// Opens with the real agent CLIs, built-in project checks and the signed-in `gh` CLI.
@@ -96,20 +120,23 @@ impl AppService {
         self.engine.subscribe_events()
     }
 
-    /// Stops PR landing, cancels running repair turns, stops every run loop (runs stay
-    /// resumable) and releases `hub.lock`. Safe to call twice.
+    /// Stops PR landing and the babysitter ticker (aborted after 5s, so a wedged `gh` call
+    /// cannot hold up exit), cancels running repair turns, stops every run loop (runs stay
+    /// resumable), removes `hub.token` and releases `hub.lock`. Safe to call twice.
     pub async fn shutdown(&self) {
         self.shutdown.send_replace(true);
-        let lander = self
-            .lander
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(task) = lander
-            && let Err(err) = task.await
-        {
-            tracing::warn!(%err, "PR landing task ended abnormally");
+        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(PoisonError::into_inner));
+        for mut task in tasks {
+            match tokio::time::timeout(TASK_JOIN_LIMIT, &mut task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => tracing::warn!(%err, "hub background task ended abnormally"),
+                Err(_) => {
+                    tracing::warn!("hub background task did not stop in time; aborting it");
+                    task.abort();
+                }
+            }
         }
+        remove_hub_token(&self.engine.options().hub_home, &self.token);
         self.engine.shutdown().await;
     }
 
@@ -211,6 +238,44 @@ impl AppService {
                 AppQueryResult::Doctor(self.doctor(repo_id.as_ref()).await?)
             }
         })
+    }
+}
+
+impl Drop for AppService {
+    /// Best effort: a service dropped without `shutdown` still removes its token.
+    fn drop(&mut self) {
+        remove_hub_token(&self.engine.options().hub_home, &self.token);
+    }
+}
+
+/// Every [`BABYSIT_TICK`], one step of each `Watching` PR babysitter, until shutdown.
+async fn tick_babysitters(
+    hub: HubStore,
+    babysitter: PrBabysitterService,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            _ = shutdown.wait_for(|stop| *stop) => return,
+            () = tokio::time::sleep(BABYSIT_TICK) => {}
+        }
+        let watching = match hub.list_pr_babysitters().await {
+            Ok(all) => all
+                .into_iter()
+                .filter(|rec| rec.state == PrBabysitterState::Watching),
+            Err(err) => {
+                tracing::warn!(%err, "cannot list PR babysitters");
+                continue;
+            }
+        };
+        for rec in watching {
+            if *shutdown.borrow() {
+                return;
+            }
+            if let Err(err) = babysitter.step_once(&rec.id).await {
+                tracing::warn!(id = %rec.id, %err, "PR babysitter step failed");
+            }
+        }
     }
 }
 

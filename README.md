@@ -20,7 +20,11 @@ command line and Hub API may still change.
   checked merges. The full check then runs on the final `run-root` head.
 - **OS sandboxing.** Agent turns and checks run under macOS Seatbelt (`sandbox-exec`) or
   Linux Bubblewrap (`bwrap`). A worker may write only to its own worktree and a few named
-  caches. The Hub's own `hub.db`, `runs/` and MCP configs are unreadable to agents. With
+  caches. The Hub's own `hub.db`, `hub.token`, `runs/` and MCP configs, other runs'
+  workspaces, and your credentials (`~/.ssh`, `~/.config/gh`, `~/.aws`, `~/.gnupg` and
+  similar) are unreadable to agents. Windows has no supported sandbox: set
+  `sandbox.mode = "off"` in `~/.swarm-runner/config.toml` to run there, knowing agents then
+  run unsandboxed. With
   `sandbox.mode = "enforced"` (the default), a missing sandbox stops the run. It never falls
   back to running unsandboxed.
 - **Cross-family blind council.** At `standard` and `formal`, two blind judges from
@@ -69,12 +73,14 @@ You need:
 - `git` 2.38+ (the merge train uses `git merge-tree --write-tree`)
 - at least one agent CLI, signed in. Every agent turn uses your own subscription or API
   credit.
-- Node 22+, only to build the web UI in `ui/`
+- Node 22+, to build the web UI in `ui/`. A release build embeds `ui/dist` and fails without
+  it (set `SWARM_ALLOW_EMPTY_UI=1` to ship only the built-in status page).
 - Python 3.12+, only for `scripts/check_v2_limits.py` and `evals/run_eval.py`
 
 ```sh
 git clone https://github.com/bristowbuilt/swarm-runner.git
 cd swarm-runner
+npm --prefix ui ci && npm --prefix ui run build
 cargo build --release -p swarm-cli        # builds ./target/release/swarm-runner
 ./target/release/swarm-runner doctor --repo /path/to/your/repo
 ```
@@ -93,10 +99,23 @@ swarm-runner decisions approve <run> <card> [--choice ..] [--note ..] [--max-cos
 swarm-runner apply <run>                           # put the finished run onto its base branch
 ```
 
-Most commands talk to a running Hub at `--hub-url` (default `http://127.0.0.1:7742`). If no
-Hub answers, the command opens the Hub home (`--hub-home`, default `~/.swarm-runner`)
-in-process, runs, and shuts it down cleanly. An in-process `run` always waits for the run to
-pause or finish. Add `--json` to any command for compact JSON output.
+Most commands talk to a running Hub at `--hub-url` (default `http://127.0.0.1:7742`) that
+has the same Hub home open. If no such Hub answers, the command opens the Hub home
+(`--hub-home`, default `~/.swarm-runner`) in-process, runs, and shuts it down cleanly. An
+explicit `--hub-url` that does not answer is an error, never a silent in-process fallback.
+
+In-process, a run's loop lives only as long as the command. So read-only commands (`status`,
+`decisions list`, `doctor` and the like) never resume unfinished runs, and `run`, `resume`,
+`ticket retry|cancel` and `decisions approve|reject` wait until the run pauses or finishes.
+Only one process can hold a Hub home: it takes an OS lock on `hub.lock`. `swarm-runner hub`
+exits cleanly with status 0 when a Hub already serves its home on that port, and stops
+cleanly on Ctrl-C or `SIGTERM`. Add `--json` to any command for compact JSON output.
+
+While a Hub home is open, the Hub keeps a random bearer token in `<hub-home>/hub.token`
+(mode `0600`). Every `/api/*` call and the `/ws` event stream need it. The CLI and desktop
+app read it themselves. `swarm-runner hub` prints a sign-in link,
+`http://127.0.0.1:7742/auth?token=…`, which sets an `HttpOnly` session cookie for the web UI.
+The UI also asks for the token if the cookie is missing.
 
 | Command | What it does |
 | --- | --- |
@@ -107,7 +126,7 @@ pause or finish. Add `--json` to any command for compact JSON output.
 | `steer <run> [--channel all] <message>` | Posts an owner message to the run's board. |
 | `ticket retry\|cancel <run> <ticket>` | Retries or cancels one ticket. |
 | `decisions list\|approve\|reject` | Resolves decision cards. |
-| `hub [--port 7742]` | Serves the Hub on `127.0.0.1`. Set `SWARM_UI_DIST_DIR` to serve a built `ui/dist` instead of the built-in status page. |
+| `hub [--port 7742]` | Serves the Hub on `127.0.0.1` and prints the `/auth?token=` sign-in link. Set `SWARM_UI_DIST_DIR` to serve a built `ui/dist` instead of the embedded UI. |
 | `hub-mcp` | Serves the Hub as MCP tools on stdio, for an agent to drive. |
 | `mcp-bridge` | Internal. The stdio MCP bridge that agent CLIs launch during a run. |
 | `pr-land <run> [--draft]` | Pushes a completed run and opens its PR. |
@@ -146,9 +165,14 @@ judged by.
 - **`swarm-core` is pure.** The domain model, scheduler, gates and council state machine
   depend only on `serde` and `thiserror`. They import no `std::fs`, `process`, `net`, `env`,
   `thread`, `io`, `os` or `time`. `scripts/check_v2_limits.py` enforces this.
-- **The Hub is loopback only.** It binds `127.0.0.1` and returns 403 to any request whose
-  `Host` or `Origin` is not loopback. This blocks DNS rebinding and cross-site forms and
-  WebSockets.
+- **The Hub is loopback only and needs its token.** It binds `127.0.0.1` and returns 403 to
+  any request whose `Host` is not loopback or whose `Origin` is not exactly the Hub's own
+  `http://` origin. This blocks DNS rebinding, other local ports, and cross-site forms and
+  WebSockets. `/api/*` and `/ws` also return 401 without the `hub.token` bearer token or
+  session cookie, and UI pages refuse to be framed.
+- **Agents cannot approve owner gates.** Through `hub-mcp`, an agent may reject but never
+  approve a gate-override or council-escalation card. Approve those in the Hub UI or with
+  the local `swarm-runner decisions approve`.
 - **The gate override is local-CLI only.** `run --allow-override-reason <reason>` waives
   owner-decision gates for one run and records the reason in `run.db`
   (`cli_override_reason`). It always runs in-process. The HTTP API, `hub-mcp` and agents

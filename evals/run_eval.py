@@ -203,7 +203,7 @@ def _verify_e1(tmp: Path) -> Dict[str, Any]:
     with closing(_create_v2_db(tmp / "e1_card" / "run.db", "RUN")) as conn:
         conn.execute(
             "INSERT INTO decision_cards (id, ord, run_id, kind, title, body, options_json, status) "
-            "VALUES ('d1', 1, 'r1', 'spec_dispute', 'Spec dispute: lockout', ?, '[]', 'pending')",
+            "VALUES ('d1', 1, 'r1', 'council_escalation', 'Spec dispute: lockout', ?, '[]', 'pending')",
             (escalation,),
         )
         conn.commit()
@@ -425,7 +425,8 @@ def _aggregate_metric(
 
 
 def _stop_process_group(proc: subprocess.Popen) -> None:
-    """SIGINT, then SIGTERM, then SIGKILL to the whole process group (agent CLIs included)."""
+    """SIGINT, then SIGTERM, then SIGKILL to the whole process group (agent CLIs included);
+    `taskkill /F /T` of the tree on Windows."""
     for sig, wait in ((signal.SIGINT, GRACEFUL_STOP_TIMEOUT_SECS), (signal.SIGTERM, 5.0), (signal.SIGKILL, 5.0)):
         if proc.poll() is not None:
             return
@@ -433,7 +434,14 @@ def _stop_process_group(proc: subprocess.Popen) -> None:
             if os.name != "nt":
                 os.killpg(proc.pid, sig)
             else:
-                proc.kill()
+                # Windows has no process groups to signal: kill the whole tree.
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
             proc.wait(timeout=wait)
         except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired):
             pass

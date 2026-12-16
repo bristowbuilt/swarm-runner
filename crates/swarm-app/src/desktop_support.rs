@@ -1,8 +1,9 @@
-//! Pure desktop-shell logic (no I/O): attach to a running Hub or embed one, tell GUI launches
+//! Pure desktop-shell logic (no I/O beyond canonicalizing Hub homes): attach to a running Hub or embed one, tell GUI launches
 //! from CLI launches, summarize repos for the tray, and turn Hub state changes into native
 //! notifications without repeats or cold-start spam.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use swarm_core::gates::DecisionStatus;
@@ -10,6 +11,7 @@ use swarm_core::ports::DomainEvent;
 use swarm_core::scheduler::RunState;
 use swarm_store::{HubDecisionEntry, HubRepoEntry, HubRunEntry};
 
+use crate::client::same_hub_home;
 use crate::dto::{HUB_SERVICE, HealthResponse};
 
 pub const DEFAULT_HUB_PORT: u16 = 7742;
@@ -184,14 +186,21 @@ pub fn loopback_base_url(port: u16) -> String {
     format!("http://{LOOPBACK_HOST}:{port}")
 }
 
-/// Attach when a healthy swarm-runner Hub answered on `preferred_port`, else embed one.
-pub fn select_startup_mode(probe: &HealthProbeOutcome, preferred_port: u16) -> StartupDecision {
+/// Attach when a healthy swarm-runner Hub of `expected_hub_home` answered on
+/// `preferred_port`, else embed one (another `--hub-home` owning the port means embed).
+pub fn select_startup_mode(
+    probe: &HealthProbeOutcome,
+    preferred_port: u16,
+    expected_hub_home: &Path,
+) -> StartupDecision {
     let healthy = match probe {
         HealthProbeOutcome::HttpResponse {
             status_code: 200,
             body,
-        } => serde_json::from_str::<HealthResponse>(body)
-            .is_ok_and(|h| h.ok && h.service == EXPECTED_HUB_SERVICE),
+        } => serde_json::from_str::<HealthResponse>(body).is_ok_and(|h| {
+            h.ok && h.service == EXPECTED_HUB_SERVICE
+                && same_hub_home(&h.hub_home, expected_hub_home)
+        }),
         _ => false,
     };
     if healthy && preferred_port != 0 {

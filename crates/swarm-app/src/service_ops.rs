@@ -6,11 +6,12 @@ use std::path::Path;
 use swarm_checks::{JigRegistry, load_effective_config_at_base};
 use swarm_core::ids::{DecisionCardId, RepoId, RunId, TicketId};
 use swarm_core::ports::DomainEvent;
+use swarm_core::scheduler::RunState;
 use swarm_engine::{DecisionResolution, LaunchSpec};
 use swarm_git::{ApplyOutcome, GcReport};
 use swarm_github::PullRequestInfo;
 use swarm_sandbox::ResolvedSandboxBackend;
-use swarm_store::{HubRepoEntry, PrBabysitterRecord};
+use swarm_store::{HubRepoEntry, PrBabysitterRecord, PrBabysitterState};
 
 use crate::dto::{
     BabysitterStepResponse, BabysittersResponse, DecisionsResponse, DeletedResponse,
@@ -75,7 +76,8 @@ impl AppService {
         self.repo(id).await
     }
 
-    /// Forgets a repo (its runs, cards and babysitters cascade); refused while a run is live.
+    /// Forgets a repo (its runs, cards and babysitters cascade); refused while a run is live,
+    /// a completed run is not applied yet, or a PR babysitter is still active.
     pub async fn delete_repo(&self, id: &RepoId) -> Result<DeletedResponse, AppError> {
         self.repo(id).await?;
         let runs = self.engine.list_runs(Some(id)).await?;
@@ -84,6 +86,31 @@ impl AppService {
                 "repo '{id}' has a {} run '{}'; cancel it first",
                 live.state.as_str(),
                 live.id
+            )));
+        }
+        let unapplied = runs
+            .iter()
+            .find(|r| r.state == RunState::Completed && r.applied_at_utc.is_none());
+        if let Some(run) = unapplied {
+            return Err(AppError::Conflict(format!(
+                "repo '{id}' has completed run '{}' that is not applied yet; apply or land it first",
+                run.id
+            )));
+        }
+        let sitters = self.engine.hub().list_pr_babysitters().await?;
+        let active = sitters.iter().find(|b| {
+            b.repo_id == *id
+                && matches!(
+                    b.state,
+                    PrBabysitterState::Watching
+                        | PrBabysitterState::Fixing
+                        | PrBabysitterState::Ready
+                )
+        });
+        if let Some(sitter) = active {
+            return Err(AppError::Conflict(format!(
+                "repo '{id}' has active PR babysitter '{}'; stop it first",
+                sitter.id
             )));
         }
         self.engine.hub().delete_repo(id).await?;
@@ -212,7 +239,7 @@ impl AppService {
         req: PrLandRequest,
     ) -> Result<PullRequestInfo, AppError> {
         let run = self.engine.get_run(run_id).await?;
-        let repo = self.repo(&run.repo_id).await?;
+        let repo = self.github_repo(&run.repo_id).await?;
         let mut summary = pr_summary(&self.engine, run_id).await?;
         let events = self.engine.list_events(run_id, None).await?;
         summary.waived_gates = events
@@ -248,7 +275,7 @@ impl AppService {
         &self,
         req: StartBabysitterRequest,
     ) -> Result<PrBabysitterRecord, AppError> {
-        self.repo(&req.repo_id).await?;
+        self.github_repo(&req.repo_id).await?;
         if req.pr_number == 0 {
             return Err(AppError::InvalidInput("PR number must be >= 1".to_owned()));
         }
@@ -330,6 +357,17 @@ impl AppService {
             .get_repo(id)
             .await?
             .ok_or_else(|| AppError::NotFound(format!("repo '{id}'")))
+    }
+
+    /// The repo, or `Conflict` while its GitHub integration is off.
+    async fn github_repo(&self, id: &RepoId) -> Result<HubRepoEntry, AppError> {
+        let repo = self.repo(id).await?;
+        if !repo.github_enabled {
+            return Err(AppError::Conflict(format!(
+                "GitHub integration is disabled for repo '{id}'; enable it first"
+            )));
+        }
+        Ok(repo)
     }
 
     async fn babysitter_record(&self, id: &str) -> Result<PrBabysitterRecord, AppError> {

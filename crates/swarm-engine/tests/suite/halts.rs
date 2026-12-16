@@ -125,7 +125,9 @@ async fn deleted_spec_escalates_pauses_and_a_dead_run_still_cancels() -> Res<()>
     opts.available_drivers = Some(Vec::new());
     let engine =
         EngineManager::open(opts, Arc::clone(&h.mock) as _, ProjectCheckRegistry::new()).await?;
-    assert!(engine.pause_run(&run).await.is_err(), "the run is not live");
+    // Not live here: the pause lands in the stores, and is a no-op on a paused run.
+    engine.pause_run(&run).await?;
+    assert_eq!(engine.get_run(&run).await?.state, RunState::Paused);
     engine.cancel_run(&run).await?;
     assert_eq!(engine.get_run(&run).await?.state, RunState::Cancelled);
     assert_eq!(engine.snapshot(&run).await?.state, RunState::Cancelled);

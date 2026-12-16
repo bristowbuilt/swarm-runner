@@ -32,6 +32,7 @@ cask "swarm-runner" do
     "~/.swarm-runner",
     "~/Library/Application Support/com.swarmrunner.desktop",
     "~/Library/Caches/com.swarmrunner.desktop",
+    "~/Library/LaunchAgents/com.swarmrunner.hub.plist",
     "~/Library/LaunchAgents/dev.swarm-runner.hub.plist",
     "~/Library/Preferences/com.swarmrunner.desktop.plist",
     "~/Library/Saved Application State/com.swarmrunner.desktop.savedState",

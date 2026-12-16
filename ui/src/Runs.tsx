@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { api } from "./api";
 import { RunDetail } from "./RunDetail";
-import type { DomainEvent, HubRepoEntry, Rigour } from "./types";
-import { Badge, ErrorLine, StateBadge, num, usd, useAction, useLive, when } from "./ui";
+import type { HubRepoEntry, Rigour } from "./types";
+import { Badge, ErrorLine, StateBadge, num, usd, useAction, useLive, when, type LiveBus } from "./ui";
 
 export const RIGOURS: { id: Rigour; name: string; summary: string; gates: string[] }[] = [
   {
@@ -45,18 +45,18 @@ export function Runs(props: {
   repo: HubRepoEntry;
   runId: string | null;
   setRunId: (id: string | null) => void;
-  event: DomainEvent | null;
+  live: LiveBus;
 }) {
-  const { repo, runId, setRunId, event } = props;
+  const { repo, runId, setRunId, live } = props;
   const [launching, setLaunching] = useState(false);
   const [data, error] = useLive(
     () => api.listRuns(repo.id),
     [repo.id],
-    event,
+    live,
     (e) => e.event === "run_state_changed" || e.event === "run_completed" || e.event === "usage_recorded",
   );
 
-  if (runId) return <RunDetail runId={runId} repo={repo} onBack={() => setRunId(null)} event={event} />;
+  if (runId) return <RunDetail runId={runId} repo={repo} onBack={() => setRunId(null)} live={live} />;
 
   const runs = [...(data?.runs ?? [])].sort((a, b) => b.created_at_utc.localeCompare(a.created_at_utc));
   return (
@@ -181,8 +181,8 @@ function LaunchRun(props: { repo: HubRepoEntry; onClose: () => void; onLaunched:
           </ul>
         </div>
         <label>
-          Title
-          <input value={title} onChange={(e) => setTitle(e.target.value)} required />
+          Title (optional)
+          <input value={title} placeholder="From the goal" onChange={(e) => setTitle(e.target.value)} />
         </label>
         <label>
           Goal
@@ -210,7 +210,7 @@ function LaunchRun(props: { repo: HubRepoEntry; onClose: () => void; onLaunched:
           <button type="button" onClick={props.onClose}>
             Cancel
           </button>
-          <button className="primary" disabled={busy || capBad || !title.trim() || !goal.trim()}>
+          <button className="primary" disabled={busy || capBad || !goal.trim()}>
             Launch
           </button>
         </div>

@@ -64,6 +64,9 @@ jobs:
       - name: Enforce v2 anti-bloat and purity limits
         run: python -B scripts/check_v2_limits.py
 
+      - name: Verify eval fixtures and graders
+        run: python -B evals/run_eval.py --verify-fixtures --json
+
       - name: Check formatting (workspace)
         run: cargo fmt --all -- --check
 

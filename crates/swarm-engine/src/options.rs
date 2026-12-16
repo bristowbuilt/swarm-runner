@@ -33,6 +33,9 @@ pub struct EngineOptions {
     /// Program + args agent CLIs launch as their stdio MCP server; `None` is
     /// `<current exe> mcp-bridge`.
     pub mcp_bridge_command: Option<Vec<String>>,
+    /// Resume every unfinished run on open (`true`). Commands that only read or settle state
+    /// open with `false`, so they never start (and then kill) agent turns.
+    pub resume_runs: bool,
 }
 
 impl EngineOptions {
@@ -49,6 +52,7 @@ impl EngineOptions {
             recovery: RecoveryPolicy::default(),
             spec_test_command: None,
             mcp_bridge_command: None,
+            resume_runs: true,
         }
     }
 
@@ -71,11 +75,14 @@ impl EngineOptions {
     }
 }
 
+const PYTHON_TESTS: &str = "if python3 -c \"import pytest\" 2>/dev/null; then exec python3 -m pytest -q; else exec python3 -B -m unittest discover -s . -v; fi";
+
 /// The spec test command implied by the run's jigs (first jig with a known runner).
 pub(crate) fn default_test_command(jig_ids: &[String]) -> Option<Vec<String>> {
     let argv: &[&str] = jig_ids.iter().find_map(|id| match id.as_str() {
         "rust" => Some(&["cargo", "test", "--quiet", "--color", "never"][..]),
-        "python" => Some(&["python3", "-m", "pytest", "-q"][..]),
+        // Same fallback as `packs/jigs/python/check`: pytest when installed, else unittest.
+        "python" => Some(&["sh", "-c", PYTHON_TESTS][..]),
         "typescript" => Some(&["npm", "test", "--silent"][..]),
         _ => None,
     })?;

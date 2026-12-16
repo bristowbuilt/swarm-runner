@@ -1,12 +1,13 @@
 //! The web UI: files of a configured SPA build folder, else the build compiled into the binary
 //! (`index.html` for unknown paths in both), else a small built-in status page. Paths never
-//! escape the build.
+//! escape the build. UI responses forbid framing (clickjacking).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use axum::extract::State;
-use axum::http::header::CONTENT_TYPE;
+use axum::http::HeaderValue;
+use axum::http::header::{CONTENT_SECURITY_POLICY, CONTENT_TYPE, X_FRAME_OPTIONS};
 use axum::http::{Method, StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
 
@@ -37,10 +38,17 @@ pub(crate) async fn serve(State(s): State<Arc<AppService>>, method: Method, uri:
     if method != Method::GET && method != Method::HEAD {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
-    match s.ui_dist_dir.as_deref() {
+    let mut resp = match s.ui_dist_dir.as_deref() {
         Some(dir) if dir.join("index.html").is_file() => serve_file(dir, path).await,
         _ => serve_embedded(embedded::EMBEDDED_UI, path),
-    }
+    };
+    let headers = resp.headers_mut();
+    headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("frame-ancestors 'none'"),
+    );
+    resp
 }
 
 /// From the compiled-in build (`index.html` for unknown paths), or the status page without one.

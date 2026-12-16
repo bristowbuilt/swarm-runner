@@ -1,8 +1,8 @@
 import { useState } from "react";
 import { api } from "./api";
 import { BoardTab, MembersTab, ProofsTab, TicketsTab } from "./RunTabs";
-import type { ApplyResult, DomainEvent, HubRepoEntry, PullRequestInfo, RunState } from "./types";
-import { Badge, ErrorLine, StateBadge, label, num, short, usd, useAction, useLive, when } from "./ui";
+import type { ApplyResult, HubRepoEntry, PullRequestInfo, RunState } from "./types";
+import { Badge, ErrorLine, StateBadge, label, num, short, usd, useAction, useLive, when, type LiveBus } from "./ui";
 
 type SubTab = "tickets" | "board" | "proofs" | "members";
 const SUBTABS: [SubTab, string][] = [
@@ -13,10 +13,10 @@ const SUBTABS: [SubTab, string][] = [
 ];
 const ACTIVE: RunState[] = ["planning", "running", "final_verification", "blind_council"];
 
-export function RunDetail(props: { runId: string; repo: HubRepoEntry; onBack: () => void; event: DomainEvent | null }) {
-  const { runId, repo, event } = props;
+export function RunDetail(props: { runId: string; repo: HubRepoEntry; onBack: () => void; live: LiveBus }) {
+  const { runId, repo, live } = props;
   const [sub, setSub] = useState<SubTab>("tickets");
-  const [data, loadErr, reload] = useLive(() => api.snapshot(runId), [runId], event, (e) => e.run_id === runId);
+  const [data, loadErr, reload] = useLive(() => api.snapshot(runId), [runId], live, (e) => e.run_id === runId);
   const [busy, actErr, act] = useAction();
   const [applied, setApplied] = useState<ApplyResult | null>(null);
   const [pr, setPr] = useState<PullRequestInfo | null>(null);

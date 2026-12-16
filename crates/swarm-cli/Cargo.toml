@@ -21,6 +21,7 @@ swarm-core = { path = "../swarm-core" }
 swarm-checks = { path = "../swarm-checks" }
 swarm-git = { path = "../swarm-git" }
 swarm-store = { path = "../swarm-store" }
+swarm-sandbox = { path = "../swarm-sandbox" }
 tokio = { version = "1.44", features = ["full"] }
 serde = { workspace = true }
 serde_json = { workspace = true }

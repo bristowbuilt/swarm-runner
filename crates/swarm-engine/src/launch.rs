@@ -99,11 +99,14 @@ pub(crate) async fn prepare(
     base_sha: &CommitSha,
     rigour: Rigour,
 ) -> Result<Prepared, EngineError> {
-    let global = shared.opts.global_config_path.clone().or_else(|| {
-        let path = shared.opts.hub_home.join("config.toml");
-        path.exists().then_some(path)
-    });
-    let config = load_effective_config_at_base(global.as_deref(), repo, base_sha).await?;
+    // Always this Hub home's file (missing is fine): never `~/.swarm-runner/config.toml`
+    // behind the back of a `--hub-home` Hub.
+    let global = shared
+        .opts
+        .global_config_path
+        .clone()
+        .unwrap_or_else(|| shared.opts.hub_home.join("config.toml"));
+    let config = load_effective_config_at_base(Some(&global), repo, base_sha).await?;
     let rules = load_rules_at_base(repo, base_sha).await?;
     let jigs = JigRegistry::load_at_base(repo, base_sha, &config.jigs).await?;
     if jigs.jigs().is_empty() {
@@ -129,7 +132,7 @@ pub(crate) async fn prepare(
         )));
     }
     let available = available_drivers(shared).await?;
-    if !configured_models(&config)
+    if !configured_models(&config, &available)
         .iter()
         .any(|m| available.contains(&m.driver))
     {

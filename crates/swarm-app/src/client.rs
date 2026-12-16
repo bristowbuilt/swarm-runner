@@ -1,7 +1,10 @@
 //! `HubHttpClient`: the typed client of a running loopback Hub. Its methods mirror
 //! `AppService`'s, so the CLI and `hub-mcp` can talk to a live Hub instead of opening the
-//! Hub home themselves (which `hub.lock` forbids while a Hub runs).
+//! Hub home themselves (which `hub.lock` forbids while a Hub runs). Requests carry the Hub
+//! token (`<hub_home>/hub.token`) as a bearer header, never follow redirects and time out
+//! after 30s (repair steps and PR landing get longer).
 
+use std::path::Path;
 use std::time::Duration;
 
 use reqwest::Method;
@@ -12,6 +15,7 @@ use swarm_git::{ApplyOutcome, GcReport};
 use swarm_github::PullRequestInfo;
 use swarm_store::{HubRepoEntry, PrBabysitterRecord};
 
+use crate::auth::read_hub_token;
 use crate::dto::{
     BabysitterStepResponse, BabysittersResponse, DecisionsResponse, DeletedResponse,
     DoctorResponse, ErrorBody, GcRequest, HUB_SERVICE, HealthResponse, LaunchRunRequest,
@@ -24,12 +28,26 @@ use crate::http::is_loopback_authority;
 
 /// How long `connect` waits for `GET /health`.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Default per-request timeout.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Requests that may run git pushes, `gh` and a repair agent turn.
+const LONG_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
 /// A client of the Hub at a loopback base URL (`http://127.0.0.1:<port>`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HubHttpClient {
     base: String,
     http: reqwest::Client,
+    token: Option<String>,
+}
+
+impl std::fmt::Debug for HubHttpClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HubHttpClient")
+            .field("base", &self.base)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .finish_non_exhaustive()
+    }
 }
 
 impl HubHttpClient {
@@ -46,22 +64,48 @@ impl HubHttpClient {
         }
         let http = reqwest::Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(PROBE_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
             .build()?;
         Ok(Self {
             base: base.to_owned(),
             http,
+            token: None,
         })
+    }
+
+    /// The same client sending `token` as `Authorization: Bearer`.
+    #[must_use]
+    pub fn with_token(mut self, token: Option<String>) -> Self {
+        self.token = token;
+        self
     }
 
     /// A client of `base_url` when a Hub answers there; `Ok(None)` when nothing does.
     pub async fn connect(base_url: &str) -> Result<Option<Self>, AppError> {
-        let client = Self::new(base_url)?;
+        Self::connect_with_token(base_url, None).await
+    }
+
+    /// [`Self::connect`] with a Hub token.
+    pub async fn connect_with_token(
+        base_url: &str,
+        token: Option<String>,
+    ) -> Result<Option<Self>, AppError> {
+        let client = Self::new(base_url)?.with_token(token);
         Ok(client
             .probe_health(PROBE_TIMEOUT)
             .await
             .ok()
             .map(|_| client))
+    }
+
+    /// [`Self::connect`] with the token the Hub of `hub_home` wrote to `hub.token`.
+    pub async fn connect_for_home(
+        base_url: &str,
+        hub_home: &Path,
+    ) -> Result<Option<Self>, AppError> {
+        Self::connect_with_token(base_url, read_hub_token(hub_home)?).await
     }
 
     pub fn base_url(&self) -> &str {
@@ -93,10 +137,17 @@ impl HubHttpClient {
         query: &[(&str, &str)],
         body: Option<&(impl Serialize + Sync)>,
     ) -> Result<T, AppError> {
+        let long = path.ends_with("/pr-land") || path.ends_with("/step");
         let mut req = self
             .http
             .request(method, format!("{}{path}", self.base))
             .query(query);
+        if long {
+            req = req.timeout(LONG_TIMEOUT);
+        }
+        if let Some(token) = &self.token {
+            req = req.bearer_auth(token);
+        }
         if let Some(body) = body {
             req = req.json(body);
         }
@@ -273,6 +324,30 @@ impl HubHttpClient {
             .into_iter()
             .collect();
         self.get("/api/doctor", &query).await
+    }
+}
+
+/// Whether the `hub_home` a Hub reports on `/health` is `expected` (canonical paths when
+/// both resolve, else the plain strings).
+pub fn same_hub_home(reported: &str, expected: &Path) -> bool {
+    let reported = Path::new(reported);
+    match (
+        std::fs::canonicalize(reported),
+        std::fs::canonicalize(expected),
+    ) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => reported == expected,
+    }
+}
+
+/// Whether a healthy swarm-runner Hub of `hub_home` answers at `base_url`.
+pub async fn hub_serves_home(base_url: &str, hub_home: &Path) -> bool {
+    match HubHttpClient::new(base_url) {
+        Ok(client) => client
+            .probe_health(PROBE_TIMEOUT)
+            .await
+            .is_ok_and(|h| same_hub_home(&h.hub_home, hub_home)),
+        Err(_) => false,
     }
 }
 

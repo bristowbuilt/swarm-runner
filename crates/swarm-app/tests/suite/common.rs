@@ -158,8 +158,27 @@ impl Hub {
         })
     }
 
-    /// `method uri` with an optional JSON body and extra headers.
+    /// `Bearer <hub token>`.
+    pub(crate) fn bearer(&self) -> String {
+        format!("Bearer {}", self.service.hub_token())
+    }
+
+    /// `method uri` with an optional JSON body, extra headers and the Hub token.
     pub(crate) async fn call_with(
+        &self,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+        headers: &[(&str, &str)],
+    ) -> Res<(StatusCode, Value)> {
+        let bearer = self.bearer();
+        let mut all = vec![("authorization", bearer.as_str())];
+        all.extend_from_slice(headers);
+        self.call_anon(method, uri, body, &all).await
+    }
+
+    /// [`Self::call_with`] without the Hub token.
+    pub(crate) async fn call_anon(
         &self,
         method: Method,
         uri: &str,

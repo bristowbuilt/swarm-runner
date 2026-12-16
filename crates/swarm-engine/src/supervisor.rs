@@ -276,20 +276,28 @@ impl RunCtx {
         }))
     }
 
-    /// `<worktree>/.git` and hub secrets (all MCP configs included) are always unreadable,
-    /// except the member's own MCP config; a blind turn also loses the repo, its git dir,
-    /// every run dir of the repo and `run.db`. The policy is the same on every turn of a
-    /// member, so warm workers keyed by it survive.
+    /// `<worktree>/.git`, hub secrets (all MCP configs included), user credentials and every
+    /// other run's workspaces are always unreadable, except the member's own MCP config; a
+    /// blind turn also loses the repo, its git dir, every run dir of the repo and `run.db`.
+    /// The policy changes only when another run's workspace appears, so warm workers keyed
+    /// by it usually survive.
     async fn turn_sandbox(&self, spec: &TurnSpec) -> Result<SandboxPolicy, EngineError> {
         let read_only = spec.read_only();
+        let layout = &self.shared.opts.workspace_root;
+        let keep = [
+            layout.run_dir(&self.repo_id, &self.run_id),
+            layout.blind_export_dir(&self.repo_id, &self.run_id),
+            spec.workspace.clone(),
+        ];
         let mut denied = vec![spec.workspace.join(".git")];
+        denied.extend(crate::context::sibling_workspace_dirs(layout.path(), &keep));
         if spec.blinded {
             let repo = self.repo_path();
             denied.push(repo.to_path_buf());
             if let Some(common) = crate::gitx::git_common_dir(repo).await? {
                 denied.push(common);
             }
-            denied.push(self.shared.opts.workspace_root.repo_dir(&self.repo_id));
+            denied.push(layout.repo_dir(&self.repo_id));
         }
         let mut denied: Vec<String> = denied
             .iter()

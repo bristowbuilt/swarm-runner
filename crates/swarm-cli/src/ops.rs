@@ -75,8 +75,22 @@ pub(crate) async fn wait_for(t: &HubMcpTarget, run_id: &RunId) -> Result<RunStat
     }
 }
 
-/// Runs one Hub command. A launch on an in-process Hub always waits: the run loop lives in
-/// this process.
+/// `{ ok, run_id, state }` once an in-process run settles; plain `result` over HTTP.
+async fn settle(
+    t: &HubMcpTarget,
+    run_id: &RunId,
+    result: impl Serialize,
+    in_process: bool,
+) -> Result<Option<Value>, AppError> {
+    if !in_process {
+        return out(result);
+    }
+    let state = wait_for(t, run_id).await?;
+    out(json!({ "ok": true, "run_id": run_id, "state": state }))
+}
+
+/// Runs one Hub command. A launch, resume, ticket action or decision on an in-process Hub
+/// waits for the run to pause or finish: its run loop lives (and dies) with this process.
 pub(crate) async fn execute(
     t: &HubMcpTarget,
     command: &Command,
@@ -96,7 +110,11 @@ pub(crate) async fn execute(
             out(t.list_runs(repo_opt(repo.as_ref())?.as_ref()).await?)
         }
         Command::Pause { run: id } => out(t.pause_run(&run(id)?).await?),
-        Command::Resume { run: id } => out(t.resume_run(&run(id)?).await?),
+        Command::Resume { run: id } => {
+            let run_id = run(id)?;
+            let done = t.resume_run(&run_id).await?;
+            settle(t, &run_id, done, in_process).await
+        }
         Command::Cancel { run: id } => out(t.cancel_run(&run(id)?).await?),
         Command::Apply { run: id } => out(t.apply_run(&run(id)?).await?),
         Command::Steer {
@@ -111,12 +129,16 @@ pub(crate) async fn execute(
             out(t.steer_run(&run(id)?, req).await?)
         }
         Command::Ticket(TicketCommand::Retry { run: id, ticket }) => {
-            out(t.retry_ticket(&run(id)?, &TicketId::parse(ticket)?).await?)
+            let run_id = run(id)?;
+            let done = t.retry_ticket(&run_id, &TicketId::parse(ticket)?).await?;
+            settle(t, &run_id, done, in_process).await
         }
-        Command::Ticket(TicketCommand::Cancel { run: id, ticket }) => out(t
-            .cancel_ticket(&run(id)?, &TicketId::parse(ticket)?)
-            .await?),
-        Command::Decisions(cmd) => decisions(t, cmd).await,
+        Command::Ticket(TicketCommand::Cancel { run: id, ticket }) => {
+            let run_id = run(id)?;
+            let done = t.cancel_ticket(&run_id, &TicketId::parse(ticket)?).await?;
+            settle(t, &run_id, done, in_process).await
+        }
+        Command::Decisions(cmd) => decisions(t, cmd, in_process).await,
         Command::Gc {
             prune,
             repo,
@@ -152,7 +174,11 @@ pub(crate) async fn execute(
     }
 }
 
-async fn decisions(t: &HubMcpTarget, cmd: &DecisionsCommand) -> Result<Option<Value>, AppError> {
+async fn decisions(
+    t: &HubMcpTarget,
+    cmd: &DecisionsCommand,
+    in_process: bool,
+) -> Result<Option<Value>, AppError> {
     match cmd {
         DecisionsCommand::List { run: id } => {
             let run_id = id.as_deref().map(run).transpose()?;
@@ -173,8 +199,9 @@ async fn decisions(t: &HubMcpTarget, cmd: &DecisionsCommand) -> Result<Option<Va
                 new_max_cost_usd: *max_cost_usd,
                 new_max_turns_per_worker: *max_turns,
             };
-            let card = DecisionCardId::parse(card)?;
-            out(t.resolve_decision(&run(id)?, &card, req).await?)
+            let (run_id, card) = (run(id)?, DecisionCardId::parse(card)?);
+            let done = t.resolve_decision(&run_id, &card, req).await?;
+            settle(t, &run_id, done, in_process).await
         }
         DecisionsCommand::Reject {
             run: id,
@@ -186,8 +213,9 @@ async fn decisions(t: &HubMcpTarget, cmd: &DecisionsCommand) -> Result<Option<Va
                 note: note.clone(),
                 ..ResolveDecisionRequest::default()
             };
-            let card = DecisionCardId::parse(card)?;
-            out(t.resolve_decision(&run(id)?, &card, req).await?)
+            let (run_id, card) = (run(id)?, DecisionCardId::parse(card)?);
+            let done = t.resolve_decision(&run_id, &card, req).await?;
+            settle(t, &run_id, done, in_process).await
         }
     }
 }
