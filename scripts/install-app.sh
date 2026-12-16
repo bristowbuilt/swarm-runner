@@ -189,12 +189,14 @@ rm -rf "$APP_BUNDLE"
 LAUNCH_AGENT_PLIST="${HOME:-}/Library/LaunchAgents/com.swarmrunner.hub.plist"
 LEGACY_LAUNCH_AGENT_PLIST="${HOME:-}/Library/LaunchAgents/dev.swarm-runner.hub.plist"
 INSTALLED_BIN="$INSTALL_DEST/Contents/MacOS/$BINARY_NAME"
+MIGRATED_LEGACY=0
 if [[ "$NO_SERVICE_REFRESH" -eq 0 && -n "${HOME:-}" && -f "$LEGACY_LAUNCH_AGENT_PLIST" ]]; then
   printf '==> Unloading the legacy launchd daemon (%s)...\n' "$LEGACY_LAUNCH_AGENT_PLIST" >&2
   launchctl bootout "gui/$(id -u)" "$LEGACY_LAUNCH_AGENT_PLIST" >/dev/null 2>&1 || true
   rm -f "$LEGACY_LAUNCH_AGENT_PLIST"
+  MIGRATED_LEGACY=1
 fi
-if [[ "$NO_SERVICE_REFRESH" -eq 0 && -n "${HOME:-}" && -f "$LAUNCH_AGENT_PLIST" ]]; then
+if [[ "$NO_SERVICE_REFRESH" -eq 0 && -n "${HOME:-}" && ( -f "$LAUNCH_AGENT_PLIST" || "$MIGRATED_LEGACY" -eq 1 ) ]]; then
   printf '==> Refreshing existing launchd daemon (%s)...\n' "$LAUNCH_AGENT_PLIST" >&2
   if ! "$INSTALLED_BIN" service install >&2; then
     "$INSTALLED_BIN" service restart >&2 || printf 'warning: could not refresh launchd daemon; continuing.\n' >&2
