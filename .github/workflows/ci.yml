@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - v2
   pull_request:
 
 concurrency:
@@ -21,17 +22,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: Windows
-            platform: windows-latest
           - label: macOS
             platform: macos-latest
+          - label: Linux
+            platform: ubuntu-latest
+          - label: Windows
+            platform: windows-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
-
-      - name: Verify Node.js is available for UI syntax checks
-        run: node --version
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -40,30 +40,16 @@ jobs:
 
       - name: Cache Cargo artifacts
         uses: swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            .
-            desktop
 
-      - name: Check formatting (root)
-        run: cargo fmt --check
+      - name: Enforce v2 anti-bloat and purity limits
+        run: python3 scripts/check_v2_limits.py
 
-      - name: Check formatting (desktop)
-        run: cargo fmt --manifest-path desktop/Cargo.toml --check
+      - name: Check formatting (workspace)
+        run: cargo fmt --all -- --check
 
-      # Every test target runs on both OSes. A suite that truly needs Unix opens with
-      # `#![cfg(unix)]` and compiles to an empty binary on Windows.
-      # ponytail: tests/it, integration_supervisor and pdd_universal_harnesses are gated that
-      # way because they fake agent CLIs with `#!/bin/sh` scripts; a cross-platform fake-agent
-      # binary would let them run here too.
-      - name: Clippy (root)
-        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Test (root)
-        run: cargo test
-
-      - name: Clippy (desktop)
-        run: cargo clippy --manifest-path desktop/Cargo.toml --all-targets -- -D warnings
-
-      - name: Test (desktop)
-        run: cargo test --manifest-path desktop/Cargo.toml
+      - name: Test (workspace)
+        run: cargo test --workspace
+      # desktop/ CI re-enables in M3 when desktop/ links swarm-app.

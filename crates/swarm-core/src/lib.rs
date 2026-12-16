@@ -1,0 +1,19 @@
+//! Pure domain model, workflow state machine, verification gates, and blind
+//! council logic for `swarm-runner` v2.
+//!
+//! This crate intentionally contains zero I/O, networking, process spawning,
+//! or async runtime dependencies.
+
+pub mod council;
+pub mod error;
+pub mod gates;
+pub mod ids;
+pub mod paths;
+pub mod ports;
+pub mod scheduler;
+mod scheduler_final;
+mod scheduler_tickets;
+mod scheduler_types;
+pub mod spec;
+pub mod ticket;
+pub mod types;

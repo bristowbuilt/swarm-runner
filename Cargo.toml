@@ -1,39 +1,20 @@
-[package]
-name = "swarm-runner"
-version = "0.2.2"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["desktop"]
+
+[workspace.package]
+version = "2.0.0-alpha.1"
 edition = "2024"
 rust-version = "1.85"
-description = "Standalone swarm runtime: a team of AI coding agents on a shared message board, with first-class Proof-Driven Development (PDD) and composable Roles/Profiles/Jigs."
 license = "MIT"
 repository = "https://github.com/bristowbuilt/swarm-runner"
 
-[[bin]]
-name = "swarm-runner"
-path = "src/main.rs"
-
-[dependencies]
-axum = { version = "0.8", features = ["ws", "json"] }
-chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4.5", features = ["derive"] }
-ignore = "0.4"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-rusqlite = { version = "0.34", features = ["bundled"] }
+[workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
-tokio = { version = "1.44", features = ["full"] }
-toml = "0.8"
-tower = { version = "0.5", features = ["util"] }
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-uuid = { version = "1.16", features = ["v4"] }
-
-[dev-dependencies]
 proptest = "1.6"
-tempfile = "3.19"
-
-[target.'cfg(windows)'.dependencies]
-win32job = "2.1"
 
 [profile.dev]
 debug = "line-tables-only"
@@ -41,7 +22,7 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
-[lints.rust]
+[workspace.lints.rust]
 missing_debug_implementations = "warn"
 redundant_imports = "deny"
 redundant_lifetimes = "deny"
@@ -50,7 +31,7 @@ unreachable_pub = "warn"
 unsafe_code = "forbid"
 unused_lifetimes = "deny"
 
-[lints.clippy]
+[workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
