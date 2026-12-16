@@ -212,6 +212,25 @@ async fn worktree_git_pointer_and_runtime_scratch_are_unwritable() -> R {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
+async fn pty_allocation_works_but_outside_writes_stay_blocked() -> R {
+    let s = Scene::new()?;
+    for read_only in [false, true] {
+        let p = s.policy(read_only)?;
+        let pty = sh(&p, &s.wt, "script -q /dev/null sh -c 'printf PTY_OK'").await?;
+        assert!(pty.status.success(), "read_only={read_only}: {pty:?}");
+        assert!(
+            String::from_utf8_lossy(&pty.stdout).contains("PTY_OK"),
+            "read_only={read_only}: {pty:?}"
+        );
+        let bad = sh(&p, &s.wt, "printf x > ../outside/pty-escape.txt").await?;
+        assert!(!bad.status.success(), "outside write succeeded: {bad:?}");
+    }
+    assert!(!s.base.join("outside/pty-escape.txt").exists());
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
 async fn profile_is_removed_on_drop_and_profiles_dir_is_sandbox_proof() -> R {
     let s = Scene::new()?;
     let p = s.policy(false)?;

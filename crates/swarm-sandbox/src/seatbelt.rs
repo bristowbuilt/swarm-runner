@@ -12,17 +12,20 @@ use crate::policy::{
     with_canonical, worktree,
 };
 
-const DEV_LITERALS: [&str; 5] = [
+const DEV_LITERALS: [&str; 6] = [
     "/dev/null",
+    "/dev/ptmx",
     "/dev/tty",
     "/dev/zero",
     "/dev/urandom",
     "/dev/dtracehelper",
 ];
+/// PTY device nodes (`script`, `expect`, interactive CLIs) allocated through `/dev/ptmx`.
+const DEV_REGEXES: [&str; 2] = [r"^/dev/ttys[0-9]+$", r"^/dev/pty[a-z0-9]+$"];
 const TEMP_ROOTS: [&str; 4] = ["/dev/fd", "/tmp", "/private/tmp", "/private/var/folders"];
 
 /// Renders an SBPL profile: `(allow default)` with every file write denied except the device
-/// nodes, temp roots (`/tmp`, `/private/tmp`, `/private/var/folders`, `$TMPDIR`), the
+/// nodes (including the PTY nodes `/dev/ptmx`, `/dev/ttys*` and `/dev/pty*`), temp roots (`/tmp`, `/private/tmp`, `/private/var/folders`, `$TMPDIR`), the
 /// `writable_session_dirs` and, unless `read_only`, the worktree and cache roots. Login-`PATH`
 /// dirs inside caches, `<worktree>/.git` (file or directory), the hub's runtime scratch root and
 /// the profile directory itself stay unwritable. Each `denied_read_paths` entry gets trailing
@@ -42,6 +45,7 @@ pub fn render_seatbelt_profile(
     let sessions = session_dirs(policy)?;
 
     let mut allow: Vec<String> = DEV_LITERALS.iter().map(|p| literal(p)).collect();
+    allow.extend(DEV_REGEXES.iter().map(|p| format!("(regex #\"{p}\")")));
     allow.extend(TEMP_ROOTS.iter().map(|p| subpath(Path::new(p))));
     if let Some(tmp) = std::env::var("TMPDIR").ok().filter(|t| !t.is_empty())
         && let Ok(tmp) = check_path("TMPDIR", &tmp)

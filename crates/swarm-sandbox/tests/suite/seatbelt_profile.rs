@@ -24,6 +24,9 @@ fn writable_profile_denies_writes_except_devices_temp_worktree_and_caches() -> R
         r#"(literal "/dev/null")"#,
         r#"(literal "/dev/tty")"#,
         r#"(literal "/dev/urandom")"#,
+        r#"(literal "/dev/ptmx")"#,
+        r#"(regex #"^/dev/ttys[0-9]+$")"#,
+        r#"(regex #"^/dev/pty[a-z0-9]+$")"#,
         r#"(subpath "/dev/fd")"#,
         r#"(subpath "/tmp")"#,
         r#"(subpath "/private/tmp")"#,
@@ -51,6 +54,13 @@ fn read_only_profile_omits_worktree_and_cache_write_rules() -> R {
     assert!(!out.contains(".cargo"), "{out}");
     assert!(!out.contains("extra-cache"), "{out}");
     assert!(out.contains(r#"(literal "/dev/null")"#) && out.contains(r#"(subpath "/tmp")"#));
+    for pty in [
+        r#"(literal "/dev/ptmx")"#,
+        r#"(regex #"^/dev/ttys[0-9]+$")"#,
+        r#"(regex #"^/dev/pty[a-z0-9]+$")"#,
+    ] {
+        assert!(out.contains(pty), "read-only missing {pty} in\n{out}");
+    }
     // A read-only judge may omit the worktree entirely.
     render_seatbelt_profile(&policy(SandboxMode::Enforced, "", true), &[])?;
     Ok(())
