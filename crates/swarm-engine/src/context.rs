@@ -141,8 +141,8 @@ impl RunCtx {
         Arc::clone(lock(&self.member_locks).entry(member.clone()).or_default())
     }
 
-    /// The sandbox every check subprocess runs under (hub secrets are listed even when the
-    /// sandbox is off, so the policy is the same either way).
+    /// The sandbox every check subprocess runs under (hub secrets and sibling workspaces are
+    /// listed even when the sandbox is off, so the policy is the same either way).
     pub(crate) fn check_sandbox(&self, worktree: &Path) -> SandboxPolicy {
         let worktree = worktree.to_string_lossy().into_owned();
         let mode = self.config.sandbox_mode;
@@ -153,11 +153,25 @@ impl RunCtx {
                 SandboxMode::Off => Vec::new(),
                 SandboxMode::Enforced => self.config.extra_writable_caches.clone(),
             },
-            denied_read_paths: self.hub_secret_paths(),
+            denied_read_paths: self.check_denied_paths(),
             allowed_read_paths: Vec::new(),
             writable_session_dirs: Vec::new(),
             ..SandboxPolicy::off(worktree)
         }
+    }
+
+    /// Hub secrets plus every workspace that is not this run's (its run dir and blind
+    /// export): a check never reads another run's, repo's or repair's worktree.
+    fn check_denied_paths(&self) -> Vec<String> {
+        let layout = &self.shared.opts.workspace_root;
+        let keep = [
+            layout.run_dir(&self.repo_id, &self.run_id),
+            layout.blind_export_dir(&self.repo_id, &self.run_id),
+        ];
+        let keep: Vec<&Path> = keep.iter().map(PathBuf::as_path).collect();
+        let mut denied = swarm_sandbox::sibling_workspace_dirs(layout.path(), &keep);
+        denied.extend(self.hub_secret_paths());
+        denied
     }
 
     /// Hub files and user credentials no agent or check may read: `run.db` and `hub.db` hold
@@ -284,27 +298,6 @@ impl RunCtx {
 /// See [`RunCtx::hub_secret_paths`].
 pub(crate) fn hub_secret_paths(home: &Path) -> Vec<String> {
     swarm_sandbox::default_denied_read_paths(Some(home))
-}
-
-/// Every existing entry under the workspaces `root` except the chains leading to `keep`
-/// (this run's dirs): other runs' and repos' worktrees stay unreadable to a member.
-pub(crate) fn sibling_workspace_dirs(root: &Path, keep: &[PathBuf]) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return out;
-    };
-    for path in entries.flatten().map(|e| e.path()) {
-        if keep.contains(&path) {
-            continue;
-        }
-        if keep.iter().any(|k| k.starts_with(&path)) {
-            out.extend(sibling_workspace_dirs(&path, keep));
-        } else {
-            out.push(path);
-        }
-    }
-    out.sort();
-    out
 }
 
 /// The member name hub-run checks are recorded under.

@@ -5,7 +5,8 @@
 //! before returning. In-process, only commands that drive a run (`resume`, `decisions
 //! approve|reject`, `ticket`, `hub-mcp`) resume unfinished runs, and they wait for them to
 //! settle; everything else never starts an agent turn. An explicit `--hub-url` that does not
-//! answer is an error, never a silent fallback. `hub`,
+//! answer, or serves another Hub home, is an error, never a silent fallback; `hub.token` is
+//! only sent to a Hub whose `/health` reports this Hub home. `hub`,
 //! `mcp-bridge`, `check`, `eval`, `service` and `run --allow-override-reason` always run in
 //! this process: the gate override never crosses HTTP.
 #![forbid(unsafe_code)]
@@ -128,7 +129,9 @@ impl Conn {
             }
             if g.hub_url.is_some() {
                 return Err(AppError::Unavailable(format!(
-                    "no swarm-runner Hub answers at {url}"
+                    "no swarm-runner Hub for {} answers at {url} (none answers, or it serves \
+                     another Hub home)",
+                    home.display()
                 )));
             }
         }

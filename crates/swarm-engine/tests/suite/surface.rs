@@ -58,6 +58,10 @@ async fn warm_member_keeps_token_and_policy_and_prose_gets_one_retry() -> Res<()
     let mut checks = ProjectCheckRegistry::new();
     checks.register(Arc::new(spy))?;
     let h = Harness::with_checks(true, script, checks).await?;
+    // Another repair's worktree: checks and turns of this run must not read it.
+    let sibling = h.home.join("workspaces").join("pr-babysit").join("other");
+    std::fs::create_dir_all(&sibling)?;
+    let hidden = |denied: &[String]| denied.iter().any(|d| sibling.starts_with(d));
     let run = h
         .engine
         .launch_run(spec(
@@ -124,6 +128,16 @@ async fn warm_member_keeps_token_and_policy_and_prose_gets_one_retry() -> Res<()
         .clone();
     let mcp = mcp.to_string_lossy().into_owned();
     assert!(!checked.is_empty() && checked.iter().all(|d| d.contains(&mcp)));
+    assert!(checked.iter().all(|d| hidden(d)), "{checked:?}");
+    assert!(hidden(&policy.denied_read_paths));
+    let own_run = run.as_str();
+    assert!(
+        checked
+            .iter()
+            .flatten()
+            .all(|d| !d.contains(own_run) || d.contains("mcp")),
+        "own run dir denied to checks: {checked:?}"
+    );
     h.engine.shutdown().await;
     Ok(())
 }

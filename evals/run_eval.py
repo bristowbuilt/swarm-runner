@@ -427,7 +427,9 @@ def _aggregate_metric(
 def _stop_process_group(proc: subprocess.Popen) -> None:
     """SIGINT, then SIGTERM, then SIGKILL to the whole process group (agent CLIs included);
     `taskkill /F /T` of the tree on Windows."""
-    for sig, wait in ((signal.SIGINT, GRACEFUL_STOP_TIMEOUT_SECS), (signal.SIGTERM, 5.0), (signal.SIGKILL, 5.0)):
+    # Windows has no `signal.SIGKILL`; its branch below ignores `sig` anyway.
+    kill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    for sig, wait in ((signal.SIGINT, GRACEFUL_STOP_TIMEOUT_SECS), (signal.SIGTERM, 5.0), (kill, 5.0)):
         if proc.poll() is not None:
             return
         try:

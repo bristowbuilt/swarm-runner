@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
@@ -289,8 +289,10 @@ impl RunCtx {
             layout.blind_export_dir(&self.repo_id, &self.run_id),
             spec.workspace.clone(),
         ];
+        let keep: Vec<&Path> = keep.iter().map(PathBuf::as_path).collect();
         let mut denied = vec![spec.workspace.join(".git")];
-        denied.extend(crate::context::sibling_workspace_dirs(layout.path(), &keep));
+        let siblings = swarm_sandbox::sibling_workspace_dirs(layout.path(), &keep);
+        denied.extend(siblings.into_iter().map(PathBuf::from));
         if spec.blinded {
             let repo = self.repo_path();
             denied.push(repo.to_path_buf());

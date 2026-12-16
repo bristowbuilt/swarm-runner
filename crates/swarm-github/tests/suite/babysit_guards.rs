@@ -97,6 +97,13 @@ async fn repair_touching_ci_config_is_refused_and_secrets_are_unreadable() -> Te
     }));
     let svc = service(&fx, &mock, &exec);
     let id = svc.start_watching(&fx.repo_id, None, 21, 2).await?.id;
+    let sibling = fx
+        .tmp
+        .path()
+        .join("ws")
+        .join("pr-babysit")
+        .join("other-pr-1");
+    std::fs::create_dir_all(&sibling)?;
 
     assert!(svc.step_once(&id).await?.is_fix());
     let rec = fx.hub.get_pr_babysitter(&id).await?.ok_or("missing")?;
@@ -113,6 +120,11 @@ async fn repair_touching_ci_config_is_refused_and_secrets_are_unreadable() -> Te
     let has = |p: &Path| denied.iter().any(|d| Path::new(d) == p);
     let wt = Path::new(&req.workspace_path);
     assert!(has(&wt.join(".git")), "{denied:?}");
+    assert!(
+        has(&sibling),
+        "sibling repair worktree readable: {denied:?}"
+    );
+    assert!(!denied.iter().any(|d| wt.starts_with(d)), "{denied:?}");
     for secret in ["runs", "mcp", "hub.db"] {
         assert!(has(&fx.tmp.path().join(secret)), "{secret}: {denied:?}");
     }

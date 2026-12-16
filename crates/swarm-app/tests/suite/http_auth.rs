@@ -4,8 +4,9 @@
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use serde_json::json;
-use swarm_app::{bind_loopback, read_hub_token, serve_loopback};
+use swarm_app::{HubHttpClient, bind_loopback, read_hub_token, serve_loopback};
 use swarm_core::scheduler::RunState;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tower::ServiceExt as _;
 
@@ -50,6 +51,12 @@ async fn api_and_socket_need_the_hub_token_and_auth_sets_a_strict_cookie() -> Re
     let resp = h.router.clone().oneshot(req).await?;
     assert_eq!(resp.status(), StatusCode::FOUND);
     assert_eq!(resp.headers().get("location").ok_or("no location")?, "/");
+    assert_eq!(
+        resp.headers()
+            .get("cache-control")
+            .ok_or("no cache-control")?,
+        "no-store"
+    );
     let cookie = resp
         .headers()
         .get("set-cookie")
@@ -95,6 +102,43 @@ async fn api_and_socket_need_the_hub_token_and_auth_sets_a_strict_cookie() -> Re
         read_hub_token(&h.home)?.is_none(),
         "shutdown removes hub.token"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listener_serving_another_hub_home_never_gets_the_token() -> Res<()> {
+    let h = Hub::new().await?;
+    assert!(read_hub_token(&h.home)?.is_some());
+    let foreign = tempfile::tempdir()?;
+    let health = json!({ "ok": true, "service": "swarm-runner-hub", "version": "0",
+        "hub_home": foreign.path().to_string_lossy(), "active_runs": 0 })
+    .to_string();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+    let seen = std::sync::Arc::new(tokio::sync::Mutex::new(String::new()));
+    let log = std::sync::Arc::clone(&seen);
+    let server = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            log.lock()
+                .await
+                .push_str(&String::from_utf8_lossy(buf.get(..n).unwrap_or_default()));
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                 connection: close\r\n\r\n{health}",
+                health.len()
+            );
+            let _ = sock.write_all(reply.as_bytes()).await;
+        }
+    });
+    let client = HubHttpClient::connect_for_home(&url, &h.home).await?;
+    server.abort();
+    assert!(client.is_none(), "attached to a foreign Hub home");
+    let seen = seen.lock().await.to_ascii_lowercase();
+    assert!(seen.contains("get /health"), "{seen}");
+    assert!(!seen.contains("authorization"), "token leaked: {seen}");
+    h.shutdown().await;
     Ok(())
 }
 

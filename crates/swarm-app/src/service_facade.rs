@@ -248,7 +248,9 @@ impl Drop for AppService {
     }
 }
 
-/// Every [`BABYSIT_TICK`], one step of each `Watching` PR babysitter, until shutdown.
+/// Every [`BABYSIT_TICK`], one step of each `Watching` or `Fixing` PR babysitter, until
+/// shutdown (`step_once` waits out a recently updated `Fixing` one, so a repair left by a
+/// crash resumes without duplicating a live one).
 async fn tick_babysitters(
     hub: HubStore,
     babysitter: PrBabysitterService,
@@ -260,9 +262,12 @@ async fn tick_babysitters(
             () = tokio::time::sleep(BABYSIT_TICK) => {}
         }
         let watching = match hub.list_pr_babysitters().await {
-            Ok(all) => all
-                .into_iter()
-                .filter(|rec| rec.state == PrBabysitterState::Watching),
+            Ok(all) => all.into_iter().filter(|rec| {
+                matches!(
+                    rec.state,
+                    PrBabysitterState::Watching | PrBabysitterState::Fixing
+                )
+            }),
             Err(err) => {
                 tracing::warn!(%err, "cannot list PR babysitters");
                 continue;

@@ -10,8 +10,8 @@ use std::sync::Arc;
 use axum::Json;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::{Query, Request, State};
-use axum::http::header::{AUTHORIZATION, COOKIE, LOCATION, SET_COOKIE};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, COOKIE, LOCATION, SET_COOKIE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::Deserialize;
@@ -21,6 +21,8 @@ use crate::error::AppError;
 use crate::service_facade::AppService;
 
 const TOKEN_FILE: &str = "hub.token";
+/// Fixed temp name so the sandbox read-deny list (`HUB_SECRETS`) can name it.
+const TOKEN_TMP_FILE: &str = "hub.token.tmp";
 const COOKIE_NAME: &str = "swarm_hub_token";
 
 /// `<hub_home>/hub.token`.
@@ -52,9 +54,13 @@ pub(crate) fn generate_token() -> Result<String, AppError> {
 pub(crate) fn write_hub_token(hub_home: &Path, token: &str) -> Result<(), AppError> {
     use std::io::Write as _;
     std::fs::create_dir_all(hub_home)?;
-    let tmp = hub_home.join(format!("{TOKEN_FILE}.tmp-{}", std::process::id()));
+    let tmp = hub_home.join(TOKEN_TMP_FILE);
+    match std::fs::remove_file(&tmp) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+        _ => {}
+    }
     let mut open = std::fs::OpenOptions::new();
-    open.write(true).create(true).truncate(true);
+    open.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -160,12 +166,19 @@ pub(crate) struct AuthRequest {
     token: String,
 }
 
+/// Marks an `/auth` response uncacheable: it carries the session cookie.
+fn no_store(mut resp: Response) -> Response {
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
 /// `GET /auth?token=`: sets the session cookie and redirects to the UI.
 pub(crate) async fn auth_get(
     State(s): State<Arc<AppService>>,
     query: Result<Query<AuthRequest>, QueryRejection>,
 ) -> Response {
-    match query {
+    no_store(match query {
         Ok(Query(q)) if ct_eq(q.token.trim().as_bytes(), s.hub_token().as_bytes()) => (
             StatusCode::FOUND,
             [
@@ -175,7 +188,7 @@ pub(crate) async fn auth_get(
         )
             .into_response(),
         _ => unauthorized(),
-    }
+    })
 }
 
 /// `POST /auth` with `{ "token" }`: sets the session cookie.
@@ -184,10 +197,10 @@ pub(crate) async fn auth_post(
     Json(req): Json<AuthRequest>,
 ) -> Response {
     if !ct_eq(req.token.trim().as_bytes(), s.hub_token().as_bytes()) {
-        return unauthorized();
+        return no_store(unauthorized());
     }
     let cookie = [(SET_COOKIE, session_cookie(s.hub_token()))];
-    (cookie, Json(OkResponse { ok: true })).into_response()
+    no_store((cookie, Json(OkResponse { ok: true })).into_response())
 }
 
 #[cfg(test)]

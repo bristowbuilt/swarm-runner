@@ -2,7 +2,7 @@
 //! `launchd` service, a direct jig check and the eval harness.
 
 use std::collections::BTreeSet;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, IsTerminal as _};
 use std::path::Path;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -10,13 +10,16 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use swarm_app::desktop_support::loopback_base_url;
-use swarm_app::{AppError, AppService, bind_loopback, hub_serves_home, launchd, serve_loopback};
+use swarm_app::{
+    AppError, AppService, bind_loopback, hub_serves_home, hub_token_path, launchd, serve_loopback,
+};
 use swarm_checks::{
     BuildJobLimiter, CheckCache, CheckContext, CheckRunner, JigRegistry, ProjectCheckRegistry,
     default_max_build_jobs, load_effective_config_at_base,
 };
 use swarm_core::ports::CheckStatus;
 use swarm_core::types::{SandboxMode, SandboxPolicy};
+use swarm_engine::EngineOptions;
 
 use crate::args::{CheckMode, Global, RunArgs, ServiceCommand};
 use crate::ops::{launch_request, out, wait_for};
@@ -27,11 +30,26 @@ const UI_DIST_ENV: &str = "SWARM_UI_DIST_DIR";
 
 /// Serves the Hub on `127.0.0.1:<port>` until Ctrl-C or `SIGTERM`, then shuts it down
 /// cleanly. When this Hub home is already served on `port` (its lock is held or the port is
-/// taken), it says so and exits 0, so `launchd`'s `KeepAlive` never crash-loops.
+/// taken), it says so and exits 0, so `launchd`'s `KeepAlive` never crash-loops. The port is
+/// bound before the Hub home opens, so a clash never resumes (and then aborts) live runs. The
+/// token's sign-in URL is printed only to a terminal, never to a redirected log (`hub.log`).
 pub(crate) async fn hub(g: &Global, port: u16) -> Result<Option<Value>, AppError> {
     let ui = std::env::var_os(UI_DIST_ENV).map(Into::into);
     let opts = engine_options(g)?;
     let home = opts.hub_home.clone();
+    if already_serving(port, &home).await {
+        return Ok(None);
+    }
+    let listener = match bind_loopback(port).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            let in_use = matches!(&err, AppError::Io(e) if e.kind() == ErrorKind::AddrInUse);
+            if in_use && already_serving(port, &home).await {
+                return Ok(None);
+            }
+            return Err(err);
+        }
+    };
     let service = match AppService::open_live(opts).await {
         Ok(service) => service,
         Err(err) if err.class().1 == "conflict" && already_serving(port, &home).await => {
@@ -40,20 +58,16 @@ pub(crate) async fn hub(g: &Global, port: u16) -> Result<Option<Value>, AppError
         Err(err) => return Err(err),
     };
     let service = Arc::new(service.with_ui_dist_dir(ui));
-    let listener = match bind_loopback(port).await {
-        Ok(listener) => listener,
-        Err(err) => {
-            service.shutdown().await;
-            let in_use = matches!(&err, AppError::Io(e) if e.kind() == ErrorKind::AddrInUse);
-            if in_use && already_serving(port, &home).await {
-                return Ok(None);
-            }
-            return Err(err);
-        }
-    };
     let base = loopback_base_url(listener.local_addr()?.port());
-    eprintln!("swarm-runner Hub listening on {base}");
-    eprintln!("open the web UI: {base}/auth?token={}", service.hub_token());
+    if std::io::stderr().is_terminal() {
+        eprintln!("swarm-runner Hub listening on {base}");
+        eprintln!("open the web UI: {base}/auth?token={}", service.hub_token());
+    } else {
+        eprintln!(
+            "swarm-runner Hub listening on {base} (token saved in {})",
+            hub_token_path(&home).display()
+        );
+    }
     let served = tokio::select! {
         served = serve_loopback(Arc::clone(&service), listener) => served,
         signal = shutdown_signal() => signal,
@@ -162,7 +176,7 @@ pub(crate) async fn check(
             SandboxMode::Enforced => config.extra_writable_caches.clone(),
             SandboxMode::Off => Vec::new(),
         },
-        denied_read_paths: swarm_sandbox::default_denied_read_paths(Some(&opts.hub_home)),
+        denied_read_paths: check_denied_paths(&opts, &repo),
         ..SandboxPolicy::off(repo.to_string_lossy())
     };
     let ctx = CheckContext {
@@ -191,6 +205,16 @@ pub(crate) async fn check(
         )));
     }
     out(outcome)
+}
+
+/// Hub secrets plus every Hub workspace except `repo` itself (when it lives there).
+fn check_denied_paths(opts: &EngineOptions, repo: &Path) -> Vec<String> {
+    let workspaces = opts.workspace_root.path();
+    let mut denied = swarm_sandbox::sibling_workspace_dirs(workspaces, &[repo]);
+    denied.extend(swarm_sandbox::default_denied_read_paths(Some(
+        &opts.hub_home,
+    )));
+    denied
 }
 
 /// `python3 -B evals/run_eval.py <args>` with stdin closed.

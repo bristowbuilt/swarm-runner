@@ -135,6 +135,11 @@ impl PrBabysitterService {
         let path = wt.to_string_lossy().into_owned();
         let agent = &self.agent;
         let mut denied = vec![wt.join(".git").to_string_lossy().into_owned()];
+        // Other repairs' and runs' worktrees stay unreadable.
+        denied.extend(swarm_sandbox::sibling_workspace_dirs(
+            self.workspaces.path(),
+            &[wt],
+        ));
         denied.extend(swarm_sandbox::default_denied_read_paths(Some(
             &agent.hub_home,
         )));

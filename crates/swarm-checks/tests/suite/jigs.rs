@@ -58,6 +58,9 @@ fn markers_select_jigs() {
     // A bare `.py` tree (no packaging marker) is still Python.
     let bare = ["README.md", "src/buggy_counter.py"].map(str::to_owned);
     assert_eq!(detect_jigs(&bare), ["python"]);
+    // Python helper scripts in a Rust repo do not add the Python jig.
+    let rust = ["Cargo.toml", "scripts/check_v2_limits.py"].map(str::to_owned);
+    assert_eq!(detect_jigs(&rust), ["rust"]);
 }
 
 #[tokio::test]

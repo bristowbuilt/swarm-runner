@@ -128,15 +128,18 @@ const USER_SECRETS: [&str; 10] = [
     ".pypirc",
 ];
 /// Hub-home entries no agent or check may read: run stores, MCP configs, `hub.db` (every
-/// member token), the Hub bearer token, its lock and stored secrets.
-const HUB_SECRETS: [&str; 8] = [
+/// member token), the Hub bearer token (and its temp file), its lock, stored secrets and
+/// `hub.log` (older Hubs printed the token's auth URL there).
+const HUB_SECRETS: [&str; 10] = [
     "runs",
     "mcp",
     "hub.db",
     "hub.db-wal",
     "hub.db-shm",
     "hub.token",
+    "hub.token.tmp",
     "hub.lock",
+    "hub.log",
     "secrets.json",
 ];
 
@@ -153,4 +156,72 @@ pub fn default_denied_read_paths(hub_home: Option<&Path>) -> Vec<String> {
     user.chain(hub)
         .map(|p| p.to_string_lossy().into_owned())
         .collect()
+}
+
+/// Every existing entry under `workspaces_root` except the chains leading to `keep_paths`:
+/// other runs', repos' and repairs' worktrees stay unreadable to an agent or check. Paths are
+/// compared canonically (so `/tmp` and `/private/tmp` match) but returned as listed. A missing
+/// root yields nothing.
+pub fn sibling_workspace_dirs(workspaces_root: &Path, keep_paths: &[&Path]) -> Vec<String> {
+    let keep: Vec<PathBuf> = keep_paths.iter().map(|p| real(p)).collect();
+    let mut out = Vec::new();
+    collect_siblings(workspaces_root, &keep, &mut out);
+    out.sort();
+    out.into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect()
+}
+
+fn real(path: &Path) -> PathBuf {
+    canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn collect_siblings(dir: &Path, keep: &[PathBuf], out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for path in entries.flatten().map(|e| e.path()) {
+        let canon = real(&path);
+        if keep.contains(&canon) {
+            continue;
+        }
+        if keep.iter().any(|k| k.starts_with(&canon)) {
+            collect_siblings(&path, keep, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sibling_workspace_dirs;
+
+    #[test]
+    fn siblings_skip_kept_chains_and_missing_roots() -> Result<(), std::io::Error> {
+        let root = tempfile::tempdir()?;
+        let r = root.path();
+        for dir in [
+            "repo/run-a/root",
+            "repo/run-b",
+            "other",
+            "pr-babysit/x",
+            "pr-babysit/y",
+        ] {
+            std::fs::create_dir_all(r.join(dir))?;
+        }
+        let keep = [r.join("repo/run-a"), r.join("pr-babysit/x")];
+        let keep: Vec<&std::path::Path> = keep.iter().map(std::path::PathBuf::as_path).collect();
+        let got = sibling_workspace_dirs(r, &keep);
+        let want: Vec<String> = ["other", "pr-babysit/y", "repo/run-b"]
+            .iter()
+            .map(|d| r.join(d).to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(got, want);
+        assert_eq!(
+            sibling_workspace_dirs(&r.join("missing"), &keep),
+            Vec::<String>::new()
+        );
+        Ok(())
+    }
 }

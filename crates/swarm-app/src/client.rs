@@ -100,12 +100,20 @@ impl HubHttpClient {
             .map(|_| client))
     }
 
-    /// [`Self::connect`] with the token the Hub of `hub_home` wrote to `hub.token`.
+    /// A client of the Hub of `hub_home` at `base_url`, carrying its `hub.token`. `Ok(None)`
+    /// when no healthy Hub answers or it serves another Hub home: the token is read and sent
+    /// only after `/health` (which needs none) reports this `hub_home`.
     pub async fn connect_for_home(
         base_url: &str,
         hub_home: &Path,
     ) -> Result<Option<Self>, AppError> {
-        Self::connect_with_token(base_url, read_hub_token(hub_home)?).await
+        let client = Self::new(base_url)?;
+        match client.probe_health(PROBE_TIMEOUT).await {
+            Ok(health) if same_hub_home(&health.hub_home, hub_home) => {
+                Ok(Some(client.with_token(read_hub_token(hub_home)?)))
+            }
+            _ => Ok(None),
+        }
     }
 
     pub fn base_url(&self) -> &str {

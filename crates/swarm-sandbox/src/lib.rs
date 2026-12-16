@@ -20,7 +20,7 @@ use swarm_core::types::{SandboxMode, SandboxPolicy};
 
 pub use error::SandboxError;
 pub use platform::{ManagedChild, kill_process_tree};
-pub use policy::default_denied_read_paths;
+pub use policy::{default_denied_read_paths, sibling_workspace_dirs};
 pub use seatbelt::TempProfileGuard;
 
 /// The sandbox backend a command actually runs under.

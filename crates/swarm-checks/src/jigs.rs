@@ -223,13 +223,19 @@ pub fn detect_jigs(files: &[String]) -> Vec<String> {
             out.push(id.to_owned());
         }
     };
-    add(root(&["Cargo.toml"]), "rust");
-    add(root(&["package.json", "tsconfig.json"]), "typescript");
-    let py_source = files.iter().any(|f| {
-        Path::new(f)
-            .extension()
-            .is_some_and(|x| x.eq_ignore_ascii_case("py"))
-    });
+    let rust = root(&["Cargo.toml"]);
+    let typescript = root(&["package.json", "tsconfig.json"]);
+    add(rust, "rust");
+    add(typescript, "typescript");
+    // Bare `.py` files mean Python only when no other manifest matched (a Rust repo's helper
+    // scripts are not a Python project).
+    let py_source = !rust
+        && !typescript
+        && files.iter().any(|f| {
+            Path::new(f)
+                .extension()
+                .is_some_and(|x| x.eq_ignore_ascii_case("py"))
+        });
     add(
         root(&["pyproject.toml", "requirements.txt", "setup.py"]) || py_source,
         "python",

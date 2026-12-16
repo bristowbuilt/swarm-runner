@@ -252,11 +252,24 @@ async fn default_denied_read_paths_hide_hub_token_and_user_secrets() -> R {
     std::fs::create_dir_all(hub.join("runs"))?;
     std::fs::write(hub.join("hub.token"), "token-secret")?;
     std::fs::write(hub.join("runs").join("run.db"), "run-secret")?;
+    std::fs::write(hub.join("hub.log"), "auth?token=log-secret")?;
+    std::fs::write(hub.join("hub.token.tmp"), "tmp-secret")?;
+    let sibling = hub.join("workspaces").join("pr-babysit").join("other");
+    std::fs::create_dir_all(&sibling)?;
+    std::fs::write(sibling.join("f.txt"), "sibling-secret")?;
     let mut p = s.policy(false)?;
     p.denied_read_paths = swarm_sandbox::default_denied_read_paths(Some(&hub));
+    p.denied_read_paths
+        .extend(swarm_sandbox::sibling_workspace_dirs(
+            &hub.join("workspaces"),
+            &[&s.wt],
+        ));
     let mut probes = vec![
         format!("cat '{}'", hub.join("hub.token").display()),
         format!("cat '{}'", hub.join("runs").join("run.db").display()),
+        format!("cat '{}'", hub.join("hub.log").display()),
+        format!("cat '{}'", hub.join("hub.token.tmp").display()),
+        format!("cat '{}'", sibling.join("f.txt").display()),
     ];
     // The real user stores are probed read-only, and only when present on this host.
     if let Some(home) = swarm_sandbox::platform::user_home_dir() {
