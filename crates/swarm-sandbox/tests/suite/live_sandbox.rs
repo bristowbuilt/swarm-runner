@@ -64,6 +64,8 @@ async fn sh(p: &SandboxPolicy, cwd: &Path, script: &str) -> R<Output> {
     let mut prepared = build_sandboxed_command(p, "/bin/sh", &args, cwd, &BTreeMap::new())?;
     assert_ne!(prepared.backend, ResolvedSandboxBackend::Off);
     assert_eq!(prepared.backend, detect_backend());
+    // tokio's `output()` inherits stdin; a TTY stdin lets BSD tools prompt and hang.
+    prepared.command.stdin(std::process::Stdio::null());
     Ok(prepared.command.output().await?)
 }
 
@@ -97,7 +99,7 @@ async fn read_only_blocks_writes_inside_the_worktree() -> R {
     let read = sh(&p, &s.wt, "cat allowed.txt").await?;
     assert!(read.status.success(), "{read:?}");
     assert_eq!(read.stdout, b"allowed");
-    for script in ["printf x > new.txt", "mkdir newdir", "rm allowed.txt"] {
+    for script in ["printf x > new.txt", "mkdir newdir", "rm -f allowed.txt"] {
         let out = sh(&p, &s.wt, script).await?;
         assert!(
             !out.status.success(),

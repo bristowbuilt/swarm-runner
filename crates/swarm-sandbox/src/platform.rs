@@ -228,21 +228,15 @@ pub fn command_with_path(program: &str) -> tokio::process::Command {
     tokio::process::Command::from(std_command_with_path(program))
 }
 
-/// Per-user toolchain cache directories a build needs to write: `~/.cargo`, `~/.rustup`,
-/// `~/.npm`, `~/.pnpm-store`, `~/.cache`, `~/.local/share`, plus `~/Library/Caches` and
-/// `~/Library/Developer` on macOS and `%LOCALAPPDATA%`/`%APPDATA%` on Windows. Only absolute,
+/// Per-user toolchain cache directories a build needs to write: `~/.cargo`, `~/.npm`,
+/// `~/.pnpm-store`, `~/.cache`, `~/.local/share`, plus `~/Library/Caches` and
+/// `~/Library/Developer` on macOS and `%LOCALAPPDATA%`/`%APPDATA%` on Windows. `~/.rustup` is
+/// deliberately excluded so a sandboxed agent cannot overwrite host toolchains. Only absolute,
 /// de-duplicated paths are returned; they need not exist yet.
 pub fn default_toolchain_cache_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(home) = user_home_dir() {
-        let mut rels = vec![
-            ".cargo",
-            ".rustup",
-            ".npm",
-            ".pnpm-store",
-            ".cache",
-            ".local/share",
-        ];
+        let mut rels = vec![".cargo", ".npm", ".pnpm-store", ".cache", ".local/share"];
         if cfg!(target_os = "macos") {
             rels.extend(["Library/Caches", "Library/Developer"]);
         }
