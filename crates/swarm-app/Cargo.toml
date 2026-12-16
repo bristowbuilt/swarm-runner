@@ -1,0 +1,35 @@
+[package]
+name = "swarm-app"
+description = "Application layer for swarm-runner v2: AppService facade, loopback HTTP/WS Hub, Hub HTTP client, hub-mcp server, launchd service and desktop helpers."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+swarm-core = { path = "../swarm-core" }
+swarm-store = { path = "../swarm-store" }
+swarm-sandbox = { path = "../swarm-sandbox" }
+swarm-git = { path = "../swarm-git" }
+swarm-drivers = { path = "../swarm-drivers" }
+swarm-checks = { path = "../swarm-checks" }
+swarm-engine = { path = "../swarm-engine" }
+swarm-github = { path = "../swarm-github" }
+axum = { version = "0.8", features = ["ws", "json"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { version = "1.44", features = ["full"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+tokio-tungstenite = "0.29"
+
+[lints]
+workspace = true
