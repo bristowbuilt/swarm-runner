@@ -1,0 +1,243 @@
+//! Build stage: `@builder` turn -> hub `commit_worktree` -> path fence -> fast check ->
+//! commit-pinned, cross-family `@verifier(DiffReview)`.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use swarm_core::ids::{CommitSha, MemberName, TicketId};
+use swarm_core::paths::verify_builder_paths;
+use swarm_core::ports::CheckStatus;
+use swarm_core::scheduler::{CoordinatorException, SchedulerEvent};
+use swarm_core::spec::{SpecRecord, SpecState};
+use swarm_core::ticket::{Ticket, compose_ticket_prompt};
+use swarm_core::types::{RoleId, VerifierLens};
+use swarm_git::tree::{
+    changed_files_between, compute_code_tree_oid, hash_spec_files, list_commits_between,
+    unified_diff,
+};
+
+use crate::context::{RunCtx, clip, hub_actor};
+use crate::error::EngineError;
+use crate::prompts::{
+    BuildReply, DiffReviewReply, SUBMIT_BUILD, SUBMIT_DIFF_SIGNOFF, parse_reply, reply_contract,
+};
+use crate::supervisor::TurnSpec;
+use crate::time::{now_utc, scoped_name};
+
+/// Corrective builder turns after a path-fence rejection before @coordinator is woken.
+const MAX_FENCE_RETRIES: usize = 2;
+/// Largest diff put into a prompt.
+pub(crate) const MAX_DIFF_BYTES: usize = 200 * 1024;
+
+pub(crate) fn builder_name(ticket: &TicketId) -> Result<MemberName, EngineError> {
+    Ok(MemberName::parse(&scoped_name("build", ticket.as_str()))?)
+}
+
+fn locked_spec(ctx: &RunCtx, ticket: &TicketId) -> Option<SpecRecord> {
+    ctx.snap()
+        .specs
+        .into_iter()
+        .rev()
+        .find(|s| &s.ticket_id == ticket && s.state == SpecState::Locked)
+}
+
+/// `DispatchBuilder`: build until the change passes the path fence, then `BuilderCommitted`.
+pub(crate) async fn build(ctx: &Arc<RunCtx>, ticket_id: &TicketId) -> Result<(), EngineError> {
+    let snap = ctx.snap();
+    let ticket = ctx.ticket(ticket_id)?;
+    let worktree = ctx
+        .ticket_worktree(ticket_id, ticket.base_sha.as_ref())
+        .await?;
+    let member = builder_name(ticket_id)?;
+    let locked = locked_spec(ctx, ticket_id);
+    let mut brief = compose_ticket_prompt(&ticket, &snap.tickets);
+    if let Some(spec) = &locked {
+        let _ = write!(
+            brief,
+            "\n## Locked spec tests (make them pass; never edit them)\n- {}\n",
+            spec.test_paths.join("\n- ")
+        );
+    }
+    let mut turn = TurnSpec::new(member.clone(), RoleId::Builder, worktree.clone());
+    turn.ticket_id = Some(ticket_id.clone());
+    turn.contract = reply_contract(SUBMIT_BUILD, r#"{"summary": "what changed and why"}"#);
+    let mut violations = Vec::new();
+    for round in 0..=MAX_FENCE_RETRIES {
+        turn.brief.clone_from(&brief);
+        if round > 0 {
+            let _ = write!(
+                turn.brief,
+                "\n## Path fence rejected your last commit\nRevert these changes:\n- {}\n",
+                violations.join("\n- ")
+            );
+        }
+        let Some(reply) = ctx.run_turn(&turn).await? else {
+            return Ok(());
+        };
+        let summary = parse_reply::<BuildReply>(reply.submission.as_ref(), &reply.text)
+            .map(|r| r.summary)
+            .unwrap_or_default();
+        let message = format!(
+            "build({ticket_id}): {}",
+            summary.lines().next().unwrap_or("")
+        );
+        let head = ctx.commit_or_head(&worktree, &member, &message).await?;
+        violations = fence(ctx, &ticket, locked.as_ref(), &head).await?;
+        if violations.is_empty() {
+            ctx.send(SchedulerEvent::BuilderCommitted {
+                ticket_id: ticket_id.clone(),
+                builder: member,
+                commit_sha: head,
+            });
+            return Ok(());
+        }
+        let body = format!("path fence: {}", violations.join("; "));
+        ctx.feedback(member.as_str(), &body).await;
+    }
+    ctx.send(SchedulerEvent::CoordinatorExceptionRaised(
+        CoordinatorException::FenceExpansionRequested {
+            ticket_id: ticket_id.clone(),
+            requested_paths: violations,
+        },
+    ));
+    Ok(())
+}
+
+/// Where the ticket's own changes start: the run-root head once merged into the ticket
+/// (conflict retarget), else the ticket base.
+async fn ticket_diff_base(
+    ctx: &RunCtx,
+    ticket: &Ticket,
+    head: &CommitSha,
+) -> Result<CommitSha, EngineError> {
+    let repo = ctx.repo_path();
+    if let Some(run_head) = ctx.snap().run_root_head
+        && list_commits_between(repo, head.as_str(), run_head.as_str())
+            .await?
+            .is_empty()
+    {
+        return Ok(run_head);
+    }
+    Ok(ticket
+        .base_sha
+        .clone()
+        .unwrap_or_else(|| ctx.base_sha.clone()))
+}
+
+/// Path-fence violations of `head` (empty = clean): files outside `owned_paths`, any locked
+/// spec file whose blob changed, or no change at all.
+async fn fence(
+    ctx: &RunCtx,
+    ticket: &Ticket,
+    locked: Option<&SpecRecord>,
+    head: &CommitSha,
+) -> Result<Vec<String>, EngineError> {
+    let repo = ctx.repo_path();
+    let from = ticket_diff_base(ctx, ticket, head).await?;
+    let changed = changed_files_between(repo, from.as_str(), head.as_str()).await?;
+    let locked_paths = locked.map(|s| s.test_paths.clone()).unwrap_or_default();
+    let current = hash_spec_files(repo, head.as_str(), &locked_paths).await?;
+    // Only a locked spec file whose blob is unchanged is the author's, not the builder's.
+    let intact = |path: &String| {
+        locked.is_some_and(|s| {
+            s.locked_hashes
+                .get(path)
+                .is_some_and(|h| current.get(path).map(CommitSha::as_str) == Some(h.as_str()))
+        })
+    };
+    let candidate: Vec<String> = changed.into_iter().filter(|p| !intact(p)).collect();
+    if candidate.is_empty() {
+        return Ok(vec![
+            "no code changes: the ticket head changes nothing".to_owned(),
+        ]);
+    }
+    Ok(
+        verify_builder_paths(&candidate, &ticket.owned_paths, &locked_paths)
+            .err()
+            .unwrap_or_default()
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
+    )
+}
+
+/// `RunFastCheck`: the jigs' fast mode on the ticket head.
+pub(crate) async fn fast_check(
+    ctx: &Arc<RunCtx>,
+    ticket_id: &TicketId,
+    commit: &CommitSha,
+) -> Result<(), EngineError> {
+    let worktree = ctx.ticket_worktree(ticket_id, Some(commit)).await?;
+    let check = ctx.check_ctx(&worktree, commit).await?;
+    let outcome = ctx
+        .checks
+        .run_fast_check(&check, Some(&ctx.base_sha))
+        .await?;
+    if outcome.status != CheckStatus::Passed {
+        let detail = outcome.output_excerpt.as_deref().unwrap_or("");
+        let body = format!("fast check failed: {}\n{detail}", outcome.summary);
+        ctx.feedback(builder_name(ticket_id)?.as_str(), &body).await;
+    }
+    ctx.send(SchedulerEvent::FastCheckCompleted {
+        ticket_id: ticket_id.clone(),
+        commit_sha: commit.clone(),
+        code_tree_oid: outcome.code_tree_oid,
+        actor: hub_actor()?,
+        status: outcome.status,
+        summary: outcome.summary,
+        timestamp_utc: now_utc(),
+    });
+    Ok(())
+}
+
+/// `DispatchVerifier(DiffReview)`: a sign-off pinned to `commit`, from another family.
+pub(crate) async fn diff_review(
+    ctx: &Arc<RunCtx>,
+    ticket_id: &TicketId,
+    commit: &CommitSha,
+) -> Result<(), EngineError> {
+    let snap = ctx.snap();
+    let ticket = ctx.ticket(ticket_id)?;
+    let builder = snap
+        .ticket_builders
+        .get(ticket_id)
+        .cloned()
+        .ok_or_else(|| EngineError::NotFound(format!("builder of '{ticket_id}'")))?;
+    let worktree = ctx.ticket_worktree(ticket_id, Some(commit)).await?;
+    let repo = ctx.repo_path();
+    let from = ticket_diff_base(ctx, &ticket, commit).await?;
+    let diff = unified_diff(repo, from.as_str(), commit.as_str()).await?;
+    let member = MemberName::parse(&scoped_name("review", ticket_id.as_str()))?;
+    let mut turn = TurnSpec::new(member.clone(), RoleId::Verifier, worktree);
+    turn.lens = Some(VerifierLens::DiffReview);
+    turn.ticket_id = Some(ticket_id.clone());
+    turn.avoid_family = ctx.member_family(&builder).await?;
+    turn.brief = format!(
+        "{}\n## Commit under review: {commit}\n```diff\n{}\n```\n",
+        compose_ticket_prompt(&ticket, &snap.tickets),
+        clip(&diff, MAX_DIFF_BYTES)
+    );
+    turn.contract = reply_contract(
+        SUBMIT_DIFF_SIGNOFF,
+        r#"{"approved": true, "summary": "why"}"#,
+    );
+    let Some(reply) = ctx.run_turn(&turn).await? else {
+        return Ok(());
+    };
+    let parsed: DiffReviewReply = parse_reply(reply.submission.as_ref(), &reply.text)?;
+    if !parsed.approved {
+        let body = format!("diff review rejected {commit}: {}", parsed.summary);
+        ctx.feedback(builder.as_str(), &body).await;
+    }
+    ctx.send(SchedulerEvent::DiffSignoffSubmitted {
+        ticket_id: ticket_id.clone(),
+        reviewer: member,
+        builder,
+        commit_sha: commit.clone(),
+        code_tree_oid: compute_code_tree_oid(repo, commit.as_str()).await?,
+        approved: parsed.approved,
+        summary: parsed.summary,
+        timestamp_utc: now_utc(),
+    });
+    Ok(())
+}
