@@ -104,6 +104,9 @@ pub(crate) struct Script {
     pub respec_reason: Option<&'static str>,
     /// `(tests/<id>.sh exists, src/<id>.txt exists)` as each spec-author turn found them.
     pub spec_views: Arc<Mutex<Vec<(bool, bool)>>>,
+    /// `@coordinator` answers a failed final check by appending a ticket with this id (after
+    /// a pause, so sibling final checks report first).
+    pub final_fix: Option<&'static str>,
 }
 
 /// The MCP token in the config file a turn was handed.
@@ -365,6 +368,24 @@ pub(crate) fn respond(req: &TurnRequest, script: &Script) -> Result<TurnOutcome,
                     "reason": reason,
                 })
                 .to_string(),
+                None => plan(&req.prompt),
+            }
+        }
+        (RoleId::Coordinator, _) if req.prompt.contains("final_check_failed") => {
+            match script.final_fix {
+                Some(id) => {
+                    std::thread::sleep(Duration::from_millis(500));
+                    serde_json::json!({
+                        "action": "append_tickets",
+                        "tickets": [{
+                            "id": id,
+                            "title": "Fix",
+                            "goal": format!("MODE:plain build {id}"),
+                            "owned_paths": [format!("src/{id}.*")],
+                        }],
+                    })
+                    .to_string()
+                }
                 None => plan(&req.prompt),
             }
         }

@@ -93,6 +93,9 @@ pub(crate) struct RunCtx {
     pub member_locks: Mutex<HashMap<MemberName, Arc<tokio::sync::Mutex<()>>>>,
     /// Council fix heads (reviewed by the next blind council, not by a ticket sign-off).
     pub fix_heads: Mutex<Vec<CommitSha>>,
+    /// Serialises `@coordinator` exception turns, so each one reads the state the previous
+    /// one left (taken before, and never while holding, a member lock).
+    pub exc_lock: tokio::sync::Mutex<()>,
 }
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {

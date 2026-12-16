@@ -248,6 +248,7 @@ pub(crate) fn start_run(
         state: watch::channel(state).0,
         member_locks: Mutex::new(HashMap::new()),
         fix_heads: Mutex::new(Vec::new()),
+        exc_lock: tokio::sync::Mutex::new(()),
     });
     RunRuntime::start(ctx, rx, first)
 }

@@ -335,6 +335,7 @@ pub(crate) fn handle_decision_resolved(
             }
             resume_from_pause(snapshot)
         }
+        (DecisionStatus::Approved, DecisionKind::GateOverride) => council_or_complete(snapshot),
         (DecisionStatus::Approved, _) => try_complete_run(snapshot),
         _ => {
             snapshot.state = RunState::Cancelled;
@@ -343,6 +344,27 @@ pub(crate) fn handle_decision_resolved(
             Ok(vec![SchedulerAction::CancelRun])
         }
     }
+}
+
+/// After a gate override, a run whose tree the blind council has not seen yet goes to the
+/// council when that is the only blocker left, instead of asking the owner to waive it.
+fn council_or_complete(snapshot: &mut RunSnapshot) -> Result<Vec<SchedulerAction>, CoreError> {
+    let council_seen = snapshot
+        .council
+        .as_ref()
+        .is_some_and(|c| snapshot.code_tree_oid.as_ref() == Some(&c.code_tree_oid));
+    if snapshot.rigour.requires_blind_council() && !council_seen {
+        let gate = evaluate_completion_gate(&snapshot.gate_input());
+        if matches!(gate.blockers.as_slice(), [b] if b.code == "blind_council_passed") {
+            snapshot.pause_reason = None;
+            snapshot.paused_from = None;
+            // Replays task events deferred while the card was open.
+            let mut actions = vec![SchedulerAction::ResumeRun];
+            actions.extend(start_blind_council(snapshot)?);
+            return Ok(actions);
+        }
+    }
+    try_complete_run(snapshot)
 }
 
 /// A budget approval must lift the cap that tripped: a cost cap above the spend so far, else

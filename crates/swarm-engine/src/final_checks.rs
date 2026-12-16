@@ -11,7 +11,7 @@ use swarm_checks::{CheckContext, verify_spec_integrity};
 use swarm_core::gates::ProofKind;
 use swarm_core::ids::{CommitSha, TreeOid};
 use swarm_core::ports::{CheckOutcome, CheckStatus};
-use swarm_core::scheduler::SchedulerEvent;
+use swarm_core::scheduler::{RunState, SchedulerEvent};
 use swarm_core::spec::{SpecRecord, SpecState};
 use swarm_git::tree::hash_spec_files;
 
@@ -47,6 +47,10 @@ pub(crate) async fn run(
     report(ctx, ctx.checks.run_full_check(&check).await?)?;
     let snap = ctx.snap();
     if snap.rigour.requires_spec() {
+        if snap.state != RunState::FinalVerification {
+            // An earlier failure already moved the run on; later results would be stale.
+            return Ok(());
+        }
         let specs: Vec<SpecRecord> = snap
             .specs
             .iter()
@@ -64,6 +68,9 @@ pub(crate) async fn run(
         report(ctx, outcome)?;
     }
     for id in required_project_checks.iter().chain(&added) {
+        if ctx.snap().state != RunState::FinalVerification {
+            return Ok(());
+        }
         report(ctx, ctx.checks.run_project_check(&check, id).await?)?;
     }
     Ok(())

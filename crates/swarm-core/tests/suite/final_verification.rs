@@ -10,7 +10,7 @@ use swarm_core::scheduler::{
 use swarm_core::types::{BudgetConfig, BudgetStatus, ModelFamily, Rigour};
 
 use crate::support::{
-    Actions, R, TS, adv, commit, fast_check, final_check, finish_ticket, launch, member,
+    Actions, R, TS, adv, commit, fast_check, final_check, finish_ticket, judge, launch, member,
     merge_with, opened_card, pass_final_checks, resolve, sha, signoff, snapshot, ticket,
     two_families, usage,
 };
@@ -177,5 +177,66 @@ fn decision_resolution_validates_before_mutating_card_or_budget() -> R {
     ));
     assert_eq!(snap.decisions[0].status, DecisionStatus::Pending);
     assert_eq!(snap.budget.max_cost_usd, Some(1.0));
+    Ok(())
+}
+
+#[test]
+fn approved_final_check_overrides_start_the_blind_council_instead_of_waiving_it() -> R {
+    let mut snap = snapshot(Rigour::Standard, &two_families(), &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    finish_ticket(&mut snap, "t1", "spec-1", '1')?;
+    final_check(&mut snap, ProofKind::FullCheck, CheckStatus::Failed)?;
+    final_check(&mut snap, ProofKind::SpecTests, CheckStatus::Failed)?;
+    assert_eq!(snap.state, RunState::FinalVerification);
+
+    let asked = adv(
+        &mut snap,
+        SchedulerEvent::GateOverrideRequested {
+            gate_id: "full_check_on_head".to_owned(),
+            reason: "flaky".to_owned(),
+        },
+    )?;
+    let next = resolve(
+        &mut snap,
+        &opened_card(&asked)?,
+        DecisionStatus::Approved,
+        None,
+    )?;
+    let card = snap.decisions.last().ok_or("no card")?;
+    assert_eq!(card.gate_id.as_deref(), Some("locked_spec_tests"));
+
+    let started = resolve(
+        &mut snap,
+        &opened_card(&next)?,
+        DecisionStatus::Approved,
+        None,
+    )?;
+    assert!(
+        started
+            .iter()
+            .any(|a| matches!(a, SchedulerAction::StartBlindCouncil { .. })),
+        "{started:?}"
+    );
+    assert!(
+        !started
+            .iter()
+            .any(|a| matches!(a, SchedulerAction::OpenDecisionCard { .. }))
+    );
+    assert_eq!(snap.state, RunState::BlindCouncil);
+    assert_eq!((snap.pause_reason, snap.paused_from), (None, None));
+    assert_eq!(snap.decisions.len(), 2);
+
+    judge(&mut snap, 0, vec![])?;
+    let done = judge(&mut snap, 1, vec![])?;
+    assert_eq!(
+        done,
+        vec![SchedulerAction::CompleteRun {
+            waived_gates: vec![
+                "full_check_on_head".to_owned(),
+                "locked_spec_tests".to_owned()
+            ]
+        }]
+    );
+    assert_eq!(snap.state, RunState::Completed);
     Ok(())
 }

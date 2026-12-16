@@ -12,7 +12,7 @@ use crate::prompts::{
 };
 use crate::supervisor::TurnSpec;
 use swarm_core::ids::MemberName;
-use swarm_core::scheduler::{CoordinatorException, SchedulerEvent};
+use swarm_core::scheduler::{CoordinatorException, RunState, SchedulerEvent};
 use swarm_core::ticket::Ticket;
 use swarm_core::types::RoleId;
 
@@ -69,11 +69,20 @@ pub(crate) async fn exception(
     ctx: &Arc<RunCtx>,
     exc: CoordinatorException,
 ) -> Result<(), EngineError> {
+    let _guard = ctx.exc_lock.lock().await;
     let snap = ctx.snap();
+    if matches!(exc, CoordinatorException::FinalCheckFailed { .. })
+        && snap.state != RunState::FinalVerification
+    {
+        // An earlier exception turn already moved the run on (new tickets, an owner card).
+        tracing::debug!(run = %ctx.run_id, state = %snap.state.as_str(), "stale final-check exception dropped");
+        return Ok(());
+    }
     let mut spec = turn(ctx);
     let mut brief = format!(
-        "# Exception\n\n```json\n{}\n```\n\nRun goal:\n{}\n\n## Tickets\n",
+        "# Exception\n\n```json\n{}\n```\n\nRun state: {}\n\nRun goal:\n{}\n\n## Tickets\n",
         serde_json::to_string_pretty(&exc)?,
+        snap.state.as_str(),
         ctx.goal.trim()
     );
     for t in &snap.tickets {

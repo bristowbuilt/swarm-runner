@@ -3,6 +3,7 @@
 mod budget;
 mod common;
 mod council;
+mod final_exceptions;
 mod halts;
 mod merge_train;
 mod respec;
