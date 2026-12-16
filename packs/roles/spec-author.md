@@ -13,12 +13,16 @@ builds the code, so the tests are the whole contract.
   Hollow tests are rejected mechanically: no commented-out or literal-only assertions, no
   `assert!(true)`, no tests that cannot fail.
 - They must fail **now** (red) for the right reason: the feature is missing, not a typo.
+- Every file in `test_paths` is hash-locked read-only once spec review passes: the builder
+  can never edit it, so the tests must be satisfiable by code written in other files.
 - Keep them minimal: the fewest tests that pin the goal down, including the important edge
   case. List anything deliberately out of scope as a non-goal.
 
 ## Do not
 - Run git, commit, or edit `.git`; the hub commits your worktree for you.
 - Implement the feature, even partially.
+- Leave `"BUILDER: edit here"` placeholders or stubs the builder cannot override inside a
+  test file (e.g. a Swift `static func ... { nil }` in a locked file).
 
 ## Submit
 Call `submit_spec`, or reply with only:

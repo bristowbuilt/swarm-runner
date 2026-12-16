@@ -134,6 +134,7 @@ pub(crate) struct PlanReply {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub(crate) enum ExceptionReply {
     RetryTicket { ticket_id: TicketId },
+    RespecTicket { ticket_id: TicketId, reason: String },
     CancelTicket { ticket_id: TicketId },
     AppendTickets { tickets: Vec<PlanTicket> },
     RequestGateOverride { gate_id: String, reason: String },

@@ -15,6 +15,7 @@ use crate::scheduler_tickets::{
     handle_spec_submitted, handle_spec_verdict, locked_spec, schedule_ready_tickets,
 };
 use crate::scheduler_types::{DiffSignoffPayload, FastCheckPayload, FinalCheckPayload};
+use crate::spec::SpecState;
 use crate::ticket::{Ticket, TicketDag, TicketState};
 
 pub use crate::scheduler_types::{
@@ -236,6 +237,10 @@ impl WorkflowScheduler {
                 require_state(snapshot, running, "TicketRetried")?;
                 handle_ticket_retried(snapshot, &ticket_id)
             }
+            SchedulerEvent::TicketRespecced { ticket_id, reason } => {
+                require_state(snapshot, running, "TicketRespecced")?;
+                handle_ticket_respecced(snapshot, &ticket_id, &reason)
+            }
             SchedulerEvent::TicketCancelled { ticket_id } => {
                 require_state(snapshot, running, "TicketCancelled")?;
                 handle_ticket_cancelled(snapshot, &ticket_id)
@@ -383,6 +388,55 @@ fn handle_ticket_retried(
         ticket.state = TicketState::SpecAuthoring;
         Ok(vec![SchedulerAction::DispatchSpecAuthor { ticket_id }])
     }
+}
+
+/// Supersedes every live spec of an in-progress ticket and sends it back to `@spec-author`.
+/// `ticket_builders` is kept, so the ticket's builder still cannot author or review its spec.
+fn handle_ticket_respecced(
+    snapshot: &mut RunSnapshot,
+    ticket_id: &TicketId,
+    reason: &str,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    let invalid = |from: &str, reason: &str| CoreError::InvalidTransition {
+        from: from.to_owned(),
+        event: "TicketRespecced".to_owned(),
+        reason: reason.to_owned(),
+    };
+    if !snapshot.rigour.requires_spec() {
+        return Err(invalid(snapshot.state.as_str(), "this rigour has no specs"));
+    }
+    if reason.trim().is_empty() {
+        return Err(CoreError::InvalidConfig(
+            "TicketRespecced needs a non-empty reason".to_owned(),
+        ));
+    }
+    let state = snapshot.ticket(ticket_id)?.state;
+    if !matches!(
+        state,
+        TicketState::SpecAuthoring
+            | TicketState::SpecReview
+            | TicketState::Building
+            | TicketState::DiffReview
+    ) {
+        return Err(invalid(
+            state.as_str(),
+            "only in-progress tickets can be re-specced",
+        ));
+    }
+    for spec in snapshot
+        .specs
+        .iter_mut()
+        .filter(|s| &s.ticket_id == ticket_id && s.state != SpecState::Superseded)
+    {
+        spec.supersede();
+    }
+    let ticket = find_ticket_mut(&mut snapshot.tickets, ticket_id)?;
+    ticket.state = TicketState::SpecAuthoring;
+    ticket.head_sha = None;
+    ticket.revision_count = 0;
+    Ok(vec![SchedulerAction::DispatchSpecAuthor {
+        ticket_id: ticket_id.clone(),
+    }])
 }
 
 fn handle_ticket_cancelled(

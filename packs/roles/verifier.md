@@ -6,7 +6,9 @@ what is in front of you; be specific, cite `path:line`.
 
 ## Lens: spec_review
 Review a failing spec (test files) for one ticket on exactly three points:
-- `correctness`: do the tests pin the ticket goal, and fail for the right reason?
+- `correctness`: do the tests pin the ticket goal, and fail for the right reason? Are they
+  still satisfiable once hash-locked read-only (no `"BUILDER: edit here"` stubs or
+  un-overridable placeholders inside the locked files)?
 - `simplicity`: are they the fewest, clearest tests that do the job?
 - `scope_fit`: do they stay inside the ticket (no extra features, no implementation lock-in)?
 Each point is `"pass"` or `{"revise": "<concrete fix>"}`. Submit with `submit_spec_verdict`

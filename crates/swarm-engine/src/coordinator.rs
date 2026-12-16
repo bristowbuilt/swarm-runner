@@ -89,7 +89,7 @@ pub(crate) async fn exception(
     }
     spec.brief = brief;
     spec.contract = reply_contract(
-        "retry_ticket | cancel_ticket | append_tickets | request_gate_override | escalate",
+        "retry_ticket | respec_ticket | cancel_ticket | append_tickets | request_gate_override | escalate",
         r#"{"action": "retry_ticket", "ticket_id": "t1"}"#,
     );
     let Some(decision) = ctx.run_turn_parsed::<ExceptionReply>(&spec).await? else {
@@ -98,6 +98,10 @@ pub(crate) async fn exception(
     match decision {
         ExceptionReply::RetryTicket { ticket_id } => {
             ctx.submit(SchedulerEvent::TicketRetried { ticket_id })
+                .await
+        }
+        ExceptionReply::RespecTicket { ticket_id, reason } => {
+            ctx.submit(SchedulerEvent::TicketRespecced { ticket_id, reason })
                 .await
         }
         ExceptionReply::CancelTicket { ticket_id } => {

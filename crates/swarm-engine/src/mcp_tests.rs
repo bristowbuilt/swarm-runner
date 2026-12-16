@@ -56,12 +56,13 @@ fn tool_names(reply: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-const BOARD_AND_DECISIONS: [&str; 6] = [
+const BOARD_AND_DECISIONS: [&str; 7] = [
     "post_message",
     "read_messages",
     "resolve_decision",
     "request_gate_override",
     "escalate",
+    "respec_ticket",
     "waive_gate",
 ];
 
@@ -100,6 +101,20 @@ async fn blind_judge_and_coordinator_tool_surfaces() -> Res<()> {
     let coord_tools = allowed_tools(&coordinator);
     assert!(!coord_tools.contains(&"waive_gate"));
     assert!(coord_tools.contains(&"submit_plan") && coord_tools.contains(&"request_gate_override"));
+    assert!(coord_tools.contains(&"respec_ticket"));
+    for (role, lens) in [
+        (RoleId::SpecAuthor, None),
+        (RoleId::Builder, None),
+        (RoleId::Verifier, Some(VerifierLens::SpecReview)),
+        (RoleId::Verifier, Some(VerifierLens::DiffReview)),
+        (RoleId::Verifier, Some(VerifierLens::TraceAudit)),
+    ] {
+        let other = record("worker-1", role, lens, false)?;
+        assert!(
+            !allowed_tools(&other).contains(&"respec_ticket"),
+            "{role:?} must not respec"
+        );
+    }
     let url = server.url();
 
     let (status, _) = rpc(&url, "wrong-token", "tools/list", json!({})).await?;

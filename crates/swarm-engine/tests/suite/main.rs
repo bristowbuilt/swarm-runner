@@ -5,6 +5,7 @@ mod common;
 mod council;
 mod halts;
 mod merge_train;
+mod respec;
 mod restart_gc;
 mod surface;
 mod swarms;

@@ -99,6 +99,11 @@ pub(crate) struct Script {
     pub bench_on_base: bool,
     /// `(member, MCP token)` of every turn, read from the member's MCP config.
     pub tokens: Arc<Mutex<Vec<(String, String)>>>,
+    /// Diff review rejects `t1` until `@coordinator` answers `ReviewRoundsExceeded` with
+    /// `respec_ticket` and this reason; the second spec-author turn writes a v2 spec.
+    pub respec_reason: Option<&'static str>,
+    /// `(tests/<id>.sh exists, src/<id>.txt exists)` as each spec-author turn found them.
+    pub spec_views: Arc<Mutex<Vec<(bool, bool)>>>,
 }
 
 /// The MCP token in the config file a turn was handed.
@@ -352,13 +357,36 @@ pub(crate) fn respond(req: &TurnRequest, script: &Script) -> Result<TurnOutcome,
     }
     let ws = Path::new(&req.workspace_path);
     let text = match (req.role, req.lens) {
+        (RoleId::Coordinator, _) if req.prompt.contains("review_rounds_exceeded") => {
+            match script.respec_reason {
+                Some(reason) => serde_json::json!({
+                    "action": "respec_ticket",
+                    "ticket_id": "t1",
+                    "reason": reason,
+                })
+                .to_string(),
+                None => plan(&req.prompt),
+            }
+        }
         (RoleId::Coordinator, _) => plan(&req.prompt),
         (RoleId::SpecAuthor, _) => {
             let id = member.trim_start_matches("spec-");
-            let body =
-                format!("check() {{ grep -q \"$2\" \"$1\"; }}\ncheck src/{id}.txt done-{id}\n");
-            write(ws, &format!("tests/{id}.sh"), &body).map_err(io)?;
-            format!(r#"{{"test_paths":["tests/{id}.sh"]}}"#)
+            let spec = format!("tests/{id}.sh");
+            let view = (
+                ws.join(&spec).exists(),
+                ws.join(format!("src/{id}.txt")).exists(),
+            );
+            let mut views = script
+                .spec_views
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            views.push(view);
+            let version = if views.len() > 1 { "# v2\n" } else { "" };
+            let body = format!(
+                "{version}check() {{ grep -q \"$2\" \"$1\"; }}\ncheck src/{id}.txt done-{id}\n"
+            );
+            write(ws, &spec, &body).map_err(io)?;
+            format!(r#"{{"test_paths":["{spec}"]}}"#)
         }
         (RoleId::Builder, _) if member.starts_with("fix-") => {
             write(ws, "src/fix.txt", "fixed\n").map_err(io)?;
@@ -387,6 +415,17 @@ pub(crate) fn respond(req: &TurnRequest, script: &Script) -> Result<TurnOutcome,
                 && !req.prompt.contains("previous reply was rejected") =>
         {
             "Looks right to me {} - ship it.".to_owned()
+        }
+        (RoleId::Verifier, _)
+            if script.respec_reason.is_some()
+                && script
+                    .spec_views
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .len()
+                    < 2 =>
+        {
+            r#"{"approved":false,"summary":"the locked spec cannot be satisfied"}"#.to_owned()
         }
         (RoleId::Verifier, _) => r#"{"approved":true,"summary":"looks right"}"#.to_owned(),
     };

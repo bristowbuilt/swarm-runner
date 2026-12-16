@@ -31,8 +31,9 @@ use crate::time::now_utc;
 const POST_MESSAGE: &str = "post_message";
 const READ_MESSAGES: &str = "read_messages";
 /// Coordinator exception tools; a call is submitted as `{"action": <tool>, ...arguments}`.
-const COORDINATOR_ACTIONS: [&str; 5] = [
+const COORDINATOR_ACTIONS: [&str; 6] = [
     "retry_ticket",
+    "respec_ticket",
     "cancel_ticket",
     "append_tickets",
     "request_gate_override",
@@ -40,7 +41,7 @@ const COORDINATOR_ACTIONS: [&str; 5] = [
 ];
 
 /// `(tool, description)` of every tool the endpoint knows.
-const TOOL_DOCS: [(&str, &str); 14] = [
+const TOOL_DOCS: [(&str, &str); 15] = [
     (POST_MESSAGE, "Post {channel, body} to the run board."),
     (
         READ_MESSAGES,
@@ -53,6 +54,10 @@ const TOOL_DOCS: [(&str, &str); 14] = [
     (
         "retry_ticket",
         "Restart an in-progress ticket: {ticket_id}.",
+    ),
+    (
+        "respec_ticket",
+        "Supersede a defective/unsatisfiable spec and return the ticket to @spec-author: {ticket_id, reason}.",
     ),
     (
         "cancel_ticket",

@@ -355,6 +355,11 @@ pub enum SchedulerEvent {
     TicketCancelled {
         ticket_id: TicketId,
     },
+    /// `@coordinator` supersedes a defective spec and returns the ticket to `@spec-author`.
+    TicketRespecced {
+        ticket_id: TicketId,
+        reason: String,
+    },
     /// Project checks the run's diff triggered (path globs) on top of the launch set.
     RequiredChecksUpdated {
         check_ids: Vec<String>,

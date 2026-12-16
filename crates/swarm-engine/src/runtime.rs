@@ -17,6 +17,7 @@ use swarm_core::ports::DomainEvent;
 use swarm_core::scheduler::{
     CoordinatorException, RunSnapshot, RunState, SchedulerAction, SchedulerEvent, WorkflowScheduler,
 };
+use swarm_core::spec::SpecState;
 use swarm_core::types::Rigour;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
@@ -130,8 +131,14 @@ impl RunLoop {
         match WorkflowScheduler::advance(&mut next, event.clone()) {
             Ok(actions) => {
                 self.commit(&prev, next).await?;
-                if let SchedulerEvent::TicketRetried { ticket_id } = &event {
-                    self.reset_worktree(ticket_id).await;
+                match &event {
+                    SchedulerEvent::TicketRetried { ticket_id } => {
+                        self.reset_worktree(ticket_id).await;
+                    }
+                    SchedulerEvent::TicketRespecced { ticket_id, reason } => {
+                        self.respec_ticket(&prev, ticket_id, reason).await;
+                    }
+                    _ => {}
                 }
                 for action in actions {
                     self.execute(action).await;
@@ -160,13 +167,64 @@ impl RunLoop {
         Ok(())
     }
 
+    /// Whether a (non-coordinator) task of `ticket` is still running in its worktree.
+    fn ticket_busy(&self, ticket: &TicketId) -> bool {
+        self.inflight.iter().any(|key| {
+            !key.starts_with("exc:") && key.split(':').any(|part| part == ticket.as_str())
+        })
+    }
+
+    /// A re-specced ticket restarts from the prior spec commit (builder code discarded) and
+    /// both its spec author and builder are told why.
+    async fn respec_ticket(&self, prev: &RunSnapshot, ticket: &TicketId, reason: &str) {
+        self.prepare_respec_worktree(prev, ticket).await;
+        if let Ok(member) = flow_spec::spec_author_name(ticket) {
+            let body = format!("respec requested: {reason}");
+            self.ctx.feedback(member.as_str(), &body).await;
+        }
+        if let Ok(member) = flow_build::builder_name(ticket) {
+            let body = format!(
+                "ticket '{ticket}' was re-specced ({reason}); the worktree was reset for the updated locked spec — implement cleanly against the new spec once locked"
+            );
+            self.ctx.feedback(member.as_str(), &body).await;
+        }
+    }
+
+    /// Recreates `builders/<ticket>` at the last locked/reviewing spec commit; without one
+    /// (or on error) `flow_spec::author` falls back to the ticket base.
+    async fn prepare_respec_worktree(&self, prev: &RunSnapshot, ticket: &TicketId) {
+        if self.ticket_busy(ticket) {
+            return;
+        }
+        self.reset_worktree(ticket).await;
+        let prev_spec_commit = prev
+            .specs
+            .iter()
+            .rev()
+            .find(|s| {
+                &s.ticket_id == ticket
+                    && matches!(s.state, SpecState::Locked | SpecState::Reviewing)
+            })
+            .map(|s| s.commit_sha.clone());
+        let Some(spec_sha) = prev_spec_commit else {
+            return;
+        };
+        let workspaces = &self.ctx.workspaces;
+        if workspaces.builders_dir().join(ticket.as_str()).exists() {
+            return;
+        }
+        if let Err(err) = workspaces
+            .create_ticket_worktree(ticket, &spec_sha, true)
+            .await
+        {
+            tracing::warn!(%err, %ticket, "cannot recreate the re-specced ticket's worktree");
+        }
+    }
+
     /// A retried ticket starts over in a fresh `builders/<ticket>` (unless one of its tasks
     /// is still running in it; that task's result is then dropped as stale).
     async fn reset_worktree(&self, ticket: &TicketId) {
-        let busy = self.inflight.iter().any(|key| {
-            !key.starts_with("exc:") && key.split(':').any(|part| part == ticket.as_str())
-        });
-        if busy
+        if self.ticket_busy(ticket)
             || !self
                 .ctx
                 .workspaces

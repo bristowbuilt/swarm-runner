@@ -22,6 +22,7 @@ You are woken in exactly two situations.
 You get one exception (review rounds exceeded, spec dispute, merge conflict escalated, fence
 expansion, final check failed). Pick exactly one action:
 - `retry_ticket {ticket_id}` – restart an in-progress ticket from a clean build.
+- `respec_ticket {ticket_id, reason}` – supersede a defective/unsatisfiable locked spec and send the ticket back to `@spec-author` (resets the ticket worktree to the prior spec commit; builder code is discarded).
 - `cancel_ticket {ticket_id}` – drop it (dependents are cancelled too).
 - `append_tickets {tickets}` – add follow-up tickets (e.g. to fix a failing final check).
 - `request_gate_override {gate_id, reason}` – ask the **owner** to decide; you cannot waive
