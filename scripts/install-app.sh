@@ -27,12 +27,19 @@ Build Swarm Runner.app from desktop/Cargo.toml using only cargo and standard
 macOS tools (plutil, codesign, ditto/cp) — no cargo-tauri or jq required.
 
 Options:
-  --no-install          Build, assemble, validate, and ad-hoc sign the .app bundle
-                        locally without copying to /Applications or touching launchd.
+  --no-install          Build, assemble, validate, and sign the .app bundle locally
+                        without copying to /Applications or touching launchd.
   --no-service-refresh  Install /Applications/Swarm Runner.app without running
                         `service install` / `launchctl bootout` (used by in-app
                         self-update so the running daemon does not bootout itself).
   -h, --help            Show this help message and exit 0.
+
+Environment variables:
+  APPLE_SIGNING_IDENTITY  Signing identity passed to `codesign --sign`. By default on
+                          macOS, auto-detects the first valid "Developer ID Application"
+                          or fallback "Apple Development" identity from the keychain so
+                          macOS permissions survive rebuilds. Set to `-` to force
+                          ad-hoc signing.
 
 Exit codes:
   0  Success
@@ -71,6 +78,32 @@ parse_package_version() {
       exit
     }
   ' "$manifest"
+}
+
+detect_signing_identity() {
+  if [[ "${APPLE_SIGNING_IDENTITY:-}" == "-" ]]; then
+    return 0
+  fi
+  if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+    printf '%s\n' "$APPLE_SIGNING_IDENTITY"
+    return 0
+  fi
+  if ! command -v security >/dev/null 2>&1; then
+    return 0
+  fi
+  (security find-identity -v -p codesigning 2>/dev/null || true) | awk '
+    /CSSMERR_/ { next }
+    /"Developer ID Application:/ && length($2) == 40 && $2 ~ /^[0-9A-Fa-f]+$/ && !dev_id {
+      dev_id = $2
+    }
+    /"Apple Development:/ && length($2) == 40 && $2 ~ /^[0-9A-Fa-f]+$/ && !apple_dev {
+      apple_dev = $2
+    }
+    END {
+      if (dev_id != "") print dev_id
+      else if (apple_dev != "") print apple_dev
+    }
+  '
 }
 
 while (($# > 0)); do
@@ -159,8 +192,14 @@ if [[ "$HOST_OS" == "Darwin" ]]; then
   printf '==> Validating Info.plist with plutil...\n' >&2
   plutil -lint "$PLIST_PATH" >&2
 
-  printf '==> Ad-hoc signing %s...\n' "$APP_BUNDLE" >&2
-  codesign --force --deep --sign - "$APP_BUNDLE" >&2
+  SIGN_IDENTITY="$(detect_signing_identity)"
+  if [[ -n "$SIGN_IDENTITY" ]]; then
+    printf '==> Signing %s with identity %s...\n' "$APP_BUNDLE" "$SIGN_IDENTITY" >&2
+    codesign --force --deep --timestamp=none --sign "$SIGN_IDENTITY" "$APP_BUNDLE" >&2
+  else
+    printf '==> Ad-hoc signing %s...\n' "$APP_BUNDLE" >&2
+    codesign --force --deep --sign - "$APP_BUNDLE" >&2
+  fi
 fi
 
 if [[ "$NO_INSTALL" -eq 1 ]]; then

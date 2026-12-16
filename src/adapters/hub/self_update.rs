@@ -20,6 +20,10 @@ use super::types::{
 
 const RESTART_FLUSH_DELAY: Duration = Duration::from_millis(250);
 const MACOS_DESKTOP_APP_PATH: &str = "/Applications/Swarm Runner.app";
+#[cfg(any(target_os = "macos", test))]
+const MACOS_CLI_CODESIGN_IDENTIFIER: &str = "dev.swarm-runner.cli";
+#[cfg(target_os = "macos")]
+const MACOS_CODESIGN_TIMEOUT: Duration = Duration::from_secs(15);
 
 struct UpdateInProgressGuard {
     flag: Arc<AtomicBool>,
@@ -326,6 +330,11 @@ async fn run_self_update_job(
         return;
     }
 
+    #[cfg(target_os = "macos")]
+    if let Some(msg) = maybe_codesign_macos_cli().await {
+        emit_progress(&events_tx, "building_cli", &msg, false, None);
+    }
+
     if rebuild_desktop {
         emit_progress(
             &events_tx,
@@ -439,5 +448,269 @@ async fn stream_command_output(
         Ok(())
     } else {
         Err(format!("command exited with status {status}"))
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_preferred_macos_signing_identity(output: &str) -> Option<String> {
+    let mut apple_dev: Option<String> = None;
+    for line in output.lines() {
+        if line.contains("CSSMERR_") {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(_index) = parts.next() else {
+            continue;
+        };
+        let Some(sha1) = parts.next() else {
+            continue;
+        };
+        if sha1.len() != 40 || !sha1.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        if line.contains("\"Developer ID Application:") {
+            return Some(sha1.to_owned());
+        }
+        if apple_dev.is_none() && line.contains("\"Apple Development:") {
+            apple_dev = Some(sha1.to_owned());
+        }
+    }
+    apple_dev
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn resolve_installed_cli_path(
+    cargo_install_root: Option<&str>,
+    cargo_home: Option<&str>,
+    home: Option<&str>,
+) -> Option<PathBuf> {
+    fn non_empty(val: Option<&str>) -> Option<&str> {
+        val.filter(|s| !s.trim().is_empty())
+    }
+    if let Some(root) = non_empty(cargo_install_root) {
+        return Some(PathBuf::from(root).join("bin").join("swarm-runner"));
+    }
+    if let Some(cargo_home_dir) = non_empty(cargo_home) {
+        return Some(
+            PathBuf::from(cargo_home_dir)
+                .join("bin")
+                .join("swarm-runner"),
+        );
+    }
+    non_empty(home).map(|h| {
+        PathBuf::from(h)
+            .join(".cargo")
+            .join("bin")
+            .join("swarm-runner")
+    })
+}
+
+#[cfg(target_os = "macos")]
+async fn cleanup_macos_codesign_temps(tmp_path: &Path) {
+    let _ = tokio::fs::remove_file(tmp_path).await;
+    let mut cstemp = tmp_path.as_os_str().to_owned();
+    cstemp.push(".cstemp");
+    let _ = tokio::fs::remove_file(PathBuf::from(cstemp)).await;
+}
+
+#[cfg(target_os = "macos")]
+async fn detect_macos_signing_identity() -> Result<Option<String>, String> {
+    match std::env::var("APPLE_SIGNING_IDENTITY") {
+        Ok(raw) if raw.trim() == "-" => {
+            return Err("APPLE_SIGNING_IDENTITY=-; skipping macOS codesign.".to_owned());
+        }
+        Ok(raw) if !raw.trim().is_empty() => return Ok(Some(raw)),
+        _ => {}
+    }
+
+    let child = TokioCommand::new("security")
+        .args(["find-identity", "-v", "-p", "codesigning"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let Ok(child) = child else {
+        return Ok(None);
+    };
+    let Ok(out_res) = tokio::time::timeout(MACOS_CODESIGN_TIMEOUT, child.wait_with_output()).await
+    else {
+        return Err(
+            "warning: macOS keychain identity lookup timed out after 15s; keeping ad-hoc signature."
+                .to_owned(),
+        );
+    };
+    let Ok(output) = out_res else {
+        return Ok(None);
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_preferred_macos_signing_identity(&stdout))
+}
+
+#[cfg(target_os = "macos")]
+async fn maybe_codesign_macos_cli() -> Option<String> {
+    let identity = match detect_macos_signing_identity().await {
+        Ok(Some(id)) => id,
+        Ok(None) => return None,
+        Err(msg) => return Some(msg),
+    };
+
+    let cargo_install_root = std::env::var("CARGO_INSTALL_ROOT").ok();
+    let cargo_home = std::env::var("CARGO_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    let bin_path = resolve_installed_cli_path(
+        cargo_install_root.as_deref(),
+        cargo_home.as_deref(),
+        home.as_deref(),
+    )?;
+    if !tokio::fs::metadata(&bin_path)
+        .await
+        .is_ok_and(|meta| meta.is_file())
+    {
+        return None;
+    }
+
+    let Some(parent) = bin_path.parent() else {
+        return Some(format!(
+            "warning: skipping macOS codesign; `{}` has no parent directory.",
+            bin_path.display()
+        ));
+    };
+    let tmp_path = parent.join(format!(".swarm-runner.codesign.{}.tmp", std::process::id()));
+    if let Err(err) = tokio::fs::copy(&bin_path, &tmp_path).await {
+        cleanup_macos_codesign_temps(&tmp_path).await;
+        return Some(format!(
+            "warning: failed to stage `{}` for codesign: {err}",
+            bin_path.display()
+        ));
+    }
+
+    let child = match TokioCommand::new("codesign")
+        .args([
+            "--force",
+            "--timestamp=none",
+            "--sign",
+            &identity,
+            "--identifier",
+            MACOS_CLI_CODESIGN_IDENTIFIER,
+        ])
+        .arg(&tmp_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) => {
+            cleanup_macos_codesign_temps(&tmp_path).await;
+            return Some(format!("warning: failed to invoke codesign: {err}"));
+        }
+    };
+
+    match tokio::time::timeout(MACOS_CODESIGN_TIMEOUT, child.wait_with_output()).await {
+        Ok(Ok(out)) if out.status.success() => {}
+        Ok(Ok(out)) => {
+            cleanup_macos_codesign_temps(&tmp_path).await;
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+            return Some(format!(
+                "warning: macOS codesign exited with {}{}",
+                out.status,
+                if stderr.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {stderr}")
+                }
+            ));
+        }
+        Ok(Err(err)) => {
+            cleanup_macos_codesign_temps(&tmp_path).await;
+            return Some(format!("warning: failed waiting for codesign: {err}"));
+        }
+        Err(_elapsed) => {
+            cleanup_macos_codesign_temps(&tmp_path).await;
+            return Some(
+                "warning: macOS codesign timed out after 15s (keychain locked or awaiting approval?); keeping ad-hoc signature."
+                    .to_owned(),
+            );
+        }
+    }
+
+    if let Err(err) = tokio::fs::rename(&tmp_path, &bin_path).await {
+        cleanup_macos_codesign_temps(&tmp_path).await;
+        return Some(format!(
+            "warning: failed to replace `{}` with signed binary: {err}",
+            bin_path.display()
+        ));
+    }
+
+    Some(format!(
+        "Signed `{}` with identity `{identity}` ({MACOS_CLI_CODESIGN_IDENTIFIER}).",
+        bin_path.display()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{
+        MACOS_CLI_CODESIGN_IDENTIFIER, parse_preferred_macos_signing_identity,
+        resolve_installed_cli_path,
+    };
+
+    #[test]
+    fn prefers_developer_id_application_over_earlier_apple_development() {
+        let output = r#"
+  1) 1CBB006BC677C9557269E6E6C44E93D14BA16A8C "Apple Development: user@example.com (TEAM111111)"
+  2) 26AA993DA436DDE420E4293DA7A73D8968A57823 "Developer ID Application: Example Corp (TEAM222222)"
+     2 valid identities found
+"#;
+        assert_eq!(
+            parse_preferred_macos_signing_identity(output),
+            Some("26AA993DA436DDE420E4293DA7A73D8968A57823".to_owned())
+        );
+        assert_eq!(MACOS_CLI_CODESIGN_IDENTIFIER, "dev.swarm-runner.cli");
+    }
+
+    #[test]
+    fn falls_back_to_apple_development_and_skips_cssmerr_entries() {
+        let output = r#"
+  1) DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF "Developer ID Application: Expired (TEAM000000)" (CSSMERR_TP_CERT_EXPIRED)
+  2) 1CBB006BC677C9557269E6E6C44E93D14BA16A8C "Apple Development: user@example.com (TEAM111111)"
+     1 valid identities found
+"#;
+        assert_eq!(
+            parse_preferred_macos_signing_identity(output),
+            Some("1CBB006BC677C9557269E6E6C44E93D14BA16A8C".to_owned())
+        );
+
+        let none_output = r#"
+  1) DEADBEEFDEADBEEFDEADBEEFDEADBEEFDEADBEEF "Developer ID Application: Revoked" (CSSMERR_TP_CERT_REVOKED)
+     0 valid identities found
+"#;
+        assert_eq!(parse_preferred_macos_signing_identity(none_output), None);
+        assert_eq!(parse_preferred_macos_signing_identity(""), None);
+    }
+
+    #[test]
+    fn installed_cli_path_respects_cargo_precedence_and_skips_empty_values() {
+        assert_eq!(
+            resolve_installed_cli_path(
+                Some("/opt/cargo-root"),
+                Some("/opt/cargo"),
+                Some("/home/u")
+            ),
+            Some(PathBuf::from("/opt/cargo-root/bin/swarm-runner"))
+        );
+        assert_eq!(
+            resolve_installed_cli_path(Some("   "), Some("/opt/cargo"), Some("/home/u")),
+            Some(PathBuf::from("/opt/cargo/bin/swarm-runner"))
+        );
+        assert_eq!(
+            resolve_installed_cli_path(None, Some(""), Some("/home/u")),
+            Some(PathBuf::from("/home/u/.cargo/bin/swarm-runner"))
+        );
+        assert_eq!(resolve_installed_cli_path(Some(""), None, Some("  ")), None);
     }
 }
