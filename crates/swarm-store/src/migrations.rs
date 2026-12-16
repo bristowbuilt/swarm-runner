@@ -1,0 +1,257 @@
+//! Explicit numbered `PRAGMA user_version` migrations for `hub.db` and `run.db`.
+//!
+//! Each slice entry is one migration step; entry `i` upgrades `user_version`
+//! from `i` to `i + 1`. Append new steps, never edit shipped ones.
+
+use rusqlite::Connection;
+
+use crate::error::StoreError;
+
+/// `hub.db` migrations (current version = `HUB_MIGRATIONS.len()`).
+pub(crate) const HUB_MIGRATIONS: &[&str] = &[HUB_V1];
+
+/// `run.db` migrations (current version = `RUN_MIGRATIONS.len()`).
+pub(crate) const RUN_MIGRATIONS: &[&str] = &[RUN_V1];
+
+const HUB_V1: &str = "
+CREATE TABLE repos (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    path TEXT NOT NULL UNIQUE,
+    default_base_branch TEXT NOT NULL,
+    github_enabled INTEGER NOT NULL DEFAULT 0,
+    config_overrides_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE runs (
+    id TEXT PRIMARY KEY,
+    repo_id TEXT NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    goal TEXT NOT NULL,
+    rigour TEXT NOT NULL,
+    state TEXT NOT NULL,
+    base_branch TEXT NOT NULL,
+    base_sha TEXT NOT NULL,
+    run_branch TEXT NOT NULL,
+    run_root_path TEXT NOT NULL,
+    max_cost_usd REAL,
+    max_turns_per_worker INTEGER NOT NULL,
+    total_input_tokens INTEGER NOT NULL DEFAULT 0,
+    total_output_tokens INTEGER NOT NULL DEFAULT 0,
+    total_cost_usd REAL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT
+);
+CREATE INDEX idx_runs_repo ON runs(repo_id);
+CREATE TABLE decision_cards (
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    gate_id TEXT,
+    code_tree_oid TEXT,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    options_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    resolution_choice TEXT,
+    resolution_note TEXT,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT,
+    PRIMARY KEY (run_id, id)
+);
+CREATE TABLE pr_babysitters (
+    id TEXT PRIMARY KEY,
+    repo_id TEXT NOT NULL REFERENCES repos(id) ON DELETE CASCADE,
+    run_id TEXT REFERENCES runs(id) ON DELETE SET NULL,
+    pr_number INTEGER NOT NULL,
+    head_sha TEXT NOT NULL,
+    base_branch TEXT NOT NULL,
+    state TEXT NOT NULL,
+    fix_rounds_used INTEGER NOT NULL DEFAULT 0,
+    max_fix_rounds INTEGER NOT NULL,
+    last_error TEXT,
+    updated_at TEXT NOT NULL
+);
+";
+
+const RUN_V1: &str = "
+CREATE TABLE run_meta (
+    singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+    run_id TEXT NOT NULL,
+    repo_id TEXT NOT NULL,
+    rigour TEXT NOT NULL,
+    state TEXT NOT NULL,
+    paused_from TEXT,
+    pause_reason TEXT,
+    required_project_checks_json TEXT NOT NULL,
+    healthy_families_json TEXT NOT NULL,
+    budget_json TEXT NOT NULL,
+    usage_json TEXT NOT NULL,
+    run_root_head TEXT,
+    code_tree_oid TEXT,
+    unreviewed_commits INTEGER NOT NULL DEFAULT 0,
+    changed_file_count INTEGER NOT NULL DEFAULT 0,
+    cli_override_reason TEXT,
+    current_spec_file_hashes_json TEXT NOT NULL,
+    ticket_builders_json TEXT NOT NULL,
+    completed_council_fix_rounds INTEGER NOT NULL DEFAULT 0,
+    next_decision_seq INTEGER NOT NULL DEFAULT 1,
+    next_council_seq INTEGER NOT NULL DEFAULT 1,
+    active_council_id TEXT
+);
+CREATE TABLE tickets (
+    id TEXT PRIMARY KEY,
+    ord INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    goal TEXT NOT NULL,
+    state TEXT NOT NULL,
+    owned_paths TEXT NOT NULL,
+    depends_on TEXT NOT NULL,
+    base_sha TEXT,
+    head_sha TEXT,
+    merged_sha TEXT,
+    revision_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE members (
+    name TEXT PRIMARY KEY,
+    role TEXT NOT NULL,
+    verifier_lens TEXT,
+    blinded INTEGER NOT NULL DEFAULT 0,
+    ticket_id TEXT REFERENCES tickets(id) ON DELETE SET NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    worktree_path TEXT,
+    state TEXT NOT NULL,
+    session_id TEXT,
+    turns_used INTEGER NOT NULL DEFAULT 0,
+    auth_token TEXT NOT NULL UNIQUE
+);
+CREATE TABLE specs (
+    id TEXT PRIMARY KEY,
+    ord INTEGER NOT NULL,
+    ticket_id TEXT NOT NULL REFERENCES tickets(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL DEFAULT 1,
+    author TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    test_paths TEXT NOT NULL,
+    non_goals TEXT NOT NULL,
+    red_test_json TEXT,
+    locked_hashes TEXT NOT NULL,
+    state TEXT NOT NULL,
+    correctness TEXT,
+    simplicity TEXT,
+    scope_fit TEXT,
+    reviewer TEXT,
+    reviewed_at TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE proofs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ticket_id TEXT REFERENCES tickets(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    commit_sha TEXT NOT NULL,
+    code_tree_oid TEXT NOT NULL,
+    actor TEXT NOT NULL,
+    passed INTEGER NOT NULL,
+    summary TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE decision_cards (
+    id TEXT PRIMARY KEY,
+    ord INTEGER NOT NULL,
+    run_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    gate_id TEXT,
+    code_tree_oid TEXT,
+    title TEXT NOT NULL,
+    body TEXT NOT NULL,
+    options_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    resolution_choice TEXT,
+    resolution_note TEXT
+);
+CREATE TABLE council_rounds (
+    id TEXT PRIMARY KEY,
+    ord INTEGER NOT NULL,
+    head_sha TEXT NOT NULL,
+    code_tree_oid TEXT NOT NULL,
+    fix_round INTEGER NOT NULL DEFAULT 0,
+    max_fix_rounds INTEGER NOT NULL DEFAULT 1,
+    degraded_single_family INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    expected_judges_json TEXT NOT NULL,
+    submitted_judges_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE council_findings (
+    row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    round_id TEXT NOT NULL REFERENCES council_rounds(id) ON DELETE CASCADE,
+    finding_id TEXT NOT NULL,
+    judge_member TEXT NOT NULL,
+    judge_family TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    audit_verdict TEXT,
+    audit_note TEXT,
+    auditor TEXT
+);
+CREATE INDEX idx_council_findings_round ON council_findings(round_id);
+CREATE TABLE turn_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    member_name TEXT NOT NULL,
+    ticket_id TEXT,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_read_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd REAL,
+    duration_ms INTEGER NOT NULL,
+    outcome TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE messages (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX idx_messages_channel ON messages(channel, seq);
+CREATE TABLE events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+";
+
+/// Applies every pending step in its own transaction; refuses databases written
+/// by a newer build (`user_version` above the known step count).
+pub(crate) fn migrate(conn: &mut Connection, steps: &[&str]) -> Result<(), StoreError> {
+    let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    let target = steps.len();
+    let applied = usize::try_from(current)
+        .ok()
+        .filter(|v| *v <= target)
+        .ok_or_else(|| {
+            StoreError::MigrationFailed(format!(
+                "database user_version {current} is not in 0..={target}; refusing to open"
+            ))
+        })?;
+    for (idx, sql) in steps.iter().enumerate().skip(applied) {
+        let version = idx + 1;
+        let fail = |err: rusqlite::Error| {
+            StoreError::MigrationFailed(format!("migration to v{version} failed: {err}"))
+        };
+        let tx = conn.transaction().map_err(fail)?;
+        tx.execute_batch(sql).map_err(fail)?;
+        tx.pragma_update(None, "user_version", version)
+            .map_err(fail)?;
+        tx.commit().map_err(fail)?;
+    }
+    Ok(())
+}
