@@ -1,0 +1,236 @@
+//! Pure wire-parser tests: session id, final text, status and usage for all four drivers.
+
+use serde_json::json;
+use swarm_core::ports::{DriverKind, TurnStatus};
+use swarm_drivers::acp_wire::{apply_update, finish_prompt, permission_reply, tool_allowed};
+use swarm_drivers::{TurnAccumulator, claude_cli, codex_cli, pi_wire};
+
+use crate::support::{R, Scene};
+
+fn feed(apply: fn(&mut TurnAccumulator, &str), lines: &[&str]) -> TurnAccumulator {
+    let mut acc = TurnAccumulator::default();
+    for line in lines {
+        apply(&mut acc, line);
+    }
+    acc
+}
+
+#[test]
+fn claude_stream_json_yields_session_text_usage_and_cost() {
+    let out = feed(
+        claude_cli::apply_line,
+        &[
+            r#"{"type":"system","subtype":"init","session_id":"s-1"}"#,
+            "not json",
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"draft"}]}}"#,
+            r#"{"type":"result","is_error":false,"result":"done","session_id":"s-1","total_cost_usd":0.5,"usage":{"input_tokens":10,"cache_creation_input_tokens":5,"output_tokens":7,"cache_read_input_tokens":3}}"#,
+        ],
+    )
+    .finish(true, "");
+    assert_eq!(out.session_id.as_deref(), Some("s-1"));
+    assert_eq!(out.final_text, "done");
+    assert_eq!(out.status, TurnStatus::Completed);
+    assert_eq!(
+        (
+            out.usage.input_tokens,
+            out.usage.output_tokens,
+            out.usage.cache_read_tokens
+        ),
+        (15, 7, 3)
+    );
+    assert_eq!(out.usage.cost_usd, Some(0.5));
+}
+
+#[test]
+fn claude_usage_limit_is_quota_and_other_errors_fail() {
+    let quota = feed(
+        claude_cli::apply_line,
+        &[r#"{"type":"result","is_error":true,"result":"Claude AI usage limit reached|1700000000"}"#],
+    )
+    .finish(false, "");
+    assert_eq!(quota.status, TurnStatus::QuotaExhausted);
+    let failed = feed(
+        claude_cli::apply_line,
+        &[r#"{"type":"result","is_error":true,"subtype":"error_during_execution","result":""}"#],
+    )
+    .finish(true, "");
+    assert_eq!(
+        failed.status,
+        TurnStatus::Failed("error_during_execution".into())
+    );
+    let crashed = TurnAccumulator::default().finish(false, "segfault");
+    assert_eq!(crashed.status, TurnStatus::Failed("segfault".into()));
+}
+
+#[test]
+fn codex_jsonl_yields_thread_text_and_split_cached_usage() {
+    let out = feed(
+        codex_cli::apply_line,
+        &[
+            r#"{"type":"thread.started","thread_id":"t-9"}"#,
+            r#"{"type":"error","message":"Reconnecting... 1/5"}"#,
+            r#"{"type":"item.completed","item":{"type":"reasoning","text":"hmm"}}"#,
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"answer"}}"#,
+            r#"{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":40,"output_tokens":9}}"#,
+        ],
+    )
+    .finish(true, "");
+    assert_eq!(out.session_id.as_deref(), Some("t-9"));
+    assert_eq!(out.final_text, "answer");
+    assert_eq!(
+        out.status,
+        TurnStatus::Completed,
+        "recovered errors do not fail a turn"
+    );
+    assert_eq!(
+        (
+            out.usage.input_tokens,
+            out.usage.cache_read_tokens,
+            out.usage.output_tokens
+        ),
+        (60, 40, 9)
+    );
+    assert_eq!(out.usage.cost_usd, None);
+}
+
+#[test]
+fn codex_failures_classify_as_quota_or_failed() {
+    let quota = feed(
+        codex_cli::apply_line,
+        &[r#"{"type":"turn.failed","error":{"message":"You've hit your usage limit."}}"#],
+    )
+    .finish(false, "");
+    assert_eq!(quota.status, TurnStatus::QuotaExhausted);
+    let failed = feed(
+        codex_cli::apply_line,
+        &[r#"{"type":"turn.failed","error":{"message":"stream disconnected"}}"#],
+    )
+    .finish(true, "");
+    assert_eq!(
+        failed.status,
+        TurnStatus::Failed("stream disconnected".into())
+    );
+}
+
+#[test]
+fn pi_events_yield_session_text_and_usage_counted_once() {
+    let mut acc = TurnAccumulator::default();
+    for event in [
+        json!({"type":"response","id":"s","success":true,"data":{"sessionId":"pi-1"}}),
+        json!({"type":"message_end","message":{"role":"user","content":"hi"}}),
+        json!({"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],
+            "usage":{"input":10,"output":4,"cacheRead":6,"cacheWrite":2,"cost":{"total":0.02}}}}),
+        json!({"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"ok"}],
+            "usage":{"input":10,"output":4}}}),
+        json!({"type":"agent_end","messages":[]}),
+    ] {
+        pi_wire::apply_event(&mut acc, &event);
+    }
+    assert!(acc.done);
+    let out = acc.finish(true, "");
+    assert_eq!(out.session_id.as_deref(), Some("pi-1"));
+    assert_eq!(out.final_text, "ok");
+    assert_eq!(out.status, TurnStatus::Completed);
+    assert_eq!(
+        (
+            out.usage.input_tokens,
+            out.usage.output_tokens,
+            out.usage.cache_read_tokens
+        ),
+        (12, 4, 6)
+    );
+    assert_eq!(out.usage.cost_usd, Some(0.02));
+}
+
+#[test]
+fn pi_errors_classify_as_quota_or_failed() {
+    let mut quota = TurnAccumulator::default();
+    pi_wire::apply_event(
+        &mut quota,
+        &json!({"type":"message_update","assistantMessageEvent":{"type":"error","reason":"429 insufficient_quota"}}),
+    );
+    assert!(quota.done);
+    assert_eq!(quota.finish(true, "").status, TurnStatus::QuotaExhausted);
+    let mut failed = TurnAccumulator::default();
+    pi_wire::apply_event(
+        &mut failed,
+        &json!({"type":"response","success":false,"error":"bad model"}),
+    );
+    assert_eq!(
+        failed.finish(true, "").status,
+        TurnStatus::Failed("bad model".into())
+    );
+}
+
+#[test]
+fn acp_updates_and_prompt_result_yield_text_usage_and_status() {
+    let mut acc = TurnAccumulator::resuming(Some("acp-1"));
+    for text in ["hello ", "world"] {
+        apply_update(
+            &mut acc,
+            &json!({"method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}}),
+        );
+    }
+    apply_update(
+        &mut acc,
+        &json!({"method":"session/update","params":{"update":{"sessionUpdate":"usage_update","cost":{"amount":0.3,"currency":"USD"}}}}),
+    );
+    let response = json!({"id":5,"result":{"stopReason":"end_turn","usage":{"inputTokens":8,"cachedWriteTokens":1,"outputTokens":2,"cachedReadTokens":4}}});
+    let out = finish_prompt(acc.clone(), &response, "");
+    assert_eq!(out.session_id.as_deref(), Some("acp-1"));
+    assert_eq!(out.final_text, "hello world");
+    assert_eq!(out.status, TurnStatus::Completed);
+    assert_eq!(
+        (
+            out.usage.input_tokens,
+            out.usage.output_tokens,
+            out.usage.cache_read_tokens
+        ),
+        (9, 2, 4)
+    );
+    assert_eq!(out.usage.cost_usd, Some(0.3));
+
+    let cancelled = finish_prompt(
+        acc.clone(),
+        &json!({"id":5,"result":{"stopReason":"cancelled"}}),
+        "",
+    );
+    assert_eq!(cancelled.status, TurnStatus::Cancelled);
+    let quota = finish_prompt(
+        acc.clone(),
+        &json!({"id":5,"error":{"code":429,"message":"RESOURCE_EXHAUSTED: check quota"}}),
+        "",
+    );
+    assert_eq!(quota.status, TurnStatus::QuotaExhausted);
+    let failed = finish_prompt(
+        acc,
+        &json!({"id":5,"error":{"code":-32603,"message":"internal"}}),
+        "",
+    );
+    assert_eq!(failed.status, TurnStatus::Failed("internal".into()));
+}
+
+#[test]
+fn acp_permissions_follow_the_turn() -> R {
+    let scene = Scene::new()?;
+    let mut req = scene.request(DriverKind::Acp, "agy", "x")?;
+    assert!(tool_allowed(&req, Some("execute"), Some("cargo test")));
+    req.sandbox.read_only = true;
+    assert!(tool_allowed(&req, Some("execute"), Some("git log")));
+    assert!(!tool_allowed(&req, Some("edit"), Some("src/lib.rs")));
+    req.blinded = true;
+    assert!(!tool_allowed(&req, Some("execute"), Some("git log")));
+    assert!(tool_allowed(&req, Some("read"), Some("src/lib.rs")));
+    assert!(tool_allowed(
+        &req,
+        Some("execute"),
+        Some("MCP Tool swarm/post")
+    ));
+    let ask = json!({"id":3,"params":{"options":[{"optionId":"y","kind":"allow_once"},{"optionId":"n","kind":"reject_once"}]}});
+    assert_eq!(
+        permission_reply(&ask, false).pointer("/result/outcome/optionId"),
+        Some(&json!("n"))
+    );
+    assert_eq!(permission_reply(&ask, true).pointer("/id"), Some(&json!(3)));
+    Ok(())
+}

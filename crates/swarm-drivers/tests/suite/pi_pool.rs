@@ -1,0 +1,90 @@
+//! Pi RPC on the warm `StdioRpcPool`: worker reuse, crash eviction and respawn.
+
+use std::time::Duration;
+
+use swarm_core::ports::{DriverKind, TurnStatus};
+use swarm_drivers::{DriverError, DriverExecutor, LiveDriverExecutor};
+use tokio::sync::watch;
+
+use crate::support::{FAKE_PI, R, Scene};
+
+const TURN: Duration = Duration::from_secs(20);
+
+fn idle() -> watch::Receiver<bool> {
+    watch::channel(false).1
+}
+
+fn pid(text: &str) -> Option<&str> {
+    text.strip_prefix("pid=")?.split_whitespace().next()
+}
+
+#[tokio::test]
+async fn pi_reuses_one_worker_then_respawns_after_a_crash() -> R {
+    let scene = Scene::new()?;
+    let fake = scene.script("pi", FAKE_PI)?;
+    let exec = LiveDriverExecutor::default();
+    let req = scene.request(DriverKind::PiRpc, &fake, "first")?;
+
+    let first = exec.execute_turn(&req, TURN, idle()).await?;
+    assert_eq!(first.status, TurnStatus::Completed, "{first:?}");
+    assert!(first.final_text.ends_with("turn=1"), "{first:?}");
+    let first_pid = pid(&first.final_text).ok_or("no pid")?.to_owned();
+    assert_eq!(first.session_id, Some(format!("pi-sess-{first_pid}")));
+    assert_eq!(
+        (
+            first.usage.input_tokens,
+            first.usage.output_tokens,
+            first.usage.cache_read_tokens
+        ),
+        (12, 5, 3),
+        "usage counted once per assistant message"
+    );
+    assert_eq!(first.usage.cost_usd, Some(0.01));
+    assert_eq!(exec.pi_pool().warm_count().await, 1);
+
+    let mut again = scene.request(DriverKind::PiRpc, &fake, "second")?;
+    again.session_id.clone_from(&first.session_id);
+    let second = exec.execute_turn(&again, TURN, idle()).await?;
+    assert_eq!(
+        pid(&second.final_text),
+        Some(first_pid.as_str()),
+        "warm worker reused"
+    );
+    assert!(second.final_text.ends_with("turn=2"), "{second:?}");
+
+    let crash = scene.request(DriverKind::PiRpc, &fake, "die now")?;
+    let err = exec.execute_turn(&crash, TURN, idle()).await;
+    assert!(matches!(err, Err(DriverError::Protocol(_))), "{err:?}");
+    assert_eq!(
+        exec.pi_pool().warm_count().await,
+        0,
+        "crashed worker evicted"
+    );
+
+    let after = exec.execute_turn(&req, TURN, idle()).await?;
+    assert_eq!(after.status, TurnStatus::Completed, "{after:?}");
+    let new_pid = pid(&after.final_text).ok_or("no pid")?;
+    assert_ne!(new_pid, first_pid, "respawned");
+    assert!(after.final_text.ends_with("turn=1"));
+
+    exec.shutdown().await;
+    assert_eq!(exec.pi_pool().warm_count().await, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn pi_workers_are_keyed_per_member() -> R {
+    let scene = Scene::new()?;
+    let fake = scene.script("pi", FAKE_PI)?;
+    let exec = LiveDriverExecutor::default();
+    let a = scene.request(DriverKind::PiRpc, &fake, "a")?;
+    let mut b = scene.request(DriverKind::PiRpc, &fake, "b")?;
+    b.member = swarm_core::ids::MemberName::parse("builder-2")?;
+    let out_a = exec.execute_turn(&a, TURN, idle()).await?;
+    let out_b = exec.execute_turn(&b, TURN, idle()).await?;
+    assert_ne!(pid(&out_a.final_text), pid(&out_b.final_text));
+    assert_eq!(exec.pi_pool().warm_count().await, 2);
+    exec.release_run(&a.run_id).await;
+    assert_eq!(exec.pi_pool().warm_count().await, 0);
+    Ok(())
+}
