@@ -1,0 +1,146 @@
+//! Row models for `hub.db` and the operational (non-snapshot) tables of `run.db`.
+
+use serde::{Deserialize, Serialize};
+use swarm_core::config::ConfigLayer;
+use swarm_core::gates::DecisionCard;
+use swarm_core::ids::{CommitSha, MemberName, RepoId, RunId, TicketId};
+use swarm_core::ports::{DomainEvent, RepoRecord, RunRecord, TurnStatus};
+use swarm_core::scheduler::RunState;
+use swarm_core::types::{MemberRecord, Rigour, UsageMetrics};
+
+/// Full `hub.db` `repos` row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HubRepoEntry {
+    pub id: RepoId,
+    pub name: String,
+    pub path: String,
+    pub default_base_branch: String,
+    pub github_enabled: bool,
+    /// Per-repo config layer overrides (`config_overrides_json`).
+    pub config_overrides: ConfigLayer,
+    pub created_at_utc: String,
+}
+
+impl HubRepoEntry {
+    pub fn to_repo_record(&self) -> RepoRecord {
+        RepoRecord {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            path: self.path.clone(),
+            created_at_utc: self.created_at_utc.clone(),
+        }
+    }
+}
+
+/// Full `hub.db` `runs` row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HubRunEntry {
+    pub id: RunId,
+    pub repo_id: RepoId,
+    pub title: String,
+    pub goal: String,
+    pub rigour: Rigour,
+    pub state: RunState,
+    pub base_branch: String,
+    pub base_sha: CommitSha,
+    pub run_branch: String,
+    pub run_root_path: String,
+    pub max_cost_usd: Option<f64>,
+    pub max_turns_per_worker: u32,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cost_usd: Option<f64>,
+    pub created_at_utc: String,
+    pub updated_at_utc: String,
+    pub finished_at_utc: Option<String>,
+}
+
+impl HubRunEntry {
+    pub fn to_run_record(&self) -> RunRecord {
+        RunRecord {
+            id: self.id.clone(),
+            repo_id: self.repo_id.clone(),
+            title: self.title.clone(),
+            goal: self.goal.clone(),
+            rigour: self.rigour,
+            state: self.state,
+            base_sha: self.base_sha.clone(),
+            created_at_utc: self.created_at_utc.clone(),
+            updated_at_utc: self.updated_at_utc.clone(),
+        }
+    }
+}
+
+/// `hub.db` `decision_cards` row: the card plus its persistence timestamps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubDecisionEntry {
+    pub card: DecisionCard,
+    pub created_at_utc: String,
+    pub resolved_at_utc: Option<String>,
+}
+
+/// Lifecycle of a PR babysitter watcher.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrBabysitterState {
+    Watching,
+    Fixing,
+    Merged,
+    Closed,
+    Failed,
+}
+
+/// `hub.db` `pr_babysitters` row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrBabysitterRecord {
+    pub id: String,
+    pub repo_id: RepoId,
+    pub run_id: Option<RunId>,
+    pub pr_number: u64,
+    pub head_sha: CommitSha,
+    pub base_branch: String,
+    pub state: PrBabysitterState,
+    pub fix_rounds_used: u32,
+    pub max_fix_rounds: u32,
+    pub last_error: Option<String>,
+    pub updated_at_utc: String,
+}
+
+/// `run.db` `members` row. The resumable session id lives in `record.session_id`;
+/// `auth_token` is the member's MCP bearer token and never leaves the store
+/// through `RunSnapshot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemberSessionRow {
+    pub record: MemberRecord,
+    pub auth_token: String,
+}
+
+/// `run.db` `turn_usage` row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TurnUsageRow {
+    pub member: MemberName,
+    pub ticket_id: Option<TicketId>,
+    pub provider: String,
+    pub model: String,
+    pub usage: UsageMetrics,
+    pub outcome: TurnStatus,
+    pub created_at_utc: String,
+}
+
+/// `run.db` `messages` row (board / steering channel message).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BoardMessage {
+    pub seq: i64,
+    pub channel: String,
+    pub sender: String,
+    pub body: String,
+    pub created_at_utc: String,
+}
+
+/// `run.db` `events` row.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredEvent {
+    pub seq: i64,
+    pub event: DomainEvent,
+    pub created_at_utc: String,
+}
