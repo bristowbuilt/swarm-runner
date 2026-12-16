@@ -2612,7 +2612,7 @@ fn b6_swift_jig_runs_swiftlint_when_installed_and_configured() {
         "swift fast --base",
     );
 
-    // Fast mode with a base and no Swift change: no lint, the build still runs.
+    // Fast mode with a base and no Swift or Package manifest change: skipped completely.
     let docs = docs_only_repo(&swift_files(Some(".swiftlint.yml")));
     let (code, out) = run_jig(
         &script,
@@ -2623,9 +2623,36 @@ fn b6_swift_jig_runs_swiftlint_when_installed_and_configured() {
     );
     check_exit(&mut c, code, 0, &out, "swift fast --base, no Swift change");
     c.check(
+        shims.calls_of("swiftlint").is_empty() && shims.calls_of("swift").is_empty(),
+        format!(
+            "swift fast --base, no Swift change: nothing runs; calls:\n{}",
+            shims.transcript()
+        ),
+    );
+    c.check(
+        out.to_lowercase().contains("skip"),
+        format!("swift fast --base, no Swift change: says it skipped; output:\n{out}"),
+    );
+
+    // Only Package.swift changed: no SwiftLint run, `swift build` still runs.
+    let manifest = jig_repo(&swift_files(Some(".swiftlint.yml")));
+    commit(
+        &manifest.dir,
+        &[("Package.swift", "// swift-tools-version:5.10\n")],
+        "bump swift tools",
+    );
+    let (code, out) = run_jig(
+        &script,
+        &shims,
+        &["--mode", "fast", "--base", manifest.base.as_str()],
+        &manifest.dir,
+        None,
+    );
+    check_exit(&mut c, code, 0, &out, "swift fast --base, manifest change");
+    c.check(
         shims.calls_of("swiftlint").is_empty() && shims.called_with("swift", &["build"]),
         format!(
-            "swift fast --base, no Swift change: no lint, `swift build` runs; calls:\n{}",
+            "swift fast --base, manifest change: no lint, `swift build` runs; calls:\n{}",
             shims.transcript()
         ),
     );

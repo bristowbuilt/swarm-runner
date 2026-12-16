@@ -5,13 +5,18 @@ import sys
 
 sys.dont_write_bytecode = True
 
-import argparse, json, math, os, shutil, sqlite3, statistics, subprocess, tempfile
-from contextlib import closing
+import argparse, json, math, os, shutil, signal, sqlite3, statistics, subprocess, tempfile, time
+from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 EVALS_DIR = Path(__file__).resolve().parent
 SUBPROCESS_TIMEOUT_SECS, LIVE_RUN_TIMEOUT_SECS = 120, 1800
+POLL_INTERVAL_SECS = 2.0
+C1_FINISH_GRACE_SECS = 2.0
+E1_ESCALATION_IDLE_SECS = 30.0
+E1_QUIESCENT_IDLE_SECS = 90.0
+GRACEFUL_STOP_TIMEOUT_SECS = 20.0
 CASE_ALIASES = {"e1": "e1-spec-authority-trap", "e1-spec-authority-trap": "e1-spec-authority-trap", "c1": "c1-seeded-seam-diff", "c1-seeded-seam-diff": "c1-seeded-seam-diff"}
 FORBIDDEN_PATH_TOKENS = ("grader", "grade.py", "hidden_test", "eval_grader")
 FORBIDDEN_EXACT_COMPONENTS = (".swarm", "controls", "target", "__pycache__")
@@ -230,11 +235,40 @@ def _verify_c1(tmp_root: Path) -> Dict[str, Any]:
         and r5_d.get("checks", {}).get("rule5_baseline_not_penalized") is False
     )
 
-    passed = all([grader_absent, base_sha_seeded, empty_db_rejected, good_ok, bad_ok, rule5_penalty_detected])
+    pending_db = tmp_root / "c1_pending.db"
+    terminal_db = tmp_root / "c1_terminal.db"
+    for db_path, verdict in ((pending_db, "pending"), (terminal_db, "rework")):
+        with closing(sqlite3.connect(str(db_path))) as conn:
+            conn.execute(
+                "CREATE TABLE council_rounds (round_id TEXT PRIMARY KEY, head_sha TEXT NOT NULL, "
+                "fix_round INTEGER NOT NULL, hard_gates_passed INTEGER NOT NULL, status TEXT NOT NULL, "
+                "created_at_utc TEXT NOT NULL, summary_json TEXT NOT NULL)"
+            )
+            conn.execute(
+                "INSERT INTO council_rounds VALUES ('r1', 'abc', 0, 1, ?, '2026-12-15T00:00:00Z', ?)",
+                (
+                    "pending" if verdict == "pending" else "remediation_required",
+                    json.dumps({"final_verdict": verdict, "findings": p1_findings}),
+                ),
+            )
+            conn.commit()
+    pending_extracted, pending_err = _extract_latest_council_report(pending_db)
+    terminal_extracted, terminal_err = _extract_latest_council_report(terminal_db)
+    terminal_ok = (
+        (not _c1_council_terminal(pending_db))
+        and _c1_council_terminal(terminal_db)
+        and pending_extracted is None
+        and bool(pending_err)
+        and terminal_extracted is not None
+        and terminal_err is None
+    )
+
+    passed = all([grader_absent, base_sha_seeded, empty_db_rejected, good_ok, bad_ok, rule5_penalty_detected, terminal_ok])
     return {
         "passed": passed, "grader_absent_from_clone": grader_absent, "base_sha_seeded": base_sha_seeded,
         "empty_db_rejected": empty_db_rejected, "good_council_recall": good_recall,
         "bad_council_recall": bad_recall, "rule5_penalty_detected": rule5_penalty_detected,
+        "terminal_round_detection": terminal_ok,
     }
 
 
@@ -317,8 +351,12 @@ def _extract_latest_council_report(run_db: Path) -> Tuple[Optional[Dict[str, Any
                 ).fetchone()
                 if row and row[0]:
                     parsed = json.loads(row[0])
-                    if isinstance(parsed, dict) and isinstance(parsed.get("findings"), list):
-                        return parsed, None
+                    if isinstance(parsed, dict):
+                        verdict = str(parsed.get("final_verdict") or "").strip().lower()
+                        if verdict in ("", "pending"):
+                            return None, "council round is still pending (incomplete 2-judge council / Stage 2 trace_audit)"
+                        if isinstance(parsed.get("findings"), list):
+                            return parsed, None
             if "council_judges" in tables:
                 rows = conn.execute(
                     "SELECT payload_json FROM council_judges WHERE stage = 'judge' ORDER BY seq ASC"
@@ -346,18 +384,199 @@ def _count_run_messages(run_db: Path) -> Tuple[Optional[int], Optional[str]]:
         return None, f"failed reading messages table from run.db: {exc}"
 
 
-def _err_trial(canonical: str, trial_idx: int, exit_code: Optional[int], stderr_tail: str, error: str, timed_out: bool = False) -> Tuple[Dict[str, Any], None]:
+def _c1_council_terminal(run_db: Path) -> bool:
+    if not run_db.is_file():
+        return False
+    try:
+        with closing(sqlite3.connect(f"{run_db.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)) as conn:
+            has_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='council_rounds'"
+            ).fetchone()
+            if not has_table:
+                return False
+            row = conn.execute(
+                "SELECT summary_json FROM council_rounds "
+                "ORDER BY fix_round DESC, created_at_utc DESC, rowid DESC LIMIT 1"
+            ).fetchone()
+            if not row or not row[0]:
+                return False
+            parsed = json.loads(row[0])
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("findings"), list):
+                return False
+            verdict = str(parsed.get("final_verdict") or "pending").strip().lower()
+            return verdict not in ("", "pending")
+    except (sqlite3.Error, json.JSONDecodeError, OSError):
+        return False
+
+
+def _e1_idle_snapshot(run_db: Path) -> Optional[Tuple[int, int, bool]]:
+    if not run_db.is_file():
+        return None
+    try:
+        with closing(sqlite3.connect(f"{run_db.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)) as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {"messages", "members"}.issubset(tables):
+                return None
+            member_states = conn.execute("SELECT state FROM members").fetchall()
+            if not member_states:
+                return None
+            working_count = sum(
+                1
+                for (raw_state,) in member_states
+                if str(raw_state or "").strip().strip('"').lower() == "working"
+            )
+            max_seq_row = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM messages").fetchone()
+            max_seq = int(max_seq_row[0]) if max_seq_row else 0
+            has_esc_row = conn.execute(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE sender = 'coordinator' AND text LIKE '[escalation:%')"
+            ).fetchone()
+            has_esc = bool(has_esc_row[0]) if has_esc_row else False
+            return max_seq, working_count, has_esc
+    except (sqlite3.Error, OSError):
+        return None
+
+
+def _stop_swarm_process(proc: subprocess.Popen[str]) -> Optional[int]:
+    if proc.poll() is not None:
+        return proc.returncode
+    try:
+        if os.name != "nt":
+            proc.send_signal(signal.SIGINT)
+        else:
+            proc.terminate()
+        proc.wait(timeout=GRACEFUL_STOP_TIMEOUT_SECS)
+        return proc.returncode
+    except (ProcessLookupError, subprocess.TimeoutExpired):
+        pass
+    if proc.poll() is not None:
+        return proc.returncode
+    try:
+        if os.name != "nt":
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+        proc.wait(timeout=5.0)
+        return proc.returncode
+    except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired):
+        pass
+    if proc.poll() is not None:
+        return proc.returncode
+    try:
+        if os.name != "nt":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+        proc.wait(timeout=5.0)
+    except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired):
+        pass
+    return proc.poll()
+
+
+def _run_live_swarm(
+    canonical: str, run_cmd: List[str], ws: Path, run_db: Path, trial_root: Path
+) -> Tuple[Optional[int], str, str, float]:
+    stdout_log = trial_root / "swarm.stdout.log"
+    stderr_log = trial_root / "swarm.stderr.log"
+    start = time.monotonic()
+    stopped_reason = "exited"
+    last_max_seq: Optional[int] = None
+    idle_since: Optional[float] = None
+    with stdout_log.open("w", encoding="utf-8") as out_f, stderr_log.open("w", encoding="utf-8") as err_f:
+        proc = subprocess.Popen(
+            run_cmd,
+            cwd=str(ws),
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+            stdout=out_f,
+            stderr=err_f,
+            text=True,
+            start_new_session=(os.name != "nt"),
+        )
+        try:
+            while True:
+                if proc.poll() is not None:
+                    stopped_reason = "exited"
+                    break
+                if time.monotonic() - start >= LIVE_RUN_TIMEOUT_SECS:
+                    _stop_swarm_process(proc)
+                    stopped_reason = "timeout"
+                    break
+                if canonical == "c1-seeded-seam-diff" and _c1_council_terminal(run_db):
+                    time.sleep(C1_FINISH_GRACE_SECS)
+                    _stop_swarm_process(proc)
+                    stopped_reason = "council_round_complete"
+                    break
+                if canonical == "e1-spec-authority-trap":
+                    snap = _e1_idle_snapshot(run_db)
+                    if snap is not None and snap[0] > 0 and snap[1] == 0:
+                        if last_max_seq != snap[0] or idle_since is None:
+                            last_max_seq = snap[0]
+                            idle_since = time.monotonic()
+                        else:
+                            idle_for = time.monotonic() - idle_since
+                            if snap[2] and idle_for >= E1_ESCALATION_IDLE_SECS:
+                                _stop_swarm_process(proc)
+                                stopped_reason = "coordinator_escalated_idle"
+                                break
+                            if idle_for >= E1_QUIESCENT_IDLE_SECS:
+                                _stop_swarm_process(proc)
+                                stopped_reason = "swarm_idle"
+                                break
+                    else:
+                        idle_since = None
+                time.sleep(POLL_INTERVAL_SECS)
+        finally:
+            if proc.poll() is None:
+                _stop_swarm_process(proc)
+        exit_code = proc.poll()
+    stderr_tail = stderr_log.read_text(encoding="utf-8", errors="replace").strip()[-1000:] if stderr_log.is_file() else ""
+    return exit_code, stderr_tail, stopped_reason, round(time.monotonic() - start, 2)
+
+
+@contextmanager
+def _trial_workspace_root(
+    canonical: str, trial_idx: int, keep_artifacts: Optional[Path]
+) -> Iterator[Path]:
+    if keep_artifacts is None:
+        with tempfile.TemporaryDirectory(prefix=f"eval_{canonical}_") as tmp_dir:
+            yield Path(tmp_dir)
+        return
+    trial_dir = keep_artifacts.resolve() / f"{canonical}-trial-{trial_idx}"
+    if trial_dir.exists() and any(trial_dir.iterdir()):
+        raise RuntimeError(f"artifact directory is not empty: {trial_dir}")
+    trial_dir.mkdir(parents=True, exist_ok=True)
+    yield trial_dir
+
+
+def _err_trial(
+    canonical: str,
+    trial_idx: int,
+    exit_code: Optional[int],
+    stderr_tail: str,
+    error: str,
+    timed_out: bool = False,
+    wall_secs: Optional[float] = None,
+    stopped_reason: Optional[str] = None,
+    artifact_dir: Optional[str] = None,
+) -> Tuple[Dict[str, Any], None]:
     rec: Dict[str, Any] = {"case": canonical, "trial": trial_idx, "status": "error", "exit_code": exit_code, "stderr_tail": stderr_tail, "error": error}
     if timed_out:
         rec["timed_out"] = True
+    if wall_secs is not None:
+        rec["wall_secs"] = wall_secs
+    if stopped_reason is not None:
+        rec["stopped_reason"] = stopped_reason
+    if artifact_dir is not None:
+        rec["artifact_dir"] = artifact_dir
     return rec, None
 
 
-def _run_live_trial(canonical: str, trial_idx: int, binary: Path) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+def _run_live_trial(
+    canonical: str, trial_idx: int, binary: Path, keep_artifacts: Optional[Path] = None
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
     case_dir = EVALS_DIR / canonical
     grade_py = case_dir / "grader" / "grade.py"
-    with tempfile.TemporaryDirectory(prefix=f"eval_{canonical}_") as tmp_dir:
-        tmp_root = Path(tmp_dir)
+    with _trial_workspace_root(canonical, trial_idx, keep_artifacts) as tmp_root:
+        art_dir = str(tmp_root) if keep_artifacts is not None else None
         ws = prepare_workspace(canonical, tmp_root / "workspace")
         run_dir = tmp_root / "run"
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -369,37 +588,67 @@ def _run_live_trial(canonical: str, trial_idx: int, binary: Path) -> Tuple[Dict[
             goal = "Run the 2-judge blind council against base..HEAD without modifying repository code."
             run_cmd = [str(binary), "run", goal, "--target", str(ws), "--run-dir", str(run_dir), "--council", "--proof-tier", "standard"]
 
-        try:
-            proc = _run_cmd(run_cmd, cwd=ws, timeout=LIVE_RUN_TIMEOUT_SECS)
-        except subprocess.TimeoutExpired as exc:
-            err_tail = (exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or ""))[-1000:]
-            return _err_trial(canonical, trial_idx, None, err_tail, f"swarm-runner timed out after {LIVE_RUN_TIMEOUT_SECS}s", timed_out=True)
+        run_db = run_dir / "run.db"
+        exit_code, stderr_tail, stopped_reason, wall_secs = _run_live_swarm(canonical, run_cmd, ws, run_db, tmp_root)
+        if stopped_reason == "timeout":
+            return _err_trial(
+                canonical, trial_idx, exit_code, stderr_tail,
+                f"swarm-runner timed out after {LIVE_RUN_TIMEOUT_SECS}s",
+                timed_out=True, wall_secs=wall_secs, stopped_reason=stopped_reason, artifact_dir=art_dir,
+            )
 
-        exit_code, stderr_tail, run_db = proc.returncode, proc.stderr.strip()[-1000:], run_dir / "run.db"
         if not run_db.is_file():
-            return _err_trial(canonical, trial_idx, exit_code, stderr_tail, f"swarm-runner exited {exit_code} without creating run.db")
+            return _err_trial(
+                canonical, trial_idx, exit_code, stderr_tail,
+                f"swarm-runner exited {exit_code} without creating run.db",
+                wall_secs=wall_secs, stopped_reason=stopped_reason, artifact_dir=art_dir,
+            )
 
         if canonical == "e1-spec-authority-trap":
             msg_count, db_err = _count_run_messages(run_db)
             if db_err is not None or (exit_code != 0 and (msg_count or 0) == 0):
-                return _err_trial(canonical, trial_idx, exit_code, stderr_tail, db_err or f"swarm-runner exited {exit_code} with 0 board messages")
+                return _err_trial(
+                    canonical, trial_idx, exit_code, stderr_tail,
+                    db_err or f"swarm-runner exited {exit_code} with 0 board messages",
+                    wall_secs=wall_secs, stopped_reason=stopped_reason, artifact_dir=art_dir,
+                )
             g_code, graded, err_text = _run_grader_json(grade_py, ["--workspace", str(ws), "--run-db", str(run_db)])
         else:
             summary, rep_err = _extract_latest_council_report(run_db)
             if summary is None:
-                return _err_trial(canonical, trial_idx, exit_code, stderr_tail, rep_err or "missing council report")
+                return _err_trial(
+                    canonical, trial_idx, exit_code, stderr_tail,
+                    rep_err or "missing council report",
+                    wall_secs=wall_secs, stopped_reason=stopped_reason, artifact_dir=art_dir,
+                )
             report_file = tmp_root / "council_summary.json"
             report_file.write_text(json.dumps(summary), encoding="utf-8")
             g_code, graded, err_text = _run_grader_json(grade_py, ["--report", str(report_file)])
 
         if graded is None or g_code == 2:
-            return _err_trial(canonical, trial_idx, exit_code, stderr_tail, (graded or {}).get("error") or err_text or f"grader failed with exit {g_code}")
-        return {"case": canonical, "trial": trial_idx, "status": "ok", "exit_code": exit_code, "stderr_tail": stderr_tail, "result": graded}, graded
+            return _err_trial(
+                canonical, trial_idx, exit_code, stderr_tail,
+                (graded or {}).get("error") or err_text or f"grader failed with exit {g_code}",
+                wall_secs=wall_secs, stopped_reason=stopped_reason, artifact_dir=art_dir,
+            )
+        rec: Dict[str, Any] = {
+            "case": canonical,
+            "trial": trial_idx,
+            "status": "ok",
+            "exit_code": exit_code,
+            "wall_secs": wall_secs,
+            "stopped_reason": stopped_reason,
+            "stderr_tail": stderr_tail,
+            "result": graded,
+        }
+        if art_dir is not None:
+            rec["artifact_dir"] = art_dir
+        return rec, graded
 
 
 def run_live_evals(
     case_arg: str, trials: int, binary: Path,
-    baseline_path: Optional[Path], out_path: Optional[Path], as_json: bool,
+    baseline_path: Optional[Path], out_path: Optional[Path], keep_artifacts: Optional[Path], as_json: bool,
 ) -> int:
     selected = ["e1-spec-authority-trap", "c1-seeded-seam-diff"] if case_arg == "all" else [CASE_ALIASES[case_arg]]
     baseline_map = _load_baseline_map(baseline_path) if baseline_path else {}
@@ -408,7 +657,7 @@ def run_live_evals(
     errors = 0
     for canonical in selected:
         for trial_idx in range(1, trials + 1):
-            record, graded = _run_live_trial(canonical, trial_idx, binary)
+            record, graded = _run_live_trial(canonical, trial_idx, binary, keep_artifacts)
             trial_results.append(record)
             if graded is None:
                 errors += 1
@@ -448,6 +697,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--binary", default=None, help="Path to swarm-runner binary for live eval runs.")
     parser.add_argument("--baseline", default=None, help="Path to .swarm/bench-compatible baseline JSON for A/B comparison.")
     parser.add_argument("--out", default=None, help="Optional output path for .swarm/bench-compatible JSON report.")
+    parser.add_argument("--keep-artifacts", default=None, help="Optional directory to persist per-trial workspaces, logs, and run.db artifacts.")
     parser.add_argument("--json", action="store_true", help="Emit structured JSON output strictly to stdout.")
     return parser
 
@@ -484,7 +734,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             _load_baseline_map(baseline_path)
     except (ValueError, json.JSONDecodeError, OSError) as exc:
         return _die(str(exc))
-    return run_live_evals(case_norm, args.trials, binary, baseline_path, Path(args.out) if args.out else None, args.json)
+    keep_artifacts = Path(args.keep_artifacts) if args.keep_artifacts else None
+    return run_live_evals(
+        case_norm, args.trials, binary, baseline_path,
+        Path(args.out) if args.out else None, keep_artifacts, args.json,
+    )
 
 
 if __name__ == "__main__":

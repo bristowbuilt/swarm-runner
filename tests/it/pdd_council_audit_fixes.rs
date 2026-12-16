@@ -512,6 +512,94 @@ fn audit_p1_2_downgrade_after_council_start_supersedes_gate_and_retires_judges()
 }
 
 #[test]
+fn audit_pending_council_provider_outage_unblocks_downgrade_and_relaunch_resets_flag() {
+    let run = AuditRun::open("pending-outage-downgrade", 2);
+    run.land(&[("src/lib.rs", "pub fn v() -> u32 { 2 }\n")], "v2");
+    run.launch().expect("launch");
+
+    assert!(
+        run.broker
+            .downgrade_council_to_single_reviewer(
+                &run.coord,
+                "Trying to downgrade Pending council before any provider outage",
+            )
+            .is_err(),
+        "Pending council without outage escalation must still refuse downgrade"
+    );
+
+    let esc = run
+        .broker
+        .launch_blind_council(&run.coord, Some(&[ProviderId::Claude]), Some(false))
+        .expect("single-family outage should escalate cleanly");
+    assert_eq!(esc["outcome"], "escalate_single_family");
+
+    let downgraded = run
+        .broker
+        .downgrade_council_to_single_reviewer(
+            &run.coord,
+            "Owner approved fallback after mid-council provider outage escalation",
+        )
+        .expect("Pending council with single-family outage escalation must allow downgrade");
+    assert_eq!(downgraded["status"], "downgraded");
+
+    let status = run
+        .broker
+        .council_status(&run.coord)
+        .expect("council status");
+    assert_eq!(status["active"], json!(false));
+    for j in [J1, J2] {
+        assert_eq!(
+            run.record(j).map(|m| m.state),
+            Some(swarm_runner::core::types::MemberState::Killed),
+            "downgrade must retire live judge `{j}`"
+        );
+    }
+    let gate = run.broker.evaluate_completion_gate(None).expect("gate");
+    assert!(
+        gate.passed,
+        "completion gate must pass after outage downgrade: {:?}",
+        gate.blockers
+    );
+
+    // Launching a new 2-judge council clears the single-family outage flag so Pending refuses again,
+    // and TriggerRemediation refuses even if a single-family outage escalation occurred earlier.
+    run.land(&[("src/lib.rs", "pub fn v() -> u32 { 3 }\n")], "v3");
+    let relaunched = run.launch().expect("relaunch 2-judge council");
+    assert_eq!(relaunched["status"], "started");
+    assert!(
+        run.broker
+            .downgrade_council_to_single_reviewer(
+                &run.coord,
+                "Trying to downgrade freshly launched Pending council",
+            )
+            .is_err(),
+        "relaunching a 2-judge council must clear single-family outage flag"
+    );
+
+    let esc2 = run
+        .broker
+        .launch_blind_council(&run.coord, Some(&[ProviderId::Claude]), Some(false))
+        .expect("outage while Pending");
+    assert_eq!(esc2["outcome"], "escalate_single_family");
+
+    run.submit("council-judge-r2-1", judge_p1("council-judge-r2-1", "f-r2"))
+        .expect("r2 j1");
+    run.submit("council-judge-r2-2", judge_clean("council-judge-r2-2"))
+        .expect("r2 j2");
+    run.submit("rita-reviewer", concede_p1("f-r2", "council-judge-r2-1"))
+        .expect("r2 audit");
+    assert!(
+        run.broker
+            .downgrade_council_to_single_reviewer(
+                &run.coord,
+                "Trying to downgrade TriggerRemediation council despite prior outage flag",
+            )
+            .is_err(),
+        "TriggerRemediation council must refuse downgrade even after a prior outage escalation"
+    );
+}
+
+#[test]
 fn audit_p1_3_restart_clears_stale_sql_council_tables_and_rolls_back_atomically() {
     let run = AuditRun::open("p1-3-sql-restart", 2);
     let head1 = run.land(&[("src/lib.rs", "pub fn v() -> u32 { 2 }\n")], "v2");
