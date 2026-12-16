@@ -1,0 +1,125 @@
+//! Host-wide build-job limiting and the tree-OID keyed, singleflight check cache.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use swarm_core::gates::ProofKind;
+use swarm_core::ids::TreeOid;
+use swarm_core::ports::{CheckOutcome, CheckStatus};
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
+
+use crate::error::CheckError;
+
+/// `(available CPUs / 2).clamp(1, 4)`: build jobs are themselves parallel, so half the cores
+/// keeps a few concurrent `cargo`/`tsc` runs from thrashing the host.
+pub fn default_max_build_jobs() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    (cpus / 2).clamp(1, 4)
+}
+
+/// Caps concurrent build/test jobs host-wide (`budget.max_concurrent_build_jobs`).
+#[derive(Debug, Clone)]
+pub struct BuildJobLimiter {
+    semaphore: Arc<Semaphore>,
+    max: usize,
+}
+
+impl BuildJobLimiter {
+    /// A limiter admitting `max` concurrent jobs; `max` must be `>= 1`.
+    pub fn new(max: usize) -> Result<Self, CheckError> {
+        if max == 0 {
+            return Err(CheckError::InvalidInput(
+                "max_concurrent_build_jobs must be >= 1".to_owned(),
+            ));
+        }
+        Ok(Self {
+            semaphore: Arc::new(Semaphore::new(max)),
+            max,
+        })
+    }
+
+    /// Waits for a job slot; the slot frees when the permit drops.
+    pub async fn acquire(&self) -> Result<OwnedSemaphorePermit, CheckError> {
+        Arc::clone(&self.semaphore)
+            .acquire_owned()
+            .await
+            .map_err(|e| CheckError::InvalidInput(format!("build job limiter closed: {e}")))
+    }
+
+    pub fn max_permits(&self) -> usize {
+        self.max
+    }
+
+    pub fn available_permits(&self) -> usize {
+        self.semaphore.available_permits()
+    }
+}
+
+/// Identity of a cacheable check result.
+///
+/// `code_tree_oid` comes from `swarm_git::tree::compute_code_tree_oid`, which ignores
+/// `.swarm/formal/**` and `.swarm/bench/**`, so committing proof artifacts keeps hits.
+/// `extra_key` separates otherwise-identical runs (jig selection, `--base`, test command).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CheckCacheKey {
+    pub code_tree_oid: TreeOid,
+    pub kind: ProofKind,
+    pub extra_key: String,
+}
+
+/// In-memory check cache with singleflight: concurrent callers for one key run the check once
+/// and all receive its outcome. Only deterministic results (`Passed`, `Failed`) stay cached;
+/// `MissingTool` and `EnvironmentFailure` are handed to the waiting callers, then forgotten.
+#[derive(Debug, Default)]
+pub struct CheckCache {
+    // ponytail: unbounded; add LRU eviction if a long-lived hub accumulates too many trees.
+    cells: Mutex<HashMap<CheckCacheKey, Arc<OnceCell<CheckOutcome>>>>,
+}
+
+impl CheckCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The completed outcome cached for `key`, if any.
+    pub fn get(&self, key: &CheckCacheKey) -> Option<CheckOutcome> {
+        self.lock().get(key).and_then(|cell| cell.get().cloned())
+    }
+
+    /// Number of keys with a completed or in-flight run.
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns the cached outcome for `key`, or runs `run` (once across concurrent callers).
+    /// If `run` errors or is cancelled, the next waiter runs it instead.
+    pub async fn get_or_run<F, Fut>(
+        &self,
+        key: CheckCacheKey,
+        run: F,
+    ) -> Result<CheckOutcome, CheckError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<CheckOutcome, CheckError>>,
+    {
+        let cell = Arc::clone(self.lock().entry(key.clone()).or_default());
+        let outcome = cell.get_or_try_init(run).await?.clone();
+        if !matches!(outcome.status, CheckStatus::Passed | CheckStatus::Failed) {
+            let mut cells = self.lock();
+            if cells.get(&key).is_some_and(|c| Arc::ptr_eq(c, &cell)) {
+                cells.remove(&key);
+            }
+        }
+        Ok(outcome)
+    }
+
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<CheckCacheKey, Arc<OnceCell<CheckOutcome>>>> {
+        self.cells.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
