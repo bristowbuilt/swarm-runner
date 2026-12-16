@@ -1,0 +1,247 @@
+//! The `swarm-runner` command line grammar.
+
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use swarm_core::types::Rigour;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "swarm-runner",
+    version,
+    about = "Run agent swarms on your repos"
+)]
+pub struct Cli {
+    #[command(flatten)]
+    pub global: Global,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct Global {
+    /// Hub home (default `~/.swarm-runner`). When set without `--hub-url`, commands open it
+    /// in-process instead of looking for a running Hub.
+    #[arg(long, global = true, value_name = "PATH")]
+    pub hub_home: Option<PathBuf>,
+    /// URL of a running loopback Hub (default `http://127.0.0.1:7742`).
+    #[arg(long, global = true, value_name = "URL")]
+    pub hub_url: Option<String>,
+    /// Print compact JSON.
+    #[arg(long, global = true)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RigourArg {
+    Tweak,
+    Fast,
+    Standard,
+    Formal,
+}
+
+impl From<RigourArg> for Rigour {
+    fn from(r: RigourArg) -> Self {
+        match r {
+            RigourArg::Tweak => Self::Tweak,
+            RigourArg::Fast => Self::Fast,
+            RigourArg::Standard => Self::Standard,
+            RigourArg::Formal => Self::Formal,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CheckMode {
+    Fast,
+    Full,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct RunArgs {
+    /// Repo path (registered on first use) or repo id.
+    #[arg(long)]
+    pub repo: String,
+    #[arg(long)]
+    pub goal: String,
+    #[arg(long)]
+    pub title: Option<String>,
+    #[arg(long, value_enum, default_value = "standard")]
+    pub rigour: RigourArg,
+    #[arg(long)]
+    pub max_cost_usd: Option<f64>,
+    /// Opt in to the benchmark project check.
+    #[arg(long)]
+    pub benchmark: bool,
+    /// Opt in to the visual QA project check.
+    #[arg(long)]
+    pub visual: bool,
+    /// Waive owner-decision-only gates for this run (audited; local CLI only).
+    #[arg(long, value_name = "REASON")]
+    pub allow_override_reason: Option<String>,
+    /// Wait until the run pauses or finishes.
+    #[arg(long)]
+    pub wait: bool,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum Command {
+    /// Launch a run.
+    Run(RunArgs),
+    /// Show runs, or one run's snapshot.
+    Status {
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    Pause {
+        run: String,
+    },
+    Resume {
+        run: String,
+    },
+    Cancel {
+        run: String,
+    },
+    /// Apply a completed run onto its base branch.
+    Apply {
+        run: String,
+    },
+    /// Post an owner message to a run's board.
+    Steer {
+        run: String,
+        #[arg(long, default_value = "all")]
+        channel: String,
+        message: String,
+    },
+    #[command(subcommand)]
+    Ticket(TicketCommand),
+    #[command(subcommand)]
+    Decisions(DecisionsCommand),
+    /// Remove workspaces of finished runs (dry run unless `--prune`).
+    Gc {
+        #[arg(long)]
+        prune: bool,
+        #[arg(long)]
+        repo: Option<String>,
+        #[arg(long)]
+        older_than_days: Option<u32>,
+    },
+    /// git, agent CLI and sandbox health.
+    Doctor {
+        /// Repo path or id whose jigs to resolve.
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// Serve the Hub on 127.0.0.1.
+    Hub {
+        #[arg(long, default_value_t = swarm_app::desktop_support::DEFAULT_HUB_PORT)]
+        port: u16,
+    },
+    /// Serve the Hub as MCP tools on stdio.
+    HubMcp,
+    /// stdio MCP bridge agent CLIs launch (internal).
+    McpBridge,
+    /// Push a completed run and open its PR.
+    PrLand {
+        run: String,
+        #[arg(long)]
+        draft: bool,
+    },
+    #[command(subcommand)]
+    PrBabysit(BabysitCommand),
+    #[command(subcommand)]
+    Service(ServiceCommand),
+    /// Run the repo's jigs on HEAD.
+    Check {
+        #[arg(long)]
+        repo: PathBuf,
+        #[arg(long, value_enum, default_value = "fast")]
+        mode: CheckMode,
+    },
+    /// Run `evals/run_eval.py` with these arguments.
+    Eval {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum TicketCommand {
+    Retry { run: String, ticket: String },
+    Cancel { run: String, ticket: String },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum DecisionsCommand {
+    List {
+        #[arg(long)]
+        run: Option<String>,
+    },
+    Approve {
+        run: String,
+        card: String,
+        #[arg(long)]
+        choice: Option<String>,
+        #[arg(long)]
+        note: Option<String>,
+        /// Budget pauses: the raised cost cap.
+        #[arg(long)]
+        max_cost_usd: Option<f64>,
+        /// Budget pauses: the raised per-member turn cap.
+        #[arg(long)]
+        max_turns: Option<u32>,
+    },
+    Reject {
+        run: String,
+        card: String,
+        #[arg(long)]
+        note: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum BabysitCommand {
+    List {
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    Start {
+        #[arg(long)]
+        repo: String,
+        #[arg(long)]
+        pr: u64,
+        #[arg(long)]
+        run: Option<String>,
+        #[arg(long, default_value_t = swarm_app::DEFAULT_MAX_FIX_ROUNDS)]
+        max_fix_rounds: u32,
+    },
+    Step {
+        id: String,
+    },
+    Stop {
+        id: String,
+    },
+    Restart {
+        id: String,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum ServiceCommand {
+    Install {
+        #[arg(long, default_value_t = swarm_app::desktop_support::DEFAULT_HUB_PORT)]
+        port: u16,
+    },
+    Uninstall,
+    /// Restart; with `--port`, reinstall for that port.
+    Restart {
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    Status {
+        #[arg(long, default_value_t = swarm_app::desktop_support::DEFAULT_HUB_PORT)]
+        port: u16,
+    },
+}

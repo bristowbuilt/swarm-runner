@@ -1,0 +1,212 @@
+//! `hub-mcp`: JSON-RPC framing, flat tool schemas without override knobs, and tool calls
+//! against an in-process `AppService` and a live loopback Hub.
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use swarm_app::{
+    HubHttpClient, HubMcpTarget, bind_loopback, handle_hub_mcp_message, serve_hub_mcp,
+    serve_loopback, tool_list,
+};
+use swarm_core::scheduler::RunState;
+
+use crate::common::{Hub, Res};
+
+const TOOLS: &[&str] = &[
+    "list_repos",
+    "register_repo",
+    "list_runs",
+    "launch_run",
+    "run_snapshot",
+    "pause_run",
+    "resume_run",
+    "cancel_run",
+    "steer_run",
+    "retry_ticket",
+    "cancel_ticket",
+    "list_decisions",
+    "resolve_decision",
+    "apply_run",
+    "land_pr",
+    "list_pr_babysitters",
+    "start_pr_babysitter",
+    "step_pr_babysitter",
+    "stop_pr_babysitter",
+    "gc_workspaces",
+    "doctor",
+];
+
+async fn rpc(t: &HubMcpTarget, id: u64, method: &str, params: Value) -> Res<Value> {
+    let msg = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+    let reply = handle_hub_mcp_message(t, &msg).await.ok_or("no reply")?;
+    assert_eq!(reply["id"], id);
+    Ok(reply)
+}
+
+/// `tools/call` and the tool's text output parsed as JSON (`Err` when `isError`).
+async fn call(t: &HubMcpTarget, name: &str, args: Value) -> Res<Value> {
+    let reply = rpc(
+        t,
+        9,
+        "tools/call",
+        json!({ "name": name, "arguments": args }),
+    )
+    .await?;
+    let text = reply["result"]["content"][0]["text"]
+        .as_str()
+        .ok_or("no text")?;
+    if reply["result"]["isError"] == true {
+        return Err(text.to_owned().into());
+    }
+    Ok(serde_json::from_str(text)?)
+}
+
+#[test]
+fn tool_schemas_are_flat_and_never_expose_overrides() -> Res<()> {
+    let tools = tool_list();
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(names, TOOLS);
+    for tool in &tools {
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["type"], "object");
+        assert_eq!(schema["additionalProperties"], false);
+        let props = schema["properties"].as_object().ok_or("no properties")?;
+        for (name, prop) in props {
+            let ty = prop["type"].as_str().ok_or("untyped property")?;
+            assert!(
+                ["string", "integer", "number", "boolean"].contains(&ty),
+                "{name} is {ty}"
+            );
+            assert!(
+                !name.contains("override") && !name.contains("waive"),
+                "{name}"
+            );
+        }
+        for required in schema["required"].as_array().ok_or("no required")? {
+            assert!(props.contains_key(required.as_str().ok_or("bad required")?));
+        }
+    }
+    let text = serde_json::to_string(&tools)?;
+    assert!(!text.contains("waive_gate") && !text.contains("cli_override_reason"));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tools_run_against_an_in_process_service() -> Res<()> {
+    let h = Hub::new().await?;
+    let t = HubMcpTarget::Local(Arc::clone(&h.service));
+    let init = rpc(
+        &t,
+        1,
+        "initialize",
+        json!({ "protocolVersion": "2025-03-26" }),
+    )
+    .await?;
+    assert_eq!(init["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(init["result"]["serverInfo"]["name"], "swarm-runner-hub");
+    let note = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+    assert!(handle_hub_mcp_message(&t, &note).await.is_none());
+    let listed = rpc(&t, 2, "tools/list", json!({})).await?;
+    assert_eq!(
+        listed["result"]["tools"].as_array().map(Vec::len),
+        Some(TOOLS.len())
+    );
+    let unknown = rpc(&t, 3, "resources/list", json!({})).await?;
+    assert_eq!(unknown["error"]["code"], -32601);
+
+    let path = h.repo.to_string_lossy().into_owned();
+    let repo = call(&t, "register_repo", json!({ "path": path })).await?;
+    let repo_id = repo["id"].as_str().ok_or("no repo id")?;
+    let smuggled = json!({ "repo_id": repo_id, "goal": "g", "cli_override_reason": "trust me" });
+    let err = call(&t, "launch_run", smuggled)
+        .await
+        .err()
+        .ok_or("override accepted")?;
+    assert!(
+        err.to_string()
+            .contains("unknown argument 'cli_override_reason'")
+    );
+    let err = call(&t, "launch_run", json!({ "repo_id": repo_id }))
+        .await
+        .err();
+    assert!(err.is_some_and(|e| e.to_string().contains("'goal' is required")));
+
+    let args = json!({ "repo_id": repo_id, "goal": "tweak it", "rigour": "tweak" });
+    let launched = call(&t, "launch_run", args).await?;
+    let run = launched["run_id"].as_str().ok_or("no run id")?.to_owned();
+    h.wait_state(&run, RunState::is_terminal).await?;
+    let snap = call(&t, "run_snapshot", json!({ "run_id": run })).await?;
+    assert_eq!(snap["run"]["state"], "completed");
+    let runs = call(&t, "list_runs", json!({ "repo_id": repo_id })).await?;
+    assert_eq!(runs["runs"].as_array().map(Vec::len), Some(1));
+    let applied = call(&t, "apply_run", json!({ "run_id": run })).await?;
+    assert_eq!(applied["kind"], "fast_forwarded");
+    let gc = call(&t, "gc_workspaces", json!({})).await?;
+    assert!(gc["scanned_runs"].is_u64(), "dry run by default");
+    let decisions = call(&t, "list_decisions", json!({ "run_id": run })).await?;
+    assert_eq!(decisions["decisions"], json!([]));
+    h.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stdio_server_talks_to_a_live_loopback_hub() -> Res<()> {
+    let h = Hub::new().await?;
+    let listener = bind_loopback(0).await?;
+    let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+    let server = tokio::spawn(serve_loopback(Arc::clone(&h.service), listener));
+    let client = HubHttpClient::connect(&url)
+        .await?
+        .ok_or("hub not reachable")?;
+    let t = HubMcpTarget::Http(client);
+
+    let path = h.repo.to_string_lossy().into_owned();
+    let messages = [
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": { "name": "register_repo", "arguments": { "path": path } } }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": { "name": "list_repos", "arguments": {} } }),
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": { "name": "run_snapshot", "arguments": { "run_id": "missing" } } }),
+    ];
+    let mut input = String::new();
+    for message in messages {
+        input.push_str(&message.to_string());
+        input.push('\n');
+    }
+    input.push_str("not json\n");
+    let mut output = Vec::new();
+    serve_hub_mcp(&t, input.as_bytes(), &mut output).await?;
+    let replies: Vec<Value> = String::from_utf8(output)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        replies.len(),
+        5,
+        "one reply per request, none for the notification"
+    );
+    assert_eq!(replies[1]["result"]["isError"], false);
+    let listed: Value = serde_json::from_str(
+        replies[2]["result"]["content"][0]["text"]
+            .as_str()
+            .ok_or("no text")?,
+    )?;
+    assert_eq!(listed["repos"].as_array().map(Vec::len), Some(1));
+    assert_eq!(replies[3]["result"]["isError"], true);
+    let missing = replies[3]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(missing.contains("not found"), "{missing}");
+    assert_eq!(replies[4]["error"]["code"], -32700);
+
+    let doctor = call(&t, "doctor", json!({})).await?;
+    assert_eq!(doctor["hub_home"], h.home.to_string_lossy().as_ref());
+    assert!(HubHttpClient::new("http://example.com:7742").is_err());
+    assert!(HubHttpClient::new("https://127.0.0.1:7742").is_err());
+    server.abort();
+    h.shutdown().await;
+    Ok(())
+}

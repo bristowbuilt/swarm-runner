@@ -1,0 +1,6 @@
+//! `swarm-app` integration tests: HTTP contract, `hub-mcp`, launchd service and desktop logic.
+
+mod common;
+mod http_api;
+mod hub_mcp;
+mod service_desktop;

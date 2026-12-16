@@ -1,0 +1,171 @@
+//! Commands that always run in this process: the Hub server, the gate override launch, the
+//! `launchd` service, a direct jig check and the eval harness.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use swarm_app::desktop_support::loopback_base_url;
+use swarm_app::{AppError, AppService, bind_loopback, launchd, serve_loopback};
+use swarm_checks::{
+    BuildJobLimiter, CheckCache, CheckContext, CheckRunner, JigRegistry, ProjectCheckRegistry,
+    default_max_build_jobs, load_effective_config_at_base,
+};
+use swarm_core::ports::CheckStatus;
+use swarm_core::types::{SandboxMode, SandboxPolicy};
+
+use crate::args::{CheckMode, Global, RunArgs, ServiceCommand};
+use crate::ops::{launch_request, out, wait_for};
+use crate::{Conn, engine_options};
+
+/// Serves a SPA build from this folder instead of the built-in status page.
+const UI_DIST_ENV: &str = "SWARM_UI_DIST_DIR";
+
+/// Serves the Hub on `127.0.0.1:<port>` until Ctrl-C, then shuts it down cleanly.
+pub(crate) async fn hub(g: &Global, port: u16) -> Result<Option<Value>, AppError> {
+    let ui = std::env::var_os(UI_DIST_ENV).map(Into::into);
+    let service = AppService::open_live(engine_options(g)?).await?;
+    let service = Arc::new(service.with_ui_dist_dir(ui));
+    let listener = match bind_loopback(port).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            service.shutdown().await;
+            return Err(err);
+        }
+    };
+    let addr = listener.local_addr()?;
+    eprintln!(
+        "swarm-runner Hub listening on {}",
+        loopback_base_url(addr.port())
+    );
+    let served = tokio::select! {
+        served = serve_loopback(Arc::clone(&service), listener) => served,
+        signal = tokio::signal::ctrl_c() => signal.map_err(AppError::from),
+    };
+    service.shutdown().await;
+    served.map(|()| None)
+}
+
+/// `run --allow-override-reason`: launches in-process with the audited gate waiver.
+pub(crate) async fn run_with_override(g: &Global, a: &RunArgs) -> Result<Option<Value>, AppError> {
+    let reason = a
+        .allow_override_reason
+        .as_deref()
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    if reason.is_empty() {
+        return Err(AppError::InvalidInput(
+            "--allow-override-reason needs a non-empty reason".to_owned(),
+        ));
+    }
+    let conn = Conn::local(g).await?;
+    let result = async {
+        let service = conn
+            .local
+            .as_ref()
+            .ok_or_else(|| AppError::Unavailable("no in-process Hub".to_owned()))?;
+        let req = launch_request(&conn.target, a).await?;
+        let run_id = service
+            .launch_run_with_cli_override(req, reason)
+            .await?
+            .run_id;
+        let state = wait_for(&conn.target, &run_id).await?;
+        out(json!({ "run_id": run_id, "state": state }))
+    }
+    .await;
+    conn.close().await;
+    result
+}
+
+pub(crate) async fn service(g: &Global, cmd: &ServiceCommand) -> Result<Option<Value>, AppError> {
+    let home = engine_options(g)?.hub_home;
+    match cmd {
+        ServiceCommand::Install { port } => out(launchd::install_service(*port, &home)?),
+        ServiceCommand::Uninstall => out(json!({ "plist_path": launchd::uninstall_service()? })),
+        ServiceCommand::Restart { port } => {
+            out(json!({ "pid": launchd::restart_service(*port, &home)? }))
+        }
+        ServiceCommand::Status { port } => out(launchd::service_status(*port, &home).await?),
+    }
+}
+
+/// Runs the repo's jigs on `HEAD` of its checkout, under the owner's sandbox setting.
+pub(crate) async fn check(
+    g: &Global,
+    repo: &Path,
+    mode: CheckMode,
+) -> Result<Option<Value>, AppError> {
+    let opts = engine_options(g)?;
+    let repo = tokio::fs::canonicalize(repo).await?;
+    let head = swarm_git::tree::rev_parse_head(&repo).await?;
+    let global = opts
+        .global_config_path
+        .clone()
+        .unwrap_or_else(|| opts.hub_home.join("config.toml"));
+    let config = load_effective_config_at_base(Some(&global), &repo, &head).await?;
+    let jigs = JigRegistry::load_at_base(&repo, &head, &config.jigs).await?;
+    let runner = CheckRunner::new(
+        jigs,
+        ProjectCheckRegistry::with_builtins(),
+        BuildJobLimiter::new(default_max_build_jobs())?,
+        Arc::new(CheckCache::new()),
+    );
+    let hub_secrets = ["runs", "mcp", "hub.db", "hub.db-wal", "hub.db-shm"]
+        .iter()
+        .map(|p| opts.hub_home.join(p).to_string_lossy().into_owned())
+        .collect();
+    let sandbox = SandboxPolicy {
+        mode: config.sandbox_mode,
+        extra_writable_caches: match config.sandbox_mode {
+            SandboxMode::Enforced => config.extra_writable_caches.clone(),
+            SandboxMode::Off => Vec::new(),
+        },
+        denied_read_paths: hub_secrets,
+        ..SandboxPolicy::off(repo.to_string_lossy())
+    };
+    let ctx = CheckContext {
+        code_tree_oid: swarm_git::tree::compute_code_tree_oid(&repo, head.as_str()).await?,
+        repo_path: repo.clone(),
+        worktree_path: repo,
+        base_sha: head.clone(),
+        commit_sha: head,
+        rigour: config.rigour,
+        effective_config: config,
+        changed_files: Vec::new(),
+        opt_in_flags: BTreeSet::new(),
+        sandbox,
+        timeout: Duration::ZERO,
+    };
+    let outcome = match mode {
+        CheckMode::Fast => runner.run_fast_check(&ctx, None).await?,
+        CheckMode::Full => runner.run_full_check(&ctx).await?,
+    };
+    if outcome.status != CheckStatus::Passed {
+        return Err(AppError::Preflight(format!(
+            "check {:?}: {}\n{}",
+            outcome.status,
+            outcome.summary,
+            outcome.output_excerpt.unwrap_or_default()
+        )));
+    }
+    out(outcome)
+}
+
+/// `python3 -B evals/run_eval.py <args>` with stdin closed.
+pub(crate) async fn eval(args: &[String]) -> Result<Option<Value>, AppError> {
+    let status = tokio::process::Command::new("python3")
+        .arg("-B")
+        .arg("evals/run_eval.py")
+        .args(args)
+        .stdin(Stdio::null())
+        .status()
+        .await?;
+    if !status.success() {
+        return Err(AppError::Unavailable(format!("eval exited with {status}")));
+    }
+    Ok(None)
+}

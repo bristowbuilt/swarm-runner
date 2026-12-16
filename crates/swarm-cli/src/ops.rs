@@ -1,0 +1,218 @@
+//! Hub commands: the same calls over HTTP or in-process (`HubMcpTarget`).
+
+use std::path::Path;
+use std::time::Duration;
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use swarm_app::{
+    AppError, GcRequest, HubMcpTarget, LaunchRunRequest, PrLandRequest, RegisterRepoRequest,
+    ResolveDecisionRequest, StartBabysitterRequest, SteerRequest,
+};
+use swarm_core::ids::{DecisionCardId, RepoId, RunId, TicketId};
+use swarm_core::scheduler::RunState;
+
+use crate::args::{BabysitCommand, Command, DecisionsCommand, RunArgs, TicketCommand};
+
+/// How often `--wait` polls the run.
+const WAIT_POLL: Duration = Duration::from_secs(2);
+
+pub(crate) fn out(value: impl Serialize) -> Result<Option<Value>, AppError> {
+    serde_json::to_value(value)
+        .map(Some)
+        .map_err(|e| AppError::Io(std::io::Error::other(e)))
+}
+
+fn run(raw: &str) -> Result<RunId, AppError> {
+    Ok(RunId::parse(raw)?)
+}
+
+fn repo_opt(raw: Option<&String>) -> Result<Option<RepoId>, AppError> {
+    Ok(raw.map(|r| RepoId::parse(r)).transpose()?)
+}
+
+/// A repo id, or a local checkout path (registered on first use).
+pub(crate) async fn resolve_repo(t: &HubMcpTarget, raw: &str) -> Result<RepoId, AppError> {
+    let path = Path::new(raw);
+    if !path.exists() {
+        return Ok(RepoId::parse(raw)?);
+    }
+    let path = tokio::fs::canonicalize(path).await?;
+    let req = RegisterRepoRequest {
+        path: path.to_string_lossy().into_owned(),
+        name: None,
+    };
+    Ok(t.register_repo(req).await?.id)
+}
+
+pub(crate) async fn launch_request(
+    t: &HubMcpTarget,
+    a: &RunArgs,
+) -> Result<LaunchRunRequest, AppError> {
+    let flags = [("benchmark", a.benchmark), ("visual", a.visual)];
+    Ok(LaunchRunRequest {
+        repo_id: resolve_repo(t, &a.repo).await?,
+        title: a.title.clone().unwrap_or_default(),
+        goal: a.goal.clone(),
+        rigour: a.rigour.into(),
+        max_cost_usd: a.max_cost_usd,
+        opt_in_flags: flags
+            .into_iter()
+            .filter(|(_, on)| *on)
+            .map(|(flag, _)| flag.to_owned())
+            .collect(),
+    })
+}
+
+/// Polls until the run pauses or finishes.
+pub(crate) async fn wait_for(t: &HubMcpTarget, run_id: &RunId) -> Result<RunState, AppError> {
+    loop {
+        let state = t.run_snapshot(run_id).await?.snapshot.state;
+        if state.is_terminal() || state == RunState::Paused {
+            return Ok(state);
+        }
+        tokio::time::sleep(WAIT_POLL).await;
+    }
+}
+
+/// Runs one Hub command. A launch on an in-process Hub always waits: the run loop lives in
+/// this process.
+pub(crate) async fn execute(
+    t: &HubMcpTarget,
+    command: &Command,
+    in_process: bool,
+) -> Result<Option<Value>, AppError> {
+    match command {
+        Command::Run(a) => {
+            let run_id = t.launch_run(launch_request(t, a).await?).await?.run_id;
+            if !(a.wait || in_process) {
+                return out(json!({ "run_id": run_id }));
+            }
+            let state = wait_for(t, &run_id).await?;
+            out(json!({ "run_id": run_id, "state": state }))
+        }
+        Command::Status { run: Some(id), .. } => out(t.run_snapshot(&run(id)?).await?),
+        Command::Status { run: None, repo } => {
+            out(t.list_runs(repo_opt(repo.as_ref())?.as_ref()).await?)
+        }
+        Command::Pause { run: id } => out(t.pause_run(&run(id)?).await?),
+        Command::Resume { run: id } => out(t.resume_run(&run(id)?).await?),
+        Command::Cancel { run: id } => out(t.cancel_run(&run(id)?).await?),
+        Command::Apply { run: id } => out(t.apply_run(&run(id)?).await?),
+        Command::Steer {
+            run: id,
+            channel,
+            message,
+        } => {
+            let req = SteerRequest {
+                channel: channel.clone(),
+                message: message.clone(),
+            };
+            out(t.steer_run(&run(id)?, req).await?)
+        }
+        Command::Ticket(TicketCommand::Retry { run: id, ticket }) => {
+            out(t.retry_ticket(&run(id)?, &TicketId::parse(ticket)?).await?)
+        }
+        Command::Ticket(TicketCommand::Cancel { run: id, ticket }) => out(t
+            .cancel_ticket(&run(id)?, &TicketId::parse(ticket)?)
+            .await?),
+        Command::Decisions(cmd) => decisions(t, cmd).await,
+        Command::Gc {
+            prune,
+            repo,
+            older_than_days,
+        } => {
+            let req = GcRequest {
+                repo_id: repo_opt(repo.as_ref())?,
+                older_than_days: *older_than_days,
+                dry_run: !prune,
+            };
+            out(t.gc(req).await?)
+        }
+        Command::Doctor { repo } => {
+            let repo_id = match repo {
+                Some(raw) => Some(resolve_repo(t, raw).await?),
+                None => None,
+            };
+            out(t.doctor(repo_id.as_ref()).await?)
+        }
+        Command::PrLand { run: id, draft } => {
+            let req = PrLandRequest { draft: *draft };
+            out(t.land_pr(&run(id)?, req).await?)
+        }
+        Command::PrBabysit(cmd) => babysit(t, cmd).await,
+        Command::Hub { .. }
+        | Command::HubMcp
+        | Command::McpBridge
+        | Command::Service(_)
+        | Command::Check { .. }
+        | Command::Eval { .. } => Err(AppError::InvalidInput(
+            "this command does not go through a Hub".to_owned(),
+        )),
+    }
+}
+
+async fn decisions(t: &HubMcpTarget, cmd: &DecisionsCommand) -> Result<Option<Value>, AppError> {
+    match cmd {
+        DecisionsCommand::List { run: id } => {
+            let run_id = id.as_deref().map(run).transpose()?;
+            out(t.list_decisions(run_id.as_ref()).await?)
+        }
+        DecisionsCommand::Approve {
+            run: id,
+            card,
+            choice,
+            note,
+            max_cost_usd,
+            max_turns,
+        } => {
+            let req = ResolveDecisionRequest {
+                approved: true,
+                choice: choice.clone(),
+                note: note.clone(),
+                new_max_cost_usd: *max_cost_usd,
+                new_max_turns_per_worker: *max_turns,
+            };
+            let card = DecisionCardId::parse(card)?;
+            out(t.resolve_decision(&run(id)?, &card, req).await?)
+        }
+        DecisionsCommand::Reject {
+            run: id,
+            card,
+            note,
+        } => {
+            let req = ResolveDecisionRequest {
+                approved: false,
+                note: note.clone(),
+                ..ResolveDecisionRequest::default()
+            };
+            let card = DecisionCardId::parse(card)?;
+            out(t.resolve_decision(&run(id)?, &card, req).await?)
+        }
+    }
+}
+
+async fn babysit(t: &HubMcpTarget, cmd: &BabysitCommand) -> Result<Option<Value>, AppError> {
+    match cmd {
+        BabysitCommand::List { repo } => out(t
+            .list_pr_babysitters(repo_opt(repo.as_ref())?.as_ref())
+            .await?),
+        BabysitCommand::Start {
+            repo,
+            pr,
+            run: id,
+            max_fix_rounds,
+        } => {
+            let req = StartBabysitterRequest {
+                repo_id: RepoId::parse(repo)?,
+                pr_number: *pr,
+                run_id: id.as_deref().map(run).transpose()?,
+                max_fix_rounds: *max_fix_rounds,
+            };
+            out(t.start_pr_babysitter(req).await?)
+        }
+        BabysitCommand::Step { id } => out(t.step_pr_babysitter(id).await?),
+        BabysitCommand::Stop { id } => out(t.stop_pr_babysitter(id).await?),
+        BabysitCommand::Restart { id } => out(t.restart_pr_babysitter(id).await?),
+    }
+}

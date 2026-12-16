@@ -1,0 +1,342 @@
+//! `AppService`: the one facade the HTTP Hub, the CLI and `hub-mcp` drive. It owns the engine,
+//! PR landing and the PR babysitter, and lands completed runs of GitHub-enabled repos as PRs.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use swarm_checks::{ProjectCheckRegistry, load_global_config_layer};
+use swarm_core::config::{ConfigLayer, EffectiveConfig, RoleModelOverride, merge_config_layers};
+use swarm_core::ids::RunId;
+use swarm_core::ports::{AppCommand, AppQuery, DomainEvent, DriverKind};
+use swarm_core::types::RoleId;
+use swarm_drivers::{DriverExecutor, LiveDriverExecutor};
+use swarm_engine::{EngineManager, EngineOptions};
+use swarm_github::{
+    GhCliClient, GithubClient, PrBabysitterService, PrLandingService, RemediationAgent,
+    RunPrSummary,
+};
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{broadcast, watch};
+use tokio::task::JoinHandle;
+
+use crate::dto::{
+    AppCommandResult, AppQueryResult, GcRequest, LaunchRunRequest, RegisterRepoRequest,
+    ResolveDecisionRequest, SteerRequest,
+};
+use crate::error::AppError;
+
+/// The application service of one Hub home.
+#[derive(Debug)]
+pub struct AppService {
+    pub(crate) engine: Arc<EngineManager>,
+    pub(crate) landing: PrLandingService,
+    pub(crate) babysitter: PrBabysitterService,
+    shutdown: watch::Sender<bool>,
+    lander: Mutex<Option<JoinHandle<()>>>,
+    pub(crate) ui_dist_dir: Option<PathBuf>,
+}
+
+impl AppService {
+    /// Opens the engine of `opts.hub_home` (taking `hub.lock`) with injectable collaborators.
+    pub async fn open(
+        opts: EngineOptions,
+        driver: Arc<dyn DriverExecutor>,
+        project_checks: ProjectCheckRegistry,
+        github: Arc<dyn GithubClient>,
+    ) -> Result<Self, AppError> {
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let agent = remediation_agent(&opts, shutdown_rx.clone()).await?;
+        let workspaces = opts.workspace_root.clone();
+        let engine =
+            Arc::new(EngineManager::open(opts, Arc::clone(&driver), project_checks).await?);
+        let events = engine.subscribe_events();
+        let hub = engine.hub().clone();
+        let landing = PrLandingService::new(hub.clone(), Arc::clone(&github));
+        let babysitter = PrBabysitterService::new(hub, github, driver, workspaces, agent);
+        let lander = tokio::spawn(land_completed_runs(
+            Arc::clone(&engine),
+            landing.clone(),
+            events,
+            shutdown_rx,
+        ));
+        Ok(Self {
+            engine,
+            landing,
+            babysitter,
+            shutdown,
+            lander: Mutex::new(Some(lander)),
+            ui_dist_dir: None,
+        })
+    }
+
+    /// Opens with the real agent CLIs, built-in project checks and the signed-in `gh` CLI.
+    pub async fn open_live(opts: EngineOptions) -> Result<Self, AppError> {
+        Self::open(
+            opts,
+            Arc::new(LiveDriverExecutor::default()),
+            ProjectCheckRegistry::with_builtins(),
+            Arc::new(GhCliClient::default()),
+        )
+        .await
+    }
+
+    /// Serves the web UI from `dir` (an `index.html` SPA build) instead of the status page.
+    #[must_use]
+    pub fn with_ui_dist_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.ui_dist_dir = dir;
+        self
+    }
+
+    pub fn engine(&self) -> &Arc<EngineManager> {
+        &self.engine
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<DomainEvent> {
+        self.engine.subscribe_events()
+    }
+
+    /// Stops PR landing, cancels running repair turns, stops every run loop (runs stay
+    /// resumable) and releases `hub.lock`. Safe to call twice.
+    pub async fn shutdown(&self) {
+        self.shutdown.send_replace(true);
+        let lander = self
+            .lander
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(task) = lander
+            && let Err(err) = task.await
+        {
+            tracing::warn!(%err, "PR landing task ended abnormally");
+        }
+        self.engine.shutdown().await;
+    }
+
+    /// Runs one write command.
+    pub async fn execute(&self, cmd: AppCommand) -> Result<AppCommandResult, AppError> {
+        Ok(match cmd {
+            AppCommand::RegisterRepo { path, name } => AppCommandResult::RepoRegistered(
+                self.register_repo(RegisterRepoRequest { path, name })
+                    .await?,
+            ),
+            AppCommand::LaunchRun {
+                repo_id,
+                title,
+                goal,
+                rigour,
+                max_cost_usd,
+            } => {
+                let req = LaunchRunRequest {
+                    repo_id,
+                    title,
+                    goal,
+                    rigour,
+                    max_cost_usd,
+                    opt_in_flags: BTreeSet::new(),
+                };
+                AppCommandResult::RunLaunched(self.launch_run(req).await?)
+            }
+            AppCommand::PauseRun { run_id } => AppCommandResult::Ok(self.pause_run(&run_id).await?),
+            AppCommand::ResumeRun { run_id } => {
+                AppCommandResult::Ok(self.resume_run(&run_id).await?)
+            }
+            AppCommand::CancelRun { run_id } => {
+                AppCommandResult::Ok(self.cancel_run(&run_id).await?)
+            }
+            AppCommand::SteerTarget {
+                run_id,
+                channel,
+                message,
+            } => {
+                let req = SteerRequest { channel, message };
+                AppCommandResult::Ok(self.steer_run(&run_id, req).await?)
+            }
+            AppCommand::RetryTicket { run_id, ticket_id } => {
+                AppCommandResult::Ok(self.retry_ticket(&run_id, &ticket_id).await?)
+            }
+            AppCommand::CancelTicket { run_id, ticket_id } => {
+                AppCommandResult::Ok(self.cancel_ticket(&run_id, &ticket_id).await?)
+            }
+            AppCommand::ResolveDecision {
+                run_id,
+                card_id,
+                approved,
+                choice,
+                note,
+                new_max_cost_usd,
+                new_max_turns_per_worker,
+            } => {
+                let req = ResolveDecisionRequest {
+                    approved,
+                    choice,
+                    note,
+                    new_max_cost_usd,
+                    new_max_turns_per_worker,
+                };
+                AppCommandResult::Ok(self.resolve_decision(&run_id, &card_id, req).await?)
+            }
+            AppCommand::ApplyRun { run_id } => {
+                AppCommandResult::Applied(self.apply_run(&run_id).await?)
+            }
+            AppCommand::PruneWorkspaces {
+                repo_id,
+                older_than_days,
+                dry_run,
+            } => {
+                let req = GcRequest {
+                    repo_id,
+                    older_than_days,
+                    dry_run,
+                };
+                AppCommandResult::Pruned(self.gc(req).await?)
+            }
+        })
+    }
+
+    /// Runs one read query.
+    pub async fn query(&self, query: AppQuery) -> Result<AppQueryResult, AppError> {
+        Ok(match query {
+            AppQuery::ListRepos => AppQueryResult::Repos(self.list_repos().await?),
+            AppQuery::ListRuns { repo_id } => {
+                AppQueryResult::Runs(self.list_runs(repo_id.as_ref()).await?)
+            }
+            AppQuery::RunSnapshot { run_id } => {
+                AppQueryResult::RunSnapshot(Box::new(self.run_snapshot(&run_id).await?))
+            }
+            AppQuery::ListDecisions { run_id } => {
+                AppQueryResult::Decisions(self.list_decisions(run_id.as_ref()).await?)
+            }
+            AppQuery::Doctor { repo_id } => {
+                AppQueryResult::Doctor(self.doctor(repo_id.as_ref()).await?)
+            }
+        })
+    }
+}
+
+/// The owner's global config file (`<hub_home>/config.toml` unless overridden).
+pub(crate) fn owner_config_path(opts: &EngineOptions) -> PathBuf {
+    opts.global_config_path
+        .clone()
+        .unwrap_or_else(|| opts.hub_home.join("config.toml"))
+}
+
+/// What the PR body says about `run_id`.
+pub(crate) async fn pr_summary(
+    engine: &EngineManager,
+    run_id: &RunId,
+) -> Result<RunPrSummary, AppError> {
+    let run = engine.get_run(run_id).await?;
+    let tickets = engine.snapshot(run_id).await?.tickets.len();
+    let degraded = engine
+        .list_council_rounds(run_id)
+        .await?
+        .last()
+        .is_some_and(|round| round.degraded_single_family);
+    Ok(RunPrSummary::from_run(&run, tickets, degraded))
+}
+
+/// Lands every `RunCompleted` run whose repo has GitHub enabled; failures only log.
+async fn land_completed_runs(
+    engine: Arc<EngineManager>,
+    landing: PrLandingService,
+    mut events: broadcast::Receiver<DomainEvent>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    loop {
+        let received = tokio::select! {
+            _ = shutdown.wait_for(|stop| *stop) => return,
+            received = events.recv() => received,
+        };
+        let event = match received {
+            Ok(event @ DomainEvent::RunCompleted { .. }) => event,
+            Ok(_) => continue,
+            Err(RecvError::Lagged(missed)) => {
+                tracing::warn!(missed, "PR landing missed domain events");
+                continue;
+            }
+            Err(RecvError::Closed) => return,
+        };
+        let DomainEvent::RunCompleted { run_id, .. } = &event else {
+            continue;
+        };
+        let landed = match pr_summary(&engine, run_id).await {
+            Ok(summary) => landing
+                .handle_domain_event(&event, &summary, false)
+                .await
+                .map_err(AppError::from),
+            Err(err) => Err(err),
+        };
+        match landed {
+            Ok(Some(pr)) => tracing::info!(run = %run_id, url = %pr.url, "run landed as PR"),
+            Ok(None) => {}
+            Err(err) => tracing::warn!(run = %run_id, %err, "could not land run as PR"),
+        }
+    }
+}
+
+/// The repair agent: the owner's builder (else default) model, else the best agent CLI on
+/// this host, else Claude. A missing binary only fails when a repair turn actually runs.
+async fn remediation_agent(
+    opts: &EngineOptions,
+    shutdown: watch::Receiver<bool>,
+) -> Result<RemediationAgent, AppError> {
+    let global = load_global_config_layer(Some(&owner_config_path(opts)))?;
+    let config = merge_config_layers(
+        &EffectiveConfig::default(),
+        &global,
+        &ConfigLayer::default(),
+    )?;
+    let configured = config
+        .role_models
+        .get(&RoleId::Builder)
+        .or(config.default_model.as_ref())
+        .cloned();
+    let model = match configured {
+        Some(model) => model,
+        None => fallback_model(opts).await,
+    };
+    Ok(RemediationAgent {
+        driver: model.driver,
+        provider: model.provider,
+        model: model.model,
+        command: model.command,
+        env: BTreeMap::new(),
+        writable_session_dirs: Vec::new(),
+        turn_timeout: opts.turn_timeout,
+        sandbox_mode: config.sandbox_mode,
+        hub_home: opts.hub_home.clone(),
+        shutdown,
+    })
+}
+
+async fn fallback_model(opts: &EngineOptions) -> RoleModelOverride {
+    let available = match &opts.available_drivers {
+        Some(list) => list.clone(),
+        None => tokio::task::spawn_blocking(swarm_drivers::providers::discover_providers)
+            .await
+            .map(|found| {
+                found
+                    .into_iter()
+                    .filter(|p| p.available)
+                    .map(|p| p.driver)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
+    let driver = [DriverKind::ClaudeCli, DriverKind::CodexCli, DriverKind::Acp]
+        .into_iter()
+        .find(|d| available.contains(d))
+        .unwrap_or(DriverKind::ClaudeCli);
+    let (provider, model) = match driver {
+        DriverKind::CodexCli => ("openai", "gpt-5-codex"),
+        DriverKind::Acp => ("antigravity", "gemini-3-pro"),
+        DriverKind::ClaudeCli | DriverKind::PiRpc => ("anthropic", "sonnet"),
+    };
+    RoleModelOverride {
+        driver,
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        command: None,
+    }
+}

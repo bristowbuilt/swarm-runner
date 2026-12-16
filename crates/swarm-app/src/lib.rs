@@ -1,0 +1,27 @@
+//! Application layer of swarm-runner v2: the [`AppService`] facade over the engine and GitHub
+//! services, the loopback HTTP/WebSocket Hub ([`build_router`]), its typed client
+//! ([`HubHttpClient`]), the `hub-mcp` stdio server, the macOS `launchd` service and pure
+//! desktop-shell helpers.
+#![forbid(unsafe_code)]
+
+mod client;
+pub mod desktop_support;
+mod dto;
+mod error;
+mod http;
+mod hub_mcp;
+mod hub_target;
+pub mod launchd;
+mod service_facade;
+mod service_ops;
+mod ui_assets;
+
+pub use client::{HubHttpClient, PROBE_TIMEOUT};
+pub use dto::*;
+pub use error::AppError;
+pub use http::{bind_loopback, build_router, serve_loopback};
+pub use hub_mcp::{
+    MCP_PROTOCOL_VERSION, handle_hub_mcp_message, run_hub_mcp_stdio, serve_hub_mcp, tool_list,
+};
+pub use hub_target::HubMcpTarget;
+pub use service_facade::AppService;
