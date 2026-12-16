@@ -793,12 +793,14 @@ fn a1_blind_members_run_in_a_read_only_sandbox() {
         let mut allowed = vec![
             (Some("other"), submit_title),
             (None, submit_title),
+            (Some("execute"), "MCP Tool council_submit"),
             (Some("read"), "Read src/lib.rs"),
             (Some("search"), "Search for `fn v`"),
         ];
         if is_judge {
             allowed.push((Some("other"), scan_title));
             allowed.push((None, scan_title));
+            allowed.push((Some("execute"), "MCP Tool impact_scan"));
         }
         for (kind, title) in allowed {
             c.check(
@@ -810,6 +812,8 @@ fn a1_blind_members_run_in_a_read_only_sandbox() {
             ("execute", "ls"),
             ("execute", "cat run.db"),
             ("execute", "git status"),
+            ("execute", "MCP Tool ls"),
+            ("execute", "council_submit"),
             ("edit", "Edit src/lib.rs"),
         ] {
             c.check(
@@ -3459,6 +3463,10 @@ fn a5_fix_round_needs_a_regression_test() {
         "web/src/widget.test.ts",
         "web/src/widget.spec.tsx",
         "App/WidgetTests.swift",
+        "App/WidgetTest.swift",
+        "App/WidgetSpec.swift",
+        "Tests/AppTests/SessionSuite.swift",
+        "ios/Tests/Auth/Login.swift",
         "py/test_widget.py",
         "tests\\win_regression.rs",
     ] {
@@ -3474,6 +3482,9 @@ fn a5_fix_round_needs_a_regression_test() {
         "docs/testing.md",
         "py/attest_widget.py",
         "App/Widget.swift",
+        "App/Test.swift",
+        "App/Spec.swift",
+        "App/Tests.swift",
         "web/src/spec.ts",
     ] {
         assert!(!has(&[path], ""), "`{path}` is not a test file");
@@ -3487,6 +3498,25 @@ fn a5_fix_round_needs_a_regression_test() {
             "@@ -1 +1,4 @@\n pub fn v() {}\n+    #[test]\n+    fn v_is_three() {}\n",
             true,
         ),
+        (
+            "@@ -1 +1,2 @@\n+    @Test func reopenPreservesFlag() {}\n",
+            true,
+        ),
+        ("@@ -1 +1,2 @@\n+    @Test(\"reopen\")\n", true),
+        ("@@ -1 +1,2 @@\n+    @MainActor @Test\n", true),
+        (
+            "@@ -1 +1,2 @@\n+    func testSignOutClearsCache() {\n",
+            true,
+        ),
+        (
+            "@@ -1 +1,2 @@\n+    override func test_reopen() async throws {\n",
+            true,
+        ),
+        ("@@ -1 +1,2 @@\n+    // @Test\n", false),
+        ("@@ -1 +1,2 @@\n+    // func testCommentedOut() {}\n", false),
+        ("@@ -1 +1,2 @@\n+    @Testable import App\n", false),
+        ("@@ -1 +1,2 @@\n+    let s = \"func testFake()\"\n", false),
+        ("@@ -1,2 +1 @@\n-    @Test\n", false),
         ("@@ -1,3 +1 @@\n-    #[test]\n-    fn removed() {}\n", false),
         (
             "@@ -1,2 +1,3 @@\n #[test]\n fn kept() {}\n+// comment\n",
@@ -3495,7 +3525,7 @@ fn a5_fix_round_needs_a_regression_test() {
     ] {
         c.check(
             has(&["src/lib.rs"], patch) == adds,
-            format!("a patch must count as adding a Rust test = {adds}:\n{patch}"),
+            format!("a patch must count as adding a Rust or Swift test = {adds}:\n{patch}"),
         );
     }
 

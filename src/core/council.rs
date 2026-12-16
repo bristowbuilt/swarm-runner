@@ -367,32 +367,75 @@ pub fn allocate_council_judge_ids(existing_member_names: &[String], count: usize
 }
 
 /// Whether a fix round's change carries a regression test: `changed_files` (repo-relative paths
-/// from `git diff --name-only prev_head..target_head`) holds a test file (a `tests/`, `test/` or
-/// `__tests__/` path segment, or a file named `*_test.*`, `*.test.*`, `*.spec.*`, `*Tests.swift`
-/// or `test_*.py`), or `diff_patch` (`git diff prev_head..target_head`) adds a line holding
-/// `#[test]` or `#[cfg(test)]`. Removed and context lines do not count; `\` in a path counts as
-/// `/`.
+/// from `git diff --name-only prev_head..target_head`) holds a test file (a case-insensitive
+/// `tests/`, `test/` or `__tests__/` path segment, or a file named `*_test.*`, `*.test.*`,
+/// `*.spec.*`, `*Tests.swift`, `*Test.swift`, `*Spec.swift` or `test_*.py`), or `diff_patch`
+/// (`git diff prev_head..target_head`) adds a line declaring a Rust (`#[test]`, `#[cfg(test)]`)
+/// or Swift (`@Test`, `func test...(`) test. Removed, context, and comment lines do not count;
+/// `\` in a path counts as `/`.
 pub fn fix_round_has_regression_test(changed_files: &[String], diff_patch: &str) -> bool {
     changed_files.iter().any(|f| is_test_file_path(f))
         || diff_patch.lines().any(|line| {
-            line.strip_prefix('+').is_some_and(|added| {
-                !line.starts_with("+++")
-                    && (added.contains("#[test]") || added.contains("#[cfg(test)]"))
-            })
+            line.strip_prefix('+')
+                .is_some_and(|added| !line.starts_with("+++") && added_line_declares_test(added))
         })
+}
+
+fn added_line_declares_test(added: &str) -> bool {
+    let trimmed = added.trim_start();
+    if trimmed.starts_with("//") || trimmed.starts_with('*') || trimmed.starts_with("/*") {
+        return false;
+    }
+    if added.contains("#[test]") || added.contains("#[cfg(test)]") {
+        return true;
+    }
+    let has_swift_testing_attr = trimmed.match_indices("@Test").any(|(idx, _)| {
+        let prev_ok = idx == 0
+            || trimmed[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace);
+        let after = &trimmed[idx + "@Test".len()..];
+        let next_ok = after.is_empty()
+            || after.starts_with('(')
+            || after.chars().next().is_some_and(char::is_whitespace);
+        prev_ok && next_ok
+    });
+    if has_swift_testing_attr {
+        return true;
+    }
+    trimmed.match_indices("func ").any(|(idx, _)| {
+        let prefix = &trimmed[..idx];
+        let prev_ok = idx == 0 || prefix.chars().next_back().is_some_and(char::is_whitespace);
+        if !prev_ok || prefix.contains(['=', '"', ';']) {
+            return false;
+        }
+        let rest = trimmed[idx + "func ".len()..].trim_start();
+        let Some(after_test) = rest.strip_prefix("test") else {
+            return false;
+        };
+        let next_ok = after_test
+            .chars()
+            .next()
+            .is_some_and(|c| c == '(' || c == '_' || c.is_ascii_alphanumeric());
+        next_ok && rest.contains('(')
+    })
 }
 
 fn is_test_file_path(path: &str) -> bool {
     let normalized = path.replace('\\', "/");
     let mut segments: Vec<&str> = normalized.split('/').collect();
     let name = segments.pop().unwrap_or_default();
-    segments
-        .iter()
-        .any(|seg| matches!(*seg, "tests" | "test" | "__tests__"))
-        || name.contains("_test.")
+    segments.iter().any(|seg| {
+        seg.eq_ignore_ascii_case("tests")
+            || seg.eq_ignore_ascii_case("test")
+            || seg.eq_ignore_ascii_case("__tests__")
+    }) || name.contains("_test.")
         || name.contains(".test.")
         || name.contains(".spec.")
-        || (name.len() > "Tests.swift".len() && name.ends_with("Tests.swift"))
+        || ["Tests.swift", "Test.swift", "Spec.swift"]
+            .iter()
+            .any(|suffix| name.len() > suffix.len() && name.ends_with(suffix))
         || (name.starts_with("test_") && name.to_ascii_lowercase().ends_with(".py"))
 }
 

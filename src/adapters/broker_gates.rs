@@ -47,6 +47,7 @@ const JEV_DISABLED_META_KEY: &str = "jev_disabled";
 const COUNCIL_OVERRIDE_META_KEY: &str = "council_override";
 const COUNCIL_SNAPSHOT_PATH_META_KEY: &str = "council_snapshot_path";
 const COUNCIL_DOWNGRADE_REASON_META_KEY: &str = "council_downgrade_reason";
+const COUNCIL_SINGLE_FAMILY_ESCALATED_META_KEY: &str = "council_single_family_escalated";
 const SPEC_COUNCIL_OVERRIDE_META_KEY: &str = "spec_council_override";
 const SPEC_COUNCIL_STATES_META_KEY: &str = "spec_council_states";
 
@@ -1038,19 +1039,27 @@ impl SwarmBroker {
             guard.atomically(|store| -> Result<(), BrokerError> {
                 if let Some(existing) = store.load_council_state()? {
                     let decision = existing.evaluate_gate(true);
+                    let outage_on_pending = matches!(
+                        decision,
+                        crate::core::council::CouncilGateDecision::Pending { .. }
+                    ) && store
+                        .get_meta(COUNCIL_SINGLE_FAMILY_ESCALATED_META_KEY)?
+                        .is_some();
                     if !matches!(
                         decision,
                         crate::core::council::CouncilGateDecision::EscalateToOwner { .. }
-                    ) {
+                    ) && !outage_on_pending
+                    {
                         return Err(council_denied(
                             actor,
-                            "cannot downgrade an active council before remediation is exhausted; finish the council or bounded fix rounds first, and only downgrade after `escalate_to_owner` with owner approval".to_owned(),
+                            "cannot downgrade an active council before remediation is exhausted; finish the council or bounded fix rounds first, and only downgrade after `escalate_to_owner` (or a `Pending` council single-family provider outage escalation) with owner approval".to_owned(),
                         ));
                     }
                 }
                 store.set_meta(COUNCIL_DOWNGRADE_REASON_META_KEY, trimmed)?;
                 let encoded = serde_json::to_string(&Some(false))?;
                 store.set_meta(COUNCIL_OVERRIDE_META_KEY, &encoded)?;
+                store.delete_meta(COUNCIL_SINGLE_FAMILY_ESCALATED_META_KEY)?;
                 store.delete_meta("council_state")?;
                 store.clear_council_tables()?;
                 Ok(())
@@ -1184,6 +1193,8 @@ impl SwarmBroker {
             Some(&details),
             Some("main"),
         )?;
+        self.lock_store()?
+            .set_meta(COUNCIL_SINGLE_FAMILY_ESCALATED_META_KEY, "true")?;
         Ok(serde_json::json!({
             "status": "escalated",
             "stage": "start",
@@ -1327,6 +1338,7 @@ impl SwarmBroker {
                 store.delete_meta(COUNCIL_OVERRIDE_META_KEY)?;
             }
             store.set_meta(COUNCIL_SNAPSHOT_PATH_META_KEY, new_snap_str)?;
+            store.delete_meta(COUNCIL_SINGLE_FAMILY_ESCALATED_META_KEY)?;
             store.save_council_state(state)?;
             Ok(prior)
         })

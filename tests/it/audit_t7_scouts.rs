@@ -633,6 +633,10 @@ fn acp_scout_gets_no_shell_while_the_advisor_keeps_its_rules() {
             (Some("other"), format!("{name} (swarm MCP Server)")),
             (Some(" OTHER "), format!("mcp__swarm-runner__{name}")),
             (None, format!("{name} (swarm-runner MCP Server)")),
+            (Some("execute"), format!("MCP Tool {name}")),
+            (Some(" Execute "), format!("MCP Tool mcp_swarm_{name}")),
+            (Some("other"), format!("MCP Tool {name}")),
+            (None, format!("MCP Tool {name}")),
         ] {
             assert!(
                 is_scout_tool_allowed(kind, Some(&title)),
@@ -646,6 +650,18 @@ fn acp_scout_gets_no_shell_while_the_advisor_keeps_its_rules() {
     assert!(is_scout_tool_allowed(Some(" Fetch "), Some("https://x")));
     assert!(!is_scout_tool_allowed(Some("edit"), Some("src/main.rs")));
     assert!(!is_scout_tool_allowed(Some(""), Some("swarm")));
+    for (kind, title) in [
+        (Some("execute"), "MCP Tool ls"),
+        (Some("execute"), "MCP Tool council_submit ; rm -rf src"),
+        (Some("execute"), "MCP Tool run council_submit"),
+        (Some("execute"), "council_submit"),
+        (Some("execute"), "Run mcp_swarm_council_submit"),
+    ] {
+        assert!(
+            !is_scout_tool_allowed(kind, Some(title)),
+            "{kind:?} {title}"
+        );
+    }
     // A call reported without a kind passes only when its whole title is a swarm tool's name.
     for title in [
         "list; rm -rf x",

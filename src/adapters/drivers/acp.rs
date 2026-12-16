@@ -792,27 +792,40 @@ pub(super) async fn send_rpc(
 /// without a kind is never judged by how its title reads.
 pub fn is_scout_tool_allowed(kind: Option<&str>, title: Option<&str>) -> bool {
     let kind = kind.map(|k| k.trim().to_ascii_lowercase());
+    let title_lower = title.unwrap_or("").trim().to_ascii_lowercase();
     match kind.as_deref() {
         Some("read" | "search" | "think" | "fetch") => true,
-        Some("other") | None => {
-            is_swarm_tool_title(&title.unwrap_or("").trim().to_ascii_lowercase())
-        }
+        Some("other") | None => is_swarm_tool_title(&title_lower),
+        // Live `antigravity-acp` emits MCP permission prompts as `kind="execute"` with
+        // `title="MCP Tool <name>"`; require the `"mcp tool "` prefix so bare shell commands and
+        // `"MCP Tool run ..."` never pass.
+        Some("execute") => title_lower
+            .strip_prefix("mcp tool ")
+            .is_some_and(|rest| is_swarm_tool_title_body(rest.trim_start())),
         Some(_) => false,
     }
 }
 
 /// Whether a whole title is a swarm tool's name and nothing more: the bare name or an
-/// `mcp_<server>_<name>` form, optionally after the word `Run` and optionally followed by a
+/// `mcp_<server>_<name>` form, optionally after `MCP Tool` or `Run` and optionally followed by a
 /// `(<plain words> MCP Server)` label. No arguments and no punctuation outside that label, so
 /// the most a shell could make of it is a program called `run` given one tool name.
 fn is_swarm_tool_title(title_lower: &str) -> bool {
-    // Antigravity titles an MCP call `Run mcp_swarm_<tool>` (seen live); the rest must still fit.
-    let title_lower = title_lower.strip_prefix("run ").unwrap_or(title_lower);
+    // Antigravity titles an MCP call `Run mcp_swarm_<tool>` or `MCP Tool <tool>` (seen live).
+    let body = title_lower
+        .strip_prefix("mcp tool ")
+        .or_else(|| title_lower.strip_prefix("run "))
+        .unwrap_or(title_lower)
+        .trim_start();
+    is_swarm_tool_title_body(body)
+}
+
+fn is_swarm_tool_title_body(body: &str) -> bool {
     let plain = |s: &str| {
         s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' '))
     };
-    let (name, label) = title_lower.split_once(' ').unwrap_or((title_lower, ""));
+    let (name, label) = body.split_once(' ').unwrap_or((body, ""));
     let label_ok = label.is_empty()
         || label
             .strip_prefix('(')

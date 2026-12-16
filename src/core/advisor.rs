@@ -372,15 +372,20 @@ fn names_advisor_tool(title_lower: &str) -> bool {
 /// True when the title is a call to the MCP tool `tool`: its first word is the tool's own name
 /// (`raise_decision`, `raise_decision (swarm MCP Server)`) or that name behind an MCP prefix
 /// (`mcp_swarm_raise_decision` or `mcp__swarm__raise_decision`). Antigravity's real titles
-/// read `Run mcp_swarm_raise_decision` (seen live), so one leading `run` is skipped. Anything
-/// else that merely mentions the name, such as `write_file raise_decision` or
-/// `raise_decision.rs`, is not a call to it.
+/// read `Run mcp_swarm_raise_decision` or `MCP Tool <name>` (seen live), so a leading `mcp tool `
+/// prefix or one leading `run` is skipped. Anything else that merely mentions the name, such as
+/// `write_file raise_decision` or `raise_decision.rs`, is not a call to it.
 /// Only asked for tool kinds that are not edits, deletes or shell commands.
 pub fn title_names_tool(title_lower: &str, tool: &str) -> bool {
-    let mut words = title_lower.split_whitespace();
-    let first = match words.next() {
-        Some("run") => words.next(),
-        word => word,
+    let stripped = title_lower.strip_prefix("mcp tool ");
+    let mut words = stripped.unwrap_or(title_lower).split_whitespace();
+    let first = if stripped.is_some() {
+        words.next()
+    } else {
+        match words.next() {
+            Some("run") => words.next(),
+            word => word,
+        }
     }
     .unwrap_or("");
     let first = first.strip_suffix(':').unwrap_or(first);
