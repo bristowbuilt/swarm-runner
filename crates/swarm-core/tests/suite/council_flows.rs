@@ -1,0 +1,179 @@
+use swarm_core::council::{AuditVerdict, CouncilStatus, FindingSeverity};
+use swarm_core::error::CoreError;
+use swarm_core::gates::{DecisionKind, DecisionStatus};
+use swarm_core::scheduler::{PauseReason, RunSnapshot, RunState, SchedulerAction, SchedulerEvent};
+use swarm_core::types::{ModelFamily, Rigour};
+
+use crate::support::{
+    BUILDER, R, SPEC_AUTHOR, adv, audit, finding, finish_ticket, judge, launch, locked_hashes,
+    member, opened_card, pass_final_checks, resolve, round_id, sha, snapshot, ticket, tree,
+    two_families, usage,
+};
+
+fn standard_run_in_council() -> R<RunSnapshot> {
+    let mut snap = snapshot(Rigour::Standard, &two_families(), &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    finish_ticket(&mut snap, "t1", "spec-1", '1')?;
+    let started = pass_final_checks(&mut snap)?;
+    assert!(matches!(
+        started.as_slice(),
+        [SchedulerAction::StartBlindCouncil { .. }]
+    ));
+    assert_eq!(snap.state, RunState::BlindCouncil);
+    Ok(snap)
+}
+
+#[test]
+fn multi_finding_trace_audit_starts_once_and_blocks_conflicted_auditors() -> R {
+    let mut snap = standard_run_in_council()?;
+    let first = judge(
+        &mut snap,
+        0,
+        vec![
+            finding(FindingSeverity::P1, "src/a.rs"),
+            finding(FindingSeverity::P1, "src/b.rs"),
+            finding(FindingSeverity::P2, "src/c.rs"),
+        ],
+    )?;
+    assert_eq!(first, Vec::new());
+    let started = judge(&mut snap, 1, vec![])?;
+    assert_eq!(
+        started,
+        vec![SchedulerAction::StartTraceAudit {
+            round_id: "council-1".to_owned(),
+            finding_ids: vec![1, 2],
+        }]
+    );
+
+    for conflicted in [BUILDER, SPEC_AUTHOR, "judge-1-1", "coordinator"] {
+        assert!(audit(&mut snap, 1, conflicted, AuditVerdict::FalsePositive).is_err());
+    }
+    let partial = audit(&mut snap, 1, "auditor-1", AuditVerdict::FalsePositive)?;
+    assert!(
+        partial.is_empty(),
+        "StartTraceAudit must not repeat: {partial:?}"
+    );
+    assert!(audit(&mut snap, 1, "auditor-1", AuditVerdict::Confirmed).is_err());
+
+    let wrong_round = adv(
+        &mut snap,
+        SchedulerEvent::CouncilAuditSubmitted {
+            round_id: "council-9".to_owned(),
+            finding_id: 2,
+            auditor: member("auditor-1")?,
+            verdict: AuditVerdict::OutOfScope,
+            note: None,
+        },
+    );
+    assert!(matches!(
+        wrong_round,
+        Err(CoreError::InvalidTransition { .. })
+    ));
+
+    let done = audit(&mut snap, 2, "auditor-1", AuditVerdict::OutOfScope)?;
+    assert_eq!(done, vec![SchedulerAction::CompleteRun]);
+    assert_eq!(snap.state, RunState::Completed);
+    Ok(())
+}
+
+#[test]
+fn fix_round_then_escalation_card_waives_the_council_gate() -> R {
+    let mut snap = standard_run_in_council()?;
+    judge(&mut snap, 0, vec![finding(FindingSeverity::P0, "src/a.rs")])?;
+    judge(&mut snap, 1, vec![])?;
+    let fix = audit(&mut snap, 1, "auditor-1", AuditVerdict::Confirmed)?;
+    assert_eq!(
+        fix,
+        vec![SchedulerAction::StartCouncilFixRound {
+            round_id: "council-1".to_owned(),
+            confirmed_finding_ids: vec![1],
+        }]
+    );
+
+    let fix_merged = |snap: &mut RunSnapshot, round_id: &str| {
+        let hashes = locked_hashes(snap);
+        adv(
+            snap,
+            SchedulerEvent::CouncilFixMerged {
+                round_id: round_id.to_owned(),
+                new_run_root_head: sha('7')?,
+                new_code_tree_oid: tree('7')?,
+                unreviewed_commits: vec![],
+                changed_file_count: 2,
+                spec_file_hashes: hashes,
+            },
+        )
+    };
+    assert!(fix_merged(&mut snap, "council-2").is_err());
+    let rerun = fix_merged(&mut snap, "council-1")?;
+    assert!(matches!(
+        rerun.as_slice(),
+        [SchedulerAction::RunFinalChecks { .. }]
+    ));
+    assert_eq!(snap.state, RunState::FinalVerification);
+    assert_eq!(snap.completed_council_fix_rounds, 1);
+    assert!(snap.council.is_none());
+
+    adv(&mut snap, SchedulerEvent::OwnerPaused)?;
+    assert_eq!(snap.paused_from, Some(RunState::FinalVerification));
+    adv(&mut snap, SchedulerEvent::OwnerResumed)?;
+    assert_eq!(snap.state, RunState::FinalVerification);
+
+    pass_final_checks(&mut snap)?;
+    assert_eq!(round_id(&snap)?, "council-2");
+    let round = snap.council.as_ref().ok_or("no council")?;
+    assert_eq!(round.fix_round, 1);
+    assert_eq!(round.expected_judges[0].0.as_str(), "judge-2-1");
+
+    judge(&mut snap, 0, vec![finding(FindingSeverity::P1, "src/a.rs")])?;
+    judge(&mut snap, 1, vec![])?;
+    let escalated = audit(&mut snap, 1, "auditor-2", AuditVerdict::Confirmed)?;
+    let card_id = opened_card(&escalated)?;
+    assert_eq!(snap.pause_reason, Some(PauseReason::CouncilEscalated));
+    let card = snap.decisions.last().ok_or("no card")?;
+    assert_eq!(card.kind, DecisionKind::CouncilEscalation);
+    assert_eq!(card.gate_id.as_deref(), Some("blind_council_passed"));
+    assert_eq!(card.code_tree_oid, Some(tree('7')?));
+    assert_eq!(
+        snap.council.as_ref().map(|c| c.status),
+        Some(CouncilStatus::Escalated)
+    );
+
+    assert!(adv(&mut snap, SchedulerEvent::OwnerResumed).is_err());
+    let done = resolve(&mut snap, &card_id, DecisionStatus::Approved, None)?;
+    assert_eq!(done, vec![SchedulerAction::CompleteRun]);
+    assert_eq!(snap.state, RunState::Completed);
+    Ok(())
+}
+
+#[test]
+fn formal_single_family_degrades_cleanly_after_budget_raise() -> R {
+    let mut snap = snapshot(Rigour::Formal, &[ModelFamily::Gemini], &[])?;
+    snap.budget.max_cost_usd = Some(5.0);
+    launch(&mut snap, vec![ticket("t1", &["src/lib.rs"], &[])?])?;
+    let paused = adv(
+        &mut snap,
+        SchedulerEvent::TurnUsageRecorded {
+            member: member("spec-author-1")?,
+            usage: usage(5.25),
+            member_turns: 2,
+        },
+    )?;
+    assert_eq!(snap.pause_reason, Some(PauseReason::BudgetExceeded));
+    let card_id = opened_card(&paused)?;
+    let resumed = resolve(&mut snap, &card_id, DecisionStatus::Approved, Some(10.0))?;
+    assert_eq!(resumed, vec![SchedulerAction::ResumeRun]);
+    assert_eq!(snap.state, RunState::Running);
+    assert_eq!(snap.budget.max_cost_usd, Some(10.0));
+
+    finish_ticket(&mut snap, "t1", "spec-1", '3')?;
+    let started = pass_final_checks(&mut snap)?;
+    let Some(SchedulerAction::StartBlindCouncil { plan, judges, .. }) = started.first() else {
+        return Err(format!("expected council start, got {started:?}").into());
+    };
+    assert!(plan.is_degraded_single_family());
+    assert_eq!(judges.len(), 1);
+    let done = judge(&mut snap, 0, vec![])?;
+    assert_eq!(done, vec![SchedulerAction::CompleteRun]);
+    Ok(())
+}

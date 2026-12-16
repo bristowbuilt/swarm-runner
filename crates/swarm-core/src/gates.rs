@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::council::{CouncilOutcome, CouncilRound};
@@ -45,8 +47,6 @@ pub enum DecisionKind {
     GateOverride,
     BudgetPause,
     CouncilEscalation,
-    Clarification,
-    ApplyConflict,
 }
 
 /// Resolution lifecycle of a `DecisionCard`.
@@ -65,6 +65,8 @@ pub struct DecisionCard {
     pub run_id: RunId,
     pub kind: DecisionKind,
     pub gate_id: Option<String>,
+    /// Code tree the card was opened against; an override never outlives a code change.
+    pub code_tree_oid: Option<TreeOid>,
     pub title: String,
     pub body: String,
     pub options: Vec<String>,
@@ -88,11 +90,14 @@ pub struct GateResult {
     pub passed: bool,
     pub blockers: Vec<GateBlocker>,
     pub approved_overrides: Vec<(String, DecisionCardId)>,
+    /// Gates waived by an explicit CLI override reason (audited, never silent).
+    pub cli_waived_gates: Vec<String>,
 }
 
 /// Read-only snapshot of run state evaluated by `evaluate_completion_gate`.
 #[derive(Debug)]
 pub struct GateInput<'a> {
+    pub run_id: &'a RunId,
     pub rigour: Rigour,
     pub tickets: &'a [Ticket],
     pub specs: &'a [SpecRecord],
@@ -102,9 +107,11 @@ pub struct GateInput<'a> {
     pub required_project_checks: &'a [String],
     pub current_head_sha: Option<&'a CommitSha>,
     pub current_code_tree_oid: Option<&'a TreeOid>,
+    /// Git blob OIDs of locked spec test files on the current run-root HEAD.
+    pub current_spec_file_hashes: &'a BTreeMap<String, String>,
     pub unreviewed_commits: &'a [CommitSha],
     pub changed_file_count: usize,
-    pub allow_cli_override: bool,
+    pub cli_override_reason: Option<&'a str>,
 }
 
 /// Evaluates every completion obligation against current HEAD / `code_tree_oid` and
@@ -120,15 +127,20 @@ pub fn evaluate_completion_gate(input: &GateInput<'_>) -> GateResult {
     check_project_checks(input, &mut raw_blockers);
     check_unreviewed_commits(input, &mut raw_blockers);
 
+    let cli_waiver = input
+        .cli_override_reason
+        .is_some_and(|r| !r.trim().is_empty());
     let mut remaining = Vec::new();
     let mut approved_overrides = Vec::new();
+    let mut cli_waived_gates = Vec::new();
     for blocker in raw_blockers {
         if blocker.override_policy == OverridePolicy::OwnerDecisionOnly {
-            if let Some(card_id) = approved_gate_card_id(input.decisions, &blocker.code) {
+            if let Some(card_id) = approved_gate_card_id(input, &blocker.code) {
                 approved_overrides.push((blocker.code, card_id));
                 continue;
             }
-            if input.allow_cli_override {
+            if cli_waiver {
+                cli_waived_gates.push(blocker.code);
                 continue;
             }
         }
@@ -139,16 +151,33 @@ pub fn evaluate_completion_gate(input: &GateInput<'_>) -> GateResult {
         passed: remaining.is_empty(),
         blockers: remaining,
         approved_overrides,
+        cli_waived_gates,
     }
 }
 
-fn approved_gate_card_id(decisions: &[DecisionCard], gate_code: &str) -> Option<DecisionCardId> {
-    decisions
+/// Returns `true` only when the most recent proof matching `pred` passed, so a
+/// later failing re-run always supersedes an earlier pass.
+pub fn latest_proof_passed(proofs: &[ProofRecord], pred: impl Fn(&ProofRecord) -> bool) -> bool {
+    proofs
+        .iter()
+        .rev()
+        .find(|p| pred(p))
+        .is_some_and(|p| p.passed)
+}
+
+fn approved_gate_card_id(input: &GateInput<'_>, gate_code: &str) -> Option<DecisionCardId> {
+    input
+        .decisions
         .iter()
         .find(|d| {
-            d.kind == DecisionKind::GateOverride
+            d.run_id == *input.run_id
                 && d.status == DecisionStatus::Approved
+                && matches!(
+                    d.kind,
+                    DecisionKind::GateOverride | DecisionKind::CouncilEscalation
+                )
                 && d.gate_id.as_deref() == Some(gate_code)
+                && d.code_tree_oid.as_ref() == input.current_code_tree_oid
         })
         .map(|d| d.id.clone())
 }
@@ -162,6 +191,13 @@ fn blocker(code: &str, title: &str, detail: impl Into<String>) -> GateBlocker {
     }
 }
 
+fn unwaivable(blocker: GateBlocker) -> GateBlocker {
+    GateBlocker {
+        override_policy: OverridePolicy::None,
+        ..blocker
+    }
+}
+
 fn check_tickets_merged(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
     let active: Vec<&Ticket> = input
         .tickets
@@ -169,11 +205,11 @@ fn check_tickets_merged(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
         .filter(|t| t.state != TicketState::Cancelled)
         .collect();
     if active.is_empty() {
-        out.push(blocker(
+        out.push(unwaivable(blocker(
             "all_tickets_merged",
             "No active tickets merged",
             "run must have at least one non-cancelled merged ticket",
-        ));
+        )));
         return;
     }
     let pending: Vec<&str> = active
@@ -182,11 +218,11 @@ fn check_tickets_merged(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
         .map(|t| t.id.as_str())
         .collect();
     if !pending.is_empty() {
-        out.push(blocker(
+        out.push(unwaivable(blocker(
             "all_tickets_merged",
             "Unmerged tickets remain",
             format!("tickets not merged: {}", pending.join(", ")),
-        ));
+        )));
     }
 }
 
@@ -207,10 +243,9 @@ fn check_tweak_budget(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
 
 fn check_full_check(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
     let passed = input.current_code_tree_oid.is_some_and(|tree| {
-        input
-            .proofs
-            .iter()
-            .any(|p| p.passed && p.kind == ProofKind::FullCheck && p.code_tree_oid == *tree)
+        latest_proof_passed(input.proofs, |p| {
+            p.kind == ProofKind::FullCheck && p.code_tree_oid == *tree
+        })
     });
     if !passed {
         out.push(blocker(
@@ -233,9 +268,8 @@ fn check_ticket_signoffs(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
             let Some(ticket_head) = t.head_sha.as_ref() else {
                 return true;
             };
-            !input.proofs.iter().any(|p| {
-                p.passed
-                    && p.kind == ProofKind::DiffSignoff
+            !latest_proof_passed(input.proofs, |p| {
+                p.kind == ProofKind::DiffSignoff
                     && p.ticket_id.as_ref() == Some(&t.id)
                     && p.commit_sha == *ticket_head
             })
@@ -256,40 +290,40 @@ fn check_specs_and_tests(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
     if !input.rigour.requires_spec() {
         return;
     }
-    let active_tickets: Vec<&Ticket> = input
+    let mut unlocked = Vec::new();
+    let mut tampered = Vec::new();
+    for ticket in input
         .tickets
         .iter()
         .filter(|t| t.state != TicketState::Cancelled)
-        .collect();
-
-    let unlocked: Vec<&str> = active_tickets
-        .iter()
-        .filter(|t| {
-            let ticket_specs: Vec<&SpecRecord> =
-                input.specs.iter().filter(|s| s.ticket_id == t.id).collect();
-            let has_locked = ticket_specs.iter().any(|s| s.state == SpecState::Locked);
-            let has_open_draft = ticket_specs
-                .iter()
-                .any(|s| matches!(s.state, SpecState::Draft | SpecState::Reviewing));
-            !has_locked || has_open_draft
-        })
-        .map(|t| t.id.as_str())
-        .collect();
+    {
+        let ticket_specs = || input.specs.iter().filter(|s| s.ticket_id == ticket.id);
+        let has_open_draft =
+            ticket_specs().any(|s| matches!(s.state, SpecState::Draft | SpecState::Reviewing));
+        match ticket_specs().rev().find(|s| s.state == SpecState::Locked) {
+            Some(spec) if !has_open_draft => {
+                if let Err(violations) = spec.verify_locked_hashes(input.current_spec_file_hashes) {
+                    tampered.push(format!("{}: {}", ticket.id, violations.join(", ")));
+                }
+            }
+            _ => unlocked.push(ticket.id.as_str()),
+        }
+    }
 
     let spec_tests_passed = input.current_code_tree_oid.is_some_and(|tree| {
-        input
-            .proofs
-            .iter()
-            .any(|p| p.passed && p.kind == ProofKind::SpecTests && p.code_tree_oid == *tree)
+        latest_proof_passed(input.proofs, |p| {
+            p.kind == ProofKind::SpecTests && p.code_tree_oid == *tree
+        })
     });
 
-    if !unlocked.is_empty() || !spec_tests_passed {
+    if !unlocked.is_empty() || !tampered.is_empty() || !spec_tests_passed {
         out.push(blocker(
             "locked_spec_tests",
             "Locked PDD specs and passing spec tests required",
             format!(
-                "unlocked_tickets=[{}], spec_tests_on_current_tree={spec_tests_passed}",
-                unlocked.join(", ")
+                "unlocked_tickets=[{}], tampered_specs=[{}], spec_tests_on_current_tree={spec_tests_passed}",
+                unlocked.join(", "),
+                tampered.join("; ")
             ),
         ));
     }
@@ -330,12 +364,11 @@ fn check_project_checks(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
     let missing: Vec<&str> = required
         .into_iter()
         .filter(|check_id| {
-            let Some(head) = input.current_head_sha else {
+            let Some(tree) = input.current_code_tree_oid else {
                 return true;
             };
-            !input.proofs.iter().any(|p| {
-                p.passed
-                    && p.commit_sha == *head
+            !latest_proof_passed(input.proofs, |p| {
+                p.code_tree_oid == *tree
                     && matches!(&p.kind, ProofKind::ProjectCheck(id) if id == check_id)
             })
         })
@@ -344,7 +377,7 @@ fn check_project_checks(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
     if !missing.is_empty() {
         out.push(blocker(
             "required_project_checks",
-            "Required project checks missing on HEAD",
+            "Required project checks missing on current code tree",
             format!("missing checks: {}", missing.join(", ")),
         ));
     }

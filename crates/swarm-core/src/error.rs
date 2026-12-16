@@ -51,12 +51,6 @@ pub enum CoreError {
     #[error("spec '{0}' cannot be locked or used: missing passing evidence")]
     SpecNotLocked(String),
 
-    #[error("gate override denied for '{gate_id}': {reason}")]
-    GateOverrideDenied { gate_id: String, reason: String },
-
-    #[error("budget exceeded: {0}")]
-    BudgetExceeded(String),
-
     #[error("corrupt persisted state: {0}")]
     CorruptState(String),
 }

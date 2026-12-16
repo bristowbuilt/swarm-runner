@@ -2,10 +2,11 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::council::{AuditVerdict, CouncilPlan, CouncilRound, FindingSeverity};
+use crate::council::{AuditVerdict, CouncilPlan, CouncilRound, JudgeFindingInput};
 use crate::error::CoreError;
-use crate::gates::{DecisionCard, GateInput, ProofKind, ProofRecord};
-use crate::ids::{CommitSha, DecisionCardId, MemberName, RunId, SpecId, TicketId, TreeOid};
+use crate::gates::{DecisionCard, DecisionStatus, GateInput, ProofKind, ProofRecord};
+use crate::ids::{CommitSha, DecisionCardId, MemberName, RepoId, RunId, SpecId, TicketId, TreeOid};
+use crate::ports::CheckStatus;
 use crate::spec::{RedTestEvidence, SpecRecord, SpecVerdict};
 use crate::ticket::Ticket;
 use crate::types::{BudgetConfig, ModelFamily, Rigour, UsageMetrics, VerifierLens};
@@ -45,7 +46,6 @@ impl RunState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PauseReason {
-    NeedsClarification,
     BudgetExceeded,
     GateOverridePending,
     CouncilEscalated,
@@ -81,10 +81,13 @@ pub enum CoordinatorException {
 /// Full deterministic state snapshot of a run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunSnapshot {
+    pub repo_id: RepoId,
     pub run_id: RunId,
     pub rigour: Rigour,
     pub state: RunState,
     pub pause_reason: Option<PauseReason>,
+    /// State to restore when the current pause is lifted.
+    pub paused_from: Option<RunState>,
     pub tickets: Vec<Ticket>,
     pub specs: Vec<SpecRecord>,
     pub proofs: Vec<ProofRecord>,
@@ -96,26 +99,45 @@ pub struct RunSnapshot {
     pub usage: UsageMetrics,
     pub run_root_head: Option<CommitSha>,
     pub code_tree_oid: Option<TreeOid>,
+    /// Blob OIDs of locked spec test files on the current run-root HEAD.
+    pub current_spec_file_hashes: BTreeMap<String, String>,
+    pub ticket_builders: BTreeMap<TicketId, MemberName>,
     pub unreviewed_commits: Vec<CommitSha>,
     pub changed_file_count: usize,
-    pub allow_cli_override: bool,
+    pub completed_council_fix_rounds: u32,
+    pub cli_override_reason: Option<String>,
     pub next_decision_seq: u64,
     pub next_council_seq: u64,
 }
 
 impl RunSnapshot {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "launch contract: every run input is required and distinct"
+    )]
     pub fn new(
+        repo_id: RepoId,
         run_id: RunId,
         rigour: Rigour,
+        base_head_sha: CommitSha,
+        base_code_tree_oid: TreeOid,
         healthy_families: Vec<ModelFamily>,
         required_project_checks: Vec<String>,
         budget: BudgetConfig,
-    ) -> Self {
-        Self {
+    ) -> Result<Self, CoreError> {
+        if rigour.requires_blind_council() && healthy_families.is_empty() {
+            return Err(CoreError::InvalidConfig(format!(
+                "rigour '{}' requires a blind council but no model family is healthy",
+                rigour.as_str()
+            )));
+        }
+        Ok(Self {
+            repo_id,
             run_id,
             rigour,
             state: RunState::Planning,
             pause_reason: None,
+            paused_from: None,
             tickets: Vec::new(),
             specs: Vec::new(),
             proofs: Vec::new(),
@@ -125,18 +147,22 @@ impl RunSnapshot {
             healthy_families,
             budget,
             usage: UsageMetrics::default(),
-            run_root_head: None,
-            code_tree_oid: None,
+            run_root_head: Some(base_head_sha),
+            code_tree_oid: Some(base_code_tree_oid),
+            current_spec_file_hashes: BTreeMap::new(),
+            ticket_builders: BTreeMap::new(),
             unreviewed_commits: Vec::new(),
             changed_file_count: 0,
-            allow_cli_override: false,
+            completed_council_fix_rounds: 0,
+            cli_override_reason: None,
             next_decision_seq: 1,
             next_council_seq: 1,
-        }
+        })
     }
 
     pub fn gate_input(&self) -> GateInput<'_> {
         GateInput {
+            run_id: &self.run_id,
             rigour: self.rigour,
             tickets: &self.tickets,
             specs: &self.specs,
@@ -146,10 +172,18 @@ impl RunSnapshot {
             required_project_checks: &self.required_project_checks,
             current_head_sha: self.run_root_head.as_ref(),
             current_code_tree_oid: self.code_tree_oid.as_ref(),
+            current_spec_file_hashes: &self.current_spec_file_hashes,
             unreviewed_commits: &self.unreviewed_commits,
             changed_file_count: self.changed_file_count,
-            allow_cli_override: self.allow_cli_override,
+            cli_override_reason: self.cli_override_reason.as_deref(),
         }
+    }
+
+    pub(crate) fn ticket(&self, ticket_id: &TicketId) -> Result<&Ticket, CoreError> {
+        self.tickets
+            .iter()
+            .find(|t| &t.id == ticket_id)
+            .ok_or_else(|| CoreError::UnknownTicket(ticket_id.as_str().to_owned()))
     }
 
     pub(crate) fn alloc_decision_id(&mut self) -> Result<DecisionCardId, CoreError> {
@@ -167,6 +201,50 @@ impl RunSnapshot {
     }
 }
 
+/// Run-root update reported after a ticket merge or a council fix merge.
+#[derive(Debug)]
+pub(crate) struct RunRootUpdate {
+    pub new_run_root_head: CommitSha,
+    pub new_code_tree_oid: TreeOid,
+    pub unreviewed_commits: Vec<CommitSha>,
+    pub changed_file_count: usize,
+    pub spec_file_hashes: BTreeMap<String, String>,
+}
+
+#[derive(Debug)]
+pub(crate) struct FastCheckPayload {
+    pub ticket_id: TicketId,
+    pub commit_sha: CommitSha,
+    pub code_tree_oid: TreeOid,
+    pub actor: MemberName,
+    pub status: CheckStatus,
+    pub summary: String,
+    pub timestamp_utc: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct DiffSignoffPayload {
+    pub ticket_id: TicketId,
+    pub reviewer: MemberName,
+    pub builder: MemberName,
+    pub commit_sha: CommitSha,
+    pub code_tree_oid: TreeOid,
+    pub approved: bool,
+    pub summary: String,
+    pub timestamp_utc: String,
+}
+
+#[derive(Debug)]
+pub(crate) struct FinalCheckPayload {
+    pub kind: ProofKind,
+    pub commit_sha: CommitSha,
+    pub code_tree_oid: TreeOid,
+    pub actor: MemberName,
+    pub status: CheckStatus,
+    pub summary: String,
+    pub timestamp_utc: String,
+}
+
 /// Events fed into `WorkflowScheduler::advance`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -175,6 +253,9 @@ pub enum SchedulerEvent {
         pre_split_tickets: Option<Vec<Ticket>>,
     },
     PlanSubmitted {
+        tickets: Vec<Ticket>,
+    },
+    TicketsAppended {
         tickets: Vec<Ticket>,
     },
     SpecSubmitted {
@@ -198,6 +279,7 @@ pub enum SchedulerEvent {
     },
     BuilderCommitted {
         ticket_id: TicketId,
+        builder: MemberName,
         commit_sha: CommitSha,
     },
     FastCheckCompleted {
@@ -205,7 +287,7 @@ pub enum SchedulerEvent {
         commit_sha: CommitSha,
         code_tree_oid: TreeOid,
         actor: MemberName,
-        passed: bool,
+        status: CheckStatus,
         summary: String,
         timestamp_utc: String,
     },
@@ -224,6 +306,9 @@ pub enum SchedulerEvent {
         merged_sha: CommitSha,
         new_run_root_head: CommitSha,
         new_code_tree_oid: TreeOid,
+        unreviewed_commits: Vec<CommitSha>,
+        changed_file_count: usize,
+        spec_file_hashes: BTreeMap<String, String>,
     },
     MergeConflict {
         ticket_id: TicketId,
@@ -234,24 +319,30 @@ pub enum SchedulerEvent {
         commit_sha: CommitSha,
         code_tree_oid: TreeOid,
         actor: MemberName,
-        passed: bool,
+        status: CheckStatus,
         summary: String,
         timestamp_utc: String,
     },
     CouncilJudgeSubmitted {
+        round_id: String,
         judge: MemberName,
         judge_family: ModelFamily,
-        findings: Vec<(FindingSeverity, String, String)>,
+        findings: Vec<JudgeFindingInput>,
     },
     CouncilAuditSubmitted {
+        round_id: String,
         finding_id: u64,
         auditor: MemberName,
         verdict: AuditVerdict,
         note: Option<String>,
     },
     CouncilFixMerged {
+        round_id: String,
         new_run_root_head: CommitSha,
         new_code_tree_oid: TreeOid,
+        unreviewed_commits: Vec<CommitSha>,
+        changed_file_count: usize,
+        spec_file_hashes: BTreeMap<String, String>,
     },
     TurnUsageRecorded {
         member: MemberName,
@@ -261,9 +352,11 @@ pub enum SchedulerEvent {
     CoordinatorExceptionRaised(CoordinatorException),
     DecisionResolved {
         card_id: DecisionCardId,
-        status: crate::gates::DecisionStatus,
+        status: DecisionStatus,
         choice: Option<String>,
         note: Option<String>,
+        new_max_cost_usd: Option<f64>,
+        new_max_turns_per_worker: Option<u32>,
     },
     TicketRetried {
         ticket_id: TicketId,
@@ -319,6 +412,7 @@ pub enum SchedulerAction {
     StartBlindCouncil {
         round_id: String,
         plan: CouncilPlan,
+        judges: Vec<(MemberName, ModelFamily)>,
         head_sha: CommitSha,
         code_tree_oid: TreeOid,
     },

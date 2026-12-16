@@ -1,0 +1,312 @@
+use std::collections::BTreeMap;
+
+use swarm_core::error::CoreError;
+use swarm_core::gates::ProofKind;
+use swarm_core::ids::{RepoId, RunId, SpecId};
+use swarm_core::ports::CheckStatus;
+use swarm_core::scheduler::{
+    CoordinatorException, RunSnapshot, RunState, SchedulerAction, SchedulerEvent,
+};
+use swarm_core::ticket::TicketState;
+use swarm_core::types::{BudgetConfig, ModelFamily, Rigour};
+
+use crate::support::{
+    R, SPEC_AUTHOR, adv, commit, fast_check, final_check, finish_ticket, launch, lock_spec, member,
+    no_coordinator_wake, pass_final_checks, sha, signoff, snapshot, ticket, tid, tree,
+    two_families,
+};
+
+#[test]
+fn tweak_happy_path_completes_without_coordinator_turns() -> R {
+    let mut snap = snapshot(Rigour::Tweak, &[ModelFamily::Claude], &[])?;
+    let launched = launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    assert_eq!(
+        launched,
+        vec![SchedulerAction::DispatchBuilder {
+            ticket_id: tid("t1")?
+        }]
+    );
+    commit(&mut snap, "t1", 'a')?;
+    let queued = fast_check(&mut snap, "t1", 'a', CheckStatus::Passed)?;
+    assert_eq!(
+        queued,
+        vec![SchedulerAction::EnqueueMerge {
+            ticket_id: tid("t1")?,
+            commit_sha: sha('a')?,
+        }]
+    );
+    let merged = crate::support::merge_with(&mut snap, "t1", 'b', vec![], BTreeMap::new())?;
+    assert!(matches!(
+        merged.as_slice(),
+        [SchedulerAction::RunFinalChecks { .. }]
+    ));
+    let done = final_check(&mut snap, ProofKind::FullCheck, CheckStatus::Passed)?;
+    assert_eq!(done, vec![SchedulerAction::CompleteRun]);
+    assert_eq!(snap.state, RunState::Completed);
+    assert!(no_coordinator_wake(&launched) && no_coordinator_wake(&done));
+    Ok(())
+}
+
+#[test]
+fn fast_happy_path_requires_diff_review_then_completes() -> R {
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &["bench"])?;
+    launch(&mut snap, vec![ticket("t1", &["src/b.rs"], &[])?])?;
+    commit(&mut snap, "t1", 'c')?;
+    fast_check(&mut snap, "t1", 'c', CheckStatus::Passed)?;
+    assert_eq!(snap.tickets[0].state, TicketState::DiffReview);
+    finish_merge_after_review(&mut snap)?;
+    assert_eq!(snap.state, RunState::FinalVerification);
+    let done = pass_final_checks(&mut snap)?;
+    assert_eq!(done, vec![SchedulerAction::CompleteRun]);
+    Ok(())
+}
+
+fn finish_merge_after_review(snap: &mut RunSnapshot) -> R {
+    signoff(snap, "t1", 'c', true)?;
+    crate::support::merge_with(snap, "t1", 'd', vec![], BTreeMap::new())?;
+    Ok(())
+}
+
+#[test]
+fn standard_dag_promotes_dependents_on_current_run_root() -> R {
+    let mut snap = snapshot(Rigour::Standard, &two_families(), &[])?;
+    let kickoff = adv(
+        &mut snap,
+        SchedulerEvent::RunLaunched {
+            pre_split_tickets: None,
+        },
+    )?;
+    assert_eq!(kickoff, vec![SchedulerAction::WakeCoordinatorKickoff]);
+    let planned = adv(
+        &mut snap,
+        SchedulerEvent::PlanSubmitted {
+            tickets: vec![
+                ticket("t1", &["src/core.rs"], &[])?,
+                ticket("t2", &["src/core.rs", "src/ext.rs"], &["t1"])?,
+            ],
+        },
+    )?;
+    assert!(no_coordinator_wake(&planned));
+    assert_eq!(snap.tickets[0].state, TicketState::SpecAuthoring);
+    assert_eq!(snap.tickets[0].base_sha, Some(sha('0')?));
+    assert_eq!(snap.tickets[1].state, TicketState::WaitingDeps);
+
+    finish_ticket(&mut snap, "t1", "spec-1", '1')?;
+    assert_eq!(snap.tickets[1].state, TicketState::SpecAuthoring);
+    assert_eq!(snap.tickets[1].base_sha, Some(sha('1')?));
+
+    finish_ticket(&mut snap, "t2", "spec-2", '2')?;
+    assert_eq!(snap.state, RunState::FinalVerification);
+    let council = pass_final_checks(&mut snap)?;
+    let Some(SchedulerAction::StartBlindCouncil { judges, .. }) = council.first() else {
+        return Err(format!("expected StartBlindCouncil, got {council:?}").into());
+    };
+    let names: Vec<&str> = judges.iter().map(|(m, _)| m.as_str()).collect();
+    assert_eq!(names, vec!["judge-1-1", "judge-1-2"]);
+    crate::support::judge(&mut snap, 0, vec![])?;
+    let done = crate::support::judge(&mut snap, 1, vec![])?;
+    assert_eq!(done, vec![SchedulerAction::CompleteRun]);
+    Ok(())
+}
+
+#[test]
+fn plan_submission_sanitizes_smuggled_ticket_progress() -> R {
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
+    let mut smuggled = ticket("t1", &["src/a.rs"], &[])?;
+    smuggled.state = TicketState::Merged;
+    smuggled.head_sha = Some(sha('e')?);
+    smuggled.merged_sha = Some(sha('e')?);
+    smuggled.revision_count = 9;
+    launch(&mut snap, vec![smuggled])?;
+    let t = &snap.tickets[0];
+    assert_eq!(t.state, TicketState::Building);
+    assert_eq!((t.head_sha.clone(), t.merged_sha.clone()), (None, None));
+    assert_eq!(t.revision_count, 0);
+    assert_eq!(snap.state, RunState::Running);
+    Ok(())
+}
+
+#[test]
+fn launch_requires_a_healthy_family_for_council_rigours() -> R {
+    let make = |rigour| {
+        RunSnapshot::new(
+            RepoId::parse("repo-1")?,
+            RunId::parse("run-1")?,
+            rigour,
+            sha('0')?,
+            tree('0')?,
+            vec![],
+            vec![],
+            BudgetConfig::default(),
+        )
+    };
+    assert!(matches!(
+        make(Rigour::Standard),
+        Err(CoreError::InvalidConfig(_))
+    ));
+    let fast = make(Rigour::Fast)?;
+    assert_eq!(fast.run_root_head, Some(sha('0')?));
+    assert_eq!(fast.code_tree_oid, Some(tree('0')?));
+    Ok(())
+}
+
+#[test]
+fn stale_commits_and_wrong_builders_are_rejected() -> R {
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    commit(&mut snap, "t1", 'a')?;
+    assert!(matches!(
+        fast_check(&mut snap, "t1", 'b', CheckStatus::Passed),
+        Err(CoreError::InvalidTransition { .. })
+    ));
+    fast_check(&mut snap, "t1", 'a', CheckStatus::Passed)?;
+    assert!(matches!(
+        signoff(&mut snap, "t1", 'b', true),
+        Err(CoreError::InvalidTransition { .. })
+    ));
+    let wrong_builder = adv(
+        &mut snap,
+        SchedulerEvent::DiffSignoffSubmitted {
+            ticket_id: tid("t1")?,
+            reviewer: member("diff-rev-1")?,
+            builder: member("someone-else")?,
+            commit_sha: sha('a')?,
+            code_tree_oid: tree('a')?,
+            approved: true,
+            summary: "lgtm".to_owned(),
+            timestamp_utc: crate::support::TS.to_owned(),
+        },
+    );
+    assert!(matches!(
+        wrong_builder,
+        Err(CoreError::InvalidTransition { .. })
+    ));
+    assert_eq!(snap.tickets[0].state, TicketState::DiffReview);
+    Ok(())
+}
+
+#[test]
+fn spec_author_cannot_commit_as_builder_and_duplicate_spec_ids_are_atomic() -> R {
+    let mut snap = snapshot(Rigour::Standard, &two_families(), &[])?;
+    launch(
+        &mut snap,
+        vec![
+            ticket("t1", &["src/a.rs"], &[])?,
+            ticket("t2", &["src/b.rs"], &[])?,
+        ],
+    )?;
+    lock_spec(&mut snap, "t1", "spec-1")?;
+    let before = snap.clone();
+    let dup = adv(
+        &mut snap,
+        SchedulerEvent::SpecSubmitted {
+            ticket_id: tid("t2")?,
+            spec_id: SpecId::parse("spec-1")?,
+            author: member("spec-author-2")?,
+            commit_sha: sha('6')?,
+            test_paths: vec!["tests/t2_spec.rs".to_owned()],
+            non_goals: vec![],
+        },
+    );
+    assert!(matches!(dup, Err(CoreError::InvalidConfig(_))));
+    assert_eq!(snap, before, "rejected SpecSubmitted must not mutate state");
+
+    let by_author = adv(
+        &mut snap,
+        SchedulerEvent::BuilderCommitted {
+            ticket_id: tid("t1")?,
+            builder: member(SPEC_AUTHOR)?,
+            commit_sha: sha('a')?,
+        },
+    );
+    assert!(matches!(by_author, Err(CoreError::RoleConflict { .. })));
+    assert_eq!(
+        snap, before,
+        "rejected BuilderCommitted must not mutate state"
+    );
+    Ok(())
+}
+
+#[test]
+fn missing_tool_wakes_coordinator_instead_of_bouncing_builder() -> R {
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    commit(&mut snap, "t1", 'a')?;
+    let actions = fast_check(&mut snap, "t1", 'a', CheckStatus::MissingTool)?;
+    assert!(matches!(
+        actions.as_slice(),
+        [SchedulerAction::WakeCoordinatorException(
+            CoordinatorException::FinalCheckFailed { .. }
+        )]
+    ));
+    assert_eq!(snap.tickets[0].revision_count, 0);
+    assert_eq!(snap.tickets[0].state, TicketState::Building);
+
+    let bounced = fast_check(&mut snap, "t1", 'a', CheckStatus::Failed)?;
+    assert_eq!(
+        bounced,
+        vec![SchedulerAction::DispatchBuilder {
+            ticket_id: tid("t1")?
+        }]
+    );
+    assert_eq!(snap.tickets[0].revision_count, 1);
+    Ok(())
+}
+
+#[test]
+fn failed_final_check_stays_in_verification_and_appended_ticket_recovers() -> R {
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &["bench"])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    finish_ticket(&mut snap, "t1", "unused", '1')?;
+    let failed = final_check(&mut snap, ProofKind::FullCheck, CheckStatus::Failed)?;
+    assert!(matches!(
+        failed.as_slice(),
+        [SchedulerAction::WakeCoordinatorException(
+            CoordinatorException::FinalCheckFailed { .. }
+        )]
+    ));
+    assert_eq!(snap.state, RunState::FinalVerification);
+    // A concurrent final check finishing after the failure is still accepted.
+    let parallel = final_check(
+        &mut snap,
+        ProofKind::ProjectCheck("bench".to_owned()),
+        CheckStatus::Passed,
+    )?;
+    assert_eq!(parallel, Vec::new());
+
+    // Stale tree is rejected outright.
+    let stale = adv(
+        &mut snap,
+        SchedulerEvent::FinalCheckCompleted {
+            kind: ProofKind::FullCheck,
+            commit_sha: sha('9')?,
+            code_tree_oid: tree('9')?,
+            actor: member("broker")?,
+            status: CheckStatus::Passed,
+            summary: "stale".to_owned(),
+            timestamp_utc: crate::support::TS.to_owned(),
+        },
+    );
+    assert!(matches!(stale, Err(CoreError::InvalidTransition { .. })));
+
+    let appended = adv(
+        &mut snap,
+        SchedulerEvent::TicketsAppended {
+            tickets: vec![ticket("fix-1", &["src/a.rs"], &[])?],
+        },
+    )?;
+    assert_eq!(
+        appended,
+        vec![SchedulerAction::DispatchBuilder {
+            ticket_id: tid("fix-1")?
+        }]
+    );
+    assert_eq!(snap.state, RunState::Running);
+    assert_eq!(snap.tickets[1].base_sha, Some(sha('1')?));
+
+    finish_ticket(&mut snap, "fix-1", "unused", '2')?;
+    assert_eq!(snap.state, RunState::FinalVerification);
+    let done = pass_final_checks(&mut snap)?;
+    assert_eq!(done, vec![SchedulerAction::CompleteRun]);
+    Ok(())
+}

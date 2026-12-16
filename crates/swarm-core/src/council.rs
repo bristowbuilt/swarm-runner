@@ -30,6 +30,14 @@ pub enum AuditVerdict {
     OutOfScope,
 }
 
+/// Input finding submitted by a blind judge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgeFindingInput {
+    pub severity: FindingSeverity,
+    pub file_path: String,
+    pub summary: String,
+}
+
 /// A single defect or observation recorded during a blind council round.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CouncilFinding {
@@ -39,6 +47,7 @@ pub struct CouncilFinding {
     pub severity: FindingSeverity,
     pub file_path: String,
     pub summary: String,
+    pub auditor: Option<MemberName>,
     pub audit_verdict: Option<AuditVerdict>,
     pub audit_note: Option<String>,
 }
@@ -112,7 +121,7 @@ pub struct CouncilRound {
     pub code_tree_oid: TreeOid,
     pub fix_round: u32,
     pub max_fix_rounds: u32,
-    pub expected_judges: Vec<MemberName>,
+    pub expected_judges: Vec<(MemberName, ModelFamily)>,
     pub submitted_judges: BTreeSet<MemberName>,
     pub degraded_single_family: bool,
     pub status: CouncilStatus,
@@ -126,13 +135,35 @@ impl CouncilRound {
         code_tree_oid: TreeOid,
         fix_round: u32,
         max_fix_rounds: u32,
-        expected_judges: Vec<MemberName>,
+        expected_judges: Vec<(MemberName, ModelFamily)>,
         degraded_single_family: bool,
     ) -> Result<Self, CoreError> {
         if id.trim().is_empty() || expected_judges.is_empty() {
             return Err(CoreError::InvalidConfig(
                 "council round requires a non-empty id and at least one judge".to_owned(),
             ));
+        }
+        let mut names = BTreeSet::new();
+        let mut families = Vec::new();
+        for (member, family) in &expected_judges {
+            if !names.insert(member.clone()) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "duplicate council judge '{member}' in round '{id}'"
+                )));
+            }
+            if !families.contains(family) {
+                families.push(family.clone());
+            }
+        }
+        if degraded_single_family && expected_judges.len() != 1 {
+            return Err(CoreError::InvalidConfig(format!(
+                "degraded single-family round '{id}' must have exactly 1 judge"
+            )));
+        }
+        if !degraded_single_family && (expected_judges.len() < 2 || families.len() < 2) {
+            return Err(CoreError::InvalidConfig(format!(
+                "non-degraded council round '{id}' requires >= 2 judges from distinct model families"
+            )));
         }
         Ok(Self {
             id,
@@ -152,9 +183,17 @@ impl CouncilRound {
         &mut self,
         judge: &MemberName,
         judge_family: &ModelFamily,
-        findings: Vec<(FindingSeverity, String, String)>,
+        findings: Vec<JudgeFindingInput>,
     ) -> Result<CouncilOutcome, CoreError> {
-        if !self.expected_judges.contains(judge) {
+        if self.status != CouncilStatus::Judging {
+            return Err(CoreError::InvalidTransition {
+                from: format!("{:?}", self.status),
+                event: "record_judge_submission".to_owned(),
+                reason: "judge submissions are only accepted while Judging".to_owned(),
+            });
+        }
+        let Some((_, expected_family)) = self.expected_judges.iter().find(|(m, _)| m == judge)
+        else {
             return Err(CoreError::InvalidTransition {
                 from: format!("{:?}", self.status),
                 event: "record_judge_submission".to_owned(),
@@ -162,6 +201,13 @@ impl CouncilRound {
                     "member '{judge}' is not an expected judge for '{}'",
                     self.id
                 ),
+            });
+        };
+        if expected_family != judge_family {
+            return Err(CoreError::RoleConflict {
+                member: judge.as_str().to_owned(),
+                existing: format!("{expected_family:?}"),
+                attempted: format!("{judge_family:?}"),
             });
         }
         if !self.submitted_judges.insert(judge.clone()) {
@@ -173,14 +219,15 @@ impl CouncilRound {
         }
 
         let start_id = self.findings.iter().map(|f| f.id).max().unwrap_or(0) + 1;
-        for (id, (severity, file_path, summary)) in (start_id..).zip(findings) {
+        for (id, item) in (start_id..).zip(findings) {
             self.findings.push(CouncilFinding {
                 id,
                 judge_member: judge.clone(),
                 judge_family: judge_family.clone(),
-                severity,
-                file_path,
-                summary,
+                severity: item.severity,
+                file_path: item.file_path,
+                summary: item.summary,
+                auditor: None,
                 audit_verdict: None,
                 audit_note: None,
             });
@@ -195,13 +242,28 @@ impl CouncilRound {
         &mut self,
         finding_id: u64,
         auditor: &MemberName,
+        disallowed_auditors: &[MemberName],
         verdict: AuditVerdict,
         note: Option<String>,
     ) -> Result<CouncilOutcome, CoreError> {
-        if self.expected_judges.contains(auditor) {
+        if self.status != CouncilStatus::Auditing {
+            return Err(CoreError::InvalidTransition {
+                from: format!("{:?}", self.status),
+                event: "record_audit_verdict".to_owned(),
+                reason: "audit verdicts are only accepted while Auditing".to_owned(),
+            });
+        }
+        if self.expected_judges.iter().any(|(m, _)| m == auditor) {
             return Err(CoreError::RoleConflict {
                 member: auditor.as_str().to_owned(),
                 existing: "blind_judge".to_owned(),
+                attempted: "trace_audit".to_owned(),
+            });
+        }
+        if auditor.is_coordinator() || disallowed_auditors.contains(auditor) {
+            return Err(CoreError::RoleConflict {
+                member: auditor.as_str().to_owned(),
+                existing: "author_or_builder_or_coordinator".to_owned(),
                 attempted: "trace_audit".to_owned(),
             });
         }
@@ -211,6 +273,14 @@ impl CouncilRound {
                 self.id
             )));
         };
+        if finding.audit_verdict.is_some() {
+            return Err(CoreError::InvalidTransition {
+                from: format!("{:?}", self.status),
+                event: "record_audit_verdict".to_owned(),
+                reason: format!("finding {finding_id} already has an audit verdict"),
+            });
+        }
+        finding.auditor = Some(auditor.clone());
         finding.audit_verdict = Some(verdict);
         finding.audit_note = note;
 

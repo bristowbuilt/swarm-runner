@@ -11,6 +11,7 @@ pub mod ids;
 pub mod paths;
 pub mod ports;
 pub mod scheduler;
+mod scheduler_council;
 mod scheduler_final;
 mod scheduler_tickets;
 mod scheduler_types;

@@ -1,39 +1,33 @@
 use crate::error::CoreError;
 
-/// Normalizes a repo-relative path (`/` separators, no leading `./`), rejecting
-/// absolute paths, `..` traversal, NUL bytes, and empty strings.
+/// Normalizes a repo-relative path (`/` separators, collapsing `.` and `//`),
+/// rejecting empty paths, `.` itself, absolute paths, Windows drives, `..`, and NUL bytes.
 pub fn normalize_repo_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return None;
     }
     let replaced = trimmed.replace('\\', "/");
-    let mut norm = replaced.as_str();
-    while let Some(rest) = norm.strip_prefix("./") {
-        norm = rest;
-    }
-    if norm.starts_with('/') || has_windows_drive_prefix(norm) {
+    if replaced.starts_with('/') || has_windows_drive_prefix(&replaced) {
         return None;
     }
-    let stripped = norm.trim_end_matches('/');
-    if stripped.is_empty() {
+    let mut parts = Vec::new();
+    for seg in replaced.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => return None,
+            other => parts.push(other),
+        }
+    }
+    if parts.is_empty() {
         return None;
     }
-    if stripped.split('/').any(|seg| seg == "..") {
-        return None;
-    }
-    Some(stripped.to_owned())
+    Some(parts.join("/"))
 }
 
 fn has_windows_drive_prefix(path: &str) -> bool {
     let bytes = path.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
-}
-
-fn pattern_prefix(norm: &str) -> &str {
-    norm.split_once('*')
-        .map_or(norm, |(head, _)| head)
-        .trim_end_matches('/')
 }
 
 fn is_dir_prefix(prefix: &str, path: &str) -> bool {
@@ -43,16 +37,95 @@ fn is_dir_prefix(prefix: &str, path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Returns `true` when two repo-relative path patterns refer to overlapping files or directories.
+/// Returns `true` when two repo-relative path patterns can match a common file path.
 pub fn paths_overlap(a: &str, b: &str) -> bool {
     let (Some(na), Some(nb)) = (normalize_repo_path(a), normalize_repo_path(b)) else {
         return false;
     };
-    if na.starts_with('*') || nb.starts_with('*') {
-        return true;
+    let segs_a = expand_pattern_segments(&na);
+    let segs_b = expand_pattern_segments(&nb);
+    segs_overlap(&segs_a, &segs_b)
+}
+
+fn expand_pattern_segments(norm: &str) -> Vec<&str> {
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in norm.split('/') {
+        if seg == "**" && segs.last() == Some(&"**") {
+            continue;
+        }
+        segs.push(seg);
     }
-    let (pa, pb) = (pattern_prefix(&na), pattern_prefix(&nb));
-    pa == pb || is_dir_prefix(pa, pb) || is_dir_prefix(pb, pa)
+    if !norm.contains('*') && segs.last() != Some(&"**") {
+        segs.push("**");
+    }
+    segs
+}
+
+fn segs_overlap(a: &[&str], b: &[&str]) -> bool {
+    let cols = b.len() + 1;
+    let mut memo = vec![None; (a.len() + 1) * cols];
+    segs_overlap_dp(a, b, 0, 0, cols, &mut memo)
+}
+
+fn segs_overlap_dp(
+    a: &[&str],
+    b: &[&str],
+    i: usize,
+    j: usize,
+    cols: usize,
+    memo: &mut [Option<bool>],
+) -> bool {
+    let slot = i * cols + j;
+    if let Some(cached) = memo[slot] {
+        return cached;
+    }
+    let res = match (a.get(i), b.get(j)) {
+        (None, None) => true,
+        (Some(&"**"), Some(&"**")) => {
+            segs_overlap_dp(a, b, i + 1, j, cols, memo)
+                || segs_overlap_dp(a, b, i, j + 1, cols, memo)
+        }
+        (_, Some(&"**")) => {
+            segs_overlap_dp(a, b, i, j + 1, cols, memo)
+                || (i < a.len() && segs_overlap_dp(a, b, i + 1, j, cols, memo))
+        }
+        (Some(&"**"), _) => {
+            segs_overlap_dp(a, b, i + 1, j, cols, memo)
+                || (j < b.len() && segs_overlap_dp(a, b, i, j + 1, cols, memo))
+        }
+        (Some(&sa), Some(&sb)) => {
+            single_seg_overlap(sa, sb) && segs_overlap_dp(a, b, i + 1, j + 1, cols, memo)
+        }
+        _ => false,
+    };
+    memo[slot] = Some(res);
+    res
+}
+
+fn single_seg_overlap(sa: &str, sb: &str) -> bool {
+    if !sa.contains('*') {
+        return match_glob_part(sa, sb);
+    }
+    if !sb.contains('*') {
+        return match_glob_part(sb, sa);
+    }
+    let (pre_a, suf_a) = split_glob_edges(sa);
+    let (pre_b, suf_b) = split_glob_edges(sb);
+    let prefix_ok = pre_a.starts_with(pre_b) || pre_b.starts_with(pre_a);
+    let suffix_ok = suf_a.ends_with(suf_b) || suf_b.ends_with(suf_a);
+    prefix_ok && suffix_ok
+}
+
+fn split_glob_edges(pat: &str) -> (&str, &str) {
+    let first = pat.find('*').unwrap_or(pat.len());
+    let last = pat.rfind('*').unwrap_or(0);
+    let pre = &pat[..first];
+    let suf = if last < pat.len() {
+        &pat[(last + 1)..]
+    } else {
+        ""
+    };
+    (pre, suf)
 }
 
 /// Returns `true` if a normalized repo-relative `changed` path is covered by `pattern`.
@@ -169,6 +242,35 @@ pub fn verify_owned_paths(
         }
     }
 
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
+}
+
+/// Validates builder changes against both `owned_paths` and locked spec test files.
+pub fn verify_builder_paths(
+    changed_files: &[String],
+    owned_paths: &[String],
+    locked_spec_paths: &[String],
+) -> Result<(), Vec<CoreError>> {
+    let mut errors = verify_owned_paths(changed_files, owned_paths)
+        .err()
+        .unwrap_or_default();
+    for raw in changed_files {
+        if let Some(norm) = normalize_repo_path(raw)
+            && locked_spec_paths
+                .iter()
+                .filter_map(|p| normalize_repo_path(p))
+                .any(|locked| locked == norm)
+        {
+            errors.push(CoreError::OwnedPathViolation {
+                path: norm,
+                reason: "cannot modify locked PDD spec test file".to_owned(),
+            });
+        }
+    }
     if errors.is_empty() {
         Ok(())
     } else {

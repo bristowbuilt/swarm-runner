@@ -1,0 +1,180 @@
+use swarm_core::error::CoreError;
+use swarm_core::ports::CheckStatus;
+use swarm_core::scheduler::{CoordinatorException, RunState, SchedulerAction, SchedulerEvent};
+use swarm_core::spec::SpecState;
+use swarm_core::ticket::TicketState;
+use swarm_core::types::Rigour;
+
+use crate::support::{
+    R, adv, commit, fast_check, finish_ticket, launch, lock_spec, signoff, snapshot, ticket, tid,
+    two_families,
+};
+
+#[test]
+fn review_rejections_and_merge_conflicts_bounce_then_escalate() -> R {
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/x.rs"], &[])?])?;
+    commit(&mut snap, "t1", 'a')?;
+    fast_check(&mut snap, "t1", 'a', CheckStatus::Passed)?;
+    signoff(&mut snap, "t1", 'a', true)?;
+    let bounced = adv(
+        &mut snap,
+        SchedulerEvent::MergeConflict {
+            ticket_id: tid("t1")?,
+            detail: "conflict in src/x.rs".to_owned(),
+        },
+    )?;
+    assert_eq!(snap.tickets[0].state, TicketState::Building);
+    assert_eq!(
+        bounced,
+        vec![SchedulerAction::DispatchBuilder {
+            ticket_id: tid("t1")?
+        }]
+    );
+
+    let mut last = Vec::new();
+    for _ in 0..3 {
+        commit(&mut snap, "t1", 'a')?;
+        fast_check(&mut snap, "t1", 'a', CheckStatus::Passed)?;
+        last = signoff(&mut snap, "t1", 'a', false)?;
+    }
+    assert!(matches!(
+        last.as_slice(),
+        [SchedulerAction::WakeCoordinatorException(
+            CoordinatorException::ReviewRoundsExceeded { .. }
+        )]
+    ));
+    Ok(())
+}
+
+#[test]
+fn retry_rejects_idle_or_finished_tickets_and_preserves_locked_specs() -> R {
+    let mut snap = snapshot(Rigour::Standard, &two_families(), &[])?;
+    launch(
+        &mut snap,
+        vec![
+            ticket("t1", &["src/a.rs"], &[])?,
+            ticket("t2", &["src/b.rs"], &["t1"])?,
+        ],
+    )?;
+    let retry = |snap: &mut _, id: &str| {
+        adv(
+            snap,
+            SchedulerEvent::TicketRetried {
+                ticket_id: tid(id)?,
+            },
+        )
+    };
+    assert!(matches!(
+        retry(&mut snap, "t2"),
+        Err(CoreError::InvalidTransition { .. })
+    ));
+
+    lock_spec(&mut snap, "t1", "spec-1")?;
+    commit(&mut snap, "t1", 'a')?;
+    fast_check(&mut snap, "t1", 'a', CheckStatus::Passed)?;
+    signoff(&mut snap, "t1", 'a', false)?;
+    assert_eq!(snap.tickets[0].revision_count, 1);
+
+    let retried = retry(&mut snap, "t1")?;
+    assert_eq!(
+        retried,
+        vec![SchedulerAction::DispatchBuilder {
+            ticket_id: tid("t1")?
+        }]
+    );
+    let t1 = &snap.tickets[0];
+    assert_eq!(t1.state, TicketState::Building);
+    assert_eq!((t1.head_sha.clone(), t1.revision_count), (None, 0));
+    assert_eq!(snap.specs[0].state, SpecState::Locked);
+
+    snap.tickets[0].state = TicketState::Merged;
+    assert!(matches!(
+        retry(&mut snap, "t1"),
+        Err(CoreError::InvalidTransition { .. })
+    ));
+    Ok(())
+}
+
+#[test]
+fn retry_without_locked_spec_restarts_spec_authoring() -> R {
+    let mut snap = snapshot(Rigour::Standard, &two_families(), &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    let retried = adv(
+        &mut snap,
+        SchedulerEvent::TicketRetried {
+            ticket_id: tid("t1")?,
+        },
+    )?;
+    assert_eq!(
+        retried,
+        vec![SchedulerAction::DispatchSpecAuthor {
+            ticket_id: tid("t1")?
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn cancel_cascades_to_dependents_and_cancels_an_empty_run() -> R {
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
+    launch(
+        &mut snap,
+        vec![
+            ticket("t1", &["src/a.rs"], &[])?,
+            ticket("t2", &["src/b.rs"], &["t1"])?,
+            ticket("t3", &["src/c.rs"], &["t2"])?,
+        ],
+    )?;
+    let cancel = |snap: &mut _, id: &str| {
+        adv(
+            snap,
+            SchedulerEvent::TicketCancelled {
+                ticket_id: tid(id)?,
+            },
+        )
+    };
+    let actions = cancel(&mut snap, "t1")?;
+    assert_eq!(actions, vec![SchedulerAction::CancelRun]);
+    assert!(
+        snap.tickets
+            .iter()
+            .all(|t| t.state == TicketState::Cancelled)
+    );
+    assert_eq!(snap.state, RunState::Cancelled);
+    Ok(())
+}
+
+#[test]
+fn cancel_rejects_merged_tickets_and_finishes_when_rest_are_merged() -> R {
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
+    launch(
+        &mut snap,
+        vec![
+            ticket("t1", &["src/a.rs"], &[])?,
+            ticket("t2", &["src/b.rs"], &[])?,
+            ticket("t3", &["src/c.rs"], &["t2"])?,
+        ],
+    )?;
+    finish_ticket(&mut snap, "t1", "unused", '1')?;
+    let cancel = |snap: &mut _, id: &str| {
+        adv(
+            snap,
+            SchedulerEvent::TicketCancelled {
+                ticket_id: tid(id)?,
+            },
+        )
+    };
+    assert!(matches!(
+        cancel(&mut snap, "t1"),
+        Err(CoreError::InvalidTransition { .. })
+    ));
+    let actions = cancel(&mut snap, "t2")?;
+    assert_eq!(snap.tickets[2].state, TicketState::Cancelled);
+    assert_eq!(snap.state, RunState::FinalVerification);
+    assert!(matches!(
+        actions.as_slice(),
+        [SchedulerAction::RunFinalChecks { .. }]
+    ));
+    Ok(())
+}

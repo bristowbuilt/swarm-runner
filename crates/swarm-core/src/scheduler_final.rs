@@ -1,60 +1,61 @@
-use crate::council::{AuditVerdict, CouncilOutcome, CouncilPlan, CouncilRound, FindingSeverity};
 use crate::error::CoreError;
 use crate::gates::{
-    DecisionCard, DecisionKind, DecisionStatus, ProofKind, ProofRecord, evaluate_completion_gate,
+    DecisionCard, DecisionKind, DecisionStatus, OverridePolicy, ProofKind, ProofRecord,
+    evaluate_completion_gate, latest_proof_passed,
 };
-use crate::ids::{CommitSha, DecisionCardId, MemberName, TicketId, TreeOid};
-use crate::scheduler_tickets::find_ticket_mut;
+use crate::ids::{DecisionCardId, MemberName};
+use crate::ports::{CheckStatus, validate_cost_cap};
+use crate::scheduler::require_state;
+use crate::scheduler_council::start_blind_council;
 use crate::scheduler_types::{
-    CoordinatorException, PauseReason, RunSnapshot, RunState, SchedulerAction,
+    CoordinatorException, FinalCheckPayload, PauseReason, RunRootUpdate, RunSnapshot, RunState,
+    SchedulerAction,
 };
 use crate::ticket::TicketState;
-use crate::types::{BudgetStatus, ModelFamily, UsageMetrics};
-
-const DEFAULT_MAX_COUNCIL_FIX_ROUNDS: u32 = 1;
-
-pub(crate) struct FinalCheckPayload {
-    pub kind: ProofKind,
-    pub commit_sha: CommitSha,
-    pub code_tree_oid: TreeOid,
-    pub actor: MemberName,
-    pub passed: bool,
-    pub summary: String,
-    pub timestamp_utc: String,
-}
+use crate::types::{BudgetStatus, UsageMetrics};
 
 pub(crate) fn handle_final_check_completed(
     snapshot: &mut RunSnapshot,
     payload: FinalCheckPayload,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
+    let invalid = |reason: String| CoreError::InvalidTransition {
+        from: RunState::FinalVerification.as_str().to_owned(),
+        event: "FinalCheckCompleted".to_owned(),
+        reason,
+    };
     let check_id = match &payload.kind {
         ProofKind::FullCheck => "full_check".to_owned(),
         ProofKind::SpecTests => "spec_tests".to_owned(),
         ProofKind::ProjectCheck(id) => id.clone(),
         ProofKind::FastCheck | ProofKind::DiffSignoff => {
-            return Err(CoreError::InvalidTransition {
-                from: snapshot.state.as_str().to_owned(),
-                event: "FinalCheckCompleted".to_owned(),
-                reason: "only final checks are valid during FinalVerification".to_owned(),
-            });
+            return Err(invalid("only final checks are valid here".to_owned()));
         }
     };
+    if snapshot.code_tree_oid.as_ref() != Some(&payload.code_tree_oid) {
+        return Err(invalid(format!(
+            "stale code_tree_oid '{}' is not the current run-root tree",
+            payload.code_tree_oid
+        )));
+    }
+    let passed = payload.status == CheckStatus::Passed;
+    if passed && matches!(payload.kind, ProofKind::ProjectCheck(_)) {
+        snapshot.run_root_head = Some(payload.commit_sha.clone());
+    }
     snapshot.proofs.push(ProofRecord {
         ticket_id: None,
         kind: payload.kind,
         commit_sha: payload.commit_sha,
         code_tree_oid: payload.code_tree_oid,
         actor: payload.actor,
-        passed: payload.passed,
+        passed,
         summary: payload.summary.clone(),
         created_at_utc: payload.timestamp_utc,
     });
-    if !payload.passed {
-        snapshot.state = RunState::Running;
+    if !passed {
         return Ok(vec![SchedulerAction::WakeCoordinatorException(
             CoordinatorException::FinalCheckFailed {
                 check_id,
-                detail: payload.summary,
+                detail: format!("{:?}: {}", payload.status, payload.summary),
             },
         )]);
     }
@@ -71,191 +72,58 @@ fn final_checks_satisfied(snapshot: &RunSnapshot) -> bool {
     let Some(tree) = snapshot.code_tree_oid.as_ref() else {
         return false;
     };
-    let Some(head) = snapshot.run_root_head.as_ref() else {
-        return false;
+    let on_tree = |kind: &ProofKind| {
+        latest_proof_passed(&snapshot.proofs, |p| {
+            p.kind == *kind && p.code_tree_oid == *tree
+        })
     };
-    let full_ok = snapshot
-        .proofs
-        .iter()
-        .any(|p| p.passed && p.kind == ProofKind::FullCheck && p.code_tree_oid == *tree);
-    let specs_ok = !snapshot.rigour.requires_spec()
-        || snapshot
-            .proofs
-            .iter()
-            .any(|p| p.passed && p.kind == ProofKind::SpecTests && p.code_tree_oid == *tree);
-    let projects_ok = snapshot
-        .all_required_project_checks()
-        .into_iter()
-        .all(|req| {
-            snapshot.proofs.iter().any(|p| {
-                p.passed
-                    && p.commit_sha == *head
-                    && matches!(&p.kind, ProofKind::ProjectCheck(id) if *id == req)
-            })
-        });
-    full_ok && specs_ok && projects_ok
+    on_tree(&ProofKind::FullCheck)
+        && (!snapshot.rigour.requires_spec() || on_tree(&ProofKind::SpecTests))
+        && snapshot
+            .all_required_project_checks()
+            .into_iter()
+            .all(|id| on_tree(&ProofKind::ProjectCheck(id)))
 }
 
-fn start_blind_council(snapshot: &mut RunSnapshot) -> Result<Vec<SchedulerAction>, CoreError> {
-    let (Some(head), Some(tree)) = (
-        snapshot.run_root_head.clone(),
-        snapshot.code_tree_oid.clone(),
-    ) else {
-        return Err(CoreError::InvalidTransition {
-            from: snapshot.state.as_str().to_owned(),
-            event: "StartBlindCouncil".to_owned(),
-            reason: "run_root_head and code_tree_oid must exist".to_owned(),
-        });
-    };
-    let plan = CouncilPlan::from_healthy_families(&snapshot.healthy_families)?;
-    let seq = snapshot.next_council_seq;
-    snapshot.next_council_seq += 1;
-    let round_id = format!("council-{seq}");
-    let judges = if plan.is_degraded_single_family() {
-        vec![MemberName::parse("judge-1")?]
-    } else {
-        vec![MemberName::parse("judge-1")?, MemberName::parse("judge-2")?]
-    };
-    let fix_round = snapshot.council.as_ref().map_or(0, |c| c.fix_round);
-    let round = CouncilRound::new(
-        round_id.clone(),
-        head.clone(),
-        tree.clone(),
-        fix_round,
-        DEFAULT_MAX_COUNCIL_FIX_ROUNDS,
-        judges,
-        plan.is_degraded_single_family(),
-    )?;
-    snapshot.council = Some(round);
-    snapshot.state = RunState::BlindCouncil;
-    Ok(vec![SchedulerAction::StartBlindCouncil {
-        round_id,
-        plan,
-        head_sha: head,
-        code_tree_oid: tree,
-    }])
-}
-
-pub(crate) fn handle_council_judge(
+/// Completes the run when the gate passes; otherwise opens an owner card for the
+/// first waivable blocker, or wakes `@coordinator` when only unwaivable blockers remain.
+pub(crate) fn try_complete_run(
     snapshot: &mut RunSnapshot,
-    judge: &MemberName,
-    judge_family: &ModelFamily,
-    findings: Vec<(FindingSeverity, String, String)>,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    let outcome = {
-        let round = snapshot
-            .council
-            .as_mut()
-            .ok_or_else(|| CoreError::CorruptState("missing active CouncilRound".to_owned()))?;
-        round.record_judge_submission(judge, judge_family, findings)?
-    };
-    apply_council_outcome(snapshot, outcome)
-}
-
-pub(crate) fn handle_council_audit(
-    snapshot: &mut RunSnapshot,
-    finding_id: u64,
-    auditor: &MemberName,
-    verdict: AuditVerdict,
-    note: Option<String>,
-) -> Result<Vec<SchedulerAction>, CoreError> {
-    let outcome = {
-        let round = snapshot
-            .council
-            .as_mut()
-            .ok_or_else(|| CoreError::CorruptState("missing active CouncilRound".to_owned()))?;
-        round.record_audit_verdict(finding_id, auditor, verdict, note)?
-    };
-    apply_council_outcome(snapshot, outcome)
-}
-
-fn apply_council_outcome(
-    snapshot: &mut RunSnapshot,
-    outcome: CouncilOutcome,
-) -> Result<Vec<SchedulerAction>, CoreError> {
-    let round = snapshot
-        .council
-        .as_ref()
-        .ok_or_else(|| CoreError::CorruptState("missing CouncilRound".to_owned()))?;
-    let round_id = round.id.clone();
-
-    match outcome {
-        CouncilOutcome::WaitingForJudges => Ok(Vec::new()),
-        CouncilOutcome::NeedsTraceAudit => {
-            let ids: Vec<u64> = round
-                .findings
-                .iter()
-                .filter(|f| f.severity.is_blocking() && f.audit_verdict.is_none())
-                .map(|f| f.id)
-                .collect();
-            Ok(vec![SchedulerAction::StartTraceAudit {
-                round_id,
-                finding_ids: ids,
-            }])
-        }
-        CouncilOutcome::TriggerFixRound {
-            confirmed_finding_ids,
-        } => {
-            if let Some(r) = snapshot.council.as_mut() {
-                r.fix_round += 1;
-            }
-            Ok(vec![SchedulerAction::StartCouncilFixRound {
-                round_id,
-                confirmed_finding_ids,
-            }])
-        }
-        CouncilOutcome::Passed { .. } => try_complete_run(snapshot),
-        CouncilOutcome::EscalateToOwner {
-            surviving_finding_ids,
-        } => {
-            let body =
-                format!("Surviving confirmed P0/P1 council findings: {surviving_finding_ids:?}");
-            open_pause_decision(
-                snapshot,
-                DecisionKind::CouncilEscalation,
-                PauseReason::CouncilEscalated,
-                None,
-                "Blind council escalated surviving P0/P1 findings",
-                body,
-            )
-        }
-    }
-}
-
-pub(crate) fn handle_council_fix_merged(
-    snapshot: &mut RunSnapshot,
-    new_run_root_head: CommitSha,
-    new_code_tree_oid: TreeOid,
-) -> Vec<SchedulerAction> {
-    snapshot.run_root_head = Some(new_run_root_head.clone());
-    snapshot.code_tree_oid = Some(new_code_tree_oid.clone());
-    snapshot.state = RunState::FinalVerification;
-    vec![SchedulerAction::RunFinalChecks {
-        head_sha: new_run_root_head,
-        code_tree_oid: new_code_tree_oid,
-        required_project_checks: snapshot.all_required_project_checks(),
-    }]
-}
-
-fn try_complete_run(snapshot: &mut RunSnapshot) -> Result<Vec<SchedulerAction>, CoreError> {
     let gate = evaluate_completion_gate(&snapshot.gate_input());
     if gate.passed {
         snapshot.state = RunState::Completed;
         snapshot.pause_reason = None;
+        snapshot.paused_from = None;
         return Ok(vec![SchedulerAction::CompleteRun]);
     }
-    let first = &gate.blockers[0];
-    open_pause_decision(
-        snapshot,
-        DecisionKind::GateOverride,
-        PauseReason::GateOverridePending,
-        Some(first.code.clone()),
-        format!("Gate blocked completion: {}", first.title),
-        first.detail.clone(),
-    )
+    if let Some(blocker) = gate
+        .blockers
+        .iter()
+        .find(|b| b.override_policy == OverridePolicy::OwnerDecisionOnly)
+    {
+        return open_pause_decision(
+            snapshot,
+            DecisionKind::GateOverride,
+            PauseReason::GateOverridePending,
+            Some(blocker.code.clone()),
+            format!("Gate blocked completion: {}", blocker.title),
+            blocker.detail.clone(),
+        );
+    }
+    Ok(gate
+        .blockers
+        .into_iter()
+        .map(|b| {
+            SchedulerAction::WakeCoordinatorException(CoordinatorException::FinalCheckFailed {
+                check_id: b.code,
+                detail: b.detail,
+            })
+        })
+        .collect())
 }
 
-fn open_pause_decision(
+pub(crate) fn open_pause_decision(
     snapshot: &mut RunSnapshot,
     kind: DecisionKind,
     pause_reason: PauseReason,
@@ -269,6 +137,7 @@ fn open_pause_decision(
         run_id: snapshot.run_id.clone(),
         kind,
         gate_id,
+        code_tree_oid: snapshot.code_tree_oid.clone(),
         title: title.into(),
         body: body.into(),
         options: vec!["Approve & Resume".to_owned(), "Cancel Run".to_owned()],
@@ -276,7 +145,10 @@ fn open_pause_decision(
         resolution_choice: None,
         resolution_note: None,
     });
-    snapshot.state = RunState::Paused;
+    if snapshot.state != RunState::Paused {
+        snapshot.paused_from = Some(snapshot.state);
+        snapshot.state = RunState::Paused;
+    }
     snapshot.pause_reason = Some(pause_reason);
     Ok(vec![
         SchedulerAction::OpenDecisionCard { card_id },
@@ -329,6 +201,7 @@ pub(crate) fn handle_owner_paused(snapshot: &mut RunSnapshot) -> Vec<SchedulerAc
     if snapshot.state == RunState::Paused {
         return Vec::new();
     }
+    snapshot.paused_from = Some(snapshot.state);
     snapshot.state = RunState::Paused;
     snapshot.pause_reason = Some(PauseReason::OwnerRequested);
     vec![SchedulerAction::PauseRun {
@@ -336,29 +209,32 @@ pub(crate) fn handle_owner_paused(snapshot: &mut RunSnapshot) -> Vec<SchedulerAc
     }]
 }
 
-pub(crate) fn handle_owner_resumed(snapshot: &mut RunSnapshot) -> Vec<SchedulerAction> {
-    snapshot.pause_reason = None;
-    snapshot.state = derive_active_state(snapshot);
-    vec![SchedulerAction::ResumeRun]
+pub(crate) fn handle_owner_resumed(
+    snapshot: &mut RunSnapshot,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    require_state(snapshot, RunState::Paused, "OwnerResumed")?;
+    if snapshot.pause_reason != Some(PauseReason::OwnerRequested) {
+        return Err(CoreError::InvalidTransition {
+            from: RunState::Paused.as_str().to_owned(),
+            event: "OwnerResumed".to_owned(),
+            reason: format!(
+                "pause reason {:?} must be resolved through its decision card",
+                snapshot.pause_reason
+            ),
+        });
+    }
+    resume_from_pause(snapshot)
 }
 
-fn derive_active_state(snapshot: &RunSnapshot) -> RunState {
-    if snapshot.tickets.is_empty() {
-        return RunState::Planning;
-    }
-    let all_merged = snapshot
-        .tickets
-        .iter()
-        .filter(|t| t.state != TicketState::Cancelled)
-        .all(|t| t.state == TicketState::Merged);
-    if !all_merged {
-        return RunState::Running;
-    }
-    if snapshot.council.is_some() && snapshot.rigour.requires_blind_council() {
-        RunState::BlindCouncil
-    } else {
-        RunState::FinalVerification
-    }
+fn resume_from_pause(snapshot: &mut RunSnapshot) -> Result<Vec<SchedulerAction>, CoreError> {
+    let Some(previous) = snapshot.paused_from.take() else {
+        return Err(CoreError::CorruptState(
+            "paused run has no paused_from state".to_owned(),
+        ));
+    };
+    snapshot.state = previous;
+    snapshot.pause_reason = None;
+    Ok(vec![SchedulerAction::ResumeRun])
 }
 
 pub(crate) fn handle_decision_resolved(
@@ -367,74 +243,78 @@ pub(crate) fn handle_decision_resolved(
     status: DecisionStatus,
     choice: Option<String>,
     note: Option<String>,
+    new_max_cost_usd: Option<f64>,
+    new_max_turns_per_worker: Option<u32>,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    let kind = {
-        let card = snapshot
-            .decisions
-            .iter_mut()
-            .find(|c| &c.id == card_id)
-            .ok_or_else(|| {
-                CoreError::InvalidConfig(format!("unknown decision card '{card_id}'"))
-            })?;
-        card.status = status;
-        card.resolution_choice = choice;
-        card.resolution_note = note;
-        card.kind
-    };
-    if status == DecisionStatus::Approved && snapshot.state == RunState::Paused {
-        if kind == DecisionKind::GateOverride {
-            let gate = evaluate_completion_gate(&snapshot.gate_input());
-            if gate.passed {
-                snapshot.state = RunState::Completed;
-                snapshot.pause_reason = None;
-                return Ok(vec![SchedulerAction::CompleteRun]);
-            }
+    require_state(snapshot, RunState::Paused, "DecisionResolved")?;
+    let card = snapshot
+        .decisions
+        .iter_mut()
+        .find(|c| &c.id == card_id)
+        .ok_or_else(|| CoreError::InvalidConfig(format!("unknown decision card '{card_id}'")))?;
+    if card.status != DecisionStatus::Pending || status == DecisionStatus::Pending {
+        return Err(CoreError::InvalidTransition {
+            from: format!("{:?}", card.status),
+            event: "DecisionResolved".to_owned(),
+            reason: "only a Pending card can be resolved, to Approved or Rejected".to_owned(),
+        });
+    }
+    let kind = card.kind;
+    if status == DecisionStatus::Approved && kind == DecisionKind::BudgetPause {
+        validate_cost_cap(new_max_cost_usd)?;
+        if new_max_turns_per_worker == Some(0) {
+            return Err(CoreError::InvalidConfig(
+                "new_max_turns_per_worker must be > 0".to_owned(),
+            ));
         }
-        snapshot.pause_reason = None;
-        snapshot.state = derive_active_state(snapshot);
-        return Ok(vec![SchedulerAction::ResumeRun]);
     }
-    Ok(Vec::new())
-}
+    card.status = status;
+    card.resolution_choice = choice;
+    card.resolution_note = note;
 
-pub(crate) fn handle_ticket_retried(
-    snapshot: &mut RunSnapshot,
-    ticket_id: &TicketId,
-) -> Result<Vec<SchedulerAction>, CoreError> {
-    let requires_spec = snapshot.rigour.requires_spec();
-    let ticket = find_ticket_mut(&mut snapshot.tickets, ticket_id)?;
-    ticket.revision_count = 0;
-    if requires_spec {
-        ticket.state = TicketState::SpecAuthoring;
-        Ok(vec![SchedulerAction::DispatchSpecAuthor {
-            ticket_id: ticket_id.clone(),
-        }])
-    } else {
-        ticket.state = TicketState::Building;
-        Ok(vec![SchedulerAction::DispatchBuilder {
-            ticket_id: ticket_id.clone(),
-        }])
+    match (status, kind) {
+        (DecisionStatus::Approved, DecisionKind::BudgetPause) => {
+            if new_max_cost_usd.is_some() {
+                snapshot.budget.max_cost_usd = new_max_cost_usd;
+            }
+            if let Some(turns) = new_max_turns_per_worker {
+                snapshot.budget.max_turns_per_worker = turns;
+            }
+            resume_from_pause(snapshot)
+        }
+        (DecisionStatus::Approved, _) => try_complete_run(snapshot),
+        _ => {
+            snapshot.state = RunState::Cancelled;
+            snapshot.pause_reason = None;
+            snapshot.paused_from = None;
+            Ok(vec![SchedulerAction::CancelRun])
+        }
     }
 }
 
-pub(crate) fn handle_ticket_cancelled(
+pub(crate) fn apply_run_root_update(snapshot: &mut RunSnapshot, update: RunRootUpdate) {
+    snapshot.run_root_head = Some(update.new_run_root_head);
+    snapshot.code_tree_oid = Some(update.new_code_tree_oid);
+    snapshot.unreviewed_commits = update.unreviewed_commits;
+    snapshot.changed_file_count = update.changed_file_count;
+    snapshot.current_spec_file_hashes = update.spec_file_hashes;
+}
+
+/// Moves to `FinalVerification` once every non-cancelled ticket is merged.
+pub(crate) fn enter_final_verification_if_done(
     snapshot: &mut RunSnapshot,
-    ticket_id: &TicketId,
-) -> Result<Vec<SchedulerAction>, CoreError> {
-    let ticket = find_ticket_mut(&mut snapshot.tickets, ticket_id)?;
-    ticket.state = TicketState::Cancelled;
-    let mut actions = Vec::new();
-    let all_done = snapshot
+    actions: &mut Vec<SchedulerAction>,
+) {
+    let all_merged = snapshot
         .tickets
         .iter()
         .filter(|t| t.state != TicketState::Cancelled)
         .all(|t| t.state == TicketState::Merged);
-    if all_done
-        && let (Some(head), Some(tree)) = (
-            snapshot.run_root_head.clone(),
-            snapshot.code_tree_oid.clone(),
-        )
-    {
+    if let (true, Some(head), Some(tree)) = (
+        all_merged,
+        snapshot.run_root_head.clone(),
+        snapshot.code_tree_oid.clone(),
+    ) {
         snapshot.state = RunState::FinalVerification;
         actions.push(SchedulerAction::RunFinalChecks {
             head_sha: head,
@@ -442,5 +322,4 @@ pub(crate) fn handle_ticket_cancelled(
             required_project_checks: snapshot.all_required_project_checks(),
         });
     }
-    Ok(actions)
 }

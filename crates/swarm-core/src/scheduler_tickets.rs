@@ -2,41 +2,26 @@ use std::collections::BTreeMap;
 
 use crate::error::CoreError;
 use crate::gates::{ProofKind, ProofRecord};
-use crate::ids::{CommitSha, MemberName, SpecId, TicketId, TreeOid};
-use crate::scheduler_types::{CoordinatorException, RunSnapshot, RunState, SchedulerAction};
+use crate::ids::{CommitSha, MemberName, SpecId, TicketId};
+use crate::ports::CheckStatus;
+use crate::scheduler_final::{apply_run_root_update, enter_final_verification_if_done};
+use crate::scheduler_types::{
+    CoordinatorException, DiffSignoffPayload, FastCheckPayload, RunRootUpdate, RunSnapshot,
+    SchedulerAction,
+};
 use crate::spec::{RedTestEvidence, SpecRecord, SpecState, SpecVerdict};
 use crate::ticket::{MAX_REVISION_ROUNDS, Ticket, TicketState, ready_ticket_ids};
 use crate::types::{RoleId, VerifierLens};
-
-pub(crate) struct FastCheckPayload {
-    pub ticket_id: TicketId,
-    pub commit_sha: CommitSha,
-    pub code_tree_oid: TreeOid,
-    pub actor: MemberName,
-    pub passed: bool,
-    pub summary: String,
-    pub timestamp_utc: String,
-}
-
-pub(crate) struct DiffSignoffPayload {
-    pub ticket_id: TicketId,
-    pub reviewer: MemberName,
-    pub builder: MemberName,
-    pub commit_sha: CommitSha,
-    pub code_tree_oid: TreeOid,
-    pub approved: bool,
-    pub summary: String,
-    pub timestamp_utc: String,
-}
 
 pub(crate) fn schedule_ready_tickets(
     snapshot: &mut RunSnapshot,
     actions: &mut Vec<SchedulerAction>,
 ) {
-    let ready = ready_ticket_ids(&snapshot.tickets);
-    for ticket_id in ready {
+    let requires_spec = snapshot.rigour.requires_spec();
+    for ticket_id in ready_ticket_ids(&snapshot.tickets) {
         if let Some(ticket) = snapshot.tickets.iter_mut().find(|t| t.id == ticket_id) {
-            if snapshot.rigour.requires_spec() {
+            ticket.base_sha.clone_from(&snapshot.run_root_head);
+            if requires_spec {
                 ticket.state = TicketState::SpecAuthoring;
                 actions.push(SchedulerAction::DispatchSpecAuthor { ticket_id });
             } else {
@@ -53,16 +38,19 @@ pub(crate) fn handle_spec_submitted(
     spec_id: SpecId,
     author: MemberName,
     commit_sha: CommitSha,
-    test_paths: Vec<String>,
+    test_paths: &[String],
     non_goals: Vec<String>,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    let ticket = find_ticket_mut(&mut snapshot.tickets, &ticket_id)?;
-    if ticket.state != TicketState::SpecAuthoring {
-        return Err(CoreError::InvalidTransition {
-            from: ticket.state.as_str().to_owned(),
-            event: "SpecSubmitted".to_owned(),
-            reason: "ticket must be in SpecAuthoring".to_owned(),
-        });
+    expect_ticket(
+        snapshot,
+        &ticket_id,
+        TicketState::SpecAuthoring,
+        "SpecSubmitted",
+    )?;
+    if snapshot.specs.iter().any(|s| s.id == spec_id) {
+        return Err(CoreError::InvalidConfig(format!(
+            "spec id '{spec_id}' already exists in this run"
+        )));
     }
     let next_version = snapshot
         .specs
@@ -72,6 +60,15 @@ pub(crate) fn handle_spec_submitted(
         .max()
         .unwrap_or(0)
         + 1;
+    let spec = SpecRecord::new_draft(
+        spec_id.clone(),
+        ticket_id.clone(),
+        next_version,
+        author,
+        commit_sha.clone(),
+        test_paths,
+        non_goals,
+    )?;
     for existing in snapshot
         .specs
         .iter_mut()
@@ -79,15 +76,7 @@ pub(crate) fn handle_spec_submitted(
     {
         existing.supersede();
     }
-    let spec = SpecRecord::new_draft(
-        spec_id.clone(),
-        ticket_id.clone(),
-        next_version,
-        author,
-        commit_sha.clone(),
-        &test_paths,
-        non_goals,
-    )?;
+    let test_paths = spec.test_paths.clone();
     snapshot.specs.push(spec);
     Ok(vec![SchedulerAction::RunRedTestCheck {
         ticket_id,
@@ -103,41 +92,35 @@ pub(crate) fn handle_red_test_evaluated(
     spec_id: &SpecId,
     evidence: RedTestEvidence,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    let ticket = find_ticket_mut(&mut snapshot.tickets, ticket_id)?;
-    if ticket.state != TicketState::SpecAuthoring {
+    expect_ticket(
+        snapshot,
+        ticket_id,
+        TicketState::SpecAuthoring,
+        "RedTestEvaluated",
+    )?;
+    let spec = find_spec_mut(&mut snapshot.specs, ticket_id, spec_id)?;
+    if spec.state != SpecState::Draft {
         return Err(CoreError::InvalidTransition {
-            from: ticket.state.as_str().to_owned(),
+            from: format!("{:?}", spec.state),
             event: "RedTestEvaluated".to_owned(),
-            reason: "ticket must be in SpecAuthoring".to_owned(),
+            reason: format!("spec '{spec_id}' is not the active Draft"),
         });
     }
-    let spec = snapshot
-        .specs
-        .iter_mut()
-        .find(|s| &s.id == spec_id && &s.ticket_id == ticket_id)
-        .ok_or_else(|| CoreError::UnknownTicket(format!("{ticket_id}/{spec_id}")))?;
-
-    if spec.record_red_test(evidence).is_ok() {
+    let valid = evidence.is_valid_red_test();
+    let spec_commit = spec.commit_sha.clone();
+    if valid {
+        spec.record_red_test(evidence)?;
+    }
+    let ticket = find_ticket_mut(&mut snapshot.tickets, ticket_id)?;
+    if valid {
         ticket.state = TicketState::SpecReview;
         return Ok(vec![SchedulerAction::DispatchVerifier {
             ticket_id: ticket_id.clone(),
             lens: VerifierLens::SpecReview,
-            commit_sha: spec.commit_sha.clone(),
+            commit_sha: spec_commit,
         }]);
     }
-
-    ticket.revision_count += 1;
-    if ticket.revision_count > MAX_REVISION_ROUNDS {
-        return Ok(vec![SchedulerAction::WakeCoordinatorException(
-            CoordinatorException::ReviewRoundsExceeded {
-                ticket_id: ticket_id.clone(),
-                stage: "red_test".to_owned(),
-            },
-        )]);
-    }
-    Ok(vec![SchedulerAction::DispatchSpecAuthor {
-        ticket_id: ticket_id.clone(),
-    }])
+    Ok(bounce(ticket, "red_test", TicketState::SpecAuthoring))
 }
 
 pub(crate) fn handle_spec_verdict(
@@ -145,26 +128,31 @@ pub(crate) fn handle_spec_verdict(
     ticket_id: &TicketId,
     spec_id: &SpecId,
     verdict: SpecVerdict,
-    file_hashes: BTreeMap<String, String>,
+    file_hashes: &BTreeMap<String, String>,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    let ticket = find_ticket_mut(&mut snapshot.tickets, ticket_id)?;
-    if ticket.state != TicketState::SpecReview {
-        return Err(CoreError::InvalidTransition {
-            from: ticket.state.as_str().to_owned(),
-            event: "SpecVerdictSubmitted".to_owned(),
-            reason: "ticket must be in SpecReview".to_owned(),
-        });
-    }
-    let spec = snapshot
-        .specs
-        .iter_mut()
-        .find(|s| &s.id == spec_id && &s.ticket_id == ticket_id)
-        .ok_or_else(|| CoreError::UnknownTicket(format!("{ticket_id}/{spec_id}")))?;
-
+    expect_ticket(
+        snapshot,
+        ticket_id,
+        TicketState::SpecReview,
+        "SpecVerdictSubmitted",
+    )?;
+    let builders: Vec<MemberName> = snapshot
+        .ticket_builders
+        .get(ticket_id)
+        .cloned()
+        .into_iter()
+        .collect();
+    let spec = find_spec_mut(&mut snapshot.specs, ticket_id, spec_id)?;
     let approved = verdict.all_pass();
-    spec.record_verdict(verdict, &[])?;
+    let mut updated = spec.clone();
+    updated.record_verdict(verdict, &builders)?;
     if approved {
-        spec.lock(file_hashes)?;
+        updated.lock(file_hashes)?;
+    }
+    *spec = updated;
+
+    let ticket = find_ticket_mut(&mut snapshot.tickets, ticket_id)?;
+    if approved {
         ticket.state = TicketState::Building;
         return Ok(vec![
             SchedulerAction::LockSpec {
@@ -176,35 +164,26 @@ pub(crate) fn handle_spec_verdict(
             },
         ]);
     }
-
-    ticket.revision_count += 1;
-    ticket.state = TicketState::SpecAuthoring;
-    if ticket.revision_count > MAX_REVISION_ROUNDS {
-        return Ok(vec![SchedulerAction::WakeCoordinatorException(
-            CoordinatorException::ReviewRoundsExceeded {
-                ticket_id: ticket_id.clone(),
-                stage: "spec_review".to_owned(),
-            },
-        )]);
-    }
-    Ok(vec![SchedulerAction::DispatchSpecAuthor {
-        ticket_id: ticket_id.clone(),
-    }])
+    Ok(bounce(ticket, "spec_review", TicketState::SpecAuthoring))
 }
 
 pub(crate) fn handle_builder_committed(
     snapshot: &mut RunSnapshot,
     ticket_id: &TicketId,
+    builder: MemberName,
     commit_sha: CommitSha,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    let ticket = find_ticket_mut(&mut snapshot.tickets, ticket_id)?;
-    if ticket.state != TicketState::Building {
-        return Err(CoreError::InvalidTransition {
-            from: ticket.state.as_str().to_owned(),
-            event: "BuilderCommitted".to_owned(),
-            reason: "ticket must be in Building".to_owned(),
-        });
+    expect_ticket(
+        snapshot,
+        ticket_id,
+        TicketState::Building,
+        "BuilderCommitted",
+    )?;
+    if let Some(spec) = locked_spec(snapshot, ticket_id) {
+        spec.validate_builder_assignment(&builder)?;
     }
+    snapshot.ticket_builders.insert(ticket_id.clone(), builder);
+    let ticket = find_ticket_mut(&mut snapshot.tickets, ticket_id)?;
     ticket.head_sha = Some(commit_sha.clone());
     Ok(vec![SchedulerAction::RunFastCheck {
         ticket_id: ticket_id.clone(),
@@ -216,54 +195,55 @@ pub(crate) fn handle_fast_check_completed(
     snapshot: &mut RunSnapshot,
     payload: FastCheckPayload,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
+    expect_ticket(
+        snapshot,
+        &payload.ticket_id,
+        TicketState::Building,
+        "FastCheckCompleted",
+    )?;
+    expect_ticket_head(
+        snapshot,
+        &payload.ticket_id,
+        &payload.commit_sha,
+        "FastCheckCompleted",
+    )?;
     let requires_review = snapshot.rigour.requires_ticket_review();
-    let ticket = find_ticket_mut(&mut snapshot.tickets, &payload.ticket_id)?;
-    if ticket.state != TicketState::Building {
-        return Err(CoreError::InvalidTransition {
-            from: ticket.state.as_str().to_owned(),
-            event: "FastCheckCompleted".to_owned(),
-            reason: "ticket must be in Building".to_owned(),
-        });
-    }
     snapshot.proofs.push(ProofRecord {
         ticket_id: Some(payload.ticket_id.clone()),
         kind: ProofKind::FastCheck,
         commit_sha: payload.commit_sha.clone(),
         code_tree_oid: payload.code_tree_oid,
         actor: payload.actor,
-        passed: payload.passed,
-        summary: payload.summary,
+        passed: payload.status == CheckStatus::Passed,
+        summary: payload.summary.clone(),
         created_at_utc: payload.timestamp_utc,
     });
-
-    if !payload.passed {
-        ticket.revision_count += 1;
-        if ticket.revision_count > MAX_REVISION_ROUNDS {
-            return Ok(vec![SchedulerAction::WakeCoordinatorException(
-                CoordinatorException::ReviewRoundsExceeded {
-                    ticket_id: payload.ticket_id,
-                    stage: "fast_check".to_owned(),
-                },
-            )]);
+    let ticket = find_ticket_mut(&mut snapshot.tickets, &payload.ticket_id)?;
+    match payload.status {
+        CheckStatus::Passed if requires_review => {
+            ticket.state = TicketState::DiffReview;
+            Ok(vec![SchedulerAction::DispatchVerifier {
+                ticket_id: payload.ticket_id,
+                lens: VerifierLens::DiffReview,
+                commit_sha: payload.commit_sha,
+            }])
         }
-        return Ok(vec![SchedulerAction::DispatchBuilder {
-            ticket_id: payload.ticket_id,
-        }]);
-    }
-
-    if requires_review {
-        ticket.state = TicketState::DiffReview;
-        Ok(vec![SchedulerAction::DispatchVerifier {
-            ticket_id: payload.ticket_id,
-            lens: VerifierLens::DiffReview,
-            commit_sha: payload.commit_sha,
-        }])
-    } else {
-        ticket.state = TicketState::MergeQueued;
-        Ok(vec![SchedulerAction::EnqueueMerge {
-            ticket_id: payload.ticket_id,
-            commit_sha: payload.commit_sha,
-        }])
+        CheckStatus::Passed => {
+            ticket.state = TicketState::MergeQueued;
+            Ok(vec![SchedulerAction::EnqueueMerge {
+                ticket_id: payload.ticket_id,
+                commit_sha: payload.commit_sha,
+            }])
+        }
+        CheckStatus::Failed => Ok(bounce(ticket, "fast_check", TicketState::Building)),
+        CheckStatus::MissingTool | CheckStatus::EnvironmentFailure => {
+            Ok(vec![SchedulerAction::WakeCoordinatorException(
+                CoordinatorException::FinalCheckFailed {
+                    check_id: format!("fast_check:{}", payload.ticket_id),
+                    detail: format!("{:?}: {}", payload.status, payload.summary),
+                },
+            )])
+        }
     }
 }
 
@@ -271,35 +251,28 @@ pub(crate) fn handle_diff_signoff(
     snapshot: &mut RunSnapshot,
     payload: DiffSignoffPayload,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    if payload.reviewer == payload.builder {
-        return Err(CoreError::RoleConflict {
-            member: payload.reviewer.as_str().to_owned(),
-            existing: RoleId::Builder.as_str().to_owned(),
-            attempted: RoleId::Verifier.as_str().to_owned(),
-        });
-    }
-    if let Some(locked_spec) = snapshot
-        .specs
-        .iter()
-        .find(|s| s.ticket_id == payload.ticket_id && s.state == SpecState::Locked)
+    let event = "DiffSignoffSubmitted";
+    expect_ticket(snapshot, &payload.ticket_id, TicketState::DiffReview, event)?;
+    expect_ticket_head(snapshot, &payload.ticket_id, &payload.commit_sha, event)?;
+    if snapshot
+        .ticket_builders
+        .get(&payload.ticket_id)
+        .is_some_and(|recorded| *recorded != payload.builder)
     {
-        locked_spec.validate_builder_assignment(&payload.builder)?;
-        if payload.reviewer == locked_spec.author {
-            return Err(CoreError::RoleConflict {
-                member: payload.reviewer.as_str().to_owned(),
-                existing: RoleId::SpecAuthor.as_str().to_owned(),
-                attempted: RoleId::Verifier.as_str().to_owned(),
-            });
-        }
-    }
-
-    let ticket = find_ticket_mut(&mut snapshot.tickets, &payload.ticket_id)?;
-    if ticket.state != TicketState::DiffReview {
         return Err(CoreError::InvalidTransition {
-            from: ticket.state.as_str().to_owned(),
-            event: "DiffSignoffSubmitted".to_owned(),
-            reason: "ticket must be in DiffReview".to_owned(),
+            from: TicketState::DiffReview.as_str().to_owned(),
+            event: event.to_owned(),
+            reason: format!("'{}' is not the recorded builder", payload.builder),
         });
+    }
+    if payload.reviewer == payload.builder {
+        return Err(role_conflict(&payload.reviewer, RoleId::Builder));
+    }
+    if let Some(spec) = locked_spec(snapshot, &payload.ticket_id) {
+        spec.validate_builder_assignment(&payload.builder)?;
+        if payload.reviewer == spec.author {
+            return Err(role_conflict(&payload.reviewer, RoleId::SpecAuthor));
+        }
     }
 
     snapshot.proofs.push(ProofRecord {
@@ -312,7 +285,7 @@ pub(crate) fn handle_diff_signoff(
         summary: payload.summary,
         created_at_utc: payload.timestamp_utc,
     });
-
+    let ticket = find_ticket_mut(&mut snapshot.tickets, &payload.ticket_id)?;
     if payload.approved {
         ticket.state = TicketState::MergeQueued;
         return Ok(vec![SchedulerAction::EnqueueMerge {
@@ -320,58 +293,28 @@ pub(crate) fn handle_diff_signoff(
             commit_sha: payload.commit_sha,
         }]);
     }
-
-    ticket.revision_count += 1;
-    ticket.state = TicketState::Building;
-    if ticket.revision_count > MAX_REVISION_ROUNDS {
-        return Ok(vec![SchedulerAction::WakeCoordinatorException(
-            CoordinatorException::ReviewRoundsExceeded {
-                ticket_id: payload.ticket_id,
-                stage: "diff_review".to_owned(),
-            },
-        )]);
-    }
-    Ok(vec![SchedulerAction::DispatchBuilder {
-        ticket_id: payload.ticket_id,
-    }])
+    Ok(bounce(ticket, "diff_review", TicketState::Building))
 }
 
 pub(crate) fn handle_merge_completed(
     snapshot: &mut RunSnapshot,
     ticket_id: &TicketId,
     merged_sha: CommitSha,
-    new_run_root_head: CommitSha,
-    new_code_tree_oid: TreeOid,
+    update: RunRootUpdate,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
+    expect_ticket(
+        snapshot,
+        ticket_id,
+        TicketState::MergeQueued,
+        "MergeCompleted",
+    )?;
     let ticket = find_ticket_mut(&mut snapshot.tickets, ticket_id)?;
-    if ticket.state != TicketState::MergeQueued {
-        return Err(CoreError::InvalidTransition {
-            from: ticket.state.as_str().to_owned(),
-            event: "MergeCompleted".to_owned(),
-            reason: "ticket must be in MergeQueued".to_owned(),
-        });
-    }
     ticket.state = TicketState::Merged;
     ticket.merged_sha = Some(merged_sha);
-    snapshot.run_root_head = Some(new_run_root_head.clone());
-    snapshot.code_tree_oid = Some(new_code_tree_oid.clone());
-
+    apply_run_root_update(snapshot, update);
     let mut actions = Vec::new();
     schedule_ready_tickets(snapshot, &mut actions);
-
-    let all_done = snapshot
-        .tickets
-        .iter()
-        .filter(|t| t.state != TicketState::Cancelled)
-        .all(|t| t.state == TicketState::Merged);
-    if all_done {
-        snapshot.state = RunState::FinalVerification;
-        actions.push(SchedulerAction::RunFinalChecks {
-            head_sha: new_run_root_head,
-            code_tree_oid: new_code_tree_oid,
-            required_project_checks: snapshot.all_required_project_checks(),
-        });
-    }
+    enter_final_verification_if_done(snapshot, &mut actions);
     Ok(actions)
 }
 
@@ -380,14 +323,13 @@ pub(crate) fn handle_merge_conflict(
     ticket_id: &TicketId,
     detail: String,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
+    expect_ticket(
+        snapshot,
+        ticket_id,
+        TicketState::MergeQueued,
+        "MergeConflict",
+    )?;
     let ticket = find_ticket_mut(&mut snapshot.tickets, ticket_id)?;
-    if ticket.state != TicketState::MergeQueued {
-        return Err(CoreError::InvalidTransition {
-            from: ticket.state.as_str().to_owned(),
-            event: "MergeConflict".to_owned(),
-            reason: "ticket must be in MergeQueued".to_owned(),
-        });
-    }
     ticket.state = TicketState::Building;
     ticket.revision_count += 1;
     if ticket.revision_count > MAX_REVISION_ROUNDS {
@@ -401,6 +343,90 @@ pub(crate) fn handle_merge_conflict(
     Ok(vec![SchedulerAction::DispatchBuilder {
         ticket_id: ticket_id.clone(),
     }])
+}
+
+/// Bounces a ticket back for another revision, waking `@coordinator` past the cap.
+fn bounce(ticket: &mut Ticket, stage: &str, back_to: TicketState) -> Vec<SchedulerAction> {
+    ticket.revision_count += 1;
+    ticket.state = back_to;
+    let ticket_id = ticket.id.clone();
+    if ticket.revision_count > MAX_REVISION_ROUNDS {
+        return vec![SchedulerAction::WakeCoordinatorException(
+            CoordinatorException::ReviewRoundsExceeded {
+                ticket_id,
+                stage: stage.to_owned(),
+            },
+        )];
+    }
+    if back_to == TicketState::SpecAuthoring {
+        vec![SchedulerAction::DispatchSpecAuthor { ticket_id }]
+    } else {
+        vec![SchedulerAction::DispatchBuilder { ticket_id }]
+    }
+}
+
+fn role_conflict(member: &MemberName, existing: RoleId) -> CoreError {
+    CoreError::RoleConflict {
+        member: member.as_str().to_owned(),
+        existing: existing.as_str().to_owned(),
+        attempted: RoleId::Verifier.as_str().to_owned(),
+    }
+}
+
+pub(crate) fn locked_spec<'a>(
+    snapshot: &'a RunSnapshot,
+    ticket_id: &TicketId,
+) -> Option<&'a SpecRecord> {
+    snapshot
+        .specs
+        .iter()
+        .rev()
+        .find(|s| &s.ticket_id == ticket_id && s.state == SpecState::Locked)
+}
+
+fn find_spec_mut<'a>(
+    specs: &'a mut [SpecRecord],
+    ticket_id: &TicketId,
+    spec_id: &SpecId,
+) -> Result<&'a mut SpecRecord, CoreError> {
+    specs
+        .iter_mut()
+        .find(|s| &s.id == spec_id && &s.ticket_id == ticket_id)
+        .ok_or_else(|| CoreError::UnknownTicket(format!("{ticket_id}/{spec_id}")))
+}
+
+fn expect_ticket(
+    snapshot: &RunSnapshot,
+    ticket_id: &TicketId,
+    expected: TicketState,
+    event: &str,
+) -> Result<(), CoreError> {
+    let state = snapshot.ticket(ticket_id)?.state;
+    if state != expected {
+        return Err(CoreError::InvalidTransition {
+            from: state.as_str().to_owned(),
+            event: event.to_owned(),
+            reason: format!("ticket must be in {}", expected.as_str()),
+        });
+    }
+    Ok(())
+}
+
+fn expect_ticket_head(
+    snapshot: &RunSnapshot,
+    ticket_id: &TicketId,
+    commit_sha: &CommitSha,
+    event: &str,
+) -> Result<(), CoreError> {
+    let ticket = snapshot.ticket(ticket_id)?;
+    if ticket.head_sha.as_ref() != Some(commit_sha) {
+        return Err(CoreError::InvalidTransition {
+            from: ticket.state.as_str().to_owned(),
+            event: event.to_owned(),
+            reason: format!("stale commit '{commit_sha}' is not the ticket head"),
+        });
+    }
+    Ok(())
 }
 
 pub(crate) fn find_ticket_mut<'a>(

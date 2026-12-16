@@ -255,7 +255,9 @@ fn check_parallel_owned_paths(
     for i in 0..n {
         for j in (i + 1)..n {
             let ordered = ancestors[i].contains(&j) || ancestors[j].contains(&i);
-            if ordered {
+            let finished =
+                |t: &Ticket| matches!(t.state, TicketState::Merged | TicketState::Cancelled);
+            if ordered || finished(&tickets[i]) || finished(&tickets[j]) {
                 continue;
             }
             for path_a in &tickets[i].owned_paths {

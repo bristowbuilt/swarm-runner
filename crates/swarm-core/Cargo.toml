@@ -1,6 +1,6 @@
 [package]
 name = "swarm-core"
-description = "Pure domain model, deterministic workflow scheduler, verification gates, and blind council state machine for swarm-runner v2."
+description = "Pure domain model, workflow scheduler, verification gates, and blind council state machine for swarm-runner v2."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,6 +14,7 @@ thiserror.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 
 [lints]
 workspace = true

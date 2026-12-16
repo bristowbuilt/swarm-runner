@@ -7,7 +7,7 @@ use crate::ids::{MemberName, TicketId};
 /// Maximum files allowed on a `Rigour::Tweak` run.
 pub const MAX_TWEAK_FILES: usize = 8;
 
-/// Single linear rigor dial replacing v1's mode × tier matrix and Mechanic path.
+/// Single linear rigor dial replacing v1's mode x tier matrix and Mechanic path.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
 )]
@@ -157,45 +157,57 @@ pub enum ModelFamily {
     Other(String),
 }
 
-/// Classifies a `(provider, model)` pair into its model family.
+/// Classifies a `(provider, model)` pair into its model family, matching model tokens first.
 pub fn classify_model_family(provider: &str, model: &str) -> ModelFamily {
-    let p = provider.trim().to_ascii_lowercase();
-    let m = model.trim().to_ascii_lowercase();
-    let combined = format!("{p} {m}");
+    let norm_model = model.trim().to_ascii_lowercase();
+    let norm_provider = provider.trim().to_ascii_lowercase();
 
-    if combined.contains("claude")
-        || combined.contains("anthropic")
-        || combined.contains("opus")
-        || combined.contains("sonnet")
-        || combined.contains("haiku")
-        || combined.contains("fable")
-    {
-        return ModelFamily::Claude;
+    if let Some(family) = classify_tokens(&norm_model) {
+        return family;
     }
-    if combined.contains("codex")
-        || combined.contains("openai")
-        || combined.contains("gpt-")
-        || combined.contains("gpt5")
-        || combined.contains("o1-")
-        || combined.contains("o3")
-        || combined.contains("o4")
-    {
-        return ModelFamily::OpenAi;
+    if let Some(family) = classify_tokens(&norm_provider) {
+        return family;
     }
-    if combined.contains("gemini")
-        || combined.contains("antigravity")
-        || combined.contains("google")
-        || combined.contains("carbon")
-        || combined.contains("neon")
-        || combined.contains("hydrogen")
-    {
-        return ModelFamily::Gemini;
-    }
-    if combined.contains("deepseek") {
-        return ModelFamily::DeepSeek;
-    }
-    let fallback = if p.is_empty() { m } else { p };
+    let fallback = if norm_model.is_empty() {
+        norm_provider
+    } else {
+        norm_model
+    };
     ModelFamily::Other(fallback)
+}
+
+fn classify_tokens(raw: &str) -> Option<ModelFamily> {
+    let tokens: Vec<&str> = raw
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .collect();
+
+    if tokens.iter().any(|&t| {
+        matches!(
+            t,
+            "claude" | "anthropic" | "opus" | "sonnet" | "haiku" | "fable"
+        )
+    }) {
+        return Some(ModelFamily::Claude);
+    }
+    if tokens.contains(&"deepseek") {
+        return Some(ModelFamily::DeepSeek);
+    }
+    if tokens.iter().any(|&t| {
+        matches!(
+            t,
+            "gemini" | "antigravity" | "google" | "carbon" | "neon" | "hydrogen"
+        )
+    }) {
+        return Some(ModelFamily::Gemini);
+    }
+    if tokens
+        .iter()
+        .any(|&t| matches!(t, "codex" | "openai" | "o1" | "o3" | "o4") || t.starts_with("gpt"))
+    {
+        return Some(ModelFamily::OpenAi);
+    }
+    None
 }
 
 /// Selects the first `(provider, model)` candidate from a distinct model family.
@@ -252,6 +264,7 @@ impl BudgetConfig {
         total_cost_usd: f64,
     ) -> BudgetStatus {
         if let Some(limit_usd) = self.max_cost_usd
+            && total_cost_usd.is_finite()
             && total_cost_usd >= limit_usd
         {
             return BudgetStatus::CostLimitReached {
@@ -288,12 +301,10 @@ impl UsageMetrics {
             .cache_read_tokens
             .saturating_add(other.cache_read_tokens);
         self.duration_ms = self.duration_ms.saturating_add(other.duration_ms);
-        self.cost_usd = match (self.cost_usd, other.cost_usd) {
-            (Some(a), Some(b)) => Some(a + b),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
+        if let Some(cost) = other.cost_usd.filter(|c| c.is_finite() && *c >= 0.0) {
+            let current = self.cost_usd.filter(|c| c.is_finite()).unwrap_or(0.0);
+            self.cost_usd = Some(current + cost);
+        }
     }
 }
 
@@ -306,10 +317,12 @@ pub enum SandboxMode {
     Off,
 }
 
-/// Subprocess write-isolation policy passed from core into `swarm-sandbox` / `swarm-drivers`.
+/// Subprocess filesystem isolation policy passed from core into `swarm-sandbox` / `swarm-drivers`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxPolicy {
     pub mode: SandboxMode,
+    pub read_only: bool,
     pub writable_worktree: String,
     pub extra_writable_caches: Vec<String>,
+    pub denied_read_paths: Vec<String>,
 }

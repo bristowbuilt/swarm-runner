@@ -94,6 +94,7 @@ pub struct SpecRecord {
     pub commit_sha: CommitSha,
     pub test_paths: Vec<String>,
     pub non_goals: Vec<String>,
+    /// Git blob OIDs pinned at `lock()` for each path in `test_paths`.
     pub locked_hashes: BTreeMap<String, String>,
     pub state: SpecState,
     pub red_test: Option<RedTestEvidence>,
@@ -135,15 +136,13 @@ impl SpecRecord {
                 reason: "red-test evidence is only accepted for Draft specs".to_owned(),
             });
         }
-        let valid = evidence.is_valid_red_test();
-        let detail = evidence.detail.clone();
-        self.red_test = Some(evidence);
-        if !valid {
+        if !evidence.is_valid_red_test() {
             return Err(CoreError::SpecNotLocked(format!(
-                "spec '{}' failed mechanical red-test check: {detail}",
-                self.id
+                "spec '{}' failed mechanical red-test check: {}",
+                self.id, evidence.detail
             )));
         }
+        self.red_test = Some(evidence);
         self.state = SpecState::Reviewing;
         Ok(())
     }
@@ -179,8 +178,8 @@ impl SpecRecord {
         Ok(())
     }
 
-    /// Locks the spec at exact content hashes once red-test evidence and all 3 verdict axes pass.
-    pub fn lock(&mut self, file_hashes: BTreeMap<String, String>) -> Result<(), CoreError> {
+    /// Locks the spec at exact git blob OIDs once red-test evidence and all 3 verdict axes pass.
+    pub fn lock(&mut self, file_hashes: &BTreeMap<String, String>) -> Result<(), CoreError> {
         if self.state != SpecState::Reviewing {
             return Err(CoreError::SpecNotLocked(format!(
                 "spec '{}' must be in Reviewing state before lock",
@@ -203,8 +202,18 @@ impl SpecRecord {
                 self.id
             )));
         }
+
+        let normalized_hashes = normalize_hash_map(file_hashes)?;
+        for key in normalized_hashes.keys() {
+            if !self.test_paths.contains(key) {
+                return Err(CoreError::SpecNotLocked(format!(
+                    "spec '{}' received unexpected hash for non-spec path '{key}'",
+                    self.id
+                )));
+            }
+        }
         for path in &self.test_paths {
-            let valid_hash = file_hashes
+            let valid_hash = normalized_hashes
                 .get(path)
                 .is_some_and(|hash| !hash.trim().is_empty());
             if !valid_hash {
@@ -214,9 +223,39 @@ impl SpecRecord {
                 )));
             }
         }
-        self.locked_hashes = file_hashes;
+
+        self.locked_hashes = normalized_hashes;
         self.state = SpecState::Locked;
         Ok(())
+    }
+
+    /// Verifies that every locked spec file still matches its locked blob OID.
+    pub fn verify_locked_hashes(
+        &self,
+        actual_hashes: &BTreeMap<String, String>,
+    ) -> Result<(), Vec<String>> {
+        if self.state != SpecState::Locked {
+            return Ok(());
+        }
+        let mut normalized_actual = BTreeMap::new();
+        for (raw_path, hash) in actual_hashes {
+            if let Some(norm) = normalize_repo_path(raw_path) {
+                normalized_actual.insert(norm, hash.as_str());
+            }
+        }
+        let mut violations = Vec::new();
+        for (path, expected_hash) in &self.locked_hashes {
+            match normalized_actual.get(path) {
+                Some(&actual) if actual == expected_hash => {}
+                Some(_) => violations.push(format!("{path} (modified after lock)")),
+                None => violations.push(format!("{path} (missing hash)")),
+            }
+        }
+        if violations.is_empty() {
+            Ok(())
+        } else {
+            Err(violations)
+        }
     }
 
     /// Validates that `builder` is distinct from both the spec author and spec reviewer.
@@ -247,58 +286,112 @@ impl SpecRecord {
     }
 }
 
-/// Deterministic anti-hollow check on test source files.
+/// Deterministic anti-hollow check stripping comments and trivial true/false placeholders.
 pub fn check_non_hollow_test_source(path: &str, source: &str) -> Result<(), String> {
     if path.trim().is_empty() {
         return Err("spec test path must not be empty".to_owned());
     }
-    let trimmed = source.trim();
+    let stripped_comments = strip_comments(source);
+    let trimmed = stripped_comments.trim();
     if trimmed.is_empty() {
-        return Err(format!("spec test file '{path}' is empty"));
+        return Err(format!("spec test file '{path}' contains no code"));
     }
 
     let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
-    let has_assertion = [
+    let without_trivial = strip_trivial_assertions(&compact);
+
+    let assertion_tokens = [
         "assert",
         "expect(",
         ".should",
         "check(",
         "prop_assert",
         "verify(",
-    ]
-    .iter()
-    .any(|tok| trimmed.contains(tok));
+    ];
+    let has_real_assertion = assertion_tokens
+        .iter()
+        .any(|tok| without_trivial.contains(tok));
 
-    if !has_assertion {
+    if !has_real_assertion {
         return Err(format!(
-            "spec test file '{path}' contains no observable assertion"
+            "spec test file '{path}' contains no non-trivial observable assertion"
         ));
     }
-
-    let stripped_tautologies = compact
-        .replace("assert!(true)", "")
-        .replace("assert_eq!(1,1)", "")
-        .replace("assert_eq!(true,true)", "")
-        .replace("expect(true).toBe(true)", "");
-
-    let still_has_assertion = [
-        "assert",
-        "expect(",
-        ".should",
-        "check(",
-        "prop_assert",
-        "verify(",
-    ]
-    .iter()
-    .any(|tok| stripped_tautologies.contains(tok));
-
-    if !still_has_assertion {
-        return Err(format!(
-            "spec test file '{path}' contains only trivial tautology assertions"
-        ));
-    }
-
     Ok(())
+}
+
+fn strip_comments(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let mut out = String::with_capacity(source.len());
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            out.push(b as char);
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            out.push('"');
+            i += 1;
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else if b == b'#' && !matches!(bytes.get(i + 1), Some(b'[' | b'!')) {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else {
+            out.push(b as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn strip_trivial_assertions(compact: &str) -> String {
+    let mut cleaned = compact.to_owned();
+    for literal in [
+        "assert!(true)",
+        "assert!(false)",
+        "assert_eq!(1,1)",
+        "assert_eq!(true,true)",
+        "assert_eq!(true,false)",
+        "assert_eq!(false,true)",
+        "expect(true).toBe(true)",
+        "expect(false).toBe(true)",
+        "expect(true).toBe(false)",
+    ] {
+        cleaned = cleaned.replace(literal, "");
+    }
+    for prefix in ["assert!(false,", "assert!(true,"] {
+        while let Some(start) = cleaned.find(prefix) {
+            if let Some(rel_end) = cleaned[start..].find(')') {
+                cleaned.replace_range(start..=start + rel_end, "");
+            } else {
+                break;
+            }
+        }
+    }
+    cleaned
 }
 
 fn normalize_test_paths(test_paths: &[String]) -> Result<Vec<String>, CoreError> {
@@ -318,6 +411,22 @@ fn normalize_test_paths(test_paths: &[String]) -> Result<Vec<String>, CoreError>
         if !out.contains(&norm) {
             out.push(norm);
         }
+    }
+    Ok(out)
+}
+
+fn normalize_hash_map(
+    hashes: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, CoreError> {
+    let mut out = BTreeMap::new();
+    for (raw_path, hash) in hashes {
+        let Some(norm) = normalize_repo_path(raw_path) else {
+            return Err(CoreError::OwnedPathViolation {
+                path: raw_path.clone(),
+                reason: "invalid repo-relative path in locked file hashes".to_owned(),
+            });
+        };
+        out.insert(norm, hash.clone());
     }
     Ok(out)
 }

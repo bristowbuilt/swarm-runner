@@ -1,0 +1,284 @@
+use proptest::prelude::*;
+use swarm_core::error::CoreError;
+use swarm_core::paths::{
+    is_code_tree_excluded, matches_owned_path, normalize_repo_path, paths_overlap,
+    verify_builder_paths, verify_owned_paths,
+};
+use swarm_core::ports::{ConfigLayer, DriverKind, EffectiveConfig, merge_config_layers};
+use swarm_core::spec::check_non_hollow_test_source;
+use swarm_core::ticket::{MAX_BATCH_TICKETS, TicketDag, TicketState, compose_ticket_prompt};
+use swarm_core::types::{Rigour, RoleId, SandboxMode};
+
+use crate::support::{R, ticket};
+
+const REPO_SWARM_TOML: &str = include_str!("../../../../.swarm.toml");
+
+#[test]
+fn glob_overlap_handles_mid_segment_wildcards() {
+    assert!(paths_overlap(
+        "crates/swarm-*/**",
+        "crates/swarm-core/src/lib.rs"
+    ));
+    assert!(paths_overlap("src/a*.rs", "src/ab.rs"));
+    assert!(paths_overlap("src/a*.rs", "src/*b.rs"));
+    assert!(paths_overlap("src/**/mod.rs", "src/x/y/mod.rs"));
+    assert!(paths_overlap("src/core", "src/core/inner.rs"));
+    assert!(!paths_overlap("src/a*.rs", "src/b.rs"));
+    assert!(!paths_overlap("crates/swarm-*/**", "crates/other/lib.rs"));
+    assert!(!paths_overlap("src/a.rs", "src/ab.rs"));
+}
+
+#[test]
+fn repo_paths_normalize_dots_and_double_slashes() {
+    assert_eq!(
+        normalize_repo_path("./src//a/./b.rs").as_deref(),
+        Some("src/a/b.rs")
+    );
+    assert_eq!(
+        normalize_repo_path("src\\win.rs").as_deref(),
+        Some("src/win.rs")
+    );
+    for bad in ["", ".", "/etc/passwd", "C:/x", "a/../b", "a\0b"] {
+        assert_eq!(normalize_repo_path(bad), None, "{bad:?} must be rejected");
+    }
+    assert!(paths_overlap("./src//core.rs", "src/core.rs"));
+}
+
+#[test]
+fn owned_paths_protect_swarm_config_and_locked_specs() {
+    let owned = |p: &[&str]| p.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    assert!(verify_owned_paths(&owned(&[".swarm/jigs/rust/check"]), &owned(&["**"])).is_err());
+    assert!(verify_owned_paths(&owned(&[".swarm.toml"]), &owned(&["**"])).is_err());
+    assert!(
+        verify_owned_paths(
+            &owned(&[".swarm/formal/Spec.tla"]),
+            &owned(&[".swarm/formal/**"])
+        )
+        .is_ok()
+    );
+    assert!(is_code_tree_excluded(".swarm/formal/Spec.tla"));
+    assert!(is_code_tree_excluded(".swarm/bench/hotpath/bench"));
+    assert!(!is_code_tree_excluded("src/lib.rs"));
+
+    let ok = verify_builder_paths(
+        &owned(&["src/a.rs"]),
+        &owned(&["src/**", "tests/**"]),
+        &owned(&["tests/t1_spec.rs"]),
+    );
+    assert!(ok.is_ok());
+    let errors = verify_builder_paths(
+        &owned(&["src/a.rs", "./tests//t1_spec.rs"]),
+        &owned(&["src/**", "tests/**"]),
+        &owned(&["tests/t1_spec.rs"]),
+    )
+    .err()
+    .unwrap_or_default();
+    assert_eq!(errors.len(), 1);
+    assert!(
+        matches!(&errors[0], CoreError::OwnedPathViolation { path, .. } if path == "tests/t1_spec.rs")
+    );
+}
+
+#[test]
+fn anti_hollow_check_ignores_comments_and_constant_assertions() {
+    let real = "#[test] fn f() { assert_eq!(add(1, 2), 3); }";
+    assert!(check_non_hollow_test_source("tests/a.rs", real).is_ok());
+    for hollow in [
+        "fn f() {}",
+        "#[test] fn f() { assert!(true); }",
+        "#[test] fn f() { assert!(false); }",
+        "#[test] fn f() { assert!(false, \"todo\"); }",
+        "#[test] fn f() { // assert_eq!(add(1, 2), 3);\n }",
+        "#[test] fn f() { /* assert!(x == y) */ }",
+        "def test_f():\n    # assert add(1, 2) == 3\n    pass",
+    ] {
+        assert!(
+            check_non_hollow_test_source("tests/a.rs", hollow).is_err(),
+            "{hollow:?}"
+        );
+    }
+}
+
+#[test]
+fn dag_rejects_cycles_unknown_deps_oversize_and_parallel_overlaps() -> R {
+    assert!(matches!(
+        TicketDag::new(vec![ticket("t1", &["src/a.rs"], &["missing"])?]),
+        Err(CoreError::UnknownTicket(_))
+    ));
+    assert!(matches!(
+        TicketDag::new(vec![
+            ticket("t1", &["src/a.rs"], &["t2"])?,
+            ticket("t2", &["src/b.rs"], &["t1"])?
+        ]),
+        Err(CoreError::CyclicDependency { .. })
+    ));
+    let too_many = (0..=MAX_BATCH_TICKETS)
+        .map(|i| ticket(&format!("t{i}"), &[&format!("src/f{i}.rs")], &[]))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(matches!(
+        TicketDag::new(too_many),
+        Err(CoreError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        TicketDag::new(vec![ticket("t1", &[], &[])?]),
+        Err(CoreError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        TicketDag::new(vec![
+            ticket("t1", &["crates/swarm-*/**"], &[])?,
+            ticket("t2", &["crates/swarm-core/src/lib.rs"], &[])?
+        ]),
+        Err(CoreError::PathOverlap { .. })
+    ));
+    TicketDag::new(vec![
+        ticket("t1", &["src/core/**"], &[])?,
+        ticket("t2", &["src/core/mod.rs"], &["t1"])?,
+    ])?;
+
+    // A finished ticket can no longer run in parallel, so appended fix-ups may reuse its paths.
+    let mut merged = ticket("t1", &["src/core.rs"], &[])?;
+    merged.state = TicketState::Merged;
+    TicketDag::new(vec![merged, ticket("fix-1", &["src/core.rs"], &[])?])?;
+    Ok(())
+}
+
+#[test]
+fn ticket_prompt_is_scoped_to_ticket_and_direct_deps() -> R {
+    let t2 = ticket("t2", &["src/b.rs"], &["t1"])?;
+    let all = vec![
+        ticket("t1", &["src/a.rs"], &[])?,
+        t2.clone(),
+        ticket("t3", &["src/c.rs"], &[])?,
+    ];
+    let prompt = compose_ticket_prompt(&t2, &all);
+    assert!(prompt.contains("Goal for t2") && prompt.contains("Title t1"));
+    assert!(!prompt.contains("Goal for t1") && !prompt.contains("t3"));
+    Ok(())
+}
+
+#[test]
+fn repo_swarm_toml_parses_and_merges_over_global_layer() -> R {
+    let repo: ConfigLayer = toml::from_str(REPO_SWARM_TOML)?;
+    let global: ConfigLayer = toml::from_str(
+        r#"
+        [project]
+        rigour = "fast"
+        jigs = ["python"]
+
+        [sandbox]
+        mode = "off"
+        extra_writable_caches = ["~/.cargo"]
+
+        [budget]
+        max_cost_usd = 12.5
+        max_turns_per_worker = 50
+
+        [ratchet]
+        exclude_dirs = ["vendor"]
+
+        [models.default]
+        driver = "claude_cli"
+        provider = "claude"
+        model = "sonnet"
+
+        [models.roles.verifier]
+        driver = "codex_cli"
+        provider = "codex"
+        model = "gpt-5.4"
+        command = ["codex", "exec"]
+        "#,
+    )?;
+    let merged = merge_config_layers(&EffectiveConfig::default(), &global, &repo)?;
+    assert_eq!(merged.rigour, Rigour::Standard);
+    assert_eq!(merged.jigs, vec!["rust"]);
+    assert_eq!(merged.sandbox_mode, SandboxMode::Enforced);
+    assert_eq!(merged.extra_writable_caches, vec!["~/.cargo"]);
+    assert_eq!(merged.budget.max_cost_usd, Some(12.5));
+    assert_eq!(merged.budget.max_turns_per_worker, 40);
+    assert_eq!(merged.ratchet.max_file_lines, 500);
+    assert!(merged.ratchet.exclude_dirs.iter().any(|d| d == "vendor"));
+    assert!(merged.ratchet.exclude_dirs.iter().any(|d| d == "target"));
+    let verifier = merged
+        .role_models
+        .get(&RoleId::Verifier)
+        .ok_or("verifier model")?;
+    assert_eq!(verifier.driver, DriverKind::CodexCli);
+    assert_eq!(
+        verifier.command,
+        Some(vec!["codex".to_owned(), "exec".to_owned()])
+    );
+    assert_eq!(
+        merged.default_model.map(|m| m.model).as_deref(),
+        Some("sonnet")
+    );
+    Ok(())
+}
+
+#[test]
+fn config_rejects_unknown_keys_and_invalid_limits() -> R {
+    assert!(toml::from_str::<ConfigLayer>("[budget]\nmax_turns = 3\n").is_err());
+    assert!(toml::from_str::<ConfigLayer>("[mystery]\nx = 1\n").is_err());
+    let base = EffectiveConfig::default();
+    for bad in [
+        "[budget]\nmax_turns_per_worker = 0\n",
+        "[budget]\nmax_concurrent_build_jobs = 0\n",
+        "[budget]\nmax_cost_usd = -1.0\n",
+        "[ratchet]\nmax_file_lines = 0\n",
+    ] {
+        let layer: ConfigLayer = toml::from_str(bad)?;
+        assert!(
+            matches!(
+                merge_config_layers(&base, &ConfigLayer::default(), &layer),
+                Err(CoreError::InvalidConfig(_))
+            ),
+            "{bad:?} must be rejected"
+        );
+    }
+    Ok(())
+}
+
+fn pattern() -> impl Strategy<Value = String> {
+    prop::collection::vec(
+        prop::sample::select(vec!["a", "b", "ab", "*", "**", "a*", "*b"]),
+        1..4,
+    )
+    .prop_map(|segs| segs.join("/"))
+}
+
+fn file() -> impl Strategy<Value = String> {
+    prop::collection::vec(prop::sample::select(vec!["a", "b", "ab", "ba"]), 1..5)
+        .prop_map(|segs| segs.join("/"))
+}
+
+proptest! {
+    #[test]
+    fn paths_overlap_is_symmetric_and_reflexive(a in pattern(), b in pattern()) {
+        prop_assert_eq!(paths_overlap(&a, &b), paths_overlap(&b, &a));
+        prop_assert!(paths_overlap(&a, &a));
+    }
+
+    #[test]
+    fn paths_overlap_is_sound_for_shared_files(f in file(), a in pattern(), b in pattern()) {
+        if matches_owned_path(&f, &a) && matches_owned_path(&f, &b) {
+            prop_assert!(paths_overlap(&a, &b), "{} matches {} and {} but no overlap", f, a, b);
+        }
+    }
+
+    #[test]
+    fn forward_only_dag_never_cycles(edges in prop::collection::vec((0usize..6, 0usize..6), 0..10)) {
+        let mut tickets = Vec::new();
+        for i in 0..6 {
+            let deps: Vec<String> = edges
+                .iter()
+                .filter(|&&(u, v)| v == i && u < i)
+                .map(|&(u, _)| format!("t{u}"))
+                .collect();
+            let dep_refs: Vec<&str> = deps.iter().map(String::as_str).collect();
+            let Ok(t) = ticket(&format!("t{i}"), &[&format!("src/m{i}.rs")], &dep_refs) else {
+                return Err(TestCaseError::fail("valid ticket"));
+            };
+            tickets.push(t);
+        }
+        prop_assert!(TicketDag::new(tickets).is_ok());
+    }
+}
