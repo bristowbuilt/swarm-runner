@@ -1,0 +1,7 @@
+[package]
+name = "token_bucket"
+version = "0.1.0"
+edition = "2021"
+description = "Deterministic token-bucket rate limiter with a validated config."
+
+[dependencies]
