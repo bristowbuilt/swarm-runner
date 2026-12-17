@@ -149,6 +149,8 @@ fn proof(ticket: Option<&str>, kind: ProofKind, passed: bool) -> Res<ProofRecord
         actor: member("checker")?,
         passed,
         summary: format!("passed={passed}"),
+        output: None,
+        duration_ms: 0,
         created_at_utc: "2026-12-02T00:00:00Z".to_owned(),
     })
 }

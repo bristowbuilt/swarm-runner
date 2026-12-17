@@ -8,7 +8,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use swarm_core::gates::ProofKind;
-use swarm_core::ports::{CheckOutcome, CheckStatus};
+use swarm_core::ports::{CheckOutcome, CheckStatus, tail};
 use swarm_core::types::SandboxPolicy;
 use swarm_sandbox::platform::{create_private_dir, create_runtime_scratch_dir};
 use swarm_sandbox::{ManagedChild, SandboxError, TempProfileGuard, build_sandboxed_command};
@@ -174,14 +174,19 @@ async fn collect(mut task: tokio::task::JoinHandle<Vec<u8>>) -> String {
 /// The last [`EXCERPT_BYTES`] of `output` (cut on a char boundary), `None` when blank.
 pub(crate) fn excerpt(output: &str) -> Option<String> {
     let trimmed = output.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let mut cut = trimmed.len().saturating_sub(EXCERPT_BYTES);
-    while !trimmed.is_char_boundary(cut) {
-        cut += 1;
-    }
-    Some(trimmed.get(cut..).unwrap_or(trimmed).to_owned())
+    (!trimmed.is_empty()).then(|| tail(trimmed, EXCERPT_BYTES).to_owned())
+}
+
+/// The output a check keeps from its `(passed, output)` parts: the failing ones' when any
+/// failed, else everything.
+pub(crate) fn kept_output(parts: &[(bool, String)]) -> Option<String> {
+    let any_failed = parts.iter().any(|(passed, _)| !passed);
+    let shown: Vec<&str> = parts
+        .iter()
+        .filter(|(passed, _)| !(any_failed && *passed))
+        .map(|(_, text)| text.as_str())
+        .collect();
+    excerpt(&shown.join("\n"))
 }
 
 /// Jig/script exit-code contract: `0` pass, `2` missing tool, any other code fails; a signal,
@@ -239,29 +244,23 @@ pub(crate) async fn run_scripts(
 ) -> Result<CheckOutcome, CheckError> {
     let dir = ScratchDir::new("scripts")?;
     let mut status = CheckStatus::Passed;
-    let (mut lines, mut failures, mut duration_ms) = (Vec::new(), Vec::new(), 0u64);
+    let (mut lines, mut parts, mut duration_ms) = (Vec::new(), Vec::new(), 0u64);
     for (idx, script) in scripts.iter().enumerate() {
         let path = dir.write(&format!("{idx}-script"), script.body, true)?;
         let res = run_script(&path, args, ctx, env).await;
         let one = script_status(&res.exit);
         duration_ms = duration_ms.saturating_add(res.duration_ms);
         lines.push(format!("{}: {}", script.label, describe(one, &res.exit)));
-        if one != CheckStatus::Passed {
-            failures.push(format!("== {} ==\n{}", script.label, res.output.trim()));
-        }
+        let shown = format!("== {} ==\n{}", script.label, res.output.trim());
+        parts.push((one == CheckStatus::Passed, shown));
         status = worst(status, one);
         if one == CheckStatus::Failed {
             break;
         }
     }
     let summary = lines.join("; ");
-    Ok(ctx.outcome(
-        kind,
-        status,
-        summary,
-        excerpt(&failures.join("\n")),
-        duration_ms,
-    ))
+    let output = kept_output(&parts);
+    Ok(ctx.outcome(kind, status, summary, output, duration_ms))
 }
 
 async fn run_script(

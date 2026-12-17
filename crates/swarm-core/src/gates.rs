@@ -19,7 +19,9 @@ pub enum ProofKind {
     ProjectCheck(String),
 }
 
-/// Persisted verification proof record.
+/// Persisted verification proof record: the durable record of one check run (or sign-off).
+/// `summary` names each command with its exit status; `output` keeps the tail of what the
+/// check printed (bounded by `swarm-checks`), so a failure can be explained afterwards.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProofRecord {
     pub ticket_id: Option<TicketId>,
@@ -29,6 +31,10 @@ pub struct ProofRecord {
     pub actor: MemberName,
     pub passed: bool,
     pub summary: String,
+    #[serde(default)]
+    pub output: Option<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
     pub created_at_utc: String,
 }
 
@@ -163,6 +169,16 @@ pub fn latest_proof_passed(proofs: &[ProofRecord], pred: impl Fn(&ProofRecord) -
         .rev()
         .find(|p| pred(p))
         .is_some_and(|p| p.passed)
+}
+
+/// The completion gate a final check kind answers to (`None` for ticket-level proofs).
+pub fn gate_for(kind: &ProofKind) -> Option<&'static str> {
+    match kind {
+        ProofKind::FullCheck => Some("full_check_on_head"),
+        ProofKind::SpecTests => Some("locked_spec_tests"),
+        ProofKind::ProjectCheck(_) => Some("required_project_checks"),
+        ProofKind::FastCheck | ProofKind::DiffSignoff => None,
+    }
 }
 
 /// Whether `decisions` holds an approved `GateOverride` card for `gate_code` on `tree` and

@@ -192,9 +192,9 @@ fn assert_three_family_formal(
         .collect();
     assert_eq!(judges.len(), 6, "3 judges per round across 2 rounds");
     for j in &judges {
-        assert!(j.prompt.contains("`full_check`:"));
-        assert!(j.prompt.contains("`spec_tests`:"));
-        assert!(j.prompt.contains("`project_check:formal`:"));
+        assert!(j.prompt.contains("`full_check` passed:"));
+        assert!(j.prompt.contains("`spec_tests` passed:"));
+        assert!(j.prompt.contains("`project_check:formal` passed:"));
         assert!(j.prompt.contains("scenario-f1-happy"));
     }
     Ok(())

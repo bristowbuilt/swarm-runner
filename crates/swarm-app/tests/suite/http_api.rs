@@ -128,6 +128,32 @@ async fn completed_run_snapshot_tickets_apply_gc_and_doctor() -> Res<()> {
     );
     assert!(snap["turn_usage"].as_array().is_some_and(|u| !u.is_empty()));
     assert!(snap["members"].as_array().is_some_and(|m| !m.is_empty()));
+    let (status, steps) = h
+        .call(Method::GET, &format!("/api/runs/{run}/steps"), None)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let turn = steps["steps"]
+        .as_array()
+        .and_then(|s| s.iter().find(|s| s["kind"] == "turn"))
+        .ok_or("no turn step")?;
+    assert_eq!(
+        turn["turn"]["final_text"], "",
+        "a listing leaves the text out"
+    );
+    let one = format!(
+        "/api/runs/{run}/steps?step_id={}",
+        turn["id"].as_str().unwrap_or("")
+    );
+    let (status, full) = h.call(Method::GET, &one, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        full["steps"][0]["turn"]["final_text"]
+            .as_str()
+            .is_some_and(|t| !t.is_empty())
+    );
+    let missing = format!("/api/runs/{run}/steps?step_id=turn-999");
+    let (status, _) = h.call(Method::GET, &missing, None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 
     let tickets = format!("/api/runs/{run}/tickets/tweak");
     let (status, _) = h

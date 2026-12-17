@@ -65,6 +65,11 @@ const TOOLS: &[(&str, &str, &[Param])] = &[
         "A run's full state, members, board and usage.",
         &[RUN],
     ),
+    (
+        "inspect_steps",
+        "A run's check runs and agent turns; with step_id, that step's full output.",
+        &[RUN, ("step_id", "string", false, "Step id, e.g. proof-3")],
+    ),
     ("pause_run", "Pause a run.", &[RUN]),
     ("resume_run", "Resume an owner-paused run.", &[RUN]),
     ("cancel_run", "Cancel a run.", &[RUN]),
@@ -320,6 +325,7 @@ async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, A
     }
     let run = || a.id("run_id", RunId::parse);
     let repo_opt = || a.opt_id("repo_id", RepoId::parse);
+    let ticket = || a.id("ticket_id", TicketId::parse);
     match name {
         "list_repos" => out(t.list_repos().await?),
         "register_repo" => {
@@ -332,6 +338,9 @@ async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, A
         "list_runs" => out(t.list_runs(repo_opt()?.as_ref()).await?),
         "launch_run" => out(t.launch_run(launch_request(a)?).await?),
         "run_snapshot" => out(t.run_snapshot(&run()?).await?),
+        "inspect_steps" => out(t
+            .inspect_steps(&run()?, a.opt_str("step_id")?.as_deref())
+            .await?),
         "pause_run" => out(t.pause_run(&run()?).await?),
         "resume_run" => out(t.resume_run(&run()?).await?),
         "cancel_run" => out(t.cancel_run(&run()?).await?),
@@ -343,12 +352,8 @@ async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, A
             };
             out(t.steer_run(&run()?, req).await?)
         }
-        "retry_ticket" => out(t
-            .retry_ticket(&run()?, &a.id("ticket_id", TicketId::parse)?)
-            .await?),
-        "cancel_ticket" => out(t
-            .cancel_ticket(&run()?, &a.id("ticket_id", TicketId::parse)?)
-            .await?),
+        "retry_ticket" => out(t.retry_ticket(&run()?, &ticket()?).await?),
+        "cancel_ticket" => out(t.cancel_ticket(&run()?, &ticket()?).await?),
         "list_decisions" => out(t
             .list_decisions(a.opt_id("run_id", RunId::parse)?.as_ref())
             .await?),

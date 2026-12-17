@@ -207,6 +207,8 @@ fn report(ctx: &RunCtx, outcome: CheckOutcome) -> Result<(), EngineError> {
         actor: hub_actor()?,
         status: outcome.status,
         summary: outcome.summary,
+        output: outcome.output_excerpt,
+        duration_ms: outcome.duration_ms,
         timestamp_utc: now_utc(),
     });
     Ok(())

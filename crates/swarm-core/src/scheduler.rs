@@ -109,6 +109,8 @@ impl WorkflowScheduler {
                 actor,
                 status,
                 summary,
+                output,
+                duration_ms,
                 timestamp_utc,
             } => {
                 require_state(snapshot, running, "FastCheckCompleted")?;
@@ -119,6 +121,8 @@ impl WorkflowScheduler {
                     actor,
                     status,
                     summary,
+                    output,
+                    duration_ms,
                     timestamp_utc,
                 };
                 handle_fast_check_completed(snapshot, payload)
@@ -166,6 +170,8 @@ impl WorkflowScheduler {
                 actor,
                 status,
                 summary,
+                output,
+                duration_ms,
                 timestamp_utc,
             } => {
                 require_state(snapshot, RunState::FinalVerification, "FinalCheckCompleted")?;
@@ -177,6 +183,8 @@ impl WorkflowScheduler {
                     actor,
                     status,
                     summary,
+                    output,
+                    duration_ms,
                     timestamp_utc,
                 };
                 handle_final_check_completed(snapshot, payload)

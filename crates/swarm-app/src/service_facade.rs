@@ -237,6 +237,9 @@ impl AppService {
             AppQuery::Doctor { repo_id } => {
                 AppQueryResult::Doctor(self.doctor(repo_id.as_ref()).await?)
             }
+            AppQuery::InspectSteps { run_id, step_id } => {
+                AppQueryResult::Steps(self.inspect_steps(&run_id, step_id.as_deref()).await?)
+            }
         })
     }
 }

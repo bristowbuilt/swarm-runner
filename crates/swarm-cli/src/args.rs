@@ -113,6 +113,12 @@ pub enum Command {
         #[arg(long)]
         repo: Option<String>,
     },
+    /// List a run's steps (check runs, agent turns), or show one step's full record.
+    Steps {
+        run: String,
+        /// Step id from the listing, e.g. `proof-3` or `turn-7`.
+        step: Option<String>,
+    },
     Pause {
         run: String,
     },

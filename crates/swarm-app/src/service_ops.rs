@@ -17,7 +17,8 @@ use crate::dto::{
     BabysitterStepResponse, BabysittersResponse, DecisionsResponse, DeletedResponse,
     DoctorResponse, GcRequest, HUB_SERVICE, HealthResponse, LaunchRunRequest, LaunchRunResponse,
     OkResponse, PrLandRequest, RegisterRepoRequest, ReposResponse, ResolveDecisionRequest,
-    RunSnapshotResponse, RunsResponse, StartBabysitterRequest, SteerRequest, UpdateRepoRequest,
+    RunSnapshotResponse, RunsResponse, StartBabysitterRequest, SteerRequest, StepRecord,
+    StepsResponse, UpdateRepoRequest,
 };
 use crate::error::AppError;
 use crate::service_facade::{AppService, owner_config_path, pr_summary};
@@ -153,6 +154,36 @@ impl AppService {
             turn_usage: engine.list_turn_usage(run_id).await?,
             council_rounds: engine.list_council_rounds(run_id).await?,
         })
+    }
+
+    pub async fn inspect_steps(
+        &self,
+        run_id: &RunId,
+        step_id: Option<&str>,
+    ) -> Result<StepsResponse, AppError> {
+        let proofs = self.engine.snapshot(run_id).await?.proofs;
+        let turns = self.engine.list_turn_usage(run_id).await?;
+        let proofs = (1..).zip(proofs).map(|(n, proof)| StepRecord::Proof {
+            id: format!("proof-{n}"),
+            proof,
+        });
+        let turns = (1..).zip(turns).map(|(n, turn)| StepRecord::Turn {
+            id: format!("turn-{n}"),
+            turn,
+        });
+        let mut steps: Vec<StepRecord> = proofs.chain(turns).collect();
+        steps.sort_by(|a, b| a.created_at_utc().cmp(b.created_at_utc()));
+        let Some(want) = step_id else {
+            let steps = steps.into_iter().map(StepRecord::brief).collect();
+            return Ok(StepsResponse { steps });
+        };
+        steps.retain(|s| s.id() == want);
+        if steps.is_empty() {
+            return Err(AppError::NotFound(format!(
+                "step '{want}' of run '{run_id}'"
+            )));
+        }
+        Ok(StepsResponse { steps })
     }
 
     pub async fn pause_run(&self, run_id: &RunId) -> Result<OkResponse, AppError> {

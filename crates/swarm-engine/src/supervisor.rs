@@ -15,7 +15,7 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use swarm_core::ids::{MemberName, TicketId};
-use swarm_core::ports::{DomainEvent, TurnOutcome, TurnRequest, TurnStatus};
+use swarm_core::ports::{DomainEvent, TurnOutcome, TurnRequest, TurnStatus, tail};
 use swarm_core::types::{
     MemberRecord, MemberState, ModelFamily, RoleId, SandboxPolicy, UsageMetrics, VerifierLens,
     classify_model_family,
@@ -34,6 +34,8 @@ use crate::time::{now_utc, short_uuid};
 
 /// Extra time past the driver's own deadline before the watchdog gives up on it.
 const WATCHDOG_GRACE: Duration = Duration::from_secs(30);
+/// Bytes of a turn's final text kept in its record (the tail: the report ends there).
+const TURN_TEXT_BYTES: usize = 32 * 1024;
 /// Board messages (per channel) included in a non-blind prompt.
 const STEERING_TAIL: usize = 5;
 
@@ -393,18 +395,20 @@ impl RunCtx {
             session_cost_usd,
         };
         self.store.upsert_member(&row).await?;
-        let outcome = match result {
-            Ok(o) => o.status.clone(),
-            Err(e) => TurnStatus::Failed(e.to_string()),
+        let (outcome, text) = match result {
+            Ok(o) => (o.status.clone(), tail(&o.final_text, TURN_TEXT_BYTES)),
+            Err(e) => (TurnStatus::Failed(e.to_string()), ""),
         };
         self.store
             .record_turn_usage(&TurnUsageRow {
                 member: spec.member.clone(),
+                role: Some(spec.role),
                 ticket_id: spec.ticket_id.clone(),
                 provider: record.provider.clone(),
                 model: record.model.clone(),
                 usage: usage.clone(),
                 outcome,
+                final_text: text.to_owned(),
                 created_at_utc: now_utc(),
             })
             .await?;

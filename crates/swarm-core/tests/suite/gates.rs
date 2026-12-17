@@ -146,6 +146,8 @@ fn proof(
         actor: member("broker")?,
         passed,
         summary: "proof".to_owned(),
+        output: None,
+        duration_ms: 0,
         created_at_utc: TS.to_owned(),
     })
 }

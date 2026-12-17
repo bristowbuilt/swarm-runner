@@ -344,6 +344,8 @@ fn failed_final_check_stays_in_verification_and_appended_ticket_recovers() -> R 
             actor: member("broker")?,
             status: CheckStatus::Passed,
             summary: "stale".to_owned(),
+            output: None,
+            duration_ms: 0,
             timestamp_utc: crate::support::TS.to_owned(),
         },
     );

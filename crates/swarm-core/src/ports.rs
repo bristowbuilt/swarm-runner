@@ -110,9 +110,34 @@ impl CheckOutcome {
             actor,
             passed: self.status == CheckStatus::Passed,
             summary: self.summary,
+            output: self.output_excerpt,
+            duration_ms: self.duration_ms,
             created_at_utc: timestamp_utc,
         }
     }
+}
+
+/// Bytes of a step's output quoted in exceptions and decision cards (the record keeps more).
+pub const DETAIL_OUTPUT_BYTES: usize = 4 * 1024;
+
+/// The last `max_bytes` of `text`, cut on a char boundary: errors are printed last.
+pub fn tail(text: &str, max_bytes: usize) -> &str {
+    let mut cut = text.len().saturating_sub(max_bytes);
+    while !text.is_char_boundary(cut) {
+        cut = cut.saturating_add(1);
+    }
+    text.get(cut..).unwrap_or(text)
+}
+
+/// What whoever acts on a failed check is told: `head` (status and summary) plus the tail
+/// of its output.
+pub fn check_failure_detail(head: &str, output: Option<&str>) -> String {
+    let mut detail = head.to_owned();
+    if let Some(out) = output.map(str::trim).filter(|o| !o.is_empty()) {
+        detail.push_str("\n--- output (tail) ---\n");
+        detail.push_str(tail(out, DETAIL_OUTPUT_BYTES));
+    }
+    detail
 }
 
 /// Activation condition for a pluggable `ProjectCheck`.
@@ -242,10 +267,24 @@ pub enum AppCommand {
 #[serde(tag = "query", rename_all = "snake_case")]
 pub enum AppQuery {
     ListRepos,
-    ListRuns { repo_id: Option<RepoId> },
-    RunSnapshot { run_id: RunId },
-    ListDecisions { run_id: Option<RunId> },
-    Doctor { repo_id: Option<RepoId> },
+    ListRuns {
+        repo_id: Option<RepoId>,
+    },
+    RunSnapshot {
+        run_id: RunId,
+    },
+    ListDecisions {
+        run_id: Option<RunId>,
+    },
+    Doctor {
+        repo_id: Option<RepoId>,
+    },
+    /// A run's steps (check runs and agent turns), or one step's full record.
+    InspectSteps {
+        run_id: RunId,
+        #[serde(default)]
+        step_id: Option<String>,
+    },
 }
 
 /// Streamed domain events emitted by `swarm-engine` to storage, UI `WebSockets`, and `swarm-github`.

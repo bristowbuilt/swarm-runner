@@ -44,7 +44,7 @@ pub(crate) fn git(dir: &Path, args: &[&str]) -> Res<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-fn write(dir: &Path, rel: &str, body: &str) -> Res<()> {
+pub(crate) fn write(dir: &Path, rel: &str, body: &str) -> Res<()> {
     let path = dir.join(rel);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;

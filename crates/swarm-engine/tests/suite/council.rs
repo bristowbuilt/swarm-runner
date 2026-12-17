@@ -49,9 +49,9 @@ fn assert_batch_council_topology(reqs: &[TurnRequest]) {
         assert!(
             judge
                 .prompt
-                .contains("## Mechanical final checks passed on this tree")
+                .contains("## Mechanical final checks on this tree")
         );
-        assert!(judge.prompt.contains("`full_check`:"));
+        assert!(judge.prompt.contains("`full_check` passed:"));
         // Blind: the code and goal only, never other members or their verdicts.
         for leak in [
             "build-s1",

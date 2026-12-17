@@ -1,10 +1,10 @@
 use crate::error::CoreError;
 use crate::gates::{
     DecisionCard, DecisionKind, DecisionStatus, OverridePolicy, ProofKind, ProofRecord,
-    evaluate_completion_gate, has_approved_gate_override, latest_proof_passed,
+    evaluate_completion_gate, gate_for, has_approved_gate_override, latest_proof_passed,
 };
 use crate::ids::MemberName;
-use crate::ports::{CheckStatus, RunRootState};
+use crate::ports::{CheckStatus, RunRootState, check_failure_detail};
 use crate::scheduler_council::start_blind_council;
 use crate::scheduler_types::{
     CoordinatorException, FinalCheckPayload, PauseReason, RunSnapshot, RunState, SchedulerAction,
@@ -52,13 +52,18 @@ pub(crate) fn handle_final_check_completed(
         actor: payload.actor,
         passed,
         summary: payload.summary.clone(),
+        output: payload.output.clone(),
+        duration_ms: payload.duration_ms,
         created_at_utc: payload.timestamp_utc,
     });
     if !passed {
         return Ok(vec![SchedulerAction::WakeCoordinatorException(
             CoordinatorException::FinalCheckFailed {
                 check_id,
-                detail: format!("{:?}: {}", payload.status, payload.summary),
+                detail: check_failure_detail(
+                    &format!("{:?}: {}", payload.status, payload.summary),
+                    payload.output.as_deref(),
+                ),
             },
         )]);
     }
@@ -147,6 +152,12 @@ pub(crate) fn open_pause_decision(
     body: impl Into<String>,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     let card_id = snapshot.alloc_decision_id()?;
+    let mut body = body.into();
+    if kind == DecisionKind::GateOverride
+        && let Some(gate) = gate_id.as_deref()
+    {
+        body.push_str(&failed_check_evidence(snapshot, gate));
+    }
     snapshot.decisions.push(DecisionCard {
         id: card_id.clone(),
         run_id: snapshot.run_id.clone(),
@@ -154,7 +165,7 @@ pub(crate) fn open_pause_decision(
         gate_id,
         code_tree_oid: snapshot.code_tree_oid.clone(),
         title: title.into(),
-        body: body.into(),
+        body,
         options: vec!["Approve & Resume".to_owned(), "Cancel Run".to_owned()],
         status: DecisionStatus::Pending,
         resolution_choice: None,
@@ -171,6 +182,27 @@ pub(crate) fn open_pause_decision(
             reason: pause_reason,
         },
     ])
+}
+
+/// What the owner must see before waiving `gate`: each check behind it whose latest run on
+/// the current tree failed, with the tail of its output.
+fn failed_check_evidence(snapshot: &RunSnapshot, gate: &str) -> String {
+    let Some(tree) = snapshot.code_tree_oid.as_ref() else {
+        return String::new();
+    };
+    let mut seen: Vec<&ProofKind> = Vec::new();
+    let mut out = String::new();
+    for p in snapshot.proofs.iter().rev() {
+        if p.code_tree_oid != *tree || gate_for(&p.kind) != Some(gate) || seen.contains(&&p.kind) {
+            continue;
+        }
+        seen.push(&p.kind);
+        if !p.passed {
+            let head = format!("\n\nFailed check {:?}: {}", p.kind, p.summary);
+            out.push_str(&check_failure_detail(&head, p.output.as_deref()));
+        }
+    }
+    out
 }
 
 pub(crate) fn handle_turn_usage(

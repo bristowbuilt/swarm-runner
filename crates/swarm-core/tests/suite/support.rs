@@ -195,6 +195,8 @@ pub(crate) fn fast_check(
             actor: member(BUILDER)?,
             status,
             summary: "fast check".to_owned(),
+            output: None,
+            duration_ms: 0,
             timestamp_utc: TS.to_owned(),
         },
     )
@@ -305,6 +307,8 @@ pub(crate) fn final_check(
             actor: member("broker")?,
             status,
             summary: "final check".to_owned(),
+            output: None,
+            duration_ms: 0,
             timestamp_utc: TS.to_owned(),
         },
     )?)

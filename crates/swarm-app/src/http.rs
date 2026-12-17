@@ -35,7 +35,7 @@ use crate::dto::{
     DoctorResponse, ErrorBody, GcRequest, HealthResponse, LaunchRunRequest, LaunchRunResponse,
     OkResponse, PrLandRequest, RegisterRepoRequest, RepoFilter, ReposResponse,
     ResolveDecisionRequest, RunFilter, RunSnapshotResponse, RunsResponse, StartBabysitterRequest,
-    SteerRequest, UpdateRepoRequest,
+    SteerRequest, StepFilter, StepsResponse, UpdateRepoRequest,
 };
 use crate::error::AppError;
 use crate::service_facade::AppService;
@@ -53,6 +53,7 @@ pub fn build_router(service: Arc<AppService>) -> Router {
         .route("/api/repos/{id}", patch(update_repo).delete(delete_repo))
         .route("/api/runs", get(list_runs).post(launch_run))
         .route("/api/runs/{id}/snapshot", get(run_snapshot))
+        .route("/api/runs/{id}/steps", get(inspect_steps))
         .route("/api/runs/{id}/pause", post(pause_run))
         .route("/api/runs/{id}/resume", post(resume_run))
         .route("/api/runs/{id}/cancel", post(cancel_run))
@@ -268,6 +269,16 @@ async fn launch_run(State(s): S, Body(req): Body<LaunchRunRequest>) -> R<LaunchR
 
 async fn run_snapshot(State(s): S, Path(id): Path<String>) -> R<RunSnapshotResponse> {
     Ok(Json(s.run_snapshot(&run(&id)?).await?))
+}
+
+async fn inspect_steps(
+    State(s): S,
+    Path(id): Path<String>,
+    Params(f): Params<StepFilter>,
+) -> R<StepsResponse> {
+    Ok(Json(
+        s.inspect_steps(&run(&id)?, f.step_id.as_deref()).await?,
+    ))
 }
 
 async fn pause_run(State(s): S, Path(id): Path<String>) -> R<OkResponse> {

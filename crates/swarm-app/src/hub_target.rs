@@ -14,7 +14,7 @@ use crate::dto::{
     BabysitterStepResponse, BabysittersResponse, DecisionsResponse, DeletedResponse,
     DoctorResponse, GcRequest, HealthResponse, LaunchRunRequest, LaunchRunResponse, OkResponse,
     PrLandRequest, RegisterRepoRequest, ReposResponse, ResolveDecisionRequest, RunSnapshotResponse,
-    RunsResponse, StartBabysitterRequest, SteerRequest, UpdateRepoRequest,
+    RunsResponse, StartBabysitterRequest, SteerRequest, StepsResponse, UpdateRepoRequest,
 };
 use crate::error::AppError;
 use crate::service_facade::AppService;
@@ -53,6 +53,7 @@ forward! {
     fn list_runs(repo_id: Option<&RepoId>) -> RunsResponse;
     fn launch_run(req: LaunchRunRequest) -> LaunchRunResponse;
     fn run_snapshot(run_id: &RunId) -> RunSnapshotResponse;
+    fn inspect_steps(run_id: &RunId, step_id: Option<&str>) -> StepsResponse;
     fn pause_run(run_id: &RunId) -> OkResponse;
     fn resume_run(run_id: &RunId) -> OkResponse;
     fn cancel_run(run_id: &RunId) -> OkResponse;

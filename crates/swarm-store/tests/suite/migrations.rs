@@ -11,11 +11,11 @@ fn user_version(path: &std::path::PathBuf) -> crate::common::Res<i64> {
 
 #[tokio::test]
 async fn fresh_databases_are_at_latest_version_in_wal_mode() -> TestResult {
-    assert_eq!((HUB_SCHEMA_VERSION, RUN_SCHEMA_VERSION), (1, 4));
+    assert_eq!((HUB_SCHEMA_VERSION, RUN_SCHEMA_VERSION), (1, 5));
     let (_hd, hub_path, _hub) = hub_store().await?;
     let (_rd, run_path, _run) = run_store().await?;
     assert_eq!(user_version(&hub_path)?, 1);
-    assert_eq!(user_version(&run_path)?, 4);
+    assert_eq!(user_version(&run_path)?, 5);
     for path in [&hub_path, &run_path] {
         let mode: String = raw(path)?.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
         assert_eq!(mode, "wal");
@@ -61,6 +61,17 @@ fn seed_v1_run_db(v1_path: &std::path::PathBuf) -> TestResult {
             commit_sha TEXT NOT NULL, code_tree_oid TEXT NOT NULL, actor TEXT NOT NULL,
             passed INTEGER NOT NULL, summary TEXT NOT NULL, created_at TEXT NOT NULL
         );
+        INSERT INTO proofs (kind, commit_sha, code_tree_oid, actor, passed, summary, created_at)
+        VALUES ('full_check', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'hub', 0, 'rust: failed (exit 1)', 't0');
+        CREATE TABLE turn_usage (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, member_name TEXT NOT NULL, ticket_id TEXT,
+            provider TEXT NOT NULL, model TEXT NOT NULL,
+            input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_read_tokens INTEGER NOT NULL DEFAULT 0, cost_usd REAL,
+            duration_ms INTEGER NOT NULL, outcome TEXT NOT NULL, created_at TEXT NOT NULL
+        );
+        INSERT INTO turn_usage (member_name, provider, model, duration_ms, outcome, created_at)
+        VALUES ('builder-1', 'anthropic', 'claude', 5, 'completed', 't0');
         CREATE TABLE decision_cards (
             id TEXT PRIMARY KEY, ord INTEGER NOT NULL, run_id TEXT NOT NULL, kind TEXT NOT NULL,
             gate_id TEXT, code_tree_oid TEXT, title TEXT NOT NULL, body TEXT NOT NULL,
@@ -95,22 +106,26 @@ async fn reopening_is_idempotent_and_upgrades_v1_run_db() -> TestResult {
         .await?;
     drop(store);
     let store = RunStore::open(&path).await?;
-    assert_eq!(user_version(&path)?, 4);
+    assert_eq!(user_version(&path)?, 5);
     assert_eq!(store.list_messages(None, None).await?.len(), 1);
     drop(store);
 
     // A shipped v1 `run.db` (no `session_cost_usd`, `acceptance_scenarios_json`, or
-    // `verify_sandbox_override`) upgrades cleanly through v2, v3, and v4.
+    // `verify_sandbox_override`, step-record columns) upgrades cleanly through v2 to v5.
     let (_v1_dir, v1_path) = temp_db("run-v1.db")?;
     seed_v1_run_db(&v1_path)?;
     let upgraded = RunStore::open(&v1_path).await?;
-    assert_eq!(user_version(&v1_path)?, 4);
+    assert_eq!(user_version(&v1_path)?, 5);
     let members = upgraded.list_members().await?;
     assert_eq!(members.len(), 1);
     assert_eq!(members[0].record.session_id.as_deref(), Some("sess-1"));
     assert_eq!(members[0].session_cost_usd, 0.0);
+    let turns = upgraded.list_turn_usage().await?;
+    assert_eq!((turns[0].role, turns[0].final_text.as_str()), (None, ""));
     let mut loaded = upgraded.load_snapshot().await?.ok_or("missing snapshot")?;
     assert_eq!(loaded.verify_sandbox_override, None);
+    let proof = loaded.proofs.first().ok_or("missing proof")?;
+    assert_eq!((proof.output.as_deref(), proof.duration_ms), (None, 0));
     loaded.verify_sandbox_override = Some(SandboxMode::Enforced);
     upgraded.save_snapshot(&loaded).await?;
     assert_eq!(
@@ -131,7 +146,7 @@ async fn reopening_is_idempotent_and_upgrades_v1_run_db() -> TestResult {
 
 #[tokio::test]
 async fn newer_user_version_is_rejected_loudly() -> TestResult {
-    for (file, newer) in [("hub.db", 2_i64), ("run.db", 5_i64)] {
+    for (file, newer) in [("hub.db", 2_i64), ("run.db", 6_i64)] {
         let (_dir, path) = temp_db(file)?;
         std::fs::create_dir_all(path.parent().ok_or("no parent")?)?;
         raw(&path)?.pragma_update(None, "user_version", newer)?;

@@ -10,7 +10,7 @@ use swarm_core::ids::CommitSha;
 use swarm_core::ports::{CheckOutcome, CheckStatus};
 
 use crate::error::CheckError;
-use crate::exec::{Exit, describe, excerpt, run_process, worst};
+use crate::exec::{Exit, describe, kept_output, run_process, worst};
 use crate::jigs::JigMode;
 use crate::project_check::CheckContext;
 
@@ -68,10 +68,10 @@ pub(crate) async fn run_configured_checks(
     let mut status = CheckStatus::Passed;
     let mut duration_ms = 0u64;
     let mut lines = Vec::with_capacity(cmds.len());
-    let mut failures = Vec::new();
-    if let Some(prev) = jig_outcome.as_ref().and_then(|j| j.output_excerpt.clone()) {
-        failures.push(prev);
-    }
+    let mut parts: Vec<(bool, String)> = jig_outcome
+        .iter()
+        .filter_map(|j| Some((j.status == CheckStatus::Passed, j.output_excerpt.clone()?)))
+        .collect();
 
     for cmd in cmds {
         let Some((prog, tail)) = cmd.split_first().filter(|(p, _)| !p.trim().is_empty()) else {
@@ -101,9 +101,10 @@ pub(crate) async fn run_configured_checks(
         duration_ms = duration_ms.saturating_add(res.duration_ms);
         let label = cmd.join(" ");
         lines.push(format!("`{label}`: {}", describe(one, &res.exit)));
-        if one != CheckStatus::Passed {
-            failures.push(format!("== {label} ==\n{}", res.output.trim()));
-        }
+        parts.push((
+            one == CheckStatus::Passed,
+            format!("== {label} ==\n{}", res.output.trim()),
+        ));
         status = worst(status, one);
         if one == CheckStatus::Failed {
             break;
@@ -125,7 +126,7 @@ pub(crate) async fn run_configured_checks(
         mode.proof_kind(),
         final_status,
         summary,
-        excerpt(&failures.join("\n")),
+        kept_output(&parts),
         final_duration,
     ))
 }

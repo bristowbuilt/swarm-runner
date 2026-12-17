@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use swarm_core::council::CouncilRound;
+use swarm_core::gates::ProofRecord;
 use swarm_core::ids::{RepoId, RunId};
 use swarm_core::ports::DriverKind;
 use swarm_core::scheduler::RunSnapshot;
@@ -263,4 +264,54 @@ pub enum AppQueryResult {
     RunSnapshot(Box<RunSnapshotResponse>),
     Decisions(DecisionsResponse),
     Doctor(DoctorResponse),
+    Steps(StepsResponse),
+}
+
+/// `GET /api/runs/{id}/steps[?step_id=]`: a run's steps in time order, or (with `step_id`) the
+/// one step's full record. A listing leaves out each step's `output` / `final_text`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StepsResponse {
+    pub steps: Vec<StepRecord>,
+}
+
+/// One step of a run. Ids are positional (`proof-<n>`, `turn-<n>`, from 1): both tables only
+/// ever grow.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StepRecord {
+    /// A check run (or a diff sign-off) and its output.
+    Proof { id: String, proof: ProofRecord },
+    /// An agent turn attempt, its usage and its final text.
+    Turn { id: String, turn: TurnUsageRow },
+}
+
+impl StepRecord {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Proof { id, .. } | Self::Turn { id, .. } => id,
+        }
+    }
+
+    pub fn created_at_utc(&self) -> &str {
+        match self {
+            Self::Proof { proof, .. } => &proof.created_at_utc,
+            Self::Turn { turn, .. } => &turn.created_at_utc,
+        }
+    }
+
+    /// The step without its bulky text, for listings.
+    #[must_use]
+    pub fn brief(mut self) -> Self {
+        match &mut self {
+            Self::Proof { proof, .. } => proof.output = None,
+            Self::Turn { turn, .. } => turn.final_text.clear(),
+        }
+        self
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StepFilter {
+    #[serde(default)]
+    pub step_id: Option<String>,
 }

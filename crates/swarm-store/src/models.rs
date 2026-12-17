@@ -5,7 +5,7 @@ use swarm_core::gates::DecisionCard;
 use swarm_core::ids::{CommitSha, MemberName, RepoId, RunId, TicketId};
 use swarm_core::ports::{DomainEvent, RepoRecord, RunRecord, TurnStatus};
 use swarm_core::scheduler::RunState;
-use swarm_core::types::{MemberRecord, Rigour, UsageMetrics};
+use swarm_core::types::{MemberRecord, Rigour, RoleId, UsageMetrics};
 
 /// Full `hub.db` `repos` row.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -120,15 +120,22 @@ pub struct MemberSessionRow {
     pub session_cost_usd: f64,
 }
 
-/// `run.db` `turn_usage` row.
+/// `run.db` `turn_usage` row: the durable record of one agent turn attempt, written however
+/// it ended (completed, failed, timed out, cancelled).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnUsageRow {
     pub member: MemberName,
+    /// `None` only on rows written before the role was recorded.
+    #[serde(default)]
+    pub role: Option<RoleId>,
     pub ticket_id: Option<TicketId>,
     pub provider: String,
     pub model: String,
     pub usage: UsageMetrics,
     pub outcome: TurnStatus,
+    /// Tail of the turn's final text (bounded by the engine).
+    #[serde(default)]
+    pub final_text: String,
     pub created_at_utc: String,
 }
 

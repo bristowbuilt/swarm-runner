@@ -11,7 +11,7 @@ use crate::error::StoreError;
 pub(crate) const HUB_MIGRATIONS: &[&str] = &[HUB_V1];
 
 /// `run.db` migrations (current version = `RUN_MIGRATIONS.len()`).
-pub(crate) const RUN_MIGRATIONS: &[&str] = &[RUN_V1, RUN_V2, RUN_V3, RUN_V4];
+pub(crate) const RUN_MIGRATIONS: &[&str] = &[RUN_V1, RUN_V2, RUN_V3, RUN_V4, RUN_V5];
 
 const HUB_V1: &str = "
 CREATE TABLE repos (
@@ -239,6 +239,14 @@ ALTER TABLE tickets ADD COLUMN acceptance_scenarios_json TEXT NOT NULL DEFAULT '
 
 const RUN_V4: &str = "
 ALTER TABLE run_meta ADD COLUMN verify_sandbox_override TEXT;
+";
+
+/// Step records: a check's output and duration, a turn's role and final text.
+const RUN_V5: &str = "
+ALTER TABLE proofs ADD COLUMN output TEXT;
+ALTER TABLE proofs ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE turn_usage ADD COLUMN role TEXT;
+ALTER TABLE turn_usage ADD COLUMN final_text TEXT NOT NULL DEFAULT '';
 ";
 
 /// Applies every pending step in its own transaction; refuses databases written

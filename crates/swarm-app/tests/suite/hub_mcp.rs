@@ -18,6 +18,7 @@ const TOOLS: &[&str] = &[
     "list_runs",
     "launch_run",
     "run_snapshot",
+    "inspect_steps",
     "pause_run",
     "resume_run",
     "cancel_run",
@@ -137,6 +138,18 @@ async fn tools_run_against_an_in_process_service() -> Res<()> {
     h.wait_state(&run, RunState::is_terminal).await?;
     let snap = call(&t, "run_snapshot", json!({ "run_id": run })).await?;
     assert_eq!(snap["run"]["state"], "completed");
+    let steps = call(&t, "inspect_steps", json!({ "run_id": run })).await?;
+    let first = steps["steps"][0]["id"]
+        .as_str()
+        .ok_or("no steps")?
+        .to_owned();
+    let one = call(
+        &t,
+        "inspect_steps",
+        json!({ "run_id": run, "step_id": first }),
+    )
+    .await?;
+    assert_eq!(one["steps"].as_array().map(Vec::len), Some(1));
     let runs = call(&t, "list_runs", json!({ "repo_id": repo_id })).await?;
     assert_eq!(runs["runs"].as_array().map(Vec::len), Some(1));
     let applied = call(&t, "apply_run", json!({ "run_id": run })).await?;

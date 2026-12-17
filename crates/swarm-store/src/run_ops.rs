@@ -14,7 +14,8 @@ use crate::run::RunStore;
 const MEMBER_COLS: &str = "name, role, verifier_lens, blinded, ticket_id, provider, model, \
     worktree_path, state, session_id, session_cost_usd, turns_used, auth_token";
 const USAGE_COLS: &str = "member_name, ticket_id, provider, model, input_tokens, \
-    output_tokens, cache_read_tokens, cost_usd, duration_ms, outcome, created_at";
+    output_tokens, cache_read_tokens, cost_usd, duration_ms, outcome, created_at, role, \
+    final_text";
 
 impl RunStore {
     pub async fn upsert_member(&self, row: &MemberSessionRow) -> Result<(), StoreError> {
@@ -142,13 +143,14 @@ impl RunStore {
             real(u.cost_usd, "cost_usd")?,
             int(u.duration_ms, "duration_ms")?,
             enc(&row.outcome)?,
+            enc_opt(row.role.as_ref())?,
         );
         self.db
             .write(move |conn| {
                 conn.execute(
                     &format!(
                         "INSERT INTO turn_usage ({USAGE_COLS}) VALUES \
-                         (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+                         (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
                     ),
                     params![
                         row.member.as_str(),
@@ -164,6 +166,8 @@ impl RunStore {
                         values.4,
                         values.5,
                         row.created_at_utc,
+                        values.6,
+                        row.final_text,
                     ],
                 )?;
                 Ok(conn.last_insert_rowid())
@@ -329,5 +333,7 @@ fn usage_from_row(row: &Row<'_>) -> Result<TurnUsageRow, StoreError> {
         },
         outcome: c.en("outcome")?,
         created_at_utc: c.text("created_at")?,
+        role: c.opt_en("role")?,
+        final_text: c.text("final_text")?,
     })
 }

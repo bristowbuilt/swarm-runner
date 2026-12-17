@@ -21,7 +21,7 @@ use crate::dto::{
     DoctorResponse, ErrorBody, GcRequest, HUB_SERVICE, HealthResponse, LaunchRunRequest,
     LaunchRunResponse, OkResponse, PrLandRequest, RegisterRepoRequest, ReposResponse,
     ResolveDecisionRequest, RunSnapshotResponse, RunsResponse, StartBabysitterRequest,
-    SteerRequest, UpdateRepoRequest,
+    SteerRequest, StepsResponse, UpdateRepoRequest,
 };
 use crate::error::AppError;
 use crate::http::is_loopback_authority;
@@ -218,6 +218,15 @@ impl HubHttpClient {
 
     pub async fn run_snapshot(&self, run_id: &RunId) -> Result<RunSnapshotResponse, AppError> {
         self.get(&format!("/api/runs/{run_id}/snapshot"), &[]).await
+    }
+
+    pub async fn inspect_steps(
+        &self,
+        run_id: &RunId,
+        step_id: Option<&str>,
+    ) -> Result<StepsResponse, AppError> {
+        let query: Vec<(&str, &str)> = step_id.map(|id| ("step_id", id)).into_iter().collect();
+        self.get(&format!("/api/runs/{run_id}/steps"), &query).await
     }
 
     pub async fn pause_run(&self, run_id: &RunId) -> Result<OkResponse, AppError> {

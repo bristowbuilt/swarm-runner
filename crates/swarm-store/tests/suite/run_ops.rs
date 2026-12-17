@@ -133,6 +133,8 @@ async fn turn_usage_round_trips_in_order() -> TestResult {
     let rows = vec![
         TurnUsageRow {
             member: member("builder-1")?,
+            role: None,
+            final_text: String::new(),
             ticket_id: Some(tid("zeta")?),
             provider: "anthropic".to_owned(),
             model: "claude".to_owned(),
@@ -148,6 +150,8 @@ async fn turn_usage_round_trips_in_order() -> TestResult {
         },
         TurnUsageRow {
             member: member("scout")?,
+            role: None,
+            final_text: String::new(),
             ticket_id: None,
             provider: "openai".to_owned(),
             model: "codex".to_owned(),

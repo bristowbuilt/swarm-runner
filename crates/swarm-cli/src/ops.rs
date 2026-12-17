@@ -109,6 +109,9 @@ pub(crate) async fn execute(
         Command::Status { run: None, repo } => {
             out(t.list_runs(repo_opt(repo.as_ref())?.as_ref()).await?)
         }
+        Command::Steps { run: id, step } => {
+            out(t.inspect_steps(&run(id)?, step.as_deref()).await?)
+        }
         Command::Pause { run: id } => out(t.pause_run(&run(id)?).await?),
         Command::Resume { run: id } => {
             let run_id = run(id)?;

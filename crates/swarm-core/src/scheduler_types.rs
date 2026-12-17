@@ -216,6 +216,8 @@ pub(crate) struct FastCheckPayload {
     pub actor: MemberName,
     pub status: CheckStatus,
     pub summary: String,
+    pub output: Option<String>,
+    pub duration_ms: u64,
     pub timestamp_utc: String,
 }
 
@@ -240,6 +242,8 @@ pub(crate) struct FinalCheckPayload {
     pub actor: MemberName,
     pub status: CheckStatus,
     pub summary: String,
+    pub output: Option<String>,
+    pub duration_ms: u64,
     pub timestamp_utc: String,
 }
 
@@ -287,6 +291,11 @@ pub enum SchedulerEvent {
         actor: MemberName,
         status: CheckStatus,
         summary: String,
+        /// Tail of the check's output (`CheckOutcome::output_excerpt`).
+        #[serde(default)]
+        output: Option<String>,
+        #[serde(default)]
+        duration_ms: u64,
         timestamp_utc: String,
     },
     DiffSignoffSubmitted {
@@ -319,6 +328,10 @@ pub enum SchedulerEvent {
         actor: MemberName,
         status: CheckStatus,
         summary: String,
+        #[serde(default)]
+        output: Option<String>,
+        #[serde(default)]
+        duration_ms: u64,
         timestamp_utc: String,
     },
     CouncilJudgeSubmitted {

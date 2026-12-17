@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::error::CoreError;
 use crate::gates::{ProofKind, ProofRecord};
 use crate::ids::{CommitSha, MemberName, SpecId, TicketId};
-use crate::ports::{CheckStatus, RunRootState};
+use crate::ports::{CheckStatus, RunRootState, check_failure_detail};
 use crate::scheduler_final::{apply_run_root_state, enter_final_verification_if_done};
 use crate::scheduler_types::{
     CoordinatorException, DiffSignoffPayload, FastCheckPayload, RunSnapshot, SchedulerAction,
@@ -218,6 +218,8 @@ pub(crate) fn handle_fast_check_completed(
         actor: payload.actor,
         passed: payload.status == CheckStatus::Passed,
         summary: payload.summary.clone(),
+        output: payload.output.clone(),
+        duration_ms: payload.duration_ms,
         created_at_utc: payload.timestamp_utc,
     });
     let ticket = find_ticket_mut(&mut snapshot.tickets, &payload.ticket_id)?;
@@ -242,7 +244,10 @@ pub(crate) fn handle_fast_check_completed(
             Ok(vec![SchedulerAction::WakeCoordinatorException(
                 CoordinatorException::FinalCheckFailed {
                     check_id: format!("fast_check:{}", payload.ticket_id),
-                    detail: format!("{:?}: {}", payload.status, payload.summary),
+                    detail: check_failure_detail(
+                        &format!("{:?}: {}", payload.status, payload.summary),
+                        payload.output.as_deref(),
+                    ),
                 },
             )])
         }
@@ -285,6 +290,8 @@ pub(crate) fn handle_diff_signoff(
         actor: payload.reviewer,
         passed: payload.approved,
         summary: payload.summary,
+        output: None,
+        duration_ms: 0,
         created_at_utc: payload.timestamp_utc,
     });
     let ticket = find_ticket_mut(&mut snapshot.tickets, &payload.ticket_id)?;

@@ -33,6 +33,8 @@ fn project_check(
             actor: member("broker")?,
             status: CheckStatus::Passed,
             summary: id.to_owned(),
+            output: None,
+            duration_ms: 0,
             timestamp_utc: TS.to_owned(),
         },
     )?)

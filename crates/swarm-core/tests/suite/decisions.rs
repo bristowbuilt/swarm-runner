@@ -172,6 +172,8 @@ fn populated_snapshot_and_events_round_trip_through_json() -> R {
             actor: member("broker")?,
             status: CheckStatus::EnvironmentFailure,
             summary: "no gpu".to_owned(),
+            output: None,
+            duration_ms: 0,
             timestamp_utc: crate::support::TS.to_owned(),
         },
     ];

@@ -27,8 +27,8 @@ const TICKET_COLS: &str = "id, ord, title, goal, state, owned_paths, depends_on,
 const SPEC_COLS: &str = "id, ord, ticket_id, version, author, commit_sha, test_paths, \
     non_goals, red_test_json, locked_hashes, state, correctness, simplicity, scope_fit, \
     reviewer, reviewed_at, updated_at";
-const PROOF_COLS: &str =
-    "ticket_id, kind, commit_sha, code_tree_oid, actor, passed, summary, created_at";
+const PROOF_COLS: &str = "ticket_id, kind, commit_sha, code_tree_oid, actor, passed, summary, \
+    output, duration_ms, created_at";
 const CARD_COLS: &str = "id, ord, run_id, kind, gate_id, code_tree_oid, title, body, \
     options_json, status, resolution_choice, resolution_note";
 
@@ -172,7 +172,9 @@ fn insert_spec(
 
 fn insert_proof(tx: &Transaction<'_>, p: &ProofRecord) -> Result<(), StoreError> {
     tx.execute(
-        &format!("INSERT INTO proofs ({PROOF_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"),
+        &format!(
+            "INSERT INTO proofs ({PROOF_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+        ),
         params![
             p.ticket_id.as_ref().map(swarm_core::ids::TicketId::as_str),
             enc(&p.kind)?,
@@ -181,6 +183,8 @@ fn insert_proof(tx: &Transaction<'_>, p: &ProofRecord) -> Result<(), StoreError>
             p.actor.as_str(),
             p.passed,
             p.summary,
+            p.output,
+            int(p.duration_ms, "duration_ms")?,
             p.created_at_utc,
         ],
     )?;
@@ -354,6 +358,8 @@ fn proof_from_row(row: &Row<'_>) -> Result<ProofRecord, StoreError> {
         actor: c.id("actor")?,
         passed: c.bool("passed")?,
         summary: c.text("summary")?,
+        output: c.opt_text("output")?,
+        duration_ms: c.uint("duration_ms")?,
         created_at_utc: c.text("created_at")?,
     })
 }
