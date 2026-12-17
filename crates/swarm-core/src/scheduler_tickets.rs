@@ -3,13 +3,10 @@ use std::collections::BTreeMap;
 use crate::error::CoreError;
 use crate::gates::{ProofKind, ProofRecord};
 use crate::ids::{CommitSha, MemberName, SpecId, TicketId};
-use crate::ports::{CheckStatus, RunRootState};
-use crate::scheduler_final::{
-    apply_run_root_state, check_environment_fault, enter_final_verification_if_done,
-};
-use crate::scheduler_types::{
-    CoordinatorException, DiffSignoffPayload, FastCheckPayload, RunSnapshot, SchedulerAction,
-};
+use crate::ports::{CheckStatus, Fault};
+use crate::scheduler_messages::{DiffSignoffPayload, FastCheckPayload, SchedulerAction};
+use crate::scheduler_pause::check_environment_fault;
+use crate::scheduler_types::{CoordinatorException, RunSnapshot};
 use crate::spec::{RedTestEvidence, SpecRecord, SpecState, SpecVerdict};
 use crate::ticket::{MAX_REVISION_ROUNDS, Ticket, TicketState, ready_ticket_ids};
 use crate::types::{RoleId, VerifierLens};
@@ -92,6 +89,7 @@ pub(crate) fn handle_red_test_evaluated(
     ticket_id: &TicketId,
     spec_id: &SpecId,
     evidence: RedTestEvidence,
+    check: Option<ProofRecord>,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     expect_ticket(
         snapshot,
@@ -107,6 +105,29 @@ pub(crate) fn handle_red_test_evaluated(
             reason: format!("spec '{spec_id}' is not the active Draft"),
         });
     }
+    if let Some(proof) = check {
+        let rerun = SchedulerAction::RunRedTestCheck {
+            ticket_id: ticket_id.clone(),
+            spec_id: spec_id.clone(),
+            commit_sha: spec.commit_sha.clone(),
+            test_paths: spec.test_paths.clone(),
+        };
+        let env = proof.status.fault() == Some(Fault::Environment);
+        let (summary, output) = (proof.summary.clone(), proof.output.clone());
+        snapshot.proofs.push(proof);
+        if env {
+            // The spec stays the active Draft and no revision is spent: approving re-runs it.
+            let check_id = format!("red_test:{ticket_id}");
+            return check_environment_fault(
+                snapshot,
+                &check_id,
+                &summary,
+                output.as_deref(),
+                rerun,
+            );
+        }
+    }
+    let spec = find_spec_mut(&mut snapshot.specs, ticket_id, spec_id)?;
     let valid = evidence.is_valid_red_test();
     let spec_commit = spec.commit_sha.clone();
     if valid {
@@ -245,11 +266,16 @@ pub(crate) fn handle_fast_check_completed(
         CheckStatus::Failed => Ok(bounce(ticket, "fast_check", TicketState::Building)),
         CheckStatus::MissingTool | CheckStatus::EnvironmentFailure => {
             let check_id = format!("fast_check:{}", payload.ticket_id);
+            let rerun = SchedulerAction::RunFastCheck {
+                ticket_id: payload.ticket_id,
+                commit_sha: payload.commit_sha,
+            };
             check_environment_fault(
                 snapshot,
                 &check_id,
                 &payload.summary,
                 payload.output.as_deref(),
+                rerun,
             )
         }
     }
@@ -311,55 +337,6 @@ pub(crate) fn handle_diff_signoff(
     Ok(bounce(ticket, "diff_review", TicketState::Building))
 }
 
-pub(crate) fn handle_merge_completed(
-    snapshot: &mut RunSnapshot,
-    ticket_id: &TicketId,
-    merged_sha: CommitSha,
-    run_root: RunRootState,
-) -> Result<Vec<SchedulerAction>, CoreError> {
-    expect_ticket(
-        snapshot,
-        ticket_id,
-        TicketState::MergeQueued,
-        "MergeCompleted",
-    )?;
-    let ticket = find_ticket_mut(&mut snapshot.tickets, ticket_id)?;
-    ticket.state = TicketState::Merged;
-    ticket.merged_sha = Some(merged_sha);
-    apply_run_root_state(snapshot, run_root);
-    let mut actions = Vec::new();
-    schedule_ready_tickets(snapshot, &mut actions);
-    enter_final_verification_if_done(snapshot, &mut actions);
-    Ok(actions)
-}
-
-pub(crate) fn handle_merge_conflict(
-    snapshot: &mut RunSnapshot,
-    ticket_id: &TicketId,
-    detail: String,
-) -> Result<Vec<SchedulerAction>, CoreError> {
-    expect_ticket(
-        snapshot,
-        ticket_id,
-        TicketState::MergeQueued,
-        "MergeConflict",
-    )?;
-    let ticket = find_ticket_mut(&mut snapshot.tickets, ticket_id)?;
-    ticket.state = TicketState::Building;
-    ticket.revision_count += 1;
-    if ticket.revision_count > MAX_REVISION_ROUNDS {
-        return Ok(vec![SchedulerAction::WakeCoordinatorException(
-            CoordinatorException::MergeConflictEscalated {
-                ticket_id: ticket_id.clone(),
-                detail,
-            },
-        )]);
-    }
-    Ok(vec![SchedulerAction::DispatchBuilder {
-        ticket_id: ticket_id.clone(),
-    }])
-}
-
 /// Bounces a ticket back for another revision, waking `@coordinator` past the cap.
 fn bounce(ticket: &mut Ticket, stage: &str, back_to: TicketState) -> Vec<SchedulerAction> {
     ticket.revision_count += 1;
@@ -410,7 +387,7 @@ fn find_spec_mut<'a>(
         .ok_or_else(|| CoreError::UnknownTicket(format!("{ticket_id}/{spec_id}")))
 }
 
-fn expect_ticket(
+pub(crate) fn expect_ticket(
     snapshot: &RunSnapshot,
     ticket_id: &TicketId,
     expected: TicketState,

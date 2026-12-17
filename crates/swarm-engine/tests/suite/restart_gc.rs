@@ -1,5 +1,5 @@
 //! Restart: `run.db` is the truth and `hub.db` is reconciled to it; a paused run resumes
-//! after the restart. GC never deletes a finished run that has not been applied.
+//! after the restart with the work it held. GC never deletes a finished run that has not been applied.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -94,13 +94,14 @@ async fn restart_reconciles_and_gc_protects_unapplied_runs() -> Res<()> {
         engine.wait_for_run(&paused, WAIT).await?,
         RunState::Completed
     );
+    // The turn that crossed the cap was kept; its held follow-up survived the restart.
     let builder = MemberName::parse("build-r2")?;
-    let resumed = h
+    let builds = h
         .requests_of(RoleId::Builder)
         .into_iter()
-        .rfind(|r| r.member == builder)
-        .ok_or("no resumed builder turn")?;
-    assert_eq!(resumed.session_id.as_deref(), Some("sess-build-r2"));
+        .filter(|r| r.member == builder)
+        .count();
+    assert_eq!(builds, 1, "the kept turn was not re-run");
 
     // GC: completed-but-unapplied runs keep their workspaces; the cancelled one goes.
     let dir_of = |run_root: &str| Path::new(run_root).parent().map(Path::to_path_buf);

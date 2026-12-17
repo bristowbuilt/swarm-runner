@@ -10,7 +10,7 @@ use swarm_core::ids::CommitSha;
 use swarm_core::ports::{CheckOutcome, CheckStatus};
 
 use crate::error::CheckError;
-use crate::exec::{Exit, describe, kept_output, run_process, worst};
+use crate::exec::{command_status, describe, kept_output, run_process};
 use crate::jigs::JigMode;
 use crate::project_check::CheckContext;
 
@@ -56,7 +56,7 @@ pub(crate) async fn run_configured_checks(
         }));
     }
     if let Some(jigs) = &jig_outcome
-        && jigs.status == CheckStatus::Failed
+        && jigs.status != CheckStatus::Passed
     {
         return Ok(jigs.clone());
     }
@@ -93,11 +93,7 @@ pub(crate) async fn run_configured_checks(
             ctx.timeout,
         )
         .await;
-        let one = match res.exit {
-            Exit::Code(0) => CheckStatus::Passed,
-            Exit::Code(_) => CheckStatus::Failed,
-            Exit::Signal | Exit::TimedOut | Exit::Error(_) => CheckStatus::EnvironmentFailure,
-        };
+        let one = command_status(&res.exit);
         duration_ms = duration_ms.saturating_add(res.duration_ms);
         let label = cmd.join(" ");
         lines.push(format!("`{label}`: {}", describe(one, &res.exit)));
@@ -105,15 +101,15 @@ pub(crate) async fn run_configured_checks(
             one == CheckStatus::Passed,
             format!("== {label} ==\n{}", res.output.trim()),
         ));
-        status = worst(status, one);
-        if one == CheckStatus::Failed {
+        status = status.worst(one);
+        if one != CheckStatus::Passed {
             break;
         }
     }
 
     let final_status = jig_outcome
         .as_ref()
-        .map_or(status, |j| worst(j.status, status));
+        .map_or(status, |j| j.status.worst(status));
     let final_duration = jig_outcome
         .as_ref()
         .map_or(duration_ms, |j| j.duration_ms.saturating_add(duration_ms));

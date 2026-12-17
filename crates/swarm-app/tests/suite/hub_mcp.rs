@@ -253,6 +253,7 @@ async fn agents_cannot_approve_owner_gate_decisions() -> Res<()> {
     for (id, kind) in [
         ("dc-gate", DecisionKind::GateOverride),
         ("dc-council", DecisionKind::CouncilEscalation),
+        ("dc-env", DecisionKind::EnvironmentFault),
     ] {
         let card = DecisionCard {
             id: DecisionCardId::parse(id)?,
@@ -266,6 +267,7 @@ async fn agents_cannot_approve_owner_gate_decisions() -> Res<()> {
             status: DecisionStatus::Pending,
             resolution_choice: None,
             resolution_note: None,
+            reruns: Vec::new(),
         };
         let hub = h.service.engine().hub();
         hub.upsert_decision_card(&card, "2026-12-16T00:00:00Z")

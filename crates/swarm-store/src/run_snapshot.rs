@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 
 use rusqlite::{Connection, Row, Transaction, params};
 use swarm_core::gates::{DecisionCard, ProofRecord};
+use swarm_core::ports::DETAIL_OUTPUT_BYTES;
 use swarm_core::scheduler::RunSnapshot;
 use swarm_core::spec::{SpecRecord, SpecVerdict};
 use swarm_core::ticket::Ticket;
@@ -22,7 +23,8 @@ const META_COLS: &str = "run_id, repo_id, rigour, state, paused_from, pause_reas
     required_project_checks_json, healthy_families_json, budget_json, usage_json, \
     run_root_head, code_tree_oid, unreviewed_commits, changed_file_count, cli_override_reason, \
     verify_sandbox_override, current_spec_file_hashes_json, ticket_builders_json, \
-    completed_council_fix_rounds, next_decision_seq, next_council_seq, active_council_id";
+    completed_council_fix_rounds, next_decision_seq, next_council_seq, active_council_id, \
+    held_json";
 const TICKET_COLS: &str = "id, ord, title, goal, state, owned_paths, depends_on, \
     acceptance_scenarios_json, base_sha, head_sha, merged_sha, revision_count, updated_at";
 const SPEC_COLS: &str = "id, ord, ticket_id, version, author, commit_sha, test_paths, \
@@ -31,7 +33,7 @@ const SPEC_COLS: &str = "id, ord, ticket_id, version, author, commit_sha, test_p
 const PROOF_COLS: &str = "ticket_id, kind, commit_sha, code_tree_oid, actor, passed, summary, \
     output, duration_ms, created_at, status";
 const CARD_COLS: &str = "id, ord, run_id, kind, gate_id, code_tree_oid, title, body, \
-    options_json, status, resolution_choice, resolution_note";
+    options_json, status, resolution_choice, resolution_note, reruns_json";
 
 pub(crate) fn save(conn: &mut Connection, snap: &RunSnapshot) -> Result<(), StoreError> {
     let now = chrono::Utc::now().to_rfc3339();
@@ -48,15 +50,16 @@ pub(crate) fn save(conn: &mut Connection, snap: &RunSnapshot) -> Result<(), Stor
             snap.run_id
         )));
     }
+    // The scheduler only ever pushes proofs, so the stored rows are a prefix of
+    // `snap.proofs`; rewriting them (with up to 8 KB of output each) on every
+    // transition would cost O(proofs) per save. Counted before any other write:
+    // `save_tickets` refuses to drop a ticket that has proofs, so none can vanish.
+    let stored: i64 = tx.query_row("SELECT COUNT(*) FROM proofs", [], |row| row.get(0))?;
     tx.execute_batch("DELETE FROM specs; DELETE FROM decision_cards;")?;
     save_tickets(&tx, &snap.tickets, &now)?;
     for (ord, spec) in snap.specs.iter().enumerate() {
         insert_spec(&tx, int(ord, "spec ord")?, spec, &now)?;
     }
-    // The scheduler only ever pushes proofs, so the stored rows are a prefix of
-    // `snap.proofs`; rewriting them (with up to 8 KB of output each) on every
-    // transition would cost O(proofs) per save.
-    let stored: i64 = tx.query_row("SELECT COUNT(*) FROM proofs", [], |row| row.get(0))?;
     let stored = usize::try_from(stored).unwrap_or(usize::MAX);
     let new_proofs = snap.proofs.get(stored..).ok_or_else(|| {
         StoreError::ConstraintViolation(format!(
@@ -88,8 +91,20 @@ pub(crate) fn load(conn: &mut Connection) -> Result<Option<RunSnapshot>, StoreEr
     snap.tickets = query_all(&tx, &sql, [], ticket_from_row)?;
     let sql = format!("SELECT {SPEC_COLS} FROM specs ORDER BY ord");
     snap.specs = query_all(&tx, &sql, [], spec_from_row)?;
-    let sql = format!("SELECT {PROOF_COLS} FROM proofs ORDER BY id");
+    // A passed proof's output is never quoted and a failed one only by its tail, so the
+    // snapshot reads only that (`steps` reads the full record).
+    let sql = format!(
+        "SELECT {} FROM proofs ORDER BY id",
+        PROOF_COLS.replace(
+            "output,",
+            &format!(
+                "CASE WHEN passed THEN NULL ELSE substr(output, -{DETAIL_OUTPUT_BYTES}) END \
+                 AS output,"
+            )
+        )
+    );
     snap.proofs = query_all(&tx, &sql, [], proof_from_row)?;
+    snap.compact_proof_outputs();
     let sql = format!("SELECT {CARD_COLS} FROM decision_cards ORDER BY ord");
     snap.decisions = query_all(&tx, &sql, [], card_from_row)?;
     snap.council = match active_council {
@@ -101,6 +116,23 @@ pub(crate) fn load(conn: &mut Connection) -> Result<Option<RunSnapshot>, StoreEr
         })?),
     };
     Ok(Some(snap))
+}
+
+/// Proofs with their row ids, all or the one `only`; outputs only `with_output`.
+pub(crate) fn list_proofs(
+    conn: &mut Connection,
+    with_output: bool,
+    only: Option<i64>,
+) -> Result<Vec<(i64, ProofRecord)>, StoreError> {
+    let cols = if with_output {
+        PROOF_COLS.to_owned()
+    } else {
+        PROOF_COLS.replace("output,", "NULL AS output,")
+    };
+    let sql = format!("SELECT id, {cols} FROM proofs WHERE ?1 IS NULL OR id = ?1 ORDER BY id");
+    query_all(conn, &sql, [only], |row| {
+        Ok((Cols::new(row, "proofs").get("id")?, proof_from_row(row)?))
+    })
 }
 
 /// Upserts tickets in order (keeping `members.ticket_id` links intact) and drops
@@ -142,6 +174,18 @@ fn save_tickets(tx: &Transaction<'_>, tickets: &[Ticket], now: &str) -> Result<(
         Cols::new(row, "tickets").text("id")
     })?;
     for id in stored.iter().filter(|id| !keep.contains(id.as_str())) {
+        // Proofs are append-only and cascade with their ticket: dropping one that has
+        // proofs would silently lose step records.
+        let proofs: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM proofs WHERE ticket_id = ?1",
+            [id],
+            |row| row.get(0),
+        )?;
+        if proofs > 0 {
+            return Err(StoreError::ConstraintViolation(format!(
+                "refusing to drop ticket '{id}': it has {proofs} proof(s), which are append-only"
+            )));
+        }
         tx.execute("DELETE FROM tickets WHERE id = ?1", [id])?;
     }
     Ok(())
@@ -208,7 +252,7 @@ fn insert_card(tx: &Transaction<'_>, ord: i64, d: &DecisionCard) -> Result<(), S
     tx.execute(
         &format!(
             "INSERT INTO decision_cards ({CARD_COLS}) VALUES \
-             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
         ),
         params![
             d.id.as_str(),
@@ -225,6 +269,7 @@ fn insert_card(tx: &Transaction<'_>, ord: i64, d: &DecisionCard) -> Result<(), S
             enc(&d.status)?,
             d.resolution_choice,
             d.resolution_note,
+            json(&d.reruns)?,
         ],
     )?;
     Ok(())
@@ -241,7 +286,7 @@ fn save_meta(tx: &Transaction<'_>, s: &RunSnapshot) -> Result<(), StoreError> {
     tx.execute(
         &format!(
             "INSERT OR REPLACE INTO run_meta (singleton_id, {META_COLS}) VALUES (1, ?1, ?2, ?3, \
-             ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)"
+             ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)"
         ),
         params![
             s.run_id.as_str(),
@@ -270,6 +315,7 @@ fn save_meta(tx: &Transaction<'_>, s: &RunSnapshot) -> Result<(), StoreError> {
             int(s.next_decision_seq, "next_decision_seq")?,
             int(s.next_council_seq, "next_council_seq")?,
             s.council.as_ref().map(|c| c.id.as_str()),
+            json(&s.held)?,
         ],
     )?;
     Ok(())
@@ -304,6 +350,7 @@ fn meta_from_row(row: &Row<'_>) -> Result<(RunSnapshot, Option<String>), StoreEr
         verify_sandbox_override: c.opt_en("verify_sandbox_override")?,
         next_decision_seq: c.uint("next_decision_seq")?,
         next_council_seq: c.uint("next_council_seq")?,
+        held: c.json("held_json")?,
     };
     Ok((snap, c.opt_text("active_council_id")?))
 }
@@ -392,5 +439,6 @@ fn card_from_row(row: &Row<'_>) -> Result<DecisionCard, StoreError> {
         status: c.en("status")?,
         resolution_choice: c.opt_text("resolution_choice")?,
         resolution_note: c.opt_text("resolution_note")?,
+        reruns: c.json("reruns_json")?,
     })
 }

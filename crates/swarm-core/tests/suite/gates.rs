@@ -123,6 +123,7 @@ impl Fixture {
             gate_id: Some(gate.to_owned()),
             code_tree_oid: Some(self.tree.clone()),
             title: "waive".to_owned(),
+            reruns: Vec::new(),
             body: "owner decision".to_owned(),
             options: vec![],
             status,

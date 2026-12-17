@@ -5,15 +5,17 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
+use swarm_core::gates::ProofKind;
 use swarm_core::ids::{CommitSha, MemberName, SpecId, TicketId};
 use swarm_core::paths::{is_protected_swarm_config, normalize_repo_path, verify_owned_paths};
-use swarm_core::scheduler::{CoordinatorException, SchedulerEvent};
+use swarm_core::ports::{CheckOutcome, CheckStatus, Fault};
+use swarm_core::scheduler::{CoordinatorException, SchedulerAction, SchedulerEvent};
 use swarm_core::spec::{RedTestEvidence, SpecRecord, SpecState, SpecVerdict};
 use swarm_core::ticket::compose_ticket_prompt;
 use swarm_core::types::{RoleId, VerifierLens};
 use swarm_git::tree::{changed_files_between, hash_spec_files};
 
-use crate::context::RunCtx;
+use crate::context::{RunCtx, proof_record};
 use crate::error::EngineError;
 use crate::prompts::{
     SUBMIT_SPEC, SUBMIT_SPEC_VERDICT, SpecReply, SpecVerdictReply, reply_contract,
@@ -38,7 +40,10 @@ pub(crate) async fn author(ctx: &Arc<RunCtx>, ticket_id: &TicketId) -> Result<()
         .ok_or_else(|| EngineError::Conflict("ticket has no base".to_owned()))?;
     let worktree = ctx.ticket_worktree(ticket_id, Some(&base)).await?;
     let member = spec_author_name(ticket_id)?;
-    let mut spec = TurnSpec::new(member.clone(), RoleId::SpecAuthor, worktree.clone());
+    let step = SchedulerAction::DispatchSpecAuthor {
+        ticket_id: ticket_id.clone(),
+    };
+    let mut spec = TurnSpec::new(member.clone(), RoleId::SpecAuthor, worktree.clone(), step);
     spec.ticket_id = Some(ticket_id.clone());
     spec.brief = compose_ticket_prompt(&ticket, &snap.tickets);
     spec.contract = reply_contract(
@@ -108,7 +113,9 @@ fn find_spec(ctx: &RunCtx, spec_id: &SpecId) -> Result<SpecRecord, EngineError> 
         .ok_or_else(|| EngineError::NotFound(format!("spec '{spec_id}'")))
 }
 
-/// `RunRedTestCheck`: anti-hollow + must-fail evidence in the spec author's worktree.
+/// `RunRedTestCheck`: anti-hollow + must-fail evidence in the spec author's worktree, and its
+/// step record. A run that could not run cleanly (an environment status) stops there: the
+/// scheduler pauses on it and keeps the draft, and the author is not told it failed.
 pub(crate) async fn red_test(
     ctx: &Arc<RunCtx>,
     ticket_id: &TicketId,
@@ -119,12 +126,35 @@ pub(crate) async fn red_test(
     let worktree = ctx.ticket_worktree(ticket_id, Some(commit)).await?;
     let check = ctx.check_ctx(&worktree, commit).await?;
     let commands = ctx.spec_test_commands(&worktree, &spec.test_paths)?;
-    let mut runs = Vec::with_capacity(commands.len());
+    let (mut runs, mut outcomes) = (Vec::new(), Vec::new());
     for cmd in &commands {
-        runs.push(ctx.checks.verify_red_test(&check, &spec, cmd).await?);
+        let (evidence, outcome) = ctx.checks.verify_red_test(&check, &spec, cmd).await?;
+        let broken = outcome.status.fault() == Some(Fault::Environment);
+        runs.push(evidence);
+        outcomes.push(outcome);
+        if broken {
+            break;
+        }
     }
     let evidence = combine_red_tests(&commands, runs);
-    if !evidence.is_valid_red_test() {
+    let status = outcomes
+        .iter()
+        .map(|o| o.status)
+        .filter(|s| s.fault() == Some(Fault::Environment))
+        .fold(
+            if evidence.is_valid_red_test() {
+                CheckStatus::Passed
+            } else {
+                CheckStatus::Failed
+            },
+            CheckStatus::worst,
+        );
+    let mut proof = proof_record(
+        &combined_outcome(&check, &outcomes, status),
+        Some(ticket_id.clone()),
+    )?;
+    proof.kind = ProofKind::RedTest;
+    if status == CheckStatus::Failed {
         let channel = spec_author_name(ticket_id)?;
         let body = format!("red test rejected: {}", evidence.detail);
         ctx.feedback(channel.as_str(), &body).await;
@@ -133,8 +163,32 @@ pub(crate) async fn red_test(
         ticket_id: ticket_id.clone(),
         spec_id: spec_id.clone(),
         evidence,
+        check: Some(proof),
     });
     Ok(())
+}
+
+/// The red test's one step record from its per-command runs.
+fn combined_outcome(
+    check: &swarm_checks::CheckContext,
+    outcomes: &[CheckOutcome],
+    status: CheckStatus,
+) -> CheckOutcome {
+    let summary: Vec<String> = outcomes.iter().map(|o| o.summary.clone()).collect();
+    let output: Vec<String> = outcomes
+        .iter()
+        .filter_map(|o| o.output_excerpt.clone())
+        .collect();
+    CheckOutcome {
+        kind: ProofKind::RedTest,
+        commit_sha: check.commit_sha.clone(),
+        code_tree_oid: check.code_tree_oid.clone(),
+        status,
+        summary: summary.join("; "),
+        output_excerpt: (!output.is_empty()).then(|| output.join("\n")),
+        duration_ms: outcomes.iter().map(|o| o.duration_ms).sum(),
+        artifact_commit: None,
+    }
 }
 
 /// One red test per language: compiled and non-hollow only if every run was (and one ran),
@@ -181,7 +235,12 @@ pub(crate) async fn review(
     let ticket = ctx.ticket(ticket_id)?;
     let worktree = ctx.ticket_worktree(ticket_id, Some(commit)).await?;
     let member = MemberName::parse(&scoped_name("specrev", ticket_id.as_str()))?;
-    let mut turn = TurnSpec::new(member.clone(), RoleId::Verifier, worktree);
+    let step = SchedulerAction::DispatchVerifier {
+        ticket_id: ticket_id.clone(),
+        lens: VerifierLens::SpecReview,
+        commit_sha: commit.clone(),
+    };
+    let mut turn = TurnSpec::new(member.clone(), RoleId::Verifier, worktree, step);
     turn.lens = Some(VerifierLens::SpecReview);
     turn.ticket_id = Some(ticket_id.clone());
     turn.avoid_family = ctx.member_family(&spec.author).await?;

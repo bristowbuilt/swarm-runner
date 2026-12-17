@@ -3,10 +3,13 @@ use crate::council::{
 };
 use crate::error::CoreError;
 use crate::gates::DecisionKind;
-use crate::ids::MemberName;
-use crate::ports::RunRootState;
-use crate::scheduler_final::{apply_run_root_state, open_pause_decision, try_complete_run};
-use crate::scheduler_types::{PauseReason, RunSnapshot, RunState, SchedulerAction};
+use crate::gates::ProofRecord;
+use crate::ids::{CommitSha, MemberName};
+use crate::ports::{Fault, RunRootState};
+use crate::scheduler_final::{apply_run_root_state, try_complete_run};
+use crate::scheduler_messages::SchedulerAction;
+use crate::scheduler_pause::{check_environment_fault, open_pause_decision};
+use crate::scheduler_types::{CoordinatorException, PauseReason, RunSnapshot, RunState};
 use crate::types::ModelFamily;
 
 /// Opens a fresh blind council round with round-scoped judge names bound to exact families.
@@ -44,7 +47,7 @@ pub(crate) fn start_blind_council(
     )?;
     snapshot.next_council_seq += 1;
     snapshot.council = Some(round);
-    snapshot.state = RunState::BlindCouncil;
+    snapshot.set_stage(RunState::BlindCouncil);
     Ok(vec![SchedulerAction::StartBlindCouncil {
         round_id,
         plan,
@@ -129,6 +132,7 @@ fn apply_council_outcome(
         } => Ok(vec![SchedulerAction::StartCouncilFixRound {
             round_id,
             confirmed_finding_ids,
+            head: None,
         }]),
         CouncilOutcome::Passed { .. } => try_complete_run(snapshot),
         CouncilOutcome::EscalateToOwner {
@@ -162,10 +166,61 @@ pub(crate) fn handle_council_fix_merged(
     apply_run_root_state(snapshot, run_root);
     snapshot.completed_council_fix_rounds += 1;
     snapshot.council = None;
-    snapshot.state = RunState::FinalVerification;
+    snapshot.set_stage(RunState::FinalVerification);
     Ok(vec![SchedulerAction::RunFinalChecks {
         head_sha,
         code_tree_oid,
         required_project_checks: snapshot.all_required_project_checks(),
     }])
+}
+
+/// The council fix did not land. A speculative check that could not run is an environment
+/// fault (approving lands the same fix commit again); any other bounce goes to
+/// `@coordinator`.
+pub(crate) fn handle_council_fix_bounced(
+    snapshot: &mut RunSnapshot,
+    round_id: &str,
+    detail: String,
+    head: Option<CommitSha>,
+    check: Option<ProofRecord>,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    let round = active_round_mut(snapshot, round_id)?;
+    if round.status != CouncilStatus::Fixing {
+        return Err(CoreError::InvalidTransition {
+            from: format!("{:?}", round.status),
+            event: "CouncilFixBounced".to_owned(),
+            reason: "council fixes are only accepted while Fixing".to_owned(),
+        });
+    }
+    let confirmed = match round.evaluate() {
+        CouncilOutcome::TriggerFixRound {
+            confirmed_finding_ids,
+        } => confirmed_finding_ids,
+        _ => Vec::new(),
+    };
+    if let Some(proof) = check {
+        let env = proof.status.fault() == Some(Fault::Environment);
+        let (summary, output) = (proof.summary.clone(), proof.output.clone());
+        snapshot.proofs.push(proof);
+        if env {
+            let rerun = SchedulerAction::StartCouncilFixRound {
+                round_id: round_id.to_owned(),
+                confirmed_finding_ids: confirmed,
+                head,
+            };
+            return check_environment_fault(
+                snapshot,
+                "council_fix",
+                &summary,
+                output.as_deref(),
+                rerun,
+            );
+        }
+    }
+    Ok(vec![SchedulerAction::WakeCoordinatorException(
+        CoordinatorException::FinalCheckFailed {
+            check_id: "council_fix".to_owned(),
+            detail,
+        },
+    )])
 }

@@ -1,0 +1,137 @@
+//! `@coordinator`'s ticket decisions: retry, re-spec and cancel.
+
+use crate::error::CoreError;
+use crate::ids::TicketId;
+use crate::scheduler_final::enter_final_verification_if_done;
+use crate::scheduler_messages::SchedulerAction;
+use crate::scheduler_tickets::{find_ticket_mut, locked_spec};
+use crate::scheduler_types::{RunSnapshot, RunState};
+use crate::spec::SpecState;
+use crate::ticket::TicketState;
+
+pub(crate) fn handle_ticket_retried(
+    snapshot: &mut RunSnapshot,
+    ticket_id: &TicketId,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    let state = snapshot.ticket(ticket_id)?.state;
+    if !matches!(
+        state,
+        TicketState::SpecAuthoring
+            | TicketState::SpecReview
+            | TicketState::Building
+            | TicketState::DiffReview
+    ) {
+        return Err(CoreError::InvalidTransition {
+            from: state.as_str().to_owned(),
+            event: "TicketRetried".to_owned(),
+            reason: "only in-progress tickets can be retried".to_owned(),
+        });
+    }
+    let build = !snapshot.rigour.requires_spec() || locked_spec(snapshot, ticket_id).is_some();
+    let ticket = find_ticket_mut(&mut snapshot.tickets, ticket_id)?;
+    ticket.head_sha = None;
+    ticket.revision_count = 0;
+    let ticket_id = ticket_id.clone();
+    if build {
+        ticket.state = TicketState::Building;
+        Ok(vec![SchedulerAction::DispatchBuilder { ticket_id }])
+    } else {
+        ticket.state = TicketState::SpecAuthoring;
+        Ok(vec![SchedulerAction::DispatchSpecAuthor { ticket_id }])
+    }
+}
+
+/// Supersedes every live spec of an in-progress ticket and sends it back to `@spec-author`.
+/// `ticket_builders` is kept, so the ticket's builder still cannot author or review its spec.
+pub(crate) fn handle_ticket_respecced(
+    snapshot: &mut RunSnapshot,
+    ticket_id: &TicketId,
+    reason: &str,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    let invalid = |from: &str, reason: &str| CoreError::InvalidTransition {
+        from: from.to_owned(),
+        event: "TicketRespecced".to_owned(),
+        reason: reason.to_owned(),
+    };
+    if !snapshot.rigour.requires_spec() {
+        return Err(invalid(
+            snapshot.stage().as_str(),
+            "this rigour has no specs",
+        ));
+    }
+    if reason.trim().is_empty() {
+        return Err(CoreError::InvalidConfig(
+            "TicketRespecced needs a non-empty reason".to_owned(),
+        ));
+    }
+    let state = snapshot.ticket(ticket_id)?.state;
+    if !matches!(
+        state,
+        TicketState::SpecAuthoring
+            | TicketState::SpecReview
+            | TicketState::Building
+            | TicketState::DiffReview
+    ) {
+        return Err(invalid(
+            state.as_str(),
+            "only in-progress tickets can be re-specced",
+        ));
+    }
+    for spec in snapshot
+        .specs
+        .iter_mut()
+        .filter(|s| &s.ticket_id == ticket_id && s.state != SpecState::Superseded)
+    {
+        spec.supersede();
+    }
+    let ticket = find_ticket_mut(&mut snapshot.tickets, ticket_id)?;
+    ticket.state = TicketState::SpecAuthoring;
+    ticket.head_sha = None;
+    ticket.revision_count = 0;
+    Ok(vec![SchedulerAction::DispatchSpecAuthor {
+        ticket_id: ticket_id.clone(),
+    }])
+}
+
+pub(crate) fn handle_ticket_cancelled(
+    snapshot: &mut RunSnapshot,
+    ticket_id: &TicketId,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    let state = snapshot.ticket(ticket_id)?.state;
+    if matches!(
+        state,
+        TicketState::Merged | TicketState::MergeQueued | TicketState::Cancelled
+    ) {
+        return Err(CoreError::InvalidTransition {
+            from: state.as_str().to_owned(),
+            event: "TicketCancelled".to_owned(),
+            reason: "merged, merge-queued, or cancelled tickets cannot be cancelled".to_owned(),
+        });
+    }
+    let mut doomed = vec![ticket_id.clone()];
+    while let Some(next) = snapshot.tickets.iter().find(|t| {
+        !doomed.contains(&t.id)
+            && t.state != TicketState::Merged
+            && t.depends_on.iter().any(|d| doomed.contains(d))
+    }) {
+        doomed.push(next.id.clone());
+    }
+    for ticket in snapshot
+        .tickets
+        .iter_mut()
+        .filter(|t| doomed.contains(&t.id))
+    {
+        ticket.state = TicketState::Cancelled;
+    }
+    if snapshot
+        .tickets
+        .iter()
+        .all(|t| t.state == TicketState::Cancelled)
+    {
+        snapshot.set_stage(RunState::Cancelled);
+        return Ok(vec![SchedulerAction::CancelRun]);
+    }
+    let mut actions = Vec::new();
+    enter_final_verification_if_done(snapshot, &mut actions);
+    Ok(actions)
+}

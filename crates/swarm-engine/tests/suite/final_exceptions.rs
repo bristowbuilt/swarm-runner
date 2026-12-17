@@ -1,6 +1,5 @@
-//! Two final checks fail at once: the first `@coordinator` exception appends a fix ticket
-//! (the run goes back to `Running`), so the second is dropped as stale instead of acting on
-//! a state that no longer exists.
+//! Two final checks would fail on the same cause: the pass stops at the first, one
+//! `@coordinator` exception appends one fix ticket, and the pass after it finds both fixed.
 
 use std::sync::Arc;
 
@@ -48,7 +47,7 @@ fn init_custom_jig_repo(
 }
 
 /// Fails until `src/fix.txt` exists.
-struct NeedsFix(&'static str);
+pub(crate) struct NeedsFix(pub &'static str);
 
 impl ProjectCheck for NeedsFix {
     fn id(&self) -> &str {
@@ -94,7 +93,7 @@ async fn concurrent_final_check_failures_wake_coordinator_once() -> Res<()> {
     );
 
     let snap = h.engine.snapshot(&run).await?;
-    for id in ["gate-a", "gate-b"] {
+    for (id, want) in [("gate-a", vec![false, true]), ("gate-b", vec![true])] {
         let kind = ProofKind::ProjectCheck(id.to_owned());
         let runs: Vec<bool> = snap
             .proofs
@@ -102,17 +101,14 @@ async fn concurrent_final_check_failures_wake_coordinator_once() -> Res<()> {
             .filter(|p| p.kind == kind)
             .map(|p| p.passed)
             .collect();
-        assert_eq!(runs, vec![false, true], "{id} failed once, then passed");
+        assert_eq!(runs, want, "{id}: the pass stops at the first failure");
     }
     let exceptions = h
         .requests_of(RoleId::Coordinator)
         .into_iter()
         .filter(|r| r.prompt.contains("final_check_failed"))
         .count();
-    assert_eq!(
-        exceptions, 1,
-        "the stale second failure never woke @coordinator"
-    );
+    assert_eq!(exceptions, 1, "one failure, one exception");
     let fix = snap.tickets.iter().find(|t| t.id.as_str() == "fix");
     assert!(fix.is_some(), "the first exception appended the fix ticket");
     Ok(())

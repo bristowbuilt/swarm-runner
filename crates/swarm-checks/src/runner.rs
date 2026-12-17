@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use swarm_core::gates::ProofKind;
 use swarm_core::ids::CommitSha;
-use swarm_core::ports::CheckOutcome;
+use swarm_core::ports::{CheckOutcome, CheckStatus};
 use swarm_core::spec::{RedTestEvidence, SpecRecord};
+use swarm_sandbox::SandboxError;
 
 use crate::cache::{BuildJobLimiter, CheckCache, CheckCacheKey};
 use crate::error::CheckError;
@@ -79,12 +80,14 @@ impl CheckRunner {
         ctx: &CheckContext,
         base_sha: Option<&CommitSha>,
     ) -> Result<CheckOutcome, CheckError> {
-        self.run_jigs(ctx, JigMode::Fast, base_sha).await
+        let result = self.run_jigs(ctx, JigMode::Fast, base_sha).await;
+        could_not_start(ctx, ProofKind::FastCheck, result)
     }
 
     /// Jigs in `--mode full`.
     pub async fn run_full_check(&self, ctx: &CheckContext) -> Result<CheckOutcome, CheckError> {
-        self.run_jigs(ctx, JigMode::Full, None).await
+        let result = self.run_jigs(ctx, JigMode::Full, None).await;
+        could_not_start(ctx, ProofKind::FullCheck, result)
     }
 
     /// The registered project check `check_id`.
@@ -93,31 +96,58 @@ impl CheckRunner {
         ctx: &CheckContext,
         check_id: &str,
     ) -> Result<CheckOutcome, CheckError> {
-        let ctx = self.resolve(ctx);
-        self.project_checks
-            .run_check(check_id, &ctx, &self.limiter, &self.cache)
-            .await
+        let resolved = self.resolve(ctx);
+        let result = self
+            .project_checks
+            .run_check(check_id, &resolved, &self.limiter, &self.cache)
+            .await;
+        could_not_start(ctx, ProofKind::ProjectCheck(check_id.to_owned()), result)
     }
 
     /// The mechanical red-test + anti-hollow check of `spec` in `ctx.worktree_path`: runs
     /// `test_command` under one build-job slot and `ctx.sandbox` (never cached: the evidence
-    /// is about this exact checkout).
+    /// is about this exact checkout). Returns the evidence and the run's `RedTest` outcome,
+    /// whose status says whether the evidence counts (see `red_test_evidence`).
     pub async fn verify_red_test(
         &self,
         ctx: &CheckContext,
         spec: &SpecRecord,
         test_command: &[String],
-    ) -> Result<RedTestEvidence, CheckError> {
-        let ctx = self.resolve(ctx);
-        let _slot = self.limiter.acquire().await?;
-        red_test_evidence(
-            &ctx.worktree_path,
-            spec,
-            test_command,
-            &ctx.sandbox,
-            ctx.timeout,
-        )
-        .await
+    ) -> Result<(RedTestEvidence, CheckOutcome), CheckError> {
+        let resolved = self.resolve(ctx);
+        let run = async {
+            let _slot = self.limiter.acquire().await?;
+            red_test_evidence(
+                &resolved.worktree_path,
+                spec,
+                test_command,
+                &resolved.sandbox,
+                resolved.timeout,
+            )
+            .await
+        };
+        let run = match run.await {
+            Ok(run) => run,
+            Err(err) => {
+                let outcome = could_not_start(ctx, ProofKind::RedTest, Err(err))?;
+                let evidence = RedTestEvidence {
+                    compiled: false,
+                    total_tests: 0,
+                    failed_tests: 0,
+                    non_hollow: true,
+                    detail: outcome.summary.clone(),
+                };
+                return Ok((evidence, outcome));
+            }
+        };
+        let outcome = ctx.outcome(
+            ProofKind::RedTest,
+            run.status,
+            run.summary,
+            run.output,
+            run.duration_ms,
+        );
+        Ok((run.evidence, outcome))
     }
 
     /// Locked spec tests: integrity is verified live on every call (never cached), then
@@ -139,6 +169,7 @@ impl CheckRunner {
                 &violation,
             ));
         }
+        let outer = ctx;
         let ctx = self.resolve(ctx);
         let ids: Vec<String> = specs
             .iter()
@@ -165,7 +196,8 @@ impl CheckRunner {
             )
             .await
         };
-        self.cached(&ctx, key, run).await
+        let result = self.cached(&ctx, key, run).await;
+        could_not_start(outer, ProofKind::SpecTests, result)
     }
 
     async fn run_jigs(
@@ -239,4 +271,24 @@ impl CheckRunner {
             Cow::Borrowed(ctx)
         }
     }
+}
+
+/// A check that could not start on this machine (its scratch files, sandbox, git query or
+/// program failed before it ran) is an environment status like one whose process could not
+/// run: the owner fixes the machine and re-runs it. Input errors (an unknown check, an empty
+/// command, a bad path or config) stay errors.
+fn could_not_start(
+    ctx: &CheckContext,
+    kind: ProofKind,
+    result: Result<CheckOutcome, CheckError>,
+) -> Result<CheckOutcome, CheckError> {
+    let status = match &result {
+        Err(CheckError::Sandbox(SandboxError::ExecutableNotFound(_))) => CheckStatus::MissingTool,
+        Err(CheckError::Io(_) | CheckError::Sandbox(_) | CheckError::Git(_)) => {
+            CheckStatus::EnvironmentFailure
+        }
+        _ => return result,
+    };
+    let err = result.err().map(|e| e.to_string()).unwrap_or_default();
+    Ok(ctx.outcome(kind, status, format!("could not start: {err}"), None, 0))
 }

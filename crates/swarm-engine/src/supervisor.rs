@@ -3,11 +3,12 @@
 //! Each turn persists the member row (warm `session_id`, a stable MCP token that only works
 //! while the member's turn runs), runs under a
 //! strict `SandboxPolicy` with a stall watchdog, records usage in `RunStore`, and asks the run
-//! loop (via `TurnUsageRecorded`) whether its output may still be acted on: a turn that ends
-//! after a budget or owner pause is parked and re-dispatched, warm, on resume. Transient and
-//! throttled failures retry on the same model per `RecoveryPolicy`; once retries are spent a
-//! failed turn is an environment fault the scheduler pauses on (`TurnFailed`). A member moves
-//! to another model on its own only with `[models].auto_failover` on.
+//! loop (via `TurnUsageRecorded`) whether its output may still be acted on: a turn that
+//! finishes during a pause is kept (the scheduler holds what it leads to), and a turn does
+//! not start while the run is paused. Transient and throttled failures retry on the same
+//! model per `RecoveryPolicy`; once retries are spent a failed turn is an environment fault
+//! the scheduler pauses on (`TurnFailed`, carrying the step to re-run). A member moves to
+//! another model on its own only with `[models].auto_failover` on.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -16,25 +17,22 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use swarm_core::ids::{MemberName, TicketId};
-use swarm_core::ports::{DomainEvent, TurnOutcome, TurnRequest, TurnStatus, tail};
+use swarm_core::ports::{DomainEvent, TurnRequest, TurnStatus};
+use swarm_core::scheduler::{RunState, SchedulerAction};
 use swarm_core::types::{
-    MemberRecord, MemberState, ModelFamily, RoleId, SandboxPolicy, UsageMetrics, VerifierLens,
+    MemberRecord, MemberState, ModelFamily, RoleId, SandboxPolicy, VerifierLens,
     classify_model_family,
 };
-use swarm_drivers::DriverError;
 use swarm_drivers::mcp::MCP_CONFIG_ENV;
 use swarm_drivers::recovery::{RecoveryDecision, classify_turn_failure};
-use swarm_store::{MemberSessionRow, TurnUsageRow};
-use tokio::sync::oneshot;
+use swarm_store::MemberSessionRow;
 
-use crate::context::{Msg, RunCtx};
+use crate::context::RunCtx;
 use crate::error::EngineError;
 use crate::model_router::{ModelChoice, RouteRequest, route};
 use crate::prompts::{PromptInput, compose_prompt, parse_reply};
-use crate::time::{now_utc, short_uuid};
+use crate::time::short_uuid;
 
-/// Bytes of a turn's final text kept in its record (the tail: the report ends there).
-const TURN_TEXT_BYTES: usize = 32 * 1024;
 /// Board messages (per channel) included in a non-blind prompt.
 const STEERING_TAIL: usize = 5;
 
@@ -51,11 +49,20 @@ pub(crate) struct TurnSpec {
     pub contract: String,
     pub avoid_family: Option<ModelFamily>,
     pub want_family: Option<ModelFamily>,
+    /// The scheduler action this turn belongs to, with the inputs that run exactly this turn
+    /// again: an environment-fault card re-runs it on approval.
+    pub step: SchedulerAction,
 }
 
 impl TurnSpec {
-    pub(crate) fn new(member: MemberName, role: RoleId, workspace: PathBuf) -> Self {
+    pub(crate) fn new(
+        member: MemberName,
+        role: RoleId,
+        workspace: PathBuf,
+        step: SchedulerAction,
+    ) -> Self {
         Self {
+            step,
             member,
             role,
             lens: None,
@@ -80,11 +87,13 @@ impl TurnSpec {
 pub(crate) struct TurnReply {
     pub text: String,
     pub submission: Option<Value>,
+    /// The turn's step record id (`turn-<n>`).
+    pub step: String,
 }
 
 impl RunCtx {
-    /// Runs `spec` to completion. `Ok(None)` means the turn was parked (run paused, stopped or
-    /// cancelled) and its output must not be acted on.
+    /// Runs `spec` to completion. `Ok(None)` means the turn produced nothing to act on: the
+    /// run ended, or the turn failed and was reported to the scheduler (`TurnFailed`).
     pub(crate) async fn run_turn(&self, spec: &TurnSpec) -> Result<Option<TurnReply>, EngineError> {
         let member_lock = self.member_lock(&spec.member);
         let _serialized = member_lock.lock().await;
@@ -93,8 +102,19 @@ impl RunCtx {
         let mut record = self.member_record(spec, &choice).await?;
         let mut attempts: u8 = 0;
         loop {
-            let result = self.attempt(spec, &mut record, &choice).await;
+            if !self.wait_while_paused().await {
+                return Ok(None);
+            }
+            let mut result = self.attempt(spec, &mut record, &choice).await;
             let mcp_submission = self.mcp.end_turn(&spec.member);
+            // The hub accepted the agent's submission: the turn did its work, whatever its
+            // closing prose looks like.
+            if mcp_submission.is_some()
+                && let Ok(outcome) = &mut result
+                && outcome.status == TurnStatus::QuotaExhausted
+            {
+                outcome.status = TurnStatus::Completed;
+            }
             let usage = result.as_ref().map(|o| o.usage.clone()).unwrap_or_default();
             let Some(step) = self.account(spec, &mut record, &result, usage).await? else {
                 return Ok(None);
@@ -104,6 +124,7 @@ impl RunCtx {
                 return Ok(Some(TurnReply {
                     text,
                     submission: mcp_submission,
+                    step,
                 }));
             };
             let decision = match self.shared.opts.recovery.decide(class, attempts) {
@@ -119,9 +140,16 @@ impl RunCtx {
                 }
                 RecoveryDecision::FailOver => {
                     excluded.push(choice.clone());
-                    choice = self.route_turn(spec, &excluded).map_err(|e| {
-                        EngineError::InvalidInput(format!("@{} cannot fail over: {e}", spec.member))
-                    })?;
+                    choice = match self.route_turn(spec, &excluded) {
+                        Ok(next) => next,
+                        // No spare model left: the same environment fault as without
+                        // failover, on the step's card.
+                        Err(err) => {
+                            tracing::info!(member = %spec.member, %err, "no model to fail over to");
+                            self.report_turn_failure(spec, &record, step, &result);
+                            return Ok(None);
+                        }
+                    };
                     record.provider.clone_from(&choice.provider);
                     record.model.clone_from(&choice.model);
                     record.session_id = None;
@@ -316,7 +344,9 @@ impl RunCtx {
     }
 
     /// [`Self::run_turn`] and parse its reply as `T`; a reply that does not parse gets one
-    /// corrective turn that quotes the problem.
+    /// corrective turn that quotes the problem. A second unusable reply did not do the step
+    /// (often a provider notice the driver did not recognise): it goes to the scheduler as a
+    /// failed turn, so the step's card quotes the reply and approving re-runs the step.
     pub(crate) async fn run_turn_parsed<T: DeserializeOwned>(
         &self,
         spec: &TurnSpec,
@@ -337,89 +367,28 @@ impl RunCtx {
         let Some(reply) = self.run_turn(&retry).await? else {
             return Ok(None);
         };
-        parse_reply(reply.submission.as_ref(), &reply.text).map(Some)
+        match parse_reply(reply.submission.as_ref(), &reply.text) {
+            Ok(parsed) => Ok(Some(parsed)),
+            Err(err) => {
+                let record = self.store.get_member(&spec.member).await?;
+                let model = record.map_or_else(String::new, |r| {
+                    format!("{}/{}", r.record.provider, r.record.model)
+                });
+                let reason = format!("the reply did not follow the reply contract: {err}");
+                self.report_failed_reply(spec, model, reply.step, &reason, &reply.text);
+                Ok(None)
+            }
+        }
     }
 
-    /// Records the attempt and asks the loop whether to act on it: its step id (`turn-N`), or
-    /// `None` when parked.
-    async fn account(
-        &self,
-        spec: &TurnSpec,
-        record: &mut MemberRecord,
-        result: &Result<TurnOutcome, DriverError>,
-        usage: UsageMetrics,
-    ) -> Result<Option<String>, EngineError> {
-        let previous_session_id = record.session_id.clone();
-        record.turns_used = record.turns_used.saturating_add(1);
-        record.state = MemberState::Waiting;
-        if let Ok(outcome) = result
-            && outcome.session_id.is_some()
-        {
-            record.session_id.clone_from(&outcome.session_id);
+    /// Waits while the run is paused (a turn never starts during a pause); `false` once the
+    /// run has ended.
+    async fn wait_while_paused(&self) -> bool {
+        let mut state = self.state.subscribe();
+        match state.wait_for(|s| *s != RunState::Paused).await.map(|s| *s) {
+            Ok(s) => !s.is_terminal(),
+            Err(_closed) => false,
         }
-        let existing = self.store.get_member(&spec.member).await?;
-        let prev_cost = existing.as_ref().map_or(0.0, |r| r.session_cost_usd);
-        let token = existing.map_or_else(|| short_uuid(32), |r| r.auth_token);
-        let turn_cost = usage
-            .cost_usd
-            .filter(|c| c.is_finite() && *c > 0.0)
-            .unwrap_or(0.0);
-        let session_cost_usd = if record.session_id.is_none() {
-            0.0
-        } else if record.session_id == previous_session_id {
-            prev_cost + turn_cost
-        } else {
-            turn_cost
-        };
-        let row = MemberSessionRow {
-            record: record.clone(),
-            auth_token: token,
-            session_cost_usd,
-        };
-        self.store.upsert_member(&row).await?;
-        let (outcome, text) = match result {
-            Ok(o) => (o.status.clone(), tail(&o.final_text, TURN_TEXT_BYTES)),
-            Err(e) => (TurnStatus::Failed(e.to_string()), ""),
-        };
-        let row_id = self
-            .store
-            .record_turn_usage(&TurnUsageRow {
-                member: spec.member.clone(),
-                role: Some(spec.role),
-                ticket_id: spec.ticket_id.clone(),
-                provider: record.provider.clone(),
-                model: record.model.clone(),
-                usage: usage.clone(),
-                outcome,
-                final_text: text.to_owned(),
-                created_at_utc: now_utc(),
-            })
-            .await?;
-        for event in [
-            DomainEvent::MemberUpdated {
-                run_id: self.run_id.clone(),
-                member: record.clone(),
-            },
-            DomainEvent::UsageRecorded {
-                run_id: self.run_id.clone(),
-                member: spec.member.clone(),
-                usage: usage.clone(),
-            },
-        ] {
-            self.emit(event).await;
-        }
-        let (reply, verdict) = oneshot::channel();
-        let msg = Msg::TurnDone {
-            member: spec.member.clone(),
-            usage,
-            turns: record.turns_used,
-            reply,
-        };
-        if self.tx.send(msg).is_err() {
-            return Ok(None);
-        }
-        let acted_on = verdict.await.unwrap_or(false);
-        Ok(acted_on.then(|| format!("turn-{row_id}")))
     }
 
     /// The model family a member last ran on (for cross-family review).

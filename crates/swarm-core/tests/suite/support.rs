@@ -151,6 +151,7 @@ pub(crate) fn lock_spec(snap: &mut RunSnapshot, ticket_id: &str, spec_id: &str) 
             ticket_id: tid(ticket_id)?,
             spec_id: SpecId::parse(spec_id)?,
             evidence: red_ok(),
+            check: None,
         },
     )?;
     adv(
@@ -246,6 +247,7 @@ pub(crate) fn merge_with(
             ticket_id: tid(ticket_id)?,
             merged_sha: sha(seed)?,
             run_root,
+            check: None,
         },
     )
 }
@@ -426,7 +428,8 @@ pub(crate) fn no_coordinator_wake(actions: &[SchedulerAction]) -> bool {
     !actions.iter().any(|a| {
         matches!(
             a,
-            SchedulerAction::WakeCoordinatorKickoff | SchedulerAction::WakeCoordinatorException(_)
+            SchedulerAction::WakeCoordinatorKickoff { .. }
+                | SchedulerAction::WakeCoordinatorException(_)
         )
     })
 }

@@ -22,6 +22,7 @@ fn review_rejections_and_merge_conflicts_bounce_then_escalate() -> R {
         SchedulerEvent::MergeConflict {
             ticket_id: tid("t1")?,
             detail: "conflict in src/x.rs".to_owned(),
+            check: None,
         },
     )?;
     assert_eq!(snap.tickets[0].state, TicketState::Building);

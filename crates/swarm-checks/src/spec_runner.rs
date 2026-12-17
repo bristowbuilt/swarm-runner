@@ -17,7 +17,7 @@ use swarm_core::spec::{RedTestEvidence, SpecRecord, check_non_hollow_test_source
 use swarm_core::types::SandboxPolicy;
 
 use crate::error::CheckError;
-use crate::exec::{ExecResult, Exit, excerpt, run_process};
+use crate::exec::{ExecResult, Exit, command_status, excerpt, run_process};
 use crate::test_counts::{has_build_error, parse_test_counts};
 
 /// Reads every `spec.test_paths` file from `worktree` (each must exist and stay inside it),
@@ -26,13 +26,17 @@ use crate::test_counts::{has_build_error, parse_test_counts};
 ///
 /// A valid red test (see [`RedTestEvidence::is_valid_red_test`]) compiled, ran at least one
 /// test, had at least one failure, and every spec file is non-hollow.
+///
+/// The run's status says whether the evidence means anything: `Passed` for a valid red test,
+/// `Failed` for an invalid one (the spec's fault), and an environment status when the test
+/// command could not run cleanly (not installed, spawn error, signal, timeout).
 pub(crate) async fn red_test_evidence(
     worktree: &Path,
     spec: &SpecRecord,
     test_command: &[String],
     sandbox: &SandboxPolicy,
     timeout: Duration,
-) -> Result<RedTestEvidence, CheckError> {
+) -> Result<RedTestRun, CheckError> {
     let mut hollow = Vec::new();
     for rel in &spec.test_paths {
         let source = read_contained(worktree, rel).await?;
@@ -41,19 +45,15 @@ pub(crate) async fn red_test_evidence(
         }
     }
     let res = run_test_command(worktree, test_command, sandbox, timeout).await?;
-    if let Exit::Error(msg) = &res.exit {
-        return Err(CheckError::InvalidInput(format!(
-            "test command could not run: {msg}"
-        )));
-    }
+    let ran_cleanly = matches!(res.exit, Exit::Code(_));
     let (compiled, total_tests, failed_tests) = match res.exit {
-        Exit::TimedOut | Exit::Signal => (false, 0, 0),
-        _ => {
+        Exit::Code(_) => {
             let counts = parse_test_counts(&res.output);
             let compiled = counts.is_some() && !has_build_error(&res.output);
             let counts = counts.unwrap_or_default();
             (compiled, counts.total, counts.failed)
         }
+        _ => (false, 0, 0),
     };
     let mut detail = format!(
         "{} ({total_tests} tests, {failed_tests} failed, compiled: {compiled})",
@@ -63,17 +63,42 @@ pub(crate) async fn red_test_evidence(
         detail.push_str("; hollow: ");
         detail.push_str(&hollow.join("; "));
     }
-    if let Some(tail) = excerpt(&res.output) {
+    let summary = format!("red test {detail}");
+    let output = excerpt(&res.output);
+    if let Some(tail) = &output {
         detail.push('\n');
-        detail.push_str(&tail);
+        detail.push_str(tail);
     }
-    Ok(RedTestEvidence {
+    let evidence = RedTestEvidence {
         compiled,
         total_tests,
         failed_tests,
         non_hollow: hollow.is_empty(),
         detail,
+    };
+    let status = if !ran_cleanly {
+        command_status(&res.exit)
+    } else if evidence.is_valid_red_test() {
+        CheckStatus::Passed
+    } else {
+        CheckStatus::Failed
+    };
+    Ok(RedTestRun {
+        evidence,
+        status,
+        summary,
+        output,
+        duration_ms: res.duration_ms,
     })
+}
+
+/// One red-test run: the evidence and the run's own step record parts.
+pub(crate) struct RedTestRun {
+    pub(crate) evidence: RedTestEvidence,
+    pub(crate) status: CheckStatus,
+    pub(crate) summary: String,
+    pub(crate) output: Option<String>,
+    pub(crate) duration_ms: u64,
 }
 
 /// `Err(description)` when any `Locked` spec's files no longer match their locked hashes.
@@ -128,11 +153,7 @@ pub(crate) async fn run_spec_command(
     timeout: Duration,
 ) -> Result<CheckOutcome, CheckError> {
     let res = run_test_command(worktree, test_command, sandbox, timeout).await?;
-    let mut status = match res.exit {
-        Exit::Code(0) => CheckStatus::Passed,
-        Exit::Code(_) => CheckStatus::Failed,
-        Exit::Signal | Exit::TimedOut | Exit::Error(_) => CheckStatus::EnvironmentFailure,
-    };
+    let mut status = command_status(&res.exit);
     let parsed = parse_test_counts(&res.output);
     let ran = parsed.map_or(0, |c| usize::try_from(c.total).unwrap_or(usize::MAX));
     let counts = parsed
@@ -176,7 +197,7 @@ fn exit_word(exit: &Exit) -> String {
         Exit::Code(code) => format!("failed (exit {code})"),
         Exit::Signal => "killed by signal".to_owned(),
         Exit::TimedOut => "timed out".to_owned(),
-        Exit::Error(msg) => format!("could not run: {msg}"),
+        Exit::NotFound(msg) | Exit::Error(msg) => format!("could not run: {msg}"),
     }
 }
 

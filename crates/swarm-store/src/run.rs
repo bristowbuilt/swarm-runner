@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use swarm_core::council::CouncilRound;
+use swarm_core::gates::ProofRecord;
 use swarm_core::scheduler::RunSnapshot;
 
 use crate::db::{DEFAULT_READ_POOL_SIZE, Db};
@@ -44,6 +45,26 @@ impl RunStore {
     /// Loads the snapshot from one consistent WAL read; `None` before the first save.
     pub async fn load_snapshot(&self) -> Result<Option<RunSnapshot>, StoreError> {
         self.db.read(run_snapshot::load).await
+    }
+
+    /// Every proof in order with its row id (step `proof-<id>`); without `with_output`
+    /// the outputs are never read.
+    pub async fn list_proofs(
+        &self,
+        with_output: bool,
+    ) -> Result<Vec<(i64, ProofRecord)>, StoreError> {
+        self.db
+            .read(move |conn| run_snapshot::list_proofs(conn, with_output, None))
+            .await
+    }
+
+    /// One proof's full record (`proof-<id>`), output included.
+    pub async fn get_proof(&self, id: i64) -> Result<Option<ProofRecord>, StoreError> {
+        let rows = self
+            .db
+            .read(move |conn| run_snapshot::list_proofs(conn, true, Some(id)))
+            .await?;
+        Ok(rows.into_iter().next().map(|(_, proof)| proof))
     }
 
     /// Every council round ever saved (active and superseded), oldest first.

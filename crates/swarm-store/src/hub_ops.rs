@@ -10,7 +10,7 @@ use crate::hub::{HubStore, expect_one};
 use crate::models::{HubDecisionEntry, PrBabysitterRecord};
 
 const CARD_COLS: &str = "run_id, id, kind, gate_id, code_tree_oid, title, body, options_json, \
-    status, resolution_choice, resolution_note, created_at, resolved_at";
+    status, resolution_choice, resolution_note, created_at, resolved_at, reruns_json";
 const PR_COLS: &str = "id, repo_id, run_id, pr_number, head_sha, base_branch, state, \
     fix_rounds_used, max_fix_rounds, last_error, updated_at";
 
@@ -27,13 +27,14 @@ impl HubStore {
                 conn.execute(
                     &format!(
                         "INSERT INTO decision_cards ({CARD_COLS}) VALUES \
-                         (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL) \
+                         (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, ?13) \
                          ON CONFLICT(run_id, id) DO UPDATE SET kind = excluded.kind, \
                          gate_id = excluded.gate_id, code_tree_oid = excluded.code_tree_oid, \
                          title = excluded.title, body = excluded.body, \
                          options_json = excluded.options_json, status = excluded.status, \
                          resolution_choice = excluded.resolution_choice, \
-                         resolution_note = excluded.resolution_note"
+                         resolution_note = excluded.resolution_note, \
+                         reruns_json = excluded.reruns_json"
                     ),
                     params![
                         card.run_id.as_str(),
@@ -50,6 +51,7 @@ impl HubStore {
                         card.resolution_choice,
                         card.resolution_note,
                         created,
+                        json(&card.reruns)?,
                     ],
                 )?;
                 Ok(())
@@ -221,6 +223,7 @@ fn card_from_row(row: &Row<'_>) -> Result<HubDecisionEntry, StoreError> {
             status: c.en("status")?,
             resolution_choice: c.opt_text("resolution_choice")?,
             resolution_note: c.opt_text("resolution_note")?,
+            reruns: c.json("reruns_json")?,
         },
         created_at_utc: c.text("created_at")?,
         resolved_at_utc: c.opt_text("resolved_at")?,

@@ -6,6 +6,7 @@ mod decisions;
 mod final_verification;
 mod gates;
 mod paths_config;
+mod pause_rules;
 mod respec;
 mod scheduler_flows;
 mod support;

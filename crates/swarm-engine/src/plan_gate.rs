@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 
 use swarm_core::config::PlanningConfig;
 use swarm_core::ids::MemberName;
+use swarm_core::scheduler::SchedulerAction;
 use swarm_core::ticket::{Ticket, TicketDag};
 use swarm_core::types::{RoleId, VerifierLens};
 
@@ -62,10 +63,11 @@ pub(crate) fn validate_proposed_tickets(
 pub(crate) async fn review_plan(
     ctx: &RunCtx,
     tickets: &[Ticket],
+    step: SchedulerAction,
 ) -> Result<Option<PlanReviewReply>, EngineError> {
     let member = MemberName::parse("plan-review")?;
     let worktree = ctx.workspaces.run_root_path().to_path_buf();
-    let mut turn = TurnSpec::new(member, RoleId::Verifier, worktree);
+    let mut turn = TurnSpec::new(member, RoleId::Verifier, worktree, step);
     turn.lens = Some(VerifierLens::PlanReview);
     if ctx.snap().healthy_families.len() >= 2 {
         turn.avoid_family = ctx.member_family(&MemberName::coordinator()).await?;

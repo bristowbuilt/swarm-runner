@@ -30,7 +30,7 @@ if grep -rq '^<<<<<<<' src 2>/dev/null; then echo 'conflict markers'; exit 1; fi
 exit 0\n";
 
 /// Runs every `tests/*.sh` and prints TAP.
-const TEST_CMD: &str = "n=0; for f in tests/*.sh; do [ -f \"$f\" ] && n=$((n+1)); done; \
+pub(crate) const TEST_CMD: &str = "n=0; for f in tests/*.sh; do [ -f \"$f\" ] && n=$((n+1)); done; \
 echo \"1..$n\"; i=0; rc=0; for f in tests/*.sh; do [ -f \"$f\" ] || continue; i=$((i+1)); \
 if sh \"$f\" >/dev/null 2>&1; then echo \"ok $i\"; else echo \"not ok $i\"; rc=1; fi; done; exit $rc";
 
@@ -138,7 +138,25 @@ impl Harness {
     pub(crate) async fn with_checks(
         two_families: bool,
         script: Script,
+        checks: ProjectCheckRegistry,
+    ) -> Res<Self> {
+        let bench = script.bench_on_base;
+        let handler = move |req: &TurnRequest| respond(req, &script);
+        let h = Self::with_handler(two_families, checks, handler, |_| {}).await?;
+        if bench {
+            write(&h.repo, ".swarm/bench/check", "#!/bin/sh\nexit 0\n")?;
+            commit_all(&h.repo, "bench")?;
+        }
+        Ok(h)
+    }
+
+    /// As [`Self::with_checks`], with every turn answered by `handler` (which may wrap
+    /// [`respond`]) and `tweak` applied to the engine options.
+    pub(crate) async fn with_handler(
+        two_families: bool,
         mut checks: ProjectCheckRegistry,
+        handler: impl Fn(&TurnRequest) -> Result<TurnOutcome, DriverError> + Send + Sync + 'static,
+        tweak: impl FnOnce(&mut EngineOptions),
     ) -> Res<Self> {
         if checks.get("formal").is_none() {
             checks.register(Arc::new(FormalCheck::default()))?;
@@ -159,9 +177,6 @@ impl Harness {
         write(&repo, ".swarm/jigs/sh/check", JIG)?;
         write(&repo, ".swarm/formal/check", "#!/bin/sh\nexit 0\n")?;
         write(&repo, "src/base.txt", "base\n")?;
-        if script.bench_on_base {
-            write(&repo, ".swarm/bench/check", "#!/bin/sh\nexit 0\n")?;
-        }
         commit_all(&repo, "initial")?;
         let config = home.join("owner-config.toml");
         write(
@@ -173,10 +188,10 @@ impl Harness {
                 ONE_FAMILY
             },
         )?;
-        let mock = Arc::new(MockDriverExecutor::with_handler(move |req| {
-            respond(req, &script)
-        }));
-        let engine = open_engine_with(&home, &config, Arc::clone(&mock), checks).await?;
+        let mock = Arc::new(MockDriverExecutor::with_handler(handler));
+        let mut opts = engine_options(&home, &config);
+        tweak(&mut opts);
+        let engine = EngineManager::open(opts, Arc::clone(&mock) as _, checks).await?;
         let repo_entry = engine.register_repo(&repo, None).await?;
         Ok(Self {
             _tmp: tmp,
@@ -223,7 +238,8 @@ pub(crate) async fn open_engine(
     config: &Path,
     mock: Arc<MockDriverExecutor>,
 ) -> Res<EngineManager> {
-    open_engine_with(home, config, mock, ProjectCheckRegistry::new()).await
+    let opts = engine_options(home, config);
+    Ok(EngineManager::open(opts, mock, ProjectCheckRegistry::new()).await?)
 }
 
 /// The options `open_engine` uses.
@@ -241,16 +257,6 @@ pub(crate) fn engine_options(home: &Path, config: &Path) -> EngineOptions {
     opts.spec_test_command = Some(vec!["sh".to_owned(), "-c".to_owned(), TEST_CMD.to_owned()]);
     opts.mcp_bridge_command = Some(vec!["/bin/false".to_owned()]);
     opts
-}
-
-async fn open_engine_with(
-    home: &Path,
-    config: &Path,
-    mock: Arc<MockDriverExecutor>,
-    checks: ProjectCheckRegistry,
-) -> Res<EngineManager> {
-    let opts = engine_options(home, config);
-    Ok(EngineManager::open(opts, mock, checks).await?)
 }
 
 fn usage(cost: f64) -> UsageMetrics {

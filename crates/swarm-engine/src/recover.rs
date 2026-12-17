@@ -14,7 +14,7 @@ pub(crate) fn pending_actions(snapshot: &RunSnapshot) -> Vec<SchedulerAction> {
     match snapshot.state {
         // A Tweak run never plans: the run loop relaunches its pre-split ticket instead.
         RunState::Planning if snapshot.tickets.is_empty() && snapshot.rigour != Rigour::Tweak => {
-            vec![SchedulerAction::WakeCoordinatorKickoff]
+            vec![SchedulerAction::kickoff()]
         }
         RunState::Running => snapshot
             .tickets
@@ -168,6 +168,7 @@ fn council_action(snapshot: &RunSnapshot) -> Option<SchedulerAction> {
                 })
                 .map(|f| f.id)
                 .collect(),
+            head: None,
         }),
         CouncilStatus::Passed | CouncilStatus::Escalated => None,
     }

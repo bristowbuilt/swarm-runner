@@ -150,9 +150,10 @@ async fn red_test_fix_merge_and_run_root_checks_under_an_enforced_sandbox() -> T
         Arc::new(CheckCache::new()),
     );
     let cargo = ["cargo", "test", "--offline", "--color", "never"].map(str::to_owned);
-    let evidence = runner
+    let (evidence, run) = runner
         .verify_red_test(&ctx(&repo, &wt, &base, &red).await?, &spec, &cargo)
         .await?;
+    assert_eq!(run.status, CheckStatus::Passed, "{}", run.summary);
     assert!(evidence.is_valid_red_test(), "{evidence:?}");
     let total_tests = evidence.total_tests;
     spec.record_red_test(evidence)?;

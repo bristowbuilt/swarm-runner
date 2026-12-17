@@ -156,37 +156,55 @@ impl AppService {
         })
     }
 
+    /// Every step record of a run (without bulky text), or one in full by its id
+    /// (`proof-<n>` or `turn-<n>`, as decision cards name them).
     pub async fn inspect_steps(
         &self,
         run_id: &RunId,
         step_id: Option<&str>,
     ) -> Result<StepsResponse, AppError> {
-        let proofs = self.engine.snapshot(run_id).await?.proofs;
-        let turns = self
-            .engine
-            .list_turn_usage(run_id, step_id.is_some())
-            .await?;
-        let proofs = (1..).zip(proofs).map(|(n, proof)| StepRecord::Proof {
-            id: format!("proof-{n}"),
-            proof,
-        });
-        let turns = (1..).zip(turns).map(|(n, turn)| StepRecord::Turn {
-            id: format!("turn-{n}"),
-            turn,
-        });
-        let mut steps: Vec<StepRecord> = proofs.chain(turns).collect();
-        steps.sort_by(|a, b| a.created_at_utc().cmp(b.created_at_utc()));
+        let engine = &self.engine;
         let Some(want) = step_id else {
-            let steps = steps.into_iter().map(StepRecord::brief).collect();
+            let proofs = engine.list_proofs(run_id, false).await?;
+            let turns = engine.list_turn_usage(run_id, false).await?;
+            let proofs = proofs.into_iter().map(|(n, proof)| StepRecord::Proof {
+                id: format!("proof-{n}"),
+                proof,
+            });
+            let turns = turns.into_iter().map(|turn| StepRecord::Turn {
+                id: format!("turn-{}", turn.id),
+                turn,
+            });
+            let mut steps: Vec<StepRecord> = proofs.chain(turns).map(StepRecord::brief).collect();
+            steps.sort_by(|a, b| a.created_at_utc().cmp(b.created_at_utc()));
             return Ok(StepsResponse { steps });
         };
-        steps.retain(|s| s.id() == want);
-        if steps.is_empty() {
-            return Err(AppError::NotFound(format!(
-                "step '{want}' of run '{run_id}'"
-            )));
-        }
-        Ok(StepsResponse { steps })
+        let id = |prefix: &str| {
+            want.strip_prefix(prefix)
+                .and_then(|n| n.parse::<i64>().ok())
+        };
+        let step = if let Some(n) = id("proof-") {
+            engine
+                .get_proof(run_id, n)
+                .await?
+                .map(|proof| StepRecord::Proof {
+                    id: want.to_owned(),
+                    proof,
+                })
+        } else if let Some(n) = id("turn-") {
+            engine
+                .get_turn_usage(run_id, n)
+                .await?
+                .map(|turn| StepRecord::Turn {
+                    id: want.to_owned(),
+                    turn,
+                })
+        } else {
+            None
+        };
+        let step =
+            step.ok_or_else(|| AppError::NotFound(format!("step '{want}' of run '{run_id}'")))?;
+        Ok(StepsResponse { steps: vec![step] })
     }
 
     pub async fn pause_run(&self, run_id: &RunId) -> Result<OkResponse, AppError> {

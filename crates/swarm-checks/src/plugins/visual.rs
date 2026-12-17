@@ -11,7 +11,7 @@ use swarm_git::tree::read_file_at_commit;
 use swarm_sandbox::platform::{is_executable_file, resolve_executable};
 
 use crate::error::CheckError;
-use crate::exec::{Exit, ScratchDir, describe, excerpt, run_process};
+use crate::exec::{Exit, ScratchDir, command_status, describe, excerpt, run_process};
 use crate::jigs::VISUAL_QA_SCRIPT;
 use crate::project_check::{BoxFuture, CheckContext, ProjectCheck};
 
@@ -96,10 +96,10 @@ impl VisualQaCheck {
                 CheckStatus::Failed,
                 describe(CheckStatus::Failed, &res.exit),
             ),
-            other => (
-                CheckStatus::EnvironmentFailure,
-                describe(CheckStatus::EnvironmentFailure, other),
-            ),
+            other => {
+                let status = command_status(other);
+                (status, describe(status, other))
+            }
         };
         Ok(outcome(
             status,

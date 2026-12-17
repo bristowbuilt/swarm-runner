@@ -1,0 +1,212 @@
+//! One rule for work during a pause, and the environment-fault card's re-run record.
+
+use swarm_core::gates::{DecisionStatus, ProofKind, ProofRecord};
+use swarm_core::ids::SpecId;
+use swarm_core::ports::{CheckStatus, TurnStatus};
+use swarm_core::scheduler::{
+    CoordinatorException, PauseReason, RunSnapshot, RunState, SchedulerAction, SchedulerEvent,
+};
+use swarm_core::spec::SpecState;
+use swarm_core::ticket::TicketState;
+use swarm_core::types::Rigour;
+
+use crate::support::{
+    R, SPEC_AUTHOR, TS, adv, commit, fast_check, launch, member, opened_card, red_ok, resolve, sha,
+    signoff, snapshot, test_path, ticket, tid, tree, two_families,
+};
+
+fn missing_tool_proof(ticket: Option<&str>, kind: ProofKind, seed: char) -> R<ProofRecord> {
+    Ok(ProofRecord {
+        ticket_id: ticket.map(tid).transpose()?,
+        kind,
+        commit_sha: sha(seed)?,
+        code_tree_oid: tree(seed)?,
+        actor: member("broker")?,
+        passed: false,
+        status: CheckStatus::MissingTool,
+        summary: "`cargo` not found".to_owned(),
+        output: None,
+        duration_ms: 0,
+        created_at_utc: TS.to_owned(),
+    })
+}
+
+fn pending_reruns(snap: &RunSnapshot) -> Vec<SchedulerAction> {
+    snap.decisions
+        .iter()
+        .filter(|c| c.status == DecisionStatus::Pending)
+        .flat_map(|c| c.reruns.iter().map(|r| r.action.clone()))
+        .collect()
+}
+
+#[test]
+fn two_checks_failing_on_one_cause_share_one_card_and_both_rerun() -> R {
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
+    let tickets = vec![
+        ticket("t1", &["src/a.rs"], &[])?,
+        ticket("t2", &["src/b.rs"], &[])?,
+    ];
+    launch(&mut snap, tickets)?;
+    commit(&mut snap, "t1", '1')?;
+    commit(&mut snap, "t2", '2')?;
+    let card = opened_card(&fast_check(&mut snap, "t1", '1', CheckStatus::MissingTool)?)?;
+    // The second fault arrives during the pause: it joins the open card.
+    assert_eq!(
+        fast_check(&mut snap, "t2", '2', CheckStatus::MissingTool)?,
+        vec![]
+    );
+    assert_eq!(snap.decisions.len(), 1);
+    assert!(snap.decisions[0].body.contains("fast_check:t2"));
+    let approved = resolve(&mut snap, &card, DecisionStatus::Approved, None)?;
+    assert_eq!(
+        approved,
+        vec![
+            SchedulerAction::ResumeRun,
+            SchedulerAction::RunFastCheck {
+                ticket_id: tid("t1")?,
+                commit_sha: sha('1')?
+            },
+            SchedulerAction::RunFastCheck {
+                ticket_id: tid("t2")?,
+                commit_sha: sha('2')?
+            },
+        ]
+    );
+    assert_eq!(snap.state, RunState::Running);
+    Ok(())
+}
+
+#[test]
+fn results_that_arrive_during_a_pause_are_kept_and_their_work_waits() -> R {
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
+    let tickets = vec![
+        ticket("t1", &["src/a.rs"], &[])?,
+        ticket("t2", &["src/b.rs"], &[])?,
+    ];
+    launch(&mut snap, tickets)?;
+    commit(&mut snap, "t1", '1')?;
+    commit(&mut snap, "t2", '2')?;
+    let card = opened_card(&fast_check(&mut snap, "t1", '1', CheckStatus::MissingTool)?)?;
+    assert_eq!(
+        fast_check(&mut snap, "t2", '2', CheckStatus::Passed)?,
+        vec![]
+    );
+    assert_eq!(snap.tickets[1].state, TicketState::DiffReview);
+    // The held work survives a save and reload (it is part of the snapshot).
+    let mut snap: RunSnapshot = serde_json::from_str(&serde_json::to_string(&snap)?)?;
+    let approved = resolve(&mut snap, &card, DecisionStatus::Approved, None)?;
+    assert!(matches!(
+        approved.as_slice(),
+        [
+            SchedulerAction::ResumeRun,
+            SchedulerAction::DispatchVerifier { .. },
+            SchedulerAction::RunFastCheck { .. }
+        ]
+    ));
+    assert_eq!(snap.held, Vec::new());
+    Ok(())
+}
+
+#[test]
+fn a_missing_tool_at_merge_keeps_the_queue_place_sign_off_and_revision_count() -> R {
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    commit(&mut snap, "t1", '1')?;
+    fast_check(&mut snap, "t1", '1', CheckStatus::Passed)?;
+    signoff(&mut snap, "t1", '1', true)?;
+    let proofs = snap.proofs.len();
+    let paused = adv(
+        &mut snap,
+        SchedulerEvent::MergeConflict {
+            ticket_id: tid("t1")?,
+            detail: "speculative fast check could not run".to_owned(),
+            check: Some(missing_tool_proof(Some("t1"), ProofKind::FastCheck, '9')?),
+        },
+    )?;
+    opened_card(&paused)?;
+    assert_eq!(snap.pause_reason, Some(PauseReason::EnvironmentFault));
+    assert_eq!(snap.tickets[0].state, TicketState::MergeQueued);
+    assert_eq!(snap.tickets[0].revision_count, 0);
+    assert_eq!(snap.proofs.len(), proofs + 1);
+    assert!(
+        snap.proofs
+            .iter()
+            .any(|p| p.kind == ProofKind::DiffSignoff && p.passed)
+    );
+    assert_eq!(
+        pending_reruns(&snap),
+        vec![SchedulerAction::EnqueueMerge {
+            ticket_id: tid("t1")?,
+            commit_sha: sha('1')?
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_red_test_that_could_not_run_pauses_with_the_draft_kept() -> R {
+    let mut snap = snapshot(Rigour::Formal, &two_families(), &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    let path = test_path("t1");
+    adv(
+        &mut snap,
+        SchedulerEvent::SpecSubmitted {
+            ticket_id: tid("t1")?,
+            spec_id: SpecId::parse("spec-1")?,
+            author: member(SPEC_AUTHOR)?,
+            commit_sha: sha('5')?,
+            test_paths: vec![path.clone()],
+            non_goals: vec![],
+        },
+    )?;
+    let paused = adv(
+        &mut snap,
+        SchedulerEvent::RedTestEvaluated {
+            ticket_id: tid("t1")?,
+            spec_id: SpecId::parse("spec-1")?,
+            evidence: red_ok(),
+            check: Some(missing_tool_proof(Some("t1"), ProofKind::RedTest, '5')?),
+        },
+    )?;
+    let card = opened_card(&paused)?;
+    assert_eq!(snap.specs[0].state, SpecState::Draft);
+    assert_eq!(snap.tickets[0].revision_count, 0);
+    let rerun = SchedulerAction::RunRedTestCheck {
+        ticket_id: tid("t1")?,
+        spec_id: SpecId::parse("spec-1")?,
+        commit_sha: sha('5')?,
+        test_paths: vec![path],
+    };
+    assert_eq!(
+        resolve(&mut snap, &card, DecisionStatus::Approved, None)?,
+        vec![SchedulerAction::ResumeRun, rerun]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_failed_coordinator_turn_reruns_its_own_exception() -> R {
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    let exc = CoordinatorException::MergeConflictEscalated {
+        ticket_id: tid("t1")?,
+        detail: "conflict".to_owned(),
+    };
+    let failed = SchedulerEvent::TurnFailed {
+        member: member("coordinator")?,
+        step: "turn-7".to_owned(),
+        model: "anthropic/claude".to_owned(),
+        status: TurnStatus::QuotaExhausted,
+        error: "usage limit reached".to_owned(),
+        rerun: SchedulerAction::WakeCoordinatorException(exc.clone()),
+    };
+    let card = opened_card(&adv(&mut snap, failed)?)?;
+    assert_eq!(
+        resolve(&mut snap, &card, DecisionStatus::Approved, None)?,
+        vec![
+            SchedulerAction::ResumeRun,
+            SchedulerAction::WakeCoordinatorException(exc)
+        ]
+    );
+    Ok(())
+}

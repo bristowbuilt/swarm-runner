@@ -363,16 +363,18 @@ fn relevant_run(repo: &RepoRunSummary, state: AttentionState) -> Option<String> 
     }
 }
 
+/// `question`: what a decision card asks (its title), when known.
 fn notification(
     kind: NotificationKind,
     repo_id: &str,
     repo_name: &str,
     run_id: Option<String>,
+    question: Option<&str>,
 ) -> DesktopNotification {
     let (title, body) = match kind {
         NotificationKind::NeedsDecision => (
             format!("{repo_name} needs a decision"),
-            "A run is waiting for your decision.",
+            question.unwrap_or("A run is waiting for your decision."),
         ),
         NotificationKind::Paused => (format!("{repo_name} is paused"), "Resume it when ready."),
         NotificationKind::Completed => (
@@ -443,7 +445,13 @@ impl NotificationTracker {
                 None => kind == NotificationKind::NeedsDecision,
             };
             if changed {
-                out.push(notification(kind, &repo.repo_id, &repo.repo_name, now.1));
+                out.push(notification(
+                    kind,
+                    &repo.repo_id,
+                    &repo.repo_name,
+                    now.1,
+                    None,
+                ));
             }
         }
         out
@@ -451,8 +459,12 @@ impl NotificationTracker {
 
     /// Ingests one live domain event (runs not yet seen in a snapshot are ignored).
     pub fn ingest_event(&mut self, event: &DomainEvent) -> Option<DesktopNotification> {
+        let mut question = None;
         let (run_id, state) = match event {
-            DomainEvent::DecisionOpened { run_id, .. } => (run_id, AttentionState::NeedsDecision),
+            DomainEvent::DecisionOpened { run_id, title, .. } => {
+                question = Some(title.trim()).filter(|t| !t.is_empty());
+                (run_id, AttentionState::NeedsDecision)
+            }
             DomainEvent::RunStateChanged {
                 run_id,
                 state: RunState::Paused,
@@ -471,6 +483,7 @@ impl NotificationTracker {
             &repo_id,
             &repo_name,
             Some(run),
+            question,
         ))
     }
 }

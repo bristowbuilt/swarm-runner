@@ -52,6 +52,7 @@ fn lock_v2_spec(snap: &mut RunSnapshot, path: &str) -> R {
             ticket_id: tid("t1")?,
             spec_id: spec_id.clone(),
             evidence: red_ok(),
+            check: None,
         },
     )?;
     adv(

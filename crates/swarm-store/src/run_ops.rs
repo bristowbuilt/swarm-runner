@@ -185,8 +185,18 @@ impl RunStore {
                 } else {
                     USAGE_COLS.replace("final_text", "'' AS final_text")
                 };
-                let sql = format!("SELECT {cols} FROM turn_usage ORDER BY id");
+                let sql = format!("SELECT id, {cols} FROM turn_usage ORDER BY id");
                 query_all(conn, &sql, [], usage_from_row)
+            })
+            .await
+    }
+
+    /// One turn's full row (`turn-<id>`), final text included.
+    pub async fn get_turn_usage(&self, id: i64) -> Result<Option<TurnUsageRow>, StoreError> {
+        self.db
+            .read(move |conn| {
+                let sql = format!("SELECT id, {USAGE_COLS} FROM turn_usage WHERE id = ?1");
+                query_opt(conn, &sql, [id], usage_from_row)
             })
             .await
     }
@@ -327,6 +337,7 @@ fn member_from_row(row: &Row<'_>) -> Result<MemberSessionRow, StoreError> {
 fn usage_from_row(row: &Row<'_>) -> Result<TurnUsageRow, StoreError> {
     let c = Cols::new(row, "turn_usage");
     Ok(TurnUsageRow {
+        id: c.get("id")?,
         member: c.id("member_name")?,
         ticket_id: c.opt_id("ticket_id")?,
         provider: c.text("provider")?,

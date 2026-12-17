@@ -6,18 +6,17 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use swarm_core::council::{AuditVerdict, CouncilFinding, CouncilRound};
-use swarm_core::gates::{DecisionKind, ProofKind, gate_for, has_approved_gate_override};
-use swarm_core::ids::{CommitSha, MemberName, TicketId};
+use swarm_core::council::{AuditVerdict, CouncilFinding, CouncilPlan, CouncilRound};
+use swarm_core::ids::{CommitSha, MemberName, TicketId, TreeOid};
 use swarm_core::paths::{verify_builder_paths, verify_protected_check_paths};
-use swarm_core::scheduler::{CoordinatorException, RunSnapshot, SchedulerEvent};
+use swarm_core::scheduler::{SchedulerAction, SchedulerEvent};
 use swarm_core::spec::SpecState;
-use swarm_core::ticket::TicketState;
 use swarm_core::types::{ModelFamily, RoleId, VerifierLens};
 use swarm_git::tree::{changed_files_between, hash_spec_files, unified_diff};
 use tokio::task::JoinSet;
 
 use crate::context::{RunCtx, clip, lock};
+use crate::council_brief::compose_blind_judge_brief;
 use crate::error::EngineError;
 use crate::flow_build::MAX_DIFF_BYTES;
 use crate::merge::{Landing, land, locked_spec_paths};
@@ -28,12 +27,16 @@ use crate::prompts::{
 use crate::supervisor::TurnSpec;
 use crate::time::{scoped_name, short_uuid};
 
-/// `StartBlindCouncil`: every judge reviews the same export of `head` concurrently.
+/// `StartBlindCouncil`: every judge reviews the same export of `head` concurrently. Each
+/// judge's turn re-runs as `StartBlindCouncil` for that judge alone, so a judge that faults
+/// is re-run without touching its siblings.
 pub(crate) async fn start(
     ctx: &Arc<RunCtx>,
     round_id: &str,
+    plan: &CouncilPlan,
     judges: Vec<(MemberName, ModelFamily)>,
     head: &CommitSha,
+    tree: &TreeOid,
 ) -> Result<(), EngineError> {
     let export_id = format!("{round_id}-{}", short_uuid(8));
     let export = ctx
@@ -49,8 +52,17 @@ pub(crate) async fn start(
             Arc::clone(&brief),
             export.path().to_path_buf(),
         );
+        let step = SchedulerAction::StartBlindCouncil {
+            round_id: round_id.to_owned(),
+            plan: plan.clone(),
+            judges: vec![(judge.clone(), family.clone())],
+            head_sha: head.clone(),
+            code_tree_oid: tree.clone(),
+        };
         let round_id = round_id.to_owned();
-        set.spawn(async move { judge_turn(&ctx, &round_id, judge, family, path, &brief).await });
+        set.spawn(
+            async move { judge_turn(&ctx, &round_id, (judge, family), path, &brief, step).await },
+        );
     }
     let mut first_error = None;
     while let Some(joined) = set.join_next().await {
@@ -66,12 +78,12 @@ pub(crate) async fn start(
 async fn judge_turn(
     ctx: &RunCtx,
     round_id: &str,
-    judge: MemberName,
-    family: ModelFamily,
+    (judge, family): (MemberName, ModelFamily),
     export: PathBuf,
     brief: &str,
+    step: SchedulerAction,
 ) -> Result<(), EngineError> {
-    let mut turn = TurnSpec::new(judge.clone(), RoleId::Verifier, export);
+    let mut turn = TurnSpec::new(judge.clone(), RoleId::Verifier, export, step);
     turn.lens = Some(VerifierLens::BlindJudge);
     turn.blinded = true;
     turn.want_family = Some(family.clone());
@@ -94,105 +106,6 @@ async fn judge_turn(
 
 fn active_round(ctx: &RunCtx, round_id: &str) -> Option<CouncilRound> {
     ctx.snap().council.filter(|r| r.id == round_id)
-}
-
-/// Builds the blind judge brief with the run goal, every non-cancelled ticket's acceptance
-/// scenarios, every final check result and owner-waived gate on the current tree, and
-/// the unified diff (never exposing member names or peer review comments).
-fn compose_blind_judge_brief(ctx: &RunCtx, diff: &str) -> String {
-    let snap = ctx.snap();
-    let mut out = format!("Goal of the change:\n{}\n", ctx.goal.trim());
-
-    let tickets_with_scenarios: Vec<_> = snap
-        .tickets
-        .iter()
-        .filter(|t| t.state != TicketState::Cancelled && !t.acceptance_scenarios.is_empty())
-        .collect();
-    if !tickets_with_scenarios.is_empty() {
-        out.push_str("\n## Acceptance scenarios to audit\n");
-        for ticket in tickets_with_scenarios {
-            let _ = writeln!(out, "### `{}` — {}", ticket.id, ticket.title.trim());
-            for scenario in &ticket.acceptance_scenarios {
-                let _ = writeln!(out, "- {}", scenario.trim());
-            }
-        }
-    }
-
-    let checks = final_check_lines(&snap);
-    if !checks.is_empty() {
-        out.push_str("\n## Mechanical final checks on this tree\n");
-        for line in checks {
-            let _ = writeln!(out, "- {line}");
-        }
-    }
-
-    let _ = write!(
-        out,
-        "\nThe working directory is the finished code. Its diff against the starting point:\n```diff\n{}\n```\n",
-        clip(diff, MAX_DIFF_BYTES)
-    );
-    out
-}
-
-/// Bytes of the owner's CLI override reason quoted in a judge brief.
-const OVERRIDE_REASON_BYTES: usize = 500;
-
-/// The latest result of every final check on the current tree, plus every gate the owner
-/// waived there: a judge must be told a failed gate was waived, not only what passed.
-fn final_check_lines(snap: &RunSnapshot) -> Vec<String> {
-    let Some(tree) = snap.code_tree_oid.as_ref() else {
-        return Vec::new();
-    };
-    let waived = |gate: &str| has_approved_gate_override(&snap.decisions, &snap.run_id, tree, gate);
-    let on_tree = || snap.proofs.iter().filter(|p| p.code_tree_oid == *tree);
-    let (mut kinds, mut covered, mut lines) = (Vec::new(), Vec::new(), Vec::new());
-    for kind in on_tree().map(|p| &p.kind) {
-        if gate_for(kind).is_some() && !kinds.contains(&kind) {
-            kinds.push(kind);
-        }
-    }
-    for kind in kinds {
-        let (Some(gate), Some(latest)) = (gate_for(kind), on_tree().rfind(|p| p.kind == *kind))
-        else {
-            continue;
-        };
-        let verdict = match (latest.passed, waived(gate)) {
-            (true, _) => "passed",
-            (false, true) => "FAILED, waived by owner decision",
-            (false, false) => "FAILED",
-        };
-        if !latest.passed {
-            covered.push(gate);
-        }
-        let label = match kind {
-            ProofKind::ProjectCheck(id) => format!("project_check:{id}"),
-            ProofKind::SpecTests => "spec_tests".to_owned(),
-            _ => "full_check".to_owned(),
-        };
-        lines.push(format!("`{label}` {verdict}: {}", latest.summary.trim()));
-    }
-    for card in &snap.decisions {
-        if let Some(gate) = card.gate_id.as_deref()
-            && !covered.contains(&gate)
-            && card.kind == DecisionKind::GateOverride
-            && waived(gate)
-        {
-            covered.push(gate);
-            lines.push(format!("gate `{gate}` waived by owner decision"));
-        }
-    }
-    if let Some(reason) = snap
-        .cli_override_reason
-        .as_deref()
-        .filter(|r| !r.trim().is_empty())
-    {
-        // The reason is the owner's free text: bound what reaches the blind judge's brief.
-        let reason = clip(reason.trim(), OVERRIDE_REASON_BYTES);
-        lines.push(format!(
-            "owner CLI override in effect (waivable failed gates are waived): {reason}"
-        ));
-    }
-    lines
 }
 
 fn describe(findings: &[&CouncilFinding]) -> String {
@@ -245,7 +158,11 @@ pub(crate) async fn audit(
     };
     let auditor = MemberName::parse(&scoped_name("audit", round_id))?;
     let worktree = ctx.workspaces.run_root_path().to_path_buf();
-    let mut turn = TurnSpec::new(auditor.clone(), RoleId::Verifier, worktree);
+    let step = SchedulerAction::StartTraceAudit {
+        round_id: round_id.to_owned(),
+        finding_ids: finding_ids.to_vec(),
+    };
+    let mut turn = TurnSpec::new(auditor.clone(), RoleId::Verifier, worktree, step);
     turn.lens = Some(VerifierLens::TraceAudit);
     turn.brief = format!(
         "Run goal:\n{}\n\nBase..HEAD range: {}..{}\n\nChanged files ({}..{}):\n{}\n\nUnified diff ({}..{}):\n```diff\n{}\n```\n\nBlind council findings to trace on the run-root head {}:\n{}",
@@ -283,54 +200,70 @@ pub(crate) async fn audit(
 
 /// `StartCouncilFixRound`: one builder fixes the confirmed findings in a fresh worktree off
 /// the round's head; the fix must pass the path fence (no locked spec file touched, no swarm
-/// config) and lands through the speculative merge train like any ticket. A bounce or error
-/// leaves no fix head or worktree behind.
+/// config) and lands through the speculative merge train like any ticket. With `head` (a fix
+/// already made, whose landing check could not run) only the landing runs again. A bounce
+/// or error leaves no fix head or worktree behind.
 pub(crate) async fn fix(
     ctx: &Arc<RunCtx>,
     round_id: &str,
     confirmed: &[u64],
+    head: Option<&CommitSha>,
 ) -> Result<(), EngineError> {
     let Some(round) = active_round(ctx, round_id) else {
         return Ok(());
     };
     let fix_id = TicketId::parse(&scoped_name("fix", round_id))?;
-    if ctx.workspaces.builders_dir().join(fix_id.as_str()).exists() {
-        ctx.workspaces.remove_ticket_worktree(&fix_id).await?;
-    }
-    let mut head = None;
-    let landed = fix_round(ctx, &round, confirmed, &fix_id, &mut head).await;
+    let mut fix_head = head.cloned();
+    let landed = if let Some(head) = head {
+        land_fix(ctx, head).await.map(Some)
+    } else {
+        if ctx.workspaces.builders_dir().join(fix_id.as_str()).exists() {
+            ctx.workspaces.remove_ticket_worktree(&fix_id).await?;
+        }
+        fix_round(ctx, &round, confirmed, &fix_id, &mut fix_head).await
+    };
     let landed = match landed {
-        Ok(Some(Landing::Landed(run_root))) => {
+        Ok(Some(Landing::Landed(run_root, check))) => {
             ctx.send(SchedulerEvent::CouncilFixMerged {
                 round_id: round_id.to_owned(),
                 run_root,
+                check,
             });
             Ok(true)
         }
-        Ok(Some(Landing::Bounced(detail))) => {
-            ctx.send(SchedulerEvent::CoordinatorExceptionRaised(
-                CoordinatorException::FinalCheckFailed {
-                    check_id: "council_fix".to_owned(),
-                    detail,
-                },
-            ));
+        Ok(Some(Landing::Bounced(detail, check))) => {
+            ctx.send(SchedulerEvent::CouncilFixBounced {
+                round_id: round_id.to_owned(),
+                detail,
+                head: fix_head.clone(),
+                check,
+            });
             Ok(false)
         }
         Ok(None) => Ok(false),
         Err(err) => Err(err),
     };
     if !matches!(landed, Ok(true))
-        && let Some(head) = &head
+        && let Some(head) = &fix_head
     {
         lock(&ctx.fix_heads).retain(|h| h != head);
     }
-    if let Err(err) = ctx.workspaces.remove_ticket_worktree(&fix_id).await {
+    if head.is_none()
+        && let Err(err) = ctx.workspaces.remove_ticket_worktree(&fix_id).await
+    {
         tracing::debug!(%err, "fix worktree cleanup failed");
     }
     landed.map(drop)
 }
 
-/// The fix turn, fence and landing; `None` when the turn was parked.
+/// Lands a fix head through the merge train. It counts as reviewed from the moment it lands:
+/// the next blind council round reviews it, and must pass before the run completes.
+async fn land_fix(ctx: &RunCtx, head: &CommitSha) -> Result<Landing, EngineError> {
+    lock(&ctx.fix_heads).push(head.clone());
+    land(ctx, head, None).await
+}
+
+/// The fix turn, fence and landing; `None` when the turn produced nothing to land.
 async fn fix_round(
     ctx: &RunCtx,
     round: &CouncilRound,
@@ -345,7 +278,12 @@ async fn fix_round(
         .collect();
     let worktree = ctx.ticket_worktree(fix_id, Some(&round.head_sha)).await?;
     let member = MemberName::parse(fix_id.as_str())?;
-    let mut turn = TurnSpec::new(member.clone(), RoleId::Builder, worktree.clone());
+    let step = SchedulerAction::StartCouncilFixRound {
+        round_id: round.id.clone(),
+        confirmed_finding_ids: confirmed.to_vec(),
+        head: None,
+    };
+    let mut turn = TurnSpec::new(member.clone(), RoleId::Builder, worktree.clone(), step);
     turn.brief = format!(
         "Fix these confirmed defects with the smallest correct change (do not edit locked spec \
          test files):\n{}",
@@ -365,18 +303,16 @@ async fn fix_round(
     );
     let head = ctx.commit_or_head(&worktree, &member, &message).await?;
     if head == round.head_sha {
-        return Ok(Some(Landing::Bounced("the fix changed nothing".to_owned())));
+        let detail = "the fix changed nothing".to_owned();
+        return Ok(Some(Landing::Bounced(detail, None)));
     }
     let violations = fix_violations(ctx, &round.head_sha, &head).await?;
     if !violations.is_empty() {
         let detail = format!("the fix broke the path fence: {}", violations.join("; "));
-        return Ok(Some(Landing::Bounced(detail)));
+        return Ok(Some(Landing::Bounced(detail, None)));
     }
-    // The fix is reviewed by the next blind council round, which must pass before the run
-    // completes; it counts as reviewed from the moment it lands.
-    lock(&ctx.fix_heads).push(head.clone());
     *fix_head = Some(head.clone());
-    land(ctx, &head).await.map(Some)
+    land_fix(ctx, &head).await.map(Some)
 }
 
 /// Locked spec files changed or deleted, or swarm config touched, by `from..head`.
@@ -409,37 +345,4 @@ async fn fix_violations(
         }
     }
     Ok(violations)
-}
-
-#[cfg(test)]
-mod tests {
-    use swarm_core::ids::{CommitSha, RepoId, RunId, TreeOid};
-    use swarm_core::scheduler::RunSnapshot;
-    use swarm_core::types::{BudgetConfig, Rigour};
-
-    use super::{OVERRIDE_REASON_BYTES, final_check_lines};
-
-    #[test]
-    fn override_reason_is_bounded_in_the_judge_brief() -> Result<(), Box<dyn std::error::Error>> {
-        let mut snap = RunSnapshot::new(
-            RepoId::parse("repo")?,
-            RunId::parse("run-1")?,
-            Rigour::Fast,
-            CommitSha::parse(&"a".repeat(40))?,
-            TreeOid::parse(&"b".repeat(40))?,
-            Vec::new(),
-            Vec::new(),
-            BudgetConfig::default(),
-        )?;
-        snap.cli_override_reason = Some("x".repeat(10 * OVERRIDE_REASON_BYTES));
-        let lines = final_check_lines(&snap);
-        let line = lines.last().ok_or("no override line")?;
-        assert!(
-            line.len() < 2 * OVERRIDE_REASON_BYTES,
-            "{} bytes",
-            line.len()
-        );
-        assert!(line.ends_with("[truncated]"));
-        Ok(())
-    }
 }

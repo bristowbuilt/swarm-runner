@@ -30,6 +30,8 @@ pub(crate) enum Exit {
     Code(i32),
     Signal,
     TimedOut,
+    /// The program is not installed (not on `PATH` or at the given path).
+    NotFound(String),
     /// The command could not be built, sandboxed, spawned or waited on.
     Error(String),
 }
@@ -55,6 +57,10 @@ pub(crate) async fn run_process(
     let start = Instant::now();
     let (exit, output) = match spawn(program, args, cwd, env, sandbox) {
         Ok(child) => wait_with_output(child, timeout).await,
+        Err(SandboxError::ExecutableNotFound(program)) => (
+            Exit::NotFound(format!("`{program}` is not installed or not on PATH")),
+            String::new(),
+        ),
         Err(err) => (Exit::Error(err.to_string()), String::new()),
     };
     ExecResult {
@@ -189,13 +195,23 @@ pub(crate) fn kept_output(parts: &[(bool, String)]) -> Option<String> {
     excerpt(&shown.join("\n"))
 }
 
-/// Jig/script exit-code contract: `0` pass, `2` missing tool, any other code fails; a signal,
-/// timeout or spawn error is an environment failure.
+/// Jig/script exit-code contract: `0` pass, `2` missing tool, any other code fails; the rest
+/// as [`command_status`].
 pub(crate) fn script_status(exit: &Exit) -> CheckStatus {
     match exit {
-        Exit::Code(0) => CheckStatus::Passed,
         Exit::Code(2) => CheckStatus::MissingTool,
+        other => command_status(other),
+    }
+}
+
+/// Any check command: exit `0` passes, another code fails (the code's fault); a program that
+/// is not installed is a missing tool; a signal, timeout or spawn error is an environment
+/// failure. Every check maps its exit here, so none can turn a fault into a plain fail.
+pub(crate) fn command_status(exit: &Exit) -> CheckStatus {
+    match exit {
+        Exit::Code(0) => CheckStatus::Passed,
         Exit::Code(_) => CheckStatus::Failed,
+        Exit::NotFound(_) => CheckStatus::MissingTool,
         Exit::Signal | Exit::TimedOut | Exit::Error(_) => CheckStatus::EnvironmentFailure,
     }
 }
@@ -212,19 +228,8 @@ pub(crate) fn describe(status: CheckStatus, exit: &Exit) -> String {
         Exit::Code(code) => format!("{word} (exit {code})"),
         Exit::Signal => format!("{word} (killed by signal)"),
         Exit::TimedOut => format!("{word} (timed out and killed)"),
-        Exit::Error(msg) => format!("{word} ({msg})"),
+        Exit::NotFound(msg) | Exit::Error(msg) => format!("{word} ({msg})"),
     }
-}
-
-/// The more severe of two statuses: `Failed` > `MissingTool` > `EnvironmentFailure` > `Passed`.
-pub(crate) fn worst(a: CheckStatus, b: CheckStatus) -> CheckStatus {
-    let rank = |s: CheckStatus| match s {
-        CheckStatus::Passed => 0,
-        CheckStatus::EnvironmentFailure => 1,
-        CheckStatus::MissingTool => 2,
-        CheckStatus::Failed => 3,
-    };
-    if rank(b) > rank(a) { b } else { a }
 }
 
 /// One script to materialize and run: a display label and its bytes.
@@ -234,7 +239,8 @@ pub(crate) struct Script<'a> {
 }
 
 /// Materializes each script into a private scratch dir and runs it in `ctx.worktree_path` with
-/// `args`, stopping at the first `Failed`. Statuses aggregate with [`worst`].
+/// `args`, stopping at the first that does not pass. Statuses aggregate with
+/// [`CheckStatus::worst`].
 pub(crate) async fn run_scripts(
     ctx: &CheckContext,
     kind: ProofKind,
@@ -253,8 +259,8 @@ pub(crate) async fn run_scripts(
         lines.push(format!("{}: {}", script.label, describe(one, &res.exit)));
         let shown = format!("== {} ==\n{}", script.label, res.output.trim());
         parts.push((one == CheckStatus::Passed, shown));
-        status = worst(status, one);
-        if one == CheckStatus::Failed {
+        status = status.worst(one);
+        if one != CheckStatus::Passed {
             break;
         }
     }

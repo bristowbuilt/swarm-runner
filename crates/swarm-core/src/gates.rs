@@ -18,6 +18,8 @@ pub enum ProofKind {
     SpecTests,
     DiffSignoff,
     ProjectCheck(String),
+    /// A draft spec's must-fail run (`Passed` when it is a valid red test).
+    RedTest,
 }
 
 /// Persisted verification proof record: the durable record of one check run (or sign-off).
@@ -85,6 +87,9 @@ pub struct DecisionCard {
     pub status: DecisionStatus,
     pub resolution_choice: Option<String>,
     pub resolution_note: Option<String>,
+    /// An environment-fault card's steps and the actions approving it re-runs.
+    #[serde(default)]
+    pub reruns: Vec<crate::scheduler::StepRerun>,
 }
 
 /// Unmet completion obligation returned by `evaluate_completion_gate`.
@@ -183,7 +188,7 @@ pub fn gate_for(kind: &ProofKind) -> Option<&'static str> {
         ProofKind::FullCheck => Some("full_check_on_head"),
         ProofKind::SpecTests => Some("locked_spec_tests"),
         ProofKind::ProjectCheck(_) => Some("required_project_checks"),
-        ProofKind::FastCheck | ProofKind::DiffSignoff => None,
+        ProofKind::FastCheck | ProofKind::DiffSignoff | ProofKind::RedTest => None,
     }
 }
 

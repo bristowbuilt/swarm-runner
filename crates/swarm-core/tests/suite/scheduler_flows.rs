@@ -86,7 +86,7 @@ fn standard_batch_council_dag_builds_directly_merges_and_runs_multi_family_counc
             pre_split_tickets: None,
         },
     )?;
-    assert_eq!(kickoff, vec![SchedulerAction::WakeCoordinatorKickoff]);
+    assert_eq!(kickoff, vec![SchedulerAction::kickoff()]);
     let planned = adv(
         &mut snap,
         SchedulerEvent::PlanSubmitted {
@@ -344,12 +344,16 @@ fn failed_turn_opens_one_environment_card_and_never_a_second() -> R {
     let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
     launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
     let builder = member("build-t1")?;
+    let t1 = tid("t1")?;
     let failed = |status: TurnStatus| SchedulerEvent::TurnFailed {
         member: builder.clone(),
         step: "turn-3".to_owned(),
         model: "google/gemini-pro".to_owned(),
         status,
         error: "Individual quota reached.".to_owned(),
+        rerun: SchedulerAction::DispatchBuilder {
+            ticket_id: t1.clone(),
+        },
     };
     assert!(adv(&mut snap, failed(TurnStatus::Completed)).is_err());
     let card = opened_card(&adv(&mut snap, failed(TurnStatus::QuotaExhausted))?)?;

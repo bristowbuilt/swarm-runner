@@ -11,7 +11,7 @@ use swarm_git::tree::read_file_at_commit;
 use swarm_sandbox::platform::{is_executable_file, resolve_executable, user_home_dir};
 
 use crate::error::CheckError;
-use crate::exec::{Exit, ScratchDir, describe, excerpt, run_process, worst};
+use crate::exec::{ScratchDir, command_status, describe, excerpt, run_process};
 use crate::plugins::run_base_scripts;
 use crate::project_check::{BoxFuture, CheckContext, ProjectCheck};
 
@@ -126,11 +126,7 @@ impl FormalCheck {
                 ctx.timeout,
             )
             .await;
-            let one = match res.exit {
-                Exit::Code(0) => CheckStatus::Passed,
-                Exit::Code(_) => CheckStatus::Failed,
-                Exit::Signal | Exit::TimedOut | Exit::Error(_) => CheckStatus::EnvironmentFailure,
-            };
+            let one = command_status(&res.exit);
             let name = tla
                 .strip_prefix(&ctx.worktree_path)
                 .unwrap_or(tla)
@@ -141,8 +137,8 @@ impl FormalCheck {
                 logs.push(format!("== {name} ==\n{}", res.output.trim()));
             }
             ms = ms.saturating_add(res.duration_ms);
-            status = worst(status, one);
-            if one == CheckStatus::Failed {
+            status = status.worst(one);
+            if one != CheckStatus::Passed {
                 break;
             }
         }

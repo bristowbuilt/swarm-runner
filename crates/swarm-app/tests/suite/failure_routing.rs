@@ -16,7 +16,7 @@ use swarm_app::{
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::gates::{DecisionCard, DecisionKind};
 use swarm_core::ids::RunId;
-use swarm_core::ports::{AppQuery, DriverKind, TurnStatus};
+use swarm_core::ports::{AppQuery, CheckStatus, DriverKind, TurnStatus};
 use swarm_core::scheduler::{PauseReason, RunState};
 use swarm_core::types::Rigour;
 use swarm_drivers::LiveDriverExecutor;
@@ -280,6 +280,7 @@ async fn a_missing_tool_pauses_then_the_check_reruns_once_the_tool_exists() -> R
         return Err("the card names the check step".into());
     };
     assert!(!proof.passed);
+    assert_eq!(proof.status, CheckStatus::MissingTool);
 
     executable(&tool, PASS)?;
     drill.approve(&run, &card).await?;
@@ -327,7 +328,9 @@ async fn a_quota_reply_from_a_judge_pauses_without_trying_another_model() -> Res
     );
     drill.recover(&run, &card).await?;
 
-    // The owner's opt-in restores the old automatic move to the same-family spare.
+    // The owner's opt-in restores the automatic move to the same-family spare. A judge with
+    // no spare left (deepseek has none) still pauses on the card, and no turn starts during
+    // the pause, so the move to the spare may wait for the approval.
     let opted = Drill::with_owner(
         PASS,
         "",
@@ -338,12 +341,14 @@ async fn a_quota_reply_from_a_judge_pauses_without_trying_another_model() -> Res
     .await?;
     let run = opted.launch(Rigour::Standard).await?;
     opted.settle(&run, RunState::Paused).await?;
+    let card = opted.environment_card(&run).await?;
+    assert!(card.title.contains("quota"), "{}", card.title);
+    opted.recover(&run, &card).await?;
     let judges = opted.log("judge");
     assert!(
         judges.iter().any(|l| l.contains("gemini-flash")),
         "{judges:?}"
     );
-    opted.service.shutdown().await;
     Ok(())
 }
 

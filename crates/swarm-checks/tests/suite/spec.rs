@@ -8,7 +8,7 @@ use swarm_checks::{
     BuildJobLimiter, CheckCache, CheckError, CheckRunner, JigRegistry, ProjectCheckRegistry,
 };
 use swarm_core::ids::{CommitSha, MemberName, SpecId, TicketId};
-use swarm_core::ports::CheckStatus;
+use swarm_core::ports::{CheckOutcome, CheckStatus};
 use swarm_core::spec::{CriterionVerdict, RedTestEvidence, SpecRecord, SpecState, SpecVerdict};
 
 use crate::common::{Repo, Res, TestResult, write};
@@ -31,7 +31,7 @@ async fn verify_red_test(
     commit: &CommitSha,
     spec: &SpecRecord,
     cmd: &[String],
-) -> Result<RedTestEvidence, CheckError> {
+) -> Result<(RedTestEvidence, CheckOutcome), CheckError> {
     let ctx = repo
         .ctx(commit, commit)
         .await
@@ -88,11 +88,12 @@ async fn real_failing_non_hollow_test_is_valid_red_evidence() -> TestResult {
         RED_TEST,
     )?;
     let commit = repo.commit("red")?;
-    let ev = verify_red_test(&repo, &commit, &draft(&commit)?, &cmd).await?;
+    let (ev, run) = verify_red_test(&repo, &commit, &draft(&commit)?, &cmd).await?;
     assert!(ev.compiled, "{}", ev.detail);
     assert!(ev.failed_tests >= 1 && ev.total_tests >= 1, "{}", ev.detail);
     assert!(ev.non_hollow, "{}", ev.detail);
     assert!(ev.is_valid_red_test());
+    assert_eq!(run.status, CheckStatus::Passed, "{}", run.summary);
     Ok(())
 }
 
@@ -105,10 +106,11 @@ async fn compile_failure_is_not_compiled() -> TestResult {
         RED_TEST,
     )?;
     let commit = repo.commit("broken")?;
-    let ev = verify_red_test(&repo, &commit, &draft(&commit)?, &cmd).await?;
+    let (ev, run) = verify_red_test(&repo, &commit, &draft(&commit)?, &cmd).await?;
     assert!(!ev.compiled, "{}", ev.detail);
     assert!(ev.non_hollow);
     assert!(!ev.is_valid_red_test());
+    assert_eq!(run.status, CheckStatus::Failed, "{}", run.summary);
     Ok(())
 }
 
@@ -123,10 +125,34 @@ async fn hollow_test_is_rejected_even_when_it_fails() -> TestResult {
         "echo 'test result: FAILED. 0 passed; 1 failed; 0 ignored'; exit 101",
     ]
     .map(str::to_owned);
-    let ev = verify_red_test(&repo, &commit, &draft(&commit)?, &fake).await?;
+    let (ev, run) = verify_red_test(&repo, &commit, &draft(&commit)?, &fake).await?;
     assert!(ev.compiled && ev.failed_tests == 1);
     assert!(!ev.non_hollow, "{}", ev.detail);
     assert!(!ev.is_valid_red_test());
+    assert_eq!(run.status, CheckStatus::Failed, "{}", run.summary);
+    Ok(())
+}
+
+/// A test command that could not run says nothing about the spec: an environment status,
+/// never a spec bounce or a halt.
+#[tokio::test]
+async fn a_red_test_that_could_not_run_is_an_environment_status() -> TestResult {
+    let repo = Repo::new()?;
+    write(&repo.path, TEST_PATH, RED_TEST)?;
+    let commit = repo.commit("red")?;
+    let spec = draft(&commit)?;
+    let absent = ["swarm-no-such-test-runner".to_owned()];
+    let (ev, run) = verify_red_test(&repo, &commit, &spec, &absent).await?;
+    assert_eq!(run.status, CheckStatus::MissingTool, "{}", run.summary);
+    assert!(!ev.is_valid_red_test());
+    let killed = ["sh", "-c", "kill -9 $$"].map(str::to_owned);
+    let (_, run) = verify_red_test(&repo, &commit, &spec, &killed).await?;
+    assert_eq!(
+        run.status,
+        CheckStatus::EnvironmentFailure,
+        "{}",
+        run.summary
+    );
     Ok(())
 }
 

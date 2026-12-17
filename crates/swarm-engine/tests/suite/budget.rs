@@ -1,5 +1,5 @@
-//! Budget pause: a `DecisionCard`, the parked turn's session kept; raising the cap resumes the
-//! same member warm.
+//! Budget pause: a `DecisionCard`; the turn that crossed the cap is kept (its follow-up work
+//! waits for the pause to lift), so raising the cap finishes the run without re-running it.
 
 use std::sync::Arc;
 
@@ -36,12 +36,7 @@ async fn budget_pause_keeps_session_and_resumes_warm() -> Res<()> {
     assert_eq!(h.engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
     let snap = h.engine.snapshot(&run).await?;
     assert_eq!(snap.pause_reason, Some(PauseReason::BudgetExceeded));
-    let ticket = &snap.tickets[0];
-    assert_eq!(ticket.state, TicketState::Building);
-    assert!(
-        ticket.head_sha.is_none(),
-        "the parked turn's output was not acted on"
-    );
+    assert_eq!(snap.tickets[0].state, TicketState::Building);
     let card = snap.decisions.last().ok_or("no decision card")?;
     assert_eq!(card.kind, DecisionKind::BudgetPause);
     assert_eq!(card.status, DecisionStatus::Pending);
@@ -78,16 +73,17 @@ async fn budget_pause_keeps_session_and_resumes_warm() -> Res<()> {
         .into_iter()
         .filter(|r| r.member == builder)
         .collect();
-    assert_eq!(turns.len(), 2, "the parked turn, then the resumed one");
-    assert_eq!(turns[0].session_id, None);
-    assert_eq!(turns[0].prior_session_cost_micros, None);
-    assert_eq!(turns[1].session_id.as_deref(), Some("sess-build-a1"));
-    assert_eq!(turns[1].prior_session_cost_micros, Some(1_000_000));
+    assert_eq!(
+        turns.len(),
+        1,
+        "the turn that crossed the cap was kept, not re-run"
+    );
+
     let final_row = store
         .get_member(&builder)
         .await?
         .ok_or("builder not persisted")?;
-    assert_eq!(final_row.session_cost_usd, 2.0);
+    assert_eq!(final_row.session_cost_usd, 1.0);
     let entry = h.engine.get_run(&run).await?;
     assert_eq!(entry.max_cost_usd, Some(100.0));
     let resolved = h.engine.list_decisions(Some(&run)).await?;

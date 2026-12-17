@@ -303,9 +303,9 @@ pub(crate) async fn launch(
         opt_in_flags: req.spec.opt_in_flags,
     };
     let first = Msg::Event {
-        event: SchedulerEvent::RunLaunched {
+        event: Box::new(SchedulerEvent::RunLaunched {
             pre_split_tickets: pre_split,
-        },
+        }),
         reply: None,
     };
     Ok(start_run(shared, id, parts, first))

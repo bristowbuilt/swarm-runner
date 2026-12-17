@@ -1,6 +1,8 @@
 //! `RunFinalChecks`: full check, locked spec tests and required project checks on the
 //! `run-root` head, each reported as its own `FinalCheckCompleted`. Checks the run's whole
-//! diff triggers (say a `.swarm/bench/**` change) become required first.
+//! diff triggers (say a `.swarm/bench/**` change) become required first. The pass stops at
+//! the first check that does not pass: the scheduler routes that one result (a fix or an
+//! environment card), and the step re-run after it starts the pass again.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -11,7 +13,7 @@ use swarm_checks::{CheckContext, verify_spec_integrity};
 use swarm_core::gates::{ProofKind, has_approved_gate_override, latest_proof_passed};
 use swarm_core::ids::{CommitSha, TreeOid};
 use swarm_core::ports::{CheckOutcome, CheckStatus};
-use swarm_core::scheduler::{RunSnapshot, RunState, SchedulerEvent};
+use swarm_core::scheduler::{RunSnapshot, SchedulerEvent};
 use swarm_core::spec::{SpecRecord, SpecState};
 use swarm_git::tree::hash_spec_files;
 
@@ -55,22 +57,14 @@ pub(crate) async fn run(
         tree,
         &ProofKind::FullCheck,
         "full_check_on_head",
-    ) {
-        let full_outcome = ctx.checks.run_full_check(&check).await?;
-        let passed = full_outcome.status == CheckStatus::Passed;
-        report(ctx, full_outcome)?;
-        if !passed {
-            return Ok(());
-        }
+    ) && !report(ctx, ctx.checks.run_full_check(&check).await?)?
+    {
+        return Ok(());
     }
     let snap = ctx.snap();
     if snap.rigour.requires_spec()
         && !check_satisfied(&snap, tree, &ProofKind::SpecTests, "locked_spec_tests")
     {
-        if snap.state != RunState::FinalVerification {
-            // An earlier failure already moved the run on; later results would be stale.
-            return Ok(());
-        }
         let specs: Vec<SpecRecord> = snap
             .specs
             .iter()
@@ -85,22 +79,22 @@ pub(crate) async fn run(
                 .map(|(path, oid)| (path, String::from(oid)))
                 .collect();
         let outcome = spec_tests(ctx, &check, &worktree, &specs, &hashes).await?;
-        report(ctx, outcome)?;
-    }
-    for id in required_project_checks.iter().chain(&added) {
-        let snap = ctx.snap();
-        if snap.state != RunState::FinalVerification {
+        if !report(ctx, outcome)? {
             return Ok(());
         }
+    }
+    for id in required_project_checks.iter().chain(&added) {
         if check_satisfied(
-            &snap,
+            &ctx.snap(),
             tree,
             &ProofKind::ProjectCheck(id.clone()),
             "required_project_checks",
         ) {
             continue;
         }
-        report(ctx, ctx.checks.run_project_check(&check, id).await?)?;
+        if !report(ctx, ctx.checks.run_project_check(&check, id).await?)? {
+            return Ok(());
+        }
     }
     Ok(())
 }
@@ -153,22 +147,18 @@ async fn spec_tests(
             .checks
             .run_spec_tests(check, group, hashes, cmd, min_tests)
             .await?;
+        let passed = outcome.status == CheckStatus::Passed;
         outcomes.push(outcome);
+        if !passed {
+            break;
+        }
     }
     Ok(combine_outcomes(check, outcomes))
 }
 
-/// Worst status wins (`Failed` > `MissingTool` > `EnvironmentFailure` > `Passed`); summaries
-/// and excerpts are joined, durations summed.
+/// The worst status wins ([`CheckStatus::worst`]); summaries and excerpts are joined,
+/// durations summed.
 fn combine_outcomes(check: &CheckContext, mut outcomes: Vec<CheckOutcome>) -> CheckOutcome {
-    const fn rank(status: CheckStatus) -> u8 {
-        match status {
-            CheckStatus::Passed => 0,
-            CheckStatus::EnvironmentFailure => 1,
-            CheckStatus::MissingTool => 2,
-            CheckStatus::Failed => 3,
-        }
-    }
     if outcomes.len() == 1
         && let Some(only) = outcomes.pop()
     {
@@ -186,9 +176,7 @@ fn combine_outcomes(check: &CheckContext, mut outcomes: Vec<CheckOutcome>) -> Ch
     };
     let (mut summaries, mut excerpts) = (Vec::new(), Vec::new());
     for o in outcomes {
-        if rank(o.status) > rank(out.status) {
-            out.status = o.status;
-        }
+        out.status = out.status.worst(o.status);
         out.duration_ms = out.duration_ms.saturating_add(o.duration_ms);
         summaries.push(o.summary);
         excerpts.extend(o.output_excerpt);
@@ -198,7 +186,9 @@ fn combine_outcomes(check: &CheckContext, mut outcomes: Vec<CheckOutcome>) -> Ch
     out
 }
 
-fn report(ctx: &RunCtx, outcome: CheckOutcome) -> Result<(), EngineError> {
+/// Reports one check's result; whether it passed.
+fn report(ctx: &RunCtx, outcome: CheckOutcome) -> Result<bool, EngineError> {
+    let passed = outcome.status == CheckStatus::Passed;
     ctx.send(SchedulerEvent::FinalCheckCompleted {
         kind: outcome.kind,
         commit_sha: outcome.commit_sha,
@@ -211,5 +201,5 @@ fn report(ctx: &RunCtx, outcome: CheckOutcome) -> Result<(), EngineError> {
         duration_ms: outcome.duration_ms,
         timestamp_utc: now_utc(),
     });
-    Ok(())
+    Ok(passed)
 }

@@ -3,29 +3,30 @@
 //! Every message is folded through `WorkflowScheduler::advance`; each new snapshot is
 //! persisted to `RunStore` and mirrored into `HubStore` before its actions run. Routine
 //! actions become Tokio tasks keyed so the same work is never in flight twice; their result
-//! events come back through the same channel. While the run is paused, task results the
-//! scheduler cannot take yet are deferred and replayed on resume, and pending work is
-//! re-derived from the snapshot (the same path as restart recovery). A failed task, or an
-//! active run with nothing left in flight, is reported and paused rather than left hanging.
+//! events come back through the same channel. A result that arrives while the run is paused
+//! is applied like any other; the scheduler holds the work it leads to in the snapshot and
+//! releases it (with the steps an environment card re-runs) when the pause lifts. Pending
+//! work is re-derived from the snapshot only when something in memory may have been lost: on
+//! a Hub restart and after a halt. A failed task, or an active run with nothing left in
+//! flight, is reported and paused rather than left hanging.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use swarm_core::error::CoreError;
 use swarm_core::ids::TicketId;
 use swarm_core::ports::DomainEvent;
 use swarm_core::scheduler::{
-    CoordinatorException, RunSnapshot, RunState, SchedulerAction, SchedulerEvent, WorkflowScheduler,
+    RunSnapshot, RunState, SchedulerAction, SchedulerEvent, WorkflowScheduler,
 };
 use swarm_core::spec::SpecState;
 use swarm_core::types::Rigour;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::actions::{action_key, run_action, subjects};
 use crate::context::{Msg, RunCtx};
 use crate::error::EngineError;
-use crate::time::short_uuid;
-use crate::{coordinator, council, final_checks, flow_build, flow_spec, merge, recover, sync};
+use crate::{flow_build, flow_spec, recover, sync};
 
 /// A live run: its shared context and event-loop task.
 pub(crate) struct RunRuntime {
@@ -36,22 +37,29 @@ pub(crate) struct RunRuntime {
 impl RunRuntime {
     /// Starts the loop; `first` (e.g. `RunLaunched` or `Recover`) is processed first.
     pub(crate) fn start(ctx: Arc<RunCtx>, rx: mpsc::UnboundedReceiver<Msg>, first: Msg) -> Self {
+        // A loop started to recover (a Hub restart) has nothing in memory yet.
+        let rederive = matches!(first, Msg::Recover);
         if ctx.tx.send(first).is_err() {
             tracing::warn!(run = %ctx.run_id, "run loop channel closed before start");
         }
-        let task = tokio::spawn(run_loop(Arc::clone(&ctx), rx));
+        let task = tokio::spawn(run_loop(Arc::clone(&ctx), rx, rederive));
         Self { ctx, task }
     }
 }
 
 struct RunLoop {
     ctx: Arc<RunCtx>,
-    inflight: HashSet<String>,
-    deferred: Vec<SchedulerEvent>,
+    /// Every action task running, by its dedup key.
+    inflight: HashMap<String, SchedulerAction>,
     /// Every action task of the run, aborted when the run ends or the engine shuts down.
     tasks: JoinSet<()>,
     /// Why the scheduler last refused a task's event (the likely cause of a stall).
     last_rejection: Option<String>,
+    /// Work may have been lost from memory (a restart or a halted task): the next recovery
+    /// re-derives pending work from the snapshot.
+    rederive: bool,
+    /// A stall already re-derived its pending work once without any event applying since.
+    stall_rederived: bool,
 }
 
 /// States in which the run must always have work in flight.
@@ -65,19 +73,19 @@ const fn is_active(state: RunState) -> bool {
     )
 }
 
-async fn run_loop(ctx: Arc<RunCtx>, mut rx: mpsc::UnboundedReceiver<Msg>) {
+async fn run_loop(ctx: Arc<RunCtx>, mut rx: mpsc::UnboundedReceiver<Msg>, rederive: bool) {
     let mut lp = RunLoop {
         ctx: Arc::clone(&ctx),
-        inflight: HashSet::new(),
-        deferred: Vec::new(),
+        inflight: HashMap::new(),
         tasks: JoinSet::new(),
         last_rejection: None,
+        rederive,
+        stall_rederived: false,
     };
     while let Some(msg) = rx.recv().await {
         match msg {
             Msg::Event { event, reply } => {
-                let owner = reply.is_some();
-                let result = lp.apply(event, !owner).await;
+                let result = lp.apply(*event).await;
                 match reply {
                     Some(reply) => drop(reply.send(result)),
                     None => {
@@ -99,10 +107,10 @@ async fn run_loop(ctx: Arc<RunCtx>, mut rx: mpsc::UnboundedReceiver<Msg>) {
                     usage,
                     member_turns: turns,
                 };
-                let applied = lp.apply(event, false).await.is_ok();
-                let state = ctx.snap().state;
-                let _sent =
-                    reply.send(applied && state != RunState::Paused && !state.is_terminal());
+                // A turn that finished is kept even during a pause: the scheduler holds the
+                // work its result leads to until the pause lifts.
+                let applied = lp.apply(event).await.is_ok();
+                let _sent = reply.send(applied && !ctx.snap().state.is_terminal());
             }
             Msg::Done { key } => {
                 lp.inflight.remove(&key);
@@ -124,8 +132,8 @@ async fn run_loop(ctx: Arc<RunCtx>, mut rx: mpsc::UnboundedReceiver<Msg>) {
 }
 
 impl RunLoop {
-    /// Advances the scheduler; a task event that arrives while paused is deferred.
-    async fn apply(&mut self, event: SchedulerEvent, deferrable: bool) -> Result<(), EngineError> {
+    /// Advances the scheduler and runs the actions it returns.
+    async fn apply(&mut self, event: SchedulerEvent) -> Result<(), EngineError> {
         if let SchedulerEvent::TicketRespecced { ticket_id, .. } = &event
             && self.ticket_busy(ticket_id)
         {
@@ -138,6 +146,7 @@ impl RunLoop {
         match WorkflowScheduler::advance(&mut next, event.clone()) {
             Ok(actions) => {
                 self.commit(&prev, next).await?;
+                self.stall_rederived = false;
                 match &event {
                     SchedulerEvent::TicketRetried { ticket_id } => {
                         self.reset_worktree(ticket_id).await;
@@ -152,20 +161,16 @@ impl RunLoop {
                 }
                 Ok(())
             }
-            Err(CoreError::InvalidTransition { .. })
-                if deferrable && prev.state == RunState::Paused =>
-            {
-                self.deferred.push(event);
-                Ok(())
-            }
             Err(err) => Err(err.into()),
         }
     }
 
-    async fn commit(&self, prev: &RunSnapshot, next: RunSnapshot) -> Result<(), EngineError> {
+    async fn commit(&self, prev: &RunSnapshot, mut next: RunSnapshot) -> Result<(), EngineError> {
         // run.db first (truth), then hub.db, then publish: anyone woken by the new state
-        // already sees both stores agree.
+        // already sees both stores agree. run.db keeps each proof's full output; the live
+        // snapshot keeps only what the scheduler quotes.
         self.ctx.store.save_snapshot(&next).await?;
+        next.compact_proof_outputs();
         let mirrored = sync::mirror(&self.ctx, prev, &next).await;
         self.ctx.set_snap(next);
         for event in mirrored? {
@@ -176,8 +181,8 @@ impl RunLoop {
 
     /// Whether a (non-coordinator) task of `ticket` is still running in its worktree.
     fn ticket_busy(&self, ticket: &TicketId) -> bool {
-        self.inflight.iter().any(|key| {
-            !key.starts_with("exc:") && key.split(':').any(|part| part == ticket.as_str())
+        self.inflight.iter().any(|(key, action)| {
+            !key.starts_with("exc:") && subjects(action).iter().any(|s| s == ticket.as_str())
         })
     }
 
@@ -284,10 +289,11 @@ impl RunLoop {
 
     fn spawn(&mut self, action: SchedulerAction) {
         let key = action_key(&action);
-        if !self.inflight.insert(key.clone()) {
+        if self.inflight.contains_key(&key) {
             tracing::debug!(%key, "action already in flight");
             return;
         }
+        self.inflight.insert(key.clone(), action.clone());
         let ctx = Arc::clone(&self.ctx);
         self.tasks.spawn(async move {
             if let Err(err) = run_action(&ctx, action).await {
@@ -300,7 +306,8 @@ impl RunLoop {
         });
     }
 
-    /// Replays deferred task events, then re-dispatches whatever the snapshot shows pending.
+    /// After a restart or a halt, re-dispatches whatever the snapshot shows pending (and not
+    /// already running); then checks the run can still progress.
     async fn recover(&mut self) {
         let snap = self.ctx.snap();
         if snap.state == RunState::Paused {
@@ -313,7 +320,7 @@ impl RunLoop {
                     let event = SchedulerEvent::RunLaunched {
                         pre_split_tickets: Some(tickets),
                     };
-                    self.apply(event, false).await
+                    self.apply(event).await
                 }
                 Err(err) => Err(err),
             };
@@ -323,21 +330,59 @@ impl RunLoop {
             }
             return;
         }
-        for event in std::mem::take(&mut self.deferred) {
-            if let Err(err) = self.apply(event, true).await {
-                tracing::debug!(%err, "deferred event no longer applies");
-            }
-        }
-        for action in recover::pending_actions(&self.ctx.snap()) {
-            self.spawn(action);
+        if std::mem::take(&mut self.rederive) {
+            self.spawn_pending();
         }
         self.check_stall().await;
     }
 
-    /// An active run with nothing in flight can never progress on its own: halt it.
+    /// Spawns the snapshot's pending work, minus what is already in flight: a subject (a
+    /// ticket, the plan, the final checks, a judge, the audit, the fix) never runs twice.
+    fn spawn_pending(&mut self) {
+        let busy: Vec<String> = self.inflight.values().flat_map(subjects).collect();
+        for action in recover::pending_actions(&self.ctx.snap()) {
+            let action = match action {
+                SchedulerAction::StartBlindCouncil {
+                    round_id,
+                    plan,
+                    judges,
+                    head_sha,
+                    code_tree_oid,
+                } => {
+                    let judges: Vec<_> = judges
+                        .into_iter()
+                        .filter(|(j, _)| !busy.iter().any(|b| b == j.as_str()))
+                        .collect();
+                    if judges.is_empty() {
+                        continue;
+                    }
+                    SchedulerAction::StartBlindCouncil {
+                        round_id,
+                        plan,
+                        judges,
+                        head_sha,
+                        code_tree_oid,
+                    }
+                }
+                other if subjects(&other).iter().any(|s| busy.contains(s)) => continue,
+                other => other,
+            };
+            self.spawn(action);
+        }
+    }
+
+    /// An active run with nothing in flight cannot progress on its own. Work the snapshot
+    /// still shows pending is re-dispatched (once per stall); with none, the run halts.
     async fn check_stall(&mut self) {
         if !self.inflight.is_empty() || !is_active(self.ctx.snap().state) {
             return;
+        }
+        if !self.stall_rederived && self.last_rejection.is_none() {
+            self.stall_rederived = true;
+            self.spawn_pending();
+            if !self.inflight.is_empty() {
+                return;
+            }
         }
         let why = self.last_rejection.take().map_or_else(
             || "nothing is left in flight".to_owned(),
@@ -350,6 +395,8 @@ impl RunLoop {
     /// silently; `resume_run` re-drives it from the snapshot.
     async fn halt(&mut self, message: String) {
         tracing::warn!(run = %self.ctx.run_id, %message, "run halted");
+        // The halted task's work is gone from memory: resuming re-derives it.
+        self.rederive = true;
         let posted = self
             .ctx
             .store
@@ -364,112 +411,9 @@ impl RunLoop {
         };
         self.ctx.emit(event).await;
         if is_active(self.ctx.snap().state)
-            && let Err(err) = self.apply(SchedulerEvent::OwnerPaused, false).await
+            && let Err(err) = self.apply(SchedulerEvent::OwnerPaused).await
         {
             tracing::warn!(%err, "cannot pause the halted run");
         }
-    }
-}
-
-/// In-flight dedup key: the same stage of the same work is never run twice at once. A task's
-/// own follow-up action always has a different key (a task may still be finishing when the
-/// event it sent has already been applied).
-fn action_key(action: &SchedulerAction) -> String {
-    match action {
-        SchedulerAction::WakeCoordinatorKickoff => "kickoff".to_owned(),
-        SchedulerAction::WakeCoordinatorException(exc) => match exc {
-            CoordinatorException::FenceExpansionRequested { ticket_id, .. }
-            | CoordinatorException::ReviewRoundsExceeded { ticket_id, .. }
-            | CoordinatorException::SpecDispute { ticket_id, .. }
-            | CoordinatorException::MergeConflictEscalated { ticket_id, .. } => {
-                format!("exc:{ticket_id}")
-            }
-            CoordinatorException::FinalCheckFailed { check_id, .. } => {
-                format!("exc:check:{check_id}")
-            }
-        },
-        SchedulerAction::DispatchSpecAuthor { ticket_id } => format!("spec:{ticket_id}"),
-        SchedulerAction::RunRedTestCheck {
-            ticket_id, spec_id, ..
-        } => format!("red:{ticket_id}:{spec_id}"),
-        SchedulerAction::DispatchBuilder { ticket_id } => format!("build:{ticket_id}"),
-        SchedulerAction::RunFastCheck {
-            ticket_id,
-            commit_sha,
-        } => format!("fast:{ticket_id}:{commit_sha}"),
-        SchedulerAction::DispatchVerifier {
-            ticket_id,
-            lens,
-            commit_sha,
-        } => format!("verify:{}:{ticket_id}:{commit_sha}", lens.as_str()),
-        SchedulerAction::EnqueueMerge {
-            ticket_id,
-            commit_sha,
-        } => format!("merge:{ticket_id}:{commit_sha}"),
-        SchedulerAction::RunFinalChecks { code_tree_oid, .. } => format!("final:{code_tree_oid}"),
-        SchedulerAction::StartBlindCouncil { round_id, .. } => format!("council:{round_id}"),
-        SchedulerAction::StartTraceAudit { round_id, .. } => format!("audit:{round_id}"),
-        SchedulerAction::StartCouncilFixRound { round_id, .. } => format!("fix:{round_id}"),
-        _ => format!("once:{}", short_uuid(12)),
-    }
-}
-
-async fn run_action(ctx: &Arc<RunCtx>, action: SchedulerAction) -> Result<(), EngineError> {
-    match action {
-        SchedulerAction::WakeCoordinatorKickoff => coordinator::kickoff(ctx).await,
-        SchedulerAction::WakeCoordinatorException(exc) => coordinator::exception(ctx, exc).await,
-        SchedulerAction::DispatchSpecAuthor { ticket_id } => {
-            flow_spec::author(ctx, &ticket_id).await
-        }
-        SchedulerAction::RunRedTestCheck {
-            ticket_id,
-            spec_id,
-            commit_sha,
-            ..
-        } => flow_spec::red_test(ctx, &ticket_id, &spec_id, &commit_sha).await,
-        SchedulerAction::DispatchVerifier {
-            ticket_id,
-            lens: swarm_core::types::VerifierLens::SpecReview,
-            commit_sha,
-        } => flow_spec::review(ctx, &ticket_id, &commit_sha).await,
-        SchedulerAction::DispatchVerifier {
-            ticket_id,
-            commit_sha,
-            ..
-        } => flow_build::diff_review(ctx, &ticket_id, &commit_sha).await,
-        SchedulerAction::DispatchBuilder { ticket_id } => flow_build::build(ctx, &ticket_id).await,
-        SchedulerAction::RunFastCheck {
-            ticket_id,
-            commit_sha,
-        } => flow_build::fast_check(ctx, &ticket_id, &commit_sha).await,
-        SchedulerAction::EnqueueMerge {
-            ticket_id,
-            commit_sha,
-        } => merge::enqueue(ctx, &ticket_id, &commit_sha).await,
-        SchedulerAction::RunFinalChecks {
-            head_sha,
-            code_tree_oid,
-            required_project_checks,
-        } => final_checks::run(ctx, &head_sha, &code_tree_oid, &required_project_checks).await,
-        SchedulerAction::StartBlindCouncil {
-            round_id,
-            judges,
-            head_sha,
-            ..
-        } => council::start(ctx, &round_id, judges, &head_sha).await,
-        SchedulerAction::StartTraceAudit {
-            round_id,
-            finding_ids,
-        } => council::audit(ctx, &round_id, &finding_ids).await,
-        SchedulerAction::StartCouncilFixRound {
-            round_id,
-            confirmed_finding_ids,
-        } => council::fix(ctx, &round_id, &confirmed_finding_ids).await,
-        SchedulerAction::LockSpec { .. }
-        | SchedulerAction::OpenDecisionCard { .. }
-        | SchedulerAction::PauseRun { .. }
-        | SchedulerAction::ResumeRun
-        | SchedulerAction::CompleteRun { .. }
-        | SchedulerAction::CancelRun => Ok(()),
     }
 }

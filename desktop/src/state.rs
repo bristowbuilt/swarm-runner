@@ -245,6 +245,7 @@ mod tests {
                 status: DecisionStatus::Pending,
                 resolution_choice: None,
                 resolution_note: None,
+                reruns: Vec::new(),
             },
             created_at_utc: "2026-12-01T00:00:00Z".to_owned(),
             resolved_at_utc: None,

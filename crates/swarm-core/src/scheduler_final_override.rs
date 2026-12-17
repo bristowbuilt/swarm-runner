@@ -5,10 +5,11 @@ use crate::gates::{
 };
 use crate::ids::DecisionCardId;
 use crate::ports::validate_cost_cap;
-use crate::scheduler::require_state;
+use crate::scheduler::require_paused;
 use crate::scheduler_council::start_blind_council;
 use crate::scheduler_final::try_complete_run;
-use crate::scheduler_types::{PauseReason, RunSnapshot, RunState, SchedulerAction};
+use crate::scheduler_messages::SchedulerAction;
+use crate::scheduler_types::{PauseReason, RunSnapshot, RunState};
 
 pub(crate) fn handle_owner_paused(snapshot: &mut RunSnapshot) -> Vec<SchedulerAction> {
     if snapshot.state == RunState::Paused {
@@ -25,7 +26,7 @@ pub(crate) fn handle_owner_paused(snapshot: &mut RunSnapshot) -> Vec<SchedulerAc
 pub(crate) fn handle_owner_resumed(
     snapshot: &mut RunSnapshot,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    require_state(snapshot, RunState::Paused, "OwnerResumed")?;
+    require_paused(snapshot, "OwnerResumed")?;
     if snapshot.pause_reason != Some(PauseReason::OwnerRequested) {
         return Err(CoreError::InvalidTransition {
             from: RunState::Paused.as_str().to_owned(),
@@ -39,6 +40,8 @@ pub(crate) fn handle_owner_resumed(
     resume_from_pause(snapshot)
 }
 
+/// Lifts the pause; `settle` then releases the held work (and re-pauses if another card is
+/// still open).
 fn resume_from_pause(snapshot: &mut RunSnapshot) -> Result<Vec<SchedulerAction>, CoreError> {
     let Some(previous) = snapshot.paused_from.take() else {
         return Err(CoreError::CorruptState(
@@ -47,7 +50,7 @@ fn resume_from_pause(snapshot: &mut RunSnapshot) -> Result<Vec<SchedulerAction>,
     };
     snapshot.state = previous;
     snapshot.pause_reason = None;
-    Ok(vec![SchedulerAction::ResumeRun])
+    Ok(Vec::new())
 }
 
 pub(crate) fn handle_decision_resolved(
@@ -59,8 +62,12 @@ pub(crate) fn handle_decision_resolved(
     new_max_cost_usd: Option<f64>,
     new_max_turns_per_worker: Option<u32>,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    require_state(snapshot, RunState::Paused, "DecisionResolved")?;
-    let has_paused_from = snapshot.paused_from.is_some();
+    require_paused(snapshot, "DecisionResolved")?;
+    if snapshot.paused_from.is_none() {
+        return Err(CoreError::CorruptState(
+            "paused run has no paused_from state".to_owned(),
+        ));
+    }
     let raised = check_budget_raise(snapshot, new_max_cost_usd, new_max_turns_per_worker);
     let card = snapshot
         .decisions
@@ -88,37 +95,31 @@ pub(crate) fn handle_decision_resolved(
                 "new_max_turns_per_worker must be > 0".to_owned(),
             ));
         }
-        if !has_paused_from {
-            return Err(CoreError::CorruptState(
-                "paused run has no paused_from state".to_owned(),
-            ));
-        }
         raised?;
     }
     card.status = status;
     card.resolution_choice = choice;
     card.resolution_note = note;
-
-    match (status, kind) {
-        (DecisionStatus::Approved, DecisionKind::BudgetPause) => {
+    let reruns: Vec<SchedulerAction> = card.reruns.iter().map(|r| r.action.clone()).collect();
+    if status != DecisionStatus::Approved {
+        snapshot.set_stage(RunState::Cancelled);
+        return Ok(vec![SchedulerAction::CancelRun]);
+    }
+    resume_from_pause(snapshot)?;
+    match kind {
+        DecisionKind::BudgetPause => {
             if new_max_cost_usd.is_some() {
                 snapshot.budget.max_cost_usd = new_max_cost_usd;
             }
             if let Some(turns) = new_max_turns_per_worker {
                 snapshot.budget.max_turns_per_worker = turns;
             }
-            resume_from_pause(snapshot)
+            Ok(Vec::new())
         }
-        (DecisionStatus::Approved, DecisionKind::GateOverride) => council_or_complete(snapshot),
-        // The owner fixed the machine: resuming re-derives and re-runs the failed step.
-        (DecisionStatus::Approved, DecisionKind::EnvironmentFault) => resume_from_pause(snapshot),
-        (DecisionStatus::Approved, _) => try_complete_run(snapshot),
-        _ => {
-            snapshot.state = RunState::Cancelled;
-            snapshot.pause_reason = None;
-            snapshot.paused_from = None;
-            Ok(vec![SchedulerAction::CancelRun])
-        }
+        DecisionKind::GateOverride => council_or_complete(snapshot),
+        // The owner fixed the machine: exactly the steps that faulted run again.
+        DecisionKind::EnvironmentFault => Ok(reruns),
+        DecisionKind::CouncilEscalation => try_complete_run(snapshot),
     }
 }
 
@@ -152,17 +153,12 @@ fn council_or_complete(snapshot: &mut RunSnapshot) -> Result<Vec<SchedulerAction
                 .into_iter()
                 .any(|id| !has_proof(&ProofKind::ProjectCheck(id)));
         if full_check_ready && (spec_unrun || project_unrun) {
-            snapshot.state = RunState::FinalVerification;
-            snapshot.pause_reason = None;
-            snapshot.paused_from = None;
-            return Ok(vec![
-                SchedulerAction::ResumeRun,
-                SchedulerAction::RunFinalChecks {
-                    head_sha: head,
-                    code_tree_oid: tree,
-                    required_project_checks: snapshot.all_required_project_checks(),
-                },
-            ]);
+            snapshot.set_stage(RunState::FinalVerification);
+            return Ok(vec![SchedulerAction::RunFinalChecks {
+                head_sha: head,
+                code_tree_oid: tree,
+                required_project_checks: snapshot.all_required_project_checks(),
+            }]);
         }
     }
     let council_seen = snapshot
@@ -182,12 +178,7 @@ fn council_or_complete(snapshot: &mut RunSnapshot) -> Result<Vec<SchedulerAction
                 )
             });
         if only_council_left {
-            snapshot.pause_reason = None;
-            snapshot.paused_from = None;
-            // Replays task events deferred while the card was open.
-            let mut actions = vec![SchedulerAction::ResumeRun];
-            actions.extend(start_blind_council(snapshot)?);
-            return Ok(actions);
+            return start_blind_council(snapshot);
         }
     }
     try_complete_run(snapshot)

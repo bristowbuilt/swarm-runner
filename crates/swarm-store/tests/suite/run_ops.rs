@@ -130,8 +130,9 @@ async fn member_crud_and_token_lookup() -> TestResult {
 async fn turn_usage_round_trips_in_order() -> TestResult {
     let (_dir, _path, store) = run_store().await?;
     store.save_snapshot(&populated_snapshot()?).await?;
-    let rows = vec![
+    let mut rows = vec![
         TurnUsageRow {
+            id: 0,
             member: member("builder-1")?,
             role: None,
             final_text: String::new(),
@@ -149,6 +150,7 @@ async fn turn_usage_round_trips_in_order() -> TestResult {
             created_at_utc: "t1".to_owned(),
         },
         TurnUsageRow {
+            id: 0,
             member: member("scout")?,
             role: None,
             final_text: String::new(),
@@ -163,7 +165,10 @@ async fn turn_usage_round_trips_in_order() -> TestResult {
     let first = store.record_turn_usage(&rows[0]).await?;
     let second = store.record_turn_usage(&rows[1]).await?;
     assert!(second > first);
+    (rows[0].id, rows[1].id) = (first, second);
     assert_eq!(store.list_turn_usage(true).await?, rows);
+    assert_eq!(store.get_turn_usage(second).await?.as_ref(), Some(&rows[1]));
+    assert_eq!(store.get_turn_usage(second + 1).await?, None);
 
     let mut too_big = rows[1].clone();
     too_big.usage.input_tokens = u64::MAX;
@@ -228,6 +233,7 @@ async fn typed_domain_events_append_and_page() -> TestResult {
             card_id: DecisionCardId::parse("dc-1")?,
             kind: DecisionKind::GateOverride,
             title: "Override full_check_on_head".to_owned(),
+            excerpt: "rust: failed (exit 1)".to_owned(),
         },
         DomainEvent::DecisionResolved {
             run_id: run_id()?,

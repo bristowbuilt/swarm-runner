@@ -14,16 +14,21 @@ use crate::prompts::{
 };
 use crate::supervisor::TurnSpec;
 use swarm_core::ids::MemberName;
-use swarm_core::scheduler::{CoordinatorException, RunState, SchedulerEvent};
+use swarm_core::scheduler::{CoordinatorException, RunState, SchedulerAction, SchedulerEvent};
 use swarm_core::ticket::{Ticket, TicketDag};
 use swarm_core::types::RoleId;
 
 /// Planning attempts before the run reports an error.
 const PLAN_ATTEMPTS: usize = 2;
 
-fn turn(ctx: &RunCtx) -> TurnSpec {
+fn turn(ctx: &RunCtx, step: SchedulerAction) -> TurnSpec {
     let worktree = ctx.workspaces.run_root_path().to_path_buf();
-    TurnSpec::new(MemberName::coordinator(), RoleId::Coordinator, worktree)
+    TurnSpec::new(
+        MemberName::coordinator(),
+        RoleId::Coordinator,
+        worktree,
+        step,
+    )
 }
 
 fn tickets(plan: Vec<PlanTicket>) -> Vec<Ticket> {
@@ -34,8 +39,9 @@ fn tickets(plan: Vec<PlanTicket>) -> Vec<Ticket> {
 async fn propose_valid_dag(
     ctx: &RunCtx,
     revision: Option<(&[Ticket], &str)>,
+    step: SchedulerAction,
 ) -> Result<Option<TicketDag>, EngineError> {
-    let mut spec = turn(ctx);
+    let mut spec = turn(ctx, step);
     spec.contract = reply_contract(
         SUBMIT_PLAN,
         r#"{"tickets": [{"id": "t1", "title": "...", "goal": "...", "owned_paths": ["src/x.rs"], "depends_on": [], "acceptance_scenarios": ["...", "...", "..."]}]}"#,
@@ -74,34 +80,59 @@ async fn propose_valid_dag(
 }
 
 /// `WakeCoordinatorKickoff`: plan the DAG, run the cross-family `plan_review` gate when the
-/// rigour requires it (at most 1 bounded revision pass), and submit `PlanSubmitted`.
-pub(crate) async fn kickoff(ctx: &Arc<RunCtx>) -> Result<(), EngineError> {
-    let Some(initial_dag) = propose_valid_dag(ctx, None).await? else {
-        return Ok(());
-    };
-    let final_tickets = if ctx.snap().rigour.requires_plan_review() {
-        let Some(review) = review_plan(ctx, initial_dag.tickets()).await? else {
+/// rigour requires it (at most 1 bounded revision pass), and submit `PlanSubmitted`. A
+/// `draft` (and the review's `feedback`) skips the steps already done, so re-running a
+/// failed review or revision turn runs exactly that turn again.
+pub(crate) async fn kickoff(
+    ctx: &Arc<RunCtx>,
+    draft: Vec<Ticket>,
+    feedback: Option<String>,
+) -> Result<(), EngineError> {
+    let draft = if draft.is_empty() {
+        let step = SchedulerAction::kickoff();
+        let Some(dag) = propose_valid_dag(ctx, None, step).await? else {
             return Ok(());
         };
-        match review.verdict {
-            PlanReviewVerdict::Approve => initial_dag.into_tickets(),
-            PlanReviewVerdict::Revise => {
-                let feedback = review
+        dag.into_tickets()
+    } else {
+        TicketDag::new(draft)?.into_tickets()
+    };
+    let final_tickets = if ctx.snap().rigour.requires_plan_review() {
+        let feedback = if let Some(feedback) = feedback {
+            feedback
+        } else {
+            let step = SchedulerAction::WakeCoordinatorKickoff {
+                draft: draft.clone(),
+                feedback: None,
+            };
+            let Some(review) = review_plan(ctx, &draft, step).await? else {
+                return Ok(());
+            };
+            match review.verdict {
+                PlanReviewVerdict::Approve => {
+                    return ctx
+                        .submit(SchedulerEvent::PlanSubmitted { tickets: draft })
+                        .await;
+                }
+                PlanReviewVerdict::Revise => review
                     .feedback
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("Revise the ticket DAG to satisfy all 5 plan_review criteria.");
-                let Some(revised) =
-                    propose_valid_dag(ctx, Some((initial_dag.tickets(), feedback))).await?
-                else {
-                    return Ok(());
-                };
-                revised.into_tickets()
+                    .unwrap_or("Revise the ticket DAG to satisfy all 5 plan_review criteria.")
+                    .to_owned(),
             }
-        }
+        };
+        let step = SchedulerAction::WakeCoordinatorKickoff {
+            draft: draft.clone(),
+            feedback: Some(feedback.clone()),
+        };
+        let Some(revised) = propose_valid_dag(ctx, Some((&draft, &feedback)), step).await? else {
+            return Ok(());
+        };
+        revised.into_tickets()
     } else {
-        initial_dag.into_tickets()
+        draft
     };
     ctx.submit(SchedulerEvent::PlanSubmitted {
         tickets: final_tickets,
@@ -128,22 +159,22 @@ pub(crate) async fn exception(
     let _guard = ctx.exc_lock.lock().await;
     let snap = ctx.snap();
     if let CoordinatorException::FinalCheckFailed { check_id, .. } = &exc
-        && snap.state != expected_check_state(check_id)
+        && snap.stage() != expected_check_state(check_id)
     {
         // An earlier exception turn already moved the run on (new tickets, an owner card).
         tracing::debug!(
             run = %ctx.run_id,
             %check_id,
-            state = %snap.state.as_str(),
+            state = %snap.stage().as_str(),
             "stale check exception dropped"
         );
         return Ok(());
     }
-    let mut spec = turn(ctx);
+    let mut spec = turn(ctx, SchedulerAction::WakeCoordinatorException(exc.clone()));
     let mut brief = format!(
         "# Exception\n\n```json\n{}\n```\n\nRun state: {}\n\nRun goal:\n{}\n\n## Tickets\n",
         serde_json::to_string_pretty(&exc)?,
-        snap.state.as_str(),
+        snap.stage().as_str(),
         ctx.goal.trim()
     );
     for t in &snap.tickets {

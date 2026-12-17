@@ -194,3 +194,39 @@ async fn proofs_are_appended_not_rewritten() -> TestResult {
     assert!(matches!(err, StoreError::ConstraintViolation(_)), "{err:?}");
     Ok(())
 }
+
+#[tokio::test]
+async fn proof_output_stays_in_run_db_and_tickets_with_proofs_are_never_dropped() -> TestResult {
+    let (_dir, _path, store) = run_store().await?;
+    let mut snap = populated_snapshot()?;
+    let ticket = snap
+        .proofs
+        .iter()
+        .find_map(|p| p.ticket_id.clone())
+        .ok_or("no ticket proof")?;
+    let mut passed = snap.proofs[0].clone();
+    (passed.passed, passed.status) = (true, swarm_core::ports::CheckStatus::Passed);
+    passed.output = Some("x".repeat(20_000));
+    snap.proofs.push(passed);
+    store.save_snapshot(&snap).await?;
+
+    let loaded = store.load_snapshot().await?.ok_or("missing snapshot")?;
+    assert_eq!(loaded.proofs.last().and_then(|p| p.output.clone()), None);
+    let id = i64::try_from(snap.proofs.len())?;
+    let full = store.get_proof(id).await?.ok_or("missing proof")?;
+    assert_eq!(full.output.map(|o| o.len()), Some(20_000));
+    let listed = store.list_proofs(false).await?;
+    assert_eq!(listed.len(), snap.proofs.len());
+    assert!(listed.iter().all(|(_, p)| p.output.is_none()));
+
+    snap.tickets.retain(|t| t.id != ticket);
+    snap.specs.retain(|s| s.ticket_id != ticket);
+    let err = store
+        .save_snapshot(&snap)
+        .await
+        .err()
+        .ok_or("expected refusal")?;
+    assert!(matches!(err, StoreError::ConstraintViolation(_)), "{err:?}");
+    assert_eq!(store.list_proofs(false).await?.len(), snap.proofs.len());
+    Ok(())
+}

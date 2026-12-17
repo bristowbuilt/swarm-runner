@@ -79,7 +79,8 @@ forward! {
 
 impl HubMcpTarget {
     /// [`Self::resolve_decision`] for an agent (`hub-mcp`): it may reject any card and
-    /// approve a budget pause, but never approve a gate override or council escalation.
+    /// approve a budget pause, but never approve a gate override, a council escalation or an
+    /// environment fault (only the owner can say the machine is fixed).
     pub async fn resolve_decision_as_agent(
         &self,
         run_id: &RunId,
@@ -94,7 +95,9 @@ impl HubMcpTarget {
                 .ok_or_else(|| AppError::NotFound(format!("decision card '{card_id}'")))?;
             if matches!(
                 card.card.kind,
-                DecisionKind::GateOverride | DecisionKind::CouncilEscalation
+                DecisionKind::GateOverride
+                    | DecisionKind::CouncilEscalation
+                    | DecisionKind::EnvironmentFault
             ) {
                 return Err(AppError::Conflict(format!(
                     "decision card '{card_id}' is an owner gate decision: approve it as a human \

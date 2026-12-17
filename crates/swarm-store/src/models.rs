@@ -124,6 +124,9 @@ pub struct MemberSessionRow {
 /// it ended (completed, failed, timed out, cancelled).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TurnUsageRow {
+    /// The `run.db` row id (step `turn-<id>`); 0 on a row not yet recorded.
+    #[serde(default)]
+    pub id: i64,
     pub member: MemberName,
     /// `None` only on rows written before the role was recorded.
     #[serde(default)]

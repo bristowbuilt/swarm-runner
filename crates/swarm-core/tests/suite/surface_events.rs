@@ -110,6 +110,7 @@ fn failed_red_test_supersedes_the_draft() -> R {
             ticket_id: tid("t1")?,
             spec_id,
             evidence: hollow,
+            check: None,
         },
     )?;
     assert_eq!(snap.specs[0].state, SpecState::Superseded);

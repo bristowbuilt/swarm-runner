@@ -2,14 +2,14 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::council::{AuditVerdict, CouncilPlan, CouncilRound, JudgeFindingInput};
+use crate::council::CouncilRound;
 use crate::error::CoreError;
-use crate::gates::{DecisionCard, DecisionStatus, GateInput, ProofKind, ProofRecord};
-use crate::ids::{CommitSha, DecisionCardId, MemberName, RepoId, RunId, SpecId, TicketId, TreeOid};
-use crate::ports::{CheckStatus, RunRootState, TurnStatus};
-use crate::spec::{RedTestEvidence, SpecRecord, SpecVerdict};
+use crate::gates::{DecisionCard, DecisionKind, GateInput, ProofRecord};
+use crate::ids::{CommitSha, DecisionCardId, MemberName, RepoId, RunId, TicketId, TreeOid};
+use crate::scheduler_messages::SchedulerAction;
+use crate::spec::SpecRecord;
 use crate::ticket::Ticket;
-use crate::types::{BudgetConfig, ModelFamily, Rigour, SandboxMode, UsageMetrics, VerifierLens};
+use crate::types::{BudgetConfig, ModelFamily, Rigour, SandboxMode, UsageMetrics};
 
 /// Top-level lifecycle state of a run driven by `WorkflowScheduler`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -51,6 +51,18 @@ pub enum PauseReason {
     CouncilEscalated,
     OwnerRequested,
     EnvironmentFault,
+}
+
+impl PauseReason {
+    /// The pause an open card of `kind` holds the run in.
+    pub const fn for_card(kind: DecisionKind) -> Self {
+        match kind {
+            DecisionKind::GateOverride => Self::GateOverridePending,
+            DecisionKind::BudgetPause => Self::BudgetExceeded,
+            DecisionKind::CouncilEscalation => Self::CouncilEscalated,
+            DecisionKind::EnvironmentFault => Self::EnvironmentFault,
+        }
+    }
 }
 
 /// Rare exceptional condition that wakes `@coordinator` mid-run.
@@ -115,6 +127,10 @@ pub struct RunSnapshot {
     pub verify_sandbox_override: Option<SandboxMode>,
     pub next_decision_seq: u64,
     pub next_council_seq: u64,
+    /// Work the run produced while paused: a result that arrives during a pause is kept, and
+    /// what it leads to waits here (durably) until the pause lifts.
+    #[serde(default)]
+    pub held: Vec<SchedulerAction>,
 }
 
 impl RunSnapshot {
@@ -165,6 +181,7 @@ impl RunSnapshot {
             verify_sandbox_override: None,
             next_decision_seq: 1,
             next_council_seq: 1,
+            held: Vec::new(),
         })
     }
 
@@ -200,271 +217,56 @@ impl RunSnapshot {
         DecisionCardId::parse(&format!("dc-{seq}"))
     }
 
-    pub(crate) fn all_required_project_checks(&self) -> Vec<String> {
+    /// The stage the run is in, paused or not.
+    pub fn stage(&self) -> RunState {
+        match (self.state, self.paused_from) {
+            (RunState::Paused, Some(from)) => from,
+            (state, _) => state,
+        }
+    }
+
+    /// Moves the run to `stage`; while paused the pause stays and only the stage it returns
+    /// to moves. A terminal stage ends any pause.
+    pub(crate) fn set_stage(&mut self, stage: RunState) {
+        if self.state == RunState::Paused && !stage.is_terminal() {
+            self.paused_from = Some(stage);
+            return;
+        }
+        self.state = stage;
+        if stage.is_terminal() {
+            self.pause_reason = None;
+            self.paused_from = None;
+            self.held.clear();
+        }
+    }
+
+    /// The pending owner card that holds the run, if any (the oldest first).
+    pub fn pending_card(&self) -> Option<&DecisionCard> {
+        self.decisions
+            .iter()
+            .find(|c| c.status == crate::gates::DecisionStatus::Pending)
+    }
+
+    /// `run.db` keeps every proof's output; the live snapshot keeps only what the scheduler
+    /// quotes (the tail of a failed check), so the copies every reader takes stay small.
+    pub fn compact_proof_outputs(&mut self) {
+        for proof in &mut self.proofs {
+            proof.output = match proof.output.take() {
+                Some(out) if !proof.passed => {
+                    Some(crate::ports::tail(&out, crate::ports::DETAIL_OUTPUT_BYTES).to_owned())
+                }
+                _ => None,
+            };
+        }
+    }
+
+    /// The project checks this run must pass: the required set plus `formal` when the
+    /// rigour requires it.
+    pub fn all_required_project_checks(&self) -> Vec<String> {
         let mut checks = self.required_project_checks.clone();
         if self.rigour.requires_formal_check() && !checks.iter().any(|c| c == "formal") {
             checks.push("formal".to_owned());
         }
         checks
     }
-}
-
-#[derive(Debug)]
-pub(crate) struct FastCheckPayload {
-    pub ticket_id: TicketId,
-    pub commit_sha: CommitSha,
-    pub code_tree_oid: TreeOid,
-    pub actor: MemberName,
-    pub status: CheckStatus,
-    pub summary: String,
-    pub output: Option<String>,
-    pub duration_ms: u64,
-    pub timestamp_utc: String,
-}
-
-#[derive(Debug)]
-pub(crate) struct DiffSignoffPayload {
-    pub ticket_id: TicketId,
-    pub reviewer: MemberName,
-    pub builder: MemberName,
-    pub commit_sha: CommitSha,
-    pub code_tree_oid: TreeOid,
-    pub approved: bool,
-    pub summary: String,
-    pub timestamp_utc: String,
-}
-
-#[derive(Debug)]
-pub(crate) struct FinalCheckPayload {
-    pub kind: ProofKind,
-    pub commit_sha: CommitSha,
-    pub new_run_root_head: Option<CommitSha>,
-    pub code_tree_oid: TreeOid,
-    pub actor: MemberName,
-    pub status: CheckStatus,
-    pub summary: String,
-    pub output: Option<String>,
-    pub duration_ms: u64,
-    pub timestamp_utc: String,
-}
-
-/// Events fed into `WorkflowScheduler::advance`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum SchedulerEvent {
-    RunLaunched {
-        pre_split_tickets: Option<Vec<Ticket>>,
-    },
-    PlanSubmitted {
-        tickets: Vec<Ticket>,
-    },
-    TicketsAppended {
-        tickets: Vec<Ticket>,
-    },
-    SpecSubmitted {
-        ticket_id: TicketId,
-        spec_id: SpecId,
-        author: MemberName,
-        commit_sha: CommitSha,
-        test_paths: Vec<String>,
-        non_goals: Vec<String>,
-    },
-    RedTestEvaluated {
-        ticket_id: TicketId,
-        spec_id: SpecId,
-        evidence: RedTestEvidence,
-    },
-    SpecVerdictSubmitted {
-        ticket_id: TicketId,
-        spec_id: SpecId,
-        verdict: SpecVerdict,
-        file_hashes: BTreeMap<String, String>,
-    },
-    BuilderCommitted {
-        ticket_id: TicketId,
-        builder: MemberName,
-        commit_sha: CommitSha,
-    },
-    FastCheckCompleted {
-        ticket_id: TicketId,
-        commit_sha: CommitSha,
-        code_tree_oid: TreeOid,
-        actor: MemberName,
-        status: CheckStatus,
-        summary: String,
-        /// Tail of the check's output (`CheckOutcome::output_excerpt`).
-        #[serde(default)]
-        output: Option<String>,
-        #[serde(default)]
-        duration_ms: u64,
-        timestamp_utc: String,
-    },
-    DiffSignoffSubmitted {
-        ticket_id: TicketId,
-        reviewer: MemberName,
-        builder: MemberName,
-        commit_sha: CommitSha,
-        code_tree_oid: TreeOid,
-        approved: bool,
-        summary: String,
-        timestamp_utc: String,
-    },
-    MergeCompleted {
-        ticket_id: TicketId,
-        merged_sha: CommitSha,
-        run_root: RunRootState,
-    },
-    MergeConflict {
-        ticket_id: TicketId,
-        detail: String,
-    },
-    FinalCheckCompleted {
-        kind: ProofKind,
-        /// Commit the proof ran on.
-        commit_sha: CommitSha,
-        /// Artifact commit a passing `ProjectCheck` added on top of `run_root_head`
-        /// (`CheckOutcome::artifact_commit`); `None` leaves `run_root_head` untouched.
-        new_run_root_head: Option<CommitSha>,
-        code_tree_oid: TreeOid,
-        actor: MemberName,
-        status: CheckStatus,
-        summary: String,
-        #[serde(default)]
-        output: Option<String>,
-        #[serde(default)]
-        duration_ms: u64,
-        timestamp_utc: String,
-    },
-    CouncilJudgeSubmitted {
-        round_id: String,
-        judge: MemberName,
-        judge_family: ModelFamily,
-        findings: Vec<JudgeFindingInput>,
-    },
-    CouncilAuditSubmitted {
-        round_id: String,
-        finding_id: u64,
-        auditor: MemberName,
-        verdict: AuditVerdict,
-        note: Option<String>,
-    },
-    CouncilFixMerged {
-        round_id: String,
-        run_root: RunRootState,
-    },
-    TurnUsageRecorded {
-        member: MemberName,
-        usage: UsageMetrics,
-        member_turns: u32,
-    },
-    /// A turn ended without a reply (after any same-model retries): `step` is its step id,
-    /// `model` `provider/model`, `error` the step record's error text.
-    TurnFailed {
-        member: MemberName,
-        step: String,
-        model: String,
-        status: TurnStatus,
-        error: String,
-    },
-    CoordinatorExceptionRaised(CoordinatorException),
-    DecisionResolved {
-        card_id: DecisionCardId,
-        status: DecisionStatus,
-        choice: Option<String>,
-        note: Option<String>,
-        new_max_cost_usd: Option<f64>,
-        new_max_turns_per_worker: Option<u32>,
-    },
-    TicketRetried {
-        ticket_id: TicketId,
-    },
-    TicketCancelled {
-        ticket_id: TicketId,
-    },
-    /// `@coordinator` supersedes a defective spec and returns the ticket to `@spec-author`.
-    TicketRespecced {
-        ticket_id: TicketId,
-        reason: String,
-    },
-    /// Project checks the run's diff triggered (path globs) on top of the launch set.
-    RequiredChecksUpdated {
-        check_ids: Vec<String>,
-    },
-    /// `@coordinator` asks the owner to decide on a final-verification gate.
-    GateOverrideRequested {
-        gate_id: String,
-        reason: String,
-    },
-    OwnerPaused,
-    OwnerResumed,
-    OwnerCancelled,
-}
-
-/// Side-effect commands emitted by pure `WorkflowScheduler::advance`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum SchedulerAction {
-    WakeCoordinatorKickoff,
-    WakeCoordinatorException(CoordinatorException),
-    DispatchSpecAuthor {
-        ticket_id: TicketId,
-    },
-    RunRedTestCheck {
-        ticket_id: TicketId,
-        spec_id: SpecId,
-        commit_sha: CommitSha,
-        test_paths: Vec<String>,
-    },
-    LockSpec {
-        ticket_id: TicketId,
-        spec_id: SpecId,
-    },
-    DispatchBuilder {
-        ticket_id: TicketId,
-    },
-    RunFastCheck {
-        ticket_id: TicketId,
-        commit_sha: CommitSha,
-    },
-    DispatchVerifier {
-        ticket_id: TicketId,
-        lens: VerifierLens,
-        commit_sha: CommitSha,
-    },
-    EnqueueMerge {
-        ticket_id: TicketId,
-        commit_sha: CommitSha,
-    },
-    RunFinalChecks {
-        head_sha: CommitSha,
-        code_tree_oid: TreeOid,
-        required_project_checks: Vec<String>,
-    },
-    StartBlindCouncil {
-        round_id: String,
-        plan: CouncilPlan,
-        judges: Vec<(MemberName, ModelFamily)>,
-        head_sha: CommitSha,
-        code_tree_oid: TreeOid,
-    },
-    StartTraceAudit {
-        round_id: String,
-        finding_ids: Vec<u64>,
-    },
-    StartCouncilFixRound {
-        round_id: String,
-        confirmed_finding_ids: Vec<u64>,
-    },
-    OpenDecisionCard {
-        card_id: DecisionCardId,
-    },
-    PauseRun {
-        reason: PauseReason,
-    },
-    ResumeRun,
-    CompleteRun {
-        /// Owner-decision and CLI-waived gate codes, persisted for audit.
-        waived_gates: Vec<String>,
-    },
-    CancelRun,
 }

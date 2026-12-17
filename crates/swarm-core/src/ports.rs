@@ -121,6 +121,26 @@ impl CheckStatus {
             Self::MissingTool | Self::EnvironmentFailure => Some(Fault::Environment),
         }
     }
+
+    /// The status of a suite holding both parts. A part that could not run makes the whole
+    /// suite an environment fault (its other results say nothing about the code), so
+    /// `MissingTool` > `EnvironmentFailure` > `Failed` > `Passed`.
+    #[must_use]
+    pub const fn worst(self, other: Self) -> Self {
+        const fn rank(s: CheckStatus) -> u8 {
+            match s {
+                CheckStatus::Passed => 0,
+                CheckStatus::Failed => 1,
+                CheckStatus::EnvironmentFailure => 2,
+                CheckStatus::MissingTool => 3,
+            }
+        }
+        if rank(other) > rank(self) {
+            other
+        } else {
+            self
+        }
+    }
 }
 
 /// Output emitted by `swarm-checks` for a check run.
@@ -163,6 +183,9 @@ impl CheckOutcome {
 
 /// Bytes of a step's output quoted in exceptions and decision cards (the record keeps more).
 pub const DETAIL_OUTPUT_BYTES: usize = 4 * 1024;
+
+/// Bytes of a card body a `DomainEvent::DecisionOpened` carries.
+pub const DECISION_EXCERPT_BYTES: usize = 512;
 
 /// The last `max_bytes` of `text`, cut on a char boundary: errors are printed last.
 pub fn tail(text: &str, max_bytes: usize) -> &str {
@@ -355,6 +378,10 @@ pub enum DomainEvent {
         /// What the owner is asked, in plain words (the card body has the evidence).
         #[serde(default)]
         title: String,
+        /// The end of the card body (where its error is), at most
+        /// [`DECISION_EXCERPT_BYTES`]: enough for a notice, never the whole record.
+        #[serde(default)]
+        excerpt: String,
     },
     DecisionResolved {
         run_id: RunId,

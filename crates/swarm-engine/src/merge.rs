@@ -1,26 +1,28 @@
 //! `MergeCoordinator`: the per-run merge train. A candidate is merged speculatively into
-//! `merge-tmp` and fast-checked there; only a passing candidate advances `run-root`. A
-//! conflict or failing candidate leaves `run-root` untouched and retargets the builder's
-//! worktree onto the current `run-root` head.
+//! `merge-tmp` and fast-checked there (a step record like any check); only a passing
+//! candidate advances `run-root`. A conflict or failing candidate leaves `run-root` untouched
+//! and retargets the builder's worktree onto the current `run-root` head; a check that could
+//! not run touches nothing (the scheduler pauses on it and lands the same head again).
 
 use std::sync::Arc;
 
-use swarm_core::gates::ProofKind;
+use swarm_core::gates::{ProofKind, ProofRecord};
 use swarm_core::ids::{CommitSha, TicketId};
-use swarm_core::ports::{CheckStatus, MergeOutcome, RunRootState};
+use swarm_core::ports::{CheckStatus, Fault, MergeOutcome, RunRootState};
 use swarm_core::scheduler::{RunSnapshot, SchedulerEvent};
 use swarm_core::spec::SpecState;
 use swarm_git::MergePrep;
 
-use crate::context::{RunCtx, lock};
+use crate::context::{RunCtx, lock, proof_record};
 use crate::error::EngineError;
 use crate::flow_build::builder_name;
 
-/// Result of trying to land one head on `run-root`.
+/// Result of trying to land one head on `run-root`, with the speculative fast check's step
+/// record when it ran.
 #[derive(Debug)]
 pub(crate) enum Landing {
-    Landed(RunRootState),
-    Bounced(String),
+    Landed(RunRootState, Option<ProofRecord>),
+    Bounced(String, Option<ProofRecord>),
 }
 
 /// `EnqueueMerge`: `MergeCompleted`, or `MergeConflict` after retargeting the builder.
@@ -29,15 +31,27 @@ pub(crate) async fn enqueue(
     ticket_id: &TicketId,
     commit: &CommitSha,
 ) -> Result<(), EngineError> {
-    match land(ctx, commit).await? {
-        Landing::Landed(run_root) => {
+    match land(ctx, commit, Some(ticket_id)).await? {
+        Landing::Landed(run_root, check) => {
             ctx.send(SchedulerEvent::MergeCompleted {
                 ticket_id: ticket_id.clone(),
                 merged_sha: run_root.run_root_head.clone(),
                 run_root,
+                check,
             });
         }
-        Landing::Bounced(detail) => {
+        Landing::Bounced(detail, check)
+            if check
+                .as_ref()
+                .is_some_and(|c| c.status.fault() == Some(Fault::Environment)) =>
+        {
+            ctx.send(SchedulerEvent::MergeConflict {
+                ticket_id: ticket_id.clone(),
+                detail,
+                check,
+            });
+        }
+        Landing::Bounced(detail, check) => {
             // The real branch tip: what the next speculative merge will merge against.
             let run_ref = format!("refs/heads/{}", ctx.workspaces.run_branch());
             let head = swarm_git::tree::rev_parse(ctx.repo_path(), &run_ref).await?;
@@ -56,6 +70,7 @@ pub(crate) async fn enqueue(
             ctx.send(SchedulerEvent::MergeConflict {
                 ticket_id: ticket_id.clone(),
                 detail,
+                check,
             });
         }
     }
@@ -63,12 +78,18 @@ pub(crate) async fn enqueue(
 }
 
 /// Speculative merge + fast check, then commit with every reviewed head and locked spec path.
-pub(crate) async fn land(ctx: &RunCtx, head: &CommitSha) -> Result<Landing, EngineError> {
+/// The check's record belongs to `ticket` (none for a council fix).
+pub(crate) async fn land(
+    ctx: &RunCtx,
+    head: &CommitSha,
+    ticket: Option<&TicketId>,
+) -> Result<Landing, EngineError> {
     let speculative = match ctx.workspaces.prepare_speculative_merge(head).await? {
         MergePrep::Conflict(detail) => {
-            return Ok(Landing::Bounced(format!(
-                "conflicts with run-root: {detail}"
-            )));
+            return Ok(Landing::Bounced(
+                format!("conflicts with run-root: {detail}"),
+                None,
+            ));
         }
         MergePrep::Ready(speculative) => speculative,
     };
@@ -79,20 +100,31 @@ pub(crate) async fn land(ctx: &RunCtx, head: &CommitSha) -> Result<Landing, Engi
         .checks
         .run_fast_check(&check, Some(&ctx.base_sha))
         .await?;
+    let proof = proof_record(&outcome, ticket.cloned())?;
     if outcome.status != CheckStatus::Passed {
         speculative.abort().await?;
+        let what = if outcome.status.fault() == Some(Fault::Environment) {
+            "could not run"
+        } else {
+            "failed"
+        };
         let detail = outcome.output_excerpt.unwrap_or_default();
-        return Ok(Landing::Bounced(format!(
-            "speculative fast check failed on the merged candidate: {}\n{detail}",
-            outcome.summary
-        )));
+        return Ok(Landing::Bounced(
+            format!(
+                "speculative fast check {what} on the merged candidate: {}\n{detail}",
+                outcome.summary
+            ),
+            Some(proof),
+        ));
     }
     let snap = ctx.snap();
     let reviewed = reviewed_heads(ctx, &snap);
     let locked = locked_spec_paths(&snap);
     Ok(match speculative.commit(&reviewed, &locked).await? {
-        MergeOutcome::FastForwarded(state) | MergeOutcome::Merged(state) => Landing::Landed(state),
-        MergeOutcome::Conflict(detail) => Landing::Bounced(detail),
+        MergeOutcome::FastForwarded(state) | MergeOutcome::Merged(state) => {
+            Landing::Landed(state, Some(proof))
+        }
+        MergeOutcome::Conflict(detail) => Landing::Bounced(detail, Some(proof)),
     })
 }
 

@@ -164,7 +164,7 @@ impl Shared {
 pub(crate) enum Msg {
     /// A scheduler event; `reply` reports whether the scheduler accepted it.
     Event {
-        event: SchedulerEvent,
+        event: Box<SchedulerEvent>,
         reply: Option<oneshot::Sender<Result<(), EngineError>>>,
     },
     /// A finished turn's spend; the reply says whether its output may be acted on.
@@ -243,7 +243,14 @@ impl RunCtx {
 
     /// Feeds `event` to the loop (dropped silently once the loop has stopped).
     pub(crate) fn send(&self, event: SchedulerEvent) {
-        if self.tx.send(Msg::Event { event, reply: None }).is_err() {
+        if self
+            .tx
+            .send(Msg::Event {
+                event: Box::new(event),
+                reply: None,
+            })
+            .is_err()
+        {
             tracing::debug!(run = %self.run_id, "event after run loop stopped");
         }
     }
@@ -364,7 +371,7 @@ impl RunCtx {
         let (reply, verdict) = oneshot::channel();
         self.tx
             .send(Msg::Event {
-                event,
+                event: Box::new(event),
                 reply: Some(reply),
             })
             .map_err(|e| EngineError::Conflict(format!("run '{}' stopped: {e}", self.run_id)))?;
@@ -446,6 +453,26 @@ pub(crate) fn hub_secret_paths(home: &Path) -> Vec<String> {
 /// The member name hub-run checks are recorded under.
 pub(crate) fn hub_actor() -> Result<MemberName, EngineError> {
     Ok(MemberName::parse("hub")?)
+}
+
+/// The step record of a check the hub ran (`ticket` names its ticket, if any).
+pub(crate) fn proof_record(
+    outcome: &swarm_core::ports::CheckOutcome,
+    ticket_id: Option<swarm_core::ids::TicketId>,
+) -> Result<swarm_core::gates::ProofRecord, EngineError> {
+    Ok(swarm_core::gates::ProofRecord {
+        ticket_id,
+        kind: outcome.kind.clone(),
+        commit_sha: outcome.commit_sha.clone(),
+        code_tree_oid: outcome.code_tree_oid.clone(),
+        actor: hub_actor()?,
+        passed: outcome.status == swarm_core::ports::CheckStatus::Passed,
+        status: outcome.status,
+        summary: outcome.summary.clone(),
+        output: outcome.output_excerpt.clone(),
+        duration_ms: outcome.duration_ms,
+        created_at_utc: now_utc(),
+    })
 }
 
 /// `text` cut to `max` bytes on a char boundary.

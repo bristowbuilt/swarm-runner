@@ -2,7 +2,7 @@
 //! snapshot change implies.
 
 use swarm_core::gates::DecisionStatus;
-use swarm_core::ports::DomainEvent;
+use swarm_core::ports::{DECISION_EXCERPT_BYTES, DomainEvent, tail};
 use swarm_core::scheduler::RunSnapshot;
 use swarm_store::{HubStore, StoreError};
 
@@ -44,6 +44,7 @@ pub(crate) async fn mirror(
                     card_id: card.id.clone(),
                     kind: card.kind,
                     title: card.title.clone(),
+                    excerpt: tail(card.body.trim(), DECISION_EXCERPT_BYTES).to_owned(),
                 });
                 if card.status != DecisionStatus::Pending {
                     resolve_card(hub, card, &now).await?;
@@ -57,6 +58,8 @@ pub(crate) async fn mirror(
                     status: card.status,
                 });
             }
+            // A pending card that changed (another faulted step joined it).
+            Some(old) if old != card => hub.upsert_decision_card(card, &now).await?,
             Some(_) => {}
         }
     }

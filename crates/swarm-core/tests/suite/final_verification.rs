@@ -119,18 +119,28 @@ fn usage_after_completion_is_kept_and_other_events_are_rejected() -> R {
 }
 
 #[test]
-fn coordinator_exception_is_rejected_while_paused() -> R {
+fn coordinator_exception_raised_while_paused_waits_for_the_resume() -> R {
     let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
     launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
     adv(&mut snap, SchedulerEvent::OwnerPaused)?;
+    let exc = CoordinatorException::FinalCheckFailed {
+        check_id: "x".to_owned(),
+        detail: "y".to_owned(),
+    };
     let raised = adv(
         &mut snap,
-        SchedulerEvent::CoordinatorExceptionRaised(CoordinatorException::FinalCheckFailed {
-            check_id: "x".to_owned(),
-            detail: "y".to_owned(),
-        }),
+        SchedulerEvent::CoordinatorExceptionRaised(exc.clone()),
+    )?;
+    assert_eq!(raised, Vec::new());
+    assert_eq!(snap.held.len(), 1);
+    assert_eq!(
+        adv(&mut snap, SchedulerEvent::OwnerResumed)?,
+        vec![
+            SchedulerAction::ResumeRun,
+            SchedulerAction::WakeCoordinatorException(exc)
+        ]
     );
-    assert!(matches!(raised, Err(CoreError::InvalidTransition { .. })));
+    assert_eq!(snap.held, Vec::new());
     Ok(())
 }
 
@@ -266,6 +276,7 @@ fn gate_override_after_council_fix_round_starts_second_blind_council() -> R {
         SchedulerEvent::CouncilFixMerged {
             round_id: "council-1".to_owned(),
             run_root: run_root('2', 1, 2, &hashes)?,
+            check: None,
         },
     )?;
 

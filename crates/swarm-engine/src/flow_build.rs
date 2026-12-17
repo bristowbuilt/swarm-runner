@@ -8,8 +8,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use swarm_core::ids::{CommitSha, MemberName, TicketId};
 use swarm_core::paths::{verify_builder_paths, verify_protected_check_paths};
-use swarm_core::ports::CheckStatus;
-use swarm_core::scheduler::{CoordinatorException, SchedulerEvent};
+use swarm_core::ports::Fault;
+use swarm_core::scheduler::{CoordinatorException, SchedulerAction, SchedulerEvent};
 use swarm_core::spec::{SpecRecord, SpecState};
 use swarm_core::ticket::{Ticket, compose_ticket_prompt};
 use swarm_core::types::{RoleId, VerifierLens};
@@ -63,7 +63,10 @@ pub(crate) async fn build(ctx: &Arc<RunCtx>, ticket_id: &TicketId) -> Result<(),
             spec.test_paths.join("\n- ")
         );
     }
-    let mut turn = TurnSpec::new(member.clone(), RoleId::Builder, worktree.clone());
+    let step = SchedulerAction::DispatchBuilder {
+        ticket_id: ticket_id.clone(),
+    };
+    let mut turn = TurnSpec::new(member.clone(), RoleId::Builder, worktree.clone(), step);
     turn.ticket_id = Some(ticket_id.clone());
     turn.contract = reply_contract(SUBMIT_BUILD, r#"{"summary": "what changed and why"}"#);
     let mut violations = Vec::new();
@@ -204,7 +207,9 @@ pub(crate) async fn fast_check(
         .checks
         .run_fast_check(&check, Some(&ctx.base_sha))
         .await?;
-    if outcome.status != CheckStatus::Passed {
+    // Only a check the code failed is the builder's to fix; one that could not run is the
+    // owner's (an environment card).
+    if outcome.status.fault() == Some(Fault::Work) {
         let detail = outcome.output_excerpt.as_deref().unwrap_or("");
         let body = format!("fast check failed: {}\n{detail}", outcome.summary);
         ctx.feedback(builder_name(ticket_id)?.as_str(), &body).await;
@@ -241,7 +246,12 @@ pub(crate) async fn diff_review(
     let from = ticket_diff_base(ctx, &ticket, commit).await?;
     let diff = unified_diff(repo, from.as_str(), commit.as_str()).await?;
     let member = MemberName::parse(&scoped_name("review", ticket_id.as_str()))?;
-    let mut turn = TurnSpec::new(member.clone(), RoleId::Verifier, worktree);
+    let step = SchedulerAction::DispatchVerifier {
+        ticket_id: ticket_id.clone(),
+        lens: VerifierLens::DiffReview,
+        commit_sha: commit.clone(),
+    };
+    let mut turn = TurnSpec::new(member.clone(), RoleId::Verifier, worktree, step);
     turn.lens = Some(VerifierLens::DiffReview);
     turn.ticket_id = Some(ticket_id.clone());
     turn.avoid_family = ctx.member_family(&builder).await?;

@@ -252,6 +252,7 @@ fn pending_card(run: &str) -> Res<HubDecisionEntry> {
             status: DecisionStatus::Pending,
             resolution_choice: None,
             resolution_note: None,
+            reruns: Vec::new(),
         },
         created_at_utc: "2026-01-01T00:00:00Z".to_owned(),
         resolved_at_utc: None,
@@ -306,6 +307,20 @@ fn tray_summary_and_notifications_fire_once_per_transition() -> Res<()> {
     assert!(
         tracker.ingest_event(&done).is_none(),
         "duplicate event suppressed"
+    );
+    // A live card says what it asks.
+    let opened = DomainEvent::DecisionOpened {
+        run_id: RunId::parse("r1")?,
+        card_id: swarm_core::ids::DecisionCardId::parse("dc-2")?,
+        kind: swarm_core::gates::DecisionKind::EnvironmentFault,
+        title: "Check `full_check` could not run on this machine (proof-3)".to_owned(),
+        excerpt: "cargo: not found".to_owned(),
+    };
+    let asked = tracker.ingest_event(&opened).ok_or("no decision notice")?;
+    assert_eq!(asked.title, "ALPHA needs a decision");
+    assert_eq!(
+        asked.body,
+        "Check `full_check` could not run on this machine (proof-3)"
     );
     let unknown = DomainEvent::RunCompleted {
         run_id: RunId::parse("zz")?,

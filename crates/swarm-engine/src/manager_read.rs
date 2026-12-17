@@ -2,6 +2,7 @@
 //! records (members, board, usage, events, council rounds), live or from `run.db` on disk.
 
 use swarm_core::council::CouncilRound;
+use swarm_core::gates::ProofRecord;
 use swarm_core::ids::{RepoId, RunId};
 use swarm_core::ports::DomainEvent;
 use swarm_core::scheduler::RunSnapshot;
@@ -97,6 +98,37 @@ impl EngineManager {
     ) -> Result<Vec<TurnUsageRow>, EngineError> {
         let store = self.run_store(run_id).await?;
         Ok(store.list_turn_usage(with_text).await?)
+    }
+
+    /// The run's proofs (`proof-<id>`), oldest first; `with_output` also loads each output.
+    pub async fn list_proofs(
+        &self,
+        run_id: &RunId,
+        with_output: bool,
+    ) -> Result<Vec<(i64, ProofRecord)>, EngineError> {
+        Ok(self
+            .run_store(run_id)
+            .await?
+            .list_proofs(with_output)
+            .await?)
+    }
+
+    /// One proof's full record, output included.
+    pub async fn get_proof(
+        &self,
+        run_id: &RunId,
+        id: i64,
+    ) -> Result<Option<ProofRecord>, EngineError> {
+        Ok(self.run_store(run_id).await?.get_proof(id).await?)
+    }
+
+    /// One turn attempt (`turn-<id>`), final text included.
+    pub async fn get_turn_usage(
+        &self,
+        run_id: &RunId,
+        id: i64,
+    ) -> Result<Option<TurnUsageRow>, EngineError> {
+        Ok(self.run_store(run_id).await?.get_turn_usage(id).await?)
     }
 
     /// The run's persisted domain events after `after_seq`.

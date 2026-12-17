@@ -226,3 +226,32 @@ async fn full_only_repo_checks_without_jigs_defer_fast_check_to_full() -> TestRe
     assert_eq!(missing.status, CheckStatus::MissingTool, "{missing:?}");
     Ok(())
 }
+
+/// A `[checks]` program that is not installed is a missing tool (an environment fault the
+/// owner fixes), never a code failure, and the commands after it do not run.
+#[tokio::test]
+async fn a_repo_check_whose_program_is_not_installed_is_a_missing_tool() -> TestResult {
+    use std::sync::Arc;
+    use swarm_checks::{BuildJobLimiter, CheckCache, CheckRunner, ProjectCheckRegistry};
+
+    let repo = Repo::new()?;
+    repo.write(
+        ".swarm.toml",
+        "[checks]\nfull = [[\"swarm-no-such-check-binary\"], [\"git\", \"--version\"]]\n",
+    )?;
+    let base = repo.commit("missing check binary")?;
+    let absent = repo.scratch().join("absent-global.toml");
+    let cfg = load_effective_config_at_base(Some(&absent), &repo.path, &base).await?;
+    let runner = CheckRunner::new(
+        JigRegistry::load_at_base(&repo.path, &base, &cfg.jigs).await?,
+        ProjectCheckRegistry::new(),
+        BuildJobLimiter::new(2)?,
+        Arc::new(CheckCache::new()),
+    );
+    let mut ctx = repo.ctx(&base, &base).await?;
+    ctx.effective_config = cfg;
+    let full = runner.run_full_check(&ctx).await?;
+    assert_eq!(full.status, CheckStatus::MissingTool, "{full:?}");
+    assert!(!full.summary.contains("git --version"), "{}", full.summary);
+    Ok(())
+}
