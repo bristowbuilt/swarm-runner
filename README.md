@@ -124,6 +124,17 @@ Commands (each has `--help`):
      TypeSafe Jev (`typesafe/jev-1.14`) for fast (~300 ms, ~$0.0003/run) brief routing,
      verification-lever selection, PDD fault-matrix checks, and PR-comment triage. It fails open
      cleanly to deterministic Rust rules if omitted or unreachable.
+   - **Direct OpenAI routing (optional).** In Settings → Secrets, add the custom key
+     `SWARM_OPENAI_ROUTING_KEY` with an OpenAI API key. This opts the whole Hub into
+     sending routing inputs (briefs, specifications and PR comments) to OpenAI's
+     `gpt-4.1-mini` with structured outputs. API usage is billed separately from Codex.
+     The Hub keeps this key out of agent environments. Saving `OPENAI_API_KEY` alone
+     does not enable routing. The routing key takes precedence over OpenRouter and
+     the Jev model setting. Remove it to restore the prior behavior.
+     Existing timeouts, confidence thresholds, explicit overrides and deterministic
+     fallback still apply. Confidence is self-reported. Receipts report zero for
+     unknown cost. Doctor's `jev_configured` indicates a saved routing key for
+     either backend and does not check quota.
 3. **Add a repository.** Click **+ Add** and point to a local git checkout.
 4. **Plan and launch.** Talk to the repository's **Advisor** to propose briefs, then launch a
    single brief or a multi-ticket batch (2 to 16 tickets with optional dependency order).
