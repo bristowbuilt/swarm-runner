@@ -95,7 +95,13 @@ export interface SpecRecord {
   state: "draft" | "reviewing" | "locked" | "superseded";
 }
 
-export type ProofKind = "full_check" | "fast_check" | "spec_tests" | "diff_signoff" | { project_check: string };
+export type ProofKind =
+  | "full_check"
+  | "fast_check"
+  | "spec_tests"
+  | "red_test"
+  | "diff_signoff"
+  | { project_check: string };
 
 export interface ProofRecord {
   ticket_id: string | null;
@@ -107,6 +113,9 @@ export interface ProofRecord {
   // How the check ended; `missing_tool` and `environment_failure` are environment faults.
   status: "passed" | "failed" | "missing_tool" | "environment_failure";
   summary: string;
+  // Tail of what the check printed; the snapshot keeps it only for failed checks.
+  output?: string | null;
+  duration_ms?: number;
   created_at_utc: string;
 }
 
@@ -150,6 +159,8 @@ export interface DecisionCard {
   status: DecisionStatus;
   resolution_choice: string | null;
   resolution_note: string | null;
+  // Environment-fault cards: each failed step (`proof-N` / `turn-N`) approving re-runs.
+  reruns?: { step: string; action: unknown }[];
 }
 
 export interface Usage {
@@ -216,12 +227,15 @@ export interface BoardMessage {
 export type TurnStatus = "completed" | "timed_out" | "stalled" | "cancelled" | "quota_exhausted" | { failed: string };
 
 export interface TurnUsageRow {
+  id?: number;
   member: string;
+  role?: string | null;
   ticket_id: string | null;
   provider: string;
   model: string;
   usage: Usage;
   outcome: TurnStatus;
+  final_text?: string;
   created_at_utc: string;
 }
 

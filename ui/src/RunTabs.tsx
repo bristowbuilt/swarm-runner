@@ -179,7 +179,9 @@ export function ProofsTab({ data }: { data: RunSnapshotResponse }) {
             {proofs.map((p, i) => (
               <tr key={i}>
                 <td>
-                  <Badge tone={p.passed ? "green" : "red"}>{p.passed ? "pass" : "fail"}</Badge>
+                  <Badge tone={p.passed ? "green" : p.status === "failed" ? "red" : "amber"}>
+                    {p.passed ? "pass" : p.status === "failed" ? "fail" : p.status.replace("_", " ")}
+                  </Badge>
                 </td>
                 <td>{kindName(p.kind)}</td>
                 <td className="mono">{p.ticket_id ?? "run"}</td>
