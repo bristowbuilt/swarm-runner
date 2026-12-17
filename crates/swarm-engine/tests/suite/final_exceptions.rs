@@ -119,7 +119,7 @@ async fn concurrent_final_check_failures_wake_coordinator_once() -> Res<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn fast_check_missing_tool_while_running_still_wakes_coordinator() -> Res<()> {
+async fn fast_check_missing_tool_pauses_and_reruns_the_check_on_approval() -> Res<()> {
     let tmp = tempfile::tempdir()?;
     let marker = tmp.path().join("fast-check-once");
     let jig = format!(
@@ -136,14 +136,6 @@ async fn fast_check_missing_tool_while_running_still_wakes_coordinator() -> Res<
     let (repo, home, cfg) = init_custom_jig_repo(tmp.path(), &jig)?;
     let script = Script::default();
     let mock = Arc::new(MockDriverExecutor::with_handler(move |req| {
-        if req.role == RoleId::Coordinator && req.prompt.contains("fast_check:t1") {
-            let text = r#"{"action":"retry_ticket","ticket_id":"t1"}"#;
-            return Ok(MockDriverExecutor::completed(
-                "sess-coordinator",
-                text,
-                UsageMetrics::default(),
-            ));
-        }
         respond(req, &script)
     }));
     let engine = EngineManager::open(
@@ -162,20 +154,34 @@ async fn fast_check_missing_tool_while_running_still_wakes_coordinator() -> Res<
             None,
         ))
         .await?;
-    assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Completed);
+    assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
+    let paused = engine.snapshot(&run).await?;
+    assert_eq!(paused.pause_reason, Some(PauseReason::EnvironmentFault));
+    let card = paused.decisions.last().ok_or("no environment card")?;
+    assert!(card.title.contains("fast_check:t1"), "{}", card.title);
+    assert!(card.body.contains("missing tool xyz"), "{}", card.body);
+    assert_eq!(
+        paused.tickets[0].revision_count, 0,
+        "no fix round was spent"
+    );
 
-    let coord_prompts: Vec<String> = mock
+    engine
+        .resolve_decision(
+            &run,
+            &card.id,
+            DecisionResolution {
+                approved: true,
+                ..DecisionResolution::default()
+            },
+        )
+        .await?;
+    assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Completed);
+    let coordinator_exceptions = mock
         .requests()
         .into_iter()
-        .filter(|r| r.role == RoleId::Coordinator)
-        .map(|r| r.prompt)
-        .collect();
-    assert!(
-        coord_prompts
-            .iter()
-            .any(|p| p.contains("fast_check:t1") && p.contains("MissingTool")),
-        "expected fast_check:t1 MissingTool exception prompt, got {coord_prompts:?}"
-    );
+        .filter(|r| r.role == RoleId::Coordinator && r.prompt.contains("# Exception"))
+        .count();
+    assert_eq!(coordinator_exceptions, 0, "the coordinator was never woken");
     engine.shutdown().await;
     Ok(())
 }

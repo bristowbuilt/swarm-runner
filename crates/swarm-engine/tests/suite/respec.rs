@@ -47,6 +47,12 @@ fn init_respec_repo(tmp: &Path, jig: &str) -> Res<(PathBuf, PathBuf, PathBuf)> {
     Ok((repo, home, cfg))
 }
 
+/// A file outside every ticket's fence, so the build trips `FenceExpansionRequested`.
+fn stray(req: &swarm_core::ports::TurnRequest) -> Result<(), swarm_drivers::DriverError> {
+    std::fs::write(Path::new(&req.workspace_path).join("stray.txt"), "stray\n")
+        .map_err(|e| swarm_drivers::DriverError::Protocol(e.to_string()))
+}
+
 const REASON: &str = "locked stub cannot be overridden";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -113,23 +119,17 @@ async fn respec_ticket_resets_the_worktree_and_completes_on_a_new_spec() -> Res<
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn respec_from_building_after_real_builder_commit_discards_builder_code() -> Res<()> {
     let tmp = tempfile::tempdir()?;
-    let marker = tmp.path().join("fast-check-once");
-    let jig = format!(
-        "#!/bin/sh\n\
-         if [ \"$SWARM_CHECK_MODE\" = \"fast\" ] && [ ! -f '{}' ]; then\n\
-           touch '{}'\n\
-           echo 'missing tool during building'\n\
-           exit 2\n\
-         fi\n\
-         exit 0\n",
-        marker.display(),
-        marker.display()
-    );
-    let (repo, home, cfg) = init_respec_repo(tmp.path(), &jig)?;
+    let (repo, home, cfg) = init_respec_repo(tmp.path(), "#!/bin/sh\nexit 0\n")?;
     let script = Script::default();
     let views = Arc::clone(&script.spec_views);
+    let respecced = Arc::new(AtomicBool::new(false));
     let mock = Arc::new(MockDriverExecutor::with_handler(move |req| {
-        if req.role == RoleId::Coordinator && req.prompt.contains("fast_check:t1") {
+        // Until the respec, build-t1 commits real code plus a stray file outside its fence.
+        if req.member.as_str() == "build-t1" && !respecced.load(Ordering::SeqCst) {
+            stray(req)?;
+        }
+        if req.role == RoleId::Coordinator && req.prompt.contains("fence_expansion_requested") {
+            respecced.store(true, Ordering::SeqCst);
             let text = serde_json::json!({
                 "action": "respec_ticket",
                 "ticket_id": "t1",
@@ -176,10 +176,7 @@ async fn respec_from_building_after_real_builder_commit_discards_builder_code() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn respec_ticket_while_builder_is_mid_turn_is_rejected_before_mutating_state() -> Res<()> {
     let tmp = tempfile::tempdir()?;
-    let (repo, home, cfg) = init_respec_repo(
-        tmp.path(),
-        "#!/bin/sh\nif [ \"$SWARM_CHECK_MODE\" = \"fast\" ]; then exit 2; fi\nexit 0\n",
-    )?;
+    let (repo, home, cfg) = init_respec_repo(tmp.path(), "#!/bin/sh\nexit 0\n")?;
     let t2_building = Arc::new(AtomicBool::new(false));
     let release_t2 = Arc::new(AtomicBool::new(false));
     let t2_in = Arc::clone(&t2_building);
@@ -199,9 +196,10 @@ async fn respec_ticket_while_builder_is_mid_turn_is_rejected_before_mutating_sta
             while !t2_in.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(15) {
                 std::thread::sleep(Duration::from_millis(10));
             }
+            stray(req)?;
             return respond(req, &script);
         }
-        if req.role == RoleId::Coordinator && req.prompt.contains("fast_check:t1") {
+        if req.role == RoleId::Coordinator && req.prompt.contains("fence_expansion_requested") {
             let text =
                 r#"{"action":"respec_ticket","ticket_id":"t2","reason":"mid-turn conflict"}"#;
             return Ok(MockDriverExecutor::completed(

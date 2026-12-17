@@ -167,6 +167,7 @@ impl PrBabysitterService {
                 writable_session_dirs: agent.writable_session_dirs.clone(),
                 allowed_read_paths: Vec::new(),
             },
+            inactivity_timeout: agent.inactivity_timeout,
         };
         let outcome = self
             .executor

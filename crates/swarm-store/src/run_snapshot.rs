@@ -29,7 +29,7 @@ const SPEC_COLS: &str = "id, ord, ticket_id, version, author, commit_sha, test_p
     non_goals, red_test_json, locked_hashes, state, correctness, simplicity, scope_fit, \
     reviewer, reviewed_at, updated_at";
 const PROOF_COLS: &str = "ticket_id, kind, commit_sha, code_tree_oid, actor, passed, summary, \
-    output, duration_ms, created_at";
+    output, duration_ms, created_at, status";
 const CARD_COLS: &str = "id, ord, run_id, kind, gate_id, code_tree_oid, title, body, \
     options_json, status, resolution_choice, resolution_note";
 
@@ -185,7 +185,7 @@ fn insert_spec(
 fn insert_proof(tx: &Transaction<'_>, p: &ProofRecord) -> Result<(), StoreError> {
     tx.execute(
         &format!(
-            "INSERT INTO proofs ({PROOF_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
+            "INSERT INTO proofs ({PROOF_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
         ),
         params![
             p.ticket_id.as_ref().map(swarm_core::ids::TicketId::as_str),
@@ -198,6 +198,7 @@ fn insert_proof(tx: &Transaction<'_>, p: &ProofRecord) -> Result<(), StoreError>
             p.output,
             int(p.duration_ms, "duration_ms")?,
             p.created_at_utc,
+            enc(&p.status)?,
         ],
     )?;
     Ok(())
@@ -369,6 +370,7 @@ fn proof_from_row(row: &Row<'_>) -> Result<ProofRecord, StoreError> {
         code_tree_oid: c.id("code_tree_oid")?,
         actor: c.id("actor")?,
         passed: c.bool("passed")?,
+        status: c.en("status")?,
         summary: c.text("summary")?,
         output: c.opt_text("output")?,
         duration_ms: c.uint("duration_ms")?,

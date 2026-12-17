@@ -11,7 +11,7 @@ use crate::error::StoreError;
 pub(crate) const HUB_MIGRATIONS: &[&str] = &[HUB_V1];
 
 /// `run.db` migrations (current version = `RUN_MIGRATIONS.len()`).
-pub(crate) const RUN_MIGRATIONS: &[&str] = &[RUN_V1, RUN_V2, RUN_V3, RUN_V4, RUN_V5];
+pub(crate) const RUN_MIGRATIONS: &[&str] = &[RUN_V1, RUN_V2, RUN_V3, RUN_V4, RUN_V5, RUN_V6];
 
 const HUB_V1: &str = "
 CREATE TABLE repos (
@@ -247,6 +247,12 @@ ALTER TABLE proofs ADD COLUMN output TEXT;
 ALTER TABLE proofs ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE turn_usage ADD COLUMN role TEXT;
 ALTER TABLE turn_usage ADD COLUMN final_text TEXT NOT NULL DEFAULT '';
+";
+
+/// A proof's status (its failure kind): older rows only knew passed or failed.
+const RUN_V6: &str = "
+ALTER TABLE proofs ADD COLUMN status TEXT NOT NULL DEFAULT 'failed';
+UPDATE proofs SET status = 'passed' WHERE passed = 1;
 ";
 
 /// Applies every pending step in its own transaction; refuses databases written

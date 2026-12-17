@@ -14,9 +14,10 @@ use swarm_sandbox::{ManagedChild, TempProfileGuard, build_sandboxed_command};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
 use crate::error::DriverError;
-use crate::recovery::looks_like_quota_error;
+use crate::recovery::{looks_like_quota_error, looks_like_quota_reply};
 
 const STDERR_TAIL_LINES: usize = 200;
 
@@ -55,17 +56,24 @@ impl TurnAccumulator {
     }
 
     /// Final classification. An error only fails the turn when the process failed or produced
-    /// no text, since CLIs report recovered errors (reconnects) mid-turn.
-    pub fn finish(self, exit_ok: bool, stderr: &str) -> TurnOutcome {
+    /// no text, since CLIs report recovered errors (reconnects) mid-turn; a reply that is
+    /// nothing but a provider's quota notice is quota exhaustion however the process ended.
+    /// A quota turn without text keeps the provider's message as its text (the evidence).
+    pub fn finish(mut self, exit_ok: bool, stderr: &str) -> TurnOutcome {
         let failed_or_empty = !exit_ok || self.text.trim().is_empty();
         let detail = self
             .error
             .clone()
             .filter(|e| !e.trim().is_empty())
             .unwrap_or_else(|| stderr.trim().to_owned());
-        let status = if failed_or_empty
-            && (self.quota || looks_like_quota_error(&detail) || looks_like_quota_error(&self.text))
-        {
+        let quota = failed_or_empty
+            && (self.quota
+                || looks_like_quota_error(&detail)
+                || looks_like_quota_error(&self.text));
+        let status = if quota || looks_like_quota_reply(&self.text) {
+            if self.text.trim().is_empty() {
+                self.text.clone_from(&detail);
+            }
             TurnStatus::QuotaExhausted
         } else if failed_or_empty && (self.error.is_some() || !exit_ok) {
             let reason = if detail.is_empty() {
@@ -117,6 +125,37 @@ pub(crate) struct Spawned {
     pub(crate) child: ManagedChild,
     pub(crate) _profile: Option<TempProfileGuard>,
     pub(crate) stderr: StderrTail,
+    /// Touched by every line the agent writes (stderr here, stdout by its reader).
+    pub(crate) activity: Activity,
+}
+
+/// When an agent last wrote a line, on stdout or stderr: the one inactivity watchdog every
+/// driver (one-shot CLI and warm pool) runs its turns under.
+#[derive(Debug, Clone)]
+pub(crate) struct Activity(Arc<Mutex<Instant>>);
+
+impl Activity {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(Instant::now())))
+    }
+
+    pub(crate) fn touch(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
+    }
+
+    /// Resolves once nothing was written for `limit`; never without a limit.
+    pub(crate) async fn silent_for(&self, limit: Option<Duration>) {
+        let Some(limit) = limit else {
+            return std::future::pending().await;
+        };
+        loop {
+            let due = *self.0.lock().unwrap_or_else(PoisonError::into_inner) + limit;
+            if Instant::now() >= due {
+                return;
+            }
+            tokio::time::sleep_until(due).await;
+        }
+    }
 }
 
 /// Every agent's transcript store under the home dir; a blind turn may read none of them.
@@ -222,11 +261,13 @@ pub(crate) fn spawn_agent(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = ManagedChild::spawn(&mut prepared.command)?;
-    let stderr = StderrTail::capture(child.child_mut().stderr.take());
+    let activity = Activity::new();
+    let stderr = StderrTail::capture(child.child_mut().stderr.take(), activity.clone());
     Ok(Spawned {
         child,
         _profile: prepared.profile_guard,
         stderr,
+        activity,
     })
 }
 
@@ -285,13 +326,14 @@ pub(crate) struct StderrTail {
 }
 
 impl StderrTail {
-    fn capture<R: AsyncRead + Unpin + Send + 'static>(pipe: Option<R>) -> Self {
+    fn capture<R: AsyncRead + Unpin + Send + 'static>(pipe: Option<R>, activity: Activity) -> Self {
         let lines = Arc::new(Mutex::new(VecDeque::new()));
         let sink = Arc::clone(&lines);
         let task = pipe.map(|pipe| {
             tokio::spawn(async move {
                 let mut reader = LineReader::new(pipe);
                 while let Ok(Some(line)) = reader.next_line().await {
+                    activity.touch();
                     let mut buf = sink.lock().unwrap_or_else(PoisonError::into_inner);
                     if buf.len() >= STDERR_TAIL_LINES {
                         buf.pop_front();
@@ -341,9 +383,9 @@ pub(crate) async fn cancelled(cancel: &mut watch::Receiver<bool>) {
 const DONE_GRACE: Duration = Duration::from_secs(2);
 
 /// Runs a one-shot CLI turn: spawns it, writes the prompt to its stdin and closes it, feeds
-/// every stdout line to `apply`, and kills the process tree on timeout or cancellation
-/// (returning a `TimedOut`/`Cancelled` outcome that keeps whatever session and usage were
-/// seen). Once `apply` marks the turn done, the CLI gets [`DONE_GRACE`] to exit before it is
+/// every stdout line to `apply`, and kills the process tree on timeout, inactivity or
+/// cancellation (returning a `TimedOut`/`Stalled`/`Cancelled` outcome that keeps whatever
+/// session, text and usage were seen; a broken stdout pipe likewise ends `Failed` with them). Once `apply` marks the turn done, the CLI gets [`DONE_GRACE`] to exit before it is
 /// killed and the turn counts as finished.
 pub(crate) async fn run_cli_turn(
     req: &TurnRequest,
@@ -383,19 +425,23 @@ pub(crate) async fn run_cli_turn(
     });
     let mut lines = LineReader::new(stdout);
     let mut acc = TurnAccumulator::resuming(req.session_id.as_deref());
-    let deadline = tokio::time::Instant::now() + timeout;
+    let deadline = Instant::now() + timeout;
+    let activity = spawned.activity.clone();
     let interrupted = loop {
         tokio::select! {
-            line = lines.next_line() => match line? {
-                Some(line) => {
+            line = lines.next_line() => match line {
+                Ok(Some(line)) => {
+                    activity.touch();
                     apply(&mut acc, &line);
                     if acc.done {
                         break None;
                     }
                 }
-                None => break None,
+                Ok(None) => break None,
+                Err(err) => break Some(TurnStatus::Failed(format!("agent stdout broke: {err}"))),
             },
             () = tokio::time::sleep_until(deadline) => break Some(TurnStatus::TimedOut),
+            () = activity.silent_for(req.inactivity_timeout) => break Some(TurnStatus::Stalled),
             () = cancelled(&mut cancel) => break Some(TurnStatus::Cancelled),
         }
     };

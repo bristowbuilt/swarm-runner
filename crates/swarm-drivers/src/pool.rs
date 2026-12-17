@@ -1,8 +1,9 @@
 //! Generic warm-process pool for line-delimited JSON stdio agents (Pi RPC, ACP).
 //!
 //! A worker is checked out of the pool for the length of one turn, so two turns never share a
-//! process. Healthy workers are parked again keyed by [`PoolKey`]; dead, failed, timed-out or
-//! unrecoverably cancelled workers are evicted (process tree killed).
+//! process. Healthy workers are parked again keyed by [`PoolKey`]; dead, failed, timed-out,
+//! stalled or unrecoverably cancelled workers are evicted (process tree killed). A turn that
+//! breaks mid-way still reports the text and usage it had seen.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -19,7 +20,9 @@ use tokio::time::Instant;
 
 use crate::BoxFuture;
 use crate::error::DriverError;
-use crate::stream::{LineReader, Spawned, StderrTail, TurnAccumulator, cancelled, spawn_agent};
+use crate::stream::{
+    Activity, LineReader, Spawned, StderrTail, TurnAccumulator, cancelled, spawn_agent,
+};
 
 /// Identity of a reusable worker: a turn may reuse a process only when all of these match.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -56,6 +59,7 @@ pub struct WorkerIo {
     stdin: ChildStdin,
     lines: LineReader<ChildStdout>,
     stderr: StderrTail,
+    activity: Activity,
 }
 
 impl WorkerIo {
@@ -72,6 +76,7 @@ impl WorkerIo {
     /// carries the worker's stderr tail.
     pub async fn recv(&mut self) -> Result<Value, DriverError> {
         while let Some(line) = self.lines.next_line().await? {
+            self.activity.touch();
             if let Ok(value) = serde_json::from_str::<Value>(line.trim()) {
                 return Ok(value);
             }
@@ -237,9 +242,12 @@ impl<P: WireProtocol> StdioRpcPool<P> {
             }
         };
         let mut acc = TurnAccumulator::resuming(req.session_id.as_deref());
+        let activity = worker.io.activity.clone();
+        activity.touch();
         let result = tokio::select! {
             out = self.protocol.run_turn(&mut worker.io, &mut worker.session, req, &mut acc) => Ok(out),
             () = tokio::time::sleep_until(deadline) => Err(TurnStatus::TimedOut),
+            () = activity.silent_for(req.inactivity_timeout) => Err(TurnStatus::Stalled),
             () = cancelled(&mut cancel) => Err(TurnStatus::Cancelled),
         };
         match result {
@@ -248,8 +256,11 @@ impl<P: WireProtocol> StdioRpcPool<P> {
                 Ok(outcome)
             }
             Ok(Err(err)) => {
+                if let Some(session) = P::session_id(&worker.session) {
+                    acc.session_id = Some(session);
+                }
                 worker.close().await;
-                Err(err)
+                Ok(acc.into_outcome(TurnStatus::Failed(err.to_string())))
             }
             Err(status) => {
                 let settled = status == TurnStatus::Cancelled
@@ -277,6 +288,7 @@ impl<P: WireProtocol> StdioRpcPool<P> {
             mut child,
             _profile: profile,
             stderr,
+            activity,
         } = spawn_agent(req, &program, &args)?;
         let pipe_err = || DriverError::Protocol(format!("{program}: stdio pipes unavailable"));
         let stdin = child.child_mut().stdin.take().ok_or_else(pipe_err)?;
@@ -285,6 +297,7 @@ impl<P: WireProtocol> StdioRpcPool<P> {
             stdin,
             lines: LineReader::new(stdout),
             stderr,
+            activity,
         };
         let session = self.protocol.initialize(&mut io, req).await?;
         Ok(Worker {

@@ -78,6 +78,9 @@ pub struct ChecksConfigLayer {
 pub struct ModelsConfigLayer {
     pub default: Option<RoleModelOverride>,
     pub roles: BTreeMap<RoleId, RoleModelOverride>,
+    /// Owner config only: let a member move to another configured model on its own when
+    /// its model fails (quota, agent cannot start). Off: the run pauses and asks.
+    pub auto_failover: Option<bool>,
 }
 
 /// Sparse hierarchical config layer (global or per-repo `.swarm.toml`).
@@ -144,6 +147,9 @@ pub struct EffectiveConfig {
     pub extra_writable_caches: Vec<String>,
     pub default_model: Option<RoleModelOverride>,
     pub role_models: BTreeMap<RoleId, RoleModelOverride>,
+    /// `[models].auto_failover` (default `false`: pause and ask).
+    #[serde(default)]
+    pub auto_failover: bool,
 }
 
 impl Default for EffectiveConfig {
@@ -160,6 +166,7 @@ impl Default for EffectiveConfig {
             extra_writable_caches: Vec::new(),
             default_model: None,
             role_models: BTreeMap::new(),
+            auto_failover: false,
         }
     }
 }
@@ -253,6 +260,9 @@ fn reject_untrusted_repo_settings(repo: &ConfigLayer) -> Result<(), CoreError> {
     }
     if repo.budget.max_council_fix_rounds.is_some() {
         return reject("budget.max_council_fix_rounds");
+    }
+    if repo.models.auto_failover.is_some() {
+        return reject("models.auto_failover");
     }
     let models = &repo.models;
     if models
@@ -400,6 +410,9 @@ fn apply_layer(target: &mut EffectiveConfig, layer: &ConfigLayer) {
     }
     for (role, model) in &layer.models.roles {
         target.role_models.insert(*role, model.clone());
+    }
+    if let Some(on) = layer.models.auto_failover {
+        target.auto_failover = on;
     }
 }
 

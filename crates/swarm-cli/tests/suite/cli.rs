@@ -428,6 +428,7 @@ async fn seed_stale_running_run(home: &Path) -> Res<()> {
         code_tree_oid: snap.code_tree_oid.clone().ok_or("no tree")?,
         actor: swarm_core::ids::MemberName::parse("coordinator")?,
         passed: false,
+        status: swarm_core::ports::CheckStatus::Failed,
         summary: "full check failed".to_owned(),
         output: Some("error: test boom failed".to_owned()),
         duration_ms: 1200,

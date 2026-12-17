@@ -200,7 +200,7 @@ model = "claude-sonnet-4-5"
 | `[sandbox]` | `mode` for agent turns (default `"enforced"`) and `verify` for mechanical checks (default `"off"`). `extra_writable_caches` is owner-only (`~/.swarm-runner/config.toml`). |
 | `[budget]` | `max_cost_usd`, `max_turns_per_worker`, `max_concurrent_agent_turns`, `max_concurrent_build_jobs`, plus owner-only `max_council_fix_rounds` (`<= 10`; defaults to `3` at `standard`/`formal`). |
 | `[ratchet]` | `exclude_dirs` (unioned across layers) and `max_file_lines` (default `500`). |
-| `[models]` | `default` and `roles.<coordinator\|spec_author\|builder\|verifier>` (`driver`, `provider`, `model`; custom `command` argv is owner-only). |
+| `[models]` | `default` and `roles.<coordinator\|spec_author\|builder\|verifier>` (`driver`, `provider`, `model`; custom `command` argv is owner-only). `auto_failover = true` (owner-only, default off) lets a member move to another configured model when its model hits quota or cannot start; off, the run pauses on a card. |
 
 Built-in jigs (`rust`, `typescript`, `python`, `swift`, `openapi`, `sql-migrations`) live in
 [`packs/jigs/`](packs/jigs) and are compiled into the binary. A repo can add or override jigs
@@ -214,7 +214,7 @@ executed in the worktree are audited by the Blind Council.
 - **The repo config can only tighten.** `.swarm.toml` ships with the code under review, so
   it is untrusted. It cannot set `sandbox.mode = "off"`, weaken an owner's
   `sandbox.verify = "enforced"` to `"off"`, add `sandbox.extra_writable_caches`, set
-  `budget.max_council_fix_rounds`, set `models.*.command` argv, lower `project.rigour`, or
+  `budget.max_council_fix_rounds`, set `models.*.command` argv or `models.auto_failover`, lower `project.rigour`, or
   raise any budget or ratchet cap above defaults + `~/.swarm-runner/config.toml`. Unknown
   fields are rejected (`deny_unknown_fields`).
 - **`swarm-core` is pure.** The domain model, scheduler, gates and council state machine

@@ -198,6 +198,7 @@ mod tests {
             session_id: session_id.map(str::to_owned),
             prior_session_cost_micros: prior_micros,
             sandbox: SandboxPolicy::off("/tmp"),
+            inactivity_timeout: None,
         })
     }
 

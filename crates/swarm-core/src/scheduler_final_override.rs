@@ -110,6 +110,8 @@ pub(crate) fn handle_decision_resolved(
             resume_from_pause(snapshot)
         }
         (DecisionStatus::Approved, DecisionKind::GateOverride) => council_or_complete(snapshot),
+        // The owner fixed the machine: resuming re-derives and re-runs the failed step.
+        (DecisionStatus::Approved, DecisionKind::EnvironmentFault) => resume_from_pause(snapshot),
         (DecisionStatus::Approved, _) => try_complete_run(snapshot),
         _ => {
             snapshot.state = RunState::Cancelled;

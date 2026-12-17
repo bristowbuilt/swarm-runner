@@ -4,13 +4,14 @@
 //! while the member's turn runs), runs under a
 //! strict `SandboxPolicy` with a stall watchdog, records usage in `RunStore`, and asks the run
 //! loop (via `TurnUsageRecorded`) whether its output may still be acted on: a turn that ends
-//! after a budget or owner pause is parked and re-dispatched, warm, on resume. Transient
-//! failures retry and quota failures fail over per `RecoveryPolicy`.
+//! after a budget or owner pause is parked and re-dispatched, warm, on resume. Transient and
+//! throttled failures retry on the same model per `RecoveryPolicy`; once retries are spent a
+//! failed turn is an environment fault the scheduler pauses on (`TurnFailed`). A member moves
+//! to another model on its own only with `[models].auto_failover` on.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -32,8 +33,6 @@ use crate::model_router::{ModelChoice, RouteRequest, route};
 use crate::prompts::{PromptInput, compose_prompt, parse_reply};
 use crate::time::{now_utc, short_uuid};
 
-/// Extra time past the driver's own deadline before the watchdog gives up on it.
-const WATCHDOG_GRACE: Duration = Duration::from_secs(30);
 /// Bytes of a turn's final text kept in its record (the tail: the report ends there).
 const TURN_TEXT_BYTES: usize = 32 * 1024;
 /// Board messages (per channel) included in a non-blind prompt.
@@ -97,9 +96,9 @@ impl RunCtx {
             let result = self.attempt(spec, &mut record, &choice).await;
             let mcp_submission = self.mcp.end_turn(&spec.member);
             let usage = result.as_ref().map(|o| o.usage.clone()).unwrap_or_default();
-            if !self.account(spec, &mut record, &result, usage).await? {
+            let Some(step) = self.account(spec, &mut record, &result, usage).await? else {
                 return Ok(None);
-            }
+            };
             let Some(class) = classify_turn_failure(&result) else {
                 let text = result.map(|o| o.final_text).unwrap_or_default();
                 return Ok(Some(TurnReply {
@@ -107,7 +106,13 @@ impl RunCtx {
                     submission: mcp_submission,
                 }));
             };
-            match self.shared.opts.recovery.decide(class, attempts) {
+            let decision = match self.shared.opts.recovery.decide(class, attempts) {
+                RecoveryDecision::FailOver if !self.config.auto_failover => {
+                    RecoveryDecision::Escalate
+                }
+                other => other,
+            };
+            match decision {
                 RecoveryDecision::Retry { delay } => {
                     attempts = attempts.saturating_add(1);
                     tokio::time::sleep(delay).await;
@@ -122,7 +127,10 @@ impl RunCtx {
                     record.session_id = None;
                     attempts = 0;
                 }
-                RecoveryDecision::Escalate => return Err(turn_failure(spec, result)),
+                RecoveryDecision::Escalate => {
+                    self.report_turn_failure(spec, &record, step, &result);
+                    return Ok(None);
+                }
                 RecoveryDecision::Abort => return Ok(None),
             }
         }
@@ -177,36 +185,7 @@ impl RunCtx {
         Ok(record)
     }
 
-    /// One driver call with the member's MCP config and the stall watchdog.
-    async fn attempt(
-        &self,
-        spec: &TurnSpec,
-        record: &mut MemberRecord,
-        choice: &ModelChoice,
-    ) -> Result<TurnOutcome, DriverError> {
-        let prepared = self.prepare(spec, record, choice).await;
-        let request = match prepared {
-            Ok(r) => r,
-            Err(err) => return Err(DriverError::SpawnFailed(err.to_string())),
-        };
-        self.mcp.begin_turn(&spec.member);
-        let timeout = self.shared.opts.turn_timeout;
-        let call = self
-            .shared
-            .driver
-            .execute_turn(&request, timeout, self.cancel.subscribe());
-        match tokio::time::timeout(timeout.saturating_add(WATCHDOG_GRACE), call).await {
-            Ok(result) => result,
-            Err(_elapsed) => Ok(TurnOutcome {
-                session_id: request.session_id.clone(),
-                final_text: String::new(),
-                status: TurnStatus::TimedOut,
-                usage: UsageMetrics::default(),
-            }),
-        }
-    }
-
-    async fn prepare(
+    pub(crate) async fn prepare(
         &self,
         spec: &TurnSpec,
         record: &mut MemberRecord,
@@ -259,6 +238,8 @@ impl RunCtx {
             session_id: record.session_id.clone(),
             prior_session_cost_micros,
             sandbox: self.turn_sandbox(spec).await?,
+            inactivity_timeout: Some(self.shared.opts.turn_inactivity_timeout)
+                .filter(|limit| !limit.is_zero()),
         })
     }
 
@@ -359,14 +340,15 @@ impl RunCtx {
         parse_reply(reply.submission.as_ref(), &reply.text).map(Some)
     }
 
-    /// Records the attempt and asks the loop whether to act on it (`false` = parked).
+    /// Records the attempt and asks the loop whether to act on it: its step id (`turn-N`), or
+    /// `None` when parked.
     async fn account(
         &self,
         spec: &TurnSpec,
         record: &mut MemberRecord,
         result: &Result<TurnOutcome, DriverError>,
         usage: UsageMetrics,
-    ) -> Result<bool, EngineError> {
+    ) -> Result<Option<String>, EngineError> {
         let previous_session_id = record.session_id.clone();
         record.turns_used = record.turns_used.saturating_add(1);
         record.state = MemberState::Waiting;
@@ -399,7 +381,8 @@ impl RunCtx {
             Ok(o) => (o.status.clone(), tail(&o.final_text, TURN_TEXT_BYTES)),
             Err(e) => (TurnStatus::Failed(e.to_string()), ""),
         };
-        self.store
+        let row_id = self
+            .store
             .record_turn_usage(&TurnUsageRow {
                 member: spec.member.clone(),
                 role: Some(spec.role),
@@ -433,9 +416,10 @@ impl RunCtx {
             reply,
         };
         if self.tx.send(msg).is_err() {
-            return Ok(false);
+            return Ok(None);
         }
-        Ok(verdict.await.unwrap_or(false))
+        let acted_on = verdict.await.unwrap_or(false);
+        Ok(acted_on.then(|| format!("turn-{row_id}")))
     }
 
     /// The model family a member last ran on (for cross-family review).
@@ -457,14 +441,4 @@ fn usd_to_micros(usd: f64) -> u64 {
     }
     let scaled = (usd * 1_000_000.0).round();
     format!("{scaled:.0}").parse::<u64>().unwrap_or(u64::MAX)
-}
-
-fn turn_failure(spec: &TurnSpec, result: Result<TurnOutcome, DriverError>) -> EngineError {
-    match result {
-        Err(err) => err.into(),
-        Ok(outcome) => EngineError::Driver(DriverError::Protocol(format!(
-            "@{} turn ended {:?}",
-            spec.member, outcome.status
-        ))),
-    }
 }

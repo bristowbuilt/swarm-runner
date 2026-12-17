@@ -1,19 +1,19 @@
 use std::collections::BTreeMap;
 
 use swarm_core::error::CoreError;
-use swarm_core::gates::ProofKind;
+use swarm_core::gates::{DecisionKind, DecisionStatus, ProofKind};
 use swarm_core::ids::{RepoId, RunId, SpecId};
-use swarm_core::ports::CheckStatus;
+use swarm_core::ports::{CheckStatus, TurnStatus};
 use swarm_core::scheduler::{
-    CoordinatorException, RunSnapshot, RunState, SchedulerAction, SchedulerEvent,
+    CoordinatorException, PauseReason, RunSnapshot, RunState, SchedulerAction, SchedulerEvent,
 };
 use swarm_core::ticket::TicketState;
 use swarm_core::types::{BudgetConfig, ModelFamily, Rigour};
 
 use crate::support::{
     R, SPEC_AUTHOR, adv, commit, fast_check, final_check, finish_ticket, launch, lock_spec, member,
-    no_coordinator_wake, pass_final_checks, sha, signoff, snapshot, three_families, ticket, tid,
-    tree, two_families,
+    no_coordinator_wake, opened_card, pass_final_checks, resolve, sha, signoff, snapshot,
+    three_families, ticket, tid, tree, two_families,
 };
 
 #[test]
@@ -287,20 +287,29 @@ fn spec_author_cannot_commit_as_builder_and_duplicate_spec_ids_are_atomic() -> R
 }
 
 #[test]
-fn missing_tool_wakes_coordinator_instead_of_bouncing_builder() -> R {
+fn missing_tool_pauses_on_an_environment_card_instead_of_bouncing_builder() -> R {
     let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
     launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
     commit(&mut snap, "t1", 'a')?;
+    let before = snap.state;
     let actions = fast_check(&mut snap, "t1", 'a', CheckStatus::MissingTool)?;
-    assert!(matches!(
-        actions.as_slice(),
-        [SchedulerAction::WakeCoordinatorException(
-            CoordinatorException::FinalCheckFailed { .. }
-        )]
-    ));
+    let card = opened_card(&actions)?;
+    assert!(no_coordinator_wake(&actions), "{actions:?}");
+    assert_eq!(snap.state, RunState::Paused);
+    assert_eq!(snap.pause_reason, Some(PauseReason::EnvironmentFault));
+    let opened = snap
+        .decisions
+        .iter()
+        .find(|c| c.id == card)
+        .ok_or("no card")?;
+    assert_eq!(opened.kind, DecisionKind::EnvironmentFault);
+    assert!(opened.title.contains("fast_check:t1"), "{}", opened.title);
     assert_eq!(snap.tickets[0].revision_count, 0);
     assert_eq!(snap.tickets[0].state, TicketState::Building);
+    assert_eq!(snap.proofs[0].status, CheckStatus::MissingTool);
 
+    resolve(&mut snap, &card, DecisionStatus::Approved, None)?;
+    assert_eq!(snap.state, before);
     let bounced = fast_check(&mut snap, "t1", 'a', CheckStatus::Failed)?;
     assert_eq!(
         bounced,
@@ -309,6 +318,51 @@ fn missing_tool_wakes_coordinator_instead_of_bouncing_builder() -> R {
         }]
     );
     assert_eq!(snap.tickets[0].revision_count, 1);
+    Ok(())
+}
+
+#[test]
+fn final_check_environment_failure_pauses_and_approval_resumes_verification() -> R {
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    finish_ticket(&mut snap, "t1", "unused", '1')?;
+    let actions = final_check(
+        &mut snap,
+        ProofKind::FullCheck,
+        CheckStatus::EnvironmentFailure,
+    )?;
+    let card = opened_card(&actions)?;
+    assert!(no_coordinator_wake(&actions), "{actions:?}");
+    assert_eq!(snap.pause_reason, Some(PauseReason::EnvironmentFault));
+    resolve(&mut snap, &card, DecisionStatus::Approved, None)?;
+    assert_eq!(snap.state, RunState::FinalVerification);
+    Ok(())
+}
+
+#[test]
+fn failed_turn_opens_one_environment_card_and_never_a_second() -> R {
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    let builder = member("build-t1")?;
+    let failed = |status: TurnStatus| SchedulerEvent::TurnFailed {
+        member: builder.clone(),
+        step: "turn-3".to_owned(),
+        model: "google/gemini-pro".to_owned(),
+        status,
+        error: "Individual quota reached.".to_owned(),
+    };
+    assert!(adv(&mut snap, failed(TurnStatus::Completed)).is_err());
+    let card = opened_card(&adv(&mut snap, failed(TurnStatus::QuotaExhausted))?)?;
+    let opened = snap
+        .decisions
+        .iter()
+        .find(|c| c.id == card)
+        .ok_or("no card")?;
+    assert!(opened.title.contains("quota") && opened.title.contains("turn-3"));
+    assert!(opened.body.contains("Individual quota reached."));
+    assert_eq!(snap.tickets[0].revision_count, 0);
+    assert_eq!(adv(&mut snap, failed(TurnStatus::Stalled))?, vec![]);
+    assert_eq!(snap.decisions.len(), 1);
     Ok(())
 }
 

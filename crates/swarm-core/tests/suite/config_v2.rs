@@ -149,3 +149,21 @@ fn acceptance_scenarios_normalize_and_render_only_for_target_ticket() -> R {
     assert!(!prompt.contains("dep scenario must stay private"));
     Ok(())
 }
+
+#[test]
+fn automatic_failover_is_off_by_default_and_owner_only() -> R {
+    let base = EffectiveConfig::default();
+    assert!(
+        !base.auto_failover,
+        "a failing model pauses and asks by default"
+    );
+    let owner: ConfigLayer = toml::from_str("[models]\nauto_failover = true\n")?;
+    let merged = merge_config_layers(&base, &owner, &ConfigLayer::default())?;
+    assert!(merged.auto_failover);
+    let err = merge_config_layers(&base, &ConfigLayer::default(), &owner);
+    assert!(
+        matches!(err, Err(CoreError::InvalidConfig(_))),
+        "a repo must not turn failover on: {err:?}"
+    );
+    Ok(())
+}

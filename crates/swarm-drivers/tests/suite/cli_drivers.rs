@@ -59,6 +59,43 @@ async fn claude_quota_exit_is_quota_exhausted() -> R {
 }
 
 #[tokio::test]
+async fn a_clean_exit_whose_reply_is_a_quota_notice_is_quota_exhausted() -> R {
+    let scene = Scene::new()?;
+    let fake = scene.script("claude", FAKE_CLAUDE)?;
+    let exec = LiveDriverExecutor::default();
+    let notice = scene.request(DriverKind::ClaudeCli, &fake, "notice")?;
+    let out = exec.execute_turn(&notice, TURN, idle()).await?;
+    assert_eq!(out.status, TurnStatus::QuotaExhausted, "{out:?}");
+    assert!(
+        out.final_text.contains("Individual quota reached"),
+        "{out:?}"
+    );
+    let mention = scene.request(DriverKind::ClaudeCli, &fake, "mention")?;
+    let out = exec.execute_turn(&mention, TURN, idle()).await?;
+    assert_eq!(out.status, TurnStatus::Completed, "{out:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_silent_cli_turn_stalls_on_the_inactivity_limit() -> R {
+    let scene = Scene::new()?;
+    let fake = scene.script("claude", FAKE_CLAUDE)?;
+    let mut req = scene.request(DriverKind::ClaudeCli, &fake, "sleep")?;
+    req.inactivity_timeout = Some(Duration::from_secs(1));
+    let started = Instant::now();
+    let out = LiveDriverExecutor::default()
+        .execute_turn(&req, TURN, idle())
+        .await?;
+    assert_eq!(out.status, TurnStatus::Stalled, "{out:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "watchdog, not the turn timer"
+    );
+    assert_eq!(out.session_id.as_deref(), Some("claude-sess-1"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn claude_runs_under_enforced_sandbox() -> R {
     if !sandbox_usable() {
         eprintln!("skipping enforced driver test: no usable sandbox backend");

@@ -43,6 +43,7 @@ pub(crate) async fn mirror(
                     run_id: run_id.clone(),
                     card_id: card.id.clone(),
                     kind: card.kind,
+                    title: card.title.clone(),
                 });
                 if card.status != DecisionStatus::Pending {
                     resolve_card(hub, card, &now).await?;

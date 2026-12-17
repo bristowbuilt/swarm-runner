@@ -6,7 +6,7 @@ use crate::scheduler_council::{
 };
 use crate::scheduler_final::{
     enter_final_verification_if_done, handle_final_check_completed, handle_required_checks,
-    handle_turn_usage, open_pause_decision,
+    handle_turn_failed, handle_turn_usage, open_pause_decision,
 };
 use crate::scheduler_final_override::{
     handle_decision_resolved, handle_owner_paused, handle_owner_resumed,
@@ -217,6 +217,13 @@ impl WorkflowScheduler {
                 usage,
                 member_turns,
             } => handle_turn_usage(snapshot, &member, &usage, member_turns),
+            SchedulerEvent::TurnFailed {
+                member,
+                step,
+                model,
+                status,
+                error,
+            } => handle_turn_failed(snapshot, &member, &step, &model, &status, &error),
             SchedulerEvent::CoordinatorExceptionRaised(exc) => {
                 if snapshot.state == RunState::Paused {
                     return Err(CoreError::InvalidTransition {

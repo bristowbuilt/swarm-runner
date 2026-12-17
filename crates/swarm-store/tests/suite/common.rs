@@ -10,6 +10,7 @@ use swarm_core::gates::{DecisionCard, DecisionKind, DecisionStatus, ProofKind, P
 use swarm_core::ids::{
     CommitSha, DecisionCardId, MemberName, RepoId, RunId, SpecId, TicketId, TreeOid,
 };
+use swarm_core::ports::CheckStatus;
 use swarm_core::scheduler::{PauseReason, RunSnapshot, RunState};
 use swarm_core::spec::{CriterionVerdict, RedTestEvidence, SpecRecord, SpecState, SpecVerdict};
 use swarm_core::ticket::{Ticket, TicketState};
@@ -148,6 +149,11 @@ fn proof(ticket: Option<&str>, kind: ProofKind, passed: bool) -> Res<ProofRecord
         code_tree_oid: tree(9)?,
         actor: member("checker")?,
         passed,
+        status: if passed {
+            CheckStatus::Passed
+        } else {
+            CheckStatus::Failed
+        },
         summary: format!("passed={passed}"),
         output: None,
         duration_ms: 0,

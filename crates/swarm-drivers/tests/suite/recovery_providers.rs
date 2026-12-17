@@ -6,7 +6,7 @@ use swarm_core::ports::{DriverKind, TurnStatus};
 use swarm_core::types::UsageMetrics;
 use swarm_drivers::recovery::{
     FailureClass, RecoveryDecision, RecoveryPolicy, classify_turn_failure, looks_like_quota_error,
-    looks_like_rate_limit,
+    looks_like_quota_reply, looks_like_rate_limit,
 };
 use swarm_drivers::{DriverError, DriverExecutor, MockDriverExecutor};
 use tokio::sync::watch;
@@ -213,4 +213,28 @@ async fn mock_scripts_handlers_records_and_cancels() -> R {
         .await?;
     assert_eq!(out.final_text, "DO IT");
     Ok(())
+}
+
+#[test]
+fn only_a_reply_that_is_a_quota_notice_counts_as_quota() {
+    for notice in [
+        "\u{26a0} Individual quota reached. Please upgrade your subscription to increase your \
+         limits. Resets in 6h18m17s.",
+        "Claude AI usage limit reached. Your limit will reset at 5pm.",
+        "You exceeded your current quota, please check your plan and billing details.",
+    ] {
+        assert!(looks_like_quota_reply(notice), "{notice}");
+    }
+    for work in [
+        "",
+        r#"{"verdict":"pass","note":"quota reached handling looks right; try again path ok"}"#,
+        "Added a retry when the API says quota reached; the UI now says try again later.",
+        "Fixed `quota exceeded` handling so users can upgrade.",
+        &format!(
+            "Quota reached. Please upgrade. {}",
+            "More detail. ".repeat(40)
+        ),
+    ] {
+        assert!(!looks_like_quota_reply(work), "{work}");
+    }
 }

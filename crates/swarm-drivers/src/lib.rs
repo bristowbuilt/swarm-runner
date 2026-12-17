@@ -42,9 +42,10 @@ pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T
 
 /// Executes one agent turn. Object safe, so engines can hold `Arc<dyn DriverExecutor>`.
 ///
-/// A turn that hits `timeout` or sees `cancel` turn `true` ends with `TurnStatus::TimedOut` /
-/// `TurnStatus::Cancelled` (keeping the session id for a later resume); `Err` is reserved for
-/// turns that could not run or broke their protocol.
+/// A turn that hits `timeout`, writes nothing for `request.inactivity_timeout`, or sees
+/// `cancel` turn `true` ends with `TurnStatus::TimedOut` / `Stalled` / `Cancelled`; one whose
+/// agent crashes or breaks its protocol mid-turn ends `Failed`. Each keeps the session id, text
+/// and usage seen so far. `Err` is reserved for turns that could not start.
 pub trait DriverExecutor: Send + Sync {
     fn execute_turn<'a>(
         &'a self,

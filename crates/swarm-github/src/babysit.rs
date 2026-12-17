@@ -38,6 +38,8 @@ pub struct RemediationAgent {
     /// Agent session/log dirs that must stay writable inside the sandbox.
     pub writable_session_dirs: Vec<String>,
     pub turn_timeout: Duration,
+    /// Inactivity watchdog of repair turns (`None` = off).
+    pub inactivity_timeout: Option<Duration>,
     /// OS sandbox of repair turns (the owner's config; `Enforced` unless they opted out).
     pub sandbox_mode: SandboxMode,
     /// Hub home: its run stores, MCP tokens and `hub.db` stay unreadable to the agent.

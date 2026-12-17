@@ -3,6 +3,7 @@
 
 use swarm_core::council::{AuditVerdict, CouncilPlan, CouncilStatus};
 use swarm_core::gates::ProofKind;
+use swarm_core::ports::Fault;
 use swarm_core::scheduler::{CoordinatorException, RunSnapshot, RunState, SchedulerAction};
 use swarm_core::spec::SpecState;
 use swarm_core::ticket::{MAX_REVISION_ROUNDS, Ticket, TicketState};
@@ -70,11 +71,13 @@ fn ticket_action(snapshot: &RunSnapshot, ticket: &Ticket) -> Option<SchedulerAct
             })
         }
         TicketState::Building => {
+            // A fast check that could not run (environment fault) did not check the head.
             let unchecked_head = ticket.head_sha.as_ref().filter(|head| {
                 !snapshot.proofs.iter().any(|p| {
                     p.kind == ProofKind::FastCheck
                         && p.ticket_id.as_ref() == Some(&ticket.id)
                         && &p.commit_sha == *head
+                        && p.status.fault() != Some(Fault::Environment)
                 })
             });
             Some(match unchecked_head {

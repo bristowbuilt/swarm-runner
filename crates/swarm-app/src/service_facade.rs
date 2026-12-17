@@ -377,6 +377,7 @@ async fn remediation_agent(
         env: BTreeMap::new(),
         writable_session_dirs: Vec::new(),
         turn_timeout: opts.turn_timeout,
+        inactivity_timeout: Some(opts.turn_inactivity_timeout).filter(|t| !t.is_zero()),
         sandbox_mode: config.sandbox_mode,
         hub_home: opts.hub_home.clone(),
         shutdown,

@@ -69,6 +69,7 @@ impl Scene {
             session_id: None,
             prior_session_cost_micros: None,
             sandbox: SandboxPolicy::off(path_str(&self.wt())?),
+            inactivity_timeout: None,
         })
     }
 }
@@ -93,7 +94,8 @@ pub(crate) fn sandbox_usable() -> bool {
 
 /// Fake `claude -p --output-format stream-json`: echoes `--resume`, the prompt (read from
 /// stdin), and whether it could write inside (`$PWD`) and outside (`$OUTSIDE`) the workspace;
-/// `sleep` prompts hang before answering, `linger` prompts hang after their result.
+/// `sleep` prompts hang before answering, `linger` prompts hang after their result; `notice`
+/// replies with nothing but a quota notice and `mention` with prose that mentions quotas.
 #[cfg(unix)]
 pub(crate) const FAKE_CLAUDE: &str = r#"
 resume=""; prev=""
@@ -109,6 +111,12 @@ case "$prompt" in
   *quota*)
     printf '{"type":"result","subtype":"success","is_error":true,"result":"Claude AI usage limit reached","session_id":"%s"}\n' "$sid"
     exit 1 ;;
+  *notice*)
+    printf '{"type":"result","subtype":"success","is_error":false,"result":"\u26a0 Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 6h18m17s.","session_id":"%s","usage":{"input_tokens":9,"output_tokens":2}}\n' "$sid"
+    exit 0 ;;
+  *mention*)
+    printf '{"type":"result","subtype":"success","is_error":false,"result":"I updated the error banner. When the provider says quota reached, users now see when to try again.","session_id":"%s","usage":{"input_tokens":9,"output_tokens":2}}\n' "$sid"
+    exit 0 ;;
 esac
 inside=no; outside=no
 touch "$PWD/inside.txt" 2>/dev/null && inside=yes
@@ -142,7 +150,8 @@ printf '{"type":"turn.completed","usage":{"input_tokens":120,"cached_input_token
 /// Fake `pi --mode rpc`: answers `get_state`, session commands and prompts with its PID; a
 /// prompt containing `die` exits before replying.
 #[cfg(unix)]
-/// (A `stall` prompt reports usage for one message, then never ends its turn.)
+/// (A `stall` prompt reports usage for one message, then never ends its turn; `crash` exits
+/// right after that message.)
 pub(crate) const FAKE_PI: &str = r#"
 sid="pi-sess-$$"; n=0
 while IFS= read -r line; do
@@ -156,8 +165,9 @@ while IFS= read -r line; do
       case "$line" in *die*) exit 3 ;; esac
       n=$((n+1))
       printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id"
-      case "$line" in *stall*)
+      case "$line" in *stall*|*crash*)
         printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"half"}],"usage":{"input":7,"output":4,"cost":{"total":0.02}}}}\n'
+        case "$line" in *crash*) exit 4 ;; esac
         sleep 30; continue ;;
       esac
       printf '{"type":"agent_start"}\n'

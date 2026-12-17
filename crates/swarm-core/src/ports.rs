@@ -1,3 +1,4 @@
+use core::time::Duration;
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,23 @@ pub struct TurnRequest {
     #[serde(default)]
     pub prior_session_cost_micros: Option<u64>,
     pub sandbox: SandboxPolicy,
+    /// Inactivity watchdog: a turn that writes nothing (stdout or stderr) for this long ends
+    /// as `TurnStatus::Stalled`. `None` turns the watchdog off.
+    #[serde(default)]
+    pub inactivity_timeout: Option<Duration>,
+}
+
+/// Who a failed step blames: the code under work, or the machine or provider running it.
+/// Decided once where the failure is observed (check runner, driver) through the step's
+/// status; the scheduler routes on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fault {
+    /// A test, lint or build failed because of the change: the fix path handles it.
+    Work,
+    /// A missing tool, broken environment, exhausted quota, silent or crashed agent: the run
+    /// pauses and asks the owner; no fix ticket, no builder or review round spent.
+    Environment,
 }
 
 /// Terminal classification of one agent turn.
@@ -59,6 +77,21 @@ pub enum TurnStatus {
     TimedOut,
     Cancelled,
     QuotaExhausted,
+    /// The agent wrote nothing for its inactivity limit.
+    Stalled,
+}
+
+impl TurnStatus {
+    /// Every unfinished turn is the environment's fault: a turn's work is judged by its
+    /// completed reply, never by how its process ended.
+    pub const fn fault(&self) -> Option<Fault> {
+        match self {
+            Self::Completed | Self::Cancelled => None,
+            Self::Failed(_) | Self::TimedOut | Self::QuotaExhausted | Self::Stalled => {
+                Some(Fault::Environment)
+            }
+        }
+    }
 }
 
 /// Result returned by `swarm-drivers` after a single turn.
@@ -78,6 +111,16 @@ pub enum CheckStatus {
     Failed,
     MissingTool,
     EnvironmentFailure,
+}
+
+impl CheckStatus {
+    pub const fn fault(self) -> Option<Fault> {
+        match self {
+            Self::Passed => None,
+            Self::Failed => Some(Fault::Work),
+            Self::MissingTool | Self::EnvironmentFailure => Some(Fault::Environment),
+        }
+    }
 }
 
 /// Output emitted by `swarm-checks` for a check run.
@@ -109,6 +152,7 @@ impl CheckOutcome {
             code_tree_oid: self.code_tree_oid,
             actor,
             passed: self.status == CheckStatus::Passed,
+            status: self.status,
             summary: self.summary,
             output: self.output_excerpt,
             duration_ms: self.duration_ms,
@@ -308,6 +352,9 @@ pub enum DomainEvent {
         run_id: RunId,
         card_id: DecisionCardId,
         kind: DecisionKind,
+        /// What the owner is asked, in plain words (the card body has the evidence).
+        #[serde(default)]
+        title: String,
     },
     DecisionResolved {
         run_id: RunId,

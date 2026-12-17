@@ -4,7 +4,7 @@ use crate::gates::{
     evaluate_completion_gate, gate_for, has_approved_gate_override, latest_proof_passed,
 };
 use crate::ids::MemberName;
-use crate::ports::{CheckStatus, RunRootState, check_failure_detail};
+use crate::ports::{CheckStatus, Fault, RunRootState, TurnStatus, check_failure_detail, tail};
 use crate::scheduler_council::start_blind_council;
 use crate::scheduler_types::{
     CoordinatorException, FinalCheckPayload, PauseReason, RunSnapshot, RunState, SchedulerAction,
@@ -35,7 +35,8 @@ pub(crate) fn handle_final_check_completed(
             payload.code_tree_oid
         )));
     }
-    let passed = payload.status == CheckStatus::Passed;
+    let status = payload.status;
+    let passed = status == CheckStatus::Passed;
     // Only an explicit artifact commit moves the head, so a concurrent check that ran on an
     // older commit can never rewind `run_root_head`.
     if passed
@@ -51,11 +52,20 @@ pub(crate) fn handle_final_check_completed(
         code_tree_oid: payload.code_tree_oid,
         actor: payload.actor,
         passed,
+        status,
         summary: payload.summary.clone(),
         output: payload.output.clone(),
         duration_ms: payload.duration_ms,
         created_at_utc: payload.timestamp_utc,
     });
+    if status.fault() == Some(Fault::Environment) {
+        return check_environment_fault(
+            snapshot,
+            &check_id,
+            &payload.summary,
+            payload.output.as_deref(),
+        );
+    }
     if !passed {
         return Ok(vec![SchedulerAction::WakeCoordinatorException(
             CoordinatorException::FinalCheckFailed {
@@ -203,6 +213,71 @@ fn failed_check_evidence(snapshot: &RunSnapshot, gate: &str) -> String {
         }
     }
     out
+}
+
+/// A check that could not run on this machine: one owner card naming the step (the latest
+/// proof) with the real error; approving re-runs the check. No fix ticket, no round spent.
+pub(crate) fn check_environment_fault(
+    snapshot: &mut RunSnapshot,
+    check_id: &str,
+    summary: &str,
+    output: Option<&str>,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    let step = format!("proof-{}", snapshot.proofs.len());
+    let error = check_failure_detail(summary, output);
+    let title = format!("Check `{check_id}` could not run on this machine ({step})");
+    open_environment_fault(snapshot, title, &step, &error)
+}
+
+/// A turn that ended without a reply. While the run is already paused nothing opens: the
+/// turn is re-dispatched with the rest of the pending work on resume.
+pub(crate) fn handle_turn_failed(
+    snapshot: &mut RunSnapshot,
+    member: &MemberName,
+    step: &str,
+    model: &str,
+    status: &TurnStatus,
+    error: &str,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    if status.fault() != Some(Fault::Environment) {
+        return Err(CoreError::InvalidConfig(format!(
+            "TurnFailed needs an unfinished turn status, got {status:?}"
+        )));
+    }
+    if snapshot.state == RunState::Paused {
+        return Ok(Vec::new());
+    }
+    let what = match status {
+        TurnStatus::QuotaExhausted => "hit its provider's usage quota".to_owned(),
+        TurnStatus::TimedOut => "ran past its time limit".to_owned(),
+        TurnStatus::Stalled => "went silent past its inactivity limit".to_owned(),
+        _ => "stopped with an error (crash, broken connection or failed start)".to_owned(),
+    };
+    let title = format!("Agent @{member} on {model} {what} ({step})");
+    open_environment_fault(snapshot, title, step, error)
+}
+
+/// Pauses on the environment fault in `step` with one card quoting `error`.
+fn open_environment_fault(
+    snapshot: &mut RunSnapshot,
+    title: String,
+    step: &str,
+    error: &str,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    let error = tail(error.trim(), crate::ports::DETAIL_OUTPUT_BYTES);
+    let body = format!(
+        "The machine or provider failed step {step}, not the code. Fix the cause, then approve \
+         to re-run the step (cancel ends the run). The full record: `swarm-runner steps <run> \
+         {step}`.\n\n--- error ---\n{error}"
+    );
+    open_pause_decision(
+        snapshot,
+        DecisionKind::EnvironmentFault,
+        PauseReason::EnvironmentFault,
+        None,
+        title,
+        body,
+    )
 }
 
 pub(crate) fn handle_turn_usage(

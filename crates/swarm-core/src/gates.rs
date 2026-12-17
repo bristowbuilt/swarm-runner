@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::council::{CouncilOutcome, CouncilRound};
 use crate::ids::{CommitSha, DecisionCardId, MemberName, RunId, TicketId, TreeOid};
+use crate::ports::CheckStatus;
 use crate::spec::{SpecRecord, SpecState};
 use crate::ticket::{Ticket, TicketState};
 use crate::types::{MAX_TWEAK_FILES, Rigour};
@@ -30,6 +31,9 @@ pub struct ProofRecord {
     pub code_tree_oid: TreeOid,
     pub actor: MemberName,
     pub passed: bool,
+    /// How the step ended; its `fault()` is the failure kind routed on. A sign-off is
+    /// `Passed` or `Failed`.
+    pub status: CheckStatus,
     pub summary: String,
     #[serde(default)]
     pub output: Option<String>,
@@ -53,6 +57,8 @@ pub enum DecisionKind {
     GateOverride,
     BudgetPause,
     CouncilEscalation,
+    /// The machine or provider failed a step; approving re-runs it.
+    EnvironmentFault,
 }
 
 /// Resolution lifecycle of a `DecisionCard`.
@@ -210,7 +216,7 @@ fn approved_gate_card_id(input: &GateInput<'_>, gate_code: &str) -> Option<Decis
             let kind_ok = match d.kind {
                 DecisionKind::GateOverride => true,
                 DecisionKind::CouncilEscalation => gate_code == "blind_council_passed",
-                DecisionKind::BudgetPause => false,
+                DecisionKind::BudgetPause | DecisionKind::EnvironmentFault => false,
             };
             kind_ok
                 && d.run_id == *input.run_id

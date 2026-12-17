@@ -6,6 +6,7 @@ use swarm_core::gates::{
     evaluate_completion_gate,
 };
 use swarm_core::ids::{CommitSha, DecisionCardId, RunId, SpecId, TreeOid};
+use swarm_core::ports::CheckStatus;
 use swarm_core::spec::SpecRecord;
 use swarm_core::ticket::{Ticket, TicketState};
 use swarm_core::types::{ModelFamily, Rigour};
@@ -145,6 +146,11 @@ fn proof(
         code_tree_oid: code_tree.clone(),
         actor: member("broker")?,
         passed,
+        status: if passed {
+            CheckStatus::Passed
+        } else {
+            CheckStatus::Failed
+        },
         summary: "proof".to_owned(),
         output: None,
         duration_ms: 0,

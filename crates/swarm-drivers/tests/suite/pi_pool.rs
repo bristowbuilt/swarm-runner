@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use swarm_core::ports::{DriverKind, TurnStatus};
-use swarm_drivers::{DriverError, DriverExecutor, LiveDriverExecutor};
+use swarm_drivers::{DriverExecutor, LiveDriverExecutor};
 use tokio::sync::watch;
 
 use crate::support::{FAKE_PI, R, Scene};
@@ -53,8 +53,8 @@ async fn pi_reuses_one_worker_then_respawns_after_a_crash() -> R {
     assert!(second.final_text.ends_with("turn=2"), "{second:?}");
 
     let crash = scene.request(DriverKind::PiRpc, &fake, "die now")?;
-    let err = exec.execute_turn(&crash, TURN, idle()).await;
-    assert!(matches!(err, Err(DriverError::Protocol(_))), "{err:?}");
+    let died = exec.execute_turn(&crash, TURN, idle()).await?;
+    assert!(matches!(died.status, TurnStatus::Failed(_)), "{died:?}");
     assert_eq!(
         exec.pi_pool().warm_count().await,
         0,
@@ -106,6 +106,43 @@ async fn a_timed_out_pi_turn_keeps_the_usage_it_reported() -> R {
     );
     assert_eq!(out.usage.cost_usd, Some(0.02));
     assert_eq!(out.final_text, "half", "the partial text is kept too");
+    exec.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pi_crash_mid_turn_keeps_usage_and_partial_text() -> R {
+    let scene = Scene::new()?;
+    let fake = scene.script("pi", FAKE_PI)?;
+    let exec = LiveDriverExecutor::default();
+    let req = scene.request(DriverKind::PiRpc, &fake, "crash")?;
+    let out = exec.execute_turn(&req, TURN, idle()).await?;
+    assert!(matches!(out.status, TurnStatus::Failed(_)), "{out:?}");
+    assert_eq!((out.usage.input_tokens, out.usage.output_tokens), (7, 4));
+    assert_eq!(out.final_text, "half");
+    assert_eq!(
+        exec.pi_pool().warm_count().await,
+        0,
+        "crashed worker evicted"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_silent_pi_turn_stalls_on_the_inactivity_limit_with_usage_kept() -> R {
+    let scene = Scene::new()?;
+    let fake = scene.script("pi", FAKE_PI)?;
+    let exec = LiveDriverExecutor::default();
+    let mut req = scene.request(DriverKind::PiRpc, &fake, "stall")?;
+    req.inactivity_timeout = Some(Duration::from_secs(1));
+    let started = std::time::Instant::now();
+    let out = exec.execute_turn(&req, TURN, idle()).await?;
+    assert_eq!(out.status, TurnStatus::Stalled, "{out:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "watchdog, not the turn timer"
+    );
+    assert_eq!((out.usage.input_tokens, out.usage.output_tokens), (7, 4));
     exec.shutdown().await;
     Ok(())
 }

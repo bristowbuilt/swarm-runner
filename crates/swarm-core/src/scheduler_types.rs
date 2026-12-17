@@ -6,7 +6,7 @@ use crate::council::{AuditVerdict, CouncilPlan, CouncilRound, JudgeFindingInput}
 use crate::error::CoreError;
 use crate::gates::{DecisionCard, DecisionStatus, GateInput, ProofKind, ProofRecord};
 use crate::ids::{CommitSha, DecisionCardId, MemberName, RepoId, RunId, SpecId, TicketId, TreeOid};
-use crate::ports::{CheckStatus, RunRootState};
+use crate::ports::{CheckStatus, RunRootState, TurnStatus};
 use crate::spec::{RedTestEvidence, SpecRecord, SpecVerdict};
 use crate::ticket::Ticket;
 use crate::types::{BudgetConfig, ModelFamily, Rigour, SandboxMode, UsageMetrics, VerifierLens};
@@ -50,6 +50,7 @@ pub enum PauseReason {
     GateOverridePending,
     CouncilEscalated,
     OwnerRequested,
+    EnvironmentFault,
 }
 
 /// Rare exceptional condition that wakes `@coordinator` mid-run.
@@ -355,6 +356,15 @@ pub enum SchedulerEvent {
         member: MemberName,
         usage: UsageMetrics,
         member_turns: u32,
+    },
+    /// A turn ended without a reply (after any same-model retries): `step` is its step id,
+    /// `model` `provider/model`, `error` the step record's error text.
+    TurnFailed {
+        member: MemberName,
+        step: String,
+        model: String,
+        status: TurnStatus,
+        error: String,
     },
     CoordinatorExceptionRaised(CoordinatorException),
     DecisionResolved {

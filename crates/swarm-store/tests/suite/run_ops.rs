@@ -227,6 +227,7 @@ async fn typed_domain_events_append_and_page() -> TestResult {
             run_id: run_id()?,
             card_id: DecisionCardId::parse("dc-1")?,
             kind: DecisionKind::GateOverride,
+            title: "Override full_check_on_head".to_owned(),
         },
         DomainEvent::DecisionResolved {
             run_id: run_id()?,

@@ -46,6 +46,7 @@ pub(crate) fn service(
         env: BTreeMap::new(),
         writable_session_dirs: Vec::new(),
         turn_timeout: Duration::from_secs(60),
+        inactivity_timeout: None,
         sandbox_mode: SandboxMode::Enforced,
         hub_home: fx.tmp.path().to_path_buf(),
         shutdown: tokio::sync::watch::channel(false).1,

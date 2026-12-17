@@ -11,11 +11,11 @@ fn user_version(path: &std::path::PathBuf) -> crate::common::Res<i64> {
 
 #[tokio::test]
 async fn fresh_databases_are_at_latest_version_in_wal_mode() -> TestResult {
-    assert_eq!((HUB_SCHEMA_VERSION, RUN_SCHEMA_VERSION), (1, 5));
+    assert_eq!((HUB_SCHEMA_VERSION, RUN_SCHEMA_VERSION), (1, 6));
     let (_hd, hub_path, _hub) = hub_store().await?;
     let (_rd, run_path, _run) = run_store().await?;
     assert_eq!(user_version(&hub_path)?, 1);
-    assert_eq!(user_version(&run_path)?, 5);
+    assert_eq!(user_version(&run_path)?, 6);
     for path in [&hub_path, &run_path] {
         let mode: String = raw(path)?.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
         assert_eq!(mode, "wal");
@@ -106,16 +106,16 @@ async fn reopening_is_idempotent_and_upgrades_v1_run_db() -> TestResult {
         .await?;
     drop(store);
     let store = RunStore::open(&path).await?;
-    assert_eq!(user_version(&path)?, 5);
+    assert_eq!(user_version(&path)?, 6);
     assert_eq!(store.list_messages(None, None).await?.len(), 1);
     drop(store);
 
     // A shipped v1 `run.db` (no `session_cost_usd`, `acceptance_scenarios_json`, or
-    // `verify_sandbox_override`, step-record columns) upgrades cleanly through v2 to v5.
+    // `verify_sandbox_override`, step-record columns) upgrades cleanly through v2 to v6.
     let (_v1_dir, v1_path) = temp_db("run-v1.db")?;
     seed_v1_run_db(&v1_path)?;
     let upgraded = RunStore::open(&v1_path).await?;
-    assert_eq!(user_version(&v1_path)?, 5);
+    assert_eq!(user_version(&v1_path)?, 6);
     let members = upgraded.list_members().await?;
     assert_eq!(members.len(), 1);
     assert_eq!(members[0].record.session_id.as_deref(), Some("sess-1"));
@@ -146,7 +146,7 @@ async fn reopening_is_idempotent_and_upgrades_v1_run_db() -> TestResult {
 
 #[tokio::test]
 async fn newer_user_version_is_rejected_loudly() -> TestResult {
-    for (file, newer) in [("hub.db", 2_i64), ("run.db", 6_i64)] {
+    for (file, newer) in [("hub.db", 2_i64), ("run.db", 7_i64)] {
         let (_dir, path) = temp_db(file)?;
         std::fs::create_dir_all(path.parent().ok_or("no parent")?)?;
         raw(&path)?.pragma_update(None, "user_version", newer)?;

@@ -15,7 +15,7 @@ export type RunState =
   | "paused"
   | "completed"
   | "cancelled";
-export type PauseReason = "budget_exceeded" | "gate_override_pending" | "council_escalated" | "owner_requested";
+export type PauseReason = "budget_exceeded" | "gate_override_pending" | "council_escalated" | "owner_requested" | "environment_fault";
 export type TicketState =
   | "waiting_deps"
   | "spec_authoring"
@@ -104,6 +104,8 @@ export interface ProofRecord {
   code_tree_oid: string;
   actor: string;
   passed: boolean;
+  // How the check ended; `missing_tool` and `environment_failure` are environment faults.
+  status: "passed" | "failed" | "missing_tool" | "environment_failure";
   summary: string;
   created_at_utc: string;
 }
@@ -133,7 +135,7 @@ export interface CouncilRound {
   findings: CouncilFinding[];
 }
 
-export type DecisionKind = "gate_override" | "budget_pause" | "council_escalation";
+export type DecisionKind = "gate_override" | "budget_pause" | "council_escalation" | "environment_fault";
 export type DecisionStatus = "pending" | "approved" | "rejected";
 
 export interface DecisionCard {
@@ -211,7 +213,7 @@ export interface BoardMessage {
   created_at_utc: string;
 }
 
-export type TurnStatus = "completed" | "timed_out" | "cancelled" | "quota_exhausted" | { failed: string };
+export type TurnStatus = "completed" | "timed_out" | "stalled" | "cancelled" | "quota_exhausted" | { failed: string };
 
 export interface TurnUsageRow {
   member: string;

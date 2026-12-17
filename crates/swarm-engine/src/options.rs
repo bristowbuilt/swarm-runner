@@ -10,8 +10,14 @@ use swarm_git::WorkspaceRoot;
 
 use crate::error::EngineError;
 
-/// Default stall watchdog for one agent turn.
+/// Default time limit for one agent turn.
 pub(crate) const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(45 * 60);
+/// Default time limit for one blind-judge turn: a judge reads a diff and answers, it builds
+/// nothing, so it never needs a builder's limit.
+pub(crate) const DEFAULT_JUDGE_TURN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Default inactivity limit: an agent that writes nothing for this long is stalled. Long
+/// enough for one silent tool call (a full workspace build or test run).
+pub(crate) const DEFAULT_TURN_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 /// Engine configuration.
 #[derive(Debug, Clone)]
@@ -24,8 +30,12 @@ pub struct EngineOptions {
     pub global_config_path: Option<PathBuf>,
     /// Drivers with a healthy binary; `None` probes the host at each launch.
     pub available_drivers: Option<Vec<DriverKind>>,
-    /// Stall watchdog per agent turn.
+    /// Time limit per agent turn.
     pub turn_timeout: Duration,
+    /// Time limit per blind-judge turn (instead of `turn_timeout`).
+    pub judge_turn_timeout: Duration,
+    /// A turn whose agent writes nothing for this long ends `Stalled` (`Duration::ZERO` = off).
+    pub turn_inactivity_timeout: Duration,
     /// Per check command limit (`Duration::ZERO` = the `CheckRunner` default).
     pub check_timeout: Duration,
     pub recovery: RecoveryPolicy,
@@ -53,6 +63,8 @@ impl EngineOptions {
             global_config_path: None,
             available_drivers: None,
             turn_timeout: DEFAULT_TURN_TIMEOUT,
+            judge_turn_timeout: DEFAULT_JUDGE_TURN_TIMEOUT,
+            turn_inactivity_timeout: DEFAULT_TURN_INACTIVITY_TIMEOUT,
             check_timeout: Duration::ZERO,
             recovery: RecoveryPolicy::default(),
             spec_test_command: None,
