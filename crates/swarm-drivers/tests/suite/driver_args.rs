@@ -146,11 +146,20 @@ fn acp_turns_write_their_session_stores_and_blind_turns_read_none() -> R {
         "conversation_summaries.db-wal",
         "conversation_summaries.db-shm",
         "jetbox_summaries_proto.pb",
+        "cache/conversation_metadata.json",
+        "cache/last_conversations.json",
     ] {
         let store = home(&format!(".gemini/antigravity-cli/{rel}"));
         assert!(
             blind.denied_read_paths.contains(&store),
             "{store} in {blind:?}"
+        );
+    }
+    for untouched in ["cache", "cache/acp-auth-state.json"] {
+        let path = home(&format!(".gemini/antigravity-cli/{untouched}"));
+        assert!(
+            !blind.denied_read_paths.contains(&path),
+            "{path} must remain readable for ACP auth: {blind:?}"
         );
     }
     Ok(())

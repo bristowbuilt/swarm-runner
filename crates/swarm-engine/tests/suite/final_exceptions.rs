@@ -4,7 +4,9 @@
 
 use std::sync::Arc;
 
-use swarm_checks::{BoxFuture, CheckContext, CheckError, ProjectCheck, ProjectCheckRegistry};
+use swarm_checks::{
+    BoxFuture, CheckContext, CheckError, FormalCheck, ProjectCheck, ProjectCheckRegistry,
+};
 use swarm_core::gates::ProofKind;
 use swarm_core::ports::{CheckOutcome, CheckStatus, ProjectCheckSpec, ProjectCheckTrigger};
 use swarm_core::scheduler::{PauseReason, RunState};
@@ -31,6 +33,7 @@ fn init_custom_jig_repo(
     }
     write(&repo, ".swarm.toml", "[project]\njigs = [\"sh\"]\n")?;
     write(&repo, ".swarm/jigs/sh/check", jig)?;
+    write(&repo, ".swarm/formal/check", "#!/bin/sh\nexit 0\n")?;
     write(&repo, "src/base.txt", "base\n")?;
     commit_all(&repo, "initial")?;
     let cfg = home.join("owner-config.toml");
@@ -214,15 +217,16 @@ async fn full_check_failure_skips_spec_tests_until_gate_override_then_runs_specs
         spec_log.display()
     );
     opts.spec_test_command = Some(vec!["sh".to_owned(), "-c".to_owned(), test_cmd]);
-    let engine =
-        EngineManager::open(opts, Arc::clone(&mock) as _, ProjectCheckRegistry::new()).await?;
+    let mut checks = ProjectCheckRegistry::new();
+    checks.register(Arc::new(FormalCheck::default()))?;
+    let engine = EngineManager::open(opts, Arc::clone(&mock) as _, checks).await?;
     let repo_entry = engine.register_repo(&repo, None).await?;
     let run = engine
         .launch_run(spec(
             &repo_entry.id,
             "skip-spec-on-full-fail",
             "tickets: t1",
-            Rigour::Standard,
+            Rigour::Formal,
             None,
         ))
         .await?;

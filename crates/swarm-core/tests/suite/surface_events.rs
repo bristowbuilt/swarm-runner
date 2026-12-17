@@ -82,7 +82,7 @@ fn gate_override_request_opens_an_owner_card_only_in_final_verification() -> R {
 
 #[test]
 fn failed_red_test_supersedes_the_draft() -> R {
-    let mut snap = snapshot(Rigour::Standard, &two_families(), &[])?;
+    let mut snap = snapshot(Rigour::Formal, &two_families(), &[])?;
     launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
     let spec_id = SpecId::parse("spec-1")?;
     adv(

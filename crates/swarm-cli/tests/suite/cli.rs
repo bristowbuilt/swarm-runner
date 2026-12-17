@@ -60,6 +60,17 @@ const PARSES: &[&[&str]] = &[
         "g",
         "--allow-override-reason",
         "hotfix",
+        "--verify-sandbox",
+        "enforced",
+    ],
+    &[
+        "run",
+        "--repo",
+        "r",
+        "--goal",
+        "g",
+        "--verify-sandbox",
+        "off",
     ],
     &["status"],
     &["status", "--run", "r1", "--repo", "x"],
@@ -111,6 +122,24 @@ const PARSES: &[&[&str]] = &[
     &["service", "restart", "--port", "7801"],
     &["service", "status"],
     &["check", "--repo", ".", "--mode", "full"],
+    &[
+        "check",
+        "--repo",
+        ".",
+        "--mode",
+        "fast",
+        "--verify-sandbox",
+        "off",
+    ],
+    &[
+        "check",
+        "--repo",
+        ".",
+        "--mode",
+        "full",
+        "--verify-sandbox",
+        "enforced",
+    ],
     &["eval", "--suite", "smoke", "-v"],
     &[
         "--json",
@@ -133,6 +162,16 @@ fn every_subcommand_parses() -> Res<()> {
     for bad in [
         &["run", "--goal", "g"][..],
         &["run", "--repo", "r", "--goal", "g", "--rigour", "max"],
+        &[
+            "run",
+            "--repo",
+            "r",
+            "--goal",
+            "g",
+            "--verify-sandbox",
+            "maybe",
+        ],
+        &["check", "--repo", ".", "--verify-sandbox", "maybe"],
         &["nope"],
     ] {
         assert!(Cli::try_parse_from(argv(bad)).is_err(), "{bad:?}");
@@ -226,6 +265,80 @@ async fn commands_reach_a_live_hub_over_http() -> Res<()> {
 
     server.abort();
     service.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn check_runs_configured_repo_checks_and_honors_verify_sandbox_flag() -> Res<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("hub");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo)?;
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.name", "Owner"],
+        &["config", "user.email", "owner@example.com"],
+        &["config", "commit.gpgsign", "false"],
+    ] {
+        assert!(
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .status()?
+                .success()
+        );
+    }
+    std::fs::write(
+        repo.join(".swarm.toml"),
+        "[checks]\nfast = [[\"/bin/echo\", \"fast-head={base_sha}\"]]\n",
+    )?;
+    assert!(
+        std::process::Command::new("git")
+            .args(["add", "-A"])
+            .current_dir(&repo)
+            .status()?
+            .success()
+    );
+    assert!(
+        std::process::Command::new("git")
+            .args(["commit", "-q", "-m", "init"])
+            .current_dir(&repo)
+            .status()?
+            .success()
+    );
+    let (h, r) = (home_arg(&home)?, home_arg(&repo)?);
+    let res = json(&[
+        "--hub-home",
+        h,
+        "--json",
+        "check",
+        "--repo",
+        r,
+        "--mode",
+        "fast",
+        "--verify-sandbox",
+        "off",
+    ])
+    .await?;
+    assert_eq!(res["status"], "passed", "{res}");
+
+    let err = run_cli_output(argv(&[
+        "--hub-home",
+        h,
+        "--hub-url",
+        "http://127.0.0.1:1",
+        "run",
+        "--repo",
+        r,
+        "--goal",
+        "g",
+        "--verify-sandbox",
+        "off",
+    ]))
+    .await
+    .err()
+    .ok_or("accepted verify-sandbox over hub-url")?;
+    assert!(err.contains("--verify-sandbox"), "{err}");
     Ok(())
 }
 

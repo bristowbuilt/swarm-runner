@@ -68,7 +68,7 @@ fn lock_v2_spec(snap: &mut RunSnapshot, path: &str) -> R {
 
 #[test]
 fn respec_supersedes_the_locked_spec_and_completes_on_v2() -> R {
-    let mut snap = snapshot(Rigour::Standard, &two_families(), &[])?;
+    let mut snap = snapshot(Rigour::Formal, &two_families(), &[])?;
     launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
     lock_spec(&mut snap, "t1", "spec-v1")?;
     commit(&mut snap, "t1", 'a')?;
@@ -122,14 +122,16 @@ fn respec_supersedes_the_locked_spec_and_completes_on_v2() -> R {
 
 #[test]
 fn respec_rejects_spec_less_rigours_blank_reasons_and_idle_or_finished_tickets() -> R {
-    let mut fast = snapshot(Rigour::Fast, &two_families(), &[])?;
-    launch(&mut fast, vec![ticket("t1", &["src/a.rs"], &[])?])?;
-    assert!(matches!(
-        respec(&mut fast, "t1", "bad spec"),
-        Err(CoreError::InvalidTransition { .. })
-    ));
+    for rigour in [Rigour::Fast, Rigour::Standard] {
+        let mut specless = snapshot(rigour, &two_families(), &[])?;
+        launch(&mut specless, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+        assert!(matches!(
+            respec(&mut specless, "t1", "bad spec"),
+            Err(CoreError::InvalidTransition { .. })
+        ));
+    }
 
-    let mut snap = snapshot(Rigour::Standard, &two_families(), &[])?;
+    let mut snap = snapshot(Rigour::Formal, &two_families(), &[])?;
     launch(
         &mut snap,
         vec![

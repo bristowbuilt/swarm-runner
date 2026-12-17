@@ -5,9 +5,11 @@ use crate::scheduler_council::{
     handle_council_audit, handle_council_fix_merged, handle_council_judge,
 };
 use crate::scheduler_final::{
-    enter_final_verification_if_done, handle_decision_resolved, handle_final_check_completed,
-    handle_owner_paused, handle_owner_resumed, handle_required_checks, handle_turn_usage,
-    open_pause_decision,
+    enter_final_verification_if_done, handle_final_check_completed, handle_required_checks,
+    handle_turn_usage, open_pause_decision,
+};
+use crate::scheduler_final_override::{
+    handle_decision_resolved, handle_owner_paused, handle_owner_resumed,
 };
 use crate::scheduler_tickets::{
     find_ticket_mut, handle_builder_committed, handle_diff_signoff, handle_fast_check_completed,

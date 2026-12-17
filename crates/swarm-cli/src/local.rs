@@ -21,7 +21,7 @@ use swarm_core::ports::CheckStatus;
 use swarm_core::types::{SandboxMode, SandboxPolicy};
 use swarm_engine::EngineOptions;
 
-use crate::args::{CheckMode, Global, RunArgs, ServiceCommand};
+use crate::args::{CheckMode, Global, RunArgs, SandboxModeArg, ServiceCommand};
 use crate::ops::{launch_request, out, wait_for};
 use crate::{Conn, engine_options};
 
@@ -105,30 +105,43 @@ async fn shutdown_signal() -> Result<(), AppError> {
     Ok(())
 }
 
-/// `run --allow-override-reason`: launches in-process with the audited gate waiver.
-pub(crate) async fn run_with_override(g: &Global, a: &RunArgs) -> Result<Option<Value>, AppError> {
-    let reason = a
-        .allow_override_reason
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or_default()
-        .to_owned();
-    if reason.is_empty() {
+/// `run` with `--allow-override-reason` or `--verify-sandbox`: launches in-process so neither
+/// local-only override crosses HTTP.
+pub(crate) async fn run_in_process(g: &Global, a: &RunArgs) -> Result<Option<Value>, AppError> {
+    let override_reason = match a.allow_override_reason.as_deref() {
+        Some(raw) => {
+            let reason = raw.trim().to_owned();
+            if reason.is_empty() {
+                return Err(AppError::InvalidInput(
+                    "--allow-override-reason needs a non-empty reason".to_owned(),
+                ));
+            }
+            Some(reason)
+        }
+        None => None,
+    };
+    if g.hub_url.is_some() && a.verify_sandbox.is_some() {
         return Err(AppError::InvalidInput(
-            "--allow-override-reason needs a non-empty reason".to_owned(),
+            "--verify-sandbox applies to in-process runs and cannot be sent over --hub-url"
+                .to_owned(),
         ));
     }
-    let conn = Conn::local(g, false).await?;
+    let conn = Conn::local_with_verify_sandbox(g, false, a.verify_sandbox.map(Into::into)).await?;
     let result = async {
         let service = conn
             .local
             .as_ref()
             .ok_or_else(|| AppError::Unavailable("no in-process Hub".to_owned()))?;
         let req = launch_request(&conn.target, a).await?;
-        let run_id = service
-            .launch_run_with_cli_override(req, reason)
-            .await?
-            .run_id;
+        let run_id = match override_reason {
+            Some(reason) => {
+                service
+                    .launch_run_with_cli_override(req, reason)
+                    .await?
+                    .run_id
+            }
+            None => service.launch_run(req).await?.run_id,
+        };
         let state = wait_for(&conn.target, &run_id).await?;
         out(json!({ "run_id": run_id, "state": state }))
     }
@@ -149,11 +162,13 @@ pub(crate) async fn service(g: &Global, cmd: &ServiceCommand) -> Result<Option<V
     }
 }
 
-/// Runs the repo's jigs on `HEAD` of its checkout, under the owner's sandbox setting.
+/// Runs the repo's jigs and configured `[checks]` on `HEAD` of its checkout, under the
+/// verification sandbox setting (`sandbox.verify`, default `off`, overridden by `--verify-sandbox`).
 pub(crate) async fn check(
     g: &Global,
     repo: &Path,
     mode: CheckMode,
+    verify_sandbox: Option<SandboxModeArg>,
 ) -> Result<Option<Value>, AppError> {
     let opts = engine_options(g)?;
     let repo = tokio::fs::canonicalize(repo).await?;
@@ -162,7 +177,10 @@ pub(crate) async fn check(
         .global_config_path
         .clone()
         .unwrap_or_else(|| opts.hub_home.join("config.toml"));
-    let config = load_effective_config_at_base(Some(&global), &repo, &head).await?;
+    let mut config = load_effective_config_at_base(Some(&global), &repo, &head).await?;
+    if let Some(override_mode) = verify_sandbox {
+        config.verify_sandbox_mode = override_mode.into();
+    }
     let jigs = JigRegistry::load_at_base(&repo, &head, &config.jigs).await?;
     let runner = CheckRunner::new(
         jigs,
@@ -170,9 +188,10 @@ pub(crate) async fn check(
         BuildJobLimiter::new(default_max_build_jobs())?,
         Arc::new(CheckCache::new()),
     );
+    let verify_mode = config.verify_sandbox_mode;
     let sandbox = SandboxPolicy {
-        mode: config.sandbox_mode,
-        extra_writable_caches: match config.sandbox_mode {
+        mode: verify_mode,
+        extra_writable_caches: match verify_mode {
             SandboxMode::Enforced => config.extra_writable_caches.clone(),
             SandboxMode::Off => Vec::new(),
         },

@@ -25,6 +25,7 @@ mod mcp_tests;
 mod merge;
 mod model_router;
 mod options;
+mod plan_gate;
 mod prompts;
 mod recover;
 mod runtime;

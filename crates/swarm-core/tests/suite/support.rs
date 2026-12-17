@@ -48,6 +48,7 @@ pub(crate) fn ticket(id: &str, owned: &[&str], deps: &[&str]) -> Result<Ticket, 
         state: TicketState::WaitingDeps,
         owned_paths: owned.iter().map(|s| (*s).to_owned()).collect(),
         depends_on: deps.iter().map(|d| tid(d)).collect::<Result<_, _>>()?,
+        acceptance_scenarios: Vec::new(),
         base_sha: None,
         head_sha: None,
         merged_sha: None,
@@ -74,6 +75,14 @@ pub(crate) fn snapshot(
 
 pub(crate) fn two_families() -> Vec<ModelFamily> {
     vec![ModelFamily::Claude, ModelFamily::Gemini]
+}
+
+pub(crate) fn three_families() -> Vec<ModelFamily> {
+    vec![
+        ModelFamily::Claude,
+        ModelFamily::Gemini,
+        ModelFamily::OpenAi,
+    ]
 }
 
 pub(crate) fn adv(snap: &mut RunSnapshot, event: SchedulerEvent) -> Result<Actions, CoreError> {
@@ -308,7 +317,7 @@ pub(crate) fn pass_final_checks(snap: &mut RunSnapshot) -> R<Actions> {
         kinds.push(ProofKind::SpecTests);
     }
     let mut checks = snap.required_project_checks.clone();
-    if snap.rigour.requires_formal_check() {
+    if snap.rigour.requires_formal_check() && !checks.iter().any(|c| c == "formal") {
         checks.push("formal".to_owned());
     }
     kinds.extend(checks.into_iter().map(ProofKind::ProjectCheck));

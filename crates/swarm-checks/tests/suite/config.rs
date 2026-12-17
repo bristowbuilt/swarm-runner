@@ -85,17 +85,101 @@ async fn untrusted_repo_settings_and_unknown_fields_are_rejected() -> TestResult
 async fn global_layer_applies_and_missing_repo_config_is_default() -> TestResult {
     let repo = Repo::new()?;
     let base = repo.commit("no config")?;
+    let absent = repo.scratch().join("absent.toml");
+    let default_cfg = load_effective_config_at_base(Some(&absent), &repo.path, &base).await?;
+    assert_eq!(
+        default_cfg.sandbox_mode,
+        swarm_core::types::SandboxMode::Enforced
+    );
+    assert_eq!(
+        default_cfg.verify_sandbox_mode,
+        swarm_core::types::SandboxMode::Off
+    );
+
     let global = repo.scratch().join("config.toml");
     std::fs::write(
         &global,
-        "[budget]\nmax_concurrent_build_jobs = 2\n[sandbox]\nmode = \"off\"\n",
+        "[budget]\nmax_concurrent_build_jobs = 2\n[sandbox]\nmode = \"off\"\nverify = \"enforced\"\n",
     )?;
     let layer = load_global_config_layer(Some(&global))?;
     assert_eq!(layer.budget.max_concurrent_build_jobs, Some(2));
     let cfg = load_effective_config_at_base(Some(&global), &repo.path, &base).await?;
     assert_eq!(cfg.budget.max_concurrent_build_jobs, 2);
     assert_eq!(cfg.sandbox_mode, swarm_core::types::SandboxMode::Off);
+    assert_eq!(
+        cfg.verify_sandbox_mode,
+        swarm_core::types::SandboxMode::Enforced
+    );
     assert_eq!(cfg.rigour, Rigour::Standard);
     assert_eq!(load_rules_at_base(&repo.path, &base).await?.len(), 0);
+
+    // Repo cannot weaken an owner's `verify = "enforced"` back to `"off"`.
+    repo.write(".swarm.toml", "[sandbox]\nverify = \"off\"\n")?;
+    let weaken_base = repo.commit("weaken verify")?;
+    let res = load_effective_config_at_base(Some(&global), &repo.path, &weaken_base).await;
+    assert!(matches!(res, Err(CheckError::Config(_))), "{res:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn configured_repo_checks_run_with_base_sha_substitution_and_cache_separation() -> TestResult
+{
+    use std::sync::Arc;
+    use swarm_checks::{BuildJobLimiter, CheckCache, CheckRunner, ProjectCheckRegistry};
+
+    let repo = Repo::new()?;
+    let log = repo.scratch().join("repo-checks.log");
+    repo.script(".swarm/jigs/pass/check", "exit 0")?;
+    repo.write(
+        ".swarm.toml",
+        &format!(
+            "[project]\njigs = [\"pass\"]\n\n[checks]\n\
+             fast = [[\"sh\", \"-c\", \"printf 'fast:%s:%s\\\\n' \\\"$1\\\" \\\"$2\\\" >> '{}'\", \"_\", \"{{base_sha}}\", \"literal={{base_sha}}\"]]\n\
+             full = [[\"sh\", \"-c\", \"echo 'repo check boom' >&2; exit 2\"]]\n",
+            log.display()
+        ),
+    )?;
+    let base = repo.commit("configured checks")?;
+    let absent = repo.scratch().join("absent-global.toml");
+    let cfg = load_effective_config_at_base(Some(&absent), &repo.path, &base).await?;
+    let jigs = JigRegistry::load_at_base(&repo.path, &base, &cfg.jigs).await?;
+    let cache = Arc::new(CheckCache::new());
+    let runner = CheckRunner::new(
+        jigs,
+        ProjectCheckRegistry::new(),
+        BuildJobLimiter::new(2)?,
+        Arc::clone(&cache),
+    );
+    let mut ctx = repo.ctx(&base, &base).await?;
+    ctx.effective_config = cfg;
+
+    let fast = runner.run_fast_check(&ctx, Some(&base)).await?;
+    assert_eq!(fast.status, CheckStatus::Passed, "{fast:?}");
+    let recorded = std::fs::read_to_string(&log)?;
+    assert_eq!(
+        recorded,
+        format!("fast:{base}:literal={{base_sha}}\n"),
+        "exact {{base_sha}} token substituted without shell or substring interpolation"
+    );
+
+    // Changing `checks.fast` invalidates the cache key even on the same `code_tree_oid`.
+    let mut ctx2 = ctx.clone();
+    ctx2.effective_config
+        .checks
+        .fast
+        .push(vec!["true".to_owned()]);
+    let fast2 = runner.run_fast_check(&ctx2, Some(&base)).await?;
+    assert_eq!(fast2.status, CheckStatus::Passed);
+    assert_eq!(std::fs::read_to_string(&log)?.lines().count(), 2);
+
+    // A failing `[checks].full` command fails `run_full_check` (even on exit 2) with an excerpt.
+    let full = runner.run_full_check(&ctx).await?;
+    assert_eq!(full.status, CheckStatus::Failed, "{full:?}");
+    assert!(
+        full.output_excerpt
+            .as_deref()
+            .is_some_and(|e| e.contains("repo check boom")),
+        "{full:?}"
+    );
     Ok(())
 }

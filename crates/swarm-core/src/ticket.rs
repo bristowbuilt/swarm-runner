@@ -54,6 +54,8 @@ pub struct Ticket {
     pub state: TicketState,
     pub owned_paths: Vec<String>,
     pub depends_on: Vec<TicketId>,
+    #[serde(default)]
+    pub acceptance_scenarios: Vec<String>,
     pub base_sha: Option<CommitSha>,
     pub head_sha: Option<CommitSha>,
     pub merged_sha: Option<CommitSha>,
@@ -92,6 +94,12 @@ impl TicketDag {
                 )));
             }
             normalize_ticket_owned_paths(ticket)?;
+            ticket.acceptance_scenarios = ticket
+                .acceptance_scenarios
+                .iter()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .collect();
         }
 
         for ticket in tickets.iter().filter(|t| t.state != TicketState::Cancelled) {
@@ -151,6 +159,12 @@ pub fn compose_ticket_prompt(ticket: &Ticket, all_tickets: &[Ticket]) -> String 
     let _ = writeln!(out, "\n## Owned Paths");
     for path in &ticket.owned_paths {
         let _ = writeln!(out, "- `{path}`");
+    }
+    if !ticket.acceptance_scenarios.is_empty() {
+        let _ = writeln!(out, "\n## Acceptance Scenarios");
+        for scenario in &ticket.acceptance_scenarios {
+            let _ = writeln!(out, "- {}", scenario.trim());
+        }
     }
     if !ticket.depends_on.is_empty() {
         let _ = writeln!(out, "\n## Direct Dependencies");

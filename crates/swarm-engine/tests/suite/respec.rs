@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use swarm_checks::ProjectCheckRegistry;
+use swarm_checks::{FormalCheck, ProjectCheckRegistry};
 use swarm_core::scheduler::RunState;
 use swarm_core::spec::SpecState;
 use swarm_core::ticket::TicketState;
@@ -33,6 +33,7 @@ fn init_respec_repo(tmp: &Path, jig: &str) -> Res<(PathBuf, PathBuf, PathBuf)> {
     }
     write(&repo, ".swarm.toml", "[project]\njigs = [\"sh\"]\n")?;
     write(&repo, ".swarm/jigs/sh/check", jig)?;
+    write(&repo, ".swarm/formal/check", "#!/bin/sh\nexit 0\n")?;
     write(&repo, "src/base.txt", "base\n")?;
     commit_all(&repo, "initial")?;
     let cfg = home.join("owner-config.toml");
@@ -59,13 +60,7 @@ async fn respec_ticket_resets_the_worktree_and_completes_on_a_new_spec() -> Res<
     let goal = "tickets: t1";
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "respec",
-            goal,
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(spec(&h.repo_entry.id, "respec", goal, Rigour::Formal, None))
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
@@ -149,19 +144,17 @@ async fn respec_from_building_after_real_builder_commit_discards_builder_code() 
         }
         respond(req, &script)
     }));
-    let engine = EngineManager::open(
-        engine_options(&home, &cfg),
-        Arc::clone(&mock) as _,
-        ProjectCheckRegistry::new(),
-    )
-    .await?;
+    let mut checks = ProjectCheckRegistry::new();
+    checks.register(Arc::new(FormalCheck::default()))?;
+    let engine =
+        EngineManager::open(engine_options(&home, &cfg), Arc::clone(&mock) as _, checks).await?;
     let repo_entry = engine.register_repo(&repo, None).await?;
     let run = engine
         .launch_run(spec(
             &repo_entry.id,
             "respec-from-building",
             "tickets: t1",
-            Rigour::Standard,
+            Rigour::Formal,
             None,
         ))
         .await?;
@@ -219,19 +212,17 @@ async fn respec_ticket_while_builder_is_mid_turn_is_rejected_before_mutating_sta
         }
         respond(req, &script)
     }));
-    let engine = EngineManager::open(
-        engine_options(&home, &cfg),
-        Arc::clone(&mock) as _,
-        ProjectCheckRegistry::new(),
-    )
-    .await?;
+    let mut checks = ProjectCheckRegistry::new();
+    checks.register(Arc::new(FormalCheck::default()))?;
+    let engine =
+        EngineManager::open(engine_options(&home, &cfg), Arc::clone(&mock) as _, checks).await?;
     let repo_entry = engine.register_repo(&repo, None).await?;
     let run = engine
         .launch_run(spec(
             &repo_entry.id,
             "busy-respec",
             "tickets: t1 t2",
-            Rigour::Standard,
+            Rigour::Formal,
             None,
         ))
         .await?;

@@ -1,5 +1,6 @@
 //! Single integration-test target for `swarm-core`; modules live alongside this file.
 
+mod config_v2;
 mod council_flows;
 mod decisions;
 mod final_verification;

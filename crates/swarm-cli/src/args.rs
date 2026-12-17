@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use swarm_core::types::Rigour;
+use swarm_core::types::{Rigour, SandboxMode};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -57,6 +57,21 @@ pub enum CheckMode {
     Full,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SandboxModeArg {
+    Enforced,
+    Off,
+}
+
+impl From<SandboxModeArg> for SandboxMode {
+    fn from(mode: SandboxModeArg) -> Self {
+        match mode {
+            SandboxModeArg::Enforced => Self::Enforced,
+            SandboxModeArg::Off => Self::Off,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Args)]
 pub struct RunArgs {
     /// Repo path (registered on first use) or repo id.
@@ -76,6 +91,9 @@ pub struct RunArgs {
     /// Opt in to the visual QA project check.
     #[arg(long)]
     pub visual: bool,
+    /// Override the verification-check sandbox (`enforced` or `off`; local CLI only).
+    #[arg(long, value_enum)]
+    pub verify_sandbox: Option<SandboxModeArg>,
     /// Waive owner-decision-only gates for this run (audited; local CLI only).
     #[arg(long, value_name = "REASON")]
     pub allow_override_reason: Option<String>,
@@ -153,12 +171,15 @@ pub enum Command {
     PrBabysit(BabysitCommand),
     #[command(subcommand)]
     Service(ServiceCommand),
-    /// Run the repo's jigs on HEAD.
+    /// Run the repo's jigs and configured `[checks]` on HEAD.
     Check {
         #[arg(long)]
         repo: PathBuf,
         #[arg(long, value_enum, default_value = "fast")]
         mode: CheckMode,
+        /// Override the verification-check sandbox (`enforced` or `off`).
+        #[arg(long, value_enum)]
+        verify_sandbox: Option<SandboxModeArg>,
     },
     /// Run `evals/run_eval.py` with these arguments.
     Eval {

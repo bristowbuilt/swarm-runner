@@ -1,0 +1,151 @@
+use swarm_core::error::CoreError;
+use swarm_core::ports::{ConfigLayer, EffectiveConfig, merge_config_layers};
+use swarm_core::ticket::{TicketDag, compose_ticket_prompt};
+use swarm_core::types::{Rigour, SandboxMode, VerifierLens};
+
+use crate::support::{R, ticket};
+
+#[test]
+fn rigour_dial_and_plan_review_lens_match_batch_council_contract() -> R {
+    assert!(!Rigour::Tweak.requires_spec());
+    assert!(!Rigour::Fast.requires_spec());
+    assert!(!Rigour::Standard.requires_spec());
+    assert!(Rigour::Formal.requires_spec());
+
+    assert!(!Rigour::Tweak.requires_ticket_review());
+    assert!(Rigour::Fast.requires_ticket_review());
+    assert!(!Rigour::Standard.requires_ticket_review());
+    assert!(Rigour::Formal.requires_ticket_review());
+
+    assert!(!Rigour::Tweak.requires_blind_council());
+    assert!(!Rigour::Fast.requires_blind_council());
+    assert!(Rigour::Standard.requires_blind_council());
+    assert!(Rigour::Formal.requires_blind_council());
+
+    assert!(!Rigour::Tweak.requires_plan_review());
+    assert!(!Rigour::Fast.requires_plan_review());
+    assert!(Rigour::Standard.requires_plan_review());
+    assert!(Rigour::Formal.requires_plan_review());
+
+    assert_eq!(Rigour::Tweak.max_council_fix_rounds(), 0);
+    assert_eq!(Rigour::Fast.max_council_fix_rounds(), 0);
+    assert_eq!(Rigour::Standard.max_council_fix_rounds(), 3);
+    assert_eq!(Rigour::Formal.max_council_fix_rounds(), 3);
+
+    assert_eq!(VerifierLens::PlanReview.as_str(), "plan_review");
+    let encoded = serde_json::to_string(&VerifierLens::PlanReview)?;
+    assert_eq!(encoded, "\"plan_review\"");
+    let decoded: VerifierLens = serde_json::from_str(&encoded)?;
+    assert_eq!(decoded, VerifierLens::PlanReview);
+    Ok(())
+}
+
+#[test]
+fn verify_sandbox_defaults_off_while_agent_sandbox_stays_enforced() -> R {
+    let base = EffectiveConfig::default();
+    assert_eq!(base.sandbox_mode, SandboxMode::Enforced);
+    assert_eq!(base.verify_sandbox_mode, SandboxMode::Off);
+
+    // Repo may tighten verify sandbox Off -> Enforced.
+    let tighten_repo: ConfigLayer = toml::from_str("[sandbox]\nverify = \"enforced\"\n")?;
+    let tightened = merge_config_layers(&base, &ConfigLayer::default(), &tighten_repo)?;
+    assert_eq!(tightened.verify_sandbox_mode, SandboxMode::Enforced);
+    assert_eq!(tightened.sandbox_mode, SandboxMode::Enforced);
+
+    // Owner global Enforced cannot be weakened to Off by untrusted repo .swarm.toml.
+    let global_enforced: ConfigLayer = toml::from_str("[sandbox]\nverify = \"enforced\"\n")?;
+    let repo_off: ConfigLayer = toml::from_str("[sandbox]\nverify = \"off\"\n")?;
+    let err = merge_config_layers(&base, &global_enforced, &repo_off);
+    assert!(
+        matches!(err, Err(CoreError::InvalidConfig(_))),
+        "repo must not loosen sandbox.verify: {err:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn planning_and_checks_tables_merge_and_validate_cleanly() -> R {
+    let base = EffectiveConfig::default();
+    let global: ConfigLayer = toml::from_str(
+        r#"
+        [budget]
+        max_council_fix_rounds = 4
+
+        [planning]
+        integration_paths = ["ios/App/AppShell.swift"]
+        notes = "Keep global navigation isolated."
+
+        [checks]
+        fast = [["python3", "-B", "scripts/check_v2_limits.py"]]
+        "#,
+    )?;
+    let repo: ConfigLayer = toml::from_str(
+        r#"
+        [planning]
+        integration_paths = ["ios/App/AppShell.swift", "ios/project.yml"]
+        notes = "Run xcodegen in the seam ticket."
+
+        [checks]
+        fast = [["cargo", "check", "--quiet"], ["git", "diff", "--stat", "{base_sha}"]]
+        full = [["cargo", "test", "--workspace"]]
+        "#,
+    )?;
+    let merged = merge_config_layers(&base, &global, &repo)?;
+    assert_eq!(merged.budget.max_council_fix_rounds, Some(4));
+    assert_eq!(
+        merged.planning.integration_paths,
+        vec!["ios/App/AppShell.swift", "ios/project.yml"]
+    );
+    assert_eq!(
+        merged.planning.notes.as_deref(),
+        Some("Keep global navigation isolated.\nRun xcodegen in the seam ticket.")
+    );
+    assert_eq!(merged.checks.fast.len(), 3);
+    assert_eq!(
+        merged.checks.full,
+        vec![vec!["cargo", "test", "--workspace"]]
+    );
+
+    for bad in [
+        "[planning]\nintegration_paths = [\"   \"]\n",
+        "[checks]\nfast = [[]]\n",
+        "[checks]\nfull = [[\"   \", \"test\"]]\n",
+        "[budget]\nmax_council_fix_rounds = 2\n",
+    ] {
+        let layer: ConfigLayer = toml::from_str(bad)?;
+        assert!(
+            matches!(
+                merge_config_layers(&base, &ConfigLayer::default(), &layer),
+                Err(CoreError::InvalidConfig(_))
+            ),
+            "repo {bad:?} must be rejected"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn acceptance_scenarios_normalize_and_render_only_for_target_ticket() -> R {
+    let mut t1 = ticket("t1", &["src/a.rs"], &[])?;
+    t1.acceptance_scenarios = vec!["dep scenario must stay private".to_owned()];
+    let mut t2 = ticket("t2", &["src/b.rs"], &["t1"])?;
+    t2.acceptance_scenarios = vec![
+        "  offline reload keeps cached rows  ".to_owned(),
+        "   ".to_owned(),
+        "back navigation pops cleanly".to_owned(),
+    ];
+    let dag = TicketDag::new(vec![t1, t2])?;
+    let normalized = &dag.tickets()[1];
+    assert_eq!(
+        normalized.acceptance_scenarios,
+        vec![
+            "offline reload keeps cached rows".to_owned(),
+            "back navigation pops cleanly".to_owned(),
+        ]
+    );
+    let prompt = compose_ticket_prompt(normalized, dag.tickets());
+    assert!(prompt.contains("## Acceptance Scenarios"));
+    assert!(prompt.contains("- offline reload keeps cached rows"));
+    assert!(!prompt.contains("dep scenario must stay private"));
+    Ok(())
+}

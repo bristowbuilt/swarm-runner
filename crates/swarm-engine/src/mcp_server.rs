@@ -23,8 +23,9 @@ use crate::error::EngineError;
 use crate::mcp_http::{MCP_TOKEN_ENV, MCP_URL_ENV, read_request, write_response};
 use crate::prompts::{
     AuditReply, BuildReply, DiffReviewReply, ExceptionReply, JudgeReply, PlanReply,
-    SUBMIT_AUDIT_VERDICTS, SUBMIT_BLIND_FINDINGS, SUBMIT_BUILD, SUBMIT_DIFF_SIGNOFF, SUBMIT_PLAN,
-    SUBMIT_SPEC, SUBMIT_SPEC_VERDICT, SpecReply, SpecVerdictReply, parse_reply,
+    PlanReviewReply, SUBMIT_AUDIT_VERDICTS, SUBMIT_BLIND_FINDINGS, SUBMIT_BUILD,
+    SUBMIT_DIFF_SIGNOFF, SUBMIT_PLAN, SUBMIT_PLAN_REVIEW, SUBMIT_SPEC, SUBMIT_SPEC_VERDICT,
+    SpecReply, SpecVerdictReply, parse_reply,
 };
 use crate::time::now_utc;
 
@@ -41,7 +42,7 @@ const COORDINATOR_ACTIONS: [&str; 6] = [
 ];
 
 /// `(tool, description)` of every tool the endpoint knows.
-const TOOL_DOCS: [(&str, &str); 15] = [
+const TOOL_DOCS: [(&str, &str); 16] = [
     (POST_MESSAGE, "Post {channel, body} to the run board."),
     (
         READ_MESSAGES,
@@ -49,7 +50,11 @@ const TOOL_DOCS: [(&str, &str); 15] = [
     ),
     (
         SUBMIT_PLAN,
-        "Submit the ticket DAG: {tickets: [{id, title, goal, owned_paths, depends_on}]}.",
+        "Submit the ticket DAG: {tickets: [{id, title, goal, owned_paths, depends_on, acceptance_scenarios}]}.",
+    ),
+    (
+        SUBMIT_PLAN_REVIEW,
+        "Audit the proposed ticket DAG: {verdict: \"approve\"|\"revise\", feedback?: \"...\"}.",
     ),
     (
         "retry_ticket",
@@ -108,6 +113,7 @@ pub(crate) fn allowed_tools(record: &MemberRecord) -> Vec<&'static str> {
         }
         (RoleId::SpecAuthor, _) => tools.push(SUBMIT_SPEC),
         (RoleId::Builder, _) => tools.push(SUBMIT_BUILD),
+        (RoleId::Verifier, Some(VerifierLens::PlanReview)) => tools.push(SUBMIT_PLAN_REVIEW),
         (RoleId::Verifier, Some(VerifierLens::SpecReview)) => tools.push(SUBMIT_SPEC_VERDICT),
         (RoleId::Verifier, Some(VerifierLens::DiffReview)) => tools.push(SUBMIT_DIFF_SIGNOFF),
         (RoleId::Verifier, Some(VerifierLens::TraceAudit)) => tools.push(SUBMIT_AUDIT_VERDICTS),
@@ -121,6 +127,7 @@ fn validate_submission(tool: &str, value: &Value) -> Result<(), EngineError> {
     let v = Some(value);
     match tool {
         SUBMIT_PLAN => parse_reply::<PlanReply>(v, "").map(drop),
+        SUBMIT_PLAN_REVIEW => parse_reply::<PlanReviewReply>(v, "").map(drop),
         SUBMIT_SPEC => parse_reply::<SpecReply>(v, "").map(drop),
         SUBMIT_BUILD => parse_reply::<BuildReply>(v, "").map(drop),
         SUBMIT_SPEC_VERDICT => parse_reply::<SpecVerdictReply>(v, "").map(drop),

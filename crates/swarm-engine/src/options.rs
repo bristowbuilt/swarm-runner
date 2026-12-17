@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use swarm_core::ports::DriverKind;
+use swarm_core::types::SandboxMode;
 use swarm_drivers::recovery::RecoveryPolicy;
 use swarm_git::WorkspaceRoot;
 
@@ -36,6 +37,8 @@ pub struct EngineOptions {
     /// Resume every unfinished run on open (`true`). Commands that only read or settle state
     /// open with `false`, so they never start (and then kill) agent turns.
     pub resume_runs: bool,
+    /// Optional CLI override for verification/check subprocess sandboxing (`--verify-sandbox`).
+    pub verify_sandbox_override: Option<SandboxMode>,
 }
 
 impl EngineOptions {
@@ -53,6 +56,7 @@ impl EngineOptions {
             spec_test_command: None,
             mcp_bridge_command: None,
             resume_runs: true,
+            verify_sandbox_override: None,
         }
     }
 

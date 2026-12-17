@@ -79,6 +79,10 @@ fn ticket(id: &str, state: TicketState, deps: &[&str], path: &str) -> Res<Ticket
         state,
         owned_paths: vec![path.to_owned(), format!("{path}/extra.rs")],
         depends_on: deps.iter().map(|d| tid(d)).collect::<Res<_>>()?,
+        acceptance_scenarios: vec![
+            format!("happy path for {id}"),
+            format!("offline reload for {id}"),
+        ],
         base_sha: Some(sha(1)?),
         head_sha: (state != TicketState::WaitingDeps)
             .then(|| sha(2))
@@ -241,6 +245,7 @@ pub(crate) fn populated_snapshot() -> Res<RunSnapshot> {
             max_turns_per_worker: 17,
             max_concurrent_agent_turns: 3,
             max_concurrent_build_jobs: 2,
+            max_council_fix_rounds: Some(3),
         },
     )?;
     snap.state = RunState::Paused;

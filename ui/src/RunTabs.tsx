@@ -37,6 +37,13 @@ export function TicketsTab({ data, reload }: TabProps) {
                   <strong>{t.title}</strong>
                   <div className="muted mono">{t.id}</div>
                   <div className="muted">{t.goal}</div>
+                  {t.acceptance_scenarios.length > 0 && (
+                    <ul className="muted small">
+                      {t.acceptance_scenarios.map((s) => (
+                        <li key={s}>{s}</li>
+                      ))}
+                    </ul>
+                  )}
                 </td>
                 <td>
                   <StateBadge state={t.state} />

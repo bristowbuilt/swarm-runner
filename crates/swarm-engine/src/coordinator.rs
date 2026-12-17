@@ -7,13 +7,15 @@ use std::sync::Arc;
 
 use crate::context::RunCtx;
 use crate::error::EngineError;
+use crate::plan_gate::{format_planning_guidance, review_plan, validate_proposed_tickets};
 use crate::prompts::{
-    ExceptionReply, PlanReply, PlanTicket, SUBMIT_PLAN, parse_reply, reply_contract,
+    ExceptionReply, PlanReply, PlanReviewVerdict, PlanTicket, SUBMIT_PLAN, parse_reply,
+    reply_contract,
 };
 use crate::supervisor::TurnSpec;
 use swarm_core::ids::MemberName;
 use swarm_core::scheduler::{CoordinatorException, RunState, SchedulerEvent};
-use swarm_core::ticket::Ticket;
+use swarm_core::ticket::{Ticket, TicketDag};
 use swarm_core::types::RoleId;
 
 /// Planning attempts before the run reports an error.
@@ -28,40 +30,83 @@ fn tickets(plan: Vec<PlanTicket>) -> Vec<Ticket> {
     plan.into_iter().map(PlanTicket::into_ticket).collect()
 }
 
-/// `WakeCoordinatorKickoff`: plan the DAG; a plan the scheduler rejects is retried once with
-/// the reason.
-pub(crate) async fn kickoff(ctx: &Arc<RunCtx>) -> Result<(), EngineError> {
+/// Asks `@coordinator` for a valid `TicketDag` (retrying once on malformed JSON or DAG errors).
+async fn propose_valid_dag(
+    ctx: &RunCtx,
+    revision: Option<(&[Ticket], &str)>,
+) -> Result<Option<TicketDag>, EngineError> {
     let mut spec = turn(ctx);
     spec.contract = reply_contract(
         SUBMIT_PLAN,
-        r#"{"tickets": [{"id": "t1", "title": "...", "goal": "...", "owned_paths": ["src/x.rs"], "depends_on": []}]}"#,
+        r#"{"tickets": [{"id": "t1", "title": "...", "goal": "...", "owned_paths": ["src/x.rs"], "depends_on": [], "acceptance_scenarios": ["...", "...", "..."]}]}"#,
     );
+    let guidance = format_planning_guidance(&ctx.config.planning);
     let mut problem = String::new();
     for _ in 0..PLAN_ATTEMPTS {
-        spec.brief = format!("# Kickoff\n\nRun goal:\n{}\n", ctx.goal.trim());
-        if !problem.is_empty() {
-            let _ = write!(spec.brief, "\nYour previous plan was rejected: {problem}\n");
+        let mut brief = format!("# Kickoff\n\nRun goal:\n{}\n", ctx.goal.trim());
+        brief.push_str(&guidance);
+        if let Some((prev_tickets, feedback)) = revision {
+            let _ = write!(
+                brief,
+                "\n## Cross-family plan review requested 1 revision\n{feedback}\n\n\
+                 Previous proposed DAG:\n```json\n{}\n```\n\
+                 Revise the ticket DAG to address this feedback.\n",
+                serde_json::to_string_pretty(prev_tickets)?
+            );
         }
+        if !problem.is_empty() {
+            let _ = write!(brief, "\nYour previous plan was rejected: {problem}\n");
+        }
+        spec.brief = brief;
         let Some(reply) = ctx.run_turn(&spec).await? else {
-            return Ok(());
+            return Ok(None);
         };
-        let submitted = match parse_reply::<PlanReply>(reply.submission.as_ref(), &reply.text) {
-            Ok(plan) => {
-                let event = SchedulerEvent::PlanSubmitted {
-                    tickets: tickets(plan.tickets),
-                };
-                ctx.submit(event).await
-            }
-            Err(err) => Err(err),
-        };
-        match submitted {
-            Ok(()) => return Ok(()),
+        let validated = parse_reply::<PlanReply>(reply.submission.as_ref(), &reply.text)
+            .and_then(|plan| validate_proposed_tickets(ctx, plan.tickets));
+        match validated {
+            Ok(dag) => return Ok(Some(dag)),
             Err(err) => problem = err.to_string(),
         }
     }
     Err(EngineError::InvalidInput(format!(
         "@coordinator produced no valid plan: {problem}"
     )))
+}
+
+/// `WakeCoordinatorKickoff`: plan the DAG, run the cross-family `plan_review` gate when the
+/// rigour requires it (at most 1 bounded revision pass), and submit `PlanSubmitted`.
+pub(crate) async fn kickoff(ctx: &Arc<RunCtx>) -> Result<(), EngineError> {
+    let Some(initial_dag) = propose_valid_dag(ctx, None).await? else {
+        return Ok(());
+    };
+    let final_tickets = if ctx.snap().rigour.requires_plan_review() {
+        let Some(review) = review_plan(ctx, initial_dag.tickets()).await? else {
+            return Ok(());
+        };
+        match review.verdict {
+            PlanReviewVerdict::Approve => initial_dag.into_tickets(),
+            PlanReviewVerdict::Revise => {
+                let feedback = review
+                    .feedback
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Revise the ticket DAG to satisfy all 5 plan_review criteria.");
+                let Some(revised) =
+                    propose_valid_dag(ctx, Some((initial_dag.tickets(), feedback))).await?
+                else {
+                    return Ok(());
+                };
+                revised.into_tickets()
+            }
+        }
+    } else {
+        initial_dag.into_tickets()
+    };
+    ctx.submit(SchedulerEvent::PlanSubmitted {
+        tickets: final_tickets,
+    })
+    .await
 }
 
 /// Expected `RunState` for a `FinalCheckFailed` exception, by `check_id`.

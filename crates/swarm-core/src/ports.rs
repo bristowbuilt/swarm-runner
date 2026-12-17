@@ -9,8 +9,9 @@ use crate::ticket::TicketState;
 use crate::types::{MemberRecord, Rigour, RoleId, SandboxPolicy, UsageMetrics, VerifierLens};
 
 pub use crate::config::{
-    BudgetConfigLayer, ConfigLayer, EffectiveConfig, ModelsConfigLayer, ProjectConfigLayer,
-    RatchetConfig, RatchetConfigLayer, RoleModelOverride, SandboxConfigLayer, merge_config_layers,
+    BudgetConfigLayer, ChecksConfig, ChecksConfigLayer, ConfigLayer, EffectiveConfig,
+    ModelsConfigLayer, PlanningConfig, PlanningConfigLayer, ProjectConfigLayer, RatchetConfig,
+    RatchetConfigLayer, RoleModelOverride, SandboxConfigLayer, merge_config_layers,
     validate_cost_cap,
 };
 

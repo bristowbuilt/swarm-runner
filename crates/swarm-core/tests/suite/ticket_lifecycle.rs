@@ -49,7 +49,7 @@ fn review_rejections_and_merge_conflicts_bounce_then_escalate() -> R {
 
 #[test]
 fn retry_rejects_idle_or_finished_tickets_and_preserves_locked_specs() -> R {
-    let mut snap = snapshot(Rigour::Standard, &two_families(), &[])?;
+    let mut snap = snapshot(Rigour::Formal, &two_families(), &[])?;
     launch(
         &mut snap,
         vec![
@@ -98,7 +98,7 @@ fn retry_rejects_idle_or_finished_tickets_and_preserves_locked_specs() -> R {
 
 #[test]
 fn retry_without_locked_spec_restarts_spec_authoring() -> R {
-    let mut snap = snapshot(Rigour::Standard, &two_families(), &[])?;
+    let mut snap = snapshot(Rigour::Formal, &two_families(), &[])?;
     launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
     let retried = adv(
         &mut snap,
@@ -109,6 +109,21 @@ fn retry_without_locked_spec_restarts_spec_authoring() -> R {
     assert_eq!(
         retried,
         vec![SchedulerAction::DispatchSpecAuthor {
+            ticket_id: tid("t1")?
+        }]
+    );
+
+    let mut std_snap = snapshot(Rigour::Standard, &two_families(), &[])?;
+    launch(&mut std_snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    let std_retried = adv(
+        &mut std_snap,
+        SchedulerEvent::TicketRetried {
+            ticket_id: tid("t1")?,
+        },
+    )?;
+    assert_eq!(
+        std_retried,
+        vec![SchedulerAction::DispatchBuilder {
             ticket_id: tid("t1")?
         }]
     );

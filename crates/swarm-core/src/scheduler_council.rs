@@ -9,8 +9,6 @@ use crate::scheduler_final::{apply_run_root_state, open_pause_decision, try_comp
 use crate::scheduler_types::{PauseReason, RunSnapshot, RunState, SchedulerAction};
 use crate::types::ModelFamily;
 
-const DEFAULT_MAX_COUNCIL_FIX_ROUNDS: u32 = 1;
-
 /// Opens a fresh blind council round with round-scoped judge names bound to exact families.
 pub(crate) fn start_blind_council(
     snapshot: &mut RunSnapshot,
@@ -25,21 +23,22 @@ pub(crate) fn start_blind_council(
     };
     let plan = CouncilPlan::from_healthy_families(&snapshot.healthy_families)?;
     let seq = snapshot.next_council_seq;
-    let families = match &plan {
-        CouncilPlan::TwoJudgeCrossFamily(a, b) => vec![a.clone(), b.clone()],
-        CouncilPlan::SingleFamilyBlind(a) => vec![a.clone()],
-    };
+    let families = plan.families();
     let mut judges = Vec::with_capacity(families.len());
     for (idx, family) in (1..).zip(families) {
         judges.push((MemberName::parse(&format!("judge-{seq}-{idx}"))?, family));
     }
+    let max_fix_rounds = snapshot
+        .budget
+        .max_council_fix_rounds
+        .unwrap_or_else(|| snapshot.rigour.max_council_fix_rounds());
     let round_id = format!("council-{seq}");
     let round = CouncilRound::new(
         round_id.clone(),
         head.clone(),
         tree.clone(),
         snapshot.completed_council_fix_rounds,
-        DEFAULT_MAX_COUNCIL_FIX_ROUNDS,
+        max_fix_rounds,
         judges.clone(),
         plan.is_degraded_single_family(),
     )?;

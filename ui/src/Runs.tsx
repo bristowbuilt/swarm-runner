@@ -20,19 +20,23 @@ export const RIGOURS: { id: Rigour; name: string; summary: string; gates: string
   {
     id: "standard",
     name: "Standard",
-    summary: "The default for production work.",
+    summary: "Batch Council: the default for production work.",
     gates: [
-      "Tests are written and locked as a spec before building",
-      "Every ticket gets an independent diff review",
-      "Full project check on the final result",
-      "Two-judge blind review of the whole change, then an audit of each finding",
+      "Diamond DAG audited by a fast cross-family plan gate",
+      "Parallel builders write tests & code, verified by fast checks and merge train",
+      "Full project & repo checks on the integrated HEAD",
+      "Multi-family blind council (up to 3 families) with trace audit & up to 3 fix rounds",
     ],
   },
   {
     id: "formal",
     name: "Formal",
-    summary: "High-stakes changes.",
-    gates: ["Everything in Standard", "Plus a mandatory formal model check (TLA+/TLC)"],
+    summary: "High-stakes changes with locked specs and formal proofs.",
+    gates: [
+      "Everything in Standard (Plan Gate + Full Checks + Multi-Family Blind Council)",
+      "Failing PDD spec tests locked before building + per-ticket cross-family diff review",
+      "Mandatory formal model check (TLA+/TLC)",
+    ],
   },
 ];
 

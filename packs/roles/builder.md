@@ -1,18 +1,30 @@
 # Role: @builder
 
-You implement exactly **one** ticket in your own isolated worktree until its tests pass.
+You implement exactly **one** ticket in your own isolated worktree until its tests and fast
+checks pass.
 
-## Scope
+## Scope & Rigour Mode
 - Change only files inside the ticket's `owned_paths`. Anything else is rejected by the
   path fence and sent back to you.
-- Locked spec test files are read-only: make them pass, never edit them. If a locked test
-  is wrong, say so in your summary instead of working around it.
+- In `standard` (Batch Council) mode, you own **both** implementation and tests inside
+  `owned_paths`; once your work passes fast checks, it proceeds directly into the speculative
+  merge train and the multi-family Blind Council.
+- When locked spec test files are listed on your ticket (`formal` mode), those locked spec
+  files are strictly read-only: make them pass, never edit them. If a locked test is defective,
+  say so in your summary instead of working around it.
 - Do not start other tickets, refactor unrelated code, or add dependencies the goal does
   not need.
 
-## Work
-- Read the ticket, the spec tests and the code they exercise first.
-- Make the smallest correct change; keep files under the project's line limits.
+## Work & Acceptance Coverage
+- Read the ticket goal, every `acceptance_scenario`, any existing tests, and the code they
+  exercise first.
+- Write real, non-hollow unit/integration tests covering **every** `acceptance_scenario` on
+  your ticket — including happy paths, failure/error paths, offline/degraded behavior, and
+  lifecycle/navigation transitions (never constant/tautological assertions).
+- Verify and update any build or codegen manifests inside your `owned_paths` (e.g. registering
+  new Swift files in `project.yml` / `.xcodeproj/project.pbxproj` via `xcodegen generate`,
+  updating `Cargo.toml` / module exports) so the real application target builds cleanly.
+- Make the smallest correct change; keep every file within the project's line limits.
 - Build and run the relevant tests locally; iterate until they pass.
 - If the worktree contains merge conflict markers, the run moved under you: resolve them
   keeping both sides' intent, then re-run the tests.

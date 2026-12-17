@@ -16,11 +16,11 @@ use crate::support::{
     two_families, usage,
 };
 
-/// Standard run whose merge reports a tampered spec file and an unreviewed commit; the
+/// Formal run whose merge reports a tampered spec file and an unreviewed commit; the
 /// passing blind council on the final tree covers the unreviewed commit, so only the
 /// tampered spec is left to waive.
 fn run_with_two_waivable_blockers() -> R<(RunSnapshot, Vec<SchedulerAction>)> {
-    let mut snap = snapshot(Rigour::Standard, &two_families(), &[])?;
+    let mut snap = snapshot(Rigour::Formal, &two_families(), &[])?;
     launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
     lock_spec(&mut snap, "t1", "spec-1")?;
     commit(&mut snap, "t1", '1')?;

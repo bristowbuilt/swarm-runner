@@ -1,5 +1,6 @@
-//! Standard rigour end to end: locked specs, cross-family reviews, the blind council, the
-//! trace audit, a fix round, and the single-family degraded council.
+//! Standard (Batch Council) rigour end to end: cross-family plan gate, parallel builders,
+//! merge train, full check, enriched blind council brief, trace audit, fix round, and
+//! single-family degraded council.
 
 use std::path::Path;
 
@@ -7,15 +8,31 @@ use swarm_core::council::{AuditVerdict, CouncilStatus, FindingSeverity};
 use swarm_core::gates::ProofKind;
 use swarm_core::ports::TurnRequest;
 use swarm_core::scheduler::RunState;
-use swarm_core::spec::SpecState;
 use swarm_core::ticket::TicketState;
 use swarm_core::types::{Rigour, RoleId, VerifierLens};
 use swarm_store::RunStore;
 
 use crate::common::{Harness, Res, Script, WAIT, spec};
 
-/// Cross-family blind judges, cross-family reviews, the trace audit and the fix builder.
-fn assert_turn_topology(reqs: &[TurnRequest]) {
+/// Cross-family plan gate, cross-family blind judges, trace audit and fix builder.
+fn assert_batch_council_topology(reqs: &[TurnRequest]) {
+    let plan_reviews: Vec<_> = reqs
+        .iter()
+        .filter(|r| r.lens == Some(VerifierLens::PlanReview))
+        .collect();
+    assert_eq!(plan_reviews.len(), 1, "one cross-family plan gate turn");
+    assert_eq!(plan_reviews[0].provider, "antigravity");
+    assert!(plan_reviews[0].sandbox.read_only);
+
+    assert!(
+        !reqs.iter().any(|r| r.role == RoleId::SpecAuthor
+            || matches!(
+                r.lens,
+                Some(VerifierLens::SpecReview | VerifierLens::DiffReview)
+            )),
+        "Standard (Batch Council) skips PDD spec authoring and per-ticket diff reviews"
+    );
+
     let judges: Vec<_> = reqs
         .iter()
         .filter(|r| r.lens == Some(VerifierLens::BlindJudge))
@@ -27,6 +44,14 @@ fn assert_turn_topology(reqs: &[TurnRequest]) {
     for judge in &judges {
         assert!(judge.blinded);
         assert!(judge.workspace_path.contains("blind-exports"));
+        assert!(judge.prompt.contains("scenario-s1-happy"));
+        assert!(judge.prompt.contains("scenario-s2-offline"));
+        assert!(
+            judge
+                .prompt
+                .contains("## Mechanical final checks passed on this tree")
+        );
+        assert!(judge.prompt.contains("`full_check`:"));
         // Blind: the code and goal only, never other members or their verdicts.
         for leak in [
             "build-s1",
@@ -37,15 +62,6 @@ fn assert_turn_topology(reqs: &[TurnRequest]) {
         ] {
             assert!(!judge.prompt.contains(leak), "judge prompt leaks {leak}");
         }
-    }
-    // Reviews never share the author's family; the builder's family is Claude.
-    for r in reqs.iter().filter(|r| {
-        matches!(
-            r.lens,
-            Some(VerifierLens::SpecReview | VerifierLens::DiffReview)
-        )
-    }) {
-        assert_eq!(r.provider, "antigravity");
     }
     assert!(
         reqs.iter()
@@ -80,22 +96,16 @@ async fn standard_pipeline_with_two_family_council_and_fix_round() -> Res<()> {
     );
     let snap = h.engine.snapshot(&run).await?;
     assert!(snap.tickets.iter().all(|t| t.state == TicketState::Merged));
-    assert_eq!(snap.specs.len(), 2);
-    assert!(snap.specs.iter().all(|s| s.state == SpecState::Locked));
-    assert!(
-        snap.specs
-            .iter()
-            .all(|s| s.red_test.as_ref().is_some_and(|r| r.failed_tests > 0))
-    );
+    assert_eq!(snap.specs.len(), 0);
     assert!(
         snap.proofs
             .iter()
-            .any(|p| p.kind == ProofKind::SpecTests && p.passed)
+            .any(|p| p.kind == ProofKind::FullCheck && p.passed)
     );
-    assert_eq!(snap.unreviewed_commits, 0);
     assert_eq!(snap.completed_council_fix_rounds, 1);
     let round = snap.council.as_ref().ok_or("no council")?;
     assert_eq!(round.id, "council-2");
+    assert_eq!(round.max_fix_rounds, 3);
     assert_eq!(round.status, CouncilStatus::Passed);
     assert!(!round.degraded_single_family);
 
@@ -113,15 +123,9 @@ async fn standard_pipeline_with_two_family_council_and_fix_round() -> Res<()> {
         Some(AuditVerdict::Confirmed)
     );
 
-    assert_turn_topology(&h.mock.requests());
+    assert_batch_council_topology(&h.mock.requests());
     let run_root = h.engine.get_run(&run).await?.run_root_path;
-    for f in [
-        "src/s1.txt",
-        "src/s2.txt",
-        "src/fix.txt",
-        "tests/s1.sh",
-        "tests/s2.sh",
-    ] {
+    for f in ["src/s1.txt", "src/s2.txt", "src/fix.txt"] {
         assert!(Path::new(&run_root).join(f).exists(), "{f} landed");
     }
     h.engine.shutdown().await;

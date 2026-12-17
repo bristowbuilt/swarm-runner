@@ -222,6 +222,20 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"ok","ses
     let o2 = exec.execute_turn(&t2, TURN, idle()).await?;
     approx(o2.usage.cost_usd, 0.35);
 
+    // Session counter restart (`0.20 < 0.60`) charges 0.20 and resets the in-memory baseline;
+    // the next turn (`0.35`) prefers the in-memory 0.20 over RunStore's accumulated 0.80.
+    let mut t2b = scene.request(DriverKind::ClaudeCli, &fake, "sess-1:0.20")?;
+    t2b.session_id = Some("sess-1".to_owned());
+    t2b.prior_session_cost_micros = Some(600_000);
+    let o2b = exec.execute_turn(&t2b, TURN, idle()).await?;
+    approx(o2b.usage.cost_usd, 0.20);
+
+    let mut t2c = scene.request(DriverKind::ClaudeCli, &fake, "sess-1:0.35")?;
+    t2c.session_id = Some("sess-1".to_owned());
+    t2c.prior_session_cost_micros = Some(800_000);
+    let o2c = exec.execute_turn(&t2c, TURN, idle()).await?;
+    approx(o2c.usage.cost_usd, 0.15);
+
     // Simulated Hub restart: fresh executor has empty in-memory map, uses `prior_session_cost_micros`.
     let restarted = LiveDriverExecutor::default();
     let mut t3 = scene.request(DriverKind::ClaudeCli, &fake, "sess-1:1.00")?;

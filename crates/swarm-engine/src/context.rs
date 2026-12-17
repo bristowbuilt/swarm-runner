@@ -148,7 +148,11 @@ impl RunCtx {
     /// listed even when the sandbox is off, so the policy is the same either way).
     pub(crate) fn check_sandbox(&self, worktree: &Path) -> SandboxPolicy {
         let worktree = worktree.to_string_lossy().into_owned();
-        let mode = self.config.sandbox_mode;
+        let mode = self
+            .shared
+            .opts
+            .verify_sandbox_override
+            .unwrap_or(self.config.verify_sandbox_mode);
         SandboxPolicy {
             mode,
             read_only: false,

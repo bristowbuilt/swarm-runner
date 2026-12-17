@@ -5,8 +5,8 @@
 
 use std::fmt::Write as _;
 
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use swarm_core::council::{AuditVerdict, JudgeFindingInput};
 use swarm_core::ids::TicketId;
@@ -80,6 +80,7 @@ pub(crate) fn compose_prompt(input: &PromptInput<'_>) -> String {
 }
 
 pub(crate) const SUBMIT_PLAN: &str = "submit_plan";
+pub(crate) const SUBMIT_PLAN_REVIEW: &str = "submit_plan_review";
 pub(crate) const SUBMIT_SPEC: &str = "submit_spec";
 pub(crate) const SUBMIT_BUILD: &str = "submit_build";
 pub(crate) const SUBMIT_SPEC_VERDICT: &str = "submit_spec_verdict";
@@ -96,7 +97,7 @@ pub(crate) fn reply_contract(tool: &str, example: &str) -> String {
 }
 
 /// A ticket as written by `@coordinator`; progress fields are always reset by the scheduler.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PlanTicket {
     pub id: TicketId,
     pub title: String,
@@ -104,6 +105,8 @@ pub(crate) struct PlanTicket {
     pub owned_paths: Vec<String>,
     #[serde(default)]
     pub depends_on: Vec<TicketId>,
+    #[serde(default)]
+    pub acceptance_scenarios: Vec<String>,
 }
 
 impl PlanTicket {
@@ -115,6 +118,7 @@ impl PlanTicket {
             state: TicketState::WaitingDeps,
             owned_paths: self.owned_paths,
             depends_on: self.depends_on,
+            acceptance_scenarios: self.acceptance_scenarios,
             base_sha: None,
             head_sha: None,
             merged_sha: None,
@@ -127,6 +131,22 @@ impl PlanTicket {
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct PlanReply {
     pub tickets: Vec<PlanTicket>,
+}
+
+/// Verdict of the cross-family `plan_review` gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PlanReviewVerdict {
+    Approve,
+    Revise,
+}
+
+/// `submit_plan_review`.
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct PlanReviewReply {
+    pub verdict: PlanReviewVerdict,
+    #[serde(default)]
+    pub feedback: Option<String>,
 }
 
 /// `@coordinator`'s answer to one exception.

@@ -22,8 +22,8 @@ const META_COLS: &str = "run_id, repo_id, rigour, state, paused_from, pause_reas
     run_root_head, code_tree_oid, unreviewed_commits, changed_file_count, cli_override_reason, \
     current_spec_file_hashes_json, ticket_builders_json, completed_council_fix_rounds, \
     next_decision_seq, next_council_seq, active_council_id";
-const TICKET_COLS: &str = "id, ord, title, goal, state, owned_paths, depends_on, base_sha, \
-    head_sha, merged_sha, revision_count, updated_at";
+const TICKET_COLS: &str = "id, ord, title, goal, state, owned_paths, depends_on, \
+    acceptance_scenarios_json, base_sha, head_sha, merged_sha, revision_count, updated_at";
 const SPEC_COLS: &str = "id, ord, ticket_id, version, author, commit_sha, test_paths, \
     non_goals, red_test_json, locked_hashes, state, correctness, simplicity, scope_fit, \
     reviewer, reviewed_at, updated_at";
@@ -96,10 +96,12 @@ pub(crate) fn load(conn: &mut Connection) -> Result<Option<RunSnapshot>, StoreEr
 fn save_tickets(tx: &Transaction<'_>, tickets: &[Ticket], now: &str) -> Result<(), StoreError> {
     let sql = format!(
         "INSERT INTO tickets ({TICKET_COLS}) VALUES \
-         (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+         (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
          ON CONFLICT(id) DO UPDATE SET ord = excluded.ord, title = excluded.title, \
          goal = excluded.goal, state = excluded.state, owned_paths = excluded.owned_paths, \
-         depends_on = excluded.depends_on, base_sha = excluded.base_sha, \
+         depends_on = excluded.depends_on, \
+         acceptance_scenarios_json = excluded.acceptance_scenarios_json, \
+         base_sha = excluded.base_sha, \
          head_sha = excluded.head_sha, merged_sha = excluded.merged_sha, \
          revision_count = excluded.revision_count, updated_at = excluded.updated_at"
     );
@@ -113,6 +115,7 @@ fn save_tickets(tx: &Transaction<'_>, tickets: &[Ticket], now: &str) -> Result<(
             enc(&t.state)?,
             json(&t.owned_paths)?,
             json(&t.depends_on)?,
+            json(&t.acceptance_scenarios)?,
             t.base_sha.as_ref().map(swarm_core::ids::CommitSha::as_str),
             t.head_sha.as_ref().map(swarm_core::ids::CommitSha::as_str),
             t.merged_sha
@@ -295,6 +298,7 @@ fn ticket_from_row(row: &Row<'_>) -> Result<Ticket, StoreError> {
         state: c.en("state")?,
         owned_paths: c.json("owned_paths")?,
         depends_on: c.json("depends_on")?,
+        acceptance_scenarios: c.json("acceptance_scenarios_json")?,
         base_sha: c.opt_id("base_sha")?,
         head_sha: c.opt_id("head_sha")?,
         merged_sha: c.opt_id("merged_sha")?,

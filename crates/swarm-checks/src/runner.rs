@@ -15,6 +15,7 @@ use crate::cache::{BuildJobLimiter, CheckCache, CheckCacheKey};
 use crate::error::CheckError;
 use crate::jigs::{JigMode, JigRegistry};
 use crate::project_check::{CheckContext, ProjectCheckRegistry};
+use crate::repo_checks::{commands_for, run_configured_checks};
 use crate::spec_runner::{
     integrity_failure, red_test_evidence, run_spec_command, verify_spec_integrity,
 };
@@ -174,13 +175,28 @@ impl CheckRunner {
         base: Option<&CommitSha>,
     ) -> Result<CheckOutcome, CheckError> {
         let ctx = self.resolve(ctx);
-        let base_key = base.map_or("-", CommitSha::as_str);
-        let extra = format!("jigs={};base={base_key}", self.jigs.signature());
+        let cmds = commands_for(&ctx, mode);
+        let uses_base =
+            mode == JigMode::Fast || cmds.iter().flatten().any(|arg| arg == "{base_sha}");
+        let base_key = if uses_base {
+            base.unwrap_or(&ctx.base_sha).as_str()
+        } else {
+            base.map_or("-", CommitSha::as_str)
+        };
+        let extra = format!(
+            "jigs={};base={base_key};checks={cmds:?}",
+            self.jigs.signature()
+        );
         let key = Self::key(&ctx, mode.proof_kind(), extra);
         let run = || async {
             let _slot = self.limiter.acquire().await?;
             let env = swarm_git::cache::sccache_env();
-            self.jigs.run(mode, &ctx, base, &env).await
+            let jig_outcome = if self.jigs.jigs().is_empty() && !cmds.is_empty() {
+                None
+            } else {
+                Some(self.jigs.run(mode, &ctx, base, &env).await?)
+            };
+            run_configured_checks(&ctx, mode, base, jig_outcome, &env).await
         };
         self.cached(&ctx, key, run).await
     }

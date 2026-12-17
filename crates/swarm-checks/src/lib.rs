@@ -15,6 +15,7 @@ mod exec;
 pub mod jigs;
 pub mod plugins;
 pub mod project_check;
+mod repo_checks;
 pub mod runner;
 pub mod spec_runner;
 pub mod test_counts;

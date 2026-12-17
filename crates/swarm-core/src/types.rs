@@ -7,6 +7,9 @@ use crate::ids::{MemberName, TicketId};
 /// Maximum files allowed on a `Rigour::Tweak` run.
 pub const MAX_TWEAK_FILES: usize = 8;
 
+/// Upper bound on configured `budget.max_council_fix_rounds`.
+pub const MAX_COUNCIL_FIX_ROUNDS_LIMIT: u32 = 10;
+
 /// Single linear rigor dial replacing v1's mode x tier matrix and Mechanic path.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
@@ -17,10 +20,12 @@ pub enum Rigour {
     Tweak,
     /// Well-defined feature/bugfix: per-ticket diff review + full check on HEAD.
     Fast,
-    /// Default production rigor: locked PDD specs + per-ticket review + 2-judge blind council.
+    /// Default production rigor (Batch Council): Diamond DAG + cross-family plan gate +
+    /// parallel builders + full check + multi-family blind council (up to 3 fix rounds).
     #[default]
     Standard,
-    /// High-stakes changes: `Standard` plus mandatory TLA+/TLC formal check.
+    /// High-stakes changes: `Standard` plus locked PDD specs, per-ticket diff review, and
+    /// mandatory TLA+/TLC formal check.
     Formal,
 }
 
@@ -35,19 +40,30 @@ impl Rigour {
     }
 
     pub const fn requires_spec(self) -> bool {
-        matches!(self, Self::Standard | Self::Formal)
+        matches!(self, Self::Formal)
     }
 
     pub const fn requires_ticket_review(self) -> bool {
-        matches!(self, Self::Fast | Self::Standard | Self::Formal)
+        matches!(self, Self::Fast | Self::Formal)
     }
 
     pub const fn requires_blind_council(self) -> bool {
         matches!(self, Self::Standard | Self::Formal)
     }
 
+    pub const fn requires_plan_review(self) -> bool {
+        matches!(self, Self::Standard | Self::Formal)
+    }
+
     pub const fn requires_formal_check(self) -> bool {
         matches!(self, Self::Formal)
+    }
+
+    pub const fn max_council_fix_rounds(self) -> u32 {
+        match self {
+            Self::Tweak | Self::Fast => 0,
+            Self::Standard | Self::Formal => 3,
+        }
     }
 
     pub const fn max_tweak_files(self) -> Option<usize> {
@@ -89,6 +105,7 @@ impl fmt::Display for RoleId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VerifierLens {
+    PlanReview,
     SpecReview,
     DiffReview,
     BlindJudge,
@@ -98,6 +115,7 @@ pub enum VerifierLens {
 impl VerifierLens {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::PlanReview => "plan_review",
             Self::SpecReview => "spec_review",
             Self::DiffReview => "diff_review",
             Self::BlindJudge => "blind_judge",
@@ -220,6 +238,10 @@ pub struct BudgetConfig {
     pub max_turns_per_worker: u32,
     pub max_concurrent_agent_turns: usize,
     pub max_concurrent_build_jobs: usize,
+    /// Optional owner override for blind council fix rounds; `None` uses
+    /// `Rigour::max_council_fix_rounds()`.
+    #[serde(default)]
+    pub max_council_fix_rounds: Option<u32>,
 }
 
 impl Default for BudgetConfig {
@@ -229,6 +251,7 @@ impl Default for BudgetConfig {
             max_turns_per_worker: 40,
             max_concurrent_agent_turns: 8,
             max_concurrent_build_jobs: 4,
+            max_council_fix_rounds: None,
         }
     }
 }

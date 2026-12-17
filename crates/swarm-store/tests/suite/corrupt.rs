@@ -44,6 +44,11 @@ const SNAPSHOT_CASES: &[(&str, &str, &str)] = &[
         "depends_on",
     ),
     (
+        "UPDATE tickets SET acceptance_scenarios_json = '{\"bad\":1}' WHERE id = 'zeta'",
+        "tickets",
+        "acceptance_scenarios_json",
+    ),
+    (
         "UPDATE tickets SET revision_count = -1 WHERE id = 'zeta'",
         "tickets",
         "revision_count",

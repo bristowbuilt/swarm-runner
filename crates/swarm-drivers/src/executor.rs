@@ -88,7 +88,11 @@ impl LiveDriverExecutor {
     }
 
     fn dedup_claude_cost(&self, request: &TurnRequest, outcome: &mut TurnOutcome) {
-        let Some(total) = outcome.usage.cost_usd.filter(|c| c.is_finite()) else {
+        let Some(total) = outcome
+            .usage
+            .cost_usd
+            .filter(|c| c.is_finite() && *c >= 0.0)
+        else {
             return;
         };
         let sid = outcome
@@ -102,9 +106,8 @@ impl LiveDriverExecutor {
             .claude_cost_seen
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let map_val = sid
-            .and_then(|s| seen.get(&(request.run_id.clone(), s.to_owned())).copied())
-            .unwrap_or(0.0);
+        let map_entry =
+            sid.and_then(|s| seen.get(&(request.run_id.clone(), s.to_owned())).copied());
         let resumed_same = sid.is_some()
             && sid
                 == request
@@ -112,14 +115,17 @@ impl LiveDriverExecutor {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-        let prev = if resumed_same {
-            map_val.max(prior)
-        } else {
-            map_val
+        let prev = match map_entry {
+            Some(val) => val,
+            None if resumed_same => prior,
+            None => 0.0,
         };
-        outcome.usage.cost_usd = Some((total - prev).max(0.0));
+        // If `total < prev`, Claude CLI restarted its session cost counter: charge `total`
+        // and store `total` as the new baseline instead of undercharging $0.
+        let charged = if total < prev { total } else { total - prev };
+        outcome.usage.cost_usd = Some(charged);
         if let Some(sid) = sid {
-            seen.insert((request.run_id.clone(), sid.to_owned()), prev.max(total));
+            seen.insert((request.run_id.clone(), sid.to_owned()), total);
         }
     }
 }
@@ -162,5 +168,76 @@ impl DriverExecutor for LiveDriverExecutor {
             self.pi.shutdown().await;
             self.acp.shutdown().await;
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use swarm_core::ids::{MemberName, RunId};
+    use swarm_core::ports::{DriverKind, TurnOutcome, TurnRequest, TurnStatus};
+    use swarm_core::types::{RoleId, SandboxPolicy, UsageMetrics};
+
+    use super::LiveDriverExecutor;
+
+    fn req(session_id: Option<&str>, prior_micros: Option<u64>) -> Result<TurnRequest, String> {
+        Ok(TurnRequest {
+            run_id: RunId::parse("run-cost").map_err(|e| e.to_string())?,
+            member: MemberName::parse("builder-1").map_err(|e| e.to_string())?,
+            role: RoleId::Builder,
+            lens: None,
+            blinded: false,
+            driver: DriverKind::ClaudeCli,
+            provider: "anthropic".to_owned(),
+            model: "sonnet".to_owned(),
+            workspace_path: "/tmp".to_owned(),
+            command: None,
+            env: BTreeMap::new(),
+            prompt: "hi".to_owned(),
+            session_id: session_id.map(str::to_owned),
+            prior_session_cost_micros: prior_micros,
+            sandbox: SandboxPolicy::off("/tmp"),
+        })
+    }
+
+    fn outcome(sid: &str, cost: f64) -> TurnOutcome {
+        TurnOutcome {
+            session_id: Some(sid.to_owned()),
+            final_text: "ok".to_owned(),
+            status: TurnStatus::Completed,
+            usage: UsageMetrics {
+                cost_usd: Some(cost),
+                ..UsageMetrics::default()
+            },
+        }
+    }
+
+    #[test]
+    fn claude_cost_dedup_handles_counter_restart_and_prefers_in_memory_map() -> Result<(), String> {
+        let exec = LiveDriverExecutor::default();
+        let approx = |got: Option<f64>, want: f64| {
+            assert!(
+                got.is_some_and(|v| (v - want).abs() < 1e-9),
+                "got {got:?}, want {want}"
+            );
+        };
+
+        // Turn 1: initial session total $0.60.
+        let mut o1 = outcome("sess-1", 0.60);
+        exec.dedup_claude_cost(&req(None, None)?, &mut o1);
+        approx(o1.usage.cost_usd, 0.60);
+
+        // Turn 2: session counter restarts (`0.20 < 0.60`) -> charge $0.20 and store $0.20.
+        let mut o2 = outcome("sess-1", 0.20);
+        exec.dedup_claude_cost(&req(Some("sess-1"), Some(600_000))?, &mut o2);
+        approx(o2.usage.cost_usd, 0.20);
+
+        // Turn 3: RunStore accumulated $0.80 (`prior = 800_000`), while in-memory map holds
+        // the restarted baseline $0.20. In-memory map wins -> `$0.35 - $0.20 = $0.15`.
+        let mut o3 = outcome("sess-1", 0.35);
+        exec.dedup_claude_cost(&req(Some("sess-1"), Some(800_000))?, &mut o3);
+        approx(o3.usage.cost_usd, 0.15);
+        Ok(())
     }
 }

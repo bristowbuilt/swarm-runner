@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use swarm_checks::ProjectCheckRegistry;
+use swarm_checks::{FormalCheck, ProjectCheckRegistry};
 use swarm_core::ids::{RepoId, RunId};
 use swarm_core::ports::{DriverKind, TurnOutcome, TurnRequest};
 use swarm_core::scheduler::RunSnapshot;
@@ -107,6 +107,8 @@ pub(crate) struct Script {
     /// `@coordinator` answers a failed final check by appending a ticket with this id (after
     /// a pause, so sibling final checks report first).
     pub final_fix: Option<&'static str>,
+    /// `VerifierLens::PlanReview` returns `Revise` with this feedback once.
+    pub revise_plan_feedback: Option<&'static str>,
 }
 
 /// The MCP token in the config file a turn was handed.
@@ -136,8 +138,11 @@ impl Harness {
     pub(crate) async fn with_checks(
         two_families: bool,
         script: Script,
-        checks: ProjectCheckRegistry,
+        mut checks: ProjectCheckRegistry,
     ) -> Res<Self> {
+        if checks.get("formal").is_none() {
+            checks.register(Arc::new(FormalCheck::default()))?;
+        }
         let tmp = tempfile::tempdir()?;
         let repo = tmp.path().join("repo");
         let home = tmp.path().join("hub");
@@ -152,6 +157,7 @@ impl Harness {
         }
         write(&repo, ".swarm.toml", "[project]\njigs = [\"sh\"]\n")?;
         write(&repo, ".swarm/jigs/sh/check", JIG)?;
+        write(&repo, ".swarm/formal/check", "#!/bin/sh\nexit 0\n")?;
         write(&repo, "src/base.txt", "base\n")?;
         if script.bench_on_base {
             write(&repo, ".swarm/bench/check", "#!/bin/sh\nexit 0\n")?;
@@ -274,10 +280,23 @@ fn plan(prompt: &str) -> String {
     if prompt.contains("kickoff: refuse") {
         return "I would rather not plan this.".to_owned();
     }
-    let line = prompt
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("tickets:"))
-        .unwrap_or("t1");
+    let revised = prompt.contains("Cross-family plan review requested 1 revision");
+    let line = if revised {
+        prompt
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("revised:"))
+            .or_else(|| {
+                prompt
+                    .lines()
+                    .find_map(|l| l.trim().strip_prefix("tickets:"))
+            })
+            .unwrap_or("t1")
+    } else {
+        prompt
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("tickets:"))
+            .unwrap_or("t1")
+    };
     let tickets: Vec<String> = line
         .split_whitespace()
         .map(|tok| {
@@ -288,7 +307,7 @@ fn plan(prompt: &str) -> String {
                 ""
             };
             format!(
-                r#"{{"id":"{id}","title":"Ticket {id}","goal":"MODE:{mode} build {id}","owned_paths":["src/{id}.*","tests/{id}.sh"{bench}]}}"#
+                r#"{{"id":"{id}","title":"Ticket {id}","goal":"MODE:{mode} build {id}","owned_paths":["src/{id}.*","tests/{id}.sh"{bench}],"acceptance_scenarios":["scenario-{id}-happy","scenario-{id}-offline","scenario-{id}-nav"]}}"#
             )
         })
         .collect();
@@ -351,6 +370,25 @@ fn build(req: &TurnRequest, id: &str) -> Result<(), DriverError> {
     std::fs::write(src.join(format!("{id}.txt")), format!("done-{id}\n")).map_err(io)
 }
 
+fn spec_author_reply(ws: &Path, member: &str, script: &Script) -> Result<String, DriverError> {
+    let id = member.trim_start_matches("spec-");
+    let spec = format!("tests/{id}.sh");
+    let view = (
+        ws.join(&spec).exists(),
+        ws.join(format!("src/{id}.txt")).exists(),
+    );
+    let mut views = script
+        .spec_views
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    views.push(view);
+    let version = if views.len() > 1 { "# v2\n" } else { "" };
+    let body =
+        format!("{version}check() {{ grep -q \"$2\" \"$1\"; }}\ncheck src/{id}.txt done-{id}\n");
+    write(ws, &spec, &body).map_err(io)?;
+    Ok(format!(r#"{{"test_paths":["{spec}"]}}"#))
+}
+
 /// Plays every role.
 pub(crate) fn respond(req: &TurnRequest, script: &Script) -> Result<TurnOutcome, DriverError> {
     let member = req.member.as_str();
@@ -390,25 +428,7 @@ pub(crate) fn respond(req: &TurnRequest, script: &Script) -> Result<TurnOutcome,
             }
         }
         (RoleId::Coordinator, _) => plan(&req.prompt),
-        (RoleId::SpecAuthor, _) => {
-            let id = member.trim_start_matches("spec-");
-            let spec = format!("tests/{id}.sh");
-            let view = (
-                ws.join(&spec).exists(),
-                ws.join(format!("src/{id}.txt")).exists(),
-            );
-            let mut views = script
-                .spec_views
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            views.push(view);
-            let version = if views.len() > 1 { "# v2\n" } else { "" };
-            let body = format!(
-                "{version}check() {{ grep -q \"$2\" \"$1\"; }}\ncheck src/{id}.txt done-{id}\n"
-            );
-            write(ws, &spec, &body).map_err(io)?;
-            format!(r#"{{"test_paths":["{spec}"]}}"#)
-        }
+        (RoleId::SpecAuthor, _) => spec_author_reply(ws, member, script)?,
         (RoleId::Builder, _) if member.starts_with("fix-") => {
             write(ws, "src/fix.txt", "fixed\n").map_err(io)?;
             r#"{"summary":"fixed the P1"}"#.to_owned()
@@ -417,6 +437,12 @@ pub(crate) fn respond(req: &TurnRequest, script: &Script) -> Result<TurnOutcome,
             build(req, member.trim_start_matches("build-"))?;
             r#"{"summary":"built"}"#.to_owned()
         }
+        (RoleId::Verifier, Some(VerifierLens::PlanReview)) => match script.revise_plan_feedback {
+            Some(feedback) => {
+                serde_json::json!({ "verdict": "revise", "feedback": feedback }).to_string()
+            }
+            None => r#"{"verdict":"approve"}"#.to_owned(),
+        },
         (RoleId::Verifier, Some(VerifierLens::SpecReview)) => {
             r#"{"correctness":"pass","simplicity":"pass","scope_fit":"pass"}"#.to_owned()
         }

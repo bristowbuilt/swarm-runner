@@ -12,8 +12,8 @@ use swarm_core::types::{BudgetConfig, ModelFamily, Rigour};
 
 use crate::support::{
     R, SPEC_AUTHOR, adv, commit, fast_check, final_check, finish_ticket, launch, lock_spec, member,
-    no_coordinator_wake, pass_final_checks, sha, signoff, snapshot, ticket, tid, tree,
-    two_families,
+    no_coordinator_wake, pass_final_checks, sha, signoff, snapshot, three_families, ticket, tid,
+    tree, two_families,
 };
 
 #[test]
@@ -78,8 +78,8 @@ fn finish_merge_after_review(snap: &mut RunSnapshot) -> R {
 }
 
 #[test]
-fn standard_dag_promotes_dependents_on_current_run_root() -> R {
-    let mut snap = snapshot(Rigour::Standard, &two_families(), &[])?;
+fn standard_batch_council_dag_builds_directly_merges_and_runs_multi_family_council() -> R {
+    let mut snap = snapshot(Rigour::Standard, &three_families(), &[])?;
     let kickoff = adv(
         &mut snap,
         SchedulerEvent::RunLaunched {
@@ -97,8 +97,52 @@ fn standard_dag_promotes_dependents_on_current_run_root() -> R {
         },
     )?;
     assert!(no_coordinator_wake(&planned));
-    assert_eq!(snap.tickets[0].state, TicketState::SpecAuthoring);
+    assert_eq!(
+        planned,
+        vec![SchedulerAction::DispatchBuilder {
+            ticket_id: tid("t1")?
+        }]
+    );
+    assert_eq!(snap.tickets[0].state, TicketState::Building);
     assert_eq!(snap.tickets[0].base_sha, Some(sha('0')?));
+    assert_eq!(snap.tickets[1].state, TicketState::WaitingDeps);
+
+    finish_ticket(&mut snap, "t1", "unused", '1')?;
+    assert_eq!(snap.tickets[1].state, TicketState::Building);
+    assert_eq!(snap.tickets[1].base_sha, Some(sha('1')?));
+
+    finish_ticket(&mut snap, "t2", "unused", '2')?;
+    assert_eq!(snap.state, RunState::FinalVerification);
+    let council = pass_final_checks(&mut snap)?;
+    let Some(SchedulerAction::StartBlindCouncil { judges, .. }) = council.first() else {
+        return Err(format!("expected StartBlindCouncil, got {council:?}").into());
+    };
+    let names: Vec<&str> = judges.iter().map(|(m, _)| m.as_str()).collect();
+    assert_eq!(names, vec!["judge-1-1", "judge-1-2", "judge-1-3"]);
+    crate::support::judge(&mut snap, 0, vec![])?;
+    crate::support::judge(&mut snap, 1, vec![])?;
+    let done = crate::support::judge(&mut snap, 2, vec![])?;
+    assert_eq!(
+        done,
+        vec![SchedulerAction::CompleteRun {
+            waived_gates: vec![]
+        }]
+    );
+    Ok(())
+}
+
+#[test]
+fn formal_dag_promotes_dependents_through_locked_specs_and_ticket_reviews() -> R {
+    let mut snap = snapshot(Rigour::Formal, &two_families(), &[])?;
+    let planned = launch(
+        &mut snap,
+        vec![
+            ticket("t1", &["src/core.rs"], &[])?,
+            ticket("t2", &["src/core.rs", "src/ext.rs"], &["t1"])?,
+        ],
+    )?;
+    assert!(no_coordinator_wake(&planned));
+    assert_eq!(snap.tickets[0].state, TicketState::SpecAuthoring);
     assert_eq!(snap.tickets[1].state, TicketState::WaitingDeps);
 
     finish_ticket(&mut snap, "t1", "spec-1", '1')?;
@@ -202,7 +246,7 @@ fn stale_commits_and_wrong_builders_are_rejected() -> R {
 
 #[test]
 fn spec_author_cannot_commit_as_builder_and_duplicate_spec_ids_are_atomic() -> R {
-    let mut snap = snapshot(Rigour::Standard, &two_families(), &[])?;
+    let mut snap = snapshot(Rigour::Formal, &two_families(), &[])?;
     launch(
         &mut snap,
         vec![

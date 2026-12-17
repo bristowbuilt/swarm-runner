@@ -77,6 +77,7 @@ export interface Ticket {
   state: TicketState;
   owned_paths: string[];
   depends_on: string[];
+  acceptance_scenarios: string[];
   base_sha: string | null;
   head_sha: string | null;
   merged_sha: string | null;
@@ -176,6 +177,7 @@ export interface RunSnapshot {
     max_turns_per_worker: number;
     max_concurrent_agent_turns: number;
     max_concurrent_build_jobs: number;
+    max_council_fix_rounds: number | null;
   };
   usage: Usage;
   run_root_head: string | null;
@@ -189,7 +191,7 @@ export interface RunSnapshot {
 export interface MemberRecord {
   name: string;
   role: "coordinator" | "spec_author" | "builder" | "verifier";
-  lens: "spec_review" | "diff_review" | "blind_judge" | "trace_audit" | null;
+  lens: "plan_review" | "spec_review" | "diff_review" | "blind_judge" | "trace_audit" | null;
   blinded: boolean;
   ticket_id: string | null;
   provider: string;

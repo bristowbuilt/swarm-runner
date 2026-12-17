@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
-use swarm_core::council::{CouncilPlan, CouncilRound};
-use swarm_core::error::CoreError;
+use swarm_core::council::CouncilRound;
 use swarm_core::gates::{
     DecisionCard, DecisionKind, DecisionStatus, GateInput, OverridePolicy, ProofKind, ProofRecord,
     evaluate_completion_gate,
@@ -53,6 +52,13 @@ impl Fixture {
             proof(Some("t1"), ProofKind::DiffSignoff, &build, &code_tree, true)?,
             proof(None, ProofKind::FullCheck, &head, &code_tree, true)?,
             proof(None, ProofKind::SpecTests, &head, &code_tree, true)?,
+            proof(
+                None,
+                ProofKind::ProjectCheck("formal".to_owned()),
+                &head,
+                &code_tree,
+                true,
+            )?,
         ];
         let judges = vec![
             (member("judge-1-1")?, ModelFamily::Claude),
@@ -155,7 +161,18 @@ fn codes(input: &GateInput<'_>) -> Vec<String> {
 #[test]
 fn gates_pass_with_current_proofs_and_list_every_missing_obligation() -> R {
     let f = Fixture::new()?;
-    assert!(evaluate_completion_gate(&f.input(Rigour::Standard)).passed);
+    let batch_council_proofs = vec![proof(None, ProofKind::FullCheck, &f.head, &f.tree, true)?];
+    assert!(
+        evaluate_completion_gate(&GateInput {
+            specs: &[],
+            proofs: &batch_council_proofs,
+            unreviewed_commits: 2,
+            ..f.input(Rigour::Standard)
+        })
+        .passed,
+        "Standard (Batch Council) needs FullCheck + BlindCouncil without specs or ticket signoffs"
+    );
+    assert!(evaluate_completion_gate(&f.input(Rigour::Formal)).passed);
 
     let bare = GateInput {
         specs: &[],
@@ -194,10 +211,11 @@ fn passed_council_on_current_tree_covers_council_fix_commits() -> R {
         ..f.input(rigour)
     };
     assert!(evaluate_completion_gate(&fixed(Rigour::Standard)).passed);
+    assert!(evaluate_completion_gate(&fixed(Rigour::Formal)).passed);
     assert_eq!(codes(&fixed(Rigour::Fast)), vec!["no_unreviewed_commits"]);
     let no_council = GateInput {
         council: None,
-        ..fixed(Rigour::Standard)
+        ..fixed(Rigour::Formal)
     };
     assert!(codes(&no_council).contains(&"no_unreviewed_commits".to_owned()));
     Ok(())
@@ -390,7 +408,7 @@ fn tampered_or_missing_spec_files_block_completion() -> R {
         assert_eq!(
             codes(&GateInput {
                 current_spec_file_hashes: hashes,
-                ..f.input(Rigour::Standard)
+                ..f.input(Rigour::Formal)
             }),
             vec!["locked_spec_tests"]
         );
@@ -414,7 +432,7 @@ fn a_failing_rerun_supersedes_an_earlier_pass() -> R {
     f.proofs
         .push(proof(None, ProofKind::SpecTests, &head, &code_tree, false)?);
     assert_eq!(
-        codes(&f.input(Rigour::Standard)),
+        codes(&f.input(Rigour::Formal)),
         vec![
             "full_check_on_head",
             "independent_ticket_signoff",
@@ -423,7 +441,7 @@ fn a_failing_rerun_supersedes_an_earlier_pass() -> R {
     );
     f.proofs
         .push(proof(None, ProofKind::FullCheck, &head, &code_tree, true)?);
-    assert!(!codes(&f.input(Rigour::Standard)).contains(&"full_check_on_head".to_owned()));
+    assert!(!codes(&f.input(Rigour::Formal)).contains(&"full_check_on_head".to_owned()));
     Ok(())
 }
 
@@ -462,25 +480,5 @@ fn formal_and_bench_commits_keep_proofs_on_the_same_code_tree() -> R {
         })
         .contains(&"required_project_checks".to_owned())
     );
-    Ok(())
-}
-
-#[test]
-fn council_plan_selects_cross_family_or_degrades_gracefully() -> R {
-    let two = CouncilPlan::from_healthy_families(&[
-        ModelFamily::Claude,
-        ModelFamily::Claude,
-        ModelFamily::Gemini,
-    ])?;
-    assert_eq!(
-        two,
-        CouncilPlan::TwoJudgeCrossFamily(ModelFamily::Claude, ModelFamily::Gemini)
-    );
-    let one = CouncilPlan::from_healthy_families(&[ModelFamily::DeepSeek, ModelFamily::DeepSeek])?;
-    assert!(one.is_degraded_single_family());
-    assert!(matches!(
-        CouncilPlan::from_healthy_families(&[]),
-        Err(CoreError::InvalidConfig(_))
-    ));
     Ok(())
 }

@@ -15,6 +15,7 @@ pub mod ports;
 pub mod scheduler;
 mod scheduler_council;
 mod scheduler_final;
+mod scheduler_final_override;
 mod scheduler_tickets;
 mod scheduler_types;
 pub mod spec;

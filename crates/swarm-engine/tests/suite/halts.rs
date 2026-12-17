@@ -99,7 +99,7 @@ async fn deleted_spec_escalates_pauses_and_a_dead_run_still_cancels() -> Res<()>
             &h.repo_entry.id,
             "delspec",
             "tickets: d1:delspec",
-            Rigour::Standard,
+            Rigour::Formal,
             None,
         ))
         .await?;

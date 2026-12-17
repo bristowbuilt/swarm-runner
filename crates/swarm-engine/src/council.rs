@@ -7,10 +7,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use swarm_core::council::{AuditVerdict, CouncilFinding, CouncilRound};
+use swarm_core::gates::ProofKind;
 use swarm_core::ids::{CommitSha, MemberName, TicketId};
 use swarm_core::paths::verify_builder_paths;
-use swarm_core::scheduler::{CoordinatorException, SchedulerEvent};
+use swarm_core::scheduler::{CoordinatorException, RunSnapshot, SchedulerEvent};
 use swarm_core::spec::SpecState;
+use swarm_core::ticket::TicketState;
 use swarm_core::types::{ModelFamily, RoleId, VerifierLens};
 use swarm_git::tree::{changed_files_between, hash_spec_files, unified_diff};
 use tokio::task::JoinSet;
@@ -39,12 +41,7 @@ pub(crate) async fn start(
         .export_blind_tree(head.as_str(), &export_id)
         .await?;
     let diff = unified_diff(ctx.repo_path(), ctx.base_sha.as_str(), head.as_str()).await?;
-    let brief = Arc::new(format!(
-        "Goal of the change:\n{}\n\nThe working directory is the finished code. Its diff against \
-         the starting point:\n```diff\n{}\n```\n",
-        ctx.goal.trim(),
-        clip(&diff, MAX_DIFF_BYTES)
-    ));
+    let brief = Arc::new(compose_blind_judge_brief(ctx, &diff));
     let mut set = JoinSet::new();
     for (judge, family) in judges {
         let (ctx, brief, path) = (
@@ -97,6 +94,81 @@ async fn judge_turn(
 
 fn active_round(ctx: &RunCtx, round_id: &str) -> Option<CouncilRound> {
     ctx.snap().council.filter(|r| r.id == round_id)
+}
+
+/// Builds the blind judge brief with the run goal, every non-cancelled ticket's acceptance
+/// scenarios, passing mechanical `FinalVerification` check summaries on the current tree, and
+/// the unified diff (never exposing member names or peer review comments).
+fn compose_blind_judge_brief(ctx: &RunCtx, diff: &str) -> String {
+    let snap = ctx.snap();
+    let mut out = format!("Goal of the change:\n{}\n", ctx.goal.trim());
+
+    let tickets_with_scenarios: Vec<_> = snap
+        .tickets
+        .iter()
+        .filter(|t| t.state != TicketState::Cancelled && !t.acceptance_scenarios.is_empty())
+        .collect();
+    if !tickets_with_scenarios.is_empty() {
+        out.push_str("\n## Acceptance scenarios to audit\n");
+        for ticket in tickets_with_scenarios {
+            let _ = writeln!(out, "### `{}` — {}", ticket.id, ticket.title.trim());
+            for scenario in &ticket.acceptance_scenarios {
+                let _ = writeln!(out, "- {}", scenario.trim());
+            }
+        }
+    }
+
+    let passing_checks = passing_final_check_summaries(&snap);
+    if !passing_checks.is_empty() {
+        out.push_str("\n## Mechanical final checks passed on this tree\n");
+        for line in passing_checks {
+            let _ = writeln!(out, "- {line}");
+        }
+    }
+
+    let _ = write!(
+        out,
+        "\nThe working directory is the finished code. Its diff against the starting point:\n```diff\n{}\n```\n",
+        clip(diff, MAX_DIFF_BYTES)
+    );
+    out
+}
+
+fn passing_final_check_summaries(snap: &RunSnapshot) -> Vec<String> {
+    let Some(tree) = snap.code_tree_oid.as_ref() else {
+        return Vec::new();
+    };
+    let mut seen_kinds: Vec<ProofKind> = Vec::new();
+    for proof in &snap.proofs {
+        if proof.code_tree_oid == *tree
+            && matches!(
+                proof.kind,
+                ProofKind::FullCheck | ProofKind::SpecTests | ProofKind::ProjectCheck(_)
+            )
+            && !seen_kinds.contains(&proof.kind)
+        {
+            seen_kinds.push(proof.kind.clone());
+        }
+    }
+    let mut summaries = Vec::new();
+    for kind in &seen_kinds {
+        if let Some(latest) = snap
+            .proofs
+            .iter()
+            .rev()
+            .find(|p| p.code_tree_oid == *tree && &p.kind == kind)
+            && latest.passed
+        {
+            let label = match kind {
+                ProofKind::FullCheck => "full_check".to_owned(),
+                ProofKind::SpecTests => "spec_tests".to_owned(),
+                ProofKind::ProjectCheck(id) => format!("project_check:{id}"),
+                ProofKind::FastCheck | ProofKind::DiffSignoff => continue,
+            };
+            summaries.push(format!("`{label}`: {}", latest.summary.trim()));
+        }
+    }
+    summaries
 }
 
 fn describe(findings: &[&CouncilFinding]) -> String {

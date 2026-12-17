@@ -6,6 +6,7 @@ mod council;
 mod final_exceptions;
 mod halts;
 mod merge_train;
+mod plan_gate;
 mod respec;
 mod restart_gc;
 mod surface;

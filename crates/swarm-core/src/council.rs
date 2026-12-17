@@ -56,13 +56,15 @@ pub struct CouncilFinding {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CouncilPlan {
+    ThreeJudgeCrossFamily(ModelFamily, ModelFamily, ModelFamily),
     TwoJudgeCrossFamily(ModelFamily, ModelFamily),
     SingleFamilyBlind(ModelFamily),
 }
 
 impl CouncilPlan {
-    /// Builds a 2-judge cross-family plan when `>= 2` distinct families are healthy,
-    /// or degrades cleanly to a single fresh blinded judge when only 1 family is healthy.
+    /// Builds a 3-judge cross-family plan when `>= 3` distinct families are healthy,
+    /// a 2-judge cross-family plan when `2` are healthy, or degrades cleanly to a single
+    /// fresh blinded judge when only `1` family is healthy.
     pub fn from_healthy_families(families: &[ModelFamily]) -> Result<Self, CoreError> {
         let mut unique = Vec::new();
         for family in families {
@@ -75,7 +77,12 @@ impl CouncilPlan {
                 "cannot plan blind council with zero healthy model families".to_owned(),
             )),
             [only] => Ok(Self::SingleFamilyBlind(only.clone())),
-            [first, second, ..] => Ok(Self::TwoJudgeCrossFamily(first.clone(), second.clone())),
+            [first, second] => Ok(Self::TwoJudgeCrossFamily(first.clone(), second.clone())),
+            [first, second, third, ..] => Ok(Self::ThreeJudgeCrossFamily(
+                first.clone(),
+                second.clone(),
+                third.clone(),
+            )),
         }
     }
 
@@ -85,8 +92,17 @@ impl CouncilPlan {
 
     pub const fn judge_count(&self) -> usize {
         match self {
+            Self::ThreeJudgeCrossFamily(_, _, _) => 3,
             Self::TwoJudgeCrossFamily(_, _) => 2,
             Self::SingleFamilyBlind(_) => 1,
+        }
+    }
+
+    pub fn families(&self) -> Vec<ModelFamily> {
+        match self {
+            Self::ThreeJudgeCrossFamily(a, b, c) => vec![a.clone(), b.clone(), c.clone()],
+            Self::TwoJudgeCrossFamily(a, b) => vec![a.clone(), b.clone()],
+            Self::SingleFamilyBlind(a) => vec![a.clone()],
         }
     }
 }
@@ -160,9 +176,11 @@ impl CouncilRound {
                 "degraded single-family round '{id}' must have exactly 1 judge"
             )));
         }
-        if !degraded_single_family && (expected_judges.len() < 2 || families.len() < 2) {
+        if !degraded_single_family
+            && (expected_judges.len() < 2 || families.len() != expected_judges.len())
+        {
             return Err(CoreError::InvalidConfig(format!(
-                "non-degraded council round '{id}' requires >= 2 judges from distinct model families"
+                "non-degraded council round '{id}' requires >= 2 judges each from a distinct model family"
             )));
         }
         Ok(Self {

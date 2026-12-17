@@ -106,6 +106,7 @@ async fn blind_judge_and_coordinator_tool_surfaces() -> Res<()> {
     for (role, lens) in [
         (RoleId::SpecAuthor, None),
         (RoleId::Builder, None),
+        (RoleId::Verifier, Some(VerifierLens::PlanReview)),
         (RoleId::Verifier, Some(VerifierLens::SpecReview)),
         (RoleId::Verifier, Some(VerifierLens::DiffReview)),
         (RoleId::Verifier, Some(VerifierLens::TraceAudit)),
@@ -116,6 +117,16 @@ async fn blind_judge_and_coordinator_tool_surfaces() -> Res<()> {
             "{role:?} must not respec"
         );
     }
+    let plan_rev = record(
+        "plan-review",
+        RoleId::Verifier,
+        Some(VerifierLens::PlanReview),
+        false,
+    )?;
+    assert_eq!(
+        allowed_tools(&plan_rev),
+        vec!["post_message", "read_messages", "submit_plan_review"]
+    );
     let url = server.url();
 
     let (status, _) = rpc(&url, "wrong-token", "tools/list", json!({})).await?;

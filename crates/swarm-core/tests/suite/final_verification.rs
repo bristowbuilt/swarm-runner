@@ -183,11 +183,16 @@ fn decision_resolution_validates_before_mutating_card_or_budget() -> R {
 
 #[test]
 fn approved_final_check_overrides_start_the_blind_council_instead_of_waiving_it() -> R {
-    let mut snap = snapshot(Rigour::Standard, &two_families(), &[])?;
+    let mut snap = snapshot(Rigour::Formal, &two_families(), &[])?;
     launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
     finish_ticket(&mut snap, "t1", "spec-1", '1')?;
     final_check(&mut snap, ProofKind::FullCheck, CheckStatus::Failed)?;
     final_check(&mut snap, ProofKind::SpecTests, CheckStatus::Failed)?;
+    final_check(
+        &mut snap,
+        ProofKind::ProjectCheck("formal".to_owned()),
+        CheckStatus::Passed,
+    )?;
     assert_eq!(snap.state, RunState::FinalVerification);
 
     let asked = adv(
@@ -244,7 +249,7 @@ fn approved_final_check_overrides_start_the_blind_council_instead_of_waiving_it(
 
 #[test]
 fn gate_override_after_council_fix_round_starts_second_blind_council() -> R {
-    let mut snap = snapshot(Rigour::Standard, &two_families(), &[])?;
+    let mut snap = snapshot(Rigour::Formal, &two_families(), &[])?;
     launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
     finish_ticket(&mut snap, "t1", "spec-1", '1')?;
     pass_final_checks(&mut snap)?;
@@ -262,11 +267,16 @@ fn gate_override_after_council_fix_round_starts_second_blind_council() -> R {
         },
     )?;
 
-    // On the post-fix tree, `full_check` fails, `spec_tests` passes, and the owner overrides
-    // `full_check_on_head`; even though `no_unreviewed_commits` is also present until the
-    // council passes, `council_or_complete` must start round 2 instead of opening a waiver card.
+    // On the post-fix tree, `full_check` fails, `spec_tests` and `formal` pass, and the owner
+    // overrides `full_check_on_head`; even though `no_unreviewed_commits` is also present until
+    // the council passes, `council_or_complete` must start round 2 instead of opening a waiver.
     final_check(&mut snap, ProofKind::FullCheck, CheckStatus::Failed)?;
     final_check(&mut snap, ProofKind::SpecTests, CheckStatus::Passed)?;
+    final_check(
+        &mut snap,
+        ProofKind::ProjectCheck("formal".to_owned()),
+        CheckStatus::Passed,
+    )?;
     let asked = adv(
         &mut snap,
         SchedulerEvent::GateOverrideRequested {
@@ -308,7 +318,7 @@ fn gate_override_after_council_fix_round_starts_second_blind_council() -> R {
 
 #[test]
 fn waiving_full_check_before_spec_tests_ran_dispatches_final_checks_then_council() -> R {
-    let mut snap = snapshot(Rigour::Standard, &two_families(), &[])?;
+    let mut snap = snapshot(Rigour::Formal, &two_families(), &[])?;
     launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
     finish_ticket(&mut snap, "t1", "spec-1", '1')?;
     final_check(&mut snap, ProofKind::FullCheck, CheckStatus::Failed)?;
@@ -336,7 +346,15 @@ fn waiving_full_check_before_spec_tests_ran_dispatches_final_checks_then_council
     );
     assert_eq!(snap.decisions.len(), 1, "no second waiver card opened");
 
-    let council = final_check(&mut snap, ProofKind::SpecTests, CheckStatus::Passed)?;
+    assert_eq!(
+        final_check(&mut snap, ProofKind::SpecTests, CheckStatus::Passed)?,
+        Vec::new()
+    );
+    let council = final_check(
+        &mut snap,
+        ProofKind::ProjectCheck("formal".to_owned()),
+        CheckStatus::Passed,
+    )?;
     assert!(
         council
             .iter()
@@ -350,6 +368,56 @@ fn waiving_full_check_before_spec_tests_ran_dispatches_final_checks_then_council
         vec![SchedulerAction::CompleteRun {
             waived_gates: vec!["full_check_on_head".to_owned()],
         }]
+    );
+    Ok(())
+}
+
+#[test]
+fn waiving_non_full_check_gate_when_full_check_passed_redispatches_unrun_final_checks() -> R {
+    let mut snap = snapshot(Rigour::Formal, &two_families(), &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    finish_ticket(&mut snap, "t1", "spec-1", '1')?;
+    // `full_check` passes, `spec_tests` fails, and `@coordinator` requests a waiver for
+    // `locked_spec_tests` before `ProjectCheck("formal")` has run on the current tree.
+    final_check(&mut snap, ProofKind::FullCheck, CheckStatus::Passed)?;
+    final_check(&mut snap, ProofKind::SpecTests, CheckStatus::Failed)?;
+    let asked = adv(
+        &mut snap,
+        SchedulerEvent::GateOverrideRequested {
+            gate_id: "locked_spec_tests".to_owned(),
+            reason: "spec runner flake".to_owned(),
+        },
+    )?;
+    let actions = resolve(
+        &mut snap,
+        &opened_card(&asked)?,
+        DecisionStatus::Approved,
+        None,
+    )?;
+    assert_eq!(snap.state, RunState::FinalVerification);
+    assert_eq!(actions.first(), Some(&SchedulerAction::ResumeRun));
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, SchedulerAction::RunFinalChecks { .. })),
+        "approving locked_spec_tests must re-dispatch unrun required_project_checks: {actions:?}"
+    );
+    assert_eq!(
+        snap.decisions.len(),
+        1,
+        "must not open a premature waiver card"
+    );
+
+    let council = final_check(
+        &mut snap,
+        ProofKind::ProjectCheck("formal".to_owned()),
+        CheckStatus::Passed,
+    )?;
+    assert!(
+        council
+            .iter()
+            .any(|a| matches!(a, SchedulerAction::StartBlindCouncil { .. })),
+        "{council:?}"
     );
     Ok(())
 }

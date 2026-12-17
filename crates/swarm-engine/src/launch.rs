@@ -69,6 +69,7 @@ pub(crate) fn tweak_tickets(goal: &str) -> Result<Vec<Ticket>, EngineError> {
         goal: goal.to_owned(),
         owned_paths: vec!["**".to_owned()],
         depends_on: Vec::new(),
+        acceptance_scenarios: Vec::new(),
     };
     Ok(vec![ticket.into_ticket()])
 }
@@ -106,12 +107,15 @@ pub(crate) async fn prepare(
         .global_config_path
         .clone()
         .unwrap_or_else(|| shared.opts.hub_home.join("config.toml"));
-    let config = load_effective_config_at_base(Some(&global), repo, base_sha).await?;
+    let mut config = load_effective_config_at_base(Some(&global), repo, base_sha).await?;
+    if let Some(verify_mode) = shared.opts.verify_sandbox_override {
+        config.verify_sandbox_mode = verify_mode;
+    }
     let rules = load_rules_at_base(repo, base_sha).await?;
     let jigs = JigRegistry::load_at_base(repo, base_sha, &config.jigs).await?;
-    if jigs.jigs().is_empty() {
+    if jigs.jigs().is_empty() && config.checks.fast.is_empty() && config.checks.full.is_empty() {
         return Err(preflight(
-            "no jig applies to this repository; add [project] jigs to .swarm.toml",
+            "no jig applies to this repository; add [project] jigs or [checks] to .swarm.toml",
         ));
     }
     let jig_hints = jigs

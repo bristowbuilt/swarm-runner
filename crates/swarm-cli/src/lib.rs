@@ -22,9 +22,10 @@ use clap::Parser;
 use serde_json::Value;
 use swarm_app::desktop_support::{DEFAULT_HUB_PORT, loopback_base_url};
 use swarm_app::{AppError, AppService, HubHttpClient, HubMcpTarget};
+use swarm_core::types::SandboxMode;
 use swarm_engine::EngineOptions;
 
-pub use args::{Cli, Command, DecisionsCommand, Global};
+pub use args::{Cli, Command, DecisionsCommand, Global, SandboxModeArg};
 
 /// Parses `args` (program name first), runs the command and prints its result.
 pub async fn run_cli(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
@@ -62,10 +63,16 @@ async fn dispatch(cli: &Cli) -> Result<Option<Value>, AppError> {
             Ok(None)
         }
         Command::Service(cmd) => local::service(g, cmd).await,
-        Command::Check { repo, mode } => local::check(g, repo, *mode).await,
+        Command::Check {
+            repo,
+            mode,
+            verify_sandbox,
+        } => local::check(g, repo, *mode, *verify_sandbox).await,
         Command::Eval { args } => local::eval(args).await,
-        Command::Run(run) if run.allow_override_reason.is_some() => {
-            local::run_with_override(g, run).await
+        Command::Run(run)
+            if run.allow_override_reason.is_some() || run.verify_sandbox.is_some() =>
+        {
+            local::run_in_process(g, run).await
         }
         command => {
             let conn = Conn::open(g, drives_runs(command)).await?;
@@ -140,8 +147,17 @@ impl Conn {
 
     /// Always the Hub home in-process (fails while a running Hub holds `hub.lock`).
     pub(crate) async fn local(g: &Global, resume_runs: bool) -> Result<Self, AppError> {
+        Self::local_with_verify_sandbox(g, resume_runs, None).await
+    }
+
+    pub(crate) async fn local_with_verify_sandbox(
+        g: &Global,
+        resume_runs: bool,
+        verify_sandbox_override: Option<SandboxMode>,
+    ) -> Result<Self, AppError> {
         let mut opts = engine_options(g)?;
         opts.resume_runs = resume_runs;
+        opts.verify_sandbox_override = verify_sandbox_override;
         let service = Arc::new(AppService::open_live(opts).await?);
         Ok(Self {
             target: HubMcpTarget::Local(Arc::clone(&service)),

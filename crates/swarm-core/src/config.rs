@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::ports::DriverKind;
-use crate::types::{BudgetConfig, Rigour, RoleId, SandboxMode};
+use crate::types::{BudgetConfig, MAX_COUNCIL_FIX_ROUNDS_LIMIT, Rigour, RoleId, SandboxMode};
 
 /// Per-role or default model selection override.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,6 +33,7 @@ pub struct ProjectConfigLayer {
 #[serde(default, deny_unknown_fields)]
 pub struct SandboxConfigLayer {
     pub mode: Option<SandboxMode>,
+    pub verify: Option<SandboxMode>,
     pub extra_writable_caches: Option<Vec<String>>,
 }
 
@@ -44,6 +45,7 @@ pub struct BudgetConfigLayer {
     pub max_turns_per_worker: Option<u32>,
     pub max_concurrent_agent_turns: Option<usize>,
     pub max_concurrent_build_jobs: Option<usize>,
+    pub max_council_fix_rounds: Option<u32>,
 }
 
 /// `[ratchet]` table of a config layer.
@@ -52,6 +54,22 @@ pub struct BudgetConfigLayer {
 pub struct RatchetConfigLayer {
     pub exclude_dirs: Option<Vec<String>>,
     pub max_file_lines: Option<usize>,
+}
+
+/// `[planning]` table of a config layer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PlanningConfigLayer {
+    pub integration_paths: Vec<String>,
+    pub notes: Option<String>,
+}
+
+/// `[checks]` table of a config layer.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ChecksConfigLayer {
+    pub fast: Vec<Vec<String>>,
+    pub full: Vec<Vec<String>>,
 }
 
 /// `[models]` table of a config layer: a default plus per-role overrides.
@@ -70,6 +88,8 @@ pub struct ConfigLayer {
     pub sandbox: SandboxConfigLayer,
     pub budget: BudgetConfigLayer,
     pub ratchet: RatchetConfigLayer,
+    pub planning: PlanningConfigLayer,
+    pub checks: ChecksConfigLayer,
     pub models: ModelsConfigLayer,
 }
 
@@ -89,17 +109,59 @@ impl Default for RatchetConfig {
     }
 }
 
+/// Resolved planning guidance injected into `@coordinator` kickoff and plan review.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanningConfig {
+    pub integration_paths: Vec<String>,
+    pub notes: Option<String>,
+}
+
+/// Resolved repo-native verification commands executed after auto-detected language jigs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChecksConfig {
+    pub fast: Vec<Vec<String>>,
+    pub full: Vec<Vec<String>>,
+}
+
+const fn default_verify_sandbox_mode() -> SandboxMode {
+    SandboxMode::Off
+}
+
 /// Fully resolved configuration after deep-merging defaults -> global -> repo.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EffectiveConfig {
     pub rigour: Rigour,
     pub jigs: Vec<String>,
     pub sandbox_mode: SandboxMode,
+    #[serde(default = "default_verify_sandbox_mode")]
+    pub verify_sandbox_mode: SandboxMode,
     pub budget: BudgetConfig,
     pub ratchet: RatchetConfig,
+    #[serde(default)]
+    pub planning: PlanningConfig,
+    #[serde(default)]
+    pub checks: ChecksConfig,
     pub extra_writable_caches: Vec<String>,
     pub default_model: Option<RoleModelOverride>,
     pub role_models: BTreeMap<RoleId, RoleModelOverride>,
+}
+
+impl Default for EffectiveConfig {
+    fn default() -> Self {
+        Self {
+            rigour: Rigour::default(),
+            jigs: Vec::new(),
+            sandbox_mode: SandboxMode::Enforced,
+            verify_sandbox_mode: SandboxMode::Off,
+            budget: BudgetConfig::default(),
+            ratchet: RatchetConfig::default(),
+            planning: PlanningConfig::default(),
+            checks: ChecksConfig::default(),
+            extra_writable_caches: Vec::new(),
+            default_model: None,
+            role_models: BTreeMap::new(),
+        }
+    }
 }
 
 /// Deep-merges built-in defaults, `~/.swarm-runner/config.toml`, and `<repo>/.swarm.toml`,
@@ -114,6 +176,8 @@ pub fn merge_config_layers(
     global: &ConfigLayer,
     repo: &ConfigLayer,
 ) -> Result<EffectiveConfig, CoreError> {
+    validate_layer(global)?;
+    validate_layer(repo)?;
     reject_untrusted_repo_settings(repo)?;
     let mut resolved = base.clone();
     apply_layer(&mut resolved, global);
@@ -134,6 +198,42 @@ pub fn merge_config_layers(
     Ok(resolved)
 }
 
+fn validate_layer(layer: &ConfigLayer) -> Result<(), CoreError> {
+    if layer
+        .planning
+        .integration_paths
+        .iter()
+        .any(|p| p.trim().is_empty())
+    {
+        return Err(CoreError::InvalidConfig(
+            "planning.integration_paths entries must not be blank".to_owned(),
+        ));
+    }
+    for (field, cmds) in [
+        ("checks.fast", &layer.checks.fast),
+        ("checks.full", &layer.checks.full),
+    ] {
+        if cmds
+            .iter()
+            .any(|argv| argv.first().is_none_or(|prog| prog.trim().is_empty()))
+        {
+            return Err(CoreError::InvalidConfig(format!(
+                "{field} entries must be non-empty argv arrays with non-blank argv[0]"
+            )));
+        }
+    }
+    if layer
+        .budget
+        .max_council_fix_rounds
+        .is_some_and(|rounds| rounds > MAX_COUNCIL_FIX_ROUNDS_LIMIT)
+    {
+        return Err(CoreError::InvalidConfig(format!(
+            "budget.max_council_fix_rounds must be <= {MAX_COUNCIL_FIX_ROUNDS_LIMIT}"
+        )));
+    }
+    Ok(())
+}
+
 fn reject_untrusted_repo_settings(repo: &ConfigLayer) -> Result<(), CoreError> {
     let reject = |what: &str| {
         Err(CoreError::InvalidConfig(format!(
@@ -150,6 +250,9 @@ fn reject_untrusted_repo_settings(repo: &ConfigLayer) -> Result<(), CoreError> {
         .is_some_and(|caches| !caches.is_empty())
     {
         return reject("sandbox.extra_writable_caches");
+    }
+    if repo.budget.max_council_fix_rounds.is_some() {
+        return reject("budget.max_council_fix_rounds");
     }
     let models = &repo.models;
     if models
@@ -171,6 +274,11 @@ fn reject_repo_loosening(target: &EffectiveConfig, repo: &ConfigLayer) -> Result
     };
     if repo.project.rigour.is_some_and(|r| r < target.rigour) {
         return reject("project.rigour");
+    }
+    if target.verify_sandbox_mode == SandboxMode::Enforced
+        && repo.sandbox.verify == Some(SandboxMode::Off)
+    {
+        return reject("sandbox.verify");
     }
     let (budget, cap) = (&repo.budget, &target.budget);
     if let (Some(repo_cap), Some(global_cap)) = (budget.max_cost_usd, cap.max_cost_usd) {
@@ -218,6 +326,14 @@ fn union_into(target: &mut Vec<String>, extra: Option<&Vec<String>>) {
     }
 }
 
+fn union_argv_into(target: &mut Vec<Vec<String>>, extra: &[Vec<String>]) {
+    for cmd in extra {
+        if !target.contains(cmd) {
+            target.push(cmd.clone());
+        }
+    }
+}
+
 fn apply_layer(target: &mut EffectiveConfig, layer: &ConfigLayer) {
     if let Some(rigour) = layer.project.rigour {
         target.rigour = rigour;
@@ -227,6 +343,9 @@ fn apply_layer(target: &mut EffectiveConfig, layer: &ConfigLayer) {
     }
     if let Some(mode) = layer.sandbox.mode {
         target.sandbox_mode = mode;
+    }
+    if let Some(verify) = layer.sandbox.verify {
+        target.verify_sandbox_mode = verify;
     }
     union_into(
         &mut target.extra_writable_caches,
@@ -245,6 +364,9 @@ fn apply_layer(target: &mut EffectiveConfig, layer: &ConfigLayer) {
     if let Some(concurrent_builds) = budget.max_concurrent_build_jobs {
         target.budget.max_concurrent_build_jobs = concurrent_builds;
     }
+    if let Some(fix_rounds) = budget.max_council_fix_rounds {
+        target.budget.max_council_fix_rounds = Some(fix_rounds);
+    }
     union_into(
         &mut target.ratchet.exclude_dirs,
         layer.ratchet.exclude_dirs.as_ref(),
@@ -252,6 +374,27 @@ fn apply_layer(target: &mut EffectiveConfig, layer: &ConfigLayer) {
     if let Some(max_file_lines) = layer.ratchet.max_file_lines {
         target.ratchet.max_file_lines = max_file_lines;
     }
+    for raw in &layer.planning.integration_paths {
+        let trimmed = raw.trim().to_owned();
+        if !trimmed.is_empty() && !target.planning.integration_paths.contains(&trimmed) {
+            target.planning.integration_paths.push(trimmed);
+        }
+    }
+    if let Some(raw) = &layer.planning.notes {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            match &mut target.planning.notes {
+                None => target.planning.notes = Some(trimmed.to_owned()),
+                Some(existing) if existing != trimmed => {
+                    existing.push('\n');
+                    existing.push_str(trimmed);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+    union_argv_into(&mut target.checks.fast, &layer.checks.fast);
+    union_argv_into(&mut target.checks.full, &layer.checks.full);
     if let Some(default_model) = &layer.models.default {
         target.default_model = Some(default_model.clone());
     }

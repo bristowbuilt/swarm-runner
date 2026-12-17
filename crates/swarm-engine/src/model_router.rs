@@ -125,7 +125,12 @@ fn driver_allowed(driver: DriverKind, blinded: bool) -> bool {
 const fn cross_family_lens(lens: Option<VerifierLens>) -> bool {
     matches!(
         lens,
-        Some(VerifierLens::SpecReview | VerifierLens::DiffReview | VerifierLens::BlindJudge)
+        Some(
+            VerifierLens::PlanReview
+                | VerifierLens::SpecReview
+                | VerifierLens::DiffReview
+                | VerifierLens::BlindJudge
+        )
     )
 }
 
