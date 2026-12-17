@@ -80,6 +80,27 @@ async fn acp_new_session_then_warm_reuse_then_load() -> R {
 }
 
 #[tokio::test]
+async fn acp_resume_after_a_hub_restart_charges_the_unrecorded_cost() -> R {
+    let scene = Scene::new()?;
+    let fake = scene.script("agy", FAKE_ACP)?;
+    let exec = LiveDriverExecutor::default();
+    let mut req = scene.request(DriverKind::Acp, &fake, "resume")?;
+    req.session_id = Some("acp-old-1".to_owned());
+    // The Hub recorded $1.00 for this session; the replayed history reached $1.25 (a turn cut
+    // off by a restart never reported its $0.25).
+    req.prior_session_cost_micros = Some(1_000_000);
+    let out = exec.execute_turn(&req, TURN, idle()).await?;
+    assert_eq!(field(&out.final_text, "loaded"), Some("yes"));
+    assert_eq!(
+        out.usage.cost_usd,
+        Some(1.0),
+        "this turn's $0.75 plus the lost turn's $0.25"
+    );
+    exec.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn acp_blind_turn_keeps_mcp_and_refuses_shell() -> R {
     let scene = Scene::new()?;
     let fake = scene.script("agy", FAKE_ACP)?;

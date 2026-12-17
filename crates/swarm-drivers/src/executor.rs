@@ -130,7 +130,7 @@ impl LiveDriverExecutor {
     }
 }
 
-fn micros_to_usd(micros: u64) -> f64 {
+pub(crate) fn micros_to_usd(micros: u64) -> f64 {
     let hi = u32::try_from(micros >> 32).unwrap_or(u32::MAX);
     let lo = u32::try_from(micros & 0xffff_ffff).unwrap_or(0);
     (f64::from(hi) * 4_294_967_296.0 + f64::from(lo)) / 1_000_000.0

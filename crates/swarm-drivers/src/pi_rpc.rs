@@ -136,25 +136,26 @@ async fn run_prompt(
     io: &mut WorkerIo,
     session: &mut PiSession,
     req: &TurnRequest,
+    acc: &mut TurnAccumulator,
 ) -> Result<TurnOutcome, DriverError> {
     align_session(io, session, req).await?;
     let prompt_id = session.next_id("prompt");
     io.send(&json!({ "id": prompt_id, "type": "prompt", "message": req.prompt }))
         .await?;
-    let mut acc = TurnAccumulator::resuming(session.session_id.as_deref());
+    *acc = TurnAccumulator::resuming(session.session_id.as_deref());
     while !acc.done {
         let event = io.recv().await?;
         let is_other_response = event.get("type").and_then(Value::as_str) == Some("response")
             && event.get("id").and_then(Value::as_str) != Some(prompt_id.as_str());
         if !is_other_response {
-            apply_event(&mut acc, &event);
+            apply_event(acc, &event);
         }
     }
     session.used = true;
     if acc.session_id.is_some() {
         session.session_id.clone_from(&acc.session_id);
     }
-    Ok(acc.finish(true, &io.stderr_tail()))
+    Ok(std::mem::take(acc).finish(true, &io.stderr_tail()))
 }
 
 impl WireProtocol for PiProtocol {
@@ -187,8 +188,9 @@ impl WireProtocol for PiProtocol {
         io: &'a mut WorkerIo,
         session: &'a mut PiSession,
         req: &'a TurnRequest,
+        acc: &'a mut TurnAccumulator,
     ) -> BoxFuture<'a, Result<TurnOutcome, DriverError>> {
-        Box::pin(run_prompt(io, session, req))
+        Box::pin(run_prompt(io, session, req, acc))
     }
 
     fn session_id(session: &PiSession) -> Option<String> {

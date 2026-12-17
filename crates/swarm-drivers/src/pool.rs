@@ -111,13 +111,19 @@ pub trait WireProtocol: Send + Sync + 'static {
         req: &'a TurnRequest,
     ) -> BoxFuture<'a, Result<Self::Session, DriverError>>;
 
-    /// Runs one turn to completion on a live worker.
+    /// Runs one turn to completion on a live worker, feeding what it learns into `acc`, which
+    /// the pool owns: a turn cut short by timeout or cancellation still reports its usage.
     fn run_turn<'a>(
         &'a self,
         io: &'a mut WorkerIo,
         session: &'a mut Self::Session,
         req: &'a TurnRequest,
+        acc: &'a mut TurnAccumulator,
     ) -> BoxFuture<'a, Result<TurnOutcome, DriverError>>;
+
+    /// Settles what `acc` saw of a turn cut short (timeout or cancellation) before it is
+    /// reported; the default keeps it as the agent reported it.
+    fn interrupted(&self, _session: &mut Self::Session, _acc: &mut TurnAccumulator) {}
 
     /// The agent session id the worker currently holds.
     fn session_id(session: &Self::Session) -> Option<String>;
@@ -230,8 +236,9 @@ impl<P: WireProtocol> StdioRpcPool<P> {
                 }
             }
         };
+        let mut acc = TurnAccumulator::resuming(req.session_id.as_deref());
         let result = tokio::select! {
-            out = self.protocol.run_turn(&mut worker.io, &mut worker.session, req) => Ok(out),
+            out = self.protocol.run_turn(&mut worker.io, &mut worker.session, req, &mut acc) => Ok(out),
             () = tokio::time::sleep_until(deadline) => Err(TurnStatus::TimedOut),
             () = cancelled(&mut cancel) => Err(TurnStatus::Cancelled),
         };
@@ -250,13 +257,16 @@ impl<P: WireProtocol> StdioRpcPool<P> {
                         .protocol
                         .cancel(&mut worker.io, &mut worker.session)
                         .await;
-                let session = P::session_id(&worker.session);
+                self.protocol.interrupted(&mut worker.session, &mut acc);
+                if let Some(session) = P::session_id(&worker.session) {
+                    acc.session_id = Some(session);
+                }
                 if settled {
                     self.park_or_close(key, worker).await;
                 } else {
                     worker.close().await;
                 }
-                Ok(interrupted(status, session))
+                Ok(acc.into_outcome(status))
             }
         }
     }

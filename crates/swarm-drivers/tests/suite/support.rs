@@ -142,6 +142,7 @@ printf '{"type":"turn.completed","usage":{"input_tokens":120,"cached_input_token
 /// Fake `pi --mode rpc`: answers `get_state`, session commands and prompts with its PID; a
 /// prompt containing `die` exits before replying.
 #[cfg(unix)]
+/// (A `stall` prompt reports usage for one message, then never ends its turn.)
 pub(crate) const FAKE_PI: &str = r#"
 sid="pi-sess-$$"; n=0
 while IFS= read -r line; do
@@ -155,6 +156,10 @@ while IFS= read -r line; do
       case "$line" in *die*) exit 3 ;; esac
       n=$((n+1))
       printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id"
+      case "$line" in *stall*)
+        printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"half"}],"usage":{"input":7,"output":4,"cost":{"total":0.02}}}}\n'
+        sleep 30; continue ;;
+      esac
       printf '{"type":"agent_start"}\n'
       printf '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"pid"}}\n'
       printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"pid=%s turn=%s"}],"usage":{"input":10,"output":5,"cacheRead":3,"cacheWrite":2,"cost":{"total":0.01}}}}\n' "$$" "$n"

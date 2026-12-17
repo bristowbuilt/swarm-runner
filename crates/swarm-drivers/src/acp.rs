@@ -13,6 +13,7 @@ use crate::acp_wire::{
     permission_reply, request, tool_allowed,
 };
 use crate::error::DriverError;
+use crate::executor::micros_to_usd;
 use crate::mcp::load_mcp_servers;
 use crate::pool::{WireProtocol, WorkerIo};
 use crate::stream::{TurnAccumulator, split_command};
@@ -176,6 +177,7 @@ async fn align_session(
             replayed_cost = history.usage.cost_usd.unwrap_or(0.0);
         }
     }
+    let loaded = opened.is_some();
     let id = if let Some(id) = opened {
         id
     } else {
@@ -190,7 +192,12 @@ async fn align_session(
             })?
     };
     session.session_id = Some(id.clone());
-    session.cost_seen = replayed_cost;
+    // What the Hub already charged this session wins over the replayed total, so a turn cut
+    // off by a Hub restart is charged to the next turn instead of vanishing.
+    session.cost_seen = req
+        .prior_session_cost_micros
+        .filter(|_| loaded)
+        .map_or(replayed_cost, micros_to_usd);
     session.used = false;
     let model = req.model.trim();
     if !model.is_empty() {
@@ -208,6 +215,7 @@ async fn run_prompt(
     io: &mut WorkerIo,
     session: &mut AcpSession,
     req: &TurnRequest,
+    acc: &mut TurnAccumulator,
 ) -> Result<TurnOutcome, DriverError> {
     let session_id = align_session(io, session, req).await?;
     let id = session.next_id();
@@ -217,16 +225,24 @@ async fn run_prompt(
     });
     io.send(&request(id, "session/prompt", &params)).await?;
     session.pending_prompt = Some(id);
-    let mut acc = TurnAccumulator::resuming(Some(&session_id));
-    let response = read_until(io, id, Some(req), Some(&mut acc)).await?;
+    *acc = TurnAccumulator::resuming(Some(&session_id));
+    let response = read_until(io, id, Some(req), Some(acc)).await?;
     session.pending_prompt = None;
     session.used = true;
-    // Agents report the session's running cost; a turn is charged only its increase.
+    charge_increase(session, acc);
+    Ok(finish_prompt(
+        std::mem::take(acc),
+        &response,
+        &io.stderr_tail(),
+    ))
+}
+
+/// Agents report the session's running cost; a turn is charged only its increase.
+fn charge_increase(session: &mut AcpSession, acc: &mut TurnAccumulator) {
     if let Some(total) = acc.usage.cost_usd {
         acc.usage.cost_usd = Some((total - session.cost_seen).max(0.0));
         session.cost_seen = total;
     }
-    Ok(finish_prompt(acc, &response, &io.stderr_tail()))
 }
 
 async fn cancel_prompt(io: &mut WorkerIo, session: &mut AcpSession) -> bool {
@@ -267,8 +283,13 @@ impl WireProtocol for AcpProtocol {
         io: &'a mut WorkerIo,
         session: &'a mut AcpSession,
         req: &'a TurnRequest,
+        acc: &'a mut TurnAccumulator,
     ) -> BoxFuture<'a, Result<TurnOutcome, DriverError>> {
-        Box::pin(run_prompt(io, session, req))
+        Box::pin(run_prompt(io, session, req, acc))
+    }
+
+    fn interrupted(&self, session: &mut AcpSession, acc: &mut TurnAccumulator) {
+        charge_increase(session, acc);
     }
 
     fn session_id(session: &AcpSession) -> Option<String> {

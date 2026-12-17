@@ -88,3 +88,24 @@ async fn pi_workers_are_keyed_per_member() -> R {
     assert_eq!(exec.pi_pool().warm_count().await, 0);
     Ok(())
 }
+
+#[tokio::test]
+async fn a_timed_out_pi_turn_keeps_the_usage_it_reported() -> R {
+    let scene = Scene::new()?;
+    let fake = scene.script("pi", FAKE_PI)?;
+    let exec = LiveDriverExecutor::default();
+    let req = scene.request(DriverKind::PiRpc, &fake, "stall")?;
+    let out = exec
+        .execute_turn(&req, Duration::from_secs(2), idle())
+        .await?;
+    assert_eq!(out.status, TurnStatus::TimedOut, "{out:?}");
+    assert_eq!(
+        (out.usage.input_tokens, out.usage.output_tokens),
+        (7, 4),
+        "{out:?}"
+    );
+    assert_eq!(out.usage.cost_usd, Some(0.02));
+    assert_eq!(out.final_text, "half", "the partial text is kept too");
+    exec.shutdown().await;
+    Ok(())
+}
