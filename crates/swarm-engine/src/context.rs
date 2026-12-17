@@ -5,19 +5,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use swarm_checks::{
-    BuildJobLimiter, CheckCache, CheckContext, CheckRunner, JigRegistry, ProjectCheckRegistry,
+    BuildJobLimiter, CheckCache, CheckContext, CheckContextSpec, CheckRunner, CheckSandboxSpec,
+    JigRegistry, ProjectCheckRegistry, build_check_context, build_check_sandbox,
 };
 use swarm_core::config::EffectiveConfig;
 use swarm_core::ids::{CommitSha, MemberName, RepoId, RunId};
 use swarm_core::ports::{DomainEvent, DriverKind};
 use swarm_core::scheduler::{RunSnapshot, RunState, SchedulerEvent};
-use swarm_core::types::{SandboxMode, SandboxPolicy, UsageMetrics};
+use swarm_core::types::{SandboxPolicy, UsageMetrics};
 use swarm_drivers::DriverExecutor;
 use swarm_git::RunWorkspaces;
-use swarm_git::tree::{changed_files_between, compute_code_tree_oid};
 use swarm_store::{HubStore, RunStore};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
+use crate::env_driver::RunEnvMap;
 use crate::error::EngineError;
 use crate::mcp_server::AgentMcpServer;
 use crate::options::{EngineOptions, spec_test_commands_for_paths};
@@ -64,6 +65,7 @@ impl RunParts {
         snapshot: RunSnapshot,
     ) -> Result<Self, EngineError> {
         let checks = check_runner(shared, prepared.jigs.clone())?;
+        lock(&shared.run_envs).insert(run_id.clone(), prepared.config.env.clone());
         let mcp = AgentMcpServer::start(
             run_id.clone(),
             store.clone(),
@@ -146,6 +148,7 @@ pub(crate) struct Shared {
     pub hub: HubStore,
     pub opts: EngineOptions,
     pub driver: Arc<dyn DriverExecutor>,
+    pub run_envs: RunEnvMap,
     pub project_checks: Arc<ProjectCheckRegistry>,
     pub build_jobs: BuildJobLimiter,
     pub check_cache: Arc<CheckCache>,
@@ -272,41 +275,27 @@ impl RunCtx {
         Arc::clone(lock(&self.member_locks).entry(member.clone()).or_default())
     }
 
-    /// The sandbox every check subprocess runs under (hub secrets and sibling workspaces are
-    /// listed even when the sandbox is off, so the policy is the same either way).
+    /// The sandbox every check subprocess runs under (built by the single shared definition).
     pub(crate) fn check_sandbox(&self, worktree: &Path) -> SandboxPolicy {
-        let worktree = worktree.to_string_lossy().into_owned();
         let mode = self
             .snap()
             .verify_sandbox_override
             .or(self.shared.opts.verify_sandbox_override)
             .unwrap_or(self.config.verify_sandbox_mode);
-        SandboxPolicy {
-            mode,
-            read_only: false,
-            extra_writable_caches: match mode {
-                SandboxMode::Off => Vec::new(),
-                SandboxMode::Enforced => self.config.extra_writable_caches.clone(),
-            },
-            denied_read_paths: self.check_denied_paths(),
-            allowed_read_paths: Vec::new(),
-            writable_session_dirs: Vec::new(),
-            ..SandboxPolicy::off(worktree)
-        }
-    }
-
-    /// Hub secrets plus every workspace that is not this run's (its run dir and blind
-    /// export): a check never reads another run's, repo's or repair's worktree.
-    fn check_denied_paths(&self) -> Vec<String> {
         let layout = &self.shared.opts.workspace_root;
         let keep = [
             layout.run_dir(&self.repo_id, &self.run_id),
             layout.blind_export_dir(&self.repo_id, &self.run_id),
         ];
-        let keep: Vec<&Path> = keep.iter().map(PathBuf::as_path).collect();
-        let mut denied = swarm_sandbox::sibling_workspace_dirs(layout.path(), &keep);
-        denied.extend(self.hub_secret_paths());
-        denied
+        let keep_refs: Vec<&Path> = keep.iter().map(PathBuf::as_path).collect();
+        build_check_sandbox(&CheckSandboxSpec {
+            worktree_path: worktree,
+            mode,
+            extra_writable_caches: &self.config.extra_writable_caches,
+            hub_home: Some(&self.shared.opts.hub_home),
+            workspaces_root: Some(layout.path()),
+            keep_workspace_paths: &keep_refs,
+        })
     }
 
     /// Hub files and user credentials no agent or check may read: `run.db` and `hub.db` hold
@@ -316,29 +305,24 @@ impl RunCtx {
         hub_secret_paths(&self.shared.opts.hub_home)
     }
 
-    /// A check context for `commit` checked out at `worktree`.
+    /// A check context for `commit` checked out at `worktree` (through the one definition).
     pub(crate) async fn check_ctx(
         &self,
         worktree: &Path,
         commit: &CommitSha,
     ) -> Result<CheckContext, EngineError> {
-        let repo = self.repo_path();
-        let code_tree_oid = compute_code_tree_oid(repo, commit.as_str()).await?;
-        let changed_files =
-            changed_files_between(repo, self.base_sha.as_str(), commit.as_str()).await?;
-        Ok(CheckContext {
-            repo_path: repo.to_path_buf(),
+        Ok(build_check_context(CheckContextSpec {
+            repo_path: self.repo_path().to_path_buf(),
             worktree_path: worktree.to_path_buf(),
             base_sha: self.base_sha.clone(),
-            commit_sha: commit.clone(),
-            code_tree_oid,
+            head_sha: commit.clone(),
             rigour: self.snap().rigour,
             effective_config: self.config.clone(),
-            changed_files,
             opt_in_flags: self.opt_in_flags.clone(),
             sandbox: self.check_sandbox(worktree),
             timeout: self.shared.opts.check_timeout,
         })
+        .await?)
     }
 
     /// The spec test command, or a clear error when the run has none.
@@ -471,6 +455,8 @@ pub(crate) fn proof_record(
         summary: outcome.summary.clone(),
         output: outcome.output_excerpt.clone(),
         duration_ms: outcome.duration_ms,
+        env_keys: outcome.env_keys.clone(),
+        inherited_from_baseline: false,
         created_at_utc: now_utc(),
     })
 }

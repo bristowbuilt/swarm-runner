@@ -80,10 +80,31 @@ fn finish_merge_after_review(snap: &mut RunSnapshot) -> R {
 #[test]
 fn standard_batch_council_dag_builds_directly_merges_and_runs_multi_family_council() -> R {
     let mut snap = snapshot(Rigour::Standard, &three_families(), &[])?;
-    let kickoff = adv(
+    let baseline = adv(
         &mut snap,
         SchedulerEvent::RunLaunched {
             pre_split_tickets: None,
+        },
+    )?;
+    assert_eq!(
+        baseline,
+        vec![SchedulerAction::RunBaselineCheck {
+            head_sha: sha('0')?,
+            code_tree_oid: tree('0')?,
+        }]
+    );
+    let kickoff = adv(
+        &mut snap,
+        SchedulerEvent::BaselineChecked {
+            commit_sha: sha('0')?,
+            code_tree_oid: tree('0')?,
+            actor: member("broker")?,
+            status: CheckStatus::Passed,
+            summary: "baseline ok".to_owned(),
+            output: None,
+            duration_ms: 0,
+            env_keys: Vec::new(),
+            timestamp_utc: crate::support::TS.to_owned(),
         },
     )?;
     assert_eq!(kickoff, vec![SchedulerAction::kickoff()]);
@@ -306,7 +327,10 @@ fn missing_tool_pauses_on_an_environment_card_instead_of_bouncing_builder() -> R
     assert!(opened.title.contains("fast_check:t1"), "{}", opened.title);
     assert_eq!(snap.tickets[0].revision_count, 0);
     assert_eq!(snap.tickets[0].state, TicketState::Building);
-    assert_eq!(snap.proofs[0].status, CheckStatus::MissingTool);
+    assert_eq!(
+        snap.proofs.last().map(|p| p.status),
+        Some(CheckStatus::MissingTool)
+    );
 
     resolve(&mut snap, &card, DecisionStatus::Approved, None)?;
     assert_eq!(snap.state, before);
@@ -404,6 +428,7 @@ fn failed_final_check_stays_in_verification_and_appended_ticket_recovers() -> R 
             summary: "stale".to_owned(),
             output: None,
             duration_ms: 0,
+            env_keys: Vec::new(),
             timestamp_utc: crate::support::TS.to_owned(),
         },
     );

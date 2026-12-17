@@ -15,6 +15,9 @@ use crate::{coordinator, council, final_checks, flow_build, flow_spec, merge};
 /// event it sent has already been applied).
 pub(crate) fn action_key(action: &SchedulerAction) -> String {
     match action {
+        SchedulerAction::RunBaselineCheck { code_tree_oid, .. } => {
+            format!("baseline:{code_tree_oid}")
+        }
         SchedulerAction::WakeCoordinatorKickoff { .. } => "kickoff".to_owned(),
         SchedulerAction::WakeCoordinatorException(exc) => match exc {
             CoordinatorException::FenceExpansionRequested { ticket_id, .. }
@@ -63,7 +66,8 @@ pub(crate) fn action_key(action: &SchedulerAction) -> String {
 /// the final checks, each judge, the audit or the fix.
 pub(crate) fn subjects(action: &SchedulerAction) -> Vec<String> {
     match action {
-        SchedulerAction::WakeCoordinatorKickoff { .. } => vec!["plan".to_owned()],
+        SchedulerAction::RunBaselineCheck { .. }
+        | SchedulerAction::WakeCoordinatorKickoff { .. } => vec!["plan".to_owned()],
         SchedulerAction::WakeCoordinatorException(exc) => match exc {
             CoordinatorException::FenceExpansionRequested { ticket_id, .. }
             | CoordinatorException::ReviewRoundsExceeded { ticket_id, .. }
@@ -99,6 +103,10 @@ pub(crate) async fn run_action(
     action: SchedulerAction,
 ) -> Result<(), EngineError> {
     match action {
+        SchedulerAction::RunBaselineCheck {
+            head_sha,
+            code_tree_oid,
+        } => final_checks::run_baseline(ctx, &head_sha, &code_tree_oid).await,
         SchedulerAction::WakeCoordinatorKickoff { draft, feedback } => {
             coordinator::kickoff(ctx, draft, feedback).await
         }

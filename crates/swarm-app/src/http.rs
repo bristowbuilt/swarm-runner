@@ -31,7 +31,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 use crate::auth;
 use crate::dto::{
-    BabysitterStepResponse, BabysittersResponse, DecisionsResponse, DeletedResponse,
+    BabysitterStepResponse, BabysittersResponse, DecisionsResponse, DeletedResponse, DoctorFilter,
     DoctorResponse, ErrorBody, GcRequest, HealthResponse, LaunchRunRequest, LaunchRunResponse,
     OkResponse, PrLandRequest, RegisterRepoRequest, RepoFilter, ReposResponse,
     ResolveDecisionRequest, RunFilter, RunSnapshotResponse, RunsResponse, StartBabysitterRequest,
@@ -365,8 +365,8 @@ async fn gc(State(s): S, Body(req): Body<GcRequest>) -> R<GcReport> {
     Ok(Json(s.gc(req).await?))
 }
 
-async fn doctor(State(s): S, Params(f): Params<RepoFilter>) -> R<DoctorResponse> {
-    Ok(Json(s.doctor(f.repo_id.as_ref()).await?))
+async fn doctor(State(s): S, Params(f): Params<DoctorFilter>) -> R<DoctorResponse> {
+    Ok(Json(s.doctor(f.repo_id.as_ref(), f.baseline).await?))
 }
 
 /// Upgrades to a socket that receives every domain event as one JSON text frame.

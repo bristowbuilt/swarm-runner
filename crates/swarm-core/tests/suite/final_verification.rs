@@ -35,6 +35,7 @@ fn project_check(
             summary: id.to_owned(),
             output: None,
             duration_ms: 0,
+            env_keys: Vec::new(),
             timestamp_utc: TS.to_owned(),
         },
     )?)

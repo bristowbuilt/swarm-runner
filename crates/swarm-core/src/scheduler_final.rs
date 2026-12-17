@@ -1,24 +1,45 @@
+use crate::baseline::{BaselineMatch, compare_failure_to_baseline, extract_failure_signature};
 use crate::error::CoreError;
 use crate::gates::{
-    DecisionKind, OverridePolicy, ProofKind, ProofRecord, evaluate_completion_gate,
-    has_approved_gate_override, latest_proof_passed,
+    DecisionKind, OverridePolicy, ProofKind, ProofRecord, evaluate_completion_gate, gate_for,
+    has_approved_gate_override, latest_proof_passed, latest_proof_satisfied,
 };
 use crate::ids::MemberName;
 use crate::ports::{CheckStatus, Fault, RunRootState, check_failure_detail};
 use crate::scheduler_council::start_blind_council;
-use crate::scheduler_messages::{FinalCheckPayload, SchedulerAction};
-use crate::scheduler_pause::{check_environment_fault, open_pause_decision};
+use crate::scheduler_messages::{FinalCheckResult, SchedulerAction};
+use crate::scheduler_pause::{check_environment_fault_step, open_pause_decision};
 use crate::scheduler_types::{CoordinatorException, PauseReason, RunSnapshot, RunState};
 use crate::ticket::TicketState;
 use crate::types::{BudgetStatus, UsageMetrics};
 
 pub(crate) fn handle_final_check_completed(
     snapshot: &mut RunSnapshot,
-    payload: FinalCheckPayload,
+    payload: FinalCheckResult,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
+    handle_final_checks_completed(snapshot, vec![payload])
+}
+
+enum FinalOutcomeClass {
+    Satisfied,
+    EnvFault {
+        step: String,
+        check_id: String,
+        payload: Box<FinalCheckResult>,
+    },
+    WorkFailure {
+        check_id: String,
+        detail: String,
+    },
+}
+
+fn record_final_check(
+    snapshot: &mut RunSnapshot,
+    payload: FinalCheckResult,
+) -> Result<FinalOutcomeClass, CoreError> {
     let invalid = |reason: String| CoreError::InvalidTransition {
         from: RunState::FinalVerification.as_str().to_owned(),
-        event: "FinalCheckCompleted".to_owned(),
+        event: "FinalChecksCompleted".to_owned(),
         reason,
     };
     let check_id = match &payload.kind {
@@ -41,48 +62,117 @@ pub(crate) fn handle_final_check_completed(
     // older commit can never rewind `run_root_head`.
     if passed
         && matches!(payload.kind, ProofKind::ProjectCheck(_))
-        && let Some(new_head) = payload.new_run_root_head
+        && let Some(new_head) = payload.new_run_root_head.clone()
     {
         snapshot.run_root_head = Some(new_head);
+    }
+    let mut inherited_from_baseline = false;
+    let mut summary = payload.summary.clone();
+    let mut baseline_note: Option<String> = None;
+    if status == CheckStatus::Failed && snapshot.baseline.is_proceeded() {
+        let sig =
+            extract_failure_signature(&payload.kind, &payload.summary, payload.output.as_deref());
+        match compare_failure_to_baseline(snapshot.known_baseline_failures(), &sig) {
+            BaselineMatch::Inherited { detail } => {
+                inherited_from_baseline = true;
+                summary = format!("{summary} [{detail}]");
+            }
+            BaselineMatch::New { reason } => {
+                baseline_note = Some(reason);
+            }
+        }
     }
     snapshot.proofs.push(ProofRecord {
         ticket_id: None,
         kind: payload.kind.clone(),
         commit_sha: payload.commit_sha.clone(),
         code_tree_oid: payload.code_tree_oid.clone(),
-        actor: payload.actor,
+        actor: payload.actor.clone(),
         passed,
         status,
-        summary: payload.summary.clone(),
+        summary,
         output: payload.output.clone(),
         duration_ms: payload.duration_ms,
-        created_at_utc: payload.timestamp_utc,
+        env_keys: payload.env_keys.clone(),
+        inherited_from_baseline,
+        created_at_utc: payload.timestamp_utc.clone(),
     });
+    let step = format!("proof-{}", snapshot.proofs.len());
     if status.fault() == Some(Fault::Environment) {
-        let rerun = SchedulerAction::RunFinalChecks {
-            head_sha: snapshot.run_root_head.clone().unwrap_or(payload.commit_sha),
-            code_tree_oid: payload.code_tree_oid,
-            required_project_checks: snapshot.all_required_project_checks(),
+        Ok(FinalOutcomeClass::EnvFault {
+            step,
+            check_id,
+            payload: Box::new(payload),
+        })
+    } else if !passed && !inherited_from_baseline {
+        let head = match &baseline_note {
+            Some(note) => format!("{:?}: {} ({note})", payload.status, payload.summary),
+            None => format!("{:?}: {}", payload.status, payload.summary),
         };
-        return check_environment_fault(
-            snapshot,
-            &check_id,
-            &payload.summary,
-            payload.output.as_deref(),
-            rerun,
-        );
+        let detail = check_failure_detail(&head, payload.output.as_deref());
+        Ok(FinalOutcomeClass::WorkFailure { check_id, detail })
+    } else {
+        Ok(FinalOutcomeClass::Satisfied)
     }
-    if !passed {
-        return Ok(vec![SchedulerAction::WakeCoordinatorException(
-            CoordinatorException::FinalCheckFailed {
+}
+
+pub(crate) fn handle_final_checks_completed(
+    snapshot: &mut RunSnapshot,
+    results: Vec<FinalCheckResult>,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    let mut env_faults: Vec<(String, String, FinalCheckResult)> = Vec::new();
+    let mut work_failures: Vec<(String, String)> = Vec::new();
+
+    for payload in results {
+        match record_final_check(snapshot, payload)? {
+            FinalOutcomeClass::Satisfied => {}
+            FinalOutcomeClass::EnvFault {
+                step,
                 check_id,
-                detail: check_failure_detail(
-                    &format!("{:?}: {}", payload.status, payload.summary),
-                    payload.output.as_deref(),
-                ),
-            },
+                payload,
+            } => env_faults.push((step, check_id, *payload)),
+            FinalOutcomeClass::WorkFailure { check_id, detail } => {
+                work_failures.push((check_id, detail));
+            }
+        }
+    }
+
+    if !env_faults.is_empty() {
+        let mut actions = Vec::new();
+        for (step, check_id, payload) in env_faults {
+            let rerun = SchedulerAction::RunFinalChecks {
+                head_sha: snapshot.run_root_head.clone().unwrap_or(payload.commit_sha),
+                code_tree_oid: payload.code_tree_oid,
+                required_project_checks: snapshot.all_required_project_checks(),
+            };
+            actions.extend(check_environment_fault_step(
+                snapshot,
+                &step,
+                &check_id,
+                &payload.summary,
+                payload.output.as_deref(),
+                rerun,
+            )?);
+        }
+        return Ok(actions);
+    }
+
+    if !work_failures.is_empty() {
+        let (check_id, detail) = if work_failures.len() == 1 {
+            work_failures.remove(0)
+        } else {
+            let ids: Vec<&str> = work_failures.iter().map(|(id, _)| id.as_str()).collect();
+            let combined: Vec<String> = work_failures
+                .iter()
+                .map(|(id, d)| format!("### {id}\n{d}"))
+                .collect();
+            (ids.join(","), combined.join("\n\n"))
+        };
+        return Ok(vec![SchedulerAction::WakeCoordinatorException(
+            CoordinatorException::FinalCheckFailed { check_id, detail },
         )]);
     }
+
     if !final_checks_satisfied(snapshot) {
         return Ok(Vec::new());
     }
@@ -96,17 +186,27 @@ fn final_checks_satisfied(snapshot: &RunSnapshot) -> bool {
     let Some(tree) = snapshot.code_tree_oid.as_ref() else {
         return false;
     };
-    let ok = |kind: &ProofKind, gate: &str| {
-        latest_proof_passed(&snapshot.proofs, |p| {
-            p.kind == *kind && p.code_tree_oid == *tree
-        }) || has_approved_gate_override(&snapshot.decisions, &snapshot.run_id, tree, gate)
+    let ok = |kind: &ProofKind| {
+        let passed = if *kind == ProofKind::FullCheck && snapshot.baseline.is_proceeded() {
+            latest_proof_satisfied(&snapshot.proofs, |p| {
+                p.kind == *kind && p.code_tree_oid == *tree
+            })
+        } else {
+            latest_proof_passed(&snapshot.proofs, |p| {
+                p.kind == *kind && p.code_tree_oid == *tree
+            })
+        };
+        passed
+            || gate_for(kind).is_some_and(|gate| {
+                has_approved_gate_override(&snapshot.decisions, &snapshot.run_id, tree, gate)
+            })
     };
-    ok(&ProofKind::FullCheck, "full_check_on_head")
-        && (!snapshot.rigour.requires_spec() || ok(&ProofKind::SpecTests, "locked_spec_tests"))
+    ok(&ProofKind::FullCheck)
+        && (!snapshot.rigour.requires_spec() || ok(&ProofKind::SpecTests))
         && snapshot
             .all_required_project_checks()
             .into_iter()
-            .all(|id| ok(&ProofKind::ProjectCheck(id), "required_project_checks"))
+            .all(|id| ok(&ProofKind::ProjectCheck(id)))
 }
 
 /// Completes the run when the gate passes. Any unwaivable blocker hands the run back to

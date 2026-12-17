@@ -24,6 +24,7 @@ type Param = (&'static str, &'static str, bool, &'static str);
 
 const RUN: Param = ("run_id", "string", true, "Run id");
 const REPO_OPT: Param = ("repo_id", "string", false, "Only this repo");
+const BASE: Param = ("baseline", "boolean", false, "Run baseline check");
 const SITTER: Param = ("id", "string", true, "Babysitter id (<repo-id>-pr-<n>)");
 
 /// `(name, description, arguments)` of every tool.
@@ -176,7 +177,11 @@ const TOOLS: &[(&str, &str, &[Param])] = &[
             ("dry_run", "boolean", false, "Only report (default true)"),
         ],
     ),
-    ("doctor", "git, agent CLI and sandbox health.", &[REPO_OPT]),
+    (
+        "doctor",
+        "git, CLI, sandbox, PATH and baseline.",
+        &[REPO_OPT, BASE],
+    ),
 ];
 
 /// Serves MCP on this process's stdin/stdout until stdin closes.
@@ -389,17 +394,23 @@ async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, A
         }
         "step_pr_babysitter" => out(t.step_pr_babysitter(&a.str("id")?).await?),
         "stop_pr_babysitter" => out(t.stop_pr_babysitter(&a.str("id")?).await?),
-        "gc_workspaces" => {
-            let req = GcRequest {
-                repo_id: repo_opt()?,
-                older_than_days: a.opt_u32("older_than_days")?,
-                dry_run: a.opt_bool("dry_run")?.unwrap_or(true),
-            };
-            out(t.gc(req).await?)
-        }
-        "doctor" => out(t.doctor(repo_opt()?.as_ref()).await?),
+        "gc_workspaces" => out(t.gc(gc_request(a)?).await?),
+        "doctor" => out(t
+            .doctor(
+                repo_opt()?.as_ref(),
+                a.opt_bool("baseline")?.unwrap_or(false),
+            )
+            .await?),
         _ => Err(AppError::InvalidInput(format!("unknown tool '{name}'"))),
     }
+}
+
+fn gc_request(a: &Args<'_>) -> Result<GcRequest, AppError> {
+    Ok(GcRequest {
+        repo_id: a.opt_id("repo_id", RepoId::parse)?,
+        older_than_days: a.opt_u32("older_than_days")?,
+        dry_run: a.opt_bool("dry_run")?.unwrap_or(true),
+    })
 }
 
 fn launch_request(a: &Args<'_>) -> Result<LaunchRunRequest, AppError> {

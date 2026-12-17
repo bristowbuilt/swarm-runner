@@ -154,12 +154,12 @@ pub(crate) async fn execute(
             };
             out(t.gc(req).await?)
         }
-        Command::Doctor { repo } => {
+        Command::Doctor { repo, baseline } => {
             let repo_id = match repo {
                 Some(raw) => Some(resolve_repo(t, raw).await?),
                 None => None,
             };
-            out(t.doctor(repo_id.as_ref()).await?)
+            out(t.doctor(repo_id.as_ref(), *baseline).await?)
         }
         Command::PrLand { run: id, draft } => {
             let req = PrLandRequest { draft: *draft };

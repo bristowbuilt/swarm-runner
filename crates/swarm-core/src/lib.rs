@@ -4,7 +4,9 @@
 //! This crate intentionally contains zero I/O, networking, process spawning,
 //! or async runtime dependencies.
 
+pub mod baseline;
 pub mod config;
+mod config_env;
 pub mod council;
 pub mod error;
 pub mod gates;
@@ -13,6 +15,7 @@ pub mod ids;
 pub mod paths;
 pub mod ports;
 pub mod scheduler;
+mod scheduler_baseline;
 mod scheduler_council;
 mod scheduler_final;
 mod scheduler_final_override;

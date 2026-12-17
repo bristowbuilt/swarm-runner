@@ -34,6 +34,7 @@ pub(crate) async fn red_test_evidence(
     worktree: &Path,
     spec: &SpecRecord,
     test_command: &[String],
+    env: &BTreeMap<String, String>,
     sandbox: &SandboxPolicy,
     timeout: Duration,
 ) -> Result<RedTestRun, CheckError> {
@@ -44,7 +45,7 @@ pub(crate) async fn red_test_evidence(
             hollow.push(reason);
         }
     }
-    let res = run_test_command(worktree, test_command, sandbox, timeout).await?;
+    let res = run_test_command(worktree, test_command, env, sandbox, timeout).await?;
     let ran_cleanly = matches!(res.exit, Exit::Code(_));
     let (compiled, total_tests, failed_tests) = match res.exit {
         Exit::Code(_) => {
@@ -135,6 +136,7 @@ pub(crate) fn integrity_failure(
         summary: format!("locked spec integrity violation: {violation}"),
         output_excerpt: None,
         duration_ms: 0,
+        env_keys: Vec::new(),
         artifact_commit: None,
     }
 }
@@ -143,16 +145,21 @@ pub(crate) fn integrity_failure(
 /// or spawn error is an environment failure). With `expected_min_tests > 0`, a run reporting
 /// fewer tests (or no parsable count) fails even on exit 0, so `--no-tests=pass`, a filtered
 /// run or an uncompiled spec file cannot pass vacuously. Callers must verify integrity first.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "spec command inputs are all distinct execution parameters"
+)]
 pub(crate) async fn run_spec_command(
     worktree: &Path,
     commit_sha: &CommitSha,
     code_tree_oid: &TreeOid,
     test_command: &[String],
     expected_min_tests: usize,
+    env: &BTreeMap<String, String>,
     sandbox: &SandboxPolicy,
     timeout: Duration,
 ) -> Result<CheckOutcome, CheckError> {
-    let res = run_test_command(worktree, test_command, sandbox, timeout).await?;
+    let res = run_test_command(worktree, test_command, env, sandbox, timeout).await?;
     let mut status = command_status(&res.exit);
     let parsed = parse_test_counts(&res.output);
     let ran = parsed.map_or(0, |c| usize::try_from(c.total).unwrap_or(usize::MAX));
@@ -174,6 +181,7 @@ pub(crate) async fn run_spec_command(
         summary,
         output_excerpt: excerpt(&res.output),
         duration_ms: res.duration_ms,
+        env_keys: swarm_sandbox::env_var_names(env),
         artifact_commit: None,
     })
 }
@@ -181,14 +189,14 @@ pub(crate) async fn run_spec_command(
 async fn run_test_command(
     worktree: &Path,
     test_command: &[String],
+    env: &BTreeMap<String, String>,
     sandbox: &SandboxPolicy,
     timeout: Duration,
 ) -> Result<ExecResult, CheckError> {
     let Some((program, args)) = test_command.split_first() else {
         return Err(CheckError::InvalidInput("test_command is empty".to_owned()));
     };
-    let env = swarm_git::cache::sccache_env();
-    Ok(run_process(program, args, worktree, &env, sandbox, timeout).await)
+    Ok(run_process(program, args, worktree, env, sandbox, timeout).await)
 }
 
 fn exit_word(exit: &Exit) -> String {

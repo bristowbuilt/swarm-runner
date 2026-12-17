@@ -153,7 +153,7 @@ async fn configured_repo_checks_run_with_base_sha_substitution_and_cache_separat
     let mut ctx = repo.ctx(&base, &base).await?;
     ctx.effective_config = cfg;
 
-    let fast = runner.run_fast_check(&ctx, Some(&base)).await?;
+    let fast = runner.run_fast_check(&ctx).await?;
     assert_eq!(fast.status, CheckStatus::Passed, "{fast:?}");
     let recorded = std::fs::read_to_string(&log)?;
     assert_eq!(
@@ -168,7 +168,7 @@ async fn configured_repo_checks_run_with_base_sha_substitution_and_cache_separat
         .checks
         .fast
         .push(vec!["true".to_owned()]);
-    let fast2 = runner.run_fast_check(&ctx2, Some(&base)).await?;
+    let fast2 = runner.run_fast_check(&ctx2).await?;
     assert_eq!(fast2.status, CheckStatus::Passed);
     assert_eq!(std::fs::read_to_string(&log)?.lines().count(), 2);
 
@@ -209,7 +209,7 @@ async fn full_only_repo_checks_without_jigs_defer_fast_check_to_full() -> TestRe
     let mut ctx = repo.ctx(&base, &base).await?;
     ctx.effective_config = cfg;
 
-    let fast = runner.run_fast_check(&ctx, Some(&base)).await?;
+    let fast = runner.run_fast_check(&ctx).await?;
     assert_eq!(fast.status, CheckStatus::Passed, "{fast:?}");
     assert_eq!(
         fast.summary,
@@ -222,13 +222,14 @@ async fn full_only_repo_checks_without_jigs_defer_fast_check_to_full() -> TestRe
     // Without `[checks].full` either, fast check still reports MissingTool.
     let mut empty_ctx = ctx;
     empty_ctx.effective_config.checks.full.clear();
-    let missing = runner.run_fast_check(&empty_ctx, Some(&base)).await?;
+    let missing = runner.run_fast_check(&empty_ctx).await?;
     assert_eq!(missing.status, CheckStatus::MissingTool, "{missing:?}");
     Ok(())
 }
 
 /// A `[checks]` program that is not installed is a missing tool (an environment fault the
-/// owner fixes), never a code failure, and the commands after it do not run.
+/// owner fixes), never a code failure; every configured command still runs and `MissingTool`
+/// wins via `CheckStatus::worst`.
 #[tokio::test]
 async fn a_repo_check_whose_program_is_not_installed_is_a_missing_tool() -> TestResult {
     use std::sync::Arc;
@@ -252,6 +253,25 @@ async fn a_repo_check_whose_program_is_not_installed_is_a_missing_tool() -> Test
     ctx.effective_config = cfg;
     let full = runner.run_full_check(&ctx).await?;
     assert_eq!(full.status, CheckStatus::MissingTool, "{full:?}");
-    assert!(!full.summary.contains("git --version"), "{}", full.summary);
+    assert!(full.summary.contains("git --version"), "{}", full.summary);
+    Ok(())
+}
+
+/// Legacy v1 `.swarm/project.toml` must never be silently ignored: loading repo config at base
+/// fails loudly with a migration message pointing to `.swarm.toml`.
+#[tokio::test]
+async fn legacy_swarm_project_toml_is_rejected_with_migration_error() -> TestResult {
+    let repo = Repo::new()?;
+    repo.write(".swarm/project.toml", "[project]\njigs = [\"rust\"]\n")?;
+    let base = repo.commit("legacy project.toml")?;
+    let err = load_effective_config_at_base(None, &repo.path, &base)
+        .await
+        .err()
+        .ok_or("expected legacy .swarm/project.toml to be rejected")?;
+    let msg = err.to_string();
+    assert!(
+        msg.contains(".swarm/project.toml") && msg.contains(".swarm.toml"),
+        "error should explain migration to .swarm.toml: {msg}"
+    );
     Ok(())
 }

@@ -1,8 +1,7 @@
-//! `RunFinalChecks`: full check, locked spec tests and required project checks on the
-//! `run-root` head, each reported as its own `FinalCheckCompleted`. Checks the run's whole
-//! diff triggers (say a `.swarm/bench/**` change) become required first. The pass stops at
-//! the first check that does not pass: the scheduler routes that one result (a fix or an
-//! environment card), and the step re-run after it starts the pass again.
+//! `RunBaselineCheck` and `RunFinalChecks`: full check, locked spec tests and required
+//! project checks on `run-root` through the one check definition. Final checks run every
+//! unsatisfied check in one pass and deliver all outcomes as one `FinalChecksCompleted`
+//! batch so `@coordinator` sees every failure at once with no post-send snapshot race.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -10,10 +9,12 @@ use std::sync::Arc;
 
 use swarm_checks::{CheckContext, verify_spec_integrity};
 
-use swarm_core::gates::{ProofKind, has_approved_gate_override, latest_proof_passed};
+use swarm_core::gates::{
+    ProofKind, gate_for, has_approved_gate_override, latest_proof_passed, latest_proof_satisfied,
+};
 use swarm_core::ids::{CommitSha, TreeOid};
 use swarm_core::ports::{CheckOutcome, CheckStatus};
-use swarm_core::scheduler::{RunSnapshot, SchedulerEvent};
+use swarm_core::scheduler::{FinalCheckOutcome, RunSnapshot, SchedulerEvent};
 use swarm_core::spec::{SpecRecord, SpecState};
 use swarm_git::tree::hash_spec_files;
 
@@ -22,10 +23,48 @@ use crate::error::EngineError;
 use crate::merge::locked_spec_paths;
 use crate::time::now_utc;
 
-fn check_satisfied(snap: &RunSnapshot, tree: &TreeOid, kind: &ProofKind, gate_code: &str) -> bool {
-    latest_proof_passed(&snap.proofs, |p| {
-        p.kind == *kind && p.code_tree_oid == *tree
-    }) || has_approved_gate_override(&snap.decisions, &snap.run_id, tree, gate_code)
+fn check_satisfied(snap: &RunSnapshot, tree: &TreeOid, kind: &ProofKind) -> bool {
+    let passed = if *kind == ProofKind::FullCheck && snap.baseline.is_proceeded() {
+        latest_proof_satisfied(&snap.proofs, |p| {
+            p.kind == *kind && p.code_tree_oid == *tree
+        })
+    } else {
+        latest_proof_passed(&snap.proofs, |p| {
+            p.kind == *kind && p.code_tree_oid == *tree
+        })
+    };
+    passed
+        || gate_for(kind).is_some_and(|gate| {
+            has_approved_gate_override(&snap.decisions, &snap.run_id, tree, gate)
+        })
+}
+
+/// `RunBaselineCheck`: runs the repo's full check on the untouched base commit (reusing the
+/// tree-keyed check cache) before any agent turn is spent.
+pub(crate) async fn run_baseline(
+    ctx: &Arc<RunCtx>,
+    head: &CommitSha,
+    tree: &TreeOid,
+) -> Result<(), EngineError> {
+    let worktree = ctx.workspaces.run_root_path().to_path_buf();
+    let check = ctx.check_ctx(&worktree, head).await?;
+    if &check.code_tree_oid != tree {
+        tracing::debug!(run = %ctx.run_id, "run-root moved before baseline check");
+        return Ok(());
+    }
+    let outcome = ctx.checks.run_full_check(&check).await?;
+    ctx.send(SchedulerEvent::BaselineChecked {
+        commit_sha: outcome.commit_sha,
+        code_tree_oid: outcome.code_tree_oid,
+        actor: hub_actor()?,
+        status: outcome.status,
+        summary: outcome.summary,
+        output: outcome.output_excerpt,
+        duration_ms: outcome.duration_ms,
+        env_keys: outcome.env_keys,
+        timestamp_utc: now_utc(),
+    });
+    Ok(())
 }
 
 pub(crate) async fn run(
@@ -47,24 +86,17 @@ pub(crate) async fn run(
         .filter(|id| !required_project_checks.contains(id))
         .collect();
     if !added.is_empty() {
-        // Applied before any result below (same channel), so completion waits for them.
+        // Applied before the batch below (same channel), so completion waits for them.
         ctx.send(SchedulerEvent::RequiredChecksUpdated {
             check_ids: added.clone(),
         });
     }
-    if !check_satisfied(
-        &ctx.snap(),
-        tree,
-        &ProofKind::FullCheck,
-        "full_check_on_head",
-    ) && !report(ctx, ctx.checks.run_full_check(&check).await?)?
-    {
-        return Ok(());
-    }
     let snap = ctx.snap();
-    if snap.rigour.requires_spec()
-        && !check_satisfied(&snap, tree, &ProofKind::SpecTests, "locked_spec_tests")
-    {
+    let mut results = Vec::new();
+    if !check_satisfied(&snap, tree, &ProofKind::FullCheck) {
+        results.push(into_result(ctx.checks.run_full_check(&check).await?)?);
+    }
+    if snap.rigour.requires_spec() && !check_satisfied(&snap, tree, &ProofKind::SpecTests) {
         let specs: Vec<SpecRecord> = snap
             .specs
             .iter()
@@ -79,23 +111,17 @@ pub(crate) async fn run(
                 .map(|(path, oid)| (path, String::from(oid)))
                 .collect();
         let outcome = spec_tests(ctx, &check, &worktree, &specs, &hashes).await?;
-        if !report(ctx, outcome)? {
-            return Ok(());
-        }
+        results.push(into_result(outcome)?);
     }
     for id in required_project_checks.iter().chain(&added) {
-        if check_satisfied(
-            &ctx.snap(),
-            tree,
-            &ProofKind::ProjectCheck(id.clone()),
-            "required_project_checks",
-        ) {
+        if check_satisfied(&snap, tree, &ProofKind::ProjectCheck(id.clone())) {
             continue;
         }
-        if !report(ctx, ctx.checks.run_project_check(&check, id).await?)? {
-            return Ok(());
-        }
+        results.push(into_result(
+            ctx.checks.run_project_check(&check, id).await?,
+        )?);
     }
+    ctx.send(SchedulerEvent::FinalChecksCompleted { results });
     Ok(())
 }
 
@@ -147,11 +173,7 @@ async fn spec_tests(
             .checks
             .run_spec_tests(check, group, hashes, cmd, min_tests)
             .await?;
-        let passed = outcome.status == CheckStatus::Passed;
         outcomes.push(outcome);
-        if !passed {
-            break;
-        }
     }
     Ok(combine_outcomes(check, outcomes))
 }
@@ -164,6 +186,10 @@ fn combine_outcomes(check: &CheckContext, mut outcomes: Vec<CheckOutcome>) -> Ch
     {
         return only;
     }
+    let env_keys = outcomes
+        .first()
+        .map(|o| o.env_keys.clone())
+        .unwrap_or_default();
     let mut out = CheckOutcome {
         kind: ProofKind::SpecTests,
         commit_sha: check.commit_sha.clone(),
@@ -172,6 +198,7 @@ fn combine_outcomes(check: &CheckContext, mut outcomes: Vec<CheckOutcome>) -> Ch
         summary: String::new(),
         output_excerpt: None,
         duration_ms: 0,
+        env_keys,
         artifact_commit: None,
     };
     let (mut summaries, mut excerpts) = (Vec::new(), Vec::new());
@@ -186,10 +213,8 @@ fn combine_outcomes(check: &CheckContext, mut outcomes: Vec<CheckOutcome>) -> Ch
     out
 }
 
-/// Reports one check's result; whether it passed.
-fn report(ctx: &RunCtx, outcome: CheckOutcome) -> Result<bool, EngineError> {
-    let passed = outcome.status == CheckStatus::Passed;
-    ctx.send(SchedulerEvent::FinalCheckCompleted {
+fn into_result(outcome: CheckOutcome) -> Result<FinalCheckOutcome, EngineError> {
+    Ok(FinalCheckOutcome {
         kind: outcome.kind,
         commit_sha: outcome.commit_sha,
         new_run_root_head: outcome.artifact_commit,
@@ -199,7 +224,7 @@ fn report(ctx: &RunCtx, outcome: CheckOutcome) -> Result<bool, EngineError> {
         summary: outcome.summary,
         output: outcome.output_excerpt,
         duration_ms: outcome.duration_ms,
+        env_keys: outcome.env_keys,
         timestamp_utc: now_utc(),
-    });
-    Ok(passed)
+    })
 }

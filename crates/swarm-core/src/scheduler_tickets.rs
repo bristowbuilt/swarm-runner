@@ -244,6 +244,8 @@ pub(crate) fn handle_fast_check_completed(
         summary: payload.summary.clone(),
         output: payload.output.clone(),
         duration_ms: payload.duration_ms,
+        env_keys: payload.env_keys,
+        inherited_from_baseline: false,
         created_at_utc: payload.timestamp_utc,
     });
     let ticket = find_ticket_mut(&mut snapshot.tickets, &payload.ticket_id)?;
@@ -324,6 +326,8 @@ pub(crate) fn handle_diff_signoff(
         summary: payload.summary,
         output: None,
         duration_ms: 0,
+        env_keys: Vec::new(),
+        inherited_from_baseline: false,
         created_at_utc: payload.timestamp_utc,
     });
     let ticket = find_ticket_mut(&mut snapshot.tickets, &payload.ticket_id)?;

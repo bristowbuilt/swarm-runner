@@ -96,10 +96,7 @@ pub(crate) async fn land(
     let check = ctx
         .check_ctx(speculative.worktree_path(), speculative.candidate_head())
         .await?;
-    let outcome = ctx
-        .checks
-        .run_fast_check(&check, Some(&ctx.base_sha))
-        .await?;
+    let outcome = ctx.checks.run_fast_check(&check).await?;
     let proof = proof_record(&outcome, ticket.cloned())?;
     if outcome.status != CheckStatus::Passed {
         speculative.abort().await?;

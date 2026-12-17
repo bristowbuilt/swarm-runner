@@ -104,6 +104,7 @@ impl FormalCheck {
         };
         let meta = ScratchDir::writable("tlc")?;
         let sandbox = meta.grant(&ctx.sandbox);
+        let env = ctx.env_for(&BTreeMap::new());
         let (mut status, mut lines, mut logs, mut ms) = (CheckStatus::Passed, vec![], vec![], 0u64);
         for (tla, cfg) in &specs {
             let mut args = lead.clone();
@@ -117,15 +118,7 @@ impl FormalCheck {
             args.push(tla.to_string_lossy().into_owned());
             let cwd = tla.parent().unwrap_or(&ctx.worktree_path);
             let program = program.to_string_lossy();
-            let res = run_process(
-                &program,
-                &args,
-                cwd,
-                &BTreeMap::new(),
-                &sandbox,
-                ctx.timeout,
-            )
-            .await;
+            let res = run_process(&program, &args, cwd, &env, &sandbox, ctx.timeout).await;
             let one = command_status(&res.exit);
             let name = tla
                 .strip_prefix(&ctx.worktree_path)
@@ -138,12 +131,16 @@ impl FormalCheck {
             }
             ms = ms.saturating_add(res.duration_ms);
             status = status.worst(one);
-            if one != CheckStatus::Passed {
-                break;
-            }
         }
         let summary = format!("{ID}: {}", lines.join("; "));
-        Ok(ctx.outcome(kind, status, summary, excerpt(&logs.join("\n")), ms))
+        Ok(ctx.outcome_with_env(
+            kind,
+            status,
+            summary,
+            excerpt(&logs.join("\n")),
+            ms,
+            swarm_sandbox::env_var_names(&env),
+        ))
     }
 }
 

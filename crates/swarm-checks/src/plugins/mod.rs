@@ -42,7 +42,7 @@ pub(crate) async fn run_base_scripts(
         .map(|(label, body)| Script { label, body })
         .collect();
     let args = [ctx.worktree_path.to_string_lossy().into_owned()];
-    let env = swarm_git::cache::sccache_env();
+    let env = ctx.env_for(&std::collections::BTreeMap::new());
     let mut outcome = run_scripts(ctx, kind, &scripts, &args, &env).await?;
     outcome.summary = format!("{id}: {}", outcome.summary);
     Ok(outcome)

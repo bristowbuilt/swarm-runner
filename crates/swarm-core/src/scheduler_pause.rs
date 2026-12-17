@@ -4,6 +4,7 @@
 
 use std::fmt::Write as _;
 
+use crate::baseline::{BASELINE_PROCEED_CHOICE, BASELINE_RED_GATE_ID, BASELINE_RERUN_CHOICE};
 use crate::error::CoreError;
 use crate::gates::{DecisionCard, DecisionKind, DecisionStatus, ProofKind, gate_for};
 use crate::ids::MemberName;
@@ -84,9 +85,65 @@ pub(crate) fn check_environment_fault(
     rerun: SchedulerAction,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     let step = format!("proof-{}", snapshot.proofs.len());
+    check_environment_fault_step(snapshot, &step, check_id, summary, output, rerun)
+}
+
+/// Same as [`check_environment_fault`] for an explicit proof step id (used when a batch
+/// records multiple proofs before routing faults).
+pub(crate) fn check_environment_fault_step(
+    snapshot: &mut RunSnapshot,
+    step: &str,
+    check_id: &str,
+    summary: &str,
+    output: Option<&str>,
+    rerun: SchedulerAction,
+) -> Result<Vec<SchedulerAction>, CoreError> {
     let title = format!("Check `{check_id}` could not run on this machine ({step})");
     let detail = check_failure_detail(summary, output);
-    environment_fault(snapshot, title, &step, &detail, rerun)
+    environment_fault(snapshot, title, step, &detail, rerun)
+}
+
+/// The untouched base commit failed its full check before any agent turn ran (either a
+/// script exited non-zero because a host tool is missing, or the repo is already red on base).
+/// Opens one owner card quoting the real output: fix and re-run baseline, proceed with these
+/// baseline failures recorded as known, or cancel.
+pub(crate) fn open_baseline_red_card(
+    snapshot: &mut RunSnapshot,
+    step: &str,
+    summary: &str,
+    output: Option<&str>,
+    rerun: SchedulerAction,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    let title = format!("Baseline check `full_check` failed on the untouched base commit ({step})");
+    let detail = check_failure_detail(summary, output);
+    let body = format!(
+        "The repository's full check failed on the untouched base commit before any agent turn \
+         (step {step}). This is not a fault of any change: either a required host tool is missing \
+         or the base commit is already red. Fix the cause and approve (`{BASELINE_RERUN_CHOICE}`) \
+         to re-run the baseline, approve with choice `{BASELINE_PROCEED_CHOICE}` to record these \
+         baseline failures as known and start the run, or cancel. The full record: `swarm-runner \
+         steps <run> {step}`.\n\n--- output ---\n{detail}"
+    );
+    let actions = open_pause_decision(
+        snapshot,
+        DecisionKind::EnvironmentFault,
+        PauseReason::EnvironmentFault,
+        Some(BASELINE_RED_GATE_ID.to_owned()),
+        title,
+        body,
+    )?;
+    if let Some(card) = snapshot.decisions.last_mut() {
+        card.options = vec![
+            BASELINE_RERUN_CHOICE.to_owned(),
+            BASELINE_PROCEED_CHOICE.to_owned(),
+            "Cancel Run".to_owned(),
+        ];
+        card.reruns.push(StepRerun {
+            step: step.to_owned(),
+            action: rerun,
+        });
+    }
+    Ok(actions)
 }
 
 /// A turn that ended without a reply: its step joins the environment-fault card, and

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::baseline::{BaselineFailure, BaselineState};
 use crate::council::CouncilRound;
 use crate::error::CoreError;
 use crate::gates::{DecisionCard, DecisionKind, GateInput, ProofRecord};
@@ -131,6 +132,12 @@ pub struct RunSnapshot {
     /// what it leads to waits here (durably) until the pause lifts.
     #[serde(default)]
     pub held: Vec<SchedulerAction>,
+    /// Mandatory baseline check state on the untouched base commit before any agent turn runs.
+    #[serde(default)]
+    pub baseline: BaselineState,
+    /// Pre-split tickets (for `Rigour::Tweak`) held until the baseline check clears.
+    #[serde(default)]
+    pub pre_split_tickets: Option<Vec<Ticket>>,
 }
 
 impl RunSnapshot {
@@ -182,6 +189,8 @@ impl RunSnapshot {
             next_decision_seq: 1,
             next_council_seq: 1,
             held: Vec::new(),
+            baseline: BaselineState::Pending,
+            pre_split_tickets: None,
         })
     }
 
@@ -258,6 +267,12 @@ impl RunSnapshot {
                 _ => None,
             };
         }
+    }
+
+    /// Known baseline failures acknowledged by the owner (empty unless the owner chose to
+    /// proceed past a red base commit). Exposed for coordinator and blind-judge briefs.
+    pub fn known_baseline_failures(&self) -> &[BaselineFailure] {
+        self.baseline.known_failures()
     }
 
     /// The project checks this run must pass: the required set plus `formal` when the

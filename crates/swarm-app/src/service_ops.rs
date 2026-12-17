@@ -370,12 +370,26 @@ impl AppService {
         Ok(report)
     }
 
-    /// git, agent CLI and sandbox health, plus the jigs `repo_id` would run with.
-    pub async fn doctor(&self, repo_id: Option<&RepoId>) -> Result<DoctorResponse, AppError> {
+    /// git, agent CLI and sandbox health, declared `PATH`, plus the jigs and optional baseline
+    /// check `repo_id` would run with.
+    pub async fn doctor(
+        &self,
+        repo_id: Option<&RepoId>,
+        run_baseline: bool,
+    ) -> Result<DoctorResponse, AppError> {
+        if run_baseline && repo_id.is_none() {
+            return Err(AppError::InvalidInput(
+                "doctor --baseline requires --repo".to_owned(),
+            ));
+        }
         let report = self.engine.doctor().await?;
         let repo_jigs = match repo_id {
             Some(id) => Some(self.repo_jigs(id).await?),
             None => None,
+        };
+        let baseline = match (repo_id, run_baseline) {
+            (Some(id), true) => Some(Box::new(self.doctor_baseline(id).await?)),
+            _ => None,
         };
         let sandbox_backend = match swarm_sandbox::detect_backend() {
             ResolvedSandboxBackend::MacOsSeatbelt => "macos_seatbelt",
@@ -389,7 +403,9 @@ impl AppService {
             hub_home: report.hub_home.to_string_lossy().into_owned(),
             live_runs: report.live_runs,
             sandbox_backend: sandbox_backend.to_owned(),
+            declared_path: self.declared_path(),
             repo_jigs,
+            baseline,
         })
     }
 

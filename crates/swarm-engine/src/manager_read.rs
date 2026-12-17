@@ -1,6 +1,9 @@
 //! The read side of the engine control surface: snapshots, runs, decisions and the per-run
 //! records (members, board, usage, events, council rounds), live or from `run.db` on disk.
 
+use std::sync::Arc;
+
+use swarm_checks::{BuildJobLimiter, CheckCache};
 use swarm_core::council::CouncilRound;
 use swarm_core::gates::ProofRecord;
 use swarm_core::ids::{RepoId, RunId};
@@ -24,6 +27,16 @@ impl EngineManager {
 
     pub fn options(&self) -> &EngineOptions {
         &self.shared.opts
+    }
+
+    /// Host-wide check cache shared across runs and `doctor --baseline`.
+    pub fn check_cache(&self) -> Arc<CheckCache> {
+        Arc::clone(&self.shared.check_cache)
+    }
+
+    /// Host-wide build-job limiter shared across runs and `doctor --baseline`.
+    pub fn build_jobs(&self) -> BuildJobLimiter {
+        self.shared.build_jobs.clone()
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<DomainEvent> {

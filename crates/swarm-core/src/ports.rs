@@ -10,9 +10,9 @@ use crate::ticket::TicketState;
 use crate::types::{MemberRecord, Rigour, RoleId, SandboxPolicy, UsageMetrics, VerifierLens};
 
 pub use crate::config::{
-    BudgetConfigLayer, ChecksConfig, ChecksConfigLayer, ConfigLayer, EffectiveConfig,
-    ModelsConfigLayer, PlanningConfig, PlanningConfigLayer, ProjectConfigLayer, RatchetConfig,
-    RatchetConfigLayer, RoleModelOverride, SandboxConfigLayer, merge_config_layers,
+    BudgetConfigLayer, ChecksConfig, ChecksConfigLayer, ConfigLayer, EffectiveConfig, EnvConfig,
+    EnvConfigLayer, ModelsConfigLayer, PlanningConfig, PlanningConfigLayer, ProjectConfigLayer,
+    RatchetConfig, RatchetConfigLayer, RoleModelOverride, SandboxConfigLayer, merge_config_layers,
     validate_cost_cap,
 };
 
@@ -153,6 +153,9 @@ pub struct CheckOutcome {
     pub summary: String,
     pub output_excerpt: Option<String>,
     pub duration_ms: u64,
+    /// Variable names (never values) present in the check's declared environment.
+    #[serde(default)]
+    pub env_keys: Vec<String>,
     /// Commit a `ProjectCheck` produced by committing artifacts excluded from
     /// `code_tree_oid` (e.g. `.swarm/formal/**`); `None` when the check committed nothing.
     pub artifact_commit: Option<CommitSha>,
@@ -176,6 +179,8 @@ impl CheckOutcome {
             summary: self.summary,
             output: self.output_excerpt,
             duration_ms: self.duration_ms,
+            env_keys: self.env_keys,
+            inherited_from_baseline: false,
             created_at_utc: timestamp_utc,
         }
     }
@@ -345,6 +350,8 @@ pub enum AppQuery {
     },
     Doctor {
         repo_id: Option<RepoId>,
+        #[serde(default)]
+        baseline: bool,
     },
     /// A run's steps (check runs and agent turns), or one step's full record.
     InspectSteps {

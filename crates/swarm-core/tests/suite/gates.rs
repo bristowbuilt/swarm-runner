@@ -155,6 +155,8 @@ fn proof(
         summary: "proof".to_owned(),
         output: None,
         duration_ms: 0,
+        env_keys: Vec::new(),
+        inherited_from_baseline: false,
         created_at_utc: TS.to_owned(),
     })
 }

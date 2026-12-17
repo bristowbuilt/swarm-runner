@@ -11,7 +11,9 @@ use swarm_core::gates::ProofKind;
 use swarm_core::ports::{CheckOutcome, CheckStatus, tail};
 use swarm_core::types::SandboxPolicy;
 use swarm_sandbox::platform::{create_private_dir, create_runtime_scratch_dir};
-use swarm_sandbox::{ManagedChild, SandboxError, TempProfileGuard, build_sandboxed_command};
+use swarm_sandbox::{
+    ManagedChild, SandboxError, TempProfileGuard, build_sandboxed_command_with_env, env_var_names,
+};
 use tokio::io::AsyncReadExt as _;
 
 use crate::error::CheckError;
@@ -84,7 +86,7 @@ fn spawn(
     env: &BTreeMap<String, String>,
     sandbox: &SandboxPolicy,
 ) -> Result<ExecChild, SandboxError> {
-    let prepared = build_sandboxed_command(sandbox, program, args, cwd, env)?;
+    let prepared = build_sandboxed_command_with_env(sandbox, program, args, cwd, env)?;
     let mut cmd = prepared.command;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -184,15 +186,29 @@ pub(crate) fn excerpt(output: &str) -> Option<String> {
 }
 
 /// The output a check keeps from its `(passed, output)` parts: the failing ones' when any
-/// failed, else everything.
+/// failed (each getting a fair share of [`EXCERPT_BYTES`] so every failure stays visible),
+/// else everything.
 pub(crate) fn kept_output(parts: &[(bool, String)]) -> Option<String> {
     let any_failed = parts.iter().any(|(passed, _)| !passed);
     let shown: Vec<&str> = parts
         .iter()
         .filter(|(passed, _)| !(any_failed && *passed))
-        .map(|(_, text)| text.as_str())
+        .map(|(_, text)| text.trim())
+        .filter(|text| !text.is_empty())
         .collect();
-    excerpt(&shown.join("\n"))
+    if shown.is_empty() {
+        return None;
+    }
+    if shown.len() == 1 {
+        return excerpt(shown[0]);
+    }
+    let total_len: usize = shown.iter().map(|s| s.len() + 1).sum();
+    if total_len <= EXCERPT_BYTES {
+        return excerpt(&shown.join("\n"));
+    }
+    let share = (EXCERPT_BYTES / shown.len()).max(256);
+    let clipped: Vec<&str> = shown.into_iter().map(|s| tail(s, share)).collect();
+    excerpt(&clipped.join("\n"))
 }
 
 /// Jig/script exit-code contract: `0` pass, `2` missing tool, any other code fails; the rest
@@ -238,8 +254,8 @@ pub(crate) struct Script<'a> {
     pub(crate) body: &'a [u8],
 }
 
-/// Materializes each script into a private scratch dir and runs it in `ctx.worktree_path` with
-/// `args`, stopping at the first that does not pass. Statuses aggregate with
+/// Materializes each script into a private scratch dir and runs every one in
+/// `ctx.worktree_path` with `args`, reporting every failure. Statuses aggregate with
 /// [`CheckStatus::worst`].
 pub(crate) async fn run_scripts(
     ctx: &CheckContext,
@@ -260,13 +276,17 @@ pub(crate) async fn run_scripts(
         let shown = format!("== {} ==\n{}", script.label, res.output.trim());
         parts.push((one == CheckStatus::Passed, shown));
         status = status.worst(one);
-        if one != CheckStatus::Passed {
-            break;
-        }
     }
     let summary = lines.join("; ");
     let output = kept_output(&parts);
-    Ok(ctx.outcome(kind, status, summary, output, duration_ms))
+    Ok(ctx.outcome_with_env(
+        kind,
+        status,
+        summary,
+        output,
+        duration_ms,
+        env_var_names(env),
+    ))
 }
 
 async fn run_script(

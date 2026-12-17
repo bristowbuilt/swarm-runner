@@ -88,10 +88,16 @@ impl EngineManager {
             Err(err) => return Err(err.into()),
         }
         let hub = HubStore::open(opts.hub_home.join("hub.db")).await?;
+        let run_envs = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let driver: Arc<dyn DriverExecutor> = Arc::new(crate::env_driver::EnvInjectingDriver::new(
+            driver,
+            Arc::clone(&run_envs),
+        ));
         let shared = Arc::new(Shared {
             hub,
             opts,
             driver,
+            run_envs,
             project_checks: Arc::new(project_checks),
             build_jobs: BuildJobLimiter::new(default_max_build_jobs())?,
             check_cache: Arc::new(CheckCache::new()),

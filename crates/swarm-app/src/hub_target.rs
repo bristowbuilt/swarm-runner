@@ -74,7 +74,7 @@ forward! {
     fn stop_pr_babysitter(id: &str) -> PrBabysitterRecord;
     fn restart_pr_babysitter(id: &str) -> PrBabysitterRecord;
     fn gc(req: GcRequest) -> GcReport;
-    fn doctor(repo_id: Option<&RepoId>) -> DoctorResponse;
+    fn doctor(repo_id: Option<&RepoId>, baseline: bool) -> DoctorResponse;
 }
 
 impl HubMcpTarget {

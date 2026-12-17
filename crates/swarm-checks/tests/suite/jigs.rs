@@ -145,8 +145,8 @@ async fn exit_codes_map_to_statuses() -> TestResult {
         (&["fail"][..], CheckStatus::Failed),
         (&["tool"][..], CheckStatus::MissingTool),
         (&["tool", "pass"][..], CheckStatus::MissingTool),
-        // Stops at the first failure: `tool` never runs, and failure outranks it anyway.
-        (&["pass", "fail", "tool"][..], CheckStatus::Failed),
+        // Runs every jig and reports all failures; MissingTool outranks Failed.
+        (&["pass", "fail", "tool"][..], CheckStatus::MissingTool),
     ];
     for (ids, want) in cases {
         let outcome = run(&repo, &base, ids, JigMode::Full, t).await?;
@@ -154,8 +154,16 @@ async fn exit_codes_map_to_statuses() -> TestResult {
         assert_eq!(outcome.kind, ProofKind::FullCheck);
     }
     let failed = run(&repo, &base, &["pass", "fail", "tool"], JigMode::Full, t).await?;
-    assert!(!failed.summary.contains("tool:"), "{}", failed.summary);
-    assert!(failed.output_excerpt.is_some_and(|o| o.contains("boom")));
+    assert!(failed.summary.contains("fail:"), "{}", failed.summary);
+    assert!(failed.summary.contains("tool:"), "{}", failed.summary);
+    assert!(
+        failed
+            .output_excerpt
+            .as_deref()
+            .is_some_and(|o| o.contains("boom") && o.contains("missing: frob")),
+        "{:?}",
+        failed.output_excerpt
+    );
     let empty = JigRegistry::default();
     let ctx = repo.ctx(&base, &base).await?;
     let none = empty
