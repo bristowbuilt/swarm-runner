@@ -156,15 +156,33 @@ fn session_stores(driver: DriverKind) -> &'static [&'static str] {
     }
 }
 
+/// Lock dirs pi (>= 1.8) `mkdir`s beside its config files even to read them (`auth.json` for
+/// credentials, `trust.json` at startup): without them every pi turn dies with EPERM. Never
+/// created up front, since an existing lock dir reads as held.
+// ponytail: bwrap binds only existing dirs, so Linux pi turns still lack these; bind ~/.pi/agent
+// read-write minus auth.json if that bites.
+const PI_LOCK_DIRS: [&str; 4] = [
+    ".pi/agent/auth.json.lock",
+    ".pi/agent/trust.json.lock",
+    ".pi/agent/settings.json.lock",
+    ".pi/agent/models-store.json.lock",
+];
+
 /// The request's sandbox policy plus agent session stores: a blind turn is denied every agent's
 /// transcripts; any other turn may write its own driver's session and log dirs, even when
-/// read-only (created up front under `Enforced`, since bwrap binds only existing dirs).
+/// read-only (created up front under `Enforced`, since bwrap binds only existing dirs). Pi turns,
+/// blind or not, may also write pi's config lock dirs.
 pub fn turn_policy(req: &TurnRequest) -> SandboxPolicy {
     let mut policy = req.sandbox.clone();
     let Some(home) = user_home_dir() else {
         return policy;
     };
     let path = |rel: &str| home.join(rel).to_str().map(str::to_owned);
+    if req.driver == DriverKind::PiRpc {
+        policy
+            .writable_session_dirs
+            .extend(PI_LOCK_DIRS.iter().filter_map(|rel| path(rel)));
+    }
     if req.blinded {
         let denied = TRANSCRIPT_STORES.iter().filter_map(|rel| path(rel));
         policy.denied_read_paths.extend(denied);

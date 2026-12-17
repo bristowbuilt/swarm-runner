@@ -102,6 +102,40 @@ fn blind_turns_cannot_read_transcripts_and_others_may_write_their_own() -> R {
 }
 
 #[test]
+fn pi_turns_blind_or_not_may_write_pis_config_lock_dirs_only() -> R {
+    let Some(home) = swarm_sandbox::platform::user_home_dir() else {
+        return Ok(());
+    };
+    let scene = Scene::new()?;
+    let home = |rel: &str| home.join(rel).to_string_lossy().into_owned();
+    let mut req = scene.request(DriverKind::PiRpc, "pi", PROMPT)?;
+    req.blinded = true;
+    let blind = turn_policy(&req);
+    assert!(
+        blind
+            .writable_session_dirs
+            .contains(&home(".pi/agent/auth.json.lock"))
+    );
+    assert!(
+        blind
+            .writable_session_dirs
+            .contains(&home(".pi/agent/trust.json.lock"))
+    );
+    assert!(
+        !blind
+            .writable_session_dirs
+            .contains(&home(".pi/agent/sessions"))
+    );
+    assert!(!blind.writable_session_dirs.contains(&home(".pi/agent")));
+    assert!(
+        blind
+            .denied_read_paths
+            .contains(&home(".pi/agent/sessions"))
+    );
+    Ok(())
+}
+
+#[test]
 fn acp_turns_write_their_session_stores_and_blind_turns_read_none() -> R {
     let Some(home) = swarm_sandbox::platform::user_home_dir() else {
         return Ok(());
