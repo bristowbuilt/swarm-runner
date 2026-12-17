@@ -3,7 +3,8 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use swarm_core::types::{Rigour, SandboxMode};
+use swarm_core::ports::DriverKind;
+use swarm_core::types::{Rigour, RoleId, SandboxMode};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -72,6 +73,66 @@ impl From<SandboxModeArg> for SandboxMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RoleArg {
+    Coordinator,
+    SpecAuthor,
+    Builder,
+    Verifier,
+}
+
+impl From<RoleArg> for RoleId {
+    fn from(role: RoleArg) -> Self {
+        match role {
+            RoleArg::Coordinator => Self::Coordinator,
+            RoleArg::SpecAuthor => Self::SpecAuthor,
+            RoleArg::Builder => Self::Builder,
+            RoleArg::Verifier => Self::Verifier,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DriverArg {
+    ClaudeCli,
+    CodexCli,
+    PiRpc,
+    Acp,
+}
+
+impl From<DriverArg> for DriverKind {
+    fn from(driver: DriverArg) -> Self {
+        match driver {
+            DriverArg::ClaudeCli => Self::ClaudeCli,
+            DriverArg::CodexCli => Self::CodexCli,
+            DriverArg::PiRpc => Self::PiRpc,
+            DriverArg::Acp => Self::Acp,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ReassignArgs {
+    pub run: String,
+    /// Reassign a whole role (mutually exclusive with `--member`).
+    #[arg(long, value_enum, conflicts_with = "member")]
+    pub role: Option<RoleArg>,
+    /// Reassign one named member, e.g. `judge-1-1` (mutually exclusive with `--role`).
+    #[arg(long, conflicts_with = "role")]
+    pub member: Option<String>,
+    #[arg(long)]
+    pub provider: String,
+    #[arg(long)]
+    pub model: String,
+    #[arg(long, value_enum)]
+    pub driver: Option<DriverArg>,
+    /// Owner-only override of cross-family separation rules (recorded in council facts).
+    #[arg(long)]
+    pub override_family_rule: bool,
+    #[arg(long)]
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Args)]
 pub struct RunArgs {
     /// Repo path (registered on first use) or repo id.
@@ -119,6 +180,14 @@ pub enum Command {
         /// Step id from the listing, e.g. `proof-3` or `turn-7`.
         step: Option<String>,
     },
+    /// Re-run a recorded step (`proof-N` or `turn-N`) of an active or owner-paused run.
+    Rerun {
+        run: String,
+        /// Step id from `steps`, e.g. `proof-3` or `turn-7`.
+        step: String,
+    },
+    /// Reassign a role or named member's model for the rest of the run.
+    Reassign(ReassignArgs),
     Pause {
         run: String,
     },
@@ -219,6 +288,27 @@ pub enum DecisionsCommand {
         /// Budget pauses: the raised per-member turn cap.
         #[arg(long)]
         max_turns: Option<u32>,
+        /// Environment-fault turn cards: new model provider (reassign & re-run).
+        #[arg(long)]
+        provider: Option<String>,
+        /// Environment-fault turn cards: new model name (reassign & re-run).
+        #[arg(long)]
+        model: Option<String>,
+        /// Environment-fault turn cards: optional driver for the new model.
+        #[arg(long, value_enum)]
+        driver: Option<DriverArg>,
+        /// Environment-fault turn cards: optional explicit role target.
+        #[arg(long, value_enum, conflicts_with = "target_member")]
+        target_role: Option<RoleArg>,
+        /// Environment-fault turn cards: optional explicit member target.
+        #[arg(long, conflicts_with = "target_role")]
+        target_member: Option<String>,
+        /// Owner-only override of cross-family rules when reassigning from a card.
+        #[arg(long)]
+        override_family_rule: bool,
+        /// Environment-fault blind-judge cards: explicit judge to drop.
+        #[arg(long)]
+        drop_judge: Option<String>,
     },
     Reject {
         run: String,

@@ -3,6 +3,9 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::controls::{
+    ModelReassignment, ModelReassignmentInput, ModelTarget, ReducedCouncilRecord,
+};
 use crate::gates::{DecisionKind, DecisionStatus, ProofKind, ProofRecord};
 use crate::ids::{CommitSha, DecisionCardId, MemberName, RepoId, RunId, TicketId, TreeOid};
 use crate::scheduler_types::RunState;
@@ -317,6 +320,26 @@ pub enum AppCommand {
         note: Option<String>,
         new_max_cost_usd: Option<f64>,
         new_max_turns_per_worker: Option<u32>,
+        #[serde(default)]
+        reassign: Option<ModelReassignmentInput>,
+        #[serde(default)]
+        drop_judge: Option<MemberName>,
+    },
+    RerunStep {
+        run_id: RunId,
+        step_id: String,
+    },
+    ReassignModel {
+        run_id: RunId,
+        target: ModelTarget,
+        #[serde(default)]
+        driver: Option<DriverKind>,
+        provider: String,
+        model: String,
+        #[serde(default)]
+        override_family_rule: bool,
+        #[serde(default)]
+        reason: Option<String>,
     },
     ApplyRun {
         run_id: RunId,
@@ -403,5 +426,18 @@ pub enum DomainEvent {
     RunError {
         run_id: RunId,
         error: String,
+    },
+    StepRerunRequested {
+        run_id: RunId,
+        step_id: String,
+        actor: String,
+    },
+    ModelReassigned {
+        run_id: RunId,
+        reassignment: ModelReassignment,
+    },
+    CouncilReduced {
+        run_id: RunId,
+        record: ReducedCouncilRecord,
     },
 }

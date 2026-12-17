@@ -7,12 +7,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use swarm_checks::{BuildJobLimiter, CheckCache, ProjectCheckRegistry, default_max_build_jobs};
+use swarm_core::controls::ModelReassignmentInput;
 use swarm_core::gates::DecisionStatus;
 use swarm_core::ids::{DecisionCardId, MemberName, RepoId, RunId, TicketId};
-use swarm_core::ports::DomainEvent;
-use swarm_core::scheduler::{RunState, SchedulerEvent, WorkflowScheduler};
+use swarm_core::scheduler::{RunState, SchedulerEvent};
 use swarm_drivers::DriverExecutor;
-use swarm_drivers::providers::ProviderHealth;
 use swarm_git::{
     ApplyOutcome, GcReport, apply_run_branch, prune_workspaces, repo_id_from_path, scan_workspaces,
 };
@@ -41,17 +40,10 @@ pub struct DecisionResolution {
     pub new_max_cost_usd: Option<f64>,
     /// Budget pauses only: the raised per-member turn cap.
     pub new_max_turns_per_worker: Option<u32>,
-}
-
-/// Host health as `swarm doctor` reports it.
-#[derive(Debug, Clone)]
-pub struct DoctorReport {
-    pub git_version: Option<String>,
-    /// git >= 2.38 (needed for the speculative merge train).
-    pub git_ok: bool,
-    pub providers: Vec<ProviderHealth>,
-    pub hub_home: PathBuf,
-    pub live_runs: usize,
+    /// Environment-fault turn cards: reassign model and re-run in one resolution.
+    pub reassign: Option<ModelReassignmentInput>,
+    /// Environment-fault blind-judge cards: explicit judge to drop.
+    pub drop_judge: Option<MemberName>,
 }
 
 /// Owns every live run of one Hub home (exclusively: see `hub.lock`).
@@ -227,7 +219,11 @@ impl EngineManager {
         Ok(Arc::clone(&runtime.ctx))
     }
 
-    async fn submit(&self, run_id: &RunId, event: SchedulerEvent) -> Result<(), EngineError> {
+    pub(crate) async fn submit(
+        &self,
+        run_id: &RunId,
+        event: SchedulerEvent,
+    ) -> Result<(), EngineError> {
         self.live(run_id).await?.submit(event).await
     }
 
@@ -248,31 +244,15 @@ impl EngineManager {
     }
 
     /// `event` to the live run loop, else applied to the stored snapshot (`run.db` first).
-    async fn advance(&self, run_id: &RunId, event: SchedulerEvent) -> Result<(), EngineError> {
+    pub(crate) async fn advance(
+        &self,
+        run_id: &RunId,
+        event: SchedulerEvent,
+    ) -> Result<(), EngineError> {
         if let Ok(ctx) = self.live(run_id).await {
             return ctx.submit(event).await;
         }
-        let store = self.run_store(run_id).await?;
-        let mut snap = store
-            .load_snapshot()
-            .await?
-            .ok_or_else(|| EngineError::NotFound(format!("snapshot of '{run_id}'")))?;
-        if snap.state.is_terminal() {
-            return Err(EngineError::Conflict(format!(
-                "run '{run_id}' is already {}",
-                snap.state.as_str()
-            )));
-        }
-        WorkflowScheduler::advance(&mut snap, event)?;
-        store.save_snapshot(&snap).await?;
-        crate::sync::reconcile(&self.shared.hub, &snap).await?;
-        let event = DomainEvent::RunStateChanged {
-            run_id: run_id.clone(),
-            state: snap.state,
-        };
-        store.append_event(&event, &now_utc()).await?;
-        let _no_subscribers = self.shared.events.send(event);
-        Ok(())
+        self.advance_stored(run_id, event).await
     }
 
     pub async fn retry_ticket(&self, run_id: &RunId, ticket: &TicketId) -> Result<(), EngineError> {
@@ -330,6 +310,13 @@ impl EngineManager {
         } else {
             DecisionStatus::Rejected
         };
+        let reassignment = match resolution.reassign {
+            Some(input) if resolution.approved => Some(
+                self.prepare_decision_reassignment(run_id, card_id, input)
+                    .await?,
+            ),
+            _ => None,
+        };
         let event = SchedulerEvent::DecisionResolved {
             card_id: card_id.clone(),
             status,
@@ -337,6 +324,8 @@ impl EngineManager {
             note: resolution.note,
             new_max_cost_usd: resolution.new_max_cost_usd,
             new_max_turns_per_worker: resolution.new_max_turns_per_worker,
+            reassignment,
+            drop_judge: resolution.drop_judge,
         };
         self.submit(run_id, event).await
     }
@@ -431,27 +420,6 @@ impl EngineManager {
             .get_run(run_id)
             .await?
             .ok_or_else(|| EngineError::NotFound(format!("run '{run_id}'")))
-    }
-
-    /// git and provider health.
-    pub async fn doctor(&self) -> Result<DoctorReport, EngineError> {
-        let git_version = gitx::git_version_line().await?;
-        let git_ok = git_version
-            .as_deref()
-            .and_then(gitx::parse_git_version)
-            .is_some_and(|v| v >= gitx::MIN_GIT);
-        let providers = tokio::task::spawn_blocking(swarm_drivers::providers::discover_providers)
-            .await
-            .map_err(|e| EngineError::Preflight(format!("provider probe failed: {e}")))?;
-        self.reap().await;
-        let live_runs = self.runs.lock().await.len();
-        Ok(DoctorReport {
-            git_version,
-            git_ok,
-            providers,
-            hub_home: self.shared.opts.hub_home.clone(),
-            live_runs,
-        })
     }
 
     /// Waits until the run is paused or finished and returns that state.

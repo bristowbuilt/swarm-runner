@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 
 use swarm_core::config::{EffectiveConfig, RoleModelOverride};
+use swarm_core::controls::ModelReassignment;
 use swarm_core::ports::DriverKind;
 use swarm_core::types::{ModelFamily, RoleId, VerifierLens, classify_model_family};
 
@@ -49,6 +50,10 @@ pub(crate) struct RouteRequest<'a> {
     pub want_family: Option<&'a ModelFamily>,
     /// Models already failed over from in this turn.
     pub exclude: &'a [ModelChoice],
+    /// Active runtime reassignment for this member or role, if any.
+    pub override_choice: Option<&'a ModelChoice>,
+    /// True when the owner explicitly overrode cross-family rules for `override_choice`.
+    pub override_family_rule: bool,
 }
 
 /// The model a zero-config Hub uses for an installed agent CLI.
@@ -141,6 +146,24 @@ pub(crate) fn route(
     available_drivers: &[DriverKind],
     req: &RouteRequest<'_>,
 ) -> Result<ModelChoice, EngineError> {
+    if let Some(reassigned) = req.override_choice
+        && available_drivers.contains(&reassigned.driver)
+        && driver_allowed(reassigned.driver, req.blinded)
+        && !req.exclude.iter().any(|x| x.same_model(reassigned))
+    {
+        let fits = req.override_family_rule
+            || req.want_family.map_or_else(
+                || {
+                    !(req.role == RoleId::Verifier
+                        && cross_family_lens(req.lens)
+                        && req.avoid_family == Some(&reassigned.family))
+                },
+                |want| want == &reassigned.family,
+            );
+        if fits {
+            return Ok(reassigned.clone());
+        }
+    }
     let preferred = config
         .role_models
         .get(&req.role)
@@ -182,6 +205,120 @@ pub(crate) fn route(
     })
 }
 
+/// Resolves a persisted [`ModelReassignment`] back into a runnable [`ModelChoice`],
+/// inheriting any owner-configured driver `command` argv from `config`.
+pub(crate) fn choice_for_reassignment(
+    config: &EffectiveConfig,
+    available_drivers: &[DriverKind],
+    r: &ModelReassignment,
+) -> ModelChoice {
+    let pool = configured_models(config, available_drivers);
+    let command = pool
+        .iter()
+        .find(|c| c.driver == r.driver && c.provider == r.provider && c.model == r.model)
+        .and_then(|c| c.command.clone())
+        .or_else(|| unique_driver_command(&pool, r.driver));
+    ModelChoice {
+        driver: r.driver,
+        provider: r.provider.clone(),
+        model: r.model.clone(),
+        command,
+        family: r.family.clone(),
+    }
+}
+
+/// Resolves caller-supplied `(driver, provider, model)` into a runnable [`ModelChoice`].
+pub(crate) fn resolve_model_choice(
+    config: &EffectiveConfig,
+    available_drivers: &[DriverKind],
+    driver: Option<DriverKind>,
+    provider: &str,
+    model: &str,
+    blinded: bool,
+) -> Result<ModelChoice, EngineError> {
+    let (provider, model) = (provider.trim(), model.trim());
+    if provider.is_empty() || model.is_empty() {
+        return Err(EngineError::InvalidInput(
+            "provider and model must be non-empty".to_owned(),
+        ));
+    }
+    let pool = configured_models(config, available_drivers);
+    let exact = pool.iter().find(|c| {
+        c.provider == provider && c.model == model && driver.is_none_or(|d| c.driver == d)
+    });
+    let choice = if let Some(found) = exact {
+        found.clone()
+    } else {
+        let driver = match driver {
+            Some(d) => d,
+            None => infer_driver(provider, model, &pool, available_drivers)?,
+        };
+        ModelChoice {
+            driver,
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            command: unique_driver_command(&pool, driver),
+            family: classify_model_family(provider, model),
+        }
+    };
+    if !available_drivers.contains(&choice.driver) {
+        return Err(EngineError::Preflight(format!(
+            "driver {:?} for {}/{} is not available on this host",
+            choice.driver, choice.provider, choice.model
+        )));
+    }
+    if !driver_allowed(choice.driver, blinded) {
+        return Err(EngineError::InvalidInput(format!(
+            "driver {:?} has no shell-free tool mode and cannot serve blind turns",
+            choice.driver
+        )));
+    }
+    Ok(choice)
+}
+
+fn unique_driver_command(pool: &[ModelChoice], driver: DriverKind) -> Option<Vec<String>> {
+    let mut cmds: Vec<&Vec<String>> = pool
+        .iter()
+        .filter(|c| c.driver == driver)
+        .filter_map(|c| c.command.as_ref())
+        .collect();
+    cmds.dedup();
+    (cmds.len() == 1).then(|| cmds[0].clone())
+}
+
+pub(crate) fn infer_driver(
+    provider: &str,
+    model: &str,
+    pool: &[ModelChoice],
+    available: &[DriverKind],
+) -> Result<DriverKind, EngineError> {
+    let mut by_provider: Vec<DriverKind> = pool
+        .iter()
+        .filter(|c| c.provider.eq_ignore_ascii_case(provider))
+        .map(|c| c.driver)
+        .collect();
+    by_provider.dedup();
+    if by_provider.len() == 1 {
+        return Ok(by_provider[0]);
+    }
+    let family = classify_model_family(provider, model);
+    let preferred = match family {
+        ModelFamily::Claude => &[DriverKind::ClaudeCli, DriverKind::PiRpc][..],
+        ModelFamily::OpenAi => &[DriverKind::CodexCli, DriverKind::PiRpc][..],
+        ModelFamily::Gemini => &[DriverKind::Acp, DriverKind::PiRpc][..],
+        ModelFamily::DeepSeek | ModelFamily::Other(_) => &[DriverKind::PiRpc, DriverKind::Acp][..],
+    };
+    if let Some(driver) = preferred.iter().copied().find(|d| available.contains(d)) {
+        return Ok(driver);
+    }
+    if available.len() == 1 {
+        return Ok(available[0]);
+    }
+    Err(EngineError::InvalidInput(format!(
+        "cannot infer driver for '{provider}/{model}'; pass `driver` explicitly"
+    )))
+}
+
 #[cfg(test)]
 mod tests {
     use swarm_core::config::EffectiveConfig;
@@ -210,6 +347,8 @@ mod tests {
             avoid_family: None,
             want_family: None,
             exclude: &[],
+            override_choice: None,
+            override_family_rule: false,
         };
         let picked = route(&config, &[DriverKind::CodexCli], &req)?;
         assert_eq!(picked.model, "gpt-5-codex");

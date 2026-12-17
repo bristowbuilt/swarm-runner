@@ -1,20 +1,35 @@
 //! The read side of the engine control surface: snapshots, runs, decisions and the per-run
 //! records (members, board, usage, events, council rounds), live or from `run.db` on disk.
 
+use std::path::PathBuf;
+
 use swarm_core::council::CouncilRound;
 use swarm_core::gates::ProofRecord;
 use swarm_core::ids::{RepoId, RunId};
 use swarm_core::ports::DomainEvent;
 use swarm_core::scheduler::RunSnapshot;
 use swarm_core::types::MemberRecord;
+use swarm_drivers::providers::ProviderHealth;
 use swarm_store::{
     BoardMessage, HubDecisionEntry, HubRunEntry, HubStore, RunStore, StoredEvent, TurnUsageRow,
 };
 use tokio::sync::broadcast;
 
 use crate::error::EngineError;
+use crate::gitx;
 use crate::manager::EngineManager;
 use crate::options::EngineOptions;
+
+/// Host health as `swarm doctor` reports it.
+#[derive(Debug, Clone)]
+pub struct DoctorReport {
+    pub git_version: Option<String>,
+    /// git >= 2.38 (needed for the speculative merge train).
+    pub git_ok: bool,
+    pub providers: Vec<ProviderHealth>,
+    pub hub_home: PathBuf,
+    pub live_runs: usize,
+}
 
 impl EngineManager {
     /// The Hub registry this engine writes.
@@ -145,5 +160,26 @@ impl EngineManager {
         run_id: &RunId,
     ) -> Result<Vec<CouncilRound>, EngineError> {
         Ok(self.run_store(run_id).await?.list_council_rounds().await?)
+    }
+
+    /// git and provider health.
+    pub async fn doctor(&self) -> Result<DoctorReport, EngineError> {
+        let git_version = gitx::git_version_line().await?;
+        let git_ok = git_version
+            .as_deref()
+            .and_then(gitx::parse_git_version)
+            .is_some_and(|v| v >= gitx::MIN_GIT);
+        let providers = tokio::task::spawn_blocking(swarm_drivers::providers::discover_providers)
+            .await
+            .map_err(|e| EngineError::Preflight(format!("provider probe failed: {e}")))?;
+        self.reap().await;
+        let live_runs = self.runs.lock().await.len();
+        Ok(DoctorReport {
+            git_version,
+            git_ok,
+            providers,
+            hub_home: self.shared.opts.hub_home.clone(),
+            live_runs,
+        })
     }
 }

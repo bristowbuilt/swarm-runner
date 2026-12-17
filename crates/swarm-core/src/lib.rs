@@ -5,6 +5,7 @@
 //! or async runtime dependencies.
 
 pub mod config;
+pub mod controls;
 pub mod council;
 pub mod error;
 pub mod gates;
@@ -13,12 +14,14 @@ pub mod ids;
 pub mod paths;
 pub mod ports;
 pub mod scheduler;
+mod scheduler_controls;
 mod scheduler_council;
 mod scheduler_final;
 mod scheduler_final_override;
 mod scheduler_merge;
 mod scheduler_messages;
 mod scheduler_pause;
+mod scheduler_rerun;
 mod scheduler_ticket_ops;
 mod scheduler_tickets;
 mod scheduler_types;

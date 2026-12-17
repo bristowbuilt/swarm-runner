@@ -410,6 +410,8 @@ pub(crate) fn resolve(
             note: None,
             new_max_cost_usd,
             new_max_turns_per_worker: None,
+            reassignment: None,
+            drop_judge: None,
         },
     )
 }

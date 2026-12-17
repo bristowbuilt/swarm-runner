@@ -83,10 +83,18 @@ async fn judge_turn(
     brief: &str,
     step: SchedulerAction,
 ) -> Result<(), EngineError> {
+    let active_family = match active_round(ctx, round_id) {
+        Some(round) => match round.expected_judges.iter().find(|(m, _)| m == &judge) {
+            Some((_, fam)) => fam.clone(),
+            // Dropped by the owner ("proceed without this judge") before running.
+            None => return Ok(()),
+        },
+        None => family,
+    };
     let mut turn = TurnSpec::new(judge.clone(), RoleId::Verifier, export, step);
     turn.lens = Some(VerifierLens::BlindJudge);
     turn.blinded = true;
-    turn.want_family = Some(family.clone());
+    turn.want_family = Some(active_family.clone());
     brief.clone_into(&mut turn.brief);
     turn.contract = reply_contract(
         SUBMIT_BLIND_FINDINGS,
@@ -95,10 +103,11 @@ async fn judge_turn(
     let Some(parsed) = ctx.run_turn_parsed::<JudgeReply>(&turn).await? else {
         return Ok(());
     };
+    let judge_family = ctx.member_family(&judge).await?.unwrap_or(active_family);
     ctx.send(SchedulerEvent::CouncilJudgeSubmitted {
         round_id: round_id.to_owned(),
         judge,
-        judge_family: family,
+        judge_family,
         findings: parsed.findings,
     });
     Ok(())

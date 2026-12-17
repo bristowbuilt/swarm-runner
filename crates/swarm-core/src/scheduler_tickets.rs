@@ -115,6 +115,7 @@ pub(crate) fn handle_red_test_evaluated(
         let env = proof.status.fault() == Some(Fault::Environment);
         let (summary, output) = (proof.summary.clone(), proof.output.clone());
         snapshot.proofs.push(proof);
+        snapshot.record_latest_proof_rerun(rerun.clone());
         if env {
             // The spec stays the active Draft and no revision is spent: approving re-runs it.
             let check_id = format!("red_test:{ticket_id}");
@@ -213,6 +214,7 @@ pub(crate) fn handle_builder_committed(
     Ok(vec![SchedulerAction::RunFastCheck {
         ticket_id: ticket_id.clone(),
         commit_sha,
+        uncached: false,
     }])
 }
 
@@ -246,6 +248,12 @@ pub(crate) fn handle_fast_check_completed(
         duration_ms: payload.duration_ms,
         created_at_utc: payload.timestamp_utc,
     });
+    let rerun = SchedulerAction::RunFastCheck {
+        ticket_id: payload.ticket_id.clone(),
+        commit_sha: payload.commit_sha.clone(),
+        uncached: false,
+    };
+    snapshot.record_latest_proof_rerun(rerun.clone());
     let ticket = find_ticket_mut(&mut snapshot.tickets, &payload.ticket_id)?;
     match payload.status {
         CheckStatus::Passed if requires_review => {
@@ -266,10 +274,6 @@ pub(crate) fn handle_fast_check_completed(
         CheckStatus::Failed => Ok(bounce(ticket, "fast_check", TicketState::Building)),
         CheckStatus::MissingTool | CheckStatus::EnvironmentFailure => {
             let check_id = format!("fast_check:{}", payload.ticket_id);
-            let rerun = SchedulerAction::RunFastCheck {
-                ticket_id: payload.ticket_id,
-                commit_sha: payload.commit_sha,
-            };
             check_environment_fault(
                 snapshot,
                 &check_id,
@@ -325,6 +329,11 @@ pub(crate) fn handle_diff_signoff(
         output: None,
         duration_ms: 0,
         created_at_utc: payload.timestamp_utc,
+    });
+    snapshot.record_latest_proof_rerun(SchedulerAction::DispatchVerifier {
+        ticket_id: payload.ticket_id.clone(),
+        lens: VerifierLens::DiffReview,
+        commit_sha: payload.commit_sha.clone(),
     });
     let ticket = find_ticket_mut(&mut snapshot.tickets, &payload.ticket_id)?;
     if payload.approved {

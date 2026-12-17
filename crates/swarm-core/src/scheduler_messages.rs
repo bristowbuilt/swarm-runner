@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::controls::ModelReassignment;
 use crate::council::{AuditVerdict, CouncilPlan, JudgeFindingInput};
 use crate::gates::{DecisionStatus, ProofKind, ProofRecord};
 use crate::ids::{CommitSha, DecisionCardId, MemberName, SpecId, TicketId, TreeOid};
@@ -202,7 +203,23 @@ pub enum SchedulerEvent {
         note: Option<String>,
         new_max_cost_usd: Option<f64>,
         new_max_turns_per_worker: Option<u32>,
+        #[serde(default)]
+        reassignment: Option<ModelReassignment>,
+        #[serde(default)]
+        drop_judge: Option<MemberName>,
     },
+    /// Records the action that re-runs a completed or attempted step (`turn-N` / `proof-N`).
+    StepRecorded {
+        step: String,
+        action: SchedulerAction,
+    },
+    /// Owner or handler explicitly requests re-running a previous step (`proof-N` or `turn-N`).
+    StepRerunRequested {
+        step_id: String,
+        actor: String,
+    },
+    /// Owner or handler reassigns a role or named member to another model for the rest of the run.
+    ModelReassigned(ModelReassignment),
     TicketRetried {
         ticket_id: TicketId,
     },
@@ -260,6 +277,9 @@ pub enum SchedulerAction {
     RunFastCheck {
         ticket_id: TicketId,
         commit_sha: CommitSha,
+        /// Force an uncached re-run (used when explicitly re-running a passed check).
+        #[serde(default)]
+        uncached: bool,
     },
     DispatchVerifier {
         ticket_id: TicketId,
@@ -274,6 +294,9 @@ pub enum SchedulerAction {
         head_sha: CommitSha,
         code_tree_oid: TreeOid,
         required_project_checks: Vec<String>,
+        /// Force-run this specific final check kind uncached (explicit `RerunStep`).
+        #[serde(default)]
+        force_kind: Option<ProofKind>,
     },
     StartBlindCouncil {
         round_id: String,

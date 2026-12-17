@@ -153,6 +153,7 @@ impl AppService {
             messages: engine.list_messages(run_id, None, None).await?,
             turn_usage: engine.list_turn_usage(run_id, false).await?,
             council_rounds: engine.list_council_rounds(run_id).await?,
+            controls: engine.controls_view(run_id).await?,
         })
     }
 
@@ -164,6 +165,7 @@ impl AppService {
         step_id: Option<&str>,
     ) -> Result<StepsResponse, AppError> {
         let engine = &self.engine;
+        let controls = engine.controls_view(run_id).await?;
         let Some(want) = step_id else {
             let proofs = engine.list_proofs(run_id, false).await?;
             let turns = engine.list_turn_usage(run_id, false).await?;
@@ -177,7 +179,7 @@ impl AppService {
             });
             let mut steps: Vec<StepRecord> = proofs.chain(turns).map(StepRecord::brief).collect();
             steps.sort_by(|a, b| a.created_at_utc().cmp(b.created_at_utc()));
-            return Ok(StepsResponse { steps });
+            return Ok(StepsResponse { steps, controls });
         };
         let id = |prefix: &str| {
             want.strip_prefix(prefix)
@@ -204,7 +206,10 @@ impl AppService {
         };
         let step =
             step.ok_or_else(|| AppError::NotFound(format!("step '{want}' of run '{run_id}'")))?;
-        Ok(StepsResponse { steps: vec![step] })
+        Ok(StepsResponse {
+            steps: vec![step],
+            controls,
+        })
     }
 
     pub async fn pause_run(&self, run_id: &RunId) -> Result<OkResponse, AppError> {
@@ -276,6 +281,8 @@ impl AppService {
             note: req.note,
             new_max_cost_usd: req.new_max_cost_usd,
             new_max_turns_per_worker: req.new_max_turns_per_worker,
+            reassign: req.reassign,
+            drop_judge: req.drop_judge,
         };
         self.engine
             .resolve_decision(run_id, card_id, resolution)

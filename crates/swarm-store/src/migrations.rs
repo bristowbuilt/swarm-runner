@@ -11,8 +11,9 @@ use crate::error::StoreError;
 pub(crate) const HUB_MIGRATIONS: &[&str] = &[HUB_V1, HUB_V2];
 
 /// `run.db` migrations (current version = `RUN_MIGRATIONS.len()`).
-pub(crate) const RUN_MIGRATIONS: &[&str] =
-    &[RUN_V1, RUN_V2, RUN_V3, RUN_V4, RUN_V5, RUN_V6, RUN_V7];
+pub(crate) const RUN_MIGRATIONS: &[&str] = &[
+    RUN_V1, RUN_V2, RUN_V3, RUN_V4, RUN_V5, RUN_V6, RUN_V7, RUN_V8,
+];
 
 const HUB_V1: &str = "
 CREATE TABLE repos (
@@ -266,6 +267,15 @@ UPDATE proofs SET status = 'passed' WHERE passed = 1;
 const RUN_V7: &str = "
 ALTER TABLE run_meta ADD COLUMN held_json TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE decision_cards ADD COLUMN reruns_json TEXT NOT NULL DEFAULT '[]';
+";
+
+/// Handler controls: per-step re-run records, runtime model reassignments, and reduced
+/// council records / dropped judges, so all adjustments survive a Hub restart.
+const RUN_V8: &str = "
+ALTER TABLE run_meta ADD COLUMN step_reruns_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE run_meta ADD COLUMN model_reassignments_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE run_meta ADD COLUMN reduced_councils_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE council_rounds ADD COLUMN dropped_judges_json TEXT NOT NULL DEFAULT '[]';
 ";
 
 /// Applies every pending step in its own transaction; refuses databases written

@@ -64,11 +64,13 @@ fn two_checks_failing_on_one_cause_share_one_card_and_both_rerun() -> R {
             SchedulerAction::ResumeRun,
             SchedulerAction::RunFastCheck {
                 ticket_id: tid("t1")?,
-                commit_sha: sha('1')?
+                commit_sha: sha('1')?,
+                uncached: false,
             },
             SchedulerAction::RunFastCheck {
                 ticket_id: tid("t2")?,
-                commit_sha: sha('2')?
+                commit_sha: sha('2')?,
+                uncached: false,
             },
         ]
     );

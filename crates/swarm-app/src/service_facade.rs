@@ -25,8 +25,8 @@ use tokio::task::JoinHandle;
 
 use crate::auth::{generate_token, remove_hub_token, write_hub_token};
 use crate::dto::{
-    AppCommandResult, AppQueryResult, GcRequest, LaunchRunRequest, RegisterRepoRequest,
-    ResolveDecisionRequest, SteerRequest,
+    AppCommandResult, AppQueryResult, GcRequest, LaunchRunRequest, ReassignModelRequest,
+    RegisterRepoRequest, ResolveDecisionRequest, SteerRequest,
 };
 use crate::error::AppError;
 
@@ -141,6 +141,10 @@ impl AppService {
     }
 
     /// Runs one write command.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "flat dispatch over AppCommand variants"
+    )]
     pub async fn execute(&self, cmd: AppCommand) -> Result<AppCommandResult, AppError> {
         Ok(match cmd {
             AppCommand::RegisterRepo { path, name } => AppCommandResult::RepoRegistered(
@@ -193,6 +197,8 @@ impl AppService {
                 note,
                 new_max_cost_usd,
                 new_max_turns_per_worker,
+                reassign,
+                drop_judge,
             } => {
                 let req = ResolveDecisionRequest {
                     approved,
@@ -200,8 +206,33 @@ impl AppService {
                     note,
                     new_max_cost_usd,
                     new_max_turns_per_worker,
+                    reassign,
+                    drop_judge,
                 };
                 AppCommandResult::Ok(self.resolve_decision(&run_id, &card_id, req).await?)
+            }
+            AppCommand::RerunStep { run_id, step_id } => {
+                AppCommandResult::Ok(self.rerun_step(&run_id, &step_id, None).await?)
+            }
+            AppCommand::ReassignModel {
+                run_id,
+                target,
+                driver,
+                provider,
+                model,
+                override_family_rule,
+                reason,
+            } => {
+                let req = ReassignModelRequest {
+                    target,
+                    driver,
+                    provider,
+                    model,
+                    override_family_rule,
+                    reason,
+                    actor: None,
+                };
+                AppCommandResult::ModelReassigned(self.reassign_model(&run_id, req).await?)
             }
             AppCommand::ApplyRun { run_id } => {
                 AppCommandResult::Applied(self.apply_run(&run_id).await?)
@@ -300,13 +331,31 @@ pub(crate) async fn pr_summary(
     run_id: &RunId,
 ) -> Result<RunPrSummary, AppError> {
     let run = engine.get_run(run_id).await?;
-    let tickets = engine.snapshot(run_id).await?.tickets.len();
-    let degraded = engine
-        .list_council_rounds(run_id)
-        .await?
+    let snap = engine.snapshot(run_id).await?;
+    let tickets = snap.tickets.len();
+    let rounds = engine.list_council_rounds(run_id).await?;
+    let degraded = rounds
         .last()
         .is_some_and(|round| round.degraded_single_family);
-    Ok(RunPrSummary::from_run(&run, tickets, degraded))
+    let mut summary = RunPrSummary::from_run(&run, tickets, degraded);
+    for rec in &snap.reduced_councils {
+        summary.council_notes.push(format!(
+            "Reduced council ({}): ran with {} of {} configured judges ({} dropped by owner decision)",
+            rec.round_id,
+            rec.active_judges,
+            rec.configured_judges,
+            rec.dropped_judges.len()
+        ));
+    }
+    for r in &snap.model_reassignments {
+        if let Some(rule) = &r.family_rule_override {
+            summary.council_notes.push(format!(
+                "Owner cross-family override on {} -> {}/{}: {rule}",
+                r.target, r.provider, r.model
+            ));
+        }
+    }
+    Ok(summary)
 }
 
 /// Lands every `RunCompleted` run whose repo has GitHub enabled; failures only log.

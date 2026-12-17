@@ -41,6 +41,14 @@ pub(crate) fn compose_blind_judge_brief(ctx: &RunCtx, diff: &str) -> String {
         }
     }
 
+    let facts = council_fact_lines(&snap);
+    if !facts.is_empty() {
+        out.push_str("\n## Council facts\n");
+        for line in facts {
+            let _ = writeln!(out, "- {line}");
+        }
+    }
+
     let _ = write!(
         out,
         "\nThe working directory is the finished code. Its diff against the starting point:\n```diff\n{}\n```\n",
@@ -126,6 +134,47 @@ fn final_check_lines(snap: &RunSnapshot) -> Vec<String> {
         lines.push(format!(
             "owner CLI override in effect (waivable failed gates are waived): {reason}"
         ));
+    }
+    lines
+}
+
+/// Facts about the council itself (owner cross-family overrides and reduced councils).
+fn council_fact_lines(snap: &RunSnapshot) -> Vec<String> {
+    let mut lines = Vec::new();
+    for r in &snap.model_reassignments {
+        if let Some(rule) = r.family_rule_override.as_deref() {
+            let mut line = format!(
+                "owner overrode cross-family separation ({}) -> {}/{} (family {:?})",
+                clip(rule, OVERRIDE_REASON_BYTES),
+                r.provider,
+                r.model,
+                r.family
+            );
+            if let Some(reason) = r.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let _ = write!(line, ": {}", clip(reason, OVERRIDE_REASON_BYTES));
+            }
+            lines.push(line);
+        }
+    }
+    let mut reduced = snap.reduced_councils.clone();
+    if let Some(round) = &snap.council
+        && let Some(rec) = round.reduced_record()
+        && !reduced.iter().any(|r| r.round_id == rec.round_id)
+    {
+        reduced.push(rec);
+    }
+    for rec in reduced {
+        let mut line = format!(
+            "reduced council in {}: running with {} of {} configured judges ({} judge(s) dropped by owner decision)",
+            rec.round_id,
+            rec.active_judges,
+            rec.configured_judges,
+            rec.dropped_judges.len()
+        );
+        if rec.degraded_single_family {
+            line.push_str(" [single-family]");
+        }
+        lines.push(line);
     }
     lines
 }

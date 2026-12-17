@@ -6,6 +6,7 @@ use std::sync::Arc;
 use swarm_core::scheduler::{CoordinatorException, SchedulerAction};
 
 use crate::context::RunCtx;
+use crate::controls;
 use crate::error::EngineError;
 use crate::time::short_uuid;
 use crate::{coordinator, council, final_checks, flow_build, flow_spec, merge};
@@ -35,6 +36,7 @@ pub(crate) fn action_key(action: &SchedulerAction) -> String {
         SchedulerAction::RunFastCheck {
             ticket_id,
             commit_sha,
+            ..
         } => format!("fast:{ticket_id}:{commit_sha}"),
         SchedulerAction::DispatchVerifier {
             ticket_id,
@@ -45,6 +47,11 @@ pub(crate) fn action_key(action: &SchedulerAction) -> String {
             ticket_id,
             commit_sha,
         } => format!("merge:{ticket_id}:{commit_sha}"),
+        SchedulerAction::RunFinalChecks {
+            code_tree_oid,
+            force_kind: Some(kind),
+            ..
+        } => format!("final:{code_tree_oid}:{kind:?}"),
         SchedulerAction::RunFinalChecks { code_tree_oid, .. } => format!("final:{code_tree_oid}"),
         // One key per judge set: a judge re-run starts while its siblings still run.
         SchedulerAction::StartBlindCouncil {
@@ -126,6 +133,12 @@ pub(crate) async fn run_action(
         SchedulerAction::RunFastCheck {
             ticket_id,
             commit_sha,
+            uncached: true,
+        } => controls::run_uncached_fast_check(ctx, &ticket_id, &commit_sha).await,
+        SchedulerAction::RunFastCheck {
+            ticket_id,
+            commit_sha,
+            uncached: false,
         } => flow_build::fast_check(ctx, &ticket_id, &commit_sha).await,
         SchedulerAction::EnqueueMerge {
             ticket_id,
@@ -135,6 +148,22 @@ pub(crate) async fn run_action(
             head_sha,
             code_tree_oid,
             required_project_checks,
+            force_kind: Some(kind),
+        } => {
+            controls::rerun_final_check(
+                ctx,
+                &head_sha,
+                &code_tree_oid,
+                &required_project_checks,
+                &kind,
+            )
+            .await
+        }
+        SchedulerAction::RunFinalChecks {
+            head_sha,
+            code_tree_oid,
+            required_project_checks,
+            force_kind: None,
         } => final_checks::run(ctx, &head_sha, &code_tree_oid, &required_project_checks).await,
         SchedulerAction::StartBlindCouncil {
             round_id,

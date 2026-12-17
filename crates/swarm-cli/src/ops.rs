@@ -6,13 +6,16 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::{Value, json};
 use swarm_app::{
-    AppError, GcRequest, HubMcpTarget, LaunchRunRequest, PrLandRequest, RegisterRepoRequest,
-    ResolveDecisionRequest, StartBabysitterRequest, SteerRequest,
+    AppError, GcRequest, HubMcpTarget, LaunchRunRequest, PrLandRequest, ReassignModelRequest,
+    RegisterRepoRequest, ResolveDecisionRequest, StartBabysitterRequest, SteerRequest,
 };
-use swarm_core::ids::{DecisionCardId, RepoId, RunId, TicketId};
+use swarm_core::controls::{ModelReassignmentInput, ModelTarget};
+use swarm_core::ids::{DecisionCardId, MemberName, RepoId, RunId, TicketId};
 use swarm_core::scheduler::RunState;
 
-use crate::args::{BabysitCommand, Command, DecisionsCommand, RunArgs, TicketCommand};
+use crate::args::{
+    BabysitCommand, Command, DecisionsCommand, ReassignArgs, RunArgs, TicketCommand,
+};
 
 /// How often `--wait` polls the run.
 const WAIT_POLL: Duration = Duration::from_secs(2);
@@ -112,6 +115,12 @@ pub(crate) async fn execute(
         Command::Steps { run: id, step } => {
             out(t.inspect_steps(&run(id)?, step.as_deref()).await?)
         }
+        Command::Rerun { run: id, step } => {
+            let run_id = run(id)?;
+            let done = t.rerun_step(&run_id, step, None).await?;
+            settle(t, &run_id, done, in_process).await
+        }
+        Command::Reassign(a) => reassign(t, a).await,
         Command::Pause { run: id } => out(t.pause_run(&run(id)?).await?),
         Command::Resume { run: id } => {
             let run_id = run(id)?;
@@ -194,13 +203,48 @@ async fn decisions(
             note,
             max_cost_usd,
             max_turns,
+            provider,
+            model,
+            driver,
+            target_role,
+            target_member,
+            override_family_rule,
+            drop_judge,
         } => {
+            let reassign = match (provider, model) {
+                (Some(provider), Some(model)) => {
+                    let target = match (target_role, target_member) {
+                        (Some(role), None) => Some(ModelTarget::Role((*role).into())),
+                        (None, Some(member)) => {
+                            Some(ModelTarget::Member(MemberName::parse(member)?))
+                        }
+                        _ => None,
+                    };
+                    Some(ModelReassignmentInput {
+                        target,
+                        driver: driver.map(Into::into),
+                        provider: provider.clone(),
+                        model: model.clone(),
+                        override_family_rule: *override_family_rule,
+                        reason: note.clone(),
+                    })
+                }
+                (None, None) => None,
+                _ => {
+                    return Err(AppError::InvalidInput(
+                        "pass both --provider and --model to reassign from a card".to_owned(),
+                    ));
+                }
+            };
+            let drop_judge = drop_judge.as_deref().map(MemberName::parse).transpose()?;
             let req = ResolveDecisionRequest {
                 approved: true,
                 choice: choice.clone(),
                 note: note.clone(),
                 new_max_cost_usd: *max_cost_usd,
                 new_max_turns_per_worker: *max_turns,
+                reassign,
+                drop_judge,
             };
             let (run_id, card) = (run(id)?, DecisionCardId::parse(card)?);
             let done = t.resolve_decision(&run_id, &card, req).await?;
@@ -221,6 +265,28 @@ async fn decisions(
             settle(t, &run_id, done, in_process).await
         }
     }
+}
+
+async fn reassign(t: &HubMcpTarget, a: &ReassignArgs) -> Result<Option<Value>, AppError> {
+    let target = match (a.role, a.member.as_deref()) {
+        (Some(role), None) => ModelTarget::Role(role.into()),
+        (None, Some(member)) => ModelTarget::Member(MemberName::parse(member)?),
+        _ => {
+            return Err(AppError::InvalidInput(
+                "pass either --role or --member".to_owned(),
+            ));
+        }
+    };
+    let req = ReassignModelRequest {
+        target,
+        driver: a.driver.map(Into::into),
+        provider: a.provider.clone(),
+        model: a.model.clone(),
+        override_family_rule: a.override_family_rule,
+        reason: a.reason.clone(),
+        actor: None,
+    };
+    out(t.reassign_model(&run(&a.run)?, req).await?)
 }
 
 async fn babysit(t: &HubMcpTarget, cmd: &BabysitCommand) -> Result<Option<Value>, AppError> {

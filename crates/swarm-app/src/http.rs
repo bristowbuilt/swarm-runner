@@ -20,6 +20,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
+use swarm_core::controls::ModelReassignment;
 use swarm_core::ids::{DecisionCardId, RepoId, RunId, TicketId};
 use swarm_core::ports::DomainEvent;
 use swarm_git::{ApplyOutcome, GcReport};
@@ -33,9 +34,10 @@ use crate::auth;
 use crate::dto::{
     BabysitterStepResponse, BabysittersResponse, DecisionsResponse, DeletedResponse,
     DoctorResponse, ErrorBody, GcRequest, HealthResponse, LaunchRunRequest, LaunchRunResponse,
-    OkResponse, PrLandRequest, RegisterRepoRequest, RepoFilter, ReposResponse,
-    ResolveDecisionRequest, RunFilter, RunSnapshotResponse, RunsResponse, StartBabysitterRequest,
-    SteerRequest, StepFilter, StepsResponse, UpdateRepoRequest,
+    OkResponse, PrLandRequest, ReassignModelRequest, RegisterRepoRequest, RepoFilter,
+    ReposResponse, RerunStepRequest, ResolveDecisionRequest, RunFilter, RunSnapshotResponse,
+    RunsResponse, StartBabysitterRequest, SteerRequest, StepFilter, StepsResponse,
+    UpdateRepoRequest,
 };
 use crate::error::AppError;
 use crate::service_facade::AppService;
@@ -54,6 +56,8 @@ pub fn build_router(service: Arc<AppService>) -> Router {
         .route("/api/runs", get(list_runs).post(launch_run))
         .route("/api/runs/{id}/snapshot", get(run_snapshot))
         .route("/api/runs/{id}/steps", get(inspect_steps))
+        .route("/api/runs/{id}/steps/{step_id}/rerun", post(rerun_step))
+        .route("/api/runs/{id}/models/reassign", post(reassign_model))
         .route("/api/runs/{id}/pause", post(pause_run))
         .route("/api/runs/{id}/resume", post(resume_run))
         .route("/api/runs/{id}/cancel", post(cancel_run))
@@ -279,6 +283,26 @@ async fn inspect_steps(
     Ok(Json(
         s.inspect_steps(&run(&id)?, f.step_id.as_deref()).await?,
     ))
+}
+
+async fn rerun_step(
+    State(s): S,
+    Path((id, step_id)): Path<(String, String)>,
+    body: Option<Body<RerunStepRequest>>,
+) -> R<OkResponse> {
+    let req = body.map(|Body(r)| r).unwrap_or_default();
+    Ok(Json(
+        s.rerun_step(&run(&id)?, &step_id, req.actor.as_deref())
+            .await?,
+    ))
+}
+
+async fn reassign_model(
+    State(s): S,
+    Path(id): Path<String>,
+    Body(req): Body<ReassignModelRequest>,
+) -> R<ModelReassignment> {
+    Ok(Json(s.reassign_model(&run(&id)?, req).await?))
 }
 
 async fn pause_run(State(s): S, Path(id): Path<String>) -> R<OkResponse> {

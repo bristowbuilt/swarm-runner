@@ -100,6 +100,7 @@ fn drives_runs(command: &Command) -> bool {
     matches!(
         command,
         Command::Resume { .. }
+            | Command::Rerun { .. }
             | Command::Ticket(_)
             | Command::HubMcp
             | Command::Decisions(

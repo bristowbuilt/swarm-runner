@@ -154,6 +154,15 @@ impl RunLoop {
                     SchedulerEvent::TicketRespecced { ticket_id, reason } => {
                         self.respec_ticket(&prev, ticket_id, reason).await;
                     }
+                    SchedulerEvent::StepRerunRequested { step_id, actor } => {
+                        self.ctx
+                            .emit(DomainEvent::StepRerunRequested {
+                                run_id: self.ctx.run_id.clone(),
+                                step_id: step_id.clone(),
+                                actor: actor.clone(),
+                            })
+                            .await;
+                    }
                     _ => {}
                 }
                 for action in actions {

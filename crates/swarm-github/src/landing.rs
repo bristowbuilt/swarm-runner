@@ -26,6 +26,9 @@ pub struct RunPrSummary {
     pub cost_usd: Option<f64>,
     /// The blind council ran with one model family only.
     pub degraded_single_family: bool,
+    /// Audit notes on council adjustments (reduced council, owner cross-family overrides).
+    #[serde(default)]
+    pub council_notes: Vec<String>,
     /// Gate codes waived by an owner decision or the CLI, for audit.
     pub waived_gates: Vec<String>,
 }
@@ -41,6 +44,7 @@ impl RunPrSummary {
             output_tokens: run.total_output_tokens,
             cost_usd: run.total_cost_usd,
             degraded_single_family,
+            council_notes: Vec::new(),
             waived_gates: Vec::new(),
         }
     }
@@ -54,6 +58,13 @@ pub fn render_pr_body(summary: &RunPrSummary) -> String {
             "> [!WARNING]\n> **Single-Family Blind Review**: the blind council used one model \
              family only, so its verdicts are not independent.\n\n",
         );
+    }
+    if !summary.council_notes.is_empty() {
+        out.push_str("> [!WARNING]\n> **Council adjustments:**\n");
+        for note in &summary.council_notes {
+            let _ = writeln!(out, "> - {note}");
+        }
+        out.push('\n');
     }
     let goal = summary.goal.trim();
     let _ = writeln!(out, "**Goal:** {goal}\n");

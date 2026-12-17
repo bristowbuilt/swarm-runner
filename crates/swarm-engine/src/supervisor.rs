@@ -18,7 +18,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use swarm_core::ids::{MemberName, TicketId};
 use swarm_core::ports::{DomainEvent, TurnRequest, TurnStatus};
-use swarm_core::scheduler::{RunState, SchedulerAction};
+use swarm_core::scheduler::{RunState, SchedulerAction, SchedulerEvent};
 use swarm_core::types::{
     MemberRecord, MemberState, ModelFamily, RoleId, SandboxPolicy, VerifierLens,
     classify_model_family,
@@ -29,7 +29,7 @@ use swarm_store::MemberSessionRow;
 
 use crate::context::RunCtx;
 use crate::error::EngineError;
-use crate::model_router::{ModelChoice, RouteRequest, route};
+use crate::model_router::{ModelChoice, RouteRequest, choice_for_reassignment, route};
 use crate::prompts::{PromptInput, compose_prompt, parse_reply};
 use crate::time::short_uuid;
 use crate::turn_attempt::minutes;
@@ -99,14 +99,29 @@ impl RunCtx {
         let member_lock = self.member_lock(&spec.member);
         let _serialized = member_lock.lock().await;
         let mut excluded: Vec<ModelChoice> = Vec::new();
-        let mut choice = self.route_turn(spec, &excluded)?;
-        let mut record = self.member_record(spec, &choice).await?;
         let mut attempts: u8 = 0;
+        let mut choice: Option<ModelChoice> = None;
+        let mut record: Option<MemberRecord> = None;
         loop {
             if !self.wait_while_paused().await {
                 return Ok(None);
             }
-            let mut result = self.attempt(spec, &mut record, &choice).await;
+            if spec.lens == Some(VerifierLens::BlindJudge) && !self.is_expected_judge(&spec.member)
+            {
+                return Ok(None);
+            }
+            // Re-route after any pause lift so a reassignment made while paused applies at once.
+            let next_choice = self.route_turn(spec, &excluded)?;
+            let changed = choice.as_ref().is_none_or(|c| c != &next_choice);
+            if changed {
+                let next_record = self.member_record(spec, &next_choice).await?;
+                choice = Some(next_choice);
+                record = Some(next_record);
+            }
+            let (Some(cur_choice), Some(cur_record)) = (&mut choice, &mut record) else {
+                unreachable!("choice and record are initialized together");
+            };
+            let mut result = self.attempt(spec, cur_record, cur_choice).await;
             let mcp_submission = self.mcp.end_turn(&spec.member);
             // The hub accepted the agent's submission: the turn did its work, whatever its
             // closing prose looks like.
@@ -117,9 +132,15 @@ impl RunCtx {
                 outcome.status = TurnStatus::Completed;
             }
             let usage = result.as_ref().map(|o| o.usage.clone()).unwrap_or_default();
-            let Some(step) = self.account(spec, &mut record, &result, usage).await? else {
+            let Some(step) = self.account(spec, cur_record, &result, usage).await? else {
                 return Ok(None);
             };
+            let _ = self
+                .submit(SchedulerEvent::StepRecorded {
+                    step: step.clone(),
+                    action: spec.step.clone(),
+                })
+                .await;
             let Some(class) = classify_turn_failure(&result) else {
                 let text = result.map(|o| o.final_text).unwrap_or_default();
                 return Ok(Some(TurnReply {
@@ -140,24 +161,25 @@ impl RunCtx {
                     tokio::time::sleep(delay).await;
                 }
                 RecoveryDecision::FailOver => {
-                    excluded.push(choice.clone());
-                    choice = match self.route_turn(spec, &excluded) {
+                    excluded.push(cur_choice.clone());
+                    let next = match self.route_turn(spec, &excluded) {
                         Ok(next) => next,
                         // No spare model left: the same environment fault as without
                         // failover, on the step's card.
                         Err(err) => {
                             tracing::info!(member = %spec.member, %err, "no model to fail over to");
-                            self.report_turn_failure(spec, &record, step, &result);
+                            self.report_turn_failure(spec, cur_record, step, &result);
                             return Ok(None);
                         }
                     };
-                    record.provider.clone_from(&choice.provider);
-                    record.model.clone_from(&choice.model);
-                    record.session_id = None;
+                    cur_record.provider.clone_from(&next.provider);
+                    cur_record.model.clone_from(&next.model);
+                    cur_record.session_id = None;
+                    *cur_choice = next;
                     attempts = 0;
                 }
                 RecoveryDecision::Escalate => {
-                    self.report_turn_failure(spec, &record, step, &result);
+                    self.report_turn_failure(spec, cur_record, step, &result);
                     return Ok(None);
                 }
                 RecoveryDecision::Abort => return Ok(None),
@@ -165,18 +187,40 @@ impl RunCtx {
         }
     }
 
+    fn is_expected_judge(&self, judge: &MemberName) -> bool {
+        self.snap()
+            .council
+            .is_some_and(|c| c.expected_judges.iter().any(|(m, _)| m == judge))
+    }
+
     fn route_turn(
         &self,
         spec: &TurnSpec,
         exclude: &[ModelChoice],
     ) -> Result<ModelChoice, EngineError> {
+        let snap = self.snap();
+        let active = snap.active_model_reassignment(&spec.member, spec.role);
+        let override_choice =
+            active.map(|r| choice_for_reassignment(&self.config, &self.available, r));
+        let override_family_rule = active.is_some_and(|r| r.family_rule_override.is_some());
+        let want_family = if spec.lens == Some(VerifierLens::BlindJudge) {
+            snap.council
+                .as_ref()
+                .and_then(|c| c.expected_judges.iter().find(|(m, _)| m == &spec.member))
+                .map(|(_, f)| f.clone())
+                .or_else(|| spec.want_family.clone())
+        } else {
+            spec.want_family.clone()
+        };
         let req = RouteRequest {
             role: spec.role,
             lens: spec.lens,
             blinded: spec.blinded,
             avoid_family: spec.avoid_family.as_ref(),
-            want_family: spec.want_family.as_ref(),
+            want_family: want_family.as_ref(),
             exclude,
+            override_choice: override_choice.as_ref(),
+            override_family_rule,
         };
         route(&self.config, &self.available, &req)
     }
@@ -201,7 +245,7 @@ impl RunCtx {
             session_id: None,
             turns_used: 0,
         });
-        if record.provider != choice.provider || record.model != choice.model {
+        if spec.blinded || record.provider != choice.provider || record.model != choice.model {
             record.session_id = None;
         }
         record.role = spec.role;

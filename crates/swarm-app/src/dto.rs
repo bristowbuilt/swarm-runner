@@ -3,9 +3,12 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+use swarm_core::controls::{
+    ModelReassignment, ModelReassignmentInput, ModelTarget, RunControlsView,
+};
 use swarm_core::council::CouncilRound;
 use swarm_core::gates::ProofRecord;
-use swarm_core::ids::{RepoId, RunId};
+use swarm_core::ids::{MemberName, RepoId, RunId};
 use swarm_core::ports::DriverKind;
 use swarm_core::scheduler::RunSnapshot;
 use swarm_core::types::{MemberRecord, Rigour};
@@ -88,6 +91,31 @@ pub struct RunSnapshotResponse {
     pub messages: Vec<BoardMessage>,
     pub turn_usage: Vec<TurnUsageRow>,
     pub council_rounds: Vec<CouncilRound>,
+    #[serde(default)]
+    pub controls: RunControlsView,
+}
+
+/// Optional body of `POST /api/runs/{id}/steps/{step_id}/rerun`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RerunStepRequest {
+    #[serde(default)]
+    pub actor: Option<String>,
+}
+
+/// `POST /api/runs/{id}/models/reassign`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReassignModelRequest {
+    pub target: ModelTarget,
+    #[serde(default)]
+    pub driver: Option<DriverKind>,
+    pub provider: String,
+    pub model: String,
+    #[serde(default)]
+    pub override_family_rule: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub actor: Option<String>,
 }
 
 /// `POST /api/runs/{id}/steer`. `channel` is `all` or a member name.
@@ -114,6 +142,10 @@ pub struct ResolveDecisionRequest {
     pub new_max_cost_usd: Option<f64>,
     #[serde(default)]
     pub new_max_turns_per_worker: Option<u32>,
+    #[serde(default)]
+    pub reassign: Option<ModelReassignmentInput>,
+    #[serde(default)]
+    pub drop_judge: Option<MemberName>,
 }
 
 /// `GET /api/decisions`.
@@ -251,6 +283,7 @@ pub enum AppCommandResult {
     RepoRegistered(HubRepoEntry),
     RunLaunched(LaunchRunResponse),
     Ok(OkResponse),
+    ModelReassigned(ModelReassignment),
     Applied(ApplyOutcome),
     Pruned(GcReport),
 }
@@ -268,10 +301,12 @@ pub enum AppQueryResult {
 }
 
 /// `GET /api/runs/{id}/steps[?step_id=]`: a run's steps in time order, or (with `step_id`) the
-/// one step's full record. A listing leaves out each step's `output` / `final_text`.
+/// one step's full record, plus the run's active controls state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StepsResponse {
     pub steps: Vec<StepRecord>,
+    #[serde(default)]
+    pub controls: RunControlsView,
 }
 
 /// One step of a run. Ids are positional (`proof-<n>`, `turn-<n>`, from 1): both tables only

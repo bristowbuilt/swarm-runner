@@ -163,6 +163,8 @@ fn populated_snapshot_and_events_round_trip_through_json() -> R {
             note: None,
             new_max_cost_usd: Some(2.5),
             new_max_turns_per_worker: Some(50),
+            reassignment: None,
+            drop_judge: None,
         },
         SchedulerEvent::FinalCheckCompleted {
             kind: ProofKind::ProjectCheck("bench".to_owned()),

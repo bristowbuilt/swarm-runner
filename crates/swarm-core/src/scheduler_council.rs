@@ -103,7 +103,7 @@ pub(crate) fn handle_council_audit(
     apply_council_outcome(snapshot, prev_status, outcome)
 }
 
-fn apply_council_outcome(
+pub(crate) fn apply_council_outcome(
     snapshot: &mut RunSnapshot,
     prev_status: CouncilStatus,
     outcome: CouncilOutcome,
@@ -171,6 +171,7 @@ pub(crate) fn handle_council_fix_merged(
         head_sha,
         code_tree_oid,
         required_project_checks: snapshot.all_required_project_checks(),
+        force_kind: None,
     }])
 }
 
@@ -201,13 +202,14 @@ pub(crate) fn handle_council_fix_bounced(
     if let Some(proof) = check {
         let env = proof.status.fault() == Some(Fault::Environment);
         let (summary, output) = (proof.summary.clone(), proof.output.clone());
+        let rerun = SchedulerAction::StartCouncilFixRound {
+            round_id: round_id.to_owned(),
+            confirmed_finding_ids: confirmed,
+            head,
+        };
         snapshot.proofs.push(proof);
+        snapshot.record_latest_proof_rerun(rerun.clone());
         if env {
-            let rerun = SchedulerAction::StartCouncilFixRound {
-                round_id: round_id.to_owned(),
-                confirmed_finding_ids: confirmed,
-                head,
-            };
             return check_environment_fault(
                 snapshot,
                 "council_fix",

@@ -2,14 +2,15 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::controls::{ModelReassignment, ModelTarget, ReducedCouncilRecord, WaivedCheckSummary};
 use crate::council::CouncilRound;
 use crate::error::CoreError;
-use crate::gates::{DecisionCard, DecisionKind, GateInput, ProofRecord};
+use crate::gates::{DecisionCard, DecisionKind, DecisionStatus, GateInput, ProofRecord};
 use crate::ids::{CommitSha, DecisionCardId, MemberName, RepoId, RunId, TicketId, TreeOid};
 use crate::scheduler_messages::SchedulerAction;
 use crate::spec::SpecRecord;
 use crate::ticket::Ticket;
-use crate::types::{BudgetConfig, ModelFamily, Rigour, SandboxMode, UsageMetrics};
+use crate::types::{BudgetConfig, ModelFamily, Rigour, RoleId, SandboxMode, UsageMetrics};
 
 /// Top-level lifecycle state of a run driven by `WorkflowScheduler`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -131,6 +132,16 @@ pub struct RunSnapshot {
     /// what it leads to waits here (durably) until the pause lifts.
     #[serde(default)]
     pub held: Vec<SchedulerAction>,
+    /// Re-run action recorded for every executed step (`proof-N` / `turn-N`), shared by
+    /// environment-fault cards and `AppCommand::RerunStep`.
+    #[serde(default)]
+    pub step_reruns: BTreeMap<String, SchedulerAction>,
+    /// Runtime model reassignments applied to roles or named members, in chronological order.
+    #[serde(default)]
+    pub model_reassignments: Vec<ModelReassignment>,
+    /// Blind council rounds where the owner explicitly proceeded without one or more judges.
+    #[serde(default)]
+    pub reduced_councils: Vec<ReducedCouncilRecord>,
 }
 
 impl RunSnapshot {
@@ -182,6 +193,9 @@ impl RunSnapshot {
             next_decision_seq: 1,
             next_council_seq: 1,
             held: Vec::new(),
+            step_reruns: BTreeMap::new(),
+            model_reassignments: Vec::new(),
+            reduced_councils: Vec::new(),
         })
     }
 
@@ -268,5 +282,71 @@ impl RunSnapshot {
             checks.push("formal".to_owned());
         }
         checks
+    }
+
+    pub(crate) fn record_step_rerun(&mut self, step: String, action: SchedulerAction) {
+        self.step_reruns.insert(step, action);
+    }
+
+    pub(crate) fn record_latest_proof_rerun(&mut self, action: SchedulerAction) {
+        if !self.proofs.is_empty() {
+            let step = format!("proof-{}", self.proofs.len());
+            self.step_reruns.insert(step, action);
+        }
+    }
+
+    /// Latest runtime reassignment matching `member` first, else `role`.
+    pub fn active_model_reassignment(
+        &self,
+        member: &MemberName,
+        role: RoleId,
+    ) -> Option<&ModelReassignment> {
+        self.active_member_reassignment(member)
+            .or_else(|| self.active_role_reassignment(role))
+    }
+
+    pub fn active_member_reassignment(&self, member: &MemberName) -> Option<&ModelReassignment> {
+        self.model_reassignments
+            .iter()
+            .rev()
+            .find(|r| matches!(&r.target, ModelTarget::Member(m) if m == member))
+    }
+
+    pub fn active_role_reassignment(&self, role: RoleId) -> Option<&ModelReassignment> {
+        self.model_reassignments
+            .iter()
+            .rev()
+            .find(|r| matches!(r.target, ModelTarget::Role(r_id) if r_id == role))
+    }
+
+    /// Approved gate overrides (checks waived by owner decision) on this run.
+    pub fn waived_checks(&self) -> Vec<WaivedCheckSummary> {
+        let mut out = Vec::new();
+        for card in &self.decisions {
+            if card.kind == DecisionKind::GateOverride
+                && card.status == DecisionStatus::Approved
+                && let Some(gate_id) = card.gate_id.clone()
+            {
+                out.push(WaivedCheckSummary {
+                    gate_id,
+                    card_id: Some(card.id.clone()),
+                    code_tree_oid: card.code_tree_oid.clone(),
+                    note: card.resolution_note.clone(),
+                });
+            }
+        }
+        if let Some(reason) = self
+            .cli_override_reason
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+        {
+            out.push(WaivedCheckSummary {
+                gate_id: "cli_override".to_owned(),
+                card_id: None,
+                code_tree_oid: self.code_tree_oid.clone(),
+                note: Some(reason.to_owned()),
+            });
+        }
+        out
     }
 }

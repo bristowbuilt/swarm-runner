@@ -19,6 +19,8 @@ const TOOLS: &[&str] = &[
     "launch_run",
     "run_snapshot",
     "inspect_steps",
+    "rerun_step",
+    "reassign_model",
     "pause_run",
     "resume_run",
     "cancel_run",

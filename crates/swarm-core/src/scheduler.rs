@@ -1,5 +1,6 @@
 use crate::error::CoreError;
 use crate::gates::DecisionKind;
+use crate::scheduler_controls::{handle_model_reassigned, handle_step_rerun_requested};
 use crate::scheduler_council::{
     handle_council_audit, handle_council_fix_bounced, handle_council_fix_merged,
     handle_council_judge,
@@ -170,7 +171,18 @@ impl WorkflowScheduler {
                 check,
             } => {
                 require_state(snapshot, running, "MergeCompleted")?;
-                snapshot.proofs.extend(check);
+                if let Some(proof) = check {
+                    let head = snapshot
+                        .ticket(&ticket_id)
+                        .ok()
+                        .and_then(|t| t.head_sha.clone())
+                        .unwrap_or_else(|| merged_sha.clone());
+                    snapshot.proofs.push(proof);
+                    snapshot.record_latest_proof_rerun(SchedulerAction::EnqueueMerge {
+                        ticket_id: ticket_id.clone(),
+                        commit_sha: head,
+                    });
+                }
                 handle_merge_completed(snapshot, &ticket_id, merged_sha, run_root)
             }
             SchedulerEvent::MergeConflict {
@@ -233,7 +245,14 @@ impl WorkflowScheduler {
                 check,
             } => {
                 require_state(snapshot, RunState::BlindCouncil, "CouncilFixMerged")?;
-                snapshot.proofs.extend(check);
+                if let Some(proof) = check {
+                    snapshot.proofs.push(proof);
+                    snapshot.record_latest_proof_rerun(SchedulerAction::StartCouncilFixRound {
+                        round_id: round_id.clone(),
+                        confirmed_finding_ids: Vec::new(),
+                        head: None,
+                    });
+                }
                 handle_council_fix_merged(snapshot, &round_id, run_root)
             }
             SchedulerEvent::CouncilFixBounced {
@@ -268,15 +287,29 @@ impl WorkflowScheduler {
                 note,
                 new_max_cost_usd,
                 new_max_turns_per_worker,
+                reassignment,
+                drop_judge,
             } => handle_decision_resolved(
                 snapshot,
                 &card_id,
                 status,
-                choice,
-                note,
+                choice.as_deref(),
+                note.as_deref(),
                 new_max_cost_usd,
                 new_max_turns_per_worker,
+                reassignment,
+                drop_judge,
             ),
+            SchedulerEvent::StepRecorded { step, action } => {
+                snapshot.record_step_rerun(step, action);
+                Ok(Vec::new())
+            }
+            SchedulerEvent::StepRerunRequested { step_id, .. } => {
+                handle_step_rerun_requested(snapshot, &step_id)
+            }
+            SchedulerEvent::ModelReassigned(reassignment) => {
+                handle_model_reassigned(snapshot, reassignment)
+            }
             SchedulerEvent::TicketRetried { ticket_id } => {
                 require_state(snapshot, running, "TicketRetried")?;
                 handle_ticket_retried(snapshot, &ticket_id)

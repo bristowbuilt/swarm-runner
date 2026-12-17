@@ -54,21 +54,24 @@ pub(crate) fn handle_merge_conflict(
             snapshot.ticket(ticket_id)?.head_sha.clone(),
         );
         snapshot.proofs.push(proof);
-        if env && let Some(head) = head {
-            // The candidate never got a verdict: it keeps its place in the queue, its sign-off
-            // and its revision count; approving lands it again.
-            let check_id = format!("merge_check:{ticket_id}");
+        if let Some(head) = head {
             let rerun = SchedulerAction::EnqueueMerge {
                 ticket_id: ticket_id.clone(),
                 commit_sha: head,
             };
-            return check_environment_fault(
-                snapshot,
-                &check_id,
-                &summary,
-                output.as_deref(),
-                rerun,
-            );
+            snapshot.record_latest_proof_rerun(rerun.clone());
+            if env {
+                // The candidate never got a verdict: it keeps its place in the queue, its sign-off
+                // and its revision count; approving lands it again.
+                let check_id = format!("merge_check:{ticket_id}");
+                return check_environment_fault(
+                    snapshot,
+                    &check_id,
+                    &summary,
+                    output.as_deref(),
+                    rerun,
+                );
+            }
         }
     }
     let ticket = find_ticket_mut(&mut snapshot.tickets, ticket_id)?;

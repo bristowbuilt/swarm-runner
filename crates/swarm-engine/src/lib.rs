@@ -8,6 +8,7 @@
 
 mod actions;
 mod context;
+mod controls;
 mod coordinator;
 mod council;
 mod council_brief;
@@ -25,6 +26,7 @@ mod mcp_server;
 #[cfg(test)]
 mod mcp_tests;
 mod merge;
+mod model_controls;
 mod model_router;
 mod options;
 mod plan_gate;
@@ -36,8 +38,10 @@ mod sync;
 mod time;
 mod turn_attempt;
 
+pub use controls::ReassignModelSpec;
 pub use error::EngineError;
 pub use launch::LaunchSpec;
-pub use manager::{DecisionResolution, DoctorReport, EngineManager};
+pub use manager::{DecisionResolution, EngineManager};
+pub use manager_read::DoctorReport;
 pub use mcp_http::run_stdio_bridge_from_env;
 pub use options::EngineOptions;

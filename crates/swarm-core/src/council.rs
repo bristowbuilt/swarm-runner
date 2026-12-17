@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
+use crate::controls::{DroppedJudge, ReducedCouncilRecord};
 use crate::error::CoreError;
 use crate::ids::{CommitSha, MemberName, TreeOid};
 use crate::types::ModelFamily;
@@ -124,9 +125,17 @@ pub enum CouncilStatus {
 pub enum CouncilOutcome {
     WaitingForJudges,
     NeedsTraceAudit,
-    TriggerFixRound { confirmed_finding_ids: Vec<u64> },
-    Passed { degraded_single_family: bool },
-    EscalateToOwner { surviving_finding_ids: Vec<u64> },
+    TriggerFixRound {
+        confirmed_finding_ids: Vec<u64>,
+    },
+    Passed {
+        degraded_single_family: bool,
+        #[serde(default)]
+        reduced_council: bool,
+    },
+    EscalateToOwner {
+        surviving_finding_ids: Vec<u64>,
+    },
 }
 
 /// State machine for one blind council evaluation + Stage-2 trace audit round.
@@ -142,6 +151,9 @@ pub struct CouncilRound {
     pub degraded_single_family: bool,
     pub status: CouncilStatus,
     pub findings: Vec<CouncilFinding>,
+    /// Judges explicitly removed from this round by the owner ("proceed without this judge").
+    #[serde(default)]
+    pub dropped_judges: Vec<DroppedJudge>,
 }
 
 impl CouncilRound {
@@ -194,6 +206,28 @@ impl CouncilRound {
             degraded_single_family,
             status: CouncilStatus::Judging,
             findings: Vec::new(),
+            dropped_judges: Vec::new(),
+        })
+    }
+
+    /// Number of judges this round started with before any owner drop.
+    pub fn configured_judge_count(&self) -> usize {
+        self.expected_judges.len() + self.dropped_judges.len()
+    }
+
+    /// `true` when the owner explicitly proceeded without one or more configured judges.
+    pub fn is_reduced(&self) -> bool {
+        !self.dropped_judges.is_empty()
+    }
+
+    /// Summary of a reduced round (`None` when all configured judges remain).
+    pub fn reduced_record(&self) -> Option<ReducedCouncilRecord> {
+        self.is_reduced().then(|| ReducedCouncilRecord {
+            round_id: self.id.clone(),
+            configured_judges: self.configured_judge_count(),
+            active_judges: self.expected_judges.len(),
+            dropped_judges: self.dropped_judges.clone(),
+            degraded_single_family: self.degraded_single_family,
         })
     }
 
@@ -332,6 +366,7 @@ impl CouncilRound {
         if confirmed_ids.is_empty() {
             return CouncilOutcome::Passed {
                 degraded_single_family: self.degraded_single_family,
+                reduced_council: self.is_reduced(),
             };
         }
 
@@ -346,7 +381,7 @@ impl CouncilRound {
         }
     }
 
-    fn sync_status(&mut self, outcome: &CouncilOutcome) {
+    pub(crate) fn sync_status(&mut self, outcome: &CouncilOutcome) {
         self.status = match outcome {
             CouncilOutcome::WaitingForJudges => CouncilStatus::Judging,
             CouncilOutcome::NeedsTraceAudit => CouncilStatus::Auditing,

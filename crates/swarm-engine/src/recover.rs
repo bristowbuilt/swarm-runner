@@ -84,6 +84,7 @@ fn ticket_action(snapshot: &RunSnapshot, ticket: &Ticket) -> Option<SchedulerAct
                 Some(head) => SchedulerAction::RunFastCheck {
                     ticket_id,
                     commit_sha: head.clone(),
+                    uncached: false,
                 },
                 None => SchedulerAction::DispatchBuilder { ticket_id },
             })
@@ -120,6 +121,7 @@ fn final_action(snapshot: &RunSnapshot) -> Option<SchedulerAction> {
         head_sha: snapshot.run_root_head.clone()?,
         code_tree_oid: snapshot.code_tree_oid.clone()?,
         required_project_checks: required,
+        force_kind: None,
     })
 }
 

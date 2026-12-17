@@ -2,6 +2,8 @@
 
 mod budget;
 mod common;
+mod controls_cards_drills;
+mod controls_drills;
 mod council;
 mod final_exceptions;
 mod halts;

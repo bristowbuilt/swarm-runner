@@ -1,11 +1,13 @@
+use crate::controls::ModelReassignment;
 use crate::error::CoreError;
 use crate::gates::{
     DecisionKind, DecisionStatus, ProofKind, evaluate_completion_gate, has_approved_gate_override,
     latest_proof_passed,
 };
-use crate::ids::DecisionCardId;
+use crate::ids::{DecisionCardId, MemberName};
 use crate::ports::validate_cost_cap;
 use crate::scheduler::require_paused;
+use crate::scheduler_controls::resolve_environment_fault;
 use crate::scheduler_council::start_blind_council;
 use crate::scheduler_final::try_complete_run;
 use crate::scheduler_messages::SchedulerAction;
@@ -53,14 +55,20 @@ fn resume_from_pause(snapshot: &mut RunSnapshot) -> Result<Vec<SchedulerAction>,
     Ok(Vec::new())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "decision resolution carries optional budget, reassignment, and judge-drop payloads"
+)]
 pub(crate) fn handle_decision_resolved(
     snapshot: &mut RunSnapshot,
     card_id: &DecisionCardId,
     status: DecisionStatus,
-    choice: Option<String>,
-    note: Option<String>,
+    choice: Option<&str>,
+    note: Option<&str>,
     new_max_cost_usd: Option<f64>,
     new_max_turns_per_worker: Option<u32>,
+    reassignment: Option<ModelReassignment>,
+    drop_judge: Option<MemberName>,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     require_paused(snapshot, "DecisionResolved")?;
     if snapshot.paused_from.is_none() {
@@ -97,10 +105,10 @@ pub(crate) fn handle_decision_resolved(
         }
         raised?;
     }
+    let reruns = card.reruns.clone();
     card.status = status;
-    card.resolution_choice = choice;
-    card.resolution_note = note;
-    let reruns: Vec<SchedulerAction> = card.reruns.iter().map(|r| r.action.clone()).collect();
+    card.resolution_choice = choice.map(str::to_owned);
+    card.resolution_note = note.map(str::to_owned);
     if status != DecisionStatus::Approved {
         snapshot.set_stage(RunState::Cancelled);
         return Ok(vec![SchedulerAction::CancelRun]);
@@ -117,8 +125,15 @@ pub(crate) fn handle_decision_resolved(
             Ok(Vec::new())
         }
         DecisionKind::GateOverride => council_or_complete(snapshot),
-        // The owner fixed the machine: exactly the steps that faulted run again.
-        DecisionKind::EnvironmentFault => Ok(reruns),
+        DecisionKind::EnvironmentFault => resolve_environment_fault(
+            snapshot,
+            card_id,
+            &reruns,
+            choice,
+            note,
+            reassignment,
+            drop_judge,
+        ),
         DecisionKind::CouncilEscalation => try_complete_run(snapshot),
     }
 }
@@ -127,7 +142,9 @@ pub(crate) fn handle_decision_resolved(
 /// tree and unexecuted final checks (`spec_tests` / `required_project_checks`) remain on that
 /// tree, run them first; otherwise if only the blind council (plus any unreviewed council-fix
 /// commits it covers) remains, start the council instead of asking to waive it.
-fn council_or_complete(snapshot: &mut RunSnapshot) -> Result<Vec<SchedulerAction>, CoreError> {
+pub(crate) fn council_or_complete(
+    snapshot: &mut RunSnapshot,
+) -> Result<Vec<SchedulerAction>, CoreError> {
     if let (Some(head), Some(tree)) = (
         snapshot.run_root_head.clone(),
         snapshot.code_tree_oid.clone(),
@@ -158,6 +175,7 @@ fn council_or_complete(snapshot: &mut RunSnapshot) -> Result<Vec<SchedulerAction
                 head_sha: head,
                 code_tree_oid: tree,
                 required_project_checks: snapshot.all_required_project_checks(),
+                force_kind: None,
             }]);
         }
     }

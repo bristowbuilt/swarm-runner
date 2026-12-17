@@ -142,8 +142,10 @@ The UI also asks for the token if the cookie is missing.
 | `apply <run>` | Applies a completed run onto its base branch. |
 | `steer <run> [--channel all] <message>` | Posts an owner message to the run's board. |
 | `ticket retry\|cancel <run> <ticket>` | Retries or cancels one ticket. |
-| `decisions list\|approve\|reject` | Resolves decision cards. |
-| `steps <run> [<step>]` | Lists a run's step records (check runs `proof-N`, agent turns `turn-N`) without their text, or shows one in full with its output or final text. A decision card names the step it is about. |
+| `decisions list\|approve\|reject` | Resolves decision cards. Environment-fault cards also accept `--choice waive`, `--choice reassign --provider P --model M`, or `--choice proceed_without_judge [--drop-judge J]`. |
+| `steps <run> [<step>]` | Lists a run's step records (check runs `proof-N`, agent turns `turn-N`) and active models/adjustments without bulky text, or shows one step in full. A decision card names the step it is about. |
+| `rerun <run> <step>` | Re-runs one recorded step (`proof-N` or `turn-N`) using the same re-run record as environment-fault cards. Refused while an owner decision card is open. |
+| `reassign <run> (--role <role>\|--member <name>) --provider <p> --model <m>` | Reassigns a role or named member's model for the rest of the run (survives Hub restart). Enforces cross-family rules unless `--override-family-rule` (owner-only) is passed. |
 | `hub [--port 7742]` | Serves the Hub on `127.0.0.1` and prints the `/auth?token=` sign-in link. Set `SWARM_UI_DIST_DIR` to serve a built `ui/dist` instead of the embedded UI. |
 | `hub-mcp` | Serves the Hub as MCP tools on stdio, for an agent to drive. |
 | `mcp-bridge` | Internal. The stdio MCP bridge that agent CLIs launch during a run. |

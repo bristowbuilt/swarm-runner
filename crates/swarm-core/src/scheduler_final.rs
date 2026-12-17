@@ -58,12 +58,17 @@ pub(crate) fn handle_final_check_completed(
         duration_ms: payload.duration_ms,
         created_at_utc: payload.timestamp_utc,
     });
+    let rerun = SchedulerAction::RunFinalChecks {
+        head_sha: snapshot
+            .run_root_head
+            .clone()
+            .unwrap_or_else(|| payload.commit_sha.clone()),
+        code_tree_oid: payload.code_tree_oid,
+        required_project_checks: snapshot.all_required_project_checks(),
+        force_kind: None,
+    };
+    snapshot.record_latest_proof_rerun(rerun.clone());
     if status.fault() == Some(Fault::Environment) {
-        let rerun = SchedulerAction::RunFinalChecks {
-            head_sha: snapshot.run_root_head.clone().unwrap_or(payload.commit_sha),
-            code_tree_oid: payload.code_tree_oid,
-            required_project_checks: snapshot.all_required_project_checks(),
-        };
         return check_environment_fault(
             snapshot,
             &check_id,
@@ -248,6 +253,7 @@ pub(crate) fn enter_final_verification_if_done(
             head_sha: head,
             code_tree_oid: tree,
             required_project_checks: snapshot.all_required_project_checks(),
+            force_kind: None,
         });
     }
 }

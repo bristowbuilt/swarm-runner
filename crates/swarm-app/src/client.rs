@@ -10,6 +10,7 @@ use std::time::Duration;
 use reqwest::Method;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use swarm_core::controls::ModelReassignment;
 use swarm_core::ids::{DecisionCardId, RepoId, RunId, TicketId};
 use swarm_git::{ApplyOutcome, GcReport};
 use swarm_github::PullRequestInfo;
@@ -19,9 +20,9 @@ use crate::auth::read_hub_token;
 use crate::dto::{
     BabysitterStepResponse, BabysittersResponse, DecisionsResponse, DeletedResponse,
     DoctorResponse, ErrorBody, GcRequest, HUB_SERVICE, HealthResponse, LaunchRunRequest,
-    LaunchRunResponse, OkResponse, PrLandRequest, RegisterRepoRequest, ReposResponse,
-    ResolveDecisionRequest, RunSnapshotResponse, RunsResponse, StartBabysitterRequest,
-    SteerRequest, StepsResponse, UpdateRepoRequest,
+    LaunchRunResponse, OkResponse, PrLandRequest, ReassignModelRequest, RegisterRepoRequest,
+    ReposResponse, RerunStepRequest, ResolveDecisionRequest, RunSnapshotResponse, RunsResponse,
+    StartBabysitterRequest, SteerRequest, StepsResponse, UpdateRepoRequest,
 };
 use crate::error::AppError;
 use crate::http::is_loopback_authority;
@@ -227,6 +228,37 @@ impl HubHttpClient {
     ) -> Result<StepsResponse, AppError> {
         let query: Vec<(&str, &str)> = step_id.map(|id| ("step_id", id)).into_iter().collect();
         self.get(&format!("/api/runs/{run_id}/steps"), &query).await
+    }
+
+    pub async fn rerun_step(
+        &self,
+        run_id: &RunId,
+        step_id: &str,
+        actor: Option<&str>,
+    ) -> Result<OkResponse, AppError> {
+        let clean = !step_id.is_empty()
+            && step_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !clean {
+            return Err(AppError::InvalidInput(format!(
+                "invalid step id: '{step_id}'"
+            )));
+        }
+        let body = RerunStepRequest {
+            actor: actor.map(str::to_owned),
+        };
+        self.post(&format!("/api/runs/{run_id}/steps/{step_id}/rerun"), &body)
+            .await
+    }
+
+    pub async fn reassign_model(
+        &self,
+        run_id: &RunId,
+        req: ReassignModelRequest,
+    ) -> Result<ModelReassignment, AppError> {
+        self.post(&format!("/api/runs/{run_id}/models/reassign"), &req)
+            .await
     }
 
     pub async fn pause_run(&self, run_id: &RunId) -> Result<OkResponse, AppError> {

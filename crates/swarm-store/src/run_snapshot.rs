@@ -24,7 +24,7 @@ const META_COLS: &str = "run_id, repo_id, rigour, state, paused_from, pause_reas
     run_root_head, code_tree_oid, unreviewed_commits, changed_file_count, cli_override_reason, \
     verify_sandbox_override, current_spec_file_hashes_json, ticket_builders_json, \
     completed_council_fix_rounds, next_decision_seq, next_council_seq, active_council_id, \
-    held_json";
+    held_json, step_reruns_json, model_reassignments_json, reduced_councils_json";
 const TICKET_COLS: &str = "id, ord, title, goal, state, owned_paths, depends_on, \
     acceptance_scenarios_json, base_sha, head_sha, merged_sha, revision_count, updated_at";
 const SPEC_COLS: &str = "id, ord, ticket_id, version, author, commit_sha, test_paths, \
@@ -286,7 +286,8 @@ fn save_meta(tx: &Transaction<'_>, s: &RunSnapshot) -> Result<(), StoreError> {
     tx.execute(
         &format!(
             "INSERT OR REPLACE INTO run_meta (singleton_id, {META_COLS}) VALUES (1, ?1, ?2, ?3, \
-             ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)"
+             ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, \
+             ?21, ?22, ?23, ?24, ?25, ?26)"
         ),
         params![
             s.run_id.as_str(),
@@ -316,6 +317,9 @@ fn save_meta(tx: &Transaction<'_>, s: &RunSnapshot) -> Result<(), StoreError> {
             int(s.next_council_seq, "next_council_seq")?,
             s.council.as_ref().map(|c| c.id.as_str()),
             json(&s.held)?,
+            json(&s.step_reruns)?,
+            json(&s.model_reassignments)?,
+            json(&s.reduced_councils)?,
         ],
     )?;
     Ok(())
@@ -351,6 +355,9 @@ fn meta_from_row(row: &Row<'_>) -> Result<(RunSnapshot, Option<String>), StoreEr
         next_decision_seq: c.uint("next_decision_seq")?,
         next_council_seq: c.uint("next_council_seq")?,
         held: c.json("held_json")?,
+        step_reruns: c.json("step_reruns_json")?,
+        model_reassignments: c.json("model_reassignments_json")?,
+        reduced_councils: c.json("reduced_councils_json")?,
     };
     Ok((snap, c.opt_text("active_council_id")?))
 }

@@ -62,6 +62,7 @@ fn body_reports_spend_badge_and_waived_gates() {
         output_tokens: 20,
         cost_usd: Some(1.234),
         degraded_single_family: false,
+        council_notes: Vec::new(),
         waived_gates: Vec::new(),
     };
     let plain = render_pr_body(&summary);

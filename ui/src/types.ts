@@ -131,6 +131,68 @@ export interface CouncilFinding {
   audit_note: string | null;
 }
 
+export interface DroppedJudge {
+  member: string;
+  family: ModelFamily;
+  reason?: string | null;
+}
+
+export interface ReducedCouncilRecord {
+  round_id: string;
+  configured_judges: number;
+  active_judges: number;
+  dropped_judges: DroppedJudge[];
+  degraded_single_family: boolean;
+}
+
+export type ModelTarget =
+  | { kind: "role"; name: "coordinator" | "spec_author" | "builder" | "verifier" }
+  | { kind: "member"; name: string };
+
+export interface ModelReassignmentInput {
+  target?: ModelTarget | null;
+  driver?: string | null;
+  provider: string;
+  model: string;
+  override_family_rule?: boolean;
+  reason?: string | null;
+}
+
+export interface ModelReassignment {
+  target: ModelTarget;
+  driver: string;
+  provider: string;
+  model: string;
+  family: ModelFamily;
+  family_rule_override?: string | null;
+  actor: string;
+  reason?: string | null;
+  created_at_utc: string;
+}
+
+export interface EffectiveModelEntry {
+  driver: string;
+  provider: string;
+  model: string;
+  family: ModelFamily;
+  reassigned: boolean;
+}
+
+export interface WaivedCheckSummary {
+  gate_id: string;
+  card_id: string | null;
+  code_tree_oid: string | null;
+  note: string | null;
+}
+
+export interface RunControlsView {
+  role_models: Record<string, EffectiveModelEntry>;
+  member_models: Record<string, EffectiveModelEntry>;
+  model_reassignments: ModelReassignment[];
+  waived_checks: WaivedCheckSummary[];
+  reduced_councils: ReducedCouncilRecord[];
+}
+
 export interface CouncilRound {
   id: string;
   head_sha: string;
@@ -142,6 +204,7 @@ export interface CouncilRound {
   degraded_single_family: boolean;
   status: "judging" | "auditing" | "fixing" | "passed" | "escalated";
   findings: CouncilFinding[];
+  dropped_judges?: DroppedJudge[];
 }
 
 export type DecisionKind = "gate_override" | "budget_pause" | "council_escalation" | "environment_fault";
@@ -200,6 +263,8 @@ export interface RunSnapshot {
   completed_council_fix_rounds: number;
   cli_override_reason: string | null;
   verify_sandbox_override?: "enforced" | "off" | null;
+  model_reassignments?: ModelReassignment[];
+  reduced_councils?: ReducedCouncilRecord[];
 }
 
 export interface MemberRecord {
@@ -246,6 +311,16 @@ export interface RunSnapshotResponse {
   messages: BoardMessage[];
   turn_usage: TurnUsageRow[];
   council_rounds: CouncilRound[];
+  controls?: RunControlsView;
+}
+
+export type StepRecord =
+  | { kind: "proof"; id: string; proof: ProofRecord }
+  | { kind: "turn"; id: string; turn: TurnUsageRow };
+
+export interface StepsResponse {
+  steps: StepRecord[];
+  controls?: RunControlsView;
 }
 
 export interface ApplyResult {
@@ -278,6 +353,8 @@ export interface ResolveDecisionBody {
   note?: string | null;
   new_max_cost_usd?: number | null;
   new_max_turns_per_worker?: number | null;
+  reassign?: ModelReassignmentInput | null;
+  drop_judge?: string | null;
 }
 
 export interface PrBabysitterRecord {
@@ -330,6 +407,9 @@ export type DomainEventName =
   | "usage_recorded"
   | "run_completed"
   | "run_error"
+  | "step_rerun_requested"
+  | "model_reassigned"
+  | "council_reduced"
   | "lagged";
 
 export interface DomainEvent {

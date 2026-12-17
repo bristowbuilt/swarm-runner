@@ -71,6 +71,25 @@ pub(crate) async fn mirror(
         hub.update_run_budget(run_id, b.max_cost_usd, b.max_turns_per_worker, &now)
             .await?;
     }
+    for reassignment in next
+        .model_reassignments
+        .iter()
+        .skip(prev.model_reassignments.len())
+    {
+        events.push(DomainEvent::ModelReassigned {
+            run_id: run_id.clone(),
+            reassignment: reassignment.clone(),
+        });
+    }
+    for record in &next.reduced_councils {
+        let unchanged = prev.reduced_councils.iter().any(|r| r == record);
+        if !unchanged {
+            events.push(DomainEvent::CouncilReduced {
+                run_id: run_id.clone(),
+                record: record.clone(),
+            });
+        }
+    }
     Ok(events)
 }
 

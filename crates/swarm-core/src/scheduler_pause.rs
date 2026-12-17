@@ -8,6 +8,7 @@ use crate::error::CoreError;
 use crate::gates::{DecisionCard, DecisionKind, DecisionStatus, ProofKind, gate_for};
 use crate::ids::MemberName;
 use crate::ports::{DETAIL_OUTPUT_BYTES, Fault, TurnStatus, check_failure_detail, tail};
+use crate::scheduler_controls::environment_fault_options;
 use crate::scheduler_messages::{SchedulerAction, StepRerun};
 use crate::scheduler_types::{PauseReason, RunSnapshot, RunState};
 
@@ -126,28 +127,34 @@ fn environment_fault(
     detail: &str,
     action: SchedulerAction,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
+    snapshot.record_step_rerun(step.to_owned(), action.clone());
     let rerun = StepRerun {
         step: step.to_owned(),
         action,
     };
-    if let Some(card) = snapshot
-        .decisions
-        .iter_mut()
-        .find(|c| c.status == DecisionStatus::Pending && c.kind == DecisionKind::EnvironmentFault)
-    {
-        if !card.reruns.iter().any(|r| r.action == rerun.action) {
-            card.reruns.push(rerun);
+    if let Some(idx) = snapshot.decisions.iter().position(|c| {
+        c.status == DecisionStatus::Pending && c.kind == DecisionKind::EnvironmentFault
+    }) {
+        if !snapshot.decisions[idx]
+            .reruns
+            .iter()
+            .any(|r| r.action == rerun.action)
+        {
+            snapshot.decisions[idx].reruns.push(rerun);
         }
+        let reruns = snapshot.decisions[idx].reruns.clone();
+        let options = environment_fault_options(snapshot, &reruns);
+        snapshot.decisions[idx].options = options;
         let _ = write!(
-            card.body,
+            snapshot.decisions[idx].body,
             "\n\nAlso failed: {title}\n--- error ---\n{detail}"
         );
         return Ok(Vec::new());
     }
     let body = format!(
         "The machine or provider failed step {step}, not the code. Fix the cause, then approve \
-         to re-run every failed step (cancel ends the run). The full record: `swarm-runner \
-         steps <run> {step}`.\n\n--- error ---\n{detail}"
+         to re-run every failed step (or choose another recovery option; cancel ends the run). \
+         The full record: `swarm-runner steps <run> {step}`.\n\n--- error ---\n{detail}"
     );
     let actions = open_pause_decision(
         snapshot,
@@ -157,8 +164,10 @@ fn environment_fault(
         title,
         body,
     )?;
+    let options = environment_fault_options(snapshot, std::slice::from_ref(&rerun));
     if let Some(card) = snapshot.decisions.last_mut() {
         card.reruns.push(rerun);
+        card.options = options;
     }
     Ok(actions)
 }
