@@ -58,6 +58,17 @@ fn claude_usage_limit_is_quota_and_other_errors_fail() {
         failed.status,
         TurnStatus::Failed("error_during_execution".into())
     );
+    // Text before the error result is kept, and the error still decides the status.
+    let partial = feed(
+        claude_cli::apply_line,
+        &[
+            r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Let me edit src/a.rs"}]}}"#,
+            r#"{"type":"result","is_error":true,"result":"Claude AI usage limit reached|1700000000"}"#,
+        ],
+    )
+    .finish(true, "");
+    assert_eq!(partial.status, TurnStatus::QuotaExhausted);
+    assert_eq!(partial.final_text, "Let me edit src/a.rs");
     let crashed = TurnAccumulator::default().finish(false, "segfault");
     assert_eq!(crashed.status, TurnStatus::Failed("segfault".into()));
 }
@@ -95,6 +106,21 @@ fn codex_jsonl_yields_thread_text_and_split_cached_usage() {
 
 #[test]
 fn codex_failures_classify_as_quota_or_failed() {
+    // `turn.failed` after text on a clean exit still fails the turn; the text is kept.
+    let after_text = feed(
+        codex_cli::apply_line,
+        &[
+            r#"{"type":"error","message":"Reconnecting... 1/5"}"#,
+            r#"{"type":"item.completed","item":{"type":"agent_message","text":"Let me edit src/a.rs"}}"#,
+            r#"{"type":"turn.failed","error":{"message":"stream disconnected"}}"#,
+        ],
+    )
+    .finish(true, "");
+    assert_eq!(
+        after_text.status,
+        TurnStatus::Failed("stream disconnected".into())
+    );
+    assert_eq!(after_text.final_text, "Let me edit src/a.rs");
     let quota = feed(
         codex_cli::apply_line,
         &[r#"{"type":"turn.failed","error":{"message":"You've hit your usage limit."}}"#],

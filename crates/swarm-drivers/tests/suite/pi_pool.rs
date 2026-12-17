@@ -146,3 +146,58 @@ async fn a_silent_pi_turn_stalls_on_the_inactivity_limit_with_usage_kept() -> R 
     exec.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn a_terminal_pi_error_after_text_decides_the_status_and_keeps_the_text() -> R {
+    let scene = Scene::new()?;
+    let fake = scene.script("pi", FAKE_PI)?;
+    let exec = LiveDriverExecutor::default();
+    for (prompt, quota) in [("tool-quota", true), ("tool-error", false)] {
+        let out = exec
+            .execute_turn(
+                &scene.request(DriverKind::PiRpc, &fake, prompt)?,
+                TURN,
+                idle(),
+            )
+            .await?;
+        if quota {
+            assert_eq!(out.status, TurnStatus::QuotaExhausted, "{out:?}");
+        } else {
+            assert_eq!(
+                out.status,
+                TurnStatus::Failed("terminated: socket hang up".into()),
+                "{out:?}"
+            );
+        }
+        assert_eq!(out.final_text, "Let me edit src/a.rs", "{out:?}");
+        assert_eq!(out.usage.input_tokens, 7, "both messages counted");
+    }
+
+    let out = exec
+        .execute_turn(
+            &scene.request(DriverKind::PiRpc, &fake, "recover")?,
+            TURN,
+            idle(),
+        )
+        .await?;
+    assert_eq!(out.status, TurnStatus::Completed, "pi retried: {out:?}");
+    assert_eq!(out.final_text, "edited src/a.rs");
+    exec.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pi_worker_dying_with_a_quota_message_is_quota_exhausted() -> R {
+    let scene = Scene::new()?;
+    let fake = scene.script("pi", FAKE_PI)?;
+    let exec = LiveDriverExecutor::default();
+    let req = scene.request(DriverKind::PiRpc, &fake, "quota-die")?;
+    let out = exec.execute_turn(&req, TURN, idle()).await?;
+    assert_eq!(out.status, TurnStatus::QuotaExhausted, "{out:?}");
+    assert!(
+        out.final_text.contains("exceeded your current quota"),
+        "{out:?}"
+    );
+    assert_eq!(exec.pi_pool().warm_count().await, 0, "dead worker evicted");
+    Ok(())
+}

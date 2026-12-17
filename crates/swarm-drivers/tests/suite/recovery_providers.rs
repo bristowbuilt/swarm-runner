@@ -222,6 +222,12 @@ fn only_a_reply_that_is_a_quota_notice_counts_as_quota() {
          limits. Resets in 6h18m17s.",
         "Claude AI usage limit reached. Your limit will reset at 5pm.",
         "You exceeded your current quota, please check your plan and billing details.",
+        "Claude AI usage limit reached|1741234567",
+        "5-hour limit reached \u{2219} resets 3pm",
+        "Weekly limit reached",
+        "Opus weekly limit reached \u{2219} resets Mon 9am",
+        "Out of extra usage",
+        "You're out of extra usage \u{b7} resets 3pm",
     ] {
         assert!(looks_like_quota_reply(notice), "{notice}");
     }
@@ -230,6 +236,9 @@ fn only_a_reply_that_is_a_quota_notice_counts_as_quota() {
         r#"{"verdict":"pass","note":"quota reached handling looks right; try again path ok"}"#,
         "Added a retry when the API says quota reached; the UI now says try again later.",
         "Fixed `quota exceeded` handling so users can upgrade.",
+        "Weekly limit reached is now shown in the settings page, see the diff",
+        "Out of extra usage handling is done; the banner shows it.",
+        "Weekly limit reached|see src/limits.rs",
         &format!(
             "Quota reached. Please upgrade. {}",
             "More detail. ".repeat(40)

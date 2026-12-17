@@ -126,14 +126,20 @@ pub fn apply_line(acc: &mut TurnAccumulator, line: &str) {
             acc.usage.cache_read_tokens = acc.usage.cache_read_tokens.saturating_add(cached);
             acc.usage.output_tokens = acc.usage.output_tokens.saturating_add(num("output_tokens"));
         }
-        "turn.failed" | "error" => {
+        // `error` events include recovered ones (`Reconnecting... 1/5`); `turn.failed` ends the
+        // turn whatever text came before it.
+        kind @ ("turn.failed" | "error") => {
             let message = event
                 .pointer("/error/message")
                 .or_else(|| event.get("message"))
                 .or_else(|| event.get("error"))
                 .and_then(Value::as_str)
                 .unwrap_or("codex turn failed");
-            acc.record_error(message);
+            if kind == "turn.failed" {
+                acc.record_failure(message);
+            } else {
+                acc.record_error(message);
+            }
         }
         _ => {}
     }

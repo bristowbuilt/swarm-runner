@@ -68,8 +68,7 @@ pub fn finish_prompt(mut acc: TurnAccumulator, response: &Value, stderr: &str) -
             .get("message")
             .and_then(Value::as_str)
             .map_or_else(|| error.to_string(), str::to_owned);
-        acc.record_error(&message);
-        acc.text.clear();
+        acc.record_failure(&message);
         return acc.finish(true, stderr);
     }
     let num = |key: &str| {
