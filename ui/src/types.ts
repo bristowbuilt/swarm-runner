@@ -186,6 +186,7 @@ export interface RunSnapshot {
   changed_file_count: number;
   completed_council_fix_rounds: number;
   cli_override_reason: string | null;
+  verify_sandbox_override?: "enforced" | "off" | null;
 }
 
 export interface MemberRecord {

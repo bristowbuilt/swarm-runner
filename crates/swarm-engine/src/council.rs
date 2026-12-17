@@ -9,7 +9,7 @@ use std::sync::Arc;
 use swarm_core::council::{AuditVerdict, CouncilFinding, CouncilRound};
 use swarm_core::gates::ProofKind;
 use swarm_core::ids::{CommitSha, MemberName, TicketId};
-use swarm_core::paths::verify_builder_paths;
+use swarm_core::paths::{verify_builder_paths, verify_protected_check_paths};
 use swarm_core::scheduler::{CoordinatorException, RunSnapshot, SchedulerEvent};
 use swarm_core::spec::SpecState;
 use swarm_core::ticket::TicketState;
@@ -198,13 +198,42 @@ pub(crate) async fn audit(
         .iter()
         .filter(|f| finding_ids.contains(&f.id))
         .collect();
+    let changed = changed_files_between(
+        ctx.repo_path(),
+        ctx.base_sha.as_str(),
+        round.head_sha.as_str(),
+    )
+    .await?;
+    let diff = unified_diff(
+        ctx.repo_path(),
+        ctx.base_sha.as_str(),
+        round.head_sha.as_str(),
+    )
+    .await?;
+    let changed_list = if changed.is_empty() {
+        "- (none)".to_owned()
+    } else {
+        changed
+            .iter()
+            .map(|p| format!("- `{p}`"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     let auditor = MemberName::parse(&scoped_name("audit", round_id))?;
     let worktree = ctx.workspaces.run_root_path().to_path_buf();
     let mut turn = TurnSpec::new(auditor.clone(), RoleId::Verifier, worktree);
     turn.lens = Some(VerifierLens::TraceAudit);
     turn.brief = format!(
-        "Run goal:\n{}\n\nBlind council findings to trace on the run-root head {}:\n{}",
+        "Run goal:\n{}\n\nBase..HEAD range: {}..{}\n\nChanged files ({}..{}):\n{}\n\nUnified diff ({}..{}):\n```diff\n{}\n```\n\nBlind council findings to trace on the run-root head {}:\n{}",
         ctx.goal.trim(),
+        ctx.base_sha,
+        round.head_sha,
+        ctx.base_sha,
+        round.head_sha,
+        changed_list,
+        ctx.base_sha,
+        round.head_sha,
+        clip(&diff, MAX_DIFF_BYTES),
         round.head_sha,
         describe(&findings)
     );
@@ -342,6 +371,9 @@ async fn fix_violations(
         .iter()
         .map(ToString::to_string)
         .collect();
+    if let Err(errs) = verify_protected_check_paths(&changed, &ctx.protected_check_paths) {
+        violations.extend(errs.iter().map(ToString::to_string));
+    }
     let hashes: BTreeMap<String, String> = hash_spec_files(repo, head.as_str(), &locked)
         .await?
         .into_iter()

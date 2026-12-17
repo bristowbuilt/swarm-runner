@@ -16,7 +16,7 @@ verification. It is alpha: the command line and Hub API may still change.
   `~/.swarm-runner/workspaces/`. Each builder gets its own ticket worktree. Your working copy
   is read only at launch, to fix the base commit.
 - **Cross-family plan gate.** At `standard` and `formal`, a read-only `plan_review` verifier
-  from a distinct model family performs a fast (~20s) structural audit of `@coordinator`'s
+  from a distinct model family performs a fast, single-turn structural audit of `@coordinator`'s
   proposed Diamond DAG — checking goal coverage, disjoint parallel slices, no overloaded
   monolith, a final integration seam for `[planning].integration_paths` and project/codegen
   manifests, and concrete `acceptance_scenarios` — with at most one bounded revision pass.
@@ -29,13 +29,15 @@ verification. It is alpha: the command line and Hub API may still change.
   Seatbelt (`sandbox-exec`) or Linux Bubblewrap (`bwrap`) with `sandbox.mode = "enforced"` by
   default. A worker may write only to its own worktree and named caches; `<hub-home>/hub.db`,
   `hub.token`, `runs/`, MCP configs, other runs' workspaces, and your credentials (`~/.ssh`,
-  `~/.config/gh`, `~/.aws`, `~/.gnupg` and similar) are unreadable to agents. Verification
-  checks (`jigs` and `[checks]`) default to `sandbox.verify = "off"` so host toolchains
-  (`cargo`, `swift`, `xcodebuild`, SDK caches and `.git` base diffs) run without gate-override
-  pauses; set `sandbox.verify = "enforced"` or pass `--verify-sandbox enforced` to confine
-  verification too. Windows has no supported OS sandbox: set `sandbox.mode = "off"` in
-  `~/.swarm-runner/config.toml` to run unsandboxed there. With `sandbox.mode = "enforced"`, a
-  missing sandbox stops the run rather than falling back silently.
+  `~/.config/gh`, `~/.aws`, `~/.gnupg` and similar) are unreadable during **agent turns**
+  (`sandbox.mode = "enforced"`). Repo verification checks (`jigs` and `[checks]`) default to
+  `sandbox.verify = "off"`, running local build/test commands with user privileges so host
+  toolchains (`cargo`, `swift`, `xcodebuild`, SDK caches and `.git` base diffs) run without
+  gate-override pauses; set `sandbox.verify = "enforced"` or pass `--verify-sandbox enforced`
+  to confine verification checks too. Windows has no supported OS sandbox: set
+  `sandbox.mode = "off"` in `~/.swarm-runner/config.toml` to run unsandboxed there. With
+  `sandbox.mode = "enforced"`, a missing sandbox stops the run rather than falling back
+  silently.
 - **Cross-family blind council.** At `standard` and `formal`, up to three blind judges from
   distinct healthy model families (3 judges when `>= 3` families are healthy, 2 when `2` are
   healthy, or 1 fresh blind judge recorded as degraded when only `1` family is healthy) review
@@ -59,7 +61,7 @@ Batch Council and formal verification:
 | --- | --- | --- |
 | `tweak` | small fixes | One builder in the isolated `run-root`. At most 8 changed files. Full jigs and repo `[checks].full` must pass. No per-ticket review, no council. |
 | `fast` | well-defined features and bugfixes | Ticket DAG with a `diff_review` verifier on every ticket. Fast checks run on each merge candidate and full checks on the final `HEAD`. No plan gate, no locked specs, no council. |
-| `standard` (default) | production work (**Batch Council**) | Diamond DAG + ~20s cross-family Plan Gate (`plan_review`) -> Parallel Builders -> Merge Train (`fast` jigs + `[checks].fast`) -> Repo Checks (`full` jigs + `[checks].full`) -> up to 3-family Blind Council + Stage-2 `trace_audit` with up to 3 fix rounds. |
+| `standard` (default) | production work (**Batch Council**) | Diamond DAG + fast, single-turn cross-family Plan Gate (`plan_review`) -> Parallel Builders -> Merge Train (`fast` jigs + `[checks].fast`) -> Repo Checks (`full` jigs + `[checks].full`) -> up to 3-family Blind Council + Stage-2 `trace_audit` with up to 3 fix rounds. |
 | `formal` | high-stakes changes | `standard`, plus Locked-Spec PDD (`@spec-author` writes failing red tests, `spec_review` approves and hash-locks them), per-ticket `diff_review`, and mandatory TLA+/TLC model checking of `.swarm/formal/**/*.tla`. |
 
 ## Roles
@@ -193,7 +195,7 @@ model = "claude-sonnet-4-5"
 | Section | Keys & behavior |
 | --- | --- |
 | `[project]` | `name`, `rigour` (`tweak` \| `fast` \| `standard` \| `formal`), `jigs` (overrides marker auto-detection). |
-| `[planning]` | `integration_paths` (glob list reserved for the final integration seam ticket) and `notes` (injected into `@coordinator` kickoff and `plan_review`). |
+| `[planning]` | `integration_paths` (glob list injected into `@coordinator` kickoff and `plan_review` as guidance for reserving paths to the final integration seam ticket, not a hard path fence) and `notes` (injected alongside it into `@coordinator` kickoff and `plan_review`). |
 | `[checks]` | `fast` and `full` argv arrays (`Vec<Vec<String>>`), spawned directly without a shell after language jigs. Exact `"{base_sha}"` tokens are replaced with the run's base commit SHA. |
 | `[sandbox]` | `mode` for agent turns (default `"enforced"`) and `verify` for mechanical checks (default `"off"`). `extra_writable_caches` is owner-only (`~/.swarm-runner/config.toml`). |
 | `[budget]` | `max_cost_usd`, `max_turns_per_worker`, `max_concurrent_agent_turns`, `max_concurrent_build_jobs`, plus owner-only `max_council_fix_rounds` (`<= 10`; defaults to `3` at `standard`/`formal`). |
@@ -202,8 +204,10 @@ model = "claude-sonnet-4-5"
 
 Built-in jigs (`rust`, `typescript`, `python`, `swift`, `openapi`, `sql-migrations`) live in
 [`packs/jigs/`](packs/jigs) and are compiled into the binary. A repo can add or override jigs
-in `.swarm/jigs/<id>/check`. Repo jigs, `.swarm/rules/*.md` and `.swarm.toml` are always read
-from `<base_sha>`, so a builder cannot weaken the checks it is judged by.
+in `.swarm/jigs/<id>/check`. Repo jigs (`.swarm/jigs/`), `.swarm/rules/*.md` and `.swarm.toml`
+are always read from `<base_sha>`, script files directly referenced in `[checks]` argv at
+`<base_sha>` are fenced against builder edits, and project source, test and manifest files
+executed in the worktree are audited by the Blind Council.
 
 ## Security and trust boundaries
 

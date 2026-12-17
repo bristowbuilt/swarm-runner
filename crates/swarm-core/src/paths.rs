@@ -1,3 +1,6 @@
+use std::collections::BTreeSet;
+
+use crate::config::ChecksConfig;
 use crate::error::CoreError;
 
 /// Normalizes a repo-relative path (`/` separators, collapsing `.` and `//`),
@@ -293,4 +296,85 @@ pub fn is_code_tree_excluded(path: &str) -> bool {
             || norm == ".swarm/bench"
             || norm.starts_with(".swarm/bench/")
     })
+}
+
+const EDITABLE_MANIFEST_BASENAMES: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.lock",
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "tsconfig.json",
+    "pyproject.toml",
+    "requirements.txt",
+    "setup.py",
+    "Package.swift",
+    "Package.resolved",
+    "project.yml",
+    "Makefile",
+];
+
+fn is_editable_project_manifest(norm_path: &str) -> bool {
+    let basename = norm_path.rsplit('/').next().unwrap_or(norm_path);
+    EDITABLE_MANIFEST_BASENAMES.contains(&basename)
+        || norm_path
+            .split('/')
+            .any(|seg| seg.ends_with(".xcodeproj") || seg.ends_with(".xcworkspace"))
+}
+
+/// Sorted, deduplicated normalized repo-relative files referenced in `checks.fast` or
+/// `checks.full` argv tokens that exist in `base_files`, excluding standard editable manifests.
+pub fn protected_check_paths(checks: &ChecksConfig, base_files: &[String]) -> Vec<String> {
+    let base_set: BTreeSet<String> = base_files
+        .iter()
+        .filter_map(|p| normalize_repo_path(p))
+        .collect();
+    if base_set.is_empty() {
+        return Vec::new();
+    }
+    let mut protected = BTreeSet::new();
+    for arg in checks.fast.iter().chain(&checks.full).flatten() {
+        if let Some(norm) = normalize_repo_path(arg)
+            && base_set.contains(&norm)
+            && !is_editable_project_manifest(&norm)
+        {
+            protected.insert(norm);
+        }
+    }
+    protected.into_iter().collect()
+}
+
+/// Rejects edits to `[checks]` script files committed at `base_sha` (ASCII case-insensitive).
+pub fn verify_protected_check_paths(
+    changed_files: &[String],
+    protected_paths: &[String],
+) -> Result<(), Vec<CoreError>> {
+    if changed_files.is_empty() || protected_paths.is_empty() {
+        return Ok(());
+    }
+    let protected_lower: BTreeSet<String> = protected_paths
+        .iter()
+        .filter_map(|p| normalize_repo_path(p))
+        .map(|p| p.to_ascii_lowercase())
+        .collect();
+    if protected_lower.is_empty() {
+        return Ok(());
+    }
+    let mut errors = Vec::new();
+    for raw in changed_files {
+        if let Some(norm) = normalize_repo_path(raw)
+            && protected_lower.contains(&norm.to_ascii_lowercase())
+        {
+            errors.push(CoreError::OwnedPathViolation {
+                path: norm,
+                reason: "cannot modify protected [checks] file from base commit".to_owned(),
+            });
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
 }

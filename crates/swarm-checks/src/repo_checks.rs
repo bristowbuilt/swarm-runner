@@ -32,6 +32,19 @@ pub(crate) async fn run_configured_checks(
 ) -> Result<CheckOutcome, CheckError> {
     let cmds = commands_for(ctx, mode);
     if cmds.is_empty() {
+        if mode == JigMode::Fast
+            && jig_outcome.is_none()
+            && !ctx.effective_config.checks.full.is_empty()
+        {
+            return Ok(ctx.outcome(
+                mode.proof_kind(),
+                CheckStatus::Passed,
+                "fast check: no fast jigs or [checks].fast configured (deferred to [checks].full)"
+                    .to_owned(),
+                None,
+                0,
+            ));
+        }
         return Ok(jig_outcome.unwrap_or_else(|| {
             ctx.outcome(
                 mode.proof_kind(),

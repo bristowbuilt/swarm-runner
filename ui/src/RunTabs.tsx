@@ -39,8 +39,8 @@ export function TicketsTab({ data, reload }: TabProps) {
                   <div className="muted">{t.goal}</div>
                   {t.acceptance_scenarios.length > 0 && (
                     <ul className="muted small">
-                      {t.acceptance_scenarios.map((s) => (
-                        <li key={s}>{s}</li>
+                      {t.acceptance_scenarios.map((scenario, i) => (
+                        <li key={`${i}-${scenario}`}>{scenario}</li>
                       ))}
                     </ul>
                   )}

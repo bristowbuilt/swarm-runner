@@ -131,6 +131,11 @@ const SNAPSHOT_CASES: &[(&str, &str, &str)] = &[
         "run_meta",
         "active_council_id",
     ),
+    (
+        "UPDATE run_meta SET verify_sandbox_override = 'bogus'",
+        "run_meta",
+        "verify_sandbox_override",
+    ),
 ];
 
 #[tokio::test]

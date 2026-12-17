@@ -183,15 +183,19 @@ impl CheckRunner {
         } else {
             base.map_or("-", CommitSha::as_str)
         };
+        let deferred_full = mode == JigMode::Fast
+            && self.jigs.jigs().is_empty()
+            && cmds.is_empty()
+            && !ctx.effective_config.checks.full.is_empty();
         let extra = format!(
-            "jigs={};base={base_key};checks={cmds:?}",
+            "jigs={};base={base_key};checks={cmds:?};deferred_full={deferred_full}",
             self.jigs.signature()
         );
         let key = Self::key(&ctx, mode.proof_kind(), extra);
         let run = || async {
             let _slot = self.limiter.acquire().await?;
             let env = swarm_git::cache::sccache_env();
-            let jig_outcome = if self.jigs.jigs().is_empty() && !cmds.is_empty() {
+            let jig_outcome = if self.jigs.jigs().is_empty() {
                 None
             } else {
                 Some(self.jigs.run(mode, &ctx, base, &env).await?)

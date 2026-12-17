@@ -13,7 +13,7 @@ use swarm_core::ids::{
 use swarm_core::scheduler::{PauseReason, RunSnapshot, RunState};
 use swarm_core::spec::{CriterionVerdict, RedTestEvidence, SpecRecord, SpecState, SpecVerdict};
 use swarm_core::ticket::{Ticket, TicketState};
-use swarm_core::types::{BudgetConfig, ModelFamily, Rigour, UsageMetrics};
+use swarm_core::types::{BudgetConfig, ModelFamily, Rigour, SandboxMode, UsageMetrics};
 use swarm_store::{HubStore, RunStore};
 use tempfile::TempDir;
 
@@ -314,6 +314,7 @@ pub(crate) fn populated_snapshot() -> Res<RunSnapshot> {
     snap.changed_file_count = 7;
     snap.completed_council_fix_rounds = 1;
     snap.cli_override_reason = Some("owner said so".to_owned());
+    snap.verify_sandbox_override = Some(SandboxMode::Enforced);
     snap.next_decision_seq = 4;
     snap.next_council_seq = 2;
     Ok(snap)

@@ -697,7 +697,7 @@ def _resolve_smoke_binary(binary_arg: Optional[str]) -> Path:
     debug_bin = REPO_ROOT / "target" / "debug" / exe
     if shutil.which("cargo", path=_env().get("PATH")) is not None:
         proc = _run_cmd(["cargo", "build", "-q", "-p", "swarm-cli"], cwd=REPO_ROOT, timeout=600)
-        if proc.returncode != 0 and not debug_bin.is_file():
+        if proc.returncode != 0:
             raise ValueError(f"failed building target/debug/{exe}: {proc.stderr.strip() or proc.stdout.strip()}")
     if debug_bin.is_file():
         return debug_bin.resolve()

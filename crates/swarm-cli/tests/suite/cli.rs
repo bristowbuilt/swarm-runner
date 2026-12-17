@@ -339,6 +339,27 @@ async fn check_runs_configured_repo_checks_and_honors_verify_sandbox_flag() -> R
     .err()
     .ok_or("accepted verify-sandbox over hub-url")?;
     assert!(err.contains("--verify-sandbox"), "{err}");
+
+    let err = run_cli_output(argv(&[
+        "--hub-home",
+        h,
+        "--hub-url",
+        "http://127.0.0.1:7742",
+        "run",
+        "--repo",
+        r,
+        "--goal",
+        "g",
+        "--allow-override-reason",
+        "why",
+    ]))
+    .await
+    .err()
+    .ok_or("accepted allow-override-reason over hub-url")?;
+    assert!(
+        err.contains("invalid input") && err.contains("--allow-override-reason"),
+        "{err}"
+    );
     Ok(())
 }
 

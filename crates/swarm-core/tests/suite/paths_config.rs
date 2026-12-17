@@ -1,8 +1,9 @@
 use proptest::prelude::*;
+use swarm_core::config::ChecksConfig;
 use swarm_core::error::CoreError;
 use swarm_core::paths::{
     is_code_tree_excluded, matches_owned_path, normalize_repo_path, paths_overlap,
-    verify_builder_paths, verify_owned_paths,
+    protected_check_paths, verify_builder_paths, verify_owned_paths, verify_protected_check_paths,
 };
 use swarm_core::ports::{ConfigLayer, DriverKind, EffectiveConfig, merge_config_layers};
 use swarm_core::spec::check_non_hollow_test_source;
@@ -90,6 +91,41 @@ fn owned_paths_protect_swarm_config_and_locked_specs() {
     assert!(
         matches!(&errors[0], CoreError::OwnedPathViolation { path, .. } if path == "tests/t1_spec.rs")
     );
+}
+
+#[test]
+fn protected_check_paths_fences_base_scripts_but_not_manifests_or_dirs() {
+    let w = |line: &str| {
+        line.split_whitespace()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let checks = ChecksConfig {
+        fast: vec![
+            w("python3 -B ./scripts/verify_contract.py --base {base_sha}"),
+            w("cargo test --manifest-path Cargo.toml"),
+        ],
+        full: vec![
+            w("sh scripts/verify_contract.py"),
+            w("sh tools/gate.sh Package.swift ios/Package.swift Makefile"),
+            w("xcodebuild -project ios/App.xcodeproj/project.pbxproj tests"),
+        ],
+    };
+    let base = w(
+        "Cargo.toml Package.swift ios/Package.swift Makefile ios/App.xcodeproj/project.pbxproj scripts/verify_contract.py tools/gate.sh tests/smoke.rs",
+    );
+    let protected = protected_check_paths(&checks, &base);
+    assert_eq!(protected, w("scripts/verify_contract.py tools/gate.sh"));
+    assert!(verify_protected_check_paths(&w("src/lib.rs Cargo.toml"), &protected).is_ok());
+    let errs = verify_protected_check_paths(&w("./Scripts/VERIFY_CONTRACT.py"), &protected)
+        .err()
+        .unwrap_or_default();
+    assert!(matches!(
+        errs.as_slice(),
+        [CoreError::OwnedPathViolation { path, reason }]
+            if path == "Scripts/VERIFY_CONTRACT.py"
+                && reason == "cannot modify protected [checks] file from base commit"
+    ));
 }
 
 #[test]

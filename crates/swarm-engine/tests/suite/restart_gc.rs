@@ -2,15 +2,21 @@
 //! after the restart. GC never deletes a finished run that has not been applied.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use swarm_checks::{BoxFuture, CheckContext, CheckError, ProjectCheck, ProjectCheckRegistry};
+use swarm_core::gates::ProofKind;
 use swarm_core::ids::MemberName;
+use swarm_core::ports::{CheckOutcome, CheckStatus, ProjectCheckSpec, ProjectCheckTrigger};
 use swarm_core::scheduler::RunState;
-use swarm_core::types::{Rigour, RoleId};
-use swarm_engine::DecisionResolution;
+use swarm_core::types::{Rigour, RoleId, SandboxMode};
+use swarm_drivers::{DriverExecutor, MockDriverExecutor};
+use swarm_engine::{DecisionResolution, EngineManager};
 use swarm_store::HubStore;
 
-use crate::common::{Harness, Res, Script, WAIT, open_engine, spec};
+use crate::common::{
+    Harness, Res, Script, WAIT, commit_all, engine_options, git, open_engine, respond, spec, write,
+};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restart_reconciles_and_gc_protects_unapplied_runs() -> Res<()> {
@@ -113,5 +119,183 @@ async fn restart_reconciles_and_gc_protects_unapplied_runs() -> Res<()> {
     assert!(report.removed_dirs.contains(&done_dir));
     assert!(paused_dir.exists());
     engine.shutdown().await;
+    Ok(())
+}
+
+struct VerifySandboxProbe {
+    observed: Arc<Mutex<Vec<(SandboxMode, SandboxMode)>>>,
+}
+
+impl ProjectCheck for VerifySandboxProbe {
+    fn id(&self) -> &'static str {
+        "verify_sandbox_probe"
+    }
+
+    fn spec(&self) -> ProjectCheckSpec {
+        ProjectCheckSpec {
+            id: self.id().to_owned(),
+            description: "probe verify sandbox".to_owned(),
+            trigger: ProjectCheckTrigger::Always,
+        }
+    }
+
+    fn is_triggered<'a>(
+        &'a self,
+        ctx: &'a CheckContext,
+    ) -> BoxFuture<'a, Result<bool, CheckError>> {
+        self.observed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((ctx.sandbox.mode, ctx.effective_config.verify_sandbox_mode));
+        Box::pin(async move { Ok(true) })
+    }
+
+    fn run<'a>(&'a self, ctx: &'a CheckContext) -> BoxFuture<'a, Result<CheckOutcome, CheckError>> {
+        self.observed
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((ctx.sandbox.mode, ctx.effective_config.verify_sandbox_mode));
+        Box::pin(async move {
+            Ok(ctx.outcome(
+                ProofKind::ProjectCheck(self.id().to_owned()),
+                CheckStatus::Passed,
+                "probed verify sandbox".to_owned(),
+                None,
+                0,
+            ))
+        })
+    }
+}
+
+fn kernel_sandbox_usable() -> bool {
+    if cfg!(target_os = "macos") {
+        return true;
+    }
+    if cfg!(target_os = "linux") {
+        return std::process::Command::new("bwrap")
+            .args(["--ro-bind", "/", "/", "/bin/true"])
+            .status()
+            .is_ok_and(|s| s.success());
+    }
+    false
+}
+
+fn init_unconfigured_verify_repo(
+    root: &Path,
+) -> Res<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
+    let repo = root.join("repo");
+    let home = root.join("hub");
+    std::fs::create_dir_all(&repo)?;
+    git(&repo, &["init", "-q", "-b", "main"])?;
+    for (k, v) in [
+        ("user.name", "Owner"),
+        ("user.email", "owner@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(&repo, &["config", k, v])?;
+    }
+    // Repo and owner config leave `sandbox.verify` unset (default `off`).
+    write(
+        &repo,
+        ".swarm.toml",
+        "[checks]\nfull = [[\"git\", \"--version\"]]\n",
+    )?;
+    write(&repo, "src/base.txt", "base\n")?;
+    commit_all(&repo, "initial")?;
+    let config = home.join("owner-config.toml");
+    write(
+        &home,
+        "owner-config.toml",
+        "[sandbox]\nmode = \"off\"\n\n\
+         [models.default]\ndriver = \"claude_cli\"\nprovider = \"anthropic\"\nmodel = \"claude-sonnet\"\n\n\
+         [models.roles.verifier]\ndriver = \"acp\"\nprovider = \"antigravity\"\nmodel = \"gemini-pro\"\n",
+    )?;
+    Ok((repo, home, config))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verify_sandbox_override_persists_across_pause_and_reopen() -> Res<()> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, home, config) = init_unconfigured_verify_repo(tmp.path())?;
+
+    let script = Script {
+        cost_per_turn: 1.0,
+        ..Script::default()
+    };
+    let mock = Arc::new(MockDriverExecutor::with_handler(move |req| {
+        respond(req, &script)
+    }));
+
+    let driver: Arc<dyn DriverExecutor> = mock;
+    let mut opts1 = engine_options(&home, &config);
+    opts1.verify_sandbox_override = Some(SandboxMode::Enforced);
+    let engine1 =
+        EngineManager::open(opts1, Arc::clone(&driver), ProjectCheckRegistry::new()).await?;
+    let repo_entry = engine1.register_repo(&repo, None).await?;
+    let run = engine1
+        .launch_run(spec(
+            &repo_entry.id,
+            "sandboxed-verify",
+            "tickets: v1",
+            Rigour::Fast,
+            Some(1.5),
+        ))
+        .await?;
+    assert_eq!(engine1.wait_for_run(&run, WAIT).await?, RunState::Paused);
+    assert_eq!(
+        engine1.snapshot(&run).await?.verify_sandbox_override,
+        Some(SandboxMode::Enforced)
+    );
+    engine1.shutdown().await;
+
+    // Reopen with a fresh EngineManager where `verify_sandbox_override` is `None`.
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let mut checks2 = ProjectCheckRegistry::new();
+    checks2.register(Arc::new(VerifySandboxProbe {
+        observed: Arc::clone(&observed),
+    }))?;
+    let opts2 = engine_options(&home, &config);
+    assert_eq!(opts2.verify_sandbox_override, None);
+    let engine2 = EngineManager::open(opts2, Arc::clone(&driver), checks2).await?;
+    assert_eq!(
+        engine2.snapshot(&run).await?.verify_sandbox_override,
+        Some(SandboxMode::Enforced)
+    );
+
+    let card = engine2
+        .list_decisions(Some(&run))
+        .await?
+        .pop()
+        .ok_or("no budget card")?
+        .card;
+    engine2
+        .resolve_decision(
+            &run,
+            &card.id,
+            DecisionResolution {
+                approved: true,
+                new_max_cost_usd: Some(100.0),
+                ..DecisionResolution::default()
+            },
+        )
+        .await?;
+    let final_state = engine2.wait_for_run(&run, WAIT).await?;
+    let seen = observed
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert!(
+        !seen.is_empty(),
+        "final verification must inspect CheckContext after resume"
+    );
+    assert!(
+        seen.iter()
+            .all(|&(sbx, cfg)| sbx == SandboxMode::Enforced && cfg == SandboxMode::Enforced),
+        "resumed CheckContext must enforce verify sandbox: {seen:?}"
+    );
+    if kernel_sandbox_usable() {
+        assert_eq!(final_state, RunState::Completed);
+    }
+    engine2.shutdown().await;
     Ok(())
 }

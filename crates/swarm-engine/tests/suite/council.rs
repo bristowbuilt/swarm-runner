@@ -165,3 +165,67 @@ async fn single_family_degrades_to_one_blinded_judge() -> Res<()> {
     h.engine.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trace_audit_brief_includes_base_sha_changed_files_and_diff() -> Res<()> {
+    let script = Script {
+        p1_in_first_council: true,
+        ..Script::default()
+    };
+    let h = Harness::new(true, script).await?;
+    let run = h
+        .engine
+        .launch_run(spec(
+            &h.repo_entry.id,
+            "audit-brief",
+            "tickets: a1",
+            Rigour::Standard,
+            None,
+        ))
+        .await?;
+    assert_eq!(
+        h.engine.wait_for_run(&run, WAIT).await?,
+        RunState::Completed
+    );
+    let base_sha = h.engine.get_run(&run).await?.base_sha;
+    let audits: Vec<_> = h
+        .mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.lens == Some(VerifierLens::TraceAudit))
+        .collect();
+    assert_eq!(audits.len(), 1);
+    let audit = &audits[0];
+    assert!(
+        audit.prompt.contains(base_sha.as_str()),
+        "trace_audit prompt missing base_sha: {}",
+        audit.prompt
+    );
+    assert!(
+        audit.prompt.contains("- `src/a1.txt`"),
+        "trace_audit prompt missing changed file: {}",
+        audit.prompt
+    );
+    let diff_pos = audit
+        .prompt
+        .find("+done-a1")
+        .ok_or("trace_audit prompt missing base..head diff hunk")?;
+    let findings_pos = audit
+        .prompt
+        .find("Blind council findings to trace")
+        .ok_or("trace_audit prompt missing findings header")?;
+    assert!(
+        diff_pos < findings_pos,
+        "base..head diff must appear ahead of the findings list"
+    );
+    assert!(
+        audit
+            .sandbox
+            .denied_read_paths
+            .iter()
+            .any(|p| p.ends_with("/.git") || p.ends_with("\\.git")),
+        ".git must remain denied in trace_audit sandbox"
+    );
+    h.engine.shutdown().await;
+    Ok(())
+}

@@ -240,17 +240,7 @@ pub fn detect_jigs(files: &[String]) -> Vec<String> {
         root(&["pyproject.toml", "requirements.txt", "setup.py"]) || py_source,
         "python",
     );
-    let xcode = files.iter().any(|f| {
-        let subpath = f.strip_prefix("ios/").unwrap_or(f.as_str());
-        subpath
-            .split('/')
-            .next()
-            .is_some_and(|top| top.ends_with(".xcodeproj") && subpath.contains('/'))
-    });
-    add(
-        root(&["Package.swift", "ios/Package.swift"]) || xcode,
-        "swift",
-    );
+    add(root(&["Package.swift", "ios/Package.swift"]), "swift");
     add(
         root(&[
             "openapi.yaml",

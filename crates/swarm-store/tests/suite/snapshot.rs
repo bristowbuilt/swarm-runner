@@ -1,7 +1,7 @@
 //! Lossless `RunSnapshot` round-trips and member-row preservation.
 
 use swarm_core::ids::RunId;
-use swarm_core::types::{MemberRecord, MemberState, RoleId, VerifierLens};
+use swarm_core::types::{MemberRecord, MemberState, RoleId, SandboxMode, VerifierLens};
 use swarm_store::{MemberSessionRow, RunStore, StoreError};
 
 use crate::common::{TestResult, council, member, populated_snapshot, run_store, tid};
@@ -65,6 +65,7 @@ async fn resave_replaces_state_and_keeps_council_history() -> TestResult {
     snap.decisions.pop();
     snap.council = Some(council("council-2", 2)?);
     snap.cli_override_reason = None;
+    snap.verify_sandbox_override = Some(SandboxMode::Off);
     snap.paused_from = None;
     snap.pause_reason = None;
     store.save_snapshot(&snap).await?;
@@ -75,8 +76,9 @@ async fn resave_replaces_state_and_keeps_council_history() -> TestResult {
     assert_eq!(ids, ["council-1", "council-2"]);
     assert_eq!(rounds[0], council("council-1", 1)?);
 
-    // Clearing the active council keeps history but loads `None`.
+    // Clearing the active council and verify_sandbox_override keeps history and loads `None`.
     snap.council = None;
+    snap.verify_sandbox_override = None;
     store.save_snapshot(&snap).await?;
     assert_eq!(store.load_snapshot().await?, Some(snap));
     assert_eq!(store.list_council_rounds().await?.len(), 2);

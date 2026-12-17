@@ -183,3 +183,46 @@ async fn configured_repo_checks_run_with_base_sha_substitution_and_cache_separat
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn full_only_repo_checks_without_jigs_defer_fast_check_to_full() -> TestResult {
+    use std::sync::Arc;
+    use swarm_checks::{BuildJobLimiter, CheckCache, CheckRunner, ProjectCheckRegistry};
+
+    let repo = Repo::new()?;
+    repo.write(
+        ".swarm.toml",
+        "[checks]\nfull = [[\"git\", \"--version\"]]\n",
+    )?;
+    let base = repo.commit("full-only checks")?;
+    let absent = repo.scratch().join("absent-global.toml");
+    let cfg = load_effective_config_at_base(Some(&absent), &repo.path, &base).await?;
+    let jigs = JigRegistry::load_at_base(&repo.path, &base, &cfg.jigs).await?;
+    assert_eq!(jigs.jigs(), []);
+
+    let runner = CheckRunner::new(
+        jigs,
+        ProjectCheckRegistry::new(),
+        BuildJobLimiter::new(2)?,
+        Arc::new(CheckCache::new()),
+    );
+    let mut ctx = repo.ctx(&base, &base).await?;
+    ctx.effective_config = cfg;
+
+    let fast = runner.run_fast_check(&ctx, Some(&base)).await?;
+    assert_eq!(fast.status, CheckStatus::Passed, "{fast:?}");
+    assert_eq!(
+        fast.summary,
+        "fast check: no fast jigs or [checks].fast configured (deferred to [checks].full)"
+    );
+
+    let full = runner.run_full_check(&ctx).await?;
+    assert_eq!(full.status, CheckStatus::Passed, "{full:?}");
+
+    // Without `[checks].full` either, fast check still reports MissingTool.
+    let mut empty_ctx = ctx;
+    empty_ctx.effective_config.checks.full.clear();
+    let missing = runner.run_fast_check(&empty_ctx, Some(&base)).await?;
+    assert_eq!(missing.status, CheckStatus::MissingTool, "{missing:?}");
+    Ok(())
+}

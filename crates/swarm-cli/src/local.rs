@@ -120,11 +120,19 @@ pub(crate) async fn run_in_process(g: &Global, a: &RunArgs) -> Result<Option<Val
         }
         None => None,
     };
-    if g.hub_url.is_some() && a.verify_sandbox.is_some() {
-        return Err(AppError::InvalidInput(
-            "--verify-sandbox applies to in-process runs and cannot be sent over --hub-url"
-                .to_owned(),
-        ));
+    if g.hub_url.is_some() {
+        if override_reason.is_some() {
+            return Err(AppError::InvalidInput(
+                "--allow-override-reason applies to in-process runs and cannot be sent over --hub-url"
+                    .to_owned(),
+            ));
+        }
+        if a.verify_sandbox.is_some() {
+            return Err(AppError::InvalidInput(
+                "--verify-sandbox applies to in-process runs and cannot be sent over --hub-url"
+                    .to_owned(),
+            ));
+        }
     }
     let conn = Conn::local_with_verify_sandbox(g, false, a.verify_sandbox.map(Into::into)).await?;
     let result = async {

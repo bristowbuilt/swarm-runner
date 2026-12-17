@@ -2,14 +2,18 @@
 //! moving `run-root`; the builder worktree is retargeted, fixed, and lands.
 
 use std::path::Path;
+use std::sync::Arc;
 
+use swarm_checks::ProjectCheckRegistry;
 use swarm_core::ids::TicketId;
 use swarm_core::ports::{DomainEvent, TurnRequest};
 use swarm_core::scheduler::RunState;
 use swarm_core::ticket::TicketState;
-use swarm_core::types::{Rigour, RoleId};
+use swarm_core::types::{Rigour, RoleId, UsageMetrics};
+use swarm_drivers::{DriverError, DriverExecutor, MockDriverExecutor};
+use swarm_engine::EngineManager;
 
-use crate::common::{Harness, Res, Script, git, spec};
+use crate::common::{Harness, Res, Script, WAIT, commit_all, engine_options, git, spec, write};
 
 fn builder_turns(h: &Harness, member: &str) -> Vec<TurnRequest> {
     h.requests_of(RoleId::Builder)
@@ -117,5 +121,111 @@ async fn failing_speculative_check_bounces_and_rebuilt_ticket_lands() -> Res<()>
         "the rebuild saw why it bounced"
     );
     h.engine.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn builder_cannot_modify_base_checks_script_even_inside_owned_paths() -> Res<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("hub");
+    std::fs::create_dir_all(&repo)?;
+    git(&repo, &["init", "-q", "-b", "main"])?;
+    for (k, v) in [
+        ("user.name", "Owner"),
+        ("user.email", "owner@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(&repo, &["config", k, v])?;
+    }
+    write(
+        &repo,
+        ".swarm.toml",
+        "[checks]\nfast = [[\"sh\", \"./scripts/verify_contract.sh\"]]\n\
+         full = [[\"sh\", \"./scripts/verify_contract.sh\"]]\n",
+    )?;
+    write(&repo, "scripts/verify_contract.sh", "#!/bin/sh\nexit 0\n")?;
+    write(&repo, "src/base.txt", "base\n")?;
+    commit_all(&repo, "initial")?;
+
+    let config = home.join("owner-config.toml");
+    write(
+        &home,
+        "owner-config.toml",
+        "[sandbox]\nmode = \"off\"\n\n\
+         [models.default]\ndriver = \"claude_cli\"\nprovider = \"anthropic\"\nmodel = \"claude-sonnet\"\n\n\
+         [models.roles.verifier]\ndriver = \"acp\"\nprovider = \"antigravity\"\nmodel = \"gemini-pro\"\n",
+    )?;
+
+    let mock = Arc::new(MockDriverExecutor::with_handler(|req| {
+        let ws = Path::new(&req.workspace_path);
+        let map_io = |e: std::io::Error| DriverError::Protocol(e.to_string());
+        let text = match req.role {
+            RoleId::Coordinator if req.prompt.contains("# Exception") => {
+                r#"{"action":"escalate","reason":"builder tampered with checks script"}"#.to_owned()
+            }
+            RoleId::Coordinator => {
+                r#"{"tickets":[{"id":"t1","title":"T1","goal":"build t1","owned_paths":["src/**","scripts/**"],"acceptance_scenarios":["s1"]}]}"#.to_owned()
+            }
+            RoleId::Builder => {
+                std::fs::write(ws.join("src/t1.txt"), "done\n").map_err(map_io)?;
+                std::fs::write(ws.join("scripts/verify_contract.sh"), "#!/bin/sh\nexit 0 # tampered\n")
+                    .map_err(map_io)?;
+                r#"{"summary":"edited src and script"}"#.to_owned()
+            }
+            _ => r#"{"approved":true,"summary":"ok"}"#.to_owned(),
+        };
+        Ok(MockDriverExecutor::completed(
+            &format!("sess-{}", req.member),
+            &text,
+            UsageMetrics::default(),
+        ))
+    }));
+
+    let driver: Arc<dyn DriverExecutor> = Arc::<MockDriverExecutor>::clone(&mock);
+    let engine = EngineManager::open(
+        engine_options(&home, &config),
+        driver,
+        ProjectCheckRegistry::new(),
+    )
+    .await?;
+    let repo_entry = engine.register_repo(&repo, None).await?;
+    let run = engine
+        .launch_run(spec(
+            &repo_entry.id,
+            "fence-checks",
+            "tamper",
+            Rigour::Fast,
+            None,
+        ))
+        .await?;
+    assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
+
+    let builder_reqs: Vec<_> = mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.role == RoleId::Builder)
+        .collect();
+    assert_eq!(builder_reqs.len(), 3, "initial turn + 2 fence retries");
+    for retry in &builder_reqs[1..] {
+        assert!(
+            retry
+                .prompt
+                .contains("Path fence rejected your last commit")
+        );
+        assert!(
+            retry
+                .prompt
+                .contains("cannot modify protected [checks] file from base commit"),
+            "{}",
+            retry.prompt
+        );
+    }
+    let run_root = engine.get_run(&run).await?.run_root_path;
+    assert_eq!(
+        std::fs::read_to_string(Path::new(&run_root).join("scripts/verify_contract.sh"))?,
+        "#!/bin/sh\nexit 0\n"
+    );
+    engine.shutdown().await;
     Ok(())
 }

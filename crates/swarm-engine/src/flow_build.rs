@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::collections::BTreeMap;
 use std::path::Path;
 use swarm_core::ids::{CommitSha, MemberName, TicketId};
-use swarm_core::paths::verify_builder_paths;
+use swarm_core::paths::{verify_builder_paths, verify_protected_check_paths};
 use swarm_core::ports::CheckStatus;
 use swarm_core::scheduler::{CoordinatorException, SchedulerEvent};
 use swarm_core::spec::{SpecRecord, SpecState};
@@ -176,6 +176,9 @@ async fn fence(
             .iter()
             .map(ToString::to_string)
             .collect();
+    if let Err(errs) = verify_protected_check_paths(&candidate, &ctx.protected_check_paths) {
+        violations.extend(errs.iter().map(ToString::to_string));
+    }
     // A deleted spec file may not show in the diff (the spec commit came after the base).
     if let Some(spec) = locked {
         let hashes: BTreeMap<String, String> = current

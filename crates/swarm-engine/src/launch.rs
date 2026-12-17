@@ -1,43 +1,32 @@
 //! Launch preflights and per-run context assembly (shared by a fresh launch and a restart).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::Arc;
 
 use swarm_checks::{
-    CheckContext, CheckRunner, JigRegistry, ProjectCheckRegistry, load_effective_config_at_base,
-    load_repo_config_at_base, load_rules_at_base,
+    CheckContext, JigRegistry, load_effective_config_at_base, load_repo_config_at_base,
+    load_rules_at_base,
 };
-use swarm_core::config::{EffectiveConfig, validate_cost_cap};
+use swarm_core::config::validate_cost_cap;
 use swarm_core::ids::{CommitSha, RepoId, RunId, TicketId, TreeOid};
+use swarm_core::paths::protected_check_paths;
 use swarm_core::ports::DriverKind;
 use swarm_core::scheduler::{RunSnapshot, SchedulerEvent};
 use swarm_core::ticket::Ticket;
-use swarm_core::types::{Rigour, SandboxPolicy};
+use swarm_core::types::{Rigour, SandboxMode, SandboxPolicy};
 use swarm_git::RunWorkspaces;
-use swarm_git::tree::compute_code_tree_oid;
+use swarm_git::tree::{compute_code_tree_oid, list_files_at_commit};
 use swarm_store::{HubRepoEntry, HubRunEntry, RunStore};
-use tokio::sync::{mpsc, watch};
 
-use crate::context::{Msg, RunCtx, Shared};
+use crate::context::{Msg, Prepared, RunIdentity, RunParts, Shared, start_run};
 use crate::error::EngineError;
 use crate::gitx;
-use crate::mcp_server::AgentMcpServer;
 use crate::model_router::{configured_models, healthy_families};
 use crate::options::default_test_command;
 use crate::prompts::PlanTicket;
 use crate::runtime::RunRuntime;
 use crate::time::{now_utc, short_uuid};
-
-/// What a run reads once from its base commit and the host.
-pub(crate) struct Prepared {
-    pub config: EffectiveConfig,
-    pub rules: Vec<(String, String)>,
-    pub jigs: JigRegistry,
-    pub jig_hints: Vec<String>,
-    pub test_command: Option<Vec<String>>,
-    pub available: Vec<DriverKind>,
-}
 
 /// What the owner asks for in one launch.
 #[derive(Debug, Clone)]
@@ -99,6 +88,7 @@ pub(crate) async fn prepare(
     repo: &Path,
     base_sha: &CommitSha,
     rigour: Rigour,
+    verify_override: Option<SandboxMode>,
 ) -> Result<Prepared, EngineError> {
     // Always this Hub home's file (missing is fine): never `~/.swarm-runner/config.toml`
     // behind the back of a `--hub-home` Hub.
@@ -108,9 +98,11 @@ pub(crate) async fn prepare(
         .clone()
         .unwrap_or_else(|| shared.opts.hub_home.join("config.toml"));
     let mut config = load_effective_config_at_base(Some(&global), repo, base_sha).await?;
-    if let Some(verify_mode) = shared.opts.verify_sandbox_override {
+    if let Some(verify_mode) = verify_override {
         config.verify_sandbox_mode = verify_mode;
     }
+    let base_files = list_files_at_commit(repo, base_sha.as_str(), "").await?;
+    let protected_check_paths = protected_check_paths(&config.checks, &base_files);
     let rules = load_rules_at_base(repo, base_sha).await?;
     let jigs = JigRegistry::load_at_base(repo, base_sha, &config.jigs).await?;
     if jigs.jigs().is_empty() && config.checks.fast.is_empty() && config.checks.full.is_empty() {
@@ -147,114 +139,10 @@ pub(crate) async fn prepare(
         rules,
         jigs,
         jig_hints,
+        protected_check_paths,
         test_command,
         available,
     })
-}
-
-/// A `CheckRunner` over the run's jigs and the engine's project checks.
-fn check_runner(shared: &Shared, jigs: JigRegistry) -> Result<CheckRunner, EngineError> {
-    let mut registry = ProjectCheckRegistry::new();
-    for id in shared.project_checks.ids() {
-        if let Some(check) = shared.project_checks.get(id) {
-            registry.register(check)?;
-        }
-    }
-    let runner = CheckRunner::new(
-        jigs,
-        registry,
-        shared.build_jobs.clone(),
-        Arc::clone(&shared.check_cache),
-    );
-    Ok(if shared.opts.check_timeout.is_zero() {
-        runner
-    } else {
-        runner.with_default_timeout(shared.opts.check_timeout)
-    })
-}
-
-/// Identity of the run a context is built for.
-pub(crate) struct RunIdentity {
-    pub run_id: RunId,
-    pub repo_id: RepoId,
-    pub goal: String,
-    pub base_sha: CommitSha,
-    pub opt_in_flags: BTreeSet<String>,
-}
-
-/// Everything a run loop starts from; built (fallibly) before the run is recorded.
-pub(crate) struct RunParts {
-    pub prepared: Prepared,
-    pub workspaces: RunWorkspaces,
-    pub store: RunStore,
-    pub snapshot: RunSnapshot,
-    mcp: AgentMcpServer,
-    checks: CheckRunner,
-}
-
-impl RunParts {
-    pub(crate) async fn new(
-        shared: &Shared,
-        run_id: &RunId,
-        prepared: Prepared,
-        workspaces: RunWorkspaces,
-        store: RunStore,
-        snapshot: RunSnapshot,
-    ) -> Result<Self, EngineError> {
-        let checks = check_runner(shared, prepared.jigs.clone())?;
-        let mcp = AgentMcpServer::start(
-            run_id.clone(),
-            store.clone(),
-            &shared.opts.hub_home.join("mcp"),
-            shared.opts.bridge_command()?,
-        )
-        .await?;
-        Ok(Self {
-            prepared,
-            workspaces,
-            store,
-            snapshot,
-            mcp,
-            checks,
-        })
-    }
-}
-
-/// Builds the run context and starts its loop with `first`.
-pub(crate) fn start_run(
-    shared: &Arc<Shared>,
-    id: RunIdentity,
-    parts: RunParts,
-    first: Msg,
-) -> RunRuntime {
-    let (tx, rx) = mpsc::unbounded_channel();
-    let state = parts.snapshot.state;
-    let prepared = parts.prepared;
-    let ctx = Arc::new(RunCtx {
-        shared: Arc::clone(shared),
-        run_id: id.run_id,
-        repo_id: id.repo_id,
-        goal: id.goal,
-        base_sha: id.base_sha,
-        opt_in_flags: id.opt_in_flags,
-        checks: parts.checks,
-        config: prepared.config,
-        rules: prepared.rules,
-        jig_hints: prepared.jig_hints,
-        test_command: prepared.test_command,
-        available: prepared.available,
-        workspaces: Arc::new(parts.workspaces),
-        store: parts.store,
-        mcp: parts.mcp,
-        snapshot: RwLock::new(parts.snapshot),
-        tx,
-        cancel: watch::channel(false).0,
-        state: watch::channel(state).0,
-        member_locks: Mutex::new(HashMap::new()),
-        fix_heads: Mutex::new(Vec::new()),
-        exc_lock: tokio::sync::Mutex::new(()),
-    });
-    RunRuntime::start(ctx, rx, first)
 }
 
 /// Project checks triggered on the base commit (formal for `Formal`, configured plugins).
@@ -345,7 +233,8 @@ pub(crate) async fn launch(
             rigour.as_str()
         )));
     }
-    let prepared = prepare(shared, repo, &base_sha, rigour).await?;
+    let verify_override = shared.opts.verify_sandbox_override;
+    let prepared = prepare(shared, repo, &base_sha, rigour, verify_override).await?;
     let families: Vec<_> = healthy_families(&prepared.config, &prepared.available)
         .into_iter()
         .collect();
@@ -384,6 +273,7 @@ pub(crate) async fn launch(
         snapshot
             .cli_override_reason
             .clone_from(&req.cli_override_reason);
+        snapshot.verify_sandbox_override = verify_override;
         let db_dir = shared.run_db_dir(&run_id);
         tokio::fs::create_dir_all(&db_dir).await?;
         let store = RunStore::open(db_dir.join("run.db")).await?;
@@ -469,7 +359,17 @@ pub(crate) async fn resume(
         .await?
         .ok_or_else(|| EngineError::NotFound(format!("repo '{}'", entry.repo_id)))?;
     let repo_path = Path::new(&repo.path);
-    let prepared = prepare(shared, repo_path, &entry.base_sha, snapshot.rigour).await?;
+    let verify_override = snapshot
+        .verify_sandbox_override
+        .or(shared.opts.verify_sandbox_override);
+    let prepared = prepare(
+        shared,
+        repo_path,
+        &entry.base_sha,
+        snapshot.rigour,
+        verify_override,
+    )
+    .await?;
     let workspaces = RunWorkspaces::open_existing(
         shared.opts.workspace_root.clone(),
         repo_path,

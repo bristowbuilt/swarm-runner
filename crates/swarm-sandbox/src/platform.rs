@@ -93,25 +93,30 @@ fn compute_path() -> String {
 }
 
 #[cfg(not(windows))]
-fn rustup_toolchain_bins(home: &Path) -> Vec<String> {
+#[doc(hidden)]
+pub fn rustup_toolchain_bins(home: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(home.join(".rustup").join("toolchains")) else {
         return Vec::new();
     };
-    let mut bins: Vec<(bool, String)> = entries
+    let mut bins: Vec<(bool, String, String)> = entries
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            let bin = e.path().join("bin");
-            bin.is_dir().then(|| {
-                (
-                    !name.starts_with("stable"),
-                    bin.to_string_lossy().into_owned(),
-                )
-            })
+            let canon = std::fs::canonicalize(e.path().join("bin")).ok()?;
+            let path = canon
+                .is_dir()
+                .then(|| canon.to_string_lossy().into_owned())?;
+            (!is_transient_unix_entry(&path)).then_some((!name.starts_with("stable"), name, path))
         })
         .collect();
     bins.sort();
-    bins.into_iter().map(|(_, p)| p).collect()
+    let mut out = Vec::with_capacity(bins.len());
+    for (_, _, path) in bins {
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
 }
 
 #[cfg(not(windows))]

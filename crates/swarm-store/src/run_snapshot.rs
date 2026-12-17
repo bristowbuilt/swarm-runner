@@ -20,8 +20,8 @@ use crate::run_council::{load_round, save_round};
 const META_COLS: &str = "run_id, repo_id, rigour, state, paused_from, pause_reason, \
     required_project_checks_json, healthy_families_json, budget_json, usage_json, \
     run_root_head, code_tree_oid, unreviewed_commits, changed_file_count, cli_override_reason, \
-    current_spec_file_hashes_json, ticket_builders_json, completed_council_fix_rounds, \
-    next_decision_seq, next_council_seq, active_council_id";
+    verify_sandbox_override, current_spec_file_hashes_json, ticket_builders_json, \
+    completed_council_fix_rounds, next_decision_seq, next_council_seq, active_council_id";
 const TICKET_COLS: &str = "id, ord, title, goal, state, owned_paths, depends_on, \
     acceptance_scenarios_json, base_sha, head_sha, merged_sha, revision_count, updated_at";
 const SPEC_COLS: &str = "id, ord, ticket_id, version, author, commit_sha, test_paths, \
@@ -224,7 +224,7 @@ fn save_meta(tx: &Transaction<'_>, s: &RunSnapshot) -> Result<(), StoreError> {
     tx.execute(
         &format!(
             "INSERT OR REPLACE INTO run_meta (singleton_id, {META_COLS}) VALUES (1, ?1, ?2, ?3, \
-             ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)"
+             ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)"
         ),
         params![
             s.run_id.as_str(),
@@ -246,6 +246,7 @@ fn save_meta(tx: &Transaction<'_>, s: &RunSnapshot) -> Result<(), StoreError> {
             s.unreviewed_commits,
             int(s.changed_file_count, "changed_file_count")?,
             s.cli_override_reason,
+            enc_opt(s.verify_sandbox_override.as_ref())?,
             json(&s.current_spec_file_hashes)?,
             json(&s.ticket_builders)?,
             s.completed_council_fix_rounds,
@@ -283,6 +284,7 @@ fn meta_from_row(row: &Row<'_>) -> Result<(RunSnapshot, Option<String>), StoreEr
         changed_file_count: c.uint("changed_file_count")?,
         completed_council_fix_rounds: c.uint("completed_council_fix_rounds")?,
         cli_override_reason: c.opt_text("cli_override_reason")?,
+        verify_sandbox_override: c.opt_en("verify_sandbox_override")?,
         next_decision_seq: c.uint("next_decision_seq")?,
         next_council_seq: c.uint("next_council_seq")?,
     };

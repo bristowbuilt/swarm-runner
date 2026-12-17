@@ -44,7 +44,7 @@ fn markers_select_jigs() {
         "Cargo.toml",
         "web/package.json",
         "pyproject.toml",
-        "App.xcodeproj/project.pbxproj",
+        "Package.swift",
         "openapi.yaml",
         "migrations/001_init.sql",
     ]
@@ -61,12 +61,14 @@ fn markers_select_jigs() {
     // Python helper scripts in a Rust repo do not add the Python jig.
     let rust = ["Cargo.toml", "scripts/check_v2_limits.py"].map(str::to_owned);
     assert_eq!(detect_jigs(&rust), ["rust"]);
-    // Multi-language repo with SwiftPM / XcodeGen nested under `ios/`.
+    // Swift jig auto-detects only when Package.swift or ios/Package.swift is present.
+    assert_eq!(detect_jigs(&["Package.swift".to_owned()]), ["swift"]);
     let multilang_pkg = ["Cargo.toml", "ios/Package.swift"].map(str::to_owned);
     assert_eq!(detect_jigs(&multilang_pkg), ["rust", "swift"]);
-    let multilang_xcode =
-        ["Cargo.toml", "ios/SmokeApp.xcodeproj/project.pbxproj"].map(str::to_owned);
-    assert_eq!(detect_jigs(&multilang_xcode), ["rust", "swift"]);
+    let rust_xcode = ["Cargo.toml", "ios/SmokeApp.xcodeproj/project.pbxproj"].map(str::to_owned);
+    assert_eq!(detect_jigs(&rust_xcode), ["rust"]);
+    let ts_xcode = ["package.json", "ios/App.xcodeproj/project.pbxproj"].map(str::to_owned);
+    assert_eq!(detect_jigs(&ts_xcode), ["typescript"]);
 }
 
 #[tokio::test]

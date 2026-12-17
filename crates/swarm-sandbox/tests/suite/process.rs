@@ -90,7 +90,7 @@ mod unix {
     use std::path::Path;
     use std::process::Stdio;
 
-    use swarm_sandbox::platform::login_shell_path;
+    use swarm_sandbox::platform::{login_shell_path, rustup_toolchain_bins};
 
     use swarm_sandbox::ManagedChild;
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -114,6 +114,48 @@ mod unix {
         let sh = resolve_executable("sh").ok_or("sh not found")?;
         assert!(sh.is_absolute());
         assert_eq!(resolve_executable(&sh.to_string_lossy()), Some(sh));
+        Ok(())
+    }
+
+    #[test]
+    fn rustup_toolchain_bins_canonicalizes_dedups_orders_stable_first_and_skips_transient() -> R {
+        use std::os::unix::fs::symlink;
+
+        let fake_home = tempfile::Builder::new()
+            .prefix("swarm-tc-home-")
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))?;
+        let tc = fake_home.path().join(".rustup").join("toolchains");
+        let stable_bin = tc.join("stable-aarch64").join("bin");
+        let pinned_bin = tc.join("1.88.0-aarch64").join("bin");
+        let nightly_bin = tc.join("nightly-aarch64").join("bin");
+        for dir in [&stable_bin, &pinned_bin, &nightly_bin] {
+            std::fs::create_dir_all(dir)?;
+        }
+        // Duplicate symlinks (both `stable` and a non-stable alias) to the same canonical bin.
+        symlink(tc.join("stable-aarch64"), tc.join("stable"))?;
+        symlink(tc.join("stable-aarch64"), tc.join("custom-alias"))?;
+        // Symlink pointing into transient `/tmp` (or `/var/folders`) must be rejected.
+        let transient = tempfile::tempdir()?;
+        std::fs::create_dir_all(tc.join("stable-poisoned"))?;
+        symlink(transient.path(), tc.join("stable-poisoned").join("bin"))?;
+        // Broken symlink must be skipped cleanly.
+        std::fs::create_dir_all(tc.join("dangling"))?;
+        symlink(
+            fake_home.path().join("missing-bin"),
+            tc.join("dangling").join("bin"),
+        )?;
+
+        let canon = |p: &Path| -> R<String> {
+            Ok(std::fs::canonicalize(p)?.to_string_lossy().into_owned())
+        };
+        assert_eq!(
+            rustup_toolchain_bins(fake_home.path()),
+            vec![
+                canon(&stable_bin)?,
+                canon(&pinned_bin)?,
+                canon(&nightly_bin)?,
+            ]
+        );
         Ok(())
     }
 

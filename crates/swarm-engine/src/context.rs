@@ -4,7 +4,9 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use swarm_checks::{BuildJobLimiter, CheckCache, CheckContext, CheckRunner, ProjectCheckRegistry};
+use swarm_checks::{
+    BuildJobLimiter, CheckCache, CheckContext, CheckRunner, JigRegistry, ProjectCheckRegistry,
+};
 use swarm_core::config::EffectiveConfig;
 use swarm_core::ids::{CommitSha, MemberName, RepoId, RunId};
 use swarm_core::ports::{DomainEvent, DriverKind};
@@ -19,7 +21,125 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use crate::error::EngineError;
 use crate::mcp_server::AgentMcpServer;
 use crate::options::{EngineOptions, spec_test_commands_for_paths};
+use crate::runtime::RunRuntime;
 use crate::time::now_utc;
+
+/// What a run reads once from its base commit and the host.
+pub(crate) struct Prepared {
+    pub config: EffectiveConfig,
+    pub rules: Vec<(String, String)>,
+    pub jigs: JigRegistry,
+    pub jig_hints: Vec<String>,
+    pub protected_check_paths: Vec<String>,
+    pub test_command: Option<Vec<String>>,
+    pub available: Vec<DriverKind>,
+}
+
+/// Identity of the run a context is built for.
+pub(crate) struct RunIdentity {
+    pub run_id: RunId,
+    pub repo_id: RepoId,
+    pub goal: String,
+    pub base_sha: CommitSha,
+    pub opt_in_flags: BTreeSet<String>,
+}
+
+/// Everything a run loop starts from; built (fallibly) before the run is recorded.
+pub(crate) struct RunParts {
+    pub prepared: Prepared,
+    pub workspaces: RunWorkspaces,
+    pub store: RunStore,
+    pub snapshot: RunSnapshot,
+    mcp: AgentMcpServer,
+    checks: CheckRunner,
+}
+
+impl RunParts {
+    pub(crate) async fn new(
+        shared: &Shared,
+        run_id: &RunId,
+        prepared: Prepared,
+        workspaces: RunWorkspaces,
+        store: RunStore,
+        snapshot: RunSnapshot,
+    ) -> Result<Self, EngineError> {
+        let checks = check_runner(shared, prepared.jigs.clone())?;
+        let mcp = AgentMcpServer::start(
+            run_id.clone(),
+            store.clone(),
+            &shared.opts.hub_home.join("mcp"),
+            shared.opts.bridge_command()?,
+        )
+        .await?;
+        Ok(Self {
+            prepared,
+            workspaces,
+            store,
+            snapshot,
+            mcp,
+            checks,
+        })
+    }
+}
+
+/// A `CheckRunner` over the run's jigs and the engine's project checks.
+fn check_runner(shared: &Shared, jigs: JigRegistry) -> Result<CheckRunner, EngineError> {
+    let mut registry = ProjectCheckRegistry::new();
+    for id in shared.project_checks.ids() {
+        if let Some(check) = shared.project_checks.get(id) {
+            registry.register(check)?;
+        }
+    }
+    let runner = CheckRunner::new(
+        jigs,
+        registry,
+        shared.build_jobs.clone(),
+        Arc::clone(&shared.check_cache),
+    );
+    Ok(if shared.opts.check_timeout.is_zero() {
+        runner
+    } else {
+        runner.with_default_timeout(shared.opts.check_timeout)
+    })
+}
+
+/// Builds the run context and starts its loop with `first`.
+pub(crate) fn start_run(
+    shared: &Arc<Shared>,
+    id: RunIdentity,
+    parts: RunParts,
+    first: Msg,
+) -> RunRuntime {
+    let (tx, rx) = mpsc::unbounded_channel();
+    let state = parts.snapshot.state;
+    let prepared = parts.prepared;
+    let ctx = Arc::new(RunCtx {
+        shared: Arc::clone(shared),
+        run_id: id.run_id,
+        repo_id: id.repo_id,
+        goal: id.goal,
+        base_sha: id.base_sha,
+        opt_in_flags: id.opt_in_flags,
+        checks: parts.checks,
+        config: prepared.config,
+        rules: prepared.rules,
+        jig_hints: prepared.jig_hints,
+        protected_check_paths: prepared.protected_check_paths,
+        test_command: prepared.test_command,
+        available: prepared.available,
+        workspaces: Arc::new(parts.workspaces),
+        store: parts.store,
+        mcp: parts.mcp,
+        snapshot: RwLock::new(parts.snapshot),
+        tx,
+        cancel: watch::channel(false).0,
+        state: watch::channel(state).0,
+        member_locks: Mutex::new(HashMap::new()),
+        fix_heads: Mutex::new(Vec::new()),
+        exc_lock: tokio::sync::Mutex::new(()),
+    });
+    RunRuntime::start(ctx, rx, first)
+}
 
 /// Services shared by every run of one engine.
 pub(crate) struct Shared {
@@ -80,6 +200,7 @@ pub(crate) struct RunCtx {
     pub config: EffectiveConfig,
     pub rules: Vec<(String, String)>,
     pub jig_hints: Vec<String>,
+    pub protected_check_paths: Vec<String>,
     pub test_command: Option<Vec<String>>,
     pub available: Vec<DriverKind>,
     pub workspaces: Arc<RunWorkspaces>,
@@ -149,9 +270,9 @@ impl RunCtx {
     pub(crate) fn check_sandbox(&self, worktree: &Path) -> SandboxPolicy {
         let worktree = worktree.to_string_lossy().into_owned();
         let mode = self
-            .shared
-            .opts
+            .snap()
             .verify_sandbox_override
+            .or(self.shared.opts.verify_sandbox_override)
             .unwrap_or(self.config.verify_sandbox_mode);
         SandboxPolicy {
             mode,

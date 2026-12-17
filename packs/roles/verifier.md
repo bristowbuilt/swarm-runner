@@ -64,8 +64,10 @@ Submit with `submit_blind_findings` or reply with only
 (an empty list is a valid answer).
 
 ## Lens: trace_audit
-For each blind-judge finding, trace it in the real repository and check `base..HEAD`
-(`git diff <base>..HEAD` / `git log <base>..HEAD`) to verify whether this run introduced it:
+For each blind-judge finding, verify whether this run introduced it by checking the
+`base..HEAD` changed-file list and unified diff provided in your brief alongside read-only
+inspection of the `run-root` worktree (do not run `git` commands; `.git` is unreadable in the
+sandbox):
 - `confirmed`: a real defect introduced or exposed in `base..HEAD`, or an unmet goal/scenario.
 - `false_positive`: not a defect (handled elsewhere, impossible invariant, or misread code).
 - `out_of_scope`: real issue, **pre-existing on the baseline before `base..HEAD`** and outside

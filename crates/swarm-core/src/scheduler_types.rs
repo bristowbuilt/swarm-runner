@@ -9,7 +9,7 @@ use crate::ids::{CommitSha, DecisionCardId, MemberName, RepoId, RunId, SpecId, T
 use crate::ports::{CheckStatus, RunRootState};
 use crate::spec::{RedTestEvidence, SpecRecord, SpecVerdict};
 use crate::ticket::Ticket;
-use crate::types::{BudgetConfig, ModelFamily, Rigour, UsageMetrics, VerifierLens};
+use crate::types::{BudgetConfig, ModelFamily, Rigour, SandboxMode, UsageMetrics, VerifierLens};
 
 /// Top-level lifecycle state of a run driven by `WorkflowScheduler`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -110,6 +110,8 @@ pub struct RunSnapshot {
     /// `AppCommand::LaunchRun` so remote/MCP callers can never set it; only a local human
     /// CLI launch populates it.
     pub cli_override_reason: Option<String>,
+    #[serde(default)]
+    pub verify_sandbox_override: Option<SandboxMode>,
     pub next_decision_seq: u64,
     pub next_council_seq: u64,
 }
@@ -159,6 +161,7 @@ impl RunSnapshot {
             changed_file_count: 0,
             completed_council_fix_rounds: 0,
             cli_override_reason: None,
+            verify_sandbox_override: None,
             next_decision_seq: 1,
             next_council_seq: 1,
         })

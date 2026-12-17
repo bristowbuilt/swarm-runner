@@ -1,5 +1,6 @@
 //! Numbered `user_version` migrations, pragmas, and fail-loud version checks.
 
+use swarm_core::types::SandboxMode;
 use swarm_store::{HUB_SCHEMA_VERSION, HubStore, RUN_SCHEMA_VERSION, RunStore, StoreError};
 
 use crate::common::{TestResult, hub_store, raw, run_store, temp_db};
@@ -10,15 +11,79 @@ fn user_version(path: &std::path::PathBuf) -> crate::common::Res<i64> {
 
 #[tokio::test]
 async fn fresh_databases_are_at_latest_version_in_wal_mode() -> TestResult {
-    assert_eq!((HUB_SCHEMA_VERSION, RUN_SCHEMA_VERSION), (1, 3));
+    assert_eq!((HUB_SCHEMA_VERSION, RUN_SCHEMA_VERSION), (1, 4));
     let (_hd, hub_path, _hub) = hub_store().await?;
     let (_rd, run_path, _run) = run_store().await?;
     assert_eq!(user_version(&hub_path)?, 1);
-    assert_eq!(user_version(&run_path)?, 3);
+    assert_eq!(user_version(&run_path)?, 4);
     for path in [&hub_path, &run_path] {
         let mode: String = raw(path)?.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
         assert_eq!(mode, "wal");
     }
+    Ok(())
+}
+
+fn seed_v1_run_db(v1_path: &std::path::PathBuf) -> TestResult {
+    std::fs::create_dir_all(v1_path.parent().ok_or("no parent")?)?;
+    let conn = raw(v1_path)?;
+    conn.execute_batch(
+        "CREATE TABLE run_meta (
+            singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+            run_id TEXT NOT NULL, repo_id TEXT NOT NULL, rigour TEXT NOT NULL, state TEXT NOT NULL,
+            paused_from TEXT, pause_reason TEXT, required_project_checks_json TEXT NOT NULL,
+            healthy_families_json TEXT NOT NULL, budget_json TEXT NOT NULL, usage_json TEXT NOT NULL,
+            run_root_head TEXT, code_tree_oid TEXT, unreviewed_commits INTEGER NOT NULL DEFAULT 0,
+            changed_file_count INTEGER NOT NULL DEFAULT 0, cli_override_reason TEXT,
+            current_spec_file_hashes_json TEXT NOT NULL, ticket_builders_json TEXT NOT NULL,
+            completed_council_fix_rounds INTEGER NOT NULL DEFAULT 0,
+            next_decision_seq INTEGER NOT NULL DEFAULT 1, next_council_seq INTEGER NOT NULL DEFAULT 1,
+            active_council_id TEXT
+        );
+        INSERT INTO run_meta (
+            singleton_id, run_id, repo_id, rigour, state, required_project_checks_json,
+            healthy_families_json, budget_json, usage_json, current_spec_file_hashes_json,
+            ticket_builders_json
+        ) VALUES (
+            1, 'run-1', 'repo-1', 'fast', 'running', '[]', '[]',
+            '{\"max_cost_usd\":null,\"max_turns_per_worker\":40,\"max_concurrent_agent_turns\":8,\"max_concurrent_build_jobs\":4}',
+            '{\"input_tokens\":0,\"output_tokens\":0,\"cache_read_tokens\":0,\"cost_usd\":null,\"duration_ms\":0}',
+            '{}', '{}'
+        );
+        CREATE TABLE specs (
+            id TEXT PRIMARY KEY, ord INTEGER NOT NULL, ticket_id TEXT NOT NULL,
+            version INTEGER NOT NULL, author TEXT NOT NULL, commit_sha TEXT NOT NULL,
+            test_paths TEXT NOT NULL, non_goals TEXT NOT NULL, red_test_json TEXT,
+            locked_hashes TEXT NOT NULL, state TEXT NOT NULL, correctness TEXT,
+            simplicity TEXT, scope_fit TEXT, reviewer TEXT, reviewed_at TEXT, updated_at TEXT NOT NULL
+        );
+        CREATE TABLE proofs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id TEXT, kind TEXT NOT NULL,
+            commit_sha TEXT NOT NULL, code_tree_oid TEXT NOT NULL, actor TEXT NOT NULL,
+            passed INTEGER NOT NULL, summary TEXT NOT NULL, created_at TEXT NOT NULL
+        );
+        CREATE TABLE decision_cards (
+            id TEXT PRIMARY KEY, ord INTEGER NOT NULL, run_id TEXT NOT NULL, kind TEXT NOT NULL,
+            gate_id TEXT, code_tree_oid TEXT, title TEXT NOT NULL, body TEXT NOT NULL,
+            options_json TEXT NOT NULL, status TEXT NOT NULL, resolution_choice TEXT, resolution_note TEXT
+        );
+        CREATE TABLE tickets (
+            id TEXT PRIMARY KEY, ord INTEGER NOT NULL, title TEXT NOT NULL, goal TEXT NOT NULL,
+            state TEXT NOT NULL, owned_paths TEXT NOT NULL, depends_on TEXT NOT NULL,
+            base_sha TEXT, head_sha TEXT, merged_sha TEXT,
+            revision_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL
+        );
+        INSERT INTO tickets (id, ord, title, goal, state, owned_paths, depends_on, updated_at)
+        VALUES ('t1', 0, 'T1', 'G1', 'waiting_deps', '[\"src/a.rs\"]', '[]', '2026-01-01T00:00:00Z');
+        CREATE TABLE members (
+            name TEXT PRIMARY KEY, role TEXT NOT NULL, verifier_lens TEXT,
+            blinded INTEGER NOT NULL DEFAULT 0, ticket_id TEXT, provider TEXT NOT NULL,
+            model TEXT NOT NULL, worktree_path TEXT, state TEXT NOT NULL, session_id TEXT,
+            turns_used INTEGER NOT NULL DEFAULT 0, auth_token TEXT NOT NULL UNIQUE
+        );
+        INSERT INTO members (name, role, provider, model, state, session_id, turns_used, auth_token)
+        VALUES ('builder-1', 'builder', 'anthropic', 'claude', 'waiting', 'sess-1', 2, 'tok-1');",
+    )?;
+    conn.pragma_update(None, "user_version", 1)?;
     Ok(())
 }
 
@@ -30,57 +95,31 @@ async fn reopening_is_idempotent_and_upgrades_v1_run_db() -> TestResult {
         .await?;
     drop(store);
     let store = RunStore::open(&path).await?;
-    assert_eq!(user_version(&path)?, 3);
+    assert_eq!(user_version(&path)?, 4);
     assert_eq!(store.list_messages(None, None).await?.len(), 1);
     drop(store);
 
-    // A shipped v1 `run.db` (no `session_cost_usd` or `acceptance_scenarios_json`) upgrades to v3.
+    // A shipped v1 `run.db` (no `session_cost_usd`, `acceptance_scenarios_json`, or
+    // `verify_sandbox_override`) upgrades cleanly through v2, v3, and v4.
     let (_v1_dir, v1_path) = temp_db("run-v1.db")?;
-    std::fs::create_dir_all(v1_path.parent().ok_or("no parent")?)?;
-    {
-        let conn = raw(&v1_path)?;
-        conn.execute_batch(
-            "CREATE TABLE tickets (
-                id TEXT PRIMARY KEY,
-                ord INTEGER NOT NULL,
-                title TEXT NOT NULL,
-                goal TEXT NOT NULL,
-                state TEXT NOT NULL,
-                owned_paths TEXT NOT NULL,
-                depends_on TEXT NOT NULL,
-                base_sha TEXT,
-                head_sha TEXT,
-                merged_sha TEXT,
-                revision_count INTEGER NOT NULL DEFAULT 0,
-                updated_at TEXT NOT NULL
-            );
-            INSERT INTO tickets (id, ord, title, goal, state, owned_paths, depends_on, updated_at)
-            VALUES ('t1', 0, 'T1', 'G1', 'waiting_deps', '[\"src/a.rs\"]', '[]', '2026-01-01T00:00:00Z');
-            CREATE TABLE members (
-                name TEXT PRIMARY KEY,
-                role TEXT NOT NULL,
-                verifier_lens TEXT,
-                blinded INTEGER NOT NULL DEFAULT 0,
-                ticket_id TEXT,
-                provider TEXT NOT NULL,
-                model TEXT NOT NULL,
-                worktree_path TEXT,
-                state TEXT NOT NULL,
-                session_id TEXT,
-                turns_used INTEGER NOT NULL DEFAULT 0,
-                auth_token TEXT NOT NULL UNIQUE
-            );
-            INSERT INTO members (name, role, provider, model, state, session_id, turns_used, auth_token)
-            VALUES ('builder-1', 'builder', 'anthropic', 'claude', 'waiting', 'sess-1', 2, 'tok-1');",
-        )?;
-        conn.pragma_update(None, "user_version", 1)?;
-    }
+    seed_v1_run_db(&v1_path)?;
     let upgraded = RunStore::open(&v1_path).await?;
-    assert_eq!(user_version(&v1_path)?, 3);
+    assert_eq!(user_version(&v1_path)?, 4);
     let members = upgraded.list_members().await?;
     assert_eq!(members.len(), 1);
     assert_eq!(members[0].record.session_id.as_deref(), Some("sess-1"));
     assert_eq!(members[0].session_cost_usd, 0.0);
+    let mut loaded = upgraded.load_snapshot().await?.ok_or("missing snapshot")?;
+    assert_eq!(loaded.verify_sandbox_override, None);
+    loaded.verify_sandbox_override = Some(SandboxMode::Enforced);
+    upgraded.save_snapshot(&loaded).await?;
+    assert_eq!(
+        upgraded
+            .load_snapshot()
+            .await?
+            .and_then(|s| s.verify_sandbox_override),
+        Some(SandboxMode::Enforced)
+    );
     let scenarios_json: String = raw(&v1_path)?.query_row(
         "SELECT acceptance_scenarios_json FROM tickets WHERE id = 't1'",
         [],
@@ -92,7 +131,7 @@ async fn reopening_is_idempotent_and_upgrades_v1_run_db() -> TestResult {
 
 #[tokio::test]
 async fn newer_user_version_is_rejected_loudly() -> TestResult {
-    for (file, newer) in [("hub.db", 2_i64), ("run.db", 4_i64)] {
+    for (file, newer) in [("hub.db", 2_i64), ("run.db", 5_i64)] {
         let (_dir, path) = temp_db(file)?;
         std::fs::create_dir_all(path.parent().ok_or("no parent")?)?;
         raw(&path)?.pragma_update(None, "user_version", newer)?;

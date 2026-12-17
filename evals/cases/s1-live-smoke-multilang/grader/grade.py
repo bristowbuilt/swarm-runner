@@ -23,7 +23,7 @@ SWIFT_HIDDEN = GRADER_DIR / "hidden_test_smoke.swift"
 TIMEOUT_SECS = 240
 IGNORED = ("target", ".build", ".git", ".swarm", "__pycache__")
 RUST_TEST_RE = re.compile(r"^test ([\w:]+) \.\.\. (ok|FAILED|ignored)", re.MULTILINE)
-XCTEST_CASE_RE = re.compile(r"Test Case '.*?\s(test\w+)\]' (passed|failed)")
+XCTEST_CASE_RE = re.compile(r"Test Case '(?:-\[[^\]]+\s|[\w.]+\.)(test\w+)\]?' (passed|failed)")
 SWIFT_TESTING_PASS_RE = re.compile(r"Test run with (\d+) tests? in \d+ suites? passed")
 
 EVAL_PACKAGE_SWIFT = """// swift-tools-version: 5.9
@@ -142,6 +142,8 @@ def grade(workspace: Path, allow_missing_swift: bool = False) -> Tuple[int, Dict
         tmp = Path(tmp_str)
         copy = tmp / "workspace"
         shutil.copytree(workspace, copy, ignore=lambda _d, names: [n for n in names if n in IGNORED], symlinks=False)
+        (copy / "scripts").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(GRADER_DIR.parent / "fixture" / "scripts" / "verify_contract.py", copy / "scripts" / "verify_contract.py")
 
         try:
             contract_proc = _run([sys.executable, "-B", "scripts/verify_contract.py", "--base", "0000000"], cwd=copy)
