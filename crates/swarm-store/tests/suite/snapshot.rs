@@ -61,7 +61,8 @@ async fn resave_replaces_state_and_keeps_council_history() -> TestResult {
     snap.tickets.retain(|t| t.id.as_str() != "beta");
     snap.tickets.reverse();
     snap.specs.truncate(1);
-    snap.proofs.clear();
+    let appended = snap.proofs[0].clone();
+    snap.proofs.push(appended);
     snap.decisions.pop();
     snap.council = Some(council("council-2", 2)?);
     snap.cli_override_reason = None;
@@ -150,6 +151,41 @@ async fn spec_for_unknown_ticket_is_a_constraint_violation() -> TestResult {
     let (_dir, _path, store) = run_store().await?;
     let mut snap = populated_snapshot()?;
     snap.specs[0].ticket_id = tid("ghost")?;
+    let err = store
+        .save_snapshot(&snap)
+        .await
+        .err()
+        .ok_or("expected error")?;
+    assert!(matches!(err, StoreError::ConstraintViolation(_)), "{err:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn proofs_are_appended_not_rewritten() -> TestResult {
+    let (_dir, path, store) = run_store().await?;
+    let mut snap = populated_snapshot()?;
+    store.save_snapshot(&snap).await?;
+    let rows = |conn: &rusqlite::Connection| -> crate::common::Res<Vec<(i64, String)>> {
+        let mut stmt = conn.prepare("SELECT id, summary FROM proofs ORDER BY id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    };
+    let before = rows(&crate::common::raw(&path)?)?;
+
+    let mut added = snap.proofs[0].clone();
+    added.summary = "appended".to_owned();
+    snap.proofs.push(added);
+    store.save_snapshot(&snap).await?;
+    let after = rows(&crate::common::raw(&path)?)?;
+    assert_eq!(
+        after[..before.len()],
+        before[..],
+        "stored rows keep id and content"
+    );
+    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(store.load_snapshot().await?, Some(snap.clone()));
+
+    snap.proofs.pop();
     let err = store
         .save_snapshot(&snap)
         .await

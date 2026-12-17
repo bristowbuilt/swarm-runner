@@ -184,7 +184,7 @@ async fn corrupt_operational_rows_fail_loud() -> TestResult {
          VALUES ('m', 'p', 'm', -5, 1, 'completed', 't')",
     )?;
     assert_corrupt(
-        store.list_turn_usage().await.err(),
+        store.list_turn_usage(true).await.err(),
         "turn_usage",
         "input_tokens",
     )?;

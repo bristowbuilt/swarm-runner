@@ -134,6 +134,9 @@ fn compose_blind_judge_brief(ctx: &RunCtx, diff: &str) -> String {
     out
 }
 
+/// Bytes of the owner's CLI override reason quoted in a judge brief.
+const OVERRIDE_REASON_BYTES: usize = 500;
+
 /// The latest result of every final check on the current tree, plus every gate the owner
 /// waived there: a judge must be told a failed gate was waived, not only what passed.
 fn final_check_lines(snap: &RunSnapshot) -> Vec<String> {
@@ -183,6 +186,8 @@ fn final_check_lines(snap: &RunSnapshot) -> Vec<String> {
         .as_deref()
         .filter(|r| !r.trim().is_empty())
     {
+        // The reason is the owner's free text: bound what reaches the blind judge's brief.
+        let reason = clip(reason.trim(), OVERRIDE_REASON_BYTES);
         lines.push(format!(
             "owner CLI override in effect (waivable failed gates are waived): {reason}"
         ));
@@ -404,4 +409,37 @@ async fn fix_violations(
         }
     }
     Ok(violations)
+}
+
+#[cfg(test)]
+mod tests {
+    use swarm_core::ids::{CommitSha, RepoId, RunId, TreeOid};
+    use swarm_core::scheduler::RunSnapshot;
+    use swarm_core::types::{BudgetConfig, Rigour};
+
+    use super::{OVERRIDE_REASON_BYTES, final_check_lines};
+
+    #[test]
+    fn override_reason_is_bounded_in_the_judge_brief() -> Result<(), Box<dyn std::error::Error>> {
+        let mut snap = RunSnapshot::new(
+            RepoId::parse("repo")?,
+            RunId::parse("run-1")?,
+            Rigour::Fast,
+            CommitSha::parse(&"a".repeat(40))?,
+            TreeOid::parse(&"b".repeat(40))?,
+            Vec::new(),
+            Vec::new(),
+            BudgetConfig::default(),
+        )?;
+        snap.cli_override_reason = Some("x".repeat(10 * OVERRIDE_REASON_BYTES));
+        let lines = final_check_lines(&snap);
+        let line = lines.last().ok_or("no override line")?;
+        assert!(
+            line.len() < 2 * OVERRIDE_REASON_BYTES,
+            "{} bytes",
+            line.len()
+        );
+        assert!(line.ends_with("[truncated]"));
+        Ok(())
+    }
 }

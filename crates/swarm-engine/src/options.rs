@@ -42,7 +42,9 @@ pub struct EngineOptions {
 }
 
 impl EngineOptions {
-    /// Options rooted at `hub_home` (workspaces in `<hub_home>/workspaces`).
+    /// Options rooted at `hub_home` (workspaces in `<hub_home>/workspaces`). The process entry
+    /// point roots the runtime scratch with [`Self::root_runtime_scratch`], not this
+    /// constructor: tests build many options on throw-away homes in one process.
     pub fn new(hub_home: impl Into<PathBuf>) -> Self {
         let hub_home = hub_home.into();
         Self {
@@ -58,6 +60,12 @@ impl EngineOptions {
             resume_runs: true,
             verify_sandbox_override: None,
         }
+    }
+
+    /// Roots this process's runtime scratch at `<hub_home>/runtime-scratch` (first call wins).
+    /// Only a process entry point calls this: one process serves one Hub home.
+    pub fn root_runtime_scratch(&self) {
+        swarm_sandbox::platform::set_runtime_scratch_hub_home(&self.hub_home);
     }
 
     /// Options for the owner's real Hub home (`~/.swarm-runner`).

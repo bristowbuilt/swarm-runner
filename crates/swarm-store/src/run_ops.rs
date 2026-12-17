@@ -175,10 +175,17 @@ impl RunStore {
             .await
     }
 
-    pub async fn list_turn_usage(&self) -> Result<Vec<TurnUsageRow>, StoreError> {
+    /// Every turn's usage row in order. Without `with_text` each `final_text` is left
+    /// empty and never read, so a listing does not load up to 32 KB per turn.
+    pub async fn list_turn_usage(&self, with_text: bool) -> Result<Vec<TurnUsageRow>, StoreError> {
         self.db
-            .read(|conn| {
-                let sql = format!("SELECT {USAGE_COLS} FROM turn_usage ORDER BY id");
+            .read(move |conn| {
+                let cols = if with_text {
+                    USAGE_COLS.to_owned()
+                } else {
+                    USAGE_COLS.replace("final_text", "'' AS final_text")
+                };
+                let sql = format!("SELECT {cols} FROM turn_usage ORDER BY id");
                 query_all(conn, &sql, [], usage_from_row)
             })
             .await

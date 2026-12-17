@@ -24,7 +24,10 @@ const HEALTH_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// The owner's Hub home (`~/.swarm-runner`).
 pub(crate) fn engine_options() -> Result<EngineOptions, String> {
-    EngineOptions::default_home().map_err(|err| format!("cannot find the Hub home: {err}"))
+    let opts =
+        EngineOptions::default_home().map_err(|err| format!("cannot find the Hub home: {err}"))?;
+    opts.root_runtime_scratch();
+    Ok(opts)
 }
 
 /// The current token of the owner's Hub (re-read each time: an attached Hub may restart).

@@ -163,7 +163,7 @@ async fn turn_usage_round_trips_in_order() -> TestResult {
     let first = store.record_turn_usage(&rows[0]).await?;
     let second = store.record_turn_usage(&rows[1]).await?;
     assert!(second > first);
-    assert_eq!(store.list_turn_usage().await?, rows);
+    assert_eq!(store.list_turn_usage(true).await?, rows);
 
     let mut too_big = rows[1].clone();
     too_big.usage.input_tokens = u64::MAX;

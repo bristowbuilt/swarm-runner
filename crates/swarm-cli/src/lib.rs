@@ -29,6 +29,13 @@ pub use args::{Cli, Command, DecisionsCommand, Global, SandboxModeArg};
 
 /// Parses `args` (program name first), runs the command and prints its result.
 pub async fn run_cli(args: impl IntoIterator<Item = OsString>) -> Result<(), String> {
+    let args: Vec<OsString> = args.into_iter().collect();
+    // This process serves one Hub home: root the runtime scratch there.
+    if let Ok(cli) = Cli::try_parse_from(&args)
+        && let Ok(opts) = engine_options(&cli.global)
+    {
+        opts.root_runtime_scratch();
+    }
     if let Some(text) = run_cli_output(args).await? {
         println!("{text}");
     }

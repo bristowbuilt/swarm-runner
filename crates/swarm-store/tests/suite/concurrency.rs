@@ -22,9 +22,6 @@ fn version(base: &RunSnapshot, k: u32) -> RunSnapshot {
     snap.tickets.rotate_left(shift);
     snap.specs[1].non_goals = vec![format!("v{k}")];
     snap.decisions[0].body = format!("v{k}");
-    if k.is_multiple_of(2) {
-        snap.proofs.pop();
-    }
     if let Some(council) = snap.council.as_mut() {
         council.findings[0].summary = format!("v{k}");
     }

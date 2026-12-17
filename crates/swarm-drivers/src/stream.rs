@@ -156,9 +156,12 @@ fn session_stores(driver: DriverKind) -> &'static [&'static str] {
     }
 }
 
-/// Lock dirs pi (>= 1.8) `mkdir`s beside its config files even to read them (`auth.json` for
-/// credentials, `trust.json` at startup): without them every pi turn dies with EPERM. Never
-/// created up front, since an existing lock dir reads as held.
+/// Lock dirs pi (>= 1.8, `proper-lockfile`) `mkdir`s beside its config files even to read them,
+/// checked against pi 1.8.0's `dist/core`: `auth.json` for credentials, `trust.json` at startup,
+/// `settings.json` on every settings load whenever that file exists (`FileSettingsStorage.
+/// withLock`), and `models-store.json` whenever a provider catalog is read (`FileModelsStore`
+/// locks every read). Without them a pi turn dies with EPERM. Never created up front, since an
+/// existing lock dir reads as held.
 // ponytail: bwrap binds only existing dirs, so Linux pi turns still lack these; bind ~/.pi/agent
 // read-write minus auth.json if that bites.
 const PI_LOCK_DIRS: [&str; 4] = [

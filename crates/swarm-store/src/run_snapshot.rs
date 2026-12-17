@@ -1,6 +1,7 @@
 //! Lossless `RunSnapshot` <-> normalized `run.db` tables.
 //!
-//! `save` rewrites the snapshot tables in one transaction; `load` reads them in
+//! `save` rewrites the snapshot tables in one transaction (proofs are append-only:
+//! only rows not yet stored are inserted); `load` reads them in
 //! one read transaction so a concurrent save can never produce a torn snapshot.
 //! `members`, `turn_usage`, `messages`, and `events` are not part of the
 //! snapshot and are never touched here.
@@ -47,12 +48,23 @@ pub(crate) fn save(conn: &mut Connection, snap: &RunSnapshot) -> Result<(), Stor
             snap.run_id
         )));
     }
-    tx.execute_batch("DELETE FROM specs; DELETE FROM proofs; DELETE FROM decision_cards;")?;
+    tx.execute_batch("DELETE FROM specs; DELETE FROM decision_cards;")?;
     save_tickets(&tx, &snap.tickets, &now)?;
     for (ord, spec) in snap.specs.iter().enumerate() {
         insert_spec(&tx, int(ord, "spec ord")?, spec, &now)?;
     }
-    for proof in &snap.proofs {
+    // The scheduler only ever pushes proofs, so the stored rows are a prefix of
+    // `snap.proofs`; rewriting them (with up to 8 KB of output each) on every
+    // transition would cost O(proofs) per save.
+    let stored: i64 = tx.query_row("SELECT COUNT(*) FROM proofs", [], |row| row.get(0))?;
+    let stored = usize::try_from(stored).unwrap_or(usize::MAX);
+    let new_proofs = snap.proofs.get(stored..).ok_or_else(|| {
+        StoreError::ConstraintViolation(format!(
+            "run.db holds {stored} proofs but the snapshot has only {}; proofs are append-only",
+            snap.proofs.len()
+        ))
+    })?;
+    for proof in new_proofs {
         insert_proof(&tx, proof)?;
     }
     for (ord, card) in snap.decisions.iter().enumerate() {

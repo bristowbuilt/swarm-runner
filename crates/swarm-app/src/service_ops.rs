@@ -151,7 +151,7 @@ impl AppService {
             snapshot: engine.snapshot(run_id).await?,
             members: engine.list_members(run_id).await?,
             messages: engine.list_messages(run_id, None, None).await?,
-            turn_usage: engine.list_turn_usage(run_id).await?,
+            turn_usage: engine.list_turn_usage(run_id, false).await?,
             council_rounds: engine.list_council_rounds(run_id).await?,
         })
     }
@@ -162,7 +162,10 @@ impl AppService {
         step_id: Option<&str>,
     ) -> Result<StepsResponse, AppError> {
         let proofs = self.engine.snapshot(run_id).await?.proofs;
-        let turns = self.engine.list_turn_usage(run_id).await?;
+        let turns = self
+            .engine
+            .list_turn_usage(run_id, step_id.is_some())
+            .await?;
         let proofs = (1..).zip(proofs).map(|(n, proof)| StepRecord::Proof {
             id: format!("proof-{n}"),
             proof,

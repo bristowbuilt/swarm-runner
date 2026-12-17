@@ -74,6 +74,8 @@ const PARSES: &[&[&str]] = &[
     ],
     &["status"],
     &["status", "--run", "r1", "--repo", "x"],
+    &["steps", "r1"],
+    &["steps", "r1", "proof-1"],
     &["pause", "r1"],
     &["resume", "r1"],
     &["cancel", "r1"],
@@ -419,6 +421,18 @@ async fn seed_stale_running_run(home: &Path) -> Res<()> {
         BudgetConfig::default(),
     )?;
     snap.state = RunState::Cancelled;
+    snap.proofs.push(swarm_core::gates::ProofRecord {
+        ticket_id: None,
+        kind: swarm_core::gates::ProofKind::FullCheck,
+        commit_sha: snap.run_root_head.clone().ok_or("no head")?,
+        code_tree_oid: snap.code_tree_oid.clone().ok_or("no tree")?,
+        actor: swarm_core::ids::MemberName::parse("coordinator")?,
+        passed: false,
+        summary: "full check failed".to_owned(),
+        output: Some("error: test boom failed".to_owned()),
+        duration_ms: 1200,
+        created_at_utc: "2026-01-01T00:00:01Z".to_owned(),
+    });
     RunStore::open(dir.join("run.db"))
         .await?
         .save_snapshot(&snap)
@@ -438,6 +452,26 @@ async fn read_only_commands_never_resume_unfinished_runs() -> Res<()> {
     let status = json(&["--hub-home", h, "--json", "status"]).await?;
     assert_eq!(status["runs"][0]["state"], "running", "untouched: {status}");
     assert!(!home.join("hub.token").exists(), "token removed on exit");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn steps_lists_briefly_and_shows_one_step_in_full() -> Res<()> {
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("hub");
+    std::fs::create_dir_all(&home)?;
+    seed_stale_running_run(&home).await?;
+    let h = home_arg(&home)?;
+    let list = json(&["--hub-home", h, "--json", "steps", "run-1"]).await?;
+    assert_eq!(list["steps"][0]["id"], "proof-1", "{list}");
+    assert_eq!(list["steps"][0]["proof"]["output"], Value::Null, "{list}");
+    let one = json(&["--hub-home", h, "--json", "steps", "run-1", "proof-1"]).await?;
+    assert_eq!(
+        one["steps"][0]["proof"]["output"],
+        "error: test boom failed"
+    );
+    let missing = run_cli_output(argv(&["--hub-home", h, "steps", "run-1", "turn-9"])).await;
+    assert!(missing.err().is_some_and(|e| e.contains("turn-9")));
     Ok(())
 }
 

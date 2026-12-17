@@ -293,7 +293,7 @@ async fn run_script(
 pub(crate) struct ScratchDir(PathBuf);
 
 impl ScratchDir {
-    /// Hub-owned scratch under `~/.swarm-runner/runtime-scratch`: sandboxed checks can read and
+    /// Hub-owned scratch under `<hub_home>/runtime-scratch`: sandboxed checks can read and
     /// run what is written here (scripts loaded from the immutable base commit) but never
     /// modify it, unlike a worktree a builder controls or the shared temp dir.
     pub(crate) fn new(tag: &str) -> std::io::Result<Self> {

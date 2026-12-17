@@ -120,7 +120,7 @@ async fn reopening_is_idempotent_and_upgrades_v1_run_db() -> TestResult {
     assert_eq!(members.len(), 1);
     assert_eq!(members[0].record.session_id.as_deref(), Some("sess-1"));
     assert_eq!(members[0].session_cost_usd, 0.0);
-    let turns = upgraded.list_turn_usage().await?;
+    let turns = upgraded.list_turn_usage(true).await?;
     assert_eq!((turns[0].role, turns[0].final_text.as_str()), (None, ""));
     let mut loaded = upgraded.load_snapshot().await?.ok_or("missing snapshot")?;
     assert_eq!(loaded.verify_sandbox_override, None);

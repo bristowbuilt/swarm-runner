@@ -300,15 +300,26 @@ pub fn default_toolchain_cache_dirs() -> Vec<PathBuf> {
     out
 }
 
-/// `~/.swarm-runner/runtime-scratch` (else `<temp>/swarm-runner-runtime-scratch` without a home):
-/// hub-owned scratch for generated scripts and temporary git index files. It sits outside every
-/// writable sandbox root and every rendered profile denies writes to it, so a sandboxed child can
-/// read and execute what the hub put there but never plant or rewrite it.
+static RUNTIME_SCRATCH_ROOT: OnceLock<PathBuf> = OnceLock::new();
+
+/// Roots the runtime scratch at `<hub_home>/runtime-scratch`. The first Hub home a process
+/// configures wins (a process serves one Hub home), so scratch dirs and every sandbox profile
+/// rendered later agree on one root.
+pub fn set_runtime_scratch_hub_home(hub_home: &Path) {
+    let _ = RUNTIME_SCRATCH_ROOT.set(hub_home.join("runtime-scratch"));
+}
+
+/// `<hub_home>/runtime-scratch` for the configured Hub home (else
+/// `<temp>/swarm-runner-runtime-scratch`, so code run without a Hub home, such as tests, never
+/// writes into the owner's): hub-owned scratch for generated scripts and temporary git index
+/// files. It sits outside every writable sandbox root and every rendered profile denies writes to
+/// it, so a sandboxed child can read and execute what the hub put there but never plant or
+/// rewrite it.
 pub fn runtime_scratch_root() -> PathBuf {
-    user_home_dir().map_or_else(
-        || std::env::temp_dir().join("swarm-runner-runtime-scratch"),
-        |home| home.join(".swarm-runner").join("runtime-scratch"),
-    )
+    RUNTIME_SCRATCH_ROOT
+        .get()
+        .cloned()
+        .unwrap_or_else(|| std::env::temp_dir().join("swarm-runner-runtime-scratch"))
 }
 
 /// Creates a fresh, private (`0700` on Unix) directory `<runtime scratch>/<tag>-<unique>`.

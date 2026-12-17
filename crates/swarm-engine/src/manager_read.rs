@@ -89,8 +89,14 @@ impl EngineManager {
         Ok(store.list_messages(channel, after_seq).await?)
     }
 
-    pub async fn list_turn_usage(&self, run_id: &RunId) -> Result<Vec<TurnUsageRow>, EngineError> {
-        Ok(self.run_store(run_id).await?.list_turn_usage().await?)
+    /// Turn usage rows; `with_text` also loads each turn's `final_text`.
+    pub async fn list_turn_usage(
+        &self,
+        run_id: &RunId,
+        with_text: bool,
+    ) -> Result<Vec<TurnUsageRow>, EngineError> {
+        let store = self.run_store(run_id).await?;
+        Ok(store.list_turn_usage(with_text).await?)
     }
 
     /// The run's persisted domain events after `after_seq`.
