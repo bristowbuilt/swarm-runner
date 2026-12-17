@@ -157,6 +157,8 @@ fn proof(ticket: Option<&str>, kind: ProofKind, passed: bool) -> Res<ProofRecord
         summary: format!("passed={passed}"),
         output: None,
         duration_ms: 0,
+        env_keys: Vec::new(),
+        inherited_from_baseline: false,
         created_at_utc: "2026-12-02T00:00:00Z".to_owned(),
     })
 }

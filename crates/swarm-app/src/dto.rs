@@ -3,13 +3,14 @@
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+use swarm_core::baseline::FailureSignature;
 use swarm_core::controls::{
     ModelReassignment, ModelReassignmentInput, ModelTarget, RunControlsView,
 };
 use swarm_core::council::CouncilRound;
 use swarm_core::gates::ProofRecord;
-use swarm_core::ids::{MemberName, RepoId, RunId};
-use swarm_core::ports::DriverKind;
+use swarm_core::ids::{CommitSha, MemberName, RepoId, RunId, TreeOid};
+use swarm_core::ports::{CheckStatus, DriverKind};
 use swarm_core::scheduler::RunSnapshot;
 use swarm_core::types::{MemberRecord, Rigour};
 use swarm_drivers::providers::ProviderHealth;
@@ -227,6 +228,24 @@ impl From<ProviderHealth> for ProviderHealthDto {
     }
 }
 
+/// Result of `doctor --baseline` on a repo's untouched `HEAD`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorBaselineReport {
+    pub commit_sha: CommitSha,
+    pub code_tree_oid: TreeOid,
+    pub status: CheckStatus,
+    /// `"passed"`, `"cannot_run"`, or `"red_on_base"`.
+    pub verdict: String,
+    pub summary: String,
+    #[serde(default)]
+    pub output: Option<String>,
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub env_keys: Vec<String>,
+    #[serde(default)]
+    pub failure_signature: Option<FailureSignature>,
+}
+
 /// `GET /api/doctor`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DoctorResponse {
@@ -237,8 +256,14 @@ pub struct DoctorResponse {
     pub live_runs: usize,
     /// `macos_seatbelt`, `linux_bubblewrap` or `off` (no backend installed).
     pub sandbox_backend: String,
+    /// Explicit `PATH` that reaches checks and agents.
+    #[serde(default)]
+    pub declared_path: String,
     /// Jigs a run on the repo's HEAD would use (only when a repo was given).
     pub repo_jigs: Option<Vec<String>>,
+    /// Baseline full-check result on the repo's HEAD (only when requested via `baseline=true`).
+    #[serde(default)]
+    pub baseline: Option<Box<DoctorBaselineReport>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,6 +285,15 @@ pub struct DeletedResponse {
 pub struct ErrorBody {
     pub error: String,
     pub code: String,
+}
+
+/// `?repo_id=&baseline=` filter of `GET /api/doctor`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorFilter {
+    #[serde(default)]
+    pub repo_id: Option<RepoId>,
+    #[serde(default)]
+    pub baseline: bool,
 }
 
 /// `?repo_id=` filter of list routes.

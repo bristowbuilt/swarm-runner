@@ -381,7 +381,7 @@ pub fn install_service(port: u16, hub_home: &Path) -> Result<ServiceInstallRepor
     let binary_path = service_binary()?;
     let log_path = service_log_path(hub_home);
     let home_env = home.to_string_lossy().into_owned();
-    let path_env = augment_daemon_path(&std::env::var("PATH").unwrap_or_default(), &home_env);
+    let path_env = augment_daemon_path(&swarm_sandbox::platform::login_shell_path(), &home_env);
     let xml = render_launchd_plist(&LaunchdConfig {
         label: SERVICE_LABEL.to_owned(),
         binary_path: binary_path.to_string_lossy().into_owned(),

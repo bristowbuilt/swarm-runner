@@ -35,6 +35,34 @@ fn tickets(plan: Vec<PlanTicket>) -> Vec<Ticket> {
     plan.into_iter().map(PlanTicket::into_ticket).collect()
 }
 
+/// Renders recorded pre-existing baseline failures (when the owner proceeded past a red base)
+/// as facts for `@coordinator`.
+fn format_known_baseline_failures(failures: &[swarm_core::baseline::BaselineFailure]) -> String {
+    if failures.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\n## Known baseline failures (pre-existing on untouched base commit; owner chose to proceed)\n",
+    );
+    for f in failures {
+        let _ = writeln!(out, "- [{}] {}", f.step, f.summary.trim());
+        if !f.signature.failed_tests.is_empty() {
+            let _ = writeln!(
+                out,
+                "  failing tests: {}",
+                f.signature.failed_tests.join(", ")
+            );
+        } else if !f.signature.failed_commands.is_empty() {
+            let _ = writeln!(
+                out,
+                "  failing commands: {}",
+                f.signature.failed_commands.join(", ")
+            );
+        }
+    }
+    out
+}
+
 /// Asks `@coordinator` for a valid `TicketDag` (retrying once on malformed JSON or DAG errors).
 async fn propose_valid_dag(
     ctx: &RunCtx,
@@ -47,10 +75,12 @@ async fn propose_valid_dag(
         r#"{"tickets": [{"id": "t1", "title": "...", "goal": "...", "owned_paths": ["src/x.rs"], "depends_on": [], "acceptance_scenarios": ["...", "...", "..."]}]}"#,
     );
     let guidance = format_planning_guidance(&ctx.config.planning);
+    let baseline_notes = format_known_baseline_failures(ctx.snap().known_baseline_failures());
     let mut problem = String::new();
     for _ in 0..PLAN_ATTEMPTS {
         let mut brief = format!("# Kickoff\n\nRun goal:\n{}\n", ctx.goal.trim());
         brief.push_str(&guidance);
+        brief.push_str(&baseline_notes);
         if let Some((prev_tickets, feedback)) = revision {
             let _ = write!(
                 brief,
@@ -172,10 +202,11 @@ pub(crate) async fn exception(
     }
     let mut spec = turn(ctx, SchedulerAction::WakeCoordinatorException(exc.clone()));
     let mut brief = format!(
-        "# Exception\n\n```json\n{}\n```\n\nRun state: {}\n\nRun goal:\n{}\n\n## Tickets\n",
+        "# Exception\n\n```json\n{}\n```\n\nRun state: {}\n\nRun goal:\n{}\n{}\n## Tickets\n",
         serde_json::to_string_pretty(&exc)?,
         snap.stage().as_str(),
-        ctx.goal.trim()
+        ctx.goal.trim(),
+        format_known_baseline_failures(snap.known_baseline_failures())
     );
     for t in &snap.tickets {
         let _ = writeln!(

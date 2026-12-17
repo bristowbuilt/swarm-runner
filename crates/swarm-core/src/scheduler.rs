@@ -1,18 +1,22 @@
 use crate::error::CoreError;
 use crate::gates::DecisionKind;
+use crate::scheduler_baseline::{
+    BaselineCheckPayload, baseline_action, handle_baseline_checked, start_after_baseline,
+};
 use crate::scheduler_controls::{handle_model_reassigned, handle_step_rerun_requested};
 use crate::scheduler_council::{
     handle_council_audit, handle_council_fix_bounced, handle_council_fix_merged,
     handle_council_judge,
 };
 use crate::scheduler_final::{
-    handle_final_check_completed, handle_required_checks, handle_turn_usage,
+    handle_final_check_completed, handle_final_checks_completed, handle_required_checks,
+    handle_turn_usage,
 };
 use crate::scheduler_final_override::{
     handle_decision_resolved, handle_owner_paused, handle_owner_resumed,
 };
 use crate::scheduler_merge::{handle_merge_completed, handle_merge_conflict};
-use crate::scheduler_messages::{DiffSignoffPayload, FastCheckPayload, FinalCheckPayload};
+use crate::scheduler_messages::{DiffSignoffPayload, FastCheckPayload, FinalCheckResult};
 use crate::scheduler_pause::{handle_turn_failed, open_pause_decision, settle};
 use crate::scheduler_ticket_ops::{
     handle_ticket_cancelled, handle_ticket_respecced, handle_ticket_retried,
@@ -23,7 +27,9 @@ use crate::scheduler_tickets::{
 };
 use crate::ticket::{Ticket, TicketDag, TicketState};
 
-pub use crate::scheduler_messages::{SchedulerAction, SchedulerEvent, StepRerun};
+pub use crate::scheduler_messages::{
+    FinalCheckResult as FinalCheckOutcome, SchedulerAction, SchedulerEvent, StepRerun,
+};
 pub use crate::scheduler_types::{CoordinatorException, PauseReason, RunSnapshot, RunState};
 
 /// Deterministic Rust workflow state machine replacing prose orchestration.
@@ -67,6 +73,30 @@ impl WorkflowScheduler {
             SchedulerEvent::RunLaunched { pre_split_tickets } => {
                 handle_run_launched(snapshot, pre_split_tickets)
             }
+            SchedulerEvent::BaselineChecked {
+                commit_sha,
+                code_tree_oid,
+                actor,
+                status,
+                summary,
+                output,
+                duration_ms,
+                env_keys,
+                timestamp_utc,
+            } => handle_baseline_checked(
+                snapshot,
+                BaselineCheckPayload {
+                    commit_sha,
+                    code_tree_oid,
+                    actor,
+                    status,
+                    summary,
+                    output,
+                    duration_ms,
+                    env_keys,
+                    timestamp_utc,
+                },
+            ),
             SchedulerEvent::PlanSubmitted { tickets } => handle_plan_submitted(snapshot, tickets),
             SchedulerEvent::TicketsAppended { tickets } => {
                 handle_tickets_appended(snapshot, tickets)
@@ -125,6 +155,7 @@ impl WorkflowScheduler {
                 summary,
                 output,
                 duration_ms,
+                env_keys,
                 timestamp_utc,
             } => {
                 require_state(snapshot, running, "FastCheckCompleted")?;
@@ -137,6 +168,7 @@ impl WorkflowScheduler {
                     summary,
                     output,
                     duration_ms,
+                    env_keys,
                     timestamp_utc,
                 };
                 handle_fast_check_completed(snapshot, payload)
@@ -203,10 +235,11 @@ impl WorkflowScheduler {
                 summary,
                 output,
                 duration_ms,
+                env_keys,
                 timestamp_utc,
             } => {
                 require_state(snapshot, RunState::FinalVerification, "FinalCheckCompleted")?;
-                let payload = FinalCheckPayload {
+                let payload = FinalCheckResult {
                     kind,
                     commit_sha,
                     new_run_root_head,
@@ -216,9 +249,18 @@ impl WorkflowScheduler {
                     summary,
                     output,
                     duration_ms,
+                    env_keys,
                     timestamp_utc,
                 };
                 handle_final_check_completed(snapshot, payload)
+            }
+            SchedulerEvent::FinalChecksCompleted { results } => {
+                require_state(
+                    snapshot,
+                    RunState::FinalVerification,
+                    "FinalChecksCompleted",
+                )?;
+                handle_final_checks_completed(snapshot, results)
             }
             SchedulerEvent::CouncilJudgeSubmitted {
                 round_id,
@@ -383,10 +425,13 @@ fn handle_run_launched(
     pre_split_tickets: Option<Vec<Ticket>>,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     require_state(snapshot, RunState::Planning, "RunLaunched")?;
-    if let Some(tickets) = pre_split_tickets {
-        return handle_plan_submitted(snapshot, tickets);
+    if pre_split_tickets.is_some() {
+        snapshot.pre_split_tickets = pre_split_tickets;
     }
-    Ok(vec![SchedulerAction::kickoff()])
+    if snapshot.baseline.is_settled() {
+        return start_after_baseline(snapshot);
+    }
+    Ok(vec![baseline_action(snapshot)?])
 }
 
 /// Resets coordinator-supplied tickets so they cannot smuggle in progress or SHAs.
@@ -404,7 +449,7 @@ fn sanitize_new_tickets(snapshot: &RunSnapshot, tickets: Vec<Ticket>) -> Vec<Tic
         .collect()
 }
 
-fn handle_plan_submitted(
+pub(crate) fn handle_plan_submitted(
     snapshot: &mut RunSnapshot,
     tickets: Vec<Ticket>,
 ) -> Result<Vec<SchedulerAction>, CoreError> {

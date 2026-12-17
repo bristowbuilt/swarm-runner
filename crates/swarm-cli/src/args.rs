@@ -221,11 +221,14 @@ pub enum Command {
         #[arg(long)]
         older_than_days: Option<u32>,
     },
-    /// git, agent CLI and sandbox health.
+    /// git, agent CLI, sandbox, declared PATH and optional repo baseline health.
     Doctor {
-        /// Repo path or id whose jigs to resolve.
+        /// Repo path or id whose jigs (and optional baseline) to check.
         #[arg(long)]
         repo: Option<String>,
+        /// Run the repo's baseline full check on HEAD through the same definition as launch.
+        #[arg(long)]
+        baseline: bool,
     },
     /// Serve the Hub on 127.0.0.1.
     Hub {
@@ -246,12 +249,18 @@ pub enum Command {
     PrBabysit(BabysitCommand),
     #[command(subcommand)]
     Service(ServiceCommand),
-    /// Run the repo's jigs and configured `[checks]` on HEAD.
+    /// Run the repo's jigs and configured `[checks]` through the same check definition as the Hub.
     Check {
         #[arg(long)]
         repo: PathBuf,
         #[arg(long, value_enum, default_value = "fast")]
         mode: CheckMode,
+        /// Base commit/ref to compare against (default: head).
+        #[arg(long)]
+        base: Option<String>,
+        /// Commit/ref to check (default: HEAD).
+        #[arg(long)]
+        head: Option<String>,
         /// Override the verification-check sandbox (`enforced` or `off`).
         #[arg(long, value_enum)]
         verify_sandbox: Option<SandboxModeArg>,

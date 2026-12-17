@@ -146,7 +146,10 @@ impl HubHttpClient {
         query: &[(&str, &str)],
         body: Option<&(impl Serialize + Sync)>,
     ) -> Result<T, AppError> {
-        let long = path.ends_with("/pr-land") || path.ends_with("/step");
+        let long = path.ends_with("/pr-land")
+            || path.ends_with("/step")
+            || (path == "/api/doctor"
+                && query.iter().any(|(k, v)| *k == "baseline" && *v == "true"));
         let mut req = self
             .http
             .request(method, format!("{}{path}", self.base))
@@ -367,11 +370,18 @@ impl HubHttpClient {
         self.post("/api/gc", &req).await
     }
 
-    pub async fn doctor(&self, repo_id: Option<&RepoId>) -> Result<DoctorResponse, AppError> {
-        let query: Vec<(&str, &str)> = repo_id
+    pub async fn doctor(
+        &self,
+        repo_id: Option<&RepoId>,
+        baseline: bool,
+    ) -> Result<DoctorResponse, AppError> {
+        let mut query: Vec<(&str, &str)> = repo_id
             .map(|id| ("repo_id", id.as_str()))
             .into_iter()
             .collect();
+        if baseline {
+            query.push(("baseline", "true"));
+        }
         self.get("/api/doctor", &query).await
     }
 }

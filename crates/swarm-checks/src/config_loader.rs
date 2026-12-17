@@ -12,6 +12,8 @@ use crate::error::CheckError;
 
 /// Repo-relative path of the per-repo config layer.
 pub const REPO_CONFIG_PATH: &str = ".swarm.toml";
+/// Removed v1 fallback path; rejected loudly if committed so it is never silently ignored.
+pub const LEGACY_REPO_CONFIG_PATH: &str = ".swarm/project.toml";
 /// Repo-relative directory of rule documents.
 pub const RULES_DIR: &str = ".swarm/rules";
 
@@ -37,10 +39,21 @@ pub fn load_global_config_layer(path: Option<&Path>) -> Result<ConfigLayer, Chec
 }
 
 /// Parses `<base_sha>:.swarm.toml` strictly (`deny_unknown_fields`); absent means default.
+/// Rejects `<base_sha>:.swarm/project.toml` loudly so a legacy v1 file is never silently ignored.
 pub async fn load_repo_config_at_base(
     repo_path: &Path,
     base_sha: &CommitSha,
 ) -> Result<ConfigLayer, CheckError> {
+    if read_file_at_commit(repo_path, base_sha.as_str(), LEGACY_REPO_CONFIG_PATH)
+        .await?
+        .is_some()
+    {
+        return Err(CheckError::InvalidInput(format!(
+            "{LEGACY_REPO_CONFIG_PATH} is not supported in swarm-runner v2 (only {REPO_CONFIG_PATH} \
+             at the repository root is loaded); move its settings to {REPO_CONFIG_PATH} and remove \
+             {LEGACY_REPO_CONFIG_PATH}"
+        )));
+    }
     let Some(bytes) = read_file_at_commit(repo_path, base_sha.as_str(), REPO_CONFIG_PATH).await?
     else {
         return Ok(ConfigLayer::default());

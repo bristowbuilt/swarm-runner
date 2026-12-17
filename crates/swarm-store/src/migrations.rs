@@ -12,7 +12,7 @@ pub(crate) const HUB_MIGRATIONS: &[&str] = &[HUB_V1, HUB_V2];
 
 /// `run.db` migrations (current version = `RUN_MIGRATIONS.len()`).
 pub(crate) const RUN_MIGRATIONS: &[&str] = &[
-    RUN_V1, RUN_V2, RUN_V3, RUN_V4, RUN_V5, RUN_V6, RUN_V7, RUN_V8,
+    RUN_V1, RUN_V2, RUN_V3, RUN_V4, RUN_V5, RUN_V6, RUN_V7, RUN_V8, RUN_V9,
 ];
 
 const HUB_V1: &str = "
@@ -276,6 +276,15 @@ ALTER TABLE run_meta ADD COLUMN step_reruns_json TEXT NOT NULL DEFAULT '{}';
 ALTER TABLE run_meta ADD COLUMN model_reassignments_json TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE run_meta ADD COLUMN reduced_councils_json TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE council_rounds ADD COLUMN dropped_judges_json TEXT NOT NULL DEFAULT '[]';
+";
+
+/// Declared-environment variable names and baseline inheritance on proofs, plus baseline state
+/// and held pre-split tickets on `run_meta`.
+const RUN_V9: &str = "
+ALTER TABLE proofs ADD COLUMN env_keys_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE proofs ADD COLUMN inherited_from_baseline INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE run_meta ADD COLUMN baseline_json TEXT NOT NULL DEFAULT '{\"status\":\"pending\"}';
+ALTER TABLE run_meta ADD COLUMN pre_split_tickets_json TEXT;
 ";
 
 /// Applies every pending step in its own transaction; refuses databases written

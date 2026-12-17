@@ -5,9 +5,12 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::config_env::{reject_repo_env, validate_env_layer};
 use crate::error::CoreError;
 use crate::ports::DriverKind;
 use crate::types::{BudgetConfig, MAX_COUNCIL_FIX_ROUNDS_LIMIT, Rigour, RoleId, SandboxMode};
+
+pub use crate::config_env::{EnvConfig, EnvConfigLayer};
 
 /// Per-role or default model selection override.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +99,7 @@ pub struct ConfigLayer {
     pub ratchet: RatchetConfigLayer,
     pub planning: PlanningConfigLayer,
     pub checks: ChecksConfigLayer,
+    pub env: EnvConfigLayer,
     pub models: ModelsConfigLayer,
 }
 
@@ -147,6 +151,8 @@ pub struct EffectiveConfig {
     pub planning: PlanningConfig,
     #[serde(default)]
     pub checks: ChecksConfig,
+    #[serde(default)]
+    pub env: EnvConfig,
     pub extra_writable_caches: Vec<String>,
     pub default_model: Option<RoleModelOverride>,
     pub role_models: BTreeMap<RoleId, RoleModelOverride>,
@@ -166,6 +172,7 @@ impl Default for EffectiveConfig {
             ratchet: RatchetConfig::default(),
             planning: PlanningConfig::default(),
             checks: ChecksConfig::default(),
+            env: EnvConfig::default(),
             extra_writable_caches: Vec::new(),
             default_model: None,
             role_models: BTreeMap::new(),
@@ -234,6 +241,7 @@ fn validate_layer(layer: &ConfigLayer) -> Result<(), CoreError> {
             )));
         }
     }
+    validate_env_layer(&layer.env)?;
     if layer
         .budget
         .max_council_fix_rounds
@@ -275,6 +283,7 @@ fn reject_untrusted_repo_settings(repo: &ConfigLayer) -> Result<(), CoreError> {
     if repo.budget.turn_inactivity_minutes.is_some() {
         return reject("budget.turn_inactivity_minutes");
     }
+    reject_repo_env(&repo.env)?;
     if repo.models.auto_failover.is_some() {
         return reject("models.auto_failover");
     }
@@ -437,6 +446,8 @@ fn apply_layer(target: &mut EffectiveConfig, layer: &ConfigLayer) {
     }
     union_argv_into(&mut target.checks.fast, &layer.checks.fast);
     union_argv_into(&mut target.checks.full, &layer.checks.full);
+    union_into(&mut target.env.passthrough, Some(&layer.env.passthrough));
+    union_into(&mut target.env.path, Some(&layer.env.path));
     if let Some(default_model) = &layer.models.default {
         target.default_model = Some(default_model.clone());
     }

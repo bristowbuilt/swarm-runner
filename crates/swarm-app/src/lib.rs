@@ -7,6 +7,7 @@
 mod auth;
 mod client;
 pub mod desktop_support;
+mod doctor_ops;
 mod dto;
 mod error;
 mod http;

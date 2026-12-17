@@ -187,6 +187,10 @@ fn combined_outcome(
         summary: summary.join("; "),
         output_excerpt: (!output.is_empty()).then(|| output.join("\n")),
         duration_ms: outcomes.iter().map(|o| o.duration_ms).sum(),
+        env_keys: outcomes
+            .first()
+            .map(|o| o.env_keys.clone())
+            .unwrap_or_default(),
         artifact_commit: None,
     }
 }

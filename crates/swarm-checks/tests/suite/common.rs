@@ -75,6 +75,7 @@ impl Repo {
             changed_files: Vec::new(),
             opt_in_flags: BTreeSet::new(),
             sandbox: SandboxPolicy::off(self.path.to_string_lossy()),
+            env: std::collections::BTreeMap::new(),
             timeout: Duration::from_secs(60),
         })
     }

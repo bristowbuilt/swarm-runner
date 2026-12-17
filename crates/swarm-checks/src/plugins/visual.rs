@@ -78,11 +78,12 @@ impl VisualQaCheck {
         let config_path = dir.write("config.json", &serde_json::to_vec(&config)?, false)?;
         let args = [script, config_path].map(|p| p.to_string_lossy().into_owned());
         let program = node.to_string_lossy();
+        let env = ctx.env_for(&BTreeMap::new());
         let res = run_process(
             &program,
             &args,
             &ctx.worktree_path,
-            &BTreeMap::new(),
+            &env,
             &out.grant(&ctx.sandbox),
             ctx.timeout,
         )

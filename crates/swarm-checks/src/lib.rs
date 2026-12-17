@@ -10,6 +10,7 @@
 
 pub mod cache;
 pub mod config_loader;
+pub mod definition;
 pub mod error;
 mod exec;
 pub mod jigs;
@@ -22,8 +23,12 @@ pub mod test_counts;
 
 pub use cache::{BuildJobLimiter, CheckCache, CheckCacheKey, default_max_build_jobs};
 pub use config_loader::{
-    load_effective_config_at_base, load_global_config_layer, load_repo_config_at_base,
-    load_rules_at_base,
+    LEGACY_REPO_CONFIG_PATH, REPO_CONFIG_PATH, load_effective_config_at_base,
+    load_global_config_layer, load_repo_config_at_base, load_rules_at_base,
+};
+pub use definition::{
+    CheckContextSpec, CheckSandboxSpec, PreparedRepoCheck, RepoCheckSpec, build_check_context,
+    build_check_env, build_check_sandbox, prepare_repo_check,
 };
 pub use error::CheckError;
 pub use jigs::{JigMode, JigRegistry, JigSource, JigSpec, VISUAL_QA_SCRIPT};

@@ -24,14 +24,15 @@ const META_COLS: &str = "run_id, repo_id, rigour, state, paused_from, pause_reas
     run_root_head, code_tree_oid, unreviewed_commits, changed_file_count, cli_override_reason, \
     verify_sandbox_override, current_spec_file_hashes_json, ticket_builders_json, \
     completed_council_fix_rounds, next_decision_seq, next_council_seq, active_council_id, \
-    held_json, step_reruns_json, model_reassignments_json, reduced_councils_json";
+    held_json, step_reruns_json, model_reassignments_json, reduced_councils_json, \
+    baseline_json, pre_split_tickets_json";
 const TICKET_COLS: &str = "id, ord, title, goal, state, owned_paths, depends_on, \
     acceptance_scenarios_json, base_sha, head_sha, merged_sha, revision_count, updated_at";
 const SPEC_COLS: &str = "id, ord, ticket_id, version, author, commit_sha, test_paths, \
     non_goals, red_test_json, locked_hashes, state, correctness, simplicity, scope_fit, \
     reviewer, reviewed_at, updated_at";
 const PROOF_COLS: &str = "ticket_id, kind, commit_sha, code_tree_oid, actor, passed, summary, \
-    output, duration_ms, created_at, status";
+    output, duration_ms, created_at, status, env_keys_json, inherited_from_baseline";
 const CARD_COLS: &str = "id, ord, run_id, kind, gate_id, code_tree_oid, title, body, \
     options_json, status, resolution_choice, resolution_note, reruns_json";
 
@@ -229,7 +230,7 @@ fn insert_spec(
 fn insert_proof(tx: &Transaction<'_>, p: &ProofRecord) -> Result<(), StoreError> {
     tx.execute(
         &format!(
-            "INSERT INTO proofs ({PROOF_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"
+            "INSERT INTO proofs ({PROOF_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
         ),
         params![
             p.ticket_id.as_ref().map(swarm_core::ids::TicketId::as_str),
@@ -243,6 +244,8 @@ fn insert_proof(tx: &Transaction<'_>, p: &ProofRecord) -> Result<(), StoreError>
             int(p.duration_ms, "duration_ms")?,
             p.created_at_utc,
             enc(&p.status)?,
+            json(&p.env_keys)?,
+            p.inherited_from_baseline,
         ],
     )?;
     Ok(())
@@ -287,7 +290,7 @@ fn save_meta(tx: &Transaction<'_>, s: &RunSnapshot) -> Result<(), StoreError> {
         &format!(
             "INSERT OR REPLACE INTO run_meta (singleton_id, {META_COLS}) VALUES (1, ?1, ?2, ?3, \
              ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, \
-             ?21, ?22, ?23, ?24, ?25, ?26)"
+             ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)"
         ),
         params![
             s.run_id.as_str(),
@@ -320,6 +323,8 @@ fn save_meta(tx: &Transaction<'_>, s: &RunSnapshot) -> Result<(), StoreError> {
             json(&s.step_reruns)?,
             json(&s.model_reassignments)?,
             json(&s.reduced_councils)?,
+            json(&s.baseline)?,
+            s.pre_split_tickets.as_ref().map(json).transpose()?,
         ],
     )?;
     Ok(())
@@ -358,6 +363,8 @@ fn meta_from_row(row: &Row<'_>) -> Result<(RunSnapshot, Option<String>), StoreEr
         step_reruns: c.json("step_reruns_json")?,
         model_reassignments: c.json("model_reassignments_json")?,
         reduced_councils: c.json("reduced_councils_json")?,
+        baseline: c.json("baseline_json")?,
+        pre_split_tickets: c.opt_json("pre_split_tickets_json")?,
     };
     Ok((snap, c.opt_text("active_council_id")?))
 }
@@ -428,6 +435,8 @@ fn proof_from_row(row: &Row<'_>) -> Result<ProofRecord, StoreError> {
         summary: c.text("summary")?,
         output: c.opt_text("output")?,
         duration_ms: c.uint("duration_ms")?,
+        env_keys: c.json("env_keys_json")?,
+        inherited_from_baseline: c.bool("inherited_from_baseline")?,
         created_at_utc: c.text("created_at")?,
     })
 }

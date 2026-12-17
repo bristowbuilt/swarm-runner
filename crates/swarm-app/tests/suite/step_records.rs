@@ -26,11 +26,11 @@ use crate::common::{Res, WAIT, git, write};
 
 const MARKER: &str = "error: no such command: `sqlx` (MARKER-7f3a)";
 
-/// Fast mode passes; full mode prints a tool error and fails, like a missing `cargo-sqlx`.
+/// Green on untouched base; fails in full mode once builder writes `src/t1.txt`.
 fn jig() -> String {
     format!(
-        "#!/bin/sh\nif [ \"$SWARM_CHECK_MODE\" = \"full\" ]; then\n  echo 'compiling...'\n  \
-         echo '{MARKER}' >&2\n  exit 1\nfi\nexit 0\n"
+        "#!/bin/sh\nif [ \"$SWARM_CHECK_MODE\" = \"full\" ] && [ -f src/t1.txt ]; then\n  \
+         echo 'compiling...'\n  echo '{MARKER}' >&2\n  exit 1\nfi\nexit 0\n"
     )
 }
 

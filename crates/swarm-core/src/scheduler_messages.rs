@@ -25,6 +25,7 @@ pub(crate) struct FastCheckPayload {
     pub summary: String,
     pub output: Option<String>,
     pub duration_ms: u64,
+    pub env_keys: Vec<String>,
     pub timestamp_utc: String,
 }
 
@@ -40,8 +41,9 @@ pub(crate) struct DiffSignoffPayload {
     pub timestamp_utc: String,
 }
 
-#[derive(Debug)]
-pub(crate) struct FinalCheckPayload {
+/// One check result inside a batched [`SchedulerEvent::FinalChecksCompleted`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinalCheckResult {
     pub kind: ProofKind,
     pub commit_sha: CommitSha,
     pub new_run_root_head: Option<CommitSha>,
@@ -49,8 +51,12 @@ pub(crate) struct FinalCheckPayload {
     pub actor: MemberName,
     pub status: CheckStatus,
     pub summary: String,
+    #[serde(default)]
     pub output: Option<String>,
+    #[serde(default)]
     pub duration_ms: u64,
+    #[serde(default)]
+    pub env_keys: Vec<String>,
     pub timestamp_utc: String,
 }
 
@@ -60,6 +66,21 @@ pub(crate) struct FinalCheckPayload {
 pub enum SchedulerEvent {
     RunLaunched {
         pre_split_tickets: Option<Vec<Ticket>>,
+    },
+    /// Mandatory baseline full check on the untouched base commit completed.
+    BaselineChecked {
+        commit_sha: CommitSha,
+        code_tree_oid: TreeOid,
+        actor: MemberName,
+        status: CheckStatus,
+        summary: String,
+        #[serde(default)]
+        output: Option<String>,
+        #[serde(default)]
+        duration_ms: u64,
+        #[serde(default)]
+        env_keys: Vec<String>,
+        timestamp_utc: String,
     },
     PlanSubmitted {
         tickets: Vec<Ticket>,
@@ -107,6 +128,8 @@ pub enum SchedulerEvent {
         output: Option<String>,
         #[serde(default)]
         duration_ms: u64,
+        #[serde(default)]
+        env_keys: Vec<String>,
         timestamp_utc: String,
     },
     DiffSignoffSubmitted {
@@ -150,7 +173,14 @@ pub enum SchedulerEvent {
         output: Option<String>,
         #[serde(default)]
         duration_ms: u64,
+        #[serde(default)]
+        env_keys: Vec<String>,
         timestamp_utc: String,
+    },
+    /// Whole final-checks pass delivered as one batch so `@coordinator` sees every failure
+    /// at once without a non-blocking send race.
+    FinalChecksCompleted {
+        results: Vec<FinalCheckResult>,
     },
     CouncilJudgeSubmitted {
         round_id: String,
@@ -249,6 +279,11 @@ pub enum SchedulerEvent {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum SchedulerAction {
+    /// Run the repo's full check on the untouched base commit before any agent turn.
+    RunBaselineCheck {
+        head_sha: CommitSha,
+        code_tree_oid: TreeOid,
+    },
     /// Plan the run. `draft` is a proposed DAG already made (re-running its review), and
     /// `feedback` the review's revision request (re-running the revision).
     WakeCoordinatorKickoff {

@@ -22,7 +22,8 @@ pub(crate) fn commands_for(ctx: &CheckContext, mode: JigMode) -> &[Vec<String>] 
     }
 }
 
-/// Runs configured `[checks]` argv commands after `jig_outcome`, aggregating statuses and excerpts.
+/// Runs every configured `[checks]` argv command after `jig_outcome`, reporting all failures
+/// across both jigs and configured commands and aggregating statuses with [`CheckStatus::worst`].
 pub(crate) async fn run_configured_checks(
     ctx: &CheckContext,
     mode: JigMode,
@@ -54,11 +55,6 @@ pub(crate) async fn run_configured_checks(
                 0,
             )
         }));
-    }
-    if let Some(jigs) = &jig_outcome
-        && jigs.status != CheckStatus::Passed
-    {
-        return Ok(jigs.clone());
     }
 
     let subst_base = base.unwrap_or(&ctx.base_sha).as_str();
@@ -102,9 +98,6 @@ pub(crate) async fn run_configured_checks(
             format!("== {label} ==\n{}", res.output.trim()),
         ));
         status = status.worst(one);
-        if one != CheckStatus::Passed {
-            break;
-        }
     }
 
     let final_status = jig_outcome
@@ -118,12 +111,13 @@ pub(crate) async fn run_configured_checks(
         Some(j) => format!("{}; checks: {checks_summary}", j.summary),
         None => format!("{} checks: {checks_summary}", mode.as_str()),
     };
-    Ok(ctx.outcome(
+    Ok(ctx.outcome_with_env(
         mode.proof_kind(),
         final_status,
         summary,
         kept_output(&parts),
         final_duration,
+        swarm_sandbox::env_var_names(&env),
     ))
 }
 

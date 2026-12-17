@@ -265,8 +265,8 @@ impl AppService {
             AppQuery::ListDecisions { run_id } => {
                 AppQueryResult::Decisions(self.list_decisions(run_id.as_ref()).await?)
             }
-            AppQuery::Doctor { repo_id } => {
-                AppQueryResult::Doctor(self.doctor(repo_id.as_ref()).await?)
+            AppQuery::Doctor { repo_id, baseline } => {
+                AppQueryResult::Doctor(self.doctor(repo_id.as_ref(), baseline).await?)
             }
             AppQuery::InspectSteps { run_id, step_id } => {
                 AppQueryResult::Steps(self.inspect_steps(&run_id, step_id.as_deref()).await?)

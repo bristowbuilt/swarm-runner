@@ -358,7 +358,7 @@ pub(crate) async fn run_uncached_fast_check(
     let worktree = ctx.ticket_worktree(ticket_id, Some(commit)).await?;
     let check = ctx.check_ctx(&worktree, commit).await?;
     let runner = uncached_runner(ctx)?;
-    let outcome = runner.run_fast_check(&check, Some(&ctx.base_sha)).await?;
+    let outcome = runner.run_fast_check(&check).await?;
     if outcome.status.fault() == Some(Fault::Work) {
         let detail = outcome.output_excerpt.as_deref().unwrap_or("");
         let body = format!("fast check failed: {}\n{detail}", outcome.summary);
@@ -373,6 +373,7 @@ pub(crate) async fn run_uncached_fast_check(
         summary: outcome.summary,
         output: outcome.output_excerpt,
         duration_ms: outcome.duration_ms,
+        env_keys: outcome.env_keys,
         timestamp_utc: now_utc(),
     });
     Ok(())
@@ -412,6 +413,7 @@ pub(crate) async fn rerun_final_check(
         summary: outcome.summary,
         output: outcome.output_excerpt,
         duration_ms: outcome.duration_ms,
+        env_keys: outcome.env_keys,
         timestamp_utc: now_utc(),
     })
     .await?;
@@ -458,7 +460,7 @@ async fn run_uncached_spec_tests(
     }
     let mut worst = CheckStatus::Passed;
     let mut duration_ms = 0u64;
-    let (mut summaries, mut excerpts) = (Vec::new(), Vec::new());
+    let (mut summaries, mut excerpts, mut env_keys) = (Vec::new(), Vec::new(), Vec::new());
     for cmd in &cmds {
         let out = runner
             .run_spec_tests(check, &specs, &hashes, cmd, 0)
@@ -467,6 +469,9 @@ async fn run_uncached_spec_tests(
         duration_ms = duration_ms.saturating_add(out.duration_ms);
         summaries.push(out.summary);
         excerpts.extend(out.output_excerpt);
+        if env_keys.is_empty() {
+            env_keys = out.env_keys;
+        }
         if out.status != CheckStatus::Passed {
             break;
         }
@@ -479,6 +484,7 @@ async fn run_uncached_spec_tests(
         summary: summaries.join("; "),
         output_excerpt: (!excerpts.is_empty()).then(|| excerpts.join("\n")),
         duration_ms,
+        env_keys,
         artifact_commit: None,
     })
 }

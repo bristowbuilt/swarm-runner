@@ -93,7 +93,7 @@ async fn concurrent_final_check_failures_wake_coordinator_once() -> Res<()> {
     );
 
     let snap = h.engine.snapshot(&run).await?;
-    for (id, want) in [("gate-a", vec![false, true]), ("gate-b", vec![true])] {
+    for (id, want) in [("gate-a", vec![false, true]), ("gate-b", vec![false, true])] {
         let kind = ProofKind::ProjectCheck(id.to_owned());
         let runs: Vec<bool> = snap
             .proofs
@@ -101,14 +101,19 @@ async fn concurrent_final_check_failures_wake_coordinator_once() -> Res<()> {
             .filter(|p| p.kind == kind)
             .map(|p| p.passed)
             .collect();
-        assert_eq!(runs, want, "{id}: the pass stops at the first failure");
+        assert_eq!(runs, want, "{id}: one pass runs every required check");
     }
-    let exceptions = h
+    let exceptions: Vec<_> = h
         .requests_of(RoleId::Coordinator)
         .into_iter()
         .filter(|r| r.prompt.contains("final_check_failed"))
-        .count();
-    assert_eq!(exceptions, 1, "one failure, one exception");
+        .collect();
+    assert_eq!(exceptions.len(), 1, "one batch, one coordinator exception");
+    assert!(
+        exceptions[0].prompt.contains("gate-a") && exceptions[0].prompt.contains("gate-b"),
+        "coordinator sees both failing checks at once: {}",
+        exceptions[0].prompt
+    );
     let fix = snap.tickets.iter().find(|t| t.id.as_str() == "fix");
     assert!(fix.is_some(), "the first exception appended the fix ticket");
     Ok(())
@@ -183,14 +188,14 @@ async fn fast_check_missing_tool_pauses_and_reruns_the_check_on_approval() -> Re
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn full_check_failure_skips_spec_tests_until_gate_override_then_runs_specs_and_council()
--> Res<()> {
+async fn full_check_failure_runs_all_final_checks_then_gate_override_starts_council() -> Res<()> {
     let tmp = tempfile::tempdir()?;
     let full_log = tmp.path().join("full-runs.log");
     let spec_log = tmp.path().join("spec-runs.log");
+    // Green on untouched base; fails in full mode once builder writes `src/t1.txt`.
     let jig = format!(
         "#!/bin/sh\n\
-         if [ \"$SWARM_CHECK_MODE\" = \"full\" ]; then\n\
+         if [ \"$SWARM_CHECK_MODE\" = \"full\" ] && [ -f src/t1.txt ]; then\n\
            echo run >> '{}'\n\
            echo 'flaky full check'\n\
            exit 1\n\
@@ -245,14 +250,14 @@ async fn full_check_failure_skips_spec_tests_until_gate_override_then_runs_specs
     assert_eq!(count_lines(&full_log), 1, "full_check ran once and failed");
     assert_eq!(
         count_lines(&spec_log),
-        1,
-        "only the red test ran; final spec_tests was skipped after full_check failed"
+        2,
+        "red test plus final spec_tests both ran in one final-checks pass"
     );
     assert!(
-        !paused_snap
+        paused_snap
             .proofs
             .iter()
-            .any(|p| p.kind == ProofKind::SpecTests)
+            .any(|p| p.kind == ProofKind::SpecTests && p.passed)
     );
     let card = paused_snap.decisions.last().ok_or("no override card")?;
     assert_eq!(card.gate_id.as_deref(), Some("full_check_on_head"));
@@ -278,7 +283,7 @@ async fn full_check_failure_skips_spec_tests_until_gate_override_then_runs_specs
     assert_eq!(
         count_lines(&spec_log),
         2,
-        "final spec_tests ran cleanly after full_check_on_head was waived"
+        "already-passing spec_tests was not wasted on a re-run"
     );
     let final_snap = engine.snapshot(&run).await?;
     assert!(
@@ -289,5 +294,107 @@ async fn full_check_failure_skips_spec_tests_until_gate_override_then_runs_specs
     );
     assert!(final_snap.council.is_some(), "blind council ran and passed");
     engine.shutdown().await;
+    Ok(())
+}
+
+/// Returns `MissingTool` until `marker` exists on disk, then passes.
+struct MissingToolUntil {
+    id: &'static str,
+    marker: std::path::PathBuf,
+}
+
+impl ProjectCheck for MissingToolUntil {
+    fn id(&self) -> &str {
+        self.id
+    }
+
+    fn spec(&self) -> ProjectCheckSpec {
+        ProjectCheckSpec {
+            id: self.id.to_owned(),
+            description: "missing tool until marker exists".to_owned(),
+            trigger: ProjectCheckTrigger::Always,
+        }
+    }
+
+    fn run<'a>(&'a self, ctx: &'a CheckContext) -> BoxFuture<'a, Result<CheckOutcome, CheckError>> {
+        let ready = self.marker.exists();
+        let status = if ready {
+            CheckStatus::Passed
+        } else {
+            CheckStatus::MissingTool
+        };
+        let summary = if ready {
+            format!("{}: ok", self.id)
+        } else {
+            format!("{}: required tool not installed", self.id)
+        };
+        let kind = ProofKind::ProjectCheck(self.id.to_owned());
+        let outcome = ctx.outcome(kind, status, summary, None, 0);
+        Box::pin(async move { Ok(outcome) })
+    }
+}
+
+/// An environment fault anywhere in a batched final-checks pass makes the whole pass an
+/// environment fault (pauses on an `EnvironmentFault` card instead of waking `@coordinator`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn final_pass_with_env_fault_anywhere_pauses_as_environment_fault() -> Res<()> {
+    let tmp = tempfile::tempdir()?;
+    let marker = tmp.path().join("tool-ready");
+    let mut checks = ProjectCheckRegistry::new();
+    checks.register(Arc::new(NeedsFix("gate-fail")))?;
+    checks.register(Arc::new(MissingToolUntil {
+        id: "gate-missing",
+        marker: marker.clone(),
+    }))?;
+    let script = Script {
+        final_fix: Some("fix"),
+        ..Script::default()
+    };
+    let h = Harness::with_checks(true, script, checks).await?;
+    let launch = spec(
+        &h.repo_entry.id,
+        "env-batch",
+        "tickets: t1",
+        Rigour::Fast,
+        None,
+    );
+    let run = h.engine.launch_run(launch).await?;
+    assert_eq!(h.engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
+
+    let paused = h.engine.snapshot(&run).await?;
+    assert_eq!(paused.pause_reason, Some(PauseReason::EnvironmentFault));
+    assert!(
+        h.requests_of(RoleId::Coordinator)
+            .into_iter()
+            .all(|r| !r.prompt.contains("final_check_failed")),
+        "an env fault in the batch must pause, not wake @coordinator for a fix ticket"
+    );
+    assert!(
+        paused
+            .proofs
+            .iter()
+            .any(|p| p.kind == ProofKind::ProjectCheck("gate-fail".to_owned()))
+            && paused
+                .proofs
+                .iter()
+                .any(|p| p.kind == ProofKind::ProjectCheck("gate-missing".to_owned())),
+        "both checks ran in the batch before routing the env fault"
+    );
+    let card = paused.decisions.last().ok_or("missing env fault card")?;
+    std::fs::write(&marker, "ok")?;
+    h.engine
+        .resolve_decision(
+            &run,
+            &card.id,
+            DecisionResolution {
+                approved: true,
+                ..DecisionResolution::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        h.engine.wait_for_run(&run, WAIT).await?,
+        RunState::Completed
+    );
     Ok(())
 }

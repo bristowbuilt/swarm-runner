@@ -11,6 +11,11 @@ use crate::error::SandboxError;
 #[cfg(windows)]
 use crate::win;
 
+pub use crate::env::login_shell_path;
+#[cfg(not(windows))]
+#[doc(hidden)]
+pub use crate::env::rustup_toolchain_bins;
+
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -30,134 +35,6 @@ pub fn user_home_dir() -> Option<PathBuf> {
     } else {
         var("HOME").map(PathBuf::from)
     }
-}
-
-/// The `PATH` children run with, computed once per process: the user's login-shell `PATH`
-/// (Unix, `$SHELL -l -c`, 5 s limit), then this process's `PATH`, then standard user tool dirs
-/// (`~/.bun/bin`, `~/.cargo/bin`, `~/.local/bin`, Homebrew, system; Node/Git/npm on Windows).
-/// Transient entries under `/tmp`, `/var/folders` or `.t3/userdata` are dropped, because a
-/// sandboxed child may write there and must never plant binaries for later commands.
-pub fn login_shell_path() -> String {
-    static CACHE: OnceLock<String> = OnceLock::new();
-    CACHE.get_or_init(compute_path).clone()
-}
-
-#[cfg(not(windows))]
-fn compute_path() -> String {
-    let home_path = user_home_dir();
-    let home = home_path.as_ref().map(|h| h.to_string_lossy().into_owned());
-    let mut extras: Vec<String> = home
-        .iter()
-        .flat_map(|h| [".bun/bin", ".cargo/bin", ".local/bin"].map(|r| format!("{h}/{r}")))
-        .collect();
-    if let Some(home_dir) = &home_path {
-        extras.extend(rustup_toolchain_bins(home_dir));
-    }
-    extras.extend(
-        [
-            "/opt/homebrew/bin",
-            "/opt/homebrew/sbin",
-            "/usr/local/bin",
-            "/usr/bin",
-            "/bin",
-        ]
-        .map(str::to_owned),
-    );
-    let current = std::env::var("PATH").unwrap_or_default();
-    let login = discover_login_shell_path().unwrap_or_default();
-    let mut entries: Vec<String> = Vec::new();
-    let all = login
-        .split(':')
-        .chain(current.split(':'))
-        .map(str::to_owned);
-    for entry in all.chain(extras) {
-        let entry = entry.trim().to_owned();
-        if entry.starts_with('/') && !is_transient_unix_entry(&entry) && !entries.contains(&entry) {
-            entries.push(entry);
-        }
-    }
-    entries.join(":")
-}
-
-#[cfg(windows)]
-fn compute_path() -> String {
-    let var = |k: &str| std::env::var(k).ok();
-    let home = user_home_dir().map(|h| h.to_string_lossy().into_owned());
-    let pf = var("ProgramFiles").or_else(|| var("PROGRAMFILES"));
-    win::augment_windows_path(
-        &var("PATH").unwrap_or_default(),
-        home.as_deref(),
-        var("APPDATA").as_deref(),
-        pf.as_deref(),
-    )
-}
-
-#[cfg(not(windows))]
-#[doc(hidden)]
-pub fn rustup_toolchain_bins(home: &Path) -> Vec<String> {
-    let Ok(entries) = std::fs::read_dir(home.join(".rustup").join("toolchains")) else {
-        return Vec::new();
-    };
-    let mut bins: Vec<(bool, String, String)> = entries
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let canon = std::fs::canonicalize(e.path().join("bin")).ok()?;
-            let path = canon
-                .is_dir()
-                .then(|| canon.to_string_lossy().into_owned())?;
-            (!is_transient_unix_entry(&path)).then_some((!name.starts_with("stable"), name, path))
-        })
-        .collect();
-    bins.sort();
-    let mut out = Vec::with_capacity(bins.len());
-    for (_, _, path) in bins {
-        if !out.contains(&path) {
-            out.push(path);
-        }
-    }
-    out
-}
-
-#[cfg(not(windows))]
-fn is_transient_unix_entry(entry: &str) -> bool {
-    let under = |root: &str| entry == root || entry.starts_with(&format!("{root}/"));
-    entry.contains(".t3/userdata")
-        || under("/tmp")
-        || under("/private/tmp")
-        || under("/var/folders")
-        || under("/private/var/folders")
-}
-
-/// Runs the user's login shell once to read its `PATH`; `None` on any failure or timeout.
-#[cfg(not(windows))]
-fn discover_login_shell_path() -> Option<String> {
-    const PATH_MARKER: &str = "__SWARM_SANDBOX_PATH__";
-    const LOGIN_SHELL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-    let shell = std::env::var_os("SHELL").filter(|s| !s.is_empty())?;
-    let script = format!("printf '\\n{PATH_MARKER}%s{PATH_MARKER}\\n' \"$PATH\"");
-    let mut child = std::process::Command::new(shell)
-        .args(["-l", "-c", &script])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let deadline = std::time::Instant::now() + LOGIN_SHELL_TIMEOUT;
-    while child.try_wait().ok()?.is_none() {
-        if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            tracing::warn!("login shell PATH discovery timed out; using process PATH");
-            return None;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    let out = child.wait_with_output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let start = text.find(PATH_MARKER)? + PATH_MARKER.len();
-    let len = text.get(start..)?.find(PATH_MARKER)?;
-    text.get(start..start + len).map(str::to_owned)
 }
 
 fn windows_pathext() -> Option<String> {
@@ -208,6 +85,11 @@ fn find_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
 /// as-is (relative to this process's cwd); bare names are searched on [`login_shell_path`]
 /// (expanding `PATHEXT` and common tool dirs on Windows). Empty or NUL-containing names fail.
 pub fn resolve_executable(program: &str) -> Option<PathBuf> {
+    resolve_executable_in_path(program, &login_shell_path())
+}
+
+/// Like [`resolve_executable`], searching bare names on the explicit `path_env` string.
+pub fn resolve_executable_in_path(program: &str, path_env: &str) -> Option<PathBuf> {
     let name = program.trim();
     if name.is_empty() || name.contains('\0') {
         return None;
@@ -215,7 +97,7 @@ pub fn resolve_executable(program: &str) -> Option<PathBuf> {
     if name.contains('/') || name.contains('\\') {
         return check_explicit(Path::new(name));
     }
-    let dirs: Vec<PathBuf> = std::env::split_paths(&login_shell_path()).collect();
+    let dirs: Vec<PathBuf> = std::env::split_paths(path_env).collect();
     let found = find_in_dirs(name, &dirs);
     #[cfg(windows)]
     let found = found.or_else(|| {

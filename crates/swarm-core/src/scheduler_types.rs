@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::baseline::{BaselineFailure, BaselineState};
 use crate::controls::{ModelReassignment, ModelTarget, ReducedCouncilRecord, WaivedCheckSummary};
 use crate::council::CouncilRound;
 use crate::error::CoreError;
@@ -142,6 +143,12 @@ pub struct RunSnapshot {
     /// Blind council rounds where the owner explicitly proceeded without one or more judges.
     #[serde(default)]
     pub reduced_councils: Vec<ReducedCouncilRecord>,
+    /// Mandatory baseline check state on the untouched base commit before any agent turn runs.
+    #[serde(default)]
+    pub baseline: BaselineState,
+    /// Pre-split tickets (for `Rigour::Tweak`) held until the baseline check clears.
+    #[serde(default)]
+    pub pre_split_tickets: Option<Vec<Ticket>>,
 }
 
 impl RunSnapshot {
@@ -196,6 +203,8 @@ impl RunSnapshot {
             step_reruns: BTreeMap::new(),
             model_reassignments: Vec::new(),
             reduced_councils: Vec::new(),
+            baseline: BaselineState::Pending,
+            pre_split_tickets: None,
         })
     }
 
@@ -272,6 +281,12 @@ impl RunSnapshot {
                 _ => None,
             };
         }
+    }
+
+    /// Known baseline failures acknowledged by the owner (empty unless the owner chose to
+    /// proceed past a red base commit). Exposed for coordinator and blind-judge briefs.
+    pub fn known_baseline_failures(&self) -> &[BaselineFailure] {
+        self.baseline.known_failures()
     }
 
     /// The project checks this run must pass: the required set plus `formal` when the

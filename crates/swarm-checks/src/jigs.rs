@@ -174,9 +174,10 @@ impl JigRegistry {
     }
 
     /// Runs every selected jig as `check --mode <mode> [--base <sha>] <worktree>` (`--base` only
-    /// in `Fast`), mapping exit `0`/`1`/`2` to `Passed`/`Failed`/`MissingTool` and a spawn
-    /// failure or timeout to `EnvironmentFailure`. Stops at the first `Failed`; the outcome
-    /// carries the worst status. No selected jig yields `MissingTool` (nothing would be proven).
+    /// in `Fast`, defaulting to `ctx.base_sha`), mapping exit `0`/`1`/`2` to
+    /// `Passed`/`Failed`/`MissingTool` and a spawn failure or timeout to `EnvironmentFailure`.
+    /// Runs every jig and reports every failure; the outcome carries the worst status. No
+    /// selected jig yields `MissingTool` (nothing would be proven).
     pub async fn run(
         &self,
         mode: JigMode,
@@ -194,12 +195,14 @@ impl JigRegistry {
             ));
         }
         let mut args = vec!["--mode".to_owned(), mode.as_str().to_owned()];
-        if let (JigMode::Fast, Some(base)) = (mode, base) {
+        if mode == JigMode::Fast {
+            let base = base.unwrap_or(&ctx.base_sha);
             args.extend(["--base".to_owned(), base.as_str().to_owned()]);
         }
         args.push(ctx.worktree_path.to_string_lossy().into_owned());
-        let mut env = env.clone();
-        env.insert("SWARM_CHECK_MODE".to_owned(), mode.as_str().to_owned());
+        let mut extra = env.clone();
+        extra.insert("SWARM_CHECK_MODE".to_owned(), mode.as_str().to_owned());
+        let env = ctx.env_for(&extra);
         let scripts: Vec<Script<'_>> = self
             .jigs
             .iter()

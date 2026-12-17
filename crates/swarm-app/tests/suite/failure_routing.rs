@@ -391,8 +391,8 @@ async fn a_genuine_test_failure_still_bounces_the_builder() -> Res<()> {
     let tmp = tempfile::tempdir()?;
     let once = tmp.path().join("failed-once");
     let jig = format!(
-        "#!/bin/sh\nif [ ! -f '{0}' ]; then touch '{0}'; echo 'assertion failed: t1' >&2; \
-         exit 1; fi\nexit 0\n",
+        "#!/bin/sh\nif [ \"$SWARM_CHECK_MODE\" = \"fast\" ] && [ ! -f '{0}' ]; then touch '{0}'; \
+         echo 'assertion failed: t1' >&2; exit 1; fi\nexit 0\n",
         once.display()
     );
     let drill = Drill::new(&jig, "", "", Duration::from_secs(60)).await?;

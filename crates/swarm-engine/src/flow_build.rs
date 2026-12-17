@@ -203,10 +203,7 @@ pub(crate) async fn fast_check(
 ) -> Result<(), EngineError> {
     let worktree = ctx.ticket_worktree(ticket_id, Some(commit)).await?;
     let check = ctx.check_ctx(&worktree, commit).await?;
-    let outcome = ctx
-        .checks
-        .run_fast_check(&check, Some(&ctx.base_sha))
-        .await?;
+    let outcome = ctx.checks.run_fast_check(&check).await?;
     // Only a check the code failed is the builder's to fix; one that could not run is the
     // owner's (an environment card).
     if outcome.status.fault() == Some(Fault::Work) {
@@ -223,6 +220,7 @@ pub(crate) async fn fast_check(
         summary: outcome.summary,
         output: outcome.output_excerpt,
         duration_ms: outcome.duration_ms,
+        env_keys: outcome.env_keys,
         timestamp_utc: now_utc(),
     });
     Ok(())

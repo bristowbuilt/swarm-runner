@@ -63,6 +63,7 @@ fn rerun_is_refused_on_terminal_runs_open_cards_and_merged_tickets() -> R {
             summary: "cargo: not found".to_owned(),
             output: None,
             duration_ms: 1,
+            env_keys: Vec::new(),
             timestamp_utc: "2026-12-17T00:00:00Z".to_owned(),
         },
     )?;
@@ -113,6 +114,7 @@ fn rerun_is_refused_on_terminal_runs_open_cards_and_merged_tickets() -> R {
             summary: "ok".to_owned(),
             output: None,
             duration_ms: 1,
+            env_keys: Vec::new(),
             timestamp_utc: "2026-12-17T00:00:01Z".to_owned(),
         },
     )?;
@@ -173,6 +175,7 @@ fn environment_fault_card_choices_waive_and_proceed_without_judge_enforce_rules(
             summary: "ok".to_owned(),
             output: None,
             duration_ms: 1,
+            env_keys: Vec::new(),
             timestamp_utc: "2026-12-17T00:00:00Z".to_owned(),
         },
     )?;
@@ -204,6 +207,7 @@ fn environment_fault_card_choices_waive_and_proceed_without_judge_enforce_rules(
             summary: "tool missing".to_owned(),
             output: None,
             duration_ms: 1,
+            env_keys: Vec::new(),
             timestamp_utc: "2026-12-17T00:00:01Z".to_owned(),
         },
     )?;

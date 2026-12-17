@@ -73,8 +73,20 @@ async fn dispatch(cli: &Cli) -> Result<Option<Value>, AppError> {
         Command::Check {
             repo,
             mode,
+            base,
+            head,
             verify_sandbox,
-        } => local::check(g, repo, *mode, *verify_sandbox).await,
+        } => {
+            local::check(
+                g,
+                repo,
+                *mode,
+                base.as_deref(),
+                head.as_deref(),
+                *verify_sandbox,
+            )
+            .await
+        }
         Command::Eval { args } => local::eval(args).await,
         Command::Run(run)
             if run.allow_override_reason.is_some() || run.verify_sandbox.is_some() =>

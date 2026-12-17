@@ -212,15 +212,13 @@ async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, A
         }
         "step_pr_babysitter" => out(t.step_pr_babysitter(&a.str("id")?).await?),
         "stop_pr_babysitter" => out(t.stop_pr_babysitter(&a.str("id")?).await?),
-        "gc_workspaces" => {
-            let req = GcRequest {
-                repo_id: repo_opt()?,
-                older_than_days: a.opt_u32("older_than_days")?,
-                dry_run: a.opt_bool("dry_run")?.unwrap_or(true),
-            };
-            out(t.gc(req).await?)
-        }
-        "doctor" => out(t.doctor(repo_opt()?.as_ref()).await?),
+        "gc_workspaces" => out(t.gc(gc_request(a)?).await?),
+        "doctor" => out(t
+            .doctor(
+                repo_opt()?.as_ref(),
+                a.opt_bool("baseline")?.unwrap_or(false),
+            )
+            .await?),
         _ => Err(AppError::InvalidInput(format!("unknown tool '{name}'"))),
     }
 }
@@ -259,6 +257,14 @@ fn reassign_request(a: &Args<'_>) -> Result<ReassignModelRequest, AppError> {
         override_family_rule: false,
         reason: a.opt_str("reason")?,
         actor: Some("agent".to_owned()),
+    })
+}
+
+fn gc_request(a: &Args<'_>) -> Result<GcRequest, AppError> {
+    Ok(GcRequest {
+        repo_id: a.opt_id("repo_id", RepoId::parse)?,
+        older_than_days: a.opt_u32("older_than_days")?,
+        dry_run: a.opt_bool("dry_run")?.unwrap_or(true),
     })
 }
 

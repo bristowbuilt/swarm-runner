@@ -432,6 +432,8 @@ async fn seed_stale_running_run(home: &Path) -> Res<()> {
         summary: "full check failed".to_owned(),
         output: Some("error: test boom failed".to_owned()),
         duration_ms: 1200,
+        env_keys: Vec::new(),
+        inherited_from_baseline: false,
         created_at_utc: "2026-01-01T00:00:01Z".to_owned(),
     });
     RunStore::open(dir.join("run.db"))

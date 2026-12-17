@@ -1,12 +1,14 @@
+use crate::baseline::{BASELINE_RED_GATE_ID, is_baseline_proceed_choice};
 use crate::controls::ModelReassignment;
 use crate::error::CoreError;
 use crate::gates::{
-    DecisionKind, DecisionStatus, ProofKind, evaluate_completion_gate, has_approved_gate_override,
-    latest_proof_passed,
+    DecisionKind, DecisionStatus, ProofKind, evaluate_completion_gate, gate_for,
+    has_approved_gate_override, latest_proof_satisfied,
 };
 use crate::ids::{DecisionCardId, MemberName};
 use crate::ports::validate_cost_cap;
 use crate::scheduler::require_paused;
+use crate::scheduler_baseline::proceed_past_baseline;
 use crate::scheduler_controls::resolve_environment_fault;
 use crate::scheduler_council::start_blind_council;
 use crate::scheduler_final::try_complete_run;
@@ -109,6 +111,9 @@ pub(crate) fn handle_decision_resolved(
     card.status = status;
     card.resolution_choice = choice.map(str::to_owned);
     card.resolution_note = note.map(str::to_owned);
+    let baseline_proceed = kind == DecisionKind::EnvironmentFault
+        && card.gate_id.as_deref() == Some(BASELINE_RED_GATE_ID)
+        && is_baseline_proceed_choice(card.resolution_choice.as_deref());
     if status != DecisionStatus::Approved {
         snapshot.set_stage(RunState::Cancelled);
         return Ok(vec![SchedulerAction::CancelRun]);
@@ -125,6 +130,7 @@ pub(crate) fn handle_decision_resolved(
             Ok(Vec::new())
         }
         DecisionKind::GateOverride => council_or_complete(snapshot),
+        DecisionKind::EnvironmentFault if baseline_proceed => proceed_past_baseline(snapshot),
         DecisionKind::EnvironmentFault => resolve_environment_fault(
             snapshot,
             card_id,
@@ -155,16 +161,18 @@ pub(crate) fn council_or_complete(
                 .iter()
                 .any(|p| p.kind == *kind && p.code_tree_oid == tree)
         };
-        let waived = |gate: &str| {
-            has_approved_gate_override(&snapshot.decisions, &snapshot.run_id, &tree, gate)
+        let waived = |kind: &ProofKind| {
+            gate_for(kind).is_some_and(|gate| {
+                has_approved_gate_override(&snapshot.decisions, &snapshot.run_id, &tree, gate)
+            })
         };
-        let full_check_ready = latest_proof_passed(&snapshot.proofs, |p| {
+        let full_check_ready = latest_proof_satisfied(&snapshot.proofs, |p| {
             p.kind == ProofKind::FullCheck && p.code_tree_oid == tree
-        }) || waived("full_check_on_head");
+        }) || waived(&ProofKind::FullCheck);
         let spec_unrun = snapshot.rigour.requires_spec()
             && !has_proof(&ProofKind::SpecTests)
-            && !waived("locked_spec_tests");
-        let project_unrun = !waived("required_project_checks")
+            && !waived(&ProofKind::SpecTests);
+        let project_unrun = !waived(&ProofKind::ProjectCheck(String::new()))
             && snapshot
                 .all_required_project_checks()
                 .into_iter()

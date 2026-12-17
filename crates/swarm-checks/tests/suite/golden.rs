@@ -59,6 +59,7 @@ async fn ctx(repo: &Path, wt: &Path, base: &CommitSha, commit: &CommitSha) -> Re
         changed_files: Vec::new(),
         opt_in_flags: BTreeSet::new(),
         sandbox: enforced(wt),
+        env: BTreeMap::new(),
         timeout: Duration::from_secs(300),
     })
 }
@@ -196,7 +197,7 @@ async fn red_test_fix_merge_and_run_root_checks_under_an_enforced_sandbox() -> T
     // 4. Run-root checks under the enforced sandbox: fast jig, then the locked spec tests.
     let root = ws.run_root_path().to_path_buf();
     let root_ctx = ctx(&repo, &root, &base, &state.run_root_head).await?;
-    let fast = runner.run_fast_check(&root_ctx, Some(&base)).await?;
+    let fast = runner.run_fast_check(&root_ctx).await?;
     assert_eq!(fast.status, CheckStatus::Passed, "{}", fast.summary);
     let specs = [spec];
     let min = usize::try_from(total_tests)?;

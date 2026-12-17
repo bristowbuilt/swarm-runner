@@ -8,6 +8,7 @@ pub(crate) type Param = (&'static str, &'static str, bool, &'static str);
 
 const RUN: Param = ("run_id", "string", true, "Run id");
 const REPO_OPT: Param = ("repo_id", "string", false, "Only this repo");
+const BASE: Param = ("baseline", "boolean", false, "Run baseline check");
 const SITTER: Param = ("id", "string", true, "Babysitter id (<repo-id>-pr-<n>)");
 
 /// `(name, description, arguments)` of every tool.
@@ -201,7 +202,11 @@ pub(crate) const TOOLS: &[(&str, &str, &[Param])] = &[
             ("dry_run", "boolean", false, "Only report (default true)"),
         ],
     ),
-    ("doctor", "git, agent CLI and sandbox health.", &[REPO_OPT]),
+    (
+        "doctor",
+        "git, CLI, sandbox, PATH and baseline.",
+        &[REPO_OPT, BASE],
+    ),
 ];
 
 /// Every tool with its flat JSON schema.

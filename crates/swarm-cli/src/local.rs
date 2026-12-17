@@ -13,13 +13,8 @@ use swarm_app::desktop_support::loopback_base_url;
 use swarm_app::{
     AppError, AppService, bind_loopback, hub_serves_home, hub_token_path, launchd, serve_loopback,
 };
-use swarm_checks::{
-    BuildJobLimiter, CheckCache, CheckContext, CheckRunner, JigRegistry, ProjectCheckRegistry,
-    default_max_build_jobs, load_effective_config_at_base,
-};
+use swarm_checks::{RepoCheckSpec, prepare_repo_check};
 use swarm_core::ports::CheckStatus;
-use swarm_core::types::{SandboxMode, SandboxPolicy};
-use swarm_engine::EngineOptions;
 
 use crate::args::{CheckMode, Global, RunArgs, SandboxModeArg, ServiceCommand};
 use crate::ops::{launch_request, out, wait_for};
@@ -170,59 +165,95 @@ pub(crate) async fn service(g: &Global, cmd: &ServiceCommand) -> Result<Option<V
     }
 }
 
-/// Runs the repo's jigs and configured `[checks]` on `HEAD` of its checkout, under the
-/// verification sandbox setting (`sandbox.verify`, default `off`, overridden by `--verify-sandbox`).
+/// Runs the repo's jigs and configured `[checks]` through the same check definition the Hub
+/// uses (`--base` and `--head` default to `HEAD`, and when `--head` differs from `HEAD` a
+/// temporary detached worktree checks that exact commit cleanly).
 pub(crate) async fn check(
     g: &Global,
     repo: &Path,
     mode: CheckMode,
+    base: Option<&str>,
+    head: Option<&str>,
     verify_sandbox: Option<SandboxModeArg>,
 ) -> Result<Option<Value>, AppError> {
     let opts = engine_options(g)?;
     let repo = tokio::fs::canonicalize(repo).await?;
-    let head = swarm_git::tree::rev_parse_head(&repo).await?;
+    let current_head = swarm_git::tree::rev_parse_head(&repo).await?;
+    let head_sha = match head {
+        Some(rev) => swarm_git::tree::rev_parse(&repo, rev).await?,
+        None => current_head.clone(),
+    };
+    let base_sha = match base {
+        Some(rev) => swarm_git::tree::rev_parse(&repo, rev).await?,
+        None => head_sha.clone(),
+    };
+    let mut temp_wt: Option<std::path::PathBuf> = None;
+    let worktree = if head_sha == current_head {
+        repo.clone()
+    } else {
+        let dir = swarm_sandbox::platform::create_private_dir(
+            &std::env::temp_dir(),
+            "swarm-cli-check-wt",
+        )?;
+        let add = swarm_sandbox::platform::command_with_path("git")
+            .current_dir(&repo)
+            .args(["worktree", "add", "--detach"])
+            .arg(&dir)
+            .arg(head_sha.as_str())
+            .stdin(Stdio::null())
+            .output()
+            .await?;
+        if !add.status.success() {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            return Err(AppError::Preflight(format!(
+                "git worktree add failed for {head_sha}: {}",
+                String::from_utf8_lossy(&add.stderr).trim()
+            )));
+        }
+        temp_wt = Some(dir.clone());
+        dir
+    };
     let global = opts
         .global_config_path
         .clone()
         .unwrap_or_else(|| opts.hub_home.join("config.toml"));
-    let mut config = load_effective_config_at_base(Some(&global), &repo, &head).await?;
-    if let Some(override_mode) = verify_sandbox {
-        config.verify_sandbox_mode = override_mode.into();
+    let run_result = async {
+        let prepared = prepare_repo_check(RepoCheckSpec {
+            global_config_path: Some(&global),
+            repo_path: &repo,
+            worktree_path: &worktree,
+            base_sha,
+            head_sha,
+            verify_sandbox_override: verify_sandbox.map(Into::into),
+            hub_home: Some(&opts.hub_home),
+            workspaces_root: Some(opts.workspace_root.path()),
+            keep_workspace_paths: &[worktree.as_path()],
+            opt_in_flags: BTreeSet::new(),
+            timeout: Duration::ZERO,
+            limiter: None,
+            cache: None,
+        })
+        .await?;
+        let outcome = match mode {
+            CheckMode::Fast => prepared.runner.run_fast_check(&prepared.ctx).await?,
+            CheckMode::Full => prepared.runner.run_full_check(&prepared.ctx).await?,
+        };
+        Ok::<_, AppError>(outcome)
     }
-    let jigs = JigRegistry::load_at_base(&repo, &head, &config.jigs).await?;
-    let runner = CheckRunner::new(
-        jigs,
-        ProjectCheckRegistry::with_builtins(),
-        BuildJobLimiter::new(default_max_build_jobs())?,
-        Arc::new(CheckCache::new()),
-    );
-    let verify_mode = config.verify_sandbox_mode;
-    let sandbox = SandboxPolicy {
-        mode: verify_mode,
-        extra_writable_caches: match verify_mode {
-            SandboxMode::Enforced => config.extra_writable_caches.clone(),
-            SandboxMode::Off => Vec::new(),
-        },
-        denied_read_paths: check_denied_paths(&opts, &repo),
-        ..SandboxPolicy::off(repo.to_string_lossy())
-    };
-    let ctx = CheckContext {
-        code_tree_oid: swarm_git::tree::compute_code_tree_oid(&repo, head.as_str()).await?,
-        repo_path: repo.clone(),
-        worktree_path: repo,
-        base_sha: head.clone(),
-        commit_sha: head,
-        rigour: config.rigour,
-        effective_config: config,
-        changed_files: Vec::new(),
-        opt_in_flags: BTreeSet::new(),
-        sandbox,
-        timeout: Duration::ZERO,
-    };
-    let outcome = match mode {
-        CheckMode::Fast => runner.run_fast_check(&ctx, None).await?,
-        CheckMode::Full => runner.run_full_check(&ctx).await?,
-    };
+    .await;
+    if let Some(dir) = temp_wt {
+        let _ = swarm_sandbox::platform::command_with_path("git")
+            .current_dir(&repo)
+            .args(["worktree", "remove", "--force"])
+            .arg(&dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+    let outcome = run_result?;
     if outcome.status != CheckStatus::Passed {
         return Err(AppError::Preflight(format!(
             "check {:?}: {}\n{}",
@@ -232,16 +263,6 @@ pub(crate) async fn check(
         )));
     }
     out(outcome)
-}
-
-/// Hub secrets plus every Hub workspace except `repo` itself (when it lives there).
-fn check_denied_paths(opts: &EngineOptions, repo: &Path) -> Vec<String> {
-    let workspaces = opts.workspace_root.path();
-    let mut denied = swarm_sandbox::sibling_workspace_dirs(workspaces, &[repo]);
-    denied.extend(swarm_sandbox::default_denied_read_paths(Some(
-        &opts.hub_home,
-    )));
-    denied
 }
 
 /// `python3 -B evals/run_eval.py <args>` with stdin closed.

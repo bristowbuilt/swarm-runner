@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod bwrap;
+pub mod env;
 pub mod error;
 pub mod platform;
 mod policy;
@@ -16,8 +17,10 @@ pub mod win;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use swarm_core::config::EnvConfig;
 use swarm_core::types::{SandboxMode, SandboxPolicy};
 
+pub use env::{ChildEnvKind, declared_agent_env_keys, declared_env, declared_path, env_var_names};
 pub use error::SandboxError;
 pub use platform::{ManagedChild, kill_process_tree};
 pub use policy::{default_denied_read_paths, sibling_workspace_dirs};
@@ -42,6 +45,8 @@ pub struct PreparedCommand {
     pub command: tokio::process::Command,
     pub backend: ResolvedSandboxBackend,
     pub profile_guard: Option<TempProfileGuard>,
+    /// Sorted variable names (never values) placed in the child's declared environment.
+    pub env_keys: Vec<String>,
 }
 
 /// The native backend binary: `/usr/bin/sandbox-exec` (else `PATH`) on macOS, `bwrap` on Linux.
@@ -66,9 +71,10 @@ pub fn detect_backend() -> ResolvedSandboxBackend {
     backend_binary().map_or(ResolvedSandboxBackend::Off, |(backend, _)| backend)
 }
 
-/// Builds a command running `program args...` in `cwd` with `extra_env` under `policy`.
+/// Builds a command running `program args...` in `cwd` with a declared agent environment
+/// (`env_clear` + OS/toolchain/agent allowlist + `extra_env`) under `policy`.
 ///
-/// `program` is resolved with [`platform::resolve_executable`] (a relative path containing a
+/// `program` is resolved against the child's declared `PATH` (a relative path containing a
 /// separator is taken relative to `cwd`). `Off` runs it directly; `Enforced` wraps it in
 /// `sandbox-exec -f <profile>` (macOS) or `bwrap <args>` (Linux) using
 /// [`platform::default_toolchain_cache_dirs`] as writable caches.
@@ -78,6 +84,20 @@ pub fn build_sandboxed_command(
     args: &[String],
     cwd: &Path,
     extra_env: &BTreeMap<String, String>,
+) -> Result<PreparedCommand, SandboxError> {
+    let resolved_env = env::declared_env(ChildEnvKind::Agent, &EnvConfig::default(), extra_env);
+    build_sandboxed_command_with_env(policy, program, args, cwd, &resolved_env)
+}
+
+/// Like [`build_sandboxed_command`], using `declared_env` verbatim as the child's entire
+/// environment (`env_clear` + `envs(declared_env)`). Used by `swarm-checks` so checks receive
+/// the exact declared check environment (and never agent provider API keys or launcher leaks).
+pub fn build_sandboxed_command_with_env(
+    policy: &SandboxPolicy,
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    declared_env: &BTreeMap<String, String>,
 ) -> Result<PreparedCommand, SandboxError> {
     if program.trim().is_empty() || program.contains('\0') {
         return Err(SandboxError::InvalidPolicy(format!(
@@ -97,7 +117,11 @@ pub fn build_sandboxed_command(
     } else {
         program.to_owned()
     };
-    let resolved = platform::resolve_executable(&lookup)
+    let search_path = declared_env
+        .get("PATH")
+        .cloned()
+        .unwrap_or_else(platform::login_shell_path);
+    let resolved = platform::resolve_executable_in_path(&lookup, &search_path)
         .ok_or_else(|| SandboxError::ExecutableNotFound(program.to_owned()))?;
 
     let (mut std_cmd, backend, profile_guard) = match policy.mode {
@@ -118,11 +142,17 @@ pub fn build_sandboxed_command(
             (cmd, backend, guard)
         }
     };
-    std_cmd.current_dir(&cwd).envs(extra_env);
+    let mut final_env = declared_env.clone();
+    final_env
+        .entry("PATH".to_owned())
+        .or_insert_with(platform::login_shell_path);
+    let env_keys = env::env_var_names(&final_env);
+    std_cmd.env_clear().current_dir(&cwd).envs(&final_env);
     Ok(PreparedCommand {
         command: tokio::process::Command::from(std_cmd),
         backend,
         profile_guard,
+        env_keys,
     })
 }
 

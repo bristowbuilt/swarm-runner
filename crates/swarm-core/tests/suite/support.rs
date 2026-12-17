@@ -90,10 +90,32 @@ pub(crate) fn adv(snap: &mut RunSnapshot, event: SchedulerEvent) -> Result<Actio
 }
 
 pub(crate) fn launch(snap: &mut RunSnapshot, tickets: Vec<Ticket>) -> Result<Actions, CoreError> {
-    adv(
+    let head = match snap.run_root_head.clone() {
+        Some(h) => h,
+        None => sha('0')?,
+    };
+    let code_tree = match snap.code_tree_oid.clone() {
+        Some(t) => t,
+        None => tree('0')?,
+    };
+    let _baseline = adv(
         snap,
         SchedulerEvent::RunLaunched {
             pre_split_tickets: Some(tickets),
+        },
+    )?;
+    adv(
+        snap,
+        SchedulerEvent::BaselineChecked {
+            commit_sha: head,
+            code_tree_oid: code_tree,
+            actor: member("broker")?,
+            status: CheckStatus::Passed,
+            summary: "baseline ok".to_owned(),
+            output: None,
+            duration_ms: 0,
+            env_keys: Vec::new(),
+            timestamp_utc: TS.to_owned(),
         },
     )
 }
@@ -198,6 +220,7 @@ pub(crate) fn fast_check(
             summary: "fast check".to_owned(),
             output: None,
             duration_ms: 0,
+            env_keys: Vec::new(),
             timestamp_utc: TS.to_owned(),
         },
     )
@@ -311,6 +334,7 @@ pub(crate) fn final_check(
             summary: "final check".to_owned(),
             output: None,
             duration_ms: 0,
+            env_keys: Vec::new(),
             timestamp_utc: TS.to_owned(),
         },
     )?)

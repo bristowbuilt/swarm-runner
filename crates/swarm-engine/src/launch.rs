@@ -5,16 +5,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use swarm_checks::{
-    CheckContext, JigRegistry, load_effective_config_at_base, load_repo_config_at_base,
-    load_rules_at_base,
+    CheckContextSpec, CheckSandboxSpec, JigRegistry, build_check_context, build_check_sandbox,
+    load_effective_config_at_base, load_repo_config_at_base, load_rules_at_base,
 };
 use swarm_core::config::validate_cost_cap;
-use swarm_core::ids::{CommitSha, RepoId, RunId, TicketId, TreeOid};
+use swarm_core::ids::{CommitSha, RepoId, RunId, TicketId};
 use swarm_core::paths::protected_check_paths;
 use swarm_core::ports::DriverKind;
 use swarm_core::scheduler::{RunSnapshot, SchedulerEvent};
 use swarm_core::ticket::Ticket;
-use swarm_core::types::{Rigour, SandboxMode, SandboxPolicy};
+use swarm_core::types::{Rigour, SandboxMode};
 use swarm_git::RunWorkspaces;
 use swarm_git::tree::{compute_code_tree_oid, list_files_at_commit};
 use swarm_store::{HubRepoEntry, HubRunEntry, RunStore};
@@ -152,22 +152,28 @@ async fn required_checks(
     prepared: &Prepared,
     workspaces: &RunWorkspaces,
     base_sha: &CommitSha,
-    tree: &TreeOid,
 ) -> Result<Vec<String>, EngineError> {
     let run_root = workspaces.run_root_path();
-    let check = CheckContext {
+    let sandbox = build_check_sandbox(&CheckSandboxSpec {
+        worktree_path: run_root,
+        mode: SandboxMode::Off,
+        extra_writable_caches: &[],
+        hub_home: Some(&shared.opts.hub_home),
+        workspaces_root: Some(shared.opts.workspace_root.path()),
+        keep_workspace_paths: &[run_root],
+    });
+    let check = build_check_context(CheckContextSpec {
         repo_path: PathBuf::from(&req.repo.path),
         worktree_path: run_root.to_path_buf(),
         base_sha: base_sha.clone(),
-        commit_sha: base_sha.clone(),
-        code_tree_oid: tree.clone(),
+        head_sha: base_sha.clone(),
         rigour: req.spec.rigour,
         effective_config: prepared.config.clone(),
-        changed_files: Vec::new(),
         opt_in_flags: req.spec.opt_in_flags.clone(),
-        sandbox: SandboxPolicy::off(run_root.to_string_lossy()),
+        sandbox,
         timeout: shared.opts.check_timeout,
-    };
+    })
+    .await?;
     Ok(shared.project_checks.triggered_checks(&check).await?)
 }
 
@@ -254,8 +260,7 @@ pub(crate) async fn launch(
     .await?;
     let launched = async {
         let tree = compute_code_tree_oid(repo, base_sha.as_str()).await?;
-        let required =
-            required_checks(shared, &req, &prepared, &workspaces, &base_sha, &tree).await?;
+        let required = required_checks(shared, &req, &prepared, &workspaces, &base_sha).await?;
         let mut budget = prepared.config.budget.clone();
         if max_cost_usd.is_some() {
             budget.max_cost_usd = max_cost_usd;

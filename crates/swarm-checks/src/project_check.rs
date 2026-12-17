@@ -1,7 +1,7 @@
 //! The pluggable `ProjectCheck` trait, its execution context, and the registry that resolves
 //! triggers and runs checks through the build-job limiter and check cache.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -16,6 +16,7 @@ use swarm_core::ports::{CheckOutcome, CheckStatus, ProjectCheckSpec, ProjectChec
 use swarm_core::types::{Rigour, SandboxPolicy};
 
 use crate::cache::{BuildJobLimiter, CheckCache, CheckCacheKey};
+use crate::definition::build_check_env;
 use crate::error::CheckError;
 use crate::plugins::{BenchmarkCheck, FormalCheck, VerifyPackCheck, VisualQaCheck};
 
@@ -41,12 +42,32 @@ pub struct CheckContext {
     /// The OS sandbox policy every check subprocess runs under
     /// ([`SandboxPolicy::off`] when unsandboxed).
     pub sandbox: SandboxPolicy,
+    /// Declared environment for every check subprocess (built by `build_check_env`; empty
+    /// falls back to `build_check_env(&effective_config, &BTreeMap::new())`).
+    pub env: BTreeMap<String, String>,
     /// Per-command time limit (`Duration::ZERO` = the `CheckRunner` default).
     pub timeout: Duration,
 }
 
 impl CheckContext {
-    /// A `CheckOutcome` for this context's commit and code tree.
+    /// The complete declared environment for a subprocess, with `extra` merged on top.
+    pub fn env_for(&self, extra: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        let mut out = if self.env.is_empty() {
+            build_check_env(&self.effective_config, extra)
+        } else {
+            let mut base = self.env.clone();
+            for (k, v) in extra {
+                base.insert(k.clone(), v.clone());
+            }
+            base
+        };
+        out.entry("PATH".to_owned())
+            .or_insert_with(swarm_sandbox::platform::login_shell_path);
+        out
+    }
+
+    /// A `CheckOutcome` for this context's commit and code tree, recording the declared
+    /// environment's variable names (never values).
     pub fn outcome(
         &self,
         kind: ProofKind,
@@ -54,6 +75,20 @@ impl CheckContext {
         summary: String,
         output_excerpt: Option<String>,
         duration_ms: u64,
+    ) -> CheckOutcome {
+        let env_keys = swarm_sandbox::env_var_names(&self.env_for(&BTreeMap::new()));
+        self.outcome_with_env(kind, status, summary, output_excerpt, duration_ms, env_keys)
+    }
+
+    /// Like [`Self::outcome`] with an explicit variable-name list from the exact env used.
+    pub fn outcome_with_env(
+        &self,
+        kind: ProofKind,
+        status: CheckStatus,
+        summary: String,
+        output_excerpt: Option<String>,
+        duration_ms: u64,
+        env_keys: Vec<String>,
     ) -> CheckOutcome {
         CheckOutcome {
             kind,
@@ -63,6 +98,7 @@ impl CheckContext {
             summary,
             output_excerpt,
             duration_ms,
+            env_keys,
             artifact_commit: None,
         }
     }

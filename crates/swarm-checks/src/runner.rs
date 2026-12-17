@@ -74,13 +74,9 @@ impl CheckRunner {
         &self.cache
     }
 
-    /// Jigs in `--mode fast`, passing `--base <base_sha>` when given.
-    pub async fn run_fast_check(
-        &self,
-        ctx: &CheckContext,
-        base_sha: Option<&CommitSha>,
-    ) -> Result<CheckOutcome, CheckError> {
-        let result = self.run_jigs(ctx, JigMode::Fast, base_sha).await;
+    /// Jigs in `--mode fast`, always passing `--base <ctx.base_sha>`.
+    pub async fn run_fast_check(&self, ctx: &CheckContext) -> Result<CheckOutcome, CheckError> {
+        let result = self.run_jigs(ctx, JigMode::Fast, Some(&ctx.base_sha)).await;
         could_not_start(ctx, ProofKind::FastCheck, result)
     }
 
@@ -115,12 +111,15 @@ impl CheckRunner {
         test_command: &[String],
     ) -> Result<(RedTestEvidence, CheckOutcome), CheckError> {
         let resolved = self.resolve(ctx);
+        let env = resolved.env_for(&BTreeMap::new());
+        let env_keys = swarm_sandbox::env_var_names(&env);
         let run = async {
             let _slot = self.limiter.acquire().await?;
             red_test_evidence(
                 &resolved.worktree_path,
                 spec,
                 test_command,
+                &env,
                 &resolved.sandbox,
                 resolved.timeout,
             )
@@ -140,12 +139,13 @@ impl CheckRunner {
                 return Ok((evidence, outcome));
             }
         };
-        let outcome = ctx.outcome(
+        let outcome = ctx.outcome_with_env(
             ProofKind::RedTest,
             run.status,
             run.summary,
             run.output,
             run.duration_ms,
+            env_keys,
         );
         Ok((run.evidence, outcome))
     }
@@ -185,12 +185,14 @@ impl CheckRunner {
         );
         let run = || async {
             let _slot = self.limiter.acquire().await?;
+            let env = ctx.env_for(&BTreeMap::new());
             run_spec_command(
                 &ctx.worktree_path,
                 &ctx.commit_sha,
                 &ctx.code_tree_oid,
                 test_command,
                 expected_min_tests,
+                &env,
                 &ctx.sandbox,
                 ctx.timeout,
             )
@@ -226,11 +228,11 @@ impl CheckRunner {
         let key = Self::key(&ctx, mode.proof_kind(), extra);
         let run = || async {
             let _slot = self.limiter.acquire().await?;
-            let env = swarm_git::cache::sccache_env();
+            let env = ctx.env_for(&BTreeMap::new());
             let jig_outcome = if self.jigs.jigs().is_empty() {
                 None
             } else {
-                Some(self.jigs.run(mode, &ctx, base, &env).await?)
+                Some(self.jigs.run(mode, &ctx, base, &BTreeMap::new()).await?)
             };
             run_configured_checks(&ctx, mode, base, jig_outcome, &env).await
         };

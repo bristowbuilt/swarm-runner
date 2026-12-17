@@ -27,6 +27,8 @@ fn missing_tool_proof(ticket: Option<&str>, kind: ProofKind, seed: char) -> R<Pr
         summary: "`cargo` not found".to_owned(),
         output: None,
         duration_ms: 0,
+        env_keys: Vec::new(),
+        inherited_from_baseline: false,
         created_at_utc: TS.to_owned(),
     })
 }
