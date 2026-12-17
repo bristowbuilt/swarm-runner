@@ -72,7 +72,21 @@ fn respond(req: &TurnRequest, hold: &AtomicBool) -> Result<TurnOutcome, DriverEr
                 .map_err(|e| DriverError::Protocol(format!("mock fs: {e}")))?;
             r#"{"summary":"built"}"#.to_owned()
         }
-        RoleId::SpecAuthor | RoleId::Verifier => r#"{"approved":true,"summary":"ok"}"#.to_owned(),
+        RoleId::SpecAuthor | RoleId::Verifier => {
+            let reviewed: Vec<String> = req
+                .prompt
+                .split_once("### Hand-written files to review")
+                .map(|(_, rest)| {
+                    rest.lines()
+                        .skip(1)
+                        .take_while(|l| !l.starts_with('#') && !l.trim().is_empty())
+                        .filter_map(|l| l.strip_prefix("- `")?.split_once('`').map(|(p, _)| p.to_owned()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            serde_json::json!({"approved": true, "summary": "ok", "reviewed_files": reviewed})
+                .to_string()
+        }
     };
     let session = format!("sess-{}", req.member);
     let usage = UsageMetrics {

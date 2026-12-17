@@ -99,6 +99,49 @@ pub(crate) async fn git_bytes(
     }
 }
 
+/// Internal (hook-free) git with `input` written to stdin, returning stdout bytes.
+pub(crate) async fn git_bytes_with_stdin(
+    dir: &Path,
+    args: &[&str],
+    input: &[u8],
+) -> Result<Vec<u8>, GitError> {
+    use tokio::io::AsyncWriteExt;
+    let mut cmd = swarm_sandbox::platform::command_with_path("git");
+    cmd.current_dir(dir)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .args([
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            &format!("core.hooksPath={NO_HOOKS}"),
+        ])
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GCM_INTERACTIVE", "never")
+        .env("GIT_MERGE_AUTOEDIT", "no")
+        .env("LC_ALL", "C");
+    for key in SCRUBBED_ENV {
+        cmd.env_remove(key);
+    }
+    let mut child = cmd.spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input).await;
+    }
+    let out = child.wait_with_output().await?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(failure(args, &out))
+    }
+}
+
 /// [`git_bytes`] decoded lossily as UTF-8.
 pub(crate) async fn git_env(
     dir: &Path,

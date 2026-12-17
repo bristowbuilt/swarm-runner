@@ -386,6 +386,7 @@ pub(crate) fn judge(
             judge: name,
             judge_family: family,
             findings,
+            coverage: None,
         },
     )?)
 }

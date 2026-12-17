@@ -57,6 +57,23 @@ pub fn apply_update(acc: &mut TurnAccumulator, message: &Value) {
                 acc.usage.cost_usd = Some(amount);
             }
         }
+        Some(kind @ ("tool_call" | "tool_call_update")) => {
+            let id = update.get("toolCallId").and_then(Value::as_str);
+            let status =
+                update
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or(if kind == "tool_call" {
+                        "in_progress"
+                    } else {
+                        ""
+                    });
+            if matches!(status, "completed" | "failed" | "cancelled" | "error") {
+                acc.tool_finished(id);
+            } else if matches!(status, "pending" | "in_progress") {
+                acc.tool_started(id);
+            }
+        }
         _ => {}
     }
 }

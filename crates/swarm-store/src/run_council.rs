@@ -9,7 +9,7 @@ use crate::error::StoreError;
 
 const ROUND_COLS: &str = "id, head_sha, code_tree_oid, fix_round, max_fix_rounds, \
     degraded_single_family, status, expected_judges_json, submitted_judges_json, \
-    dropped_judges_json";
+    dropped_judges_json, judge_coverage_json";
 const FINDING_COLS: &str = "finding_id, judge_member, judge_family, severity, file_path, \
     summary, audit_verdict, audit_note, auditor";
 
@@ -22,15 +22,16 @@ pub(crate) fn save_round(
     tx.execute(
         &format!(
             "INSERT INTO council_rounds ({ROUND_COLS}, ord, created_at) VALUES \
-             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, \
-              (SELECT COALESCE(MAX(ord), 0) + 1 FROM council_rounds), ?11) \
+             (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, \
+              (SELECT COALESCE(MAX(ord), 0) + 1 FROM council_rounds), ?12) \
              ON CONFLICT(id) DO UPDATE SET head_sha = excluded.head_sha, \
              code_tree_oid = excluded.code_tree_oid, fix_round = excluded.fix_round, \
              max_fix_rounds = excluded.max_fix_rounds, \
              degraded_single_family = excluded.degraded_single_family, \
              status = excluded.status, expected_judges_json = excluded.expected_judges_json, \
              submitted_judges_json = excluded.submitted_judges_json, \
-             dropped_judges_json = excluded.dropped_judges_json"
+             dropped_judges_json = excluded.dropped_judges_json, \
+             judge_coverage_json = excluded.judge_coverage_json"
         ),
         params![
             round.id,
@@ -43,6 +44,7 @@ pub(crate) fn save_round(
             json(&round.expected_judges)?,
             json(&round.submitted_judges)?,
             json(&round.dropped_judges)?,
+            json(&round.judge_coverage)?,
             now,
         ],
     )?;
@@ -112,6 +114,7 @@ fn round_from_row(row: &Row<'_>) -> Result<CouncilRound, StoreError> {
         status: c.en("status")?,
         findings: Vec::new(),
         dropped_judges: c.json("dropped_judges_json")?,
+        judge_coverage: c.json("judge_coverage_json")?,
     })
 }
 

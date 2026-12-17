@@ -66,9 +66,10 @@ impl RunParts {
     ) -> Result<Self, EngineError> {
         let checks = check_runner(shared, prepared.jigs.clone())?;
         lock(&shared.run_envs).insert(run_id.clone(), prepared.config.env.clone());
-        let mcp = AgentMcpServer::start(
+        let mcp = AgentMcpServer::start_with_driver(
             run_id.clone(),
             store.clone(),
+            Some(Arc::clone(&shared.driver)),
             &shared.opts.hub_home.join("mcp"),
             shared.opts.bridge_command()?,
         )

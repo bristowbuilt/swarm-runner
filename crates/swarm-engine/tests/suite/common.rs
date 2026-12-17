@@ -286,23 +286,13 @@ fn plan(prompt: &str) -> String {
     if prompt.contains("kickoff: refuse") {
         return "I would rather not plan this.".to_owned();
     }
+    let find = |p: &str| prompt.lines().find_map(|l| l.trim().strip_prefix(p));
     let revised = prompt.contains("Cross-family plan review requested 1 revision");
-    let line = if revised {
-        prompt
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("revised:"))
-            .or_else(|| {
-                prompt
-                    .lines()
-                    .find_map(|l| l.trim().strip_prefix("tickets:"))
-            })
-            .unwrap_or("t1")
-    } else {
-        prompt
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("tickets:"))
-            .unwrap_or("t1")
-    };
+    let line = revised
+        .then(|| find("revised:"))
+        .flatten()
+        .or_else(|| find("tickets:"))
+        .unwrap_or("t1");
     let tickets: Vec<String> = line
         .split_whitespace()
         .map(|tok| {
@@ -453,12 +443,12 @@ pub(crate) fn respond(req: &TurnRequest, script: &Script) -> Result<TurnOutcome,
             r#"{"correctness":"pass","simplicity":"pass","scope_fit":"pass"}"#.to_owned()
         }
         (RoleId::Verifier, Some(VerifierLens::BlindJudge)) => {
-            if script.p1_in_first_council && member == "judge-1-1" {
-                r#"{"findings":[{"severity":"P1","file_path":"src/fix.txt","summary":"missing fix"}]}"#
-                    .to_owned()
+            let findings = if script.p1_in_first_council && member == "judge-1-1" {
+                serde_json::json!([{"severity": "P1", "file_path": "src/fix.txt", "summary": "missing fix"}])
             } else {
-                r#"{"findings":[]}"#.to_owned()
-            }
+                serde_json::json!([])
+            };
+            serde_json::json!({ "findings": findings, "reviewed_files": manifest_review_files(&req.prompt) }).to_string()
         }
         (RoleId::Verifier, Some(VerifierLens::TraceAudit)) => {
             r#"{"verdicts":[{"finding_id":1,"verdict":"confirmed","note":"traced"}]}"#.to_owned()
@@ -480,7 +470,26 @@ pub(crate) fn respond(req: &TurnRequest, script: &Script) -> Result<TurnOutcome,
         {
             r#"{"approved":false,"summary":"the locked spec cannot be satisfied"}"#.to_owned()
         }
-        (RoleId::Verifier, _) => r#"{"approved":true,"summary":"looks right"}"#.to_owned(),
+        (RoleId::Verifier, _) => serde_json::json!({
+            "approved": true,
+            "summary": "looks right",
+            "reviewed_files": manifest_review_files(&req.prompt),
+        })
+        .to_string(),
     };
     Ok(reply(req, script, &text))
+}
+
+/// Extracts the hand-written file paths listed in a reviewer prompt's manifest section.
+pub(crate) fn manifest_review_files(prompt: &str) -> Vec<String> {
+    prompt
+        .split_once("### Hand-written files to review")
+        .into_iter()
+        .flat_map(|(_, r)| {
+            r.lines()
+                .skip(1)
+                .take_while(|l| !l.starts_with('#') && !l.trim().is_empty())
+        })
+        .filter_map(|l| Some(l.strip_prefix("- `")?.split_once('`')?.0.to_owned()))
+        .collect()
 }

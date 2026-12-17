@@ -1,6 +1,7 @@
 //! Row models for `hub.db` and the operational (non-snapshot) tables of `run.db`.
 
 use serde::{Deserialize, Serialize};
+use swarm_core::council::ReviewCoverage;
 use swarm_core::gates::DecisionCard;
 use swarm_core::ids::{CommitSha, MemberName, RepoId, RunId, TicketId};
 use swarm_core::ports::{DomainEvent, RepoRecord, RunRecord, TurnStatus};
@@ -139,6 +140,12 @@ pub struct TurnUsageRow {
     /// Tail of the turn's final text (bounded by the engine).
     #[serde(default)]
     pub final_text: String,
+    /// Bounded provider error or quota notice when a turn ended on an error.
+    #[serde(default)]
+    pub error_message: Option<String>,
+    /// File review coverage for reviewer turns (blind judge, diff review).
+    #[serde(default)]
+    pub review_coverage: Option<ReviewCoverage>,
     pub created_at_utc: String,
 }
 

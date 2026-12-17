@@ -79,6 +79,7 @@ impl MockDriverExecutor {
             final_text: text.to_owned(),
             status: TurnStatus::Completed,
             usage,
+            error: None,
         }
     }
 
@@ -89,6 +90,7 @@ impl MockDriverExecutor {
             final_text: String::new(),
             status: TurnStatus::QuotaExhausted,
             usage: UsageMetrics::default(),
+            error: None,
         }
     }
 
@@ -104,6 +106,7 @@ impl MockDriverExecutor {
                 final_text: String::new(),
                 status: TurnStatus::Cancelled,
                 usage: UsageMetrics::default(),
+                error: None,
             });
         }
         if let Some(scripted) = lock(&self.script).pop_front() {

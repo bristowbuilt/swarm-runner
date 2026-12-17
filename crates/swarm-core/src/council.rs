@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -6,6 +6,8 @@ use crate::controls::{DroppedJudge, ReducedCouncilRecord};
 use crate::error::CoreError;
 use crate::ids::{CommitSha, MemberName, TreeOid};
 use crate::types::ModelFamily;
+
+pub use crate::council_coverage::ReviewCoverage;
 
 /// Severity of a finding raised by a blind council judge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -136,6 +138,9 @@ pub enum CouncilOutcome {
     EscalateToOwner {
         surviving_finding_ids: Vec<u64>,
     },
+    IncompleteCoverage {
+        unreviewed_by_judge: BTreeMap<MemberName, Vec<String>>,
+    },
 }
 
 /// State machine for one blind council evaluation + Stage-2 trace audit round.
@@ -154,6 +159,9 @@ pub struct CouncilRound {
     /// Judges explicitly removed from this round by the owner ("proceed without this judge").
     #[serde(default)]
     pub dropped_judges: Vec<DroppedJudge>,
+    /// Per-judge file review coverage for this round.
+    #[serde(default)]
+    pub judge_coverage: BTreeMap<MemberName, ReviewCoverage>,
 }
 
 impl CouncilRound {
@@ -207,6 +215,7 @@ impl CouncilRound {
             status: CouncilStatus::Judging,
             findings: Vec::new(),
             dropped_judges: Vec::new(),
+            judge_coverage: BTreeMap::new(),
         })
     }
 
@@ -236,6 +245,7 @@ impl CouncilRound {
         judge: &MemberName,
         judge_family: &ModelFamily,
         findings: Vec<JudgeFindingInput>,
+        coverage: Option<ReviewCoverage>,
     ) -> Result<CouncilOutcome, CoreError> {
         if self.status != CouncilStatus::Judging {
             return Err(CoreError::InvalidTransition {
@@ -283,6 +293,10 @@ impl CouncilRound {
                 audit_verdict: None,
                 audit_note: None,
             });
+        }
+
+        if let Some(cov) = coverage {
+            self.judge_coverage.insert(judge.clone(), cov);
         }
 
         let outcome = self.evaluate();
@@ -364,6 +378,19 @@ impl CouncilRound {
             .collect();
 
         if confirmed_ids.is_empty() {
+            let unreviewed_by_judge: BTreeMap<MemberName, Vec<String>> = self
+                .judge_coverage
+                .iter()
+                .filter_map(|(judge, cov)| {
+                    let missing = cov.unreviewed_files();
+                    (!missing.is_empty()).then(|| (judge.clone(), missing))
+                })
+                .collect();
+            if !unreviewed_by_judge.is_empty() {
+                return CouncilOutcome::IncompleteCoverage {
+                    unreviewed_by_judge,
+                };
+            }
             return CouncilOutcome::Passed {
                 degraded_single_family: self.degraded_single_family,
                 reduced_council: self.is_reduced(),
@@ -381,13 +408,41 @@ impl CouncilRound {
         }
     }
 
+    /// Plain-words per-judge coverage summary for cards and reports.
+    pub fn coverage_summary(&self) -> String {
+        if self.judge_coverage.is_empty() {
+            return String::new();
+        }
+        let mut lines = Vec::with_capacity(self.judge_coverage.len());
+        for (judge, cov) in &self.judge_coverage {
+            let missing = cov.unreviewed_files();
+            if missing.is_empty() {
+                lines.push(format!(
+                    "- @{judge}: reviewed {}/{} hand-written file(s) (complete)",
+                    cov.reviewed_files.len(),
+                    cov.files_to_review.len()
+                ));
+            } else {
+                lines.push(format!(
+                    "- @{judge}: reviewed {}/{} hand-written file(s); unreviewed: {}",
+                    cov.reviewed_files.len(),
+                    cov.files_to_review.len(),
+                    missing.join(", ")
+                ));
+            }
+        }
+        lines.join("\n")
+    }
+
     pub(crate) fn sync_status(&mut self, outcome: &CouncilOutcome) {
         self.status = match outcome {
             CouncilOutcome::WaitingForJudges => CouncilStatus::Judging,
             CouncilOutcome::NeedsTraceAudit => CouncilStatus::Auditing,
             CouncilOutcome::TriggerFixRound { .. } => CouncilStatus::Fixing,
             CouncilOutcome::Passed { .. } => CouncilStatus::Passed,
-            CouncilOutcome::EscalateToOwner { .. } => CouncilStatus::Escalated,
+            CouncilOutcome::EscalateToOwner { .. } | CouncilOutcome::IncompleteCoverage { .. } => {
+                CouncilStatus::Escalated
+            }
         };
     }
 }

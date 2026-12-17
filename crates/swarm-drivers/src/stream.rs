@@ -1,5 +1,5 @@
-//! Shared turn plumbing: the outcome accumulator every wire parser feeds, sandboxed spawning,
-//! stderr capture, and the one-shot CLI turn loop with timeout and cancellation.
+//! Shared turn plumbing: sandboxed spawning, stderr capture, and the one-shot CLI turn loop
+//! with timeout, inactivity watchdog, and cancellation.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use swarm_core::ports::{DriverKind, TurnOutcome, TurnRequest, TurnStatus};
-use swarm_core::types::{SandboxMode, SandboxPolicy, UsageMetrics};
+use swarm_core::types::{SandboxMode, SandboxPolicy};
 use swarm_sandbox::platform::user_home_dir;
 use swarm_sandbox::{ManagedChild, TempProfileGuard, build_sandboxed_command};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
@@ -16,102 +16,11 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
+pub use crate::accumulator::TurnAccumulator;
+use crate::activity::{ActiveTurns, Activity};
 use crate::error::DriverError;
-use crate::recovery::{looks_like_quota_error, looks_like_quota_reply};
 
 const STDERR_TAIL_LINES: usize = 200;
-
-/// Everything a wire parser learns about one turn.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct TurnAccumulator {
-    pub session_id: Option<String>,
-    /// Final assistant text (replaced by complete messages, appended to by deltas).
-    pub text: String,
-    pub usage: UsageMetrics,
-    /// Provider-reported error for this turn.
-    pub error: Option<String>,
-    /// The provider flagged quota or usage-limit exhaustion explicitly.
-    pub quota: bool,
-    /// A terminal error event (or a crash) ended the turn: it fails the turn even after text.
-    pub failed: bool,
-    /// The protocol signalled the end of the turn.
-    pub done: bool,
-}
-
-impl TurnAccumulator {
-    /// A fresh accumulator that keeps `session_id` unless the agent reports another one.
-    pub fn resuming(session_id: Option<&str>) -> Self {
-        Self {
-            session_id: session_id.map(str::to_owned),
-            ..Self::default()
-        }
-    }
-
-    /// Records a provider error, noting quota exhaustion from its text.
-    pub fn record_error(&mut self, message: &str) {
-        let message = message.trim();
-        if message.is_empty() {
-            return;
-        }
-        self.quota |= looks_like_quota_error(message);
-        self.error = Some(message.to_owned());
-    }
-
-    /// Records the error that ended the turn (a protocol's terminal error event, or the worker
-    /// breaking). Unlike a recovered mid-turn error it decides the status even after text; the
-    /// text seen before it is kept for the step record.
-    pub fn record_failure(&mut self, message: &str) {
-        self.record_error(message);
-        self.failed = true;
-    }
-
-    /// Final classification, the one place every driver's turn status is decided. A turn fails
-    /// when its process failed or a terminal error ended it ([`Self::record_failure`]); a
-    /// recovered error (reconnects) fails it only when it left no text. A reply that is nothing
-    /// but a provider's quota notice is quota exhaustion however the process ended. A quota turn
-    /// without text keeps the provider's message as its text (the evidence).
-    pub fn finish(mut self, exit_ok: bool, stderr: &str) -> TurnOutcome {
-        let failed = !exit_ok || self.failed;
-        let failed_or_empty = failed || self.text.trim().is_empty();
-        let detail = self
-            .error
-            .clone()
-            .filter(|e| !e.trim().is_empty())
-            .unwrap_or_else(|| stderr.trim().to_owned());
-        // The text is the quota evidence only when no error says what went wrong: kept text
-        // before a terminal error is work, even when it mentions quotas.
-        let quota = failed_or_empty
-            && (self.quota
-                || looks_like_quota_error(&detail)
-                || (self.error.is_none() && looks_like_quota_error(&self.text)));
-        let status = if quota || looks_like_quota_reply(&self.text) {
-            if self.text.trim().is_empty() {
-                self.text.clone_from(&detail);
-            }
-            TurnStatus::QuotaExhausted
-        } else if failed || (failed_or_empty && self.error.is_some()) {
-            let reason = if detail.is_empty() {
-                "agent exited with a failure status".to_owned()
-            } else {
-                detail
-            };
-            TurnStatus::Failed(reason)
-        } else {
-            TurnStatus::Completed
-        };
-        self.into_outcome(status)
-    }
-
-    /// An outcome with an explicit status (timeout, cancellation, refusal).
-    pub fn into_outcome(self, status: TurnStatus) -> TurnOutcome {
-        TurnOutcome {
-            session_id: self.session_id,
-            final_text: self.text.trim().to_owned(),
-            status,
-            usage: self.usage,
-        }
-    }
-}
 
 /// `request.command` when set (program + prefix args), else `default_program default_args`.
 pub(crate) fn split_command(
@@ -139,37 +48,8 @@ pub(crate) struct Spawned {
     pub(crate) child: ManagedChild,
     pub(crate) _profile: Option<TempProfileGuard>,
     pub(crate) stderr: StderrTail,
-    /// Touched by every line the agent writes (stderr here, stdout by its reader).
+    /// Touched by every line the agent writes (stderr here, stdout by its reader) and Hub MCP calls.
     pub(crate) activity: Activity,
-}
-
-/// When an agent last wrote a line, on stdout or stderr: the one inactivity watchdog every
-/// driver (one-shot CLI and warm pool) runs its turns under.
-#[derive(Debug, Clone)]
-pub(crate) struct Activity(Arc<Mutex<Instant>>);
-
-impl Activity {
-    fn new() -> Self {
-        Self(Arc::new(Mutex::new(Instant::now())))
-    }
-
-    pub(crate) fn touch(&self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Instant::now();
-    }
-
-    /// Resolves once nothing was written for `limit`; never without a limit.
-    pub(crate) async fn silent_for(&self, limit: Option<Duration>) {
-        let Some(limit) = limit else {
-            return std::future::pending().await;
-        };
-        loop {
-            let due = *self.0.lock().unwrap_or_else(PoisonError::into_inner) + limit;
-            if Instant::now() >= due {
-                return;
-            }
-            tokio::time::sleep_until(due).await;
-        }
-    }
 }
 
 /// Every agent's transcript store under the home dir; a blind turn may read none of them.
@@ -409,8 +289,14 @@ pub(crate) async fn run_cli_turn(
     apply: fn(&mut TurnAccumulator, &str),
     timeout: Duration,
     mut cancel: watch::Receiver<bool>,
+    active: &ActiveTurns,
 ) -> Result<TurnOutcome, DriverError> {
     let mut spawned = spawn_agent(req, program, args)?;
+    let _active_guard = active.register(
+        req.run_id.clone(),
+        req.member.clone(),
+        spawned.activity.clone(),
+    );
     let pipe_err = || DriverError::Protocol(format!("{program}: stdio pipes unavailable"));
     let mut stdin = spawned
         .child
@@ -446,8 +332,8 @@ pub(crate) async fn run_cli_turn(
         tokio::select! {
             line = lines.next_line() => match line {
                 Ok(Some(line)) => {
-                    activity.touch();
                     apply(&mut acc, &line);
+                    activity.set_tools_in_flight(acc.tools_in_flight());
                     if acc.done {
                         break None;
                     }

@@ -15,8 +15,8 @@ use crate::types::{MemberRecord, Rigour, RoleId, SandboxPolicy, UsageMetrics, Ve
 pub use crate::config::{
     BudgetConfigLayer, ChecksConfig, ChecksConfigLayer, ConfigLayer, EffectiveConfig, EnvConfig,
     EnvConfigLayer, ModelsConfigLayer, PlanningConfig, PlanningConfigLayer, ProjectConfigLayer,
-    RatchetConfig, RatchetConfigLayer, RoleModelOverride, SandboxConfigLayer, merge_config_layers,
-    validate_cost_cap,
+    RatchetConfig, RatchetConfigLayer, ReviewConfig, ReviewConfigLayer, RoleModelOverride,
+    SandboxConfigLayer, merge_config_layers, validate_cost_cap,
 };
 
 /// Supported agent execution backends salvaged into `swarm-drivers`.
@@ -104,6 +104,10 @@ pub struct TurnOutcome {
     pub final_text: String,
     pub status: TurnStatus,
     pub usage: UsageMetrics,
+    /// Bounded provider error or quota notice when a turn ended on an error (kept even when
+    /// `final_text` holds earlier assistant text).
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// Execution classification of a check or `ProjectCheck` run.

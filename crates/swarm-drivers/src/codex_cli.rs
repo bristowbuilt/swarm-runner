@@ -8,6 +8,7 @@ use swarm_core::ports::{TurnOutcome, TurnRequest};
 use swarm_core::types::SandboxMode;
 use tokio::sync::watch;
 
+use crate::activity::ActiveTurns;
 use crate::claude_cli::is_shell_denied;
 use crate::error::DriverError;
 use crate::mcp::{McpServer, load_mcp_servers};
@@ -108,8 +109,10 @@ pub fn apply_line(acc: &mut TurnAccumulator, line: &str) {
         acc.session_id = Some(sid.to_owned());
     }
     match event.get("type").and_then(Value::as_str).unwrap_or("") {
+        "item.started" => apply_item_started(acc, event.get("item").unwrap_or(&Value::Null)),
         "item.completed" => apply_item(acc, event.get("item").unwrap_or(&Value::Null)),
         "turn.completed" => {
+            acc.clear_tools();
             acc.done = true;
             let num = |key: &str| {
                 event
@@ -136,6 +139,7 @@ pub fn apply_line(acc: &mut TurnAccumulator, line: &str) {
                 .and_then(Value::as_str)
                 .unwrap_or("codex turn failed");
             if kind == "turn.failed" {
+                acc.clear_tools();
                 acc.record_failure(message);
             } else {
                 acc.record_error(message);
@@ -145,9 +149,29 @@ pub fn apply_line(acc: &mut TurnAccumulator, line: &str) {
     }
 }
 
+fn is_codex_tool_item(kind: &str) -> bool {
+    !kind.is_empty()
+        && !matches!(
+            kind,
+            "reasoning" | "agent_message" | "assistant_message" | "message" | "error"
+        )
+}
+
+fn apply_item_started(acc: &mut TurnAccumulator, item: &Value) {
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+    if is_codex_tool_item(kind) {
+        acc.tool_started(item.get("id").and_then(Value::as_str));
+    }
+}
+
 fn apply_item(acc: &mut TurnAccumulator, item: &Value) {
-    match item.get("type").and_then(Value::as_str).unwrap_or("") {
+    let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
+    if is_codex_tool_item(kind) {
+        acc.tool_finished(item.get("id").and_then(Value::as_str));
+    }
+    match kind {
         "agent_message" | "assistant_message" | "message" => {
+            acc.clear_tools();
             let text = item.get("text").and_then(Value::as_str).map_or_else(
                 || {
                     item.get("content")
@@ -184,6 +208,15 @@ pub async fn run_turn(
     timeout: Duration,
     cancel: watch::Receiver<bool>,
 ) -> Result<TurnOutcome, DriverError> {
+    run_turn_with_activity(req, timeout, cancel, &ActiveTurns::default()).await
+}
+
+pub(crate) async fn run_turn_with_activity(
+    req: &TurnRequest,
+    timeout: Duration,
+    cancel: watch::Receiver<bool>,
+    active: &ActiveTurns,
+) -> Result<TurnOutcome, DriverError> {
     if is_shell_denied(req) {
         return Err(DriverError::Protocol(
             "codex cannot serve blind turns (no shell-free tool mode)".to_owned(),
@@ -191,5 +224,5 @@ pub async fn run_turn(
     }
     let (program, mut args) = split_command(req, DEFAULT_PROGRAM, &[])?;
     args.extend(build_args(req, &load_mcp_servers(req)?));
-    run_cli_turn(req, &program, &args, apply_line, timeout, cancel).await
+    run_cli_turn(req, &program, &args, apply_line, timeout, cancel, active).await
 }

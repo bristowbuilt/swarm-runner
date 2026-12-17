@@ -8,14 +8,25 @@
 //! its git dir from that path, so never pass an agent-writable worktree (its `.git` pointer is
 //! untrusted). Run-root and builder worktrees go through `RunWorkspaces` instead.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use swarm_core::ids::{CommitSha, TreeOid};
 use swarm_core::paths::normalize_repo_path;
 
-use crate::cmd::{TempPath, git, git_bool, git_bytes, git_env, git_output, nul_split, utf8};
+use crate::cmd::{
+    TempPath, git, git_bool, git_bytes, git_bytes_with_stdin, git_env, git_output, nul_split, utf8,
+};
 use crate::error::GitError;
+
+/// Per-file line counts for one changed file between two commits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedFileStat {
+    pub path: String,
+    pub added_lines: Option<u64>,
+    pub deleted_lines: Option<u64>,
+    pub is_binary: bool,
+}
 
 /// Paths whose contents never count toward [`compute_code_tree_oid`]: proof artifacts that
 /// checks commit after the code they prove.
@@ -262,6 +273,110 @@ pub async fn unified_diff(repo_or_wt: &Path, from: &str, to: &str) -> Result<Str
         b.as_str(),
     ];
     git(repo_or_wt, &args).await
+}
+
+/// Per-file line stats (`from..to`, `--no-renames`), sorted by path.
+pub async fn changed_file_stats(
+    repo_or_wt: &Path,
+    from: &str,
+    to: &str,
+) -> Result<Vec<ChangedFileStat>, GitError> {
+    let (a, b) = resolve_pair(repo_or_wt, from, to).await?;
+    let args = [
+        "diff-tree",
+        "-r",
+        "-z",
+        "--numstat",
+        "--no-renames",
+        a.as_str(),
+        b.as_str(),
+    ];
+    let raw = git_bytes(repo_or_wt, &args, &[]).await?;
+    let mut stats = Vec::new();
+    for entry in nul_split(&raw) {
+        let mut parts = entry.splitn(3, '\t');
+        let (Some(add), Some(del), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let is_binary = add == "-" || del == "-";
+        stats.push(ChangedFileStat {
+            path: path.to_owned(),
+            added_lines: (!is_binary).then(|| add.parse().ok()).flatten(),
+            deleted_lines: (!is_binary).then(|| del.parse().ok()).flatten(),
+            is_binary,
+        });
+    }
+    stats.sort_by(|x, y| x.path.cmp(&y.path));
+    Ok(stats)
+}
+
+/// Unified diff `from..to` restricted to literal `paths` (`--no-renames`, plumbing-only).
+pub async fn unified_diff_for_paths(
+    repo_or_wt: &Path,
+    from: &str,
+    to: &str,
+    paths: &[String],
+) -> Result<String, GitError> {
+    if paths.is_empty() {
+        return Ok(String::new());
+    }
+    let (a, b) = resolve_pair(repo_or_wt, from, to).await?;
+    let mut args = vec![
+        "--literal-pathspecs",
+        "diff-tree",
+        "-p",
+        "-r",
+        "--no-renames",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        a.as_str(),
+        b.as_str(),
+        "--",
+    ];
+    args.extend(paths.iter().map(String::as_str));
+    git(repo_or_wt, &args).await
+}
+
+/// Subset of `paths` marked `linguist-generated` (`set` or `true`) by `.gitattributes` at `rev`.
+pub async fn linguist_generated_paths(
+    repo_or_wt: &Path,
+    rev: &str,
+    paths: &[String],
+) -> Result<BTreeSet<String>, GitError> {
+    if paths.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let sha = rev_parse(repo_or_wt, rev).await?;
+    let source = format!("--source={sha}");
+    let mut stdin = Vec::new();
+    for path in paths {
+        stdin.extend_from_slice(path.as_bytes());
+        stdin.push(0);
+    }
+    let args = [
+        "check-attr",
+        source.as_str(),
+        "--stdin",
+        "-z",
+        "linguist-generated",
+    ];
+    let raw = git_bytes_with_stdin(repo_or_wt, &args, &stdin).await?;
+    // With `-z`, each record is 3 NUL-terminated fields: <path> <attr> <info>.
+    let fields: Vec<String> = raw
+        .split(|b| *b == 0)
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    let mut out = BTreeSet::new();
+    for [path, attr, info] in fields.as_chunks::<3>().0 {
+        if attr == "linguist-generated"
+            && (info == "set" || info.eq_ignore_ascii_case("true"))
+            && !path.is_empty()
+        {
+            out.insert(path.clone());
+        }
+    }
+    Ok(out)
 }
 
 /// Commits reachable from `to` but not `from`, oldest first.

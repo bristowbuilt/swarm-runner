@@ -1,5 +1,6 @@
 use crate::council::{
     AuditVerdict, CouncilOutcome, CouncilPlan, CouncilRound, CouncilStatus, JudgeFindingInput,
+    ReviewCoverage,
 };
 use crate::error::CoreError;
 use crate::gates::DecisionKind;
@@ -80,10 +81,11 @@ pub(crate) fn handle_council_judge(
     judge: &MemberName,
     judge_family: &ModelFamily,
     findings: Vec<JudgeFindingInput>,
+    coverage: Option<ReviewCoverage>,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     let round = active_round_mut(snapshot, round_id)?;
     let prev_status = round.status;
-    let outcome = round.record_judge_submission(judge, judge_family, findings)?;
+    let outcome = round.record_judge_submission(judge, judge_family, findings, coverage)?;
     apply_council_outcome(snapshot, prev_status, outcome)
 }
 
@@ -145,6 +147,20 @@ pub(crate) fn apply_council_outcome(
             "Blind council escalated surviving P0/P1 findings",
             format!("Surviving confirmed P0/P1 council findings: {surviving_finding_ids:?}"),
         ),
+        CouncilOutcome::IncompleteCoverage { .. } => {
+            let summary = round.coverage_summary();
+            open_pause_decision(
+                snapshot,
+                DecisionKind::CouncilEscalation,
+                PauseReason::CouncilEscalated,
+                Some("blind_council_passed".to_owned()),
+                "Blind council incomplete: unreviewed hand-written files remain",
+                format!(
+                    "The blind council did not cover every non-generated changed file; it cannot \
+                     pass without full coverage.\n\n{summary}"
+                ),
+            )
+        }
     }
 }
 

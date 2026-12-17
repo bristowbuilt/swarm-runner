@@ -334,10 +334,9 @@ pub(crate) async fn pr_summary(
     let snap = engine.snapshot(run_id).await?;
     let tickets = snap.tickets.len();
     let rounds = engine.list_council_rounds(run_id).await?;
-    let degraded = rounds
-        .last()
-        .is_some_and(|round| round.degraded_single_family);
-    let mut summary = RunPrSummary::from_run(&run, tickets, degraded);
+    let last = rounds.last();
+    let degraded = last.is_some_and(|round| round.degraded_single_family);
+    let mut summary = RunPrSummary::from_run(&run, tickets, degraded).with_council_round(last);
     for rec in &snap.reduced_councils {
         summary.council_notes.push(format!(
             "Reduced council ({}): ran with {} of {} configured judges ({} dropped by owner decision)",

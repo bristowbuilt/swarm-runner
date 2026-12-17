@@ -34,6 +34,7 @@ pub(super) fn quota(req: &TurnRequest) -> TurnOutcome {
         final_text: QUOTA.to_owned(),
         status: TurnStatus::QuotaExhausted,
         usage: UsageMetrics::default(),
+        error: Some(QUOTA.to_owned()),
     }
 }
 
@@ -100,6 +101,7 @@ async fn rerun_passed_judge_replaces_its_verdict_while_keeping_siblings() -> Res
                 final_text: text.to_owned(),
                 status: TurnStatus::Completed,
                 usage: UsageMetrics::default(),
+                error: None,
             });
         }
         if req.member.as_str() == "judge-1-2" {
@@ -109,6 +111,7 @@ async fn rerun_passed_judge_replaces_its_verdict_while_keeping_siblings() -> Res
                     .to_owned(),
                 status: TurnStatus::Completed,
                 usage: UsageMetrics::default(),
+                error: None,
             });
         }
         if req.lens == Some(VerifierLens::TraceAudit) {
@@ -128,6 +131,7 @@ async fn rerun_passed_judge_replaces_its_verdict_while_keeping_siblings() -> Res
                 final_text: serde_json::json!({"verdicts": verdicts}).to_string(),
                 status: TurnStatus::Completed,
                 usage: UsageMetrics::default(),
+                error: None,
             });
         }
         respond(req, &script)

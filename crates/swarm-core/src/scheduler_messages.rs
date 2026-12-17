@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::controls::ModelReassignment;
-use crate::council::{AuditVerdict, CouncilPlan, JudgeFindingInput};
+use crate::council::{AuditVerdict, CouncilPlan, JudgeFindingInput, ReviewCoverage};
 use crate::gates::{DecisionStatus, ProofKind, ProofRecord};
 use crate::ids::{CommitSha, DecisionCardId, MemberName, SpecId, TicketId, TreeOid};
 use crate::ports::{CheckStatus, RunRootState, TurnStatus};
@@ -187,6 +187,8 @@ pub enum SchedulerEvent {
         judge: MemberName,
         judge_family: ModelFamily,
         findings: Vec<JudgeFindingInput>,
+        #[serde(default)]
+        coverage: Option<ReviewCoverage>,
     },
     CouncilAuditSubmitted {
         round_id: String,

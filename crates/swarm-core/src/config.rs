@@ -5,12 +5,15 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config_env::{reject_repo_env, validate_env_layer};
+use crate::config_validate::{
+    reject_repo_loosening, reject_untrusted_repo_settings, validate_layer,
+};
 use crate::error::CoreError;
 use crate::ports::DriverKind;
-use crate::types::{BudgetConfig, MAX_COUNCIL_FIX_ROUNDS_LIMIT, Rigour, RoleId, SandboxMode};
+use crate::types::{BudgetConfig, Rigour, RoleId, SandboxMode};
 
 pub use crate::config_env::{EnvConfig, EnvConfigLayer};
+pub use crate::config_validate::validate_cost_cap;
 
 /// Per-role or default model selection override.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +81,13 @@ pub struct ChecksConfigLayer {
     pub full: Vec<Vec<String>>,
 }
 
+/// `[review]` table of a config layer: extra glob patterns for generated/vendored files.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReviewConfigLayer {
+    pub generated_patterns: Vec<String>,
+}
+
 /// `[models]` table of a config layer: a default plus per-role overrides.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -100,6 +110,7 @@ pub struct ConfigLayer {
     pub planning: PlanningConfigLayer,
     pub checks: ChecksConfigLayer,
     pub env: EnvConfigLayer,
+    pub review: ReviewConfigLayer,
     pub models: ModelsConfigLayer,
 }
 
@@ -133,6 +144,12 @@ pub struct ChecksConfig {
     pub full: Vec<Vec<String>>,
 }
 
+/// Resolved review input settings (`[review]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewConfig {
+    pub generated_patterns: Vec<String>,
+}
+
 const fn default_verify_sandbox_mode() -> SandboxMode {
     SandboxMode::Off
 }
@@ -153,6 +170,8 @@ pub struct EffectiveConfig {
     pub checks: ChecksConfig,
     #[serde(default)]
     pub env: EnvConfig,
+    #[serde(default)]
+    pub review: ReviewConfig,
     pub extra_writable_caches: Vec<String>,
     pub default_model: Option<RoleModelOverride>,
     pub role_models: BTreeMap<RoleId, RoleModelOverride>,
@@ -173,6 +192,7 @@ impl Default for EffectiveConfig {
             planning: PlanningConfig::default(),
             checks: ChecksConfig::default(),
             env: EnvConfig::default(),
+            review: ReviewConfig::default(),
             extra_writable_caches: Vec::new(),
             default_model: None,
             role_models: BTreeMap::new(),
@@ -215,140 +235,6 @@ pub fn merge_config_layers(
         ));
     }
     Ok(resolved)
-}
-
-fn validate_layer(layer: &ConfigLayer) -> Result<(), CoreError> {
-    if layer
-        .planning
-        .integration_paths
-        .iter()
-        .any(|p| p.trim().is_empty())
-    {
-        return Err(CoreError::InvalidConfig(
-            "planning.integration_paths entries must not be blank".to_owned(),
-        ));
-    }
-    for (field, cmds) in [
-        ("checks.fast", &layer.checks.fast),
-        ("checks.full", &layer.checks.full),
-    ] {
-        if cmds
-            .iter()
-            .any(|argv| argv.first().is_none_or(|prog| prog.trim().is_empty()))
-        {
-            return Err(CoreError::InvalidConfig(format!(
-                "{field} entries must be non-empty argv arrays with non-blank argv[0]"
-            )));
-        }
-    }
-    validate_env_layer(&layer.env)?;
-    if layer
-        .budget
-        .max_council_fix_rounds
-        .is_some_and(|rounds| rounds > MAX_COUNCIL_FIX_ROUNDS_LIMIT)
-    {
-        return Err(CoreError::InvalidConfig(format!(
-            "budget.max_council_fix_rounds must be <= {MAX_COUNCIL_FIX_ROUNDS_LIMIT}"
-        )));
-    }
-    Ok(())
-}
-
-fn reject_untrusted_repo_settings(repo: &ConfigLayer) -> Result<(), CoreError> {
-    let reject = |what: &str| {
-        Err(CoreError::InvalidConfig(format!(
-            "repo .swarm.toml cannot set {what}; configure it in ~/.swarm-runner/config.toml"
-        )))
-    };
-    if repo.sandbox.mode == Some(SandboxMode::Off) {
-        return reject("sandbox.mode = \"off\"");
-    }
-    if repo
-        .sandbox
-        .extra_writable_caches
-        .as_ref()
-        .is_some_and(|caches| !caches.is_empty())
-    {
-        return reject("sandbox.extra_writable_caches");
-    }
-    if repo.budget.max_council_fix_rounds.is_some() {
-        return reject("budget.max_council_fix_rounds");
-    }
-    if repo.budget.turn_timeout_minutes.is_some() {
-        return reject("budget.turn_timeout_minutes");
-    }
-    if repo.budget.judge_turn_timeout_minutes.is_some() {
-        return reject("budget.judge_turn_timeout_minutes");
-    }
-    if repo.budget.turn_inactivity_minutes.is_some() {
-        return reject("budget.turn_inactivity_minutes");
-    }
-    reject_repo_env(&repo.env)?;
-    if repo.models.auto_failover.is_some() {
-        return reject("models.auto_failover");
-    }
-    let models = &repo.models;
-    if models
-        .default
-        .iter()
-        .chain(models.roles.values())
-        .any(|m| m.command.is_some())
-    {
-        return reject("models.*.command");
-    }
-    Ok(())
-}
-
-fn reject_repo_loosening(target: &EffectiveConfig, repo: &ConfigLayer) -> Result<(), CoreError> {
-    let reject = |what: &str| {
-        Err(CoreError::InvalidConfig(format!(
-            "repo .swarm.toml cannot loosen {what} beyond ~/.swarm-runner/config.toml; it may only tighten it"
-        )))
-    };
-    if repo.project.rigour.is_some_and(|r| r < target.rigour) {
-        return reject("project.rigour");
-    }
-    if target.verify_sandbox_mode == SandboxMode::Enforced
-        && repo.sandbox.verify == Some(SandboxMode::Off)
-    {
-        return reject("sandbox.verify");
-    }
-    let (budget, cap) = (&repo.budget, &target.budget);
-    if let (Some(repo_cap), Some(global_cap)) = (budget.max_cost_usd, cap.max_cost_usd) {
-        // A NaN cap is incomparable and rejected too.
-        if !matches!(
-            repo_cap.partial_cmp(&global_cap),
-            Some(std::cmp::Ordering::Less | std::cmp::Ordering::Equal)
-        ) {
-            return reject("budget.max_cost_usd");
-        }
-    }
-    if budget
-        .max_turns_per_worker
-        .is_some_and(|v| v > cap.max_turns_per_worker)
-    {
-        return reject("budget.max_turns_per_worker");
-    }
-    if budget
-        .max_concurrent_agent_turns
-        .is_some_and(|v| v > cap.max_concurrent_agent_turns)
-    {
-        return reject("budget.max_concurrent_agent_turns");
-    }
-    if budget
-        .max_concurrent_build_jobs
-        .is_some_and(|v| v > cap.max_concurrent_build_jobs)
-    {
-        return reject("budget.max_concurrent_build_jobs");
-    }
-    if repo
-        .ratchet
-        .max_file_lines
-        .is_some_and(|v| v > target.ratchet.max_file_lines)
-    {
-        return reject("ratchet.max_file_lines");
-    }
-    Ok(())
 }
 
 fn union_into(target: &mut Vec<String>, extra: Option<&Vec<String>>) {
@@ -448,6 +334,10 @@ fn apply_layer(target: &mut EffectiveConfig, layer: &ConfigLayer) {
     union_argv_into(&mut target.checks.full, &layer.checks.full);
     union_into(&mut target.env.passthrough, Some(&layer.env.passthrough));
     union_into(&mut target.env.path, Some(&layer.env.path));
+    union_into(
+        &mut target.review.generated_patterns,
+        Some(&layer.review.generated_patterns),
+    );
     if let Some(default_model) = &layer.models.default {
         target.default_model = Some(default_model.clone());
     }
@@ -456,16 +346,5 @@ fn apply_layer(target: &mut EffectiveConfig, layer: &ConfigLayer) {
     }
     if let Some(on) = layer.models.auto_failover {
         target.auto_failover = on;
-    }
-}
-
-/// Validates a non-empty budget cap (`> 0.0` and finite) when configured.
-pub fn validate_cost_cap(cap: Option<f64>) -> Result<Option<f64>, CoreError> {
-    match cap {
-        None => Ok(None),
-        Some(v) if v.is_finite() && v > 0.0 => Ok(Some(v)),
-        Some(v) => Err(CoreError::InvalidConfig(format!(
-            "max_cost_usd must be a positive finite number (got {v})"
-        ))),
     }
 }

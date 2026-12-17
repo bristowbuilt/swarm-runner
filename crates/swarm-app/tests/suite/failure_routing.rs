@@ -50,9 +50,9 @@ while IFS= read -r line; do
       case "$line" in
         *'tool `submit_plan_review`'*) kind=plan_review; reply='{{\"verdict\":\"approve\"}}' ;;
         *'tool `submit_plan`'*) kind=plan; reply='{{\"tickets\":[{{\"id\":\"t1\",\"title\":\"T1\",\"goal\":\"build t1\",\"owned_paths\":[\"src/*\"]}}]}}' ;;
-        *'tool `submit_build`'*) kind=build; echo "built $n" > "src/drill-$$-$n.txt"; reply='{{\"summary\":\"built\"}}' ;;
-        *'tool `submit_diff_signoff`'*) kind=signoff; reply='{{\"approved\":true,\"summary\":\"ok\"}}' ;;
-        *'tool `submit_blind_findings`'*) kind=judge; reply='{{\"findings\":[]}}' ;;
+        *'tool `submit_build`'*) kind=build; f="src/drill-$$-$n.txt"; echo "built $n" > "$f"; printf '%s' "$f" > "$drill/built_file"; reply='{{\"summary\":\"built\"}}' ;;
+        *'tool `submit_diff_signoff`'*) kind=signoff; f=$(cat "$drill/built_file" 2>/dev/null); reply="{{\\\"approved\\\":true,\\\"summary\\\":\\\"ok\\\",\\\"reviewed_files\\\":[\\\"$f\\\"]}}" ;;
+        *'tool `submit_blind_findings`'*) kind=judge; f=$(cat "$drill/built_file" 2>/dev/null); reply="{{\\\"findings\\\":[],\\\"reviewed_files\\\":[\\\"$f\\\"]}}" ;;
         *) kind=other; reply='{{}}' ;;
       esac
       echo "$kind $*" >> "$drill/log"

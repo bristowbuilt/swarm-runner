@@ -33,6 +33,7 @@ fn quota(req: &TurnRequest) -> TurnOutcome {
         final_text: QUOTA.to_owned(),
         status: TurnStatus::QuotaExhausted,
         usage: UsageMetrics::default(),
+        error: Some(QUOTA.to_owned()),
     }
 }
 

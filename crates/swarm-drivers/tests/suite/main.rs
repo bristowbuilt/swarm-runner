@@ -11,4 +11,6 @@ mod limiter;
 mod pi_pool;
 mod recovery_providers;
 mod support;
+#[cfg(unix)]
+mod watchdog_and_queue;
 mod wire_parsers;

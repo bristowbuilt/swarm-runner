@@ -3,25 +3,22 @@
 
 use std::path::Path;
 
-use swarm_checks::{JigRegistry, load_effective_config_at_base};
 use swarm_core::ids::{DecisionCardId, RepoId, RunId, TicketId};
 use swarm_core::ports::DomainEvent;
 use swarm_core::scheduler::RunState;
 use swarm_engine::{DecisionResolution, LaunchSpec};
 use swarm_git::{ApplyOutcome, GcReport};
 use swarm_github::PullRequestInfo;
-use swarm_sandbox::ResolvedSandboxBackend;
 use swarm_store::{HubRepoEntry, PrBabysitterRecord, PrBabysitterState};
 
 use crate::dto::{
-    BabysitterStepResponse, BabysittersResponse, DecisionsResponse, DeletedResponse,
-    DoctorResponse, GcRequest, HUB_SERVICE, HealthResponse, LaunchRunRequest, LaunchRunResponse,
-    OkResponse, PrLandRequest, RegisterRepoRequest, ReposResponse, ResolveDecisionRequest,
-    RunSnapshotResponse, RunsResponse, StartBabysitterRequest, SteerRequest, StepRecord,
-    StepsResponse, UpdateRepoRequest,
+    BabysitterStepResponse, BabysittersResponse, DecisionsResponse, DeletedResponse, GcRequest,
+    HUB_SERVICE, HealthResponse, LaunchRunRequest, LaunchRunResponse, OkResponse, PrLandRequest,
+    RegisterRepoRequest, ReposResponse, ResolveDecisionRequest, RunSnapshotResponse, RunsResponse,
+    StartBabysitterRequest, SteerRequest, StepRecord, StepsResponse, UpdateRepoRequest,
 };
 use crate::error::AppError;
-use crate::service_facade::{AppService, owner_config_path, pr_summary};
+use crate::service_facade::{AppService, pr_summary};
 
 /// Longest title derived from a goal.
 const MAX_DERIVED_TITLE: usize = 72;
@@ -375,55 +372,6 @@ impl AppService {
             .gc_workspaces(req.repo_id.as_ref(), req.older_than_days, req.dry_run)
             .await?;
         Ok(report)
-    }
-
-    /// git, agent CLI and sandbox health, declared `PATH`, plus the jigs and optional baseline
-    /// check `repo_id` would run with.
-    pub async fn doctor(
-        &self,
-        repo_id: Option<&RepoId>,
-        run_baseline: bool,
-    ) -> Result<DoctorResponse, AppError> {
-        if run_baseline && repo_id.is_none() {
-            return Err(AppError::InvalidInput(
-                "doctor --baseline requires --repo".to_owned(),
-            ));
-        }
-        let report = self.engine.doctor().await?;
-        let repo_jigs = match repo_id {
-            Some(id) => Some(self.repo_jigs(id).await?),
-            None => None,
-        };
-        let baseline = match (repo_id, run_baseline) {
-            (Some(id), true) => Some(Box::new(self.doctor_baseline(id).await?)),
-            _ => None,
-        };
-        let sandbox_backend = match swarm_sandbox::detect_backend() {
-            ResolvedSandboxBackend::MacOsSeatbelt => "macos_seatbelt",
-            ResolvedSandboxBackend::LinuxBubblewrap => "linux_bubblewrap",
-            ResolvedSandboxBackend::Off => "off",
-        };
-        Ok(DoctorResponse {
-            git_version: report.git_version,
-            git_ok: report.git_ok,
-            providers: report.providers.into_iter().map(Into::into).collect(),
-            hub_home: report.hub_home.to_string_lossy().into_owned(),
-            live_runs: report.live_runs,
-            sandbox_backend: sandbox_backend.to_owned(),
-            declared_path: self.declared_path(),
-            repo_jigs,
-            baseline,
-        })
-    }
-
-    async fn repo_jigs(&self, id: &RepoId) -> Result<Vec<String>, AppError> {
-        let repo = self.repo(id).await?;
-        let path = Path::new(&repo.path);
-        let head = swarm_git::tree::rev_parse_head(path).await?;
-        let global = owner_config_path(self.engine.options());
-        let config = load_effective_config_at_base(Some(&global), path, &head).await?;
-        let jigs = JigRegistry::load_at_base(path, &head, &config.jigs).await?;
-        Ok(jigs.jigs().iter().map(|j| j.id.clone()).collect())
     }
 
     pub(crate) async fn repo(&self, id: &RepoId) -> Result<HubRepoEntry, AppError> {

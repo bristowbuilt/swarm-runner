@@ -267,9 +267,17 @@ impl WorkflowScheduler {
                 judge,
                 judge_family,
                 findings,
+                coverage,
             } => {
                 require_state(snapshot, RunState::BlindCouncil, "CouncilJudgeSubmitted")?;
-                handle_council_judge(snapshot, &round_id, &judge, &judge_family, findings)
+                handle_council_judge(
+                    snapshot,
+                    &round_id,
+                    &judge,
+                    &judge_family,
+                    findings,
+                    coverage,
+                )
             }
             SchedulerEvent::CouncilAuditSubmitted {
                 round_id,

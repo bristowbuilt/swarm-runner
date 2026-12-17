@@ -1,14 +1,18 @@
 //! One driver call of a turn under its limits, its record (usage, member row, step id), and
-//! the report of a turn that ended without a reply. The scheduler decides what a failed turn means (`SchedulerEvent::TurnFailed`).
+//! the report of a turn that ended without a reply. The scheduler decides what a failed turn
+//! means (`SchedulerEvent::TurnFailed`).
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
-use swarm_core::ports::{DomainEvent, Fault, TurnOutcome, TurnStatus, tail};
+use swarm_core::ids::{MemberName, RunId};
+use swarm_core::ports::{Fault, TurnOutcome, TurnStatus, tail};
 use swarm_core::scheduler::SchedulerEvent;
 use swarm_core::types::{MemberRecord, MemberState, UsageMetrics, VerifierLens};
 use swarm_drivers::DriverError;
 use swarm_store::{MemberSessionRow, TurnUsageRow};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 
 use crate::context::{Msg, RunCtx};
 use crate::error::EngineError;
@@ -16,18 +20,55 @@ use crate::model_router::ModelChoice;
 use crate::supervisor::TurnSpec;
 use crate::time::{now_utc, short_uuid};
 
-/// Extra time past the driver's own deadline before the engine's backstop stops the turn,
-/// and again before it gives up on a driver that ignores the stop.
-const WATCHDOG_GRACE: Duration = Duration::from_secs(30);
 /// Bytes of a turn's final text kept in its record (the tail: the report ends there).
 const TURN_TEXT_BYTES: usize = 32 * 1024;
-/// Bytes of a failed turn's text quoted in its report.
+/// Bytes of a failed turn's text or error quoted in its report.
 const REPORT_TEXT_BYTES: usize = 4 * 1024;
 
+type BudgetKey = (RunId, MemberName);
+static TURN_TIMEOUT_CAPS: LazyLock<Mutex<HashMap<BudgetKey, Duration>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Scoped cap on the per-turn timeout of `(run_id, member)` so multi-turn follow-ups stay
+/// within the reviewer's original time limit without altering `TurnSpec`.
+pub(crate) struct TurnTimeoutCap {
+    key: BudgetKey,
+}
+
+impl TurnTimeoutCap {
+    pub(crate) fn new(run_id: RunId, member: MemberName, cap: Duration) -> Self {
+        let key = (run_id, member);
+        TURN_TIMEOUT_CAPS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(key.clone(), cap);
+        Self { key }
+    }
+}
+
+impl Drop for TurnTimeoutCap {
+    fn drop(&mut self) {
+        TURN_TIMEOUT_CAPS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.key);
+    }
+}
+
 impl RunCtx {
+    /// Configured time limit for `lens`.
+    pub(crate) fn turn_timeout_for(&self, lens: Option<VerifierLens>) -> Duration {
+        let (opts, budget) = (&self.shared.opts, &self.config.budget);
+        if lens == Some(VerifierLens::BlindJudge) {
+            minutes(budget.judge_turn_timeout_minutes).unwrap_or(opts.judge_turn_timeout)
+        } else {
+            minutes(budget.turn_timeout_minutes).unwrap_or(opts.turn_timeout)
+        }
+    }
+
     /// One driver call with the member's MCP config, the role's time limit and the
-    /// inactivity watchdog. The engine's backstop first asks the driver to stop, so the text
-    /// and usage it saw are kept, and drops it only if it ignores that too.
+    /// inactivity watchdog. The backstop timer runs inside `LiveDriverExecutor::run` after the
+    /// concurrency slot is acquired, so a queued turn never times out before it starts.
     pub(crate) async fn attempt(
         &self,
         spec: &TurnSpec,
@@ -39,49 +80,23 @@ impl RunCtx {
             Err(err) => return Err(DriverError::SpawnFailed(err.to_string())),
         };
         self.mcp.begin_turn(&spec.member);
-        let (opts, budget) = (&self.shared.opts, &self.config.budget);
-        let timeout = if spec.lens == Some(VerifierLens::BlindJudge) {
-            minutes(budget.judge_turn_timeout_minutes).unwrap_or(opts.judge_turn_timeout)
-        } else {
-            minutes(budget.turn_timeout_minutes).unwrap_or(opts.turn_timeout)
-        };
-        // The turn's own stop switch: the run's cancellation or the backstop flips it.
-        let (stop, stopped) = watch::channel(false);
-        let mut run_cancel = self.cancel.subscribe();
-        let call = self.shared.driver.execute_turn(&request, timeout, stopped);
-        tokio::pin!(call);
-        tokio::select! {
-            // Also how a cancelled run ends: the arm below flips the stop switch and the
-            // driver returns `Cancelled` here.
-            result = &mut call => return result,
-            () = async {
-                if run_cancel.wait_for(|c| *c).await.is_ok() {
-                    stop.send_replace(true);
-                }
-                std::future::pending::<()>().await;
-            } => {}
-            () = tokio::time::sleep(timeout.saturating_add(WATCHDOG_GRACE)) => {}
+        let mut timeout = self.turn_timeout_for(spec.lens);
+        if let Some(cap) = TURN_TIMEOUT_CAPS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&(self.run_id.clone(), spec.member.clone()))
+            .copied()
+        {
+            timeout = timeout.min(cap);
         }
-        // Only the backstop gets here: stop the driver and keep what it saw as `TimedOut`.
-        stop.send_replace(true);
-        match tokio::time::timeout(WATCHDOG_GRACE, call).await {
-            Ok(result) => result.map(|mut outcome| {
-                if outcome.status == TurnStatus::Cancelled {
-                    outcome.status = TurnStatus::TimedOut;
-                }
-                outcome
-            }),
-            Err(_ignored_stop) => Ok(TurnOutcome {
-                session_id: request.session_id.clone(),
-                final_text: String::new(),
-                status: TurnStatus::TimedOut,
-                usage: UsageMetrics::default(),
-            }),
-        }
+        self.shared
+            .driver
+            .execute_turn(&request, timeout, self.cancel.subscribe())
+            .await
     }
 
     /// Hands a turn that ended without a reply (retries spent) to the scheduler, quoting the
-    /// error and text of its step record; the card re-runs `spec.step`.
+    /// provider error and text of its step record; the card re-runs `spec.step`.
     pub(crate) fn report_turn_failure(
         &self,
         spec: &TurnSpec,
@@ -91,12 +106,21 @@ impl RunCtx {
     ) {
         let (status, error) = match result {
             Ok(o) => {
+                let err_msg = o.error.as_deref().map(str::trim).filter(|e| !e.is_empty());
+                let status_reason = match &o.status {
+                    TurnStatus::Failed(reason) if !reason.trim().is_empty() => Some(reason.trim()),
+                    _ => None,
+                };
+                let primary = err_msg
+                    .or(status_reason)
+                    .map(|e| tail(e, REPORT_TEXT_BYTES));
                 let text = tail(o.final_text.trim(), REPORT_TEXT_BYTES);
-                let error = match &o.status {
-                    TurnStatus::Failed(reason) if text.is_empty() => reason.clone(),
-                    TurnStatus::Failed(reason) => format!("{reason}\n--- reply so far ---\n{text}"),
-                    _ if text.is_empty() => "(the agent wrote no text)".to_owned(),
-                    _ => text.to_owned(),
+                let error = match (primary, text.is_empty()) {
+                    (Some(p), true) => p.to_owned(),
+                    (Some(p), false) if p == text => p.to_owned(),
+                    (Some(p), false) => format!("{p}\n--- reply so far ---\n{text}"),
+                    (None, true) => "(the agent wrote no text)".to_owned(),
+                    (None, false) => text.to_owned(),
                 };
                 (o.status.clone(), error)
             }
@@ -160,7 +184,10 @@ impl RunCtx {
             record.turns_used = record.turns_used.saturating_add(1);
         }
         record.state = MemberState::Waiting;
-        if let Ok(outcome) = result
+        // Blinded turns run with `--no-session-persistence` / `--no-session`, so keeping a
+        // session id across follow-up turns would pass a nonexistent `--resume` handle.
+        if !spec.blinded
+            && let Ok(outcome) = result
             && outcome.session_id.is_some()
         {
             record.session_id.clone_from(&outcome.session_id);
@@ -185,10 +212,7 @@ impl RunCtx {
             session_cost_usd,
         };
         self.store.upsert_member(&row).await?;
-        let (outcome, text) = match result {
-            Ok(o) => (o.status.clone(), tail(&o.final_text, TURN_TEXT_BYTES)),
-            Err(e) => (TurnStatus::Failed(e.to_string()), ""),
-        };
+        let (outcome, text, error_message) = extract_turn_record(result);
         let row_id = self
             .store
             .record_turn_usage(&TurnUsageRow {
@@ -201,15 +225,17 @@ impl RunCtx {
                 usage: usage.clone(),
                 outcome,
                 final_text: text.to_owned(),
+                error_message,
+                review_coverage: None,
                 created_at_utc: now_utc(),
             })
             .await?;
         for event in [
-            DomainEvent::MemberUpdated {
+            swarm_core::ports::DomainEvent::MemberUpdated {
                 run_id: self.run_id.clone(),
                 member: record.clone(),
             },
-            DomainEvent::UsageRecorded {
+            swarm_core::ports::DomainEvent::UsageRecorded {
                 run_id: self.run_id.clone(),
                 member: spec.member.clone(),
                 usage: usage.clone(),
@@ -229,6 +255,35 @@ impl RunCtx {
         }
         let acted_on = verdict.await.unwrap_or(false);
         Ok(acted_on.then(|| format!("turn-{row_id}")))
+    }
+}
+
+fn extract_turn_record(
+    result: &Result<TurnOutcome, DriverError>,
+) -> (TurnStatus, &str, Option<String>) {
+    match result {
+        Ok(o) => {
+            let err_msg = o
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+                .or_else(|| match &o.status {
+                    TurnStatus::Failed(reason) if !reason.trim().is_empty() => Some(reason.trim()),
+                    _ => None,
+                })
+                .map(|e| tail(e, REPORT_TEXT_BYTES).to_owned());
+            (
+                o.status.clone(),
+                tail(&o.final_text, TURN_TEXT_BYTES),
+                err_msg,
+            )
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            let bounded = tail(&msg, REPORT_TEXT_BYTES).to_owned();
+            (TurnStatus::Failed(msg), "", Some(bounded))
+        }
     }
 }
 

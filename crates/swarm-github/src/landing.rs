@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use swarm_core::council::CouncilRound;
 use swarm_core::ports::DomainEvent;
 use swarm_core::scheduler::RunState;
 use swarm_core::types::Rigour;
@@ -14,6 +15,16 @@ use swarm_store::{HubRunEntry, HubStore};
 use crate::client::{CreatePrRequest, GithubClient, PullRequestInfo};
 use crate::error::GithubError;
 use crate::git::{Git, check_branch, push};
+
+/// Per-judge review coverage summary reported on a pull request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgeCoverageSummary {
+    pub judge: String,
+    pub reviewed_count: usize,
+    pub total_count: usize,
+    #[serde(default)]
+    pub unreviewed_files: Vec<String>,
+}
 
 /// What the PR body reports about a run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -31,6 +42,12 @@ pub struct RunPrSummary {
     pub council_notes: Vec<String>,
     /// Gate codes waived by an owner decision or the CLI, for audit.
     pub waived_gates: Vec<String>,
+    /// Blind council per-judge review coverage from the final round.
+    #[serde(default)]
+    pub council_coverage: Vec<JudgeCoverageSummary>,
+    /// Generated/vendored files excluded from line-by-line council review.
+    #[serde(default)]
+    pub generated_files: Vec<String>,
 }
 
 impl RunPrSummary {
@@ -46,7 +63,39 @@ impl RunPrSummary {
             degraded_single_family,
             council_notes: Vec::new(),
             waived_gates: Vec::new(),
+            council_coverage: Vec::new(),
+            generated_files: Vec::new(),
         }
+    }
+
+    /// Populates blind council coverage and generated-file exclusions from `round`.
+    #[must_use]
+    pub fn with_council_round(mut self, round: Option<&CouncilRound>) -> Self {
+        let Some(round) = round else {
+            return self;
+        };
+        self.degraded_single_family = round.degraded_single_family;
+        self.council_coverage = round
+            .judge_coverage
+            .iter()
+            .map(|(judge, cov)| JudgeCoverageSummary {
+                judge: judge.as_str().to_owned(),
+                reviewed_count: cov.reviewed_files.len(),
+                total_count: cov.files_to_review.len(),
+                unreviewed_files: cov.unreviewed_files(),
+            })
+            .collect();
+        let mut generated = Vec::new();
+        for cov in round.judge_coverage.values() {
+            for path in &cov.generated_files {
+                if !generated.contains(path) {
+                    generated.push(path.clone());
+                }
+            }
+        }
+        generated.sort();
+        self.generated_files = generated;
+        self
     }
 }
 
@@ -66,6 +115,16 @@ pub fn render_pr_body(summary: &RunPrSummary) -> String {
         }
         out.push('\n');
     }
+    let incomplete_council = summary
+        .council_coverage
+        .iter()
+        .any(|c| !c.unreviewed_files.is_empty());
+    if incomplete_council {
+        out.push_str(
+            "> [!WARNING]\n> **Incomplete Blind Council Review**: one or more hand-written files \
+             were not reviewed by every judge.\n\n",
+        );
+    }
     let goal = summary.goal.trim();
     let _ = writeln!(out, "**Goal:** {goal}\n");
     let cost = summary
@@ -81,6 +140,43 @@ pub fn render_pr_body(summary: &RunPrSummary) -> String {
         summary.input_tokens,
         summary.output_tokens,
     );
+    if !summary.council_coverage.is_empty() || !summary.generated_files.is_empty() {
+        out.push_str("\n### Blind council coverage\n\n");
+        for cov in &summary.council_coverage {
+            if cov.unreviewed_files.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "- `{}`: {}/{} hand-written file(s) reviewed (complete)",
+                    cov.judge, cov.reviewed_count, cov.total_count
+                );
+            } else {
+                let unreviewed = cov
+                    .unreviewed_files
+                    .iter()
+                    .map(|p| format!("`{p}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let _ = writeln!(
+                    out,
+                    "- `{}`: {}/{} hand-written file(s) reviewed — **unreviewed**: {unreviewed}",
+                    cov.judge, cov.reviewed_count, cov.total_count
+                );
+            }
+        }
+        if !summary.generated_files.is_empty() {
+            let list = summary
+                .generated_files
+                .iter()
+                .map(|p| format!("`{p}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(
+                out,
+                "- Generated / vendored files excluded from line-by-line review ({}): {list}",
+                summary.generated_files.len()
+            );
+        }
+    }
     if !summary.waived_gates.is_empty() {
         out.push_str("\n### Waived gates\n\n");
         for gate in &summary.waived_gates {

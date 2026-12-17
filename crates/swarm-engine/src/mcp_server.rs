@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use serde_json::{Value, json};
 use swarm_core::ids::{MemberName, RunId};
 use swarm_core::types::{MemberRecord, RoleId, VerifierLens};
+use swarm_drivers::DriverExecutor;
 use swarm_store::{MemberSessionRow, RunStore};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
@@ -88,11 +89,11 @@ const TOOL_DOCS: [(&str, &str); 16] = [
     ),
     (
         SUBMIT_DIFF_SIGNOFF,
-        "Sign off the pinned commit: {approved, summary}.",
+        "Sign off the pinned commit: {approved, summary, reviewed_files: [...]}.",
     ),
     (
         SUBMIT_BLIND_FINDINGS,
-        "Blind findings: {findings: [{severity: P0|P1|P2, file_path, summary}]}.",
+        "Blind findings: {findings: [{severity: P0|P1|P2, file_path, summary}], reviewed_files: [...]}.",
     ),
     (
         SUBMIT_AUDIT_VERDICTS,
@@ -138,12 +139,20 @@ fn validate_submission(tool: &str, value: &Value) -> Result<(), EngineError> {
     }
 }
 
-#[derive(Debug)]
 struct McpState {
     run_id: RunId,
     store: RunStore,
+    driver: Option<Arc<dyn DriverExecutor>>,
     active: Mutex<HashSet<MemberName>>,
     submissions: Mutex<HashMap<MemberName, Value>>,
+}
+
+impl std::fmt::Debug for McpState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpState")
+            .field("run_id", &self.run_id)
+            .finish_non_exhaustive()
+    }
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -164,9 +173,21 @@ impl AgentMcpServer {
     /// Binds `127.0.0.1:0` and creates a fresh private config dir under `scratch_root` (stale
     /// dirs of the same run, left by a crash, are removed first).
     /// `bridge_command` (program + args) is what agent CLIs launch as their stdio MCP server.
+    #[cfg(test)]
     pub(crate) async fn start(
         run_id: RunId,
         store: RunStore,
+        scratch_root: &Path,
+        bridge_command: Vec<String>,
+    ) -> Result<Self, EngineError> {
+        Self::start_with_driver(run_id, store, None, scratch_root, bridge_command).await
+    }
+
+    /// Like [`Self::start`], also reporting every authenticated MCP call as activity to `driver`.
+    pub(crate) async fn start_with_driver(
+        run_id: RunId,
+        store: RunStore,
+        driver: Option<Arc<dyn DriverExecutor>>,
         scratch_root: &Path,
         bridge_command: Vec<String>,
     ) -> Result<Self, EngineError> {
@@ -184,6 +205,7 @@ impl AgentMcpServer {
         let state = Arc::new(McpState {
             run_id,
             store,
+            driver,
             active: Mutex::new(HashSet::new()),
             submissions: Mutex::new(HashMap::new()),
         });
@@ -303,6 +325,13 @@ async fn respond(state: &McpState, bearer: Option<&str>, body: &[u8]) -> (u16, S
     let Some(member) = member else {
         return (401, String::new());
     };
+    // Any authenticated MCP request from an active member counts as turn activity so the
+    // driver's inactivity watchdog resets.
+    if lock(&state.active).contains(&member.record.name)
+        && let Some(driver) = &state.driver
+    {
+        driver.touch_activity(&state.run_id, &member.record.name);
+    }
     let Ok(msg) = serde_json::from_slice::<Value>(body) else {
         return (
             200,

@@ -12,7 +12,7 @@ pub(crate) const HUB_MIGRATIONS: &[&str] = &[HUB_V1, HUB_V2];
 
 /// `run.db` migrations (current version = `RUN_MIGRATIONS.len()`).
 pub(crate) const RUN_MIGRATIONS: &[&str] = &[
-    RUN_V1, RUN_V2, RUN_V3, RUN_V4, RUN_V5, RUN_V6, RUN_V7, RUN_V8, RUN_V9,
+    RUN_V1, RUN_V2, RUN_V3, RUN_V4, RUN_V5, RUN_V6, RUN_V7, RUN_V8, RUN_V9, RUN_V10,
 ];
 
 const HUB_V1: &str = "
@@ -285,6 +285,13 @@ ALTER TABLE proofs ADD COLUMN env_keys_json TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE proofs ADD COLUMN inherited_from_baseline INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE run_meta ADD COLUMN baseline_json TEXT NOT NULL DEFAULT '{\"status\":\"pending\"}';
 ALTER TABLE run_meta ADD COLUMN pre_split_tickets_json TEXT;
+";
+
+/// Per-judge council review coverage, per-turn review coverage, and bounded provider error text.
+const RUN_V10: &str = "
+ALTER TABLE council_rounds ADD COLUMN judge_coverage_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE turn_usage ADD COLUMN error_message TEXT;
+ALTER TABLE turn_usage ADD COLUMN review_coverage_json TEXT;
 ";
 
 /// Applies every pending step in its own transaction; refuses databases written

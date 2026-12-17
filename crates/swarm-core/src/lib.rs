@@ -7,8 +7,10 @@
 pub mod baseline;
 pub mod config;
 mod config_env;
+mod config_validate;
 pub mod controls;
 pub mod council;
+mod council_coverage;
 pub mod error;
 pub mod gates;
 mod hollow;

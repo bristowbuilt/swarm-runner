@@ -149,6 +149,7 @@ async fn run_prompt(
             && event.get("id").and_then(Value::as_str) != Some(prompt_id.as_str());
         if !is_other_response {
             apply_event(acc, &event);
+            io.set_tools_in_flight(acc.tools_in_flight());
         }
     }
     session.used = true;

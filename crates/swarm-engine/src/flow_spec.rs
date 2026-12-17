@@ -20,6 +20,7 @@ use crate::error::EngineError;
 use crate::prompts::{
     SUBMIT_SPEC, SUBMIT_SPEC_VERDICT, SpecReply, SpecVerdictReply, reply_contract,
 };
+use crate::review_input::{MAX_REVIEW_BATCH_BYTES, ReviewPacket};
 use crate::supervisor::TurnSpec;
 use crate::time::{now_utc, scoped_name, short_uuid};
 
@@ -258,12 +259,47 @@ pub(crate) async fn review(
     if let Some(red) = &spec.red_test {
         let _ = write!(brief, "\nMechanical red-test evidence: {}\n", red.detail);
     }
-    turn.brief = brief;
+    let from = ticket
+        .base_sha
+        .clone()
+        .or(snap.run_root_head.clone())
+        .unwrap_or_else(|| ctx.base_sha.clone());
+    let packet = ReviewPacket::build(
+        ctx.repo_path(),
+        from.as_str(),
+        commit.as_str(),
+        &ctx.config.review.generated_patterns,
+    )
+    .await?;
+    let batches = packet.batches(MAX_REVIEW_BATCH_BYTES);
+    let manifest = packet.format_manifest();
     turn.contract = reply_contract(
         SUBMIT_SPEC_VERDICT,
         r#"{"correctness": "pass", "simplicity": "pass", "scope_fit": {"revise": "..."}}"#,
     );
-    let Some(parsed) = ctx.run_turn_parsed::<SpecVerdictReply>(&turn).await? else {
+    let mut final_parsed = None;
+    for (idx, batch) in batches.iter().enumerate() {
+        let batch_note = if batches.len() > 1 {
+            format!(" (batch {} of {})", idx + 1, batches.len())
+        } else {
+            String::new()
+        };
+        turn.brief = format!(
+            "{brief}\n{manifest}\n## Spec diff{batch_note}\n```diff\n{}```\n",
+            batch.render_diff()
+        );
+        let Some(parsed) = ctx.run_turn_parsed::<SpecVerdictReply>(&turn).await? else {
+            return Ok(());
+        };
+        let all_pass = matches!(parsed.correctness, swarm_core::spec::CriterionVerdict::Pass)
+            && matches!(parsed.simplicity, swarm_core::spec::CriterionVerdict::Pass)
+            && matches!(parsed.scope_fit, swarm_core::spec::CriterionVerdict::Pass);
+        final_parsed = Some(parsed);
+        if !all_pass {
+            break;
+        }
+    }
+    let Some(parsed) = final_parsed else {
         return Ok(());
     };
     let verdict = SpecVerdict {

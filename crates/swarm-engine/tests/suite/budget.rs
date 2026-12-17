@@ -146,9 +146,9 @@ case "$prompt" in
     ;;
   *"Commit under review"*)
     if [ "$turns" -eq 1 ]; then
-      escaped='{\"approved\":false,\"summary\":\"needs a second pass\"}'
+      escaped='{\"approved\":false,\"summary\":\"needs a second pass\",\"reviewed_files\":[\"src/c1.txt\"]}'
     else
-      escaped='{\"approved\":true,\"summary\":\"ship it\"}'
+      escaped='{\"approved\":true,\"summary\":\"ship it\",\"reviewed_files\":[\"src/c1.txt\"]}'
     fi
     ;;
   *)
