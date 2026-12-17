@@ -1,22 +1,116 @@
 //! The blind judge's brief: the run goal, acceptance scenarios, every final check result
-//! (run, failed, waived or not run) on the current tree, and the diff. Never member names or
-//! peer review comments.
+//! (run, failed, waived or not run) on the current tree, run-level factual disclosures, the
+//! complete changed-file manifest (hand-written first, generated named only), and an unclipped
+//! batch of hand-written diffs. Never member names, model names, or peer review comments.
 
 use std::fmt::Write as _;
 
+use swarm_core::council::CouncilRound;
 use swarm_core::gates::{DecisionKind, ProofKind, gate_for, has_approved_gate_override};
 use swarm_core::scheduler::RunSnapshot;
 use swarm_core::ticket::TicketState;
 
 use crate::context::{RunCtx, clip};
-use crate::flow_build::MAX_DIFF_BYTES;
+use crate::review_input::{DiffBatch, ReviewPacket};
 
-/// Builds the blind judge brief with the run goal, every non-cancelled ticket's acceptance
-/// scenarios, every final check result and owner-waived gate on the current tree, and
-/// the unified diff (never exposing member names or peer review comments).
-pub(crate) fn compose_blind_judge_brief(ctx: &RunCtx, diff: &str) -> String {
+/// Bytes of the owner's CLI override reason quoted in a judge brief.
+const OVERRIDE_REASON_BYTES: usize = 500;
+
+/// Extra factual disclosures printed in the blind judge brief ONLY when present.
+///
+/// Integration hook for sibling branches: connect `RunSnapshot` fields produced by Worker A
+/// and Worker B inside [`extract_run_facts`] below. Keep every entry strictly blind (never
+/// include member names, model names, or provider/family names).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct JudgeBriefFacts {
+    /// Pre-existing baseline check failures the owner chose to proceed with (Worker B).
+    /// Expected on `RunSnapshot`, e.g. `baseline_failures: Vec<...>` -> concise `"<check>: <summary>"`.
+    pub baseline_failures: Vec<String>,
+    /// Count of owner model reassignments that overrode a family-independence rule (Worker A).
+    /// Expected on `RunSnapshot`, e.g. `family_rule_override_count` / `model_overrides` with override flag.
+    pub family_rule_overrides: usize,
+    /// `(running_judges, configured_judges)` when a council runs with fewer judges than configured
+    /// (Worker A: owner proceeded without a faulted judge).
+    pub reduced_council: Option<(usize, usize)>,
+}
+
+/// Extracts blind run facts from `snap` / `round`. Currently returns defaults for fields
+/// owned by Workers A and B so the integration agent only has to connect those snapshot fields.
+pub(crate) fn extract_run_facts(
+    _snap: &RunSnapshot,
+    _round: Option<&CouncilRound>,
+) -> JudgeBriefFacts {
+    JudgeBriefFacts::default()
+}
+
+/// Renders non-empty run facts in plain blind words (never member names or model names).
+pub(crate) fn run_fact_lines(facts: &JudgeBriefFacts) -> Vec<String> {
+    let mut lines = Vec::new();
+    for failure in &facts.baseline_failures {
+        let trimmed = failure.trim();
+        if !trimmed.is_empty() {
+            lines.push(format!(
+                "baseline check failure present before run (owner chose to proceed): {}",
+                clip(trimmed, OVERRIDE_REASON_BYTES)
+            ));
+        }
+    }
+    if facts.family_rule_overrides > 0 {
+        lines.push(format!(
+            "model family independence rule was overridden by owner for {} reassignment(s) in this run",
+            facts.family_rule_overrides
+        ));
+    }
+    if let Some((running, configured)) = facts.reduced_council
+        && running < configured
+    {
+        lines.push(format!(
+            "this blind council is running with {running} of {configured} configured judge(s)"
+        ));
+    }
+    lines
+}
+
+/// Builds one blind judge brief for `batch` (`batch_index` 1-based out of `batch_total`).
+/// When `missing_followup` is `Some`, formats a targeted follow-up turn asking the judge to
+/// cover the listed unreviewed files. Never exposes member names, model names, or peer comments.
+pub(crate) fn compose_blind_judge_brief(
+    ctx: &RunCtx,
+    packet: &ReviewPacket,
+    batch: &DiffBatch,
+    batch_index: usize,
+    batch_total: usize,
+    missing_followup: Option<&[String]>,
+) -> String {
     let snap = ctx.snap();
-    let mut out = format!("Goal of the change:\n{}\n", ctx.goal.trim());
+    let facts = extract_run_facts(&snap, snap.council.as_ref());
+    compose_blind_judge_brief_with_facts(
+        &ctx.goal,
+        &snap,
+        &facts,
+        packet,
+        batch,
+        batch_index,
+        batch_total,
+        missing_followup,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure brief formatter testable without RunCtx"
+)]
+pub(crate) fn compose_blind_judge_brief_with_facts(
+    goal: &str,
+    snap: &RunSnapshot,
+    facts: &JudgeBriefFacts,
+    packet: &ReviewPacket,
+    batch: &DiffBatch,
+    batch_index: usize,
+    batch_total: usize,
+    missing_followup: Option<&[String]>,
+) -> String {
+    let mut out = format!("Goal of the change:\n{}\n", goal.trim());
 
     let tickets_with_scenarios: Vec<_> = snap
         .tickets
@@ -33,7 +127,7 @@ pub(crate) fn compose_blind_judge_brief(ctx: &RunCtx, diff: &str) -> String {
         }
     }
 
-    let checks = final_check_lines(&snap);
+    let checks = final_check_lines(snap);
     if !checks.is_empty() {
         out.push_str("\n## Mechanical final checks on this tree\n");
         for line in checks {
@@ -41,16 +135,63 @@ pub(crate) fn compose_blind_judge_brief(ctx: &RunCtx, diff: &str) -> String {
         }
     }
 
-    let _ = write!(
-        out,
-        "\nThe working directory is the finished code. Its diff against the starting point:\n```diff\n{}\n```\n",
-        clip(diff, MAX_DIFF_BYTES)
+    let fact_lines = run_fact_lines(facts);
+    if !fact_lines.is_empty() {
+        out.push_str("\n## Run facts\n");
+        for line in fact_lines {
+            let _ = writeln!(out, "- {line}");
+        }
+    }
+
+    out.push('\n');
+    out.push_str(&packet.format_manifest());
+
+    if let Some(missing) = missing_followup {
+        out.push_str("\n## Follow-up: unreviewed hand-written files\n");
+        out.push_str(
+            "Your previous submission did not cover every hand-written changed file. \
+             Review the remaining files below and list every file you reviewed in `reviewed_files`:\n",
+        );
+        for path in missing {
+            let _ = writeln!(out, "- `{path}`");
+        }
+    }
+
+    out.push_str(
+        "\nThe working directory is a `.git`-free export of the finished code (you may read any \
+         file in it). ",
+    );
+    if batch_total > 1 {
+        let _ = writeln!(
+            out,
+            "This change is delivered in {batch_total} unclipped diff batches; this is batch \
+             {batch_index} of {batch_total} covering: {}.",
+            batch
+                .files
+                .iter()
+                .map(|p| format!("`{p}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    } else {
+        out.push_str(
+            "Every hand-written changed file's complete diff against the starting point follows \
+             below (nothing is clipped).\n",
+        );
+    }
+
+    if batch.chunks.is_empty() {
+        out.push_str("\n(No hand-written file diffs in this batch.)\n");
+    } else {
+        let _ = write!(out, "\n```diff\n{}```\n", batch.render_diff());
+    }
+
+    out.push_str(
+        "\nIn your reply, include `reviewed_files` listing the exact repo-relative paths of every \
+         hand-written file you actually reviewed.\n",
     );
     out
 }
-
-/// Bytes of the owner's CLI override reason quoted in a judge brief.
-const OVERRIDE_REASON_BYTES: usize = 500;
 
 /// The latest result of every final check on the current tree, plus every gate the owner
 /// waived there: a judge must be told a failed gate was waived, not only what passed.
@@ -136,7 +277,11 @@ mod tests {
     use swarm_core::scheduler::RunSnapshot;
     use swarm_core::types::{BudgetConfig, Rigour};
 
-    use super::{OVERRIDE_REASON_BYTES, final_check_lines};
+    use super::{
+        JudgeBriefFacts, OVERRIDE_REASON_BYTES, compose_blind_judge_brief_with_facts,
+        final_check_lines, run_fact_lines,
+    };
+    use crate::review_input::{ReviewFile, ReviewPacket};
 
     #[test]
     fn override_reason_is_bounded_in_the_judge_brief() -> Result<(), Box<dyn std::error::Error>> {
@@ -159,6 +304,71 @@ mod tests {
             line.len()
         );
         assert!(line.ends_with("[truncated]"));
+        Ok(())
+    }
+
+    #[test]
+    fn run_facts_print_only_when_present_and_stay_blind() -> Result<(), Box<dyn std::error::Error>>
+    {
+        assert_eq!(
+            run_fact_lines(&JudgeBriefFacts::default()),
+            Vec::<String>::new()
+        );
+        let facts = JudgeBriefFacts {
+            baseline_failures: vec!["cargo test: 2 existing tests failing".to_owned()],
+            family_rule_overrides: 1,
+            reduced_council: Some((2, 3)),
+        };
+        let lines = run_fact_lines(&facts);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].contains("baseline check failure"));
+        assert!(lines[1].contains("overridden by owner for 1 reassignment"));
+        assert!(lines[2].contains("2 of 3 configured judge"));
+        let snap = RunSnapshot::new(
+            RepoId::parse("repo")?,
+            RunId::parse("run-2")?,
+            Rigour::Fast,
+            CommitSha::parse(&"a".repeat(40))?,
+            TreeOid::parse(&"b".repeat(40))?,
+            Vec::new(),
+            Vec::new(),
+            BudgetConfig::default(),
+        )?;
+        let packet = ReviewPacket {
+            hand_written: vec![ReviewFile {
+                path: "src/lib.rs".to_owned(),
+                added_lines: Some(1),
+                deleted_lines: Some(0),
+                is_binary: false,
+                diff: "diff --git a/src/lib.rs b/src/lib.rs\n+pub fn x() {}\n".to_owned(),
+            }],
+            generated: Vec::new(),
+        };
+        let batches = packet.batches(1024);
+        let brief = compose_blind_judge_brief_with_facts(
+            "Ship feature",
+            &snap,
+            &facts,
+            &packet,
+            &batches[0],
+            1,
+            1,
+            None,
+        );
+        assert!(brief.contains("## Run facts"));
+        for forbidden in [
+            "claude",
+            "codex",
+            "gemini",
+            "anthropic",
+            "openai",
+            "judge-1-1",
+        ] {
+            assert!(
+                !brief.to_ascii_lowercase().contains(forbidden),
+                "brief leaked {forbidden}"
+            );
+        }
         Ok(())
     }
 }

@@ -301,12 +301,10 @@ pub(crate) async fn pr_summary(
 ) -> Result<RunPrSummary, AppError> {
     let run = engine.get_run(run_id).await?;
     let tickets = engine.snapshot(run_id).await?.tickets.len();
-    let degraded = engine
-        .list_council_rounds(run_id)
-        .await?
-        .last()
-        .is_some_and(|round| round.degraded_single_family);
-    Ok(RunPrSummary::from_run(&run, tickets, degraded))
+    let rounds = engine.list_council_rounds(run_id).await?;
+    let last = rounds.last();
+    let degraded = last.is_some_and(|round| round.degraded_single_family);
+    Ok(RunPrSummary::from_run(&run, tickets, degraded).with_council_round(last))
 }
 
 /// Lands every `RunCompleted` run whose repo has GitHub enabled; failures only log.

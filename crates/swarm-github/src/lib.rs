@@ -28,7 +28,7 @@ pub use client::{
 };
 pub use error::GithubError;
 pub use gh::{GhCliClient, parse_pr_view, parse_review_threads};
-pub use landing::{PrLandingService, RunPrSummary, render_pr_body};
+pub use landing::{JudgeCoverageSummary, PrLandingService, RunPrSummary, render_pr_body};
 pub use mock::MockGithubClient;
 pub use policy::{PrAction, PrWatchSnapshot, evaluate_pr_state};
 pub use swarm_drivers::BoxFuture;

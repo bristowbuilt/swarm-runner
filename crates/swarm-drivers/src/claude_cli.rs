@@ -8,6 +8,7 @@ use swarm_core::ports::{TurnOutcome, TurnRequest};
 use swarm_core::types::SandboxMode;
 use tokio::sync::watch;
 
+use crate::activity::ActiveTurns;
 use crate::error::DriverError;
 use crate::mcp::mcp_config_path;
 use crate::stream::{TurnAccumulator, run_cli_turn, split_command};
@@ -82,9 +83,45 @@ pub fn apply_line(acc: &mut TurnAccumulator, line: &str) {
             if !text.trim().is_empty() {
                 acc.text = text;
             }
+            apply_assistant_tools(acc, &event);
         }
-        Some("result") => apply_result(acc, &event),
+        Some("user") => apply_user_tool_results(acc, &event),
+        Some("result") => {
+            acc.clear_tools();
+            apply_result(acc, &event);
+        }
         _ => {}
+    }
+}
+
+fn apply_assistant_tools(acc: &mut TurnAccumulator, event: &Value) {
+    let blocks = event
+        .pointer("/message/content")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mut started = false;
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+            acc.tool_started(block.get("id").and_then(Value::as_str));
+            started = true;
+        }
+    }
+    if !started {
+        acc.clear_tools();
+    }
+}
+
+fn apply_user_tool_results(acc: &mut TurnAccumulator, event: &Value) {
+    let blocks = event
+        .pointer("/message/content")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    for block in blocks {
+        if block.get("type").and_then(Value::as_str) == Some("tool_result") {
+            acc.tool_finished(block.get("tool_use_id").and_then(Value::as_str));
+        }
     }
 }
 
@@ -137,7 +174,16 @@ pub async fn run_turn(
     timeout: Duration,
     cancel: watch::Receiver<bool>,
 ) -> Result<TurnOutcome, DriverError> {
+    run_turn_with_activity(req, timeout, cancel, &ActiveTurns::default()).await
+}
+
+pub(crate) async fn run_turn_with_activity(
+    req: &TurnRequest,
+    timeout: Duration,
+    cancel: watch::Receiver<bool>,
+    active: &ActiveTurns,
+) -> Result<TurnOutcome, DriverError> {
     let (program, mut args) = split_command(req, DEFAULT_PROGRAM, &[])?;
     args.extend(build_args(req));
-    run_cli_turn(req, &program, &args, apply_line, timeout, cancel).await
+    run_cli_turn(req, &program, &args, apply_line, timeout, cancel, active).await
 }

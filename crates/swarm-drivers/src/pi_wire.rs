@@ -44,13 +44,23 @@ pub fn apply_event(acc: &mut TurnAccumulator, event: &Value) {
                 acc.done = true;
             }
         }
+        "tool_execution_start" => {
+            acc.tool_started(event.get("toolCallId").and_then(Value::as_str));
+        }
+        "tool_execution_end" => {
+            acc.tool_finished(event.get("toolCallId").and_then(Value::as_str));
+        }
         // Usage is counted once per assistant message, on `message_end` (`turn_end` repeats it).
         "message_end" => apply_message(acc, event.get("message"), true),
-        "turn_end" => apply_message(acc, event.get("message"), false),
+        "turn_end" => {
+            acc.clear_tools();
+            apply_message(acc, event.get("message"), false);
+        }
         // pi announces an automatic retry of a failed run on its `agent_end` (`willRetry`): the
         // turn goes on until the run that is not retried ends.
         "agent_end" if event.get("willRetry").and_then(Value::as_bool) == Some(true) => {}
         "agent_end" => {
+            acc.clear_tools();
             if acc.text.trim().is_empty() {
                 let last = event
                     .get("messages")
@@ -61,6 +71,7 @@ pub fn apply_event(acc: &mut TurnAccumulator, event: &Value) {
             acc.done = true;
         }
         "error" => {
+            acc.clear_tools();
             let message = event
                 .get("message")
                 .or_else(|| event.get("error"))

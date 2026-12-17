@@ -60,6 +60,7 @@ async fn read_until(
             Some("session/update") => {
                 if let Some(acc) = acc.as_deref_mut() {
                     apply_update(acc, &message);
+                    io.set_tools_in_flight(acc.tools_in_flight());
                 }
             }
             Some("session/request_permission") => {

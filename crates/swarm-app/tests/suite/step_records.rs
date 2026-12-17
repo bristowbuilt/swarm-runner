@@ -37,26 +37,28 @@ fn jig() -> String {
 fn respond(req: &TurnRequest) -> Result<TurnOutcome, DriverError> {
     let text = match (req.role, req.lens) {
         (RoleId::Coordinator, _) if req.prompt.contains("final_check_failed") => {
-            r#"{"action":"request_gate_override","gate_id":"full_check_on_head","reason":"tool missing on host"}"#
+            r#"{"action":"request_gate_override","gate_id":"full_check_on_head","reason":"tool missing on host"}"#.to_owned()
         }
         (RoleId::Coordinator, _) => {
-            r#"{"tickets":[{"id":"t1","title":"Ticket t1","goal":"build t1","owned_paths":["src/t1.*"]}]}"#
+            r#"{"tickets":[{"id":"t1","title":"Ticket t1","goal":"build t1","owned_paths":["src/t1.*"]}]}"#.to_owned()
         }
         (RoleId::Builder, _) => {
             let file = Path::new(&req.workspace_path).join("src/t1.txt");
             std::fs::write(file, "done\n").map_err(|e| DriverError::Protocol(e.to_string()))?;
-            r#"{"summary":"built"}"#
+            r#"{"summary":"built"}"#.to_owned()
         }
-        (RoleId::Verifier, Some(VerifierLens::PlanReview)) => r#"{"verdict":"approve"}"#,
-        (RoleId::Verifier, Some(VerifierLens::BlindJudge)) => r#"{"findings":[]}"#,
-        _ => r#"{"approved":true,"summary":"ok"}"#,
+        (RoleId::Verifier, Some(VerifierLens::PlanReview)) => r#"{"verdict":"approve"}"#.to_owned(),
+        (RoleId::Verifier, Some(VerifierLens::BlindJudge)) => {
+            r#"{"findings":[],"reviewed_files":["src/t1.txt"]}"#.to_owned()
+        }
+        _ => r#"{"approved":true,"summary":"ok","reviewed_files":["src/t1.txt"]}"#.to_owned(),
     };
     let usage = UsageMetrics {
         input_tokens: 10,
         ..UsageMetrics::default()
     };
     let session = format!("sess-{}", req.member);
-    Ok(MockDriverExecutor::completed(&session, text, usage))
+    Ok(MockDriverExecutor::completed(&session, &text, usage))
 }
 
 /// A repo whose jig fails in full mode, and a Hub home with one model family.
@@ -243,6 +245,7 @@ async fn a_timed_out_turn_records_its_usage_role_and_text() -> Res<()> {
                 cost_usd: Some(0.3),
                 ..UsageMetrics::default()
             },
+            error: None,
         })
     }));
     let service = open(&home, &mock).await?;

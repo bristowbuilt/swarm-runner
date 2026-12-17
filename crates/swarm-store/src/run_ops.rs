@@ -1,6 +1,7 @@
 //! `RunStore` operational tables: members, turn usage, board messages, events.
 
 use rusqlite::{Row, params};
+use swarm_core::council::ReviewCoverage;
 use swarm_core::ids::MemberName;
 use swarm_core::ports::DomainEvent;
 use swarm_core::types::{MemberRecord, UsageMetrics};
@@ -15,7 +16,7 @@ const MEMBER_COLS: &str = "name, role, verifier_lens, blinded, ticket_id, provid
     worktree_path, state, session_id, session_cost_usd, turns_used, auth_token";
 const USAGE_COLS: &str = "member_name, ticket_id, provider, model, input_tokens, \
     output_tokens, cache_read_tokens, cost_usd, duration_ms, outcome, created_at, role, \
-    final_text";
+    final_text, error_message, review_coverage_json";
 
 impl RunStore {
     pub async fn upsert_member(&self, row: &MemberSessionRow) -> Result<(), StoreError> {
@@ -145,12 +146,13 @@ impl RunStore {
             enc(&row.outcome)?,
             enc_opt(row.role.as_ref())?,
         );
+        let coverage_json = row.review_coverage.as_ref().map(json).transpose()?;
         self.db
             .write(move |conn| {
                 conn.execute(
                     &format!(
                         "INSERT INTO turn_usage ({USAGE_COLS}) VALUES \
-                         (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+                         (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)"
                     ),
                     params![
                         row.member.as_str(),
@@ -168,9 +170,29 @@ impl RunStore {
                         row.created_at_utc,
                         values.6,
                         row.final_text,
+                        row.error_message,
+                        coverage_json,
                     ],
                 )?;
                 Ok(conn.last_insert_rowid())
+            })
+            .await
+    }
+
+    /// Attaches review coverage to an already-recorded `turn_usage` step row.
+    pub async fn set_turn_review_coverage(
+        &self,
+        id: i64,
+        coverage: &ReviewCoverage,
+    ) -> Result<(), StoreError> {
+        let coverage_json = json(coverage)?;
+        self.db
+            .write(move |conn| {
+                let changed = conn.execute(
+                    "UPDATE turn_usage SET review_coverage_json = ?2 WHERE id = ?1",
+                    params![id, coverage_json],
+                )?;
+                expect_one(changed, "turn_usage", id.to_string())
             })
             .await
     }
@@ -353,5 +375,7 @@ fn usage_from_row(row: &Row<'_>) -> Result<TurnUsageRow, StoreError> {
         created_at_utc: c.text("created_at")?,
         role: c.opt_en("role")?,
         final_text: c.text("final_text")?,
+        error_message: c.opt_text("error_message")?,
+        review_coverage: c.opt_json("review_coverage_json")?,
     })
 }

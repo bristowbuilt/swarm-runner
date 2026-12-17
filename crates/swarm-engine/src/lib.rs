@@ -30,6 +30,8 @@ mod options;
 mod plan_gate;
 mod prompts;
 mod recover;
+mod review_generated;
+mod review_input;
 mod runtime;
 mod supervisor;
 mod sync;

@@ -1,9 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 use crate::ids::{CommitSha, MemberName, TreeOid};
+use crate::paths::normalize_repo_path;
 use crate::types::ModelFamily;
 
 /// Severity of a finding raised by a blind council judge.
@@ -36,6 +37,64 @@ pub struct JudgeFindingInput {
     pub severity: FindingSeverity,
     pub file_path: String,
     pub summary: String,
+}
+
+/// File-level review coverage for one reviewer turn or one blind judge across its turns.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewCoverage {
+    /// Non-generated changed files in the manifest that had to be reviewed.
+    #[serde(default)]
+    pub files_to_review: Vec<String>,
+    /// Subset of `files_to_review` the reviewer stated it reviewed.
+    #[serde(default)]
+    pub reviewed_files: Vec<String>,
+    /// Generated/vendored files named in the manifest (excluded from line-by-line review).
+    #[serde(default)]
+    pub generated_files: Vec<String>,
+}
+
+impl ReviewCoverage {
+    /// Computes normalized coverage against `files_to_review` (only manifest hand-written paths
+    /// count toward coverage; generated or unknown paths are ignored).
+    pub fn from_submission(
+        files_to_review: Vec<String>,
+        generated_files: Vec<String>,
+        claimed_reviewed: &[String],
+    ) -> Self {
+        let required: BTreeSet<String> = files_to_review
+            .into_iter()
+            .filter_map(|p| normalize_repo_path(&p))
+            .collect();
+        let generated: BTreeSet<String> = generated_files
+            .into_iter()
+            .filter_map(|p| normalize_repo_path(&p))
+            .collect();
+        let reviewed: BTreeSet<String> = claimed_reviewed
+            .iter()
+            .filter_map(|p| normalize_repo_path(p))
+            .filter(|p| required.contains(p))
+            .collect();
+        Self {
+            files_to_review: required.into_iter().collect(),
+            reviewed_files: reviewed.into_iter().collect(),
+            generated_files: generated.into_iter().collect(),
+        }
+    }
+
+    /// Hand-written files in `files_to_review` not present in `reviewed_files`.
+    pub fn unreviewed_files(&self) -> Vec<String> {
+        let reviewed: BTreeSet<&str> = self.reviewed_files.iter().map(String::as_str).collect();
+        self.files_to_review
+            .iter()
+            .filter(|p| !reviewed.contains(p.as_str()))
+            .cloned()
+            .collect()
+    }
+
+    /// `true` when every non-generated changed file in `files_to_review` was reviewed.
+    pub fn is_complete(&self) -> bool {
+        self.unreviewed_files().is_empty()
+    }
 }
 
 /// A single defect or observation recorded during a blind council round.
@@ -124,9 +183,18 @@ pub enum CouncilStatus {
 pub enum CouncilOutcome {
     WaitingForJudges,
     NeedsTraceAudit,
-    TriggerFixRound { confirmed_finding_ids: Vec<u64> },
-    Passed { degraded_single_family: bool },
-    EscalateToOwner { surviving_finding_ids: Vec<u64> },
+    TriggerFixRound {
+        confirmed_finding_ids: Vec<u64>,
+    },
+    Passed {
+        degraded_single_family: bool,
+    },
+    EscalateToOwner {
+        surviving_finding_ids: Vec<u64>,
+    },
+    IncompleteCoverage {
+        unreviewed_by_judge: BTreeMap<MemberName, Vec<String>>,
+    },
 }
 
 /// State machine for one blind council evaluation + Stage-2 trace audit round.
@@ -142,6 +210,9 @@ pub struct CouncilRound {
     pub degraded_single_family: bool,
     pub status: CouncilStatus,
     pub findings: Vec<CouncilFinding>,
+    /// Per-judge file review coverage for this round.
+    #[serde(default)]
+    pub judge_coverage: BTreeMap<MemberName, ReviewCoverage>,
 }
 
 impl CouncilRound {
@@ -194,6 +265,7 @@ impl CouncilRound {
             degraded_single_family,
             status: CouncilStatus::Judging,
             findings: Vec::new(),
+            judge_coverage: BTreeMap::new(),
         })
     }
 
@@ -202,6 +274,7 @@ impl CouncilRound {
         judge: &MemberName,
         judge_family: &ModelFamily,
         findings: Vec<JudgeFindingInput>,
+        coverage: Option<ReviewCoverage>,
     ) -> Result<CouncilOutcome, CoreError> {
         if self.status != CouncilStatus::Judging {
             return Err(CoreError::InvalidTransition {
@@ -249,6 +322,10 @@ impl CouncilRound {
                 audit_verdict: None,
                 audit_note: None,
             });
+        }
+
+        if let Some(cov) = coverage {
+            self.judge_coverage.insert(judge.clone(), cov);
         }
 
         let outcome = self.evaluate();
@@ -330,6 +407,19 @@ impl CouncilRound {
             .collect();
 
         if confirmed_ids.is_empty() {
+            let unreviewed_by_judge: BTreeMap<MemberName, Vec<String>> = self
+                .judge_coverage
+                .iter()
+                .filter_map(|(judge, cov)| {
+                    let missing = cov.unreviewed_files();
+                    (!missing.is_empty()).then(|| (judge.clone(), missing))
+                })
+                .collect();
+            if !unreviewed_by_judge.is_empty() {
+                return CouncilOutcome::IncompleteCoverage {
+                    unreviewed_by_judge,
+                };
+            }
             return CouncilOutcome::Passed {
                 degraded_single_family: self.degraded_single_family,
             };
@@ -346,13 +436,41 @@ impl CouncilRound {
         }
     }
 
+    /// Plain-words per-judge coverage summary for cards and reports.
+    pub fn coverage_summary(&self) -> String {
+        if self.judge_coverage.is_empty() {
+            return String::new();
+        }
+        let mut lines = Vec::with_capacity(self.judge_coverage.len());
+        for (judge, cov) in &self.judge_coverage {
+            let missing = cov.unreviewed_files();
+            if missing.is_empty() {
+                lines.push(format!(
+                    "- @{judge}: reviewed {}/{} hand-written file(s) (complete)",
+                    cov.reviewed_files.len(),
+                    cov.files_to_review.len()
+                ));
+            } else {
+                lines.push(format!(
+                    "- @{judge}: reviewed {}/{} hand-written file(s); unreviewed: {}",
+                    cov.reviewed_files.len(),
+                    cov.files_to_review.len(),
+                    missing.join(", ")
+                ));
+            }
+        }
+        lines.join("\n")
+    }
+
     fn sync_status(&mut self, outcome: &CouncilOutcome) {
         self.status = match outcome {
             CouncilOutcome::WaitingForJudges => CouncilStatus::Judging,
             CouncilOutcome::NeedsTraceAudit => CouncilStatus::Auditing,
             CouncilOutcome::TriggerFixRound { .. } => CouncilStatus::Fixing,
             CouncilOutcome::Passed { .. } => CouncilStatus::Passed,
-            CouncilOutcome::EscalateToOwner { .. } => CouncilStatus::Escalated,
+            CouncilOutcome::EscalateToOwner { .. } | CouncilOutcome::IncompleteCoverage { .. } => {
+                CouncilStatus::Escalated
+            }
         };
     }
 }

@@ -4,17 +4,23 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use swarm_core::ids::RunId;
+use swarm_core::ids::{MemberName, RunId};
 use swarm_core::ports::{DriverKind, TurnOutcome, TurnRequest, TurnStatus};
+use swarm_core::types::UsageMetrics;
 use tokio::sync::watch;
 
 use crate::acp::AcpProtocol;
+use crate::activity::ActiveTurns;
 use crate::concurrency::TurnLimiter;
 use crate::error::DriverError;
 use crate::pi_rpc::PiProtocol;
 use crate::pool::StdioRpcPool;
 use crate::stream::{TurnAccumulator, cancelled};
 use crate::{BoxFuture, DriverExecutor, claude_cli, codex_cli};
+
+/// Extra time past a turn's own deadline (after it acquires a concurrency slot) before the
+/// executor's backstop asks the driver to stop, and again before dropping a driver that ignores it.
+const DEFAULT_WATCHDOG_GRACE: Duration = Duration::from_secs(30);
 
 /// Routes turns to Claude CLI, Codex CLI, Pi RPC and ACP under a shared [`TurnLimiter`], with
 /// warm Pi/ACP pools sized to the limiter's global limit.
@@ -23,6 +29,8 @@ pub struct LiveDriverExecutor {
     limiter: TurnLimiter,
     pi: Arc<StdioRpcPool<PiProtocol>>,
     acp: Arc<StdioRpcPool<AcpProtocol>>,
+    active: ActiveTurns,
+    watchdog_grace: Duration,
     /// High-water cumulative session cost already charged per `(run_id, session_id)` for
     /// `claude_cli` (`claude -p --resume` reports running session `total_cost_usd`).
     claude_cost_seen: Mutex<HashMap<(RunId, String), f64>>,
@@ -37,12 +45,22 @@ impl Default for LiveDriverExecutor {
 impl LiveDriverExecutor {
     pub fn new(limiter: TurnLimiter) -> Self {
         let warm = limiter.max_turns();
+        let active = ActiveTurns::default();
         Self {
             limiter,
-            pi: Arc::new(StdioRpcPool::new(PiProtocol, warm)),
-            acp: Arc::new(StdioRpcPool::new(AcpProtocol, warm)),
+            pi: Arc::new(StdioRpcPool::new(PiProtocol, warm).with_active_turns(active.clone())),
+            acp: Arc::new(StdioRpcPool::new(AcpProtocol, warm).with_active_turns(active.clone())),
+            active,
+            watchdog_grace: DEFAULT_WATCHDOG_GRACE,
             claude_cost_seen: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Overrides the post-deadline backstop grace period (default: 30s).
+    #[must_use]
+    pub const fn with_watchdog_grace(mut self, grace: Duration) -> Self {
+        self.watchdog_grace = grace;
+        self
     }
 
     pub const fn limiter(&self) -> &TurnLimiter {
@@ -72,12 +90,66 @@ impl LiveDriverExecutor {
             }
         };
         let started = Instant::now();
-        let mut outcome = match request.driver {
-            DriverKind::ClaudeCli => claude_cli::run_turn(request, timeout, cancel).await,
-            DriverKind::CodexCli => codex_cli::run_turn(request, timeout, cancel).await,
-            DriverKind::PiRpc => self.pi.run_turn(request, timeout, cancel).await,
-            DriverKind::Acp => self.acp.run_turn(request, timeout, cancel).await,
-        }?;
+        // The backstop timer starts ONLY after the concurrency slot is acquired, so a queued
+        // turn never times out while waiting for a slot.
+        let (stop, stopped) = watch::channel(false);
+        let mut ext_cancel = cancel;
+        let call = async {
+            match request.driver {
+                DriverKind::ClaudeCli => {
+                    claude_cli::run_turn_with_activity(request, timeout, stopped, &self.active)
+                        .await
+                }
+                DriverKind::CodexCli => {
+                    codex_cli::run_turn_with_activity(request, timeout, stopped, &self.active).await
+                }
+                DriverKind::PiRpc => self.pi.run_turn(request, timeout, stopped).await,
+                DriverKind::Acp => self.acp.run_turn(request, timeout, stopped).await,
+            }
+        };
+        tokio::pin!(call);
+        tokio::select! {
+            result = &mut call => {
+                let mut outcome = result?;
+                drop(permit);
+                if request.driver == DriverKind::ClaudeCli {
+                    self.dedup_claude_cost(request, &mut outcome);
+                }
+                outcome.usage.duration_ms =
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                return Ok(outcome);
+            }
+            () = cancelled(&mut ext_cancel) => {
+                stop.send_replace(true);
+                // External cancellation requested; keep polling `call` until driver settles.
+                let mut outcome = call.await?;
+                drop(permit);
+                if request.driver == DriverKind::ClaudeCli {
+                    self.dedup_claude_cost(request, &mut outcome);
+                }
+                outcome.usage.duration_ms =
+                    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                return Ok(outcome);
+            }
+            () = tokio::time::sleep(timeout.saturating_add(self.watchdog_grace)) => {}
+        }
+        stop.send_replace(true);
+        let mut outcome = match tokio::time::timeout(self.watchdog_grace, call).await {
+            Ok(result) => {
+                let mut outcome = result?;
+                if outcome.status == TurnStatus::Cancelled && !*ext_cancel.borrow() {
+                    outcome.status = TurnStatus::TimedOut;
+                }
+                outcome
+            }
+            Err(_ignored_stop) => TurnOutcome {
+                session_id: request.session_id.clone(),
+                final_text: String::new(),
+                status: TurnStatus::TimedOut,
+                usage: UsageMetrics::default(),
+                error: None,
+            },
+        };
         drop(permit);
         if request.driver == DriverKind::ClaudeCli {
             self.dedup_claude_cost(request, &mut outcome);
@@ -146,6 +218,10 @@ impl DriverExecutor for LiveDriverExecutor {
         Box::pin(self.run(request, timeout, cancel))
     }
 
+    fn touch_activity(&self, run_id: &RunId, member: &MemberName) {
+        self.active.touch(run_id, member);
+    }
+
     /// Closes the warm Pi/ACP workers and forgets session cost state of one run.
     fn release_run<'a>(&'a self, run_id: &'a RunId) -> BoxFuture<'a, ()> {
         Box::pin(async move {
@@ -211,6 +287,7 @@ mod tests {
                 cost_usd: Some(cost),
                 ..UsageMetrics::default()
             },
+            error: None,
         }
     }
 

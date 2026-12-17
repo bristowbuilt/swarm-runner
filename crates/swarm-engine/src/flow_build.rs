@@ -4,8 +4,9 @@
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use swarm_core::council::ReviewCoverage;
 use swarm_core::ids::{CommitSha, MemberName, TicketId};
 use swarm_core::paths::{verify_builder_paths, verify_protected_check_paths};
 use swarm_core::ports::Fault;
@@ -14,22 +15,23 @@ use swarm_core::spec::{SpecRecord, SpecState};
 use swarm_core::ticket::{Ticket, compose_ticket_prompt};
 use swarm_core::types::{RoleId, VerifierLens};
 
-use swarm_git::tree::{
-    changed_files_between, compute_code_tree_oid, hash_spec_files, unified_diff,
-};
+use swarm_git::tree::{changed_files_between, compute_code_tree_oid, hash_spec_files};
 
-use crate::context::{RunCtx, clip, hub_actor};
+use crate::context::{RunCtx, hub_actor};
 use crate::error::EngineError;
 use crate::prompts::{
     BuildReply, DiffReviewReply, SUBMIT_BUILD, SUBMIT_DIFF_SIGNOFF, parse_reply, reply_contract,
+};
+use crate::review_input::{
+    MAX_REVIEW_BATCH_BYTES, ReviewPacket, record_turn_coverage, run_parsed_with_step,
 };
 use crate::supervisor::TurnSpec;
 use crate::time::{now_utc, scoped_name};
 
 /// Corrective builder turns after a path-fence rejection before @coordinator is woken.
 const MAX_FENCE_RETRIES: usize = 2;
-/// Largest diff put into a prompt.
-pub(crate) const MAX_DIFF_BYTES: usize = 200 * 1024;
+/// Bounded follow-up turns for a ticket diff verifier that left hand-written files unreviewed.
+const MAX_DIFF_COVERAGE_FOLLOWUPS: usize = 2;
 
 pub(crate) fn builder_name(ticket: &TicketId) -> Result<MemberName, EngineError> {
     Ok(MemberName::parse(&scoped_name("build", ticket.as_str()))?)
@@ -244,7 +246,13 @@ pub(crate) async fn diff_review(
     let worktree = ctx.ticket_worktree(ticket_id, Some(commit)).await?;
     let repo = ctx.repo_path();
     let from = ticket_diff_base(ctx, &ticket, commit).await?;
-    let diff = unified_diff(repo, from.as_str(), commit.as_str()).await?;
+    let packet = ReviewPacket::build(
+        repo,
+        from.as_str(),
+        commit.as_str(),
+        &ctx.config.review.generated_patterns,
+    )
+    .await?;
     let member = MemberName::parse(&scoped_name("review", ticket_id.as_str()))?;
     let step = SchedulerAction::DispatchVerifier {
         ticket_id: ticket_id.clone(),
@@ -255,20 +263,19 @@ pub(crate) async fn diff_review(
     turn.lens = Some(VerifierLens::DiffReview);
     turn.ticket_id = Some(ticket_id.clone());
     turn.avoid_family = ctx.member_family(&builder).await?;
-    turn.brief = format!(
-        "{}\n## Commit under review: {commit}\n```diff\n{}\n```\n",
-        compose_ticket_prompt(&ticket, &snap.tickets),
-        clip(&diff, MAX_DIFF_BYTES)
-    );
     turn.contract = reply_contract(
         SUBMIT_DIFF_SIGNOFF,
-        r#"{"approved": true, "summary": "why"}"#,
+        r#"{"approved": true, "summary": "why", "reviewed_files": ["src/x.rs"]}"#,
     );
-    let Some(parsed) = ctx.run_turn_parsed::<DiffReviewReply>(&turn).await? else {
+    let ticket_prompt = compose_ticket_prompt(&ticket, &snap.tickets);
+    let Some((approved, summary)) =
+        run_diff_review_batches(ctx, &mut turn, &ticket_prompt, commit, &packet).await?
+    else {
         return Ok(());
     };
-    if !parsed.approved {
-        let body = format!("diff review rejected {commit}: {}", parsed.summary);
+
+    if !approved {
+        let body = format!("diff review rejected {commit}: {summary}");
         ctx.feedback(builder.as_str(), &body).await;
     }
     ctx.send(SchedulerEvent::DiffSignoffSubmitted {
@@ -277,11 +284,109 @@ pub(crate) async fn diff_review(
         builder,
         commit_sha: commit.clone(),
         code_tree_oid: compute_code_tree_oid(repo, commit.as_str()).await?,
-        approved: parsed.approved,
-        summary: parsed.summary,
+        approved,
+        summary,
         timestamp_utc: now_utc(),
     });
     Ok(())
+}
+
+/// Runs batched diff-review turns plus bounded follow-ups for any unreviewed hand-written files.
+async fn run_diff_review_batches(
+    ctx: &Arc<RunCtx>,
+    turn: &mut TurnSpec,
+    ticket_prompt: &str,
+    commit: &CommitSha,
+    packet: &ReviewPacket,
+) -> Result<Option<(bool, String)>, EngineError> {
+    let manifest = packet.format_manifest();
+    let files_to_review = packet.review_paths();
+    let generated_files = packet.generated_paths();
+    let mut covered: BTreeSet<String> = BTreeSet::new();
+    let mut approved = true;
+    let mut summary = String::new();
+
+    let batches = packet.batches(MAX_REVIEW_BATCH_BYTES);
+    for (idx, batch) in batches.iter().enumerate() {
+        let batch_note = if batches.len() > 1 {
+            format!(" (batch {} of {})", idx + 1, batches.len())
+        } else {
+            String::new()
+        };
+        turn.brief = format!(
+            "{ticket_prompt}\n## Commit under review: {commit}{batch_note}\n{manifest}\n\
+             ```diff\n{}```\n\nInclude `reviewed_files` with the exact repo-relative paths of \
+             every hand-written file you reviewed.\n",
+            batch.render_diff()
+        );
+        let Some((parsed, step_id)) = run_parsed_with_step::<DiffReviewReply>(ctx, turn).await?
+        else {
+            return Ok(None);
+        };
+        let turn_cov = ReviewCoverage::from_submission(
+            files_to_review.clone(),
+            generated_files.clone(),
+            &parsed.reviewed_files,
+        );
+        record_turn_coverage(ctx, &step_id, &turn_cov).await?;
+        covered.extend(turn_cov.reviewed_files);
+        summary = parsed.summary;
+        if !parsed.approved {
+            return Ok(Some((false, summary)));
+        }
+    }
+
+    let mut followups = 0usize;
+    loop {
+        let missing: Vec<String> = files_to_review
+            .iter()
+            .filter(|p| !covered.contains(*p))
+            .cloned()
+            .collect();
+        if missing.is_empty() || followups >= MAX_DIFF_COVERAGE_FOLLOWUPS {
+            if !missing.is_empty() {
+                approved = false;
+                summary = format!(
+                    "incomplete diff review: unreviewed hand-written file(s): {}",
+                    missing.join(", ")
+                );
+            }
+            return Ok(Some((approved, summary)));
+        }
+        followups += 1;
+        let follow_batches = packet.batches_for_paths(&missing, MAX_REVIEW_BATCH_BYTES);
+        for (idx, batch) in follow_batches.iter().enumerate() {
+            let batch_note = if follow_batches.len() > 1 {
+                format!(" (follow-up batch {} of {})", idx + 1, follow_batches.len())
+            } else {
+                " (follow-up for unreviewed files)".to_owned()
+            };
+            turn.brief = format!(
+                "{ticket_prompt}\n## Commit under review: {commit}{batch_note}\n{manifest}\n\
+                 Your previous sign-off missed these hand-written files: {}.\n\
+                 Review them below and list them in `reviewed_files`:\n\
+                 ```diff\n{}```\n",
+                missing.join(", "),
+                batch.render_diff()
+            );
+            let Some((parsed, step_id)) =
+                run_parsed_with_step::<DiffReviewReply>(ctx, turn).await?
+            else {
+                return Ok(None);
+            };
+            let turn_cov = ReviewCoverage::from_submission(
+                files_to_review.clone(),
+                generated_files.clone(),
+                &parsed.reviewed_files,
+            );
+            record_turn_coverage(ctx, &step_id, &turn_cov).await?;
+            covered.extend(turn_cov.reviewed_files);
+            summary = parsed.summary;
+            if !parsed.approved {
+                return Ok(Some((false, summary)));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,31 +1,42 @@
 //! `CouncilRunner`: blind judges on a `.git`-free export, the Stage-2 trace audit, and the
 //! bounded council fix round.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
-use swarm_core::council::{AuditVerdict, CouncilFinding, CouncilPlan, CouncilRound};
+use swarm_core::council::{
+    AuditVerdict, CouncilFinding, CouncilPlan, CouncilRound, JudgeFindingInput, ReviewCoverage,
+};
 use swarm_core::ids::{CommitSha, MemberName, TicketId, TreeOid};
 use swarm_core::paths::{verify_builder_paths, verify_protected_check_paths};
 use swarm_core::scheduler::{SchedulerAction, SchedulerEvent};
 use swarm_core::spec::SpecState;
 use swarm_core::types::{ModelFamily, RoleId, VerifierLens};
-use swarm_git::tree::{changed_files_between, hash_spec_files, unified_diff};
+use swarm_git::tree::{changed_files_between, hash_spec_files};
 use tokio::task::JoinSet;
 
-use crate::context::{RunCtx, clip, lock};
+use crate::context::{RunCtx, lock};
 use crate::council_brief::compose_blind_judge_brief;
 use crate::error::EngineError;
-use crate::flow_build::MAX_DIFF_BYTES;
 use crate::merge::{Landing, land, locked_spec_paths};
 use crate::prompts::{
-    AuditReply, BuildReply, JudgeReply, SUBMIT_AUDIT_VERDICTS, SUBMIT_BLIND_FINDINGS, SUBMIT_BUILD,
-    parse_reply, reply_contract,
+    AuditItem, AuditReply, BuildReply, JudgeReply, SUBMIT_AUDIT_VERDICTS, SUBMIT_BLIND_FINDINGS,
+    SUBMIT_BUILD, parse_reply, reply_contract,
+};
+use crate::review_input::{
+    MAX_REVIEW_BATCH_BYTES, ReviewPacket, record_turn_coverage, recorded_turn_duration,
+    run_parsed_with_step,
 };
 use crate::supervisor::TurnSpec;
 use crate::time::{scoped_name, short_uuid};
+use crate::turn_attempt::TurnTimeoutCap;
+
+/// Maximum bounded follow-up turns sent to a judge whose submission left hand-written files
+/// unreviewed (still bounded by the judge's configured time limit).
+const MAX_COVERAGE_FOLLOWUPS: usize = 2;
 
 /// `StartBlindCouncil`: every judge reviews the same export of `head` concurrently. Each
 /// judge's turn re-runs as `StartBlindCouncil` for that judge alone, so a judge that faults
@@ -43,13 +54,20 @@ pub(crate) async fn start(
         .workspaces
         .export_blind_tree(head.as_str(), &export_id)
         .await?;
-    let diff = unified_diff(ctx.repo_path(), ctx.base_sha.as_str(), head.as_str()).await?;
-    let brief = Arc::new(compose_blind_judge_brief(ctx, &diff));
+    let packet = Arc::new(
+        ReviewPacket::build(
+            ctx.repo_path(),
+            ctx.base_sha.as_str(),
+            head.as_str(),
+            &ctx.config.review.generated_patterns,
+        )
+        .await?,
+    );
     let mut set = JoinSet::new();
     for (judge, family) in judges {
-        let (ctx, brief, path) = (
+        let (ctx, packet, path) = (
             Arc::clone(ctx),
-            Arc::clone(&brief),
+            Arc::clone(&packet),
             export.path().to_path_buf(),
         );
         let step = SchedulerAction::StartBlindCouncil {
@@ -60,9 +78,9 @@ pub(crate) async fn start(
             code_tree_oid: tree.clone(),
         };
         let round_id = round_id.to_owned();
-        set.spawn(
-            async move { judge_turn(&ctx, &round_id, (judge, family), path, &brief, step).await },
-        );
+        set.spawn(async move {
+            judge_turn(&ctx, &round_id, (judge, family), path, &packet, step).await
+        });
     }
     let mut first_error = None;
     while let Some(joined) = set.join_next().await {
@@ -80,28 +98,114 @@ async fn judge_turn(
     round_id: &str,
     (judge, family): (MemberName, ModelFamily),
     export: PathBuf,
-    brief: &str,
+    packet: &ReviewPacket,
     step: SchedulerAction,
 ) -> Result<(), EngineError> {
     let mut turn = TurnSpec::new(judge.clone(), RoleId::Verifier, export, step);
     turn.lens = Some(VerifierLens::BlindJudge);
     turn.blinded = true;
     turn.want_family = Some(family.clone());
-    brief.clone_into(&mut turn.brief);
     turn.contract = reply_contract(
         SUBMIT_BLIND_FINDINGS,
-        r#"{"findings": [{"severity": "P1", "file_path": "src/x.rs", "summary": "..."}]}"#,
+        r#"{"findings": [{"severity": "P1", "file_path": "src/x.rs", "summary": "..."}], "reviewed_files": ["src/x.rs"]}"#,
     );
-    let Some(parsed) = ctx.run_turn_parsed::<JudgeReply>(&turn).await? else {
-        return Ok(());
-    };
+    let budget = ctx.turn_timeout_for(Some(VerifierLens::BlindJudge));
+    let mut spent = Duration::ZERO;
+    let files_to_review = packet.review_paths();
+    let generated_files = packet.generated_paths();
+    let mut covered: BTreeSet<String> = BTreeSet::new();
+    let mut findings: Vec<JudgeFindingInput> = Vec::new();
+
+    let batches = packet.batches(MAX_REVIEW_BATCH_BYTES);
+    for (idx, batch) in batches.iter().enumerate() {
+        let remaining = budget.saturating_sub(spent);
+        if idx > 0 && remaining.is_zero() {
+            break;
+        }
+        let _cap = TurnTimeoutCap::new(ctx.run_id.clone(), judge.clone(), remaining);
+        turn.brief = compose_blind_judge_brief(ctx, packet, batch, idx + 1, batches.len(), None);
+        let Some((parsed, step_id)) = run_parsed_with_step::<JudgeReply>(ctx, &turn).await? else {
+            return Ok(());
+        };
+        let turn_cov = ReviewCoverage::from_submission(
+            files_to_review.clone(),
+            generated_files.clone(),
+            &parsed.reviewed_files,
+        );
+        record_turn_coverage(ctx, &step_id, &turn_cov).await?;
+        spent = spent.saturating_add(recorded_turn_duration(ctx, &step_id).await);
+        covered.extend(turn_cov.reviewed_files);
+        push_unique_findings(&mut findings, parsed.findings);
+    }
+
+    let mut followups = 0usize;
+    loop {
+        let missing = unreviewed_from(&files_to_review, &covered);
+        if missing.is_empty() || followups >= MAX_COVERAGE_FOLLOWUPS {
+            break;
+        }
+        let remaining = budget.saturating_sub(spent);
+        if remaining.is_zero() {
+            break;
+        }
+        followups += 1;
+        let follow_batches = packet.batches_for_paths(&missing, MAX_REVIEW_BATCH_BYTES);
+        for (idx, batch) in follow_batches.iter().enumerate() {
+            let remaining = budget.saturating_sub(spent);
+            if remaining.is_zero() {
+                break;
+            }
+            let _cap = TurnTimeoutCap::new(ctx.run_id.clone(), judge.clone(), remaining);
+            turn.brief = compose_blind_judge_brief(
+                ctx,
+                packet,
+                batch,
+                idx + 1,
+                follow_batches.len(),
+                Some(&missing),
+            );
+            let Some((parsed, step_id)) = run_parsed_with_step::<JudgeReply>(ctx, &turn).await?
+            else {
+                return Ok(());
+            };
+            let turn_cov = ReviewCoverage::from_submission(
+                files_to_review.clone(),
+                generated_files.clone(),
+                &parsed.reviewed_files,
+            );
+            record_turn_coverage(ctx, &step_id, &turn_cov).await?;
+            spent = spent.saturating_add(recorded_turn_duration(ctx, &step_id).await);
+            covered.extend(turn_cov.reviewed_files);
+            push_unique_findings(&mut findings, parsed.findings);
+        }
+    }
+
+    let claimed: Vec<String> = covered.into_iter().collect();
+    let coverage = ReviewCoverage::from_submission(files_to_review, generated_files, &claimed);
     ctx.send(SchedulerEvent::CouncilJudgeSubmitted {
         round_id: round_id.to_owned(),
         judge,
         judge_family: family,
-        findings: parsed.findings,
+        findings,
+        coverage: Some(coverage),
     });
     Ok(())
+}
+
+fn unreviewed_from(files_to_review: &[String], covered: &BTreeSet<String>) -> Vec<String> {
+    files_to_review
+        .iter()
+        .filter(|p| !covered.contains(*p))
+        .cloned()
+        .collect()
+}
+
+fn push_unique_findings(out: &mut Vec<JudgeFindingInput>, incoming: Vec<JudgeFindingInput>) {
+    for f in incoming {
+        if !out.contains(&f) {
+            out.push(f);
+        }
+    }
 }
 
 fn active_round(ctx: &RunCtx, round_id: &str) -> Option<CouncilRound> {
@@ -135,27 +239,17 @@ pub(crate) async fn audit(
         .iter()
         .filter(|f| finding_ids.contains(&f.id))
         .collect();
-    let changed = changed_files_between(
+    let mut packet = ReviewPacket::build(
         ctx.repo_path(),
         ctx.base_sha.as_str(),
         round.head_sha.as_str(),
+        &ctx.config.review.generated_patterns,
     )
     .await?;
-    let diff = unified_diff(
-        ctx.repo_path(),
-        ctx.base_sha.as_str(),
-        round.head_sha.as_str(),
-    )
-    .await?;
-    let changed_list = if changed.is_empty() {
-        "- (none)".to_owned()
-    } else {
-        changed
-            .iter()
-            .map(|p| format!("- `{p}`"))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
+    let finding_paths: Vec<String> = findings.iter().map(|f| f.file_path.clone()).collect();
+    packet.prioritize_paths(&finding_paths);
+    let manifest = packet.format_manifest();
+    let batches = packet.batches(MAX_REVIEW_BATCH_BYTES);
     let auditor = MemberName::parse(&scoped_name("audit", round_id))?;
     let worktree = ctx.workspaces.run_root_path().to_path_buf();
     let step = SchedulerAction::StartTraceAudit {
@@ -164,29 +258,43 @@ pub(crate) async fn audit(
     };
     let mut turn = TurnSpec::new(auditor.clone(), RoleId::Verifier, worktree, step);
     turn.lens = Some(VerifierLens::TraceAudit);
-    turn.brief = format!(
-        "Run goal:\n{}\n\nBase..HEAD range: {}..{}\n\nChanged files ({}..{}):\n{}\n\nUnified diff ({}..{}):\n```diff\n{}\n```\n\nBlind council findings to trace on the run-root head {}:\n{}",
-        ctx.goal.trim(),
-        ctx.base_sha,
-        round.head_sha,
-        ctx.base_sha,
-        round.head_sha,
-        changed_list,
-        ctx.base_sha,
-        round.head_sha,
-        clip(&diff, MAX_DIFF_BYTES),
-        round.head_sha,
-        describe(&findings)
-    );
     turn.contract = reply_contract(
         SUBMIT_AUDIT_VERDICTS,
         r#"{"verdicts": [{"finding_id": 1, "verdict": "confirmed", "note": "..."}]}"#,
     );
-    let Some(parsed) = ctx.run_turn_parsed::<AuditReply>(&turn).await? else {
-        return Ok(());
-    };
+    let mut verdicts: BTreeMap<u64, AuditItem> = BTreeMap::new();
+    for (idx, batch) in batches.iter().enumerate() {
+        let batch_note = if batches.len() > 1 {
+            format!(" (batch {} of {})", idx + 1, batches.len())
+        } else {
+            String::new()
+        };
+        turn.brief = format!(
+            "Run goal:\n{}\n\nBase..HEAD range: {}..{}\n\n{}\nUnified diff ({}..{}){}:\n\
+             ```diff\n{}```\n\nBlind council findings to trace on the run-root head {}:\n{}",
+            ctx.goal.trim(),
+            ctx.base_sha,
+            round.head_sha,
+            manifest,
+            ctx.base_sha,
+            round.head_sha,
+            batch_note,
+            batch.render_diff(),
+            round.head_sha,
+            describe(&findings)
+        );
+        let Some(parsed) = ctx.run_turn_parsed::<AuditReply>(&turn).await? else {
+            return Ok(());
+        };
+        for item in parsed.verdicts {
+            verdicts.insert(item.finding_id, item);
+        }
+        if finding_ids.iter().all(|id| verdicts.contains_key(id)) {
+            break;
+        }
+    }
     for id in finding_ids {
-        let item = parsed.verdicts.iter().find(|v| v.finding_id == *id);
+        let item = verdicts.get(id);
         ctx.send(SchedulerEvent::CouncilAuditSubmitted {
             round_id: round_id.to_owned(),
             finding_id: *id,

@@ -147,6 +147,8 @@ async fn turn_usage_round_trips_in_order() -> TestResult {
                 duration_ms: 1234,
             },
             outcome: TurnStatus::Completed,
+            error_message: None,
+            review_coverage: None,
             created_at_utc: "t1".to_owned(),
         },
         TurnUsageRow {
@@ -154,6 +156,8 @@ async fn turn_usage_round_trips_in_order() -> TestResult {
             member: member("scout")?,
             role: None,
             final_text: String::new(),
+            error_message: None,
+            review_coverage: None,
             ticket_id: None,
             provider: "openai".to_owned(),
             model: "codex".to_owned(),

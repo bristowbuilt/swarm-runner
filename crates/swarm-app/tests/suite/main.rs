@@ -5,5 +5,6 @@ mod failure_routing;
 mod http_api;
 mod http_auth;
 mod hub_mcp;
+mod review_and_fault_drills;
 mod service_desktop;
 mod step_records;

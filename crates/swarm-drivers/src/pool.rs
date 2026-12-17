@@ -19,11 +19,10 @@ use tokio::sync::{Mutex, watch};
 use tokio::time::Instant;
 
 use crate::BoxFuture;
+use crate::activity::{ActiveTurns, Activity};
 use crate::error::DriverError;
 use crate::recovery::{FailureClass, classify_error};
-use crate::stream::{
-    Activity, LineReader, Spawned, StderrTail, TurnAccumulator, cancelled, spawn_agent,
-};
+use crate::stream::{LineReader, Spawned, StderrTail, TurnAccumulator, cancelled, spawn_agent};
 
 /// Identity of a reusable worker: a turn may reuse a process only when all of these match.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -99,6 +98,11 @@ impl WorkerIo {
     /// The last lines the worker wrote to stderr.
     pub fn stderr_tail(&self) -> String {
         self.stderr.snapshot()
+    }
+
+    /// Updates how many tool calls are currently executing on this worker.
+    pub(crate) fn set_tools_in_flight(&self, count: usize) {
+        self.activity.set_tools_in_flight(count);
     }
 }
 
@@ -177,6 +181,7 @@ pub struct StdioRpcPool<P: WireProtocol> {
     protocol: P,
     max_workers: usize,
     idle: Mutex<HashMap<PoolKey, Worker<P::Session>>>,
+    active: ActiveTurns,
 }
 
 impl<P: WireProtocol> fmt::Debug for StdioRpcPool<P> {
@@ -194,7 +199,13 @@ impl<P: WireProtocol> StdioRpcPool<P> {
             protocol,
             max_workers: max_workers.max(1),
             idle: Mutex::new(HashMap::new()),
+            active: ActiveTurns::default(),
         }
+    }
+
+    pub(crate) fn with_active_turns(mut self, active: ActiveTurns) -> Self {
+        self.active = active;
+        self
     }
 
     /// Idle (parked) workers right now.
@@ -235,6 +246,9 @@ impl<P: WireProtocol> StdioRpcPool<P> {
             // early return drops the child, which kills its process tree.
             let (child, profile, mut io) = self.spawn(req)?;
             let activity = io.activity.clone();
+            let _hs_guard =
+                self.active
+                    .register(req.run_id.clone(), req.member.clone(), activity.clone());
             let session = tokio::select! {
                 session = self.protocol.initialize(&mut io, req) => session?,
                 () = tokio::time::sleep_until(deadline) => {
@@ -257,7 +271,10 @@ impl<P: WireProtocol> StdioRpcPool<P> {
         };
         let mut acc = TurnAccumulator::resuming(req.session_id.as_deref());
         let activity = worker.io.activity.clone();
-        activity.touch();
+        activity.reset_turn();
+        let _active_guard =
+            self.active
+                .register(req.run_id.clone(), req.member.clone(), activity.clone());
         let result = tokio::select! {
             out = self.protocol.run_turn(&mut worker.io, &mut worker.session, req, &mut acc) => Ok(out),
             () = tokio::time::sleep_until(deadline) => Err(TurnStatus::TimedOut),

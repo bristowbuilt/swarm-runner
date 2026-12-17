@@ -218,6 +218,7 @@ pub(crate) fn council(round_id: &str, fix_round: u32) -> Res<CouncilRound> {
         submitted_judges: BTreeSet::from([member("judge-a")?, member("judge-b")?]),
         degraded_single_family: false,
         status: CouncilStatus::Fixing,
+        judge_coverage: std::collections::BTreeMap::new(),
         findings: vec![
             finding(
                 3,

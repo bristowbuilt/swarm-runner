@@ -190,6 +190,8 @@ pub(crate) struct DiffReviewReply {
     pub approved: bool,
     #[serde(default)]
     pub summary: String,
+    #[serde(default)]
+    pub reviewed_files: Vec<String>,
 }
 
 /// `submit_blind_findings`. `findings` is required: prose that happens to contain `{}` must
@@ -197,6 +199,8 @@ pub(crate) struct DiffReviewReply {
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct JudgeReply {
     pub findings: Vec<JudgeFindingInput>,
+    #[serde(default)]
+    pub reviewed_files: Vec<String>,
 }
 
 /// One `submit_audit_verdicts` entry.

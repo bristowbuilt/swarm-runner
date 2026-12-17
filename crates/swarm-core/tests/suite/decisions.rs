@@ -155,6 +155,7 @@ fn populated_snapshot_and_events_round_trip_through_json() -> R {
             judge: member("judge-1-1")?,
             judge_family: ModelFamily::Other("mistral".to_owned()),
             findings: vec![finding(FindingSeverity::P0, "src/a.rs")],
+            coverage: None,
         },
         SchedulerEvent::DecisionResolved {
             card_id: snap.decisions[0].id.clone(),

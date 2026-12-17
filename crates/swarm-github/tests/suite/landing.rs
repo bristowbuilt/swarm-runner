@@ -63,6 +63,8 @@ fn body_reports_spend_badge_and_waived_gates() {
         cost_usd: Some(1.234),
         degraded_single_family: false,
         waived_gates: Vec::new(),
+        council_coverage: Vec::new(),
+        generated_files: Vec::new(),
     };
     let plain = render_pr_body(&summary);
     assert!(plain.contains("**Goal:** Ship it"));

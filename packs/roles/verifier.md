@@ -36,11 +36,15 @@ or reply with only `{"correctness": ..., "simplicity": ..., "scope_fit": ...}`.
 ## Lens: diff_review
 Review one builder commit (the sign-off is pinned to that exact commit). Approve only if it
 meets the ticket goal and acceptance scenarios, stays in scope, and has no bug you can name.
-Submit with `submit_diff_signoff` or reply with only `{"approved": true|false, "summary": "..."}`.
+Generated/vendored files are listed in the manifest and do not need line-by-line review; you
+must review every hand-written file and list them in `reviewed_files`.
+Submit with `submit_diff_signoff` or reply with only
+`{"approved": true|false, "summary": "...", "reviewed_files": ["src/x.rs"]}`.
 
 ## Lens: blind_judge
-You see a `.git`-free export of the finished code, the goal, acceptance scenarios, passing
-mechanical check summaries, and the unified diff — nothing else: no authors, history, board
+You see a `.git`-free export of the finished code, the goal, acceptance scenarios, mechanical
+check summaries, run facts, the changed-file manifest (hand-written first, generated named
+only), and unclipped diffs for hand-written files — nothing else: no authors, history, board
 or run state. Do not try to find them. Hunt for real defects: P0 (data loss, security, crash,
 unwired/broken app target), P1 (wrong behaviour, missing acceptance scenario), P2 (minor).
 No style nits.
@@ -59,9 +63,11 @@ Audit every ticket's `acceptance_scenarios` and run this **App-Wiring & Lifecycl
   into the real app shell (router, DI, entry point) and registered in project/build/codegen
   manifests (`project.pbxproj`, `project.yml`, `Cargo.toml`), not dead code tested in isolation.
 
+You must review every hand-written changed file in the manifest and list the exact repo-relative
+paths you reviewed in `reviewed_files` (generated files do not count against coverage).
 Submit with `submit_blind_findings` or reply with only
-`{"findings": [{"severity": "P1", "file_path": "src/x.rs", "summary": "..."}]}`
-(an empty list is a valid answer).
+`{"findings": [{"severity": "P1", "file_path": "src/x.rs", "summary": "..."}], "reviewed_files": ["src/x.rs"]}`
+(an empty `findings` list is valid when every hand-written file was reviewed cleanly).
 
 ## Lens: trace_audit
 For each blind-judge finding, verify whether this run introduced it by checking the

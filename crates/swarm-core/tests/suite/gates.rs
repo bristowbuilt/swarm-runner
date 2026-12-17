@@ -75,7 +75,7 @@ impl Fixture {
             false,
         )?;
         for (name, family) in &judges {
-            council.record_judge_submission(name, family, vec![])?;
+            council.record_judge_submission(name, family, vec![], None)?;
         }
         Ok(Self {
             run_id: RunId::parse("run-1")?,

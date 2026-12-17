@@ -8,8 +8,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod accumulator;
 pub mod acp;
 pub mod acp_wire;
+pub mod activity;
 pub mod claude_cli;
 pub mod codex_cli;
 pub mod concurrency;
@@ -26,10 +28,11 @@ pub mod stream;
 
 use std::time::Duration;
 
-use swarm_core::ids::RunId;
+use swarm_core::ids::{MemberName, RunId};
 use swarm_core::ports::{TurnOutcome, TurnRequest};
 use tokio::sync::watch;
 
+pub use activity::Activity;
 pub use concurrency::{TurnLimiter, TurnPermit};
 pub use error::DriverError;
 pub use executor::LiveDriverExecutor;
@@ -53,6 +56,10 @@ pub trait DriverExecutor: Send + Sync {
         timeout: Duration,
         cancel: watch::Receiver<bool>,
     ) -> BoxFuture<'a, Result<TurnOutcome, DriverError>>;
+
+    /// Records external activity (such as a Hub MCP call) for the running turn of
+    /// `(run_id, member)` so its inactivity watchdog resets.
+    fn touch_activity(&self, _run_id: &RunId, _member: &MemberName) {}
 
     /// Closes whatever the executor keeps warm for `run_id` (called when a run loop exits).
     fn release_run<'a>(&'a self, _run_id: &'a RunId) -> BoxFuture<'a, ()> {

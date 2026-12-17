@@ -75,6 +75,13 @@ pub struct ChecksConfigLayer {
     pub full: Vec<Vec<String>>,
 }
 
+/// `[review]` table of a config layer: extra glob patterns for generated/vendored files.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReviewConfigLayer {
+    pub generated_patterns: Vec<String>,
+}
+
 /// `[models]` table of a config layer: a default plus per-role overrides.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -96,6 +103,7 @@ pub struct ConfigLayer {
     pub ratchet: RatchetConfigLayer,
     pub planning: PlanningConfigLayer,
     pub checks: ChecksConfigLayer,
+    pub review: ReviewConfigLayer,
     pub models: ModelsConfigLayer,
 }
 
@@ -129,6 +137,12 @@ pub struct ChecksConfig {
     pub full: Vec<Vec<String>>,
 }
 
+/// Resolved review input settings (`[review]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewConfig {
+    pub generated_patterns: Vec<String>,
+}
+
 const fn default_verify_sandbox_mode() -> SandboxMode {
     SandboxMode::Off
 }
@@ -147,6 +161,8 @@ pub struct EffectiveConfig {
     pub planning: PlanningConfig,
     #[serde(default)]
     pub checks: ChecksConfig,
+    #[serde(default)]
+    pub review: ReviewConfig,
     pub extra_writable_caches: Vec<String>,
     pub default_model: Option<RoleModelOverride>,
     pub role_models: BTreeMap<RoleId, RoleModelOverride>,
@@ -166,6 +182,7 @@ impl Default for EffectiveConfig {
             ratchet: RatchetConfig::default(),
             planning: PlanningConfig::default(),
             checks: ChecksConfig::default(),
+            review: ReviewConfig::default(),
             extra_writable_caches: Vec::new(),
             default_model: None,
             role_models: BTreeMap::new(),
@@ -233,6 +250,16 @@ fn validate_layer(layer: &ConfigLayer) -> Result<(), CoreError> {
                 "{field} entries must be non-empty argv arrays with non-blank argv[0]"
             )));
         }
+    }
+    if layer
+        .review
+        .generated_patterns
+        .iter()
+        .any(|p| p.trim().is_empty())
+    {
+        return Err(CoreError::InvalidConfig(
+            "review.generated_patterns entries must not be blank".to_owned(),
+        ));
     }
     if layer
         .budget
@@ -437,6 +464,10 @@ fn apply_layer(target: &mut EffectiveConfig, layer: &ConfigLayer) {
     }
     union_argv_into(&mut target.checks.fast, &layer.checks.fast);
     union_argv_into(&mut target.checks.full, &layer.checks.full);
+    union_into(
+        &mut target.review.generated_patterns,
+        Some(&layer.review.generated_patterns),
+    );
     if let Some(default_model) = &layer.models.default {
         target.default_model = Some(default_model.clone());
     }
