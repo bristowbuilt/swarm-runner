@@ -1,0 +1,11 @@
+[project]
+name = "s1-live-smoke-multilang"
+rigour = "standard"
+
+[planning]
+integration_paths = ["ios/App/**", "ios/*.xcodeproj/**"]
+notes = "Split Rust and Swift feature work across parallel builders when possible, and reserve ios/App/** + ios/*.xcodeproj/** updates for the final integration seam ticket."
+
+[checks]
+fast = [["python3", "-B", "scripts/verify_contract.py", "--base", "{base_sha}"]]
+full = [["python3", "-B", "scripts/verify_contract.py", "--base", "{base_sha}"]]

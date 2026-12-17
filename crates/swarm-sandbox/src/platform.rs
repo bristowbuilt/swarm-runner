@@ -44,11 +44,15 @@ pub fn login_shell_path() -> String {
 
 #[cfg(not(windows))]
 fn compute_path() -> String {
-    let home = user_home_dir().map(|h| h.to_string_lossy().into_owned());
+    let home_path = user_home_dir();
+    let home = home_path.as_ref().map(|h| h.to_string_lossy().into_owned());
     let mut extras: Vec<String> = home
         .iter()
         .flat_map(|h| [".bun/bin", ".cargo/bin", ".local/bin"].map(|r| format!("{h}/{r}")))
         .collect();
+    if let Some(home_dir) = &home_path {
+        extras.extend(rustup_toolchain_bins(home_dir));
+    }
     extras.extend(
         [
             "/opt/homebrew/bin",
@@ -86,6 +90,28 @@ fn compute_path() -> String {
         var("APPDATA").as_deref(),
         pf.as_deref(),
     )
+}
+
+#[cfg(not(windows))]
+fn rustup_toolchain_bins(home: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(home.join(".rustup").join("toolchains")) else {
+        return Vec::new();
+    };
+    let mut bins: Vec<(bool, String)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let bin = e.path().join("bin");
+            bin.is_dir().then(|| {
+                (
+                    !name.starts_with("stable"),
+                    bin.to_string_lossy().into_owned(),
+                )
+            })
+        })
+        .collect();
+    bins.sort();
+    bins.into_iter().map(|(_, p)| p).collect()
 }
 
 #[cfg(not(windows))]

@@ -61,6 +61,12 @@ fn markers_select_jigs() {
     // Python helper scripts in a Rust repo do not add the Python jig.
     let rust = ["Cargo.toml", "scripts/check_v2_limits.py"].map(str::to_owned);
     assert_eq!(detect_jigs(&rust), ["rust"]);
+    // Multi-language repo with SwiftPM / XcodeGen nested under `ios/`.
+    let multilang_pkg = ["Cargo.toml", "ios/Package.swift"].map(str::to_owned);
+    assert_eq!(detect_jigs(&multilang_pkg), ["rust", "swift"]);
+    let multilang_xcode =
+        ["Cargo.toml", "ios/SmokeApp.xcodeproj/project.pbxproj"].map(str::to_owned);
+    assert_eq!(detect_jigs(&multilang_xcode), ["rust", "swift"]);
 }
 
 #[tokio::test]

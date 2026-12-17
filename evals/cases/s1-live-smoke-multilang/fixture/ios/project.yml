@@ -1,0 +1,19 @@
+name: SmokeApp
+options:
+  bundleIdPrefix: com.example.smoke
+  generateEmptyDirectories: false
+packages:
+  SmokeKit:
+    path: .
+targets:
+  SmokeApp:
+    type: framework
+    platform: macOS
+    deploymentTarget: "13.0"
+    sources:
+      - path: App
+    settings:
+      GENERATE_INFOPLIST_FILE: YES
+    dependencies:
+      - package: SmokeKit
+        product: SmokeKit

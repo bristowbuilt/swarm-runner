@@ -1,0 +1,7 @@
+[package]
+name = "smoke_core"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-language status formatting core for multi-language live smoke verification."
+
+[dependencies]
