@@ -46,6 +46,9 @@ pub struct BudgetConfigLayer {
     pub max_concurrent_agent_turns: Option<usize>,
     pub max_concurrent_build_jobs: Option<usize>,
     pub max_council_fix_rounds: Option<u32>,
+    pub turn_timeout_minutes: Option<u32>,
+    pub judge_turn_timeout_minutes: Option<u32>,
+    pub turn_inactivity_minutes: Option<u32>,
 }
 
 /// `[ratchet]` table of a config layer.
@@ -193,12 +196,14 @@ pub fn merge_config_layers(
     validate_cost_cap(resolved.budget.max_cost_usd)?;
     let budget = &resolved.budget;
     if budget.max_turns_per_worker == 0
+        || budget.turn_timeout_minutes == Some(0)
+        || budget.judge_turn_timeout_minutes == Some(0)
         || budget.max_concurrent_agent_turns == 0
         || budget.max_concurrent_build_jobs == 0
         || resolved.ratchet.max_file_lines == 0
     {
         return Err(CoreError::InvalidConfig(
-            "max_turns_per_worker, max_concurrent_agent_turns, max_concurrent_build_jobs, and max_file_lines must be > 0"
+            "max_turns_per_worker, turn_timeout_minutes, judge_turn_timeout_minutes, max_concurrent_agent_turns, max_concurrent_build_jobs, and max_file_lines must be > 0"
                 .to_owned(),
         ));
     }
@@ -260,6 +265,15 @@ fn reject_untrusted_repo_settings(repo: &ConfigLayer) -> Result<(), CoreError> {
     }
     if repo.budget.max_council_fix_rounds.is_some() {
         return reject("budget.max_council_fix_rounds");
+    }
+    if repo.budget.turn_timeout_minutes.is_some() {
+        return reject("budget.turn_timeout_minutes");
+    }
+    if repo.budget.judge_turn_timeout_minutes.is_some() {
+        return reject("budget.judge_turn_timeout_minutes");
+    }
+    if repo.budget.turn_inactivity_minutes.is_some() {
+        return reject("budget.turn_inactivity_minutes");
     }
     if repo.models.auto_failover.is_some() {
         return reject("models.auto_failover");
@@ -376,6 +390,24 @@ fn apply_layer(target: &mut EffectiveConfig, layer: &ConfigLayer) {
     }
     if let Some(fix_rounds) = budget.max_council_fix_rounds {
         target.budget.max_council_fix_rounds = Some(fix_rounds);
+    }
+    for (from, to) in [
+        (
+            budget.turn_timeout_minutes,
+            &mut target.budget.turn_timeout_minutes,
+        ),
+        (
+            budget.judge_turn_timeout_minutes,
+            &mut target.budget.judge_turn_timeout_minutes,
+        ),
+        (
+            budget.turn_inactivity_minutes,
+            &mut target.budget.turn_inactivity_minutes,
+        ),
+    ] {
+        if from.is_some() {
+            *to = from;
+        }
     }
     union_into(
         &mut target.ratchet.exclude_dirs,

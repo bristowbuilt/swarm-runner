@@ -39,11 +39,11 @@ impl RunCtx {
             Err(err) => return Err(DriverError::SpawnFailed(err.to_string())),
         };
         self.mcp.begin_turn(&spec.member);
-        let opts = &self.shared.opts;
+        let (opts, budget) = (&self.shared.opts, &self.config.budget);
         let timeout = if spec.lens == Some(VerifierLens::BlindJudge) {
-            opts.judge_turn_timeout
+            minutes(budget.judge_turn_timeout_minutes).unwrap_or(opts.judge_turn_timeout)
         } else {
-            opts.turn_timeout
+            minutes(budget.turn_timeout_minutes).unwrap_or(opts.turn_timeout)
         };
         // The turn's own stop switch: the run's cancellation or the backstop flips it.
         let (stop, stopped) = watch::channel(false);
@@ -230,4 +230,9 @@ impl RunCtx {
         let acted_on = verdict.await.unwrap_or(false);
         Ok(acted_on.then(|| format!("turn-{row_id}")))
     }
+}
+
+/// An owner `[budget]` limit in minutes, if set.
+pub(crate) fn minutes(limit: Option<u32>) -> Option<Duration> {
+    limit.map(|m| Duration::from_secs(u64::from(m) * 60))
 }

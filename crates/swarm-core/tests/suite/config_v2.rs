@@ -167,3 +167,35 @@ fn automatic_failover_is_off_by_default_and_owner_only() -> R {
     );
     Ok(())
 }
+
+#[test]
+fn turn_time_limits_are_owner_only_and_never_zero() -> R {
+    let base = EffectiveConfig::default();
+    let owner: ConfigLayer = toml::from_str(
+        "[budget]\nturn_timeout_minutes = 90\njudge_turn_timeout_minutes = 45\n\
+         turn_inactivity_minutes = 0\n",
+    )?;
+    let merged = merge_config_layers(&base, &owner, &ConfigLayer::default())?;
+    assert_eq!(merged.budget.turn_timeout_minutes, Some(90));
+    assert_eq!(merged.budget.judge_turn_timeout_minutes, Some(45));
+    assert_eq!(
+        merged.budget.turn_inactivity_minutes,
+        Some(0),
+        "0 turns it off"
+    );
+    for key in [
+        "turn_timeout_minutes = 1",
+        "judge_turn_timeout_minutes = 1",
+        "turn_inactivity_minutes = 1",
+    ] {
+        let repo: ConfigLayer = toml::from_str(&format!("[budget]\n{key}\n"))?;
+        let err = merge_config_layers(&base, &ConfigLayer::default(), &repo);
+        assert!(
+            matches!(err, Err(CoreError::InvalidConfig(_))),
+            "a repo must not set {key}: {err:?}"
+        );
+    }
+    let zero: ConfigLayer = toml::from_str("[budget]\nturn_timeout_minutes = 0\n")?;
+    assert!(merge_config_layers(&base, &zero, &ConfigLayer::default()).is_err());
+    Ok(())
+}

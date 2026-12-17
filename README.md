@@ -110,6 +110,7 @@ swarm-runner check --repo . --mode full --verify-sandbox off
 swarm-runner status                                # all runs; --run <id> for one run's snapshot
 swarm-runner decisions list --run <id>
 swarm-runner decisions approve <run> <card> [--choice ..] [--note ..] [--max-cost-usd N] [--max-turns N]
+swarm-runner steps <run> [<step>]                  # every step record, or one (proof-N, turn-N) in full
 swarm-runner apply <run>                           # put the finished run onto its base branch
 ```
 
@@ -142,6 +143,7 @@ The UI also asks for the token if the cookie is missing.
 | `steer <run> [--channel all] <message>` | Posts an owner message to the run's board. |
 | `ticket retry\|cancel <run> <ticket>` | Retries or cancels one ticket. |
 | `decisions list\|approve\|reject` | Resolves decision cards. |
+| `steps <run> [<step>]` | Lists a run's step records (check runs `proof-N`, agent turns `turn-N`) without their text, or shows one in full with its output or final text. A decision card names the step it is about. |
 | `hub [--port 7742]` | Serves the Hub on `127.0.0.1` and prints the `/auth?token=` sign-in link. Set `SWARM_UI_DIST_DIR` to serve a built `ui/dist` instead of the embedded UI. |
 | `hub-mcp` | Serves the Hub as MCP tools on stdio, for an agent to drive. |
 | `mcp-bridge` | Internal. The stdio MCP bridge that agent CLIs launch during a run. |
@@ -198,7 +200,7 @@ model = "claude-sonnet-4-5"
 | `[planning]` | `integration_paths` (glob list injected into `@coordinator` kickoff and `plan_review` as guidance for reserving paths to the final integration seam ticket, not a hard path fence) and `notes` (injected alongside it into `@coordinator` kickoff and `plan_review`). |
 | `[checks]` | `fast` and `full` argv arrays (`Vec<Vec<String>>`), spawned directly without a shell after language jigs. Exact `"{base_sha}"` tokens are replaced with the run's base commit SHA. |
 | `[sandbox]` | `mode` for agent turns (default `"enforced"`) and `verify` for mechanical checks (default `"off"`). `extra_writable_caches` is owner-only (`~/.swarm-runner/config.toml`). |
-| `[budget]` | `max_cost_usd`, `max_turns_per_worker`, `max_concurrent_agent_turns`, `max_concurrent_build_jobs`, plus owner-only `max_council_fix_rounds` (`<= 10`; defaults to `3` at `standard`/`formal`). |
+| `[budget]` | `max_cost_usd`, `max_turns_per_worker`, `max_concurrent_agent_turns`, `max_concurrent_build_jobs`, plus owner-only `max_council_fix_rounds` (`<= 10`; defaults to `3` at `standard`/`formal`) and owner-only turn limits in minutes: `turn_timeout_minutes` (default 45), `judge_turn_timeout_minutes` (default 15) and `turn_inactivity_minutes` (default 15, `0` turns it off). Only agent output counts as activity, so raise the inactivity limit for agents that work quietly for long. A turn the machine or provider broke does not count against `max_turns_per_worker`. |
 | `[ratchet]` | `exclude_dirs` (unioned across layers) and `max_file_lines` (default `500`). |
 | `[models]` | `default` and `roles.<coordinator\|spec_author\|builder\|verifier>` (`driver`, `provider`, `model`; custom `command` argv is owner-only). `auto_failover = true` (owner-only, default off) lets a member move to another configured model when its model hits quota or cannot start; off, the run pauses on a card. |
 
@@ -214,7 +216,7 @@ executed in the worktree are audited by the Blind Council.
 - **The repo config can only tighten.** `.swarm.toml` ships with the code under review, so
   it is untrusted. It cannot set `sandbox.mode = "off"`, weaken an owner's
   `sandbox.verify = "enforced"` to `"off"`, add `sandbox.extra_writable_caches`, set
-  `budget.max_council_fix_rounds`, set `models.*.command` argv or `models.auto_failover`, lower `project.rigour`, or
+  `budget.max_council_fix_rounds` or a turn time limit, set `models.*.command` argv or `models.auto_failover`, lower `project.rigour`, or
   raise any budget or ratchet cap above defaults + `~/.swarm-runner/config.toml`. Unknown
   fields are rejected (`deny_unknown_fields`).
 - **`swarm-core` is pure.** The domain model, scheduler, gates and council state machine

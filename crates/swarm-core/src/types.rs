@@ -242,6 +242,16 @@ pub struct BudgetConfig {
     /// `Rigour::max_council_fix_rounds()`.
     #[serde(default)]
     pub max_council_fix_rounds: Option<u32>,
+    /// Owner only: time limit per agent turn, in minutes (`None`: the Hub default).
+    #[serde(default)]
+    pub turn_timeout_minutes: Option<u32>,
+    /// Owner only: time limit per blind-judge turn, in minutes (`None`: the Hub default).
+    #[serde(default)]
+    pub judge_turn_timeout_minutes: Option<u32>,
+    /// Owner only: minutes a turn may go silent before it is stopped; `0` turns the
+    /// inactivity limit off (`None`: the Hub default).
+    #[serde(default)]
+    pub turn_inactivity_minutes: Option<u32>,
 }
 
 impl Default for BudgetConfig {
@@ -252,6 +262,9 @@ impl Default for BudgetConfig {
             max_concurrent_agent_turns: 8,
             max_concurrent_build_jobs: 4,
             max_council_fix_rounds: None,
+            turn_timeout_minutes: None,
+            judge_turn_timeout_minutes: None,
+            turn_inactivity_minutes: None,
         }
     }
 }

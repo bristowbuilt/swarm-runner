@@ -258,6 +258,9 @@ pub(crate) fn populated_snapshot() -> Res<RunSnapshot> {
             max_concurrent_agent_turns: 3,
             max_concurrent_build_jobs: 2,
             max_council_fix_rounds: Some(3),
+            turn_timeout_minutes: Some(90),
+            judge_turn_timeout_minutes: None,
+            turn_inactivity_minutes: Some(0),
         },
     )?;
     snap.state = RunState::Paused;

@@ -32,6 +32,7 @@ use crate::error::EngineError;
 use crate::model_router::{ModelChoice, RouteRequest, route};
 use crate::prompts::{PromptInput, compose_prompt, parse_reply};
 use crate::time::short_uuid;
+use crate::turn_attempt::minutes;
 
 /// Board messages (per channel) included in a non-blind prompt.
 const STEERING_TAIL: usize = 5;
@@ -266,7 +267,8 @@ impl RunCtx {
             session_id: record.session_id.clone(),
             prior_session_cost_micros,
             sandbox: self.turn_sandbox(spec).await?,
-            inactivity_timeout: Some(self.shared.opts.turn_inactivity_timeout)
+            inactivity_timeout: minutes(self.config.budget.turn_inactivity_minutes)
+                .or(Some(self.shared.opts.turn_inactivity_timeout))
                 .filter(|limit| !limit.is_zero()),
         })
     }
