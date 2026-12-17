@@ -32,6 +32,8 @@ pub struct TurnAccumulator {
     pub error: Option<String>,
     /// The provider flagged quota or usage-limit exhaustion explicitly.
     pub quota: bool,
+    /// A terminal error event (or a crash) ended the turn: it fails the turn even after text.
+    pub failed: bool,
     /// The protocol signalled the end of the turn.
     pub done: bool,
 }
@@ -55,27 +57,39 @@ impl TurnAccumulator {
         self.error = Some(message.to_owned());
     }
 
-    /// Final classification. An error only fails the turn when the process failed or produced
-    /// no text, since CLIs report recovered errors (reconnects) mid-turn; a reply that is
-    /// nothing but a provider's quota notice is quota exhaustion however the process ended.
-    /// A quota turn without text keeps the provider's message as its text (the evidence).
+    /// Records the error that ended the turn (a protocol's terminal error event, or the worker
+    /// breaking). Unlike a recovered mid-turn error it decides the status even after text; the
+    /// text seen before it is kept for the step record.
+    pub fn record_failure(&mut self, message: &str) {
+        self.record_error(message);
+        self.failed = true;
+    }
+
+    /// Final classification, the one place every driver's turn status is decided. A turn fails
+    /// when its process failed or a terminal error ended it ([`Self::record_failure`]); a
+    /// recovered error (reconnects) fails it only when it left no text. A reply that is nothing
+    /// but a provider's quota notice is quota exhaustion however the process ended. A quota turn
+    /// without text keeps the provider's message as its text (the evidence).
     pub fn finish(mut self, exit_ok: bool, stderr: &str) -> TurnOutcome {
-        let failed_or_empty = !exit_ok || self.text.trim().is_empty();
+        let failed = !exit_ok || self.failed;
+        let failed_or_empty = failed || self.text.trim().is_empty();
         let detail = self
             .error
             .clone()
             .filter(|e| !e.trim().is_empty())
             .unwrap_or_else(|| stderr.trim().to_owned());
+        // The text is the quota evidence only when no error says what went wrong: kept text
+        // before a terminal error is work, even when it mentions quotas.
         let quota = failed_or_empty
             && (self.quota
                 || looks_like_quota_error(&detail)
-                || looks_like_quota_error(&self.text));
+                || (self.error.is_none() && looks_like_quota_error(&self.text)));
         let status = if quota || looks_like_quota_reply(&self.text) {
             if self.text.trim().is_empty() {
                 self.text.clone_from(&detail);
             }
             TurnStatus::QuotaExhausted
-        } else if failed_or_empty && (self.error.is_some() || !exit_ok) {
+        } else if failed || (failed_or_empty && self.error.is_some()) {
             let reason = if detail.is_empty() {
                 "agent exited with a failure status".to_owned()
             } else {
@@ -385,8 +399,9 @@ const DONE_GRACE: Duration = Duration::from_secs(2);
 /// Runs a one-shot CLI turn: spawns it, writes the prompt to its stdin and closes it, feeds
 /// every stdout line to `apply`, and kills the process tree on timeout, inactivity or
 /// cancellation (returning a `TimedOut`/`Stalled`/`Cancelled` outcome that keeps whatever
-/// session, text and usage were seen; a broken stdout pipe likewise ends `Failed` with them). Once `apply` marks the turn done, the CLI gets [`DONE_GRACE`] to exit before it is
-/// killed and the turn counts as finished.
+/// session, text and usage were seen; a broken stdout pipe is classified by
+/// [`TurnAccumulator::finish`] with them). Once `apply` marks the turn done, the CLI gets
+/// [`DONE_GRACE`] to exit before it is killed and the turn counts as finished.
 pub(crate) async fn run_cli_turn(
     req: &TurnRequest,
     program: &str,
@@ -448,7 +463,12 @@ pub(crate) async fn run_cli_turn(
     writer.abort();
     if let Some(status) = interrupted {
         spawned.child.terminate().await?;
-        return Ok(acc.into_outcome(status));
+        let TurnStatus::Failed(reason) = status else {
+            return Ok(acc.into_outcome(status));
+        };
+        acc.record_failure(&reason);
+        let stderr = spawned.stderr.finish().await;
+        return Ok(acc.finish(false, &stderr));
     }
     let exit_ok = if acc.done {
         if let Ok(exit) = tokio::time::timeout(DONE_GRACE, spawned.child.wait()).await {

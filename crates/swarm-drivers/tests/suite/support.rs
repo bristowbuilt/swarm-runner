@@ -148,10 +148,12 @@ printf '{"type":"turn.completed","usage":{"input_tokens":120,"cached_input_token
 "#;
 
 /// Fake `pi --mode rpc`: answers `get_state`, session commands and prompts with its PID; a
-/// prompt containing `die` exits before replying.
+/// prompt containing `die` exits before replying (`quota-die` with a quota error on stderr).
+/// A `stall` prompt reports usage for one message, then never ends its turn; `crash` exits
+/// right after that message. `tool-quota` and `tool-error` say they will edit a file, then
+/// their run fails (quota, or a dropped connection); `recover` fails the same way, but pi
+/// retries (`willRetry`) and finishes.
 #[cfg(unix)]
-/// (A `stall` prompt reports usage for one message, then never ends its turn; `crash` exits
-/// right after that message.)
 pub(crate) const FAKE_PI: &str = r#"
 sid="pi-sess-$$"; n=0
 while IFS= read -r line; do
@@ -162,13 +164,28 @@ while IFS= read -r line; do
     *'"type":"new_session"'*|*'"type":"switch_session"'*)
       printf '{"type":"response","id":"%s","success":true}\n' "$id" ;;
     *'"type":"prompt"'*)
-      case "$line" in *die*) exit 3 ;; esac
+      case "$line" in
+        *quota-die*) echo "Error: 429 You exceeded your current quota" >&2; exit 3 ;;
+        *die*) exit 3 ;;
+      esac
       n=$((n+1))
       printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id"
       case "$line" in *stall*|*crash*)
         printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"half"}],"usage":{"input":7,"output":4,"cost":{"total":0.02}}}}\n'
         case "$line" in *crash*) exit 4 ;; esac
         sleep 30; continue ;;
+      esac
+      case "$line" in *tool-quota*|*tool-error*|*recover*)
+        printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Let me edit src/a.rs"},{"type":"toolCall","id":"t1","name":"edit"}],"stopReason":"toolUse","usage":{"input":5,"output":3,"cost":{"total":0.01}}}}\n'
+        err="terminated: socket hang up"; retry=false
+        case "$line" in *tool-quota*) err="You exceeded your current quota" ;; *recover*) retry=true ;; esac
+        printf '{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"%s","usage":{"input":2,"output":0}}}\n' "$err"
+        printf '{"type":"agent_end","messages":[],"willRetry":%s}\n' "$retry"
+        [ "$retry" = true ] || continue
+        printf '{"type":"auto_retry_start","attempt":1}\n'
+        printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"edited src/a.rs"}],"stopReason":"stop","usage":{"input":4,"output":2}}}\n'
+        printf '{"type":"agent_end","messages":[]}\n'
+        continue ;;
       esac
       printf '{"type":"agent_start"}\n'
       printf '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"pid"}}\n'
@@ -182,7 +199,8 @@ done
 /// Fake ACP agent: `initialize` (with `loadSession`), `session/new|load` (a load replays two
 /// turns and their 1.25 running cost), model config, and
 /// `session/prompt` replying `pid`, session, MCP and permission details plus usage; a `slow`
-/// prompt waits for `session/cancel`; a `perm` prompt asks to run a shell command first.
+/// prompt waits for `session/cancel`; a `perm` prompt asks to run a shell command first; a
+/// `crash` prompt reports text and its running cost, then exits.
 #[cfg(unix)]
 pub(crate) const FAKE_ACP: &str = r#"
 pending=""; n=0; loaded=no; mcp=no; turns=0
@@ -215,6 +233,11 @@ while IFS= read -r line; do
       esac
       turns=$((turns+1))
       case $turns in 1) cost=0.5 ;; 2) cost=1.25 ;; *) cost=2 ;; esac
+      case "$line" in *crash*)
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"half"}}}}\n'
+        printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":10,"size":100,"cost":{"amount":%s,"currency":"USD"}}}}\n' "$cost"
+        exit 4 ;;
+      esac
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"pid=%s "}}}}\n' "$$"
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"session=%s loaded=%s mcp=%s perm=%s"}}}}\n' "$sid" "$loaded" "$mcp" "$perm"
       printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update","used":10,"size":100,"cost":{"amount":%s,"currency":"USD"}}}}\n' "$cost"

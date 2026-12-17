@@ -29,7 +29,7 @@ pub fn apply_event(acc: &mut TurnAccumulator, event: &Value) {
     match event.get("type").and_then(Value::as_str).unwrap_or("") {
         "response" if event.get("success").and_then(Value::as_bool) == Some(false) => {
             let message = event.get("error").and_then(Value::as_str);
-            acc.record_error(message.unwrap_or("pi rpc command failed"));
+            acc.record_failure(message.unwrap_or("pi rpc command failed"));
             acc.done = true;
         }
         "message_update" => {
@@ -40,13 +40,16 @@ pub fn apply_event(acc: &mut TurnAccumulator, event: &Value) {
                     .or_else(|| inner.get("reason"))
                     .or_else(|| inner.get("message"))
                     .and_then(Value::as_str);
-                acc.record_error(message.unwrap_or("pi assistant error"));
+                acc.record_failure(message.unwrap_or("pi assistant error"));
                 acc.done = true;
             }
         }
         // Usage is counted once per assistant message, on `message_end` (`turn_end` repeats it).
         "message_end" => apply_message(acc, event.get("message"), true),
         "turn_end" => apply_message(acc, event.get("message"), false),
+        // pi announces an automatic retry of a failed run on its `agent_end` (`willRetry`): the
+        // turn goes on until the run that is not retried ends.
+        "agent_end" if event.get("willRetry").and_then(Value::as_bool) == Some(true) => {}
         "agent_end" => {
             if acc.text.trim().is_empty() {
                 let last = event
@@ -62,7 +65,7 @@ pub fn apply_event(acc: &mut TurnAccumulator, event: &Value) {
                 .get("message")
                 .or_else(|| event.get("error"))
                 .and_then(Value::as_str);
-            acc.record_error(message.unwrap_or("pi rpc error"));
+            acc.record_failure(message.unwrap_or("pi rpc error"));
             acc.done = true;
         }
         _ => {}
@@ -77,8 +80,13 @@ fn apply_message(acc: &mut TurnAccumulator, message: Option<&Value>, count_usage
     let Some(message) = message.filter(|m| is_assistant(m)) else {
         return;
     };
-    if let Some(err) = message.get("errorMessage").and_then(Value::as_str) {
-        acc.record_error(err);
+    // An assistant message that failed (`stopReason: "error"`) ends pi's run; a later one that
+    // did not means pi retried and recovered.
+    let failed = message.get("stopReason").and_then(Value::as_str) == Some("error");
+    match message.get("errorMessage").and_then(Value::as_str) {
+        Some(err) => acc.record_failure(err),
+        None if failed => acc.record_failure("pi assistant error"),
+        None => acc.failed = false,
     }
     let text: String = match message.get("content") {
         Some(Value::String(text)) => text.clone(),

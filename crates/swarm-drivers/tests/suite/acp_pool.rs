@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use swarm_core::ports::{DriverKind, TurnStatus};
 use swarm_drivers::mcp::MCP_CONFIG_ENV;
+use swarm_drivers::recovery::{FailureClass, classify_turn_failure};
 use swarm_drivers::{DriverExecutor, LiveDriverExecutor};
 use tokio::sync::watch;
 
@@ -177,5 +178,99 @@ async fn acp_timeout_evicts_the_worker() -> R {
     assert_eq!(out.status, TurnStatus::TimedOut);
     assert!(out.session_id.is_some());
     assert_eq!(exec.acp_pool().warm_count().await, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_acp_crash_charges_only_the_increase_and_the_resumed_session_stays_right() -> R {
+    let scene = Scene::new()?;
+    let fake = scene.script("agy", FAKE_ACP)?;
+    let exec = LiveDriverExecutor::default();
+    let first = exec
+        .execute_turn(
+            &scene.request(DriverKind::Acp, &fake, "hello")?,
+            TURN,
+            idle(),
+        )
+        .await?;
+    assert_eq!(first.usage.cost_usd, Some(0.5));
+    let session = first.session_id.clone().ok_or("no session")?;
+
+    // The warm session's running total moves 0.5 → 1.25, then the agent dies.
+    let mut crash = scene.request(DriverKind::Acp, &fake, "crash")?;
+    crash.session_id = Some(session.clone());
+    let died = exec.execute_turn(&crash, TURN, idle()).await?;
+    assert!(matches!(died.status, TurnStatus::Failed(_)), "{died:?}");
+    assert_eq!(died.final_text, "half");
+    assert_eq!(died.usage.cost_usd, Some(0.75), "only this turn's increase");
+    assert_eq!(died.session_id.as_deref(), Some(session.as_str()));
+
+    // A fresh worker loads the session; the Hub has charged 0.5 + 0.75 for it so far.
+    let mut next = scene.request(DriverKind::Acp, &fake, "again")?;
+    next.session_id = Some(session);
+    next.prior_session_cost_micros = Some(1_250_000);
+    let after = exec.execute_turn(&next, TURN, idle()).await?;
+    assert_eq!(field(&after.final_text, "loaded"), Some("yes"));
+    assert_eq!(after.usage.cost_usd, Some(0.75), "running total 1.25 → 2");
+    exec.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_silent_acp_handshake_stalls_on_the_inactivity_limit() -> R {
+    let scene = Scene::new()?;
+    let fake = scene.script("agy", "sleep 30\n")?;
+    let exec = LiveDriverExecutor::default();
+    let mut req = scene.request(DriverKind::Acp, &fake, "hello")?;
+    req.inactivity_timeout = Some(Duration::from_secs(1));
+    let started = std::time::Instant::now();
+    let out = exec.execute_turn(&req, TURN, idle()).await?;
+    assert_eq!(out.status, TurnStatus::Stalled, "{out:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "watchdog, not the turn timer"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn acp_turns_that_cannot_start_stay_spawn_failures() -> R {
+    let scene = Scene::new()?;
+    let auth = scene.script(
+        "agy-auth",
+        r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"authMethods":[{"id":"oauth"}]}}\n' "$id" ;;
+    *'"method":"authenticate"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"not signed in"}}\n' "$id" ;;
+  esac
+done
+"#,
+    )?;
+    let exec = LiveDriverExecutor::default();
+    let result = exec
+        .execute_turn(&scene.request(DriverKind::Acp, &auth, "hi")?, TURN, idle())
+        .await;
+    assert_eq!(
+        classify_turn_failure(&result),
+        Some(FailureClass::SpawnFailure),
+        "{result:?}"
+    );
+
+    // A bad MCP config is found inside the turn, after the handshake: still a spawn failure.
+    let fake = scene.script("agy", FAKE_ACP)?;
+    let mut req = scene.request(DriverKind::Acp, &fake, "hi")?;
+    req.env.insert(
+        MCP_CONFIG_ENV.into(),
+        path_str(&scene.base.join("missing.json"))?,
+    );
+    let result = exec.execute_turn(&req, TURN, idle()).await;
+    assert_eq!(
+        classify_turn_failure(&result),
+        Some(FailureClass::SpawnFailure),
+        "{result:?}"
+    );
     Ok(())
 }

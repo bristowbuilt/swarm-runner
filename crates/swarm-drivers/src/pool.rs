@@ -20,6 +20,7 @@ use tokio::time::Instant;
 
 use crate::BoxFuture;
 use crate::error::DriverError;
+use crate::recovery::{FailureClass, classify_error};
 use crate::stream::{
     Activity, LineReader, Spawned, StderrTail, TurnAccumulator, cancelled, spawn_agent,
 };
@@ -73,7 +74,7 @@ impl WorkerIo {
     }
 
     /// The next JSON message, skipping blank and non-JSON lines; EOF is a protocol error that
-    /// carries the worker's stderr tail.
+    /// carries the worker's stderr tail (drained first, so a dying agent's last words count).
     pub async fn recv(&mut self) -> Result<Value, DriverError> {
         while let Some(line) = self.lines.next_line().await? {
             self.activity.touch();
@@ -83,7 +84,7 @@ impl WorkerIo {
         }
         Err(DriverError::Protocol(format!(
             "agent closed stdout: {}",
-            self.stderr.snapshot()
+            self.stderr.finish().await
         )))
     }
 
@@ -126,8 +127,8 @@ pub trait WireProtocol: Send + Sync + 'static {
         acc: &'a mut TurnAccumulator,
     ) -> BoxFuture<'a, Result<TurnOutcome, DriverError>>;
 
-    /// Settles what `acc` saw of a turn cut short (timeout or cancellation) before it is
-    /// reported; the default keeps it as the agent reported it.
+    /// Settles what `acc` saw of a turn cut short (timeout, stall, cancellation or a worker that
+    /// broke mid-turn) before it is reported; the default keeps it as the agent reported it.
     fn interrupted(&self, _session: &mut Self::Session, _acc: &mut TurnAccumulator) {}
 
     /// The agent session id the worker currently holds.
@@ -227,18 +228,31 @@ impl<P: WireProtocol> StdioRpcPool<P> {
             }
             None => None,
         };
-        let mut worker = match reusable {
-            Some(w) => w,
-            None => {
-                tokio::select! {
-                    spawned = self.spawn_worker(req) => spawned?,
-                    () = tokio::time::sleep_until(deadline) => {
-                        return Ok(interrupted(TurnStatus::TimedOut, None));
-                    }
-                    () = cancelled(&mut cancel) => {
-                        return Ok(interrupted(TurnStatus::Cancelled, None));
-                    }
+        let mut worker = if let Some(w) = reusable {
+            w
+        } else {
+            // The handshake runs under the turn's deadline, cancellation and watchdog; an
+            // early return drops the child, which kills its process tree.
+            let (child, profile, mut io) = self.spawn(req)?;
+            let activity = io.activity.clone();
+            let session = tokio::select! {
+                session = self.protocol.initialize(&mut io, req) => session?,
+                () = tokio::time::sleep_until(deadline) => {
+                    return Ok(interrupted(TurnStatus::TimedOut, None));
                 }
+                () = activity.silent_for(req.inactivity_timeout) => {
+                    return Ok(interrupted(TurnStatus::Stalled, None));
+                }
+                () = cancelled(&mut cancel) => {
+                    return Ok(interrupted(TurnStatus::Cancelled, None));
+                }
+            };
+            Worker {
+                child,
+                _profile: profile,
+                io,
+                session,
+                last_used: Instant::now(),
             }
         };
         let mut acc = TurnAccumulator::resuming(req.session_id.as_deref());
@@ -255,12 +269,21 @@ impl<P: WireProtocol> StdioRpcPool<P> {
                 self.park_or_close(key, worker).await;
                 Ok(outcome)
             }
+            // A turn that could not start (bad MCP config, sandbox) stays an error, like a failed
+            // spawn; a worker that broke mid-turn is classified like any other ending.
+            Ok(Err(err)) if classify_error(&err) == FailureClass::SpawnFailure => {
+                worker.close().await;
+                Err(err)
+            }
             Ok(Err(err)) => {
+                self.protocol.interrupted(&mut worker.session, &mut acc);
                 if let Some(session) = P::session_id(&worker.session) {
                     acc.session_id = Some(session);
                 }
+                acc.record_failure(&err.to_string());
+                let stderr = worker.io.stderr.finish().await;
                 worker.close().await;
-                Ok(acc.into_outcome(TurnStatus::Failed(err.to_string())))
+                Ok(acc.finish(false, &stderr))
             }
             Err(status) => {
                 let settled = status == TurnStatus::Cancelled
@@ -282,7 +305,11 @@ impl<P: WireProtocol> StdioRpcPool<P> {
         }
     }
 
-    async fn spawn_worker(&self, req: &TurnRequest) -> Result<Worker<P::Session>, DriverError> {
+    /// Spawns a worker process and wires its pipes; the handshake is the caller's.
+    fn spawn(
+        &self,
+        req: &TurnRequest,
+    ) -> Result<(ManagedChild, Option<TempProfileGuard>, WorkerIo), DriverError> {
         let (program, args) = self.protocol.command(req)?;
         let Spawned {
             mut child,
@@ -293,20 +320,13 @@ impl<P: WireProtocol> StdioRpcPool<P> {
         let pipe_err = || DriverError::Protocol(format!("{program}: stdio pipes unavailable"));
         let stdin = child.child_mut().stdin.take().ok_or_else(pipe_err)?;
         let stdout = child.child_mut().stdout.take().ok_or_else(pipe_err)?;
-        let mut io = WorkerIo {
+        let io = WorkerIo {
             stdin,
             lines: LineReader::new(stdout),
             stderr,
             activity,
         };
-        let session = self.protocol.initialize(&mut io, req).await?;
-        Ok(Worker {
-            child,
-            _profile: profile,
-            io,
-            session,
-            last_used: Instant::now(),
-        })
+        Ok((child, profile, io))
     }
 
     async fn park_or_close(&self, key: PoolKey, mut worker: Worker<P::Session>) {

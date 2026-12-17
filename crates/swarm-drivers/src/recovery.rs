@@ -103,7 +103,7 @@ fn classify_status(status: &TurnStatus) -> Option<FailureClass> {
     }
 }
 
-fn classify_error(err: &DriverError) -> FailureClass {
+pub(crate) fn classify_error(err: &DriverError) -> FailureClass {
     match err {
         DriverError::SpawnFailed(_)
         | DriverError::Sandbox(
@@ -140,10 +140,14 @@ const QUOTA_REPLY_MAX_BYTES: usize = 400;
 /// The exhaustion phrase must start this close to the top: a notice opens with it.
 const QUOTA_PHRASE_WITHIN: usize = 24;
 
-/// True when a turn's whole reply is a provider's quota notice (Gemini answers
-/// `⚠ Individual quota reached. Please upgrade your subscription… Resets in 6h18m17s.` with a
-/// clean exit): short, no JSON or code, opening with an exhaustion phrase, plus a provider hint.
-/// A reply that only mentions quotas further in, or any long or JSON reply, is real work.
+/// True when a turn's whole reply is a provider's quota notice, sent with a clean exit: Gemini's
+/// `⚠ Individual quota reached. Please upgrade your subscription… Resets in 6h18m17s.`, Claude
+/// CLI's `Claude AI usage limit reached|1741234567`, `5-hour limit reached ∙ resets 3pm`,
+/// `Weekly limit reached`, `Out of extra usage`. Short, no JSON or code, opening with an
+/// exhaustion phrase, and then either nothing more (a bare notice, or `|<reset epoch>`) or a
+/// provider hint (reset, upgrade, billing). A reply that only mentions quotas further in, goes
+/// on past the phrase without a hint, or is long or JSON, is real work. The engine separately
+/// ignores this heuristic for a turn that made an accepted submission.
 /// ponytail: wording heuristic for drivers with no structured quota signal; a short prose reply
 /// that opens with "quota exceeded … try again" would still match.
 pub fn looks_like_quota_reply(text: &str) -> bool {
@@ -157,7 +161,7 @@ pub fn looks_like_quota_reply(text: &str) -> bool {
         return false;
     }
     let lower = text.to_lowercase();
-    let opens_with_exhaustion = [
+    let Some(rest) = [
         "quota reached",
         "quota exceeded",
         "quota exhausted",
@@ -166,13 +170,24 @@ pub fn looks_like_quota_reply(text: &str) -> bool {
         "hit your usage limit",
         "reached your usage limit",
         "credit balance is too low",
+        "hour limit reached",
+        "weekly limit reached",
+        "out of extra usage",
     ]
     .iter()
-    .any(|p| lower.find(p).is_some_and(|at| at <= QUOTA_PHRASE_WITHIN));
-    let provider_hint = ["upgrade", "reset", "try again", "billing", "subscription"]
+    .find_map(|p| {
+        let at = lower.find(p).filter(|at| *at <= QUOTA_PHRASE_WITHIN)?;
+        lower.get(at + p.len()..)
+    }) else {
+        return false;
+    };
+    let bare = rest
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .chars()
+        .all(|c| c.is_ascii_digit());
+    bare || ["upgrade", "reset", "try again", "billing", "subscription"]
         .iter()
-        .any(|p| lower.contains(p));
-    opens_with_exhaustion && provider_hint
+        .any(|p| lower.contains(p))
 }
 
 /// True when provider text reports transient throttling that is not quota exhaustion.

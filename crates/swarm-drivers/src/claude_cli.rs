@@ -107,12 +107,11 @@ fn apply_result(acc: &mut TurnAccumulator, event: &Value) {
             .get("subtype")
             .and_then(Value::as_str)
             .unwrap_or("error");
-        acc.record_error(if result.trim().is_empty() {
+        acc.record_failure(if result.trim().is_empty() {
             subtype
         } else {
             result
         });
-        acc.text.clear();
     } else if !result.trim().is_empty() {
         result.clone_into(&mut acc.text);
     }
