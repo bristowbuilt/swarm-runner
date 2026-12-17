@@ -1,7 +1,7 @@
 use crate::error::CoreError;
 use crate::gates::{
     DecisionCard, DecisionKind, DecisionStatus, OverridePolicy, ProofKind, ProofRecord,
-    evaluate_completion_gate, latest_proof_passed,
+    evaluate_completion_gate, has_approved_gate_override, latest_proof_passed,
 };
 use crate::ids::{DecisionCardId, MemberName};
 use crate::ports::{CheckStatus, RunRootState, validate_cost_cap};
@@ -76,17 +76,17 @@ fn final_checks_satisfied(snapshot: &RunSnapshot) -> bool {
     let Some(tree) = snapshot.code_tree_oid.as_ref() else {
         return false;
     };
-    let on_tree = |kind: &ProofKind| {
+    let ok = |kind: &ProofKind, gate: &str| {
         latest_proof_passed(&snapshot.proofs, |p| {
             p.kind == *kind && p.code_tree_oid == *tree
-        })
+        }) || has_approved_gate_override(&snapshot.decisions, &snapshot.run_id, tree, gate)
     };
-    on_tree(&ProofKind::FullCheck)
-        && (!snapshot.rigour.requires_spec() || on_tree(&ProofKind::SpecTests))
+    ok(&ProofKind::FullCheck, "full_check_on_head")
+        && (!snapshot.rigour.requires_spec() || ok(&ProofKind::SpecTests, "locked_spec_tests"))
         && snapshot
             .all_required_project_checks()
             .into_iter()
-            .all(|id| on_tree(&ProofKind::ProjectCheck(id)))
+            .all(|id| ok(&ProofKind::ProjectCheck(id), "required_project_checks"))
 }
 
 /// Completes the run when the gate passes. Any unwaivable blocker hands the run back to
@@ -307,6 +307,7 @@ pub(crate) fn handle_decision_resolved(
         });
     }
     let kind = card.kind;
+    let gate_id = card.gate_id.clone();
     if status == DecisionStatus::Approved && kind == DecisionKind::BudgetPause {
         validate_cost_cap(new_max_cost_usd)?;
         if new_max_turns_per_worker == Some(0) {
@@ -335,7 +336,9 @@ pub(crate) fn handle_decision_resolved(
             }
             resume_from_pause(snapshot)
         }
-        (DecisionStatus::Approved, DecisionKind::GateOverride) => council_or_complete(snapshot),
+        (DecisionStatus::Approved, DecisionKind::GateOverride) => {
+            council_or_complete(snapshot, gate_id.as_deref())
+        }
         (DecisionStatus::Approved, _) => try_complete_run(snapshot),
         _ => {
             snapshot.state = RunState::Cancelled;
@@ -346,16 +349,67 @@ pub(crate) fn handle_decision_resolved(
     }
 }
 
-/// After a gate override, a run whose tree the blind council has not seen yet goes to the
-/// council when that is the only blocker left, instead of asking the owner to waive it.
-fn council_or_complete(snapshot: &mut RunSnapshot) -> Result<Vec<SchedulerAction>, CoreError> {
+/// After a gate override: if waiving `full_check_on_head` leaves unexecuted final checks on
+/// the current tree, run them first; otherwise if only the blind council (plus any unreviewed
+/// council-fix commits it covers) remains, start the council instead of asking to waive it.
+fn council_or_complete(
+    snapshot: &mut RunSnapshot,
+    approved_gate_id: Option<&str>,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    if approved_gate_id == Some("full_check_on_head")
+        && let (Some(head), Some(tree)) = (
+            snapshot.run_root_head.clone(),
+            snapshot.code_tree_oid.clone(),
+        )
+    {
+        let has_proof = |kind: &ProofKind| {
+            snapshot
+                .proofs
+                .iter()
+                .any(|p| p.kind == *kind && p.code_tree_oid == tree)
+        };
+        let waived = |gate: &str| {
+            has_approved_gate_override(&snapshot.decisions, &snapshot.run_id, &tree, gate)
+        };
+        let spec_unrun = snapshot.rigour.requires_spec()
+            && !has_proof(&ProofKind::SpecTests)
+            && !waived("locked_spec_tests");
+        let project_unrun = !waived("required_project_checks")
+            && snapshot
+                .all_required_project_checks()
+                .into_iter()
+                .any(|id| !has_proof(&ProofKind::ProjectCheck(id)));
+        if spec_unrun || project_unrun {
+            snapshot.state = RunState::FinalVerification;
+            snapshot.pause_reason = None;
+            snapshot.paused_from = None;
+            return Ok(vec![
+                SchedulerAction::ResumeRun,
+                SchedulerAction::RunFinalChecks {
+                    head_sha: head,
+                    code_tree_oid: tree,
+                    required_project_checks: snapshot.all_required_project_checks(),
+                },
+            ]);
+        }
+    }
     let council_seen = snapshot
         .council
         .as_ref()
         .is_some_and(|c| snapshot.code_tree_oid.as_ref() == Some(&c.code_tree_oid));
     if snapshot.rigour.requires_blind_council() && !council_seen {
         let gate = evaluate_completion_gate(&snapshot.gate_input());
-        if matches!(gate.blockers.as_slice(), [b] if b.code == "blind_council_passed") {
+        let only_council_left = gate
+            .blockers
+            .iter()
+            .any(|b| b.code == "blind_council_passed")
+            && gate.blockers.iter().all(|b| {
+                matches!(
+                    b.code.as_str(),
+                    "blind_council_passed" | "no_unreviewed_commits"
+                )
+            });
+        if only_council_left {
             snapshot.pause_reason = None;
             snapshot.paused_from = None;
             // Replays task events deferred while the card was open.

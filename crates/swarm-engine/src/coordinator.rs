@@ -64,6 +64,17 @@ pub(crate) async fn kickoff(ctx: &Arc<RunCtx>) -> Result<(), EngineError> {
     )))
 }
 
+/// Expected `RunState` for a `FinalCheckFailed` exception, by `check_id`.
+fn expected_check_state(check_id: &str) -> RunState {
+    if check_id.starts_with("fast_check:") {
+        RunState::Running
+    } else if check_id == "council_fix" {
+        RunState::BlindCouncil
+    } else {
+        RunState::FinalVerification
+    }
+}
+
 /// `WakeCoordinatorException`: one decision, applied through the scheduler or the owner.
 pub(crate) async fn exception(
     ctx: &Arc<RunCtx>,
@@ -71,11 +82,16 @@ pub(crate) async fn exception(
 ) -> Result<(), EngineError> {
     let _guard = ctx.exc_lock.lock().await;
     let snap = ctx.snap();
-    if matches!(exc, CoordinatorException::FinalCheckFailed { .. })
-        && snap.state != RunState::FinalVerification
+    if let CoordinatorException::FinalCheckFailed { check_id, .. } = &exc
+        && snap.state != expected_check_state(check_id)
     {
         // An earlier exception turn already moved the run on (new tickets, an owner card).
-        tracing::debug!(run = %ctx.run_id, state = %snap.state.as_str(), "stale final-check exception dropped");
+        tracing::debug!(
+            run = %ctx.run_id,
+            %check_id,
+            state = %snap.state.as_str(),
+            "stale check exception dropped"
+        );
         return Ok(());
     }
     let mut spec = turn(ctx);

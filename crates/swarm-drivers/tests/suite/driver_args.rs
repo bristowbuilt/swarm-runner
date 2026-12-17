@@ -139,7 +139,13 @@ fn acp_turns_write_their_session_stores_and_blind_turns_read_none() -> R {
         "conversations",
         "brain",
         "annotations",
+        "implicit",
+        "log",
+        "cli.log",
         "conversation_summaries.db",
+        "conversation_summaries.db-wal",
+        "conversation_summaries.db-shm",
+        "jetbox_summaries_proto.pb",
     ] {
         let store = home(&format!(".gemini/antigravity-cli/{rel}"));
         assert!(

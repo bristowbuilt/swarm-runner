@@ -41,6 +41,11 @@ pub struct TurnRequest {
     pub env: BTreeMap<String, String>,
     pub prompt: String,
     pub session_id: Option<String>,
+    /// Cumulative spend (in microdollars, `1_000_000 = $1.00`) already attributed to earlier
+    /// turns of `session_id`, so drivers reporting running session totals never double-count
+    /// after a Hub restart.
+    #[serde(default)]
+    pub prior_session_cost_micros: Option<u64>,
     pub sandbox: SandboxPolicy,
 }
 

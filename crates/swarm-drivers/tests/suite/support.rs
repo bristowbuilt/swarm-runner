@@ -67,6 +67,7 @@ impl Scene {
             env: BTreeMap::new(),
             prompt: prompt.to_owned(),
             session_id: None,
+            prior_session_cost_micros: None,
             sandbox: SandboxPolicy::off(path_str(&self.wt())?),
         })
     }

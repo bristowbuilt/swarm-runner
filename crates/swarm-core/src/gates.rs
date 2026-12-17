@@ -165,6 +165,23 @@ pub fn latest_proof_passed(proofs: &[ProofRecord], pred: impl Fn(&ProofRecord) -
         .is_some_and(|p| p.passed)
 }
 
+/// Whether `decisions` holds an approved `GateOverride` card for `gate_code` on `tree` and
+/// `run_id`.
+pub fn has_approved_gate_override(
+    decisions: &[DecisionCard],
+    run_id: &RunId,
+    tree: &TreeOid,
+    gate_code: &str,
+) -> bool {
+    decisions.iter().any(|d| {
+        d.kind == DecisionKind::GateOverride
+            && d.run_id == *run_id
+            && d.status == DecisionStatus::Approved
+            && d.gate_id.as_deref() == Some(gate_code)
+            && d.code_tree_oid.as_ref() == Some(tree)
+    })
+}
+
 /// An approved card waives a gate only on the exact tree it was opened against; a
 /// `CouncilEscalation` card can only ever waive the blind-council gate.
 fn approved_gate_card_id(input: &GateInput<'_>, gate_code: &str) -> Option<DecisionCardId> {

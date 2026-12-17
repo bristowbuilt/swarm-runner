@@ -1,6 +1,6 @@
 //! Deterministic anti-hollow check for PDD spec test sources.
 
-const ASSERTION_TOKENS: [&str; 10] = [
+const ASSERTION_TOKENS: [&str; 12] = [
     "assert",
     "expect(",
     ".should",
@@ -8,7 +8,9 @@ const ASSERTION_TOKENS: [&str; 10] = [
     "prop_assert",
     "verify(",
     "XCTAssert",
+    "XCTUnwrap(",
     "XCTFail(",
+    "Issue.record(",
     "#expect(",
     "#require(",
 ];
@@ -26,12 +28,13 @@ const ASSERT_MACROS: [&str; 9] = [
 ];
 
 /// `XCTest` assertion functions checking one operand.
-const XCT_UNARY: [&str; 5] = [
+const XCT_UNARY: [&str; 6] = [
     "XCTAssert",
     "XCTAssertTrue",
     "XCTAssertFalse",
     "XCTAssertNil",
     "XCTAssertNotNil",
+    "XCTUnwrap",
 ];
 
 /// `XCTest` assertion functions comparing two operands.
@@ -74,7 +77,7 @@ pub fn check_non_hollow_test_source(path: &str, source: &str) -> Result<(), Stri
     if code.trim().is_empty() {
         return Err(format!("spec test file '{path}' contains no code"));
     }
-    let without_macros = strip_constant_assert_macros(&code);
+    let without_macros = strip_unconditional_fails(&strip_constant_assert_macros(&code));
     let mut compact: String = without_macros
         .chars()
         .filter(|c| !c.is_whitespace())
@@ -307,17 +310,93 @@ fn is_constant_assertion(args: &str, operands: usize) -> bool {
     parts.len() >= operands && parts[..operands].iter().all(|p| is_constant_expr(p))
 }
 
-/// `true` when every atom of `expr` is a literal (`""`, `''`, number, bool, `nil`) or a
-/// `SCREAMING_CASE` constant, e.g. `2`, `false`, `1 == 1`, `MAX_LEN`.
+/// `true` when every atom of `expr` is a literal (`""`, `''`, number, bool, `nil`, `Bool`) or a
+/// `SCREAMING_CASE` constant, e.g. `2`, `false`, `Bool(true)`, `1 == 1`, `MAX_LEN`.
 fn is_constant_expr(expr: &str) -> bool {
     expr.split(|c: char| c.is_whitespace() || "()[]{}=!<>&|+-*/%^".contains(c))
         .filter(|atom| !atom.is_empty())
         .all(|atom| {
-            matches!(atom, "\"\"" | "''" | "true" | "false" | "nil")
+            matches!(atom, "\"\"" | "''" | "true" | "false" | "nil" | "Bool")
                 || atom.starts_with(|c: char| c.is_ascii_digit())
                 || (atom.chars().any(|c| c.is_ascii_uppercase())
                     && atom
                         .chars()
                         .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
         })
+}
+
+/// Drops unconditional `XCTFail(…)` / `Issue.record(…)` placeholders (analogous to Rust
+/// `assert!(false, "todo")`): in Swift every branch (`if`, `guard … else`, `switch`, `catch`)
+/// and closure uses `{ … }` (or `?`), so a `func` body with neither executes unconditionally.
+fn strip_unconditional_fails(code: &str) -> String {
+    let strip_tokens = |s: &str| {
+        let mut compact: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+        for tok in ["XCTFail(", "Issue.record("] {
+            compact = compact.replace(tok, "");
+        }
+        compact
+    };
+    if !code.contains('{') && !code.contains('?') {
+        return strip_tokens(code);
+    }
+    let chars: Vec<char> = code.chars().collect();
+    let mut out = String::with_capacity(code.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        if is_ident(chars[i]) && (i == 0 || !is_ident(chars[i - 1])) {
+            let start = i;
+            while i < chars.len() && is_ident(chars[i]) {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            out.push_str(&word);
+            if word == "func"
+                && let Some((open, close)) = func_body_braces(&chars, i)
+            {
+                out.extend(&chars[i..=open]);
+                let body = &chars[open + 1..close];
+                let raw: String = body.iter().collect();
+                if !body.contains(&'{') && !body.contains(&'?') {
+                    out.push_str(&strip_tokens(&raw));
+                } else {
+                    out.push_str(&raw);
+                }
+                out.push('}');
+                i = close + 1;
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Opening `{` and matching `}` of a `func` body starting at `i` (`None` for protocol stubs).
+fn func_body_braces(chars: &[char], mut i: usize) -> Option<(usize, usize)> {
+    let mut parens = 0usize;
+    let open = loop {
+        match chars.get(i)? {
+            '(' | '[' => parens += 1,
+            ')' | ']' => parens = parens.saturating_sub(1),
+            ';' | '}' if parens == 0 => return None,
+            '{' if parens == 0 => break i,
+            _ => {}
+        }
+        i += 1;
+    };
+    let mut depth = 0usize;
+    for (k, &c) in chars.iter().enumerate().skip(open) {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some((open, k));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }

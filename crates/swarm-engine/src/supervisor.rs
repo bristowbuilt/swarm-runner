@@ -212,13 +212,22 @@ impl RunCtx {
     ) -> Result<TurnRequest, EngineError> {
         record.state = MemberState::Working;
         // Stable per member: warm ACP/Pi workers keep the MCP config they were started with.
-        let auth_token = match self.store.get_member(&spec.member).await? {
-            Some(row) => row.auth_token,
-            None => short_uuid(32),
+        let existing = self.store.get_member(&spec.member).await?;
+        let session_cost_usd = match (&record.session_id, &existing) {
+            (Some(sid), Some(prev)) if prev.record.session_id.as_deref() == Some(sid.as_str()) => {
+                prev.session_cost_usd
+            }
+            _ => 0.0,
         };
+        let prior_session_cost_micros = record
+            .session_id
+            .as_ref()
+            .map(|_| usd_to_micros(session_cost_usd));
+        let auth_token = existing.map_or_else(|| short_uuid(32), |row| row.auth_token);
         let row = MemberSessionRow {
             record: record.clone(),
             auth_token,
+            session_cost_usd,
         };
         self.store.upsert_member(&row).await?;
         self.emit(DomainEvent::MemberUpdated {
@@ -246,6 +255,7 @@ impl RunCtx {
             env,
             prompt: self.turn_prompt(spec).await?,
             session_id: record.session_id.clone(),
+            prior_session_cost_micros,
             sandbox: self.turn_sandbox(spec).await?,
         })
     }
@@ -355,6 +365,7 @@ impl RunCtx {
         result: &Result<TurnOutcome, DriverError>,
         usage: UsageMetrics,
     ) -> Result<bool, EngineError> {
+        let previous_session_id = record.session_id.clone();
         record.turns_used = record.turns_used.saturating_add(1);
         record.state = MemberState::Waiting;
         if let Ok(outcome) = result
@@ -362,14 +373,24 @@ impl RunCtx {
         {
             record.session_id.clone_from(&outcome.session_id);
         }
-        let token = self
-            .store
-            .get_member(&spec.member)
-            .await?
-            .map_or_else(|| short_uuid(32), |r| r.auth_token);
+        let existing = self.store.get_member(&spec.member).await?;
+        let prev_cost = existing.as_ref().map_or(0.0, |r| r.session_cost_usd);
+        let token = existing.map_or_else(|| short_uuid(32), |r| r.auth_token);
+        let turn_cost = usage
+            .cost_usd
+            .filter(|c| c.is_finite() && *c > 0.0)
+            .unwrap_or(0.0);
+        let session_cost_usd = if record.session_id.is_none() {
+            0.0
+        } else if record.session_id == previous_session_id {
+            prev_cost + turn_cost
+        } else {
+            turn_cost
+        };
         let row = MemberSessionRow {
             record: record.clone(),
             auth_token: token,
+            session_cost_usd,
         };
         self.store.upsert_member(&row).await?;
         let outcome = match result {
@@ -424,6 +445,14 @@ impl RunCtx {
             .await?
             .map(|r| classify_model_family(&r.record.provider, &r.record.model)))
     }
+}
+
+fn usd_to_micros(usd: f64) -> u64 {
+    if !usd.is_finite() || usd <= 0.0 {
+        return 0;
+    }
+    let scaled = (usd * 1_000_000.0).round();
+    format!("{scaled:.0}").parse::<u64>().unwrap_or(u64::MAX)
 }
 
 fn turn_failure(spec: &TurnSpec, result: Result<TurnOutcome, DriverError>) -> EngineError {

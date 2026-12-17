@@ -100,7 +100,7 @@ if [ "$mode" = "fast" ] && [ -n "$base" ]; then
   manifest_changed=""
   while IFS= read -r f; do
     case "$f" in
-      Package.swift|*/Package.swift|Package.resolved|*/Package.resolved) manifest_changed=1 ;;
+      Package.swift|*/Package.swift|Package.resolved|*/Package.resolved|project.yml|*/project.yml|*.pbxproj) manifest_changed=1 ;;
       *.swift) if [ -f "$dir/$f" ]; then set -- "$@" "./$f"; fi ;;
     esac
   done <<EOF
@@ -109,6 +109,51 @@ EOF
   if [ "$#" -eq 0 ] && [ -z "$manifest_changed" ]; then
     echo "swift jig: no .swift file or Package manifest changed since $base; skipping"
     exit 0
+  fi
+fi
+
+# When XcodeGen (`project.yml`) and at least one `*.xcodeproj/project.pbxproj` exist under
+# `$pkg_dir`, every `.swift` file outside `Sources/`, `Tests/` and `.build/` must be registered.
+if [ -f "$pkg_dir/project.yml" ]; then
+  if ! (
+    set --
+    for pbx in "$pkg_dir"/*.xcodeproj/project.pbxproj; do
+      [ -f "$pbx" ] && set -- "$@" "$pbx"
+    done
+    [ "$#" -eq 0 ] && exit 0
+    first_proj="${1%/project.pbxproj}"
+    first_proj="${first_proj#"$dir"/}"
+    missing=""
+    while IFS= read -r rel; do
+      [ -n "$rel" ] || continue
+      rel="${rel#./}"
+      fname="${rel##*/}"
+      if ! awk -v f="$fname" '
+        {
+          s = $0; n = length(f)
+          while ((i = index(s, f)) > 0) {
+            pre = (i == 1) ? "" : substr(s, i - 1, 1)
+            post = substr(s, i + n, 1)
+            if (pre !~ /[A-Za-z0-9_-]/ && post !~ /[A-Za-z0-9_-]/) { found = 1; exit 0 }
+            s = substr(s, i + 1)
+          }
+        }
+        END { exit(found ? 0 : 1) }
+      ' "$@"; then
+        if [ "$pkg_dir" = "$dir" ]; then
+          relpath="$rel"
+        else
+          relpath="${pkg_dir#"$dir"/}/$rel"
+        fi
+        echo "swift jig: '$relpath' is not registered in $first_proj/project.pbxproj — run 'xcodegen generate'"
+        missing=1
+      fi
+    done <<EOF
+$(cd "$pkg_dir" && find . \( -path './Sources' -o -path './Tests' -o -path './.*' -o -name '*.xcodeproj' -o -name '*.xcworkspace' \) -prune -o -type f -name '*.swift' ! -name 'Package.swift' -print | LC_ALL=C sort)
+EOF
+    [ -z "$missing" ]
+  ); then
+    exit 1
   fi
 fi
 
@@ -131,13 +176,13 @@ if command -v swiftlint >/dev/null 2>&1 && { [ -f "$dir/.swiftlint.yml" ] || [ -
 fi
 
 if [ "$mode" = "fast" ]; then
-  if ! out=$(cd "$pkg_dir" && swift build --disable-sandbox 2>&1 </dev/null); then
+  if ! out=$(cd "$pkg_dir" && swift build --disable-sandbox --config-path "$pkg_dir/.build/swiftpm-config" --security-path "$pkg_dir/.build/swiftpm-security" 2>&1 </dev/null); then
     echo "swift jig: swift build failed in '$pkg_dir':"
     printf '%s\n' "$out" | tail -n 40
     failed=1
   fi
 else
-  if ! out=$(cd "$pkg_dir" && swift test --disable-sandbox 2>&1 </dev/null); then
+  if ! out=$(cd "$pkg_dir" && swift test --disable-sandbox --config-path "$pkg_dir/.build/swiftpm-config" --security-path "$pkg_dir/.build/swiftpm-security" 2>&1 </dev/null); then
     echo "swift jig: swift test failed in '$pkg_dir':"
     printf '%s\n' "$out" | tail -n 40
     failed=1

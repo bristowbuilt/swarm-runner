@@ -85,12 +85,28 @@ fn argv(items: &[&str]) -> Vec<String> {
 }
 
 /// `swift test` for the package at `<worktree>` or, failing that, `<worktree>/ios` (the
-/// swift jig's discovery order). `--disable-sandbox`: macOS forbids the nested
-/// `sandbox-exec` `SwiftPM` uses for `Package.swift` inside the Seatbelt sandbox.
+/// swift jig's discovery order). `--disable-sandbox` avoids macOS's nested `sandbox-exec`
+/// ban, and `--config-path` / `--security-path` keep `SwiftPM` config and trust state inside
+/// `.build/` so host `~/Library/org.swift.swiftpm` stays read-only while
+/// `~/Library/Caches/org.swift.swiftpm` remains active.
 fn swift_test_command(worktree: &Path) -> Vec<String> {
     let mut cmd = argv(&["swift", "test", "--disable-sandbox"]);
     if !worktree.join("Package.swift").exists() && worktree.join("ios/Package.swift").exists() {
-        cmd.extend(argv(&["--package-path", "ios"]));
+        cmd.extend(argv(&[
+            "--package-path",
+            "ios",
+            "--config-path",
+            "ios/.build/swiftpm-config",
+            "--security-path",
+            "ios/.build/swiftpm-security",
+        ]));
+    } else {
+        cmd.extend(argv(&[
+            "--config-path",
+            ".build/swiftpm-config",
+            "--security-path",
+            ".build/swiftpm-security",
+        ]));
     }
     cmd
 }
@@ -159,13 +175,25 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         let cargo = v(&["cargo", "test", "--quiet", "--color", "never"]);
-        let swift = v(&["swift", "test", "--disable-sandbox"]);
+        let swift = v(&[
+            "swift",
+            "test",
+            "--disable-sandbox",
+            "--config-path",
+            ".build/swiftpm-config",
+            "--security-path",
+            ".build/swiftpm-security",
+        ]);
         let ios = v(&[
             "swift",
             "test",
             "--disable-sandbox",
             "--package-path",
             "ios",
+            "--config-path",
+            "ios/.build/swiftpm-config",
+            "--security-path",
+            "ios/.build/swiftpm-security",
         ]);
         let paths = v(&["tests/a.rs", "Tests/A.swift", "tests/b.rs", "Tests/B.swift"]);
         let fallback = v(&["make", "test"]);

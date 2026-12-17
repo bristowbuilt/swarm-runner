@@ -229,10 +229,13 @@ pub fn command_with_path(program: &str) -> tokio::process::Command {
 }
 
 /// Per-user toolchain cache directories a build needs to write: `~/.cargo/registry`,
-/// `~/.cargo/git`, `~/.npm`, `~/.pnpm-store`, `~/.cache`, plus `~/Library/Caches` and `~/Library/org.swift.swiftpm`
-/// (`SwiftPM`'s package cache) on macOS and `%LOCALAPPDATA%`/`%APPDATA%` on Windows. `~/.cargo` itself (its `config.toml` and `bin/`) and
-/// `~/.rustup` are deliberately excluded so a sandboxed agent cannot reconfigure or replace host
-/// toolchains. Only absolute, de-duplicated paths are returned; they need not exist yet.
+/// `~/.cargo/git`, `~/.npm`, `~/.pnpm-store`, `~/.cache`, plus `~/Library/Caches` (covering
+/// `SwiftPM`'s `~/Library/Caches/org.swift.swiftpm` package cache) on macOS and
+/// `%LOCALAPPDATA%`/`%APPDATA%` on Windows. `~/.cargo` itself (`config.toml`, `bin/`),
+/// `~/.rustup`, and `~/Library/org.swift.swiftpm` (`configuration/`, `security/`) are
+/// deliberately excluded so a sandboxed agent cannot reconfigure or replace host toolchains,
+/// mirrors, registries, or trust fingerprints. Only absolute, de-duplicated paths are returned;
+/// they need not exist yet.
 pub fn default_toolchain_cache_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(home) = user_home_dir() {
@@ -244,7 +247,7 @@ pub fn default_toolchain_cache_dirs() -> Vec<PathBuf> {
             ".cache",
         ];
         if cfg!(target_os = "macos") {
-            rels.extend(["Library/Caches", "Library/org.swift.swiftpm"]);
+            rels.push("Library/Caches");
         }
         dirs.extend(rels.into_iter().map(|r| home.join(r)));
     }

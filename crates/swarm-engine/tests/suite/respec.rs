@@ -2,11 +2,49 @@
 //! superseded, the worktree goes back to the prior spec commit, both members are told, and
 //! the ticket completes against the v2 spec.
 
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use swarm_checks::ProjectCheckRegistry;
 use swarm_core::scheduler::RunState;
 use swarm_core::spec::SpecState;
-use swarm_core::types::{Rigour, RoleId};
+use swarm_core::ticket::TicketState;
+use swarm_core::types::{Rigour, RoleId, UsageMetrics};
+use swarm_drivers::MockDriverExecutor;
+use swarm_engine::EngineManager;
 
-use crate::common::{Harness, Res, Script, WAIT, git, spec};
+use crate::common::{
+    Harness, Res, Script, WAIT, commit_all, engine_options, git, respond, spec, write,
+};
+
+fn init_respec_repo(tmp: &Path, jig: &str) -> Res<(PathBuf, PathBuf, PathBuf)> {
+    let repo = tmp.join("repo");
+    let home = tmp.join("hub");
+    std::fs::create_dir_all(&repo)?;
+    git(&repo, &["init", "-q", "-b", "main"])?;
+    for (k, v) in [
+        ("user.name", "Owner"),
+        ("user.email", "owner@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(&repo, &["config", k, v])?;
+    }
+    write(&repo, ".swarm.toml", "[project]\njigs = [\"sh\"]\n")?;
+    write(&repo, ".swarm/jigs/sh/check", jig)?;
+    write(&repo, "src/base.txt", "base\n")?;
+    commit_all(&repo, "initial")?;
+    let cfg = home.join("owner-config.toml");
+    write(
+        &home,
+        "owner-config.toml",
+        "[sandbox]\nmode = \"off\"\n\n\
+         [models.default]\ndriver = \"claude_cli\"\nprovider = \"anthropic\"\nmodel = \"claude-sonnet\"\n\n\
+         [models.roles.verifier]\ndriver = \"acp\"\nprovider = \"antigravity\"\nmodel = \"gemini-pro\"\n",
+    )?;
+    Ok((repo, home, cfg))
+}
 
 const REASON: &str = "locked stub cannot be overridden";
 
@@ -74,5 +112,161 @@ async fn respec_ticket_resets_the_worktree_and_completes_on_a_new_spec() -> Res<
     assert!(merged_spec.starts_with("# v2"), "{merged_spec}");
     let built = git(&h.repo, &["show", &format!("{head}:src/t1.txt")])?;
     assert_eq!(built, "done-t1");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn respec_from_building_after_real_builder_commit_discards_builder_code() -> Res<()> {
+    let tmp = tempfile::tempdir()?;
+    let marker = tmp.path().join("fast-check-once");
+    let jig = format!(
+        "#!/bin/sh\n\
+         if [ \"$SWARM_CHECK_MODE\" = \"fast\" ] && [ ! -f '{}' ]; then\n\
+           touch '{}'\n\
+           echo 'missing tool during building'\n\
+           exit 2\n\
+         fi\n\
+         exit 0\n",
+        marker.display(),
+        marker.display()
+    );
+    let (repo, home, cfg) = init_respec_repo(tmp.path(), &jig)?;
+    let script = Script::default();
+    let views = Arc::clone(&script.spec_views);
+    let mock = Arc::new(MockDriverExecutor::with_handler(move |req| {
+        if req.role == RoleId::Coordinator && req.prompt.contains("fast_check:t1") {
+            let text = serde_json::json!({
+                "action": "respec_ticket",
+                "ticket_id": "t1",
+                "reason": REASON,
+            })
+            .to_string();
+            return Ok(MockDriverExecutor::completed(
+                "sess-coordinator",
+                &text,
+                UsageMetrics::default(),
+            ));
+        }
+        respond(req, &script)
+    }));
+    let engine = EngineManager::open(
+        engine_options(&home, &cfg),
+        Arc::clone(&mock) as _,
+        ProjectCheckRegistry::new(),
+    )
+    .await?;
+    let repo_entry = engine.register_repo(&repo, None).await?;
+    let run = engine
+        .launch_run(spec(
+            &repo_entry.id,
+            "respec-from-building",
+            "tickets: t1",
+            Rigour::Standard,
+            None,
+        ))
+        .await?;
+    assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Completed);
+
+    let seen = views.lock().map_err(|e| e.to_string())?.clone();
+    assert_eq!(
+        seen,
+        vec![(false, false), (true, false)],
+        "worktree reset discarded the real builder commit's src/t1.txt"
+    );
+    let snap = engine.snapshot(&run).await?;
+    let states: Vec<SpecState> = snap.specs.iter().map(|s| s.state).collect();
+    assert_eq!(states, vec![SpecState::Superseded, SpecState::Locked]);
+    engine.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn respec_ticket_while_builder_is_mid_turn_is_rejected_before_mutating_state() -> Res<()> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, home, cfg) = init_respec_repo(
+        tmp.path(),
+        "#!/bin/sh\nif [ \"$SWARM_CHECK_MODE\" = \"fast\" ]; then exit 2; fi\nexit 0\n",
+    )?;
+    let t2_building = Arc::new(AtomicBool::new(false));
+    let release_t2 = Arc::new(AtomicBool::new(false));
+    let t2_in = Arc::clone(&t2_building);
+    let t2_out = Arc::clone(&release_t2);
+    let script = Script::default();
+    let mock = Arc::new(MockDriverExecutor::with_handler(move |req| {
+        if req.role == RoleId::Builder && req.member.as_str() == "build-t2" {
+            t2_in.store(true, Ordering::SeqCst);
+            let start = Instant::now();
+            while !t2_out.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(15) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return respond(req, &script);
+        }
+        if req.role == RoleId::Builder && req.member.as_str() == "build-t1" {
+            let start = Instant::now();
+            while !t2_in.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(15) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            return respond(req, &script);
+        }
+        if req.role == RoleId::Coordinator && req.prompt.contains("fast_check:t1") {
+            let text =
+                r#"{"action":"respec_ticket","ticket_id":"t2","reason":"mid-turn conflict"}"#;
+            return Ok(MockDriverExecutor::completed(
+                "sess-coordinator",
+                text,
+                UsageMetrics::default(),
+            ));
+        }
+        respond(req, &script)
+    }));
+    let engine = EngineManager::open(
+        engine_options(&home, &cfg),
+        Arc::clone(&mock) as _,
+        ProjectCheckRegistry::new(),
+    )
+    .await?;
+    let repo_entry = engine.register_repo(&repo, None).await?;
+    let run = engine
+        .launch_run(spec(
+            &repo_entry.id,
+            "busy-respec",
+            "tickets: t1 t2",
+            Rigour::Standard,
+            None,
+        ))
+        .await?;
+    assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
+    release_t2.store(true, Ordering::SeqCst);
+
+    let snap = engine.snapshot(&run).await?;
+    let t2 = snap
+        .tickets
+        .iter()
+        .find(|t| t.id.as_str() == "t2")
+        .ok_or("missing t2")?;
+    assert_eq!(
+        t2.state,
+        TicketState::Building,
+        "scheduler state must not advance when respec is rejected"
+    );
+    let t2_specs: Vec<SpecState> = snap
+        .specs
+        .iter()
+        .filter(|s| s.ticket_id.as_str() == "t2")
+        .map(|s| s.state)
+        .collect();
+    assert_eq!(
+        t2_specs,
+        vec![SpecState::Locked],
+        "t2's locked spec must not be superseded while build-t2 is mid-turn"
+    );
+    let owner_board = engine.list_messages(&run, Some("owner"), None).await?;
+    assert!(
+        owner_board
+            .iter()
+            .any(|m| m.body.contains("ticket 't2' is busy")),
+        "expected busy conflict on owner board, got {owner_board:?}"
+    );
+    engine.shutdown().await;
     Ok(())
 }

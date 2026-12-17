@@ -20,18 +20,22 @@ const DEV_LITERALS: [&str; 6] = [
     "/dev/urandom",
     "/dev/dtracehelper",
 ];
-/// PTY device nodes (`script`, `expect`, interactive CLIs) allocated through `/dev/ptmx`.
-const DEV_REGEXES: [&str; 2] = [r"^/dev/ttys[0-9]+$", r"^/dev/pty[a-z0-9]+$"];
+/// PTY slave device nodes (`script`, `expect`, interactive CLIs) allocated by this sandboxed
+/// process through `/dev/ptmx`; `com.apple.sandbox.pty` keeps foreign user terminals unwritable.
+const PTY_SLAVE_RULE: &str =
+    r#"(require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty"))"#;
 const TEMP_ROOTS: [&str; 4] = ["/dev/fd", "/tmp", "/private/tmp", "/private/var/folders"];
 
 /// Renders an SBPL profile: `(allow default)` with every file write denied except the device
-/// nodes (including the PTY nodes `/dev/ptmx`, `/dev/ttys*` and `/dev/pty*`), temp roots (`/tmp`, `/private/tmp`, `/private/var/folders`, `$TMPDIR`), the
-/// `writable_session_dirs` and, unless `read_only`, the worktree and cache roots. Login-`PATH`
-/// dirs inside caches, `<worktree>/.git` (file or directory), the hub's runtime scratch root and
-/// the profile directory itself stay unwritable. Each `denied_read_paths` entry gets trailing
-/// `(deny file-read*)` and `(deny file-write*)` rules (raw and canonical), which override the
-/// earlier allows because later SBPL rules win. Each `allowed_read_paths` file then gets a final
-/// `(allow file-read*)` literal, so one file inside a denied directory stays readable.
+/// nodes (including `/dev/ptmx` and own-allocated `/dev/ttys*` PTY slaves gated on
+/// `com.apple.sandbox.pty`), temp roots (`/tmp`, `/private/tmp`, `/private/var/folders`,
+/// `$TMPDIR`), `writable_session_dirs`, and, unless `read_only`, the worktree and cache roots.
+/// Login-`PATH` dirs inside caches, `<worktree>/.git` (file or directory), the hub's runtime
+/// scratch root, and the profile directory itself stay unwritable. Each `denied_read_paths` entry
+/// gets trailing `(deny file-read*)` and `(deny file-write*)` rules (raw and canonical), which
+/// override the earlier allows because later SBPL rules win. Each `allowed_read_paths` file then
+/// gets a final `(allow file-read*)` literal, so one file inside a denied directory stays
+/// readable.
 ///
 /// Paths must be absolute and free of control characters (`InvalidPolicy` otherwise); `\` and
 /// `"` are escaped inside SBPL strings.
@@ -45,7 +49,7 @@ pub fn render_seatbelt_profile(
     let sessions = session_dirs(policy)?;
 
     let mut allow: Vec<String> = DEV_LITERALS.iter().map(|p| literal(p)).collect();
-    allow.extend(DEV_REGEXES.iter().map(|p| format!("(regex #\"{p}\")")));
+    allow.push(PTY_SLAVE_RULE.to_owned());
     allow.extend(TEMP_ROOTS.iter().map(|p| subpath(Path::new(p))));
     if let Some(tmp) = std::env::var("TMPDIR").ok().filter(|t| !t.is_empty())
         && let Ok(tmp) = check_path("TMPDIR", &tmp)

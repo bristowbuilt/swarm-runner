@@ -12,7 +12,7 @@ use crate::models::{BoardMessage, MemberSessionRow, StoredEvent, TurnUsageRow};
 use crate::run::RunStore;
 
 const MEMBER_COLS: &str = "name, role, verifier_lens, blinded, ticket_id, provider, model, \
-    worktree_path, state, session_id, turns_used, auth_token";
+    worktree_path, state, session_id, session_cost_usd, turns_used, auth_token";
 const USAGE_COLS: &str = "member_name, ticket_id, provider, model, input_tokens, \
     output_tokens, cache_read_tokens, cost_usd, duration_ms, outcome, created_at";
 
@@ -21,18 +21,34 @@ impl RunStore {
         let MemberSessionRow {
             record: m,
             auth_token,
+            session_cost_usd: raw_cost,
         } = row.clone();
+        let _ = real(Some(raw_cost), "session_cost_usd")?;
+        if raw_cost < 0.0 {
+            return Err(StoreError::ConstraintViolation(format!(
+                "session_cost_usd={raw_cost} is negative"
+            )));
+        }
+        let session_cost_usd = if m.session_id.is_some() {
+            raw_cost
+        } else {
+            0.0
+        };
         self.db
             .write(move |conn| {
                 conn.execute(
                     &format!(
                         "INSERT INTO members ({MEMBER_COLS}) VALUES \
-                         (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
+                         (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
                          ON CONFLICT(name) DO UPDATE SET role = excluded.role, \
                          verifier_lens = excluded.verifier_lens, blinded = excluded.blinded, \
                          ticket_id = excluded.ticket_id, provider = excluded.provider, \
                          model = excluded.model, worktree_path = excluded.worktree_path, \
                          state = excluded.state, session_id = excluded.session_id, \
+                         session_cost_usd = CASE \
+                           WHEN excluded.session_id IS NULL THEN 0.0 \
+                           ELSE excluded.session_cost_usd \
+                         END, \
                          turns_used = excluded.turns_used, auth_token = excluded.auth_token"
                     ),
                     params![
@@ -46,6 +62,7 @@ impl RunStore {
                         m.worktree_path,
                         enc(&m.state)?,
                         m.session_id,
+                        session_cost_usd,
                         m.turns_used,
                         auth_token,
                     ],
@@ -101,7 +118,12 @@ impl RunStore {
         self.db
             .write(move |conn| {
                 let changed = conn.execute(
-                    "UPDATE members SET session_id = ?2 WHERE name = ?1",
+                    "UPDATE members SET session_id = ?2, \
+                     session_cost_usd = CASE \
+                       WHEN session_id IS NOT NULL AND session_id = ?2 THEN session_cost_usd \
+                       ELSE 0.0 \
+                     END \
+                     WHERE name = ?1",
                     params![name, session],
                 )?;
                 expect_one(changed, "member", name)
@@ -270,6 +292,8 @@ fn event_from_row(row: &Row<'_>) -> Result<StoredEvent, StoreError> {
 
 fn member_from_row(row: &Row<'_>) -> Result<MemberSessionRow, StoreError> {
     let c = Cols::new(row, "members");
+    let session_id = c.opt_text("session_id")?;
+    let raw_cost = c.non_neg_real("session_cost_usd")?;
     Ok(MemberSessionRow {
         record: MemberRecord {
             name: c.id("name")?,
@@ -281,10 +305,11 @@ fn member_from_row(row: &Row<'_>) -> Result<MemberSessionRow, StoreError> {
             model: c.text("model")?,
             worktree_path: c.opt_text("worktree_path")?,
             state: c.en("state")?,
-            session_id: c.opt_text("session_id")?,
+            session_id: session_id.clone(),
             turns_used: c.uint("turns_used")?,
         },
         auth_token: c.text("auth_token")?,
+        session_cost_usd: if session_id.is_some() { raw_cost } else { 0.0 },
     })
 }
 

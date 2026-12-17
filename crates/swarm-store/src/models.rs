@@ -110,10 +110,14 @@ pub struct PrBabysitterRecord {
 /// `run.db` `members` row. The resumable session id lives in `record.session_id`;
 /// `auth_token` is the member's MCP bearer token and never leaves the store
 /// through `RunSnapshot`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemberSessionRow {
     pub record: MemberRecord,
     pub auth_token: String,
+    /// Cumulative spend attributed to `record.session_id` (reset to `0.0` when `session_id`
+    /// clears or changes).
+    #[serde(default)]
+    pub session_cost_usd: f64,
 }
 
 /// `run.db` `turn_usage` row.

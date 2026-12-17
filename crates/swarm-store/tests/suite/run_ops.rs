@@ -25,6 +25,7 @@ fn builder(name: &str, token: &str) -> crate::common::Res<MemberSessionRow> {
             turns_used: 0,
         },
         auth_token: token.to_owned(),
+        session_cost_usd: 0.0,
     })
 }
 
@@ -43,6 +44,34 @@ async fn member_crud_and_token_lookup() -> TestResult {
         .update_member_session(&row.record.name, Some("sess-42"))
         .await?;
     row.record.session_id = Some("sess-42".to_owned());
+    assert_eq!(store.get_member(&row.record.name).await?, Some(row.clone()));
+
+    // `session_cost_usd` persists with an active session and resets to 0.0 when `session_id`
+    // changes or clears.
+    row.session_cost_usd = 1.75;
+    store.upsert_member(&row).await?;
+    assert_eq!(store.get_member(&row.record.name).await?, Some(row.clone()));
+    store
+        .update_member_session(&row.record.name, Some("sess-42"))
+        .await?;
+    assert_eq!(
+        store
+            .get_member(&row.record.name)
+            .await?
+            .map(|r| r.session_cost_usd),
+        Some(1.75)
+    );
+    store
+        .update_member_session(&row.record.name, Some("sess-99"))
+        .await?;
+    row.record.session_id = Some("sess-99".to_owned());
+    row.session_cost_usd = 0.0;
+    assert_eq!(store.get_member(&row.record.name).await?, Some(row.clone()));
+    row.session_cost_usd = 0.5;
+    store.upsert_member(&row).await?;
+    row.record.session_id = None;
+    store.upsert_member(&row).await?;
+    row.session_cost_usd = 0.0;
     assert_eq!(store.get_member(&row.record.name).await?, Some(row.clone()));
 
     // Upsert updates in place and keeps registration order.

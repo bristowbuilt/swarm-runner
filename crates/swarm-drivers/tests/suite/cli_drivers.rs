@@ -189,3 +189,54 @@ async fn codex_refuses_blind_turns() -> R {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn claude_deduplicates_cumulative_session_cost_across_turns_and_restarts() -> R {
+    let scene = Scene::new()?;
+    let fake = scene.script(
+        "claude-cum",
+        r#"
+prompt=$(cat)
+sid=$(printf '%s' "$prompt" | cut -d: -f1)
+cost=$(printf '%s' "$prompt" | cut -d: -f2)
+printf '{"type":"system","subtype":"init","session_id":"%s"}\n' "$sid"
+printf '{"type":"result","subtype":"success","is_error":false,"result":"ok","session_id":"%s","total_cost_usd":%s,"usage":{"input_tokens":10,"output_tokens":5}}\n' "$sid" "$cost"
+"#,
+    )?;
+    let approx = |got: Option<f64>, want: f64| {
+        assert!(
+            got.is_some_and(|v| (v - want).abs() < 1e-9),
+            "got {got:?}, want {want}"
+        );
+    };
+
+    let exec = LiveDriverExecutor::default();
+    let t1 = scene.request(DriverKind::ClaudeCli, &fake, "sess-1:0.25")?;
+    let o1 = exec.execute_turn(&t1, TURN, idle()).await?;
+    approx(o1.usage.cost_usd, 0.25);
+
+    // In-process resumed turn emits cumulative 0.60 -> charged only the 0.35 delta.
+    let mut t2 = scene.request(DriverKind::ClaudeCli, &fake, "sess-1:0.60")?;
+    t2.session_id = Some("sess-1".to_owned());
+    t2.prior_session_cost_micros = Some(250_000);
+    let o2 = exec.execute_turn(&t2, TURN, idle()).await?;
+    approx(o2.usage.cost_usd, 0.35);
+
+    // Simulated Hub restart: fresh executor has empty in-memory map, uses `prior_session_cost_micros`.
+    let restarted = LiveDriverExecutor::default();
+    let mut t3 = scene.request(DriverKind::ClaudeCli, &fake, "sess-1:1.00")?;
+    t3.session_id = Some("sess-1".to_owned());
+    t3.prior_session_cost_micros = Some(600_000);
+    let o3 = restarted.execute_turn(&t3, TURN, idle()).await?;
+    approx(o3.usage.cost_usd, 0.40);
+
+    // Brand-new session_id distinct from request.session_id must not subtract old session's spend.
+    let mut t4 = scene.request(DriverKind::ClaudeCli, &fake, "sess-2:0.15")?;
+    t4.session_id = Some("sess-1".to_owned());
+    t4.prior_session_cost_micros = Some(1_000_000);
+    let o4 = restarted.execute_turn(&t4, TURN, idle()).await?;
+    approx(o4.usage.cost_usd, 0.15);
+
+    restarted.release_run(&t4.run_id).await;
+    Ok(())
+}

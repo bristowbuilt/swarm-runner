@@ -23,8 +23,11 @@ pub fn parse_test_counts(output: &str) -> Option<TestCounts> {
         .or_else(|| parse_tap(output))
 }
 
-/// `true` when `output` carries a compiler/collection error marker, even if some other test
-/// binary in the same run still printed a summary.
+/// `true` when `output` carries a compiler/collection error marker. Rust/Python/TS runs can
+/// fail to compile one target after another target already printed a summary, whereas `swift test`
+/// builds the whole graph before running any test, so Swift compiler diagnostics are treated as a
+/// build failure only when no test summary was parsed (preventing diagnostic strings logged inside
+/// running tests from overriding real test counts).
 pub fn has_build_error(output: &str) -> bool {
     const MARKERS: [&str; 5] = [
         "error: could not compile",
@@ -38,11 +41,10 @@ pub fn has_build_error(output: &str) -> bool {
         "error: emit-module command failed",
         "error: Invalid manifest",
     ];
-    MARKERS
-        .iter()
-        .chain(&SWIFT_MARKERS)
-        .any(|m| output.contains(m))
-        || output.lines().any(is_swift_compiler_error)
+    MARKERS.iter().any(|m| output.contains(m))
+        || (parse_test_counts(output).is_none()
+            && (SWIFT_MARKERS.iter().any(|m| output.contains(m))
+                || output.lines().any(is_swift_compiler_error)))
 }
 
 /// `Foo.swift:12:5: error: …` (a compiler diagnostic has line *and* column; an `XCTest` failure
@@ -116,9 +118,9 @@ fn parse_executed(line: &str) -> Option<TestCounts> {
 }
 
 /// `XCTest` prints an `Executed …` line after every suite (each class, each `.xctest` bundle,
-/// then `Selected tests` / `All tests`). Counts the outermost one so classes are not
-/// double-counted: `All tests`, else `Selected tests`, else the sum of the bundles, else the
-/// last `Executed` line.
+/// then `Selected tests` / `All tests`). Sums the outermost tier present so classes are never
+/// double-counted while multi-bundle / multi-process runs add up: all `All tests` blocks, else
+/// all `Selected tests` blocks, else all `.xctest` bundles, else the last `Executed` line.
 fn parse_xctest(output: &str) -> Option<TestCounts> {
     let mut suite = "";
     let mut executed: Vec<(&str, TestCounts)> = Vec::new();
@@ -129,19 +131,19 @@ fn parse_xctest(output: &str) -> Option<TestCounts> {
             executed.push((suite, counts));
         }
     }
-    let last_named = |name: &str| executed.iter().rev().find(|(s, _)| *s == name);
-    if let Some((_, counts)) = last_named("All tests").or_else(|| last_named("Selected tests")) {
-        return Some(*counts);
-    }
-    let bundles: Vec<TestCounts> = executed
-        .iter()
-        .filter(|(s, _)| s.ends_with(".xctest"))
-        .map(|(_, c)| *c)
-        .collect();
-    if bundles.is_empty() {
-        return executed.last().map(|(_, c)| *c);
-    }
-    Some(bundles.into_iter().fold(TestCounts::default(), sum))
+    let sum_matching = |pred: fn(&str) -> bool| -> Option<TestCounts> {
+        let mut total: Option<TestCounts> = None;
+        for (s, c) in &executed {
+            if pred(s) {
+                total = Some(sum(total.unwrap_or_default(), *c));
+            }
+        }
+        total
+    };
+    sum_matching(|s| s == "All tests")
+        .or_else(|| sum_matching(|s| s == "Selected tests"))
+        .or_else(|| sum_matching(|s| s.ends_with(".xctest")))
+        .or_else(|| executed.last().map(|(_, c)| *c))
 }
 
 /// Swift Testing's `✔ Test run with <N> tests in <M> suites passed …` /

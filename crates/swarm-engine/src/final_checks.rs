@@ -8,10 +8,10 @@ use std::sync::Arc;
 
 use swarm_checks::{CheckContext, verify_spec_integrity};
 
-use swarm_core::gates::ProofKind;
+use swarm_core::gates::{ProofKind, has_approved_gate_override, latest_proof_passed};
 use swarm_core::ids::{CommitSha, TreeOid};
 use swarm_core::ports::{CheckOutcome, CheckStatus};
-use swarm_core::scheduler::{RunState, SchedulerEvent};
+use swarm_core::scheduler::{RunSnapshot, RunState, SchedulerEvent};
 use swarm_core::spec::{SpecRecord, SpecState};
 use swarm_git::tree::hash_spec_files;
 
@@ -19,6 +19,12 @@ use crate::context::{RunCtx, hub_actor};
 use crate::error::EngineError;
 use crate::merge::locked_spec_paths;
 use crate::time::now_utc;
+
+fn check_satisfied(snap: &RunSnapshot, tree: &TreeOid, kind: &ProofKind, gate_code: &str) -> bool {
+    latest_proof_passed(&snap.proofs, |p| {
+        p.kind == *kind && p.code_tree_oid == *tree
+    }) || has_approved_gate_override(&snap.decisions, &snap.run_id, tree, gate_code)
+}
 
 pub(crate) async fn run(
     ctx: &Arc<RunCtx>,
@@ -44,9 +50,23 @@ pub(crate) async fn run(
             check_ids: added.clone(),
         });
     }
-    report(ctx, ctx.checks.run_full_check(&check).await?)?;
+    if !check_satisfied(
+        &ctx.snap(),
+        tree,
+        &ProofKind::FullCheck,
+        "full_check_on_head",
+    ) {
+        let full_outcome = ctx.checks.run_full_check(&check).await?;
+        let passed = full_outcome.status == CheckStatus::Passed;
+        report(ctx, full_outcome)?;
+        if !passed {
+            return Ok(());
+        }
+    }
     let snap = ctx.snap();
-    if snap.rigour.requires_spec() {
+    if snap.rigour.requires_spec()
+        && !check_satisfied(&snap, tree, &ProofKind::SpecTests, "locked_spec_tests")
+    {
         if snap.state != RunState::FinalVerification {
             // An earlier failure already moved the run on; later results would be stale.
             return Ok(());
@@ -68,8 +88,17 @@ pub(crate) async fn run(
         report(ctx, outcome)?;
     }
     for id in required_project_checks.iter().chain(&added) {
-        if ctx.snap().state != RunState::FinalVerification {
+        let snap = ctx.snap();
+        if snap.state != RunState::FinalVerification {
             return Ok(());
+        }
+        if check_satisfied(
+            &snap,
+            tree,
+            &ProofKind::ProjectCheck(id.clone()),
+            "required_project_checks",
+        ) {
+            continue;
         }
         report(ctx, ctx.checks.run_project_check(&check, id).await?)?;
     }

@@ -213,7 +213,26 @@ async fn worktree_git_pointer_and_runtime_scratch_are_unwritable() -> R {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn pty_allocation_works_but_outside_writes_stay_blocked() -> R {
+    use std::process::Stdio;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
     let s = Scene::new()?;
+    let mut cmd = tokio::process::Command::new("/usr/bin/script");
+    cmd.args(["-q", "/dev/null", "/bin/sh", "-c", "tty; sleep 15"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut holder = swarm_sandbox::ManagedChild::spawn(&mut cmd)?;
+    let _hold_stdin = holder.child_mut().stdin.take();
+    let stdout = holder.child_mut().stdout.take().ok_or("no holder stdout")?;
+    let mut foreign_tty = String::new();
+    BufReader::new(stdout).read_line(&mut foreign_tty).await?;
+    let foreign_tty = foreign_tty.trim();
+    assert!(
+        foreign_tty.starts_with("/dev/ttys"),
+        "expected /dev/ttys* slave, got {foreign_tty:?}"
+    );
+
     for read_only in [false, true] {
         let p = s.policy(read_only)?;
         let pty = sh(&p, &s.wt, "script -q /dev/null sh -c 'printf PTY_OK'").await?;
@@ -222,9 +241,15 @@ async fn pty_allocation_works_but_outside_writes_stay_blocked() -> R {
             String::from_utf8_lossy(&pty.stdout).contains("PTY_OK"),
             "read_only={read_only}: {pty:?}"
         );
+        let foreign = sh(&p, &s.wt, &format!("printf HI > '{foreign_tty}'")).await?;
+        assert!(
+            !foreign.status.success(),
+            "read_only={read_only}: foreign PTY write to {foreign_tty} succeeded: {foreign:?}"
+        );
         let bad = sh(&p, &s.wt, "printf x > ../outside/pty-escape.txt").await?;
         assert!(!bad.status.success(), "outside write succeeded: {bad:?}");
     }
+    holder.terminate().await?;
     assert!(!s.base.join("outside/pty-escape.txt").exists());
     Ok(())
 }

@@ -25,8 +25,7 @@ fn writable_profile_denies_writes_except_devices_temp_worktree_and_caches() -> R
         r#"(literal "/dev/tty")"#,
         r#"(literal "/dev/urandom")"#,
         r#"(literal "/dev/ptmx")"#,
-        r#"(regex #"^/dev/ttys[0-9]+$")"#,
-        r#"(regex #"^/dev/pty[a-z0-9]+$")"#,
+        r#"(require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty"))"#,
         r#"(subpath "/dev/fd")"#,
         r#"(subpath "/tmp")"#,
         r#"(subpath "/private/tmp")"#,
@@ -38,6 +37,10 @@ fn writable_profile_denies_writes_except_devices_temp_worktree_and_caches() -> R
     ] {
         assert!(out.contains(needle), "missing {needle} in\n{out}");
     }
+    assert!(
+        !out.contains("/dev/pty"),
+        "dead-weight BSD /dev/pty* rule must be absent:\n{out}"
+    );
     assert!(
         !out.contains("(deny file-read*"),
         "no denied paths, no read rule"
@@ -56,11 +59,11 @@ fn read_only_profile_omits_worktree_and_cache_write_rules() -> R {
     assert!(out.contains(r#"(literal "/dev/null")"#) && out.contains(r#"(subpath "/tmp")"#));
     for pty in [
         r#"(literal "/dev/ptmx")"#,
-        r#"(regex #"^/dev/ttys[0-9]+$")"#,
-        r#"(regex #"^/dev/pty[a-z0-9]+$")"#,
+        r#"(require-all (regex #"^/dev/ttys[0-9]+$") (extension "com.apple.sandbox.pty"))"#,
     ] {
         assert!(out.contains(pty), "read-only missing {pty} in\n{out}");
     }
+    assert!(!out.contains("/dev/pty"), "{out}");
     // A read-only judge may omit the worktree entirely.
     render_seatbelt_profile(&policy(SandboxMode::Enforced, "", true), &[])?;
     Ok(())

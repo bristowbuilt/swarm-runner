@@ -126,6 +126,13 @@ async fn run_loop(ctx: Arc<RunCtx>, mut rx: mpsc::UnboundedReceiver<Msg>) {
 impl RunLoop {
     /// Advances the scheduler; a task event that arrives while paused is deferred.
     async fn apply(&mut self, event: SchedulerEvent, deferrable: bool) -> Result<(), EngineError> {
+        if let SchedulerEvent::TicketRespecced { ticket_id, .. } = &event
+            && self.ticket_busy(ticket_id)
+        {
+            return Err(EngineError::Conflict(format!(
+                "ticket '{ticket_id}' is busy; cannot respec while a task is running in its worktree"
+            )));
+        }
         let prev = self.ctx.snap();
         let mut next = prev.clone();
         match WorkflowScheduler::advance(&mut next, event.clone()) {

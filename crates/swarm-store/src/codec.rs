@@ -162,6 +162,14 @@ impl<'a, 'stmt> Cols<'a, 'stmt> {
     pub(crate) fn opt_real(&self, column: &'static str) -> Result<Option<f64>, StoreError> {
         self.get(column)
     }
+
+    pub(crate) fn non_neg_real(&self, column: &'static str) -> Result<f64, StoreError> {
+        let v: f64 = self.get(column)?;
+        if !v.is_finite() || v < 0.0 {
+            return Err(self.corrupt(column, format!("{v} is negative or non-finite")));
+        }
+        Ok(v)
+    }
 }
 
 /// Runs `sql` and decodes every row with `decode`, stopping at the first corrupt row.

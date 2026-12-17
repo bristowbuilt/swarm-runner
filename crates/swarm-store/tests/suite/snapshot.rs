@@ -26,6 +26,7 @@ fn member_row(
             turns_used: 4,
         },
         auth_token: token.to_owned(),
+        session_cost_usd: 1.25,
     })
 }
 

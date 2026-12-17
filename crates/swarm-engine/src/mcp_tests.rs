@@ -80,6 +80,7 @@ async fn server(tmp: &std::path::Path) -> Res<(AgentMcpServer, MemberRecord, Mem
         let row = MemberSessionRow {
             record: rec.clone(),
             auth_token: token.to_owned(),
+            session_cost_usd: 0.0,
         };
         store.upsert_member(&row).await?;
     }
@@ -151,6 +152,7 @@ async fn blind_judge_and_coordinator_tool_surfaces() -> Res<()> {
     let row = MemberSessionRow {
         record: judge,
         auth_token: "judge-token".to_owned(),
+        session_cost_usd: 0.0,
     };
     let path = server.write_member_config(&row).await?;
     let text = std::fs::read_to_string(&path)?;

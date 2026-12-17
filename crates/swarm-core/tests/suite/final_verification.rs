@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use swarm_core::council::{AuditVerdict, FindingSeverity};
 use swarm_core::error::CoreError;
 use swarm_core::gates::{DecisionStatus, ProofKind};
 use swarm_core::ids::{CommitSha, RunId};
@@ -10,9 +11,9 @@ use swarm_core::scheduler::{
 use swarm_core::types::{BudgetConfig, BudgetStatus, ModelFamily, Rigour};
 
 use crate::support::{
-    Actions, R, TS, adv, commit, fast_check, final_check, finish_ticket, judge, launch, member,
-    merge_with, opened_card, pass_final_checks, resolve, sha, signoff, snapshot, ticket,
-    two_families, usage,
+    Actions, R, TS, adv, audit, commit, fast_check, final_check, finding, finish_ticket, judge,
+    launch, locked_hashes, member, merge_with, opened_card, pass_final_checks, resolve, run_root,
+    sha, signoff, snapshot, ticket, two_families, usage,
 };
 
 fn project_check(
@@ -238,5 +239,117 @@ fn approved_final_check_overrides_start_the_blind_council_instead_of_waiving_it(
         }]
     );
     assert_eq!(snap.state, RunState::Completed);
+    Ok(())
+}
+
+#[test]
+fn gate_override_after_council_fix_round_starts_second_blind_council() -> R {
+    let mut snap = snapshot(Rigour::Standard, &two_families(), &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    finish_ticket(&mut snap, "t1", "spec-1", '1')?;
+    pass_final_checks(&mut snap)?;
+
+    // Council round 1 finds a P1 -> confirmed -> council fix merged with 1 unreviewed commit.
+    judge(&mut snap, 0, vec![finding(FindingSeverity::P1, "src/a.rs")])?;
+    judge(&mut snap, 1, vec![])?;
+    audit(&mut snap, 1, "auditor-1", AuditVerdict::Confirmed)?;
+    let hashes = locked_hashes(&snap);
+    adv(
+        &mut snap,
+        SchedulerEvent::CouncilFixMerged {
+            round_id: "council-1".to_owned(),
+            run_root: run_root('2', 1, 2, &hashes)?,
+        },
+    )?;
+
+    // On the post-fix tree, `full_check` fails, `spec_tests` passes, and the owner overrides
+    // `full_check_on_head`; even though `no_unreviewed_commits` is also present until the
+    // council passes, `council_or_complete` must start round 2 instead of opening a waiver card.
+    final_check(&mut snap, ProofKind::FullCheck, CheckStatus::Failed)?;
+    final_check(&mut snap, ProofKind::SpecTests, CheckStatus::Passed)?;
+    let asked = adv(
+        &mut snap,
+        SchedulerEvent::GateOverrideRequested {
+            gate_id: "full_check_on_head".to_owned(),
+            reason: "known flake".to_owned(),
+        },
+    )?;
+    let started = resolve(
+        &mut snap,
+        &opened_card(&asked)?,
+        DecisionStatus::Approved,
+        None,
+    )?;
+    assert!(
+        started
+            .iter()
+            .any(|a| matches!(a, SchedulerAction::StartBlindCouncil { .. })),
+        "{started:?}"
+    );
+    assert!(
+        !started
+            .iter()
+            .any(|a| matches!(a, SchedulerAction::OpenDecisionCard { .. })),
+        "{started:?}"
+    );
+    assert_eq!(snap.state, RunState::BlindCouncil);
+
+    judge(&mut snap, 0, vec![])?;
+    let done = judge(&mut snap, 1, vec![])?;
+    assert_eq!(
+        done,
+        vec![SchedulerAction::CompleteRun {
+            waived_gates: vec!["full_check_on_head".to_owned()],
+        }]
+    );
+    assert_eq!(snap.state, RunState::Completed);
+    Ok(())
+}
+
+#[test]
+fn waiving_full_check_before_spec_tests_ran_dispatches_final_checks_then_council() -> R {
+    let mut snap = snapshot(Rigour::Standard, &two_families(), &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    finish_ticket(&mut snap, "t1", "spec-1", '1')?;
+    final_check(&mut snap, ProofKind::FullCheck, CheckStatus::Failed)?;
+
+    let asked = adv(
+        &mut snap,
+        SchedulerEvent::GateOverrideRequested {
+            gate_id: "full_check_on_head".to_owned(),
+            reason: "toolchain flake".to_owned(),
+        },
+    )?;
+    let actions = resolve(
+        &mut snap,
+        &opened_card(&asked)?,
+        DecisionStatus::Approved,
+        None,
+    )?;
+    assert_eq!(snap.state, RunState::FinalVerification);
+    assert_eq!(actions.first(), Some(&SchedulerAction::ResumeRun));
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, SchedulerAction::RunFinalChecks { .. })),
+        "{actions:?}"
+    );
+    assert_eq!(snap.decisions.len(), 1, "no second waiver card opened");
+
+    let council = final_check(&mut snap, ProofKind::SpecTests, CheckStatus::Passed)?;
+    assert!(
+        council
+            .iter()
+            .any(|a| matches!(a, SchedulerAction::StartBlindCouncil { .. })),
+        "{council:?}"
+    );
+    judge(&mut snap, 0, vec![])?;
+    let done = judge(&mut snap, 1, vec![])?;
+    assert_eq!(
+        done,
+        vec![SchedulerAction::CompleteRun {
+            waived_gates: vec!["full_check_on_head".to_owned()],
+        }]
+    );
     Ok(())
 }

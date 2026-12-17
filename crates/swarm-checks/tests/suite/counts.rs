@@ -69,6 +69,11 @@ fn swift6_xctest_counts_the_outermost_suite_plus_empty_swift_testing() {
         "{XCTEST_PASS}\u{2714} Test run with 0 tests in 0 suites passed after 0.001 seconds.\n"
     );
     assert_eq!(parse_test_counts(&out), Some(counts(407, 0)));
+    // Multiple `All tests` blocks (multi-bundle / multi-process runs) sum instead of keeping last.
+    let second_all = "Test Suite 'All tests' failed at 2026-12-16 10:00:01.000.\n\
+                      \t Executed 12 tests, with 2 failures (0 unexpected) in 0.1 (0.1) seconds\n";
+    let two_all = format!("{XCTEST_PASS}{second_all}");
+    assert_eq!(parse_test_counts(&two_all), Some(counts(407 + 12, 2)));
     // Without `All tests`, the `.xctest` bundles are summed, never the per-class suites.
     let bundles = XCTEST_PASS.replace("'All tests'", "'MoreTests.xctest'");
     assert_eq!(parse_test_counts(&bundles), Some(counts(407 + 407, 0)));
@@ -103,5 +108,12 @@ fn swift_build_errors_are_not_test_failures() {
                    XCTAssertEqual failed: (\"1\") is not equal to (\"2\")\n\
                    \u{2718} Test a() recorded an issue at ParserTests.swift:4:5: Expectation failed";
     assert!(!has_build_error(failure));
+    // Compiler-error-shaped text printed inside running test logs must never override a parsed
+    // test summary.
+    let logged_diag = "/r/Sources/App/Parser.swift:12:5: error: simulated diagnostic in test log\n\
+                       Test Suite 'All tests' failed at 2026-12-16.\n\
+                       \t Executed 3 tests, with 1 failure (0 unexpected) in 0.01 (0.01) seconds\n";
+    assert_eq!(parse_test_counts(logged_diag), Some(counts(3, 1)));
+    assert!(!has_build_error(logged_diag));
     assert_eq!(parse_test_counts("Building for debugging...\n"), None);
 }

@@ -157,6 +157,7 @@ impl PrBabysitterService {
             env: agent.env.clone(),
             prompt,
             session_id: None,
+            prior_session_cost_micros: None,
             sandbox: SandboxPolicy {
                 mode: agent.sandbox_mode,
                 read_only: false,

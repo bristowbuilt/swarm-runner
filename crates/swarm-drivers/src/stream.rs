@@ -120,14 +120,20 @@ pub(crate) struct Spawned {
 }
 
 /// Every agent's transcript store under the home dir; a blind turn may read none of them.
-const TRANSCRIPT_STORES: [&str; 7] = [
+const TRANSCRIPT_STORES: [&str; 13] = [
     ".claude/projects",
     ".codex/sessions",
     ".pi/agent/sessions",
     ".gemini/antigravity-cli/conversations",
     ".gemini/antigravity-cli/brain",
     ".gemini/antigravity-cli/annotations",
+    ".gemini/antigravity-cli/implicit",
+    ".gemini/antigravity-cli/log",
+    ".gemini/antigravity-cli/cli.log",
     ".gemini/antigravity-cli/conversation_summaries.db",
+    ".gemini/antigravity-cli/conversation_summaries.db-wal",
+    ".gemini/antigravity-cli/conversation_summaries.db-shm",
+    ".gemini/antigravity-cli/jetbox_summaries_proto.pb",
 ];
 
 /// The session and log dirs (under the home dir) each driver's agent must be able to write.

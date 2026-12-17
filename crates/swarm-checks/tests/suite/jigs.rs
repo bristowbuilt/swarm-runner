@@ -196,3 +196,81 @@ async fn fast_and_full_modes_pass_the_documented_arguments() -> TestResult {
     assert_eq!(full, format!("full|--mode|full|{wt}|"));
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn swift_jig_rejects_unregistered_xcodegen_swift_files_until_in_pbxproj() -> TestResult {
+    let repo = Repo::new()?;
+    let args_log = repo.scratch().join("swift-args.log");
+    crate::common::script(
+        repo.scratch(),
+        "bin/swift",
+        &format!("printf '%s\\n' \"$*\" >> '{}'\nexit 0", args_log.display()),
+    )?;
+    let bin = repo.scratch().join("bin");
+    let path_env = format!(
+        "{}:{}",
+        bin.display(),
+        swarm_sandbox::platform::login_shell_path()
+    );
+    let env = BTreeMap::from([("PATH".to_owned(), path_env)]);
+
+    repo.write("ios/Package.swift", "// swift-tools-version: 5.9\n")?;
+    repo.write("ios/project.yml", "name: App\n")?;
+    repo.write("ios/Sources/Core/Core.swift", "public struct Core {}\n")?;
+    repo.write("ios/Tests/CoreTests/CoreTests.swift", "struct T {}\n")?;
+    repo.write("ios/App/ExistingView.swift", "struct ExistingView {}\n")?;
+    repo.write(
+        "ios/App.xcodeproj/project.pbxproj",
+        "/* ExistingView.swift in Sources */\n",
+    )?;
+    let base = repo.commit("xcodegen base")?;
+
+    // Unregistered `ios/App/NewFile.swift` fails fast in both Fast and Full modes.
+    repo.write("ios/App/NewFile.swift", "struct NewFile {}\n")?;
+    let head = repo.commit("add unregistered file")?;
+    let jigs = JigRegistry::load_at_base(&repo.path, &base, &["swift".to_owned()]).await?;
+    let ctx = repo.ctx(&base, &head).await?;
+
+    for mode in [JigMode::Fast, JigMode::Full] {
+        let out = jigs.run(mode, &ctx, Some(&base), &env).await?;
+        assert_eq!(out.status, CheckStatus::Failed, "{mode:?}: {out:?}");
+        let excerpt = out.output_excerpt.as_deref().unwrap_or_default();
+        assert!(
+            excerpt.contains(
+                "swift jig: 'ios/App/NewFile.swift' is not registered in ios/App.xcodeproj/project.pbxproj — run 'xcodegen generate'"
+            ),
+            "{mode:?}: {excerpt}"
+        );
+    }
+    assert!(
+        !args_log.exists(),
+        "swift must not run when pbxproj is stale"
+    );
+
+    // Substring `MyNewFile.swift` in pbxproj must not satisfy `NewFile.swift`.
+    repo.write(
+        "ios/App.xcodeproj/project.pbxproj",
+        "/* ExistingView.swift in Sources */\n/* MyNewFile.swift in Sources */\n",
+    )?;
+    let head_sub = repo.commit("substring only")?;
+    let ctx_sub = repo.ctx(&base, &head_sub).await?;
+    let out_sub = jigs.run(JigMode::Full, &ctx_sub, Some(&base), &env).await?;
+    assert_eq!(out_sub.status, CheckStatus::Failed, "{out_sub:?}");
+
+    // Registering `NewFile.swift` in `project.pbxproj` passes in both Fast and Full modes.
+    repo.write(
+        "ios/App.xcodeproj/project.pbxproj",
+        "/* ExistingView.swift in Sources */\n/* NewFile.swift in Sources */\n",
+    )?;
+    let head2 = repo.commit("register file in pbxproj")?;
+    let ctx2 = repo.ctx(&base, &head2).await?;
+    for mode in [JigMode::Fast, JigMode::Full] {
+        let out = jigs.run(mode, &ctx2, Some(&base), &env).await?;
+        assert_eq!(out.status, CheckStatus::Passed, "{mode:?}: {out:?}");
+    }
+    let logged = std::fs::read_to_string(&args_log)?;
+    assert!(logged.contains("--config-path"), "{logged}");
+    assert!(logged.contains("--security-path"), "{logged}");
+    Ok(())
+}

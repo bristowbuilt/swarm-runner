@@ -23,6 +23,8 @@ builds the code, so the tests are the whole contract.
 - Implement the feature, even partially.
 - Leave `"BUILDER: edit here"` placeholders or stubs the builder cannot override inside a
   test file (e.g. a Swift `static func ... { nil }` in a locked file).
+- Pin arbitrary error or immediate-rejection behavior in a locked test when the goal or
+  referenced spec explicitly requires offline queuing, async buffering, or retry behavior.
 
 ## Submit
 Call `submit_spec`, or reply with only:

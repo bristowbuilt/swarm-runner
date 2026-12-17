@@ -11,7 +11,7 @@ use crate::error::StoreError;
 pub(crate) const HUB_MIGRATIONS: &[&str] = &[HUB_V1];
 
 /// `run.db` migrations (current version = `RUN_MIGRATIONS.len()`).
-pub(crate) const RUN_MIGRATIONS: &[&str] = &[RUN_V1];
+pub(crate) const RUN_MIGRATIONS: &[&str] = &[RUN_V1, RUN_V2];
 
 const HUB_V1: &str = "
 CREATE TABLE repos (
@@ -227,6 +227,10 @@ CREATE TABLE events (
     payload_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+";
+
+const RUN_V2: &str = "
+ALTER TABLE members ADD COLUMN session_cost_usd REAL NOT NULL DEFAULT 0.0;
 ";
 
 /// Applies every pending step in its own transaction; refuses databases written

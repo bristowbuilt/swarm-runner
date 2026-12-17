@@ -22,8 +22,14 @@ fn resolve_executable_rejects_blank_nul_and_unknown_names() {
 fn cache_dirs_are_absolute_and_unique() {
     let dirs = default_toolchain_cache_dirs();
     assert!(dirs.iter().all(|d| d.is_absolute()), "{dirs:?}");
-    // Host toolchains must never be writable from inside the sandbox.
+    // Host toolchains and SwiftPM config/security must never be writable from inside the sandbox.
     assert!(!dirs.iter().any(|d| d.ends_with(".rustup")), "{dirs:?}");
+    assert!(
+        !dirs
+            .iter()
+            .any(|d| d.to_string_lossy().contains("org.swift.swiftpm")),
+        "{dirs:?}"
+    );
     let mut sorted = dirs.clone();
     sorted.sort();
     sorted.dedup();

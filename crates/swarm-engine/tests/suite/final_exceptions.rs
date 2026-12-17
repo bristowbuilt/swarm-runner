@@ -7,10 +7,42 @@ use std::sync::Arc;
 use swarm_checks::{BoxFuture, CheckContext, CheckError, ProjectCheck, ProjectCheckRegistry};
 use swarm_core::gates::ProofKind;
 use swarm_core::ports::{CheckOutcome, CheckStatus, ProjectCheckSpec, ProjectCheckTrigger};
-use swarm_core::scheduler::RunState;
-use swarm_core::types::{Rigour, RoleId};
+use swarm_core::scheduler::{PauseReason, RunState};
+use swarm_core::types::{Rigour, RoleId, UsageMetrics};
+use swarm_drivers::MockDriverExecutor;
+use swarm_engine::{DecisionResolution, EngineManager};
 
-use crate::common::{Harness, Res, Script, WAIT, spec};
+use crate::common::{Harness, Res, Script, WAIT, commit_all, engine_options, respond, spec, write};
+
+fn init_custom_jig_repo(
+    tmp: &std::path::Path,
+    jig: &str,
+) -> Res<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)> {
+    let repo = tmp.join("repo");
+    let home = tmp.join("hub");
+    std::fs::create_dir_all(&repo)?;
+    crate::common::git(&repo, &["init", "-q", "-b", "main"])?;
+    for (k, v) in [
+        ("user.name", "Owner"),
+        ("user.email", "owner@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        crate::common::git(&repo, &["config", k, v])?;
+    }
+    write(&repo, ".swarm.toml", "[project]\njigs = [\"sh\"]\n")?;
+    write(&repo, ".swarm/jigs/sh/check", jig)?;
+    write(&repo, "src/base.txt", "base\n")?;
+    commit_all(&repo, "initial")?;
+    let cfg = home.join("owner-config.toml");
+    write(
+        &home,
+        "owner-config.toml",
+        "[sandbox]\nmode = \"off\"\n\n\
+         [models.default]\ndriver = \"claude_cli\"\nprovider = \"anthropic\"\nmodel = \"claude-sonnet\"\n\n\
+         [models.roles.verifier]\ndriver = \"acp\"\nprovider = \"antigravity\"\nmodel = \"gemini-pro\"\n",
+    )?;
+    Ok((repo, home, cfg))
+}
 
 /// Fails until `src/fix.txt` exists.
 struct NeedsFix(&'static str);
@@ -80,5 +112,176 @@ async fn concurrent_final_check_failures_wake_coordinator_once() -> Res<()> {
     );
     let fix = snap.tickets.iter().find(|t| t.id.as_str() == "fix");
     assert!(fix.is_some(), "the first exception appended the fix ticket");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fast_check_missing_tool_while_running_still_wakes_coordinator() -> Res<()> {
+    let tmp = tempfile::tempdir()?;
+    let marker = tmp.path().join("fast-check-once");
+    let jig = format!(
+        "#!/bin/sh\n\
+         if [ \"$SWARM_CHECK_MODE\" = \"fast\" ] && [ ! -f '{}' ]; then\n\
+           touch '{}'\n\
+           echo 'missing tool xyz'\n\
+           exit 2\n\
+         fi\n\
+         exit 0\n",
+        marker.display(),
+        marker.display()
+    );
+    let (repo, home, cfg) = init_custom_jig_repo(tmp.path(), &jig)?;
+    let script = Script::default();
+    let mock = Arc::new(MockDriverExecutor::with_handler(move |req| {
+        if req.role == RoleId::Coordinator && req.prompt.contains("fast_check:t1") {
+            let text = r#"{"action":"retry_ticket","ticket_id":"t1"}"#;
+            return Ok(MockDriverExecutor::completed(
+                "sess-coordinator",
+                text,
+                UsageMetrics::default(),
+            ));
+        }
+        respond(req, &script)
+    }));
+    let engine = EngineManager::open(
+        engine_options(&home, &cfg),
+        Arc::clone(&mock) as _,
+        ProjectCheckRegistry::new(),
+    )
+    .await?;
+    let repo_entry = engine.register_repo(&repo, None).await?;
+    let run = engine
+        .launch_run(spec(
+            &repo_entry.id,
+            "missing-tool",
+            "tickets: t1",
+            Rigour::Fast,
+            None,
+        ))
+        .await?;
+    assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Completed);
+
+    let coord_prompts: Vec<String> = mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.role == RoleId::Coordinator)
+        .map(|r| r.prompt)
+        .collect();
+    assert!(
+        coord_prompts
+            .iter()
+            .any(|p| p.contains("fast_check:t1") && p.contains("MissingTool")),
+        "expected fast_check:t1 MissingTool exception prompt, got {coord_prompts:?}"
+    );
+    engine.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn full_check_failure_skips_spec_tests_until_gate_override_then_runs_specs_and_council()
+-> Res<()> {
+    let tmp = tempfile::tempdir()?;
+    let full_log = tmp.path().join("full-runs.log");
+    let spec_log = tmp.path().join("spec-runs.log");
+    let jig = format!(
+        "#!/bin/sh\n\
+         if [ \"$SWARM_CHECK_MODE\" = \"full\" ]; then\n\
+           echo run >> '{}'\n\
+           echo 'flaky full check'\n\
+           exit 1\n\
+         fi\n\
+         exit 0\n",
+        full_log.display()
+    );
+    let (repo, home, cfg) = init_custom_jig_repo(tmp.path(), &jig)?;
+    let script = Script::default();
+    let mock = Arc::new(MockDriverExecutor::with_handler(move |req| {
+        if req.role == RoleId::Coordinator && req.prompt.contains("final_check_failed") {
+            let text = r#"{"action":"request_gate_override","gate_id":"full_check_on_head","reason":"flaky full check"}"#;
+            return Ok(MockDriverExecutor::completed(
+                "sess-coordinator",
+                text,
+                UsageMetrics::default(),
+            ));
+        }
+        respond(req, &script)
+    }));
+    let mut opts = engine_options(&home, &cfg);
+    let test_cmd = format!(
+        "echo run >> '{}'; n=0; for f in tests/*.sh; do [ -f \"$f\" ] && n=$((n+1)); done; \
+         echo \"1..$n\"; i=0; rc=0; for f in tests/*.sh; do [ -f \"$f\" ] || continue; i=$((i+1)); \
+         if sh \"$f\" >/dev/null 2>&1; then echo \"ok $i\"; else echo \"not ok $i\"; rc=1; fi; done; exit $rc",
+        spec_log.display()
+    );
+    opts.spec_test_command = Some(vec!["sh".to_owned(), "-c".to_owned(), test_cmd]);
+    let engine =
+        EngineManager::open(opts, Arc::clone(&mock) as _, ProjectCheckRegistry::new()).await?;
+    let repo_entry = engine.register_repo(&repo, None).await?;
+    let run = engine
+        .launch_run(spec(
+            &repo_entry.id,
+            "skip-spec-on-full-fail",
+            "tickets: t1",
+            Rigour::Standard,
+            None,
+        ))
+        .await?;
+    assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
+
+    let count_lines = |p: &std::path::Path| -> usize {
+        std::fs::read_to_string(p).map_or(0, |s| s.lines().count())
+    };
+    let paused_snap = engine.snapshot(&run).await?;
+    assert_eq!(
+        paused_snap.pause_reason,
+        Some(PauseReason::GateOverridePending)
+    );
+    assert_eq!(count_lines(&full_log), 1, "full_check ran once and failed");
+    assert_eq!(
+        count_lines(&spec_log),
+        1,
+        "only the red test ran; final spec_tests was skipped after full_check failed"
+    );
+    assert!(
+        !paused_snap
+            .proofs
+            .iter()
+            .any(|p| p.kind == ProofKind::SpecTests)
+    );
+    let card = paused_snap.decisions.last().ok_or("no override card")?;
+    assert_eq!(card.gate_id.as_deref(), Some("full_check_on_head"));
+
+    engine
+        .resolve_decision(
+            &run,
+            &card.id,
+            DecisionResolution {
+                approved: true,
+                choice: Some("Approve & Resume".to_owned()),
+                ..DecisionResolution::default()
+            },
+        )
+        .await?;
+    assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Completed);
+
+    assert_eq!(
+        count_lines(&full_log),
+        1,
+        "full_check was not re-run once waived on the current tree"
+    );
+    assert_eq!(
+        count_lines(&spec_log),
+        2,
+        "final spec_tests ran cleanly after full_check_on_head was waived"
+    );
+    let final_snap = engine.snapshot(&run).await?;
+    assert!(
+        final_snap
+            .proofs
+            .iter()
+            .any(|p| p.kind == ProofKind::SpecTests && p.passed)
+    );
+    assert!(final_snap.council.is_some(), "blind council ran and passed");
+    engine.shutdown().await;
     Ok(())
 }
