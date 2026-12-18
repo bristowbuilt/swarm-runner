@@ -1,29 +1,24 @@
 //! Environment-fault card choice drills and live in-flight rerun/dedup guards on the real
 //! engine path: waiving checks, proceeding without a judge, mixed final-check batches,
-//! in-flight merge/council-fixing rerun refusals, and concurrent judge multi-batch timeout dedup.
+//! in-flight merge/council-fixing rerun refusals.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use swarm_checks::{BoxFuture, CheckContext, CheckError, ProjectCheck, ProjectCheckRegistry};
 use swarm_core::controls::Actor;
 use swarm_core::council::{CouncilOutcome, CouncilStatus};
 use swarm_core::gates::ProofKind;
 use swarm_core::ports::{
-    CheckOutcome, CheckStatus, DomainEvent, ProjectCheckSpec, ProjectCheckTrigger, TurnOutcome,
-    TurnRequest, TurnStatus,
+    CheckOutcome, CheckStatus, DomainEvent, ProjectCheckSpec, ProjectCheckTrigger, TurnRequest,
 };
 use swarm_core::scheduler::RunState;
 use swarm_core::ticket::TicketState;
-use swarm_core::types::{Rigour, RoleId, UsageMetrics, VerifierLens};
-use swarm_drivers::MockDriverExecutor;
-use swarm_engine::DecisionResolution;
+use swarm_core::types::{Rigour, RoleId, VerifierLens};
 
 use crate::common::{Harness, Res, Script, WAIT, respond, spec};
-use crate::support::{
-    ReleaseOnDrop, approve_card, jig, ok_json, plan_or_build_large_files, quota, wait_env_card,
-};
+use crate::support::{ReleaseOnDrop, approve_card, jig, quota, wait_env_card};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn waive_check_from_env_card_reports_waived_in_judge_brief() -> Res<()> {
@@ -354,118 +349,6 @@ async fn rerun_refuses_inflight_merge_and_council_fixing_then_completes_cleanly(
         h.engine.wait_for_run(&run, WAIT).await?,
         RunState::Completed
     );
-    h.engine.shutdown().await;
-    Ok(())
-}
-
-#[expect(clippy::too_many_lines, reason = "concurrent two-judge budget drill")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn two_judges_hitting_zero_budget_do_not_collapse_in_card_dedup() -> Res<()> {
-    let entered = Arc::new(AtomicUsize::new(0));
-    let j1_calls = Arc::new(AtomicUsize::new(0));
-    let j2_calls = Arc::new(AtomicUsize::new(0));
-    let (entered_cl, j1_c, j2_c) = (
-        Arc::clone(&entered),
-        Arc::clone(&j1_calls),
-        Arc::clone(&j2_calls),
-    );
-    let script = Script::default();
-    let h = Harness::with_handler(
-        true,
-        ProjectCheckRegistry::new(),
-        move |req| {
-            if let Some(res) = plan_or_build_large_files(req, "t1", 2) {
-                return res;
-            }
-            match req.lens {
-                Some(VerifierLens::DiffReview) => Ok(ok_json(
-                    "s-v",
-                    &serde_json::json!({
-                        "approved": true, "summary": "ok",
-                        "reviewed_files": crate::support::batch_diff_files(&req.prompt)
-                    }),
-                )),
-                Some(VerifierLens::BlindJudge) => {
-                    let counter = if req.member.as_str() == "judge-1-1" {
-                        &j1_c
-                    } else {
-                        &j2_c
-                    };
-                    if counter.fetch_add(1, Ordering::SeqCst) == 0 {
-                        entered_cl.fetch_add(1, Ordering::SeqCst);
-                        let until = Instant::now() + Duration::from_secs(2);
-                        while entered_cl.load(Ordering::SeqCst) < 2 && Instant::now() < until {
-                            std::thread::sleep(Duration::from_millis(10));
-                        }
-                        Ok(TurnOutcome {
-                            session_id: None,
-                            final_text: r#"{"findings":[],"reviewed_files":["src/part1.rs"]}"#
-                                .to_owned(),
-                            status: TurnStatus::Completed,
-                            usage: UsageMetrics {
-                                duration_ms: 11_000,
-                                ..UsageMetrics::default()
-                            },
-                            error: None,
-                        })
-                    } else {
-                        assert!(
-                            req.prompt.contains("src/part2.rs")
-                                && !req.prompt.contains("diff --git a/src/part1.rs")
-                        );
-                        Ok(MockDriverExecutor::completed(
-                            "s-j-b2",
-                            r#"{"findings":[],"reviewed_files":["src/part2.rs"]}"#,
-                            UsageMetrics::default(),
-                        ))
-                    }
-                }
-                _ => respond(req, &script),
-            }
-        },
-        |opts| opts.judge_turn_timeout = Duration::from_secs(10),
-    )
-    .await?;
-    let run = h
-        .engine
-        .launch_run(
-            spec(
-                &h.repo_entry.id,
-                "both-judges-budget",
-                "g",
-                Rigour::Standard,
-                None,
-            ),
-            Actor::Owner,
-        )
-        .await?;
-    let card = h
-        .wait_until(&run, |s| {
-            s.pending_card().is_some_and(|c| c.reruns.len() == 2)
-        })
-        .await?
-        .pending_card()
-        .ok_or("expected 2 judge reruns")?
-        .clone();
-    assert_ne!(card.reruns[0].step, card.reruns[1].step);
-    h.engine
-        .resolve_decision(
-            &run,
-            &card.id,
-            DecisionResolution {
-                approved: true,
-                choice: Some("Approve & Re-run".to_owned()),
-                ..DecisionResolution::default()
-            },
-            Actor::Owner,
-        )
-        .await?;
-    assert_eq!(
-        h.engine.wait_for_run(&run, WAIT).await?,
-        RunState::Completed
-    );
-    assert_eq!(j1_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(j2_calls.load(Ordering::SeqCst), 2);
     h.engine.shutdown().await;
     Ok(())
 }

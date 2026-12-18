@@ -151,7 +151,6 @@ async fn judge_turn(
         followup_round: followup.as_ref().map_or(0, |f| f.followup_round),
         has_prior_followup: followup.is_some(),
         max_followups: MAX_COVERAGE_FOLLOWUPS,
-        budget: Some(ctx.turn_timeout_for(Some(VerifierLens::BlindJudge))),
         always_persist: true,
     };
     let mut findings = followup.map(|f| f.findings).unwrap_or_default();

@@ -1,6 +1,6 @@
 //! Step records, driven through the real check runner and engine: a failed check keeps its
-//! output across coordinator/card/judge/`InspectSteps`/restart, timed-out turns keep usage and
-//! partial text, and pre-attempt timeouts still record a resolvable `turn-N` row.
+//! output across coordinator/card/judge/`InspectSteps`/restart, and timed-out turns keep usage
+//! and partial text.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -216,39 +216,6 @@ async fn a_timed_out_turn_records_its_usage_role_and_text() -> Res<()> {
         (77, Some(0.3))
     );
     assert_eq!(turn.final_text, "planning half done");
-    service.shutdown().await;
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn pre_attempt_turn_timeout_records_real_step_resolvable_by_inspect_steps() -> Res<()> {
-    let tmp = tempfile::tempdir()?;
-    let (repo, home) = fixture(tmp.path(), false)?;
-    let mock = Arc::new(MockDriverExecutor::with_handler(respond));
-    let service = open(&home, &mock, |opts| {
-        opts.judge_turn_timeout = Duration::ZERO;
-        opts.recovery.max_rate_limit_retries = 0;
-    })
-    .await?;
-    let run = register_and_launch(&service, &repo, false, "drill", Rigour::Standard, None)
-        .await?
-        .run_id;
-    let snap = wait_snapshot(&service, &run, |s| s.state == RunState::Paused)
-        .await?
-        .snapshot;
-    let card = snap.pending_card().ok_or("expected timeout card")?;
-    assert_eq!(card.reruns.len(), 1);
-    let step = &card.reruns[0].step;
-    assert!(
-        step.strip_prefix("turn-")
-            .and_then(|n| n.parse::<i64>().ok())
-            .is_some()
-    );
-    let found = service.inspect_steps(&run, Some(step)).await?;
-    let [StepRecord::Turn { id, turn }] = found.steps.as_slice() else {
-        return Err(format!("expected single Turn step, got {:?}", found.steps).into());
-    };
-    assert_eq!((id, &turn.outcome), (step, &TurnStatus::TimedOut));
     service.shutdown().await;
     Ok(())
 }

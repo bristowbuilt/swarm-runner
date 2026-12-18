@@ -20,12 +20,11 @@ use crate::prompts::parse_reply;
 use crate::supervisor::TurnSpec;
 use crate::time::{now_utc, short_uuid};
 
-/// Parsed reply of a turn together with its step record id and total execution time spent.
+/// Parsed reply of a turn together with its step record id.
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedTurn<T> {
     pub value: T,
     pub step: String,
-    pub spent: Duration,
 }
 
 /// Bytes of a turn's final text kept in its record (the tail: the report ends there).
@@ -59,8 +58,8 @@ impl RunCtx {
         }
     }
 
-    /// One driver call with the member's MCP config, the role's time limit (optionally
-    /// capped by `timeout_cap`) and the inactivity watchdog. The backstop timer runs inside
+    /// One driver call with the member's MCP config, the role's time limit and the
+    /// inactivity watchdog. The backstop timer runs inside
     /// `LiveDriverExecutor::run` after the concurrency slot is acquired, so a queued turn
     /// never times out before it starts.
     pub(crate) async fn attempt(
@@ -68,70 +67,22 @@ impl RunCtx {
         spec: &TurnSpec,
         record: &mut MemberRecord,
         choice: &ModelChoice,
-        timeout_cap: Option<Duration>,
     ) -> Result<TurnOutcome, DriverError> {
         let request = match self.prepare(spec, record, choice).await {
             Ok(r) => r,
             Err(err) => return Err(DriverError::SpawnFailed(err.to_string())),
         };
         self.mcp.begin_turn(&spec.member);
-        let mut timeout = self.turn_timeout_for(spec.lens);
-        if let Some(cap) = timeout_cap {
-            timeout = timeout.min(cap);
-        }
+        let timeout = self.turn_timeout_for(spec.lens);
         self.shared
             .driver
             .execute_turn(&request, timeout, self.cancel.subscribe())
             .await
     }
 
-    /// Reports a `TimedOut` environment fault for `spec` when a multi-attempt or multi-batch
-    /// time budget expires before the next attempt/batch can start.
-    pub(crate) async fn report_turn_timeout(
-        &self,
-        spec: &TurnSpec,
-        step: String,
-        reason: &str,
-    ) -> Result<(), EngineError> {
-        let record = self.store.get_member(&spec.member).await?;
-        let (provider, model_name) = match record {
-            Some(r) => (r.record.provider, r.record.model),
-            None => (String::new(), String::new()),
-        };
-        let model = if provider.is_empty() && model_name.is_empty() {
-            String::new()
-        } else {
-            format!("{provider}/{model_name}")
-        };
-        let step = if step.trim().is_empty() {
-            let row_id = self
-                .store
-                .record_turn_usage(&TurnUsageRow {
-                    id: 0,
-                    member: spec.member.clone(),
-                    role: Some(spec.role),
-                    ticket_id: spec.ticket_id.clone(),
-                    provider,
-                    model: model_name,
-                    usage: UsageMetrics::default(),
-                    outcome: TurnStatus::TimedOut,
-                    final_text: String::new(),
-                    error_message: Some(reason.to_owned()),
-                    review_coverage: None,
-                    created_at_utc: now_utc(),
-                })
-                .await?;
-            format!("turn-{row_id}")
-        } else {
-            step
-        };
-        self.send_turn_failed(spec, model, step, TurnStatus::TimedOut, reason.to_owned());
-        Ok(())
-    }
-
-    /// [`Self::run_turn`] and parse its reply as `T`, returning the parsed value, step id, and
-    /// total time spent across all attempts (including one corrective retry on parse error,
-    /// which decrements `spec.timeout_cap`). A second unusable reply is reported as a failed turn.
+    /// [`Self::run_turn`] and parse its reply as `T`, returning the parsed value and step id
+    /// (after one corrective retry on parse error). A second unusable reply is reported as a
+    /// failed turn.
     pub(crate) async fn run_turn_parsed_reply<T: DeserializeOwned>(
         &self,
         spec: &TurnSpec,
@@ -139,31 +90,16 @@ impl RunCtx {
         let Some(reply) = self.run_turn(spec).await? else {
             return Ok(None);
         };
-        let mut total_spent = reply.spent;
         let err = match parse_reply(reply.submission.as_ref(), &reply.text) {
             Ok(value) => {
                 return Ok(Some(ParsedTurn {
                     value,
                     step: reply.step,
-                    spent: total_spent,
                 }));
             }
             Err(err) => err,
         };
         let mut retry = spec.clone();
-        if let Some(cap) = retry.timeout_cap {
-            let remaining = cap.saturating_sub(total_spent);
-            if remaining.is_zero() {
-                self.report_turn_timeout(
-                    spec,
-                    String::new(),
-                    "turn reached its time limit before corrective retry",
-                )
-                .await?;
-                return Ok(None);
-            }
-            retry.timeout_cap = Some(remaining);
-        }
         let _ = write!(
             retry.brief,
             "\n\n## Your previous reply was rejected\n{err}\nAnswer again, exactly as the reply \
@@ -172,12 +108,10 @@ impl RunCtx {
         let Some(reply) = self.run_turn(&retry).await? else {
             return Ok(None);
         };
-        total_spent = total_spent.saturating_add(reply.spent);
         match parse_reply(reply.submission.as_ref(), &reply.text) {
             Ok(value) => Ok(Some(ParsedTurn {
                 value,
                 step: reply.step,
-                spent: total_spent,
             })),
             Err(err) => {
                 let record = self.store.get_member(&spec.member).await?;

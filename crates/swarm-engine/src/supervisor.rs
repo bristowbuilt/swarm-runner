@@ -13,7 +13,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use serde_json::Value;
 use swarm_core::ids::{MemberName, TicketId};
@@ -50,9 +50,6 @@ pub(crate) struct TurnSpec {
     pub contract: String,
     pub avoid_family: Option<ModelFamily>,
     pub want_family: Option<ModelFamily>,
-    /// Optional total time cap across all attempts of this turn (e.g. a blind judge's shared
-    /// remaining budget across batches and follow-ups).
-    pub timeout_cap: Option<Duration>,
     /// The scheduler action this turn belongs to, with the inputs that run exactly this turn
     /// again: an environment-fault card re-runs it on approval.
     pub step: SchedulerAction,
@@ -77,7 +74,6 @@ impl TurnSpec {
             contract: String::new(),
             avoid_family: None,
             want_family: None,
-            timeout_cap: None,
         }
     }
 
@@ -94,8 +90,6 @@ pub(crate) struct TurnReply {
     pub submission: Option<Value>,
     /// The turn's step record id (`turn-<n>`).
     pub step: String,
-    /// Total execution time spent across all attempts/retries of this turn.
-    pub spent: Duration,
 }
 
 impl RunCtx {
@@ -106,7 +100,6 @@ impl RunCtx {
         let _serialized = member_lock.lock().await;
         let mut excluded = self.initial_excluded(&spec.member);
         let mut attempts: u8 = 0;
-        let mut spent = Duration::ZERO;
         let mut active: Option<(ModelChoice, MemberRecord)> = None;
         loop {
             if spec.lens == Some(VerifierLens::BlindJudge) && !self.is_expected_judge(&spec.member)
@@ -124,21 +117,14 @@ impl RunCtx {
             let (cur_choice, cur_record) = self
                 .sync_routed_member(spec, &excluded, &mut active)
                 .await?;
-            if self.budget_exhausted(spec, "", spent).await? {
-                return Ok(None);
-            }
-            let attempt_cap = spec.timeout_cap.map(|cap| cap.saturating_sub(spent));
             let attempt_start = Instant::now();
-            let mut result = self
-                .attempt(spec, cur_record, cur_choice, attempt_cap)
-                .await;
+            let mut result = self.attempt(spec, cur_record, cur_choice).await;
             let elapsed_ms = u64::try_from(attempt_start.elapsed().as_millis()).unwrap_or(u64::MAX);
             let mcp_submission = self.mcp.end_turn(&spec.member);
             if mcp_submission.is_some() {
                 rescue_accepted_submission(&mut result, *self.cancel.borrow(), elapsed_ms);
             }
             let usage = normalize_attempt_usage(&mut result, elapsed_ms);
-            spent = spent.saturating_add(Duration::from_millis(usage.duration_ms));
             let Some(step) = self.account(spec, cur_record, &result, usage).await? else {
                 return Ok(None);
             };
@@ -155,7 +141,6 @@ impl RunCtx {
                     text,
                     submission: mcp_submission,
                     step,
-                    spent,
                 }));
             };
             let decision = match self.shared.opts.recovery.decide(class, attempts) {
@@ -166,26 +151,17 @@ impl RunCtx {
             };
             match decision {
                 RecoveryDecision::Retry { delay } => {
-                    if self
-                        .budget_exhausted(spec, &step, spent.saturating_add(delay))
-                        .await?
-                    {
-                        return Ok(None);
-                    }
                     attempts = attempts.saturating_add(1);
                     tokio::time::sleep(delay).await;
-                    spent = spent.saturating_add(delay);
                 }
                 RecoveryDecision::FailOver => {
-                    if self.budget_exhausted(spec, &step, spent).await?
-                        || !self.apply_failover(
-                            spec,
-                            (cur_choice, cur_record),
-                            &mut excluded,
-                            step,
-                            &result,
-                        )
-                    {
+                    if !self.apply_failover(
+                        spec,
+                        (cur_choice, cur_record),
+                        &mut excluded,
+                        step,
+                        &result,
+                    ) {
                         return Ok(None);
                     }
                     attempts = 0;
@@ -243,20 +219,6 @@ impl RunCtx {
             Some(active) => Ok(active),
             None => unreachable!("slot initialized above"),
         }
-    }
-
-    async fn budget_exhausted(
-        &self,
-        spec: &TurnSpec,
-        step: &str,
-        projected: Duration,
-    ) -> Result<bool, EngineError> {
-        if spec.timeout_cap.is_some_and(|cap| projected >= cap) {
-            self.report_turn_timeout(spec, step.to_owned(), "turn reached its time limit")
-                .await?;
-            return Ok(true);
-        }
-        Ok(false)
     }
 
     fn is_expected_judge(&self, judge: &MemberName) -> bool {

@@ -1,5 +1,5 @@
 //! Real-path drills for multi-batch review resumption: ignored unshown file claims,
-//! time-budget expiry `TimedOut` card resumption, per-batch Hub-restart durability, and
+//! a full turn limit per judge batch, per-batch Hub-restart durability, and
 //! split-file (>160 KB) `ignored_unshown_claims` accounting.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::controls::Actor;
-use swarm_core::gates::DecisionKind;
 use swarm_core::ids::MemberName;
 use swarm_core::ports::{TurnOutcome, TurnRequest, TurnStatus};
 use swarm_core::scheduler::RunState;
@@ -160,7 +159,9 @@ async fn unshown_file_claims_are_ignored_noted_and_remaining_batches_still_run()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn multi_batch_budget_expiry_resumes_at_remaining_batches() -> Res<()> {
+/// Each batch is its own turn with the full judge limit: batch 1 plus its corrective retry
+/// running past one limit (11s > 10s) must not cut off batch 2 with a `TimedOut` card.
+async fn multi_batch_judge_gets_a_full_turn_limit_per_batch() -> Res<()> {
     let judge_calls = Arc::new(AtomicUsize::new(0));
     let judge_c = Arc::clone(&judge_calls);
     let script = Script::default();
@@ -227,27 +228,6 @@ async fn multi_batch_budget_expiry_resumes_at_remaining_batches() -> Res<()> {
             Actor::Owner,
         )
         .await?;
-    let card = wait_env_card(&h, &run).await?;
-    assert_eq!(card.kind, DecisionKind::EnvironmentFault);
-    assert!(card.body.contains("time limit"));
-    let pre_turns = h.engine.list_turn_usage(&run, false).await?;
-    let timeout_id: i64 = card.reruns[0]
-        .step
-        .strip_prefix("turn-")
-        .ok_or("bad step")?
-        .parse()?;
-    let timeout_row = pre_turns
-        .iter()
-        .find(|t| t.id == timeout_id)
-        .ok_or("no timeout row")?;
-    let batch1_row = pre_turns
-        .iter()
-        .find(|t| t.member.as_str() == "judge-1-1" && t.outcome == TurnStatus::Completed)
-        .ok_or("no batch1 row")?;
-    assert_eq!(timeout_row.outcome, TurnStatus::TimedOut);
-    assert_ne!(timeout_row.id, batch1_row.id);
-
-    approve_card(&h.engine, &run, &card, Some("Approve & Re-run")).await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
         RunState::Completed

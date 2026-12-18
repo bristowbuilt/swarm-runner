@@ -1,10 +1,10 @@
 //! Shared batched diff-review loop for all whole-diff reviewers (`DiffReview`, `SpecReview`,
 //! and `BlindJudge`): carries covered files on `turn.step` across initial batches and bounded
-//! coverage follow-ups, persists post-batch progress before each next batch starts, enforces
-//! optional total time budgets, and records `ReviewCoverage` on each completed turn's step record.
+//! coverage follow-ups, persists post-batch progress before each next batch starts, and records
+//! `ReviewCoverage` on each completed turn's step record. Every batch turn gets the role's full
+//! turn time limit; the pass is bounded by its batch count and `max_followups`.
 
 use std::collections::BTreeSet;
-use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use swarm_core::scheduler::{DiffReviewFollowup, SchedulerAction, SchedulerEvent};
@@ -40,7 +40,6 @@ pub(crate) struct ReviewLoopConfig {
     pub followup_round: u32,
     pub has_prior_followup: bool,
     pub max_followups: usize,
-    pub budget: Option<Duration>,
     pub always_persist: bool,
 }
 
@@ -52,7 +51,6 @@ pub(crate) struct ReviewLoopState {
     pub delivered: BTreeSet<String>,
     pub shown: BTreeSet<String>,
     pub ignored_unshown: BTreeSet<String>,
-    spent: Duration,
 }
 
 /// Runs initial unclipped diff batches plus up to `cfg.max_followups` targeted follow-up rounds
@@ -84,7 +82,6 @@ where
         shown: cfg.covered.clone(),
         covered: cfg.covered,
         ignored_unshown: cfg.ignored_unshown,
-        spent: Duration::ZERO,
     };
     let mut followups = usize::try_from(cfg.followup_round)
         .unwrap_or(0)
@@ -108,7 +105,6 @@ where
                 0,
                 cfg.max_followups,
                 cfg.has_prior_followup,
-                cfg.budget,
                 cfg.always_persist,
             ),
             None,
@@ -138,13 +134,7 @@ where
             &mut state,
             ext,
             &follow_batches,
-            (
-                followups,
-                cfg.max_followups,
-                true,
-                cfg.budget,
-                cfg.always_persist,
-            ),
+            (followups, cfg.max_followups, true, cfg.always_persist),
             Some(&missing),
             &mut format_batch,
             &mut update_step,
@@ -190,7 +180,6 @@ where
         followup_round: followup.as_ref().map_or(0, |f| f.followup_round),
         has_prior_followup: followup.is_some(),
         max_followups,
-        budget: None,
         always_persist: false,
     };
     let mut last_reply: Option<T> = None;
@@ -233,13 +222,7 @@ async fn run_pass<T, S, FFormat, FStep, FReply>(
     state: &mut ReviewLoopState,
     ext: &mut S,
     batches: &[DiffBatch],
-    (round, max_followups, has_prior_followup, budget, always_persist): (
-        usize,
-        usize,
-        bool,
-        Option<Duration>,
-        bool,
-    ),
+    (round, max_followups, has_prior_followup, always_persist): (usize, usize, bool, bool),
     missing: Option<&[String]>,
     format_batch: &mut FFormat,
     update_step: &mut FStep,
@@ -254,19 +237,6 @@ where
     for (idx, batch) in batches.iter().enumerate() {
         if idx > 0 || has_prior_followup {
             update_step(&mut turn.step, state, ext, round);
-        }
-        if let Some(limit) = budget {
-            let remaining = limit.saturating_sub(state.spent);
-            if (idx > 0 || round > 0) && remaining.is_zero() {
-                let msg = if round == 0 {
-                    "blind judge reached its time limit before finishing all review batches"
-                } else {
-                    "blind judge reached its time limit before coverage follow-up"
-                };
-                ctx.report_turn_timeout(turn, String::new(), msg).await?;
-                return Ok(None);
-            }
-            turn.timeout_cap = Some(remaining);
         }
         state.shown.extend(batch.shown_paths());
         state.delivered.extend(batch.completed_paths());
@@ -283,7 +253,6 @@ where
             &claimed,
         );
         record_turn_coverage(ctx, &parsed.step, &cov).await?;
-        state.spent = state.spent.saturating_add(parsed.spent);
         state.covered.extend(cov.reviewed_files);
         state.ignored_unshown.extend(cov.ignored_unshown_claims);
         if !cont {
