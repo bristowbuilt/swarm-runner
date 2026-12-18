@@ -269,3 +269,63 @@ async fn respec_ticket_while_builder_is_mid_turn_is_rejected_before_mutating_sta
     engine.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spec_review_tracks_reviewed_files_and_follows_up_missing_files() -> Res<()> {
+    use std::sync::atomic::AtomicUsize;
+    use swarm_core::types::VerifierLens;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let sr_c = Arc::clone(&calls);
+    let script = Script::default();
+    let handler = move |req: &swarm_core::ports::TurnRequest| {
+        if req.role == RoleId::Verifier && req.lens == Some(VerifierLens::SpecReview) {
+            let reviewed = if sr_c.fetch_add(1, Ordering::SeqCst) == 0 {
+                Vec::new()
+            } else {
+                assert!(req.prompt.contains("follow-up for unreviewed files"));
+                crate::common::manifest_review_files(&req.prompt)
+            };
+            return Ok(crate::support::ok_json(
+                "sess-specrev",
+                &serde_json::json!({
+                    "correctness": "pass", "simplicity": "pass", "scope_fit": "pass",
+                    "reviewed_files": reviewed,
+                }),
+            ));
+        }
+        respond(req, &script)
+    };
+    let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
+    let run = h
+        .engine
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "spec-cov",
+                "tickets: s1",
+                Rigour::Formal,
+                None,
+            ),
+            Actor::Owner,
+        )
+        .await?;
+    assert_eq!(
+        h.engine.wait_for_run(&run, WAIT).await?,
+        RunState::Completed
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let turns = h.engine.list_turn_usage(&run, false).await?;
+    let spec_turns: Vec<_> = turns
+        .iter()
+        .filter(|t| t.member.as_str().starts_with("specrev-"))
+        .collect();
+    assert_eq!(spec_turns.len(), 2);
+    let last_cov = spec_turns[1]
+        .review_coverage
+        .as_ref()
+        .ok_or("missing cov")?;
+    assert!(last_cov.is_complete() && last_cov.reviewed_files.iter().any(|p| p == "tests/s1.sh"));
+    h.engine.shutdown().await;
+    Ok(())
+}
