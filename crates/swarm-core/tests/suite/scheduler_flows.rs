@@ -334,7 +334,7 @@ fn missing_tool_pauses_on_an_environment_card_instead_of_bouncing_builder() -> R
         Some(CheckStatus::MissingTool)
     );
 
-    crate::authority_rules::approve_choice(&mut snap, &card, "Approve & Re-run")?;
+    crate::controls::approve_choice(&mut snap, &card, "Approve & Re-run")?;
     assert_eq!(snap.state, before);
     let bounced = fast_check(&mut snap, "t1", 'a', CheckStatus::Failed)?;
     assert_eq!(
@@ -360,7 +360,7 @@ fn final_check_environment_failure_pauses_and_approval_resumes_verification() ->
     let card = opened_card(&actions)?;
     assert!(no_coordinator_wake(&actions), "{actions:?}");
     assert_eq!(snap.pause_reason, Some(PauseReason::EnvironmentFault));
-    crate::authority_rules::approve_choice(&mut snap, &card, "Approve & Re-run")?;
+    crate::controls::approve_choice(&mut snap, &card, "Approve & Re-run")?;
     assert_eq!(snap.state, RunState::FinalVerification);
     Ok(())
 }

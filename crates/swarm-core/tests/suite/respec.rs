@@ -164,3 +164,73 @@ fn respec_rejects_spec_less_rigours_blank_reasons_and_idle_or_finished_tickets()
     }
     Ok(())
 }
+
+#[test]
+fn spec_review_fault_replaces_stale_followup_and_refuses_stale_duplicate() -> R {
+    use swarm_core::ids::SpecId;
+    use swarm_core::ports::TurnStatus;
+    use swarm_core::scheduler::DiffReviewFollowup;
+    use swarm_core::spec::RedTestEvidence;
+    use swarm_core::types::VerifierLens;
+
+    let mut fsnap = snapshot(Rigour::Formal, &two_families(), &[])?;
+    launch(&mut fsnap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    let spec_id = SpecId::parse("spec-t1-v1")?;
+    adv(
+        &mut fsnap,
+        SchedulerEvent::SpecSubmitted {
+            ticket_id: crate::support::tid("t1")?,
+            spec_id: spec_id.clone(),
+            author: crate::support::member("spec-t1")?,
+            commit_sha: crate::support::sha('1')?,
+            test_paths: vec!["tests/a.rs".to_owned()],
+            non_goals: Vec::new(),
+        },
+    )?;
+    adv(
+        &mut fsnap,
+        SchedulerEvent::RedTestEvaluated {
+            ticket_id: crate::support::tid("t1")?,
+            spec_id,
+            evidence: RedTestEvidence {
+                compiled: true,
+                total_tests: 1,
+                failed_tests: 1,
+                non_hollow: true,
+                detail: "red".to_owned(),
+            },
+            check: None,
+        },
+    )?;
+    let stale_act = SchedulerAction::DispatchVerifier {
+        ticket_id: crate::support::tid("t1")?,
+        lens: VerifierLens::SpecReview,
+        commit_sha: crate::support::sha('1')?,
+        followup: None,
+    };
+    let fresh_act = SchedulerAction::DispatchVerifier {
+        ticket_id: crate::support::tid("t1")?,
+        lens: VerifierLens::SpecReview,
+        commit_sha: crate::support::sha('1')?,
+        followup: Some(DiffReviewFollowup {
+            covered_files: vec!["tests/a.rs".to_owned()],
+            followup_round: 0,
+        }),
+    };
+    let fail = |err: &str, rerun: SchedulerAction| -> R<SchedulerEvent> {
+        Ok(SchedulerEvent::TurnFailed {
+            member: crate::support::member("specrev-t1")?,
+            step: "turn-90".to_owned(),
+            model: "anthropic/sonnet".to_owned(),
+            status: TurnStatus::TimedOut,
+            error: err.to_owned(),
+            rerun,
+        })
+    };
+    let card = crate::support::opened_card(&adv(&mut fsnap, fail("t1", stale_act)?)?)?;
+    adv(&mut fsnap, fail("t2", fresh_act.clone())?)?;
+    assert!(crate::controls::approve_choice(&mut fsnap, &card, "rerun")?.contains(&fresh_act));
+    assert!(adv(&mut fsnap, fail("dup", fresh_act)?).is_err());
+    assert!(fsnap.pending_card().is_none());
+    Ok(())
+}
