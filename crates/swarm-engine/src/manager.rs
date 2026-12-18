@@ -151,19 +151,6 @@ impl EngineManager {
         Ok(self.shared.hub.list_repos().await?)
     }
 
-    /// Turns the GitHub integration (PR landing, babysitting) of a repo on or off.
-    pub async fn update_repo_github(
-        &self,
-        repo_id: &RepoId,
-        github_enabled: bool,
-    ) -> Result<HubRepoEntry, EngineError> {
-        let repo = self.repo(repo_id).await?;
-        let hub = &self.shared.hub;
-        hub.update_repo_settings(repo_id, &repo.default_base_branch, github_enabled)
-            .await?;
-        self.repo(repo_id).await
-    }
-
     pub(crate) async fn repo(&self, repo_id: &RepoId) -> Result<HubRepoEntry, EngineError> {
         self.shared
             .hub

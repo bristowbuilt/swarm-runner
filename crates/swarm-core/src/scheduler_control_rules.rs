@@ -17,6 +17,9 @@ use crate::spec::SpecState;
 use crate::ticket::TicketState;
 use crate::types::{AGENT_MAX_TURN_CAP_MULTIPLIER, ModelFamily, RoleId, VerifierLens};
 
+const OWNER_UI_HINT: &str =
+    "the owner must answer it in the Hub UI or local CLI, never through MCP";
+
 /// Whether an agent (`hub-mcp`) may run a mutating run/ticket/model control on `snapshot`.
 /// Refuses whenever any decision card is pending or an explicit owner pause is active.
 pub fn require_agent_control_allowed(
@@ -24,28 +27,28 @@ pub fn require_agent_control_allowed(
     action: &str,
 ) -> Result<(), CoreError> {
     if let Some(card) = snapshot.pending_card() {
-        return Err(CoreError::InvalidTransition {
-            from: snapshot.state.as_str().to_owned(),
-            event: action.to_owned(),
-            reason: format!(
+        return Err(CoreError::invalid_transition(
+            snapshot.state.as_str(),
+            action,
+            format!(
                 "run '{}' is waiting on owner decision card '{}' ({:?}): an agent cannot \
                  {action}; the owner must approve it in the Hub UI or local CLI",
                 snapshot.run_id, card.id, card.kind
             ),
-        });
+        ));
     }
     if snapshot.state == RunState::Paused
         && snapshot.pause_reason == Some(PauseReason::OwnerRequested)
     {
-        return Err(CoreError::InvalidTransition {
-            from: snapshot.state.as_str().to_owned(),
-            event: action.to_owned(),
-            reason: format!(
+        return Err(CoreError::invalid_transition(
+            snapshot.state.as_str(),
+            action,
+            format!(
                 "run '{}' is paused by the owner (owner-only): an agent cannot {action}; wait \
                  for the owner to resume it in the Hub UI or local CLI",
                 snapshot.run_id
             ),
-        });
+        ));
     }
     Ok(())
 }
@@ -81,25 +84,20 @@ pub fn check_decision_resolution_authority(
     if actor.is_owner() {
         return Ok(());
     }
-    let refuse = |reason: String| CoreError::InvalidTransition {
-        from: snapshot.state.as_str().to_owned(),
-        event: "DecisionResolved".to_owned(),
-        reason,
+    let refuse = |reason: String| {
+        CoreError::invalid_transition(snapshot.state.as_str(), "DecisionResolved", reason)
     };
     if status != DecisionStatus::Approved {
         return Err(refuse(format!(
             "rejecting decision card '{}' (cancelling the run) is owner-only: an agent may \
-             never reject any decision card; the owner must answer it in the Hub UI or local CLI, \
-             never through MCP",
+             never reject any decision card; {OWNER_UI_HINT}",
             card.id
         )));
     }
     if new_max_cost_usd.is_some() {
-        return Err(refuse(
-            "raising max_cost_usd is owner-only; the owner must approve it in the Hub UI or \
-             local CLI, never through MCP"
-                .to_owned(),
-        ));
+        return Err(refuse(format!(
+            "raising max_cost_usd is owner-only; {OWNER_UI_HINT}"
+        )));
     }
     if !is_agent_resolvable_card(snapshot, card) {
         return Err(refuse(owner_card_refusal_detail(snapshot, card)));
@@ -113,8 +111,7 @@ pub fn check_decision_resolution_authority(
         return Err(refuse(format!(
             "raising max_turns_per_worker to {requested} exceeds the agent turn-cap ceiling \
              of {ceiling} ({AGENT_MAX_TURN_CAP_MULTIPLIER}x the run's initial cap of \
-             {initial}): higher turn caps are owner-only; the owner must approve it in the \
-             Hub UI or local CLI, never through MCP"
+             {initial}): higher turn caps are owner-only; {OWNER_UI_HINT}"
         )));
     }
     Ok(())
@@ -122,12 +119,13 @@ pub fn check_decision_resolution_authority(
 
 fn owner_card_refusal_detail(snapshot: &RunSnapshot, card: &DecisionCard) -> String {
     if snapshot.pause_reason == Some(PauseReason::OwnerRequested) {
-        format!(
+        return format!(
             "run '{}' is paused by the owner (owner-only): an agent cannot approve decision \
              card '{}'; wait for the owner in the Hub UI or local CLI",
             snapshot.run_id, card.id
-        )
-    } else if card.kind == DecisionKind::BudgetPause
+        );
+    }
+    let prefix = if card.kind == DecisionKind::BudgetPause
         && card.gate_id.as_deref() == Some(BUDGET_TURN_CAP_GATE_ID)
         && !is_cost_cap_tripped(snapshot)
         && is_agent_turn_cap_ceiling_reached(snapshot)
@@ -139,32 +137,29 @@ fn owner_card_refusal_detail(snapshot: &RunSnapshot, card: &DecisionCard) -> Str
             format!(
                 "decision card '{}' reached the agent turn-cap ceiling ({ceiling} turns; \
                  {AGENT_MAX_TURN_CAP_MULTIPLIER}x the run's initial cap of {initial}): \
-                 raising max_turns_per_worker further is owner-only; the owner must answer it \
-                 in the Hub UI or local CLI, never through MCP",
+                 raising max_turns_per_worker further is owner-only",
                 card.id
             )
         } else {
             format!(
                 "decision card '{}' is on a run with no recorded initial turn cap \
-                 (owner-only): an agent cannot approve it; the owner must answer it in the \
-                 Hub UI or local CLI, never through MCP",
+                 (owner-only): an agent cannot approve it",
                 card.id
             )
         }
     } else if card.kind == DecisionKind::BudgetPause {
         format!(
             "decision card '{}' is a cost-cap budget pause (owner-only): an agent cannot \
-             approve it or raise max_cost_usd; the owner must answer it in the Hub UI or \
-             local CLI, never through MCP",
+             approve it or raise max_cost_usd",
             card.id
         )
     } else {
         format!(
-            "decision card '{}' ({:?}) is an owner gate decision: an agent cannot approve it; \
-             the owner must answer it in the Hub UI or local CLI, never through MCP",
+            "decision card '{}' ({:?}) is an owner gate decision: an agent cannot approve it",
             card.id, card.kind
         )
-    }
+    };
+    format!("{prefix}; {OWNER_UI_HINT}")
 }
 
 /// Validates and authorises a steering message inside the scheduler. Owners may steer any
@@ -315,6 +310,21 @@ pub(crate) fn is_action_moot_for_card(snapshot: &RunSnapshot, action: &Scheduler
     }
 }
 
+fn affected_judges<'a>(
+    snapshot: &RunSnapshot,
+    judges: &'a [(MemberName, ModelFamily)],
+    target: &ModelTarget,
+) -> Vec<&'a (MemberName, ModelFamily)> {
+    match target {
+        ModelTarget::Member(member) => judges.iter().filter(|(m, _)| m == member).collect(),
+        ModelTarget::Role(RoleId::Verifier) => judges
+            .iter()
+            .filter(|(m, _)| snapshot.active_member_reassignment(m).is_none())
+            .collect(),
+        ModelTarget::Role(_) => Vec::new(),
+    }
+}
+
 /// Checks whether reassigning `target` to `(provider, model, family)` would put two
 /// blind-council judges (in the active round or next planned round) onto the same model family.
 pub fn council_judge_family_conflict(
@@ -341,19 +351,10 @@ pub fn council_judge_family_conflict(
     if judges.len() < 2 {
         return None;
     }
-    let affected: Vec<&MemberName> = match target {
-        ModelTarget::Member(member) => judges
-            .iter()
-            .filter(|(m, _)| m == member)
-            .map(|(m, _)| m)
-            .collect(),
-        ModelTarget::Role(RoleId::Verifier) => judges
-            .iter()
-            .filter(|(m, _)| snapshot.active_member_reassignment(m).is_none())
-            .map(|(m, _)| m)
-            .collect(),
-        ModelTarget::Role(_) => Vec::new(),
-    };
+    let affected: Vec<&MemberName> = affected_judges(snapshot, &judges, target)
+        .into_iter()
+        .map(|(m, _)| m)
+        .collect();
     if affected.is_empty() {
         return None;
     }
@@ -412,31 +413,19 @@ pub(crate) fn apply_model_reassignment(
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     if !reassignment.actor.is_owner() {
         if reassignment.family_rule_override.is_some() {
-            return Err(CoreError::invalid_transition(
-                snapshot.state.as_str(),
+            return Err(snapshot.refuse(
                 "ModelReassigned",
-                "overriding cross-family model rules is owner-only; the owner must \
-                         approve it in the Hub UI or local CLI, never through MCP",
+                format!("overriding cross-family model rules is owner-only; {OWNER_UI_HINT}"),
             ));
         }
         require_agent_control_allowed(snapshot, "reassign models")?;
     }
     if let Some(round) = snapshot.council.as_ref() {
-        let affected: Vec<(MemberName, ModelFamily)> = match &reassignment.target {
-            ModelTarget::Member(member) => round
-                .expected_judges
-                .iter()
-                .filter(|(m, _)| m == member)
+        let affected: Vec<(MemberName, ModelFamily)> =
+            affected_judges(snapshot, &round.expected_judges, &reassignment.target)
+                .into_iter()
                 .cloned()
-                .collect(),
-            ModelTarget::Role(RoleId::Verifier) => round
-                .expected_judges
-                .iter()
-                .filter(|(m, _)| snapshot.active_member_reassignment(m).is_none())
-                .cloned()
-                .collect(),
-            ModelTarget::Role(_) => Vec::new(),
-        };
+                .collect();
         for (judge, current_family) in &affected {
             if *current_family != reassignment.family
                 && is_judge_inflight(&round.id, judge, Some(&round.submitted_judges), inflight)

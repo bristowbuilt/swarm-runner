@@ -58,12 +58,12 @@ pub enum CoreError {
 impl CoreError {
     pub fn invalid_transition(
         from: impl Into<String>,
-        event: &'static str,
+        event: impl Into<String>,
         reason: impl Into<String>,
     ) -> Self {
         Self::InvalidTransition {
             from: from.into(),
-            event: event.to_owned(),
+            event: event.into(),
             reason: reason.into(),
         }
     }

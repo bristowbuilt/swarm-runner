@@ -5,22 +5,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
 
-/// `[env]` table of a config layer (owner-only).
+/// Owner-declared child environment additions (never configurable by a repo).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct EnvConfigLayer {
+pub struct EnvConfig {
     pub passthrough: Vec<String>,
     pub path: Vec<String>,
 }
 
-/// Resolved owner-declared child environment additions (never configurable by a repo).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EnvConfig {
-    #[serde(default)]
-    pub passthrough: Vec<String>,
-    #[serde(default)]
-    pub path: Vec<String>,
-}
+pub type EnvConfigLayer = EnvConfig;
 
 pub(crate) fn validate_env_layer(env: &EnvConfigLayer) -> Result<(), CoreError> {
     if env

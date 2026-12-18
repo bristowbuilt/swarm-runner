@@ -28,6 +28,17 @@ pub(crate) fn require_owner_outside_live_run(actor: Actor, action: &str) -> Resu
     )))
 }
 
+macro_rules! forward_ok {
+    ($($fn_name:ident($($arg:ident: $arg_ty:ty),*);)*) => {
+        $(
+            pub async fn $fn_name(&self, run_id: &RunId, $($arg: $arg_ty,)* actor: Actor) -> Result<OkResponse, AppError> {
+                self.engine.$fn_name(run_id, $($arg,)* actor.external()).await?;
+                Ok(OkResponse::OK)
+            }
+        )*
+    };
+}
+
 impl AppService {
     /// Launches a run under `actor`. Agents cannot raise or remove the owner's configured
     /// `max_cost_usd` ceiling.
@@ -48,17 +59,13 @@ impl AppService {
         })
     }
 
-    /// Re-runs one recorded step (`proof-N` or `turn-N`) of `run_id`.
-    pub async fn rerun_step(
-        &self,
-        run_id: &RunId,
-        step_id: &str,
-        actor: Actor,
-    ) -> Result<OkResponse, AppError> {
-        self.engine
-            .rerun_step(run_id, step_id, actor.external())
-            .await?;
-        Ok(OkResponse::OK)
+    forward_ok! {
+        rerun_step(step_id: &str);
+        pause_run();
+        resume_run();
+        cancel_run();
+        retry_ticket(ticket_id: &TicketId);
+        cancel_ticket(ticket_id: &TicketId);
     }
 
     /// Reassigns a role or named member's model under an adapter-authenticated `actor`,
@@ -81,21 +88,6 @@ impl AppService {
         Ok(self.engine.reassign_model(run_id, spec).await?)
     }
 
-    pub async fn pause_run(&self, run_id: &RunId, actor: Actor) -> Result<OkResponse, AppError> {
-        self.engine.pause_run(run_id, actor.external()).await?;
-        Ok(OkResponse::OK)
-    }
-
-    pub async fn resume_run(&self, run_id: &RunId, actor: Actor) -> Result<OkResponse, AppError> {
-        self.engine.resume_run(run_id, actor.external()).await?;
-        Ok(OkResponse::OK)
-    }
-
-    pub async fn cancel_run(&self, run_id: &RunId, actor: Actor) -> Result<OkResponse, AppError> {
-        self.engine.cancel_run(run_id, actor.external()).await?;
-        Ok(OkResponse::OK)
-    }
-
     pub async fn steer_run(
         &self,
         run_id: &RunId,
@@ -104,30 +96,6 @@ impl AppService {
     ) -> Result<OkResponse, AppError> {
         self.engine
             .steer(run_id, &req.channel, &req.message, actor.external())
-            .await?;
-        Ok(OkResponse::OK)
-    }
-
-    pub async fn retry_ticket(
-        &self,
-        run_id: &RunId,
-        ticket_id: &TicketId,
-        actor: Actor,
-    ) -> Result<OkResponse, AppError> {
-        self.engine
-            .retry_ticket(run_id, ticket_id, actor.external())
-            .await?;
-        Ok(OkResponse::OK)
-    }
-
-    pub async fn cancel_ticket(
-        &self,
-        run_id: &RunId,
-        ticket_id: &TicketId,
-        actor: Actor,
-    ) -> Result<OkResponse, AppError> {
-        self.engine
-            .cancel_ticket(run_id, ticket_id, actor.external())
             .await?;
         Ok(OkResponse::OK)
     }

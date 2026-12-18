@@ -29,6 +29,17 @@ pub struct ReassignModelSpec {
     pub actor: Actor,
 }
 
+macro_rules! forward_event {
+    ($($fn_name:ident => $method:ident($($arg:ident: $arg_ty:ty),*) => |$actor:ident| $ev:expr;)*) => {
+        $(
+            pub async fn $fn_name(&self, run_id: &RunId, $($arg: $arg_ty,)* actor: Actor) -> Result<(), EngineError> {
+                let $actor = actor.external();
+                self.$method(run_id, $ev).await
+            }
+        )*
+    };
+}
+
 impl EngineManager {
     /// Applies `event` directly to a stored (non-live) run snapshot, reconciles `hub.db`,
     /// and appends resulting domain events.
@@ -106,90 +117,23 @@ impl EngineManager {
         self.submit(run_id, event).await
     }
 
-    /// Pauses a run under `actor`; authority and pause-reason rules live in the scheduler.
-    pub async fn pause_run(&self, run_id: &RunId, actor: Actor) -> Result<(), EngineError> {
-        self.advance(
-            run_id,
-            SchedulerEvent::OwnerPaused {
-                actor: actor.external(),
-            },
-        )
-        .await
-    }
-
-    /// Resumes a paused run under `actor`; authority rules live in the scheduler.
-    pub async fn resume_run(&self, run_id: &RunId, actor: Actor) -> Result<(), EngineError> {
-        self.submit(
-            run_id,
-            SchedulerEvent::OwnerResumed {
-                actor: actor.external(),
-            },
-        )
-        .await
-    }
-
-    /// Cancels a run under `actor`; open-card and owner-pause rules live in the scheduler.
-    pub async fn cancel_run(&self, run_id: &RunId, actor: Actor) -> Result<(), EngineError> {
-        self.advance(
-            run_id,
-            SchedulerEvent::OwnerCancelled {
-                actor: actor.external(),
-            },
-        )
-        .await
-    }
-
-    /// Retries a ticket under `actor`; open-card and owner-pause rules live in the scheduler.
-    pub async fn retry_ticket(
-        &self,
-        run_id: &RunId,
-        ticket: &TicketId,
-        actor: Actor,
-    ) -> Result<(), EngineError> {
-        self.submit(
-            run_id,
-            SchedulerEvent::TicketRetried {
-                ticket_id: ticket.clone(),
-                actor: actor.external(),
-            },
-        )
-        .await
-    }
-
-    /// Cancels a ticket under `actor`; open-card and owner-pause rules live in the scheduler.
-    pub async fn cancel_ticket(
-        &self,
-        run_id: &RunId,
-        ticket: &TicketId,
-        actor: Actor,
-    ) -> Result<(), EngineError> {
-        self.submit(
-            run_id,
-            SchedulerEvent::TicketCancelled {
-                ticket_id: ticket.clone(),
-                actor: actor.external(),
-            },
-        )
-        .await
-    }
-
-    /// Posts a steering message under `actor`; validated and authorised inside the scheduler.
-    pub async fn steer(
-        &self,
-        run_id: &RunId,
-        channel: &str,
-        message: &str,
-        actor: Actor,
-    ) -> Result<(), EngineError> {
-        self.advance(
-            run_id,
-            SchedulerEvent::RunSteered {
-                channel: channel.to_owned(),
-                message: message.to_owned(),
-                actor: actor.external(),
-            },
-        )
-        .await
+    forward_event! {
+        pause_run => advance() => |actor| SchedulerEvent::OwnerPaused { actor };
+        resume_run => submit() => |actor| SchedulerEvent::OwnerResumed { actor };
+        cancel_run => advance() => |actor| SchedulerEvent::OwnerCancelled { actor };
+        retry_ticket => submit(ticket: &TicketId) => |actor| SchedulerEvent::TicketRetried {
+            ticket_id: ticket.clone(),
+            actor,
+        };
+        cancel_ticket => submit(ticket: &TicketId) => |actor| SchedulerEvent::TicketCancelled {
+            ticket_id: ticket.clone(),
+            actor,
+        };
+        steer => advance(channel: &str, message: &str) => |actor| SchedulerEvent::RunSteered {
+            channel: channel.to_owned(),
+            message: message.to_owned(),
+            actor,
+        };
     }
 
     /// Resolves a decision card under an authenticated `actor`.

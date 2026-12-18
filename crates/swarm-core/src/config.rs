@@ -65,28 +65,34 @@ pub struct RatchetConfigLayer {
     pub max_file_lines: Option<usize>,
 }
 
-/// `[planning]` table of a config layer.
+/// `[planning]` table (config layer and resolved planning guidance).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct PlanningConfigLayer {
+pub struct PlanningConfig {
     pub integration_paths: Vec<String>,
     pub notes: Option<String>,
 }
 
-/// `[checks]` table of a config layer.
+pub type PlanningConfigLayer = PlanningConfig;
+
+/// `[checks]` table (config layer and resolved repo-native verification commands).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct ChecksConfigLayer {
+pub struct ChecksConfig {
     pub fast: Vec<Vec<String>>,
     pub full: Vec<Vec<String>>,
 }
 
-/// `[review]` table of a config layer: extra glob patterns for generated/vendored files.
+pub type ChecksConfigLayer = ChecksConfig;
+
+/// `[review]` table: extra glob patterns for generated/vendored files.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct ReviewConfigLayer {
+pub struct ReviewConfig {
     pub generated_patterns: Vec<String>,
 }
+
+pub type ReviewConfigLayer = ReviewConfig;
 
 /// `[models]` table of a config layer: a default plus per-role overrides.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,26 +134,6 @@ impl Default for RatchetConfig {
             max_file_lines: 500,
         }
     }
-}
-
-/// Resolved planning guidance injected into `@coordinator` kickoff and plan review.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PlanningConfig {
-    pub integration_paths: Vec<String>,
-    pub notes: Option<String>,
-}
-
-/// Resolved repo-native verification commands executed after auto-detected language jigs.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChecksConfig {
-    pub fast: Vec<Vec<String>>,
-    pub full: Vec<Vec<String>>,
-}
-
-/// Resolved review input settings (`[review]`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReviewConfig {
-    pub generated_patterns: Vec<String>,
 }
 
 const fn default_verify_sandbox_mode() -> SandboxMode {
@@ -237,114 +223,106 @@ pub fn merge_config_layers(
     Ok(resolved)
 }
 
-fn union_into(target: &mut Vec<String>, extra: Option<&Vec<String>>) {
-    for item in extra.into_iter().flatten() {
+fn union_into<T: PartialEq + Clone>(target: &mut Vec<T>, extra: &[T]) {
+    for item in extra {
         if !target.contains(item) {
             target.push(item.clone());
         }
     }
 }
 
-fn union_argv_into(target: &mut Vec<Vec<String>>, extra: &[Vec<String>]) {
-    for cmd in extra {
-        if !target.contains(cmd) {
-            target.push(cmd.clone());
-        }
+fn set_some<T>(slot: &mut T, val: Option<T>) {
+    if let Some(v) = val {
+        *slot = v;
+    }
+}
+
+fn set_opt<T>(slot: &mut Option<T>, val: Option<T>) {
+    if val.is_some() {
+        *slot = val;
     }
 }
 
 fn apply_layer(target: &mut EffectiveConfig, layer: &ConfigLayer) {
-    if let Some(rigour) = layer.project.rigour {
-        target.rigour = rigour;
-    }
+    set_some(&mut target.rigour, layer.project.rigour);
     if let Some(jigs) = &layer.project.jigs {
         target.jigs.clone_from(jigs);
     }
-    if let Some(mode) = layer.sandbox.mode {
-        target.sandbox_mode = mode;
+    set_some(&mut target.sandbox_mode, layer.sandbox.mode);
+    set_some(&mut target.verify_sandbox_mode, layer.sandbox.verify);
+    if let Some(caches) = &layer.sandbox.extra_writable_caches {
+        union_into(&mut target.extra_writable_caches, caches);
     }
-    if let Some(verify) = layer.sandbox.verify {
-        target.verify_sandbox_mode = verify;
-    }
-    union_into(
-        &mut target.extra_writable_caches,
-        layer.sandbox.extra_writable_caches.as_ref(),
-    );
     let budget = &layer.budget;
-    if let Some(max_cost_usd) = budget.max_cost_usd {
-        target.budget.max_cost_usd = Some(max_cost_usd);
-    }
-    if let Some(turns) = budget.max_turns_per_worker {
-        target.budget.max_turns_per_worker = turns;
-    }
-    if let Some(concurrent_turns) = budget.max_concurrent_agent_turns {
-        target.budget.max_concurrent_agent_turns = concurrent_turns;
-    }
-    if let Some(concurrent_builds) = budget.max_concurrent_build_jobs {
-        target.budget.max_concurrent_build_jobs = concurrent_builds;
-    }
-    if let Some(fix_rounds) = budget.max_council_fix_rounds {
-        target.budget.max_council_fix_rounds = Some(fix_rounds);
-    }
-    for (from, to) in [
-        (
-            budget.turn_timeout_minutes,
-            &mut target.budget.turn_timeout_minutes,
-        ),
-        (
-            budget.judge_turn_timeout_minutes,
-            &mut target.budget.judge_turn_timeout_minutes,
-        ),
-        (
-            budget.turn_inactivity_minutes,
-            &mut target.budget.turn_inactivity_minutes,
-        ),
-    ] {
-        if from.is_some() {
-            *to = from;
-        }
-    }
-    union_into(
-        &mut target.ratchet.exclude_dirs,
-        layer.ratchet.exclude_dirs.as_ref(),
+    set_opt(&mut target.budget.max_cost_usd, budget.max_cost_usd);
+    set_some(
+        &mut target.budget.max_turns_per_worker,
+        budget.max_turns_per_worker,
     );
-    if let Some(max_file_lines) = layer.ratchet.max_file_lines {
-        target.ratchet.max_file_lines = max_file_lines;
+    set_some(
+        &mut target.budget.max_concurrent_agent_turns,
+        budget.max_concurrent_agent_turns,
+    );
+    set_some(
+        &mut target.budget.max_concurrent_build_jobs,
+        budget.max_concurrent_build_jobs,
+    );
+    set_opt(
+        &mut target.budget.max_council_fix_rounds,
+        budget.max_council_fix_rounds,
+    );
+    set_opt(
+        &mut target.budget.turn_timeout_minutes,
+        budget.turn_timeout_minutes,
+    );
+    set_opt(
+        &mut target.budget.judge_turn_timeout_minutes,
+        budget.judge_turn_timeout_minutes,
+    );
+    set_opt(
+        &mut target.budget.turn_inactivity_minutes,
+        budget.turn_inactivity_minutes,
+    );
+    if let Some(dirs) = &layer.ratchet.exclude_dirs {
+        union_into(&mut target.ratchet.exclude_dirs, dirs);
     }
+    set_some(
+        &mut target.ratchet.max_file_lines,
+        layer.ratchet.max_file_lines,
+    );
     for raw in &layer.planning.integration_paths {
         let trimmed = raw.trim().to_owned();
         if !trimmed.is_empty() && !target.planning.integration_paths.contains(&trimmed) {
             target.planning.integration_paths.push(trimmed);
         }
     }
-    if let Some(raw) = &layer.planning.notes {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            match &mut target.planning.notes {
-                None => target.planning.notes = Some(trimmed.to_owned()),
-                Some(existing) if existing != trimmed => {
-                    existing.push('\n');
-                    existing.push_str(trimmed);
-                }
-                Some(_) => {}
+    if let Some(trimmed) = layer
+        .planning
+        .notes
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match &mut target.planning.notes {
+            None => target.planning.notes = Some(trimmed.to_owned()),
+            Some(existing) if existing != trimmed => {
+                existing.push('\n');
+                existing.push_str(trimmed);
             }
+            Some(_) => {}
         }
     }
-    union_argv_into(&mut target.checks.fast, &layer.checks.fast);
-    union_argv_into(&mut target.checks.full, &layer.checks.full);
-    union_into(&mut target.env.passthrough, Some(&layer.env.passthrough));
-    union_into(&mut target.env.path, Some(&layer.env.path));
+    union_into(&mut target.checks.fast, &layer.checks.fast);
+    union_into(&mut target.checks.full, &layer.checks.full);
+    union_into(&mut target.env.passthrough, &layer.env.passthrough);
+    union_into(&mut target.env.path, &layer.env.path);
     union_into(
         &mut target.review.generated_patterns,
-        Some(&layer.review.generated_patterns),
+        &layer.review.generated_patterns,
     );
-    if let Some(default_model) = &layer.models.default {
-        target.default_model = Some(default_model.clone());
-    }
+    set_opt(&mut target.default_model, layer.models.default.clone());
     for (role, model) in &layer.models.roles {
         target.role_models.insert(*role, model.clone());
     }
-    if let Some(on) = layer.models.auto_failover {
-        target.auto_failover = on;
-    }
+    set_some(&mut target.auto_failover, layer.models.auto_failover);
 }

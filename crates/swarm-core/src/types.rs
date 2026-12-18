@@ -154,12 +154,6 @@ pub struct MemberRecord {
     pub turns_used: u32,
 }
 
-impl MemberRecord {
-    pub const fn is_blind(&self) -> bool {
-        self.blinded
-    }
-}
-
 /// Coarse model family used to enforce cross-family review independence.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -222,17 +216,6 @@ fn classify_tokens(raw: &str) -> Option<ModelFamily> {
         return Some(ModelFamily::OpenAi);
     }
     None
-}
-
-/// Selects the first `(provider, model)` candidate from a distinct model family.
-pub fn select_distinct_family(
-    exclude: &ModelFamily,
-    candidates: &[(String, String)],
-) -> Option<(String, String)> {
-    candidates
-        .iter()
-        .find(|(provider, model)| classify_model_family(provider, model) != *exclude)
-        .cloned()
 }
 
 /// Host concurrency limits and per-run/per-worker pause thresholds.

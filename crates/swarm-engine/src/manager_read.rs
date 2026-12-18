@@ -36,6 +36,16 @@ pub struct DoctorReport {
     pub live_runs: usize,
 }
 
+macro_rules! run_store_read {
+    ($($fn_name:ident($($arg:ident: $arg_ty:ty),*) -> $ret:ty;)*) => {
+        $(
+            pub async fn $fn_name(&self, run_id: &RunId, $($arg: $arg_ty),*) -> Result<$ret, EngineError> {
+                Ok(self.run_store(run_id).await?.$fn_name($($arg),*).await?)
+            }
+        )*
+    };
+}
+
 impl EngineManager {
     /// The Hub registry this engine writes.
     pub fn hub(&self) -> &HubStore {
@@ -109,72 +119,32 @@ impl EngineManager {
         Ok(rows.into_iter().map(|row| row.record).collect())
     }
 
-    /// Board messages, optionally of one `channel` and after `after_seq`.
-    pub async fn list_messages(
-        &self,
-        run_id: &RunId,
-        channel: Option<&str>,
-        after_seq: Option<i64>,
-    ) -> Result<Vec<BoardMessage>, EngineError> {
-        let store = self.run_store(run_id).await?;
-        Ok(store.list_messages(channel, after_seq).await?)
+    run_store_read! {
+        list_messages(channel: Option<&str>, after_seq: Option<i64>) -> Vec<BoardMessage>;
+        list_turn_usage(with_text: bool) -> Vec<TurnUsageRow>;
+        list_proofs(with_output: bool) -> Vec<(i64, ProofRecord)>;
+        get_proof(id: i64) -> Option<ProofRecord>;
+        get_turn_usage(id: i64) -> Option<TurnUsageRow>;
+        list_events(after_seq: Option<i64>) -> Vec<StoredEvent>;
+        list_council_rounds() -> Vec<CouncilRound>;
     }
 
-    /// Turn usage rows; `with_text` also loads each turn's `final_text`.
-    pub async fn list_turn_usage(
-        &self,
-        run_id: &RunId,
-        with_text: bool,
-    ) -> Result<Vec<TurnUsageRow>, EngineError> {
-        let store = self.run_store(run_id).await?;
-        Ok(store.list_turn_usage(with_text).await?)
+    fn global_config_path(&self) -> PathBuf {
+        self.shared
+            .opts
+            .global_config_path
+            .clone()
+            .unwrap_or_else(|| self.shared.opts.hub_home.join("config.toml"))
     }
 
-    /// The run's proofs (`proof-<id>`), oldest first; `with_output` also loads each output.
-    pub async fn list_proofs(
-        &self,
-        run_id: &RunId,
-        with_output: bool,
-    ) -> Result<Vec<(i64, ProofRecord)>, EngineError> {
-        Ok(self
-            .run_store(run_id)
-            .await?
-            .list_proofs(with_output)
-            .await?)
-    }
-
-    /// One proof's full record, output included.
-    pub async fn get_proof(
-        &self,
-        run_id: &RunId,
-        id: i64,
-    ) -> Result<Option<ProofRecord>, EngineError> {
-        Ok(self.run_store(run_id).await?.get_proof(id).await?)
-    }
-
-    /// One turn attempt (`turn-<id>`), final text included.
-    pub async fn get_turn_usage(
-        &self,
-        run_id: &RunId,
-        id: i64,
-    ) -> Result<Option<TurnUsageRow>, EngineError> {
-        Ok(self.run_store(run_id).await?.get_turn_usage(id).await?)
-    }
-
-    /// The run's persisted domain events after `after_seq`.
-    pub async fn list_events(
-        &self,
-        run_id: &RunId,
-        after_seq: Option<i64>,
-    ) -> Result<Vec<StoredEvent>, EngineError> {
-        Ok(self.run_store(run_id).await?.list_events(after_seq).await?)
-    }
-
-    pub async fn list_council_rounds(
-        &self,
-        run_id: &RunId,
-    ) -> Result<Vec<CouncilRound>, EngineError> {
-        Ok(self.run_store(run_id).await?.list_council_rounds().await?)
+    async fn discover_providers(
+        env_cfg: swarm_core::config::EnvConfig,
+    ) -> Result<Vec<ProviderHealth>, EngineError> {
+        tokio::task::spawn_blocking(move || {
+            swarm_drivers::providers::discover_providers_with_env(&env_cfg)
+        })
+        .await
+        .map_err(|e| EngineError::Preflight(format!("provider probe failed: {e}")))
     }
 
     /// git and provider health.
@@ -184,23 +154,10 @@ impl EngineManager {
             .as_deref()
             .and_then(gitx::parse_git_version)
             .is_some_and(|v| v >= gitx::MIN_GIT);
-        let global = self
-            .shared
-            .opts
-            .global_config_path
-            .clone()
-            .unwrap_or_else(|| self.shared.opts.hub_home.join("config.toml"));
-        let env_cfg = swarm_checks::load_global_config_layer(Some(&global))
-            .map(|layer| swarm_core::config::EnvConfig {
-                passthrough: layer.env.passthrough,
-                path: layer.env.path,
-            })
+        let env_cfg = swarm_checks::load_global_config_layer(Some(&self.global_config_path()))
+            .map(|layer| layer.env)
             .unwrap_or_default();
-        let providers = tokio::task::spawn_blocking(move || {
-            swarm_drivers::providers::discover_providers_with_env(&env_cfg)
-        })
-        .await
-        .map_err(|e| EngineError::Preflight(format!("provider probe failed: {e}")))?;
+        let providers = Self::discover_providers(env_cfg).await?;
         self.reap().await;
         let live_runs = self.runs.lock().await.len();
         Ok(DoctorReport {
@@ -249,28 +206,19 @@ impl EngineManager {
         }
         let entry = self.run_entry(run_id).await?;
         let repo = self.repo(&entry.repo_id).await?;
-        let global = self
-            .shared
-            .opts
-            .global_config_path
-            .clone()
-            .unwrap_or_else(|| self.shared.opts.hub_home.join("config.toml"));
+        let global = self.global_config_path();
         let config =
             load_effective_config_at_base(Some(&global), Path::new(&repo.path), &entry.base_sha)
                 .await?;
         let available = if let Some(list) = &self.shared.opts.available_drivers {
             list.clone()
         } else {
-            let env_cfg = config.env.clone();
-            tokio::task::spawn_blocking(move || {
-                swarm_drivers::providers::discover_providers_with_env(&env_cfg)
-            })
-            .await
-            .map_err(|e| EngineError::Preflight(format!("provider probe failed: {e}")))?
-            .into_iter()
-            .filter(|p| p.available)
-            .map(|p| p.driver)
-            .collect()
+            Self::discover_providers(config.env.clone())
+                .await?
+                .into_iter()
+                .filter(|p| p.available)
+                .map(|p| p.driver)
+                .collect()
         };
         Ok((config, available))
     }
