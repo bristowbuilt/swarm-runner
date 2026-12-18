@@ -96,14 +96,16 @@ pub(crate) fn session_dirs(policy: &SandboxPolicy) -> Result<Vec<PathBuf>, Sandb
         .collect()
 }
 
-/// Login-`PATH` directories (raw and canonical) that sit inside a writable cache root (e.g.
-/// `~/.local/bin` under an extra `~/.local` cache). They stay read-only so a sandboxed child
-/// cannot plant binaries that later run unsandboxed. Missing dirs are kept raw (harmless).
-pub(crate) fn protected_bin_dirs(cache_roots: &[PathBuf]) -> Vec<PathBuf> {
+/// Login-`PATH` and declared `[env].path` directories (raw and canonical) that sit inside a
+/// writable cache root (e.g. `~/.local/bin` under an extra `~/.local` cache, or a custom tool dir
+/// inside `~/.cache`). They stay read-only so a sandboxed child cannot plant binaries that later
+/// run unsandboxed. Missing dirs are kept raw (harmless).
+pub(crate) fn protected_bin_dirs(cache_roots: &[PathBuf], extra_path_env: &str) -> Vec<PathBuf> {
     let roots: Vec<PathBuf> = cache_roots.iter().flat_map(|r| with_canonical(r)).collect();
     let mut out: Vec<PathBuf> = Vec::new();
-    let path = login_shell_path();
-    let dirs = std::env::split_paths(&path)
+    let login = login_shell_path();
+    let dirs = std::env::split_paths(extra_path_env)
+        .chain(std::env::split_paths(&login))
         .filter(|dir| dir.is_absolute() && !dir.to_string_lossy().chars().any(char::is_control))
         .flat_map(|dir| with_canonical(&dir));
     for dir in dirs {

@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use swarm_core::gates::ProofKind;
 use swarm_core::ports::{CheckOutcome, CheckStatus, ProjectCheckSpec, ProjectCheckTrigger};
 use swarm_git::tree::read_file_at_commit;
-use swarm_sandbox::platform::{is_executable_file, resolve_executable};
+use swarm_sandbox::platform::{is_executable_file, resolve_executable_in_path};
 
 use crate::error::CheckError;
 use crate::exec::{Exit, ScratchDir, command_status, describe, excerpt, run_process};
@@ -45,9 +45,11 @@ impl VisualQaCheck {
         let outcome = |status, summary: String, out: Option<String>, ms| {
             ctx.outcome(kind.clone(), status, format!("{ID}: {summary}"), out, ms)
         };
+        let env = ctx.env_for(&BTreeMap::new());
+        let search_path = env.get("PATH").map_or("", String::as_str);
         let node = match &self.node {
             Some(path) => is_executable_file(path).then(|| path.clone()),
-            None => resolve_executable("node"),
+            None => resolve_executable_in_path("node", search_path),
         };
         let Some(node) = node else {
             return Ok(outcome(
@@ -78,7 +80,6 @@ impl VisualQaCheck {
         let config_path = dir.write("config.json", &serde_json::to_vec(&config)?, false)?;
         let args = [script, config_path].map(|p| p.to_string_lossy().into_owned());
         let program = node.to_string_lossy();
-        let env = ctx.env_for(&BTreeMap::new());
         let res = run_process(
             &program,
             &args,

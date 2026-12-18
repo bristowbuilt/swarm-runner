@@ -8,7 +8,9 @@ use swarm_core::gates::ProofKind;
 use swarm_core::ports::{CheckOutcome, CheckStatus, ProjectCheckSpec, ProjectCheckTrigger};
 use swarm_core::types::Rigour;
 use swarm_git::tree::read_file_at_commit;
-use swarm_sandbox::platform::{is_executable_file, resolve_executable, user_home_dir};
+use swarm_sandbox::platform::{
+    is_executable_file, login_shell_path, resolve_executable_in_path, user_home_dir,
+};
 
 use crate::error::CheckError;
 use crate::exec::{ScratchDir, command_status, describe, excerpt, run_process};
@@ -31,7 +33,19 @@ impl FormalToolchain {
     /// `tlc` and `java` from the login-shell `PATH`; the jar from `$TLA2TOOLS_JAR`,
     /// `~/.swarm-runner/tools/tla2tools.jar`, or the Homebrew/`/usr/local` share dirs.
     pub fn detect() -> Self {
-        let mut jars: Vec<PathBuf> = std::env::var_os("TLA2TOOLS_JAR")
+        let mut env = BTreeMap::new();
+        if let Ok(jar) = std::env::var("TLA2TOOLS_JAR") {
+            env.insert("TLA2TOOLS_JAR".to_owned(), jar);
+        }
+        Self::detect_in_env(&env)
+    }
+
+    /// Like [`Self::detect`], resolving `tlc`, `java`, and `TLA2TOOLS_JAR` from the declared
+    /// check environment (`env["PATH"]`, `env["TLA2TOOLS_JAR"]`).
+    pub fn detect_in_env(env: &BTreeMap<String, String>) -> Self {
+        let search_path = env.get("PATH").cloned().unwrap_or_else(login_shell_path);
+        let mut jars: Vec<PathBuf> = env
+            .get("TLA2TOOLS_JAR")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .into_iter()
@@ -40,8 +54,8 @@ impl FormalToolchain {
         jars.push(PathBuf::from("/opt/homebrew/share/tla2tools/tla2tools.jar"));
         jars.push(PathBuf::from("/usr/local/share/tla2tools/tla2tools.jar"));
         Self {
-            tlc: resolve_executable("tlc"),
-            java: resolve_executable("java"),
+            tlc: resolve_executable_in_path("tlc", &search_path),
+            java: resolve_executable_in_path("java", &search_path),
             tla2tools_jar: jars.into_iter().find(|j| j.is_file()),
         }
     }
@@ -89,22 +103,23 @@ impl FormalCheck {
                 0,
             ));
         }
+        let env = ctx.env_for(&BTreeMap::new());
         let toolchain = self
             .toolchain
             .clone()
-            .unwrap_or_else(FormalToolchain::detect);
+            .unwrap_or_else(|| FormalToolchain::detect_in_env(&env));
         let Some((program, lead)) = toolchain.invocation() else {
-            return Ok(ctx.outcome(
+            return Ok(ctx.outcome_with_env(
                 kind,
                 CheckStatus::MissingTool,
                 format!("{ID}: TLC not found; install `tlc`, or java plus tla2tools.jar"),
                 None,
                 0,
+                swarm_sandbox::env_var_names(&env),
             ));
         };
         let meta = ScratchDir::writable("tlc")?;
         let sandbox = meta.grant(&ctx.sandbox);
-        let env = ctx.env_for(&BTreeMap::new());
         let (mut status, mut lines, mut logs, mut ms) = (CheckStatus::Passed, vec![], vec![], 0u64);
         for (tla, cfg) in &specs {
             let mut args = lead.clone();

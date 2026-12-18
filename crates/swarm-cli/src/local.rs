@@ -166,8 +166,8 @@ pub(crate) async fn service(g: &Global, cmd: &ServiceCommand) -> Result<Option<V
 }
 
 /// Runs the repo's jigs and configured `[checks]` through the same check definition the Hub
-/// uses (`--base` and `--head` default to `HEAD`, and when `--head` differs from `HEAD` a
-/// temporary detached worktree checks that exact commit cleanly).
+/// uses (`--base` and `--head` default to `HEAD`, always in a clean detached worktree at
+/// `head_sha` so uncommitted working-tree edits never pollute the check or its reported tree).
 pub(crate) async fn check(
     g: &Global,
     repo: &Path,
@@ -178,41 +178,35 @@ pub(crate) async fn check(
 ) -> Result<Option<Value>, AppError> {
     let opts = engine_options(g)?;
     let repo = tokio::fs::canonicalize(repo).await?;
-    let current_head = swarm_git::tree::rev_parse_head(&repo).await?;
     let head_sha = match head {
         Some(rev) => swarm_git::tree::rev_parse(&repo, rev).await?,
-        None => current_head.clone(),
+        None => swarm_git::tree::rev_parse_head(&repo).await?,
     };
     let base_sha = match base {
         Some(rev) => swarm_git::tree::rev_parse(&repo, rev).await?,
         None => head_sha.clone(),
     };
-    let mut temp_wt: Option<std::path::PathBuf> = None;
-    let worktree = if head_sha == current_head {
-        repo.clone()
-    } else {
-        let dir = swarm_sandbox::platform::create_private_dir(
-            &std::env::temp_dir(),
-            "swarm-cli-check-wt",
-        )?;
-        let add = swarm_sandbox::platform::command_with_path("git")
-            .current_dir(&repo)
-            .args(["worktree", "add", "--detach"])
-            .arg(&dir)
-            .arg(head_sha.as_str())
-            .stdin(Stdio::null())
-            .output()
-            .await?;
-        if !add.status.success() {
-            let _ = tokio::fs::remove_dir_all(&dir).await;
-            return Err(AppError::Preflight(format!(
-                "git worktree add failed for {head_sha}: {}",
-                String::from_utf8_lossy(&add.stderr).trim()
-            )));
-        }
-        temp_wt = Some(dir.clone());
-        dir
-    };
+    let dir =
+        swarm_sandbox::platform::create_private_dir(&std::env::temp_dir(), "swarm-cli-check-wt")?;
+    let add = swarm_sandbox::platform::command_with_path("git")
+        .current_dir(&repo)
+        .args(["worktree", "add", "--detach"])
+        .arg(&dir)
+        .arg(head_sha.as_str())
+        .stdin(Stdio::null())
+        .output()
+        .await?;
+    if !add.status.success() {
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        return Err(AppError::Preflight(format!(
+            "git worktree add failed for {head_sha}: {}",
+            String::from_utf8_lossy(&add.stderr).trim()
+        )));
+    }
+    let worktree = tokio::fs::canonicalize(&dir)
+        .await
+        .unwrap_or_else(|_| dir.clone());
+    let _ = swarm_git::cache::warm_worktree_caches(&repo, &worktree).await;
     let global = opts
         .global_config_path
         .clone()
@@ -241,18 +235,16 @@ pub(crate) async fn check(
         Ok::<_, AppError>(outcome)
     }
     .await;
-    if let Some(dir) = temp_wt {
-        let _ = swarm_sandbox::platform::command_with_path("git")
-            .current_dir(&repo)
-            .args(["worktree", "remove", "--force"])
-            .arg(&dir)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-    }
+    let _ = swarm_sandbox::platform::command_with_path("git")
+        .current_dir(&repo)
+        .args(["worktree", "remove", "--force"])
+        .arg(&worktree)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .await;
+    let _ = tokio::fs::remove_dir_all(&dir).await;
     let outcome = run_result?;
     if outcome.status != CheckStatus::Passed {
         return Err(AppError::Preflight(format!(

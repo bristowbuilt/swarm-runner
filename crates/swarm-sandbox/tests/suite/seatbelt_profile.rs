@@ -186,3 +186,18 @@ fn existing_paths_also_emit_their_canonical_form() -> R {
     );
     Ok(())
 }
+
+#[test]
+fn declared_env_path_inside_writable_cache_is_locked_read_only() -> R {
+    let mut p = policy(SandboxMode::Enforced, WT, false);
+    p.extra_writable_caches = vec!["/nonexistent-swarm/cache".to_owned()];
+    let env_bin = "/nonexistent-swarm/cache/tools/bin";
+    let out = swarm_sandbox::seatbelt::render_seatbelt_profile_with_path(&p, &[], env_bin)?;
+    let locked = out.rfind("(deny file-write*").ok_or("no locked block")?;
+    let tail = out.get(locked..).ok_or("slice")?;
+    assert!(
+        tail.contains(&format!(r#"(subpath "{env_bin}")"#)),
+        "declared [env].path inside writable cache must be denied writes:\n{out}"
+    );
+    Ok(())
+}

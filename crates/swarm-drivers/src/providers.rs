@@ -1,12 +1,15 @@
 //! Agent CLI discovery and health probes.
 
+use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use swarm_core::config::EnvConfig;
 use swarm_core::ports::DriverKind;
-use swarm_sandbox::platform::{resolve_executable, std_command_with_path};
+use swarm_sandbox::platform::{resolve_executable_in_path, std_command_with_path};
+use swarm_sandbox::{ChildEnvKind, declared_env, declared_path};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -42,10 +45,25 @@ pub const fn default_binary(driver: DriverKind) -> (&'static str, &'static str) 
 /// Model families are not guessed from binary names here: they come only from the resolved
 /// `(provider, model)` config pairs via `swarm_core::types::classify_model_family`.
 pub fn discover_provider(driver: DriverKind, custom_bin: Option<&str>) -> ProviderHealth {
+    discover_provider_with_env(driver, custom_bin, &EnvConfig::default())
+}
+
+/// Like [`discover_provider`], resolving the binary on `declared_path(&env_cfg.path)` and
+/// running `--version` in the declared agent environment (`[env].path` + `[env].passthrough`).
+pub fn discover_provider_with_env(
+    driver: DriverKind,
+    custom_bin: Option<&str>,
+    env_cfg: &EnvConfig,
+) -> ProviderHealth {
     let (default_bin, _label) = default_binary(driver);
     let custom = custom_bin.map(str::trim).filter(|b| !b.is_empty());
     let binary = custom.unwrap_or(default_bin).to_owned();
-    let Some(path) = resolve_executable(&binary) else {
+    let env = declared_env(ChildEnvKind::Agent, env_cfg, &BTreeMap::new());
+    let search_path = env
+        .get("PATH")
+        .cloned()
+        .unwrap_or_else(|| declared_path(&env_cfg.path));
+    let Some(path) = resolve_executable_in_path(&binary, &search_path) else {
         return ProviderHealth {
             driver,
             detail: format!("`{binary}` not found on PATH"),
@@ -55,7 +73,7 @@ pub fn discover_provider(driver: DriverKind, custom_bin: Option<&str>) -> Provid
             available: false,
         };
     };
-    let (version, detail) = match probe_version(&path) {
+    let (version, detail) = match probe_version(&path, &env) {
         Ok(version) => (Some(version), "ok".to_owned()),
         Err(reason) => (None, reason),
     };
@@ -71,6 +89,11 @@ pub fn discover_provider(driver: DriverKind, custom_bin: Option<&str>) -> Provid
 
 /// Probes the default binary of every driver.
 pub fn discover_providers() -> Vec<ProviderHealth> {
+    discover_providers_with_env(&EnvConfig::default())
+}
+
+/// Probes the default binary of every driver using owner `[env].path` and `[env].passthrough`.
+pub fn discover_providers_with_env(env_cfg: &EnvConfig) -> Vec<ProviderHealth> {
     [
         DriverKind::ClaudeCli,
         DriverKind::CodexCli,
@@ -78,13 +101,15 @@ pub fn discover_providers() -> Vec<ProviderHealth> {
         DriverKind::Acp,
     ]
     .into_iter()
-    .map(|driver| discover_provider(driver, None))
+    .map(|driver| discover_provider_with_env(driver, None, env_cfg))
     .collect()
 }
 
-fn probe_version(path: &Path) -> Result<String, String> {
+fn probe_version(path: &Path, env: &BTreeMap<String, String>) -> Result<String, String> {
     let program = path.to_string_lossy();
-    let mut child = std_command_with_path(&program)
+    let mut cmd = std_command_with_path(&program);
+    cmd.env_clear().envs(env);
+    let mut child = cmd
         .arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

@@ -3,6 +3,7 @@
 mod baseline_checks;
 mod common;
 mod controls_mcp;
+mod env_and_landing;
 mod failure_routing;
 mod http_api;
 mod http_auth;

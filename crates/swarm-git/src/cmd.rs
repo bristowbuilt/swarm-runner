@@ -131,10 +131,17 @@ pub(crate) async fn git_bytes_with_stdin(
         cmd.env_remove(key);
     }
     let mut child = cmd.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(input).await;
-    }
-    let out = child.wait_with_output().await?;
+    let stdin = child.stdin.take();
+    // Write stdin concurrently with draining stdout/stderr so large inputs (e.g. thousands of
+    // paths fed to `git check-attr --stdin`) cannot deadlock on full pipe buffers.
+    let write_stdin = async move {
+        if let Some(mut stdin) = stdin {
+            let _ = stdin.write_all(input).await;
+            let _ = stdin.shutdown().await;
+        }
+    };
+    let ((), out) = tokio::join!(write_stdin, child.wait_with_output());
+    let out = out?;
     if out.status.success() {
         Ok(out.stdout)
     } else {

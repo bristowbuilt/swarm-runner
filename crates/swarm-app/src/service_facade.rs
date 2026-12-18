@@ -437,14 +437,19 @@ async fn remediation_agent(
         .cloned();
     let model = match configured {
         Some(model) => model,
-        None => fallback_model(opts).await,
+        None => fallback_model(opts, &config.env).await,
     };
+    let env = swarm_sandbox::declared_env(
+        swarm_sandbox::ChildEnvKind::Agent,
+        &config.env,
+        &BTreeMap::new(),
+    );
     Ok(RemediationAgent {
         driver: model.driver,
         provider: model.provider,
         model: model.model,
         command: model.command,
-        env: BTreeMap::new(),
+        env,
         writable_session_dirs: Vec::new(),
         turn_timeout: opts.turn_timeout,
         inactivity_timeout: Some(opts.turn_inactivity_timeout).filter(|t| !t.is_zero()),
@@ -454,19 +459,26 @@ async fn remediation_agent(
     })
 }
 
-async fn fallback_model(opts: &EngineOptions) -> RoleModelOverride {
-    let available = match &opts.available_drivers {
-        Some(list) => list.clone(),
-        None => tokio::task::spawn_blocking(swarm_drivers::providers::discover_providers)
-            .await
-            .map(|found| {
-                found
-                    .into_iter()
-                    .filter(|p| p.available)
-                    .map(|p| p.driver)
-                    .collect()
-            })
-            .unwrap_or_default(),
+async fn fallback_model(
+    opts: &EngineOptions,
+    env_cfg: &swarm_core::config::EnvConfig,
+) -> RoleModelOverride {
+    let available = if let Some(list) = &opts.available_drivers {
+        list.clone()
+    } else {
+        let env_cfg = env_cfg.clone();
+        tokio::task::spawn_blocking(move || {
+            swarm_drivers::providers::discover_providers_with_env(&env_cfg)
+        })
+        .await
+        .map(|found| {
+            found
+                .into_iter()
+                .filter(|p| p.available)
+                .map(|p| p.driver)
+                .collect()
+        })
+        .unwrap_or_default()
     };
     let driver = [DriverKind::ClaudeCli, DriverKind::CodexCli, DriverKind::Acp]
         .into_iter()

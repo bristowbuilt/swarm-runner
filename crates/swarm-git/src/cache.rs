@@ -69,12 +69,20 @@ async fn strip_incremental(target: &Path) -> Result<(), GitError> {
     Ok(())
 }
 
-/// `RUSTC_WRAPPER=<sccache>` when `sccache` is installed and the caller's environment does not
-/// already set a wrapper; empty otherwise.
+/// `RUSTC_WRAPPER=<sccache>` when `sccache` is installed on the login `PATH` and the caller's
+/// environment does not already set a wrapper; empty otherwise.
 pub fn sccache_env() -> BTreeMap<String, String> {
+    sccache_env_in_path(&swarm_sandbox::platform::login_shell_path())
+}
+
+/// Like [`sccache_env`], searching for `sccache` on the explicit `path_env` (e.g.
+/// `declared_path(&config.env.path)`).
+pub fn sccache_env_in_path(path_env: &str) -> BTreeMap<String, String> {
     let preset = std::env::var_os("RUSTC_WRAPPER").is_some_and(|v| !v.is_empty());
     let mut env = BTreeMap::new();
-    if !preset && let Some(bin) = swarm_sandbox::platform::resolve_executable("sccache") {
+    if !preset
+        && let Some(bin) = swarm_sandbox::platform::resolve_executable_in_path("sccache", path_env)
+    {
         env.insert(
             "RUSTC_WRAPPER".to_owned(),
             bin.to_string_lossy().into_owned(),

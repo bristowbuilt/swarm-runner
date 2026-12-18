@@ -222,3 +222,46 @@ async fn visual_maps_missing_node_playwright_and_results() -> TestResult {
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn formal_visual_and_sccache_honor_declared_env_path() -> TestResult {
+    let repo = Repo::new()?;
+    repo.write(".swarm/formal/Spec.tla", SPEC)?;
+    repo.write(".swarm/formal/Spec.cfg", "INIT Init\nNEXT Next\n")?;
+    repo.write(
+        ".swarm/visual/config.json",
+        r#"{"url": "http://127.0.0.1:9/"}"#,
+    )?;
+    let base = repo.commit("formal+visual")?;
+
+    let tools = tempfile::tempdir()?;
+    let tools_dir = tools.path().to_string_lossy().into_owned();
+    script(tools.path(), "tlc", "exit 0")?;
+    script(
+        tools.path(),
+        "node",
+        r#"out=$(sed -n 's/.*"result_path":"\([^"]*\)".*/\1/p' "$2")
+printf '%s' '[{"name":"desktop","console_errors":[],"horizontal_overflow_px":0}]' > "$out"
+exit 0"#,
+    )?;
+    script(tools.path(), "sccache", "exit 0")?;
+
+    let mut ctx = repo.ctx(&base, &base).await?;
+    ctx.effective_config.env.path = vec![tools_dir.clone()];
+    ctx.env =
+        swarm_checks::build_check_env(&ctx.effective_config, &std::collections::BTreeMap::new());
+    if std::env::var_os("RUSTC_WRAPPER").is_none_or(|v| v.is_empty()) {
+        assert_eq!(
+            ctx.env.get("RUSTC_WRAPPER").map(String::as_str),
+            Some(tools.path().join("sccache").to_string_lossy().as_ref())
+        );
+    }
+
+    let registry = ProjectCheckRegistry::with_builtins();
+    let formal = run(&registry, "formal", &ctx).await?;
+    assert_eq!(formal.status, CheckStatus::Passed, "{}", formal.summary);
+    let visual = run(&registry, "visual", &ctx).await?;
+    assert_eq!(visual.status, CheckStatus::Passed, "{}", visual.summary);
+    Ok(())
+}

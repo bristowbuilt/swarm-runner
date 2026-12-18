@@ -68,13 +68,19 @@ fn preflight(msg: impl Into<String>) -> EngineError {
 }
 
 /// Drivers with a working binary (`EngineOptions::available_drivers`, else a host probe).
-pub(crate) async fn available_drivers(shared: &Shared) -> Result<Vec<DriverKind>, EngineError> {
+pub(crate) async fn available_drivers(
+    shared: &Shared,
+    env_cfg: &swarm_core::config::EnvConfig,
+) -> Result<Vec<DriverKind>, EngineError> {
     if let Some(list) = &shared.opts.available_drivers {
         return Ok(list.clone());
     }
-    let probed = tokio::task::spawn_blocking(swarm_drivers::providers::discover_providers)
-        .await
-        .map_err(|e| preflight(format!("provider probe failed: {e}")))?;
+    let env_cfg = env_cfg.clone();
+    let probed = tokio::task::spawn_blocking(move || {
+        swarm_drivers::providers::discover_providers_with_env(&env_cfg)
+    })
+    .await
+    .map_err(|e| preflight(format!("provider probe failed: {e}")))?;
     Ok(probed
         .into_iter()
         .filter(|p| p.available)
@@ -127,7 +133,7 @@ pub(crate) async fn prepare(
             rigour.as_str()
         )));
     }
-    let available = available_drivers(shared).await?;
+    let available = available_drivers(shared, &config.env).await?;
     if !configured_models(&config, &available)
         .iter()
         .any(|m| available.contains(&m.driver))

@@ -181,9 +181,23 @@ impl EngineManager {
             .as_deref()
             .and_then(gitx::parse_git_version)
             .is_some_and(|v| v >= gitx::MIN_GIT);
-        let providers = tokio::task::spawn_blocking(swarm_drivers::providers::discover_providers)
-            .await
-            .map_err(|e| EngineError::Preflight(format!("provider probe failed: {e}")))?;
+        let global = self
+            .shared
+            .opts
+            .global_config_path
+            .clone()
+            .unwrap_or_else(|| self.shared.opts.hub_home.join("config.toml"));
+        let env_cfg = swarm_checks::load_global_config_layer(Some(&global))
+            .map(|layer| swarm_core::config::EnvConfig {
+                passthrough: layer.env.passthrough,
+                path: layer.env.path,
+            })
+            .unwrap_or_default();
+        let providers = tokio::task::spawn_blocking(move || {
+            swarm_drivers::providers::discover_providers_with_env(&env_cfg)
+        })
+        .await
+        .map_err(|e| EngineError::Preflight(format!("provider probe failed: {e}")))?;
         self.reap().await;
         let live_runs = self.runs.lock().await.len();
         Ok(DoctorReport {

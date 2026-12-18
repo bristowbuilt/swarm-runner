@@ -43,6 +43,16 @@ pub fn render_seatbelt_profile(
     policy: &SandboxPolicy,
     default_caches: &[PathBuf],
 ) -> Result<String, SandboxError> {
+    render_seatbelt_profile_with_path(policy, default_caches, "")
+}
+
+/// Like [`render_seatbelt_profile`], also protecting any directory in `extra_path_env` (such as
+/// owner `[env].path`) that sits inside a writable cache root.
+pub fn render_seatbelt_profile_with_path(
+    policy: &SandboxPolicy,
+    default_caches: &[PathBuf],
+    extra_path_env: &str,
+) -> Result<String, SandboxError> {
     let worktree = worktree(policy)?;
     let caches = cache_roots(policy, default_caches)?;
     let denied = denied_paths(policy)?;
@@ -76,7 +86,7 @@ pub fn render_seatbelt_profile(
     if !policy.read_only {
         locked.extend(worktree.iter().map(|wt| wt.join(".git")));
     }
-    locked.extend(protected_bin_dirs(&caches));
+    locked.extend(protected_bin_dirs(&caches, extra_path_env));
     let locked: Vec<String> = locked
         .iter()
         .filter(|p| !p.to_string_lossy().chars().any(char::is_control))

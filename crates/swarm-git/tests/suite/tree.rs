@@ -129,3 +129,30 @@ async fn range_queries() -> TestResult {
     assert!(!is_clean_worktree(&fx.repo).await?);
     Ok(())
 }
+
+#[tokio::test]
+async fn linguist_generated_paths_handles_large_path_lists_without_deadlock() -> TestResult {
+    let fx = Fixture::new()?;
+    write(
+        &fx.repo,
+        ".gitattributes",
+        "*.gen.rs linguist-generated=true\n",
+    )?;
+    let c1 = commit_all(&fx.repo, "gitattributes")?;
+    // >200 KiB of paths exceeds OS pipe buffers on both stdin and stdout.
+    let mut paths: Vec<String> = (0..4000)
+        .map(|i| format!("src/very/deep/module/path/generated_file_{i:04}.gen.rs"))
+        .collect();
+    paths.push("src/handwritten.rs".to_owned());
+    let found = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        swarm_git::tree::linguist_generated_paths(&fx.repo, c1.as_str(), &paths),
+    )
+    .await
+    .map_err(|elapsed| {
+        format!("git_bytes_with_stdin deadlocked on large path list: {elapsed}")
+    })??;
+    assert_eq!(found.len(), 4000);
+    assert!(!found.contains("src/handwritten.rs"));
+    Ok(())
+}
