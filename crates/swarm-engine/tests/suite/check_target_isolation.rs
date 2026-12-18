@@ -148,5 +148,11 @@ async fn concurrent_check_worktrees_never_reuse_another_commits_build_output() -
     );
     wt_bad_after_seed.cleanup().await?;
     assert_eq!(std::fs::read_dir(ws.run_dir().join("checks"))?.count(), 0);
+    let merge_target = ws
+        .prepare_check_target_dir(&ws.run_dir().join("merge-tmp"))
+        .await?;
+    assert!(merge_target.exists());
+    ws.cleanup_check_worktrees().await?;
+    assert!(!merge_target.exists() && !ws.run_dir().join("checks").exists());
     Ok(())
 }

@@ -334,10 +334,15 @@ impl RunWorkspaces {
         })
     }
 
-    /// Removes every throwaway check worktree under `<run_dir>/checks` and prunes stale git
-    /// worktree registrations. Call only once no check task of this run is still running.
+    /// Removes every throwaway check worktree under `<run_dir>/checks`, any leftover
+    /// `merge-tmp.target` directory, and prunes stale git worktree registrations. Call only once
+    /// no check task of this run is still running.
     pub async fn cleanup_check_worktrees(&self) -> Result<(), GitError> {
         remove_path(&self.run_dir.join("checks")).await?;
+        remove_path(&target_dir_for_check_worktree(
+            &self.run_dir.join(MERGE_TMP_DIR),
+        ))
+        .await?;
         prune_worktrees(&self.repo_path).await
     }
 

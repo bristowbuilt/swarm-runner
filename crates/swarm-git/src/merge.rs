@@ -9,13 +9,15 @@ use swarm_core::ids::{CommitSha, TreeOid};
 use swarm_core::ports::{MergeOutcome, RunRootState};
 use tokio::sync::OwnedMutexGuard;
 
-use crate::cmd::{SWARM_IDENTITY, git, git_env, git_output};
+use crate::cmd::{SWARM_IDENTITY, git, git_env, git_output, remove_path};
 use crate::error::GitError;
 use crate::tree::{
     changed_files_between, compute_code_tree_oid, hash_spec_files, is_ancestor, rev_parse,
 };
 use crate::trusted::WorktreeGit;
-use crate::workspaces::{RunWorkspaces, add_detached_worktree, remove_worktree};
+use crate::workspaces::{
+    RunWorkspaces, add_detached_worktree, remove_worktree, target_dir_for_check_worktree,
+};
 
 /// Result of [`RunWorkspaces::prepare_speculative_merge`].
 #[derive(Debug)]
@@ -293,6 +295,7 @@ impl SpeculativeMerge {
 
     async fn cleanup(&mut self) -> Result<(), GitError> {
         self.armed = false;
+        remove_path(&target_dir_for_check_worktree(&self.merge_tmp)).await?;
         remove_worktree(&self.repo_path, &self.merge_tmp).await
     }
 }
@@ -300,6 +303,7 @@ impl SpeculativeMerge {
 impl Drop for SpeculativeMerge {
     fn drop(&mut self) {
         if self.armed {
+            let _ignored = std::fs::remove_dir_all(target_dir_for_check_worktree(&self.merge_tmp));
             let _ignored = std::fs::remove_dir_all(&self.merge_tmp);
         }
     }

@@ -289,7 +289,7 @@ impl RunCtx {
     }
 
     /// The sandbox every check subprocess runs under (built by the single shared definition).
-    pub(crate) fn check_sandbox(&self, worktree: &Path, target_dir: &Path) -> SandboxPolicy {
+    fn check_sandbox(&self, worktree: &Path, target: Option<&Path>) -> SandboxPolicy {
         let mode = self
             .snap()
             .verify_sandbox_override
@@ -302,7 +302,7 @@ impl RunCtx {
         ];
         let keep_refs: Vec<&Path> = keep.iter().map(PathBuf::as_path).collect();
         let mut caches = self.config.extra_writable_caches.clone();
-        caches.push(target_dir.to_string_lossy().into_owned());
+        caches.extend(target.map(|d| d.to_string_lossy().into_owned()));
         build_check_sandbox(&CheckSandboxSpec {
             worktree_path: worktree,
             mode,
@@ -313,21 +313,24 @@ impl RunCtx {
         })
     }
 
-    /// Hub files and user credentials no agent or check may read: `run.db` and `hub.db` hold
-    /// every member token, `mcp/` every member's MCP config, `hub.token` the Hub's. Listed whether or not they exist yet, so a member's
-    /// policy (part of its warm-pool key) never changes between turns.
     pub(crate) fn hub_secret_paths(&self) -> Vec<String> {
         hub_secret_paths(&self.shared.opts.hub_home)
     }
 
-    /// A check context for `commit` checked out at `worktree` (through the one definition),
-    /// pointing Cargo at `worktree`'s isolated target dir unless overridden by config.
+    /// A check context for `commit` at `worktree`, pointing Cargo at `worktree`'s isolated target
+    /// dir when the run uses Cargo and `CARGO_TARGET_DIR` is not already configured.
     pub(crate) async fn check_ctx(
         &self,
         worktree: &Path,
         commit: &CommitSha,
     ) -> Result<CheckContext, EngineError> {
-        let target_dir = self.workspaces.prepare_check_target_dir(worktree).await?;
+        let uses_cargo = self.checks.jigs().jigs().iter().any(|j| j.id == "rust")
+            || worktree.join("Cargo.toml").exists();
+        let target_dir = if uses_cargo {
+            Some(self.workspaces.prepare_check_target_dir(worktree).await?)
+        } else {
+            None
+        };
         let mut ctx = build_check_context(CheckContextSpec {
             repo_path: self.repo_path().to_path_buf(),
             worktree_path: worktree.to_path_buf(),
@@ -336,13 +339,15 @@ impl RunCtx {
             rigour: self.snap().rigour,
             effective_config: self.config.clone(),
             opt_in_flags: self.opt_in_flags.clone(),
-            sandbox: self.check_sandbox(worktree, &target_dir),
+            sandbox: self.check_sandbox(worktree, target_dir.as_deref()),
             timeout: self.shared.opts.check_timeout,
         })
         .await?;
-        ctx.env
-            .entry("CARGO_TARGET_DIR".to_owned())
-            .or_insert_with(|| target_dir.to_string_lossy().into_owned());
+        if let Some(dir) = target_dir {
+            ctx.env
+                .entry("CARGO_TARGET_DIR".to_owned())
+                .or_insert_with(|| dir.to_string_lossy().into_owned());
+        }
         Ok(ctx)
     }
 
@@ -368,9 +373,7 @@ impl RunCtx {
             self.test_command.as_deref(),
         )
     }
-}
 
-impl RunCtx {
     /// Feeds `event` to the loop and waits for the scheduler's verdict.
     pub(crate) async fn submit(&self, event: SchedulerEvent) -> Result<(), EngineError> {
         let (reply, verdict) = oneshot::channel();
