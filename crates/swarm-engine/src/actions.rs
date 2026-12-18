@@ -3,12 +3,71 @@
 
 use std::sync::Arc;
 
+use swarm_core::council::CouncilRound;
 use swarm_core::scheduler::{CoordinatorException, SchedulerAction};
 
 use crate::context::RunCtx;
 use crate::error::EngineError;
-use crate::time::short_uuid;
+use crate::time::{now_utc, short_uuid};
 use crate::{coordinator, council, final_checks, flow_build, flow_spec, merge};
+
+/// Splits a multi-judge `StartBlindCouncil` into one action per judge so each judge owns its
+/// own in-flight slot and leaves `inflight` as soon as its turn finishes.
+pub(crate) fn expand_action(action: SchedulerAction) -> Vec<SchedulerAction> {
+    match action {
+        SchedulerAction::StartBlindCouncil {
+            round_id,
+            plan,
+            judges,
+            head_sha,
+            code_tree_oid,
+            followup,
+        } if judges.len() > 1 => judges
+            .into_iter()
+            .map(|judge| SchedulerAction::StartBlindCouncil {
+                round_id: round_id.clone(),
+                plan: plan.clone(),
+                judges: vec![judge],
+                head_sha: head_sha.clone(),
+                code_tree_oid: code_tree_oid.clone(),
+                followup: followup.clone(),
+            })
+            .collect(),
+        other => vec![other],
+    }
+}
+
+/// Records on the run's board when an owner final-check re-run discards an active blind
+/// council round so its recorded findings never vanish without trace.
+pub(crate) async fn record_discarded_council(
+    ctx: &RunCtx,
+    actor: &str,
+    step_id: &str,
+    round: &CouncilRound,
+) {
+    let mut msg = format!(
+        "{actor} discarded council round '{}' by re-running final check '{step_id}' \
+         ({} recorded finding(s))",
+        round.id,
+        round.findings.len()
+    );
+    if !round.findings.is_empty() {
+        let items: Vec<String> = round
+            .findings
+            .iter()
+            .map(|f| format!("[{:?} {}: {}]", f.severity, f.file_path, f.summary))
+            .collect();
+        msg.push_str(": ");
+        msg.push_str(&items.join("; "));
+    }
+    if let Err(err) = ctx
+        .store
+        .post_message("owner", "hub", &msg, &now_utc())
+        .await
+    {
+        tracing::warn!(%err, "cannot record discarded council round on the board");
+    }
+}
 
 /// In-flight dedup key: the same stage of the same work is never run twice at once. A task's
 /// own follow-up action always has a different key (a task may still be finishing when the

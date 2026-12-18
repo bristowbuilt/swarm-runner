@@ -441,3 +441,45 @@ fn spec_review_fault_replaces_stale_followup_and_preserves_round_zero() -> R {
     );
     Ok(())
 }
+
+#[test]
+fn stale_duplicate_turn_fault_after_card_approval_is_refused() -> R {
+    let mut snap = snapshot(Rigour::Standard, &two_families(), &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    crate::support::finish_ticket(&mut snap, "t1", "unused", '1')?;
+    crate::support::pass_final_checks(&mut snap)?;
+    let rid = snap.council.as_ref().ok_or("c")?.id.clone();
+    let judges = snap.council.as_ref().ok_or("c")?.expected_judges.clone();
+    let head = snap.run_root_head.clone().ok_or("head")?;
+    let tree_oid = snap.code_tree_oid.clone().ok_or("tree")?;
+    let mk_act = |idx: usize| SchedulerAction::StartBlindCouncil {
+        round_id: rid.clone(),
+        plan: swarm_core::council::CouncilPlan::TwoJudgeCrossFamily(
+            ModelFamily::Claude,
+            ModelFamily::Gemini,
+        ),
+        judges: vec![judges[idx].clone()],
+        head_sha: head.clone(),
+        code_tree_oid: tree_oid.clone(),
+        followup: None,
+    };
+    let (j0_act, j1_act) = (mk_act(0), mk_act(1));
+    let fail = |idx: usize, step: &str, act: SchedulerAction| SchedulerEvent::TurnFailed {
+        member: judges[idx].0.clone(),
+        step: step.to_owned(),
+        model: "a/b".to_owned(),
+        status: TurnStatus::TimedOut,
+        error: "timeout".to_owned(),
+        rerun: act,
+    };
+    adv(&mut snap, fail(0, "turn-90", j0_act.clone()))?;
+    adv(&mut snap, fail(1, "turn-91", j1_act))?;
+    let card_id = snap.pending_card().ok_or("card")?.id.clone();
+    resolve(&mut snap, &card_id, DecisionStatus::Approved, None)?;
+    assert!(
+        adv(&mut snap, fail(0, "turn-90", j0_act)).is_err(),
+        "stale duplicate fault for already-resolved turn-90 must be refused"
+    );
+    assert!(snap.pending_card().is_none());
+    Ok(())
+}

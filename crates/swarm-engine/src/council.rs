@@ -89,13 +89,23 @@ pub(crate) async fn start(
         });
     }
     let mut first_error = None;
+    let mut submissions = Vec::new();
     while let Some(joined) = set.join_next().await {
         let result = joined.map_err(|e| EngineError::InvalidInput(format!("judge task: {e}")));
-        if let Err(err) = result.and_then(|r| r) {
-            first_error.get_or_insert(err);
+        match result.and_then(|r| r) {
+            Ok(Some(event)) => submissions.push(event),
+            Ok(None) => {}
+            Err(err) => {
+                first_error.get_or_insert(err);
+            }
         }
     }
     export.cleanup().await?;
+    // Deliver submissions right before returning so `CouncilJudgeSubmitted` and `Msg::Done`
+    // enqueue back-to-back with no async cleanup gap holding the judge in `inflight`.
+    for event in submissions {
+        ctx.send(event);
+    }
     first_error.map_or(Ok(()), Err)
 }
 
@@ -107,12 +117,12 @@ async fn judge_turn(
     packet: &ReviewPacket,
     step: SchedulerAction,
     followup: Option<JudgeFollowup>,
-) -> Result<(), EngineError> {
+) -> Result<Option<SchedulerEvent>, EngineError> {
     let active_family = match active_round(ctx, round_id) {
         Some(round) => match round.expected_judges.iter().find(|(m, _)| m == &judge) {
             Some((_, fam)) => fam.clone(),
             // Dropped by the owner ("proceed without this judge") before running.
-            None => return Ok(()),
+            None => return Ok(None),
         },
         None => family,
     };
@@ -149,20 +159,19 @@ async fn judge_turn(
     )
     .await?
     {
-        return Ok(());
+        return Ok(None);
     }
 
     let claimed: Vec<String> = state.covered.into_iter().collect();
     let coverage = ReviewCoverage::from_submission(state.files, state.generated, &claimed);
     let judge_family = ctx.member_family(&judge).await?.unwrap_or(active_family);
-    ctx.send(SchedulerEvent::CouncilJudgeSubmitted {
+    Ok(Some(SchedulerEvent::CouncilJudgeSubmitted {
         round_id: round_id.to_owned(),
         judge,
         judge_family,
         findings: state.findings,
         coverage: Some(coverage),
-    });
-    Ok(())
+    }))
 }
 
 async fn run_judge_pass(

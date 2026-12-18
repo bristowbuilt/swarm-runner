@@ -8,6 +8,7 @@ use crate::gates::DecisionKind;
 use crate::gates::ProofRecord;
 use crate::ids::{CommitSha, MemberName};
 use crate::ports::{Fault, RunRootState};
+use crate::scheduler_controls::prepare_many_reruns;
 use crate::scheduler_final::{apply_run_root_state, try_complete_run};
 use crate::scheduler_messages::{SchedulerAction, StepRerun};
 use crate::scheduler_pause::{check_environment_fault, open_pause_decision};
@@ -155,20 +156,97 @@ pub(crate) fn apply_council_outcome(
         CouncilOutcome::Passed { .. } => try_complete_run(snapshot),
         CouncilOutcome::EscalateToOwner {
             surviving_finding_ids,
-        } => open_pause_decision(
-            snapshot,
-            DecisionKind::CouncilEscalation,
-            PauseReason::CouncilEscalated,
-            Some("blind_council_passed".to_owned()),
-            "Blind council escalated surviving P0/P1 findings",
-            format!(
-                "Surviving confirmed P0/P1 council findings: {surviving_finding_ids:?}\n\n\
-                 Approving (`Waive Blind Council`) waives the `blind_council_passed` gate on \
-                 this tree; rejecting (`Cancel Run`) cancels the run."
-            ),
-        ),
+        } => open_surviving_findings_card(snapshot, &surviving_finding_ids),
         CouncilOutcome::IncompleteCoverage { .. } => open_incomplete_coverage_card(snapshot),
     }
+}
+
+fn open_surviving_findings_card(
+    snapshot: &mut RunSnapshot,
+    surviving_finding_ids: &[u64],
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    let actions = open_pause_decision(
+        snapshot,
+        DecisionKind::CouncilEscalation,
+        PauseReason::CouncilEscalated,
+        Some("blind_council_passed".to_owned()),
+        "Blind council escalated surviving P0/P1 findings",
+        format!(
+            "Surviving confirmed P0/P1 council findings: {surviving_finding_ids:?}\n\n\
+             Choose `Grant One More Fix Round` to raise the council fix-round limit by 1 and run \
+             another fix round, `Re-run Judges` to run a fresh blind council on this tree, \
+             `Waive Blind Council` to waive the `blind_council_passed` gate on this tree, or \
+             reject (`Cancel Run`) to cancel the run."
+        ),
+    )?;
+    if let Some(card) = snapshot.decisions.last_mut() {
+        card.options = vec![
+            "Grant One More Fix Round".to_owned(),
+            "Re-run Judges".to_owned(),
+            "Waive Blind Council".to_owned(),
+            EnvironmentFaultChoice::OPTION_CANCEL.to_owned(),
+        ];
+    }
+    Ok(actions)
+}
+
+/// Grants one additional council fix round on an escalated surviving-findings round (raising
+/// `max_council_fix_rounds` for this run and triggering the existing `StartCouncilFixRound` flow).
+pub(crate) fn grant_council_fix_round(
+    snapshot: &mut RunSnapshot,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    let Some(round) = snapshot.council.as_mut() else {
+        return Err(CoreError::InvalidTransition {
+            from: snapshot.stage().as_str().to_owned(),
+            event: "DecisionResolved".to_owned(),
+            reason: "no active blind council round to grant a fix round for".to_owned(),
+        });
+    };
+    if round.status != CouncilStatus::Escalated
+        || !matches!(round.evaluate(), CouncilOutcome::EscalateToOwner { .. })
+    {
+        return Err(CoreError::InvalidTransition {
+            from: format!("{:?}", round.status),
+            event: "DecisionResolved".to_owned(),
+            reason: "granting one more fix round applies only to a blind council escalated with \
+                     surviving confirmed findings"
+                .to_owned(),
+        });
+    }
+    let prev_status = round.status;
+    let next_max = round
+        .fix_round
+        .saturating_add(1)
+        .max(round.max_fix_rounds.saturating_add(1));
+    round.max_fix_rounds = next_max;
+    snapshot.budget.max_council_fix_rounds = Some(next_max);
+    let outcome = round.evaluate();
+    round.sync_status(&outcome);
+    apply_council_outcome(snapshot, prev_status, outcome)
+}
+
+/// Re-runs either the incomplete judge(s) listed on an incomplete-coverage escalation card, or
+/// starts a fresh blind council round when the owner chooses `Re-run Judges` on a
+/// surviving-findings escalation card (keeping the escalated round's history intact).
+pub(crate) fn rerun_escalated_council(
+    snapshot: &mut RunSnapshot,
+    reruns: &[StepRerun],
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    if !reruns.is_empty() {
+        return prepare_many_reruns(snapshot, reruns, true);
+    }
+    let is_surviving_escalation = snapshot.council.as_ref().is_some_and(|round| {
+        round.status == CouncilStatus::Escalated
+            && matches!(round.evaluate(), CouncilOutcome::EscalateToOwner { .. })
+    });
+    if !is_surviving_escalation {
+        return Err(CoreError::InvalidTransition {
+            from: snapshot.stage().as_str().to_owned(),
+            event: "DecisionResolved".to_owned(),
+            reason: "no escalated blind council round available to re-run judges".to_owned(),
+        });
+    }
+    start_blind_council(snapshot)
 }
 
 fn open_incomplete_coverage_card(
@@ -222,9 +300,9 @@ fn open_incomplete_coverage_card(
                     .unwrap_or_else(|_| CouncilPlan::SingleFamilyBlind(family.clone())),
             ),
         };
-        reruns.push(StepRerun {
+        reruns.push(StepRerun::new(
             step,
-            action: SchedulerAction::StartBlindCouncil {
+            SchedulerAction::StartBlindCouncil {
                 round_id: round_id.clone(),
                 plan,
                 judges: vec![(judge.clone(), family.clone())],
@@ -232,7 +310,7 @@ fn open_incomplete_coverage_card(
                 code_tree_oid: code_tree_oid.clone(),
                 followup: None,
             },
-        });
+        ));
     }
     let can_drop = !incomplete.is_empty() && expected_count > incomplete.len();
     let mut options = vec![

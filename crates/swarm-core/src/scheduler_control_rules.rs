@@ -4,10 +4,12 @@
 use crate::baseline::is_baseline_proceed_choice;
 use crate::controls::{EnvironmentFaultChoice, ModelReassignment, ModelTarget};
 use crate::error::CoreError;
-use crate::gates::{BUDGET_TURN_CAP_GATE_ID, DecisionCard, DecisionKind, DecisionStatus};
+use crate::gates::{
+    BUDGET_TURN_CAP_GATE_ID, DecisionCard, DecisionKind, DecisionStatus, RUN_HALTED_GATE_ID,
+};
 use crate::ids::{MemberName, TicketId};
 use crate::scheduler_messages::SchedulerAction;
-use crate::scheduler_pause::environment_fault_options;
+use crate::scheduler_pause::{environment_fault_options, rebuild_env_fault_card};
 use crate::scheduler_rerun_guard::{action_ticket_id, is_judge_inflight};
 use crate::scheduler_types::{PauseReason, RunSnapshot, RunState};
 use crate::spec::SpecState;
@@ -161,8 +163,9 @@ pub fn check_decision_resolution_authority(
 }
 
 /// Drops any pending environment-fault card re-runs (and held work) made moot by cancelling,
-/// retrying, or re-speccing `tickets`. When a card has no remaining re-runs it resolves
-/// automatically; if no other pending card or explicit owner pause remains, the pause lifts.
+/// retrying, or re-speccing `tickets`. Rebuilds each modified card's text and options from its
+/// remaining structured steps; auto-resolves only untagged step-fault cards (never halt or
+/// baseline cards, checked by typed `gate_id`).
 pub(crate) fn prune_moot_card_reruns(snapshot: &mut RunSnapshot, tickets: &[TicketId]) {
     if tickets.is_empty() {
         return;
@@ -170,7 +173,23 @@ pub(crate) fn prune_moot_card_reruns(snapshot: &mut RunSnapshot, tickets: &[Tick
     snapshot
         .held
         .retain(|a| action_ticket_id(a).is_none_or(|t| !tickets.contains(t)));
+    prune_env_cards(snapshot, |action| {
+        action_ticket_id(action).is_some_and(|t| tickets.contains(t))
+    });
+}
 
+/// Drops any pending final-check re-runs (and held final checks) made moot when fix tickets
+/// are appended and the run returns to `Running`.
+pub(crate) fn prune_moot_final_card_reruns(snapshot: &mut RunSnapshot) {
+    snapshot
+        .held
+        .retain(|a| !matches!(a, SchedulerAction::RunFinalChecks { .. }));
+    prune_env_cards(snapshot, |action| {
+        matches!(action, SchedulerAction::RunFinalChecks { .. })
+    });
+}
+
+fn prune_env_cards(snapshot: &mut RunSnapshot, is_moot: impl Fn(&SchedulerAction) -> bool) {
     let mut any_resolved = false;
     let mut recompute_indices = Vec::new();
     for (idx, card) in snapshot.decisions.iter_mut().enumerate() {
@@ -181,12 +200,12 @@ pub(crate) fn prune_moot_card_reruns(snapshot: &mut RunSnapshot, tickets: &[Tick
             continue;
         }
         let before = card.reruns.len();
-        card.reruns
-            .retain(|r| action_ticket_id(&r.action).is_none_or(|t| !tickets.contains(t)));
+        card.reruns.retain(|r| !is_moot(&r.action));
         if card.reruns.len() == before {
             continue;
         }
-        if card.reruns.is_empty() && !card.body.contains("\n\nAlso halted:") {
+        let is_halt = card.gate_id.as_deref() == Some(RUN_HALTED_GATE_ID);
+        if card.reruns.is_empty() && !is_halt && card.gate_id.is_none() {
             card.status = DecisionStatus::Approved;
             card.resolution_choice = Some("superseded".to_owned());
             card.resolution_note = Some(
@@ -195,6 +214,9 @@ pub(crate) fn prune_moot_card_reruns(snapshot: &mut RunSnapshot, tickets: &[Tick
             );
             any_resolved = true;
         } else {
+            if !card.reruns.is_empty() && card.gate_id.is_none() {
+                rebuild_env_fault_card(card);
+            }
             recompute_indices.push(idx);
         }
     }
@@ -214,8 +236,12 @@ pub(crate) fn prune_moot_card_reruns(snapshot: &mut RunSnapshot, tickets: &[Tick
 }
 
 /// Whether a card's remembered step action has been made moot by a ticket cancel, retry,
-/// respec, or merge so `prepare_many_reruns` can skip it instead of dead-ending the card.
+/// respec, merge, or newly appended fix ticket so `prepare_many_reruns` skips it cleanly.
 pub(crate) fn is_action_moot_for_card(snapshot: &RunSnapshot, action: &SchedulerAction) -> bool {
+    if let SchedulerAction::RunFinalChecks { code_tree_oid, .. } = action {
+        return snapshot.has_unmerged_tickets()
+            || snapshot.code_tree_oid.as_ref() != Some(code_tree_oid);
+    }
     let Some(ticket_id) = action_ticket_id(action) else {
         return false;
     };
@@ -299,7 +325,7 @@ pub(crate) fn apply_model_reassignment(
         };
         for (judge, current_family) in &affected {
             if *current_family != reassignment.family
-                && is_judge_inflight(&round.id, judge, inflight)
+                && is_judge_inflight(&round.id, judge, Some(&round.submitted_judges), inflight)
             {
                 return Err(CoreError::InvalidTransition {
                     from: snapshot.stage().as_str().to_owned(),

@@ -14,7 +14,7 @@ use swarm_core::gates::{DecisionCard, DecisionKind, ProofKind};
 use swarm_core::ids::MemberName;
 use swarm_core::ports::{DomainEvent, DriverKind, TurnOutcome, TurnRequest, TurnStatus};
 use swarm_core::scheduler::RunState;
-use swarm_core::types::{Rigour, RoleId, UsageMetrics, VerifierLens};
+use swarm_core::types::{Rigour, UsageMetrics, VerifierLens};
 use swarm_engine::{DecisionResolution, EngineManager, ReassignModelSpec};
 
 use crate::common::{Harness, Res, Script, WAIT, commit_all, open_engine, respond, spec, write};
@@ -81,10 +81,14 @@ async fn approve(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rerun_passed_judge_replaces_its_verdict_while_keeping_siblings() -> Res<()> {
     let j1_calls = Arc::new(AtomicUsize::new(0));
-    let audit_gate = Arc::new(AtomicBool::new(false));
-    let _release_audit = ReleaseOnDrop(Arc::clone(&audit_gate));
-    let j1_c = Arc::clone(&j1_calls);
-    let gate_c = Arc::clone(&audit_gate);
+    let j2_entered = Arc::new(AtomicBool::new(false));
+    let j2_release = Arc::new(AtomicBool::new(false));
+    let _release_j2 = ReleaseOnDrop(Arc::clone(&j2_release));
+    let (j1_c, j2_ent_c, j2_rel_c) = (
+        Arc::clone(&j1_calls),
+        Arc::clone(&j2_entered),
+        Arc::clone(&j2_release),
+    );
     let script = Script::default();
     let handler = move |req: &TurnRequest| {
         if req.member.as_str() == "judge-1-1" {
@@ -105,6 +109,12 @@ async fn rerun_passed_judge_replaces_its_verdict_while_keeping_siblings() -> Res
             });
         }
         if req.member.as_str() == "judge-1-2" {
+            j2_ent_c.store(true, Ordering::SeqCst);
+            tokio::task::block_in_place(|| {
+                while !j2_rel_c.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
             return Ok(TurnOutcome {
                 session_id: Some("s-j2".to_owned()),
                 final_text: r#"{"findings":[{"severity":"P1","file_path":"src/j1.txt","summary":"j2 kept defect"}],"reviewed_files":["src/j1.txt"]}"#
@@ -115,9 +125,6 @@ async fn rerun_passed_judge_replaces_its_verdict_while_keeping_siblings() -> Res
             });
         }
         if req.lens == Some(VerifierLens::TraceAudit) {
-            while !gate_c.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(20));
-            }
             // Mark every finding false_positive so the round passes after auditing both.
             let verdicts: Vec<serde_json::Value> = req
                 .prompt
@@ -147,11 +154,17 @@ async fn rerun_passed_judge_replaces_its_verdict_while_keeping_siblings() -> Res
             None,
         ))
         .await?;
-    // Wait until council reaches Auditing (both judges submitted, judge-1-1 had 0 findings).
+    // Pause while judge-1-2 is in flight so both judges submit and trace audit parks in `held`
+    // (not in flight) with no card open.
+    h.wait_until(&run, |_| j2_entered.load(Ordering::SeqCst))
+        .await?;
+    h.engine.pause_run(&run).await?;
+    j2_release.store(true, Ordering::SeqCst);
     h.wait_until(&run, |s| {
-        s.council
-            .as_ref()
-            .is_some_and(|c| c.status == CouncilStatus::Auditing)
+        s.state == RunState::Paused
+            && s.council
+                .as_ref()
+                .is_some_and(|c| c.status == CouncilStatus::Auditing)
     })
     .await?;
     let turns = h.engine.list_turn_usage(&run, false).await?;
@@ -161,9 +174,17 @@ async fn rerun_passed_judge_replaces_its_verdict_while_keeping_siblings() -> Res
         .ok_or("missing judge-1-1 turn")?;
     assert_eq!(j1_turn.outcome, TurnStatus::Completed);
     let step_id = format!("turn-{}", j1_turn.id);
-    // Re-run the PASSED judge-1-1 turn with no card open.
-    h.engine.rerun_step(&run, &step_id, "owner").await?;
-    audit_gate.store(true, Ordering::SeqCst);
+    // Re-run the PASSED judge-1-1 turn with no card open and no trace audit in flight.
+    for _ in 0..50 {
+        match h.engine.rerun_step(&run, &step_id, "owner").await {
+            Ok(()) => break,
+            Err(e) if e.to_string().contains("in flight") => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    h.engine.resume_run(&run).await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
         RunState::Completed
@@ -214,24 +235,16 @@ async fn rerun_passed_judge_replaces_its_verdict_while_keeping_siblings() -> Res
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rerun_failed_final_check_with_no_card_open() -> Res<()> {
     let dir = tempfile::tempdir()?;
-    let exc_gate = Arc::new(AtomicBool::new(false));
-    let _release_exc = ReleaseOnDrop(Arc::clone(&exc_gate));
-    let gate_c = Arc::clone(&exc_gate);
-    let script = Script::default();
-    let handler = move |req: &TurnRequest| {
-        if req.role == RoleId::Coordinator && req.prompt.contains("final_check_failed") {
-            // Hold coordinator exception so the run stays active in FinalVerification with no card.
-            while !gate_c.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-        respond(req, &script)
-    };
-    let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
+    let h = Harness::new(true, Script::default()).await?;
     jig(
         &h,
         dir.path(),
-        "[ \"$SWARM_CHECK_MODE\" = full ] && [ -f src/tweak.txt ] && [ ! -f \"$DRILL/fixed\" ] && { echo 'flaky fail'; exit 1; }\nexit 0\n",
+        "if [ \"$SWARM_CHECK_MODE\" = full ] && [ -f src/tweak.txt ] && [ ! -f \"$DRILL/fixed\" ]; then\n\
+           touch \"$DRILL/in_final\"\n\
+           while [ ! -f \"$DRILL/release_final\" ]; do sleep 0.02; done\n\
+           echo 'flaky fail'; exit 1\n\
+         fi\n\
+         exit 0\n",
     )?;
     let run = h
         .engine
@@ -243,9 +256,16 @@ async fn rerun_failed_final_check_with_no_card_open() -> Res<()> {
             None,
         ))
         .await?;
+    // Pause while the flaky final check is running so its failure parks WakeCoordinatorException
+    // in `held` (not in flight) with no decision card open.
+    h.wait_until(&run, |_| dir.path().join("in_final").exists())
+        .await?;
+    h.engine.pause_run(&run).await?;
+    std::fs::write(dir.path().join("release_final"), "")?;
     let snap = h
         .wait_until(&run, |s| {
-            s.state == RunState::FinalVerification
+            s.state == RunState::Paused
+                && s.stage() == RunState::FinalVerification
                 && s.proofs
                     .iter()
                     .any(|p| p.kind == ProofKind::FullCheck && !p.passed)
@@ -258,16 +278,23 @@ async fn rerun_failed_final_check_with_no_card_open() -> Res<()> {
         .find(|(_, p)| p.kind == ProofKind::FullCheck && !p.passed)
         .ok_or("no failed full check proof")?;
 
-    // Fix the flaky condition and re-run the failed final check directly (no card open).
+    // Fix the flaky condition, re-run the failed final check directly (no card open), and resume.
     std::fs::write(dir.path().join("fixed"), "")?;
-    h.engine
-        .rerun_step(&run, &format!("proof-{failed_id}"), "owner")
-        .await?;
+    let step = format!("proof-{failed_id}");
+    for _ in 0..50 {
+        match h.engine.rerun_step(&run, &step, "owner").await {
+            Ok(()) => break,
+            Err(e) if e.to_string().contains("in flight") => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    h.engine.resume_run(&run).await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
         RunState::Completed
     );
-    exc_gate.store(true, Ordering::SeqCst);
 
     let final_snap = h.engine.snapshot(&run).await?;
     assert_eq!(final_snap.decisions.len(), 0);

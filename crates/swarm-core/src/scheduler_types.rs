@@ -9,13 +9,14 @@ use crate::error::CoreError;
 use crate::gates::{DecisionCard, DecisionKind, DecisionStatus, GateInput, ProofRecord};
 use crate::ids::{CommitSha, DecisionCardId, MemberName, RepoId, RunId, TicketId, TreeOid};
 use crate::scheduler_messages::SchedulerAction;
-use crate::scheduler_rerun_guard::action_ticket_id;
+use crate::scheduler_rerun_guard::{step_rerun_relevant, step_rerun_slot};
 use crate::spec::SpecRecord;
 use crate::ticket::{Ticket, TicketState};
 use crate::types::{BudgetConfig, ModelFamily, Rigour, RoleId, SandboxMode, UsageMetrics};
 
-/// Hard cap on live entries kept in `RunSnapshot::step_reruns` (pruned to currently
-/// re-runnable stage/ticket/tree/council steps first, then bounded by newest step id).
+/// Soft cap on duplicate older entries kept in `RunSnapshot::step_reruns`: finished subjects
+/// are pruned first, and older duplicates within the same live slot are trimmed down to this
+/// bound, while the latest step of every live subject is never evicted.
 const MAX_STEP_RERUNS: usize = 64;
 
 /// Top-level lifecycle state of a run driven by `WorkflowScheduler`.
@@ -318,31 +319,55 @@ impl RunSnapshot {
         }
     }
 
-    /// Drops `step_reruns` entries that can no longer be re-run in the current stage (e.g.
-    /// kickoff drafts once past `Planning`, merged/cancelled tickets, stale trees, old council
-    /// rounds, terminal runs) and enforces `MAX_STEP_RERUNS`.
+    /// Whether any non-cancelled ticket has not yet merged.
+    pub(crate) fn has_unmerged_tickets(&self) -> bool {
+        self.tickets
+            .iter()
+            .any(|t| !matches!(t.state, TicketState::Merged | TicketState::Cancelled))
+    }
+
+    /// Drops `step_reruns` entries whose subject is finished (e.g. kickoff drafts once past
+    /// `Planning`, merged/cancelled tickets, stale trees, old council rounds, terminal runs).
+    /// When still over `MAX_STEP_RERUNS`, trims only older duplicate steps within the same
+    /// live subject/phase slot — never evicting the sole/latest step of any live subject.
     pub(crate) fn prune_step_reruns(&mut self) {
         if self.state.is_terminal() {
             self.step_reruns.clear();
             return;
         }
-        let stage = self.stage();
-        let active_tickets = &self.tickets;
-        let current_tree = self.code_tree_oid.as_ref();
-        let active_round = self.council.as_ref().map(|r| r.id.as_str());
-        self.step_reruns.retain(|_, action| {
-            step_rerun_relevant(stage, active_tickets, current_tree, active_round, action)
-        });
+        let stale: Vec<String> = self
+            .step_reruns
+            .iter()
+            .filter(|(_, action)| !step_rerun_relevant(self, action))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for key in stale {
+            self.step_reruns.remove(&key);
+        }
+        if self.step_reruns.len() <= MAX_STEP_RERUNS {
+            return;
+        }
+        let mut slot_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for action in self.step_reruns.values() {
+            *slot_counts.entry(step_rerun_slot(action)).or_insert(0) += 1;
+        }
         while self.step_reruns.len() > MAX_STEP_RERUNS {
-            let Some(oldest) = self
+            let Some((oldest, slot)) = self
                 .step_reruns
-                .keys()
-                .min_by_key(|k| step_sort_key(k))
-                .cloned()
+                .iter()
+                .filter_map(|(k, action)| {
+                    let slot = step_rerun_slot(action);
+                    (slot_counts.get(&slot).copied().unwrap_or(0) > 1).then_some((k, slot))
+                })
+                .min_by_key(|(k, _)| step_sort_key(k))
+                .map(|(k, slot)| (k.clone(), slot))
             else {
                 break;
             };
             self.step_reruns.remove(&oldest);
+            if let Some(count) = slot_counts.get_mut(&slot) {
+                *count = count.saturating_sub(1);
+            }
         }
     }
 
@@ -399,61 +424,6 @@ impl RunSnapshot {
             });
         }
         out
-    }
-}
-
-fn step_rerun_relevant(
-    stage: RunState,
-    tickets: &[Ticket],
-    current_tree: Option<&TreeOid>,
-    active_round: Option<&str>,
-    action: &SchedulerAction,
-) -> bool {
-    match action {
-        SchedulerAction::RunBaselineCheck { code_tree_oid, .. } => {
-            stage == RunState::Planning && current_tree == Some(code_tree_oid)
-        }
-        SchedulerAction::WakeCoordinatorKickoff { .. } => stage == RunState::Planning,
-        SchedulerAction::WakeCoordinatorException(CoordinatorException::FinalCheckFailed {
-            check_id,
-            ..
-        }) => {
-            let expected = if check_id.starts_with("fast_check:") {
-                RunState::Running
-            } else if check_id == "council_fix" {
-                RunState::BlindCouncil
-            } else {
-                RunState::FinalVerification
-            };
-            stage == expected
-        }
-        a if action_ticket_id(a).is_some() => {
-            stage == RunState::Running
-                && action_ticket_id(a).is_some_and(|tid| {
-                    tickets.iter().any(|t| {
-                        &t.id == tid
-                            && !matches!(t.state, TicketState::Merged | TicketState::Cancelled)
-                    })
-                })
-        }
-        SchedulerAction::RunFinalChecks { code_tree_oid, .. } => {
-            matches!(stage, RunState::FinalVerification | RunState::BlindCouncil)
-                && current_tree == Some(code_tree_oid)
-        }
-        SchedulerAction::StartBlindCouncil {
-            round_id,
-            code_tree_oid,
-            ..
-        } => {
-            stage == RunState::BlindCouncil
-                && active_round == Some(round_id.as_str())
-                && current_tree == Some(code_tree_oid)
-        }
-        SchedulerAction::StartTraceAudit { round_id, .. }
-        | SchedulerAction::StartCouncilFixRound { round_id, .. } => {
-            stage == RunState::BlindCouncil && active_round == Some(round_id.as_str())
-        }
-        _ => false,
     }
 }
 

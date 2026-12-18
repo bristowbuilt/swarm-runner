@@ -23,7 +23,7 @@ use swarm_core::types::Rigour;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::actions::{action_key, run_action, subjects};
+use crate::actions::{action_key, expand_action, record_discarded_council, run_action, subjects};
 use crate::context::{Msg, RunCtx};
 use crate::error::EngineError;
 use crate::{flow_build, flow_spec, recover, sync};
@@ -112,6 +112,19 @@ async fn run_loop(ctx: Arc<RunCtx>, mut rx: mpsc::UnboundedReceiver<Msg>, rederi
                 let applied = lp.apply(event).await.is_ok();
                 let _sent = reply.send(applied && !ctx.snap().state.is_terminal());
             }
+            Msg::ParkIfPaused { action, reply } => {
+                let state = ctx.snap().state;
+                let parked = if state.is_terminal() {
+                    true
+                } else if state == RunState::Paused {
+                    lp.apply(SchedulerEvent::ActionParked { action })
+                        .await
+                        .is_ok()
+                } else {
+                    false
+                };
+                let _sent = reply.send(parked);
+            }
             Msg::Done { key } => {
                 lp.inflight.remove(&key);
                 while lp.tasks.try_join_next().is_some() {}
@@ -163,6 +176,13 @@ impl RunLoop {
                         self.respec_ticket(&prev, ticket_id, reason).await;
                     }
                     SchedulerEvent::StepRerunRequested { step_id, actor, .. } => {
+                        if let Some(discarded) = prev
+                            .council
+                            .as_ref()
+                            .filter(|_| self.ctx.snap().council.is_none())
+                        {
+                            record_discarded_council(&self.ctx, actor, step_id, discarded).await;
+                        }
                         self.ctx
                             .emit(DomainEvent::StepRerunRequested {
                                 run_id: self.ctx.run_id.clone(),
@@ -305,22 +325,24 @@ impl RunLoop {
     }
 
     fn spawn(&mut self, action: SchedulerAction) {
-        let key = action_key(&action);
-        if self.inflight.contains_key(&key) {
-            tracing::warn!(%key, "action already in flight; skipping duplicate spawn");
-            return;
-        }
-        self.inflight.insert(key.clone(), action.clone());
-        let ctx = Arc::clone(&self.ctx);
-        self.tasks.spawn(async move {
-            if let Err(err) = run_action(&ctx, action).await {
-                let msg = Msg::Failed {
-                    message: format!("{key}: {err}"),
-                };
-                drop(ctx.tx.send(msg));
+        for action in expand_action(action) {
+            let key = action_key(&action);
+            if self.inflight.contains_key(&key) {
+                tracing::warn!(%key, "action already in flight; skipping duplicate spawn");
+                continue;
             }
-            drop(ctx.tx.send(Msg::Done { key }));
-        });
+            self.inflight.insert(key.clone(), action.clone());
+            let ctx = Arc::clone(&self.ctx);
+            self.tasks.spawn(async move {
+                if let Err(err) = run_action(&ctx, action).await {
+                    let msg = Msg::Failed {
+                        message: format!("{key}: {err}"),
+                    };
+                    drop(ctx.tx.send(msg));
+                }
+                drop(ctx.tx.send(Msg::Done { key }));
+            });
+        }
     }
 
     /// After a restart or a halt, re-dispatches whatever the snapshot shows pending (and not
@@ -330,7 +352,10 @@ impl RunLoop {
         if snap.state == RunState::Paused {
             return;
         }
-        if snap.state == RunState::Planning && snap.rigour == Rigour::Tweak {
+        if snap.state == RunState::Planning
+            && snap.rigour == Rigour::Tweak
+            && snap.pre_split_tickets.is_none()
+        {
             // Stopped before its pre-split ticket was recorded: launch it again.
             let launched = match crate::launch::tweak_tickets(&self.ctx.goal) {
                 Ok(tickets) => {

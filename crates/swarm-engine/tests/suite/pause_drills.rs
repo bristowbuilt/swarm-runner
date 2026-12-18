@@ -424,3 +424,67 @@ async fn an_accepted_submission_with_quota_like_prose_is_a_completed_turn() -> R
     h.engine.shutdown().await;
     Ok(())
 }
+
+/// Real-engine drill (Cause group 2 item 2): when two tickets hit `MissingTool` on one card
+/// and one ticket is cancelled, the card's title and body are rebuilt from the remaining step
+/// so the pruned step vanishes from the card prose, and approving completes the remaining ticket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_one_faulted_ticket_rebuilds_card_body_without_pruned_step() -> Res<()> {
+    let h = Harness::new(true, Script::default()).await?;
+    let dir = tempfile::tempdir()?;
+    jig(
+        &h,
+        dir.path(),
+        "[ \"$SWARM_CHECK_MODE\" = fast ] && [ ! -f \"$DRILL/tool-ok\" ] || exit 0\n\
+         touch \"$DRILL/fast-$$\"; i=0\n\
+         while [ \"$(ls \"$DRILL\" | grep -c fast-)\" -lt 2 ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done\n\
+         echo 'drill-tool: command not found'; exit 2\n",
+    )?;
+    let run = h
+        .engine
+        .launch_run(spec(
+            &h.repo_entry.id,
+            "prune-body",
+            "tickets: c1 c2",
+            Rigour::Fast,
+            None,
+        ))
+        .await?;
+    let before = card(&h, &run, 2).await?;
+    let SchedulerAction::RunFastCheck {
+        ticket_id: dropped_tid,
+        ..
+    } = &before.reruns[0].action
+    else {
+        return Err("expected RunFastCheck".into());
+    };
+    let dropped_step = before.reruns[0].step.clone();
+    let kept_step = before.reruns[1].step.clone();
+    h.engine.cancel_ticket(&run, dropped_tid).await?;
+    let after = h
+        .engine
+        .snapshot(&run)
+        .await?
+        .pending_card()
+        .ok_or("card must remain open for second ticket")?
+        .clone();
+    assert_eq!(after.reruns.len(), 1);
+    assert!(
+        !after.body.contains(&dropped_step),
+        "pruned step {dropped_step} must not remain in card body:\n{}",
+        after.body
+    );
+    assert!(
+        after.body.contains(&kept_step),
+        "remaining step {kept_step} must stay in card body:\n{}",
+        after.body
+    );
+    std::fs::write(dir.path().join("tool-ok"), "")?;
+    approve(&h.engine, &run, &after).await?;
+    assert_eq!(
+        h.engine.wait_for_run(&run, WAIT).await?,
+        RunState::Completed
+    );
+    h.engine.shutdown().await;
+    Ok(())
+}

@@ -65,6 +65,14 @@ async fn refuse_while_judges_inflight_then_rerun_final(
         }
     }
     h.engine.resume_run(run).await?;
+    let msgs = h.engine.list_messages(run, None, None).await?;
+    assert!(
+        msgs.iter().any(|m| {
+            m.body.contains("discarded council round 'council-1'")
+                && m.body.contains("hold round 1")
+        }),
+        "expected board record of discarded council-1 findings: {msgs:?}"
+    );
     Ok(())
 }
 
@@ -287,5 +295,78 @@ async fn baseline_step_rerun_and_restart_recovery_reissues_baseline() -> Res<()>
         final_snap.step_reruns
     );
     engine.shutdown().await;
+    Ok(())
+}
+
+/// Real-engine drill: when a final check fails and `@coordinator`'s exception turn is in flight,
+/// re-running the final check is refused (instead of racing into a wedged state); once the
+/// coordinator finishes and appends its fix ticket, the run completes cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn final_check_rerun_refused_during_coordinator_exception_and_completes_after_fix() -> Res<()>
+{
+    let dir = tempfile::tempdir()?;
+    let hold_exc = Arc::new(AtomicBool::new(true));
+    let _release = ReleaseOnDrop(Arc::clone(&hold_exc));
+    let exc_entered = Arc::new(AtomicBool::new(false));
+    let (hold_c, entered_c) = (Arc::clone(&hold_exc), Arc::clone(&exc_entered));
+    let script = Script {
+        final_fix: Some("fix1"),
+        ..Script::default()
+    };
+    let handler = move |req: &TurnRequest| {
+        if req.role == swarm_core::types::RoleId::Coordinator
+            && req.prompt.contains("final_check_failed")
+        {
+            entered_c.store(true, Ordering::SeqCst);
+            tokio::task::block_in_place(|| {
+                while hold_c.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+        }
+        respond(req, &script)
+    };
+    let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
+    jig(
+        &h,
+        dir.path(),
+        "if [ \"$SWARM_CHECK_MODE\" = full ] && [ -f src/s1.txt ] && [ ! -f src/fix1.txt ]; then\n\
+           echo 'missing src/fix1.txt'; exit 1\n\
+         fi\nexit 0\n",
+    )?;
+    let run = h
+        .engine
+        .launch_run(spec(
+            &h.repo_entry.id,
+            "final-exc-guard",
+            "tickets: s1",
+            Rigour::Fast,
+            None,
+        ))
+        .await?;
+    h.wait_until(&run, |_| exc_entered.load(Ordering::SeqCst))
+        .await?;
+    let proofs = h.engine.list_proofs(&run, false).await?;
+    let (failed_id, _) = proofs
+        .iter()
+        .rev()
+        .find(|(_, p)| p.kind == ProofKind::FullCheck && !p.passed)
+        .ok_or("missing failed final proof")?;
+    let step = format!("proof-{failed_id}");
+    for actor in ["agent", "owner"] {
+        let err = h
+            .engine
+            .rerun_step(&run, &step, actor)
+            .await
+            .err()
+            .ok_or("expected coordinator exception conflict")?;
+        assert!(err.to_string().contains("in flight"), "{actor}: {err}");
+    }
+    hold_exc.store(false, Ordering::SeqCst);
+    assert_eq!(
+        h.engine.wait_for_run(&run, WAIT).await?,
+        RunState::Completed
+    );
+    h.engine.shutdown().await;
     Ok(())
 }

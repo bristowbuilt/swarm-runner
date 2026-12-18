@@ -58,10 +58,10 @@ fn card(run: &str, id: &str, title: &str) -> Res<DecisionCard> {
         status: DecisionStatus::Pending,
         resolution_choice: None,
         resolution_note: None,
-        reruns: vec![swarm_core::scheduler::StepRerun {
-            step: "turn-3".to_owned(),
-            action: swarm_core::scheduler::SchedulerAction::kickoff(),
-        }],
+        reruns: vec![swarm_core::scheduler::StepRerun::new(
+            "turn-3".to_owned(),
+            swarm_core::scheduler::SchedulerAction::kickoff(),
+        )],
     })
 }
 

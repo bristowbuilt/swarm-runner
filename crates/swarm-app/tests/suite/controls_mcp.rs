@@ -16,7 +16,7 @@ use swarm_app::{
 };
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::controls::ModelTarget;
-use swarm_core::gates::{DecisionKind, ProofKind};
+use swarm_core::gates::DecisionKind;
 use swarm_core::ids::{MemberName, RunId};
 use swarm_core::ports::{AppCommand, DriverKind};
 use swarm_core::scheduler::RunState;
@@ -28,8 +28,8 @@ use swarm_github::MockGithubClient;
 
 use crate::common::{Res, WAIT, git, write};
 
-/// Stand-in `pi --mode rpc`. When `<drill>/hold_exc` exists, coordinator exception turns wait
-/// so the run stays active in `FinalVerification` with no decision card open.
+/// Stand-in `pi --mode rpc`. When `<drill>/hold_j2` exists, the first blind judge completes
+/// while its sibling waits so the run stays active in `BlindCouncil` with no decision card open.
 fn stand_in(drill: &Path) -> String {
     format!(
         r#"#!/bin/sh
@@ -49,10 +49,14 @@ while IFS= read -r line; do
         *'tool `submit_plan`'*) kind=plan; reply='{{\"tickets\":[{{\"id\":\"t1\",\"title\":\"T1\",\"goal\":\"build t1\",\"owned_paths\":[\"src/*\"]}}]}}' ;;
         *'tool `submit_build`'*) kind=build; echo "built $n" > "src/ctrl.txt"; reply='{{\"summary\":\"built\"}}' ;;
         *'tool `submit_diff_signoff`'*) kind=signoff; reply='{{\"approved\":true,\"summary\":\"ok\",\"reviewed_files\":[\"src/ctrl.txt\"]}}' ;;
-        *'tool `submit_blind_findings`'*) kind=judge; reply='{{\"findings\":[],\"reviewed_files\":[\"src/ctrl.txt\"]}}' ;;
+        *'tool `submit_blind_findings`'*)
+          kind=judge
+          if [ -f "$drill/hold_j2" ] && ! mkdir "$drill/j1_claimed" 2>/dev/null; then
+            while [ -f "$drill/hold_j2" ]; do sleep 0.05; done
+          fi
+          reply='{{\"findings\":[],\"reviewed_files\":[\"src/ctrl.txt\"]}}' ;;
         *'final_check_failed'*)
           kind=exc
-          while [ -f "$drill/hold_exc" ]; do sleep 0.05; done
           reply='{{\"action\":\"escalate\",\"reason\":\"still failing\"}}' ;;
         *) kind=other; reply='{{}}' ;;
       esac
@@ -289,25 +293,29 @@ async fn mcp_agent_is_refused_on_open_env_card_and_allowed_when_no_owner_card_is
     assert!(!steps.controls.member_models.is_empty());
     env_drill.service.shutdown().await;
 
-    // Part 2: No owner card open (work-fault failed full check) -> agent over hub-mcp IS ALLOWED
-    // to reassign a model and re-run the failed step; run completes.
-    let gate_dir = tempfile::tempdir()?;
-    let jig = format!(
-        "#!/bin/sh\nif [ \"$SWARM_CHECK_MODE\" = full ] && [ -f src/ctrl.txt ] && [ ! -f '{0}/ok' ]; then echo 'flaky'; exit 1; fi\nexit 0\n",
-        gate_dir.path().display()
-    );
-    let active_drill = LiveDrill::new(&jig, "").await?;
-    std::fs::write(active_drill.dir.join("hold_exc"), "")?;
-    let run2 = active_drill.launch(Rigour::Tweak).await?;
-    active_drill
+    // Part 2: No owner card open (active BlindCouncil with one completed 0-finding judge while
+    // its sibling is still running) -> agent over hub-mcp IS ALLOWED to reassign a model and
+    // re-run the completed judge step; run completes once the sibling is released.
+    let active_drill = LiveDrill::new("#!/bin/sh\nexit 0\n", "").await?;
+    std::fs::write(active_drill.dir.join("hold_j2"), "")?;
+    let run2 = active_drill.launch(Rigour::Standard).await?;
+    let snap2 = active_drill
         .wait_until(&run2, |s| {
-            s.snapshot.state == RunState::FinalVerification
+            s.snapshot.state == RunState::BlindCouncil
                 && s.snapshot
-                    .proofs
-                    .iter()
-                    .any(|p| p.kind == ProofKind::FullCheck && !p.passed)
+                    .council
+                    .as_ref()
+                    .is_some_and(|c| c.submitted_judges.len() == 1)
         })
         .await?;
+    let done_judge = snap2
+        .snapshot
+        .council
+        .as_ref()
+        .and_then(|c| c.submitted_judges.iter().next())
+        .ok_or("missing submitted judge")?
+        .as_str()
+        .to_owned();
 
     // Serve over real loopback HTTP and drive hub-mcp through HubHttpClient!
     let listener = bind_loopback(0).await?;
@@ -317,13 +325,13 @@ async fn mcp_agent_is_refused_on_open_env_card_and_allowed_when_no_owner_card_is
         HubHttpClient::new(&url)?.with_token(Some(active_drill.service.hub_token().to_owned()));
     let http_target = HubMcpTarget::Http(client.clone());
 
-    // Agent reassigns verifier role (no owner card open) -> accepted and recorded as actor "agent".
+    // Agent reassigns builder role (no owner card open) -> accepted and recorded as actor "agent".
     let reassigned = mcp_call(
         &http_target,
         "reassign_model",
         json!({
             "run_id": run2.as_str(),
-            "role": "verifier",
+            "role": "builder",
             "provider": "google",
             "model": "gemini-flash"
         }),
@@ -360,11 +368,11 @@ async fn mcp_agent_is_refused_on_open_env_card_and_allowed_when_no_owner_card_is
     .await
     .map_err(|e| format!("inspect_steps failed: {e}"))?;
     assert_eq!(
-        listed["controls"]["role_models"]["verifier"]["model"],
+        listed["controls"]["role_models"]["builder"]["model"],
         "gemini-flash"
     );
     assert_eq!(
-        listed["controls"]["role_models"]["verifier"]["reassigned"],
+        listed["controls"]["role_models"]["builder"]["reassigned"],
         true
     );
     assert_eq!(
@@ -372,34 +380,41 @@ async fn mcp_agent_is_refused_on_open_env_card_and_allowed_when_no_owner_card_is
         "gemini-flash"
     );
 
-    let failed_step = listed["steps"]
+    let judge_step = listed["steps"]
         .as_array()
         .ok_or("no steps")?
         .iter()
-        .find(|s| {
-            s["kind"] == "proof"
-                && s["proof"]["kind"] == "full_check"
-                && s["proof"]["passed"] == false
-        })
+        .find(|s| s["kind"] == "turn" && s["turn"]["member"] == done_judge)
         .and_then(|s| s["id"].as_str())
-        .ok_or("no failed full_check step")?
+        .ok_or("no completed judge step")?
         .to_owned();
 
-    // Fix the check and let the agent re-run the step over hub-mcp!
-    std::fs::write(gate_dir.path().join("ok"), "")?;
-    let ok = mcp_call(
-        &http_target,
-        "rerun_step",
-        json!({ "run_id": run2.as_str(), "step_id": failed_step }),
-    )
-    .await
-    .map_err(|e| format!("agent rerun_step failed: {e}"))?;
+    // Let the agent re-run the completed 0-finding judge step over hub-mcp while its sibling runs!
+    let mut ok = Value::Null;
+    for _ in 0..50 {
+        match mcp_call(
+            &http_target,
+            "rerun_step",
+            json!({ "run_id": run2.as_str(), "step_id": judge_step }),
+        )
+        .await
+        {
+            Ok(v) => {
+                ok = v;
+                break;
+            }
+            Err(e) if e.contains("in flight") => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => return Err(format!("agent rerun_step failed: {e}").into()),
+        }
+    }
     assert_eq!(ok["ok"], true);
 
+    let _ = std::fs::remove_file(active_drill.dir.join("hold_j2"));
     let completed = active_drill
         .wait_until(&run2, |s| s.snapshot.state == RunState::Completed)
         .await?;
-    let _ = std::fs::remove_file(active_drill.dir.join("hold_exc"));
     assert_eq!(completed.controls.model_reassignments.len(), 2);
 
     // Owner reassign on a completed run via HTTP client is clearly refused.

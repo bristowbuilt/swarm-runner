@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use swarm_checks::ProjectCheckRegistry;
-use swarm_core::baseline::{BASELINE_PROCEED_CHOICE, BASELINE_RED_GATE_ID, BASELINE_RERUN_CHOICE};
+use swarm_core::baseline::{
+    BASELINE_FAULT_GATE_ID, BASELINE_PROCEED_CHOICE, BASELINE_RED_GATE_ID, BASELINE_RERUN_CHOICE,
+};
 use swarm_core::controls::{ModelReassignmentInput, ModelTarget};
 use swarm_core::council::CouncilStatus;
 use swarm_core::gates::ProofKind;
@@ -146,7 +148,7 @@ async fn baseline_cards_offer_only_valid_choices_and_refuse_invalid_ones() -> Re
         ))
         .await?;
     let card_b = wait_env_card(&hb, &run_b).await?;
-    assert_eq!(card_b.gate_id, None);
+    assert_eq!(card_b.gate_id.as_deref(), Some(BASELINE_FAULT_GATE_ID));
     assert!(!card_b.options.iter().any(|o| o == BASELINE_PROCEED_CHOICE));
     assert!(!card_b.options.iter().any(|o| o == "Waive Check"));
     for choice in [BASELINE_PROCEED_CHOICE, "waive"] {
@@ -353,6 +355,118 @@ async fn inherited_baseline_failure_flows_through_brief_and_keeps_inheritance_on
                 .contains("baseline check failure present before run (owner chose to proceed)"),
         "{}",
         judge_req.prompt
+    );
+    h.engine.shutdown().await;
+    Ok(())
+}
+
+struct DupKeyCapture(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl tracing::Subscriber for DupKeyCapture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        use std::fmt::Write as _;
+        struct Visitor(String);
+        impl tracing::field::Visit for Visitor {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                let _ = write!(self.0, "{}={value:?} ", field.name());
+            }
+        }
+        let mut v = Visitor(String::new());
+        event.record(&mut v);
+        if v.0.contains("skipping duplicate spawn")
+            && let Ok(mut guard) = self.0.lock()
+        {
+            guard.push(v.0);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Real-engine drill (live-run defect 3): approving a baseline environment-fault card on a
+/// `Rigour::Tweak` run spawns the baseline re-run exactly once (no duplicate `RunLaunched`
+/// producer from `recover`, and no duplicate-spawn warning for this run's baseline key).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tweak_baseline_fault_card_approval_spawns_single_rerun() -> Res<()> {
+    let dup_warns = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let _ = tracing::subscriber::set_global_default(DupKeyCapture(Arc::clone(&dup_warns)));
+
+    let dir = tempfile::tempdir()?;
+    let h = Harness::new(true, Script::default()).await?;
+    jig(
+        &h,
+        dir.path(),
+        "if [ \"$SWARM_CHECK_MODE\" = full ] && [ ! -f src/tweak.txt ]; then\n\
+           echo hit >> \"$DRILL/base-count.log\"\n\
+           if [ ! -f \"$DRILL/tool-ok\" ]; then\n\
+             echo 'drill-tool: command not found'; exit 2\n\
+           fi\n\
+           sleep 0.15\n\
+         fi\nexit 0\n",
+    )?;
+    let run = h
+        .engine
+        .launch_run(spec(
+            &h.repo_entry.id,
+            "tweak-baseline-single",
+            "tweak: t1",
+            Rigour::Tweak,
+            None,
+        ))
+        .await?;
+    let card = wait_env_card(&h, &run).await?;
+    let base_tree = h
+        .engine
+        .snapshot(&run)
+        .await?
+        .code_tree_oid
+        .ok_or("missing base code_tree_oid")?;
+    assert_eq!(
+        card.gate_id.as_deref(),
+        Some(swarm_core::baseline::BASELINE_FAULT_GATE_ID)
+    );
+    std::fs::write(dir.path().join("tool-ok"), "")?;
+    h.engine
+        .resolve_decision(
+            &run,
+            &card.id,
+            DecisionResolution {
+                approved: true,
+                choice: None,
+                ..DecisionResolution::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        h.engine.wait_for_run(&run, WAIT).await?,
+        RunState::Completed
+    );
+    let base_key = format!("baseline:{base_tree}");
+    let matched: Vec<String> = dup_warns
+        .lock()
+        .map_err(|e| format!("lock poisoned: {e}"))?
+        .iter()
+        .filter(|w| w.contains(&base_key))
+        .cloned()
+        .collect();
+    assert!(
+        matched.is_empty(),
+        "approving baseline card must not trigger a duplicate spawn for {base_key}: {matched:?}"
+    );
+    let base_hits = std::fs::read_to_string(dir.path().join("base-count.log"))?
+        .lines()
+        .count();
+    assert_eq!(
+        base_hits, 2,
+        "baseline check must run exactly twice (initial fault + single re-run), got {base_hits}"
     );
     h.engine.shutdown().await;
     Ok(())

@@ -375,6 +375,10 @@ impl WorkflowScheduler {
                 )
             }
             SchedulerEvent::RunHalted { reason } => handle_run_halted(snapshot, &reason),
+            SchedulerEvent::ActionParked { action } => {
+                require_paused(snapshot, "ActionParked")?;
+                Ok(vec![action])
+            }
             SchedulerEvent::OwnerPaused => Ok(handle_owner_paused(snapshot)),
             SchedulerEvent::OwnerResumed => handle_owner_resumed(snapshot),
             SchedulerEvent::OwnerCancelled => {

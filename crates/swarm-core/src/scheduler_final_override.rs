@@ -9,9 +9,11 @@ use crate::ports::validate_cost_cap;
 use crate::scheduler::require_paused;
 use crate::scheduler_control_rules::{check_decision_resolution_authority, is_cost_cap_tripped};
 use crate::scheduler_controls::{
-    prepare_many_reruns, proceed_without_judge, reassign_reruns, resolve_environment_fault,
+    proceed_without_judge, reassign_reruns, resolve_environment_fault,
 };
-use crate::scheduler_council::start_blind_council;
+use crate::scheduler_council::{
+    grant_council_fix_round, rerun_escalated_council, start_blind_council,
+};
 use crate::scheduler_final::try_complete_run;
 use crate::scheduler_messages::SchedulerAction;
 use crate::scheduler_types::{PauseReason, RunSnapshot, RunState};
@@ -192,7 +194,8 @@ fn resolve_council_escalation(
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     match choice {
         CouncilEscalationChoice::Waive => try_complete_run(snapshot),
-        CouncilEscalationChoice::Rerun => prepare_many_reruns(snapshot, reruns, true),
+        CouncilEscalationChoice::FixRound => grant_council_fix_round(snapshot),
+        CouncilEscalationChoice::Rerun => rerun_escalated_council(snapshot, reruns),
         CouncilEscalationChoice::Reassign => reassign_reruns(snapshot, reruns, reassignment, true),
         CouncilEscalationChoice::ProceedWithoutJudge => {
             proceed_without_judge(snapshot, reruns, drop_judge, note)
@@ -217,6 +220,12 @@ fn validate_card_approval(
     }
     match card.kind {
         DecisionKind::BudgetPause => {
+            if has_reassignment || has_drop_judge {
+                return Err(CoreError::InvalidConfig(
+                    "budget decision card does not accept model reassignment or drop_judge"
+                        .to_owned(),
+                ));
+            }
             validate_cost_cap(new_max_cost_usd)?;
             if new_max_turns_per_worker == Some(0) {
                 return Err(CoreError::InvalidConfig(
@@ -246,6 +255,7 @@ fn validate_card_approval(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CouncilEscalationChoice {
     Waive,
+    FixRound,
     Rerun,
     Reassign,
     ProceedWithoutJudge,
@@ -274,9 +284,20 @@ fn parse_council_escalation_choice(
             "waive" | "waive blind council" | "waive_council" | "approve" | "approve & resume" => {
                 CouncilEscalationChoice::Waive
             }
-            "rerun" | "re-run" | "re-run judge" | "re-run incomplete judge" => {
-                CouncilEscalationChoice::Rerun
-            }
+            "fix"
+            | "fix_round"
+            | "fix round"
+            | "one_more_fix_round"
+            | "another_fix_round"
+            | "grant fix round"
+            | "grant one more fix round" => CouncilEscalationChoice::FixRound,
+            "rerun"
+            | "re-run"
+            | "re-run judge"
+            | "re-run judges"
+            | "re-run incomplete judge"
+            | "rejudge"
+            | "re-judge" => CouncilEscalationChoice::Rerun,
             "reassign" | "reassign_and_rerun" | "reassign & re-run" | "reassign and rerun" => {
                 CouncilEscalationChoice::Reassign
             }
@@ -290,10 +311,41 @@ fn parse_council_escalation_choice(
             }
         },
     };
-    if parsed != CouncilEscalationChoice::Waive && !has_reruns {
+    if parsed == CouncilEscalationChoice::FixRound {
+        if has_reruns {
+            return Err(CoreError::InvalidConfig(
+                "granting another fix round applies only to surviving findings, not an \
+                 incomplete-coverage escalation; choose 'Re-run Judge', 'Reassign & Re-run', \
+                 'Proceed Without Judge', or 'Waive Blind Council'"
+                    .to_owned(),
+            ));
+        }
+        if has_reassignment || has_drop_judge {
+            return Err(CoreError::InvalidConfig(
+                "granting another fix round does not accept model reassignment or drop_judge"
+                    .to_owned(),
+            ));
+        }
+    }
+    if matches!(
+        parsed,
+        CouncilEscalationChoice::Reassign | CouncilEscalationChoice::ProceedWithoutJudge
+    ) && !has_reruns
+    {
         return Err(CoreError::InvalidConfig(
-            "this council escalation card has no incomplete judge to re-run, reassign, or drop; \
-             choose 'Waive Blind Council' or reject to cancel"
+            "this council escalation card has no incomplete judge to reassign or drop; \
+             choose 'Grant One More Fix Round', 'Re-run Judges', 'Waive Blind Council', or \
+             reject to cancel"
+                .to_owned(),
+        ));
+    }
+    if parsed == CouncilEscalationChoice::Rerun
+        && !has_reruns
+        && (has_reassignment || has_drop_judge)
+    {
+        return Err(CoreError::InvalidConfig(
+            "re-running all judges on a surviving-findings card does not accept reassignment or \
+             drop_judge; reassign role:verifier first if you want a different model"
                 .to_owned(),
         ));
     }
@@ -307,6 +359,9 @@ fn parse_council_escalation_choice(
 pub(crate) fn council_or_complete(
     snapshot: &mut RunSnapshot,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
+    if snapshot.has_unmerged_tickets() {
+        return try_complete_run(snapshot);
+    }
     if let (Some(head), Some(tree)) = (
         snapshot.run_root_head.clone(),
         snapshot.code_tree_oid.clone(),

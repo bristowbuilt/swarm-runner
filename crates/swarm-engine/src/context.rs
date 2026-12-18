@@ -11,7 +11,7 @@ use swarm_checks::{
 use swarm_core::config::EffectiveConfig;
 use swarm_core::ids::{CommitSha, MemberName, RepoId, RunId};
 use swarm_core::ports::{DomainEvent, DriverKind};
-use swarm_core::scheduler::{RunSnapshot, RunState, SchedulerEvent};
+use swarm_core::scheduler::{RunSnapshot, RunState, SchedulerAction, SchedulerEvent};
 use swarm_core::types::{SandboxPolicy, UsageMetrics};
 use swarm_drivers::DriverExecutor;
 use swarm_git::RunWorkspaces;
@@ -21,6 +21,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use crate::env_driver::RunEnvMap;
 use crate::error::EngineError;
 use crate::mcp_server::AgentMcpServer;
+use crate::model_router::ModelChoice;
 use crate::options::{EngineOptions, spec_test_commands_for_paths};
 use crate::runtime::RunRuntime;
 use crate::time::now_utc;
@@ -138,6 +139,7 @@ pub(crate) fn start_run(
         cancel: watch::channel(false).0,
         state: watch::channel(state).0,
         member_locks: Mutex::new(HashMap::new()),
+        failover_excluded: Mutex::new(HashMap::new()),
         fix_heads: Mutex::new(Vec::new()),
         exc_lock: tokio::sync::Mutex::new(()),
     });
@@ -178,6 +180,12 @@ pub(crate) enum Msg {
         turns: u32,
         reply: oneshot::Sender<bool>,
     },
+    /// A task reached its next turn while the run is paused: park `action` in `snapshot.held`
+    /// so the task can exit `inflight`; `reply` is `true` when the task should exit.
+    ParkIfPaused {
+        action: SchedulerAction,
+        reply: oneshot::Sender<bool>,
+    },
     /// A task finished (its events were sent before this).
     Done {
         key: String,
@@ -216,6 +224,9 @@ pub(crate) struct RunCtx {
     pub cancel: watch::Sender<bool>,
     pub state: watch::Sender<RunState>,
     pub member_locks: Mutex<HashMap<MemberName, Arc<tokio::sync::Mutex<()>>>>,
+    /// Per-member models excluded by in-run `auto_failover` so parking across a pause preserves
+    /// a pending failover choice when the held action re-spawns on resume.
+    pub failover_excluded: Mutex<HashMap<MemberName, Vec<ModelChoice>>>,
     /// Council fix heads (reviewed by the next blind council, not by a ticket sign-off).
     pub fix_heads: Mutex<Vec<CommitSha>>,
     /// Serialises `@coordinator` exception turns, so each one reads the state the previous
