@@ -50,11 +50,11 @@ pub(crate) fn handle_tickets_appended(
         snapshot.stage(),
         RunState::Running | RunState::FinalVerification
     ) {
-        return Err(CoreError::InvalidTransition {
-            from: snapshot.stage().as_str().to_owned(),
-            event: "TicketsAppended".to_owned(),
-            reason: "tickets can only be appended while Running or FinalVerification".to_owned(),
-        });
+        return Err(CoreError::invalid_transition(
+            snapshot.stage().as_str(),
+            "TicketsAppended",
+            "tickets can only be appended while Running or FinalVerification",
+        ));
     }
     if tickets.is_empty() {
         return Err(CoreError::InvalidConfig(
@@ -88,11 +88,11 @@ pub(crate) fn handle_ticket_retried(
             | TicketState::Building
             | TicketState::DiffReview
     ) {
-        return Err(CoreError::InvalidTransition {
-            from: state.as_str().to_owned(),
-            event: "TicketRetried".to_owned(),
-            reason: "only in-progress tickets can be retried".to_owned(),
-        });
+        return Err(CoreError::invalid_transition(
+            state.as_str(),
+            "TicketRetried",
+            "only in-progress tickets can be retried",
+        ));
     }
     let build = !snapshot.rigour.requires_spec() || locked_spec(snapshot, ticket_id).is_some();
     let ticket = find_ticket_mut(&mut snapshot.tickets, ticket_id)?;
@@ -121,11 +121,8 @@ pub(crate) fn handle_ticket_respecced(
     ticket_id: &TicketId,
     reason: &str,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    let invalid = |from: &str, reason: &str| CoreError::InvalidTransition {
-        from: from.to_owned(),
-        event: "TicketRespecced".to_owned(),
-        reason: reason.to_owned(),
-    };
+    let invalid =
+        |from: &str, reason: &str| CoreError::invalid_transition(from, "TicketRespecced", reason);
     if !snapshot.rigour.requires_spec() {
         return Err(invalid(
             snapshot.stage().as_str(),
@@ -180,11 +177,11 @@ pub(crate) fn handle_ticket_cancelled(
         state,
         TicketState::Merged | TicketState::MergeQueued | TicketState::Cancelled
     ) {
-        return Err(CoreError::InvalidTransition {
-            from: state.as_str().to_owned(),
-            event: "TicketCancelled".to_owned(),
-            reason: "merged, merge-queued, or cancelled tickets cannot be cancelled".to_owned(),
-        });
+        return Err(CoreError::invalid_transition(
+            state.as_str(),
+            "TicketCancelled",
+            "merged, merge-queued, or cancelled tickets cannot be cancelled",
+        ));
     }
     let mut doomed = vec![ticket_id.clone()];
     while let Some(next) = snapshot.tickets.iter().find(|t| {

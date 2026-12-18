@@ -260,9 +260,9 @@ pub(crate) fn check_budget_raise(
     if missing.is_empty() {
         return Ok(());
     }
-    Err(CoreError::InvalidTransition {
-        from: RunState::Paused.as_str().to_owned(),
-        event: "DecisionResolved".to_owned(),
-        reason: format!("approving a budget pause needs {}", missing.join(" and ")),
-    })
+    Err(CoreError::invalid_transition(
+        RunState::Paused.as_str(),
+        "DecisionResolved",
+        format!("approving a budget pause needs {}", missing.join(" and ")),
+    ))
 }

@@ -83,25 +83,19 @@ pub(crate) fn prepare_step_rerun_checked(
             "unknown step '{step_id}': no re-run record is stored for it"
         ))
     })?;
-    if matches!(
-        action,
-        SchedulerAction::StartBlindCouncil { .. }
-            | SchedulerAction::StartTraceAudit { .. }
-            | SchedulerAction::StartCouncilFixRound { .. }
-    ) {
-        return prepare_council_rerun(snapshot, step_id, action, force_check, actor, inflight);
-    }
     let stage = snapshot.stage();
-    let refuse = |reason: String| CoreError::InvalidTransition {
-        from: stage.as_str().to_owned(),
-        event: "StepRerun".to_owned(),
-        reason,
-    };
+    let refuse =
+        |reason: String| CoreError::invalid_transition(stage.as_str(), "StepRerun", reason);
     check_rerun_authority(snapshot, step_id, &action, actor)?;
     if let Some(reason) = inflight_conflict(snapshot, step_id, &action, inflight) {
         return Err(refuse(reason));
     }
     let prepared = match action {
+        action @ (SchedulerAction::StartBlindCouncil { .. }
+        | SchedulerAction::StartTraceAudit { .. }
+        | SchedulerAction::StartCouncilFixRound { .. }) => {
+            prepare_council_rerun(snapshot, step_id, action, force_check)?
+        }
         SchedulerAction::RunBaselineCheck {
             head_sha,
             code_tree_oid,
@@ -413,25 +407,24 @@ fn require_running_ticket(
 ) -> Result<(), CoreError> {
     let stage = snapshot.stage();
     if stage != RunState::Running {
-        return Err(CoreError::InvalidTransition {
-            from: stage.as_str().to_owned(),
-            event: "StepRerun".to_owned(),
-            reason: format!(
+        return Err(snapshot.refuse(
+            "StepRerun",
+            format!(
                 "cannot re-run ticket step '{step_id}' while run is in '{}'",
                 stage.as_str()
             ),
-        });
+        ));
     }
     let ticket_state = snapshot.ticket(ticket_id)?.state;
     if matches!(ticket_state, TicketState::Merged | TicketState::Cancelled) {
-        return Err(CoreError::InvalidTransition {
-            from: ticket_state.as_str().to_owned(),
-            event: "StepRerun".to_owned(),
-            reason: format!(
+        return Err(CoreError::invalid_transition(
+            ticket_state.as_str(),
+            "StepRerun",
+            format!(
                 "ticket '{ticket_id}' is already {}; cannot re-run step '{step_id}'",
                 ticket_state.as_str()
             ),
-        });
+        ));
     }
     Ok(())
 }
@@ -446,24 +439,22 @@ fn validate_exception_rerun(
     }
     let expected = exc.expected_stage();
     if snapshot.stage() != expected {
-        return Err(CoreError::InvalidTransition {
-            from: snapshot.stage().as_str().to_owned(),
-            event: "StepRerun".to_owned(),
-            reason: format!(
+        return Err(snapshot.refuse(
+            "StepRerun",
+            format!(
                 "exception step '{step_id}' belongs to '{}', but run is in '{}'",
                 expected.as_str(),
                 snapshot.stage().as_str()
             ),
-        });
+        ));
     }
     if expected == RunState::FinalVerification && snapshot.has_unmerged_tickets() {
-        return Err(CoreError::InvalidTransition {
-            from: snapshot.stage().as_str().to_owned(),
-            event: "StepRerun".to_owned(),
-            reason: format!(
+        return Err(snapshot.refuse(
+            "StepRerun",
+            format!(
                 "cannot re-run final-check exception '{step_id}' while unmerged tickets remain"
             ),
-        });
+        ));
     }
     Ok(())
 }

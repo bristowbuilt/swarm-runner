@@ -412,13 +412,12 @@ pub(crate) fn apply_model_reassignment(
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     if !reassignment.actor.is_owner() {
         if reassignment.family_rule_override.is_some() {
-            return Err(CoreError::InvalidTransition {
-                from: snapshot.state.as_str().to_owned(),
-                event: "ModelReassigned".to_owned(),
-                reason: "overriding cross-family model rules is owner-only; the owner must \
-                         approve it in the Hub UI or local CLI, never through MCP"
-                    .to_owned(),
-            });
+            return Err(CoreError::invalid_transition(
+                snapshot.state.as_str(),
+                "ModelReassigned",
+                "overriding cross-family model rules is owner-only; the owner must \
+                         approve it in the Hub UI or local CLI, never through MCP",
+            ));
         }
         require_agent_control_allowed(snapshot, "reassign models")?;
     }
@@ -442,16 +441,16 @@ pub(crate) fn apply_model_reassignment(
             if *current_family != reassignment.family
                 && is_judge_inflight(&round.id, judge, Some(&round.submitted_judges), inflight)
             {
-                return Err(CoreError::InvalidTransition {
-                    from: snapshot.stage().as_str().to_owned(),
-                    event: "ModelReassigned".to_owned(),
-                    reason: format!(
+                return Err(CoreError::invalid_transition(
+                    snapshot.stage().as_str(),
+                    "ModelReassigned",
+                    format!(
                         "cannot reassign '{judge}' from family {current_family:?} to {:?} while \
                          its blind council turn in '{}' is in flight; wait for the turn to finish, \
                          then reassign (pausing holds follow-up work, not an in-flight turn)",
                         reassignment.family, round.id
                     ),
-                });
+                ));
             }
         }
         if !affected.is_empty()
@@ -464,11 +463,11 @@ pub(crate) fn apply_model_reassignment(
                 &reassignment.family,
             )
         {
-            return Err(CoreError::InvalidTransition {
-                from: snapshot.stage().as_str().to_owned(),
-                event: "ModelReassigned".to_owned(),
-                reason: format!("{rule} (pass owner override to bypass)"),
-            });
+            return Err(CoreError::invalid_transition(
+                snapshot.stage().as_str(),
+                "ModelReassigned",
+                format!("{rule} (pass owner override to bypass)"),
+            ));
         }
         if !affected.is_empty()
             && let Some(round) = snapshot.council.as_mut()

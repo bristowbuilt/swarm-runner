@@ -132,11 +132,11 @@ impl SpecRecord {
     /// Transitions `Draft -> Reviewing` only when mechanical red-test evidence is valid.
     pub fn record_red_test(&mut self, evidence: RedTestEvidence) -> Result<(), CoreError> {
         if self.state != SpecState::Draft {
-            return Err(CoreError::InvalidTransition {
-                from: format!("{:?}", self.state),
-                event: "record_red_test".to_owned(),
-                reason: "red-test evidence is only accepted for Draft specs".to_owned(),
-            });
+            return Err(CoreError::invalid_transition(
+                format!("{:?}", self.state),
+                "record_red_test",
+                "red-test evidence is only accepted for Draft specs",
+            ));
         }
         if !evidence.is_valid_red_test() {
             return Err(CoreError::SpecNotLocked(format!(
@@ -156,11 +156,11 @@ impl SpecRecord {
         builders: &[MemberName],
     ) -> Result<(), CoreError> {
         if self.state != SpecState::Reviewing {
-            return Err(CoreError::InvalidTransition {
-                from: format!("{:?}", self.state),
-                event: "record_verdict".to_owned(),
-                reason: "spec verdict requires SpecState::Reviewing".to_owned(),
-            });
+            return Err(CoreError::invalid_transition(
+                format!("{:?}", self.state),
+                "record_verdict",
+                "spec verdict requires SpecState::Reviewing",
+            ));
         }
         if verdict.reviewer == self.author {
             return Err(CoreError::RoleConflict {

@@ -59,14 +59,14 @@ pub(crate) fn handle_baseline_checked(
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     require_state(snapshot, RunState::Planning, "BaselineChecked")?;
     if snapshot.code_tree_oid.as_ref() != Some(&payload.code_tree_oid) {
-        return Err(CoreError::InvalidTransition {
-            from: RunState::Planning.as_str().to_owned(),
-            event: "BaselineChecked".to_owned(),
-            reason: format!(
+        return Err(CoreError::invalid_transition(
+            RunState::Planning.as_str(),
+            "BaselineChecked",
+            format!(
                 "stale code_tree_oid '{}' does not match base tree",
                 payload.code_tree_oid
             ),
-        });
+        ));
     }
     let passed = payload.status == CheckStatus::Passed;
     let env_keys = payload.env_keys;
@@ -138,12 +138,11 @@ pub(crate) fn proceed_past_baseline(
         BaselineState::Proceeded { failures } => failures,
         other => {
             snapshot.baseline = other;
-            return Err(CoreError::InvalidTransition {
-                from: snapshot.stage().as_str().to_owned(),
-                event: "DecisionResolved".to_owned(),
-                reason: "cannot proceed with baseline failures when baseline did not fail"
-                    .to_owned(),
-            });
+            return Err(CoreError::invalid_transition(
+                snapshot.stage().as_str(),
+                "DecisionResolved",
+                "cannot proceed with baseline failures when baseline did not fail",
+            ));
         }
     };
     snapshot.baseline = BaselineState::Proceeded { failures };

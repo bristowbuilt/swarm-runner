@@ -31,15 +31,15 @@ pub(crate) fn handle_step_rerun_requested(
     if !actor.is_owner() {
         require_agent_control_allowed(snapshot, &format!("re-run step '{step_id}'"))?;
     } else if let Some(card) = snapshot.pending_card() {
-        return Err(CoreError::InvalidTransition {
-            from: snapshot.state.as_str().to_owned(),
-            event: "StepRerunRequested".to_owned(),
-            reason: format!(
+        return Err(CoreError::invalid_transition(
+            snapshot.state.as_str(),
+            "StepRerunRequested",
+            format!(
                 "cannot re-run step '{step_id}' while decision card '{}' ({:?}) is open; \
                  resolve the card first",
                 card.id, card.kind
             ),
-        });
+        ));
     }
     let action = prepare_step_rerun_checked(snapshot, step_id, true, actor, inflight)?;
     Ok(vec![action])
@@ -89,11 +89,7 @@ pub(crate) fn resolve_environment_fault(
         DecisionChoice::Rerun => prepare_many_reruns(snapshot, reruns, false),
         DecisionChoice::Reassign => {
             if !reruns.iter().any(|r| r.step.starts_with("turn-")) {
-                return Err(CoreError::InvalidTransition {
-                    from: snapshot.stage().as_str().to_owned(),
-                    event: "DecisionResolved".to_owned(),
-                    reason: "reassign & re-run applies only to an environment-fault card with an agent turn".to_owned(),
-                });
+                return Err(CoreError::invalid_transition(snapshot.stage().as_str(), "DecisionResolved", "reassign & re-run applies only to an environment-fault card with an agent turn"));
             }
             reassign_reruns(snapshot, reruns, reassignment, false)
         }
@@ -115,10 +111,8 @@ fn resolve_baseline_card(
     choice: DecisionChoice,
     has_payload: bool,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    let refuse = |reason: &str| CoreError::InvalidTransition {
-        from: snapshot.stage().as_str().to_owned(),
-        event: "DecisionResolved".to_owned(),
-        reason: reason.to_owned(),
+    let refuse = |reason: &str| {
+        CoreError::invalid_transition(snapshot.stage().as_str(), "DecisionResolved", reason)
     };
     match choice {
         DecisionChoice::ProceedWithKnownFailures if !is_baseline_red => Err(refuse(
@@ -201,13 +195,12 @@ fn waive_faulted_checks(
             RunState::FinalVerification | RunState::BlindCouncil
         )
     {
-        return Err(CoreError::InvalidTransition {
-            from: snapshot.stage().as_str().to_owned(),
-            event: "DecisionResolved".to_owned(),
-            reason: "cannot waive a final verification check while unmerged tickets remain or \
-                     outside final_verification; approve to resume ticket work instead"
-                .to_owned(),
-        });
+        return Err(CoreError::invalid_transition(
+            snapshot.stage().as_str(),
+            "DecisionResolved",
+            "cannot waive a final verification check while unmerged tickets remain or \
+                     outside final_verification; approve to resume ticket work instead",
+        ));
     }
     let mut gates: Vec<String> = Vec::new();
     let mut remaining: Vec<StepRerun> = Vec::new();
@@ -221,13 +214,12 @@ fn waive_faulted_checks(
         }
     }
     if gates.is_empty() {
-        return Err(CoreError::InvalidTransition {
-            from: snapshot.stage().as_str().to_owned(),
-            event: "DecisionResolved".to_owned(),
-            reason: "waive is only available for final verification checks (full_check, \
-                     spec_tests, project checks) that map to a waivable completion gate"
-                .to_owned(),
-        });
+        return Err(CoreError::invalid_transition(
+            snapshot.stage().as_str(),
+            "DecisionResolved",
+            "waive is only available for final verification checks (full_check, \
+                     spec_tests, project checks) that map to a waivable completion gate",
+        ));
     }
     let tree = snapshot.code_tree_oid.clone().ok_or_else(|| {
         CoreError::CorruptState("cannot waive a check without a current code_tree_oid".to_owned())
@@ -286,18 +278,18 @@ pub(crate) fn proceed_without_judge(
         }
     }
     if targets.is_empty() {
-        return Err(CoreError::InvalidTransition {
-            from: snapshot.stage().as_str().to_owned(),
-            event: "DecisionResolved".to_owned(),
-            reason: "proceed_without_judge applies only to a blind council judge fault".to_owned(),
-        });
+        return Err(CoreError::invalid_transition(
+            snapshot.stage().as_str(),
+            "DecisionResolved",
+            "proceed_without_judge applies only to a blind council judge fault",
+        ));
     }
     let Some(round) = snapshot.council.as_mut() else {
-        return Err(CoreError::InvalidTransition {
-            from: snapshot.stage().as_str().to_owned(),
-            event: "DecisionResolved".to_owned(),
-            reason: "no active blind council round".to_owned(),
-        });
+        return Err(CoreError::invalid_transition(
+            snapshot.stage().as_str(),
+            "DecisionResolved",
+            "no active blind council round",
+        ));
     };
     let prev_status = round.status;
     let mut last_outcome = None;

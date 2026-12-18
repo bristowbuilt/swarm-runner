@@ -86,11 +86,11 @@ impl WorkflowScheduler {
                 snapshot.peak_member_turns = snapshot.peak_member_turns.max(*member_turns);
                 return Ok(Vec::new());
             }
-            return Err(CoreError::InvalidTransition {
-                from: snapshot.state.as_str().to_owned(),
-                event: "any".to_owned(),
-                reason: "run is already in a terminal state".to_owned(),
-            });
+            return Err(CoreError::invalid_transition(
+                snapshot.state.as_str(),
+                "any",
+                "run is already in a terminal state",
+            ));
         }
         let running = RunState::Running;
         match event {

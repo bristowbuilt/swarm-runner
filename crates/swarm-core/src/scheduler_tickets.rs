@@ -99,11 +99,11 @@ pub(crate) fn handle_red_test_evaluated(
     )?;
     let spec = find_spec_mut(&mut snapshot.specs, ticket_id, spec_id)?;
     if spec.state != SpecState::Draft {
-        return Err(CoreError::InvalidTransition {
-            from: format!("{:?}", spec.state),
-            event: "RedTestEvaluated".to_owned(),
-            reason: format!("spec '{spec_id}' is not the active Draft"),
-        });
+        return Err(CoreError::invalid_transition(
+            format!("{:?}", spec.state),
+            "RedTestEvaluated",
+            format!("spec '{spec_id}' is not the active Draft"),
+        ));
     }
     if let Some(proof) = check {
         let rerun = SchedulerAction::RunRedTestCheck {

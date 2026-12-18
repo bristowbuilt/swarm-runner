@@ -166,14 +166,14 @@ fn environment_fault(
             c.status != DecisionStatus::Pending && c.reruns.iter().any(|r| r.step == step)
         })
     {
-        return Err(CoreError::InvalidTransition {
-            from: snapshot.stage().as_str().to_owned(),
-            event: "TurnFailed".to_owned(),
-            reason: format!(
+        return Err(CoreError::invalid_transition(
+            snapshot.stage().as_str(),
+            "TurnFailed",
+            format!(
                 "stale fault for step '{step}': already resolved on decision card '{}'",
                 prev.id
             ),
-        });
+        ));
     }
     // `card.reruns` owns the faulted step's re-run action (avoid duplicating it in `step_reruns`).
     snapshot.step_reruns.remove(step);

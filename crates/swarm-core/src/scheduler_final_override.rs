@@ -31,14 +31,14 @@ pub(crate) fn handle_owner_paused(
             if snapshot.pause_reason == Some(PauseReason::AgentRequested) {
                 return Ok(Vec::new());
             }
-            return Err(CoreError::InvalidTransition {
-                from: RunState::Paused.as_str().to_owned(),
-                event: "OwnerPaused".to_owned(),
-                reason: format!(
+            return Err(CoreError::invalid_transition(
+                RunState::Paused.as_str(),
+                "OwnerPaused",
+                format!(
                     "run '{}' is already paused ({:?}): an agent may only pause an unpaused run",
                     snapshot.run_id, snapshot.pause_reason
                 ),
-            });
+            ));
         }
         snapshot.paused_from = Some(snapshot.state);
         snapshot.state = RunState::Paused;
@@ -72,15 +72,15 @@ pub(crate) fn handle_owner_resumed(
     if !actor.is_owner() {
         require_agent_control_allowed(snapshot, "resume the run")?;
         if snapshot.pause_reason != Some(PauseReason::AgentRequested) {
-            return Err(CoreError::InvalidTransition {
-                from: RunState::Paused.as_str().to_owned(),
-                event: "OwnerResumed".to_owned(),
-                reason: format!(
+            return Err(CoreError::invalid_transition(
+                RunState::Paused.as_str(),
+                "OwnerResumed",
+                format!(
                     "resuming a run paused for {:?} is owner-only; resolve its decision card or \
                      wait for the owner in the Hub UI or local CLI",
                     snapshot.pause_reason
                 ),
-            });
+            ));
         }
         return resume_from_pause(snapshot);
     }
@@ -88,14 +88,14 @@ pub(crate) fn handle_owner_resumed(
         snapshot.pause_reason,
         Some(PauseReason::OwnerRequested | PauseReason::AgentRequested)
     ) {
-        return Err(CoreError::InvalidTransition {
-            from: RunState::Paused.as_str().to_owned(),
-            event: "OwnerResumed".to_owned(),
-            reason: format!(
+        return Err(CoreError::invalid_transition(
+            RunState::Paused.as_str(),
+            "OwnerResumed",
+            format!(
                 "pause reason {:?} must be resolved through its decision card",
                 snapshot.pause_reason
             ),
-        });
+        ));
     }
     resume_from_pause(snapshot)
 }
@@ -162,11 +162,11 @@ pub(crate) fn handle_decision_resolved(
         )));
     }
     if card.status != DecisionStatus::Pending || status == DecisionStatus::Pending {
-        return Err(CoreError::InvalidTransition {
-            from: format!("{:?}", card.status),
-            event: "DecisionResolved".to_owned(),
-            reason: "only a Pending card can be resolved, to Approved or Rejected".to_owned(),
-        });
+        return Err(CoreError::invalid_transition(
+            format!("{:?}", card.status),
+            "DecisionResolved",
+            "only a Pending card can be resolved, to Approved or Rejected",
+        ));
     }
     let kind = card.kind;
     let reruns = card.reruns.clone();

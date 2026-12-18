@@ -248,22 +248,22 @@ impl CouncilRound {
         coverage: Option<ReviewCoverage>,
     ) -> Result<CouncilOutcome, CoreError> {
         if self.status != CouncilStatus::Judging {
-            return Err(CoreError::InvalidTransition {
-                from: format!("{:?}", self.status),
-                event: "record_judge_submission".to_owned(),
-                reason: "judge submissions are only accepted while Judging".to_owned(),
-            });
+            return Err(CoreError::invalid_transition(
+                format!("{:?}", self.status),
+                "record_judge_submission",
+                "judge submissions are only accepted while Judging",
+            ));
         }
         let Some((_, expected_family)) = self.expected_judges.iter().find(|(m, _)| m == judge)
         else {
-            return Err(CoreError::InvalidTransition {
-                from: format!("{:?}", self.status),
-                event: "record_judge_submission".to_owned(),
-                reason: format!(
+            return Err(CoreError::invalid_transition(
+                format!("{:?}", self.status),
+                "record_judge_submission",
+                format!(
                     "member '{judge}' is not an expected judge for '{}'",
                     self.id
                 ),
-            });
+            ));
         };
         if expected_family != judge_family {
             return Err(CoreError::RoleConflict {
@@ -273,11 +273,11 @@ impl CouncilRound {
             });
         }
         if !self.submitted_judges.insert(judge.clone()) {
-            return Err(CoreError::InvalidTransition {
-                from: format!("{:?}", self.status),
-                event: "record_judge_submission".to_owned(),
-                reason: format!("judge '{judge}' already submitted for round '{}'", self.id),
-            });
+            return Err(CoreError::invalid_transition(
+                format!("{:?}", self.status),
+                "record_judge_submission",
+                format!("judge '{judge}' already submitted for round '{}'", self.id),
+            ));
         }
 
         let start_id = self.findings.iter().map(|f| f.id).max().unwrap_or(0) + 1;
@@ -313,11 +313,11 @@ impl CouncilRound {
         note: Option<String>,
     ) -> Result<CouncilOutcome, CoreError> {
         if self.status != CouncilStatus::Auditing {
-            return Err(CoreError::InvalidTransition {
-                from: format!("{:?}", self.status),
-                event: "record_audit_verdict".to_owned(),
-                reason: "audit verdicts are only accepted while Auditing".to_owned(),
-            });
+            return Err(CoreError::invalid_transition(
+                format!("{:?}", self.status),
+                "record_audit_verdict",
+                "audit verdicts are only accepted while Auditing",
+            ));
         }
         if self.expected_judges.iter().any(|(m, _)| m == auditor) {
             return Err(CoreError::RoleConflict {
@@ -340,11 +340,11 @@ impl CouncilRound {
             )));
         };
         if finding.audit_verdict.is_some() {
-            return Err(CoreError::InvalidTransition {
-                from: format!("{:?}", self.status),
-                event: "record_audit_verdict".to_owned(),
-                reason: format!("finding {finding_id} already has an audit verdict"),
-            });
+            return Err(CoreError::invalid_transition(
+                format!("{:?}", self.status),
+                "record_audit_verdict",
+                format!("finding {finding_id} already has an audit verdict"),
+            ));
         }
         finding.auditor = Some(auditor.clone());
         finding.audit_verdict = Some(verdict);

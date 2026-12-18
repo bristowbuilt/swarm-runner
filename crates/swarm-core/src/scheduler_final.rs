@@ -420,11 +420,11 @@ pub(crate) fn handle_required_checks(
         snapshot.stage(),
         RunState::Running | RunState::FinalVerification
     ) {
-        return Err(CoreError::InvalidTransition {
-            from: snapshot.stage().as_str().to_owned(),
-            event: "RequiredChecksUpdated".to_owned(),
-            reason: "required checks change only while Running or FinalVerification".to_owned(),
-        });
+        return Err(CoreError::invalid_transition(
+            snapshot.stage().as_str(),
+            "RequiredChecksUpdated",
+            "required checks change only while Running or FinalVerification",
+        ));
     }
     for id in check_ids {
         if !snapshot.required_project_checks.contains(&id) {

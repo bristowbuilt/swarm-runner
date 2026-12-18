@@ -286,6 +286,10 @@ impl RunSnapshot {
         }
     }
 
+    pub(crate) fn refuse(&self, event: &'static str, reason: impl Into<String>) -> CoreError {
+        CoreError::invalid_transition(self.stage().as_str(), event, reason)
+    }
+
     /// Moves the run to `stage`; while paused the pause stays and only the stage it returns
     /// to moves. A terminal stage ends any pause and supersedes every remaining pending card.
     pub(crate) fn set_stage(&mut self, stage: RunState) {

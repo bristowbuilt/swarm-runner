@@ -54,3 +54,17 @@ pub enum CoreError {
     #[error("corrupt persisted state: {0}")]
     CorruptState(String),
 }
+
+impl CoreError {
+    pub fn invalid_transition(
+        from: impl Into<String>,
+        event: &'static str,
+        reason: impl Into<String>,
+    ) -> Self {
+        Self::InvalidTransition {
+            from: from.into(),
+            event: event.to_owned(),
+            reason: reason.into(),
+        }
+    }
+}

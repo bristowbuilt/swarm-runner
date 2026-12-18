@@ -81,11 +81,11 @@ fn active_round_mut<'a>(
 ) -> Result<&'a mut CouncilRound, CoreError> {
     match snapshot.council.as_mut() {
         Some(round) if round.id == round_id => Ok(round),
-        Some(round) => Err(CoreError::InvalidTransition {
-            from: format!("{:?}", round.status),
-            event: "council_event".to_owned(),
-            reason: format!("round '{round_id}' is not the active round '{}'", round.id),
-        }),
+        Some(round) => Err(CoreError::invalid_transition(
+            format!("{:?}", round.status),
+            "council_event",
+            format!("round '{round_id}' is not the active round '{}'", round.id),
+        )),
         None => Err(CoreError::CorruptState(
             "no active council round".to_owned(),
         )),
@@ -215,22 +215,21 @@ pub(crate) fn grant_council_fix_round(
     snapshot: &mut RunSnapshot,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     let Some(round) = snapshot.council.as_mut() else {
-        return Err(CoreError::InvalidTransition {
-            from: snapshot.stage().as_str().to_owned(),
-            event: "DecisionResolved".to_owned(),
-            reason: "no active blind council round to grant a fix round for".to_owned(),
-        });
+        return Err(CoreError::invalid_transition(
+            snapshot.stage().as_str(),
+            "DecisionResolved",
+            "no active blind council round to grant a fix round for",
+        ));
     };
     if round.status != CouncilStatus::Escalated
         || !matches!(round.evaluate(), CouncilOutcome::EscalateToOwner { .. })
     {
-        return Err(CoreError::InvalidTransition {
-            from: format!("{:?}", round.status),
-            event: "DecisionResolved".to_owned(),
-            reason: "granting one more fix round applies only to a blind council escalated with \
-                     surviving confirmed findings"
-                .to_owned(),
-        });
+        return Err(CoreError::invalid_transition(
+            format!("{:?}", round.status),
+            "DecisionResolved",
+            "granting one more fix round applies only to a blind council escalated with \
+                     surviving confirmed findings",
+        ));
     }
     let prev_status = round.status;
     let next_max = round
@@ -238,15 +237,15 @@ pub(crate) fn grant_council_fix_round(
         .saturating_add(1)
         .max(round.max_fix_rounds.saturating_add(1));
     if next_max > MAX_COUNCIL_FIX_ROUNDS_LIMIT {
-        return Err(CoreError::InvalidTransition {
-            from: format!("{:?}", round.status),
-            event: "DecisionResolved".to_owned(),
-            reason: format!(
+        return Err(CoreError::invalid_transition(
+            format!("{:?}", round.status),
+            "DecisionResolved",
+            format!(
                 "council fix-round limit has already reached the maximum of \
                  {MAX_COUNCIL_FIX_ROUNDS_LIMIT}; choose 'Re-run Judges', 'Waive Blind Council', \
                  or reject to cancel"
             ),
-        });
+        ));
     }
     round.max_fix_rounds = next_max;
     snapshot.budget.max_council_fix_rounds = Some(next_max);
@@ -270,11 +269,11 @@ pub(crate) fn rerun_escalated_council(
             && matches!(round.evaluate(), CouncilOutcome::EscalateToOwner { .. })
     });
     if !is_surviving_escalation {
-        return Err(CoreError::InvalidTransition {
-            from: snapshot.stage().as_str().to_owned(),
-            event: "DecisionResolved".to_owned(),
-            reason: "no escalated blind council round available to re-run judges".to_owned(),
-        });
+        return Err(CoreError::invalid_transition(
+            snapshot.stage().as_str(),
+            "DecisionResolved",
+            "no escalated blind council round available to re-run judges",
+        ));
     }
     start_blind_council(snapshot)
 }
@@ -380,11 +379,11 @@ pub(crate) fn handle_council_fix_merged(
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     let round = active_round_mut(snapshot, round_id)?;
     if round.status != CouncilStatus::Fixing {
-        return Err(CoreError::InvalidTransition {
-            from: format!("{:?}", round.status),
-            event: "CouncilFixMerged".to_owned(),
-            reason: "council fixes are only accepted while Fixing".to_owned(),
-        });
+        return Err(CoreError::invalid_transition(
+            format!("{:?}", round.status),
+            "CouncilFixMerged",
+            "council fixes are only accepted while Fixing",
+        ));
     }
     let head_sha = run_root.run_root_head.clone();
     let code_tree_oid = run_root.code_tree_oid.clone();
@@ -412,11 +411,11 @@ pub(crate) fn handle_council_fix_bounced(
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     let round = active_round_mut(snapshot, round_id)?;
     if round.status != CouncilStatus::Fixing {
-        return Err(CoreError::InvalidTransition {
-            from: format!("{:?}", round.status),
-            event: "CouncilFixBounced".to_owned(),
-            reason: "council fixes are only accepted while Fixing".to_owned(),
-        });
+        return Err(CoreError::invalid_transition(
+            format!("{:?}", round.status),
+            "CouncilFixBounced",
+            "council fixes are only accepted while Fixing",
+        ));
     }
     let confirmed = match round.evaluate() {
         CouncilOutcome::TriggerFixRound {
