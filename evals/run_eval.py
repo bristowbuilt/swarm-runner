@@ -217,21 +217,26 @@ def _failed(code: int, data: Optional[Dict[str, Any]]) -> bool:
     return code == 1 and isinstance(data, dict) and data.get("passed") is False
 
 
-def _v2_schema_sql(prefix: str) -> List[str]:
-    """The shipped `hub.db` / `run.db` migration SQL, read from `swarm-store`."""
+def _v2_schema(prefix: str) -> Tuple[List[str], int]:
+    """The shipped `hub.db` / `run.db` schema SQL and `user_version`, read from `swarm-store`."""
     text = MIGRATIONS_RS.read_text(encoding="utf-8")
-    return re.findall(rf'const {prefix}_V\d+: &str = "(.*?)";', text, re.DOTALL)
+    steps = re.findall(rf'const {prefix}_V\d+: &str = "(.*?)";', text, re.DOTALL)
+    if steps:
+        return steps, len(steps)
+    exact = re.search(rf'const {prefix}_SCHEMA: &str = "(.*?)";', text, re.DOTALL)
+    ver = re.search(rf'const {prefix}_SCHEMA_VERSION: usize = (\d+);', text)
+    if exact and ver:
+        return [exact.group(1)], int(ver.group(1))
+    raise RuntimeError(f"no {prefix}_V* or {prefix}_SCHEMA found in {MIGRATIONS_RS}")
 
 
 def _create_v2_db(path: Path, prefix: str) -> sqlite3.Connection:
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path))
-    steps = _v2_schema_sql(prefix)
-    if not steps:
-        raise RuntimeError(f"no {prefix}_V* migrations found in {MIGRATIONS_RS}")
+    steps, version = _v2_schema(prefix)
     for sql in steps:
         conn.executescript(sql)
-    conn.execute(f"PRAGMA user_version = {len(steps)}")
+    conn.execute(f"PRAGMA user_version = {version}")
     return conn
 
 
