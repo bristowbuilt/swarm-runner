@@ -4,10 +4,7 @@
 
 use std::fmt::Write as _;
 
-use crate::baseline::{
-    BASELINE_FAULT_GATE_ID, BASELINE_PROCEED_CHOICE, BASELINE_RED_GATE_ID, BASELINE_RERUN_CHOICE,
-    FailureSignature,
-};
+use crate::baseline::BASELINE_FAULT_GATE_ID;
 use crate::controls::EnvironmentFaultChoice;
 use crate::error::CoreError;
 use crate::gates::{
@@ -126,91 +123,6 @@ pub(crate) fn check_environment_fault_step(
     environment_fault(snapshot, title, step, &detail, rerun)
 }
 
-/// Explains the declared check environment (`env_keys`, names only) and how to pass extra
-/// variables or tool directories through owner global config.
-pub(crate) fn format_declared_env_note(env_keys: &[String]) -> String {
-    if env_keys.is_empty() {
-        "Checks run in a declared environment (unlisted launcher variables are cleared). \
-         No environment variable names were recorded for this check; to pass a variable or tool \
-         directory, add it to `[env].passthrough` or `[env].path` in your global `config.toml`."
-            .to_owned()
-    } else {
-        format!(
-            "Checks run in a declared environment (unlisted launcher variables are cleared). \
-             Environment variables passed to this check: {}. If this failure is due to an \
-             unlisted variable or tool path, add it to `[env].passthrough` or `[env].path` in \
-             your global `config.toml` and re-run.",
-            env_keys.join(", ")
-        )
-    }
-}
-
-fn format_baseline_signature_note(sig: &FailureSignature) -> String {
-    let mut parts = Vec::new();
-    if !sig.failed_stages.is_empty() {
-        parts.push(format!("stages: {}", sig.failed_stages.join(", ")));
-    }
-    if !sig.failed_tests.is_empty() {
-        parts.push(format!("failing tests: {}", sig.failed_tests.join(", ")));
-    }
-    if !sig.failed_commands.is_empty() {
-        parts.push(format!("commands: {}", sig.failed_commands.join(", ")));
-    }
-    if sig.truncated {
-        parts.push("output truncated (will fail closed as new on final check)".to_owned());
-    }
-    if parts.is_empty() {
-        String::new()
-    } else {
-        format!("\n\nRecorded baseline fingerprint: {}.", parts.join("; "))
-    }
-}
-
-/// The untouched base commit failed its full check before any agent turn ran (either a
-/// script exited non-zero because a host tool or declared env var is missing, or the repo is
-/// already red on base). Opens one owner card quoting the real output and declared env keys.
-pub(crate) fn open_baseline_red_card(
-    snapshot: &mut RunSnapshot,
-    step: &str,
-    summary: &str,
-    output: Option<&str>,
-    signature: &FailureSignature,
-    env_keys: &[String],
-    rerun: SchedulerAction,
-) -> Result<Vec<SchedulerAction>, CoreError> {
-    let title = format!("Baseline check `full_check` failed on the untouched base commit ({step})");
-    let detail = check_failure_detail(summary, output);
-    let env_note = format_declared_env_note(env_keys);
-    let sig_note = format_baseline_signature_note(signature);
-    let body = format!(
-        "The repository's full check failed on the untouched base commit before any agent turn \
-         (step {step}). This is not a fault of any change: either a required host tool or \
-         environment variable is missing, or the base commit is already red.\n\n\
-         {env_note}{sig_note}\n\n\
-         Fix the cause and approve (`{BASELINE_RERUN_CHOICE}`) to re-run the baseline, approve \
-         with choice `{BASELINE_PROCEED_CHOICE}` only if the base commit itself is genuinely red \
-         and you want to record these failures as known, or reject to cancel. The full record: \
-         `swarm-runner steps <run> {step}`.\n\n--- output ---\n{detail}"
-    );
-    let actions = open_pause_decision(
-        snapshot,
-        DecisionKind::EnvironmentFault,
-        PauseReason::EnvironmentFault,
-        Some(BASELINE_RED_GATE_ID.to_owned()),
-        title,
-        body,
-    )?;
-    if let Some(card) = snapshot.decisions.last_mut() {
-        card.options = vec![
-            BASELINE_RERUN_CHOICE.to_owned(),
-            BASELINE_PROCEED_CHOICE.to_owned(),
-            "Cancel Run".to_owned(),
-        ];
-        card.reruns.push(StepRerun::new(step.to_owned(), rerun));
-    }
-    Ok(actions)
-}
-
 /// A turn that ended without a reply: its step joins the environment-fault card, and
 /// approving re-runs `rerun`, the action the turn belonged to with its inputs.
 pub(crate) fn handle_turn_failed(
@@ -271,6 +183,7 @@ fn environment_fault(
             c.status == DecisionStatus::Pending
                 && c.kind == DecisionKind::EnvironmentFault
                 && c.gate_id.is_none()
+                && !c.reruns.is_empty()
         })
     {
         if let Some(existing) = snapshot.decisions[idx]
@@ -402,7 +315,8 @@ pub(crate) fn append_pending_env_card_note(snapshot: &mut RunSnapshot, note: &st
     if let Some(card) = snapshot.decisions.iter_mut().find(|c| {
         c.status == DecisionStatus::Pending
             && c.kind == DecisionKind::EnvironmentFault
-            && (c.gate_id.is_none() || c.gate_id.as_deref() == Some(BASELINE_FAULT_GATE_ID))
+            && (c.gate_id.as_deref() == Some(BASELINE_FAULT_GATE_ID)
+                || (c.gate_id.is_none() && !c.reruns.is_empty()))
     }) {
         let _ = write!(card.body, "\n\n{note}");
     }

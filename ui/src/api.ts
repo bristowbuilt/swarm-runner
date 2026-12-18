@@ -7,6 +7,7 @@ import type {
   HubDecisionEntry,
   HubRepoEntry,
   HubRunEntry,
+  LaunchRunResponse,
   PrBabysitterRecord,
   PullRequestInfo,
   ResolveDecisionBody,
@@ -82,7 +83,7 @@ export const api = {
     rigour: Rigour;
     max_cost_usd?: number | null;
     opt_in_flags?: string[];
-  }) => req<{ run_id: string }>("POST", "/api/runs", body),
+  }) => req<LaunchRunResponse>("POST", "/api/runs", body),
   snapshot: (id: string) => req<RunSnapshotResponse>("GET", `/api/runs/${enc(id)}/snapshot`),
   runAction: (id: string, action: "pause" | "resume" | "cancel") => req<Ok>("POST", `/api/runs/${enc(id)}/${action}`),
   apply: (id: string) => req<ApplyResult>("POST", `/api/runs/${enc(id)}/apply`),

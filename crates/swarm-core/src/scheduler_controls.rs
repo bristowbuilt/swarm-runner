@@ -20,6 +20,7 @@ use crate::scheduler_messages::{SchedulerAction, StepRerun};
 use crate::scheduler_rerun::{
     prepare_step_rerun, prepare_step_rerun_checked, waivable_gate_for_step,
 };
+use crate::scheduler_rerun_guard::clear_stale_followup;
 use crate::scheduler_types::{RunSnapshot, RunState};
 
 pub(crate) fn handle_step_rerun_requested(
@@ -173,6 +174,7 @@ pub(crate) fn reassign_reruns(
             SchedulerAction::DispatchVerifier { followup, .. } => *followup = None,
             _ => {}
         }
+        clear_stale_followup(snapshot, action);
     }
     Ok(actions)
 }

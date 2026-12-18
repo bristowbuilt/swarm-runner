@@ -49,12 +49,14 @@ function DecisionCardView(props: { entry: HubDecisionEntry; onDone: () => void; 
   const [model, setModel] = useState("");
   const [driver, setDriver] = useState("");
   const [targetMember, setTargetMember] = useState("");
+  const [dropJudge, setDropJudge] = useState("");
   const [overrideFamily, setOverrideFamily] = useState(false);
   const [busy, error, run] = useAction();
   const pending = card.status === "pending";
   const effectiveChoice = approveOptions.includes(choice) ? choice : (approveOptions[0] ?? "");
   const isBudget = card.kind === "budget_pause";
   const isReassign = effectiveChoice.trim().toLowerCase().startsWith("reassign");
+  const isDropJudge = effectiveChoice.trim().toLowerCase().startsWith("proceed without");
   const costN = optNum(cost);
   const turnsN = optNum(turns);
   const invalid =
@@ -83,6 +85,7 @@ function DecisionCardView(props: { entry: HubDecisionEntry; onDone: () => void; 
               },
             }
           : {}),
+        ...(isDropJudge && approved && dropJudge.trim() ? { drop_judge: dropJudge.trim() } : {}),
       }),
     ).then((ok) => ok && props.onDone());
 
@@ -159,6 +162,12 @@ function DecisionCardView(props: { entry: HubDecisionEntry; onDone: () => void; 
                 Override family rule
               </label>
             </div>
+          )}
+          {isDropJudge && (
+            <label>
+              Drop judge (optional)
+              <input placeholder="infer from card, e.g. judge-1-1" value={dropJudge} onChange={(e) => setDropJudge(e.target.value)} />
+            </label>
           )}
           <label>
             Note (optional)

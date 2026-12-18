@@ -8,7 +8,7 @@ use crate::ids::TicketId;
 use crate::scheduler_council_rerun::prepare_council_rerun;
 use crate::scheduler_messages::{SchedulerAction, StepRerun};
 use crate::scheduler_rerun_guard::{
-    check_rerun_authority, clear_superseded_held, inflight_conflict,
+    check_rerun_authority, clear_stale_followup, clear_superseded_held, inflight_conflict,
 };
 use crate::scheduler_tickets::find_ticket_mut;
 use crate::scheduler_types::{CoordinatorException, RunSnapshot, RunState};
@@ -400,6 +400,7 @@ pub(crate) fn prepare_step_rerun_checked(
             )));
         }
     };
+    clear_stale_followup(snapshot, &prepared);
     clear_superseded_held(&mut snapshot.held, &prepared);
     Ok(prepared)
 }

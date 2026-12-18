@@ -13,8 +13,10 @@ verification. It is alpha: the command line and Hub API may still change.
 ## How a run works
 
 - **Isolated workspaces.** Each run gets its own `run-root` worktree and branch under
-  `~/.swarm-runner/workspaces/`. Each builder gets its own ticket worktree. Your working copy
-  is read only at launch, to fix the base commit.
+  `~/.swarm-runner/workspaces/`. Each builder gets its own ticket worktree, and every check
+  (baseline, red-test, fast check, final checks) runs in a throwaway detached check worktree
+  under `<run_dir>/checks` sharing `<run_dir>/check-target` so checks never dirty `run-root`
+  or a builder tree. Your working copy is read only at launch, to fix the base commit.
 - **Cross-family plan gate.** At `standard` and `formal`, a read-only `plan_review` verifier
   from a distinct model family performs a fast, single-turn structural audit of `@coordinator`'s
   proposed Diamond DAG — checking goal coverage, disjoint parallel slices, no overloaded
@@ -40,20 +42,25 @@ verification. It is alpha: the command line and Hub API may still change.
   silently.
 - **Baseline check before any agent turn.** Every run first executes the repo's full check on
   the untouched base commit using the same check definition as `swarm-runner check` and
-  `doctor --baseline`. If a tool is missing or the base commit is already red, the run pauses
-  before spending tokens so you can fix the machine and re-run (`Fix & Re-run Baseline`),
-  proceed with recorded known failures (`Proceed with Known Failures`), or cancel. Identical
-  final failures are marked `inherited_from_baseline` instead of opening fix tickets or
-  waiver cards.
+  `doctor --baseline`. If a tool is missing or cannot start (`gate_id = "baseline_fault"`),
+  or the base commit is already red (`gate_id = "baseline_red"`), the run pauses before
+  spending tokens so you can fix the machine and re-run (`Fix & Re-run Baseline`), proceed
+  with recorded known failures (`Proceed with Known Failures`, `baseline_red` only), or
+  cancel. Built-in jigs emit structured failure reports only through a private
+  nonce-authenticated directory (`SWARM_CHECK_REPORT_DIR`) with exact test-count parsing;
+  identical final failures are marked `inherited_from_baseline`, while truncated or `unparsed`
+  baseline failures fail closed as new on final check.
 - **Cross-family blind council with file coverage.** At `standard` and `formal`, up to three
   blind judges from distinct healthy model families (3 judges when `>= 3` families are healthy,
   2 when `2` are healthy, or 1 fresh blind judge recorded as degraded when only `1` family is
   healthy) review a `.git`-free export of the finished tree against the goal, ticket
   `acceptance_scenarios`, passing check summaries, and unclipped per-file diffs in batches
   (generated/vendored files are named in the manifest, not pasted). Whole-diff reviewers
-  (`blind_judge`, `diff_review`, `spec_review`) report `reviewed_files`; missing files receive
-  bounded follow-up turns, and an incomplete review never passes (`trace_audit` checks only the
-  cited blocking findings and fails safe to `confirmed` if any finding is omitted).
+  (`blind_judge`, `diff_review`, `spec_review`) report `reviewed_files`; coverage counts only
+  files from delivered batches (unshown claims are recorded in `ignored_unshown_claims` and
+  do not count), missing files receive bounded follow-up turns, and an incomplete review never
+  passes (`trace_audit` checks only the cited blocking findings and fails safe to `confirmed`
+  if any finding is omitted).
 - **Stage-2 forensic trace audit.** Every P0/P1 finding goes to an independent `trace_audit`
   verifier, which marks it `confirmed`, `false_positive` or `out_of_scope` (pre-existing on the
   baseline). Confirmed findings trigger up to 3 bounded council fix rounds
@@ -153,8 +160,8 @@ The UI also asks for the token if the cookie is missing.
 | `apply <run>` | Applies a completed run onto its base branch. |
 | `steer <run> [--channel all] <message>` | Posts an owner message to the run's board. |
 | `ticket retry\|cancel <run> <ticket>` | Retries or cancels one ticket. |
-| `decisions list\|approve\|reject` | Resolves decision cards. Environment-fault cards also accept `--choice waive` (per-check gates `project_check:<id>`, `full_check_on_head`, `locked_spec_tests`), `--choice reassign --provider P --model M [--override-family-rule]`, or `--choice proceed_without_judge [--drop-judge J]`; halt cards open as `environment_fault` (`gate_id = "run_halted"`, `Approve & Resume`) with no re-runs. Incomplete-coverage `council_escalation` cards accept `Re-run Judge`, `Reassign & Re-run`, `Proceed Without Judge`, or `Waive Blind Council`; surviving-findings `council_escalation` cards accept `Grant One More Fix Round`, `Re-run Judges`, or `Waive Blind Council`. Red-baseline (`baseline_red`) cards accept `Fix & Re-run Baseline`, `Proceed with Known Failures`, or reject/cancel (never `waive`/`reassign`/`proceed_without_judge`). Approving with `Cancel Run` is rejected (use `reject`). |
-| `steps <run> [<step>]` | Lists a run's step records (check runs `proof-N`, agent turns `turn-N`) and active models/adjustments without bulky text, or shows one step in full (including `env_keys`, `inherited_from_baseline`, `error_message` and `review_coverage`). A decision card names the step it is about. |
+| `decisions list\|approve\|reject` | Resolves decision cards. Environment-fault cards also accept `--choice waive` (per-check gates `project_check:<id>`, `full_check_on_head`, `locked_spec_tests`), `--choice reassign --provider P --model M [--override-family-rule]`, or `--choice proceed_without_judge [--drop-judge J]`; halt cards open as `environment_fault` (`gate_id = "run_halted"`, `Approve & Resume`) with no re-runs. Incomplete-coverage `council_escalation` cards accept `Re-run Judge`, `Reassign & Re-run`, `Proceed Without Judge`, or `Waive Blind Council`; surviving-findings `council_escalation` cards accept `Grant One More Fix Round` (up to the owner cap of 10), `Re-run Judges`, or `Waive Blind Council`. Baseline cards (`baseline_red` / `baseline_fault`) accept re-running or cancel, and `baseline_red` also accepts `Proceed with Known Failures` (never `waive`/`reassign`/`proceed_without_judge`). Approving with `Cancel Run` is rejected (use `reject`). |
+| `steps <run> [<step>]` | Lists a run's step records (check runs `proof-N`, agent turns `turn-N`) and active models/adjustments without bulky text, or shows one step in full (including `env_keys`, `inherited_from_baseline`, `error_message` and `review_coverage` with `ignored_unshown_claims`). A decision card names the step it is about. |
 | `rerun <run> <step>` | Re-runs one recorded step (`proof-N` or `turn-N`, including baseline and per-kind final checks) using the same scheduler gate as environment-fault cards. Refused while any decision card is open, when conflicting work is in flight, or when state has moved on. |
 | `reassign <run> (--role <role>\|--member <name>) --provider <p> --model <m>` | Reassigns a role or named member's model for the rest of the run (survives Hub restart). Enforces cross-family rules unless `--override-family-rule` (owner-only) is passed. |
 | `hub [--port 7742]` | Serves the Hub on `127.0.0.1` and prints the `/auth?token=` sign-in link. Set `SWARM_UI_DIST_DIR` to serve a built `ui/dist` instead of the embedded UI. |
@@ -250,7 +257,7 @@ executed in the worktree are audited by the Blind Council.
   every mutating control event carries its actor and is authorised atomically inside the
   scheduler. An open decision card is the owner's to answer in either direction: an agent can
   never approve or reject a `gate_override`, `council_escalation`, `environment_fault` (including
-  halt and `baseline_red`), cost-cap `budget_pause` (`gate_id: "budget_cost_cap"` or legacy
+  `run_halted`, `baseline_fault`, and `baseline_red`), cost-cap `budget_pause` (`gate_id: "budget_cost_cap"` or legacy
   untagged), or a turn-cap card that has reached the agent turn ceiling, and can never raise
   `max_cost_usd`, launch a run with a `max_cost_usd` above (or removing) the owner's configured
   ceiling, waive a check, override a cross-family model rule, proceed without a blind judge,
@@ -275,8 +282,8 @@ executed in the worktree are audited by the Blind Council.
   `run.db` as `cli_override_reason`) and `run --verify-sandbox <enforced|off>` always run
   in-process. The HTTP API, `hub-mcp` and agents cannot set them.
 - **Budgets fail closed and report coverage honestly.** `max_cost_usd` has no default; when
-  unset, launch output and `run_snapshot` / `status` state plainly that no dollar ceiling is in
-  force. When `max_cost_usd` is set, crossing it always opens an owner cost-cap card before any
+  unset, launch output (`cost_ceiling_note`) and `run_snapshot` / `status` (`budget_notice`)
+  state plainly that no dollar ceiling is in force. When `max_cost_usd` is set, crossing it always opens an owner cost-cap card before any
   further turn is dispatched (even while paused on another reason), and a non-finite measured
   spend under a cap never counts as under budget. Because some subscription/ACP/Codex drivers
   report tokens without dollar cost (`cost_usd: null`), `run_snapshot` (`unreported_cost_turns`

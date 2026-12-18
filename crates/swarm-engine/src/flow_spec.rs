@@ -135,19 +135,25 @@ pub(crate) async fn red_test(
         .create_check_worktree(&format!("red-{ticket_id}"), commit)
         .await?;
     let worktree = check_wt.path().to_path_buf();
-    let check = ctx.check_ctx(&worktree, commit).await?;
-    let commands = ctx.spec_test_commands(&worktree, &spec.test_paths)?;
-    let (mut runs, mut outcomes) = (Vec::new(), Vec::new());
-    for cmd in &commands {
-        let (evidence, outcome) = ctx.checks.verify_red_test(&check, &spec, cmd).await?;
-        let broken = outcome.status.fault() == Some(Fault::Environment);
-        runs.push(evidence);
-        outcomes.push(outcome);
-        if broken {
-            break;
+    let run_res = async {
+        let check = ctx.check_ctx(&worktree, commit).await?;
+        let commands = ctx.spec_test_commands(&worktree, &spec.test_paths)?;
+        let (mut runs, mut outcomes) = (Vec::new(), Vec::new());
+        for cmd in &commands {
+            let (evidence, outcome) = ctx.checks.verify_red_test(&check, &spec, cmd).await?;
+            let broken = outcome.status.fault() == Some(Fault::Environment);
+            runs.push(evidence);
+            outcomes.push(outcome);
+            if broken {
+                break;
+            }
         }
+        Ok::<_, EngineError>((check, commands, runs, outcomes))
     }
-    check_wt.cleanup().await?;
+    .await;
+    let cleanup = check_wt.cleanup().await;
+    let (check, commands, runs, outcomes) = run_res?;
+    cleanup?;
     let evidence = combine_red_tests(&commands, runs);
     let status = outcomes
         .iter()

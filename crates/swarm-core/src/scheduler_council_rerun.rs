@@ -7,7 +7,7 @@ use crate::error::CoreError;
 use crate::ids::MemberName;
 use crate::scheduler_messages::SchedulerAction;
 use crate::scheduler_rerun_guard::{
-    check_rerun_authority, clear_superseded_held, inflight_conflict,
+    check_rerun_authority, clear_stale_followup, clear_superseded_held, inflight_conflict,
 };
 use crate::scheduler_types::{RunSnapshot, RunState};
 use crate::types::ModelFamily;
@@ -250,6 +250,7 @@ pub(crate) fn prepare_council_rerun(
             )));
         }
     };
+    clear_stale_followup(snapshot, &prepared);
     clear_superseded_held(&mut snapshot.held, &prepared);
     Ok(prepared)
 }

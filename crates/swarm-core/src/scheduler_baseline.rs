@@ -1,20 +1,20 @@
 //! Mandatory baseline check handling before any agent turn runs.
 
 use crate::baseline::{
-    BaselineFailure, BaselineState, FailureSignature, extract_failure_signature,
+    BASELINE_PROCEED_CHOICE, BASELINE_RED_GATE_ID, BASELINE_RERUN_CHOICE, BaselineFailure,
+    BaselineState, FailureSignature, extract_failure_signature,
 };
 use crate::error::CoreError;
-use crate::gates::{ProofKind, ProofRecord};
+use crate::gates::{DecisionKind, ProofKind, ProofRecord};
 use crate::ids::{CommitSha, MemberName, TreeOid};
-use crate::ports::{CheckStatus, Fault};
+use crate::ports::{CheckStatus, Fault, check_failure_detail};
 use crate::scheduler::require_state;
-use crate::scheduler_messages::SchedulerAction;
+use crate::scheduler_messages::{SchedulerAction, StepRerun};
 use crate::scheduler_pause::{
-    append_pending_env_card_note, check_environment_fault, format_declared_env_note,
-    open_baseline_red_card,
+    append_pending_env_card_note, check_environment_fault, open_pause_decision,
 };
 use crate::scheduler_ticket_ops::handle_plan_submitted;
-use crate::scheduler_types::{RunSnapshot, RunState};
+use crate::scheduler_types::{PauseReason, RunSnapshot, RunState};
 
 #[derive(Debug)]
 pub(crate) struct BaselineCheckPayload {
@@ -152,4 +152,107 @@ pub(crate) fn proceed_past_baseline(
     };
     snapshot.baseline = BaselineState::Proceeded { failures };
     start_after_baseline(snapshot)
+}
+
+/// Explains the declared check environment (`env_keys`, names only) and how to pass extra
+/// variables or tool directories through owner global config.
+fn format_declared_env_note(env_keys: &[String]) -> String {
+    if env_keys.is_empty() {
+        "Checks run in a declared environment (unlisted launcher variables are cleared). \
+         No environment variable names were recorded for this check; to pass a variable or tool \
+         directory, add it to `[env].passthrough` or `[env].path` in your global `config.toml`."
+            .to_owned()
+    } else {
+        format!(
+            "Checks run in a declared environment (unlisted launcher variables are cleared). \
+             Environment variables passed to this check: {}. If this failure is due to an \
+             unlisted variable or tool path, add it to `[env].passthrough` or `[env].path` in \
+             your global `config.toml` and re-run.",
+            env_keys.join(", ")
+        )
+    }
+}
+
+fn format_baseline_signature_note(sig: &FailureSignature) -> String {
+    let mut parts = Vec::new();
+    if !sig.failed_stages.is_empty() {
+        parts.push(format!("stages: {}", sig.failed_stages.join(", ")));
+    }
+    if !sig.failed_tests.is_empty() {
+        parts.push(format!("failing tests: {}", sig.failed_tests.join(", ")));
+    }
+    if !sig.failed_commands.is_empty() {
+        parts.push(format!("commands: {}", sig.failed_commands.join(", ")));
+    }
+    if sig.truncated {
+        parts.push("output truncated (will fail closed as new on final check)".to_owned());
+    }
+    if sig.unparsed {
+        parts.push(
+            "failure output could not be parsed cleanly (later comparison will fail closed as \
+             new rather than confirming inherited)"
+                .to_owned(),
+        );
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nRecorded baseline fingerprint: {}.", parts.join("; "))
+    }
+}
+
+/// The untouched base commit failed its full check before any agent turn ran (either a
+/// script exited non-zero because a host tool or declared env var is missing, or the repo is
+/// already red on base). Opens one owner card quoting the real output and declared env keys.
+fn open_baseline_red_card(
+    snapshot: &mut RunSnapshot,
+    step: &str,
+    summary: &str,
+    output: Option<&str>,
+    signature: &FailureSignature,
+    env_keys: &[String],
+    rerun: SchedulerAction,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    let title = format!("Baseline check `full_check` failed on the untouched base commit ({step})");
+    let detail = check_failure_detail(summary, output);
+    let env_note = format_declared_env_note(env_keys);
+    let sig_note = format_baseline_signature_note(signature);
+    let proceed_note = if signature.unparsed || signature.truncated {
+        format!(
+            "Note: because this baseline failure could not be parsed cleanly or was truncated, \
+             choosing `{BASELINE_PROCEED_CHOICE}` will start the run, but later final-check \
+             comparison will NOT match it as inherited and will treat failures as new."
+        )
+    } else {
+        format!(
+            "Approve with choice `{BASELINE_PROCEED_CHOICE}` only if the base commit itself is \
+             genuinely red and you want to record these failures as known."
+        )
+    };
+    let body = format!(
+        "The repository's full check failed on the untouched base commit before any agent turn \
+         (step {step}). This is not a fault of any change: either a required host tool or \
+         environment variable is missing, or the base commit is already red.\n\n\
+         {env_note}{sig_note}\n\n\
+         Fix the cause and approve (`{BASELINE_RERUN_CHOICE}`) to re-run the baseline, \
+         {proceed_note} Or reject to cancel. The full record: \
+         `swarm-runner steps <run> {step}`.\n\n--- output ---\n{detail}"
+    );
+    let actions = open_pause_decision(
+        snapshot,
+        DecisionKind::EnvironmentFault,
+        PauseReason::EnvironmentFault,
+        Some(BASELINE_RED_GATE_ID.to_owned()),
+        title,
+        body,
+    )?;
+    if let Some(card) = snapshot.decisions.last_mut() {
+        card.options = vec![
+            BASELINE_RERUN_CHOICE.to_owned(),
+            BASELINE_PROCEED_CHOICE.to_owned(),
+            "Cancel Run".to_owned(),
+        ];
+        card.reruns.push(StepRerun::new(step.to_owned(), rerun));
+    }
+    Ok(actions)
 }

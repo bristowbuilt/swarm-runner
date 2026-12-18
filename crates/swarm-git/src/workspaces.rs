@@ -338,6 +338,19 @@ impl RunWorkspaces {
         })
     }
 
+    /// Removes every throwaway check worktree under `<run_dir>/checks` and prunes stale git
+    /// worktree registrations. Call only once no check task of this run is still running.
+    pub async fn cleanup_check_worktrees(&self) -> Result<(), GitError> {
+        remove_path(&self.run_dir.join("checks")).await?;
+        prune_worktrees(&self.repo_path).await
+    }
+
+    /// Prunes git worktree registrations whose throwaway check directories are already gone
+    /// (safe alongside other still-running checks).
+    pub async fn prune_check_worktrees(&self) -> Result<(), GitError> {
+        prune_worktrees(&self.repo_path).await
+    }
+
     /// Removes every workspace of the run, the `swarm/<run-id>` branch and the run directory.
     pub async fn remove_run_workspaces(self) -> Result<(), GitError> {
         let _guard = self.merge_lock.lock().await;

@@ -74,6 +74,7 @@ export function RunDetail(props: { runId: string; repo: HubRepoEntry; onBack: ()
             {num(snapshot.usage.input_tokens || run.total_input_tokens)} in ·{" "}
             {num(snapshot.usage.output_tokens || run.total_output_tokens)} out
           </div>
+          {data.budget_notice && <div className="muted small">{data.budget_notice}</div>}
         </div>
       </div>
 

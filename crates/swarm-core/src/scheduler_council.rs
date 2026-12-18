@@ -13,7 +13,7 @@ use crate::scheduler_final::{apply_run_root_state, try_complete_run};
 use crate::scheduler_messages::{SchedulerAction, StepRerun};
 use crate::scheduler_pause::{check_environment_fault, open_pause_decision};
 use crate::scheduler_types::{CoordinatorException, PauseReason, RunSnapshot, RunState};
-use crate::types::{ModelFamily, RoleId};
+use crate::types::{MAX_COUNCIL_FIX_ROUNDS_LIMIT, ModelFamily, RoleId};
 
 /// Opens a fresh blind council round with round-scoped judge names bound to exact families.
 pub(crate) fn start_blind_council(
@@ -165,33 +165,52 @@ fn open_surviving_findings_card(
     snapshot: &mut RunSnapshot,
     surviving_finding_ids: &[u64],
 ) -> Result<Vec<SchedulerAction>, CoreError> {
+    let can_grant_fix = snapshot
+        .council
+        .as_ref()
+        .is_some_and(|r| r.fix_round.max(r.max_fix_rounds) < MAX_COUNCIL_FIX_ROUNDS_LIMIT);
+    let body = if can_grant_fix {
+        format!(
+            "Surviving confirmed P0/P1 council findings: {surviving_finding_ids:?}\n\n\
+             Choose `Grant One More Fix Round` to raise the council fix-round limit by 1 \
+             (up to the owner cap of {MAX_COUNCIL_FIX_ROUNDS_LIMIT}) and run another fix round, \
+             `Re-run Judges` to run a fresh blind council on this tree, `Waive Blind Council` to \
+             waive the `blind_council_passed` gate on this tree, or reject (`Cancel Run`) to \
+             cancel the run."
+        )
+    } else {
+        format!(
+            "Surviving confirmed P0/P1 council findings: {surviving_finding_ids:?}\n\n\
+             The council fix-round limit has reached the maximum of \
+             {MAX_COUNCIL_FIX_ROUNDS_LIMIT}. Choose `Re-run Judges` to run a fresh blind council \
+             on this tree, `Waive Blind Council` to waive the `blind_council_passed` gate on this \
+             tree, or reject (`Cancel Run`) to cancel the run."
+        )
+    };
     let actions = open_pause_decision(
         snapshot,
         DecisionKind::CouncilEscalation,
         PauseReason::CouncilEscalated,
         Some("blind_council_passed".to_owned()),
         "Blind council escalated surviving P0/P1 findings",
-        format!(
-            "Surviving confirmed P0/P1 council findings: {surviving_finding_ids:?}\n\n\
-             Choose `Grant One More Fix Round` to raise the council fix-round limit by 1 and run \
-             another fix round, `Re-run Judges` to run a fresh blind council on this tree, \
-             `Waive Blind Council` to waive the `blind_council_passed` gate on this tree, or \
-             reject (`Cancel Run`) to cancel the run."
-        ),
+        body,
     )?;
     if let Some(card) = snapshot.decisions.last_mut() {
-        card.options = vec![
-            "Grant One More Fix Round".to_owned(),
-            "Re-run Judges".to_owned(),
-            "Waive Blind Council".to_owned(),
-            EnvironmentFaultChoice::OPTION_CANCEL.to_owned(),
-        ];
+        let mut options = Vec::new();
+        if can_grant_fix {
+            options.push("Grant One More Fix Round".to_owned());
+        }
+        options.push("Re-run Judges".to_owned());
+        options.push("Waive Blind Council".to_owned());
+        options.push(EnvironmentFaultChoice::OPTION_CANCEL.to_owned());
+        card.options = options;
     }
     Ok(actions)
 }
 
 /// Grants one additional council fix round on an escalated surviving-findings round (raising
-/// `max_council_fix_rounds` for this run and triggering the existing `StartCouncilFixRound` flow).
+/// `max_council_fix_rounds` for this run within `MAX_COUNCIL_FIX_ROUNDS_LIMIT` and triggering
+/// the existing `StartCouncilFixRound` flow).
 pub(crate) fn grant_council_fix_round(
     snapshot: &mut RunSnapshot,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
@@ -218,6 +237,17 @@ pub(crate) fn grant_council_fix_round(
         .fix_round
         .saturating_add(1)
         .max(round.max_fix_rounds.saturating_add(1));
+    if next_max > MAX_COUNCIL_FIX_ROUNDS_LIMIT {
+        return Err(CoreError::InvalidTransition {
+            from: format!("{:?}", round.status),
+            event: "DecisionResolved".to_owned(),
+            reason: format!(
+                "council fix-round limit has already reached the maximum of \
+                 {MAX_COUNCIL_FIX_ROUNDS_LIMIT}; choose 'Re-run Judges', 'Waive Blind Council', \
+                 or reject to cancel"
+            ),
+        });
+    }
     round.max_fix_rounds = next_max;
     snapshot.budget.max_council_fix_rounds = Some(next_max);
     let outcome = round.evaluate();

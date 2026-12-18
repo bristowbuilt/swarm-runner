@@ -52,17 +52,24 @@ pub(crate) async fn run_baseline(
         .workspaces
         .create_check_worktree("baseline", head)
         .await?;
-    let check = ctx.check_ctx(check_wt.path(), head).await?;
-    if &check.code_tree_oid != tree {
-        tracing::debug!(run = %ctx.run_id, "run-root moved before baseline check");
-        check_wt.cleanup().await?;
+    let outcome = async {
+        let check = ctx.check_ctx(check_wt.path(), head).await?;
+        if &check.code_tree_oid != tree {
+            tracing::debug!(run = %ctx.run_id, "run-root moved before baseline check");
+            return Ok(None);
+        }
+        if uncached {
+            ctx.checks.cache().invalidate(tree, &ProofKind::FullCheck);
+        }
+        Ok::<_, EngineError>(Some(ctx.checks.run_full_check(&check).await?))
+    }
+    .await;
+    let cleanup = check_wt.cleanup().await;
+    let Some(outcome) = outcome? else {
+        cleanup?;
         return Ok(());
-    }
-    if uncached {
-        ctx.checks.cache().invalidate(tree, &ProofKind::FullCheck);
-    }
-    let outcome = ctx.checks.run_full_check(&check).await?;
-    check_wt.cleanup().await?;
+    };
+    cleanup?;
     ctx.send(SchedulerEvent::BaselineChecked {
         commit_sha: outcome.commit_sha,
         code_tree_oid: outcome.code_tree_oid,
@@ -87,62 +94,71 @@ pub(crate) async fn run(
 ) -> Result<(), EngineError> {
     let check_wt = ctx.workspaces.create_check_worktree("final", head).await?;
     let worktree = check_wt.path().to_path_buf();
-    let check = ctx.check_ctx(&worktree, head).await?;
-    if &check.code_tree_oid != tree {
-        tracing::debug!(run = %ctx.run_id, "run-root moved; a newer final check pass follows");
-        check_wt.cleanup().await?;
-        return Ok(());
-    }
-    if let Some(kind) = force_kind {
-        ctx.checks.cache().invalidate(tree, kind);
-    }
-    // `check.changed_files` is the run's whole diff (`base..head`).
-    let triggered = ctx.shared.project_checks.triggered_checks(&check).await?;
-    let added: Vec<String> = triggered
-        .into_iter()
-        .filter(|id| !required_project_checks.contains(id))
-        .collect();
-    if !added.is_empty() {
-        // Applied before the batch below (same channel), so completion waits for them.
-        ctx.send(SchedulerEvent::RequiredChecksUpdated {
-            check_ids: added.clone(),
-        });
-    }
-    let snap = ctx.snap();
-    let forced = |kind: &ProofKind| force_kind == Some(kind);
-    let mut results = Vec::new();
-    if forced(&ProofKind::FullCheck) || !check_satisfied(&snap, tree, &ProofKind::FullCheck) {
-        results.push(into_result(ctx.checks.run_full_check(&check).await?)?);
-    }
-    if snap.rigour.requires_spec()
-        && (forced(&ProofKind::SpecTests) || !check_satisfied(&snap, tree, &ProofKind::SpecTests))
-    {
-        let specs: Vec<SpecRecord> = snap
-            .specs
-            .iter()
-            .filter(|s| s.state == SpecState::Locked)
-            .cloned()
-            .collect();
-        let paths = locked_spec_paths(&snap);
-        let hashes: BTreeMap<String, String> =
-            hash_spec_files(ctx.repo_path(), head.as_str(), &paths)
-                .await?
-                .into_iter()
-                .map(|(path, oid)| (path, String::from(oid)))
-                .collect();
-        let outcome = spec_tests(ctx, &check, &worktree, &specs, &hashes).await?;
-        results.push(into_result(outcome)?);
-    }
-    for id in required_project_checks.iter().chain(&added) {
-        let kind = ProofKind::ProjectCheck(id.clone());
-        if !forced(&kind) && check_satisfied(&snap, tree, &kind) {
-            continue;
+    let results = async {
+        let check = ctx.check_ctx(&worktree, head).await?;
+        if &check.code_tree_oid != tree {
+            tracing::debug!(run = %ctx.run_id, "run-root moved; a newer final check pass follows");
+            return Ok(None);
         }
-        results.push(into_result(
-            ctx.checks.run_project_check(&check, id).await?,
-        )?);
+        if let Some(kind) = force_kind {
+            ctx.checks.cache().invalidate(tree, kind);
+        }
+        // `check.changed_files` is the run's whole diff (`base..head`).
+        let triggered = ctx.shared.project_checks.triggered_checks(&check).await?;
+        let added: Vec<String> = triggered
+            .into_iter()
+            .filter(|id| !required_project_checks.contains(id))
+            .collect();
+        if !added.is_empty() {
+            // Applied before the batch below (same channel), so completion waits for them.
+            ctx.send(SchedulerEvent::RequiredChecksUpdated {
+                check_ids: added.clone(),
+            });
+        }
+        let snap = ctx.snap();
+        let forced = |kind: &ProofKind| force_kind == Some(kind);
+        let mut results = Vec::new();
+        if forced(&ProofKind::FullCheck) || !check_satisfied(&snap, tree, &ProofKind::FullCheck) {
+            results.push(into_result(ctx.checks.run_full_check(&check).await?)?);
+        }
+        if snap.rigour.requires_spec()
+            && (forced(&ProofKind::SpecTests)
+                || !check_satisfied(&snap, tree, &ProofKind::SpecTests))
+        {
+            let specs: Vec<SpecRecord> = snap
+                .specs
+                .iter()
+                .filter(|s| s.state == SpecState::Locked)
+                .cloned()
+                .collect();
+            let paths = locked_spec_paths(&snap);
+            let hashes: BTreeMap<String, String> =
+                hash_spec_files(ctx.repo_path(), head.as_str(), &paths)
+                    .await?
+                    .into_iter()
+                    .map(|(path, oid)| (path, String::from(oid)))
+                    .collect();
+            let outcome = spec_tests(ctx, &check, &worktree, &specs, &hashes).await?;
+            results.push(into_result(outcome)?);
+        }
+        for id in required_project_checks.iter().chain(&added) {
+            let kind = ProofKind::ProjectCheck(id.clone());
+            if !forced(&kind) && check_satisfied(&snap, tree, &kind) {
+                continue;
+            }
+            results.push(into_result(
+                ctx.checks.run_project_check(&check, id).await?,
+            )?);
+        }
+        Ok::<_, EngineError>(Some(results))
     }
-    check_wt.cleanup().await?;
+    .await;
+    let cleanup = check_wt.cleanup().await;
+    let Some(results) = results? else {
+        cleanup?;
+        return Ok(());
+    };
+    cleanup?;
     ctx.send(SchedulerEvent::FinalChecksCompleted { results });
     Ok(())
 }

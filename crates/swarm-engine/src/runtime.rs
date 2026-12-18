@@ -140,6 +140,9 @@ async fn run_loop(ctx: Arc<RunCtx>, mut rx: mpsc::UnboundedReceiver<Msg>, rederi
     }
     lp.stop_tasks();
     while lp.tasks.join_next().await.is_some() {}
+    if let Err(err) = ctx.workspaces.cleanup_check_worktrees().await {
+        tracing::warn!(run = %ctx.run_id, %err, "cannot clean up throwaway check worktrees");
+    }
     ctx.shared.driver.release_run(&ctx.run_id).await;
     ctx.mcp.shutdown().await;
 }
@@ -327,7 +330,13 @@ impl RunLoop {
                 }
                 self.stop_tasks();
             }
-            SchedulerAction::CancelRun => self.stop_tasks(),
+            SchedulerAction::CancelRun => {
+                self.stop_tasks();
+                while self.tasks.join_next().await.is_some() {}
+                if let Err(err) = self.ctx.workspaces.cleanup_check_worktrees().await {
+                    tracing::warn!(run = %self.ctx.run_id, %err, "cannot clean up check worktrees on cancel");
+                }
+            }
             other => self.spawn(other),
         }
     }
@@ -457,6 +466,14 @@ impl RunLoop {
         tracing::warn!(run = %self.ctx.run_id, %message, "run halted");
         // The halted task's work is gone from memory: resuming re-derives it.
         self.rederive = true;
+        let check_cleanup = if self.inflight.is_empty() {
+            self.ctx.workspaces.cleanup_check_worktrees().await
+        } else {
+            self.ctx.workspaces.prune_check_worktrees().await
+        };
+        if let Err(err) = check_cleanup {
+            tracing::warn!(run = %self.ctx.run_id, %err, "cannot prune check worktrees on halt");
+        }
         let posted = self
             .ctx
             .store

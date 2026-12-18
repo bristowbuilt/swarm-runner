@@ -209,15 +209,20 @@ pub(crate) async fn fast_check(
         .workspaces
         .create_check_worktree(&format!("fast-{ticket_id}"), commit)
         .await?;
-    let check = ctx.check_ctx(check_wt.path(), commit).await?;
-    if uncached {
-        ctx.checks.cache().invalidate(
-            &check.code_tree_oid,
-            &swarm_core::gates::ProofKind::FastCheck,
-        );
+    let outcome = async {
+        let check = ctx.check_ctx(check_wt.path(), commit).await?;
+        if uncached {
+            ctx.checks.cache().invalidate(
+                &check.code_tree_oid,
+                &swarm_core::gates::ProofKind::FastCheck,
+            );
+        }
+        Ok::<_, EngineError>(ctx.checks.run_fast_check(&check).await?)
     }
-    let outcome = ctx.checks.run_fast_check(&check).await?;
-    check_wt.cleanup().await?;
+    .await;
+    let cleanup = check_wt.cleanup().await;
+    let outcome = outcome?;
+    cleanup?;
     // Only a check the code failed is the builder's to fix; one that could not run is the
     // owner's (an environment card).
     if outcome.status.fault() == Some(Fault::Work) {

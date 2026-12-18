@@ -139,16 +139,10 @@ async fn judge_turn(
         .as_ref()
         .map(|f| f.covered_files.iter().cloned().collect())
         .unwrap_or_default();
-    let mut initial_ignored = BTreeSet::new();
-    if followup.is_some() {
-        for row in ctx.store.list_turn_usage(false).await? {
-            if row.member == judge
-                && let Some(cov) = row.review_coverage
-            {
-                initial_ignored.extend(cov.ignored_unshown_claims);
-            }
-        }
-    }
+    let initial_ignored: BTreeSet<String> = followup
+        .as_ref()
+        .map(|f| f.ignored_unshown_claims.iter().cloned().collect())
+        .unwrap_or_default();
     let mut state = JudgeState {
         spent: Duration::ZERO,
         last_step: String::new(),
@@ -295,6 +289,7 @@ fn set_judge_followup(step: &mut SchedulerAction, state: &JudgeState, round: usi
             covered_files: state.covered.iter().cloned().collect(),
             findings: state.findings.clone(),
             followup_round: u32::try_from(round).unwrap_or(u32::MAX),
+            ignored_unshown_claims: state.ignored_unshown.iter().cloned().collect(),
         });
     }
 }

@@ -132,19 +132,13 @@ impl RunCtx {
             let mut result = self
                 .attempt(spec, cur_record, cur_choice, attempt_cap)
                 .await;
-            let elapsed = attempt_start.elapsed();
-            let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+            let elapsed_ms = u64::try_from(attempt_start.elapsed().as_millis()).unwrap_or(u64::MAX);
             let mcp_submission = self.mcp.end_turn(&spec.member);
             if mcp_submission.is_some() {
                 rescue_accepted_submission(&mut result, *self.cancel.borrow(), elapsed_ms);
             }
-            let mut usage = result.as_ref().map(|o| o.usage.clone()).unwrap_or_default();
-            usage.duration_ms = usage.duration_ms.max(elapsed_ms);
-            if let Ok(outcome) = &mut result {
-                outcome.usage.duration_ms = usage.duration_ms;
-            }
-            let attempt_spent = Duration::from_millis(usage.duration_ms);
-            spent = spent.saturating_add(attempt_spent);
+            let usage = normalize_attempt_usage(&mut result, elapsed_ms);
+            spent = spent.saturating_add(Duration::from_millis(usage.duration_ms));
             let Some(step) = self.account(spec, cur_record, &result, usage).await? else {
                 return Ok(None);
             };
@@ -485,4 +479,16 @@ impl RunCtx {
             .await?
             .map(|r| classify_model_family(&r.record.provider, &r.record.model)))
     }
+}
+
+fn normalize_attempt_usage(
+    result: &mut Result<swarm_core::ports::TurnOutcome, swarm_drivers::DriverError>,
+    elapsed_ms: u64,
+) -> swarm_core::types::UsageMetrics {
+    let mut usage = result.as_ref().map(|o| o.usage.clone()).unwrap_or_default();
+    usage.duration_ms = usage.duration_ms.max(elapsed_ms);
+    if let Ok(outcome) = result {
+        outcome.usage.duration_ms = usage.duration_ms;
+    }
+    usage
 }

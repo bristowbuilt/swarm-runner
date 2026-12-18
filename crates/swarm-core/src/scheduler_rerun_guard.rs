@@ -5,8 +5,9 @@ use std::collections::BTreeSet;
 
 use crate::council::{AuditVerdict, CouncilStatus};
 use crate::error::CoreError;
-use crate::gates::ProofKind;
+use crate::gates::{DecisionStatus, ProofKind};
 use crate::ids::{MemberName, TicketId};
+use crate::scheduler_control_rules::is_owner_actor;
 use crate::scheduler_messages::SchedulerAction;
 use crate::scheduler_types::{CoordinatorException, RunSnapshot, RunState};
 use crate::ticket::TicketState;
@@ -289,7 +290,7 @@ pub(crate) fn check_rerun_authority(
     action: &SchedulerAction,
     actor: &str,
 ) -> Result<(), CoreError> {
-    if actor == "owner" {
+    if is_owner_actor(actor) {
         return Ok(());
     }
     let stage = snapshot.stage();
@@ -430,6 +431,59 @@ pub(crate) fn clear_superseded_held(held: &mut Vec<SchedulerAction>, action: &Sc
             });
         }
         _ => {}
+    }
+}
+
+/// Strips persisted `followup` state from prior recorded actions matching a fresh re-run
+/// (`followup: None`) so a Hub restart before the fresh attempt finishes never resurrects a
+/// discarded attempt's partial batch progress.
+pub(crate) fn clear_stale_followup(snapshot: &mut RunSnapshot, action: &SchedulerAction) {
+    let strip = |stored: &mut SchedulerAction| match (action, stored) {
+        (
+            SchedulerAction::StartBlindCouncil {
+                round_id,
+                judges,
+                followup: None,
+                ..
+            },
+            SchedulerAction::StartBlindCouncil {
+                round_id: rid,
+                judges: sj,
+                followup,
+                ..
+            },
+        ) if rid == round_id && sj.iter().any(|(m, _)| judges.iter().any(|(jm, _)| jm == m)) => {
+            *followup = None;
+        }
+        (
+            SchedulerAction::DispatchVerifier {
+                ticket_id,
+                lens,
+                commit_sha,
+                followup: None,
+            },
+            SchedulerAction::DispatchVerifier {
+                ticket_id: tid,
+                lens: sl,
+                commit_sha: sha,
+                followup,
+            },
+        ) if tid == ticket_id && sl == lens && sha == commit_sha => {
+            *followup = None;
+        }
+        _ => {}
+    };
+    for stored in snapshot.step_reruns.values_mut() {
+        strip(stored);
+    }
+    for card in snapshot
+        .decisions
+        .iter_mut()
+        .filter(|c| c.status != DecisionStatus::Pending)
+    {
+        for rerun in &mut card.reruns {
+            strip(&mut rerun.action);
+        }
     }
 }
 

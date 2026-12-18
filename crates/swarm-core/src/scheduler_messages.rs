@@ -466,6 +466,8 @@ pub struct JudgeFollowup {
     pub covered_files: Vec<String>,
     pub findings: Vec<JudgeFindingInput>,
     pub followup_round: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored_unshown_claims: Vec<String>,
 }
 
 /// Carried state when re-running a diff-review coverage follow-up turn.

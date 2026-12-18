@@ -127,6 +127,7 @@ export interface ReviewCoverage {
   files_to_review: string[];
   reviewed_files: string[];
   generated_files: string[];
+  ignored_unshown_claims?: string[];
 }
 
 export interface FailureSignature {
@@ -136,6 +137,7 @@ export interface FailureSignature {
   failed_tests: string[];
   output_lines: string[];
   truncated?: boolean;
+  unparsed?: boolean;
 }
 
 export interface BaselineFailure {
@@ -256,7 +258,7 @@ export interface DecisionCard {
   resolution_choice: string | null;
   resolution_note: string | null;
   // Environment-fault and incomplete-coverage council cards: steps approving re-runs.
-  reruns?: { step: string; action: unknown }[];
+  reruns?: { step: string; action: unknown; title?: string; detail?: string }[];
 }
 
 export interface Usage {
@@ -302,6 +304,9 @@ export interface RunSnapshot {
   model_reassignments?: ModelReassignment[];
   reduced_councils?: ReducedCouncilRecord[];
   baseline?: BaselineState;
+  initial_max_turns_per_worker?: number | null;
+  peak_member_turns?: number;
+  unreported_cost_turns?: number;
 }
 
 export interface MemberRecord {
@@ -343,6 +348,12 @@ export interface TurnUsageRow {
   created_at_utc: string;
 }
 
+export interface LaunchRunResponse {
+  run_id: string;
+  max_cost_usd?: number | null;
+  cost_ceiling_note?: string | null;
+}
+
 export interface RunSnapshotResponse {
   run: HubRunEntry;
   snapshot: RunSnapshot;
@@ -351,6 +362,7 @@ export interface RunSnapshotResponse {
   turn_usage: TurnUsageRow[];
   council_rounds: CouncilRound[];
   controls?: RunControlsView;
+  budget_notice?: string | null;
 }
 
 export type StepRecord =
