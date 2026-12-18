@@ -2,16 +2,15 @@
 //! PR landing and the PR babysitter, lands completed runs of GitHub-enabled repos as PRs, steps
 //! watching PR babysitters every 45s, and owns the Hub token (`<hub_home>/hub.token`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use swarm_checks::{ProjectCheckRegistry, load_global_config_layer};
 use swarm_core::config::{ConfigLayer, EffectiveConfig, RoleModelOverride, merge_config_layers};
-use swarm_core::controls::Actor;
 use swarm_core::ids::RunId;
-use swarm_core::ports::{AppCommand, AppQuery, DomainEvent, DriverKind};
+use swarm_core::ports::{DomainEvent, DriverKind};
 use swarm_core::types::RoleId;
 use swarm_drivers::{DriverExecutor, LiveDriverExecutor};
 use swarm_engine::{EngineManager, EngineOptions};
@@ -25,10 +24,6 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
 use crate::auth::{generate_token, remove_hub_token, write_hub_token};
-use crate::dto::{
-    AppCommandResult, AppQueryResult, GcRequest, LaunchRunRequest, ReassignModelRequest,
-    RegisterRepoRequest, ResolveDecisionRequest, SteerRequest,
-};
 use crate::error::AppError;
 
 /// The application service of one Hub home.
@@ -139,148 +134,6 @@ impl AppService {
         }
         remove_hub_token(&self.engine.options().hub_home, &self.token);
         self.engine.shutdown().await;
-    }
-
-    /// Runs one write command.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "flat dispatch over AppCommand variants"
-    )]
-    pub async fn execute(&self, cmd: AppCommand) -> Result<AppCommandResult, AppError> {
-        Ok(match cmd {
-            AppCommand::RegisterRepo { path, name } => AppCommandResult::RepoRegistered(
-                self.register_repo(RegisterRepoRequest { path, name }, Actor::Owner)
-                    .await?,
-            ),
-            AppCommand::LaunchRun {
-                repo_id,
-                title,
-                goal,
-                rigour,
-                max_cost_usd,
-            } => {
-                let req = LaunchRunRequest {
-                    repo_id,
-                    title,
-                    goal,
-                    rigour,
-                    max_cost_usd,
-                    opt_in_flags: BTreeSet::new(),
-                };
-                AppCommandResult::RunLaunched(self.launch_run(req, Actor::Owner).await?)
-            }
-            AppCommand::PauseRun { run_id } => {
-                AppCommandResult::Ok(self.pause_run(&run_id, Actor::Owner).await?)
-            }
-            AppCommand::ResumeRun { run_id } => {
-                AppCommandResult::Ok(self.resume_run(&run_id, Actor::Owner).await?)
-            }
-            AppCommand::CancelRun { run_id } => {
-                AppCommandResult::Ok(self.cancel_run(&run_id, Actor::Owner).await?)
-            }
-            AppCommand::SteerTarget {
-                run_id,
-                channel,
-                message,
-            } => {
-                let req = SteerRequest { channel, message };
-                AppCommandResult::Ok(self.steer_run(&run_id, req, Actor::Owner).await?)
-            }
-            AppCommand::RetryTicket { run_id, ticket_id } => {
-                AppCommandResult::Ok(self.retry_ticket(&run_id, &ticket_id, Actor::Owner).await?)
-            }
-            AppCommand::CancelTicket { run_id, ticket_id } => AppCommandResult::Ok(
-                self.cancel_ticket(&run_id, &ticket_id, Actor::Owner)
-                    .await?,
-            ),
-            AppCommand::ResolveDecision {
-                run_id,
-                card_id,
-                approved,
-                choice,
-                note,
-                new_max_cost_usd,
-                new_max_turns_per_worker,
-                reassign,
-                drop_judge,
-            } => {
-                let req = ResolveDecisionRequest {
-                    approved,
-                    choice,
-                    note,
-                    new_max_cost_usd,
-                    new_max_turns_per_worker,
-                    reassign,
-                    drop_judge,
-                };
-                AppCommandResult::Ok(
-                    self.resolve_decision(&run_id, &card_id, req, Actor::Owner)
-                        .await?,
-                )
-            }
-            AppCommand::RerunStep { run_id, step_id } => {
-                AppCommandResult::Ok(self.rerun_step(&run_id, &step_id, Actor::Owner).await?)
-            }
-            AppCommand::ReassignModel {
-                run_id,
-                target,
-                driver,
-                provider,
-                model,
-                override_family_rule,
-                reason,
-            } => {
-                let req = ReassignModelRequest {
-                    target,
-                    driver,
-                    provider,
-                    model,
-                    override_family_rule,
-                    reason,
-                    actor: None,
-                };
-                AppCommandResult::ModelReassigned(
-                    self.reassign_model(&run_id, req, Actor::Owner).await?,
-                )
-            }
-            AppCommand::ApplyRun { run_id } => {
-                AppCommandResult::Applied(self.apply_run(&run_id, Actor::Owner).await?)
-            }
-            AppCommand::PruneWorkspaces {
-                repo_id,
-                older_than_days,
-                dry_run,
-            } => {
-                let req = GcRequest {
-                    repo_id,
-                    older_than_days,
-                    dry_run,
-                };
-                AppCommandResult::Pruned(self.gc(req, Actor::Owner).await?)
-            }
-        })
-    }
-
-    /// Runs one read query.
-    pub async fn query(&self, query: AppQuery) -> Result<AppQueryResult, AppError> {
-        Ok(match query {
-            AppQuery::ListRepos => AppQueryResult::Repos(self.list_repos().await?),
-            AppQuery::ListRuns { repo_id } => {
-                AppQueryResult::Runs(self.list_runs(repo_id.as_ref()).await?)
-            }
-            AppQuery::RunSnapshot { run_id } => {
-                AppQueryResult::RunSnapshot(Box::new(self.run_snapshot(&run_id).await?))
-            }
-            AppQuery::ListDecisions { run_id } => {
-                AppQueryResult::Decisions(self.list_decisions(run_id.as_ref()).await?)
-            }
-            AppQuery::Doctor { repo_id, baseline } => {
-                AppQueryResult::Doctor(self.doctor(repo_id.as_ref(), baseline).await?)
-            }
-            AppQuery::InspectSteps { run_id, step_id } => {
-                AppQueryResult::Steps(self.inspect_steps(&run_id, step_id.as_deref()).await?)
-            }
-        })
     }
 }
 

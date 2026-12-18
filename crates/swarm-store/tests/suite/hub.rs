@@ -80,12 +80,7 @@ async fn repo_crud() -> TestResult {
     let (_dir, hub) = seeded().await?;
     let a = repo("repo-a", "/src/a")?;
     assert_eq!(hub.get_repo(&a.id).await?, Some(a.clone()));
-    assert_eq!(
-        hub.get_repo_by_path("/src/a")
-            .await?
-            .map(|r| r.to_repo_record()),
-        Some(a.to_repo_record())
-    );
+    assert_eq!(hub.get_repo_by_path("/src/a").await?, Some(a.clone()));
     assert_eq!(hub.list_repos().await?.len(), 2);
 
     let dup = hub
@@ -184,7 +179,6 @@ async fn run_crud() -> TestResult {
         want.updated_at_utc,
     ) = (None, 99, "t4".to_owned());
     assert_eq!(got, want);
-    assert_eq!(got.to_run_record().state, RunState::Completed);
 
     let bad = hub
         .update_run_budget(&want.id, Some(-1.0), 1, "t5")

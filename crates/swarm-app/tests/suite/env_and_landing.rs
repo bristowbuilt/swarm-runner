@@ -8,11 +8,11 @@ use std::time::{Duration, Instant};
 use swarm_core::controls::Actor;
 
 use swarm_app::{
-    AppQueryResult, AppService, LaunchRunRequest, PrLandRequest, RegisterRepoRequest,
-    StartBabysitterRequest, UpdateRepoRequest,
+    AppService, LaunchRunRequest, PrLandRequest, RegisterRepoRequest, StartBabysitterRequest,
+    UpdateRepoRequest,
 };
 use swarm_checks::ProjectCheckRegistry;
-use swarm_core::ports::{AppQuery, DriverKind, TurnOutcome, TurnRequest};
+use swarm_core::ports::{DriverKind, TurnOutcome, TurnRequest};
 use swarm_core::scheduler::RunState;
 use swarm_core::types::{Rigour, RoleId, UsageMetrics};
 use swarm_drivers::recovery::RecoveryPolicy;
@@ -112,15 +112,7 @@ async fn doctor_baseline_on_dirty_checkout_checks_committed_head_and_never_poiso
             Actor::Owner,
         )
         .await?;
-    let AppQueryResult::Doctor(doc) = service
-        .query(AppQuery::Doctor {
-            repo_id: Some(entry.id.clone()),
-            baseline: true,
-        })
-        .await?
-    else {
-        return Err("expected Doctor".into());
-    };
+    let doc = service.doctor(Some(&entry.id), true).await?;
     let base = doc.baseline.ok_or("missing baseline report")?;
     assert_eq!(
         base.verdict, "red_on_base",

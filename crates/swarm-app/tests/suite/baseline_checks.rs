@@ -10,14 +10,13 @@ use std::time::{Duration, Instant};
 use swarm_core::controls::Actor;
 
 use swarm_app::{
-    AppQueryResult, AppService, LaunchRunRequest, RegisterRepoRequest, ResolveDecisionRequest,
-    StepRecord,
+    AppService, LaunchRunRequest, RegisterRepoRequest, ResolveDecisionRequest, StepRecord,
 };
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::baseline::{BASELINE_PROCEED_CHOICE, BASELINE_RED_GATE_ID, BASELINE_RERUN_CHOICE};
 use swarm_core::gates::{DecisionCard, DecisionKind, ProofKind};
 use swarm_core::ids::{RepoId, RunId};
-use swarm_core::ports::{AppQuery, CheckStatus, DriverKind};
+use swarm_core::ports::{CheckStatus, DriverKind};
 use swarm_core::scheduler::{PauseReason, RunState};
 use swarm_core::types::Rigour;
 use swarm_drivers::LiveDriverExecutor;
@@ -251,16 +250,7 @@ async fn baseline_catches_script_exiting_1_for_missing_tool_then_starts_once_ins
         !d.dir.join("turns.log").exists(),
         "no agent CLI may run before the baseline clears"
     );
-    let AppQueryResult::Steps(resp) = d
-        .service
-        .query(AppQuery::InspectSteps {
-            run_id: run.clone(),
-            step_id: None,
-        })
-        .await?
-    else {
-        return Err("expected Steps result".into());
-    };
+    let resp = d.service.inspect_steps(&run, None).await?;
     assert!(
         !resp
             .steps
@@ -397,16 +387,7 @@ async fn cached_green_baseline_is_reused_by_runs_and_doctor() -> Res<()> {
     );
     let d = BaselineDrill::new(&jig, &[]).await?;
 
-    let AppQueryResult::Doctor(doc) = d
-        .service
-        .query(AppQuery::Doctor {
-            repo_id: Some(d.repo_id.clone()),
-            baseline: true,
-        })
-        .await?
-    else {
-        return Err("expected Doctor result".into());
-    };
+    let doc = d.service.doctor(Some(&d.repo_id), true).await?;
     assert!(doc.declared_path.contains(&d.tools.display().to_string()));
     let base_report = doc
         .baseline

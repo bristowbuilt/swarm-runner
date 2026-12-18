@@ -4,9 +4,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use swarm_core::baseline::FailureSignature;
-use swarm_core::controls::{
-    ModelReassignment, ModelReassignmentInput, ModelTarget, RunControlsView,
-};
+use swarm_core::controls::{ModelReassignmentInput, ModelTarget, RunControlsView};
 use swarm_core::council::CouncilRound;
 use swarm_core::gates::ProofRecord;
 use swarm_core::ids::{CommitSha, MemberName, RepoId, RunId, TreeOid};
@@ -14,7 +12,6 @@ use swarm_core::ports::{CheckStatus, DriverKind};
 use swarm_core::scheduler::RunSnapshot;
 use swarm_core::types::{MemberRecord, Rigour};
 use swarm_drivers::providers::ProviderHealth;
-use swarm_git::{ApplyOutcome, GcReport};
 use swarm_github::PrAction;
 use swarm_store::{
     BoardMessage, HubDecisionEntry, HubRepoEntry, HubRunEntry, PrBabysitterRecord, TurnUsageRow,
@@ -316,30 +313,6 @@ pub struct RepoFilter {
 pub struct RunFilter {
     #[serde(default)]
     pub run_id: Option<RunId>,
-}
-
-/// Result of [`crate::AppService::execute`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "result", content = "data", rename_all = "snake_case")]
-pub enum AppCommandResult {
-    RepoRegistered(HubRepoEntry),
-    RunLaunched(LaunchRunResponse),
-    Ok(OkResponse),
-    ModelReassigned(ModelReassignment),
-    Applied(ApplyOutcome),
-    Pruned(GcReport),
-}
-
-/// Result of [`crate::AppService::query`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "result", content = "data", rename_all = "snake_case")]
-pub enum AppQueryResult {
-    Repos(ReposResponse),
-    Runs(RunsResponse),
-    RunSnapshot(Box<RunSnapshotResponse>),
-    Decisions(DecisionsResponse),
-    Doctor(DoctorResponse),
-    Steps(StepsResponse),
 }
 
 /// `GET /api/runs/{id}/steps[?step_id=]`: a run's steps in time order, or (with `step_id`) the

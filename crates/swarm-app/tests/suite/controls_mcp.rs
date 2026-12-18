@@ -11,15 +11,15 @@ use swarm_core::controls::Actor;
 
 use serde_json::{Value, json};
 use swarm_app::{
-    AppCommandResult, AppService, HubHttpClient, HubMcpTarget, LaunchRunRequest,
-    ReassignModelRequest, RegisterRepoRequest, ResolveDecisionRequest, bind_loopback,
-    handle_hub_mcp_message, serve_loopback,
+    AppService, HubHttpClient, HubMcpTarget, LaunchRunRequest, ReassignModelRequest,
+    RegisterRepoRequest, ResolveDecisionRequest, bind_loopback, handle_hub_mcp_message,
+    serve_loopback,
 };
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::controls::ModelTarget;
 use swarm_core::gates::DecisionKind;
 use swarm_core::ids::{MemberName, RunId};
-use swarm_core::ports::{AppCommand, DriverKind};
+use swarm_core::ports::DriverKind;
 use swarm_core::scheduler::RunState;
 use swarm_core::types::{Rigour, RoleId};
 use swarm_drivers::LiveDriverExecutor;
@@ -346,22 +346,23 @@ async fn mcp_agent_is_refused_on_open_env_card_and_allowed_when_no_owner_card_is
     assert_eq!(reassigned["actor"], "agent");
     assert_eq!(reassigned["model"], "gemini-flash");
 
-    // Verify AppCommand::ReassignModel also works uniformly.
-    let AppCommandResult::ModelReassigned(cmd_res) = active_drill
+    // Verify direct AppService::reassign_model also works uniformly.
+    let cmd_res = active_drill
         .service
-        .execute(AppCommand::ReassignModel {
-            run_id: run2.clone(),
-            target: ModelTarget::Member(MemberName::parse("judge-preview")?),
-            driver: Some(DriverKind::PiRpc),
-            provider: "google".to_owned(),
-            model: "gemini-flash".to_owned(),
-            override_family_rule: false,
-            reason: Some("via app command".to_owned()),
-        })
-        .await?
-    else {
-        return Err("expected ModelReassigned".into());
-    };
+        .reassign_model(
+            &run2,
+            ReassignModelRequest {
+                target: ModelTarget::Member(MemberName::parse("judge-preview")?),
+                driver: Some(DriverKind::PiRpc),
+                provider: "google".to_owned(),
+                model: "gemini-flash".to_owned(),
+                override_family_rule: false,
+                reason: Some("via app service".to_owned()),
+                actor: None,
+            },
+            Actor::Owner,
+        )
+        .await?;
     assert_eq!(cmd_res.model, "gemini-flash");
 
     // Inspect steps via hub-mcp: shows steps AND controls with both reassignments.

@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use swarm_core::council::ReviewCoverage;
 use swarm_core::gates::DecisionCard;
 use swarm_core::ids::{CommitSha, MemberName, RepoId, RunId, TicketId};
-use swarm_core::ports::{DomainEvent, RepoRecord, RunRecord, TurnStatus};
+use swarm_core::ports::{DomainEvent, TurnStatus};
 use swarm_core::scheduler::RunState;
 use swarm_core::types::{MemberRecord, Rigour, RoleId, UsageMetrics};
 
@@ -17,17 +17,6 @@ pub struct HubRepoEntry {
     pub default_base_branch: String,
     pub github_enabled: bool,
     pub created_at_utc: String,
-}
-
-impl HubRepoEntry {
-    pub fn to_repo_record(&self) -> RepoRecord {
-        RepoRecord {
-            id: self.id.clone(),
-            name: self.name.clone(),
-            path: self.path.clone(),
-            created_at_utc: self.created_at_utc.clone(),
-        }
-    }
 }
 
 /// Full `hub.db` `runs` row.
@@ -53,22 +42,6 @@ pub struct HubRunEntry {
     pub finished_at_utc: Option<String>,
     /// When the run branch was applied onto the repo's base branch (local landing).
     pub applied_at_utc: Option<String>,
-}
-
-impl HubRunEntry {
-    pub fn to_run_record(&self) -> RunRecord {
-        RunRecord {
-            id: self.id.clone(),
-            repo_id: self.repo_id.clone(),
-            title: self.title.clone(),
-            goal: self.goal.clone(),
-            rigour: self.rigour,
-            state: self.state,
-            base_sha: self.base_sha.clone(),
-            created_at_utc: self.created_at_utc.clone(),
-            updated_at_utc: self.updated_at_utc.clone(),
-        }
-    }
 }
 
 /// `hub.db` `decision_cards` row: the card plus its persistence timestamps.

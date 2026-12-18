@@ -11,13 +11,12 @@ use std::time::{Duration, Instant};
 use swarm_core::controls::Actor;
 
 use swarm_app::{
-    AppQueryResult, AppService, LaunchRunRequest, RegisterRepoRequest, ResolveDecisionRequest,
-    StepRecord,
+    AppService, LaunchRunRequest, RegisterRepoRequest, ResolveDecisionRequest, StepRecord,
 };
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::gates::{DecisionCard, DecisionKind};
 use swarm_core::ids::RunId;
-use swarm_core::ports::{AppQuery, CheckStatus, DriverKind, TurnStatus};
+use swarm_core::ports::{CheckStatus, DriverKind, TurnStatus};
 use swarm_core::scheduler::{PauseReason, RunState};
 use swarm_core::types::Rigour;
 use swarm_drivers::LiveDriverExecutor;
@@ -218,13 +217,7 @@ impl Drill {
             .title
             .rsplit_once('(')
             .map(|(_, s)| s.trim_end_matches(')'));
-        let query = AppQuery::InspectSteps {
-            run_id: run.clone(),
-            step_id: step.map(str::to_owned),
-        };
-        let AppQueryResult::Steps(mut found) = self.service.query(query).await? else {
-            return Err("not a steps result".into());
-        };
+        let mut found = self.service.inspect_steps(run, step).await?;
         found
             .steps
             .pop()

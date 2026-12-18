@@ -9,13 +9,12 @@ use std::time::{Duration, Instant};
 use swarm_core::controls::Actor;
 
 use swarm_app::{
-    AppQueryResult, AppService, LaunchRunRequest, RegisterRepoRequest, ResolveDecisionRequest,
-    StepRecord,
+    AppService, LaunchRunRequest, RegisterRepoRequest, ResolveDecisionRequest, StepRecord,
 };
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::gates::ProofKind;
 use swarm_core::ids::RunId;
-use swarm_core::ports::{AppQuery, DriverKind, TurnOutcome, TurnRequest, TurnStatus};
+use swarm_core::ports::{DriverKind, TurnOutcome, TurnRequest, TurnStatus};
 use swarm_core::scheduler::RunState;
 use swarm_core::types::{Rigour, RoleId, UsageMetrics, VerifierLens};
 use swarm_drivers::recovery::RecoveryPolicy;
@@ -122,13 +121,7 @@ async fn wait_for(service: &AppService, run: &RunId, want: RunState) -> Res<()> 
 
 /// The full record of `run`'s latest failed full check, through `AppQuery::InspectSteps`.
 async fn failed_full_check(service: &AppService, run: &RunId) -> Res<StepRecord> {
-    let list = AppQuery::InspectSteps {
-        run_id: run.clone(),
-        step_id: None,
-    };
-    let AppQueryResult::Steps(listed) = service.query(list).await? else {
-        return Err("not a steps result".into());
-    };
+    let listed = service.inspect_steps(run, None).await?;
     let id = listed
         .steps
         .iter()
@@ -140,13 +133,7 @@ async fn failed_full_check(service: &AppService, run: &RunId) -> Res<StepRecord>
             _ => None,
         })
         .ok_or("no failed full check step")?;
-    let one = AppQuery::InspectSteps {
-        run_id: run.clone(),
-        step_id: Some(id),
-    };
-    let AppQueryResult::Steps(mut found) = service.query(one).await? else {
-        return Err("not a steps result".into());
-    };
+    let mut found = service.inspect_steps(run, Some(&id)).await?;
     found.steps.pop().ok_or_else(|| "step not found".into())
 }
 
@@ -255,11 +242,7 @@ async fn a_timed_out_turn_records_its_usage_role_and_text() -> Res<()> {
     let run = launch(&service, &repo).await?;
     let start = Instant::now();
     let turn = loop {
-        let query = AppQuery::InspectSteps {
-            run_id: run.clone(),
-            step_id: Some("turn-1".to_owned()),
-        };
-        if let Ok(AppQueryResult::Steps(mut found)) = service.query(query).await
+        if let Ok(mut found) = service.inspect_steps(&run, Some("turn-1")).await
             && let Some(StepRecord::Turn { turn, .. }) = found.steps.pop()
         {
             break turn;
@@ -321,15 +304,7 @@ async fn pre_attempt_turn_timeout_records_real_step_resolvable_by_inspect_steps(
             .is_some(),
         "card step must be a real numeric turn-N id, not synthesized: {step}"
     );
-    let AppQueryResult::Steps(found) = service
-        .query(AppQuery::InspectSteps {
-            run_id: run.clone(),
-            step_id: Some(step.clone()),
-        })
-        .await?
-    else {
-        return Err("expected Steps result".into());
-    };
+    let found = service.inspect_steps(&run, Some(step)).await?;
     assert_eq!(found.steps.len(), 1);
     let StepRecord::Turn { id, turn } = &found.steps[0] else {
         return Err(format!("expected Turn step record, got {:?}", found.steps[0]).into());

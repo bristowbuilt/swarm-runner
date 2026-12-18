@@ -4,10 +4,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::baseline::FailureSignature;
-use crate::controls::{
-    ModelReassignment, ModelReassignmentInput, ModelTarget, ReducedCouncilRecord,
-};
-use crate::gates::{DecisionKind, DecisionStatus, ProofKind, ProofRecord};
+use crate::controls::{ModelReassignment, ReducedCouncilRecord};
+use crate::gates::{DecisionKind, DecisionStatus, ProofKind};
 use crate::ids::{CommitSha, DecisionCardId, MemberName, RepoId, RunId, TicketId, TreeOid};
 use crate::scheduler_types::RunState;
 use crate::ticket::TicketState;
@@ -173,31 +171,6 @@ pub struct CheckOutcome {
     pub failure_signature: Option<FailureSignature>,
 }
 
-impl CheckOutcome {
-    pub fn into_proof_record(
-        self,
-        ticket_id: Option<TicketId>,
-        actor: MemberName,
-        timestamp_utc: String,
-    ) -> ProofRecord {
-        ProofRecord {
-            ticket_id,
-            kind: self.kind,
-            commit_sha: self.commit_sha,
-            code_tree_oid: self.code_tree_oid,
-            actor,
-            passed: self.status == CheckStatus::Passed,
-            status: self.status,
-            summary: self.summary,
-            output: self.output_excerpt,
-            duration_ms: self.duration_ms,
-            env_keys: self.env_keys,
-            inherited_from_baseline: false,
-            created_at_utc: timestamp_utc,
-        }
-    }
-}
-
 /// Bytes of a step's output quoted in exceptions and decision cards (the record keeps more).
 pub const DETAIL_OUTPUT_BYTES: usize = 4 * 1024;
 
@@ -264,133 +237,6 @@ pub enum MergeOutcome {
     FastForwarded(RunRootState),
     Merged(RunRootState),
     Conflict(String),
-}
-
-/// Persisted registered repository (`swarm-store`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RepoRecord {
-    pub id: RepoId,
-    pub name: String,
-    pub path: String,
-    pub created_at_utc: String,
-}
-
-/// Persisted run summary row (`swarm-store`); the full state lives in `RunSnapshot`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RunRecord {
-    pub id: RunId,
-    pub repo_id: RepoId,
-    pub title: String,
-    pub goal: String,
-    pub rigour: Rigour,
-    pub state: RunState,
-    pub base_sha: CommitSha,
-    pub created_at_utc: String,
-    pub updated_at_utc: String,
-}
-
-/// Typed write commands exposed uniformly by `AppService` (CLI, HTTP, `hub-mcp`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "command", rename_all = "snake_case")]
-pub enum AppCommand {
-    RegisterRepo {
-        path: String,
-        name: Option<String>,
-    },
-    LaunchRun {
-        repo_id: RepoId,
-        title: String,
-        goal: String,
-        rigour: Rigour,
-        max_cost_usd: Option<f64>,
-    },
-    PauseRun {
-        run_id: RunId,
-    },
-    ResumeRun {
-        run_id: RunId,
-    },
-    CancelRun {
-        run_id: RunId,
-    },
-    SteerTarget {
-        run_id: RunId,
-        channel: String,
-        message: String,
-    },
-    RetryTicket {
-        run_id: RunId,
-        ticket_id: TicketId,
-    },
-    CancelTicket {
-        run_id: RunId,
-        ticket_id: TicketId,
-    },
-    ResolveDecision {
-        run_id: RunId,
-        card_id: DecisionCardId,
-        approved: bool,
-        choice: Option<String>,
-        note: Option<String>,
-        new_max_cost_usd: Option<f64>,
-        new_max_turns_per_worker: Option<u32>,
-        #[serde(default)]
-        reassign: Option<ModelReassignmentInput>,
-        #[serde(default)]
-        drop_judge: Option<MemberName>,
-    },
-    RerunStep {
-        run_id: RunId,
-        step_id: String,
-    },
-    ReassignModel {
-        run_id: RunId,
-        target: ModelTarget,
-        #[serde(default)]
-        driver: Option<DriverKind>,
-        provider: String,
-        model: String,
-        #[serde(default)]
-        override_family_rule: bool,
-        #[serde(default)]
-        reason: Option<String>,
-    },
-    ApplyRun {
-        run_id: RunId,
-    },
-    PruneWorkspaces {
-        repo_id: Option<RepoId>,
-        older_than_days: Option<u32>,
-        #[serde(default)]
-        dry_run: bool,
-    },
-}
-
-/// Typed read queries exposed uniformly by `AppService`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "query", rename_all = "snake_case")]
-pub enum AppQuery {
-    ListRepos,
-    ListRuns {
-        repo_id: Option<RepoId>,
-    },
-    RunSnapshot {
-        run_id: RunId,
-    },
-    ListDecisions {
-        run_id: Option<RunId>,
-    },
-    Doctor {
-        repo_id: Option<RepoId>,
-        #[serde(default)]
-        baseline: bool,
-    },
-    /// A run's steps (check runs and agent turns), or one step's full record.
-    InspectSteps {
-        run_id: RunId,
-        #[serde(default)]
-        step_id: Option<String>,
-    },
 }
 
 /// Streamed domain events emitted by `swarm-engine` to storage, UI `WebSockets`, and `swarm-github`.

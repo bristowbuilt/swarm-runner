@@ -9,13 +9,13 @@ use std::time::{Duration, Instant};
 use swarm_core::controls::Actor::Owner;
 
 use swarm_app::{
-    AppQueryResult, AppService, LaunchRunRequest, PrLandRequest, RegisterRepoRequest,
-    ResolveDecisionRequest, StepRecord, UpdateRepoRequest,
+    AppService, LaunchRunRequest, PrLandRequest, RegisterRepoRequest, ResolveDecisionRequest,
+    StepRecord, UpdateRepoRequest,
 };
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::gates::DecisionKind;
 use swarm_core::ids::RunId;
-use swarm_core::ports::{AppQuery, DriverKind, TurnRequest, TurnStatus};
+use swarm_core::ports::{DriverKind, TurnRequest, TurnStatus};
 use swarm_core::scheduler::{PauseReason, RunState};
 use swarm_core::types::{Rigour, RoleId, UsageMetrics, VerifierLens};
 use swarm_drivers::recovery::RecoveryPolicy;
@@ -78,16 +78,10 @@ async fn inspect_steps(
     run_id: &RunId,
     step_id: Option<String>,
 ) -> Res<Vec<StepRecord>> {
-    match service
-        .query(AppQuery::InspectSteps {
-            run_id: run_id.clone(),
-            step_id,
-        })
+    Ok(service
+        .inspect_steps(run_id, step_id.as_deref())
         .await?
-    {
-        AppQueryResult::Steps(resp) => Ok(resp.steps),
-        other => Err(format!("unexpected query result: {other:?}").into()),
-    }
+        .steps)
 }
 
 fn manifest_files(prompt: &str) -> Vec<String> {
