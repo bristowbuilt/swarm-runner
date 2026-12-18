@@ -6,7 +6,6 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 use swarm_core::controls::Actor;
 
 use swarm_app::{
@@ -20,11 +19,9 @@ use swarm_core::ports::{CheckStatus, DriverKind};
 use swarm_core::scheduler::{PauseReason, RunState};
 use swarm_core::types::Rigour;
 use swarm_drivers::LiveDriverExecutor;
-use swarm_drivers::recovery::RecoveryPolicy;
-use swarm_engine::EngineOptions;
 use swarm_github::MockGithubClient;
 
-use crate::common::{Res, WAIT, git, write};
+use crate::common::{Res, base_engine_opts, executable, git, init_git_repo, wait_snapshot, write};
 
 /// Stand-in `pi --mode rpc` that logs coordinator prompts, records env vars it observed, and
 /// optionally writes a bug marker on build #1 (`<drill>/inject_bug_once`).
@@ -94,16 +91,8 @@ impl BaselineDrill {
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path().to_path_buf();
         let (repo, home, tools) = (dir.join("repo"), dir.join("hub"), dir.join("tools"));
-        std::fs::create_dir_all(&repo)?;
+        init_git_repo(&repo, None)?;
         std::fs::create_dir_all(&tools)?;
-        git(&repo, &["init", "-q", "-b", "main"])?;
-        for (k, v) in [
-            ("user.name", "Owner"),
-            ("user.email", "owner@example.com"),
-            ("commit.gpgsign", "false"),
-        ] {
-            git(&repo, &["config", k, v])?;
-        }
         if let Some(jig) = custom_jig {
             write(&repo, ".swarm.toml", "[project]\njigs = [\"sh\"]\n")?;
             write(&repo, ".swarm/jigs/sh/check", jig)?;
@@ -134,16 +123,7 @@ impl BaselineDrill {
             model("roles.verifier", "google", "gemini-pro"),
         );
         write(&home, "owner-config.toml", &config)?;
-        let mut opts = EngineOptions::new(&home);
-        opts.global_config_path = Some(home.join("owner-config.toml"));
-        opts.available_drivers = Some(vec![DriverKind::PiRpc]);
-        opts.check_timeout = Duration::from_secs(60);
-        opts.recovery = RecoveryPolicy {
-            retry_backoff: Duration::from_millis(5),
-            rate_limit_backoff: Duration::from_millis(5),
-            max_rate_limit_retries: 1,
-        };
-        opts.mcp_bridge_command = Some(vec!["/bin/false".to_owned()]);
+        let opts = base_engine_opts(&home, vec![DriverKind::PiRpc]);
         let service = AppService::open(
             opts,
             Arc::new(LiveDriverExecutor::default()),
@@ -183,18 +163,8 @@ impl BaselineDrill {
     }
 
     async fn settle(&self, run: &RunId, want: RunState) -> Res<()> {
-        let start = Instant::now();
-        loop {
-            let state = self.service.run_snapshot(run).await?.snapshot.state;
-            if state == want {
-                return Ok(());
-            }
-            if start.elapsed() > WAIT || matches!(state, RunState::Completed | RunState::Cancelled)
-            {
-                return Err(format!("run is {state:?}, wanted {want:?}").into());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
+        wait_snapshot(&self.service, run, |s| s.state == want).await?;
+        Ok(())
     }
 
     async fn pending_card(&self, run: &RunId) -> Res<DecisionCard> {
@@ -217,16 +187,6 @@ impl BaselineDrill {
             .await?;
         Ok(())
     }
-}
-
-fn executable(path: &Path, body: &str) -> Res<()> {
-    std::fs::write(path, body)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
-    }
-    Ok(())
 }
 
 /// Real-incident drill: a check script exits 1 (not 2) because a required tool (`fake-cargo-sqlx`)

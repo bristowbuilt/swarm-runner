@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use swarm_core::controls::Actor;
 
 use swarm_app::{
@@ -20,12 +20,10 @@ use swarm_core::ports::{CheckStatus, DriverKind, TurnStatus};
 use swarm_core::scheduler::{PauseReason, RunState};
 use swarm_core::types::Rigour;
 use swarm_drivers::LiveDriverExecutor;
-use swarm_drivers::recovery::RecoveryPolicy;
-use swarm_engine::EngineOptions;
 use swarm_github::MockGithubClient;
 use swarm_store::TurnUsageRow;
 
-use crate::common::{Res, WAIT, git, write};
+use crate::common::{Res, base_engine_opts, executable, git, init_git_repo, wait_snapshot, write};
 
 const QUOTA: &str = "\u{26a0} Individual quota reached. Please upgrade your subscription to \
                      increase your limits. Resets in 6h18m17s.";
@@ -95,15 +93,7 @@ impl Drill {
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path().to_path_buf();
         let (repo, home) = (dir.join("repo"), dir.join("hub"));
-        std::fs::create_dir_all(&repo)?;
-        git(&repo, &["init", "-q", "-b", "main"])?;
-        for (k, v) in [
-            ("user.name", "Owner"),
-            ("user.email", "owner@example.com"),
-            ("commit.gpgsign", "false"),
-        ] {
-            git(&repo, &["config", k, v])?;
-        }
+        init_git_repo(&repo, None)?;
         write(
             &repo,
             ".swarm.toml",
@@ -128,17 +118,8 @@ impl Drill {
             model("roles.spec_author", "google", "gemini-flash"),
         );
         write(&home, "owner-config.toml", &config)?;
-        let mut opts = EngineOptions::new(&home);
-        opts.global_config_path = Some(home.join("owner-config.toml"));
-        opts.available_drivers = Some(vec![DriverKind::PiRpc]);
-        opts.check_timeout = Duration::from_secs(60);
+        let mut opts = base_engine_opts(&home, vec![DriverKind::PiRpc]);
         opts.turn_inactivity_timeout = idle;
-        opts.recovery = RecoveryPolicy {
-            retry_backoff: Duration::from_millis(5),
-            rate_limit_backoff: Duration::from_millis(5),
-            max_rate_limit_retries: 1,
-        };
-        opts.mcp_bridge_command = Some(vec!["/bin/false".to_owned()]);
         let service = AppService::open(
             opts,
             Arc::new(LiveDriverExecutor::default()),
@@ -170,18 +151,16 @@ impl Drill {
     }
 
     async fn settle(&self, run: &RunId, want: RunState) -> Res<()> {
-        let start = Instant::now();
-        loop {
-            let state = self.service.run_snapshot(run).await?.snapshot.state;
-            if state == want {
-                return Ok(());
-            }
-            if start.elapsed() > WAIT || matches!(state, RunState::Completed | RunState::Cancelled)
-            {
-                return Err(format!("run is {state:?}, wanted {want:?}").into());
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+        let state = wait_snapshot(&self.service, run, |s| {
+            s.state == want || matches!(s.state, RunState::Completed | RunState::Cancelled)
+        })
+        .await?
+        .snapshot
+        .state;
+        if state != want {
+            return Err(format!("run is {state:?}, wanted {want:?}").into());
         }
+        Ok(())
     }
 
     /// The run's one open decision card, which must be an environment fault.
@@ -242,13 +221,6 @@ impl Drill {
             .map(str::to_owned)
             .collect()
     }
-}
-
-fn executable(path: &Path, body: &str) -> Res<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::write(path, body)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
-    Ok(())
 }
 
 fn turn(step: StepRecord) -> Res<TurnUsageRow> {

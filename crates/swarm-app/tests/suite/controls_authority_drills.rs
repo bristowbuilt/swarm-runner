@@ -10,34 +10,13 @@ use swarm_core::controls::Actor::Owner;
 
 use serde_json::{Value, json};
 use swarm_app::{
-    HubHttpClient, HubMcpTarget, ResolveDecisionRequest, bind_loopback, handle_hub_mcp_message,
-    serve_loopback,
+    HubHttpClient, HubMcpTarget, ResolveDecisionRequest, bind_loopback, serve_loopback,
 };
 use swarm_core::gates::{BUDGET_COST_CAP_GATE_ID, BUDGET_TURN_CAP_GATE_ID, DecisionKind};
 use swarm_core::ids::RunId;
 use swarm_core::scheduler::{PauseReason, RunState};
 
-use crate::common::{Hub, Res, git, write};
-
-async fn mcp_call(t: &HubMcpTarget, name: &str, args: Value) -> Result<Value, String> {
-    let msg = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": { "name": name, "arguments": args }
-    });
-    let reply = handle_hub_mcp_message(t, &msg)
-        .await
-        .ok_or_else(|| "no reply".to_owned())?;
-    let text = reply["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    if reply["result"]["isError"] == true {
-        return Err(text);
-    }
-    serde_json::from_str(&text).map_err(|e| e.to_string())
-}
+use crate::common::{Hub, Res, executable, git, mcp_call, write};
 
 async fn assert_agent_blocked_under_card(
     transport: &str,
@@ -358,19 +337,10 @@ async fn mcp_over_http_enforces_card_reject_and_cost_vs_turn_budget_authority() 
     let http_mcp = HubMcpTarget::Http(HubHttpClient::new(&url)?.with_token(Some(token.clone())));
 
     // 1. Environment-fault card: agent reject and approve over hub-mcp HTTP are refused; owner works.
-    write(
-        &h.repo,
-        ".swarm/jigs/sh/check",
+    executable(
+        &h.repo.join(".swarm/jigs/sh/check"),
         "#!/bin/sh\necho 'missing-tool: not found'\nexit 2\n",
     )?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let p = h.repo.join(".swarm/jigs/sh/check");
-        let mut perms = std::fs::metadata(&p)?.permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&p, perms)?;
-    }
     git(&h.repo, &["add", "."])?;
     git(&h.repo, &["commit", "-m", "missing tool jig"])?;
     let repo_id = h.register().await?;

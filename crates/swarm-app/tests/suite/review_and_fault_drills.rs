@@ -2,50 +2,29 @@
 //! complete and incomplete) and Part 2b (text-then-quota turn carrying the provider's error
 //! message on both the step record and the `EnvironmentFault` decision card).
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use swarm_core::controls::Actor::Owner;
 
-use swarm_app::{
-    AppService, LaunchRunRequest, PrLandRequest, RegisterRepoRequest, ResolveDecisionRequest,
-    StepRecord, UpdateRepoRequest,
-};
+use swarm_app::{AppService, PrLandRequest, ResolveDecisionRequest, StepRecord};
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::gates::DecisionKind;
-use swarm_core::ids::RunId;
 use swarm_core::ports::{DriverKind, TurnRequest, TurnStatus};
 use swarm_core::scheduler::{PauseReason, RunState};
 use swarm_core::types::{Rigour, RoleId, UsageMetrics, VerifierLens};
-use swarm_drivers::recovery::RecoveryPolicy;
 use swarm_drivers::{DriverError, LiveDriverExecutor, MockDriverExecutor};
-use swarm_engine::EngineOptions;
 use swarm_github::MockGithubClient;
 
-use crate::common::{Res, WAIT, git, write};
+use crate::common::{
+    Res, WAIT, base_engine_opts, executable, git, init_git_repo, register_and_launch,
+    wait_snapshot, write,
+};
 
-/// Creates a git repo with a bare `origin` remote (so `land_pr` can push) and a passing jig.
 fn repo_with_origin(tmp: &Path) -> Res<(PathBuf, PathBuf)> {
-    let origin = tmp.join("origin.git");
-    let repo = tmp.join("repo");
-    let home = tmp.join("hub");
-    std::fs::create_dir_all(&origin)?;
-    std::fs::create_dir_all(&repo)?;
+    let (origin, repo, home) = (tmp.join("origin.git"), tmp.join("repo"), tmp.join("hub"));
+    init_git_repo(&repo, Some(&origin))?;
     std::fs::create_dir_all(&home)?;
-    git(&origin, &["init", "--bare", "-q"])?;
-    git(&repo, &["init", "-q", "-b", "main"])?;
-    for (k, v) in [
-        ("user.name", "Owner"),
-        ("user.email", "owner@example.com"),
-        ("commit.gpgsign", "false"),
-    ] {
-        git(&repo, &["config", k, v])?;
-    }
-    git(
-        &repo,
-        &["remote", "add", "origin", &origin.to_string_lossy()],
-    )?;
     write(&repo, ".swarm.toml", "[project]\njigs = [\"sh\"]\n")?;
     write(&repo, ".swarm/jigs/sh/check", "#!/bin/sh\nexit 0\n")?;
     write(&repo, "src/base.txt", "base\n")?;
@@ -53,35 +32,6 @@ fn repo_with_origin(tmp: &Path) -> Res<(PathBuf, PathBuf)> {
     git(&repo, &["commit", "-q", "-m", "initial"])?;
     git(&repo, &["push", "-q", "-u", "origin", "main"])?;
     Ok((repo, home))
-}
-
-async fn wait_state(service: &AppService, run_id: &RunId, want: RunState) -> Res<()> {
-    let start = Instant::now();
-    loop {
-        let snap = service.run_snapshot(run_id).await?;
-        if snap.snapshot.state == want {
-            return Ok(());
-        }
-        if start.elapsed() > WAIT {
-            return Err(format!(
-                "timed out waiting for {want:?}; got {:?}",
-                snap.snapshot.state
-            )
-            .into());
-        }
-        tokio::time::sleep(Duration::from_millis(30)).await;
-    }
-}
-
-async fn inspect_steps(
-    service: &AppService,
-    run_id: &RunId,
-    step_id: Option<String>,
-) -> Res<Vec<StepRecord>> {
-    Ok(service
-        .inspect_steps(run_id, step_id.as_deref())
-        .await?
-        .steps)
 }
 
 fn manifest_files(prompt: &str) -> Vec<String> {
@@ -107,18 +57,7 @@ async fn mock_service(
          [models.default]\ndriver = \"claude_cli\"\nprovider = \"anthropic\"\nmodel = \"claude-sonnet\"\n\n\
          [models.roles.verifier]\ndriver = \"claude_cli\"\nprovider = \"openai\"\nmodel = \"gpt-5\"\n",
     )?;
-    let mut opts = EngineOptions::new(home);
-    opts.global_config_path = Some(home.join("owner-config.toml"));
-    opts.available_drivers = Some(vec![DriverKind::ClaudeCli]);
-    opts.turn_timeout = Duration::from_secs(60);
-    opts.check_timeout = Duration::from_secs(60);
-    opts.recovery = RecoveryPolicy {
-        retry_backoff: Duration::from_millis(5),
-        rate_limit_backoff: Duration::from_millis(5),
-        max_rate_limit_retries: 1,
-    };
-    opts.spec_test_command = Some(vec!["true".to_owned()]);
-    opts.mcp_bridge_command = Some(vec!["/bin/false".to_owned()]);
+    let opts = base_engine_opts(home, vec![DriverKind::ClaudeCli]);
     Ok(AppService::open(opts, mock, ProjectCheckRegistry::new(), github).await?)
 }
 
@@ -133,18 +72,10 @@ async fn live_service(home: &Path, agent: &Path) -> Res<AppService> {
             agent.display()
         ),
     )?;
-    let mut opts = EngineOptions::new(home);
-    opts.global_config_path = Some(home.join("owner-config.toml"));
-    opts.available_drivers = Some(vec![DriverKind::ClaudeCli]);
+    let mut opts = base_engine_opts(home, vec![DriverKind::ClaudeCli]);
     opts.turn_timeout = Duration::from_secs(30);
     opts.check_timeout = Duration::from_secs(30);
-    opts.recovery = RecoveryPolicy {
-        retry_backoff: Duration::from_millis(5),
-        rate_limit_backoff: Duration::from_millis(5),
-        max_rate_limit_retries: 0,
-    };
-    opts.spec_test_command = Some(vec!["true".to_owned()]);
-    opts.mcp_bridge_command = Some(vec!["/bin/false".to_owned()]);
+    opts.recovery.max_rate_limit_retries = 0;
     Ok(AppService::open(
         opts,
         Arc::new(LiveDriverExecutor::default()),
@@ -161,16 +92,15 @@ async fn live_service(home: &Path, agent: &Path) -> Res<AppService> {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn text_then_quota_turn_quotes_provider_error_on_step_record_and_fault_card() -> Res<()> {
-    use std::os::unix::fs::PermissionsExt;
     let _ = swarm_sandbox::platform::login_shell_path();
     let tmp = tempfile::tempdir()?;
     let (repo, home) = repo_with_origin(tmp.path())?;
     let agent = tmp.path().join("quota-agent.sh");
     let quota_msg = "Claude AI usage limit reached|1700000000";
     let partial_reply = "Already started editing src/t1.txt before hitting the cap.";
-    std::fs::write(
+    executable(
         &agent,
-        format!(
+        &format!(
             r#"#!/bin/sh
 cat >/dev/null
 printf '{{"type":"assistant","message":{{"content":[{{"type":"text","text":"{partial_reply}"}}]}}}}\n'
@@ -178,30 +108,10 @@ printf '{{"type":"result","subtype":"error_during_execution","is_error":true,"re
 "#
         ),
     )?;
-    std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755))?;
     let service = live_service(&home, &agent).await?;
-
-    let reg = service
-        .register_repo(
-            RegisterRepoRequest {
-                path: repo.to_string_lossy().into_owned(),
-                name: None,
-            },
-            Owner,
-        )
-        .await?;
-    let launch_req = LaunchRunRequest {
-        repo_id: reg.id,
-        title: "quota-quote".to_owned(),
-        goal: "hit quota after text".to_owned(),
-        rigour: Rigour::Fast,
-        max_cost_usd: None,
-        opt_in_flags: BTreeSet::new(),
-    };
-    let launched = service.launch_run(launch_req, Owner).await?;
-    wait_state(&service, &launched.run_id, RunState::Paused).await?;
-
-    let snap = service.run_snapshot(&launched.run_id).await?;
+    let launched =
+        register_and_launch(&service, &repo, false, "quota-quote", Rigour::Fast, None).await?;
+    let snap = wait_snapshot(&service, &launched.run_id, |s| s.state == RunState::Paused).await?;
     assert_eq!(
         snap.snapshot.pause_reason,
         Some(PauseReason::EnvironmentFault)
@@ -212,18 +122,10 @@ printf '{{"type":"result","subtype":"error_during_execution","is_error":true,"re
         .iter()
         .find(|d| d.kind == DecisionKind::EnvironmentFault)
         .ok_or("expected EnvironmentFault decision card")?;
-    assert!(
-        card.body.contains(quota_msg),
-        "card missing provider error: {}",
-        card.body
-    );
-    assert!(
-        card.body.contains(partial_reply),
-        "card missing partial text: {}",
-        card.body
-    );
+    assert!(card.body.contains(quota_msg), "{}", card.body);
+    assert!(card.body.contains(partial_reply), "{}", card.body);
 
-    let steps = inspect_steps(&service, &launched.run_id, None).await?;
+    let steps = service.inspect_steps(&launched.run_id, None).await?.steps;
     let (step_id, summary_err) = steps
         .iter()
         .find_map(|s| match s {
@@ -237,10 +139,12 @@ printf '{{"type":"result","subtype":"error_during_execution","is_error":true,"re
         summary_err
             .as_deref()
             .unwrap_or_default()
-            .contains(quota_msg),
-        "step summary missing error_message: {summary_err:?}"
+            .contains(quota_msg)
     );
-    let detail = inspect_steps(&service, &launched.run_id, Some(step_id)).await?;
+    let detail = service
+        .inspect_steps(&launched.run_id, Some(&step_id))
+        .await?
+        .steps;
     let StepRecord::Turn { turn, .. } = detail.first().ok_or("missing turn detail")? else {
         return Err("expected turn detail".into());
     };
@@ -249,9 +153,7 @@ printf '{{"type":"result","subtype":"error_during_execution","is_error":true,"re
         turn.error_message
             .as_deref()
             .unwrap_or_default()
-            .contains(quota_msg),
-        "step detail missing error_message: {:?}",
-        turn.error_message
+            .contains(quota_msg)
     );
     service.shutdown().await;
     Ok(())
@@ -306,38 +208,15 @@ async fn pr_summary_and_steps_show_complete_council_coverage_and_excluded_genera
     ));
     let github = Arc::new(MockGithubClient::new());
     let service = mock_service(&home, mock, Arc::clone(&github)).await?;
-    let reg = service
-        .register_repo(
-            RegisterRepoRequest {
-                path: repo.to_string_lossy().into_owned(),
-                name: None,
-            },
-            Owner,
-        )
-        .await?;
-    service
-        .update_repo(
-            &reg.id,
-            UpdateRepoRequest {
-                default_base_branch: None,
-                github_enabled: Some(true),
-            },
-            Owner,
-        )
-        .await?;
-    let launched = service
-        .launch_run(
-            LaunchRunRequest {
-                repo_id: reg.id,
-                title: "pr-cov-complete".to_owned(),
-                goal: "complete coverage PR summary".to_owned(),
-                rigour: Rigour::Standard,
-                max_cost_usd: None,
-                opt_in_flags: BTreeSet::new(),
-            },
-            Owner,
-        )
-        .await?;
+    let launched = register_and_launch(
+        &service,
+        &repo,
+        true,
+        "pr-cov-complete",
+        Rigour::Standard,
+        None,
+    )
+    .await?;
     assert_eq!(
         service
             .engine()
@@ -346,7 +225,7 @@ async fn pr_summary_and_steps_show_complete_council_coverage_and_excluded_genera
         RunState::Completed
     );
 
-    let steps = inspect_steps(&service, &launched.run_id, None).await?;
+    let steps = service.inspect_steps(&launched.run_id, None).await?.steps;
     let judge_covs: Vec<_> = steps
         .iter()
         .filter_map(|s| match s {
@@ -374,6 +253,7 @@ async fn pr_summary_and_steps_show_complete_council_coverage_and_excluded_genera
     );
     assert!(body.contains(".sqlx/query-1.json"), "{body}");
     assert!(!body.contains("Incomplete Blind Council Review"), "{body}");
+    assert!(!body.contains("Inherited baseline failures"), "{body}");
     service.shutdown().await;
     Ok(())
 }
@@ -428,32 +308,16 @@ async fn pr_summary_flags_incomplete_council_coverage_and_unreviewed_files() -> 
     ));
     let github = Arc::new(MockGithubClient::new());
     let service = mock_service(&home, mock, Arc::clone(&github)).await?;
-    let reg = service
-        .register_repo(
-            RegisterRepoRequest {
-                path: repo.to_string_lossy().into_owned(),
-                name: None,
-            },
-            Owner,
-        )
-        .await?;
-    let update_req = UpdateRepoRequest {
-        default_base_branch: None,
-        github_enabled: Some(true),
-    };
-    service.update_repo(&reg.id, update_req, Owner).await?;
-    let launch_req = LaunchRunRequest {
-        repo_id: reg.id,
-        title: "pr-cov-incomplete".to_owned(),
-        goal: "incomplete coverage PR summary".to_owned(),
-        rigour: Rigour::Standard,
-        max_cost_usd: None,
-        opt_in_flags: BTreeSet::new(),
-    };
-    let launched = service.launch_run(launch_req, Owner).await?;
-    wait_state(&service, &launched.run_id, RunState::Paused).await?;
-
-    let snap = service.run_snapshot(&launched.run_id).await?;
+    let launched = register_and_launch(
+        &service,
+        &repo,
+        true,
+        "pr-cov-incomplete",
+        Rigour::Standard,
+        None,
+    )
+    .await?;
+    let snap = wait_snapshot(&service, &launched.run_id, |s| s.state == RunState::Paused).await?;
     let card = snap
         .snapshot
         .decisions

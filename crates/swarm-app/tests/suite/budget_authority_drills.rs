@@ -2,17 +2,14 @@
 //! authority: `X-Swarm-Actor` 400/case-insensitivity, agent launch cost ceiling, `AgentRequested`
 //! pause, agent-stamped steering, and 3x turn ceiling + `unreported_cost_turns` across restart.
 
-use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
 use swarm_core::controls::Actor;
 
 use serde_json::{Value, json};
 use swarm_app::{
-    AppService, HubHttpClient, HubMcpTarget, LaunchRunRequest, RegisterRepoRequest,
-    ResolveDecisionRequest, bind_loopback, handle_hub_mcp_message, serve_loopback,
+    AppService, HubHttpClient, HubMcpTarget, ResolveDecisionRequest, bind_loopback, serve_loopback,
 };
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::gates::{BUDGET_TURN_CAP_GATE_ID, DecisionKind};
@@ -20,32 +17,13 @@ use swarm_core::ids::RunId;
 use swarm_core::ports::{DriverKind, TurnRequest};
 use swarm_core::scheduler::{PauseReason, RunState};
 use swarm_core::types::{Rigour, RoleId, UsageMetrics};
-use swarm_drivers::recovery::RecoveryPolicy;
 use swarm_drivers::{DriverError, MockDriverExecutor};
-use swarm_engine::EngineOptions;
 use swarm_github::MockGithubClient;
 
-use crate::common::{Hub, Res, WAIT, git, write};
-
-async fn mcp_call(t: &HubMcpTarget, name: &str, args: Value) -> Result<Value, String> {
-    let msg = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": { "name": name, "arguments": args }
-    });
-    let reply = handle_hub_mcp_message(t, &msg)
-        .await
-        .ok_or_else(|| "no reply".to_owned())?;
-    let text = reply["result"]["content"][0]["text"]
-        .as_str()
-        .unwrap_or_default()
-        .to_owned();
-    if reply["result"]["isError"] == true {
-        return Err(text);
-    }
-    serde_json::from_str(&text).map_err(|e| e.to_string())
-}
+use crate::common::{
+    Hub, Res, base_engine_opts, git, init_git_repo, mcp_call, register_and_launch, wait_snapshot,
+    write,
+};
 
 async fn assert_bad_actor_headers(http: &reqwest::Client, url: &str, token: &str) -> Res<()> {
     let endpoint = format!("{url}/api/repos");
@@ -242,24 +220,6 @@ async fn http_actor_header_validation_and_agent_pause_steer_and_launch_ceilings(
     Ok(())
 }
 
-async fn wait_for(
-    service: &AppService,
-    run_id: &RunId,
-    pred: impl Fn(&swarm_core::scheduler::RunSnapshot) -> bool,
-) -> Res<RunState> {
-    let start = Instant::now();
-    loop {
-        let snap = service.run_snapshot(run_id).await?.snapshot;
-        if pred(&snap) {
-            return Ok(snap.state);
-        }
-        if start.elapsed() > WAIT {
-            return Err(format!("timed out waiting for state; got {:?}", snap.state).into());
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-}
-
 async fn resolve_turns_mcp(
     t: &HubMcpTarget,
     run_id: &RunId,
@@ -325,16 +285,8 @@ fn unreported_cost_driver(review_attempts: Arc<AtomicU32>) -> Arc<MockDriverExec
 }
 
 fn init_turn_cap_fixture(repo: &Path, home: &Path) -> Res<()> {
-    std::fs::create_dir_all(repo)?;
+    init_git_repo(repo, None)?;
     std::fs::create_dir_all(home)?;
-    git(repo, &["init", "-q", "-b", "main"])?;
-    for (k, v) in [
-        ("user.name", "Owner"),
-        ("user.email", "owner@example.com"),
-        ("commit.gpgsign", "false"),
-    ] {
-        git(repo, &["config", k, v])?;
-    }
     write(
         repo,
         ".swarm.toml",
@@ -354,17 +306,7 @@ fn init_turn_cap_fixture(repo: &Path, home: &Path) -> Res<()> {
 }
 
 async fn open_turn_cap_service(home: &Path, attempts: &Arc<AtomicU32>) -> Res<Arc<AppService>> {
-    let mut opts = EngineOptions::new(home);
-    opts.global_config_path = Some(home.join("owner-config.toml"));
-    opts.available_drivers = Some(vec![DriverKind::ClaudeCli]);
-    opts.turn_timeout = Duration::from_secs(60);
-    opts.check_timeout = Duration::from_secs(60);
-    opts.recovery = RecoveryPolicy {
-        retry_backoff: Duration::from_millis(5),
-        rate_limit_backoff: Duration::from_millis(5),
-        max_rate_limit_retries: 1,
-    };
-    opts.mcp_bridge_command = Some(vec!["/bin/false".to_owned()]);
+    let opts = base_engine_opts(home, vec![DriverKind::ClaudeCli]);
     Ok(Arc::new(
         AppService::open(
             opts,
@@ -377,7 +319,7 @@ async fn open_turn_cap_service(home: &Path, attempts: &Arc<AtomicU32>) -> Res<Ar
 }
 
 /// Real-path drill with unreported-cost (`cost_usd: None`) turns across a real Hub restart:
-/// initial `max_turns_per_worker = 1` -> 3x agent ceiling = 3 survives restart in `run.db` v11,
+/// initial `max_turns_per_worker = 1` -> 3x agent ceiling = 3 survives restart in `run.db`,
 /// agent raises 1 -> 2 -> 3 (refused > 3), and at 3/3 the card becomes owner-only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn turn_cap_3x_ceiling_and_unreported_cost_turns_survive_hub_restart() -> Res<()> {
@@ -387,20 +329,8 @@ async fn turn_cap_3x_ceiling_and_unreported_cost_turns_survive_hub_restart() -> 
 
     let attempts = Arc::new(AtomicU32::new(0));
     let svc1 = open_turn_cap_service(&home, &attempts).await?;
-    let reg = RegisterRepoRequest {
-        path: repo.to_string_lossy().into_owned(),
-        name: None,
-    };
-    let repo_entry = svc1.register_repo(reg, Actor::Owner).await?;
-    let launch_req = LaunchRunRequest {
-        repo_id: repo_entry.id,
-        title: "turn-ceiling".to_owned(),
-        goal: "build".to_owned(),
-        rigour: Rigour::Fast,
-        max_cost_usd: None,
-        opt_in_flags: BTreeSet::new(),
-    };
-    let launched = svc1.launch_run(launch_req, Actor::Owner).await?;
+    let launched =
+        register_and_launch(&svc1, &repo, false, "turn-ceiling", Rigour::Fast, None).await?;
     assert!(
         launched
             .cost_ceiling_note
@@ -410,8 +340,7 @@ async fn turn_cap_3x_ceiling_and_unreported_cost_turns_survive_hub_restart() -> 
     let run_id = launched.run_id;
 
     // Turn 1 hits 1/1 -> agent raises 1 -> 2 (within 3x = 3), refused on 10.
-    wait_for(&svc1, &run_id, |s| s.state == RunState::Paused).await?;
-    let snap1 = svc1.run_snapshot(&run_id).await?;
+    let snap1 = wait_snapshot(&svc1, &run_id, |s| s.state == RunState::Paused).await?;
     assert!(snap1.snapshot.unreported_cost_turns >= 1);
     assert!(
         snap1
@@ -431,7 +360,7 @@ async fn turn_cap_3x_ceiling_and_unreported_cost_turns_survive_hub_restart() -> 
     resolve_turns_mcp(&mcp1, &run_id, &card1.id, true, 2).await?;
 
     // Turn 2 hits 2/2 -> wait until builder's commit is held before shutting down Hub cleanly.
-    wait_for(&svc1, &run_id, |s| {
+    wait_snapshot(&svc1, &run_id, |s| {
         s.state == RunState::Paused && !s.held.is_empty()
     })
     .await?;
@@ -451,17 +380,12 @@ async fn turn_cap_3x_ceiling_and_unreported_cost_turns_survive_hub_restart() -> 
     resolve_turns_mcp(&mcp2, &run_id, &card2.id, true, 3).await?;
 
     // Turn 3 hits 3/3 (at 3x ceiling): card is now owner-only!
-    wait_for(&svc2, &run_id, |s| {
+    let snap3 = wait_snapshot(&svc2, &run_id, |s| {
         s.state == RunState::Paused && !s.held.is_empty()
     })
     .await?;
-    let snap3 = svc2.run_snapshot(&run_id).await?;
     let card3 = snap3.snapshot.pending_card().ok_or("no card3")?.clone();
-    assert!(
-        card3.title.contains("owner approval required"),
-        "{}",
-        card3.title
-    );
+    assert!(card3.title.contains("owner approval required"));
     for approved in [true, false] {
         let err = resolve_turns_mcp(&mcp2, &run_id, &card3.id, approved, 5)
             .await
@@ -477,7 +401,10 @@ async fn turn_cap_3x_ceiling_and_unreported_cost_turns_survive_hub_restart() -> 
     svc2.resolve_decision(&run_id, &card3.id, req, Actor::Owner)
         .await?;
     assert_eq!(
-        wait_for(&svc2, &run_id, |s| s.state.is_terminal()).await?,
+        wait_snapshot(&svc2, &run_id, |s| s.state.is_terminal())
+            .await?
+            .snapshot
+            .state,
         RunState::Completed
     );
     svc2.shutdown().await;

@@ -1,6 +1,7 @@
 //! Shared fixtures: a real temp git repo with a shell jig, a temp Hub home, an `AppService`
 //! over a mock agent driver and a mock GitHub, and helpers to call the router.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -10,13 +11,17 @@ use std::time::{Duration, Instant};
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
-use serde_json::Value;
-use swarm_app::{AppService, build_router};
+use serde_json::{Value, json};
+use swarm_app::{
+    AppService, HubMcpTarget, LaunchRunRequest, LaunchRunResponse, RegisterRepoRequest,
+    RunSnapshotResponse, UpdateRepoRequest, build_router, handle_hub_mcp_message,
+};
 use swarm_checks::ProjectCheckRegistry;
+use swarm_core::controls::Actor;
 use swarm_core::ids::RunId;
 use swarm_core::ports::{DriverKind, TurnOutcome, TurnRequest};
-use swarm_core::scheduler::RunState;
-use swarm_core::types::{RoleId, UsageMetrics};
+use swarm_core::scheduler::{RunSnapshot, RunState};
+use swarm_core::types::{Rigour, RoleId, UsageMetrics};
 use swarm_drivers::recovery::RecoveryPolicy;
 use swarm_drivers::{DriverError, MockDriverExecutor};
 use swarm_engine::EngineOptions;
@@ -51,6 +56,132 @@ pub(crate) fn write(dir: &Path, rel: &str, body: &str) -> Res<()> {
     }
     std::fs::write(path, body)?;
     Ok(())
+}
+
+pub(crate) fn executable(path: &Path, body: &str) -> Res<()> {
+    std::fs::write(path, body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn init_git_repo(repo: &Path, origin: Option<&Path>) -> Res<()> {
+    std::fs::create_dir_all(repo)?;
+    git(repo, &["init", "-q", "-b", "main"])?;
+    for (k, v) in [
+        ("user.name", "Owner"),
+        ("user.email", "owner@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(repo, &["config", k, v])?;
+    }
+    if let Some(bare) = origin {
+        std::fs::create_dir_all(bare)?;
+        git(bare, &["init", "--bare", "-q"])?;
+        git(repo, &["remote", "add", "origin", &bare.to_string_lossy()])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn base_engine_opts(home: &Path, drivers: Vec<DriverKind>) -> EngineOptions {
+    let mut opts = EngineOptions::new(home);
+    opts.global_config_path = Some(home.join("owner-config.toml"));
+    opts.available_drivers = Some(drivers);
+    opts.turn_timeout = Duration::from_secs(60);
+    opts.check_timeout = Duration::from_secs(60);
+    opts.recovery = RecoveryPolicy {
+        retry_backoff: Duration::from_millis(5),
+        rate_limit_backoff: Duration::from_millis(5),
+        max_rate_limit_retries: 1,
+    };
+    opts.spec_test_command = Some(vec!["true".to_owned()]);
+    opts.mcp_bridge_command = Some(vec!["/bin/false".to_owned()]);
+    opts
+}
+
+pub(crate) async fn mcp_call(t: &HubMcpTarget, name: &str, args: Value) -> Result<Value, String> {
+    let msg = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": name, "arguments": args }
+    });
+    let reply = handle_hub_mcp_message(t, &msg)
+        .await
+        .ok_or_else(|| "no reply".to_owned())?;
+    let text = reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    if reply["result"]["isError"] == true {
+        return Err(text);
+    }
+    serde_json::from_str(&text).map_err(|e| e.to_string())
+}
+
+pub(crate) async fn wait_snapshot(
+    service: &AppService,
+    run_id: &RunId,
+    pred: impl Fn(&RunSnapshot) -> bool,
+) -> Res<RunSnapshotResponse> {
+    let start = Instant::now();
+    loop {
+        let resp = service.run_snapshot(run_id).await?;
+        if pred(&resp.snapshot) {
+            return Ok(resp);
+        }
+        if start.elapsed() > WAIT {
+            return Err(format!("timed out in state {:?}", resp.snapshot.state).into());
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+pub(crate) async fn register_and_launch(
+    service: &AppService,
+    repo: &Path,
+    github: bool,
+    title: &str,
+    rigour: Rigour,
+    max_cost_usd: Option<f64>,
+) -> Res<LaunchRunResponse> {
+    let reg = service
+        .register_repo(
+            RegisterRepoRequest {
+                path: repo.to_string_lossy().into_owned(),
+                name: None,
+            },
+            Actor::Owner,
+        )
+        .await?;
+    if github {
+        service
+            .update_repo(
+                &reg.id,
+                UpdateRepoRequest {
+                    default_base_branch: None,
+                    github_enabled: Some(true),
+                },
+                Actor::Owner,
+            )
+            .await?;
+    }
+    Ok(service
+        .launch_run(
+            LaunchRunRequest {
+                repo_id: reg.id,
+                title: title.to_owned(),
+                goal: title.to_owned(),
+                rigour,
+                max_cost_usd,
+                opt_in_flags: BTreeSet::new(),
+            },
+            Actor::Owner,
+        )
+        .await?)
 }
 
 /// Plays every role instantly; builders block while `hold` is set (so a run stays live).
