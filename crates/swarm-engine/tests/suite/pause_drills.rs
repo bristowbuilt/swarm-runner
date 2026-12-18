@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use swarm_core::controls::Actor;
 
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::gates::{DecisionCard, DecisionKind, DecisionStatus};
@@ -67,7 +68,9 @@ async fn approve(
         choice: Some("Approve & Re-run".to_owned()),
         ..DecisionResolution::default()
     };
-    engine.resolve_decision(run, &card.id, ok).await?;
+    engine
+        .resolve_decision(run, &card.id, ok, Actor::Owner)
+        .await?;
     Ok(())
 }
 
@@ -113,7 +116,7 @@ async fn a_judge_that_faults_reruns_alone_and_its_siblings_verdict_is_kept() -> 
         Rigour::Standard,
         None,
     );
-    let run = h.engine.launch_run(launch).await?;
+    let run = h.engine.launch_run(launch, Actor::Owner).await?;
     let card = card(&h, &run, 1).await?;
     assert!(card.title.contains("@judge-1-1"), "{}", card.title);
     approve(&h.engine, &run, &card).await?;
@@ -152,7 +155,7 @@ async fn two_checks_missing_the_same_tool_share_one_card_and_both_rerun() -> Res
         Rigour::Fast,
         None,
     );
-    let run = h.engine.launch_run(launch).await?;
+    let run = h.engine.launch_run(launch, Actor::Owner).await?;
     let card = card(&h, &run, 2).await?;
     assert!(card.body.contains("Also failed"), "{}", card.body);
     assert!(
@@ -193,7 +196,7 @@ async fn a_tool_missing_at_merge_keeps_the_queue_place_across_a_hub_restart() ->
         Rigour::Fast,
         None,
     );
-    let run = h.engine.launch_run(launch).await?;
+    let run = h.engine.launch_run(launch, Actor::Owner).await?;
     let card = card(&h, &run, 1).await?;
     assert!(
         matches!(card.reruns[0].action, SchedulerAction::EnqueueMerge { .. }),
@@ -262,7 +265,7 @@ async fn a_coordinator_exception_turn_on_quota_reruns_with_the_same_exception() 
     };
     let h = Harness::with_handler(true, checks, handler, |_| {}).await?;
     let launch = spec(&h.repo_entry.id, "exc", "tickets: t1", Rigour::Fast, None);
-    let run = h.engine.launch_run(launch).await?;
+    let run = h.engine.launch_run(launch, Actor::Owner).await?;
     let card = card(&h, &run, 1).await?;
     assert!(
         matches!(
@@ -317,7 +320,7 @@ async fn a_red_test_that_cannot_start_pauses_and_keeps_the_draft() -> Res<()> {
     })
     .await?;
     let launch = spec(&h.repo_entry.id, "red", "tickets: r1", Rigour::Formal, None);
-    let run = h.engine.launch_run(launch).await?;
+    let run = h.engine.launch_run(launch, Actor::Owner).await?;
     let card = card(&h, &run, 1).await?;
     assert!(
         matches!(
@@ -408,7 +411,7 @@ async fn an_accepted_submission_with_quota_like_prose_is_a_completed_turn() -> R
     };
     let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
     let launch = spec(&h.repo_entry.id, "mcp", "tickets: p1", Rigour::Fast, None);
-    let run = h.engine.launch_run(launch).await?;
+    let run = h.engine.launch_run(launch, Actor::Owner).await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
         RunState::Completed
@@ -443,13 +446,16 @@ async fn cancelling_one_faulted_ticket_rebuilds_card_body_without_pruned_step() 
     )?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "prune-body",
-            "tickets: c1 c2",
-            Rigour::Fast,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "prune-body",
+                "tickets: c1 c2",
+                Rigour::Fast,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     let before = card(&h, &run, 2).await?;
     let SchedulerAction::RunFastCheck {
@@ -461,7 +467,9 @@ async fn cancelling_one_faulted_ticket_rebuilds_card_body_without_pruned_step() 
     };
     let dropped_step = before.reruns[0].step.clone();
     let kept_step = before.reruns[1].step.clone();
-    h.engine.cancel_ticket(&run, dropped_tid).await?;
+    h.engine
+        .cancel_ticket(&run, dropped_tid, Actor::Owner)
+        .await?;
     let after = h
         .engine
         .snapshot(&run)

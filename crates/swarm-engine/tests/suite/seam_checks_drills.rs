@@ -11,6 +11,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
+use swarm_core::controls::Actor;
 
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::gates::ProofKind;
@@ -40,13 +41,13 @@ async fn refuse_while_judges_inflight_then_rerun_final(
     let step = format!("proof-{final_id}");
     let err = h
         .engine
-        .rerun_step(run, &step, "owner")
+        .rerun_step(run, &step, Actor::Owner)
         .await
         .err()
         .ok_or("expected in-flight blind-council refusal")?;
     assert!(err.to_string().contains("in flight"), "{err}");
 
-    h.engine.pause_run(run).await?;
+    h.engine.pause_run(run, Actor::Owner).await?;
     hold_judge.store(false, Ordering::SeqCst);
     h.wait_until(run, |s| {
         s.state == RunState::Paused
@@ -56,7 +57,7 @@ async fn refuse_while_judges_inflight_then_rerun_final(
     })
     .await?;
     for _ in 0..50 {
-        match h.engine.rerun_step(run, &step, "owner").await {
+        match h.engine.rerun_step(run, &step, Actor::Owner).await {
             Ok(()) => break,
             Err(e) if e.to_string().contains("in flight") => {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -64,7 +65,7 @@ async fn refuse_while_judges_inflight_then_rerun_final(
             Err(e) => return Err(e.into()),
         }
     }
-    h.engine.resume_run(run).await?;
+    h.engine.resume_run(run, Actor::Owner).await?;
     let msgs = h.engine.list_messages(run, None, None).await?;
     assert!(
         msgs.iter().any(|m| {
@@ -134,13 +135,16 @@ async fn forced_final_check_rerun_uses_unified_check_definition_and_declared_env
     )?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "seam-1",
-            "tickets: s1",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "seam-1",
+                "tickets: s1",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     // Wait until final check passed and BlindCouncil started (judges are held).
     let snap = h
@@ -236,13 +240,16 @@ async fn baseline_step_rerun_and_restart_recovery_reissues_baseline() -> Res<()>
     )?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "seam-2",
-            "tickets: b2",
-            Rigour::Fast,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "seam-2",
+                "tickets: b2",
+                Rigour::Fast,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     // Wait until the baseline jig has actually started while run is still Planning + Pending.
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -336,13 +343,16 @@ async fn final_check_rerun_refused_during_coordinator_exception_and_completes_af
     )?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "final-exc-guard",
-            "tickets: s1",
-            Rigour::Fast,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "final-exc-guard",
+                "tickets: s1",
+                Rigour::Fast,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     h.wait_until(&run, |_| exc_entered.load(Ordering::SeqCst))
         .await?;
@@ -353,14 +363,14 @@ async fn final_check_rerun_refused_during_coordinator_exception_and_completes_af
         .find(|(_, p)| p.kind == ProofKind::FullCheck && !p.passed)
         .ok_or("missing failed final proof")?;
     let step = format!("proof-{failed_id}");
-    for actor in ["agent", "owner"] {
+    for actor in [Actor::Agent, Actor::Owner] {
         let err = h
             .engine
             .rerun_step(&run, &step, actor)
             .await
             .err()
             .ok_or("expected coordinator exception conflict")?;
-        assert!(err.to_string().contains("in flight"), "{actor}: {err}");
+        assert!(err.to_string().contains("in flight"), "{actor:?}: {err}");
     }
     hold_exc.store(false, Ordering::SeqCst);
     assert_eq!(
@@ -375,10 +385,6 @@ async fn final_check_rerun_refused_during_coordinator_exception_and_completes_af
 /// worktree removes `<run_dir>/checks` and prunes its git worktree registration; and re-running
 /// a `baseline_fault` card executes in a detached check worktree and leaves zero stale worktrees.
 #[cfg(unix)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end check worktree cancel cleanup and baseline_fault rerun drill"
-)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelled_check_and_baseline_fault_rerun_clean_detached_check_worktrees() -> Res<()> {
     use swarm_core::baseline::BASELINE_FAULT_GATE_ID;
@@ -407,20 +413,17 @@ async fn cancelled_check_and_baseline_fault_rerun_clean_detached_check_worktrees
 
     let run1 = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "cancel-wt",
-            "c1",
-            Rigour::Tweak,
-            None,
-        ))
+        .launch_run(
+            spec(&h.repo_entry.id, "cancel-wt", "c1", Rigour::Tweak, None),
+            Actor::Owner,
+        )
         .await?;
     let t0 = std::time::Instant::now();
     while !started_flag.exists() && t0.elapsed() < WAIT {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(started_flag.exists(), "slow check never started");
-    h.engine.cancel_run(&run1).await?;
+    h.engine.cancel_run(&run1, Actor::Owner).await?;
     assert_eq!(
         h.engine.wait_for_run(&run1, WAIT).await?,
         RunState::Cancelled
@@ -448,13 +451,10 @@ async fn cancelled_check_and_baseline_fault_rerun_clean_detached_check_worktrees
 
     let run2 = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "base-fault",
-            "b2",
-            Rigour::Tweak,
-            None,
-        ))
+        .launch_run(
+            spec(&h.repo_entry.id, "base-fault", "b2", Rigour::Tweak, None),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(h.engine.wait_for_run(&run2, WAIT).await?, RunState::Paused);
     let card = h
@@ -475,6 +475,7 @@ async fn cancelled_check_and_baseline_fault_rerun_clean_detached_check_worktrees
                 approved: true,
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     assert_eq!(

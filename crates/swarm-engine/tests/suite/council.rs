@@ -3,6 +3,7 @@
 //! single-family degraded council.
 
 use std::path::Path;
+use swarm_core::controls::Actor;
 
 use swarm_core::council::{AuditVerdict, CouncilStatus, FindingSeverity};
 use swarm_core::gates::ProofKind;
@@ -96,13 +97,16 @@ async fn standard_pipeline_with_two_family_council_and_fix_round() -> Res<()> {
     let h = Harness::new(true, script).await?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "std",
-            "tickets: s1 s2",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "std",
+                "tickets: s1 s2",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     assert_completed(&h, &run).await?;
     let snap = h.engine.snapshot(&run).await?;
@@ -148,13 +152,16 @@ async fn single_family_degrades_to_one_blinded_judge() -> Res<()> {
     let h = Harness::new(false, Script::default()).await?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "solo",
-            "tickets: d1",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "solo",
+                "tickets: d1",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     assert_completed(&h, &run).await?;
     let snap = h.engine.snapshot(&run).await?;
@@ -183,13 +190,16 @@ async fn trace_audit_brief_includes_base_sha_changed_files_and_diff() -> Res<()>
     let h = Harness::new(true, script).await?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "audit-brief",
-            "tickets: a1",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "audit-brief",
+                "tickets: a1",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     assert_completed(&h, &run).await?;
     let base_sha = h.engine.get_run(&run).await?.base_sha;
@@ -245,7 +255,7 @@ impl Drop for ReleaseOnDrop {
 
 async fn retry_rerun_until_clear(h: &Harness, run: &swarm_core::ids::RunId, step: &str) -> Res<()> {
     for _ in 0..50 {
-        match h.engine.rerun_step(run, step, "owner").await {
+        match h.engine.rerun_step(run, step, Actor::Owner).await {
             Ok(()) => return Ok(()),
             Err(e) if e.to_string().contains("in flight") => {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -308,13 +318,16 @@ async fn completed_judge_reruns_while_sibling_inflight_and_conflicts_with_trace_
     let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "judge-sibling-audit",
-            "tickets: c1",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "judge-sibling-audit",
+                "tickets: c1",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     h.wait_until(&run, |s| {
         j2_entered.load(Ordering::SeqCst)
@@ -346,7 +359,7 @@ async fn completed_judge_reruns_while_sibling_inflight_and_conflicts_with_trace_
         .await?;
     let err = h
         .engine
-        .rerun_step(&run, &j1_step, "owner")
+        .rerun_step(&run, &j1_step, Actor::Owner)
         .await
         .err()
         .ok_or("expected in-flight trace audit conflict")?;
@@ -376,13 +389,16 @@ async fn surviving_findings_escalation_grants_one_more_fix_round_and_completes()
     std::fs::write(&cfg_path, cfg)?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "extra-fix-round",
-            "tickets: f1",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "extra-fix-round",
+                "tickets: f1",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(h.engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
     let snap = h.engine.snapshot(&run).await?;
@@ -403,6 +419,7 @@ async fn surviving_findings_escalation_grants_one_more_fix_round_and_completes()
                 choice: Some("Grant One More Fix Round".to_owned()),
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     assert_completed(&h, &run).await?;

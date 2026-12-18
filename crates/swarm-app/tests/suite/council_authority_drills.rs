@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use swarm_core::controls::Actor;
 
 use swarm_app::{
     AppService, HubMcpTarget, LaunchRunRequest, RegisterRepoRequest, ResolveDecisionRequest,
@@ -165,20 +166,26 @@ async fn council_escalation_new_choices_are_owner_only_and_read_side_notices_agr
         .await?,
     );
     let reg = service
-        .register_repo(RegisterRepoRequest {
-            path: repo.to_string_lossy().into_owned(),
-            name: None,
-        })
+        .register_repo(
+            RegisterRepoRequest {
+                path: repo.to_string_lossy().into_owned(),
+                name: None,
+            },
+            Actor::Owner,
+        )
         .await?;
     let launched = service
-        .launch_run(LaunchRunRequest {
-            repo_id: reg.id,
-            title: "council-seam2".to_owned(),
-            goal: "test council escalation".to_owned(),
-            rigour: Rigour::Standard,
-            max_cost_usd: None,
-            opt_in_flags: std::collections::BTreeSet::new(),
-        })
+        .launch_run(
+            LaunchRunRequest {
+                repo_id: reg.id,
+                title: "council-seam2".to_owned(),
+                goal: "test council escalation".to_owned(),
+                rigour: Rigour::Standard,
+                max_cost_usd: None,
+                opt_in_flags: std::collections::BTreeSet::new(),
+            },
+            Actor::Owner,
+        )
         .await?;
     assert!(launched.cost_ceiling_note.is_some());
     let run = launched.run_id;
@@ -206,7 +213,7 @@ async fn council_escalation_new_choices_are_owner_only_and_read_side_notices_agr
         (false, Some("Cancel Run")),
     ] {
         let err = mcp
-            .resolve_decision_as_agent(
+            .resolve_decision(
                 &run,
                 &card.id,
                 ResolveDecisionRequest {
@@ -214,6 +221,7 @@ async fn council_escalation_new_choices_are_owner_only_and_read_side_notices_agr
                     choice: choice.map(str::to_owned),
                     ..ResolveDecisionRequest::default()
                 },
+                Actor::Agent,
             )
             .await
             .err()
@@ -229,6 +237,7 @@ async fn council_escalation_new_choices_are_owner_only_and_read_side_notices_agr
                 choice: Some("Grant One More Fix Round".to_owned()),
                 ..ResolveDecisionRequest::default()
             },
+            Actor::Owner,
         )
         .await?;
     wait_state(&service, &run, RunState::Completed).await?;
@@ -329,20 +338,26 @@ async fn incomplete_coverage_escalation_refuses_agent_and_accepts_owner_drop_jud
         .await?,
     );
     let reg = service
-        .register_repo(RegisterRepoRequest {
-            path: repo.to_string_lossy().into_owned(),
-            name: None,
-        })
+        .register_repo(
+            RegisterRepoRequest {
+                path: repo.to_string_lossy().into_owned(),
+                name: None,
+            },
+            Actor::Owner,
+        )
         .await?;
     let run = service
-        .launch_run(LaunchRunRequest {
-            repo_id: reg.id,
-            title: "incomplete-seam2".to_owned(),
-            goal: "test incomplete coverage".to_owned(),
-            rigour: Rigour::Standard,
-            max_cost_usd: None,
-            opt_in_flags: std::collections::BTreeSet::new(),
-        })
+        .launch_run(
+            LaunchRunRequest {
+                repo_id: reg.id,
+                title: "incomplete-seam2".to_owned(),
+                goal: "test incomplete coverage".to_owned(),
+                rigour: Rigour::Standard,
+                max_cost_usd: None,
+                opt_in_flags: std::collections::BTreeSet::new(),
+            },
+            Actor::Owner,
+        )
         .await?
         .run_id;
     wait_state(&service, &run, RunState::Paused).await?;
@@ -367,7 +382,7 @@ async fn incomplete_coverage_escalation_refuses_agent_and_accepts_owner_drop_jud
         (false, Some("Cancel Run")),
     ] {
         let err = mcp
-            .resolve_decision_as_agent(
+            .resolve_decision(
                 &run,
                 &card.id,
                 ResolveDecisionRequest {
@@ -375,6 +390,7 @@ async fn incomplete_coverage_escalation_refuses_agent_and_accepts_owner_drop_jud
                     choice: choice.map(str::to_owned),
                     ..ResolveDecisionRequest::default()
                 },
+                Actor::Agent,
             )
             .await
             .err()
@@ -391,6 +407,7 @@ async fn incomplete_coverage_escalation_refuses_agent_and_accepts_owner_drop_jud
                 drop_judge: Some(MemberName::parse("judge-1-1")?),
                 ..ResolveDecisionRequest::default()
             },
+            Actor::Owner,
         )
         .await?;
     wait_state(&service, &run, RunState::Completed).await?;

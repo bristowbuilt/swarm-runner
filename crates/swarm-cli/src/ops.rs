@@ -9,7 +9,7 @@ use swarm_app::{
     AppError, GcRequest, HubMcpTarget, LaunchRunRequest, PrLandRequest, ReassignModelRequest,
     RegisterRepoRequest, ResolveDecisionRequest, StartBabysitterRequest, SteerRequest,
 };
-use swarm_core::controls::{ModelReassignmentInput, ModelTarget};
+use swarm_core::controls::{Actor, ModelReassignmentInput, ModelTarget};
 use swarm_core::ids::{DecisionCardId, MemberName, RepoId, RunId, TicketId};
 use swarm_core::scheduler::RunState;
 
@@ -45,7 +45,7 @@ pub(crate) async fn resolve_repo(t: &HubMcpTarget, raw: &str) -> Result<RepoId, 
         path: path.to_string_lossy().into_owned(),
         name: None,
     };
-    Ok(t.register_repo(req).await?.id)
+    Ok(t.register_repo(req, Actor::Owner).await?.id)
 }
 
 pub(crate) async fn launch_request(
@@ -101,7 +101,9 @@ pub(crate) async fn execute(
 ) -> Result<Option<Value>, AppError> {
     match command {
         Command::Run(a) => {
-            let launched = t.launch_run(launch_request(t, a).await?).await?;
+            let launched = t
+                .launch_run(launch_request(t, a).await?, Actor::Owner)
+                .await?;
             if !(a.wait || in_process) {
                 return out(launched);
             }
@@ -122,18 +124,18 @@ pub(crate) async fn execute(
         }
         Command::Rerun { run: id, step } => {
             let run_id = run(id)?;
-            let done = t.rerun_step(&run_id, step, None).await?;
+            let done = t.rerun_step(&run_id, step, Actor::Owner).await?;
             settle(t, &run_id, done, in_process).await
         }
         Command::Reassign(a) => reassign(t, a).await,
-        Command::Pause { run: id } => out(t.pause_run(&run(id)?).await?),
+        Command::Pause { run: id } => out(t.pause_run(&run(id)?, Actor::Owner).await?),
         Command::Resume { run: id } => {
             let run_id = run(id)?;
-            let done = t.resume_run(&run_id).await?;
+            let done = t.resume_run(&run_id, Actor::Owner).await?;
             settle(t, &run_id, done, in_process).await
         }
-        Command::Cancel { run: id } => out(t.cancel_run(&run(id)?).await?),
-        Command::Apply { run: id } => out(t.apply_run(&run(id)?).await?),
+        Command::Cancel { run: id } => out(t.cancel_run(&run(id)?, Actor::Owner).await?),
+        Command::Apply { run: id } => out(t.apply_run(&run(id)?, Actor::Owner).await?),
         Command::Steer {
             run: id,
             channel,
@@ -143,16 +145,20 @@ pub(crate) async fn execute(
                 channel: channel.clone(),
                 message: message.clone(),
             };
-            out(t.steer_run(&run(id)?, req).await?)
+            out(t.steer_run(&run(id)?, req, Actor::Owner).await?)
         }
         Command::Ticket(TicketCommand::Retry { run: id, ticket }) => {
             let run_id = run(id)?;
-            let done = t.retry_ticket(&run_id, &TicketId::parse(ticket)?).await?;
+            let done = t
+                .retry_ticket(&run_id, &TicketId::parse(ticket)?, Actor::Owner)
+                .await?;
             settle(t, &run_id, done, in_process).await
         }
         Command::Ticket(TicketCommand::Cancel { run: id, ticket }) => {
             let run_id = run(id)?;
-            let done = t.cancel_ticket(&run_id, &TicketId::parse(ticket)?).await?;
+            let done = t
+                .cancel_ticket(&run_id, &TicketId::parse(ticket)?, Actor::Owner)
+                .await?;
             settle(t, &run_id, done, in_process).await
         }
         Command::Decisions(cmd) => decisions(t, cmd, in_process).await,
@@ -166,7 +172,7 @@ pub(crate) async fn execute(
                 older_than_days: *older_than_days,
                 dry_run: !prune,
             };
-            out(t.gc(req).await?)
+            out(t.gc(req, Actor::Owner).await?)
         }
         Command::Doctor { repo, baseline } => {
             let repo_id = match repo {
@@ -177,7 +183,7 @@ pub(crate) async fn execute(
         }
         Command::PrLand { run: id, draft } => {
             let req = PrLandRequest { draft: *draft };
-            out(t.land_pr(&run(id)?, req).await?)
+            out(t.land_pr(&run(id)?, req, Actor::Owner).await?)
         }
         Command::PrBabysit(cmd) => babysit(t, cmd).await,
         Command::Hub { .. }
@@ -252,7 +258,9 @@ async fn decisions(
                 drop_judge,
             };
             let (run_id, card) = (run(id)?, DecisionCardId::parse(card)?);
-            let done = t.resolve_decision(&run_id, &card, req).await?;
+            let done = t
+                .resolve_decision(&run_id, &card, req, Actor::Owner)
+                .await?;
             settle(t, &run_id, done, in_process).await
         }
         DecisionsCommand::Reject {
@@ -266,7 +274,9 @@ async fn decisions(
                 ..ResolveDecisionRequest::default()
             };
             let (run_id, card) = (run(id)?, DecisionCardId::parse(card)?);
-            let done = t.resolve_decision(&run_id, &card, req).await?;
+            let done = t
+                .resolve_decision(&run_id, &card, req, Actor::Owner)
+                .await?;
             settle(t, &run_id, done, in_process).await
         }
     }
@@ -291,7 +301,7 @@ async fn reassign(t: &HubMcpTarget, a: &ReassignArgs) -> Result<Option<Value>, A
         reason: a.reason.clone(),
         actor: None,
     };
-    out(t.reassign_model(&run(&a.run)?, req).await?)
+    out(t.reassign_model(&run(&a.run)?, req, Actor::Owner).await?)
 }
 
 async fn babysit(t: &HubMcpTarget, cmd: &BabysitCommand) -> Result<Option<Value>, AppError> {
@@ -311,10 +321,10 @@ async fn babysit(t: &HubMcpTarget, cmd: &BabysitCommand) -> Result<Option<Value>
                 run_id: id.as_deref().map(run).transpose()?,
                 max_fix_rounds: *max_fix_rounds,
             };
-            out(t.start_pr_babysitter(req).await?)
+            out(t.start_pr_babysitter(req, Actor::Owner).await?)
         }
-        BabysitCommand::Step { id } => out(t.step_pr_babysitter(id).await?),
-        BabysitCommand::Stop { id } => out(t.stop_pr_babysitter(id).await?),
-        BabysitCommand::Restart { id } => out(t.restart_pr_babysitter(id).await?),
+        BabysitCommand::Step { id } => out(t.step_pr_babysitter(id, Actor::Owner).await?),
+        BabysitCommand::Stop { id } => out(t.stop_pr_babysitter(id, Actor::Owner).await?),
+        BabysitCommand::Restart { id } => out(t.restart_pr_babysitter(id, Actor::Owner).await?),
     }
 }

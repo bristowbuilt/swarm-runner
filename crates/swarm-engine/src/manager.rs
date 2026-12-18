@@ -7,8 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use swarm_checks::{BuildJobLimiter, CheckCache, ProjectCheckRegistry, default_max_build_jobs};
-use swarm_core::controls::ModelReassignmentInput;
-use swarm_core::ids::{DecisionCardId, MemberName, RepoId, RunId, TicketId};
+use swarm_core::controls::{Actor, ModelReassignmentInput};
+use swarm_core::ids::{MemberName, RepoId, RunId};
 use swarm_core::scheduler::{RunState, SchedulerEvent};
 use swarm_drivers::DriverExecutor;
 use swarm_git::{
@@ -172,19 +172,10 @@ impl EngineManager {
             .ok_or_else(|| EngineError::NotFound(format!("repo '{repo_id}'")))
     }
 
-    /// Launches a run as the owner.
-    pub async fn launch_run(&self, spec: LaunchSpec) -> Result<RunId, EngineError> {
-        self.launch(spec, None, "owner").await
-    }
-
-    /// Launches a run under `actor` (`"owner"` or `"agent"`). Agents cannot exceed or remove
-    /// the owner's configured `max_cost_usd` ceiling.
-    pub async fn launch_run_as_actor(
-        &self,
-        spec: LaunchSpec,
-        actor: &str,
-    ) -> Result<RunId, EngineError> {
-        self.launch(spec, None, actor).await
+    /// Launches a run under `actor`. Agents cannot exceed or remove the owner's configured
+    /// `max_cost_usd` ceiling.
+    pub async fn launch_run(&self, spec: LaunchSpec, actor: Actor) -> Result<RunId, EngineError> {
+        self.launch(spec, None, actor.external()).await
     }
 
     /// Launches a run with the audited local-CLI waiver for owner-decision-only gates. Only
@@ -199,21 +190,21 @@ impl EngineManager {
                 "a CLI override needs a reason".to_owned(),
             ));
         }
-        self.launch(spec, Some(reason), "owner").await
+        self.launch(spec, Some(reason), Actor::Owner).await
     }
 
     async fn launch(
         &self,
         spec: LaunchSpec,
         cli_override_reason: Option<String>,
-        actor: &str,
+        actor: Actor,
     ) -> Result<RunId, EngineError> {
         self.reap().await;
         let req = LaunchRequest {
             repo: self.repo(&spec.repo_id).await?,
             spec,
             cli_override_reason,
-            actor: actor.to_owned(),
+            actor,
         };
         let runtime = launch::launch(&self.shared, req).await?;
         let run_id = runtime.ctx.run_id.clone();
@@ -244,23 +235,6 @@ impl EngineManager {
         self.live(run_id).await?.submit(event).await
     }
 
-    /// Pauses the run as the owner (directly in its stores when no loop drives it here).
-    pub async fn pause_run(&self, run_id: &RunId) -> Result<(), EngineError> {
-        self.pause_run_as_actor(run_id, "owner").await
-    }
-
-    /// Resumes an owner or agent pause (budget and gate pauses resolve through their decision card).
-    pub async fn resume_run(&self, run_id: &RunId) -> Result<(), EngineError> {
-        self.resume_run_as_actor(run_id, "owner").await
-    }
-
-    /// Cancels the run as the owner; in-flight turns are interrupted. A stored run that is not
-    /// live (say its driver is missing after a restart) is cancelled directly in `run.db` and
-    /// `hub.db`.
-    pub async fn cancel_run(&self, run_id: &RunId) -> Result<(), EngineError> {
-        self.cancel_run_as_actor(run_id, "owner").await
-    }
-
     /// `event` to the live run loop, else applied to the stored snapshot (`run.db` first).
     pub(crate) async fn advance(
         &self,
@@ -271,39 +245,6 @@ impl EngineManager {
             return ctx.submit(event).await;
         }
         self.advance_stored(run_id, event).await
-    }
-
-    pub async fn retry_ticket(&self, run_id: &RunId, ticket: &TicketId) -> Result<(), EngineError> {
-        self.retry_ticket_as_actor(run_id, ticket, "owner").await
-    }
-
-    pub async fn cancel_ticket(
-        &self,
-        run_id: &RunId,
-        ticket: &TicketId,
-    ) -> Result<(), EngineError> {
-        self.cancel_ticket_as_actor(run_id, ticket, "owner").await
-    }
-
-    /// Posts an owner message to `channel` (`all` or a member name); members read it at their
-    /// next turn. Blinded judges never see steering.
-    pub async fn steer(
-        &self,
-        run_id: &RunId,
-        channel: &str,
-        message: &str,
-    ) -> Result<(), EngineError> {
-        self.steer_as_actor(run_id, channel, message, "owner").await
-    }
-
-    pub async fn resolve_decision(
-        &self,
-        run_id: &RunId,
-        card_id: &DecisionCardId,
-        resolution: DecisionResolution,
-    ) -> Result<(), EngineError> {
-        self.resolve_decision_as_actor(run_id, card_id, resolution, "owner")
-            .await
     }
 
     /// Lands a completed run's branch on the branch it was launched from, then stamps

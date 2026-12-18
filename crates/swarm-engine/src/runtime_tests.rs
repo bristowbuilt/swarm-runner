@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
+use swarm_core::controls::Actor;
 
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::ids::{CommitSha, MemberName, TicketId};
@@ -159,16 +160,15 @@ async fn lifting_pause_before_parked_task_done_does_not_skip_or_stall() -> Res<(
     )
     .await?;
     let repo_entry = engine.register_repo(&repo, None).await?;
-    let run = engine
-        .launch_run(LaunchSpec {
-            repo_id: repo_entry.id.clone(),
-            title: "park-race".to_owned(),
-            goal: "t1".to_owned(),
-            rigour: Rigour::Fast,
-            max_cost_usd: None,
-            opt_in_flags: BTreeSet::new(),
-        })
-        .await?;
+    let spec = LaunchSpec {
+        repo_id: repo_entry.id.clone(),
+        title: "park-race".to_owned(),
+        goal: "t1".to_owned(),
+        rigour: Rigour::Fast,
+        max_cost_usd: None,
+        opt_in_flags: BTreeSet::new(),
+    };
+    let run = engine.launch_run(spec, Actor::Owner).await?;
 
     if !driver.first_entered.load(Ordering::SeqCst) {
         tokio::time::timeout(WAIT, entered.notified()).await?;
@@ -182,7 +182,7 @@ async fn lifting_pause_before_parked_task_done_does_not_skip_or_stall() -> Res<(
         builder: MemberName::parse("build-missing")?,
         commit_sha: CommitSha::parse("0123456789abcdef0123456789abcdef01234567")?,
     });
-    engine.pause_run(&run).await?;
+    engine.pause_run(&run, Actor::Owner).await?;
 
     let action = SchedulerAction::DispatchBuilder {
         ticket_id: TicketId::parse("t1")?,
@@ -197,7 +197,7 @@ async fn lifting_pause_before_parked_task_done_does_not_skip_or_stall() -> Res<(
     );
 
     // Lift the pause BEFORE task 1 exits and sends `Msg::Done`.
-    engine.resume_run(&run).await?;
+    engine.resume_run(&run, Actor::Owner).await?;
 
     // Now let task 1 finish and deliver its stale `Msg::Done`.
     release.notify_waiters();

@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use swarm_core::controls::Actor::Owner;
 
 use swarm_app::{
     AppQueryResult, AppService, LaunchRunRequest, PrLandRequest, RegisterRepoRequest,
@@ -187,21 +188,23 @@ printf '{{"type":"result","subtype":"error_during_execution","is_error":true,"re
     let service = live_service(&home, &agent).await?;
 
     let reg = service
-        .register_repo(RegisterRepoRequest {
-            path: repo.to_string_lossy().into_owned(),
-            name: None,
-        })
+        .register_repo(
+            RegisterRepoRequest {
+                path: repo.to_string_lossy().into_owned(),
+                name: None,
+            },
+            Owner,
+        )
         .await?;
-    let launched = service
-        .launch_run(LaunchRunRequest {
-            repo_id: reg.id,
-            title: "quota-quote".to_owned(),
-            goal: "hit quota after text".to_owned(),
-            rigour: Rigour::Fast,
-            max_cost_usd: None,
-            opt_in_flags: BTreeSet::new(),
-        })
-        .await?;
+    let launch_req = LaunchRunRequest {
+        repo_id: reg.id,
+        title: "quota-quote".to_owned(),
+        goal: "hit quota after text".to_owned(),
+        rigour: Rigour::Fast,
+        max_cost_usd: None,
+        opt_in_flags: BTreeSet::new(),
+    };
+    let launched = service.launch_run(launch_req, Owner).await?;
     wait_state(&service, &launched.run_id, RunState::Paused).await?;
 
     let snap = service.run_snapshot(&launched.run_id).await?;
@@ -310,10 +313,13 @@ async fn pr_summary_and_steps_show_complete_council_coverage_and_excluded_genera
     let github = Arc::new(MockGithubClient::new());
     let service = mock_service(&home, mock, Arc::clone(&github)).await?;
     let reg = service
-        .register_repo(RegisterRepoRequest {
-            path: repo.to_string_lossy().into_owned(),
-            name: None,
-        })
+        .register_repo(
+            RegisterRepoRequest {
+                path: repo.to_string_lossy().into_owned(),
+                name: None,
+            },
+            Owner,
+        )
         .await?;
     service
         .update_repo(
@@ -322,17 +328,21 @@ async fn pr_summary_and_steps_show_complete_council_coverage_and_excluded_genera
                 default_base_branch: None,
                 github_enabled: Some(true),
             },
+            Owner,
         )
         .await?;
     let launched = service
-        .launch_run(LaunchRunRequest {
-            repo_id: reg.id,
-            title: "pr-cov-complete".to_owned(),
-            goal: "complete coverage PR summary".to_owned(),
-            rigour: Rigour::Standard,
-            max_cost_usd: None,
-            opt_in_flags: BTreeSet::new(),
-        })
+        .launch_run(
+            LaunchRunRequest {
+                repo_id: reg.id,
+                title: "pr-cov-complete".to_owned(),
+                goal: "complete coverage PR summary".to_owned(),
+                rigour: Rigour::Standard,
+                max_cost_usd: None,
+                opt_in_flags: BTreeSet::new(),
+            },
+            Owner,
+        )
         .await?;
     assert_eq!(
         service
@@ -360,7 +370,7 @@ async fn pr_summary_and_steps_show_complete_council_coverage_and_excluded_genera
     }
 
     let pr = service
-        .land_pr(&launched.run_id, PrLandRequest { draft: false })
+        .land_pr(&launched.run_id, PrLandRequest { draft: false }, Owner)
         .await?;
     let (_, body) = github.pr_text(pr.number).ok_or("PR body missing")?;
     assert!(body.contains("### Blind council"), "{body}");
@@ -425,30 +435,28 @@ async fn pr_summary_flags_incomplete_council_coverage_and_unreviewed_files() -> 
     let github = Arc::new(MockGithubClient::new());
     let service = mock_service(&home, mock, Arc::clone(&github)).await?;
     let reg = service
-        .register_repo(RegisterRepoRequest {
-            path: repo.to_string_lossy().into_owned(),
-            name: None,
-        })
-        .await?;
-    service
-        .update_repo(
-            &reg.id,
-            UpdateRepoRequest {
-                default_base_branch: None,
-                github_enabled: Some(true),
+        .register_repo(
+            RegisterRepoRequest {
+                path: repo.to_string_lossy().into_owned(),
+                name: None,
             },
+            Owner,
         )
         .await?;
-    let launched = service
-        .launch_run(LaunchRunRequest {
-            repo_id: reg.id,
-            title: "pr-cov-incomplete".to_owned(),
-            goal: "incomplete coverage PR summary".to_owned(),
-            rigour: Rigour::Standard,
-            max_cost_usd: None,
-            opt_in_flags: BTreeSet::new(),
-        })
-        .await?;
+    let update_req = UpdateRepoRequest {
+        default_base_branch: None,
+        github_enabled: Some(true),
+    };
+    service.update_repo(&reg.id, update_req, Owner).await?;
+    let launch_req = LaunchRunRequest {
+        repo_id: reg.id,
+        title: "pr-cov-incomplete".to_owned(),
+        goal: "incomplete coverage PR summary".to_owned(),
+        rigour: Rigour::Standard,
+        max_cost_usd: None,
+        opt_in_flags: BTreeSet::new(),
+    };
+    let launched = service.launch_run(launch_req, Owner).await?;
     wait_state(&service, &launched.run_id, RunState::Paused).await?;
 
     let snap = service.run_snapshot(&launched.run_id).await?;
@@ -460,17 +468,14 @@ async fn pr_summary_flags_incomplete_council_coverage_and_unreviewed_files() -> 
         .ok_or("expected CouncilEscalation card")?;
     assert!(card.body.contains("src/b.rs"), "{}", card.body);
 
+    let waive_req = ResolveDecisionRequest {
+        approved: true,
+        choice: Some("Waive Blind Council".to_owned()),
+        note: Some("owner accepts partial review for drill".to_owned()),
+        ..ResolveDecisionRequest::default()
+    };
     service
-        .resolve_decision(
-            &launched.run_id,
-            &card.id,
-            ResolveDecisionRequest {
-                approved: true,
-                choice: Some("Waive Blind Council".to_owned()),
-                note: Some("owner accepts partial review for drill".to_owned()),
-                ..ResolveDecisionRequest::default()
-            },
-        )
+        .resolve_decision(&launched.run_id, &card.id, waive_req, Owner)
         .await?;
     assert_eq!(
         service
@@ -481,7 +486,7 @@ async fn pr_summary_flags_incomplete_council_coverage_and_unreviewed_files() -> 
     );
 
     let pr = service
-        .land_pr(&launched.run_id, PrLandRequest { draft: false })
+        .land_pr(&launched.run_id, PrLandRequest { draft: false }, Owner)
         .await?;
     let (_, body) = github.pr_text(pr.number).ok_or("PR body missing")?;
     assert!(body.contains("Incomplete Blind Council Review"), "{body}");

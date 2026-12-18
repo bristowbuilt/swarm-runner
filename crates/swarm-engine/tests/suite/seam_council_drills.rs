@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use swarm_checks::ProjectCheckRegistry;
-use swarm_core::controls::{ModelReassignmentInput, ModelTarget};
+use swarm_core::controls::{Actor, ModelReassignmentInput, ModelTarget};
 use swarm_core::council::CouncilStatus;
 use swarm_core::gates::DecisionKind;
 use swarm_core::ids::MemberName;
@@ -118,13 +118,16 @@ async fn coverage_meets_proceed_without_judge_and_reassign_rerun() -> Res<()> {
     let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "seam-5",
-            "write two files",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "seam-5",
+                "write two files",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     let env_card = wait_env_card(&h, &run).await?;
     assert!(env_card.title.contains("@judge-1-2"), "{}", env_card.title);
@@ -142,6 +145,7 @@ async fn coverage_meets_proceed_without_judge_and_reassign_rerun() -> Res<()> {
                 note: Some("gemini out of quota".to_owned()),
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     let paused = h
@@ -226,13 +230,16 @@ async fn coverage_meets_proceed_without_judge_and_reassign_rerun() -> Res<()> {
     let hb = Harness::with_handler(true, ProjectCheckRegistry::new(), handler_b, |_| {}).await?;
     let run_b = hb
         .engine
-        .launch_run(spec(
-            &hb.repo_entry.id,
-            "seam-5b",
-            "write two files",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &hb.repo_entry.id,
+                "seam-5b",
+                "write two files",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     let card_b = wait_env_card(&hb, &run_b).await?;
     // First reassign judge-1-1 while paused so we test reassign + rerun freshness too, then
@@ -247,7 +254,7 @@ async fn coverage_meets_proceed_without_judge_and_reassign_rerun() -> Res<()> {
                 model: "claude-opus".to_owned(),
                 override_family_rule: false,
                 reason: Some("upgrade judge".to_owned()),
-                actor: "owner".to_owned(),
+                actor: Actor::Owner,
             },
         )
         .await?;
@@ -268,6 +275,7 @@ async fn coverage_meets_proceed_without_judge_and_reassign_rerun() -> Res<()> {
                 }),
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     assert_eq!(
@@ -387,13 +395,16 @@ async fn incomplete_coverage_card_reassign_updates_expected_judges_and_completes
 
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "inc-reassign",
-            "write a and b",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "inc-reassign",
+                "write a and b",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(h.engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
     let snap = h.engine.snapshot(&run).await?;
@@ -421,6 +432,7 @@ async fn incomplete_coverage_card_reassign_updates_expected_judges_and_completes
                 }),
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     assert_eq!(

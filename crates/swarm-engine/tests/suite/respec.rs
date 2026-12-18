@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+use swarm_core::controls::Actor;
 
 use swarm_checks::{FormalCheck, ProjectCheckRegistry};
 use swarm_core::scheduler::RunState;
@@ -66,7 +67,10 @@ async fn respec_ticket_resets_the_worktree_and_completes_on_a_new_spec() -> Res<
     let goal = "tickets: t1";
     let run = h
         .engine
-        .launch_run(spec(&h.repo_entry.id, "respec", goal, Rigour::Formal, None))
+        .launch_run(
+            spec(&h.repo_entry.id, "respec", goal, Rigour::Formal, None),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
@@ -150,13 +154,16 @@ async fn respec_from_building_after_real_builder_commit_discards_builder_code() 
         EngineManager::open(engine_options(&home, &cfg), Arc::clone(&mock) as _, checks).await?;
     let repo_entry = engine.register_repo(&repo, None).await?;
     let run = engine
-        .launch_run(spec(
-            &repo_entry.id,
-            "respec-from-building",
-            "tickets: t1",
-            Rigour::Formal,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &repo_entry.id,
+                "respec-from-building",
+                "tickets: t1",
+                Rigour::Formal,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Completed);
 
@@ -216,13 +223,16 @@ async fn respec_ticket_while_builder_is_mid_turn_is_rejected_before_mutating_sta
         EngineManager::open(engine_options(&home, &cfg), Arc::clone(&mock) as _, checks).await?;
     let repo_entry = engine.register_repo(&repo, None).await?;
     let run = engine
-        .launch_run(spec(
-            &repo_entry.id,
-            "busy-respec",
-            "tickets: t1 t2",
-            Rigour::Formal,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &repo_entry.id,
+                "busy-respec",
+                "tickets: t1 t2",
+                Rigour::Formal,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
     release_t2.store(true, Ordering::SeqCst);

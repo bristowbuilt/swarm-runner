@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use swarm_core::controls::Actor;
 
 use swarm_app::{
     AppQueryResult, AppService, LaunchRunRequest, PrLandRequest, RegisterRepoRequest,
@@ -103,10 +104,13 @@ async fn doctor_baseline_on_dirty_checkout_checks_committed_head_and_never_poiso
     )
     .await?;
     let entry = service
-        .register_repo(RegisterRepoRequest {
-            path: repo.to_string_lossy().into_owned(),
-            name: None,
-        })
+        .register_repo(
+            RegisterRepoRequest {
+                path: repo.to_string_lossy().into_owned(),
+                name: None,
+            },
+            Actor::Owner,
+        )
         .await?;
     let AppQueryResult::Doctor(doc) = service
         .query(AppQuery::Doctor {
@@ -123,14 +127,17 @@ async fn doctor_baseline_on_dirty_checkout_checks_committed_head_and_never_poiso
         "doctor --baseline must check committed HEAD, not the dirty working tree: {base:?}"
     );
     let run = service
-        .launch_run(LaunchRunRequest {
-            repo_id: entry.id,
-            title: "dirty-doctor".to_owned(),
-            goal: "build t1".to_owned(),
-            rigour: Rigour::Tweak,
-            max_cost_usd: None,
-            opt_in_flags: BTreeSet::new(),
-        })
+        .launch_run(
+            LaunchRunRequest {
+                repo_id: entry.id,
+                title: "dirty-doctor".to_owned(),
+                goal: "build t1".to_owned(),
+                rigour: Rigour::Tweak,
+                max_cost_usd: None,
+                opt_in_flags: BTreeSet::new(),
+            },
+            Actor::Owner,
+        )
         .await?
         .run_id;
     let start = Instant::now();
@@ -207,10 +214,13 @@ async fn open_with_github(
     )
     .await?;
     let entry = service
-        .register_repo(RegisterRepoRequest {
-            path: repo.to_string_lossy().into_owned(),
-            name: None,
-        })
+        .register_repo(
+            RegisterRepoRequest {
+                path: repo.to_string_lossy().into_owned(),
+                name: None,
+            },
+            Actor::Owner,
+        )
         .await?;
     Ok((repo, custom_bin, mock, github, service, entry.id))
 }
@@ -221,14 +231,17 @@ async fn manual_land_pr_refuses_moved_run_branch_tip() -> Res<()> {
     let tmp = tempfile::tempdir()?;
     let (_, _, _, _, service, repo_id) = open_with_github(tmp.path()).await?;
     let run = service
-        .launch_run(LaunchRunRequest {
-            repo_id: repo_id.clone(),
-            title: "land-head".to_owned(),
-            goal: "build t1".to_owned(),
-            rigour: Rigour::Tweak,
-            max_cost_usd: None,
-            opt_in_flags: BTreeSet::new(),
-        })
+        .launch_run(
+            LaunchRunRequest {
+                repo_id: repo_id.clone(),
+                title: "land-head".to_owned(),
+                goal: "build t1".to_owned(),
+                rigour: Rigour::Tweak,
+                max_cost_usd: None,
+                opt_in_flags: BTreeSet::new(),
+            },
+            Actor::Owner,
+        )
         .await?
         .run_id;
     assert_eq!(
@@ -242,6 +255,7 @@ async fn manual_land_pr_refuses_moved_run_branch_tip() -> Res<()> {
                 github_enabled: Some(true),
                 default_base_branch: None,
             },
+            Actor::Owner,
         )
         .await?;
     let run_wt = std::path::PathBuf::from(service.engine().get_run(&run).await?.run_root_path);
@@ -249,7 +263,7 @@ async fn manual_land_pr_refuses_moved_run_branch_tip() -> Res<()> {
     git(&run_wt, &["add", "-A"])?;
     git(&run_wt, &["commit", "-q", "-m", "unreviewed"])?;
     let err = service
-        .land_pr(&run, PrLandRequest { draft: false })
+        .land_pr(&run, PrLandRequest { draft: false }, Actor::Owner)
         .await
         .err()
         .ok_or("manual land_pr must refuse moved branch tip")?;
@@ -270,6 +284,7 @@ async fn pr_babysit_remediation_turn_receives_declared_env() -> Res<()> {
                 github_enabled: Some(true),
                 default_base_branch: None,
             },
+            Actor::Owner,
         )
         .await?;
     let pr_head = git(&repo, &["rev-parse", "main"])?;
@@ -297,14 +312,17 @@ async fn pr_babysit_remediation_turn_receives_declared_env() -> Res<()> {
         reviews_changes_requested_count: 0,
     });
     let sitter = service
-        .start_pr_babysitter(StartBabysitterRequest {
-            repo_id,
-            pr_number: 99,
-            run_id: None,
-            max_fix_rounds: 1,
-        })
+        .start_pr_babysitter(
+            StartBabysitterRequest {
+                repo_id,
+                pr_number: 99,
+                run_id: None,
+                max_fix_rounds: 1,
+            },
+            Actor::Owner,
+        )
         .await?;
-    service.step_pr_babysitter(&sitter.id).await?;
+    service.step_pr_babysitter(&sitter.id, Actor::Owner).await?;
     let repair_req = mock
         .requests()
         .into_iter()

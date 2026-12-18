@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use swarm_core::controls::Actor;
 
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::gates::DecisionKind;
@@ -176,12 +177,15 @@ async fn unshown_file_claims_are_ignored_noted_and_remaining_batches_still_run()
     // 1) Fast run exercises DiffReview with unshown claim + fault + resume.
     let run_fast = h
         .engine
-        .launch_run(spec(&h.repo_entry.id, "un-diff", "mb", Rigour::Fast, None))
+        .launch_run(
+            spec(&h.repo_entry.id, "un-diff", "mb", Rigour::Fast, None),
+            Actor::Owner,
+        )
         .await?;
     let diff_card = wait_env_card(&h, &run_fast).await?;
     assert_eq!(diff_card.kind, DecisionKind::EnvironmentFault);
     h.engine
-        .resolve_decision(&run_fast, &diff_card.id, approve_retry())
+        .resolve_decision(&run_fast, &diff_card.id, approve_retry(), Actor::Owner)
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&run_fast, WAIT).await?,
@@ -220,18 +224,15 @@ async fn unshown_file_claims_are_ignored_noted_and_remaining_batches_still_run()
     // 2) Standard run exercises BlindJudge with unshown claim + fault + resume.
     let run_std = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "un-judge",
-            "mb",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(&h.repo_entry.id, "un-judge", "mb", Rigour::Standard, None),
+            Actor::Owner,
+        )
         .await?;
     let judge_card = wait_env_card(&h, &run_std).await?;
     assert_eq!(judge_card.kind, DecisionKind::EnvironmentFault);
     h.engine
-        .resolve_decision(&run_std, &judge_card.id, approve_retry())
+        .resolve_decision(&run_std, &judge_card.id, approve_retry(), Actor::Owner)
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&run_std, WAIT).await?,
@@ -387,7 +388,10 @@ async fn run_restart_scenario(rigour: Rigour, lens: VerifierLens, label: &str) -
     .await?;
     let repo_entry = engine.register_repo(&repo, None).await?;
     let run = engine
-        .launch_run(spec(&repo_entry.id, label, "mb", rigour, None))
+        .launch_run(
+            spec(&repo_entry.id, label, "mb", rigour, None),
+            Actor::Owner,
+        )
         .await?;
     let card = loop {
         if let Some(c) = engine
@@ -405,7 +409,7 @@ async fn run_restart_scenario(rigour: Rigour, lens: VerifierLens, label: &str) -
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
     engine
-        .resolve_decision(&run, &card.id, approve_retry())
+        .resolve_decision(&run, &card.id, approve_retry(), Actor::Owner)
         .await?;
     if !driver.was_parked.load(Ordering::SeqCst) {
         tokio::time::timeout(WAIT, parked.notified()).await?;

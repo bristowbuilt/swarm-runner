@@ -11,6 +11,47 @@ use crate::ids::{DecisionCardId, MemberName, TreeOid};
 use crate::ports::DriverKind;
 use crate::types::{ModelFamily, RoleId};
 
+/// Who initiated a run or hub control.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Actor {
+    /// Human owner (Hub UI or local CLI).
+    #[default]
+    Owner,
+    /// External agent (`hub-mcp` or HTTP `X-Swarm-Actor: agent`).
+    Agent,
+    /// Engine-internal `@coordinator` applying its own in-run exception decision.
+    /// Never constructed from external HTTP/MCP inputs.
+    InRunCoordinator,
+}
+
+impl Actor {
+    pub const fn is_owner(self) -> bool {
+        matches!(self, Self::Owner)
+    }
+
+    pub const fn is_in_run_coordinator(self) -> bool {
+        matches!(self, Self::InRunCoordinator)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Agent => "agent",
+            Self::InRunCoordinator => "coordinator",
+        }
+    }
+
+    /// Clamps any external caller actor so `InRunCoordinator` can never be supplied from outside.
+    #[must_use]
+    pub const fn external(self) -> Self {
+        match self {
+            Self::Owner => Self::Owner,
+            Self::Agent | Self::InRunCoordinator => Self::Agent,
+        }
+    }
+}
+
 /// Target of a runtime model reassignment: a whole role or one named member (e.g. `judge-1-1`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "name", rename_all = "snake_case")]
@@ -60,8 +101,8 @@ pub struct ModelReassignment {
     /// judge briefs and reports state it.
     #[serde(default)]
     pub family_rule_override: Option<String>,
-    /// Who intervened (`"owner"` or `"agent"`).
-    pub actor: String,
+    /// Who intervened (`Owner` or `Agent`).
+    pub actor: Actor,
     #[serde(default)]
     pub reason: Option<String>,
     pub created_at_utc: String,

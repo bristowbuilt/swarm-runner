@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use swarm_core::controls::Actor;
 
 use serde_json::{Value, json};
 use swarm_app::{
@@ -185,10 +186,13 @@ async fn hub_target_refuses_every_owner_action_and_inherited_baseline_reaches_st
         .await?,
     );
     let repo_entry = service
-        .register_repo(RegisterRepoRequest {
-            path: repo.to_string_lossy().into_owned(),
-            name: None,
-        })
+        .register_repo(
+            RegisterRepoRequest {
+                path: repo.to_string_lossy().into_owned(),
+                name: None,
+            },
+            Actor::Owner,
+        )
         .await?;
     service
         .update_repo(
@@ -197,17 +201,21 @@ async fn hub_target_refuses_every_owner_action_and_inherited_baseline_reaches_st
                 github_enabled: Some(true),
                 default_base_branch: None,
             },
+            Actor::Owner,
         )
         .await?;
     let run = service
-        .launch_run(LaunchRunRequest {
-            repo_id: repo_entry.id,
-            title: "seam-10".to_owned(),
-            goal: "add feat".to_owned(),
-            rigour: Rigour::Standard,
-            max_cost_usd: None,
-            opt_in_flags: BTreeSet::new(),
-        })
+        .launch_run(
+            LaunchRunRequest {
+                repo_id: repo_entry.id,
+                title: "seam-10".to_owned(),
+                goal: "add feat".to_owned(),
+                rigour: Rigour::Standard,
+                max_cost_usd: None,
+                opt_in_flags: BTreeSet::new(),
+            },
+            Actor::Owner,
+        )
         .await?
         .run_id;
 
@@ -303,7 +311,7 @@ async fn hub_target_refuses_every_owner_action_and_inherited_baseline_reaches_st
     .ok_or("mcp reassign_model must reject unknown override_family_rule")?;
     assert!(err.contains("override_family_rule"), "{err}");
     let err = target
-        .reassign_model_as_agent(
+        .reassign_model(
             &run,
             ReassignModelRequest {
                 target: ModelTarget::Role(RoleId::Verifier),
@@ -314,6 +322,7 @@ async fn hub_target_refuses_every_owner_action_and_inherited_baseline_reaches_st
                 reason: None,
                 actor: None,
             },
+            Actor::Agent,
         )
         .await
         .err()
@@ -330,6 +339,7 @@ async fn hub_target_refuses_every_owner_action_and_inherited_baseline_reaches_st
                 choice: Some(BASELINE_PROCEED_CHOICE.to_owned()),
                 ..ResolveDecisionRequest::default()
             },
+            Actor::Owner,
         )
         .await?;
     wait_state(&service, &run, RunState::Completed).await?;
@@ -367,7 +377,7 @@ async fn hub_target_refuses_every_owner_action_and_inherited_baseline_reaches_st
     );
 
     let pr = service
-        .land_pr(&run, PrLandRequest { draft: false })
+        .land_pr(&run, PrLandRequest { draft: false }, Actor::Owner)
         .await?;
     let (_, body) = github.pr_text(pr.number).ok_or("missing PR body")?;
     assert!(

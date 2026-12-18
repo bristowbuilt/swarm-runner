@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use swarm_core::controls::Actor;
 
 use serde_json::{Value, json};
 use swarm_app::{
@@ -153,19 +154,22 @@ impl LiveDrill {
         let path = self.repo.to_string_lossy().into_owned();
         let repo_id = self
             .service
-            .register_repo(RegisterRepoRequest { path, name: None })
+            .register_repo(RegisterRepoRequest { path, name: None }, Actor::Owner)
             .await?
             .id;
         Ok(self
             .service
-            .launch_run(LaunchRunRequest {
-                repo_id,
-                title: "ctrl".to_owned(),
-                goal: "build t1".to_owned(),
-                rigour,
-                max_cost_usd: None,
-                opt_in_flags: BTreeSet::new(),
-            })
+            .launch_run(
+                LaunchRunRequest {
+                    repo_id,
+                    title: "ctrl".to_owned(),
+                    goal: "build t1".to_owned(),
+                    rigour,
+                    max_cost_usd: None,
+                    opt_in_flags: BTreeSet::new(),
+                },
+                Actor::Owner,
+            )
             .await?
             .run_id)
     }
@@ -270,6 +274,7 @@ async fn mcp_agent_is_refused_on_open_env_card_and_allowed_when_no_owner_card_is
                 note: Some("missing on host".to_owned()),
                 ..ResolveDecisionRequest::default()
             },
+            Actor::Owner,
         )
         .await?;
     let done = env_drill

@@ -4,6 +4,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use swarm_core::controls::Actor;
 
 use swarm_checks::{FormalCheck, ProjectCheckRegistry};
 use swarm_core::council::CouncilStatus;
@@ -87,13 +88,10 @@ async fn plan_gate_revise_triggers_one_bounded_revision_and_injects_planning_gui
     let repo_entry = engine.register_repo(&repo, None).await?;
     let goal = "tickets: mono1\nrevised: slice1 slice2 seam";
     let run = engine
-        .launch_run(spec(
-            &repo_entry.id,
-            "diamond",
-            goal,
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(&repo_entry.id, "diamond", goal, Rigour::Standard, None),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Completed);
 
@@ -241,13 +239,16 @@ async fn formal_runs_plan_gate_locked_spec_pdd_formal_check_and_three_family_cou
     let engine = EngineManager::open(opts, Arc::clone(&mock) as _, checks).await?;
     let repo_entry = engine.register_repo(&repo, None).await?;
     let run = engine
-        .launch_run(spec(
-            &repo_entry.id,
-            "formal-3fam",
-            "tickets: f1 f2",
-            Rigour::Formal,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &repo_entry.id,
+                "formal-3fam",
+                "tickets: f1 f2",
+                Rigour::Formal,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Completed);
 

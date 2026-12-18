@@ -6,6 +6,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
+use swarm_core::controls::Actor::Owner;
 
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::controls::{ModelReassignmentInput, ModelTarget};
@@ -70,6 +71,7 @@ async fn approve(
                 choice: Some("Approve & Re-run".to_owned()),
                 ..DecisionResolution::default()
             },
+            Owner,
         )
         .await?;
     Ok(())
@@ -145,21 +147,19 @@ async fn rerun_passed_judge_replaces_its_verdict_while_keeping_siblings() -> Res
         respond(req, &script)
     };
     let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
-    let run = h
-        .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "rerun-judge",
-            "tickets: j1",
-            Rigour::Standard,
-            None,
-        ))
-        .await?;
+    let s = spec(
+        &h.repo_entry.id,
+        "rerun-judge",
+        "tickets: j1",
+        Rigour::Standard,
+        None,
+    );
+    let run = h.engine.launch_run(s, Owner).await?;
     // Pause while judge-1-2 is in flight so both judges submit and trace audit parks in `held`
     // (not in flight) with no card open.
     h.wait_until(&run, |_| j2_entered.load(Ordering::SeqCst))
         .await?;
-    h.engine.pause_run(&run).await?;
+    h.engine.pause_run(&run, Owner).await?;
     j2_release.store(true, Ordering::SeqCst);
     h.wait_until(&run, |s| {
         s.state == RunState::Paused
@@ -177,7 +177,7 @@ async fn rerun_passed_judge_replaces_its_verdict_while_keeping_siblings() -> Res
     let step_id = format!("turn-{}", j1_turn.id);
     // Re-run the PASSED judge-1-1 turn with no card open and no trace audit in flight.
     for _ in 0..50 {
-        match h.engine.rerun_step(&run, &step_id, "owner").await {
+        match h.engine.rerun_step(&run, &step_id, Owner).await {
             Ok(()) => break,
             Err(e) if e.to_string().contains("in flight") => {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -185,7 +185,7 @@ async fn rerun_passed_judge_replaces_its_verdict_while_keeping_siblings() -> Res
             Err(e) => return Err(e.into()),
         }
     }
-    h.engine.resume_run(&run).await?;
+    h.engine.resume_run(&run, Owner).await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
         RunState::Completed
@@ -247,21 +247,19 @@ async fn rerun_failed_final_check_with_no_card_open() -> Res<()> {
          fi\n\
          exit 0\n",
     )?;
-    let run = h
-        .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "rerun-final",
-            "tickets: f1",
-            Rigour::Tweak,
-            None,
-        ))
-        .await?;
+    let s = spec(
+        &h.repo_entry.id,
+        "rerun-final",
+        "tickets: f1",
+        Rigour::Tweak,
+        None,
+    );
+    let run = h.engine.launch_run(s, Owner).await?;
     // Pause while the flaky final check is running so its failure parks WakeCoordinatorException
     // in `held` (not in flight) with no decision card open.
     h.wait_until(&run, |_| dir.path().join("in_final").exists())
         .await?;
-    h.engine.pause_run(&run).await?;
+    h.engine.pause_run(&run, Owner).await?;
     std::fs::write(dir.path().join("release_final"), "")?;
     let snap = h
         .wait_until(&run, |s| {
@@ -283,7 +281,7 @@ async fn rerun_failed_final_check_with_no_card_open() -> Res<()> {
     std::fs::write(dir.path().join("fixed"), "")?;
     let step = format!("proof-{failed_id}");
     for _ in 0..50 {
-        match h.engine.rerun_step(&run, &step, "owner").await {
+        match h.engine.rerun_step(&run, &step, Owner).await {
             Ok(()) => break,
             Err(e) if e.to_string().contains("in flight") => {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -291,7 +289,7 @@ async fn rerun_failed_final_check_with_no_card_open() -> Res<()> {
             Err(e) => return Err(e.into()),
         }
     }
-    h.engine.resume_run(&run).await?;
+    h.engine.resume_run(&run, Owner).await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
         RunState::Completed
@@ -330,13 +328,16 @@ async fn reassign_judge_slot_same_family_survives_hub_restart() -> Res<()> {
     let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "reassign-restart",
-            "tickets: r1",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "reassign-restart",
+                "tickets: r1",
+                Rigour::Standard,
+                None,
+            ),
+            Owner,
+        )
         .await?;
     let card = wait_env_card(&h, &run).await?;
     assert!(card.title.contains("@judge-1-2"), "{}", card.title);
@@ -353,7 +354,7 @@ async fn reassign_judge_slot_same_family_survives_hub_restart() -> Res<()> {
                 model: "gemini-2.5-flash".to_owned(),
                 override_family_rule: false,
                 reason: Some("pro out of quota".to_owned()),
-                actor: "owner".to_owned(),
+                actor: Owner,
             },
         )
         .await?;
@@ -406,13 +407,16 @@ async fn duplicate_judge_family_is_refused_then_accepted_with_owner_override_in_
     let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "family-override",
-            "tickets: o1",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "family-override",
+                "tickets: o1",
+                Rigour::Standard,
+                None,
+            ),
+            Owner,
+        )
         .await?;
     let card = wait_env_card(&h, &run).await?;
 
@@ -428,7 +432,7 @@ async fn duplicate_judge_family_is_refused_then_accepted_with_owner_override_in_
                 model: "claude-sonnet".to_owned(),
                 override_family_rule: false,
                 reason: None,
-                actor: "owner".to_owned(),
+                actor: Owner,
             },
         )
         .await
@@ -458,6 +462,7 @@ async fn duplicate_judge_family_is_refused_then_accepted_with_owner_override_in_
                 }),
                 ..DecisionResolution::default()
             },
+            Owner,
         )
         .await?;
     assert_eq!(

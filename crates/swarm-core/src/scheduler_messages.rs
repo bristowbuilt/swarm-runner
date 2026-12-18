@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::baseline::FailureSignature;
-use crate::controls::ModelReassignment;
+use crate::controls::{Actor, ModelReassignment};
 use crate::council::{AuditVerdict, CouncilPlan, JudgeFindingInput, ReviewCoverage};
 use crate::gates::{DecisionStatus, ProofKind, ProofRecord};
 use crate::ids::{CommitSha, DecisionCardId, MemberName, SpecId, TicketId, TreeOid};
@@ -40,10 +40,6 @@ pub(crate) struct DiffSignoffPayload {
     pub approved: bool,
     pub summary: String,
     pub timestamp_utc: String,
-}
-
-fn default_owner_actor() -> String {
-    "owner".to_owned()
 }
 
 /// One check result inside a batched [`SchedulerEvent::FinalChecksCompleted`].
@@ -229,8 +225,8 @@ pub enum SchedulerEvent {
         reassignment: Option<ModelReassignment>,
         #[serde(default)]
         drop_judge: Option<MemberName>,
-        #[serde(default = "default_owner_actor")]
-        actor: String,
+        #[serde(default)]
+        actor: Actor,
     },
     /// Records the action that re-runs a completed or attempted step (`turn-N` / `proof-N`).
     StepRecorded {
@@ -240,7 +236,7 @@ pub enum SchedulerEvent {
     /// Owner or handler explicitly requests re-running a previous step (`proof-N` or `turn-N`).
     StepRerunRequested {
         step_id: String,
-        actor: String,
+        actor: Actor,
         /// Actions currently executing in the run loop, supplied by the engine so the
         /// scheduler enforces the in-flight refusal rule in one place.
         #[serde(default)]
@@ -256,13 +252,13 @@ pub enum SchedulerEvent {
     },
     TicketRetried {
         ticket_id: TicketId,
-        #[serde(default = "default_owner_actor")]
-        actor: String,
+        #[serde(default)]
+        actor: Actor,
     },
     TicketCancelled {
         ticket_id: TicketId,
-        #[serde(default = "default_owner_actor")]
-        actor: String,
+        #[serde(default)]
+        actor: Actor,
     },
     /// `@coordinator` supersedes a defective spec and returns the ticket to `@spec-author`.
     TicketRespecced {
@@ -292,20 +288,20 @@ pub enum SchedulerEvent {
     RunSteered {
         channel: String,
         message: String,
-        #[serde(default = "default_owner_actor")]
-        actor: String,
+        #[serde(default)]
+        actor: Actor,
     },
     OwnerPaused {
-        #[serde(default = "default_owner_actor")]
-        actor: String,
+        #[serde(default)]
+        actor: Actor,
     },
     OwnerResumed {
-        #[serde(default = "default_owner_actor")]
-        actor: String,
+        #[serde(default)]
+        actor: Actor,
     },
     OwnerCancelled {
-        #[serde(default = "default_owner_actor")]
-        actor: String,
+        #[serde(default)]
+        actor: Actor,
     },
 }
 

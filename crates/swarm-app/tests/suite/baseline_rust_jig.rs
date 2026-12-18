@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
+use swarm_core::controls::Actor;
 
 use swarm_app::{
     AppService, LaunchRunRequest, PrLandRequest, RegisterRepoRequest, ResolveDecisionRequest,
@@ -112,6 +113,7 @@ async fn proceed_baseline(service: &AppService, run_id: &RunId) -> Res<DecisionC
                 choice: Some(BASELINE_PROCEED_CHOICE.to_owned()),
                 ..ResolveDecisionRequest::default()
             },
+            Actor::Owner,
         )
         .await?;
     Ok(card)
@@ -210,10 +212,13 @@ async fn real_rust_jig_matches_inherited_and_rejects_clippy_and_second_test_end_
     )
     .await?;
     let reg = service
-        .register_repo(RegisterRepoRequest {
-            path: repo.to_string_lossy().into_owned(),
-            name: None,
-        })
+        .register_repo(
+            RegisterRepoRequest {
+                path: repo.to_string_lossy().into_owned(),
+                name: None,
+            },
+            Actor::Owner,
+        )
         .await?;
     service
         .update_repo(
@@ -222,6 +227,7 @@ async fn real_rust_jig_matches_inherited_and_rejects_clippy_and_second_test_end_
                 default_base_branch: None,
                 github_enabled: Some(true),
             },
+            Actor::Owner,
         )
         .await?;
 
@@ -236,7 +242,10 @@ async fn real_rust_jig_matches_inherited_and_rejects_clippy_and_second_test_end_
 
     // (a) Clean addition -> Inherited, zero fix tickets, PR lists matched failure.
     scenario.store(0, Ordering::SeqCst);
-    let run_a = service.launch_run(launch("case-a")).await?.run_id;
+    let run_a = service
+        .launch_run(launch("case-a"), Actor::Owner)
+        .await?
+        .run_id;
     proceed_baseline(&service, &run_a).await?;
     settle(&service, &run_a, RunState::Completed).await?;
     assert_eq!(exc_count.load(Ordering::SeqCst), 0);
@@ -249,14 +258,17 @@ async fn real_rust_jig_matches_inherited_and_rejects_clippy_and_second_test_end_
         .ok_or("missing final proof a")?;
     assert!(final_a.inherited_from_baseline);
     let pr_a = service
-        .land_pr(&run_a, PrLandRequest { draft: false })
+        .land_pr(&run_a, PrLandRequest { draft: false }, Actor::Owner)
         .await?;
     let (_, body_a) = github.pr_text(pr_a.number).ok_or("missing PR a body")?;
     assert!(body_a.contains("Inherited baseline failures"), "{body_a}");
 
     // (b) Clippy error alongside known test -> New -> fix ticket fixes all -> PR omits section.
     scenario.store(1, Ordering::SeqCst);
-    let run_b = service.launch_run(launch("case-b")).await?.run_id;
+    let run_b = service
+        .launch_run(launch("case-b"), Actor::Owner)
+        .await?
+        .run_id;
     proceed_baseline(&service, &run_b).await?;
     settle(&service, &run_b, RunState::Completed).await?;
     assert_eq!(exc_count.load(Ordering::SeqCst), 1);
@@ -270,14 +282,17 @@ async fn real_rust_jig_matches_inherited_and_rejects_clippy_and_second_test_end_
     assert_eq!(final_b.status, CheckStatus::Passed);
     assert!(!final_b.inherited_from_baseline);
     let pr_b = service
-        .land_pr(&run_b, PrLandRequest { draft: false })
+        .land_pr(&run_b, PrLandRequest { draft: false }, Actor::Owner)
         .await?;
     let (_, body_b) = github.pr_text(pr_b.number).ok_or("missing PR b body")?;
     assert!(!body_b.contains("Inherited baseline failures"), "{body_b}");
 
     // (c) Second failing test -> New -> fix ticket removes it -> Inherited.
     scenario.store(2, Ordering::SeqCst);
-    let run_c = service.launch_run(launch("case-c")).await?.run_id;
+    let run_c = service
+        .launch_run(launch("case-c"), Actor::Owner)
+        .await?
+        .run_id;
     proceed_baseline(&service, &run_c).await?;
     settle(&service, &run_c, RunState::Completed).await?;
     assert_eq!(exc_count.load(Ordering::SeqCst), 2);

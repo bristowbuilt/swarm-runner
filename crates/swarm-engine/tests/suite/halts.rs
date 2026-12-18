@@ -3,6 +3,7 @@
 //! cancelled.
 
 use std::sync::Arc;
+use swarm_core::controls::Actor::{InRunCoordinator, Owner};
 
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::gates::DecisionKind;
@@ -43,10 +44,8 @@ async fn one_engine_per_hub_home_until_shutdown_or_drop() -> Res<()> {
 async fn failed_kickoff_pauses_and_resume_redrives_it() -> Res<()> {
     let h = Harness::new(true, Script::default()).await?;
     let goal = "kickoff: refuse\ntickets: k1";
-    let run = h
-        .engine
-        .launch_run(spec(&h.repo_entry.id, "refuse", goal, Rigour::Fast, None))
-        .await?;
+    let s = spec(&h.repo_entry.id, "refuse", goal, Rigour::Fast, None);
+    let run = h.engine.launch_run(s, Owner).await?;
     assert_eq!(h.engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
     let snap = h.engine.snapshot(&run).await?;
     assert_eq!(snap.pause_reason, Some(PauseReason::EnvironmentFault));
@@ -61,7 +60,7 @@ async fn failed_kickoff_pauses_and_resume_redrives_it() -> Res<()> {
         card.body
     );
     // Distinguishable from an owner pause: bare resume_run is refused until the card is resolved.
-    assert!(h.engine.resume_run(&run).await.is_err());
+    assert!(h.engine.resume_run(&run, Owner).await.is_err());
     let board = h.engine.list_messages(&run, Some("owner"), None).await?;
     assert!(
         board.iter().any(|m| m.body.contains("no valid plan")),
@@ -79,15 +78,12 @@ async fn failed_kickoff_pauses_and_resume_redrives_it() -> Res<()> {
         "plan + one retry"
     );
 
+    let approve = DecisionResolution {
+        approved: true,
+        ..DecisionResolution::default()
+    };
     h.engine
-        .resolve_decision(
-            &run,
-            &card.id,
-            DecisionResolution {
-                approved: true,
-                ..DecisionResolution::default()
-            },
-        )
+        .resolve_decision(&run, &card.id, approve, Owner)
         .await?;
     let snap = h
         .wait_until(&run, |s| {
@@ -102,7 +98,7 @@ async fn failed_kickoff_pauses_and_resume_redrives_it() -> Res<()> {
         "re-driven, paused again with a fresh halt card"
     );
     assert_eq!(snap.pause_reason, Some(PauseReason::EnvironmentFault));
-    h.engine.cancel_run(&run).await?;
+    h.engine.cancel_run(&run, Owner).await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
         RunState::Cancelled
@@ -119,13 +115,16 @@ async fn deleted_spec_escalates_pauses_and_a_dead_run_still_cancels() -> Res<()>
     let h = Harness::new(true, Script::default()).await?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "delspec",
-            "tickets: d1:delspec",
-            Rigour::Formal,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "delspec",
+                "tickets: d1:delspec",
+                Rigour::Formal,
+                None,
+            ),
+            Owner,
+        )
         .await?;
     assert_eq!(h.engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
     let snap = h.engine.snapshot(&run).await?;
@@ -159,12 +158,15 @@ async fn deleted_spec_escalates_pauses_and_a_dead_run_still_cancels() -> Res<()>
     let engine =
         EngineManager::open(opts, Arc::clone(&h.mock) as _, ProjectCheckRegistry::new()).await?;
     // Not live here: the pause lands in the stores, and is a no-op on a paused run.
-    engine.pause_run(&run).await?;
+    engine.pause_run(&run, Owner).await?;
     assert_eq!(engine.get_run(&run).await?.state, RunState::Paused);
-    engine.cancel_run(&run).await?;
+    engine.cancel_run(&run, Owner).await?;
     assert_eq!(engine.get_run(&run).await?.state, RunState::Cancelled);
     assert_eq!(engine.snapshot(&run).await?.state, RunState::Cancelled);
-    assert!(engine.cancel_run(&run).await.is_err(), "already cancelled");
+    assert!(
+        engine.cancel_run(&run, Owner).await.is_err(),
+        "already cancelled"
+    );
     engine.shutdown().await;
     Ok(())
 }
@@ -202,16 +204,14 @@ async fn halt_during_owner_pause_preserves_owner_pause_and_resumes_after_restart
         |_| {},
     )
     .await?;
-    let run = h
-        .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "halt-owner-pause",
-            "kickoff: refuse\ntickets: h1",
-            Rigour::Fast,
-            None,
-        ))
-        .await?;
+    let s = spec(
+        &h.repo_entry.id,
+        "halt-owner-pause",
+        "kickoff: refuse\ntickets: h1",
+        Rigour::Fast,
+        None,
+    );
+    let run = h.engine.launch_run(s, Owner).await?;
     let deadline = std::time::Instant::now() + WAIT;
     while !entered.load(std::sync::atomic::Ordering::SeqCst) {
         assert!(
@@ -221,7 +221,7 @@ async fn halt_during_owner_pause_preserves_owner_pause_and_resumes_after_restart
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     // Owner explicitly pauses the run while kickoff is in flight.
-    h.engine.pause_run(&run).await?;
+    h.engine.pause_run(&run, Owner).await?;
     assert_eq!(
         h.engine.snapshot(&run).await?.pause_reason,
         Some(PauseReason::OwnerRequested)
@@ -248,6 +248,7 @@ async fn halt_during_owner_pause_preserves_owner_pause_and_resumes_after_restart
                 choice: Some("Approve & Resume".to_owned()),
                 ..DecisionResolution::default()
             },
+            Owner,
         )
         .await?;
     let after = h.engine.snapshot(&run).await?;
@@ -263,7 +264,7 @@ async fn halt_during_owner_pause_preserves_owner_pause_and_resumes_after_restart
         reopened.snapshot(&run).await?.pause_reason,
         Some(PauseReason::OwnerRequested)
     );
-    reopened.resume_run(&run).await?;
+    reopened.resume_run(&run, Owner).await?;
     let deadline = std::time::Instant::now() + WAIT;
     loop {
         if reopened.snapshot(&run).await?.pending_card().is_some() {
@@ -275,7 +276,7 @@ async fn halt_during_owner_pause_preserves_owner_pause_and_resumes_after_restart
         );
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    reopened.cancel_run(&run).await?;
+    reopened.cancel_run(&run, Owner).await?;
     reopened.shutdown().await;
     Ok(())
 }
@@ -293,7 +294,7 @@ async fn wait_rerun_ok(
     step: &str,
 ) -> Res<()> {
     for _ in 0..50 {
-        match engine.rerun_step(run, step, "owner").await {
+        match engine.rerun_step(run, step, Owner).await {
             Ok(()) => return Ok(()),
             Err(e) if e.to_string().contains("in flight") => {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -356,19 +357,17 @@ async fn builder_path_fence_retry_parks_as_held_during_owner_pause_and_allows_re
         |_| {},
     )
     .await?;
-    let run = h
-        .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "fence-pause-held",
-            "tickets: b1",
-            Rigour::Fast,
-            None,
-        ))
-        .await?;
+    let s = spec(
+        &h.repo_entry.id,
+        "fence-pause-held",
+        "tickets: b1",
+        Rigour::Fast,
+        None,
+    );
+    let run = h.engine.launch_run(s, Owner).await?;
     h.wait_until(&run, |_| entered.load(Ordering::SeqCst))
         .await?;
-    h.engine.pause_run(&run).await?;
+    h.engine.pause_run(&run, Owner).await?;
     release.store(true, Ordering::SeqCst);
 
     let snap = h
@@ -391,7 +390,7 @@ async fn builder_path_fence_retry_parks_as_held_during_owner_pause_and_allows_re
     );
     // The parked task must NOT be reported as in flight: owner `rerun_step` succeeds while paused.
     wait_rerun_ok(&h.engine, &run, &builder_step).await?;
-    h.engine.resume_run(&run).await?;
+    h.engine.resume_run(&run, Owner).await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
         RunState::Completed
@@ -452,23 +451,21 @@ async fn in_flight_coordinator_retry_during_owner_pause_holds_without_halting() 
         |_| {},
     )
     .await?;
-    let run = h
-        .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "coord-pause",
-            "tickets: b1",
-            Rigour::Fast,
-            None,
-        ))
-        .await?;
+    let s = spec(
+        &h.repo_entry.id,
+        "coord-pause",
+        "tickets: b1",
+        Rigour::Fast,
+        None,
+    );
+    let run = h.engine.launch_run(s, Owner).await?;
     h.wait_until(&run, |_| entered_exc.load(Ordering::SeqCst))
         .await?;
-    h.engine.pause_run(&run).await?;
+    h.engine.pause_run(&run, Owner).await?;
     // External caller attempting to pass "coordinator" is normalized to "agent" and refused.
     let spoof = h
         .engine
-        .retry_ticket_as_actor(&run, &TicketId::parse("b1")?, "coordinator")
+        .retry_ticket(&run, &TicketId::parse("b1")?, InRunCoordinator)
         .await;
     assert!(spoof.is_err(), "external coordinator actor must be refused");
     release_exc.store(true, Ordering::SeqCst);
@@ -489,7 +486,7 @@ async fn in_flight_coordinator_retry_during_owner_pause_holds_without_halting() 
         snap.decisions
     );
 
-    h.engine.resume_run(&run).await?;
+    h.engine.resume_run(&run, Owner).await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
         RunState::Completed

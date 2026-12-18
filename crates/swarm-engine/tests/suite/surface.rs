@@ -2,6 +2,7 @@
 //! corrective turn; checks never read Hub secrets; a run's diff can make a check required.
 
 use std::sync::{Arc, Mutex, PoisonError};
+use swarm_core::controls::Actor;
 
 use swarm_checks::{
     BenchmarkCheck, BoxFuture, CheckContext, CheckError, ProjectCheck, ProjectCheckRegistry,
@@ -64,13 +65,10 @@ async fn warm_member_keeps_token_and_policy_and_prose_gets_one_retry() -> Res<()
     let hidden = |denied: &[String]| denied.iter().any(|d| sibling.starts_with(d));
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "retry",
-            "tickets: g1",
-            Rigour::Fast,
-            None,
-        ))
+        .launch_run(
+            spec(&h.repo_entry.id, "retry", "tickets: g1", Rigour::Fast, None),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
@@ -154,7 +152,10 @@ async fn a_bench_change_makes_the_benchmark_check_required() -> Res<()> {
     let id = &h.repo_entry.id;
     let run = h
         .engine
-        .launch_run(spec(id, "bench", "tickets: b1:bench", Rigour::Fast, None))
+        .launch_run(
+            spec(id, "bench", "tickets: b1:bench", Rigour::Fast, None),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
@@ -168,7 +169,10 @@ async fn a_bench_change_makes_the_benchmark_check_required() -> Res<()> {
     // Without a bench change the check stays out.
     let plain = h
         .engine
-        .launch_run(spec(id, "plain", "tickets: p1", Rigour::Fast, None))
+        .launch_run(
+            spec(id, "plain", "tickets: p1", Rigour::Fast, None),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&plain, WAIT).await?,

@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
+use swarm_core::controls::Actor;
 
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::ids::MemberName;
@@ -147,13 +148,16 @@ async fn coverage_followup_fault_reruns_only_followup_without_session_id() -> Re
     // Part A: Fast rigour runs DiffReview follow-up fault and re-runs ONLY the follow-up.
     let run_fast = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "seam-6-diff",
-            "two files",
-            Rigour::Fast,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "seam-6-diff",
+                "two files",
+                Rigour::Fast,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     let diff_card = wait_env_card(&h, &run_fast).await?;
     assert!(
@@ -162,7 +166,7 @@ async fn coverage_followup_fault_reruns_only_followup_without_session_id() -> Re
         diff_card.body
     );
     h.engine
-        .resolve_decision(&run_fast, &diff_card.id, approve_rerun())
+        .resolve_decision(&run_fast, &diff_card.id, approve_rerun(), Actor::Owner)
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&run_fast, WAIT).await?,
@@ -173,13 +177,16 @@ async fn coverage_followup_fault_reruns_only_followup_without_session_id() -> Re
     // re-runs ONLY the follow-up while preserving initial coverage and findings.
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "seam-6-judge",
-            "two files",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "seam-6-judge",
+                "two files",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     let judge_card = wait_env_card(&h, &run).await?;
     assert!(
@@ -188,7 +195,7 @@ async fn coverage_followup_fault_reruns_only_followup_without_session_id() -> Re
         judge_card.body
     );
     h.engine
-        .resolve_decision(&run, &judge_card.id, approve_rerun())
+        .resolve_decision(&run, &judge_card.id, approve_rerun(), Actor::Owner)
         .await?;
 
     assert_eq!(
@@ -248,13 +255,16 @@ async fn turn_outcome_error_quoted_on_step_and_card_including_after_rerun() -> R
     let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "seam-7",
-            "tickets: s7",
-            Rigour::Tweak,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "seam-7",
+                "tickets: s7",
+                Rigour::Tweak,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
 
     let card1 = wait_env_card(&h, &run).await?;
@@ -273,7 +283,7 @@ async fn turn_outcome_error_quoted_on_step_and_card_including_after_rerun() -> R
 
     // Approve card 1 to re-run -> hits second provider error on rerun!
     h.engine
-        .resolve_decision(&run, &card1.id, approve_rerun())
+        .resolve_decision(&run, &card1.id, approve_rerun(), Actor::Owner)
         .await?;
     let card2 = wait_env_card(&h, &run).await?;
     assert_ne!(card2.id, card1.id);
@@ -292,7 +302,7 @@ async fn turn_outcome_error_quoted_on_step_and_card_including_after_rerun() -> R
 
     // Approve card 2 -> builder succeeds and run completes.
     h.engine
-        .resolve_decision(&run, &card2.id, approve_rerun())
+        .resolve_decision(&run, &card2.id, approve_rerun(), Actor::Owner)
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
@@ -417,13 +427,10 @@ async fn fresh_judge_rerun_while_sibling_runs_gets_fresh_packet_and_clean_ignore
     let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "seam4",
-            "s4",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(&h.repo_entry.id, "seam4", "s4", Rigour::Standard, None),
+            Actor::Owner,
+        )
         .await?;
     h.wait_until(&run, |s| {
         j2_entered.load(Ordering::SeqCst)
@@ -441,12 +448,12 @@ async fn fresh_judge_rerun_while_sibling_runs_gets_fresh_packet_and_clean_ignore
         .find(|t| t.member.as_str() == "judge-1-1")
         .map(|t| format!("turn-{}", t.id))
         .ok_or("missing judge-1-1 turn")?;
-    h.engine.rerun_step(&run, &j1_step, "owner").await?;
+    h.engine.rerun_step(&run, &j1_step, Actor::Owner).await?;
     let card = wait_env_card(&h, &run).await?;
     assert!(j1_seen_fresh_b1.load(Ordering::SeqCst));
     j2_hold.store(false, Ordering::SeqCst);
     h.engine
-        .resolve_decision(&run, &card.id, approve_rerun())
+        .resolve_decision(&run, &card.id, approve_rerun(), Actor::Owner)
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,

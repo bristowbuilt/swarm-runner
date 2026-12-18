@@ -191,7 +191,7 @@ async fn register_repo(
     CallerActor(actor): CallerActor,
     Body(req): Body<RegisterRepoRequest>,
 ) -> R<HubRepoEntry> {
-    Ok(Json(s.register_repo_as_actor(req, actor).await?))
+    Ok(Json(s.register_repo(req, actor).await?))
 }
 
 async fn update_repo(
@@ -200,7 +200,7 @@ async fn update_repo(
     Path(id): Path<String>,
     Body(req): Body<UpdateRepoRequest>,
 ) -> R<HubRepoEntry> {
-    Ok(Json(s.update_repo_as_actor(&repo(&id)?, req, actor).await?))
+    Ok(Json(s.update_repo(&repo(&id)?, req, actor).await?))
 }
 
 async fn delete_repo(
@@ -208,7 +208,7 @@ async fn delete_repo(
     CallerActor(actor): CallerActor,
     Path(id): Path<String>,
 ) -> R<DeletedResponse> {
-    Ok(Json(s.delete_repo_as_actor(&repo(&id)?, actor).await?))
+    Ok(Json(s.delete_repo(&repo(&id)?, actor).await?))
 }
 
 async fn list_runs(State(s): S, Params(f): Params<RepoFilter>) -> R<RunsResponse> {
@@ -220,7 +220,7 @@ async fn launch_run(
     CallerActor(actor): CallerActor,
     Body(req): Body<LaunchRunRequest>,
 ) -> R<LaunchRunResponse> {
-    Ok(Json(s.launch_run_as_actor(req, actor).await?))
+    Ok(Json(s.launch_run(req, actor).await?))
 }
 
 async fn run_snapshot(State(s): S, Path(id): Path<String>) -> R<RunSnapshotResponse> {
@@ -243,7 +243,7 @@ async fn rerun_step(
     Path((id, step_id)): Path<(String, String)>,
     _body: Option<Body<RerunStepRequest>>,
 ) -> R<OkResponse> {
-    Ok(Json(s.rerun_step(&run(&id)?, &step_id, Some(actor)).await?))
+    Ok(Json(s.rerun_step(&run(&id)?, &step_id, actor).await?))
 }
 
 async fn reassign_model(
@@ -252,9 +252,7 @@ async fn reassign_model(
     Path(id): Path<String>,
     Body(req): Body<ReassignModelRequest>,
 ) -> R<ModelReassignment> {
-    Ok(Json(
-        s.reassign_model_as_actor(&run(&id)?, req, actor).await?,
-    ))
+    Ok(Json(s.reassign_model(&run(&id)?, req, actor).await?))
 }
 
 async fn pause_run(
@@ -262,7 +260,7 @@ async fn pause_run(
     CallerActor(actor): CallerActor,
     Path(id): Path<String>,
 ) -> R<OkResponse> {
-    Ok(Json(s.pause_run_as_actor(&run(&id)?, actor).await?))
+    Ok(Json(s.pause_run(&run(&id)?, actor).await?))
 }
 
 async fn resume_run(
@@ -270,7 +268,7 @@ async fn resume_run(
     CallerActor(actor): CallerActor,
     Path(id): Path<String>,
 ) -> R<OkResponse> {
-    Ok(Json(s.resume_run_as_actor(&run(&id)?, actor).await?))
+    Ok(Json(s.resume_run(&run(&id)?, actor).await?))
 }
 
 async fn cancel_run(
@@ -278,7 +276,7 @@ async fn cancel_run(
     CallerActor(actor): CallerActor,
     Path(id): Path<String>,
 ) -> R<OkResponse> {
-    Ok(Json(s.cancel_run_as_actor(&run(&id)?, actor).await?))
+    Ok(Json(s.cancel_run(&run(&id)?, actor).await?))
 }
 
 async fn apply_run(
@@ -286,7 +284,7 @@ async fn apply_run(
     CallerActor(actor): CallerActor,
     Path(id): Path<String>,
 ) -> R<ApplyOutcome> {
-    Ok(Json(s.apply_run_as_actor(&run(&id)?, actor).await?))
+    Ok(Json(s.apply_run(&run(&id)?, actor).await?))
 }
 
 async fn steer_run(
@@ -295,7 +293,7 @@ async fn steer_run(
     Path(id): Path<String>,
     Body(req): Body<SteerRequest>,
 ) -> R<OkResponse> {
-    Ok(Json(s.steer_run_as_actor(&run(&id)?, req, actor).await?))
+    Ok(Json(s.steer_run(&run(&id)?, req, actor).await?))
 }
 
 async fn land_pr(
@@ -306,7 +304,7 @@ async fn land_pr(
 ) -> R<PullRequestInfo> {
     // The body is optional: an empty POST lands a ready (non-draft) PR.
     let req = body.map(|Body(req)| req).unwrap_or_default();
-    Ok(Json(s.land_pr_as_actor(&run(&id)?, req, actor).await?))
+    Ok(Json(s.land_pr(&run(&id)?, req, actor).await?))
 }
 
 async fn retry_ticket(
@@ -315,9 +313,7 @@ async fn retry_ticket(
     Path((id, ticket)): Path<(String, String)>,
 ) -> R<OkResponse> {
     let ticket = TicketId::parse(&ticket)?;
-    Ok(Json(
-        s.retry_ticket_as_actor(&run(&id)?, &ticket, actor).await?,
-    ))
+    Ok(Json(s.retry_ticket(&run(&id)?, &ticket, actor).await?))
 }
 
 async fn cancel_ticket(
@@ -326,9 +322,7 @@ async fn cancel_ticket(
     Path((id, ticket)): Path<(String, String)>,
 ) -> R<OkResponse> {
     let ticket = TicketId::parse(&ticket)?;
-    Ok(Json(
-        s.cancel_ticket_as_actor(&run(&id)?, &ticket, actor).await?,
-    ))
+    Ok(Json(s.cancel_ticket(&run(&id)?, &ticket, actor).await?))
 }
 
 async fn list_decisions(State(s): S, Params(f): Params<RunFilter>) -> R<DecisionsResponse> {
@@ -343,8 +337,7 @@ async fn resolve_decision(
 ) -> R<OkResponse> {
     let card = DecisionCardId::parse(&card)?;
     Ok(Json(
-        s.resolve_decision_as_actor(&run(&id)?, &card, req, actor)
-            .await?,
+        s.resolve_decision(&run(&id)?, &card, req, actor).await?,
     ))
 }
 
@@ -357,7 +350,7 @@ async fn start_babysitter(
     CallerActor(actor): CallerActor,
     Body(req): Body<StartBabysitterRequest>,
 ) -> R<PrBabysitterRecord> {
-    Ok(Json(s.start_pr_babysitter_as_actor(req, actor).await?))
+    Ok(Json(s.start_pr_babysitter(req, actor).await?))
 }
 
 async fn step_babysitter(
@@ -365,7 +358,7 @@ async fn step_babysitter(
     CallerActor(actor): CallerActor,
     Path(id): Path<String>,
 ) -> R<BabysitterStepResponse> {
-    Ok(Json(s.step_pr_babysitter_as_actor(&id, actor).await?))
+    Ok(Json(s.step_pr_babysitter(&id, actor).await?))
 }
 
 async fn stop_babysitter(
@@ -373,7 +366,7 @@ async fn stop_babysitter(
     CallerActor(actor): CallerActor,
     Path(id): Path<String>,
 ) -> R<PrBabysitterRecord> {
-    Ok(Json(s.stop_pr_babysitter_as_actor(&id, actor).await?))
+    Ok(Json(s.stop_pr_babysitter(&id, actor).await?))
 }
 
 async fn restart_babysitter(
@@ -381,7 +374,7 @@ async fn restart_babysitter(
     CallerActor(actor): CallerActor,
     Path(id): Path<String>,
 ) -> R<PrBabysitterRecord> {
-    Ok(Json(s.restart_pr_babysitter_as_actor(&id, actor).await?))
+    Ok(Json(s.restart_pr_babysitter(&id, actor).await?))
 }
 
 async fn gc(
@@ -389,7 +382,7 @@ async fn gc(
     CallerActor(actor): CallerActor,
     Body(req): Body<GcRequest>,
 ) -> R<GcReport> {
-    Ok(Json(s.gc_as_actor(req, actor).await?))
+    Ok(Json(s.gc(req, actor).await?))
 }
 
 async fn doctor(State(s): S, Params(f): Params<DoctorFilter>) -> R<DoctorResponse> {

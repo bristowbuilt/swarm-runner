@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use swarm_checks::{ProjectCheckRegistry, load_global_config_layer};
 use swarm_core::config::{ConfigLayer, EffectiveConfig, RoleModelOverride, merge_config_layers};
+use swarm_core::controls::Actor;
 use swarm_core::ids::RunId;
 use swarm_core::ports::{AppCommand, AppQuery, DomainEvent, DriverKind};
 use swarm_core::types::RoleId;
@@ -148,7 +149,7 @@ impl AppService {
     pub async fn execute(&self, cmd: AppCommand) -> Result<AppCommandResult, AppError> {
         Ok(match cmd {
             AppCommand::RegisterRepo { path, name } => AppCommandResult::RepoRegistered(
-                self.register_repo(RegisterRepoRequest { path, name })
+                self.register_repo(RegisterRepoRequest { path, name }, Actor::Owner)
                     .await?,
             ),
             AppCommand::LaunchRun {
@@ -166,14 +167,16 @@ impl AppService {
                     max_cost_usd,
                     opt_in_flags: BTreeSet::new(),
                 };
-                AppCommandResult::RunLaunched(self.launch_run(req).await?)
+                AppCommandResult::RunLaunched(self.launch_run(req, Actor::Owner).await?)
             }
-            AppCommand::PauseRun { run_id } => AppCommandResult::Ok(self.pause_run(&run_id).await?),
+            AppCommand::PauseRun { run_id } => {
+                AppCommandResult::Ok(self.pause_run(&run_id, Actor::Owner).await?)
+            }
             AppCommand::ResumeRun { run_id } => {
-                AppCommandResult::Ok(self.resume_run(&run_id).await?)
+                AppCommandResult::Ok(self.resume_run(&run_id, Actor::Owner).await?)
             }
             AppCommand::CancelRun { run_id } => {
-                AppCommandResult::Ok(self.cancel_run(&run_id).await?)
+                AppCommandResult::Ok(self.cancel_run(&run_id, Actor::Owner).await?)
             }
             AppCommand::SteerTarget {
                 run_id,
@@ -181,14 +184,15 @@ impl AppService {
                 message,
             } => {
                 let req = SteerRequest { channel, message };
-                AppCommandResult::Ok(self.steer_run(&run_id, req).await?)
+                AppCommandResult::Ok(self.steer_run(&run_id, req, Actor::Owner).await?)
             }
             AppCommand::RetryTicket { run_id, ticket_id } => {
-                AppCommandResult::Ok(self.retry_ticket(&run_id, &ticket_id).await?)
+                AppCommandResult::Ok(self.retry_ticket(&run_id, &ticket_id, Actor::Owner).await?)
             }
-            AppCommand::CancelTicket { run_id, ticket_id } => {
-                AppCommandResult::Ok(self.cancel_ticket(&run_id, &ticket_id).await?)
-            }
+            AppCommand::CancelTicket { run_id, ticket_id } => AppCommandResult::Ok(
+                self.cancel_ticket(&run_id, &ticket_id, Actor::Owner)
+                    .await?,
+            ),
             AppCommand::ResolveDecision {
                 run_id,
                 card_id,
@@ -209,10 +213,13 @@ impl AppService {
                     reassign,
                     drop_judge,
                 };
-                AppCommandResult::Ok(self.resolve_decision(&run_id, &card_id, req).await?)
+                AppCommandResult::Ok(
+                    self.resolve_decision(&run_id, &card_id, req, Actor::Owner)
+                        .await?,
+                )
             }
             AppCommand::RerunStep { run_id, step_id } => {
-                AppCommandResult::Ok(self.rerun_step(&run_id, &step_id, None).await?)
+                AppCommandResult::Ok(self.rerun_step(&run_id, &step_id, Actor::Owner).await?)
             }
             AppCommand::ReassignModel {
                 run_id,
@@ -232,10 +239,12 @@ impl AppService {
                     reason,
                     actor: None,
                 };
-                AppCommandResult::ModelReassigned(self.reassign_model(&run_id, req).await?)
+                AppCommandResult::ModelReassigned(
+                    self.reassign_model(&run_id, req, Actor::Owner).await?,
+                )
             }
             AppCommand::ApplyRun { run_id } => {
-                AppCommandResult::Applied(self.apply_run(&run_id).await?)
+                AppCommandResult::Applied(self.apply_run(&run_id, Actor::Owner).await?)
             }
             AppCommand::PruneWorkspaces {
                 repo_id,
@@ -247,7 +256,7 @@ impl AppService {
                     older_than_days,
                     dry_run,
                 };
-                AppCommandResult::Pruned(self.gc(req).await?)
+                AppCommandResult::Pruned(self.gc(req, Actor::Owner).await?)
             }
         })
     }

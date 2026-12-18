@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use swarm_core::controls::Actor;
 
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::gates::DecisionKind;
@@ -78,13 +79,16 @@ async fn builder_cannot_hide_diffs_via_gitattributes_and_config_files_stay_hand_
     let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "attr-trust",
-            "edit attrs",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "attr-trust",
+                "edit attrs",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
@@ -128,13 +132,16 @@ async fn builder_cannot_hide_diffs_via_gitattributes_and_config_files_stay_hand_
     )?;
     let run2 = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "owner-glob-star",
-            "edit attrs under **",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "owner-glob-star",
+                "edit attrs under **",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&run2, WAIT).await?,
@@ -195,13 +202,16 @@ async fn spec_review_tracks_reviewed_files_and_follows_up_missing_files() -> Res
     let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "spec-cov",
-            "tickets: s1",
-            Rigour::Formal,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "spec-cov",
+                "tickets: s1",
+                Rigour::Formal,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
@@ -348,7 +358,10 @@ async fn multi_batch_fault_and_budget_expiry_resume_at_remaining_batches() -> Re
 
     let run_fast = h
         .engine
-        .launch_run(spec(&h.repo_entry.id, "mb-diff", "mb", Rigour::Fast, None))
+        .launch_run(
+            spec(&h.repo_entry.id, "mb-diff", "mb", Rigour::Fast, None),
+            Actor::Owner,
+        )
         .await?;
     let diff_card = wait_env_card(&h, &run_fast).await?;
     assert_eq!(diff_card.kind, DecisionKind::EnvironmentFault);
@@ -361,6 +374,7 @@ async fn multi_batch_fault_and_budget_expiry_resume_at_remaining_batches() -> Re
                 choice: Some("Approve & Re-run".to_owned()),
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     assert_eq!(
@@ -371,13 +385,10 @@ async fn multi_batch_fault_and_budget_expiry_resume_at_remaining_batches() -> Re
 
     let run_std = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "mb-judge",
-            "mb",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(&h.repo_entry.id, "mb-judge", "mb", Rigour::Standard, None),
+            Actor::Owner,
+        )
         .await?;
     let timeout_card = wait_env_card(&h, &run_std).await?;
     assert_eq!(
@@ -427,6 +438,7 @@ async fn multi_batch_fault_and_budget_expiry_resume_at_remaining_batches() -> Re
                 choice: Some("Approve & Re-run".to_owned()),
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     assert_eq!(

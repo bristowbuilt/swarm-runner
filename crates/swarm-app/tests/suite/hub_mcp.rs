@@ -2,6 +2,7 @@
 //! against an in-process `AppService` and a live loopback Hub.
 
 use std::sync::Arc;
+use swarm_core::controls::Actor;
 
 use serde_json::{Value, json};
 use swarm_app::{
@@ -320,6 +321,7 @@ async fn agents_cannot_approve_owner_gate_decisions() -> Res<()> {
                 new_max_cost_usd: Some(100.0),
                 ..swarm_app::ResolveDecisionRequest::default()
             },
+            Actor::Owner,
         )
         .await?;
     h.wait_state(&run, RunState::is_terminal).await?;

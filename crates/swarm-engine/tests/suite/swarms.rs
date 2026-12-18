@@ -1,6 +1,7 @@
 //! Two concurrent multi-ticket Fast swarms on one repo, both applied.
 
 use std::path::Path;
+use swarm_core::controls::Actor;
 
 use swarm_core::scheduler::RunState;
 use swarm_core::ticket::TicketState;
@@ -14,10 +15,14 @@ async fn two_concurrent_fast_swarms_complete_and_apply() -> Res<()> {
     let h = Harness::new(true, Script::default()).await?;
     let id = &h.repo_entry.id;
     let (a, b) = tokio::try_join!(
-        h.engine
-            .launch_run(spec(id, "A", "tickets: a1 a2", Rigour::Fast, None)),
-        h.engine
-            .launch_run(spec(id, "B", "tickets: b1 b2", Rigour::Fast, None)),
+        h.engine.launch_run(
+            spec(id, "A", "tickets: a1 a2", Rigour::Fast, None),
+            Actor::Owner
+        ),
+        h.engine.launch_run(
+            spec(id, "B", "tickets: b1 b2", Rigour::Fast, None),
+            Actor::Owner
+        ),
     )?;
     let (sa, sb) = tokio::try_join!(
         h.engine.wait_for_run(&a, WAIT),

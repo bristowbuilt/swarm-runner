@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
+use swarm_core::controls::Actor;
 
 use serde_json::{Value, json};
 use swarm_app::{
@@ -127,7 +128,7 @@ async fn assert_agent_pause_and_steer(
         RunState::Running
     );
 
-    h.service.pause_run(&run_id).await?;
+    h.service.pause_run(&run_id, Actor::Owner).await?;
     for (tool, args) in [
         ("pause_run", json!({ "run_id": run_str })),
         ("resume_run", json!({ "run_id": run_str })),
@@ -141,7 +142,7 @@ async fn assert_agent_pause_and_steer(
             "{tool} must fail under owner pause"
         );
     }
-    h.service.cancel_run(&run_id).await?;
+    h.service.cancel_run(&run_id, Actor::Owner).await?;
     h.hold.store(false, Ordering::SeqCst);
     Ok(())
 }
@@ -181,7 +182,7 @@ async fn assert_agent_launch_cost_ceiling(
     assert_eq!(inherited["max_cost_usd"], json!(10.0));
     assert!(inherited.get("cost_ceiling_note").is_none());
     let inherit_id = RunId::parse(inherited["run_id"].as_str().ok_or("no id")?)?;
-    h.service.cancel_run(&inherit_id).await?;
+    h.service.cancel_run(&inherit_id, Actor::Owner).await?;
     h.hold.store(false, Ordering::SeqCst);
 
     let tight = mcp_call(
@@ -212,7 +213,9 @@ async fn assert_agent_launch_cost_ceiling(
         new_max_cost_usd: Some(50.0),
         ..ResolveDecisionRequest::default()
     };
-    h.service.resolve_decision(&tight_id, &card_id, req).await?;
+    h.service
+        .resolve_decision(&tight_id, &card_id, req, Actor::Owner)
+        .await?;
     let terminal = h.wait_state(&tight_str, RunState::is_terminal).await?;
     assert_eq!(terminal, RunState::Completed);
     Ok(())
@@ -384,22 +387,20 @@ async fn turn_cap_3x_ceiling_and_unreported_cost_turns_survive_hub_restart() -> 
 
     let attempts = Arc::new(AtomicU32::new(0));
     let svc1 = open_turn_cap_service(&home, &attempts).await?;
-    let repo_entry = svc1
-        .register_repo(RegisterRepoRequest {
-            path: repo.to_string_lossy().into_owned(),
-            name: None,
-        })
-        .await?;
-    let launched = svc1
-        .launch_run(LaunchRunRequest {
-            repo_id: repo_entry.id,
-            title: "turn-ceiling".to_owned(),
-            goal: "build".to_owned(),
-            rigour: Rigour::Fast,
-            max_cost_usd: None,
-            opt_in_flags: BTreeSet::new(),
-        })
-        .await?;
+    let reg = RegisterRepoRequest {
+        path: repo.to_string_lossy().into_owned(),
+        name: None,
+    };
+    let repo_entry = svc1.register_repo(reg, Actor::Owner).await?;
+    let launch_req = LaunchRunRequest {
+        repo_id: repo_entry.id,
+        title: "turn-ceiling".to_owned(),
+        goal: "build".to_owned(),
+        rigour: Rigour::Fast,
+        max_cost_usd: None,
+        opt_in_flags: BTreeSet::new(),
+    };
+    let launched = svc1.launch_run(launch_req, Actor::Owner).await?;
     assert!(
         launched
             .cost_ceiling_note
@@ -473,7 +474,8 @@ async fn turn_cap_3x_ceiling_and_unreported_cost_turns_survive_hub_restart() -> 
         new_max_turns_per_worker: Some(5),
         ..ResolveDecisionRequest::default()
     };
-    svc2.resolve_decision(&run_id, &card3.id, req).await?;
+    svc2.resolve_decision(&run_id, &card3.id, req, Actor::Owner)
+        .await?;
     assert_eq!(
         wait_for(&svc2, &run_id, |s| s.state.is_terminal()).await?,
         RunState::Completed

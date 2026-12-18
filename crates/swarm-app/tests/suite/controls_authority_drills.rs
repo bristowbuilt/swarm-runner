@@ -6,6 +6,7 @@
 //!   caller authority strictly from the authenticated transport adapter.
 
 use std::sync::Arc;
+use swarm_core::controls::Actor::Owner;
 
 use serde_json::{Value, json};
 use swarm_app::{
@@ -126,17 +127,14 @@ async fn mcp_agent_cannot_resume_owner_pause_or_mutate_under_budget_card() -> Re
 
     // Owner explicitly pauses the run (`OwnerRequested`), then resolves BudgetPause -> run
     // stays owner-paused, and agent over hub-mcp MUST NOT be able to lift the owner pause.
-    h.service.pause_run(&run_id).await?;
+    h.service.pause_run(&run_id, Owner).await?;
+    let raise_req = swarm_app::ResolveDecisionRequest {
+        approved: true,
+        new_max_cost_usd: Some(100.0),
+        ..swarm_app::ResolveDecisionRequest::default()
+    };
     h.service
-        .resolve_decision(
-            &run_id,
-            &budget_card.id,
-            swarm_app::ResolveDecisionRequest {
-                approved: true,
-                new_max_cost_usd: Some(100.0),
-                ..swarm_app::ResolveDecisionRequest::default()
-            },
-        )
+        .resolve_decision(&run_id, &budget_card.id, raise_req, Owner)
         .await?;
     let still_paused = h.service.run_snapshot(&run_id).await?;
     assert_eq!(still_paused.snapshot.state, RunState::Paused);
@@ -157,7 +155,7 @@ async fn mcp_agent_cannot_resume_owner_pause_or_mutate_under_budget_card() -> Re
         h.service.run_snapshot(&run_id).await?.snapshot.state,
         RunState::Paused
     );
-    h.service.resume_run(&run_id).await?;
+    h.service.resume_run(&run_id, Owner).await?;
     h.wait_state(&run_str, RunState::is_terminal).await?;
 
     server.abort();
@@ -175,18 +173,15 @@ async fn http_control_routes_ignore_self_declared_actor_in_json_body() -> Res<()
     let http = reqwest::Client::builder().no_proxy().build()?;
 
     let repo = h.register().await?;
-    let run_id = h
-        .service
-        .launch_run(swarm_app::LaunchRunRequest {
-            repo_id: swarm_core::ids::RepoId::parse(&repo)?,
-            title: "http-actor".to_owned(),
-            goal: "g".to_owned(),
-            rigour: swarm_core::types::Rigour::Fast,
-            max_cost_usd: Some(1.5),
-            opt_in_flags: std::collections::BTreeSet::new(),
-        })
-        .await?
-        .run_id;
+    let launch_req = swarm_app::LaunchRunRequest {
+        repo_id: swarm_core::ids::RepoId::parse(&repo)?,
+        title: "http-actor".to_owned(),
+        goal: "g".to_owned(),
+        rigour: swarm_core::types::Rigour::Fast,
+        max_cost_usd: Some(1.5),
+        opt_in_flags: std::collections::BTreeSet::new(),
+    };
+    let run_id = h.service.launch_run(launch_req, Owner).await?.run_id;
     h.wait_state(run_id.as_str(), |s| s == RunState::Paused)
         .await?;
 
@@ -398,7 +393,12 @@ async fn mcp_over_http_enforces_card_reject_and_cost_vs_turn_budget_authority() 
         assert!(err.contains("owner"), "{err}");
     }
     h.service
-        .resolve_decision(&env_run_id, &env_card.id, ResolveDecisionRequest::default())
+        .resolve_decision(
+            &env_run_id,
+            &env_card.id,
+            ResolveDecisionRequest::default(),
+            Owner,
+        )
         .await?;
     assert_eq!(
         h.wait_state(&env_run, RunState::is_terminal).await?,
@@ -452,6 +452,7 @@ async fn assert_cost_and_turn_budget_authority(
                 new_max_turns_per_worker: Some(20),
                 ..ResolveDecisionRequest::default()
             },
+            Owner,
         )
         .await?;
     assert_eq!(

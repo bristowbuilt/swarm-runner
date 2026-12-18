@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use swarm_core::controls::Actor;
 
 use swarm_app::{
     AppQueryResult, AppService, LaunchRunRequest, RegisterRepoRequest, ResolveDecisionRequest,
@@ -152,7 +153,7 @@ async fn failed_full_check(service: &AppService, run: &RunId) -> Res<StepRecord>
 async fn launch(service: &AppService, repo: &Path) -> Res<RunId> {
     let path = repo.to_string_lossy().into_owned();
     let repo_id = service
-        .register_repo(RegisterRepoRequest { path, name: None })
+        .register_repo(RegisterRepoRequest { path, name: None }, Actor::Owner)
         .await?
         .id;
     let launch = LaunchRunRequest {
@@ -163,7 +164,7 @@ async fn launch(service: &AppService, repo: &Path) -> Res<RunId> {
         max_cost_usd: None,
         opt_in_flags: BTreeSet::new(),
     };
-    Ok(service.launch_run(launch).await?.run_id)
+    Ok(service.launch_run(launch, Actor::Owner).await?.run_id)
 }
 
 fn output_of(step: &StepRecord) -> &str {
@@ -203,7 +204,9 @@ async fn a_failed_check_keeps_its_output_for_everyone_who_acts_on_it() -> Res<()
         choice: Some("Approve & Resume".to_owned()),
         ..ResolveDecisionRequest::default()
     };
-    service.resolve_decision(&run, &card.id, approve).await?;
+    service
+        .resolve_decision(&run, &card.id, approve, Actor::Owner)
+        .await?;
     wait_for(&service, &run, RunState::Completed).await?;
     let judge = mock
         .requests()

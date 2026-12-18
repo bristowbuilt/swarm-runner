@@ -8,7 +8,7 @@ use swarm_checks::ProjectCheckRegistry;
 use swarm_core::baseline::{
     BASELINE_FAULT_GATE_ID, BASELINE_PROCEED_CHOICE, BASELINE_RED_GATE_ID, BASELINE_RERUN_CHOICE,
 };
-use swarm_core::controls::{ModelReassignmentInput, ModelTarget};
+use swarm_core::controls::{Actor, ModelReassignmentInput, ModelTarget};
 use swarm_core::council::CouncilStatus;
 use swarm_core::gates::ProofKind;
 use swarm_core::ids::MemberName;
@@ -45,13 +45,16 @@ async fn baseline_cards_offer_only_valid_choices_and_refuse_invalid_ones() -> Re
     )?;
     let run_a = ha
         .engine
-        .launch_run(spec(
-            &ha.repo_entry.id,
-            "seam-3a",
-            "tickets: b3a",
-            Rigour::Tweak,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &ha.repo_entry.id,
+                "seam-3a",
+                "tickets: b3a",
+                Rigour::Tweak,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     let card_a = wait_env_card(&ha, &run_a).await?;
     assert_eq!(card_a.gate_id.as_deref(), Some(BASELINE_RED_GATE_ID));
@@ -101,7 +104,7 @@ async fn baseline_cards_offer_only_valid_choices_and_refuse_invalid_ones() -> Re
     ] {
         let err = ha
             .engine
-            .resolve_decision(&run_a, &card_a.id, res)
+            .resolve_decision(&run_a, &card_a.id, res, Actor::Owner)
             .await
             .err()
             .ok_or_else(|| format!("expected baseline_red to refuse {label}"))?;
@@ -121,6 +124,7 @@ async fn baseline_cards_offer_only_valid_choices_and_refuse_invalid_ones() -> Re
                 choice: Some(BASELINE_RERUN_CHOICE.to_owned()),
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     assert_eq!(
@@ -139,13 +143,16 @@ async fn baseline_cards_offer_only_valid_choices_and_refuse_invalid_ones() -> Re
     )?;
     let run_b = hb
         .engine
-        .launch_run(spec(
-            &hb.repo_entry.id,
-            "seam-3b",
-            "tickets: b3b",
-            Rigour::Tweak,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &hb.repo_entry.id,
+                "seam-3b",
+                "tickets: b3b",
+                Rigour::Tweak,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     let card_b = wait_env_card(&hb, &run_b).await?;
     assert_eq!(card_b.gate_id.as_deref(), Some(BASELINE_FAULT_GATE_ID));
@@ -162,6 +169,7 @@ async fn baseline_cards_offer_only_valid_choices_and_refuse_invalid_ones() -> Re
                     choice: Some(choice.to_owned()),
                     ..DecisionResolution::default()
                 },
+                Actor::Owner,
             )
             .await
             .err()
@@ -180,6 +188,7 @@ async fn baseline_cards_offer_only_valid_choices_and_refuse_invalid_ones() -> Re
                 approved: true,
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     assert_eq!(
@@ -236,13 +245,16 @@ async fn inherited_baseline_failure_flows_through_brief_and_keeps_inheritance_on
     crate::common::commit_all(&h.repo, "add python ruff red baseline")?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "seam-4",
-            "tickets: s4",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "seam-4",
+                "tickets: s4",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     let card = wait_env_card(&h, &run).await?;
     assert_eq!(card.gate_id.as_deref(), Some(BASELINE_RED_GATE_ID));
@@ -255,6 +267,7 @@ async fn inherited_baseline_failure_flows_through_brief_and_keeps_inheritance_on
                 choice: Some(BASELINE_PROCEED_CHOICE.to_owned()),
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     // Run must pass through FinalVerification straight into BlindCouncil without opening any
@@ -284,11 +297,11 @@ async fn inherited_baseline_failure_flows_through_brief_and_keeps_inheritance_on
     let step = format!("proof-{inherited_id}");
     assert!(
         h.engine
-            .rerun_step(&run, &step, "owner")
+            .rerun_step(&run, &step, Actor::Owner)
             .await
             .is_err_and(|e| e.to_string().contains("in flight"))
     );
-    h.engine.pause_run(&run).await?;
+    h.engine.pause_run(&run, Actor::Owner).await?;
     hold_judge.store(false, Ordering::SeqCst);
     h.wait_until(&run, |s| {
         s.state == RunState::Paused
@@ -298,7 +311,7 @@ async fn inherited_baseline_failure_flows_through_brief_and_keeps_inheritance_on
     })
     .await?;
     for _ in 0..50 {
-        match h.engine.rerun_step(&run, &step, "owner").await {
+        match h.engine.rerun_step(&run, &step, Actor::Owner).await {
             Ok(()) => break,
             Err(e) if e.to_string().contains("in flight") => {
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -306,7 +319,7 @@ async fn inherited_baseline_failure_flows_through_brief_and_keeps_inheritance_on
             Err(e) => return Err(e.into()),
         }
     }
-    h.engine.resume_run(&run).await?;
+    h.engine.resume_run(&run, Actor::Owner).await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
         RunState::Completed
@@ -409,13 +422,16 @@ async fn tweak_baseline_fault_card_approval_spawns_single_rerun() -> Res<()> {
     )?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "tweak-baseline-single",
-            "tweak: t1",
-            Rigour::Tweak,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "tweak-baseline-single",
+                "tweak: t1",
+                Rigour::Tweak,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     let card = wait_env_card(&h, &run).await?;
     let base_tree = h
@@ -438,6 +454,7 @@ async fn tweak_baseline_fault_card_approval_spawns_single_rerun() -> Res<()> {
                 choice: None,
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     assert_eq!(

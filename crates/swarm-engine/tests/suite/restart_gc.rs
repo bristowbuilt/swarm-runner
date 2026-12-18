@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
+use swarm_core::controls::Actor;
 
 use swarm_checks::{BoxFuture, CheckContext, CheckError, ProjectCheck, ProjectCheckRegistry};
 use swarm_core::gates::ProofKind;
@@ -26,27 +27,26 @@ async fn restart_reconciles_and_gc_protects_unapplied_runs() -> Res<()> {
     };
     let h = Harness::new(true, script).await?;
     let id = &h.repo_entry.id;
-    let done = h
-        .engine
-        .launch_run(spec(id, "done", "tickets: r1", Rigour::Fast, None))
-        .await?;
+    let done_spec = spec(id, "done", "tickets: r1", Rigour::Fast, None);
+    let done = h.engine.launch_run(done_spec, Actor::Owner).await?;
     assert_eq!(
         h.engine.wait_for_run(&done, WAIT).await?,
         RunState::Completed
     );
-    let paused = h
-        .engine
-        .launch_run(spec(id, "paused", "tickets: r2", Rigour::Fast, Some(1.5)))
-        .await?;
+    let paused_spec = spec(id, "paused", "tickets: r2", Rigour::Fast, Some(1.5));
+    let paused = h.engine.launch_run(paused_spec, Actor::Owner).await?;
     assert_eq!(
         h.engine.wait_for_run(&paused, WAIT).await?,
         RunState::Paused
     );
     let cancelled = h
         .engine
-        .launch_run(spec(id, "gone", "tickets: r3", Rigour::Fast, None))
+        .launch_run(
+            spec(id, "gone", "tickets: r3", Rigour::Fast, None),
+            Actor::Owner,
+        )
         .await?;
-    h.engine.cancel_run(&cancelled).await?;
+    h.engine.cancel_run(&cancelled, Actor::Owner).await?;
     assert_eq!(
         h.engine.wait_for_run(&cancelled, WAIT).await?,
         RunState::Cancelled
@@ -89,7 +89,9 @@ async fn restart_reconciles_and_gc_protects_unapplied_runs() -> Res<()> {
         new_max_cost_usd: Some(100.0),
         ..DecisionResolution::default()
     };
-    engine.resolve_decision(&paused, &card.id, raise).await?;
+    engine
+        .resolve_decision(&paused, &card.id, raise, Actor::Owner)
+        .await?;
     assert_eq!(
         engine.wait_for_run(&paused, WAIT).await?,
         RunState::Completed
@@ -234,13 +236,16 @@ async fn verify_sandbox_override_persists_across_pause_and_reopen() -> Res<()> {
         EngineManager::open(opts1, Arc::clone(&driver), ProjectCheckRegistry::new()).await?;
     let repo_entry = engine1.register_repo(&repo, None).await?;
     let run = engine1
-        .launch_run(spec(
-            &repo_entry.id,
-            "sandboxed-verify",
-            "tickets: v1",
-            Rigour::Fast,
-            Some(1.5),
-        ))
+        .launch_run(
+            spec(
+                &repo_entry.id,
+                "sandboxed-verify",
+                "tickets: v1",
+                Rigour::Fast,
+                Some(1.5),
+            ),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(engine1.wait_for_run(&run, WAIT).await?, RunState::Paused);
     assert_eq!(
@@ -278,6 +283,7 @@ async fn verify_sandbox_override_persists_across_pause_and_reopen() -> Res<()> {
                 new_max_cost_usd: Some(100.0),
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     let final_state = engine2.wait_for_run(&run, WAIT).await?;

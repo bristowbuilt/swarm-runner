@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use swarm_core::controls::Actor;
 
 use swarm_core::council::{AuditVerdict, FindingSeverity};
 use swarm_core::error::CoreError;
@@ -122,7 +123,7 @@ fn usage_after_completion_is_kept_and_other_events_are_rejected() -> R {
         adv(
             &mut snap,
             SchedulerEvent::OwnerPaused {
-                actor: "owner".to_owned()
+                actor: Actor::Owner
             }
         )
         .is_err()
@@ -137,7 +138,7 @@ fn coordinator_exception_raised_while_paused_waits_for_the_resume() -> R {
     adv(
         &mut snap,
         SchedulerEvent::OwnerPaused {
-            actor: "owner".to_owned(),
+            actor: Actor::Owner,
         },
     )?;
     let exc = CoordinatorException::FinalCheckFailed {
@@ -154,7 +155,7 @@ fn coordinator_exception_raised_while_paused_waits_for_the_resume() -> R {
         adv(
             &mut snap,
             SchedulerEvent::OwnerResumed {
-                actor: "owner".to_owned()
+                actor: Actor::Owner
             }
         )?,
         vec![

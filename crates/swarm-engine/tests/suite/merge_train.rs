@@ -3,6 +3,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use swarm_core::controls::Actor;
 
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::ids::TicketId;
@@ -28,13 +29,16 @@ async fn conflict_bounces_then_retargeted_builder_lands() -> Res<()> {
     let mut events = h.engine.subscribe_events();
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "conflict",
-            "tickets: c1:conflict",
-            Rigour::Fast,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "conflict",
+                "tickets: c1:conflict",
+                Rigour::Fast,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     let c1 = TicketId::parse("c1")?;
     let snap = h
@@ -72,7 +76,7 @@ async fn conflict_bounces_then_retargeted_builder_lands() -> Res<()> {
         }
     }
     assert!(saw_bounce);
-    h.engine.cancel_run(&run).await?;
+    h.engine.cancel_run(&run, Actor::Owner).await?;
     assert_eq!(h.engine.snapshot(&run).await?.state, RunState::Cancelled);
     h.engine.shutdown().await;
     Ok(())
@@ -83,13 +87,16 @@ async fn failing_speculative_check_bounces_and_rebuilt_ticket_lands() -> Res<()>
     let h = Harness::new(true, Script::default()).await?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "flags",
-            "tickets: f1:flag f2:flag",
-            Rigour::Fast,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "flags",
+                "tickets: f1:flag f2:flag",
+                Rigour::Fast,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     let state = h.engine.wait_for_run(&run, crate::common::WAIT).await?;
     assert_eq!(state, RunState::Completed);
@@ -191,13 +198,10 @@ async fn builder_cannot_modify_base_checks_script_even_inside_owned_paths() -> R
     .await?;
     let repo_entry = engine.register_repo(&repo, None).await?;
     let run = engine
-        .launch_run(spec(
-            &repo_entry.id,
-            "fence-checks",
-            "tamper",
-            Rigour::Fast,
-            None,
-        ))
+        .launch_run(
+            spec(&repo_entry.id, "fence-checks", "tamper", Rigour::Fast, None),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
 

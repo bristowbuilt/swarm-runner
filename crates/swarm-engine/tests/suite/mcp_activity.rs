@@ -1,10 +1,11 @@
 //! Real-path drill for Part 2c: authenticated MCP calls to the run's Hub MCP server count as
 //! activity for the live inactivity watchdog.
 
-#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 use std::time::Duration;
+#[cfg(unix)]
+use swarm_core::controls::Actor;
 
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::ports::TurnStatus;
@@ -94,13 +95,16 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "re
     let engine = EngineManager::open(opts, live, ProjectCheckRegistry::new()).await?;
     let repo_entry = engine.register_repo(&repo, None).await?;
     let run = engine
-        .launch_run(spec(
-            &repo_entry.id,
-            "mcp-act",
-            "mcp activity",
-            Rigour::Fast,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &repo_entry.id,
+                "mcp-act",
+                "mcp activity",
+                Rigour::Fast,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     let state = engine.wait_for_run(&run, WAIT).await?;
     if state != RunState::Completed {
@@ -216,13 +220,16 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "re
 
     // Fast rigour exercises DiffReview -> crash after MCP submit_diff_signoff.
     let fast_run = engine
-        .launch_run(spec(
-            &repo_entry.id,
-            "mcp-diff",
-            "diff rescue",
-            Rigour::Fast,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &repo_entry.id,
+                "mcp-diff",
+                "diff rescue",
+                Rigour::Fast,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(
         engine.wait_for_run(&fast_run, WAIT).await?,
@@ -249,13 +256,16 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "re
 
     // Standard rigour exercises BlindJudge -> Stall after MCP submit_blind_findings.
     let std_run = engine
-        .launch_run(spec(
-            &repo_entry.id,
-            "mcp-judge",
-            "judge rescue",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &repo_entry.id,
+                "mcp-judge",
+                "judge rescue",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(
         engine.wait_for_run(&std_run, WAIT).await?,
@@ -383,7 +393,10 @@ print(json.dumps({{"type":"result","subtype":"success","is_error":False,"result"
     .await?;
     let repo_entry = engine.register_repo(&repo, None).await?;
     let run = engine
-        .launch_run(spec(&repo_entry.id, "seam5", "g", Rigour::Standard, None))
+        .launch_run(
+            spec(&repo_entry.id, "seam5", "g", Rigour::Standard, None),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
     let snap = engine.snapshot(&run).await?;
@@ -413,6 +426,7 @@ print(json.dumps({{"type":"result","subtype":"success","is_error":False,"result"
                 choice: Some("Approve & Re-run".to_owned()),
                 ..swarm_engine::DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Completed);

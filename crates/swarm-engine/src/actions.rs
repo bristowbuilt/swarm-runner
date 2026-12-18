@@ -43,13 +43,14 @@ pub(crate) fn expand_action(action: SchedulerAction) -> Vec<SchedulerAction> {
 /// council round so its recorded findings never vanish without trace.
 pub(crate) async fn record_discarded_council(
     ctx: &RunCtx,
-    actor: &str,
+    actor: swarm_core::controls::Actor,
     step_id: &str,
     round: &CouncilRound,
 ) {
     let mut msg = format!(
-        "{actor} discarded council round '{}' by re-running final check '{step_id}' \
+        "{} discarded council round '{}' by re-running final check '{step_id}' \
          ({} recorded finding(s))",
+        actor.as_str(),
         round.id,
         round.findings.len()
     );

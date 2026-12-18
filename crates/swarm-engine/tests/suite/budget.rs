@@ -2,6 +2,7 @@
 //! waits for the pause to lift), so raising the cap finishes the run without re-running it.
 
 use std::sync::Arc;
+use swarm_core::controls::Actor;
 
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::gates::{DecisionKind, DecisionStatus};
@@ -24,13 +25,16 @@ async fn budget_pause_keeps_session_and_resumes_warm() -> Res<()> {
     let h = Harness::new(true, script).await?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "budget",
-            "tickets: a1",
-            Rigour::Fast,
-            Some(1.5),
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "budget",
+                "tickets: a1",
+                Rigour::Fast,
+                Some(1.5),
+            ),
+            Actor::Owner,
+        )
         .await?;
     // Kickoff spends 1.0, the builder's turn reaches 2.0 >= 1.5: paused mid-ticket.
     assert_eq!(h.engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
@@ -55,14 +59,16 @@ async fn budget_pause_keeps_session_and_resumes_warm() -> Res<()> {
     assert_eq!(row.session_cost_usd, 1.0);
 
     // An owner resume cannot bypass the budget card.
-    assert!(h.engine.resume_run(&run).await.is_err());
+    assert!(h.engine.resume_run(&run, Actor::Owner).await.is_err());
     let raise = DecisionResolution {
         approved: true,
         choice: Some("Raise cap".to_owned()),
         new_max_cost_usd: Some(100.0),
         ..DecisionResolution::default()
     };
-    h.engine.resolve_decision(&run, &card.id, raise).await?;
+    h.engine
+        .resolve_decision(&run, &card.id, raise, Actor::Owner)
+        .await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
         RunState::Completed
@@ -191,13 +197,16 @@ async fn live_claude_cli_session_cost_is_not_inflated_across_turns_or_hub_restar
     let engine = EngineManager::open(opts, live1, ProjectCheckRegistry::new()).await?;
     let repo_entry = engine.register_repo(&repo, None).await?;
     let run = engine
-        .launch_run(spec(
-            &repo_entry.id,
-            "claude-dedup",
-            "tickets: c1",
-            Rigour::Fast,
-            Some(1.0),
-        ))
+        .launch_run(
+            spec(
+                &repo_entry.id,
+                "claude-dedup",
+                "tickets: c1",
+                Rigour::Fast,
+                Some(1.0),
+            ),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
     let card = engine
@@ -222,6 +231,7 @@ async fn live_claude_cli_session_cost_is_not_inflated_across_turns_or_hub_restar
                 new_max_cost_usd: Some(20.0),
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     assert_eq!(engine2.wait_for_run(&run, WAIT).await?, RunState::Completed);
@@ -325,13 +335,10 @@ async fn agent_pause_parks_turn_survives_hub_restart_and_respects_actor_resume()
     .await?;
     let repo_entry = engine.register_repo(&repo, None).await?;
     let run = engine
-        .launch_run(spec(
-            &repo_entry.id,
-            "agent-park",
-            "p1",
-            Rigour::Fast,
-            Some(5.0),
-        ))
+        .launch_run(
+            spec(&repo_entry.id, "agent-park", "p1", Rigour::Fast, Some(5.0)),
+            Actor::Owner,
+        )
         .await?;
     let start = std::time::Instant::now();
     while !coord_in.load(Ordering::SeqCst) && start.elapsed() < WAIT {
@@ -339,7 +346,7 @@ async fn agent_pause_parks_turn_survives_hub_restart_and_respects_actor_resume()
     }
     assert!(coord_in.load(Ordering::SeqCst));
     // Agent pauses while coordinator is mid-turn; when coordinator finishes, DispatchBuilder is held.
-    engine.pause_run_as_actor(&run, "agent").await?;
+    engine.pause_run(&run, Actor::Agent).await?;
     coord_hold.store(false, Ordering::SeqCst);
     let wait_held = std::time::Instant::now();
     loop {
@@ -371,7 +378,7 @@ async fn agent_pause_parks_turn_survives_hub_restart_and_respects_actor_resume()
     assert_eq!(snap.pause_reason, Some(PauseReason::AgentRequested));
     assert_ne!(snap.held.len(), 0);
     // Agent lifts its own AgentRequested pause -> held DispatchBuilder runs and completes.
-    engine2.resume_run_as_actor(&run, "agent").await?;
+    engine2.resume_run(&run, Actor::Agent).await?;
     assert_eq!(engine2.wait_for_run(&run, WAIT).await?, RunState::Completed);
     engine2.shutdown().await;
     Ok(())
@@ -427,20 +434,23 @@ async fn turn_cap_crossed_during_agent_pause_blocks_resume_and_refuses_agent_rej
     .await?;
     let repo_entry = engine.register_repo(&repo, None).await?;
     let run = engine
-        .launch_run(spec(
-            &repo_entry.id,
-            "cap-pause",
-            "tickets: p1",
-            Rigour::Tweak,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &repo_entry.id,
+                "cap-pause",
+                "tickets: p1",
+                Rigour::Tweak,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     let start = std::time::Instant::now();
     while !entered.load(Ordering::SeqCst) && start.elapsed() < WAIT {
         tokio::time::sleep(std::time::Duration::from_millis(15)).await;
     }
     assert!(entered.load(Ordering::SeqCst));
-    engine.pause_run_as_actor(&run, "agent").await?;
+    engine.pause_run(&run, Actor::Agent).await?;
     hold.store(false, Ordering::SeqCst);
 
     let snap = loop {
@@ -457,13 +467,13 @@ async fn turn_cap_crossed_during_agent_pause_blocks_resume_and_refuses_agent_rej
         .ok_or("expected budget_turn_cap card during pause")?
         .clone();
     assert_eq!(snap.pause_reason, Some(PauseReason::BudgetExceeded));
-    assert!(engine.resume_run_as_actor(&run, "agent").await.is_err());
+    assert!(engine.resume_run(&run, Actor::Agent).await.is_err());
     let rej = DecisionResolution {
         approved: false,
         ..DecisionResolution::default()
     };
     let rej_err = engine
-        .resolve_decision_as_actor(&run, &card.id, rej, "agent")
+        .resolve_decision(&run, &card.id, rej, Actor::Agent)
         .await
         .err()
         .ok_or("agent reject must fail")?;
@@ -474,7 +484,7 @@ async fn turn_cap_crossed_during_agent_pause_blocks_resume_and_refuses_agent_rej
         ..DecisionResolution::default()
     };
     engine
-        .resolve_decision_as_actor(&run, &card.id, raise, "agent")
+        .resolve_decision(&run, &card.id, raise, Actor::Agent)
         .await?;
     assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Completed);
     engine.shutdown().await;

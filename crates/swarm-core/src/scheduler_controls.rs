@@ -3,15 +3,14 @@
 //! (re-run, waive via gate override, reassign & re-run, proceed without judge).
 
 use crate::baseline::{BASELINE_FAULT_GATE_ID, BASELINE_RED_GATE_ID, is_baseline_proceed_choice};
-use crate::controls::{EnvironmentFaultChoice, ModelReassignment, ReducedCouncilRecord};
+use crate::controls::{Actor, EnvironmentFaultChoice, ModelReassignment, ReducedCouncilRecord};
 use crate::council::CouncilRound;
 use crate::error::CoreError;
 use crate::gates::{DecisionCard, DecisionKind, DecisionStatus};
 use crate::ids::{DecisionCardId, MemberName};
 use crate::scheduler_baseline::proceed_past_baseline;
 use crate::scheduler_control_rules::{
-    apply_model_reassignment, is_action_moot_for_card, is_owner_actor,
-    require_agent_control_allowed,
+    apply_model_reassignment, is_action_moot_for_card, require_agent_control_allowed,
 };
 use crate::scheduler_council::apply_council_outcome;
 use crate::scheduler_final::{combine_work_failures, unresolved_final_work_failures};
@@ -26,10 +25,10 @@ use crate::scheduler_types::{RunSnapshot, RunState};
 pub(crate) fn handle_step_rerun_requested(
     snapshot: &mut RunSnapshot,
     step_id: &str,
-    actor: &str,
+    actor: Actor,
     inflight: &[SchedulerAction],
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    if !is_owner_actor(actor) {
+    if !actor.is_owner() {
         require_agent_control_allowed(snapshot, &format!("re-run step '{step_id}'"))?;
     } else if let Some(card) = snapshot.pending_card() {
         return Err(CoreError::InvalidTransition {
@@ -44,14 +43,6 @@ pub(crate) fn handle_step_rerun_requested(
     }
     let action = prepare_step_rerun_checked(snapshot, step_id, true, actor, inflight)?;
     Ok(vec![action])
-}
-
-pub(crate) fn handle_model_reassigned(
-    snapshot: &mut RunSnapshot,
-    reassignment: ModelReassignment,
-    inflight: &[SchedulerAction],
-) -> Result<Vec<SchedulerAction>, CoreError> {
-    apply_model_reassignment(snapshot, reassignment, inflight)
 }
 
 /// Resolves an approved `DecisionKind::EnvironmentFault` card across baseline cards and
@@ -166,7 +157,7 @@ pub(crate) fn reassign_reruns(
             "choice 'reassign' requires a model reassignment".to_owned(),
         ));
     };
-    handle_model_reassigned(snapshot, reassignment, &[])?;
+    apply_model_reassignment(snapshot, reassignment, &[])?;
     let mut actions = prepare_many_reruns(snapshot, reruns, force_check)?;
     for action in &mut actions {
         match action {

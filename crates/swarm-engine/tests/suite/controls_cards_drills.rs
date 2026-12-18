@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use swarm_core::controls::Actor;
 
 use swarm_checks::{BoxFuture, CheckContext, CheckError, ProjectCheck, ProjectCheckRegistry};
 use swarm_core::council::CouncilOutcome;
@@ -29,13 +30,16 @@ async fn waive_check_from_env_card_reports_waived_in_judge_brief() -> Res<()> {
     )?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "waive-env",
-            "tickets: w1",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "waive-env",
+                "tickets: w1",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     let card = wait_env_card(&h, &run).await?;
     assert!(card.options.iter().any(|o| o == "Waive Check"));
@@ -50,6 +54,7 @@ async fn waive_check_from_env_card_reports_waived_in_judge_brief() -> Res<()> {
                 note: Some("tool not installed".to_owned()),
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     assert_eq!(
@@ -119,13 +124,16 @@ async fn proceed_without_judge_records_reduced_council_and_informs_later_judges(
     let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "drop-judge",
-            "tickets: d1",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "drop-judge",
+                "tickets: d1",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     let card = wait_env_card(&h, &run).await?;
     assert!(card.options.iter().any(|o| o == "Proceed Without Judge"));
@@ -140,6 +148,7 @@ async fn proceed_without_judge_records_reduced_council_and_informs_later_judges(
                 note: Some("gemini out of quota".to_owned()),
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     assert_eq!(
@@ -268,13 +277,16 @@ async fn mixed_final_batch_waiving_visual_wakes_coordinator_for_verify_failure()
     let h = Harness::with_checks(true, script, checks).await?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "mixed-waive",
-            "tickets: m1",
-            Rigour::Fast,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "mixed-waive",
+                "tickets: m1",
+                Rigour::Fast,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     let card = wait_env_card(&h, &run).await?;
     assert!(card.title.contains("visual"), "{}", card.title);
@@ -296,6 +308,7 @@ async fn mixed_final_batch_waiving_visual_wakes_coordinator_for_verify_failure()
                 note: Some("no browser".to_owned()),
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     let card2 = wait_env_card(&h, &run).await?;
@@ -319,6 +332,7 @@ async fn mixed_final_batch_waiving_visual_wakes_coordinator_for_verify_failure()
                 note: Some("still no browser".to_owned()),
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     assert_eq!(
@@ -396,13 +410,16 @@ async fn incomplete_coverage_council_card_reruns_judge_without_waiving_council()
     let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "cov-rerun",
-            "tickets: c1",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "cov-rerun",
+                "tickets: c1",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(h.engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
     let snap = h.engine.snapshot(&run).await?;
@@ -422,6 +439,7 @@ async fn incomplete_coverage_council_card_reruns_judge_without_waiving_council()
                     choice: Some("Cancel Run".to_owned()),
                     ..DecisionResolution::default()
                 },
+                Actor::Owner
             )
             .await
             .is_err()
@@ -437,6 +455,7 @@ async fn incomplete_coverage_council_card_reruns_judge_without_waiving_council()
                 choice: Some("Re-run Judge".to_owned()),
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     assert_eq!(

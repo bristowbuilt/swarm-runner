@@ -9,6 +9,7 @@ use swarm_checks::{
     load_effective_config_at_base, load_repo_config_at_base, load_rules_at_base,
 };
 use swarm_core::config::validate_cost_cap;
+use swarm_core::controls::Actor;
 use swarm_core::ids::{CommitSha, RepoId, RunId, TicketId};
 use swarm_core::paths::protected_check_paths;
 use swarm_core::ports::DriverKind;
@@ -48,8 +49,8 @@ pub(crate) struct LaunchRequest {
     pub spec: LaunchSpec,
     /// The audited local-CLI waiver for owner-decision-only gates.
     pub cli_override_reason: Option<String>,
-    /// Caller authority (`"owner"` or `"agent"`).
-    pub actor: String,
+    /// Caller authority (`Owner` or `Agent`).
+    pub actor: Actor,
 }
 
 /// Tweak is one builder on the whole tree: its single pre-split ticket.
@@ -269,7 +270,7 @@ pub(crate) async fn launch(
     let launched = async {
         let tree = compute_code_tree_oid(repo, base_sha.as_str()).await?;
         let required = required_checks(shared, &req, &prepared, &workspaces, &base_sha).await?;
-        let budget = resolve_launch_budget(&prepared.config.budget, max_cost_usd, &req.actor)?;
+        let budget = resolve_launch_budget(&prepared.config.budget, max_cost_usd, req.actor)?;
         let mut snapshot = RunSnapshot::new(
             req.repo.id.clone(),
             run_id.clone(),
@@ -326,10 +327,10 @@ pub(crate) async fn launch(
 fn resolve_launch_budget(
     configured: &swarm_core::types::BudgetConfig,
     requested_cost: Option<f64>,
-    actor: &str,
+    actor: Actor,
 ) -> Result<swarm_core::types::BudgetConfig, EngineError> {
     let mut budget = configured.clone();
-    if !actor.trim().eq_ignore_ascii_case("owner") {
+    if !actor.is_owner() {
         if let Some(requested) = requested_cost {
             if let Some(ceiling) = budget.max_cost_usd
                 && requested > ceiling

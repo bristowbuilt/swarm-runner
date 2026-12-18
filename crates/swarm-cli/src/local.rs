@@ -138,7 +138,11 @@ pub(crate) async fn run_in_process(g: &Global, a: &RunArgs) -> Result<Option<Val
         let req = launch_request(&conn.target, a).await?;
         let launched = match override_reason {
             Some(reason) => service.launch_run_with_cli_override(req, reason).await?,
-            None => service.launch_run(req).await?,
+            None => {
+                service
+                    .launch_run(req, swarm_core::controls::Actor::Owner)
+                    .await?
+            }
         };
         let state = wait_for(&conn.target, &launched.run_id).await?;
         let mut val =

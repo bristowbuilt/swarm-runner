@@ -5,6 +5,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
+use swarm_core::controls::Actor;
 
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::controls::ModelTarget;
@@ -38,7 +39,7 @@ fn owner_reassign(
         model: model.to_owned(),
         override_family_rule,
         reason: override_family_rule.then(|| "owner override".to_owned()),
-        actor: "owner".to_owned(),
+        actor: Actor::Owner,
     }
 }
 
@@ -142,13 +143,16 @@ async fn reassign_validates_symmetric_authors_pre_council_judges_and_verifier_ro
     jig(&h, dir.path(), "exit 0\n")?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "reassign-sym",
-            "tickets: t1",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "reassign-sym",
+                "tickets: t1",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     h.wait_until(&run, |_| build_entered.load(Ordering::SeqCst))
         .await?;
@@ -184,6 +188,7 @@ async fn reassign_validates_symmetric_authors_pre_council_judges_and_verifier_ro
                 choice: Some("Approve & Re-run".to_owned()),
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     assert_eq!(
@@ -220,13 +225,16 @@ async fn verifier_role_reassignment_with_override_updates_expected_judges_and_co
     let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "role-verifier",
-            "tickets: v1",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "role-verifier",
+                "tickets: v1",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     let card = wait_env_card(&h, &run).await?;
     assert!(card.title.contains("@judge-1-2"), "{}", card.title);
@@ -243,7 +251,7 @@ async fn verifier_role_reassignment_with_override_updates_expected_judges_and_co
                 model: "claude-sonnet".to_owned(),
                 override_family_rule: false,
                 reason: None,
-                actor: "owner".to_owned(),
+                actor: Actor::Owner,
             },
         )
         .await
@@ -266,7 +274,7 @@ async fn verifier_role_reassignment_with_override_updates_expected_judges_and_co
                 model: "claude-sonnet".to_owned(),
                 override_family_rule: true,
                 reason: Some("gemini down".to_owned()),
-                actor: "owner".to_owned(),
+                actor: Actor::Owner,
             },
         )
         .await?;
@@ -287,6 +295,7 @@ async fn verifier_role_reassignment_with_override_updates_expected_judges_and_co
                 choice: Some("Approve & Re-run".to_owned()),
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     assert_eq!(

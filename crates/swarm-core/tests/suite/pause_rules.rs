@@ -1,5 +1,6 @@
 //! One rule for work during a pause, and the environment-fault card's re-run record.
 
+use swarm_core::controls::Actor;
 use swarm_core::gates::{DecisionStatus, ProofKind, ProofRecord};
 use swarm_core::ids::SpecId;
 use swarm_core::ports::{CheckStatus, TurnStatus};
@@ -366,7 +367,7 @@ fn halt_card_survives_moot_pruning_and_preserves_owner_pause() -> R {
             new_max_turns_per_worker: None,
             reassignment: None,
             drop_judge: None,
-            actor: "owner".to_owned(),
+            actor: Actor::Owner,
         },
     )?;
     assert_eq!(after_approve, Vec::new());
@@ -397,7 +398,11 @@ fn resolve_budget_as(
             new_max_turns_per_worker,
             reassignment: None,
             drop_judge: None,
-            actor: actor.to_owned(),
+            actor: if actor == "owner" {
+                Actor::Owner
+            } else {
+                Actor::Agent
+            },
         },
     )
 }

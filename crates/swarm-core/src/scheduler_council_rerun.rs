@@ -1,7 +1,7 @@
 //! Pure scheduler re-run preparation and round-level controls for blind-council steps
 //! (`StartBlindCouncil`, `StartTraceAudit`, and `StartCouncilFixRound`).
 
-use crate::controls::DroppedJudge;
+use crate::controls::{Actor, DroppedJudge};
 use crate::council::{CouncilOutcome, CouncilRound, CouncilStatus};
 use crate::error::CoreError;
 use crate::ids::MemberName;
@@ -184,7 +184,7 @@ pub(crate) fn prepare_council_rerun(
     step_id: &str,
     action: SchedulerAction,
     force_check: bool,
-    actor: &str,
+    actor: Actor,
     inflight: &[SchedulerAction],
 ) -> Result<SchedulerAction, CoreError> {
     let stage = snapshot.stage();

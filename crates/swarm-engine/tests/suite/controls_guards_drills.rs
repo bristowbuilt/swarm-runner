@@ -7,6 +7,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use swarm_core::controls::Actor;
 
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::council::CouncilStatus;
@@ -45,19 +46,19 @@ async fn assert_refuses_council_fixing_reruns(
         .id;
     assert!(
         h.engine
-            .rerun_step(run, &format!("turn-{j1_id}"), "owner")
+            .rerun_step(run, &format!("turn-{j1_id}"), Actor::Owner)
             .await
             .is_err()
     );
     assert!(
         h.engine
-            .rerun_step(run, &format!("turn-{audit_id}"), "owner")
+            .rerun_step(run, &format!("turn-{audit_id}"), Actor::Owner)
             .await
             .is_err()
     );
     assert!(
         h.engine
-            .rerun_step(run, &format!("turn-{j1_id}"), "agent")
+            .rerun_step(run, &format!("turn-{j1_id}"), Actor::Agent)
             .await
             .is_err()
     );
@@ -98,13 +99,16 @@ async fn rerun_refuses_inflight_merge_and_council_fixing_then_completes_cleanly(
     )?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "rerun-guards",
-            "tickets: m1 m2",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "rerun-guards",
+                "tickets: m1 m2",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     let snap = h
         .wait_until(&run, |s| {
@@ -130,7 +134,7 @@ async fn rerun_refuses_inflight_merge_and_council_fixing_then_completes_cleanly(
         .ok_or("missing passed fast check for queued ticket")?;
     let err = h
         .engine
-        .rerun_step(&run, &format!("proof-{fast_id}"), "owner")
+        .rerun_step(&run, &format!("proof-{fast_id}"), Actor::Owner)
         .await
         .err()
         .ok_or("expected fast-check rerun refusal while MergeQueued / merge in flight")?;
@@ -170,13 +174,16 @@ async fn ticket_cancel_prunes_moot_card_step_without_dead_ending() -> Res<()> {
     )?;
     let run1 = h1
         .engine
-        .launch_run(spec(
-            &h1.repo_entry.id,
-            "moot-card",
-            "tickets: t1 t2",
-            Rigour::Fast,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h1.repo_entry.id,
+                "moot-card",
+                "tickets: t1 t2",
+                Rigour::Fast,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     let snap1 = h1
         .wait_until(&run1, |s| {
@@ -186,7 +193,7 @@ async fn ticket_cancel_prunes_moot_card_step_without_dead_ending() -> Res<()> {
         .await?;
     let card1 = snap1.pending_card().ok_or("no card")?.clone();
     h1.engine
-        .cancel_ticket(&run1, &TicketId::parse("t1")?)
+        .cancel_ticket(&run1, &TicketId::parse("t1")?, Actor::Owner)
         .await?;
     let after_cancel = h1.engine.snapshot(&run1).await?;
     let remaining_card = after_cancel.pending_card().ok_or("t2 card should remain")?;
@@ -200,6 +207,7 @@ async fn ticket_cancel_prunes_moot_card_step_without_dead_ending() -> Res<()> {
                 approved: true,
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     assert_eq!(
@@ -226,17 +234,20 @@ async fn owner_pause_survives_environment_fault_until_owner_resumes() -> Res<()>
     )?;
     let run2 = h2
         .engine
-        .launch_run(spec(
-            &h2.repo_entry.id,
-            "owner-pause",
-            "tickets: p1",
-            Rigour::Fast,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h2.repo_entry.id,
+                "owner-pause",
+                "tickets: p1",
+                Rigour::Fast,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     h2.wait_until(&run2, |_| dir2.path().join("fast_started").exists())
         .await?;
-    h2.engine.pause_run(&run2).await?;
+    h2.engine.pause_run(&run2, Actor::Owner).await?;
     let _ = std::fs::remove_file(dir2.path().join("hold_fast"));
     let paused = h2
         .wait_until(&run2, |s| {
@@ -256,6 +267,7 @@ async fn owner_pause_survives_environment_fault_until_owner_resumes() -> Res<()>
                 approved: true,
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     let still_paused = h2.engine.snapshot(&run2).await?;
@@ -269,7 +281,7 @@ async fn owner_pause_survives_environment_fault_until_owner_resumes() -> Res<()>
         "{:?}",
         still_paused.held
     );
-    h2.engine.resume_run(&run2).await?;
+    h2.engine.resume_run(&run2, Actor::Owner).await?;
     assert_eq!(
         h2.engine.wait_for_run(&run2, WAIT).await?,
         RunState::Completed
@@ -384,13 +396,16 @@ async fn two_judges_hitting_zero_budget_do_not_collapse_in_card_dedup() -> Res<(
     .await?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "both-judges-budget",
-            "g",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "both-judges-budget",
+                "g",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     let card = h
         .wait_until(&run, |s| {
@@ -410,6 +425,7 @@ async fn two_judges_hitting_zero_budget_do_not_collapse_in_card_dedup() -> Res<(
                 choice: Some("Approve & Re-run".to_owned()),
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     assert_eq!(

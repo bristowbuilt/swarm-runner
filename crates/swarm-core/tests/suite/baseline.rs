@@ -5,6 +5,7 @@ use swarm_core::baseline::{
     BASELINE_PROCEED_CHOICE, BASELINE_RED_GATE_ID, BaselineFailure, BaselineMatch, CommandFailure,
     FailureSignature, build_failure_signature, compare_failure_to_baseline,
 };
+use swarm_core::controls::Actor;
 use swarm_core::gates::{DecisionStatus, ProofKind};
 use swarm_core::ports::CheckStatus;
 use swarm_core::scheduler::{
@@ -182,7 +183,7 @@ fn per_kind_final_check_reruns_do_not_conflict_and_baseline_card_quotes_stages()
             &mut snap,
             SchedulerEvent::StepRerunRequested {
                 step_id: p_vis.clone(),
-                actor: "owner".to_owned(),
+                actor: Actor::Owner,
                 inflight: vec![full_inflight.clone()],
             },
         )
@@ -193,7 +194,7 @@ fn per_kind_final_check_reruns_do_not_conflict_and_baseline_card_quotes_stages()
             &mut snap,
             SchedulerEvent::StepRerunRequested {
                 step_id: p_full.clone(),
-                actor: "owner".to_owned(),
+                actor: Actor::Owner,
                 inflight: vec![full_inflight],
             },
         )
@@ -202,7 +203,7 @@ fn per_kind_final_check_reruns_do_not_conflict_and_baseline_card_quotes_stages()
     adv(
         &mut snap,
         SchedulerEvent::OwnerPaused {
-            actor: "owner".to_owned(),
+            actor: Actor::Owner,
         },
     )?;
     for step_id in [p_full, p_vis] {
@@ -210,7 +211,7 @@ fn per_kind_final_check_reruns_do_not_conflict_and_baseline_card_quotes_stages()
             &mut snap,
             SchedulerEvent::StepRerunRequested {
                 step_id,
-                actor: "owner".to_owned(),
+                actor: Actor::Owner,
                 inflight: Vec::new(),
             },
         )?;
@@ -255,7 +256,7 @@ fn unparsed_baseline_card_states_failure_cannot_be_matched_and_final_check_fails
             new_max_turns_per_worker: None,
             reassignment: None,
             drop_judge: None,
-            actor: "owner".to_owned(),
+            actor: Actor::Owner,
         },
     )?;
     assert!(matches!(

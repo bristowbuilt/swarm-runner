@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+use swarm_core::controls::Actor;
 
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::gates::ProofKind;
@@ -131,13 +132,10 @@ async fn checks_leave_run_root_and_builder_worktrees_clean_when_cargo_generates_
     .await?;
     let repo_entry = engine.register_repo(&repo, None).await?;
     let run = engine
-        .launch_run(spec(
-            &repo_entry.id,
-            "lock-iso",
-            "add sub",
-            Rigour::Fast,
-            None,
-        ))
+        .launch_run(
+            spec(&repo_entry.id, "lock-iso", "add sub", Rigour::Fast, None),
+            Actor::Owner,
+        )
         .await?;
     let state = engine.wait_for_run(&run, Duration::from_secs(120)).await?;
     if state != RunState::Completed {
@@ -374,7 +372,10 @@ async fn rescued_mcp_submission_records_elapsed_duration_and_preserves_driver_us
     .await?;
     let repo_entry = engine.register_repo(&repo, None).await?;
     let run = engine
-        .launch_run(spec(&repo_entry.id, "rescue", "r1", Rigour::Fast, None))
+        .launch_run(
+            spec(&repo_entry.id, "rescue", "r1", Rigour::Fast, None),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Completed);
 
@@ -441,13 +442,16 @@ async fn failed_check_worktree_cleanup_does_not_discard_check_result() -> Res<()
 
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "cleanup-err",
-            "tickets: c1",
-            Rigour::Fast,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "cleanup-err",
+                "tickets: c1",
+                Rigour::Fast,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     let state = h.engine.wait_for_run(&run, WAIT).await?;
     let snap = h.engine.snapshot(&run).await?;

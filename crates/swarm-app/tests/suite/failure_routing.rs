@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use swarm_core::controls::Actor;
 
 use swarm_app::{
     AppQueryResult, AppService, LaunchRunRequest, RegisterRepoRequest, ResolveDecisionRequest,
@@ -157,7 +158,7 @@ impl Drill {
     async fn launch(&self, rigour: Rigour) -> Res<RunId> {
         let path = self.repo.to_string_lossy().into_owned();
         let register = RegisterRepoRequest { path, name: None };
-        let repo_id = self.service.register_repo(register).await?.id;
+        let repo_id = self.service.register_repo(register, Actor::Owner).await?.id;
         let launch = LaunchRunRequest {
             repo_id,
             title: "drill".to_owned(),
@@ -166,7 +167,7 @@ impl Drill {
             max_cost_usd: None,
             opt_in_flags: BTreeSet::new(),
         };
-        Ok(self.service.launch_run(launch).await?.run_id)
+        Ok(self.service.launch_run(launch, Actor::Owner).await?.run_id)
     }
 
     async fn settle(&self, run: &RunId, want: RunState) -> Res<()> {
@@ -206,7 +207,7 @@ impl Drill {
             ..ResolveDecisionRequest::default()
         };
         self.service
-            .resolve_decision(run, &card.id, approve)
+            .resolve_decision(run, &card.id, approve, Actor::Owner)
             .await?;
         Ok(())
     }

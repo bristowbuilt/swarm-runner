@@ -1,7 +1,7 @@
 //! Engine-side handler controls: step re-runs, runtime model reassignment validation &
 //! application, and actor-authenticated scheduler event submission.
 
-use swarm_core::controls::{ModelReassignment, ModelReassignmentInput, ModelTarget};
+use swarm_core::controls::{Actor, ModelReassignment, ModelReassignmentInput, ModelTarget};
 use swarm_core::gates::DecisionStatus;
 use swarm_core::ids::{DecisionCardId, MemberName, RunId, TicketId};
 use swarm_core::ports::{DomainEvent, DriverKind};
@@ -17,16 +17,6 @@ use crate::model_controls::validate_reassignment;
 use crate::model_router::resolve_model_choice;
 use crate::time::now_utc;
 
-/// Normalises any external control actor (`"owner"` or `"agent"`). Never allows an external
-/// caller to supply the engine-internal `"coordinator"` actor.
-fn normalize_external_actor(actor: &str) -> &'static str {
-    if actor.trim().eq_ignore_ascii_case("owner") {
-        "owner"
-    } else {
-        "agent"
-    }
-}
-
 /// Validated input to [`EngineManager::reassign_model`].
 #[derive(Debug, Clone)]
 pub struct ReassignModelSpec {
@@ -36,7 +26,7 @@ pub struct ReassignModelSpec {
     pub model: String,
     pub override_family_rule: bool,
     pub reason: Option<String>,
-    pub actor: String,
+    pub actor: Actor,
 }
 
 impl EngineManager {
@@ -68,13 +58,8 @@ impl EngineManager {
             actor,
         } = &event
         {
-            let sender = if actor.trim().eq_ignore_ascii_case("owner") {
-                "owner"
-            } else {
-                "agent"
-            };
             store
-                .post_message(channel, sender, message, &now_utc())
+                .post_message(channel, actor.as_str(), message, &now_utc())
                 .await?;
         }
         if prev.state != snap.state {
@@ -106,7 +91,7 @@ impl EngineManager {
         &self,
         run_id: &RunId,
         step_id: &str,
-        actor: &str,
+        actor: Actor,
     ) -> Result<(), EngineError> {
         let step = step_id.trim();
         if step.is_empty() {
@@ -114,123 +99,114 @@ impl EngineManager {
         }
         let event = SchedulerEvent::StepRerunRequested {
             step_id: step.to_owned(),
-            actor: normalize_external_actor(actor).to_owned(),
+            actor: actor.external(),
             inflight: Vec::new(),
         };
         self.submit(run_id, event).await
     }
 
     /// Pauses a run under `actor`; authority and pause-reason rules live in the scheduler.
-    pub async fn pause_run_as_actor(&self, run_id: &RunId, actor: &str) -> Result<(), EngineError> {
+    pub async fn pause_run(&self, run_id: &RunId, actor: Actor) -> Result<(), EngineError> {
         self.advance(
             run_id,
             SchedulerEvent::OwnerPaused {
-                actor: normalize_external_actor(actor).to_owned(),
+                actor: actor.external(),
             },
         )
         .await
     }
 
     /// Resumes a paused run under `actor`; authority rules live in the scheduler.
-    pub async fn resume_run_as_actor(
-        &self,
-        run_id: &RunId,
-        actor: &str,
-    ) -> Result<(), EngineError> {
+    pub async fn resume_run(&self, run_id: &RunId, actor: Actor) -> Result<(), EngineError> {
         self.submit(
             run_id,
             SchedulerEvent::OwnerResumed {
-                actor: normalize_external_actor(actor).to_owned(),
+                actor: actor.external(),
             },
         )
         .await
     }
 
     /// Cancels a run under `actor`; open-card and owner-pause rules live in the scheduler.
-    pub async fn cancel_run_as_actor(
-        &self,
-        run_id: &RunId,
-        actor: &str,
-    ) -> Result<(), EngineError> {
+    pub async fn cancel_run(&self, run_id: &RunId, actor: Actor) -> Result<(), EngineError> {
         self.advance(
             run_id,
             SchedulerEvent::OwnerCancelled {
-                actor: normalize_external_actor(actor).to_owned(),
+                actor: actor.external(),
             },
         )
         .await
     }
 
     /// Retries a ticket under `actor`; open-card and owner-pause rules live in the scheduler.
-    pub async fn retry_ticket_as_actor(
+    pub async fn retry_ticket(
         &self,
         run_id: &RunId,
         ticket: &TicketId,
-        actor: &str,
+        actor: Actor,
     ) -> Result<(), EngineError> {
         self.submit(
             run_id,
             SchedulerEvent::TicketRetried {
                 ticket_id: ticket.clone(),
-                actor: normalize_external_actor(actor).to_owned(),
+                actor: actor.external(),
             },
         )
         .await
     }
 
     /// Cancels a ticket under `actor`; open-card and owner-pause rules live in the scheduler.
-    pub async fn cancel_ticket_as_actor(
+    pub async fn cancel_ticket(
         &self,
         run_id: &RunId,
         ticket: &TicketId,
-        actor: &str,
+        actor: Actor,
     ) -> Result<(), EngineError> {
         self.submit(
             run_id,
             SchedulerEvent::TicketCancelled {
                 ticket_id: ticket.clone(),
-                actor: normalize_external_actor(actor).to_owned(),
+                actor: actor.external(),
             },
         )
         .await
     }
 
-    /// Posts a steering message under `actor`; validated and authorised inside the scheduler
-    /// before stamping the board message with `owner` or `agent`.
-    pub async fn steer_as_actor(
+    /// Posts a steering message under `actor`; validated and authorised inside the scheduler.
+    pub async fn steer(
         &self,
         run_id: &RunId,
         channel: &str,
         message: &str,
-        actor: &str,
+        actor: Actor,
     ) -> Result<(), EngineError> {
         self.advance(
             run_id,
             SchedulerEvent::RunSteered {
                 channel: channel.to_owned(),
                 message: message.to_owned(),
-                actor: normalize_external_actor(actor).to_owned(),
+                actor: actor.external(),
             },
         )
         .await
     }
 
-    /// Resolves a decision card under an authenticated `actor` (`"owner"` or `"agent"`).
+    /// Resolves a decision card under an authenticated `actor`.
     /// Authority is enforced by the scheduler (`check_decision_resolution_authority`).
-    pub async fn resolve_decision_as_actor(
+    pub async fn resolve_decision(
         &self,
         run_id: &RunId,
         card_id: &DecisionCardId,
         resolution: DecisionResolution,
-        actor: &str,
+        actor: Actor,
     ) -> Result<(), EngineError> {
-        let actor = normalize_external_actor(actor);
+        let actor = actor.external();
         let status = if resolution.approved {
             DecisionStatus::Approved
         } else {
             DecisionStatus::Rejected
         };
-        if actor != "owner" && resolution.approved && resolution.reassign.is_some() {
+        if !actor.is_owner() && resolution.approved && resolution.reassign.is_some() {
             let snap = self.snapshot(run_id).await?;
             if let Some(card) = snap.decisions.iter().find(|c| &c.id == card_id) {
                 check_decision_resolution_authority(
@@ -259,7 +235,7 @@ impl EngineManager {
             new_max_turns_per_worker: resolution.new_max_turns_per_worker,
             reassignment,
             drop_judge: resolution.drop_judge,
-            actor: actor.to_owned(),
+            actor,
         };
         self.submit(run_id, event).await
     }
@@ -278,45 +254,27 @@ impl EngineManager {
                 snap.state.as_str()
             )));
         }
-        let actor = normalize_external_actor(&spec.actor);
-        if actor != "owner" && spec.override_family_rule {
+        let actor = spec.actor.external();
+        if !actor.is_owner() && spec.override_family_rule {
             return Err(EngineError::Conflict(
                 "overriding cross-family model rules is owner-only; the owner must approve \
                  it in the Hub UI or local CLI, never through MCP"
                     .to_owned(),
             ));
         }
-        let (config, available) = self.effective_config_and_drivers(run_id).await?;
-        let members = self.list_members(run_id).await?;
-        let blinded = is_blind_target(&snap, &members, &spec.target);
-        let choice = resolve_model_choice(
-            &config,
-            &available,
-            spec.driver,
-            &spec.provider,
-            &spec.model,
-            blinded,
-        )?;
-        let family_rule_override = validate_reassignment(
-            &config,
-            &available,
-            &snap,
-            &members,
-            &spec.target,
-            &choice,
-            spec.override_family_rule,
-        )?;
-        let reassignment = ModelReassignment {
-            target: spec.target,
-            driver: choice.driver,
-            provider: choice.provider,
-            model: choice.model,
-            family: choice.family,
-            family_rule_override,
-            actor: actor.to_owned(),
-            reason: spec.reason,
-            created_at_utc: now_utc(),
-        };
+        let reassignment = self
+            .build_reassignment(
+                run_id,
+                &snap,
+                spec.target,
+                spec.driver,
+                &spec.provider,
+                &spec.model,
+                spec.override_family_rule,
+                spec.reason,
+                actor,
+            )
+            .await?;
         self.advance(
             run_id,
             SchedulerEvent::ModelReassigned {
@@ -335,32 +293,55 @@ impl EngineManager {
         run_id: &RunId,
         card_id: &DecisionCardId,
         input: ModelReassignmentInput,
-        actor: &str,
+        actor: Actor,
     ) -> Result<ModelReassignment, EngineError> {
         let snap = self.snapshot(run_id).await?;
         let target = match input.target {
             Some(t) => t,
             None => self.infer_card_turn_target(run_id, &snap, card_id).await?,
         };
-        let (config, available) = self.effective_config_and_drivers(run_id).await?;
-        let members = self.list_members(run_id).await?;
-        let blinded = is_blind_target(&snap, &members, &target);
-        let choice = resolve_model_choice(
-            &config,
-            &available,
+        self.build_reassignment(
+            run_id,
+            &snap,
+            target,
             input.driver,
             &input.provider,
             &input.model,
-            blinded,
-        )?;
+            input.override_family_rule,
+            input.reason,
+            actor,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared reassignment resolution helper for reassign_model and card approval"
+    )]
+    async fn build_reassignment(
+        &self,
+        run_id: &RunId,
+        snap: &RunSnapshot,
+        target: ModelTarget,
+        driver: Option<DriverKind>,
+        provider: &str,
+        model: &str,
+        override_family_rule: bool,
+        reason: Option<String>,
+        actor: Actor,
+    ) -> Result<ModelReassignment, EngineError> {
+        let (config, available) = self.effective_config_and_drivers(run_id).await?;
+        let members = self.list_members(run_id).await?;
+        let blinded = is_blind_target(snap, &members, &target);
+        let choice = resolve_model_choice(&config, &available, driver, provider, model, blinded)?;
         let family_rule_override = validate_reassignment(
             &config,
             &available,
-            &snap,
+            snap,
             &members,
             &target,
             &choice,
-            input.override_family_rule,
+            override_family_rule,
         )?;
         Ok(ModelReassignment {
             target,
@@ -369,8 +350,8 @@ impl EngineManager {
             model: choice.model,
             family: choice.family,
             family_rule_override,
-            actor: actor.to_owned(),
-            reason: input.reason,
+            actor,
+            reason,
             created_at_utc: now_utc(),
         })
     }

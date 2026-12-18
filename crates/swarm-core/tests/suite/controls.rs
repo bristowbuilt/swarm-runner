@@ -2,7 +2,7 @@
 //! model reassignment while paused, and environment-fault card choices (waive, reassign,
 //! proceed without judge).
 
-use swarm_core::controls::{ModelReassignment, ModelTarget};
+use swarm_core::controls::{Actor, ModelReassignment, ModelTarget};
 use swarm_core::council::{CouncilOutcome, CouncilStatus, FindingSeverity};
 use swarm_core::gates::{DecisionKind, DecisionStatus, ProofKind};
 use swarm_core::ports::{CheckStatus, TurnStatus};
@@ -29,7 +29,7 @@ fn reassignment(
         model: model.to_owned(),
         family,
         family_rule_override: override_rule.map(str::to_owned),
-        actor: "owner".to_owned(),
+        actor: Actor::Owner,
         reason: None,
         created_at_utc: "2026-12-17T00:00:00Z".to_owned(),
     }
@@ -69,7 +69,7 @@ fn rerun_is_refused_on_terminal_runs_open_cards_and_merged_tickets() -> R {
         &mut snap,
         SchedulerEvent::StepRerunRequested {
             step_id: "proof-2".to_owned(),
-            actor: "owner".to_owned(),
+            actor: Actor::Owner,
             inflight: Vec::new(),
         },
     )
@@ -124,7 +124,7 @@ fn rerun_is_refused_on_terminal_runs_open_cards_and_merged_tickets() -> R {
         &mut snap,
         SchedulerEvent::StepRerunRequested {
             step_id: "proof-3".to_owned(),
-            actor: "owner".to_owned(),
+            actor: Actor::Owner,
             inflight: Vec::new(),
         },
     )?;
@@ -137,14 +137,14 @@ fn rerun_is_refused_on_terminal_runs_open_cards_and_merged_tickets() -> R {
     adv(
         &mut snap,
         SchedulerEvent::OwnerCancelled {
-            actor: "owner".to_owned(),
+            actor: Actor::Owner,
         },
     )?;
     let err = WorkflowScheduler::advance(
         &mut snap,
         SchedulerEvent::StepRerunRequested {
             step_id: "proof-3".to_owned(),
-            actor: "owner".to_owned(),
+            actor: Actor::Owner,
             inflight: Vec::new(),
         },
     )
@@ -230,7 +230,7 @@ fn environment_fault_card_choices_waive_and_proceed_without_judge_enforce_rules(
             new_max_turns_per_worker: None,
             reassignment: None,
             drop_judge: None,
-            actor: "owner".to_owned(),
+            actor: Actor::Owner,
         },
     )?;
     assert!(
@@ -304,7 +304,7 @@ fn environment_fault_card_choices_waive_and_proceed_without_judge_enforce_rules(
             new_max_turns_per_worker: None,
             reassignment: None,
             drop_judge: None,
-            actor: "owner".to_owned(),
+            actor: Actor::Owner,
         },
     )?;
     assert_eq!(snap.state, RunState::Completed);
@@ -367,7 +367,7 @@ fn step_reruns_prunes_obsolete_entries_and_caps_size() -> R {
     adv(
         &mut snap,
         SchedulerEvent::OwnerCancelled {
-            actor: "owner".to_owned(),
+            actor: Actor::Owner,
         },
     )?;
     assert!(snap.step_reruns.is_empty());

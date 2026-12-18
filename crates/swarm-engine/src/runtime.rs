@@ -195,14 +195,9 @@ impl RunLoop {
                         message,
                         actor,
                     } => {
-                        let sender = if actor.trim().eq_ignore_ascii_case("owner") {
-                            "owner"
-                        } else {
-                            "agent"
-                        };
                         self.ctx
                             .store
-                            .post_message(channel, sender, message, &crate::time::now_utc())
+                            .post_message(channel, actor.as_str(), message, &crate::time::now_utc())
                             .await?;
                     }
                     SchedulerEvent::StepRerunRequested { step_id, actor, .. } => {
@@ -211,13 +206,13 @@ impl RunLoop {
                             .as_ref()
                             .filter(|_| self.ctx.snap().council.is_none())
                         {
-                            record_discarded_council(&self.ctx, actor, step_id, discarded).await;
+                            record_discarded_council(&self.ctx, *actor, step_id, discarded).await;
                         }
                         self.ctx
                             .emit(DomainEvent::StepRerunRequested {
                                 run_id: self.ctx.run_id.clone(),
                                 step_id: step_id.clone(),
-                                actor: actor.clone(),
+                                actor: actor.as_str().to_owned(),
                             })
                             .await;
                     }

@@ -10,7 +10,7 @@ use std::time::Duration;
 use reqwest::Method;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use swarm_core::controls::ModelReassignment;
+use swarm_core::controls::{Actor, ModelReassignment};
 use swarm_core::ids::{DecisionCardId, RepoId, RunId, TicketId};
 use swarm_git::{ApplyOutcome, GcReport};
 use swarm_github::PullRequestInfo;
@@ -40,7 +40,7 @@ pub struct HubHttpClient {
     base: String,
     http: reqwest::Client,
     token: Option<String>,
-    agent: bool,
+    actor: Actor,
 }
 
 impl std::fmt::Debug for HubHttpClient {
@@ -74,7 +74,7 @@ impl HubHttpClient {
             base: base.to_owned(),
             http,
             token: None,
-            agent: false,
+            actor: Actor::Owner,
         })
     }
 
@@ -85,11 +85,11 @@ impl HubHttpClient {
         self
     }
 
-    /// The same client narrowed to agent authority (`X-Swarm-Actor: agent`) for `hub-mcp`.
+    /// The same client acting as `actor` (`X-Swarm-Actor: agent` when non-owner).
     #[must_use]
-    pub(crate) fn as_agent(&self) -> Self {
+    pub(crate) fn with_actor(&self, actor: Actor) -> Self {
         let mut copy = self.clone();
-        copy.agent = true;
+        copy.actor = actor.external();
         copy
     }
 
@@ -170,7 +170,7 @@ impl HubHttpClient {
         if let Some(token) = &self.token {
             req = req.bearer_auth(token);
         }
-        if self.agent {
+        if !self.actor.is_owner() {
             req = req.header(AGENT_ACTOR_HEADER, "agent");
         }
         if let Some(body) = body {
@@ -246,12 +246,7 @@ impl HubHttpClient {
         self.get(&format!("/api/runs/{run_id}/steps"), &query).await
     }
 
-    pub async fn rerun_step(
-        &self,
-        run_id: &RunId,
-        step_id: &str,
-        actor: Option<&str>,
-    ) -> Result<OkResponse, AppError> {
+    pub async fn rerun_step(&self, run_id: &RunId, step_id: &str) -> Result<OkResponse, AppError> {
         let clean = !step_id.is_empty()
             && step_id
                 .bytes()
@@ -261,9 +256,7 @@ impl HubHttpClient {
                 "invalid step id: '{step_id}'"
             )));
         }
-        let body = RerunStepRequest {
-            actor: actor.map(str::to_owned),
-        };
+        let body = RerunStepRequest { actor: None };
         self.post(&format!("/api/runs/{run_id}/steps/{step_id}/rerun"), &body)
             .await
     }

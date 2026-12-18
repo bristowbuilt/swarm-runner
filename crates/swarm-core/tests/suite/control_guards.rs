@@ -1,6 +1,7 @@
 //! Pure scheduler tests for re-run fit guards, council-finding authority, verifier-role
 //! reassignment syncing `expected_judges`, and scheduler-owned agent card guards.
 
+use swarm_core::controls::Actor::{Agent, Owner};
 use swarm_core::controls::{ModelReassignment, ModelTarget};
 use swarm_core::council::{AuditVerdict, CouncilPlan, CouncilStatus, FindingSeverity};
 use swarm_core::gates::ProofKind;
@@ -28,7 +29,7 @@ fn reassignment(
         model: model.to_owned(),
         family,
         family_rule_override: override_rule.map(str::to_owned),
-        actor: actor.to_owned(),
+        actor: if actor == "owner" { Owner } else { Agent },
         reason: None,
         created_at_utc: "2026-12-17T00:00:00Z".to_owned(),
     }
@@ -67,7 +68,7 @@ fn rerun_and_reassign_fit_rules_refuse_conflicting_states_inflight_and_agent_dis
         &mut snap,
         SchedulerEvent::StepRerunRequested {
             step_id: "proof-2".to_owned(),
-            actor: "owner".to_owned(),
+            actor: Owner,
             inflight: vec![SchedulerAction::EnqueueMerge {
                 ticket_id: tid("t1")?,
                 commit_sha: sha('1')?,
@@ -82,7 +83,7 @@ fn rerun_and_reassign_fit_rules_refuse_conflicting_states_inflight_and_agent_dis
         &mut snap,
         SchedulerEvent::StepRerunRequested {
             step_id: "proof-2".to_owned(),
-            actor: "owner".to_owned(),
+            actor: Owner,
             inflight: Vec::new(),
         },
     )
@@ -146,7 +147,7 @@ fn rerun_and_reassign_fit_rules_refuse_conflicting_states_inflight_and_agent_dis
         &mut snap,
         SchedulerEvent::StepRerunRequested {
             step_id: "proof-3".to_owned(),
-            actor: "owner".to_owned(),
+            actor: Owner,
             inflight: vec![j1_action.clone()],
         },
     )
@@ -158,7 +159,7 @@ fn rerun_and_reassign_fit_rules_refuse_conflicting_states_inflight_and_agent_dis
         &mut snap,
         SchedulerEvent::StepRerunRequested {
             step_id: "proof-3".to_owned(),
-            actor: "agent".to_owned(),
+            actor: Agent,
             inflight: Vec::new(),
         },
     )
@@ -241,7 +242,7 @@ fn rerun_and_reassign_fit_rules_refuse_conflicting_states_inflight_and_agent_dis
         &mut snap,
         SchedulerEvent::StepRerunRequested {
             step_id: "turn-1".to_owned(),
-            actor: "agent".to_owned(),
+            actor: Agent,
             inflight: Vec::new(),
         },
     )
@@ -290,7 +291,7 @@ fn rerun_and_reassign_fit_rules_refuse_conflicting_states_inflight_and_agent_dis
             &mut snap,
             SchedulerEvent::StepRerunRequested {
                 step_id: "turn-1".to_owned(),
-                actor: "owner".to_owned(),
+                actor: Owner,
                 inflight: Vec::new(),
             },
         )
@@ -301,7 +302,7 @@ fn rerun_and_reassign_fit_rules_refuse_conflicting_states_inflight_and_agent_dis
             &mut snap,
             SchedulerEvent::StepRerunRequested {
                 step_id: "turn-2".to_owned(),
-                actor: "owner".to_owned(),
+                actor: Owner,
                 inflight: Vec::new(),
             },
         )
@@ -421,7 +422,7 @@ fn missing_coverage_escalates_with_working_owner_choices_and_refuses_agent() -> 
             &mut snap,
             SchedulerEvent::StepRerunRequested {
                 step_id: card.reruns[0].step.clone(),
-                actor: "agent".to_owned(),
+                actor: Agent,
                 inflight: Vec::new(),
             },
         )
@@ -440,7 +441,7 @@ fn missing_coverage_escalates_with_working_owner_choices_and_refuses_agent() -> 
             new_max_turns_per_worker: None,
             reassignment: None,
             drop_judge: Some(member("judge-1-1")?),
-            actor: "owner".to_owned(),
+            actor: Owner,
         },
     )?;
     assert!(snap.pending_card().is_none(), "must not re-open stale card");
@@ -486,7 +487,7 @@ fn inflight_rerun_conflict_hint_does_not_tell_caller_to_pause_first() -> R {
         &mut snap,
         SchedulerEvent::StepRerunRequested {
             step_id: "turn-1".to_owned(),
-            actor: "owner".to_owned(),
+            actor: Owner,
             inflight: vec![SchedulerAction::WakeCoordinatorException(exc)],
         },
     )

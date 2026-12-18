@@ -1,6 +1,7 @@
 //! Pure step re-run preparation: the single shared mechanism used by both
 //! `AppCommand::RerunStep` and approving a `DecisionKind::EnvironmentFault` card.
 
+use crate::controls::Actor;
 use crate::council::CouncilStatus;
 use crate::error::CoreError;
 use crate::gates::{ProofKind, ProofRecord, gate_for};
@@ -63,7 +64,7 @@ pub(crate) fn prepare_step_rerun(
     step_id: &str,
     force_check: bool,
 ) -> Result<SchedulerAction, CoreError> {
-    prepare_step_rerun_checked(snapshot, step_id, force_check, "owner", &[])
+    prepare_step_rerun_checked(snapshot, step_id, force_check, Actor::Owner, &[])
 }
 
 #[expect(
@@ -74,7 +75,7 @@ pub(crate) fn prepare_step_rerun_checked(
     snapshot: &mut RunSnapshot,
     step_id: &str,
     force_check: bool,
-    actor: &str,
+    actor: Actor,
     inflight: &[SchedulerAction],
 ) -> Result<SchedulerAction, CoreError> {
     let action = lookup_step_action(snapshot, step_id).ok_or_else(|| {

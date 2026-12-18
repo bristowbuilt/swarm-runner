@@ -1,11 +1,11 @@
 //! `@coordinator`'s ticket decisions: plan/append, retry, re-spec and cancel.
 
+use crate::controls::Actor;
 use crate::error::CoreError;
 use crate::ids::TicketId;
 use crate::scheduler::require_state;
 use crate::scheduler_control_rules::{
-    is_in_run_coordinator_actor, is_owner_actor, prune_moot_card_reruns,
-    prune_moot_final_card_reruns, require_agent_control_allowed,
+    prune_moot_card_reruns, prune_moot_final_card_reruns, require_agent_control_allowed,
 };
 use crate::scheduler_final::enter_final_verification_if_done;
 use crate::scheduler_messages::SchedulerAction;
@@ -75,9 +75,9 @@ pub(crate) fn handle_tickets_appended(
 pub(crate) fn handle_ticket_retried(
     snapshot: &mut RunSnapshot,
     ticket_id: &TicketId,
-    actor: &str,
+    actor: Actor,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    if !is_owner_actor(actor) && !is_in_run_coordinator_actor(actor) {
+    if !actor.is_owner() && !actor.is_in_run_coordinator() {
         require_agent_control_allowed(snapshot, &format!("retry ticket '{ticket_id}'"))?;
     }
     let state = snapshot.ticket(ticket_id)?.state;
@@ -170,9 +170,9 @@ pub(crate) fn handle_ticket_respecced(
 pub(crate) fn handle_ticket_cancelled(
     snapshot: &mut RunSnapshot,
     ticket_id: &TicketId,
-    actor: &str,
+    actor: Actor,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    if !is_owner_actor(actor) && !is_in_run_coordinator_actor(actor) {
+    if !actor.is_owner() && !actor.is_in_run_coordinator() {
         require_agent_control_allowed(snapshot, &format!("cancel ticket '{ticket_id}'"))?;
     }
     let state = snapshot.ticket(ticket_id)?.state;

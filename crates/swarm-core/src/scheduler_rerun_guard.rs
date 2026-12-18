@@ -3,11 +3,11 @@
 
 use std::collections::BTreeSet;
 
+use crate::controls::Actor;
 use crate::council::{AuditVerdict, CouncilStatus};
 use crate::error::CoreError;
 use crate::gates::{DecisionStatus, ProofKind};
 use crate::ids::{MemberName, TicketId};
-use crate::scheduler_control_rules::is_owner_actor;
 use crate::scheduler_messages::SchedulerAction;
 use crate::scheduler_types::{CoordinatorException, RunSnapshot, RunState};
 use crate::ticket::TicketState;
@@ -288,9 +288,9 @@ pub(crate) fn check_rerun_authority(
     snapshot: &RunSnapshot,
     step_id: &str,
     action: &SchedulerAction,
-    actor: &str,
+    actor: Actor,
 ) -> Result<(), CoreError> {
-    if is_owner_actor(actor) {
+    if actor.is_owner() {
         return Ok(());
     }
     let stage = snapshot.stage();

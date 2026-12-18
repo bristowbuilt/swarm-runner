@@ -1,4 +1,4 @@
-use crate::controls::ModelReassignment;
+use crate::controls::{Actor, ModelReassignment};
 use crate::error::CoreError;
 use crate::gates::{
     DecisionKind, DecisionStatus, ProofKind, evaluate_completion_gate, gate_for,
@@ -9,7 +9,7 @@ use crate::ports::validate_cost_cap;
 use crate::scheduler::require_paused;
 use crate::scheduler_budget::{apply_budget_raise, check_budget_raise};
 use crate::scheduler_control_rules::{
-    check_decision_resolution_authority, is_owner_actor, require_agent_control_allowed,
+    check_decision_resolution_authority, require_agent_control_allowed,
 };
 use crate::scheduler_controls::{
     proceed_without_judge, reassign_reruns, resolve_environment_fault,
@@ -23,9 +23,9 @@ use crate::scheduler_types::{PauseReason, RunSnapshot, RunState};
 
 pub(crate) fn handle_owner_paused(
     snapshot: &mut RunSnapshot,
-    actor: &str,
+    actor: Actor,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    if !is_owner_actor(actor) {
+    if !actor.is_owner() {
         require_agent_control_allowed(snapshot, "pause the run")?;
         if snapshot.state == RunState::Paused {
             if snapshot.pause_reason == Some(PauseReason::AgentRequested) {
@@ -66,10 +66,10 @@ pub(crate) fn handle_owner_paused(
 
 pub(crate) fn handle_owner_resumed(
     snapshot: &mut RunSnapshot,
-    actor: &str,
+    actor: Actor,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     require_paused(snapshot, "OwnerResumed")?;
-    if !is_owner_actor(actor) {
+    if !actor.is_owner() {
         require_agent_control_allowed(snapshot, "resume the run")?;
         if snapshot.pause_reason != Some(PauseReason::AgentRequested) {
             return Err(CoreError::InvalidTransition {
@@ -127,7 +127,7 @@ pub(crate) fn handle_decision_resolved(
     new_max_turns_per_worker: Option<u32>,
     reassignment: Option<ModelReassignment>,
     drop_judge: Option<MemberName>,
-    actor: &str,
+    actor: Actor,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     require_paused(snapshot, "DecisionResolved")?;
     if snapshot.paused_from.is_none() {

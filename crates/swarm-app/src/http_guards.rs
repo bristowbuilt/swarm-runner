@@ -7,23 +7,24 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use swarm_core::controls::Actor;
 
 use crate::dto::ErrorBody;
 use crate::error::AppError;
 
-/// Header set by the local `hub-mcp` adapter (`HubHttpClient::as_agent`) to narrow an
+/// Header set by the local `hub-mcp` adapter (`HubHttpClient::with_actor`) to narrow an
 /// authenticated Hub request down to agent authority. Never widens privilege; self-declared
 /// `actor` fields in JSON bodies are ignored.
 pub(crate) const AGENT_ACTOR_HEADER: &str = "x-swarm-actor";
 
-/// Parses `X-Swarm-Actor` case-insensitively: missing means `"owner"` (UI and CLI send none);
-/// only `"owner"` and `"agent"` are accepted. Any other value (including engine-internal actors
-/// such as `"coordinator"`), malformed header, or duplicate header is rejected with 400
+/// Parses `X-Swarm-Actor` case-insensitively: missing means [`Actor::Owner`] (UI and CLI send
+/// none); only `"owner"` and `"agent"` are accepted. Any other value (including engine-internal
+/// actors such as `"coordinator"`), malformed header, or duplicate header is rejected with 400
 /// (`AppError::InvalidInput`).
-pub(crate) fn caller_actor(headers: &HeaderMap) -> Result<&'static str, AppError> {
+pub(crate) fn caller_actor(headers: &HeaderMap) -> Result<Actor, AppError> {
     let mut values = headers.get_all(AGENT_ACTOR_HEADER).iter();
     let Some(first) = values.next() else {
-        return Ok("owner");
+        return Ok(Actor::Owner);
     };
     if values.next().is_some() {
         return Err(AppError::InvalidInput(
@@ -34,16 +35,16 @@ pub(crate) fn caller_actor(headers: &HeaderMap) -> Result<&'static str, AppError
         .to_str()
         .map_err(|err| AppError::InvalidInput(format!("invalid X-Swarm-Actor header: {err}")))?;
     match raw.trim().to_ascii_lowercase().as_str() {
-        "owner" => Ok("owner"),
-        "agent" => Ok("agent"),
+        "owner" => Ok(Actor::Owner),
+        "agent" => Ok(Actor::Agent),
         _ => Err(AppError::InvalidInput(format!(
             "unknown X-Swarm-Actor value '{raw}'; expected 'owner' or 'agent'"
         ))),
     }
 }
 
-/// Extractor yielding the validated caller actor (`"owner"` or `"agent"`).
-pub(crate) struct CallerActor(pub(crate) &'static str);
+/// Extractor yielding the validated caller actor ([`Actor::Owner`] or [`Actor::Agent`]).
+pub(crate) struct CallerActor(pub(crate) Actor);
 
 impl<St: Send + Sync> FromRequestParts<St> for CallerActor {
     type Rejection = AppError;

@@ -2,6 +2,7 @@
 //! `@coordinator` exception appends one fix ticket, and the pass after it finds both fixed.
 
 use std::sync::Arc;
+use swarm_core::controls::Actor;
 
 use swarm_checks::{
     BoxFuture, CheckContext, CheckError, FormalCheck, ProjectCheck, ProjectCheckRegistry,
@@ -86,7 +87,7 @@ async fn concurrent_final_check_failures_wake_coordinator_once() -> Res<()> {
     };
     let h = Harness::with_checks(true, script, checks).await?;
     let launch = spec(&h.repo_entry.id, "stale", "tickets: t1", Rigour::Fast, None);
-    let run = h.engine.launch_run(launch).await?;
+    let run = h.engine.launch_run(launch, Actor::Owner).await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
         RunState::Completed
@@ -147,13 +148,16 @@ async fn fast_check_missing_tool_pauses_and_reruns_the_check_on_approval() -> Re
     .await?;
     let repo_entry = engine.register_repo(&repo, None).await?;
     let run = engine
-        .launch_run(spec(
-            &repo_entry.id,
-            "missing-tool",
-            "tickets: t1",
-            Rigour::Fast,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &repo_entry.id,
+                "missing-tool",
+                "tickets: t1",
+                Rigour::Fast,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
     let paused = engine.snapshot(&run).await?;
@@ -175,6 +179,7 @@ async fn fast_check_missing_tool_pauses_and_reruns_the_check_on_approval() -> Re
                 choice: Some("Approve & Re-run".to_owned()),
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Completed);
@@ -230,13 +235,16 @@ async fn full_check_failure_runs_all_final_checks_then_gate_override_starts_coun
     let engine = EngineManager::open(opts, Arc::clone(&mock) as _, checks).await?;
     let repo_entry = engine.register_repo(&repo, None).await?;
     let run = engine
-        .launch_run(spec(
-            &repo_entry.id,
-            "skip-spec-on-full-fail",
-            "tickets: t1",
-            Rigour::Formal,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &repo_entry.id,
+                "skip-spec-on-full-fail",
+                "tickets: t1",
+                Rigour::Formal,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
 
@@ -272,6 +280,7 @@ async fn full_check_failure_runs_all_final_checks_then_gate_override_starts_coun
                 choice: Some("Approve & Resume".to_owned()),
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Completed);
@@ -359,7 +368,7 @@ async fn final_pass_with_env_fault_anywhere_pauses_as_environment_fault() -> Res
         Rigour::Fast,
         None,
     );
-    let run = h.engine.launch_run(launch).await?;
+    let run = h.engine.launch_run(launch, Actor::Owner).await?;
     assert_eq!(h.engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
 
     let paused = h.engine.snapshot(&run).await?;
@@ -392,6 +401,7 @@ async fn final_pass_with_env_fault_anywhere_pauses_as_environment_fault() -> Res
                 choice: Some("Approve & Re-run".to_owned()),
                 ..DecisionResolution::default()
             },
+            Actor::Owner,
         )
         .await?;
     assert_eq!(

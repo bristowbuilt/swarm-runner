@@ -1,5 +1,6 @@
 //! Tweak needs no @coordinator (the MCP tool surfaces are unit-tested in `src/mcp_tests.rs`).
 
+use swarm_core::controls::Actor;
 use swarm_core::scheduler::RunState;
 use swarm_core::ticket::TicketState;
 use swarm_core::types::{Rigour, RoleId};
@@ -11,13 +12,16 @@ async fn tweak_runs_without_coordinator_turns() -> Res<()> {
     let h = Harness::new(true, Script::default()).await?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "tweak",
-            "tickets: tw",
-            Rigour::Tweak,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "tweak",
+                "tickets: tw",
+                Rigour::Tweak,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,

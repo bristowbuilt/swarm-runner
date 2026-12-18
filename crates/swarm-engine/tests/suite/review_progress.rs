@@ -5,6 +5,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use swarm_core::controls::Actor;
 
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::ids::MemberName;
@@ -227,7 +228,10 @@ async fn run_three_batch_restart(rigour: Rigour, lens: VerifierLens, label: &str
     .await?;
     let repo_entry = engine.register_repo(&repo, None).await?;
     let run = engine
-        .launch_run(spec(&repo_entry.id, label, "three", rigour, None))
+        .launch_run(
+            spec(&repo_entry.id, label, "three", rigour, None),
+            Actor::Owner,
+        )
         .await?;
     if !driver.was_parked.load(Ordering::SeqCst) {
         tokio::time::timeout(WAIT, parked.notified()).await?;
@@ -364,13 +368,10 @@ async fn split_large_file_listed_before_final_part_not_flagged_in_ignored_unshow
     // Fast rigour: DiffReview over split single file.
     let run_fast = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "split-diff",
-            "big",
-            Rigour::Fast,
-            None,
-        ))
+        .launch_run(
+            spec(&h.repo_entry.id, "split-diff", "big", Rigour::Fast, None),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&run_fast, WAIT).await?,
@@ -398,13 +399,16 @@ async fn split_large_file_listed_before_final_part_not_flagged_in_ignored_unshow
     // Standard rigour: BlindJudge over split single file.
     let run_std = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "split-judge",
-            "big",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "split-judge",
+                "big",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&run_std, WAIT).await?,

@@ -1,14 +1,14 @@
 //! Scheduler-level authority, cap-enforcement, multi-choice approval, terminal supersession,
 //! in-run coordinator actor, in-flight hint, and mixed final-check routing tests.
 
+use swarm_core::controls::Actor;
 use swarm_core::council::{AuditVerdict, FindingSeverity, ReviewCoverage};
 use swarm_core::error::CoreError;
 use swarm_core::gates::{BUDGET_TURN_CAP_GATE_ID, DecisionStatus};
 use swarm_core::ids::DecisionCardId;
 use swarm_core::ports::CheckStatus;
 use swarm_core::scheduler::{
-    INTERNAL_COORDINATOR_ACTOR, PauseReason, RunSnapshot, RunState, SchedulerAction,
-    SchedulerEvent, is_agent_resolvable_card,
+    PauseReason, RunSnapshot, RunState, SchedulerAction, SchedulerEvent, is_agent_resolvable_card,
 };
 use swarm_core::types::{BudgetConfig, ModelFamily, Rigour, UsageMetrics};
 
@@ -37,7 +37,11 @@ fn resolve_full(
             new_max_turns_per_worker: turns,
             reassignment: None,
             drop_judge: None,
-            actor: actor.to_owned(),
+            actor: if actor == "owner" {
+                Actor::Owner
+            } else {
+                Actor::Agent
+            },
         },
     )
 }
@@ -97,7 +101,7 @@ fn turn_cap_crossed_during_agent_pause_blocks_resume_and_refuses_agent_reject() 
     let mut snap = running_with_budget(3, None, &["t1"])?;
     for turn in 1..=3 {
         let agent_pause = SchedulerEvent::OwnerPaused {
-            actor: "agent".to_owned(),
+            actor: Actor::Agent,
         };
         adv(&mut snap, agent_pause)?;
         adv(&mut snap, turn_usage("build-t1", None, turn)?)?;
@@ -108,7 +112,7 @@ fn turn_cap_crossed_during_agent_pause_blocks_resume_and_refuses_agent_reject() 
         let res = adv(
             &mut snap,
             SchedulerEvent::OwnerResumed {
-                actor: "agent".to_owned(),
+                actor: Actor::Agent,
             },
         );
         if turn < 3 {
@@ -405,7 +409,7 @@ fn in_run_coordinator_ticket_ops_apply_during_pauses_without_granting_owner_powe
                 adv(
                     &mut snap,
                     SchedulerEvent::OwnerPaused {
-                        actor: "agent".to_owned(),
+                        actor: Actor::Agent,
                     },
                 )?;
             }
@@ -413,7 +417,7 @@ fn in_run_coordinator_ticket_ops_apply_during_pauses_without_granting_owner_powe
         let mut r_snap = snap.clone();
         let retry = SchedulerEvent::TicketRetried {
             ticket_id: tid("t1")?,
-            actor: INTERNAL_COORDINATOR_ACTOR.to_owned(),
+            actor: Actor::InRunCoordinator,
         };
         assert_eq!(adv(&mut r_snap, retry)?, Vec::new());
         assert!(r_snap.held.contains(&SchedulerAction::DispatchBuilder {
@@ -421,21 +425,21 @@ fn in_run_coordinator_ticket_ops_apply_during_pauses_without_granting_owner_powe
         }));
         let cancel = SchedulerEvent::TicketCancelled {
             ticket_id: tid("t1")?,
-            actor: INTERNAL_COORDINATOR_ACTOR.to_owned(),
+            actor: Actor::InRunCoordinator,
         };
         assert_eq!(adv(&mut snap.clone(), cancel)?, Vec::new());
         if mode != "agent_pause" {
             let ext_retry = SchedulerEvent::TicketRetried {
                 ticket_id: tid("t1")?,
-                actor: "agent".to_owned(),
+                actor: Actor::Agent,
             };
             assert!(adv(&mut snap.clone(), ext_retry).is_err());
             let coord_resume = SchedulerEvent::OwnerResumed {
-                actor: INTERNAL_COORDINATOR_ACTOR.to_owned(),
+                actor: Actor::InRunCoordinator,
             };
             assert!(adv(&mut snap.clone(), coord_resume).is_err());
             let coord_cancel = SchedulerEvent::OwnerCancelled {
-                actor: INTERNAL_COORDINATOR_ACTOR.to_owned(),
+                actor: Actor::InRunCoordinator,
             };
             assert!(adv(&mut snap.clone(), coord_cancel).is_err());
         }

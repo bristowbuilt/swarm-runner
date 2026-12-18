@@ -1,6 +1,7 @@
 //! Phase-D2 scheduler events: diff-triggered required checks, coordinator gate-override
 //! requests, and a failed red test retiring its draft.
 
+use swarm_core::controls::Actor;
 use swarm_core::gates::{DecisionKind, ProofKind};
 use swarm_core::ids::SpecId;
 use swarm_core::ports::CheckStatus;
@@ -142,18 +143,18 @@ fn final_check_rerun_refuses_coordinator_exception_and_unmerged_tickets() -> R {
     let step = format!("proof-{}", snap.proofs.len());
 
     // Final-check re-run while coordinator exception is in flight is refused for both agent and owner.
-    for actor in ["agent", "owner"] {
+    for actor in [Actor::Agent, Actor::Owner] {
         let err = adv(
             &mut snap.clone(),
             SchedulerEvent::StepRerunRequested {
                 step_id: step.clone(),
-                actor: actor.to_owned(),
+                actor,
                 inflight: exc_actions.clone(),
             },
         )
         .err()
         .ok_or("expected coordinator exception conflict")?;
-        assert!(err.to_string().contains("in flight"), "{actor}: {err}");
+        assert!(err.to_string().contains("in flight"), "{actor:?}: {err}");
     }
 
     // Even if an env-fault card was open on final check and coordinator appends a fix ticket,
@@ -203,7 +204,7 @@ fn final_check_rerun_refuses_coordinator_exception_and_unmerged_tickets() -> R {
             new_max_turns_per_worker: None,
             reassignment: None,
             drop_judge: None,
-            actor: "owner".to_owned(),
+            actor: Actor::Owner,
         },
     )
     .err()
@@ -214,7 +215,7 @@ fn final_check_rerun_refuses_coordinator_exception_and_unmerged_tickets() -> R {
 
 #[test]
 fn owner_budget_card_approval_refuses_reassignment_payload() -> R {
-    use swarm_core::controls::{ModelReassignment, ModelTarget};
+    use swarm_core::controls::{Actor, ModelReassignment, ModelTarget};
     use swarm_core::gates::DecisionStatus;
     use swarm_core::ports::DriverKind;
     use swarm_core::types::{ModelFamily, RoleId, UsageMetrics};
@@ -238,7 +239,7 @@ fn owner_budget_card_approval_refuses_reassignment_payload() -> R {
         model: "m".to_owned(),
         family: ModelFamily::Gemini,
         family_rule_override: None,
-        actor: "owner".to_owned(),
+        actor: Actor::Owner,
         reason: None,
         created_at_utc: "2026-12-17T00:00:00Z".to_owned(),
     };
@@ -253,7 +254,7 @@ fn owner_budget_card_approval_refuses_reassignment_payload() -> R {
             new_max_turns_per_worker: Some(5),
             reassignment: Some(reassign),
             drop_judge: None,
-            actor: "owner".to_owned(),
+            actor: Actor::Owner,
         },
     )
     .err()
@@ -308,7 +309,7 @@ fn halt_card_typed_state_pruned_body_rebuild_and_consistent_pause_event() -> R {
         &mut snap,
         SchedulerEvent::TicketCancelled {
             ticket_id: tid("t1")?,
-            actor: "owner".to_owned(),
+            actor: Actor::Owner,
         },
     )?;
     assert_eq!(snap.state, RunState::Paused);
@@ -338,7 +339,7 @@ fn halt_card_typed_state_pruned_body_rebuild_and_consistent_pause_event() -> R {
         &mut multi,
         SchedulerEvent::TicketCancelled {
             ticket_id: tid("t1")?,
-            actor: "owner".to_owned(),
+            actor: Actor::Owner,
         },
     )?;
     let card_after = multi.pending_card().ok_or("card")?.clone();
@@ -365,7 +366,7 @@ fn fault_card_during_owner_pause_emits_matching_owner_requested_pause_event() ->
     adv(
         &mut owned,
         SchedulerEvent::OwnerPaused {
-            actor: "owner".to_owned(),
+            actor: Actor::Owner,
         },
     )?;
     let actions = adv(
@@ -431,7 +432,7 @@ fn step_reruns_never_evicts_a_live_tickets_only_builder_step() -> R {
         &mut snap,
         SchedulerEvent::StepRerunRequested {
             step_id: "turn-100".to_owned(),
-            actor: "owner".to_owned(),
+            actor: Actor::Owner,
             inflight: Vec::new(),
         },
     )?;

@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
+use swarm_core::controls::Actor;
 
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::council::{CouncilOutcome, CouncilStatus};
@@ -101,13 +102,16 @@ async fn large_change_with_generated_files_first_delivers_all_code_and_records_c
 
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "gen",
-            "ship feature",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "gen",
+                "ship feature",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
@@ -263,13 +267,10 @@ async fn large_hand_written_diff_over_200kb_is_not_clipped_for_diff_review_or_ju
     let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "big",
-            "large diff",
-            Rigour::Formal,
-            None,
-        ))
+        .launch_run(
+            spec(&h.repo_entry.id, "big", "large diff", Rigour::Formal, None),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
@@ -368,13 +369,16 @@ async fn partial_judge_coverage_gets_followup_and_passes_once_complete() -> Res<
     let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "followup",
-            "two files",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "followup",
+                "two files",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
@@ -456,13 +460,16 @@ async fn persistent_incomplete_coverage_escalates_council_and_never_passes() -> 
     let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
     let run = h
         .engine
-        .launch_run(spec(
-            &h.repo_entry.id,
-            "incomplete",
-            "two files",
-            Rigour::Standard,
-            None,
-        ))
+        .launch_run(
+            spec(
+                &h.repo_entry.id,
+                "incomplete",
+                "two files",
+                Rigour::Standard,
+                None,
+            ),
+            Actor::Owner,
+        )
         .await?;
     assert_eq!(h.engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
 

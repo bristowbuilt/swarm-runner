@@ -3,7 +3,8 @@
 
 use std::path::Path;
 
-use swarm_core::ids::{DecisionCardId, RepoId, RunId, TicketId};
+use swarm_core::controls::Actor;
+use swarm_core::ids::{RepoId, RunId};
 use swarm_core::ports::DomainEvent;
 use swarm_core::scheduler::{RunState, budget_status_note, cost_ceiling_launch_note};
 use swarm_engine::LaunchSpec;
@@ -13,11 +14,12 @@ use swarm_store::{HubRepoEntry, PrBabysitterRecord, PrBabysitterState};
 
 use crate::dto::{
     BabysitterStepResponse, BabysittersResponse, DecisionsResponse, DeletedResponse, GcRequest,
-    HUB_SERVICE, HealthResponse, LaunchRunRequest, LaunchRunResponse, OkResponse, PrLandRequest,
-    RegisterRepoRequest, ReposResponse, ResolveDecisionRequest, RunSnapshotResponse, RunsResponse,
-    StartBabysitterRequest, SteerRequest, StepRecord, StepsResponse, UpdateRepoRequest,
+    HUB_SERVICE, HealthResponse, LaunchRunRequest, LaunchRunResponse, PrLandRequest,
+    RegisterRepoRequest, ReposResponse, RunSnapshotResponse, RunsResponse, StartBabysitterRequest,
+    StepRecord, StepsResponse, UpdateRepoRequest,
 };
 use crate::error::AppError;
+use crate::service_controls::require_owner_outside_live_run;
 use crate::service_facade::{AppService, pr_summary};
 
 /// Longest title derived from a goal.
@@ -47,7 +49,12 @@ impl AppService {
     }
 
     /// Registers the git checkout at the absolute `req.path` (or returns its existing entry).
-    pub async fn register_repo(&self, req: RegisterRepoRequest) -> Result<HubRepoEntry, AppError> {
+    pub async fn register_repo(
+        &self,
+        req: RegisterRepoRequest,
+        actor: Actor,
+    ) -> Result<HubRepoEntry, AppError> {
+        require_owner_outside_live_run(actor, "registering a repository")?;
         let path = Path::new(req.path.trim());
         if !path.is_absolute() {
             return Err(AppError::InvalidInput(format!(
@@ -62,7 +69,9 @@ impl AppService {
         &self,
         id: &RepoId,
         req: UpdateRepoRequest,
+        actor: Actor,
     ) -> Result<HubRepoEntry, AppError> {
+        require_owner_outside_live_run(actor, "updating repository settings")?;
         let repo = self.repo(id).await?;
         let branch = match req.default_base_branch {
             Some(branch) => valid_branch(branch.trim())?.to_owned(),
@@ -76,7 +85,12 @@ impl AppService {
 
     /// Forgets a repo (its runs, cards and babysitters cascade); refused while a run is live,
     /// a completed run is not applied yet, or a PR babysitter is still active.
-    pub async fn delete_repo(&self, id: &RepoId) -> Result<DeletedResponse, AppError> {
+    pub async fn delete_repo(
+        &self,
+        id: &RepoId,
+        actor: Actor,
+    ) -> Result<DeletedResponse, AppError> {
+        require_owner_outside_live_run(actor, "deleting a repository")?;
         self.repo(id).await?;
         let runs = self.engine.list_runs(Some(id)).await?;
         if let Some(live) = runs.iter().find(|r| !r.state.is_terminal()) {
@@ -119,10 +133,6 @@ impl AppService {
         Ok(RunsResponse {
             runs: self.engine.list_runs(repo_id).await?,
         })
-    }
-
-    pub async fn launch_run(&self, req: LaunchRunRequest) -> Result<LaunchRunResponse, AppError> {
-        self.launch_run_as_actor(req, "owner").await
     }
 
     /// Launches with the audited waiver for owner-decision-only gates. Local CLI only: no
@@ -218,45 +228,9 @@ impl AppService {
         })
     }
 
-    pub async fn pause_run(&self, run_id: &RunId) -> Result<OkResponse, AppError> {
-        self.pause_run_as_actor(run_id, "owner").await
-    }
-
-    pub async fn resume_run(&self, run_id: &RunId) -> Result<OkResponse, AppError> {
-        self.resume_run_as_actor(run_id, "owner").await
-    }
-
-    pub async fn cancel_run(&self, run_id: &RunId) -> Result<OkResponse, AppError> {
-        self.cancel_run_as_actor(run_id, "owner").await
-    }
-
-    pub async fn apply_run(&self, run_id: &RunId) -> Result<ApplyOutcome, AppError> {
+    pub async fn apply_run(&self, run_id: &RunId, actor: Actor) -> Result<ApplyOutcome, AppError> {
+        require_owner_outside_live_run(actor, "applying a completed run")?;
         Ok(self.engine.apply_run(run_id).await?)
-    }
-
-    pub async fn steer_run(
-        &self,
-        run_id: &RunId,
-        req: SteerRequest,
-    ) -> Result<OkResponse, AppError> {
-        self.steer_run_as_actor(run_id, req, "owner").await
-    }
-
-    pub async fn retry_ticket(
-        &self,
-        run_id: &RunId,
-        ticket_id: &TicketId,
-    ) -> Result<OkResponse, AppError> {
-        self.retry_ticket_as_actor(run_id, ticket_id, "owner").await
-    }
-
-    pub async fn cancel_ticket(
-        &self,
-        run_id: &RunId,
-        ticket_id: &TicketId,
-    ) -> Result<OkResponse, AppError> {
-        self.cancel_ticket_as_actor(run_id, ticket_id, "owner")
-            .await
     }
 
     pub async fn list_decisions(
@@ -268,16 +242,6 @@ impl AppService {
         })
     }
 
-    pub async fn resolve_decision(
-        &self,
-        run_id: &RunId,
-        card_id: &DecisionCardId,
-        req: ResolveDecisionRequest,
-    ) -> Result<OkResponse, AppError> {
-        self.resolve_decision_as_actor(run_id, card_id, req, "owner")
-            .await
-    }
-
     /// Pushes a completed run's branch and opens (or refreshes) its PR through the same
     /// completed-head verification path auto-land uses: the run branch tip must still match the
     /// exact head the run completed at.
@@ -285,7 +249,9 @@ impl AppService {
         &self,
         run_id: &RunId,
         req: PrLandRequest,
+        actor: Actor,
     ) -> Result<PullRequestInfo, AppError> {
+        require_owner_outside_live_run(actor, "landing a pull request")?;
         let run = self.engine.get_run(run_id).await?;
         let _repo = self.github_repo(&run.repo_id).await?;
         if run.state != RunState::Completed {
@@ -353,7 +319,9 @@ impl AppService {
     pub async fn start_pr_babysitter(
         &self,
         req: StartBabysitterRequest,
+        actor: Actor,
     ) -> Result<PrBabysitterRecord, AppError> {
+        require_owner_outside_live_run(actor, "starting a PR babysitter")?;
         self.github_repo(&req.repo_id).await?;
         if req.pr_number == 0 {
             return Err(AppError::InvalidInput("PR number must be >= 1".to_owned()));
@@ -371,25 +339,41 @@ impl AppService {
     }
 
     /// One poll of babysitter `id` (and, when needed, one repair round).
-    pub async fn step_pr_babysitter(&self, id: &str) -> Result<BabysitterStepResponse, AppError> {
+    pub async fn step_pr_babysitter(
+        &self,
+        id: &str,
+        actor: Actor,
+    ) -> Result<BabysitterStepResponse, AppError> {
+        require_owner_outside_live_run(actor, "stepping a PR babysitter")?;
         self.babysitter_record(id).await?;
         let action = self.babysitter.step_once(id).await?;
         let record = self.babysitter_record(id).await?;
         Ok(BabysitterStepResponse { action, record })
     }
 
-    pub async fn stop_pr_babysitter(&self, id: &str) -> Result<PrBabysitterRecord, AppError> {
+    pub async fn stop_pr_babysitter(
+        &self,
+        id: &str,
+        actor: Actor,
+    ) -> Result<PrBabysitterRecord, AppError> {
+        require_owner_outside_live_run(actor, "stopping a PR babysitter")?;
         self.babysitter_record(id).await?;
         Ok(self.babysitter.stop_watching(id).await?)
     }
 
-    pub async fn restart_pr_babysitter(&self, id: &str) -> Result<PrBabysitterRecord, AppError> {
+    pub async fn restart_pr_babysitter(
+        &self,
+        id: &str,
+        actor: Actor,
+    ) -> Result<PrBabysitterRecord, AppError> {
+        require_owner_outside_live_run(actor, "restarting a PR babysitter")?;
         self.babysitter_record(id).await?;
         Ok(self.babysitter.restart_watching(id).await?)
     }
 
     /// Removes (or with `dry_run` lists) workspaces of finished runs.
-    pub async fn gc(&self, req: GcRequest) -> Result<GcReport, AppError> {
+    pub async fn gc(&self, req: GcRequest, actor: Actor) -> Result<GcReport, AppError> {
+        require_owner_outside_live_run(actor, "pruning workspaces")?;
         let report = self
             .engine
             .gc_workspaces(req.repo_id.as_ref(), req.older_than_days, req.dry_run)

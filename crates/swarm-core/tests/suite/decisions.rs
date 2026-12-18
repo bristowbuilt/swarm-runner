@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use swarm_core::controls::Actor::Owner;
 
 use proptest::prelude::*;
 use swarm_core::council::FindingSeverity;
@@ -69,15 +70,7 @@ fn rejecting_a_decision_card_cancels_the_run() -> R {
     let cancelled = resolve(&mut snap, &card, DecisionStatus::Rejected, None)?;
     assert_eq!(cancelled, vec![SchedulerAction::CancelRun]);
     assert_eq!(snap.state, RunState::Cancelled);
-    assert!(
-        adv(
-            &mut snap,
-            SchedulerEvent::OwnerResumed {
-                actor: "owner".to_owned()
-            }
-        )
-        .is_err()
-    );
+    assert!(adv(&mut snap, SchedulerEvent::OwnerResumed { actor: Owner }).is_err());
     Ok(())
 }
 
@@ -97,12 +90,7 @@ fn budget_pause_resumes_only_through_its_card_with_a_valid_cap() -> R {
     let card = opened_card(&paused)?;
     assert_eq!(snap.pause_reason, Some(PauseReason::BudgetExceeded));
     assert!(matches!(
-        adv(
-            &mut snap,
-            SchedulerEvent::OwnerResumed {
-                actor: "owner".to_owned()
-            }
-        ),
+        adv(&mut snap, SchedulerEvent::OwnerResumed { actor: Owner }),
         Err(CoreError::InvalidTransition { .. })
     ));
     assert!(matches!(
@@ -140,38 +128,15 @@ fn budget_pause_resumes_only_through_its_card_with_a_valid_cap() -> R {
 #[test]
 fn owner_pause_restores_the_exact_prior_state() -> R {
     let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
-    adv(
-        &mut snap,
-        SchedulerEvent::OwnerPaused {
-            actor: "owner".to_owned(),
-        },
-    )?;
+    adv(&mut snap, SchedulerEvent::OwnerPaused { actor: Owner })?;
     assert_eq!(snap.paused_from, Some(RunState::Planning));
     assert_eq!(
-        adv(
-            &mut snap,
-            SchedulerEvent::OwnerPaused {
-                actor: "owner".to_owned()
-            }
-        )?,
+        adv(&mut snap, SchedulerEvent::OwnerPaused { actor: Owner })?,
         Vec::new()
     );
-    adv(
-        &mut snap,
-        SchedulerEvent::OwnerResumed {
-            actor: "owner".to_owned(),
-        },
-    )?;
+    adv(&mut snap, SchedulerEvent::OwnerResumed { actor: Owner })?;
     assert_eq!(snap.state, RunState::Planning);
-    assert!(
-        adv(
-            &mut snap,
-            SchedulerEvent::OwnerResumed {
-                actor: "owner".to_owned()
-            }
-        )
-        .is_err()
-    );
+    assert!(adv(&mut snap, SchedulerEvent::OwnerResumed { actor: Owner }).is_err());
     Ok(())
 }
 
@@ -185,9 +150,7 @@ fn populated_snapshot_and_events_round_trip_through_json() -> R {
     assert_eq!(back, snap);
 
     let events = vec![
-        SchedulerEvent::OwnerPaused {
-            actor: "owner".to_owned(),
-        },
+        SchedulerEvent::OwnerPaused { actor: Owner },
         SchedulerEvent::TicketsAppended {
             tickets: vec![ticket("t9", &["src/z.rs"], &[])?],
         },
@@ -207,7 +170,7 @@ fn populated_snapshot_and_events_round_trip_through_json() -> R {
             new_max_turns_per_worker: Some(50),
             reassignment: None,
             drop_judge: None,
-            actor: "owner".to_owned(),
+            actor: Owner,
         },
         SchedulerEvent::FinalChecksCompleted {
             results: vec![swarm_core::scheduler::FinalCheckOutcome {
@@ -242,23 +205,13 @@ fn run_random_ops(ops: Vec<u8>) -> R {
             2 => merge_with(&mut snap, "t1", 'a', 0, &BTreeMap::new()),
             3 => final_check(&mut snap, ProofKind::FullCheck, CheckStatus::Passed)
                 .map_err(|e| CoreError::CorruptState(e.to_string())),
-            4 => adv(
-                &mut snap,
-                SchedulerEvent::OwnerPaused {
-                    actor: "owner".to_owned(),
-                },
-            ),
-            5 => adv(
-                &mut snap,
-                SchedulerEvent::OwnerResumed {
-                    actor: "owner".to_owned(),
-                },
-            ),
+            4 => adv(&mut snap, SchedulerEvent::OwnerPaused { actor: Owner }),
+            5 => adv(&mut snap, SchedulerEvent::OwnerResumed { actor: Owner }),
             _ => adv(
                 &mut snap,
                 SchedulerEvent::TicketRetried {
                     ticket_id: tid("t1")?,
-                    actor: "owner".to_owned(),
+                    actor: Owner,
                 },
             ),
         };
@@ -329,7 +282,7 @@ fn resolve_choice(
             new_max_turns_per_worker: None,
             reassignment: None,
             drop_judge: None,
-            actor: "owner".to_owned(),
+            actor: Owner,
         },
     )?)
 }

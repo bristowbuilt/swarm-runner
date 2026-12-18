@@ -7,6 +7,7 @@
 //! - Every mutating control event (`OwnerPaused`, `OwnerResumed`, `OwnerCancelled`,
 //!   `TicketRetried`, `TicketCancelled`, `RunSteered`) enforces actor authority inside `advance`.
 
+use swarm_core::controls::Actor;
 use swarm_core::gates::{BUDGET_COST_CAP_GATE_ID, BUDGET_TURN_CAP_GATE_ID, DecisionStatus};
 use swarm_core::ports::CheckStatus;
 use swarm_core::scheduler::{
@@ -39,7 +40,11 @@ fn resolve_budget(
             new_max_turns_per_worker,
             reassignment: None,
             drop_judge: None,
-            actor: actor.to_owned(),
+            actor: if actor == "owner" {
+                Actor::Owner
+            } else {
+                Actor::Agent
+            },
         },
     )
 }
@@ -323,15 +328,23 @@ fn retagged_budget_card_updates_copy_and_requires_both_caps() -> R {
     Ok(())
 }
 
+fn actor_of(actor: &str) -> swarm_core::controls::Actor {
+    if actor == "owner" {
+        Actor::Owner
+    } else {
+        Actor::Agent
+    }
+}
+
 fn pause_ev(actor: &str) -> SchedulerEvent {
     SchedulerEvent::OwnerPaused {
-        actor: actor.to_owned(),
+        actor: actor_of(actor),
     }
 }
 
 fn resume_ev(actor: &str) -> SchedulerEvent {
     SchedulerEvent::OwnerResumed {
-        actor: actor.to_owned(),
+        actor: actor_of(actor),
     }
 }
 
@@ -339,7 +352,7 @@ fn steer_ev(actor: &str, msg: &str) -> SchedulerEvent {
     SchedulerEvent::RunSteered {
         channel: "all".to_owned(),
         message: msg.to_owned(),
-        actor: actor.to_owned(),
+        actor: actor_of(actor),
     }
 }
 
@@ -369,15 +382,15 @@ fn scheduler_enforces_actor_on_pause_resume_cancel_ticket_ops_and_steer() -> R {
         pause_ev("agent"),
         resume_ev("agent"),
         SchedulerEvent::OwnerCancelled {
-            actor: "agent".to_owned(),
+            actor: Actor::Agent,
         },
         SchedulerEvent::TicketRetried {
             ticket_id: tid("t1")?,
-            actor: "agent".to_owned(),
+            actor: Actor::Agent,
         },
         SchedulerEvent::TicketCancelled {
             ticket_id: tid("t1")?,
-            actor: "agent".to_owned(),
+            actor: Actor::Agent,
         },
         steer_ev("agent", "sneak"),
     ] {

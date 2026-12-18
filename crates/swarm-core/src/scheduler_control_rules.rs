@@ -1,7 +1,7 @@
 //! Pure scheduler control rules: agent authority checks, runtime model reassignment
 //! application (including blind-council judge slots), and moot card re-run pruning.
 
-use crate::controls::{ModelReassignment, ModelTarget};
+use crate::controls::{Actor, ModelReassignment, ModelTarget};
 use crate::council::CouncilPlan;
 use crate::error::CoreError;
 use crate::gates::{
@@ -16,23 +16,6 @@ use crate::scheduler_types::{PauseReason, RunSnapshot, RunState};
 use crate::spec::SpecState;
 use crate::ticket::TicketState;
 use crate::types::{AGENT_MAX_TURN_CAP_MULTIPLIER, ModelFamily, RoleId, VerifierLens};
-
-/// Internal engine-assigned actor for `@coordinator`'s own in-run exception replies
-/// (`retry_ticket`, `cancel_ticket`). Never accepted from HTTP (`X-Swarm-Actor`), `hub-mcp`,
-/// or external `EngineManager` controls, and never grants owner privileges.
-pub const INTERNAL_COORDINATOR_ACTOR: &str = "coordinator";
-
-/// Whether `actor` is the human owner (case-insensitive `"owner"`). Any other value fails closed
-/// to non-owner (`agent`) authority.
-pub(crate) fn is_owner_actor(actor: &str) -> bool {
-    actor.trim().eq_ignore_ascii_case("owner")
-}
-
-/// Whether `actor` is the engine's own in-run `@coordinator` role applying an in-flight
-/// exception decision (`TicketRetried` / `TicketCancelled`).
-pub(crate) fn is_in_run_coordinator_actor(actor: &str) -> bool {
-    actor == INTERNAL_COORDINATOR_ACTOR
-}
 
 /// Whether an agent (`hub-mcp`) may run a mutating run/ticket/model control on `snapshot`.
 /// Refuses whenever any decision card is pending or an explicit owner pause is active.
@@ -93,9 +76,9 @@ pub fn check_decision_resolution_authority(
     status: DecisionStatus,
     new_max_cost_usd: Option<f64>,
     new_max_turns_per_worker: Option<u32>,
-    actor: &str,
+    actor: Actor,
 ) -> Result<(), CoreError> {
-    if is_owner_actor(actor) {
+    if actor.is_owner() {
         return Ok(());
     }
     let refuse = |reason: String| CoreError::InvalidTransition {
@@ -191,7 +174,7 @@ pub(crate) fn handle_run_steered(
     snapshot: &RunSnapshot,
     channel: &str,
     message: &str,
-    actor: &str,
+    actor: Actor,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     if channel != "all" {
         MemberName::parse(channel)?;
@@ -201,7 +184,7 @@ pub(crate) fn handle_run_steered(
             "empty steering message".to_owned(),
         ));
     }
-    if !is_owner_actor(actor) {
+    if !actor.is_owner() {
         require_agent_control_allowed(snapshot, "steer the run")?;
     }
     Ok(Vec::new())
@@ -424,7 +407,7 @@ pub(crate) fn apply_model_reassignment(
     reassignment: ModelReassignment,
     inflight: &[SchedulerAction],
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    if !is_owner_actor(&reassignment.actor) {
+    if !reassignment.actor.is_owner() {
         if reassignment.family_rule_override.is_some() {
             return Err(CoreError::InvalidTransition {
                 from: snapshot.state.as_str().to_owned(),

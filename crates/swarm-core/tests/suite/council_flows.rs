@@ -1,3 +1,4 @@
+use swarm_core::controls::Actor;
 use swarm_core::council::{AuditVerdict, CouncilPlan, CouncilStatus, FindingSeverity};
 use swarm_core::error::CoreError;
 use swarm_core::gates::{DecisionKind, DecisionStatus};
@@ -303,16 +304,18 @@ fn surviving_findings_escalation_allows_extra_fix_round_or_fresh_rejudge() -> R 
     assert!(card.options.iter().any(|o| o == "Re-run Judges"));
     assert!(card.options.iter().any(|o| o == "Waive Blind Council"));
     // Every surviving-findings option (and rejection) is owner-only; Grant is capped at 10.
-    let res_ev = |status, choice: Option<&str>, actor: &str| SchedulerEvent::DecisionResolved {
-        card_id: card_id.clone(),
-        status,
-        choice: choice.map(str::to_owned),
-        note: None,
-        new_max_cost_usd: None,
-        new_max_turns_per_worker: None,
-        reassignment: None,
-        drop_judge: None,
-        actor: actor.to_owned(),
+    let res_ev = |status, choice: Option<&str>, actor: swarm_core::controls::Actor| {
+        SchedulerEvent::DecisionResolved {
+            card_id: card_id.clone(),
+            status,
+            choice: choice.map(str::to_owned),
+            note: None,
+            new_max_cost_usd: None,
+            new_max_turns_per_worker: None,
+            reassignment: None,
+            drop_judge: None,
+            actor,
+        }
     };
     for (s, c) in [
         (DecisionStatus::Approved, Some("Grant One More Fix Round")),
@@ -320,7 +323,7 @@ fn surviving_findings_escalation_allows_extra_fix_round_or_fresh_rejudge() -> R 
         (DecisionStatus::Approved, Some("Waive Blind Council")),
         (DecisionStatus::Rejected, None),
     ] {
-        assert!(adv(&mut snap.clone(), res_ev(s, c, "agent")).is_err());
+        assert!(adv(&mut snap.clone(), res_ev(s, c, Actor::Agent)).is_err());
     }
     let mut at_cap = snap.clone();
     let cap = swarm_core::types::MAX_COUNCIL_FIX_ROUNDS_LIMIT;
@@ -331,7 +334,7 @@ fn surviving_findings_escalation_allows_extra_fix_round_or_fresh_rejudge() -> R 
         res_ev(
             DecisionStatus::Approved,
             Some("Grant One More Fix Round"),
-            "owner",
+            Actor::Owner,
         ),
     )
     .err()
@@ -345,7 +348,7 @@ fn surviving_findings_escalation_allows_extra_fix_round_or_fresh_rejudge() -> R 
         res_ev(
             DecisionStatus::Approved,
             Some("Grant One More Fix Round"),
-            "owner",
+            Actor::Owner,
         ),
     )?;
     assert!(actions.iter().any(|a| matches!(
@@ -374,7 +377,7 @@ fn surviving_findings_escalation_allows_extra_fix_round_or_fresh_rejudge() -> R 
     let mut rejudge_snap = snap.clone();
     let actions = adv(
         &mut rejudge_snap,
-        res_ev(DecisionStatus::Approved, Some("rerun"), "owner"),
+        res_ev(DecisionStatus::Approved, Some("rerun"), Actor::Owner),
     )?;
     assert!(actions.iter().any(|a| matches!(
         a,
@@ -450,7 +453,7 @@ fn judge_rerun_conflicts_with_audit_allows_sibling_and_rejects_stale_duplicate_f
             &mut snap.clone(),
             SchedulerEvent::StepRerunRequested {
                 step_id: "turn-90".to_owned(),
-                actor: "owner".to_owned(),
+                actor: Actor::Owner,
                 inflight: vec![j1_act.clone()],
             },
         )
@@ -461,7 +464,7 @@ fn judge_rerun_conflicts_with_audit_allows_sibling_and_rejects_stale_duplicate_f
             &mut snap.clone(),
             SchedulerEvent::StepRerunRequested {
                 step_id: "turn-90".to_owned(),
-                actor: "owner".to_owned(),
+                actor: Actor::Owner,
                 inflight: vec![batch_inflight],
             },
         )
@@ -478,7 +481,7 @@ fn judge_rerun_conflicts_with_audit_allows_sibling_and_rejects_stale_duplicate_f
         &mut snap.clone(),
         SchedulerEvent::StepRerunRequested {
             step_id: "turn-90".to_owned(),
-            actor: "owner".to_owned(),
+            actor: Actor::Owner,
             inflight: vec![audit_inflight],
         },
     )

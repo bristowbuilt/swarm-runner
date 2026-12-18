@@ -4,9 +4,10 @@ use crate::scheduler_baseline::{
     BaselineCheckPayload, baseline_action, handle_baseline_checked, start_after_baseline,
 };
 use crate::scheduler_control_rules::{
-    handle_run_steered, is_owner_actor, require_agent_control_allowed as check_agent_allowed,
+    apply_model_reassignment, handle_run_steered,
+    require_agent_control_allowed as check_agent_allowed,
 };
-use crate::scheduler_controls::{handle_model_reassigned, handle_step_rerun_requested};
+use crate::scheduler_controls::handle_step_rerun_requested;
 use crate::scheduler_council::{
     handle_council_audit, handle_council_fix_bounced, handle_council_fix_merged,
     handle_council_judge,
@@ -30,10 +31,11 @@ use crate::scheduler_tickets::{
 };
 use crate::ticket::Ticket;
 
+pub use crate::controls::Actor;
 pub use crate::scheduler_budget::{budget_status_note, cost_ceiling_launch_note};
 pub use crate::scheduler_control_rules::{
-    INTERNAL_COORDINATOR_ACTOR, check_decision_resolution_authority, council_judge_family_conflict,
-    is_agent_resolvable_card, require_agent_control_allowed,
+    check_decision_resolution_authority, council_judge_family_conflict, is_agent_resolvable_card,
+    require_agent_control_allowed,
 };
 pub use crate::scheduler_messages::{
     DiffReviewFollowup, FinalCheckResult as FinalCheckOutcome, JudgeFollowup, SchedulerAction,
@@ -344,7 +346,7 @@ impl WorkflowScheduler {
                 new_max_turns_per_worker,
                 reassignment,
                 drop_judge,
-                &actor,
+                actor,
             ),
             SchedulerEvent::StepRecorded { step, action } => {
                 snapshot.record_step_rerun(step, action);
@@ -354,14 +356,14 @@ impl WorkflowScheduler {
                 step_id,
                 actor,
                 inflight,
-            } => handle_step_rerun_requested(snapshot, &step_id, &actor, &inflight),
+            } => handle_step_rerun_requested(snapshot, &step_id, actor, &inflight),
             SchedulerEvent::ModelReassigned {
                 reassignment,
                 inflight,
-            } => handle_model_reassigned(snapshot, reassignment, &inflight),
+            } => apply_model_reassignment(snapshot, reassignment, &inflight),
             SchedulerEvent::TicketRetried { ticket_id, actor } => {
                 require_state(snapshot, running, "TicketRetried")?;
-                handle_ticket_retried(snapshot, &ticket_id, &actor)
+                handle_ticket_retried(snapshot, &ticket_id, actor)
             }
             SchedulerEvent::TicketRespecced { ticket_id, reason } => {
                 require_state(snapshot, running, "TicketRespecced")?;
@@ -369,7 +371,7 @@ impl WorkflowScheduler {
             }
             SchedulerEvent::TicketCancelled { ticket_id, actor } => {
                 require_state(snapshot, running, "TicketCancelled")?;
-                handle_ticket_cancelled(snapshot, &ticket_id, &actor)
+                handle_ticket_cancelled(snapshot, &ticket_id, actor)
             }
             SchedulerEvent::RequiredChecksUpdated { check_ids } => {
                 handle_required_checks(snapshot, check_ids)
@@ -398,11 +400,11 @@ impl WorkflowScheduler {
                 channel,
                 message,
                 actor,
-            } => handle_run_steered(snapshot, &channel, &message, &actor),
-            SchedulerEvent::OwnerPaused { actor } => handle_owner_paused(snapshot, &actor),
-            SchedulerEvent::OwnerResumed { actor } => handle_owner_resumed(snapshot, &actor),
+            } => handle_run_steered(snapshot, &channel, &message, actor),
+            SchedulerEvent::OwnerPaused { actor } => handle_owner_paused(snapshot, actor),
+            SchedulerEvent::OwnerResumed { actor } => handle_owner_resumed(snapshot, actor),
             SchedulerEvent::OwnerCancelled { actor } => {
-                if !is_owner_actor(&actor) {
+                if !actor.is_owner() {
                     check_agent_allowed(snapshot, "cancel the run")?;
                 }
                 snapshot.set_stage(RunState::Cancelled);
