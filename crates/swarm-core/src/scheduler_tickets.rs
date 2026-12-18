@@ -301,11 +301,11 @@ pub(crate) fn handle_diff_signoff(
         .get(&payload.ticket_id)
         .is_some_and(|recorded| *recorded != payload.builder)
     {
-        return Err(CoreError::InvalidTransition {
-            from: TicketState::DiffReview.as_str().to_owned(),
-            event: event.to_owned(),
-            reason: format!("'{}' is not the recorded builder", payload.builder),
-        });
+        return Err(CoreError::invalid_transition(
+            TicketState::DiffReview.as_str(),
+            event,
+            format!("'{}' is not the recorded builder", payload.builder),
+        ));
     }
     if payload.reviewer == payload.builder {
         return Err(role_conflict(&payload.reviewer, RoleId::Builder));
@@ -411,11 +411,11 @@ pub(crate) fn expect_ticket(
 ) -> Result<(), CoreError> {
     let state = snapshot.ticket(ticket_id)?.state;
     if state != expected {
-        return Err(CoreError::InvalidTransition {
-            from: state.as_str().to_owned(),
-            event: event.to_owned(),
-            reason: format!("ticket must be in {}", expected.as_str()),
-        });
+        return Err(CoreError::invalid_transition(
+            state.as_str(),
+            event,
+            format!("ticket must be in {}", expected.as_str()),
+        ));
     }
     Ok(())
 }
@@ -428,11 +428,11 @@ fn expect_ticket_head(
 ) -> Result<(), CoreError> {
     let ticket = snapshot.ticket(ticket_id)?;
     if ticket.head_sha.as_ref() != Some(commit_sha) {
-        return Err(CoreError::InvalidTransition {
-            from: ticket.state.as_str().to_owned(),
-            event: event.to_owned(),
-            reason: format!("stale commit '{commit_sha}' is not the ticket head"),
-        });
+        return Err(CoreError::invalid_transition(
+            ticket.state.as_str(),
+            event,
+            format!("stale commit '{commit_sha}' is not the ticket head"),
+        ));
     }
     Ok(())
 }

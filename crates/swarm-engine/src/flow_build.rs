@@ -205,30 +205,19 @@ pub(crate) async fn fast_check(
     commit: &CommitSha,
     uncached: bool,
 ) -> Result<(), EngineError> {
-    let check_wt = ctx
-        .workspaces
-        .create_check_worktree(&format!("fast-{ticket_id}"), commit)
+    let label = format!("fast-{ticket_id}");
+    let outcome =
+        crate::final_checks::in_check_worktree(ctx, &label, commit, |worktree| async move {
+            let check = ctx.check_ctx(&worktree, commit).await?;
+            if uncached {
+                ctx.checks.cache().invalidate(
+                    &check.code_tree_oid,
+                    &swarm_core::gates::ProofKind::FastCheck,
+                );
+            }
+            Ok(ctx.checks.run_fast_check(&check).await?)
+        })
         .await?;
-    let outcome = async {
-        let check = ctx.check_ctx(check_wt.path(), commit).await?;
-        if uncached {
-            ctx.checks.cache().invalidate(
-                &check.code_tree_oid,
-                &swarm_core::gates::ProofKind::FastCheck,
-            );
-        }
-        Ok::<_, EngineError>(ctx.checks.run_fast_check(&check).await?)
-    }
-    .await;
-    if let Err(err) = check_wt.cleanup().await {
-        tracing::warn!(
-            run = %ctx.run_id,
-            ticket = %ticket_id,
-            %err,
-            "cannot clean up fast check worktree; leaving for end-of-run cleanup"
-        );
-    }
-    let outcome = outcome?;
     // Only a check the code failed is the builder's to fix; one that could not run is the
     // owner's (an environment card).
     if outcome.status.fault() == Some(Fault::Work) {

@@ -3,6 +3,7 @@
 //! and unknown arguments are rejected so they cannot be smuggled in.
 
 use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use swarm_core::controls::{Actor, ModelTarget};
 use swarm_core::error::CoreError;
@@ -228,12 +229,8 @@ async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, A
 }
 
 fn reassign_request(a: &Args<'_>) -> Result<ReassignModelRequest, AppError> {
-    let target = match (a.opt_str("role")?, a.opt_str("member")?) {
-        (Some(raw), None) => {
-            let role = serde_json::from_value::<RoleId>(Value::String(raw.clone()))
-                .map_err(|e| AppError::InvalidInput(format!("unknown role '{raw}': {e}")))?;
-            ModelTarget::Role(role)
-        }
+    let target = match (a.opt_enum::<RoleId>("role")?, a.opt_str("member")?) {
+        (Some(role), None) => ModelTarget::Role(role),
         (None, Some(raw)) => ModelTarget::Member(MemberName::parse(&raw)?),
         (Some(_), Some(_)) => {
             return Err(AppError::InvalidInput(
@@ -246,16 +243,9 @@ fn reassign_request(a: &Args<'_>) -> Result<ReassignModelRequest, AppError> {
             ));
         }
     };
-    let driver = match a.opt_str("driver")? {
-        Some(raw) => Some(
-            serde_json::from_value::<DriverKind>(Value::String(raw.clone()))
-                .map_err(|e| AppError::InvalidInput(format!("unknown driver '{raw}': {e}")))?,
-        ),
-        None => None,
-    };
     Ok(ReassignModelRequest {
         target,
-        driver,
+        driver: a.opt_enum::<DriverKind>("driver")?,
         provider: a.str("provider")?,
         model: a.str("model")?,
         override_family_rule: false,
@@ -273,16 +263,11 @@ fn gc_request(a: &Args<'_>) -> Result<GcRequest, AppError> {
 }
 
 fn launch_request(a: &Args<'_>) -> Result<LaunchRunRequest, AppError> {
-    let rigour = match a.opt_str("rigour")? {
-        Some(raw) => serde_json::from_value::<Rigour>(Value::String(raw.clone()))
-            .map_err(|e| AppError::InvalidInput(format!("unknown rigour '{raw}': {e}")))?,
-        None => Rigour::default(),
-    };
     Ok(LaunchRunRequest {
         repo_id: a.id("repo_id", RepoId::parse)?,
         title: a.opt_str("title")?.unwrap_or_default(),
         goal: a.str("goal")?,
-        rigour,
+        rigour: a.opt_enum::<Rigour>("rigour")?.unwrap_or_default(),
         max_cost_usd: a.opt_f64("max_cost_usd")?,
         opt_in_flags: a
             .opt_str("opt_in_flags")?
@@ -315,6 +300,15 @@ impl Args<'_> {
 
     fn opt_str(&self, key: &str) -> Result<Option<String>, AppError> {
         self.opt(key, "a string", |v| v.as_str().map(str::to_owned))
+    }
+
+    fn opt_enum<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, AppError> {
+        self.opt_str(key)?
+            .map(|raw| {
+                serde_json::from_value::<T>(Value::String(raw.clone()))
+                    .map_err(|e| AppError::InvalidInput(format!("unknown {key} '{raw}': {e}")))
+            })
+            .transpose()
     }
 
     fn str(&self, key: &str) -> Result<String, AppError> {

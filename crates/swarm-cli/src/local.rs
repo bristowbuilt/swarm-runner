@@ -17,7 +17,7 @@ use swarm_checks::{RepoCheckSpec, prepare_repo_check};
 use swarm_core::ports::CheckStatus;
 
 use crate::args::{CheckMode, Global, RunArgs, SandboxModeArg, ServiceCommand};
-use crate::ops::{launch_request, out, wait_for};
+use crate::ops::{launch_request, out, wait_launched};
 use crate::{Conn, engine_options};
 
 /// Serves a SPA build from this folder instead of the built-in status page.
@@ -144,13 +144,7 @@ pub(crate) async fn run_in_process(g: &Global, a: &RunArgs) -> Result<Option<Val
                     .await?
             }
         };
-        let state = wait_for(&conn.target, &launched.run_id).await?;
-        let mut val =
-            serde_json::to_value(&launched).map_err(|e| AppError::Io(std::io::Error::other(e)))?;
-        if let Some(obj) = val.as_object_mut() {
-            obj.insert("state".to_owned(), json!(state));
-        }
-        Ok(Some(val))
+        wait_launched(&conn.target, &launched).await
     }
     .await;
     conn.close().await;
@@ -190,27 +184,8 @@ pub(crate) async fn check(
         Some(rev) => swarm_git::tree::rev_parse(&repo, rev).await?,
         None => head_sha.clone(),
     };
-    let dir =
-        swarm_sandbox::platform::create_private_dir(&std::env::temp_dir(), "swarm-cli-check-wt")?;
-    let add = swarm_sandbox::platform::command_with_path("git")
-        .current_dir(&repo)
-        .args(["worktree", "add", "--detach"])
-        .arg(&dir)
-        .arg(head_sha.as_str())
-        .stdin(Stdio::null())
-        .output()
+    let wt = swarm_git::cache::DetachedTempWorktree::create(&repo, &head_sha, "swarm-cli-check-wt")
         .await?;
-    if !add.status.success() {
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        return Err(AppError::Preflight(format!(
-            "git worktree add failed for {head_sha}: {}",
-            String::from_utf8_lossy(&add.stderr).trim()
-        )));
-    }
-    let worktree = tokio::fs::canonicalize(&dir)
-        .await
-        .unwrap_or_else(|_| dir.clone());
-    let _ = swarm_git::cache::warm_worktree_caches(&repo, &worktree).await;
     let global = opts
         .global_config_path
         .clone()
@@ -219,13 +194,13 @@ pub(crate) async fn check(
         let prepared = prepare_repo_check(RepoCheckSpec {
             global_config_path: Some(&global),
             repo_path: &repo,
-            worktree_path: &worktree,
+            worktree_path: wt.path(),
             base_sha,
             head_sha,
             verify_sandbox_override: verify_sandbox.map(Into::into),
             hub_home: Some(&opts.hub_home),
             workspaces_root: Some(opts.workspace_root.path()),
-            keep_workspace_paths: &[worktree.as_path()],
+            keep_workspace_paths: &[wt.path()],
             opt_in_flags: BTreeSet::new(),
             timeout: Duration::ZERO,
             limiter: None,
@@ -239,16 +214,7 @@ pub(crate) async fn check(
         Ok::<_, AppError>(outcome)
     }
     .await;
-    let _ = swarm_sandbox::platform::command_with_path("git")
-        .current_dir(&repo)
-        .args(["worktree", "remove", "--force"])
-        .arg(&worktree)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await;
-    let _ = tokio::fs::remove_dir_all(&dir).await;
+    wt.cleanup().await;
     let outcome = run_result?;
     if outcome.status != CheckStatus::Passed {
         return Err(AppError::Preflight(format!(

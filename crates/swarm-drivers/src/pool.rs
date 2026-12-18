@@ -90,14 +90,6 @@ impl WorkerIo {
         )))
     }
 
-    /// [`Self::recv`] bounded by `limit`; `None` when nothing arrived in time.
-    pub async fn recv_within(&mut self, limit: Duration) -> Result<Option<Value>, DriverError> {
-        match tokio::time::timeout(limit, self.recv()).await {
-            Ok(message) => message.map(Some),
-            Err(_elapsed) => Ok(None),
-        }
-    }
-
     /// The last lines the worker wrote to stderr.
     pub fn stderr_tail(&self) -> String {
         self.stderr.snapshot()

@@ -142,11 +142,14 @@ impl AppService {
         req: LaunchRunRequest,
         reason: String,
     ) -> Result<LaunchRunResponse, AppError> {
-        let spec = launch_spec(req)?;
         let run_id = self
             .engine
-            .launch_run_with_cli_override(spec, reason)
+            .launch_run_with_cli_override(launch_spec(req)?, reason)
             .await?;
+        self.finish_launch(run_id).await
+    }
+
+    pub(crate) async fn finish_launch(&self, run_id: RunId) -> Result<LaunchRunResponse, AppError> {
         let max_cost_usd = self.engine.get_run(&run_id).await?.max_cost_usd;
         Ok(LaunchRunResponse {
             run_id,

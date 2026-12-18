@@ -3,7 +3,6 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::process::Stdio;
 
 use swarm_checks::{
     JigRegistry, RepoCheckSpec, load_effective_config_at_base, load_global_config_layer,
@@ -88,42 +87,22 @@ impl AppService {
         let repo = self.repo(id).await?;
         let path = Path::new(&repo.path);
         let head = swarm_git::tree::rev_parse_head(path).await?;
-        let dir = swarm_sandbox::platform::create_private_dir(
-            &std::env::temp_dir(),
-            "swarm-doctor-baseline-wt",
-        )?;
-        let add = swarm_sandbox::platform::command_with_path("git")
-            .current_dir(path)
-            .args(["worktree", "add", "--detach"])
-            .arg(&dir)
-            .arg(head.as_str())
-            .stdin(Stdio::null())
-            .output()
-            .await?;
-        if !add.status.success() {
-            let _ = tokio::fs::remove_dir_all(&dir).await;
-            return Err(AppError::Preflight(format!(
-                "git worktree add failed for {head}: {}",
-                String::from_utf8_lossy(&add.stderr).trim()
-            )));
-        }
-        let wt = tokio::fs::canonicalize(&dir)
-            .await
-            .unwrap_or_else(|_| dir.clone());
-        let _ = swarm_git::cache::warm_worktree_caches(path, &wt).await;
+        let wt =
+            swarm_git::cache::DetachedTempWorktree::create(path, &head, "swarm-doctor-baseline-wt")
+                .await?;
         let opts = self.engine.options();
         let global = owner_config_path(opts);
         let run_result = async {
             let prepared = prepare_repo_check(RepoCheckSpec {
                 global_config_path: Some(&global),
                 repo_path: path,
-                worktree_path: &wt,
+                worktree_path: wt.path(),
                 base_sha: head.clone(),
                 head_sha: head,
                 verify_sandbox_override: opts.verify_sandbox_override,
                 hub_home: Some(&opts.hub_home),
                 workspaces_root: Some(opts.workspace_root.path()),
-                keep_workspace_paths: &[wt.as_path()],
+                keep_workspace_paths: &[wt.path()],
                 opt_in_flags: BTreeSet::new(),
                 timeout: opts.check_timeout,
                 limiter: Some(self.engine.build_jobs()),
@@ -133,16 +112,7 @@ impl AppService {
             Ok::<_, AppError>(prepared.runner.run_full_check(&prepared.ctx).await?)
         }
         .await;
-        let _ = swarm_sandbox::platform::command_with_path("git")
-            .current_dir(path)
-            .args(["worktree", "remove", "--force"])
-            .arg(&wt)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await;
-        let _ = tokio::fs::remove_dir_all(&dir).await;
+        wt.cleanup().await;
         let outcome = run_result?;
         let (verdict, failure_signature) = match outcome.status {
             CheckStatus::Passed => ("passed", None),

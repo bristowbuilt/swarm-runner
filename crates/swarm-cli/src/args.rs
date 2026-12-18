@@ -33,24 +33,20 @@ pub struct Global {
     pub json: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum RigourArg {
-    Tweak,
-    Fast,
-    Standard,
-    Formal,
+macro_rules! value_enum_map {
+    ($(#[$meta:meta])* pub enum $name:ident => $target:ty { $($var:ident),+ $(,)? }) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+        pub enum $name { $($var),+ }
+        impl From<$name> for $target {
+            fn from(v: $name) -> Self {
+                match v { $($name::$var => Self::$var),+ }
+            }
+        }
+    };
 }
 
-impl From<RigourArg> for Rigour {
-    fn from(r: RigourArg) -> Self {
-        match r {
-            RigourArg::Tweak => Self::Tweak,
-            RigourArg::Fast => Self::Fast,
-            RigourArg::Standard => Self::Standard,
-            RigourArg::Formal => Self::Formal,
-        }
-    }
-}
+value_enum_map! { pub enum RigourArg => Rigour { Tweak, Fast, Standard, Formal } }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CheckMode {
@@ -58,58 +54,9 @@ pub enum CheckMode {
     Full,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum SandboxModeArg {
-    Enforced,
-    Off,
-}
-
-impl From<SandboxModeArg> for SandboxMode {
-    fn from(mode: SandboxModeArg) -> Self {
-        match mode {
-            SandboxModeArg::Enforced => Self::Enforced,
-            SandboxModeArg::Off => Self::Off,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum RoleArg {
-    Coordinator,
-    SpecAuthor,
-    Builder,
-    Verifier,
-}
-
-impl From<RoleArg> for RoleId {
-    fn from(role: RoleArg) -> Self {
-        match role {
-            RoleArg::Coordinator => Self::Coordinator,
-            RoleArg::SpecAuthor => Self::SpecAuthor,
-            RoleArg::Builder => Self::Builder,
-            RoleArg::Verifier => Self::Verifier,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum DriverArg {
-    ClaudeCli,
-    CodexCli,
-    PiRpc,
-    Acp,
-}
-
-impl From<DriverArg> for DriverKind {
-    fn from(driver: DriverArg) -> Self {
-        match driver {
-            DriverArg::ClaudeCli => Self::ClaudeCli,
-            DriverArg::CodexCli => Self::CodexCli,
-            DriverArg::PiRpc => Self::PiRpc,
-            DriverArg::Acp => Self::Acp,
-        }
-    }
-}
+value_enum_map! { pub enum SandboxModeArg => SandboxMode { Enforced, Off } }
+value_enum_map! { pub enum RoleArg => RoleId { Coordinator, SpecAuthor, Builder, Verifier } }
+value_enum_map! { pub enum DriverArg => DriverKind { ClaudeCli, CodexCli, PiRpc, Acp } }
 
 #[derive(Debug, Clone, Args)]
 pub struct ReassignArgs {

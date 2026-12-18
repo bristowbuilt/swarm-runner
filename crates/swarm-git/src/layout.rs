@@ -27,15 +27,6 @@ pub struct WorkspaceRoot {
 }
 
 impl WorkspaceRoot {
-    /// `~/.swarm-runner/workspaces`.
-    pub fn default_root() -> Result<Self, GitError> {
-        let home = swarm_sandbox::platform::user_home_dir()
-            .ok_or_else(|| GitError::InvalidPath("cannot resolve home directory".to_owned()))?;
-        Ok(Self::from_path(
-            home.join(".swarm-runner").join("workspaces"),
-        ))
-    }
-
     /// An explicit root (tests, custom Hub homes).
     pub fn from_path(root: PathBuf) -> Self {
         Self { root }

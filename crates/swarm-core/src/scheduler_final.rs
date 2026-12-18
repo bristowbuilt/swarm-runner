@@ -2,7 +2,7 @@ use crate::baseline::{BaselineMatch, FailureSignature, compare_failure_to_baseli
 use crate::error::CoreError;
 use crate::gates::{
     DecisionKind, OverridePolicy, ProofKind, ProofRecord, evaluate_completion_gate, gate_for,
-    has_approved_gate_override, latest_proof_passed, latest_proof_satisfied,
+    has_approved_gate_override,
 };
 use crate::ids::MemberName;
 use crate::ports::{CheckStatus, Fault, RunRootState, check_failure_detail};
@@ -236,53 +236,62 @@ fn required_final_check_kinds(snapshot: &RunSnapshot) -> Vec<(String, ProofKind)
     kinds
 }
 
+pub(crate) fn is_final_check_waived(
+    snapshot: &RunSnapshot,
+    tree: &crate::ids::TreeOid,
+    kind: &ProofKind,
+) -> bool {
+    gate_for(kind).is_some_and(|gate| {
+        has_approved_gate_override(&snapshot.decisions, &snapshot.run_id, tree, &gate)
+    })
+}
+
+fn latest_tree_proof<'a>(
+    snapshot: &'a RunSnapshot,
+    tree: &crate::ids::TreeOid,
+    kind: &ProofKind,
+) -> Option<&'a ProofRecord> {
+    snapshot
+        .proofs
+        .iter()
+        .rev()
+        .find(|p| p.kind == *kind && p.code_tree_oid == *tree)
+}
+
+fn unwaived_final_checks(
+    snapshot: &RunSnapshot,
+) -> Option<Vec<(String, ProofKind, Option<&ProofRecord>)>> {
+    let tree = snapshot.code_tree_oid.as_ref()?;
+    Some(
+        required_final_check_kinds(snapshot)
+            .into_iter()
+            .filter(|(_, kind)| !is_final_check_waived(snapshot, tree, kind))
+            .map(|(id, kind)| {
+                let latest = latest_tree_proof(snapshot, tree, &kind);
+                (id, kind, latest)
+            })
+            .collect(),
+    )
+}
+
 /// Whether any required final check on the current tree has an unwaived environment fault as
 /// its latest proof.
 fn has_unresolved_final_env_fault(snapshot: &RunSnapshot) -> bool {
-    let Some(tree) = snapshot.code_tree_oid.as_ref() else {
-        return false;
-    };
-    required_final_check_kinds(snapshot)
-        .into_iter()
-        .any(|(_, kind)| {
-            let waived = gate_for(&kind).is_some_and(|gate| {
-                has_approved_gate_override(&snapshot.decisions, &snapshot.run_id, tree, &gate)
-            });
-            !waived
-                && snapshot
-                    .proofs
-                    .iter()
-                    .rev()
-                    .find(|p| p.kind == kind && p.code_tree_oid == *tree)
-                    .is_some_and(|p| p.status.fault() == Some(Fault::Environment))
-        })
+    unwaived_final_checks(snapshot).is_some_and(|checks| {
+        checks
+            .into_iter()
+            .any(|(_, _, p)| p.is_some_and(|p| p.status.fault() == Some(Fault::Environment)))
+    })
 }
 
 /// Whether any required final check on the current tree is still unrun or has an unwaived
 /// environment fault as its latest proof.
 fn has_outstanding_final_check(snapshot: &RunSnapshot) -> bool {
-    let Some(tree) = snapshot.code_tree_oid.as_ref() else {
-        return true;
-    };
-    required_final_check_kinds(snapshot)
-        .into_iter()
-        .any(|(_, kind)| {
-            let waived = gate_for(&kind).is_some_and(|gate| {
-                has_approved_gate_override(&snapshot.decisions, &snapshot.run_id, tree, &gate)
-            });
-            if waived {
-                return false;
-            }
-            match snapshot
-                .proofs
-                .iter()
-                .rev()
-                .find(|p| p.kind == kind && p.code_tree_oid == *tree)
-            {
-                None => true,
-                Some(p) => p.status.fault() == Some(Fault::Environment),
-            }
-        })
+    unwaived_final_checks(snapshot).is_none_or(|checks| {
+        checks
+            .into_iter()
+            .any(|(_, _, p)| p.is_none_or(|p| p.status.fault() == Some(Fault::Environment)))
+    })
 }
 
 /// Final checks on the current tree whose latest proof is an unwaived work failure
@@ -290,59 +299,32 @@ fn has_outstanding_final_check(snapshot: &RunSnapshot) -> bool {
 /// environment-faulted check from a mixed batch so real work failures are always routed to
 /// `@coordinator`.
 pub(crate) fn unresolved_final_work_failures(snapshot: &RunSnapshot) -> Vec<(String, String)> {
-    let Some(tree) = snapshot.code_tree_oid.as_ref() else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (check_id, kind) in required_final_check_kinds(snapshot) {
-        let waived = gate_for(&kind).is_some_and(|gate| {
-            has_approved_gate_override(&snapshot.decisions, &snapshot.run_id, tree, &gate)
-        });
-        if waived {
-            continue;
-        }
-        let latest = snapshot
-            .proofs
-            .iter()
-            .rev()
-            .find(|p| p.kind == kind && p.code_tree_oid == *tree);
-        if let Some(p) = latest
-            && p.status == CheckStatus::Failed
-            && !p.passed
-            && !p.inherited_from_baseline
-        {
-            let head = format!("{:?}: {}", p.status, p.summary);
-            out.push((check_id, check_failure_detail(&head, p.output.as_deref())));
-        }
-    }
-    out
+    unwaived_final_checks(snapshot)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(check_id, _, latest)| {
+            let p = latest?;
+            (p.status == CheckStatus::Failed && !p.passed && !p.inherited_from_baseline).then(
+                || {
+                    let head = format!("{:?}: {}", p.status, p.summary);
+                    (check_id, check_failure_detail(&head, p.output.as_deref()))
+                },
+            )
+        })
+        .collect()
 }
 
 fn final_checks_satisfied(snapshot: &RunSnapshot) -> bool {
-    let Some(tree) = snapshot.code_tree_oid.as_ref() else {
-        return false;
-    };
-    let ok = |kind: &ProofKind| {
-        let passed = if *kind == ProofKind::FullCheck && snapshot.baseline.is_proceeded() {
-            latest_proof_satisfied(&snapshot.proofs, |p| {
-                p.kind == *kind && p.code_tree_oid == *tree
+    unwaived_final_checks(snapshot).is_some_and(|checks| {
+        checks.into_iter().all(|(_, kind, latest)| {
+            latest.is_some_and(|p| {
+                p.passed
+                    || (kind == ProofKind::FullCheck
+                        && snapshot.baseline.is_proceeded()
+                        && p.inherited_from_baseline)
             })
-        } else {
-            latest_proof_passed(&snapshot.proofs, |p| {
-                p.kind == *kind && p.code_tree_oid == *tree
-            })
-        };
-        passed
-            || gate_for(kind).is_some_and(|gate| {
-                has_approved_gate_override(&snapshot.decisions, &snapshot.run_id, tree, &gate)
-            })
-    };
-    ok(&ProofKind::FullCheck)
-        && (!snapshot.rigour.requires_spec() || ok(&ProofKind::SpecTests))
-        && snapshot
-            .all_required_project_checks()
-            .into_iter()
-            .all(|id| ok(&ProofKind::ProjectCheck(id)))
+        })
+    })
 }
 
 /// Completes the run when the gate passes. Any unwaivable blocker hands the run back to

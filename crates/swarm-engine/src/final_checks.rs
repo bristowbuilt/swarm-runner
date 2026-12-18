@@ -4,7 +4,7 @@
 //! batch so `@coordinator` sees every failure at once with no post-send snapshot race.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use swarm_checks::{CheckContext, verify_spec_integrity};
@@ -39,6 +39,31 @@ fn check_satisfied(snap: &RunSnapshot, tree: &TreeOid, kind: &ProofKind) -> bool
         })
 }
 
+/// Runs `work` inside a throwaway detached check worktree at `commit`, always cleaning it up
+/// afterwards (logging and leaving for end-of-run cleanup on error).
+pub(crate) async fn in_check_worktree<T, F, Fut>(
+    ctx: &RunCtx,
+    label: &str,
+    commit: &CommitSha,
+    work: F,
+) -> Result<T, EngineError>
+where
+    F: FnOnce(PathBuf) -> Fut,
+    Fut: Future<Output = Result<T, EngineError>>,
+{
+    let check_wt = ctx.workspaces.create_check_worktree(label, commit).await?;
+    let result = work(check_wt.path().to_path_buf()).await;
+    if let Err(err) = check_wt.cleanup().await {
+        tracing::warn!(
+            run = %ctx.run_id,
+            label,
+            %err,
+            "cannot clean up check worktree; leaving for end-of-run cleanup"
+        );
+    }
+    result
+}
+
 /// `RunBaselineCheck`: runs the repo's full check on the untouched base commit (reusing the
 /// tree-keyed check cache unless `uncached` is requested by an explicit re-run) before any
 /// agent turn is spent.
@@ -48,12 +73,8 @@ pub(crate) async fn run_baseline(
     tree: &TreeOid,
     uncached: bool,
 ) -> Result<(), EngineError> {
-    let check_wt = ctx
-        .workspaces
-        .create_check_worktree("baseline", head)
-        .await?;
-    let outcome = async {
-        let check = ctx.check_ctx(check_wt.path(), head).await?;
+    let outcome = in_check_worktree(ctx, "baseline", head, |worktree| async move {
+        let check = ctx.check_ctx(&worktree, head).await?;
         if &check.code_tree_oid != tree {
             tracing::debug!(run = %ctx.run_id, "run-root moved before baseline check");
             return Ok(None);
@@ -61,17 +82,10 @@ pub(crate) async fn run_baseline(
         if uncached {
             ctx.checks.cache().invalidate(tree, &ProofKind::FullCheck);
         }
-        Ok::<_, EngineError>(Some(ctx.checks.run_full_check(&check).await?))
-    }
-    .await;
-    if let Err(err) = check_wt.cleanup().await {
-        tracing::warn!(
-            run = %ctx.run_id,
-            %err,
-            "cannot clean up baseline check worktree; leaving for end-of-run cleanup"
-        );
-    }
-    let Some(outcome) = outcome? else {
+        Ok(Some(ctx.checks.run_full_check(&check).await?))
+    })
+    .await?;
+    let Some(outcome) = outcome else {
         return Ok(());
     };
     ctx.send(SchedulerEvent::BaselineChecked {
@@ -96,9 +110,7 @@ pub(crate) async fn run(
     required_project_checks: &[String],
     force_kind: Option<&ProofKind>,
 ) -> Result<(), EngineError> {
-    let check_wt = ctx.workspaces.create_check_worktree("final", head).await?;
-    let worktree = check_wt.path().to_path_buf();
-    let results = async {
+    let results = in_check_worktree(ctx, "final", head, |worktree| async move {
         let check = ctx.check_ctx(&worktree, head).await?;
         if &check.code_tree_oid != tree {
             tracing::debug!(run = %ctx.run_id, "run-root moved; a newer final check pass follows");
@@ -154,17 +166,10 @@ pub(crate) async fn run(
                 ctx.checks.run_project_check(&check, id).await?,
             )?);
         }
-        Ok::<_, EngineError>(Some(results))
-    }
-    .await;
-    if let Err(err) = check_wt.cleanup().await {
-        tracing::warn!(
-            run = %ctx.run_id,
-            %err,
-            "cannot clean up final check worktree; leaving for end-of-run cleanup"
-        );
-    }
-    let Some(results) = results? else {
+        Ok(Some(results))
+    })
+    .await?;
+    let Some(results) = results else {
         return Ok(());
     };
     ctx.send(SchedulerEvent::FinalChecksCompleted { results });
@@ -221,43 +226,52 @@ async fn spec_tests(
             .await?;
         outcomes.push(outcome);
     }
-    Ok(combine_outcomes(check, outcomes))
+    Ok(combine_outcomes(
+        check,
+        ProofKind::SpecTests,
+        &outcomes,
+        None,
+    ))
 }
 
-/// The worst status wins ([`CheckStatus::worst`]); summaries and excerpts are joined,
-/// durations summed.
-fn combine_outcomes(check: &CheckContext, mut outcomes: Vec<CheckOutcome>) -> CheckOutcome {
-    if outcomes.len() == 1
-        && let Some(only) = outcomes.pop()
+/// Folds per-command outcomes into one: worst status wins unless `status_override` is given;
+/// summaries and excerpts are joined, durations summed.
+pub(crate) fn combine_outcomes(
+    check: &CheckContext,
+    kind: ProofKind,
+    outcomes: &[CheckOutcome],
+    status_override: Option<CheckStatus>,
+) -> CheckOutcome {
+    if status_override.is_none()
+        && let [only] = outcomes
     {
-        return only;
+        return only.clone();
     }
-    let env_keys = outcomes
-        .first()
-        .map(|o| o.env_keys.clone())
-        .unwrap_or_default();
-    let mut out = CheckOutcome {
-        kind: ProofKind::SpecTests,
+    let status = status_override.unwrap_or_else(|| {
+        outcomes
+            .iter()
+            .fold(CheckStatus::Passed, |acc, o| acc.worst(o.status))
+    });
+    let summaries: Vec<&str> = outcomes.iter().map(|o| o.summary.as_str()).collect();
+    let excerpts: Vec<&str> = outcomes
+        .iter()
+        .filter_map(|o| o.output_excerpt.as_deref())
+        .collect();
+    CheckOutcome {
+        kind,
         commit_sha: check.commit_sha.clone(),
         code_tree_oid: check.code_tree_oid.clone(),
-        status: CheckStatus::Passed,
-        summary: String::new(),
-        output_excerpt: None,
-        duration_ms: 0,
-        env_keys,
+        status,
+        summary: summaries.join("; "),
+        output_excerpt: (!excerpts.is_empty()).then(|| excerpts.join("\n")),
+        duration_ms: outcomes.iter().map(|o| o.duration_ms).sum(),
+        env_keys: outcomes
+            .first()
+            .map(|o| o.env_keys.clone())
+            .unwrap_or_default(),
         artifact_commit: None,
         failure_signature: None,
-    };
-    let (mut summaries, mut excerpts) = (Vec::new(), Vec::new());
-    for o in outcomes {
-        out.status = out.status.worst(o.status);
-        out.duration_ms = out.duration_ms.saturating_add(o.duration_ms);
-        summaries.push(o.summary);
-        excerpts.extend(o.output_excerpt);
     }
-    out.summary = summaries.join("; ");
-    out.output_excerpt = (!excerpts.is_empty()).then(|| excerpts.join("\n"));
-    out
 }
 
 fn into_result(outcome: CheckOutcome) -> Result<FinalCheckOutcome, EngineError> {

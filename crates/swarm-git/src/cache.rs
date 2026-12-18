@@ -1,11 +1,70 @@
 //! Build-cache reuse for fresh worktrees: APFS copy-on-write clones and `sccache`.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
+
+use swarm_core::ids::CommitSha;
 
 use crate::cmd::{git_bool, remove_path};
 use crate::error::GitError;
+
+/// A temporary detached worktree under the system temp dir (used by `swarm check` and
+/// `doctor --baseline`) that cleans itself up on [`Self::cleanup`].
+#[derive(Debug)]
+pub struct DetachedTempWorktree {
+    repo: PathBuf,
+    dir: PathBuf,
+    worktree: PathBuf,
+}
+
+impl DetachedTempWorktree {
+    /// Creates a detached worktree at `head`, warms caches, and returns a guard.
+    pub async fn create(repo: &Path, head: &CommitSha, tag: &str) -> Result<Self, GitError> {
+        let dir = swarm_sandbox::platform::create_private_dir(&std::env::temp_dir(), tag)?;
+        let add = swarm_sandbox::platform::command_with_path("git")
+            .current_dir(repo)
+            .args(["worktree", "add", "--detach"])
+            .arg(&dir)
+            .arg(head.as_str())
+            .stdin(Stdio::null())
+            .output()
+            .await?;
+        if !add.status.success() {
+            let _ = tokio::fs::remove_dir_all(&dir).await;
+            return Err(GitError::InvalidPath(format!(
+                "git worktree add failed for {head}: {}",
+                String::from_utf8_lossy(&add.stderr).trim()
+            )));
+        }
+        let worktree = tokio::fs::canonicalize(&dir)
+            .await
+            .unwrap_or_else(|_| dir.clone());
+        let _ = warm_worktree_caches(repo, &worktree).await;
+        Ok(Self {
+            repo: repo.to_path_buf(),
+            dir,
+            worktree,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.worktree
+    }
+
+    pub async fn cleanup(self) {
+        let _ = swarm_sandbox::platform::command_with_path("git")
+            .current_dir(&self.repo)
+            .args(["worktree", "remove", "--force"])
+            .arg(&self.worktree)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        let _ = tokio::fs::remove_dir_all(&self.dir).await;
+    }
+}
 
 /// Git-ignored build caches cloned from the owner's checkout into a new worktree.
 pub const WARM_CACHE_DIRS: &[&str] = &["target", "node_modules"];

@@ -1,8 +1,7 @@
 use crate::controls::{Actor, DecisionChoice, ModelReassignment};
 use crate::error::CoreError;
 use crate::gates::{
-    DecisionKind, DecisionStatus, ProofKind, evaluate_completion_gate, gate_for,
-    has_approved_gate_override, latest_proof_satisfied,
+    DecisionKind, DecisionStatus, ProofKind, evaluate_completion_gate, latest_proof_satisfied,
 };
 use crate::ids::{DecisionCardId, MemberName};
 use crate::ports::validate_cost_cap;
@@ -17,7 +16,7 @@ use crate::scheduler_controls::{
 use crate::scheduler_council::{
     grant_council_fix_round, rerun_escalated_council, start_blind_council,
 };
-use crate::scheduler_final::try_complete_run;
+use crate::scheduler_final::{is_final_check_waived, try_complete_run};
 use crate::scheduler_messages::SchedulerAction;
 use crate::scheduler_types::{PauseReason, RunSnapshot, RunState};
 
@@ -25,12 +24,17 @@ pub(crate) fn handle_owner_paused(
     snapshot: &mut RunSnapshot,
     actor: Actor,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    if !actor.is_owner() {
+    let reason = if actor.is_owner() {
+        PauseReason::OwnerRequested
+    } else {
         require_agent_control_allowed(snapshot, "pause the run")?;
-        if snapshot.state == RunState::Paused {
-            if snapshot.pause_reason == Some(PauseReason::AgentRequested) {
-                return Ok(Vec::new());
-            }
+        PauseReason::AgentRequested
+    };
+    if snapshot.state == RunState::Paused {
+        if snapshot.pause_reason == Some(reason) {
+            return Ok(Vec::new());
+        }
+        if !actor.is_owner() {
             return Err(CoreError::invalid_transition(
                 RunState::Paused.as_str(),
                 "OwnerPaused",
@@ -40,28 +44,12 @@ pub(crate) fn handle_owner_paused(
                 ),
             ));
         }
+    } else {
         snapshot.paused_from = Some(snapshot.state);
         snapshot.state = RunState::Paused;
-        snapshot.pause_reason = Some(PauseReason::AgentRequested);
-        return Ok(vec![SchedulerAction::PauseRun {
-            reason: PauseReason::AgentRequested,
-        }]);
     }
-    if snapshot.state == RunState::Paused {
-        if snapshot.pause_reason == Some(PauseReason::OwnerRequested) {
-            return Ok(Vec::new());
-        }
-        snapshot.pause_reason = Some(PauseReason::OwnerRequested);
-        return Ok(vec![SchedulerAction::PauseRun {
-            reason: PauseReason::OwnerRequested,
-        }]);
-    }
-    snapshot.paused_from = Some(snapshot.state);
-    snapshot.state = RunState::Paused;
-    snapshot.pause_reason = Some(PauseReason::OwnerRequested);
-    Ok(vec![SchedulerAction::PauseRun {
-        reason: PauseReason::OwnerRequested,
-    }])
+    snapshot.pause_reason = Some(reason);
+    Ok(vec![SchedulerAction::PauseRun { reason }])
 }
 
 pub(crate) fn handle_owner_resumed(
@@ -391,11 +379,7 @@ pub(crate) fn council_or_complete(
                 .iter()
                 .any(|p| p.kind == *kind && p.code_tree_oid == tree)
         };
-        let waived = |kind: &ProofKind| {
-            gate_for(kind).is_some_and(|gate| {
-                has_approved_gate_override(&snapshot.decisions, &snapshot.run_id, &tree, &gate)
-            })
-        };
+        let waived = |kind: &ProofKind| is_final_check_waived(snapshot, &tree, kind);
         let full_check_ready = latest_proof_satisfied(&snapshot.proofs, |p| {
             p.kind == ProofKind::FullCheck && p.code_tree_oid == tree
         }) || waived(&ProofKind::FullCheck);

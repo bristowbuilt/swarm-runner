@@ -16,21 +16,12 @@ use crate::review_input::{DiffBatch, ReviewPacket};
 /// Bytes of the owner's CLI override reason quoted in a judge brief.
 const OVERRIDE_REASON_BYTES: usize = 500;
 
-/// Extra factual disclosures printed in the blind judge brief ONLY when present.
-///
-/// Integration hook for sibling branches: connect `RunSnapshot` fields produced by Worker A
-/// and Worker B inside [`extract_run_facts`] below. Keep every entry strictly blind (never
-/// include member names, model names, or provider/family names).
+/// Extra factual disclosures printed in the blind judge brief ONLY when present
+/// (strictly blind: never member, model, or provider/family names).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct JudgeBriefFacts {
-    /// Pre-existing baseline check failures the owner chose to proceed with (Worker B).
-    /// Expected on `RunSnapshot`, e.g. `baseline_failures: Vec<...>` -> concise `"<check>: <summary>"`.
     pub baseline_failures: Vec<String>,
-    /// Count of owner model reassignments that overrode a family-independence rule (Worker A).
-    /// Expected on `RunSnapshot`, e.g. `family_rule_override_count` / `model_overrides` with override flag.
     pub family_rule_overrides: usize,
-    /// `(running_judges, configured_judges)` when a council runs with fewer judges than configured
-    /// (Worker A: owner proceeded without a faulted judge).
     pub reduced_council: Option<(usize, usize)>,
 }
 

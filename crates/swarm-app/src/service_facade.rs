@@ -339,15 +339,5 @@ async fn fallback_model(
         .into_iter()
         .find(|d| available.contains(d))
         .unwrap_or(DriverKind::ClaudeCli);
-    let (provider, model) = match driver {
-        DriverKind::CodexCli => ("openai", "gpt-5-codex"),
-        DriverKind::Acp => ("antigravity", "gemini-3-pro"),
-        DriverKind::ClaudeCli | DriverKind::PiRpc => ("anthropic", "sonnet"),
-    };
-    RoleModelOverride {
-        driver,
-        provider: provider.to_owned(),
-        model: model.to_owned(),
-        command: None,
-    }
+    swarm_engine::default_model_for(driver)
 }

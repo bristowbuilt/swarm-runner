@@ -169,24 +169,23 @@ fn open_surviving_findings_card(
         .council
         .as_ref()
         .is_some_and(|r| r.fix_round.max(r.max_fix_rounds) < MAX_COUNCIL_FIX_ROUNDS_LIMIT);
-    let body = if can_grant_fix {
+    let intro = if can_grant_fix {
         format!(
-            "Surviving confirmed P0/P1 council findings: {surviving_finding_ids:?}\n\n\
-             Choose `Grant One More Fix Round` to raise the council fix-round limit by 1 \
+            "Choose `Grant One More Fix Round` to raise the council fix-round limit by 1 \
              (up to the owner cap of {MAX_COUNCIL_FIX_ROUNDS_LIMIT}) and run another fix round, \
-             `Re-run Judges` to run a fresh blind council on this tree, `Waive Blind Council` to \
-             waive the `blind_council_passed` gate on this tree, or reject (`Cancel Run`) to \
-             cancel the run."
+             `Re-run Judges`"
         )
     } else {
         format!(
-            "Surviving confirmed P0/P1 council findings: {surviving_finding_ids:?}\n\n\
-             The council fix-round limit has reached the maximum of \
-             {MAX_COUNCIL_FIX_ROUNDS_LIMIT}. Choose `Re-run Judges` to run a fresh blind council \
-             on this tree, `Waive Blind Council` to waive the `blind_council_passed` gate on this \
-             tree, or reject (`Cancel Run`) to cancel the run."
+            "The council fix-round limit has reached the maximum of \
+             {MAX_COUNCIL_FIX_ROUNDS_LIMIT}. Choose `Re-run Judges`"
         )
     };
+    let body = format!(
+        "Surviving confirmed P0/P1 council findings: {surviving_finding_ids:?}\n\n\
+         {intro} to run a fresh blind council on this tree, `Waive Blind Council` to waive the \
+         `blind_council_passed` gate on this tree, or reject (`Cancel Run`) to cancel the run."
+    );
     let actions = open_pause_decision(
         snapshot,
         DecisionKind::CouncilEscalation,

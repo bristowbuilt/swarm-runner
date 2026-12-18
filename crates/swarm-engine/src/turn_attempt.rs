@@ -210,14 +210,7 @@ impl RunCtx {
     ) {
         let (status, error) = match result {
             Ok(o) => {
-                let err_msg = o.error.as_deref().map(str::trim).filter(|e| !e.is_empty());
-                let status_reason = match &o.status {
-                    TurnStatus::Failed(reason) if !reason.trim().is_empty() => Some(reason.trim()),
-                    _ => None,
-                };
-                let primary = err_msg
-                    .or(status_reason)
-                    .map(|e| tail(e, REPORT_TEXT_BYTES));
+                let primary = outcome_error_text(o).map(|e| tail(e, REPORT_TEXT_BYTES));
                 let text = tail(o.final_text.trim(), REPORT_TEXT_BYTES);
                 let error = match (primary, text.is_empty()) {
                     (Some(p), true) => p.to_owned(),
@@ -362,27 +355,26 @@ impl RunCtx {
     }
 }
 
+fn outcome_error_text(o: &TurnOutcome) -> Option<&str> {
+    o.error
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| !e.is_empty())
+        .or_else(|| match &o.status {
+            TurnStatus::Failed(reason) if !reason.trim().is_empty() => Some(reason.trim()),
+            _ => None,
+        })
+}
+
 fn extract_turn_record(
     result: &Result<TurnOutcome, DriverError>,
 ) -> (TurnStatus, &str, Option<String>) {
     match result {
-        Ok(o) => {
-            let err_msg = o
-                .error
-                .as_deref()
-                .map(str::trim)
-                .filter(|e| !e.is_empty())
-                .or_else(|| match &o.status {
-                    TurnStatus::Failed(reason) if !reason.trim().is_empty() => Some(reason.trim()),
-                    _ => None,
-                })
-                .map(|e| tail(e, REPORT_TEXT_BYTES).to_owned());
-            (
-                o.status.clone(),
-                tail(&o.final_text, TURN_TEXT_BYTES),
-                err_msg,
-            )
-        }
+        Ok(o) => (
+            o.status.clone(),
+            tail(&o.final_text, TURN_TEXT_BYTES),
+            outcome_error_text(o).map(|e| tail(e, REPORT_TEXT_BYTES).to_owned()),
+        ),
         Err(e) => {
             let msg = e.to_string();
             let bounded = tail(&msg, REPORT_TEXT_BYTES).to_owned();

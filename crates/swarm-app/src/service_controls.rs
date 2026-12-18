@@ -3,7 +3,6 @@
 
 use swarm_core::controls::{Actor, ModelReassignment};
 use swarm_core::ids::{DecisionCardId, RunId, TicketId};
-use swarm_core::scheduler::cost_ceiling_launch_note;
 use swarm_engine::{DecisionResolution, ReassignModelSpec};
 
 use crate::dto::{
@@ -51,12 +50,7 @@ impl AppService {
             .engine
             .launch_run(launch_spec(req)?, actor.external())
             .await?;
-        let max_cost_usd = self.engine.get_run(&run_id).await?.max_cost_usd;
-        Ok(LaunchRunResponse {
-            run_id,
-            max_cost_usd,
-            cost_ceiling_note: cost_ceiling_launch_note(max_cost_usd),
-        })
+        self.finish_launch(run_id).await
     }
 
     forward_ok! {

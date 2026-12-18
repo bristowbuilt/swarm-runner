@@ -57,7 +57,7 @@ pub(crate) struct RouteRequest<'a> {
 }
 
 /// The model a zero-config Hub uses for an installed agent CLI.
-fn default_model_for(driver: DriverKind) -> RoleModelOverride {
+pub fn default_model_for(driver: DriverKind) -> RoleModelOverride {
     let (provider, model) = match driver {
         DriverKind::CodexCli => ("openai", "gpt-5-codex"),
         DriverKind::Acp => ("antigravity", "gemini-3-pro"),

@@ -120,11 +120,6 @@ impl JigRegistry {
             })
     }
 
-    /// A registry of exactly `jigs` (e.g. for custom embedding or tests).
-    pub fn from_jigs(jigs: Vec<JigSpec>) -> Self {
-        Self { jigs }
-    }
-
     /// Resolves `configured_jigs` (or, when empty, the jigs detected from project markers on
     /// `base_sha`). A repo jig `<base_sha>:.swarm/jigs/<id>/check` overrides the built-in of the
     /// same id; an id with neither is an error.

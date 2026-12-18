@@ -52,4 +52,5 @@ pub use launch::LaunchSpec;
 pub use manager::{DecisionResolution, EngineManager};
 pub use manager_read::DoctorReport;
 pub use mcp_http::run_stdio_bridge_from_env;
+pub use model_router::default_model_for;
 pub use options::EngineOptions;

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use swarm_core::gates::ProofKind;
 use swarm_core::ids::{CommitSha, MemberName, SpecId, TicketId};
 use swarm_core::paths::{is_protected_swarm_config, normalize_repo_path, verify_owned_paths};
-use swarm_core::ports::{CheckOutcome, CheckStatus, Fault};
+use swarm_core::ports::{CheckStatus, Fault};
 use swarm_core::scheduler::{
     CoordinatorException, DiffReviewFollowup, SchedulerAction, SchedulerEvent,
 };
@@ -130,36 +130,24 @@ pub(crate) async fn red_test(
     commit: &CommitSha,
 ) -> Result<(), EngineError> {
     let spec = find_spec(ctx, spec_id)?;
-    let check_wt = ctx
-        .workspaces
-        .create_check_worktree(&format!("red-{ticket_id}"), commit)
-        .await?;
-    let worktree = check_wt.path().to_path_buf();
-    let run_res = async {
-        let check = ctx.check_ctx(&worktree, commit).await?;
-        let commands = ctx.spec_test_commands(&worktree, &spec.test_paths)?;
-        let (mut runs, mut outcomes) = (Vec::new(), Vec::new());
-        for cmd in &commands {
-            let (evidence, outcome) = ctx.checks.verify_red_test(&check, &spec, cmd).await?;
-            let broken = outcome.status.fault() == Some(Fault::Environment);
-            runs.push(evidence);
-            outcomes.push(outcome);
-            if broken {
-                break;
+    let label = format!("red-{ticket_id}");
+    let (check, commands, runs, outcomes) =
+        crate::final_checks::in_check_worktree(ctx, &label, commit, |worktree| async move {
+            let check = ctx.check_ctx(&worktree, commit).await?;
+            let commands = ctx.spec_test_commands(&worktree, &spec.test_paths)?;
+            let (mut runs, mut outcomes) = (Vec::new(), Vec::new());
+            for cmd in &commands {
+                let (evidence, outcome) = ctx.checks.verify_red_test(&check, &spec, cmd).await?;
+                let broken = outcome.status.fault() == Some(Fault::Environment);
+                runs.push(evidence);
+                outcomes.push(outcome);
+                if broken {
+                    break;
+                }
             }
-        }
-        Ok::<_, EngineError>((check, commands, runs, outcomes))
-    }
-    .await;
-    if let Err(err) = check_wt.cleanup().await {
-        tracing::warn!(
-            run = %ctx.run_id,
-            ticket = %ticket_id,
-            %err,
-            "cannot clean up red-test check worktree; leaving for end-of-run cleanup"
-        );
-    }
-    let (check, commands, runs, outcomes) = run_res?;
+            Ok((check, commands, runs, outcomes))
+        })
+        .await?;
     let evidence = combine_red_tests(&commands, runs);
     let status = outcomes
         .iter()
@@ -173,11 +161,9 @@ pub(crate) async fn red_test(
             },
             CheckStatus::worst,
         );
-    let mut proof = proof_record(
-        &combined_outcome(&check, &outcomes, status),
-        Some(ticket_id.clone()),
-    )?;
-    proof.kind = ProofKind::RedTest;
+    let combined =
+        crate::final_checks::combine_outcomes(&check, ProofKind::RedTest, &outcomes, Some(status));
+    let proof = proof_record(&combined, Some(ticket_id.clone()))?;
     if status == CheckStatus::Failed {
         let channel = spec_author_name(ticket_id)?;
         let body = format!("red test rejected: {}", evidence.detail);
@@ -190,34 +176,6 @@ pub(crate) async fn red_test(
         check: Some(proof),
     });
     Ok(())
-}
-
-/// The red test's one step record from its per-command runs.
-fn combined_outcome(
-    check: &swarm_checks::CheckContext,
-    outcomes: &[CheckOutcome],
-    status: CheckStatus,
-) -> CheckOutcome {
-    let summary: Vec<String> = outcomes.iter().map(|o| o.summary.clone()).collect();
-    let output: Vec<String> = outcomes
-        .iter()
-        .filter_map(|o| o.output_excerpt.clone())
-        .collect();
-    CheckOutcome {
-        kind: ProofKind::RedTest,
-        commit_sha: check.commit_sha.clone(),
-        code_tree_oid: check.code_tree_oid.clone(),
-        status,
-        summary: summary.join("; "),
-        output_excerpt: (!output.is_empty()).then(|| output.join("\n")),
-        duration_ms: outcomes.iter().map(|o| o.duration_ms).sum(),
-        env_keys: outcomes
-            .first()
-            .map(|o| o.env_keys.clone())
-            .unwrap_or_default(),
-        artifact_commit: None,
-        failure_signature: None,
-    }
 }
 
 /// One red test per language: compiled and non-hollow only if every run was (and one ran),

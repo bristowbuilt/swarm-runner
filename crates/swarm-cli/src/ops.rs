@@ -78,6 +78,20 @@ pub(crate) async fn wait_for(t: &HubMcpTarget, run_id: &RunId) -> Result<RunStat
     }
 }
 
+/// Waits for `launched` to settle and attaches its final `state` field to the JSON response.
+pub(crate) async fn wait_launched(
+    t: &HubMcpTarget,
+    launched: &swarm_app::LaunchRunResponse,
+) -> Result<Option<Value>, AppError> {
+    let state = wait_for(t, &launched.run_id).await?;
+    let mut val =
+        serde_json::to_value(launched).map_err(|e| AppError::Io(std::io::Error::other(e)))?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("state".to_owned(), json!(state));
+    }
+    Ok(Some(val))
+}
+
 /// `{ ok, run_id, state }` once an in-process run settles; plain `result` over HTTP.
 async fn settle(
     t: &HubMcpTarget,
@@ -107,13 +121,7 @@ pub(crate) async fn execute(
             if !(a.wait || in_process) {
                 return out(launched);
             }
-            let state = wait_for(t, &launched.run_id).await?;
-            let mut val = serde_json::to_value(&launched)
-                .map_err(|e| AppError::Io(std::io::Error::other(e)))?;
-            if let Some(obj) = val.as_object_mut() {
-                obj.insert("state".to_owned(), json!(state));
-            }
-            Ok(Some(val))
+            wait_launched(t, &launched).await
         }
         Command::Status { run: Some(id), .. } => out(t.run_snapshot(&run(id)?).await?),
         Command::Status { run: None, repo } => {

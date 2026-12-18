@@ -1,5 +1,5 @@
 //! Pure step re-run preparation: the single shared mechanism used by both
-//! `AppCommand::RerunStep` and approving a `DecisionKind::EnvironmentFault` card.
+//! explicit step re-runs and approving a `DecisionKind::EnvironmentFault` card.
 
 use crate::controls::Actor;
 use crate::council::CouncilStatus;
@@ -263,23 +263,13 @@ pub(crate) fn prepare_step_rerun_checked(
             commit_sha,
             ..
         } => {
-            require_running_ticket(snapshot, &ticket_id, step_id)?;
-            let ticket = snapshot.ticket(&ticket_id)?;
-            if !matches!(
-                ticket.state,
-                TicketState::Building | TicketState::DiffReview
-            ) {
-                return Err(refuse(format!(
-                    "ticket '{ticket_id}' is already in '{}', cannot re-run fast check \
-                     '{step_id}'; wait for the current stage to finish",
-                    ticket.state.as_str()
-                )));
-            }
-            if ticket.head_sha.as_ref() != Some(&commit_sha) {
-                return Err(refuse(format!(
-                    "commit '{commit_sha}' is no longer ticket '{ticket_id}'s head"
-                )));
-            }
+            require_ticket_head(
+                snapshot,
+                &ticket_id,
+                &commit_sha,
+                step_id,
+                &[TicketState::Building, TicketState::DiffReview],
+            )?;
             find_ticket_mut(&mut snapshot.tickets, &ticket_id)?.state = TicketState::Building;
             SchedulerAction::RunFastCheck {
                 ticket_id,
@@ -293,21 +283,13 @@ pub(crate) fn prepare_step_rerun_checked(
             commit_sha,
             followup,
         } => {
-            require_running_ticket(snapshot, &ticket_id, step_id)?;
-            let ticket = snapshot.ticket(&ticket_id)?;
-            if ticket.state != TicketState::DiffReview {
-                return Err(refuse(format!(
-                    "ticket '{ticket_id}' is in '{}', not diff_review; cannot re-run diff review \
-                     '{step_id}'",
-                    ticket.state.as_str()
-                )));
-            }
-            if ticket.head_sha.as_ref() != Some(&commit_sha) {
-                return Err(refuse(format!(
-                    "commit '{commit_sha}' is no longer ticket '{ticket_id}'s head"
-                )));
-            }
-            find_ticket_mut(&mut snapshot.tickets, &ticket_id)?.state = TicketState::DiffReview;
+            require_ticket_head(
+                snapshot,
+                &ticket_id,
+                &commit_sha,
+                step_id,
+                &[TicketState::DiffReview],
+            )?;
             SchedulerAction::DispatchVerifier {
                 ticket_id,
                 lens: VerifierLens::DiffReview,
@@ -319,19 +301,13 @@ pub(crate) fn prepare_step_rerun_checked(
             ticket_id,
             commit_sha,
         } => {
-            require_running_ticket(snapshot, &ticket_id, step_id)?;
-            let ticket = snapshot.ticket(&ticket_id)?;
-            if ticket.state != TicketState::MergeQueued {
-                return Err(refuse(format!(
-                    "ticket '{ticket_id}' is in '{}', not merge_queued",
-                    ticket.state.as_str()
-                )));
-            }
-            if ticket.head_sha.as_ref() != Some(&commit_sha) {
-                return Err(refuse(format!(
-                    "commit '{commit_sha}' is no longer ticket '{ticket_id}'s head"
-                )));
-            }
+            require_ticket_head(
+                snapshot,
+                &ticket_id,
+                &commit_sha,
+                step_id,
+                &[TicketState::MergeQueued],
+            )?;
             SchedulerAction::EnqueueMerge {
                 ticket_id,
                 commit_sha,
@@ -398,6 +374,33 @@ pub(crate) fn prepare_step_rerun_checked(
     clear_stale_followup(snapshot, &prepared);
     clear_superseded_held(&mut snapshot.held, &prepared);
     Ok(prepared)
+}
+
+fn require_ticket_head(
+    snapshot: &RunSnapshot,
+    ticket_id: &TicketId,
+    commit_sha: &crate::ids::CommitSha,
+    step_id: &str,
+    allowed: &[TicketState],
+) -> Result<(), CoreError> {
+    require_running_ticket(snapshot, ticket_id, step_id)?;
+    let ticket = snapshot.ticket(ticket_id)?;
+    if !allowed.contains(&ticket.state) {
+        return Err(snapshot.refuse(
+            "StepRerun",
+            format!(
+                "ticket '{ticket_id}' is in '{}', cannot re-run '{step_id}'",
+                ticket.state.as_str()
+            ),
+        ));
+    }
+    if ticket.head_sha.as_ref() != Some(commit_sha) {
+        return Err(snapshot.refuse(
+            "StepRerun",
+            format!("commit '{commit_sha}' is no longer ticket '{ticket_id}'s head"),
+        ));
+    }
+    Ok(())
 }
 
 fn require_running_ticket(
