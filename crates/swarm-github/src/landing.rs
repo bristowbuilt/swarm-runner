@@ -208,6 +208,7 @@ pub fn render_pr_body(summary: &RunPrSummary) -> String {
 pub struct PrLandingService {
     hub: HubStore,
     client: Arc<dyn GithubClient>,
+    lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl std::fmt::Debug for PrLandingService {
@@ -218,11 +219,15 @@ impl std::fmt::Debug for PrLandingService {
 
 impl PrLandingService {
     pub fn new(hub: HubStore, client: Arc<dyn GithubClient>) -> Self {
-        Self { hub, client }
+        Self {
+            hub,
+            client,
+            lock: Arc::new(tokio::sync::Mutex::new(())),
+        }
     }
 
     /// Pushes `run.run_branch` to `origin` and opens its PR (or refreshes the open one's title
-    /// and body). Safe to repeat: it never opens a second PR.
+    /// and body). Safe to repeat or call concurrently with auto-land: it never opens a second PR.
     pub async fn land_run_as_pr(
         &self,
         repo_path: &Path,
@@ -230,6 +235,7 @@ impl PrLandingService {
         summary: &RunPrSummary,
         draft: bool,
     ) -> Result<PullRequestInfo, GithubError> {
+        let _guard = self.lock.lock().await;
         if run.state != RunState::Completed {
             return Err(GithubError::InvalidState(format!(
                 "run {} is {}, not completed",
