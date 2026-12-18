@@ -1,0 +1,316 @@
+//! Real-path integration drills for baseline cards and inherited failures (Seams 3 & 4).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use swarm_checks::ProjectCheckRegistry;
+use swarm_core::baseline::{BASELINE_PROCEED_CHOICE, BASELINE_RED_GATE_ID, BASELINE_RERUN_CHOICE};
+use swarm_core::controls::{ModelReassignmentInput, ModelTarget};
+use swarm_core::council::CouncilStatus;
+use swarm_core::gates::ProofKind;
+use swarm_core::ids::MemberName;
+use swarm_core::ports::{CheckStatus, DriverKind, TurnRequest};
+use swarm_core::scheduler::RunState;
+use swarm_core::types::{Rigour, RoleId, VerifierLens};
+use swarm_engine::DecisionResolution;
+
+use crate::common::{Harness, Res, Script, WAIT, respond, spec};
+use crate::controls_drills::{jig, wait_env_card};
+
+struct ReleaseOnDrop(Arc<AtomicBool>);
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Seam 3: baseline cards offer only valid choices and explicitly refuse `waive`, `reassign`,
+/// `proceed_without_judge`, and (for un-runnable baseline) `Proceed with Known Failures`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end baseline red and missing-tool card drills"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn baseline_cards_offer_only_valid_choices_and_refuse_invalid_ones() -> Res<()> {
+    // Part A: red baseline (`baseline_red`).
+    let dir_a = tempfile::tempdir()?;
+    let ha = Harness::new(true, Script::default()).await?;
+    jig(
+        &ha,
+        dir_a.path(),
+        "if [ \"$SWARM_CHECK_MODE\" = full ] && [ ! -f \"$DRILL/fixed\" ]; then echo 'test_base ... FAILED'; exit 1; fi\nexit 0\n",
+    )?;
+    let run_a = ha
+        .engine
+        .launch_run(spec(
+            &ha.repo_entry.id,
+            "seam-3a",
+            "tickets: b3a",
+            Rigour::Tweak,
+            None,
+        ))
+        .await?;
+    let card_a = wait_env_card(&ha, &run_a).await?;
+    assert_eq!(card_a.gate_id.as_deref(), Some(BASELINE_RED_GATE_ID));
+    assert_eq!(
+        card_a.options,
+        vec![
+            BASELINE_RERUN_CHOICE.to_owned(),
+            BASELINE_PROCEED_CHOICE.to_owned(),
+            "Cancel Run".to_owned(),
+        ]
+    );
+    // Waive, reassign, and proceed_without_judge must all be refused clearly.
+    for (label, res) in [
+        (
+            "waive",
+            DecisionResolution {
+                approved: true,
+                choice: Some("waive".to_owned()),
+                ..DecisionResolution::default()
+            },
+        ),
+        (
+            "reassign",
+            DecisionResolution {
+                approved: true,
+                choice: Some("reassign".to_owned()),
+                reassign: Some(ModelReassignmentInput {
+                    target: Some(ModelTarget::Role(RoleId::Builder)),
+                    driver: Some(DriverKind::ClaudeCli),
+                    provider: "anthropic".to_owned(),
+                    model: "claude-sonnet".to_owned(),
+                    override_family_rule: false,
+                    reason: None,
+                }),
+                ..DecisionResolution::default()
+            },
+        ),
+        (
+            "proceed_without_judge",
+            DecisionResolution {
+                approved: true,
+                choice: Some("proceed_without_judge".to_owned()),
+                drop_judge: Some(MemberName::parse("judge-1-1")?),
+                ..DecisionResolution::default()
+            },
+        ),
+    ] {
+        let err = ha
+            .engine
+            .resolve_decision(&run_a, &card_a.id, res)
+            .await
+            .err()
+            .ok_or_else(|| format!("expected baseline_red to refuse {label}"))?;
+        assert!(
+            err.to_string().contains("baseline"),
+            "{label} error must mention baseline: {err}"
+        );
+    }
+    // Fix and re-run baseline succeeds.
+    std::fs::write(dir_a.path().join("fixed"), "")?;
+    ha.engine
+        .resolve_decision(
+            &run_a,
+            &card_a.id,
+            DecisionResolution {
+                approved: true,
+                choice: Some(BASELINE_RERUN_CHOICE.to_owned()),
+                ..DecisionResolution::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        ha.engine.wait_for_run(&run_a, WAIT).await?,
+        RunState::Completed
+    );
+    ha.engine.shutdown().await;
+
+    // Part B: un-runnable baseline (exit 2 = MissingTool) refuses Proceed with Known Failures & waive.
+    let dir_b = tempfile::tempdir()?;
+    let hb = Harness::new(true, Script::default()).await?;
+    jig(
+        &hb,
+        dir_b.path(),
+        "if [ \"$SWARM_CHECK_MODE\" = full ] && [ ! -f \"$DRILL/installed\" ]; then echo 'tool: not found'; exit 2; fi\nexit 0\n",
+    )?;
+    let run_b = hb
+        .engine
+        .launch_run(spec(
+            &hb.repo_entry.id,
+            "seam-3b",
+            "tickets: b3b",
+            Rigour::Tweak,
+            None,
+        ))
+        .await?;
+    let card_b = wait_env_card(&hb, &run_b).await?;
+    assert_eq!(card_b.gate_id, None);
+    assert!(!card_b.options.iter().any(|o| o == BASELINE_PROCEED_CHOICE));
+    assert!(!card_b.options.iter().any(|o| o == "Waive Check"));
+    for choice in [BASELINE_PROCEED_CHOICE, "waive"] {
+        let err = hb
+            .engine
+            .resolve_decision(
+                &run_b,
+                &card_b.id,
+                DecisionResolution {
+                    approved: true,
+                    choice: Some(choice.to_owned()),
+                    ..DecisionResolution::default()
+                },
+            )
+            .await
+            .err()
+            .ok_or_else(|| format!("expected un-runnable baseline to refuse {choice}"))?;
+        assert!(
+            err.to_string().contains("baseline"),
+            "{choice} error must mention baseline: {err}"
+        );
+    }
+    std::fs::write(dir_b.path().join("installed"), "")?;
+    hb.engine
+        .resolve_decision(
+            &run_b,
+            &card_b.id,
+            DecisionResolution {
+                approved: true,
+                ..DecisionResolution::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        hb.engine.wait_for_run(&run_b, WAIT).await?,
+        RunState::Completed
+    );
+    hb.engine.shutdown().await;
+    Ok(())
+}
+
+/// Seam 4: an inherited baseline failure opens no fix ticket, appears as inherited in proofs
+/// and the blind judge brief (`## Mechanical final checks` + `## Run facts`), is never offered
+/// as waivable, and retains `inherited_from_baseline = true` after an explicit `RerunStep`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end inherited baseline failure and rerun drill"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inherited_baseline_failure_flows_through_brief_and_keeps_inheritance_on_rerun() -> Res<()>
+{
+    let dir = tempfile::tempdir()?;
+    let hold_judge = Arc::new(AtomicBool::new(true));
+    let _release = ReleaseOnDrop(Arc::clone(&hold_judge));
+    let hold_c = Arc::clone(&hold_judge);
+    let script = Script::default();
+    let handler = move |req: &TurnRequest| {
+        if req.lens == Some(VerifierLens::BlindJudge) {
+            while hold_c.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        respond(req, &script)
+    };
+    let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
+    jig(
+        &h,
+        dir.path(),
+        "if [ \"$SWARM_CHECK_MODE\" = full ]; then\n\
+           echo 'test legacy::broken_on_base ... FAILED'\n\
+           exit 1\n\
+         fi\nexit 0\n",
+    )?;
+    let run = h
+        .engine
+        .launch_run(spec(
+            &h.repo_entry.id,
+            "seam-4",
+            "tickets: s4",
+            Rigour::Standard,
+            None,
+        ))
+        .await?;
+    let card = wait_env_card(&h, &run).await?;
+    assert_eq!(card.gate_id.as_deref(), Some(BASELINE_RED_GATE_ID));
+    h.engine
+        .resolve_decision(
+            &run,
+            &card.id,
+            DecisionResolution {
+                approved: true,
+                choice: Some(BASELINE_PROCEED_CHOICE.to_owned()),
+                ..DecisionResolution::default()
+            },
+        )
+        .await?;
+    // Run must pass through FinalVerification straight into BlindCouncil without opening any
+    // fix ticket or gate-override card!
+    let snap = h
+        .wait_until(&run, |s| {
+            s.state == RunState::BlindCouncil
+                && s.council
+                    .as_ref()
+                    .is_some_and(|c| c.status == CouncilStatus::Judging)
+        })
+        .await?;
+    assert_eq!(snap.decisions.len(), 1, "only baseline card should exist");
+    let proofs = h.engine.list_proofs(&run, false).await?;
+    let (inherited_id, inherited_proof) = proofs
+        .iter()
+        .rev()
+        .find(|(_, p)| p.kind == ProofKind::FullCheck && p.inherited_from_baseline)
+        .ok_or("expected final FullCheck marked inherited_from_baseline")?;
+    assert_eq!(inherited_proof.status, CheckStatus::Failed);
+
+    // Explicitly re-run that inherited final check: must re-run and STILL mark inherited!
+    h.engine
+        .rerun_step(&run, &format!("proof-{inherited_id}"), "owner")
+        .await?;
+    hold_judge.store(false, Ordering::SeqCst);
+    assert_eq!(
+        h.engine.wait_for_run(&run, WAIT).await?,
+        RunState::Completed
+    );
+
+    let after_proofs = h.engine.list_proofs(&run, false).await?;
+    let inherited_count = after_proofs
+        .iter()
+        .filter(|(_, p)| p.kind == ProofKind::FullCheck && p.inherited_from_baseline)
+        .count();
+    assert_eq!(
+        inherited_count, 2,
+        "re-running an inherited final check must preserve inherited_from_baseline: {after_proofs:?}"
+    );
+    // Coordinator must never have been woken with final_check_failed.
+    assert!(
+        !h.mock
+            .requests()
+            .iter()
+            .any(|r| r.role == RoleId::Coordinator && r.prompt.contains("final_check_failed")),
+        "inherited baseline failure must open no fix ticket"
+    );
+    // Blind judge brief must state both the inherited final check and the baseline fact.
+    let judge_req = h
+        .mock
+        .requests()
+        .into_iter()
+        .find(|r| r.lens == Some(VerifierLens::BlindJudge))
+        .ok_or("missing blind judge request")?;
+    assert!(
+        judge_req
+            .prompt
+            .contains("`full_check` FAILED (inherited from baseline)"),
+        "{}",
+        judge_req.prompt
+    );
+    assert!(
+        judge_req.prompt.contains("## Run facts")
+            && judge_req
+                .prompt
+                .contains("baseline check failure present before run (owner chose to proceed)"),
+        "{}",
+        judge_req.prompt
+    );
+    h.engine.shutdown().await;
+    Ok(())
+}

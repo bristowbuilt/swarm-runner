@@ -8,5 +8,6 @@ mod http_api;
 mod http_auth;
 mod hub_mcp;
 mod review_and_fault_drills;
+mod seam_authority_drills;
 mod service_desktop;
 mod step_records;
