@@ -94,6 +94,11 @@ async fn a_timed_out_pi_turn_keeps_the_usage_it_reported() -> R {
     let scene = Scene::new()?;
     let fake = scene.script("pi", FAKE_PI)?;
     let exec = LiveDriverExecutor::default();
+    // Warm the pooled worker first so OS first-exec script startup cannot eat the 2s timeout.
+    let warm = scene.request(DriverKind::PiRpc, &fake, "warm")?;
+    let warm_out = exec.execute_turn(&warm, TURN, idle()).await?;
+    assert_eq!(warm_out.status, TurnStatus::Completed, "{warm_out:?}");
+
     let req = scene.request(DriverKind::PiRpc, &fake, "stall")?;
     let out = exec
         .execute_turn(&req, Duration::from_secs(2), idle())
@@ -133,6 +138,11 @@ async fn a_silent_pi_turn_stalls_on_the_inactivity_limit_with_usage_kept() -> R 
     let scene = Scene::new()?;
     let fake = scene.script("pi", FAKE_PI)?;
     let exec = LiveDriverExecutor::default();
+    // Warm the pooled worker first so OS first-exec script startup cannot eat the 1s limit.
+    let warm = scene.request(DriverKind::PiRpc, &fake, "warm")?;
+    let warm_out = exec.execute_turn(&warm, TURN, idle()).await?;
+    assert_eq!(warm_out.status, TurnStatus::Completed, "{warm_out:?}");
+
     let mut req = scene.request(DriverKind::PiRpc, &fake, "stall")?;
     req.inactivity_timeout = Some(Duration::from_secs(1));
     let started = std::time::Instant::now();

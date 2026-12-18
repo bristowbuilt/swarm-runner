@@ -22,7 +22,10 @@ use crate::BoxFuture;
 use crate::activity::{ActiveTurns, Activity};
 use crate::error::DriverError;
 use crate::recovery::{FailureClass, classify_error};
-use crate::stream::{LineReader, Spawned, StderrTail, TurnAccumulator, cancelled, spawn_agent};
+use crate::stream::{
+    LineReader, Spawned, StderrTail, TurnAccumulator, cancelled, ensure_login_shell_path_warm,
+    spawn_agent,
+};
 
 /// Identity of a reusable worker: a turn may reuse a process only when all of these match.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -221,6 +224,7 @@ impl<P: WireProtocol> StdioRpcPool<P> {
         timeout: Duration,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<TurnOutcome, DriverError> {
+        ensure_login_shell_path_warm().await;
         let key = PoolKey::from_request(req);
         let deadline = Instant::now() + timeout;
         let interrupted = |status: TurnStatus, session: Option<String>| {

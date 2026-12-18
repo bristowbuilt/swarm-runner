@@ -17,10 +17,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use swarm_core::ids::{MemberName, TicketId};
-use swarm_core::ports::{DomainEvent, TurnOutcome, TurnRequest, TurnStatus};
+use swarm_core::ports::{DomainEvent, TurnRequest};
 use swarm_core::scheduler::{RunState, SchedulerAction, SchedulerEvent};
 use swarm_core::types::{
-    MemberRecord, MemberState, ModelFamily, RoleId, SandboxPolicy, UsageMetrics, VerifierLens,
+    MemberRecord, MemberState, ModelFamily, RoleId, SandboxPolicy, VerifierLens,
     classify_model_family,
 };
 use swarm_drivers::mcp::MCP_CONFIG_ENV;
@@ -32,7 +32,7 @@ use crate::error::EngineError;
 use crate::model_router::{ModelChoice, RouteRequest, choice_for_reassignment, route};
 use crate::prompts::{PromptInput, compose_prompt};
 use crate::time::short_uuid;
-use crate::turn_attempt::minutes;
+use crate::turn_attempt::{minutes, rescue_accepted_submission};
 
 /// Board messages (per channel) included in a non-blind prompt.
 const STEERING_TAIL: usize = 5;
@@ -128,15 +128,18 @@ impl RunCtx {
             let mut result = self
                 .attempt(spec, cur_record, cur_choice, attempt_cap)
                 .await;
+            let elapsed = attempt_start.elapsed();
+            let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
             let mcp_submission = self.mcp.end_turn(&spec.member);
             if mcp_submission.is_some() {
-                rescue_accepted_submission(&mut result, *self.cancel.borrow());
+                rescue_accepted_submission(&mut result, *self.cancel.borrow(), elapsed_ms);
             }
-            let usage = result.as_ref().map(|o| o.usage.clone()).unwrap_or_default();
-            let attempt_spent = match &result {
-                Ok(o) => Duration::from_millis(o.usage.duration_ms),
-                Err(_) => attempt_start.elapsed(),
-            };
+            let mut usage = result.as_ref().map(|o| o.usage.clone()).unwrap_or_default();
+            usage.duration_ms = usage.duration_ms.max(elapsed_ms);
+            if let Ok(outcome) = &mut result {
+                outcome.usage.duration_ms = usage.duration_ms;
+            }
+            let attempt_spent = Duration::from_millis(usage.duration_ms);
             spent = spent.saturating_add(attempt_spent);
             let Some(step) = self.account(spec, cur_record, &result, usage).await? else {
                 return Ok(None);
@@ -458,29 +461,6 @@ impl RunCtx {
             .get_member(member)
             .await?
             .map(|r| classify_model_family(&r.record.provider, &r.record.model)))
-    }
-}
-
-/// The hub already accepted the agent's MCP submission: that submission is the turn's result
-/// for every non-cancelled ending, keeping its step record and review coverage.
-fn rescue_accepted_submission(
-    result: &mut Result<TurnOutcome, swarm_drivers::DriverError>,
-    cancelled: bool,
-) {
-    match result {
-        Ok(outcome) if outcome.status != TurnStatus::Cancelled => {
-            outcome.status = TurnStatus::Completed;
-        }
-        Err(err) if !cancelled => {
-            *result = Ok(TurnOutcome {
-                session_id: None,
-                final_text: String::new(),
-                status: TurnStatus::Completed,
-                usage: UsageMetrics::default(),
-                error: Some(err.to_string()),
-            });
-        }
-        _ => {}
     }
 }
 

@@ -78,16 +78,28 @@ async fn a_clean_exit_whose_reply_is_a_quota_notice_is_quota_exhausted() -> R {
 
 #[tokio::test]
 async fn a_silent_cli_turn_stalls_on_the_inactivity_limit() -> R {
-    // Pre-warm the process-wide login-shell PATH cache before starting the 1 s inactivity timer.
-    let _ = swarm_sandbox::platform::login_shell_path();
     let scene = Scene::new()?;
     let fake = scene.script("claude", FAKE_CLAUDE)?;
     let mut req = scene.request(DriverKind::ClaudeCli, &fake, "sleep")?;
     req.inactivity_timeout = Some(Duration::from_secs(1));
+    let exec = std::sync::Arc::new(LiveDriverExecutor::default());
+    let started_marker = scene.wt().join("started");
+    let (touch_exec, run_id, member) = (
+        std::sync::Arc::clone(&exec),
+        req.run_id.clone(),
+        req.member.clone(),
+    );
+    // Keep the inactivity clock alive until the fake has printed its init line and created
+    // `started`, so startup jitter under heavy load never trips the 1 s limit early.
+    let startup_keepalive = tokio::spawn(async move {
+        while !started_marker.exists() {
+            touch_exec.touch_activity(&run_id, &member);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
     let started = Instant::now();
-    let out = LiveDriverExecutor::default()
-        .execute_turn(&req, TURN, idle())
-        .await?;
+    let out = exec.execute_turn(&req, TURN, idle()).await?;
+    startup_keepalive.abort();
     assert_eq!(out.status, TurnStatus::Stalled, "{out:?}");
     assert!(
         started.elapsed() < Duration::from_secs(10),
@@ -291,5 +303,34 @@ printf '{"type":"result","subtype":"success","is_error":false,"result":"ok","ses
     approx(o4.usage.cost_usd, 0.15);
 
     restarted.release_run(&t4.run_id).await;
+    Ok(())
+}
+
+/// Writing a large prompt over stdin touches the inactivity clock as chunks drain and on EOF,
+/// so a quiet CLI that takes part of the window to consume stdin does not stall prematurely.
+#[tokio::test]
+async fn stdin_prompt_completion_touches_inactivity_clock() -> R {
+    let scene = Scene::new()?;
+    let big_prompt = "P".repeat(256 * 1024);
+    let mut req = scene.request(DriverKind::ClaudeCli, "/bin/sh", &big_prompt)?;
+    req.command = Some(vec![
+        "/bin/sh".to_owned(),
+        "-c".to_owned(),
+        "sleep 0.6; cat >/dev/null; sleep 0.6; printf '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"consumed\",\"session_id\":\"s-stdin\"}\\n'"
+            .to_owned(),
+        "slow-stdin".to_owned(),
+    ]);
+    // Total silence (1.2s) exceeds the 1.0s inactivity limit, but stdin EOF happens at ~0.6s
+    // and touches the inactivity clock so the remaining 0.6s completes cleanly.
+    req.inactivity_timeout = Some(Duration::from_secs(1));
+    let out = LiveDriverExecutor::default()
+        .execute_turn(&req, TURN, idle())
+        .await?;
+    assert_eq!(out.status, TurnStatus::Completed, "{out:?}");
+    assert_eq!(out.final_text, "consumed");
+    assert!(
+        swarm_sandbox::env::is_login_shell_path_warm(),
+        "login_shell_path must be warmed before turn clocks start"
+    );
     Ok(())
 }

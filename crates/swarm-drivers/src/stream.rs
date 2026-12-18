@@ -135,6 +135,15 @@ pub fn turn_policy(req: &TurnRequest) -> SandboxPolicy {
     policy
 }
 
+/// Warms the process-wide login-shell `PATH` cache off the async runtime before any turn
+/// timeout or inactivity clock begins, so a fresh process's first turn never spends its timer
+/// on the blocking login-shell probe.
+pub(crate) async fn ensure_login_shell_path_warm() {
+    if !swarm_sandbox::env::is_login_shell_path_warm() {
+        let _ = tokio::task::spawn_blocking(swarm_sandbox::platform::login_shell_path).await;
+    }
+}
+
 /// Spawns `program args` in the request's workspace under [`turn_policy`], with stdin, stdout
 /// and stderr piped.
 pub(crate) fn spawn_agent(
@@ -291,6 +300,7 @@ pub(crate) async fn run_cli_turn(
     mut cancel: watch::Receiver<bool>,
     active: &ActiveTurns,
 ) -> Result<TurnOutcome, DriverError> {
+    ensure_login_shell_path_warm().await;
     let mut spawned = spawn_agent(req, program, args)?;
     let _active_guard = active.register(
         req.run_id.clone(),
@@ -311,18 +321,24 @@ pub(crate) async fn run_cli_turn(
         .take()
         .ok_or_else(pipe_err)?;
     let prompt = req.prompt.clone().into_bytes();
+    let writer_activity = spawned.activity.clone();
     // A writer task, so a prompt larger than the pipe buffer cannot stall the stdout loop;
-    // dropping `stdin` at its end closes it. A CLI that exits early breaks the pipe: its exit
-    // status tells the story.
+    // dropping `stdin` at its end closes it, and touching activity right after EOF starts the
+    // inactivity clock only once the one-shot CLI can actually begin responding.
     let writer = tokio::spawn(async move {
-        if let Err(err) = async {
-            stdin.write_all(&prompt).await?;
+        let res: std::io::Result<()> = async {
+            for chunk in prompt.chunks(64 * 1024) {
+                stdin.write_all(chunk).await?;
+                writer_activity.touch();
+            }
             stdin.flush().await
         }
-        .await
-        {
+        .await;
+        if let Err(err) = res {
             tracing::debug!(%err, "agent stdin closed early");
         }
+        drop(stdin);
+        writer_activity.touch();
     });
     let mut lines = LineReader::new(stdout);
     let mut acc = TurnAccumulator::resuming(req.session_id.as_deref());
