@@ -274,3 +274,65 @@ async fn a_timed_out_turn_records_its_usage_role_and_text() -> Res<()> {
     service.shutdown().await;
     Ok(())
 }
+
+/// Real-app drill (Cause group 2 item 3): a turn that times out before any driver attempt
+/// starts still records a real `turn-N` row in `turn_usage` so the step id named on the
+/// environment-fault card resolves through `AppQuery::InspectSteps`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pre_attempt_turn_timeout_records_real_step_resolvable_by_inspect_steps() -> Res<()> {
+    let tmp = tempfile::tempdir()?;
+    let (repo, home) = fixture(tmp.path())?;
+    // Passing jig so the run reaches BlindCouncil where `judge_turn_timeout = 0` triggers a
+    // pre-attempt timeout (`budget_exhausted(spec, "", Duration::ZERO)`).
+    write(&repo, ".swarm/jigs/sh/check", "#!/bin/sh\nexit 0\n")?;
+    git(&repo, &["add", "-A"])?;
+    git(&repo, &["commit", "-q", "-m", "green jig"])?;
+    let mock = Arc::new(MockDriverExecutor::with_handler(respond));
+    let mut opts = EngineOptions::new(&home);
+    opts.global_config_path = Some(home.join("owner-config.toml"));
+    opts.available_drivers = Some(vec![DriverKind::ClaudeCli]);
+    opts.check_timeout = Duration::from_secs(60);
+    opts.judge_turn_timeout = Duration::ZERO;
+    opts.recovery = RecoveryPolicy {
+        retry_backoff: Duration::from_millis(5),
+        rate_limit_backoff: Duration::from_millis(5),
+        max_rate_limit_retries: 0,
+    };
+    opts.mcp_bridge_command = Some(vec!["/bin/false".to_owned()]);
+    let service = AppService::open(
+        opts,
+        Arc::clone(&mock) as _,
+        ProjectCheckRegistry::new(),
+        Arc::new(MockGithubClient::new()),
+    )
+    .await?;
+    let run = launch(&service, &repo).await?;
+    wait_for(&service, &run, RunState::Paused).await?;
+    let snap = service.run_snapshot(&run).await?.snapshot;
+    let card = snap.pending_card().ok_or("expected timeout card")?;
+    assert_eq!(card.reruns.len(), 1);
+    let step = &card.reruns[0].step;
+    assert!(
+        step.strip_prefix("turn-")
+            .and_then(|n| n.parse::<i64>().ok())
+            .is_some(),
+        "card step must be a real numeric turn-N id, not synthesized: {step}"
+    );
+    let AppQueryResult::Steps(found) = service
+        .query(AppQuery::InspectSteps {
+            run_id: run.clone(),
+            step_id: Some(step.clone()),
+        })
+        .await?
+    else {
+        return Err("expected Steps result".into());
+    };
+    assert_eq!(found.steps.len(), 1);
+    let StepRecord::Turn { id, turn } = &found.steps[0] else {
+        return Err(format!("expected Turn step record, got {:?}", found.steps[0]).into());
+    };
+    assert_eq!(id, step);
+    assert_eq!(turn.outcome, TurnStatus::TimedOut);
+    service.shutdown().await;
+    Ok(())
+}

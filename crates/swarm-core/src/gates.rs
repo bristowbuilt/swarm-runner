@@ -58,6 +58,10 @@ pub const BUDGET_COST_CAP_GATE_ID: &str = "budget_cost_cap";
 /// (`max_turns_per_worker`). Resolvable by the handler agent unless the cost ceiling also tripped.
 pub const BUDGET_TURN_CAP_GATE_ID: &str = "budget_turn_cap";
 
+/// `DecisionCard.gate_id` when an `EnvironmentFault` card was opened by a runtime halt
+/// (`SchedulerEvent::RunHalted`). Never auto-resolved by ticket rerun pruning.
+pub const RUN_HALTED_GATE_ID: &str = "run_halted";
+
 /// Authority rule controlling whether a failed gate can ever be waived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

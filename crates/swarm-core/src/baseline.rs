@@ -17,6 +17,10 @@ use crate::gates::ProofKind;
 /// environment-fault card where the check could not run at all).
 pub const BASELINE_RED_GATE_ID: &str = "baseline_red";
 
+/// `DecisionCard::gate_id` on a baseline check environment-fault card (the check could not run
+/// on this machine; cannot proceed with known failures or waive).
+pub const BASELINE_FAULT_GATE_ID: &str = "baseline_fault";
+
 /// Owner card option: fix the machine or base commit and re-run the baseline check.
 pub const BASELINE_RERUN_CHOICE: &str = "Fix & Re-run Baseline";
 

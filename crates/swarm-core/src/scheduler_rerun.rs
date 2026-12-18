@@ -97,7 +97,7 @@ pub(crate) fn prepare_step_rerun_checked(
         reason,
     };
     check_rerun_authority(snapshot, step_id, &action, actor)?;
-    if let Some(reason) = inflight_conflict(step_id, &action, inflight) {
+    if let Some(reason) = inflight_conflict(snapshot, step_id, &action, inflight) {
         return Err(refuse(reason));
     }
     let prepared = match action {
@@ -353,6 +353,11 @@ pub(crate) fn prepare_step_rerun_checked(
                     stage.as_str()
                 )));
             }
+            if snapshot.has_unmerged_tickets() {
+                return Err(refuse(format!(
+                    "cannot re-run final check '{step_id}' while unmerged tickets remain"
+                )));
+            }
             if snapshot.code_tree_oid.as_ref() != Some(&code_tree_oid) {
                 return Err(refuse(format!(
                     "code tree '{code_tree_oid}' is no longer the current run-root tree"
@@ -457,6 +462,15 @@ fn validate_exception_rerun(
                         "exception step '{step_id}' belongs to '{}', but run is in '{}'",
                         expected.as_str(),
                         snapshot.stage().as_str()
+                    ),
+                });
+            }
+            if expected == RunState::FinalVerification && snapshot.has_unmerged_tickets() {
+                return Err(CoreError::InvalidTransition {
+                    from: snapshot.stage().as_str().to_owned(),
+                    event: "StepRerun".to_owned(),
+                    reason: format!(
+                        "cannot re-run final-check exception '{step_id}' while unmerged tickets remain"
                     ),
                 });
             }

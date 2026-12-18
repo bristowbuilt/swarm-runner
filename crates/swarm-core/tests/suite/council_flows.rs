@@ -288,3 +288,182 @@ fn judges_without_recorded_coverage_fail_closed_and_escalate() -> R {
     assert!(card.body.contains("no review coverage recorded"));
     Ok(())
 }
+
+#[test]
+fn surviving_findings_escalation_allows_extra_fix_round_or_fresh_rejudge() -> R {
+    let mut snap = formal_run_in_council()?;
+    snap.council.as_mut().ok_or("no council")?.max_fix_rounds = 0;
+    judge(&mut snap, 0, vec![finding(FindingSeverity::P1, "src/a.rs")])?;
+    judge(&mut snap, 1, vec![])?;
+    let escalated = audit(&mut snap, 1, "auditor-1", AuditVerdict::Confirmed)?;
+    let card_id = opened_card(&escalated)?;
+    let card = snap.pending_card().ok_or("no card")?.clone();
+    assert!(card.options.iter().any(|o| o == "Grant One More Fix Round"));
+    assert!(card.options.iter().any(|o| o == "Re-run Judges"));
+    assert!(card.options.iter().any(|o| o == "Waive Blind Council"));
+
+    // Branch A: Grant One More Fix Round raises max_council_fix_rounds and triggers StartCouncilFixRound.
+    let mut fix_snap = snap.clone();
+    let actions = adv(
+        &mut fix_snap,
+        SchedulerEvent::DecisionResolved {
+            card_id: card_id.clone(),
+            status: DecisionStatus::Approved,
+            choice: Some("Grant One More Fix Round".to_owned()),
+            note: None,
+            new_max_cost_usd: None,
+            new_max_turns_per_worker: None,
+            reassignment: None,
+            drop_judge: None,
+            actor: "owner".to_owned(),
+        },
+    )?;
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        SchedulerAction::StartCouncilFixRound { confirmed_finding_ids, .. }
+            if confirmed_finding_ids == &[1]
+    )));
+    assert_eq!(fix_snap.budget.max_council_fix_rounds, Some(1));
+    assert_eq!(
+        fix_snap
+            .council
+            .as_ref()
+            .map(|c| (c.status, c.max_fix_rounds)),
+        Some((CouncilStatus::Fixing, 1))
+    );
+    assert_eq!(
+        fix_snap
+            .decisions
+            .iter()
+            .find(|c| c.id == card_id)
+            .and_then(|c| c.gate_id.as_deref()),
+        None
+    );
+
+    // Branch B: Re-run Judges starts a fresh blind council round without waiving the gate.
+    let mut rejudge_snap = snap.clone();
+    let actions = adv(
+        &mut rejudge_snap,
+        SchedulerEvent::DecisionResolved {
+            card_id: card_id.clone(),
+            status: DecisionStatus::Approved,
+            choice: Some("rerun".to_owned()),
+            note: None,
+            new_max_cost_usd: None,
+            new_max_turns_per_worker: None,
+            reassignment: None,
+            drop_judge: None,
+            actor: "owner".to_owned(),
+        },
+    )?;
+    assert!(actions.iter().any(|a| matches!(
+        a,
+        SchedulerAction::StartBlindCouncil { round_id, .. } if round_id == "council-2"
+    )));
+    assert_eq!(
+        rejudge_snap.council.as_ref().map(|c| c.id.as_str()),
+        Some("council-2")
+    );
+    assert_eq!(
+        rejudge_snap
+            .decisions
+            .iter()
+            .find(|c| c.id == card_id)
+            .and_then(|c| c.gate_id.as_deref()),
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn judge_rerun_conflicts_with_audit_allows_sibling_and_rejects_stale_duplicate_fault() -> R {
+    let mut snap = formal_run_in_council()?;
+    let rid = round_id(&snap)?;
+    let (j0_name, j0_fam) = snap.council.as_ref().ok_or("c")?.expected_judges[0].clone();
+    let (j1_name, j1_fam) = snap.council.as_ref().ok_or("c")?.expected_judges[1].clone();
+    let plan = CouncilPlan::TwoJudgeCrossFamily(ModelFamily::Claude, ModelFamily::Gemini);
+    let head = snap.run_root_head.clone().ok_or("head")?;
+    let tree_oid = snap.code_tree_oid.clone().ok_or("tree")?;
+    let j0_act = SchedulerAction::StartBlindCouncil {
+        round_id: rid.clone(),
+        plan: plan.clone(),
+        judges: vec![(j0_name.clone(), j0_fam.clone())],
+        head_sha: head.clone(),
+        code_tree_oid: tree_oid.clone(),
+        followup: None,
+    };
+    let j1_act = SchedulerAction::StartBlindCouncil {
+        round_id: rid.clone(),
+        plan: plan.clone(),
+        judges: vec![(j1_name.clone(), j1_fam.clone())],
+        head_sha: head.clone(),
+        code_tree_oid: tree_oid.clone(),
+        followup: None,
+    };
+    adv(
+        &mut snap,
+        SchedulerEvent::StepRecorded {
+            step: "turn-90".to_owned(),
+            action: j0_act.clone(),
+        },
+    )?;
+    adv(
+        &mut snap,
+        SchedulerEvent::StepRecorded {
+            step: "turn-91".to_owned(),
+            action: j1_act.clone(),
+        },
+    )?;
+
+    // Live-run defect 1: judge-1-1 already submitted while judge-1-2 is still running -> re-run allowed.
+    judge(&mut snap, 0, vec![finding(FindingSeverity::P1, "src/a.rs")])?;
+    let batch_inflight = SchedulerAction::StartBlindCouncil {
+        round_id: rid.clone(),
+        plan,
+        judges: vec![(j0_name.clone(), j0_fam), (j1_name.clone(), j1_fam)],
+        head_sha: head,
+        code_tree_oid: tree_oid,
+        followup: None,
+    };
+    assert!(
+        adv(
+            &mut snap.clone(),
+            SchedulerEvent::StepRerunRequested {
+                step_id: "turn-90".to_owned(),
+                actor: "owner".to_owned(),
+                inflight: vec![j1_act.clone()],
+            },
+        )
+        .is_ok()
+    );
+    assert!(
+        adv(
+            &mut snap.clone(),
+            SchedulerEvent::StepRerunRequested {
+                step_id: "turn-90".to_owned(),
+                actor: "owner".to_owned(),
+                inflight: vec![batch_inflight],
+            },
+        )
+        .is_ok()
+    );
+
+    // Cause group 1 item 2: owner judge re-run MUST conflict with in-flight trace audit.
+    judge(&mut snap, 1, vec![])?;
+    let audit_inflight = SchedulerAction::StartTraceAudit {
+        round_id: rid.clone(),
+        finding_ids: vec![1],
+    };
+    let err = adv(
+        &mut snap.clone(),
+        SchedulerEvent::StepRerunRequested {
+            step_id: "turn-90".to_owned(),
+            actor: "owner".to_owned(),
+            inflight: vec![audit_inflight],
+        },
+    )
+    .err()
+    .ok_or("expected trace audit conflict")?;
+    assert!(err.to_string().contains("council trace audit"), "{err}");
+    Ok(())
+}

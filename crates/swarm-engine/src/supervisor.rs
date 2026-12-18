@@ -17,10 +17,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use swarm_core::ids::{MemberName, TicketId};
-use swarm_core::ports::{DomainEvent, TurnOutcome, TurnRequest, TurnStatus};
+use swarm_core::ports::{DomainEvent, TurnRequest};
 use swarm_core::scheduler::{RunState, SchedulerAction, SchedulerEvent};
 use swarm_core::types::{
-    MemberRecord, MemberState, ModelFamily, RoleId, SandboxPolicy, UsageMetrics, VerifierLens,
+    MemberRecord, MemberState, ModelFamily, RoleId, SandboxPolicy, VerifierLens,
     classify_model_family,
 };
 use swarm_drivers::mcp::MCP_CONFIG_ENV;
@@ -32,7 +32,7 @@ use crate::error::EngineError;
 use crate::model_router::{ModelChoice, RouteRequest, choice_for_reassignment, route};
 use crate::prompts::{PromptInput, compose_prompt};
 use crate::time::short_uuid;
-use crate::turn_attempt::minutes;
+use crate::turn_attempt::{minutes, rescue_accepted_submission, usd_to_micros};
 
 /// Board messages (per channel) included in a non-blind prompt.
 const STEERING_TAIL: usize = 5;
@@ -104,16 +104,20 @@ impl RunCtx {
     pub(crate) async fn run_turn(&self, spec: &TurnSpec) -> Result<Option<TurnReply>, EngineError> {
         let member_lock = self.member_lock(&spec.member);
         let _serialized = member_lock.lock().await;
-        let mut excluded: Vec<ModelChoice> = Vec::new();
+        let mut excluded = self.initial_excluded(&spec.member);
         let mut attempts: u8 = 0;
         let mut spent = Duration::ZERO;
         let mut active: Option<(ModelChoice, MemberRecord)> = None;
         loop {
-            if !self.wait_while_paused().await {
-                return Ok(None);
-            }
             if spec.lens == Some(VerifierLens::BlindJudge) && !self.is_expected_judge(&spec.member)
             {
+                return Ok(None);
+            }
+            let state = self.snap().state;
+            if state.is_terminal() {
+                return Ok(None);
+            }
+            if state == RunState::Paused && self.park_if_paused(&spec.step).await {
                 return Ok(None);
             }
             // Re-route after any pause lift so a reassignment made while paused applies at once.
@@ -148,6 +152,7 @@ impl RunCtx {
                 })
                 .await;
             let Some(class) = classify_turn_failure(&result) else {
+                crate::context::lock(&self.failover_excluded).remove(&spec.member);
                 let text = result.map(|o| o.final_text).unwrap_or_default();
                 return Ok(Some(TurnReply {
                     text,
@@ -175,18 +180,17 @@ impl RunCtx {
                     spent = spent.saturating_add(delay);
                 }
                 RecoveryDecision::FailOver => {
-                    if self.budget_exhausted(spec, &step, spent).await? {
+                    if self.budget_exhausted(spec, &step, spent).await?
+                        || !self.apply_failover(
+                            spec,
+                            (cur_choice, cur_record),
+                            &mut excluded,
+                            step,
+                            &result,
+                        )
+                    {
                         return Ok(None);
                     }
-                    excluded.push(cur_choice.clone());
-                    let Ok(next) = self.route_turn(spec, &excluded) else {
-                        self.report_turn_failure(spec, cur_record, step, &result);
-                        return Ok(None);
-                    };
-                    cur_record.provider.clone_from(&next.provider);
-                    cur_record.model.clone_from(&next.model);
-                    cur_record.session_id = None;
-                    *cur_choice = next;
                     attempts = 0;
                 }
                 RecoveryDecision::Escalate => {
@@ -196,6 +200,35 @@ impl RunCtx {
                 RecoveryDecision::Abort => return Ok(None),
             }
         }
+    }
+
+    fn initial_excluded(&self, member: &MemberName) -> Vec<ModelChoice> {
+        crate::context::lock(&self.failover_excluded)
+            .get(member)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn apply_failover(
+        &self,
+        spec: &TurnSpec,
+        (cur_choice, cur_record): (&mut ModelChoice, &mut MemberRecord),
+        excluded: &mut Vec<ModelChoice>,
+        step: String,
+        result: &Result<swarm_core::ports::TurnOutcome, swarm_drivers::DriverError>,
+    ) -> bool {
+        excluded.push(cur_choice.clone());
+        let Ok(next) = self.route_turn(spec, excluded) else {
+            crate::context::lock(&self.failover_excluded).remove(&spec.member);
+            self.report_turn_failure(spec, cur_record, step, result);
+            return false;
+        };
+        crate::context::lock(&self.failover_excluded).insert(spec.member.clone(), excluded.clone());
+        cur_record.provider.clone_from(&next.provider);
+        cur_record.model.clone_from(&next.model);
+        cur_record.session_id = None;
+        *cur_choice = next;
+        true
     }
 
     async fn sync_routed_member<'a>(
@@ -438,16 +471,6 @@ impl RunCtx {
         })
     }
 
-    /// Waits while the run is paused (a turn never starts during a pause); `false` once the
-    /// run has ended.
-    async fn wait_while_paused(&self) -> bool {
-        let mut state = self.state.subscribe();
-        match state.wait_for(|s| *s != RunState::Paused).await.map(|s| *s) {
-            Ok(s) => !s.is_terminal(),
-            Err(_closed) => false,
-        }
-    }
-
     /// The model family a member last ran on (for cross-family review).
     pub(crate) async fn member_family(
         &self,
@@ -459,35 +482,4 @@ impl RunCtx {
             .await?
             .map(|r| classify_model_family(&r.record.provider, &r.record.model)))
     }
-}
-
-/// The hub already accepted the agent's MCP submission: that submission is the turn's result
-/// for every non-cancelled ending, keeping its step record and review coverage.
-fn rescue_accepted_submission(
-    result: &mut Result<TurnOutcome, swarm_drivers::DriverError>,
-    cancelled: bool,
-) {
-    match result {
-        Ok(outcome) if outcome.status != TurnStatus::Cancelled => {
-            outcome.status = TurnStatus::Completed;
-        }
-        Err(err) if !cancelled => {
-            *result = Ok(TurnOutcome {
-                session_id: None,
-                final_text: String::new(),
-                status: TurnStatus::Completed,
-                usage: UsageMetrics::default(),
-                error: Some(err.to_string()),
-            });
-        }
-        _ => {}
-    }
-}
-
-fn usd_to_micros(usd: f64) -> u64 {
-    if !usd.is_finite() || usd <= 0.0 {
-        return 0;
-    }
-    let scaled = (usd * 1_000_000.0).round();
-    format!("{scaled:.0}").parse::<u64>().unwrap_or(u64::MAX)
 }

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use swarm_core::ports::{Fault, TurnOutcome, TurnStatus, tail};
-use swarm_core::scheduler::SchedulerEvent;
+use swarm_core::scheduler::{SchedulerAction, SchedulerEvent};
 use swarm_core::types::{MemberRecord, MemberState, UsageMetrics, VerifierLens};
 use swarm_drivers::DriverError;
 use swarm_store::{MemberSessionRow, TurnUsageRow};
@@ -34,6 +34,21 @@ const TURN_TEXT_BYTES: usize = 32 * 1024;
 const REPORT_TEXT_BYTES: usize = 4 * 1024;
 
 impl RunCtx {
+    /// While paused, hands `action` to the run loop to park durably in `RunSnapshot::held` so
+    /// this task exits `inflight` instead of sitting idle behind a wait. Returns `true` when the
+    /// caller should exit (run paused and action parked, or run terminal/closed).
+    pub(crate) async fn park_if_paused(&self, action: &SchedulerAction) -> bool {
+        let (reply, parked) = oneshot::channel();
+        let msg = Msg::ParkIfPaused {
+            action: action.clone(),
+            reply,
+        };
+        if self.tx.send(msg).is_err() {
+            return true;
+        }
+        parked.await.unwrap_or(true)
+    }
+
     /// Configured time limit for `lens`.
     pub(crate) fn turn_timeout_for(&self, lens: Option<VerifierLens>) -> Duration {
         let (opts, budget) = (&self.shared.opts, &self.config.budget);
@@ -79,11 +94,34 @@ impl RunCtx {
         reason: &str,
     ) -> Result<(), EngineError> {
         let record = self.store.get_member(&spec.member).await?;
-        let model = record.map_or_else(String::new, |r| {
-            format!("{}/{}", r.record.provider, r.record.model)
-        });
+        let (provider, model_name) = match record {
+            Some(r) => (r.record.provider, r.record.model),
+            None => (String::new(), String::new()),
+        };
+        let model = if provider.is_empty() && model_name.is_empty() {
+            String::new()
+        } else {
+            format!("{provider}/{model_name}")
+        };
         let step = if step.trim().is_empty() {
-            format!("turn-timeout-{}-{}", spec.member, short_uuid(8))
+            let row_id = self
+                .store
+                .record_turn_usage(&TurnUsageRow {
+                    id: 0,
+                    member: spec.member.clone(),
+                    role: Some(spec.role),
+                    ticket_id: spec.ticket_id.clone(),
+                    provider,
+                    model: model_name,
+                    usage: UsageMetrics::default(),
+                    outcome: TurnStatus::TimedOut,
+                    final_text: String::new(),
+                    error_message: Some(reason.to_owned()),
+                    review_coverage: None,
+                    created_at_utc: now_utc(),
+                })
+                .await?;
+            format!("turn-{row_id}")
         } else {
             step
         };
@@ -351,6 +389,37 @@ fn extract_turn_record(
             (TurnStatus::Failed(msg), "", Some(bounded))
         }
     }
+}
+
+/// The hub already accepted the agent's MCP submission: that submission is the turn's result
+/// for every non-cancelled ending, keeping its step record and review coverage.
+pub(crate) fn rescue_accepted_submission(
+    result: &mut Result<TurnOutcome, DriverError>,
+    cancelled: bool,
+) {
+    match result {
+        Ok(outcome) if outcome.status != TurnStatus::Cancelled => {
+            outcome.status = TurnStatus::Completed;
+        }
+        Err(err) if !cancelled => {
+            *result = Ok(TurnOutcome {
+                session_id: None,
+                final_text: String::new(),
+                status: TurnStatus::Completed,
+                usage: UsageMetrics::default(),
+                error: Some(err.to_string()),
+            });
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn usd_to_micros(usd: f64) -> u64 {
+    if !usd.is_finite() || usd <= 0.0 {
+        return 0;
+    }
+    let scaled = (usd * 1_000_000.0).round();
+    format!("{scaled:.0}").parse::<u64>().unwrap_or(u64::MAX)
 }
 
 /// An owner `[budget]` limit in minutes, if set.

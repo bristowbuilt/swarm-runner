@@ -3,7 +3,7 @@
 use crate::error::CoreError;
 use crate::ids::TicketId;
 use crate::scheduler::require_state;
-use crate::scheduler_control_rules::prune_moot_card_reruns;
+use crate::scheduler_control_rules::{prune_moot_card_reruns, prune_moot_final_card_reruns};
 use crate::scheduler_final::enter_final_verification_if_done;
 use crate::scheduler_messages::SchedulerAction;
 use crate::scheduler_tickets::{find_ticket_mut, locked_spec, schedule_ready_tickets};
@@ -63,6 +63,7 @@ pub(crate) fn handle_tickets_appended(
     let dag = TicketDag::new(combined)?;
     snapshot.tickets = dag.into_tickets();
     snapshot.set_stage(RunState::Running);
+    prune_moot_final_card_reruns(snapshot);
     let mut actions = Vec::new();
     schedule_ready_tickets(snapshot, &mut actions);
     Ok(actions)

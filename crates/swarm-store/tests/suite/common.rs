@@ -178,10 +178,10 @@ fn card(id: &str, kind: DecisionKind, status: DecisionStatus) -> Res<DecisionCar
         status,
         resolution_choice: (status != DecisionStatus::Pending).then(|| "approve".to_owned()),
         resolution_note: (status == DecisionStatus::Rejected).then(|| "nope".to_owned()),
-        reruns: vec![swarm_core::scheduler::StepRerun {
-            step: "proof-1".to_owned(),
-            action: swarm_core::scheduler::SchedulerAction::kickoff(),
-        }],
+        reruns: vec![swarm_core::scheduler::StepRerun::new(
+            "proof-1".to_owned(),
+            swarm_core::scheduler::SchedulerAction::kickoff(),
+        )],
     })
 }
 

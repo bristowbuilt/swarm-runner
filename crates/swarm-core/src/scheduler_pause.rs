@@ -5,11 +5,14 @@
 use std::fmt::Write as _;
 
 use crate::baseline::{
-    BASELINE_PROCEED_CHOICE, BASELINE_RED_GATE_ID, BASELINE_RERUN_CHOICE, FailureSignature,
+    BASELINE_FAULT_GATE_ID, BASELINE_PROCEED_CHOICE, BASELINE_RED_GATE_ID, BASELINE_RERUN_CHOICE,
+    FailureSignature,
 };
 use crate::controls::EnvironmentFaultChoice;
 use crate::error::CoreError;
-use crate::gates::{DecisionCard, DecisionKind, DecisionStatus, ProofKind, gate_for};
+use crate::gates::{
+    DecisionCard, DecisionKind, DecisionStatus, ProofKind, RUN_HALTED_GATE_ID, gate_for,
+};
 use crate::ids::MemberName;
 use crate::ports::{DETAIL_OUTPUT_BYTES, Fault, TurnStatus, check_failure_detail, tail};
 use crate::scheduler_messages::{SchedulerAction, StepRerun};
@@ -57,13 +60,16 @@ pub(crate) fn open_pause_decision(
         snapshot.paused_from = Some(snapshot.state);
         snapshot.state = RunState::Paused;
     }
-    if !owner_paused {
+    let effective_reason = if owner_paused {
+        PauseReason::OwnerRequested
+    } else {
         snapshot.pause_reason = Some(pause_reason);
-    }
+        pause_reason
+    };
     Ok(vec![
         SchedulerAction::OpenDecisionCard { card_id },
         SchedulerAction::PauseRun {
-            reason: pause_reason,
+            reason: effective_reason,
         },
     ])
 }
@@ -200,10 +206,7 @@ pub(crate) fn open_baseline_red_card(
             BASELINE_PROCEED_CHOICE.to_owned(),
             "Cancel Run".to_owned(),
         ];
-        card.reruns.push(StepRerun {
-            step: step.to_owned(),
-            action: rerun,
-        });
+        card.reruns.push(StepRerun::new(step.to_owned(), rerun));
     }
     Ok(actions)
 }
@@ -245,17 +248,31 @@ fn environment_fault(
     detail: &str,
     action: SchedulerAction,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
+    if !step.trim().is_empty()
+        && let Some(prev) = snapshot.decisions.iter().find(|c| {
+            c.status != DecisionStatus::Pending && c.reruns.iter().any(|r| r.step == step)
+        })
+    {
+        return Err(CoreError::InvalidTransition {
+            from: snapshot.stage().as_str().to_owned(),
+            event: "TurnFailed".to_owned(),
+            reason: format!(
+                "stale fault for step '{step}': already resolved on decision card '{}'",
+                prev.id
+            ),
+        });
+    }
     // `card.reruns` owns the faulted step's re-run action (avoid duplicating it in `step_reruns`).
     snapshot.step_reruns.remove(step);
-    let rerun = StepRerun {
-        step: step.to_owned(),
-        action,
-    };
-    if let Some(idx) = snapshot.decisions.iter().position(|c| {
-        c.status == DecisionStatus::Pending
-            && c.kind == DecisionKind::EnvironmentFault
-            && c.gate_id.as_deref() != Some(BASELINE_RED_GATE_ID)
-    }) {
+    let is_baseline = matches!(action, SchedulerAction::RunBaselineCheck { .. });
+    let rerun = StepRerun::with_fault(step.to_owned(), action, title.clone(), detail.to_owned());
+    if !is_baseline
+        && let Some(idx) = snapshot.decisions.iter().position(|c| {
+            c.status == DecisionStatus::Pending
+                && c.kind == DecisionKind::EnvironmentFault
+                && c.gate_id.is_none()
+        })
+    {
         if let Some(existing) = snapshot.decisions[idx]
             .reruns
             .iter_mut()
@@ -268,27 +285,21 @@ fn environment_fault(
         let reruns = snapshot.decisions[idx].reruns.clone();
         let options = environment_fault_options(snapshot, &reruns);
         snapshot.decisions[idx].options = options;
-        let _ = write!(
-            snapshot.decisions[idx].body,
-            "\n\nAlso failed: {title}\n--- error ---\n{detail}"
-        );
+        rebuild_env_fault_card(&mut snapshot.decisions[idx]);
         return Ok(Vec::new());
     }
-    let body = format!(
-        "The machine or provider failed step {step}, not the code. Fix the cause, then approve \
-         to re-run every failed step (or choose another recovery option; reject cancels the run). \
-         The full record: `swarm-runner steps <run> {step}`.\n\n--- error ---\n{detail}"
-    );
+    let gate_id = is_baseline.then(|| BASELINE_FAULT_GATE_ID.to_owned());
     let actions = open_pause_decision(
         snapshot,
         DecisionKind::EnvironmentFault,
         PauseReason::EnvironmentFault,
-        None,
+        gate_id,
         title,
-        body,
+        String::new(),
     )?;
     if let Some(card) = snapshot.decisions.last_mut() {
         card.reruns.push(rerun);
+        rebuild_env_fault_card(card);
     }
     let options = snapshot
         .decisions
@@ -299,6 +310,47 @@ fn environment_fault(
         card.options = options;
     }
     Ok(actions)
+}
+
+/// Rebuilds a step environment-fault card's `title` and `body` from its live `reruns` list
+/// so pruned steps never linger in the card prose.
+pub(crate) fn rebuild_env_fault_card(card: &mut DecisionCard) {
+    fn step_detail(r: &StepRerun) -> &str {
+        r.detail.as_deref().unwrap_or("(no detail recorded)")
+    }
+    let Some(first) = card.reruns.first() else {
+        return;
+    };
+    let step_title = |r: &StepRerun| {
+        r.title
+            .clone()
+            .unwrap_or_else(|| format!("Step {} failed", r.step))
+    };
+    card.title = step_title(first);
+    let step_ref = if first.step.trim().is_empty() {
+        String::new()
+    } else {
+        format!(
+            " The full record: `swarm-runner steps <run> {}`.",
+            first.step
+        )
+    };
+    let mut body = format!(
+        "The machine or provider failed step {}, not the code. Fix the cause, then approve \
+         to re-run every failed step (or choose another recovery option; reject cancels the run).\
+         {step_ref}\n\n--- error ---\n{}",
+        first.step,
+        step_detail(first),
+    );
+    for extra in &card.reruns[1..] {
+        let _ = write!(
+            body,
+            "\n\nAlso failed: {}\n--- error ---\n{}",
+            step_title(extra),
+            step_detail(extra),
+        );
+    }
+    card.body = body;
 }
 
 /// Advertised resolution options for an environment-fault card based on the steps it covers.
@@ -345,21 +397,20 @@ pub(crate) fn environment_fault_options(
 }
 
 /// Appends additional diagnostic detail (e.g. concurrent work failures in a mixed final-check
-/// batch) to the currently pending non-baseline `EnvironmentFault` card.
+/// batch) to the currently pending step/baseline-fault `EnvironmentFault` card.
 pub(crate) fn append_pending_env_card_note(snapshot: &mut RunSnapshot, note: &str) {
     if let Some(card) = snapshot.decisions.iter_mut().find(|c| {
         c.status == DecisionStatus::Pending
             && c.kind == DecisionKind::EnvironmentFault
-            && c.gate_id.as_deref() != Some(BASELINE_RED_GATE_ID)
+            && (c.gate_id.is_none() || c.gate_id.as_deref() == Some(BASELINE_FAULT_GATE_ID))
     }) {
         let _ = write!(card.body, "\n\n{note}");
     }
 }
 
 /// A runtime halt (coordinator escalation, repeated invalid plan, unexpected task failure, or
-/// stall): opens an owner card (`DecisionKind::EnvironmentFault`, `PauseReason::EnvironmentFault`)
-/// so a halt is always distinguishable from `PauseReason::OwnerRequested` and explains what
-/// happened and what the owner can do.
+/// stall): opens a typed halt card (`DecisionKind::EnvironmentFault`, `gate_id = Some("run_halted")`)
+/// kept separate from step-fault cards so ticket pruning can never auto-resolve a halted run.
 pub(crate) fn handle_run_halted(
     snapshot: &mut RunSnapshot,
     reason: &str,
@@ -371,7 +422,7 @@ pub(crate) fn handle_run_halted(
     if let Some(card) = snapshot.decisions.iter_mut().find(|c| {
         c.status == DecisionStatus::Pending
             && c.kind == DecisionKind::EnvironmentFault
-            && c.gate_id.as_deref() != Some(BASELINE_RED_GATE_ID)
+            && c.gate_id.as_deref() == Some(RUN_HALTED_GATE_ID)
     }) {
         let _ = write!(card.body, "\n\nAlso halted:\n{detail}");
         return Ok(Vec::new());
@@ -393,7 +444,7 @@ pub(crate) fn handle_run_halted(
         snapshot,
         DecisionKind::EnvironmentFault,
         PauseReason::EnvironmentFault,
-        None,
+        Some(RUN_HALTED_GATE_ID.to_owned()),
         title,
         body,
     )

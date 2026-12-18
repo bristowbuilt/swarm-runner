@@ -279,3 +279,124 @@ async fn halt_during_owner_pause_preserves_owner_pause_and_resumes_after_restart
     reopened.shutdown().await;
     Ok(())
 }
+
+struct ReleaseOnDrop(Arc<std::sync::atomic::AtomicBool>);
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+async fn wait_rerun_ok(
+    engine: &EngineManager,
+    run: &swarm_core::ids::RunId,
+    step: &str,
+) -> Res<()> {
+    for _ in 0..50 {
+        match engine.rerun_step(run, step, "owner").await {
+            Ok(()) => return Ok(()),
+            Err(e) if e.to_string().contains("in flight") => {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err("rerun_step remained blocked as in flight while builder retry was parked as held".into())
+}
+
+/// Real-engine drill (live-run defect 2): when a builder turn finishes with a path-fence
+/// violation while the run is owner-paused, its retry continuation parks durably in
+/// `RunSnapshot::held` instead of sitting idle in `inflight`, allowing `rerun_step` while
+/// paused and running the retry cleanly on resume.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn builder_path_fence_retry_parks_as_held_during_owner_pause_and_allows_rerun() -> Res<()> {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+    use swarm_core::scheduler::SchedulerAction;
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let _rel = ReleaseOnDrop(Arc::clone(&release));
+    let builder_turns = Arc::new(AtomicUsize::new(0));
+    let (e_cl, r_cl, b_cl) = (
+        Arc::clone(&entered),
+        Arc::clone(&release),
+        Arc::clone(&builder_turns),
+    );
+    let script = Script::default();
+    let h = Harness::with_handler(
+        true,
+        ProjectCheckRegistry::new(),
+        move |req| {
+            if req.role == RoleId::Builder {
+                let n = b_cl.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    e_cl.store(true, Ordering::SeqCst);
+                    tokio::task::block_in_place(|| {
+                        while !r_cl.load(Ordering::SeqCst) {
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                    });
+                    // Write outside `src/b1.*` to trigger a path-fence violation.
+                    let bad = Path::new(&req.workspace_path).join("src/outside.txt");
+                    std::fs::write(&bad, "oops\n")
+                        .map_err(|e| swarm_drivers::DriverError::Protocol(e.to_string()))?;
+                    return Ok(swarm_drivers::MockDriverExecutor::completed(
+                        "sess-b1",
+                        r#"{"summary":"touched outside path"}"#,
+                        swarm_core::types::UsageMetrics::default(),
+                    ));
+                }
+                let _ =
+                    std::fs::remove_file(Path::new(&req.workspace_path).join("src/outside.txt"));
+            }
+            crate::common::respond(req, &script)
+        },
+        |_| {},
+    )
+    .await?;
+    let run = h
+        .engine
+        .launch_run(spec(
+            &h.repo_entry.id,
+            "fence-pause-held",
+            "tickets: b1",
+            Rigour::Fast,
+            None,
+        ))
+        .await?;
+    h.wait_until(&run, |_| entered.load(Ordering::SeqCst))
+        .await?;
+    h.engine.pause_run(&run).await?;
+    release.store(true, Ordering::SeqCst);
+
+    let snap = h
+        .wait_until(&run, |s| {
+            s.state == RunState::Paused
+                && s.held
+                    .iter()
+                    .any(|a| matches!(a, SchedulerAction::DispatchBuilder { .. }))
+        })
+        .await?;
+    assert_eq!(snap.pause_reason, Some(PauseReason::OwnerRequested));
+    let turns = h.engine.list_turn_usage(&run, false).await?;
+    let builder_step = format!(
+        "turn-{}",
+        turns
+            .iter()
+            .find(|t| t.role == Some(RoleId::Builder))
+            .ok_or("missing builder turn")?
+            .id
+    );
+    // The parked task must NOT be reported as in flight: owner `rerun_step` succeeds while paused.
+    wait_rerun_ok(&h.engine, &run, &builder_step).await?;
+    h.engine.resume_run(&run).await?;
+    assert_eq!(
+        h.engine.wait_for_run(&run, WAIT).await?,
+        RunState::Completed
+    );
+    assert!(builder_turns.load(Ordering::SeqCst) >= 2);
+    h.engine.shutdown().await;
+    Ok(())
+}

@@ -302,7 +302,14 @@ pub(crate) fn try_complete_run(
         .iter()
         .any(|b| b.override_policy == OverridePolicy::None)
     {
-        snapshot.set_stage(RunState::FinalVerification);
+        if snapshot.has_unmerged_tickets() {
+            // Never force FinalVerification while active tickets are unmerged.
+            if snapshot.stage() == RunState::Running {
+                return Ok(Vec::new());
+            }
+        } else {
+            snapshot.set_stage(RunState::FinalVerification);
+        }
         return Ok(gate
             .blockers
             .into_iter()

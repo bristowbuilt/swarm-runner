@@ -279,6 +279,11 @@ pub enum SchedulerEvent {
     RunHalted {
         reason: String,
     },
+    /// A running task reached its next turn while the run is paused and parked its continuation
+    /// action so it is durably visible in `RunSnapshot::held` instead of sitting in flight.
+    ActionParked {
+        action: SchedulerAction,
+    },
     OwnerPaused,
     OwnerResumed,
     OwnerCancelled,
@@ -400,6 +405,38 @@ pub struct StepRerun {
     /// The step record id (`proof-N`, `turn-N`; see `AppQuery::InspectSteps`).
     pub step: String,
     pub action: SchedulerAction,
+    /// Structured headline for this faulted step (used to rebuild the card body cleanly when
+    /// steps are added or pruned).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Bounded error detail for this faulted step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl StepRerun {
+    pub fn new(step: String, action: SchedulerAction) -> Self {
+        Self {
+            step,
+            action,
+            title: None,
+            detail: None,
+        }
+    }
+
+    pub fn with_fault(
+        step: String,
+        action: SchedulerAction,
+        title: String,
+        detail: String,
+    ) -> Self {
+        Self {
+            step,
+            action,
+            title: Some(title),
+            detail: Some(detail),
+        }
+    }
 }
 
 /// Carried state when re-running a blind-judge coverage follow-up turn so an environment fault
