@@ -15,7 +15,7 @@ verification. It is alpha: the command line and Hub API may still change.
 - **Isolated workspaces.** Each run gets its own `run-root` worktree and branch under
   `~/.swarm-runner/workspaces/`. Each builder gets its own ticket worktree, and every check
   (baseline, red-test, fast check, final checks) runs in a throwaway detached check worktree
-  under `<run_dir>/checks` sharing `<run_dir>/check-target` so checks never dirty `run-root`
+  under `<run_dir>/checks` with its own per-worktree target directory so checks never dirty `run-root`
   or a builder tree. Your working copy is read only at launch, to fix the base commit.
 - **Cross-family plan gate.** At `standard` and `formal`, a read-only `plan_review` verifier
   from a distinct model family performs a fast, single-turn structural audit of `@coordinator`'s

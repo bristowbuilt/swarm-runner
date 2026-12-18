@@ -229,7 +229,7 @@ fn open_baseline_red_card(
          (step {step}). This is not a fault of any change: either a required host tool or \
          environment variable is missing, or the base commit is already red.\n\n\
          {env_note}{sig_note}\n\n\
-         Fix the cause and approve (`{BASELINE_RERUN_CHOICE}`) to re-run the baseline, \
+         Fix the cause and approve (`{BASELINE_RERUN_CHOICE}`) to re-run the baseline. \
          {proceed_note} Or reject to cancel. The full record: \
          `swarm-runner steps <run> {step}`.\n\n--- output ---\n{detail}"
     );
