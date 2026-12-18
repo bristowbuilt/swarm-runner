@@ -4,17 +4,17 @@
 //! - Cost-cap vs turn-cap budget cards and card reject enforcement over HTTP & MCP.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering::SeqCst;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use swarm_app::{
-    HubHttpClient, HubMcpTarget, LaunchRunRequest, ResolveDecisionRequest, bind_loopback,
-    serve_loopback,
+    HubHttpClient, HubMcpTarget, ResolveDecisionRequest, bind_loopback, serve_loopback,
 };
 use swarm_core::controls::Actor::Owner;
 use swarm_core::gates::{BUDGET_COST_CAP_GATE_ID, BUDGET_TURN_CAP_GATE_ID, DecisionKind};
-use swarm_core::ids::{RepoId, RunId};
+use swarm_core::ids::RunId;
 use swarm_core::scheduler::{PauseReason, RunState};
-use swarm_core::types::Rigour;
 
 use crate::common::{Hub, Res, executable, git, mcp_call, write};
 
@@ -88,6 +88,58 @@ impl LoopbackHub {
         self.server.abort();
         self.hub.shutdown().await;
     }
+
+    async fn assert_live_agent_controls(&self, repo: &str) -> Res<()> {
+        let (svc, m) = (&self.hub.service, &self.http_mcp);
+        self.hub.hold.store(true, SeqCst);
+        let l = json!({ "repo_id": repo, "goal": "live", "rigour": "fast" });
+        let live = mcp_call(m, "launch_run", l).await?["run_id"]
+            .as_str()
+            .ok_or("no run_id")?
+            .to_owned();
+        let id = RunId::parse(&live)?;
+        while !svc
+            .run_snapshot(&id)
+            .await?
+            .members
+            .iter()
+            .any(|x| x.name.as_str() == "build-t1")
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        mcp_call(m, "pause_run", json!({ "run_id": live })).await?;
+        self.hub.hold.store(false, SeqCst);
+        crate::common::wait_snapshot(svc, &id, |s| !s.held.is_empty()).await?;
+        let r = json!({ "run_id": live, "role": "builder", "provider": "anthropic", "model": "claude-opus" });
+        let re = loop {
+            match mcp_call(m, "reassign_model", r.clone()).await {
+                Err(e) if e.contains("in flight") => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                other => break other?,
+            }
+        };
+        assert_eq!(
+            (&re["actor"], &re["model"]),
+            (&json!("agent"), &json!("claude-opus"))
+        );
+        let steps = mcp_call(m, "inspect_steps", json!({ "run_id": live })).await?;
+        let step = steps["steps"]
+            .as_array()
+            .and_then(|a| a.iter().find(|s| s["turn"]["member"] == "build-t1"))
+            .and_then(|s| s["id"].as_str())
+            .ok_or("no step")?;
+        assert_eq!(
+            mcp_call(m, "rerun_step", json!({ "run_id": live, "step_id": step })).await?["ok"],
+            true
+        );
+        mcp_call(m, "resume_run", json!({ "run_id": live })).await?;
+        assert_eq!(
+            self.hub.wait_state(&live, RunState::is_terminal).await?,
+            RunState::Completed
+        );
+        Ok(())
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -131,27 +183,17 @@ async fn mcp_agent_cannot_resume_owner_pause_or_mutate_under_budget_card() -> Re
         }
     }
 
-    lh.hub.service.pause_run(&run_id, Owner).await?;
-    lh.hub
-        .service
-        .resolve_decision(
-            &run_id,
-            &budget_card.id,
-            ResolveDecisionRequest {
-                approved: true,
-                new_max_cost_usd: Some(100.0),
-                ..ResolveDecisionRequest::default()
-            },
-            Owner,
-        )
+    let svc = &lh.hub.service;
+    svc.pause_run(&run_id, Owner).await?;
+    let raise = ResolveDecisionRequest {
+        approved: true,
+        new_max_cost_usd: Some(100.0),
+        ..ResolveDecisionRequest::default()
+    };
+    svc.resolve_decision(&run_id, &budget_card.id, raise, Owner)
         .await?;
     assert_eq!(
-        lh.hub
-            .service
-            .run_snapshot(&run_id)
-            .await?
-            .snapshot
-            .pause_reason,
+        svc.run_snapshot(&run_id).await?.snapshot.pause_reason,
         Some(PauseReason::OwnerRequested)
     );
     for target in [&lh.local_mcp, &lh.http_mcp] {
@@ -161,8 +203,9 @@ async fn mcp_agent_cannot_resume_owner_pause_or_mutate_under_budget_card() -> Re
                 .is_err_and(|e| e.contains("owner-only"))
         );
     }
-    lh.hub.service.resume_run(&run_id, Owner).await?;
+    svc.resume_run(&run_id, Owner).await?;
     lh.hub.wait_state(&run_str, RunState::is_terminal).await?;
+    lh.assert_live_agent_controls(&repo).await?;
     lh.shutdown().await;
     Ok(())
 }
@@ -171,24 +214,10 @@ async fn mcp_agent_cannot_resume_owner_pause_or_mutate_under_budget_card() -> Re
 async fn http_control_routes_ignore_self_declared_actor_in_json_body() -> Res<()> {
     let lh = LoopbackHub::start().await?;
     let repo = lh.hub.register().await?;
-    let run_id = lh
-        .hub
-        .service
-        .launch_run(
-            LaunchRunRequest {
-                repo_id: RepoId::parse(&repo)?,
-                title: "http-actor".to_owned(),
-                goal: "g".to_owned(),
-                rigour: Rigour::Fast,
-                max_cost_usd: Some(1.5),
-                opt_in_flags: std::collections::BTreeSet::new(),
-            },
-            Owner,
+    let (_, run_id, card) = lh
+        .launch_paused(
+            json!({ "repo_id": repo, "goal": "g", "rigour": "fast", "max_cost_usd": 1.5 }),
         )
-        .await?
-        .run_id;
-    lh.hub
-        .wait_state(run_id.as_str(), |s| s == RunState::Paused)
         .await?;
 
     let reassign_path = format!("/api/runs/{run_id}/models/reassign");
@@ -221,16 +250,6 @@ async fn http_control_routes_ignore_self_declared_actor_in_json_body() -> Res<()
         .json()
         .await?;
     assert!(snap_resp["snapshot"].get("step_reruns").is_none());
-
-    let card = lh
-        .hub
-        .service
-        .run_snapshot(&run_id)
-        .await?
-        .snapshot
-        .pending_card()
-        .ok_or("no pending card")?
-        .clone();
     assert_eq!(card.gate_id.as_deref(), Some(BUDGET_COST_CAP_GATE_ID));
     let resolve_path = format!("/api/runs/{run_id}/decisions/{}/resolve", card.id);
     for payload in [
@@ -267,10 +286,6 @@ async fn http_control_routes_ignore_self_declared_actor_in_json_body() -> Res<()
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "end-to-end HTTP + MCP authority drill"
-)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mcp_over_http_enforces_card_reject_and_cost_vs_turn_budget_authority() -> Res<()> {
     let lh = LoopbackHub::start().await?;
@@ -296,15 +311,14 @@ async fn mcp_over_http_enforces_card_reject_and_cost_vs_turn_budget_authority() 
             .is_err_and(|e| e.contains("owner"))
         );
     }
-    lh.hub
-        .service
-        .resolve_decision(
-            &env_run_id,
-            &env_card.id,
-            ResolveDecisionRequest::default(),
-            Owner,
-        )
-        .await?;
+    let svc = &lh.hub.service;
+    svc.resolve_decision(
+        &env_run_id,
+        &env_card.id,
+        ResolveDecisionRequest::default(),
+        Owner,
+    )
+    .await?;
     assert_eq!(
         lh.hub.wait_state(&env_run, RunState::is_terminal).await?,
         RunState::Cancelled
@@ -334,19 +348,13 @@ async fn mcp_over_http_enforces_card_reject_and_cost_vs_turn_budget_authority() 
                 .is_err()
         );
     }
-    lh.hub
-        .service
-        .resolve_decision(
-            &cost_id,
-            &cost_card.id,
-            ResolveDecisionRequest {
-                approved: true,
-                new_max_cost_usd: Some(50.0),
-                new_max_turns_per_worker: Some(20),
-                ..ResolveDecisionRequest::default()
-            },
-            Owner,
-        )
+    let raise = ResolveDecisionRequest {
+        approved: true,
+        new_max_cost_usd: Some(50.0),
+        new_max_turns_per_worker: Some(20),
+        ..ResolveDecisionRequest::default()
+    };
+    svc.resolve_decision(&cost_id, &cost_card.id, raise, Owner)
         .await?;
     assert_eq!(
         lh.hub.wait_state(&cost_run, RunState::is_terminal).await?,
