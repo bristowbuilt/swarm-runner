@@ -6,18 +6,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
-use std::time::Duration;
 
-use serde::de::DeserializeOwned;
 use swarm_core::council::ReviewCoverage;
 use swarm_core::paths::normalize_repo_path;
+use swarm_core::scheduler::{DiffReviewFollowup, SchedulerAction};
 use swarm_git::tree::{changed_file_stats, linguist_generated_paths, unified_diff_for_paths};
 
 use crate::context::RunCtx;
 use crate::error::EngineError;
-use crate::prompts::parse_reply;
 use crate::review_generated::classify_generated;
-use crate::supervisor::TurnSpec;
 
 /// Target byte budget of hand-written diff per reviewer turn before splitting into batches.
 /// No byte of any hand-written file is ever dropped; excess is delivered in subsequent batches.
@@ -90,16 +87,18 @@ pub(crate) struct ReviewPacket {
 
 impl ReviewPacket {
     /// Builds a packet from `from..to` in `repo`, using `.gitattributes` `linguist-generated`
-    /// at `to`, built-in generated/vendored rules, and `extra_patterns` from config.
+    /// from the immutable `attr_base` commit (never from `to`), built-in generated/vendored
+    /// rules, and owner-configured `extra_patterns`.
     pub(crate) async fn build(
         repo: &Path,
+        attr_base: &str,
         from: &str,
         to: &str,
         extra_patterns: &[String],
     ) -> Result<Self, EngineError> {
         let stats = changed_file_stats(repo, from, to).await?;
         let all_paths: Vec<String> = stats.iter().map(|s| s.path.clone()).collect();
-        let linguist = linguist_generated_paths(repo, to, &all_paths).await?;
+        let linguist = linguist_generated_paths(repo, attr_base, &all_paths).await?;
         let mut hw_stats = Vec::new();
         let mut generated = Vec::new();
         for stat in stats {
@@ -363,39 +362,49 @@ pub(crate) fn split_large_file_diff(diff: &str, limit: usize) -> Vec<String> {
     chunks
 }
 
-/// Runs `spec` and parses its reply as `T` (with one corrective retry on parse error), returning
-/// both the parsed value and the turn's step id (`turn-<n>`) so callers can attach coverage.
-pub(crate) async fn run_parsed_with_step<T: DeserializeOwned>(
-    ctx: &RunCtx,
-    spec: &TurnSpec,
-) -> Result<Option<(T, String)>, EngineError> {
-    let Some(reply) = ctx.run_turn(spec).await? else {
-        return Ok(None);
-    };
-    let err = match parse_reply(reply.submission.as_ref(), &reply.text) {
-        Ok(parsed) => return Ok(Some((parsed, reply.step))),
-        Err(err) => err,
-    };
-    let mut retry = spec.clone();
-    let _ = write!(
-        retry.brief,
-        "\n\n## Your previous reply was rejected\n{err}\nAnswer again, exactly as the reply \
-         contract below says.\n"
-    );
-    let Some(reply) = ctx.run_turn(&retry).await? else {
-        return Ok(None);
-    };
-    match parse_reply(reply.submission.as_ref(), &reply.text) {
-        Ok(parsed) => Ok(Some((parsed, reply.step))),
-        Err(err) => {
-            let record = ctx.store.get_member(&spec.member).await?;
-            let model = record.map_or_else(String::new, |r| {
-                format!("{}/{}", r.record.provider, r.record.model)
-            });
-            let reason = format!("the reply did not follow the reply contract: {err}");
-            ctx.report_failed_reply(spec, model, reply.step, &reason, &reply.text);
-            Ok(None)
-        }
+/// Hand-written paths in `files_to_review` not yet present in `covered`.
+pub(crate) fn unreviewed_from(
+    files_to_review: &[String],
+    covered: &BTreeSet<String>,
+) -> Vec<String> {
+    files_to_review
+        .iter()
+        .filter(|p| !covered.contains(*p))
+        .cloned()
+        .collect()
+}
+
+/// Batches for the initial pass of a batched verifier; when resuming after a mid-pass fault
+/// (`resuming == true`), skips files already covered without spending a follow-up round.
+pub(crate) fn initial_batches(
+    packet: &ReviewPacket,
+    files_to_review: &[String],
+    covered: &BTreeSet<String>,
+    resuming: bool,
+    max_batch_bytes: usize,
+) -> Vec<DiffBatch> {
+    if !resuming {
+        return packet.batches(max_batch_bytes);
+    }
+    let remaining = unreviewed_from(files_to_review, covered);
+    if remaining.is_empty() {
+        Vec::new()
+    } else {
+        packet.batches_for_paths(&remaining, max_batch_bytes)
+    }
+}
+
+/// Records `covered` and `round` onto a `DispatchVerifier` step so a fault resumes from here.
+pub(crate) fn set_verifier_followup(
+    step: &mut SchedulerAction,
+    covered: &BTreeSet<String>,
+    round: usize,
+) {
+    if let SchedulerAction::DispatchVerifier { followup: slot, .. } = step {
+        *slot = Some(DiffReviewFollowup {
+            covered_files: covered.iter().cloned().collect(),
+            followup_round: u32::try_from(round).unwrap_or(u32::MAX),
+        });
     }
 }
 
@@ -412,22 +421,4 @@ pub(crate) async fn record_turn_coverage(
         ctx.store.set_turn_review_coverage(id, coverage).await?;
     }
     Ok(())
-}
-
-/// Execution duration (after acquiring a concurrency slot) recorded on step `turn-<id>`.
-pub(crate) async fn recorded_turn_duration(ctx: &RunCtx, step: &str) -> Duration {
-    let Some(id) = step
-        .strip_prefix("turn-")
-        .and_then(|n| n.parse::<i64>().ok())
-    else {
-        return Duration::ZERO;
-    };
-    ctx.store
-        .get_turn_usage(id)
-        .await
-        .ok()
-        .flatten()
-        .map_or(Duration::ZERO, |row| {
-            Duration::from_millis(row.usage.duration_ms)
-        })
 }

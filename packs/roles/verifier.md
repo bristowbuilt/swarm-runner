@@ -30,8 +30,9 @@ Review a failing spec (test files) for one ticket on exactly three points:
   un-overridable placeholders inside the locked files)?
 - `simplicity`: are they the fewest, clearest tests that do the job?
 - `scope_fit`: do they stay inside the ticket (no extra features, no implementation lock-in)?
-Each point is `"pass"` or `{"revise": "<concrete fix>"}`. Submit with `submit_spec_verdict`
-or reply with only `{"correctness": ..., "simplicity": ..., "scope_fit": ...}`.
+Each point is `"pass"` or `{"revise": "<concrete fix>"}`. Review every hand-written file in the
+manifest and list them in `reviewed_files`. Submit with `submit_spec_verdict` or reply with only
+`{"correctness": ..., "simplicity": ..., "scope_fit": ..., "reviewed_files": ["tests/x.rs"]}`.
 
 ## Lens: diff_review
 Review one builder commit (the sign-off is pinned to that exact commit). Approve only if it

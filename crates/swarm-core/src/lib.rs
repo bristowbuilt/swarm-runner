@@ -5,6 +5,7 @@
 //! or async runtime dependencies.
 
 pub mod baseline;
+mod baseline_parse;
 pub mod config;
 mod config_env;
 mod config_validate;

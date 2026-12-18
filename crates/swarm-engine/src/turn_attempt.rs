@@ -2,11 +2,10 @@
 //! the report of a turn that ended without a reply. The scheduler decides what a failed turn
 //! means (`SchedulerEvent::TurnFailed`).
 
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::fmt::Write as _;
 use std::time::Duration;
 
-use swarm_core::ids::{MemberName, RunId};
+use serde::de::DeserializeOwned;
 use swarm_core::ports::{Fault, TurnOutcome, TurnStatus, tail};
 use swarm_core::scheduler::SchedulerEvent;
 use swarm_core::types::{MemberRecord, MemberState, UsageMetrics, VerifierLens};
@@ -17,43 +16,22 @@ use tokio::sync::oneshot;
 use crate::context::{Msg, RunCtx};
 use crate::error::EngineError;
 use crate::model_router::ModelChoice;
+use crate::prompts::parse_reply;
 use crate::supervisor::TurnSpec;
 use crate::time::{now_utc, short_uuid};
+
+/// Parsed reply of a turn together with its step record id and total execution time spent.
+#[derive(Debug, Clone)]
+pub(crate) struct ParsedTurn<T> {
+    pub value: T,
+    pub step: String,
+    pub spent: Duration,
+}
 
 /// Bytes of a turn's final text kept in its record (the tail: the report ends there).
 const TURN_TEXT_BYTES: usize = 32 * 1024;
 /// Bytes of a failed turn's text or error quoted in its report.
 const REPORT_TEXT_BYTES: usize = 4 * 1024;
-
-type BudgetKey = (RunId, MemberName);
-static TURN_TIMEOUT_CAPS: LazyLock<Mutex<HashMap<BudgetKey, Duration>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// Scoped cap on the per-turn timeout of `(run_id, member)` so multi-turn follow-ups stay
-/// within the reviewer's original time limit without altering `TurnSpec`.
-pub(crate) struct TurnTimeoutCap {
-    key: BudgetKey,
-}
-
-impl TurnTimeoutCap {
-    pub(crate) fn new(run_id: RunId, member: MemberName, cap: Duration) -> Self {
-        let key = (run_id, member);
-        TURN_TIMEOUT_CAPS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(key.clone(), cap);
-        Self { key }
-    }
-}
-
-impl Drop for TurnTimeoutCap {
-    fn drop(&mut self) {
-        TURN_TIMEOUT_CAPS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&self.key);
-    }
-}
 
 impl RunCtx {
     /// Configured time limit for `lens`.
@@ -66,14 +44,16 @@ impl RunCtx {
         }
     }
 
-    /// One driver call with the member's MCP config, the role's time limit and the
-    /// inactivity watchdog. The backstop timer runs inside `LiveDriverExecutor::run` after the
-    /// concurrency slot is acquired, so a queued turn never times out before it starts.
+    /// One driver call with the member's MCP config, the role's time limit (optionally
+    /// capped by `timeout_cap`) and the inactivity watchdog. The backstop timer runs inside
+    /// `LiveDriverExecutor::run` after the concurrency slot is acquired, so a queued turn
+    /// never times out before it starts.
     pub(crate) async fn attempt(
         &self,
         spec: &TurnSpec,
         record: &mut MemberRecord,
         choice: &ModelChoice,
+        timeout_cap: Option<Duration>,
     ) -> Result<TurnOutcome, DriverError> {
         let request = match self.prepare(spec, record, choice).await {
             Ok(r) => r,
@@ -81,18 +61,99 @@ impl RunCtx {
         };
         self.mcp.begin_turn(&spec.member);
         let mut timeout = self.turn_timeout_for(spec.lens);
-        if let Some(cap) = TURN_TIMEOUT_CAPS
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&(self.run_id.clone(), spec.member.clone()))
-            .copied()
-        {
+        if let Some(cap) = timeout_cap {
             timeout = timeout.min(cap);
         }
         self.shared
             .driver
             .execute_turn(&request, timeout, self.cancel.subscribe())
             .await
+    }
+
+    /// Reports a `TimedOut` environment fault for `spec` when a multi-attempt or multi-batch
+    /// time budget expires before the next attempt/batch can start.
+    pub(crate) async fn report_turn_timeout(
+        &self,
+        spec: &TurnSpec,
+        step: String,
+        reason: &str,
+    ) -> Result<(), EngineError> {
+        let record = self.store.get_member(&spec.member).await?;
+        let model = record.map_or_else(String::new, |r| {
+            format!("{}/{}", r.record.provider, r.record.model)
+        });
+        self.send_turn_failed(spec, model, step, TurnStatus::TimedOut, reason.to_owned());
+        Ok(())
+    }
+
+    /// [`Self::run_turn`] and parse its reply as `T`, returning the parsed value, step id, and
+    /// total time spent across all attempts (including one corrective retry on parse error,
+    /// which decrements `spec.timeout_cap`). A second unusable reply is reported as a failed turn.
+    pub(crate) async fn run_turn_parsed_reply<T: DeserializeOwned>(
+        &self,
+        spec: &TurnSpec,
+    ) -> Result<Option<ParsedTurn<T>>, EngineError> {
+        let Some(reply) = self.run_turn(spec).await? else {
+            return Ok(None);
+        };
+        let mut total_spent = reply.spent;
+        let err = match parse_reply(reply.submission.as_ref(), &reply.text) {
+            Ok(value) => {
+                return Ok(Some(ParsedTurn {
+                    value,
+                    step: reply.step,
+                    spent: total_spent,
+                }));
+            }
+            Err(err) => err,
+        };
+        let mut retry = spec.clone();
+        if let Some(cap) = retry.timeout_cap {
+            let remaining = cap.saturating_sub(total_spent);
+            if remaining.is_zero() {
+                self.report_turn_timeout(
+                    spec,
+                    reply.step,
+                    "turn reached its time limit before corrective retry",
+                )
+                .await?;
+                return Ok(None);
+            }
+            retry.timeout_cap = Some(remaining);
+        }
+        let _ = write!(
+            retry.brief,
+            "\n\n## Your previous reply was rejected\n{err}\nAnswer again, exactly as the reply \
+             contract below says.\n"
+        );
+        let Some(reply) = self.run_turn(&retry).await? else {
+            return Ok(None);
+        };
+        total_spent = total_spent.saturating_add(reply.spent);
+        match parse_reply(reply.submission.as_ref(), &reply.text) {
+            Ok(value) => Ok(Some(ParsedTurn {
+                value,
+                step: reply.step,
+                spent: total_spent,
+            })),
+            Err(err) => {
+                let record = self.store.get_member(&spec.member).await?;
+                let model = record.map_or_else(String::new, |r| {
+                    format!("{}/{}", r.record.provider, r.record.model)
+                });
+                let reason = format!("the reply did not follow the reply contract: {err}");
+                self.report_failed_reply(spec, model, reply.step, &reason, &reply.text);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Convenience wrapper over [`Self::run_turn_parsed_reply`] returning only the parsed value.
+    pub(crate) async fn run_turn_parsed<T: DeserializeOwned>(
+        &self,
+        spec: &TurnSpec,
+    ) -> Result<Option<T>, EngineError> {
+        Ok(self.run_turn_parsed_reply(spec).await?.map(|p| p.value))
     }
 
     /// Hands a turn that ended without a reply (retries spent) to the scheduler, quoting the

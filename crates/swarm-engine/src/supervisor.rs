@@ -13,14 +13,14 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 use swarm_core::ids::{MemberName, TicketId};
-use swarm_core::ports::{DomainEvent, TurnRequest, TurnStatus};
+use swarm_core::ports::{DomainEvent, TurnOutcome, TurnRequest, TurnStatus};
 use swarm_core::scheduler::{RunState, SchedulerAction, SchedulerEvent};
 use swarm_core::types::{
-    MemberRecord, MemberState, ModelFamily, RoleId, SandboxPolicy, VerifierLens,
+    MemberRecord, MemberState, ModelFamily, RoleId, SandboxPolicy, UsageMetrics, VerifierLens,
     classify_model_family,
 };
 use swarm_drivers::mcp::MCP_CONFIG_ENV;
@@ -30,7 +30,7 @@ use swarm_store::MemberSessionRow;
 use crate::context::RunCtx;
 use crate::error::EngineError;
 use crate::model_router::{ModelChoice, RouteRequest, choice_for_reassignment, route};
-use crate::prompts::{PromptInput, compose_prompt, parse_reply};
+use crate::prompts::{PromptInput, compose_prompt};
 use crate::time::short_uuid;
 use crate::turn_attempt::minutes;
 
@@ -50,6 +50,9 @@ pub(crate) struct TurnSpec {
     pub contract: String,
     pub avoid_family: Option<ModelFamily>,
     pub want_family: Option<ModelFamily>,
+    /// Optional total time cap across all attempts of this turn (e.g. a blind judge's shared
+    /// remaining budget across batches and follow-ups).
+    pub timeout_cap: Option<Duration>,
     /// The scheduler action this turn belongs to, with the inputs that run exactly this turn
     /// again: an environment-fault card re-runs it on approval.
     pub step: SchedulerAction,
@@ -74,6 +77,7 @@ impl TurnSpec {
             contract: String::new(),
             avoid_family: None,
             want_family: None,
+            timeout_cap: None,
         }
     }
 
@@ -90,6 +94,8 @@ pub(crate) struct TurnReply {
     pub submission: Option<Value>,
     /// The turn's step record id (`turn-<n>`).
     pub step: String,
+    /// Total execution time spent across all attempts/retries of this turn.
+    pub spent: Duration,
 }
 
 impl RunCtx {
@@ -100,8 +106,8 @@ impl RunCtx {
         let _serialized = member_lock.lock().await;
         let mut excluded: Vec<ModelChoice> = Vec::new();
         let mut attempts: u8 = 0;
-        let mut choice: Option<ModelChoice> = None;
-        let mut record: Option<MemberRecord> = None;
+        let mut spent = Duration::ZERO;
+        let mut active: Option<(ModelChoice, MemberRecord)> = None;
         loop {
             if !self.wait_while_paused().await {
                 return Ok(None);
@@ -111,27 +117,27 @@ impl RunCtx {
                 return Ok(None);
             }
             // Re-route after any pause lift so a reassignment made while paused applies at once.
-            let next_choice = self.route_turn(spec, &excluded)?;
-            let changed = choice.as_ref().is_none_or(|c| c != &next_choice);
-            if changed {
-                let next_record = self.member_record(spec, &next_choice).await?;
-                choice = Some(next_choice);
-                record = Some(next_record);
+            let (cur_choice, cur_record) = self
+                .sync_routed_member(spec, &excluded, &mut active)
+                .await?;
+            if self.budget_exhausted(spec, "", spent).await? {
+                return Ok(None);
             }
-            let (Some(cur_choice), Some(cur_record)) = (&mut choice, &mut record) else {
-                unreachable!("choice and record are initialized together");
-            };
-            let mut result = self.attempt(spec, cur_record, cur_choice).await;
+            let attempt_cap = spec.timeout_cap.map(|cap| cap.saturating_sub(spent));
+            let attempt_start = Instant::now();
+            let mut result = self
+                .attempt(spec, cur_record, cur_choice, attempt_cap)
+                .await;
             let mcp_submission = self.mcp.end_turn(&spec.member);
-            // The hub accepted the agent's submission: the turn did its work, whatever its
-            // closing prose looks like.
-            if mcp_submission.is_some()
-                && let Ok(outcome) = &mut result
-                && outcome.status == TurnStatus::QuotaExhausted
-            {
-                outcome.status = TurnStatus::Completed;
+            if mcp_submission.is_some() {
+                rescue_accepted_submission(&mut result, *self.cancel.borrow());
             }
             let usage = result.as_ref().map(|o| o.usage.clone()).unwrap_or_default();
+            let attempt_spent = match &result {
+                Ok(o) => Duration::from_millis(o.usage.duration_ms),
+                Err(_) => attempt_start.elapsed(),
+            };
+            spent = spent.saturating_add(attempt_spent);
             let Some(step) = self.account(spec, cur_record, &result, usage).await? else {
                 return Ok(None);
             };
@@ -147,6 +153,7 @@ impl RunCtx {
                     text,
                     submission: mcp_submission,
                     step,
+                    spent,
                 }));
             };
             let decision = match self.shared.opts.recovery.decide(class, attempts) {
@@ -157,20 +164,24 @@ impl RunCtx {
             };
             match decision {
                 RecoveryDecision::Retry { delay } => {
+                    if self
+                        .budget_exhausted(spec, &step, spent.saturating_add(delay))
+                        .await?
+                    {
+                        return Ok(None);
+                    }
                     attempts = attempts.saturating_add(1);
                     tokio::time::sleep(delay).await;
+                    spent = spent.saturating_add(delay);
                 }
                 RecoveryDecision::FailOver => {
+                    if self.budget_exhausted(spec, &step, spent).await? {
+                        return Ok(None);
+                    }
                     excluded.push(cur_choice.clone());
-                    let next = match self.route_turn(spec, &excluded) {
-                        Ok(next) => next,
-                        // No spare model left: the same environment fault as without
-                        // failover, on the step's card.
-                        Err(err) => {
-                            tracing::info!(member = %spec.member, %err, "no model to fail over to");
-                            self.report_turn_failure(spec, cur_record, step, &result);
-                            return Ok(None);
-                        }
+                    let Ok(next) = self.route_turn(spec, &excluded) else {
+                        self.report_turn_failure(spec, cur_record, step, &result);
+                        return Ok(None);
                     };
                     cur_record.provider.clone_from(&next.provider);
                     cur_record.model.clone_from(&next.model);
@@ -185,6 +196,37 @@ impl RunCtx {
                 RecoveryDecision::Abort => return Ok(None),
             }
         }
+    }
+
+    async fn sync_routed_member<'a>(
+        &self,
+        spec: &TurnSpec,
+        excluded: &[ModelChoice],
+        slot: &'a mut Option<(ModelChoice, MemberRecord)>,
+    ) -> Result<&'a mut (ModelChoice, MemberRecord), EngineError> {
+        let next_choice = self.route_turn(spec, excluded)?;
+        if slot.as_ref().is_none_or(|(c, _)| c != &next_choice) {
+            let next_record = self.member_record(spec, &next_choice).await?;
+            *slot = Some((next_choice, next_record));
+        }
+        match slot {
+            Some(active) => Ok(active),
+            None => unreachable!("slot initialized above"),
+        }
+    }
+
+    async fn budget_exhausted(
+        &self,
+        spec: &TurnSpec,
+        step: &str,
+        projected: Duration,
+    ) -> Result<bool, EngineError> {
+        if spec.timeout_cap.is_some_and(|cap| projected >= cap) {
+            self.report_turn_timeout(spec, step.to_owned(), "turn reached its time limit")
+                .await?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     fn is_expected_judge(&self, judge: &MemberName) -> bool {
@@ -389,44 +431,6 @@ impl RunCtx {
         })
     }
 
-    /// [`Self::run_turn`] and parse its reply as `T`; a reply that does not parse gets one
-    /// corrective turn that quotes the problem. A second unusable reply did not do the step
-    /// (often a provider notice the driver did not recognise): it goes to the scheduler as a
-    /// failed turn, so the step's card quotes the reply and approving re-runs the step.
-    pub(crate) async fn run_turn_parsed<T: DeserializeOwned>(
-        &self,
-        spec: &TurnSpec,
-    ) -> Result<Option<T>, EngineError> {
-        let Some(reply) = self.run_turn(spec).await? else {
-            return Ok(None);
-        };
-        let err = match parse_reply(reply.submission.as_ref(), &reply.text) {
-            Ok(parsed) => return Ok(Some(parsed)),
-            Err(err) => err,
-        };
-        let mut retry = spec.clone();
-        let _ = write!(
-            retry.brief,
-            "\n\n## Your previous reply was rejected\n{err}\nAnswer again, exactly as the reply \
-             contract below says.\n"
-        );
-        let Some(reply) = self.run_turn(&retry).await? else {
-            return Ok(None);
-        };
-        match parse_reply(reply.submission.as_ref(), &reply.text) {
-            Ok(parsed) => Ok(Some(parsed)),
-            Err(err) => {
-                let record = self.store.get_member(&spec.member).await?;
-                let model = record.map_or_else(String::new, |r| {
-                    format!("{}/{}", r.record.provider, r.record.model)
-                });
-                let reason = format!("the reply did not follow the reply contract: {err}");
-                self.report_failed_reply(spec, model, reply.step, &reason, &reply.text);
-                Ok(None)
-            }
-        }
-    }
-
     /// Waits while the run is paused (a turn never starts during a pause); `false` once the
     /// run has ended.
     async fn wait_while_paused(&self) -> bool {
@@ -447,6 +451,29 @@ impl RunCtx {
             .get_member(member)
             .await?
             .map(|r| classify_model_family(&r.record.provider, &r.record.model)))
+    }
+}
+
+/// The hub already accepted the agent's MCP submission: that submission is the turn's result
+/// for every non-cancelled ending, keeping its step record and review coverage.
+fn rescue_accepted_submission(
+    result: &mut Result<TurnOutcome, swarm_drivers::DriverError>,
+    cancelled: bool,
+) {
+    match result {
+        Ok(outcome) if outcome.status != TurnStatus::Cancelled => {
+            outcome.status = TurnStatus::Completed;
+        }
+        Err(err) if !cancelled => {
+            *result = Ok(TurnOutcome {
+                session_id: None,
+                final_text: String::new(),
+                status: TurnStatus::Completed,
+                usage: UsageMetrics::default(),
+                error: Some(err.to_string()),
+            });
+        }
+        _ => {}
     }
 }
 

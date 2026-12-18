@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::baseline::FailureSignature;
 use crate::controls::ModelReassignment;
 use crate::council::{AuditVerdict, CouncilPlan, JudgeFindingInput, ReviewCoverage};
 use crate::gates::{DecisionStatus, ProofKind, ProofRecord};
@@ -57,6 +58,8 @@ pub struct FinalCheckResult {
     pub duration_ms: u64,
     #[serde(default)]
     pub env_keys: Vec<String>,
+    #[serde(default)]
+    pub failure_signature: Option<FailureSignature>,
     pub timestamp_utc: String,
 }
 
@@ -80,6 +83,8 @@ pub enum SchedulerEvent {
         duration_ms: u64,
         #[serde(default)]
         env_keys: Vec<String>,
+        #[serde(default)]
+        failure_signature: Option<FailureSignature>,
         timestamp_utc: String,
     },
     PlanSubmitted {

@@ -111,6 +111,7 @@ fn planning_and_checks_tables_merge_and_validate_cleanly() -> R {
         "[checks]\nfast = [[]]\n",
         "[checks]\nfull = [[\"   \", \"test\"]]\n",
         "[budget]\nmax_council_fix_rounds = 2\n",
+        "[review]\ngenerated_patterns = [\"**\"]\n",
     ] {
         let layer: ConfigLayer = toml::from_str(bad)?;
         assert!(
@@ -121,6 +122,12 @@ fn planning_and_checks_tables_merge_and_validate_cleanly() -> R {
             "repo {bad:?} must be rejected"
         );
     }
+    let owner_gen: ConfigLayer = toml::from_str("[review]\ngenerated_patterns = [\"gen/**\"]\n")?;
+    let merged_gen = merge_config_layers(&base, &owner_gen, &ConfigLayer::default())?;
+    assert_eq!(
+        merged_gen.review.generated_patterns,
+        vec!["gen/**".to_owned()]
+    );
     Ok(())
 }
 

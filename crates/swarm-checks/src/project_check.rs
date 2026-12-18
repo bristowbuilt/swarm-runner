@@ -100,6 +100,7 @@ impl CheckContext {
             duration_ms,
             env_keys,
             artifact_commit: None,
+            failure_signature: None,
         }
     }
 }

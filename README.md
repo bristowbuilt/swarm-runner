@@ -50,9 +50,10 @@ verification. It is alpha: the command line and Hub API may still change.
   2 when `2` are healthy, or 1 fresh blind judge recorded as degraded when only `1` family is
   healthy) review a `.git`-free export of the finished tree against the goal, ticket
   `acceptance_scenarios`, passing check summaries, and unclipped per-file diffs in batches
-  (generated/vendored files are named in the manifest, not pasted). Every diff-reading reviewer
-  reports `reviewed_files`; missing files receive bounded follow-up turns, and an incomplete
-  council escalates to you rather than passing.
+  (generated/vendored files are named in the manifest, not pasted). Whole-diff reviewers
+  (`blind_judge`, `diff_review`, `spec_review`) report `reviewed_files`; missing files receive
+  bounded follow-up turns, and an incomplete review never passes (`trace_audit` checks only the
+  cited blocking findings and fails safe to `confirmed` if any finding is omitted).
 - **Stage-2 forensic trace audit.** Every P0/P1 finding goes to an independent `trace_audit`
   verifier, which marks it `confirmed`, `false_positive` or `out_of_scope` (pre-existing on the
   baseline). Confirmed findings trigger up to 3 bounded council fix rounds
@@ -214,7 +215,7 @@ model = "claude-sonnet-4-5"
 | `[sandbox]` | `mode` for agent turns (default `"enforced"`) and `verify` for mechanical checks (default `"off"`). `extra_writable_caches` is owner-only (`~/.swarm-runner/config.toml`). |
 | `[budget]` | `max_cost_usd`, `max_turns_per_worker`, `max_concurrent_agent_turns`, `max_concurrent_build_jobs`, plus owner-only `max_council_fix_rounds` (`<= 10`; defaults to `3` at `standard`/`formal`) and owner-only turn limits in minutes: `turn_timeout_minutes` (default 45, starts after the concurrency limiter grants a slot), `judge_turn_timeout_minutes` (default 15) and `turn_inactivity_minutes` (default 15, `0` turns it off). Agent output, Hub MCP calls, and in-flight tool calls all count as activity. A turn the machine or provider broke does not count against `max_turns_per_worker`. |
 | `[env]` | Owner-only (`~/.swarm-runner/config.toml`). Every sandboxed process starts with `env_clear()` plus a narrow base allowlist and explicit `PATH`; `[env].path` prepends extra directories and `[env].passthrough` forwards named host variables into checks and agent turns. Check step records store variable names (`env_keys`), never values. |
-| `[review]` | `generated_patterns` (glob list, unioned with built-in lockfile/snapshot/codegen patterns) marking generated or vendored files that appear in the review manifest without line-by-line diff pasting or `reviewed_files` enforcement. |
+| `[review]` | Owner-only (`~/.swarm-runner/config.toml`). `generated_patterns` (glob list, unioned with built-in lockfile/snapshot/codegen patterns and base-commit `.gitattributes` `linguist-generated`) marking generated or vendored files that appear in the review manifest without line-by-line diff pasting or `reviewed_files` enforcement. Config files that govern the run (`.swarm.toml`, `.gitattributes`, `.swarm/**`) are always hand-written. |
 | `[ratchet]` | `exclude_dirs` (unioned across layers) and `max_file_lines` (default `500`). |
 | `[models]` | `default` and `roles.<coordinator\|spec_author\|builder\|verifier>` (`driver`, `provider`, `model`; custom `command` argv is owner-only). `auto_failover = true` (owner-only, default off) lets a member move to another configured model when its model hits quota or cannot start; off, the run pauses on a card. |
 
@@ -230,7 +231,8 @@ executed in the worktree are audited by the Blind Council.
 - **The repo config can only tighten.** `.swarm.toml` ships with the code under review, so
   it is untrusted. It cannot set `sandbox.mode = "off"`, weaken an owner's
   `sandbox.verify = "enforced"` to `"off"`, add `sandbox.extra_writable_caches`, set `[env]`
-  (`env.path` or `env.passthrough`), set `budget.max_council_fix_rounds` or a turn time limit,
+  (`env.path` or `env.passthrough`), set `review.generated_patterns`, set
+  `budget.max_council_fix_rounds` or a turn time limit,
   set `models.*.command` argv or `models.auto_failover`, lower `project.rigour`, or
   raise any budget or ratchet cap above defaults + `~/.swarm-runner/config.toml`. Unknown
   fields are rejected (`deny_unknown_fields`).

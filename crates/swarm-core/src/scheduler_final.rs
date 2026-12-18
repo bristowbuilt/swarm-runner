@@ -70,9 +70,18 @@ fn record_final_check(
     let mut summary = payload.summary.clone();
     let mut baseline_note: Option<String> = None;
     if status == CheckStatus::Failed && snapshot.baseline.is_proceeded() {
-        let sig =
-            extract_failure_signature(&payload.kind, &payload.summary, payload.output.as_deref());
-        match compare_failure_to_baseline(snapshot.known_baseline_failures(), &sig) {
+        let computed;
+        let sig = if let Some(sig) = payload.failure_signature.as_ref() {
+            sig
+        } else {
+            computed = extract_failure_signature(
+                &payload.kind,
+                &payload.summary,
+                payload.output.as_deref(),
+            );
+            &computed
+        };
+        match compare_failure_to_baseline(snapshot.known_baseline_failures(), sig) {
             BaselineMatch::Inherited { detail } => {
                 inherited_from_baseline = true;
                 summary = format!("{summary} [{detail}]");

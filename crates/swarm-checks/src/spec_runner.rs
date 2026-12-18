@@ -138,6 +138,7 @@ pub(crate) fn integrity_failure(
         duration_ms: 0,
         env_keys: Vec::new(),
         artifact_commit: None,
+        failure_signature: None,
     }
 }
 
@@ -183,6 +184,7 @@ pub(crate) async fn run_spec_command(
         duration_ms: res.duration_ms,
         env_keys: swarm_sandbox::env_var_names(env),
         artifact_commit: None,
+        failure_signature: None,
     })
 }
 

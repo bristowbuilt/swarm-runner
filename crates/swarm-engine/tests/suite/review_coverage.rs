@@ -40,7 +40,7 @@ fn batch_diff_files(prompt: &str) -> Vec<String> {
 }
 
 /// Drill 1: >200 KB change with large generated files (`.sqlx/`, `Cargo.lock`, `.gitattributes`
-/// `linguist-generated`, and `.swarm.toml` `[review].generated_patterns`) sorting before real
+/// `linguist-generated`, and owner `~/.swarm-runner/config.toml` `[review].generated_patterns`) sorting before real
 /// code. Generated files are listed not pasted, hand-written files come first and are delivered
 /// completely, blinding holds, and coverage is recorded on step records and the council round.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -91,12 +91,13 @@ async fn large_change_with_generated_files_first_delivers_all_code_and_records_c
         ".gitattributes",
         "gen/attr.txt linguist-generated\n",
     )?;
-    write(
-        &h.repo,
-        ".swarm.toml",
-        "[project]\njigs = [\"sh\"]\n\n[review]\ngenerated_patterns = [\"custom_gen/**\"]\n",
+    commit_all(&h.repo, "add gitattributes")?;
+    let owner_cfg = h.home.join("owner-config.toml");
+    let existing = std::fs::read_to_string(&owner_cfg)?;
+    std::fs::write(
+        &owner_cfg,
+        format!("{existing}\n[review]\ngenerated_patterns = [\"custom_gen/**\"]\n"),
     )?;
-    commit_all(&h.repo, "add gitattributes and review generated_patterns")?;
 
     let run = h
         .engine

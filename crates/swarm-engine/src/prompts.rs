@@ -176,12 +176,14 @@ pub(crate) struct BuildReply {
     pub summary: String,
 }
 
-/// `submit_spec_verdict`: `"pass"` or `{"revise": "..."}` per axis.
+/// `submit_spec_verdict`: `"pass"` or `{"revise": "..."}` per axis, plus `reviewed_files`.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct SpecVerdictReply {
     pub correctness: CriterionVerdict,
     pub simplicity: CriterionVerdict,
     pub scope_fit: CriterionVerdict,
+    #[serde(default)]
+    pub reviewed_files: Vec<String>,
 }
 
 /// `submit_diff_signoff`.

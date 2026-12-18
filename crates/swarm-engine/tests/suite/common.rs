@@ -439,9 +439,13 @@ pub(crate) fn respond(req: &TurnRequest, script: &Script) -> Result<TurnOutcome,
             }
             None => r#"{"verdict":"approve"}"#.to_owned(),
         },
-        (RoleId::Verifier, Some(VerifierLens::SpecReview)) => {
-            r#"{"correctness":"pass","simplicity":"pass","scope_fit":"pass"}"#.to_owned()
-        }
+        (RoleId::Verifier, Some(VerifierLens::SpecReview)) => serde_json::json!({
+            "correctness": "pass",
+            "simplicity": "pass",
+            "scope_fit": "pass",
+            "reviewed_files": manifest_review_files(&req.prompt),
+        })
+        .to_string(),
         (RoleId::Verifier, Some(VerifierLens::BlindJudge)) => {
             let findings = if script.p1_in_first_council && member == "judge-1-1" {
                 serde_json::json!([{"severity": "P1", "file_path": "src/fix.txt", "summary": "missing fix"}])

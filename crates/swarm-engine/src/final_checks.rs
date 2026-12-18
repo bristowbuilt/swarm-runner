@@ -67,6 +67,7 @@ pub(crate) async fn run_baseline(
         output: outcome.output_excerpt,
         duration_ms: outcome.duration_ms,
         env_keys: outcome.env_keys,
+        failure_signature: outcome.failure_signature,
         timestamp_utc: now_utc(),
     });
     Ok(())
@@ -213,6 +214,7 @@ fn combine_outcomes(check: &CheckContext, mut outcomes: Vec<CheckOutcome>) -> Ch
         duration_ms: 0,
         env_keys,
         artifact_commit: None,
+        failure_signature: None,
     };
     let (mut summaries, mut excerpts) = (Vec::new(), Vec::new());
     for o in outcomes {
@@ -238,6 +240,7 @@ fn into_result(outcome: CheckOutcome) -> Result<FinalCheckOutcome, EngineError> 
         output: outcome.output_excerpt,
         duration_ms: outcome.duration_ms,
         env_keys: outcome.env_keys,
+        failure_signature: outcome.failure_signature,
         timestamp_utc: now_utc(),
     })
 }

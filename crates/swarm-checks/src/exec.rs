@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use swarm_core::baseline::{CommandFailure, build_failure_signature, strip_structured_report};
 use swarm_core::gates::ProofKind;
 use swarm_core::ports::{CheckOutcome, CheckStatus, tail};
 use swarm_core::types::SandboxPolicy;
@@ -44,6 +45,7 @@ pub(crate) struct ExecResult {
     pub(crate) exit: Exit,
     pub(crate) output: String,
     pub(crate) duration_ms: u64,
+    pub(crate) truncated: bool,
 }
 
 /// Runs `program args...` in `cwd` with `env`, stdin null, killing its whole process tree at
@@ -57,18 +59,20 @@ pub(crate) async fn run_process(
     timeout: Duration,
 ) -> ExecResult {
     let start = Instant::now();
-    let (exit, output) = match spawn(program, args, cwd, env, sandbox) {
+    let (exit, output, truncated) = match spawn(program, args, cwd, env, sandbox) {
         Ok(child) => wait_with_output(child, timeout).await,
         Err(SandboxError::ExecutableNotFound(program)) => (
             Exit::NotFound(format!("`{program}` is not installed or not on PATH")),
             String::new(),
+            false,
         ),
-        Err(err) => (Exit::Error(err.to_string()), String::new()),
+        Err(err) => (Exit::Error(err.to_string()), String::new(), false),
     };
     ExecResult {
         exit,
         output,
         duration_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+        truncated,
     }
 }
 
@@ -109,7 +113,7 @@ fn spawn(
     })
 }
 
-async fn wait_with_output(mut exec: ExecChild, timeout: Duration) -> (Exit, String) {
+async fn wait_with_output(mut exec: ExecChild, timeout: Duration) -> (Exit, String, bool) {
     let child = &mut exec.child;
     let stdout = drain(child.child_mut().stdout.take());
     let stderr = drain(child.child_mut().stderr.take());
@@ -121,25 +125,26 @@ async fn wait_with_output(mut exec: ExecChild, timeout: Duration) -> (Exit, Stri
             Err(err) => Exit::Error(format!("timed out and could not be killed: {err}")),
         },
     };
-    let mut output = collect(stdout).await;
+    let (mut output, out_trunc) = collect(stdout).await;
     // Keep line-anchored summaries on stderr (e.g. `test result:`) on a line of their own.
     if !output.is_empty() && !output.ends_with('\n') {
         output.push('\n');
     }
-    output.push_str(&collect(stderr).await);
+    let (err_text, err_trunc) = collect(stderr).await;
+    output.push_str(&err_text);
     drop(exec);
-    (exit, output)
+    (exit, output, out_trunc || err_trunc)
 }
 
 /// Reads `pipe` to EOF keeping at most its first and last [`CAPTURE_HALF`] bytes.
-fn drain<R>(pipe: Option<R>) -> tokio::task::JoinHandle<Vec<u8>>
+fn drain<R>(pipe: Option<R>) -> tokio::task::JoinHandle<(Vec<u8>, bool)>
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
 {
     tokio::spawn(async move {
         let (mut head, mut tail, mut dropped) = (Vec::new(), VecDeque::<u8>::new(), 0usize);
         let Some(mut pipe) = pipe else {
-            return head;
+            return (head, false);
         };
         let mut chunk = vec![0u8; 64 * 1024];
         loop {
@@ -164,18 +169,18 @@ where
             head.extend_from_slice(format!("\n[... {dropped} bytes elided ...]\n").as_bytes());
         }
         head.extend(tail);
-        head
+        (head, dropped > 0)
     })
 }
 
-async fn collect(mut task: tokio::task::JoinHandle<Vec<u8>>) -> String {
-    if let Ok(Ok(bytes)) = tokio::time::timeout(PIPE_GRACE, &mut task).await {
-        String::from_utf8_lossy(&bytes).into_owned()
+async fn collect(mut task: tokio::task::JoinHandle<(Vec<u8>, bool)>) -> (String, bool) {
+    if let Ok(Ok((bytes, truncated))) = tokio::time::timeout(PIPE_GRACE, &mut task).await {
+        (String::from_utf8_lossy(&bytes).into_owned(), truncated)
     } else {
         // `ManagedChild::wait` already killed the group, so only a process that left it
         // (setsid) can still hold the pipe; its output is dropped.
         task.abort();
-        String::new()
+        (String::new(), true)
     }
 }
 
@@ -267,26 +272,44 @@ pub(crate) async fn run_scripts(
     let dir = ScratchDir::new("scripts")?;
     let mut status = CheckStatus::Passed;
     let (mut lines, mut parts, mut duration_ms) = (Vec::new(), Vec::new(), 0u64);
+    let mut raw_failures: Vec<(String, String, bool)> = Vec::new();
     for (idx, script) in scripts.iter().enumerate() {
         let path = dir.write(&format!("{idx}-script"), script.body, true)?;
         let res = run_script(&path, args, ctx, env).await;
         let one = script_status(&res.exit);
         duration_ms = duration_ms.saturating_add(res.duration_ms);
         lines.push(format!("{}: {}", script.label, describe(one, &res.exit)));
-        let shown = format!("== {} ==\n{}", script.label, res.output.trim());
+        if one != CheckStatus::Passed {
+            raw_failures.push((script.label.to_owned(), res.output.clone(), res.truncated));
+        }
+        let cleaned = strip_structured_report(&res.output);
+        let shown = format!("== {} ==\n{}", script.label, cleaned.trim());
         parts.push((one == CheckStatus::Passed, shown));
         status = status.worst(one);
     }
     let summary = lines.join("; ");
     let output = kept_output(&parts);
-    Ok(ctx.outcome_with_env(
+    let failure_signature = (status == CheckStatus::Failed).then(|| {
+        let refs: Vec<CommandFailure<'_>> = raw_failures
+            .iter()
+            .map(|(label, out, truncated)| CommandFailure {
+                label,
+                output: out,
+                truncated: *truncated,
+            })
+            .collect();
+        build_failure_signature(&kind, &refs)
+    });
+    let mut outcome = ctx.outcome_with_env(
         kind,
         status,
         summary,
         output,
         duration_ms,
         env_var_names(env),
-    ))
+    );
+    outcome.failure_signature = failure_signature;
+    Ok(outcome)
 }
 
 async fn run_script(

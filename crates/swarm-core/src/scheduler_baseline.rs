@@ -1,6 +1,8 @@
 //! Mandatory baseline check handling before any agent turn runs.
 
-use crate::baseline::{BaselineFailure, BaselineState, extract_failure_signature};
+use crate::baseline::{
+    BaselineFailure, BaselineState, FailureSignature, extract_failure_signature,
+};
 use crate::error::CoreError;
 use crate::gates::{ProofKind, ProofRecord};
 use crate::ids::{CommitSha, MemberName, TreeOid};
@@ -21,6 +23,7 @@ pub(crate) struct BaselineCheckPayload {
     pub output: Option<String>,
     pub duration_ms: u64,
     pub env_keys: Vec<String>,
+    pub failure_signature: Option<FailureSignature>,
     pub timestamp_utc: String,
 }
 
@@ -98,13 +101,16 @@ pub(crate) fn handle_baseline_checked(
         );
     }
     let step = format!("proof-{}", snapshot.proofs.len());
-    let failure = BaselineFailure {
-        step: step.clone(),
-        signature: extract_failure_signature(
+    let signature = payload.failure_signature.unwrap_or_else(|| {
+        extract_failure_signature(
             &ProofKind::FullCheck,
             &payload.summary,
             payload.output.as_deref(),
-        ),
+        )
+    });
+    let failure = BaselineFailure {
+        step: step.clone(),
+        signature,
         summary: payload.summary.clone(),
         output_excerpt: payload.output.clone(),
     };

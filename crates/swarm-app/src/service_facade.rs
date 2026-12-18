@@ -369,13 +369,6 @@ pub(crate) async fn pr_summary(
         }
         summary.inherited_baseline_failures.reverse();
     }
-    if summary.inherited_baseline_failures.is_empty() {
-        for failure in snap.known_baseline_failures() {
-            summary
-                .inherited_baseline_failures
-                .push(format!("{} (baseline)", failure.summary.trim()));
-        }
-    }
     Ok(summary)
 }
 

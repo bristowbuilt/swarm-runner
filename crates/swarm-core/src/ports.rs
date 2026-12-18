@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::baseline::FailureSignature;
 use crate::controls::{
     ModelReassignment, ModelReassignmentInput, ModelTarget, ReducedCouncilRecord,
 };
@@ -166,6 +167,10 @@ pub struct CheckOutcome {
     /// Commit a `ProjectCheck` produced by committing artifacts excluded from
     /// `code_tree_oid` (e.g. `.swarm/formal/**`); `None` when the check committed nothing.
     pub artifact_commit: Option<CommitSha>,
+    /// Structured failure fingerprint computed from the check's full unclipped output before
+    /// display excerpts are truncated.
+    #[serde(default)]
+    pub failure_signature: Option<FailureSignature>,
 }
 
 impl CheckOutcome {

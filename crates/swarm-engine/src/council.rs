@@ -22,12 +22,10 @@ use crate::prompts::{
     AuditItem, AuditReply, JudgeReply, SUBMIT_AUDIT_VERDICTS, SUBMIT_BLIND_FINDINGS, reply_contract,
 };
 use crate::review_input::{
-    MAX_REVIEW_BATCH_BYTES, ReviewPacket, record_turn_coverage, recorded_turn_duration,
-    run_parsed_with_step,
+    MAX_REVIEW_BATCH_BYTES, ReviewPacket, record_turn_coverage, unreviewed_from,
 };
 use crate::supervisor::TurnSpec;
 use crate::time::{scoped_name, short_uuid};
-use crate::turn_attempt::TurnTimeoutCap;
 
 /// Maximum bounded follow-up turns sent to a judge whose submission left hand-written files
 /// unreviewed (still bounded by the judge's configured time limit).
@@ -53,6 +51,7 @@ pub(crate) async fn start(
     let packet = Arc::new(
         ReviewPacket::build(
             ctx.repo_path(),
+            ctx.base_sha.as_str(),
             ctx.base_sha.as_str(),
             head.as_str(),
             &ctx.config.review.generated_patterns,
@@ -128,6 +127,7 @@ async fn judge_turn(
     let budget = ctx.turn_timeout_for(Some(VerifierLens::BlindJudge));
     let mut state = JudgeState {
         spent: Duration::ZERO,
+        last_step: String::new(),
         covered: followup
             .as_ref()
             .map(|f| f.covered_files.iter().cloned().collect())
@@ -139,61 +139,17 @@ async fn judge_turn(
         files: packet.review_paths(),
         generated: packet.generated_paths(),
     };
-    let mut followups = followup.as_ref().map_or(0usize, |f| {
-        usize::try_from(f.followup_round)
-            .unwrap_or(0)
-            .saturating_sub(1)
-    });
-
-    if followup.is_none() {
-        let batches = packet.batches(MAX_REVIEW_BATCH_BYTES);
-        for (idx, batch) in batches.iter().enumerate() {
-            let remaining = budget.saturating_sub(state.spent);
-            if idx > 0 && remaining.is_zero() {
-                break;
-            }
-            turn.brief =
-                compose_blind_judge_brief(ctx, packet, batch, idx + 1, batches.len(), None);
-            if !run_judge_batch(ctx, &turn, remaining, &mut state).await? {
-                return Ok(());
-            }
-        }
-    }
-
-    loop {
-        let missing = unreviewed_from(&state.files, &state.covered);
-        if missing.is_empty() || followups >= MAX_COVERAGE_FOLLOWUPS {
-            break;
-        }
-        if budget.saturating_sub(state.spent).is_zero() {
-            break;
-        }
-        followups += 1;
-        let follow_batches = packet.batches_for_paths(&missing, MAX_REVIEW_BATCH_BYTES);
-        for (idx, batch) in follow_batches.iter().enumerate() {
-            let remaining = budget.saturating_sub(state.spent);
-            if remaining.is_zero() {
-                break;
-            }
-            if let SchedulerAction::StartBlindCouncil { followup: slot, .. } = &mut turn.step {
-                *slot = Some(JudgeFollowup {
-                    covered_files: state.covered.iter().cloned().collect(),
-                    findings: state.findings.clone(),
-                    followup_round: u32::try_from(followups).unwrap_or(u32::MAX),
-                });
-            }
-            turn.brief = compose_blind_judge_brief(
-                ctx,
-                packet,
-                batch,
-                idx + 1,
-                follow_batches.len(),
-                Some(&missing),
-            );
-            if !run_judge_batch(ctx, &turn, remaining, &mut state).await? {
-                return Ok(());
-            }
-        }
+    if !run_judge_pass(
+        ctx,
+        &mut turn,
+        packet,
+        budget,
+        followup.as_ref(),
+        &mut state,
+    )
+    .await?
+    {
+        return Ok(());
     }
 
     let claimed: Vec<String> = state.covered.into_iter().collect();
@@ -209,44 +165,126 @@ async fn judge_turn(
     Ok(())
 }
 
+async fn run_judge_pass(
+    ctx: &RunCtx,
+    turn: &mut TurnSpec,
+    packet: &ReviewPacket,
+    budget: Duration,
+    followup: Option<&JudgeFollowup>,
+    state: &mut JudgeState,
+) -> Result<bool, EngineError> {
+    let mut followups = followup.map_or(0usize, |f| {
+        usize::try_from(f.followup_round)
+            .unwrap_or(0)
+            .saturating_sub(1)
+    });
+    if followup.is_none_or(|f| f.followup_round == 0) {
+        let batches = if followup.is_none() {
+            packet.batches(MAX_REVIEW_BATCH_BYTES)
+        } else {
+            let remaining_files = unreviewed_from(&state.files, &state.covered);
+            if remaining_files.is_empty() {
+                Vec::new()
+            } else {
+                packet.batches_for_paths(&remaining_files, MAX_REVIEW_BATCH_BYTES)
+            }
+        };
+        for (idx, batch) in batches.iter().enumerate() {
+            if idx > 0 || followup.is_some() {
+                set_judge_followup(&mut turn.step, state, 0);
+            }
+            let remaining = budget.saturating_sub(state.spent);
+            if idx > 0 && remaining.is_zero() {
+                ctx.report_turn_timeout(
+                    turn,
+                    state.last_step.clone(),
+                    "blind judge reached its time limit before finishing all review batches",
+                )
+                .await?;
+                return Ok(false);
+            }
+            turn.timeout_cap = Some(remaining);
+            turn.brief =
+                compose_blind_judge_brief(ctx, packet, batch, idx + 1, batches.len(), None);
+            if !run_judge_batch(ctx, turn, state).await? {
+                return Ok(false);
+            }
+        }
+    }
+
+    loop {
+        let missing = unreviewed_from(&state.files, &state.covered);
+        if missing.is_empty() || followups >= MAX_COVERAGE_FOLLOWUPS {
+            return Ok(true);
+        }
+        followups += 1;
+        let follow_batches = packet.batches_for_paths(&missing, MAX_REVIEW_BATCH_BYTES);
+        for (idx, batch) in follow_batches.iter().enumerate() {
+            set_judge_followup(&mut turn.step, state, followups);
+            let remaining = budget.saturating_sub(state.spent);
+            if remaining.is_zero() {
+                ctx.report_turn_timeout(
+                    turn,
+                    state.last_step.clone(),
+                    "blind judge reached its time limit before coverage follow-up",
+                )
+                .await?;
+                return Ok(false);
+            }
+            turn.timeout_cap = Some(remaining);
+            turn.brief = compose_blind_judge_brief(
+                ctx,
+                packet,
+                batch,
+                idx + 1,
+                follow_batches.len(),
+                Some(&missing),
+            );
+            if !run_judge_batch(ctx, turn, state).await? {
+                return Ok(false);
+            }
+        }
+    }
+}
+
 struct JudgeState {
     spent: Duration,
+    last_step: String,
     covered: BTreeSet<String>,
     findings: Vec<JudgeFindingInput>,
     files: Vec<String>,
     generated: Vec<String>,
 }
 
+fn set_judge_followup(step: &mut SchedulerAction, state: &JudgeState, round: usize) {
+    if let SchedulerAction::StartBlindCouncil { followup: slot, .. } = step {
+        *slot = Some(JudgeFollowup {
+            covered_files: state.covered.iter().cloned().collect(),
+            findings: state.findings.clone(),
+            followup_round: u32::try_from(round).unwrap_or(u32::MAX),
+        });
+    }
+}
+
 async fn run_judge_batch(
     ctx: &RunCtx,
     turn: &TurnSpec,
-    remaining: Duration,
     state: &mut JudgeState,
 ) -> Result<bool, EngineError> {
-    let _cap = TurnTimeoutCap::new(ctx.run_id.clone(), turn.member.clone(), remaining);
-    let Some((parsed, step_id)) = run_parsed_with_step::<JudgeReply>(ctx, turn).await? else {
+    let Some(parsed) = ctx.run_turn_parsed_reply::<JudgeReply>(turn).await? else {
         return Ok(false);
     };
     let cov = ReviewCoverage::from_submission(
         state.files.clone(),
         state.generated.clone(),
-        &parsed.reviewed_files,
+        &parsed.value.reviewed_files,
     );
-    record_turn_coverage(ctx, &step_id, &cov).await?;
-    state.spent = state
-        .spent
-        .saturating_add(recorded_turn_duration(ctx, &step_id).await);
+    record_turn_coverage(ctx, &parsed.step, &cov).await?;
+    state.last_step = parsed.step;
+    state.spent = state.spent.saturating_add(parsed.spent);
     state.covered.extend(cov.reviewed_files);
-    push_unique_findings(&mut state.findings, parsed.findings);
+    push_unique_findings(&mut state.findings, parsed.value.findings);
     Ok(true)
-}
-
-fn unreviewed_from(files_to_review: &[String], covered: &BTreeSet<String>) -> Vec<String> {
-    files_to_review
-        .iter()
-        .filter(|p| !covered.contains(*p))
-        .cloned()
-        .collect()
 }
 
 fn push_unique_findings(out: &mut Vec<JudgeFindingInput>, incoming: Vec<JudgeFindingInput>) {
@@ -290,6 +328,7 @@ pub(crate) async fn audit(
         .collect();
     let mut packet = ReviewPacket::build(
         ctx.repo_path(),
+        ctx.base_sha.as_str(),
         ctx.base_sha.as_str(),
         round.head_sha.as_str(),
         &ctx.config.review.generated_patterns,

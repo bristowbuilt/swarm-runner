@@ -83,6 +83,76 @@ else
 fi
 
 failed=""
+report=""
+report_nl="
+"
+
+append_report() {
+  if [ -n "$1" ]; then
+    report="${report}${1}${report_nl}"
+  fi
+}
+
+sanitize_out() {
+  printf '%s\n' "$1" | grep -Ev '^__SWARM_CHECK_REPORT_' || true
+}
+
+record_stage_details() {
+  stage="$1"
+  body="$2"
+  append_report "stage:${stage}"
+  parsed=$(printf '%s\n' "$body" | awk '
+    /^__SWARM_CHECK_REPORT_/ { next }
+    {
+      l = $0
+      sub(/^[[:space:]]+/, "", l)
+      sub(/[[:space:]]+$/, "", l)
+      if (l == "") next
+      if (!seen[l]++) {
+        if (n < 200) { print "detail:" l; n++ }
+        else trunc = 1
+      }
+    }
+    END { if (trunc) print "truncated:1" }
+  ')
+  append_report "$parsed"
+}
+
+record_swift_test() {
+  parsed=$(printf '%s\n' "$1" | awk '
+    /^__SWARM_CHECK_REPORT_/ { next }
+    /: error: / || /^error: / { has_compile = 1 }
+    /^Test Case \047/ && /\047 failed / {
+      line = $0
+      sub(/^Test Case \047/, "", line)
+      sub(/\047 failed .*$/, "", line)
+      if (line != "" && !seen_t[line]++) tests[++t_n] = line
+      next
+    }
+    {
+      l = $0
+      sub(/^[[:space:]]+/, "", l)
+      sub(/[[:space:]]+$/, "", l)
+      if (l != "" && !seen_d[l]++) {
+        if (d_n < 200) details[++d_n] = l
+        else d_trunc = 1
+      }
+    }
+    END {
+      if (has_compile == 0 && t_n > 0) {
+        print "stage:swift:test"
+        for (i = 1; i <= t_n; i++) print "test:" tests[i]
+      } else {
+        if (has_compile) print "stage:swift:test_compile"
+        else print "stage:swift:test_unparsed"
+        for (i = 1; i <= t_n; i++) print "test:" tests[i]
+        for (i = 1; i <= d_n; i++) print "detail:" details[i]
+        if (d_trunc) print "truncated:1"
+      }
+    }
+  ')
+  append_report "$parsed"
+}
 
 # Files under <dir> changed since --base: committed, uncommitted or untracked, deletions left
 # out; one path per line, relative to <dir>.
@@ -169,7 +239,8 @@ if command -v swiftlint >/dev/null 2>&1 && { [ -f "$dir/.swiftlint.yml" ] || [ -
     echo "+ swiftlint lint"
     if ! out=$(cd "$dir" && swiftlint lint "$@" 2>&1 </dev/null); then
       echo "swift jig: swiftlint lint failed in '$dir':"
-      printf '%s\n' "$out" | tail -n 40
+      sanitize_out "$out" | tail -n 40
+      record_stage_details "swift:swiftlint" "$out"
       failed=1
     fi
   fi
@@ -178,18 +249,21 @@ fi
 if [ "$mode" = "fast" ]; then
   if ! out=$(cd "$pkg_dir" && swift build --disable-sandbox --config-path "$pkg_dir/.build/swiftpm-config" --security-path "$pkg_dir/.build/swiftpm-security" 2>&1 </dev/null); then
     echo "swift jig: swift build failed in '$pkg_dir':"
-    printf '%s\n' "$out" | tail -n 40
+    sanitize_out "$out" | tail -n 40
+    record_stage_details "swift:build" "$out"
     failed=1
   fi
 else
   if ! out=$(cd "$pkg_dir" && swift test --disable-sandbox --config-path "$pkg_dir/.build/swiftpm-config" --security-path "$pkg_dir/.build/swiftpm-security" 2>&1 </dev/null); then
     echo "swift jig: swift test failed in '$pkg_dir':"
-    printf '%s\n' "$out" | tail -n 40
+    sanitize_out "$out" | tail -n 40
+    record_swift_test "$out"
     failed=1
   fi
 fi
 
 if [ -n "$failed" ]; then
+  printf '__SWARM_CHECK_REPORT_BEGIN__\n%s__SWARM_CHECK_REPORT_END__\n' "$report"
   exit 1
 fi
 exit 0

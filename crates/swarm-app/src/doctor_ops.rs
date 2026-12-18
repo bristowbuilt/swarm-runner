@@ -110,11 +110,13 @@ impl AppService {
             s if s.fault() == Some(Fault::Environment) => ("cannot_run", None),
             CheckStatus::Failed => (
                 "red_on_base",
-                Some(extract_failure_signature(
-                    &ProofKind::FullCheck,
-                    &outcome.summary,
-                    outcome.output_excerpt.as_deref(),
-                )),
+                Some(outcome.failure_signature.clone().unwrap_or_else(|| {
+                    extract_failure_signature(
+                        &ProofKind::FullCheck,
+                        &outcome.summary,
+                        outcome.output_excerpt.as_deref(),
+                    )
+                })),
             ),
             _ => ("cannot_run", None),
         };

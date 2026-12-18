@@ -142,7 +142,11 @@ async fn proceed_without_judge_records_reduced_council_and_informs_later_judges(
     assert_eq!(r1.dropped_judges[0].member.as_str(), "judge-1-2");
     assert!(r1.degraded_single_family);
 
-    // Round 2's judge brief must state the reduced council from round 1.
+    // Round 2 runs with the full 2-judge panel, so its brief must NOT falsely claim
+    // it is running short-handed based on round 1's drop.
+    let r2 = rounds.last().ok_or("missing round 2")?;
+    assert!(!r2.is_reduced());
+    assert_eq!(r2.expected_judges.len(), 2);
     let r2_judge = h
         .mock
         .requests()
@@ -150,11 +154,10 @@ async fn proceed_without_judge_records_reduced_council_and_informs_later_judges(
         .find(|r| r.member.as_str().starts_with("judge-2-"))
         .ok_or("missing round 2 judge")?;
     assert!(
-        r2_judge.prompt.contains("## Run facts")
-            && r2_judge
-                .prompt
-                .contains("this blind council is running with 1 of 2 configured judge(s)"),
-        "later judge brief must report reduced council:\n{}",
+        !r2_judge
+            .prompt
+            .contains("this blind council is running with 1 of 2 configured judge(s)"),
+        "full later round must not be told it is running short-handed:\n{}",
         r2_judge.prompt
     );
     assert!(

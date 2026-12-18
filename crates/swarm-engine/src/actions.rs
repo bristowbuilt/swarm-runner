@@ -132,8 +132,8 @@ pub(crate) async fn run_action(
             ticket_id,
             lens: swarm_core::types::VerifierLens::SpecReview,
             commit_sha,
-            ..
-        } => flow_spec::review(ctx, &ticket_id, &commit_sha).await,
+            followup,
+        } => flow_spec::review(ctx, &ticket_id, &commit_sha, followup).await,
         SchedulerAction::DispatchVerifier {
             ticket_id,
             commit_sha,
