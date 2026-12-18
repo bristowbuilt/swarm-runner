@@ -25,7 +25,7 @@ use crate::dto::{
     StartBabysitterRequest, SteerRequest, StepsResponse, UpdateRepoRequest,
 };
 use crate::error::AppError;
-use crate::http::is_loopback_authority;
+use crate::http::{AGENT_ACTOR_HEADER, is_loopback_authority};
 
 /// How long `connect` waits for `GET /health`.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -40,6 +40,7 @@ pub struct HubHttpClient {
     base: String,
     http: reqwest::Client,
     token: Option<String>,
+    agent: bool,
 }
 
 impl std::fmt::Debug for HubHttpClient {
@@ -73,6 +74,7 @@ impl HubHttpClient {
             base: base.to_owned(),
             http,
             token: None,
+            agent: false,
         })
     }
 
@@ -81,6 +83,14 @@ impl HubHttpClient {
     pub fn with_token(mut self, token: Option<String>) -> Self {
         self.token = token;
         self
+    }
+
+    /// The same client narrowed to agent authority (`X-Swarm-Actor: agent`) for `hub-mcp`.
+    #[must_use]
+    pub(crate) fn as_agent(&self) -> Self {
+        let mut copy = self.clone();
+        copy.agent = true;
+        copy
     }
 
     /// A client of `base_url` when a Hub answers there; `Ok(None)` when nothing does.
@@ -159,6 +169,9 @@ impl HubHttpClient {
         }
         if let Some(token) = &self.token {
             req = req.bearer_auth(token);
+        }
+        if self.agent {
+            req = req.header(AGENT_ACTOR_HEADER, "agent");
         }
         if let Some(body) = body {
             req = req.json(body);

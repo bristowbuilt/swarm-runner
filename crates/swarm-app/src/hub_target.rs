@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use swarm_core::baseline::is_baseline_proceed_choice;
 use swarm_core::controls::{EnvironmentFaultChoice, ModelReassignment};
-use swarm_core::gates::{DecisionKind, DecisionStatus};
+use swarm_core::gates::DecisionKind;
 use swarm_core::ids::{DecisionCardId, RepoId, RunId, TicketId};
 use swarm_git::{ApplyOutcome, GcReport};
 use swarm_github::PullRequestInfo;
@@ -93,27 +93,6 @@ const fn is_owner_only_card(kind: DecisionKind) -> bool {
 }
 
 impl HubMcpTarget {
-    /// Single centralized agent-authority check: refuses when `run_id` is waiting on an
-    /// owner-only decision card, naming the card and stating that the owner must approve.
-    async fn ensure_agent_not_blocked_by_owner_card(
-        &self,
-        run_id: &RunId,
-        action: &str,
-    ) -> Result<(), AppError> {
-        let cards = self.list_decisions(Some(run_id)).await?.decisions;
-        if let Some(pending) = cards
-            .iter()
-            .find(|d| d.card.status == DecisionStatus::Pending && is_owner_only_card(d.card.kind))
-        {
-            return Err(AppError::Conflict(format!(
-                "run '{run_id}' is waiting on owner decision card '{}' ({:?}): an agent cannot \
-                 {action}; the owner must approve it in the Hub UI or local CLI",
-                pending.card.id, pending.card.kind
-            )));
-        }
-        Ok(())
-    }
-
     /// [`Self::resolve_decision`] for an agent (`hub-mcp`): it may reject any card and
     /// approve a budget pause, but never approve a gate override, a council escalation or an
     /// environment fault, and never waive a check, override a family rule, or drop a judge.
@@ -174,35 +153,81 @@ impl HubMcpTarget {
         self.resolve_decision(run_id, card_id, req).await
     }
 
-    /// [`Self::rerun_step`] for an agent (`hub-mcp`): allowed when no owner-only card is open;
-    /// refused while waiting on an owner-only card so an agent can never bypass an owner pause.
+    /// [`Self::rerun_step`] for an agent (`hub-mcp`): authority and open-card rules are enforced
+    /// by the scheduler under actor `"agent"`.
     pub async fn rerun_step_as_agent(
         &self,
         run_id: &RunId,
         step_id: &str,
     ) -> Result<OkResponse, AppError> {
-        self.ensure_agent_not_blocked_by_owner_card(run_id, &format!("re-run step '{step_id}'"))
-            .await?;
-        self.rerun_step(run_id, step_id, Some("agent")).await
+        match self {
+            Self::Http(client) => client.as_agent().rerun_step(run_id, step_id, None).await,
+            Self::Local(service) => service.rerun_step(run_id, step_id, Some("agent")).await,
+        }
     }
 
-    /// [`Self::reassign_model`] for an agent (`hub-mcp`): allowed when no owner-only card is
-    /// open and never with `override_family_rule`.
+    /// [`Self::reassign_model`] for an agent (`hub-mcp`): authority, family-rule, and open-card
+    /// rules are enforced by the scheduler under actor `"agent"`.
     pub async fn reassign_model_as_agent(
         &self,
         run_id: &RunId,
-        mut req: ReassignModelRequest,
+        req: ReassignModelRequest,
     ) -> Result<ModelReassignment, AppError> {
-        if req.override_family_rule {
-            return Err(AppError::Conflict(
-                "overriding cross-family model rules is owner-only; the owner must approve it \
-                 in the Hub UI or local CLI, never through MCP"
-                    .to_owned(),
-            ));
+        match self {
+            Self::Http(client) => client.as_agent().reassign_model(run_id, req).await,
+            Self::Local(service) => service.reassign_model_as_actor(run_id, req, "agent").await,
         }
-        self.ensure_agent_not_blocked_by_owner_card(run_id, "reassign models")
-            .await?;
-        req.actor = Some("agent".to_owned());
-        self.reassign_model(run_id, req).await
+    }
+
+    /// [`Self::resume_run`] for an agent (`hub-mcp`): always refused because lifting an owner
+    /// pause or halted run is owner-only.
+    pub async fn resume_run_as_agent(&self, run_id: &RunId) -> Result<OkResponse, AppError> {
+        match self {
+            Self::Http(client) => client.as_agent().resume_run(run_id).await,
+            Self::Local(service) => service.resume_run_as_actor(run_id, "agent").await,
+        }
+    }
+
+    /// [`Self::cancel_run`] for an agent (`hub-mcp`): refused while any owner card or owner
+    /// pause is active.
+    pub async fn cancel_run_as_agent(&self, run_id: &RunId) -> Result<OkResponse, AppError> {
+        match self {
+            Self::Http(client) => client.as_agent().cancel_run(run_id).await,
+            Self::Local(service) => service.cancel_run_as_actor(run_id, "agent").await,
+        }
+    }
+
+    /// [`Self::retry_ticket`] for an agent (`hub-mcp`): refused while any owner card or owner
+    /// pause is active.
+    pub async fn retry_ticket_as_agent(
+        &self,
+        run_id: &RunId,
+        ticket_id: &TicketId,
+    ) -> Result<OkResponse, AppError> {
+        match self {
+            Self::Http(client) => client.as_agent().retry_ticket(run_id, ticket_id).await,
+            Self::Local(service) => {
+                service
+                    .retry_ticket_as_actor(run_id, ticket_id, "agent")
+                    .await
+            }
+        }
+    }
+
+    /// [`Self::cancel_ticket`] for an agent (`hub-mcp`): refused while any owner card or owner
+    /// pause is active.
+    pub async fn cancel_ticket_as_agent(
+        &self,
+        run_id: &RunId,
+        ticket_id: &TicketId,
+    ) -> Result<OkResponse, AppError> {
+        match self {
+            Self::Http(client) => client.as_agent().cancel_ticket(run_id, ticket_id).await,
+            Self::Local(service) => {
+                service
+                    .cancel_ticket_as_actor(run_id, ticket_id, "agent")
+                    .await
+            }
+        }
     }
 }

@@ -214,3 +214,119 @@ fn a_failed_coordinator_turn_reruns_its_own_exception() -> R {
     );
     Ok(())
 }
+
+#[test]
+fn cancelling_or_retrying_a_ticket_drops_moot_card_steps_and_never_dead_ends() -> R {
+    // Multi-step card (t1 + t2): cancelling t1 drops t1's step so approving still re-runs t2.
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
+    launch(
+        &mut snap,
+        vec![
+            ticket("t1", &["src/a.rs"], &[])?,
+            ticket("t2", &["src/b.rs"], &[])?,
+        ],
+    )?;
+    commit(&mut snap, "t1", '1')?;
+    commit(&mut snap, "t2", '2')?;
+    let card = opened_card(&fast_check(&mut snap, "t1", '1', CheckStatus::MissingTool)?)?;
+    fast_check(&mut snap, "t2", '2', CheckStatus::MissingTool)?;
+    assert_eq!(snap.decisions[0].reruns.len(), 2);
+
+    adv(
+        &mut snap,
+        SchedulerEvent::TicketCancelled {
+            ticket_id: tid("t1")?,
+        },
+    )?;
+    assert_eq!(snap.decisions[0].status, DecisionStatus::Pending);
+    assert_eq!(snap.decisions[0].reruns.len(), 1);
+    let approved = resolve(&mut snap, &card, DecisionStatus::Approved, None)?;
+    assert_eq!(
+        approved,
+        vec![
+            SchedulerAction::ResumeRun,
+            SchedulerAction::RunFastCheck {
+                ticket_id: tid("t2")?,
+                commit_sha: sha('2')?,
+                uncached: false,
+            }
+        ]
+    );
+
+    // Single-step card (t2 only): retrying t2 supersedes the card and lifts the pause cleanly.
+    let card2 = opened_card(&fast_check(&mut snap, "t2", '2', CheckStatus::MissingTool)?)?;
+    assert_eq!(snap.state, RunState::Paused);
+    let actions = adv(
+        &mut snap,
+        SchedulerEvent::TicketRetried {
+            ticket_id: tid("t2")?,
+        },
+    )?;
+    assert_eq!(snap.state, RunState::Running);
+    assert!(snap.pending_card().is_none());
+    let resolved = snap
+        .decisions
+        .iter()
+        .find(|c| c.id == card2)
+        .ok_or("missing card2")?;
+    assert_eq!(resolved.status, DecisionStatus::Approved);
+    assert_eq!(resolved.resolution_choice.as_deref(), Some("superseded"));
+    assert_eq!(
+        actions,
+        vec![
+            SchedulerAction::ResumeRun,
+            SchedulerAction::DispatchBuilder {
+                ticket_id: tid("t2")?,
+            }
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn owner_pause_survives_an_environment_fault_until_the_owner_resumes() -> R {
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    commit(&mut snap, "t1", '1')?;
+    adv(&mut snap, SchedulerEvent::OwnerPaused)?;
+    assert_eq!(snap.state, RunState::Paused);
+    assert_eq!(snap.pause_reason, Some(PauseReason::OwnerRequested));
+
+    // A fault arrives during the owner pause: opens a card without losing OwnerRequested.
+    let card = opened_card(&fast_check(&mut snap, "t1", '1', CheckStatus::MissingTool)?)?;
+    assert_eq!(snap.state, RunState::Paused);
+    assert_eq!(snap.pause_reason, Some(PauseReason::OwnerRequested));
+
+    // Approving the card holds the re-run and keeps the run owner-paused.
+    let approved = resolve(&mut snap, &card, DecisionStatus::Approved, None)?;
+    assert!(
+        approved.is_empty(),
+        "must not resume before OwnerResumed: {approved:?}"
+    );
+    assert_eq!(snap.state, RunState::Paused);
+    assert_eq!(snap.pause_reason, Some(PauseReason::OwnerRequested));
+    assert!(
+        snap.held
+            .iter()
+            .any(|a| matches!(a, SchedulerAction::RunFastCheck { .. })),
+        "re-run must wait in held: {:?}",
+        snap.held
+    );
+
+    // Only OwnerResumed lifts the pause and releases the held re-run.
+    let resumed = adv(&mut snap, SchedulerEvent::OwnerResumed)?;
+    assert_eq!(snap.state, RunState::Running);
+    assert_eq!(snap.pause_reason, None);
+    assert_eq!(
+        resumed,
+        vec![
+            SchedulerAction::ResumeRun,
+            SchedulerAction::RunFastCheck {
+                ticket_id: tid("t1")?,
+                commit_sha: sha('1')?,
+                uncached: false,
+            }
+        ]
+    );
+    Ok(())
+}

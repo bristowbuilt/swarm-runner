@@ -249,9 +249,19 @@ pub enum SchedulerEvent {
     StepRerunRequested {
         step_id: String,
         actor: String,
+        /// Actions currently executing in the run loop, supplied by the engine so the
+        /// scheduler enforces the in-flight refusal rule in one place.
+        #[serde(default)]
+        inflight: Vec<SchedulerAction>,
     },
     /// Owner or handler reassigns a role or named member to another model for the rest of the run.
-    ModelReassigned(ModelReassignment),
+    ModelReassigned {
+        reassignment: ModelReassignment,
+        /// Actions currently executing in the run loop, supplied by the engine so the
+        /// scheduler refuses cross-family changes to an in-flight blind judge.
+        #[serde(default)]
+        inflight: Vec<SchedulerAction>,
+    },
     TicketRetried {
         ticket_id: TicketId,
     },

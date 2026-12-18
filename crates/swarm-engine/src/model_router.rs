@@ -147,22 +147,43 @@ pub(crate) fn route(
     req: &RouteRequest<'_>,
 ) -> Result<ModelChoice, EngineError> {
     if let Some(reassigned) = req.override_choice
-        && available_drivers.contains(&reassigned.driver)
-        && driver_allowed(reassigned.driver, req.blinded)
         && !req.exclude.iter().any(|x| x.same_model(reassigned))
     {
-        let fits = req.override_family_rule
-            || req.want_family.map_or_else(
-                || {
-                    !(req.role == RoleId::Verifier
-                        && cross_family_lens(req.lens)
-                        && req.avoid_family == Some(&reassigned.family))
-                },
-                |want| want == &reassigned.family,
-            );
-        if fits {
-            return Ok(reassigned.clone());
+        if !available_drivers.contains(&reassigned.driver) {
+            return Err(EngineError::Preflight(format!(
+                "reassigned driver {:?} for {}/{} is not available on this host",
+                reassigned.driver, reassigned.provider, reassigned.model
+            )));
         }
+        if !driver_allowed(reassigned.driver, req.blinded) {
+            return Err(EngineError::Preflight(format!(
+                "reassigned driver {:?} for {}/{} has no shell-free tool mode and cannot serve \
+                 blind turns",
+                reassigned.driver, reassigned.provider, reassigned.model
+            )));
+        }
+        if !req.override_family_rule {
+            if let Some(want) = req.want_family
+                && want != &reassigned.family
+            {
+                return Err(EngineError::Conflict(format!(
+                    "reassigned model {}/{} (family {:?}) does not match required judge family \
+                     {want:?} without an owner family-rule override",
+                    reassigned.provider, reassigned.model, reassigned.family
+                )));
+            }
+            if req.role == RoleId::Verifier
+                && cross_family_lens(req.lens)
+                && req.avoid_family == Some(&reassigned.family)
+            {
+                return Err(EngineError::Conflict(format!(
+                    "reassigned verifier model {}/{} shares family {:?} with the author it \
+                     reviews without an owner family-rule override",
+                    reassigned.provider, reassigned.model, reassigned.family
+                )));
+            }
+        }
+        return Ok(reassigned.clone());
     }
     let preferred = config
         .role_models
@@ -364,5 +385,42 @@ mod tests {
         let found = configured_models(&config, &[DriverKind::ClaudeCli, DriverKind::CodexCli]);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].driver, DriverKind::CodexCli);
+    }
+
+    #[test]
+    fn route_refuses_unfitting_reassignment_instead_of_silently_ignoring_it()
+    -> Result<(), crate::EngineError> {
+        use swarm_core::types::{ModelFamily, VerifierLens};
+        let config = EffectiveConfig::default();
+        let drivers = [DriverKind::ClaudeCli, DriverKind::Acp];
+        let claude = super::ModelChoice::from_override(&default_model_for(DriverKind::ClaudeCli));
+        let req = RouteRequest {
+            role: RoleId::Verifier,
+            lens: Some(VerifierLens::BlindJudge),
+            blinded: true,
+            avoid_family: None,
+            want_family: Some(&ModelFamily::Gemini),
+            exclude: &[],
+            override_choice: Some(&claude),
+            override_family_rule: false,
+        };
+        assert!(route(&config, &drivers, &req).is_err());
+        let overridden = RouteRequest {
+            override_family_rule: true,
+            ..req
+        };
+        assert_eq!(route(&config, &drivers, &overridden)?.model, claude.model);
+        let author_collision = RouteRequest {
+            role: RoleId::Verifier,
+            lens: Some(VerifierLens::DiffReview),
+            blinded: false,
+            avoid_family: Some(&ModelFamily::Claude),
+            want_family: None,
+            exclude: &[],
+            override_choice: Some(&claude),
+            override_family_rule: false,
+        };
+        assert!(route(&config, &drivers, &author_collision).is_err());
+        Ok(())
     }
 }

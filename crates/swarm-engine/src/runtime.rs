@@ -133,13 +133,21 @@ async fn run_loop(ctx: Arc<RunCtx>, mut rx: mpsc::UnboundedReceiver<Msg>, rederi
 
 impl RunLoop {
     /// Advances the scheduler and runs the actions it returns.
-    async fn apply(&mut self, event: SchedulerEvent) -> Result<(), EngineError> {
+    async fn apply(&mut self, mut event: SchedulerEvent) -> Result<(), EngineError> {
         if let SchedulerEvent::TicketRespecced { ticket_id, .. } = &event
             && self.ticket_busy(ticket_id)
         {
             return Err(EngineError::Conflict(format!(
                 "ticket '{ticket_id}' is busy; cannot respec while a task is running in its worktree"
             )));
+        }
+        // Supply live in-flight actions so the scheduler owns the busy/conflict rule in one place.
+        match &mut event {
+            SchedulerEvent::StepRerunRequested { inflight, .. }
+            | SchedulerEvent::ModelReassigned { inflight, .. } => {
+                *inflight = self.inflight.values().cloned().collect();
+            }
+            _ => {}
         }
         let prev = self.ctx.snap();
         let mut next = prev.clone();
@@ -154,7 +162,7 @@ impl RunLoop {
                     SchedulerEvent::TicketRespecced { ticket_id, reason } => {
                         self.respec_ticket(&prev, ticket_id, reason).await;
                     }
-                    SchedulerEvent::StepRerunRequested { step_id, actor } => {
+                    SchedulerEvent::StepRerunRequested { step_id, actor, .. } => {
                         self.ctx
                             .emit(DomainEvent::StepRerunRequested {
                                 run_id: self.ctx.run_id.clone(),
@@ -299,7 +307,7 @@ impl RunLoop {
     fn spawn(&mut self, action: SchedulerAction) {
         let key = action_key(&action);
         if self.inflight.contains_key(&key) {
-            tracing::debug!(%key, "action already in flight");
+            tracing::warn!(%key, "action already in flight; skipping duplicate spawn");
             return;
         }
         self.inflight.insert(key.clone(), action.clone());

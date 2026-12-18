@@ -1,7 +1,7 @@
 //! Real-path integration drills for baseline cards and inherited failures (Seams 3 & 4).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use swarm_checks::ProjectCheckRegistry;
@@ -202,11 +202,28 @@ async fn inherited_baseline_failure_flows_through_brief_and_keeps_inheritance_on
     let hold_judge = Arc::new(AtomicBool::new(true));
     let _release = ReleaseOnDrop(Arc::clone(&hold_judge));
     let hold_c = Arc::clone(&hold_judge);
+    let judges_entered = Arc::new(AtomicUsize::new(0));
+    let entered_c = Arc::clone(&judges_entered);
     let script = Script::default();
     let handler = move |req: &TurnRequest| {
         if req.lens == Some(VerifierLens::BlindJudge) {
-            while hold_c.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(20));
+            if req.member.as_str().starts_with("judge-1-") {
+                entered_c.fetch_add(1, Ordering::SeqCst);
+            }
+            tokio::task::block_in_place(|| {
+                while hold_c.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            if req.member.as_str() == "judge-1-1" {
+                return Ok(swarm_core::ports::TurnOutcome {
+                    session_id: Some("s-j1-r1".to_owned()),
+                    final_text: r#"{"findings":[{"severity":"P1","file_path":"src/s4.txt","summary":"hold round 1"}],"reviewed_files":["src/s4.txt"]}"#
+                        .to_owned(),
+                    status: swarm_core::ports::TurnStatus::Completed,
+                    usage: swarm_core::types::UsageMetrics::default(),
+                    error: None,
+                });
             }
         }
         respond(req, &script)
@@ -262,11 +279,37 @@ async fn inherited_baseline_failure_flows_through_brief_and_keeps_inheritance_on
         .ok_or("expected final FullCheck marked inherited_from_baseline")?;
     assert_eq!(inherited_proof.status, CheckStatus::Failed);
 
-    // Explicitly re-run that inherited final check: must re-run and STILL mark inherited!
-    h.engine
-        .rerun_step(&run, &format!("proof-{inherited_id}"), "owner")
+    // Wait until both round-1 judges are mid-turn; re-running while in flight is refused.
+    // Pause and let round 1 settle into held Auditing, then re-run that inherited final check
+    // and resume: must STILL mark inherited!
+    h.wait_until(&run, |_| judges_entered.load(Ordering::SeqCst) >= 2)
         .await?;
+    let step = format!("proof-{inherited_id}");
+    assert!(
+        h.engine
+            .rerun_step(&run, &step, "owner")
+            .await
+            .is_err_and(|e| e.to_string().contains("in flight"))
+    );
+    h.engine.pause_run(&run).await?;
     hold_judge.store(false, Ordering::SeqCst);
+    h.wait_until(&run, |s| {
+        s.state == RunState::Paused
+            && s.council
+                .as_ref()
+                .is_some_and(|c| c.status == CouncilStatus::Auditing)
+    })
+    .await?;
+    for _ in 0..50 {
+        match h.engine.rerun_step(&run, &step, "owner").await {
+            Ok(()) => break,
+            Err(e) if e.to_string().contains("in flight") => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    h.engine.resume_run(&run).await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
         RunState::Completed

@@ -1,6 +1,7 @@
 //! Single integration-test target for `swarm-core`; modules live alongside this file.
 
 mod config_v2;
+mod control_guards;
 mod controls;
 mod council_flows;
 mod decisions;

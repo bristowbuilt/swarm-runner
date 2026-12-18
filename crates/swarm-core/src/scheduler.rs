@@ -28,6 +28,7 @@ use crate::scheduler_tickets::{
 };
 use crate::ticket::Ticket;
 
+pub use crate::scheduler_control_rules::require_agent_control_allowed;
 pub use crate::scheduler_messages::{
     DiffReviewFollowup, FinalCheckResult as FinalCheckOutcome, JudgeFollowup, SchedulerAction,
     SchedulerEvent, StepRerun,
@@ -356,12 +357,15 @@ impl WorkflowScheduler {
                 snapshot.record_step_rerun(step, action);
                 Ok(Vec::new())
             }
-            SchedulerEvent::StepRerunRequested { step_id, .. } => {
-                handle_step_rerun_requested(snapshot, &step_id)
-            }
-            SchedulerEvent::ModelReassigned(reassignment) => {
-                handle_model_reassigned(snapshot, reassignment)
-            }
+            SchedulerEvent::StepRerunRequested {
+                step_id,
+                actor,
+                inflight,
+            } => handle_step_rerun_requested(snapshot, &step_id, &actor, &inflight),
+            SchedulerEvent::ModelReassigned {
+                reassignment,
+                inflight,
+            } => handle_model_reassigned(snapshot, reassignment, &inflight),
             SchedulerEvent::TicketRetried { ticket_id } => {
                 require_state(snapshot, running, "TicketRetried")?;
                 handle_ticket_retried(snapshot, &ticket_id)

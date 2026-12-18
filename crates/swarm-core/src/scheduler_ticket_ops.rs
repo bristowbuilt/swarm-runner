@@ -3,6 +3,7 @@
 use crate::error::CoreError;
 use crate::ids::TicketId;
 use crate::scheduler::require_state;
+use crate::scheduler_control_rules::prune_moot_card_reruns;
 use crate::scheduler_final::enter_final_verification_if_done;
 use crate::scheduler_messages::SchedulerAction;
 use crate::scheduler_tickets::{find_ticket_mut, locked_spec, schedule_ready_tickets};
@@ -90,13 +91,19 @@ pub(crate) fn handle_ticket_retried(
     ticket.head_sha = None;
     ticket.revision_count = 0;
     let ticket_id = ticket_id.clone();
-    if build {
+    let action = if build {
         ticket.state = TicketState::Building;
-        Ok(vec![SchedulerAction::DispatchBuilder { ticket_id }])
+        SchedulerAction::DispatchBuilder {
+            ticket_id: ticket_id.clone(),
+        }
     } else {
         ticket.state = TicketState::SpecAuthoring;
-        Ok(vec![SchedulerAction::DispatchSpecAuthor { ticket_id }])
-    }
+        SchedulerAction::DispatchSpecAuthor {
+            ticket_id: ticket_id.clone(),
+        }
+    };
+    prune_moot_card_reruns(snapshot, &[ticket_id]);
+    Ok(vec![action])
 }
 
 /// Supersedes every live spec of an in-progress ticket and sends it back to `@spec-author`.
@@ -146,6 +153,7 @@ pub(crate) fn handle_ticket_respecced(
     ticket.state = TicketState::SpecAuthoring;
     ticket.head_sha = None;
     ticket.revision_count = 0;
+    prune_moot_card_reruns(snapshot, std::slice::from_ref(ticket_id));
     Ok(vec![SchedulerAction::DispatchSpecAuthor {
         ticket_id: ticket_id.clone(),
     }])
@@ -181,6 +189,7 @@ pub(crate) fn handle_ticket_cancelled(
     {
         ticket.state = TicketState::Cancelled;
     }
+    prune_moot_card_reruns(snapshot, &doomed);
     if snapshot
         .tickets
         .iter()

@@ -8,9 +8,12 @@ use swarm_core::config::EffectiveConfig;
 use swarm_core::controls::{
     ModelReassignment, ModelReassignmentInput, ModelTarget, RunControlsView,
 };
-use swarm_core::ids::{DecisionCardId, MemberName, RunId};
+use swarm_core::ids::{DecisionCardId, MemberName, RunId, TicketId};
 use swarm_core::ports::{DomainEvent, DriverKind};
-use swarm_core::scheduler::{RunSnapshot, SchedulerAction, SchedulerEvent, WorkflowScheduler};
+use swarm_core::scheduler::{
+    RunSnapshot, SchedulerAction, SchedulerEvent, WorkflowScheduler, require_agent_control_allowed,
+};
+use swarm_core::types::RoleId;
 
 use crate::error::EngineError;
 use crate::manager::EngineManager;
@@ -93,8 +96,66 @@ impl EngineManager {
         let event = SchedulerEvent::StepRerunRequested {
             step_id: step.to_owned(),
             actor: actor.to_owned(),
+            inflight: Vec::new(),
         };
         self.submit(run_id, event).await
+    }
+
+    /// Resumes an owner pause; refused for non-owner actors (agents cannot lift an owner pause).
+    pub async fn resume_run_as_actor(
+        &self,
+        run_id: &RunId,
+        actor: &str,
+    ) -> Result<(), EngineError> {
+        if actor != "owner" {
+            return Err(EngineError::Conflict(
+                "resuming an owner pause or halted run is owner-only; the owner must resume it \
+                 in the Hub UI or local CLI, never through MCP"
+                    .to_owned(),
+            ));
+        }
+        self.resume_run(run_id).await
+    }
+
+    /// Cancels a run, enforcing the scheduler's open-card / owner-pause rule for agents.
+    pub async fn cancel_run_as_actor(
+        &self,
+        run_id: &RunId,
+        actor: &str,
+    ) -> Result<(), EngineError> {
+        if actor != "owner" {
+            let snap = self.snapshot(run_id).await?;
+            require_agent_control_allowed(&snap, "cancel the run")?;
+        }
+        self.cancel_run(run_id).await
+    }
+
+    /// Retries a ticket, enforcing the scheduler's open-card / owner-pause rule for agents.
+    pub async fn retry_ticket_as_actor(
+        &self,
+        run_id: &RunId,
+        ticket: &TicketId,
+        actor: &str,
+    ) -> Result<(), EngineError> {
+        if actor != "owner" {
+            let snap = self.snapshot(run_id).await?;
+            require_agent_control_allowed(&snap, &format!("retry ticket '{ticket}'"))?;
+        }
+        self.retry_ticket(run_id, ticket).await
+    }
+
+    /// Cancels a ticket, enforcing the scheduler's open-card / owner-pause rule for agents.
+    pub async fn cancel_ticket_as_actor(
+        &self,
+        run_id: &RunId,
+        ticket: &TicketId,
+        actor: &str,
+    ) -> Result<(), EngineError> {
+        if actor != "owner" {
+            let snap = self.snapshot(run_id).await?;
+            require_agent_control_allowed(&snap, &format!("cancel ticket '{ticket}'"))?;
+        }
+        self.cancel_ticket(run_id, ticket).await
     }
 
     /// Reassigns a role or named member to another model for the rest of the run, enforcing
@@ -110,6 +171,16 @@ impl EngineManager {
                 "run '{run_id}' is already {}",
                 snap.state.as_str()
             )));
+        }
+        if spec.actor != "owner" {
+            if spec.override_family_rule {
+                return Err(EngineError::Conflict(
+                    "overriding cross-family model rules is owner-only; the owner must approve \
+                     it in the Hub UI or local CLI, never through MCP"
+                        .to_owned(),
+                ));
+            }
+            require_agent_control_allowed(&snap, "reassign models")?;
         }
         let (config, available) = self.effective_config_and_drivers(run_id).await?;
         let members = self.list_members(run_id).await?;
@@ -144,7 +215,10 @@ impl EngineManager {
         };
         self.advance(
             run_id,
-            SchedulerEvent::ModelReassigned(reassignment.clone()),
+            SchedulerEvent::ModelReassigned {
+                reassignment: reassignment.clone(),
+                inflight: Vec::new(),
+            },
         )
         .await?;
         Ok(reassignment)
@@ -304,6 +378,7 @@ fn is_blind_target(
     target: &ModelTarget,
 ) -> bool {
     match target {
+        ModelTarget::Role(RoleId::Verifier) => snap.rigour.requires_blind_council(),
         ModelTarget::Role(_) => false,
         ModelTarget::Member(member) => {
             snap.council

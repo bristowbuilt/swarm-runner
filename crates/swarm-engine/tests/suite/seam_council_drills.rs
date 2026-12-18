@@ -281,8 +281,15 @@ async fn coverage_meets_proceed_without_judge_and_reassign_rerun() -> Res<()> {
         .get(&MemberName::parse("judge-1-2")?)
         .ok_or("missing judge-1-2 coverage after reassign")?;
     assert_eq!(j2_cov.reviewed_files, vec!["src/a.rs", "src/b.rs"]);
-    // Verify reset_judge clears coverage on a round directly as well.
+    // Verify reset_judge refuses a Passed round and clears coverage on an active Judging round.
     let mut r_clone = round_b.clone();
+    assert!(
+        r_clone
+            .reset_judge(&MemberName::parse("judge-1-1")?)
+            .is_err(),
+        "reset_judge must refuse a Passed round"
+    );
+    r_clone.status = swarm_core::council::CouncilStatus::Judging;
     r_clone.reset_judge(&MemberName::parse("judge-1-1")?)?;
     assert!(
         !r_clone

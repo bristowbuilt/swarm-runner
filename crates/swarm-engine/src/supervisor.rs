@@ -202,7 +202,14 @@ impl RunCtx {
         let active = snap.active_model_reassignment(&spec.member, spec.role);
         let override_choice =
             active.map(|r| choice_for_reassignment(&self.config, &self.available, r));
-        let override_family_rule = active.is_some_and(|r| r.family_rule_override.is_some());
+        let author_override_matches = spec.role == RoleId::Verifier
+            && spec.avoid_family.as_ref().is_some_and(|avoid| {
+                snap.model_reassignments
+                    .iter()
+                    .any(|r| r.family_rule_override.is_some() && &r.family == avoid)
+            });
+        let override_family_rule =
+            active.is_some_and(|r| r.family_rule_override.is_some()) || author_override_matches;
         let want_family = if spec.lens == Some(VerifierLens::BlindJudge) {
             snap.council
                 .as_ref()

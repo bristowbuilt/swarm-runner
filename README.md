@@ -242,13 +242,15 @@ executed in the worktree are audited by the Blind Council.
   `http://` origin. This blocks DNS rebinding, other local ports, and cross-site forms and
   WebSockets. `/api/*` and `/ws` also return 401 without the `hub.token` bearer token or
   session cookie, and UI pages refuse to be framed.
-- **Agents cannot approve owner gates or bypass owner pauses.** Through `hub-mcp` (enforced in
-  one centralized check in `crates/swarm-app/src/hub_target.rs`), an agent may reject any card
-  and approve a budget pause, but can never approve a `gate_override`, `council_escalation`,
-  or `environment_fault` (including `baseline_red`) card, waive a check, override a
-  cross-family model rule, proceed without a blind judge, proceed past a red baseline, or call
-  `rerun_step`/`reassign_model` while any owner card is pending. Approve those in the Hub UI
-  or with the local `swarm-runner decisions approve`.
+- **Agents cannot approve owner gates or bypass owner pauses.** Through `hub-mcp` (enforced by
+  the scheduler and `crates/swarm-app/src/hub_target.rs`), an agent may reject any card and
+  approve a budget pause, but can never approve a `gate_override`, `council_escalation`, or
+  `environment_fault` (including `baseline_red`) card, waive a check, override a cross-family
+  model rule, proceed without a blind judge, proceed past a red baseline, lift an explicit owner
+  pause (`resume_run`), discard council findings or an active council round via `rerun_step`, or
+  call `rerun_step`, `reassign_model`, `retry_ticket`, `cancel_ticket`, or `cancel_run` while
+  any decision card or owner pause is active. Approve those in the Hub UI or with the local
+  `swarm-runner decisions approve`.
 - **Local-CLI overrides never cross HTTP.** `run --allow-override-reason <reason>` (audited in
   `run.db` as `cli_override_reason`) and `run --verify-sandbox <enforced|off>` always run
   in-process. The HTTP API, `hub-mcp` and agents cannot set them.

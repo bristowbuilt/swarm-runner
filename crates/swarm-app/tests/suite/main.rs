@@ -2,6 +2,7 @@
 
 mod baseline_checks;
 mod common;
+mod controls_authority_drills;
 mod controls_mcp;
 mod failure_routing;
 mod http_api;

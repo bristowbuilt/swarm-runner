@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use swarm_core::config::EffectiveConfig;
 use swarm_core::controls::{EffectiveModelEntry, ModelReassignment, ModelTarget};
+use swarm_core::council::CouncilPlan;
 use swarm_core::ids::MemberName;
 use swarm_core::ports::DriverKind;
 use swarm_core::scheduler::RunSnapshot;
@@ -43,45 +44,87 @@ fn find_family_rule_conflict(
     target: &ModelTarget,
     choice: &ModelChoice,
 ) -> Option<String> {
-    if let ModelTarget::Member(member) = target {
-        if let Some(round) = &snap.council
-            && round.expected_judges.iter().any(|(m, _)| m == member)
-        {
-            if let Some((other, _)) = round
-                .expected_judges
-                .iter()
-                .find(|(m, fam)| m != member && *fam == choice.family)
-            {
-                return Some(format!(
+    match target {
+        ModelTarget::Member(member) => {
+            find_member_conflict(config, available, snap, members, member, choice)
+        }
+        ModelTarget::Role(role) => find_role_conflict(config, available, snap, *role, choice),
+    }
+}
+
+fn find_member_conflict(
+    config: &EffectiveConfig,
+    available: &[DriverKind],
+    snap: &RunSnapshot,
+    members: &[MemberRecord],
+    member: &MemberName,
+    choice: &ModelChoice,
+) -> Option<String> {
+    if let Some(round) = &snap.council
+        && round.expected_judges.iter().any(|(m, _)| m == member)
+    {
+        return round
+            .expected_judges
+            .iter()
+            .find(|(m, fam)| m != member && *fam == choice.family)
+            .map(|(other, _)| {
+                format!(
                     "cross-family council judge rule: assigning '{member}' to {}/{} \
                      would share family {:?} with '{other}'",
                     choice.provider, choice.model, choice.family
-                ));
-            }
-            return None;
-        }
-        if snap.healthy_families.len() < 2 {
-            return None;
-        }
-        if let Some((peer_label, peer_family)) =
-            member_counterpart_family(config, available, snap, members, member)
-            && peer_family == choice.family
-        {
-            return Some(format!(
-                "cross-family author/verifier rule: assigning '{member}' to {}/{} \
-                 would share family {:?} with {peer_label}",
-                choice.provider, choice.model, choice.family
-            ));
-        }
-        return None;
+                )
+            });
+    }
+    if snap.council.is_none()
+        && let Some((seq, _)) = parse_judge_slot(member.as_str())
+        && seq >= snap.next_council_seq
+        && let Some(planned) = planned_council_judges(snap, seq)
+        && planned.iter().any(|(m, _)| m == member)
+    {
+        return planned
+            .iter()
+            .find(|(m, fam)| m != member && *fam == choice.family)
+            .map(|(other, _)| {
+                format!(
+                    "cross-family council judge rule: assigning '{member}' to {}/{} \
+                     would share family {:?} with planned judge '{other}'",
+                    choice.provider, choice.model, choice.family
+                )
+            });
     }
     if snap.healthy_families.len() < 2 {
         return None;
     }
-    let ModelTarget::Role(role) = target else {
+    if let Some((peer_label, peer_family)) =
+        member_counterpart_family(config, available, snap, members, member)
+        && peer_family == choice.family
+    {
+        return Some(format!(
+            "cross-family author/verifier rule: assigning '{member}' to {}/{} \
+             would share family {:?} with {peer_label}",
+            choice.provider, choice.model, choice.family
+        ));
+    }
+    None
+}
+
+fn find_role_conflict(
+    config: &EffectiveConfig,
+    available: &[DriverKind],
+    snap: &RunSnapshot,
+    role: RoleId,
+    choice: &ModelChoice,
+) -> Option<String> {
+    if role == RoleId::Verifier
+        && let Some(rule) = verifier_role_council_conflict(snap, choice)
+    {
+        return Some(rule);
+    }
+    if snap.healthy_families.len() < 2 {
         return None;
-    };
+    }
     let role_models = effective_role_models(config, available, &snap.model_reassignments);
+    let member_pins = active_member_pins(&snap.model_reassignments);
     match role {
         RoleId::Verifier => {
             let authors = [
@@ -102,6 +145,19 @@ fn find_family_rule_conflict(
                     ));
                 }
             }
+            for (name, pin) in &member_pins {
+                let raw = name.as_str();
+                let conflicts = (raw.starts_with("build-") && snap.rigour.requires_ticket_review())
+                    || (raw.starts_with("spec-") && snap.rigour.requires_spec())
+                    || (raw == "coordinator" && snap.rigour.requires_plan_review());
+                if conflicts && pin.family == choice.family {
+                    return Some(format!(
+                        "cross-family author/verifier rule: assigning role 'verifier' to {}/{} \
+                         would share family {:?} with member '{name}'",
+                        choice.provider, choice.model, choice.family
+                    ));
+                }
+            }
         }
         RoleId::Builder | RoleId::SpecAuthor | RoleId::Coordinator => {
             let needs_sep = match role {
@@ -110,21 +166,115 @@ fn find_family_rule_conflict(
                 RoleId::Coordinator => snap.rigour.requires_plan_review(),
                 RoleId::Verifier => false,
             };
-            if needs_sep
-                && snap.active_role_reassignment(RoleId::Verifier).is_some()
-                && role_models
+            if needs_sep {
+                if role_models
                     .get(&RoleId::Verifier)
                     .is_some_and(|m| m.family == choice.family)
-            {
-                return Some(format!(
-                    "cross-family author/verifier rule: assigning role '{role}' to {}/{} \
-                     would share family {:?} with reassigned role 'verifier'",
-                    choice.provider, choice.model, choice.family
-                ));
+                {
+                    return Some(format!(
+                        "cross-family author/verifier rule: assigning role '{role}' to {}/{} \
+                         would share family {:?} with role 'verifier'",
+                        choice.provider, choice.model, choice.family
+                    ));
+                }
+                for (name, pin) in &member_pins {
+                    let raw = name.as_str();
+                    let matches_verifier = match role {
+                        RoleId::Builder => raw.starts_with("review-"),
+                        RoleId::SpecAuthor => raw.starts_with("specrev-"),
+                        RoleId::Coordinator => raw == "plan-review",
+                        RoleId::Verifier => false,
+                    };
+                    if matches_verifier && pin.family == choice.family {
+                        return Some(format!(
+                            "cross-family author/verifier rule: assigning role '{role}' to {}/{} \
+                             would share family {:?} with verifier '{name}'",
+                            choice.provider, choice.model, choice.family
+                        ));
+                    }
+                }
             }
         }
     }
     None
+}
+
+/// Checks whether assigning `RoleId::Verifier` to `choice` would put two blind-council judges
+/// (in the active round or next planned round) onto the same model family.
+fn verifier_role_council_conflict(snap: &RunSnapshot, choice: &ModelChoice) -> Option<String> {
+    let judges = match &snap.council {
+        Some(round) => round.expected_judges.clone(),
+        None => planned_council_judges(snap, snap.next_council_seq)?,
+    };
+    if judges.len() < 2 {
+        return None;
+    }
+    let affected: Vec<&MemberName> = judges
+        .iter()
+        .filter(|(m, _)| snap.active_member_reassignment(m).is_none())
+        .map(|(m, _)| m)
+        .collect();
+    if affected.is_empty() {
+        return None;
+    }
+    let resulting: Vec<(&MemberName, &ModelFamily)> = judges
+        .iter()
+        .map(|(m, fam)| {
+            if affected.contains(&m) {
+                (m, &choice.family)
+            } else {
+                (m, fam)
+            }
+        })
+        .collect();
+    for judge in &affected {
+        if let Some((other, _)) = resulting
+            .iter()
+            .find(|(m, fam)| m != judge && **fam == choice.family)
+        {
+            return Some(format!(
+                "cross-family council judge rule: assigning role 'verifier' to {}/{} \
+                 would share family {:?} between '{judge}' and '{other}' (target a specific \
+                 member instead)",
+                choice.provider, choice.model, choice.family
+            ));
+        }
+    }
+    None
+}
+
+fn parse_judge_slot(name: &str) -> Option<(u64, usize)> {
+    let rest = name.strip_prefix("judge-")?;
+    let (seq, idx) = rest.split_once('-')?;
+    Some((seq.parse().ok()?, idx.parse().ok()?))
+}
+
+fn planned_council_judges(snap: &RunSnapshot, seq: u64) -> Option<Vec<(MemberName, ModelFamily)>> {
+    if !snap.rigour.requires_blind_council() {
+        return None;
+    }
+    let plan = CouncilPlan::from_healthy_families(&snap.healthy_families).ok()?;
+    let mut judges = Vec::with_capacity(plan.judge_count());
+    for (idx, default_fam) in (1..).zip(plan.families()) {
+        let member = MemberName::parse(&format!("judge-{seq}-{idx}")).ok()?;
+        let fam = snap
+            .active_model_reassignment(&member, RoleId::Verifier)
+            .map_or(default_fam, |r| r.family.clone());
+        judges.push((member, fam));
+    }
+    Some(judges)
+}
+
+fn active_member_pins(
+    reassignments: &[ModelReassignment],
+) -> BTreeMap<MemberName, &ModelReassignment> {
+    let mut out = BTreeMap::new();
+    for r in reassignments {
+        if let ModelTarget::Member(member) = &r.target {
+            out.insert(member.clone(), r);
+        }
+    }
+    out
 }
 
 fn member_counterpart_family(
@@ -145,16 +295,25 @@ fn member_counterpart_family(
         {
             return Some(r.family.clone());
         }
+        if let Some(r) = snap.active_role_reassignment(fallback_role) {
+            return Some(r.family.clone());
+        }
         if let Some(m) = members.iter().find(|m| m.name.as_str() == name) {
             return Some(classify_model_family(&m.provider, &m.model));
         }
         role_models.get(&fallback_role).map(|e| e.family.clone())
     };
-    if raw == "plan-review" {
+    if raw == "plan-review" && snap.rigour.requires_plan_review() {
         return lookup_member("coordinator", RoleId::Coordinator)
             .map(|f| ("coordinator".to_owned(), f));
     }
-    if let Some(ticket) = raw.strip_prefix("review-") {
+    if raw == "coordinator" && snap.rigour.requires_plan_review() {
+        return lookup_member("plan-review", RoleId::Verifier)
+            .map(|f| ("plan reviewer 'plan-review'".to_owned(), f));
+    }
+    if let Some(ticket) = raw.strip_prefix("review-")
+        && snap.rigour.requires_ticket_review()
+    {
         let builder = snap
             .ticket_builders
             .iter()
@@ -163,7 +322,16 @@ fn member_counterpart_family(
         return lookup_member(&builder, RoleId::Builder)
             .map(|f| (format!("builder '{builder}'"), f));
     }
-    if let Some(ticket) = raw.strip_prefix("specrev-") {
+    if let Some(ticket) = raw.strip_prefix("build-")
+        && snap.rigour.requires_ticket_review()
+    {
+        let reviewer = format!("review-{ticket}");
+        return lookup_member(&reviewer, RoleId::Verifier)
+            .map(|f| (format!("diff reviewer '{reviewer}'"), f));
+    }
+    if let Some(ticket) = raw.strip_prefix("specrev-")
+        && snap.rigour.requires_spec()
+    {
         let author = snap
             .specs
             .iter()
@@ -175,6 +343,13 @@ fn member_counterpart_family(
             );
         return lookup_member(&author, RoleId::SpecAuthor)
             .map(|f| (format!("spec author '{author}'"), f));
+    }
+    if let Some(ticket) = raw.strip_prefix("spec-")
+        && snap.rigour.requires_spec()
+    {
+        let reviewer = format!("specrev-{ticket}");
+        return lookup_member(&reviewer, RoleId::Verifier)
+            .map(|f| (format!("spec reviewer '{reviewer}'"), f));
     }
     None
 }
@@ -235,7 +410,7 @@ pub(crate) fn effective_role_models(
     out
 }
 
-/// Current effective model per named member (registered members + member-level reassignments).
+/// Current effective model per named member (registered members + role and member reassignments).
 pub(crate) fn effective_member_models(
     config: &EffectiveConfig,
     available: &[DriverKind],
@@ -243,8 +418,28 @@ pub(crate) fn effective_member_models(
     reassignments: &[ModelReassignment],
 ) -> BTreeMap<MemberName, EffectiveModelEntry> {
     let pool = configured_models(config, available);
+    let role_pins: BTreeMap<RoleId, &ModelReassignment> = reassignments
+        .iter()
+        .filter_map(|r| match r.target {
+            ModelTarget::Role(role) => Some((role, r)),
+            ModelTarget::Member(_) => None,
+        })
+        .collect();
     let mut out = BTreeMap::new();
     for m in members {
+        if let Some(r) = role_pins.get(&m.role) {
+            out.insert(
+                m.name.clone(),
+                EffectiveModelEntry {
+                    driver: r.driver,
+                    provider: r.provider.clone(),
+                    model: r.model.clone(),
+                    family: r.family.clone(),
+                    reassigned: true,
+                },
+            );
+            continue;
+        }
         let driver = pool
             .iter()
             .find(|c| c.provider == m.provider && c.model == m.model)

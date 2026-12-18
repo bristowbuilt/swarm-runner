@@ -4,17 +4,22 @@
 
 use crate::baseline::{BASELINE_RED_GATE_ID, is_baseline_proceed_choice};
 use crate::controls::{
-    DroppedJudge, EnvironmentFaultChoice, ModelReassignment, ModelTarget, ReducedCouncilRecord,
+    DroppedJudge, EnvironmentFaultChoice, ModelReassignment, ReducedCouncilRecord,
 };
 use crate::council::{CouncilOutcome, CouncilRound, CouncilStatus};
 use crate::error::CoreError;
 use crate::gates::{DecisionCard, DecisionKind, DecisionStatus};
 use crate::ids::{DecisionCardId, MemberName};
 use crate::scheduler_baseline::proceed_past_baseline;
+use crate::scheduler_control_rules::{
+    apply_model_reassignment, is_action_moot_for_card, require_agent_control_allowed,
+};
 use crate::scheduler_council::apply_council_outcome;
 use crate::scheduler_final_override::council_or_complete;
 use crate::scheduler_messages::{SchedulerAction, StepRerun};
-use crate::scheduler_rerun::{prepare_step_rerun, waivable_gate_for_step};
+use crate::scheduler_rerun::{
+    prepare_step_rerun, prepare_step_rerun_checked, waivable_gate_for_step,
+};
 use crate::scheduler_types::RunSnapshot;
 use crate::types::ModelFamily;
 
@@ -36,9 +41,36 @@ impl CouncilRound {
         Ok(())
     }
 
+    /// Recomputes `degraded_single_family` from the current distinct families in `expected_judges`.
+    pub(crate) fn sync_degraded_single_family(&mut self) {
+        let mut unique = Vec::new();
+        for (_, fam) in &self.expected_judges {
+            if !unique.contains(fam) {
+                unique.push(fam.clone());
+            }
+        }
+        if unique.len() <= 1 {
+            self.degraded_single_family = true;
+        }
+    }
+
     /// Clears `judge`'s previous verdict and findings so its re-run replaces only its own
     /// verdict while every other judge's verdict and findings stay intact.
     pub fn reset_judge(&mut self, judge: &MemberName) -> Result<ModelFamily, CoreError> {
+        if !matches!(
+            self.status,
+            CouncilStatus::Judging | CouncilStatus::Auditing
+        ) {
+            return Err(CoreError::InvalidTransition {
+                from: format!("{:?}", self.status),
+                event: "reset_judge".to_owned(),
+                reason: format!(
+                    "cannot re-run judge '{judge}' while council round '{}' is in {:?}; \
+                     judges can only be re-run while Judging or Auditing",
+                    self.id, self.status
+                ),
+            });
+        }
         let Some((_, family)) = self.expected_judges.iter().find(|(m, _)| m == judge) else {
             let dropped = self.dropped_judges.iter().any(|d| &d.member == judge);
             let reason = if dropped {
@@ -105,15 +137,7 @@ impl CouncilRound {
             family,
             reason,
         });
-        let mut remaining_families = Vec::new();
-        for (_, fam) in &self.expected_judges {
-            if !remaining_families.contains(fam) {
-                remaining_families.push(fam.clone());
-            }
-        }
-        if remaining_families.len() <= 1 {
-            self.degraded_single_family = true;
-        }
+        self.sync_degraded_single_family();
         let outcome = self.evaluate();
         self.sync_status(&outcome);
         Ok(outcome)
@@ -121,11 +145,11 @@ impl CouncilRound {
 
     /// Clears audit verdicts on `finding_ids` so a trace audit step can be re-run.
     pub fn reset_audit(&mut self, finding_ids: &[u64]) -> Result<Vec<u64>, CoreError> {
-        if !matches!(self.status, CouncilStatus::Auditing | CouncilStatus::Fixing) {
+        if self.status != CouncilStatus::Auditing {
             return Err(CoreError::InvalidTransition {
                 from: format!("{:?}", self.status),
                 event: "reset_audit".to_owned(),
-                reason: "trace audit can only be re-run while Auditing or Fixing".to_owned(),
+                reason: "trace audit can only be re-run while Auditing".to_owned(),
             });
         }
         let mut reset = Vec::new();
@@ -185,8 +209,12 @@ pub(crate) fn environment_fault_options(
 pub(crate) fn handle_step_rerun_requested(
     snapshot: &mut RunSnapshot,
     step_id: &str,
+    actor: &str,
+    inflight: &[SchedulerAction],
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    if let Some(card) = snapshot.pending_card() {
+    if actor != "owner" {
+        require_agent_control_allowed(snapshot, &format!("re-run step '{step_id}'"))?;
+    } else if let Some(card) = snapshot.pending_card() {
         return Err(CoreError::InvalidTransition {
             from: snapshot.state.as_str().to_owned(),
             event: "StepRerunRequested".to_owned(),
@@ -197,22 +225,16 @@ pub(crate) fn handle_step_rerun_requested(
             ),
         });
     }
-    let action = prepare_step_rerun(snapshot, step_id, true)?;
+    let action = prepare_step_rerun_checked(snapshot, step_id, true, actor, inflight)?;
     Ok(vec![action])
 }
 
 pub(crate) fn handle_model_reassigned(
     snapshot: &mut RunSnapshot,
     reassignment: ModelReassignment,
+    inflight: &[SchedulerAction],
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    if let ModelTarget::Member(member) = &reassignment.target
-        && let Some(round) = snapshot.council.as_mut()
-        && round.expected_judges.iter().any(|(m, _)| m == member)
-    {
-        round.set_judge_family(member, reassignment.family.clone())?;
-    }
-    snapshot.model_reassignments.push(reassignment);
-    Ok(Vec::new())
+    apply_model_reassignment(snapshot, reassignment, inflight)
 }
 
 /// Resolves an approved `DecisionKind::EnvironmentFault` card across baseline cards and
@@ -263,7 +285,7 @@ pub(crate) fn resolve_environment_fault(
                     "choice 'reassign' requires a model reassignment".to_owned(),
                 ));
             };
-            handle_model_reassigned(snapshot, reassignment)?;
+            handle_model_reassigned(snapshot, reassignment, &[])?;
             let mut actions = prepare_many_reruns(snapshot, reruns, false)?;
             for action in &mut actions {
                 match action {
@@ -336,6 +358,9 @@ fn prepare_many_reruns(
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     let mut actions = Vec::with_capacity(reruns.len());
     for item in reruns {
+        if is_action_moot_for_card(snapshot, &item.action) {
+            continue;
+        }
         actions.push(prepare_step_rerun(snapshot, &item.step, force_check)?);
     }
     Ok(actions)

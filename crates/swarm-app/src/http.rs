@@ -46,6 +46,21 @@ use crate::ui_assets;
 type S = State<Arc<AppService>>;
 type R<T> = Result<Json<T>, AppError>;
 
+/// Header set only by the local `hub-mcp` adapter (`HubHttpClient::as_agent`) to narrow an
+/// authenticated Hub request down to agent authority. Never widens privilege; self-declared
+/// `actor` fields in JSON bodies are ignored.
+pub(crate) const AGENT_ACTOR_HEADER: &str = "x-swarm-actor";
+
+fn caller_actor(headers: &HeaderMap) -> &'static str {
+    match headers
+        .get(AGENT_ACTOR_HEADER)
+        .and_then(|v| v.to_str().ok())
+    {
+        Some("agent") => "agent",
+        _ => "owner",
+    }
+}
+
 /// Every Hub route over `service`, behind the loopback guard.
 pub fn build_router(service: Arc<AppService>) -> Router {
     Router::new()
@@ -287,34 +302,42 @@ async fn inspect_steps(
 
 async fn rerun_step(
     State(s): S,
+    headers: HeaderMap,
     Path((id, step_id)): Path<(String, String)>,
-    body: Option<Body<RerunStepRequest>>,
+    _body: Option<Body<RerunStepRequest>>,
 ) -> R<OkResponse> {
-    let req = body.map(|Body(r)| r).unwrap_or_default();
-    Ok(Json(
-        s.rerun_step(&run(&id)?, &step_id, req.actor.as_deref())
-            .await?,
-    ))
+    let actor = caller_actor(&headers);
+    Ok(Json(s.rerun_step(&run(&id)?, &step_id, Some(actor)).await?))
 }
 
 async fn reassign_model(
     State(s): S,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Body(req): Body<ReassignModelRequest>,
 ) -> R<ModelReassignment> {
-    Ok(Json(s.reassign_model(&run(&id)?, req).await?))
+    let actor = caller_actor(&headers);
+    Ok(Json(
+        s.reassign_model_as_actor(&run(&id)?, req, actor).await?,
+    ))
 }
 
 async fn pause_run(State(s): S, Path(id): Path<String>) -> R<OkResponse> {
     Ok(Json(s.pause_run(&run(&id)?).await?))
 }
 
-async fn resume_run(State(s): S, Path(id): Path<String>) -> R<OkResponse> {
-    Ok(Json(s.resume_run(&run(&id)?).await?))
+async fn resume_run(State(s): S, headers: HeaderMap, Path(id): Path<String>) -> R<OkResponse> {
+    Ok(Json(
+        s.resume_run_as_actor(&run(&id)?, caller_actor(&headers))
+            .await?,
+    ))
 }
 
-async fn cancel_run(State(s): S, Path(id): Path<String>) -> R<OkResponse> {
-    Ok(Json(s.cancel_run(&run(&id)?).await?))
+async fn cancel_run(State(s): S, headers: HeaderMap, Path(id): Path<String>) -> R<OkResponse> {
+    Ok(Json(
+        s.cancel_run_as_actor(&run(&id)?, caller_actor(&headers))
+            .await?,
+    ))
 }
 
 async fn apply_run(State(s): S, Path(id): Path<String>) -> R<ApplyOutcome> {
@@ -339,14 +362,28 @@ async fn land_pr(
     Ok(Json(s.land_pr(&run(&id)?, req).await?))
 }
 
-async fn retry_ticket(State(s): S, Path((id, ticket)): Path<(String, String)>) -> R<OkResponse> {
+async fn retry_ticket(
+    State(s): S,
+    headers: HeaderMap,
+    Path((id, ticket)): Path<(String, String)>,
+) -> R<OkResponse> {
     let ticket = TicketId::parse(&ticket)?;
-    Ok(Json(s.retry_ticket(&run(&id)?, &ticket).await?))
+    Ok(Json(
+        s.retry_ticket_as_actor(&run(&id)?, &ticket, caller_actor(&headers))
+            .await?,
+    ))
 }
 
-async fn cancel_ticket(State(s): S, Path((id, ticket)): Path<(String, String)>) -> R<OkResponse> {
+async fn cancel_ticket(
+    State(s): S,
+    headers: HeaderMap,
+    Path((id, ticket)): Path<(String, String)>,
+) -> R<OkResponse> {
     let ticket = TicketId::parse(&ticket)?;
-    Ok(Json(s.cancel_ticket(&run(&id)?, &ticket).await?))
+    Ok(Json(
+        s.cancel_ticket_as_actor(&run(&id)?, &ticket, caller_actor(&headers))
+            .await?,
+    ))
 }
 
 async fn list_decisions(State(s): S, Params(f): Params<RunFilter>) -> R<DecisionsResponse> {

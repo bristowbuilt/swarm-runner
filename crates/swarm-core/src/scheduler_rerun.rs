@@ -1,11 +1,15 @@
 //! Pure step re-run preparation: the single shared mechanism used by both
 //! `AppCommand::RerunStep` and approving a `DecisionKind::EnvironmentFault` card.
 
+use crate::council::CouncilStatus;
 use crate::error::CoreError;
 use crate::gates::{ProofKind, ProofRecord, gate_for};
 use crate::ids::TicketId;
 use crate::scheduler_council::prepare_council_rerun;
 use crate::scheduler_messages::SchedulerAction;
+use crate::scheduler_rerun_guard::{
+    check_rerun_authority, clear_superseded_held, inflight_conflict,
+};
 use crate::scheduler_tickets::find_ticket_mut;
 use crate::scheduler_types::{CoordinatorException, RunSnapshot, RunState};
 use crate::spec::SpecState;
@@ -58,27 +62,49 @@ fn lookup_step_action(snapshot: &RunSnapshot, step_id: &str) -> Option<Scheduler
 /// - a re-run blind judge removes only that judge's verdict/findings while keeping siblings;
 /// - a re-run check appends a new proof and the latest proof counts (uncached when forced);
 /// - a re-run trace audit clears prior verdicts on those findings.
-#[expect(
-    clippy::too_many_lines,
-    reason = "flat dispatch over every re-runnable SchedulerAction variant"
-)]
 pub(crate) fn prepare_step_rerun(
     snapshot: &mut RunSnapshot,
     step_id: &str,
     force_check: bool,
+) -> Result<SchedulerAction, CoreError> {
+    prepare_step_rerun_checked(snapshot, step_id, force_check, "owner", &[])
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "flat dispatch over every re-runnable SchedulerAction variant"
+)]
+pub(crate) fn prepare_step_rerun_checked(
+    snapshot: &mut RunSnapshot,
+    step_id: &str,
+    force_check: bool,
+    actor: &str,
+    inflight: &[SchedulerAction],
 ) -> Result<SchedulerAction, CoreError> {
     let action = lookup_step_action(snapshot, step_id).ok_or_else(|| {
         CoreError::InvalidConfig(format!(
             "unknown step '{step_id}': no re-run record is stored for it"
         ))
     })?;
+    if matches!(
+        action,
+        SchedulerAction::StartBlindCouncil { .. }
+            | SchedulerAction::StartTraceAudit { .. }
+            | SchedulerAction::StartCouncilFixRound { .. }
+    ) {
+        return prepare_council_rerun(snapshot, step_id, action, force_check, actor, inflight);
+    }
     let stage = snapshot.stage();
     let refuse = |reason: String| CoreError::InvalidTransition {
         from: stage.as_str().to_owned(),
         event: "StepRerun".to_owned(),
         reason,
     };
-    match action {
+    check_rerun_authority(snapshot, step_id, &action, actor)?;
+    if let Some(reason) = inflight_conflict(step_id, &action, inflight) {
+        return Err(refuse(reason));
+    }
+    let prepared = match action {
         SchedulerAction::RunBaselineCheck {
             head_sha,
             code_tree_oid,
@@ -96,11 +122,11 @@ pub(crate) fn prepare_step_rerun(
                 )));
             }
             snapshot.baseline = crate::baseline::BaselineState::Pending;
-            Ok(SchedulerAction::RunBaselineCheck {
+            SchedulerAction::RunBaselineCheck {
                 head_sha: snapshot.run_root_head.clone().unwrap_or(head_sha),
                 code_tree_oid,
                 uncached: force_check,
-            })
+            }
         }
         SchedulerAction::WakeCoordinatorKickoff { draft, feedback } => {
             if stage != RunState::Planning {
@@ -109,11 +135,11 @@ pub(crate) fn prepare_step_rerun(
                     stage.as_str()
                 )));
             }
-            Ok(SchedulerAction::WakeCoordinatorKickoff { draft, feedback })
+            SchedulerAction::WakeCoordinatorKickoff { draft, feedback }
         }
         SchedulerAction::WakeCoordinatorException(exc) => {
             validate_exception_rerun(snapshot, step_id, &exc)?;
-            Ok(SchedulerAction::WakeCoordinatorException(exc))
+            SchedulerAction::WakeCoordinatorException(exc)
         }
         SchedulerAction::DispatchSpecAuthor { ticket_id } => {
             require_running_ticket(snapshot, &ticket_id, step_id)?;
@@ -135,7 +161,7 @@ pub(crate) fn prepare_step_rerun(
                 spec.supersede();
             }
             find_ticket_mut(&mut snapshot.tickets, &ticket_id)?.state = TicketState::SpecAuthoring;
-            Ok(SchedulerAction::DispatchSpecAuthor { ticket_id })
+            SchedulerAction::DispatchSpecAuthor { ticket_id }
         }
         SchedulerAction::RunRedTestCheck {
             ticket_id,
@@ -167,12 +193,12 @@ pub(crate) fn prepare_step_rerun(
                 }
             }
             find_ticket_mut(&mut snapshot.tickets, &ticket_id)?.state = TicketState::SpecAuthoring;
-            Ok(SchedulerAction::RunRedTestCheck {
+            SchedulerAction::RunRedTestCheck {
                 ticket_id,
                 spec_id,
                 commit_sha,
                 test_paths,
-            })
+            }
         }
         SchedulerAction::DispatchVerifier {
             ticket_id,
@@ -213,27 +239,28 @@ pub(crate) fn prepare_step_rerun(
                 }
             }
             find_ticket_mut(&mut snapshot.tickets, &ticket_id)?.state = TicketState::SpecReview;
-            Ok(SchedulerAction::DispatchVerifier {
+            SchedulerAction::DispatchVerifier {
                 ticket_id,
                 lens: VerifierLens::SpecReview,
                 commit_sha,
                 followup: None,
-            })
+            }
         }
         SchedulerAction::DispatchBuilder { ticket_id } => {
             require_running_ticket(snapshot, &ticket_id, step_id)?;
             let ticket_state = snapshot.ticket(&ticket_id)?.state;
             if !matches!(
                 ticket_state,
-                TicketState::Building | TicketState::DiffReview | TicketState::MergeQueued
+                TicketState::Building | TicketState::DiffReview
             ) {
                 return Err(refuse(format!(
-                    "ticket '{ticket_id}' is in '{}', cannot re-run builder",
+                    "ticket '{ticket_id}' is in '{}', cannot re-run builder; wait for the merge \
+                     to finish or retry the ticket",
                     ticket_state.as_str()
                 )));
             }
             find_ticket_mut(&mut snapshot.tickets, &ticket_id)?.state = TicketState::Building;
-            Ok(SchedulerAction::DispatchBuilder { ticket_id })
+            SchedulerAction::DispatchBuilder { ticket_id }
         }
         SchedulerAction::RunFastCheck {
             ticket_id,
@@ -242,17 +269,27 @@ pub(crate) fn prepare_step_rerun(
         } => {
             require_running_ticket(snapshot, &ticket_id, step_id)?;
             let ticket = snapshot.ticket(&ticket_id)?;
+            if !matches!(
+                ticket.state,
+                TicketState::Building | TicketState::DiffReview
+            ) {
+                return Err(refuse(format!(
+                    "ticket '{ticket_id}' is already in '{}', cannot re-run fast check \
+                     '{step_id}'; wait for the current stage to finish",
+                    ticket.state.as_str()
+                )));
+            }
             if ticket.head_sha.as_ref() != Some(&commit_sha) {
                 return Err(refuse(format!(
                     "commit '{commit_sha}' is no longer ticket '{ticket_id}'s head"
                 )));
             }
             find_ticket_mut(&mut snapshot.tickets, &ticket_id)?.state = TicketState::Building;
-            Ok(SchedulerAction::RunFastCheck {
+            SchedulerAction::RunFastCheck {
                 ticket_id,
                 commit_sha,
                 uncached: force_check,
-            })
+            }
         }
         SchedulerAction::DispatchVerifier {
             ticket_id,
@@ -262,18 +299,25 @@ pub(crate) fn prepare_step_rerun(
         } => {
             require_running_ticket(snapshot, &ticket_id, step_id)?;
             let ticket = snapshot.ticket(&ticket_id)?;
+            if ticket.state != TicketState::DiffReview {
+                return Err(refuse(format!(
+                    "ticket '{ticket_id}' is in '{}', not diff_review; cannot re-run diff review \
+                     '{step_id}'",
+                    ticket.state.as_str()
+                )));
+            }
             if ticket.head_sha.as_ref() != Some(&commit_sha) {
                 return Err(refuse(format!(
                     "commit '{commit_sha}' is no longer ticket '{ticket_id}'s head"
                 )));
             }
             find_ticket_mut(&mut snapshot.tickets, &ticket_id)?.state = TicketState::DiffReview;
-            Ok(SchedulerAction::DispatchVerifier {
+            SchedulerAction::DispatchVerifier {
                 ticket_id,
                 lens: VerifierLens::DiffReview,
                 commit_sha,
                 followup: if force_check { None } else { followup },
-            })
+            }
         }
         SchedulerAction::EnqueueMerge {
             ticket_id,
@@ -292,10 +336,10 @@ pub(crate) fn prepare_step_rerun(
                     "commit '{commit_sha}' is no longer ticket '{ticket_id}'s head"
                 )));
             }
-            Ok(SchedulerAction::EnqueueMerge {
+            SchedulerAction::EnqueueMerge {
                 ticket_id,
                 commit_sha,
-            })
+            }
         }
         SchedulerAction::RunFinalChecks {
             head_sha,
@@ -313,6 +357,16 @@ pub(crate) fn prepare_step_rerun(
                     "code tree '{code_tree_oid}' is no longer the current run-root tree"
                 )));
             }
+            if stage == RunState::BlindCouncil
+                && let Some(round) = snapshot.council.as_ref()
+                && round.status == CouncilStatus::Fixing
+            {
+                return Err(refuse(format!(
+                    "cannot re-run final check '{step_id}' while council round '{}' is in \
+                     Fixing; wait for the fix round to merge or bounce",
+                    round.id
+                )));
+            }
             if stage == RunState::BlindCouncil {
                 snapshot.council = None;
                 snapshot.set_stage(RunState::FinalVerification);
@@ -327,22 +381,21 @@ pub(crate) fn prepare_step_rerun(
             } else {
                 None
             };
-            Ok(SchedulerAction::RunFinalChecks {
+            SchedulerAction::RunFinalChecks {
                 head_sha: snapshot.run_root_head.clone().unwrap_or(head_sha),
                 code_tree_oid,
                 required_project_checks: snapshot.all_required_project_checks(),
                 force_kind,
-            })
+            }
         }
-        action @ (SchedulerAction::StartBlindCouncil { .. }
-        | SchedulerAction::StartTraceAudit { .. }
-        | SchedulerAction::StartCouncilFixRound { .. }) => {
-            prepare_council_rerun(snapshot, step_id, action, force_check)
+        other => {
+            return Err(refuse(format!(
+                "step '{step_id}' action {other:?} is not re-runnable"
+            )));
         }
-        other => Err(refuse(format!(
-            "step '{step_id}' action {other:?} is not re-runnable"
-        ))),
-    }
+    };
+    clear_superseded_held(&mut snapshot.held, &prepared);
+    Ok(prepared)
 }
 
 fn require_running_ticket(

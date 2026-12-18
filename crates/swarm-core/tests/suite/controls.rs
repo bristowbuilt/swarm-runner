@@ -69,6 +69,7 @@ fn rerun_is_refused_on_terminal_runs_open_cards_and_merged_tickets() -> R {
         SchedulerEvent::StepRerunRequested {
             step_id: "proof-2".to_owned(),
             actor: "owner".to_owned(),
+            inflight: Vec::new(),
         },
     )
     .err()
@@ -80,13 +81,16 @@ fn rerun_is_refused_on_terminal_runs_open_cards_and_merged_tickets() -> R {
     // Reassigning while paused succeeds immediately and is stored in the snapshot.
     adv(
         &mut snap,
-        SchedulerEvent::ModelReassigned(reassignment(
-            ModelTarget::Role(RoleId::Builder),
-            "google",
-            "gemini-flash",
-            ModelFamily::Gemini,
-            None,
-        )),
+        SchedulerEvent::ModelReassigned {
+            reassignment: reassignment(
+                ModelTarget::Role(RoleId::Builder),
+                "google",
+                "gemini-flash",
+                ModelFamily::Gemini,
+                None,
+            ),
+            inflight: Vec::new(),
+        },
     )?;
     assert_eq!(snap.model_reassignments.len(), 1);
     assert_eq!(snap.state, RunState::Paused);
@@ -120,6 +124,7 @@ fn rerun_is_refused_on_terminal_runs_open_cards_and_merged_tickets() -> R {
         SchedulerEvent::StepRerunRequested {
             step_id: "proof-3".to_owned(),
             actor: "owner".to_owned(),
+            inflight: Vec::new(),
         },
     )?;
     assert_eq!(snap.tickets[0].state, TicketState::Building);
@@ -134,6 +139,7 @@ fn rerun_is_refused_on_terminal_runs_open_cards_and_merged_tickets() -> R {
         SchedulerEvent::StepRerunRequested {
             step_id: "proof-3".to_owned(),
             actor: "owner".to_owned(),
+            inflight: Vec::new(),
         },
     )
     .err()

@@ -42,11 +42,15 @@ pub(crate) fn open_pause_decision(
         resolution_note: None,
         reruns: Vec::new(),
     });
+    let owner_paused = snapshot.state == RunState::Paused
+        && snapshot.pause_reason == Some(PauseReason::OwnerRequested);
     if snapshot.state != RunState::Paused {
         snapshot.paused_from = Some(snapshot.state);
         snapshot.state = RunState::Paused;
     }
-    snapshot.pause_reason = Some(pause_reason);
+    if !owner_paused {
+        snapshot.pause_reason = Some(pause_reason);
+    }
     Ok(vec![
         SchedulerAction::OpenDecisionCard { card_id },
         SchedulerAction::PauseRun {

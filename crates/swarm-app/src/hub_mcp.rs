@@ -163,8 +163,8 @@ async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, A
             .reassign_model_as_agent(&run()?, reassign_request(a)?)
             .await?),
         "pause_run" => out(t.pause_run(&run()?).await?),
-        "resume_run" => out(t.resume_run(&run()?).await?),
-        "cancel_run" => out(t.cancel_run(&run()?).await?),
+        "resume_run" => out(t.resume_run_as_agent(&run()?).await?),
+        "cancel_run" => out(t.cancel_run_as_agent(&run()?).await?),
         "steer_run" => {
             let channel = a.opt_str("channel")?.unwrap_or_else(|| "all".to_owned());
             let req = SteerRequest {
@@ -173,8 +173,8 @@ async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, A
             };
             out(t.steer_run(&run()?, req).await?)
         }
-        "retry_ticket" => out(t.retry_ticket(&run()?, &ticket()?).await?),
-        "cancel_ticket" => out(t.cancel_ticket(&run()?, &ticket()?).await?),
+        "retry_ticket" => out(t.retry_ticket_as_agent(&run()?, &ticket()?).await?),
+        "cancel_ticket" => out(t.cancel_ticket_as_agent(&run()?, &ticket()?).await?),
         "list_decisions" => out(t
             .list_decisions(a.opt_id("run_id", RunId::parse)?.as_ref())
             .await?),

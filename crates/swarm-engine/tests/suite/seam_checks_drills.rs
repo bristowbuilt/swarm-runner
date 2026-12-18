@@ -9,7 +9,7 @@
 //!    blind judge brief, cannot be waived, and retain inheritance after `RerunStep`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use swarm_checks::ProjectCheckRegistry;
@@ -24,8 +24,77 @@ use crate::controls_drills::jig;
 struct ReleaseOnDrop(Arc<AtomicBool>);
 impl Drop for ReleaseOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
+        self.0.store(false, Ordering::SeqCst);
     }
+}
+
+async fn refuse_while_judges_inflight_then_rerun_final(
+    h: &Harness,
+    run: &swarm_core::ids::RunId,
+    final_id: i64,
+    judges_entered: &AtomicUsize,
+    hold_judge: &AtomicBool,
+) -> Res<()> {
+    h.wait_until(run, |_| judges_entered.load(Ordering::SeqCst) >= 2)
+        .await?;
+    let step = format!("proof-{final_id}");
+    let err = h
+        .engine
+        .rerun_step(run, &step, "owner")
+        .await
+        .err()
+        .ok_or("expected in-flight blind-council refusal")?;
+    assert!(err.to_string().contains("in flight"), "{err}");
+
+    h.engine.pause_run(run).await?;
+    hold_judge.store(false, Ordering::SeqCst);
+    h.wait_until(run, |s| {
+        s.state == RunState::Paused
+            && s.council
+                .as_ref()
+                .is_some_and(|c| c.status == swarm_core::council::CouncilStatus::Auditing)
+    })
+    .await?;
+    for _ in 0..50 {
+        match h.engine.rerun_step(run, &step, "owner").await {
+            Ok(()) => break,
+            Err(e) if e.to_string().contains("in flight") => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    h.engine.resume_run(run).await?;
+    Ok(())
+}
+
+fn hold_round_one_judge_turn(
+    req: &TurnRequest,
+    script: &Script,
+    entered: &AtomicUsize,
+    hold: &AtomicBool,
+) -> Result<swarm_core::ports::TurnOutcome, swarm_drivers::DriverError> {
+    if req.lens == Some(VerifierLens::BlindJudge) {
+        if req.member.as_str().starts_with("judge-1-") {
+            entered.fetch_add(1, Ordering::SeqCst);
+        }
+        tokio::task::block_in_place(|| {
+            while hold.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
+        if req.member.as_str() == "judge-1-1" {
+            return Ok(swarm_core::ports::TurnOutcome {
+                session_id: Some("s-j1-r1".to_owned()),
+                final_text: r#"{"findings":[{"severity":"P1","file_path":"src/s1.txt","summary":"hold round 1"}],"reviewed_files":["src/s1.txt"]}"#
+                    .to_owned(),
+                status: swarm_core::ports::TurnStatus::Completed,
+                usage: swarm_core::types::UsageMetrics::default(),
+                error: None,
+            });
+        }
+    }
+    respond(req, script)
 }
 
 /// Seam 1: forced re-run of a passed final check goes through `final_checks::run` (same check
@@ -37,15 +106,11 @@ async fn forced_final_check_rerun_uses_unified_check_definition_and_declared_env
     let hold_judge = Arc::new(AtomicBool::new(true));
     let _release = ReleaseOnDrop(Arc::clone(&hold_judge));
     let hold_c = Arc::clone(&hold_judge);
+    let judges_entered = Arc::new(AtomicUsize::new(0));
+    let entered_c = Arc::clone(&judges_entered);
     let script = Script::default();
-    let handler = move |req: &TurnRequest| {
-        if req.lens == Some(VerifierLens::BlindJudge) {
-            while hold_c.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-        respond(req, &script)
-    };
+    let handler =
+        move |req: &TurnRequest| hold_round_one_judge_turn(req, &script, &entered_c, &hold_c);
     let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
     // Declare host env passthrough in owner config.
     let cfg_path = h.home.join("owner-config.toml");
@@ -96,12 +161,16 @@ async fn forced_final_check_rerun_uses_unified_check_definition_and_declared_env
         .count();
     assert_eq!(runs_before, 1);
 
-    // Explicitly re-run the PASSED final check step: must invalidate cache, run uncached
-    // through the same check definition with declared env, and append a second final proof.
-    h.engine
-        .rerun_step(&run, &format!("proof-{final_id}"), "owner")
-        .await?;
-    hold_judge.store(false, Ordering::SeqCst);
+    // Verify in-flight blind-council refusal, pause to settle round 1 into held Auditing, then
+    // force-rerun the PASSED final check uncached and resume to completion.
+    refuse_while_judges_inflight_then_rerun_final(
+        &h,
+        &run,
+        *final_id,
+        &judges_entered,
+        &hold_judge,
+    )
+    .await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
         RunState::Completed

@@ -1,7 +1,7 @@
 //! Runtime handler-control operations on `AppService`: step re-runs and model reassignment.
 
 use swarm_core::controls::ModelReassignment;
-use swarm_core::ids::RunId;
+use swarm_core::ids::{RunId, TicketId};
 use swarm_engine::ReassignModelSpec;
 
 use crate::dto::{OkResponse, ReassignModelRequest};
@@ -24,19 +24,27 @@ impl AppService {
         Ok(OkResponse::OK)
     }
 
-    /// Reassigns a role or named member's model for the rest of `run_id`.
+    /// Reassigns a role or named member's model for the rest of `run_id` as the owner.
     pub async fn reassign_model(
         &self,
         run_id: &RunId,
         req: ReassignModelRequest,
     ) -> Result<ModelReassignment, AppError> {
-        let actor = req
-            .actor
-            .as_deref()
-            .map(str::trim)
-            .filter(|a| !a.is_empty())
-            .unwrap_or("owner")
-            .to_owned();
+        self.reassign_model_as_actor(run_id, req, "owner").await
+    }
+
+    /// Reassigns a role or named member's model with an adapter-authenticated `actor`
+    /// (`"owner"` or `"agent"`), ignoring any self-declared actor in the request body.
+    pub async fn reassign_model_as_actor(
+        &self,
+        run_id: &RunId,
+        req: ReassignModelRequest,
+        actor: &str,
+    ) -> Result<ModelReassignment, AppError> {
+        let actor = match actor.trim() {
+            "agent" => "agent",
+            _ => "owner",
+        };
         let spec = ReassignModelSpec {
             target: req.target,
             driver: req.driver,
@@ -44,8 +52,50 @@ impl AppService {
             model: req.model,
             override_family_rule: req.override_family_rule,
             reason: req.reason,
-            actor,
+            actor: actor.to_owned(),
         };
         Ok(self.engine.reassign_model(run_id, spec).await?)
+    }
+
+    pub async fn resume_run_as_actor(
+        &self,
+        run_id: &RunId,
+        actor: &str,
+    ) -> Result<OkResponse, AppError> {
+        self.engine.resume_run_as_actor(run_id, actor).await?;
+        Ok(OkResponse::OK)
+    }
+
+    pub async fn cancel_run_as_actor(
+        &self,
+        run_id: &RunId,
+        actor: &str,
+    ) -> Result<OkResponse, AppError> {
+        self.engine.cancel_run_as_actor(run_id, actor).await?;
+        Ok(OkResponse::OK)
+    }
+
+    pub async fn retry_ticket_as_actor(
+        &self,
+        run_id: &RunId,
+        ticket_id: &TicketId,
+        actor: &str,
+    ) -> Result<OkResponse, AppError> {
+        self.engine
+            .retry_ticket_as_actor(run_id, ticket_id, actor)
+            .await?;
+        Ok(OkResponse::OK)
+    }
+
+    pub async fn cancel_ticket_as_actor(
+        &self,
+        run_id: &RunId,
+        ticket_id: &TicketId,
+        actor: &str,
+    ) -> Result<OkResponse, AppError> {
+        self.engine
+            .cancel_ticket_as_actor(run_id, ticket_id, actor)
+            .await?;
+        Ok(OkResponse::OK)
     }
 }

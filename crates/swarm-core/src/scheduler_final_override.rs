@@ -15,7 +15,13 @@ use crate::scheduler_types::{PauseReason, RunSnapshot, RunState};
 
 pub(crate) fn handle_owner_paused(snapshot: &mut RunSnapshot) -> Vec<SchedulerAction> {
     if snapshot.state == RunState::Paused {
-        return Vec::new();
+        if snapshot.pause_reason == Some(PauseReason::OwnerRequested) {
+            return Vec::new();
+        }
+        snapshot.pause_reason = Some(PauseReason::OwnerRequested);
+        return vec![SchedulerAction::PauseRun {
+            reason: PauseReason::OwnerRequested,
+        }];
     }
     snapshot.paused_from = Some(snapshot.state);
     snapshot.state = RunState::Paused;
@@ -114,7 +120,10 @@ pub(crate) fn handle_decision_resolved(
         snapshot.set_stage(RunState::Cancelled);
         return Ok(vec![SchedulerAction::CancelRun]);
     }
-    resume_from_pause(snapshot)?;
+    // Preserve an explicit owner pause until the owner explicitly resumes.
+    if snapshot.pause_reason != Some(PauseReason::OwnerRequested) {
+        resume_from_pause(snapshot)?;
+    }
     match kind {
         DecisionKind::BudgetPause => {
             if new_max_cost_usd.is_some() {
