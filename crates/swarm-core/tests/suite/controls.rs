@@ -11,7 +11,7 @@ use swarm_core::ticket::TicketState;
 use swarm_core::types::{ModelFamily, Rigour, RoleId};
 
 use crate::support::{
-    R, adv, finding, member, resolve, sha, snapshot, ticket, tid, tree, two_families,
+    R, adv, finding, launch, member, resolve, sha, snapshot, ticket, tid, tree, two_families,
 };
 
 fn reassignment(
@@ -37,12 +37,7 @@ fn reassignment(
 #[test]
 fn rerun_is_refused_on_terminal_runs_open_cards_and_merged_tickets() -> R {
     let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
-    adv(
-        &mut snap,
-        SchedulerEvent::RunLaunched {
-            pre_split_tickets: Some(vec![ticket("t1", &["src/*"], &[])?]),
-        },
-    )?;
+    launch(&mut snap, vec![ticket("t1", &["src/*"], &[])?])?;
     adv(
         &mut snap,
         SchedulerEvent::BuilderCommitted {
@@ -51,7 +46,7 @@ fn rerun_is_refused_on_terminal_runs_open_cards_and_merged_tickets() -> R {
             commit_sha: sha('1')?,
         },
     )?;
-    // Fast check fails with MissingTool -> opens environment-fault card on proof-1.
+    // Fast check fails with MissingTool -> opens environment-fault card on proof-2 (proof-1 is baseline).
     adv(
         &mut snap,
         SchedulerEvent::FastCheckCompleted {
@@ -72,7 +67,7 @@ fn rerun_is_refused_on_terminal_runs_open_cards_and_merged_tickets() -> R {
     let err = WorkflowScheduler::advance(
         &mut snap,
         SchedulerEvent::StepRerunRequested {
-            step_id: "proof-1".to_owned(),
+            step_id: "proof-2".to_owned(),
             actor: "owner".to_owned(),
         },
     )
@@ -96,7 +91,7 @@ fn rerun_is_refused_on_terminal_runs_open_cards_and_merged_tickets() -> R {
     assert_eq!(snap.model_reassignments.len(), 1);
     assert_eq!(snap.state, RunState::Paused);
 
-    // Approve card -> re-runs proof-1, then pass fast check, sign off, and merge t1.
+    // Approve card -> re-runs proof-2, then pass fast check (proof-3), sign off, and merge t1.
     let actions = resolve(&mut snap, &card_id, DecisionStatus::Approved, None)?;
     assert!(
         actions
@@ -123,7 +118,7 @@ fn rerun_is_refused_on_terminal_runs_open_cards_and_merged_tickets() -> R {
     let rerun = adv(
         &mut snap,
         SchedulerEvent::StepRerunRequested {
-            step_id: "proof-2".to_owned(),
+            step_id: "proof-3".to_owned(),
             actor: "owner".to_owned(),
         },
     )?;
@@ -137,7 +132,7 @@ fn rerun_is_refused_on_terminal_runs_open_cards_and_merged_tickets() -> R {
     let err = WorkflowScheduler::advance(
         &mut snap,
         SchedulerEvent::StepRerunRequested {
-            step_id: "proof-2".to_owned(),
+            step_id: "proof-3".to_owned(),
             actor: "owner".to_owned(),
         },
     )
@@ -150,12 +145,7 @@ fn rerun_is_refused_on_terminal_runs_open_cards_and_merged_tickets() -> R {
 #[test]
 fn environment_fault_card_choices_waive_and_proceed_without_judge_enforce_rules() -> R {
     let mut snap = snapshot(Rigour::Standard, &two_families(), &[])?;
-    adv(
-        &mut snap,
-        SchedulerEvent::RunLaunched {
-            pre_split_tickets: Some(vec![ticket("t1", &["src/*"], &[])?]),
-        },
-    )?;
+    launch(&mut snap, vec![ticket("t1", &["src/*"], &[])?])?;
     adv(
         &mut snap,
         SchedulerEvent::BuilderCommitted {

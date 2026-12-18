@@ -363,7 +363,7 @@ async fn pr_summary_and_steps_show_complete_council_coverage_and_excluded_genera
         .land_pr(&launched.run_id, PrLandRequest { draft: false })
         .await?;
     let (_, body) = github.pr_text(pr.number).ok_or("PR body missing")?;
-    assert!(body.contains("### Blind council coverage"), "{body}");
+    assert!(body.contains("### Blind council"), "{body}");
     assert!(
         body.contains("2/2 hand-written file(s) reviewed (complete)"),
         "{body}"
@@ -484,7 +484,7 @@ async fn pr_summary_flags_incomplete_council_coverage_and_unreviewed_files() -> 
         .await?;
     let (_, body) = github.pr_text(pr.number).ok_or("PR body missing")?;
     assert!(body.contains("Incomplete Blind Council Review"), "{body}");
-    assert!(body.contains("### Blind council coverage"), "{body}");
+    assert!(body.contains("### Blind council"), "{body}");
     assert!(
         body.contains("1/2 hand-written file(s) reviewed — **unreviewed**: `src/b.rs`"),
         "{body}"

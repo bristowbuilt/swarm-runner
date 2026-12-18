@@ -90,11 +90,11 @@ async fn rerun_passed_judge_replaces_its_verdict_while_keeping_siblings() -> Res
         if req.member.as_str() == "judge-1-1" {
             let n = j1_c.fetch_add(1, Ordering::SeqCst);
             let text = if n == 0 {
-                // First pass: shallow 0-finding review.
-                r#"{"findings":[]}"#
+                // First pass: shallow 0-finding review covering the changed file.
+                r#"{"findings":[],"reviewed_files":["src/j1.txt"]}"#
             } else {
                 // Re-run: reports a real P1 finding (marked false_positive by auditor so run finishes).
-                r#"{"findings":[{"severity":"P1","file_path":"src/j1.txt","summary":"j1 rerun defect"}]}"#
+                r#"{"findings":[{"severity":"P1","file_path":"src/j1.txt","summary":"j1 rerun defect"}],"reviewed_files":["src/j1.txt"]}"#
             };
             return Ok(TurnOutcome {
                 session_id: Some(format!("s-j1-{n}")),
@@ -107,7 +107,7 @@ async fn rerun_passed_judge_replaces_its_verdict_while_keeping_siblings() -> Res
         if req.member.as_str() == "judge-1-2" {
             return Ok(TurnOutcome {
                 session_id: Some("s-j2".to_owned()),
-                final_text: r#"{"findings":[{"severity":"P1","file_path":"src/j1.txt","summary":"j2 kept defect"}]}"#
+                final_text: r#"{"findings":[{"severity":"P1","file_path":"src/j1.txt","summary":"j2 kept defect"}],"reviewed_files":["src/j1.txt"]}"#
                     .to_owned(),
                 status: TurnStatus::Completed,
                 usage: UsageMetrics::default(),
@@ -231,7 +231,7 @@ async fn rerun_failed_final_check_with_no_card_open() -> Res<()> {
     jig(
         &h,
         dir.path(),
-        "[ \"$SWARM_CHECK_MODE\" = full ] && [ ! -f \"$DRILL/fixed\" ] && { echo 'flaky fail'; exit 1; }\nexit 0\n",
+        "[ \"$SWARM_CHECK_MODE\" = full ] && [ -f src/tweak.txt ] && [ ! -f \"$DRILL/fixed\" ] && { echo 'flaky fail'; exit 1; }\nexit 0\n",
     )?;
     let run = h
         .engine
@@ -277,7 +277,11 @@ async fn rerun_failed_final_check_with_no_card_open() -> Res<()> {
         .filter(|p| p.kind == ProofKind::FullCheck)
         .map(|p| p.passed)
         .collect();
-    assert_eq!(full_proofs, [false, true], "new passing proof appended");
+    assert_eq!(
+        full_proofs,
+        [true, false, true],
+        "baseline passed, final failed, rerun passed"
+    );
     h.engine.shutdown().await;
     Ok(())
 }
@@ -442,11 +446,16 @@ async fn duplicate_judge_family_is_refused_then_accepted_with_owner_override_in_
         .ok_or("missing judge-1-2 rerun")?;
     assert_eq!(j2_rerun.model, "claude-sonnet");
     assert!(
-        j2_rerun.prompt.contains("## Council facts")
-            && j2_rerun
-                .prompt
-                .contains("owner overrode cross-family separation"),
+        j2_rerun.prompt.contains("## Run facts")
+            && j2_rerun.prompt.contains(
+                "model family independence rule was overridden by owner for 1 reassignment(s)"
+            ),
         "judge brief must state the owner family override:\n{}",
+        j2_rerun.prompt
+    );
+    assert!(
+        !j2_rerun.prompt.contains("claude-sonnet") && !j2_rerun.prompt.contains("anthropic"),
+        "blind judge brief must not leak model/provider names:\n{}",
         j2_rerun.prompt
     );
     h.engine.shutdown().await;

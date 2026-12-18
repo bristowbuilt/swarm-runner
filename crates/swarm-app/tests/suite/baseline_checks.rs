@@ -63,8 +63,8 @@ while IFS= read -r line; do
             echo "ok $n" > "src/work-$n.txt"
           fi
           reply='{{\"summary\":\"built\"}}' ;;
-        *'tool `submit_diff_signoff`'*) kind=signoff; reply='{{\"approved\":true,\"summary\":\"ok\"}}' ;;
-        *'tool `submit_blind_findings`'*) kind=judge; reply='{{\"findings\":[]}}' ;;
+        *'tool `submit_diff_signoff`'*) kind=signoff; reply='{{\"approved\":true,\"summary\":\"ok\",\"reviewed_files\":[\"src/work-1.txt\",\"src/work-2.txt\",\"src/work-3.txt\",\"src/new_bug.txt\"]}}' ;;
+        *'tool `submit_blind_findings`'*) kind=judge; reply='{{\"findings\":[],\"reviewed_files\":[\"src/work-1.txt\",\"src/work-2.txt\",\"src/work-3.txt\",\"src/new_bug.txt\"]}}' ;;
         *) kind=other; reply='{{}}' ;;
       esac
       echo "$kind" >> "$drill/turns.log"

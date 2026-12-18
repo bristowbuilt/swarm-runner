@@ -28,8 +28,6 @@ use swarm_github::MockGithubClient;
 
 use crate::common::{Res, WAIT, git, write};
 
-const PASS: &str = "#!/bin/sh\nexit 0\n";
-
 /// Stand-in `pi --mode rpc`. When `<drill>/hold_exc` exists, coordinator exception turns wait
 /// so the run stays active in `FinalVerification` with no decision card open.
 fn stand_in(drill: &Path) -> String {
@@ -49,9 +47,9 @@ while IFS= read -r line; do
       case "$line" in
         *'tool `submit_plan_review`'*) kind=plan_review; reply='{{\"verdict\":\"approve\"}}' ;;
         *'tool `submit_plan`'*) kind=plan; reply='{{\"tickets\":[{{\"id\":\"t1\",\"title\":\"T1\",\"goal\":\"build t1\",\"owned_paths\":[\"src/*\"]}}]}}' ;;
-        *'tool `submit_build`'*) kind=build; echo "built $n" > "src/ctrl-$$-$n.txt"; reply='{{\"summary\":\"built\"}}' ;;
-        *'tool `submit_diff_signoff`'*) kind=signoff; reply='{{\"approved\":true,\"summary\":\"ok\"}}' ;;
-        *'tool `submit_blind_findings`'*) kind=judge; reply='{{\"findings\":[]}}' ;;
+        *'tool `submit_build`'*) kind=build; echo "built $n" > "src/ctrl.txt"; reply='{{\"summary\":\"built\"}}' ;;
+        *'tool `submit_diff_signoff`'*) kind=signoff; reply='{{\"approved\":true,\"summary\":\"ok\",\"reviewed_files\":[\"src/ctrl.txt\"]}}' ;;
+        *'tool `submit_blind_findings`'*) kind=judge; reply='{{\"findings\":[],\"reviewed_files\":[\"src/ctrl.txt\"]}}' ;;
         *'final_check_failed'*)
           kind=exc
           while [ -f "$drill/hold_exc" ]; do sleep 0.05; done
@@ -213,12 +211,11 @@ async fn mcp_call(t: &HubMcpTarget, name: &str, args: Value) -> Result<Value, St
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mcp_agent_is_refused_on_open_env_card_and_allowed_when_no_owner_card_is_open() -> Res<()> {
-    // Part 1: Open EnvironmentFault card (missing tool) -> agent over hub-mcp is REFUSED on
-    // rerun_step and reassign_model, naming the card and saying the owner must approve.
-    let tools = tempfile::tempdir()?;
-    let missing_tool = tools.path().join("drill-missing");
-    let extra = format!("\n[checks]\nfull = [[\"{}\"]]\n", missing_tool.display());
-    let env_drill = LiveDrill::new(PASS, &extra).await?;
+    // Part 1: Open EnvironmentFault card (missing tool during FinalVerification) -> agent over
+    // hub-mcp is REFUSED on rerun_step and reassign_model, naming the card and saying the owner
+    // must approve.
+    let missing_jig = "#!/bin/sh\nif [ \"$SWARM_CHECK_MODE\" = full ] && [ -f src/ctrl.txt ]; then echo 'drill-missing: not found'; exit 2; fi\nexit 0\n";
+    let env_drill = LiveDrill::new(missing_jig, "").await?;
     let run = env_drill.launch(Rigour::Standard).await?;
     let paused = env_drill
         .wait_until(&run, |s| s.snapshot.state == RunState::Paused)
@@ -296,7 +293,7 @@ async fn mcp_agent_is_refused_on_open_env_card_and_allowed_when_no_owner_card_is
     // to reassign a model and re-run the failed step; run completes.
     let gate_dir = tempfile::tempdir()?;
     let jig = format!(
-        "#!/bin/sh\nif [ \"$SWARM_CHECK_MODE\" = full ] && [ ! -f '{0}/ok' ]; then echo 'flaky'; exit 1; fi\nexit 0\n",
+        "#!/bin/sh\nif [ \"$SWARM_CHECK_MODE\" = full ] && [ -f src/ctrl.txt ] && [ ! -f '{0}/ok' ]; then echo 'flaky'; exit 1; fi\nexit 0\n",
         gate_dir.path().display()
     );
     let active_drill = LiveDrill::new(&jig, "").await?;

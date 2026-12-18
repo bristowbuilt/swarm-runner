@@ -21,7 +21,7 @@ async fn waive_check_from_env_card_reports_waived_in_judge_brief() -> Res<()> {
     jig(
         &h,
         dir.path(),
-        "[ \"$SWARM_CHECK_MODE\" = full ] && { echo 'missing-tool: not found'; exit 2; }\nexit 0\n",
+        "[ \"$SWARM_CHECK_MODE\" = full ] && [ -f src/w1.txt ] && { echo 'missing-tool: not found'; exit 2; }\nexit 0\n",
     )?;
     let run = h
         .engine
@@ -150,11 +150,16 @@ async fn proceed_without_judge_records_reduced_council_and_informs_later_judges(
         .find(|r| r.member.as_str().starts_with("judge-2-"))
         .ok_or("missing round 2 judge")?;
     assert!(
-        r2_judge.prompt.contains("## Council facts")
+        r2_judge.prompt.contains("## Run facts")
             && r2_judge
                 .prompt
-                .contains("reduced council in council-1: running with 1 of 2 configured judges"),
+                .contains("this blind council is running with 1 of 2 configured judge(s)"),
         "later judge brief must report reduced council:\n{}",
+        r2_judge.prompt
+    );
+    assert!(
+        !r2_judge.prompt.contains("judge-1-2"),
+        "blind judge brief must not leak member names:\n{}",
         r2_judge.prompt
     );
     let controls = h.engine.controls_view(&run).await?;
