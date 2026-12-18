@@ -151,9 +151,15 @@ pub(crate) async fn red_test(
         Ok::<_, EngineError>((check, commands, runs, outcomes))
     }
     .await;
-    let cleanup = check_wt.cleanup().await;
+    if let Err(err) = check_wt.cleanup().await {
+        tracing::warn!(
+            run = %ctx.run_id,
+            ticket = %ticket_id,
+            %err,
+            "cannot clean up red-test check worktree; leaving for end-of-run cleanup"
+        );
+    }
     let (check, commands, runs, outcomes) = run_res?;
-    cleanup?;
     let evidence = combine_red_tests(&commands, runs);
     let status = outcomes
         .iter()

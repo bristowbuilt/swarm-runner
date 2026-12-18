@@ -64,12 +64,16 @@ pub(crate) async fn run_baseline(
         Ok::<_, EngineError>(Some(ctx.checks.run_full_check(&check).await?))
     }
     .await;
-    let cleanup = check_wt.cleanup().await;
+    if let Err(err) = check_wt.cleanup().await {
+        tracing::warn!(
+            run = %ctx.run_id,
+            %err,
+            "cannot clean up baseline check worktree; leaving for end-of-run cleanup"
+        );
+    }
     let Some(outcome) = outcome? else {
-        cleanup?;
         return Ok(());
     };
-    cleanup?;
     ctx.send(SchedulerEvent::BaselineChecked {
         commit_sha: outcome.commit_sha,
         code_tree_oid: outcome.code_tree_oid,
@@ -153,12 +157,16 @@ pub(crate) async fn run(
         Ok::<_, EngineError>(Some(results))
     }
     .await;
-    let cleanup = check_wt.cleanup().await;
+    if let Err(err) = check_wt.cleanup().await {
+        tracing::warn!(
+            run = %ctx.run_id,
+            %err,
+            "cannot clean up final check worktree; leaving for end-of-run cleanup"
+        );
+    }
     let Some(results) = results? else {
-        cleanup?;
         return Ok(());
     };
-    cleanup?;
     ctx.send(SchedulerEvent::FinalChecksCompleted { results });
     Ok(())
 }

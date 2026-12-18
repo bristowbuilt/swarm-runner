@@ -156,7 +156,7 @@ impl RunCtx {
             if remaining.is_zero() {
                 self.report_turn_timeout(
                     spec,
-                    reply.step,
+                    String::new(),
                     "turn reached its time limit before corrective retry",
                 )
                 .await?;

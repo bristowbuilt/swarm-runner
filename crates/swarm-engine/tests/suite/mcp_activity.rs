@@ -44,23 +44,24 @@ async fn hub_mcp_calls_keep_a_quiet_agent_alive_past_inactivity_limit() -> Res<(
         &agent,
         r##"#!/bin/sh
 exec python3 -c '
-import json, os, sys, time, urllib.request
+import http.client, json, os, sys, time, urllib.parse
 prompt = sys.stdin.read()
 cfg_path = os.environ["SWARM_MCP_CONFIG"]
 cfg = json.load(open(cfg_path))
 env = cfg["mcpServers"]["swarm"]["env"]
 url, token = env["SWARM_MCP_URL"], env["SWARM_MCP_TOKEN"]
+parsed = urllib.parse.urlsplit(url)
 if "# Kickoff" in prompt:
-    for _ in range(7):
-        time.sleep(0.11)
-        req = urllib.request.Request(
-            url,
-            data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode(),
-            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=2) as resp:
-            assert resp.status == 200
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode()
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    for _ in range(10):
+        time.sleep(0.16)
+        conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=2)
+        conn.request("POST", parsed.path or "/", body=body, headers=headers)
+        resp = conn.getresponse()
+        resp.read()
+        assert resp.status == 200
+        conn.close()
     reply = json.dumps({"tickets": [{"id": "m1", "title": "M1", "goal": "build m1", "owned_paths": ["src/**"]}]})
 elif "Commit under review" in prompt:
     reply = json.dumps({"approved": True, "summary": "ok", "reviewed_files": ["src/m1.txt"]})
@@ -88,7 +89,7 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "re
     )?;
 
     let mut opts = engine_options(&home, &cfg_path);
-    opts.turn_inactivity_timeout = Duration::from_millis(350);
+    opts.turn_inactivity_timeout = Duration::from_millis(800);
     let live: Arc<dyn DriverExecutor> = Arc::new(LiveDriverExecutor::default());
     let engine = EngineManager::open(opts, live, ProjectCheckRegistry::new()).await?;
     let repo_entry = engine.register_repo(&repo, None).await?;
@@ -119,8 +120,8 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "re
         .ok_or("no coordinator turn")?;
     assert_eq!(coord.outcome, TurnStatus::Completed);
     assert!(
-        coord.usage.duration_ms >= 650,
-        "coordinator should have stayed alive past 350ms inactivity via MCP pings: {}ms",
+        coord.usage.duration_ms >= 1300,
+        "coordinator should have stayed alive past 800ms inactivity via MCP pings: {}ms",
         coord.usage.duration_ms
     );
     engine.shutdown().await;
@@ -157,20 +158,21 @@ async fn accepted_mcp_submission_survives_failed_and_stalled_turn_endings() -> R
         &agent,
         r##"#!/bin/sh
 exec python3 -c '
-import json, os, sys, time, urllib.request
+import http.client, json, os, sys, time, urllib.parse
 prompt = sys.stdin.read()
 cfg = json.load(open(os.environ["SWARM_MCP_CONFIG"]))
 env = cfg["mcpServers"]["swarm"]["env"]
 url, token = env["SWARM_MCP_URL"], env["SWARM_MCP_TOKEN"]
+parsed = urllib.parse.urlsplit(url)
 def mcp_call(name, args):
-    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}
-    req = urllib.request.Request(
-        url, data=json.dumps(body).encode(),
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=5) as resp:
-        assert resp.status == 200
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}).encode()
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    conn = http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=5)
+    conn.request("POST", parsed.path or "/", body=body, headers=headers)
+    resp = conn.getresponse()
+    resp.read()
+    assert resp.status == 200
+    conn.close()
 if "acting through the `plan_review` lens" in prompt:
     reply = json.dumps({"verdict": "approve"})
 elif "# Kickoff" in prompt:
@@ -207,7 +209,7 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "re
         ),
     )?;
     let mut opts = engine_options(&home, &cfg_path);
-    opts.turn_inactivity_timeout = Duration::from_millis(500);
+    opts.turn_inactivity_timeout = Duration::from_millis(800);
     let live: Arc<dyn DriverExecutor> = Arc::new(LiveDriverExecutor::default());
     let engine = EngineManager::open(opts, live, ProjectCheckRegistry::new()).await?;
     let repo_entry = engine.register_repo(&repo, None).await?;

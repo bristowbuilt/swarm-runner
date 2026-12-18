@@ -18,15 +18,17 @@ use swarm_core::ports::DomainEvent;
 use swarm_core::scheduler::{
     RunSnapshot, RunState, SchedulerAction, SchedulerEvent, WorkflowScheduler,
 };
-use swarm_core::spec::SpecState;
 use swarm_core::types::Rigour;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
 
-use crate::actions::{action_key, expand_action, record_discarded_council, run_action, subjects};
+use crate::actions::{
+    action_key, expand_action, record_discarded_council, reset_ticket_worktree, respec_ticket,
+    run_action, subjects,
+};
 use crate::context::{Msg, RunCtx};
 use crate::error::EngineError;
-use crate::{flow_build, flow_spec, recover, sync};
+use crate::{recover, sync};
 
 /// A live run: its shared context and event-loop task.
 pub(crate) struct RunRuntime {
@@ -49,8 +51,9 @@ impl RunRuntime {
 
 struct RunLoop {
     ctx: Arc<RunCtx>,
-    /// Every action task running, by its dedup key.
-    inflight: HashMap<String, SchedulerAction>,
+    /// Every action task running, by its dedup key and monotonic spawn id.
+    inflight: HashMap<String, (u64, SchedulerAction)>,
+    next_task_id: u64,
     /// Every action task of the run, aborted when the run ends or the engine shuts down.
     tasks: JoinSet<()>,
     /// Why the scheduler last refused a task's event (the likely cause of a stall).
@@ -77,6 +80,7 @@ async fn run_loop(ctx: Arc<RunCtx>, mut rx: mpsc::UnboundedReceiver<Msg>, rederi
     let mut lp = RunLoop {
         ctx: Arc::clone(&ctx),
         inflight: HashMap::new(),
+        next_task_id: 0,
         tasks: JoinSet::new(),
         last_rejection: None,
         rederive,
@@ -113,6 +117,7 @@ async fn run_loop(ctx: Arc<RunCtx>, mut rx: mpsc::UnboundedReceiver<Msg>, rederi
                 let _sent = reply.send(applied && !ctx.snap().state.is_terminal());
             }
             Msg::ParkIfPaused { action, reply } => {
+                let key = action_key(&action);
                 let state = ctx.snap().state;
                 let parked = if state.is_terminal() {
                     true
@@ -123,10 +128,15 @@ async fn run_loop(ctx: Arc<RunCtx>, mut rx: mpsc::UnboundedReceiver<Msg>, rederi
                 } else {
                     false
                 };
+                if parked {
+                    lp.inflight.remove(&key);
+                }
                 let _sent = reply.send(parked);
             }
-            Msg::Done { key } => {
-                lp.inflight.remove(&key);
+            Msg::Done { key, id } => {
+                if lp.inflight.get(&key).is_some_and(|(cur, _)| *cur == id) {
+                    lp.inflight.remove(&key);
+                }
                 while lp.tasks.try_join_next().is_some() {}
                 lp.check_stall().await;
             }
@@ -161,7 +171,7 @@ impl RunLoop {
         match &mut event {
             SchedulerEvent::StepRerunRequested { inflight, .. }
             | SchedulerEvent::ModelReassigned { inflight, .. } => {
-                *inflight = self.inflight.values().cloned().collect();
+                *inflight = self.inflight.values().map(|(_, a)| a.clone()).collect();
             }
             _ => {}
         }
@@ -173,10 +183,12 @@ impl RunLoop {
                 self.stall_rederived = false;
                 match &event {
                     SchedulerEvent::TicketRetried { ticket_id, .. } => {
-                        self.reset_worktree(ticket_id).await;
+                        let busy = self.ticket_busy(ticket_id);
+                        reset_ticket_worktree(&self.ctx, ticket_id, busy).await;
                     }
                     SchedulerEvent::TicketRespecced { ticket_id, reason } => {
-                        self.respec_ticket(&prev, ticket_id, reason).await;
+                        let busy = self.ticket_busy(ticket_id);
+                        respec_ticket(&self.ctx, &prev, ticket_id, reason, busy).await;
                     }
                     SchedulerEvent::RunSteered {
                         channel,
@@ -236,74 +248,9 @@ impl RunLoop {
 
     /// Whether a (non-coordinator) task of `ticket` is still running in its worktree.
     fn ticket_busy(&self, ticket: &TicketId) -> bool {
-        self.inflight.iter().any(|(key, action)| {
+        self.inflight.iter().any(|(key, (_, action))| {
             !key.starts_with("exc:") && subjects(action).iter().any(|s| s == ticket.as_str())
         })
-    }
-
-    /// A re-specced ticket restarts from the prior spec commit (builder code discarded) and
-    /// both its spec author and builder are told why.
-    async fn respec_ticket(&self, prev: &RunSnapshot, ticket: &TicketId, reason: &str) {
-        self.prepare_respec_worktree(prev, ticket).await;
-        if let Ok(member) = flow_spec::spec_author_name(ticket) {
-            let body = format!("respec requested: {reason}");
-            self.ctx.feedback(member.as_str(), &body).await;
-        }
-        if let Ok(member) = flow_build::builder_name(ticket) {
-            let body = format!(
-                "ticket '{ticket}' was re-specced ({reason}); the worktree was reset for the updated locked spec — implement cleanly against the new spec once locked"
-            );
-            self.ctx.feedback(member.as_str(), &body).await;
-        }
-    }
-
-    /// Recreates `builders/<ticket>` at the last locked/reviewing spec commit; without one
-    /// (or on error) `flow_spec::author` falls back to the ticket base.
-    async fn prepare_respec_worktree(&self, prev: &RunSnapshot, ticket: &TicketId) {
-        if self.ticket_busy(ticket) {
-            return;
-        }
-        self.reset_worktree(ticket).await;
-        let prev_spec_commit = prev
-            .specs
-            .iter()
-            .rev()
-            .find(|s| {
-                &s.ticket_id == ticket
-                    && matches!(s.state, SpecState::Locked | SpecState::Reviewing)
-            })
-            .map(|s| s.commit_sha.clone());
-        let Some(spec_sha) = prev_spec_commit else {
-            return;
-        };
-        let workspaces = &self.ctx.workspaces;
-        if workspaces.builders_dir().join(ticket.as_str()).exists() {
-            return;
-        }
-        if let Err(err) = workspaces
-            .create_ticket_worktree(ticket, &spec_sha, true)
-            .await
-        {
-            tracing::warn!(%err, %ticket, "cannot recreate the re-specced ticket's worktree");
-        }
-    }
-
-    /// A retried ticket starts over in a fresh `builders/<ticket>` (unless one of its tasks
-    /// is still running in it; that task's result is then dropped as stale).
-    async fn reset_worktree(&self, ticket: &TicketId) {
-        if self.ticket_busy(ticket)
-            || !self
-                .ctx
-                .workspaces
-                .builders_dir()
-                .join(ticket.as_str())
-                .exists()
-        {
-            return;
-        }
-        if let Err(err) = self.ctx.workspaces.remove_ticket_worktree(ticket).await {
-            tracing::warn!(%err, %ticket, "cannot reset the retried ticket's worktree");
-        }
     }
 
     async fn execute(&mut self, action: SchedulerAction) {
@@ -349,7 +296,9 @@ impl RunLoop {
                 tracing::warn!(%key, "action already in flight; skipping duplicate spawn");
                 continue;
             }
-            self.inflight.insert(key.clone(), action.clone());
+            let id = self.next_task_id;
+            self.next_task_id = self.next_task_id.wrapping_add(1);
+            self.inflight.insert(key.clone(), (id, action.clone()));
             let ctx = Arc::clone(&self.ctx);
             self.tasks.spawn(async move {
                 if let Err(err) = run_action(&ctx, action).await {
@@ -358,7 +307,7 @@ impl RunLoop {
                     };
                     drop(ctx.tx.send(msg));
                 }
-                drop(ctx.tx.send(Msg::Done { key }));
+                drop(ctx.tx.send(Msg::Done { key, id }));
             });
         }
     }
@@ -399,7 +348,11 @@ impl RunLoop {
     /// Spawns the snapshot's pending work, minus what is already in flight: a subject (a
     /// ticket, the plan, the final checks, a judge, the audit, the fix) never runs twice.
     fn spawn_pending(&mut self) {
-        let busy: Vec<String> = self.inflight.values().flat_map(subjects).collect();
+        let busy: Vec<String> = self
+            .inflight
+            .values()
+            .flat_map(|(_, a)| subjects(a))
+            .collect();
         for action in recover::pending_actions(&self.ctx.snap()) {
             let action = match action {
                 SchedulerAction::StartBlindCouncil {

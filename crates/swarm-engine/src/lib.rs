@@ -39,6 +39,8 @@ mod review_batches;
 mod review_generated;
 mod review_input;
 mod runtime;
+#[cfg(test)]
+mod runtime_tests;
 mod supervisor;
 mod sync;
 mod time;

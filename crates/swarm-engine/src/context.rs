@@ -186,9 +186,10 @@ pub(crate) enum Msg {
         action: SchedulerAction,
         reply: oneshot::Sender<bool>,
     },
-    /// A task finished (its events were sent before this).
+    /// A task finished (its events were sent before this); `id` matches its spawn.
     Done {
         key: String,
+        id: u64,
     },
     /// A task failed; surfaced as `DomainEvent::RunError`.
     Failed {

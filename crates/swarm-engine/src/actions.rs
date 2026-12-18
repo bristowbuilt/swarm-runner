@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use swarm_core::council::CouncilRound;
-use swarm_core::scheduler::{CoordinatorException, SchedulerAction};
+use swarm_core::ids::TicketId;
+use swarm_core::scheduler::{CoordinatorException, RunSnapshot, SchedulerAction};
+use swarm_core::spec::SpecState;
 
 use crate::context::RunCtx;
 use crate::error::EngineError;
@@ -66,6 +68,69 @@ pub(crate) async fn record_discarded_council(
         .await
     {
         tracing::warn!(%err, "cannot record discarded council round on the board");
+    }
+}
+
+/// A re-specced ticket restarts from the prior spec commit (builder code discarded) and
+/// both its spec author and builder are told why.
+pub(crate) async fn respec_ticket(
+    ctx: &RunCtx,
+    prev: &RunSnapshot,
+    ticket: &TicketId,
+    reason: &str,
+    busy: bool,
+) {
+    prepare_respec_worktree(ctx, prev, ticket, busy).await;
+    if let Ok(member) = flow_spec::spec_author_name(ticket) {
+        let body = format!("respec requested: {reason}");
+        ctx.feedback(member.as_str(), &body).await;
+    }
+    if let Ok(member) = flow_build::builder_name(ticket) {
+        let body = format!(
+            "ticket '{ticket}' was re-specced ({reason}); the worktree was reset for the updated locked spec — implement cleanly against the new spec once locked"
+        );
+        ctx.feedback(member.as_str(), &body).await;
+    }
+}
+
+/// Recreates `builders/<ticket>` at the last locked/reviewing spec commit; without one
+/// (or on error) `flow_spec::author` falls back to the ticket base.
+async fn prepare_respec_worktree(ctx: &RunCtx, prev: &RunSnapshot, ticket: &TicketId, busy: bool) {
+    if busy {
+        return;
+    }
+    reset_ticket_worktree(ctx, ticket, false).await;
+    let prev_spec_commit = prev
+        .specs
+        .iter()
+        .rev()
+        .find(|s| {
+            &s.ticket_id == ticket && matches!(s.state, SpecState::Locked | SpecState::Reviewing)
+        })
+        .map(|s| s.commit_sha.clone());
+    let Some(spec_sha) = prev_spec_commit else {
+        return;
+    };
+    let workspaces = &ctx.workspaces;
+    if workspaces.builders_dir().join(ticket.as_str()).exists() {
+        return;
+    }
+    if let Err(err) = workspaces
+        .create_ticket_worktree(ticket, &spec_sha, true)
+        .await
+    {
+        tracing::warn!(%err, %ticket, "cannot recreate the re-specced ticket's worktree");
+    }
+}
+
+/// A retried ticket starts over in a fresh `builders/<ticket>` (unless one of its tasks
+/// is still running in it; that task's result is then dropped as stale).
+pub(crate) async fn reset_ticket_worktree(ctx: &RunCtx, ticket: &TicketId, busy: bool) {
+    if busy || !ctx.workspaces.builders_dir().join(ticket.as_str()).exists() {
+        return;
+    }
+    if let Err(err) = ctx.workspaces.remove_ticket_worktree(ticket).await {
+        tracing::warn!(%err, %ticket, "cannot reset the retried ticket's worktree");
     }
 }
 
