@@ -62,23 +62,24 @@ impl EngineManager {
                 .post_message(channel, actor.as_str(), message, &now_utc())
                 .await?;
         }
+        let mut emit = Vec::new();
         if prev.state != snap.state {
-            let ev = DomainEvent::RunStateChanged {
+            emit.push(DomainEvent::RunStateChanged {
                 run_id: run_id.clone(),
                 state: snap.state,
-            };
-            store.append_event(&ev, &now_utc()).await?;
-            let _no_subscribers = self.shared.events.send(ev);
+            });
         }
         for r in snap
             .model_reassignments
             .iter()
             .skip(prev.model_reassignments.len())
         {
-            let ev = DomainEvent::ModelReassigned {
+            emit.push(DomainEvent::ModelReassigned {
                 run_id: run_id.clone(),
                 reassignment: r.clone(),
-            };
+            });
+        }
+        for ev in emit {
             store.append_event(&ev, &now_utc()).await?;
             let _no_subscribers = self.shared.events.send(ev);
         }
@@ -262,19 +263,7 @@ impl EngineManager {
                     .to_owned(),
             ));
         }
-        let reassignment = self
-            .build_reassignment(
-                run_id,
-                &snap,
-                spec.target,
-                spec.driver,
-                &spec.provider,
-                &spec.model,
-                spec.override_family_rule,
-                spec.reason,
-                actor,
-            )
-            .await?;
+        let reassignment = self.build_reassignment(run_id, &snap, spec).await?;
         self.advance(
             run_id,
             SchedulerEvent::ModelReassigned {
@@ -300,58 +289,53 @@ impl EngineManager {
             Some(t) => t,
             None => self.infer_card_turn_target(run_id, &snap, card_id).await?,
         };
-        self.build_reassignment(
-            run_id,
-            &snap,
+        let spec = ReassignModelSpec {
             target,
-            input.driver,
-            &input.provider,
-            &input.model,
-            input.override_family_rule,
-            input.reason,
+            driver: input.driver,
+            provider: input.provider,
+            model: input.model,
+            override_family_rule: input.override_family_rule,
+            reason: input.reason,
             actor,
-        )
-        .await
+        };
+        self.build_reassignment(run_id, &snap, spec).await
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "shared reassignment resolution helper for reassign_model and card approval"
-    )]
     async fn build_reassignment(
         &self,
         run_id: &RunId,
         snap: &RunSnapshot,
-        target: ModelTarget,
-        driver: Option<DriverKind>,
-        provider: &str,
-        model: &str,
-        override_family_rule: bool,
-        reason: Option<String>,
-        actor: Actor,
+        spec: ReassignModelSpec,
     ) -> Result<ModelReassignment, EngineError> {
         let (config, available) = self.effective_config_and_drivers(run_id).await?;
         let members = self.list_members(run_id).await?;
-        let blinded = is_blind_target(snap, &members, &target);
-        let choice = resolve_model_choice(&config, &available, driver, provider, model, blinded)?;
+        let blinded = is_blind_target(snap, &members, &spec.target);
+        let choice = resolve_model_choice(
+            &config,
+            &available,
+            spec.driver,
+            &spec.provider,
+            &spec.model,
+            blinded,
+        )?;
         let family_rule_override = validate_reassignment(
             &config,
             &available,
             snap,
             &members,
-            &target,
+            &spec.target,
             &choice,
-            override_family_rule,
+            spec.override_family_rule,
         )?;
         Ok(ModelReassignment {
-            target,
+            target: spec.target,
             driver: choice.driver,
             provider: choice.provider,
             model: choice.model,
             family: choice.family,
             family_rule_override,
-            actor,
-            reason,
+            actor: spec.actor.external(),
+            reason: spec.reason,
             created_at_utc: now_utc(),
         })
     }

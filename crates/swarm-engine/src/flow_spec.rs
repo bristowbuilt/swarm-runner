@@ -347,26 +347,18 @@ async fn run_spec_review_batches(
         followup,
         MAX_SPEC_COVERAGE_FOLLOWUPS,
         |batch, idx, total| {
-            let batch_note = if total > 1 {
-                format!(" (batch {idx} of {total})")
-            } else {
-                String::new()
-            };
+            let note = crate::review_batches::batch_note(idx, total, false);
             format!(
-                "{brief}\n{manifest}\n## Spec diff{batch_note}\n```diff\n{}```\n\nInclude \
+                "{brief}\n{manifest}\n## Spec diff{note}\n```diff\n{}```\n\nInclude \
                  `reviewed_files` with the exact repo-relative paths of every hand-written file \
                  you reviewed.\n",
                 batch.render_diff()
             )
         },
         |batch, idx, total, missing| {
-            let batch_note = if total > 1 {
-                format!(" (follow-up batch {idx} of {total})")
-            } else {
-                " (follow-up for unreviewed files)".to_owned()
-            };
+            let note = crate::review_batches::batch_note(idx, total, true);
             format!(
-                "{brief}\n{manifest}\n## Spec diff{batch_note}\nYour previous verdict missed \
+                "{brief}\n{manifest}\n## Spec diff{note}\nYour previous verdict missed \
                  these hand-written files: {}.\nReview them below and list them in \
                  `reviewed_files`:\n```diff\n{}```\n",
                 missing.join(", "),

@@ -17,6 +17,16 @@ use crate::review_input::{
 };
 use crate::supervisor::TurnSpec;
 
+/// Human-readable batch suffix for initial and follow-up review prompts.
+pub(crate) fn batch_note(idx: usize, total: usize, followup: bool) -> String {
+    match (followup, total > 1) {
+        (false, true) => format!(" (batch {idx} of {total})"),
+        (false, false) => String::new(),
+        (true, true) => format!(" (follow-up batch {idx} of {total})"),
+        (true, false) => " (follow-up for unreviewed files)".to_owned(),
+    }
+}
+
 /// Outcome of a batched verifier pass after initial batches and bounded coverage follow-ups.
 pub(crate) struct BatchReviewOutcome<T> {
     pub last_reply: Option<T>,

@@ -332,26 +332,18 @@ async fn run_diff_review_batches(
         followup,
         MAX_DIFF_COVERAGE_FOLLOWUPS,
         |batch, idx, total| {
-            let batch_note = if total > 1 {
-                format!(" (batch {idx} of {total})")
-            } else {
-                String::new()
-            };
+            let note = crate::review_batches::batch_note(idx, total, false);
             format!(
-                "{ticket_prompt}\n## Commit under review: {commit}{batch_note}\n{manifest}\n\
+                "{ticket_prompt}\n## Commit under review: {commit}{note}\n{manifest}\n\
                  ```diff\n{}```\n\nInclude `reviewed_files` with the exact repo-relative paths of \
                  every hand-written file you reviewed.\n",
                 batch.render_diff()
             )
         },
         |batch, idx, total, missing| {
-            let batch_note = if total > 1 {
-                format!(" (follow-up batch {idx} of {total})")
-            } else {
-                " (follow-up for unreviewed files)".to_owned()
-            };
+            let note = crate::review_batches::batch_note(idx, total, true);
             format!(
-                "{ticket_prompt}\n## Commit under review: {commit}{batch_note}\n{manifest}\n\
+                "{ticket_prompt}\n## Commit under review: {commit}{note}\n{manifest}\n\
                  Your previous sign-off missed these hand-written files: {}.\n\
                  Review them below and list them in `reviewed_files`:\n\
                  ```diff\n{}```\n",
