@@ -178,6 +178,65 @@ fn repo(id: &str) -> Result<RepoId, AppError> {
     Ok(RepoId::parse(id)?)
 }
 
+macro_rules! actor_body {
+    ($(async fn $fn:ident($req:ty) -> $ret:ty => $svc:ident;)*) => {
+        $(
+            async fn $fn(State(s): S, CallerActor(actor): CallerActor, Body(req): Body<$req>) -> R<$ret> {
+                Ok(Json(s.$svc(req, actor).await?))
+            }
+        )*
+    };
+}
+
+macro_rules! run_action {
+    ($(async fn $fn:ident -> $ret:ty;)*) => {
+        $(
+            async fn $fn(State(s): S, CallerActor(actor): CallerActor, Path(id): Path<String>) -> R<$ret> {
+                Ok(Json(s.$fn(&run(&id)?, actor).await?))
+            }
+        )*
+    };
+}
+
+macro_rules! run_body {
+    ($(async fn $fn:ident($req:ty) -> $ret:ty;)*) => {
+        $(
+            async fn $fn(
+                State(s): S,
+                CallerActor(actor): CallerActor,
+                Path(id): Path<String>,
+                Body(req): Body<$req>,
+            ) -> R<$ret> {
+                Ok(Json(s.$fn(&run(&id)?, req, actor).await?))
+            }
+        )*
+    };
+}
+
+macro_rules! ticket_action {
+    ($(async fn $fn:ident;)*) => {
+        $(
+            async fn $fn(
+                State(s): S,
+                CallerActor(actor): CallerActor,
+                Path((id, ticket)): Path<(String, String)>,
+            ) -> R<OkResponse> {
+                Ok(Json(s.$fn(&run(&id)?, &TicketId::parse(&ticket)?, actor).await?))
+            }
+        )*
+    };
+}
+
+macro_rules! babysitter_action {
+    ($(async fn $fn:ident -> $ret:ty => $svc:ident;)*) => {
+        $(
+            async fn $fn(State(s): S, CallerActor(actor): CallerActor, Path(id): Path<String>) -> R<$ret> {
+                Ok(Json(s.$svc(&id, actor).await?))
+            }
+        )*
+    };
+}
+
 async fn health(State(s): S) -> R<HealthResponse> {
     Ok(Json(s.health().await?))
 }
@@ -186,12 +245,34 @@ async fn list_repos(State(s): S) -> R<ReposResponse> {
     Ok(Json(s.list_repos().await?))
 }
 
-async fn register_repo(
-    State(s): S,
-    CallerActor(actor): CallerActor,
-    Body(req): Body<RegisterRepoRequest>,
-) -> R<HubRepoEntry> {
-    Ok(Json(s.register_repo(req, actor).await?))
+actor_body! {
+    async fn register_repo(RegisterRepoRequest) -> HubRepoEntry => register_repo;
+    async fn launch_run(LaunchRunRequest) -> LaunchRunResponse => launch_run;
+    async fn start_babysitter(StartBabysitterRequest) -> PrBabysitterRecord => start_pr_babysitter;
+    async fn gc(GcRequest) -> GcReport => gc;
+}
+
+run_action! {
+    async fn pause_run -> OkResponse;
+    async fn resume_run -> OkResponse;
+    async fn cancel_run -> OkResponse;
+    async fn apply_run -> ApplyOutcome;
+}
+
+run_body! {
+    async fn reassign_model(ReassignModelRequest) -> ModelReassignment;
+    async fn steer_run(SteerRequest) -> OkResponse;
+}
+
+ticket_action! {
+    async fn retry_ticket;
+    async fn cancel_ticket;
+}
+
+babysitter_action! {
+    async fn step_babysitter -> BabysitterStepResponse => step_pr_babysitter;
+    async fn stop_babysitter -> PrBabysitterRecord => stop_pr_babysitter;
+    async fn restart_babysitter -> PrBabysitterRecord => restart_pr_babysitter;
 }
 
 async fn update_repo(
@@ -213,14 +294,6 @@ async fn delete_repo(
 
 async fn list_runs(State(s): S, Params(f): Params<RepoFilter>) -> R<RunsResponse> {
     Ok(Json(s.list_runs(f.repo_id.as_ref()).await?))
-}
-
-async fn launch_run(
-    State(s): S,
-    CallerActor(actor): CallerActor,
-    Body(req): Body<LaunchRunRequest>,
-) -> R<LaunchRunResponse> {
-    Ok(Json(s.launch_run(req, actor).await?))
 }
 
 async fn run_snapshot(State(s): S, Path(id): Path<String>) -> R<RunSnapshotResponse> {
@@ -246,56 +319,6 @@ async fn rerun_step(
     Ok(Json(s.rerun_step(&run(&id)?, &step_id, actor).await?))
 }
 
-async fn reassign_model(
-    State(s): S,
-    CallerActor(actor): CallerActor,
-    Path(id): Path<String>,
-    Body(req): Body<ReassignModelRequest>,
-) -> R<ModelReassignment> {
-    Ok(Json(s.reassign_model(&run(&id)?, req, actor).await?))
-}
-
-async fn pause_run(
-    State(s): S,
-    CallerActor(actor): CallerActor,
-    Path(id): Path<String>,
-) -> R<OkResponse> {
-    Ok(Json(s.pause_run(&run(&id)?, actor).await?))
-}
-
-async fn resume_run(
-    State(s): S,
-    CallerActor(actor): CallerActor,
-    Path(id): Path<String>,
-) -> R<OkResponse> {
-    Ok(Json(s.resume_run(&run(&id)?, actor).await?))
-}
-
-async fn cancel_run(
-    State(s): S,
-    CallerActor(actor): CallerActor,
-    Path(id): Path<String>,
-) -> R<OkResponse> {
-    Ok(Json(s.cancel_run(&run(&id)?, actor).await?))
-}
-
-async fn apply_run(
-    State(s): S,
-    CallerActor(actor): CallerActor,
-    Path(id): Path<String>,
-) -> R<ApplyOutcome> {
-    Ok(Json(s.apply_run(&run(&id)?, actor).await?))
-}
-
-async fn steer_run(
-    State(s): S,
-    CallerActor(actor): CallerActor,
-    Path(id): Path<String>,
-    Body(req): Body<SteerRequest>,
-) -> R<OkResponse> {
-    Ok(Json(s.steer_run(&run(&id)?, req, actor).await?))
-}
-
 async fn land_pr(
     State(s): S,
     CallerActor(actor): CallerActor,
@@ -305,24 +328,6 @@ async fn land_pr(
     // The body is optional: an empty POST lands a ready (non-draft) PR.
     let req = body.map(|Body(req)| req).unwrap_or_default();
     Ok(Json(s.land_pr(&run(&id)?, req, actor).await?))
-}
-
-async fn retry_ticket(
-    State(s): S,
-    CallerActor(actor): CallerActor,
-    Path((id, ticket)): Path<(String, String)>,
-) -> R<OkResponse> {
-    let ticket = TicketId::parse(&ticket)?;
-    Ok(Json(s.retry_ticket(&run(&id)?, &ticket, actor).await?))
-}
-
-async fn cancel_ticket(
-    State(s): S,
-    CallerActor(actor): CallerActor,
-    Path((id, ticket)): Path<(String, String)>,
-) -> R<OkResponse> {
-    let ticket = TicketId::parse(&ticket)?;
-    Ok(Json(s.cancel_ticket(&run(&id)?, &ticket, actor).await?))
 }
 
 async fn list_decisions(State(s): S, Params(f): Params<RunFilter>) -> R<DecisionsResponse> {
@@ -343,46 +348,6 @@ async fn resolve_decision(
 
 async fn list_babysitters(State(s): S, Params(f): Params<RepoFilter>) -> R<BabysittersResponse> {
     Ok(Json(s.list_pr_babysitters(f.repo_id.as_ref()).await?))
-}
-
-async fn start_babysitter(
-    State(s): S,
-    CallerActor(actor): CallerActor,
-    Body(req): Body<StartBabysitterRequest>,
-) -> R<PrBabysitterRecord> {
-    Ok(Json(s.start_pr_babysitter(req, actor).await?))
-}
-
-async fn step_babysitter(
-    State(s): S,
-    CallerActor(actor): CallerActor,
-    Path(id): Path<String>,
-) -> R<BabysitterStepResponse> {
-    Ok(Json(s.step_pr_babysitter(&id, actor).await?))
-}
-
-async fn stop_babysitter(
-    State(s): S,
-    CallerActor(actor): CallerActor,
-    Path(id): Path<String>,
-) -> R<PrBabysitterRecord> {
-    Ok(Json(s.stop_pr_babysitter(&id, actor).await?))
-}
-
-async fn restart_babysitter(
-    State(s): S,
-    CallerActor(actor): CallerActor,
-    Path(id): Path<String>,
-) -> R<PrBabysitterRecord> {
-    Ok(Json(s.restart_pr_babysitter(&id, actor).await?))
-}
-
-async fn gc(
-    State(s): S,
-    CallerActor(actor): CallerActor,
-    Body(req): Body<GcRequest>,
-) -> R<GcReport> {
-    Ok(Json(s.gc(req, actor).await?))
 }
 
 async fn doctor(State(s): S, Params(f): Params<DoctorFilter>) -> R<DoctorResponse> {

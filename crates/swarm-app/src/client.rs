@@ -195,6 +195,16 @@ impl HubHttpClient {
         self.call(Method::POST, path, &[], Some(body)).await
     }
 
+    async fn get_filtered<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        key: &str,
+        val: Option<&str>,
+    ) -> Result<T, AppError> {
+        let query: Vec<(&str, &str)> = val.map(|v| (key, v)).into_iter().collect();
+        self.get(path, &query).await
+    }
+
     pub async fn health(&self) -> Result<HealthResponse, AppError> {
         self.get("/health", &[]).await
     }
@@ -212,21 +222,23 @@ impl HubHttpClient {
         id: &RepoId,
         req: UpdateRepoRequest,
     ) -> Result<HubRepoEntry, AppError> {
-        let path = format!("/api/repos/{id}");
-        self.call(Method::PATCH, &path, &[], Some(&req)).await
+        self.call(Method::PATCH, &format!("/api/repos/{id}"), &[], Some(&req))
+            .await
     }
 
     pub async fn delete_repo(&self, id: &RepoId) -> Result<DeletedResponse, AppError> {
-        let path = format!("/api/repos/{id}");
-        self.call(Method::DELETE, &path, &[], None::<&()>).await
+        self.call(
+            Method::DELETE,
+            &format!("/api/repos/{id}"),
+            &[],
+            None::<&()>,
+        )
+        .await
     }
 
     pub async fn list_runs(&self, repo_id: Option<&RepoId>) -> Result<RunsResponse, AppError> {
-        let query: Vec<(&str, &str)> = repo_id
-            .map(|id| ("repo_id", id.as_str()))
-            .into_iter()
-            .collect();
-        self.get("/api/runs", &query).await
+        self.get_filtered("/api/runs", "repo_id", repo_id.map(RepoId::as_str))
+            .await
     }
 
     pub async fn launch_run(&self, req: LaunchRunRequest) -> Result<LaunchRunResponse, AppError> {
@@ -242,85 +254,23 @@ impl HubHttpClient {
         run_id: &RunId,
         step_id: Option<&str>,
     ) -> Result<StepsResponse, AppError> {
-        let query: Vec<(&str, &str)> = step_id.map(|id| ("step_id", id)).into_iter().collect();
-        self.get(&format!("/api/runs/{run_id}/steps"), &query).await
+        self.get_filtered(&format!("/api/runs/{run_id}/steps"), "step_id", step_id)
+            .await
     }
 
     pub async fn rerun_step(&self, run_id: &RunId, step_id: &str) -> Result<OkResponse, AppError> {
-        let clean = !step_id.is_empty()
-            && step_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-        if !clean {
-            return Err(AppError::InvalidInput(format!(
-                "invalid step id: '{step_id}'"
-            )));
-        }
+        validate_slug(step_id, "step id")?;
         let body = RerunStepRequest { actor: None };
         self.post(&format!("/api/runs/{run_id}/steps/{step_id}/rerun"), &body)
             .await
-    }
-
-    pub async fn reassign_model(
-        &self,
-        run_id: &RunId,
-        req: ReassignModelRequest,
-    ) -> Result<ModelReassignment, AppError> {
-        self.post(&format!("/api/runs/{run_id}/models/reassign"), &req)
-            .await
-    }
-
-    pub async fn pause_run(&self, run_id: &RunId) -> Result<OkResponse, AppError> {
-        self.post(&format!("/api/runs/{run_id}/pause"), &()).await
-    }
-
-    pub async fn resume_run(&self, run_id: &RunId) -> Result<OkResponse, AppError> {
-        self.post(&format!("/api/runs/{run_id}/resume"), &()).await
-    }
-
-    pub async fn cancel_run(&self, run_id: &RunId) -> Result<OkResponse, AppError> {
-        self.post(&format!("/api/runs/{run_id}/cancel"), &()).await
-    }
-
-    pub async fn apply_run(&self, run_id: &RunId) -> Result<ApplyOutcome, AppError> {
-        self.post(&format!("/api/runs/{run_id}/apply"), &()).await
-    }
-
-    pub async fn steer_run(
-        &self,
-        run_id: &RunId,
-        req: SteerRequest,
-    ) -> Result<OkResponse, AppError> {
-        self.post(&format!("/api/runs/{run_id}/steer"), &req).await
-    }
-
-    pub async fn retry_ticket(
-        &self,
-        run_id: &RunId,
-        ticket_id: &TicketId,
-    ) -> Result<OkResponse, AppError> {
-        let path = format!("/api/runs/{run_id}/tickets/{ticket_id}/retry");
-        self.post(&path, &()).await
-    }
-
-    pub async fn cancel_ticket(
-        &self,
-        run_id: &RunId,
-        ticket_id: &TicketId,
-    ) -> Result<OkResponse, AppError> {
-        let path = format!("/api/runs/{run_id}/tickets/{ticket_id}/cancel");
-        self.post(&path, &()).await
     }
 
     pub async fn list_decisions(
         &self,
         run_id: Option<&RunId>,
     ) -> Result<DecisionsResponse, AppError> {
-        let query: Vec<(&str, &str)> = run_id
-            .map(|id| ("run_id", id.as_str()))
-            .into_iter()
-            .collect();
-        self.get("/api/decisions", &query).await
+        self.get_filtered("/api/decisions", "run_id", run_id.map(RunId::as_str))
+            .await
     }
 
     pub async fn resolve_decision(
@@ -329,28 +279,23 @@ impl HubHttpClient {
         card_id: &DecisionCardId,
         req: ResolveDecisionRequest,
     ) -> Result<OkResponse, AppError> {
-        let path = format!("/api/runs/{run_id}/decisions/{card_id}/resolve");
-        self.post(&path, &req).await
-    }
-
-    pub async fn land_pr(
-        &self,
-        run_id: &RunId,
-        req: PrLandRequest,
-    ) -> Result<PullRequestInfo, AppError> {
-        self.post(&format!("/api/runs/{run_id}/pr-land"), &req)
-            .await
+        self.post(
+            &format!("/api/runs/{run_id}/decisions/{card_id}/resolve"),
+            &req,
+        )
+        .await
     }
 
     pub async fn list_pr_babysitters(
         &self,
         repo_id: Option<&RepoId>,
     ) -> Result<BabysittersResponse, AppError> {
-        let query: Vec<(&str, &str)> = repo_id
-            .map(|id| ("repo_id", id.as_str()))
-            .into_iter()
-            .collect();
-        self.get("/api/pr-babysitters", &query).await
+        self.get_filtered(
+            "/api/pr-babysitters",
+            "repo_id",
+            repo_id.map(RepoId::as_str),
+        )
+        .await
     }
 
     pub async fn start_pr_babysitter(
@@ -358,18 +303,6 @@ impl HubHttpClient {
         req: StartBabysitterRequest,
     ) -> Result<PrBabysitterRecord, AppError> {
         self.post("/api/pr-babysitters", &req).await
-    }
-
-    pub async fn step_pr_babysitter(&self, id: &str) -> Result<BabysitterStepResponse, AppError> {
-        self.post(&babysitter_path(id, "step")?, &()).await
-    }
-
-    pub async fn stop_pr_babysitter(&self, id: &str) -> Result<PrBabysitterRecord, AppError> {
-        self.post(&babysitter_path(id, "stop")?, &()).await
-    }
-
-    pub async fn restart_pr_babysitter(&self, id: &str) -> Result<PrBabysitterRecord, AppError> {
-        self.post(&babysitter_path(id, "restart")?, &()).await
     }
 
     pub async fn gc(&self, req: GcRequest) -> Result<GcReport, AppError> {
@@ -390,6 +323,62 @@ impl HubHttpClient {
         }
         self.get("/api/doctor", &query).await
     }
+}
+
+macro_rules! client_routes {
+    (
+        run_post: [$(($rfn:ident, $rseg:literal) -> $rret:ty;)*]
+        run_body: [$(($bfn:ident, $bseg:literal, $breq:ty) -> $bret:ty;)*]
+        ticket_post: [$(($tfn:ident, $tseg:literal);)*]
+        sitter_post: [$(($sfn:ident, $sseg:literal) -> $sret:ty;)*]
+    ) => {
+        impl HubHttpClient {
+            $(
+                pub async fn $rfn(&self, run_id: &RunId) -> Result<$rret, AppError> {
+                    self.post(&format!("/api/runs/{run_id}/{}", $rseg), &()).await
+                }
+            )*
+            $(
+                pub async fn $bfn(&self, run_id: &RunId, req: $breq) -> Result<$bret, AppError> {
+                    self.post(&format!("/api/runs/{run_id}/{}", $bseg), &req).await
+                }
+            )*
+            $(
+                pub async fn $tfn(&self, run_id: &RunId, ticket_id: &TicketId) -> Result<OkResponse, AppError> {
+                    self.post(&format!("/api/runs/{run_id}/tickets/{ticket_id}/{}", $tseg), &()).await
+                }
+            )*
+            $(
+                pub async fn $sfn(&self, id: &str) -> Result<$sret, AppError> {
+                    validate_slug(id, "PR babysitter id")?;
+                    self.post(&format!("/api/pr-babysitters/{id}/{}", $sseg), &()).await
+                }
+            )*
+        }
+    };
+}
+
+client_routes! {
+    run_post: [
+        (pause_run, "pause") -> OkResponse;
+        (resume_run, "resume") -> OkResponse;
+        (cancel_run, "cancel") -> OkResponse;
+        (apply_run, "apply") -> ApplyOutcome;
+    ]
+    run_body: [
+        (reassign_model, "models/reassign", ReassignModelRequest) -> ModelReassignment;
+        (steer_run, "steer", SteerRequest) -> OkResponse;
+        (land_pr, "pr-land", PrLandRequest) -> PullRequestInfo;
+    ]
+    ticket_post: [
+        (retry_ticket, "retry");
+        (cancel_ticket, "cancel");
+    ]
+    sitter_post: [
+        (step_pr_babysitter, "step") -> BabysitterStepResponse;
+        (stop_pr_babysitter, "stop") -> PrBabysitterRecord;
+        (restart_pr_babysitter, "restart") -> PrBabysitterRecord;
+    ]
 }
 
 /// Whether the `hub_home` a Hub reports on `/health` is `expected` (canonical paths when
@@ -416,18 +405,16 @@ pub async fn hub_serves_home(base_url: &str, hub_home: &Path) -> bool {
     }
 }
 
-/// Babysitter ids (`<repo-id>-pr-<n>`) go into the URL path, so they must be plain slugs.
-fn babysitter_path(id: &str, action: &str) -> Result<String, AppError> {
-    let plain = !id.is_empty()
-        && id
+/// Validates a URL path segment slug (`step_id`, PR babysitter id).
+fn validate_slug(value: &str, kind: &str) -> Result<(), AppError> {
+    let plain = !value.is_empty()
+        && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     if !plain {
-        return Err(AppError::InvalidInput(format!(
-            "invalid PR babysitter id: '{id}'"
-        )));
+        return Err(AppError::InvalidInput(format!("invalid {kind}: '{value}'")));
     }
-    Ok(format!("/api/pr-babysitters/{id}/{action}"))
+    Ok(())
 }
 
 async fn decode<T: DeserializeOwned>(resp: reqwest::Response) -> Result<T, AppError> {
