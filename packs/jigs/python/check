@@ -305,15 +305,20 @@ has_pytest_dep() {
   return 1
 }
 
+# ponytail: naive heuristic for pytest vs stdlib unittest; projects can always define [checks].
 has_pytest_suite() {
-  [ -f "$dir/pytest.ini" ] || [ -f "$dir/.pytest.ini" ] || [ -f "$dir/conftest.py" ] \
-    || pyproject_has '\[tool\.pytest' \
+  { [ -f "$dir/pytest.ini" ] || [ -f "$dir/.pytest.ini" ] || [ -f "$dir/conftest.py" ] \
+    || pyproject_has '\[tool\.pytest' || has_pytest_dep \
     || { [ -f "$dir/setup.cfg" ] && grep -Eq '^\[(tool:)?pytest\]' "$dir/setup.cfg"; } \
-    || { [ -f "$dir/tox.ini" ] && grep -Eq '^\[(tool:)?pytest\]' "$dir/tox.ini"; } \
-    || has_pytest_dep \
-    || [ -n "$(cd "$dir" && find . \
-      \( -name '.git' -o -name '.venv' -o -name 'venv' -o -name '__pycache__' -o -name 'node_modules' -o -name 'target' \) -prune \
-      -o -type f -name 'conftest.py' -print 2>/dev/null | head -n 1)" ]
+    || { [ -f "$dir/tox.ini" ] && grep -Eq '^\[(tool:)?pytest\]' "$dir/tox.ini"; }; } && return 0
+  t_files=$(cd "$dir" && find . \( -name '.git' -o -name '.venv' -o -name 'venv' -o -name '__pycache__' -o -name 'node_modules' -o -name 'target' \) -prune \
+    -o -type f \( -name 'conftest.py' -o -name 'test_*.py' -o -name '*_test.py' \) -print 2>/dev/null)
+  [ -n "$t_files" ] || return 1
+  printf '%s\n' "$t_files" | grep -Eq '(^|/)conftest\.py$' && return 0
+  (cd "$dir" && printf '%s\n' "$t_files" | { has_ut=0; while IFS= read -r tf; do
+    grep -Eq '^[[:space:]]*(import[[:space:]]+([^#]*,[[:space:]]*)?pytest([[:space:],;#]|$)|from[[:space:]]+pytest([[:space:].]|$))' "$tf" && exit 0
+    grep -Fq 'unittest.TestCase' "$tf" && has_ut=1
+  done; [ "$has_ut" -eq 0 ]; })
 }
 
 # 1 + 2. Run independent lint (ruff) and static typecheck (mypy/pyright) in parallel.

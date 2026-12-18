@@ -341,16 +341,25 @@ async fn untrusted_jigs_and_missing_declared_stage_tools() -> TestResult {
             "python",
             vec![
                 ("pyproject.toml", "[tool.pytest.ini_options]\n"),
-                ("tests/test_a.py", "def test_x(): assert 1 == 2\n"),
+                ("a.py", "X = 1\n"),
             ],
             "pytest",
             miss,
         ),
         (
             "python",
+            vec![("tests/test_a.py", "def test_x(): assert 1 == 2\n")],
+            "pytest",
+            miss,
+        ),
+        (
+            "python",
             vec![
-                ("requirements-dev.txt", "pytest>=8\n"),
-                ("tests/test_a.py", "def test_x(): assert 1 == 2\n"),
+                (
+                    "tests/test_u.py",
+                    "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_ok(self):\n        self.assertEqual(1, 1)\n",
+                ),
+                ("tests/test_p.py", "import pytest\n"),
             ],
             "pytest",
             miss,
