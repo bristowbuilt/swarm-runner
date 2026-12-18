@@ -354,6 +354,28 @@ pub(crate) async fn pr_summary(
             ));
         }
     }
+    if let Some(tree) = snap.code_tree_oid.as_ref() {
+        let mut seen_kinds = Vec::new();
+        for proof in snap.proofs.iter().rev() {
+            if proof.code_tree_oid != *tree || seen_kinds.contains(&proof.kind) {
+                continue;
+            }
+            seen_kinds.push(proof.kind.clone());
+            if proof.inherited_from_baseline {
+                summary
+                    .inherited_baseline_failures
+                    .push(proof.summary.trim().to_owned());
+            }
+        }
+        summary.inherited_baseline_failures.reverse();
+    }
+    if summary.inherited_baseline_failures.is_empty() {
+        for failure in snap.known_baseline_failures() {
+            summary
+                .inherited_baseline_failures
+                .push(format!("{} (baseline)", failure.summary.trim()));
+        }
+    }
     Ok(summary)
 }
 

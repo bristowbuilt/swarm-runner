@@ -48,6 +48,9 @@ pub struct RunPrSummary {
     /// Generated/vendored files excluded from line-by-line council review.
     #[serde(default)]
     pub generated_files: Vec<String>,
+    /// Final check failures verified as inherited from an owner-acknowledged red baseline.
+    #[serde(default)]
+    pub inherited_baseline_failures: Vec<String>,
 }
 
 impl RunPrSummary {
@@ -65,6 +68,7 @@ impl RunPrSummary {
             waived_gates: Vec::new(),
             council_coverage: Vec::new(),
             generated_files: Vec::new(),
+            inherited_baseline_failures: Vec::new(),
         }
     }
 
@@ -140,8 +144,14 @@ pub fn render_pr_body(summary: &RunPrSummary) -> String {
         summary.input_tokens,
         summary.output_tokens,
     );
-    if !summary.council_coverage.is_empty() || !summary.generated_files.is_empty() {
-        out.push_str("\n### Blind council coverage\n\n");
+    if !summary.council_notes.is_empty()
+        || !summary.council_coverage.is_empty()
+        || !summary.generated_files.is_empty()
+    {
+        out.push_str("\n### Blind council\n\n");
+        for note in &summary.council_notes {
+            let _ = writeln!(out, "- {note}");
+        }
         for cov in &summary.council_coverage {
             if cov.unreviewed_files.is_empty() {
                 let _ = writeln!(
@@ -175,6 +185,12 @@ pub fn render_pr_body(summary: &RunPrSummary) -> String {
                 "- Generated / vendored files excluded from line-by-line review ({}): {list}",
                 summary.generated_files.len()
             );
+        }
+    }
+    if !summary.inherited_baseline_failures.is_empty() {
+        out.push_str("\n### Inherited baseline failures\n\n");
+        for failure in &summary.inherited_baseline_failures {
+            let _ = writeln!(out, "- {failure}");
         }
     }
     if !summary.waived_gates.is_empty() {

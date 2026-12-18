@@ -197,14 +197,22 @@ async fn fence(
     Ok(violations)
 }
 
-/// `RunFastCheck`: the jigs' fast mode on the ticket head.
+/// `RunFastCheck`: the jigs' fast mode on the ticket head (invalidating the cache first when
+/// `uncached` is requested by an explicit `RerunStep`).
 pub(crate) async fn fast_check(
     ctx: &Arc<RunCtx>,
     ticket_id: &TicketId,
     commit: &CommitSha,
+    uncached: bool,
 ) -> Result<(), EngineError> {
     let worktree = ctx.ticket_worktree(ticket_id, Some(commit)).await?;
     let check = ctx.check_ctx(&worktree, commit).await?;
+    if uncached {
+        ctx.checks.cache().invalidate(
+            &check.code_tree_oid,
+            &swarm_core::gates::ProofKind::FastCheck,
+        );
+    }
     let outcome = ctx.checks.run_fast_check(&check).await?;
     // Only a check the code failed is the builder's to fix; one that could not run is the
     // owner's (an environment card).

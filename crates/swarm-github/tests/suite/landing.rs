@@ -66,6 +66,7 @@ fn body_reports_spend_badge_and_waived_gates() {
         waived_gates: Vec::new(),
         council_coverage: Vec::new(),
         generated_files: Vec::new(),
+        inherited_baseline_failures: Vec::new(),
     };
     let plain = render_pr_body(&summary);
     assert!(plain.contains("**Goal:** Ship it"));

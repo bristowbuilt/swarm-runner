@@ -68,7 +68,7 @@ fn failed_check_evidence(snapshot: &RunSnapshot, gate: &str) -> String {
             continue;
         }
         seen.push(&p.kind);
-        if !p.passed {
+        if !p.passed && !p.inherited_from_baseline {
             let head = format!("\n\nFailed check {:?}: {}", p.kind, p.summary);
             out.push_str(&check_failure_detail(&head, p.output.as_deref()));
         }

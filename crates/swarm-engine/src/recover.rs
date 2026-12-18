@@ -12,6 +12,20 @@ use swarm_core::types::{Rigour, VerifierLens};
 /// The actions that would make progress from `snapshot` right now.
 pub(crate) fn pending_actions(snapshot: &RunSnapshot) -> Vec<SchedulerAction> {
     match snapshot.state {
+        // Restarted while the baseline check was still running: re-issue it before any kickoff.
+        RunState::Planning if !snapshot.baseline.is_settled() => {
+            match (
+                snapshot.run_root_head.clone(),
+                snapshot.code_tree_oid.clone(),
+            ) {
+                (Some(head_sha), Some(code_tree_oid)) => vec![SchedulerAction::RunBaselineCheck {
+                    head_sha,
+                    code_tree_oid,
+                    uncached: false,
+                }],
+                _ => Vec::new(),
+            }
+        }
         // A Tweak run never plans: the run loop relaunches its pre-split ticket instead.
         RunState::Planning if snapshot.tickets.is_empty() && snapshot.rigour != Rigour::Tweak => {
             vec![SchedulerAction::kickoff()]

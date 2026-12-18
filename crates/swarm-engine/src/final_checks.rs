@@ -40,17 +40,22 @@ fn check_satisfied(snap: &RunSnapshot, tree: &TreeOid, kind: &ProofKind) -> bool
 }
 
 /// `RunBaselineCheck`: runs the repo's full check on the untouched base commit (reusing the
-/// tree-keyed check cache) before any agent turn is spent.
+/// tree-keyed check cache unless `uncached` is requested by an explicit re-run) before any
+/// agent turn is spent.
 pub(crate) async fn run_baseline(
     ctx: &Arc<RunCtx>,
     head: &CommitSha,
     tree: &TreeOid,
+    uncached: bool,
 ) -> Result<(), EngineError> {
     let worktree = ctx.workspaces.run_root_path().to_path_buf();
     let check = ctx.check_ctx(&worktree, head).await?;
     if &check.code_tree_oid != tree {
         tracing::debug!(run = %ctx.run_id, "run-root moved before baseline check");
         return Ok(());
+    }
+    if uncached {
+        ctx.checks.cache().invalidate(tree, &ProofKind::FullCheck);
     }
     let outcome = ctx.checks.run_full_check(&check).await?;
     ctx.send(SchedulerEvent::BaselineChecked {
@@ -72,12 +77,16 @@ pub(crate) async fn run(
     head: &CommitSha,
     tree: &TreeOid,
     required_project_checks: &[String],
+    force_kind: Option<&ProofKind>,
 ) -> Result<(), EngineError> {
     let worktree = ctx.workspaces.run_root_path().to_path_buf();
     let check = ctx.check_ctx(&worktree, head).await?;
     if &check.code_tree_oid != tree {
         tracing::debug!(run = %ctx.run_id, "run-root moved; a newer final check pass follows");
         return Ok(());
+    }
+    if let Some(kind) = force_kind {
+        ctx.checks.cache().invalidate(tree, kind);
     }
     // `check.changed_files` is the run's whole diff (`base..head`).
     let triggered = ctx.shared.project_checks.triggered_checks(&check).await?;
@@ -92,11 +101,14 @@ pub(crate) async fn run(
         });
     }
     let snap = ctx.snap();
+    let forced = |kind: &ProofKind| force_kind == Some(kind);
     let mut results = Vec::new();
-    if !check_satisfied(&snap, tree, &ProofKind::FullCheck) {
+    if forced(&ProofKind::FullCheck) || !check_satisfied(&snap, tree, &ProofKind::FullCheck) {
         results.push(into_result(ctx.checks.run_full_check(&check).await?)?);
     }
-    if snap.rigour.requires_spec() && !check_satisfied(&snap, tree, &ProofKind::SpecTests) {
+    if snap.rigour.requires_spec()
+        && (forced(&ProofKind::SpecTests) || !check_satisfied(&snap, tree, &ProofKind::SpecTests))
+    {
         let specs: Vec<SpecRecord> = snap
             .specs
             .iter()
@@ -114,7 +126,8 @@ pub(crate) async fn run(
         results.push(into_result(outcome)?);
     }
     for id in required_project_checks.iter().chain(&added) {
-        if check_satisfied(&snap, tree, &ProofKind::ProjectCheck(id.clone())) {
+        let kind = ProofKind::ProjectCheck(id.clone());
+        if !forced(&kind) && check_satisfied(&snap, tree, &kind) {
             continue;
         }
         results.push(into_result(

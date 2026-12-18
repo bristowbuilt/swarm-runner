@@ -97,6 +97,13 @@ impl CheckCache {
         self.len() == 0
     }
 
+    /// Drops cached outcomes for `(code_tree_oid, kind)` so an explicit re-run executes fresh
+    /// through the same `CheckRunner` and check definition.
+    pub fn invalidate(&self, code_tree_oid: &TreeOid, kind: &ProofKind) {
+        self.lock()
+            .retain(|k, _| !(&k.code_tree_oid == code_tree_oid && &k.kind == kind));
+    }
+
     /// Returns the cached outcome for `key`, or runs `run` (once across concurrent callers).
     /// If `run` errors or is cancelled, the next waiter runs it instead.
     pub async fn get_or_run<F, Fut>(

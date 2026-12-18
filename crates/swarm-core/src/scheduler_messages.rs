@@ -285,6 +285,9 @@ pub enum SchedulerAction {
     RunBaselineCheck {
         head_sha: CommitSha,
         code_tree_oid: TreeOid,
+        /// Force an uncached re-run (used when explicitly re-running a baseline step).
+        #[serde(default)]
+        uncached: bool,
     },
     /// Plan the run. `draft` is a proposed DAG already made (re-running its review), and
     /// `feedback` the review's revision request (re-running the revision).

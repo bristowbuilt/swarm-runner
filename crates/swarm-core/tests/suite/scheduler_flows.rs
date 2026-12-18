@@ -91,6 +91,7 @@ fn standard_batch_council_dag_builds_directly_merges_and_runs_multi_family_counc
         vec![SchedulerAction::RunBaselineCheck {
             head_sha: sha('0')?,
             code_tree_oid: tree('0')?,
+            uncached: false,
         }]
     );
     let kickoff = adv(

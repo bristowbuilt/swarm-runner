@@ -1,4 +1,3 @@
-use crate::baseline::{BASELINE_RED_GATE_ID, is_baseline_proceed_choice};
 use crate::controls::ModelReassignment;
 use crate::error::CoreError;
 use crate::gates::{
@@ -8,7 +7,6 @@ use crate::gates::{
 use crate::ids::{DecisionCardId, MemberName};
 use crate::ports::validate_cost_cap;
 use crate::scheduler::require_paused;
-use crate::scheduler_baseline::proceed_past_baseline;
 use crate::scheduler_controls::resolve_environment_fault;
 use crate::scheduler_council::start_blind_council;
 use crate::scheduler_final::try_complete_run;
@@ -108,12 +106,10 @@ pub(crate) fn handle_decision_resolved(
         raised?;
     }
     let reruns = card.reruns.clone();
+    let gate_id = card.gate_id.clone();
     card.status = status;
     card.resolution_choice = choice.map(str::to_owned);
     card.resolution_note = note.map(str::to_owned);
-    let baseline_proceed = kind == DecisionKind::EnvironmentFault
-        && card.gate_id.as_deref() == Some(BASELINE_RED_GATE_ID)
-        && is_baseline_proceed_choice(card.resolution_choice.as_deref());
     if status != DecisionStatus::Approved {
         snapshot.set_stage(RunState::Cancelled);
         return Ok(vec![SchedulerAction::CancelRun]);
@@ -130,10 +126,10 @@ pub(crate) fn handle_decision_resolved(
             Ok(Vec::new())
         }
         DecisionKind::GateOverride => council_or_complete(snapshot),
-        DecisionKind::EnvironmentFault if baseline_proceed => proceed_past_baseline(snapshot),
         DecisionKind::EnvironmentFault => resolve_environment_fault(
             snapshot,
             card_id,
+            gate_id.as_deref(),
             &reruns,
             choice,
             note,

@@ -25,6 +25,17 @@ pub(crate) fn waivable_gate_for_step(
     step_id: &str,
 ) -> Option<&'static str> {
     let proof = proof_by_step(snapshot, step_id)?;
+    // Inherited baseline failures are already satisfied — never offer to waive them as new.
+    if proof.inherited_from_baseline {
+        return None;
+    }
+    // Baseline checks are never completion gates; only final verification checks can be waived.
+    if matches!(
+        lookup_step_action(snapshot, step_id),
+        Some(SchedulerAction::RunBaselineCheck { .. })
+    ) {
+        return None;
+    }
     gate_for(&proof.kind)
 }
 
@@ -68,6 +79,29 @@ pub(crate) fn prepare_step_rerun(
         reason,
     };
     match action {
+        SchedulerAction::RunBaselineCheck {
+            head_sha,
+            code_tree_oid,
+            ..
+        } => {
+            if stage != RunState::Planning {
+                return Err(refuse(format!(
+                    "cannot re-run baseline check '{step_id}': run is already in '{}'",
+                    stage.as_str()
+                )));
+            }
+            if snapshot.code_tree_oid.as_ref() != Some(&code_tree_oid) {
+                return Err(refuse(format!(
+                    "code tree '{code_tree_oid}' is no longer the base tree"
+                )));
+            }
+            snapshot.baseline = crate::baseline::BaselineState::Pending;
+            Ok(SchedulerAction::RunBaselineCheck {
+                head_sha: snapshot.run_root_head.clone().unwrap_or(head_sha),
+                code_tree_oid,
+                uncached: force_check,
+            })
+        }
         SchedulerAction::WakeCoordinatorKickoff { draft, feedback } => {
             if stage != RunState::Planning {
                 return Err(refuse(format!(

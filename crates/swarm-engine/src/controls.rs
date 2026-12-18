@@ -1,33 +1,19 @@
-//! Engine-side handler controls: step re-runs (including uncached forced check re-runs),
-//! runtime model reassignment validation & application, and read-side controls summary.
+//! Engine-side handler controls: step re-runs, runtime model reassignment validation &
+//! application, and read-side controls summary.
 
-use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
 
-use swarm_checks::{
-    CheckCache, CheckRunner, ProjectCheckRegistry, load_effective_config_at_base,
-    verify_spec_integrity,
-};
+use swarm_checks::load_effective_config_at_base;
 use swarm_core::config::EffectiveConfig;
 use swarm_core::controls::{
     ModelReassignment, ModelReassignmentInput, ModelTarget, RunControlsView,
 };
-use swarm_core::gates::ProofKind;
-use swarm_core::ids::{CommitSha, DecisionCardId, MemberName, RunId, TicketId, TreeOid};
-use swarm_core::ports::{CheckOutcome, CheckStatus, DomainEvent, DriverKind, Fault};
-use swarm_core::scheduler::{
-    RunSnapshot, RunState, SchedulerAction, SchedulerEvent, WorkflowScheduler,
-};
-use swarm_core::spec::{SpecRecord, SpecState};
-use swarm_git::tree::hash_spec_files;
+use swarm_core::ids::{DecisionCardId, MemberName, RunId};
+use swarm_core::ports::{DomainEvent, DriverKind};
+use swarm_core::scheduler::{RunSnapshot, SchedulerAction, SchedulerEvent, WorkflowScheduler};
 
-use crate::context::{RunCtx, hub_actor};
 use crate::error::EngineError;
-use crate::final_checks;
-use crate::flow_build::builder_name;
 use crate::manager::EngineManager;
-use crate::merge::locked_spec_paths;
 use crate::model_controls::{
     effective_member_models, effective_role_models, validate_reassignment,
 };
@@ -327,164 +313,4 @@ fn is_blind_target(
                 || member.as_str().starts_with("judge-")
         }
     }
-}
-
-fn uncached_runner(ctx: &RunCtx) -> Result<CheckRunner, EngineError> {
-    let mut registry = ProjectCheckRegistry::new();
-    for id in ctx.shared.project_checks.ids() {
-        if let Some(check) = ctx.shared.project_checks.get(id) {
-            registry.register(check)?;
-        }
-    }
-    let runner = CheckRunner::new(
-        ctx.checks.jigs().clone(),
-        registry,
-        ctx.checks.limiter().clone(),
-        Arc::new(CheckCache::new()),
-    );
-    Ok(if ctx.shared.opts.check_timeout.is_zero() {
-        runner
-    } else {
-        runner.with_default_timeout(ctx.shared.opts.check_timeout)
-    })
-}
-
-/// Runs a ticket fast check without hitting the shared check cache (for explicit `RerunStep`).
-pub(crate) async fn run_uncached_fast_check(
-    ctx: &Arc<RunCtx>,
-    ticket_id: &TicketId,
-    commit: &CommitSha,
-) -> Result<(), EngineError> {
-    let worktree = ctx.ticket_worktree(ticket_id, Some(commit)).await?;
-    let check = ctx.check_ctx(&worktree, commit).await?;
-    let runner = uncached_runner(ctx)?;
-    let outcome = runner.run_fast_check(&check).await?;
-    if outcome.status.fault() == Some(Fault::Work) {
-        let detail = outcome.output_excerpt.as_deref().unwrap_or("");
-        let body = format!("fast check failed: {}\n{detail}", outcome.summary);
-        ctx.feedback(builder_name(ticket_id)?.as_str(), &body).await;
-    }
-    ctx.send(SchedulerEvent::FastCheckCompleted {
-        ticket_id: ticket_id.clone(),
-        commit_sha: commit.clone(),
-        code_tree_oid: outcome.code_tree_oid,
-        actor: hub_actor()?,
-        status: outcome.status,
-        summary: outcome.summary,
-        output: outcome.output_excerpt,
-        duration_ms: outcome.duration_ms,
-        env_keys: outcome.env_keys,
-        timestamp_utc: now_utc(),
-    });
-    Ok(())
-}
-
-/// Force-runs one final check uncached (explicit `RerunStep`), submits its `FinalCheckCompleted`,
-/// and if it passes while still in `FinalVerification`, runs any remaining unsatisfied checks.
-pub(crate) async fn rerun_final_check(
-    ctx: &Arc<RunCtx>,
-    head: &CommitSha,
-    tree: &TreeOid,
-    required_project_checks: &[String],
-    kind: &ProofKind,
-) -> Result<(), EngineError> {
-    let worktree = ctx.workspaces.run_root_path().to_path_buf();
-    let check = ctx.check_ctx(&worktree, head).await?;
-    if &check.code_tree_oid != tree {
-        return Ok(());
-    }
-    let runner = uncached_runner(ctx)?;
-    let outcome = match kind {
-        ProofKind::FullCheck => runner.run_full_check(&check).await?,
-        ProofKind::ProjectCheck(id) => runner.run_project_check(&check, id).await?,
-        ProofKind::SpecTests => {
-            run_uncached_spec_tests(ctx, &runner, &check, &worktree, head).await?
-        }
-        _ => return final_checks::run(ctx, head, tree, required_project_checks).await,
-    };
-    let passed = outcome.status == CheckStatus::Passed;
-    ctx.submit(SchedulerEvent::FinalCheckCompleted {
-        kind: outcome.kind,
-        commit_sha: outcome.commit_sha,
-        new_run_root_head: outcome.artifact_commit,
-        code_tree_oid: outcome.code_tree_oid,
-        actor: hub_actor()?,
-        status: outcome.status,
-        summary: outcome.summary,
-        output: outcome.output_excerpt,
-        duration_ms: outcome.duration_ms,
-        env_keys: outcome.env_keys,
-        timestamp_utc: now_utc(),
-    })
-    .await?;
-    if passed && ctx.snap().stage() == RunState::FinalVerification {
-        let head = ctx.snap().run_root_head.unwrap_or_else(|| head.clone());
-        final_checks::run(ctx, &head, tree, required_project_checks).await?;
-    }
-    Ok(())
-}
-
-async fn run_uncached_spec_tests(
-    ctx: &RunCtx,
-    runner: &CheckRunner,
-    check: &swarm_checks::CheckContext,
-    worktree: &Path,
-    head: &CommitSha,
-) -> Result<CheckOutcome, EngineError> {
-    let snap = ctx.snap();
-    let specs: Vec<SpecRecord> = snap
-        .specs
-        .iter()
-        .filter(|s| s.state == SpecState::Locked)
-        .cloned()
-        .collect();
-    let paths = locked_spec_paths(&snap);
-    let hashes: BTreeMap<String, String> = hash_spec_files(ctx.repo_path(), head.as_str(), &paths)
-        .await?
-        .into_iter()
-        .map(|(path, oid)| (path, String::from(oid)))
-        .collect();
-    let mut cmds: Vec<Vec<String>> = Vec::new();
-    for spec in &specs {
-        for cmd in ctx.spec_test_commands(worktree, &spec.test_paths)? {
-            if !cmds.contains(&cmd) {
-                cmds.push(cmd);
-            }
-        }
-    }
-    if cmds.is_empty() || verify_spec_integrity(&specs, &hashes).is_err() {
-        let cmd = ctx.spec_test_command()?;
-        return Ok(runner
-            .run_spec_tests(check, &specs, &hashes, cmd, 0)
-            .await?);
-    }
-    let mut worst = CheckStatus::Passed;
-    let mut duration_ms = 0u64;
-    let (mut summaries, mut excerpts, mut env_keys) = (Vec::new(), Vec::new(), Vec::new());
-    for cmd in &cmds {
-        let out = runner
-            .run_spec_tests(check, &specs, &hashes, cmd, 0)
-            .await?;
-        worst = worst.worst(out.status);
-        duration_ms = duration_ms.saturating_add(out.duration_ms);
-        summaries.push(out.summary);
-        excerpts.extend(out.output_excerpt);
-        if env_keys.is_empty() {
-            env_keys = out.env_keys;
-        }
-        if out.status != CheckStatus::Passed {
-            break;
-        }
-    }
-    Ok(CheckOutcome {
-        kind: ProofKind::SpecTests,
-        commit_sha: check.commit_sha.clone(),
-        code_tree_oid: check.code_tree_oid.clone(),
-        status: worst,
-        summary: summaries.join("; "),
-        output_excerpt: (!excerpts.is_empty()).then(|| excerpts.join("\n")),
-        duration_ms,
-        env_keys,
-        artifact_commit: None,
-    })
 }

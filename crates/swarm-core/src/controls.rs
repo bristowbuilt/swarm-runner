@@ -150,7 +150,12 @@ impl EnvironmentFaultChoice {
         };
         let norm = raw.to_ascii_lowercase();
         match norm.as_str() {
-            "rerun" | "re-run" | "approve" | "approve & resume" | "resume" => {
+            "rerun"
+            | "re-run"
+            | "approve"
+            | "approve & resume"
+            | "resume"
+            | "fix & re-run baseline" => {
                 if has_reassignment {
                     Ok(Self::Reassign)
                 } else {

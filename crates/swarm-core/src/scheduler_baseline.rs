@@ -33,6 +33,7 @@ pub(crate) fn baseline_action(snapshot: &RunSnapshot) -> Result<SchedulerAction,
     Ok(SchedulerAction::RunBaselineCheck {
         head_sha,
         code_tree_oid,
+        uncached: false,
     })
 }
 
@@ -76,14 +77,16 @@ pub(crate) fn handle_baseline_checked(
         inherited_from_baseline: false,
         created_at_utc: payload.timestamp_utc,
     });
+    let rerun = SchedulerAction::RunBaselineCheck {
+        head_sha: payload.commit_sha,
+        code_tree_oid: payload.code_tree_oid,
+        uncached: false,
+    };
+    snapshot.record_latest_proof_rerun(rerun.clone());
     if passed {
         snapshot.baseline = BaselineState::Passed;
         return start_after_baseline(snapshot);
     }
-    let rerun = SchedulerAction::RunBaselineCheck {
-        head_sha: payload.commit_sha,
-        code_tree_oid: payload.code_tree_oid,
-    };
     if payload.status.fault() == Some(Fault::Environment) {
         return check_environment_fault(
             snapshot,

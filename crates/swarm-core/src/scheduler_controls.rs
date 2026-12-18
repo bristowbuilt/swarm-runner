@@ -2,6 +2,7 @@
 //! reassignment, explicit step re-runs, and environment-fault card resolution choices
 //! (re-run, waive via gate override, reassign & re-run, proceed without judge).
 
+use crate::baseline::{BASELINE_RED_GATE_ID, is_baseline_proceed_choice};
 use crate::controls::{
     DroppedJudge, EnvironmentFaultChoice, ModelReassignment, ModelTarget, ReducedCouncilRecord,
 };
@@ -9,6 +10,7 @@ use crate::council::{CouncilOutcome, CouncilRound, CouncilStatus};
 use crate::error::CoreError;
 use crate::gates::{DecisionCard, DecisionKind, DecisionStatus};
 use crate::ids::{DecisionCardId, MemberName};
+use crate::scheduler_baseline::proceed_past_baseline;
 use crate::scheduler_council::apply_council_outcome;
 use crate::scheduler_final_override::council_or_complete;
 use crate::scheduler_messages::{SchedulerAction, StepRerun};
@@ -211,18 +213,38 @@ pub(crate) fn handle_model_reassigned(
     Ok(Vec::new())
 }
 
-/// Resolves an approved `DecisionKind::EnvironmentFault` card across all four choices:
-/// re-run, waive (routed through `DecisionKind::GateOverride`), reassign & re-run, or
-/// proceed without a blind judge.
+/// Resolves an approved `DecisionKind::EnvironmentFault` card across baseline cards and
+/// standard fault choices (re-run, waive via `DecisionKind::GateOverride`, reassign & re-run,
+/// or proceed without a blind judge).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "card resolution carries card metadata and optional choice payloads"
+)]
 pub(crate) fn resolve_environment_fault(
     snapshot: &mut RunSnapshot,
     card_id: &DecisionCardId,
+    gate_id: Option<&str>,
     reruns: &[StepRerun],
     choice: Option<&str>,
     note: Option<&str>,
     reassignment: Option<ModelReassignment>,
     drop_judge: Option<MemberName>,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
+    let is_baseline_red = gate_id == Some(BASELINE_RED_GATE_ID);
+    let is_baseline_card = is_baseline_red
+        || reruns
+            .iter()
+            .any(|r| matches!(r.action, SchedulerAction::RunBaselineCheck { .. }));
+    if is_baseline_card {
+        return resolve_baseline_card(
+            snapshot,
+            is_baseline_red,
+            reruns,
+            choice,
+            reassignment.is_some(),
+            drop_judge.is_some(),
+        );
+    }
     let kind = EnvironmentFaultChoice::parse(choice, reassignment.is_some(), drop_judge.is_some())?;
     match kind {
         EnvironmentFaultChoice::Rerun => prepare_many_reruns(snapshot, reruns, false),
@@ -246,6 +268,54 @@ pub(crate) fn resolve_environment_fault(
         EnvironmentFaultChoice::ProceedWithoutJudge => {
             proceed_without_judge(snapshot, reruns, drop_judge, note)
         }
+    }
+}
+
+fn resolve_baseline_card(
+    snapshot: &mut RunSnapshot,
+    is_baseline_red: bool,
+    reruns: &[StepRerun],
+    choice: Option<&str>,
+    has_reassignment: bool,
+    has_drop_judge: bool,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    let refuse = |reason: String| CoreError::InvalidTransition {
+        from: snapshot.stage().as_str().to_owned(),
+        event: "DecisionResolved".to_owned(),
+        reason,
+    };
+    if is_baseline_proceed_choice(choice) {
+        if !is_baseline_red {
+            return Err(refuse(
+                "cannot proceed with known failures when the baseline check could not run; \
+                 fix the machine and approve to re-run, or cancel"
+                    .to_owned(),
+            ));
+        }
+        if has_reassignment || has_drop_judge {
+            return Err(refuse(
+                "baseline card does not accept model reassignment or drop_judge".to_owned(),
+            ));
+        }
+        return proceed_past_baseline(snapshot);
+    }
+    let parsed = EnvironmentFaultChoice::parse(choice, has_reassignment, has_drop_judge)?;
+    match parsed {
+        EnvironmentFaultChoice::Rerun => prepare_many_reruns(snapshot, reruns, false),
+        EnvironmentFaultChoice::Waive => Err(refuse(
+            "cannot waive a baseline check: 'baseline_red' is not a completion gate; \
+             choose 'Fix & Re-run Baseline', 'Proceed with Known Failures', or cancel"
+                .to_owned(),
+        )),
+        EnvironmentFaultChoice::Reassign => Err(refuse(
+            "cannot reassign a model on a baseline check card: no agent turn has run yet; \
+             re-run the baseline or cancel"
+                .to_owned(),
+        )),
+        EnvironmentFaultChoice::ProceedWithoutJudge => Err(refuse(
+            "cannot proceed without a judge on a baseline check card: no blind council is running"
+                .to_owned(),
+        )),
     }
 }
 
