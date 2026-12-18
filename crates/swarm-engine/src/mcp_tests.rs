@@ -325,3 +325,141 @@ async fn tool_schemas_and_blind_findings_validation() -> Res<()> {
     server.shutdown().await;
     Ok(())
 }
+
+/// Seam 7 drill: every in-run agent MCP tool across every role and verifier lens publishes a
+fn minimal_agent_tool_input(tool: &str) -> Res<Value> {
+    Ok(match tool {
+        "post_message" => json!({"body": "hello"}),
+        "read_messages" => json!({}),
+        "submit_plan" | "append_tickets" => {
+            json!({"tickets": [{"id": "t1", "title": "T", "goal": "G", "owned_paths": ["src/a.rs"]}]})
+        }
+        "submit_plan_review" => json!({"verdict": "approve"}),
+        "retry_ticket" | "cancel_ticket" => json!({"ticket_id": "t1"}),
+        "respec_ticket" => json!({"ticket_id": "t1", "reason": "bad spec"}),
+        "request_gate_override" => {
+            json!({"gate_id": "full_check_on_head", "reason": "need owner"})
+        }
+        "escalate" => json!({"reason": "stuck"}),
+        "submit_spec" => json!({"test_paths": ["tests/a.rs"]}),
+        "submit_build" => json!({"summary": "done"}),
+        "submit_spec_verdict" => {
+            json!({"correctness": "pass", "simplicity": "pass", "scope_fit": "pass", "reviewed_files": ["tests/a.rs"]})
+        }
+        "submit_diff_signoff" => {
+            json!({"approved": true, "summary": "ok", "reviewed_files": ["src/a.rs"]})
+        }
+        "submit_blind_findings" => json!({"findings": [], "reviewed_files": ["src/a.rs"]}),
+        "submit_audit_verdicts" => {
+            json!({"verdicts": [{"finding_id": 1, "verdict": "confirmed"}]})
+        }
+        other => return Err(format!("missing minimal payload for tool '{other}'").into()),
+    })
+}
+
+/// Real-path Seam 7 drill: every in-run agent MCP tool across every role/lens publishes a
+/// full `inputSchema` (with typed `items` for every array) and accepts its minimal schema-valid
+/// input through the live HTTP JSON-RPC server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_agent_mcp_tool_schema_matches_handler_minimal_valid_input() -> Res<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = RunStore::open(tmp.path().join("run.db")).await?;
+    let roles: [(&str, RoleId, Option<VerifierLens>, bool); 8] = [
+        ("coordinator", RoleId::Coordinator, None, false),
+        ("spec-t1", RoleId::SpecAuthor, None, false),
+        ("build-t1", RoleId::Builder, None, false),
+        (
+            "planrev",
+            RoleId::Verifier,
+            Some(VerifierLens::PlanReview),
+            false,
+        ),
+        (
+            "specrev",
+            RoleId::Verifier,
+            Some(VerifierLens::SpecReview),
+            false,
+        ),
+        (
+            "diffrev",
+            RoleId::Verifier,
+            Some(VerifierLens::DiffReview),
+            false,
+        ),
+        (
+            "judge-1-1",
+            RoleId::Verifier,
+            Some(VerifierLens::BlindJudge),
+            true,
+        ),
+        (
+            "audit-1",
+            RoleId::Verifier,
+            Some(VerifierLens::TraceAudit),
+            false,
+        ),
+    ];
+    let mut members = Vec::new();
+    for (name, role, lens, blinded) in roles {
+        let rec = record(name, role, lens, blinded)?;
+        let tok = format!("tok-{name}");
+        store
+            .upsert_member(&MemberSessionRow {
+                record: rec.clone(),
+                auth_token: tok.clone(),
+                session_cost_usd: 0.0,
+            })
+            .await?;
+        members.push((rec, tok));
+    }
+    let server = AgentMcpServer::start(
+        RunId::parse("run-schema")?,
+        store,
+        tmp.path(),
+        vec!["bridge".to_owned()],
+    )
+    .await?;
+    let url = server.url();
+    let mut covered = std::collections::BTreeSet::new();
+    for (rec, tok) in &members {
+        let (_, listed) = rpc(&url, tok, "tools/list", json!({})).await?;
+        let tools = listed["result"]["tools"]
+            .as_array()
+            .ok_or("tools/list missing array")?;
+        for tool in tools {
+            let name = tool["name"].as_str().ok_or("missing name")?;
+            let schema = &tool["inputSchema"];
+            assert_eq!(schema["type"], "object", "{name}");
+            let props = schema["properties"]
+                .as_object()
+                .ok_or("missing properties")?;
+            assert!(!props.is_empty(), "{name} must publish explicit properties");
+            for (pname, pval) in props {
+                if pval["type"] == "array" {
+                    assert!(
+                        pval["items"].is_object(),
+                        "{name}.{pname} array must declare typed items: {pval}"
+                    );
+                }
+            }
+            if covered.insert(name.to_owned()) {
+                server.begin_turn(&rec.name);
+                let payload = json!({"name": name, "arguments": minimal_agent_tool_input(name)?});
+                let (status, reply) = rpc(&url, tok, "tools/call", payload).await?;
+                assert_eq!(status, 200, "{name}");
+                assert!(
+                    reply["error"].is_null(),
+                    "minimal valid input for {name} was rejected: {reply}"
+                );
+                let _ = server.end_turn(&rec.name);
+            }
+        }
+    }
+    assert_eq!(
+        covered.len(),
+        16,
+        "expected all 16 agent MCP tools: {covered:?}"
+    );
+    server.shutdown().await;
+    Ok(())
+}

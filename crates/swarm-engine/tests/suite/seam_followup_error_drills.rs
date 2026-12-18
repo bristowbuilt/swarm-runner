@@ -2,14 +2,15 @@
 //! propagation (Seams 6 & 7).
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::ids::MemberName;
 use swarm_core::ports::{TurnOutcome, TurnRequest, TurnStatus};
 use swarm_core::scheduler::RunState;
 use swarm_core::types::{Rigour, RoleId, UsageMetrics, VerifierLens};
-use swarm_drivers::DriverError;
+use swarm_drivers::{DriverError, MockDriverExecutor};
 use swarm_engine::DecisionResolution;
 
 use crate::common::{Harness, Res, Script, WAIT, respond, spec};
@@ -317,6 +318,178 @@ async fn turn_outcome_error_quoted_on_step_and_card_including_after_rerun() -> R
         h.engine.wait_for_run(&run, WAIT).await?,
         RunState::Completed
     );
+    h.engine.shutdown().await;
+    Ok(())
+}
+
+fn diff_files(prompt: &str) -> Vec<String> {
+    prompt
+        .lines()
+        .filter_map(|l| {
+            l.strip_prefix("diff --git a/")?
+                .split_once(" b/")
+                .map(|(p, _)| p.to_owned())
+        })
+        .collect()
+}
+
+/// Real-path Seam 4 drill: in a 2-judge multi-batch council, judge-1-1 claims an unshown file
+/// in batch 1 and completes while judge-1-2 is held in flight; owner re-runs judge-1-1 fresh
+/// while judge-1-2 is still running -> judge-1-1 gets a fresh batch-1 packet, faults on batch 2,
+/// resumes batch 2 only, and its final `ignored_unshown_claims` is empty (NOT leaked).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fresh_judge_rerun_while_sibling_runs_gets_fresh_packet_and_clean_ignored_claims() -> Res<()>
+{
+    let j1_calls = Arc::new(AtomicUsize::new(0));
+    let j1_seen_fresh_b1 = Arc::new(AtomicBool::new(false));
+    let j2_entered = Arc::new(AtomicBool::new(false));
+    let j2_hold = Arc::new(AtomicBool::new(true));
+    let (j1c, j1f, j2e, j2h) = (
+        Arc::clone(&j1_calls),
+        Arc::clone(&j1_seen_fresh_b1),
+        Arc::clone(&j2_entered),
+        Arc::clone(&j2_hold),
+    );
+    let script = Script::default();
+    let handler = move |req: &TurnRequest| -> Result<TurnOutcome, DriverError> {
+        let ws = std::path::Path::new(&req.workspace_path);
+        match (req.role, req.lens) {
+            (RoleId::Coordinator, _) => Ok(MockDriverExecutor::completed(
+                "sess-c",
+                r#"{"tickets":[{"id":"s4","title":"Two large files","goal":"g","owned_paths":["src/**"]}]}"#,
+                UsageMetrics::default(),
+            )),
+            (RoleId::Builder, _) => {
+                let f1 = format!("{}// P1\n", "// pad-1-padding\n".repeat(6500));
+                let f2 = format!("{}// P2\n", "// pad-2-padding\n".repeat(6500));
+                crate::common::write(ws, "src/part1.rs", &f1)
+                    .map_err(|e| DriverError::Protocol(e.to_string()))?;
+                crate::common::write(ws, "src/part2.rs", &f2)
+                    .map_err(|e| DriverError::Protocol(e.to_string()))?;
+                Ok(MockDriverExecutor::completed(
+                    "sess-b",
+                    r#"{"summary":"two files"}"#,
+                    UsageMetrics::default(),
+                ))
+            }
+            (RoleId::Verifier, Some(VerifierLens::DiffReview)) => Ok(MockDriverExecutor::completed(
+                "sess-d",
+                &serde_json::json!({"approved": true, "summary": "ok", "reviewed_files": diff_files(&req.prompt)}).to_string(),
+                UsageMetrics::default(),
+            )),
+            (RoleId::Verifier, Some(VerifierLens::BlindJudge))
+                if req.member.as_str() == "judge-1-1" =>
+            {
+                let files = diff_files(&req.prompt);
+                match j1c.fetch_add(1, Ordering::SeqCst) {
+                    0 => Ok(MockDriverExecutor::completed(
+                        "s-j1-0",
+                        r#"{"findings":[],"reviewed_files":["src/part1.rs","src/part2.rs"]}"#,
+                        UsageMetrics::default(),
+                    )),
+                    1 => Ok(MockDriverExecutor::completed(
+                        "s-j1-1",
+                        r#"{"findings":[],"reviewed_files":["src/part2.rs"]}"#,
+                        UsageMetrics::default(),
+                    )),
+                    2 => {
+                        assert_eq!(files, vec!["src/part1.rs"], "fresh rerun must start at batch 1");
+                        j1f.store(true, Ordering::SeqCst);
+                        Ok(MockDriverExecutor::completed(
+                            "s-j1-2",
+                            r#"{"findings":[],"reviewed_files":["src/part1.rs"]}"#,
+                            UsageMetrics::default(),
+                        ))
+                    }
+                    3 | 4 => Ok(TurnOutcome {
+                        session_id: None,
+                        final_text: String::new(),
+                        status: TurnStatus::QuotaExhausted,
+                        usage: UsageMetrics::default(),
+                        error: Some("fresh b2 quota".to_owned()),
+                    }),
+                    _ => {
+                        assert_eq!(files, vec!["src/part2.rs"], "resumed fresh b2 only");
+                        Ok(MockDriverExecutor::completed(
+                            "s-j1-3",
+                            r#"{"findings":[],"reviewed_files":["src/part2.rs"]}"#,
+                            UsageMetrics::default(),
+                        ))
+                    }
+                }
+            }
+            (RoleId::Verifier, Some(VerifierLens::BlindJudge)) => {
+                j2e.store(true, Ordering::SeqCst);
+                tokio::task::block_in_place(|| {
+                    while j2h.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(15));
+                    }
+                });
+                Ok(MockDriverExecutor::completed(
+                    "sess-j2",
+                    &serde_json::json!({"findings": [], "reviewed_files": diff_files(&req.prompt)}).to_string(),
+                    UsageMetrics::default(),
+                ))
+            }
+            _ => respond(req, &script),
+        }
+    };
+    let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
+    let run = h
+        .engine
+        .launch_run(spec(
+            &h.repo_entry.id,
+            "seam4",
+            "s4",
+            Rigour::Standard,
+            None,
+        ))
+        .await?;
+    h.wait_until(&run, |s| {
+        j2_entered.load(Ordering::SeqCst)
+            && s.council
+                .as_ref()
+                .is_some_and(|c| c.submitted_judges.iter().any(|m| m.as_str() == "judge-1-1"))
+    })
+    .await?;
+    let j1_step = h
+        .engine
+        .list_turn_usage(&run, false)
+        .await?
+        .into_iter()
+        .rev()
+        .find(|t| t.member.as_str() == "judge-1-1")
+        .map(|t| format!("turn-{}", t.id))
+        .ok_or("missing judge-1-1 turn")?;
+    h.engine.rerun_step(&run, &j1_step, "owner").await?;
+    let card = wait_env_card(&h, &run).await?;
+    assert!(j1_seen_fresh_b1.load(Ordering::SeqCst));
+    j2_hold.store(false, Ordering::SeqCst);
+    h.engine
+        .resolve_decision(
+            &run,
+            &card.id,
+            DecisionResolution {
+                approved: true,
+                ..DecisionResolution::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        h.engine.wait_for_run(&run, WAIT).await?,
+        RunState::Completed
+    );
+    let round = h
+        .engine
+        .list_council_rounds(&run)
+        .await?
+        .pop()
+        .ok_or("missing round")?;
+    let cov = round
+        .judge_coverage
+        .get(&MemberName::parse("judge-1-1")?)
+        .ok_or("missing judge-1-1 coverage")?;
+    assert!(cov.ignored_unshown_claims.is_empty(), "{cov:?}");
     h.engine.shutdown().await;
     Ok(())
 }

@@ -403,3 +403,70 @@ fn scheduler_enforces_actor_on_pause_resume_cancel_ticket_ops_and_steer() -> R {
     assert!(res.is_err_and(|e| e.to_string().contains("owner-only")));
     Ok(())
 }
+
+#[test]
+fn parked_actions_and_agent_pause_faults_hold_across_seams() -> R {
+    use swarm_core::ports::TurnStatus;
+
+    // Seam 1 + 3: ActionParked during AgentRequested pause counts 0 turns/cost; a cost-cap
+    // card opened while parked blocks agent resume until owner approves; a fault during
+    // AgentRequested switches pause_reason and emitted PauseRun to EnvironmentFault.
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
+    snap.budget.max_cost_usd = Some(1.0);
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    adv(&mut snap, pause_ev("agent"))?;
+    assert_eq!(snap.pause_reason, Some(PauseReason::AgentRequested));
+    let parked = SchedulerAction::DispatchBuilder {
+        ticket_id: tid("t1")?,
+    };
+    let out = adv(
+        &mut snap,
+        SchedulerEvent::ActionParked {
+            action: parked.clone(),
+        },
+    )?;
+    assert_eq!(out, Vec::<SchedulerAction>::new());
+    assert_eq!(snap.held, vec![parked.clone()]);
+    assert_eq!(snap.peak_member_turns, 0);
+    assert_eq!(snap.usage.cost_usd, None);
+    let cost_actions = adv(&mut snap, turn_event("build-t1", Some(1.5), 1)?)?;
+    assert!(cost_actions.contains(&SchedulerAction::PauseRun {
+        reason: PauseReason::BudgetExceeded
+    }));
+    assert_eq!(snap.pause_reason, Some(PauseReason::BudgetExceeded));
+    let cost_card = snap.pending_card().ok_or("cost card")?.id.clone();
+    assert!(adv(&mut snap, resume_ev("agent")).is_err());
+    assert!(adv(&mut snap, resume_ev("owner")).is_err());
+    let released = resolve_budget(
+        &mut snap,
+        &cost_card,
+        DecisionStatus::Approved,
+        Some(5.0),
+        None,
+        "owner",
+    )?;
+    assert!(
+        released.contains(&parked),
+        "held parked action must release"
+    );
+
+    adv(&mut snap, pause_ev("agent"))?;
+    let fault_actions = adv(
+        &mut snap,
+        SchedulerEvent::TurnFailed {
+            member: member("build-t1")?,
+            step: "turn-9".to_owned(),
+            model: "a/b".to_owned(),
+            status: TurnStatus::TimedOut,
+            error: "timeout".to_owned(),
+            rerun: parked,
+        },
+    )?;
+    assert_eq!(snap.pause_reason, Some(PauseReason::EnvironmentFault));
+    assert!(fault_actions.contains(&SchedulerAction::PauseRun {
+        reason: PauseReason::EnvironmentFault
+    }));
+    assert!(adv(&mut snap, resume_ev("agent")).is_err());
+    assert!(adv(&mut snap, resume_ev("owner")).is_err());
+    Ok(())
+}

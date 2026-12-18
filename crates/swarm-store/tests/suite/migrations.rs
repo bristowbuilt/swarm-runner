@@ -251,3 +251,186 @@ async fn pre_r3_v10_run_db_opens_cleanly_and_fails_closed_on_legacy_overrides() 
     assert!(codes.contains(&"project_check:verify"), "{codes:?}");
     Ok(())
 }
+
+/// Real v10 (`user_version = 10`, pre-round-4 schema without v11 columns) upgrades cleanly to
+/// v11, loads pre-r4 serialized fields safely, and fails safe on pre-upgrade untagged halt and
+/// baseline-fault cards (`gate_id: None`).
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end real v10-to-v11 schema upgrade and untagged card drill"
+)]
+#[tokio::test]
+async fn real_v10_upgrade_to_v11_loads_old_rows_and_untagged_cards_fail_safe() -> TestResult {
+    use swarm_core::baseline::BASELINE_PROCEED_CHOICE;
+    use swarm_core::gates::DecisionStatus;
+    use swarm_core::ids::{DecisionCardId, MemberName, TicketId};
+    use swarm_core::ports::TurnStatus;
+    use swarm_core::scheduler::{
+        PauseReason, RunState, SchedulerAction, SchedulerEvent, WorkflowScheduler,
+    };
+
+    let (_dir, path) = temp_db("run-v10-upgrade.db")?;
+    seed_v1_run_db(&path)?;
+    {
+        let conn = raw(&path)?;
+        // Apply v2..v10 schema columns manually so the DB is genuinely at user_version = 10.
+        conn.execute_batch(
+            "ALTER TABLE members ADD COLUMN session_cost_usd REAL NOT NULL DEFAULT 0.0;
+             ALTER TABLE tickets ADD COLUMN acceptance_scenarios_json TEXT NOT NULL DEFAULT '[]';
+             ALTER TABLE run_meta ADD COLUMN verify_sandbox_override TEXT;
+             ALTER TABLE proofs ADD COLUMN output TEXT;
+             ALTER TABLE proofs ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE turn_usage ADD COLUMN role TEXT;
+             ALTER TABLE turn_usage ADD COLUMN final_text TEXT NOT NULL DEFAULT '';
+             ALTER TABLE proofs ADD COLUMN status TEXT NOT NULL DEFAULT 'failed';
+             ALTER TABLE run_meta ADD COLUMN held_json TEXT NOT NULL DEFAULT '[]';
+             ALTER TABLE decision_cards ADD COLUMN reruns_json TEXT NOT NULL DEFAULT '[]';
+             ALTER TABLE run_meta ADD COLUMN step_reruns_json TEXT NOT NULL DEFAULT '{}';
+             ALTER TABLE run_meta ADD COLUMN model_reassignments_json TEXT NOT NULL DEFAULT '[]';
+             ALTER TABLE run_meta ADD COLUMN reduced_councils_json TEXT NOT NULL DEFAULT '[]';
+             ALTER TABLE council_rounds ADD COLUMN dropped_judges_json TEXT NOT NULL DEFAULT '[]';
+             ALTER TABLE proofs ADD COLUMN env_keys_json TEXT NOT NULL DEFAULT '[]';
+             ALTER TABLE proofs ADD COLUMN inherited_from_baseline INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE run_meta ADD COLUMN baseline_json TEXT NOT NULL DEFAULT '{\"status\":\"pending\"}';
+             ALTER TABLE run_meta ADD COLUMN pre_split_tickets_json TEXT;
+             ALTER TABLE council_rounds ADD COLUMN judge_coverage_json TEXT NOT NULL DEFAULT '{}';
+             ALTER TABLE turn_usage ADD COLUMN error_message TEXT;
+             ALTER TABLE turn_usage ADD COLUMN review_coverage_json TEXT;
+             UPDATE run_meta SET state = 'paused', paused_from = 'running', pause_reason = 'environment_fault',
+                 run_root_head = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+                 code_tree_oid = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                 next_decision_seq = 3,
+                 baseline_json = '{\"status\":\"proceeded\",\"failures\":[{\"step\":\"proof-1\",\"signature\":{\"kind\":\"full_check\",\"failed_commands\":[\"rust\"],\"failed_stages\":[\"rust:test\"],\"failed_tests\":[\"t_old\"],\"output_lines\":[],\"truncated\":false},\"summary\":\"rust failed\"}]}';
+             UPDATE tickets SET state = 'building' WHERE id = 't1';
+             UPDATE turn_usage SET review_coverage_json = '{\"files_to_review\":[\"src/a.rs\"],\"reviewed_files\":[\"src/a.rs\"],\"generated_files\":[]}';
+             INSERT INTO decision_cards (id, ord, run_id, kind, gate_id, code_tree_oid, title, body, options_json, status, resolution_choice, resolution_note, reruns_json)
+             VALUES ('dc-1', 0, 'run-1', 'environment_fault', NULL, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                     'Run halted: old untagged halt', 'old halt body', '[\"Approve & Resume\",\"Cancel Run\"]',
+                     'pending', NULL, NULL, '[]'),
+                    ('dc-2', 1, 'run-1', 'environment_fault', NULL, 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+                     'Old untagged baseline fault', 'old baseline body', '[\"Re-run Step\",\"Cancel Run\"]',
+                     'pending', NULL, NULL,
+                     '[{\"step\":\"proof-1\",\"action\":{\"action\":\"run_baseline_check\",\"head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"code_tree_oid\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}]');",
+        )?;
+        conn.pragma_update(None, "user_version", 10)?;
+    }
+    assert_eq!(user_version(&path)?, 10);
+
+    let upgraded = RunStore::open(&path).await?;
+    assert_eq!(user_version(&path)?, 11);
+    let snap = upgraded.load_snapshot().await?.ok_or("missing snapshot")?;
+    assert_eq!(snap.initial_max_turns_per_worker, None);
+    assert_eq!(snap.peak_member_turns, 0);
+    assert_eq!(snap.unreported_cost_turns, 0);
+    assert!(!snap.known_baseline_failures()[0].signature.unparsed);
+    assert_eq!(snap.decisions[1].reruns[0].title, None);
+    assert_eq!(snap.decisions[1].reruns[0].detail, None);
+    let turns = upgraded.list_turn_usage(false).await?;
+    assert_eq!(
+        turns[0]
+            .review_coverage
+            .as_ref()
+            .ok_or("missing coverage")?
+            .ignored_unshown_claims,
+        Vec::<String>::new()
+    );
+
+    // 1. Untagged old halt card (`dc-1`, gate_id=None, reruns=[]): a new TurnFailed must NOT
+    //    hijack/overwrite it, and cancelling ticket t1 must NOT auto-resolve it.
+    let mut halt_snap = snap.clone();
+    halt_snap.decisions.retain(|c| c.id.as_str() == "dc-1");
+    WorkflowScheduler::advance(
+        &mut halt_snap,
+        SchedulerEvent::TurnFailed {
+            member: MemberName::parse("build-t1")?,
+            step: "turn-5".to_owned(),
+            model: "a/b".to_owned(),
+            status: TurnStatus::TimedOut,
+            error: "late fault".to_owned(),
+            rerun: SchedulerAction::DispatchBuilder {
+                ticket_id: TicketId::parse("t1")?,
+            },
+        },
+    )?;
+    assert_eq!(
+        halt_snap.decisions.len(),
+        2,
+        "step fault must open its own card instead of hijacking untagged halt card"
+    );
+    assert_eq!(
+        halt_snap.decisions[0].title,
+        "Run halted: old untagged halt"
+    );
+    assert_eq!(halt_snap.decisions[0].reruns.len(), 0);
+    // Cancel ticket t1 -> auto-resolves the new step-fault card only, leaving dc-1 Pending & Paused!
+    let mut cancel_snap = halt_snap.clone();
+    cancel_snap.tickets.push(cancel_snap.tickets[0].clone());
+    cancel_snap.tickets[1].id = TicketId::parse("t2")?;
+    WorkflowScheduler::advance(
+        &mut cancel_snap,
+        SchedulerEvent::TicketCancelled {
+            ticket_id: TicketId::parse("t1")?,
+            actor: "owner".to_owned(),
+        },
+    )?;
+    assert_eq!(cancel_snap.state, RunState::Paused);
+    assert_eq!(
+        cancel_snap.pause_reason,
+        Some(PauseReason::EnvironmentFault)
+    );
+    assert_eq!(
+        cancel_snap.pending_card().map(|c| c.id.as_str()),
+        Some("dc-1")
+    );
+
+    // 2. Untagged old baseline-fault card (`dc-2`, gate_id=None, reruns=[RunBaselineCheck]):
+    //    refuses Proceed with Known Failures, waive, and agent; owner re-run dispatches RunBaselineCheck.
+    let mut base_snap = snap;
+    base_snap.decisions.retain(|c| c.id.as_str() == "dc-2");
+    base_snap.paused_from = Some(RunState::Planning);
+    let dc2 = DecisionCardId::parse("dc-2")?;
+    for (actor, choice) in [
+        ("agent", None),
+        ("owner", Some(BASELINE_PROCEED_CHOICE)),
+        ("owner", Some("waive")),
+    ] {
+        assert!(
+            WorkflowScheduler::advance(
+                &mut base_snap.clone(),
+                SchedulerEvent::DecisionResolved {
+                    card_id: dc2.clone(),
+                    status: DecisionStatus::Approved,
+                    choice: choice.map(str::to_owned),
+                    note: None,
+                    new_max_cost_usd: None,
+                    new_max_turns_per_worker: None,
+                    reassignment: None,
+                    drop_judge: None,
+                    actor: actor.to_owned(),
+                },
+            )
+            .is_err(),
+            "expected refusal for ({actor}, {choice:?})"
+        );
+    }
+    let actions = WorkflowScheduler::advance(
+        &mut base_snap,
+        SchedulerEvent::DecisionResolved {
+            card_id: dc2,
+            status: DecisionStatus::Approved,
+            choice: None,
+            note: None,
+            new_max_cost_usd: None,
+            new_max_turns_per_worker: None,
+            reassignment: None,
+            drop_judge: None,
+            actor: "owner".to_owned(),
+        },
+    )?;
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, SchedulerAction::RunBaselineCheck { .. }))
+    );
+    Ok(())
+}

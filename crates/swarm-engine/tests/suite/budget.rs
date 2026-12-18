@@ -246,3 +246,133 @@ async fn live_claude_cli_session_cost_is_not_inflated_across_turns_or_hub_restar
     engine2.shutdown().await;
     Ok(())
 }
+
+/// Real-path Seam 1 + Seam 3 drill: agent pauses a live run (`AgentRequested`), a builder turn
+/// parks in `snapshot.held` without counting extra turns/cost, Hub restarts while paused on
+/// `AgentRequested`, and agent resumes cleanly to completion.
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end agent pause, turn parking, and Hub restart drill"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn agent_pause_parks_turn_survives_hub_restart_and_respects_actor_resume() -> Res<()> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use swarm_core::scheduler::PauseReason;
+    use swarm_core::types::{RoleId, UsageMetrics};
+    use swarm_drivers::{DriverError, MockDriverExecutor};
+
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo)?;
+    crate::common::git(&repo, &["init", "-q", "-b", "main"])?;
+    for (k, v) in [
+        ("user.name", "Owner"),
+        ("user.email", "owner@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        crate::common::git(&repo, &["config", k, v])?;
+    }
+    write(&repo, ".swarm.toml", "[project]\njigs = [\"sh\"]\n")?;
+    write(&repo, ".swarm/jigs/sh/check", "#!/bin/sh\nexit 0\n")?;
+    write(&repo, "src/base.txt", "base\n")?;
+    crate::common::commit_all(&repo, "initial")?;
+
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home)?;
+    let cfg = home.join("owner-config.toml");
+    write(
+        &home,
+        "owner-config.toml",
+        "[models.default]\ndriver = \"claude_cli\"\nprovider = \"anthropic\"\nmodel = \"claude-sonnet\"\n\n\
+         [models.roles.verifier]\ndriver = \"claude_cli\"\nprovider = \"antigravity\"\nmodel = \"gemini-pro\"\n",
+    )?;
+
+    let coord_in = Arc::new(AtomicBool::new(false));
+    let coord_hold = Arc::new(AtomicBool::new(true));
+    let builder_calls = Arc::new(AtomicUsize::new(0));
+    let (ci, ch, bc) = (
+        Arc::clone(&coord_in),
+        Arc::clone(&coord_hold),
+        Arc::clone(&builder_calls),
+    );
+    let script = crate::common::Script::default();
+    let driver1 = Arc::new(MockDriverExecutor::with_handler(
+        move |req: &swarm_core::ports::TurnRequest| -> Result<swarm_core::ports::TurnOutcome, DriverError> {
+            if req.role == RoleId::Coordinator {
+                ci.store(true, Ordering::SeqCst);
+                tokio::task::block_in_place(|| {
+                    while ch.load(Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                    }
+                });
+            }
+            if req.role == RoleId::Builder {
+                bc.fetch_add(1, Ordering::SeqCst);
+            }
+            let mut out = crate::common::respond(req, &script)?;
+            out.usage = UsageMetrics {
+                cost_usd: Some(0.25),
+                ..UsageMetrics::default()
+            };
+            Ok(out)
+        },
+    ));
+    let engine = EngineManager::open(
+        engine_options(&home, &cfg),
+        driver1,
+        ProjectCheckRegistry::new(),
+    )
+    .await?;
+    let repo_entry = engine.register_repo(&repo, None).await?;
+    let run = engine
+        .launch_run(spec(
+            &repo_entry.id,
+            "agent-park",
+            "p1",
+            Rigour::Fast,
+            Some(5.0),
+        ))
+        .await?;
+    let start = std::time::Instant::now();
+    while !coord_in.load(Ordering::SeqCst) && start.elapsed() < WAIT {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    assert!(coord_in.load(Ordering::SeqCst));
+    // Agent pauses while coordinator is mid-turn; when coordinator finishes, DispatchBuilder is held.
+    engine.pause_run_as_actor(&run, "agent").await?;
+    coord_hold.store(false, Ordering::SeqCst);
+    let wait_held = std::time::Instant::now();
+    loop {
+        let s = engine.snapshot(&run).await?;
+        if !s.held.is_empty() {
+            assert_eq!(s.state, RunState::Paused);
+            assert_eq!(s.pause_reason, Some(PauseReason::AgentRequested));
+            assert_eq!(builder_calls.load(Ordering::SeqCst), 0);
+            break;
+        }
+        assert!(wait_held.elapsed() < WAIT, "expected held DispatchBuilder");
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    engine.shutdown().await;
+
+    // Hub restart preserves Paused(AgentRequested) and held action without running builder.
+    let script2 = crate::common::Script::default();
+    let driver2 = Arc::new(MockDriverExecutor::with_handler(move |req| {
+        crate::common::respond(req, &script2)
+    }));
+    let engine2 = EngineManager::open(
+        engine_options(&home, &cfg),
+        driver2,
+        ProjectCheckRegistry::new(),
+    )
+    .await?;
+    let snap = engine2.snapshot(&run).await?;
+    assert_eq!(snap.state, RunState::Paused);
+    assert_eq!(snap.pause_reason, Some(PauseReason::AgentRequested));
+    assert_ne!(snap.held.len(), 0);
+    // Agent lifts its own AgentRequested pause -> held DispatchBuilder runs and completes.
+    engine2.resume_run_as_actor(&run, "agent").await?;
+    assert_eq!(engine2.wait_for_run(&run, WAIT).await?, RunState::Completed);
+    engine2.shutdown().await;
+    Ok(())
+}

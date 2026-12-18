@@ -360,3 +360,67 @@ fn per_kind_final_check_reruns_do_not_conflict_and_baseline_card_quotes_stages()
     );
     Ok(())
 }
+
+#[test]
+fn unparsed_baseline_card_states_failure_cannot_be_matched_and_final_check_fails_closed()
+-> Result<(), Box<dyn std::error::Error>> {
+    use swarm_core::baseline::{BASELINE_PROCEED_CHOICE, BASELINE_RED_GATE_ID, FailureSignature};
+    use swarm_core::gates::DecisionStatus;
+    use swarm_core::ports::CheckStatus;
+    use swarm_core::scheduler::{SchedulerEvent, WorkflowScheduler};
+    use swarm_core::types::Rigour;
+
+    let mut snap = crate::support::snapshot(Rigour::Fast, &crate::support::two_families(), &[])?;
+    let head = snap.run_root_head.clone().ok_or("head")?;
+    let tree = snap.code_tree_oid.clone().ok_or("tree")?;
+    let sig = FailureSignature {
+        kind: ProofKind::FullCheck,
+        failed_commands: vec!["rust".to_owned()],
+        failed_stages: vec!["rust:test".to_owned()],
+        failed_tests: Vec::new(),
+        output_lines: vec!["test result: FAILED. 0 passed; 2 failed; 0 ignored".to_owned()],
+        truncated: false,
+        unparsed: true,
+    };
+    WorkflowScheduler::advance(
+        &mut snap,
+        SchedulerEvent::BaselineChecked {
+            commit_sha: head,
+            code_tree_oid: tree,
+            actor: crate::support::member("hub")?,
+            status: CheckStatus::Failed,
+            summary: "full check: rust: failed (exit 1)".to_owned(),
+            output: Some("test result: FAILED. 0 passed; 2 failed; 0 ignored".to_owned()),
+            duration_ms: 10,
+            env_keys: vec!["PATH".to_owned()],
+            failure_signature: Some(sig.clone()),
+            timestamp_utc: "t0".to_owned(),
+        },
+    )?;
+    let card = snap.pending_card().ok_or("baseline_red card")?.clone();
+    assert_eq!(card.gate_id.as_deref(), Some(BASELINE_RED_GATE_ID));
+    assert!(
+        card.body.contains("could not be parsed cleanly") && card.body.contains("fail closed"),
+        "unparsed baseline card must state honestly that matching will fail closed:\n{}",
+        card.body
+    );
+    WorkflowScheduler::advance(
+        &mut snap,
+        SchedulerEvent::DecisionResolved {
+            card_id: card.id,
+            status: DecisionStatus::Approved,
+            choice: Some(BASELINE_PROCEED_CHOICE.to_owned()),
+            note: None,
+            new_max_cost_usd: None,
+            new_max_turns_per_worker: None,
+            reassignment: None,
+            drop_judge: None,
+            actor: "owner".to_owned(),
+        },
+    )?;
+    assert!(matches!(
+        compare_failure_to_baseline(snap.known_baseline_failures(), &sig),
+        BaselineMatch::New { reason } if reason.contains("parsed")
+    ));
+    Ok(())
+}

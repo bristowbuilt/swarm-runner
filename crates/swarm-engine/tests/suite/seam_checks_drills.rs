@@ -370,3 +370,110 @@ async fn final_check_rerun_refused_during_coordinator_exception_and_completes_af
     h.engine.shutdown().await;
     Ok(())
 }
+
+/// Real-path Seam 5 drill: cancelling a run while a check runs in a throwaway detached check
+/// worktree removes `<run_dir>/checks` and prunes its git worktree registration; and re-running
+/// a `baseline_fault` card executes in a detached check worktree and leaves zero stale worktrees.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_check_and_baseline_fault_rerun_clean_detached_check_worktrees() -> Res<()> {
+    use swarm_core::baseline::BASELINE_FAULT_GATE_ID;
+    use swarm_core::gates::DecisionKind;
+    use swarm_engine::DecisionResolution;
+
+    let tmp = tempfile::tempdir()?;
+    let started_flag = tmp.path().join("check-started");
+    let pass_flag = tmp.path().join("baseline-pass");
+    let h = Harness::new(true, Script::default()).await?;
+    jig(
+        &h,
+        tmp.path(),
+        &format!(
+            "if [ -f \"{}\" ]; then exit 0; fi\n\
+             if [ \"$SWARM_CHECK_MODE\" = full ] && [ ! -f \"{}\" ]; then\n\
+               touch \"{}\"\n\
+               sleep 10\n\
+               exit 0\n\
+             fi\nexit 2\n",
+            pass_flag.display(),
+            started_flag.display(),
+            started_flag.display(),
+        ),
+    )?;
+
+    let run1 = h
+        .engine
+        .launch_run(spec(
+            &h.repo_entry.id,
+            "cancel-wt",
+            "c1",
+            Rigour::Tweak,
+            None,
+        ))
+        .await?;
+    let t0 = std::time::Instant::now();
+    while !started_flag.exists() && t0.elapsed() < WAIT {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(started_flag.exists(), "slow check never started");
+    h.engine.cancel_run(&run1).await?;
+    assert_eq!(
+        h.engine.wait_for_run(&run1, WAIT).await?,
+        RunState::Cancelled
+    );
+    let checks_dir = h
+        .engine
+        .options()
+        .workspace_root
+        .run_dir(&h.repo_entry.id, &run1)
+        .join("checks");
+    assert!(!checks_dir.exists(), "cancelled run must remove checks dir");
+    let wt_list = crate::common::git(&h.repo, &["worktree", "list", "--porcelain"])?;
+    assert!(
+        !wt_list.contains("/checks/"),
+        "cancelled run must leave zero stale check worktrees:\n{wt_list}"
+    );
+
+    let run2 = h
+        .engine
+        .launch_run(spec(
+            &h.repo_entry.id,
+            "base-fault",
+            "b2",
+            Rigour::Tweak,
+            None,
+        ))
+        .await?;
+    assert_eq!(h.engine.wait_for_run(&run2, WAIT).await?, RunState::Paused);
+    let card = h
+        .engine
+        .snapshot(&run2)
+        .await?
+        .pending_card()
+        .cloned()
+        .ok_or("missing baseline_fault card")?;
+    assert_eq!(card.kind, DecisionKind::EnvironmentFault);
+    assert_eq!(card.gate_id.as_deref(), Some(BASELINE_FAULT_GATE_ID));
+    std::fs::write(&pass_flag, "ok")?;
+    h.engine
+        .resolve_decision(
+            &run2,
+            &card.id,
+            DecisionResolution {
+                approved: true,
+                ..DecisionResolution::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        h.engine.wait_for_run(&run2, WAIT).await?,
+        RunState::Completed
+    );
+    let wt_list2 = crate::common::git(&h.repo, &["worktree", "list", "--porcelain"])?;
+    assert!(
+        !wt_list2.contains("/checks/"),
+        "completed baseline_fault rerun must leave zero check worktrees:\n{wt_list2}"
+    );
+    h.engine.shutdown().await;
+    Ok(())
+}

@@ -6,6 +6,7 @@ mod budget_authority_drills;
 mod common;
 mod controls_authority_drills;
 mod controls_mcp;
+mod council_authority_drills;
 mod env_and_landing;
 mod failure_routing;
 mod http_api;

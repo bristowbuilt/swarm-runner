@@ -302,3 +302,101 @@ async fn agents_cannot_approve_owner_gate_decisions() -> Res<()> {
     h.shutdown().await;
     Ok(())
 }
+
+/// Seam 7 drill: every `hub-mcp` tool publishes a full input schema with zero owner-only fields
+/// and parses its minimal schema-valid input through `handle_hub_mcp_message` without any
+/// argument/schema validation errors.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_hub_mcp_tool_schema_matches_handler_and_excludes_owner_fields() -> Res<()> {
+    let h = Hub::new().await?;
+    let t = HubMcpTarget::Local(Arc::clone(&h.service));
+    let repo = h.register().await?;
+    let run = call(
+        &t,
+        "launch_run",
+        json!({ "repo_id": repo, "goal": "schema check", "rigour": "tweak" }),
+    )
+    .await?["run_id"]
+        .as_str()
+        .ok_or("no run_id")?
+        .to_owned();
+    h.wait_state(&run, RunState::is_terminal).await?;
+
+    let list_reply = handle_hub_mcp_message(
+        &t,
+        &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}),
+    )
+    .await
+    .ok_or("no tools/list reply")?;
+    let tools = list_reply["result"]["tools"]
+        .as_array()
+        .ok_or("tools/list missing array")?;
+    let forbidden = [
+        "cli_override_reason",
+        "allow_override_reason",
+        "verify_sandbox_override",
+        "override_family_rule",
+        "new_max_cost_usd",
+        "reassign",
+        "drop_judge",
+        "actor",
+    ];
+    let mut seq = 10_i64;
+    for tool in tools {
+        let name = tool["name"].as_str().ok_or("missing tool name")?;
+        let schema = &tool["inputSchema"];
+        assert_eq!(schema["type"], "object", "{name}");
+        assert_eq!(schema["additionalProperties"], false, "{name}");
+        let props = schema["properties"]
+            .as_object()
+            .ok_or("missing properties")?;
+        for f in forbidden {
+            assert!(
+                !props.contains_key(f),
+                "hub-mcp tool '{name}' must not expose owner-only field '{f}'"
+            );
+        }
+        let args = match name {
+            "list_repos"
+            | "list_runs"
+            | "list_decisions"
+            | "list_pr_babysitters"
+            | "gc_workspaces"
+            | "doctor" => json!({}),
+            "register_repo" => json!({"path": h.repo.to_string_lossy()}),
+            "launch_run" => json!({"repo_id": repo, "goal": "g"}),
+            "run_snapshot" | "inspect_steps" | "pause_run" | "resume_run" | "cancel_run"
+            | "apply_run" | "land_pr" => json!({"run_id": run}),
+            "rerun_step" => json!({"run_id": run, "step_id": "proof-1"}),
+            "reassign_model" => {
+                json!({"run_id": run, "role": "builder", "provider": "anthropic", "model": "claude-sonnet"})
+            }
+            "steer_run" => json!({"run_id": run, "message": "hi"}),
+            "retry_ticket" | "cancel_ticket" => json!({"run_id": run, "ticket_id": "t1"}),
+            "resolve_decision" => json!({"run_id": run, "card_id": "dc-1", "approved": true}),
+            "start_pr_babysitter" => json!({"repo_id": repo, "pr_number": 1}),
+            "step_pr_babysitter" | "stop_pr_babysitter" => json!({"id": "missing-sitter"}),
+            other => {
+                return Err(format!("missing minimal payload for hub-mcp tool '{other}'").into());
+            }
+        };
+        seq += 1;
+        let reply = handle_hub_mcp_message(
+            &t,
+            &json!({"jsonrpc": "2.0", "id": seq, "method": "tools/call", "params": {"name": name, "arguments": args}}),
+        )
+        .await
+        .ok_or("no tools/call reply")?;
+        assert!(reply["error"].is_null(), "{name} rpc error: {reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+        for bad in ["unknown tool", "unknown argument", "is required", "must be"] {
+            assert!(
+                !text.contains(bad),
+                "hub-mcp tool '{name}' schema/handler parse mismatch: {text}"
+            );
+        }
+    }
+    assert_eq!(tools.len(), 24, "expected all 24 hub-mcp tools");
+    h.shutdown().await;
+    Ok(())
+}

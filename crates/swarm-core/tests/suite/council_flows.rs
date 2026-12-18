@@ -301,22 +301,51 @@ fn surviving_findings_escalation_allows_extra_fix_round_or_fresh_rejudge() -> R 
     assert!(card.options.iter().any(|o| o == "Grant One More Fix Round"));
     assert!(card.options.iter().any(|o| o == "Re-run Judges"));
     assert!(card.options.iter().any(|o| o == "Waive Blind Council"));
+    // Every surviving-findings option (and rejection) is owner-only; Grant is capped at 10.
+    let res_ev = |status, choice: Option<&str>, actor: &str| SchedulerEvent::DecisionResolved {
+        card_id: card_id.clone(),
+        status,
+        choice: choice.map(str::to_owned),
+        note: None,
+        new_max_cost_usd: None,
+        new_max_turns_per_worker: None,
+        reassignment: None,
+        drop_judge: None,
+        actor: actor.to_owned(),
+    };
+    for (s, c) in [
+        (DecisionStatus::Approved, Some("Grant One More Fix Round")),
+        (DecisionStatus::Approved, Some("Re-run Judges")),
+        (DecisionStatus::Approved, Some("Waive Blind Council")),
+        (DecisionStatus::Rejected, None),
+    ] {
+        assert!(adv(&mut snap.clone(), res_ev(s, c, "agent")).is_err());
+    }
+    let mut at_cap = snap.clone();
+    let cap = swarm_core::types::MAX_COUNCIL_FIX_ROUNDS_LIMIT;
+    let c = at_cap.council.as_mut().ok_or("no council")?;
+    (c.fix_round, c.max_fix_rounds) = (cap, cap);
+    let err = adv(
+        &mut at_cap,
+        res_ev(
+            DecisionStatus::Approved,
+            Some("Grant One More Fix Round"),
+            "owner",
+        ),
+    )
+    .err()
+    .ok_or("cap")?;
+    assert!(err.to_string().contains("maximum of 10"), "{err}");
 
     // Branch A: Grant One More Fix Round raises max_council_fix_rounds and triggers StartCouncilFixRound.
     let mut fix_snap = snap.clone();
     let actions = adv(
         &mut fix_snap,
-        SchedulerEvent::DecisionResolved {
-            card_id: card_id.clone(),
-            status: DecisionStatus::Approved,
-            choice: Some("Grant One More Fix Round".to_owned()),
-            note: None,
-            new_max_cost_usd: None,
-            new_max_turns_per_worker: None,
-            reassignment: None,
-            drop_judge: None,
-            actor: "owner".to_owned(),
-        },
+        res_ev(
+            DecisionStatus::Approved,
+            Some("Grant One More Fix Round"),
+            "owner",
+        ),
     )?;
     assert!(actions.iter().any(|a| matches!(
         a,
@@ -344,17 +373,7 @@ fn surviving_findings_escalation_allows_extra_fix_round_or_fresh_rejudge() -> R 
     let mut rejudge_snap = snap.clone();
     let actions = adv(
         &mut rejudge_snap,
-        SchedulerEvent::DecisionResolved {
-            card_id: card_id.clone(),
-            status: DecisionStatus::Approved,
-            choice: Some("rerun".to_owned()),
-            note: None,
-            new_max_cost_usd: None,
-            new_max_turns_per_worker: None,
-            reassignment: None,
-            drop_judge: None,
-            actor: "owner".to_owned(),
-        },
+        res_ev(DecisionStatus::Approved, Some("rerun"), "owner"),
     )?;
     assert!(actions.iter().any(|a| matches!(
         a,
