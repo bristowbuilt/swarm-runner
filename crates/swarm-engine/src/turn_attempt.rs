@@ -391,29 +391,6 @@ fn extract_turn_record(
     }
 }
 
-/// The hub already accepted the agent's MCP submission: that submission is the turn's result
-/// for every non-cancelled ending, keeping its step record and review coverage.
-pub(crate) fn rescue_accepted_submission(
-    result: &mut Result<TurnOutcome, DriverError>,
-    cancelled: bool,
-) {
-    match result {
-        Ok(outcome) if outcome.status != TurnStatus::Cancelled => {
-            outcome.status = TurnStatus::Completed;
-        }
-        Err(err) if !cancelled => {
-            *result = Ok(TurnOutcome {
-                session_id: None,
-                final_text: String::new(),
-                status: TurnStatus::Completed,
-                usage: UsageMetrics::default(),
-                error: Some(err.to_string()),
-            });
-        }
-        _ => {}
-    }
-}
-
 pub(crate) fn usd_to_micros(usd: f64) -> u64 {
     if !usd.is_finite() || usd <= 0.0 {
         return 0;
@@ -425,4 +402,33 @@ pub(crate) fn usd_to_micros(usd: f64) -> u64 {
 /// An owner `[budget]` limit in minutes, if set.
 pub(crate) fn minutes(limit: Option<u32>) -> Option<Duration> {
     limit.map(|m| Duration::from_secs(u64::from(m) * 60))
+}
+
+/// The hub already accepted the agent's MCP submission: that submission is the turn's result
+/// for every non-cancelled ending, keeping its step record, review coverage, driver-reported
+/// usage, and measured elapsed duration.
+pub(crate) fn rescue_accepted_submission(
+    result: &mut Result<TurnOutcome, DriverError>,
+    cancelled: bool,
+    elapsed_ms: u64,
+) {
+    match result {
+        Ok(outcome) if outcome.status != TurnStatus::Cancelled => {
+            outcome.status = TurnStatus::Completed;
+            outcome.usage.duration_ms = outcome.usage.duration_ms.max(elapsed_ms);
+        }
+        Err(err) if !cancelled => {
+            *result = Ok(TurnOutcome {
+                session_id: None,
+                final_text: String::new(),
+                status: TurnStatus::Completed,
+                usage: UsageMetrics {
+                    duration_ms: elapsed_ms,
+                    ..UsageMetrics::default()
+                },
+                error: Some(err.to_string()),
+            });
+        }
+        _ => {}
+    }
 }

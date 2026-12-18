@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use swarm_core::baseline::{CommandFailure, build_failure_signature, strip_structured_report};
+use swarm_core::baseline::{CommandFailure, build_failure_signature};
 use swarm_core::gates::ProofKind;
 use swarm_core::ports::{CheckOutcome, CheckStatus, tail};
 use swarm_core::types::SandboxPolicy;
@@ -253,10 +253,25 @@ pub(crate) fn describe(status: CheckStatus, exit: &Exit) -> String {
     }
 }
 
-/// One script to materialize and run: a display label and its bytes.
+/// Env var passed only to trusted built-in jigs naming their private per-invocation report dir.
+const REPORT_DIR_ENV: &str = "SWARM_CHECK_REPORT_DIR";
+/// Maximum bytes read back from a built-in jig's out-of-band report file.
+const MAX_REPORT_BYTES: u64 = 256 * 1024;
+
+/// One script to materialize and run: a display label, its bytes, and whether it is a trusted
+/// built-in jig permitted to emit an authenticated out-of-band structured failure report.
 pub(crate) struct Script<'a> {
     pub(crate) label: &'a str,
     pub(crate) body: &'a [u8],
+    pub(crate) trusted_report: bool,
+}
+
+/// Captured failure data for one script before signature assembly.
+struct RawFailure {
+    label: String,
+    output: String,
+    truncated: bool,
+    structured_report: Option<String>,
 }
 
 /// Materializes each script into a private scratch dir and runs every one in
@@ -272,18 +287,52 @@ pub(crate) async fn run_scripts(
     let dir = ScratchDir::new("scripts")?;
     let mut status = CheckStatus::Passed;
     let (mut lines, mut parts, mut duration_ms) = (Vec::new(), Vec::new(), 0u64);
-    let mut raw_failures: Vec<(String, String, bool)> = Vec::new();
+    let mut raw_failures: Vec<RawFailure> = Vec::new();
     for (idx, script) in scripts.iter().enumerate() {
         let path = dir.write(&format!("{idx}-script"), script.body, true)?;
-        let res = run_script(&path, args, ctx, env).await;
+        let report_channel = if script.trusted_report {
+            let rdir = ScratchDir::writable("report")?;
+            let nonce = uuid::Uuid::new_v4().simple().to_string();
+            rdir.write("nonce", nonce.as_bytes(), false)?;
+            Some((rdir, nonce))
+        } else {
+            None
+        };
+        let (spawn_env, spawn_sandbox) = match &report_channel {
+            Some((rdir, _)) => {
+                let mut e = env.clone();
+                e.insert(
+                    REPORT_DIR_ENV.to_owned(),
+                    rdir.path().to_string_lossy().into_owned(),
+                );
+                (Some(e), Some(rdir.grant(&ctx.sandbox)))
+            }
+            None => (None, None),
+        };
+        let res = run_script(
+            &path,
+            args,
+            ctx,
+            spawn_env.as_ref().unwrap_or(env),
+            spawn_sandbox.as_ref().unwrap_or(&ctx.sandbox),
+        )
+        .await;
         let one = script_status(&res.exit);
         duration_ms = duration_ms.saturating_add(res.duration_ms);
         lines.push(format!("{}: {}", script.label, describe(one, &res.exit)));
         if one != CheckStatus::Passed {
-            raw_failures.push((script.label.to_owned(), res.output.clone(), res.truncated));
+            let (structured_report, tampered) = match &report_channel {
+                Some((rdir, nonce)) => read_authenticated_report(rdir.path(), nonce),
+                None => (None, false),
+            };
+            raw_failures.push(RawFailure {
+                label: script.label.to_owned(),
+                output: res.output.clone(),
+                truncated: res.truncated || tampered,
+                structured_report,
+            });
         }
-        let cleaned = strip_structured_report(&res.output);
-        let shown = format!("== {} ==\n{}", script.label, cleaned.trim());
+        let shown = format!("== {} ==\n{}", script.label, res.output.trim());
         parts.push((one == CheckStatus::Passed, shown));
         status = status.worst(one);
     }
@@ -292,10 +341,11 @@ pub(crate) async fn run_scripts(
     let failure_signature = (status == CheckStatus::Failed).then(|| {
         let refs: Vec<CommandFailure<'_>> = raw_failures
             .iter()
-            .map(|(label, out, truncated)| CommandFailure {
-                label,
-                output: out,
-                truncated: *truncated,
+            .map(|f| CommandFailure {
+                label: &f.label,
+                output: &f.output,
+                truncated: f.truncated,
+                structured_report: f.structured_report.as_deref(),
             })
             .collect();
         build_failure_signature(&kind, &refs)
@@ -312,11 +362,39 @@ pub(crate) async fn run_scripts(
     Ok(outcome)
 }
 
+/// Reads `<dir>/report` and accepts its body only when its first line matches `nonce:<expected>`.
+/// Returns `(Some(body), false)` when authenticated, `(None, false)` when no report file was
+/// written, or `(None, true)` when a report file exists but is oversized, unreadable, or carries
+/// a missing/wrong nonce (fail closed).
+fn read_authenticated_report(dir: &Path, expected_nonce: &str) -> (Option<String>, bool) {
+    let report_path = dir.join("report");
+    let meta = match std::fs::symlink_metadata(&report_path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return (None, false),
+        Err(_) => return (None, true),
+    };
+    if !meta.is_file() || meta.len() > MAX_REPORT_BYTES {
+        return (None, true);
+    }
+    let Ok(text) = std::fs::read_to_string(&report_path) else {
+        return (None, true);
+    };
+    let expected_header = format!("nonce:{expected_nonce}");
+    let Some((first, rest)) = text.split_once('\n') else {
+        return (None, true);
+    };
+    if first.trim_end_matches('\r') != expected_header {
+        return (None, true);
+    }
+    (Some(rest.to_owned()), false)
+}
+
 async fn run_script(
     path: &Path,
     args: &[String],
     ctx: &CheckContext,
     env: &BTreeMap<String, String>,
+    sandbox: &SandboxPolicy,
 ) -> ExecResult {
     let script = path.to_string_lossy().into_owned();
     let (program, full_args) = if cfg!(windows) {
@@ -331,7 +409,7 @@ async fn run_script(
         &full_args,
         &ctx.worktree_path,
         env,
-        &ctx.sandbox,
+        sandbox,
         ctx.timeout,
     )
     .await

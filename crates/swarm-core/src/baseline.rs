@@ -8,9 +8,6 @@ use serde::{Deserialize, Serialize};
 use crate::baseline_parse::{
     MAX_SIGNATURE_LINES, extract_failed_commands, has_truncation_marker, parse_command_output,
 };
-pub use crate::baseline_parse::{
-    STRUCTURED_REPORT_BEGIN, STRUCTURED_REPORT_END, strip_structured_report,
-};
 use crate::gates::ProofKind;
 
 /// `DecisionCard::gate_id` on a red-baseline pause card (distinguishes it from an
@@ -44,6 +41,9 @@ pub struct CommandFailure<'a> {
     pub label: &'a str,
     pub output: &'a str,
     pub truncated: bool,
+    /// Authenticated structured failure report emitted out-of-band by a built-in jig.
+    /// Untrusted command output and repo-configured `[checks]` must always pass `None`.
+    pub structured_report: Option<&'a str>,
 }
 
 /// Fingerprint of a check failure for honest comparison between the untouched base commit
@@ -70,12 +70,17 @@ pub struct FailureSignature {
     /// never matches as [`BaselineMatch::Inherited`].
     #[serde(default)]
     pub truncated: bool,
+    /// True when a test stage could not be parsed cleanly against the runner's reported failed
+    /// count; an unparsed comparison never matches as [`BaselineMatch::Inherited`].
+    #[serde(default)]
+    pub unparsed: bool,
 }
 
 impl FailureSignature {
     /// Merges `other` (e.g. configured `[checks]` failures) into `self` (e.g. jig failures).
     pub fn merge(&mut self, other: Self) {
         self.truncated |= other.truncated;
+        self.unparsed |= other.unparsed;
         merge_sorted(&mut self.failed_commands, other.failed_commands);
         merge_sorted(&mut self.failed_stages, other.failed_stages);
         merge_sorted(&mut self.failed_tests, other.failed_tests);
@@ -165,14 +170,21 @@ pub fn build_failure_signature(
     let mut tests = BTreeSet::new();
     let mut lines = BTreeSet::new();
     let mut truncated = false;
+    let mut unparsed = false;
 
     for failure in failures {
         let label = failure.label.trim();
         if !label.is_empty() {
             commands.insert(label.to_owned());
         }
-        let parsed = parse_command_output(label, failure.output, failure.truncated);
+        let parsed = parse_command_output(
+            label,
+            failure.output,
+            failure.truncated,
+            failure.structured_report,
+        );
         truncated |= parsed.truncated;
+        unparsed |= parsed.unparsed;
         stages.extend(parsed.stages);
         tests.extend(parsed.tests);
         for line in parsed.lines {
@@ -193,6 +205,7 @@ pub fn build_failure_signature(
         failed_tests: tests.into_iter().collect(),
         output_lines: lines.into_iter().collect(),
         truncated,
+        unparsed,
     }
 }
 
@@ -213,6 +226,7 @@ pub fn extract_failure_signature(
                 label,
                 output: body,
                 truncated: has_truncation_marker(body),
+                structured_report: None,
             })
             .collect();
         let mut sig = build_failure_signature(kind, &failures);
@@ -224,7 +238,7 @@ pub fn extract_failure_signature(
     } else {
         ""
     };
-    let parsed = parse_command_output(label, text, false);
+    let parsed = parse_command_output(label, text, false, None);
     FailureSignature {
         kind: kind.clone(),
         failed_commands,
@@ -232,6 +246,7 @@ pub fn extract_failure_signature(
         failed_tests: parsed.tests.into_iter().collect(),
         output_lines: parsed.lines.into_iter().collect(),
         truncated: parsed.truncated,
+        unparsed: parsed.unparsed,
     }
 }
 
@@ -285,6 +300,13 @@ pub fn compare_failure_to_baseline(
             reason: "check output was truncated; cannot confirm failure is inherited, treating as \
                      new"
             .to_owned(),
+        };
+    }
+    if current.unparsed || matching.iter().any(|s| s.unparsed) {
+        return BaselineMatch::New {
+            reason: "test failure output could not be parsed cleanly; cannot confirm failure is \
+                     inherited, treating as new"
+                .to_owned(),
         };
     }
     if current.failed_commands.is_empty()

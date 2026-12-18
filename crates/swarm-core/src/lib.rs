@@ -6,6 +6,7 @@
 
 pub mod baseline;
 mod baseline_parse;
+mod baseline_runners;
 pub mod config;
 mod config_env;
 mod config_validate;

@@ -3,10 +3,12 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use swarm_core::ids::{CommitSha, RepoId, RunId, TicketId};
 use tokio::sync::Mutex;
 
+use crate::cache::{ensure_shared_target_dir, warm_worktree_caches};
 use crate::cmd::{SWARM_IDENTITY, git, remove_path, utf8};
 use crate::error::GitError;
 use crate::layout::{BUILDERS_DIR, MERGE_TMP_DIR, RUN_ROOT_DIR, WorkspaceRoot, run_branch_name};
@@ -288,6 +290,54 @@ impl RunWorkspaces {
         Ok(wt)
     }
 
+    /// Shared per-run Cargo target cache directory (`<run_dir>/check-target`), reused across
+    /// isolated check worktrees so checks never write into `run-root` or `builders/<ticket>`
+    /// while keeping compiled Rust dependencies warm.
+    pub fn check_target_dir(&self) -> PathBuf {
+        self.run_dir.join("check-target")
+    }
+
+    /// Ensures [`Self::check_target_dir`] exists (seeding via APFS `CoW` from `repo/target` once).
+    pub async fn ensure_check_target_dir(&self) -> Result<PathBuf, GitError> {
+        let dir = self.check_target_dir();
+        ensure_shared_target_dir(&self.repo_path, &dir).await?;
+        Ok(dir)
+    }
+
+    /// Creates a throwaway detached worktree at `commit` under `<run_dir>/checks/` so checks
+    /// never leave untracked files, lock files or caches in `run-root` or `builders/<ticket>`.
+    pub async fn create_check_worktree(
+        &self,
+        tag: &str,
+        commit: &CommitSha,
+    ) -> Result<CheckWorktree, GitError> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let safe_tag: String = tag
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        let checks_dir = self.run_dir.join("checks");
+        tokio::fs::create_dir_all(&checks_dir).await?;
+        let path = checks_dir.join(format!(
+            "{safe_tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        add_detached_worktree(&self.repo_path, &path, commit).await?;
+        let _ = warm_worktree_caches(&self.repo_path, &path).await;
+        Ok(CheckWorktree {
+            repo_path: self.repo_path.clone(),
+            path,
+            armed: true,
+        })
+    }
+
     /// Removes every workspace of the run, the `swarm/<run-id>` branch and the run directory.
     pub async fn remove_run_workspaces(self) -> Result<(), GitError> {
         let _guard = self.merge_lock.lock().await;
@@ -296,6 +346,35 @@ impl RunWorkspaces {
         prune_worktrees(&self.repo_path).await?;
         delete_branch_if_exists(&self.repo_path, &self.run_branch).await?;
         Ok(())
+    }
+}
+
+/// A throwaway detached worktree created for one check pass; removed on [`Self::cleanup`] or
+/// drop so check side effects never touch `run-root` or builder worktrees.
+#[derive(Debug)]
+pub struct CheckWorktree {
+    repo_path: PathBuf,
+    path: PathBuf,
+    armed: bool,
+}
+
+impl CheckWorktree {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Removes the worktree directory and prunes its git registration.
+    pub async fn cleanup(mut self) -> Result<(), GitError> {
+        self.armed = false;
+        remove_worktree(&self.repo_path, &self.path).await
+    }
+}
+
+impl Drop for CheckWorktree {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
 }
 

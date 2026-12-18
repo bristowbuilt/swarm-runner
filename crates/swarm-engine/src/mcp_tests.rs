@@ -234,3 +234,94 @@ async fn bridge_turns_http_refusals_into_rpc_errors() -> Res<()> {
     server.shutdown().await;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tool_schemas_and_blind_findings_validation() -> Res<()> {
+    let tmp = tempfile::tempdir()?;
+    let (server, judge, coordinator) = server(tmp.path()).await?;
+    let url = server.url();
+
+    // `tools/list` advertises real JSON Schema properties (explicit `array` types and
+    // `required` fields) so model tool-calling stacks do not stringify array arguments.
+    let (_, judge_list) = rpc(&url, "judge-token", "tools/list", json!({})).await?;
+    let bf_tool = &judge_list["result"]["tools"][0];
+    assert_eq!(bf_tool["name"], "submit_blind_findings");
+    assert_eq!(bf_tool["inputSchema"]["type"], "object");
+    assert_eq!(
+        bf_tool["inputSchema"]["required"],
+        json!(["findings", "reviewed_files"])
+    );
+    assert_eq!(
+        bf_tool["inputSchema"]["properties"]["findings"]["type"],
+        "array"
+    );
+    assert_eq!(
+        bf_tool["inputSchema"]["properties"]["reviewed_files"]["type"],
+        "array"
+    );
+
+    let (_, coord_list) = rpc(&url, "coord-token", "tools/list", json!({})).await?;
+    let plan_tool = coord_list["result"]["tools"]
+        .as_array()
+        .and_then(|arr| arr.iter().find(|t| t["name"] == "submit_plan"))
+        .ok_or("missing submit_plan in tools/list")?;
+    assert_eq!(plan_tool["inputSchema"]["required"], json!(["tickets"]));
+    assert_eq!(
+        plan_tool["inputSchema"]["properties"]["tickets"]["type"],
+        "array"
+    );
+
+    // A valid empty-findings submission with `reviewed_files` (the exact live turn-7 payload)
+    // is accepted and recorded cleanly.
+    server.begin_turn(&judge.name);
+    let valid = json!({
+        "name": "submit_blind_findings",
+        "arguments": {
+            "findings": [],
+            "reviewed_files": ["README.md", "src/div.rs", "src/lib.rs", "src/sub.rs"]
+        }
+    });
+    let (_, reply) = rpc(&url, "judge-token", "tools/call", valid).await?;
+    assert!(reply["error"].is_null(), "valid payload rejected: {reply}");
+    let sub = server
+        .end_turn(&judge.name)
+        .ok_or("expected recorded submission")?;
+    assert_eq!(sub["findings"], json!([]));
+    assert_eq!(
+        sub["reviewed_files"],
+        json!(["README.md", "src/div.rs", "src/lib.rs", "src/sub.rs"])
+    );
+
+    // Stringified arrays (the exact failure mode when schemas lacked `properties`) get a
+    // clear actionable error naming the field and telling the caller to pass a JSON array.
+    server.begin_turn(&judge.name);
+    let stringified = json!({
+        "name": "submit_blind_findings",
+        "arguments": {
+            "findings": "[]",
+            "reviewed_files": "[\"README.md\"]"
+        }
+    });
+    let (_, reply) = rpc(&url, "judge-token", "tools/call", stringified).await?;
+    assert_eq!(reply["error"]["code"], -32602);
+    let msg = reply["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("findings") && msg.contains("JSON array") && msg.contains("string"),
+        "error should explain stringified array clearly: {msg}"
+    );
+
+    // Missing required field also returns a concise, actionable error naming `findings`.
+    let missing = json!({"name": "submit_blind_findings", "arguments": {}});
+    let (_, reply) = rpc(&url, "judge-token", "tools/call", missing).await?;
+    assert_eq!(reply["error"]["code"], -32602);
+    let msg = reply["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("findings") && msg.contains("required"),
+        "missing field error should be clear: {msg}"
+    );
+    drop(server.end_turn(&judge.name));
+
+    let _ = coordinator;
+    server.shutdown().await;
+    Ok(())
+}

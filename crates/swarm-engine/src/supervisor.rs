@@ -132,15 +132,18 @@ impl RunCtx {
             let mut result = self
                 .attempt(spec, cur_record, cur_choice, attempt_cap)
                 .await;
+            let elapsed = attempt_start.elapsed();
+            let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
             let mcp_submission = self.mcp.end_turn(&spec.member);
             if mcp_submission.is_some() {
-                rescue_accepted_submission(&mut result, *self.cancel.borrow());
+                rescue_accepted_submission(&mut result, *self.cancel.borrow(), elapsed_ms);
             }
-            let usage = result.as_ref().map(|o| o.usage.clone()).unwrap_or_default();
-            let attempt_spent = match &result {
-                Ok(o) => Duration::from_millis(o.usage.duration_ms),
-                Err(_) => attempt_start.elapsed(),
-            };
+            let mut usage = result.as_ref().map(|o| o.usage.clone()).unwrap_or_default();
+            usage.duration_ms = usage.duration_ms.max(elapsed_ms);
+            if let Ok(outcome) = &mut result {
+                outcome.usage.duration_ms = usage.duration_ms;
+            }
+            let attempt_spent = Duration::from_millis(usage.duration_ms);
             spent = spent.saturating_add(attempt_spent);
             let Some(step) = self.account(spec, cur_record, &result, usage).await? else {
                 return Ok(None);

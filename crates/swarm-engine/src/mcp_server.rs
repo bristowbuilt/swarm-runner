@@ -22,6 +22,7 @@ use tokio::task::JoinHandle;
 
 use crate::error::EngineError;
 use crate::mcp_http::{MCP_TOKEN_ENV, MCP_URL_ENV, read_request, write_response};
+use crate::mcp_schema::{format_validation_error, tool_input_schema};
 use crate::prompts::{
     AuditReply, BuildReply, DiffReviewReply, ExceptionReply, JudgeReply, PlanReply,
     PlanReviewReply, SUBMIT_AUDIT_VERDICTS, SUBMIT_BLIND_FINDINGS, SUBMIT_BUILD,
@@ -373,9 +374,22 @@ fn list_tools(record: &MemberRecord) -> Value {
     let tools: Vec<Value> = TOOL_DOCS
         .iter()
         .filter(|(name, _)| allowed.contains(name))
-        .map(|(name, doc)| json!({"name": name, "description": doc, "inputSchema": {"type": "object"}}))
+        .map(|(name, doc)| {
+            json!({
+                "name": name,
+                "description": doc,
+                "inputSchema": tool_input_schema(name),
+            })
+        })
         .collect();
     json!({ "tools": tools })
+}
+
+fn tool_doc(name: &str) -> &'static str {
+    TOOL_DOCS
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map_or("", |(_, doc)| *doc)
 }
 
 fn text_result(text: impl Into<String>) -> Value {
@@ -436,7 +450,12 @@ async fn call_tool(
             {
                 obj.insert("action".to_owned(), json!(name));
             }
-            validate_submission(name, &args).map_err(invalid)?;
+            validate_submission(name, &args).map_err(|e| {
+                (
+                    -32602,
+                    format_validation_error(name, tool_doc(name), &args, &e),
+                )
+            })?;
             lock(&state.submissions).insert(record.name.clone(), args);
             Ok(text_result(format!(
                 "{name} accepted for run {}",

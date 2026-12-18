@@ -128,6 +128,13 @@ const AGENT_PROVIDER_VARS: &[&str] = &[
     "PI_CODING_AGENT_DIR",
 ];
 
+static LOGIN_PATH_CACHE: OnceLock<String> = OnceLock::new();
+
+/// Whether [`login_shell_path`] has already been probed and cached in this process.
+pub fn is_login_shell_path_warm() -> bool {
+    LOGIN_PATH_CACHE.get().is_some()
+}
+
 /// The `PATH` children run with, computed once per process: the user's login-shell `PATH`
 /// (probed cleanly even when `$SHELL` is unset, as under `launchd`), then standard user tool
 /// dirs (`~/.bun/bin`, `~/.cargo/bin`, `~/.local/bin`, `~/.volta/bin`, `~/.npm-global/bin`,
@@ -135,8 +142,7 @@ const AGENT_PROVIDER_VARS: &[&str] = &[
 /// of this process's `PATH`. Transient entries under `/tmp`, `/var/folders` or `.t3/userdata`
 /// are dropped so sandboxed children or launcher sessions never pollute it.
 pub fn login_shell_path() -> String {
-    static CACHE: OnceLock<String> = OnceLock::new();
-    CACHE.get_or_init(compute_path).clone()
+    LOGIN_PATH_CACHE.get_or_init(compute_path).clone()
 }
 
 /// The explicit `PATH` reaching checks and agents: owner `[env].path` directories prepended

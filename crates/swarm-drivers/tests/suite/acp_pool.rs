@@ -171,7 +171,14 @@ async fn acp_timeout_evicts_the_worker() -> R {
     let scene = Scene::new()?;
     let fake = scene.script("agy", FAKE_ACP)?;
     let exec = LiveDriverExecutor::default();
-    let req = scene.request(DriverKind::Acp, &fake, "slow forever")?;
+    // Warm the pooled worker first so OS first-exec script startup cannot eat the 2s timeout.
+    let warm = scene.request(DriverKind::Acp, &fake, "warm")?;
+    let warm_out = exec.execute_turn(&warm, TURN, idle()).await?;
+    assert_eq!(warm_out.status, TurnStatus::Completed, "{warm_out:?}");
+    assert_eq!(exec.acp_pool().warm_count().await, 1);
+
+    let mut req = scene.request(DriverKind::Acp, &fake, "slow forever")?;
+    req.session_id = warm_out.session_id;
     let out = exec
         .execute_turn(&req, Duration::from_secs(2), idle())
         .await?;

@@ -25,4 +25,4 @@ pub use error::GitError;
 pub use gc::{GcReport, WorkspaceEntry, prune_workspaces, scan_workspaces};
 pub use layout::{PR_BABYSIT_DIR, WorkspaceRoot, repo_id_from_path, run_branch_name};
 pub use merge::{MergePrep, SpeculativeMerge};
-pub use workspaces::RunWorkspaces;
+pub use workspaces::{CheckWorktree, RunWorkspaces};

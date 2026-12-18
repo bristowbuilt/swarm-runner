@@ -39,7 +39,11 @@ pub(crate) async fn run_base_scripts(
     }
     let scripts: Vec<Script<'_>> = bodies
         .iter()
-        .map(|(label, body)| Script { label, body })
+        .map(|(label, body)| Script {
+            label,
+            body,
+            trusted_report: false,
+        })
         .collect();
     let args = [ctx.worktree_path.to_string_lossy().into_owned()];
     let env = ctx.env_for(&std::collections::BTreeMap::new());

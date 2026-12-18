@@ -52,6 +52,7 @@ where
         .as_ref()
         .map(|f| f.covered_files.iter().cloned().collect())
         .unwrap_or_default();
+    let mut delivered: BTreeSet<String> = covered.clone();
     let mut followups = followup.as_ref().map_or(0usize, |f| {
         usize::try_from(f.followup_round)
             .unwrap_or(0)
@@ -71,11 +72,13 @@ where
             if idx > 0 || followup.is_some() {
                 set_verifier_followup(&mut turn.step, &covered, 0);
             }
+            delivered.extend(batch.completed_paths());
             turn.brief = format_initial(batch, idx + 1, batches.len());
             let Some((reply, cont)) = run_one_batch(
                 ctx,
                 turn,
                 &files_to_review,
+                &delivered,
                 &generated_files,
                 &mut covered,
                 &mut extract,
@@ -107,11 +110,13 @@ where
         let follow_batches = packet.batches_for_paths(&missing, MAX_REVIEW_BATCH_BYTES);
         for (idx, batch) in follow_batches.iter().enumerate() {
             set_verifier_followup(&mut turn.step, &covered, followups);
+            delivered.extend(batch.completed_paths());
             turn.brief = format_followup(batch, idx + 1, follow_batches.len(), &missing);
             let Some((reply, cont)) = run_one_batch(
                 ctx,
                 turn,
                 &files_to_review,
+                &delivered,
                 &generated_files,
                 &mut covered,
                 &mut extract,
@@ -136,6 +141,7 @@ async fn run_one_batch<T, FExtract>(
     ctx: &Arc<RunCtx>,
     turn: &TurnSpec,
     files_to_review: &[String],
+    delivered: &BTreeSet<String>,
     generated_files: &[String],
     covered: &mut BTreeSet<String>,
     extract: &mut FExtract,
@@ -148,8 +154,10 @@ where
         return Ok(None);
     };
     let (claimed, cont) = extract(&parsed.value);
-    let cov = ReviewCoverage::from_submission(
+    let delivered_list: Vec<String> = delivered.iter().cloned().collect();
+    let cov = ReviewCoverage::from_delivered_submission(
         files_to_review.to_vec(),
+        &delivered_list,
         generated_files.to_vec(),
         claimed,
     );

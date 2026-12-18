@@ -3,6 +3,14 @@
 # Exit codes: 0 = pass, 1 = build/test failure, 2 = missing tool or invalid args.
 set -u
 
+report_dir="${SWARM_CHECK_REPORT_DIR:-}"
+report_nonce=""
+unset SWARM_CHECK_REPORT_DIR
+if [ -n "$report_dir" ] && [ -r "$report_dir/nonce" ]; then
+  report_nonce=$(cat "$report_dir/nonce")
+  rm -f "$report_dir/nonce"
+fi
+
 base=""
 mode="${SWARM_CHECK_MODE:-full}"
 while [ "$#" -gt 0 ]; do
@@ -58,7 +66,7 @@ if [ ! -d "$dir" ]; then
   echo "swift jig: target directory '$dir' does not exist"
   exit 2
 fi
-dir=$(cd "$dir" && pwd)
+dir=$(cd "$dir" && pwd -P)
 
 if [ -n "$base" ]; then
   if ! git -C "$dir" rev-parse --verify "${base}^{commit}" >/dev/null 2>&1; then
@@ -93,18 +101,30 @@ append_report() {
   fi
 }
 
-sanitize_out() {
-  printf '%s\n' "$1" | grep -Ev '^__SWARM_CHECK_REPORT_' || true
+write_report() {
+  if [ -n "$report_dir" ] && [ -n "$report_nonce" ]; then
+    printf 'nonce:%s\n%s' "$report_nonce" "$report" > "$report_dir/report"
+  fi
 }
 
 record_stage_details() {
   stage="$1"
   body="$2"
   append_report "stage:${stage}"
-  parsed=$(printf '%s\n' "$body" | awk '
-    /^__SWARM_CHECK_REPORT_/ { next }
+  parsed=$(printf '%s\n' "$body" | awk -v root1="$pkg_dir/" -v root2="$dir/" '
+    /^Building for / || /^Build complete!/ || /^\[[0-9]+\/[0-9]+\] / { next }
     {
       l = $0
+      if (root1 != "/") {
+        while ((pos = index(l, root1)) > 0) {
+          l = substr(l, 1, pos - 1) substr(l, pos + length(root1))
+        }
+      }
+      if (root2 != "/" && root2 != root1) {
+        while ((pos = index(l, root2)) > 0) {
+          l = substr(l, 1, pos - 1) substr(l, pos + length(root2))
+        }
+      }
       sub(/^[[:space:]]+/, "", l)
       sub(/[[:space:]]+$/, "", l)
       if (l == "") next
@@ -119,18 +139,110 @@ record_stage_details() {
 }
 
 record_swift_test() {
-  parsed=$(printf '%s\n' "$1" | awk '
-    /^__SWARM_CHECK_REPORT_/ { next }
-    /: error: / || /^error: / { has_compile = 1 }
+  parsed=$(printf '%s\n' "$1" | awk -v root1="$pkg_dir/" -v root2="$dir/" '
+    /^Build complete!/ {
+      build_complete = 1
+      next
+    }
+    /^Test Suite \047All tests\047 started / {
+      xc_started = 1
+      next
+    }
+    /^Test Suite \047All tests\047 (passed|failed) / {
+      xc_started = 1
+      xc_finished = 1
+      in_all_tests = 1
+      next
+    }
+    in_all_tests && /Executed [0-9]+ tests?, with [0-9]+ failures?/ {
+      in_all_tests = 0
+      if (match($0, /with [0-9]+ failures?/)) {
+        s = substr($0, RSTART, RLENGTH)
+        sub(/^with /, "", s)
+        sub(/ failures?$/, "", s)
+        xc_reported = s + 0
+      }
+      next
+    }
     /^Test Case \047/ && /\047 failed / {
+      xc_started = 1
       line = $0
       sub(/^Test Case \047/, "", line)
       sub(/\047 failed .*$/, "", line)
-      if (line != "" && !seen_t[line]++) tests[++t_n] = line
+      if (line != "") {
+        q = "xctest:" line
+        if (seen_xc[q]++) xc_dup = 1
+        else { xc_n++; tests[++t_n] = q }
+      }
       next
     }
-    {
+    build_complete && /: error: [-+]\[[^]]+\] : / {
+      xc_assertions++
+      next
+    }
+    /^◇ Test run started\./ {
+      st_started = 1
+      next
+    }
+    /^✔ Test run .* passed / {
+      st_started = 1
+      st_finished = 1
+      next
+    }
+    /^✘ Test run .* failed after .* with [0-9]+ issues?\./ {
+      st_started = 1
+      st_finished = 1
+      if (match($0, /with [0-9]+ issues?/)) {
+        s = substr($0, RSTART, RLENGTH)
+        sub(/^with /, "", s)
+        sub(/ issues?$/, "", s)
+        st_reported_issues = s + 0
+      }
+      next
+    }
+    /^✘ Test .* failed after .* with [0-9]+ issues?\./ {
+      st_started = 1
+      line = $0
+      sub(/^✘ Test /, "", line)
+      idx = index(line, " failed after ")
+      if (idx > 0) {
+        name = substr(line, 1, idx - 1)
+        sub(/^[[:space:]]+/, "", name)
+        sub(/[[:space:]]+$/, "", name)
+        issues = 0
+        if (match($0, /with [0-9]+ issues?/)) {
+          s = substr($0, RSTART, RLENGTH)
+          sub(/^with /, "", s)
+          sub(/ issues?$/, "", s)
+          issues = s + 0
+        }
+        if (name != "" && issues > 0) {
+          q = "swift-testing:" name
+          if (seen_st[q]++) st_dup = 1
+          else {
+            st_n++
+            st_issues += issues
+            tests[++t_n] = q
+          }
+        }
+      }
+      next
+    }
+    !build_complete && (/: error: / || /^error: /) {
+      has_compile = 1
+    }
+    !build_complete && !(/^Building for / || /^\[[0-9]+\/[0-9]+\] /) {
       l = $0
+      if (root1 != "/") {
+        while ((pos = index(l, root1)) > 0) {
+          l = substr(l, 1, pos - 1) substr(l, pos + length(root1))
+        }
+      }
+      if (root2 != "/" && root2 != root1) {
+        while ((pos = index(l, root2)) > 0) {
+          l = substr(l, 1, pos - 1) substr(l, pos + length(root2))
+        }
+      }
       sub(/^[[:space:]]+/, "", l)
       sub(/[[:space:]]+$/, "", l)
       if (l != "" && !seen_d[l]++) {
@@ -139,15 +251,19 @@ record_swift_test() {
       }
     }
     END {
-      if (has_compile == 0 && t_n > 0) {
+      if (!build_complete && !xc_started && !st_started) has_compile = 1
+      xc_ok = (!xc_started) || (xc_finished && !xc_dup && (xc_reported == 0 || (xc_n > 0 && (xc_n == xc_reported || xc_assertions == xc_reported))))
+      st_ok = (!st_started) || (st_finished && !st_dup && (st_reported_issues == 0 || (st_n > 0 && st_issues == st_reported_issues)))
+      if (has_compile == 0 && (xc_started || st_started) && xc_ok && st_ok && (xc_reported > 0 || st_reported_issues > 0) && t_n > 0) {
         print "stage:swift:test"
         for (i = 1; i <= t_n; i++) print "test:" tests[i]
-      } else {
-        if (has_compile) print "stage:swift:test_compile"
-        else print "stage:swift:test_unparsed"
-        for (i = 1; i <= t_n; i++) print "test:" tests[i]
+      } else if (has_compile) {
+        print "stage:swift:test_compile"
         for (i = 1; i <= d_n; i++) print "detail:" details[i]
         if (d_trunc) print "truncated:1"
+      } else {
+        print "stage:swift:test_unparsed"
+        print "unparsed:1"
       }
     }
   ')
@@ -239,7 +355,7 @@ if command -v swiftlint >/dev/null 2>&1 && { [ -f "$dir/.swiftlint.yml" ] || [ -
     echo "+ swiftlint lint"
     if ! out=$(cd "$dir" && swiftlint lint "$@" 2>&1 </dev/null); then
       echo "swift jig: swiftlint lint failed in '$dir':"
-      sanitize_out "$out" | tail -n 40
+      printf '%s\n' "$out" | tail -n 40
       record_stage_details "swift:swiftlint" "$out"
       failed=1
     fi
@@ -249,21 +365,21 @@ fi
 if [ "$mode" = "fast" ]; then
   if ! out=$(cd "$pkg_dir" && swift build --disable-sandbox --config-path "$pkg_dir/.build/swiftpm-config" --security-path "$pkg_dir/.build/swiftpm-security" 2>&1 </dev/null); then
     echo "swift jig: swift build failed in '$pkg_dir':"
-    sanitize_out "$out" | tail -n 40
+    printf '%s\n' "$out" | tail -n 40
     record_stage_details "swift:build" "$out"
     failed=1
   fi
 else
   if ! out=$(cd "$pkg_dir" && swift test --disable-sandbox --config-path "$pkg_dir/.build/swiftpm-config" --security-path "$pkg_dir/.build/swiftpm-security" 2>&1 </dev/null); then
     echo "swift jig: swift test failed in '$pkg_dir':"
-    sanitize_out "$out" | tail -n 40
+    printf '%s\n' "$out" | tail -n 40
     record_swift_test "$out"
     failed=1
   fi
 fi
 
 if [ -n "$failed" ]; then
-  printf '__SWARM_CHECK_REPORT_BEGIN__\n%s__SWARM_CHECK_REPORT_END__\n' "$report"
+  write_report
   exit 1
 fi
 exit 0

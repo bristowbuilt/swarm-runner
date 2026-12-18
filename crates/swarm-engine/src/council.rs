@@ -135,13 +135,26 @@ async fn judge_turn(
         r#"{"findings": [{"severity": "P1", "file_path": "src/x.rs", "summary": "..."}], "reviewed_files": ["src/x.rs"]}"#,
     );
     let budget = ctx.turn_timeout_for(Some(VerifierLens::BlindJudge));
+    let initial_covered: BTreeSet<String> = followup
+        .as_ref()
+        .map(|f| f.covered_files.iter().cloned().collect())
+        .unwrap_or_default();
+    let mut initial_ignored = BTreeSet::new();
+    if followup.is_some() {
+        for row in ctx.store.list_turn_usage(false).await? {
+            if row.member == judge
+                && let Some(cov) = row.review_coverage
+            {
+                initial_ignored.extend(cov.ignored_unshown_claims);
+            }
+        }
+    }
     let mut state = JudgeState {
         spent: Duration::ZERO,
         last_step: String::new(),
-        covered: followup
-            .as_ref()
-            .map(|f| f.covered_files.iter().cloned().collect())
-            .unwrap_or_default(),
+        delivered: initial_covered.clone(),
+        covered: initial_covered,
+        ignored_unshown: initial_ignored,
         findings: followup
             .as_ref()
             .map(|f| f.findings.clone())
@@ -162,8 +175,15 @@ async fn judge_turn(
         return Ok(None);
     }
 
+    let delivered: Vec<String> = state.delivered.into_iter().collect();
     let claimed: Vec<String> = state.covered.into_iter().collect();
-    let coverage = ReviewCoverage::from_submission(state.files, state.generated, &claimed);
+    let mut coverage = ReviewCoverage::from_delivered_submission(
+        state.files,
+        &delivered,
+        state.generated,
+        &claimed,
+    );
+    coverage.ignored_unshown_claims = state.ignored_unshown.into_iter().collect();
     let judge_family = ctx.member_family(&judge).await?.unwrap_or(active_family);
     Ok(Some(SchedulerEvent::CouncilJudgeSubmitted {
         round_id: round_id.to_owned(),
@@ -212,6 +232,7 @@ async fn run_judge_pass(
                 .await?;
                 return Ok(false);
             }
+            state.delivered.extend(batch.completed_paths());
             turn.timeout_cap = Some(remaining);
             turn.brief =
                 compose_blind_judge_brief(ctx, packet, batch, idx + 1, batches.len(), None);
@@ -240,6 +261,7 @@ async fn run_judge_pass(
                 .await?;
                 return Ok(false);
             }
+            state.delivered.extend(batch.completed_paths());
             turn.timeout_cap = Some(remaining);
             turn.brief = compose_blind_judge_brief(
                 ctx,
@@ -259,7 +281,9 @@ async fn run_judge_pass(
 struct JudgeState {
     spent: Duration,
     last_step: String,
+    delivered: BTreeSet<String>,
     covered: BTreeSet<String>,
+    ignored_unshown: BTreeSet<String>,
     findings: Vec<JudgeFindingInput>,
     files: Vec<String>,
     generated: Vec<String>,
@@ -283,8 +307,10 @@ async fn run_judge_batch(
     let Some(parsed) = ctx.run_turn_parsed_reply::<JudgeReply>(turn).await? else {
         return Ok(false);
     };
-    let cov = ReviewCoverage::from_submission(
+    let delivered_list: Vec<String> = state.delivered.iter().cloned().collect();
+    let cov = ReviewCoverage::from_delivered_submission(
         state.files.clone(),
+        &delivered_list,
         state.generated.clone(),
         &parsed.value.reviewed_files,
     );
@@ -292,6 +318,7 @@ async fn run_judge_batch(
     state.last_step = parsed.step;
     state.spent = state.spent.saturating_add(parsed.spent);
     state.covered.extend(cov.reviewed_files);
+    state.ignored_unshown.extend(cov.ignored_unshown_claims);
     push_unique_findings(&mut state.findings, parsed.value.findings);
     Ok(true)
 }

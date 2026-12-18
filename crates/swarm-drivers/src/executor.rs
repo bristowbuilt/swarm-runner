@@ -15,7 +15,7 @@ use crate::concurrency::TurnLimiter;
 use crate::error::DriverError;
 use crate::pi_rpc::PiProtocol;
 use crate::pool::StdioRpcPool;
-use crate::stream::{TurnAccumulator, cancelled};
+use crate::stream::{TurnAccumulator, cancelled, ensure_login_shell_path_warm};
 use crate::{BoxFuture, DriverExecutor, claude_cli, codex_cli};
 
 /// Extra time past a turn's own deadline (after it acquires a concurrency slot) before the
@@ -89,6 +89,7 @@ impl LiveDriverExecutor {
                     .into_outcome(TurnStatus::Cancelled));
             }
         };
+        ensure_login_shell_path_warm().await;
         let started = Instant::now();
         // The backstop timer starts ONLY after the concurrency slot is acquired, so a queued
         // turn never times out while waiting for a slot.
