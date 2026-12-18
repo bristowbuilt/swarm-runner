@@ -441,42 +441,29 @@ fn validate_exception_rerun(
     step_id: &str,
     exc: &CoordinatorException,
 ) -> Result<(), CoreError> {
-    match exc {
-        CoordinatorException::FenceExpansionRequested { ticket_id, .. }
-        | CoordinatorException::ReviewRoundsExceeded { ticket_id, .. }
-        | CoordinatorException::SpecDispute { ticket_id, .. }
-        | CoordinatorException::MergeConflictEscalated { ticket_id, .. } => {
-            require_running_ticket(snapshot, ticket_id, step_id)
-        }
-        CoordinatorException::FinalCheckFailed { check_id, .. } => {
-            let expected = if check_id.starts_with("fast_check:") {
-                RunState::Running
-            } else if check_id == "council_fix" {
-                RunState::BlindCouncil
-            } else {
-                RunState::FinalVerification
-            };
-            if snapshot.stage() != expected {
-                return Err(CoreError::InvalidTransition {
-                    from: snapshot.stage().as_str().to_owned(),
-                    event: "StepRerun".to_owned(),
-                    reason: format!(
-                        "exception step '{step_id}' belongs to '{}', but run is in '{}'",
-                        expected.as_str(),
-                        snapshot.stage().as_str()
-                    ),
-                });
-            }
-            if expected == RunState::FinalVerification && snapshot.has_unmerged_tickets() {
-                return Err(CoreError::InvalidTransition {
-                    from: snapshot.stage().as_str().to_owned(),
-                    event: "StepRerun".to_owned(),
-                    reason: format!(
-                        "cannot re-run final-check exception '{step_id}' while unmerged tickets remain"
-                    ),
-                });
-            }
-            Ok(())
-        }
+    if let Some(ticket_id) = exc.ticket_id() {
+        return require_running_ticket(snapshot, ticket_id, step_id);
     }
+    let expected = exc.expected_stage();
+    if snapshot.stage() != expected {
+        return Err(CoreError::InvalidTransition {
+            from: snapshot.stage().as_str().to_owned(),
+            event: "StepRerun".to_owned(),
+            reason: format!(
+                "exception step '{step_id}' belongs to '{}', but run is in '{}'",
+                expected.as_str(),
+                snapshot.stage().as_str()
+            ),
+        });
+    }
+    if expected == RunState::FinalVerification && snapshot.has_unmerged_tickets() {
+        return Err(CoreError::InvalidTransition {
+            from: snapshot.stage().as_str().to_owned(),
+            event: "StepRerun".to_owned(),
+            reason: format!(
+                "cannot re-run final-check exception '{step_id}' while unmerged tickets remain"
+            ),
+        });
+    }
+    Ok(())
 }

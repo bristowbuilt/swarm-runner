@@ -13,48 +13,106 @@ use crate::scheduler_types::{CoordinatorException, RunSnapshot, RunState};
 use crate::ticket::TicketState;
 use crate::types::VerifierLens;
 
-/// The ticket an action operates on, if any (including ticket-scoped coordinator exceptions).
-pub(crate) fn action_ticket_id(action: &SchedulerAction) -> Option<&TicketId> {
-    match action {
-        SchedulerAction::DispatchSpecAuthor { ticket_id }
-        | SchedulerAction::RunRedTestCheck { ticket_id, .. }
-        | SchedulerAction::LockSpec { ticket_id, .. }
-        | SchedulerAction::DispatchBuilder { ticket_id }
-        | SchedulerAction::RunFastCheck { ticket_id, .. }
-        | SchedulerAction::DispatchVerifier { ticket_id, .. }
-        | SchedulerAction::EnqueueMerge { ticket_id, .. }
-        | SchedulerAction::WakeCoordinatorException(
-            CoordinatorException::FenceExpansionRequested { ticket_id, .. }
-            | CoordinatorException::ReviewRoundsExceeded { ticket_id, .. }
-            | CoordinatorException::SpecDispute { ticket_id, .. }
-            | CoordinatorException::MergeConflictEscalated { ticket_id, .. },
-        ) => Some(ticket_id),
-        _ => None,
-    }
-}
-
-/// Non-exception ticket work that touches a ticket's worktree or advances its state machine.
-fn work_ticket_id(action: &SchedulerAction) -> Option<&TicketId> {
-    match action {
-        SchedulerAction::DispatchSpecAuthor { ticket_id }
-        | SchedulerAction::RunRedTestCheck { ticket_id, .. }
-        | SchedulerAction::DispatchBuilder { ticket_id }
-        | SchedulerAction::RunFastCheck { ticket_id, .. }
-        | SchedulerAction::DispatchVerifier { ticket_id, .. }
-        | SchedulerAction::EnqueueMerge { ticket_id, .. } => Some(ticket_id),
-        _ => None,
-    }
-}
-
-fn exception_slot(exc: &CoordinatorException) -> (&'static str, &str) {
-    match exc {
-        CoordinatorException::FenceExpansionRequested { ticket_id, .. }
-        | CoordinatorException::ReviewRoundsExceeded { ticket_id, .. }
-        | CoordinatorException::SpecDispute { ticket_id, .. }
-        | CoordinatorException::MergeConflictEscalated { ticket_id, .. } => {
-            ("ticket", ticket_id.as_str())
+impl CoordinatorException {
+    pub(crate) fn ticket_id(&self) -> Option<&TicketId> {
+        match self {
+            Self::FenceExpansionRequested { ticket_id, .. }
+            | Self::ReviewRoundsExceeded { ticket_id, .. }
+            | Self::SpecDispute { ticket_id, .. }
+            | Self::MergeConflictEscalated { ticket_id, .. } => Some(ticket_id),
+            Self::FinalCheckFailed { .. } => None,
         }
-        CoordinatorException::FinalCheckFailed { check_id, .. } => ("check", check_id.as_str()),
+    }
+
+    pub(crate) fn expected_stage(&self) -> RunState {
+        match self {
+            Self::FinalCheckFailed { check_id, .. } if check_id.starts_with("fast_check:") => {
+                RunState::Running
+            }
+            Self::FinalCheckFailed { check_id, .. } if check_id == "council_fix" => {
+                RunState::BlindCouncil
+            }
+            Self::FinalCheckFailed { .. } => RunState::FinalVerification,
+            _ => RunState::Running,
+        }
+    }
+}
+
+/// What a [`SchedulerAction`] operates on: one match for in-flight conflict checks,
+/// step-rerun pruning, held-action superseding, and engine recovery subject tracking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActionSubject<'a> {
+    Plan,
+    TicketWork(&'a TicketId),
+    TicketMeta(&'a TicketId),
+    TicketException(&'a TicketId),
+    CheckException(&'a str),
+    FinalChecks(Option<&'a ProofKind>),
+    CouncilJudges(&'a str, Vec<&'a MemberName>),
+    CouncilAudit(&'a str),
+    CouncilFix(&'a str),
+    None,
+}
+
+impl<'a> ActionSubject<'a> {
+    pub(crate) const fn ticket_id(&self) -> Option<&'a TicketId> {
+        match self {
+            Self::TicketWork(id) | Self::TicketMeta(id) | Self::TicketException(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Subject strings for engine recovery's "already running" check.
+    pub fn recovery_keys(&self) -> Vec<String> {
+        match self {
+            Self::Plan => vec!["plan".to_owned()],
+            Self::TicketWork(t) | Self::TicketException(t) => vec![t.as_str().to_owned()],
+            Self::CheckException(_) | Self::FinalChecks(_) => vec!["final".to_owned()],
+            Self::CouncilJudges(_, judges) => {
+                judges.iter().map(|j| j.as_str().to_owned()).collect()
+            }
+            Self::CouncilAudit(_) => vec!["audit".to_owned()],
+            Self::CouncilFix(_) => vec!["fix".to_owned()],
+            Self::TicketMeta(_) | Self::None => Vec::new(),
+        }
+    }
+}
+
+impl SchedulerAction {
+    pub fn subject(&self) -> ActionSubject<'_> {
+        match self {
+            Self::RunBaselineCheck { .. } | Self::WakeCoordinatorKickoff { .. } => {
+                ActionSubject::Plan
+            }
+            Self::DispatchSpecAuthor { ticket_id }
+            | Self::RunRedTestCheck { ticket_id, .. }
+            | Self::DispatchBuilder { ticket_id }
+            | Self::RunFastCheck { ticket_id, .. }
+            | Self::DispatchVerifier { ticket_id, .. }
+            | Self::EnqueueMerge { ticket_id, .. } => ActionSubject::TicketWork(ticket_id),
+            Self::LockSpec { ticket_id, .. } => ActionSubject::TicketMeta(ticket_id),
+            Self::WakeCoordinatorException(exc) => match exc {
+                CoordinatorException::FinalCheckFailed { check_id, .. } => {
+                    ActionSubject::CheckException(check_id)
+                }
+                _ => exc
+                    .ticket_id()
+                    .map_or(ActionSubject::None, ActionSubject::TicketException),
+            },
+            Self::RunFinalChecks { force_kind, .. } => {
+                ActionSubject::FinalChecks(force_kind.as_ref())
+            }
+            Self::StartBlindCouncil {
+                round_id, judges, ..
+            } => ActionSubject::CouncilJudges(round_id, judges.iter().map(|(m, _)| m).collect()),
+            Self::StartTraceAudit { round_id, .. } => ActionSubject::CouncilAudit(round_id),
+            Self::StartCouncilFixRound { round_id, .. } => ActionSubject::CouncilFix(round_id),
+            Self::OpenDecisionCard { .. }
+            | Self::PauseRun { .. }
+            | Self::ResumeRun
+            | Self::CompleteRun { .. }
+            | Self::CancelRun => ActionSubject::None,
+        }
     }
 }
 
@@ -81,70 +139,46 @@ pub(crate) fn is_judge_inflight(
     })
 }
 
-/// Unified in-flight fit table: per re-runnable action kind, the exact set of in-flight actions
-/// permitted to execute alongside it. Everything outside this set conflicts and is refused,
-/// preventing unhandled cross-kind races (such as re-running final checks during a coordinator
-/// fix turn, or re-running a blind judge during a trace audit).
+/// Unified in-flight fit table: per re-runnable action subject, the exact in-flight subjects
+/// permitted to execute alongside it. Everything else conflicts and is refused.
 fn allowed_alongside_inflight(
     snapshot: &RunSnapshot,
     action: &SchedulerAction,
     running: &SchedulerAction,
 ) -> bool {
-    match action {
-        // Planning steps, trace audits, and council fix rounds own their whole phase.
-        SchedulerAction::RunBaselineCheck { .. }
-        | SchedulerAction::WakeCoordinatorKickoff { .. }
-        | SchedulerAction::StartTraceAudit { .. }
-        | SchedulerAction::StartCouncilFixRound { .. } => false,
-        SchedulerAction::WakeCoordinatorException(exc) => match exc {
-            CoordinatorException::FinalCheckFailed { check_id, .. }
-                if check_id.starts_with("fast_check:") =>
-            {
-                !matches!(
-                    running,
-                    SchedulerAction::WakeCoordinatorException(other)
-                        if exception_slot(other) == exception_slot(exc)
-                )
-            }
-            CoordinatorException::FinalCheckFailed { .. } => false,
-            _ => {
-                let tid = action_ticket_id(action);
-                action_ticket_id(running).is_some_and(|other| Some(other) != tid)
-            }
-        },
-        a if work_ticket_id(a).is_some() => {
-            let tid = work_ticket_id(a);
-            // Independent tickets may run in parallel; any work or exception on this ticket,
-            // or any run-wide planning/final/council action, conflicts.
-            action_ticket_id(running).is_some_and(|other| Some(other) != tid)
+    match (action.subject(), running.subject()) {
+        (ActionSubject::CheckException(c), ActionSubject::CheckException(other))
+            if c.starts_with("fast_check:") =>
+        {
+            c != other
         }
-        // Final checks may run alongside non-overlapping scoped final checks only; any
-        // coordinator exception, council turn, ticket work, or overlapping final check conflicts.
-        SchedulerAction::RunFinalChecks { force_kind, .. } => matches!(
-            running,
-            SchedulerAction::RunFinalChecks {
-                force_kind: other,
-                ..
-            } if !final_checks_overlap(force_kind.as_ref(), other.as_ref())
-        ),
-        // A blind judge re-run may run alongside sibling judges of the same round only; an
-        // in-flight trace audit, fix round, final check, coordinator turn, or the same judge
-        // itself all conflict.
-        SchedulerAction::StartBlindCouncil {
-            round_id, judges, ..
-        } => {
+        (ActionSubject::CheckException(c), _) => c.starts_with("fast_check:"),
+        (ActionSubject::TicketWork(tid) | ActionSubject::TicketException(tid), other) => {
+            other.ticket_id().is_some_and(|o| o != tid)
+        }
+        (ActionSubject::FinalChecks(a), ActionSubject::FinalChecks(b)) => {
+            !final_checks_overlap(a, b)
+        }
+        (ActionSubject::CouncilJudges(round_id, judges), ActionSubject::CouncilJudges(r, _))
+            if r == round_id =>
+        {
             let submitted = snapshot
                 .council
                 .as_ref()
-                .filter(|r| &r.id == round_id)
-                .map(|r| &r.submitted_judges);
-            matches!(
-                running,
-                SchedulerAction::StartBlindCouncil { round_id: r, .. } if r == round_id
-            ) && judges.iter().all(|(j, _)| {
-                !is_judge_inflight(round_id, j, submitted, std::slice::from_ref(running))
-            })
+                .filter(|c| c.id == round_id)
+                .map(|c| &c.submitted_judges);
+            judges
+                .iter()
+                .all(|j| !is_judge_inflight(round_id, j, submitted, std::slice::from_ref(running)))
         }
+        (
+            ActionSubject::Plan
+            | ActionSubject::FinalChecks(_)
+            | ActionSubject::CouncilJudges(..)
+            | ActionSubject::CouncilAudit(_)
+            | ActionSubject::CouncilFix(_),
+            _,
+        ) => false,
         _ => true,
     }
 }
@@ -182,28 +216,10 @@ pub(crate) fn step_rerun_relevant(snapshot: &RunSnapshot, action: &SchedulerActi
             stage == RunState::Planning && current_tree == Some(code_tree_oid)
         }
         SchedulerAction::WakeCoordinatorKickoff { .. } => stage == RunState::Planning,
-        SchedulerAction::WakeCoordinatorException(CoordinatorException::FinalCheckFailed {
-            check_id,
-            ..
-        }) => {
-            let expected = if check_id.starts_with("fast_check:") {
-                RunState::Running
-            } else if check_id == "council_fix" {
-                RunState::BlindCouncil
-            } else {
-                RunState::FinalVerification
-            };
+        SchedulerAction::WakeCoordinatorException(exc) if exc.ticket_id().is_none() => {
+            let expected = exc.expected_stage();
             stage == expected
                 && (expected != RunState::FinalVerification || !snapshot.has_unmerged_tickets())
-        }
-        a if action_ticket_id(a).is_some() => {
-            stage == RunState::Running
-                && action_ticket_id(a).is_some_and(|tid| {
-                    snapshot.tickets.iter().any(|t| {
-                        &t.id == tid
-                            && !matches!(t.state, TicketState::Merged | TicketState::Cancelled)
-                    })
-                })
         }
         SchedulerAction::RunFinalChecks { code_tree_oid, .. } => {
             matches!(stage, RunState::FinalVerification | RunState::BlindCouncil)
@@ -223,7 +239,13 @@ pub(crate) fn step_rerun_relevant(snapshot: &RunSnapshot, action: &SchedulerActi
         | SchedulerAction::StartCouncilFixRound { round_id, .. } => {
             stage == RunState::BlindCouncil && active_round == Some(round_id.as_str())
         }
-        _ => false,
+        a => action.subject().ticket_id().is_some_and(|tid| {
+            stage == RunState::Running
+                && snapshot.tickets.iter().any(|t| {
+                    &t.id == tid && !matches!(t.state, TicketState::Merged | TicketState::Cancelled)
+                })
+                && !matches!(a, SchedulerAction::LockSpec { .. })
+        }),
     }
 }
 
@@ -233,10 +255,6 @@ pub(crate) fn step_rerun_slot(action: &SchedulerAction) -> String {
     match action {
         SchedulerAction::RunBaselineCheck { .. } => "baseline".to_owned(),
         SchedulerAction::WakeCoordinatorKickoff { .. } => "kickoff".to_owned(),
-        SchedulerAction::WakeCoordinatorException(exc) => {
-            let (kind, id) = exception_slot(exc);
-            format!("exc:{kind}:{id}")
-        }
         SchedulerAction::DispatchSpecAuthor { ticket_id } => format!("spec:{ticket_id}"),
         SchedulerAction::RunRedTestCheck { ticket_id, .. } => format!("red:{ticket_id}"),
         SchedulerAction::DispatchBuilder { ticket_id } => format!("build:{ticket_id}"),
@@ -248,18 +266,18 @@ pub(crate) fn step_rerun_slot(action: &SchedulerAction) -> String {
         } => format!("specrev:{ticket_id}"),
         SchedulerAction::DispatchVerifier { ticket_id, .. } => format!("diffrev:{ticket_id}"),
         SchedulerAction::EnqueueMerge { ticket_id, .. } => format!("merge:{ticket_id}"),
-        SchedulerAction::RunFinalChecks { force_kind, .. } => {
-            format!("final:{force_kind:?}")
-        }
-        SchedulerAction::StartBlindCouncil {
-            round_id, judges, ..
-        } => {
-            let names: Vec<&str> = judges.iter().map(|(j, _)| j.as_str()).collect();
-            format!("judge:{round_id}:{}", names.join(","))
-        }
-        SchedulerAction::StartTraceAudit { round_id, .. } => format!("audit:{round_id}"),
-        SchedulerAction::StartCouncilFixRound { round_id, .. } => format!("fix:{round_id}"),
-        _ => "other".to_owned(),
+        _ => match action.subject() {
+            ActionSubject::TicketException(tid) => format!("exc:ticket:{tid}"),
+            ActionSubject::CheckException(cid) => format!("exc:check:{cid}"),
+            ActionSubject::FinalChecks(kind) => format!("final:{kind:?}"),
+            ActionSubject::CouncilJudges(round_id, judges) => {
+                let names: Vec<&str> = judges.into_iter().map(MemberName::as_str).collect();
+                format!("judge:{round_id}:{}", names.join(","))
+            }
+            ActionSubject::CouncilAudit(round_id) => format!("audit:{round_id}"),
+            ActionSubject::CouncilFix(round_id) => format!("fix:{round_id}"),
+            _ => "other".to_owned(),
+        },
     }
 }
 
@@ -360,77 +378,39 @@ pub(crate) fn check_rerun_authority(
 /// Drops held actions superseded by a freshly prepared re-run (e.g. a held `StartTraceAudit`
 /// or final-check exception when a final check or judge is re-run while paused).
 pub(crate) fn clear_superseded_held(held: &mut Vec<SchedulerAction>, action: &SchedulerAction) {
-    match action {
-        SchedulerAction::RunBaselineCheck { .. }
-        | SchedulerAction::WakeCoordinatorKickoff { .. } => {
-            held.retain(|a| {
-                !matches!(
-                    a,
-                    SchedulerAction::RunBaselineCheck { .. }
-                        | SchedulerAction::WakeCoordinatorKickoff { .. }
-                )
-            });
+    let target = action.subject();
+    held.retain(|other| !supersedes_held(&target, &other.subject()));
+}
+
+fn supersedes_held(target: &ActionSubject<'_>, other: &ActionSubject<'_>) -> bool {
+    match (target, other) {
+        (ActionSubject::Plan, ActionSubject::Plan)
+        | (
+            ActionSubject::FinalChecks(_),
+            ActionSubject::CouncilJudges(..)
+            | ActionSubject::CouncilAudit(_)
+            | ActionSubject::CouncilFix(_),
+        ) => true,
+        (ActionSubject::TicketException(a), ActionSubject::TicketException(b))
+        | (ActionSubject::TicketWork(a), ActionSubject::TicketWork(b)) => a == b,
+        (ActionSubject::CheckException(a), ActionSubject::CheckException(b)) => a == b,
+        (ActionSubject::FinalChecks(a), ActionSubject::FinalChecks(b)) => {
+            final_checks_overlap(*a, *b)
         }
-        SchedulerAction::WakeCoordinatorException(exc) => {
-            let slot = exception_slot(exc);
-            held.retain(|a| {
-                !matches!(
-                    a,
-                    SchedulerAction::WakeCoordinatorException(o) if exception_slot(o) == slot
-                )
-            });
+        (ActionSubject::FinalChecks(_), ActionSubject::CheckException(cid)) => {
+            !cid.starts_with("fast_check:")
         }
-        a if work_ticket_id(a).is_some() => {
-            let tid = work_ticket_id(a);
-            held.retain(|other| work_ticket_id(other) != tid);
+        (
+            ActionSubject::CouncilJudges(r, _) | ActionSubject::CouncilAudit(r),
+            ActionSubject::CouncilAudit(o) | ActionSubject::CouncilFix(o),
+        )
+        | (ActionSubject::CouncilFix(r), ActionSubject::CouncilFix(o)) => r == o,
+        (ActionSubject::CouncilJudges(r, judges), ActionSubject::CouncilJudges(o, hj))
+            if r == o =>
+        {
+            hj.iter().all(|m| judges.contains(m))
         }
-        SchedulerAction::RunFinalChecks { force_kind, .. } => {
-            held.retain(|a| !match a {
-                SchedulerAction::RunFinalChecks {
-                    force_kind: other, ..
-                } => final_checks_overlap(force_kind.as_ref(), other.as_ref()),
-                SchedulerAction::StartBlindCouncil { .. }
-                | SchedulerAction::StartTraceAudit { .. }
-                | SchedulerAction::StartCouncilFixRound { .. } => true,
-                SchedulerAction::WakeCoordinatorException(
-                    CoordinatorException::FinalCheckFailed { check_id, .. },
-                ) if !check_id.starts_with("fast_check:") => true,
-                _ => false,
-            });
-        }
-        SchedulerAction::StartBlindCouncil {
-            round_id, judges, ..
-        } => {
-            held.retain(|a| match a {
-                SchedulerAction::StartTraceAudit { round_id: r, .. }
-                | SchedulerAction::StartCouncilFixRound { round_id: r, .. } => r != round_id,
-                SchedulerAction::StartBlindCouncil {
-                    round_id: r,
-                    judges: hj,
-                    ..
-                } if r == round_id => !hj.iter().all(|(m, _)| judges.iter().any(|(jm, _)| jm == m)),
-                _ => true,
-            });
-        }
-        SchedulerAction::StartTraceAudit { round_id, .. } => {
-            held.retain(|a| {
-                !matches!(
-                    a,
-                    SchedulerAction::StartTraceAudit { round_id: r, .. }
-                        | SchedulerAction::StartCouncilFixRound { round_id: r, .. }
-                        if r == round_id
-                )
-            });
-        }
-        SchedulerAction::StartCouncilFixRound { round_id, .. } => {
-            held.retain(|a| {
-                !matches!(
-                    a,
-                    SchedulerAction::StartCouncilFixRound { round_id: r, .. } if r == round_id
-                )
-            });
-        }
-        _ => {}
+        _ => false,
     }
 }
 

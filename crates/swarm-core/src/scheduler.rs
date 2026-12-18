@@ -41,6 +41,7 @@ pub use crate::scheduler_messages::{
     DiffReviewFollowup, FinalCheckResult as FinalCheckOutcome, JudgeFollowup, SchedulerAction,
     SchedulerEvent, StepRerun,
 };
+pub use crate::scheduler_rerun_guard::ActionSubject;
 pub use crate::scheduler_types::{CoordinatorException, PauseReason, RunSnapshot, RunState};
 
 /// Deterministic Rust workflow state machine replacing prose orchestration.

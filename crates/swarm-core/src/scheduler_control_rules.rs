@@ -11,7 +11,7 @@ use crate::ids::{MemberName, TicketId};
 use crate::scheduler_budget::{is_agent_turn_cap_ceiling_reached, is_cost_cap_tripped};
 use crate::scheduler_messages::SchedulerAction;
 use crate::scheduler_pause::{environment_fault_options, rebuild_env_fault_card};
-use crate::scheduler_rerun_guard::{action_ticket_id, is_judge_inflight};
+use crate::scheduler_rerun_guard::is_judge_inflight;
 use crate::scheduler_types::{PauseReason, RunSnapshot, RunState};
 use crate::spec::SpecState;
 use crate::ticket::TicketState;
@@ -200,9 +200,12 @@ pub(crate) fn prune_moot_card_reruns(snapshot: &mut RunSnapshot, tickets: &[Tick
     }
     snapshot
         .held
-        .retain(|a| action_ticket_id(a).is_none_or(|t| !tickets.contains(t)));
+        .retain(|a| a.subject().ticket_id().is_none_or(|t| !tickets.contains(t)));
     prune_env_cards(snapshot, |action| {
-        action_ticket_id(action).is_some_and(|t| tickets.contains(t))
+        action
+            .subject()
+            .ticket_id()
+            .is_some_and(|t| tickets.contains(t))
     });
 }
 
@@ -270,7 +273,7 @@ pub(crate) fn is_action_moot_for_card(snapshot: &RunSnapshot, action: &Scheduler
         return snapshot.has_unmerged_tickets()
             || snapshot.code_tree_oid.as_ref() != Some(code_tree_oid);
     }
-    let Some(ticket_id) = action_ticket_id(action) else {
+    let Some(ticket_id) = action.subject().ticket_id() else {
         return false;
     };
     let Ok(ticket) = snapshot.ticket(ticket_id) else {

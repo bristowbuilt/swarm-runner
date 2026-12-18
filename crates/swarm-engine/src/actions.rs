@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use swarm_core::council::CouncilRound;
 use swarm_core::ids::TicketId;
-use swarm_core::scheduler::{CoordinatorException, RunSnapshot, SchedulerAction};
+use swarm_core::scheduler::{ActionSubject, RunSnapshot, SchedulerAction};
 use swarm_core::spec::SpecState;
 
 use crate::context::RunCtx;
@@ -144,16 +144,10 @@ pub(crate) fn action_key(action: &SchedulerAction) -> String {
             format!("baseline:{code_tree_oid}")
         }
         SchedulerAction::WakeCoordinatorKickoff { .. } => "kickoff".to_owned(),
-        SchedulerAction::WakeCoordinatorException(exc) => match exc {
-            CoordinatorException::FenceExpansionRequested { ticket_id, .. }
-            | CoordinatorException::ReviewRoundsExceeded { ticket_id, .. }
-            | CoordinatorException::SpecDispute { ticket_id, .. }
-            | CoordinatorException::MergeConflictEscalated { ticket_id, .. } => {
-                format!("exc:{ticket_id}")
-            }
-            CoordinatorException::FinalCheckFailed { check_id, .. } => {
-                format!("exc:check:{check_id}")
-            }
+        SchedulerAction::WakeCoordinatorException(_) => match action.subject() {
+            ActionSubject::TicketException(tid) => format!("exc:{tid}"),
+            ActionSubject::CheckException(cid) => format!("exc:check:{cid}"),
+            _ => format!("once:{}", short_uuid(12)),
         },
         SchedulerAction::DispatchSpecAuthor { ticket_id } => format!("spec:{ticket_id}"),
         SchedulerAction::RunRedTestCheck {
@@ -197,37 +191,7 @@ pub(crate) fn action_key(action: &SchedulerAction) -> String {
 /// What an action works on, for recovery's "already running" test: its ticket, the plan,
 /// the final checks, each judge, the audit or the fix.
 pub(crate) fn subjects(action: &SchedulerAction) -> Vec<String> {
-    match action {
-        SchedulerAction::RunBaselineCheck { .. }
-        | SchedulerAction::WakeCoordinatorKickoff { .. } => vec!["plan".to_owned()],
-        SchedulerAction::WakeCoordinatorException(exc) => match exc {
-            CoordinatorException::FenceExpansionRequested { ticket_id, .. }
-            | CoordinatorException::ReviewRoundsExceeded { ticket_id, .. }
-            | CoordinatorException::SpecDispute { ticket_id, .. }
-            | CoordinatorException::MergeConflictEscalated { ticket_id, .. } => {
-                vec![ticket_id.as_str().to_owned()]
-            }
-            CoordinatorException::FinalCheckFailed { .. } => vec!["final".to_owned()],
-        },
-        SchedulerAction::DispatchSpecAuthor { ticket_id }
-        | SchedulerAction::RunRedTestCheck { ticket_id, .. }
-        | SchedulerAction::DispatchBuilder { ticket_id }
-        | SchedulerAction::RunFastCheck { ticket_id, .. }
-        | SchedulerAction::DispatchVerifier { ticket_id, .. }
-        | SchedulerAction::EnqueueMerge { ticket_id, .. } => vec![ticket_id.as_str().to_owned()],
-        SchedulerAction::RunFinalChecks { .. } => vec!["final".to_owned()],
-        SchedulerAction::StartBlindCouncil { judges, .. } => {
-            judges.iter().map(|(j, _)| j.as_str().to_owned()).collect()
-        }
-        SchedulerAction::StartTraceAudit { .. } => vec!["audit".to_owned()],
-        SchedulerAction::StartCouncilFixRound { .. } => vec!["fix".to_owned()],
-        SchedulerAction::LockSpec { .. }
-        | SchedulerAction::OpenDecisionCard { .. }
-        | SchedulerAction::PauseRun { .. }
-        | SchedulerAction::ResumeRun
-        | SchedulerAction::CompleteRun { .. }
-        | SchedulerAction::CancelRun => Vec::new(),
-    }
+    action.subject().recovery_keys()
 }
 
 pub(crate) async fn run_action(
