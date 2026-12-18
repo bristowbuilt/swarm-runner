@@ -2,6 +2,7 @@
 //! application (including blind-council judge slots), and moot card re-run pruning.
 
 use crate::controls::{ModelReassignment, ModelTarget};
+use crate::council::CouncilPlan;
 use crate::error::CoreError;
 use crate::gates::{
     BUDGET_TURN_CAP_GATE_ID, DecisionCard, DecisionKind, DecisionStatus, RUN_HALTED_GATE_ID,
@@ -328,6 +329,90 @@ pub(crate) fn is_action_moot_for_card(snapshot: &RunSnapshot, action: &Scheduler
     }
 }
 
+/// Checks whether reassigning `target` to `(provider, model, family)` would put two
+/// blind-council judges (in the active round or next planned round) onto the same model family.
+pub fn council_judge_family_conflict(
+    snapshot: &RunSnapshot,
+    target: &ModelTarget,
+    provider: &str,
+    model: &str,
+    family: &ModelFamily,
+) -> Option<String> {
+    let judges = match (&snapshot.council, target) {
+        (Some(round), _) => round.expected_judges.clone(),
+        (None, ModelTarget::Member(member)) => {
+            let (seq, _) = parse_judge_slot(member.as_str())?;
+            if seq < snapshot.next_council_seq {
+                return None;
+            }
+            planned_council_judges(snapshot, seq)?
+        }
+        (None, ModelTarget::Role(RoleId::Verifier)) => {
+            planned_council_judges(snapshot, snapshot.next_council_seq)?
+        }
+        (None, ModelTarget::Role(_)) => return None,
+    };
+    if judges.len() < 2 {
+        return None;
+    }
+    let affected: Vec<&MemberName> = match target {
+        ModelTarget::Member(member) => judges
+            .iter()
+            .filter(|(m, _)| m == member)
+            .map(|(m, _)| m)
+            .collect(),
+        ModelTarget::Role(RoleId::Verifier) => judges
+            .iter()
+            .filter(|(m, _)| snapshot.active_member_reassignment(m).is_none())
+            .map(|(m, _)| m)
+            .collect(),
+        ModelTarget::Role(_) => Vec::new(),
+    };
+    if affected.is_empty() {
+        return None;
+    }
+    let resulting: Vec<(&MemberName, &ModelFamily)> = judges
+        .iter()
+        .map(|(m, fam)| (m, if affected.contains(&m) { family } else { fam }))
+        .collect();
+    for judge in &affected {
+        if let Some((other, _)) = resulting
+            .iter()
+            .find(|(m, fam)| m != judge && **fam == *family)
+        {
+            return Some(format!(
+                "cross-family council judge rule: assigning '{target}' to {provider}/{model} \
+                 would share family {family:?} with '{other}'"
+            ));
+        }
+    }
+    None
+}
+
+fn parse_judge_slot(name: &str) -> Option<(u64, usize)> {
+    let (seq, idx) = name.strip_prefix("judge-")?.split_once('-')?;
+    Some((seq.parse().ok()?, idx.parse().ok()?))
+}
+
+fn planned_council_judges(
+    snapshot: &RunSnapshot,
+    seq: u64,
+) -> Option<Vec<(MemberName, ModelFamily)>> {
+    if !snapshot.rigour.requires_blind_council() {
+        return None;
+    }
+    let plan = CouncilPlan::from_healthy_families(&snapshot.healthy_families).ok()?;
+    let mut judges = Vec::with_capacity(plan.judge_count());
+    for (idx, default_fam) in (1..).zip(plan.families()) {
+        let member = MemberName::parse(&format!("judge-{seq}-{idx}")).ok()?;
+        let fam = snapshot
+            .active_model_reassignment(&member, RoleId::Verifier)
+            .map_or(default_fam, |r| r.family.clone());
+        judges.push((member, fam));
+    }
+    Some(judges)
+}
+
 /// Applies a runtime model reassignment in the scheduler:
 /// - Enforces agent authority and open-card rules.
 /// - Updates active council `expected_judges` for both `ModelTarget::Member` and
@@ -383,37 +468,21 @@ pub(crate) fn apply_model_reassignment(
                 });
             }
         }
-        if !affected.is_empty() && reassignment.family_rule_override.is_none() {
-            let resulting: Vec<(&MemberName, &ModelFamily)> = round
-                .expected_judges
-                .iter()
-                .map(|(m, f)| {
-                    if affected.iter().any(|(am, _)| am == m) {
-                        (m, &reassignment.family)
-                    } else {
-                        (m, f)
-                    }
-                })
-                .collect();
-            for (judge, _) in &affected {
-                if let Some((other, _)) = resulting
-                    .iter()
-                    .find(|(m, fam)| *m != judge && **fam == reassignment.family)
-                {
-                    return Err(CoreError::InvalidTransition {
-                        from: snapshot.stage().as_str().to_owned(),
-                        event: "ModelReassigned".to_owned(),
-                        reason: format!(
-                            "cross-family council judge rule: assigning '{}' to {}/{} would \
-                             share family {:?} with '{other}' (pass owner override to bypass)",
-                            reassignment.target,
-                            reassignment.provider,
-                            reassignment.model,
-                            reassignment.family
-                        ),
-                    });
-                }
-            }
+        if !affected.is_empty()
+            && reassignment.family_rule_override.is_none()
+            && let Some(rule) = council_judge_family_conflict(
+                snapshot,
+                &reassignment.target,
+                &reassignment.provider,
+                &reassignment.model,
+                &reassignment.family,
+            )
+        {
+            return Err(CoreError::InvalidTransition {
+                from: snapshot.stage().as_str().to_owned(),
+                event: "ModelReassigned".to_owned(),
+                reason: format!("{rule} (pass owner override to bypass)"),
+            });
         }
         if !affected.is_empty()
             && let Some(round) = snapshot.council.as_mut()
