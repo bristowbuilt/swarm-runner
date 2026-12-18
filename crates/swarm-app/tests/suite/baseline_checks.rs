@@ -87,6 +87,10 @@ struct BaselineDrill {
 
 impl BaselineDrill {
     async fn new(jig: &str, passthrough: &[&str]) -> Res<Self> {
+        Self::with_repo(Some(jig), passthrough).await
+    }
+
+    async fn with_repo(custom_jig: Option<&str>, passthrough: &[&str]) -> Res<Self> {
         let tmp = tempfile::tempdir()?;
         let dir = tmp.path().to_path_buf();
         let (repo, home, tools) = (dir.join("repo"), dir.join("hub"), dir.join("tools"));
@@ -100,8 +104,13 @@ impl BaselineDrill {
         ] {
             git(&repo, &["config", k, v])?;
         }
-        write(&repo, ".swarm.toml", "[project]\njigs = [\"sh\"]\n")?;
-        write(&repo, ".swarm/jigs/sh/check", jig)?;
+        if let Some(jig) = custom_jig {
+            write(&repo, ".swarm.toml", "[project]\njigs = [\"sh\"]\n")?;
+            write(&repo, ".swarm/jigs/sh/check", jig)?;
+        } else {
+            write(&repo, ".swarm.toml", "[project]\njigs = [\"python\"]\n")?;
+            write(&repo, "pyproject.toml", "[project]\nname = \"demo\"\n")?;
+        }
         write(&repo, "src/base.txt", "base\n")?;
         git(&repo, &["add", "-A"])?;
         git(&repo, &["commit", "-q", "-m", "initial"])?;
@@ -302,22 +311,26 @@ async fn baseline_catches_script_exiting_1_for_missing_tool_then_starts_once_ins
 /// and a new failure introduced by a builder still opens a fix ticket.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn red_baseline_proceed_inherits_same_failure_and_catches_new_failure() -> Res<()> {
-    let jig = "#!/bin/sh\n\
-               if [ \"$SWARM_CHECK_MODE\" = \"fast\" ]; then exit 0; fi\n\
-               echo 'running 2 tests'\n\
-               echo 'test legacy::known_broken ... FAILED'\n\
-               if [ -f src/new_bug.txt ]; then\n\
-                 echo 'test feature::new_regression ... FAILED'\n\
-               fi\n\
-               exit 1\n";
-    let d = BaselineDrill::new(jig, &[]).await?;
+    let d = BaselineDrill::with_repo(None, &[]).await?;
+    executable(
+        &d.tools.join("pytest"),
+        "#!/bin/sh\n\
+         echo 'FAILED tests/test_base.py::test_legacy_broken - AssertionError'\n\
+         if [ -f src/new_bug.txt ]; then\n\
+           echo 'FAILED tests/test_feat.py::test_new_regression - AssertionError'\n\
+           echo '2 failed in 0.01s'\n\
+         else\n\
+           echo '1 failed in 0.01s'\n\
+         fi\n\
+         exit 1\n",
+    )?;
 
     // Run 1: no new failure -> inherited from baseline, zero fix tickets.
     let run1 = d.launch(Rigour::Fast).await?;
     d.settle(&run1, RunState::Paused).await?;
     assert!(!d.dir.join("turns.log").exists());
     let card1 = d.pending_card(&run1).await?;
-    assert!(card1.body.contains("legacy::known_broken"));
+    assert!(card1.body.contains("test_legacy_broken"));
     d.resolve(&run1, &card1, Some(BASELINE_PROCEED_CHOICE))
         .await?;
     d.settle(&run1, RunState::Completed).await?;
@@ -327,10 +340,10 @@ async fn red_baseline_proceed_inherits_same_failure_and_catches_new_failure() ->
     assert_eq!(known.len(), 1);
     assert_eq!(
         known[0].signature.failed_tests,
-        vec!["legacy::known_broken".to_owned()]
+        vec!["tests/test_base.py::test_legacy_broken".to_owned()]
     );
     let plan_prompt = std::fs::read_to_string(d.dir.join("plan-prompts.txt"))?;
-    assert!(plan_prompt.contains("legacy::known_broken"));
+    assert!(plan_prompt.contains("test_legacy_broken"));
     assert!(!d.dir.join("exception-prompts.txt").exists());
     assert_eq!(snap1.tickets.len(), 1);
     let final_full = snap1
@@ -356,7 +369,7 @@ async fn red_baseline_proceed_inherits_same_failure_and_catches_new_failure() ->
     let snap2 = d.service.run_snapshot(&run2).await?.snapshot;
     assert!(snap2.tickets.iter().any(|t| t.id.as_str() == "fix1"));
     let exc_prompt = std::fs::read_to_string(d.dir.join("exception-prompts.txt"))?;
-    assert!(exc_prompt.contains("feature::new_regression"));
+    assert!(exc_prompt.contains("test_new_regression"));
     d.service.shutdown().await;
     Ok(())
 }

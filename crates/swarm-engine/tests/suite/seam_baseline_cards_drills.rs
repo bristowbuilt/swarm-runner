@@ -200,7 +200,6 @@ async fn baseline_cards_offer_only_valid_choices_and_refuse_invalid_ones() -> Re
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn inherited_baseline_failure_flows_through_brief_and_keeps_inheritance_on_rerun() -> Res<()>
 {
-    let dir = tempfile::tempdir()?;
     let hold_judge = Arc::new(AtomicBool::new(true));
     let _release = ReleaseOnDrop(Arc::clone(&hold_judge));
     let hold_c = Arc::clone(&hold_judge);
@@ -231,14 +230,10 @@ async fn inherited_baseline_failure_flows_through_brief_and_keeps_inheritance_on
         respond(req, &script)
     };
     let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
-    jig(
-        &h,
-        dir.path(),
-        "if [ \"$SWARM_CHECK_MODE\" = full ]; then\n\
-           echo 'test legacy::broken_on_base ... FAILED'\n\
-           exit 1\n\
-         fi\nexit 0\n",
-    )?;
+    crate::common::write(&h.repo, ".swarm.toml", "[project]\njigs = [\"python\"]\n")?;
+    crate::common::write(&h.repo, "pyproject.toml", "[project]\nname = \"demo\"\n")?;
+    crate::common::write(&h.repo, "legacy.py", "import os\n")?;
+    crate::common::commit_all(&h.repo, "add python ruff red baseline")?;
     let run = h
         .engine
         .launch_run(spec(

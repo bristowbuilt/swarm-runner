@@ -4,12 +4,7 @@
 set -u
 
 report_dir="${SWARM_CHECK_REPORT_DIR:-}"
-report_nonce=""
 unset SWARM_CHECK_REPORT_DIR
-if [ -n "$report_dir" ] && [ -r "$report_dir/nonce" ]; then
-  report_nonce=$(cat "$report_dir/nonce")
-  rm -f "$report_dir/nonce"
-fi
 
 base=""
 mode="${SWARM_CHECK_MODE:-full}"
@@ -154,8 +149,8 @@ append_report() {
 }
 
 write_report() {
-  if [ -n "$report_dir" ] && [ -n "$report_nonce" ]; then
-    printf 'nonce:%s\n%s' "$report_nonce" "$report" > "$report_dir/report"
+  if [ -n "$report_dir" ]; then
+    printf '%s' "$report" > "$report_dir/report"
   fi
 }
 
@@ -298,26 +293,19 @@ run_py_tool() {
   return 1
 }
 
+pyproject_has() {
+  [ -f "$dir/pyproject.toml" ] && grep -Eq "$1" "$dir/pyproject.toml"
+}
+
 has_pytest_suite() {
-  if [ -f "$dir/pytest.ini" ] || [ -f "$dir/.pytest.ini" ] || [ -f "$dir/conftest.py" ]; then
-    return 0
-  fi
-  if [ -f "$dir/pyproject.toml" ] && grep -Eq '\[tool\.pytest' "$dir/pyproject.toml"; then
-    return 0
-  fi
-  if [ -f "$dir/setup.cfg" ] && grep -Eq '^\[(tool:)?pytest\]' "$dir/setup.cfg"; then
-    return 0
-  fi
-  if [ -f "$dir/tox.ini" ] && grep -Eq '^\[(tool:)?pytest\]' "$dir/tox.ini"; then
-    return 0
-  fi
-  if [ -d "$dir/tests" ] || [ -d "$dir/test" ]; then
-    return 0
-  fi
-  found_test=$(cd "$dir" && find . \
-    \( -name '.git' -o -name '.venv' -o -name 'venv' -o -name '__pycache__' -o -name 'node_modules' -o -name 'target' \) -prune \
-    -o -type f \( -name 'test_*.py' -o -name '*_test.py' \) -print 2>/dev/null | head -n 1)
-  [ -n "$found_test" ]
+  [ -f "$dir/pytest.ini" ] || [ -f "$dir/.pytest.ini" ] || [ -f "$dir/conftest.py" ] \
+    || [ -d "$dir/tests" ] || [ -d "$dir/test" ] \
+    || pyproject_has '\[tool\.pytest' \
+    || { [ -f "$dir/setup.cfg" ] && grep -Eq '^\[(tool:)?pytest\]' "$dir/setup.cfg"; } \
+    || { [ -f "$dir/tox.ini" ] && grep -Eq '^\[(tool:)?pytest\]' "$dir/tox.ini"; } \
+    || [ -n "$(cd "$dir" && find . \
+      \( -name '.git' -o -name '.venv' -o -name 'venv' -o -name '__pycache__' -o -name 'node_modules' -o -name 'target' \) -prune \
+      -o -type f \( -name 'test_*.py' -o -name '*_test.py' \) -print 2>/dev/null | head -n 1)" ]
 }
 
 # 1 + 2. Run independent lint (ruff) and static typecheck (mypy/pyright) in parallel.
@@ -328,72 +316,56 @@ trap 'rm -rf "$tmp_dir"' EXIT
   cmd_log="$tmp_dir/ruff.cmd"
   raw_log="$tmp_dir/ruff.raw"
   run_py_tool "ruff" "0" check "$@" >"$tmp_dir/ruff.out" 2>&1
-  rc=$?
-  echo "$rc" >"$tmp_dir/ruff.rc"
+  echo "$?" >"$tmp_dir/ruff.rc"
 ) &
 ruff_pid=$!
 
 (
   cmd_log="$tmp_dir/type.cmd"
   raw_log="$tmp_dir/type.raw"
+  type_ran=""
+  type_fail=""
+  type_missing=""
+  run_type_tool() {
+    t_name="$1"; t_req="$2"; shift 2
+    run_py_tool "$t_name" "0" "$@" >>"$tmp_dir/type.out" 2>&1
+    t_rc=$?
+    if [ "$t_rc" -eq 127 ] && [ -n "$t_req" ]; then
+      echo "python jig: ${t_name} config present but ${t_name} is not installed" >>"$tmp_dir/type.out"
+      type_missing=1
+    elif [ "$t_rc" -ne 127 ]; then
+      type_ran=1
+      if [ "$t_rc" -ne 0 ]; then type_fail=1; fi
+    fi
+    return "$t_rc"
+  }
   has_mypy_cfg=""
-  if [ -f "$dir/mypy.ini" ] || [ -f "$dir/.mypy.ini" ] \
-    || { [ -f "$dir/pyproject.toml" ] && grep -Eq '\[tool\.mypy' "$dir/pyproject.toml"; } \
+  if [ -f "$dir/mypy.ini" ] || [ -f "$dir/.mypy.ini" ] || pyproject_has '\[tool\.mypy' \
     || { [ -f "$dir/setup.cfg" ] && grep -Eq '^\[mypy' "$dir/setup.cfg"; }; then
     has_mypy_cfg="1"
   fi
   has_pyright_cfg=""
-  if [ -f "$dir/pyrightconfig.json" ] || { [ -f "$dir/pyproject.toml" ] && grep -Eq '\[tool\.pyright' "$dir/pyproject.toml"; }; then
-    has_pyright_cfg="1"
-  fi
-  type_ran=""
-  type_fail=""
-  type_missing=""
-  run_py_tool "mypy" "0" "$@" >"$tmp_dir/type.out" 2>&1
+  { [ -f "$dir/pyrightconfig.json" ] || pyproject_has '\[tool\.pyright'; } && has_pyright_cfg="1"
+  run_type_tool "mypy" "$has_mypy_cfg" "$@"
   rc_mypy=$?
-  if [ "$rc_mypy" -eq 127 ] && [ -n "$has_mypy_cfg" ]; then
-    echo "python jig: mypy config present but mypy is not installed" >>"$tmp_dir/type.out"
-    type_missing=1
-  elif [ "$rc_mypy" -ne 127 ]; then
-    type_ran=1
-    if [ "$rc_mypy" -ne 0 ]; then type_fail=1; fi
-  fi
   if [ -z "$type_missing" ] && { [ -n "$has_pyright_cfg" ] || [ "$rc_mypy" -eq 127 ]; }; then
     if [ -n "$scoped" ]; then
-      run_py_tool "pyright" "0" "$@" >>"$tmp_dir/type.out" 2>&1
+      run_type_tool "pyright" "$has_pyright_cfg" "$@"
     else
-      run_py_tool "pyright" "0" >>"$tmp_dir/type.out" 2>&1
-    fi
-    rc_pyright=$?
-    if [ "$rc_pyright" -eq 127 ] && [ -n "$has_pyright_cfg" ]; then
-      echo "python jig: pyright config present but pyright is not installed" >>"$tmp_dir/type.out"
-      type_missing=1
-    elif [ "$rc_pyright" -ne 127 ]; then
-      type_ran=1
-      if [ "$rc_pyright" -ne 0 ]; then type_fail=1; fi
+      run_type_tool "pyright" "$has_pyright_cfg"
     fi
   fi
   echo "${type_ran:-0}:${type_fail:-0}:${type_missing:-0}" >"$tmp_dir/type.state"
 ) &
 type_pid=$!
 
-wait "$ruff_pid"
-wait "$type_pid"
+wait "$ruff_pid" "$type_pid"
 
-if [ -s "$tmp_dir/ruff.cmd" ]; then
-  cat "$tmp_dir/ruff.cmd"
-fi
-if [ -s "$tmp_dir/type.cmd" ]; then
-  cat "$tmp_dir/type.cmd"
-fi
+[ -s "$tmp_dir/ruff.cmd" ] && cat "$tmp_dir/ruff.cmd"
+[ -s "$tmp_dir/type.cmd" ] && cat "$tmp_dir/type.cmd"
 
 rc_ruff=$(cat "$tmp_dir/ruff.rc" 2>/dev/null || echo 127)
-has_ruff_cfg=""
-if [ -f "$dir/ruff.toml" ] || [ -f "$dir/.ruff.toml" ] \
-  || { [ -f "$dir/pyproject.toml" ] && grep -Eq '\[tool\.ruff' "$dir/pyproject.toml"; }; then
-  has_ruff_cfg="1"
-fi
-if [ "$rc_ruff" -eq 127 ] && [ -n "$has_ruff_cfg" ]; then
+if [ "$rc_ruff" -eq 127 ] && { [ -f "$dir/ruff.toml" ] || [ -f "$dir/.ruff.toml" ] || pyproject_has '\[tool\.ruff'; }; then
   echo "python jig: ruff config present but ruff is not installed"
   exit 2
 elif [ "$rc_ruff" -ne 127 ]; then

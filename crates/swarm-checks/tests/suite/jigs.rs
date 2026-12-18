@@ -290,3 +290,101 @@ async fn swift_jig_rejects_unregistered_xcodegen_swift_files_until_in_pbxproj() 
     assert!(logged.contains("--security-path"), "{logged}");
     Ok(())
 }
+
+/// Built-in jigs without structured reports (`openapi`, `sql-migrations`) stay untrusted, and
+/// declared test/lint stages whose tool is missing return `MissingTool` rather than passing.
+#[tokio::test]
+async fn untrusted_jigs_and_missing_declared_stage_tools() -> TestResult {
+    assert!(
+        !JigRegistry::builtin("openapi")
+            .ok_or("openapi")?
+            .emits_structured_report()
+    );
+    assert!(
+        !JigRegistry::builtin("sql-migrations")
+            .ok_or("sql")?
+            .emits_structured_report()
+    );
+    assert!(
+        JigRegistry::builtin("rust")
+            .ok_or("rust")?
+            .emits_structured_report()
+    );
+
+    let path_without = |scratch: &std::path::Path,
+                        excluded: &str|
+     -> crate::common::Res<BTreeMap<String, String>> {
+        let mut kept = Vec::new();
+        for (i, dir) in swarm_sandbox::platform::login_shell_path()
+            .split(':')
+            .filter(|d| !d.is_empty())
+            .enumerate()
+        {
+            let p = std::path::Path::new(dir);
+            if !p.join(excluded).exists() {
+                kept.push(dir.to_owned());
+                continue;
+            }
+            let f = scratch.join(format!("path-{excluded}-{i}"));
+            std::fs::create_dir_all(&f)?;
+            for ent in std::fs::read_dir(p)?.flatten() {
+                if ent.file_name() != excluded {
+                    let _ = std::os::unix::fs::symlink(ent.path(), f.join(ent.file_name()));
+                }
+            }
+            kept.push(f.to_string_lossy().into_owned());
+        }
+        Ok(BTreeMap::from([("PATH".to_owned(), kept.join(":"))]))
+    };
+
+    for (jig_id, files, excluded) in [
+        (
+            "python",
+            vec![("tests/test_a.py", "def test_x(): assert 1 == 2\n")],
+            "pytest",
+        ),
+        (
+            "python",
+            vec![("pyproject.toml", "[tool.ruff]\n"), ("a.py", "X = 1\n")],
+            "ruff",
+        ),
+        (
+            "typescript",
+            vec![
+                ("package.json", r#"{"name":"x"}"#),
+                ("tsconfig.json", "{}"),
+                ("a.ts", "export const x = 1;\n"),
+            ],
+            "tsc",
+        ),
+        (
+            "swift",
+            vec![
+                (
+                    "Package.swift",
+                    "// swift-tools-version: 6.0\nimport PackageDescription\nlet package = Package(name: \"S\", targets: [.target(name: \"S\")])\n",
+                ),
+                ("Sources/S/S.swift", "public let x = 1\n"),
+                (".swiftlint.yml", "disabled_rules: []\n"),
+            ],
+            "swiftlint",
+        ),
+    ] {
+        let r = Repo::new()?;
+        for (p, c) in files {
+            r.write(p, c)?;
+        }
+        let base = r.commit(jig_id)?;
+        let env = path_without(r.scratch(), excluded)?;
+        let jigs = JigRegistry::load_at_base(&r.path, &base, &[jig_id.to_owned()]).await?;
+        let out = jigs
+            .run(JigMode::Full, &r.ctx(&base, &base).await?, None, &env)
+            .await?;
+        assert_eq!(
+            out.status,
+            CheckStatus::MissingTool,
+            "{jig_id}/{excluded}: {out:?}"
+        );
+    }
+    Ok(())
+}

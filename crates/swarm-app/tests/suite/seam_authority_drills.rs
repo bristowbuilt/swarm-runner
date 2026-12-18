@@ -48,12 +48,9 @@ fn repo_with_red_baseline(tmp: &Path) -> Res<(PathBuf, PathBuf)> {
         &repo,
         &["remote", "add", "origin", &origin.to_string_lossy()],
     )?;
-    write(&repo, ".swarm.toml", "[project]\njigs = [\"sh\"]\n")?;
-    write(
-        &repo,
-        ".swarm/jigs/sh/check",
-        "#!/bin/sh\nif [ \"$SWARM_CHECK_MODE\" = full ]; then\n  echo 'test base::legacy_red ... FAILED'\n  exit 1\nfi\nexit 0\n",
-    )?;
+    write(&repo, ".swarm.toml", "[project]\njigs = [\"python\"]\n")?;
+    write(&repo, "pyproject.toml", "[project]\nname = \"demo\"\n")?;
+    write(&repo, "legacy.py", "import os\n")?;
     write(&repo, "src/base.txt", "base\n")?;
     git(&repo, &["add", "-A"])?;
     git(&repo, &["commit", "-q", "-m", "initial"])?;
@@ -374,7 +371,7 @@ async fn hub_target_refuses_every_owner_action_and_inherited_baseline_reaches_st
         .await?;
     let (_, body) = github.pr_text(pr.number).ok_or("missing PR body")?;
     assert!(
-        body.contains("### Inherited baseline failures") && body.contains("legacy_red"),
+        body.contains("### Inherited baseline failures") && body.contains("python"),
         "PR body must state inherited baseline failures:\n{body}"
     );
     assert!(

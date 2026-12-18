@@ -253,13 +253,14 @@ pub(crate) fn describe(status: CheckStatus, exit: &Exit) -> String {
     }
 }
 
-/// Env var passed only to trusted built-in jigs naming their private per-invocation report dir.
+/// Env var passed only to built-in jigs that emit structured failure reports, naming a per-check
+/// report directory outside the worktree.
 const REPORT_DIR_ENV: &str = "SWARM_CHECK_REPORT_DIR";
-/// Maximum bytes read back from a built-in jig's out-of-band report file.
+/// Maximum bytes read back from a built-in jig's report file.
 const MAX_REPORT_BYTES: u64 = 256 * 1024;
 
-/// One script to materialize and run: a display label, its bytes, and whether it is a trusted
-/// built-in jig permitted to emit an authenticated out-of-band structured failure report.
+/// One script to materialize and run: a display label, its bytes, and whether it is a built-in
+/// jig that emits a structured failure report.
 pub(crate) struct Script<'a> {
     pub(crate) label: &'a str,
     pub(crate) body: &'a [u8],
@@ -269,7 +270,6 @@ pub(crate) struct Script<'a> {
 /// Captured failure data for one script before signature assembly.
 struct RawFailure {
     label: String,
-    output: String,
     truncated: bool,
     structured_report: Option<String>,
 }
@@ -290,16 +290,12 @@ pub(crate) async fn run_scripts(
     let mut raw_failures: Vec<RawFailure> = Vec::new();
     for (idx, script) in scripts.iter().enumerate() {
         let path = dir.write(&format!("{idx}-script"), script.body, true)?;
-        let report_channel = if script.trusted_report {
-            let rdir = ScratchDir::writable("report")?;
-            let nonce = uuid::Uuid::new_v4().simple().to_string();
-            rdir.write("nonce", nonce.as_bytes(), false)?;
-            Some((rdir, nonce))
-        } else {
-            None
-        };
-        let (spawn_env, spawn_sandbox) = match &report_channel {
-            Some((rdir, _)) => {
+        let report_dir = script
+            .trusted_report
+            .then(|| ScratchDir::writable("report"))
+            .transpose()?;
+        let (spawn_env, spawn_sandbox) = match &report_dir {
+            Some(rdir) => {
                 let mut e = env.clone();
                 e.insert(
                     REPORT_DIR_ENV.to_owned(),
@@ -321,14 +317,13 @@ pub(crate) async fn run_scripts(
         duration_ms = duration_ms.saturating_add(res.duration_ms);
         lines.push(format!("{}: {}", script.label, describe(one, &res.exit)));
         if one != CheckStatus::Passed {
-            let (structured_report, tampered) = match &report_channel {
-                Some((rdir, nonce)) => read_authenticated_report(rdir.path(), nonce),
+            let (structured_report, bad_report) = match &report_dir {
+                Some(rdir) => read_report(rdir.path()),
                 None => (None, false),
             };
             raw_failures.push(RawFailure {
                 label: script.label.to_owned(),
-                output: res.output.clone(),
-                truncated: res.truncated || tampered,
+                truncated: res.truncated || bad_report,
                 structured_report,
             });
         }
@@ -343,7 +338,6 @@ pub(crate) async fn run_scripts(
             .iter()
             .map(|f| CommandFailure {
                 label: &f.label,
-                output: &f.output,
                 truncated: f.truncated,
                 structured_report: f.structured_report.as_deref(),
             })
@@ -362,11 +356,9 @@ pub(crate) async fn run_scripts(
     Ok(outcome)
 }
 
-/// Reads `<dir>/report` and accepts its body only when its first line matches `nonce:<expected>`.
-/// Returns `(Some(body), false)` when authenticated, `(None, false)` when no report file was
-/// written, or `(None, true)` when a report file exists but is oversized, unreadable, or carries
-/// a missing/wrong nonce (fail closed).
-fn read_authenticated_report(dir: &Path, expected_nonce: &str) -> (Option<String>, bool) {
+/// Reads `<dir>/report` emitted by a built-in jig. Returns `(Some(body), false)` when readable,
+/// `(None, false)` when absent, or `(None, true)` when oversized or unreadable (fail closed).
+fn read_report(dir: &Path) -> (Option<String>, bool) {
     let report_path = dir.join("report");
     let meta = match std::fs::symlink_metadata(&report_path) {
         Ok(m) => m,
@@ -376,17 +368,10 @@ fn read_authenticated_report(dir: &Path, expected_nonce: &str) -> (Option<String
     if !meta.is_file() || meta.len() > MAX_REPORT_BYTES {
         return (None, true);
     }
-    let Ok(text) = std::fs::read_to_string(&report_path) else {
-        return (None, true);
-    };
-    let expected_header = format!("nonce:{expected_nonce}");
-    let Some((first, rest)) = text.split_once('\n') else {
-        return (None, true);
-    };
-    if first.trim_end_matches('\r') != expected_header {
-        return (None, true);
+    match std::fs::read_to_string(&report_path) {
+        Ok(text) => (Some(text), false),
+        Err(_) => (None, true),
     }
-    (Some(rest.to_owned()), false)
 }
 
 async fn run_script(

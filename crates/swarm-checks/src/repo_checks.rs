@@ -44,7 +44,7 @@ pub(crate) async fn run_configured_checks(
     let mut status = CheckStatus::Passed;
     let mut duration_ms = 0u64;
     let mut lines = Vec::with_capacity(cmds.len());
-    let mut raw_failures: Vec<(String, String, bool)> = Vec::new();
+    let mut raw_failures: Vec<(String, bool)> = Vec::new();
     let mut parts: Vec<(bool, String)> = jig_outcome
         .iter()
         .filter_map(|j| Some((j.status == CheckStatus::Passed, j.output_excerpt.clone()?)))
@@ -75,7 +75,7 @@ pub(crate) async fn run_configured_checks(
         let label = cmd.join(" ");
         lines.push(format!("`{label}`: {}", describe(one, &res.exit)));
         if one != CheckStatus::Passed {
-            raw_failures.push((label.clone(), res.output.clone(), res.truncated));
+            raw_failures.push((label.clone(), res.truncated));
         }
         parts.push((
             one == CheckStatus::Passed,
@@ -118,15 +118,14 @@ pub(crate) async fn run_configured_checks(
 fn merge_failure_signature(
     kind: &swarm_core::gates::ProofKind,
     jig_sig: Option<swarm_core::baseline::FailureSignature>,
-    raw_failures: &[(String, String, bool)],
+    raw_failures: &[(String, bool)],
 ) -> swarm_core::baseline::FailureSignature {
     let mut sig = jig_sig.unwrap_or_else(|| build_failure_signature(kind, &[]));
     if !raw_failures.is_empty() {
         let refs: Vec<CommandFailure<'_>> = raw_failures
             .iter()
-            .map(|(label, out, truncated)| CommandFailure {
+            .map(|(label, truncated)| CommandFailure {
                 label,
-                output: out,
                 truncated: *truncated,
                 structured_report: None,
             })

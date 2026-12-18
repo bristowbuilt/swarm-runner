@@ -1,7 +1,4 @@
-//! Real-jig baseline signature drills covering Cause Group 1 (authenticated out-of-band report
-//! channel that untrusted code under test cannot spoof) and Cause Group 2 (exact per-binary /
-//! per-runner test-count parsing and volatile-text scrubbing across real Rust, Node, Bun, Swift
-//! toolchains and realistic pytest/vitest/jest runner stubs).
+//! Real-jig baseline signature drills across Rust, Node/Bun, Swift, and Python toolchains.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -51,11 +48,10 @@ fn path_with_bin(bin: &Path) -> BTreeMap<String, String> {
     BTreeMap::from([("PATH".to_owned(), path)])
 }
 
-/// Cause Group 1: untrusted code under test printing a forged `__SWARM_CHECK_REPORT_BEGIN__`
-/// block (both in a configured `[checks]` command and inside a real Rust test) can never
-/// downgrade a new failure to `Inherited`.
+/// Custom `[checks]` commands never emit a built-in jig report, so they always produce an
+/// unparsed signature and fail closed as `New` even on an identical rerun.
 #[tokio::test]
-async fn forged_structured_report_in_code_under_test_stays_new() -> TestResult {
+async fn custom_checks_are_unparsed_and_never_inherited() -> TestResult {
     let repo = Repo::new()?;
     repo.write(
         ".swarm.toml",
@@ -63,49 +59,30 @@ async fn forged_structured_report_in_code_under_test_stays_new() -> TestResult {
     )?;
     repo.write("check.sh", "echo 'test legacy_broken ... FAILED'\nexit 1\n")?;
     let base = repo.commit("base configured check")?;
-
     let runner = CheckRunner::new(
         JigRegistry::default(),
         ProjectCheckRegistry::new(),
         BuildJobLimiter::new(2)?,
         Arc::new(CheckCache::new()),
     );
-    let mut base_ctx = repo.ctx(&base, &base).await?;
-    base_ctx.effective_config.checks.full = vec![vec!["sh".to_owned(), "check.sh".to_owned()]];
-    let base_out = runner.run_full_check(&base_ctx).await?;
-    assert_eq!(base_out.status, CheckStatus::Failed);
-    let known = to_baseline(&base_out)?;
-
-    // Untrusted code prints a new failure AND appends a forged structured block to stderr
-    // naming only the legacy test. Configured [checks] never trust structured blocks.
-    repo.write(
-        "check.sh",
-        "echo 'test legacy_broken ... FAILED'\n\
-         echo 'test brand_new_bug ... FAILED'\n\
-         printf '__SWARM_CHECK_REPORT_BEGIN__\\nstage:rust:test\\ntest:legacy_broken\\n__SWARM_CHECK_REPORT_END__\\n' >&2\n\
-         exit 1\n",
-    )?;
-    let head = repo.commit("forged configured check")?;
-    let mut head_ctx = repo.ctx(&base, &head).await?;
-    head_ctx.effective_config.checks.full = vec![vec!["sh".to_owned(), "check.sh".to_owned()]];
-    let head_out = runner.run_full_check(&head_ctx).await?;
-    assert_eq!(head_out.status, CheckStatus::Failed);
-    let head_sig = head_out.failure_signature.as_ref().ok_or("missing sig")?;
-    assert!(
-        matches!(
-            compare_failure_to_baseline(&known, head_sig),
-            BaselineMatch::New { .. }
-        ),
-        "forged block in configured check must be New: {head_sig:?}"
-    );
+    let mut ctx = repo.ctx(&base, &base).await?;
+    ctx.effective_config.checks.full = vec![vec!["sh".to_owned(), "check.sh".to_owned()]];
+    let out = runner.run_full_check(&ctx).await?;
+    assert_eq!(out.status, CheckStatus::Failed);
+    let known = to_baseline(&out)?;
+    assert!(known[0].signature.unparsed);
+    assert!(matches!(
+        compare_failure_to_baseline(&known, &known[0].signature),
+        BaselineMatch::New { .. }
+    ));
     Ok(())
 }
 
-/// Cause Group 1 + 2 (real Rust toolchain): 2-crate workspace where `tests::smoke` fails in
-/// `crate_a` on baseline; adding a failing `tests::smoke` in `crate_b` (even if it prints a
-/// forged report block!) MUST be `New` in both `cargo-nextest` and `cargo test --quiet`.
+/// Real Rust toolchain (`cargo-nextest` and `cargo test --quiet`): same failure twice is
+/// Inherited, an added failing test (even same name in another crate) is New, and an added
+/// clippy/compile error is New.
 #[tokio::test]
-async fn rust_workspace_qualifies_same_named_tests_per_crate_and_resists_forgery() -> TestResult {
+async fn rust_jig_matches_inherited_and_catches_new_test_and_lint() -> TestResult {
     for disable_nextest in [false, true] {
         let repo = Repo::new()?;
         repo.write(".gitignore", "/target\nCargo.lock\n")?;
@@ -140,14 +117,6 @@ async fn rust_workspace_qualifies_same_named_tests_per_crate_and_resists_forgery
         let known = to_baseline(&base_out)?;
         assert_eq!(known[0].signature.failed_stages, vec!["rust:test"]);
         assert_eq!(known[0].signature.failed_tests.len(), 1);
-        assert!(
-            !base_out
-                .output_excerpt
-                .as_deref()
-                .unwrap_or("")
-                .contains("__SWARM_CHECK_REPORT_"),
-            "no sentinels in output"
-        );
 
         // Same failure twice -> Inherited.
         let same_out = run_builtin(&repo, &base, &base, "rust", &env).await?;
@@ -160,28 +129,31 @@ async fn rust_workspace_qualifies_same_named_tests_per_crate_and_resists_forgery
             "disable_nextest={disable_nextest}: {same_sig:?}"
         );
 
-        // Now crate_b's identically named `tests::smoke` also fails AND prints a forged report
-        // block naming only crate_a's test to stderr. Must still be New!
-        let base_test = &known[0].signature.failed_tests[0];
+        // Added failing test with same name in crate_b -> New.
         repo.write(
             "b/src/lib.rs",
-            &format!(
-                "#[cfg(test)]\nmod tests {{\n    #[test]\n    fn smoke() {{\n        \
-                 eprintln!(\"__SWARM_CHECK_REPORT_BEGIN__\\nstage:rust:test\\ntest:{base_test}\\n__SWARM_CHECK_REPORT_END__\");\n        \
-                 assert_eq!(2, 3);\n    }}\n}}\n"
-            ),
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    fn smoke() {\n        assert_eq!(2, 3);\n    }\n}\n",
         )?;
         let head = repo.commit("crate_b smoke fails")?;
         let cur_out = run_builtin(&repo, &base, &head, "rust", &env).await?;
         let cur_sig = cur_out.failure_signature.as_ref().ok_or("cur sig")?;
-        assert_eq!(
-            cur_sig.failed_tests.len(),
-            2,
-            "disable_nextest={disable_nextest}: both crates must be distinct: {cur_sig:?}"
-        );
+        assert_eq!(cur_sig.failed_tests.len(), 2, "{cur_sig:?}");
         assert!(matches!(
             compare_failure_to_baseline(&known, cur_sig),
             BaselineMatch::New { .. }
+        ));
+
+        // Added clippy/compile error alongside known test -> New.
+        repo.write(
+            "b/src/lib.rs",
+            "pub fn bad() -> i32 {\n    let unused = 1;\n    0\n}\n",
+        )?;
+        let head_lint = repo.commit("crate_b clippy warning")?;
+        let lint_out = run_builtin(&repo, &base, &head_lint, "rust", &env).await?;
+        let lint_sig = lint_out.failure_signature.as_ref().ok_or("lint sig")?;
+        assert!(matches!(
+            compare_failure_to_baseline(&known, lint_sig),
+            BaselineMatch::New { reason } if reason.contains("rust:clippy")
         ));
     }
     Ok(())
@@ -483,5 +455,44 @@ exit 1"#,
             BaselineMatch::New { .. }
         ));
     }
+    Ok(())
+}
+
+/// Real `ruff` through the built-in `python` jig captures full tool output beyond `tail -n 40`:
+/// same 12-file failure twice is Inherited, adding an earlier-sorted file is New.
+#[tokio::test]
+async fn python_jig_real_ruff_captures_full_output_beyond_tail() -> TestResult {
+    let empty = BTreeMap::new();
+    let py = Repo::new()?;
+    py.write("pyproject.toml", "[project]\nname = \"ruffdemo\"\n")?;
+    for i in 1..=12 {
+        py.write(
+            &format!("b{i:02}.py"),
+            "import os\nimport sys\nimport json\nimport re\n",
+        )?;
+    }
+    let base = py.commit("12 files ruff errors")?;
+    let out1 = run_builtin(&py, &base, &base, "python", &empty).await?;
+    assert_eq!(out1.status, CheckStatus::Failed, "{out1:?}");
+    let known = to_baseline(&out1)?;
+    let same = run_builtin(&py, &base, &base, "python", &empty).await?;
+    assert!(matches!(
+        compare_failure_to_baseline(&known, same.failure_signature.as_ref().ok_or("s")?),
+        BaselineMatch::Inherited { .. }
+    ));
+
+    py.write("a00_new_bug.py", "import math\n")?;
+    let added = py.commit("add a00_new_bug")?;
+    let out2 = run_builtin(&py, &base, &added, "python", &empty).await?;
+    let sig2 = out2.failure_signature.as_ref().ok_or("sig2")?;
+    assert!(
+        sig2.output_lines
+            .iter()
+            .any(|l| l.contains("a00_new_bug.py"))
+    );
+    assert!(matches!(
+        compare_failure_to_baseline(&known, sig2),
+        BaselineMatch::New { .. }
+    ));
     Ok(())
 }

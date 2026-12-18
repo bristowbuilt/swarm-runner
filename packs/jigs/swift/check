@@ -4,12 +4,7 @@
 set -u
 
 report_dir="${SWARM_CHECK_REPORT_DIR:-}"
-report_nonce=""
 unset SWARM_CHECK_REPORT_DIR
-if [ -n "$report_dir" ] && [ -r "$report_dir/nonce" ]; then
-  report_nonce=$(cat "$report_dir/nonce")
-  rm -f "$report_dir/nonce"
-fi
 
 base=""
 mode="${SWARM_CHECK_MODE:-full}"
@@ -102,8 +97,8 @@ append_report() {
 }
 
 write_report() {
-  if [ -n "$report_dir" ] && [ -n "$report_nonce" ]; then
-    printf 'nonce:%s\n%s' "$report_nonce" "$report" > "$report_dir/report"
+  if [ -n "$report_dir" ]; then
+    printf '%s' "$report" > "$report_dir/report"
   fi
 }
 

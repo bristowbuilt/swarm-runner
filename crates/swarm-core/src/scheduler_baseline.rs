@@ -2,7 +2,7 @@
 
 use crate::baseline::{
     BASELINE_PROCEED_CHOICE, BASELINE_RED_GATE_ID, BASELINE_RERUN_CHOICE, BaselineFailure,
-    BaselineState, FailureSignature, extract_failure_signature,
+    BaselineState, FailureSignature,
 };
 use crate::error::CoreError;
 use crate::gates::{DecisionKind, ProofKind, ProofRecord};
@@ -107,13 +107,9 @@ pub(crate) fn handle_baseline_checked(
         return Ok(actions);
     }
     let step = format!("proof-{}", snapshot.proofs.len());
-    let signature = payload.failure_signature.unwrap_or_else(|| {
-        extract_failure_signature(
-            &ProofKind::FullCheck,
-            &payload.summary,
-            payload.output.as_deref(),
-        )
-    });
+    let signature = payload
+        .failure_signature
+        .unwrap_or_else(|| FailureSignature::unparsed(ProofKind::FullCheck));
     let failure = BaselineFailure {
         step: step.clone(),
         signature: signature.clone(),

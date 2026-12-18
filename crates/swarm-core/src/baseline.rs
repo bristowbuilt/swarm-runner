@@ -1,14 +1,16 @@
-//! Baseline check state, failure fingerprinting, and honest comparison against recorded
-//! pre-existing baseline failures. Pure string/set logic only (no I/O).
+//! Baseline check state, structured jig failure fingerprints, and exact fail-closed comparison
+//! against recorded pre-existing baseline failures. Pure logic only (no I/O, no raw output
+//! scraping).
 
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::baseline_parse::{
-    MAX_SIGNATURE_LINES, extract_failed_commands, has_truncation_marker, parse_command_output,
-};
 use crate::gates::ProofKind;
+
+/// Maximum `detail:` lines kept in a [`FailureSignature`]. Exceeding this marks `truncated = true`
+/// so comparison fails closed as `New`.
+const MAX_SIGNATURE_LINES: usize = 200;
 
 /// `DecisionCard::gate_id` on a red-baseline pause card (distinguishes it from an
 /// environment-fault card where the check could not run at all).
@@ -35,48 +37,55 @@ pub fn is_baseline_proceed_choice(choice: Option<&str>) -> bool {
         || lower.starts_with("proceed with")
 }
 
-/// One failing command or jig's unclipped output, fed into [`build_failure_signature`].
+/// One failing check or jig fed into [`build_failure_signature`].
 #[derive(Debug, Clone, Copy)]
 pub struct CommandFailure<'a> {
     pub label: &'a str,
-    pub output: &'a str,
     pub truncated: bool,
-    /// Authenticated structured failure report emitted out-of-band by a built-in jig.
-    /// Untrusted command output and repo-configured `[checks]` must always pass `None`.
+    /// Structured failure report emitted by a built-in jig. Custom `[checks]` commands,
+    /// non-structured jigs, and missing reports must pass `None` (always treated as unparsed).
     pub structured_report: Option<&'a str>,
 }
 
-/// Fingerprint of a check failure for honest comparison between the untouched base commit
-/// and a later final check on the run's changes.
+/// Fingerprint of a check failure built solely from built-in jig structured reports.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FailureSignature {
     pub kind: ProofKind,
     /// Labels of failing commands/jigs, sorted and deduplicated.
     #[serde(default)]
     pub failed_commands: Vec<String>,
-    /// Failing sub-stages (e.g. `rust:fmt`, `rust:clippy`, `rust:test`) emitted structurally
-    /// by built-in jigs or detected on unparsed test failures, sorted and deduplicated.
+    /// Failing sub-stages (e.g. `rust:fmt`, `rust:clippy`, `rust:test`) emitted by built-in jigs.
     #[serde(default)]
     pub failed_stages: Vec<String>,
-    /// Failing test names parsed from structured jig reports or standard test runner output,
-    /// sorted and deduplicated.
+    /// Failing test names emitted by built-in jigs under the exact-count rule.
     #[serde(default)]
     pub failed_tests: Vec<String>,
-    /// Non-empty trimmed lines of non-test failing output (or residual non-boilerplate output
-    /// alongside test failures) so a changed or additional error is never excused as inherited.
+    /// Non-empty trimmed `detail:` lines emitted by built-in jigs (compile/lint/typecheck output).
     #[serde(default)]
     pub output_lines: Vec<String>,
-    /// True when output was truncated or exceeded comparison bounds; a truncated comparison
-    /// never matches as [`BaselineMatch::Inherited`].
+    /// True when output or report exceeded bounds; never matches as [`BaselineMatch::Inherited`].
     #[serde(default)]
     pub truncated: bool,
-    /// True when a test stage could not be parsed cleanly against the runner's reported failed
-    /// count; an unparsed comparison never matches as [`BaselineMatch::Inherited`].
+    /// True when any failing check lacked a complete structured jig report; never matches as
+    /// [`BaselineMatch::Inherited`].
     #[serde(default)]
     pub unparsed: bool,
 }
 
 impl FailureSignature {
+    /// Fail-closed signature for a failure without a structured built-in jig report.
+    pub fn unparsed(kind: ProofKind) -> Self {
+        Self {
+            kind,
+            failed_commands: Vec::new(),
+            failed_stages: Vec::new(),
+            failed_tests: Vec::new(),
+            output_lines: Vec::new(),
+            truncated: false,
+            unparsed: true,
+        }
+    }
+
     /// Merges `other` (e.g. configured `[checks]` failures) into `self` (e.g. jig failures).
     pub fn merge(&mut self, other: Self) {
         self.truncated |= other.truncated;
@@ -153,18 +162,21 @@ impl BaselineState {
 /// Result of comparing a final-check failure against the run's recorded baseline failures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BaselineMatch {
-    /// Same check and positive match of the whole recorded baseline failure(s).
+    /// Same check and exact positive match of the recorded built-in jig report.
     Inherited { detail: String },
-    /// New failure(s), or cannot honestly confirm the whole failure matches the baseline.
+    /// New failure(s), or cannot honestly confirm an exact structured match with the baseline.
     New { reason: String },
 }
 
-/// Builds a [`FailureSignature`] directly from each failing command/jig's unclipped output
-/// before display excerpts are clipped.
+/// Builds a [`FailureSignature`] strictly from built-in jigs' structured failure reports.
+/// Any failure without a valid structured report marks `unparsed = true` (fail closed as `New`).
 pub fn build_failure_signature(
     kind: &ProofKind,
     failures: &[CommandFailure<'_>],
 ) -> FailureSignature {
+    if failures.is_empty() {
+        return FailureSignature::unparsed(kind.clone());
+    }
     let mut commands = BTreeSet::new();
     let mut stages = BTreeSet::new();
     let mut tests = BTreeSet::new();
@@ -177,26 +189,20 @@ pub fn build_failure_signature(
         if !label.is_empty() {
             commands.insert(label.to_owned());
         }
-        let parsed = parse_command_output(
+        truncated |= failure.truncated;
+        let Some(body) = failure.structured_report else {
+            unparsed = true;
+            continue;
+        };
+        parse_structured_report(
             label,
-            failure.output,
-            failure.truncated,
-            failure.structured_report,
+            body,
+            &mut stages,
+            &mut tests,
+            &mut lines,
+            &mut truncated,
+            &mut unparsed,
         );
-        truncated |= parsed.truncated;
-        unparsed |= parsed.unparsed;
-        stages.extend(parsed.stages);
-        tests.extend(parsed.tests);
-        for line in parsed.lines {
-            if lines.contains(&line) {
-                continue;
-            }
-            if lines.len() >= MAX_SIGNATURE_LINES {
-                truncated = true;
-                break;
-            }
-            lines.insert(line);
-        }
     }
     FailureSignature {
         kind: kind.clone(),
@@ -209,78 +215,74 @@ pub fn build_failure_signature(
     }
 }
 
-/// Builds a [`FailureSignature`] from a check's kind, summary, and captured output (fallback
-/// when the check runner did not attach a pre-computed signature).
-pub fn extract_failure_signature(
-    kind: &ProofKind,
-    summary: &str,
-    output: Option<&str>,
-) -> FailureSignature {
-    let failed_commands = extract_failed_commands(summary);
-    let text = output.unwrap_or("");
-    let sections = split_output_sections(text);
-    if !sections.is_empty() {
-        let failures: Vec<CommandFailure<'_>> = sections
-            .iter()
-            .map(|(label, body)| CommandFailure {
-                label,
-                output: body,
-                truncated: has_truncation_marker(body),
-                structured_report: None,
-            })
-            .collect();
-        let mut sig = build_failure_signature(kind, &failures);
-        merge_sorted(&mut sig.failed_commands, failed_commands);
-        return sig;
-    }
-    let label = if failed_commands.len() == 1 {
-        failed_commands[0].as_str()
-    } else {
-        ""
-    };
-    let parsed = parse_command_output(label, text, false, None);
-    FailureSignature {
-        kind: kind.clone(),
-        failed_commands,
-        failed_stages: parsed.stages.into_iter().collect(),
-        failed_tests: parsed.tests.into_iter().collect(),
-        output_lines: parsed.lines.into_iter().collect(),
-        truncated: parsed.truncated,
-        unparsed: parsed.unparsed,
-    }
-}
-
-fn split_output_sections(text: &str) -> Vec<(String, String)> {
-    let mut sections: Vec<(String, String)> = Vec::new();
-    let mut current: Option<(String, String)> = None;
-    for raw in text.lines() {
-        let trimmed = raw.trim();
-        if let Some(rest) = trimmed.strip_prefix("== ")
-            && let Some(label) = rest.strip_suffix(" ==")
-            && !label.trim().is_empty()
-        {
-            if let Some(prev) = current.take() {
-                sections.push(prev);
-            }
-            current = Some((label.trim().to_owned(), String::new()));
+fn parse_structured_report(
+    label: &str,
+    body: &str,
+    stages: &mut BTreeSet<String>,
+    tests: &mut BTreeSet<String>,
+    lines: &mut BTreeSet<String>,
+    truncated: &mut bool,
+    unparsed: &mut bool,
+) {
+    let mut saw_any = false;
+    for raw in body.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
             continue;
         }
-        if let Some((_, body)) = &mut current {
-            body.push_str(raw);
-            body.push('\n');
+        if let Some(stage) = line.strip_prefix("stage:").map(str::trim)
+            && !stage.is_empty()
+        {
+            if stage == "unparsed_test_failure"
+                || stage.ends_with(":unparsed_test_failure")
+                || stage.ends_with(":test_unparsed")
+            {
+                *unparsed = true;
+            }
+            stages.insert(stage.to_owned());
+            saw_any = true;
+        } else if let Some(test) = line.strip_prefix("test:").map(str::trim)
+            && !test.is_empty()
+        {
+            tests.insert(test.to_owned());
+            saw_any = true;
+        } else if let Some(detail) = line.strip_prefix("detail:").map(str::trim)
+            && !detail.is_empty()
+        {
+            let entry = if label.is_empty() {
+                detail.to_owned()
+            } else {
+                format!("[{label}] {detail}")
+            };
+            if !lines.contains(&entry) {
+                if lines.len() >= MAX_SIGNATURE_LINES {
+                    *truncated = true;
+                } else {
+                    lines.insert(entry);
+                }
+            }
+            saw_any = true;
+        } else if line == "unparsed:1" {
+            *unparsed = true;
+            saw_any = true;
+        } else if line == "truncated:1" {
+            *truncated = true;
+            saw_any = true;
+        } else {
+            // Malformed or unknown line in structured report fails closed.
+            *unparsed = true;
         }
     }
-    if let Some(prev) = current {
-        sections.push(prev);
+    if !saw_any {
+        *unparsed = true;
     }
-    sections
 }
 
 /// Compares `current` against the owner-acknowledged `known` baseline failures.
 ///
-/// Fails closed: returns [`BaselineMatch::Inherited`] only on a positive match of the whole
-/// failure (not truncated, same check kind, no new failing command, no new failing stage,
-/// matching failing test set, and no new non-test/residual output lines).
+/// Fails closed: returns [`BaselineMatch::Inherited`] only when neither side is truncated or
+/// unparsed and `current`'s built-in jig report matches a recorded baseline report exactly
+/// (same commands, stages, failing test names, and detail lines).
 pub fn compare_failure_to_baseline(
     known: &[BaselineFailure],
     current: &FailureSignature,
@@ -304,163 +306,79 @@ pub fn compare_failure_to_baseline(
     }
     if current.unparsed || matching.iter().any(|s| s.unparsed) {
         return BaselineMatch::New {
-            reason: "test failure output could not be parsed cleanly; cannot confirm failure is \
+            reason: "failure has no complete structured jig report; cannot confirm failure is \
                      inherited, treating as new"
                 .to_owned(),
         };
     }
-    if current.failed_commands.is_empty()
-        && current.failed_stages.is_empty()
+    if current.failed_stages.is_empty()
         && current.failed_tests.is_empty()
         && current.output_lines.is_empty()
     {
         return BaselineMatch::New {
-            reason: "cannot identify failing command, stage, or output to compare with baseline; \
+            reason: "cannot identify failing stage, test, or detail to compare with baseline; \
                      treating as new"
                 .to_owned(),
         };
     }
-    if let Some(reason) = check_subset(
-        &matching,
-        |s| &s.failed_commands,
-        &current.failed_commands,
-        "command(s)",
-    ) {
-        return BaselineMatch::New { reason };
+    if matching.iter().any(|base| {
+        base.failed_commands == current.failed_commands
+            && base.failed_stages == current.failed_stages
+            && base.failed_tests == current.failed_tests
+            && base.output_lines == current.output_lines
+    }) {
+        let detail = if !current.failed_tests.is_empty() {
+            format!(
+                "inherited from baseline (same failing test(s): {})",
+                current.failed_tests.join(", ")
+            )
+        } else if !current.failed_stages.is_empty() {
+            format!(
+                "inherited from baseline (same failing stage(s): {})",
+                current.failed_stages.join(", ")
+            )
+        } else {
+            "inherited from baseline (same failure report)".to_owned()
+        };
+        return BaselineMatch::Inherited { detail };
     }
-    if let Some(reason) = check_subset(
-        &matching,
-        |s| &s.failed_stages,
-        &current.failed_stages,
-        "stage(s)",
-    ) {
-        return BaselineMatch::New { reason };
+    BaselineMatch::New {
+        reason: describe_difference(&matching, current),
     }
-    if let Some(reason) = compare_tests(&matching, current) {
-        return BaselineMatch::New { reason };
-    }
-    if let Some(reason) = compare_residual_lines(&matching, current) {
-        return BaselineMatch::New { reason };
-    }
-    let detail = if !current.failed_tests.is_empty() {
-        format!(
-            "inherited from baseline (same failing test(s): {})",
-            current.failed_tests.join(", ")
-        )
-    } else if !current.failed_stages.is_empty() {
-        format!(
-            "inherited from baseline (same failing stage(s): {})",
-            current.failed_stages.join(", ")
-        )
-    } else if !current.failed_commands.is_empty() {
-        format!(
-            "inherited from baseline (same failing command(s): {})",
-            current.failed_commands.join(", ")
-        )
-    } else {
-        "inherited from baseline (same failure output)".to_owned()
-    };
-    BaselineMatch::Inherited { detail }
 }
 
-fn check_subset<F>(
-    matching: &[&FailureSignature],
-    pick: F,
-    current: &[String],
-    what: &str,
-) -> Option<String>
-where
-    F: Fn(&FailureSignature) -> &[String],
-{
-    let base: BTreeSet<&str> = matching
-        .iter()
-        .flat_map(|s| pick(s).iter().map(String::as_str))
-        .collect();
-    let new_items: Vec<&str> = current
+fn describe_difference(matching: &[&FailureSignature], current: &FailureSignature) -> String {
+    let new_stages: Vec<&str> = current
+        .failed_stages
         .iter()
         .map(String::as_str)
-        .filter(|item| !base.contains(item))
-        .collect();
-    if !new_items.is_empty() {
-        return Some(format!(
-            "new failing {what} not in baseline: {}",
-            new_items.join(", ")
-        ));
-    }
-    if !base.is_empty() && current.is_empty() {
-        return Some(format!(
-            "cannot match baseline failing {what} (current failure reported none); treating as new"
-        ));
-    }
-    None
-}
-
-fn compare_tests(matching: &[&FailureSignature], current: &FailureSignature) -> Option<String> {
-    let base_tests: BTreeSet<&str> = matching
-        .iter()
-        .flat_map(|s| s.failed_tests.iter().map(String::as_str))
-        .collect();
-    match (base_tests.is_empty(), current.failed_tests.is_empty()) {
-        (false, false) => {
-            let new_tests: Vec<&str> = current
-                .failed_tests
+        .filter(|s| {
+            !matching
                 .iter()
-                .map(String::as_str)
-                .filter(|t| !base_tests.contains(t))
-                .collect();
-            (!new_tests.is_empty()).then(|| {
-                format!(
-                    "new failing test(s) not in baseline: {}",
-                    new_tests.join(", ")
-                )
-            })
-        }
-        (false, true) => Some(
-            "cannot match against baseline test failures (current failure has no parsed failing \
-             test names; treating as new)"
-                .to_owned(),
-        ),
-        (true, false) => Some(format!(
-            "current check reports failing test(s) ({}) not recorded in baseline; treating as new",
-            current.failed_tests.join(", ")
-        )),
-        (true, true) => None,
-    }
-}
-
-fn compare_residual_lines(
-    matching: &[&FailureSignature],
-    current: &FailureSignature,
-) -> Option<String> {
-    let base_lines: BTreeSet<&str> = matching
-        .iter()
-        .flat_map(|s| s.output_lines.iter().map(String::as_str))
+                .any(|b| b.failed_stages.iter().any(|x| x == s))
+        })
         .collect();
-    let has_extra = current
-        .output_lines
+    if !new_stages.is_empty() {
+        return format!(
+            "new failing stage(s) not in baseline: {}",
+            new_stages.join(", ")
+        );
+    }
+    let new_tests: Vec<&str> = current
+        .failed_tests
         .iter()
-        .any(|line| !base_lines.contains(line.as_str()));
-    if has_extra {
-        return Some(
-            "failing output contains new or changed error(s) not in baseline; treating as new"
-                .to_owned(),
+        .map(String::as_str)
+        .filter(|t| {
+            !matching
+                .iter()
+                .any(|b| b.failed_tests.iter().any(|x| x == t))
+        })
+        .collect();
+    if !new_tests.is_empty() {
+        return format!(
+            "new failing test(s) not in baseline: {}",
+            new_tests.join(", ")
         );
     }
-    // Non-test failures must have positive output lines to compare (never match an opaque fail).
-    if current.failed_tests.is_empty() && current.output_lines.is_empty() {
-        return Some(
-            "cannot confirm non-test failure matches baseline (no comparable output); treating as \
-             new"
-            .to_owned(),
-        );
-    }
-    if current.output_lines.is_empty() && !base_lines.is_empty() && current.failed_tests.is_empty()
-    {
-        return Some(
-            "failing output differs from recorded baseline; cannot confirm inherited, treating as \
-             new"
-            .to_owned(),
-        );
-    }
-    None
+    "failure report differs from recorded baseline; treating as new".to_owned()
 }

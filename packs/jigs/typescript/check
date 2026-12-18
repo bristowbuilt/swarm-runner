@@ -4,12 +4,7 @@
 set -u
 
 report_dir="${SWARM_CHECK_REPORT_DIR:-}"
-report_nonce=""
 unset SWARM_CHECK_REPORT_DIR
-if [ -n "$report_dir" ] && [ -r "$report_dir/nonce" ]; then
-  report_nonce=$(cat "$report_dir/nonce")
-  rm -f "$report_dir/nonce"
-fi
 
 base=""
 mode="${SWARM_CHECK_MODE:-full}"
@@ -118,21 +113,14 @@ has_pkg_script() {
   if [ ! -f "$pkg_file" ]; then
     return 1
   fi
+  js_bin=""
   if command -v node >/dev/null 2>&1; then
-    (cd / && NODE_OPTIONS="" NODE_PATH="" node -e '
-      const fs = require("node:fs");
-      try {
-        const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-        const val = pkg && pkg.scripts && pkg.scripts[process.argv[2]];
-        process.exit(typeof val === "string" && val.trim().length > 0 ? 0 : 1);
-      } catch (_) {
-        process.exit(1);
-      }
-    ' "$pkg_file" "$script_name" >/dev/null 2>&1 </dev/null)
-    return $?
+    js_bin="node"
+  elif command -v bun >/dev/null 2>&1; then
+    js_bin="bun"
   fi
-  if command -v bun >/dev/null 2>&1; then
-    (cd / && bun -e '
+  if [ -n "$js_bin" ]; then
+    (cd / && NODE_OPTIONS="" NODE_PATH="" "$js_bin" -e '
       const fs = require("node:fs");
       try {
         const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
@@ -173,8 +161,8 @@ append_report() {
 }
 
 write_report() {
-  if [ -n "$report_dir" ] && [ -n "$report_nonce" ]; then
-    printf 'nonce:%s\n%s' "$report_nonce" "$report" > "$report_dir/report"
+  if [ -n "$report_dir" ]; then
+    printf '%s' "$report" > "$report_dir/report"
   fi
 }
 
@@ -512,38 +500,56 @@ run_step() {
 tmp_dir=$(mktemp -d 2>/dev/null || mktemp -d -t swarm_ts_jig)
 trap 'rm -rf "$tmp_dir"' EXIT
 
+start_bg() {
+  out_file="$1"
+  bg_label="$2"
+  shift 2
+  echo "+ ${bg_label}"
+  (cd "$dir" && CI=true "$@" >"$out_file" 2>&1 </dev/null) &
+}
+
+wait_bg() {
+  pid="$1"; stage="$2"; label="$3"; out_file="$4"
+  [ -n "$pid" ] || return 0
+  wait "$pid"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "typescript jig: ${label} failed:"
+    out=$(cat "$out_file")
+    printf '%s\n' "$out" | tail -n 40
+    if [ "$rc" -eq 127 ]; then
+      missing_tool=1
+    else
+      record_stage_details "typescript:${stage}" "$out"
+      failed=1
+    fi
+  fi
+}
+
 tc_label=""
 tc_pid=""
 if has_pkg_script "typecheck"; then
   tc_label="${pm} run typecheck"
-  echo "+ ${tc_label}"
-  (cd "$dir" && CI=true "$pm" run typecheck >"$tmp_dir/tc.out" 2>&1 </dev/null) &
+  start_bg "$tmp_dir/tc.out" "$tc_label" "$pm" run typecheck
   tc_pid=$!
 elif has_pkg_script "type-check"; then
   tc_label="${pm} run type-check"
-  echo "+ ${tc_label}"
-  (cd "$dir" && CI=true "$pm" run type-check >"$tmp_dir/tc.out" 2>&1 </dev/null) &
+  start_bg "$tmp_dir/tc.out" "$tc_label" "$pm" run type-check
   tc_pid=$!
 elif [ -f "$dir/tsconfig.json" ]; then
   if [ -x "$dir/node_modules/.bin/tsc" ]; then
-    tc_label="tsc --noEmit"
-    echo "+ ${tc_label}"
-    (cd "$dir" && CI=true "$dir/node_modules/.bin/tsc" --noEmit >"$tmp_dir/tc.out" 2>&1 </dev/null) &
-    tc_pid=$!
+    tsc_bin="$dir/node_modules/.bin/tsc"
   elif [ -x "$dir/../node_modules/.bin/tsc" ]; then
-    tc_label="tsc --noEmit"
-    echo "+ ${tc_label}"
-    (cd "$dir" && CI=true "$dir/../node_modules/.bin/tsc" --noEmit >"$tmp_dir/tc.out" 2>&1 </dev/null) &
-    tc_pid=$!
+    tsc_bin="$dir/../node_modules/.bin/tsc"
   elif command -v tsc >/dev/null 2>&1; then
-    tc_label="tsc --noEmit"
-    echo "+ ${tc_label}"
-    (cd "$dir" && CI=true tsc --noEmit >"$tmp_dir/tc.out" 2>&1 </dev/null) &
-    tc_pid=$!
+    tsc_bin="tsc"
   else
     echo "typescript jig: tsconfig.json present but tsc is not installed"
     exit 2
   fi
+  tc_label="tsc --noEmit"
+  start_bg "$tmp_dir/tc.out" "$tc_label" "$tsc_bin" --noEmit
+  tc_pid=$!
 fi
 
 # Files under <dir> changed since --base: committed, uncommitted or untracked, deletions left
@@ -555,10 +561,8 @@ changed_since_base() {
   } | sort -u)
 }
 
-# Runs lint command "$@" in the background as step `lint_label`.
 start_lint() {
-  echo "+ ${lint_label}"
-  (cd "$dir" && CI=true "$@" >"$tmp_dir/lint.out" 2>&1 </dev/null) &
+  start_bg "$tmp_dir/lint.out" "$lint_label" "$@"
   lint_pid=$!
 }
 
@@ -589,37 +593,8 @@ elif has_pkg_script "lint"; then
   start_lint "$pm" run lint
 fi
 
-if [ -n "$tc_pid" ]; then
-  wait "$tc_pid"
-  tc_rc=$?
-  if [ "$tc_rc" -ne 0 ]; then
-    echo "typescript jig: ${tc_label} failed:"
-    tc_out=$(cat "$tmp_dir/tc.out")
-    printf '%s\n' "$tc_out" | tail -n 40
-    if [ "$tc_rc" -eq 127 ]; then
-      missing_tool=1
-    else
-      record_stage_details "typescript:typecheck" "$tc_out"
-      failed=1
-    fi
-  fi
-fi
-
-if [ -n "$lint_pid" ]; then
-  wait "$lint_pid"
-  lint_rc=$?
-  if [ "$lint_rc" -ne 0 ]; then
-    echo "typescript jig: ${lint_label} failed:"
-    lint_out=$(cat "$tmp_dir/lint.out")
-    printf '%s\n' "$lint_out" | tail -n 40
-    if [ "$lint_rc" -eq 127 ]; then
-      missing_tool=1
-    else
-      record_stage_details "typescript:lint" "$lint_out"
-      failed=1
-    fi
-  fi
-fi
+wait_bg "$tc_pid" "typecheck" "$tc_label" "$tmp_dir/tc.out"
+wait_bg "$lint_pid" "lint" "$lint_label" "$tmp_dir/lint.out"
 
 if [ "$mode" = "full" ]; then
   # 3. Test (optional project script)

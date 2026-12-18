@@ -46,10 +46,13 @@ verification. It is alpha: the command line and Hub API may still change.
   or the base commit is already red (`gate_id = "baseline_red"`), the run pauses before
   spending tokens so you can fix the machine and re-run (`Fix & Re-run Baseline`), proceed
   with recorded known failures (`Proceed with Known Failures`, `baseline_red` only), or
-  cancel. Built-in jigs emit structured failure reports only through a private
-  nonce-authenticated directory (`SWARM_CHECK_REPORT_DIR`) with exact test-count parsing;
-  identical final failures are marked `inherited_from_baseline`, while truncated or `unparsed`
-  baseline failures fail closed as new on final check.
+  cancel. Built-in jigs write structured failure reports (with exact test-count parsing) into a
+  per-check directory outside the worktree (`SWARM_CHECK_REPORT_DIR`, unset before running project
+  code); a final failure is marked `inherited_from_baseline` only when its built-in jig report
+  matches the baseline report exactly, while custom `[checks]` commands, missing/malformed reports,
+  and truncated or `unparsed` stages fail closed as new. A check that deliberately hunts for and
+  rewrites the report file can mislabel its own failure as inherited; the owner still sees the
+  failure listed, and the blind council still reviews the change.
 - **Cross-family blind council with file coverage.** At `standard` and `formal`, up to three
   blind judges from distinct healthy model families (3 judges when `>= 3` families are healthy,
   2 when `2` are healthy, or 1 fresh blind judge recorded as degraded when only `1` family is

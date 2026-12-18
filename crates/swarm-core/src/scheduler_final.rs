@@ -1,4 +1,4 @@
-use crate::baseline::{BaselineMatch, compare_failure_to_baseline, extract_failure_signature};
+use crate::baseline::{BaselineMatch, FailureSignature, compare_failure_to_baseline};
 use crate::error::CoreError;
 use crate::gates::{
     DecisionKind, OverridePolicy, ProofKind, ProofRecord, evaluate_completion_gate, gate_for,
@@ -70,11 +70,7 @@ fn record_final_check(
         let sig = if let Some(sig) = payload.failure_signature.as_ref() {
             sig
         } else {
-            computed = extract_failure_signature(
-                &payload.kind,
-                &payload.summary,
-                payload.output.as_deref(),
-            );
+            computed = FailureSignature::unparsed(payload.kind.clone());
             &computed
         };
         match compare_failure_to_baseline(snapshot.known_baseline_failures(), sig) {

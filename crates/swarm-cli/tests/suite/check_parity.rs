@@ -336,8 +336,8 @@ fn doctor_baseline_reports_declared_path_red_on_base_and_cannot_run() -> Res<()>
     );
     assert_eq!(doc1_json["baseline"]["verdict"], "red_on_base");
     assert_eq!(
-        doc1_json["baseline"]["failure_signature"]["failed_tests"],
-        serde_json::json!(["base::broken"])
+        doc1_json["baseline"]["failure_signature"]["unparsed"],
+        serde_json::json!(true)
     );
 
     // Repo 2: missing tool (cannot run).

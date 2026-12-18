@@ -9,7 +9,7 @@ use swarm_checks::{
     JigRegistry, RepoCheckSpec, load_effective_config_at_base, load_global_config_layer,
     prepare_repo_check,
 };
-use swarm_core::baseline::extract_failure_signature;
+use swarm_core::baseline::FailureSignature;
 use swarm_core::gates::ProofKind;
 use swarm_core::ids::RepoId;
 use swarm_core::ports::{CheckStatus, Fault};
@@ -149,13 +149,12 @@ impl AppService {
             s if s.fault() == Some(Fault::Environment) => ("cannot_run", None),
             CheckStatus::Failed => (
                 "red_on_base",
-                Some(outcome.failure_signature.clone().unwrap_or_else(|| {
-                    extract_failure_signature(
-                        &ProofKind::FullCheck,
-                        &outcome.summary,
-                        outcome.output_excerpt.as_deref(),
-                    )
-                })),
+                Some(
+                    outcome
+                        .failure_signature
+                        .clone()
+                        .unwrap_or_else(|| FailureSignature::unparsed(ProofKind::FullCheck)),
+                ),
             ),
             _ => ("cannot_run", None),
         };
