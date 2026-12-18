@@ -7,7 +7,10 @@ use crate::ids::{CommitSha, MemberName, TreeOid};
 use crate::ports::{CheckStatus, Fault};
 use crate::scheduler::require_state;
 use crate::scheduler_messages::SchedulerAction;
-use crate::scheduler_pause::{check_environment_fault, open_baseline_red_card};
+use crate::scheduler_pause::{
+    append_pending_env_card_note, check_environment_fault, format_declared_env_note,
+    open_baseline_red_card,
+};
 use crate::scheduler_ticket_ops::handle_plan_submitted;
 use crate::scheduler_types::{RunSnapshot, RunState};
 
@@ -63,6 +66,7 @@ pub(crate) fn handle_baseline_checked(
         });
     }
     let passed = payload.status == CheckStatus::Passed;
+    let env_keys = payload.env_keys;
     snapshot.proofs.push(ProofRecord {
         ticket_id: None,
         kind: ProofKind::FullCheck,
@@ -74,7 +78,7 @@ pub(crate) fn handle_baseline_checked(
         summary: payload.summary.clone(),
         output: payload.output.clone(),
         duration_ms: payload.duration_ms,
-        env_keys: payload.env_keys,
+        env_keys: env_keys.clone(),
         inherited_from_baseline: false,
         created_at_utc: payload.timestamp_utc,
     });
@@ -89,13 +93,15 @@ pub(crate) fn handle_baseline_checked(
         return start_after_baseline(snapshot);
     }
     if payload.status.fault() == Some(Fault::Environment) {
-        return check_environment_fault(
+        let actions = check_environment_fault(
             snapshot,
             "full_check",
             &payload.summary,
             payload.output.as_deref(),
             rerun,
-        );
+        )?;
+        append_pending_env_card_note(snapshot, &format_declared_env_note(&env_keys));
+        return Ok(actions);
     }
     let step = format!("proof-{}", snapshot.proofs.len());
     let failure = BaselineFailure {
@@ -114,6 +120,7 @@ pub(crate) fn handle_baseline_checked(
         &step,
         &payload.summary,
         payload.output.as_deref(),
+        &env_keys,
         rerun,
     )
 }

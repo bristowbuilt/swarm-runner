@@ -12,6 +12,7 @@ use crate::gates::{DecisionCard, DecisionKind, DecisionStatus};
 use crate::ids::{DecisionCardId, MemberName};
 use crate::scheduler_baseline::proceed_past_baseline;
 use crate::scheduler_council::apply_council_outcome;
+use crate::scheduler_final::{combine_work_failures, unresolved_final_work_failures};
 use crate::scheduler_final_override::council_or_complete;
 use crate::scheduler_messages::{SchedulerAction, StepRerun};
 use crate::scheduler_rerun::{prepare_step_rerun, waivable_gate_for_step};
@@ -73,11 +74,14 @@ impl CouncilRound {
         judge: &MemberName,
         reason: Option<String>,
     ) -> Result<CouncilOutcome, CoreError> {
-        if self.status != CouncilStatus::Judging {
+        if !matches!(
+            self.status,
+            CouncilStatus::Judging | CouncilStatus::Escalated
+        ) {
             return Err(CoreError::InvalidTransition {
                 from: format!("{:?}", self.status),
                 event: "drop_judge".to_owned(),
-                reason: "judges can only be dropped while Judging".to_owned(),
+                reason: "judges can only be dropped while Judging or Escalated".to_owned(),
             });
         }
         let Some(pos) = self.expected_judges.iter().position(|(m, _)| m == judge) else {
@@ -150,36 +154,6 @@ impl CouncilRound {
         self.status = CouncilStatus::Auditing;
         Ok(reset)
     }
-}
-
-/// Advertised resolution options for an environment-fault card based on the steps it covers.
-pub(crate) fn environment_fault_options(
-    snapshot: &RunSnapshot,
-    reruns: &[StepRerun],
-) -> Vec<String> {
-    let mut opts = vec![EnvironmentFaultChoice::OPTION_RERUN.to_owned()];
-    let has_waivable_check = reruns
-        .iter()
-        .any(|r| waivable_gate_for_step(snapshot, &r.step).is_some());
-    let has_turn = reruns.iter().any(|r| r.step.starts_with("turn-"));
-    let has_droppable_judge = reruns
-        .iter()
-        .any(|r| matches!(r.action, SchedulerAction::StartBlindCouncil { .. }))
-        && snapshot
-            .council
-            .as_ref()
-            .is_some_and(|c| c.expected_judges.len() > 1);
-    if has_waivable_check {
-        opts.push(EnvironmentFaultChoice::OPTION_WAIVE.to_owned());
-    }
-    if has_turn {
-        opts.push(EnvironmentFaultChoice::OPTION_REASSIGN.to_owned());
-    }
-    if has_droppable_judge {
-        opts.push(EnvironmentFaultChoice::OPTION_PROCEED_WITHOUT_JUDGE.to_owned());
-    }
-    opts.push(EnvironmentFaultChoice::OPTION_CANCEL.to_owned());
-    opts
 }
 
 pub(crate) fn handle_step_rerun_requested(
@@ -258,21 +232,7 @@ pub(crate) fn resolve_environment_fault(
                     reason: "reassign & re-run applies only to an environment-fault card with an agent turn".to_owned(),
                 });
             }
-            let Some(reassignment) = reassignment else {
-                return Err(CoreError::InvalidConfig(
-                    "choice 'reassign' requires a model reassignment".to_owned(),
-                ));
-            };
-            handle_model_reassigned(snapshot, reassignment)?;
-            let mut actions = prepare_many_reruns(snapshot, reruns, false)?;
-            for action in &mut actions {
-                match action {
-                    SchedulerAction::StartBlindCouncil { followup, .. } => *followup = None,
-                    SchedulerAction::DispatchVerifier { followup, .. } => *followup = None,
-                    _ => {}
-                }
-            }
-            Ok(actions)
+            reassign_reruns(snapshot, reruns, reassignment, false)
         }
         EnvironmentFaultChoice::Waive => waive_faulted_checks(snapshot, card_id, reruns, note),
         EnvironmentFaultChoice::ProceedWithoutJudge => {
@@ -329,14 +289,40 @@ fn resolve_baseline_card(
     }
 }
 
-fn prepare_many_reruns(
+pub(crate) fn reassign_reruns(
+    snapshot: &mut RunSnapshot,
+    reruns: &[StepRerun],
+    reassignment: Option<ModelReassignment>,
+    force_check: bool,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    let Some(reassignment) = reassignment else {
+        return Err(CoreError::InvalidConfig(
+            "choice 'reassign' requires a model reassignment".to_owned(),
+        ));
+    };
+    handle_model_reassigned(snapshot, reassignment)?;
+    let mut actions = prepare_many_reruns(snapshot, reruns, force_check)?;
+    for action in &mut actions {
+        match action {
+            SchedulerAction::StartBlindCouncil { followup, .. } => *followup = None,
+            SchedulerAction::DispatchVerifier { followup, .. } => *followup = None,
+            _ => {}
+        }
+    }
+    Ok(actions)
+}
+
+pub(crate) fn prepare_many_reruns(
     snapshot: &mut RunSnapshot,
     reruns: &[StepRerun],
     force_check: bool,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     let mut actions = Vec::with_capacity(reruns.len());
     for item in reruns {
-        actions.push(prepare_step_rerun(snapshot, &item.step, force_check)?);
+        let action = prepare_step_rerun(snapshot, &item.step, force_check)?;
+        if !actions.contains(&action) {
+            actions.push(action);
+        }
     }
     Ok(actions)
 }
@@ -351,8 +337,8 @@ fn waive_faulted_checks(
     let mut remaining: Vec<StepRerun> = Vec::new();
     for item in reruns {
         if let Some(gate) = waivable_gate_for_step(snapshot, &item.step) {
-            if !gates.iter().any(|g| g == gate) {
-                gates.push(gate.to_owned());
+            if !gates.iter().any(|g| g == &gate) {
+                gates.push(gate);
             }
         } else {
             remaining.push(item.clone());
@@ -384,7 +370,7 @@ fn waive_faulted_checks(
             code_tree_oid: Some(tree.clone()),
             title: format!("Owner waived gate '{gate}' from environment fault ({source_card})"),
             body: waiver_note.clone(),
-            options: vec!["Approve & Resume".to_owned(), "Cancel Run".to_owned()],
+            options: vec!["Waive Gate & Resume".to_owned(), "Cancel Run".to_owned()],
             status: DecisionStatus::Approved,
             resolution_choice: Some("waive".to_owned()),
             resolution_note: Some(waiver_note.clone()),
@@ -392,11 +378,18 @@ fn waive_faulted_checks(
         });
     }
     let mut actions = prepare_many_reruns(snapshot, &remaining, false)?;
+    if remaining.is_empty() {
+        let work_failures = unresolved_final_work_failures(snapshot);
+        if !work_failures.is_empty() {
+            actions.push(combine_work_failures(work_failures));
+            return Ok(actions);
+        }
+    }
     actions.extend(council_or_complete(snapshot)?);
     Ok(actions)
 }
 
-fn proceed_without_judge(
+pub(crate) fn proceed_without_judge(
     snapshot: &mut RunSnapshot,
     reruns: &[StepRerun],
     explicit_judge: Option<MemberName>,

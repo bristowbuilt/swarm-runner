@@ -35,7 +35,7 @@ fn check_satisfied(snap: &RunSnapshot, tree: &TreeOid, kind: &ProofKind) -> bool
     };
     passed
         || gate_for(kind).is_some_and(|gate| {
-            has_approved_gate_override(&snap.decisions, &snap.run_id, tree, gate)
+            has_approved_gate_override(&snap.decisions, &snap.run_id, tree, &gate)
         })
 }
 

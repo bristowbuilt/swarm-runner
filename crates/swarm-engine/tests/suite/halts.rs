@@ -5,11 +5,12 @@
 use std::sync::Arc;
 
 use swarm_checks::ProjectCheckRegistry;
+use swarm_core::gates::DecisionKind;
 use swarm_core::ports::DomainEvent;
 use swarm_core::scheduler::{PauseReason, RunState};
 use swarm_core::ticket::TicketState;
 use swarm_core::types::{Rigour, RoleId};
-use swarm_engine::EngineManager;
+use swarm_engine::{DecisionResolution, EngineManager};
 
 use crate::common::{Harness, Res, Script, WAIT, engine_options, open_engine, spec};
 
@@ -48,8 +49,19 @@ async fn failed_kickoff_pauses_and_resume_redrives_it() -> Res<()> {
         .await?;
     assert_eq!(h.engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
     let snap = h.engine.snapshot(&run).await?;
-    assert_eq!(snap.pause_reason, Some(PauseReason::OwnerRequested));
+    assert_eq!(snap.pause_reason, Some(PauseReason::EnvironmentFault));
     assert_eq!(snap.paused_from, Some(RunState::Planning));
+    let card = snap
+        .pending_card()
+        .ok_or("halt must open a decision card")?;
+    assert_eq!(card.kind, DecisionKind::EnvironmentFault);
+    assert!(
+        card.body.contains("no valid plan"),
+        "halt card must explain what happened: {}",
+        card.body
+    );
+    // Distinguishable from an owner pause: bare resume_run is refused until the card is resolved.
+    assert!(h.engine.resume_run(&run).await.is_err());
     let board = h.engine.list_messages(&run, Some("owner"), None).await?;
     assert!(
         board.iter().any(|m| m.body.contains("no valid plan")),
@@ -67,17 +79,29 @@ async fn failed_kickoff_pauses_and_resume_redrives_it() -> Res<()> {
         "plan + one retry"
     );
 
-    h.engine.resume_run(&run).await?;
+    h.engine
+        .resolve_decision(
+            &run,
+            &card.id,
+            DecisionResolution {
+                approved: true,
+                ..DecisionResolution::default()
+            },
+        )
+        .await?;
     let snap = h
         .wait_until(&run, |s| {
-            s.state == RunState::Paused && h.requests_of(RoleId::Coordinator).len() == 4
+            s.state == RunState::Paused
+                && s.pending_card().is_some()
+                && h.requests_of(RoleId::Coordinator).len() == 4
         })
         .await?;
     assert_eq!(
         snap.paused_from,
         Some(RunState::Planning),
-        "re-driven, paused again"
+        "re-driven, paused again with a fresh halt card"
     );
+    assert_eq!(snap.pause_reason, Some(PauseReason::EnvironmentFault));
     h.engine.cancel_run(&run).await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
@@ -105,6 +129,15 @@ async fn deleted_spec_escalates_pauses_and_a_dead_run_still_cancels() -> Res<()>
         .await?;
     assert_eq!(h.engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
     let snap = h.engine.snapshot(&run).await?;
+    assert_eq!(snap.pause_reason, Some(PauseReason::EnvironmentFault));
+    let card = snap
+        .pending_card()
+        .ok_or("coordinator escalation must open a decision card")?;
+    assert!(
+        card.body.contains("escalated"),
+        "escalation card must quote coordinator reason: {}",
+        card.body
+    );
     assert_ne!(snap.tickets[0].state, TicketState::Merged);
     let fence = h.engine.list_messages(&run, Some("build-d1"), None).await?;
     assert!(

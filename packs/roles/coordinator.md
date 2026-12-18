@@ -44,7 +44,7 @@ expansion, final check failed). Pick exactly one action:
 - `append_tickets {tickets}` – add follow-up tickets (e.g. to fix a failing final check).
 - `request_gate_override {gate_id, reason}` – ask the **owner** to decide; you cannot waive
   any gate. Valid final-verification `gate_id` values are `full_check_on_head`,
-  `locked_spec_tests`, `required_project_checks`, and `blind_council_passed`.
+  `locked_spec_tests`, `project_check:<id>`, and `blind_council_passed`.
 - `escalate {reason}` – nothing above fits; the owner is told.
 
 Reply with only `{"action": "<name>", ...fields}` or call the tool of the same name.

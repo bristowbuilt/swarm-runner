@@ -5,12 +5,13 @@
 use std::fmt::Write as _;
 
 use crate::baseline::{BASELINE_PROCEED_CHOICE, BASELINE_RED_GATE_ID, BASELINE_RERUN_CHOICE};
+use crate::controls::EnvironmentFaultChoice;
 use crate::error::CoreError;
 use crate::gates::{DecisionCard, DecisionKind, DecisionStatus, ProofKind, gate_for};
 use crate::ids::MemberName;
 use crate::ports::{DETAIL_OUTPUT_BYTES, Fault, TurnStatus, check_failure_detail, tail};
-use crate::scheduler_controls::environment_fault_options;
 use crate::scheduler_messages::{SchedulerAction, StepRerun};
+use crate::scheduler_rerun::waivable_gate_for_step;
 use crate::scheduler_types::{PauseReason, RunSnapshot, RunState};
 
 pub(crate) fn open_pause_decision(
@@ -28,6 +29,12 @@ pub(crate) fn open_pause_decision(
     {
         body.push_str(&failed_check_evidence(snapshot, gate));
     }
+    let default_approve = match kind {
+        DecisionKind::GateOverride => "Waive Gate & Resume",
+        DecisionKind::BudgetPause => "Raise Limit & Resume",
+        DecisionKind::CouncilEscalation => "Waive Blind Council",
+        DecisionKind::EnvironmentFault => "Approve & Resume",
+    };
     snapshot.decisions.push(DecisionCard {
         id: card_id.clone(),
         run_id: snapshot.run_id.clone(),
@@ -36,7 +43,7 @@ pub(crate) fn open_pause_decision(
         code_tree_oid: snapshot.code_tree_oid.clone(),
         title: title.into(),
         body,
-        options: vec!["Approve & Resume".to_owned(), "Cancel Run".to_owned()],
+        options: vec![default_approve.to_owned(), "Cancel Run".to_owned()],
         status: DecisionStatus::Pending,
         resolution_choice: None,
         resolution_note: None,
@@ -64,7 +71,10 @@ fn failed_check_evidence(snapshot: &RunSnapshot, gate: &str) -> String {
     let mut seen: Vec<&ProofKind> = Vec::new();
     let mut out = String::new();
     for p in snapshot.proofs.iter().rev() {
-        if p.code_tree_oid != *tree || gate_for(&p.kind) != Some(gate) || seen.contains(&&p.kind) {
+        if p.code_tree_oid != *tree
+            || gate_for(&p.kind).as_deref() != Some(gate)
+            || seen.contains(&&p.kind)
+        {
             continue;
         }
         seen.push(&p.kind);
@@ -104,26 +114,48 @@ pub(crate) fn check_environment_fault_step(
     environment_fault(snapshot, title, step, &detail, rerun)
 }
 
+/// Explains the declared check environment (`env_keys`, names only) and how to pass extra
+/// variables or tool directories through owner global config.
+pub(crate) fn format_declared_env_note(env_keys: &[String]) -> String {
+    if env_keys.is_empty() {
+        "Checks run in a declared environment (unlisted launcher variables are cleared). \
+         No environment variable names were recorded for this check; to pass a variable or tool \
+         directory, add it to `[env].passthrough` or `[env].path` in your global `config.toml`."
+            .to_owned()
+    } else {
+        format!(
+            "Checks run in a declared environment (unlisted launcher variables are cleared). \
+             Environment variables passed to this check: {}. If this failure is due to an \
+             unlisted variable or tool path, add it to `[env].passthrough` or `[env].path` in \
+             your global `config.toml` and re-run.",
+            env_keys.join(", ")
+        )
+    }
+}
+
 /// The untouched base commit failed its full check before any agent turn ran (either a
-/// script exited non-zero because a host tool is missing, or the repo is already red on base).
-/// Opens one owner card quoting the real output: fix and re-run baseline, proceed with these
-/// baseline failures recorded as known, or cancel.
+/// script exited non-zero because a host tool or declared env var is missing, or the repo is
+/// already red on base). Opens one owner card quoting the real output and declared env keys.
 pub(crate) fn open_baseline_red_card(
     snapshot: &mut RunSnapshot,
     step: &str,
     summary: &str,
     output: Option<&str>,
+    env_keys: &[String],
     rerun: SchedulerAction,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     let title = format!("Baseline check `full_check` failed on the untouched base commit ({step})");
     let detail = check_failure_detail(summary, output);
+    let env_note = format_declared_env_note(env_keys);
     let body = format!(
         "The repository's full check failed on the untouched base commit before any agent turn \
-         (step {step}). This is not a fault of any change: either a required host tool is missing \
-         or the base commit is already red. Fix the cause and approve (`{BASELINE_RERUN_CHOICE}`) \
-         to re-run the baseline, approve with choice `{BASELINE_PROCEED_CHOICE}` to record these \
-         baseline failures as known and start the run, or cancel. The full record: `swarm-runner \
-         steps <run> {step}`.\n\n--- output ---\n{detail}"
+         (step {step}). This is not a fault of any change: either a required host tool or \
+         environment variable is missing, or the base commit is already red.\n\n\
+         {env_note}\n\n\
+         Fix the cause and approve (`{BASELINE_RERUN_CHOICE}`) to re-run the baseline, approve \
+         with choice `{BASELINE_PROCEED_CHOICE}` only if the base commit itself is genuinely red \
+         and you want to record these failures as known, or reject to cancel. The full record: \
+         `swarm-runner steps <run> {step}`.\n\n--- output ---\n{detail}"
     );
     let actions = open_pause_decision(
         snapshot,
@@ -190,12 +222,14 @@ fn environment_fault(
         action,
     };
     if let Some(idx) = snapshot.decisions.iter().position(|c| {
-        c.status == DecisionStatus::Pending && c.kind == DecisionKind::EnvironmentFault
+        c.status == DecisionStatus::Pending
+            && c.kind == DecisionKind::EnvironmentFault
+            && c.gate_id.as_deref() != Some(BASELINE_RED_GATE_ID)
     }) {
         if !snapshot.decisions[idx]
             .reruns
             .iter()
-            .any(|r| r.action == rerun.action)
+            .any(|r| r.step == rerun.step || r.action == rerun.action)
         {
             snapshot.decisions[idx].reruns.push(rerun);
         }
@@ -210,7 +244,7 @@ fn environment_fault(
     }
     let body = format!(
         "The machine or provider failed step {step}, not the code. Fix the cause, then approve \
-         to re-run every failed step (or choose another recovery option; cancel ends the run). \
+         to re-run every failed step (or choose another recovery option; reject cancels the run). \
          The full record: `swarm-runner steps <run> {step}`.\n\n--- error ---\n{detail}"
     );
     let actions = open_pause_decision(
@@ -227,6 +261,101 @@ fn environment_fault(
         card.options = options;
     }
     Ok(actions)
+}
+
+/// Advertised resolution options for an environment-fault card based on the steps it covers.
+fn environment_fault_options(snapshot: &RunSnapshot, reruns: &[StepRerun]) -> Vec<String> {
+    let primary = if reruns.is_empty() {
+        EnvironmentFaultChoice::OPTION_RESUME
+    } else {
+        EnvironmentFaultChoice::OPTION_RERUN
+    };
+    let mut opts = vec![primary.to_owned()];
+    let has_waivable_check = reruns
+        .iter()
+        .any(|r| waivable_gate_for_step(snapshot, &r.step).is_some());
+    let has_turn = reruns.iter().any(|r| r.step.starts_with("turn-"));
+    let mut faulted_judges: Vec<&MemberName> = Vec::new();
+    for r in reruns {
+        if let SchedulerAction::StartBlindCouncil { judges, .. } = &r.action {
+            for (m, _) in judges {
+                if !faulted_judges.contains(&m) {
+                    faulted_judges.push(m);
+                }
+            }
+        }
+    }
+    let has_droppable_judge = !faulted_judges.is_empty()
+        && snapshot
+            .council
+            .as_ref()
+            .is_some_and(|c| c.expected_judges.len() > faulted_judges.len());
+    if has_waivable_check {
+        opts.push(EnvironmentFaultChoice::OPTION_WAIVE.to_owned());
+    }
+    if has_turn {
+        opts.push(EnvironmentFaultChoice::OPTION_REASSIGN.to_owned());
+    }
+    if has_droppable_judge {
+        opts.push(EnvironmentFaultChoice::OPTION_PROCEED_WITHOUT_JUDGE.to_owned());
+    }
+    opts.push(EnvironmentFaultChoice::OPTION_CANCEL.to_owned());
+    opts
+}
+
+/// Appends additional diagnostic detail (e.g. concurrent work failures in a mixed final-check
+/// batch) to the currently pending non-baseline `EnvironmentFault` card.
+pub(crate) fn append_pending_env_card_note(snapshot: &mut RunSnapshot, note: &str) {
+    if let Some(card) = snapshot.decisions.iter_mut().find(|c| {
+        c.status == DecisionStatus::Pending
+            && c.kind == DecisionKind::EnvironmentFault
+            && c.gate_id.as_deref() != Some(BASELINE_RED_GATE_ID)
+    }) {
+        let _ = write!(card.body, "\n\n{note}");
+    }
+}
+
+/// A runtime halt (coordinator escalation, repeated invalid plan, unexpected task failure, or
+/// stall): opens an owner card (`DecisionKind::EnvironmentFault`, `PauseReason::EnvironmentFault`)
+/// so a halt is always distinguishable from `PauseReason::OwnerRequested` and explains what
+/// happened and what the owner can do.
+pub(crate) fn handle_run_halted(
+    snapshot: &mut RunSnapshot,
+    reason: &str,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    if snapshot.state.is_terminal() {
+        return Ok(Vec::new());
+    }
+    let detail = tail(reason.trim(), DETAIL_OUTPUT_BYTES).to_owned();
+    if let Some(card) = snapshot.decisions.iter_mut().find(|c| {
+        c.status == DecisionStatus::Pending
+            && c.kind == DecisionKind::EnvironmentFault
+            && c.gate_id.as_deref() != Some(BASELINE_RED_GATE_ID)
+    }) {
+        let _ = write!(card.body, "\n\nAlso halted:\n{detail}");
+        return Ok(Vec::new());
+    }
+    let headline = detail.lines().next().unwrap_or("run halted").trim();
+    let short: String = headline.chars().take(96).collect();
+    let title = if short.is_empty() {
+        "Run halted and requires owner attention".to_owned()
+    } else {
+        format!("Run halted: {short}")
+    };
+    let body = format!(
+        "The run halted and could not continue automatically. Review what happened below, \
+         resolve the underlying cause (or steer/retry/cancel tickets as needed), then approve \
+         (`Approve & Resume`) to resume and re-drive pending work from the snapshot, or reject \
+         (`Cancel Run`) to cancel the run.\n\n--- reason ---\n{detail}"
+    );
+    open_pause_decision(
+        snapshot,
+        DecisionKind::EnvironmentFault,
+        PauseReason::EnvironmentFault,
+        None,
+        title,
+        body,
+    )
 }
 
 /// The one rule for work during a pause, applied after every event. While paused, the work

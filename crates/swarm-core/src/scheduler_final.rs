@@ -8,7 +8,9 @@ use crate::ids::MemberName;
 use crate::ports::{CheckStatus, Fault, RunRootState, check_failure_detail};
 use crate::scheduler_council::start_blind_council;
 use crate::scheduler_messages::{FinalCheckResult, SchedulerAction};
-use crate::scheduler_pause::{check_environment_fault_step, open_pause_decision};
+use crate::scheduler_pause::{
+    append_pending_env_card_note, check_environment_fault_step, open_pause_decision,
+};
 use crate::scheduler_types::{CoordinatorException, PauseReason, RunSnapshot, RunState};
 use crate::ticket::TicketState;
 use crate::types::{BudgetStatus, UsageMetrics};
@@ -104,7 +106,7 @@ fn record_final_check(
             .unwrap_or_else(|| payload.commit_sha.clone()),
         code_tree_oid: payload.code_tree_oid.clone(),
         required_project_checks: snapshot.all_required_project_checks(),
-        force_kind: None,
+        force_kind: Some(payload.kind.clone()),
     };
     snapshot.record_latest_proof_rerun(rerun);
     let step = format!("proof-{}", snapshot.proofs.len());
@@ -154,7 +156,7 @@ pub(crate) fn handle_final_checks_completed(
                 head_sha: snapshot.run_root_head.clone().unwrap_or(payload.commit_sha),
                 code_tree_oid: payload.code_tree_oid,
                 required_project_checks: snapshot.all_required_project_checks(),
-                force_kind: None,
+                force_kind: Some(payload.kind),
             };
             actions.extend(check_environment_fault_step(
                 snapshot,
@@ -165,23 +167,22 @@ pub(crate) fn handle_final_checks_completed(
                 rerun,
             )?);
         }
+        if !work_failures.is_empty() {
+            let mut lines = vec![
+                "Work failures also occurred in this pass (waiving the environment-faulted \
+                 check(s) above does NOT waive these; @coordinator will be woken to fix them):"
+                    .to_owned(),
+            ];
+            for (check_id, detail) in &work_failures {
+                lines.push(format!("### {check_id}\n{detail}"));
+            }
+            append_pending_env_card_note(snapshot, &lines.join("\n\n"));
+        }
         return Ok(actions);
     }
 
     if !work_failures.is_empty() {
-        let (check_id, detail) = if work_failures.len() == 1 {
-            work_failures.remove(0)
-        } else {
-            let ids: Vec<&str> = work_failures.iter().map(|(id, _)| id.as_str()).collect();
-            let combined: Vec<String> = work_failures
-                .iter()
-                .map(|(id, d)| format!("### {id}\n{d}"))
-                .collect();
-            (ids.join(","), combined.join("\n\n"))
-        };
-        return Ok(vec![SchedulerAction::WakeCoordinatorException(
-            CoordinatorException::FinalCheckFailed { check_id, detail },
-        )]);
+        return Ok(vec![combine_work_failures(work_failures)]);
     }
 
     if !final_checks_satisfied(snapshot) {
@@ -191,6 +192,63 @@ pub(crate) fn handle_final_checks_completed(
         return start_blind_council(snapshot);
     }
     try_complete_run(snapshot)
+}
+
+/// Packs one or more final-check work failures into a single `@coordinator` exception action.
+pub(crate) fn combine_work_failures(mut work_failures: Vec<(String, String)>) -> SchedulerAction {
+    let (check_id, detail) = if work_failures.len() == 1 {
+        work_failures.remove(0)
+    } else {
+        let ids: Vec<&str> = work_failures.iter().map(|(id, _)| id.as_str()).collect();
+        let combined: Vec<String> = work_failures
+            .iter()
+            .map(|(id, d)| format!("### {id}\n{d}"))
+            .collect();
+        (ids.join(","), combined.join("\n\n"))
+    };
+    SchedulerAction::WakeCoordinatorException(CoordinatorException::FinalCheckFailed {
+        check_id,
+        detail,
+    })
+}
+
+/// Final checks on the current tree whose latest proof is an unwaived work failure
+/// (`CheckStatus::Failed`, not inherited from baseline). Used after waiving an environment-faulted
+/// check from a mixed batch so real work failures are always routed to `@coordinator`.
+pub(crate) fn unresolved_final_work_failures(snapshot: &RunSnapshot) -> Vec<(String, String)> {
+    let Some(tree) = snapshot.code_tree_oid.as_ref() else {
+        return Vec::new();
+    };
+    let mut kinds: Vec<(String, ProofKind)> = vec![("full_check".to_owned(), ProofKind::FullCheck)];
+    if snapshot.rigour.requires_spec() {
+        kinds.push(("spec_tests".to_owned(), ProofKind::SpecTests));
+    }
+    for id in snapshot.all_required_project_checks() {
+        kinds.push((id.clone(), ProofKind::ProjectCheck(id)));
+    }
+    let mut out = Vec::new();
+    for (check_id, kind) in kinds {
+        let waived = gate_for(&kind).is_some_and(|gate| {
+            has_approved_gate_override(&snapshot.decisions, &snapshot.run_id, tree, &gate)
+        });
+        if waived {
+            continue;
+        }
+        let latest = snapshot
+            .proofs
+            .iter()
+            .rev()
+            .find(|p| p.kind == kind && p.code_tree_oid == *tree);
+        if let Some(p) = latest
+            && p.status == CheckStatus::Failed
+            && !p.passed
+            && !p.inherited_from_baseline
+        {
+            let head = format!("{:?}: {}", p.status, p.summary);
+            out.push((check_id, check_failure_detail(&head, p.output.as_deref())));
+        }
+    }
+    out
 }
 
 fn final_checks_satisfied(snapshot: &RunSnapshot) -> bool {
@@ -209,7 +267,7 @@ fn final_checks_satisfied(snapshot: &RunSnapshot) -> bool {
         };
         passed
             || gate_for(kind).is_some_and(|gate| {
-                has_approved_gate_override(&snapshot.decisions, &snapshot.run_id, tree, gate)
+                has_approved_gate_override(&snapshot.decisions, &snapshot.run_id, tree, &gate)
             })
     };
     ok(&ProofKind::FullCheck)

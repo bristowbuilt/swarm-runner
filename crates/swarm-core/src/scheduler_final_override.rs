@@ -7,7 +7,9 @@ use crate::gates::{
 use crate::ids::{DecisionCardId, MemberName};
 use crate::ports::validate_cost_cap;
 use crate::scheduler::require_paused;
-use crate::scheduler_controls::resolve_environment_fault;
+use crate::scheduler_controls::{
+    prepare_many_reruns, proceed_without_judge, reassign_reruns, resolve_environment_fault,
+};
 use crate::scheduler_council::start_blind_council;
 use crate::scheduler_final::try_complete_run;
 use crate::scheduler_messages::SchedulerAction;
@@ -96,17 +98,42 @@ pub(crate) fn handle_decision_resolved(
         });
     }
     let kind = card.kind;
-    if status == DecisionStatus::Approved && kind == DecisionKind::BudgetPause {
-        validate_cost_cap(new_max_cost_usd)?;
-        if new_max_turns_per_worker == Some(0) {
-            return Err(CoreError::InvalidConfig(
-                "new_max_turns_per_worker must be > 0".to_owned(),
-            ));
-        }
-        raised?;
-    }
     let reruns = card.reruns.clone();
     let gate_id = card.gate_id.clone();
+    let mut council_choice = None;
+    if status == DecisionStatus::Approved {
+        if is_cancel_choice(choice) {
+            return Err(CoreError::InvalidConfig(
+                "choice 'Cancel Run' cannot be approved; reject the decision card to cancel the run"
+                    .to_owned(),
+            ));
+        }
+        match kind {
+            DecisionKind::BudgetPause => {
+                validate_cost_cap(new_max_cost_usd)?;
+                if new_max_turns_per_worker == Some(0) {
+                    return Err(CoreError::InvalidConfig(
+                        "new_max_turns_per_worker must be > 0".to_owned(),
+                    ));
+                }
+                raised?;
+            }
+            DecisionKind::GateOverride | DecisionKind::EnvironmentFault => {}
+            DecisionKind::CouncilEscalation => {
+                let parsed = parse_council_escalation_choice(
+                    choice,
+                    !reruns.is_empty(),
+                    reassignment.is_some(),
+                    drop_judge.is_some(),
+                )?;
+                if parsed != CouncilEscalationChoice::Waive {
+                    // Only waiving leaves `blind_council_passed` on the approved card.
+                    card.gate_id = None;
+                }
+                council_choice = Some(parsed);
+            }
+        }
+    }
     card.status = status;
     card.resolution_choice = choice.map(str::to_owned);
     card.resolution_note = note.map(str::to_owned);
@@ -136,8 +163,90 @@ pub(crate) fn handle_decision_resolved(
             reassignment,
             drop_judge,
         ),
-        DecisionKind::CouncilEscalation => try_complete_run(snapshot),
+        DecisionKind::CouncilEscalation => resolve_council_escalation(
+            snapshot,
+            council_choice.unwrap_or(CouncilEscalationChoice::Waive),
+            &reruns,
+            note,
+            reassignment,
+            drop_judge,
+        ),
     }
+}
+
+fn resolve_council_escalation(
+    snapshot: &mut RunSnapshot,
+    choice: CouncilEscalationChoice,
+    reruns: &[crate::scheduler_messages::StepRerun],
+    note: Option<&str>,
+    reassignment: Option<ModelReassignment>,
+    drop_judge: Option<MemberName>,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    match choice {
+        CouncilEscalationChoice::Waive => try_complete_run(snapshot),
+        CouncilEscalationChoice::Rerun => prepare_many_reruns(snapshot, reruns, true),
+        CouncilEscalationChoice::Reassign => reassign_reruns(snapshot, reruns, reassignment, true),
+        CouncilEscalationChoice::ProceedWithoutJudge => {
+            proceed_without_judge(snapshot, reruns, drop_judge, note)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CouncilEscalationChoice {
+    Waive,
+    Rerun,
+    Reassign,
+    ProceedWithoutJudge,
+}
+
+fn is_cancel_choice(choice: Option<&str>) -> bool {
+    choice.map(str::trim).is_some_and(|raw| {
+        matches!(
+            raw.to_ascii_lowercase().as_str(),
+            "cancel" | "cancel run" | "cancel_run"
+        )
+    })
+}
+
+fn parse_council_escalation_choice(
+    choice: Option<&str>,
+    has_reruns: bool,
+    has_reassignment: bool,
+    has_drop_judge: bool,
+) -> Result<CouncilEscalationChoice, CoreError> {
+    let parsed = match choice.map(str::trim).filter(|s| !s.is_empty()) {
+        None if has_reassignment => CouncilEscalationChoice::Reassign,
+        None if has_drop_judge => CouncilEscalationChoice::ProceedWithoutJudge,
+        None => CouncilEscalationChoice::Waive,
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "waive" | "waive blind council" | "waive_council" | "approve" | "approve & resume" => {
+                CouncilEscalationChoice::Waive
+            }
+            "rerun" | "re-run" | "re-run judge" | "re-run incomplete judge" => {
+                CouncilEscalationChoice::Rerun
+            }
+            "reassign" | "reassign_and_rerun" | "reassign & re-run" | "reassign and rerun" => {
+                CouncilEscalationChoice::Reassign
+            }
+            "proceed_without_judge" | "proceed without judge" | "drop_judge" | "drop judge" => {
+                CouncilEscalationChoice::ProceedWithoutJudge
+            }
+            other => {
+                return Err(CoreError::InvalidConfig(format!(
+                    "unknown council-escalation resolution choice '{other}'"
+                )));
+            }
+        },
+    };
+    if parsed != CouncilEscalationChoice::Waive && !has_reruns {
+        return Err(CoreError::InvalidConfig(
+            "this council escalation card has no incomplete judge to re-run, reassign, or drop; \
+             choose 'Waive Blind Council' or reject to cancel"
+                .to_owned(),
+        ));
+    }
+    Ok(parsed)
 }
 
 /// After any gate override: whenever `full_check_on_head` is passed or waived on the current
@@ -159,7 +268,7 @@ pub(crate) fn council_or_complete(
         };
         let waived = |kind: &ProofKind| {
             gate_for(kind).is_some_and(|gate| {
-                has_approved_gate_override(&snapshot.decisions, &snapshot.run_id, &tree, gate)
+                has_approved_gate_override(&snapshot.decisions, &snapshot.run_id, &tree, &gate)
             })
         };
         let full_check_ready = latest_proof_satisfied(&snapshot.proofs, |p| {
@@ -168,11 +277,13 @@ pub(crate) fn council_or_complete(
         let spec_unrun = snapshot.rigour.requires_spec()
             && !has_proof(&ProofKind::SpecTests)
             && !waived(&ProofKind::SpecTests);
-        let project_unrun = !waived(&ProofKind::ProjectCheck(String::new()))
-            && snapshot
-                .all_required_project_checks()
-                .into_iter()
-                .any(|id| !has_proof(&ProofKind::ProjectCheck(id)));
+        let project_unrun = snapshot
+            .all_required_project_checks()
+            .into_iter()
+            .any(|id| {
+                let kind = ProofKind::ProjectCheck(id);
+                !has_proof(&kind) && !waived(&kind)
+            });
         if full_check_ready && (spec_unrun || project_unrun) {
             snapshot.set_stage(RunState::FinalVerification);
             return Ok(vec![SchedulerAction::RunFinalChecks {

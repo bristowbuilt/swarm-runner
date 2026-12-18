@@ -1,3 +1,4 @@
+use crate::controls::EnvironmentFaultChoice;
 use crate::council::{
     AuditVerdict, CouncilOutcome, CouncilPlan, CouncilRound, CouncilStatus, JudgeFindingInput,
     ReviewCoverage,
@@ -8,7 +9,7 @@ use crate::gates::ProofRecord;
 use crate::ids::{CommitSha, MemberName};
 use crate::ports::{Fault, RunRootState};
 use crate::scheduler_final::{apply_run_root_state, try_complete_run};
-use crate::scheduler_messages::SchedulerAction;
+use crate::scheduler_messages::{SchedulerAction, StepRerun};
 use crate::scheduler_pause::{check_environment_fault, open_pause_decision};
 use crate::scheduler_types::{CoordinatorException, PauseReason, RunSnapshot, RunState};
 use crate::types::ModelFamily;
@@ -146,23 +147,108 @@ pub(crate) fn apply_council_outcome(
             PauseReason::CouncilEscalated,
             Some("blind_council_passed".to_owned()),
             "Blind council escalated surviving P0/P1 findings",
-            format!("Surviving confirmed P0/P1 council findings: {surviving_finding_ids:?}"),
+            format!(
+                "Surviving confirmed P0/P1 council findings: {surviving_finding_ids:?}\n\n\
+                 Approving (`Waive Blind Council`) waives the `blind_council_passed` gate on \
+                 this tree; rejecting (`Cancel Run`) cancels the run."
+            ),
         ),
-        CouncilOutcome::IncompleteCoverage { .. } => {
-            let summary = round.coverage_summary();
-            open_pause_decision(
-                snapshot,
-                DecisionKind::CouncilEscalation,
-                PauseReason::CouncilEscalated,
-                Some("blind_council_passed".to_owned()),
-                "Blind council incomplete: unreviewed hand-written files remain",
-                format!(
-                    "The blind council did not cover every non-generated changed file; it cannot \
-                     pass without full coverage.\n\n{summary}"
-                ),
-            )
-        }
+        CouncilOutcome::IncompleteCoverage { .. } => open_incomplete_coverage_card(snapshot),
     }
+}
+
+fn open_incomplete_coverage_card(
+    snapshot: &mut RunSnapshot,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    let Some(round) = snapshot.council.as_ref() else {
+        return Err(CoreError::CorruptState("missing CouncilRound".to_owned()));
+    };
+    let summary = round.coverage_summary();
+    let expected_count = round.expected_judges.len();
+    let round_id = round.id.clone();
+    let head_sha = round.head_sha.clone();
+    let code_tree_oid = round.code_tree_oid.clone();
+    let incomplete: Vec<(MemberName, ModelFamily)> = round
+        .expected_judges
+        .iter()
+        .filter(|(j, _)| {
+            round
+                .judge_coverage
+                .get(j)
+                .is_none_or(|cov| !cov.is_complete())
+        })
+        .cloned()
+        .collect();
+    let mut reruns = Vec::with_capacity(incomplete.len());
+    for (judge, family) in &incomplete {
+        let recorded = snapshot
+            .step_reruns
+            .iter()
+            .filter_map(|(step, act)| match act {
+                SchedulerAction::StartBlindCouncil {
+                    round_id: rid,
+                    plan,
+                    judges,
+                    ..
+                } if rid == &round_id && judges.iter().any(|(m, _)| m == judge) => {
+                    let seq = step
+                        .strip_prefix("turn-")
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    Some((seq, step.clone(), plan.clone()))
+                }
+                _ => None,
+            })
+            .max_by_key(|(seq, _, _)| *seq);
+        let (step, plan) = match recorded {
+            Some((_, step, plan)) => (step, plan),
+            None => (
+                format!("council-judge-{judge}"),
+                CouncilPlan::from_healthy_families(&snapshot.healthy_families)
+                    .unwrap_or_else(|_| CouncilPlan::SingleFamilyBlind(family.clone())),
+            ),
+        };
+        reruns.push(StepRerun {
+            step,
+            action: SchedulerAction::StartBlindCouncil {
+                round_id: round_id.clone(),
+                plan,
+                judges: vec![(judge.clone(), family.clone())],
+                head_sha: head_sha.clone(),
+                code_tree_oid: code_tree_oid.clone(),
+                followup: None,
+            },
+        });
+    }
+    let can_drop = !incomplete.is_empty() && expected_count > incomplete.len();
+    let mut options = vec![
+        "Re-run Judge".to_owned(),
+        EnvironmentFaultChoice::OPTION_REASSIGN.to_owned(),
+    ];
+    if can_drop {
+        options.push(EnvironmentFaultChoice::OPTION_PROCEED_WITHOUT_JUDGE.to_owned());
+    }
+    options.push("Waive Blind Council".to_owned());
+    options.push(EnvironmentFaultChoice::OPTION_CANCEL.to_owned());
+    let actions = open_pause_decision(
+        snapshot,
+        DecisionKind::CouncilEscalation,
+        PauseReason::CouncilEscalated,
+        Some("blind_council_passed".to_owned()),
+        "Blind council incomplete: unreviewed hand-written files remain",
+        format!(
+            "The blind council did not cover every non-generated changed file; it cannot pass \
+             without full coverage.\n\n{summary}\n\n\
+             Choose `Re-run Judge` or `Reassign & Re-run` to re-run the incomplete judge(s) fresh \
+             without waiving the council, `Waive Blind Council` to waive the `blind_council_passed` \
+             gate on this tree, or reject (`Cancel Run`) to cancel the run."
+        ),
+    )?;
+    if let Some(card) = snapshot.decisions.last_mut() {
+        card.options = options;
+        card.reruns = reruns;
+    }
+    Ok(actions)
 }
 
 pub(crate) fn handle_council_fix_merged(

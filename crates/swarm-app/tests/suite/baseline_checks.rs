@@ -262,6 +262,13 @@ async fn baseline_catches_script_exiting_1_for_missing_tool_then_starts_once_ins
         "real check output must be quoted on the baseline card: {}",
         card.body
     );
+    assert!(
+        card.body.contains("declared environment")
+            && card.body.contains("PATH")
+            && card.body.contains("[env].passthrough"),
+        "baseline card must explain declared env, list env_keys, and point at [env].passthrough: {}",
+        card.body
+    );
     assert_eq!(
         card.options,
         vec![

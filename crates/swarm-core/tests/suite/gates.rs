@@ -200,7 +200,8 @@ fn gates_pass_with_current_proofs_and_list_every_missing_obligation() -> R {
         "independent_ticket_signoff",
         "locked_spec_tests",
         "blind_council_passed",
-        "required_project_checks",
+        "project_check:bench",
+        "project_check:formal",
         "no_unreviewed_commits",
     ] {
         assert!(found.contains(&expected), "missing blocker {expected}");
@@ -484,12 +485,11 @@ fn formal_and_bench_commits_keep_proofs_on_the_same_code_tree() -> R {
     assert!(evaluate_completion_gate(&input).passed);
 
     let moved = tree('2')?;
-    assert!(
-        codes(&GateInput {
-            current_code_tree_oid: Some(&moved),
-            ..input
-        })
-        .contains(&"required_project_checks".to_owned())
-    );
+    let moved_codes = codes(&GateInput {
+        current_code_tree_oid: Some(&moved),
+        ..input
+    });
+    assert!(moved_codes.contains(&"project_check:bench".to_owned()));
+    assert!(moved_codes.contains(&"project_check:formal".to_owned()));
     Ok(())
 }

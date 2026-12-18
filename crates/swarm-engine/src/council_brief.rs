@@ -221,7 +221,7 @@ fn final_check_lines(snap: &RunSnapshot) -> Vec<String> {
     };
     let waived = |gate: &str| has_approved_gate_override(&snap.decisions, &snap.run_id, tree, gate);
     let on_tree = || snap.proofs.iter().filter(|p| p.code_tree_oid == *tree);
-    let (mut kinds, mut covered, mut lines) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut kinds, mut covered, mut lines) = (Vec::new(), Vec::<String>::new(), Vec::new());
     for kind in on_tree().map(|p| &p.kind) {
         if gate_for(kind).is_some() && !kinds.contains(&kind) {
             kinds.push(kind);
@@ -232,7 +232,7 @@ fn final_check_lines(snap: &RunSnapshot) -> Vec<String> {
         else {
             continue;
         };
-        let verdict = match (latest.passed, latest.inherited_from_baseline, waived(gate)) {
+        let verdict = match (latest.passed, latest.inherited_from_baseline, waived(&gate)) {
             (true, _, _) => "passed",
             (false, true, _) => "FAILED (inherited from baseline)",
             (false, false, true) => "FAILED, waived by owner decision",
@@ -250,7 +250,7 @@ fn final_check_lines(snap: &RunSnapshot) -> Vec<String> {
     }
     // A required check with no result on this tree never ran (its gate was waived before it
     // got the chance): the judge must not read silence as a pass.
-    let mut unrun: Vec<(String, &str)> = snap
+    let mut unrun: Vec<(String, String)> = snap
         .all_required_project_checks()
         .into_iter()
         .filter(|id| !on_tree().any(|p| p.kind == ProofKind::ProjectCheck(id.clone())))
@@ -266,7 +266,7 @@ fn final_check_lines(snap: &RunSnapshot) -> Vec<String> {
         unrun.push(("spec_tests".to_owned(), gate));
     }
     for (label, gate) in unrun {
-        let verdict = if waived(gate) {
+        let verdict = if waived(&gate) {
             covered.push(gate);
             "NOT RUN, waived by owner decision"
         } else {
@@ -276,11 +276,11 @@ fn final_check_lines(snap: &RunSnapshot) -> Vec<String> {
     }
     for card in &snap.decisions {
         if let Some(gate) = card.gate_id.as_deref()
-            && !covered.contains(&gate)
+            && !covered.iter().any(|c| c == gate)
             && card.kind == DecisionKind::GateOverride
             && waived(gate)
         {
-            covered.push(gate);
+            covered.push(gate.to_owned());
             lines.push(format!("gate `{gate}` waived by owner decision"));
         }
     }

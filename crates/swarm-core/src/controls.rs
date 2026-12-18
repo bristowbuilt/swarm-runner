@@ -126,7 +126,8 @@ pub enum EnvironmentFaultChoice {
 }
 
 impl EnvironmentFaultChoice {
-    pub const OPTION_RERUN: &'static str = "Approve & Resume";
+    pub const OPTION_RERUN: &'static str = "Approve & Re-run";
+    pub const OPTION_RESUME: &'static str = "Approve & Resume";
     pub const OPTION_CANCEL: &'static str = "Cancel Run";
     pub const OPTION_WAIVE: &'static str = "Waive Check";
     pub const OPTION_REASSIGN: &'static str = "Reassign & Re-run";
@@ -153,6 +154,7 @@ impl EnvironmentFaultChoice {
             "rerun"
             | "re-run"
             | "approve"
+            | "approve & re-run"
             | "approve & resume"
             | "resume"
             | "fix & re-run baseline" => {

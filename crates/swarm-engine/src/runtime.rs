@@ -402,8 +402,9 @@ impl RunLoop {
         self.halt(format!("the run stalled: {why}")).await;
     }
 
-    /// Surfaces `message` (board + `RunError`) and pauses an active run, so nothing hangs
-    /// silently; `resume_run` re-drives it from the snapshot.
+    /// Surfaces `message` (board + `RunError`) and opens a halt decision card (`EnvironmentFault`
+    /// pause reason, distinguishable from an owner-requested pause) so nothing hangs silently;
+    /// approving the card resumes and re-drives pending work from the snapshot.
     async fn halt(&mut self, message: String) {
         tracing::warn!(run = %self.ctx.run_id, %message, "run halted");
         // The halted task's work is gone from memory: resuming re-derives it.
@@ -418,13 +419,17 @@ impl RunLoop {
         }
         let event = DomainEvent::RunError {
             run_id: self.ctx.run_id.clone(),
-            error: message,
+            error: message.clone(),
         };
         self.ctx.emit(event).await;
-        if is_active(self.ctx.snap().state)
-            && let Err(err) = self.apply(SchedulerEvent::OwnerPaused).await
+        let snap = self.ctx.snap();
+        if (is_active(snap.state)
+            || snap.pause_reason == Some(swarm_core::scheduler::PauseReason::EnvironmentFault))
+            && let Err(err) = self
+                .apply(SchedulerEvent::RunHalted { reason: message })
+                .await
         {
-            tracing::warn!(%err, "cannot pause the halted run");
+            tracing::warn!(%err, "cannot open halt card for the halted run");
         }
     }
 }
