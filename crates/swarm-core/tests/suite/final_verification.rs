@@ -207,6 +207,42 @@ fn terminal_usage_paused_exception_non_finite_spend_and_atomic_decision_validati
     Ok(())
 }
 
+fn assert_council_fix_bounce_recovery(snap: &RunSnapshot) -> R {
+    let mut bounced = snap.clone();
+    let bounce = SchedulerEvent::CouncilFixBounced {
+        round_id: "council-1".to_owned(),
+        detail: "path fence".to_owned(),
+        head: None,
+        check: None,
+    };
+    assert!(matches!(
+        adv(&mut bounced, bounce)?.as_slice(),
+        [SchedulerAction::WakeCoordinatorException(
+            CoordinatorException::FinalCheckFailed { check_id, .. }
+        )] if check_id == "council_fix"
+    ));
+    let mut ov = bounced.clone();
+    assert_eq!(
+        request_and_approve_override(&mut ov, "blind_council_passed")?,
+        vec![SchedulerAction::CompleteRun {
+            waived_gates: vec!["blind_council_passed".to_owned()]
+        }]
+    );
+    assert_eq!(ov.state, RunState::Completed);
+    let append = SchedulerEvent::TicketsAppended {
+        tickets: vec![ticket("fix1", &["src/a.rs"], &[])?],
+    };
+    assert!(adv(&mut bounced, append)?.iter().any(|a| matches!(
+        a,
+        SchedulerAction::DispatchSpecAuthor { ticket_id } if ticket_id.as_str() == "fix1"
+    )));
+    assert_eq!(
+        (bounced.state, bounced.council.is_none()),
+        (RunState::Running, true)
+    );
+    Ok(())
+}
+
 #[test]
 fn approved_final_check_overrides_start_blind_council_including_after_fix_round() -> R {
     // 1. Waiving full_check & spec_tests starts blind council instead of waiving council.
@@ -259,6 +295,7 @@ fn approved_final_check_overrides_start_blind_council_including_after_fix_round(
     judge(&mut fix, 0, vec![finding(FindingSeverity::P1, "src/a.rs")])?;
     judge(&mut fix, 1, vec![])?;
     audit(&mut fix, 1, "auditor-1", AuditVerdict::Confirmed)?;
+    assert_council_fix_bounce_recovery(&fix)?;
     let hashes = locked_hashes(&fix);
     adv(
         &mut fix,

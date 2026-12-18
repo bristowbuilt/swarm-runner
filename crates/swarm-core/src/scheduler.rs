@@ -378,11 +378,16 @@ impl WorkflowScheduler {
                 handle_required_checks(snapshot, check_ids)
             }
             SchedulerEvent::GateOverrideRequested { gate_id, reason } => {
-                require_state(
-                    snapshot,
-                    RunState::FinalVerification,
-                    "GateOverrideRequested",
-                )?;
+                if !matches!(
+                    snapshot.stage(),
+                    RunState::FinalVerification | RunState::BlindCouncil
+                ) {
+                    return Err(CoreError::invalid_transition(
+                        snapshot.stage().as_str(),
+                        "GateOverrideRequested",
+                        "expected state 'final_verification' or 'blind_council'",
+                    ));
+                }
                 open_pause_decision(
                     snapshot,
                     DecisionKind::GateOverride,
@@ -423,22 +428,22 @@ pub(crate) fn require_state(
     event: &str,
 ) -> Result<(), CoreError> {
     if snapshot.stage() != expected {
-        return Err(CoreError::InvalidTransition {
-            from: snapshot.stage().as_str().to_owned(),
-            event: event.to_owned(),
-            reason: format!("expected state '{}'", expected.as_str()),
-        });
+        return Err(CoreError::invalid_transition(
+            snapshot.stage().as_str(),
+            event,
+            format!("expected state '{}'", expected.as_str()),
+        ));
     }
     Ok(())
 }
 
 pub(crate) fn require_paused(snapshot: &RunSnapshot, event: &str) -> Result<(), CoreError> {
     if snapshot.state != RunState::Paused {
-        return Err(CoreError::InvalidTransition {
-            from: snapshot.state.as_str().to_owned(),
-            event: event.to_owned(),
-            reason: "expected state 'paused'".to_owned(),
-        });
+        return Err(CoreError::invalid_transition(
+            snapshot.state.as_str(),
+            event,
+            "expected state 'paused'",
+        ));
     }
     Ok(())
 }

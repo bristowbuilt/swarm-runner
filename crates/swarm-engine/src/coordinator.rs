@@ -24,11 +24,10 @@ use swarm_core::types::RoleId;
 const PLAN_ATTEMPTS: usize = 2;
 
 fn turn(ctx: &RunCtx, step: SchedulerAction) -> TurnSpec {
-    let worktree = ctx.workspaces.run_root_path().to_path_buf();
     TurnSpec::new(
         MemberName::coordinator(),
         RoleId::Coordinator,
-        worktree,
+        ctx.workspaces.run_root_path().to_path_buf(),
         step,
     )
 }
@@ -179,17 +178,6 @@ pub(crate) async fn kickoff(
     .await
 }
 
-/// Expected `RunState` for a `FinalCheckFailed` exception, by `check_id`.
-fn expected_check_state(check_id: &str) -> RunState {
-    if check_id.starts_with("fast_check:") {
-        RunState::Running
-    } else if check_id == "council_fix" {
-        RunState::BlindCouncil
-    } else {
-        RunState::FinalVerification
-    }
-}
-
 /// `WakeCoordinatorException`: one decision, applied through the scheduler or the owner.
 pub(crate) async fn exception(
     ctx: &Arc<RunCtx>,
@@ -198,15 +186,9 @@ pub(crate) async fn exception(
     let _guard = ctx.exc_lock.lock().await;
     let snap = ctx.snap();
     if let CoordinatorException::FinalCheckFailed { check_id, .. } = &exc
-        && snap.stage() != expected_check_state(check_id)
+        && snap.stage() != exc.expected_stage()
     {
-        // An earlier exception turn already moved the run on (new tickets, an owner card).
-        tracing::debug!(
-            run = %ctx.run_id,
-            %check_id,
-            state = %snap.stage().as_str(),
-            "stale check exception dropped"
-        );
+        tracing::debug!(run = %ctx.run_id, %check_id, state = %snap.stage().as_str(), "stale check exception dropped");
         return Ok(());
     }
     let mut spec = turn(ctx, SchedulerAction::WakeCoordinatorException(exc.clone()));
@@ -229,44 +211,43 @@ pub(crate) async fn exception(
         );
     }
     spec.brief = brief;
-    spec.contract = reply_contract(
-        "retry_ticket | respec_ticket | cancel_ticket | append_tickets | request_gate_override | escalate",
-        r#"{"action": "retry_ticket", "ticket_id": "t1"}"#,
-    );
+    let (actions, example) = match snap.stage() {
+        RunState::FinalVerification | RunState::BlindCouncil => (
+            "append_tickets | request_gate_override | escalate",
+            r#"{"action": "request_gate_override", "gate_id": "...", "reason": "..."}"#,
+        ),
+        _ => (
+            "retry_ticket | respec_ticket | cancel_ticket | append_tickets | escalate",
+            r#"{"action": "retry_ticket", "ticket_id": "t1"}"#,
+        ),
+    };
+    spec.contract = reply_contract(actions, example);
     let Some(decision) = ctx.run_turn_parsed::<ExceptionReply>(&spec).await? else {
         return Ok(());
     };
-    match decision {
-        ExceptionReply::RetryTicket { ticket_id } => {
-            ctx.submit(SchedulerEvent::TicketRetried {
-                ticket_id,
-                actor: Actor::InRunCoordinator,
-            })
-            .await
-        }
+    let event = match decision {
+        ExceptionReply::RetryTicket { ticket_id } => SchedulerEvent::TicketRetried {
+            ticket_id,
+            actor: Actor::InRunCoordinator,
+        },
         ExceptionReply::RespecTicket { ticket_id, reason } => {
-            ctx.submit(SchedulerEvent::TicketRespecced { ticket_id, reason })
-                .await
+            SchedulerEvent::TicketRespecced { ticket_id, reason }
         }
-        ExceptionReply::CancelTicket { ticket_id } => {
-            ctx.submit(SchedulerEvent::TicketCancelled {
-                ticket_id,
-                actor: Actor::InRunCoordinator,
-            })
-            .await
-        }
-        ExceptionReply::AppendTickets { tickets: plan } => {
-            let event = SchedulerEvent::TicketsAppended {
-                tickets: tickets(plan),
-            };
-            ctx.submit(event).await
-        }
+        ExceptionReply::CancelTicket { ticket_id } => SchedulerEvent::TicketCancelled {
+            ticket_id,
+            actor: Actor::InRunCoordinator,
+        },
+        ExceptionReply::AppendTickets { tickets: plan } => SchedulerEvent::TicketsAppended {
+            tickets: tickets(plan),
+        },
         ExceptionReply::RequestGateOverride { gate_id, reason } => {
-            ctx.submit(SchedulerEvent::GateOverrideRequested { gate_id, reason })
-                .await
+            SchedulerEvent::GateOverrideRequested { gate_id, reason }
         }
-        ExceptionReply::Escalate { reason } => Err(EngineError::Conflict(format!(
-            "@coordinator escalated to the owner: {reason}"
-        ))),
-    }
+        ExceptionReply::Escalate { reason } => {
+            return Err(EngineError::Conflict(format!(
+                "@coordinator escalated to the owner: {reason}"
+            )));
+        }
+    };
+    ctx.submit(event).await
 }

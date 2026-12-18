@@ -48,12 +48,12 @@ pub(crate) fn handle_tickets_appended(
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     if !matches!(
         snapshot.stage(),
-        RunState::Running | RunState::FinalVerification
+        RunState::Running | RunState::FinalVerification | RunState::BlindCouncil
     ) {
         return Err(CoreError::invalid_transition(
             snapshot.stage().as_str(),
             "TicketsAppended",
-            "tickets can only be appended while Running or FinalVerification",
+            "tickets can only be appended while Running, FinalVerification, or BlindCouncil",
         ));
     }
     if tickets.is_empty() {
@@ -65,6 +65,7 @@ pub(crate) fn handle_tickets_appended(
     combined.extend(sanitize_new_tickets(snapshot, tickets));
     let dag = TicketDag::new(combined)?;
     snapshot.tickets = dag.into_tickets();
+    snapshot.council = None;
     snapshot.set_stage(RunState::Running);
     prune_moot_final_card_reruns(snapshot);
     let mut actions = Vec::new();

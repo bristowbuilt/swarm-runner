@@ -24,7 +24,7 @@ impl CoordinatorException {
         }
     }
 
-    pub(crate) fn expected_stage(&self) -> RunState {
+    pub fn expected_stage(&self) -> RunState {
         match self {
             Self::FinalCheckFailed { check_id, .. } if check_id.starts_with("fast_check:") => {
                 RunState::Running
