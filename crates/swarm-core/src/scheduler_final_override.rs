@@ -144,14 +144,8 @@ pub(crate) fn handle_decision_resolved(
         snapshot,
         &snapshot.decisions[idx],
         status,
-        choice,
         new_max_cost_usd,
         new_max_turns_per_worker,
-        reassignment
-            .as_ref()
-            .is_some_and(|r| r.family_rule_override.is_some()),
-        reassignment.is_some(),
-        drop_judge.as_ref(),
         actor,
     )?;
     let raised = check_budget_raise(

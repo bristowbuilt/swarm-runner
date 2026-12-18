@@ -230,21 +230,15 @@ impl EngineManager {
         } else {
             DecisionStatus::Rejected
         };
-        if actor != "owner"
-            && let Some(input) = resolution.reassign.as_ref().filter(|_| resolution.approved)
-        {
+        if actor != "owner" && resolution.approved && resolution.reassign.is_some() {
             let snap = self.snapshot(run_id).await?;
             if let Some(card) = snap.decisions.iter().find(|c| &c.id == card_id) {
                 check_decision_resolution_authority(
                     &snap,
                     card,
                     status,
-                    resolution.choice.as_deref(),
                     resolution.new_max_cost_usd,
                     resolution.new_max_turns_per_worker,
-                    input.override_family_rule,
-                    true,
-                    resolution.drop_judge.as_ref(),
                     actor,
                 )?;
             }

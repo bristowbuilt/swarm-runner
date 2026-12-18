@@ -1,8 +1,7 @@
 //! Pure scheduler control rules: agent authority checks, runtime model reassignment
 //! application (including blind-council judge slots), and moot card re-run pruning.
 
-use crate::baseline::is_baseline_proceed_choice;
-use crate::controls::{EnvironmentFaultChoice, ModelReassignment, ModelTarget};
+use crate::controls::{ModelReassignment, ModelTarget};
 use crate::error::CoreError;
 use crate::gates::{
     BUDGET_TURN_CAP_GATE_ID, DecisionCard, DecisionKind, DecisionStatus, RUN_HALTED_GATE_ID,
@@ -83,25 +82,16 @@ pub fn is_agent_resolvable_card(snapshot: &RunSnapshot, card: &DecisionCard) -> 
 
 /// Scheduler-owned authority gate for resolving a decision card.
 ///
-/// Owners (`actor == "owner"`) may resolve any card. Non-owners (`"agent"`) may never reject any
-/// card (cancelling the run), raise `max_cost_usd`, raise `max_turns_per_worker` past `3x` the
-/// run's recorded initial turn cap, waive a check, override a cross-family rule, proceed past a
-/// red baseline, drop a blind judge, or approve any card other than a per-worker turn-cap
-/// `BudgetPause` below the agent turn ceiling (with no cost ceiling trip and no owner pause).
-#[expect(
-    clippy::too_many_arguments,
-    reason = "single scheduler authority gate inspects the full resolution payload"
-)]
+/// Owners may resolve any card. Non-owners (`agent`) may only approve a per-worker turn-cap
+/// `BudgetPause` card below the 3x agent turn ceiling (with no cost ceiling trip, no
+/// `max_cost_usd` raise, and no explicit owner pause); every other card and every rejection is
+/// owner-only.
 pub fn check_decision_resolution_authority(
     snapshot: &RunSnapshot,
     card: &DecisionCard,
     status: DecisionStatus,
-    choice: Option<&str>,
     new_max_cost_usd: Option<f64>,
     new_max_turns_per_worker: Option<u32>,
-    reassignment_override: bool,
-    has_reassignment: bool,
-    drop_judge: Option<&MemberName>,
     actor: &str,
 ) -> Result<(), CoreError> {
     if is_owner_actor(actor) {
@@ -124,32 +114,6 @@ pub fn check_decision_resolution_authority(
         return Err(refuse(
             "raising max_cost_usd is owner-only; the owner must approve it in the Hub UI or \
              local CLI, never through MCP"
-                .to_owned(),
-        ));
-    }
-    if reassignment_override {
-        return Err(refuse(
-            "overriding cross-family model rules is owner-only; the owner must approve it in the \
-             Hub UI or local CLI, never through MCP"
-                .to_owned(),
-        ));
-    }
-    if is_baseline_proceed_choice(choice) {
-        return Err(refuse(
-            "proceeding past a red baseline is owner-only; the owner must approve it in the Hub \
-             UI or local CLI, never through MCP"
-                .to_owned(),
-        ));
-    }
-    if drop_judge.is_some()
-        || matches!(
-            EnvironmentFaultChoice::parse(choice, has_reassignment, drop_judge.is_some()),
-            Ok(EnvironmentFaultChoice::Waive | EnvironmentFaultChoice::ProceedWithoutJudge)
-        )
-    {
-        return Err(refuse(
-            "waiving a check or proceeding without a blind judge is owner-only; the owner must \
-             approve it in the Hub UI or local CLI, never through MCP"
                 .to_owned(),
         ));
     }
