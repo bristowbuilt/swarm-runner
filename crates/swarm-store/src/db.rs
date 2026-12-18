@@ -13,7 +13,7 @@ use rusqlite::{Connection, OpenFlags};
 use tokio::sync::{Semaphore, mpsc, oneshot};
 
 use crate::error::StoreError;
-use crate::migrations;
+use crate::migrations::{self, SchemaSpec};
 
 /// Default number of read-only connections in the WAL read pool.
 pub const DEFAULT_READ_POOL_SIZE: usize = 4;
@@ -56,7 +56,7 @@ impl Db {
     /// writer thread, then opens `read_pool_size` read-only connections.
     pub(crate) async fn open(
         path: &Path,
-        schema: &'static [&'static str],
+        schema: SchemaSpec,
         read_pool_size: usize,
     ) -> Result<Self, StoreError> {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -128,7 +128,7 @@ impl Db {
 
 async fn spawn_writer(
     path: PathBuf,
-    schema: &'static [&'static str],
+    schema: SchemaSpec,
 ) -> Result<mpsc::UnboundedSender<WriteJob>, StoreError> {
     let (ready_tx, ready_rx) = oneshot::channel();
     let (job_tx, mut job_rx) = mpsc::unbounded_channel::<WriteJob>();
@@ -156,7 +156,7 @@ async fn spawn_writer(
     Ok(job_tx)
 }
 
-fn open_writer(path: &Path, schema: &[&str]) -> Result<Connection, StoreError> {
+fn open_writer(path: &Path, schema: SchemaSpec) -> Result<Connection, StoreError> {
     let mut conn = Connection::open(path)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
     let mode: String =

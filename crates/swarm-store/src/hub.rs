@@ -10,7 +10,7 @@ use swarm_core::types::UsageMetrics;
 use crate::codec::{Cols, enc, int, query_all, query_opt, real};
 use crate::db::{DEFAULT_READ_POOL_SIZE, Db};
 use crate::error::StoreError;
-use crate::migrations::HUB_MIGRATIONS;
+use crate::migrations::{HUB_MIGRATIONS, SchemaSpec};
 use crate::models::{HubRepoEntry, HubRunEntry};
 
 /// Async handle to `hub.db`; clones share one writer thread and read pool.
@@ -35,7 +35,12 @@ impl HubStore {
         path: impl AsRef<Path>,
         read_pool_size: usize,
     ) -> Result<Self, StoreError> {
-        let db = Db::open(path.as_ref(), HUB_MIGRATIONS, read_pool_size).await?;
+        let db = Db::open(
+            path.as_ref(),
+            SchemaSpec::Migrations(HUB_MIGRATIONS),
+            read_pool_size,
+        )
+        .await?;
         Ok(Self { db })
     }
 

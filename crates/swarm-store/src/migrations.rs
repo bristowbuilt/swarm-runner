@@ -1,20 +1,30 @@
-//! Explicit numbered `PRAGMA user_version` migrations for `hub.db` and `run.db`.
-//!
-//! Each slice entry is one migration step; entry `i` upgrades `user_version`
-//! from `i` to `i + 1`. Append new steps, never edit shipped ones.
+//! SQLite `PRAGMA user_version` schema setup for `hub.db` (incremental) and `run.db` (single
+//! folded pre-release schema; older pre-release run databases are refused rather than migrated).
 
 use rusqlite::Connection;
 
 use crate::error::StoreError;
 
+/// Schema application strategy for one SQLite database.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum SchemaSpec {
+    /// Incremental numbered migrations (`hub.db`).
+    Migrations(&'static [&'static str]),
+    /// Single folded schema at `version` (`run.db`); older pre-release DBs are refused.
+    Exact { version: usize, sql: &'static str },
+}
+
 /// `hub.db` migrations (current version = `HUB_MIGRATIONS.len()`).
 pub(crate) const HUB_MIGRATIONS: &[&str] = &[HUB_V1, HUB_V2];
 
-/// `run.db` migrations (current version = `RUN_MIGRATIONS.len()`).
-pub(crate) const RUN_MIGRATIONS: &[&str] = &[
-    RUN_V1, RUN_V2, RUN_V3, RUN_V4, RUN_V5, RUN_V6, RUN_V7, RUN_V8, RUN_V9, RUN_V10, RUN_V11,
-    RUN_V12,
-];
+/// Current `run.db` schema version.
+pub(crate) const RUN_SCHEMA_VERSION: usize = 12;
+
+/// Single folded schema spec for `run.db`.
+pub(crate) const RUN_SCHEMA_SPEC: SchemaSpec = SchemaSpec::Exact {
+    version: RUN_SCHEMA_VERSION,
+    sql: RUN_SCHEMA,
+};
 
 const HUB_V1: &str = "
 CREATE TABLE repos (
@@ -83,7 +93,7 @@ const HUB_V2: &str = "
 ALTER TABLE decision_cards ADD COLUMN reruns_json TEXT NOT NULL DEFAULT '[]';
 ";
 
-const RUN_V1: &str = "
+const RUN_SCHEMA: &str = "
 CREATE TABLE run_meta (
     singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
     run_id TEXT NOT NULL,
@@ -106,7 +116,17 @@ CREATE TABLE run_meta (
     completed_council_fix_rounds INTEGER NOT NULL DEFAULT 0,
     next_decision_seq INTEGER NOT NULL DEFAULT 1,
     next_council_seq INTEGER NOT NULL DEFAULT 1,
-    active_council_id TEXT
+    active_council_id TEXT,
+    verify_sandbox_override TEXT,
+    held_json TEXT NOT NULL DEFAULT '[]',
+    step_reruns_json TEXT NOT NULL DEFAULT '{}',
+    model_reassignments_json TEXT NOT NULL DEFAULT '[]',
+    reduced_councils_json TEXT NOT NULL DEFAULT '[]',
+    baseline_json TEXT NOT NULL DEFAULT '{\"status\":\"pending\"}',
+    pre_split_tickets_json TEXT,
+    initial_max_turns_per_worker INTEGER,
+    peak_member_turns INTEGER NOT NULL DEFAULT 0,
+    unreported_cost_turns INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE tickets (
     id TEXT PRIMARY KEY,
@@ -116,6 +136,7 @@ CREATE TABLE tickets (
     state TEXT NOT NULL,
     owned_paths TEXT NOT NULL,
     depends_on TEXT NOT NULL,
+    acceptance_scenarios_json TEXT NOT NULL DEFAULT '[]',
     base_sha TEXT,
     head_sha TEXT,
     merged_sha TEXT,
@@ -134,6 +155,7 @@ CREATE TABLE members (
     state TEXT NOT NULL,
     session_id TEXT,
     turns_used INTEGER NOT NULL DEFAULT 0,
+    session_cost_usd REAL NOT NULL DEFAULT 0.0,
     auth_token TEXT NOT NULL UNIQUE
 );
 CREATE TABLE specs (
@@ -163,7 +185,12 @@ CREATE TABLE proofs (
     code_tree_oid TEXT NOT NULL,
     actor TEXT NOT NULL,
     passed INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'failed',
     summary TEXT NOT NULL,
+    output TEXT,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    env_keys_json TEXT NOT NULL DEFAULT '[]',
+    inherited_from_baseline INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
 );
 CREATE TABLE decision_cards (
@@ -178,7 +205,8 @@ CREATE TABLE decision_cards (
     options_json TEXT NOT NULL,
     status TEXT NOT NULL,
     resolution_choice TEXT,
-    resolution_note TEXT
+    resolution_note TEXT,
+    reruns_json TEXT NOT NULL DEFAULT '[]'
 );
 CREATE TABLE council_rounds (
     id TEXT PRIMARY KEY,
@@ -191,6 +219,8 @@ CREATE TABLE council_rounds (
     status TEXT NOT NULL,
     expected_judges_json TEXT NOT NULL,
     submitted_judges_json TEXT NOT NULL,
+    dropped_judges_json TEXT NOT NULL DEFAULT '[]',
+    judge_coverage_json TEXT NOT NULL DEFAULT '{}',
     created_at TEXT NOT NULL
 );
 CREATE TABLE council_findings (
@@ -213,12 +243,16 @@ CREATE TABLE turn_usage (
     ticket_id TEXT,
     provider TEXT NOT NULL,
     model TEXT NOT NULL,
+    role TEXT,
     input_tokens INTEGER NOT NULL DEFAULT 0,
     output_tokens INTEGER NOT NULL DEFAULT 0,
     cache_read_tokens INTEGER NOT NULL DEFAULT 0,
     cost_usd REAL,
     duration_ms INTEGER NOT NULL,
     outcome TEXT NOT NULL,
+    final_text TEXT NOT NULL DEFAULT '',
+    error_message TEXT,
+    review_coverage_json TEXT,
     created_at TEXT NOT NULL
 );
 CREATE TABLE messages (
@@ -237,111 +271,54 @@ CREATE TABLE events (
 );
 ";
 
-const RUN_V2: &str = "
-ALTER TABLE members ADD COLUMN session_cost_usd REAL NOT NULL DEFAULT 0.0;
-";
-
-const RUN_V3: &str = "
-ALTER TABLE tickets ADD COLUMN acceptance_scenarios_json TEXT NOT NULL DEFAULT '[]';
-";
-
-const RUN_V4: &str = "
-ALTER TABLE run_meta ADD COLUMN verify_sandbox_override TEXT;
-";
-
-/// Step records: a check's output and duration, a turn's role and final text.
-const RUN_V5: &str = "
-ALTER TABLE proofs ADD COLUMN output TEXT;
-ALTER TABLE proofs ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE turn_usage ADD COLUMN role TEXT;
-ALTER TABLE turn_usage ADD COLUMN final_text TEXT NOT NULL DEFAULT '';
-";
-
-/// A proof's status (its failure kind): older rows only knew passed or failed.
-const RUN_V6: &str = "
-ALTER TABLE proofs ADD COLUMN status TEXT NOT NULL DEFAULT 'failed';
-UPDATE proofs SET status = 'passed' WHERE passed = 1;
-";
-
-/// What a pause holds: the work results produced while paused, and the steps each
-/// environment-fault card re-runs, so both survive a Hub restart.
-const RUN_V7: &str = "
-ALTER TABLE run_meta ADD COLUMN held_json TEXT NOT NULL DEFAULT '[]';
-ALTER TABLE decision_cards ADD COLUMN reruns_json TEXT NOT NULL DEFAULT '[]';
-";
-
-/// Handler controls: per-step re-run records, runtime model reassignments, and reduced
-/// council records / dropped judges, so all adjustments survive a Hub restart.
-const RUN_V8: &str = "
-ALTER TABLE run_meta ADD COLUMN step_reruns_json TEXT NOT NULL DEFAULT '{}';
-ALTER TABLE run_meta ADD COLUMN model_reassignments_json TEXT NOT NULL DEFAULT '[]';
-ALTER TABLE run_meta ADD COLUMN reduced_councils_json TEXT NOT NULL DEFAULT '[]';
-ALTER TABLE council_rounds ADD COLUMN dropped_judges_json TEXT NOT NULL DEFAULT '[]';
-";
-
-/// Declared-environment variable names and baseline inheritance on proofs, plus baseline state
-/// and held pre-split tickets on `run_meta`.
-const RUN_V9: &str = "
-ALTER TABLE proofs ADD COLUMN env_keys_json TEXT NOT NULL DEFAULT '[]';
-ALTER TABLE proofs ADD COLUMN inherited_from_baseline INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE run_meta ADD COLUMN baseline_json TEXT NOT NULL DEFAULT '{\"status\":\"pending\"}';
-ALTER TABLE run_meta ADD COLUMN pre_split_tickets_json TEXT;
-";
-
-/// Per-judge council review coverage, per-turn review coverage, and bounded provider error text.
-const RUN_V10: &str = "
-ALTER TABLE council_rounds ADD COLUMN judge_coverage_json TEXT NOT NULL DEFAULT '{}';
-ALTER TABLE turn_usage ADD COLUMN error_message TEXT;
-ALTER TABLE turn_usage ADD COLUMN review_coverage_json TEXT;
-";
-
-/// Initial per-worker turn cap (for the 3x agent ceiling), peak recorded worker turns, and
-/// unreported-cost turn count so all three survive a Hub restart.
-const RUN_V11: &str = "
-ALTER TABLE run_meta ADD COLUMN initial_max_turns_per_worker INTEGER;
-ALTER TABLE run_meta ADD COLUMN peak_member_turns INTEGER NOT NULL DEFAULT 0;
-ALTER TABLE run_meta ADD COLUMN unreported_cost_turns INTEGER NOT NULL DEFAULT 0;
-";
-
-/// Backfills `peak_member_turns` and `unreported_cost_turns` from existing `members` and
-/// `turn_usage` rows for runs migrated from pre-v11 databases (never lowering recorded values).
-const RUN_V12: &str = "
-UPDATE run_meta SET
-    peak_member_turns = MAX(
-        peak_member_turns,
-        COALESCE((SELECT MAX(turns_used) FROM members), 0)
-    ),
-    unreported_cost_turns = MAX(
-        unreported_cost_turns,
-        (SELECT COUNT(*) FROM turn_usage
-         WHERE (cost_usd IS NULL OR cost_usd < 0)
-           AND (outcome = 'completed' OR input_tokens > 0 OR output_tokens > 0 OR duration_ms > 0))
-    );
-";
-
-/// Applies every pending step in its own transaction; refuses databases written
-/// by a newer build (`user_version` above the known step count).
-pub(crate) fn migrate(conn: &mut Connection, steps: &[&str]) -> Result<(), StoreError> {
+/// Applies `spec` to `conn`; refuses databases written by a newer build, and for `Exact`
+/// schemas refuses older pre-release databases with instructions to delete the run directory.
+pub(crate) fn migrate(conn: &mut Connection, spec: SchemaSpec) -> Result<(), StoreError> {
     let current: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    let target = steps.len();
-    let applied = usize::try_from(current)
-        .ok()
-        .filter(|v| *v <= target)
-        .ok_or_else(|| {
-            StoreError::MigrationFailed(format!(
-                "database user_version {current} is not in 0..={target}; refusing to open"
-            ))
-        })?;
-    for (idx, sql) in steps.iter().enumerate().skip(applied) {
-        let version = idx + 1;
-        let fail = |err: rusqlite::Error| {
-            StoreError::MigrationFailed(format!("migration to v{version} failed: {err}"))
-        };
-        let tx = conn.transaction().map_err(fail)?;
-        tx.execute_batch(sql).map_err(fail)?;
-        tx.pragma_update(None, "user_version", version)
-            .map_err(fail)?;
-        tx.commit().map_err(fail)?;
+    match spec {
+        SchemaSpec::Migrations(steps) => {
+            let target = steps.len();
+            let applied = usize::try_from(current)
+                .ok()
+                .filter(|v| *v <= target)
+                .ok_or_else(|| {
+                    StoreError::MigrationFailed(format!(
+                        "database user_version {current} is not in 0..={target}; refusing to open"
+                    ))
+                })?;
+            for (idx, sql) in steps.iter().enumerate().skip(applied) {
+                apply_step(conn, idx + 1, sql)?;
+            }
+            Ok(())
+        }
+        SchemaSpec::Exact { version, sql } => {
+            let target = i64::try_from(version).unwrap_or(i64::MAX);
+            if current == target {
+                return Ok(());
+            }
+            if current == 0 {
+                return apply_step(conn, version, sql);
+            }
+            if current > 0 && current < target {
+                return Err(StoreError::MigrationFailed(format!(
+                    "run database schema version {current} is older than {target}; pre-release \
+                     run databases are not upgraded — delete that run's directory to continue"
+                )));
+            }
+            Err(StoreError::MigrationFailed(format!(
+                "database user_version {current} is newer than {target}; refusing to open"
+            )))
+        }
     }
-    Ok(())
+}
+
+fn apply_step(conn: &mut Connection, version: usize, sql: &str) -> Result<(), StoreError> {
+    let fail = |err: rusqlite::Error| {
+        StoreError::MigrationFailed(format!("migration to v{version} failed: {err}"))
+    };
+    let tx = conn.transaction().map_err(fail)?;
+    tx.execute_batch(sql).map_err(fail)?;
+    tx.pragma_update(None, "user_version", version)
+        .map_err(fail)?;
+    tx.commit().map_err(fail)
 }

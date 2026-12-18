@@ -32,4 +32,4 @@ pub use run::RunStore;
 /// Schema version written by this build for `hub.db` (`PRAGMA user_version`).
 pub const HUB_SCHEMA_VERSION: usize = migrations::HUB_MIGRATIONS.len();
 /// Schema version written by this build for `run.db` (`PRAGMA user_version`).
-pub const RUN_SCHEMA_VERSION: usize = migrations::RUN_MIGRATIONS.len();
+pub const RUN_SCHEMA_VERSION: usize = migrations::RUN_SCHEMA_VERSION;

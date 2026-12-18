@@ -8,7 +8,7 @@ use swarm_core::scheduler::RunSnapshot;
 
 use crate::db::{DEFAULT_READ_POOL_SIZE, Db};
 use crate::error::StoreError;
-use crate::migrations::RUN_MIGRATIONS;
+use crate::migrations::RUN_SCHEMA_SPEC;
 use crate::{run_council, run_snapshot};
 
 /// Async handle to one run's `run.db`; clones share one writer thread and read pool.
@@ -28,7 +28,7 @@ impl RunStore {
         path: impl AsRef<Path>,
         read_pool_size: usize,
     ) -> Result<Self, StoreError> {
-        let db = Db::open(path.as_ref(), RUN_MIGRATIONS, read_pool_size).await?;
+        let db = Db::open(path.as_ref(), RUN_SCHEMA_SPEC, read_pool_size).await?;
         Ok(Self { db })
     }
 
