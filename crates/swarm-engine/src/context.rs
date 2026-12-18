@@ -289,10 +289,17 @@ impl RunCtx {
             layout.blind_export_dir(&self.repo_id, &self.run_id),
         ];
         let keep_refs: Vec<&Path> = keep.iter().map(PathBuf::as_path).collect();
+        let mut caches = self.config.extra_writable_caches.clone();
+        caches.push(
+            self.workspaces
+                .check_target_dir()
+                .to_string_lossy()
+                .into_owned(),
+        );
         build_check_sandbox(&CheckSandboxSpec {
             worktree_path: worktree,
             mode,
-            extra_writable_caches: &self.config.extra_writable_caches,
+            extra_writable_caches: &caches,
             hub_home: Some(&self.shared.opts.hub_home),
             workspaces_root: Some(layout.path()),
             keep_workspace_paths: &keep_refs,
@@ -306,13 +313,15 @@ impl RunCtx {
         hub_secret_paths(&self.shared.opts.hub_home)
     }
 
-    /// A check context for `commit` checked out at `worktree` (through the one definition).
+    /// A check context for `commit` checked out at `worktree` (through the one definition),
+    /// pointing Cargo at the run's shared `check-target` cache unless overridden by config.
     pub(crate) async fn check_ctx(
         &self,
         worktree: &Path,
         commit: &CommitSha,
     ) -> Result<CheckContext, EngineError> {
-        Ok(build_check_context(CheckContextSpec {
+        let target_dir = self.workspaces.ensure_check_target_dir().await?;
+        let mut ctx = build_check_context(CheckContextSpec {
             repo_path: self.repo_path().to_path_buf(),
             worktree_path: worktree.to_path_buf(),
             base_sha: self.base_sha.clone(),
@@ -323,7 +332,11 @@ impl RunCtx {
             sandbox: self.check_sandbox(worktree),
             timeout: self.shared.opts.check_timeout,
         })
-        .await?)
+        .await?;
+        ctx.env
+            .entry("CARGO_TARGET_DIR".to_owned())
+            .or_insert_with(|| target_dir.to_string_lossy().into_owned());
+        Ok(ctx)
     }
 
     /// The spec test command, or a clear error when the run has none.

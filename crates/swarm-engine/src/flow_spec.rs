@@ -130,7 +130,11 @@ pub(crate) async fn red_test(
     commit: &CommitSha,
 ) -> Result<(), EngineError> {
     let spec = find_spec(ctx, spec_id)?;
-    let worktree = ctx.ticket_worktree(ticket_id, Some(commit)).await?;
+    let check_wt = ctx
+        .workspaces
+        .create_check_worktree(&format!("red-{ticket_id}"), commit)
+        .await?;
+    let worktree = check_wt.path().to_path_buf();
     let check = ctx.check_ctx(&worktree, commit).await?;
     let commands = ctx.spec_test_commands(&worktree, &spec.test_paths)?;
     let (mut runs, mut outcomes) = (Vec::new(), Vec::new());
@@ -143,6 +147,7 @@ pub(crate) async fn red_test(
             break;
         }
     }
+    check_wt.cleanup().await?;
     let evidence = combine_red_tests(&commands, runs);
     let status = outcomes
         .iter()
@@ -362,12 +367,21 @@ async fn run_spec_review_batches(
     else {
         return Ok(None);
     };
-    let mut reply = outcome.last_reply.unwrap_or(SpecVerdictReply {
-        correctness: CriterionVerdict::Pass,
-        simplicity: CriterionVerdict::Pass,
-        scope_fit: CriterionVerdict::Pass,
-        reviewed_files: Vec::new(),
-    });
+    let Some(mut reply) = outcome.last_reply else {
+        let scope_fit = if packet.hand_written.is_empty() {
+            CriterionVerdict::Pass
+        } else {
+            CriterionVerdict::Revise(
+                "incomplete spec review: no verifier reply recorded".to_owned(),
+            )
+        };
+        return Ok(Some(SpecVerdictReply {
+            correctness: CriterionVerdict::Pass,
+            simplicity: CriterionVerdict::Pass,
+            scope_fit,
+            reviewed_files: Vec::new(),
+        }));
+    };
     if spec_reply_all_pass(&reply) && !outcome.unreviewed.is_empty() {
         reply.scope_fit = CriterionVerdict::Revise(format!(
             "incomplete spec review: unreviewed hand-written file(s): {}",

@@ -205,8 +205,11 @@ pub(crate) async fn fast_check(
     commit: &CommitSha,
     uncached: bool,
 ) -> Result<(), EngineError> {
-    let worktree = ctx.ticket_worktree(ticket_id, Some(commit)).await?;
-    let check = ctx.check_ctx(&worktree, commit).await?;
+    let check_wt = ctx
+        .workspaces
+        .create_check_worktree(&format!("fast-{ticket_id}"), commit)
+        .await?;
+    let check = ctx.check_ctx(check_wt.path(), commit).await?;
     if uncached {
         ctx.checks.cache().invalidate(
             &check.code_tree_oid,
@@ -214,6 +217,7 @@ pub(crate) async fn fast_check(
         );
     }
     let outcome = ctx.checks.run_fast_check(&check).await?;
+    check_wt.cleanup().await?;
     // Only a check the code failed is the builder's to fix; one that could not run is the
     // owner's (an environment card).
     if outcome.status.fault() == Some(Fault::Work) {
@@ -365,7 +369,13 @@ async fn run_diff_review_batches(
         }
         return Ok(Some((true, reply.summary)));
     }
-    Ok(Some((outcome.unreviewed.is_empty(), String::new())))
+    if packet.hand_written.is_empty() {
+        return Ok(Some((true, String::new())));
+    }
+    Ok(Some((
+        false,
+        "incomplete diff review: no verifier reply recorded".to_owned(),
+    )))
 }
 
 #[cfg(test)]

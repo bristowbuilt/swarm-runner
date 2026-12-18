@@ -448,16 +448,24 @@ impl CouncilRound {
             } else {
                 format!("; {} generated excluded", cov.generated_files.len())
             };
+            let ignored_note = if cov.ignored_unshown_claims.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; ignored unshown claim(s): {}",
+                    cov.ignored_unshown_claims.join(", ")
+                )
+            };
             let missing = cov.unreviewed_files();
             if missing.is_empty() {
                 lines.push(format!(
-                    "- @{judge}: reviewed {}/{} hand-written file(s) (complete{gen_note})",
+                    "- @{judge}: reviewed {}/{} hand-written file(s) (complete{gen_note}{ignored_note})",
                     cov.reviewed_files.len(),
                     cov.files_to_review.len()
                 ));
             } else {
                 lines.push(format!(
-                    "- @{judge}: reviewed {}/{} hand-written file(s){gen_note}; unreviewed: {}",
+                    "- @{judge}: reviewed {}/{} hand-written file(s){gen_note}{ignored_note}; unreviewed: {}",
                     cov.reviewed_files.len(),
                     cov.files_to_review.len(),
                     missing.join(", ")

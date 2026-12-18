@@ -48,16 +48,21 @@ pub(crate) async fn run_baseline(
     tree: &TreeOid,
     uncached: bool,
 ) -> Result<(), EngineError> {
-    let worktree = ctx.workspaces.run_root_path().to_path_buf();
-    let check = ctx.check_ctx(&worktree, head).await?;
+    let check_wt = ctx
+        .workspaces
+        .create_check_worktree("baseline", head)
+        .await?;
+    let check = ctx.check_ctx(check_wt.path(), head).await?;
     if &check.code_tree_oid != tree {
         tracing::debug!(run = %ctx.run_id, "run-root moved before baseline check");
+        check_wt.cleanup().await?;
         return Ok(());
     }
     if uncached {
         ctx.checks.cache().invalidate(tree, &ProofKind::FullCheck);
     }
     let outcome = ctx.checks.run_full_check(&check).await?;
+    check_wt.cleanup().await?;
     ctx.send(SchedulerEvent::BaselineChecked {
         commit_sha: outcome.commit_sha,
         code_tree_oid: outcome.code_tree_oid,
@@ -80,10 +85,12 @@ pub(crate) async fn run(
     required_project_checks: &[String],
     force_kind: Option<&ProofKind>,
 ) -> Result<(), EngineError> {
-    let worktree = ctx.workspaces.run_root_path().to_path_buf();
+    let check_wt = ctx.workspaces.create_check_worktree("final", head).await?;
+    let worktree = check_wt.path().to_path_buf();
     let check = ctx.check_ctx(&worktree, head).await?;
     if &check.code_tree_oid != tree {
         tracing::debug!(run = %ctx.run_id, "run-root moved; a newer final check pass follows");
+        check_wt.cleanup().await?;
         return Ok(());
     }
     if let Some(kind) = force_kind {
@@ -135,6 +142,7 @@ pub(crate) async fn run(
             ctx.checks.run_project_check(&check, id).await?,
         )?);
     }
+    check_wt.cleanup().await?;
     ctx.send(SchedulerEvent::FinalChecksCompleted { results });
     Ok(())
 }

@@ -63,6 +63,16 @@ pub(crate) struct DiffBatch {
 }
 
 impl DiffBatch {
+    /// Files whose full diff has been delivered once this batch runs (unsplit files, plus
+    /// split files once their final part `part == total` is delivered).
+    pub(crate) fn completed_paths(&self) -> Vec<String> {
+        self.chunks
+            .iter()
+            .filter(|c| c.part.is_none_or(|(part, total)| part >= total))
+            .map(|c| c.path.clone())
+            .collect()
+    }
+
     pub(crate) fn render_diff(&self) -> String {
         let mut out = String::new();
         for chunk in &self.chunks {
