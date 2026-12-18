@@ -17,6 +17,11 @@ fn claude_args_keep_the_prompt_off_argv_and_lock_down_blind_and_read_only_turns(
     let args = claude_cli::build_args(&req);
     assert!(!args.iter().any(|a| a.contains(PROMPT)), "{args:?}");
     assert!(!args.contains(&"--no-session-persistence".to_owned()));
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--setting-sources", "project,local"]),
+        "{args:?}"
+    );
 
     req.sandbox.read_only = true;
     let off = claude_cli::build_args(&req);

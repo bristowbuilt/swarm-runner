@@ -31,6 +31,12 @@ pub fn build_args(req: &TurnRequest) -> Vec<String> {
         "--verbose",
         "--permission-mode",
         "bypassPermissions",
+        // Keep the owner's ~/.claude add-ons (plugins, hooks, skills, CLAUDE.md) and
+        // auto-memory out of agents; login, repo CLAUDE.md and project settings still load.
+        "--setting-sources",
+        "project,local",
+        "--settings",
+        r#"{"autoMemoryEnabled":false}"#,
     ]
     .map(str::to_owned)
     .to_vec();
