@@ -143,9 +143,12 @@ impl AppService {
 
     pub async fn run_snapshot(&self, run_id: &RunId) -> Result<RunSnapshotResponse, AppError> {
         let engine = &self.engine;
+        let mut snapshot = engine.snapshot(run_id).await?;
+        // Internal scheduler rerun map stays in `run.db` for `RerunStep`, never on read responses.
+        snapshot.step_reruns.clear();
         Ok(RunSnapshotResponse {
             run: engine.get_run(run_id).await?,
-            snapshot: engine.snapshot(run_id).await?,
+            snapshot,
             members: engine.list_members(run_id).await?,
             messages: engine.list_messages(run_id, None, None).await?,
             turn_usage: engine.list_turn_usage(run_id, false).await?,

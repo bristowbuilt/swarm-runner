@@ -163,25 +163,6 @@ pub enum SchedulerEvent {
         #[serde(default)]
         check: Option<ProofRecord>,
     },
-    FinalCheckCompleted {
-        kind: ProofKind,
-        /// Commit the proof ran on.
-        commit_sha: CommitSha,
-        /// Artifact commit a passing `ProjectCheck` added on top of `run_root_head`
-        /// (`CheckOutcome::artifact_commit`); `None` leaves `run_root_head` untouched.
-        new_run_root_head: Option<CommitSha>,
-        code_tree_oid: TreeOid,
-        actor: MemberName,
-        status: CheckStatus,
-        summary: String,
-        #[serde(default)]
-        output: Option<String>,
-        #[serde(default)]
-        duration_ms: u64,
-        #[serde(default)]
-        env_keys: Vec<String>,
-        timestamp_utc: String,
-    },
     /// Whole final-checks pass delivered as one batch so `@coordinator` sees every failure
     /// at once without a non-blocking send race.
     FinalChecksCompleted {

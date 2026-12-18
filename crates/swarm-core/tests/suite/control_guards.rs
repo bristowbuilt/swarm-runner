@@ -108,18 +108,21 @@ fn rerun_and_reassign_fit_rules_refuse_conflicting_states_inflight_and_agent_dis
     )?;
     adv(
         &mut snap,
-        SchedulerEvent::FinalCheckCompleted {
-            kind: ProofKind::FullCheck,
-            commit_sha: sha('2')?,
-            new_run_root_head: None,
-            code_tree_oid: tree('2')?,
-            actor: member("hub")?,
-            status: CheckStatus::Passed,
-            summary: "ok".to_owned(),
-            output: None,
-            duration_ms: 1,
-            env_keys: Vec::new(),
-            timestamp_utc: "2026-12-17T00:00:01Z".to_owned(),
+        SchedulerEvent::FinalChecksCompleted {
+            results: vec![swarm_core::scheduler::FinalCheckOutcome {
+                kind: ProofKind::FullCheck,
+                commit_sha: sha('2')?,
+                new_run_root_head: None,
+                code_tree_oid: tree('2')?,
+                actor: member("hub")?,
+                status: CheckStatus::Passed,
+                summary: "ok".to_owned(),
+                output: None,
+                duration_ms: 1,
+                env_keys: Vec::new(),
+                failure_signature: None,
+                timestamp_utc: "2026-12-17T00:00:01Z".to_owned(),
+            }],
         },
     )?;
     let round_id = snap.council.as_ref().ok_or("no council")?.id.clone();
@@ -358,5 +361,99 @@ fn scheduler_refuses_agent_model_reassignment_while_budget_pause_card_is_open() 
         },
     )?;
     assert_eq!(snap.model_reassignments.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn missing_coverage_escalates_with_working_owner_choices_and_refuses_agent() -> R {
+    use swarm_core::council::ReviewCoverage;
+    use swarm_core::gates::{DecisionKind, DecisionStatus};
+
+    let families = vec![
+        ModelFamily::Claude,
+        ModelFamily::Gemini,
+        ModelFamily::OpenAi,
+    ];
+    let mut snap = snapshot(Rigour::Standard, &families, &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/*"], &[])?])?;
+    crate::support::commit(&mut snap, "t1", '1')?;
+    crate::support::fast_check(&mut snap, "t1", '1', CheckStatus::Passed)?;
+    crate::support::merge_with(&mut snap, "t1", '2', 0, &std::collections::BTreeMap::new())?;
+    crate::support::pass_final_checks(&mut snap)?;
+    let rid = snap.council.as_ref().ok_or("no council")?.id.clone();
+
+    // judge-1-1 and judge-1-2 omit coverage (fail closed); judge-1-3 submits full coverage.
+    for (j, fam, cov) in [
+        ("judge-1-1", ModelFamily::Claude, None),
+        ("judge-1-2", ModelFamily::Gemini, None),
+        (
+            "judge-1-3",
+            ModelFamily::OpenAi,
+            Some(ReviewCoverage::from_submission(
+                vec!["src/a.rs".to_owned()],
+                Vec::new(),
+                &["src/a.rs".to_owned()],
+            )),
+        ),
+    ] {
+        adv(
+            &mut snap,
+            SchedulerEvent::CouncilJudgeSubmitted {
+                round_id: rid.clone(),
+                judge: member(j)?,
+                judge_family: fam,
+                findings: Vec::new(),
+                coverage: cov,
+            },
+        )?;
+    }
+    assert_eq!(
+        snap.council.as_ref().ok_or("c")?.status,
+        CouncilStatus::Escalated
+    );
+    let card = snap.pending_card().ok_or("missing coverage card")?.clone();
+    assert_eq!(card.kind, DecisionKind::CouncilEscalation);
+    assert_eq!(card.reruns.len(), 2);
+
+    // Agent cannot bypass the escalated council card via StepRerunRequested.
+    assert!(
+        WorkflowScheduler::advance(
+            &mut snap,
+            SchedulerEvent::StepRerunRequested {
+                step_id: card.reruns[0].step.clone(),
+                actor: "agent".to_owned(),
+                inflight: Vec::new(),
+            },
+        )
+        .is_err()
+    );
+
+    // Owner drops ONLY judge-1-1: judge-1-2 is reset and re-run without re-opening a stale card.
+    let actions = adv(
+        &mut snap,
+        SchedulerEvent::DecisionResolved {
+            card_id: card.id,
+            status: DecisionStatus::Approved,
+            choice: Some("Proceed Without Judge".to_owned()),
+            note: Some("drop j1, rerun j2".to_owned()),
+            new_max_cost_usd: None,
+            new_max_turns_per_worker: None,
+            reassignment: None,
+            drop_judge: Some(member("judge-1-1")?),
+        },
+    )?;
+    assert!(snap.pending_card().is_none(), "must not re-open stale card");
+    assert_eq!(
+        snap.council.as_ref().ok_or("c")?.status,
+        CouncilStatus::Judging
+    );
+    assert!(
+        actions.iter().any(|a| matches!(
+            a,
+            SchedulerAction::StartBlindCouncil { judges, .. }
+                if judges.len() == 1 && judges[0].0.as_str() == "judge-1-2"
+        )),
+        "must re-run remaining incomplete judge-1-2: {actions:?}"
+    );
     Ok(())
 }

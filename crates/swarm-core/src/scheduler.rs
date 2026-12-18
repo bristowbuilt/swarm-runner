@@ -9,14 +9,13 @@ use crate::scheduler_council::{
     handle_council_judge,
 };
 use crate::scheduler_final::{
-    handle_final_check_completed, handle_final_checks_completed, handle_required_checks,
-    handle_turn_usage,
+    handle_final_checks_completed, handle_required_checks, handle_turn_usage,
 };
 use crate::scheduler_final_override::{
     handle_decision_resolved, handle_owner_paused, handle_owner_resumed,
 };
 use crate::scheduler_merge::{handle_merge_completed, handle_merge_conflict};
-use crate::scheduler_messages::{DiffSignoffPayload, FastCheckPayload, FinalCheckResult};
+use crate::scheduler_messages::{DiffSignoffPayload, FastCheckPayload};
 use crate::scheduler_pause::{handle_run_halted, handle_turn_failed, open_pause_decision, settle};
 use crate::scheduler_ticket_ops::{
     handle_plan_submitted, handle_ticket_cancelled, handle_ticket_respecced, handle_ticket_retried,
@@ -48,7 +47,9 @@ impl WorkflowScheduler {
     ) -> Result<Vec<SchedulerAction>, CoreError> {
         let was_paused = snapshot.state == RunState::Paused;
         let actions = Self::dispatch(snapshot, event)?;
-        Ok(settle(snapshot, was_paused, actions))
+        let settled = settle(snapshot, was_paused, actions);
+        snapshot.prune_step_reruns();
+        Ok(settled)
     }
 
     #[expect(
@@ -229,36 +230,6 @@ impl WorkflowScheduler {
             } => {
                 require_state(snapshot, running, "MergeConflict")?;
                 handle_merge_conflict(snapshot, &ticket_id, detail, check)
-            }
-            SchedulerEvent::FinalCheckCompleted {
-                kind,
-                commit_sha,
-                new_run_root_head,
-                code_tree_oid,
-                actor,
-                status,
-                summary,
-                output,
-                duration_ms,
-                env_keys,
-                timestamp_utc,
-            } => {
-                require_state(snapshot, RunState::FinalVerification, "FinalCheckCompleted")?;
-                let payload = FinalCheckResult {
-                    kind,
-                    commit_sha,
-                    new_run_root_head,
-                    code_tree_oid,
-                    actor,
-                    status,
-                    summary,
-                    output,
-                    duration_ms,
-                    env_keys,
-                    failure_signature: None,
-                    timestamp_utc,
-                };
-                handle_final_check_completed(snapshot, payload)
             }
             SchedulerEvent::FinalChecksCompleted { results } => {
                 require_state(

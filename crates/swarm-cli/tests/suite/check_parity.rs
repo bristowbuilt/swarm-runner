@@ -371,3 +371,112 @@ fn doctor_baseline_reports_declared_path_red_on_base_and_cannot_run() -> Res<()>
     assert_eq!(doc2_json["baseline"]["status"], "missing_tool");
     Ok(())
 }
+
+/// Seam 10: Real Rust jig running under cleared declared env on a dirty checkout in BOTH
+/// `doctor --baseline`'s detached worktree and `swarm-runner check` produces a structured
+/// `failed_stages: ["rust:test"]` report, ignores uncommitted fixes, and strips report sentinels.
+#[test]
+fn doctor_baseline_and_cli_check_produce_structured_rust_jig_report_under_declared_env() -> Res<()>
+{
+    let tmp = tempfile::tempdir()?;
+    let home = tmp.path().join("hub");
+    let repo = tmp.path().join("rust-jig-repo");
+    init_repo(&repo)?;
+    write(
+        &repo,
+        "Cargo.toml",
+        "[package]\nname = \"seam10_fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )?;
+    write(
+        &repo,
+        "src/lib.rs",
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn legacy_broken() {\n        assert_eq!(add(1, 1), 3);\n    }\n}\n",
+    )?;
+    write(&repo, ".swarm.toml", "[project]\njigs = [\"rust\"]\n")?;
+    commit(&repo, "red rust base")?;
+
+    // Uncommitted passing fix in live working tree must NOT affect detached-worktree checks.
+    write(
+        &repo,
+        "src/lib.rs",
+        "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn legacy_broken() {\n        assert_eq!(add(1, 1), 2);\n    }\n}\n",
+    )?;
+
+    let cargo_bin = std::env::var("HOME")
+        .map(|h| format!("{h}/.cargo/bin"))
+        .unwrap_or_default();
+    write(
+        &home,
+        "config.toml",
+        &format!("[sandbox]\nmode = \"off\"\n\n[env]\npath = [\"{cargo_bin}\"]\n"),
+    )?;
+    let home_s = home.to_str().ok_or("utf8")?;
+    let repo_s = repo.to_str().ok_or("utf8")?;
+
+    let doc = bin(
+        &[
+            "--hub-home",
+            home_s,
+            "doctor",
+            "--repo",
+            repo_s,
+            "--baseline",
+        ],
+        &[("UNLISTED_SEAM10_VAR", "must-not-leak")],
+    )?;
+    assert!(
+        doc.status.success(),
+        "{}",
+        String::from_utf8_lossy(&doc.stderr)
+    );
+    let doc_json: Value = serde_json::from_slice(&doc.stdout)?;
+    assert_eq!(doc_json["baseline"]["verdict"], "red_on_base");
+    assert_eq!(
+        doc_json["baseline"]["failure_signature"]["failed_stages"],
+        serde_json::json!(["rust:test"])
+    );
+    assert_eq!(
+        doc_json["baseline"]["failure_signature"]["truncated"],
+        serde_json::json!(false)
+    );
+    let tests = doc_json["baseline"]["failure_signature"]["failed_tests"]
+        .as_array()
+        .ok_or("failed_tests array")?;
+    assert!(
+        tests
+            .iter()
+            .any(|t| t.as_str().is_some_and(|s| s.contains("legacy_broken"))),
+        "expected legacy_broken in {tests:?}"
+    );
+    assert!(
+        !doc_json["baseline"]["output"]
+            .as_str()
+            .unwrap_or("")
+            .contains("__SWARM_CHECK_REPORT_"),
+        "structured report sentinels must be stripped from output"
+    );
+
+    let chk = bin(
+        &[
+            "--hub-home",
+            home_s,
+            "check",
+            "--repo",
+            repo_s,
+            "--mode",
+            "full",
+        ],
+        &[("UNLISTED_SEAM10_VAR", "must-not-leak")],
+    )?;
+    assert!(
+        !chk.status.success(),
+        "dirty working tree fix must not pass check"
+    );
+    let stderr = String::from_utf8_lossy(&chk.stderr);
+    assert!(stderr.contains("legacy_broken"), "stderr={stderr}");
+    assert!(
+        !stderr.contains("__SWARM_CHECK_REPORT_"),
+        "structured report sentinels must be stripped from CLI check output: {stderr}"
+    );
+    Ok(())
+}

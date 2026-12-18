@@ -3,9 +3,7 @@
 
 use std::sync::Arc;
 
-use swarm_core::baseline::is_baseline_proceed_choice;
-use swarm_core::controls::{EnvironmentFaultChoice, ModelReassignment};
-use swarm_core::gates::DecisionKind;
+use swarm_core::controls::ModelReassignment;
 use swarm_core::ids::{DecisionCardId, RepoId, RunId, TicketId};
 use swarm_git::{ApplyOutcome, GcReport};
 use swarm_github::PullRequestInfo;
@@ -82,75 +80,28 @@ forward! {
     fn doctor(repo_id: Option<&RepoId>, baseline: bool) -> DoctorResponse;
 }
 
-/// Cards that only the human owner may approve or resolve past.
-const fn is_owner_only_card(kind: DecisionKind) -> bool {
-    matches!(
-        kind,
-        DecisionKind::GateOverride
-            | DecisionKind::CouncilEscalation
-            | DecisionKind::EnvironmentFault
-    )
-}
-
 impl HubMcpTarget {
-    /// [`Self::resolve_decision`] for an agent (`hub-mcp`): it may reject any card and
-    /// approve a budget pause, but never approve a gate override, a council escalation or an
-    /// environment fault, and never waive a check, override a family rule, or drop a judge.
+    /// [`Self::resolve_decision`] for an agent (`hub-mcp`): authority rules are enforced by
+    /// `AppService::resolve_decision_as_actor` (over HTTP via `X-Swarm-Actor: agent`).
     pub async fn resolve_decision_as_agent(
         &self,
         run_id: &RunId,
         card_id: &DecisionCardId,
         req: ResolveDecisionRequest,
     ) -> Result<OkResponse, AppError> {
-        if req
-            .reassign
-            .as_ref()
-            .is_some_and(|r| r.override_family_rule)
-        {
-            return Err(AppError::Conflict(
-                "overriding cross-family model rules is owner-only; the owner must approve it \
-                 in the Hub UI or local CLI, never through MCP"
-                    .to_owned(),
-            ));
-        }
-        if is_baseline_proceed_choice(req.choice.as_deref()) {
-            return Err(AppError::Conflict(
-                "proceeding past a red baseline is owner-only; the owner must approve it in \
-                 the Hub UI or local CLI, never through MCP"
-                    .to_owned(),
-            ));
-        }
-        if req.drop_judge.is_some()
-            || matches!(
-                EnvironmentFaultChoice::parse(
-                    req.choice.as_deref(),
-                    req.reassign.is_some(),
-                    req.drop_judge.is_some(),
-                ),
-                Ok(EnvironmentFaultChoice::Waive | EnvironmentFaultChoice::ProceedWithoutJudge)
-            )
-        {
-            return Err(AppError::Conflict(
-                "waiving a check or proceeding without a blind judge is owner-only; the owner \
-                 must approve it in the Hub UI or local CLI, never through MCP"
-                    .to_owned(),
-            ));
-        }
-        if req.approved {
-            let cards = self.list_decisions(Some(run_id)).await?.decisions;
-            let card = cards
-                .iter()
-                .find(|d| d.card.id == *card_id)
-                .ok_or_else(|| AppError::NotFound(format!("decision card '{card_id}'")))?;
-            if is_owner_only_card(card.card.kind) {
-                return Err(AppError::Conflict(format!(
-                    "decision card '{card_id}' is an owner gate decision: approve it as a human \
-                     in the Hub UI or with the local `swarm-runner decisions approve`, never \
-                     through MCP"
-                )));
+        match self {
+            Self::Http(client) => {
+                client
+                    .as_agent()
+                    .resolve_decision(run_id, card_id, req)
+                    .await
+            }
+            Self::Local(service) => {
+                service
+                    .resolve_decision_as_actor(run_id, card_id, req, "agent")
+                    .await
             }
         }
-        self.resolve_decision(run_id, card_id, req).await
     }
 
     /// [`Self::rerun_step`] for an agent (`hub-mcp`): authority and open-card rules are enforced

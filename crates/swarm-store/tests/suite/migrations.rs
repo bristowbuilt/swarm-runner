@@ -174,3 +174,80 @@ async fn newer_user_version_is_rejected_loudly() -> TestResult {
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn pre_r3_v10_run_db_opens_cleanly_and_fails_closed_on_legacy_overrides() -> TestResult {
+    use swarm_core::gates::evaluate_completion_gate;
+
+    let (_dir, path, store) = run_store().await?;
+    drop(store);
+    let conn = raw(&path)?;
+    // Craft pre-r3 v10 rows:
+    // - baseline_json with FailureSignature lacking `failed_stages` and `truncated`
+    // - held_json with RunFinalChecks lacking `force_kind`
+    // - approved GateOverride card using legacy `required_project_checks` gate id
+    // - DomainEvent::ModelReassigned in `events` table
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let tree = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    conn.execute(
+        "INSERT INTO run_meta (
+            singleton_id, run_id, repo_id, rigour, state, required_project_checks_json,
+            healthy_families_json, budget_json, usage_json, run_root_head, code_tree_oid,
+            current_spec_file_hashes_json, ticket_builders_json, held_json, step_reruns_json,
+            baseline_json
+        ) VALUES (
+            1, 'run-legacy', 'repo-1', 'fast', 'final_verification', '[\"visual\",\"verify\"]',
+            '[\"claude\",\"gemini\"]',
+            '{\"max_cost_usd\":null,\"max_turns_per_worker\":40,\"max_concurrent_agent_turns\":8,\"max_concurrent_build_jobs\":4}',
+            '{\"input_tokens\":0,\"output_tokens\":0,\"cache_read_tokens\":0,\"cost_usd\":null,\"duration_ms\":0}',
+            ?1, ?2, '{}', '{}',
+            '[{\"action\":\"run_final_checks\",\"head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"code_tree_oid\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"required_project_checks\":[\"visual\"]}]',
+            '{}',
+            '{\"status\":\"proceeded\",\"failures\":[{\"step\":\"proof-1\",\"signature\":{\"kind\":\"full_check\",\"failed_commands\":[\"rust\"],\"failed_tests\":[\"old_test\"],\"output_lines\":[]},\"summary\":\"rust failed\"}]}'
+        )",
+        [sha, tree],
+    )?;
+    conn.execute(
+        "INSERT INTO tickets (id, ord, title, goal, state, owned_paths, depends_on, acceptance_scenarios_json, head_sha, merged_sha, revision_count, updated_at)
+         VALUES ('t1', 0, 'T1', 'G1', 'merged', '[\"src/a.rs\"]', '[]', '[]', ?1, ?1, 0, 't0')",
+        [sha],
+    )?;
+    conn.execute(
+        "INSERT INTO proofs (ticket_id, kind, commit_sha, code_tree_oid, actor, passed, summary, created_at, status)
+         VALUES (NULL, 'full_check', ?1, ?2, 'hub', 1, 'ok', 't0', 'passed'),
+                ('t1', 'diff_signoff', ?1, ?2, 'review-t1', 1, 'ok', 't0', 'passed')",
+        [sha, tree],
+    )?;
+    conn.execute(
+        "INSERT INTO decision_cards (id, ord, run_id, kind, gate_id, code_tree_oid, title, body, options_json, status, resolution_choice, resolution_note, reruns_json)
+         VALUES ('dc-1', 0, 'run-legacy', 'gate_override', 'required_project_checks', ?1, 'legacy override', 'old note', '[\"Waive Gate & Resume\",\"Cancel Run\"]', 'approved', 'waive', 'old', '[]')",
+        [tree],
+    )?;
+    conn.execute(
+        "INSERT INTO events (kind, payload_json, created_at)
+         VALUES ('model_reassigned', '{\"event\":\"model_reassigned\",\"run_id\":\"run-legacy\",\"reassignment\":{\"target\":{\"kind\":\"role\",\"name\":\"builder\"},\"driver\":\"claude_cli\",\"provider\":\"anthropic\",\"model\":\"sonnet\",\"family\":\"claude\",\"actor\":\"owner\",\"created_at_utc\":\"t0\"}}', 't0')",
+        [],
+    )?;
+    drop(conn);
+
+    let reopened = RunStore::open(&path).await?;
+    assert_eq!(user_version(&path)?, 10);
+    let snap = reopened.load_snapshot().await?.ok_or("missing snapshot")?;
+    assert_eq!(snap.known_baseline_failures().len(), 1);
+    assert_eq!(
+        snap.known_baseline_failures()[0].signature.failed_stages,
+        Vec::<String>::new()
+    );
+    assert!(!snap.known_baseline_failures()[0].signature.truncated);
+    assert_eq!(snap.held.len(), 1);
+    assert_eq!(reopened.list_events(None).await?.len(), 1);
+
+    // Legacy blanket `required_project_checks` override does NOT silently waive individual
+    // `project_check:<id>` gates (fails closed).
+    let gate = evaluate_completion_gate(&snap.gate_input());
+    assert!(!gate.passed);
+    let codes: Vec<&str> = gate.blockers.iter().map(|b| b.code.as_str()).collect();
+    assert!(codes.contains(&"project_check:visual"), "{codes:?}");
+    assert!(codes.contains(&"project_check:verify"), "{codes:?}");
+    Ok(())
+}

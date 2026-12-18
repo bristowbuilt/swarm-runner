@@ -285,3 +285,134 @@ print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "re
     engine.shutdown().await;
     Ok(())
 }
+
+/// Seam 5: When `judge-1-1` submits via MCP and then crashes (rescued), while sibling
+/// `judge-1-2` crashes without submitting, the environment-fault card carries ONLY `judge-1-2`
+/// (never the rescued `judge-1-1`), and approving re-runs only `judge-1-2` and completes.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rescued_judge_submission_never_joins_sibling_fault_card() -> Res<()> {
+    let _ = swarm_sandbox::platform::login_shell_path();
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo)?;
+    git(&repo, &["init", "-q", "-b", "main"])?;
+    for (k, v) in [
+        ("user.name", "Owner"),
+        ("user.email", "owner@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(&repo, &["config", k, v])?;
+    }
+    write(&repo, ".swarm.toml", "[project]\njigs = [\"sh\"]\n")?;
+    write(&repo, ".swarm/jigs/sh/check", "#!/bin/sh\nexit 0\n")?;
+    write(&repo, "src/base.txt", "base\n")?;
+    commit_all(&repo, "initial")?;
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home)?;
+    let flag = tmp.path().join("fail_j2");
+    std::fs::write(&flag, "1")?;
+    let agent = tmp.path().join("mcp-sibling-agent.sh");
+    std::fs::write(
+        &agent,
+        format!(
+            r##"#!/bin/sh
+exec python3 -c '
+import json, os, pathlib, sys, urllib.request
+prompt = sys.stdin.read()
+cfg = json.load(open(os.environ["SWARM_MCP_CONFIG"]))
+env = cfg["mcpServers"]["swarm"]["env"]
+url, token = env["SWARM_MCP_URL"], env["SWARM_MCP_TOKEN"]
+flag = pathlib.Path({flag:?})
+def call(tool, arguments):
+    req = urllib.request.Request(
+        url,
+        data=json.dumps({{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":tool,"arguments":arguments}}}}).encode(),
+        headers={{"Authorization": f"Bearer {{token}}", "Content-Type": "application/json"}},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        assert resp.status == 200
+if "acting through the `plan_review` lens" in prompt:
+    reply = json.dumps({{"verdict":"approve"}})
+elif "# Kickoff" in prompt:
+    reply = json.dumps({{"tickets":[{{"id":"m1","title":"M1","goal":"g","owned_paths":["src/**"]}}]}})
+elif "acting through the `diff_review` lens" in prompt:
+    reply = json.dumps({{"approved":True,"summary":"ok","findings":[],"reviewed_files":["src/m1.txt"]}})
+elif "acting through the `blind_judge` lens" in prompt:
+    if "judge-1-1" in os.environ["SWARM_MCP_CONFIG"]:
+        call("submit_blind_findings", {{"findings": [], "reviewed_files": ["src/m1.txt"]}})
+        sys.stderr.write("crashed after MCP submit\n")
+        sys.exit(1)
+    if flag.exists():
+        print(json.dumps({{"type":"result","subtype":"error_during_execution","is_error":True,"result":"usage limit exceeded · resets 3pm"}}), flush=True)
+        sys.exit(0)
+    call("submit_blind_findings", {{"findings": [], "reviewed_files": ["src/m1.txt"]}})
+    reply = "done"
+else:
+    os.makedirs("src", exist_ok=True)
+    open("src/m1.txt", "w").write("built\n")
+    reply = json.dumps({{"summary": "built"}})
+print(json.dumps({{"type":"result","subtype":"success","is_error":False,"result":reply,"session_id":"mcp-s5"}}), flush=True)
+'
+"##
+        ),
+    )?;
+    let mut perms = std::fs::metadata(&agent)?.permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&agent, perms)?;
+    let a = agent.to_string_lossy();
+    let cfg = home.join("owner-config.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[sandbox]\nmode = \"off\"\n\n\
+             [models.default]\ndriver = \"claude_cli\"\nprovider = \"anthropic\"\nmodel = \"claude-sonnet\"\ncommand = [\"/bin/sh\", \"{a}\"]\n\n\
+             [models.roles.verifier]\ndriver = \"claude_cli\"\nprovider = \"other\"\nmodel = \"other-model\"\ncommand = [\"/bin/sh\", \"{a}\"]\n"
+        ),
+    )?;
+    let mut opts = engine_options(&home, &cfg);
+    opts.available_drivers = Some(vec![swarm_core::ports::DriverKind::ClaudeCli]);
+    let engine = EngineManager::open(
+        opts,
+        Arc::new(LiveDriverExecutor::default()) as Arc<dyn DriverExecutor>,
+        ProjectCheckRegistry::new(),
+    )
+    .await?;
+    let repo_entry = engine.register_repo(&repo, None).await?;
+    let run = engine
+        .launch_run(spec(&repo_entry.id, "seam5", "g", Rigour::Standard, None))
+        .await?;
+    assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
+    let snap = engine.snapshot(&run).await?;
+    let card = snap.pending_card().ok_or("missing sibling fault card")?;
+    assert_eq!(
+        card.reruns.len(),
+        1,
+        "rescued judge-1-1 must NOT be on the card: {:?}",
+        card.reruns
+    );
+    assert!(
+        matches!(
+            &card.reruns[0].action,
+            swarm_core::scheduler::SchedulerAction::StartBlindCouncil { judges, .. }
+                if judges.len() == 1 && judges[0].0.as_str() == "judge-1-2"
+        ),
+        "only faulted judge-1-2 should rerun: {:?}",
+        card.reruns
+    );
+    std::fs::remove_file(&flag)?;
+    engine
+        .resolve_decision(
+            &run,
+            &card.id,
+            swarm_engine::DecisionResolution {
+                approved: true,
+                ..swarm_engine::DecisionResolution::default()
+            },
+        )
+        .await?;
+    assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Completed);
+    engine.shutdown().await;
+    Ok(())
+}

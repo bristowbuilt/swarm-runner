@@ -82,6 +82,11 @@ impl RunCtx {
         let model = record.map_or_else(String::new, |r| {
             format!("{}/{}", r.record.provider, r.record.model)
         });
+        let step = if step.trim().is_empty() {
+            format!("turn-timeout-{}-{}", spec.member, short_uuid(8))
+        } else {
+            step
+        };
         self.send_turn_failed(spec, model, step, TurnStatus::TimedOut, reason.to_owned());
         Ok(())
     }

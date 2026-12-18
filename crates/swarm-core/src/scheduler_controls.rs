@@ -55,19 +55,28 @@ impl CouncilRound {
         }
     }
 
+    /// Whether a judge slot may be reset for re-run: allowed while `Judging`, `Auditing`, or
+    /// `Escalated` due to `IncompleteCoverage` (never while `Fixing`, `Passed`, or escalated
+    /// with surviving confirmed P0/P1 findings).
+    pub(crate) fn can_reset_judge(&self) -> bool {
+        matches!(
+            self.status,
+            CouncilStatus::Judging | CouncilStatus::Auditing
+        ) || (self.status == CouncilStatus::Escalated
+            && matches!(self.evaluate(), CouncilOutcome::IncompleteCoverage { .. }))
+    }
+
     /// Clears `judge`'s previous verdict and findings so its re-run replaces only its own
     /// verdict while every other judge's verdict and findings stay intact.
     pub fn reset_judge(&mut self, judge: &MemberName) -> Result<ModelFamily, CoreError> {
-        if !matches!(
-            self.status,
-            CouncilStatus::Judging | CouncilStatus::Auditing
-        ) {
+        if !self.can_reset_judge() {
             return Err(CoreError::InvalidTransition {
                 from: format!("{:?}", self.status),
                 event: "reset_judge".to_owned(),
                 reason: format!(
                     "cannot re-run judge '{judge}' while council round '{}' is in {:?}; \
-                     judges can only be re-run while Judging or Auditing",
+                     judges can only be re-run while Judging, Auditing, or escalated for \
+                     incomplete coverage",
                     self.id, self.status
                 ),
             });
@@ -361,7 +370,7 @@ fn waive_faulted_checks(
     let mut gates: Vec<String> = Vec::new();
     let mut remaining: Vec<StepRerun> = Vec::new();
     for item in reruns {
-        if let Some(gate) = waivable_gate_for_step(snapshot, &item.step) {
+        if let Some(gate) = waivable_gate_for_step(snapshot, item) {
             if !gates.iter().any(|g| g == &gate) {
                 gates.push(gate);
             }
@@ -468,7 +477,14 @@ pub(crate) fn proceed_without_judge(
         .cloned()
         .collect();
     let mut actions = prepare_many_reruns(snapshot, &remaining, false)?;
-    if let Some(outcome) = last_outcome {
+    // Re-evaluate after preparing any remaining judge reruns so resetting a sibling judge
+    // produces `WaitingForJudges` instead of re-opening a stale `IncompleteCoverage` card.
+    let outcome = if actions.is_empty() {
+        last_outcome
+    } else {
+        snapshot.council.as_ref().map(CouncilRound::evaluate)
+    };
+    if let Some(outcome) = outcome {
         actions.extend(apply_council_outcome(snapshot, prev_status, outcome)?);
     }
     Ok(actions)

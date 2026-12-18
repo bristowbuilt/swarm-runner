@@ -306,3 +306,141 @@ async fn coverage_meets_proceed_without_judge_and_reassign_rerun() -> Res<()> {
     hb.engine.shutdown().await;
     Ok(())
 }
+
+/// Seam 2 + 7: Incomplete-coverage `CouncilEscalation` card resolved via `Reassign & Re-run`
+/// updates `expected_judges`, passes A's re-run guard in `Escalated`, re-runs only the
+/// incomplete judge on its new model/family, and completes cleanly without waiving the council.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn incomplete_coverage_card_reassign_updates_expected_judges_and_completes() -> Res<()> {
+    use swarm_checks::ProjectCheckRegistry;
+    use swarm_drivers::MockDriverExecutor;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cl = Arc::clone(&calls);
+    let h = Harness::with_handler(
+        true,
+        ProjectCheckRegistry::new(),
+        move |req| {
+            if req.role == RoleId::Coordinator {
+                return Ok(MockDriverExecutor::completed(
+                    "s-coord",
+                    r#"{"tickets":[{"id":"t1","title":"T1","goal":"g","owned_paths":["src/**"]}]}"#,
+                    UsageMetrics::default(),
+                ));
+            }
+            if req.role == RoleId::Builder {
+                let root = std::path::Path::new(&req.workspace_path);
+                let _ = std::fs::create_dir_all(root.join("src"));
+                let _ = std::fs::write(root.join("src/a.rs"), "pub fn a() {}\n");
+                let _ = std::fs::write(root.join("src/b.rs"), "pub fn b() {}\n");
+                return Ok(MockDriverExecutor::completed(
+                    "s-build",
+                    r#"{"summary":"wrote a and b"}"#,
+                    UsageMetrics::default(),
+                ));
+            }
+            if req.lens == Some(VerifierLens::PlanReview) {
+                return Ok(MockDriverExecutor::completed(
+                    "s-planrev",
+                    r#"{"verdict":"approve"}"#,
+                    UsageMetrics::default(),
+                ));
+            }
+            if req.lens == Some(VerifierLens::DiffReview) {
+                return Ok(MockDriverExecutor::completed(
+                    "s-rev",
+                    r#"{"approved":true,"summary":"ok","findings":[],"reviewed_files":["src/a.rs","src/b.rs"]}"#,
+                    UsageMetrics::default(),
+                ));
+            }
+            if req.lens == Some(VerifierLens::BlindJudge) && req.member.as_str() == "judge-1-2" {
+                let n = calls_cl.fetch_add(1, Ordering::SeqCst);
+                if n < 3 {
+                    return Ok(MockDriverExecutor::completed(
+                        "s-j2-inc",
+                        r#"{"findings":[],"reviewed_files":["src/a.rs"]}"#,
+                        UsageMetrics::default(),
+                    ));
+                }
+                assert_eq!(req.model, "gpt-5.4");
+                return Ok(MockDriverExecutor::completed(
+                    "s-j2-ok",
+                    r#"{"findings":[],"reviewed_files":["src/a.rs","src/b.rs"]}"#,
+                    UsageMetrics::default(),
+                ));
+            }
+            Ok(MockDriverExecutor::completed(
+                "s-j1",
+                r#"{"findings":[],"reviewed_files":["src/a.rs","src/b.rs"]}"#,
+                UsageMetrics::default(),
+            ))
+        },
+        |opts| {
+            opts.available_drivers = Some(vec![
+                DriverKind::ClaudeCli,
+                DriverKind::Acp,
+                DriverKind::PiRpc,
+            ]);
+        },
+    )
+    .await?;
+
+    let run = h
+        .engine
+        .launch_run(spec(
+            &h.repo_entry.id,
+            "inc-reassign",
+            "write a and b",
+            Rigour::Standard,
+            None,
+        ))
+        .await?;
+    assert_eq!(h.engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
+    let snap = h.engine.snapshot(&run).await?;
+    let card = snap
+        .pending_card()
+        .ok_or("missing council escalation card")?;
+    assert_eq!(card.kind, DecisionKind::CouncilEscalation);
+    assert_eq!(card.reruns.len(), 1);
+
+    // Owner chooses Reassign & Re-run to a distinct family (OpenAI gpt-5.4) without waiving council.
+    h.engine
+        .resolve_decision(
+            &run,
+            &card.id,
+            DecisionResolution {
+                approved: true,
+                choice: Some("Reassign & Re-run".to_owned()),
+                reassign: Some(ModelReassignmentInput {
+                    target: None,
+                    driver: Some(DriverKind::PiRpc),
+                    provider: "openai".to_owned(),
+                    model: "gpt-5.4".to_owned(),
+                    override_family_rule: false,
+                    reason: Some("switch incomplete judge".to_owned()),
+                }),
+                ..DecisionResolution::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        h.engine.wait_for_run(&run, WAIT).await?,
+        RunState::Completed
+    );
+    let done = h.engine.snapshot(&run).await?;
+    let round = done.council.as_ref().ok_or("missing council")?;
+    assert!(
+        round
+            .expected_judges
+            .iter()
+            .any(|(m, f)| m.as_str() == "judge-1-2" && *f == swarm_core::types::ModelFamily::OpenAi),
+        "expected_judges must reflect reassigned OpenAi family: {:?}",
+        round.expected_judges
+    );
+    assert!(
+        done.waived_checks().is_empty(),
+        "council must not be waived"
+    );
+    h.engine.shutdown().await;
+    Ok(())
+}

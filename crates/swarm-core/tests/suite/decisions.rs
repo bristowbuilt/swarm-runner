@@ -167,18 +167,21 @@ fn populated_snapshot_and_events_round_trip_through_json() -> R {
             reassignment: None,
             drop_judge: None,
         },
-        SchedulerEvent::FinalCheckCompleted {
-            kind: ProofKind::ProjectCheck("bench".to_owned()),
-            commit_sha: sha('a')?,
-            new_run_root_head: Some(sha('c')?),
-            code_tree_oid: crate::support::tree('b')?,
-            actor: member("broker")?,
-            status: CheckStatus::EnvironmentFailure,
-            summary: "no gpu".to_owned(),
-            output: None,
-            duration_ms: 0,
-            env_keys: Vec::new(),
-            timestamp_utc: crate::support::TS.to_owned(),
+        SchedulerEvent::FinalChecksCompleted {
+            results: vec![swarm_core::scheduler::FinalCheckOutcome {
+                kind: ProofKind::ProjectCheck("bench".to_owned()),
+                commit_sha: sha('a')?,
+                new_run_root_head: Some(sha('c')?),
+                code_tree_oid: crate::support::tree('b')?,
+                actor: member("broker")?,
+                status: CheckStatus::EnvironmentFailure,
+                summary: "no gpu".to_owned(),
+                output: None,
+                duration_ms: 0,
+                env_keys: Vec::new(),
+                failure_signature: None,
+                timestamp_utc: crate::support::TS.to_owned(),
+            }],
         },
     ];
     let json = serde_json::to_string(&events)?;

@@ -132,8 +132,10 @@ export interface ReviewCoverage {
 export interface FailureSignature {
   kind: ProofKind;
   failed_commands: string[];
+  failed_stages?: string[];
   failed_tests: string[];
   output_lines: string[];
+  truncated?: boolean;
 }
 
 export interface BaselineFailure {
@@ -253,7 +255,7 @@ export interface DecisionCard {
   status: DecisionStatus;
   resolution_choice: string | null;
   resolution_note: string | null;
-  // Environment-fault cards: each failed step (`proof-N` / `turn-N`) approving re-runs.
+  // Environment-fault and incomplete-coverage council cards: steps approving re-runs.
   reruns?: { step: string; action: unknown }[];
 }
 

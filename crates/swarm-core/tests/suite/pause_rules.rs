@@ -330,3 +330,62 @@ fn owner_pause_survives_an_environment_fault_until_the_owner_resumes() -> R {
     );
     Ok(())
 }
+
+#[test]
+fn halt_card_survives_moot_pruning_and_preserves_owner_pause() -> R {
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
+    launch(
+        &mut snap,
+        vec![
+            ticket("t1", &["src/a.rs"], &[])?,
+            ticket("t2", &["src/b.rs"], &[])?,
+        ],
+    )?;
+    adv(&mut snap, SchedulerEvent::OwnerPaused)?;
+    assert_eq!(snap.pause_reason, Some(PauseReason::OwnerRequested));
+
+    // Halt arrives while owner-paused: opens a halt card (empty reruns) and preserves OwnerRequested.
+    let halt_card = opened_card(&adv(
+        &mut snap,
+        SchedulerEvent::RunHalted {
+            reason: "unexpected worker crash".to_owned(),
+        },
+    )?)?;
+    assert_eq!(snap.pause_reason, Some(PauseReason::OwnerRequested));
+    assert!(
+        snap.decisions
+            .iter()
+            .any(|c| c.id == halt_card && c.reruns.is_empty())
+    );
+
+    // Cancelling a ticket must NEVER auto-resolve the halt card just because its reruns are empty.
+    adv(
+        &mut snap,
+        SchedulerEvent::TicketCancelled {
+            ticket_id: tid("t1")?,
+        },
+    )?;
+    assert_eq!(snap.pending_card().map(|c| &c.id), Some(&halt_card));
+
+    // Approving the halt card keeps OwnerRequested active until OwnerResumed.
+    let after_approve = adv(
+        &mut snap,
+        SchedulerEvent::DecisionResolved {
+            card_id: halt_card,
+            status: DecisionStatus::Approved,
+            choice: Some("Approve & Resume".to_owned()),
+            note: None,
+            new_max_cost_usd: None,
+            new_max_turns_per_worker: None,
+            reassignment: None,
+            drop_judge: None,
+        },
+    )?;
+    assert_eq!(after_approve, Vec::new());
+    assert_eq!(snap.state, RunState::Paused);
+    assert_eq!(snap.pause_reason, Some(PauseReason::OwnerRequested));
+    let resumed = adv(&mut snap, SchedulerEvent::OwnerResumed)?;
+    assert_eq!(snap.state, RunState::Running);
+    assert_eq!(resumed, vec![SchedulerAction::ResumeRun]);
+    Ok(())
+}

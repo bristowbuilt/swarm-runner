@@ -5,8 +5,8 @@ use crate::controls::{ModelReassignment, ModelTarget};
 use crate::error::CoreError;
 use crate::gates::{DecisionKind, DecisionStatus};
 use crate::ids::{MemberName, TicketId};
-use crate::scheduler_pause::environment_fault_options;
 use crate::scheduler_messages::SchedulerAction;
+use crate::scheduler_pause::environment_fault_options;
 use crate::scheduler_rerun_guard::{action_ticket_id, is_judge_inflight};
 use crate::scheduler_types::{PauseReason, RunSnapshot, RunState};
 use crate::spec::SpecState;
@@ -72,7 +72,7 @@ pub(crate) fn prune_moot_card_reruns(snapshot: &mut RunSnapshot, tickets: &[Tick
         if card.reruns.len() == before {
             continue;
         }
-        if card.reruns.is_empty() {
+        if card.reruns.is_empty() && !card.body.contains("\n\nAlso halted:") {
             card.status = DecisionStatus::Approved;
             card.resolution_choice = Some("superseded".to_owned());
             card.resolution_note = Some(

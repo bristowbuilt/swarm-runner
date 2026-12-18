@@ -1,8 +1,9 @@
 //! Pure scheduler guards for step re-runs: in-flight conflict checks, council-finding
 //! authority, and cleanup of superseded held actions.
 
-use crate::council::AuditVerdict;
+use crate::council::{AuditVerdict, CouncilStatus};
 use crate::error::CoreError;
+use crate::gates::ProofKind;
 use crate::ids::{MemberName, TicketId};
 use crate::scheduler_messages::SchedulerAction;
 use crate::scheduler_types::{CoordinatorException, RunSnapshot, RunState};
@@ -119,15 +120,15 @@ pub(crate) fn inflight_conflict(
                 ));
             }
         }
-        SchedulerAction::RunFinalChecks { .. } => {
-            if let Some(running) = inflight.iter().find(|a| {
-                matches!(
-                    a,
-                    SchedulerAction::RunFinalChecks { .. }
-                        | SchedulerAction::StartBlindCouncil { .. }
-                        | SchedulerAction::StartTraceAudit { .. }
-                        | SchedulerAction::StartCouncilFixRound { .. }
-                )
+        SchedulerAction::RunFinalChecks { force_kind, .. } => {
+            if let Some(running) = inflight.iter().find(|a| match a {
+                SchedulerAction::RunFinalChecks {
+                    force_kind: other, ..
+                } => final_checks_overlap(force_kind.as_ref(), other.as_ref()),
+                SchedulerAction::StartBlindCouncil { .. }
+                | SchedulerAction::StartTraceAudit { .. }
+                | SchedulerAction::StartCouncilFixRound { .. } => true,
+                _ => false,
             }) {
                 return Some(format!(
                     "cannot re-run final check '{step_id}' while {} is in flight; wait for active \
@@ -253,6 +254,12 @@ pub(crate) fn check_rerun_authority(
             round_id, judges, ..
         } => {
             if let Some(round) = snapshot.council.as_ref().filter(|r| &r.id == round_id) {
+                if round.status == CouncilStatus::Escalated {
+                    return Err(refuse(format!(
+                        "re-running judge step '{step_id}' on escalated council round '{round_id}' \
+                         is owner-only"
+                    )));
+                }
                 for (judge, _) in judges {
                     if round.findings.iter().any(|f| &f.judge_member == judge) {
                         return Err(refuse(format!(
@@ -315,15 +322,15 @@ pub(crate) fn clear_superseded_held(held: &mut Vec<SchedulerAction>, action: &Sc
             let tid = work_ticket_id(a);
             held.retain(|other| work_ticket_id(other) != tid);
         }
-        SchedulerAction::RunFinalChecks { .. } => {
-            held.retain(|a| {
-                !matches!(
-                    a,
-                    SchedulerAction::RunFinalChecks { .. }
-                        | SchedulerAction::StartBlindCouncil { .. }
-                        | SchedulerAction::StartTraceAudit { .. }
-                        | SchedulerAction::StartCouncilFixRound { .. }
-                )
+        SchedulerAction::RunFinalChecks { force_kind, .. } => {
+            held.retain(|a| !match a {
+                SchedulerAction::RunFinalChecks {
+                    force_kind: other, ..
+                } => final_checks_overlap(force_kind.as_ref(), other.as_ref()),
+                SchedulerAction::StartBlindCouncil { .. }
+                | SchedulerAction::StartTraceAudit { .. }
+                | SchedulerAction::StartCouncilFixRound { .. } => true,
+                _ => false,
             });
         }
         SchedulerAction::StartBlindCouncil {
@@ -359,5 +366,15 @@ pub(crate) fn clear_superseded_held(held: &mut Vec<SchedulerAction>, action: &Sc
             });
         }
         _ => {}
+    }
+}
+
+/// Whether two `RunFinalChecks` actions cover overlapping check kinds: two distinct scoped
+/// `force_kind: Some(k)` re-runs are independent steps, whereas an unscoped pass (`None`)
+/// overlaps every final check.
+fn final_checks_overlap(a: Option<&ProofKind>, b: Option<&ProofKind>) -> bool {
+    match (a, b) {
+        (Some(ka), Some(kb)) => ka == kb,
+        _ => true,
     }
 }

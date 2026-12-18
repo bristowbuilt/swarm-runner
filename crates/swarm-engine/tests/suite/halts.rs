@@ -168,3 +168,114 @@ async fn deleted_spec_escalates_pauses_and_a_dead_run_still_cancels() -> Res<()>
     engine.shutdown().await;
     Ok(())
 }
+
+/// A halt arriving while the owner has paused the run opens a halt card without losing
+/// `PauseReason::OwnerRequested`; approving the halt card keeps the run owner-paused across
+/// a Hub restart, and only explicit `resume_run` re-drives pending work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn halt_during_owner_pause_preserves_owner_pause_and_resumes_after_restart() -> Res<()> {
+    let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let coord_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (e_cl, r_cl, c_cl) = (
+        Arc::clone(&entered),
+        Arc::clone(&release),
+        Arc::clone(&coord_attempts),
+    );
+    let script = Script::default();
+    let h = Harness::with_handler(
+        true,
+        ProjectCheckRegistry::new(),
+        move |req| {
+            // Hold the 2nd (final) kickoff attempt so releasing it after OwnerPaused triggers
+            // the runtime halt (`Msg::Failed`) directly while `PauseReason::OwnerRequested` is active.
+            if req.role == RoleId::Coordinator
+                && c_cl.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+            {
+                e_cl.store(true, std::sync::atomic::Ordering::SeqCst);
+                while !r_cl.load(std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+            crate::common::respond(req, &script)
+        },
+        |_| {},
+    )
+    .await?;
+    let run = h
+        .engine
+        .launch_run(spec(
+            &h.repo_entry.id,
+            "halt-owner-pause",
+            "kickoff: refuse\ntickets: h1",
+            Rigour::Fast,
+            None,
+        ))
+        .await?;
+    let deadline = std::time::Instant::now() + WAIT;
+    while !entered.load(std::sync::atomic::Ordering::SeqCst) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "coordinator never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // Owner explicitly pauses the run while kickoff is in flight.
+    h.engine.pause_run(&run).await?;
+    assert_eq!(
+        h.engine.snapshot(&run).await?.pause_reason,
+        Some(PauseReason::OwnerRequested)
+    );
+    // Let the in-flight kickoff turn fail and trigger a runtime halt during the owner pause.
+    release.store(true, std::sync::atomic::Ordering::SeqCst);
+    let snap = h.wait_until(&run, |s| s.pending_card().is_some()).await?;
+    let halt_card = snap.pending_card().ok_or("missing halt card")?.clone();
+    assert_eq!(halt_card.kind, DecisionKind::EnvironmentFault);
+    assert_eq!(halt_card.reruns, Vec::new());
+    assert_eq!(
+        snap.pause_reason,
+        Some(PauseReason::OwnerRequested),
+        "halt during owner pause must preserve OwnerRequested"
+    );
+
+    // Approving the halt card keeps the run owner-paused (does not start re-driving yet).
+    h.engine
+        .resolve_decision(
+            &run,
+            &halt_card.id,
+            DecisionResolution {
+                approved: true,
+                choice: Some("Approve & Resume".to_owned()),
+                ..DecisionResolution::default()
+            },
+        )
+        .await?;
+    let after = h.engine.snapshot(&run).await?;
+    assert_eq!(after.state, RunState::Paused);
+    assert_eq!(after.pause_reason, Some(PauseReason::OwnerRequested));
+    assert!(after.pending_card().is_none());
+
+    // Restart Hub: run stays owner-paused until owner explicitly resumes, then re-drives.
+    h.engine.shutdown().await;
+    let config = h.home.join("owner-config.toml");
+    let reopened = open_engine(&h.home, &config, Arc::clone(&h.mock)).await?;
+    assert_eq!(
+        reopened.snapshot(&run).await?.pause_reason,
+        Some(PauseReason::OwnerRequested)
+    );
+    reopened.resume_run(&run).await?;
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        if reopened.snapshot(&run).await?.pending_card().is_some() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "did not re-drive after resume"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    reopened.cancel_run(&run).await?;
+    reopened.shutdown().await;
+    Ok(())
+}

@@ -431,8 +431,7 @@ impl RunLoop {
         };
         self.ctx.emit(event).await;
         let snap = self.ctx.snap();
-        if (is_active(snap.state)
-            || snap.pause_reason == Some(swarm_core::scheduler::PauseReason::EnvironmentFault))
+        if !snap.state.is_terminal()
             && let Err(err) = self
                 .apply(SchedulerEvent::RunHalted { reason: message })
                 .await

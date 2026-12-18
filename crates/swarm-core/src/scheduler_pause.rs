@@ -4,7 +4,9 @@
 
 use std::fmt::Write as _;
 
-use crate::baseline::{BASELINE_PROCEED_CHOICE, BASELINE_RED_GATE_ID, BASELINE_RERUN_CHOICE};
+use crate::baseline::{
+    BASELINE_PROCEED_CHOICE, BASELINE_RED_GATE_ID, BASELINE_RERUN_CHOICE, FailureSignature,
+};
 use crate::controls::EnvironmentFaultChoice;
 use crate::error::CoreError;
 use crate::gates::{DecisionCard, DecisionKind, DecisionStatus, ProofKind, gate_for};
@@ -137,6 +139,27 @@ pub(crate) fn format_declared_env_note(env_keys: &[String]) -> String {
     }
 }
 
+fn format_baseline_signature_note(sig: &FailureSignature) -> String {
+    let mut parts = Vec::new();
+    if !sig.failed_stages.is_empty() {
+        parts.push(format!("stages: {}", sig.failed_stages.join(", ")));
+    }
+    if !sig.failed_tests.is_empty() {
+        parts.push(format!("failing tests: {}", sig.failed_tests.join(", ")));
+    }
+    if !sig.failed_commands.is_empty() {
+        parts.push(format!("commands: {}", sig.failed_commands.join(", ")));
+    }
+    if sig.truncated {
+        parts.push("output truncated (will fail closed as new on final check)".to_owned());
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!("\n\nRecorded baseline fingerprint: {}.", parts.join("; "))
+    }
+}
+
 /// The untouched base commit failed its full check before any agent turn ran (either a
 /// script exited non-zero because a host tool or declared env var is missing, or the repo is
 /// already red on base). Opens one owner card quoting the real output and declared env keys.
@@ -145,17 +168,19 @@ pub(crate) fn open_baseline_red_card(
     step: &str,
     summary: &str,
     output: Option<&str>,
+    signature: &FailureSignature,
     env_keys: &[String],
     rerun: SchedulerAction,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     let title = format!("Baseline check `full_check` failed on the untouched base commit ({step})");
     let detail = check_failure_detail(summary, output);
     let env_note = format_declared_env_note(env_keys);
+    let sig_note = format_baseline_signature_note(signature);
     let body = format!(
         "The repository's full check failed on the untouched base commit before any agent turn \
          (step {step}). This is not a fault of any change: either a required host tool or \
          environment variable is missing, or the base commit is already red.\n\n\
-         {env_note}\n\n\
+         {env_note}{sig_note}\n\n\
          Fix the cause and approve (`{BASELINE_RERUN_CHOICE}`) to re-run the baseline, approve \
          with choice `{BASELINE_PROCEED_CHOICE}` only if the base commit itself is genuinely red \
          and you want to record these failures as known, or reject to cancel. The full record: \
@@ -220,7 +245,8 @@ fn environment_fault(
     detail: &str,
     action: SchedulerAction,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    snapshot.record_step_rerun(step.to_owned(), action.clone());
+    // `card.reruns` owns the faulted step's re-run action (avoid duplicating it in `step_reruns`).
+    snapshot.step_reruns.remove(step);
     let rerun = StepRerun {
         step: step.to_owned(),
         action,
@@ -230,11 +256,13 @@ fn environment_fault(
             && c.kind == DecisionKind::EnvironmentFault
             && c.gate_id.as_deref() != Some(BASELINE_RED_GATE_ID)
     }) {
-        if !snapshot.decisions[idx]
+        if let Some(existing) = snapshot.decisions[idx]
             .reruns
-            .iter()
-            .any(|r| r.step == rerun.step || r.action == rerun.action)
+            .iter_mut()
+            .find(|r| r.step == rerun.step || r.action == rerun.action)
         {
+            *existing = rerun;
+        } else {
             snapshot.decisions[idx].reruns.push(rerun);
         }
         let reruns = snapshot.decisions[idx].reruns.clone();
@@ -259,9 +287,15 @@ fn environment_fault(
         title,
         body,
     )?;
-    let options = environment_fault_options(snapshot, std::slice::from_ref(&rerun));
     if let Some(card) = snapshot.decisions.last_mut() {
         card.reruns.push(rerun);
+    }
+    let options = snapshot
+        .decisions
+        .last()
+        .map(|card| environment_fault_options(snapshot, &card.reruns))
+        .unwrap_or_default();
+    if let Some(card) = snapshot.decisions.last_mut() {
         card.options = options;
     }
     Ok(actions)
@@ -280,7 +314,7 @@ pub(crate) fn environment_fault_options(
     let mut opts = vec![primary.to_owned()];
     let has_waivable_check = reruns
         .iter()
-        .any(|r| waivable_gate_for_step(snapshot, &r.step).is_some());
+        .any(|r| waivable_gate_for_step(snapshot, r).is_some());
     let has_turn = reruns.iter().any(|r| r.step.starts_with("turn-"));
     let mut faulted_judges: Vec<&MemberName> = Vec::new();
     for r in reruns {

@@ -116,7 +116,7 @@ pub(crate) fn handle_baseline_checked(
     });
     let failure = BaselineFailure {
         step: step.clone(),
-        signature,
+        signature: signature.clone(),
         summary: payload.summary.clone(),
         output_excerpt: payload.output.clone(),
     };
@@ -126,6 +126,7 @@ pub(crate) fn handle_baseline_checked(
         &step,
         &payload.summary,
         payload.output.as_deref(),
+        &signature,
         &env_keys,
         rerun,
     )

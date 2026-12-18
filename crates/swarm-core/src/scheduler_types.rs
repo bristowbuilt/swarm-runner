@@ -9,9 +9,14 @@ use crate::error::CoreError;
 use crate::gates::{DecisionCard, DecisionKind, DecisionStatus, GateInput, ProofRecord};
 use crate::ids::{CommitSha, DecisionCardId, MemberName, RepoId, RunId, TicketId, TreeOid};
 use crate::scheduler_messages::SchedulerAction;
+use crate::scheduler_rerun_guard::action_ticket_id;
 use crate::spec::SpecRecord;
-use crate::ticket::Ticket;
+use crate::ticket::{Ticket, TicketState};
 use crate::types::{BudgetConfig, ModelFamily, Rigour, RoleId, SandboxMode, UsageMetrics};
+
+/// Hard cap on live entries kept in `RunSnapshot::step_reruns` (pruned to currently
+/// re-runnable stage/ticket/tree/council steps first, then bounded by newest step id).
+const MAX_STEP_RERUNS: usize = 64;
 
 /// Top-level lifecycle state of a run driven by `WorkflowScheduler`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -133,9 +138,10 @@ pub struct RunSnapshot {
     /// what it leads to waits here (durably) until the pause lifts.
     #[serde(default)]
     pub held: Vec<SchedulerAction>,
-    /// Re-run action recorded for every executed step (`proof-N` / `turn-N`), shared by
-    /// environment-fault cards and `AppCommand::RerunStep`.
-    #[serde(default)]
+    /// Bounded map of currently re-runnable step actions (`proof-N` / `turn-N`) for explicit
+    /// `AppCommand::RerunStep` (faulted steps live on their `DecisionCard::reruns`). Cleared
+    /// on read-side `RunSnapshotResponse` so HTTP/MCP snapshots never ship internal rerun data.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub step_reruns: BTreeMap<String, SchedulerAction>,
     /// Runtime model reassignments applied to roles or named members, in chronological order.
     #[serde(default)]
@@ -301,12 +307,42 @@ impl RunSnapshot {
 
     pub(crate) fn record_step_rerun(&mut self, step: String, action: SchedulerAction) {
         self.step_reruns.insert(step, action);
+        self.prune_step_reruns();
     }
 
     pub(crate) fn record_latest_proof_rerun(&mut self, action: SchedulerAction) {
         if !self.proofs.is_empty() {
             let step = format!("proof-{}", self.proofs.len());
             self.step_reruns.insert(step, action);
+            self.prune_step_reruns();
+        }
+    }
+
+    /// Drops `step_reruns` entries that can no longer be re-run in the current stage (e.g.
+    /// kickoff drafts once past `Planning`, merged/cancelled tickets, stale trees, old council
+    /// rounds, terminal runs) and enforces `MAX_STEP_RERUNS`.
+    pub(crate) fn prune_step_reruns(&mut self) {
+        if self.state.is_terminal() {
+            self.step_reruns.clear();
+            return;
+        }
+        let stage = self.stage();
+        let active_tickets = &self.tickets;
+        let current_tree = self.code_tree_oid.as_ref();
+        let active_round = self.council.as_ref().map(|r| r.id.as_str());
+        self.step_reruns.retain(|_, action| {
+            step_rerun_relevant(stage, active_tickets, current_tree, active_round, action)
+        });
+        while self.step_reruns.len() > MAX_STEP_RERUNS {
+            let Some(oldest) = self
+                .step_reruns
+                .keys()
+                .min_by_key(|k| step_sort_key(k))
+                .cloned()
+            else {
+                break;
+            };
+            self.step_reruns.remove(&oldest);
         }
     }
 
@@ -364,4 +400,67 @@ impl RunSnapshot {
         }
         out
     }
+}
+
+fn step_rerun_relevant(
+    stage: RunState,
+    tickets: &[Ticket],
+    current_tree: Option<&TreeOid>,
+    active_round: Option<&str>,
+    action: &SchedulerAction,
+) -> bool {
+    match action {
+        SchedulerAction::RunBaselineCheck { code_tree_oid, .. } => {
+            stage == RunState::Planning && current_tree == Some(code_tree_oid)
+        }
+        SchedulerAction::WakeCoordinatorKickoff { .. } => stage == RunState::Planning,
+        SchedulerAction::WakeCoordinatorException(CoordinatorException::FinalCheckFailed {
+            check_id,
+            ..
+        }) => {
+            let expected = if check_id.starts_with("fast_check:") {
+                RunState::Running
+            } else if check_id == "council_fix" {
+                RunState::BlindCouncil
+            } else {
+                RunState::FinalVerification
+            };
+            stage == expected
+        }
+        a if action_ticket_id(a).is_some() => {
+            stage == RunState::Running
+                && action_ticket_id(a).is_some_and(|tid| {
+                    tickets.iter().any(|t| {
+                        &t.id == tid
+                            && !matches!(t.state, TicketState::Merged | TicketState::Cancelled)
+                    })
+                })
+        }
+        SchedulerAction::RunFinalChecks { code_tree_oid, .. } => {
+            matches!(stage, RunState::FinalVerification | RunState::BlindCouncil)
+                && current_tree == Some(code_tree_oid)
+        }
+        SchedulerAction::StartBlindCouncil {
+            round_id,
+            code_tree_oid,
+            ..
+        } => {
+            stage == RunState::BlindCouncil
+                && active_round == Some(round_id.as_str())
+                && current_tree == Some(code_tree_oid)
+        }
+        SchedulerAction::StartTraceAudit { round_id, .. }
+        | SchedulerAction::StartCouncilFixRound { round_id, .. } => {
+            stage == RunState::BlindCouncil && active_round == Some(round_id.as_str())
+        }
+        _ => false,
+    }
+}
+
+fn step_sort_key(step: &str) -> (u64, &str) {
+    let seq = step
+        .rsplit_once('-')
+        .and_then(|(_, n)| n.parse::<u64>().ok())
+        .unwrap_or(0);
+    (seq, step)
 }

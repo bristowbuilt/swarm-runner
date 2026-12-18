@@ -325,18 +325,21 @@ pub(crate) fn final_check(
     };
     Ok(adv(
         snap,
-        SchedulerEvent::FinalCheckCompleted {
-            kind,
-            commit_sha: head,
-            new_run_root_head: None,
-            code_tree_oid: code_tree,
-            actor: member("broker")?,
-            status,
-            summary: "final check".to_owned(),
-            output: None,
-            duration_ms: 0,
-            env_keys: Vec::new(),
-            timestamp_utc: TS.to_owned(),
+        SchedulerEvent::FinalChecksCompleted {
+            results: vec![swarm_core::scheduler::FinalCheckOutcome {
+                kind,
+                commit_sha: head,
+                new_run_root_head: None,
+                code_tree_oid: code_tree,
+                actor: member("broker")?,
+                status,
+                summary: "final check".to_owned(),
+                output: None,
+                duration_ms: 0,
+                env_keys: Vec::new(),
+                failure_signature: None,
+                timestamp_utc: TS.to_owned(),
+            }],
         },
     )?)
 }

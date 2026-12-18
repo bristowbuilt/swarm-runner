@@ -225,8 +225,110 @@ async fn http_control_routes_ignore_self_declared_actor_in_json_body() -> Res<()
     assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
     let err_text = resp.text().await?;
     assert!(err_text.contains("owner"), "{err_text}");
+    assert_http_resolve_and_snapshot(&h, &http, &url, &token, &run_id).await?;
 
     server.abort();
     h.shutdown().await;
+    Ok(())
+}
+
+async fn assert_http_resolve_and_snapshot(
+    h: &Hub,
+    http: &reqwest::Client,
+    url: &str,
+    token: &str,
+    run_id: &RunId,
+) -> Res<()> {
+    let snap_resp: Value = http
+        .get(format!("{url}/api/runs/{run_id}/snapshot"))
+        .bearer_auth(token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(
+        snap_resp["snapshot"].get("step_reruns").is_none(),
+        "read snapshot must omit internal step_reruns: {}",
+        snap_resp["snapshot"]
+    );
+
+    let halt_card = swarm_core::gates::DecisionCard {
+        id: swarm_core::ids::DecisionCardId::parse("dc-halt-test")?,
+        run_id: run_id.clone(),
+        kind: DecisionKind::EnvironmentFault,
+        gate_id: None,
+        code_tree_oid: None,
+        title: "Run halted".to_owned(),
+        body: "halt detail".to_owned(),
+        options: vec!["Approve & Resume".to_owned(), "Cancel Run".to_owned()],
+        status: swarm_core::gates::DecisionStatus::Pending,
+        resolution_choice: None,
+        resolution_note: None,
+        reruns: Vec::new(),
+    };
+    h.service
+        .engine()
+        .hub()
+        .upsert_decision_card(&halt_card, "2026-12-17T00:00:00Z")
+        .await?;
+    let agent_resolve = http
+        .post(format!(
+            "{url}/api/runs/{run_id}/decisions/dc-halt-test/resolve"
+        ))
+        .bearer_auth(token)
+        .header("x-swarm-actor", "agent")
+        .json(&json!({ "approved": true, "choice": "Approve & Resume" }))
+        .send()
+        .await?;
+    assert_eq!(agent_resolve.status(), reqwest::StatusCode::CONFLICT);
+    let agent_err = agent_resolve.text().await?;
+    assert!(agent_err.contains("owner gate decision"), "{agent_err}");
+
+    let budget_id = h
+        .service
+        .run_snapshot(run_id)
+        .await?
+        .snapshot
+        .pending_card()
+        .ok_or("no pending budget card")?
+        .id
+        .clone();
+    // Exact UI `Decisions.tsx` JSON payload deserializes cleanly and runs through
+    // `prepare_decision_reassignment` (here refusing because BudgetPause has no turn to infer).
+    let ui_reassign = http
+        .post(format!(
+            "{url}/api/runs/{run_id}/decisions/{budget_id}/resolve"
+        ))
+        .bearer_auth(token)
+        .json(&json!({
+            "approved": true,
+            "choice": "Reassign & Re-run",
+            "note": "switch",
+            "reassign": {
+                "target": null,
+                "driver": null,
+                "provider": "anthropic",
+                "model": "claude-sonnet",
+                "override_family_rule": false,
+                "reason": "switch"
+            }
+        }))
+        .send()
+        .await?;
+    assert_eq!(ui_reassign.status(), reqwest::StatusCode::BAD_REQUEST);
+    let ui_err = ui_reassign.text().await?;
+    assert!(ui_err.contains("no agent turn to reassign"), "{ui_err}");
+    // Approving with "Cancel Run" is rejected by the scheduler over HTTP.
+    let cancel_approve = http
+        .post(format!(
+            "{url}/api/runs/{run_id}/decisions/{budget_id}/resolve"
+        ))
+        .bearer_auth(token)
+        .json(&json!({ "approved": true, "choice": "Cancel Run" }))
+        .send()
+        .await?;
+    assert_eq!(cancel_approve.status(), reqwest::StatusCode::BAD_REQUEST);
+    let cancel_err = cancel_approve.text().await?;
+    assert!(cancel_err.contains("Cancel Run"), "{cancel_err}");
     Ok(())
 }

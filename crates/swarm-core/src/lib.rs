@@ -23,6 +23,7 @@ mod scheduler_baseline;
 mod scheduler_control_rules;
 mod scheduler_controls;
 mod scheduler_council;
+mod scheduler_council_rerun;
 mod scheduler_final;
 mod scheduler_final_override;
 mod scheduler_merge;

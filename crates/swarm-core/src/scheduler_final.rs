@@ -15,13 +15,6 @@ use crate::scheduler_types::{CoordinatorException, PauseReason, RunSnapshot, Run
 use crate::ticket::TicketState;
 use crate::types::{BudgetStatus, UsageMetrics};
 
-pub(crate) fn handle_final_check_completed(
-    snapshot: &mut RunSnapshot,
-    payload: FinalCheckResult,
-) -> Result<Vec<SchedulerAction>, CoreError> {
-    handle_final_checks_completed(snapshot, vec![payload])
-}
-
 enum FinalOutcomeClass {
     Satisfied,
     EnvFault {

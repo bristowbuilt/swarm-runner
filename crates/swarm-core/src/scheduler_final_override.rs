@@ -108,37 +108,15 @@ pub(crate) fn handle_decision_resolved(
     let gate_id = card.gate_id.clone();
     let mut council_choice = None;
     if status == DecisionStatus::Approved {
-        if is_cancel_choice(choice) {
-            return Err(CoreError::InvalidConfig(
-                "choice 'Cancel Run' cannot be approved; reject the decision card to cancel the run"
-                    .to_owned(),
-            ));
-        }
-        match kind {
-            DecisionKind::BudgetPause => {
-                validate_cost_cap(new_max_cost_usd)?;
-                if new_max_turns_per_worker == Some(0) {
-                    return Err(CoreError::InvalidConfig(
-                        "new_max_turns_per_worker must be > 0".to_owned(),
-                    ));
-                }
-                raised?;
-            }
-            DecisionKind::GateOverride | DecisionKind::EnvironmentFault => {}
-            DecisionKind::CouncilEscalation => {
-                let parsed = parse_council_escalation_choice(
-                    choice,
-                    !reruns.is_empty(),
-                    reassignment.is_some(),
-                    drop_judge.is_some(),
-                )?;
-                if parsed != CouncilEscalationChoice::Waive {
-                    // Only waiving leaves `blind_council_passed` on the approved card.
-                    card.gate_id = None;
-                }
-                council_choice = Some(parsed);
-            }
-        }
+        council_choice = validate_card_approval(
+            card,
+            choice,
+            new_max_cost_usd,
+            new_max_turns_per_worker,
+            raised,
+            reassignment.is_some(),
+            drop_judge.is_some(),
+        )?;
     }
     card.status = status;
     card.resolution_choice = choice.map(str::to_owned);
@@ -197,6 +175,49 @@ fn resolve_council_escalation(
         CouncilEscalationChoice::Reassign => reassign_reruns(snapshot, reruns, reassignment, true),
         CouncilEscalationChoice::ProceedWithoutJudge => {
             proceed_without_judge(snapshot, reruns, drop_judge, note)
+        }
+    }
+}
+
+fn validate_card_approval(
+    card: &mut crate::gates::DecisionCard,
+    choice: Option<&str>,
+    new_max_cost_usd: Option<f64>,
+    new_max_turns_per_worker: Option<u32>,
+    raised: Result<(), CoreError>,
+    has_reassignment: bool,
+    has_drop_judge: bool,
+) -> Result<Option<CouncilEscalationChoice>, CoreError> {
+    if is_cancel_choice(choice) {
+        return Err(CoreError::InvalidConfig(
+            "choice 'Cancel Run' cannot be approved; reject the decision card to cancel the run"
+                .to_owned(),
+        ));
+    }
+    match card.kind {
+        DecisionKind::BudgetPause => {
+            validate_cost_cap(new_max_cost_usd)?;
+            if new_max_turns_per_worker == Some(0) {
+                return Err(CoreError::InvalidConfig(
+                    "new_max_turns_per_worker must be > 0".to_owned(),
+                ));
+            }
+            raised?;
+            Ok(None)
+        }
+        DecisionKind::GateOverride | DecisionKind::EnvironmentFault => Ok(None),
+        DecisionKind::CouncilEscalation => {
+            let parsed = parse_council_escalation_choice(
+                choice,
+                !card.reruns.is_empty(),
+                has_reassignment,
+                has_drop_judge,
+            )?;
+            if parsed != CouncilEscalationChoice::Waive {
+                // Only waiving leaves `blind_council_passed` on the approved card.
+                card.gate_id = None;
+            }
+            Ok(Some(parsed))
         }
     }
 }

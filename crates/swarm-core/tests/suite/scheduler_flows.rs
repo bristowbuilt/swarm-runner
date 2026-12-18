@@ -420,18 +420,21 @@ fn failed_final_check_stays_in_verification_and_appended_ticket_recovers() -> R 
     // Stale tree is rejected outright.
     let stale = adv(
         &mut snap,
-        SchedulerEvent::FinalCheckCompleted {
-            kind: ProofKind::FullCheck,
-            commit_sha: sha('9')?,
-            new_run_root_head: None,
-            code_tree_oid: tree('9')?,
-            actor: member("broker")?,
-            status: CheckStatus::Passed,
-            summary: "stale".to_owned(),
-            output: None,
-            duration_ms: 0,
-            env_keys: Vec::new(),
-            timestamp_utc: crate::support::TS.to_owned(),
+        SchedulerEvent::FinalChecksCompleted {
+            results: vec![swarm_core::scheduler::FinalCheckOutcome {
+                kind: ProofKind::FullCheck,
+                commit_sha: sha('9')?,
+                new_run_root_head: None,
+                code_tree_oid: tree('9')?,
+                actor: member("broker")?,
+                status: CheckStatus::Passed,
+                summary: "stale".to_owned(),
+                output: None,
+                duration_ms: 0,
+                env_keys: Vec::new(),
+                failure_signature: None,
+                timestamp_utc: crate::support::TS.to_owned(),
+            }],
         },
     );
     assert!(matches!(stale, Err(CoreError::InvalidTransition { .. })));

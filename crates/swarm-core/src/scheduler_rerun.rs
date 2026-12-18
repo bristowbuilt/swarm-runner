@@ -5,8 +5,8 @@ use crate::council::CouncilStatus;
 use crate::error::CoreError;
 use crate::gates::{ProofKind, ProofRecord, gate_for};
 use crate::ids::TicketId;
-use crate::scheduler_council::prepare_council_rerun;
-use crate::scheduler_messages::SchedulerAction;
+use crate::scheduler_council_rerun::prepare_council_rerun;
+use crate::scheduler_messages::{SchedulerAction, StepRerun};
 use crate::scheduler_rerun_guard::{
     check_rerun_authority, clear_superseded_held, inflight_conflict,
 };
@@ -24,33 +24,32 @@ pub(crate) fn proof_by_step<'a>(
     idx.checked_sub(1).and_then(|i| snapshot.proofs.get(i))
 }
 
-pub(crate) fn waivable_gate_for_step(snapshot: &RunSnapshot, step_id: &str) -> Option<String> {
-    let proof = proof_by_step(snapshot, step_id)?;
-    // Inherited baseline failures are already satisfied — never offer to waive them as new.
-    if proof.inherited_from_baseline {
+pub(crate) fn waivable_gate_for_step(snapshot: &RunSnapshot, rerun: &StepRerun) -> Option<String> {
+    // Only final verification checks map to waivable completion gates (baseline checks,
+    // fast checks, red-test checks, and agent turns are never waivable).
+    if !matches!(rerun.action, SchedulerAction::RunFinalChecks { .. }) {
         return None;
     }
-    // Baseline checks are never completion gates; only final verification checks can be waived.
-    if matches!(
-        lookup_step_action(snapshot, step_id),
-        Some(SchedulerAction::RunBaselineCheck { .. })
-    ) {
+    let proof = proof_by_step(snapshot, &rerun.step)?;
+    // Inherited baseline failures are already satisfied — never offer to waive them as new.
+    if proof.inherited_from_baseline {
         return None;
     }
     gate_for(&proof.kind)
 }
 
 fn lookup_step_action(snapshot: &RunSnapshot, step_id: &str) -> Option<SchedulerAction> {
-    if let Some(action) = snapshot.step_reruns.get(step_id) {
-        return Some(action.clone());
-    }
-    snapshot
+    if let Some(action) = snapshot
         .decisions
         .iter()
         .rev()
         .flat_map(|c| c.reruns.iter())
         .find(|r| r.step == step_id)
         .map(|r| r.action.clone())
+    {
+        return Some(action);
+    }
+    snapshot.step_reruns.get(step_id).cloned()
 }
 
 /// Validates and prepares re-running `step_id`.
@@ -201,7 +200,7 @@ pub(crate) fn prepare_step_rerun_checked(
             ticket_id,
             lens: VerifierLens::SpecReview,
             commit_sha,
-            ..
+            followup,
         } => {
             require_running_ticket(snapshot, &ticket_id, step_id)?;
             let has_build = snapshot.ticket(&ticket_id)?.head_sha.is_some();
@@ -215,6 +214,7 @@ pub(crate) fn prepare_step_rerun_checked(
                         "spec at commit '{commit_sha}' for ticket '{ticket_id}' no longer exists"
                     ))
                 })?;
+            let was_locked = spec.state == SpecState::Locked;
             match spec.state {
                 SpecState::Reviewing => {}
                 SpecState::Locked if !has_build => {
@@ -240,7 +240,11 @@ pub(crate) fn prepare_step_rerun_checked(
                 ticket_id,
                 lens: VerifierLens::SpecReview,
                 commit_sha,
-                followup: None,
+                followup: if force_check || was_locked {
+                    None
+                } else {
+                    followup
+                },
             }
         }
         SchedulerAction::DispatchBuilder { ticket_id } => {

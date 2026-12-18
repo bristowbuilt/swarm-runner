@@ -392,11 +392,15 @@ async fn list_decisions(State(s): S, Params(f): Params<RunFilter>) -> R<Decision
 
 async fn resolve_decision(
     State(s): S,
+    headers: HeaderMap,
     Path((id, card)): Path<(String, String)>,
     Body(req): Body<ResolveDecisionRequest>,
 ) -> R<OkResponse> {
     let card = DecisionCardId::parse(&card)?;
-    Ok(Json(s.resolve_decision(&run(&id)?, &card, req).await?))
+    Ok(Json(
+        s.resolve_decision_as_actor(&run(&id)?, &card, req, caller_actor(&headers))
+            .await?,
+    ))
 }
 
 async fn list_babysitters(State(s): S, Params(f): Params<RepoFilter>) -> R<BabysittersResponse> {

@@ -153,9 +153,9 @@ The UI also asks for the token if the cookie is missing.
 | `apply <run>` | Applies a completed run onto its base branch. |
 | `steer <run> [--channel all] <message>` | Posts an owner message to the run's board. |
 | `ticket retry\|cancel <run> <ticket>` | Retries or cancels one ticket. |
-| `decisions list\|approve\|reject` | Resolves decision cards. Environment-fault cards also accept `--choice waive`, `--choice reassign --provider P --model M [--override-family-rule]`, or `--choice proceed_without_judge [--drop-judge J]`. Red-baseline (`baseline_red`) cards accept `Fix & Re-run Baseline`, `Proceed with Known Failures`, or reject/cancel (never `waive`/`reassign`/`proceed_without_judge`). |
+| `decisions list\|approve\|reject` | Resolves decision cards. Environment-fault cards also accept `--choice waive` (per-check gates `project_check:<id>`, `full_check_on_head`, `locked_spec_tests`), `--choice reassign --provider P --model M [--override-family-rule]`, or `--choice proceed_without_judge [--drop-judge J]`; halt cards open as `environment_fault` (`Approve & Resume`) with no re-runs. Incomplete-coverage `council_escalation` cards accept `Re-run Judge`, `Reassign & Re-run`, `Proceed Without Judge`, or `Waive Blind Council`. Red-baseline (`baseline_red`) cards accept `Fix & Re-run Baseline`, `Proceed with Known Failures`, or reject/cancel (never `waive`/`reassign`/`proceed_without_judge`). Approving with `Cancel Run` is rejected (use `reject`). |
 | `steps <run> [<step>]` | Lists a run's step records (check runs `proof-N`, agent turns `turn-N`) and active models/adjustments without bulky text, or shows one step in full (including `env_keys`, `inherited_from_baseline`, `error_message` and `review_coverage`). A decision card names the step it is about. |
-| `rerun <run> <step>` | Re-runs one recorded step (`proof-N` or `turn-N`, including baseline and final checks) using the same re-run record as environment-fault cards. Refused while an owner decision card is open. |
+| `rerun <run> <step>` | Re-runs one recorded step (`proof-N` or `turn-N`, including baseline and per-kind final checks) using the same scheduler gate as environment-fault cards. Refused while any decision card is open, when conflicting work is in flight, or when state has moved on. |
 | `reassign <run> (--role <role>\|--member <name>) --provider <p> --model <m>` | Reassigns a role or named member's model for the rest of the run (survives Hub restart). Enforces cross-family rules unless `--override-family-rule` (owner-only) is passed. |
 | `hub [--port 7742]` | Serves the Hub on `127.0.0.1` and prints the `/auth?token=` sign-in link. Set `SWARM_UI_DIST_DIR` to serve a built `ui/dist` instead of the embedded UI. |
 | `hub-mcp` | Serves the Hub as MCP tools on stdio, for an agent to drive. |
@@ -163,7 +163,7 @@ The UI also asks for the token if the cookie is missing.
 | `pr-land <run> [--draft]` | Pushes a completed run and opens its PR. |
 | `pr-babysit list\|start\|step\|stop\|restart` | Watches a PR's CI and review threads and pushes bounded fix rounds. Never merges. |
 | `gc [--prune] [--repo <id>] [--older-than-days N]` | Removes workspaces of finished runs. Without `--prune` it only lists what it would remove. |
-| `doctor [--repo <path\|id>] [--baseline]` | Checks git, the agent CLIs, the sandbox, the declared `PATH`, the repo's jigs, and (with `--baseline`) runs the repo's baseline full check on untouched `HEAD`. |
+| `doctor [--repo <path\|id>] [--baseline]` | Checks git, the agent CLIs, the sandbox, the declared `PATH`, the repo's jigs, and (with `--baseline`) runs the repo's baseline full check on committed `HEAD` in a clean detached worktree under the declared environment. |
 | `service install\|uninstall\|restart\|status` | Manages the Hub as a macOS `launchd` login service. |
 | `check --repo <path> [--mode fast\|full] [--base <ref>] [--head <ref>] [--verify-sandbox enforced\|off]` | Runs the repo's jigs and configured `[checks]` using the exact Hub check definition (against `HEAD` or an explicit `--base`..`--head` range). |
 | `eval <args>` | Runs `python3 -B evals/run_eval.py <args>`. |
@@ -244,15 +244,16 @@ executed in the worktree are audited by the Blind Council.
   `http://` origin. This blocks DNS rebinding, other local ports, and cross-site forms and
   WebSockets. `/api/*` and `/ws` also return 401 without the `hub.token` bearer token or
   session cookie, and UI pages refuse to be framed.
-- **Agents cannot approve owner gates or bypass owner pauses.** Through `hub-mcp` (enforced by
-  the scheduler and `crates/swarm-app/src/hub_target.rs`), an agent may reject any card and
-  approve a budget pause, but can never approve a `gate_override`, `council_escalation`, or
-  `environment_fault` (including `baseline_red`) card, waive a check, override a cross-family
-  model rule, proceed without a blind judge, proceed past a red baseline, lift an explicit owner
-  pause (`resume_run`), discard council findings or an active council round via `rerun_step`, or
-  call `rerun_step`, `reassign_model`, `retry_ticket`, `cancel_ticket`, or `cancel_run` while
-  any decision card or owner pause is active. Approve those in the Hub UI or with the local
-  `swarm-runner decisions approve`.
+- **Agents cannot approve owner gates or bypass owner pauses.** Through `hub-mcp` and HTTP
+  requests carrying `X-Swarm-Actor: agent` (enforced by the scheduler and
+  `crates/swarm-app/src/service_controls.rs`, ignoring self-declared body actors), an agent may
+  reject any card and approve a budget pause, but can never approve a `gate_override`,
+  `council_escalation`, or `environment_fault` (including halt and `baseline_red`) card, waive a
+  check, override a cross-family model rule, proceed without a blind judge, proceed past a red
+  baseline, lift an explicit owner pause (`resume_run`), discard council findings or an active
+  council round via `rerun_step`, or call `rerun_step`, `reassign_model`, `retry_ticket`,
+  `cancel_ticket`, or `cancel_run` while any decision card or owner pause is active. Approve
+  those in the Hub UI or with the local `swarm-runner decisions approve`.
 - **Local-CLI overrides never cross HTTP.** `run --allow-override-reason <reason>` (audited in
   `run.db` as `cli_override_reason`) and `run --verify-sandbox <enforced|off>` always run
   in-process. The HTTP API, `hub-mcp` and agents cannot set them.

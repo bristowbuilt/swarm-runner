@@ -15,7 +15,7 @@ use std::time::Duration;
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::gates::ProofKind;
 use swarm_core::ports::TurnRequest;
-use swarm_core::scheduler::{RunState, SchedulerAction};
+use swarm_core::scheduler::RunState;
 use swarm_core::types::{Rigour, VerifierLens};
 
 use crate::common::{Harness, Res, Script, WAIT, open_engine, respond, spec};
@@ -274,11 +274,16 @@ async fn baseline_step_rerun_and_restart_recovery_reissues_baseline() -> Res<()>
         final_snap.baseline
     );
     assert!(
-        matches!(
-            final_snap.step_reruns.get("proof-1"),
-            Some(SchedulerAction::RunBaselineCheck { .. })
-        ),
-        "proof-1 must store RunBaselineCheck rerun: {:?}",
+        final_snap
+            .proofs
+            .first()
+            .is_some_and(|p| p.kind == swarm_core::gates::ProofKind::FullCheck && p.passed),
+        "proof-1 must record the recovered baseline FullCheck proof: {:?}",
+        final_snap.proofs
+    );
+    assert!(
+        final_snap.step_reruns.is_empty(),
+        "completed run must prune step_reruns: {:?}",
         final_snap.step_reruns
     );
     engine.shutdown().await;

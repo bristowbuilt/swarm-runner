@@ -25,18 +25,21 @@ fn project_check(
     let code_tree_oid = snap.code_tree_oid.clone().ok_or("no tree")?;
     Ok(adv(
         snap,
-        SchedulerEvent::FinalCheckCompleted {
-            kind: ProofKind::ProjectCheck(id.to_owned()),
-            commit_sha: sha(ran_on)?,
-            new_run_root_head,
-            code_tree_oid,
-            actor: member("broker")?,
-            status: CheckStatus::Passed,
-            summary: id.to_owned(),
-            output: None,
-            duration_ms: 0,
-            env_keys: Vec::new(),
-            timestamp_utc: TS.to_owned(),
+        SchedulerEvent::FinalChecksCompleted {
+            results: vec![swarm_core::scheduler::FinalCheckOutcome {
+                kind: ProofKind::ProjectCheck(id.to_owned()),
+                commit_sha: sha(ran_on)?,
+                new_run_root_head,
+                code_tree_oid,
+                actor: member("broker")?,
+                status: CheckStatus::Passed,
+                summary: id.to_owned(),
+                output: None,
+                duration_ms: 0,
+                env_keys: Vec::new(),
+                failure_signature: None,
+                timestamp_utc: TS.to_owned(),
+            }],
         },
     )?)
 }

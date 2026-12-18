@@ -193,18 +193,21 @@ fn environment_fault_card_choices_waive_and_proceed_without_judge_enforce_rules(
     // FullCheck hits MissingTool -> EnvironmentFault card offers "Waive Check".
     adv(
         &mut snap,
-        SchedulerEvent::FinalCheckCompleted {
-            kind: ProofKind::FullCheck,
-            commit_sha: sha('2')?,
-            new_run_root_head: None,
-            code_tree_oid: tree('2')?,
-            actor: member("hub")?,
-            status: CheckStatus::MissingTool,
-            summary: "tool missing".to_owned(),
-            output: None,
-            duration_ms: 1,
-            env_keys: Vec::new(),
-            timestamp_utc: "2026-12-17T00:00:01Z".to_owned(),
+        SchedulerEvent::FinalChecksCompleted {
+            results: vec![swarm_core::scheduler::FinalCheckOutcome {
+                kind: ProofKind::FullCheck,
+                commit_sha: sha('2')?,
+                new_run_root_head: None,
+                code_tree_oid: tree('2')?,
+                actor: member("hub")?,
+                status: CheckStatus::MissingTool,
+                summary: "tool missing".to_owned(),
+                output: None,
+                duration_ms: 1,
+                env_keys: Vec::new(),
+                failure_signature: None,
+                timestamp_utc: "2026-12-17T00:00:01Z".to_owned(),
+            }],
         },
     )?;
     let env_card = snap.decisions[0].clone();
@@ -314,5 +317,125 @@ fn environment_fault_card_choices_waive_and_proceed_without_judge_enforce_rules(
         Some(SchedulerAction::CompleteRun { waived_gates })
             if waived_gates.iter().any(|g| g == "full_check_on_head")
     ));
+    Ok(())
+}
+
+#[test]
+fn step_reruns_prunes_obsolete_entries_and_caps_size() -> R {
+    let mut snap = snapshot(Rigour::Formal, &two_families(), &[])?;
+    let t1 = ticket("t1", &["src/a.rs"], &[])?;
+    adv(
+        &mut snap,
+        SchedulerEvent::StepRecorded {
+            step: "turn-1".to_owned(),
+            action: SchedulerAction::WakeCoordinatorKickoff {
+                draft: vec![t1.clone()],
+                feedback: None,
+            },
+        },
+    )?;
+    assert!(snap.step_reruns.contains_key("turn-1"));
+    launch(&mut snap, vec![t1])?;
+    assert!(
+        !snap.step_reruns.contains_key("turn-1"),
+        "kickoff draft must be pruned once Planning finishes"
+    );
+    for i in 2..80 {
+        adv(
+            &mut snap,
+            SchedulerEvent::StepRecorded {
+                step: format!("turn-{i}"),
+                action: SchedulerAction::DispatchSpecAuthor {
+                    ticket_id: tid("t1")?,
+                },
+            },
+        )?;
+    }
+    assert!(
+        snap.step_reruns.len() <= 64,
+        "len={}",
+        snap.step_reruns.len()
+    );
+    adv(&mut snap, SchedulerEvent::OwnerCancelled)?;
+    assert!(snap.step_reruns.is_empty());
+    Ok(())
+}
+
+#[test]
+fn spec_review_fault_replaces_stale_followup_and_preserves_round_zero() -> R {
+    use swarm_core::ports::TurnStatus;
+    use swarm_core::scheduler::DiffReviewFollowup;
+    use swarm_core::types::VerifierLens;
+
+    let mut snap = snapshot(Rigour::Formal, &two_families(), &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    adv(
+        &mut snap,
+        SchedulerEvent::SpecSubmitted {
+            ticket_id: tid("t1")?,
+            spec_id: swarm_core::ids::SpecId::parse("spec-t1-v1")?,
+            author: member("spec-t1")?,
+            commit_sha: sha('1')?,
+            test_paths: vec!["tests/a.rs".to_owned()],
+            non_goals: Vec::new(),
+        },
+    )?;
+    adv(
+        &mut snap,
+        SchedulerEvent::RedTestEvaluated {
+            ticket_id: tid("t1")?,
+            spec_id: swarm_core::ids::SpecId::parse("spec-t1-v1")?,
+            evidence: swarm_core::spec::RedTestEvidence {
+                compiled: true,
+                total_tests: 1,
+                failed_tests: 1,
+                non_hollow: true,
+                detail: "red".to_owned(),
+            },
+            check: None,
+        },
+    )?;
+    let stale_act = SchedulerAction::DispatchVerifier {
+        ticket_id: tid("t1")?,
+        lens: VerifierLens::SpecReview,
+        commit_sha: sha('1')?,
+        followup: None,
+    };
+    let fresh_act = SchedulerAction::DispatchVerifier {
+        ticket_id: tid("t1")?,
+        lens: VerifierLens::SpecReview,
+        commit_sha: sha('1')?,
+        followup: Some(DiffReviewFollowup {
+            covered_files: vec!["tests/a.rs".to_owned()],
+            followup_round: 0,
+        }),
+    };
+    let card = crate::support::opened_card(&adv(
+        &mut snap,
+        SchedulerEvent::TurnFailed {
+            member: member("specrev-t1")?,
+            step: "turn-90".to_owned(),
+            model: "anthropic/sonnet".to_owned(),
+            status: TurnStatus::TimedOut,
+            error: "timeout 1".to_owned(),
+            rerun: stale_act,
+        },
+    )?)?;
+    adv(
+        &mut snap,
+        SchedulerEvent::TurnFailed {
+            member: member("specrev-t1")?,
+            step: "turn-90".to_owned(),
+            model: "anthropic/sonnet".to_owned(),
+            status: TurnStatus::TimedOut,
+            error: "timeout 2".to_owned(),
+            rerun: fresh_act.clone(),
+        },
+    )?;
+    let actions = crate::support::resolve(&mut snap, &card, DecisionStatus::Approved, None)?;
+    assert!(
+        actions.contains(&fresh_act),
+        "updated SpecReview followup must replace stale rerun: {actions:?}"
+    );
     Ok(())
 }

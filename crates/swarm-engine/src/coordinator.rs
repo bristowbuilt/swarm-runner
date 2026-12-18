@@ -46,6 +46,13 @@ fn format_known_baseline_failures(failures: &[swarm_core::baseline::BaselineFail
     );
     for f in failures {
         let _ = writeln!(out, "- [{}] {}", f.step, f.summary.trim());
+        if !f.signature.failed_stages.is_empty() {
+            let _ = writeln!(
+                out,
+                "  failing stages: {}",
+                f.signature.failed_stages.join(", ")
+            );
+        }
         if !f.signature.failed_tests.is_empty() {
             let _ = writeln!(
                 out,

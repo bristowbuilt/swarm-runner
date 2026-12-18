@@ -277,3 +277,146 @@ async fn owner_pause_survives_environment_fault_until_owner_resumes() -> Res<()>
     h2.engine.shutdown().await;
     Ok(())
 }
+
+/// Seam 3: Two judges both exhausting their multi-batch time budget (`TimedOut`,
+/// `followup_round = 0`) concurrently must NOT collapse in B's card dedup — approving the shared
+/// card resumes BOTH judges at batch 2 only and completes cleanly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_judges_hitting_zero_budget_do_not_collapse_in_card_dedup() -> Res<()> {
+    use std::sync::atomic::AtomicUsize;
+    use swarm_core::ports::{TurnOutcome, TurnStatus};
+    use swarm_core::types::{UsageMetrics, VerifierLens};
+    use swarm_drivers::MockDriverExecutor;
+
+    let entered = Arc::new(AtomicUsize::new(0));
+    let entered_cl = Arc::clone(&entered);
+    let j1_calls = Arc::new(AtomicUsize::new(0));
+    let j2_calls = Arc::new(AtomicUsize::new(0));
+    let (j1_c, j2_c) = (Arc::clone(&j1_calls), Arc::clone(&j2_calls));
+    let h = Harness::with_handler(
+        true,
+        ProjectCheckRegistry::new(),
+        move |req| match (req.role, req.lens) {
+            (RoleId::Coordinator, _) => Ok(MockDriverExecutor::completed(
+                "s-c",
+                r#"{"tickets":[{"id":"t1","title":"T1","goal":"g","owned_paths":["src/**"]}]}"#,
+                UsageMetrics::default(),
+            )),
+            (RoleId::Verifier, Some(VerifierLens::PlanReview)) => {
+                Ok(MockDriverExecutor::completed(
+                    "s-pr",
+                    r#"{"verdict":"approve"}"#,
+                    UsageMetrics::default(),
+                ))
+            }
+            (RoleId::Builder, _) => {
+                let root = std::path::Path::new(&req.workspace_path);
+                let _ = std::fs::create_dir_all(root.join("src"));
+                let big = "pub const X: &str = \"".to_owned() + &"a".repeat(120_000) + "\";\n";
+                let _ = std::fs::write(root.join("src/p1.rs"), &big);
+                let _ = std::fs::write(root.join("src/p2.rs"), &big);
+                Ok(MockDriverExecutor::completed(
+                    "s-b",
+                    r#"{"summary":"wrote p1 and p2"}"#,
+                    UsageMetrics::default(),
+                ))
+            }
+            (RoleId::Verifier, Some(VerifierLens::DiffReview)) => {
+                let f = if req.prompt.contains("src/p1.rs") {
+                    "src/p1.rs"
+                } else {
+                    "src/p2.rs"
+                };
+                Ok(MockDriverExecutor::completed(
+                    "s-v",
+                    &format!(r#"{{"approved":true,"summary":"ok","reviewed_files":["{f}"]}}"#),
+                    UsageMetrics::default(),
+                ))
+            }
+            (RoleId::Verifier, Some(VerifierLens::BlindJudge)) => {
+                let counter = if req.member.as_str() == "judge-1-1" {
+                    &j1_c
+                } else {
+                    &j2_c
+                };
+                let n = counter.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Wait up to 2s so both judges enter batch 1 concurrently before exhausting budget.
+                    entered_cl.fetch_add(1, Ordering::SeqCst);
+                    let wait_until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    while entered_cl.load(Ordering::SeqCst) < 2
+                        && std::time::Instant::now() < wait_until
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Ok(TurnOutcome {
+                        session_id: None,
+                        final_text: r#"{"findings":[],"reviewed_files":["src/p1.rs"]}"#.to_owned(),
+                        status: TurnStatus::Completed,
+                        usage: UsageMetrics {
+                            duration_ms: 11_000,
+                            ..UsageMetrics::default()
+                        },
+                        error: None,
+                    })
+                } else {
+                    assert!(
+                        req.prompt.contains("src/p2.rs")
+                            && !req.prompt.contains("diff --git a/src/p1.rs"),
+                        "judge {} must resume at batch 2 only",
+                        req.member
+                    );
+                    Ok(MockDriverExecutor::completed(
+                        "s-j-b2",
+                        r#"{"findings":[],"reviewed_files":["src/p2.rs"]}"#,
+                        UsageMetrics::default(),
+                    ))
+                }
+            }
+            _ => Ok(MockDriverExecutor::completed(
+                "s",
+                "{}",
+                UsageMetrics::default(),
+            )),
+        },
+        |opts| opts.judge_turn_timeout = std::time::Duration::from_secs(10),
+    )
+    .await?;
+    let run = h
+        .engine
+        .launch_run(spec(
+            &h.repo_entry.id,
+            "both-judges-budget",
+            "g",
+            Rigour::Standard,
+            None,
+        ))
+        .await?;
+    let card = h
+        .wait_until(&run, |s| {
+            s.pending_card().is_some_and(|c| c.reruns.len() == 2)
+        })
+        .await?
+        .pending_card()
+        .ok_or("expected 2 distinct judge reruns on shared card")?
+        .clone();
+    assert_ne!(card.reruns[0].step, card.reruns[1].step);
+    h.engine
+        .resolve_decision(
+            &run,
+            &card.id,
+            DecisionResolution {
+                approved: true,
+                ..DecisionResolution::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        h.engine.wait_for_run(&run, WAIT).await?,
+        RunState::Completed
+    );
+    assert_eq!(j1_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(j2_calls.load(Ordering::SeqCst), 2);
+    h.engine.shutdown().await;
+    Ok(())
+}
