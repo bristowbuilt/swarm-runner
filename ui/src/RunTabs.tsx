@@ -179,8 +179,24 @@ export function ProofsTab({ data }: { data: RunSnapshotResponse }) {
             {proofs.map((p, i) => (
               <tr key={i}>
                 <td>
-                  <Badge tone={p.passed ? "green" : p.status === "failed" ? "red" : "amber"}>
-                    {p.passed ? "pass" : p.status === "failed" ? "fail" : p.status.replace("_", " ")}
+                  <Badge
+                    tone={
+                      p.passed
+                        ? "green"
+                        : p.inherited_from_baseline
+                          ? "amber"
+                          : p.status === "failed"
+                            ? "red"
+                            : "amber"
+                    }
+                  >
+                    {p.passed
+                      ? "pass"
+                      : p.inherited_from_baseline
+                        ? "inherited"
+                        : p.status === "failed"
+                          ? "fail"
+                          : p.status.replace("_", " ")}
                   </Badge>
                 </td>
                 <td>{kindName(p.kind)}</td>

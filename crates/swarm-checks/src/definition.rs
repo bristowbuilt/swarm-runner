@@ -61,7 +61,8 @@ pub fn build_check_env(
     config: &EffectiveConfig,
     extra: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
-    let mut merged = swarm_git::cache::sccache_env();
+    let search_path = swarm_sandbox::declared_path(&config.env.path);
+    let mut merged = swarm_git::cache::sccache_env_in_path(&search_path);
     for (k, v) in extra {
         merged.insert(k.clone(), v.clone());
     }

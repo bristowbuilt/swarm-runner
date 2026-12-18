@@ -5,7 +5,7 @@ use crate::controls::{ModelReassignment, ModelTarget};
 use crate::error::CoreError;
 use crate::gates::{DecisionKind, DecisionStatus};
 use crate::ids::{MemberName, TicketId};
-use crate::scheduler_controls::environment_fault_options;
+use crate::scheduler_pause::environment_fault_options;
 use crate::scheduler_messages::SchedulerAction;
 use crate::scheduler_rerun_guard::{action_ticket_id, is_judge_inflight};
 use crate::scheduler_types::{PauseReason, RunSnapshot, RunState};

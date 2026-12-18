@@ -358,15 +358,19 @@ impl EngineManager {
         let config =
             load_effective_config_at_base(Some(&global), Path::new(&repo.path), &entry.base_sha)
                 .await?;
-        let available = match &self.shared.opts.available_drivers {
-            Some(list) => list.clone(),
-            None => tokio::task::spawn_blocking(swarm_drivers::providers::discover_providers)
-                .await
-                .map_err(|e| EngineError::Preflight(format!("provider probe failed: {e}")))?
-                .into_iter()
-                .filter(|p| p.available)
-                .map(|p| p.driver)
-                .collect(),
+        let available = if let Some(list) = &self.shared.opts.available_drivers {
+            list.clone()
+        } else {
+            let env_cfg = config.env.clone();
+            tokio::task::spawn_blocking(move || {
+                swarm_drivers::providers::discover_providers_with_env(&env_cfg)
+            })
+            .await
+            .map_err(|e| EngineError::Preflight(format!("provider probe failed: {e}")))?
+            .into_iter()
+            .filter(|p| p.available)
+            .map(|p| p.driver)
+            .collect()
         };
         Ok((config, available))
     }

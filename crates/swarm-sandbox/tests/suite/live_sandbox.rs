@@ -333,3 +333,44 @@ async fn default_denied_read_paths_hide_hub_token_and_user_secrets() -> R {
     assert!(ok.status.success(), "allowed read broke: {ok:?}");
     Ok(())
 }
+
+#[tokio::test]
+async fn declared_env_path_inside_writable_cache_cannot_be_planted() -> R {
+    if !usable() {
+        return Ok(());
+    }
+    let s = Scene::new()?;
+    let cache = s.base.join("extra-cache");
+    let env_bin = cache.join("tools/bin");
+    std::fs::create_dir_all(&env_bin)?;
+    let mut p = s.policy(false)?;
+    p.extra_writable_caches = vec![path_str(&cache)?];
+    let mut env = swarm_sandbox::declared_env(
+        swarm_sandbox::ChildEnvKind::Agent,
+        &swarm_core::config::EnvConfig {
+            path: vec![path_str(&env_bin)?],
+            passthrough: Vec::new(),
+        },
+        &BTreeMap::new(),
+    );
+    let trojan = env_bin.join("cargo");
+    let ok_file = cache.join("normal-cache-file.txt");
+    let script = format!(
+        "printf ok > '{}' && printf evil > '{}'",
+        ok_file.display(),
+        trojan.display()
+    );
+    let args = strs(&["-c", &script]);
+    let mut prepared =
+        swarm_sandbox::build_sandboxed_command_with_env(&p, "/bin/sh", &args, &s.wt, &env)?;
+    prepared.command.stdin(std::process::Stdio::null());
+    let out = prepared.command.output().await?;
+    assert!(
+        !out.status.success(),
+        "planting binary into [env].path inside writable cache must fail: {out:?}"
+    );
+    assert!(ok_file.exists(), "rest of writable cache stays writable");
+    assert!(!trojan.exists(), "trojan binary must not be created");
+    env.clear();
+    Ok(())
+}

@@ -282,6 +282,11 @@ pub enum SchedulerEvent {
         gate_id: String,
         reason: String,
     },
+    /// The runtime halted (coordinator escalation, repeated invalid plan, task error, or
+    /// stall): opens an owner card rather than pausing silently as `OwnerRequested`.
+    RunHalted {
+        reason: String,
+    },
     OwnerPaused,
     OwnerResumed,
     OwnerCancelled,

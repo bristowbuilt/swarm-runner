@@ -138,7 +138,7 @@ pub fn build_sandboxed_command_with_env(
                         .to_owned(),
                 ));
             };
-            let (cmd, guard) = wrap_enforced(policy, &exe, &resolved, args, &cwd)?;
+            let (cmd, guard) = wrap_enforced(policy, &exe, &resolved, args, &cwd, &search_path)?;
             (cmd, backend, guard)
         }
     };
@@ -165,9 +165,10 @@ fn wrap_enforced(
     resolved: &Path,
     args: &[String],
     _cwd: &Path,
+    search_path: &str,
 ) -> Result<Wrapped, SandboxError> {
     let caches = platform::default_toolchain_cache_dirs();
-    let profile = seatbelt::render_seatbelt_profile(policy, &caches)?;
+    let profile = seatbelt::render_seatbelt_profile_with_path(policy, &caches, search_path)?;
     let guard = TempProfileGuard::write(&profile)?;
     let mut cmd = platform::std_command_for(sandbox_exec);
     cmd.arg("-f").arg(guard.path()).arg(resolved).args(args);
@@ -181,12 +182,14 @@ fn wrap_enforced(
     resolved: &Path,
     args: &[String],
     cwd: &Path,
+    search_path: &str,
 ) -> Result<Wrapped, SandboxError> {
     let caches = platform::default_toolchain_cache_dirs();
     let program = resolved.to_str().ok_or_else(|| {
         SandboxError::InvalidPolicy(format!("non-UTF-8 program path: {}", resolved.display()))
     })?;
-    let bwrap_args = bwrap::render_bwrap_args(policy, &caches, program, args, cwd)?;
+    let bwrap_args =
+        bwrap::render_bwrap_args_with_path(policy, &caches, search_path, program, args, cwd)?;
     let mut cmd = platform::std_command_for(bwrap_exe);
     cmd.args(bwrap_args);
     Ok((cmd, None))
@@ -199,6 +202,7 @@ fn wrap_enforced(
     _resolved: &Path,
     _args: &[String],
     _cwd: &Path,
+    _search_path: &str,
 ) -> Result<Wrapped, SandboxError> {
     Err(SandboxError::SandboxUnavailable(
         "no native sandbox backend on this OS".to_owned(),

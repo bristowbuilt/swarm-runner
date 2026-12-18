@@ -171,3 +171,29 @@ fn nul_bytes_and_relative_paths_are_rejected() {
         );
     }
 }
+
+#[test]
+fn declared_env_path_inside_writable_cache_is_rebound_read_only() -> R {
+    let tmp = tempfile::tempdir()?;
+    let cache = tmp.path().join("cache");
+    let bin_dir = cache.join("tools/bin");
+    std::fs::create_dir_all(&bin_dir)?;
+    let cache_c = std::fs::canonicalize(&cache)?;
+    let bin_c = std::fs::canonicalize(&bin_dir)?;
+    let cache_s = path_str(&cache_c)?;
+    let bin_s = path_str(&bin_c)?;
+    let mut p = policy(SandboxMode::Enforced, WT, false);
+    p.extra_writable_caches = vec![cache_s.clone()];
+    let args = strs(&["-c", "true"]);
+    let out = swarm_sandbox::bwrap::render_bwrap_args_with_path(
+        &p,
+        &[],
+        &bin_s,
+        "/bin/sh",
+        &args,
+        Path::new(CWD),
+    )?;
+    assert!(has_seq(&out, &["--bind", &cache_s, &cache_s]), "{out:?}");
+    assert!(has_seq(&out, &["--ro-bind", &bin_s, &bin_s]), "{out:?}");
+    Ok(())
+}

@@ -199,11 +199,13 @@ pub fn latest_proof_satisfied(proofs: &[ProofRecord], pred: impl Fn(&ProofRecord
 }
 
 /// The completion gate a final check kind answers to (`None` for ticket-level proofs).
-pub fn gate_for(kind: &ProofKind) -> Option<&'static str> {
+/// Each required project check has its own gate (`project_check:<id>`) so waiving one
+/// check never waives any other project check on the same tree.
+pub fn gate_for(kind: &ProofKind) -> Option<String> {
     match kind {
-        ProofKind::FullCheck => Some("full_check_on_head"),
-        ProofKind::SpecTests => Some("locked_spec_tests"),
-        ProofKind::ProjectCheck(_) => Some("required_project_checks"),
+        ProofKind::FullCheck => Some("full_check_on_head".to_owned()),
+        ProofKind::SpecTests => Some("locked_spec_tests".to_owned()),
+        ProofKind::ProjectCheck(id) => Some(format!("project_check:{id}")),
         ProofKind::FastCheck | ProofKind::DiffSignoff | ProofKind::RedTest => None,
     }
 }
@@ -314,8 +316,9 @@ fn check_full_check(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
         })
     });
     if !passed {
+        let code = gate_for(&ProofKind::FullCheck).unwrap_or_default();
         out.push(blocker(
-            gate_for(&ProofKind::FullCheck).unwrap_or_default(),
+            &code,
             "Full check required on current code tree",
             "no passing FullCheck proof matches current code_tree_oid",
         ));
@@ -383,8 +386,9 @@ fn check_specs_and_tests(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
     });
 
     if !unlocked.is_empty() || !tampered.is_empty() || !spec_tests_passed {
+        let code = gate_for(&ProofKind::SpecTests).unwrap_or_default();
         out.push(blocker(
-            gate_for(&ProofKind::SpecTests).unwrap_or_default(),
+            &code,
             "Locked PDD specs and passing spec tests required",
             format!(
                 "unlocked_tickets=[{}], tampered_specs=[{}], spec_tests_on_current_tree={spec_tests_passed}",
@@ -431,25 +435,21 @@ fn check_project_checks(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
     if required.is_empty() {
         return;
     }
-    let missing: Vec<&str> = required
-        .into_iter()
-        .filter(|check_id| {
-            let Some(tree) = input.current_code_tree_oid else {
-                return true;
-            };
-            !latest_proof_passed(input.proofs, |p| {
+    for check_id in required {
+        let passed = input.current_code_tree_oid.is_some_and(|tree| {
+            latest_proof_passed(input.proofs, |p| {
                 p.code_tree_oid == *tree
                     && matches!(&p.kind, ProofKind::ProjectCheck(id) if id == check_id)
             })
-        })
-        .collect();
-
-    if !missing.is_empty() {
-        out.push(blocker(
-            gate_for(&ProofKind::ProjectCheck(String::new())).unwrap_or_default(),
-            "Required project checks missing on current code tree",
-            format!("missing checks: {}", missing.join(", ")),
-        ));
+        });
+        if !passed {
+            let code = gate_for(&ProofKind::ProjectCheck(check_id.to_owned())).unwrap_or_default();
+            out.push(blocker(
+                &code,
+                &format!("Required project check '{check_id}' missing on current code tree"),
+                format!("missing check: {check_id}"),
+            ));
+        }
     }
 }
 

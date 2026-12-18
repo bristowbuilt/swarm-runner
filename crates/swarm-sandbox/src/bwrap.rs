@@ -27,6 +27,19 @@ pub fn render_bwrap_args(
     args: &[String],
     cwd: &Path,
 ) -> Result<Vec<String>, SandboxError> {
+    render_bwrap_args_with_path(policy, default_caches, "", program, args, cwd)
+}
+
+/// Like [`render_bwrap_args`], also protecting any directory in `extra_path_env` (such as owner
+/// `[env].path`) that sits inside a writable cache root.
+pub fn render_bwrap_args_with_path(
+    policy: &SandboxPolicy,
+    default_caches: &[PathBuf],
+    extra_path_env: &str,
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+) -> Result<Vec<String>, SandboxError> {
     if program.is_empty() || program.contains('\0') {
         return Err(SandboxError::InvalidPolicy(format!(
             "invalid program name: {program:?}"
@@ -73,7 +86,7 @@ pub fn render_bwrap_args(
         bind(&mut out, "--bind", cache, cache)?;
     }
     let mut protected: Vec<PathBuf> = Vec::new();
-    for dir in protected_bin_dirs(&caches) {
+    for dir in protected_bin_dirs(&caches, extra_path_env) {
         if let Ok(real) = canonicalize(&dir)
             && real.is_dir()
             && !protected.contains(&real)

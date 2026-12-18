@@ -24,10 +24,7 @@ pub(crate) fn proof_by_step<'a>(
     idx.checked_sub(1).and_then(|i| snapshot.proofs.get(i))
 }
 
-pub(crate) fn waivable_gate_for_step(
-    snapshot: &RunSnapshot,
-    step_id: &str,
-) -> Option<&'static str> {
+pub(crate) fn waivable_gate_for_step(snapshot: &RunSnapshot, step_id: &str) -> Option<String> {
     let proof = proof_by_step(snapshot, step_id)?;
     // Inherited baseline failures are already satisfied — never offer to waive them as new.
     if proof.inherited_from_baseline {

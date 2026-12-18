@@ -287,30 +287,62 @@ impl AppService {
         Ok(OkResponse::OK)
     }
 
-    /// Pushes a completed run's branch and opens (or refreshes) its PR. The waived gates are
-    /// the ones the run recorded when it completed.
+    /// Pushes a completed run's branch and opens (or refreshes) its PR through the same
+    /// completed-head verification path auto-land uses: the run branch tip must still match the
+    /// exact head the run completed at.
     pub async fn land_pr(
         &self,
         run_id: &RunId,
         req: PrLandRequest,
     ) -> Result<PullRequestInfo, AppError> {
         let run = self.engine.get_run(run_id).await?;
-        let repo = self.github_repo(&run.repo_id).await?;
-        let mut summary = pr_summary(&self.engine, run_id).await?;
+        let _repo = self.github_repo(&run.repo_id).await?;
+        if run.state != RunState::Completed {
+            return Err(AppError::Conflict(format!(
+                "run {} is {}, not completed",
+                run.id,
+                run.state.as_str()
+            )));
+        }
+        let summary = pr_summary(&self.engine, run_id).await?;
         let events = self.engine.list_events(run_id, None).await?;
-        summary.waived_gates = events
+        let completed = events
             .into_iter()
             .rev()
             .find_map(|stored| match stored.event {
-                DomainEvent::RunCompleted { waived_gates, .. } => Some(waived_gates),
+                event @ DomainEvent::RunCompleted { .. } => Some(event),
                 _ => None,
-            })
-            .unwrap_or_default();
-        let path = Path::new(&repo.path);
+            });
+        let completed = if let Some(event) = completed {
+            event
+        } else {
+            let head_sha = self
+                .engine
+                .snapshot(run_id)
+                .await?
+                .run_root_head
+                .ok_or_else(|| {
+                    AppError::Conflict(format!(
+                        "completed run {run_id} has no recorded head commit"
+                    ))
+                })?;
+            DomainEvent::RunCompleted {
+                run_id: run_id.clone(),
+                repo_id: run.repo_id.clone(),
+                head_sha,
+                waived_gates: Vec::new(),
+            }
+        };
         let pr = self
             .landing
-            .land_run_as_pr(path, &run, &summary, req.draft)
-            .await?;
+            .handle_domain_event(&completed, &summary, req.draft)
+            .await?
+            .ok_or_else(|| {
+                AppError::Conflict(format!(
+                    "GitHub integration is disabled for repo '{}'; enable it first",
+                    run.repo_id
+                ))
+            })?;
         Ok(pr)
     }
 

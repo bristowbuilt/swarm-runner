@@ -154,6 +154,35 @@ fn provider_probe_reports_version_and_failures() -> R {
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn discover_provider_with_env_uses_declared_path_and_passthrough() -> R {
+    use swarm_core::config::EnvConfig;
+    use swarm_drivers::providers::discover_provider_with_env;
+    let scene = Scene::new()?;
+    let bin = scene.script(
+        "claude",
+        "printf 'fake-claude %s\\n' \"${CARGO_MANIFEST_DIR:-missing}\"\n",
+    )?;
+    let bin_dir = std::path::Path::new(&bin)
+        .parent()
+        .ok_or("no parent")?
+        .to_string_lossy()
+        .into_owned();
+    let cfg = EnvConfig {
+        path: vec![bin_dir],
+        passthrough: vec!["CARGO_MANIFEST_DIR".to_owned()],
+    };
+    let health = discover_provider_with_env(DriverKind::ClaudeCli, None, &cfg);
+    assert!(health.available, "{health:?}");
+    let want_dir = std::env::var("CARGO_MANIFEST_DIR")?;
+    assert_eq!(
+        health.version.as_deref(),
+        Some(format!("fake-claude {want_dir}").as_str())
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn mock_scripts_handlers_records_and_cancels() -> R {
     let scene = Scene::new()?;

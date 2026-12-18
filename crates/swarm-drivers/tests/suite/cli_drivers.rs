@@ -78,6 +78,8 @@ async fn a_clean_exit_whose_reply_is_a_quota_notice_is_quota_exhausted() -> R {
 
 #[tokio::test]
 async fn a_silent_cli_turn_stalls_on_the_inactivity_limit() -> R {
+    // Pre-warm the process-wide login-shell PATH cache before starting the 1 s inactivity timer.
+    let _ = swarm_sandbox::platform::login_shell_path();
     let scene = Scene::new()?;
     let fake = scene.script("claude", FAKE_CLAUDE)?;
     let mut req = scene.request(DriverKind::ClaudeCli, &fake, "sleep")?;
