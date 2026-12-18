@@ -44,38 +44,44 @@ pub(crate) async fn fix(
         }
         fix_round(ctx, &round, confirmed, &fix_id, &mut fix_head).await
     };
-    let landed = match landed {
-        Ok(Some(Landing::Landed(run_root, check))) => {
-            ctx.send(SchedulerEvent::CouncilFixMerged {
+    let (event, succeeded, err) = match landed {
+        Ok(Some(Landing::Landed(run_root, check))) => (
+            Some(SchedulerEvent::CouncilFixMerged {
                 round_id: round_id.to_owned(),
                 run_root,
                 check,
-            });
-            Ok(true)
-        }
-        Ok(Some(Landing::Bounced(detail, check))) => {
-            ctx.send(SchedulerEvent::CouncilFixBounced {
+            }),
+            true,
+            None,
+        ),
+        Ok(Some(Landing::Bounced(detail, check))) => (
+            Some(SchedulerEvent::CouncilFixBounced {
                 round_id: round_id.to_owned(),
                 detail,
                 head: fix_head.clone(),
                 check,
-            });
-            Ok(false)
-        }
-        Ok(None) => Ok(false),
-        Err(err) => Err(err),
+            }),
+            false,
+            None,
+        ),
+        Ok(None) => (None, false, None),
+        Err(err) => (None, false, Some(err)),
     };
-    if !matches!(landed, Ok(true))
-        && let Some(head) = &fix_head
-    {
+    if !succeeded && let Some(head) = &fix_head {
         lock(&ctx.fix_heads).retain(|h| h != head);
     }
+    // Remove the fix worktree before emitting the landing event so `git worktree prune` does
+    // not overlap the `RunFinalChecks` worktree creation and `fix:<round>` leaves `inflight`
+    // right behind the event.
     if head.is_none()
-        && let Err(err) = ctx.workspaces.remove_ticket_worktree(&fix_id).await
+        && let Err(cleanup_err) = ctx.workspaces.remove_ticket_worktree(&fix_id).await
     {
-        tracing::debug!(%err, "fix worktree cleanup failed");
+        tracing::debug!(err = %cleanup_err, "fix worktree cleanup failed");
     }
-    landed.map(drop)
+    if let Some(event) = event {
+        ctx.send(event);
+    }
+    err.map_or(Ok(()), Err)
 }
 
 /// Lands a fix head through the merge train. It counts as reviewed from the moment it lands:

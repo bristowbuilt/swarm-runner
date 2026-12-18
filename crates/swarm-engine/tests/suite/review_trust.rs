@@ -389,6 +389,34 @@ async fn multi_batch_fault_and_budget_expiry_resume_at_remaining_batches() -> Re
         "{}",
         timeout_card.body
     );
+    let pre_resume_turns = h.engine.list_turn_usage(&run_std, false).await?;
+    let timeout_step = timeout_card
+        .reruns
+        .first()
+        .ok_or("missing timeout rerun")?
+        .step
+        .clone();
+    let timeout_id: i64 = timeout_step
+        .strip_prefix("turn-")
+        .ok_or("timeout step should be turn-<id>")?
+        .parse()?;
+    let timeout_row = pre_resume_turns
+        .iter()
+        .find(|t| t.id == timeout_id)
+        .ok_or("missing TimedOut turn_usage row for timeout card")?;
+    assert_eq!(
+        timeout_row.outcome,
+        TurnStatus::TimedOut,
+        "timeout card must name a TimedOut step row, not batch 1's Completed row: {timeout_row:?}"
+    );
+    let batch1_row = pre_resume_turns
+        .iter()
+        .find(|t| t.member.as_str() == "judge-1-1" && t.outcome == TurnStatus::Completed)
+        .ok_or("missing batch 1 Completed row")?;
+    assert_ne!(
+        timeout_row.id, batch1_row.id,
+        "batch 1 Completed row must stay distinct from batch 2 timeout row"
+    );
     h.engine
         .resolve_decision(
             &run_std,

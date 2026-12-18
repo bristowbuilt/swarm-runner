@@ -73,6 +73,14 @@ impl DiffBatch {
             .collect()
     }
 
+    /// Every file shown in this batch (complete or partial split chunk), normalized.
+    pub(crate) fn shown_paths(&self) -> Vec<String> {
+        self.chunks
+            .iter()
+            .filter_map(|c| normalize_repo_path(&c.path))
+            .collect()
+    }
+
     pub(crate) fn render_diff(&self) -> String {
         let mut out = String::new();
         for chunk in &self.chunks {
@@ -416,6 +424,29 @@ pub(crate) fn set_verifier_followup(
             followup_round: u32::try_from(round).unwrap_or(u32::MAX),
         });
     }
+}
+
+/// Computes per-batch coverage: only files delivered in full (`delivered`) count toward
+/// `reviewed_files`, and files already shown in part or full (`shown`) are not flagged in
+/// `ignored_unshown_claims` (a split file listed before its final part arrives was shown,
+/// not fabricated).
+pub(crate) fn batch_coverage(
+    files_to_review: &[String],
+    delivered: &BTreeSet<String>,
+    shown: &BTreeSet<String>,
+    generated_files: &[String],
+    claimed: &[String],
+) -> ReviewCoverage {
+    let delivered_list: Vec<String> = delivered.iter().cloned().collect();
+    let mut cov = ReviewCoverage::from_delivered_submission(
+        files_to_review.to_vec(),
+        &delivered_list,
+        generated_files.to_vec(),
+        claimed,
+    );
+    cov.ignored_unshown_claims
+        .retain(|path| !shown.contains(path));
+    cov
 }
 
 /// Persists `coverage` on the `turn_usage` step record named `turn-<id>`.

@@ -220,9 +220,15 @@ pub(crate) async fn fast_check(
         Ok::<_, EngineError>(ctx.checks.run_fast_check(&check).await?)
     }
     .await;
-    let cleanup = check_wt.cleanup().await;
+    if let Err(err) = check_wt.cleanup().await {
+        tracing::warn!(
+            run = %ctx.run_id,
+            ticket = %ticket_id,
+            %err,
+            "cannot clean up fast check worktree; leaving for end-of-run cleanup"
+        );
+    }
     let outcome = outcome?;
-    cleanup?;
     // Only a check the code failed is the builder's to fix; one that could not run is the
     // owner's (an environment card).
     if outcome.status.fault() == Some(Fault::Work) {

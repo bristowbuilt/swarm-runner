@@ -22,7 +22,7 @@ use crate::prompts::{
     AuditItem, AuditReply, JudgeReply, SUBMIT_AUDIT_VERDICTS, SUBMIT_BLIND_FINDINGS, reply_contract,
 };
 use crate::review_input::{
-    MAX_REVIEW_BATCH_BYTES, ReviewPacket, record_turn_coverage, unreviewed_from,
+    MAX_REVIEW_BATCH_BYTES, ReviewPacket, batch_coverage, record_turn_coverage, unreviewed_from,
 };
 use crate::supervisor::TurnSpec;
 use crate::time::{scoped_name, short_uuid};
@@ -100,7 +100,14 @@ pub(crate) async fn start(
             }
         }
     }
-    export.cleanup().await?;
+    if let Err(err) = export.cleanup().await {
+        tracing::warn!(
+            run = %ctx.run_id,
+            round = %round_id,
+            %err,
+            "cannot clean up blind export directory"
+        );
+    }
     // Deliver submissions right before returning so `CouncilJudgeSubmitted` and `Msg::Done`
     // enqueue back-to-back with no async cleanup gap holding the judge in `inflight`.
     for event in submissions {
@@ -145,8 +152,8 @@ async fn judge_turn(
         .unwrap_or_default();
     let mut state = JudgeState {
         spent: Duration::ZERO,
-        last_step: String::new(),
         delivered: initial_covered.clone(),
+        shown: initial_covered.clone(),
         covered: initial_covered,
         ignored_unshown: initial_ignored,
         findings: followup
@@ -220,17 +227,19 @@ async fn run_judge_pass(
             if idx > 0 && remaining.is_zero() {
                 ctx.report_turn_timeout(
                     turn,
-                    state.last_step.clone(),
+                    String::new(),
                     "blind judge reached its time limit before finishing all review batches",
                 )
                 .await?;
                 return Ok(false);
             }
+            state.shown.extend(batch.shown_paths());
             state.delivered.extend(batch.completed_paths());
             turn.timeout_cap = Some(remaining);
             turn.brief =
                 compose_blind_judge_brief(ctx, packet, batch, idx + 1, batches.len(), None);
-            if !run_judge_batch(ctx, turn, state).await? {
+            let next_round = usize::from(idx + 1 == batches.len());
+            if !run_judge_batch(ctx, turn, state, next_round).await? {
                 return Ok(false);
             }
         }
@@ -249,12 +258,13 @@ async fn run_judge_pass(
             if remaining.is_zero() {
                 ctx.report_turn_timeout(
                     turn,
-                    state.last_step.clone(),
+                    String::new(),
                     "blind judge reached its time limit before coverage follow-up",
                 )
                 .await?;
                 return Ok(false);
             }
+            state.shown.extend(batch.shown_paths());
             state.delivered.extend(batch.completed_paths());
             turn.timeout_cap = Some(remaining);
             turn.brief = compose_blind_judge_brief(
@@ -265,7 +275,8 @@ async fn run_judge_pass(
                 follow_batches.len(),
                 Some(&missing),
             );
-            if !run_judge_batch(ctx, turn, state).await? {
+            let next_round = followups + usize::from(idx + 1 == follow_batches.len());
+            if !run_judge_batch(ctx, turn, state, next_round).await? {
                 return Ok(false);
             }
         }
@@ -274,8 +285,8 @@ async fn run_judge_pass(
 
 struct JudgeState {
     spent: Duration,
-    last_step: String,
     delivered: BTreeSet<String>,
+    shown: BTreeSet<String>,
     covered: BTreeSet<String>,
     ignored_unshown: BTreeSet<String>,
     findings: Vec<JudgeFindingInput>,
@@ -296,25 +307,34 @@ fn set_judge_followup(step: &mut SchedulerAction, state: &JudgeState, round: usi
 
 async fn run_judge_batch(
     ctx: &RunCtx,
-    turn: &TurnSpec,
+    turn: &mut TurnSpec,
     state: &mut JudgeState,
+    next_round: usize,
 ) -> Result<bool, EngineError> {
     let Some(parsed) = ctx.run_turn_parsed_reply::<JudgeReply>(turn).await? else {
         return Ok(false);
     };
-    let delivered_list: Vec<String> = state.delivered.iter().cloned().collect();
-    let cov = ReviewCoverage::from_delivered_submission(
-        state.files.clone(),
-        &delivered_list,
-        state.generated.clone(),
+    let cov = batch_coverage(
+        &state.files,
+        &state.delivered,
+        &state.shown,
+        &state.generated,
         &parsed.value.reviewed_files,
     );
     record_turn_coverage(ctx, &parsed.step, &cov).await?;
-    state.last_step = parsed.step;
     state.spent = state.spent.saturating_add(parsed.spent);
     state.covered.extend(cov.reviewed_files);
     state.ignored_unshown.extend(cov.ignored_unshown_claims);
     push_unique_findings(&mut state.findings, parsed.value.findings);
+    // Persist post-batch coverage and findings on this completed step before the next batch
+    // begins, so a Hub stop during batch k+1 resumes from batch k's finished state.
+    set_judge_followup(&mut turn.step, state, next_round);
+    let _ = ctx
+        .submit(SchedulerEvent::StepRecorded {
+            step: parsed.step,
+            action: turn.step.clone(),
+        })
+        .await;
     Ok(true)
 }
 

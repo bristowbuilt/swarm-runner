@@ -14,6 +14,20 @@ use swarm_store::RunStore;
 
 use crate::common::{Harness, Res, Script, WAIT, spec};
 
+async fn assert_completed(h: &Harness, run: &swarm_core::ids::RunId) -> Res<()> {
+    let state = h.engine.wait_for_run(run, WAIT).await?;
+    if state != RunState::Completed {
+        let snap = h.engine.snapshot(run).await?;
+        let msgs = h.engine.list_messages(run, None, None).await?;
+        return Err(format!(
+            "expected Completed, got {state:?}; pause_reason={:?}; decisions={:?}; messages={msgs:?}",
+            snap.pause_reason, snap.decisions
+        )
+        .into());
+    }
+    Ok(())
+}
+
 /// Cross-family plan gate, cross-family blind judges, trace audit and fix builder.
 fn assert_batch_council_topology(reqs: &[TurnRequest]) {
     let plan_reviews: Vec<_> = reqs
@@ -90,10 +104,7 @@ async fn standard_pipeline_with_two_family_council_and_fix_round() -> Res<()> {
             None,
         ))
         .await?;
-    assert_eq!(
-        h.engine.wait_for_run(&run, WAIT).await?,
-        RunState::Completed
-    );
+    assert_completed(&h, &run).await?;
     let snap = h.engine.snapshot(&run).await?;
     assert!(snap.tickets.iter().all(|t| t.state == TicketState::Merged));
     assert_eq!(snap.specs.len(), 0);
@@ -145,10 +156,7 @@ async fn single_family_degrades_to_one_blinded_judge() -> Res<()> {
             None,
         ))
         .await?;
-    assert_eq!(
-        h.engine.wait_for_run(&run, WAIT).await?,
-        RunState::Completed
-    );
+    assert_completed(&h, &run).await?;
     let snap = h.engine.snapshot(&run).await?;
     let round = snap.council.as_ref().ok_or("no council")?;
     assert!(round.degraded_single_family);
@@ -183,10 +191,7 @@ async fn trace_audit_brief_includes_base_sha_changed_files_and_diff() -> Res<()>
             None,
         ))
         .await?;
-    assert_eq!(
-        h.engine.wait_for_run(&run, WAIT).await?,
-        RunState::Completed
-    );
+    assert_completed(&h, &run).await?;
     let base_sha = h.engine.get_run(&run).await?.base_sha;
     let audits: Vec<_> = h
         .mock
@@ -347,10 +352,7 @@ async fn completed_judge_reruns_while_sibling_inflight_and_conflicts_with_trace_
         .ok_or("expected in-flight trace audit conflict")?;
     assert!(err.to_string().contains("council trace audit"), "{err}");
     hold_audit.store(false, Ordering::SeqCst);
-    assert_eq!(
-        h.engine.wait_for_run(&run, WAIT).await?,
-        RunState::Completed
-    );
+    assert_completed(&h, &run).await?;
     h.engine.shutdown().await;
     Ok(())
 }
@@ -403,10 +405,7 @@ async fn surviving_findings_escalation_grants_one_more_fix_round_and_completes()
             },
         )
         .await?;
-    assert_eq!(
-        h.engine.wait_for_run(&run, WAIT).await?,
-        RunState::Completed
-    );
+    assert_completed(&h, &run).await?;
     let done = h.engine.snapshot(&run).await?;
     assert_eq!(done.completed_council_fix_rounds, 1);
     assert!(

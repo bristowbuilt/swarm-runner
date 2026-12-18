@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use swarm_checks::ProjectCheckRegistry;
+use swarm_core::gates::ProofKind;
 use swarm_core::ports::{TurnOutcome, TurnRequest, TurnStatus};
 use swarm_core::scheduler::RunState;
 use swarm_core::types::{Rigour, RoleId, UsageMetrics, VerifierLens};
@@ -18,7 +19,9 @@ use swarm_drivers::{DriverError, DriverExecutor, MockDriverExecutor};
 use swarm_engine::EngineManager;
 use tokio::sync::watch;
 
-use crate::common::{Res, Script, WAIT, commit_all, engine_options, git, respond, spec, write};
+use crate::common::{
+    Harness, Res, Script, WAIT, commit_all, engine_options, git, respond, spec, write,
+};
 
 /// A Rust repository with NO committed `Cargo.lock` (and `Cargo.lock` not gitignored):
 /// 1. Baseline `full_check` runs `cargo` and creates `Cargo.lock` inside its detached check
@@ -408,5 +411,68 @@ async fn rescued_mcp_submission_records_elapsed_duration_and_preserves_driver_us
     );
 
     engine.shutdown().await;
+    Ok(())
+}
+
+/// A check-worktree cleanup failure (e.g. a non-writable directory left behind by a check)
+/// must log and leave cleanup for end-of-run `cleanup_check_worktrees()`, never discarding the
+/// completed check result or halting the run.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_check_worktree_cleanup_does_not_discard_check_result() -> Res<()> {
+    let h = Harness::new(true, Script::default()).await?;
+    write(
+        &h.repo,
+        ".swarm/jigs/sh/check",
+        "#!/bin/sh\n\
+         case \"$PWD\" in\n\
+           */checks/*)\n\
+             mkdir -p locked-artifact\n\
+             echo ok > locked-artifact/out.txt\n\
+             chmod 500 locked-artifact\n\
+             ;;\n\
+         esac\n\
+         exit 0\n",
+    )?;
+    commit_all(
+        &h.repo,
+        "jig leaves non-writable artifact dir in check worktree",
+    )?;
+
+    let run = h
+        .engine
+        .launch_run(spec(
+            &h.repo_entry.id,
+            "cleanup-err",
+            "tickets: c1",
+            Rigour::Fast,
+            None,
+        ))
+        .await?;
+    let state = h.engine.wait_for_run(&run, WAIT).await?;
+    let snap = h.engine.snapshot(&run).await?;
+    // Restore write bits inside the temp workspaces before TempDir drops.
+    let _ = std::process::Command::new("chmod")
+        .args(["-R", "u+w"])
+        .arg(h.home.join("workspaces"))
+        .status();
+    assert_eq!(
+        state,
+        RunState::Completed,
+        "cleanup failure must not discard completed checks or halt the run: decisions={:?}",
+        snap.decisions
+    );
+    assert!(
+        snap.decisions.is_empty(),
+        "no halt card expected: {:?}",
+        snap.decisions
+    );
+    assert!(
+        snap.proofs
+            .iter()
+            .any(|p| p.kind == ProofKind::FullCheck && p.passed),
+        "passing final check must be recorded"
+    );
+    h.engine.shutdown().await;
     Ok(())
 }
