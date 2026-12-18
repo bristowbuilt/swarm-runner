@@ -3,6 +3,14 @@
 # Exit codes: 0 = pass, 1 = code/type/lint/test failure, 2 = missing tool or invalid args.
 set -u
 
+report_dir="${SWARM_CHECK_REPORT_DIR:-}"
+report_nonce=""
+unset SWARM_CHECK_REPORT_DIR
+if [ -n "$report_dir" ] && [ -r "$report_dir/nonce" ]; then
+  report_nonce=$(cat "$report_dir/nonce")
+  rm -f "$report_dir/nonce"
+fi
+
 base=""
 mode="${SWARM_CHECK_MODE:-full}"
 while [ "$#" -gt 0 ]; do
@@ -71,7 +79,7 @@ if [ ! -d "$dir" ]; then
   echo "typescript jig: target directory '$dir' does not exist"
   exit 2
 fi
-dir=$(cd "$dir" && pwd)
+dir=$(cd "$dir" && pwd -P)
 
 if [ -n "$base" ]; then
   if ! git -C "$dir" rev-parse --verify "${base}^{commit}" >/dev/null 2>&1; then
@@ -163,18 +171,26 @@ append_report() {
   fi
 }
 
-sanitize_out() {
-  printf '%s\n' "$1" | grep -Ev '^__SWARM_CHECK_REPORT_' || true
+write_report() {
+  if [ -n "$report_dir" ] && [ -n "$report_nonce" ]; then
+    printf 'nonce:%s\n%s' "$report_nonce" "$report" > "$report_dir/report"
+  fi
 }
 
 record_stage_details() {
   stage="$1"
   body="$2"
   append_report "stage:${stage}"
-  parsed=$(printf '%s\n' "$body" | awk '
-    /^__SWARM_CHECK_REPORT_/ { next }
+  parsed=$(printf '%s\n' "$body" | awk -v root="$dir/" '
     {
       l = $0
+      gsub(/\033\[[0-9;]*[A-Za-z]/, "", l)
+      sub(/\r$/, "", l)
+      if (root != "/") {
+        while ((pos = index(l, root)) > 0) {
+          l = substr(l, 1, pos - 1) substr(l, pos + length(root))
+        }
+      }
       sub(/^[[:space:]]+/, "", l)
       sub(/[[:space:]]+$/, "", l)
       if (l == "") next
@@ -188,15 +204,299 @@ record_stage_details() {
   append_report "$parsed"
 }
 
+record_ts_test() {
+  parsed=$(printf '%s\n' "$1" | awk -v root="$dir/" '
+    function strip_root(p) {
+      if (root != "/" && index(p, root) == 1) {
+        return substr(p, length(root) + 1)
+      }
+      return p
+    }
+    function flush_tap() {
+      if (!in_tap_yaml) return
+      in_tap_yaml = 0
+      if (tap_type == "suite") {
+        if (tap_fail_type != "subtestsFailed") tap_err = 1
+      } else if (tap_type == "test") {
+        if (tap_file == "" || tap_name == "") {
+          tap_err = 1
+        } else {
+          q = tap_file "::" tap_name
+          if (seen_tap[q]++) tap_dup = 1
+          else tap_tests[++tap_n] = q
+        }
+      } else {
+        tap_err = 1
+      }
+      tap_type = ""; tap_fail_type = ""; tap_file = ""; tap_name = ""
+    }
+    {
+      raw = $0
+      gsub(/\033\[[0-9;]*[A-Za-z]/, "", raw)
+      sub(/\r$/, "", raw)
+      line = raw
+      sub(/^[[:space:]]+/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      indent = length(raw) - length(line)
+      if (raw ~ /[[:space:]]$/) {
+        tmp_l = raw; sub(/^[[:space:]]+/, "", tmp_l)
+        indent = length(raw) - length(tmp_l)
+      }
+
+      # --- node --test (TAP version 13, default under non-TTY) ---
+      if (line == "TAP version 13") {
+        saw_tap = 1
+        next
+      }
+      if (saw_tap) {
+        if (in_tap_yaml) {
+          if (line == "...") {
+            flush_tap()
+            next
+          }
+          if (line ~ /^type:[[:space:]]*/) {
+            v = line; sub(/^type:[[:space:]]*/, "", v); gsub(/^'\''|'\''$/, "", v)
+            tap_type = v
+            next
+          }
+          if (line ~ /^failureType:[[:space:]]*/) {
+            v = line; sub(/^failureType:[[:space:]]*/, "", v); gsub(/^'\''|'\''$/, "", v)
+            tap_fail_type = v
+            next
+          }
+          if (line ~ /^location:[[:space:]]*/) {
+            v = line; sub(/^location:[[:space:]]*/, "", v); gsub(/^'\''|'\''$/, "", v)
+            sub(/:[0-9]+:[0-9]+$/, "", v)
+            tap_file = strip_root(v)
+            next
+          }
+          next
+        }
+        if (line ~ /^# Subtest: /) {
+          s = line; sub(/^# Subtest: /, "", s)
+          tap_sub[indent] = s
+          for (k in tap_sub) {
+            if ((k + 0) > indent) delete tap_sub[k]
+          }
+          next
+        }
+        if (line ~ /^not ok [0-9]+ - /) {
+          t = line; sub(/^not ok [0-9]+ - /, "", t)
+          sub(/[[:space:]]+$/, "", t)
+          prefix = ""
+          for (lv = 0; lv < indent; lv += 4) {
+            if (lv in tap_sub) {
+              prefix = (prefix == "" ? tap_sub[lv] : prefix "::" tap_sub[lv])
+            }
+          }
+          tap_pending = (prefix == "" ? t : prefix "::" t)
+          tap_has_pending = 1
+          next
+        }
+        if (tap_has_pending && line == "---") {
+          in_tap_yaml = 1
+          tap_name = tap_pending
+          tap_has_pending = 0
+          tap_type = ""; tap_fail_type = ""; tap_file = ""
+          next
+        }
+        if (tap_has_pending) {
+          tap_err = 1
+          tap_has_pending = 0
+        }
+        if (line ~ /^# fail [0-9]+$/) {
+          s = line; sub(/^# fail /, "", s)
+          tap_rep = s + 0
+          next
+        }
+        if (line ~ /^# cancelled [0-9]+$/) {
+          s = line; sub(/^# cancelled /, "", s)
+          if ((s + 0) > 0) tap_err = 1
+          next
+        }
+        next
+      }
+
+      # --- node --test (spec reporter) ---
+      if (line ~ /^ℹ fail [0-9]+$/) {
+        s = line; sub(/^ℹ fail /, "", s)
+        node_rep = s + 0
+        saw_node = 1
+        next
+      }
+      if (line ~ /^ℹ cancelled [0-9]+$/) {
+        s = line; sub(/^ℹ cancelled /, "", s)
+        if ((s + 0) > 0) node_err = 1
+        saw_node = 1
+        next
+      }
+      if (line == "✖ failing tests:") {
+        in_node_fail = 1
+        saw_node = 1
+        next
+      }
+      if (in_node_fail && line ~ /^test at /) {
+        f = line
+        sub(/^test at /, "", f)
+        sub(/:[0-9]+:[0-9]+$/, "", f)
+        node_file = strip_root(f)
+        next
+      }
+      if (in_node_fail && line ~ /^✖ / && node_file != "") {
+        t = line
+        sub(/^✖ /, "", t)
+        sub(/ \([0-9.]+m?s\)$/, "", t)
+        sub(/[[:space:]]+$/, "", t)
+        q = node_file "::" t
+        node_file = ""
+        if (t != "") {
+          if (seen_node[q]++) node_dup = 1
+          else node_tests[++node_n] = q
+        }
+        next
+      }
+
+      # --- bun test ---
+      if (raw ~ /^[^[:space:]][^ ]*\.[A-Za-z0-9]+:$/) {
+        bun_file = raw
+        sub(/:$/, "", bun_file)
+        next
+      }
+      if (line ~ /^\(fail\) /) {
+        saw_bun = 1
+        t = line
+        sub(/^\(fail\) /, "", t)
+        sub(/ \[[0-9.]+m?s\]$/, "", t)
+        sub(/[[:space:]]+$/, "", t)
+        if (bun_file == "" || t == "") {
+          bun_err = 1
+        } else {
+          q = bun_file "::" t
+          if (seen_bun[q]++) bun_dup = 1
+          else bun_tests[++bun_n] = q
+        }
+        next
+      }
+      if (line ~ /^[0-9]+ fail$/) {
+        s = line; sub(/ fail$/, "", s)
+        bun_rep = s + 0
+        saw_bun = 1
+        next
+      }
+      if (line ~ /^[0-9]+ errors?$/ && !(line ~ /^0 errors?$/)) {
+        bun_err = 1
+      }
+      if (line ~ /^Ran [0-9]+ tests? across /) {
+        saw_bun_ran = 1
+        next
+      }
+
+      # --- vitest ---
+      if (line ~ /Failed Suites/ || line ~ /^Errors[[:space:]]+[1-9][0-9]* error/) {
+        vitest_err = 1
+        saw_vitest = 1
+        next
+      }
+      if (line ~ /^FAIL[[:space:]]+.* \[ .* \]$/) {
+        vitest_err = 1
+        saw_vitest = 1
+        next
+      }
+      if (line ~ /^FAIL[[:space:]]+/ && index(line, " > ") > 0) {
+        saw_vitest = 1
+        t = line
+        sub(/^FAIL[[:space:]]+/, "", t)
+        sub(/[[:space:]]+[0-9.]+m?s$/, "", t)
+        sub(/[[:space:]]+$/, "", t)
+        if (t != "") {
+          if (seen_vitest[t]++) vitest_dup = 1
+          else vitest_tests[++vitest_n] = t
+        }
+        next
+      }
+      if (line ~ /^Tests[[:space:]]{2,}/ && match(line, /[0-9]+ failed/)) {
+        saw_vitest = 1
+        s = substr(line, RSTART, RLENGTH)
+        sub(/ failed$/, "", s)
+        vitest_rep = s + 0
+        next
+      }
+
+      # --- jest ---
+      if (raw ~ /^FAIL[[:space:]]+/ && index(line, " > ") == 0) {
+        saw_jest = 1
+        f = line
+        sub(/^FAIL[[:space:]]+/, "", f)
+        sub(/ \([0-9.]+ ?m?s\)$/, "", f)
+        sub(/[[:space:]]+$/, "", f)
+        jest_file = f
+        next
+      }
+      if (line ~ /^●[[:space:]]+/) {
+        saw_jest = 1
+        t = line
+        sub(/^●[[:space:]]+/, "", t)
+        sub(/[[:space:]]+$/, "", t)
+        if (t == "Test suite failed to run" || jest_file == "") {
+          jest_err = 1
+        } else {
+          q = jest_file "::" t
+          if (seen_jest[q]++) jest_dup = 1
+          else jest_tests[++jest_n] = q
+        }
+        next
+      }
+      if (line ~ /^Tests:[[:space:]]+/ && match(line, /[0-9]+ failed/)) {
+        saw_jest = 1
+        s = substr(line, RSTART, RLENGTH)
+        sub(/ failed$/, "", s)
+        jest_rep = s + 0
+        next
+      }
+      if (line ~ /^Test Suites:[[:space:]]+.*failed/) {
+        saw_jest = 1
+      }
+    }
+    END {
+      if (in_tap_yaml) tap_err = 1
+      if (tap_has_pending) tap_err = 1
+      if (saw_tap && tap_err == 0 && tap_dup == 0 && tap_rep > 0 && tap_n == tap_rep) {
+        print "stage:typescript:test"
+        for (i = 1; i <= tap_n; i++) print "test:node:" tap_tests[i]
+      } else if (saw_node && node_err == 0 && node_dup == 0 && node_rep > 0 && node_n == node_rep) {
+        print "stage:typescript:test"
+        for (i = 1; i <= node_n; i++) print "test:node:" node_tests[i]
+      } else if (saw_bun && saw_bun_ran && bun_err == 0 && bun_dup == 0 && bun_rep > 0 && bun_n == bun_rep) {
+        print "stage:typescript:test"
+        for (i = 1; i <= bun_n; i++) print "test:bun:" bun_tests[i]
+      } else if (saw_vitest && vitest_err == 0 && vitest_dup == 0 && vitest_rep > 0 && vitest_n == vitest_rep) {
+        print "stage:typescript:test"
+        for (i = 1; i <= vitest_n; i++) print "test:vitest:" vitest_tests[i]
+      } else if (saw_jest && jest_err == 0 && jest_dup == 0 && jest_rep > 0 && jest_n == jest_rep) {
+        print "stage:typescript:test"
+        for (i = 1; i <= jest_n; i++) print "test:jest:" jest_tests[i]
+      } else {
+        print "stage:typescript:test_unparsed"
+        print "unparsed:1"
+      }
+    }
+  ')
+  append_report "$parsed"
+}
+
 run_step() {
   stage="$1"
   label="$2"
   shift 2
   echo "+ ${label}"
-  if ! out=$(cd "$dir" && CI=true "$@" 2>&1 </dev/null); then
+  if ! out=$(cd "$dir" && NO_COLOR=1 CI=true "$@" 2>&1 </dev/null); then
     echo "typescript jig: ${label} failed:"
-    sanitize_out "$out" | tail -n 40
-    record_stage_details "typescript:${stage}" "$out"
+    printf '%s\n' "$out" | tail -n 40
+    if [ "$stage" = "test" ]; then
+      record_ts_test "$out"
+    else
+      record_stage_details "typescript:${stage}" "$out"
+    fi
     failed=1
   fi
 }
@@ -283,7 +583,7 @@ if [ -n "$tc_pid" ]; then
   if ! wait "$tc_pid"; then
     echo "typescript jig: ${tc_label} failed:"
     tc_out=$(cat "$tmp_dir/tc.out")
-    sanitize_out "$tc_out" | tail -n 40
+    printf '%s\n' "$tc_out" | tail -n 40
     record_stage_details "typescript:typecheck" "$tc_out"
     failed=1
   fi
@@ -293,7 +593,7 @@ if [ -n "$lint_pid" ]; then
   if ! wait "$lint_pid"; then
     echo "typescript jig: ${lint_label} failed:"
     lint_out=$(cat "$tmp_dir/lint.out")
-    sanitize_out "$lint_out" | tail -n 40
+    printf '%s\n' "$lint_out" | tail -n 40
     record_stage_details "typescript:lint" "$lint_out"
     failed=1
   fi
@@ -312,7 +612,7 @@ if [ "$mode" = "full" ]; then
 fi
 
 if [ -n "$failed" ]; then
-  printf '__SWARM_CHECK_REPORT_BEGIN__\n%s__SWARM_CHECK_REPORT_END__\n' "$report"
+  write_report
   exit 1
 fi
 exit 0

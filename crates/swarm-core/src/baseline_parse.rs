@@ -1,13 +1,14 @@
-//! Pure parsing helpers for [`crate::baseline::FailureSignature`]: structured jig reports,
-//! test-runner failure parsers (Rust libtest normal & `--quiet`, `cargo-nextest`, `pytest`,
-//! `go test`, Swift `XCTest`, Jest/Vitest), truncation detection, and non-test residual lines.
+//! Pure parsing helpers for [`crate::baseline::FailureSignature`]: authenticated out-of-band
+//! structured jig reports, residual line filtering, truncation detection, and summary command
+//! extraction.
 
 use std::collections::BTreeSet;
 
-/// Opening sentinel for a structured failure report emitted at the end of a built-in jig.
-pub const STRUCTURED_REPORT_BEGIN: &str = "__SWARM_CHECK_REPORT_BEGIN__";
-/// Closing sentinel for a structured failure report emitted at the end of a built-in jig.
-pub const STRUCTURED_REPORT_END: &str = "__SWARM_CHECK_REPORT_END__";
+use crate::baseline_runners::{
+    extract_tests_and_counts, is_volatile_summary_line, parse_cargo_rerun_target,
+    parse_pytest_fail_line, parse_single_test_failure,
+};
+
 /// Maximum non-test output lines kept in a [`crate::baseline::FailureSignature`]. Exceeding
 /// this marks the signature `truncated = true` so comparison fails closed as `New`.
 pub(crate) const MAX_SIGNATURE_LINES: usize = 200;
@@ -19,19 +20,7 @@ pub(crate) struct ParsedOutput {
     pub tests: BTreeSet<String>,
     pub lines: BTreeSet<String>,
     pub truncated: bool,
-}
-
-/// Removes a trailing structured report block from `output` for human-facing excerpts.
-pub fn strip_structured_report(output: &str) -> String {
-    let trimmed = output.trim_end();
-    let Some(end_stripped) = trimmed.strip_suffix(STRUCTURED_REPORT_END) else {
-        return output.to_owned();
-    };
-    let Some(begin_idx) = end_stripped.rfind(STRUCTURED_REPORT_BEGIN) else {
-        return output.to_owned();
-    };
-    let prefix = &end_stripped[..begin_idx];
-    prefix.trim_end().to_owned()
+    pub unparsed: bool,
 }
 
 /// Returns `true` if `output` contains known capture/excerpt truncation markers.
@@ -43,35 +32,25 @@ pub(crate) fn has_truncation_marker(output: &str) -> bool {
     })
 }
 
-/// Parses one command's output (preferring a trailing structured jig report when present).
-pub(crate) fn parse_command_output(label: &str, output: &str, truncated: bool) -> ParsedOutput {
+/// Parses one command's output. Only an out-of-band `structured_report` authenticated by the
+/// check runner for a built-in jig is treated as structured; raw command output is always
+/// parsed through the unstructured, fail-closed path.
+pub(crate) fn parse_command_output(
+    label: &str,
+    output: &str,
+    truncated: bool,
+    structured_report: Option<&str>,
+) -> ParsedOutput {
     let mut out = ParsedOutput {
         truncated: truncated || has_truncation_marker(output),
         ..ParsedOutput::default()
     };
-    if let Some(body) = trailing_structured_report(output) {
+    if let Some(body) = structured_report {
         parse_structured_body(label, body, &mut out);
         return out;
     }
     parse_unstructured(label, output, &mut out);
     out
-}
-
-/// Extracts the body of a trailing structured report block (only when it ends the output,
-/// preventing untrusted test stdout from spoofing an earlier report block).
-fn trailing_structured_report(output: &str) -> Option<&str> {
-    let trimmed = output.trim_end();
-    let before_end = trimmed.strip_suffix(STRUCTURED_REPORT_END)?;
-    let before_end = before_end.strip_suffix('\n').unwrap_or(before_end);
-    let begin_idx = before_end.rfind(STRUCTURED_REPORT_BEGIN)?;
-    if begin_idx > 0 && before_end.as_bytes()[begin_idx - 1] != b'\n' {
-        return None;
-    }
-    let after_begin = &before_end[begin_idx + STRUCTURED_REPORT_BEGIN.len()..];
-    if !after_begin.is_empty() && !after_begin.starts_with('\n') {
-        return None;
-    }
-    Some(after_begin.trim_start_matches('\n'))
 }
 
 fn parse_structured_body(label: &str, body: &str, out: &mut ParsedOutput) {
@@ -84,6 +63,9 @@ fn parse_structured_body(label: &str, body: &str, out: &mut ParsedOutput) {
         if let Some(stage) = line.strip_prefix("stage:") {
             let stage = stage.trim();
             if !stage.is_empty() {
+                if is_unparsed_stage(stage) {
+                    out.unparsed = true;
+                }
                 out.stages.insert(stage.to_owned());
                 saw_any = true;
             }
@@ -95,28 +77,34 @@ fn parse_structured_body(label: &str, body: &str, out: &mut ParsedOutput) {
             }
         } else if let Some(detail) = line.strip_prefix("detail:") {
             let detail = detail.trim();
-            if !detail.is_empty() {
+            if !detail.is_empty() && !is_volatile_summary_line(detail) {
                 push_bounded_line(&mut out.lines, &mut out.truncated, scoped(label, detail));
                 saw_any = true;
             }
+        } else if line == "unparsed:1" {
+            out.unparsed = true;
+            saw_any = true;
         } else if line == "truncated:1" {
             out.truncated = true;
             saw_any = true;
         }
     }
     if !saw_any {
-        out.truncated = true;
+        out.unparsed = true;
     }
 }
 
+fn is_unparsed_stage(stage: &str) -> bool {
+    stage == "unparsed_test_failure"
+        || stage.ends_with(":unparsed_test_failure")
+        || stage.ends_with(":test_unparsed")
+}
+
 fn parse_unstructured(label: &str, output: &str, out: &mut ParsedOutput) {
-    let (tests, extracted_count, libtest_reported_failed, nextest_reported_failed, bad_summary) =
-        extract_tests_and_counts(output);
-    out.tests = tests;
-    if bad_summary
-        || (libtest_reported_failed > 0 && extracted_count < libtest_reported_failed)
-        || (nextest_reported_failed > 0 && out.tests.len() < nextest_reported_failed)
-    {
+    let extracted = extract_tests_and_counts(output);
+    out.tests = extracted.tests;
+    if extracted.unparsed {
+        out.unparsed = true;
         let stage = if label.is_empty() {
             "unparsed_test_failure".to_owned()
         } else {
@@ -127,7 +115,7 @@ fn parse_unstructured(label: &str, output: &str, out: &mut ParsedOutput) {
     if out.tests.is_empty() {
         for raw in output.lines() {
             let line = raw.trim();
-            if line.is_empty() || is_section_header(line) {
+            if line.is_empty() || is_section_header(line) || is_volatile_summary_line(line) {
                 continue;
             }
             push_bounded_line(&mut out.lines, &mut out.truncated, scoped(label, line));
@@ -148,7 +136,7 @@ fn parse_unstructured(label: &str, output: &str, out: &mut ParsedOutput) {
         if let Some(rest) = line.strip_prefix("---- ")
             && let Some(name) = rest.strip_suffix(" stdout ----")
         {
-            in_test_stdout = out.tests.contains(name.trim());
+            in_test_stdout = matches_known_test(name.trim(), &out.tests);
             continue;
         }
         if line == "failures:" || line.starts_with("test result:") {
@@ -171,6 +159,13 @@ fn parse_unstructured(label: &str, output: &str, out: &mut ParsedOutput) {
         }
         push_bounded_line(&mut out.lines, &mut out.truncated, scoped(label, line));
     }
+}
+
+fn matches_known_test(bare: &str, known: &BTreeSet<String>) -> bool {
+    known.contains(bare)
+        || known
+            .iter()
+            .any(|k| k.ends_with(&format!("::{bare}")) || k.ends_with(&format!(" {bare}")))
 }
 
 fn push_bounded_line(lines: &mut BTreeSet<String>, truncated: &mut bool, entry: String) {
@@ -201,161 +196,17 @@ fn is_cargo_target_failed_header(line: &str) -> bool {
         && (line.contains(" target failed:") || line.contains(" targets failed:"))
 }
 
-/// Extracts failing test names and runner-reported failure counts from standard test output.
-fn extract_tests_and_counts(output: &str) -> (BTreeSet<String>, usize, usize, usize, bool) {
-    let mut tests = BTreeSet::new();
-    let mut extracted_libtest_count = 0usize;
-    let mut libtest_reported_failed = 0usize;
-    let mut nextest_reported_failed = 0usize;
-    let mut bad_summary = false;
-    let mut in_failures_list = false;
-
-    for raw in output.lines() {
-        let line = raw.trim();
-        if in_failures_list {
-            if raw.starts_with("    ") && !line.is_empty() && !line.starts_with("---- ") {
-                tests.insert(line.to_owned());
-                extracted_libtest_count = extracted_libtest_count.saturating_add(1);
-                continue;
-            }
-            in_failures_list = false;
-        }
-        if line == "failures:" {
-            in_failures_list = true;
-            continue;
-        }
-        if let Some(n) = parse_libtest_failed_count(line) {
-            libtest_reported_failed = libtest_reported_failed.saturating_add(n);
-            continue;
-        }
-        if let Some((n, non_fail_issue)) = parse_nextest_summary(line) {
-            nextest_reported_failed = nextest_reported_failed.saturating_add(n);
-            bad_summary |= non_fail_issue;
-            continue;
-        }
-        if let Some(name) = parse_single_test_failure(line) {
-            tests.insert(name);
-        }
-    }
-    let count = extracted_libtest_count.max(tests.len());
-    (
-        tests,
-        count,
-        libtest_reported_failed,
-        nextest_reported_failed,
-        bad_summary,
-    )
-}
-
-fn parse_single_test_failure(line: &str) -> Option<String> {
-    // Rust `cargo test` / libtest normal: `test module::name ... FAILED`
-    if let Some(rest) = line.strip_prefix("test ")
-        && let Some(name) = rest.strip_suffix(" ... FAILED")
-    {
-        let name = name.trim();
-        if !name.is_empty() {
-            return Some(name.to_owned());
-        }
-    }
-    // Rust `cargo test --quiet` (Rust 1.88+): `module::name --- FAILED`
-    if let Some(name) = line.strip_suffix(" --- FAILED") {
-        let name = name.trim();
-        if !name.is_empty() && !name.contains(' ') {
-            return Some(name.to_owned());
-        }
-    }
-    // Rust `cargo nextest`: `FAIL [   0.006s] (2/2) pkg tests::name` or `FAIL [   0.006s] pkg name`
-    if let Some(name) = parse_nextest_fail_line(line) {
-        return Some(name);
-    }
-    // pytest: `FAILED path/to/test.py::test_name` (optionally followed by ` - reason`)
-    if let Some(rest) = line.strip_prefix("FAILED ") {
-        let node = rest.split(" - ").next().unwrap_or(rest).trim();
-        if !node.is_empty() && !node.starts_with('(') {
-            return Some(node.to_owned());
-        }
-    }
-    // Go: `--- FAIL: TestName (0.00s)`
-    if let Some(rest) = line.strip_prefix("--- FAIL: ") {
-        let name = rest.split_whitespace().next().unwrap_or("").trim();
-        if !name.is_empty() {
-            return Some(name.to_owned());
-        }
-    }
-    // Swift XCTest: `Test Case '-[Suite testName]' failed (0.01 seconds).`
-    if let Some(rest) = line.strip_prefix("Test Case '")
-        && let Some((name, after)) = rest.split_once("' ")
-        && after.starts_with("failed")
-    {
-        let name = name.trim();
-        if !name.is_empty() {
-            return Some(name.to_owned());
-        }
-    }
-    // Jest / Vitest: `× test name` / `✕ test name` / `FAIL: ` / `FAILED: `
-    for prefix in ["× ", "✕ ", "FAIL: ", "FAILED: "] {
-        if let Some(rest) = line.strip_prefix(prefix) {
-            let name = rest.trim();
-            if !name.is_empty() {
-                return Some(name.to_owned());
-            }
-        }
-    }
-    None
-}
-
-fn parse_nextest_fail_line(line: &str) -> Option<String> {
-    let rest = line.strip_prefix("FAIL [")?;
-    let (_, after_bracket) = rest.split_once(']')?;
-    let mut body = after_bracket.trim();
-    if let Some(paren) = body.strip_prefix('(')
-        && let Some((_, after_paren)) = paren.split_once(')')
-    {
-        body = after_paren.trim();
-    }
-    (!body.is_empty()).then(|| body.to_owned())
-}
-
-fn parse_libtest_failed_count(line: &str) -> Option<usize> {
-    let rest = line.strip_prefix("test result: FAILED.")?;
-    for part in rest.split(';') {
-        let trimmed = part.trim();
-        if let Some(num) = trimmed.strip_suffix(" failed") {
-            return num.trim().parse::<usize>().ok();
-        }
-    }
-    None
-}
-
-fn parse_nextest_summary(line: &str) -> Option<(usize, bool)> {
-    let rest = line.strip_prefix("Summary [")?;
-    let (_, after) = rest.split_once(']')?;
-    let mut failed = 0usize;
-    let mut non_fail_issue = false;
-    for part in after.split([',', ':']) {
-        let trimmed = part.trim();
-        if let Some(num) = trimmed.strip_suffix(" failed")
-            && let Ok(n) = num.trim().parse::<usize>()
-        {
-            failed = failed.saturating_add(n);
-        }
-        for bad in ["timed out", "execfail", "aborted"] {
-            if trimmed.ends_with(bad) {
-                non_fail_issue = true;
-            }
-        }
-    }
-    Some((failed, non_fail_issue))
-}
-
-/// Returns `true` only for recognized benign test-runner progress, passing, or already-parsed
-/// failing test lines. Anything unrecognized (compile errors, custom linters, extra failures)
-/// returns `false` and is kept in `output_lines`.
+/// Returns `true` only for recognized benign test-runner progress, passing, volatile summary,
+/// or already-parsed failing test lines.
 fn is_benign_test_line(raw: &str, line: &str, known_tests: &BTreeSet<String>) -> bool {
-    if parse_single_test_failure(line).is_some() {
+    if is_volatile_summary_line(line)
+        || parse_pytest_fail_line(line).is_some()
+        || parse_single_test_failure(line).is_some()
+        || parse_cargo_rerun_target(line).is_some()
+    {
         return true;
     }
-    if raw.starts_with("    ") && known_tests.contains(line) {
+    if raw.starts_with("    ") && matches_known_test(line, known_tests) {
         return true;
     }
     if line.starts_with("running ") && (line.ends_with(" test") || line.ends_with(" tests")) {
@@ -382,12 +233,9 @@ fn is_benign_test_line(raw: &str, line: &str, known_tests: &BTreeSet<String>) ->
         "PASS [",
         "SKIP [",
         "Summary [",
-        "error: test failed, to rerun pass",
         "=== RUN ",
         "--- PASS: ",
         "ok  \t",
-        "Test Suite '",
-        "Executed ",
     ] {
         if line.starts_with(prefix) {
             return true;

@@ -3,6 +3,14 @@
 # Exit codes: 0 = pass, 1 = code/test/lint failure, 2 = missing tool or invalid args.
 set -u
 
+report_dir="${SWARM_CHECK_REPORT_DIR:-}"
+report_nonce=""
+unset SWARM_CHECK_REPORT_DIR
+if [ -n "$report_dir" ] && [ -r "$report_dir/nonce" ]; then
+  report_nonce=$(cat "$report_dir/nonce")
+  rm -f "$report_dir/nonce"
+fi
+
 base=""
 mode="${SWARM_CHECK_MODE:-full}"
 while [ "$#" -gt 0 ]; do
@@ -45,6 +53,7 @@ case "$mode" in
 esac
 
 dir="${1:-.}"
+dir_abs=$(cd "$dir" 2>/dev/null && pwd -P || printf '%s' "$dir")
 missing=""
 req_tools="cargo rustfmt"
 if [ "$mode" = "full" ]; then
@@ -78,19 +87,25 @@ append_report() {
   fi
 }
 
-sanitize_out() {
-  printf '%s\n' "$1" | grep -Ev '^__SWARM_CHECK_REPORT_' || true
+write_report() {
+  if [ -n "$report_dir" ] && [ -n "$report_nonce" ]; then
+    printf 'nonce:%s\n%s' "$report_nonce" "$report" > "$report_dir/report"
+  fi
 }
 
 record_stage_details() {
   stage="$1"
   body="$2"
   append_report "stage:${stage}"
-  parsed=$(printf '%s\n' "$body" | awk '
-    /^__SWARM_CHECK_REPORT_/ { next }
+  parsed=$(printf '%s\n' "$body" | awk -v root="$dir_abs/" '
     /^[[:space:]]*(Compiling|Checking|Finished|Blocking)[[:space:]]/ { next }
     {
       l = $0
+      if (root != "/") {
+        while ((pos = index(l, root)) > 0) {
+          l = substr(l, 1, pos - 1) substr(l, pos + length(root))
+        }
+      }
       sub(/^[[:space:]]+/, "", l)
       sub(/[[:space:]]+$/, "", l)
       if (l == "") next
@@ -105,8 +120,7 @@ record_stage_details() {
 }
 
 record_rust_nextest() {
-  parsed=$(printf '%s\n' "$1" | awk '
-    /^__SWARM_CHECK_REPORT_/ { next }
+  parsed=$(printf '%s\n' "$1" | awk -v root="$dir_abs/" '
     /^error\[E[0-9]+\]:/ || /^error: / {
       if ($0 != "error: test run failed") has_compile = 1
     }
@@ -132,14 +146,20 @@ record_rust_nextest() {
       sub(/^[[:space:]]*FAIL \[[^]]*\][[:space:]]*/, "", name)
       sub(/^\([0-9]+\/[0-9]+\)[[:space:]]*/, "", name)
       sub(/[[:space:]]+$/, "", name)
-      if (name != "" && !seen_test[name]++) {
-        tests[++test_n] = name
+      if (name != "") {
+        if (seen_test[name]++) dup_test = 1
+        else tests[++test_n] = name
       }
       next
     }
     {
       if (!($0 ~ /^[[:space:]]*(Compiling|Checking|Finished|Starting|PASS |SKIP )/)) {
         l = $0
+        if (root != "/") {
+          while ((pos = index(l, root)) > 0) {
+            l = substr(l, 1, pos - 1) substr(l, pos + length(root))
+          }
+        }
         sub(/^[[:space:]]+/, "", l)
         sub(/[[:space:]]+$/, "", l)
         if (l != "" && l != "error: test run failed" && !seen_d[l]++) {
@@ -149,15 +169,16 @@ record_rust_nextest() {
       }
     }
     END {
-      if (has_compile == 0 && has_other == 0 && summary_failed > 0 && test_n == summary_failed) {
+      if (has_compile == 0 && has_other == 0 && dup_test == 0 && summary_failed > 0 && test_n == summary_failed) {
         print "stage:rust:test"
         for (i = 1; i <= test_n; i++) print "test:" tests[i]
-      } else {
-        if (has_compile) print "stage:rust:test_compile"
-        else print "stage:rust:test_unparsed"
-        for (i = 1; i <= test_n; i++) print "test:" tests[i]
+      } else if (has_compile) {
+        print "stage:rust:test_compile"
         for (i = 1; i <= d_n; i++) print "detail:" details[i]
         if (d_trunc) print "truncated:1"
+      } else {
+        print "stage:rust:test_unparsed"
+        print "unparsed:1"
       }
     }
   ')
@@ -165,16 +186,36 @@ record_rust_nextest() {
 }
 
 record_rust_cargo_test() {
-  parsed=$(printf '%s\n' "$1" | awk '
-    /^__SWARM_CHECK_REPORT_/ { next }
+  parsed=$(printf '%s\n' "$1" | awk -v root="$dir_abs/" '
+    function flush_bin(target,    i, q, local_n) {
+      if (!has_bin_failed) {
+        bin_n = 0
+        return
+      }
+      local_n = 0
+      split("", local_seen)
+      for (i = 1; i <= bin_n; i++) {
+        q = (target != "") ? (target "::" bin_names[i]) : bin_names[i]
+        if (local_seen[q]++) {
+          mismatch = 1
+        } else {
+          local_n++
+          if (seen_test[q]++) mismatch = 1
+          else tests[++test_n] = q
+        }
+      }
+      if (local_n != bin_failed) mismatch = 1
+      bin_n = 0
+      bin_failed = 0
+      has_bin_failed = 0
+    }
     in_fail {
       if (/^    [^ ]/ && !/^    ---- /) {
         name = $0
         sub(/^[[:space:]]+/, "", name)
         sub(/[[:space:]]+$/, "", name)
         if (name != "") {
-          extracted++
-          if (!seen_test[name]++) tests[++test_n] = name
+          bin_names[++bin_n] = name
         }
         next
       }
@@ -185,6 +226,7 @@ record_rust_cargo_test() {
       next
     }
     /^test result: FAILED\./ {
+      if (has_bin_failed) flush_bin("")
       line = $0
       sub(/^test result: FAILED\./, "", line)
       n = split(line, parts, ";")
@@ -194,19 +236,33 @@ record_rust_cargo_test() {
         sub(/[[:space:]]+$/, "", p)
         if (p ~ /^[0-9]+ failed$/) {
           sub(/ failed$/, "", p)
-          sum_failed += (p + 0)
+          bin_failed = (p + 0)
+          sum_failed += bin_failed
+          has_bin_failed = 1
         }
       }
       next
     }
+    /^error: (doc)?test failed, to rerun pass `.*`$/ {
+      tgt = $0
+      sub(/^error: (doc)?test failed, to rerun pass `/, "", tgt)
+      sub(/`$/, "", tgt)
+      flush_bin(tgt)
+      next
+    }
     /^error\[E[0-9]+\]:/ || /^error: / {
-      if (!($0 ~ /^error: test failed/ || $0 ~ /^error: [0-9]+ targets? failed:/)) {
+      if (!($0 ~ /^error: (doc)?test failed/ || $0 ~ /^error: [0-9]+ targets? failed:/)) {
         has_compile = 1
       }
     }
     {
       if (!($0 ~ /^[[:space:].]*([0-9]+\/[0-9]+)?[[:space:]]*$/ || $0 ~ /^[[:space:]]*(Compiling|Checking|Finished|running )/)) {
         l = $0
+        if (root != "/") {
+          while ((pos = index(l, root)) > 0) {
+            l = substr(l, 1, pos - 1) substr(l, pos + length(root))
+          }
+        }
         sub(/^[[:space:]]+/, "", l)
         sub(/[[:space:]]+$/, "", l)
         if (l != "" && !seen_d[l]++) {
@@ -216,15 +272,17 @@ record_rust_cargo_test() {
       }
     }
     END {
-      if (has_compile == 0 && sum_failed > 0 && extracted == sum_failed) {
+      if (has_bin_failed) flush_bin("")
+      if (has_compile == 0 && mismatch == 0 && sum_failed > 0 && test_n == sum_failed) {
         print "stage:rust:test"
         for (i = 1; i <= test_n; i++) print "test:" tests[i]
-      } else {
-        if (has_compile) print "stage:rust:test_compile"
-        else print "stage:rust:test_unparsed"
-        for (i = 1; i <= test_n; i++) print "test:" tests[i]
+      } else if (has_compile) {
+        print "stage:rust:test_compile"
         for (i = 1; i <= d_n; i++) print "detail:" details[i]
         if (d_trunc) print "truncated:1"
+      } else {
+        print "stage:rust:test_unparsed"
+        print "unparsed:1"
       }
     }
   ')
@@ -307,7 +365,7 @@ EOF
       echo "+ cargo fmt --check"
       if ! out=$(cd "$dir" && cargo fmt --check 2>&1); then
         echo "cargo fmt --check failed:"
-        sanitize_out "$out" | head -n 30
+        printf '%s\n' "$out" | head -n 30
         record_stage_details "rust:fmt" "$out"
         failed=1
       fi
@@ -315,7 +373,7 @@ EOF
       echo "+ rustfmt --check ($# changed file(s))"
       if ! out=$(cd "$dir" && rustfmt --check --edition "$common_ed" -- "$@" 2>&1); then
         echo "rustfmt --check failed:"
-        sanitize_out "$out" | head -n 30
+        printf '%s\n' "$out" | head -n 30
         record_stage_details "rust:fmt" "$out"
         failed=1
       fi
@@ -325,7 +383,7 @@ EOF
         ed=$(edition_for_rs "$f")
         if ! out=$(cd "$dir" && rustfmt --check --edition "$ed" -- "$f" 2>&1); then
           echo "rustfmt --check failed ($f):"
-          sanitize_out "$out" | head -n 30
+          printf '%s\n' "$out" | head -n 30
           record_stage_details "rust:fmt" "$out"
           failed=1
         fi
@@ -336,7 +394,7 @@ else
   echo "+ cargo fmt --check"
   if ! out=$(cd "$dir" && cargo fmt --check 2>&1); then
     echo "cargo fmt --check failed:"
-    sanitize_out "$out" | head -n 30
+    printf '%s\n' "$out" | head -n 30
     record_stage_details "rust:fmt" "$out"
     failed=1
   fi
@@ -346,7 +404,7 @@ if [ "$mode" = "fast" ]; then
   echo "+ cargo check --all-targets --color never"
   if ! out=$(cd "$dir" && cargo check --all-targets --color never 2>&1 </dev/null); then
     echo "cargo check failed:"
-    sanitize_out "$out" | grep -Ev '^ *(Compiling|Checking|Finished|Blocking)' | head -n 40
+    printf '%s\n' "$out" | grep -Ev '^ *(Compiling|Checking|Finished|Blocking)' | head -n 40
     record_stage_details "rust:check" "$out"
     failed=1
   fi
@@ -354,7 +412,7 @@ else
   echo "+ cargo clippy --all-targets -- -D warnings"
   if ! out=$(cd "$dir" && cargo clippy --all-targets -- -D warnings 2>&1); then
     echo "cargo clippy failed:"
-    sanitize_out "$out" | grep -Ev '^ *(Compiling|Checking|Finished|Blocking)' | head -n 40
+    printf '%s\n' "$out" | grep -Ev '^ *(Compiling|Checking|Finished|Blocking)' | head -n 40
     record_stage_details "rust:clippy" "$out"
     failed=1
   fi
@@ -363,7 +421,7 @@ else
     echo "+ cargo nextest run --workspace --no-fail-fast --no-tests=pass --color never"
     if ! out=$(cd "$dir" && cargo nextest run --workspace --no-fail-fast --no-tests=pass --color never 2>&1 </dev/null); then
       echo "cargo nextest failed:"
-      sanitize_out "$out" | grep -Ev '^ *(Compiling|Checking|Finished|Starting|PASS )' | head -n 35
+      printf '%s\n' "$out" | grep -Ev '^ *(Compiling|Checking|Finished|Starting|PASS )' | head -n 35
       record_rust_nextest "$out"
       failed=1
     fi
@@ -371,7 +429,7 @@ else
     echo "+ cargo test --workspace --no-fail-fast --quiet --color never"
     if ! out=$(cd "$dir" && cargo test --workspace --no-fail-fast --quiet --color never 2>&1 </dev/null); then
       echo "cargo test failed:"
-      sanitize_out "$out" | grep -Ev '^[[:space:].]*([0-9]+/[0-9]+)?[[:space:]]*$|^ *(Compiling|Checking|Finished|running )|test result: ok' | head -n 35
+      printf '%s\n' "$out" | grep -Ev '^[[:space:].]*([0-9]+/[0-9]+)?[[:space:]]*$|^ *(Compiling|Checking|Finished|running )|test result: ok' | head -n 35
       record_rust_cargo_test "$out"
       failed=1
     fi
@@ -379,7 +437,7 @@ else
 fi
 
 if [ -n "$failed" ]; then
-  printf '__SWARM_CHECK_REPORT_BEGIN__\n%s__SWARM_CHECK_REPORT_END__\n' "$report"
+  write_report
   exit 1
 fi
 exit 0

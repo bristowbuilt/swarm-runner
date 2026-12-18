@@ -209,6 +209,7 @@ impl JigRegistry {
             .map(|j| Script {
                 label: &j.id,
                 body: j.check_script.as_bytes(),
+                trusted_report: j.source == JigSource::BuiltIn,
             })
             .collect();
         let mut outcome = run_scripts(ctx, mode.proof_kind(), &scripts, &args, &env).await?;

@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use swarm_core::baseline::{CommandFailure, build_failure_signature, strip_structured_report};
+use swarm_core::baseline::{CommandFailure, build_failure_signature};
 use swarm_core::ids::CommitSha;
 use swarm_core::ports::{CheckOutcome, CheckStatus};
 
@@ -77,10 +77,9 @@ pub(crate) async fn run_configured_checks(
         if one != CheckStatus::Passed {
             raw_failures.push((label.clone(), res.output.clone(), res.truncated));
         }
-        let cleaned = strip_structured_report(&res.output);
         parts.push((
             one == CheckStatus::Passed,
-            format!("== {label} ==\n{}", cleaned.trim()),
+            format!("== {label} ==\n{}", res.output.trim()),
         ));
         status = status.worst(one);
     }
@@ -129,6 +128,7 @@ fn merge_failure_signature(
                 label,
                 output: out,
                 truncated: *truncated,
+                structured_report: None,
             })
             .collect();
         sig.merge(build_failure_signature(kind, &refs));
