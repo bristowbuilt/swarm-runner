@@ -1,315 +1,229 @@
 //! Real-path HTTP + `hub-mcp` authority drills:
-//! - Agent over `hub-mcp` (both Local and real loopback HTTP) cannot lift an explicit owner pause
-//!   (`resume_run`) and cannot reassign, re-run, cancel/retry tickets, or cancel runs while any
-//!   owner decision card (including `BudgetPause` and `EnvironmentFault`) is pending.
-//! - HTTP control endpoints ignore self-declared `actor` fields in JSON request bodies and derive
-//!   caller authority strictly from the authenticated transport adapter.
+//! - Agent over `hub-mcp` (Local & HTTP) cannot lift owner pauses or mutate under pending cards.
+//! - HTTP control endpoints ignore self-declared `actor` fields in JSON bodies.
+//! - Cost-cap vs turn-cap budget cards and card reject enforcement over HTTP & MCP.
 
 use std::sync::Arc;
-use swarm_core::controls::Actor::Owner;
 
 use serde_json::{Value, json};
 use swarm_app::{
-    HubHttpClient, HubMcpTarget, ResolveDecisionRequest, bind_loopback, serve_loopback,
+    HubHttpClient, HubMcpTarget, LaunchRunRequest, ResolveDecisionRequest, bind_loopback,
+    serve_loopback,
 };
+use swarm_core::controls::Actor::Owner;
 use swarm_core::gates::{BUDGET_COST_CAP_GATE_ID, BUDGET_TURN_CAP_GATE_ID, DecisionKind};
-use swarm_core::ids::RunId;
+use swarm_core::ids::{RepoId, RunId};
 use swarm_core::scheduler::{PauseReason, RunState};
+use swarm_core::types::Rigour;
 
 use crate::common::{Hub, Res, executable, git, mcp_call, write};
 
-async fn assert_agent_blocked_under_card(
-    transport: &str,
-    target: &HubMcpTarget,
-    run_str: &str,
-) -> Res<()> {
-    let attempts: Vec<(&str, &str, Value)> = vec![
-        (
-            "reassign_model under BudgetPause",
-            "reassign_model",
-            json!({
-                "run_id": run_str,
-                "role": "builder",
-                "provider": "anthropic",
-                "model": "claude-sonnet"
-            }),
-        ),
-        (
-            "rerun_step under BudgetPause",
-            "rerun_step",
-            json!({ "run_id": run_str, "step_id": "proof-1" }),
-        ),
-        (
-            "retry_ticket under BudgetPause",
-            "retry_ticket",
-            json!({ "run_id": run_str, "ticket_id": "t1" }),
-        ),
-        (
-            "cancel_ticket under BudgetPause",
-            "cancel_ticket",
-            json!({ "run_id": run_str, "ticket_id": "t1" }),
-        ),
-        (
-            "cancel_run under BudgetPause",
-            "cancel_run",
-            json!({ "run_id": run_str }),
-        ),
-        (
-            "resume_run under BudgetPause",
-            "resume_run",
-            json!({ "run_id": run_str }),
-        ),
-    ];
-    for (label, tool, args) in attempts {
-        let err = mcp_call(target, tool, args)
-            .await
-            .err()
-            .ok_or_else(|| format!("[{transport}] expected refusal for {label}"))?;
-        assert!(
-            err.contains("owner"),
-            "[{transport}] {label} refusal must explain owner rule: {err}"
-        );
+struct LoopbackHub {
+    hub: Hub,
+    url: String,
+    token: String,
+    http: reqwest::Client,
+    local_mcp: HubMcpTarget,
+    http_mcp: HubMcpTarget,
+    server: tokio::task::JoinHandle<Result<(), swarm_app::AppError>>,
+}
+
+impl LoopbackHub {
+    async fn start() -> Res<Self> {
+        let hub = Hub::new().await?;
+        let listener = bind_loopback(0).await?;
+        let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+        let server = tokio::spawn(serve_loopback(Arc::clone(&hub.service), listener));
+        let token = hub.service.hub_token().to_owned();
+        let http = reqwest::Client::builder().no_proxy().build()?;
+        let local_mcp = HubMcpTarget::Local(Arc::clone(&hub.service));
+        let http_mcp =
+            HubMcpTarget::Http(HubHttpClient::new(&url)?.with_token(Some(token.clone())));
+        Ok(Self {
+            hub,
+            url,
+            token,
+            http,
+            local_mcp,
+            http_mcp,
+            server,
+        })
     }
-    Ok(())
+
+    async fn post(&self, path: &str, actor: Option<&str>, body: &Value) -> Res<reqwest::Response> {
+        let mut req = self
+            .http
+            .post(format!("{}{path}", self.url))
+            .bearer_auth(&self.token)
+            .json(body);
+        if let Some(a) = actor {
+            req = req.header("x-swarm-actor", a);
+        }
+        Ok(req.send().await?)
+    }
+
+    async fn launch_paused(
+        &self,
+        args: Value,
+    ) -> Res<(String, RunId, swarm_core::gates::DecisionCard)> {
+        let run = mcp_call(&self.http_mcp, "launch_run", args).await?["run_id"]
+            .as_str()
+            .ok_or("no run_id")?
+            .to_owned();
+        self.hub.wait_state(&run, |s| s == RunState::Paused).await?;
+        let run_id = RunId::parse(&run)?;
+        let card = self
+            .hub
+            .service
+            .run_snapshot(&run_id)
+            .await?
+            .snapshot
+            .pending_card()
+            .ok_or("no pending card")?
+            .clone();
+        Ok((run, run_id, card))
+    }
+
+    async fn shutdown(self) {
+        self.server.abort();
+        self.hub.shutdown().await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mcp_agent_cannot_resume_owner_pause_or_mutate_under_budget_card() -> Res<()> {
-    let h = Hub::new().await?;
-    let listener = bind_loopback(0).await?;
-    let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
-    let server = tokio::spawn(serve_loopback(Arc::clone(&h.service), listener));
-    let client = HubHttpClient::new(&url)?.with_token(Some(h.service.hub_token().to_owned()));
-    let local_target = HubMcpTarget::Local(Arc::clone(&h.service));
-    let http_target = HubMcpTarget::Http(client);
-
-    let repo = h.register().await?;
-    let run_str = mcp_call(
-        &local_target,
-        "launch_run",
-        json!({ "repo_id": repo, "goal": "g", "rigour": "fast", "max_cost_usd": 1.5 }),
-    )
-    .await
-    .map_err(|e| format!("launch failed: {e}"))?["run_id"]
-        .as_str()
-        .ok_or("no run_id")?
-        .to_owned();
-    h.wait_state(&run_str, |s| s == RunState::Paused).await?;
-    let run_id = RunId::parse(&run_str)?;
-    let snap = h.service.run_snapshot(&run_id).await?;
-    let budget_card = snap.snapshot.pending_card().ok_or("no budget card")?;
+    let lh = LoopbackHub::start().await?;
+    let repo = lh.hub.register().await?;
+    let (run_str, run_id, budget_card) = lh
+        .launch_paused(
+            json!({ "repo_id": repo, "goal": "g", "rigour": "fast", "max_cost_usd": 1.5 }),
+        )
+        .await?;
     assert_eq!(budget_card.kind, DecisionKind::BudgetPause);
 
-    for (transport, target) in [("local", &local_target), ("http", &http_target)] {
-        assert_agent_blocked_under_card(transport, target, &run_str).await?;
+    let blocked = [
+        (
+            "reassign_model",
+            json!({ "run_id": run_str, "role": "builder", "provider": "anthropic", "model": "claude-sonnet" }),
+        ),
+        (
+            "rerun_step",
+            json!({ "run_id": run_str, "step_id": "proof-1" }),
+        ),
+        (
+            "retry_ticket",
+            json!({ "run_id": run_str, "ticket_id": "t1" }),
+        ),
+        (
+            "cancel_ticket",
+            json!({ "run_id": run_str, "ticket_id": "t1" }),
+        ),
+        ("cancel_run", json!({ "run_id": run_str })),
+        ("resume_run", json!({ "run_id": run_str })),
+    ];
+    for target in [&lh.local_mcp, &lh.http_mcp] {
+        for (tool, args) in &blocked {
+            assert!(
+                mcp_call(target, tool, args.clone())
+                    .await
+                    .is_err_and(|e| e.contains("owner"))
+            );
+        }
     }
 
-    // Owner explicitly pauses the run (`OwnerRequested`), then resolves BudgetPause -> run
-    // stays owner-paused, and agent over hub-mcp MUST NOT be able to lift the owner pause.
-    h.service.pause_run(&run_id, Owner).await?;
-    let raise_req = swarm_app::ResolveDecisionRequest {
-        approved: true,
-        new_max_cost_usd: Some(100.0),
-        ..swarm_app::ResolveDecisionRequest::default()
-    };
-    h.service
-        .resolve_decision(&run_id, &budget_card.id, raise_req, Owner)
+    lh.hub.service.pause_run(&run_id, Owner).await?;
+    lh.hub
+        .service
+        .resolve_decision(
+            &run_id,
+            &budget_card.id,
+            ResolveDecisionRequest {
+                approved: true,
+                new_max_cost_usd: Some(100.0),
+                ..ResolveDecisionRequest::default()
+            },
+            Owner,
+        )
         .await?;
-    let still_paused = h.service.run_snapshot(&run_id).await?;
-    assert_eq!(still_paused.snapshot.state, RunState::Paused);
     assert_eq!(
-        still_paused.snapshot.pause_reason,
+        lh.hub
+            .service
+            .run_snapshot(&run_id)
+            .await?
+            .snapshot
+            .pause_reason,
         Some(PauseReason::OwnerRequested)
     );
-
-    for (transport, target) in [("local", &local_target), ("http", &http_target)] {
-        let err = mcp_call(target, "resume_run", json!({ "run_id": run_str }))
-            .await
-            .err()
-            .ok_or_else(|| format!("[{transport}] agent lifted owner pause"))?;
-        assert!(err.contains("owner-only"), "[{transport}] {err}");
+    for target in [&lh.local_mcp, &lh.http_mcp] {
+        assert!(
+            mcp_call(target, "resume_run", json!({ "run_id": run_str }))
+                .await
+                .is_err_and(|e| e.contains("owner-only"))
+        );
     }
-    // Owner pause is still active until the owner resumes it directly.
-    assert_eq!(
-        h.service.run_snapshot(&run_id).await?.snapshot.state,
-        RunState::Paused
-    );
-    h.service.resume_run(&run_id, Owner).await?;
-    h.wait_state(&run_str, RunState::is_terminal).await?;
-
-    server.abort();
-    h.shutdown().await;
+    lh.hub.service.resume_run(&run_id, Owner).await?;
+    lh.hub.wait_state(&run_str, RunState::is_terminal).await?;
+    lh.shutdown().await;
     Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn http_control_routes_ignore_self_declared_actor_in_json_body() -> Res<()> {
-    let h = Hub::new().await?;
-    let listener = bind_loopback(0).await?;
-    let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
-    let server = tokio::spawn(serve_loopback(Arc::clone(&h.service), listener));
-    let token = h.service.hub_token().to_owned();
-    let http = reqwest::Client::builder().no_proxy().build()?;
-
-    let repo = h.register().await?;
-    let launch_req = swarm_app::LaunchRunRequest {
-        repo_id: swarm_core::ids::RepoId::parse(&repo)?,
-        title: "http-actor".to_owned(),
-        goal: "g".to_owned(),
-        rigour: swarm_core::types::Rigour::Fast,
-        max_cost_usd: Some(1.5),
-        opt_in_flags: std::collections::BTreeSet::new(),
-    };
-    let run_id = h.service.launch_run(launch_req, Owner).await?.run_id;
-    h.wait_state(run_id.as_str(), |s| s == RunState::Paused)
+    let lh = LoopbackHub::start().await?;
+    let repo = lh.hub.register().await?;
+    let run_id = lh
+        .hub
+        .service
+        .launch_run(
+            LaunchRunRequest {
+                repo_id: RepoId::parse(&repo)?,
+                title: "http-actor".to_owned(),
+                goal: "g".to_owned(),
+                rigour: Rigour::Fast,
+                max_cost_usd: Some(1.5),
+                opt_in_flags: std::collections::BTreeSet::new(),
+            },
+            Owner,
+        )
+        .await?
+        .run_id;
+    lh.hub
+        .wait_state(run_id.as_str(), |s| s == RunState::Paused)
         .await?;
 
-    // 1. Authenticated owner request passing self-declared `"actor": "spoofed"` in JSON body:
-    //    server ignores the body's actor and records `"owner"`.
-    let resp = http
-        .post(format!("{url}/api/runs/{run_id}/models/reassign"))
-        .bearer_auth(&token)
-        .json(&json!({
-            "target": { "kind": "role", "name": "builder" },
-            "driver": "claude_cli",
-            "provider": "anthropic",
-            "model": "claude-sonnet",
-            "actor": "spoofed"
-        }))
-        .send()
+    let reassign_path = format!("/api/runs/{run_id}/models/reassign");
+    let resp = lh
+        .post(
+            &reassign_path,
+            None,
+            &json!({ "target": { "kind": "role", "name": "builder" }, "driver": "claude_cli", "provider": "anthropic", "model": "claude-sonnet", "actor": "spoofed" }),
+        )
         .await?;
-    assert!(resp.status().is_success(), "status={}", resp.status());
-    let body: Value = resp.json().await?;
-    assert_eq!(body["actor"], "owner");
+    assert!(resp.status().is_success());
+    assert_eq!(resp.json::<Value>().await?["actor"], "owner");
 
-    // 2. Agent-narrowed request (`X-Swarm-Actor: agent`) attempting to spoof `"actor": "owner"`
-    //    in JSON body while BudgetPause card is open: MUST be refused as an agent!
-    let resp = http
-        .post(format!("{url}/api/runs/{run_id}/models/reassign"))
-        .bearer_auth(&token)
-        .header("x-swarm-actor", "agent")
-        .json(&json!({
-            "target": { "kind": "role", "name": "builder" },
-            "driver": "claude_cli",
-            "provider": "anthropic",
-            "model": "claude-sonnet",
-            "actor": "owner"
-        }))
-        .send()
+    let resp = lh
+        .post(
+            &reassign_path,
+            Some("agent"),
+            &json!({ "target": { "kind": "role", "name": "builder" }, "driver": "claude_cli", "provider": "anthropic", "model": "claude-sonnet", "actor": "owner" }),
+        )
         .await?;
     assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
-    let err_text = resp.text().await?;
-    assert!(err_text.contains("owner"), "{err_text}");
-    assert_http_resolve_and_snapshot(&h, &http, &url, &token, &run_id).await?;
+    assert!(resp.text().await?.contains("owner"));
 
-    server.abort();
-    h.shutdown().await;
-    Ok(())
-}
-
-async fn assert_http_resolve_and_snapshot(
-    h: &Hub,
-    http: &reqwest::Client,
-    url: &str,
-    token: &str,
-    run_id: &RunId,
-) -> Res<()> {
-    let snap_resp: Value = http
-        .get(format!("{url}/api/runs/{run_id}/snapshot"))
-        .bearer_auth(token)
+    let snap_resp: Value = lh
+        .http
+        .get(format!("{}/api/runs/{run_id}/snapshot", lh.url))
+        .bearer_auth(&lh.token)
         .send()
         .await?
         .json()
         .await?;
-    assert!(
-        snap_resp["snapshot"].get("step_reruns").is_none(),
-        "read snapshot must omit internal step_reruns: {}",
-        snap_resp["snapshot"]
-    );
+    assert!(snap_resp["snapshot"].get("step_reruns").is_none());
 
-    let budget_card = h
-        .service
-        .run_snapshot(run_id)
-        .await?
-        .snapshot
-        .pending_card()
-        .ok_or("no pending budget card")?
-        .clone();
-    assert_eq!(
-        budget_card.gate_id.as_deref(),
-        Some(BUDGET_COST_CAP_GATE_ID)
-    );
-    let budget_id = budget_card.id;
-    // Direct HTTP with X-Swarm-Actor: agent cannot approve OR reject a cost-cap budget card.
-    for payload in [
-        json!({ "approved": true, "new_max_cost_usd": 100.0 }),
-        json!({ "approved": false }),
-    ] {
-        let resp = http
-            .post(format!(
-                "{url}/api/runs/{run_id}/decisions/{budget_id}/resolve"
-            ))
-            .bearer_auth(token)
-            .header("x-swarm-actor", "agent")
-            .json(&payload)
-            .send()
-            .await?;
-        assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
-        let err = resp.text().await?;
-        assert!(err.contains("owner-only"), "{err}");
-    }
-    // Exact UI `Decisions.tsx` JSON payload deserializes cleanly and runs through
-    // `prepare_decision_reassignment` (here refusing because BudgetPause has no turn to infer).
-    let ui_reassign = http
-        .post(format!(
-            "{url}/api/runs/{run_id}/decisions/{budget_id}/resolve"
-        ))
-        .bearer_auth(token)
-        .json(&json!({
-            "approved": true,
-            "choice": "Reassign & Re-run",
-            "note": "switch",
-            "reassign": {
-                "target": null,
-                "driver": null,
-                "provider": "anthropic",
-                "model": "claude-sonnet",
-                "override_family_rule": false,
-                "reason": "switch"
-            }
-        }))
-        .send()
-        .await?;
-    assert_eq!(ui_reassign.status(), reqwest::StatusCode::BAD_REQUEST);
-    let ui_err = ui_reassign.text().await?;
-    assert!(ui_err.contains("no agent turn to reassign"), "{ui_err}");
-    // Approving with "Cancel Run" is rejected by the scheduler over HTTP.
-    let cancel_approve = http
-        .post(format!(
-            "{url}/api/runs/{run_id}/decisions/{budget_id}/resolve"
-        ))
-        .bearer_auth(token)
-        .json(&json!({ "approved": true, "choice": "Cancel Run" }))
-        .send()
-        .await?;
-    assert_eq!(cancel_approve.status(), reqwest::StatusCode::BAD_REQUEST);
-    let cancel_err = cancel_approve.text().await?;
-    assert!(cancel_err.contains("Cancel Run"), "{cancel_err}");
-    Ok(())
-}
-
-async fn launch_paused_card(
-    h: &Hub,
-    mcp: &HubMcpTarget,
-    args: Value,
-) -> Res<(String, RunId, swarm_core::gates::DecisionCard)> {
-    let run = mcp_call(mcp, "launch_run", args).await?["run_id"]
-        .as_str()
-        .ok_or("no run_id")?
-        .to_owned();
-    h.wait_state(&run, |s| s == RunState::Paused).await?;
-    let run_id = RunId::parse(&run)?;
-    let card = h
+    let card = lh
+        .hub
         .service
         .run_snapshot(&run_id)
         .await?
@@ -317,52 +231,73 @@ async fn launch_paused_card(
         .pending_card()
         .ok_or("no pending card")?
         .clone();
-    Ok((run, run_id, card))
+    assert_eq!(card.gate_id.as_deref(), Some(BUDGET_COST_CAP_GATE_ID));
+    let resolve_path = format!("/api/runs/{run_id}/decisions/{}/resolve", card.id);
+    for payload in [
+        json!({ "approved": true, "new_max_cost_usd": 100.0 }),
+        json!({ "approved": false }),
+    ] {
+        let r = lh.post(&resolve_path, Some("agent"), &payload).await?;
+        assert_eq!(r.status(), reqwest::StatusCode::CONFLICT);
+        assert!(r.text().await?.contains("owner-only"));
+    }
+    let ui = lh
+        .post(
+            &resolve_path,
+            None,
+            &json!({
+                "approved": true, "choice": "Reassign & Re-run", "note": "switch",
+                "reassign": { "target": null, "driver": null, "provider": "anthropic", "model": "claude-sonnet", "override_family_rule": false, "reason": "switch" }
+            }),
+        )
+        .await?;
+    assert_eq!(ui.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(ui.text().await?.contains("no agent turn to reassign"));
+
+    let cancel = lh
+        .post(
+            &resolve_path,
+            None,
+            &json!({ "approved": true, "choice": "Cancel Run" }),
+        )
+        .await?;
+    assert_eq!(cancel.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(cancel.text().await?.contains("Cancel Run"));
+    lh.shutdown().await;
+    Ok(())
 }
 
-/// Real-path `hub-mcp` over loopback HTTP + direct HTTP `X-Swarm-Actor: agent` drill:
-/// - Agent reject (and approve) of an environment-fault card is refused; owner can resolve it.
-/// - Agent approve/reject of a cost-cap budget card and raising `new_max_cost_usd` are refused;
-///   owner can approve and finish the run.
-/// - Agent approve (raising `new_max_turns_per_worker` only) of a per-worker turn-cap budget card
-///   succeeds and advances the run, while raising `new_max_cost_usd` on it is refused.
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end HTTP + MCP authority drill"
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mcp_over_http_enforces_card_reject_and_cost_vs_turn_budget_authority() -> Res<()> {
-    let h = Hub::new().await?;
-    let listener = bind_loopback(0).await?;
-    let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
-    let server = tokio::spawn(serve_loopback(Arc::clone(&h.service), listener));
-    let token = h.service.hub_token().to_owned();
-    let http = reqwest::Client::builder().no_proxy().build()?;
-    let http_mcp = HubMcpTarget::Http(HubHttpClient::new(&url)?.with_token(Some(token.clone())));
-
-    // 1. Environment-fault card: agent reject and approve over hub-mcp HTTP are refused; owner works.
+    let lh = LoopbackHub::start().await?;
     executable(
-        &h.repo.join(".swarm/jigs/sh/check"),
+        &lh.hub.repo.join(".swarm/jigs/sh/check"),
         "#!/bin/sh\necho 'missing-tool: not found'\nexit 2\n",
     )?;
-    git(&h.repo, &["add", "."])?;
-    git(&h.repo, &["commit", "-m", "missing tool jig"])?;
-    let repo_id = h.register().await?;
-    let (env_run, env_run_id, env_card) = launch_paused_card(
-        &h,
-        &http_mcp,
-        json!({ "repo_id": repo_id, "goal": "env-fault", "rigour": "fast" }),
-    )
-    .await?;
+    git(&lh.hub.repo, &["add", "."])?;
+    git(&lh.hub.repo, &["commit", "-m", "missing tool jig"])?;
+    let repo_id = lh.hub.register().await?;
+    let (env_run, env_run_id, env_card) = lh
+        .launch_paused(json!({ "repo_id": repo_id, "goal": "env-fault", "rigour": "fast" }))
+        .await?;
     assert_eq!(env_card.kind, DecisionKind::EnvironmentFault);
     for approved in [false, true] {
-        let err = mcp_call(
-            &http_mcp,
-            "resolve_decision",
-            json!({ "run_id": env_run, "card_id": env_card.id, "approved": approved }),
-        )
-        .await
-        .err()
-        .ok_or_else(|| format!("expected refusal for env-fault approved={approved}"))?;
-        assert!(err.contains("owner"), "{err}");
+        assert!(
+            mcp_call(
+                &lh.http_mcp,
+                "resolve_decision",
+                json!({ "run_id": env_run, "card_id": env_card.id, "approved": approved }),
+            )
+            .await
+            .is_err_and(|e| e.contains("owner"))
+        );
     }
-    h.service
+    lh.hub
+        .service
         .resolve_decision(
             &env_run_id,
             &env_card.id,
@@ -371,48 +306,36 @@ async fn mcp_over_http_enforces_card_reject_and_cost_vs_turn_budget_authority() 
         )
         .await?;
     assert_eq!(
-        h.wait_state(&env_run, RunState::is_terminal).await?,
+        lh.hub.wait_state(&env_run, RunState::is_terminal).await?,
         RunState::Cancelled
     );
-    assert_cost_and_turn_budget_authority(&h, &http, &http_mcp, &url, &token, &repo_id).await?;
-    server.abort();
-    h.shutdown().await;
-    Ok(())
-}
 
-async fn assert_cost_and_turn_budget_authority(
-    h: &Hub,
-    http: &reqwest::Client,
-    mcp: &HubMcpTarget,
-    url: &str,
-    token: &str,
-    repo_id: &str,
-) -> Res<()> {
-    write(&h.repo, ".swarm/jigs/sh/check", "#!/bin/sh\nexit 0\n")?;
+    write(&lh.hub.repo, ".swarm/jigs/sh/check", "#!/bin/sh\nexit 0\n")?;
     write(
-        &h.repo,
+        &lh.hub.repo,
         ".swarm.toml",
         "[project]\njigs = [\"sh\"]\n\n[budget]\nmax_turns_per_worker = 1\nmax_cost_usd = 50.0\n",
     )?;
-    git(&h.repo, &["add", "."])?;
-    git(&h.repo, &["commit", "-m", "turn cap 1"])?;
-    // Cost-cap card (`max_cost_usd: 0.5` trips on turn 1): cost cap wins; agent refused, owner completes.
-    let (cost_run, cost_id, cost_card) = launch_paused_card(
-        h,
-        mcp,
-        json!({ "repo_id": repo_id, "goal": "cost-cap", "rigour": "fast", "max_cost_usd": 0.5 }),
-    )
-    .await?;
-    assert_eq!(cost_card.kind, DecisionKind::BudgetPause);
+    git(&lh.hub.repo, &["add", "."])?;
+    git(&lh.hub.repo, &["commit", "-m", "turn cap 1"])?;
+
+    let (cost_run, cost_id, cost_card) = lh
+        .launch_paused(json!({ "repo_id": repo_id, "goal": "cost-cap", "rigour": "fast", "max_cost_usd": 0.5 }))
+        .await?;
     assert_eq!(cost_card.gate_id.as_deref(), Some(BUDGET_COST_CAP_GATE_ID));
     for payload in [
         json!({ "run_id": cost_run, "card_id": cost_card.id, "approved": true, "new_max_turns_per_worker": 20 }),
         json!({ "run_id": cost_run, "card_id": cost_card.id, "approved": false }),
         json!({ "run_id": cost_run, "card_id": cost_card.id, "approved": true, "new_max_cost_usd": 100.0 }),
     ] {
-        assert!(mcp_call(mcp, "resolve_decision", payload).await.is_err());
+        assert!(
+            mcp_call(&lh.http_mcp, "resolve_decision", payload)
+                .await
+                .is_err()
+        );
     }
-    h.service
+    lh.hub
+        .service
         .resolve_decision(
             &cost_id,
             &cost_card.id,
@@ -426,43 +349,34 @@ async fn assert_cost_and_turn_budget_authority(
         )
         .await?;
     assert_eq!(
-        h.wait_state(&cost_run, RunState::is_terminal).await?,
+        lh.hub.wait_state(&cost_run, RunState::is_terminal).await?,
         RunState::Completed
     );
-    // Turn-cap card (`max_cost_usd = 50.0` not tripped, initial max_turns = 1 -> 3x ceiling = 3):
-    // agent refused on `new_max_cost_usd`, accepted within ceiling (`3`) over hub-mcp HTTP.
-    let (turn_run, turn_id, turn_card) = launch_paused_card(
-        h,
-        mcp,
-        json!({ "repo_id": repo_id, "goal": "turn-cap", "rigour": "fast" }),
-    )
-    .await?;
-    assert_eq!(turn_card.kind, DecisionKind::BudgetPause);
+
+    let (turn_run, turn_id, turn_card) = lh
+        .launch_paused(json!({ "repo_id": repo_id, "goal": "turn-cap", "rigour": "fast" }))
+        .await?;
     assert_eq!(turn_card.gate_id.as_deref(), Some(BUDGET_TURN_CAP_GATE_ID));
-    let bad_cost = http
-        .post(format!(
-            "{url}/api/runs/{turn_id}/decisions/{}/resolve",
-            turn_card.id
-        ))
-        .bearer_auth(token)
-        .header("x-swarm-actor", "agent")
-        .json(
+    let bad = lh
+        .post(
+            &format!("/api/runs/{turn_id}/decisions/{}/resolve", turn_card.id),
+            Some("agent"),
             &json!({ "approved": true, "new_max_turns_per_worker": 3, "new_max_cost_usd": 100.0 }),
         )
-        .send()
         .await?;
-    assert_eq!(bad_cost.status(), reqwest::StatusCode::CONFLICT);
-    assert!(bad_cost.text().await?.contains("max_cost_usd"));
+    assert_eq!(bad.status(), reqwest::StatusCode::CONFLICT);
+    assert!(bad.text().await?.contains("max_cost_usd"));
     let ok = mcp_call(
-        mcp,
+        &lh.http_mcp,
         "resolve_decision",
         json!({ "run_id": turn_run, "card_id": turn_card.id, "approved": true, "new_max_turns_per_worker": 3 }),
     )
     .await?;
     assert_eq!(ok["ok"], true);
     assert_eq!(
-        h.wait_state(&turn_run, RunState::is_terminal).await?,
+        lh.hub.wait_state(&turn_run, RunState::is_terminal).await?,
         RunState::Completed
     );
+    lh.shutdown().await;
     Ok(())
 }

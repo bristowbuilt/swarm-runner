@@ -1,80 +1,71 @@
-//! Step records, driven through the real check runner and engine: a final check that fails
-//! with a known marker keeps its output where the coordinator, the owner's gate card, the
-//! blind judge and the `InspectSteps` query can all see it, also after the Hub reopens.
+//! Step records, driven through the real check runner and engine: a failed check keeps its
+//! output across coordinator/card/judge/`InspectSteps`/restart, timed-out turns keep usage and
+//! partial text, and pre-attempt timeouts still record a resolvable `turn-N` row.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use swarm_core::controls::Actor;
 
-use swarm_app::{
-    AppService, LaunchRunRequest, RegisterRepoRequest, ResolveDecisionRequest, StepRecord,
-};
+use swarm_app::{AppService, ResolveDecisionRequest, StepRecord};
 use swarm_checks::ProjectCheckRegistry;
+use swarm_core::controls::Actor;
 use swarm_core::gates::ProofKind;
 use swarm_core::ids::RunId;
 use swarm_core::ports::{DriverKind, TurnOutcome, TurnRequest, TurnStatus};
 use swarm_core::scheduler::RunState;
 use swarm_core::types::{Rigour, RoleId, UsageMetrics, VerifierLens};
-use swarm_drivers::recovery::RecoveryPolicy;
 use swarm_drivers::{DriverError, MockDriverExecutor};
-use swarm_engine::EngineOptions;
 use swarm_github::MockGithubClient;
 
-use crate::common::{Res, WAIT, git, write};
+use crate::common::{
+    Res, WAIT, base_engine_opts, git, init_git_repo, register_and_launch, wait_snapshot, write,
+};
 
 const MARKER: &str = "error: no such command: `sqlx` (MARKER-7f3a)";
-
-/// Green on untouched base; fails in full mode once builder writes `src/t1.txt`.
-fn jig() -> String {
-    format!(
-        "#!/bin/sh\nif [ \"$SWARM_CHECK_MODE\" = \"full\" ] && [ -f src/t1.txt ]; then\n  \
-         echo 'compiling...'\n  echo '{MARKER}' >&2\n  exit 1\nfi\nexit 0\n"
-    )
-}
 
 fn respond(req: &TurnRequest) -> Result<TurnOutcome, DriverError> {
     let text = match (req.role, req.lens) {
         (RoleId::Coordinator, _) if req.prompt.contains("final_check_failed") => {
-            r#"{"action":"request_gate_override","gate_id":"full_check_on_head","reason":"tool missing on host"}"#.to_owned()
+            r#"{"action":"request_gate_override","gate_id":"full_check_on_head","reason":"tool missing on host"}"#
         }
         (RoleId::Coordinator, _) => {
-            r#"{"tickets":[{"id":"t1","title":"Ticket t1","goal":"build t1","owned_paths":["src/t1.*"]}]}"#.to_owned()
+            r#"{"tickets":[{"id":"t1","title":"Ticket t1","goal":"build t1","owned_paths":["src/t1.*"]}]}"#
         }
         (RoleId::Builder, _) => {
-            let file = Path::new(&req.workspace_path).join("src/t1.txt");
-            std::fs::write(file, "done\n").map_err(|e| DriverError::Protocol(e.to_string()))?;
-            r#"{"summary":"built"}"#.to_owned()
+            std::fs::write(Path::new(&req.workspace_path).join("src/t1.txt"), "done\n")
+                .map_err(|e| DriverError::Protocol(e.to_string()))?;
+            r#"{"summary":"built"}"#
         }
-        (RoleId::Verifier, Some(VerifierLens::PlanReview)) => r#"{"verdict":"approve"}"#.to_owned(),
+        (RoleId::Verifier, Some(VerifierLens::PlanReview)) => r#"{"verdict":"approve"}"#,
         (RoleId::Verifier, Some(VerifierLens::BlindJudge)) => {
-            r#"{"findings":[],"reviewed_files":["src/t1.txt"]}"#.to_owned()
+            r#"{"findings":[],"reviewed_files":["src/t1.txt"]}"#
         }
-        _ => r#"{"approved":true,"summary":"ok","reviewed_files":["src/t1.txt"]}"#.to_owned(),
+        _ => r#"{"approved":true,"summary":"ok","reviewed_files":["src/t1.txt"]}"#,
     };
     let usage = UsageMetrics {
         input_tokens: 10,
         ..UsageMetrics::default()
     };
-    let session = format!("sess-{}", req.member);
-    Ok(MockDriverExecutor::completed(&session, &text, usage))
+    Ok(MockDriverExecutor::completed(
+        &format!("sess-{}", req.member),
+        text,
+        usage,
+    ))
 }
 
-/// A repo whose jig fails in full mode, and a Hub home with one model family.
-fn fixture(tmp: &Path) -> Res<(PathBuf, PathBuf)> {
+fn fixture(tmp: &Path, failing_jig: bool) -> Res<(PathBuf, PathBuf)> {
     let (repo, home) = (tmp.join("repo"), tmp.join("hub"));
-    std::fs::create_dir_all(&repo)?;
-    git(&repo, &["init", "-q", "-b", "main"])?;
-    for (k, v) in [
-        ("user.name", "Owner"),
-        ("user.email", "owner@example.com"),
-        ("commit.gpgsign", "false"),
-    ] {
-        git(&repo, &["config", k, v])?;
-    }
+    init_git_repo(&repo, None)?;
     write(&repo, ".swarm.toml", "[project]\njigs = [\"sh\"]\n")?;
-    write(&repo, ".swarm/jigs/sh/check", &jig())?;
+    let jig = if failing_jig {
+        format!(
+            "#!/bin/sh\nif [ \"$SWARM_CHECK_MODE\" = \"full\" ] && [ -f src/t1.txt ]; then\n  \
+             echo 'compiling...'; echo '{MARKER}' >&2; exit 1\nfi\nexit 0\n"
+        )
+    } else {
+        "#!/bin/sh\nexit 0\n".to_owned()
+    };
+    write(&repo, ".swarm/jigs/sh/check", &jig)?;
     write(&repo, "src/base.txt", "base\n")?;
     git(&repo, &["add", "-A"])?;
     git(&repo, &["commit", "-q", "-m", "initial"])?;
@@ -87,39 +78,22 @@ fn fixture(tmp: &Path) -> Res<(PathBuf, PathBuf)> {
     Ok((repo, home))
 }
 
-async fn open(home: &Path, mock: &Arc<MockDriverExecutor>) -> Res<AppService> {
-    let mut opts = EngineOptions::new(home);
-    opts.global_config_path = Some(home.join("owner-config.toml"));
-    opts.available_drivers = Some(vec![DriverKind::ClaudeCli]);
-    opts.check_timeout = Duration::from_secs(60);
-    opts.recovery = RecoveryPolicy {
-        retry_backoff: Duration::from_millis(5),
-        rate_limit_backoff: Duration::from_millis(5),
-        max_rate_limit_retries: 1,
-    };
-    opts.mcp_bridge_command = Some(vec!["/bin/false".to_owned()]);
-    let github = Arc::new(MockGithubClient::new());
+async fn open(
+    home: &Path,
+    mock: &Arc<MockDriverExecutor>,
+    tweak: impl FnOnce(&mut swarm_engine::EngineOptions),
+) -> Res<AppService> {
+    let mut opts = base_engine_opts(home, vec![DriverKind::ClaudeCli]);
+    tweak(&mut opts);
     Ok(AppService::open(
         opts,
         Arc::clone(mock) as _,
         ProjectCheckRegistry::new(),
-        github,
+        Arc::new(MockGithubClient::new()),
     )
     .await?)
 }
 
-async fn wait_for(service: &AppService, run: &RunId, want: RunState) -> Res<()> {
-    let start = Instant::now();
-    while service.run_snapshot(run).await?.snapshot.state != want {
-        if start.elapsed() > WAIT {
-            return Err(format!("run never reached {want:?}").into());
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    Ok(())
-}
-
-/// The full record of `run`'s latest failed full check, through `AppQuery::InspectSteps`.
 async fn failed_full_check(service: &AppService, run: &RunId) -> Res<StepRecord> {
     let listed = service.inspect_steps(run, None).await?;
     let id = listed
@@ -137,23 +111,6 @@ async fn failed_full_check(service: &AppService, run: &RunId) -> Res<StepRecord>
     found.steps.pop().ok_or_else(|| "step not found".into())
 }
 
-async fn launch(service: &AppService, repo: &Path) -> Res<RunId> {
-    let path = repo.to_string_lossy().into_owned();
-    let repo_id = service
-        .register_repo(RegisterRepoRequest { path, name: None }, Actor::Owner)
-        .await?
-        .id;
-    let launch = LaunchRunRequest {
-        repo_id,
-        title: "drill".to_owned(),
-        goal: "build t1".to_owned(),
-        rigour: Rigour::Standard,
-        max_cost_usd: None,
-        opt_in_flags: BTreeSet::new(),
-    };
-    Ok(service.launch_run(launch, Actor::Owner).await?.run_id)
-}
-
 fn output_of(step: &StepRecord) -> &str {
     match step {
         StepRecord::Proof { proof, .. } => proof.output.as_deref().unwrap_or(""),
@@ -164,37 +121,39 @@ fn output_of(step: &StepRecord) -> &str {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_check_keeps_its_output_for_everyone_who_acts_on_it() -> Res<()> {
     let tmp = tempfile::tempdir()?;
-    let (repo, home) = fixture(tmp.path())?;
+    let (repo, home) = fixture(tmp.path(), true)?;
     let mock = Arc::new(MockDriverExecutor::with_handler(respond));
-    let service = open(&home, &mock).await?;
-    let run = launch(&service, &repo).await?;
-    wait_for(&service, &run, RunState::Paused).await?;
+    let service = open(&home, &mock, |_| {}).await?;
+    let run = register_and_launch(&service, &repo, false, "drill", Rigour::Standard, None)
+        .await?
+        .run_id;
+    wait_snapshot(&service, &run, |s| s.state == RunState::Paused).await?;
 
-    // The coordinator's exception carries the real error, not just "failed (exit 1)".
     let exception = mock
         .requests()
         .into_iter()
         .find(|r| r.role == RoleId::Coordinator && r.prompt.contains("final_check_failed"))
         .ok_or("coordinator never woke")?;
-    assert!(exception.prompt.contains(MARKER), "{}", exception.prompt);
-    // So does the owner's gate card.
+    assert!(exception.prompt.contains(MARKER));
     let snap = service.run_snapshot(&run).await?.snapshot;
     let card = snap.decisions.last().ok_or("no gate card")?;
     assert_eq!(card.gate_id.as_deref(), Some("full_check_on_head"));
-    assert!(card.body.contains(MARKER), "{}", card.body);
-    // And the step record, through the query every surface uses.
-    let step = failed_full_check(&service, &run).await?;
-    assert!(output_of(&step).contains(MARKER), "{step:?}");
+    assert!(card.body.contains(MARKER));
+    assert!(output_of(&failed_full_check(&service, &run).await?).contains(MARKER));
 
-    let approve = ResolveDecisionRequest {
-        approved: true,
-        choice: Some("Approve & Resume".to_owned()),
-        ..ResolveDecisionRequest::default()
-    };
     service
-        .resolve_decision(&run, &card.id, approve, Actor::Owner)
+        .resolve_decision(
+            &run,
+            &card.id,
+            ResolveDecisionRequest {
+                approved: true,
+                choice: Some("Approve & Resume".to_owned()),
+                ..ResolveDecisionRequest::default()
+            },
+            Actor::Owner,
+        )
         .await?;
-    wait_for(&service, &run, RunState::Completed).await?;
+    wait_snapshot(&service, &run, |s| s.state == RunState::Completed).await?;
     let judge = mock
         .requests()
         .into_iter()
@@ -203,17 +162,13 @@ async fn a_failed_check_keeps_its_output_for_everyone_who_acts_on_it() -> Res<()
     assert!(
         judge
             .prompt
-            .contains("`full_check` FAILED, waived by owner decision"),
-        "{}",
-        judge.prompt
+            .contains("`full_check` FAILED, waived by owner decision")
     );
     service.shutdown().await;
     drop(service);
 
-    // The record survives closing and reopening the Hub's stores.
-    let reopened = open(&home, &mock).await?;
-    let step = failed_full_check(&reopened, &run).await?;
-    assert!(output_of(&step).contains(MARKER), "{step:?}");
+    let reopened = open(&home, &mock, |_| {}).await?;
+    assert!(output_of(&failed_full_check(&reopened, &run).await?).contains(MARKER));
     reopened.shutdown().await;
     Ok(())
 }
@@ -221,7 +176,7 @@ async fn a_failed_check_keeps_its_output_for_everyone_who_acts_on_it() -> Res<()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_timed_out_turn_records_its_usage_role_and_text() -> Res<()> {
     let tmp = tempfile::tempdir()?;
-    let (repo, home) = fixture(tmp.path())?;
+    let (repo, home) = fixture(tmp.path(), true)?;
     let mock = Arc::new(MockDriverExecutor::with_handler(|req| {
         if req.role != RoleId::Coordinator {
             return respond(req);
@@ -238,8 +193,10 @@ async fn a_timed_out_turn_records_its_usage_role_and_text() -> Res<()> {
             error: None,
         })
     }));
-    let service = open(&home, &mock).await?;
-    let run = launch(&service, &repo).await?;
+    let service = open(&home, &mock, |_| {}).await?;
+    let run = register_and_launch(&service, &repo, false, "drill", Rigour::Standard, None)
+        .await?
+        .run_id;
     let start = Instant::now();
     let turn = loop {
         if let Ok(mut found) = service.inspect_steps(&run, Some("turn-1")).await
@@ -254,63 +211,44 @@ async fn a_timed_out_turn_records_its_usage_role_and_text() -> Res<()> {
     };
     assert_eq!(turn.outcome, TurnStatus::TimedOut);
     assert_eq!(turn.role, Some(RoleId::Coordinator));
-    assert_eq!(turn.usage.input_tokens, 77);
-    assert_eq!(turn.usage.cost_usd, Some(0.3));
+    assert_eq!(
+        (turn.usage.input_tokens, turn.usage.cost_usd),
+        (77, Some(0.3))
+    );
     assert_eq!(turn.final_text, "planning half done");
     service.shutdown().await;
     Ok(())
 }
 
-/// Real-app drill (Cause group 2 item 3): a turn that times out before any driver attempt
-/// starts still records a real `turn-N` row in `turn_usage` so the step id named on the
-/// environment-fault card resolves through `AppQuery::InspectSteps`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pre_attempt_turn_timeout_records_real_step_resolvable_by_inspect_steps() -> Res<()> {
     let tmp = tempfile::tempdir()?;
-    let (repo, home) = fixture(tmp.path())?;
-    // Passing jig so the run reaches BlindCouncil where `judge_turn_timeout = 0` triggers a
-    // pre-attempt timeout (`budget_exhausted(spec, "", Duration::ZERO)`).
-    write(&repo, ".swarm/jigs/sh/check", "#!/bin/sh\nexit 0\n")?;
-    git(&repo, &["add", "-A"])?;
-    git(&repo, &["commit", "-q", "-m", "green jig"])?;
+    let (repo, home) = fixture(tmp.path(), false)?;
     let mock = Arc::new(MockDriverExecutor::with_handler(respond));
-    let mut opts = EngineOptions::new(&home);
-    opts.global_config_path = Some(home.join("owner-config.toml"));
-    opts.available_drivers = Some(vec![DriverKind::ClaudeCli]);
-    opts.check_timeout = Duration::from_secs(60);
-    opts.judge_turn_timeout = Duration::ZERO;
-    opts.recovery = RecoveryPolicy {
-        retry_backoff: Duration::from_millis(5),
-        rate_limit_backoff: Duration::from_millis(5),
-        max_rate_limit_retries: 0,
-    };
-    opts.mcp_bridge_command = Some(vec!["/bin/false".to_owned()]);
-    let service = AppService::open(
-        opts,
-        Arc::clone(&mock) as _,
-        ProjectCheckRegistry::new(),
-        Arc::new(MockGithubClient::new()),
-    )
+    let service = open(&home, &mock, |opts| {
+        opts.judge_turn_timeout = Duration::ZERO;
+        opts.recovery.max_rate_limit_retries = 0;
+    })
     .await?;
-    let run = launch(&service, &repo).await?;
-    wait_for(&service, &run, RunState::Paused).await?;
-    let snap = service.run_snapshot(&run).await?.snapshot;
+    let run = register_and_launch(&service, &repo, false, "drill", Rigour::Standard, None)
+        .await?
+        .run_id;
+    let snap = wait_snapshot(&service, &run, |s| s.state == RunState::Paused)
+        .await?
+        .snapshot;
     let card = snap.pending_card().ok_or("expected timeout card")?;
     assert_eq!(card.reruns.len(), 1);
     let step = &card.reruns[0].step;
     assert!(
         step.strip_prefix("turn-")
             .and_then(|n| n.parse::<i64>().ok())
-            .is_some(),
-        "card step must be a real numeric turn-N id, not synthesized: {step}"
+            .is_some()
     );
     let found = service.inspect_steps(&run, Some(step)).await?;
-    assert_eq!(found.steps.len(), 1);
-    let StepRecord::Turn { id, turn } = &found.steps[0] else {
-        return Err(format!("expected Turn step record, got {:?}", found.steps[0]).into());
+    let [StepRecord::Turn { id, turn }] = found.steps.as_slice() else {
+        return Err(format!("expected single Turn step, got {:?}", found.steps).into());
     };
-    assert_eq!(id, step);
-    assert_eq!(turn.outcome, TurnStatus::TimedOut);
+    assert_eq!((id, &turn.outcome), (step, &TurnStatus::TimedOut));
     service.shutdown().await;
     Ok(())
 }
