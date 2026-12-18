@@ -24,6 +24,7 @@ mod launch;
 mod manager;
 mod manager_read;
 mod mcp_http;
+mod mcp_schema;
 mod mcp_server;
 #[cfg(test)]
 mod mcp_tests;
