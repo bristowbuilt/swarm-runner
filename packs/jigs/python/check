@@ -286,6 +286,9 @@ run_py_tool() {
     return 0
   fi
 
+  if [ -n "${raw_log:-}" ]; then
+    printf '%s\n' "$out" >>"$raw_log"
+  fi
   echo "python jig: ${tool} failed (exit ${rc}):"
   printf '%s\n' "$out" | tail -n 40
   if [ "$tool" = "pytest" ]; then
@@ -295,12 +298,35 @@ run_py_tool() {
   return 1
 }
 
+has_pytest_suite() {
+  if [ -f "$dir/pytest.ini" ] || [ -f "$dir/.pytest.ini" ] || [ -f "$dir/conftest.py" ]; then
+    return 0
+  fi
+  if [ -f "$dir/pyproject.toml" ] && grep -Eq '\[tool\.pytest' "$dir/pyproject.toml"; then
+    return 0
+  fi
+  if [ -f "$dir/setup.cfg" ] && grep -Eq '^\[(tool:)?pytest\]' "$dir/setup.cfg"; then
+    return 0
+  fi
+  if [ -f "$dir/tox.ini" ] && grep -Eq '^\[(tool:)?pytest\]' "$dir/tox.ini"; then
+    return 0
+  fi
+  if [ -d "$dir/tests" ] || [ -d "$dir/test" ]; then
+    return 0
+  fi
+  found_test=$(cd "$dir" && find . \
+    \( -name '.git' -o -name '.venv' -o -name 'venv' -o -name '__pycache__' -o -name 'node_modules' -o -name 'target' \) -prune \
+    -o -type f \( -name 'test_*.py' -o -name '*_test.py' \) -print 2>/dev/null | head -n 1)
+  [ -n "$found_test" ]
+}
+
 # 1 + 2. Run independent lint (ruff) and static typecheck (mypy/pyright) in parallel.
 tmp_dir=$(mktemp -d 2>/dev/null || mktemp -d -t swarm_py_jig)
 trap 'rm -rf "$tmp_dir"' EXIT
 
 (
   cmd_log="$tmp_dir/ruff.cmd"
+  raw_log="$tmp_dir/ruff.raw"
   run_py_tool "ruff" "0" check "$@" >"$tmp_dir/ruff.out" 2>&1
   rc=$?
   echo "$rc" >"$tmp_dir/ruff.rc"
@@ -309,8 +335,11 @@ ruff_pid=$!
 
 (
   cmd_log="$tmp_dir/type.cmd"
+  raw_log="$tmp_dir/type.raw"
   has_mypy_cfg=""
-  if [ -f "$dir/mypy.ini" ] || [ -f "$dir/.mypy.ini" ] || { [ -f "$dir/pyproject.toml" ] && grep -Eq '\[tool\.mypy' "$dir/pyproject.toml"; }; then
+  if [ -f "$dir/mypy.ini" ] || [ -f "$dir/.mypy.ini" ] \
+    || { [ -f "$dir/pyproject.toml" ] && grep -Eq '\[tool\.mypy' "$dir/pyproject.toml"; } \
+    || { [ -f "$dir/setup.cfg" ] && grep -Eq '^\[mypy' "$dir/setup.cfg"; }; then
     has_mypy_cfg="1"
   fi
   has_pyright_cfg=""
@@ -359,15 +388,20 @@ if [ -s "$tmp_dir/type.cmd" ]; then
 fi
 
 rc_ruff=$(cat "$tmp_dir/ruff.rc" 2>/dev/null || echo 127)
-if [ "$rc_ruff" -eq 127 ] && { [ -f "$dir/ruff.toml" ] || [ -f "$dir/.ruff.toml" ]; }; then
+has_ruff_cfg=""
+if [ -f "$dir/ruff.toml" ] || [ -f "$dir/.ruff.toml" ] \
+  || { [ -f "$dir/pyproject.toml" ] && grep -Eq '\[tool\.ruff' "$dir/pyproject.toml"; }; then
+  has_ruff_cfg="1"
+fi
+if [ "$rc_ruff" -eq 127 ] && [ -n "$has_ruff_cfg" ]; then
   echo "python jig: ruff config present but ruff is not installed"
   exit 2
 elif [ "$rc_ruff" -ne 127 ]; then
   ran_any=1
   if [ "$rc_ruff" -ne 0 ]; then
-    ruff_out=$(cat "$tmp_dir/ruff.out")
-    printf '%s\n' "$ruff_out"
-    record_stage_details "python:ruff" "$ruff_out"
+    cat "$tmp_dir/ruff.out"
+    ruff_raw=$(cat "$tmp_dir/ruff.raw" 2>/dev/null || cat "$tmp_dir/ruff.out")
+    record_stage_details "python:ruff" "$ruff_raw"
     failed=1
   fi
 fi
@@ -383,22 +417,27 @@ fi
 if [ "$type_ran" = "1" ]; then
   ran_any=1
   if [ "$type_fail" = "1" ]; then
-    type_out=$(cat "$tmp_dir/type.out")
-    printf '%s\n' "$type_out"
-    record_stage_details "python:typecheck" "$type_out"
+    cat "$tmp_dir/type.out"
+    type_raw=$(cat "$tmp_dir/type.raw" 2>/dev/null || cat "$tmp_dir/type.out")
+    record_stage_details "python:typecheck" "$type_raw"
     failed=1
   fi
 fi
 
-# 3. Tests with pytest in full mode when available
+# 3. Tests with pytest in full mode; a declared test suite without pytest is MissingTool (exit 2).
 if [ "$mode" = "full" ]; then
   run_py_tool "pytest" "1" -q
+  rc_pytest=$?
+  if [ "$rc_pytest" -eq 127 ] && has_pytest_suite; then
+    echo "python jig: test suite present but pytest is not installed"
+    exit 2
+  fi
 fi
 
 # 4. Fallback syntax check via stdlib compileall if no higher-level tool ran
 if [ -z "$ran_any" ] && [ -n "$py_bin" ]; then
   echo "+ python -m compileall -q ."
-  if ! out=$(cd "$dir" && "$py_bin" -m compileall -q -x '(^|/)(\.venv|venv|\.git|__pycache__)(/|$)' . 2>&1 </dev/null); then
+  if ! out=$(cd "$dir" && "$py_bin" -I -m compileall -q -x '(^|/)(\.venv|venv|\.git|__pycache__)(/|$)' . 2>&1 </dev/null); then
     echo "python jig: python compileall syntax check failed:"
     printf '%s\n' "$out" | tail -n 40
     record_stage_details "python:compileall" "$out"

@@ -119,8 +119,8 @@ has_pkg_script() {
     return 1
   fi
   if command -v node >/dev/null 2>&1; then
-    node -e '
-      const fs = require("fs");
+    (cd / && NODE_OPTIONS="" NODE_PATH="" node -e '
+      const fs = require("node:fs");
       try {
         const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
         const val = pkg && pkg.scripts && pkg.scripts[process.argv[2]];
@@ -128,12 +128,12 @@ has_pkg_script() {
       } catch (_) {
         process.exit(1);
       }
-    ' "$pkg_file" "$script_name" >/dev/null 2>&1
+    ' "$pkg_file" "$script_name" >/dev/null 2>&1 </dev/null)
     return $?
   fi
   if command -v bun >/dev/null 2>&1; then
-    bun -e '
-      const fs = require("fs");
+    (cd / && bun -e '
+      const fs = require("node:fs");
       try {
         const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
         const val = pkg && pkg.scripts && pkg.scripts[process.argv[2]];
@@ -141,11 +141,11 @@ has_pkg_script() {
       } catch (_) {
         process.exit(1);
       }
-    ' "$pkg_file" "$script_name" >/dev/null 2>&1
+    ' "$pkg_file" "$script_name" >/dev/null 2>&1 </dev/null)
     return $?
   fi
   if command -v python3 >/dev/null 2>&1; then
-    python3 -c '
+    (cd / && python3 -I -c '
 import json, sys
 try:
     with open(sys.argv[1], "r", encoding="utf-8") as fh:
@@ -154,13 +154,14 @@ try:
     sys.exit(0 if isinstance(val, str) and val.strip() else 1)
 except Exception:
     sys.exit(1)
-' "$pkg_file" "$script_name" >/dev/null 2>&1
+' "$pkg_file" "$script_name" >/dev/null 2>&1 </dev/null)
     return $?
   fi
   grep -Eq "\"${script_name}\"[[:space:]]*:[[:space:]]*\"[^\"]+\"" "$pkg_file"
 }
 
 failed=""
+missing_tool=""
 report=""
 report_nl="
 "
@@ -489,9 +490,15 @@ run_step() {
   label="$2"
   shift 2
   echo "+ ${label}"
-  if ! out=$(cd "$dir" && NO_COLOR=1 CI=true "$@" 2>&1 </dev/null); then
+  out=$(cd "$dir" && NO_COLOR=1 CI=true "$@" 2>&1 </dev/null)
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
     echo "typescript jig: ${label} failed:"
     printf '%s\n' "$out" | tail -n 40
+    if [ "$rc" -eq 127 ]; then
+      missing_tool=1
+      return
+    fi
     if [ "$stage" = "test" ]; then
       record_ts_test "$out"
     else
@@ -533,6 +540,9 @@ elif [ -f "$dir/tsconfig.json" ]; then
     echo "+ ${tc_label}"
     (cd "$dir" && CI=true tsc --noEmit >"$tmp_dir/tc.out" 2>&1 </dev/null) &
     tc_pid=$!
+  else
+    echo "typescript jig: tsconfig.json present but tsc is not installed"
+    exit 2
   fi
 fi
 
@@ -580,22 +590,34 @@ elif has_pkg_script "lint"; then
 fi
 
 if [ -n "$tc_pid" ]; then
-  if ! wait "$tc_pid"; then
+  wait "$tc_pid"
+  tc_rc=$?
+  if [ "$tc_rc" -ne 0 ]; then
     echo "typescript jig: ${tc_label} failed:"
     tc_out=$(cat "$tmp_dir/tc.out")
     printf '%s\n' "$tc_out" | tail -n 40
-    record_stage_details "typescript:typecheck" "$tc_out"
-    failed=1
+    if [ "$tc_rc" -eq 127 ]; then
+      missing_tool=1
+    else
+      record_stage_details "typescript:typecheck" "$tc_out"
+      failed=1
+    fi
   fi
 fi
 
 if [ -n "$lint_pid" ]; then
-  if ! wait "$lint_pid"; then
+  wait "$lint_pid"
+  lint_rc=$?
+  if [ "$lint_rc" -ne 0 ]; then
     echo "typescript jig: ${lint_label} failed:"
     lint_out=$(cat "$tmp_dir/lint.out")
     printf '%s\n' "$lint_out" | tail -n 40
-    record_stage_details "typescript:lint" "$lint_out"
-    failed=1
+    if [ "$lint_rc" -eq 127 ]; then
+      missing_tool=1
+    else
+      record_stage_details "typescript:lint" "$lint_out"
+      failed=1
+    fi
   fi
 fi
 
@@ -611,6 +633,9 @@ if [ "$mode" = "full" ]; then
   fi
 fi
 
+if [ -n "$missing_tool" ]; then
+  exit 2
+fi
 if [ -n "$failed" ]; then
   write_report
   exit 1

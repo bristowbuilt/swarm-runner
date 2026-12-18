@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use swarm_core::ids::{CommitSha, RepoId, RunId, TicketId};
 use tokio::sync::Mutex;
 
-use crate::cache::{ensure_shared_target_dir, warm_worktree_caches};
+use crate::cache::warm_check_worktree_caches;
 use crate::cmd::{SWARM_IDENTITY, git, remove_path, utf8};
 use crate::error::GitError;
 use crate::layout::{BUILDERS_DIR, MERGE_TMP_DIR, RUN_ROOT_DIR, WorkspaceRoot, run_branch_name};
@@ -290,18 +290,12 @@ impl RunWorkspaces {
         Ok(wt)
     }
 
-    /// Shared per-run Cargo target cache directory (`<run_dir>/check-target`), reused across
-    /// isolated check worktrees so checks never write into `run-root` or `builders/<ticket>`
-    /// while keeping compiled Rust dependencies warm.
-    pub fn check_target_dir(&self) -> PathBuf {
-        self.run_dir.join("check-target")
-    }
-
-    /// Ensures [`Self::check_target_dir`] exists (seeding via APFS `CoW` from `repo/target` once).
-    pub async fn ensure_check_target_dir(&self) -> Result<PathBuf, GitError> {
-        let dir = self.check_target_dir();
-        ensure_shared_target_dir(&self.repo_path, &dir).await?;
-        Ok(dir)
+    /// Prepares a fresh isolated `CARGO_TARGET_DIR` owned exclusively by `worktree`
+    /// (`<worktree>.target`), so concurrent or sequential checks never share Cargo build output.
+    pub async fn prepare_check_target_dir(&self, worktree: &Path) -> Result<PathBuf, GitError> {
+        let target_dir = target_dir_for_check_worktree(worktree);
+        tokio::fs::create_dir_all(&target_dir).await?;
+        Ok(target_dir)
     }
 
     /// Creates a throwaway detached worktree at `commit` under `<run_dir>/checks/` so checks
@@ -330,10 +324,12 @@ impl RunWorkspaces {
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         add_detached_worktree(&self.repo_path, &path, commit).await?;
-        let _ = warm_worktree_caches(&self.repo_path, &path).await;
+        let _ = warm_check_worktree_caches(&self.repo_path, &path).await;
+        let target_dir = target_dir_for_check_worktree(&path);
         Ok(CheckWorktree {
             repo_path: self.repo_path.clone(),
             path,
+            target_dir,
             armed: true,
         })
     }
@@ -362,12 +358,21 @@ impl RunWorkspaces {
     }
 }
 
-/// A throwaway detached worktree created for one check pass; removed on [`Self::cleanup`] or
-/// drop so check side effects never touch `run-root` or builder worktrees.
+/// Sibling `CARGO_TARGET_DIR` path for one isolated check worktree (`<worktree>.target`).
+pub fn target_dir_for_check_worktree(worktree: &Path) -> PathBuf {
+    let mut os = worktree.as_os_str().to_os_string();
+    os.push(".target");
+    PathBuf::from(os)
+}
+
+/// A throwaway detached worktree created for one check pass; removed (along with its isolated
+/// Cargo target dir) on [`Self::cleanup`] or drop so check side effects never leak across checks
+/// or touch `run-root` or builder worktrees.
 #[derive(Debug)]
 pub struct CheckWorktree {
     repo_path: PathBuf,
     path: PathBuf,
+    target_dir: PathBuf,
     armed: bool,
 }
 
@@ -376,9 +381,14 @@ impl CheckWorktree {
         &self.path
     }
 
-    /// Removes the worktree directory and prunes its git registration.
+    pub fn target_dir(&self) -> &Path {
+        &self.target_dir
+    }
+
+    /// Removes the isolated target directory, the worktree directory, and its git registration.
     pub async fn cleanup(mut self) -> Result<(), GitError> {
         self.armed = false;
+        remove_path(&self.target_dir).await?;
         remove_worktree(&self.repo_path, &self.path).await
     }
 }
@@ -386,14 +396,15 @@ impl CheckWorktree {
 impl Drop for CheckWorktree {
     fn drop(&mut self) {
         if self.armed {
+            let _ = std::fs::remove_dir_all(&self.target_dir);
             let _ = std::fs::remove_dir_all(&self.path);
         }
     }
 }
 
-/// `git worktree add` picks its admin dir (`.git/worktrees/<basename>[N]`) racily: two
-/// concurrent adds of same-named dirs (every run's `run-root`) can collide. Adds are
-/// serialized process-wide.
+/// `git worktree add` and `git worktree prune` race on `.git/worktrees` when run concurrently
+/// (two adds of same-named dirs, or a prune while an add is registering). Serialize both
+/// process-wide.
 // ponytail: one global lock; key it by repo if worktree creation ever becomes a bottleneck.
 static WORKTREE_ADD: Mutex<()> = Mutex::const_new(());
 
@@ -414,9 +425,10 @@ pub(crate) async fn remove_worktree(repo: &Path, path: &Path) -> Result<(), GitE
     prune_worktrees(repo).await
 }
 
-/// `git worktree prune`: forgets registrations whose directory is gone. Registrations still
-/// being created are locked by git and skipped, so this is safe beside concurrent runs.
+/// `git worktree prune`: forgets registrations whose directory is gone. Serialized with
+/// `git worktree add` so prune and add never race on `.git/worktrees`.
 pub(crate) async fn prune_worktrees(repo: &Path) -> Result<(), GitError> {
+    let _serialized = WORKTREE_ADD.lock().await;
     git(repo, &["worktree", "prune"]).await.map(drop)
 }
 

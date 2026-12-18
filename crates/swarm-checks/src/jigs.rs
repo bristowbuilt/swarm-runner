@@ -16,23 +16,26 @@ use crate::exec::{Script, run_scripts};
 use crate::project_check::CheckContext;
 
 macro_rules! builtin {
-    ($id:literal) => {
+    ($id:literal, $structured:literal) => {
         (
             $id,
             include_str!(concat!("../../../packs/jigs/", $id, "/check")),
             include_str!(concat!("../../../packs/jigs/", $id, "/prompt-hints.md")),
+            $structured,
         )
     };
 }
 
-/// `(id, check script, prompt hints)` for every built-in jig, in detection order.
-const BUILTIN_JIGS: [(&str, &str, &str); 6] = [
-    builtin!("rust"),
-    builtin!("typescript"),
-    builtin!("python"),
-    builtin!("swift"),
-    builtin!("openapi"),
-    builtin!("sql-migrations"),
+/// `(id, check script, prompt hints, emits_structured_report)` for every built-in jig, in
+/// detection order. Only jigs that emit an authenticated out-of-band report on failure are marked
+/// structured; jigs without one (`openapi`, `sql-migrations`) stay untrusted.
+const BUILTIN_JIGS: [(&str, &str, &str, bool); 6] = [
+    builtin!("rust", true),
+    builtin!("typescript", true),
+    builtin!("python", true),
+    builtin!("swift", true),
+    builtin!("openapi", false),
+    builtin!("sql-migrations", false),
 ];
 
 /// The embedded Playwright visual-QA runner (`packs/jigs/visual_qa_interactive.cjs`).
@@ -54,6 +57,17 @@ pub struct JigSpec {
     pub check_script: String,
     pub prompt_hints: Option<String>,
     pub source: JigSource,
+}
+
+impl JigSpec {
+    /// Whether this jig is an embedded built-in that emits an authenticated structured failure
+    /// report over the out-of-band report channel.
+    pub fn emits_structured_report(&self) -> bool {
+        self.source == JigSource::BuiltIn
+            && BUILTIN_JIGS
+                .iter()
+                .any(|(id, _, _, structured)| *id == self.id && *structured)
+    }
 }
 
 /// Which jig mode to run.
@@ -90,15 +104,15 @@ pub struct JigRegistry {
 impl JigRegistry {
     /// Ids of every built-in jig.
     pub fn builtin_ids() -> Vec<&'static str> {
-        BUILTIN_JIGS.iter().map(|(id, _, _)| *id).collect()
+        BUILTIN_JIGS.iter().map(|(id, _, _, _)| *id).collect()
     }
 
     /// The embedded built-in jig `id`, if any.
     pub fn builtin(id: &str) -> Option<JigSpec> {
         BUILTIN_JIGS
             .iter()
-            .find(|(bid, _, _)| *bid == id)
-            .map(|(id, check, hints)| JigSpec {
+            .find(|(bid, _, _, _)| *bid == id)
+            .map(|(id, check, hints, _)| JigSpec {
                 id: (*id).to_owned(),
                 check_script: (*check).to_owned(),
                 prompt_hints: Some((*hints).to_owned()),
@@ -209,7 +223,7 @@ impl JigRegistry {
             .map(|j| Script {
                 label: &j.id,
                 body: j.check_script.as_bytes(),
-                trusted_report: j.source == JigSource::BuiltIn,
+                trusted_report: j.emits_structured_report(),
             })
             .collect();
         let mut outcome = run_scripts(ctx, mode.proof_kind(), &scripts, &args, &env).await?;

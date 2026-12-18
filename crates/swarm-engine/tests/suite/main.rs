@@ -2,6 +2,7 @@
 
 mod budget;
 mod check_isolation;
+mod check_target_isolation;
 mod common;
 mod controls_cards_drills;
 mod controls_drills;

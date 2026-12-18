@@ -169,8 +169,8 @@ async fn checks_leave_run_root_and_builder_worktrees_clean_when_cargo_generates_
         "builder's committed Cargo.lock landed cleanly in run-root"
     );
     assert!(
-        run_dir.join("check-target").is_dir(),
-        "shared check-target cache directory must be created for detached check worktrees"
+        !run_dir.join("check-target").exists(),
+        "checks use per-worktree isolated target dirs, never a shared check-target"
     );
     let checks_dir = run_dir.join("checks");
     if checks_dir.exists() {

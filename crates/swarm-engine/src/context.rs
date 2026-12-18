@@ -289,7 +289,7 @@ impl RunCtx {
     }
 
     /// The sandbox every check subprocess runs under (built by the single shared definition).
-    pub(crate) fn check_sandbox(&self, worktree: &Path) -> SandboxPolicy {
+    pub(crate) fn check_sandbox(&self, worktree: &Path, target_dir: &Path) -> SandboxPolicy {
         let mode = self
             .snap()
             .verify_sandbox_override
@@ -302,12 +302,7 @@ impl RunCtx {
         ];
         let keep_refs: Vec<&Path> = keep.iter().map(PathBuf::as_path).collect();
         let mut caches = self.config.extra_writable_caches.clone();
-        caches.push(
-            self.workspaces
-                .check_target_dir()
-                .to_string_lossy()
-                .into_owned(),
-        );
+        caches.push(target_dir.to_string_lossy().into_owned());
         build_check_sandbox(&CheckSandboxSpec {
             worktree_path: worktree,
             mode,
@@ -326,13 +321,13 @@ impl RunCtx {
     }
 
     /// A check context for `commit` checked out at `worktree` (through the one definition),
-    /// pointing Cargo at the run's shared `check-target` cache unless overridden by config.
+    /// pointing Cargo at `worktree`'s isolated target dir unless overridden by config.
     pub(crate) async fn check_ctx(
         &self,
         worktree: &Path,
         commit: &CommitSha,
     ) -> Result<CheckContext, EngineError> {
-        let target_dir = self.workspaces.ensure_check_target_dir().await?;
+        let target_dir = self.workspaces.prepare_check_target_dir(worktree).await?;
         let mut ctx = build_check_context(CheckContextSpec {
             repo_path: self.repo_path().to_path_buf(),
             worktree_path: worktree.to_path_buf(),
@@ -341,7 +336,7 @@ impl RunCtx {
             rigour: self.snap().rigour,
             effective_config: self.config.clone(),
             opt_in_flags: self.opt_in_flags.clone(),
-            sandbox: self.check_sandbox(worktree),
+            sandbox: self.check_sandbox(worktree, &target_dir),
             timeout: self.shared.opts.check_timeout,
         })
         .await?;

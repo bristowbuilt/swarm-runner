@@ -16,11 +16,28 @@ pub const WARM_CACHE_DIRS: &[&str] = &["target", "node_modules"];
 /// to the source path and only pin stale blocks. Returns whether anything was cloned.
 /// ponytail: no size cap on `target/`; a copy-on-write clone costs nothing until rebuilt.
 pub async fn warm_worktree_caches(repo_root: &Path, worktree: &Path) -> Result<bool, GitError> {
+    warm_named_caches(repo_root, worktree, WARM_CACHE_DIRS).await
+}
+
+/// Like [`warm_worktree_caches`], for throwaway check worktrees: clones only `node_modules`,
+/// leaving Cargo to use the check's isolated `CARGO_TARGET_DIR`.
+pub async fn warm_check_worktree_caches(
+    repo_root: &Path,
+    worktree: &Path,
+) -> Result<bool, GitError> {
+    warm_named_caches(repo_root, worktree, &["node_modules"]).await
+}
+
+async fn warm_named_caches(
+    repo_root: &Path,
+    worktree: &Path,
+    names: &[&str],
+) -> Result<bool, GitError> {
     if !cfg!(target_os = "macos") {
         return Ok(false);
     }
     let mut warmed = false;
-    for rel in WARM_CACHE_DIRS {
+    for rel in names {
         let (src, dst) = (repo_root.join(rel), worktree.join(rel));
         if !src.is_dir() || tokio::fs::symlink_metadata(&dst).await.is_ok() {
             continue;
@@ -49,41 +66,6 @@ pub async fn warm_worktree_caches(repo_root: &Path, worktree: &Path) -> Result<b
         warmed = true;
     }
     Ok(warmed)
-}
-
-/// Seeds a shared Cargo `target` directory at `dest` from `repo_root/target` via APFS `CoW`
-/// (macOS only, when `target` is git-ignored and `dest` does not exist yet), stripping
-/// path-keyed `incremental/` subdirs; otherwise creates an empty `dest`.
-pub async fn ensure_shared_target_dir(repo_root: &Path, dest: &Path) -> Result<(), GitError> {
-    if tokio::fs::symlink_metadata(dest).await.is_ok() {
-        return Ok(());
-    }
-    if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    if cfg!(target_os = "macos") {
-        let src = repo_root.join("target");
-        if src.is_dir() && git_bool(repo_root, &["check-ignore", "-q", "--", "target"]).await? {
-            let status = swarm_sandbox::platform::command_with_path("cp")
-                .arg("-cR")
-                .arg("--")
-                .arg(&src)
-                .arg(dest)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .status()
-                .await?;
-            if status.success() {
-                strip_incremental(dest).await?;
-                return Ok(());
-            }
-            let _ = remove_path(dest).await;
-        }
-    }
-    tokio::fs::create_dir_all(dest).await?;
-    Ok(())
 }
 
 /// Removes `target/<profile>/incremental` and `target/<triple>/<profile>/incremental`.
