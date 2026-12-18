@@ -20,6 +20,7 @@ pub mod paths;
 pub mod ports;
 pub mod scheduler;
 mod scheduler_baseline;
+mod scheduler_budget;
 mod scheduler_control_rules;
 mod scheduler_controls;
 mod scheduler_council;

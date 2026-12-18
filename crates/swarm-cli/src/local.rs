@@ -136,17 +136,17 @@ pub(crate) async fn run_in_process(g: &Global, a: &RunArgs) -> Result<Option<Val
             .as_ref()
             .ok_or_else(|| AppError::Unavailable("no in-process Hub".to_owned()))?;
         let req = launch_request(&conn.target, a).await?;
-        let run_id = match override_reason {
-            Some(reason) => {
-                service
-                    .launch_run_with_cli_override(req, reason)
-                    .await?
-                    .run_id
-            }
-            None => service.launch_run(req).await?.run_id,
+        let launched = match override_reason {
+            Some(reason) => service.launch_run_with_cli_override(req, reason).await?,
+            None => service.launch_run(req).await?,
         };
-        let state = wait_for(&conn.target, &run_id).await?;
-        out(json!({ "run_id": run_id, "state": state }))
+        let state = wait_for(&conn.target, &launched.run_id).await?;
+        let mut val =
+            serde_json::to_value(&launched).map_err(|e| AppError::Io(std::io::Error::other(e)))?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("state".to_owned(), json!(state));
+        }
+        Ok(Some(val))
     }
     .await;
     conn.close().await;

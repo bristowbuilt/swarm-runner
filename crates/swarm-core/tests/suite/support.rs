@@ -465,3 +465,29 @@ pub(crate) fn no_coordinator_wake(actions: &[SchedulerAction]) -> bool {
         )
     })
 }
+
+pub(crate) fn owner_paused() -> SchedulerEvent {
+    SchedulerEvent::OwnerPaused {
+        actor: "owner".to_owned(),
+    }
+}
+
+pub(crate) fn owner_resumed() -> SchedulerEvent {
+    SchedulerEvent::OwnerResumed {
+        actor: "owner".to_owned(),
+    }
+}
+
+pub(crate) fn owner_cancel_ticket(ticket_id: TicketId) -> SchedulerEvent {
+    SchedulerEvent::TicketCancelled {
+        ticket_id,
+        actor: "owner".to_owned(),
+    }
+}
+
+pub(crate) fn owner_retry_ticket(ticket_id: TicketId) -> SchedulerEvent {
+    SchedulerEvent::TicketRetried {
+        ticket_id,
+        actor: "owner".to_owned(),
+    }
+}

@@ -11,8 +11,9 @@ use swarm_core::ticket::TicketState;
 use swarm_core::types::Rigour;
 
 use crate::support::{
-    R, SPEC_AUTHOR, TS, adv, commit, fast_check, launch, member, opened_card, red_ok, resolve, sha,
-    signoff, snapshot, test_path, ticket, tid, tree, two_families,
+    R, SPEC_AUTHOR, TS, adv, commit, fast_check, launch, member, opened_card, owner_cancel_ticket,
+    owner_paused, owner_resumed, owner_retry_ticket, red_ok, resolve, sha, signoff, snapshot,
+    test_path, ticket, tid, tree, two_families,
 };
 
 fn missing_tool_proof(ticket: Option<&str>, kind: ProofKind, seed: char) -> R<ProofRecord> {
@@ -232,12 +233,7 @@ fn cancelling_or_retrying_a_ticket_drops_moot_card_steps_and_never_dead_ends() -
     fast_check(&mut snap, "t2", '2', CheckStatus::MissingTool)?;
     assert_eq!(snap.decisions[0].reruns.len(), 2);
 
-    adv(
-        &mut snap,
-        SchedulerEvent::TicketCancelled {
-            ticket_id: tid("t1")?,
-        },
-    )?;
+    adv(&mut snap, owner_cancel_ticket(tid("t1")?))?;
     assert_eq!(snap.decisions[0].status, DecisionStatus::Pending);
     assert_eq!(snap.decisions[0].reruns.len(), 1);
     let approved = resolve(&mut snap, &card, DecisionStatus::Approved, None)?;
@@ -256,12 +252,7 @@ fn cancelling_or_retrying_a_ticket_drops_moot_card_steps_and_never_dead_ends() -
     // Single-step card (t2 only): retrying t2 supersedes the card and lifts the pause cleanly.
     let card2 = opened_card(&fast_check(&mut snap, "t2", '2', CheckStatus::MissingTool)?)?;
     assert_eq!(snap.state, RunState::Paused);
-    let actions = adv(
-        &mut snap,
-        SchedulerEvent::TicketRetried {
-            ticket_id: tid("t2")?,
-        },
-    )?;
+    let actions = adv(&mut snap, owner_retry_ticket(tid("t2")?))?;
     assert_eq!(snap.state, RunState::Running);
     assert!(snap.pending_card().is_none());
     let resolved = snap
@@ -288,7 +279,7 @@ fn owner_pause_survives_an_environment_fault_until_the_owner_resumes() -> R {
     let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
     launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
     commit(&mut snap, "t1", '1')?;
-    adv(&mut snap, SchedulerEvent::OwnerPaused)?;
+    adv(&mut snap, owner_paused())?;
     assert_eq!(snap.state, RunState::Paused);
     assert_eq!(snap.pause_reason, Some(PauseReason::OwnerRequested));
 
@@ -314,7 +305,7 @@ fn owner_pause_survives_an_environment_fault_until_the_owner_resumes() -> R {
     );
 
     // Only OwnerResumed lifts the pause and releases the held re-run.
-    let resumed = adv(&mut snap, SchedulerEvent::OwnerResumed)?;
+    let resumed = adv(&mut snap, owner_resumed())?;
     assert_eq!(snap.state, RunState::Running);
     assert_eq!(snap.pause_reason, None);
     assert_eq!(
@@ -341,7 +332,7 @@ fn halt_card_survives_moot_pruning_and_preserves_owner_pause() -> R {
             ticket("t2", &["src/b.rs"], &[])?,
         ],
     )?;
-    adv(&mut snap, SchedulerEvent::OwnerPaused)?;
+    adv(&mut snap, owner_paused())?;
     assert_eq!(snap.pause_reason, Some(PauseReason::OwnerRequested));
 
     // Halt arrives while owner-paused: opens a halt card (empty reruns) and preserves OwnerRequested.
@@ -359,12 +350,7 @@ fn halt_card_survives_moot_pruning_and_preserves_owner_pause() -> R {
     );
 
     // Cancelling a ticket must NEVER auto-resolve the halt card just because its reruns are empty.
-    adv(
-        &mut snap,
-        SchedulerEvent::TicketCancelled {
-            ticket_id: tid("t1")?,
-        },
-    )?;
+    adv(&mut snap, owner_cancel_ticket(tid("t1")?))?;
     assert_eq!(snap.pending_card().map(|c| &c.id), Some(&halt_card));
 
     // Approving the halt card keeps OwnerRequested active until OwnerResumed.
@@ -385,7 +371,7 @@ fn halt_card_survives_moot_pruning_and_preserves_owner_pause() -> R {
     assert_eq!(after_approve, Vec::new());
     assert_eq!(snap.state, RunState::Paused);
     assert_eq!(snap.pause_reason, Some(PauseReason::OwnerRequested));
-    let resumed = adv(&mut snap, SchedulerEvent::OwnerResumed)?;
+    let resumed = adv(&mut snap, owner_resumed())?;
     assert_eq!(snap.state, RunState::Running);
     assert_eq!(resumed, vec![SchedulerAction::ResumeRun]);
     Ok(())

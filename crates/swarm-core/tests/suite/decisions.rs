@@ -69,7 +69,15 @@ fn rejecting_a_decision_card_cancels_the_run() -> R {
     let cancelled = resolve(&mut snap, &card, DecisionStatus::Rejected, None)?;
     assert_eq!(cancelled, vec![SchedulerAction::CancelRun]);
     assert_eq!(snap.state, RunState::Cancelled);
-    assert!(adv(&mut snap, SchedulerEvent::OwnerResumed).is_err());
+    assert!(
+        adv(
+            &mut snap,
+            SchedulerEvent::OwnerResumed {
+                actor: "owner".to_owned()
+            }
+        )
+        .is_err()
+    );
     Ok(())
 }
 
@@ -89,7 +97,12 @@ fn budget_pause_resumes_only_through_its_card_with_a_valid_cap() -> R {
     let card = opened_card(&paused)?;
     assert_eq!(snap.pause_reason, Some(PauseReason::BudgetExceeded));
     assert!(matches!(
-        adv(&mut snap, SchedulerEvent::OwnerResumed),
+        adv(
+            &mut snap,
+            SchedulerEvent::OwnerResumed {
+                actor: "owner".to_owned()
+            }
+        ),
         Err(CoreError::InvalidTransition { .. })
     ));
     assert!(matches!(
@@ -127,12 +140,38 @@ fn budget_pause_resumes_only_through_its_card_with_a_valid_cap() -> R {
 #[test]
 fn owner_pause_restores_the_exact_prior_state() -> R {
     let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
-    adv(&mut snap, SchedulerEvent::OwnerPaused)?;
+    adv(
+        &mut snap,
+        SchedulerEvent::OwnerPaused {
+            actor: "owner".to_owned(),
+        },
+    )?;
     assert_eq!(snap.paused_from, Some(RunState::Planning));
-    assert_eq!(adv(&mut snap, SchedulerEvent::OwnerPaused)?, Vec::new());
-    adv(&mut snap, SchedulerEvent::OwnerResumed)?;
+    assert_eq!(
+        adv(
+            &mut snap,
+            SchedulerEvent::OwnerPaused {
+                actor: "owner".to_owned()
+            }
+        )?,
+        Vec::new()
+    );
+    adv(
+        &mut snap,
+        SchedulerEvent::OwnerResumed {
+            actor: "owner".to_owned(),
+        },
+    )?;
     assert_eq!(snap.state, RunState::Planning);
-    assert!(adv(&mut snap, SchedulerEvent::OwnerResumed).is_err());
+    assert!(
+        adv(
+            &mut snap,
+            SchedulerEvent::OwnerResumed {
+                actor: "owner".to_owned()
+            }
+        )
+        .is_err()
+    );
     Ok(())
 }
 
@@ -146,7 +185,9 @@ fn populated_snapshot_and_events_round_trip_through_json() -> R {
     assert_eq!(back, snap);
 
     let events = vec![
-        SchedulerEvent::OwnerPaused,
+        SchedulerEvent::OwnerPaused {
+            actor: "owner".to_owned(),
+        },
         SchedulerEvent::TicketsAppended {
             tickets: vec![ticket("t9", &["src/z.rs"], &[])?],
         },
@@ -201,12 +242,23 @@ fn run_random_ops(ops: Vec<u8>) -> R {
             2 => merge_with(&mut snap, "t1", 'a', 0, &BTreeMap::new()),
             3 => final_check(&mut snap, ProofKind::FullCheck, CheckStatus::Passed)
                 .map_err(|e| CoreError::CorruptState(e.to_string())),
-            4 => adv(&mut snap, SchedulerEvent::OwnerPaused),
-            5 => adv(&mut snap, SchedulerEvent::OwnerResumed),
+            4 => adv(
+                &mut snap,
+                SchedulerEvent::OwnerPaused {
+                    actor: "owner".to_owned(),
+                },
+            ),
+            5 => adv(
+                &mut snap,
+                SchedulerEvent::OwnerResumed {
+                    actor: "owner".to_owned(),
+                },
+            ),
             _ => adv(
                 &mut snap,
                 SchedulerEvent::TicketRetried {
                     ticket_id: tid("t1")?,
+                    actor: "owner".to_owned(),
                 },
             ),
         };

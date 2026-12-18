@@ -1,13 +1,16 @@
 use crate::controls::ModelReassignment;
 use crate::error::CoreError;
 use crate::gates::{
-    BUDGET_COST_CAP_GATE_ID, DecisionKind, DecisionStatus, ProofKind, evaluate_completion_gate,
-    gate_for, has_approved_gate_override, latest_proof_satisfied,
+    DecisionKind, DecisionStatus, ProofKind, evaluate_completion_gate, gate_for,
+    has_approved_gate_override, latest_proof_satisfied,
 };
 use crate::ids::{DecisionCardId, MemberName};
 use crate::ports::validate_cost_cap;
 use crate::scheduler::require_paused;
-use crate::scheduler_control_rules::{check_decision_resolution_authority, is_cost_cap_tripped};
+use crate::scheduler_budget::{apply_budget_raise, check_budget_raise};
+use crate::scheduler_control_rules::{
+    check_decision_resolution_authority, is_owner_actor, require_agent_control_allowed,
+};
 use crate::scheduler_controls::{
     proceed_without_judge, reassign_reruns, resolve_environment_fault,
 };
@@ -18,29 +21,73 @@ use crate::scheduler_final::try_complete_run;
 use crate::scheduler_messages::SchedulerAction;
 use crate::scheduler_types::{PauseReason, RunSnapshot, RunState};
 
-pub(crate) fn handle_owner_paused(snapshot: &mut RunSnapshot) -> Vec<SchedulerAction> {
+pub(crate) fn handle_owner_paused(
+    snapshot: &mut RunSnapshot,
+    actor: &str,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    if !is_owner_actor(actor) {
+        require_agent_control_allowed(snapshot, "pause the run")?;
+        if snapshot.state == RunState::Paused {
+            if snapshot.pause_reason == Some(PauseReason::AgentRequested) {
+                return Ok(Vec::new());
+            }
+            return Err(CoreError::InvalidTransition {
+                from: RunState::Paused.as_str().to_owned(),
+                event: "OwnerPaused".to_owned(),
+                reason: format!(
+                    "run '{}' is already paused ({:?}): an agent may only pause an unpaused run",
+                    snapshot.run_id, snapshot.pause_reason
+                ),
+            });
+        }
+        snapshot.paused_from = Some(snapshot.state);
+        snapshot.state = RunState::Paused;
+        snapshot.pause_reason = Some(PauseReason::AgentRequested);
+        return Ok(vec![SchedulerAction::PauseRun {
+            reason: PauseReason::AgentRequested,
+        }]);
+    }
     if snapshot.state == RunState::Paused {
         if snapshot.pause_reason == Some(PauseReason::OwnerRequested) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         snapshot.pause_reason = Some(PauseReason::OwnerRequested);
-        return vec![SchedulerAction::PauseRun {
+        return Ok(vec![SchedulerAction::PauseRun {
             reason: PauseReason::OwnerRequested,
-        }];
+        }]);
     }
     snapshot.paused_from = Some(snapshot.state);
     snapshot.state = RunState::Paused;
     snapshot.pause_reason = Some(PauseReason::OwnerRequested);
-    vec![SchedulerAction::PauseRun {
+    Ok(vec![SchedulerAction::PauseRun {
         reason: PauseReason::OwnerRequested,
-    }]
+    }])
 }
 
 pub(crate) fn handle_owner_resumed(
     snapshot: &mut RunSnapshot,
+    actor: &str,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     require_paused(snapshot, "OwnerResumed")?;
-    if snapshot.pause_reason != Some(PauseReason::OwnerRequested) {
+    if !is_owner_actor(actor) {
+        require_agent_control_allowed(snapshot, "resume the run")?;
+        if snapshot.pause_reason != Some(PauseReason::AgentRequested) {
+            return Err(CoreError::InvalidTransition {
+                from: RunState::Paused.as_str().to_owned(),
+                event: "OwnerResumed".to_owned(),
+                reason: format!(
+                    "resuming a run paused for {:?} is owner-only; resolve its decision card or \
+                     wait for the owner in the Hub UI or local CLI",
+                    snapshot.pause_reason
+                ),
+            });
+        }
+        return resume_from_pause(snapshot);
+    }
+    if !matches!(
+        snapshot.pause_reason,
+        Some(PauseReason::OwnerRequested | PauseReason::AgentRequested)
+    ) {
         return Err(CoreError::InvalidTransition {
             from: RunState::Paused.as_str().to_owned(),
             event: "OwnerResumed".to_owned(),
@@ -99,6 +146,7 @@ pub(crate) fn handle_decision_resolved(
         status,
         choice,
         new_max_cost_usd,
+        new_max_turns_per_worker,
         reassignment
             .as_ref()
             .is_some_and(|r| r.family_rule_override.is_some()),
@@ -154,12 +202,7 @@ pub(crate) fn handle_decision_resolved(
     }
     match kind {
         DecisionKind::BudgetPause => {
-            if new_max_cost_usd.is_some() {
-                snapshot.budget.max_cost_usd = new_max_cost_usd;
-            }
-            if let Some(turns) = new_max_turns_per_worker {
-                snapshot.budget.max_turns_per_worker = turns;
-            }
+            apply_budget_raise(snapshot, new_max_cost_usd, new_max_turns_per_worker);
             Ok(Vec::new())
         }
         DecisionKind::GateOverride => council_or_complete(snapshot),
@@ -421,37 +464,4 @@ pub(crate) fn council_or_complete(
         }
     }
     try_complete_run(snapshot)
-}
-
-/// A budget approval must lift the cap that tripped: a cost cap above the spend so far, else
-/// a turn cap above the current one. An empty approval would only re-trip it at once.
-fn check_budget_raise(
-    snapshot: &RunSnapshot,
-    card_gate_id: Option<&str>,
-    new_max_cost_usd: Option<f64>,
-    new_max_turns_per_worker: Option<u32>,
-) -> Result<(), CoreError> {
-    let spent = snapshot.usage.cost_usd.unwrap_or(0.0);
-    let cost_tripped =
-        card_gate_id == Some(BUDGET_COST_CAP_GATE_ID) || is_cost_cap_tripped(snapshot);
-    let (raised, need) = if cost_tripped {
-        (
-            new_max_cost_usd.is_some_and(|cap| cap > spent),
-            format!("new_max_cost_usd above the ${spent:.2} spent"),
-        )
-    } else {
-        let turns = snapshot.budget.max_turns_per_worker;
-        (
-            new_max_turns_per_worker.is_some_and(|t| t > turns),
-            format!("new_max_turns_per_worker above the current {turns}"),
-        )
-    };
-    if raised {
-        return Ok(());
-    }
-    Err(CoreError::InvalidTransition {
-        from: RunState::Paused.as_str().to_owned(),
-        event: "DecisionResolved".to_owned(),
-        reason: format!("approving a budget pause needs {need}"),
-    })
 }

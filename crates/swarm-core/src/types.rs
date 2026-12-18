@@ -10,6 +10,10 @@ pub const MAX_TWEAK_FILES: usize = 8;
 /// Upper bound on configured `budget.max_council_fix_rounds`.
 pub const MAX_COUNCIL_FIX_ROUNDS_LIMIT: u32 = 10;
 
+/// Maximum multiple of the run's initial `max_turns_per_worker` an agent may grant via
+/// turn-cap budget approvals (higher turn caps require the owner).
+pub const AGENT_MAX_TURN_CAP_MULTIPLIER: u32 = 3;
+
 /// Single linear rigor dial replacing v1's mode x tier matrix and Mechanic path.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,

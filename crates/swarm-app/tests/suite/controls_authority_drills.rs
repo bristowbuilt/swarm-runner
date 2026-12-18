@@ -458,8 +458,8 @@ async fn assert_cost_and_turn_budget_authority(
         h.wait_state(&cost_run, RunState::is_terminal).await?,
         RunState::Completed
     );
-    // Turn-cap card (`max_cost_usd = 50.0` not tripped): agent refused on `new_max_cost_usd`,
-    // accepted on `new_max_turns_per_worker` over hub-mcp HTTP and run completes.
+    // Turn-cap card (`max_cost_usd = 50.0` not tripped, initial max_turns = 1 -> 3x ceiling = 3):
+    // agent refused on `new_max_cost_usd`, accepted within ceiling (`3`) over hub-mcp HTTP.
     let (turn_run, turn_id, turn_card) = launch_paused_card(
         h,
         mcp,
@@ -476,7 +476,7 @@ async fn assert_cost_and_turn_budget_authority(
         .bearer_auth(token)
         .header("x-swarm-actor", "agent")
         .json(
-            &json!({ "approved": true, "new_max_turns_per_worker": 20, "new_max_cost_usd": 100.0 }),
+            &json!({ "approved": true, "new_max_turns_per_worker": 3, "new_max_cost_usd": 100.0 }),
         )
         .send()
         .await?;
@@ -485,7 +485,7 @@ async fn assert_cost_and_turn_budget_authority(
     let ok = mcp_call(
         mcp,
         "resolve_decision",
-        json!({ "run_id": turn_run, "card_id": turn_card.id, "approved": true, "new_max_turns_per_worker": 20 }),
+        json!({ "run_id": turn_run, "card_id": turn_card.id, "approved": true, "new_max_turns_per_worker": 3 }),
     )
     .await?;
     assert_eq!(ok["ok"], true);

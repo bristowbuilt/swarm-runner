@@ -15,7 +15,7 @@ export type RunState =
   | "paused"
   | "completed"
   | "cancelled";
-export type PauseReason = "budget_exceeded" | "gate_override_pending" | "council_escalated" | "owner_requested" | "environment_fault";
+export type PauseReason = "budget_exceeded" | "gate_override_pending" | "council_escalated" | "owner_requested" | "agent_requested" | "environment_fault";
 export type TicketState =
   | "waiting_deps"
   | "spec_authoring"

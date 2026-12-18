@@ -8,13 +8,20 @@ use crate::gates::{
     BUDGET_TURN_CAP_GATE_ID, DecisionCard, DecisionKind, DecisionStatus, RUN_HALTED_GATE_ID,
 };
 use crate::ids::{MemberName, TicketId};
+use crate::scheduler_budget::{is_agent_turn_cap_ceiling_reached, is_cost_cap_tripped};
 use crate::scheduler_messages::SchedulerAction;
 use crate::scheduler_pause::{environment_fault_options, rebuild_env_fault_card};
 use crate::scheduler_rerun_guard::{action_ticket_id, is_judge_inflight};
 use crate::scheduler_types::{PauseReason, RunSnapshot, RunState};
 use crate::spec::SpecState;
 use crate::ticket::TicketState;
-use crate::types::{ModelFamily, RoleId, VerifierLens};
+use crate::types::{AGENT_MAX_TURN_CAP_MULTIPLIER, ModelFamily, RoleId, VerifierLens};
+
+/// Whether `actor` is the human owner (case-insensitive `"owner"`). Any other value fails closed
+/// to non-owner (`agent`) authority.
+pub(crate) fn is_owner_actor(actor: &str) -> bool {
+    actor.trim().eq_ignore_ascii_case("owner")
+}
 
 /// Whether an agent (`hub-mcp`) may run a mutating run/ticket/model control on `snapshot`.
 /// Refuses whenever any decision card is pending or an explicit owner pause is active.
@@ -40,8 +47,8 @@ pub fn require_agent_control_allowed(
             from: snapshot.state.as_str().to_owned(),
             event: action.to_owned(),
             reason: format!(
-                "run '{}' is paused by the owner: an agent cannot {action}; wait for the \
-                 owner to resume it in the Hub UI or local CLI",
+                "run '{}' is paused by the owner (owner-only): an agent cannot {action}; wait \
+                 for the owner to resume it in the Hub UI or local CLI",
                 snapshot.run_id
             ),
         });
@@ -49,32 +56,26 @@ pub fn require_agent_control_allowed(
     Ok(())
 }
 
-/// Whether the run's total cost ceiling (`max_cost_usd`) has been reached or exceeded.
-pub(crate) fn is_cost_cap_tripped(snapshot: &RunSnapshot) -> bool {
-    let spent = snapshot.usage.cost_usd.unwrap_or(0.0);
-    snapshot
-        .budget
-        .max_cost_usd
-        .is_some_and(|cap| !spent.is_finite() || spent >= cap)
-}
-
 /// Only a per-worker turn-cap `BudgetPause` card (when the run's cost ceiling has not also
-/// tripped and no explicit owner pause is active) may be resolved by an agent. Every other
-/// pending card — cost-cap budget, legacy untagged budget, gate override, council escalation,
-/// or environment fault (including halt and `baseline_red`) — is owner-only in both directions.
+/// tripped, the agent's 3x turn ceiling has not been reached, and no explicit owner pause is
+/// active) may be resolved by an agent. Every other pending card — cost-cap budget, turn-cap
+/// at/above the agent ceiling, legacy untagged budget, gate override, council escalation, or
+/// environment fault (including halt and `baseline_red`) — is owner-only in both directions.
 pub fn is_agent_resolvable_card(snapshot: &RunSnapshot, card: &DecisionCard) -> bool {
     card.kind == DecisionKind::BudgetPause
         && card.gate_id.as_deref() == Some(BUDGET_TURN_CAP_GATE_ID)
         && !is_cost_cap_tripped(snapshot)
+        && !is_agent_turn_cap_ceiling_reached(snapshot)
         && snapshot.pause_reason != Some(PauseReason::OwnerRequested)
 }
 
 /// Scheduler-owned authority gate for resolving a decision card.
 ///
 /// Owners (`actor == "owner"`) may resolve any card. Non-owners (`"agent"`) may never raise
-/// `max_cost_usd`, waive a check, override a cross-family rule, proceed past a red baseline,
-/// drop a blind judge, or approve/reject any card other than a pure per-worker turn-cap
-/// `BudgetPause` (with no cost ceiling trip and no explicit owner pause).
+/// `max_cost_usd`, raise `max_turns_per_worker` past `3x` the run's initial turn cap, waive a
+/// check, override a cross-family rule, proceed past a red baseline, drop a blind judge, or
+/// approve/reject any card other than a per-worker turn-cap `BudgetPause` below the agent
+/// turn ceiling (with no cost ceiling trip and no explicit owner pause).
 #[expect(
     clippy::too_many_arguments,
     reason = "single scheduler authority gate inspects the full resolution payload"
@@ -85,12 +86,13 @@ pub fn check_decision_resolution_authority(
     status: DecisionStatus,
     choice: Option<&str>,
     new_max_cost_usd: Option<f64>,
+    new_max_turns_per_worker: Option<u32>,
     reassignment_override: bool,
     has_reassignment: bool,
     drop_judge: Option<&MemberName>,
     actor: &str,
 ) -> Result<(), CoreError> {
-    if actor == "owner" {
+    if is_owner_actor(actor) {
         return Ok(());
     }
     let refuse = |reason: String| CoreError::InvalidTransition {
@@ -139,9 +141,23 @@ pub fn check_decision_resolution_authority(
         };
         let detail = if snapshot.pause_reason == Some(PauseReason::OwnerRequested) {
             format!(
-                "run '{}' is paused by the owner: an agent cannot {verb} decision card '{}'; \
-                 wait for the owner in the Hub UI or local CLI",
+                "run '{}' is paused by the owner (owner-only): an agent cannot {verb} decision \
+                 card '{}'; wait for the owner in the Hub UI or local CLI",
                 snapshot.run_id, card.id
+            )
+        } else if card.kind == DecisionKind::BudgetPause
+            && card.gate_id.as_deref() == Some(BUDGET_TURN_CAP_GATE_ID)
+            && !is_cost_cap_tripped(snapshot)
+            && is_agent_turn_cap_ceiling_reached(snapshot)
+        {
+            let initial = snapshot.initial_max_turns_per_worker();
+            let ceiling = snapshot.agent_max_turns_per_worker_ceiling();
+            format!(
+                "decision card '{}' reached the agent turn-cap ceiling ({ceiling} turns; \
+                 {AGENT_MAX_TURN_CAP_MULTIPLIER}x the run's initial cap of {initial}): raising \
+                 max_turns_per_worker further or rejecting it is owner-only; the owner must \
+                 answer it in the Hub UI or local CLI, never through MCP",
+                card.id
             )
         } else if card.kind == DecisionKind::BudgetPause {
             format!(
@@ -159,7 +175,44 @@ pub fn check_decision_resolution_authority(
         };
         return Err(refuse(detail));
     }
+    if status == DecisionStatus::Approved
+        && let Some(requested) = new_max_turns_per_worker
+    {
+        let ceiling = snapshot.agent_max_turns_per_worker_ceiling();
+        if requested > ceiling {
+            let initial = snapshot.initial_max_turns_per_worker();
+            return Err(refuse(format!(
+                "raising max_turns_per_worker to {requested} exceeds the agent turn-cap ceiling \
+                 of {ceiling} ({AGENT_MAX_TURN_CAP_MULTIPLIER}x the run's initial cap of \
+                 {initial}): higher turn caps are owner-only; the owner must approve it in the \
+                 Hub UI or local CLI, never through MCP"
+            )));
+        }
+    }
     Ok(())
+}
+
+/// Validates and authorises a steering message inside the scheduler. Owners may steer any
+/// non-terminal run; agents are refused while any decision card is pending or the owner has
+/// paused the run.
+pub(crate) fn handle_run_steered(
+    snapshot: &RunSnapshot,
+    channel: &str,
+    message: &str,
+    actor: &str,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    if channel != "all" {
+        MemberName::parse(channel)?;
+    }
+    if message.trim().is_empty() {
+        return Err(CoreError::InvalidConfig(
+            "empty steering message".to_owned(),
+        ));
+    }
+    if !is_owner_actor(actor) {
+        require_agent_control_allowed(snapshot, "steer the run")?;
+    }
+    Ok(Vec::new())
 }
 
 /// Drops any pending environment-fault card re-runs (and held work) made moot by cancelling,
@@ -295,7 +348,7 @@ pub(crate) fn apply_model_reassignment(
     reassignment: ModelReassignment,
     inflight: &[SchedulerAction],
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    if reassignment.actor != "owner" {
+    if !is_owner_actor(&reassignment.actor) {
         if reassignment.family_rule_override.is_some() {
             return Err(CoreError::InvalidTransition {
                 from: snapshot.state.as_str().to_owned(),

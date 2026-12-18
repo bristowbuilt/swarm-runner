@@ -118,7 +118,15 @@ fn usage_after_completion_is_kept_and_other_events_are_rejected() -> R {
     };
     assert_eq!(adv(&mut snap, late)?, Vec::new());
     assert_eq!(snap.usage.cost_usd, Some(0.75));
-    assert!(adv(&mut snap, SchedulerEvent::OwnerPaused).is_err());
+    assert!(
+        adv(
+            &mut snap,
+            SchedulerEvent::OwnerPaused {
+                actor: "owner".to_owned()
+            }
+        )
+        .is_err()
+    );
     Ok(())
 }
 
@@ -126,7 +134,12 @@ fn usage_after_completion_is_kept_and_other_events_are_rejected() -> R {
 fn coordinator_exception_raised_while_paused_waits_for_the_resume() -> R {
     let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
     launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
-    adv(&mut snap, SchedulerEvent::OwnerPaused)?;
+    adv(
+        &mut snap,
+        SchedulerEvent::OwnerPaused {
+            actor: "owner".to_owned(),
+        },
+    )?;
     let exc = CoordinatorException::FinalCheckFailed {
         check_id: "x".to_owned(),
         detail: "y".to_owned(),
@@ -138,7 +151,12 @@ fn coordinator_exception_raised_while_paused_waits_for_the_resume() -> R {
     assert_eq!(raised, Vec::new());
     assert_eq!(snap.held.len(), 1);
     assert_eq!(
-        adv(&mut snap, SchedulerEvent::OwnerResumed)?,
+        adv(
+            &mut snap,
+            SchedulerEvent::OwnerResumed {
+                actor: "owner".to_owned()
+            }
+        )?,
         vec![
             SchedulerAction::ResumeRun,
             SchedulerAction::WakeCoordinatorException(exc)

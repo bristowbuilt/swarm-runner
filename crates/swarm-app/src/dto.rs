@@ -78,9 +78,13 @@ pub struct LaunchRunRequest {
     pub opt_in_flags: BTreeSet<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LaunchRunResponse {
     pub run_id: RunId,
+    #[serde(default)]
+    pub max_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_ceiling_note: Option<String>,
 }
 
 /// `GET /api/runs/{id}/snapshot`: everything the run view shows.
@@ -94,6 +98,10 @@ pub struct RunSnapshotResponse {
     pub council_rounds: Vec<CouncilRound>,
     #[serde(default)]
     pub controls: RunControlsView,
+    /// Plain-English summary of whether a dollar cost ceiling is in force and how many
+    /// turns reported no cost.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_notice: Option<String>,
 }
 
 /// Optional body of `POST /api/runs/{id}/steps/{step_id}/rerun`.

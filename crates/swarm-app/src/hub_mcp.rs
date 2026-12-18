@@ -153,7 +153,7 @@ async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, A
             out(t.register_repo(req).await?)
         }
         "list_runs" => out(t.list_runs(repo_opt()?.as_ref()).await?),
-        "launch_run" => out(t.launch_run(launch_request(a)?).await?),
+        "launch_run" => out(t.launch_run_as_agent(launch_request(a)?).await?),
         "run_snapshot" => out(t.run_snapshot(&run()?).await?),
         "inspect_steps" => out(t
             .inspect_steps(&run()?, a.opt_str("step_id")?.as_deref())
@@ -162,7 +162,7 @@ async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, A
         "reassign_model" => out(t
             .reassign_model_as_agent(&run()?, reassign_request(a)?)
             .await?),
-        "pause_run" => out(t.pause_run(&run()?).await?),
+        "pause_run" => out(t.pause_run_as_agent(&run()?).await?),
         "resume_run" => out(t.resume_run_as_agent(&run()?).await?),
         "cancel_run" => out(t.cancel_run_as_agent(&run()?).await?),
         "steer_run" => {
@@ -171,7 +171,7 @@ async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, A
                 channel,
                 message: a.str("message")?,
             };
-            out(t.steer_run(&run()?, req).await?)
+            out(t.steer_run_as_agent(&run()?, req).await?)
         }
         "retry_ticket" => out(t.retry_ticket_as_agent(&run()?, &ticket()?).await?),
         "cancel_ticket" => out(t.cancel_ticket_as_agent(&run()?, &ticket()?).await?),

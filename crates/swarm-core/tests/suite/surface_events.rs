@@ -308,6 +308,7 @@ fn halt_card_typed_state_pruned_body_rebuild_and_consistent_pause_event() -> R {
         &mut snap,
         SchedulerEvent::TicketCancelled {
             ticket_id: tid("t1")?,
+            actor: "owner".to_owned(),
         },
     )?;
     assert_eq!(snap.state, RunState::Paused);
@@ -337,6 +338,7 @@ fn halt_card_typed_state_pruned_body_rebuild_and_consistent_pause_event() -> R {
         &mut multi,
         SchedulerEvent::TicketCancelled {
             ticket_id: tid("t1")?,
+            actor: "owner".to_owned(),
         },
     )?;
     let card_after = multi.pending_card().ok_or("card")?.clone();
@@ -360,7 +362,12 @@ fn fault_card_during_owner_pause_emits_matching_owner_requested_pause_event() ->
     use swarm_core::ports::TurnStatus;
     let mut owned = snapshot(Rigour::Fast, &two_families(), &[])?;
     launch(&mut owned, vec![ticket("t1", &["src/a.rs"], &[])?])?;
-    adv(&mut owned, SchedulerEvent::OwnerPaused)?;
+    adv(
+        &mut owned,
+        SchedulerEvent::OwnerPaused {
+            actor: "owner".to_owned(),
+        },
+    )?;
     let actions = adv(
         &mut owned,
         SchedulerEvent::TurnFailed {

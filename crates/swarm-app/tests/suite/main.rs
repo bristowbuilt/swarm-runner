@@ -2,6 +2,7 @@
 
 mod baseline_checks;
 mod baseline_rust_jig;
+mod budget_authority_drills;
 mod common;
 mod controls_authority_drills;
 mod controls_mcp;

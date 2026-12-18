@@ -133,7 +133,12 @@ fn rerun_is_refused_on_terminal_runs_open_cards_and_merged_tickets() -> R {
         [SchedulerAction::RunFastCheck { uncached: true, .. }]
     ));
     // Re-running a step on a cancelled (terminal) run is refused.
-    adv(&mut snap, SchedulerEvent::OwnerCancelled)?;
+    adv(
+        &mut snap,
+        SchedulerEvent::OwnerCancelled {
+            actor: "owner".to_owned(),
+        },
+    )?;
     let err = WorkflowScheduler::advance(
         &mut snap,
         SchedulerEvent::StepRerunRequested {
@@ -358,7 +363,12 @@ fn step_reruns_prunes_obsolete_entries_and_caps_size() -> R {
         "len={}",
         snap.step_reruns.len()
     );
-    adv(&mut snap, SchedulerEvent::OwnerCancelled)?;
+    adv(
+        &mut snap,
+        SchedulerEvent::OwnerCancelled {
+            actor: "owner".to_owned(),
+        },
+    )?;
     assert!(snap.step_reruns.is_empty());
     Ok(())
 }

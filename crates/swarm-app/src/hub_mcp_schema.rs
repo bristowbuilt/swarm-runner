@@ -36,7 +36,12 @@ pub(crate) const TOOLS: &[(&str, &str, &[Param])] = &[
                 false,
                 "tweak | fast | standard | formal",
             ),
-            ("max_cost_usd", "number", false, "Cost cap in USD"),
+            (
+                "max_cost_usd",
+                "number",
+                false,
+                "Optional tighter cost cap in USD (must not exceed the owner's configured ceiling)",
+            ),
             (
                 "opt_in_flags",
                 "string",
@@ -96,12 +101,20 @@ pub(crate) const TOOLS: &[(&str, &str, &[Param])] = &[
             ("reason", "string", false, "Optional reason for the record"),
         ],
     ),
-    ("pause_run", "Pause a run.", &[RUN]),
-    ("resume_run", "Resume an owner-paused run.", &[RUN]),
+    (
+        "pause_run",
+        "Pause an unpaused run as an agent pause (refused while a card or owner pause is active).",
+        &[RUN],
+    ),
+    (
+        "resume_run",
+        "Resume an agent-paused run (lifting an owner pause is owner-only).",
+        &[RUN],
+    ),
     ("cancel_run", "Cancel a run.", &[RUN]),
     (
         "steer_run",
-        "Post an owner message to a run's board.",
+        "Post an agent steering message to a run's board (refused while a card or owner pause is active).",
         &[
             RUN,
             (
@@ -130,7 +143,7 @@ pub(crate) const TOOLS: &[(&str, &str, &[Param])] = &[
     ),
     (
         "resolve_decision",
-        "Approve or reject a per-worker turn-cap budget card (all other cards and max_cost_usd are owner-only).",
+        "Approve or reject a per-worker turn-cap budget card up to 3x the run's initial turn cap (higher turn caps, cost caps, and all other cards are owner-only).",
         &[
             RUN,
             ("card_id", "string", true, "Decision card id"),

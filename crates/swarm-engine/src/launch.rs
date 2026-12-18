@@ -41,13 +41,15 @@ pub struct LaunchSpec {
     pub opt_in_flags: BTreeSet<String>,
 }
 
-/// One launch: the owner's spec on a registered repo.
+/// One launch: the owner's or agent's spec on a registered repo.
 #[derive(Debug, Clone)]
 pub(crate) struct LaunchRequest {
     pub repo: HubRepoEntry,
     pub spec: LaunchSpec,
     /// The audited local-CLI waiver for owner-decision-only gates.
     pub cli_override_reason: Option<String>,
+    /// Caller authority (`"owner"` or `"agent"`).
+    pub actor: String,
 }
 
 /// Tweak is one builder on the whole tree: its single pre-split ticket.
@@ -267,10 +269,7 @@ pub(crate) async fn launch(
     let launched = async {
         let tree = compute_code_tree_oid(repo, base_sha.as_str()).await?;
         let required = required_checks(shared, &req, &prepared, &workspaces, &base_sha).await?;
-        let mut budget = prepared.config.budget.clone();
-        if max_cost_usd.is_some() {
-            budget.max_cost_usd = max_cost_usd;
-        }
+        let budget = resolve_launch_budget(&prepared.config.budget, max_cost_usd, &req.actor)?;
         let mut snapshot = RunSnapshot::new(
             req.repo.id.clone(),
             run_id.clone(),
@@ -320,6 +319,32 @@ pub(crate) async fn launch(
         reply: None,
     };
     Ok(start_run(shared, id, parts, first))
+}
+
+/// Resolve launch budget: agents inherit the owner's configured `max_cost_usd` and may only
+/// tighten it, never raise or remove it.
+fn resolve_launch_budget(
+    configured: &swarm_core::types::BudgetConfig,
+    requested_cost: Option<f64>,
+    actor: &str,
+) -> Result<swarm_core::types::BudgetConfig, EngineError> {
+    let mut budget = configured.clone();
+    if !actor.trim().eq_ignore_ascii_case("owner") {
+        if let Some(requested) = requested_cost {
+            if let Some(ceiling) = budget.max_cost_usd
+                && requested > ceiling
+            {
+                return Err(EngineError::Conflict(format!(
+                    "agent cannot launch with max_cost_usd (${requested:.2}) above the \
+                     owner's configured ceiling (${ceiling:.2})"
+                )));
+            }
+            budget.max_cost_usd = Some(requested);
+        }
+    } else if requested_cost.is_some() {
+        budget.max_cost_usd = requested_cost;
+    }
+    Ok(budget)
 }
 
 /// Best-effort removal of a launch that failed after its run root was created.

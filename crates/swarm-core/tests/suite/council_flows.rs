@@ -175,9 +175,9 @@ fn fix_rounds_run_up_to_three_times_then_escalation_card_waives_the_council_gate
         assert!(snap.council.is_none());
 
         if round_num == 1 {
-            adv(&mut snap, SchedulerEvent::OwnerPaused)?;
+            adv(&mut snap, crate::support::owner_paused())?;
             assert_eq!(snap.paused_from, Some(RunState::FinalVerification));
-            adv(&mut snap, SchedulerEvent::OwnerResumed)?;
+            adv(&mut snap, crate::support::owner_resumed())?;
             assert_eq!(snap.state, RunState::FinalVerification);
         }
         pass_final_checks(&mut snap)?;
@@ -204,7 +204,7 @@ fn fix_rounds_run_up_to_three_times_then_escalation_card_waives_the_council_gate
         Some(CouncilStatus::Escalated)
     );
 
-    assert!(adv(&mut snap, SchedulerEvent::OwnerResumed).is_err());
+    assert!(adv(&mut snap, crate::support::owner_resumed()).is_err());
     let done = resolve(&mut snap, &card_id, DecisionStatus::Approved, None)?;
     assert_eq!(
         done,

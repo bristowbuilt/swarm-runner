@@ -159,6 +159,18 @@ impl<'a, 'stmt> Cols<'a, 'stmt> {
         T::try_from(raw).map_err(|_range| self.corrupt(column, format!("{raw} out of range")))
     }
 
+    pub(crate) fn opt_uint<T: TryFrom<i64>>(
+        &self,
+        column: &'static str,
+    ) -> Result<Option<T>, StoreError> {
+        self.get::<Option<i64>>(column)?
+            .map(|raw| {
+                T::try_from(raw)
+                    .map_err(|_range| self.corrupt(column, format!("{raw} out of range")))
+            })
+            .transpose()
+    }
+
     pub(crate) fn opt_real(&self, column: &'static str) -> Result<Option<f64>, StoreError> {
         self.get(column)
     }

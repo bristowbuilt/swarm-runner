@@ -101,12 +101,17 @@ pub(crate) async fn execute(
 ) -> Result<Option<Value>, AppError> {
     match command {
         Command::Run(a) => {
-            let run_id = t.launch_run(launch_request(t, a).await?).await?.run_id;
+            let launched = t.launch_run(launch_request(t, a).await?).await?;
             if !(a.wait || in_process) {
-                return out(json!({ "run_id": run_id }));
+                return out(launched);
             }
-            let state = wait_for(t, &run_id).await?;
-            out(json!({ "run_id": run_id, "state": state }))
+            let state = wait_for(t, &launched.run_id).await?;
+            let mut val = serde_json::to_value(&launched)
+                .map_err(|e| AppError::Io(std::io::Error::other(e)))?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("state".to_owned(), json!(state));
+            }
+            Ok(Some(val))
         }
         Command::Status { run: Some(id), .. } => out(t.run_snapshot(&run(id)?).await?),
         Command::Status { run: None, repo } => {
