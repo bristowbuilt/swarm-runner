@@ -18,8 +18,13 @@ fn claude_args_keep_the_prompt_off_argv_and_lock_down_blind_and_read_only_turns(
     assert!(!args.iter().any(|a| a.contains(PROMPT)), "{args:?}");
     assert!(!args.contains(&"--no-session-persistence".to_owned()));
     assert!(
-        args.windows(2)
-            .any(|w| w == ["--setting-sources", "project,local"]),
+        args.windows(4).any(|w| w
+            == [
+                "--setting-sources",
+                "project,local",
+                "--settings",
+                r#"{"autoMemoryEnabled":false}"#
+            ]),
         "{args:?}"
     );
 
