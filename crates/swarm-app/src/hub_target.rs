@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use swarm_core::baseline::is_baseline_proceed_choice;
 use swarm_core::controls::{EnvironmentFaultChoice, ModelReassignment};
 use swarm_core::gates::{DecisionKind, DecisionStatus};
 use swarm_core::ids::{DecisionCardId, RepoId, RunId, TicketId};
@@ -130,6 +131,13 @@ impl HubMcpTarget {
             return Err(AppError::Conflict(
                 "overriding cross-family model rules is owner-only; the owner must approve it \
                  in the Hub UI or local CLI, never through MCP"
+                    .to_owned(),
+            ));
+        }
+        if is_baseline_proceed_choice(req.choice.as_deref()) {
+            return Err(AppError::Conflict(
+                "proceeding past a red baseline is owner-only; the owner must approve it in \
+                 the Hub UI or local CLI, never through MCP"
                     .to_owned(),
             ));
         }

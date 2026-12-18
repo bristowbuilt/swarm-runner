@@ -38,11 +38,21 @@ verification. It is alpha: the command line and Hub API may still change.
   `sandbox.mode = "off"` in `~/.swarm-runner/config.toml` to run unsandboxed there. With
   `sandbox.mode = "enforced"`, a missing sandbox stops the run rather than falling back
   silently.
-- **Cross-family blind council.** At `standard` and `formal`, up to three blind judges from
-  distinct healthy model families (3 judges when `>= 3` families are healthy, 2 when `2` are
-  healthy, or 1 fresh blind judge recorded as degraded when only `1` family is healthy) review
-  a `.git`-free export of the finished tree against the goal, ticket `acceptance_scenarios`,
-  passing check summaries and unified diff.
+- **Baseline check before any agent turn.** Every run first executes the repo's full check on
+  the untouched base commit using the same check definition as `swarm-runner check` and
+  `doctor --baseline`. If a tool is missing or the base commit is already red, the run pauses
+  before spending tokens so you can fix the machine and re-run (`Fix & Re-run Baseline`),
+  proceed with recorded known failures (`Proceed with Known Failures`), or cancel. Identical
+  final failures are marked `inherited_from_baseline` instead of opening fix tickets or
+  waiver cards.
+- **Cross-family blind council with file coverage.** At `standard` and `formal`, up to three
+  blind judges from distinct healthy model families (3 judges when `>= 3` families are healthy,
+  2 when `2` are healthy, or 1 fresh blind judge recorded as degraded when only `1` family is
+  healthy) review a `.git`-free export of the finished tree against the goal, ticket
+  `acceptance_scenarios`, passing check summaries, and unclipped per-file diffs in batches
+  (generated/vendored files are named in the manifest, not pasted). Every diff-reading reviewer
+  reports `reviewed_files`; missing files receive bounded follow-up turns, and an incomplete
+  council escalates to you rather than passing.
 - **Stage-2 forensic trace audit.** Every P0/P1 finding goes to an independent `trace_audit`
   verifier, which marks it `confirmed`, `false_positive` or `out_of_scope` (pre-existing on the
   baseline). Confirmed findings trigger up to 3 bounded council fix rounds
@@ -142,9 +152,9 @@ The UI also asks for the token if the cookie is missing.
 | `apply <run>` | Applies a completed run onto its base branch. |
 | `steer <run> [--channel all] <message>` | Posts an owner message to the run's board. |
 | `ticket retry\|cancel <run> <ticket>` | Retries or cancels one ticket. |
-| `decisions list\|approve\|reject` | Resolves decision cards. Environment-fault cards also accept `--choice waive`, `--choice reassign --provider P --model M`, or `--choice proceed_without_judge [--drop-judge J]`. |
-| `steps <run> [<step>]` | Lists a run's step records (check runs `proof-N`, agent turns `turn-N`) and active models/adjustments without bulky text, or shows one step in full. A decision card names the step it is about. |
-| `rerun <run> <step>` | Re-runs one recorded step (`proof-N` or `turn-N`) using the same re-run record as environment-fault cards. Refused while an owner decision card is open. |
+| `decisions list\|approve\|reject` | Resolves decision cards. Environment-fault cards also accept `--choice waive`, `--choice reassign --provider P --model M [--override-family-rule]`, or `--choice proceed_without_judge [--drop-judge J]`. Red-baseline (`baseline_red`) cards accept `Fix & Re-run Baseline`, `Proceed with Known Failures`, or reject/cancel (never `waive`/`reassign`/`proceed_without_judge`). |
+| `steps <run> [<step>]` | Lists a run's step records (check runs `proof-N`, agent turns `turn-N`) and active models/adjustments without bulky text, or shows one step in full (including `env_keys`, `inherited_from_baseline`, `error_message` and `review_coverage`). A decision card names the step it is about. |
+| `rerun <run> <step>` | Re-runs one recorded step (`proof-N` or `turn-N`, including baseline and final checks) using the same re-run record as environment-fault cards. Refused while an owner decision card is open. |
 | `reassign <run> (--role <role>\|--member <name>) --provider <p> --model <m>` | Reassigns a role or named member's model for the rest of the run (survives Hub restart). Enforces cross-family rules unless `--override-family-rule` (owner-only) is passed. |
 | `hub [--port 7742]` | Serves the Hub on `127.0.0.1` and prints the `/auth?token=` sign-in link. Set `SWARM_UI_DIST_DIR` to serve a built `ui/dist` instead of the embedded UI. |
 | `hub-mcp` | Serves the Hub as MCP tools on stdio, for an agent to drive. |
@@ -152,9 +162,9 @@ The UI also asks for the token if the cookie is missing.
 | `pr-land <run> [--draft]` | Pushes a completed run and opens its PR. |
 | `pr-babysit list\|start\|step\|stop\|restart` | Watches a PR's CI and review threads and pushes bounded fix rounds. Never merges. |
 | `gc [--prune] [--repo <id>] [--older-than-days N]` | Removes workspaces of finished runs. Without `--prune` it only lists what it would remove. |
-| `doctor [--repo <path\|id>]` | Checks git, the agent CLIs, the sandbox and the repo's jigs. |
+| `doctor [--repo <path\|id>] [--baseline]` | Checks git, the agent CLIs, the sandbox, the declared `PATH`, the repo's jigs, and (with `--baseline`) runs the repo's baseline full check on untouched `HEAD`. |
 | `service install\|uninstall\|restart\|status` | Manages the Hub as a macOS `launchd` login service. |
-| `check --repo <path> [--mode fast\|full] [--verify-sandbox enforced\|off]` | Runs the repo's jigs and configured `[checks]` on `HEAD`. |
+| `check --repo <path> [--mode fast\|full] [--base <ref>] [--head <ref>] [--verify-sandbox enforced\|off]` | Runs the repo's jigs and configured `[checks]` using the exact Hub check definition (against `HEAD` or an explicit `--base`..`--head` range). |
 | `eval <args>` | Runs `python3 -B evals/run_eval.py <args>`. |
 
 ### Repo configuration (`.swarm.toml`)
@@ -202,7 +212,9 @@ model = "claude-sonnet-4-5"
 | `[planning]` | `integration_paths` (glob list injected into `@coordinator` kickoff and `plan_review` as guidance for reserving paths to the final integration seam ticket, not a hard path fence) and `notes` (injected alongside it into `@coordinator` kickoff and `plan_review`). |
 | `[checks]` | `fast` and `full` argv arrays (`Vec<Vec<String>>`), spawned directly without a shell after language jigs. Exact `"{base_sha}"` tokens are replaced with the run's base commit SHA. |
 | `[sandbox]` | `mode` for agent turns (default `"enforced"`) and `verify` for mechanical checks (default `"off"`). `extra_writable_caches` is owner-only (`~/.swarm-runner/config.toml`). |
-| `[budget]` | `max_cost_usd`, `max_turns_per_worker`, `max_concurrent_agent_turns`, `max_concurrent_build_jobs`, plus owner-only `max_council_fix_rounds` (`<= 10`; defaults to `3` at `standard`/`formal`) and owner-only turn limits in minutes: `turn_timeout_minutes` (default 45), `judge_turn_timeout_minutes` (default 15) and `turn_inactivity_minutes` (default 15, `0` turns it off). Only agent output counts as activity, so raise the inactivity limit for agents that work quietly for long. A turn the machine or provider broke does not count against `max_turns_per_worker`. |
+| `[budget]` | `max_cost_usd`, `max_turns_per_worker`, `max_concurrent_agent_turns`, `max_concurrent_build_jobs`, plus owner-only `max_council_fix_rounds` (`<= 10`; defaults to `3` at `standard`/`formal`) and owner-only turn limits in minutes: `turn_timeout_minutes` (default 45, starts after the concurrency limiter grants a slot), `judge_turn_timeout_minutes` (default 15) and `turn_inactivity_minutes` (default 15, `0` turns it off). Agent output, Hub MCP calls, and in-flight tool calls all count as activity. A turn the machine or provider broke does not count against `max_turns_per_worker`. |
+| `[env]` | Owner-only (`~/.swarm-runner/config.toml`). Every sandboxed process starts with `env_clear()` plus a narrow base allowlist and explicit `PATH`; `[env].path` prepends extra directories and `[env].passthrough` forwards named host variables into checks and agent turns. Check step records store variable names (`env_keys`), never values. |
+| `[review]` | `generated_patterns` (glob list, unioned with built-in lockfile/snapshot/codegen patterns) marking generated or vendored files that appear in the review manifest without line-by-line diff pasting or `reviewed_files` enforcement. |
 | `[ratchet]` | `exclude_dirs` (unioned across layers) and `max_file_lines` (default `500`). |
 | `[models]` | `default` and `roles.<coordinator\|spec_author\|builder\|verifier>` (`driver`, `provider`, `model`; custom `command` argv is owner-only). `auto_failover = true` (owner-only, default off) lets a member move to another configured model when its model hits quota or cannot start; off, the run pauses on a card. |
 
@@ -217,8 +229,9 @@ executed in the worktree are audited by the Blind Council.
 
 - **The repo config can only tighten.** `.swarm.toml` ships with the code under review, so
   it is untrusted. It cannot set `sandbox.mode = "off"`, weaken an owner's
-  `sandbox.verify = "enforced"` to `"off"`, add `sandbox.extra_writable_caches`, set
-  `budget.max_council_fix_rounds` or a turn time limit, set `models.*.command` argv or `models.auto_failover`, lower `project.rigour`, or
+  `sandbox.verify = "enforced"` to `"off"`, add `sandbox.extra_writable_caches`, set `[env]`
+  (`env.path` or `env.passthrough`), set `budget.max_council_fix_rounds` or a turn time limit,
+  set `models.*.command` argv or `models.auto_failover`, lower `project.rigour`, or
   raise any budget or ratchet cap above defaults + `~/.swarm-runner/config.toml`. Unknown
   fields are rejected (`deny_unknown_fields`).
 - **`swarm-core` is pure.** The domain model, scheduler, gates and council state machine
@@ -229,9 +242,13 @@ executed in the worktree are audited by the Blind Council.
   `http://` origin. This blocks DNS rebinding, other local ports, and cross-site forms and
   WebSockets. `/api/*` and `/ws` also return 401 without the `hub.token` bearer token or
   session cookie, and UI pages refuse to be framed.
-- **Agents cannot approve owner gates.** Through `hub-mcp`, an agent may reject but never
-  approve a gate-override or council-escalation card. Approve those in the Hub UI or with
-  the local `swarm-runner decisions approve`.
+- **Agents cannot approve owner gates or bypass owner pauses.** Through `hub-mcp` (enforced in
+  one centralized check in `crates/swarm-app/src/hub_target.rs`), an agent may reject any card
+  and approve a budget pause, but can never approve a `gate_override`, `council_escalation`,
+  or `environment_fault` (including `baseline_red`) card, waive a check, override a
+  cross-family model rule, proceed without a blind judge, proceed past a red baseline, or call
+  `rerun_step`/`reassign_model` while any owner card is pending. Approve those in the Hub UI
+  or with the local `swarm-runner decisions approve`.
 - **Local-CLI overrides never cross HTTP.** `run --allow-override-reason <reason>` (audited in
   `run.db` as `cli_override_reason`) and `run --verify-sandbox <enforced|off>` always run
   in-process. The HTTP API, `hub-mcp` and agents cannot set them.

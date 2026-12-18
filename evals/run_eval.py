@@ -43,10 +43,20 @@ FORBIDDEN_EXACT_COMPONENTS = (".swarm", "controls", "target", ".build", "__pycac
 ALLOWED_SWARM_TOML_TABLES = {
     "project": {"name", "rigour", "jigs"},
     "sandbox": {"mode", "verify", "extra_writable_caches"},
-    "budget": {"max_cost_usd", "max_turns_per_worker", "max_concurrent_agent_turns", "max_concurrent_build_jobs", "max_council_fix_rounds"},
+    "budget": {
+        "max_cost_usd",
+        "max_turns_per_worker",
+        "max_concurrent_agent_turns",
+        "max_concurrent_build_jobs",
+        "max_council_fix_rounds",
+        "turn_timeout_minutes",
+        "judge_turn_timeout_minutes",
+        "turn_inactivity_minutes",
+    },
     "ratchet": {"exclude_dirs", "max_file_lines"},
     "planning": {"integration_paths", "notes"},
     "checks": {"fast", "full"},
+    "review": {"generated_patterns"},
     "models": {"default", "roles"},
 }
 

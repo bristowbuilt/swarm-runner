@@ -223,14 +223,6 @@ pub fn env_var_names(env: &BTreeMap<String, String>) -> Vec<String> {
     env.keys().cloned().collect()
 }
 
-/// Sorted variable names an agent turn would receive under `cfg` and `extra_env`.
-pub fn declared_agent_env_keys(
-    cfg: &EnvConfig,
-    extra_env: &BTreeMap<String, String>,
-) -> Vec<String> {
-    env_var_names(&declared_env(ChildEnvKind::Agent, cfg, extra_env))
-}
-
 #[cfg(not(windows))]
 fn compute_path() -> String {
     let home_path = user_home_dir();

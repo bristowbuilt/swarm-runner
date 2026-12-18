@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use swarm_core::config::EnvConfig;
 use swarm_core::types::{SandboxMode, SandboxPolicy};
 
-pub use env::{ChildEnvKind, declared_agent_env_keys, declared_env, declared_path, env_var_names};
+pub use env::{ChildEnvKind, declared_env, declared_path, env_var_names};
 pub use error::SandboxError;
 pub use platform::{ManagedChild, kill_process_tree};
 pub use policy::{default_denied_read_paths, sibling_workspace_dirs};

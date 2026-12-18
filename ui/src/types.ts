@@ -116,8 +116,38 @@ export interface ProofRecord {
   // Tail of what the check printed; the snapshot keeps it only for failed checks.
   output?: string | null;
   duration_ms?: number;
+  // Environment variable names passed to the check subprocess (names only, never values).
+  env_keys?: string[];
+  // True when this final failure matches a failure recorded as known on the untouched base commit.
+  inherited_from_baseline?: boolean;
   created_at_utc: string;
 }
+
+export interface ReviewCoverage {
+  files_to_review: string[];
+  reviewed_files: string[];
+  generated_files: string[];
+}
+
+export interface FailureSignature {
+  kind: ProofKind;
+  failed_commands: string[];
+  failed_tests: string[];
+  output_lines: string[];
+}
+
+export interface BaselineFailure {
+  step: string;
+  signature: FailureSignature;
+  summary: string;
+  output_excerpt?: string | null;
+}
+
+export type BaselineState =
+  | { status: "pending" }
+  | { status: "passed" }
+  | { status: "failed"; failure: BaselineFailure }
+  | { status: "proceeded"; failures: BaselineFailure[] };
 
 export interface CouncilFinding {
   id: number;
@@ -205,6 +235,7 @@ export interface CouncilRound {
   status: "judging" | "auditing" | "fixing" | "passed" | "escalated";
   findings: CouncilFinding[];
   dropped_judges?: DroppedJudge[];
+  judge_coverage?: Record<string, ReviewCoverage>;
 }
 
 export type DecisionKind = "gate_override" | "budget_pause" | "council_escalation" | "environment_fault";
@@ -254,6 +285,9 @@ export interface RunSnapshot {
     max_concurrent_agent_turns: number;
     max_concurrent_build_jobs: number;
     max_council_fix_rounds: number | null;
+    turn_timeout_minutes?: number | null;
+    judge_turn_timeout_minutes?: number | null;
+    turn_inactivity_minutes?: number | null;
   };
   usage: Usage;
   run_root_head: string | null;
@@ -265,6 +299,7 @@ export interface RunSnapshot {
   verify_sandbox_override?: "enforced" | "off" | null;
   model_reassignments?: ModelReassignment[];
   reduced_councils?: ReducedCouncilRecord[];
+  baseline?: BaselineState;
 }
 
 export interface MemberRecord {
@@ -301,6 +336,8 @@ export interface TurnUsageRow {
   usage: Usage;
   outcome: TurnStatus;
   final_text?: string;
+  error_message?: string | null;
+  review_coverage?: ReviewCoverage | null;
   created_at_utc: string;
 }
 
@@ -388,6 +425,18 @@ export interface ProviderHealth {
   detail: string;
 }
 
+export interface DoctorBaselineReport {
+  commit_sha: string;
+  code_tree_oid: string;
+  status: "passed" | "failed" | "missing_tool" | "environment_failure";
+  verdict: string;
+  summary: string;
+  output?: string | null;
+  duration_ms: number;
+  env_keys?: string[];
+  failure_signature?: FailureSignature | null;
+}
+
 export interface DoctorResponse {
   git_version: string | null;
   git_ok: boolean;
@@ -395,7 +444,9 @@ export interface DoctorResponse {
   hub_home: string;
   live_runs: number;
   sandbox_backend: string;
+  declared_path?: string;
   repo_jigs: string[] | null;
+  baseline?: DoctorBaselineReport | null;
 }
 
 export type DomainEventName =
