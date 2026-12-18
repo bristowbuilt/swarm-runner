@@ -375,6 +375,10 @@ async fn final_check_rerun_refused_during_coordinator_exception_and_completes_af
 /// worktree removes `<run_dir>/checks` and prunes its git worktree registration; and re-running
 /// a `baseline_fault` card executes in a detached check worktree and leaves zero stale worktrees.
 #[cfg(unix)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end check worktree cancel cleanup and baseline_fault rerun drill"
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancelled_check_and_baseline_fault_rerun_clean_detached_check_worktrees() -> Res<()> {
     use swarm_core::baseline::BASELINE_FAULT_GATE_ID;
@@ -427,8 +431,16 @@ async fn cancelled_check_and_baseline_fault_rerun_clean_detached_check_worktrees
         .workspace_root
         .run_dir(&h.repo_entry.id, &run1)
         .join("checks");
+    let clean_t0 = std::time::Instant::now();
+    let mut wt_list = String::new();
+    while clean_t0.elapsed() < WAIT {
+        wt_list = crate::common::git(&h.repo, &["worktree", "list", "--porcelain"])?;
+        if !checks_dir.exists() && !wt_list.contains("/checks/") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert!(!checks_dir.exists(), "cancelled run must remove checks dir");
-    let wt_list = crate::common::git(&h.repo, &["worktree", "list", "--porcelain"])?;
     assert!(
         !wt_list.contains("/checks/"),
         "cancelled run must leave zero stale check worktrees:\n{wt_list}"

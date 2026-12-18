@@ -330,13 +330,7 @@ impl RunLoop {
                 }
                 self.stop_tasks();
             }
-            SchedulerAction::CancelRun => {
-                self.stop_tasks();
-                while self.tasks.join_next().await.is_some() {}
-                if let Err(err) = self.ctx.workspaces.cleanup_check_worktrees().await {
-                    tracing::warn!(run = %self.ctx.run_id, %err, "cannot clean up check worktrees on cancel");
-                }
-            }
+            SchedulerAction::CancelRun => self.stop_tasks(),
             other => self.spawn(other),
         }
     }
