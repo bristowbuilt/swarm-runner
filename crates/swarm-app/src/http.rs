@@ -12,11 +12,10 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{
     FromRequest, FromRequestParts, OptionalFromRequest, Path, Query, Request, State,
 };
-use axum::http::header::{CONTENT_TYPE, HOST, ORIGIN};
+use axum::http::header::CONTENT_TYPE;
 use axum::http::request::Parts;
-use axum::http::{HeaderMap, StatusCode};
-use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::middleware;
+use axum::response::Response;
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde::de::DeserializeOwned;
@@ -33,33 +32,18 @@ use tokio::sync::broadcast::error::RecvError;
 use crate::auth;
 use crate::dto::{
     BabysitterStepResponse, BabysittersResponse, DecisionsResponse, DeletedResponse, DoctorFilter,
-    DoctorResponse, ErrorBody, GcRequest, HealthResponse, LaunchRunRequest, LaunchRunResponse,
-    OkResponse, PrLandRequest, ReassignModelRequest, RegisterRepoRequest, RepoFilter,
-    ReposResponse, RerunStepRequest, ResolveDecisionRequest, RunFilter, RunSnapshotResponse,
-    RunsResponse, StartBabysitterRequest, SteerRequest, StepFilter, StepsResponse,
-    UpdateRepoRequest,
+    DoctorResponse, GcRequest, HealthResponse, LaunchRunRequest, LaunchRunResponse, OkResponse,
+    PrLandRequest, ReassignModelRequest, RegisterRepoRequest, RepoFilter, ReposResponse,
+    RerunStepRequest, ResolveDecisionRequest, RunFilter, RunSnapshotResponse, RunsResponse,
+    StartBabysitterRequest, SteerRequest, StepFilter, StepsResponse, UpdateRepoRequest,
 };
 use crate::error::AppError;
+use crate::http_guards::{CallerActor, loopback_guard, validate_actor_header};
 use crate::service_facade::AppService;
 use crate::ui_assets;
 
 type S = State<Arc<AppService>>;
 type R<T> = Result<Json<T>, AppError>;
-
-/// Header set only by the local `hub-mcp` adapter (`HubHttpClient::as_agent`) to narrow an
-/// authenticated Hub request down to agent authority. Never widens privilege; self-declared
-/// `actor` fields in JSON bodies are ignored.
-pub(crate) const AGENT_ACTOR_HEADER: &str = "x-swarm-actor";
-
-fn caller_actor(headers: &HeaderMap) -> &'static str {
-    match headers
-        .get(AGENT_ACTOR_HEADER)
-        .and_then(|v| v.to_str().ok())
-    {
-        Some("agent") => "agent",
-        _ => "owner",
-    }
-}
 
 /// Every Hub route over `service`, behind the loopback guard.
 pub fn build_router(service: Arc<AppService>) -> Router {
@@ -103,6 +87,7 @@ pub fn build_router(service: Arc<AppService>) -> Router {
         .route("/api/doctor", get(doctor))
         .route("/ws", get(ws))
         .fallback(ui_assets::serve)
+        .layer(middleware::from_fn(validate_actor_header))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&service),
             auth::require_token,
@@ -129,67 +114,6 @@ pub async fn serve_loopback(
     }
     axum::serve(listener, build_router(service)).await?;
     Ok(())
-}
-
-/// `127.0.0.1`, `localhost` or `[::1]`, with an optional numeric port.
-pub(crate) fn is_loopback_authority(authority: &str) -> bool {
-    ["127.0.0.1", "localhost", "[::1]"]
-        .iter()
-        .any(|host| match authority.strip_prefix(host) {
-            Some("") => true,
-            Some(rest) => rest.strip_prefix(':').is_some_and(|port| {
-                (1..=5).contains(&port.len()) && port.bytes().all(|b| b.is_ascii_digit())
-            }),
-            None => false,
-        })
-}
-
-/// `host:port`, lowercased, with the default port 80 when none is given.
-fn normalize_authority(authority: &str) -> String {
-    let lower = authority.to_ascii_lowercase();
-    let has_port = lower.rsplit_once(':').is_some_and(|(host, port)| {
-        !port.is_empty() && !host.ends_with('[') && !port.contains(']')
-    });
-    if has_port {
-        lower
-    } else {
-        format!("{lower}:80")
-    }
-}
-
-/// The `Host` must be loopback; an `Origin`, when sent, must be `http://` + that same
-/// authority (so another loopback port, e.g. a dev server, cannot drive the Hub).
-fn origin_allowed(headers: &HeaderMap) -> bool {
-    let header = |name| {
-        headers
-            .get(name)
-            .map(|v: &axum::http::HeaderValue| v.to_str())
-    };
-    let host = match header(HOST) {
-        None => None,
-        Some(Ok(host)) if is_loopback_authority(host) => Some(host),
-        Some(_) => return false,
-    };
-    match header(ORIGIN) {
-        None => true,
-        Some(Ok(origin)) => origin
-            .strip_prefix("http://")
-            .zip(host)
-            .is_some_and(|(o, h)| normalize_authority(o) == normalize_authority(h)),
-        Some(Err(_)) => false,
-    }
-}
-
-/// Rejects a request with a non-loopback `Host` or a foreign `Origin` with 403.
-async fn loopback_guard(req: Request, next: Next) -> Response {
-    if origin_allowed(req.headers()) {
-        return next.run(req).await;
-    }
-    let body = ErrorBody {
-        error: "the Hub only accepts same-origin loopback requests".to_owned(),
-        code: "forbidden".to_owned(),
-    };
-    (StatusCode::FORBIDDEN, Json(body)).into_response()
 }
 
 /// `Json` whose rejection is a uniform `AppError` body.
@@ -282,8 +206,12 @@ async fn list_runs(State(s): S, Params(f): Params<RepoFilter>) -> R<RunsResponse
     Ok(Json(s.list_runs(f.repo_id.as_ref()).await?))
 }
 
-async fn launch_run(State(s): S, Body(req): Body<LaunchRunRequest>) -> R<LaunchRunResponse> {
-    Ok(Json(s.launch_run(req).await?))
+async fn launch_run(
+    State(s): S,
+    CallerActor(actor): CallerActor,
+    Body(req): Body<LaunchRunRequest>,
+) -> R<LaunchRunResponse> {
+    Ok(Json(s.launch_run_as_actor(req, actor).await?))
 }
 
 async fn run_snapshot(State(s): S, Path(id): Path<String>) -> R<RunSnapshotResponse> {
@@ -302,42 +230,46 @@ async fn inspect_steps(
 
 async fn rerun_step(
     State(s): S,
-    headers: HeaderMap,
+    CallerActor(actor): CallerActor,
     Path((id, step_id)): Path<(String, String)>,
     _body: Option<Body<RerunStepRequest>>,
 ) -> R<OkResponse> {
-    let actor = caller_actor(&headers);
     Ok(Json(s.rerun_step(&run(&id)?, &step_id, Some(actor)).await?))
 }
 
 async fn reassign_model(
     State(s): S,
-    headers: HeaderMap,
+    CallerActor(actor): CallerActor,
     Path(id): Path<String>,
     Body(req): Body<ReassignModelRequest>,
 ) -> R<ModelReassignment> {
-    let actor = caller_actor(&headers);
     Ok(Json(
         s.reassign_model_as_actor(&run(&id)?, req, actor).await?,
     ))
 }
 
-async fn pause_run(State(s): S, Path(id): Path<String>) -> R<OkResponse> {
-    Ok(Json(s.pause_run(&run(&id)?).await?))
+async fn pause_run(
+    State(s): S,
+    CallerActor(actor): CallerActor,
+    Path(id): Path<String>,
+) -> R<OkResponse> {
+    Ok(Json(s.pause_run_as_actor(&run(&id)?, actor).await?))
 }
 
-async fn resume_run(State(s): S, headers: HeaderMap, Path(id): Path<String>) -> R<OkResponse> {
-    Ok(Json(
-        s.resume_run_as_actor(&run(&id)?, caller_actor(&headers))
-            .await?,
-    ))
+async fn resume_run(
+    State(s): S,
+    CallerActor(actor): CallerActor,
+    Path(id): Path<String>,
+) -> R<OkResponse> {
+    Ok(Json(s.resume_run_as_actor(&run(&id)?, actor).await?))
 }
 
-async fn cancel_run(State(s): S, headers: HeaderMap, Path(id): Path<String>) -> R<OkResponse> {
-    Ok(Json(
-        s.cancel_run_as_actor(&run(&id)?, caller_actor(&headers))
-            .await?,
-    ))
+async fn cancel_run(
+    State(s): S,
+    CallerActor(actor): CallerActor,
+    Path(id): Path<String>,
+) -> R<OkResponse> {
+    Ok(Json(s.cancel_run_as_actor(&run(&id)?, actor).await?))
 }
 
 async fn apply_run(State(s): S, Path(id): Path<String>) -> R<ApplyOutcome> {
@@ -346,10 +278,11 @@ async fn apply_run(State(s): S, Path(id): Path<String>) -> R<ApplyOutcome> {
 
 async fn steer_run(
     State(s): S,
+    CallerActor(actor): CallerActor,
     Path(id): Path<String>,
     Body(req): Body<SteerRequest>,
 ) -> R<OkResponse> {
-    Ok(Json(s.steer_run(&run(&id)?, req).await?))
+    Ok(Json(s.steer_run_as_actor(&run(&id)?, req, actor).await?))
 }
 
 async fn land_pr(
@@ -364,25 +297,23 @@ async fn land_pr(
 
 async fn retry_ticket(
     State(s): S,
-    headers: HeaderMap,
+    CallerActor(actor): CallerActor,
     Path((id, ticket)): Path<(String, String)>,
 ) -> R<OkResponse> {
     let ticket = TicketId::parse(&ticket)?;
     Ok(Json(
-        s.retry_ticket_as_actor(&run(&id)?, &ticket, caller_actor(&headers))
-            .await?,
+        s.retry_ticket_as_actor(&run(&id)?, &ticket, actor).await?,
     ))
 }
 
 async fn cancel_ticket(
     State(s): S,
-    headers: HeaderMap,
+    CallerActor(actor): CallerActor,
     Path((id, ticket)): Path<(String, String)>,
 ) -> R<OkResponse> {
     let ticket = TicketId::parse(&ticket)?;
     Ok(Json(
-        s.cancel_ticket_as_actor(&run(&id)?, &ticket, caller_actor(&headers))
-            .await?,
+        s.cancel_ticket_as_actor(&run(&id)?, &ticket, actor).await?,
     ))
 }
 
@@ -392,13 +323,13 @@ async fn list_decisions(State(s): S, Params(f): Params<RunFilter>) -> R<Decision
 
 async fn resolve_decision(
     State(s): S,
-    headers: HeaderMap,
+    CallerActor(actor): CallerActor,
     Path((id, card)): Path<(String, String)>,
     Body(req): Body<ResolveDecisionRequest>,
 ) -> R<OkResponse> {
     let card = DecisionCardId::parse(&card)?;
     Ok(Json(
-        s.resolve_decision_as_actor(&run(&id)?, &card, req, caller_actor(&headers))
+        s.resolve_decision_as_actor(&run(&id)?, &card, req, actor)
             .await?,
     ))
 }

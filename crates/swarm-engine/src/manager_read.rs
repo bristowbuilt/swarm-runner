@@ -1,14 +1,16 @@
 //! The read side of the engine control surface: snapshots, runs, decisions and the per-run
 //! records (members, board, usage, events, council rounds), live or from `run.db` on disk.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use swarm_checks::{BuildJobLimiter, CheckCache};
+use swarm_checks::{BuildJobLimiter, CheckCache, load_effective_config_at_base};
+use swarm_core::config::EffectiveConfig;
+use swarm_core::controls::RunControlsView;
 use swarm_core::council::CouncilRound;
 use swarm_core::gates::ProofRecord;
 use swarm_core::ids::{RepoId, RunId};
-use swarm_core::ports::DomainEvent;
+use swarm_core::ports::{DomainEvent, DriverKind};
 use swarm_core::scheduler::RunSnapshot;
 use swarm_core::types::MemberRecord;
 use swarm_drivers::providers::ProviderHealth;
@@ -20,6 +22,7 @@ use tokio::sync::broadcast;
 use crate::error::EngineError;
 use crate::gitx;
 use crate::manager::EngineManager;
+use crate::model_controls::{effective_member_models, effective_role_models};
 use crate::options::EngineOptions;
 
 /// Host health as `swarm doctor` reports it.
@@ -207,5 +210,68 @@ impl EngineManager {
             hub_home: self.shared.opts.hub_home.clone(),
             live_runs,
         })
+    }
+
+    /// Read-side controls state for `run_id` (active models, reassignments, waived checks,
+    /// reduced councils), working for both live and stored runs.
+    pub async fn controls_view(&self, run_id: &RunId) -> Result<RunControlsView, EngineError> {
+        let snap = self.snapshot(run_id).await?;
+        let members = self.list_members(run_id).await?;
+        let (config, available) = self
+            .effective_config_and_drivers(run_id)
+            .await
+            .unwrap_or_else(|_| (EffectiveConfig::default(), Vec::new()));
+        let role_models = effective_role_models(&config, &available, &snap.model_reassignments);
+        let member_models =
+            effective_member_models(&config, &available, &members, &snap.model_reassignments);
+        let mut reduced_councils = snap.reduced_councils.clone();
+        if let Some(round) = &snap.council
+            && let Some(rec) = round.reduced_record()
+            && !reduced_councils.iter().any(|r| r.round_id == rec.round_id)
+        {
+            reduced_councils.push(rec);
+        }
+        Ok(RunControlsView {
+            role_models,
+            member_models,
+            model_reassignments: snap.model_reassignments.clone(),
+            waived_checks: snap.waived_checks(),
+            reduced_councils,
+        })
+    }
+
+    pub(crate) async fn effective_config_and_drivers(
+        &self,
+        run_id: &RunId,
+    ) -> Result<(EffectiveConfig, Vec<DriverKind>), EngineError> {
+        if let Ok(ctx) = self.live(run_id).await {
+            return Ok((ctx.config.clone(), ctx.available.clone()));
+        }
+        let entry = self.run_entry(run_id).await?;
+        let repo = self.repo(&entry.repo_id).await?;
+        let global = self
+            .shared
+            .opts
+            .global_config_path
+            .clone()
+            .unwrap_or_else(|| self.shared.opts.hub_home.join("config.toml"));
+        let config =
+            load_effective_config_at_base(Some(&global), Path::new(&repo.path), &entry.base_sha)
+                .await?;
+        let available = if let Some(list) = &self.shared.opts.available_drivers {
+            list.clone()
+        } else {
+            let env_cfg = config.env.clone();
+            tokio::task::spawn_blocking(move || {
+                swarm_drivers::providers::discover_providers_with_env(&env_cfg)
+            })
+            .await
+            .map_err(|e| EngineError::Preflight(format!("provider probe failed: {e}")))?
+            .into_iter()
+            .filter(|p| p.available)
+            .map(|p| p.driver)
+            .collect()
+        };
+        Ok((config, available))
     }
 }

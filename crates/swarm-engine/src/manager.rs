@@ -172,9 +172,19 @@ impl EngineManager {
             .ok_or_else(|| EngineError::NotFound(format!("repo '{repo_id}'")))
     }
 
-    /// Launches a run.
+    /// Launches a run as the owner.
     pub async fn launch_run(&self, spec: LaunchSpec) -> Result<RunId, EngineError> {
-        self.launch(spec, None).await
+        self.launch(spec, None, "owner").await
+    }
+
+    /// Launches a run under `actor` (`"owner"` or `"agent"`). Agents cannot exceed or remove
+    /// the owner's configured `max_cost_usd` ceiling.
+    pub async fn launch_run_as_actor(
+        &self,
+        spec: LaunchSpec,
+        actor: &str,
+    ) -> Result<RunId, EngineError> {
+        self.launch(spec, None, actor).await
     }
 
     /// Launches a run with the audited local-CLI waiver for owner-decision-only gates. Only
@@ -189,19 +199,21 @@ impl EngineManager {
                 "a CLI override needs a reason".to_owned(),
             ));
         }
-        self.launch(spec, Some(reason)).await
+        self.launch(spec, Some(reason), "owner").await
     }
 
     async fn launch(
         &self,
         spec: LaunchSpec,
         cli_override_reason: Option<String>,
+        actor: &str,
     ) -> Result<RunId, EngineError> {
         self.reap().await;
         let req = LaunchRequest {
             repo: self.repo(&spec.repo_id).await?,
             spec,
             cli_override_reason,
+            actor: actor.to_owned(),
         };
         let runtime = launch::launch(&self.shared, req).await?;
         let run_id = runtime.ctx.run_id.clone();
@@ -232,20 +244,21 @@ impl EngineManager {
         self.live(run_id).await?.submit(event).await
     }
 
-    /// Pauses the run (directly in its stores when no loop drives it here).
+    /// Pauses the run as the owner (directly in its stores when no loop drives it here).
     pub async fn pause_run(&self, run_id: &RunId) -> Result<(), EngineError> {
-        self.advance(run_id, SchedulerEvent::OwnerPaused).await
+        self.pause_run_as_actor(run_id, "owner").await
     }
 
-    /// Resumes an owner pause (budget and gate pauses resolve through their decision card).
+    /// Resumes an owner or agent pause (budget and gate pauses resolve through their decision card).
     pub async fn resume_run(&self, run_id: &RunId) -> Result<(), EngineError> {
-        self.submit(run_id, SchedulerEvent::OwnerResumed).await
+        self.resume_run_as_actor(run_id, "owner").await
     }
 
-    /// Cancels the run; in-flight turns are interrupted. A stored run that is not live (say
-    /// its driver is missing after a restart) is cancelled directly in `run.db` and `hub.db`.
+    /// Cancels the run as the owner; in-flight turns are interrupted. A stored run that is not
+    /// live (say its driver is missing after a restart) is cancelled directly in `run.db` and
+    /// `hub.db`.
     pub async fn cancel_run(&self, run_id: &RunId) -> Result<(), EngineError> {
-        self.advance(run_id, SchedulerEvent::OwnerCancelled).await
+        self.cancel_run_as_actor(run_id, "owner").await
     }
 
     /// `event` to the live run loop, else applied to the stored snapshot (`run.db` first).
@@ -261,10 +274,7 @@ impl EngineManager {
     }
 
     pub async fn retry_ticket(&self, run_id: &RunId, ticket: &TicketId) -> Result<(), EngineError> {
-        let event = SchedulerEvent::TicketRetried {
-            ticket_id: ticket.clone(),
-        };
-        self.submit(run_id, event).await
+        self.retry_ticket_as_actor(run_id, ticket, "owner").await
     }
 
     pub async fn cancel_ticket(
@@ -272,10 +282,7 @@ impl EngineManager {
         run_id: &RunId,
         ticket: &TicketId,
     ) -> Result<(), EngineError> {
-        let event = SchedulerEvent::TicketCancelled {
-            ticket_id: ticket.clone(),
-        };
-        self.submit(run_id, event).await
+        self.cancel_ticket_as_actor(run_id, ticket, "owner").await
     }
 
     /// Posts an owner message to `channel` (`all` or a member name); members read it at their
@@ -286,22 +293,7 @@ impl EngineManager {
         channel: &str,
         message: &str,
     ) -> Result<(), EngineError> {
-        if channel != "all" {
-            MemberName::parse(channel)?;
-        }
-        if message.trim().is_empty() {
-            return Err(EngineError::InvalidInput(
-                "empty steering message".to_owned(),
-            ));
-        }
-        if self.run_entry(run_id).await?.state.is_terminal() {
-            return Err(EngineError::run_closed(run_id));
-        }
-        self.run_store(run_id)
-            .await?
-            .post_message(channel, "owner", message, &now_utc())
-            .await?;
-        Ok(())
+        self.steer_as_actor(run_id, channel, message, "owner").await
     }
 
     pub async fn resolve_decision(

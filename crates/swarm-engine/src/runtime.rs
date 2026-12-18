@@ -156,11 +156,26 @@ impl RunLoop {
                 self.commit(&prev, next).await?;
                 self.stall_rederived = false;
                 match &event {
-                    SchedulerEvent::TicketRetried { ticket_id } => {
+                    SchedulerEvent::TicketRetried { ticket_id, .. } => {
                         self.reset_worktree(ticket_id).await;
                     }
                     SchedulerEvent::TicketRespecced { ticket_id, reason } => {
                         self.respec_ticket(&prev, ticket_id, reason).await;
+                    }
+                    SchedulerEvent::RunSteered {
+                        channel,
+                        message,
+                        actor,
+                    } => {
+                        let sender = if actor.trim().eq_ignore_ascii_case("owner") {
+                            "owner"
+                        } else {
+                            "agent"
+                        };
+                        self.ctx
+                            .store
+                            .post_message(channel, sender, message, &crate::time::now_utc())
+                            .await?;
                     }
                     SchedulerEvent::StepRerunRequested { step_id, actor, .. } => {
                         self.ctx

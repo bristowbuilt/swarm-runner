@@ -5,7 +5,7 @@ use std::path::Path;
 
 use swarm_core::ids::{DecisionCardId, RepoId, RunId, TicketId};
 use swarm_core::ports::DomainEvent;
-use swarm_core::scheduler::RunState;
+use swarm_core::scheduler::{RunState, budget_status_note, cost_ceiling_launch_note};
 use swarm_engine::LaunchSpec;
 use swarm_git::{ApplyOutcome, GcReport};
 use swarm_github::PullRequestInfo;
@@ -122,8 +122,7 @@ impl AppService {
     }
 
     pub async fn launch_run(&self, req: LaunchRunRequest) -> Result<LaunchRunResponse, AppError> {
-        let run_id = self.engine.launch_run(launch_spec(req)?).await?;
-        Ok(LaunchRunResponse { run_id })
+        self.launch_run_as_actor(req, "owner").await
     }
 
     /// Launches with the audited waiver for owner-decision-only gates. Local CLI only: no
@@ -138,7 +137,12 @@ impl AppService {
             .engine
             .launch_run_with_cli_override(spec, reason)
             .await?;
-        Ok(LaunchRunResponse { run_id })
+        let max_cost_usd = self.engine.get_run(&run_id).await?.max_cost_usd;
+        Ok(LaunchRunResponse {
+            run_id,
+            max_cost_usd,
+            cost_ceiling_note: cost_ceiling_launch_note(max_cost_usd),
+        })
     }
 
     pub async fn run_snapshot(&self, run_id: &RunId) -> Result<RunSnapshotResponse, AppError> {
@@ -146,6 +150,7 @@ impl AppService {
         let mut snapshot = engine.snapshot(run_id).await?;
         // Internal scheduler rerun map stays in `run.db` for `RerunStep`, never on read responses.
         snapshot.step_reruns.clear();
+        let budget_notice = Some(budget_status_note(&snapshot));
         Ok(RunSnapshotResponse {
             run: engine.get_run(run_id).await?,
             snapshot,
@@ -154,6 +159,7 @@ impl AppService {
             turn_usage: engine.list_turn_usage(run_id, false).await?,
             council_rounds: engine.list_council_rounds(run_id).await?,
             controls: engine.controls_view(run_id).await?,
+            budget_notice,
         })
     }
 
@@ -213,18 +219,15 @@ impl AppService {
     }
 
     pub async fn pause_run(&self, run_id: &RunId) -> Result<OkResponse, AppError> {
-        self.engine.pause_run(run_id).await?;
-        Ok(OkResponse::OK)
+        self.pause_run_as_actor(run_id, "owner").await
     }
 
     pub async fn resume_run(&self, run_id: &RunId) -> Result<OkResponse, AppError> {
-        self.engine.resume_run(run_id).await?;
-        Ok(OkResponse::OK)
+        self.resume_run_as_actor(run_id, "owner").await
     }
 
     pub async fn cancel_run(&self, run_id: &RunId) -> Result<OkResponse, AppError> {
-        self.engine.cancel_run(run_id).await?;
-        Ok(OkResponse::OK)
+        self.cancel_run_as_actor(run_id, "owner").await
     }
 
     pub async fn apply_run(&self, run_id: &RunId) -> Result<ApplyOutcome, AppError> {
@@ -236,10 +239,7 @@ impl AppService {
         run_id: &RunId,
         req: SteerRequest,
     ) -> Result<OkResponse, AppError> {
-        self.engine
-            .steer(run_id, &req.channel, &req.message)
-            .await?;
-        Ok(OkResponse::OK)
+        self.steer_run_as_actor(run_id, req, "owner").await
     }
 
     pub async fn retry_ticket(
@@ -247,8 +247,7 @@ impl AppService {
         run_id: &RunId,
         ticket_id: &TicketId,
     ) -> Result<OkResponse, AppError> {
-        self.engine.retry_ticket(run_id, ticket_id).await?;
-        Ok(OkResponse::OK)
+        self.retry_ticket_as_actor(run_id, ticket_id, "owner").await
     }
 
     pub async fn cancel_ticket(
@@ -256,8 +255,8 @@ impl AppService {
         run_id: &RunId,
         ticket_id: &TicketId,
     ) -> Result<OkResponse, AppError> {
-        self.engine.cancel_ticket(run_id, ticket_id).await?;
-        Ok(OkResponse::OK)
+        self.cancel_ticket_as_actor(run_id, ticket_id, "owner")
+            .await
     }
 
     pub async fn list_decisions(
@@ -426,7 +425,7 @@ impl AppService {
     }
 }
 
-fn launch_spec(req: LaunchRunRequest) -> Result<LaunchSpec, AppError> {
+pub(crate) fn launch_spec(req: LaunchRunRequest) -> Result<LaunchSpec, AppError> {
     let goal = req.goal.trim().to_owned();
     if goal.is_empty() {
         return Err(AppError::InvalidInput("a run needs a goal".to_owned()));

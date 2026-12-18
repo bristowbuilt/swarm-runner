@@ -236,16 +236,22 @@ pub(crate) async fn exception(
     };
     match decision {
         ExceptionReply::RetryTicket { ticket_id } => {
-            ctx.submit(SchedulerEvent::TicketRetried { ticket_id })
-                .await
+            ctx.submit(SchedulerEvent::TicketRetried {
+                ticket_id,
+                actor: "agent".to_owned(),
+            })
+            .await
         }
         ExceptionReply::RespecTicket { ticket_id, reason } => {
             ctx.submit(SchedulerEvent::TicketRespecced { ticket_id, reason })
                 .await
         }
         ExceptionReply::CancelTicket { ticket_id } => {
-            ctx.submit(SchedulerEvent::TicketCancelled { ticket_id })
-                .await
+            ctx.submit(SchedulerEvent::TicketCancelled {
+                ticket_id,
+                actor: "agent".to_owned(),
+            })
+            .await
         }
         ExceptionReply::AppendTickets { tickets: plan } => {
             let event = SchedulerEvent::TicketsAppended {

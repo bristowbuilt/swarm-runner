@@ -63,6 +63,7 @@ fn retry_rejects_idle_or_finished_tickets_and_preserves_locked_specs() -> R {
             snap,
             SchedulerEvent::TicketRetried {
                 ticket_id: tid(id)?,
+                actor: "owner".to_owned(),
             },
         )
     };
@@ -105,6 +106,7 @@ fn retry_without_locked_spec_restarts_spec_authoring() -> R {
         &mut snap,
         SchedulerEvent::TicketRetried {
             ticket_id: tid("t1")?,
+            actor: "owner".to_owned(),
         },
     )?;
     assert_eq!(
@@ -120,6 +122,7 @@ fn retry_without_locked_spec_restarts_spec_authoring() -> R {
         &mut std_snap,
         SchedulerEvent::TicketRetried {
             ticket_id: tid("t1")?,
+            actor: "owner".to_owned(),
         },
     )?;
     assert_eq!(
@@ -147,6 +150,7 @@ fn cancel_cascades_to_dependents_and_cancels_an_empty_run() -> R {
             snap,
             SchedulerEvent::TicketCancelled {
                 ticket_id: tid(id)?,
+                actor: "owner".to_owned(),
             },
         )
     };
@@ -178,6 +182,7 @@ fn cancel_rejects_merged_tickets_and_finishes_when_rest_are_merged() -> R {
             snap,
             SchedulerEvent::TicketCancelled {
                 ticket_id: tid(id)?,
+                actor: "owner".to_owned(),
             },
         )
     };

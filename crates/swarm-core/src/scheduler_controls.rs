@@ -12,7 +12,8 @@ use crate::gates::{DecisionCard, DecisionKind, DecisionStatus};
 use crate::ids::{DecisionCardId, MemberName};
 use crate::scheduler_baseline::proceed_past_baseline;
 use crate::scheduler_control_rules::{
-    apply_model_reassignment, is_action_moot_for_card, require_agent_control_allowed,
+    apply_model_reassignment, is_action_moot_for_card, is_owner_actor,
+    require_agent_control_allowed,
 };
 use crate::scheduler_council::apply_council_outcome;
 use crate::scheduler_final::{combine_work_failures, unresolved_final_work_failures};
@@ -195,7 +196,7 @@ pub(crate) fn handle_step_rerun_requested(
     actor: &str,
     inflight: &[SchedulerAction],
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    if actor != "owner" {
+    if !is_owner_actor(actor) {
         require_agent_control_allowed(snapshot, &format!("re-run step '{step_id}'"))?;
     } else if let Some(card) = snapshot.pending_card() {
         return Err(CoreError::InvalidTransition {

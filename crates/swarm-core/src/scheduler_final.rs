@@ -1,5 +1,3 @@
-use std::fmt::Write as _;
-
 use crate::baseline::{BaselineMatch, compare_failure_to_baseline, extract_failure_signature};
 use crate::error::CoreError;
 use crate::gates::{
@@ -9,7 +7,7 @@ use crate::gates::{
 };
 use crate::ids::MemberName;
 use crate::ports::{CheckStatus, Fault, RunRootState, check_failure_detail};
-use crate::scheduler_control_rules::is_cost_cap_tripped;
+use crate::scheduler_budget::{cost_cap_card_copy, is_cost_cap_tripped, turn_cap_card_copy};
 use crate::scheduler_council::start_blind_council;
 use crate::scheduler_messages::{FinalCheckResult, SchedulerAction};
 use crate::scheduler_pause::{
@@ -336,54 +334,56 @@ pub(crate) fn handle_turn_usage(
     member_turns: u32,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     snapshot.usage.accumulate(usage);
+    if !usage.cost_usd.is_some_and(|c| c.is_finite() && c >= 0.0) {
+        snapshot.unreported_cost_turns = snapshot.unreported_cost_turns.saturating_add(1);
+    }
+    snapshot.peak_member_turns = snapshot.peak_member_turns.max(member_turns);
     if is_cost_cap_tripped(snapshot) {
-        let spent = snapshot.usage.cost_usd.unwrap_or(0.0);
-        let limit = snapshot.budget.max_cost_usd.unwrap_or(0.0);
-        for card in &mut snapshot.decisions {
-            if card.status == DecisionStatus::Pending
-                && card.kind == DecisionKind::BudgetPause
-                && card.gate_id.as_deref() != Some(BUDGET_COST_CAP_GATE_ID)
-            {
-                // If a turn-cap budget card is already pending and in-flight usage trips the
-                // total cost ceiling too, the cost-cap rule wins (owner-only).
-                card.gate_id = Some(BUDGET_COST_CAP_GATE_ID.to_owned());
-                let _ = write!(
-                    card.body,
-                    "\n\nAlso reached run cost ceiling (${spent:.2} / ${limit:.2}): \
-                     raising max_cost_usd is owner-only."
-                );
-            }
+        let (title, body) = cost_cap_card_copy(snapshot);
+        if let Some(card) = snapshot
+            .decisions
+            .iter_mut()
+            .find(|c| c.status == DecisionStatus::Pending && c.kind == DecisionKind::BudgetPause)
+        {
+            // Upgrade or refresh the existing budget card so its gate_id, title and required
+            // inputs match the cost-cap (or dual-cause) pause.
+            card.gate_id = Some(BUDGET_COST_CAP_GATE_ID.to_owned());
+            card.title = title;
+            card.body = body;
+            return Ok(Vec::new());
         }
+        // Always open an owner cost-cap card even when already paused on a non-budget reason,
+        // so approving the other card can never dispatch turns on an over-budget run.
+        return open_pause_decision(
+            snapshot,
+            DecisionKind::BudgetPause,
+            PauseReason::BudgetExceeded,
+            Some(BUDGET_COST_CAP_GATE_ID.to_owned()),
+            title,
+            body,
+        );
     }
     if snapshot.state == RunState::Paused {
         return Ok(Vec::new());
     }
     let spent = snapshot.usage.cost_usd.unwrap_or(0.0);
     match snapshot.budget.check(member, member_turns, spent) {
-        BudgetStatus::Ok => Ok(Vec::new()),
+        BudgetStatus::Ok | BudgetStatus::CostLimitReached { .. } => Ok(Vec::new()),
         BudgetStatus::TurnLimitReached {
             member,
             turns,
             limit,
-        } => open_pause_decision(
-            snapshot,
-            DecisionKind::BudgetPause,
-            PauseReason::BudgetExceeded,
-            Some(BUDGET_TURN_CAP_GATE_ID.to_owned()),
-            format!("Worker '@{member}' reached turn limit ({turns}/{limit})"),
-            "Raise turn limit or approve resuming this worker.",
-        ),
-        BudgetStatus::CostLimitReached {
-            spent_usd,
-            limit_usd,
-        } => open_pause_decision(
-            snapshot,
-            DecisionKind::BudgetPause,
-            PauseReason::BudgetExceeded,
-            Some(BUDGET_COST_CAP_GATE_ID.to_owned()),
-            format!("Run spend reached budget cap (${spent_usd:.2} / ${limit_usd:.2})"),
-            "Raise --max-cost-usd cap to continue or cancel run.",
-        ),
+        } => {
+            let (title, body) = turn_cap_card_copy(snapshot, &member, turns, limit);
+            open_pause_decision(
+                snapshot,
+                DecisionKind::BudgetPause,
+                PauseReason::BudgetExceeded,
+                Some(BUDGET_TURN_CAP_GATE_ID.to_owned()),
+                title,
+                body,
+            )
+        }
     }
 }
 

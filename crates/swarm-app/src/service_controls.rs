@@ -1,14 +1,48 @@
-//! Runtime handler-control operations on `AppService`: step re-runs and model reassignment.
+//! Runtime handler-control operations on `AppService`: launch, pause/resume/cancel/steer,
+//! step re-runs, ticket controls, model reassignment, and decision resolution under an actor.
 
 use swarm_core::controls::ModelReassignment;
 use swarm_core::ids::{DecisionCardId, RunId, TicketId};
+use swarm_core::scheduler::cost_ceiling_launch_note;
 use swarm_engine::{DecisionResolution, ReassignModelSpec};
 
-use crate::dto::{OkResponse, ReassignModelRequest, ResolveDecisionRequest};
+use crate::dto::{
+    LaunchRunRequest, LaunchRunResponse, OkResponse, ReassignModelRequest, ResolveDecisionRequest,
+    SteerRequest,
+};
 use crate::error::AppError;
 use crate::service_facade::AppService;
+use crate::service_ops::launch_spec;
+
+fn normalize_actor(actor: &str) -> &'static str {
+    if actor.trim().eq_ignore_ascii_case("owner") {
+        "owner"
+    } else {
+        "agent"
+    }
+}
 
 impl AppService {
+    /// Launches a run under `actor` (`"owner"` or `"agent"`). Agents cannot raise or remove
+    /// the owner's configured `max_cost_usd` ceiling.
+    pub async fn launch_run_as_actor(
+        &self,
+        req: LaunchRunRequest,
+        actor: &str,
+    ) -> Result<LaunchRunResponse, AppError> {
+        let actor = normalize_actor(actor);
+        let run_id = self
+            .engine
+            .launch_run_as_actor(launch_spec(req)?, actor)
+            .await?;
+        let max_cost_usd = self.engine.get_run(&run_id).await?.max_cost_usd;
+        Ok(LaunchRunResponse {
+            run_id,
+            max_cost_usd,
+            cost_ceiling_note: cost_ceiling_launch_note(max_cost_usd),
+        })
+    }
+
     /// Re-runs one recorded step (`proof-N` or `turn-N`) of `run_id`.
     pub async fn rerun_step(
         &self,
@@ -16,10 +50,7 @@ impl AppService {
         step_id: &str,
         actor: Option<&str>,
     ) -> Result<OkResponse, AppError> {
-        let actor = actor
-            .map(str::trim)
-            .filter(|a| !a.is_empty())
-            .unwrap_or("owner");
+        let actor = actor.map_or("owner", normalize_actor);
         self.engine.rerun_step(run_id, step_id, actor).await?;
         Ok(OkResponse::OK)
     }
@@ -41,10 +72,7 @@ impl AppService {
         req: ReassignModelRequest,
         actor: &str,
     ) -> Result<ModelReassignment, AppError> {
-        let actor = match actor.trim() {
-            "agent" => "agent",
-            _ => "owner",
-        };
+        let actor = normalize_actor(actor);
         let spec = ReassignModelSpec {
             target: req.target,
             driver: req.driver,
@@ -57,12 +85,25 @@ impl AppService {
         Ok(self.engine.reassign_model(run_id, spec).await?)
     }
 
+    pub async fn pause_run_as_actor(
+        &self,
+        run_id: &RunId,
+        actor: &str,
+    ) -> Result<OkResponse, AppError> {
+        self.engine
+            .pause_run_as_actor(run_id, normalize_actor(actor))
+            .await?;
+        Ok(OkResponse::OK)
+    }
+
     pub async fn resume_run_as_actor(
         &self,
         run_id: &RunId,
         actor: &str,
     ) -> Result<OkResponse, AppError> {
-        self.engine.resume_run_as_actor(run_id, actor).await?;
+        self.engine
+            .resume_run_as_actor(run_id, normalize_actor(actor))
+            .await?;
         Ok(OkResponse::OK)
     }
 
@@ -71,7 +112,21 @@ impl AppService {
         run_id: &RunId,
         actor: &str,
     ) -> Result<OkResponse, AppError> {
-        self.engine.cancel_run_as_actor(run_id, actor).await?;
+        self.engine
+            .cancel_run_as_actor(run_id, normalize_actor(actor))
+            .await?;
+        Ok(OkResponse::OK)
+    }
+
+    pub async fn steer_run_as_actor(
+        &self,
+        run_id: &RunId,
+        req: SteerRequest,
+        actor: &str,
+    ) -> Result<OkResponse, AppError> {
+        self.engine
+            .steer_as_actor(run_id, &req.channel, &req.message, normalize_actor(actor))
+            .await?;
         Ok(OkResponse::OK)
     }
 
@@ -82,7 +137,7 @@ impl AppService {
         actor: &str,
     ) -> Result<OkResponse, AppError> {
         self.engine
-            .retry_ticket_as_actor(run_id, ticket_id, actor)
+            .retry_ticket_as_actor(run_id, ticket_id, normalize_actor(actor))
             .await?;
         Ok(OkResponse::OK)
     }
@@ -94,7 +149,7 @@ impl AppService {
         actor: &str,
     ) -> Result<OkResponse, AppError> {
         self.engine
-            .cancel_ticket_as_actor(run_id, ticket_id, actor)
+            .cancel_ticket_as_actor(run_id, ticket_id, normalize_actor(actor))
             .await?;
         Ok(OkResponse::OK)
     }
@@ -118,7 +173,7 @@ impl AppService {
             drop_judge: req.drop_judge,
         };
         self.engine
-            .resolve_decision_as_actor(run_id, card_id, resolution, actor)
+            .resolve_decision_as_actor(run_id, card_id, resolution, normalize_actor(actor))
             .await?;
         Ok(OkResponse::OK)
     }

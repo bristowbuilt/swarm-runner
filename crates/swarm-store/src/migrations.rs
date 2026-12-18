@@ -12,7 +12,7 @@ pub(crate) const HUB_MIGRATIONS: &[&str] = &[HUB_V1, HUB_V2];
 
 /// `run.db` migrations (current version = `RUN_MIGRATIONS.len()`).
 pub(crate) const RUN_MIGRATIONS: &[&str] = &[
-    RUN_V1, RUN_V2, RUN_V3, RUN_V4, RUN_V5, RUN_V6, RUN_V7, RUN_V8, RUN_V9, RUN_V10,
+    RUN_V1, RUN_V2, RUN_V3, RUN_V4, RUN_V5, RUN_V6, RUN_V7, RUN_V8, RUN_V9, RUN_V10, RUN_V11,
 ];
 
 const HUB_V1: &str = "
@@ -292,6 +292,14 @@ const RUN_V10: &str = "
 ALTER TABLE council_rounds ADD COLUMN judge_coverage_json TEXT NOT NULL DEFAULT '{}';
 ALTER TABLE turn_usage ADD COLUMN error_message TEXT;
 ALTER TABLE turn_usage ADD COLUMN review_coverage_json TEXT;
+";
+
+/// Initial per-worker turn cap (for the 3x agent ceiling), peak recorded worker turns, and
+/// unreported-cost turn count so all three survive a Hub restart.
+const RUN_V11: &str = "
+ALTER TABLE run_meta ADD COLUMN initial_max_turns_per_worker INTEGER;
+ALTER TABLE run_meta ADD COLUMN peak_member_turns INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE run_meta ADD COLUMN unreported_cost_turns INTEGER NOT NULL DEFAULT 0;
 ";
 
 /// Applies every pending step in its own transaction; refuses databases written

@@ -12,7 +12,10 @@ use crate::scheduler_messages::SchedulerAction;
 use crate::scheduler_rerun_guard::action_ticket_id;
 use crate::spec::SpecRecord;
 use crate::ticket::{Ticket, TicketState};
-use crate::types::{BudgetConfig, ModelFamily, Rigour, RoleId, SandboxMode, UsageMetrics};
+use crate::types::{
+    AGENT_MAX_TURN_CAP_MULTIPLIER, BudgetConfig, ModelFamily, Rigour, RoleId, SandboxMode,
+    UsageMetrics,
+};
 
 /// Hard cap on live entries kept in `RunSnapshot::step_reruns` (pruned to currently
 /// re-runnable stage/ticket/tree/council steps first, then bounded by newest step id).
@@ -57,6 +60,7 @@ pub enum PauseReason {
     GateOverridePending,
     CouncilEscalated,
     OwnerRequested,
+    AgentRequested,
     EnvironmentFault,
 }
 
@@ -155,6 +159,16 @@ pub struct RunSnapshot {
     /// Pre-split tickets (for `Rigour::Tweak`) held until the baseline check clears.
     #[serde(default)]
     pub pre_split_tickets: Option<Vec<Ticket>>,
+    /// Initial `budget.max_turns_per_worker` when the run started; repeated agent turn-cap
+    /// approvals are bounded by `AGENT_MAX_TURN_CAP_MULTIPLIER` times this base.
+    #[serde(default)]
+    pub initial_max_turns_per_worker: Option<u32>,
+    /// Highest `member_turns` recorded for any worker so far (used for dual-cause budget checks).
+    #[serde(default)]
+    pub peak_member_turns: u32,
+    /// Turns counted so far that reported no dollar cost (`usage.cost_usd` is a floor).
+    #[serde(default)]
+    pub unreported_cost_turns: u32,
 }
 
 impl RunSnapshot {
@@ -178,6 +192,7 @@ impl RunSnapshot {
                 rigour.as_str()
             )));
         }
+        let initial_max_turns_per_worker = Some(budget.max_turns_per_worker);
         Ok(Self {
             repo_id,
             run_id,
@@ -211,7 +226,23 @@ impl RunSnapshot {
             reduced_councils: Vec::new(),
             baseline: BaselineState::Pending,
             pre_split_tickets: None,
+            initial_max_turns_per_worker,
+            peak_member_turns: 0,
+            unreported_cost_turns: 0,
         })
+    }
+
+    /// Initial per-worker turn cap when the run launched (falls back to current cap for legacy
+    /// snapshots that predate recording it).
+    pub fn initial_max_turns_per_worker(&self) -> u32 {
+        self.initial_max_turns_per_worker
+            .unwrap_or(self.budget.max_turns_per_worker)
+    }
+
+    /// Hard upper bound on `max_turns_per_worker` an agent may ever grant for this run.
+    pub fn agent_max_turns_per_worker_ceiling(&self) -> u32 {
+        self.initial_max_turns_per_worker()
+            .saturating_mul(AGENT_MAX_TURN_CAP_MULTIPLIER)
     }
 
     pub fn gate_input(&self) -> GateInput<'_> {

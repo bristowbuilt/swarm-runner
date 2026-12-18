@@ -244,7 +244,12 @@ fn per_kind_final_check_reruns_do_not_conflict_and_baseline_card_quotes_stages()
         )
         .is_err()
     );
-    adv(&mut snap, SchedulerEvent::OwnerPaused)?;
+    adv(
+        &mut snap,
+        SchedulerEvent::OwnerPaused {
+            actor: "owner".to_owned(),
+        },
+    )?;
     adv(
         &mut snap,
         SchedulerEvent::StepRerunRequested {

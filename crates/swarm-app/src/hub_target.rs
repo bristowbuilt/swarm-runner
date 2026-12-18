@@ -81,6 +81,40 @@ forward! {
 }
 
 impl HubMcpTarget {
+    /// [`Self::launch_run`] for an agent (`hub-mcp`): agents inherit the owner's configured
+    /// `max_cost_usd` ceiling and may only tighten it, never raise or remove it.
+    pub async fn launch_run_as_agent(
+        &self,
+        req: LaunchRunRequest,
+    ) -> Result<LaunchRunResponse, AppError> {
+        match self {
+            Self::Http(client) => client.as_agent().launch_run(req).await,
+            Self::Local(service) => service.launch_run_as_actor(req, "agent").await,
+        }
+    }
+
+    /// [`Self::pause_run`] for an agent (`hub-mcp`): records an agent pause only on an unpaused
+    /// run with no pending card or owner pause.
+    pub async fn pause_run_as_agent(&self, run_id: &RunId) -> Result<OkResponse, AppError> {
+        match self {
+            Self::Http(client) => client.as_agent().pause_run(run_id).await,
+            Self::Local(service) => service.pause_run_as_actor(run_id, "agent").await,
+        }
+    }
+
+    /// [`Self::steer_run`] for an agent (`hub-mcp`): stamps board messages as `"agent"` and is
+    /// refused while any decision card is pending or the owner has paused the run.
+    pub async fn steer_run_as_agent(
+        &self,
+        run_id: &RunId,
+        req: SteerRequest,
+    ) -> Result<OkResponse, AppError> {
+        match self {
+            Self::Http(client) => client.as_agent().steer_run(run_id, req).await,
+            Self::Local(service) => service.steer_run_as_actor(run_id, req, "agent").await,
+        }
+    }
+
     /// [`Self::resolve_decision`] for an agent (`hub-mcp`): authority rules are enforced by
     /// `AppService::resolve_decision_as_actor` (over HTTP via `X-Swarm-Actor: agent`).
     pub async fn resolve_decision_as_agent(
@@ -130,8 +164,8 @@ impl HubMcpTarget {
         }
     }
 
-    /// [`Self::resume_run`] for an agent (`hub-mcp`): always refused because lifting an owner
-    /// pause or halted run is owner-only.
+    /// [`Self::resume_run`] for an agent (`hub-mcp`): lifts an agent-requested pause; lifting an
+    /// owner pause or resolving a pending decision card is owner-only.
     pub async fn resume_run_as_agent(&self, run_id: &RunId) -> Result<OkResponse, AppError> {
         match self {
             Self::Http(client) => client.as_agent().resume_run(run_id).await,

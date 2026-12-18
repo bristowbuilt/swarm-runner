@@ -3,6 +3,9 @@ use crate::gates::DecisionKind;
 use crate::scheduler_baseline::{
     BaselineCheckPayload, baseline_action, handle_baseline_checked, start_after_baseline,
 };
+use crate::scheduler_control_rules::{
+    handle_run_steered, is_owner_actor, require_agent_control_allowed as check_agent_allowed,
+};
 use crate::scheduler_controls::{handle_model_reassigned, handle_step_rerun_requested};
 use crate::scheduler_council::{
     handle_council_audit, handle_council_fix_bounced, handle_council_fix_merged,
@@ -27,6 +30,7 @@ use crate::scheduler_tickets::{
 };
 use crate::ticket::Ticket;
 
+pub use crate::scheduler_budget::{budget_status_note, cost_ceiling_launch_note};
 pub use crate::scheduler_control_rules::{
     check_decision_resolution_authority, is_agent_resolvable_card, require_agent_control_allowed,
 };
@@ -64,8 +68,18 @@ impl WorkflowScheduler {
     ) -> Result<Vec<SchedulerAction>, CoreError> {
         if snapshot.state.is_terminal() {
             // Spend from a turn that finished after the run ended is still recorded.
-            if let SchedulerEvent::TurnUsageRecorded { usage, .. } = &event {
+            if let SchedulerEvent::TurnUsageRecorded {
+                usage,
+                member_turns,
+                ..
+            } = &event
+            {
                 snapshot.usage.accumulate(usage);
+                if !usage.cost_usd.is_some_and(|c| c.is_finite() && c >= 0.0) {
+                    snapshot.unreported_cost_turns =
+                        snapshot.unreported_cost_turns.saturating_add(1);
+                }
+                snapshot.peak_member_turns = snapshot.peak_member_turns.max(*member_turns);
                 return Ok(Vec::new());
             }
             return Err(CoreError::InvalidTransition {
@@ -344,17 +358,17 @@ impl WorkflowScheduler {
                 reassignment,
                 inflight,
             } => handle_model_reassigned(snapshot, reassignment, &inflight),
-            SchedulerEvent::TicketRetried { ticket_id } => {
+            SchedulerEvent::TicketRetried { ticket_id, actor } => {
                 require_state(snapshot, running, "TicketRetried")?;
-                handle_ticket_retried(snapshot, &ticket_id)
+                handle_ticket_retried(snapshot, &ticket_id, &actor)
             }
             SchedulerEvent::TicketRespecced { ticket_id, reason } => {
                 require_state(snapshot, running, "TicketRespecced")?;
                 handle_ticket_respecced(snapshot, &ticket_id, &reason)
             }
-            SchedulerEvent::TicketCancelled { ticket_id } => {
+            SchedulerEvent::TicketCancelled { ticket_id, actor } => {
                 require_state(snapshot, running, "TicketCancelled")?;
-                handle_ticket_cancelled(snapshot, &ticket_id)
+                handle_ticket_cancelled(snapshot, &ticket_id, &actor)
             }
             SchedulerEvent::RequiredChecksUpdated { check_ids } => {
                 handle_required_checks(snapshot, check_ids)
@@ -375,9 +389,17 @@ impl WorkflowScheduler {
                 )
             }
             SchedulerEvent::RunHalted { reason } => handle_run_halted(snapshot, &reason),
-            SchedulerEvent::OwnerPaused => Ok(handle_owner_paused(snapshot)),
-            SchedulerEvent::OwnerResumed => handle_owner_resumed(snapshot),
-            SchedulerEvent::OwnerCancelled => {
+            SchedulerEvent::RunSteered {
+                channel,
+                message,
+                actor,
+            } => handle_run_steered(snapshot, &channel, &message, &actor),
+            SchedulerEvent::OwnerPaused { actor } => handle_owner_paused(snapshot, &actor),
+            SchedulerEvent::OwnerResumed { actor } => handle_owner_resumed(snapshot, &actor),
+            SchedulerEvent::OwnerCancelled { actor } => {
+                if !is_owner_actor(&actor) {
+                    check_agent_allowed(snapshot, "cancel the run")?;
+                }
                 snapshot.set_stage(RunState::Cancelled);
                 Ok(vec![SchedulerAction::CancelRun])
             }

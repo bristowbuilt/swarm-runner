@@ -11,6 +11,7 @@ mod doctor_ops;
 mod dto;
 mod error;
 mod http;
+mod http_guards;
 mod hub_mcp;
 mod hub_mcp_schema;
 mod hub_target;

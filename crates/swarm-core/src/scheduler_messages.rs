@@ -256,9 +256,13 @@ pub enum SchedulerEvent {
     },
     TicketRetried {
         ticket_id: TicketId,
+        #[serde(default = "default_owner_actor")]
+        actor: String,
     },
     TicketCancelled {
         ticket_id: TicketId,
+        #[serde(default = "default_owner_actor")]
+        actor: String,
     },
     /// `@coordinator` supersedes a defective spec and returns the ticket to `@spec-author`.
     TicketRespecced {
@@ -279,9 +283,25 @@ pub enum SchedulerEvent {
     RunHalted {
         reason: String,
     },
-    OwnerPaused,
-    OwnerResumed,
-    OwnerCancelled,
+    /// Owner or agent posts a steering message to `channel` (`all` or a member name).
+    RunSteered {
+        channel: String,
+        message: String,
+        #[serde(default = "default_owner_actor")]
+        actor: String,
+    },
+    OwnerPaused {
+        #[serde(default = "default_owner_actor")]
+        actor: String,
+    },
+    OwnerResumed {
+        #[serde(default = "default_owner_actor")]
+        actor: String,
+    },
+    OwnerCancelled {
+        #[serde(default = "default_owner_actor")]
+        actor: String,
+    },
 }
 
 /// Side-effect commands emitted by pure `WorkflowScheduler::advance`.

@@ -25,7 +25,7 @@ use crate::dto::{
     StartBabysitterRequest, SteerRequest, StepsResponse, UpdateRepoRequest,
 };
 use crate::error::AppError;
-use crate::http::{AGENT_ACTOR_HEADER, is_loopback_authority};
+use crate::http_guards::{AGENT_ACTOR_HEADER, is_loopback_authority};
 
 /// How long `connect` waits for `GET /health`.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);

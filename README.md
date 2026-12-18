@@ -245,26 +245,44 @@ executed in the worktree are audited by the Blind Council.
   WebSockets. `/api/*` and `/ws` also return 401 without the `hub.token` bearer token or
   session cookie, and UI pages refuse to be framed.
 - **Agents cannot resolve owner cards or bypass owner pauses.** Through `hub-mcp` and HTTP
-  requests carrying `X-Swarm-Actor: agent` (enforced in the scheduler, ignoring self-declared
-  body actors), an open decision card is the owner's to answer in either direction: an agent can
+  requests carrying `X-Swarm-Actor: agent` (matched case-insensitively; unknown values return
+  400, missing defaults to `owner` for the UI and CLI; self-declared body actors are ignored),
+  every mutating control event carries its actor and is authorised atomically inside the
+  scheduler. An open decision card is the owner's to answer in either direction: an agent can
   never approve or reject a `gate_override`, `council_escalation`, `environment_fault` (including
-  halt and `baseline_red`), or cost-cap `budget_pause` (`gate_id: "budget_cost_cap"` or legacy
-  untagged) card, can never raise `max_cost_usd`, waive a check, override a cross-family model
-  rule, proceed without a blind judge, proceed past a red baseline, lift an explicit owner pause
-  (`resume_run`), discard council findings or an active council round via `rerun_step`, or call
+  halt and `baseline_red`), cost-cap `budget_pause` (`gate_id: "budget_cost_cap"` or legacy
+  untagged), or a turn-cap card that has reached the agent turn ceiling, and can never raise
+  `max_cost_usd`, launch a run with a `max_cost_usd` above (or removing) the owner's configured
+  ceiling, waive a check, override a cross-family model rule, proceed without a blind judge,
+  proceed past a red baseline, lift an explicit owner pause (`resume_run`), discard council
+  findings or an active council round via `rerun_step`, or call `pause_run`, `steer_run`,
   `rerun_step`, `reassign_model`, `retry_ticket`, `cancel_ticket`, or `cancel_run` while any
-  decision card or owner pause is active. The single exception for cards is a per-worker
-  turn-cap `budget_pause` (`gate_id: "budget_turn_cap"`, when `max_cost_usd` has not also tripped
-  and no explicit owner pause is active), which the handler agent may approve (raising
-  `new_max_turns_per_worker`, never `new_max_cost_usd`) or reject; if a budget card carries both
-  causes, the cost-cap rule wins (owner-only). When no card and no explicit owner pause is
-  active, an agent may still cancel a run or use normal ticket/step/model controls. Answer owner
-  cards in the Hub UI or with the local `swarm-runner decisions approve|reject`.
+  decision card or owner pause is active. An agent may pause only an unpaused run (recorded as
+  `agent_requested`, which either the agent or owner may lift, never overwriting a card or
+  recording an `owner_requested` pause), and agent `steer_run` messages are stamped `@agent:`
+  rather than `@owner:`. The single exception for cards is a per-worker turn-cap `budget_pause`
+  (`gate_id: "budget_turn_cap"`, when `max_cost_usd` has not also tripped and no explicit owner
+  pause is active), which the agent may answer up to a hard ceiling of `3x` the run's initial
+  `max_turns_per_worker` (repeated raises cannot ratchet the base; at the ceiling the card
+  becomes owner-only). If a budget card carries both causes, the cost-cap rule wins (owner-only)
+  and approving must lift both tripped caps. **Trust boundary note:** the Hub uses one bearer
+  token (`hub.token`), so an unsandboxed process running as your OS user (which can read
+  `hub.token` or run the CLI directly) is the owner as far as the Hub can tell; the agent
+  authority rule binds agents that reach the Hub through `hub-mcp`, which is how in-run and
+  handler agents are connected. Answer owner cards in the Hub UI or with the local
+  `swarm-runner decisions approve|reject`.
 - **Local-CLI overrides never cross HTTP.** `run --allow-override-reason <reason>` (audited in
   `run.db` as `cli_override_reason`) and `run --verify-sandbox <enforced|off>` always run
   in-process. The HTTP API, `hub-mcp` and agents cannot set them.
-- **Budgets fail closed.** A run pauses with a decision card at its cost cap or at a
-  worker's turn cap. An unknown or non-finite spend never counts as under budget.
+- **Budgets fail closed and report coverage honestly.** `max_cost_usd` has no default; when
+  unset, launch output and `run_snapshot` / `status` state plainly that no dollar ceiling is in
+  force. When `max_cost_usd` is set, crossing it always opens an owner cost-cap card before any
+  further turn is dispatched (even while paused on another reason), and a non-finite measured
+  spend under a cap never counts as under budget. Because some subscription/ACP/Codex drivers
+  report tokens without dollar cost (`cost_usd: null`), `run_snapshot` (`unreported_cost_turns`
+  and `budget_notice`) and cost-cap cards state how many turns reported no cost so you know the
+  dollar figure is a floor, not total spend; agent turn-cap autonomy is bounded independently by
+  the `3x` initial-turn-cap ceiling.
 
 ## Architecture
 
