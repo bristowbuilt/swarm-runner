@@ -2,8 +2,8 @@
 //! reassignment, explicit step re-runs, and environment-fault card resolution choices
 //! (re-run, waive via gate override, reassign & re-run, proceed without judge).
 
-use crate::baseline::{BASELINE_FAULT_GATE_ID, BASELINE_RED_GATE_ID, is_baseline_proceed_choice};
-use crate::controls::{Actor, EnvironmentFaultChoice, ModelReassignment, ReducedCouncilRecord};
+use crate::baseline::{BASELINE_FAULT_GATE_ID, BASELINE_RED_GATE_ID};
+use crate::controls::{Actor, DecisionChoice, ModelReassignment, ReducedCouncilRecord};
 use crate::council::CouncilRound;
 use crate::error::CoreError;
 use crate::gates::{DecisionCard, DecisionKind, DecisionStatus};
@@ -62,6 +62,14 @@ pub(crate) fn resolve_environment_fault(
     reassignment: Option<ModelReassignment>,
     drop_judge: Option<MemberName>,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
+    let parsed = match DecisionChoice::parse_opt(choice)? {
+        None | Some(DecisionChoice::Approve | DecisionChoice::Rerun) if reassignment.is_some() => {
+            DecisionChoice::Reassign
+        }
+        None if drop_judge.is_some() => DecisionChoice::ProceedWithoutJudge,
+        None | Some(DecisionChoice::Approve) => DecisionChoice::Rerun,
+        Some(c) => c,
+    };
     let is_baseline_red = gate_id == Some(BASELINE_RED_GATE_ID);
     let is_baseline_card = is_baseline_red
         || gate_id == Some(BASELINE_FAULT_GATE_ID)
@@ -73,15 +81,13 @@ pub(crate) fn resolve_environment_fault(
             snapshot,
             is_baseline_red,
             reruns,
-            choice,
-            reassignment.is_some(),
-            drop_judge.is_some(),
+            parsed,
+            reassignment.is_some() || drop_judge.is_some(),
         );
     }
-    let kind = EnvironmentFaultChoice::parse(choice, reassignment.is_some(), drop_judge.is_some())?;
-    match kind {
-        EnvironmentFaultChoice::Rerun => prepare_many_reruns(snapshot, reruns, false),
-        EnvironmentFaultChoice::Reassign => {
+    match parsed {
+        DecisionChoice::Rerun => prepare_many_reruns(snapshot, reruns, false),
+        DecisionChoice::Reassign => {
             if !reruns.iter().any(|r| r.step.starts_with("turn-")) {
                 return Err(CoreError::InvalidTransition {
                     from: snapshot.stage().as_str().to_owned(),
@@ -91,10 +97,14 @@ pub(crate) fn resolve_environment_fault(
             }
             reassign_reruns(snapshot, reruns, reassignment, false)
         }
-        EnvironmentFaultChoice::Waive => waive_faulted_checks(snapshot, card_id, reruns, note),
-        EnvironmentFaultChoice::ProceedWithoutJudge => {
+        DecisionChoice::Waive => waive_faulted_checks(snapshot, card_id, reruns, note),
+        DecisionChoice::ProceedWithoutJudge => {
             proceed_without_judge(snapshot, reruns, drop_judge, note)
         }
+        _ => Err(CoreError::InvalidConfig(
+            "invalid environment-fault choice (expected rerun, waive, reassign, or proceed_without_judge)"
+                .to_owned(),
+        )),
     }
 }
 
@@ -102,46 +112,37 @@ fn resolve_baseline_card(
     snapshot: &mut RunSnapshot,
     is_baseline_red: bool,
     reruns: &[StepRerun],
-    choice: Option<&str>,
-    has_reassignment: bool,
-    has_drop_judge: bool,
+    choice: DecisionChoice,
+    has_payload: bool,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
-    let refuse = |reason: String| CoreError::InvalidTransition {
+    let refuse = |reason: &str| CoreError::InvalidTransition {
         from: snapshot.stage().as_str().to_owned(),
         event: "DecisionResolved".to_owned(),
-        reason,
+        reason: reason.to_owned(),
     };
-    if is_baseline_proceed_choice(choice) {
-        if !is_baseline_red {
-            return Err(refuse(
-                "cannot proceed with known failures when the baseline check could not run; \
-                 fix the machine and approve to re-run, or cancel"
-                    .to_owned(),
-            ));
-        }
-        if has_reassignment || has_drop_judge {
-            return Err(refuse(
-                "baseline card does not accept model reassignment or drop_judge".to_owned(),
-            ));
-        }
-        return proceed_past_baseline(snapshot);
-    }
-    let parsed = EnvironmentFaultChoice::parse(choice, has_reassignment, has_drop_judge)?;
-    match parsed {
-        EnvironmentFaultChoice::Rerun => prepare_many_reruns(snapshot, reruns, false),
-        EnvironmentFaultChoice::Waive => Err(refuse(
+    match choice {
+        DecisionChoice::ProceedWithKnownFailures if !is_baseline_red => Err(refuse(
+            "cannot proceed with known failures when the baseline check could not run; \
+             fix the machine and approve to re-run, or cancel",
+        )),
+        DecisionChoice::ProceedWithKnownFailures if has_payload => Err(refuse(
+            "baseline card does not accept model reassignment or drop_judge",
+        )),
+        DecisionChoice::ProceedWithKnownFailures => proceed_past_baseline(snapshot),
+        DecisionChoice::Rerun => prepare_many_reruns(snapshot, reruns, false),
+        DecisionChoice::Waive => Err(refuse(
             "cannot waive a baseline check: 'baseline_red' is not a completion gate; \
-             choose 'Fix & Re-run Baseline', 'Proceed with Known Failures', or cancel"
-                .to_owned(),
+             choose 'Fix & Re-run Baseline', 'Proceed with Known Failures', or cancel",
         )),
-        EnvironmentFaultChoice::Reassign => Err(refuse(
+        DecisionChoice::Reassign => Err(refuse(
             "cannot reassign a model on a baseline check card: no agent turn has run yet; \
-             re-run the baseline or cancel"
-                .to_owned(),
+             re-run the baseline or cancel",
         )),
-        EnvironmentFaultChoice::ProceedWithoutJudge => Err(refuse(
-            "cannot proceed without a judge on a baseline check card: no blind council is running"
-                .to_owned(),
+        DecisionChoice::ProceedWithoutJudge => Err(refuse(
+            "cannot proceed without a judge on a baseline check card: no blind council is running",
+        )),
+        _ => Err(CoreError::InvalidConfig(
+            "invalid baseline resolution choice".to_owned(),
         )),
     }
 }

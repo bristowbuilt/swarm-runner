@@ -26,17 +26,6 @@ pub const BASELINE_RERUN_CHOICE: &str = "Fix & Re-run Baseline";
 /// Owner card option: record the observed base failures as known and start the run.
 pub const BASELINE_PROCEED_CHOICE: &str = "Proceed with Known Failures";
 
-/// Whether `choice` asks to proceed past a red baseline with its failures recorded as known.
-pub fn is_baseline_proceed_choice(choice: Option<&str>) -> bool {
-    let Some(raw) = choice.map(str::trim).filter(|c| !c.is_empty()) else {
-        return false;
-    };
-    let lower = raw.to_ascii_lowercase();
-    lower == BASELINE_PROCEED_CHOICE.to_ascii_lowercase()
-        || lower == "proceed"
-        || lower.starts_with("proceed with")
-}
-
 /// One failing check or jig fed into [`build_failure_signature`].
 #[derive(Debug, Clone, Copy)]
 pub struct CommandFailure<'a> {

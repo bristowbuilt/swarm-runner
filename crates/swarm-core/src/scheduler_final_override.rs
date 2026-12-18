@@ -1,4 +1,4 @@
-use crate::controls::{Actor, ModelReassignment};
+use crate::controls::{Actor, DecisionChoice, ModelReassignment};
 use crate::error::CoreError;
 use crate::gates::{
     DecisionKind, DecisionStatus, ProofKind, evaluate_completion_gate, gate_for,
@@ -212,7 +212,7 @@ pub(crate) fn handle_decision_resolved(
         ),
         DecisionKind::CouncilEscalation => resolve_council_escalation(
             snapshot,
-            council_choice.unwrap_or(CouncilEscalationChoice::Waive),
+            council_choice.unwrap_or(DecisionChoice::Waive),
             &reruns,
             note,
             reassignment,
@@ -223,20 +223,23 @@ pub(crate) fn handle_decision_resolved(
 
 fn resolve_council_escalation(
     snapshot: &mut RunSnapshot,
-    choice: CouncilEscalationChoice,
+    choice: DecisionChoice,
     reruns: &[crate::scheduler_messages::StepRerun],
     note: Option<&str>,
     reassignment: Option<ModelReassignment>,
     drop_judge: Option<MemberName>,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     match choice {
-        CouncilEscalationChoice::Waive => try_complete_run(snapshot),
-        CouncilEscalationChoice::FixRound => grant_council_fix_round(snapshot),
-        CouncilEscalationChoice::Rerun => rerun_escalated_council(snapshot, reruns),
-        CouncilEscalationChoice::Reassign => reassign_reruns(snapshot, reruns, reassignment, true),
-        CouncilEscalationChoice::ProceedWithoutJudge => {
+        DecisionChoice::Waive => try_complete_run(snapshot),
+        DecisionChoice::GrantFixRound => grant_council_fix_round(snapshot),
+        DecisionChoice::Rerun => rerun_escalated_council(snapshot, reruns),
+        DecisionChoice::Reassign => reassign_reruns(snapshot, reruns, reassignment, true),
+        DecisionChoice::ProceedWithoutJudge => {
             proceed_without_judge(snapshot, reruns, drop_judge, note)
         }
+        _ => Err(CoreError::InvalidConfig(
+            "invalid council-escalation resolution choice".to_owned(),
+        )),
     }
 }
 
@@ -248,8 +251,8 @@ fn validate_card_approval(
     raised: Result<(), CoreError>,
     has_reassignment: bool,
     has_drop_judge: bool,
-) -> Result<Option<CouncilEscalationChoice>, CoreError> {
-    if is_cancel_choice(choice) {
+) -> Result<Option<DecisionChoice>, CoreError> {
+    if DecisionChoice::is_cancel(choice) {
         return Err(CoreError::InvalidConfig(
             "choice 'Cancel Run' cannot be approved; reject the decision card to cancel the run"
                 .to_owned(),
@@ -259,7 +262,7 @@ fn validate_card_approval(
         .options
         .iter()
         .map(String::as_str)
-        .filter(|opt| !is_cancel_choice(Some(opt)))
+        .filter(|opt| !DecisionChoice::is_cancel(Some(opt)))
         .collect();
     if choice.is_none_or(|s| s.trim().is_empty()) && approve_choices.len() > 1 {
         let listed = approve_choices
@@ -292,13 +295,13 @@ fn validate_card_approval(
         }
         DecisionKind::GateOverride | DecisionKind::EnvironmentFault => Ok(None),
         DecisionKind::CouncilEscalation => {
-            let parsed = parse_council_escalation_choice(
+            let parsed = validate_council_escalation_choice(
                 choice,
                 !card.reruns.is_empty(),
                 has_reassignment,
                 has_drop_judge,
             )?;
-            if parsed != CouncilEscalationChoice::Waive {
+            if parsed != DecisionChoice::Waive {
                 // Only waiving leaves `blind_council_passed` on the approved card.
                 card.gate_id = None;
             }
@@ -307,66 +310,30 @@ fn validate_card_approval(
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CouncilEscalationChoice {
-    Waive,
-    FixRound,
-    Rerun,
-    Reassign,
-    ProceedWithoutJudge,
-}
-
-fn is_cancel_choice(choice: Option<&str>) -> bool {
-    choice.map(str::trim).is_some_and(|raw| {
-        matches!(
-            raw.to_ascii_lowercase().as_str(),
-            "cancel" | "cancel run" | "cancel_run"
-        )
-    })
-}
-
-fn parse_council_escalation_choice(
+fn validate_council_escalation_choice(
     choice: Option<&str>,
     has_reruns: bool,
     has_reassignment: bool,
     has_drop_judge: bool,
-) -> Result<CouncilEscalationChoice, CoreError> {
-    let parsed = match choice.map(str::trim).filter(|s| !s.is_empty()) {
-        None if has_reassignment => CouncilEscalationChoice::Reassign,
-        None if has_drop_judge => CouncilEscalationChoice::ProceedWithoutJudge,
-        None => CouncilEscalationChoice::Waive,
-        Some(raw) => match raw.to_ascii_lowercase().as_str() {
-            "waive" | "waive blind council" | "waive_council" | "approve" | "approve & resume" => {
-                CouncilEscalationChoice::Waive
-            }
-            "fix"
-            | "fix_round"
-            | "fix round"
-            | "one_more_fix_round"
-            | "another_fix_round"
-            | "grant fix round"
-            | "grant one more fix round" => CouncilEscalationChoice::FixRound,
-            "rerun"
-            | "re-run"
-            | "re-run judge"
-            | "re-run judges"
-            | "re-run incomplete judge"
-            | "rejudge"
-            | "re-judge" => CouncilEscalationChoice::Rerun,
-            "reassign" | "reassign_and_rerun" | "reassign & re-run" | "reassign and rerun" => {
-                CouncilEscalationChoice::Reassign
-            }
-            "proceed_without_judge" | "proceed without judge" | "drop_judge" | "drop judge" => {
-                CouncilEscalationChoice::ProceedWithoutJudge
-            }
-            other => {
-                return Err(CoreError::InvalidConfig(format!(
-                    "unknown council-escalation resolution choice '{other}'"
-                )));
-            }
-        },
+) -> Result<DecisionChoice, CoreError> {
+    let parsed = match DecisionChoice::parse_opt(choice)? {
+        None if has_reassignment => DecisionChoice::Reassign,
+        None if has_drop_judge => DecisionChoice::ProceedWithoutJudge,
+        None | Some(DecisionChoice::Approve) => DecisionChoice::Waive,
+        Some(
+            c @ (DecisionChoice::Waive
+            | DecisionChoice::GrantFixRound
+            | DecisionChoice::Rerun
+            | DecisionChoice::Reassign
+            | DecisionChoice::ProceedWithoutJudge),
+        ) => c,
+        Some(_) => {
+            return Err(CoreError::InvalidConfig(
+                "invalid council-escalation resolution choice".to_owned(),
+            ));
+        }
     };
-    if parsed == CouncilEscalationChoice::FixRound {
+    if parsed == DecisionChoice::GrantFixRound {
         if has_reruns {
             return Err(CoreError::InvalidConfig(
                 "granting another fix round applies only to surviving findings, not an \
@@ -384,7 +351,7 @@ fn parse_council_escalation_choice(
     }
     if matches!(
         parsed,
-        CouncilEscalationChoice::Reassign | CouncilEscalationChoice::ProceedWithoutJudge
+        DecisionChoice::Reassign | DecisionChoice::ProceedWithoutJudge
     ) && !has_reruns
     {
         return Err(CoreError::InvalidConfig(
@@ -394,10 +361,7 @@ fn parse_council_escalation_choice(
                 .to_owned(),
         ));
     }
-    if parsed == CouncilEscalationChoice::Rerun
-        && !has_reruns
-        && (has_reassignment || has_drop_judge)
-    {
+    if parsed == DecisionChoice::Rerun && !has_reruns && (has_reassignment || has_drop_judge) {
         return Err(CoreError::InvalidConfig(
             "re-running all judges on a surviving-findings card does not accept reassignment or \
              drop_judge; reassign role:verifier first if you want a different model"

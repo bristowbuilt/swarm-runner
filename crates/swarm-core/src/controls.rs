@@ -157,16 +157,20 @@ pub struct RunControlsView {
     pub reduced_councils: Vec<ReducedCouncilRecord>,
 }
 
-/// Canonical approval choices for a `DecisionKind::EnvironmentFault` card.
+/// Canonical resolution choice parsed once from any decision card's `choice` string.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EnvironmentFaultChoice {
+pub enum DecisionChoice {
+    Approve,
     Rerun,
     Waive,
     Reassign,
     ProceedWithoutJudge,
+    ProceedWithKnownFailures,
+    GrantFixRound,
+    Cancel,
 }
 
-impl EnvironmentFaultChoice {
+impl DecisionChoice {
     pub const OPTION_RERUN: &'static str = "Approve & Re-run";
     pub const OPTION_RESUME: &'static str = "Approve & Resume";
     pub const OPTION_CANCEL: &'static str = "Cancel Run";
@@ -174,50 +178,57 @@ impl EnvironmentFaultChoice {
     pub const OPTION_REASSIGN: &'static str = "Reassign & Re-run";
     pub const OPTION_PROCEED_WITHOUT_JUDGE: &'static str = "Proceed Without Judge";
 
-    /// Parses the owner's `choice` on an environment-fault card. `None` defaults to `Rerun`
-    /// unless a reassignment payload or `drop_judge` was supplied.
-    pub fn parse(
-        choice: Option<&str>,
-        has_reassignment: bool,
-        has_drop_judge: bool,
-    ) -> Result<Self, CoreError> {
-        let Some(raw) = choice.map(str::trim).filter(|s| !s.is_empty()) else {
-            if has_reassignment {
-                return Ok(Self::Reassign);
-            }
-            if has_drop_judge {
-                return Ok(Self::ProceedWithoutJudge);
-            }
-            return Ok(Self::Rerun);
-        };
-        let norm = raw.to_ascii_lowercase();
+    pub fn parse(raw: &str) -> Option<Self> {
+        let norm = raw.trim().to_ascii_lowercase();
         match norm.as_str() {
+            "cancel" | "cancel run" | "cancel_run" => Some(Self::Cancel),
+            "approve" | "approve & resume" | "resume" => Some(Self::Approve),
             "rerun"
             | "re-run"
-            | "approve"
             | "approve & re-run"
-            | "approve & resume"
-            | "resume"
-            | "fix & re-run baseline" => {
-                if has_reassignment {
-                    Ok(Self::Reassign)
-                } else {
-                    Ok(Self::Rerun)
-                }
-            }
-            "waive" | "waive_check" | "waive check" => Ok(Self::Waive),
+            | "fix & re-run baseline"
+            | "re-run judge"
+            | "re-run judges"
+            | "re-run incomplete judge"
+            | "rejudge"
+            | "re-judge" => Some(Self::Rerun),
+            "waive"
+            | "waive_check"
+            | "waive check"
+            | "waive blind council"
+            | "waive_council"
+            | "waive gate & resume" => Some(Self::Waive),
             "reassign" | "reassign_and_rerun" | "reassign & re-run" | "reassign and rerun" => {
-                Ok(Self::Reassign)
+                Some(Self::Reassign)
             }
             "proceed_without_judge"
             | "proceed without judge"
             | "proceed without this judge"
             | "drop_judge"
-            | "drop judge" => Ok(Self::ProceedWithoutJudge),
-            other => Err(CoreError::InvalidConfig(format!(
-                "unknown environment-fault resolution choice '{other}' \
-                 (expected rerun, waive, reassign, or proceed_without_judge)"
-            ))),
+            | "drop judge" => Some(Self::ProceedWithoutJudge),
+            "proceed" | "proceed with known failures" => Some(Self::ProceedWithKnownFailures),
+            "fix"
+            | "fix_round"
+            | "fix round"
+            | "one_more_fix_round"
+            | "another_fix_round"
+            | "grant fix round"
+            | "grant one more fix round" => Some(Self::GrantFixRound),
+            s if s.starts_with("proceed with") => Some(Self::ProceedWithKnownFailures),
+            _ => None,
         }
+    }
+
+    pub fn parse_opt(choice: Option<&str>) -> Result<Option<Self>, CoreError> {
+        let Some(raw) = choice.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        Self::parse(raw)
+            .map(Some)
+            .ok_or_else(|| CoreError::InvalidConfig(format!("unknown resolution choice '{raw}'")))
+    }
+
+    pub fn is_cancel(choice: Option<&str>) -> bool {
+        choice.and_then(Self::parse) == Some(Self::Cancel)
     }
 }

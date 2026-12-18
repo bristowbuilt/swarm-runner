@@ -5,7 +5,7 @@
 use std::fmt::Write as _;
 
 use crate::baseline::BASELINE_FAULT_GATE_ID;
-use crate::controls::EnvironmentFaultChoice;
+use crate::controls::DecisionChoice;
 use crate::error::CoreError;
 use crate::gates::{
     DecisionCard, DecisionKind, DecisionStatus, ProofKind, RUN_HALTED_GATE_ID, gate_for,
@@ -273,9 +273,9 @@ pub(crate) fn environment_fault_options(
     reruns: &[StepRerun],
 ) -> Vec<String> {
     let primary = if reruns.is_empty() {
-        EnvironmentFaultChoice::OPTION_RESUME
+        DecisionChoice::OPTION_RESUME
     } else {
-        EnvironmentFaultChoice::OPTION_RERUN
+        DecisionChoice::OPTION_RERUN
     };
     let mut opts = vec![primary.to_owned()];
     let has_waivable_check = reruns
@@ -298,15 +298,15 @@ pub(crate) fn environment_fault_options(
             .as_ref()
             .is_some_and(|c| c.expected_judges.len() > faulted_judges.len());
     if has_waivable_check {
-        opts.push(EnvironmentFaultChoice::OPTION_WAIVE.to_owned());
+        opts.push(DecisionChoice::OPTION_WAIVE.to_owned());
     }
     if has_turn {
-        opts.push(EnvironmentFaultChoice::OPTION_REASSIGN.to_owned());
+        opts.push(DecisionChoice::OPTION_REASSIGN.to_owned());
     }
     if has_droppable_judge {
-        opts.push(EnvironmentFaultChoice::OPTION_PROCEED_WITHOUT_JUDGE.to_owned());
+        opts.push(DecisionChoice::OPTION_PROCEED_WITHOUT_JUDGE.to_owned());
     }
-    opts.push(EnvironmentFaultChoice::OPTION_CANCEL.to_owned());
+    opts.push(DecisionChoice::OPTION_CANCEL.to_owned());
     opts
 }
 

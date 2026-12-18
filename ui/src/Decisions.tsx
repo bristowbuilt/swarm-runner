@@ -33,14 +33,10 @@ export function Decisions(props: { live: LiveBus; onOpenRun: (runId: string) => 
 }
 
 const optNum = (s: string) => (s.trim() === "" ? null : Number(s));
-const isCancelOption = (o: string) => {
-  const norm = o.trim().toLowerCase();
-  return norm === "cancel" || norm === "cancel run" || norm === "cancel_run";
-};
 
 function DecisionCardView(props: { entry: HubDecisionEntry; onDone: () => void; onOpenRun: (runId: string) => void }) {
   const { card, created_at_utc, resolved_at_utc } = props.entry;
-  const approveOptions = card.options.filter((o) => !isCancelOption(o));
+  const approveOptions = card.options.filter((o) => o !== "Cancel Run");
   const [choice, setChoice] = useState(approveOptions[0] ?? "");
   const [note, setNote] = useState("");
   const [cost, setCost] = useState("");
@@ -55,8 +51,8 @@ function DecisionCardView(props: { entry: HubDecisionEntry; onDone: () => void; 
   const pending = card.status === "pending";
   const effectiveChoice = approveOptions.includes(choice) ? choice : (approveOptions[0] ?? "");
   const isBudget = card.kind === "budget_pause";
-  const isReassign = effectiveChoice.trim().toLowerCase().startsWith("reassign");
-  const isDropJudge = effectiveChoice.trim().toLowerCase().startsWith("proceed without");
+  const isReassign = effectiveChoice === "Reassign & Re-run";
+  const isDropJudge = effectiveChoice === "Proceed Without Judge";
   const costN = optNum(cost);
   const turnsN = optNum(turns);
   const invalid =

@@ -1,4 +1,4 @@
-use crate::controls::EnvironmentFaultChoice;
+use crate::controls::DecisionChoice;
 use crate::council::{
     AuditVerdict, CouncilOutcome, CouncilPlan, CouncilRound, CouncilStatus, JudgeFindingInput,
     ReviewCoverage,
@@ -202,7 +202,7 @@ fn open_surviving_findings_card(
         }
         options.push("Re-run Judges".to_owned());
         options.push("Waive Blind Council".to_owned());
-        options.push(EnvironmentFaultChoice::OPTION_CANCEL.to_owned());
+        options.push(DecisionChoice::OPTION_CANCEL.to_owned());
         card.options = options;
     }
     Ok(actions)
@@ -345,13 +345,13 @@ fn open_incomplete_coverage_card(
     let can_drop = !incomplete.is_empty() && expected_count > incomplete.len();
     let mut options = vec![
         "Re-run Judge".to_owned(),
-        EnvironmentFaultChoice::OPTION_REASSIGN.to_owned(),
+        DecisionChoice::OPTION_REASSIGN.to_owned(),
     ];
     if can_drop {
-        options.push(EnvironmentFaultChoice::OPTION_PROCEED_WITHOUT_JUDGE.to_owned());
+        options.push(DecisionChoice::OPTION_PROCEED_WITHOUT_JUDGE.to_owned());
     }
     options.push("Waive Blind Council".to_owned());
-    options.push(EnvironmentFaultChoice::OPTION_CANCEL.to_owned());
+    options.push(DecisionChoice::OPTION_CANCEL.to_owned());
     let actions = open_pause_decision(
         snapshot,
         DecisionKind::CouncilEscalation,
