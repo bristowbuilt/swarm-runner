@@ -6,7 +6,7 @@ use std::path::Path;
 use swarm_core::ids::{DecisionCardId, RepoId, RunId, TicketId};
 use swarm_core::ports::DomainEvent;
 use swarm_core::scheduler::RunState;
-use swarm_engine::{DecisionResolution, LaunchSpec};
+use swarm_engine::LaunchSpec;
 use swarm_git::{ApplyOutcome, GcReport};
 use swarm_github::PullRequestInfo;
 use swarm_store::{HubRepoEntry, PrBabysitterRecord, PrBabysitterState};
@@ -275,19 +275,8 @@ impl AppService {
         card_id: &DecisionCardId,
         req: ResolveDecisionRequest,
     ) -> Result<OkResponse, AppError> {
-        let resolution = DecisionResolution {
-            approved: req.approved,
-            choice: req.choice,
-            note: req.note,
-            new_max_cost_usd: req.new_max_cost_usd,
-            new_max_turns_per_worker: req.new_max_turns_per_worker,
-            reassign: req.reassign,
-            drop_judge: req.drop_judge,
-        };
-        self.engine
-            .resolve_decision(run_id, card_id, resolution)
-            .await?;
-        Ok(OkResponse::OK)
+        self.resolve_decision_as_actor(run_id, card_id, req, "owner")
+            .await
     }
 
     /// Pushes a completed run's branch and opens (or refreshes) its PR through the same

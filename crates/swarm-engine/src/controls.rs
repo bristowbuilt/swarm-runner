@@ -8,15 +8,17 @@ use swarm_core::config::EffectiveConfig;
 use swarm_core::controls::{
     ModelReassignment, ModelReassignmentInput, ModelTarget, RunControlsView,
 };
+use swarm_core::gates::DecisionStatus;
 use swarm_core::ids::{DecisionCardId, MemberName, RunId, TicketId};
 use swarm_core::ports::{DomainEvent, DriverKind};
 use swarm_core::scheduler::{
-    RunSnapshot, SchedulerAction, SchedulerEvent, WorkflowScheduler, require_agent_control_allowed,
+    RunSnapshot, SchedulerAction, SchedulerEvent, WorkflowScheduler,
+    check_decision_resolution_authority, require_agent_control_allowed,
 };
 use swarm_core::types::RoleId;
 
 use crate::error::EngineError;
-use crate::manager::EngineManager;
+use crate::manager::{DecisionResolution, EngineManager};
 use crate::model_controls::{
     effective_member_models, effective_role_models, validate_reassignment,
 };
@@ -156,6 +158,64 @@ impl EngineManager {
             require_agent_control_allowed(&snap, &format!("cancel ticket '{ticket}'"))?;
         }
         self.cancel_ticket(run_id, ticket).await
+    }
+
+    /// Resolves a decision card under an authenticated `actor` (`"owner"` or `"agent"`).
+    /// Authority is enforced by the scheduler (`check_decision_resolution_authority`).
+    pub async fn resolve_decision_as_actor(
+        &self,
+        run_id: &RunId,
+        card_id: &DecisionCardId,
+        resolution: DecisionResolution,
+        actor: &str,
+    ) -> Result<(), EngineError> {
+        let actor = if actor.trim() == "owner" {
+            "owner"
+        } else {
+            "agent"
+        };
+        let status = if resolution.approved {
+            DecisionStatus::Approved
+        } else {
+            DecisionStatus::Rejected
+        };
+        if actor != "owner"
+            && let Some(input) = resolution.reassign.as_ref().filter(|_| resolution.approved)
+        {
+            let snap = self.snapshot(run_id).await?;
+            if let Some(card) = snap.decisions.iter().find(|c| &c.id == card_id) {
+                check_decision_resolution_authority(
+                    &snap,
+                    card,
+                    status,
+                    resolution.choice.as_deref(),
+                    resolution.new_max_cost_usd,
+                    input.override_family_rule,
+                    true,
+                    resolution.drop_judge.as_ref(),
+                    actor,
+                )?;
+            }
+        }
+        let reassignment = match resolution.reassign {
+            Some(input) if resolution.approved => Some(
+                self.prepare_decision_reassignment(run_id, card_id, input)
+                    .await?,
+            ),
+            _ => None,
+        };
+        let event = SchedulerEvent::DecisionResolved {
+            card_id: card_id.clone(),
+            status,
+            choice: resolution.choice,
+            note: resolution.note,
+            new_max_cost_usd: resolution.new_max_cost_usd,
+            new_max_turns_per_worker: resolution.new_max_turns_per_worker,
+            reassignment,
+            drop_judge: resolution.drop_judge,
+            actor: actor.to_owned(),
+        };
+        self.submit(run_id, event).await
     }
 
     /// Reassigns a role or named member to another model for the rest of the run, enforcing

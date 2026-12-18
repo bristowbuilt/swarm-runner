@@ -184,7 +184,7 @@ async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, A
                 approved: a.opt_bool("approved")?.unwrap_or_default(),
                 choice: a.opt_str("choice")?,
                 note: a.opt_str("note")?,
-                new_max_cost_usd: a.opt_f64("new_max_cost_usd")?,
+                new_max_cost_usd: None,
                 new_max_turns_per_worker: a.opt_u32("new_max_turns_per_worker")?,
                 reassign: None,
                 drop_judge: None,

@@ -27,7 +27,9 @@ use crate::scheduler_tickets::{
 };
 use crate::ticket::Ticket;
 
-pub use crate::scheduler_control_rules::require_agent_control_allowed;
+pub use crate::scheduler_control_rules::{
+    check_decision_resolution_authority, is_agent_resolvable_card, require_agent_control_allowed,
+};
 pub use crate::scheduler_messages::{
     DiffReviewFollowup, FinalCheckResult as FinalCheckOutcome, JudgeFollowup, SchedulerAction,
     SchedulerEvent, StepRerun,
@@ -316,6 +318,7 @@ impl WorkflowScheduler {
                 new_max_turns_per_worker,
                 reassignment,
                 drop_judge,
+                actor,
             } => handle_decision_resolved(
                 snapshot,
                 &card_id,
@@ -326,6 +329,7 @@ impl WorkflowScheduler {
                 new_max_turns_per_worker,
                 reassignment,
                 drop_judge,
+                &actor,
             ),
             SchedulerEvent::StepRecorded { step, action } => {
                 snapshot.record_step_rerun(step, action);

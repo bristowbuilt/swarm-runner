@@ -1,11 +1,15 @@
+use std::fmt::Write as _;
+
 use crate::baseline::{BaselineMatch, compare_failure_to_baseline, extract_failure_signature};
 use crate::error::CoreError;
 use crate::gates::{
-    DecisionKind, OverridePolicy, ProofKind, ProofRecord, evaluate_completion_gate, gate_for,
-    has_approved_gate_override, latest_proof_passed, latest_proof_satisfied,
+    BUDGET_COST_CAP_GATE_ID, BUDGET_TURN_CAP_GATE_ID, DecisionKind, DecisionStatus, OverridePolicy,
+    ProofKind, ProofRecord, evaluate_completion_gate, gate_for, has_approved_gate_override,
+    latest_proof_passed, latest_proof_satisfied,
 };
 use crate::ids::MemberName;
 use crate::ports::{CheckStatus, Fault, RunRootState, check_failure_detail};
+use crate::scheduler_control_rules::is_cost_cap_tripped;
 use crate::scheduler_council::start_blind_council;
 use crate::scheduler_messages::{FinalCheckResult, SchedulerAction};
 use crate::scheduler_pause::{
@@ -332,6 +336,25 @@ pub(crate) fn handle_turn_usage(
     member_turns: u32,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     snapshot.usage.accumulate(usage);
+    if is_cost_cap_tripped(snapshot) {
+        let spent = snapshot.usage.cost_usd.unwrap_or(0.0);
+        let limit = snapshot.budget.max_cost_usd.unwrap_or(0.0);
+        for card in &mut snapshot.decisions {
+            if card.status == DecisionStatus::Pending
+                && card.kind == DecisionKind::BudgetPause
+                && card.gate_id.as_deref() != Some(BUDGET_COST_CAP_GATE_ID)
+            {
+                // If a turn-cap budget card is already pending and in-flight usage trips the
+                // total cost ceiling too, the cost-cap rule wins (owner-only).
+                card.gate_id = Some(BUDGET_COST_CAP_GATE_ID.to_owned());
+                let _ = write!(
+                    card.body,
+                    "\n\nAlso reached run cost ceiling (${spent:.2} / ${limit:.2}): \
+                     raising max_cost_usd is owner-only."
+                );
+            }
+        }
+    }
     if snapshot.state == RunState::Paused {
         return Ok(Vec::new());
     }
@@ -346,7 +369,7 @@ pub(crate) fn handle_turn_usage(
             snapshot,
             DecisionKind::BudgetPause,
             PauseReason::BudgetExceeded,
-            None,
+            Some(BUDGET_TURN_CAP_GATE_ID.to_owned()),
             format!("Worker '@{member}' reached turn limit ({turns}/{limit})"),
             "Raise turn limit or approve resuming this worker.",
         ),
@@ -357,7 +380,7 @@ pub(crate) fn handle_turn_usage(
             snapshot,
             DecisionKind::BudgetPause,
             PauseReason::BudgetExceeded,
-            None,
+            Some(BUDGET_COST_CAP_GATE_ID.to_owned()),
             format!("Run spend reached budget cap (${spent_usd:.2} / ${limit_usd:.2})"),
             "Raise --max-cost-usd cap to continue or cancel run.",
         ),

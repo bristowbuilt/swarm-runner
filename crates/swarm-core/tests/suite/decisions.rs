@@ -166,6 +166,7 @@ fn populated_snapshot_and_events_round_trip_through_json() -> R {
             new_max_turns_per_worker: Some(50),
             reassignment: None,
             drop_judge: None,
+            actor: "owner".to_owned(),
         },
         SchedulerEvent::FinalChecksCompleted {
             results: vec![swarm_core::scheduler::FinalCheckOutcome {
@@ -276,6 +277,7 @@ fn resolve_choice(
             new_max_turns_per_worker: None,
             reassignment: None,
             drop_judge: None,
+            actor: "owner".to_owned(),
         },
     )?)
 }

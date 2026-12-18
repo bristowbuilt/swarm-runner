@@ -9,13 +9,14 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use swarm_app::{
-    HubHttpClient, HubMcpTarget, bind_loopback, handle_hub_mcp_message, serve_loopback,
+    HubHttpClient, HubMcpTarget, ResolveDecisionRequest, bind_loopback, handle_hub_mcp_message,
+    serve_loopback,
 };
-use swarm_core::gates::DecisionKind;
+use swarm_core::gates::{BUDGET_COST_CAP_GATE_ID, BUDGET_TURN_CAP_GATE_ID, DecisionKind};
 use swarm_core::ids::RunId;
 use swarm_core::scheduler::{PauseReason, RunState};
 
-use crate::common::{Hub, Res};
+use crate::common::{Hub, Res, git, write};
 
 async fn mcp_call(t: &HubMcpTarget, name: &str, args: Value) -> Result<Value, String> {
     let msg = json!({
@@ -252,47 +253,37 @@ async fn assert_http_resolve_and_snapshot(
         snap_resp["snapshot"]
     );
 
-    let halt_card = swarm_core::gates::DecisionCard {
-        id: swarm_core::ids::DecisionCardId::parse("dc-halt-test")?,
-        run_id: run_id.clone(),
-        kind: DecisionKind::EnvironmentFault,
-        gate_id: None,
-        code_tree_oid: None,
-        title: "Run halted".to_owned(),
-        body: "halt detail".to_owned(),
-        options: vec!["Approve & Resume".to_owned(), "Cancel Run".to_owned()],
-        status: swarm_core::gates::DecisionStatus::Pending,
-        resolution_choice: None,
-        resolution_note: None,
-        reruns: Vec::new(),
-    };
-    h.service
-        .engine()
-        .hub()
-        .upsert_decision_card(&halt_card, "2026-12-17T00:00:00Z")
-        .await?;
-    let agent_resolve = http
-        .post(format!(
-            "{url}/api/runs/{run_id}/decisions/dc-halt-test/resolve"
-        ))
-        .bearer_auth(token)
-        .header("x-swarm-actor", "agent")
-        .json(&json!({ "approved": true, "choice": "Approve & Resume" }))
-        .send()
-        .await?;
-    assert_eq!(agent_resolve.status(), reqwest::StatusCode::CONFLICT);
-    let agent_err = agent_resolve.text().await?;
-    assert!(agent_err.contains("owner gate decision"), "{agent_err}");
-
-    let budget_id = h
+    let budget_card = h
         .service
         .run_snapshot(run_id)
         .await?
         .snapshot
         .pending_card()
         .ok_or("no pending budget card")?
-        .id
         .clone();
+    assert_eq!(
+        budget_card.gate_id.as_deref(),
+        Some(BUDGET_COST_CAP_GATE_ID)
+    );
+    let budget_id = budget_card.id;
+    // Direct HTTP with X-Swarm-Actor: agent cannot approve OR reject a cost-cap budget card.
+    for payload in [
+        json!({ "approved": true, "new_max_cost_usd": 100.0 }),
+        json!({ "approved": false }),
+    ] {
+        let resp = http
+            .post(format!(
+                "{url}/api/runs/{run_id}/decisions/{budget_id}/resolve"
+            ))
+            .bearer_auth(token)
+            .header("x-swarm-actor", "agent")
+            .json(&payload)
+            .send()
+            .await?;
+        assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+        let err = resp.text().await?;
+        assert!(err.contains("owner-only"), "{err}");
+    }
     // Exact UI `Decisions.tsx` JSON payload deserializes cleanly and runs through
     // `prepare_decision_reassignment` (here refusing because BudgetPause has no turn to infer).
     let ui_reassign = http
@@ -330,5 +321,177 @@ async fn assert_http_resolve_and_snapshot(
     assert_eq!(cancel_approve.status(), reqwest::StatusCode::BAD_REQUEST);
     let cancel_err = cancel_approve.text().await?;
     assert!(cancel_err.contains("Cancel Run"), "{cancel_err}");
+    Ok(())
+}
+
+async fn launch_paused_card(
+    h: &Hub,
+    mcp: &HubMcpTarget,
+    args: Value,
+) -> Res<(String, RunId, swarm_core::gates::DecisionCard)> {
+    let run = mcp_call(mcp, "launch_run", args).await?["run_id"]
+        .as_str()
+        .ok_or("no run_id")?
+        .to_owned();
+    h.wait_state(&run, |s| s == RunState::Paused).await?;
+    let run_id = RunId::parse(&run)?;
+    let card = h
+        .service
+        .run_snapshot(&run_id)
+        .await?
+        .snapshot
+        .pending_card()
+        .ok_or("no pending card")?
+        .clone();
+    Ok((run, run_id, card))
+}
+
+/// Real-path `hub-mcp` over loopback HTTP + direct HTTP `X-Swarm-Actor: agent` drill:
+/// - Agent reject (and approve) of an environment-fault card is refused; owner can resolve it.
+/// - Agent approve/reject of a cost-cap budget card and raising `new_max_cost_usd` are refused;
+///   owner can approve and finish the run.
+/// - Agent approve (raising `new_max_turns_per_worker` only) of a per-worker turn-cap budget card
+///   succeeds and advances the run, while raising `new_max_cost_usd` on it is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_over_http_enforces_card_reject_and_cost_vs_turn_budget_authority() -> Res<()> {
+    let h = Hub::new().await?;
+    let listener = bind_loopback(0).await?;
+    let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+    let server = tokio::spawn(serve_loopback(Arc::clone(&h.service), listener));
+    let token = h.service.hub_token().to_owned();
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let http_mcp = HubMcpTarget::Http(HubHttpClient::new(&url)?.with_token(Some(token.clone())));
+
+    // 1. Environment-fault card: agent reject and approve over hub-mcp HTTP are refused; owner works.
+    write(
+        &h.repo,
+        ".swarm/jigs/sh/check",
+        "#!/bin/sh\necho 'missing-tool: not found'\nexit 2\n",
+    )?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let p = h.repo.join(".swarm/jigs/sh/check");
+        let mut perms = std::fs::metadata(&p)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&p, perms)?;
+    }
+    git(&h.repo, &["add", "."])?;
+    git(&h.repo, &["commit", "-m", "missing tool jig"])?;
+    let repo_id = h.register().await?;
+    let (env_run, env_run_id, env_card) = launch_paused_card(
+        &h,
+        &http_mcp,
+        json!({ "repo_id": repo_id, "goal": "env-fault", "rigour": "fast" }),
+    )
+    .await?;
+    assert_eq!(env_card.kind, DecisionKind::EnvironmentFault);
+    for approved in [false, true] {
+        let err = mcp_call(
+            &http_mcp,
+            "resolve_decision",
+            json!({ "run_id": env_run, "card_id": env_card.id, "approved": approved }),
+        )
+        .await
+        .err()
+        .ok_or_else(|| format!("expected refusal for env-fault approved={approved}"))?;
+        assert!(err.contains("owner"), "{err}");
+    }
+    h.service
+        .resolve_decision(&env_run_id, &env_card.id, ResolveDecisionRequest::default())
+        .await?;
+    assert_eq!(
+        h.wait_state(&env_run, RunState::is_terminal).await?,
+        RunState::Cancelled
+    );
+    assert_cost_and_turn_budget_authority(&h, &http, &http_mcp, &url, &token, &repo_id).await?;
+    server.abort();
+    h.shutdown().await;
+    Ok(())
+}
+
+async fn assert_cost_and_turn_budget_authority(
+    h: &Hub,
+    http: &reqwest::Client,
+    mcp: &HubMcpTarget,
+    url: &str,
+    token: &str,
+    repo_id: &str,
+) -> Res<()> {
+    write(&h.repo, ".swarm/jigs/sh/check", "#!/bin/sh\nexit 0\n")?;
+    write(
+        &h.repo,
+        ".swarm.toml",
+        "[project]\njigs = [\"sh\"]\n\n[budget]\nmax_turns_per_worker = 1\nmax_cost_usd = 50.0\n",
+    )?;
+    git(&h.repo, &["add", "."])?;
+    git(&h.repo, &["commit", "-m", "turn cap 1"])?;
+    // Cost-cap card (`max_cost_usd: 0.5` trips on turn 1): cost cap wins; agent refused, owner completes.
+    let (cost_run, cost_id, cost_card) = launch_paused_card(
+        h,
+        mcp,
+        json!({ "repo_id": repo_id, "goal": "cost-cap", "rigour": "fast", "max_cost_usd": 0.5 }),
+    )
+    .await?;
+    assert_eq!(cost_card.kind, DecisionKind::BudgetPause);
+    assert_eq!(cost_card.gate_id.as_deref(), Some(BUDGET_COST_CAP_GATE_ID));
+    for payload in [
+        json!({ "run_id": cost_run, "card_id": cost_card.id, "approved": true, "new_max_turns_per_worker": 20 }),
+        json!({ "run_id": cost_run, "card_id": cost_card.id, "approved": false }),
+        json!({ "run_id": cost_run, "card_id": cost_card.id, "approved": true, "new_max_cost_usd": 100.0 }),
+    ] {
+        assert!(mcp_call(mcp, "resolve_decision", payload).await.is_err());
+    }
+    h.service
+        .resolve_decision(
+            &cost_id,
+            &cost_card.id,
+            ResolveDecisionRequest {
+                approved: true,
+                new_max_cost_usd: Some(50.0),
+                new_max_turns_per_worker: Some(20),
+                ..ResolveDecisionRequest::default()
+            },
+        )
+        .await?;
+    assert_eq!(
+        h.wait_state(&cost_run, RunState::is_terminal).await?,
+        RunState::Completed
+    );
+    // Turn-cap card (`max_cost_usd = 50.0` not tripped): agent refused on `new_max_cost_usd`,
+    // accepted on `new_max_turns_per_worker` over hub-mcp HTTP and run completes.
+    let (turn_run, turn_id, turn_card) = launch_paused_card(
+        h,
+        mcp,
+        json!({ "repo_id": repo_id, "goal": "turn-cap", "rigour": "fast" }),
+    )
+    .await?;
+    assert_eq!(turn_card.kind, DecisionKind::BudgetPause);
+    assert_eq!(turn_card.gate_id.as_deref(), Some(BUDGET_TURN_CAP_GATE_ID));
+    let bad_cost = http
+        .post(format!(
+            "{url}/api/runs/{turn_id}/decisions/{}/resolve",
+            turn_card.id
+        ))
+        .bearer_auth(token)
+        .header("x-swarm-actor", "agent")
+        .json(
+            &json!({ "approved": true, "new_max_turns_per_worker": 20, "new_max_cost_usd": 100.0 }),
+        )
+        .send()
+        .await?;
+    assert_eq!(bad_cost.status(), reqwest::StatusCode::CONFLICT);
+    assert!(bad_cost.text().await?.contains("max_cost_usd"));
+    let ok = mcp_call(
+        mcp,
+        "resolve_decision",
+        json!({ "run_id": turn_run, "card_id": turn_card.id, "approved": true, "new_max_turns_per_worker": 20 }),
+    )
+    .await?;
+    assert_eq!(ok["ok"], true);
+    assert_eq!(
+        h.wait_state(&turn_run, RunState::is_terminal).await?,
+        RunState::Completed
+    );
     Ok(())
 }

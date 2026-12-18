@@ -1,9 +1,10 @@
 //! Pure scheduler control rules: agent authority checks, runtime model reassignment
 //! application (including blind-council judge slots), and moot card re-run pruning.
 
-use crate::controls::{ModelReassignment, ModelTarget};
+use crate::baseline::is_baseline_proceed_choice;
+use crate::controls::{EnvironmentFaultChoice, ModelReassignment, ModelTarget};
 use crate::error::CoreError;
-use crate::gates::{DecisionKind, DecisionStatus};
+use crate::gates::{BUDGET_TURN_CAP_GATE_ID, DecisionCard, DecisionKind, DecisionStatus};
 use crate::ids::{MemberName, TicketId};
 use crate::scheduler_messages::SchedulerAction;
 use crate::scheduler_pause::environment_fault_options;
@@ -42,6 +43,119 @@ pub fn require_agent_control_allowed(
                 snapshot.run_id
             ),
         });
+    }
+    Ok(())
+}
+
+/// Whether the run's total cost ceiling (`max_cost_usd`) has been reached or exceeded.
+pub(crate) fn is_cost_cap_tripped(snapshot: &RunSnapshot) -> bool {
+    let spent = snapshot.usage.cost_usd.unwrap_or(0.0);
+    snapshot
+        .budget
+        .max_cost_usd
+        .is_some_and(|cap| !spent.is_finite() || spent >= cap)
+}
+
+/// Only a per-worker turn-cap `BudgetPause` card (when the run's cost ceiling has not also
+/// tripped and no explicit owner pause is active) may be resolved by an agent. Every other
+/// pending card — cost-cap budget, legacy untagged budget, gate override, council escalation,
+/// or environment fault (including halt and `baseline_red`) — is owner-only in both directions.
+pub fn is_agent_resolvable_card(snapshot: &RunSnapshot, card: &DecisionCard) -> bool {
+    card.kind == DecisionKind::BudgetPause
+        && card.gate_id.as_deref() == Some(BUDGET_TURN_CAP_GATE_ID)
+        && !is_cost_cap_tripped(snapshot)
+        && snapshot.pause_reason != Some(PauseReason::OwnerRequested)
+}
+
+/// Scheduler-owned authority gate for resolving a decision card.
+///
+/// Owners (`actor == "owner"`) may resolve any card. Non-owners (`"agent"`) may never raise
+/// `max_cost_usd`, waive a check, override a cross-family rule, proceed past a red baseline,
+/// drop a blind judge, or approve/reject any card other than a pure per-worker turn-cap
+/// `BudgetPause` (with no cost ceiling trip and no explicit owner pause).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single scheduler authority gate inspects the full resolution payload"
+)]
+pub fn check_decision_resolution_authority(
+    snapshot: &RunSnapshot,
+    card: &DecisionCard,
+    status: DecisionStatus,
+    choice: Option<&str>,
+    new_max_cost_usd: Option<f64>,
+    reassignment_override: bool,
+    has_reassignment: bool,
+    drop_judge: Option<&MemberName>,
+    actor: &str,
+) -> Result<(), CoreError> {
+    if actor == "owner" {
+        return Ok(());
+    }
+    let refuse = |reason: String| CoreError::InvalidTransition {
+        from: snapshot.state.as_str().to_owned(),
+        event: "DecisionResolved".to_owned(),
+        reason,
+    };
+    if new_max_cost_usd.is_some() {
+        return Err(refuse(
+            "raising max_cost_usd is owner-only; the owner must approve it in the Hub UI or \
+             local CLI, never through MCP"
+                .to_owned(),
+        ));
+    }
+    if reassignment_override {
+        return Err(refuse(
+            "overriding cross-family model rules is owner-only; the owner must approve it in the \
+             Hub UI or local CLI, never through MCP"
+                .to_owned(),
+        ));
+    }
+    if is_baseline_proceed_choice(choice) {
+        return Err(refuse(
+            "proceeding past a red baseline is owner-only; the owner must approve it in the Hub \
+             UI or local CLI, never through MCP"
+                .to_owned(),
+        ));
+    }
+    if drop_judge.is_some()
+        || matches!(
+            EnvironmentFaultChoice::parse(choice, has_reassignment, drop_judge.is_some()),
+            Ok(EnvironmentFaultChoice::Waive | EnvironmentFaultChoice::ProceedWithoutJudge)
+        )
+    {
+        return Err(refuse(
+            "waiving a check or proceeding without a blind judge is owner-only; the owner must \
+             approve it in the Hub UI or local CLI, never through MCP"
+                .to_owned(),
+        ));
+    }
+    if !is_agent_resolvable_card(snapshot, card) {
+        let verb = if status == DecisionStatus::Approved {
+            "approve"
+        } else {
+            "reject"
+        };
+        let detail = if snapshot.pause_reason == Some(PauseReason::OwnerRequested) {
+            format!(
+                "run '{}' is paused by the owner: an agent cannot {verb} decision card '{}'; \
+                 wait for the owner in the Hub UI or local CLI",
+                snapshot.run_id, card.id
+            )
+        } else if card.kind == DecisionKind::BudgetPause {
+            format!(
+                "decision card '{}' is a cost-cap budget pause (owner-only): an agent cannot \
+                 {verb} it or raise max_cost_usd; the owner must answer it in the Hub UI or \
+                 local CLI, never through MCP",
+                card.id
+            )
+        } else {
+            format!(
+                "decision card '{}' ({:?}) is an owner gate decision: an agent cannot {verb} it; \
+                 the owner must answer it in the Hub UI or local CLI, never through MCP",
+                card.id, card.kind
+            )
+        };
+        return Err(refuse(detail));
     }
     Ok(())
 }

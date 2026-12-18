@@ -1,12 +1,13 @@
 use crate::controls::ModelReassignment;
 use crate::error::CoreError;
 use crate::gates::{
-    DecisionKind, DecisionStatus, ProofKind, evaluate_completion_gate, gate_for,
-    has_approved_gate_override, latest_proof_satisfied,
+    BUDGET_COST_CAP_GATE_ID, DecisionKind, DecisionStatus, ProofKind, evaluate_completion_gate,
+    gate_for, has_approved_gate_override, latest_proof_satisfied,
 };
 use crate::ids::{DecisionCardId, MemberName};
 use crate::ports::validate_cost_cap;
 use crate::scheduler::require_paused;
+use crate::scheduler_control_rules::{check_decision_resolution_authority, is_cost_cap_tripped};
 use crate::scheduler_controls::{
     prepare_many_reruns, proceed_without_judge, reassign_reruns, resolve_environment_fault,
 };
@@ -77,6 +78,7 @@ pub(crate) fn handle_decision_resolved(
     new_max_turns_per_worker: Option<u32>,
     reassignment: Option<ModelReassignment>,
     drop_judge: Option<MemberName>,
+    actor: &str,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     require_paused(snapshot, "DecisionResolved")?;
     if snapshot.paused_from.is_none() {
@@ -84,12 +86,31 @@ pub(crate) fn handle_decision_resolved(
             "paused run has no paused_from state".to_owned(),
         ));
     }
-    let raised = check_budget_raise(snapshot, new_max_cost_usd, new_max_turns_per_worker);
-    let card = snapshot
+    let idx = snapshot
         .decisions
-        .iter_mut()
-        .find(|c| &c.id == card_id)
+        .iter()
+        .position(|c| &c.id == card_id)
         .ok_or_else(|| CoreError::InvalidConfig(format!("unknown decision card '{card_id}'")))?;
+    check_decision_resolution_authority(
+        snapshot,
+        &snapshot.decisions[idx],
+        status,
+        choice,
+        new_max_cost_usd,
+        reassignment
+            .as_ref()
+            .is_some_and(|r| r.family_rule_override.is_some()),
+        reassignment.is_some(),
+        drop_judge.as_ref(),
+        actor,
+    )?;
+    let raised = check_budget_raise(
+        snapshot,
+        snapshot.decisions[idx].gate_id.as_deref(),
+        new_max_cost_usd,
+        new_max_turns_per_worker,
+    );
+    let card = &mut snapshot.decisions[idx];
     if card.run_id != snapshot.run_id {
         return Err(CoreError::CorruptState(format!(
             "decision card '{card_id}' belongs to run '{}'",
@@ -351,14 +372,13 @@ pub(crate) fn council_or_complete(
 /// a turn cap above the current one. An empty approval would only re-trip it at once.
 fn check_budget_raise(
     snapshot: &RunSnapshot,
+    card_gate_id: Option<&str>,
     new_max_cost_usd: Option<f64>,
     new_max_turns_per_worker: Option<u32>,
 ) -> Result<(), CoreError> {
     let spent = snapshot.usage.cost_usd.unwrap_or(0.0);
-    let cost_tripped = snapshot
-        .budget
-        .max_cost_usd
-        .is_some_and(|cap| !spent.is_finite() || spent >= cap);
+    let cost_tripped =
+        card_gate_id == Some(BUDGET_COST_CAP_GATE_ID) || is_cost_cap_tripped(snapshot);
     let (raised, need) = if cost_tripped {
         (
             new_max_cost_usd.is_some_and(|cap| cap > spent),

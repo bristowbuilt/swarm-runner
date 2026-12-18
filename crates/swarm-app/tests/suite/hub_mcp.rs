@@ -90,7 +90,11 @@ fn tool_schemas_are_flat_and_never_expose_overrides() -> Res<()> {
         }
     }
     let text = serde_json::to_string(&tools)?;
-    assert!(!text.contains("waive_gate") && !text.contains("cli_override_reason"));
+    assert!(
+        !text.contains("waive_gate")
+            && !text.contains("cli_override_reason")
+            && !text.contains("new_max_cost_usd")
+    );
     Ok(())
 }
 
@@ -235,64 +239,65 @@ async fn stdio_server_talks_to_a_live_loopback_hub() -> Res<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn agents_cannot_approve_owner_gate_decisions() -> Res<()> {
-    use swarm_core::gates::{DecisionCard, DecisionKind, DecisionStatus};
+    use swarm_core::gates::BUDGET_COST_CAP_GATE_ID;
     use swarm_core::ids::{DecisionCardId, RunId};
     let h = Hub::new().await?;
     let t = HubMcpTarget::Local(Arc::clone(&h.service));
     let repo = h.register().await?;
-    // Every turn costs 1.0: kickoff + builder trip the 1.5 cap.
+    // Every turn costs 1.0: kickoff + builder trip the 1.5 cost ceiling.
     let args = json!({ "repo_id": repo, "goal": "g", "rigour": "fast", "max_cost_usd": 1.5 });
     let run = call(&t, "launch_run", args).await?["run_id"]
         .as_str()
         .ok_or("no run id")?
         .to_owned();
     h.wait_state(&run, |s| s == RunState::Paused).await?;
-    let budget =
-        call(&t, "list_decisions", json!({ "run_id": run })).await?["decisions"][0]["card"]["id"]
-            .as_str()
-            .ok_or("no budget card")?
-            .to_owned();
-    for (id, kind) in [
-        ("dc-gate", DecisionKind::GateOverride),
-        ("dc-council", DecisionKind::CouncilEscalation),
-        ("dc-env", DecisionKind::EnvironmentFault),
-    ] {
-        let card = DecisionCard {
-            id: DecisionCardId::parse(id)?,
-            run_id: RunId::parse(&run)?,
-            kind,
-            gate_id: None,
-            code_tree_oid: None,
-            title: id.to_owned(),
-            body: String::new(),
-            options: Vec::new(),
-            status: DecisionStatus::Pending,
-            resolution_choice: None,
-            resolution_note: None,
-            reruns: Vec::new(),
-        };
-        let hub = h.service.engine().hub();
-        hub.upsert_decision_card(&card, "2026-12-16T00:00:00Z")
-            .await?;
-        let approve = json!({ "run_id": run, "card_id": id, "approved": true });
-        let err = call(&t, "resolve_decision", approve).await.err();
-        assert!(
-            err.is_some_and(|e| e.to_string().contains("owner gate decision")),
-            "{id} approved over MCP"
-        );
-        let reject = json!({ "run_id": run, "card_id": id, "approved": false });
-        let err = call(&t, "resolve_decision", reject).await.err();
-        assert!(!err.is_some_and(|e| e.to_string().contains("owner gate decision")));
-    }
-    let empty = json!({ "run_id": run, "card_id": budget, "approved": true });
-    let err = call(&t, "resolve_decision", empty).await.err();
-    assert!(
-        err.is_some_and(|e| e.to_string().contains("new_max_cost_usd")),
-        "an empty budget approval is refused"
+    let list = call(&t, "list_decisions", json!({ "run_id": run })).await?;
+    assert_eq!(
+        list["decisions"][0]["card"]["gate_id"],
+        BUDGET_COST_CAP_GATE_ID
     );
-    let raise = json!({ "run_id": run, "card_id": budget, "approved": true,
-                        "new_max_cost_usd": 100.0 });
-    assert_eq!(call(&t, "resolve_decision", raise).await?["ok"], true);
+    let budget = list["decisions"][0]["card"]["id"]
+        .as_str()
+        .ok_or("no budget card")?
+        .to_owned();
+    // Cost-cap budget card is owner-only in both directions and new_max_cost_usd is never exposed.
+    for (label, payload, expect) in [
+        (
+            "approve cost cap",
+            json!({ "run_id": run, "card_id": budget, "approved": true }),
+            "owner-only",
+        ),
+        (
+            "reject cost cap",
+            json!({ "run_id": run, "card_id": budget, "approved": false }),
+            "owner-only",
+        ),
+        (
+            "smuggle new_max_cost_usd",
+            json!({ "run_id": run, "card_id": budget, "approved": true, "new_max_cost_usd": 100.0 }),
+            "unknown argument",
+        ),
+    ] {
+        let err = call(&t, "resolve_decision", payload).await.err();
+        assert!(
+            err.as_ref().is_some_and(|e| e.to_string().contains(expect)),
+            "{label}: expected '{expect}', got {err:?}"
+        );
+    }
+    // Owner can raise max_cost_usd and finish the run.
+    let run_id = RunId::parse(&run)?;
+    let card_id = DecisionCardId::parse(&budget)?;
+    h.service
+        .resolve_decision(
+            &run_id,
+            &card_id,
+            swarm_app::ResolveDecisionRequest {
+                approved: true,
+                new_max_cost_usd: Some(100.0),
+                ..swarm_app::ResolveDecisionRequest::default()
+            },
+        )
+        .await?;
     h.wait_state(&run, RunState::is_terminal).await?;
     h.shutdown().await;
     Ok(())

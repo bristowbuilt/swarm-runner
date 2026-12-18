@@ -440,6 +440,7 @@ fn missing_coverage_escalates_with_working_owner_choices_and_refuses_agent() -> 
             new_max_turns_per_worker: None,
             reassignment: None,
             drop_judge: Some(member("judge-1-1")?),
+            actor: "owner".to_owned(),
         },
     )?;
     assert!(snap.pending_card().is_none(), "must not re-open stale card");

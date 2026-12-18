@@ -8,7 +8,6 @@ use std::time::Duration;
 
 use swarm_checks::{BuildJobLimiter, CheckCache, ProjectCheckRegistry, default_max_build_jobs};
 use swarm_core::controls::ModelReassignmentInput;
-use swarm_core::gates::DecisionStatus;
 use swarm_core::ids::{DecisionCardId, MemberName, RepoId, RunId, TicketId};
 use swarm_core::scheduler::{RunState, SchedulerEvent};
 use swarm_drivers::DriverExecutor;
@@ -311,29 +310,8 @@ impl EngineManager {
         card_id: &DecisionCardId,
         resolution: DecisionResolution,
     ) -> Result<(), EngineError> {
-        let status = if resolution.approved {
-            DecisionStatus::Approved
-        } else {
-            DecisionStatus::Rejected
-        };
-        let reassignment = match resolution.reassign {
-            Some(input) if resolution.approved => Some(
-                self.prepare_decision_reassignment(run_id, card_id, input)
-                    .await?,
-            ),
-            _ => None,
-        };
-        let event = SchedulerEvent::DecisionResolved {
-            card_id: card_id.clone(),
-            status,
-            choice: resolution.choice,
-            note: resolution.note,
-            new_max_cost_usd: resolution.new_max_cost_usd,
-            new_max_turns_per_worker: resolution.new_max_turns_per_worker,
-            reassignment,
-            drop_judge: resolution.drop_judge,
-        };
-        self.submit(run_id, event).await
+        self.resolve_decision_as_actor(run_id, card_id, resolution, "owner")
+            .await
     }
 
     /// Lands a completed run's branch on the branch it was launched from, then stamps

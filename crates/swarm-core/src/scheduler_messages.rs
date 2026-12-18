@@ -42,6 +42,10 @@ pub(crate) struct DiffSignoffPayload {
     pub timestamp_utc: String,
 }
 
+fn default_owner_actor() -> String {
+    "owner".to_owned()
+}
+
 /// One check result inside a batched [`SchedulerEvent::FinalChecksCompleted`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinalCheckResult {
@@ -225,6 +229,8 @@ pub enum SchedulerEvent {
         reassignment: Option<ModelReassignment>,
         #[serde(default)]
         drop_judge: Option<MemberName>,
+        #[serde(default = "default_owner_actor")]
+        actor: String,
     },
     /// Records the action that re-runs a completed or attempted step (`turn-N` / `proof-N`).
     StepRecorded {

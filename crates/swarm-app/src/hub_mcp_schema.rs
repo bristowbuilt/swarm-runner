@@ -130,7 +130,7 @@ pub(crate) const TOOLS: &[(&str, &str, &[Param])] = &[
     ),
     (
         "resolve_decision",
-        "Approve or reject a decision card.",
+        "Approve or reject a per-worker turn-cap budget card (all other cards and max_cost_usd are owner-only).",
         &[
             RUN,
             ("card_id", "string", true, "Decision card id"),
@@ -143,16 +143,10 @@ pub(crate) const TOOLS: &[(&str, &str, &[Param])] = &[
             ("choice", "string", false, "Chosen option"),
             ("note", "string", false, "Note for the record"),
             (
-                "new_max_cost_usd",
-                "number",
-                false,
-                "Budget pauses: raised cost cap",
-            ),
-            (
                 "new_max_turns_per_worker",
                 "integer",
                 false,
-                "Budget pauses: raised turn cap",
+                "Turn-cap budget pauses: raised per-worker turn cap",
             ),
         ],
     ),

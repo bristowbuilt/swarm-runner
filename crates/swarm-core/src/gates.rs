@@ -50,6 +50,14 @@ pub struct ProofRecord {
     pub created_at_utc: String,
 }
 
+/// `DecisionCard.gate_id` when a `BudgetPause` was opened by the run's total cost ceiling
+/// (`max_cost_usd`). Always owner-only.
+pub const BUDGET_COST_CAP_GATE_ID: &str = "budget_cost_cap";
+
+/// `DecisionCard.gate_id` when a `BudgetPause` was opened by a worker's per-worker turn cap
+/// (`max_turns_per_worker`). Resolvable by the handler agent unless the cost ceiling also tripped.
+pub const BUDGET_TURN_CAP_GATE_ID: &str = "budget_turn_cap";
+
 /// Authority rule controlling whether a failed gate can ever be waived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

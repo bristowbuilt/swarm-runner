@@ -244,16 +244,22 @@ executed in the worktree are audited by the Blind Council.
   `http://` origin. This blocks DNS rebinding, other local ports, and cross-site forms and
   WebSockets. `/api/*` and `/ws` also return 401 without the `hub.token` bearer token or
   session cookie, and UI pages refuse to be framed.
-- **Agents cannot approve owner gates or bypass owner pauses.** Through `hub-mcp` and HTTP
-  requests carrying `X-Swarm-Actor: agent` (enforced by the scheduler and
-  `crates/swarm-app/src/service_controls.rs`, ignoring self-declared body actors), an agent may
-  reject any card and approve a budget pause, but can never approve a `gate_override`,
-  `council_escalation`, or `environment_fault` (including halt and `baseline_red`) card, waive a
-  check, override a cross-family model rule, proceed without a blind judge, proceed past a red
-  baseline, lift an explicit owner pause (`resume_run`), discard council findings or an active
-  council round via `rerun_step`, or call `rerun_step`, `reassign_model`, `retry_ticket`,
-  `cancel_ticket`, or `cancel_run` while any decision card or owner pause is active. Approve
-  those in the Hub UI or with the local `swarm-runner decisions approve`.
+- **Agents cannot resolve owner cards or bypass owner pauses.** Through `hub-mcp` and HTTP
+  requests carrying `X-Swarm-Actor: agent` (enforced in the scheduler, ignoring self-declared
+  body actors), an open decision card is the owner's to answer in either direction: an agent can
+  never approve or reject a `gate_override`, `council_escalation`, `environment_fault` (including
+  halt and `baseline_red`), or cost-cap `budget_pause` (`gate_id: "budget_cost_cap"` or legacy
+  untagged) card, can never raise `max_cost_usd`, waive a check, override a cross-family model
+  rule, proceed without a blind judge, proceed past a red baseline, lift an explicit owner pause
+  (`resume_run`), discard council findings or an active council round via `rerun_step`, or call
+  `rerun_step`, `reassign_model`, `retry_ticket`, `cancel_ticket`, or `cancel_run` while any
+  decision card or owner pause is active. The single exception for cards is a per-worker
+  turn-cap `budget_pause` (`gate_id: "budget_turn_cap"`, when `max_cost_usd` has not also tripped
+  and no explicit owner pause is active), which the handler agent may approve (raising
+  `new_max_turns_per_worker`, never `new_max_cost_usd`) or reject; if a budget card carries both
+  causes, the cost-cap rule wins (owner-only). When no card and no explicit owner pause is
+  active, an agent may still cancel a run or use normal ticket/step/model controls. Answer owner
+  cards in the Hub UI or with the local `swarm-runner decisions approve|reject`.
 - **Local-CLI overrides never cross HTTP.** `run --allow-override-reason <reason>` (audited in
   `run.db` as `cli_override_reason`) and `run --verify-sandbox <enforced|off>` always run
   in-process. The HTTP API, `hub-mcp` and agents cannot set them.

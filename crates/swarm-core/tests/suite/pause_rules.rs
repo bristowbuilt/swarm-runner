@@ -379,6 +379,7 @@ fn halt_card_survives_moot_pruning_and_preserves_owner_pause() -> R {
             new_max_turns_per_worker: None,
             reassignment: None,
             drop_judge: None,
+            actor: "owner".to_owned(),
         },
     )?;
     assert_eq!(after_approve, Vec::new());
@@ -387,5 +388,108 @@ fn halt_card_survives_moot_pruning_and_preserves_owner_pause() -> R {
     let resumed = adv(&mut snap, SchedulerEvent::OwnerResumed)?;
     assert_eq!(snap.state, RunState::Running);
     assert_eq!(resumed, vec![SchedulerAction::ResumeRun]);
+    Ok(())
+}
+
+fn resolve_budget_as(
+    snap: &mut swarm_core::scheduler::RunSnapshot,
+    card_id: &swarm_core::ids::DecisionCardId,
+    status: DecisionStatus,
+    new_max_cost_usd: Option<f64>,
+    new_max_turns_per_worker: Option<u32>,
+    actor: &str,
+) -> Result<Vec<SchedulerAction>, swarm_core::error::CoreError> {
+    adv(
+        snap,
+        SchedulerEvent::DecisionResolved {
+            card_id: card_id.clone(),
+            status,
+            choice: None,
+            note: None,
+            new_max_cost_usd,
+            new_max_turns_per_worker,
+            reassignment: None,
+            drop_judge: None,
+            actor: actor.to_owned(),
+        },
+    )
+}
+
+#[test]
+fn budget_card_authority_enforces_dual_cause_upgrade_and_legacy_fail_closed() -> R {
+    use swarm_core::gates::{BUDGET_COST_CAP_GATE_ID, BUDGET_TURN_CAP_GATE_ID, DecisionKind};
+    use swarm_core::types::UsageMetrics;
+
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/**"], &[])?])?;
+    snap.budget.max_turns_per_worker = 2;
+    snap.budget.max_cost_usd = Some(5.0);
+
+    // 1. Worker hits turn cap while under cost ceiling -> gate_id is budget_turn_cap.
+    let turn_usage =
+        |m: &str, cost: f64, turns: u32| -> Result<SchedulerEvent, Box<dyn std::error::Error>> {
+            Ok(SchedulerEvent::TurnUsageRecorded {
+                member: member(m)?,
+                usage: UsageMetrics {
+                    cost_usd: Some(cost),
+                    ..UsageMetrics::default()
+                },
+                member_turns: turns,
+            })
+        };
+    let ev1 = turn_usage("build-t1", 2.0, 2)?;
+    adv(&mut snap, ev1)?;
+    let card_id = snap.pending_card().ok_or("no turn card")?.id.clone();
+    assert_eq!(
+        snap.pending_card().and_then(|c| c.gate_id.as_deref()),
+        Some(BUDGET_TURN_CAP_GATE_ID)
+    );
+    // Agent can reject a pure turn-cap budget card (clone check).
+    let mut reject_clone = snap.clone();
+    resolve_budget_as(
+        &mut reject_clone,
+        &card_id,
+        DecisionStatus::Rejected,
+        None,
+        None,
+        "agent",
+    )?;
+    assert_eq!(reject_clone.state, RunState::Cancelled);
+
+    // 2. Legacy untagged BudgetPause (gate_id: None) fails closed for agent approve & reject.
+    let mut legacy = snap.clone();
+    legacy.decisions.last_mut().ok_or("no card")?.gate_id = None;
+    for status in [DecisionStatus::Approved, DecisionStatus::Rejected] {
+        let err = resolve_budget_as(&mut legacy, &card_id, status, None, Some(10), "agent")
+            .err()
+            .ok_or("legacy untagged budget card must refuse agent")?;
+        assert!(err.to_string().contains("owner-only"), "{err}");
+    }
+
+    // 3. In-flight sibling turn pushes spend past max_cost_usd -> pending turn-cap card upgrades
+    //    to budget_cost_cap (cost-cap rule wins: owner-only in both directions).
+    let ev2 = turn_usage("build-t2", 4.0, 1)?;
+    adv(&mut snap, ev2)?;
+    let card = snap.pending_card().ok_or("no upgraded card")?;
+    assert_eq!(card.kind, DecisionKind::BudgetPause);
+    assert_eq!(card.gate_id.as_deref(), Some(BUDGET_COST_CAP_GATE_ID));
+    for status in [DecisionStatus::Approved, DecisionStatus::Rejected] {
+        let err = resolve_budget_as(&mut snap, &card_id, status, None, Some(10), "agent")
+            .err()
+            .ok_or("dual-cause budget card must refuse agent")?;
+        assert!(err.to_string().contains("owner-only"), "{err}");
+    }
+    // Owner can approve by raising max_cost_usd (and optionally turns).
+    resolve_budget_as(
+        &mut snap,
+        &card_id,
+        DecisionStatus::Approved,
+        Some(25.0),
+        Some(10),
+        "owner",
+    )?;
+    assert_eq!(snap.state, RunState::Running);
+    assert_eq!(snap.budget.max_cost_usd, Some(25.0));
+    assert_eq!(snap.budget.max_turns_per_worker, 10);
     Ok(())
 }

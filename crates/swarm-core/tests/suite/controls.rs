@@ -224,6 +224,7 @@ fn environment_fault_card_choices_waive_and_proceed_without_judge_enforce_rules(
             new_max_turns_per_worker: None,
             reassignment: None,
             drop_judge: None,
+            actor: "owner".to_owned(),
         },
     )?;
     assert!(
@@ -297,6 +298,7 @@ fn environment_fault_card_choices_waive_and_proceed_without_judge_enforce_rules(
             new_max_turns_per_worker: None,
             reassignment: None,
             drop_judge: None,
+            actor: "owner".to_owned(),
         },
     )?;
     assert_eq!(snap.state, RunState::Completed);

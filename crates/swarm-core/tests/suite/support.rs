@@ -441,6 +441,7 @@ pub(crate) fn resolve(
             new_max_turns_per_worker: None,
             reassignment: None,
             drop_judge: None,
+            actor: "owner".to_owned(),
         },
     )
 }
