@@ -297,15 +297,23 @@ pyproject_has() {
   [ -f "$dir/pyproject.toml" ] && grep -Eq "$1" "$dir/pyproject.toml"
 }
 
+has_pytest_dep() {
+  [ -f "$dir/pyproject.toml" ] && grep -Eiq '(^|[[:space:]\[,])["'\'']pytest([[:space:]<>=!~;\[,"'\'']|$)|^[[:space:]]*pytest[[:space:]]*=' "$dir/pyproject.toml" && return 0
+  for req in "$dir"/requirements*.txt; do
+    [ -f "$req" ] && grep -Eiq '^[[:space:]]*pytest([[:space:]<>=!~;\[]|$)' "$req" && return 0
+  done
+  return 1
+}
+
 has_pytest_suite() {
   [ -f "$dir/pytest.ini" ] || [ -f "$dir/.pytest.ini" ] || [ -f "$dir/conftest.py" ] \
-    || [ -d "$dir/tests" ] || [ -d "$dir/test" ] \
     || pyproject_has '\[tool\.pytest' \
     || { [ -f "$dir/setup.cfg" ] && grep -Eq '^\[(tool:)?pytest\]' "$dir/setup.cfg"; } \
     || { [ -f "$dir/tox.ini" ] && grep -Eq '^\[(tool:)?pytest\]' "$dir/tox.ini"; } \
+    || has_pytest_dep \
     || [ -n "$(cd "$dir" && find . \
       \( -name '.git' -o -name '.venv' -o -name 'venv' -o -name '__pycache__' -o -name 'node_modules' -o -name 'target' \) -prune \
-      -o -type f \( -name 'test_*.py' -o -name '*_test.py' \) -print 2>/dev/null | head -n 1)" ]
+      -o -type f -name 'conftest.py' -print 2>/dev/null | head -n 1)" ]
 }
 
 # 1 + 2. Run independent lint (ruff) and static typecheck (mypy/pyright) in parallel.
@@ -396,12 +404,12 @@ if [ "$type_ran" = "1" ]; then
   fi
 fi
 
-# 3. Tests with pytest in full mode; a declared test suite without pytest is MissingTool (exit 2).
+# 3. Tests with pytest in full mode; positive pytest declaration without pytest is MissingTool (exit 2).
 if [ "$mode" = "full" ]; then
   run_py_tool "pytest" "1" -q
   rc_pytest=$?
   if [ "$rc_pytest" -eq 127 ] && has_pytest_suite; then
-    echo "python jig: test suite present but pytest is not installed"
+    echo "python jig: pytest declared but pytest is not installed"
     exit 2
   fi
 fi
