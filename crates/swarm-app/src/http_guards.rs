@@ -17,8 +17,9 @@ use crate::error::AppError;
 pub(crate) const AGENT_ACTOR_HEADER: &str = "x-swarm-actor";
 
 /// Parses `X-Swarm-Actor` case-insensitively: missing means `"owner"` (UI and CLI send none);
-/// `"owner"` and `"agent"` are accepted; any unknown, malformed, or duplicate header is rejected
-/// with 400 (`AppError::InvalidInput`).
+/// only `"owner"` and `"agent"` are accepted. Any other value (including engine-internal actors
+/// such as `"coordinator"`), malformed header, or duplicate header is rejected with 400
+/// (`AppError::InvalidInput`).
 pub(crate) fn caller_actor(headers: &HeaderMap) -> Result<&'static str, AppError> {
     let mut values = headers.get_all(AGENT_ACTOR_HEADER).iter();
     let Some(first) = values.next() else {

@@ -12,6 +12,7 @@ use crate::gates::{
 };
 use crate::ids::MemberName;
 use crate::ports::{DETAIL_OUTPUT_BYTES, Fault, TurnStatus, check_failure_detail, tail};
+use crate::scheduler_budget::enforce_budget_caps;
 use crate::scheduler_messages::{SchedulerAction, StepRerun};
 use crate::scheduler_rerun::waivable_gate_for_step;
 use crate::scheduler_types::{PauseReason, RunSnapshot, RunState};
@@ -376,6 +377,12 @@ pub(crate) fn settle(
         return actions;
     }
     let mut out = Vec::new();
+    if snapshot.state != RunState::Paused
+        && snapshot.pending_card().is_none()
+        && let Ok(budget_actions) = enforce_budget_caps(snapshot, None)
+    {
+        out.extend(budget_actions);
+    }
     if snapshot.state != RunState::Paused
         && let Some(card) = snapshot.pending_card()
     {

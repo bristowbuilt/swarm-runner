@@ -1,9 +1,13 @@
 //! Pure budget predicates, card copy, and honest read-side ceiling/coverage summaries.
 
 use crate::error::CoreError;
-use crate::gates::{BUDGET_COST_CAP_GATE_ID, BUDGET_TURN_CAP_GATE_ID};
+use crate::gates::{
+    BUDGET_COST_CAP_GATE_ID, BUDGET_TURN_CAP_GATE_ID, DecisionKind, DecisionStatus,
+};
 use crate::ids::MemberName;
-use crate::scheduler_types::{RunSnapshot, RunState};
+use crate::scheduler_messages::SchedulerAction;
+use crate::scheduler_pause::open_pause_decision;
+use crate::scheduler_types::{PauseReason, RunSnapshot, RunState};
 use crate::types::AGENT_MAX_TURN_CAP_MULTIPLIER;
 
 /// Whether the run's total cost ceiling (`max_cost_usd`) has been reached or exceeded.
@@ -17,14 +21,81 @@ pub(crate) fn is_cost_cap_tripped(snapshot: &RunSnapshot) -> bool {
 
 /// Whether any worker has reached or exceeded the current `max_turns_per_worker` cap.
 pub(crate) fn is_turn_cap_tripped(snapshot: &RunSnapshot) -> bool {
-    snapshot.peak_member_turns >= snapshot.budget.max_turns_per_worker
+    snapshot.peak_member_turns > 0
+        && snapshot.peak_member_turns >= snapshot.budget.max_turns_per_worker
 }
 
 /// Whether the hard per-worker turn ceiling an agent may grant (`3x` the run's initial cap)
-/// has already been reached or exceeded.
+/// has already been reached or exceeded, or cannot be verified (no recorded initial cap).
 pub(crate) fn is_agent_turn_cap_ceiling_reached(snapshot: &RunSnapshot) -> bool {
-    let ceiling = snapshot.agent_max_turns_per_worker_ceiling();
+    let Some(ceiling) = snapshot.agent_max_turns_per_worker_ceiling() else {
+        return true;
+    };
     snapshot.budget.max_turns_per_worker >= ceiling || snapshot.peak_member_turns >= ceiling
+}
+
+/// Single rule for both budget caps (cost cap and per-worker turn cap): whenever either cap
+/// is crossed — paused or not, and before any held work is released — opens (or upgrades/refreshes)
+/// a `BudgetPause` decision card so no further turn is dispatched while over budget.
+pub(crate) fn enforce_budget_caps(
+    snapshot: &mut RunSnapshot,
+    member_hint: Option<(&MemberName, u32)>,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    let cost_tripped = is_cost_cap_tripped(snapshot);
+    let turn_tripped = is_turn_cap_tripped(snapshot);
+    if !cost_tripped && !turn_tripped {
+        return Ok(Vec::new());
+    }
+    let (gate_id, copy) = if cost_tripped {
+        (BUDGET_COST_CAP_GATE_ID, Some(cost_cap_card_copy(snapshot)))
+    } else {
+        let limit = snapshot.budget.max_turns_per_worker;
+        let copy = match member_hint {
+            Some((member, turns)) if turns >= limit => {
+                Some(turn_cap_card_copy(snapshot, Some(member), turns, limit))
+            }
+            Some(_) => None,
+            None => Some(turn_cap_card_copy(
+                snapshot,
+                None,
+                snapshot.peak_member_turns,
+                limit,
+            )),
+        };
+        (BUDGET_TURN_CAP_GATE_ID, copy)
+    };
+    if let Some(card) = snapshot
+        .decisions
+        .iter_mut()
+        .find(|c| c.status == DecisionStatus::Pending && c.kind == DecisionKind::BudgetPause)
+    {
+        // Never downgrade a pending cost-cap card to a turn-cap card; only refresh copy when
+        // this event carries a tripped-cap update.
+        let keep_cost_gate =
+            card.gate_id.as_deref() == Some(BUDGET_COST_CAP_GATE_ID) && !cost_tripped;
+        if !keep_cost_gate && let Some((title, body)) = copy {
+            card.gate_id = Some(gate_id.to_owned());
+            card.title = title;
+            card.body = body;
+        }
+        return Ok(Vec::new());
+    }
+    let (title, body) = copy.unwrap_or_else(|| {
+        turn_cap_card_copy(
+            snapshot,
+            None,
+            snapshot.peak_member_turns,
+            snapshot.budget.max_turns_per_worker,
+        )
+    });
+    open_pause_decision(
+        snapshot,
+        DecisionKind::BudgetPause,
+        PauseReason::BudgetExceeded,
+        Some(gate_id.to_owned()),
+        title,
+        body,
+    )
 }
 
 /// Title and body for a cost-cap (or dual cost+turn) `BudgetPause` card, including an honest
@@ -69,22 +140,33 @@ pub(crate) fn cost_cap_card_copy(snapshot: &RunSnapshot) -> (String, String) {
 }
 
 /// Title and body for a pure per-worker turn-cap `BudgetPause` card, clearly indicating when
-/// the agent's 3x turn-cap ceiling has been reached and owner approval is required.
+/// the agent's 3x turn-cap ceiling has been reached (or no initial cap is recorded) and owner
+/// approval is required.
 pub(crate) fn turn_cap_card_copy(
     snapshot: &RunSnapshot,
-    member: &MemberName,
+    member: Option<&MemberName>,
     turns: u32,
     limit: u32,
 ) -> (String, String) {
-    let initial = snapshot.initial_max_turns_per_worker();
-    let ceiling = snapshot.agent_max_turns_per_worker_ceiling();
+    let who = member.map_or_else(|| "A worker".to_owned(), |m| format!("Worker '@{m}'"));
+    let Some((initial, ceiling)) = snapshot
+        .initial_max_turns_per_worker()
+        .zip(snapshot.agent_max_turns_per_worker_ceiling())
+    else {
+        return (
+            format!("{who} reached turn limit ({turns}/{limit}) — owner approval required"),
+            format!(
+                "{who} reached the per-worker turn limit ({turns}/{limit}). This run has no \
+                 recorded initial turn cap, so only the owner may raise max_turns_per_worker \
+                 above {turns} in the Hub UI or local CLI (or reject to cancel)."
+            ),
+        );
+    };
     if is_agent_turn_cap_ceiling_reached(snapshot) {
         (
+            format!("{who} reached turn limit ({turns}/{limit}) — owner approval required"),
             format!(
-                "Worker '@{member}' reached turn limit ({turns}/{limit}) — owner approval required"
-            ),
-            format!(
-                "Worker '@{member}' reached the agent turn-cap ceiling ({ceiling} turns; \
+                "{who} reached the agent turn-cap ceiling ({ceiling} turns; \
                  {AGENT_MAX_TURN_CAP_MULTIPLIER}x the run's initial cap of {initial}). Only the \
                  owner may raise max_turns_per_worker above {turns} in the Hub UI or local CLI \
                  (or reject to cancel)."
@@ -92,11 +174,11 @@ pub(crate) fn turn_cap_card_copy(
         )
     } else {
         (
-            format!("Worker '@{member}' reached turn limit ({turns}/{limit})"),
+            format!("{who} reached turn limit ({turns}/{limit})"),
             format!(
-                "Raise max_turns_per_worker above {turns} to continue (an agent may raise up to \
+                "Raise max_turns_per_worker above {turns} to continue (an agent may approve up to \
                  {ceiling}, {AGENT_MAX_TURN_CAP_MULTIPLIER}x the initial cap of {initial}; higher \
-                 requires the owner), or reject to cancel."
+                 or rejecting requires the owner)."
             ),
         )
     }
@@ -142,9 +224,6 @@ pub(crate) fn apply_budget_raise(
         snapshot.budget.max_cost_usd = Some(cap);
     }
     if let Some(turns) = new_max_turns_per_worker {
-        if snapshot.initial_max_turns_per_worker.is_none() {
-            snapshot.initial_max_turns_per_worker = Some(snapshot.budget.max_turns_per_worker);
-        }
         snapshot.budget.max_turns_per_worker = turns;
     }
 }

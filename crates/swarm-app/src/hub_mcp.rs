@@ -150,7 +150,7 @@ async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, A
                 path: a.str("path")?,
                 name: a.opt_str("name")?,
             };
-            out(t.register_repo(req).await?)
+            out(t.register_repo_as_agent(req).await?)
         }
         "list_runs" => out(t.list_runs(repo_opt()?.as_ref()).await?),
         "launch_run" => out(t.launch_run_as_agent(launch_request(a)?).await?),
@@ -191,12 +191,12 @@ async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, A
             };
             out(t.resolve_decision_as_agent(&run()?, &card, req).await?)
         }
-        "apply_run" => out(t.apply_run(&run()?).await?),
+        "apply_run" => out(t.apply_run_as_agent(&run()?).await?),
         "land_pr" => {
             let req = PrLandRequest {
                 draft: a.opt_bool("draft")?.unwrap_or_default(),
             };
-            out(t.land_pr(&run()?, req).await?)
+            out(t.land_pr_as_agent(&run()?, req).await?)
         }
         "list_pr_babysitters" => out(t.list_pr_babysitters(repo_opt()?.as_ref()).await?),
         "start_pr_babysitter" => {
@@ -208,11 +208,11 @@ async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, A
                     .opt_u32("max_fix_rounds")?
                     .unwrap_or(DEFAULT_MAX_FIX_ROUNDS),
             };
-            out(t.start_pr_babysitter(req).await?)
+            out(t.start_pr_babysitter_as_agent(req).await?)
         }
-        "step_pr_babysitter" => out(t.step_pr_babysitter(&a.str("id")?).await?),
-        "stop_pr_babysitter" => out(t.stop_pr_babysitter(&a.str("id")?).await?),
-        "gc_workspaces" => out(t.gc(gc_request(a)?).await?),
+        "step_pr_babysitter" => out(t.step_pr_babysitter_as_agent(&a.str("id")?).await?),
+        "stop_pr_babysitter" => out(t.stop_pr_babysitter_as_agent(&a.str("id")?).await?),
+        "gc_workspaces" => out(t.gc_as_agent(gc_request(a)?).await?),
         "doctor" => out(t
             .doctor(
                 repo_opt()?.as_ref(),

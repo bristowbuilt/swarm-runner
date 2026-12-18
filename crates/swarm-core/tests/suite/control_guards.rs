@@ -458,3 +458,42 @@ fn missing_coverage_escalates_with_working_owner_choices_and_refuses_agent() -> 
     );
     Ok(())
 }
+
+#[test]
+fn inflight_rerun_conflict_hint_does_not_tell_caller_to_pause_first() -> R {
+    let mut snap = snapshot(Rigour::Fast, &two_families(), &[])?;
+    launch(
+        &mut snap,
+        vec![
+            ticket("t1", &["src/a.rs"], &[])?,
+            ticket("t2", &["src/b.rs"], &[])?,
+        ],
+    )?;
+    adv(
+        &mut snap,
+        SchedulerEvent::StepRecorded {
+            step: "turn-1".to_owned(),
+            action: SchedulerAction::DispatchBuilder {
+                ticket_id: tid("t1")?,
+            },
+        },
+    )?;
+    let exc = swarm_core::scheduler::CoordinatorException::FinalCheckFailed {
+        check_id: "fast_check:t2".to_owned(),
+        detail: "d".to_owned(),
+    };
+    let err = adv(
+        &mut snap,
+        SchedulerEvent::StepRerunRequested {
+            step_id: "turn-1".to_owned(),
+            actor: "owner".to_owned(),
+            inflight: vec![SchedulerAction::WakeCoordinatorException(exc)],
+        },
+    )
+    .err()
+    .ok_or("expected in-flight conflict")?;
+    let msg = err.to_string();
+    assert!(!msg.contains("or pause the run first"), "{msg}");
+    assert!(msg.contains("wait for it to finish"), "{msg}");
+    Ok(())
+}

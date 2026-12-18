@@ -67,6 +67,7 @@ async fn approve(
             &card.id,
             DecisionResolution {
                 approved: true,
+                choice: Some("Approve & Re-run".to_owned()),
                 ..DecisionResolution::default()
             },
         )

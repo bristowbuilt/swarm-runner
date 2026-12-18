@@ -233,17 +233,17 @@ impl RunSnapshot {
         })
     }
 
-    /// Initial per-worker turn cap when the run launched (falls back to current cap for legacy
-    /// snapshots that predate recording it).
-    pub fn initial_max_turns_per_worker(&self) -> u32 {
+    /// Initial per-worker turn cap when the run launched (`None` for legacy snapshots that
+    /// predate recording it; turn-cap cards on those runs fail closed to owner-only).
+    pub const fn initial_max_turns_per_worker(&self) -> Option<u32> {
         self.initial_max_turns_per_worker
-            .unwrap_or(self.budget.max_turns_per_worker)
     }
 
-    /// Hard upper bound on `max_turns_per_worker` an agent may ever grant for this run.
-    pub fn agent_max_turns_per_worker_ceiling(&self) -> u32 {
-        self.initial_max_turns_per_worker()
-            .saturating_mul(AGENT_MAX_TURN_CAP_MULTIPLIER)
+    /// Hard upper bound on `max_turns_per_worker` an agent may ever grant for this run
+    /// (`None` when no initial cap was recorded, which makes turn-cap cards owner-only).
+    pub fn agent_max_turns_per_worker_ceiling(&self) -> Option<u32> {
+        self.initial_max_turns_per_worker
+            .map(|initial| initial.saturating_mul(AGENT_MAX_TURN_CAP_MULTIPLIER))
     }
 
     pub fn gate_input(&self) -> GateInput<'_> {
@@ -287,7 +287,7 @@ impl RunSnapshot {
     }
 
     /// Moves the run to `stage`; while paused the pause stays and only the stage it returns
-    /// to moves. A terminal stage ends any pause.
+    /// to moves. A terminal stage ends any pause and supersedes every remaining pending card.
     pub(crate) fn set_stage(&mut self, stage: RunState) {
         if self.state == RunState::Paused && !stage.is_terminal() {
             self.paused_from = Some(stage);
@@ -298,6 +298,14 @@ impl RunSnapshot {
             self.pause_reason = None;
             self.paused_from = None;
             self.held.clear();
+            let note = format!("superseded when run entered '{}'", stage.as_str());
+            for card in &mut self.decisions {
+                if card.status == DecisionStatus::Pending {
+                    card.status = DecisionStatus::Rejected;
+                    card.resolution_choice = Some("superseded".to_owned());
+                    card.resolution_note = Some(note.clone());
+                }
+            }
         }
     }
 

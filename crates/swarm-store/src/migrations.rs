@@ -13,6 +13,7 @@ pub(crate) const HUB_MIGRATIONS: &[&str] = &[HUB_V1, HUB_V2];
 /// `run.db` migrations (current version = `RUN_MIGRATIONS.len()`).
 pub(crate) const RUN_MIGRATIONS: &[&str] = &[
     RUN_V1, RUN_V2, RUN_V3, RUN_V4, RUN_V5, RUN_V6, RUN_V7, RUN_V8, RUN_V9, RUN_V10, RUN_V11,
+    RUN_V12,
 ];
 
 const HUB_V1: &str = "
@@ -300,6 +301,22 @@ const RUN_V11: &str = "
 ALTER TABLE run_meta ADD COLUMN initial_max_turns_per_worker INTEGER;
 ALTER TABLE run_meta ADD COLUMN peak_member_turns INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE run_meta ADD COLUMN unreported_cost_turns INTEGER NOT NULL DEFAULT 0;
+";
+
+/// Backfills `peak_member_turns` and `unreported_cost_turns` from existing `members` and
+/// `turn_usage` rows for runs migrated from pre-v11 databases (never lowering recorded values).
+const RUN_V12: &str = "
+UPDATE run_meta SET
+    peak_member_turns = MAX(
+        peak_member_turns,
+        COALESCE((SELECT MAX(turns_used) FROM members), 0)
+    ),
+    unreported_cost_turns = MAX(
+        unreported_cost_turns,
+        (SELECT COUNT(*) FROM turn_usage
+         WHERE (cost_usd IS NULL OR cost_usd < 0)
+           AND (outcome = 'completed' OR input_tokens > 0 OR output_tokens > 0 OR duration_ms > 0))
+    );
 ";
 
 /// Applies every pending step in its own transaction; refuses databases written

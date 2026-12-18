@@ -17,6 +17,14 @@ use crate::common::{Harness, Res, Script, WAIT, respond, spec};
 use crate::controls_drills::wait_env_card;
 use crate::seam_council_drills::{two_file_builder, two_file_plan};
 
+fn approve_rerun() -> DecisionResolution {
+    DecisionResolution {
+        approved: true,
+        choice: Some("Approve & Re-run".to_owned()),
+        ..DecisionResolution::default()
+    }
+}
+
 /// Seam 6: a coverage follow-up turn (blind judge AND diff review) hitting an environment fault
 /// pauses on one card and re-runs ONLY that follow-up (never re-running the initial batch),
 /// keeps prior coverage and findings, and works cleanly with `session_id = None` on blinded turns.
@@ -154,14 +162,7 @@ async fn coverage_followup_fault_reruns_only_followup_without_session_id() -> Re
         diff_card.body
     );
     h.engine
-        .resolve_decision(
-            &run_fast,
-            &diff_card.id,
-            DecisionResolution {
-                approved: true,
-                ..DecisionResolution::default()
-            },
-        )
+        .resolve_decision(&run_fast, &diff_card.id, approve_rerun())
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&run_fast, WAIT).await?,
@@ -187,14 +188,7 @@ async fn coverage_followup_fault_reruns_only_followup_without_session_id() -> Re
         judge_card.body
     );
     h.engine
-        .resolve_decision(
-            &run,
-            &judge_card.id,
-            DecisionResolution {
-                approved: true,
-                ..DecisionResolution::default()
-            },
-        )
+        .resolve_decision(&run, &judge_card.id, approve_rerun())
         .await?;
 
     assert_eq!(
@@ -279,14 +273,7 @@ async fn turn_outcome_error_quoted_on_step_and_card_including_after_rerun() -> R
 
     // Approve card 1 to re-run -> hits second provider error on rerun!
     h.engine
-        .resolve_decision(
-            &run,
-            &card1.id,
-            DecisionResolution {
-                approved: true,
-                ..DecisionResolution::default()
-            },
-        )
+        .resolve_decision(&run, &card1.id, approve_rerun())
         .await?;
     let card2 = wait_env_card(&h, &run).await?;
     assert_ne!(card2.id, card1.id);
@@ -305,14 +292,7 @@ async fn turn_outcome_error_quoted_on_step_and_card_including_after_rerun() -> R
 
     // Approve card 2 -> builder succeeds and run completes.
     h.engine
-        .resolve_decision(
-            &run,
-            &card2.id,
-            DecisionResolution {
-                approved: true,
-                ..DecisionResolution::default()
-            },
-        )
+        .resolve_decision(&run, &card2.id, approve_rerun())
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
@@ -466,14 +446,7 @@ async fn fresh_judge_rerun_while_sibling_runs_gets_fresh_packet_and_clean_ignore
     assert!(j1_seen_fresh_b1.load(Ordering::SeqCst));
     j2_hold.store(false, Ordering::SeqCst);
     h.engine
-        .resolve_decision(
-            &run,
-            &card.id,
-            DecisionResolution {
-                approved: true,
-                ..DecisionResolution::default()
-            },
-        )
+        .resolve_decision(&run, &card.id, approve_rerun())
         .await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,

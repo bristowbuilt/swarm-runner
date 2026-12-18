@@ -400,3 +400,100 @@ async fn builder_path_fence_retry_parks_as_held_during_owner_pause_and_allows_re
     h.engine.shutdown().await;
     Ok(())
 }
+
+/// Real-path engine drill: an in-flight `@coordinator` exception turn returning `retry_ticket`
+/// while the run is owner-paused is kept (its `DispatchBuilder` is held) and never halts the run,
+/// while external callers cannot spoof the internal `"coordinator"` actor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn in_flight_coordinator_retry_during_owner_pause_holds_without_halting() -> Res<()> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use swarm_core::ids::TicketId;
+    use swarm_core::ports::{TurnOutcome, TurnStatus};
+    use swarm_core::scheduler::SchedulerAction;
+    use swarm_core::types::UsageMetrics;
+
+    let entered_exc = Arc::new(AtomicBool::new(false));
+    let release_exc = Arc::new(AtomicBool::new(false));
+    let reviews = Arc::new(AtomicUsize::new(0));
+    let (e_in, e_rel, rev_n) = (
+        Arc::clone(&entered_exc),
+        Arc::clone(&release_exc),
+        Arc::clone(&reviews),
+    );
+    let script = Script::default();
+    let h = Harness::with_handler(
+        true,
+        ProjectCheckRegistry::new(),
+        move |req| {
+            if req.role == RoleId::Verifier && rev_n.fetch_add(1, Ordering::SeqCst) < 4 {
+                return Ok(TurnOutcome {
+                    session_id: Some("sess-rev".to_owned()),
+                    final_text: r#"{"approved":false,"summary":"needs fix","reviewed_files":["src/b1.txt"]}"#.to_owned(),
+                    status: TurnStatus::Completed,
+                    usage: UsageMetrics::default(),
+                    error: None,
+                });
+            }
+            if req.role == RoleId::Coordinator && req.prompt.contains("# Exception") {
+                e_in.store(true, Ordering::SeqCst);
+                while !e_rel.load(Ordering::SeqCst) {
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                return Ok(TurnOutcome {
+                    session_id: Some("sess-coord".to_owned()),
+                    final_text: r#"{"action":"retry_ticket","ticket_id":"b1"}"#.to_owned(),
+                    status: TurnStatus::Completed,
+                    usage: UsageMetrics::default(),
+                    error: None,
+                });
+            }
+            crate::common::respond(req, &script)
+        },
+        |_| {},
+    )
+    .await?;
+    let run = h
+        .engine
+        .launch_run(spec(
+            &h.repo_entry.id,
+            "coord-pause",
+            "tickets: b1",
+            Rigour::Fast,
+            None,
+        ))
+        .await?;
+    h.wait_until(&run, |_| entered_exc.load(Ordering::SeqCst))
+        .await?;
+    h.engine.pause_run(&run).await?;
+    // External caller attempting to pass "coordinator" is normalized to "agent" and refused.
+    let spoof = h
+        .engine
+        .retry_ticket_as_actor(&run, &TicketId::parse("b1")?, "coordinator")
+        .await;
+    assert!(spoof.is_err(), "external coordinator actor must be refused");
+    release_exc.store(true, Ordering::SeqCst);
+
+    let snap = h
+        .wait_until(&run, |s| {
+            s.pending_card().is_some()
+                || (s.state == RunState::Paused
+                    && s.held
+                        .iter()
+                        .any(|a| matches!(a, SchedulerAction::DispatchBuilder { .. })))
+        })
+        .await?;
+    assert_eq!(snap.pause_reason, Some(PauseReason::OwnerRequested));
+    assert!(
+        snap.decisions.is_empty(),
+        "must never halt: {:?}",
+        snap.decisions
+    );
+
+    h.engine.resume_run(&run).await?;
+    assert_eq!(
+        h.engine.wait_for_run(&run, WAIT).await?,
+        RunState::Completed
+    );
+    h.engine.shutdown().await;
+    Ok(())
+}

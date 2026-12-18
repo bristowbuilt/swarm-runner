@@ -16,7 +16,7 @@ pub(crate) const TOOLS: &[(&str, &str, &[Param])] = &[
     ("list_repos", "List registered repositories.", &[]),
     (
         "register_repo",
-        "Register a local git checkout (absolute path).",
+        "Register a local git checkout (owner-only; refused for agents).",
         &[
             ("path", "string", true, "Absolute path of the checkout"),
             ("name", "string", false, "Display name"),
@@ -143,7 +143,7 @@ pub(crate) const TOOLS: &[(&str, &str, &[Param])] = &[
     ),
     (
         "resolve_decision",
-        "Approve or reject a per-worker turn-cap budget card up to 3x the run's initial turn cap (higher turn caps, cost caps, and all other cards are owner-only).",
+        "Approve a per-worker turn-cap budget card up to 3x the run's recorded initial turn cap (rejecting any card, higher turn caps, legacy cards without an initial cap, cost caps, and all other cards are owner-only).",
         &[
             RUN,
             ("card_id", "string", true, "Decision card id"),
@@ -151,7 +151,7 @@ pub(crate) const TOOLS: &[(&str, &str, &[Param])] = &[
                 "approved",
                 "boolean",
                 true,
-                "Approve (true) or reject (false)",
+                "Must be true to approve an eligible turn-cap card (rejecting any card is owner-only)",
             ),
             ("choice", "string", false, "Chosen option"),
             ("note", "string", false, "Note for the record"),
@@ -165,18 +165,18 @@ pub(crate) const TOOLS: &[(&str, &str, &[Param])] = &[
     ),
     (
         "apply_run",
-        "Apply a completed run onto its base branch.",
+        "Apply a completed run onto its base branch (owner-only; refused for agents).",
         &[RUN],
     ),
     (
         "land_pr",
-        "Push a completed run and open or refresh its GitHub PR.",
+        "Push a completed run and open or refresh its GitHub PR (owner-only; refused for agents).",
         &[RUN, ("draft", "boolean", false, "Open as draft")],
     ),
     ("list_pr_babysitters", "List PR babysitters.", &[REPO_OPT]),
     (
         "start_pr_babysitter",
-        "Watch a PR until it is ready, repairing CI, reviews and conflicts.",
+        "Watch a PR until it is ready, repairing CI, reviews and conflicts (owner-only; refused for agents).",
         &[
             ("repo_id", "string", true, "Repo id"),
             ("pr_number", "integer", true, "PR number"),
@@ -191,13 +191,17 @@ pub(crate) const TOOLS: &[(&str, &str, &[Param])] = &[
     ),
     (
         "step_pr_babysitter",
-        "Poll a PR babysitter once.",
+        "Poll a PR babysitter once (owner-only; refused for agents).",
         &[SITTER],
     ),
-    ("stop_pr_babysitter", "Stop a PR babysitter.", &[SITTER]),
+    (
+        "stop_pr_babysitter",
+        "Stop a PR babysitter (owner-only; refused for agents).",
+        &[SITTER],
+    ),
     (
         "gc_workspaces",
-        "Remove workspaces of finished runs.",
+        "Remove workspaces of finished runs (owner-only; refused for agents).",
         &[
             REPO_OPT,
             (

@@ -376,3 +376,107 @@ async fn agent_pause_parks_turn_survives_hub_restart_and_respects_actor_resume()
     engine2.shutdown().await;
     Ok(())
 }
+
+/// Real-path engine drill: a builder turn reaching `max_turns_per_worker` during an agent pause
+/// still opens a `budget_turn_cap` card, blocks `resume_run_as_actor("agent")`, refuses agent
+/// rejection, and resumes only after raising `max_turns_per_worker` within the 3x ceiling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn turn_cap_crossed_during_agent_pause_blocks_resume_and_refuses_agent_reject() -> Res<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use swarm_core::gates::BUDGET_TURN_CAP_GATE_ID;
+    use swarm_drivers::MockDriverExecutor;
+
+    let tmp = tempfile::tempdir()?;
+    let (repo, home) = (tmp.path().join("repo"), tmp.path().join("hub"));
+    let cfg = tmp.path().join("owner.toml");
+    std::fs::create_dir_all(&repo)?;
+    git(&repo, &["init", "-q", "-b", "main"])?;
+    for (k, v) in [
+        ("user.name", "Owner"),
+        ("user.email", "o@e"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(&repo, &["config", k, v])?;
+    }
+    write(
+        &repo,
+        ".swarm.toml",
+        "[project]\njigs = [\"sh\"]\n[budget]\nmax_turns_per_worker = 1\n",
+    )?;
+    write(&repo, ".swarm/jigs/sh/check", "#!/bin/sh\nexit 0\n")?;
+    write(&repo, "src/base.txt", "base\n")?;
+    commit_all(&repo, "init")?;
+
+    let entered = Arc::new(AtomicBool::new(false));
+    let hold = Arc::new(AtomicBool::new(true));
+    let (e_in, e_hold) = (Arc::clone(&entered), Arc::clone(&hold));
+    let script = crate::common::Script::default();
+    let driver = Arc::new(MockDriverExecutor::with_handler(move |req| {
+        if req.role == RoleId::Builder && !e_in.swap(true, Ordering::SeqCst) {
+            while e_hold.load(Ordering::SeqCst) {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+        crate::common::respond(req, &script)
+    }));
+    let engine = EngineManager::open(
+        engine_options(&home, &cfg),
+        driver,
+        ProjectCheckRegistry::new(),
+    )
+    .await?;
+    let repo_entry = engine.register_repo(&repo, None).await?;
+    let run = engine
+        .launch_run(spec(
+            &repo_entry.id,
+            "cap-pause",
+            "tickets: p1",
+            Rigour::Tweak,
+            None,
+        ))
+        .await?;
+    let start = std::time::Instant::now();
+    while !entered.load(Ordering::SeqCst) && start.elapsed() < WAIT {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    assert!(entered.load(Ordering::SeqCst));
+    engine.pause_run_as_actor(&run, "agent").await?;
+    hold.store(false, Ordering::SeqCst);
+
+    let snap = loop {
+        let s = engine.snapshot(&run).await?;
+        if s.peak_member_turns >= 1 {
+            break s;
+        }
+        assert!(start.elapsed() < WAIT, "builder turn never recorded usage");
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    };
+    let card = snap
+        .pending_card()
+        .filter(|c| c.gate_id.as_deref() == Some(BUDGET_TURN_CAP_GATE_ID))
+        .ok_or("expected budget_turn_cap card during pause")?
+        .clone();
+    assert_eq!(snap.pause_reason, Some(PauseReason::BudgetExceeded));
+    assert!(engine.resume_run_as_actor(&run, "agent").await.is_err());
+    let rej = DecisionResolution {
+        approved: false,
+        ..DecisionResolution::default()
+    };
+    let rej_err = engine
+        .resolve_decision_as_actor(&run, &card.id, rej, "agent")
+        .await
+        .err()
+        .ok_or("agent reject must fail")?;
+    assert!(rej_err.to_string().contains("owner-only"), "{rej_err}");
+    let raise = DecisionResolution {
+        approved: true,
+        new_max_turns_per_worker: Some(3),
+        ..DecisionResolution::default()
+    };
+    engine
+        .resolve_decision_as_actor(&run, &card.id, raise, "agent")
+        .await?;
+    assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Completed);
+    engine.shutdown().await;
+    Ok(())
+}

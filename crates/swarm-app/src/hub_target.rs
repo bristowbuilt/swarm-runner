@@ -215,4 +215,76 @@ impl HubMcpTarget {
             }
         }
     }
+
+    /// [`Self::register_repo`] for an agent (`hub-mcp`): refused by the app-layer owner-only rule.
+    pub async fn register_repo_as_agent(
+        &self,
+        req: RegisterRepoRequest,
+    ) -> Result<HubRepoEntry, AppError> {
+        match self {
+            Self::Http(client) => client.as_agent().register_repo(req).await,
+            Self::Local(service) => service.register_repo_as_actor(req, "agent").await,
+        }
+    }
+
+    /// [`Self::apply_run`] for an agent (`hub-mcp`): refused by the app-layer owner-only rule.
+    pub async fn apply_run_as_agent(&self, run_id: &RunId) -> Result<ApplyOutcome, AppError> {
+        match self {
+            Self::Http(client) => client.as_agent().apply_run(run_id).await,
+            Self::Local(service) => service.apply_run_as_actor(run_id, "agent").await,
+        }
+    }
+
+    /// [`Self::land_pr`] for an agent (`hub-mcp`): refused by the app-layer owner-only rule.
+    pub async fn land_pr_as_agent(
+        &self,
+        run_id: &RunId,
+        req: PrLandRequest,
+    ) -> Result<PullRequestInfo, AppError> {
+        match self {
+            Self::Http(client) => client.as_agent().land_pr(run_id, req).await,
+            Self::Local(service) => service.land_pr_as_actor(run_id, req, "agent").await,
+        }
+    }
+
+    /// [`Self::start_pr_babysitter`] for an agent (`hub-mcp`): refused by the app-layer owner-only rule.
+    pub async fn start_pr_babysitter_as_agent(
+        &self,
+        req: StartBabysitterRequest,
+    ) -> Result<PrBabysitterRecord, AppError> {
+        match self {
+            Self::Http(client) => client.as_agent().start_pr_babysitter(req).await,
+            Self::Local(service) => service.start_pr_babysitter_as_actor(req, "agent").await,
+        }
+    }
+
+    /// [`Self::step_pr_babysitter`] for an agent (`hub-mcp`): refused by the app-layer owner-only rule.
+    pub async fn step_pr_babysitter_as_agent(
+        &self,
+        id: &str,
+    ) -> Result<BabysitterStepResponse, AppError> {
+        match self {
+            Self::Http(client) => client.as_agent().step_pr_babysitter(id).await,
+            Self::Local(service) => service.step_pr_babysitter_as_actor(id, "agent").await,
+        }
+    }
+
+    /// [`Self::stop_pr_babysitter`] for an agent (`hub-mcp`): refused by the app-layer owner-only rule.
+    pub async fn stop_pr_babysitter_as_agent(
+        &self,
+        id: &str,
+    ) -> Result<PrBabysitterRecord, AppError> {
+        match self {
+            Self::Http(client) => client.as_agent().stop_pr_babysitter(id).await,
+            Self::Local(service) => service.stop_pr_babysitter_as_actor(id, "agent").await,
+        }
+    }
+
+    /// [`Self::gc`] for an agent (`hub-mcp`): refused by the app-layer owner-only rule.
+    pub async fn gc_as_agent(&self, req: GcRequest) -> Result<GcReport, AppError> {
+        match self {
+            Self::Http(client) => client.as_agent().gc(req).await,
+            Self::Local(service) => service.gc_as_actor(req, "agent").await,
+        }
+    }
 }

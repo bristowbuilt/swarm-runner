@@ -466,6 +466,7 @@ async fn pr_summary_flags_incomplete_council_coverage_and_unreviewed_files() -> 
             &card.id,
             ResolveDecisionRequest {
                 approved: true,
+                choice: Some("Waive Blind Council".to_owned()),
                 note: Some("owner accepts partial review for drill".to_owned()),
                 ..ResolveDecisionRequest::default()
             },

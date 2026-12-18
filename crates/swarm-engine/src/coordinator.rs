@@ -14,7 +14,9 @@ use crate::prompts::{
 };
 use crate::supervisor::TurnSpec;
 use swarm_core::ids::MemberName;
-use swarm_core::scheduler::{CoordinatorException, RunState, SchedulerAction, SchedulerEvent};
+use swarm_core::scheduler::{
+    CoordinatorException, INTERNAL_COORDINATOR_ACTOR, RunState, SchedulerAction, SchedulerEvent,
+};
 use swarm_core::ticket::{Ticket, TicketDag};
 use swarm_core::types::RoleId;
 
@@ -238,7 +240,7 @@ pub(crate) async fn exception(
         ExceptionReply::RetryTicket { ticket_id } => {
             ctx.submit(SchedulerEvent::TicketRetried {
                 ticket_id,
-                actor: "agent".to_owned(),
+                actor: INTERNAL_COORDINATOR_ACTOR.to_owned(),
             })
             .await
         }
@@ -249,7 +251,7 @@ pub(crate) async fn exception(
         ExceptionReply::CancelTicket { ticket_id } => {
             ctx.submit(SchedulerEvent::TicketCancelled {
                 ticket_id,
-                actor: "agent".to_owned(),
+                actor: INTERNAL_COORDINATOR_ACTOR.to_owned(),
             })
             .await
         }

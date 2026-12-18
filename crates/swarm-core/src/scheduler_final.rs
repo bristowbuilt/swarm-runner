@@ -1,13 +1,12 @@
 use crate::baseline::{BaselineMatch, compare_failure_to_baseline, extract_failure_signature};
 use crate::error::CoreError;
 use crate::gates::{
-    BUDGET_COST_CAP_GATE_ID, BUDGET_TURN_CAP_GATE_ID, DecisionKind, DecisionStatus, OverridePolicy,
-    ProofKind, ProofRecord, evaluate_completion_gate, gate_for, has_approved_gate_override,
-    latest_proof_passed, latest_proof_satisfied,
+    DecisionKind, OverridePolicy, ProofKind, ProofRecord, evaluate_completion_gate, gate_for,
+    has_approved_gate_override, latest_proof_passed, latest_proof_satisfied,
 };
 use crate::ids::MemberName;
 use crate::ports::{CheckStatus, Fault, RunRootState, check_failure_detail};
-use crate::scheduler_budget::{cost_cap_card_copy, is_cost_cap_tripped, turn_cap_card_copy};
+use crate::scheduler_budget::enforce_budget_caps;
 use crate::scheduler_council::start_blind_council;
 use crate::scheduler_messages::{FinalCheckResult, SchedulerAction};
 use crate::scheduler_pause::{
@@ -15,7 +14,7 @@ use crate::scheduler_pause::{
 };
 use crate::scheduler_types::{CoordinatorException, PauseReason, RunSnapshot, RunState};
 use crate::ticket::TicketState;
-use crate::types::{BudgetStatus, UsageMetrics};
+use crate::types::UsageMetrics;
 
 enum FinalOutcomeClass {
     Satisfied,
@@ -136,6 +135,7 @@ pub(crate) fn handle_final_checks_completed(
     snapshot: &mut RunSnapshot,
     results: Vec<FinalCheckResult>,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
+    let had_env_fault_before = has_unresolved_final_env_fault(snapshot);
     let mut env_faults: Vec<(String, String, FinalCheckResult)> = Vec::new();
     let mut work_failures: Vec<(String, String)> = Vec::new();
 
@@ -186,10 +186,23 @@ pub(crate) fn handle_final_checks_completed(
     }
 
     if !work_failures.is_empty() {
+        if had_env_fault_before && !has_outstanding_final_check(snapshot) {
+            for (id, detail) in unresolved_final_work_failures(snapshot) {
+                if !work_failures.iter().any(|(seen, _)| seen == &id) {
+                    work_failures.push((id, detail));
+                }
+            }
+        }
         return Ok(vec![combine_work_failures(work_failures)]);
     }
 
     if !final_checks_satisfied(snapshot) {
+        if had_env_fault_before && !has_outstanding_final_check(snapshot) {
+            let prior_failures = unresolved_final_work_failures(snapshot);
+            if !prior_failures.is_empty() {
+                return Ok(vec![combine_work_failures(prior_failures)]);
+            }
+        }
         return Ok(Vec::new());
     }
     if snapshot.rigour.requires_blind_council() {
@@ -216,13 +229,7 @@ pub(crate) fn combine_work_failures(mut work_failures: Vec<(String, String)>) ->
     })
 }
 
-/// Final checks on the current tree whose latest proof is an unwaived work failure
-/// (`CheckStatus::Failed`, not inherited from baseline). Used after waiving an environment-faulted
-/// check from a mixed batch so real work failures are always routed to `@coordinator`.
-pub(crate) fn unresolved_final_work_failures(snapshot: &RunSnapshot) -> Vec<(String, String)> {
-    let Some(tree) = snapshot.code_tree_oid.as_ref() else {
-        return Vec::new();
-    };
+fn required_final_check_kinds(snapshot: &RunSnapshot) -> Vec<(String, ProofKind)> {
     let mut kinds: Vec<(String, ProofKind)> = vec![("full_check".to_owned(), ProofKind::FullCheck)];
     if snapshot.rigour.requires_spec() {
         kinds.push(("spec_tests".to_owned(), ProofKind::SpecTests));
@@ -230,8 +237,68 @@ pub(crate) fn unresolved_final_work_failures(snapshot: &RunSnapshot) -> Vec<(Str
     for id in snapshot.all_required_project_checks() {
         kinds.push((id.clone(), ProofKind::ProjectCheck(id)));
     }
+    kinds
+}
+
+/// Whether any required final check on the current tree has an unwaived environment fault as
+/// its latest proof.
+fn has_unresolved_final_env_fault(snapshot: &RunSnapshot) -> bool {
+    let Some(tree) = snapshot.code_tree_oid.as_ref() else {
+        return false;
+    };
+    required_final_check_kinds(snapshot)
+        .into_iter()
+        .any(|(_, kind)| {
+            let waived = gate_for(&kind).is_some_and(|gate| {
+                has_approved_gate_override(&snapshot.decisions, &snapshot.run_id, tree, &gate)
+            });
+            !waived
+                && snapshot
+                    .proofs
+                    .iter()
+                    .rev()
+                    .find(|p| p.kind == kind && p.code_tree_oid == *tree)
+                    .is_some_and(|p| p.status.fault() == Some(Fault::Environment))
+        })
+}
+
+/// Whether any required final check on the current tree is still unrun or has an unwaived
+/// environment fault as its latest proof.
+fn has_outstanding_final_check(snapshot: &RunSnapshot) -> bool {
+    let Some(tree) = snapshot.code_tree_oid.as_ref() else {
+        return true;
+    };
+    required_final_check_kinds(snapshot)
+        .into_iter()
+        .any(|(_, kind)| {
+            let waived = gate_for(&kind).is_some_and(|gate| {
+                has_approved_gate_override(&snapshot.decisions, &snapshot.run_id, tree, &gate)
+            });
+            if waived {
+                return false;
+            }
+            match snapshot
+                .proofs
+                .iter()
+                .rev()
+                .find(|p| p.kind == kind && p.code_tree_oid == *tree)
+            {
+                None => true,
+                Some(p) => p.status.fault() == Some(Fault::Environment),
+            }
+        })
+}
+
+/// Final checks on the current tree whose latest proof is an unwaived work failure
+/// (`CheckStatus::Failed`, not inherited from baseline). Used after waiving or re-running an
+/// environment-faulted check from a mixed batch so real work failures are always routed to
+/// `@coordinator`.
+pub(crate) fn unresolved_final_work_failures(snapshot: &RunSnapshot) -> Vec<(String, String)> {
+    let Some(tree) = snapshot.code_tree_oid.as_ref() else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
-    for (check_id, kind) in kinds {
+    for (check_id, kind) in required_final_check_kinds(snapshot) {
         let waived = gate_for(&kind).is_some_and(|gate| {
             has_approved_gate_override(&snapshot.decisions, &snapshot.run_id, tree, &gate)
         });
@@ -345,53 +412,7 @@ pub(crate) fn handle_turn_usage(
         snapshot.unreported_cost_turns = snapshot.unreported_cost_turns.saturating_add(1);
     }
     snapshot.peak_member_turns = snapshot.peak_member_turns.max(member_turns);
-    if is_cost_cap_tripped(snapshot) {
-        let (title, body) = cost_cap_card_copy(snapshot);
-        if let Some(card) = snapshot
-            .decisions
-            .iter_mut()
-            .find(|c| c.status == DecisionStatus::Pending && c.kind == DecisionKind::BudgetPause)
-        {
-            // Upgrade or refresh the existing budget card so its gate_id, title and required
-            // inputs match the cost-cap (or dual-cause) pause.
-            card.gate_id = Some(BUDGET_COST_CAP_GATE_ID.to_owned());
-            card.title = title;
-            card.body = body;
-            return Ok(Vec::new());
-        }
-        // Always open an owner cost-cap card even when already paused on a non-budget reason,
-        // so approving the other card can never dispatch turns on an over-budget run.
-        return open_pause_decision(
-            snapshot,
-            DecisionKind::BudgetPause,
-            PauseReason::BudgetExceeded,
-            Some(BUDGET_COST_CAP_GATE_ID.to_owned()),
-            title,
-            body,
-        );
-    }
-    if snapshot.state == RunState::Paused {
-        return Ok(Vec::new());
-    }
-    let spent = snapshot.usage.cost_usd.unwrap_or(0.0);
-    match snapshot.budget.check(member, member_turns, spent) {
-        BudgetStatus::Ok | BudgetStatus::CostLimitReached { .. } => Ok(Vec::new()),
-        BudgetStatus::TurnLimitReached {
-            member,
-            turns,
-            limit,
-        } => {
-            let (title, body) = turn_cap_card_copy(snapshot, &member, turns, limit);
-            open_pause_decision(
-                snapshot,
-                DecisionKind::BudgetPause,
-                PauseReason::BudgetExceeded,
-                Some(BUDGET_TURN_CAP_GATE_ID.to_owned()),
-                title,
-                body,
-            )
-        }
-    }
+    enforce_budget_caps(snapshot, Some((member, member_turns)))
 }
 
 /// Adds diff-triggered project checks (deduplicated) to the run's required set.

@@ -12,11 +12,11 @@ fn user_version(path: &std::path::PathBuf) -> crate::common::Res<i64> {
 
 #[tokio::test]
 async fn fresh_databases_are_at_latest_version_in_wal_mode() -> TestResult {
-    assert_eq!((HUB_SCHEMA_VERSION, RUN_SCHEMA_VERSION), (2, 11));
+    assert_eq!((HUB_SCHEMA_VERSION, RUN_SCHEMA_VERSION), (2, 12));
     let (_hd, hub_path, _hub) = hub_store().await?;
     let (_rd, run_path, _run) = run_store().await?;
     assert_eq!(user_version(&hub_path)?, 2);
-    assert_eq!(user_version(&run_path)?, 11);
+    assert_eq!(user_version(&run_path)?, 12);
     for path in [&hub_path, &run_path] {
         let mode: String = raw(path)?.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
         assert_eq!(mode, "wal");
@@ -116,15 +116,15 @@ async fn reopening_is_idempotent_and_upgrades_v1_run_db() -> TestResult {
         .await?;
     drop(store);
     let store = RunStore::open(&path).await?;
-    assert_eq!(user_version(&path)?, 11);
+    assert_eq!(user_version(&path)?, 12);
     assert_eq!(store.list_messages(None, None).await?.len(), 1);
     drop(store);
 
-    // A shipped v1 `run.db` upgrades cleanly through v2 to v10.
+    // A shipped v1 `run.db` upgrades cleanly through v2 to v12.
     let (_v1_dir, v1_path) = temp_db("run-v1.db")?;
     seed_v1_run_db(&v1_path)?;
     let upgraded = RunStore::open(&v1_path).await?;
-    assert_eq!(user_version(&v1_path)?, 11);
+    assert_eq!(user_version(&v1_path)?, 12);
     let members = upgraded.list_members().await?;
     assert_eq!(members.len(), 1);
     assert_eq!(members[0].record.session_id.as_deref(), Some("sess-1"));
@@ -159,7 +159,9 @@ async fn reopening_is_idempotent_and_upgrades_v1_run_db() -> TestResult {
 
 #[tokio::test]
 async fn newer_user_version_is_rejected_loudly() -> TestResult {
-    for (file, newer) in [("hub.db", 3_i64), ("run.db", 12_i64)] {
+    let hub_newer = i64::try_from(HUB_SCHEMA_VERSION)? + 1;
+    let run_newer = i64::try_from(RUN_SCHEMA_VERSION)? + 1;
+    for (file, newer) in [("hub.db", hub_newer), ("run.db", run_newer)] {
         let (_dir, path) = temp_db(file)?;
         std::fs::create_dir_all(path.parent().ok_or("no parent")?)?;
         raw(&path)?.pragma_update(None, "user_version", newer)?;
@@ -231,7 +233,7 @@ async fn pre_r3_v10_run_db_opens_cleanly_and_fails_closed_on_legacy_overrides() 
     drop(conn);
 
     let reopened = RunStore::open(&path).await?;
-    assert_eq!(user_version(&path)?, 11);
+    assert_eq!(user_version(&path)?, 12);
     let snap = reopened.load_snapshot().await?.ok_or("missing snapshot")?;
     assert_eq!(snap.known_baseline_failures().len(), 1);
     assert_eq!(
@@ -317,11 +319,11 @@ async fn real_v10_upgrade_to_v11_loads_old_rows_and_untagged_cards_fail_safe() -
     assert_eq!(user_version(&path)?, 10);
 
     let upgraded = RunStore::open(&path).await?;
-    assert_eq!(user_version(&path)?, 11);
+    assert_eq!(user_version(&path)?, 12);
     let snap = upgraded.load_snapshot().await?.ok_or("missing snapshot")?;
     assert_eq!(snap.initial_max_turns_per_worker, None);
-    assert_eq!(snap.peak_member_turns, 0);
-    assert_eq!(snap.unreported_cost_turns, 0);
+    assert_eq!(snap.peak_member_turns, 2);
+    assert_eq!(snap.unreported_cost_turns, 1);
     assert!(!snap.known_baseline_failures()[0].signature.unparsed);
     assert_eq!(snap.decisions[1].reruns[0].title, None);
     assert_eq!(snap.decisions[1].reruns[0].detail, None);

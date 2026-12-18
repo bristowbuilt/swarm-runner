@@ -121,9 +121,15 @@ async fn tools_run_against_an_in_process_service() -> Res<()> {
     let unknown = rpc(&t, 3, "resources/list", json!({})).await?;
     assert_eq!(unknown["error"]["code"], -32601);
 
+    // Outside-live-run mutations (register_repo, apply_run, land_pr, babysitters, gc_workspaces)
+    // are owner-only and refused for hub-mcp agents.
     let path = h.repo.to_string_lossy().into_owned();
-    let repo = call(&t, "register_repo", json!({ "path": path })).await?;
-    let repo_id = repo["id"].as_str().ok_or("no repo id")?;
+    let err = call(&t, "register_repo", json!({ "path": path }))
+        .await
+        .err()
+        .ok_or("agent register_repo accepted")?;
+    assert!(err.to_string().contains("owner-only"), "{err}");
+    let repo_id = h.register().await?;
     let smuggled = json!({ "repo_id": repo_id, "goal": "g", "cli_override_reason": "trust me" });
     let err = call(&t, "launch_run", smuggled)
         .await
@@ -158,10 +164,23 @@ async fn tools_run_against_an_in_process_service() -> Res<()> {
     assert_eq!(one["steps"].as_array().map(Vec::len), Some(1));
     let runs = call(&t, "list_runs", json!({ "repo_id": repo_id })).await?;
     assert_eq!(runs["runs"].as_array().map(Vec::len), Some(1));
-    let applied = call(&t, "apply_run", json!({ "run_id": run })).await?;
-    assert_eq!(applied["kind"], "fast_forwarded");
-    let gc = call(&t, "gc_workspaces", json!({})).await?;
-    assert!(gc["scanned_runs"].is_u64(), "dry run by default");
+    for (tool, args) in [
+        ("apply_run", json!({ "run_id": run })),
+        ("land_pr", json!({ "run_id": run })),
+        (
+            "start_pr_babysitter",
+            json!({ "repo_id": repo_id, "pr_number": 7 }),
+        ),
+        ("step_pr_babysitter", json!({ "id": "repo-pr-7" })),
+        ("stop_pr_babysitter", json!({ "id": "repo-pr-7" })),
+        ("gc_workspaces", json!({})),
+    ] {
+        let err = call(&t, tool, args)
+            .await
+            .err()
+            .ok_or_else(|| format!("agent {tool} accepted"))?;
+        assert!(err.to_string().contains("owner-only"), "{tool}: {err}");
+    }
     let decisions = call(&t, "list_decisions", json!({ "run_id": run })).await?;
     assert_eq!(decisions["decisions"], json!([]));
     h.shutdown().await;
@@ -186,6 +205,7 @@ async fn stdio_server_talks_to_a_live_loopback_hub() -> Res<()> {
         .ok_or("hub not reachable")?;
     let t = HubMcpTarget::Http(client);
 
+    let _repo_id = h.register().await?;
     let path = h.repo.to_string_lossy().into_owned();
     let messages = [
         json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
@@ -214,7 +234,11 @@ async fn stdio_server_talks_to_a_live_loopback_hub() -> Res<()> {
         5,
         "one reply per request, none for the notification"
     );
-    assert_eq!(replies[1]["result"]["isError"], false);
+    assert_eq!(replies[1]["result"]["isError"], true);
+    let reg_err = replies[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(reg_err.contains("owner-only"), "{reg_err}");
     let listed: Value = serde_json::from_str(
         replies[2]["result"]["content"][0]["text"]
             .as_str()

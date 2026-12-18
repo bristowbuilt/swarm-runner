@@ -161,8 +161,8 @@ pub(crate) fn inflight_conflict(
         .iter()
         .find(|other| !allowed_alongside_inflight(snapshot, action, other))?;
     Some(format!(
-        "cannot re-run {} (step '{step_id}') while {} is in flight; wait for it to finish \
-         (or pause the run first)",
+        "cannot re-run {} (step '{step_id}') while {} is in flight; wait for it to finish, \
+         then re-run (pausing holds follow-up work once it finishes, not the in-flight step)",
         action_label(action),
         action_label(running),
     ))

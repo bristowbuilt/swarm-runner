@@ -202,6 +202,7 @@ impl Drill {
     async fn approve(&self, run: &RunId, card: &DecisionCard) -> Res<()> {
         let approve = ResolveDecisionRequest {
             approved: true,
+            choice: Some("Approve & Re-run".to_owned()),
             ..ResolveDecisionRequest::default()
         };
         self.service

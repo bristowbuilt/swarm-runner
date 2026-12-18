@@ -51,6 +51,7 @@ fn clean_judge_reply(req: &TurnRequest) -> TurnOutcome {
 fn approve_retry() -> DecisionResolution {
     DecisionResolution {
         approved: true,
+        choice: Some("Approve & Re-run".to_owned()),
         ..DecisionResolution::default()
     }
 }

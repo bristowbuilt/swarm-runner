@@ -407,6 +407,7 @@ async fn two_judges_hitting_zero_budget_do_not_collapse_in_card_dedup() -> Res<(
             &card.id,
             DecisionResolution {
                 approved: true,
+                choice: Some("Approve & Re-run".to_owned()),
                 ..DecisionResolution::default()
             },
         )

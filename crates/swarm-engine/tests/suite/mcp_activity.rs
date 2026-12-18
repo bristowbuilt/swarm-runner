@@ -408,6 +408,7 @@ print(json.dumps({{"type":"result","subtype":"success","is_error":False,"result"
             &card.id,
             swarm_engine::DecisionResolution {
                 approved: true,
+                choice: Some("Approve & Re-run".to_owned()),
                 ..swarm_engine::DecisionResolution::default()
             },
         )

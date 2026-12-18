@@ -1,5 +1,6 @@
 //! Single integration-test target for `swarm-core`; modules live alongside this file.
 
+mod authority_rules;
 mod baseline;
 mod budget_authority;
 mod config_v2;

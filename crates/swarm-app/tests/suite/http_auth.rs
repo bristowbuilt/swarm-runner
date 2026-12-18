@@ -202,3 +202,280 @@ async fn pr_land_needs_github_and_unapplied_runs_block_repo_deletion() -> Res<()
     h.shutdown().await;
     Ok(())
 }
+
+/// Real-path HTTP + `hub-mcp` drill:
+/// - `X-Swarm-Actor: coordinator` is rejected with 400 (`http_guards.rs`).
+/// - Every outside-live-run mutating route/tool (repos, apply, pr-land, babysitters, gc) is
+///   refused for agents across HTTP, local `hub-mcp`, and HTTP `hub-mcp` via one app-layer rule.
+async fn assert_outside_run_http_refused(
+    http: &reqwest::Client,
+    url: &str,
+    tok: &str,
+    repo: &str,
+    run: &str,
+    path: &str,
+) -> Res<()> {
+    let outside_routes: Vec<(reqwest::Method, String, Option<serde_json::Value>)> = vec![
+        (
+            reqwest::Method::POST,
+            format!("{url}/api/repos"),
+            Some(json!({ "path": path })),
+        ),
+        (
+            reqwest::Method::PATCH,
+            format!("{url}/api/repos/{repo}"),
+            Some(json!({ "github_enabled": true })),
+        ),
+        (
+            reqwest::Method::DELETE,
+            format!("{url}/api/repos/{repo}"),
+            None,
+        ),
+        (
+            reqwest::Method::POST,
+            format!("{url}/api/runs/{run}/apply"),
+            None,
+        ),
+        (
+            reqwest::Method::POST,
+            format!("{url}/api/runs/{run}/pr-land"),
+            Some(json!({ "draft": true })),
+        ),
+        (
+            reqwest::Method::POST,
+            format!("{url}/api/pr-babysitters"),
+            Some(json!({ "repo_id": repo, "pr_number": 9 })),
+        ),
+        (
+            reqwest::Method::POST,
+            format!("{url}/api/pr-babysitters/{repo}-pr-9/step"),
+            None,
+        ),
+        (
+            reqwest::Method::POST,
+            format!("{url}/api/pr-babysitters/{repo}-pr-9/stop"),
+            None,
+        ),
+        (
+            reqwest::Method::POST,
+            format!("{url}/api/pr-babysitters/{repo}-pr-9/restart"),
+            None,
+        ),
+        (
+            reqwest::Method::POST,
+            format!("{url}/api/gc"),
+            Some(json!({ "dry_run": true })),
+        ),
+        (
+            reqwest::Method::POST,
+            format!("{url}/api/gc"),
+            Some(json!({ "dry_run": false })),
+        ),
+    ];
+    for (method, endpoint, body) in outside_routes {
+        let mut req = http
+            .request(method.clone(), &endpoint)
+            .bearer_auth(tok)
+            .header("x-swarm-actor", "AGENT");
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let resp = req.send().await?;
+        let st = resp.status();
+        let text = resp.text().await?;
+        assert_eq!(
+            st,
+            reqwest::StatusCode::CONFLICT,
+            "{method} {endpoint}: {text}"
+        );
+        assert!(text.contains("owner-only"), "{method} {endpoint}: {text}");
+    }
+    Ok(())
+}
+
+async fn assert_outside_run_mcp_refused(
+    targets: &[(&str, swarm_app::HubMcpTarget)],
+    repo: &str,
+    run: &str,
+    path: &str,
+) -> Res<()> {
+    use swarm_app::handle_hub_mcp_message;
+
+    let mcp_outside = [
+        ("register_repo", json!({ "path": path })),
+        ("apply_run", json!({ "run_id": run })),
+        ("land_pr", json!({ "run_id": run })),
+        (
+            "start_pr_babysitter",
+            json!({ "repo_id": repo, "pr_number": 9 }),
+        ),
+        (
+            "step_pr_babysitter",
+            json!({ "id": format!("{repo}-pr-9") }),
+        ),
+        (
+            "stop_pr_babysitter",
+            json!({ "id": format!("{repo}-pr-9") }),
+        ),
+        ("gc_workspaces", json!({ "dry_run": true })),
+    ];
+    for (kind, target) in targets {
+        for (tool, args) in &mcp_outside {
+            let reply = handle_hub_mcp_message(
+                target,
+                &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":tool,"arguments":args}}),
+            )
+            .await
+            .ok_or("no reply")?;
+            assert_eq!(reply["result"]["isError"], true, "{kind}/{tool}: {reply}");
+            let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+            assert!(text.contains("owner-only"), "{kind}/{tool}: {text}");
+        }
+        for (tool, args) in [("list_repos", json!({})), ("doctor", json!({}))] {
+            let reply = handle_hub_mcp_message(
+                target,
+                &json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":args}}),
+            )
+            .await
+            .ok_or("no reply")?;
+            assert_eq!(reply["result"]["isError"], false, "{kind}/{tool}: {reply}");
+        }
+    }
+    Ok(())
+}
+
+async fn assert_agent_card_reject_refused(
+    http: &reqwest::Client,
+    url: &str,
+    tok: &str,
+    targets: &[(&str, swarm_app::HubMcpTarget)],
+    run_id: &str,
+    card_id: &str,
+) -> Res<()> {
+    use swarm_app::handle_hub_mcp_message;
+
+    let rej_http = http
+        .post(format!(
+            "{url}/api/runs/{run_id}/decisions/{card_id}/resolve"
+        ))
+        .bearer_auth(tok)
+        .header("x-swarm-actor", "agent")
+        .json(&json!({ "approved": false }))
+        .send()
+        .await?;
+    let st = rej_http.status();
+    let body = rej_http.text().await?;
+    assert_eq!(st, reqwest::StatusCode::CONFLICT, "{body}");
+    assert!(body.contains("owner-only"), "{body}");
+    for (kind, target) in targets {
+        let reply = handle_hub_mcp_message(
+            target,
+            &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"resolve_decision","arguments":{"run_id":run_id,"card_id":card_id,"approved":false}}}),
+        )
+        .await
+        .ok_or("no reply")?;
+        assert_eq!(reply["result"]["isError"], true, "{kind} reject: {reply}");
+        let text = reply["result"]["content"][0]["text"].as_str().unwrap_or("");
+        assert!(text.contains("owner-only"), "{kind} reject: {text}");
+    }
+    Ok(())
+}
+
+/// Real HTTP + `hub-mcp` (both `Local` and `Http` targets) drill for authority boundaries:
+/// - Spoofing engine-internal `X-Swarm-Actor: coordinator` over HTTP is rejected with 400.
+/// - Every outside-live-run mutating operation is refused for agents with 409 / MCP `owner-only`.
+/// - Agent rejection of a pending budget card is refused over both HTTP and `hub-mcp`; owner
+///   cancelling a run supersedes all pending cards in both `run.db` and `hub.db`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn outside_live_run_mutations_and_card_reject_are_owner_only_across_http_and_mcp() -> Res<()>
+{
+    use std::sync::Arc;
+    use swarm_app::HubMcpTarget;
+
+    let h = Hub::new().await?;
+    let listener = bind_loopback(0).await?;
+    let url = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
+    let server = tokio::spawn(serve_loopback(Arc::clone(&h.service), listener));
+    let repo = h.register().await?;
+    let launch = json!({ "repo_id": repo, "goal": "done", "rigour": "tweak" });
+    let (_, launched) = h.call(Method::POST, "/api/runs", Some(launch)).await?;
+    let run = launched["run_id"].as_str().ok_or("no run_id")?.to_owned();
+    h.wait_state(&run, RunState::is_terminal).await?;
+
+    let http = reqwest::Client::builder().no_proxy().build()?;
+    let tok = h.service.hub_token().to_owned();
+    let spoof = http
+        .post(format!("{url}/api/runs/{run}/tickets/t1/retry"))
+        .bearer_auth(&tok)
+        .header("x-swarm-actor", "coordinator")
+        .send()
+        .await?;
+    assert_eq!(spoof.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let path = h.repo.to_string_lossy().into_owned();
+    assert_outside_run_http_refused(&http, &url, &tok, &repo, &run, &path).await?;
+    let client = HubHttpClient::connect_for_home(&url, &h.home)
+        .await?
+        .ok_or("hub unreachable")?;
+    let targets = [
+        ("local", HubMcpTarget::Local(Arc::clone(&h.service))),
+        ("http", HubMcpTarget::Http(client)),
+    ];
+    assert_outside_run_mcp_refused(&targets, &repo, &run, &path).await?;
+
+    // Owner (no X-Swarm-Actor header) can still apply and gc.
+    let (status, _) = h
+        .call(Method::POST, &format!("/api/runs/{run}/apply"), None)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = h
+        .call(Method::POST, "/api/gc", Some(json!({ "dry_run": true })))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    // Pending budget card: agent reject refused over HTTP & MCP; owner cancel supersedes.
+    let cap_launch = json!({
+        "repo_id": repo,
+        "goal": "cap",
+        "rigour": "fast",
+        "max_cost_usd": 1.5
+    });
+    let (_, cap_run) = h.call(Method::POST, "/api/runs", Some(cap_launch)).await?;
+    let cap_id = cap_run["run_id"].as_str().ok_or("no run_id")?.to_owned();
+    h.wait_state(&cap_id, |s| s == RunState::Paused).await?;
+    let (_, before) = h
+        .call(
+            Method::GET,
+            &format!("/api/decisions?run_id={cap_id}"),
+            None,
+        )
+        .await?;
+    let card_id = before["decisions"][0]["card"]["id"]
+        .as_str()
+        .ok_or("no card")?
+        .to_owned();
+    assert_eq!(before["decisions"][0]["card"]["status"], "pending");
+    assert_agent_card_reject_refused(&http, &url, &tok, &targets, &cap_id, &card_id).await?;
+
+    let (status, _) = h
+        .call(Method::POST, &format!("/api/runs/{cap_id}/cancel"), None)
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    h.wait_state(&cap_id, RunState::is_terminal).await?;
+    let (_, after) = h
+        .call(
+            Method::GET,
+            &format!("/api/decisions?run_id={cap_id}"),
+            None,
+        )
+        .await?;
+    assert_eq!(after["decisions"][0]["card"]["status"], "rejected");
+    assert_eq!(
+        after["decisions"][0]["card"]["resolution_choice"],
+        "superseded"
+    );
+
+    server.abort();
+    h.shutdown().await;
+    Ok(())
+}

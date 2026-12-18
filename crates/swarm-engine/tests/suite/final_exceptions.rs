@@ -172,6 +172,7 @@ async fn fast_check_missing_tool_pauses_and_reruns_the_check_on_approval() -> Re
             &card.id,
             DecisionResolution {
                 approved: true,
+                choice: Some("Approve & Re-run".to_owned()),
                 ..DecisionResolution::default()
             },
         )
@@ -388,6 +389,7 @@ async fn final_pass_with_env_fault_anywhere_pauses_as_environment_fault() -> Res
             &card.id,
             DecisionResolution {
                 approved: true,
+                choice: Some("Approve & Re-run".to_owned()),
                 ..DecisionResolution::default()
             },
         )

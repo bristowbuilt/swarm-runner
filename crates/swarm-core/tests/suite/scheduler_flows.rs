@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use swarm_core::error::CoreError;
-use swarm_core::gates::{DecisionKind, DecisionStatus, ProofKind};
+use swarm_core::gates::{DecisionKind, ProofKind};
 use swarm_core::ids::{RepoId, RunId, SpecId};
 use swarm_core::ports::{CheckStatus, TurnStatus};
 use swarm_core::scheduler::{
@@ -12,8 +12,8 @@ use swarm_core::types::{BudgetConfig, ModelFamily, Rigour};
 
 use crate::support::{
     R, SPEC_AUTHOR, adv, commit, fast_check, final_check, finish_ticket, launch, lock_spec, member,
-    no_coordinator_wake, opened_card, pass_final_checks, resolve, sha, signoff, snapshot,
-    three_families, ticket, tid, tree, two_families,
+    no_coordinator_wake, opened_card, pass_final_checks, sha, signoff, snapshot, three_families,
+    ticket, tid, tree, two_families,
 };
 
 #[test]
@@ -334,7 +334,7 @@ fn missing_tool_pauses_on_an_environment_card_instead_of_bouncing_builder() -> R
         Some(CheckStatus::MissingTool)
     );
 
-    resolve(&mut snap, &card, DecisionStatus::Approved, None)?;
+    crate::authority_rules::approve_choice(&mut snap, &card, "Approve & Re-run")?;
     assert_eq!(snap.state, before);
     let bounced = fast_check(&mut snap, "t1", 'a', CheckStatus::Failed)?;
     assert_eq!(
@@ -360,7 +360,7 @@ fn final_check_environment_failure_pauses_and_approval_resumes_verification() ->
     let card = opened_card(&actions)?;
     assert!(no_coordinator_wake(&actions), "{actions:?}");
     assert_eq!(snap.pause_reason, Some(PauseReason::EnvironmentFault));
-    resolve(&mut snap, &card, DecisionStatus::Approved, None)?;
+    crate::authority_rules::approve_choice(&mut snap, &card, "Approve & Re-run")?;
     assert_eq!(snap.state, RunState::FinalVerification);
     Ok(())
 }

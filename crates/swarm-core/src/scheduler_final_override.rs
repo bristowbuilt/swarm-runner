@@ -261,6 +261,24 @@ fn validate_card_approval(
                 .to_owned(),
         ));
     }
+    let approve_choices: Vec<&str> = card
+        .options
+        .iter()
+        .map(String::as_str)
+        .filter(|opt| !is_cancel_choice(Some(opt)))
+        .collect();
+    if choice.is_none_or(|s| s.trim().is_empty()) && approve_choices.len() > 1 {
+        let listed = approve_choices
+            .iter()
+            .map(|opt| format!("'{opt}'"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(CoreError::InvalidConfig(format!(
+            "decision card '{}' offers multiple approval choices; specify a choice (one of: \
+             {listed})",
+            card.id
+        )));
+    }
     match card.kind {
         DecisionKind::BudgetPause => {
             if has_reassignment || has_drop_judge {

@@ -358,6 +358,7 @@ async fn multi_batch_fault_and_budget_expiry_resume_at_remaining_batches() -> Re
             &diff_card.id,
             DecisionResolution {
                 approved: true,
+                choice: Some("Approve & Re-run".to_owned()),
                 ..DecisionResolution::default()
             },
         )
@@ -395,6 +396,7 @@ async fn multi_batch_fault_and_budget_expiry_resume_at_remaining_batches() -> Re
             &timeout_card.id,
             DecisionResolution {
                 approved: true,
+                choice: Some("Approve & Re-run".to_owned()),
                 ..DecisionResolution::default()
             },
         )

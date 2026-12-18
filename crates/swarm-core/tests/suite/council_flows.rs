@@ -205,7 +205,8 @@ fn fix_rounds_run_up_to_three_times_then_escalation_card_waives_the_council_gate
     );
 
     assert!(adv(&mut snap, crate::support::owner_resumed()).is_err());
-    let done = resolve(&mut snap, &card_id, DecisionStatus::Approved, None)?;
+    assert!(resolve(&mut snap, &card_id, DecisionStatus::Approved, None).is_err());
+    let done = crate::authority_rules::approve_choice(&mut snap, &card_id, "Waive Blind Council")?;
     assert_eq!(
         done,
         vec![SchedulerAction::CompleteRun {

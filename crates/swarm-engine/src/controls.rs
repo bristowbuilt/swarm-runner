@@ -17,6 +17,16 @@ use crate::model_controls::validate_reassignment;
 use crate::model_router::resolve_model_choice;
 use crate::time::now_utc;
 
+/// Normalises any external control actor (`"owner"` or `"agent"`). Never allows an external
+/// caller to supply the engine-internal `"coordinator"` actor.
+fn normalize_external_actor(actor: &str) -> &'static str {
+    if actor.trim().eq_ignore_ascii_case("owner") {
+        "owner"
+    } else {
+        "agent"
+    }
+}
+
 /// Validated input to [`EngineManager::reassign_model`].
 #[derive(Debug, Clone)]
 pub struct ReassignModelSpec {
@@ -104,7 +114,7 @@ impl EngineManager {
         }
         let event = SchedulerEvent::StepRerunRequested {
             step_id: step.to_owned(),
-            actor: actor.to_owned(),
+            actor: normalize_external_actor(actor).to_owned(),
             inflight: Vec::new(),
         };
         self.submit(run_id, event).await
@@ -115,7 +125,7 @@ impl EngineManager {
         self.advance(
             run_id,
             SchedulerEvent::OwnerPaused {
-                actor: actor.to_owned(),
+                actor: normalize_external_actor(actor).to_owned(),
             },
         )
         .await
@@ -130,7 +140,7 @@ impl EngineManager {
         self.submit(
             run_id,
             SchedulerEvent::OwnerResumed {
-                actor: actor.to_owned(),
+                actor: normalize_external_actor(actor).to_owned(),
             },
         )
         .await
@@ -145,7 +155,7 @@ impl EngineManager {
         self.advance(
             run_id,
             SchedulerEvent::OwnerCancelled {
-                actor: actor.to_owned(),
+                actor: normalize_external_actor(actor).to_owned(),
             },
         )
         .await
@@ -162,7 +172,7 @@ impl EngineManager {
             run_id,
             SchedulerEvent::TicketRetried {
                 ticket_id: ticket.clone(),
-                actor: actor.to_owned(),
+                actor: normalize_external_actor(actor).to_owned(),
             },
         )
         .await
@@ -179,7 +189,7 @@ impl EngineManager {
             run_id,
             SchedulerEvent::TicketCancelled {
                 ticket_id: ticket.clone(),
-                actor: actor.to_owned(),
+                actor: normalize_external_actor(actor).to_owned(),
             },
         )
         .await
@@ -199,7 +209,7 @@ impl EngineManager {
             SchedulerEvent::RunSteered {
                 channel: channel.to_owned(),
                 message: message.to_owned(),
-                actor: actor.to_owned(),
+                actor: normalize_external_actor(actor).to_owned(),
             },
         )
         .await
@@ -214,11 +224,7 @@ impl EngineManager {
         resolution: DecisionResolution,
         actor: &str,
     ) -> Result<(), EngineError> {
-        let actor = if actor.trim().eq_ignore_ascii_case("owner") {
-            "owner"
-        } else {
-            "agent"
-        };
+        let actor = normalize_external_actor(actor);
         let status = if resolution.approved {
             DecisionStatus::Approved
         } else {
@@ -278,7 +284,8 @@ impl EngineManager {
                 snap.state.as_str()
             )));
         }
-        if !spec.actor.trim().eq_ignore_ascii_case("owner") && spec.override_family_rule {
+        let actor = normalize_external_actor(&spec.actor);
+        if actor != "owner" && spec.override_family_rule {
             return Err(EngineError::Conflict(
                 "overriding cross-family model rules is owner-only; the owner must approve \
                  it in the Hub UI or local CLI, never through MCP"
@@ -312,7 +319,7 @@ impl EngineManager {
             model: choice.model,
             family: choice.family,
             family_rule_override,
-            actor: spec.actor,
+            actor: actor.to_owned(),
             reason: spec.reason,
             created_at_utc: now_utc(),
         };

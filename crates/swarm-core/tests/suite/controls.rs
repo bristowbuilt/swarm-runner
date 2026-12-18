@@ -10,6 +10,7 @@ use swarm_core::scheduler::{RunState, SchedulerAction, SchedulerEvent, WorkflowS
 use swarm_core::ticket::TicketState;
 use swarm_core::types::{ModelFamily, Rigour, RoleId};
 
+use crate::authority_rules::approve_choice;
 use crate::support::{
     R, adv, finding, launch, member, resolve, sha, snapshot, ticket, tid, tree, two_families,
 };
@@ -444,7 +445,7 @@ fn spec_review_fault_replaces_stale_followup_and_preserves_round_zero() -> R {
             rerun: fresh_act.clone(),
         },
     )?;
-    let actions = crate::support::resolve(&mut snap, &card, DecisionStatus::Approved, None)?;
+    let actions = approve_choice(&mut snap, &card, "rerun")?;
     assert!(
         actions.contains(&fresh_act),
         "updated SpecReview followup must replace stale rerun: {actions:?}"
@@ -485,7 +486,7 @@ fn stale_duplicate_turn_fault_after_card_approval_is_refused() -> R {
     adv(&mut snap, fail(0, "turn-90", j0_act.clone()))?;
     adv(&mut snap, fail(1, "turn-91", j1_act))?;
     let card_id = snap.pending_card().ok_or("card")?.id.clone();
-    resolve(&mut snap, &card_id, DecisionStatus::Approved, None)?;
+    approve_choice(&mut snap, &card_id, "rerun")?;
     assert!(
         adv(&mut snap, fail(0, "turn-90", j0_act)).is_err(),
         "stale duplicate fault for already-resolved turn-90 must be refused"

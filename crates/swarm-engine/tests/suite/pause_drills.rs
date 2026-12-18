@@ -64,6 +64,7 @@ async fn approve(
 ) -> Res<()> {
     let ok = DecisionResolution {
         approved: true,
+        choice: Some("Approve & Re-run".to_owned()),
         ..DecisionResolution::default()
     };
     engine.resolve_decision(run, &card.id, ok).await?;

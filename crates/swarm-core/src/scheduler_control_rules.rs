@@ -17,10 +17,21 @@ use crate::spec::SpecState;
 use crate::ticket::TicketState;
 use crate::types::{AGENT_MAX_TURN_CAP_MULTIPLIER, ModelFamily, RoleId, VerifierLens};
 
+/// Internal engine-assigned actor for `@coordinator`'s own in-run exception replies
+/// (`retry_ticket`, `cancel_ticket`). Never accepted from HTTP (`X-Swarm-Actor`), `hub-mcp`,
+/// or external `EngineManager` controls, and never grants owner privileges.
+pub const INTERNAL_COORDINATOR_ACTOR: &str = "coordinator";
+
 /// Whether `actor` is the human owner (case-insensitive `"owner"`). Any other value fails closed
 /// to non-owner (`agent`) authority.
 pub(crate) fn is_owner_actor(actor: &str) -> bool {
     actor.trim().eq_ignore_ascii_case("owner")
+}
+
+/// Whether `actor` is the engine's own in-run `@coordinator` role applying an in-flight
+/// exception decision (`TicketRetried` / `TicketCancelled`).
+pub(crate) fn is_in_run_coordinator_actor(actor: &str) -> bool {
+    actor == INTERNAL_COORDINATOR_ACTOR
 }
 
 /// Whether an agent (`hub-mcp`) may run a mutating run/ticket/model control on `snapshot`.
@@ -56,11 +67,12 @@ pub fn require_agent_control_allowed(
     Ok(())
 }
 
-/// Only a per-worker turn-cap `BudgetPause` card (when the run's cost ceiling has not also
-/// tripped, the agent's 3x turn ceiling has not been reached, and no explicit owner pause is
-/// active) may be resolved by an agent. Every other pending card — cost-cap budget, turn-cap
-/// at/above the agent ceiling, legacy untagged budget, gate override, council escalation, or
-/// environment fault (including halt and `baseline_red`) — is owner-only in both directions.
+/// Only a per-worker turn-cap `BudgetPause` card (when a run's initial turn cap is recorded,
+/// the run's cost ceiling has not also tripped, the agent's 3x turn ceiling has not been reached,
+/// and no explicit owner pause is active) may be approved by an agent. Rejecting any card is
+/// always owner-only, and every other pending card — cost-cap budget, turn-cap at/above the
+/// agent ceiling, legacy untagged or no-initial-cap budget, gate override, council escalation,
+/// or environment fault (including halt and `baseline_red`) — is owner-only.
 pub fn is_agent_resolvable_card(snapshot: &RunSnapshot, card: &DecisionCard) -> bool {
     card.kind == DecisionKind::BudgetPause
         && card.gate_id.as_deref() == Some(BUDGET_TURN_CAP_GATE_ID)
@@ -71,11 +83,11 @@ pub fn is_agent_resolvable_card(snapshot: &RunSnapshot, card: &DecisionCard) -> 
 
 /// Scheduler-owned authority gate for resolving a decision card.
 ///
-/// Owners (`actor == "owner"`) may resolve any card. Non-owners (`"agent"`) may never raise
-/// `max_cost_usd`, raise `max_turns_per_worker` past `3x` the run's initial turn cap, waive a
-/// check, override a cross-family rule, proceed past a red baseline, drop a blind judge, or
-/// approve/reject any card other than a per-worker turn-cap `BudgetPause` below the agent
-/// turn ceiling (with no cost ceiling trip and no explicit owner pause).
+/// Owners (`actor == "owner"`) may resolve any card. Non-owners (`"agent"`) may never reject any
+/// card (cancelling the run), raise `max_cost_usd`, raise `max_turns_per_worker` past `3x` the
+/// run's recorded initial turn cap, waive a check, override a cross-family rule, proceed past a
+/// red baseline, drop a blind judge, or approve any card other than a per-worker turn-cap
+/// `BudgetPause` below the agent turn ceiling (with no cost ceiling trip and no owner pause).
 #[expect(
     clippy::too_many_arguments,
     reason = "single scheduler authority gate inspects the full resolution payload"
@@ -100,6 +112,14 @@ pub fn check_decision_resolution_authority(
         event: "DecisionResolved".to_owned(),
         reason,
     };
+    if status != DecisionStatus::Approved {
+        return Err(refuse(format!(
+            "rejecting decision card '{}' (cancelling the run) is owner-only: an agent may \
+             never reject any decision card; the owner must answer it in the Hub UI or local CLI, \
+             never through MCP",
+            card.id
+        )));
+    }
     if new_max_cost_usd.is_some() {
         return Err(refuse(
             "raising max_cost_usd is owner-only; the owner must approve it in the Hub UI or \
@@ -134,62 +154,69 @@ pub fn check_decision_resolution_authority(
         ));
     }
     if !is_agent_resolvable_card(snapshot, card) {
-        let verb = if status == DecisionStatus::Approved {
-            "approve"
-        } else {
-            "reject"
-        };
-        let detail = if snapshot.pause_reason == Some(PauseReason::OwnerRequested) {
-            format!(
-                "run '{}' is paused by the owner (owner-only): an agent cannot {verb} decision \
-                 card '{}'; wait for the owner in the Hub UI or local CLI",
-                snapshot.run_id, card.id
-            )
-        } else if card.kind == DecisionKind::BudgetPause
-            && card.gate_id.as_deref() == Some(BUDGET_TURN_CAP_GATE_ID)
-            && !is_cost_cap_tripped(snapshot)
-            && is_agent_turn_cap_ceiling_reached(snapshot)
-        {
-            let initial = snapshot.initial_max_turns_per_worker();
-            let ceiling = snapshot.agent_max_turns_per_worker_ceiling();
-            format!(
-                "decision card '{}' reached the agent turn-cap ceiling ({ceiling} turns; \
-                 {AGENT_MAX_TURN_CAP_MULTIPLIER}x the run's initial cap of {initial}): raising \
-                 max_turns_per_worker further or rejecting it is owner-only; the owner must \
-                 answer it in the Hub UI or local CLI, never through MCP",
-                card.id
-            )
-        } else if card.kind == DecisionKind::BudgetPause {
-            format!(
-                "decision card '{}' is a cost-cap budget pause (owner-only): an agent cannot \
-                 {verb} it or raise max_cost_usd; the owner must answer it in the Hub UI or \
-                 local CLI, never through MCP",
-                card.id
-            )
-        } else {
-            format!(
-                "decision card '{}' ({:?}) is an owner gate decision: an agent cannot {verb} it; \
-                 the owner must answer it in the Hub UI or local CLI, never through MCP",
-                card.id, card.kind
-            )
-        };
-        return Err(refuse(detail));
+        return Err(refuse(owner_card_refusal_detail(snapshot, card)));
     }
-    if status == DecisionStatus::Approved
-        && let Some(requested) = new_max_turns_per_worker
+    if let Some(requested) = new_max_turns_per_worker
+        && let Some((initial, ceiling)) = snapshot
+            .initial_max_turns_per_worker()
+            .zip(snapshot.agent_max_turns_per_worker_ceiling())
+        && requested > ceiling
     {
-        let ceiling = snapshot.agent_max_turns_per_worker_ceiling();
-        if requested > ceiling {
-            let initial = snapshot.initial_max_turns_per_worker();
-            return Err(refuse(format!(
-                "raising max_turns_per_worker to {requested} exceeds the agent turn-cap ceiling \
-                 of {ceiling} ({AGENT_MAX_TURN_CAP_MULTIPLIER}x the run's initial cap of \
-                 {initial}): higher turn caps are owner-only; the owner must approve it in the \
-                 Hub UI or local CLI, never through MCP"
-            )));
-        }
+        return Err(refuse(format!(
+            "raising max_turns_per_worker to {requested} exceeds the agent turn-cap ceiling \
+             of {ceiling} ({AGENT_MAX_TURN_CAP_MULTIPLIER}x the run's initial cap of \
+             {initial}): higher turn caps are owner-only; the owner must approve it in the \
+             Hub UI or local CLI, never through MCP"
+        )));
     }
     Ok(())
+}
+
+fn owner_card_refusal_detail(snapshot: &RunSnapshot, card: &DecisionCard) -> String {
+    if snapshot.pause_reason == Some(PauseReason::OwnerRequested) {
+        format!(
+            "run '{}' is paused by the owner (owner-only): an agent cannot approve decision \
+             card '{}'; wait for the owner in the Hub UI or local CLI",
+            snapshot.run_id, card.id
+        )
+    } else if card.kind == DecisionKind::BudgetPause
+        && card.gate_id.as_deref() == Some(BUDGET_TURN_CAP_GATE_ID)
+        && !is_cost_cap_tripped(snapshot)
+        && is_agent_turn_cap_ceiling_reached(snapshot)
+    {
+        if let Some((initial, ceiling)) = snapshot
+            .initial_max_turns_per_worker()
+            .zip(snapshot.agent_max_turns_per_worker_ceiling())
+        {
+            format!(
+                "decision card '{}' reached the agent turn-cap ceiling ({ceiling} turns; \
+                 {AGENT_MAX_TURN_CAP_MULTIPLIER}x the run's initial cap of {initial}): \
+                 raising max_turns_per_worker further is owner-only; the owner must answer it \
+                 in the Hub UI or local CLI, never through MCP",
+                card.id
+            )
+        } else {
+            format!(
+                "decision card '{}' is on a run with no recorded initial turn cap \
+                 (owner-only): an agent cannot approve it; the owner must answer it in the \
+                 Hub UI or local CLI, never through MCP",
+                card.id
+            )
+        }
+    } else if card.kind == DecisionKind::BudgetPause {
+        format!(
+            "decision card '{}' is a cost-cap budget pause (owner-only): an agent cannot \
+             approve it or raise max_cost_usd; the owner must answer it in the Hub UI or \
+             local CLI, never through MCP",
+            card.id
+        )
+    } else {
+        format!(
+            "decision card '{}' ({:?}) is an owner gate decision: an agent cannot approve it; \
+             the owner must answer it in the Hub UI or local CLI, never through MCP",
+            card.id, card.kind
+        )
+    }
 }
 
 /// Validates and authorises a steering message inside the scheduler. Owners may steer any
@@ -385,8 +412,8 @@ pub(crate) fn apply_model_reassignment(
                     event: "ModelReassigned".to_owned(),
                     reason: format!(
                         "cannot reassign '{judge}' from family {current_family:?} to {:?} while \
-                         its blind council turn in '{}' is in flight; wait for the turn to \
-                         finish (or pause the run first)",
+                         its blind council turn in '{}' is in flight; wait for the turn to finish, \
+                         then reassign (pausing holds follow-up work, not an in-flight turn)",
                         reassignment.family, round.id
                     ),
                 });

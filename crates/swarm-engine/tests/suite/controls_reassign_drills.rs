@@ -181,6 +181,7 @@ async fn reassign_validates_symmetric_authors_pre_council_judges_and_verifier_ro
             &card.id,
             DecisionResolution {
                 approved: true,
+                choice: Some("Approve & Re-run".to_owned()),
                 ..DecisionResolution::default()
             },
         )
@@ -283,6 +284,7 @@ async fn verifier_role_reassignment_with_override_updates_expected_judges_and_co
             &card.id,
             DecisionResolution {
                 approved: true,
+                choice: Some("Approve & Re-run".to_owned()),
                 ..DecisionResolution::default()
             },
         )

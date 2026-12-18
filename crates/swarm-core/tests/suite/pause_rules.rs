@@ -206,8 +206,9 @@ fn a_failed_coordinator_turn_reruns_its_own_exception() -> R {
         rerun: SchedulerAction::WakeCoordinatorException(exc.clone()),
     };
     let card = opened_card(&adv(&mut snap, failed)?)?;
+    assert!(resolve(&mut snap, &card, DecisionStatus::Approved, None).is_err());
     assert_eq!(
-        resolve(&mut snap, &card, DecisionStatus::Approved, None)?,
+        crate::authority_rules::approve_choice(&mut snap, &card, "Approve & Re-run")?,
         vec![
             SchedulerAction::ResumeRun,
             SchedulerAction::WakeCoordinatorException(exc)
@@ -430,17 +431,23 @@ fn budget_card_authority_enforces_dual_cause_upgrade_and_legacy_fail_closed() ->
         snap.pending_card().and_then(|c| c.gate_id.as_deref()),
         Some(BUDGET_TURN_CAP_GATE_ID)
     );
-    // Agent can reject a pure turn-cap budget card (clone check).
+    // Agent can never reject any card (even a pure turn-cap card below the 3x ceiling).
     let mut reject_clone = snap.clone();
-    resolve_budget_as(
+    let reject_err = resolve_budget_as(
         &mut reject_clone,
         &card_id,
         DecisionStatus::Rejected,
         None,
         None,
         "agent",
-    )?;
-    assert_eq!(reject_clone.state, RunState::Cancelled);
+    )
+    .err()
+    .ok_or("agent reject of turn-cap card must be refused")?;
+    assert!(
+        reject_err.to_string().contains("owner-only"),
+        "{reject_err}"
+    );
+    assert_eq!(reject_clone.state, RunState::Paused);
 
     // 2. Legacy untagged BudgetPause (gate_id: None) fails closed for agent approve & reject.
     let mut legacy = snap.clone();

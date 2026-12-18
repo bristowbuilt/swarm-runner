@@ -32,7 +32,8 @@ use crate::ticket::Ticket;
 
 pub use crate::scheduler_budget::{budget_status_note, cost_ceiling_launch_note};
 pub use crate::scheduler_control_rules::{
-    check_decision_resolution_authority, is_agent_resolvable_card, require_agent_control_allowed,
+    INTERNAL_COORDINATOR_ACTOR, check_decision_resolution_authority, is_agent_resolvable_card,
+    require_agent_control_allowed,
 };
 pub use crate::scheduler_messages::{
     DiffReviewFollowup, FinalCheckResult as FinalCheckOutcome, JudgeFollowup, SchedulerAction,
