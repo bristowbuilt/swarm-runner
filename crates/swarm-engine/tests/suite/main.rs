@@ -16,6 +16,7 @@ mod plan_gate;
 mod respec;
 mod restart_gc;
 mod review_coverage;
+mod review_trust;
 mod seam_baseline_cards_drills;
 mod seam_checks_drills;
 mod seam_council_drills;

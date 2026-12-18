@@ -85,7 +85,7 @@ const TOOL_DOCS: [(&str, &str); 16] = [
     (SUBMIT_BUILD, "Finish the build: {summary}."),
     (
         SUBMIT_SPEC_VERDICT,
-        "3-point verdict: {correctness, simplicity, scope_fit}; each \"pass\" or {\"revise\": \"...\"}.",
+        "3-point verdict: {correctness, simplicity, scope_fit, reviewed_files: [...]}; each axis \"pass\" or {\"revise\": \"...\"}.",
     ),
     (
         SUBMIT_DIFF_SIGNOFF,

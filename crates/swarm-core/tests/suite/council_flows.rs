@@ -252,3 +252,39 @@ fn formal_single_family_degrades_cleanly_after_budget_raise() -> R {
     );
     Ok(())
 }
+
+#[test]
+fn judges_without_recorded_coverage_fail_closed_and_escalate() -> R {
+    let mut snap = formal_run_in_council()?;
+    let round_id = round_id(&snap)?;
+    let expected = snap
+        .council
+        .as_ref()
+        .ok_or("no council")?
+        .expected_judges
+        .clone();
+    for (name, family) in expected {
+        adv(
+            &mut snap,
+            SchedulerEvent::CouncilJudgeSubmitted {
+                round_id: round_id.clone(),
+                judge: name,
+                judge_family: family,
+                findings: Vec::new(),
+                coverage: None,
+            },
+        )?;
+    }
+    assert_eq!(snap.state, RunState::Paused);
+    assert_eq!(snap.pause_reason, Some(PauseReason::CouncilEscalated));
+    let round = snap.council.as_ref().ok_or("no council")?;
+    assert_eq!(round.status, CouncilStatus::Escalated);
+    assert!(matches!(
+        round.evaluate(),
+        swarm_core::council::CouncilOutcome::IncompleteCoverage { .. }
+    ));
+    let card = snap.pending_card().ok_or("expected escalation card")?;
+    assert_eq!(card.kind, DecisionKind::CouncilEscalation);
+    assert!(card.body.contains("no review coverage recorded"));
+    Ok(())
+}

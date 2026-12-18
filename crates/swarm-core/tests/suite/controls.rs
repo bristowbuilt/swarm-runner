@@ -247,7 +247,7 @@ fn environment_fault_card_choices_waive_and_proceed_without_judge_enforce_rules(
             judge: member("judge-1-1")?,
             judge_family: ModelFamily::Claude,
             findings: vec![finding(FindingSeverity::P2, "src/a.rs")],
-            coverage: None,
+            coverage: Some(swarm_core::council::ReviewCoverage::default()),
         },
     )?;
     let judge2_step = SchedulerAction::StartBlindCouncil {

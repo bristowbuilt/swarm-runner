@@ -241,6 +241,7 @@ fn final_res(
         status,
         summary: summary.to_owned(),
         output: Some(format!("{summary} detail")),
+        failure_signature: None,
         duration_ms: 1,
         env_keys: vec!["PATH".to_owned()],
         timestamp_utc: "2026-12-17T00:00:01Z".to_owned(),

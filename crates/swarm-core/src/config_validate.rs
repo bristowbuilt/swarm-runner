@@ -83,6 +83,9 @@ pub(crate) fn reject_untrusted_repo_settings(repo: &ConfigLayer) -> Result<(), C
         return reject("budget.turn_inactivity_minutes");
     }
     reject_repo_env(&repo.env)?;
+    if !repo.review.generated_patterns.is_empty() {
+        return reject("review.generated_patterns");
+    }
     if repo.models.auto_failover.is_some() {
         return reject("models.auto_failover");
     }

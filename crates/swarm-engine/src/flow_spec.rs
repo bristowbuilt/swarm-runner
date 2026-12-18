@@ -9,8 +9,10 @@ use swarm_core::gates::ProofKind;
 use swarm_core::ids::{CommitSha, MemberName, SpecId, TicketId};
 use swarm_core::paths::{is_protected_swarm_config, normalize_repo_path, verify_owned_paths};
 use swarm_core::ports::{CheckOutcome, CheckStatus, Fault};
-use swarm_core::scheduler::{CoordinatorException, SchedulerAction, SchedulerEvent};
-use swarm_core::spec::{RedTestEvidence, SpecRecord, SpecState, SpecVerdict};
+use swarm_core::scheduler::{
+    CoordinatorException, DiffReviewFollowup, SchedulerAction, SchedulerEvent,
+};
+use swarm_core::spec::{CriterionVerdict, RedTestEvidence, SpecRecord, SpecState, SpecVerdict};
 use swarm_core::ticket::compose_ticket_prompt;
 use swarm_core::types::{RoleId, VerifierLens};
 use swarm_git::tree::{changed_files_between, hash_spec_files};
@@ -20,9 +22,13 @@ use crate::error::EngineError;
 use crate::prompts::{
     SUBMIT_SPEC, SUBMIT_SPEC_VERDICT, SpecReply, SpecVerdictReply, reply_contract,
 };
-use crate::review_input::{MAX_REVIEW_BATCH_BYTES, ReviewPacket};
+use crate::review_batches::run_verifier_batches;
+use crate::review_input::ReviewPacket;
 use crate::supervisor::TurnSpec;
 use crate::time::{now_utc, scoped_name, short_uuid};
+
+/// Bounded follow-up turns for a spec reviewer that left hand-written files unreviewed.
+const MAX_SPEC_COVERAGE_FOLLOWUPS: usize = 2;
 
 pub(crate) fn spec_author_name(ticket: &TicketId) -> Result<MemberName, EngineError> {
     Ok(MemberName::parse(&scoped_name("spec", ticket.as_str()))?)
@@ -193,6 +199,7 @@ fn combined_outcome(
             .map(|o| o.env_keys.clone())
             .unwrap_or_default(),
         artifact_commit: None,
+        failure_signature: None,
     }
 }
 
@@ -223,11 +230,13 @@ fn combine_red_tests(commands: &[Vec<String>], runs: Vec<RedTestEvidence>) -> Re
     out
 }
 
-/// `DispatchVerifier(SpecReview)`: a 3-point verdict from a family other than the author's.
+/// `DispatchVerifier(SpecReview)`: a 3-point verdict from a family other than the author's,
+/// with the same `reviewed_files` coverage tracking and bounded follow-ups as `DiffReview`.
 pub(crate) async fn review(
     ctx: &Arc<RunCtx>,
     ticket_id: &TicketId,
     commit: &CommitSha,
+    followup: Option<DiffReviewFollowup>,
 ) -> Result<(), EngineError> {
     let snap = ctx.snap();
     let spec = snap
@@ -244,7 +253,7 @@ pub(crate) async fn review(
         ticket_id: ticket_id.clone(),
         lens: VerifierLens::SpecReview,
         commit_sha: commit.clone(),
-        followup: None,
+        followup: followup.clone(),
     };
     let mut turn = TurnSpec::new(member.clone(), RoleId::Verifier, worktree, step);
     turn.lens = Some(VerifierLens::SpecReview);
@@ -267,40 +276,18 @@ pub(crate) async fn review(
         .unwrap_or_else(|| ctx.base_sha.clone());
     let packet = ReviewPacket::build(
         ctx.repo_path(),
+        ctx.base_sha.as_str(),
         from.as_str(),
         commit.as_str(),
         &ctx.config.review.generated_patterns,
     )
     .await?;
-    let batches = packet.batches(MAX_REVIEW_BATCH_BYTES);
-    let manifest = packet.format_manifest();
     turn.contract = reply_contract(
         SUBMIT_SPEC_VERDICT,
-        r#"{"correctness": "pass", "simplicity": "pass", "scope_fit": {"revise": "..."}}"#,
+        r#"{"correctness": "pass", "simplicity": "pass", "scope_fit": {"revise": "..."}, "reviewed_files": ["tests/x.rs"]}"#,
     );
-    let mut final_parsed = None;
-    for (idx, batch) in batches.iter().enumerate() {
-        let batch_note = if batches.len() > 1 {
-            format!(" (batch {} of {})", idx + 1, batches.len())
-        } else {
-            String::new()
-        };
-        turn.brief = format!(
-            "{brief}\n{manifest}\n## Spec diff{batch_note}\n```diff\n{}```\n",
-            batch.render_diff()
-        );
-        let Some(parsed) = ctx.run_turn_parsed::<SpecVerdictReply>(&turn).await? else {
-            return Ok(());
-        };
-        let all_pass = matches!(parsed.correctness, swarm_core::spec::CriterionVerdict::Pass)
-            && matches!(parsed.simplicity, swarm_core::spec::CriterionVerdict::Pass)
-            && matches!(parsed.scope_fit, swarm_core::spec::CriterionVerdict::Pass);
-        final_parsed = Some(parsed);
-        if !all_pass {
-            break;
-        }
-    }
-    let Some(parsed) = final_parsed else {
+    let Some(parsed) = run_spec_review_batches(ctx, &mut turn, &brief, &packet, followup).await?
+    else {
         return Ok(());
     };
     let verdict = SpecVerdict {
@@ -326,6 +313,74 @@ pub(crate) async fn review(
         file_hashes,
     });
     Ok(())
+}
+
+async fn run_spec_review_batches(
+    ctx: &Arc<RunCtx>,
+    turn: &mut TurnSpec,
+    brief: &str,
+    packet: &ReviewPacket,
+    followup: Option<DiffReviewFollowup>,
+) -> Result<Option<SpecVerdictReply>, EngineError> {
+    let manifest = packet.format_manifest();
+    let Some(outcome) = run_verifier_batches::<SpecVerdictReply, _, _, _>(
+        ctx,
+        turn,
+        packet,
+        followup,
+        MAX_SPEC_COVERAGE_FOLLOWUPS,
+        |batch, idx, total| {
+            let batch_note = if total > 1 {
+                format!(" (batch {idx} of {total})")
+            } else {
+                String::new()
+            };
+            format!(
+                "{brief}\n{manifest}\n## Spec diff{batch_note}\n```diff\n{}```\n\nInclude \
+                 `reviewed_files` with the exact repo-relative paths of every hand-written file \
+                 you reviewed.\n",
+                batch.render_diff()
+            )
+        },
+        |batch, idx, total, missing| {
+            let batch_note = if total > 1 {
+                format!(" (follow-up batch {idx} of {total})")
+            } else {
+                " (follow-up for unreviewed files)".to_owned()
+            };
+            format!(
+                "{brief}\n{manifest}\n## Spec diff{batch_note}\nYour previous verdict missed \
+                 these hand-written files: {}.\nReview them below and list them in \
+                 `reviewed_files`:\n```diff\n{}```\n",
+                missing.join(", "),
+                batch.render_diff()
+            )
+        },
+        |reply| (reply.reviewed_files.as_slice(), spec_reply_all_pass(reply)),
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let mut reply = outcome.last_reply.unwrap_or(SpecVerdictReply {
+        correctness: CriterionVerdict::Pass,
+        simplicity: CriterionVerdict::Pass,
+        scope_fit: CriterionVerdict::Pass,
+        reviewed_files: Vec::new(),
+    });
+    if spec_reply_all_pass(&reply) && !outcome.unreviewed.is_empty() {
+        reply.scope_fit = CriterionVerdict::Revise(format!(
+            "incomplete spec review: unreviewed hand-written file(s): {}",
+            outcome.unreviewed.join(", ")
+        ));
+    }
+    Ok(Some(reply))
+}
+
+const fn spec_reply_all_pass(reply: &SpecVerdictReply) -> bool {
+    matches!(reply.correctness, CriterionVerdict::Pass)
+        && matches!(reply.simplicity, CriterionVerdict::Pass)
+        && matches!(reply.scope_fit, CriterionVerdict::Pass)
 }
 
 #[cfg(test)]

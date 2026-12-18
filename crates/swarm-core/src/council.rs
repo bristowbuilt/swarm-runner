@@ -381,10 +381,15 @@ impl CouncilRound {
             let unreviewed_by_judge: BTreeMap<MemberName, Vec<String>> = self
                 .expected_judges
                 .iter()
-                .filter_map(|(judge, _)| {
-                    let cov = self.judge_coverage.get(judge)?;
-                    let missing = cov.unreviewed_files();
-                    (!missing.is_empty()).then(|| (judge.clone(), missing))
+                .filter_map(|(judge, _)| match self.judge_coverage.get(judge) {
+                    Some(cov) => {
+                        let missing = cov.unreviewed_files();
+                        (!missing.is_empty()).then(|| (judge.clone(), missing))
+                    }
+                    None => Some((
+                        judge.clone(),
+                        vec!["(no review coverage recorded)".to_owned()],
+                    )),
                 })
                 .collect();
             if !unreviewed_by_judge.is_empty() {
@@ -411,10 +416,13 @@ impl CouncilRound {
 
     /// Plain-words per-judge coverage summary for cards and reports.
     pub fn coverage_summary(&self) -> String {
-        if self.judge_coverage.is_empty() && self.dropped_judges.is_empty() {
+        if self.judge_coverage.is_empty()
+            && self.dropped_judges.is_empty()
+            && self.submitted_judges.is_empty()
+        {
             return String::new();
         }
-        let mut lines = Vec::with_capacity(self.judge_coverage.len() + 1);
+        let mut lines = Vec::with_capacity(self.expected_judges.len() + 1);
         if !self.dropped_judges.is_empty() {
             let dropped: Vec<&str> = self
                 .dropped_judges
@@ -430,18 +438,26 @@ impl CouncilRound {
         }
         for (judge, _) in &self.expected_judges {
             let Some(cov) = self.judge_coverage.get(judge) else {
+                if self.submitted_judges.contains(judge) {
+                    lines.push(format!("- @{judge}: no review coverage recorded"));
+                }
                 continue;
+            };
+            let gen_note = if cov.generated_files.is_empty() {
+                String::new()
+            } else {
+                format!("; {} generated excluded", cov.generated_files.len())
             };
             let missing = cov.unreviewed_files();
             if missing.is_empty() {
                 lines.push(format!(
-                    "- @{judge}: reviewed {}/{} hand-written file(s) (complete)",
+                    "- @{judge}: reviewed {}/{} hand-written file(s) (complete{gen_note})",
                     cov.reviewed_files.len(),
                     cov.files_to_review.len()
                 ));
             } else {
                 lines.push(format!(
-                    "- @{judge}: reviewed {}/{} hand-written file(s); unreviewed: {}",
+                    "- @{judge}: reviewed {}/{} hand-written file(s){gen_note}; unreviewed: {}",
                     cov.reviewed_files.len(),
                     cov.files_to_review.len(),
                     missing.join(", ")

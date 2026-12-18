@@ -75,7 +75,12 @@ impl Fixture {
             false,
         )?;
         for (name, family) in &judges {
-            council.record_judge_submission(name, family, vec![], None)?;
+            council.record_judge_submission(
+                name,
+                family,
+                vec![],
+                Some(swarm_core::council::ReviewCoverage::default()),
+            )?;
         }
         Ok(Self {
             run_id: RunId::parse("run-1")?,

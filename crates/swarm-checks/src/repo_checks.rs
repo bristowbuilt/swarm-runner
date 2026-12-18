@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 
+use swarm_core::baseline::{CommandFailure, build_failure_signature, strip_structured_report};
 use swarm_core::ids::CommitSha;
 use swarm_core::ports::{CheckOutcome, CheckStatus};
 
@@ -33,28 +34,7 @@ pub(crate) async fn run_configured_checks(
 ) -> Result<CheckOutcome, CheckError> {
     let cmds = commands_for(ctx, mode);
     if cmds.is_empty() {
-        if mode == JigMode::Fast
-            && jig_outcome.is_none()
-            && !ctx.effective_config.checks.full.is_empty()
-        {
-            return Ok(ctx.outcome(
-                mode.proof_kind(),
-                CheckStatus::Passed,
-                "fast check: no fast jigs or [checks].fast configured (deferred to [checks].full)"
-                    .to_owned(),
-                None,
-                0,
-            ));
-        }
-        return Ok(jig_outcome.unwrap_or_else(|| {
-            ctx.outcome(
-                mode.proof_kind(),
-                CheckStatus::MissingTool,
-                "no jig configured or detected; set [project].jigs in .swarm.toml".to_owned(),
-                None,
-                0,
-            )
-        }));
+        return Ok(no_configured_commands(ctx, mode, jig_outcome));
     }
 
     let subst_base = base.unwrap_or(&ctx.base_sha).as_str();
@@ -64,6 +44,7 @@ pub(crate) async fn run_configured_checks(
     let mut status = CheckStatus::Passed;
     let mut duration_ms = 0u64;
     let mut lines = Vec::with_capacity(cmds.len());
+    let mut raw_failures: Vec<(String, String, bool)> = Vec::new();
     let mut parts: Vec<(bool, String)> = jig_outcome
         .iter()
         .filter_map(|j| Some((j.status == CheckStatus::Passed, j.output_excerpt.clone()?)))
@@ -93,9 +74,13 @@ pub(crate) async fn run_configured_checks(
         duration_ms = duration_ms.saturating_add(res.duration_ms);
         let label = cmd.join(" ");
         lines.push(format!("`{label}`: {}", describe(one, &res.exit)));
+        if one != CheckStatus::Passed {
+            raw_failures.push((label.clone(), res.output.clone(), res.truncated));
+        }
+        let cleaned = strip_structured_report(&res.output);
         parts.push((
             one == CheckStatus::Passed,
-            format!("== {label} ==\n{}", res.output.trim()),
+            format!("== {label} ==\n{}", cleaned.trim()),
         ));
         status = status.worst(one);
     }
@@ -111,14 +96,73 @@ pub(crate) async fn run_configured_checks(
         Some(j) => format!("{}; checks: {checks_summary}", j.summary),
         None => format!("{} checks: {checks_summary}", mode.as_str()),
     };
-    Ok(ctx.outcome_with_env(
-        mode.proof_kind(),
+    let kind = mode.proof_kind();
+    let failure_signature = (final_status == CheckStatus::Failed).then(|| {
+        merge_failure_signature(
+            &kind,
+            jig_outcome.and_then(|j| j.failure_signature),
+            &raw_failures,
+        )
+    });
+    let mut outcome = ctx.outcome_with_env(
+        kind,
         final_status,
         summary,
         kept_output(&parts),
         final_duration,
         swarm_sandbox::env_var_names(&env),
-    ))
+    );
+    outcome.failure_signature = failure_signature;
+    Ok(outcome)
+}
+
+fn merge_failure_signature(
+    kind: &swarm_core::gates::ProofKind,
+    jig_sig: Option<swarm_core::baseline::FailureSignature>,
+    raw_failures: &[(String, String, bool)],
+) -> swarm_core::baseline::FailureSignature {
+    let mut sig = jig_sig.unwrap_or_else(|| build_failure_signature(kind, &[]));
+    if !raw_failures.is_empty() {
+        let refs: Vec<CommandFailure<'_>> = raw_failures
+            .iter()
+            .map(|(label, out, truncated)| CommandFailure {
+                label,
+                output: out,
+                truncated: *truncated,
+            })
+            .collect();
+        sig.merge(build_failure_signature(kind, &refs));
+    }
+    sig
+}
+
+fn no_configured_commands(
+    ctx: &CheckContext,
+    mode: JigMode,
+    jig_outcome: Option<CheckOutcome>,
+) -> CheckOutcome {
+    if mode == JigMode::Fast
+        && jig_outcome.is_none()
+        && !ctx.effective_config.checks.full.is_empty()
+    {
+        return ctx.outcome(
+            mode.proof_kind(),
+            CheckStatus::Passed,
+            "fast check: no fast jigs or [checks].fast configured (deferred to [checks].full)"
+                .to_owned(),
+            None,
+            0,
+        );
+    }
+    jig_outcome.unwrap_or_else(|| {
+        ctx.outcome(
+            mode.proof_kind(),
+            CheckStatus::MissingTool,
+            "no jig configured or detected; set [project].jigs in .swarm.toml".to_owned(),
+            None,
+            0,
+        )
+    })
 }
 
 fn substitute_token(arg: &str, base_sha: &str) -> String {

@@ -135,6 +135,88 @@ fi
 
 failed=""
 ran_any=""
+report=""
+report_nl="
+"
+
+append_report() {
+  if [ -n "$1" ]; then
+    report="${report}${1}${report_nl}"
+  fi
+}
+
+sanitize_out() {
+  printf '%s\n' "$1" | grep -Ev '^__SWARM_CHECK_REPORT_' || true
+}
+
+record_stage_details() {
+  stage="$1"
+  body="$2"
+  append_report "stage:${stage}"
+  parsed=$(printf '%s\n' "$body" | awk '
+    /^__SWARM_CHECK_REPORT_/ { next }
+    {
+      l = $0
+      sub(/^[[:space:]]+/, "", l)
+      sub(/[[:space:]]+$/, "", l)
+      if (l == "") next
+      if (!seen[l]++) {
+        if (n < 200) { print "detail:" l; n++ }
+        else trunc = 1
+      }
+    }
+    END { if (trunc) print "truncated:1" }
+  ')
+  append_report "$parsed"
+}
+
+record_pytest() {
+  parsed=$(printf '%s\n' "$1" | awk '
+    /^__SWARM_CHECK_REPORT_/ { next }
+    /^FAILED / {
+      node = $0
+      sub(/^FAILED /, "", node)
+      sub(/ - .*$/, "", node)
+      sub(/^[[:space:]]+/, "", node)
+      sub(/[[:space:]]+$/, "", node)
+      if (node != "" && substr(node, 1, 1) != "(" && !seen_t[node]++) {
+        tests[++t_n] = node
+      }
+      next
+    }
+    /^ERROR / { has_error = 1 }
+    /[0-9]+ failed/ {
+      line = $0
+      if (line ~ /[0-9]+ error/) has_error = 1
+      if (match(line, /[0-9]+ failed/)) {
+        s = substr(line, RSTART, RLENGTH)
+        sub(/ failed$/, "", s)
+        sum_failed = s + 0
+      }
+    }
+    {
+      l = $0
+      sub(/^[[:space:]]+/, "", l)
+      sub(/[[:space:]]+$/, "", l)
+      if (l != "" && !seen_d[l]++) {
+        if (d_n < 200) details[++d_n] = l
+        else d_trunc = 1
+      }
+    }
+    END {
+      if (has_error == 0 && sum_failed > 0 && t_n == sum_failed) {
+        print "stage:python:pytest"
+        for (i = 1; i <= t_n; i++) print "test:" tests[i]
+      } else {
+        print "stage:python:pytest_error"
+        for (i = 1; i <= t_n; i++) print "test:" tests[i]
+        for (i = 1; i <= d_n; i++) print "detail:" details[i]
+        if (d_trunc) print "truncated:1"
+      }
+    }
+  ')
+  append_report "$parsed"
+}
 
 # Runs a python tool from .venv/bin, PATH, `python -m <tool>`, or `uv run --offline --no-sync`.
 # Returns 127 when the tool is not available.
@@ -182,7 +264,10 @@ run_py_tool() {
   fi
 
   echo "python jig: ${tool} failed (exit ${rc}):"
-  printf '%s\n' "$out" | tail -n 40
+  sanitize_out "$out" | tail -n 40
+  if [ "$tool" = "pytest" ]; then
+    record_pytest "$out"
+  fi
   failed=1
   return 1
 }
@@ -257,7 +342,9 @@ if [ "$rc_ruff" -eq 127 ] && { [ -f "$dir/ruff.toml" ] || [ -f "$dir/.ruff.toml"
 elif [ "$rc_ruff" -ne 127 ]; then
   ran_any=1
   if [ "$rc_ruff" -ne 0 ]; then
-    cat "$tmp_dir/ruff.out"
+    ruff_out=$(cat "$tmp_dir/ruff.out")
+    sanitize_out "$ruff_out"
+    record_stage_details "python:ruff" "$ruff_out"
     failed=1
   fi
 fi
@@ -273,7 +360,9 @@ fi
 if [ "$type_ran" = "1" ]; then
   ran_any=1
   if [ "$type_fail" = "1" ]; then
-    cat "$tmp_dir/type.out"
+    type_out=$(cat "$tmp_dir/type.out")
+    sanitize_out "$type_out"
+    record_stage_details "python:typecheck" "$type_out"
     failed=1
   fi
 fi
@@ -288,12 +377,14 @@ if [ -z "$ran_any" ] && [ -n "$py_bin" ]; then
   echo "+ python -m compileall -q ."
   if ! out=$(cd "$dir" && "$py_bin" -m compileall -q -x '(^|/)(\.venv|venv|\.git|__pycache__)(/|$)' . 2>&1 </dev/null); then
     echo "python jig: python compileall syntax check failed:"
-    printf '%s\n' "$out" | tail -n 40
+    sanitize_out "$out" | tail -n 40
+    record_stage_details "python:compileall" "$out"
     failed=1
   fi
 fi
 
 if [ -n "$failed" ]; then
+  printf '__SWARM_CHECK_REPORT_BEGIN__\n%s__SWARM_CHECK_REPORT_END__\n' "$report"
   exit 1
 fi
 exit 0

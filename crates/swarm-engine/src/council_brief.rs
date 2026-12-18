@@ -54,7 +54,6 @@ pub(crate) fn extract_run_facts(
         .count();
     let reduced_council = round
         .and_then(CouncilRound::reduced_record)
-        .or_else(|| snap.reduced_councils.last().cloned())
         .map(|rec| (rec.active_judges, rec.configured_judges));
     JudgeBriefFacts {
         baseline_failures,
@@ -181,23 +180,42 @@ pub(crate) fn compose_blind_judge_brief_with_facts(
         "\nThe working directory is a `.git`-free export of the finished code (you may read any \
          file in it). ",
     );
-    if batch_total > 1 {
-        let _ = writeln!(
-            out,
-            "This change is delivered in {batch_total} unclipped diff batches; this is batch \
-             {batch_index} of {batch_total} covering: {}.",
-            batch
-                .files
-                .iter()
-                .map(|p| format!("`{p}`"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
-    } else {
-        out.push_str(
-            "Every hand-written changed file's complete diff against the starting point follows \
-             below (nothing is clipped).\n",
-        );
+    let batch_files = batch
+        .files
+        .iter()
+        .map(|p| format!("`{p}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let is_subset = missing_followup.is_some() || batch.files.len() < packet.hand_written.len();
+    match (batch_total > 1, is_subset) {
+        (true, true) => {
+            let _ = writeln!(
+                out,
+                "The remaining hand-written files to review are delivered in {batch_total} \
+                 unclipped diff batches; this is batch {batch_index} of {batch_total} covering: \
+                 {batch_files}."
+            );
+        }
+        (true, false) => {
+            let _ = writeln!(
+                out,
+                "This change is delivered in {batch_total} unclipped diff batches; this is batch \
+                 {batch_index} of {batch_total} covering: {batch_files}."
+            );
+        }
+        (false, true) => {
+            let _ = writeln!(
+                out,
+                "The complete unclipped diff for the remaining hand-written file(s) \
+                 ({batch_files}) follows below (nothing is clipped)."
+            );
+        }
+        (false, false) => {
+            out.push_str(
+                "Every hand-written changed file's complete diff against the starting point \
+                 follows below (nothing is clipped).\n",
+            );
+        }
     }
 
     if batch.chunks.is_empty() {
@@ -302,7 +320,7 @@ fn final_check_lines(snap: &RunSnapshot) -> Vec<String> {
 mod tests {
     use swarm_core::ids::{CommitSha, RepoId, RunId, TreeOid};
     use swarm_core::scheduler::RunSnapshot;
-    use swarm_core::types::{BudgetConfig, Rigour};
+    use swarm_core::types::{BudgetConfig, ModelFamily, Rigour};
 
     use super::{
         JudgeBriefFacts, OVERRIDE_REASON_BYTES, compose_blind_judge_brief_with_facts,
@@ -318,7 +336,7 @@ mod tests {
             Rigour::Fast,
             CommitSha::parse(&"a".repeat(40))?,
             TreeOid::parse(&"b".repeat(40))?,
-            Vec::new(),
+            vec![ModelFamily::Claude, ModelFamily::OpenAi],
             Vec::new(),
             BudgetConfig::default(),
         )?;
@@ -357,7 +375,7 @@ mod tests {
             Rigour::Fast,
             CommitSha::parse(&"a".repeat(40))?,
             TreeOid::parse(&"b".repeat(40))?,
-            Vec::new(),
+            vec![ModelFamily::Claude, ModelFamily::OpenAi],
             Vec::new(),
             BudgetConfig::default(),
         )?;
@@ -396,6 +414,76 @@ mod tests {
                 "brief leaked {forbidden}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn full_later_round_ignores_prior_reduced_councils_and_followup_brief_names_subset()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use swarm_core::controls::ReducedCouncilRecord;
+        use swarm_core::council::CouncilRound;
+        use swarm_core::ids::MemberName;
+
+        let mut snap = RunSnapshot::new(
+            RepoId::parse("repo")?,
+            RunId::parse("run-3")?,
+            Rigour::Standard,
+            CommitSha::parse(&"a".repeat(40))?,
+            TreeOid::parse(&"b".repeat(40))?,
+            vec![ModelFamily::Claude, ModelFamily::OpenAi],
+            Vec::new(),
+            BudgetConfig::default(),
+        )?;
+        snap.reduced_councils.push(ReducedCouncilRecord {
+            round_id: "council-1".to_owned(),
+            configured_judges: 2,
+            active_judges: 1,
+            dropped_judges: Vec::new(),
+            degraded_single_family: true,
+        });
+        let full_round = CouncilRound::new(
+            "council-2".to_owned(),
+            CommitSha::parse(&"c".repeat(40))?,
+            TreeOid::parse(&"d".repeat(40))?,
+            1,
+            3,
+            vec![
+                (MemberName::parse("judge-2-1")?, ModelFamily::Claude),
+                (MemberName::parse("judge-2-2")?, ModelFamily::OpenAi),
+            ],
+            false,
+        )?;
+        let facts = super::extract_run_facts(&snap, Some(&full_round));
+        assert_eq!(facts.reduced_council, None);
+
+        let packet = ReviewPacket {
+            hand_written: ["src/one.rs", "src/two.rs"]
+                .into_iter()
+                .map(|p| ReviewFile {
+                    path: p.to_owned(),
+                    added_lines: Some(1),
+                    deleted_lines: Some(0),
+                    is_binary: false,
+                    diff: format!("diff --git a/{p} b/{p}\n+pub fn x() {{}}\n"),
+                })
+                .collect(),
+            generated: Vec::new(),
+        };
+        let missing = vec!["src/two.rs".to_owned()];
+        let batches = packet.batches_for_paths(&missing, 1024);
+        assert_eq!(batches.len(), 1);
+        let brief = compose_blind_judge_brief_with_facts(
+            "Ship feature",
+            &snap,
+            &facts,
+            &packet,
+            &batches[0],
+            1,
+            1,
+            Some(&missing),
+        );
+        assert!(!brief.contains("Every hand-written changed file's complete diff"));
+        assert!(brief.contains("remaining hand-written file(s) (`src/two.rs`)"));
         Ok(())
     }
 }

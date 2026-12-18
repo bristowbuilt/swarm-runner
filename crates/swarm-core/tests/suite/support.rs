@@ -115,6 +115,7 @@ pub(crate) fn launch(snap: &mut RunSnapshot, tickets: Vec<Ticket>) -> Result<Act
             output: None,
             duration_ms: 0,
             env_keys: Vec::new(),
+            failure_signature: None,
             timestamp_utc: TS.to_owned(),
         },
     )
@@ -386,7 +387,7 @@ pub(crate) fn judge(
             judge: name,
             judge_family: family,
             findings,
-            coverage: None,
+            coverage: Some(swarm_core::council::ReviewCoverage::default()),
         },
     )?)
 }

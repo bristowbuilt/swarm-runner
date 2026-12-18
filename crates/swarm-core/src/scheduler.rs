@@ -85,6 +85,7 @@ impl WorkflowScheduler {
                 output,
                 duration_ms,
                 env_keys,
+                failure_signature,
                 timestamp_utc,
             } => handle_baseline_checked(
                 snapshot,
@@ -97,6 +98,7 @@ impl WorkflowScheduler {
                     output,
                     duration_ms,
                     env_keys,
+                    failure_signature,
                     timestamp_utc,
                 },
             ),
@@ -253,6 +255,7 @@ impl WorkflowScheduler {
                     output,
                     duration_ms,
                     env_keys,
+                    failure_signature: None,
                     timestamp_utc,
                 };
                 handle_final_check_completed(snapshot, payload)

@@ -70,17 +70,18 @@ const GENERATED_PATTERNS: &[&str] = &[
 ];
 
 /// Classifies `path` as generated/vendored (returning the reason) or hand-written (`None`).
-/// `.gitattributes` itself is always treated as hand-written so attribute edits are reviewed.
+/// Config files that govern the run (`.gitattributes`, `.swarm.toml`, and `.swarm/**`) are
+/// always treated as hand-written so changes to them are always reviewed.
 pub(crate) fn classify_generated(
     path: &str,
     linguist_generated: &BTreeSet<String>,
     extra_patterns: &[String],
 ) -> Option<String> {
     let norm = normalize_repo_path(path).unwrap_or_else(|| path.to_owned());
-    let basename = norm.rsplit('/').next().unwrap_or(&norm);
-    if basename.eq_ignore_ascii_case(".gitattributes") {
+    if is_always_hand_written(&norm) {
         return None;
     }
+    let basename = norm.rsplit('/').next().unwrap_or(&norm);
     if linguist_generated.contains(path) || linguist_generated.contains(&norm) {
         return Some("linguist-generated".to_owned());
     }
@@ -99,4 +100,12 @@ pub(crate) fn classify_generated(
         }
     }
     None
+}
+
+fn is_always_hand_written(norm: &str) -> bool {
+    let basename = norm.rsplit('/').next().unwrap_or(norm);
+    basename.eq_ignore_ascii_case(".gitattributes")
+        || basename.eq_ignore_ascii_case(".swarm.toml")
+        || norm == ".swarm"
+        || norm.starts_with(".swarm/")
 }
