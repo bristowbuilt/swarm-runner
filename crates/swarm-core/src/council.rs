@@ -379,9 +379,10 @@ impl CouncilRound {
 
         if confirmed_ids.is_empty() {
             let unreviewed_by_judge: BTreeMap<MemberName, Vec<String>> = self
-                .judge_coverage
+                .expected_judges
                 .iter()
-                .filter_map(|(judge, cov)| {
+                .filter_map(|(judge, _)| {
+                    let cov = self.judge_coverage.get(judge)?;
                     let missing = cov.unreviewed_files();
                     (!missing.is_empty()).then(|| (judge.clone(), missing))
                 })
@@ -410,11 +411,27 @@ impl CouncilRound {
 
     /// Plain-words per-judge coverage summary for cards and reports.
     pub fn coverage_summary(&self) -> String {
-        if self.judge_coverage.is_empty() {
+        if self.judge_coverage.is_empty() && self.dropped_judges.is_empty() {
             return String::new();
         }
-        let mut lines = Vec::with_capacity(self.judge_coverage.len());
-        for (judge, cov) in &self.judge_coverage {
+        let mut lines = Vec::with_capacity(self.judge_coverage.len() + 1);
+        if !self.dropped_judges.is_empty() {
+            let dropped: Vec<&str> = self
+                .dropped_judges
+                .iter()
+                .map(|d| d.member.as_str())
+                .collect();
+            lines.push(format!(
+                "- Reduced council: proceeded without {} ({} of {} configured judge(s) active)",
+                dropped.join(", "),
+                self.expected_judges.len(),
+                self.configured_judge_count()
+            ));
+        }
+        for (judge, _) in &self.expected_judges {
+            let Some(cov) = self.judge_coverage.get(judge) else {
+                continue;
+            };
             let missing = cov.unreviewed_files();
             if missing.is_empty() {
                 lines.push(format!(

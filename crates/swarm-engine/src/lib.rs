@@ -12,6 +12,7 @@ mod controls;
 mod coordinator;
 mod council;
 mod council_brief;
+mod council_fix;
 mod env_driver;
 mod error;
 mod final_checks;

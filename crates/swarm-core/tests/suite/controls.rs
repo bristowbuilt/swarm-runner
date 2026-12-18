@@ -263,6 +263,7 @@ fn environment_fault_card_choices_waive_and_proceed_without_judge_enforce_rules(
         judges: vec![(member("judge-1-2")?, ModelFamily::Gemini)],
         head_sha: sha('2')?,
         code_tree_oid: tree('2')?,
+        followup: None,
     };
     adv(
         &mut snap,

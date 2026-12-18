@@ -1,5 +1,4 @@
-//! `CouncilRunner`: blind judges on a `.git`-free export, the Stage-2 trace audit, and the
-//! bounded council fix round.
+//! `CouncilRunner`: blind judges on a `.git`-free export and the Stage-2 trace audit.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -10,21 +9,17 @@ use std::time::Duration;
 use swarm_core::council::{
     AuditVerdict, CouncilFinding, CouncilPlan, CouncilRound, JudgeFindingInput, ReviewCoverage,
 };
-use swarm_core::ids::{CommitSha, MemberName, TicketId, TreeOid};
-use swarm_core::paths::{verify_builder_paths, verify_protected_check_paths};
-use swarm_core::scheduler::{SchedulerAction, SchedulerEvent};
-use swarm_core::spec::SpecState;
+use swarm_core::ids::{CommitSha, MemberName, TreeOid};
+use swarm_core::scheduler::{JudgeFollowup, SchedulerAction, SchedulerEvent};
 use swarm_core::types::{ModelFamily, RoleId, VerifierLens};
-use swarm_git::tree::{changed_files_between, hash_spec_files};
 use tokio::task::JoinSet;
 
-use crate::context::{RunCtx, lock};
+use crate::context::RunCtx;
 use crate::council_brief::compose_blind_judge_brief;
+pub(crate) use crate::council_fix::fix;
 use crate::error::EngineError;
-use crate::merge::{Landing, land, locked_spec_paths};
 use crate::prompts::{
-    AuditItem, AuditReply, BuildReply, JudgeReply, SUBMIT_AUDIT_VERDICTS, SUBMIT_BLIND_FINDINGS,
-    SUBMIT_BUILD, parse_reply, reply_contract,
+    AuditItem, AuditReply, JudgeReply, SUBMIT_AUDIT_VERDICTS, SUBMIT_BLIND_FINDINGS, reply_contract,
 };
 use crate::review_input::{
     MAX_REVIEW_BATCH_BYTES, ReviewPacket, record_turn_coverage, recorded_turn_duration,
@@ -48,6 +43,7 @@ pub(crate) async fn start(
     judges: Vec<(MemberName, ModelFamily)>,
     head: &CommitSha,
     tree: &TreeOid,
+    followup: Option<JudgeFollowup>,
 ) -> Result<(), EngineError> {
     let export_id = format!("{round_id}-{}", short_uuid(8));
     let export = ctx
@@ -76,10 +72,21 @@ pub(crate) async fn start(
             judges: vec![(judge.clone(), family.clone())],
             head_sha: head.clone(),
             code_tree_oid: tree.clone(),
+            followup: followup.clone(),
         };
         let round_id = round_id.to_owned();
+        let followup = followup.clone();
         set.spawn(async move {
-            judge_turn(&ctx, &round_id, (judge, family), path, &packet, step).await
+            judge_turn(
+                &ctx,
+                &round_id,
+                (judge, family),
+                path,
+                &packet,
+                step,
+                followup,
+            )
+            .await
         });
     }
     let mut first_error = None;
@@ -100,6 +107,7 @@ async fn judge_turn(
     export: PathBuf,
     packet: &ReviewPacket,
     step: SchedulerAction,
+    followup: Option<JudgeFollowup>,
 ) -> Result<(), EngineError> {
     let active_family = match active_round(ctx, round_id) {
         Some(round) => match round.expected_judges.iter().find(|(m, _)| m == &judge) {
@@ -118,52 +126,62 @@ async fn judge_turn(
         r#"{"findings": [{"severity": "P1", "file_path": "src/x.rs", "summary": "..."}], "reviewed_files": ["src/x.rs"]}"#,
     );
     let budget = ctx.turn_timeout_for(Some(VerifierLens::BlindJudge));
-    let mut spent = Duration::ZERO;
-    let files_to_review = packet.review_paths();
-    let generated_files = packet.generated_paths();
-    let mut covered: BTreeSet<String> = BTreeSet::new();
-    let mut findings: Vec<JudgeFindingInput> = Vec::new();
+    let mut state = JudgeState {
+        spent: Duration::ZERO,
+        covered: followup
+            .as_ref()
+            .map(|f| f.covered_files.iter().cloned().collect())
+            .unwrap_or_default(),
+        findings: followup
+            .as_ref()
+            .map(|f| f.findings.clone())
+            .unwrap_or_default(),
+        files: packet.review_paths(),
+        generated: packet.generated_paths(),
+    };
+    let mut followups = followup.as_ref().map_or(0usize, |f| {
+        usize::try_from(f.followup_round)
+            .unwrap_or(0)
+            .saturating_sub(1)
+    });
 
-    let batches = packet.batches(MAX_REVIEW_BATCH_BYTES);
-    for (idx, batch) in batches.iter().enumerate() {
-        let remaining = budget.saturating_sub(spent);
-        if idx > 0 && remaining.is_zero() {
-            break;
+    if followup.is_none() {
+        let batches = packet.batches(MAX_REVIEW_BATCH_BYTES);
+        for (idx, batch) in batches.iter().enumerate() {
+            let remaining = budget.saturating_sub(state.spent);
+            if idx > 0 && remaining.is_zero() {
+                break;
+            }
+            turn.brief =
+                compose_blind_judge_brief(ctx, packet, batch, idx + 1, batches.len(), None);
+            if !run_judge_batch(ctx, &turn, remaining, &mut state).await? {
+                return Ok(());
+            }
         }
-        let _cap = TurnTimeoutCap::new(ctx.run_id.clone(), judge.clone(), remaining);
-        turn.brief = compose_blind_judge_brief(ctx, packet, batch, idx + 1, batches.len(), None);
-        let Some((parsed, step_id)) = run_parsed_with_step::<JudgeReply>(ctx, &turn).await? else {
-            return Ok(());
-        };
-        let turn_cov = ReviewCoverage::from_submission(
-            files_to_review.clone(),
-            generated_files.clone(),
-            &parsed.reviewed_files,
-        );
-        record_turn_coverage(ctx, &step_id, &turn_cov).await?;
-        spent = spent.saturating_add(recorded_turn_duration(ctx, &step_id).await);
-        covered.extend(turn_cov.reviewed_files);
-        push_unique_findings(&mut findings, parsed.findings);
     }
 
-    let mut followups = 0usize;
     loop {
-        let missing = unreviewed_from(&files_to_review, &covered);
+        let missing = unreviewed_from(&state.files, &state.covered);
         if missing.is_empty() || followups >= MAX_COVERAGE_FOLLOWUPS {
             break;
         }
-        let remaining = budget.saturating_sub(spent);
-        if remaining.is_zero() {
+        if budget.saturating_sub(state.spent).is_zero() {
             break;
         }
         followups += 1;
         let follow_batches = packet.batches_for_paths(&missing, MAX_REVIEW_BATCH_BYTES);
         for (idx, batch) in follow_batches.iter().enumerate() {
-            let remaining = budget.saturating_sub(spent);
+            let remaining = budget.saturating_sub(state.spent);
             if remaining.is_zero() {
                 break;
             }
-            let _cap = TurnTimeoutCap::new(ctx.run_id.clone(), judge.clone(), remaining);
+            if let SchedulerAction::StartBlindCouncil { followup: slot, .. } = &mut turn.step {
+                *slot = Some(JudgeFollowup {
+                    covered_files: state.covered.iter().cloned().collect(),
+                    findings: state.findings.clone(),
+                    followup_round: u32::try_from(followups).unwrap_or(u32::MAX),
+                });
+            }
             turn.brief = compose_blind_judge_brief(
                 ctx,
                 packet,
@@ -172,33 +190,55 @@ async fn judge_turn(
                 follow_batches.len(),
                 Some(&missing),
             );
-            let Some((parsed, step_id)) = run_parsed_with_step::<JudgeReply>(ctx, &turn).await?
-            else {
+            if !run_judge_batch(ctx, &turn, remaining, &mut state).await? {
                 return Ok(());
-            };
-            let turn_cov = ReviewCoverage::from_submission(
-                files_to_review.clone(),
-                generated_files.clone(),
-                &parsed.reviewed_files,
-            );
-            record_turn_coverage(ctx, &step_id, &turn_cov).await?;
-            spent = spent.saturating_add(recorded_turn_duration(ctx, &step_id).await);
-            covered.extend(turn_cov.reviewed_files);
-            push_unique_findings(&mut findings, parsed.findings);
+            }
         }
     }
 
-    let claimed: Vec<String> = covered.into_iter().collect();
-    let coverage = ReviewCoverage::from_submission(files_to_review, generated_files, &claimed);
+    let claimed: Vec<String> = state.covered.into_iter().collect();
+    let coverage = ReviewCoverage::from_submission(state.files, state.generated, &claimed);
     let judge_family = ctx.member_family(&judge).await?.unwrap_or(active_family);
     ctx.send(SchedulerEvent::CouncilJudgeSubmitted {
         round_id: round_id.to_owned(),
         judge,
         judge_family,
-        findings,
+        findings: state.findings,
         coverage: Some(coverage),
     });
     Ok(())
+}
+
+struct JudgeState {
+    spent: Duration,
+    covered: BTreeSet<String>,
+    findings: Vec<JudgeFindingInput>,
+    files: Vec<String>,
+    generated: Vec<String>,
+}
+
+async fn run_judge_batch(
+    ctx: &RunCtx,
+    turn: &TurnSpec,
+    remaining: Duration,
+    state: &mut JudgeState,
+) -> Result<bool, EngineError> {
+    let _cap = TurnTimeoutCap::new(ctx.run_id.clone(), turn.member.clone(), remaining);
+    let Some((parsed, step_id)) = run_parsed_with_step::<JudgeReply>(ctx, turn).await? else {
+        return Ok(false);
+    };
+    let cov = ReviewCoverage::from_submission(
+        state.files.clone(),
+        state.generated.clone(),
+        &parsed.reviewed_files,
+    );
+    record_turn_coverage(ctx, &step_id, &cov).await?;
+    state.spent = state
+        .spent
+        .saturating_add(recorded_turn_duration(ctx, &step_id).await);
+    state.covered.extend(cov.reviewed_files);
+    push_unique_findings(&mut state.findings, parsed.findings);
+    Ok(true)
 }
 
 fn unreviewed_from(files_to_review: &[String], covered: &BTreeSet<String>) -> Vec<String> {
@@ -217,11 +257,11 @@ fn push_unique_findings(out: &mut Vec<JudgeFindingInput>, incoming: Vec<JudgeFin
     }
 }
 
-fn active_round(ctx: &RunCtx, round_id: &str) -> Option<CouncilRound> {
+pub(crate) fn active_round(ctx: &RunCtx, round_id: &str) -> Option<CouncilRound> {
     ctx.snap().council.filter(|r| r.id == round_id)
 }
 
-fn describe(findings: &[&CouncilFinding]) -> String {
+pub(crate) fn describe(findings: &[&CouncilFinding]) -> String {
     let mut out = String::new();
     for f in findings {
         let _ = writeln!(
@@ -313,153 +353,4 @@ pub(crate) async fn audit(
         });
     }
     Ok(())
-}
-
-/// `StartCouncilFixRound`: one builder fixes the confirmed findings in a fresh worktree off
-/// the round's head; the fix must pass the path fence (no locked spec file touched, no swarm
-/// config) and lands through the speculative merge train like any ticket. With `head` (a fix
-/// already made, whose landing check could not run) only the landing runs again. A bounce
-/// or error leaves no fix head or worktree behind.
-pub(crate) async fn fix(
-    ctx: &Arc<RunCtx>,
-    round_id: &str,
-    confirmed: &[u64],
-    head: Option<&CommitSha>,
-) -> Result<(), EngineError> {
-    let Some(round) = active_round(ctx, round_id) else {
-        return Ok(());
-    };
-    let fix_id = TicketId::parse(&scoped_name("fix", round_id))?;
-    let mut fix_head = head.cloned();
-    let landed = if let Some(head) = head {
-        land_fix(ctx, head).await.map(Some)
-    } else {
-        if ctx.workspaces.builders_dir().join(fix_id.as_str()).exists() {
-            ctx.workspaces.remove_ticket_worktree(&fix_id).await?;
-        }
-        fix_round(ctx, &round, confirmed, &fix_id, &mut fix_head).await
-    };
-    let landed = match landed {
-        Ok(Some(Landing::Landed(run_root, check))) => {
-            ctx.send(SchedulerEvent::CouncilFixMerged {
-                round_id: round_id.to_owned(),
-                run_root,
-                check,
-            });
-            Ok(true)
-        }
-        Ok(Some(Landing::Bounced(detail, check))) => {
-            ctx.send(SchedulerEvent::CouncilFixBounced {
-                round_id: round_id.to_owned(),
-                detail,
-                head: fix_head.clone(),
-                check,
-            });
-            Ok(false)
-        }
-        Ok(None) => Ok(false),
-        Err(err) => Err(err),
-    };
-    if !matches!(landed, Ok(true))
-        && let Some(head) = &fix_head
-    {
-        lock(&ctx.fix_heads).retain(|h| h != head);
-    }
-    if head.is_none()
-        && let Err(err) = ctx.workspaces.remove_ticket_worktree(&fix_id).await
-    {
-        tracing::debug!(%err, "fix worktree cleanup failed");
-    }
-    landed.map(drop)
-}
-
-/// Lands a fix head through the merge train. It counts as reviewed from the moment it lands:
-/// the next blind council round reviews it, and must pass before the run completes.
-async fn land_fix(ctx: &RunCtx, head: &CommitSha) -> Result<Landing, EngineError> {
-    lock(&ctx.fix_heads).push(head.clone());
-    land(ctx, head, None).await
-}
-
-/// The fix turn, fence and landing; `None` when the turn produced nothing to land.
-async fn fix_round(
-    ctx: &RunCtx,
-    round: &CouncilRound,
-    confirmed: &[u64],
-    fix_id: &TicketId,
-    fix_head: &mut Option<CommitSha>,
-) -> Result<Option<Landing>, EngineError> {
-    let findings: Vec<&CouncilFinding> = round
-        .findings
-        .iter()
-        .filter(|f| confirmed.contains(&f.id))
-        .collect();
-    let worktree = ctx.ticket_worktree(fix_id, Some(&round.head_sha)).await?;
-    let member = MemberName::parse(fix_id.as_str())?;
-    let step = SchedulerAction::StartCouncilFixRound {
-        round_id: round.id.clone(),
-        confirmed_finding_ids: confirmed.to_vec(),
-        head: None,
-    };
-    let mut turn = TurnSpec::new(member.clone(), RoleId::Builder, worktree.clone(), step);
-    turn.brief = format!(
-        "Fix these confirmed defects with the smallest correct change (do not edit locked spec \
-         test files):\n{}",
-        describe(&findings)
-    );
-    turn.contract = reply_contract(SUBMIT_BUILD, r#"{"summary": "what was fixed"}"#);
-    let Some(reply) = ctx.run_turn(&turn).await? else {
-        return Ok(None);
-    };
-    let summary = parse_reply::<BuildReply>(reply.submission.as_ref(), &reply.text)
-        .map(|r| r.summary)
-        .unwrap_or_default();
-    let message = format!(
-        "council fix({}): {}",
-        round.id,
-        summary.lines().next().unwrap_or("")
-    );
-    let head = ctx.commit_or_head(&worktree, &member, &message).await?;
-    if head == round.head_sha {
-        let detail = "the fix changed nothing".to_owned();
-        return Ok(Some(Landing::Bounced(detail, None)));
-    }
-    let violations = fix_violations(ctx, &round.head_sha, &head).await?;
-    if !violations.is_empty() {
-        let detail = format!("the fix broke the path fence: {}", violations.join("; "));
-        return Ok(Some(Landing::Bounced(detail, None)));
-    }
-    *fix_head = Some(head.clone());
-    land_fix(ctx, &head).await.map(Some)
-}
-
-/// Locked spec files changed or deleted, or swarm config touched, by `from..head`.
-async fn fix_violations(
-    ctx: &RunCtx,
-    from: &CommitSha,
-    head: &CommitSha,
-) -> Result<Vec<String>, EngineError> {
-    let repo = ctx.repo_path();
-    let changed = changed_files_between(repo, from.as_str(), head.as_str()).await?;
-    let snap = ctx.snap();
-    let locked = locked_spec_paths(&snap);
-    let mut violations: Vec<String> = verify_builder_paths(&changed, &["**".to_owned()], &locked)
-        .err()
-        .unwrap_or_default()
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    if let Err(errs) = verify_protected_check_paths(&changed, &ctx.protected_check_paths) {
-        violations.extend(errs.iter().map(ToString::to_string));
-    }
-    let hashes: BTreeMap<String, String> = hash_spec_files(repo, head.as_str(), &locked)
-        .await?
-        .into_iter()
-        .map(|(path, oid)| (path, String::from(oid)))
-        .collect();
-    for spec in snap.specs.iter().filter(|s| s.state == SpecState::Locked) {
-        if let Err(broken) = spec.verify_locked_hashes(&hashes) {
-            violations.extend(broken.into_iter().map(|p| format!("locked spec file {p}")));
-        }
-    }
-    Ok(violations)
 }

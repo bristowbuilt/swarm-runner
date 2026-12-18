@@ -357,6 +357,7 @@ impl RunLoop {
                     judges,
                     head_sha,
                     code_tree_oid,
+                    followup,
                 } => {
                     let judges: Vec<_> = judges
                         .into_iter()
@@ -371,6 +372,7 @@ impl RunLoop {
                         judges,
                         head_sha,
                         code_tree_oid,
+                        followup,
                     }
                 }
                 other if subjects(&other).iter().any(|s| busy.contains(s)) => continue,

@@ -1,13 +1,71 @@
-//! `@coordinator`'s ticket decisions: retry, re-spec and cancel.
+//! `@coordinator`'s ticket decisions: plan/append, retry, re-spec and cancel.
 
 use crate::error::CoreError;
 use crate::ids::TicketId;
+use crate::scheduler::require_state;
 use crate::scheduler_final::enter_final_verification_if_done;
 use crate::scheduler_messages::SchedulerAction;
-use crate::scheduler_tickets::{find_ticket_mut, locked_spec};
+use crate::scheduler_tickets::{find_ticket_mut, locked_spec, schedule_ready_tickets};
 use crate::scheduler_types::{RunSnapshot, RunState};
 use crate::spec::SpecState;
-use crate::ticket::TicketState;
+use crate::ticket::{Ticket, TicketDag, TicketState};
+
+/// Resets coordinator-supplied tickets so they cannot smuggle in progress or SHAs.
+fn sanitize_new_tickets(snapshot: &RunSnapshot, tickets: Vec<Ticket>) -> Vec<Ticket> {
+    tickets
+        .into_iter()
+        .map(|mut t| {
+            t.state = TicketState::WaitingDeps;
+            t.base_sha.clone_from(&snapshot.run_root_head);
+            t.head_sha = None;
+            t.merged_sha = None;
+            t.revision_count = 0;
+            t
+        })
+        .collect()
+}
+
+pub(crate) fn handle_plan_submitted(
+    snapshot: &mut RunSnapshot,
+    tickets: Vec<Ticket>,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    require_state(snapshot, RunState::Planning, "PlanSubmitted")?;
+    let dag = TicketDag::new(sanitize_new_tickets(snapshot, tickets))?;
+    snapshot.tickets = dag.into_tickets();
+    snapshot.set_stage(RunState::Running);
+    let mut actions = Vec::new();
+    schedule_ready_tickets(snapshot, &mut actions);
+    Ok(actions)
+}
+
+pub(crate) fn handle_tickets_appended(
+    snapshot: &mut RunSnapshot,
+    tickets: Vec<Ticket>,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    if !matches!(
+        snapshot.stage(),
+        RunState::Running | RunState::FinalVerification
+    ) {
+        return Err(CoreError::InvalidTransition {
+            from: snapshot.stage().as_str().to_owned(),
+            event: "TicketsAppended".to_owned(),
+            reason: "tickets can only be appended while Running or FinalVerification".to_owned(),
+        });
+    }
+    if tickets.is_empty() {
+        return Err(CoreError::InvalidConfig(
+            "TicketsAppended must carry at least one ticket".to_owned(),
+        ));
+    }
+    let mut combined = snapshot.tickets.clone();
+    combined.extend(sanitize_new_tickets(snapshot, tickets));
+    let dag = TicketDag::new(combined)?;
+    snapshot.tickets = dag.into_tickets();
+    snapshot.set_stage(RunState::Running);
+    let mut actions = Vec::new();
+    schedule_ready_tickets(snapshot, &mut actions);
+    Ok(actions)
+}
 
 pub(crate) fn handle_ticket_retried(
     snapshot: &mut RunSnapshot,

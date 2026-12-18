@@ -1,10 +1,10 @@
 //! Pure step re-run preparation: the single shared mechanism used by both
 //! `AppCommand::RerunStep` and approving a `DecisionKind::EnvironmentFault` card.
 
-use crate::council::CouncilStatus;
 use crate::error::CoreError;
 use crate::gates::{ProofKind, ProofRecord, gate_for};
 use crate::ids::TicketId;
+use crate::scheduler_council::prepare_council_rerun;
 use crate::scheduler_messages::SchedulerAction;
 use crate::scheduler_tickets::find_ticket_mut;
 use crate::scheduler_types::{CoordinatorException, RunSnapshot, RunState};
@@ -178,6 +178,7 @@ pub(crate) fn prepare_step_rerun(
             ticket_id,
             lens: VerifierLens::SpecReview,
             commit_sha,
+            ..
         } => {
             require_running_ticket(snapshot, &ticket_id, step_id)?;
             let has_build = snapshot.ticket(&ticket_id)?.head_sha.is_some();
@@ -216,6 +217,7 @@ pub(crate) fn prepare_step_rerun(
                 ticket_id,
                 lens: VerifierLens::SpecReview,
                 commit_sha,
+                followup: None,
             })
         }
         SchedulerAction::DispatchBuilder { ticket_id } => {
@@ -256,6 +258,7 @@ pub(crate) fn prepare_step_rerun(
             ticket_id,
             lens: VerifierLens::DiffReview,
             commit_sha,
+            followup,
         } => {
             require_running_ticket(snapshot, &ticket_id, step_id)?;
             let ticket = snapshot.ticket(&ticket_id)?;
@@ -269,6 +272,7 @@ pub(crate) fn prepare_step_rerun(
                 ticket_id,
                 lens: VerifierLens::DiffReview,
                 commit_sha,
+                followup: if force_check { None } else { followup },
             })
         }
         SchedulerAction::EnqueueMerge {
@@ -330,90 +334,10 @@ pub(crate) fn prepare_step_rerun(
                 force_kind,
             })
         }
-        SchedulerAction::StartBlindCouncil {
-            round_id,
-            plan,
-            judges,
-            head_sha,
-            code_tree_oid,
-        } => {
-            if stage != RunState::BlindCouncil {
-                return Err(refuse(format!(
-                    "cannot re-run blind judge '{step_id}' while run is in '{}'",
-                    stage.as_str()
-                )));
-            }
-            let Some(round) = snapshot.council.as_mut().filter(|r| r.id == round_id) else {
-                return Err(refuse(format!(
-                    "council round '{round_id}' is no longer active"
-                )));
-            };
-            if round.code_tree_oid != code_tree_oid {
-                return Err(refuse(format!(
-                    "council round '{round_id}' tree has moved on"
-                )));
-            }
-            let mut refreshed = Vec::with_capacity(judges.len());
-            for (judge, _) in judges {
-                let family = round.reset_judge(&judge)?;
-                refreshed.push((judge, family));
-            }
-            Ok(SchedulerAction::StartBlindCouncil {
-                round_id,
-                plan,
-                judges: refreshed,
-                head_sha,
-                code_tree_oid,
-            })
-        }
-        SchedulerAction::StartTraceAudit {
-            round_id,
-            finding_ids,
-        } => {
-            if stage != RunState::BlindCouncil {
-                return Err(refuse(format!(
-                    "cannot re-run trace audit '{step_id}' while run is in '{}'",
-                    stage.as_str()
-                )));
-            }
-            let Some(round) = snapshot.council.as_mut().filter(|r| r.id == round_id) else {
-                return Err(refuse(format!(
-                    "council round '{round_id}' is no longer active"
-                )));
-            };
-            let reset_ids = round.reset_audit(&finding_ids)?;
-            Ok(SchedulerAction::StartTraceAudit {
-                round_id,
-                finding_ids: reset_ids,
-            })
-        }
-        SchedulerAction::StartCouncilFixRound {
-            round_id,
-            confirmed_finding_ids,
-            head,
-        } => {
-            if stage != RunState::BlindCouncil {
-                return Err(refuse(format!(
-                    "cannot re-run council fix '{step_id}' while run is in '{}'",
-                    stage.as_str()
-                )));
-            }
-            let Some(round) = snapshot.council.as_ref().filter(|r| r.id == round_id) else {
-                return Err(refuse(format!(
-                    "council round '{round_id}' is no longer active"
-                )));
-            };
-            if round.status != CouncilStatus::Fixing {
-                return Err(refuse(format!(
-                    "council round '{round_id}' is in {:?}, not Fixing",
-                    round.status
-                )));
-            }
-            Ok(SchedulerAction::StartCouncilFixRound {
-                round_id,
-                confirmed_finding_ids,
-                head,
-            })
+        action @ (SchedulerAction::StartBlindCouncil { .. }
+        | SchedulerAction::StartTraceAudit { .. }
+        | SchedulerAction::StartCouncilFixRound { .. }) => {
+            prepare_council_rerun(snapshot, step_id, action, force_check)
         }
         other => Err(refuse(format!(
             "step '{step_id}' action {other:?} is not re-runnable"

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use swarm_core::config::EnvConfig;
-use swarm_core::ids::RunId;
+use swarm_core::ids::{MemberName, RunId};
 use swarm_core::ports::{TurnOutcome, TurnRequest};
 use swarm_drivers::{BoxFuture, DriverError, DriverExecutor};
 use tokio::sync::watch;
@@ -68,6 +68,10 @@ impl DriverExecutor for EnvInjectingDriver {
                 None => self.inner.execute_turn(request, timeout, cancel).await,
             }
         })
+    }
+
+    fn touch_activity(&self, run_id: &RunId, member: &MemberName) {
+        self.inner.touch_activity(run_id, member);
     }
 
     fn release_run<'a>(&'a self, run_id: &'a RunId) -> BoxFuture<'a, ()> {

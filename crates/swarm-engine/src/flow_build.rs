@@ -10,7 +10,9 @@ use swarm_core::council::ReviewCoverage;
 use swarm_core::ids::{CommitSha, MemberName, TicketId};
 use swarm_core::paths::{verify_builder_paths, verify_protected_check_paths};
 use swarm_core::ports::Fault;
-use swarm_core::scheduler::{CoordinatorException, SchedulerAction, SchedulerEvent};
+use swarm_core::scheduler::{
+    CoordinatorException, DiffReviewFollowup, SchedulerAction, SchedulerEvent,
+};
 use swarm_core::spec::{SpecRecord, SpecState};
 use swarm_core::ticket::{Ticket, compose_ticket_prompt};
 use swarm_core::types::{RoleId, VerifierLens};
@@ -241,6 +243,7 @@ pub(crate) async fn diff_review(
     ctx: &Arc<RunCtx>,
     ticket_id: &TicketId,
     commit: &CommitSha,
+    followup: Option<DiffReviewFollowup>,
 ) -> Result<(), EngineError> {
     let snap = ctx.snap();
     let ticket = ctx.ticket(ticket_id)?;
@@ -264,6 +267,7 @@ pub(crate) async fn diff_review(
         ticket_id: ticket_id.clone(),
         lens: VerifierLens::DiffReview,
         commit_sha: commit.clone(),
+        followup: followup.clone(),
     };
     let mut turn = TurnSpec::new(member.clone(), RoleId::Verifier, worktree, step);
     turn.lens = Some(VerifierLens::DiffReview);
@@ -274,8 +278,16 @@ pub(crate) async fn diff_review(
         r#"{"approved": true, "summary": "why", "reviewed_files": ["src/x.rs"]}"#,
     );
     let ticket_prompt = compose_ticket_prompt(&ticket, &snap.tickets);
-    let Some((approved, summary)) =
-        run_diff_review_batches(ctx, &mut turn, &ticket_prompt, commit, &packet).await?
+    let Some((approved, summary)) = run_diff_review_batches(
+        ctx,
+        &mut turn,
+        ticket_id,
+        &ticket_prompt,
+        commit,
+        &packet,
+        followup,
+    )
+    .await?
     else {
         return Ok(());
     };
@@ -301,48 +313,52 @@ pub(crate) async fn diff_review(
 async fn run_diff_review_batches(
     ctx: &Arc<RunCtx>,
     turn: &mut TurnSpec,
+    ticket_id: &TicketId,
     ticket_prompt: &str,
     commit: &CommitSha,
     packet: &ReviewPacket,
+    followup: Option<DiffReviewFollowup>,
 ) -> Result<Option<(bool, String)>, EngineError> {
     let manifest = packet.format_manifest();
     let files_to_review = packet.review_paths();
     let generated_files = packet.generated_paths();
-    let mut covered: BTreeSet<String> = BTreeSet::new();
-    let mut approved = true;
+    let mut covered: BTreeSet<String> = followup
+        .as_ref()
+        .map(|f| f.covered_files.iter().cloned().collect())
+        .unwrap_or_default();
     let mut summary = String::new();
+    let mut followups = followup.as_ref().map_or(0usize, |f| {
+        usize::try_from(f.followup_round)
+            .unwrap_or(0)
+            .saturating_sub(1)
+    });
 
-    let batches = packet.batches(MAX_REVIEW_BATCH_BYTES);
-    for (idx, batch) in batches.iter().enumerate() {
-        let batch_note = if batches.len() > 1 {
-            format!(" (batch {} of {})", idx + 1, batches.len())
-        } else {
-            String::new()
-        };
-        turn.brief = format!(
-            "{ticket_prompt}\n## Commit under review: {commit}{batch_note}\n{manifest}\n\
-             ```diff\n{}```\n\nInclude `reviewed_files` with the exact repo-relative paths of \
-             every hand-written file you reviewed.\n",
-            batch.render_diff()
-        );
-        let Some((parsed, step_id)) = run_parsed_with_step::<DiffReviewReply>(ctx, turn).await?
-        else {
-            return Ok(None);
-        };
-        let turn_cov = ReviewCoverage::from_submission(
-            files_to_review.clone(),
-            generated_files.clone(),
-            &parsed.reviewed_files,
-        );
-        record_turn_coverage(ctx, &step_id, &turn_cov).await?;
-        covered.extend(turn_cov.reviewed_files);
-        summary = parsed.summary;
-        if !parsed.approved {
-            return Ok(Some((false, summary)));
+    if followup.is_none() {
+        let batches = packet.batches(MAX_REVIEW_BATCH_BYTES);
+        for (idx, batch) in batches.iter().enumerate() {
+            let batch_note = if batches.len() > 1 {
+                format!(" (batch {} of {})", idx + 1, batches.len())
+            } else {
+                String::new()
+            };
+            turn.brief = format!(
+                "{ticket_prompt}\n## Commit under review: {commit}{batch_note}\n{manifest}\n\
+                 ```diff\n{}```\n\nInclude `reviewed_files` with the exact repo-relative paths of \
+                 every hand-written file you reviewed.\n",
+                batch.render_diff()
+            );
+            let Some((ok, next)) =
+                run_diff_batch(ctx, turn, &files_to_review, &generated_files, &mut covered).await?
+            else {
+                return Ok(None);
+            };
+            summary = next;
+            if !ok {
+                return Ok(Some((false, summary)));
+            }
         }
     }
 
-    let mut followups = 0usize;
     loop {
         let missing: Vec<String> = files_to_review
             .iter()
@@ -350,8 +366,8 @@ async fn run_diff_review_batches(
             .cloned()
             .collect();
         if missing.is_empty() || followups >= MAX_DIFF_COVERAGE_FOLLOWUPS {
-            if !missing.is_empty() {
-                approved = false;
+            let approved = missing.is_empty();
+            if !approved {
                 summary = format!(
                     "incomplete diff review: unreviewed hand-written file(s): {}",
                     missing.join(", ")
@@ -362,6 +378,15 @@ async fn run_diff_review_batches(
         followups += 1;
         let follow_batches = packet.batches_for_paths(&missing, MAX_REVIEW_BATCH_BYTES);
         for (idx, batch) in follow_batches.iter().enumerate() {
+            turn.step = SchedulerAction::DispatchVerifier {
+                ticket_id: ticket_id.clone(),
+                lens: VerifierLens::DiffReview,
+                commit_sha: commit.clone(),
+                followup: Some(DiffReviewFollowup {
+                    covered_files: covered.iter().cloned().collect(),
+                    followup_round: u32::try_from(followups).unwrap_or(u32::MAX),
+                }),
+            };
             let batch_note = if follow_batches.len() > 1 {
                 format!(" (follow-up batch {} of {})", idx + 1, follow_batches.len())
             } else {
@@ -375,24 +400,37 @@ async fn run_diff_review_batches(
                 missing.join(", "),
                 batch.render_diff()
             );
-            let Some((parsed, step_id)) =
-                run_parsed_with_step::<DiffReviewReply>(ctx, turn).await?
+            let Some((ok, next)) =
+                run_diff_batch(ctx, turn, &files_to_review, &generated_files, &mut covered).await?
             else {
                 return Ok(None);
             };
-            let turn_cov = ReviewCoverage::from_submission(
-                files_to_review.clone(),
-                generated_files.clone(),
-                &parsed.reviewed_files,
-            );
-            record_turn_coverage(ctx, &step_id, &turn_cov).await?;
-            covered.extend(turn_cov.reviewed_files);
-            summary = parsed.summary;
-            if !parsed.approved {
+            summary = next;
+            if !ok {
                 return Ok(Some((false, summary)));
             }
         }
     }
+}
+
+async fn run_diff_batch(
+    ctx: &Arc<RunCtx>,
+    turn: &TurnSpec,
+    files_to_review: &[String],
+    generated_files: &[String],
+    covered: &mut BTreeSet<String>,
+) -> Result<Option<(bool, String)>, EngineError> {
+    let Some((parsed, step_id)) = run_parsed_with_step::<DiffReviewReply>(ctx, turn).await? else {
+        return Ok(None);
+    };
+    let cov = ReviewCoverage::from_submission(
+        files_to_review.to_vec(),
+        generated_files.to_vec(),
+        &parsed.reviewed_files,
+    );
+    record_turn_coverage(ctx, &step_id, &cov).await?;
+    covered.extend(cov.reviewed_files);
+    Ok(Some((parsed.approved, parsed.summary)))
 }
 
 #[cfg(test)]

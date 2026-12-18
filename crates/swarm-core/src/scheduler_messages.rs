@@ -325,6 +325,9 @@ pub enum SchedulerAction {
         ticket_id: TicketId,
         lens: VerifierLens,
         commit_sha: CommitSha,
+        /// Coverage follow-up state when re-running a faulted diff-review follow-up turn.
+        #[serde(default)]
+        followup: Option<DiffReviewFollowup>,
     },
     EnqueueMerge {
         ticket_id: TicketId,
@@ -344,6 +347,9 @@ pub enum SchedulerAction {
         judges: Vec<(MemberName, ModelFamily)>,
         head_sha: CommitSha,
         code_tree_oid: TreeOid,
+        /// Coverage follow-up state when re-running a faulted blind-judge follow-up turn.
+        #[serde(default)]
+        followup: Option<JudgeFollowup>,
     },
     StartTraceAudit {
         round_id: String,
@@ -387,4 +393,20 @@ pub struct StepRerun {
     /// The step record id (`proof-N`, `turn-N`; see `AppQuery::InspectSteps`).
     pub step: String,
     pub action: SchedulerAction,
+}
+
+/// Carried state when re-running a blind-judge coverage follow-up turn so an environment fault
+/// pauses on one card and re-runs only that follow-up instead of the whole review.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgeFollowup {
+    pub covered_files: Vec<String>,
+    pub findings: Vec<JudgeFindingInput>,
+    pub followup_round: u32,
+}
+
+/// Carried state when re-running a diff-review coverage follow-up turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffReviewFollowup {
+    pub covered_files: Vec<String>,
+    pub followup_round: u32,
 }

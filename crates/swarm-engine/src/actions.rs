@@ -44,6 +44,7 @@ pub(crate) fn action_key(action: &SchedulerAction) -> String {
             ticket_id,
             lens,
             commit_sha,
+            ..
         } => format!("verify:{}:{ticket_id}:{commit_sha}", lens.as_str()),
         SchedulerAction::EnqueueMerge {
             ticket_id,
@@ -131,12 +132,14 @@ pub(crate) async fn run_action(
             ticket_id,
             lens: swarm_core::types::VerifierLens::SpecReview,
             commit_sha,
+            ..
         } => flow_spec::review(ctx, &ticket_id, &commit_sha).await,
         SchedulerAction::DispatchVerifier {
             ticket_id,
             commit_sha,
+            followup,
             ..
-        } => flow_build::diff_review(ctx, &ticket_id, &commit_sha).await,
+        } => flow_build::diff_review(ctx, &ticket_id, &commit_sha, followup).await,
         SchedulerAction::DispatchBuilder { ticket_id } => flow_build::build(ctx, &ticket_id).await,
         SchedulerAction::RunFastCheck {
             ticket_id,
@@ -168,7 +171,19 @@ pub(crate) async fn run_action(
             judges,
             head_sha,
             code_tree_oid,
-        } => council::start(ctx, &round_id, &plan, judges, &head_sha, &code_tree_oid).await,
+            followup,
+        } => {
+            council::start(
+                ctx,
+                &round_id,
+                &plan,
+                judges,
+                &head_sha,
+                &code_tree_oid,
+                followup,
+            )
+            .await
+        }
         SchedulerAction::StartTraceAudit {
             round_id,
             finding_ids,

@@ -60,6 +60,7 @@ impl CouncilRound {
         };
         let family = family.clone();
         self.submitted_judges.remove(judge);
+        self.judge_coverage.remove(judge);
         self.findings.retain(|f| &f.judge_member != judge);
         self.status = CouncilStatus::Judging;
         Ok(family)
@@ -97,6 +98,7 @@ impl CouncilRound {
         }
         let (member, family) = self.expected_judges.remove(pos);
         self.submitted_judges.remove(&member);
+        self.judge_coverage.remove(&member);
         self.findings.retain(|f| f.judge_member != member);
         self.dropped_judges.push(DroppedJudge {
             member,
@@ -262,7 +264,15 @@ pub(crate) fn resolve_environment_fault(
                 ));
             };
             handle_model_reassigned(snapshot, reassignment)?;
-            prepare_many_reruns(snapshot, reruns, false)
+            let mut actions = prepare_many_reruns(snapshot, reruns, false)?;
+            for action in &mut actions {
+                match action {
+                    SchedulerAction::StartBlindCouncil { followup, .. } => *followup = None,
+                    SchedulerAction::DispatchVerifier { followup, .. } => *followup = None,
+                    _ => {}
+                }
+            }
+            Ok(actions)
         }
         EnvironmentFaultChoice::Waive => waive_faulted_checks(snapshot, card_id, reruns, note),
         EnvironmentFaultChoice::ProceedWithoutJudge => {

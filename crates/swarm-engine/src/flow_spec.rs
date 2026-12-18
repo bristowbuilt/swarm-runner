@@ -244,6 +244,7 @@ pub(crate) async fn review(
         ticket_id: ticket_id.clone(),
         lens: VerifierLens::SpecReview,
         commit_sha: commit.clone(),
+        followup: None,
     };
     let mut turn = TurnSpec::new(member.clone(), RoleId::Verifier, worktree, step);
     turn.lens = Some(VerifierLens::SpecReview);

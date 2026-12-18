@@ -144,6 +144,7 @@ pub(crate) fn handle_red_test_evaluated(
             ticket_id: ticket_id.clone(),
             lens: VerifierLens::SpecReview,
             commit_sha: spec_commit,
+            followup: None,
         }]);
     }
     Ok(bounce(ticket, "red_test", TicketState::SpecAuthoring))
@@ -264,6 +265,7 @@ pub(crate) fn handle_fast_check_completed(
                 ticket_id: payload.ticket_id,
                 lens: VerifierLens::DiffReview,
                 commit_sha: payload.commit_sha,
+                followup: None,
             }])
         }
         CheckStatus::Passed => {
@@ -338,6 +340,7 @@ pub(crate) fn handle_diff_signoff(
         ticket_id: payload.ticket_id.clone(),
         lens: VerifierLens::DiffReview,
         commit_sha: payload.commit_sha.clone(),
+        followup: None,
     });
     let ticket = find_ticket_mut(&mut snapshot.tickets, &payload.ticket_id)?;
     if payload.approved {

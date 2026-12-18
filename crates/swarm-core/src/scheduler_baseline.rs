@@ -5,9 +5,10 @@ use crate::error::CoreError;
 use crate::gates::{ProofKind, ProofRecord};
 use crate::ids::{CommitSha, MemberName, TreeOid};
 use crate::ports::{CheckStatus, Fault};
-use crate::scheduler::{handle_plan_submitted, require_state};
+use crate::scheduler::require_state;
 use crate::scheduler_messages::SchedulerAction;
 use crate::scheduler_pause::{check_environment_fault, open_baseline_red_card};
+use crate::scheduler_ticket_ops::handle_plan_submitted;
 use crate::scheduler_types::{RunSnapshot, RunState};
 
 #[derive(Debug)]

@@ -19,16 +19,18 @@ use crate::scheduler_merge::{handle_merge_completed, handle_merge_conflict};
 use crate::scheduler_messages::{DiffSignoffPayload, FastCheckPayload, FinalCheckResult};
 use crate::scheduler_pause::{handle_turn_failed, open_pause_decision, settle};
 use crate::scheduler_ticket_ops::{
-    handle_ticket_cancelled, handle_ticket_respecced, handle_ticket_retried,
+    handle_plan_submitted, handle_ticket_cancelled, handle_ticket_respecced, handle_ticket_retried,
+    handle_tickets_appended,
 };
 use crate::scheduler_tickets::{
     handle_builder_committed, handle_diff_signoff, handle_fast_check_completed,
-    handle_red_test_evaluated, handle_spec_submitted, handle_spec_verdict, schedule_ready_tickets,
+    handle_red_test_evaluated, handle_spec_submitted, handle_spec_verdict,
 };
-use crate::ticket::{Ticket, TicketDag, TicketState};
+use crate::ticket::Ticket;
 
 pub use crate::scheduler_messages::{
-    FinalCheckResult as FinalCheckOutcome, SchedulerAction, SchedulerEvent, StepRerun,
+    DiffReviewFollowup, FinalCheckResult as FinalCheckOutcome, JudgeFollowup, SchedulerAction,
+    SchedulerEvent, StepRerun,
 };
 pub use crate::scheduler_types::{CoordinatorException, PauseReason, RunSnapshot, RunState};
 
@@ -440,61 +442,4 @@ fn handle_run_launched(
         return start_after_baseline(snapshot);
     }
     Ok(vec![baseline_action(snapshot)?])
-}
-
-/// Resets coordinator-supplied tickets so they cannot smuggle in progress or SHAs.
-fn sanitize_new_tickets(snapshot: &RunSnapshot, tickets: Vec<Ticket>) -> Vec<Ticket> {
-    tickets
-        .into_iter()
-        .map(|mut t| {
-            t.state = TicketState::WaitingDeps;
-            t.base_sha.clone_from(&snapshot.run_root_head);
-            t.head_sha = None;
-            t.merged_sha = None;
-            t.revision_count = 0;
-            t
-        })
-        .collect()
-}
-
-pub(crate) fn handle_plan_submitted(
-    snapshot: &mut RunSnapshot,
-    tickets: Vec<Ticket>,
-) -> Result<Vec<SchedulerAction>, CoreError> {
-    require_state(snapshot, RunState::Planning, "PlanSubmitted")?;
-    let dag = TicketDag::new(sanitize_new_tickets(snapshot, tickets))?;
-    snapshot.tickets = dag.into_tickets();
-    snapshot.set_stage(RunState::Running);
-    let mut actions = Vec::new();
-    schedule_ready_tickets(snapshot, &mut actions);
-    Ok(actions)
-}
-
-fn handle_tickets_appended(
-    snapshot: &mut RunSnapshot,
-    tickets: Vec<Ticket>,
-) -> Result<Vec<SchedulerAction>, CoreError> {
-    if !matches!(
-        snapshot.stage(),
-        RunState::Running | RunState::FinalVerification
-    ) {
-        return Err(CoreError::InvalidTransition {
-            from: snapshot.stage().as_str().to_owned(),
-            event: "TicketsAppended".to_owned(),
-            reason: "tickets can only be appended while Running or FinalVerification".to_owned(),
-        });
-    }
-    if tickets.is_empty() {
-        return Err(CoreError::InvalidConfig(
-            "TicketsAppended must carry at least one ticket".to_owned(),
-        ));
-    }
-    let mut combined = snapshot.tickets.clone();
-    combined.extend(sanitize_new_tickets(snapshot, tickets));
-    let dag = TicketDag::new(combined)?;
-    snapshot.tickets = dag.into_tickets();
-    snapshot.set_stage(RunState::Running);
-    let mut actions = Vec::new();
-    schedule_ready_tickets(snapshot, &mut actions);
-    Ok(actions)
 }

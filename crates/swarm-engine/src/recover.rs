@@ -82,6 +82,7 @@ fn ticket_action(snapshot: &RunSnapshot, ticket: &Ticket) -> Option<SchedulerAct
                 ticket_id,
                 lens: VerifierLens::SpecReview,
                 commit_sha: spec.commit_sha.clone(),
+                followup: None,
             })
         }
         TicketState::Building => {
@@ -111,6 +112,7 @@ fn ticket_action(snapshot: &RunSnapshot, ticket: &Ticket) -> Option<SchedulerAct
                     ticket_id,
                     lens: VerifierLens::DiffReview,
                     commit_sha,
+                    followup: None,
                 })
         }
         TicketState::MergeQueued => {
@@ -163,6 +165,7 @@ fn council_action(snapshot: &RunSnapshot) -> Option<SchedulerAction> {
                 judges,
                 head_sha: round.head_sha.clone(),
                 code_tree_oid: round.code_tree_oid.clone(),
+                followup: None,
             })
         }
         CouncilStatus::Auditing => Some(SchedulerAction::StartTraceAudit {
