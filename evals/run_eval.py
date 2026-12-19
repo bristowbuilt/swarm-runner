@@ -86,6 +86,9 @@ def _toolchain_fallback_path(path_val: str) -> str:
 
 def _env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     base = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    # Keep fixture/grader Cargo builds isolated in each temp workspace instead of
+    # colliding in a caller's shared CARGO_TARGET_DIR (e.g. inside `swarm-runner` checks).
+    base.pop("CARGO_TARGET_DIR", None)
     base["PATH"] = _toolchain_fallback_path(base.get("PATH", ""))
     if extra:
         base.update(extra)
