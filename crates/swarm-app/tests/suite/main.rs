@@ -11,6 +11,8 @@ mod failure_routing;
 mod http_api;
 mod http_auth;
 mod hub_mcp;
+mod model_override_restart;
+mod model_overrides;
 mod review_and_fault_drills;
 mod service_desktop;
 mod step_records;

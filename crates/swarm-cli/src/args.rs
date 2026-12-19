@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use swarm_core::ports::DriverKind;
-use swarm_core::types::{Rigour, RoleId, SandboxMode};
+use swarm_core::types::{Rigour, RoleId, SandboxMode, VerifierLens};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -56,16 +56,20 @@ pub enum CheckMode {
 
 value_enum_map! { pub enum SandboxModeArg => SandboxMode { Enforced, Off } }
 value_enum_map! { pub enum RoleArg => RoleId { Coordinator, SpecAuthor, Builder, Verifier } }
+value_enum_map! { pub enum LensArg => VerifierLens { PlanReview, SpecReview, DiffReview, BlindJudge, TraceAudit } }
 value_enum_map! { pub enum DriverArg => DriverKind { ClaudeCli, CodexCli, PiRpc, Acp } }
 
 #[derive(Debug, Clone, Args)]
 pub struct ReassignArgs {
     pub run: String,
-    /// Reassign a whole role (mutually exclusive with `--member`).
-    #[arg(long, value_enum, conflicts_with = "member")]
+    /// Reassign a whole role (mutually exclusive with `--lens` and `--member`).
+    #[arg(long, value_enum, conflicts_with_all = ["lens", "member"])]
     pub role: Option<RoleArg>,
-    /// Reassign one named member, e.g. `judge-1-1` (mutually exclusive with `--role`).
-    #[arg(long, conflicts_with = "role")]
+    /// Reassign a verifier lens (mutually exclusive with `--role` and `--member`).
+    #[arg(long, value_enum, conflicts_with_all = ["role", "member"])]
+    pub lens: Option<LensArg>,
+    /// Reassign one named member, e.g. `judge-1-1` (mutually exclusive with `--role` and `--lens`).
+    #[arg(long, conflicts_with_all = ["role", "lens"])]
     pub member: Option<String>,
     #[arg(long)]
     pub provider: String,
@@ -93,6 +97,9 @@ pub struct RunArgs {
     pub rigour: RigourArg,
     #[arg(long)]
     pub max_cost_usd: Option<f64>,
+    /// Per-run model overrides as a JSON object (`default`, `roles`, `lenses`).
+    #[arg(long, value_name = "JSON")]
+    pub models_json: Option<String>,
     /// Opt in to the benchmark project check.
     #[arg(long)]
     pub benchmark: bool,
@@ -133,7 +140,7 @@ pub enum Command {
         /// Step id from `steps`, e.g. `proof-3` or `turn-7`.
         step: String,
     },
-    /// Reassign a role or named member's model for the rest of the run.
+    /// Reassign a role, verifier lens, or named member's model for the rest of the run.
     Reassign(ReassignArgs),
     Pause {
         run: String,
@@ -254,10 +261,13 @@ pub enum DecisionsCommand {
         #[arg(long, value_enum)]
         driver: Option<DriverArg>,
         /// Environment-fault turn cards: optional explicit role target.
-        #[arg(long, value_enum, conflicts_with = "target_member")]
+        #[arg(long, value_enum, conflicts_with_all = ["target_lens", "target_member"])]
         target_role: Option<RoleArg>,
+        /// Environment-fault turn cards: optional explicit verifier lens target.
+        #[arg(long, value_enum, conflicts_with_all = ["target_role", "target_member"])]
+        target_lens: Option<LensArg>,
         /// Environment-fault turn cards: optional explicit member target.
-        #[arg(long, conflicts_with = "target_role")]
+        #[arg(long, conflicts_with_all = ["target_role", "target_lens"])]
         target_member: Option<String>,
         /// Owner-only override of cross-family rules when reassigning from a card.
         #[arg(long)]

@@ -9,6 +9,7 @@ use swarm_app::{
     AppError, GcRequest, HubMcpTarget, LaunchRunRequest, PrLandRequest, ReassignModelRequest,
     RegisterRepoRequest, ResolveDecisionRequest, StartBabysitterRequest, SteerRequest,
 };
+use swarm_core::config::RunModelsConfig;
 use swarm_core::controls::{Actor, ModelReassignmentInput, ModelTarget};
 use swarm_core::ids::{DecisionCardId, MemberName, RepoId, RunId, TicketId};
 use swarm_core::scheduler::RunState;
@@ -54,6 +55,15 @@ pub(crate) async fn launch_request(
     t: &HubMcpTarget,
     a: &RunArgs,
 ) -> Result<LaunchRunRequest, AppError> {
+    let models = a
+        .models_json
+        .as_deref()
+        .filter(|raw| !raw.trim().is_empty())
+        .map(|raw| {
+            serde_json::from_str::<RunModelsConfig>(raw)
+                .map_err(|e| AppError::InvalidInput(format!("invalid --models-json: {e}")))
+        })
+        .transpose()?;
     let flags = [("benchmark", a.benchmark), ("visual", a.visual)];
     Ok(LaunchRunRequest {
         repo_id: resolve_repo(t, &a.repo).await?,
@@ -66,6 +76,7 @@ pub(crate) async fn launch_request(
             .filter(|(_, on)| *on)
             .map(|(flag, _)| flag.to_owned())
             .collect(),
+        models,
     })
 }
 
@@ -228,15 +239,17 @@ async fn decisions(
             model,
             driver,
             target_role,
+            target_lens,
             target_member,
             override_family_rule,
             drop_judge,
         } => {
             let reassign = match (provider, model) {
                 (Some(provider), Some(model)) => {
-                    let target = match (target_role, target_member) {
-                        (Some(role), None) => Some(ModelTarget::Role((*role).into())),
-                        (None, Some(member)) => {
+                    let target = match (target_role, target_lens, target_member) {
+                        (Some(role), None, None) => Some(ModelTarget::Role((*role).into())),
+                        (None, Some(lens), None) => Some(ModelTarget::Lens((*lens).into())),
+                        (None, None, Some(member)) => {
                             Some(ModelTarget::Member(MemberName::parse(member)?))
                         }
                         _ => None,
@@ -293,12 +306,13 @@ async fn decisions(
 }
 
 async fn reassign(t: &HubMcpTarget, a: &ReassignArgs) -> Result<Option<Value>, AppError> {
-    let target = match (a.role, a.member.as_deref()) {
-        (Some(role), None) => ModelTarget::Role(role.into()),
-        (None, Some(member)) => ModelTarget::Member(MemberName::parse(member)?),
+    let target = match (a.role, a.lens, a.member.as_deref()) {
+        (Some(role), None, None) => ModelTarget::Role(role.into()),
+        (None, Some(lens), None) => ModelTarget::Lens(lens.into()),
+        (None, None, Some(member)) => ModelTarget::Member(MemberName::parse(member)?),
         _ => {
             return Err(AppError::InvalidInput(
-                "pass either --role or --member".to_owned(),
+                "pass exactly one of --role, --lens, or --member".to_owned(),
             ));
         }
     };

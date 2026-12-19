@@ -22,6 +22,7 @@ mod flow_spec;
 mod gitx;
 mod hub_lock;
 mod launch;
+mod launch_models;
 mod manager;
 mod manager_read;
 mod mcp_http;

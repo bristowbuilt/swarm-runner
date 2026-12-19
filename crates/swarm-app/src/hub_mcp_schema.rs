@@ -48,6 +48,12 @@ pub(crate) const TOOLS: &[(&str, &str, &[Param])] = &[
                 false,
                 "Comma-separated check flags",
             ),
+            (
+                "models",
+                "string",
+                false,
+                "Optional JSON object of per-run model selections (default, roles, lenses; custom commands are owner-only)",
+            ),
         ],
     ),
     (
@@ -75,20 +81,26 @@ pub(crate) const TOOLS: &[(&str, &str, &[Param])] = &[
     ),
     (
         "reassign_model",
-        "Reassign a role or named member's model for the rest of the run (respects cross-family rules; refused while an owner card is open).",
+        "Reassign a role, verifier lens, or named member's model for the rest of the run (respects cross-family rules; refused while an owner card is open).",
         &[
             RUN,
             (
                 "role",
                 "string",
                 false,
-                "Role target: coordinator | spec_author | builder | verifier (mutually exclusive with member)",
+                "Role target: coordinator | spec_author | builder | verifier (mutually exclusive with lens and member)",
+            ),
+            (
+                "lens",
+                "string",
+                false,
+                "Verifier lens target: plan_review | spec_review | diff_review | blind_judge | trace_audit (mutually exclusive with role and member)",
             ),
             (
                 "member",
                 "string",
                 false,
-                "Named member target, e.g. judge-1-1 (mutually exclusive with role)",
+                "Named member target, e.g. judge-1-1 (mutually exclusive with role and lens)",
             ),
             ("provider", "string", true, "Model provider, e.g. google"),
             ("model", "string", true, "Model name, e.g. gemini-flash"),

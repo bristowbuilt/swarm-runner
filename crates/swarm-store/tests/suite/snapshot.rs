@@ -77,9 +77,11 @@ async fn resave_replaces_state_and_keeps_council_history() -> TestResult {
     assert_eq!(ids, ["council-1", "council-2"]);
     assert_eq!(rounds[0], council("council-1", 1)?);
 
-    // Clearing the active council and verify_sandbox_override keeps history and loads `None`.
+    // Clearing the active council, verify_sandbox_override, and models_override keeps history
+    // and loads `None`.
     snap.council = None;
     snap.verify_sandbox_override = None;
+    snap.models_override = None;
     store.save_snapshot(&snap).await?;
     assert_eq!(store.load_snapshot().await?, Some(snap));
     assert_eq!(store.list_council_rounds().await?.len(), 2);

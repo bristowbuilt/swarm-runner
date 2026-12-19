@@ -434,6 +434,7 @@ pub(crate) fn launch_spec(req: LaunchRunRequest) -> Result<LaunchSpec, AppError>
         rigour: req.rigour,
         max_cost_usd: req.max_cost_usd,
         opt_in_flags: req.opt_in_flags,
+        models: req.models,
     })
 }
 

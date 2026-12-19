@@ -167,6 +167,7 @@ async fn lifting_pause_before_parked_task_done_does_not_skip_or_stall() -> Res<(
         rigour: Rigour::Fast,
         max_cost_usd: None,
         opt_in_flags: BTreeSet::new(),
+        models: None,
     };
     let run = engine.launch_run(spec, Actor::Owner).await?;
 

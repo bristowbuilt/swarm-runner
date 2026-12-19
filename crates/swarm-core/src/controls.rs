@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::ids::{DecisionCardId, MemberName, TreeOid};
 use crate::ports::DriverKind;
-use crate::types::{ModelFamily, RoleId};
+use crate::types::{ModelFamily, RoleId, VerifierLens};
 
 /// Who initiated a run or hub control.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -52,11 +52,13 @@ impl Actor {
     }
 }
 
-/// Target of a runtime model reassignment: a whole role or one named member (e.g. `judge-1-1`).
+/// Target of a runtime model reassignment: a whole role, a verifier lens, or one named member
+/// (e.g. `judge-1-1`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "name", rename_all = "snake_case")]
 pub enum ModelTarget {
     Role(RoleId),
+    Lens(VerifierLens),
     Member(MemberName),
 }
 
@@ -64,6 +66,7 @@ impl fmt::Display for ModelTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Role(role) => write!(f, "role:{role}"),
+            Self::Lens(lens) => write!(f, "lens:{lens}"),
             Self::Member(member) => write!(f, "member:{member}"),
         }
     }
@@ -151,6 +154,8 @@ pub struct WaivedCheckSummary {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunControlsView {
     pub role_models: BTreeMap<RoleId, EffectiveModelEntry>,
+    #[serde(default)]
+    pub lens_models: BTreeMap<VerifierLens, EffectiveModelEntry>,
     pub member_models: BTreeMap<MemberName, EffectiveModelEntry>,
     pub model_reassignments: Vec<ModelReassignment>,
     pub waived_checks: Vec<WaivedCheckSummary>,

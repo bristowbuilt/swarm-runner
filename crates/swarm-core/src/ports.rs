@@ -14,8 +14,9 @@ use crate::types::{MemberRecord, Rigour, RoleId, SandboxPolicy, UsageMetrics, Ve
 pub use crate::config::{
     BudgetConfigLayer, ChecksConfig, ChecksConfigLayer, ConfigLayer, EffectiveConfig, EnvConfig,
     EnvConfigLayer, ModelsConfigLayer, PlanningConfig, PlanningConfigLayer, ProjectConfigLayer,
-    RatchetConfig, RatchetConfigLayer, ReviewConfig, ReviewConfigLayer, RoleModelOverride,
-    SandboxConfigLayer, merge_config_layers, validate_cost_cap,
+    RatchetConfig, RatchetConfigLayer, ResolvedRunModels, ReviewConfig, ReviewConfigLayer,
+    RoleModelOverride, RunModelSpec, RunModelsConfig, SandboxConfigLayer, merge_config_layers,
+    validate_cost_cap,
 };
 
 /// Supported agent execution backends salvaged into `swarm-drivers`.

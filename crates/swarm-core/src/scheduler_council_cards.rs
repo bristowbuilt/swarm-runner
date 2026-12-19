@@ -115,7 +115,7 @@ pub(crate) fn open_single_family_card(
     let builder_families: Vec<_> = snapshot
         .ticket_builders
         .values()
-        .filter_map(|m| snapshot.active_model_reassignment(m, RoleId::Builder))
+        .filter_map(|m| snapshot.active_model_reassignment(m, RoleId::Builder, None))
         .map(|r| r.family.clone())
         .collect();
     let match_note = match sole {

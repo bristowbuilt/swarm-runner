@@ -146,6 +146,7 @@ impl Drill {
             rigour,
             max_cost_usd: None,
             opt_in_flags: BTreeSet::new(),
+            models: None,
         };
         Ok(self.service.launch_run(launch, Actor::Owner).await?.run_id)
     }

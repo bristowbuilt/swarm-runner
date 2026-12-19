@@ -9,6 +9,7 @@ mod council_integrity;
 mod decisions;
 mod final_verification;
 mod gates;
+mod model_contracts;
 mod paths_config;
 mod pause_rules;
 mod respec;

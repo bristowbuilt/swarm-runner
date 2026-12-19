@@ -9,7 +9,7 @@ use swarm_core::scheduler::{
     RunSnapshot, SchedulerAction, SchedulerEvent, WorkflowScheduler,
     check_decision_resolution_authority,
 };
-use swarm_core::types::RoleId;
+use swarm_core::types::{RoleId, VerifierLens};
 
 use crate::error::EngineError;
 use crate::manager::{DecisionResolution, EngineManager};
@@ -333,8 +333,9 @@ fn is_blind_target(
     target: &ModelTarget,
 ) -> bool {
     match target {
+        ModelTarget::Lens(VerifierLens::BlindJudge) => true,
         ModelTarget::Role(RoleId::Verifier) => snap.rigour.requires_blind_council(),
-        ModelTarget::Role(_) => false,
+        ModelTarget::Lens(_) | ModelTarget::Role(_) => false,
         ModelTarget::Member(member) => {
             snap.council
                 .as_ref()
