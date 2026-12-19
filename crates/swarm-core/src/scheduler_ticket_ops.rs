@@ -73,8 +73,18 @@ pub(crate) fn handle_tickets_appended(
             "TicketsAppended must carry at least one ticket".to_owned(),
         ));
     }
+    let merged_ids: std::collections::BTreeSet<_> = snapshot
+        .tickets
+        .iter()
+        .filter(|t| t.state == TicketState::Merged)
+        .map(|t| t.id.clone())
+        .collect();
+    let mut incoming = sanitize_new_tickets(snapshot, tickets);
+    for ticket in &mut incoming {
+        ticket.depends_on.retain(|dep| !merged_ids.contains(dep));
+    }
     let mut combined = snapshot.tickets.clone();
-    combined.extend(sanitize_new_tickets(snapshot, tickets));
+    combined.extend(incoming);
     let dag = TicketDag::new(combined)?;
     snapshot.tickets = dag.into_tickets();
     snapshot.council = None;

@@ -57,7 +57,7 @@ ALLOWED_SWARM_TOML_TABLES = {
     "planning": {"integration_paths", "notes"},
     "checks": {"fast", "full"},
     "review": {"generated_patterns"},
-    "models": {"default", "roles"},
+    "models": {"default", "roles", "lenses"},
 }
 
 

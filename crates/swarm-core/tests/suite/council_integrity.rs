@@ -378,3 +378,44 @@ fn environment_bounce_on_final_fix_attempt_preserves_confirmed_ids() -> R {
     }));
     Ok(())
 }
+
+#[test]
+fn appended_ticket_strips_already_merged_deps_under_standard() -> R {
+    let mut snap = snapshot(Rigour::Standard, &two_families(), &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    finish_ticket(&mut snap, "t1", "unused", '1')?;
+    // Simulate a late append referencing already-merged leaf `t1`.
+    let actions = adv(
+        &mut snap,
+        SchedulerEvent::TicketsAppended {
+            tickets: vec![ticket("t2", &["src/b.rs"], &["t1"])?],
+        },
+    )?;
+    assert_eq!(
+        snap.tickets
+            .iter()
+            .find(|t| t.id.as_str() == "t2")
+            .ok_or("missing t2")?
+            .depends_on,
+        Vec::<swarm_core::ids::TicketId>::new()
+    );
+    assert!(actions.contains(&SchedulerAction::DispatchBuilder {
+        ticket_id: crate::support::tid("t2")?,
+    }));
+    finish_ticket(&mut snap, "t2", "unused", '2')?;
+    pass_final_checks(&mut snap)?;
+    let done = judge(&mut snap, 0, vec![])?;
+    assert!(
+        !done
+            .iter()
+            .any(|a| matches!(a, SchedulerAction::CompleteRun { .. }))
+    );
+    let completed = judge(&mut snap, 1, vec![])?;
+    assert!(
+        completed
+            .iter()
+            .any(|a| matches!(a, SchedulerAction::CompleteRun { .. }))
+    );
+    assert_eq!(snap.state, RunState::Completed);
+    Ok(())
+}
