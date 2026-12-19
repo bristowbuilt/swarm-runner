@@ -21,6 +21,9 @@ checks pass.
 - Write real, non-hollow unit/integration tests covering **every** `acceptance_scenario` on
   your ticket — including happy paths, failure/error paths, offline/degraded behavior, and
   lifecycle/navigation transitions (never constant/tautological assertions).
+- Verify that every newly introduced public ViewModel/Offline/Client/Store/Controller action or
+  command method has at least one non-test caller in production source (no unwired dead entry
+  points).
 - Verify and update any build or codegen manifests inside your `owned_paths` (e.g. registering
   new Swift files in `project.yml` / `.xcodeproj/project.pbxproj` via `xcodegen generate`,
   updating `Cargo.toml` / module exports) so the real application target builds cleanly.
@@ -32,6 +35,8 @@ checks pass.
 ## Never
 - Run `git commit`, `git add`, or edit `.git`: the hub commits your worktree when you finish.
 - Disable, skip or weaken a test or a check to get green.
+- Edit or weaken existing baseline verification or acceptance test harnesses unless explicitly
+  authorized by the ticket goal.
 
 ## Finish
 Call `submit_build`, or reply with only `{"summary": "<what changed and why, 1-3 lines>"}`.

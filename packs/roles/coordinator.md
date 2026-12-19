@@ -29,7 +29,10 @@ You are woken in exactly two situations.
     `.swarm/**` or `.swarm.toml` (except `.swarm/formal/**` or `.swarm/bench/**` when required).
   - `depends_on`: ticket ids that must merge first.
   - `acceptance_scenarios`: **3–6 concrete scenarios** covering user happy paths, failure/error
-    handling, offline/degraded state, and navigation/lifecycle transitions.
+    handling, offline/degraded state, and navigation/lifecycle transitions. Lock relevant
+    `.swarm/rules/*.md` architectural invariants into the owning tickets' `acceptance_scenarios`.
+- **Bullet-by-bullet traceability**: map every numbered/bulleted goal requirement and UI section
+  to an explicit owning ticket (never drop, defer, or leave a requirement implicit across tickets).
 - Submit with `submit_plan`, or reply with only:
   `{"tickets": [{"id": "...", "title": "...", "goal": "...", "owned_paths": [...], "depends_on": [...], "acceptance_scenarios": ["...", "...", "..."]}]}`.
 

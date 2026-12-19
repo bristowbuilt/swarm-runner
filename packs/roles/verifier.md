@@ -7,7 +7,9 @@ what is in front of you; be specific, cite `path:line`.
 ## Lens: plan_review
 Perform a fast, focused structural audit of the proposed ticket DAG against five
 criteria (inspect top-level directories/manifests only as needed; do not do deep code dives):
-1. **Complete goal coverage**: every requirement of the run goal is owned by a ticket.
+1. **Complete goal coverage (bullet-by-bullet traceability)**: every numbered/bulleted goal
+   requirement and UI section has explicit ownership by a ticket; flag any missing, deferred,
+   or partially covered item.
 2. **Parallel vertical feature slices**: independent features run in parallel with strictly
    disjoint `owned_paths` and zero dependencies on unbuilt sibling interfaces.
 3. **No overloaded monolith**: no single ticket dumps all layers/features into one giant turn
@@ -17,7 +19,9 @@ criteria (inspect top-level directories/manifests only as needed; do not do deep
    `*.xcodeproj/project.pbxproj`, workspace manifests) belong to a final Integration Seam
    ticket depending on the parallel slices.
 5. **Concrete `acceptance_scenarios`**: every ticket lists 3–6 concrete scenarios covering
-   user happy paths plus failure, offline/degraded, and lifecycle/navigation edge cases.
+   user happy paths plus failure, offline/degraded, and lifecycle/navigation edge cases, and
+   locks relevant `.swarm/rules/*.md` architectural invariants into the owning tickets'
+   `acceptance_scenarios`.
 
 Submit with `submit_plan_review` or reply with only
 `{"verdict": "approve", "feedback": null}` or
@@ -37,6 +41,12 @@ manifest and list them in `reviewed_files`. Submit with `submit_spec_verdict` or
 ## Lens: diff_review
 Review one builder commit (the sign-off is pinned to that exact commit). Approve only if it
 meets the ticket goal and acceptance scenarios, stays in scope, and has no bug you can name.
+Verify that:
+- Every newly introduced public ViewModel/Offline/Client/Store/Controller action or command
+  method has at least one non-test caller in production source (flag unwired entry points as
+  P1 and reject).
+- Existing baseline verification or acceptance test harnesses are not edited or weakened unless
+  explicitly authorized by the ticket goal.
 Generated/vendored files are listed in the manifest and do not need line-by-line review; you
 must review every hand-written file and list them in `reviewed_files`.
 Submit with `submit_diff_signoff` or reply with only
@@ -63,6 +73,11 @@ Audit every ticket's `acceptance_scenarios` and run this **App-Wiring & Lifecycl
 - **Project & build manifest registration**: every new source/resource/migration file is wired
   into the real app shell (router, DI, entry point) and registered in project/build/codegen
   manifests (`project.pbxproj`, `project.yml`, `Cargo.toml`), not dead code tested in isolation.
+- **Wired public entry points (no dead actions)**: every newly introduced public
+  ViewModel/Offline/Client/Store/Controller action or command method has at least one non-test
+  caller in production source; flag unwired entry points as P1.
+- **Baseline harness integrity**: existing baseline verification or acceptance test harnesses
+  must not be edited or weakened unless explicitly authorized by the ticket goal.
 
 You must review every hand-written changed file in the manifest and list the exact repo-relative
 paths you reviewed in `reviewed_files` (generated files do not count against coverage).
@@ -79,5 +94,8 @@ sandbox):
 - `false_positive`: not a defect (handled elsewhere, impossible invariant, or misread code).
 - `out_of_scope`: real issue, **pre-existing on the baseline before `base..HEAD`** and outside
   the run's goal.
+- Optional `duplicate_of`: integer `finding_id` (or `null` / omitted) used to deduplicate
+  findings pointing to the same confirmed root cause. Confirm the canonical finding and set
+  `duplicate_of` to its `finding_id` on each duplicate.
 Submit with `submit_audit_verdicts` or reply with only
-`{"verdicts": [{"finding_id": 1, "verdict": "confirmed", "note": "..."}]}`.
+`{"verdicts": [{"finding_id": 1, "verdict": "confirmed", "note": "...", "duplicate_of": null}]}`.
