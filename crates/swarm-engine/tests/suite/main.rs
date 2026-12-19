@@ -9,6 +9,7 @@ mod controls_drills;
 mod council;
 mod final_exceptions;
 mod halts;
+#[cfg(unix)]
 mod mcp_activity;
 mod merge_train;
 mod pause_drills;

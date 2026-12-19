@@ -145,14 +145,17 @@ async fn a_red_test_that_could_not_run_is_an_environment_status() -> TestResult 
     let (ev, run) = verify_red_test(&repo, &commit, &spec, &absent).await?;
     assert_eq!(run.status, CheckStatus::MissingTool, "{}", run.summary);
     assert!(!ev.is_valid_red_test());
-    let killed = ["sh", "-c", "kill -9 $$"].map(str::to_owned);
-    let (_, run) = verify_red_test(&repo, &commit, &spec, &killed).await?;
-    assert_eq!(
-        run.status,
-        CheckStatus::EnvironmentFailure,
-        "{}",
-        run.summary
-    );
+    #[cfg(unix)]
+    {
+        let killed = ["sh", "-c", "kill -9 $$"].map(str::to_owned);
+        let (_, run) = verify_red_test(&repo, &commit, &spec, &killed).await?;
+        assert_eq!(
+            run.status,
+            CheckStatus::EnvironmentFailure,
+            "{}",
+            run.summary
+        );
+    }
     Ok(())
 }
 
@@ -165,14 +168,16 @@ async fn missing_escaping_or_empty_inputs_fail_cleanly() -> TestResult {
     let res = verify_red_test(&repo, &commit, &spec, &ok).await;
     assert!(matches!(res, Err(CheckError::InvalidInput(_))), "{res:?}");
 
-    write(repo.scratch(), "outside.rs", RED_TEST)?;
-    std::fs::create_dir_all(repo.path.join("tests"))?;
     #[cfg(unix)]
-    std::os::unix::fs::symlink(repo.scratch().join("outside.rs"), repo.path.join(TEST_PATH))?;
-    let res = verify_red_test(&repo, &commit, &spec, &ok).await;
-    assert!(matches!(res, Err(CheckError::InvalidInput(m)) if m.contains("escapes")));
+    {
+        write(repo.scratch(), "outside.rs", RED_TEST)?;
+        std::fs::create_dir_all(repo.path.join("tests"))?;
+        std::os::unix::fs::symlink(repo.scratch().join("outside.rs"), repo.path.join(TEST_PATH))?;
+        let res = verify_red_test(&repo, &commit, &spec, &ok).await;
+        assert!(matches!(res, Err(CheckError::InvalidInput(m)) if m.contains("escapes")));
 
-    std::fs::remove_file(repo.path.join(TEST_PATH))?;
+        std::fs::remove_file(repo.path.join(TEST_PATH))?;
+    }
     write(&repo.path, TEST_PATH, RED_TEST)?;
     let res = verify_red_test(&repo, &commit, &spec, &[]).await;
     assert!(matches!(res, Err(CheckError::InvalidInput(_))), "{res:?}");

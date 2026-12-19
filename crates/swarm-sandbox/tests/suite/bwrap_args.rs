@@ -197,3 +197,26 @@ fn declared_env_path_inside_writable_cache_is_rebound_read_only() -> R {
     assert!(has_seq(&out, &["--ro-bind", &bin_s, &bin_s]), "{out:?}");
     Ok(())
 }
+
+#[test]
+fn runtime_scratch_root_is_bound_read_only_after_tmpfs() -> R {
+    let subdir = swarm_sandbox::platform::create_runtime_scratch_dir("bwrap-test")?;
+    let scratch = swarm_sandbox::platform::runtime_scratch_root();
+    let scratch_s = path_str(&scratch)?;
+    let out = render(&policy(SandboxMode::Enforced, WT, false), &[]);
+    let _ = std::fs::remove_dir_all(&subdir);
+    let out = out?;
+    let at = |seq: &[&str]| {
+        out.windows(seq.len())
+            .position(|w| w.iter().zip(seq).all(|(a, b)| a == b))
+    };
+    let tmpfs = at(&["--tmpfs", "/tmp"]).ok_or("no /tmp tmpfs")?;
+    let ro = at(&["--ro-bind", &scratch_s, &scratch_s])
+        .ok_or("runtime_scratch_root not bound read-only")?;
+    assert!(tmpfs < ro, "{out:?}");
+    assert!(
+        !has_seq(&out, &["--bind", &scratch_s, &scratch_s]),
+        "{out:?}"
+    );
+    Ok(())
+}

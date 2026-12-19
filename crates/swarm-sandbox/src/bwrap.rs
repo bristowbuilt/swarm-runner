@@ -5,21 +5,23 @@ use std::path::{Path, PathBuf};
 use swarm_core::types::SandboxPolicy;
 
 use crate::error::SandboxError;
+use crate::platform::runtime_scratch_root;
 use crate::policy::{
     allowed_paths, cache_roots, check_path, denied_paths, protected_bin_dirs, session_dirs,
-    worktree,
+    with_canonical, worktree,
 };
 use crate::win::canonicalize;
 
 /// Renders `bwrap` arguments: read-only host root, fresh `/dev`, `/proc` and `/tmp` tmpfs,
 /// the worktree bound writable (read-only under `read_only`, so it stays visible even below
 /// `/tmp`) with an existing `<worktree>/.git` re-bound read-only, existing cache roots bound
-/// writable unless `read_only` (login-`PATH` dirs inside them re-bound read-only), existing
-/// `writable_session_dirs` bound writable, then each existing `denied_read_paths` entry masked
-/// (dir -> empty tmpfs, file -> `/dev/null`; missing entries are skipped), each existing
-/// `allowed_read_paths` file re-bound read-only on top of its mask, the masked dirs remounted
-/// read-only, `--chdir <cwd>`, `--`, the program and its arguments. Masks come after binds so
-/// they win.
+/// writable unless `read_only` (login-`PATH` dirs inside them re-bound read-only), an existing
+/// `runtime_scratch_root()` bound read-only (so hub-materialized check scripts stay executable
+/// even when under `/tmp`), existing `writable_session_dirs` bound writable, then each existing
+/// `denied_read_paths` entry masked (dir -> empty tmpfs, file -> `/dev/null`; missing entries are
+/// skipped), each existing `allowed_read_paths` file re-bound read-only on top of its mask, the
+/// masked dirs remounted read-only, `--chdir <cwd>`, `--`, the program and its arguments. Masks
+/// come after binds so they win.
 pub fn render_bwrap_args(
     policy: &SandboxPolicy,
     default_caches: &[PathBuf],
@@ -96,6 +98,12 @@ pub fn render_bwrap_args_with_path(
     }
     for dir in &protected {
         bind(&mut out, "--ro-bind", dir, dir)?;
+    }
+    let scratch = runtime_scratch_root();
+    if scratch.is_dir() {
+        for dir in with_canonical(&scratch) {
+            bind(&mut out, "--ro-bind", &dir, &dir)?;
+        }
     }
     for dir in sessions.iter().filter(|d| d.is_dir()) {
         bind(&mut out, "--bind", dir, dir)?;

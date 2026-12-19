@@ -6,7 +6,9 @@
 //! `PATH` that is stable whether the Hub started from a terminal, `launchd`, or another agent.
 
 use std::collections::BTreeMap;
+#[cfg(not(windows))]
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::Stdio;
 use std::sync::OnceLock;
 
@@ -218,7 +220,7 @@ where
         out.insert(k.clone(), v.clone());
     }
     #[cfg(windows)]
-    if out.get("PATHEXT").is_none_or(|v| v.is_empty()) {
+    if out.get("PATHEXT").is_none_or(String::is_empty) {
         out.insert("PATHEXT".to_owned(), crate::win::DEFAULT_PATHEXT.to_owned());
     }
     out

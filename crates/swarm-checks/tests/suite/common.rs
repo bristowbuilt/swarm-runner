@@ -130,3 +130,18 @@ pub(crate) fn bump(file: &Path) -> String {
 pub(crate) fn count(file: &Path) -> usize {
     std::fs::read_to_string(file).map_or(0, |s| s.lines().count())
 }
+
+#[cfg(unix)]
+pub(crate) fn has_tool(name: &str) -> bool {
+    swarm_sandbox::platform::resolve_executable(name).is_some()
+}
+
+#[cfg(unix)]
+pub(crate) fn path_with_bin(bin: &Path) -> std::collections::BTreeMap<String, String> {
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        swarm_sandbox::platform::login_shell_path()
+    );
+    std::collections::BTreeMap::from([("PATH".to_owned(), path)])
+}

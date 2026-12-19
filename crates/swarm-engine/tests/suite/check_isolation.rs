@@ -12,6 +12,7 @@ use std::time::Duration;
 use swarm_core::controls::Actor;
 
 use swarm_checks::ProjectCheckRegistry;
+#[cfg(unix)]
 use swarm_core::gates::ProofKind;
 use swarm_core::ports::{TurnOutcome, TurnRequest, TurnStatus};
 use swarm_core::scheduler::RunState;
@@ -20,9 +21,9 @@ use swarm_drivers::{DriverError, DriverExecutor, MockDriverExecutor};
 use swarm_engine::EngineManager;
 use tokio::sync::watch;
 
-use crate::common::{
-    Harness, Res, Script, WAIT, commit_all, engine_options, git, respond, spec, write,
-};
+#[cfg(unix)]
+use crate::common::Harness;
+use crate::common::{Res, Script, WAIT, commit_all, engine_options, git, respond, spec, write};
 
 /// A Rust repository with NO committed `Cargo.lock` (and `Cargo.lock` not gitignored):
 /// 1. Baseline `full_check` runs `cargo` and creates `Cargo.lock` inside its detached check

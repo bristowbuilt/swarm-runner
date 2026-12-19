@@ -1,7 +1,6 @@
 //! Real-jig baseline signature drills across Rust, Node/Bun, Swift, and Python toolchains.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -11,7 +10,7 @@ use swarm_checks::{
 use swarm_core::baseline::{BaselineFailure, BaselineMatch, compare_failure_to_baseline};
 use swarm_core::ports::{CheckOutcome, CheckStatus};
 
-use crate::common::{Repo, Res, TestResult, script};
+use crate::common::{Repo, Res, TestResult, has_tool, path_with_bin, script};
 
 fn to_baseline(out: &CheckOutcome) -> Res<Vec<BaselineFailure>> {
     let sig = out
@@ -37,15 +36,6 @@ async fn run_builtin(
     let mut ctx = repo.ctx(base, head).await?;
     ctx.timeout = Duration::from_secs(120);
     Ok(jigs.run(JigMode::Full, &ctx, None, env).await?)
-}
-
-fn path_with_bin(bin: &Path) -> BTreeMap<String, String> {
-    let path = format!(
-        "{}:{}",
-        bin.display(),
-        swarm_sandbox::platform::login_shell_path()
-    );
-    BTreeMap::from([("PATH".to_owned(), path)])
 }
 
 /// Custom `[checks]` commands never emit a built-in jig report, so they always produce an
@@ -176,6 +166,9 @@ async fn typescript_jig_parses_real_node_test_and_bun_test() -> TestResult {
             Some(("bun.lock", "")),
         ),
     ] {
+        if !has_tool(name) {
+            continue;
+        }
         let repo = Repo::new()?;
         repo.write("package.json", pkg_json)?;
         if let Some((f, body)) = extra_file {
@@ -260,6 +253,9 @@ async fn typescript_jig_parses_real_node_test_and_bun_test() -> TestResult {
 /// (d) Swift compile error -> New.
 #[tokio::test]
 async fn swift_jig_parses_real_xctest_and_swift_testing() -> TestResult {
+    if !has_tool("swift") {
+        return Ok(());
+    }
     let repo = Repo::new()?;
     repo.write(".gitignore", ".build/\n")?;
     repo.write(
@@ -462,6 +458,9 @@ exit 1"#,
 /// same 12-file failure twice is Inherited, adding an earlier-sorted file is New.
 #[tokio::test]
 async fn python_jig_real_ruff_captures_full_output_beyond_tail() -> TestResult {
+    if !has_tool("ruff") {
+        return Ok(());
+    }
     let empty = BTreeMap::new();
     let py = Repo::new()?;
     py.write("pyproject.toml", "[project]\nname = \"ruffdemo\"\n")?;

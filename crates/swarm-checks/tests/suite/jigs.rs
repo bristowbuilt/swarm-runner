@@ -293,6 +293,7 @@ async fn swift_jig_rejects_unregistered_xcodegen_swift_files_until_in_pbxproj() 
 
 /// Built-in jigs without structured reports (`openapi`, `sql-migrations`) stay untrusted, and
 /// declared test/lint stages whose tool is missing return `MissingTool` rather than passing.
+#[cfg(unix)]
 fn path_without(
     scratch: &std::path::Path,
     excluded: &str,
@@ -320,6 +321,7 @@ fn path_without(
     Ok(BTreeMap::from([("PATH".to_owned(), kept.join(":"))]))
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn untrusted_jigs_and_missing_declared_stage_tools() -> TestResult {
     for (id, want) in [

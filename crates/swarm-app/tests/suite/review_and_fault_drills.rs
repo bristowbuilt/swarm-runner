@@ -3,21 +3,29 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::Duration;
 
 use swarm_app::{AppService, PrLandRequest, ResolveDecisionRequest, StepRecord};
 use swarm_checks::ProjectCheckRegistry;
 use swarm_core::controls::Actor::Owner;
 use swarm_core::gates::DecisionKind;
-use swarm_core::ports::{DriverKind, TurnRequest, TurnStatus};
-use swarm_core::scheduler::{PauseReason, RunState};
+#[cfg(unix)]
+use swarm_core::ports::TurnStatus;
+use swarm_core::ports::{DriverKind, TurnRequest};
+#[cfg(unix)]
+use swarm_core::scheduler::PauseReason;
+use swarm_core::scheduler::RunState;
 use swarm_core::types::{Rigour, RoleId, UsageMetrics, VerifierLens};
-use swarm_drivers::{DriverError, LiveDriverExecutor, MockDriverExecutor};
+#[cfg(unix)]
+use swarm_drivers::LiveDriverExecutor;
+use swarm_drivers::{DriverError, MockDriverExecutor};
 use swarm_github::MockGithubClient;
 
+#[cfg(unix)]
+use crate::common::executable;
 use crate::common::{
-    Res, WAIT, base_engine_opts, executable, git, init_git_repo, register_and_launch,
-    wait_snapshot, write,
+    Res, WAIT, base_engine_opts, git, init_git_repo, register_and_launch, wait_snapshot, write,
 };
 
 fn repo_with_origin(tmp: &Path) -> Res<(PathBuf, PathBuf)> {

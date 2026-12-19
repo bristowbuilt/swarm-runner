@@ -10,19 +10,21 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use swarm_checks::ProjectCheckRegistry;
-use swarm_core::baseline::{
-    BASELINE_FAULT_GATE_ID, BASELINE_PROCEED_CHOICE, BASELINE_RED_GATE_ID, BaselineState,
-};
+#[cfg(unix)]
+use swarm_core::baseline::BASELINE_FAULT_GATE_ID;
+use swarm_core::baseline::{BASELINE_PROCEED_CHOICE, BASELINE_RED_GATE_ID, BaselineState};
 use swarm_core::controls::Actor;
 use swarm_core::council::CouncilStatus;
-use swarm_core::gates::{DecisionKind, ProofKind};
+#[cfg(unix)]
+use swarm_core::gates::DecisionKind;
+use swarm_core::gates::ProofKind;
 use swarm_core::ports::{CheckStatus, TurnOutcome, TurnRequest, TurnStatus};
 use swarm_core::scheduler::RunState;
 use swarm_core::types::{Rigour, RoleId, UsageMetrics, VerifierLens};
 
-use crate::common::{
-    Harness, Res, Script, WAIT, commit_all, git, open_engine, respond, spec, write,
-};
+#[cfg(unix)]
+use crate::common::git;
+use crate::common::{Harness, Res, Script, WAIT, commit_all, open_engine, respond, spec, write};
 use crate::support::{ReleaseOnDrop, approve_card, jig, wait_env_card, wait_rerun_ok};
 
 fn hold_round_one_judge_turn(

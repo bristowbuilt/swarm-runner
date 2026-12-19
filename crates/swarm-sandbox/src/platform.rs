@@ -58,11 +58,13 @@ pub fn is_executable_file(path: &Path) -> bool {
 
 fn check_explicit(cand: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
-    if let (Some(dir), Some(name)) = (cand.parent(), cand.file_name().and_then(|n| n.to_str()))
-        && let Some(found) = win::windows_executable_candidates(name, windows_pathext().as_deref())
-            .into_iter()
-            .map(|c| dir.join(c))
-            .find(|p| p.is_file())
+    if let (Some(dir), Some(name)) = (
+        cand.parent(),
+        cand.file_name().and_then(std::ffi::OsStr::to_str),
+    ) && let Some(found) = win::windows_executable_candidates(name, windows_pathext().as_deref())
+        .into_iter()
+        .map(|c| dir.join(c))
+        .find(|p| p.is_file())
     {
         return Some(found);
     }
@@ -123,7 +125,10 @@ pub(crate) fn std_command_for(resolved: &Path) -> std::process::Command {
     #[cfg(windows)]
     {
         std::os::windows::process::CommandExt::creation_flags(&mut cmd, CREATE_NO_WINDOW);
-        if std::env::var_os("PATHEXT").is_none_or(|v| v.is_empty()) {
+        if std::env::var_os("PATHEXT")
+            .as_deref()
+            .is_none_or(std::ffi::OsStr::is_empty)
+        {
             cmd.env("PATHEXT", win::DEFAULT_PATHEXT);
         }
     }

@@ -12,11 +12,15 @@ use swarm_core::ids::MemberName;
 use swarm_core::scheduler::{PauseReason, RunState};
 use swarm_core::ticket::TicketState;
 use swarm_core::types::{Rigour, RoleId, UsageMetrics};
-use swarm_drivers::{LiveDriverExecutor, MockDriverExecutor};
+#[cfg(unix)]
+use swarm_drivers::LiveDriverExecutor;
+use swarm_drivers::MockDriverExecutor;
 use swarm_engine::{DecisionResolution, EngineManager};
 use swarm_store::RunStore;
 
-use crate::common::{Harness, Res, Script, WAIT, engine_options, respond, spec, write};
+#[cfg(unix)]
+use crate::common::write;
+use crate::common::{Harness, Res, Script, WAIT, engine_options, respond, spec};
 use crate::support::init_fixture;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
