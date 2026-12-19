@@ -364,15 +364,33 @@ if [ -f "$dir/.swiftlint.yml" ] || [ -f "$dir/.swiftlint.yaml" ]; then
   fi
 fi
 
+# Isolate SwiftPM scratch/config/security state outside the package directory.
+scratch_cleanup=""
+if [ -n "${SWARM_SWIFT_SCRATCH_DIR:-}" ]; then
+  scratch_dir="$SWARM_SWIFT_SCRATCH_DIR"
+  if ! mkdir -p "$scratch_dir"; then
+    echo "swift jig: cannot create SWARM_SWIFT_SCRATCH_DIR '$scratch_dir'"
+    exit 2
+  fi
+else
+  scratch_dir=$(mktemp -d "${TMPDIR:-/tmp}/swarm-swift-scratch.XXXXXX") || {
+    echo "swift jig: cannot create temporary scratch directory under '${TMPDIR:-/tmp}'"
+    exit 2
+  }
+  scratch_cleanup="$scratch_dir"
+  trap 'rm -rf "$scratch_cleanup"' EXIT
+  trap 'exit 1' HUP INT TERM
+fi
+
 if [ "$mode" = "fast" ]; then
-  if ! out=$(cd "$pkg_dir" && swift build --disable-sandbox --config-path "$pkg_dir/.build/swiftpm-config" --security-path "$pkg_dir/.build/swiftpm-security" 2>&1 </dev/null); then
+  if ! out=$(cd "$pkg_dir" && swift build --disable-sandbox --scratch-path "$scratch_dir" --config-path "$scratch_dir/swiftpm-config" --security-path "$scratch_dir/swiftpm-security" 2>&1 </dev/null); then
     echo "swift jig: swift build failed in '$pkg_dir':"
     printf '%s\n' "$out" | tail -n 40
     record_stage_details "swift:build" "$out"
     failed=1
   fi
 else
-  if ! out=$(cd "$pkg_dir" && swift test --disable-sandbox --config-path "$pkg_dir/.build/swiftpm-config" --security-path "$pkg_dir/.build/swiftpm-security" 2>&1 </dev/null); then
+  if ! out=$(cd "$pkg_dir" && swift test --disable-sandbox --scratch-path "$scratch_dir" --config-path "$scratch_dir/swiftpm-config" --security-path "$scratch_dir/swiftpm-security" 2>&1 </dev/null); then
     echo "swift jig: swift test failed in '$pkg_dir':"
     printf '%s\n' "$out" | tail -n 40
     record_swift_test "$out"
