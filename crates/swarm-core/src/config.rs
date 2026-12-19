@@ -13,6 +13,7 @@ use crate::ports::DriverKind;
 use crate::types::{BudgetConfig, Rigour, RoleId, SandboxMode, VerifierLens};
 
 pub use crate::config_env::{EnvConfig, EnvConfigLayer};
+pub use crate::config_run_models::{ResolvedRunModels, RunModelSpec, RunModelsConfig};
 pub use crate::config_validate::validate_cost_cap;
 
 /// Per-role or default model selection override.

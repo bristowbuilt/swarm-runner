@@ -233,7 +233,7 @@ impl RunCtx {
         exclude: &[ModelChoice],
     ) -> Result<ModelChoice, EngineError> {
         let snap = self.snap();
-        let active = snap.active_model_reassignment(&spec.member, spec.role);
+        let active = snap.active_model_reassignment(&spec.member, spec.role, spec.lens);
         let override_choice =
             active.map(|r| choice_for_reassignment(&self.config, &self.available, r));
         let author_override_matches = spec.role == RoleId::Verifier

@@ -22,7 +22,9 @@ use tokio::sync::broadcast;
 use crate::error::EngineError;
 use crate::gitx;
 use crate::manager::EngineManager;
-use crate::model_controls::{effective_member_models, effective_role_models};
+use crate::model_controls::{
+    effective_lens_models, effective_member_models, effective_role_models,
+};
 use crate::options::EngineOptions;
 
 /// Host health as `swarm doctor` reports it.
@@ -179,6 +181,7 @@ impl EngineManager {
             .await
             .unwrap_or_else(|_| (EffectiveConfig::default(), Vec::new()));
         let role_models = effective_role_models(&config, &available, &snap.model_reassignments);
+        let lens_models = effective_lens_models(&config, &available, &snap.model_reassignments);
         let member_models =
             effective_member_models(&config, &available, &members, &snap.model_reassignments);
         let mut reduced_councils = snap.reduced_councils.clone();
@@ -190,6 +193,7 @@ impl EngineManager {
         }
         Ok(RunControlsView {
             role_models,
+            lens_models,
             member_models,
             model_reassignments: snap.model_reassignments.clone(),
             waived_checks: snap.waived_checks(),

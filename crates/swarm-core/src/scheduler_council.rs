@@ -16,7 +16,7 @@ use crate::scheduler_final::{apply_run_root_state, try_complete_run};
 use crate::scheduler_messages::{SchedulerAction, StepRerun};
 use crate::scheduler_pause::{check_environment_fault, open_pause_decision};
 use crate::scheduler_types::{PauseReason, RunSnapshot, RunState};
-use crate::types::{MAX_COUNCIL_FIX_ROUNDS_LIMIT, ModelFamily, RoleId};
+use crate::types::{MAX_COUNCIL_FIX_ROUNDS_LIMIT, ModelFamily, RoleId, VerifierLens};
 
 /// Opens a fresh blind council round with round-scoped judge names bound to exact families.
 pub(crate) fn start_blind_council(
@@ -59,7 +59,11 @@ pub(crate) fn start_blind_council(
         .map(|(m, _)| m.clone())
         .collect();
     for member in &planned_members {
-        if let Some(reassignment) = snapshot.active_model_reassignment(member, RoleId::Verifier) {
+        if let Some(reassignment) = snapshot.active_model_reassignment(
+            member,
+            RoleId::Verifier,
+            Some(VerifierLens::BlindJudge),
+        ) {
             round.set_judge_family(member, reassignment.family.clone())?;
         }
     }

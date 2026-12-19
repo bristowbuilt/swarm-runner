@@ -366,6 +366,7 @@ fn meta_from_row(row: &Row<'_>) -> Result<(RunSnapshot, Option<String>), StoreEr
         held: c.json("held_json")?,
         step_reruns: c.json("step_reruns_json")?,
         model_reassignments: c.json("model_reassignments_json")?,
+        models_override: None,
         reduced_councils: c.json("reduced_councils_json")?,
         baseline: c.json("baseline_json")?,
         pre_split_tickets: c.opt_json("pre_split_tickets_json")?,
