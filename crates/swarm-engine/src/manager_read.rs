@@ -211,9 +211,12 @@ impl EngineManager {
         let entry = self.run_entry(run_id).await?;
         let repo = self.repo(&entry.repo_id).await?;
         let global = self.global_config_path();
-        let config =
+        let mut config =
             load_effective_config_at_base(Some(&global), Path::new(&repo.path), &entry.base_sha)
                 .await?;
+        if let Some(models_override) = self.snapshot(run_id).await?.models_override {
+            models_override.apply_to(&mut config);
+        }
         let available = if let Some(list) = &self.shared.opts.available_drivers {
             list.clone()
         } else {

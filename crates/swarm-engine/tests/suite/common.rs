@@ -83,6 +83,7 @@ pub(crate) fn spec(
         rigour,
         max_cost_usd,
         opt_in_flags: std::collections::BTreeSet::new(),
+        models: None,
     }
 }
 
@@ -180,15 +181,12 @@ impl Harness {
         write(&repo, "src/base.txt", "base\n")?;
         commit_all(&repo, "initial")?;
         let config = home.join("owner-config.toml");
-        write(
-            &home,
-            "owner-config.toml",
-            if two_families {
-                TWO_FAMILIES
-            } else {
-                ONE_FAMILY
-            },
-        )?;
+        let cfg = if two_families {
+            TWO_FAMILIES
+        } else {
+            ONE_FAMILY
+        };
+        write(&home, "owner-config.toml", cfg)?;
         let mock = Arc::new(MockDriverExecutor::with_handler(handler));
         let mut opts = engine_options(&home, &config);
         tweak(&mut opts);

@@ -8,7 +8,7 @@ use swarm_checks::{
     CheckContextSpec, CheckSandboxSpec, JigRegistry, build_check_context, build_check_sandbox,
     load_effective_config_at_base, load_repo_config_at_base, load_rules_at_base,
 };
-use swarm_core::config::validate_cost_cap;
+use swarm_core::config::{ResolvedRunModels, RunModelsConfig, validate_cost_cap};
 use swarm_core::controls::Actor;
 use swarm_core::ids::{CommitSha, RepoId, RunId, TicketId};
 use swarm_core::paths::protected_check_paths;
@@ -23,6 +23,7 @@ use swarm_store::{HubRepoEntry, HubRunEntry, RunStore};
 use crate::context::{Msg, Prepared, RunIdentity, RunParts, Shared, start_run};
 use crate::error::EngineError;
 use crate::gitx;
+use crate::launch_models::{RunModelsInput, resolve_and_apply, validate_launch_models};
 use crate::model_router::{configured_models, healthy_families};
 use crate::options::default_test_command;
 use crate::prompts::PlanTicket;
@@ -40,6 +41,8 @@ pub struct LaunchSpec {
     pub max_cost_usd: Option<f64>,
     /// Opt-in project check flags (`benchmark`, `verify`, ...).
     pub opt_in_flags: BTreeSet<String>,
+    /// Optional per-run model overrides (`default`, `roles`, `lenses`).
+    pub models: Option<RunModelsConfig>,
 }
 
 /// One launch: the owner's or agent's spec on a registered repo.
@@ -98,7 +101,8 @@ pub(crate) async fn prepare(
     base_sha: &CommitSha,
     rigour: Rigour,
     verify_override: Option<SandboxMode>,
-) -> Result<Prepared, EngineError> {
+    models_input: RunModelsInput<'_>,
+) -> Result<(Prepared, Option<ResolvedRunModels>), EngineError> {
     // Always this Hub home's file (missing is fine): never `~/.swarm-runner/config.toml`
     // behind the back of a `--hub-home` Hub.
     let global = shared
@@ -137,21 +141,25 @@ pub(crate) async fn prepare(
         )));
     }
     let available = available_drivers(shared, &config.env).await?;
+    let resolved_models = resolve_and_apply(&mut config, &available, models_input)?;
     if !configured_models(&config, &available)
         .iter()
         .any(|m| available.contains(&m.driver))
     {
         return Err(preflight("no configured model has an available driver"));
     }
-    Ok(Prepared {
-        config,
-        rules,
-        jigs,
-        jig_hints,
-        protected_check_paths,
-        test_command,
-        available,
-    })
+    Ok((
+        Prepared {
+            config,
+            rules,
+            jigs,
+            jig_hints,
+            protected_check_paths,
+            test_command,
+            available,
+        },
+        resolved_models,
+    ))
 }
 
 /// Project checks triggered on the base commit (formal for `Formal`, configured plugins).
@@ -234,6 +242,9 @@ pub(crate) async fn launch(
             "the run goal is empty".to_owned(),
         ));
     }
+    if let Some(models) = req.spec.models.as_ref() {
+        validate_launch_models(models, req.actor)?;
+    }
     let rigour = req.spec.rigour;
     let repo = Path::new(&req.repo.path);
     let base_sha = swarm_git::tree::rev_parse_head(repo).await?;
@@ -249,15 +260,8 @@ pub(crate) async fn launch(
         )));
     }
     let verify_override = shared.opts.verify_sandbox_override;
-    let prepared = prepare(shared, repo, &base_sha, rigour, verify_override).await?;
-    let families: Vec<_> = healthy_families(&prepared.config, &prepared.available)
-        .into_iter()
-        .collect();
-    if rigour.requires_blind_council() && families.is_empty() {
-        return Err(preflight(
-            "this rigour needs a blind council but no blind-capable model family is healthy",
-        ));
-    }
+    let (prepared, resolved_models, families) =
+        prepare_launch(shared, repo, &base_sha, &req.spec, verify_override).await?;
     let run_id = RunId::parse(&format!("run-{}", short_uuid(12)))?;
     let workspaces = RunWorkspaces::init_run_root(
         shared.opts.workspace_root.clone(),
@@ -285,6 +289,7 @@ pub(crate) async fn launch(
             .cli_override_reason
             .clone_from(&req.cli_override_reason);
         snapshot.verify_sandbox_override = verify_override;
+        snapshot.models_override = resolved_models;
         let db_dir = shared.run_db_dir(&run_id);
         tokio::fs::create_dir_all(&db_dir).await?;
         let store = RunStore::open(db_dir.join("run.db")).await?;
@@ -320,6 +325,45 @@ pub(crate) async fn launch(
         reply: None,
     };
     Ok(start_run(shared, id, parts, first))
+}
+
+/// Prepares config, drivers, resolved per-run model overrides, and healthy blind families.
+async fn prepare_launch(
+    shared: &Shared,
+    repo: &Path,
+    base_sha: &CommitSha,
+    spec: &LaunchSpec,
+    verify_override: Option<SandboxMode>,
+) -> Result<
+    (
+        Prepared,
+        Option<ResolvedRunModels>,
+        Vec<swarm_core::types::ModelFamily>,
+    ),
+    EngineError,
+> {
+    let models_input = spec
+        .models
+        .as_ref()
+        .map_or(RunModelsInput::None, RunModelsInput::Requested);
+    let (prepared, resolved_models) = prepare(
+        shared,
+        repo,
+        base_sha,
+        spec.rigour,
+        verify_override,
+        models_input,
+    )
+    .await?;
+    let families: Vec<_> = healthy_families(&prepared.config, &prepared.available)
+        .into_iter()
+        .collect();
+    if spec.rigour.requires_blind_council() && families.is_empty() {
+        return Err(preflight(
+            "this rigour needs a blind council but no blind-capable model family is healthy",
+        ));
+    }
+    Ok((prepared, resolved_models, families))
 }
 
 /// Resolve launch budget: agents inherit the owner's configured `max_cost_usd` and may only
@@ -399,12 +443,17 @@ pub(crate) async fn resume(
     let verify_override = snapshot
         .verify_sandbox_override
         .or(shared.opts.verify_sandbox_override);
-    let prepared = prepare(
+    let models_input = snapshot
+        .models_override
+        .as_ref()
+        .map_or(RunModelsInput::None, RunModelsInput::Resolved);
+    let (prepared, _) = prepare(
         shared,
         repo_path,
         &entry.base_sha,
         snapshot.rigour,
         verify_override,
+        models_input,
     )
     .await?;
     let workspaces = RunWorkspaces::open_existing(
