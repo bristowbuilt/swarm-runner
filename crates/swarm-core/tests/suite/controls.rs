@@ -213,7 +213,14 @@ fn environment_fault_card_choices_waive_and_proceed_without_judge_enforce_rules(
     );
     assert!(judge_card.options.iter().any(|o| o == "Reassign & Re-run"));
 
-    let done = approve_choice(&mut snap, &judge_card.id, "proceed_without_judge")?;
+    let held = approve_choice(&mut snap, &judge_card.id, "proceed_without_judge")?;
+    assert!(
+        held.iter()
+            .any(|a| matches!(a, SchedulerAction::OpenDecisionCard { .. }))
+    );
+    assert_eq!(snap.state, RunState::Paused);
+    let single_card = snap.pending_card().ok_or("no single-family card")?.clone();
+    let done = approve_choice(&mut snap, &single_card.id, "waive")?;
     assert_eq!(snap.state, RunState::Completed);
     let round = snap.council.as_ref().ok_or("no council")?;
     assert!(round.is_reduced() && round.dropped_judges.len() == 1);

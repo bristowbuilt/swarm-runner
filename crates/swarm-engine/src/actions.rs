@@ -194,6 +194,10 @@ pub(crate) fn subjects(action: &SchedulerAction) -> Vec<String> {
     action.subject().recovery_keys()
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one flat dispatch arm per scheduler action"
+)]
 pub(crate) async fn run_action(
     ctx: &Arc<RunCtx>,
     action: SchedulerAction,
@@ -281,7 +285,17 @@ pub(crate) async fn run_action(
             round_id,
             confirmed_finding_ids,
             head,
-        } => council::fix(ctx, &round_id, &confirmed_finding_ids, head.as_ref()).await,
+            bounce_feedback,
+        } => {
+            council::fix(
+                ctx,
+                &round_id,
+                &confirmed_finding_ids,
+                head.as_ref(),
+                bounce_feedback.as_deref(),
+            )
+            .await
+        }
         SchedulerAction::LockSpec { .. }
         | SchedulerAction::OpenDecisionCard { .. }
         | SchedulerAction::PauseRun { .. }

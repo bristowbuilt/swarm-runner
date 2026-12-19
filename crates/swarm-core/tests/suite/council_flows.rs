@@ -161,6 +161,7 @@ fn fix_rounds_run_up_to_three_times_then_escalation_card_waives_the_council_gate
                 round_id: rid.clone(),
                 confirmed_finding_ids: vec![1],
                 head: None,
+                bounce_feedback: None,
             }]
         );
         if round_num == 1 {
@@ -246,12 +247,11 @@ fn formal_single_family_degrades_cleanly_after_budget_raise() -> R {
     assert!(plan.is_degraded_single_family());
     assert_eq!(judges.len(), 1);
     let done = judge(&mut snap, 0, vec![])?;
-    assert_eq!(
-        done,
-        vec![SchedulerAction::CompleteRun {
-            waived_gates: vec![]
-        }]
+    assert!(
+        done.iter()
+            .any(|a| matches!(a, SchedulerAction::OpenDecisionCard { .. }))
     );
+    assert_eq!(snap.pause_reason, Some(PauseReason::CouncilEscalated));
     Ok(())
 }
 

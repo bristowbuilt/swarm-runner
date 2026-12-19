@@ -6,11 +6,12 @@ use std::path::Path;
 use swarm_core::controls::Actor;
 
 use swarm_core::council::{AuditVerdict, CouncilStatus, FindingSeverity};
-use swarm_core::gates::ProofKind;
+use swarm_core::gates::{DecisionKind, ProofKind};
 use swarm_core::ports::TurnRequest;
 use swarm_core::scheduler::RunState;
 use swarm_core::ticket::TicketState;
 use swarm_core::types::{Rigour, RoleId, VerifierLens};
+use swarm_engine::DecisionResolution;
 use swarm_store::RunStore;
 
 use crate::common::{Harness, Res, Script, WAIT, spec};
@@ -163,12 +164,32 @@ async fn single_family_degrades_to_one_blinded_judge() -> Res<()> {
             Actor::Owner,
         )
         .await?;
-    assert_completed(&h, &run).await?;
+    // A single-family pass never auto-completes: it pauses on an owner card.
+    assert_eq!(h.engine.wait_for_run(&run, WAIT).await?, RunState::Paused);
     let snap = h.engine.snapshot(&run).await?;
     let round = snap.council.as_ref().ok_or("no council")?;
     assert!(round.degraded_single_family);
     assert_eq!(round.expected_judges.len(), 1);
-    assert_eq!(round.status, CouncilStatus::Passed);
+    assert_eq!(round.status, CouncilStatus::Escalated);
+    let card = snap
+        .pending_card()
+        .ok_or("expected single-family card")?
+        .clone();
+    assert_eq!(card.kind, DecisionKind::CouncilEscalation);
+    assert_eq!(card.gate_id.as_deref(), Some("blind_council_passed"));
+    h.engine
+        .resolve_decision(
+            &run,
+            &card.id,
+            DecisionResolution {
+                approved: true,
+                choice: Some("Waive Blind Council".to_owned()),
+                ..DecisionResolution::default()
+            },
+            Actor::Owner,
+        )
+        .await?;
+    assert_completed(&h, &run).await?;
     let judges: Vec<_> = h
         .mock
         .requests()
@@ -374,9 +395,6 @@ async fn completed_judge_reruns_while_sibling_inflight_and_conflicts_with_trace_
 /// instead of forcing a waiver; the fix lands and the run completes with zero waived gates.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn surviving_findings_escalation_grants_one_more_fix_round_and_completes() -> Res<()> {
-    use swarm_core::gates::DecisionKind;
-    use swarm_engine::DecisionResolution;
-
     let script = Script {
         p1_in_first_council: true,
         ..Script::default()

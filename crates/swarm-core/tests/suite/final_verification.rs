@@ -217,9 +217,9 @@ fn assert_council_fix_bounce_recovery(snap: &RunSnapshot) -> R {
     };
     assert!(matches!(
         adv(&mut bounced, bounce)?.as_slice(),
-        [SchedulerAction::WakeCoordinatorException(
-            CoordinatorException::FinalCheckFailed { check_id, .. }
-        )] if check_id == "council_fix"
+        [SchedulerAction::StartCouncilFixRound {
+            bounce_feedback: Some(feedback), ..
+        }] if feedback == "path fence"
     ));
     let mut ov = bounced.clone();
     assert_eq!(
@@ -232,13 +232,10 @@ fn assert_council_fix_bounce_recovery(snap: &RunSnapshot) -> R {
     let append = SchedulerEvent::TicketsAppended {
         tickets: vec![ticket("fix1", &["src/a.rs"], &[])?],
     };
-    assert!(adv(&mut bounced, append)?.iter().any(|a| matches!(
-        a,
-        SchedulerAction::DispatchSpecAuthor { ticket_id } if ticket_id.as_str() == "fix1"
-    )));
+    assert!(adv(&mut bounced, append).is_err());
     assert_eq!(
-        (bounced.state, bounced.council.is_none()),
-        (RunState::Running, true)
+        (bounced.state, bounced.council.is_some()),
+        (RunState::BlindCouncil, true)
     );
     Ok(())
 }

@@ -56,6 +56,18 @@ pub(crate) fn handle_tickets_appended(
             "tickets can only be appended while Running, FinalVerification, or BlindCouncil",
         ));
     }
+    if snapshot
+        .council
+        .as_ref()
+        .is_some_and(|round| round.status == crate::council::CouncilStatus::Fixing)
+    {
+        return Err(CoreError::invalid_transition(
+            snapshot.stage().as_str(),
+            "TicketsAppended",
+            "tickets cannot be appended while a council fix round is in flight; confirmed \
+             findings would be wiped",
+        ));
+    }
     if tickets.is_empty() {
         return Err(CoreError::InvalidConfig(
             "TicketsAppended must carry at least one ticket".to_owned(),

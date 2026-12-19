@@ -424,12 +424,18 @@ fn check_blind_council(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
     }
 }
 
-/// A `Passed` blind council round anchored to the current `code_tree_oid`.
+/// A `Passed` multi-family blind council round anchored to the current `code_tree_oid`.
 fn blind_council_passed_on_current_tree(input: &GateInput<'_>) -> bool {
     match (input.council, input.current_code_tree_oid) {
         (Some(round), Some(tree)) => {
             round.code_tree_oid == *tree
-                && matches!(round.evaluate(), CouncilOutcome::Passed { .. })
+                && matches!(
+                    round.evaluate(),
+                    CouncilOutcome::Passed {
+                        degraded_single_family: false,
+                        ..
+                    }
+                )
         }
         _ => false,
     }
