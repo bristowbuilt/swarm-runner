@@ -6,7 +6,7 @@ use crate::council::{CouncilOutcome, CouncilRound};
 use crate::ids::{CommitSha, DecisionCardId, MemberName, RunId, TicketId, TreeOid};
 use crate::ports::CheckStatus;
 use crate::spec::{SpecRecord, SpecState};
-use crate::ticket::{Ticket, TicketState};
+use crate::ticket::{Ticket, TicketState, ticket_requires_diff_review};
 use crate::types::{MAX_TWEAK_FILES, Rigour};
 
 /// Proof type anchored to a commit SHA and `code_tree_oid`.
@@ -338,13 +338,13 @@ fn check_full_check(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
 }
 
 fn check_ticket_signoffs(input: &GateInput<'_>, out: &mut Vec<GateBlocker>) {
-    if !input.rigour.requires_ticket_review() {
-        return;
-    }
     let missing: Vec<&str> = input
         .tickets
         .iter()
-        .filter(|t| t.state == TicketState::Merged)
+        .filter(|t| {
+            t.state == TicketState::Merged
+                && ticket_requires_diff_review(input.rigour, &t.id, input.tickets)
+        })
         .filter(|t| {
             let Some(ticket_head) = t.head_sha.as_ref() else {
                 return true;

@@ -8,7 +8,7 @@ use swarm_core::scheduler::{
     CoordinatorException, PauseReason, RunSnapshot, RunState, SchedulerAction, SchedulerEvent,
 };
 use swarm_core::ticket::TicketState;
-use swarm_core::types::{BudgetConfig, ModelFamily, Rigour};
+use swarm_core::types::{BudgetConfig, ModelFamily, Rigour, VerifierLens};
 
 use crate::support::{
     R, SPEC_AUTHOR, adv, commit, fast_check, final_check, finish_ticket, launch, lock_spec, member,
@@ -130,11 +130,29 @@ fn standard_batch_council_dag_builds_directly_merges_and_runs_multi_family_counc
     assert_eq!(snap.tickets[0].base_sha, Some(sha('0')?));
     assert_eq!(snap.tickets[1].state, TicketState::WaitingDeps);
 
-    finish_ticket(&mut snap, "t1", "unused", '1')?;
+    commit(&mut snap, "t1", '1')?;
+    let rev = fast_check(&mut snap, "t1", '1', CheckStatus::Passed)?;
+    assert_eq!(snap.tickets[0].state, TicketState::DiffReview);
+    let expect_rev = SchedulerAction::DispatchVerifier {
+        ticket_id: tid("t1")?,
+        lens: VerifierLens::DiffReview,
+        commit_sha: sha('1')?,
+        followup: None,
+    };
+    assert_eq!(rev, vec![expect_rev]);
+    signoff(&mut snap, "t1", '1', true)?;
+    crate::support::merge_with(&mut snap, "t1", '1', 0, &BTreeMap::new())?;
     assert_eq!(snap.tickets[1].state, TicketState::Building);
     assert_eq!(snap.tickets[1].base_sha, Some(sha('1')?));
 
-    finish_ticket(&mut snap, "t2", "unused", '2')?;
+    commit(&mut snap, "t2", '2')?;
+    let queued = fast_check(&mut snap, "t2", '2', CheckStatus::Passed)?;
+    let expect_merge = SchedulerAction::EnqueueMerge {
+        ticket_id: tid("t2")?,
+        commit_sha: sha('2')?,
+    };
+    assert_eq!(queued, vec![expect_merge]);
+    crate::support::merge_with(&mut snap, "t2", '2', 0, &BTreeMap::new())?;
     assert_eq!(snap.state, RunState::FinalVerification);
     let council = pass_final_checks(&mut snap)?;
     let Some(SchedulerAction::StartBlindCouncil { judges, .. }) = council.first() else {
