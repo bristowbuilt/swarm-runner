@@ -144,6 +144,7 @@ pub(crate) fn tool_input_schema(tool: &str) -> Value {
                             str_enum(&["confirmed", "false_positive", "out_of_scope"]),
                         ),
                         ("note", json!({ "type": ["string", "null"] })),
+                        ("duplicate_of", json!({ "type": ["integer", "null"] })),
                     ],
                     &["finding_id", "verdict"],
                 )),
@@ -233,5 +234,24 @@ fn truncate_error(s: &str, max_chars: usize) -> String {
     match s.char_indices().nth(max_chars) {
         Some((idx, _)) => format!("{}...", &s[..idx]),
         None => s.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::tool_input_schema;
+    use crate::prompts::SUBMIT_AUDIT_VERDICTS;
+
+    #[test]
+    fn submit_audit_verdicts_schema_exposes_optional_duplicate_of() {
+        let schema = tool_input_schema(SUBMIT_AUDIT_VERDICTS);
+        let item = &schema["properties"]["verdicts"]["items"];
+        assert_eq!(item["required"], json!(["finding_id", "verdict"]));
+        assert_eq!(
+            item["properties"]["duplicate_of"],
+            json!({ "type": ["integer", "null"] })
+        );
     }
 }

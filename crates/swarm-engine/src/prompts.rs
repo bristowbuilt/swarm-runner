@@ -212,6 +212,8 @@ pub(crate) struct AuditItem {
     pub verdict: AuditVerdict,
     #[serde(default)]
     pub note: Option<String>,
+    #[serde(default)]
+    pub duplicate_of: Option<u64>,
 }
 
 /// `submit_audit_verdicts`.
@@ -293,9 +295,10 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        BuildReply, DiffReviewReply, ExceptionReply, JudgeReply, PromptInput, compose_prompt,
-        parse_reply,
+        AuditReply, BuildReply, DiffReviewReply, ExceptionReply, JudgeReply, PromptInput,
+        compose_prompt, parse_reply,
     };
+    use swarm_core::council::AuditVerdict;
     use swarm_core::types::{RoleId, VerifierLens};
 
     type R = Result<(), Box<dyn std::error::Error>>;
@@ -363,5 +366,26 @@ mod tests {
         for part in [lens, "Rule-q7.", "Hint-q7.", "Brief-q7.", "Contract-q7."] {
             assert_eq!(prompt.matches(part).count(), 1, "{part}");
         }
+    }
+
+    #[test]
+    fn audit_item_accepts_optional_duplicate_of() -> R {
+        let parsed: AuditReply = parse_reply(
+            Some(&json!({
+                "verdicts": [
+                    {"finding_id": 1, "verdict": "confirmed"},
+                    {"finding_id": 2, "verdict": "false_positive", "duplicate_of": null},
+                    {"finding_id": 3, "verdict": "confirmed", "duplicate_of": 1, "note": "dup"}
+                ]
+            })),
+            "",
+        )?;
+        assert_eq!(parsed.verdicts.len(), 3);
+        assert_eq!(parsed.verdicts[0].duplicate_of, None);
+        assert_eq!(parsed.verdicts[1].duplicate_of, None);
+        assert_eq!(parsed.verdicts[2].duplicate_of, Some(1));
+        assert_eq!(parsed.verdicts[2].verdict, AuditVerdict::Confirmed);
+        assert_eq!(parsed.verdicts[2].note.as_deref(), Some("dup"));
+        Ok(())
     }
 }
