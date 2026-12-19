@@ -209,8 +209,8 @@ async fn detached_temp_worktree_create_in_uses_parent_and_create_uses_temp_dir()
     let parent = fx.ws_root.join("nested/check-worktrees");
     assert!(!parent.exists());
 
-    let wt = swarm_git::cache::DetachedTempWorktree::create_in(&parent, &fx.repo, &base, "chk")
-        .await?;
+    let wt =
+        swarm_git::cache::DetachedTempWorktree::create_in(&parent, &fx.repo, &base, "chk").await?;
     let canon_parent = std::fs::canonicalize(&parent)?;
     assert!(
         wt.path().starts_with(&canon_parent),

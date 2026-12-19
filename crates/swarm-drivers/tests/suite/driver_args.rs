@@ -164,8 +164,10 @@ fn pi_lock_dirs_resolve_pi_coding_agent_dir_with_home_fallback() -> R {
     for blinded in [false, true] {
         let mut req = scene.request(DriverKind::PiRpc, "pi", PROMPT)?;
         req.blinded = blinded;
-        req.env
-            .insert("PI_CODING_AGENT_DIR".to_owned(), format!("  {custom_str}  "));
+        req.env.insert(
+            "PI_CODING_AGENT_DIR".to_owned(),
+            format!("  {custom_str}  "),
+        );
         let policy = turn_policy(&req);
         for name in lock_files {
             let expected = custom.join(name).to_string_lossy().into_owned();
