@@ -175,7 +175,9 @@ pub(crate) async fn check(
     verify_sandbox: Option<SandboxModeArg>,
 ) -> Result<Option<Value>, AppError> {
     let opts = engine_options(g)?;
-    let repo = tokio::fs::canonicalize(repo).await?;
+    let repo = tokio::fs::canonicalize(repo)
+        .await
+        .map(swarm_sandbox::win::strip_verbatim_prefix)?;
     let head_sha = match head {
         Some(rev) => swarm_git::tree::rev_parse(&repo, rev).await?,
         None => swarm_git::tree::rev_parse_head(&repo).await?,

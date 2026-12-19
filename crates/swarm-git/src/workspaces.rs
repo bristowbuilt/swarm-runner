@@ -288,7 +288,9 @@ impl RunWorkspaces {
     /// The trusted git handle of a worktree directly under this run's `builders/`.
     async fn builder_git(&self, worktree_path: &Path) -> Result<WorktreeGit, GitError> {
         let wt = WorktreeGit::resolve(&self.repo_path, worktree_path).await?;
-        let builders = tokio::fs::canonicalize(self.builders_dir()).await?;
+        let builders = tokio::fs::canonicalize(self.builders_dir())
+            .await
+            .map(swarm_sandbox::win::strip_verbatim_prefix)?;
         if wt.path().parent() != Some(builders.as_path()) {
             return Err(GitError::InvalidPath(format!(
                 "{} is not a builder worktree of {}",

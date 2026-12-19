@@ -93,6 +93,7 @@ record_stage_details() {
   body="$2"
   append_report "stage:${stage}"
   parsed=$(printf '%s\n' "$body" | awk -v root="$dir_abs/" '
+    { sub(/\r$/, "") }
     /^[[:space:]]*(Compiling|Checking|Finished|Blocking)[[:space:]]/ { next }
     {
       l = $0
@@ -116,6 +117,7 @@ record_stage_details() {
 
 record_rust_nextest() {
   parsed=$(printf '%s\n' "$1" | awk -v root="$dir_abs/" '
+    { sub(/\r$/, "") }
     /^error\[E[0-9]+\]:/ || /^error: / {
       if ($0 != "error: test run failed") has_compile = 1
     }
@@ -204,6 +206,7 @@ record_rust_cargo_test() {
       bin_failed = 0
       has_bin_failed = 0
     }
+    { sub(/\r$/, "") }
     in_fail {
       if (/^    [^ ]/ && !/^    ---- /) {
         name = $0

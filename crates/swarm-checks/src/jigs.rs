@@ -208,7 +208,11 @@ impl JigRegistry {
             let base = base.unwrap_or(&ctx.base_sha);
             args.extend(["--base".to_owned(), base.as_str().to_owned()]);
         }
-        args.push(ctx.worktree_path.to_string_lossy().into_owned());
+        args.push(
+            swarm_sandbox::win::strip_verbatim_prefix(ctx.worktree_path.clone())
+                .to_string_lossy()
+                .into_owned(),
+        );
         let mut extra = env.clone();
         extra.insert("SWARM_CHECK_MODE".to_owned(), mode.as_str().to_owned());
         let env = ctx.env_for(&extra);

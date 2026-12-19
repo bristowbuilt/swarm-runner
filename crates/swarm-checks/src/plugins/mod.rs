@@ -45,7 +45,11 @@ pub(crate) async fn run_base_scripts(
             trusted_report: false,
         })
         .collect();
-    let args = [ctx.worktree_path.to_string_lossy().into_owned()];
+    let args = [
+        swarm_sandbox::win::strip_verbatim_prefix(ctx.worktree_path.clone())
+            .to_string_lossy()
+            .into_owned(),
+    ];
     let env = ctx.env_for(&std::collections::BTreeMap::new());
     let mut outcome = run_scripts(ctx, kind, &scripts, &args, &env).await?;
     outcome.summary = format!("{id}: {}", outcome.summary);

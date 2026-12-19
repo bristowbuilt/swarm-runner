@@ -161,6 +161,7 @@ record_stage_details() {
   parsed=$(printf '%s\n' "$body" | awk -v root="$dir/" '
     {
       l = $0
+      sub(/\r$/, "", l)
       if (root != "/") {
         while ((pos = index(l, root)) > 0) {
           l = substr(l, 1, pos - 1) substr(l, pos + length(root))
@@ -199,6 +200,7 @@ record_pytest() {
       sub(/[[:space:]]+$/, "", node)
       return node
     }
+    { sub(/\r$/, "") }
     /^FAILED / {
       rest = $0
       sub(/^FAILED /, "", rest)

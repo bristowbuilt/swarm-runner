@@ -299,7 +299,9 @@ pub(crate) async fn run_scripts(
                 let mut e = env.clone();
                 e.insert(
                     REPORT_DIR_ENV.to_owned(),
-                    rdir.path().to_string_lossy().into_owned(),
+                    swarm_sandbox::win::strip_verbatim_prefix(rdir.path().to_path_buf())
+                        .to_string_lossy()
+                        .into_owned(),
                 );
                 (Some(e), Some(rdir.grant(&ctx.sandbox)))
             }
@@ -381,7 +383,9 @@ async fn run_script(
     env: &BTreeMap<String, String>,
     sandbox: &SandboxPolicy,
 ) -> ExecResult {
-    let script = path.to_string_lossy().into_owned();
+    let script = swarm_sandbox::win::strip_verbatim_prefix(path.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
     let (program, full_args) = if cfg!(windows) {
         let mut with_script = vec![script];
         with_script.extend_from_slice(args);

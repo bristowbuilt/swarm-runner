@@ -87,17 +87,15 @@ pub struct CheckContextSpec {
 /// Resolves git metadata (`code_tree_oid`, `changed_files` across `base..head`) and the
 /// declared check environment into one [`CheckContext`].
 pub async fn build_check_context(spec: CheckContextSpec) -> Result<CheckContext, CheckError> {
-    let code_tree_oid = compute_code_tree_oid(&spec.repo_path, spec.head_sha.as_str()).await?;
-    let changed_files = changed_files_between(
-        &spec.repo_path,
-        spec.base_sha.as_str(),
-        spec.head_sha.as_str(),
-    )
-    .await?;
+    let repo_path = swarm_sandbox::win::strip_verbatim_prefix(spec.repo_path);
+    let worktree_path = swarm_sandbox::win::strip_verbatim_prefix(spec.worktree_path);
+    let code_tree_oid = compute_code_tree_oid(&repo_path, spec.head_sha.as_str()).await?;
+    let changed_files =
+        changed_files_between(&repo_path, spec.base_sha.as_str(), spec.head_sha.as_str()).await?;
     let env = build_check_env(&spec.effective_config, &BTreeMap::new());
     Ok(CheckContext {
-        repo_path: spec.repo_path,
-        worktree_path: spec.worktree_path,
+        repo_path,
+        worktree_path,
         base_sha: spec.base_sha,
         commit_sha: spec.head_sha,
         code_tree_oid,

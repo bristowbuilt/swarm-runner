@@ -122,7 +122,9 @@ impl EngineManager {
         path: &Path,
         name: Option<&str>,
     ) -> Result<HubRepoEntry, EngineError> {
-        let canonical = tokio::fs::canonicalize(path).await?;
+        let canonical = tokio::fs::canonicalize(path)
+            .await
+            .map(swarm_sandbox::win::strip_verbatim_prefix)?;
         swarm_git::tree::rev_parse_head(&canonical).await?;
         let path_str = canonical.to_string_lossy().into_owned();
         if let Some(found) = self.shared.hub.get_repo_by_path(&path_str).await? {

@@ -63,7 +63,7 @@ pub fn run_branch_name(run_id: &RunId) -> String {
 /// A stable [`RepoId`] for a checkout: its slugged folder name plus a 64-bit FNV-1a hash of the
 /// canonical path, so two clones named alike never share workspaces.
 pub fn repo_id_from_path(path: &Path) -> Result<RepoId, GitError> {
-    let canonical = std::fs::canonicalize(path)?;
+    let canonical = swarm_sandbox::win::canonicalize(path)?;
     let name = canonical
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())

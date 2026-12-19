@@ -29,6 +29,7 @@ impl WorktreeGit {
         let not_registered = || GitError::NotARepo(worktree.to_path_buf());
         let real_wt = tokio::fs::canonicalize(worktree)
             .await
+            .map(swarm_sandbox::win::strip_verbatim_prefix)
             .map_err(|_missing| not_registered())?;
         let common = git(
             repo,
@@ -50,6 +51,7 @@ impl WorktreeGit {
             let same = match dir {
                 Some(dir) => tokio::fs::canonicalize(&dir)
                     .await
+                    .map(swarm_sandbox::win::strip_verbatim_prefix)
                     .is_ok_and(|real| real == real_wt),
                 None => false,
             };

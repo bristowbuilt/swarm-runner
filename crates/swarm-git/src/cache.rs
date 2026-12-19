@@ -52,7 +52,7 @@ impl DetachedTempWorktree {
         }
         let worktree = tokio::fs::canonicalize(&dir)
             .await
-            .unwrap_or_else(|_| dir.clone());
+            .map_or_else(|_| dir.clone(), swarm_sandbox::win::strip_verbatim_prefix);
         let _ = warm_worktree_caches(repo, &worktree).await;
         Ok(Self {
             repo: repo.to_path_buf(),

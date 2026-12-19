@@ -40,7 +40,9 @@ pub(crate) async fn resolve_repo(t: &HubMcpTarget, raw: &str) -> Result<RepoId, 
     if !path.exists() {
         return Ok(RepoId::parse(raw)?);
     }
-    let path = tokio::fs::canonicalize(path).await?;
+    let path = tokio::fs::canonicalize(path)
+        .await
+        .map(swarm_sandbox::win::strip_verbatim_prefix)?;
     let req = RegisterRepoRequest {
         path: path.to_string_lossy().into_owned(),
         name: None,
