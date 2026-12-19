@@ -73,7 +73,8 @@ fn fixture(tmp: &Path, failing_jig: bool) -> Res<(PathBuf, PathBuf)> {
         &home,
         "owner-config.toml",
         "[sandbox]\nmode = \"off\"\n\n[models.default]\ndriver = \"claude_cli\"\n\
-         provider = \"anthropic\"\nmodel = \"claude-sonnet\"\n",
+         provider = \"anthropic\"\nmodel = \"claude-sonnet\"\n\n\
+         [models.roles.verifier]\ndriver = \"claude_cli\"\nprovider = \"openai\"\nmodel = \"gpt-5\"\n",
     )?;
     Ok((repo, home))
 }
