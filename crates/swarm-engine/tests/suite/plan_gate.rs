@@ -2,8 +2,9 @@
 //! 1-revision DAG refinement, and full `Rigour::Formal` (Plan Gate + Locked-Spec PDD +
 //! per-ticket diff review + formal check + 3-family Blind Council).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use swarm_core::controls::Actor;
 
 use swarm_checks::{FormalCheck, ProjectCheckRegistry};
@@ -18,6 +19,10 @@ use swarm_drivers::MockDriverExecutor;
 use swarm_engine::EngineManager;
 
 use crate::common::{Res, Script, WAIT, commit_all, engine_options, git, respond, spec, write};
+
+const FIRST_REVISE_FEEDBACK: &str =
+    "Split monolithic mono1 into parallel slices slice1/slice2 plus seam";
+const SECOND_REVISE_FEEDBACK: &str = "Still missing UI section breakdown for seam";
 
 const THREE_FAMILIES_CONFIG: &str = "\
 [sandbox]
@@ -39,42 +44,62 @@ provider = \"deepseek\"
 model = \"deepseek-v3\"
 ";
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn plan_gate_revise_triggers_one_bounded_revision_and_injects_planning_guidance() -> Res<()> {
-    let tmp = tempfile::tempdir()?;
-    let repo = tmp.path().join("repo");
-    let home = tmp.path().join("hub");
-    std::fs::create_dir_all(&repo)?;
-    git(&repo, &["init", "-q", "-b", "main"])?;
+fn setup_planning_repo(repo: &Path, home: &Path) -> Res<PathBuf> {
+    std::fs::create_dir_all(repo)?;
+    git(repo, &["init", "-q", "-b", "main"])?;
     for (k, v) in [
         ("user.name", "Owner"),
         ("user.email", "owner@example.com"),
         ("commit.gpgsign", "false"),
     ] {
-        git(&repo, &["config", k, v])?;
+        git(repo, &["config", k, v])?;
     }
     write(
-        &repo,
+        repo,
         ".swarm.toml",
         "[project]\njigs = [\"sh\"]\n\n\
          [planning]\n\
          integration_paths = [\"src/app_shell.txt\", \"ios/project.yml\"]\n\
          notes = \"Assign AppShell and project.yml to the final seam ticket.\"\n",
     )?;
-    write(&repo, ".swarm/jigs/sh/check", "#!/bin/sh\nexit 0\n")?;
-    write(&repo, "src/base.txt", "base\n")?;
-    commit_all(&repo, "initial")?;
+    write(repo, ".swarm/jigs/sh/check", "#!/bin/sh\nexit 0\n")?;
+    write(repo, "src/base.txt", "base\n")?;
+    commit_all(repo, "initial")?;
 
     let cfg = home.join("owner-config.toml");
-    write(&home, "owner-config.toml", THREE_FAMILIES_CONFIG)?;
+    write(home, "owner-config.toml", THREE_FAMILIES_CONFIG)?;
+    Ok(cfg)
+}
 
-    let script = Script {
-        revise_plan_feedback: Some(
-            "Split monolithic mono1 into parallel slices slice1/slice2 plus seam",
-        ),
-        ..Script::default()
-    };
+async fn run_plan_review_case(
+    second_revise: Option<&'static str>,
+) -> Res<(
+    Vec<swarm_core::ports::TurnRequest>,
+    swarm_core::scheduler::RunSnapshot,
+    Vec<swarm_store::BoardMessage>,
+)> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    let home = tmp.path().join("hub");
+    let cfg = setup_planning_repo(&repo, &home)?;
+
+    let review_calls = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&review_calls);
     let mock = Arc::new(MockDriverExecutor::with_handler(move |req| {
+        let script = if req.lens == Some(VerifierLens::PlanReview) {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            let feedback = if n == 0 {
+                Some(FIRST_REVISE_FEEDBACK)
+            } else {
+                second_revise
+            };
+            Script {
+                revise_plan_feedback: feedback,
+                ..Script::default()
+            }
+        } else {
+            Script::default()
+        };
         respond(req, &script)
     }));
     let mut opts = engine_options(&home, &cfg);
@@ -96,6 +121,16 @@ async fn plan_gate_revise_triggers_one_bounded_revision_and_injects_planning_gui
     assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Completed);
 
     let reqs = mock.requests();
+    let snap = engine.snapshot(&run).await?;
+    let owner_msgs = engine.list_messages(&run, Some("owner"), None).await?;
+    engine.shutdown().await;
+    Ok((reqs, snap, owner_msgs))
+}
+
+fn assert_bounded_two_turn_review(
+    reqs: &[swarm_core::ports::TurnRequest],
+    snap: &swarm_core::scheduler::RunSnapshot,
+) {
     let coord_turns: Vec<_> = reqs
         .iter()
         .filter(|r| r.role == RoleId::Coordinator)
@@ -111,26 +146,36 @@ async fn plan_gate_revise_triggers_one_bounded_revision_and_injects_planning_gui
             .prompt
             .contains("Assign AppShell and project.yml to the final seam ticket.")
     );
-    assert!(
-        coord_turns[1]
-            .prompt
-            .contains("Split monolithic mono1 into parallel slices slice1/slice2 plus seam")
-    );
+    assert!(coord_turns[1].prompt.contains(FIRST_REVISE_FEEDBACK));
 
     let plan_reviews: Vec<_> = reqs
         .iter()
         .filter(|r| r.lens == Some(VerifierLens::PlanReview))
         .collect();
-    assert_eq!(plan_reviews.len(), 1, "exactly 1 plan_review turn");
     assert_eq!(
-        plan_reviews[0].provider, "antigravity",
-        "plan_review routed to a distinct model family from @coordinator"
+        plan_reviews.len(),
+        2,
+        "initial plan_review + 1 bounded post-revision re-check"
     );
-    assert!(plan_reviews[0].sandbox.read_only);
+    for review in &plan_reviews {
+        assert_eq!(
+            review.provider, "antigravity",
+            "plan_review routed to a distinct model family from @coordinator"
+        );
+        assert!(review.sandbox.read_only);
+        assert!(review.prompt.contains("bullet-by-bullet traceability"));
+        assert!(review.prompt.contains("UI section"));
+        assert!(review.prompt.contains(".swarm/rules/*.md"));
+        assert!(review.prompt.contains("acceptance_scenarios"));
+    }
     assert!(plan_reviews[0].prompt.contains("mono1"));
     assert!(plan_reviews[0].prompt.contains("src/app_shell.txt"));
+    assert!(plan_reviews[1].prompt.contains("Follow-up Verification"));
+    assert!(plan_reviews[1].prompt.contains(FIRST_REVISE_FEEDBACK));
+    assert!(plan_reviews[1].prompt.contains("slice1"));
+    assert!(plan_reviews[1].prompt.contains("slice2"));
+    assert!(plan_reviews[1].prompt.contains("seam"));
 
-    let snap = engine.snapshot(&run).await?;
     let ids: Vec<&str> = snap.tickets.iter().map(|t| t.id.as_str()).collect();
     assert_eq!(ids, vec!["slice1", "slice2", "seam"]);
     assert!(snap.tickets.iter().all(|t| t.state == TicketState::Merged));
@@ -139,7 +184,33 @@ async fn plan_gate_revise_triggers_one_bounded_revision_and_injects_planning_gui
             .iter()
             .all(|t| t.acceptance_scenarios.len() == 3)
     );
-    engine.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plan_gate_revise_then_approve_runs_two_review_turns() -> Res<()> {
+    let (reqs, snap, owner_msgs) = run_plan_review_case(None).await?;
+    assert_bounded_two_turn_review(&reqs, &snap);
+    assert!(
+        owner_msgs
+            .iter()
+            .all(|m| !m.body.contains("Remaining feedback:")),
+        "no unresolved plan_review warning posted when re-check approves"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plan_gate_revise_then_revise_posts_board_feedback_and_submits_revised_dag() -> Res<()> {
+    let (reqs, snap, owner_msgs) = run_plan_review_case(Some(SECOND_REVISE_FEEDBACK)).await?;
+    assert_bounded_two_turn_review(&reqs, &snap);
+    assert!(
+        owner_msgs.iter().any(|m| {
+            m.sender == "hub"
+                && m.body.contains(SECOND_REVISE_FEEDBACK)
+                && m.body.contains("revised DAG")
+        }),
+        "remaining plan_review feedback posted to owner board after second Revise"
+    );
     Ok(())
 }
 
