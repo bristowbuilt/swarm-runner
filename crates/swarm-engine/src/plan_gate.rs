@@ -59,10 +59,12 @@ pub(crate) fn validate_proposed_tickets(
 }
 
 /// Runs one read-only cross-family `VerifierLens::PlanReview` turn auditing `tickets` against
-/// the 5 Diamond DAG criteria.
+/// the 5 Diamond DAG criteria. When `prior_feedback` is set, runs the bounded post-revision
+/// verification pass checking that the revised DAG addressed the prior feedback.
 pub(crate) async fn review_plan(
     ctx: &RunCtx,
     tickets: &[Ticket],
+    prior_feedback: Option<&str>,
     step: SchedulerAction,
 ) -> Result<Option<PlanReviewReply>, EngineError> {
     let member = MemberName::parse("plan-review")?;
@@ -75,18 +77,32 @@ pub(crate) async fn review_plan(
 
     let mut brief = format!("# Plan Review\n\nRun goal:\n{}\n", ctx.goal.trim());
     brief.push_str(&format_planning_guidance(&ctx.config.planning));
+    if let Some(prev) = prior_feedback {
+        let _ = write!(
+            brief,
+            "\n## Follow-up Verification (Post-Revision)\n\
+             The previous plan review requested revision:\n{prev}\n\n\
+             Verify that this revised DAG resolves every point above without regressions.\n"
+        );
+    }
     let _ = write!(
         brief,
         "\n## Proposed Ticket DAG\n```json\n{}\n```\n\n\
          Audit this proposed DAG quickly (read-only; inspect top-level directories/manifests only \
          as needed) against all 5 criteria:\n\
-         (a) Complete goal coverage.\n\
+         (a) Complete goal coverage (bullet-by-bullet traceability): verify every numbered/bulleted \
+             requirement and UI section in the run goal is explicitly owned by a ticket; flag any \
+             missing, deferred, or partially covered item.\n\
          (b) Parallel vertical feature slices with disjoint `owned_paths` and no unbuilt-interface \
              dependencies.\n\
          (c) No overloaded monolithic all-layer ticket.\n\
          (d) Shared app-shell / `[planning].integration_paths` / build-codegen manifests assigned \
              to a final Integration Seam ticket.\n\
-         (e) 3-6 concrete user/failure/offline/lifecycle `acceptance_scenarios` per ticket.\n",
+         (e) 3-6 concrete user/failure/offline/lifecycle `acceptance_scenarios` per ticket, locking \
+             relevant `.swarm/rules/*.md` architectural invariants into the owning tickets' \
+             `acceptance_scenarios`.\n\
+         Request `revise` if any goal bullet/UI section lacks clear ownership or any relevant \
+         `.swarm/rules/*.md` invariant is missing from its owning ticket's `acceptance_scenarios`.\n",
         serde_json::to_string_pretty(tickets)?
     );
     turn.brief = brief;

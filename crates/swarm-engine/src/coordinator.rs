@@ -117,10 +117,56 @@ async fn propose_valid_dag(
     )))
 }
 
+/// Marker in `WakeCoordinatorKickoff::feedback` distinguishing a re-run of the post-revision
+/// `plan_review` verification pass from a re-run of `@coordinator`'s revision turn.
+const RECHECK_FEEDBACK_PREFIX: &str = "[plan_review_recheck]\n";
+
+fn normalize_review_feedback(feedback: Option<&str>) -> String {
+    feedback
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Revise the ticket DAG to satisfy all 5 plan_review criteria.")
+        .to_owned()
+}
+
+async fn revise_draft(
+    ctx: &RunCtx,
+    draft: &[Ticket],
+    prior: &str,
+) -> Result<Option<Vec<Ticket>>, EngineError> {
+    let step = SchedulerAction::WakeCoordinatorKickoff {
+        draft: draft.to_vec(),
+        feedback: Some(prior.to_owned()),
+    };
+    let Some(revised) = propose_valid_dag(ctx, Some((draft, prior)), step).await? else {
+        return Ok(None);
+    };
+    Ok(Some(revised.into_tickets()))
+}
+
+async fn post_remaining_review_feedback(ctx: &RunCtx, feedback: Option<&str>) {
+    let remaining = normalize_review_feedback(feedback);
+    let note = format!(
+        "Plan review still requested revisions after 1 bounded revision pass; \
+         proceeding with the revised DAG.\nRemaining feedback:\n{remaining}"
+    );
+    if let Err(err) = ctx
+        .store
+        .post_message("owner", "hub", &note, &crate::time::now_utc())
+        .await
+    {
+        tracing::warn!(
+            run = %ctx.run_id,
+            %err,
+            "cannot post remaining plan_review feedback to the board"
+        );
+    }
+}
+
 /// `WakeCoordinatorKickoff`: plan the DAG, run the cross-family `plan_review` gate when the
-/// rigour requires it (at most 1 bounded revision pass), and submit `PlanSubmitted`. A
-/// `draft` (and the review's `feedback`) skips the steps already done, so re-running a
-/// failed review or revision turn runs exactly that turn again.
+/// rigour requires it (at most 1 bounded revision pass + 1 bounded follow-up review pass),
+/// and submit `PlanSubmitted`. A `draft` (and the review's `feedback`) skips the steps already
+/// done, so re-running a failed review, revision, or re-check turn runs exactly that turn again.
 pub(crate) async fn kickoff(
     ctx: &Arc<RunCtx>,
     draft: Vec<Ticket>,
@@ -136,39 +182,52 @@ pub(crate) async fn kickoff(
         TicketDag::new(draft)?.into_tickets()
     };
     let final_tickets = if ctx.snap().rigour.requires_plan_review() {
-        let feedback = if let Some(feedback) = feedback {
-            feedback
-        } else {
-            let step = SchedulerAction::WakeCoordinatorKickoff {
-                draft: draft.clone(),
-                feedback: None,
-            };
-            let Some(review) = review_plan(ctx, &draft, step).await? else {
-                return Ok(());
-            };
-            match review.verdict {
-                PlanReviewVerdict::Approve => {
-                    return ctx
-                        .submit(SchedulerEvent::PlanSubmitted { tickets: draft })
-                        .await;
+        let (revised, prior_feedback) = match feedback {
+            Some(fb) => match fb.strip_prefix(RECHECK_FEEDBACK_PREFIX) {
+                Some(prior) => (draft, prior.to_owned()),
+                None => {
+                    let Some(revised) = revise_draft(ctx, &draft, &fb).await? else {
+                        return Ok(());
+                    };
+                    (revised, fb)
                 }
-                PlanReviewVerdict::Revise => review
-                    .feedback
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Revise the ticket DAG to satisfy all 5 plan_review criteria.")
-                    .to_owned(),
+            },
+            None => {
+                let step = SchedulerAction::WakeCoordinatorKickoff {
+                    draft: draft.clone(),
+                    feedback: None,
+                };
+                let Some(review) = review_plan(ctx, &draft, None, step).await? else {
+                    return Ok(());
+                };
+                match review.verdict {
+                    PlanReviewVerdict::Approve => {
+                        return ctx
+                            .submit(SchedulerEvent::PlanSubmitted { tickets: draft })
+                            .await;
+                    }
+                    PlanReviewVerdict::Revise => {
+                        let prior = normalize_review_feedback(review.feedback.as_deref());
+                        let Some(revised) = revise_draft(ctx, &draft, &prior).await? else {
+                            return Ok(());
+                        };
+                        (revised, prior)
+                    }
+                }
             }
         };
-        let step = SchedulerAction::WakeCoordinatorKickoff {
-            draft: draft.clone(),
-            feedback: Some(feedback.clone()),
+        let recheck_step = SchedulerAction::WakeCoordinatorKickoff {
+            draft: revised.clone(),
+            feedback: Some(format!("{RECHECK_FEEDBACK_PREFIX}{prior_feedback}")),
         };
-        let Some(revised) = propose_valid_dag(ctx, Some((&draft, &feedback)), step).await? else {
+        let Some(recheck) = review_plan(ctx, &revised, Some(&prior_feedback), recheck_step).await?
+        else {
             return Ok(());
         };
-        revised.into_tickets()
+        if recheck.verdict == PlanReviewVerdict::Revise {
+            post_remaining_review_feedback(ctx, recheck.feedback.as_deref()).await;
+        }
+        revised
     } else {
         draft
     };
