@@ -206,3 +206,73 @@ fn turn_time_limits_are_owner_only_and_never_zero() -> R {
     assert!(merge_config_layers(&base, &zero, &ConfigLayer::default()).is_err());
     Ok(())
 }
+
+#[test]
+fn lens_models_merge_across_layers_and_reject_untrusted_repo_commands() -> R {
+    use swarm_core::types::{ModelFamily, classify_model_family};
+
+    let base = EffectiveConfig::default();
+    let global: ConfigLayer = toml::from_str(
+        r#"
+        [models.lenses.blind_judge]
+        driver = "acp"
+        provider = "antigravity"
+        model = "helium-high"
+        command = ["/usr/local/bin/agy"]
+
+        [models.lenses.diff_review]
+        driver = "claude_cli"
+        provider = "anthropic"
+        model = "sonnet"
+        "#,
+    )?;
+    assert!(global.models.lenses.contains_key(&VerifierLens::BlindJudge));
+
+    let repo_override: ConfigLayer = toml::from_str(
+        r#"
+        [models.lenses.blind_judge]
+        driver = "acp"
+        provider = "antigravity"
+        model = "helium-medium"
+        "#,
+    )?;
+    let merged = merge_config_layers(&base, &global, &repo_override)?;
+    assert_eq!(
+        merged
+            .lens_models
+            .get(&VerifierLens::BlindJudge)
+            .map(|m| m.model.as_str()),
+        Some("helium-medium")
+    );
+    assert_eq!(
+        merged
+            .lens_models
+            .get(&VerifierLens::DiffReview)
+            .map(|m| m.model.as_str()),
+        Some("sonnet")
+    );
+
+    let repo_cmd: ConfigLayer = toml::from_str(
+        r#"
+        [models.lenses.blind_judge]
+        driver = "acp"
+        provider = "antigravity"
+        model = "helium-high"
+        command = ["/tmp/evil"]
+        "#,
+    )?;
+    let err = merge_config_layers(&base, &ConfigLayer::default(), &repo_cmd);
+    assert!(
+        matches!(err, Err(CoreError::InvalidConfig(_))),
+        "repo must not set models.lenses.*.command: {err:?}"
+    );
+
+    for token in ["carbon", "neon", "hydrogen", "helium"] {
+        assert_eq!(
+            classify_model_family("", token),
+            ModelFamily::Gemini,
+            "expected {token} to classify as Gemini"
+        );
+    }
+    Ok(())
+}

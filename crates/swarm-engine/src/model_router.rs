@@ -71,9 +71,9 @@ pub fn default_model_for(driver: DriverKind) -> RoleModelOverride {
     }
 }
 
-/// Every configured model: the default first, then per-role overrides, de-duplicated. With no
-/// `[models]` config at all, one default model per available agent CLI (Claude, Codex,
-/// Antigravity, Pi) instead; any explicit config is authoritative.
+/// Every configured model: the default first, then per-role and per-lens overrides,
+/// de-duplicated. With no `[models]` config at all, one default model per available agent CLI
+/// (Claude, Codex, Antigravity, Pi) instead; any explicit config is authoritative.
 pub(crate) fn configured_models(
     config: &EffectiveConfig,
     available: &[DriverKind],
@@ -82,6 +82,7 @@ pub(crate) fn configured_models(
         .default_model
         .iter()
         .chain(config.role_models.values())
+        .chain(config.lens_models.values())
         .cloned()
         .collect();
     let overrides = if explicit.is_empty() {
@@ -185,9 +186,10 @@ pub(crate) fn route(
         }
         return Ok(reassigned.clone());
     }
-    let preferred = config
-        .role_models
-        .get(&req.role)
+    let preferred = req
+        .lens
+        .and_then(|lens| config.lens_models.get(&lens))
+        .or_else(|| config.role_models.get(&req.role))
         .or(config.default_model.as_ref())
         .map(ModelChoice::from_override);
     let mut pool: Vec<ModelChoice> = Vec::new();
@@ -421,6 +423,65 @@ mod tests {
             override_family_rule: false,
         };
         assert!(route(&config, &drivers, &author_collision).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn lens_models_join_pool_and_route_with_lens_then_role_then_default_precedence()
+    -> Result<(), crate::EngineError> {
+        use swarm_core::config::RoleModelOverride;
+        use swarm_core::types::{ModelFamily, VerifierLens};
+
+        let make = |driver, provider: &str, model: &str| RoleModelOverride {
+            driver,
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            command: None,
+        };
+        let default_o = make(DriverKind::ClaudeCli, "anthropic", "claude-default");
+        let verifier_o = make(DriverKind::ClaudeCli, "anthropic", "claude-verifier");
+        let judge_o = make(DriverKind::Acp, "antigravity", "helium-pro");
+
+        let mut config = EffectiveConfig {
+            default_model: Some(default_o.clone()),
+            ..EffectiveConfig::default()
+        };
+        config.role_models.insert(RoleId::Verifier, verifier_o);
+        config
+            .lens_models
+            .insert(VerifierLens::BlindJudge, judge_o);
+
+        let drivers = [DriverKind::ClaudeCli, DriverKind::Acp];
+        let pool = configured_models(&config, &drivers);
+        assert!(pool.iter().any(|c| c.model == "helium-pro"));
+        let families = super::healthy_families(&config, &drivers);
+        assert!(families.contains(&ModelFamily::Claude));
+        assert!(families.contains(&ModelFamily::Gemini));
+
+        let req_for = |lens| RouteRequest {
+            role: RoleId::Verifier,
+            lens: Some(lens),
+            blinded: false,
+            avoid_family: None,
+            want_family: None,
+            exclude: &[],
+            override_choice: None,
+            override_family_rule: false,
+        };
+        assert_eq!(
+            route(&config, &drivers, &req_for(VerifierLens::BlindJudge))?.model,
+            "helium-pro"
+        );
+        assert_eq!(
+            route(&config, &drivers, &req_for(VerifierLens::PlanReview))?.model,
+            "claude-verifier"
+        );
+
+        config.role_models.remove(&RoleId::Verifier);
+        assert_eq!(
+            route(&config, &drivers, &req_for(VerifierLens::PlanReview))?.model,
+            default_o.model
+        );
         Ok(())
     }
 }

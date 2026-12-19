@@ -204,7 +204,7 @@ fn classify_tokens(raw: &str) -> Option<ModelFamily> {
     if tokens.iter().any(|&t| {
         matches!(
             t,
-            "gemini" | "antigravity" | "google" | "carbon" | "neon" | "hydrogen"
+            "gemini" | "antigravity" | "google" | "carbon" | "neon" | "hydrogen" | "helium"
         )
     }) {
         return Some(ModelFamily::Gemini);

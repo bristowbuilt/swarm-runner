@@ -94,6 +94,7 @@ pub(crate) fn reject_untrusted_repo_settings(repo: &ConfigLayer) -> Result<(), C
         .default
         .iter()
         .chain(models.roles.values())
+        .chain(models.lenses.values())
         .any(|m| m.command.is_some())
     {
         return reject("models.*.command");

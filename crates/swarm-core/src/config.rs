@@ -10,7 +10,7 @@ use crate::config_validate::{
 };
 use crate::error::CoreError;
 use crate::ports::DriverKind;
-use crate::types::{BudgetConfig, Rigour, RoleId, SandboxMode};
+use crate::types::{BudgetConfig, Rigour, RoleId, SandboxMode, VerifierLens};
 
 pub use crate::config_env::{EnvConfig, EnvConfigLayer};
 pub use crate::config_validate::validate_cost_cap;
@@ -94,12 +94,13 @@ pub struct ReviewConfig {
 
 pub type ReviewConfigLayer = ReviewConfig;
 
-/// `[models]` table of a config layer: a default plus per-role overrides.
+/// `[models]` table of a config layer: a default plus per-role and per-lens overrides.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ModelsConfigLayer {
     pub default: Option<RoleModelOverride>,
     pub roles: BTreeMap<RoleId, RoleModelOverride>,
+    pub lenses: BTreeMap<VerifierLens, RoleModelOverride>,
     /// Owner config only: let a member move to another configured model on its own when
     /// its model fails (quota, agent cannot start). Off: the run pauses and asks.
     pub auto_failover: Option<bool>,
@@ -161,6 +162,8 @@ pub struct EffectiveConfig {
     pub extra_writable_caches: Vec<String>,
     pub default_model: Option<RoleModelOverride>,
     pub role_models: BTreeMap<RoleId, RoleModelOverride>,
+    #[serde(default)]
+    pub lens_models: BTreeMap<VerifierLens, RoleModelOverride>,
     /// `[models].auto_failover` (default `false`: pause and ask).
     #[serde(default)]
     pub auto_failover: bool,
@@ -182,6 +185,7 @@ impl Default for EffectiveConfig {
             extra_writable_caches: Vec::new(),
             default_model: None,
             role_models: BTreeMap::new(),
+            lens_models: BTreeMap::new(),
             auto_failover: false,
         }
     }
@@ -323,6 +327,9 @@ fn apply_layer(target: &mut EffectiveConfig, layer: &ConfigLayer) {
     set_opt(&mut target.default_model, layer.models.default.clone());
     for (role, model) in &layer.models.roles {
         target.role_models.insert(*role, model.clone());
+    }
+    for (lens, model) in &layer.models.lenses {
+        target.lens_models.insert(*lens, model.clone());
     }
     set_some(&mut target.auto_failover, layer.models.auto_failover);
 }
