@@ -141,9 +141,8 @@ async fn failing_ci_is_repaired_in_isolation_then_ready_without_merging() -> Tes
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].sandbox.mode, SandboxMode::Enforced);
     assert!(
-        requests[0]
-            .workspace_path
-            .ends_with("pr-babysit/repo-1-pr-7")
+        std::path::Path::new(&requests[0].workspace_path)
+            .ends_with(std::path::Path::new("pr-babysit").join("repo-1-pr-7"))
     );
     assert_eq!(
         requests[0].sandbox.writable_worktree,

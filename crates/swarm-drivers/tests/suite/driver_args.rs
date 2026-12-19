@@ -117,6 +117,8 @@ fn pi_turns_blind_or_not_may_write_pis_config_lock_dirs_only() -> R {
         return Ok(());
     };
     let scene = Scene::new()?;
+    let pi_agent = home.join(".pi/agent");
+    let lock = |name: &str| pi_agent.join(name).to_string_lossy().into_owned();
     let home = |rel: &str| home.join(rel).to_string_lossy().into_owned();
     let mut req = scene.request(DriverKind::PiRpc, "pi", PROMPT)?;
     req.blinded = true;
@@ -124,12 +126,12 @@ fn pi_turns_blind_or_not_may_write_pis_config_lock_dirs_only() -> R {
     assert!(
         blind
             .writable_session_dirs
-            .contains(&home(".pi/agent/auth.json.lock"))
+            .contains(&lock("auth.json.lock"))
     );
     assert!(
         blind
             .writable_session_dirs
-            .contains(&home(".pi/agent/trust.json.lock"))
+            .contains(&lock("trust.json.lock"))
     );
     assert!(
         !blind
