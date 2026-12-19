@@ -156,3 +156,41 @@ async fn concurrent_check_worktrees_never_reuse_another_commits_build_output() -
     assert!(!merge_target.exists() && !ws.run_dir().join("checks").exists());
     Ok(())
 }
+
+/// `.swift-build` scratch dirs of check worktrees and `merge-tmp` are removed by cleanup.
+#[tokio::test]
+async fn swift_scratch_dirs_are_removed_with_check_worktrees() -> Res<()> {
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo)?;
+    git(&repo, &["init", "-q", "-b", "main"])?;
+    for (k, v) in [
+        ("user.name", "Owner"),
+        ("user.email", "owner@example.com"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(&repo, &["config", k, v])?;
+    }
+    write(&repo, "Package.swift", "// swift-tools-version:5.9\n")?;
+    commit_all(&repo, "init")?;
+    let sha = CommitSha::parse(git(&repo, &["rev-parse", "HEAD"])?.trim())?;
+    let ws = RunWorkspaces::init_run_root(
+        WorkspaceRoot::from_path(tmp.path().join("ws")),
+        &repo,
+        &RepoId::parse("swift-iso")?,
+        &RunId::parse("run-swift")?,
+        sha.as_str(),
+    )
+    .await?;
+    let check = ws.create_check_worktree("s", &sha).await?;
+    let scratch = ws.prepare_check_swift_scratch_dir(check.path()).await?;
+    assert!(scratch.to_string_lossy().ends_with(".swift-build") && scratch.is_dir());
+    check.cleanup().await?;
+    assert!(!scratch.exists());
+    let merge_scratch = ws
+        .prepare_check_swift_scratch_dir(&ws.run_dir().join("merge-tmp"))
+        .await?;
+    ws.cleanup_check_worktrees().await?;
+    assert!(!merge_scratch.exists());
+    Ok(())
+}

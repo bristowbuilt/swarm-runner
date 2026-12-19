@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod actions;
+mod check_ctx;
 mod context;
 mod controls;
 mod coordinator;

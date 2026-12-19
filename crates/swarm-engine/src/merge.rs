@@ -33,6 +33,10 @@ pub(crate) async fn enqueue(
 ) -> Result<(), EngineError> {
     match land(ctx, commit, Some(ticket_id)).await? {
         Landing::Landed(run_root, check) => {
+            // Best effort; run-root (which apply/pr-land read) is untouched.
+            ctx.workspaces
+                .remove_ticket_worktree_best_effort(ticket_id)
+                .await;
             ctx.send(SchedulerEvent::MergeCompleted {
                 ticket_id: ticket_id.clone(),
                 merged_sha: run_root.run_root_head.clone(),

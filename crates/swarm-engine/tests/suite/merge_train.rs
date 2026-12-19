@@ -55,7 +55,8 @@ async fn conflict_bounces_then_retargeted_builder_lands() -> Res<()> {
     // The second turn ran in the same worktree, which held the conflict for the builder.
     assert!(turns[1].prompt.contains("merge bounced"));
     let ws = Path::new(&turns[1].workspace_path);
-    assert_eq!(std::fs::read_to_string(ws.join("src/c1.txt"))?, "done-c1\n");
+    // The merged builder worktree is swept; run-root keeps the landed work.
+    assert!(!ws.exists(), "merged builder worktree is removed");
     let run_root = ws
         .parent()
         .and_then(Path::parent)
