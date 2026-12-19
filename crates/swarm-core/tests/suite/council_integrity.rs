@@ -298,3 +298,36 @@ fn reduced_three_to_one_council_pauses_instead_of_passing() -> R {
     );
     Ok(())
 }
+
+#[test]
+fn environment_bounce_on_final_fix_attempt_preserves_confirmed_ids() -> R {
+    let mut snap = fixing(&three_families(), 1)?;
+    let round = snap.council.as_mut().ok_or("no council")?;
+    round.fix_round = round.max_fix_rounds;
+    let round_id = round.id.clone();
+    let head = Some(sha('9')?);
+    let actions = adv(
+        &mut snap,
+        SchedulerEvent::CouncilFixBounced {
+            round_id: round_id.clone(),
+            detail: "env".to_owned(),
+            head: head.clone(),
+            check: Some(proof(CheckStatus::EnvironmentFailure)?),
+        },
+    )?;
+    assert!(no_coordinator_wake(&actions), "{actions:?}");
+    opened_card(&actions)?;
+    assert_eq!(snap.pause_reason, Some(PauseReason::EnvironmentFault));
+    let reruns: Vec<_> = snap
+        .decisions
+        .iter()
+        .flat_map(|c| c.reruns.iter().map(|r| r.action.clone()))
+        .collect();
+    assert!(reruns.contains(&SchedulerAction::StartCouncilFixRound {
+        round_id,
+        confirmed_finding_ids: vec![1],
+        head,
+        bounce_feedback: None,
+    }));
+    Ok(())
+}

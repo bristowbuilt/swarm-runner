@@ -368,8 +368,8 @@ pub(crate) fn handle_council_fix_merged(
 }
 
 /// The council fix did not land. A speculative check that could not run is an environment
-/// fault (approving lands the same fix commit again); any other bounce goes to
-/// `@coordinator`.
+/// fault (approving lands the same fix commit again); any other bounce retries with feedback
+/// up to `max_fix_rounds`, then escalates to the owner.
 pub(crate) fn handle_council_fix_bounced(
     snapshot: &mut RunSnapshot,
     round_id: &str,
@@ -388,6 +388,9 @@ pub(crate) fn handle_council_fix_bounced(
     let confirmed = match round.evaluate() {
         CouncilOutcome::TriggerFixRound {
             confirmed_finding_ids,
+        }
+        | CouncilOutcome::EscalateToOwner {
+            surviving_finding_ids: confirmed_finding_ids,
         } => confirmed_finding_ids,
         _ => Vec::new(),
     };
