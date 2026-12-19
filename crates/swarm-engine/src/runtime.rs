@@ -150,6 +150,9 @@ async fn run_loop(ctx: Arc<RunCtx>, mut rx: mpsc::UnboundedReceiver<Msg>, rederi
     }
     lp.stop_tasks();
     while lp.tasks.join_next().await.is_some() {}
+    if ctx.snap().state.is_terminal() {
+        ctx.workspaces.sweep_builder_worktrees().await;
+    }
     if let Err(err) = ctx.workspaces.cleanup_check_worktrees().await {
         tracing::warn!(run = %ctx.run_id, %err, "cannot clean up throwaway check worktrees");
     }
@@ -185,6 +188,14 @@ impl RunLoop {
                     SchedulerEvent::TicketRetried { ticket_id, .. } => {
                         let busy = self.ticket_busy(ticket_id);
                         reset_ticket_worktree(&self.ctx, ticket_id, busy).await;
+                    }
+                    SchedulerEvent::TicketCancelled { ticket_id, .. } => {
+                        if !self.ticket_busy(ticket_id) {
+                            self.ctx
+                                .workspaces
+                                .remove_ticket_worktree_best_effort(ticket_id)
+                                .await;
+                        }
                     }
                     SchedulerEvent::TicketRespecced { ticket_id, reason } => {
                         let busy = self.ticket_busy(ticket_id);

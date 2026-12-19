@@ -14,6 +14,10 @@ use crate::error::GitError;
 use crate::layout::{BUILDERS_DIR, MERGE_TMP_DIR, RUN_ROOT_DIR, WorkspaceRoot, run_branch_name};
 use crate::tree::{is_ancestor, is_work_tree, rev_parse};
 use crate::trusted::WorktreeGit;
+use crate::workspace_cleanup::{
+    BUILD_DIR_EXCLUDES, remove_sibling_caches, remove_sibling_caches_blocking,
+    swift_scratch_dir_for_check_worktree,
+};
 
 /// The workspaces of one run on one repository.
 ///
@@ -186,10 +190,13 @@ impl RunWorkspaces {
         Ok(path)
     }
 
-    /// Removes `builders/<ticket-id>` (uncommitted work in it is discarded).
+    /// Removes `builders/<ticket-id>` and its sibling `.target` / `.swift-build` caches
+    /// (uncommitted work in it is discarded).
     pub async fn remove_ticket_worktree(&self, ticket_id: &TicketId) -> Result<(), GitError> {
         let path = self.builders_dir().join(ticket_id.as_str());
-        remove_worktree(&self.repo_path, &path).await
+        let removed = remove_worktree(&self.repo_path, &path).await;
+        remove_sibling_caches(&path).await?;
+        removed
     }
 
     /// Stages and commits everything in the builder worktree `worktree_path` from the hub, via
@@ -205,7 +212,9 @@ impl RunWorkspaces {
         message: &str,
     ) -> Result<CommitSha, GitError> {
         let wt = self.builder_git(worktree_path).await?;
-        wt.run(&["add", "-A", "--", "."], &[]).await?;
+        let mut add = vec!["add", "-A", "--", "."];
+        add.extend(BUILD_DIR_EXCLUDES);
+        wt.run(&add, &[]).await?;
         let staged = wt
             .output(&["diff", "--cached", "--quiet", "--no-ext-diff"], &[])
             .await?;
@@ -326,10 +335,12 @@ impl RunWorkspaces {
         add_detached_worktree(&self.repo_path, &path, commit).await?;
         let _ = warm_check_worktree_caches(&self.repo_path, &path).await;
         let target_dir = target_dir_for_check_worktree(&path);
+        let swift_scratch_dir = swift_scratch_dir_for_check_worktree(&path);
         Ok(CheckWorktree {
             repo_path: self.repo_path.clone(),
             path,
             target_dir,
+            swift_scratch_dir,
             armed: true,
         })
     }
@@ -340,6 +351,10 @@ impl RunWorkspaces {
     pub async fn cleanup_check_worktrees(&self) -> Result<(), GitError> {
         remove_path(&self.run_dir.join("checks")).await?;
         remove_path(&target_dir_for_check_worktree(
+            &self.run_dir.join(MERGE_TMP_DIR),
+        ))
+        .await?;
+        remove_path(&swift_scratch_dir_for_check_worktree(
             &self.run_dir.join(MERGE_TMP_DIR),
         ))
         .await?;
@@ -378,6 +393,7 @@ pub struct CheckWorktree {
     repo_path: PathBuf,
     path: PathBuf,
     target_dir: PathBuf,
+    swift_scratch_dir: PathBuf,
     armed: bool,
 }
 
@@ -390,10 +406,15 @@ impl CheckWorktree {
         &self.target_dir
     }
 
-    /// Removes the isolated target directory, the worktree directory, and its git registration.
+    pub fn swift_scratch_dir(&self) -> &Path {
+        &self.swift_scratch_dir
+    }
+
+    /// Removes the isolated target and `SwiftPM` scratch directories, the worktree directory, and its git registration.
     pub async fn cleanup(mut self) -> Result<(), GitError> {
         self.armed = false;
         remove_path(&self.target_dir).await?;
+        remove_path(&self.swift_scratch_dir).await?;
         remove_worktree(&self.repo_path, &self.path).await
     }
 }
@@ -401,7 +422,7 @@ impl CheckWorktree {
 impl Drop for CheckWorktree {
     fn drop(&mut self) {
         if self.armed {
-            let _ = std::fs::remove_dir_all(&self.target_dir);
+            remove_sibling_caches_blocking(&self.path);
             let _ = std::fs::remove_dir_all(&self.path);
         }
     }

@@ -17,6 +17,7 @@ pub mod layout;
 pub mod merge;
 pub mod tree;
 mod trusted;
+pub mod workspace_cleanup;
 pub mod workspaces;
 
 pub use apply::{ApplyOutcome, apply_run_branch};
@@ -25,4 +26,5 @@ pub use error::GitError;
 pub use gc::{GcReport, WorkspaceEntry, prune_workspaces, scan_workspaces};
 pub use layout::{PR_BABYSIT_DIR, WorkspaceRoot, repo_id_from_path, run_branch_name};
 pub use merge::{MergePrep, SpeculativeMerge};
+pub use workspace_cleanup::swift_scratch_dir_for_check_worktree;
 pub use workspaces::{CheckWorktree, RunWorkspaces};

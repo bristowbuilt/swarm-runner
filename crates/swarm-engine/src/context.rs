@@ -4,15 +4,12 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
-use swarm_checks::{
-    BuildJobLimiter, CheckCache, CheckContext, CheckContextSpec, CheckRunner, CheckSandboxSpec,
-    JigRegistry, ProjectCheckRegistry, build_check_context, build_check_sandbox,
-};
+use swarm_checks::{BuildJobLimiter, CheckCache, CheckRunner, JigRegistry, ProjectCheckRegistry};
 use swarm_core::config::EffectiveConfig;
 use swarm_core::ids::{CommitSha, MemberName, RepoId, RunId};
 use swarm_core::ports::{DomainEvent, DriverKind};
 use swarm_core::scheduler::{RunSnapshot, RunState, SchedulerAction, SchedulerEvent};
-use swarm_core::types::{SandboxPolicy, UsageMetrics};
+use swarm_core::types::UsageMetrics;
 use swarm_drivers::DriverExecutor;
 use swarm_git::RunWorkspaces;
 use swarm_store::{HubStore, RunStore};
@@ -288,67 +285,8 @@ impl RunCtx {
         Arc::clone(lock(&self.member_locks).entry(member.clone()).or_default())
     }
 
-    /// The sandbox every check subprocess runs under (built by the single shared definition).
-    fn check_sandbox(&self, worktree: &Path, target: Option<&Path>) -> SandboxPolicy {
-        let mode = self
-            .snap()
-            .verify_sandbox_override
-            .or(self.shared.opts.verify_sandbox_override)
-            .unwrap_or(self.config.verify_sandbox_mode);
-        let layout = &self.shared.opts.workspace_root;
-        let keep = [
-            layout.run_dir(&self.repo_id, &self.run_id),
-            layout.blind_export_dir(&self.repo_id, &self.run_id),
-        ];
-        let keep_refs: Vec<&Path> = keep.iter().map(PathBuf::as_path).collect();
-        let mut caches = self.config.extra_writable_caches.clone();
-        caches.extend(target.map(|d| d.to_string_lossy().into_owned()));
-        build_check_sandbox(&CheckSandboxSpec {
-            worktree_path: worktree,
-            mode,
-            extra_writable_caches: &caches,
-            hub_home: Some(&self.shared.opts.hub_home),
-            workspaces_root: Some(layout.path()),
-            keep_workspace_paths: &keep_refs,
-        })
-    }
-
     pub(crate) fn hub_secret_paths(&self) -> Vec<String> {
         hub_secret_paths(&self.shared.opts.hub_home)
-    }
-
-    /// A check context for `commit` at `worktree`, pointing Cargo at `worktree`'s isolated target
-    /// dir when the run uses Cargo and `CARGO_TARGET_DIR` is not already configured.
-    pub(crate) async fn check_ctx(
-        &self,
-        worktree: &Path,
-        commit: &CommitSha,
-    ) -> Result<CheckContext, EngineError> {
-        let uses_cargo = self.checks.jigs().jigs().iter().any(|j| j.id == "rust")
-            || worktree.join("Cargo.toml").exists();
-        let target_dir = if uses_cargo {
-            Some(self.workspaces.prepare_check_target_dir(worktree).await?)
-        } else {
-            None
-        };
-        let mut ctx = build_check_context(CheckContextSpec {
-            repo_path: self.repo_path().to_path_buf(),
-            worktree_path: worktree.to_path_buf(),
-            base_sha: self.base_sha.clone(),
-            head_sha: commit.clone(),
-            rigour: self.snap().rigour,
-            effective_config: self.config.clone(),
-            opt_in_flags: self.opt_in_flags.clone(),
-            sandbox: self.check_sandbox(worktree, target_dir.as_deref()),
-            timeout: self.shared.opts.check_timeout,
-        })
-        .await?;
-        if let Some(dir) = target_dir {
-            ctx.env
-                .entry("CARGO_TARGET_DIR".to_owned())
-                .or_insert_with(|| dir.to_string_lossy().into_owned());
-        }
-        Ok(ctx)
     }
 
     /// The spec test command, or a clear error when the run has none.

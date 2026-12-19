@@ -131,3 +131,73 @@ async fn warm_cache_clones_only_ignored_build_dirs() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn remove_ticket_worktree_removes_sibling_caches_but_keeps_run_root() -> TestResult {
+    let fx = Fixture::new()?;
+    let base = head(&fx.repo)?;
+    let ws = fx.run("run-rm").await?;
+    let wt = ws.create_ticket_worktree(&tid("t1")?, &base, false).await?;
+    let target = ws.prepare_check_target_dir(&wt).await?;
+    let scratch = ws.prepare_check_swift_scratch_dir(&wt).await?;
+    assert!(target.is_dir() && scratch.is_dir());
+    assert!(scratch.to_string_lossy().ends_with(".swift-build"));
+    ws.remove_ticket_worktree(&tid("t1")?).await?;
+    assert!(!wt.exists() && !target.exists() && !scratch.exists());
+    assert!(ws.run_root_path().is_dir());
+    Ok(())
+}
+
+#[tokio::test]
+async fn sweep_builder_worktrees_removes_all_builders_and_caches() -> TestResult {
+    let fx = Fixture::new()?;
+    let base = head(&fx.repo)?;
+    let ws = fx.run("run-sweep").await?;
+    let mut caches = Vec::new();
+    for t in ["t1", "t2"] {
+        let wt = ws.create_ticket_worktree(&tid(t)?, &base, false).await?;
+        caches.push(ws.prepare_check_swift_scratch_dir(&wt).await?);
+        caches.push(ws.prepare_check_target_dir(&wt).await?);
+    }
+    assert_eq!(ws.sweep_builder_worktrees().await, 2);
+    assert!(caches.iter().all(|c| !c.exists()));
+    assert!(!ws.builders_dir().join("t1").exists());
+    assert!(ws.run_root_path().is_dir());
+    assert_eq!(ws.sweep_builder_worktrees().await, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn commit_worktree_excludes_dot_build_dirs() -> TestResult {
+    let fx = Fixture::new()?;
+    let base = head(&fx.repo)?;
+    let ws = fx.run("run-build").await?;
+    let wt = ws.create_ticket_worktree(&tid("t1")?, &base, false).await?;
+    crate::common::write(&wt, "src/new.rs", "pub fn n() {}\n")?;
+    crate::common::write(&wt, ".build/debug/a.o", "obj")?;
+    crate::common::write(&wt, "ios/.build/debug/b.o", "obj")?;
+    crate::common::write(&wt, "pkg/sub/.build/c.o", "obj")?;
+    let sha = ws.commit_worktree(&wt, "A", "a@example.com", "msg").await?;
+    let files = sh_git(&fx.repo, &["ls-tree", "-r", "--name-only", sha.as_str()])?;
+    assert!(files.lines().any(|l| l == "src/new.rs"), "{files}");
+    assert!(!files.contains(".build"), "{files}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn check_worktree_cleanup_removes_swift_scratch() -> TestResult {
+    let fx = Fixture::new()?;
+    let base = head(&fx.repo)?;
+    let ws = fx.run("run-chk").await?;
+    let check = ws.create_check_worktree("c", &base).await?;
+    let scratch = ws.prepare_check_swift_scratch_dir(check.path()).await?;
+    assert_eq!(scratch, check.swift_scratch_dir());
+    let path = check.path().to_path_buf();
+    check.cleanup().await?;
+    assert!(!scratch.exists() && !path.exists());
+    let check = ws.create_check_worktree("d", &base).await?;
+    let scratch = ws.prepare_check_swift_scratch_dir(check.path()).await?;
+    drop(check);
+    assert!(!scratch.exists());
+    Ok(())
+}

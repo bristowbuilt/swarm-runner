@@ -23,3 +23,4 @@ mod support;
 mod surface;
 mod swarms;
 mod tweak_mcp;
+mod worktree_cleanup;
