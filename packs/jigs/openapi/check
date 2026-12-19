@@ -70,12 +70,12 @@ fi
 py_bin=""
 if command -v python3 >/dev/null 2>&1; then
   py_bin="python3"
-elif command -v python >/dev/null 2>&1 && python -c 'import sys; sys.exit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
+elif command -v python >/dev/null 2>&1 && python -I -c 'import sys; sys.exit(0 if sys.version_info[0] >= 3 else 1)' >/dev/null 2>&1; then
   py_bin="python"
 fi
 
 if [ -n "$py_bin" ]; then
-  "$py_bin" - "$dir" "$mode" "$base" <<'PYEOF'
+  "$py_bin" -I - "$dir" "$mode" "$base" <<'PYEOF'
 import json
 import os
 import re
@@ -355,10 +355,10 @@ PYEOF
 fi
 
 if command -v node >/dev/null 2>&1; then
-  node - "$dir" "$mode" "$base" <<'JSEOF'
-const fs = require("fs");
-const path = require("path");
-const { spawnSync } = require("child_process");
+  (cd / && NODE_OPTIONS="" NODE_PATH="" node - "$dir" "$mode" "$base") <<'JSEOF'
+const fs = require("node:fs");
+const path = require("node:path");
+const { spawnSync } = require("node:child_process");
 
 const rootDir = process.argv[2];
 const baseSha = process.argv[4] || "";

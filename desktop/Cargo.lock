@@ -419,16 +419,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bstr"
-version = "1.14.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a680398c10c7bc0488067c4612226ea905a85f607134b69f3068d505d58c4214"
-dependencies = [
- "memchr",
- "serde_core",
-]
-
-[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -749,25 +739,6 @@ name = "crossbeam-channel"
 version = "0.5.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "98b0cc327b5bc766e7fda9c9260cc0fa81b43a8e240440422dff70788e3f9ef1"
-dependencies = [
- "crossbeam-utils",
-]
-
-[[package]]
-name = "crossbeam-deque"
-version = "0.8.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"
-dependencies = [
- "crossbeam-epoch",
- "crossbeam-utils",
-]
-
-[[package]]
-name = "crossbeam-epoch"
-version = "0.9.21"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
 dependencies = [
  "crossbeam-utils",
 ]
@@ -1256,6 +1227,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs4"
+version = "0.13.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8640e34b88f7652208ce9e88b1a37a2ae95227d84abec377ccd3c5cfeb141ed4"
+dependencies = [
+ "rustix",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "futures-channel"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1571,19 +1552,6 @@ name = "glob"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
-
-[[package]]
-name = "globset"
-version = "0.4.19"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e47d37d2ae4464254884b60ab7071be2b876a9c35b696bd018ddcc76847309cd"
-dependencies = [
- "aho-corasick",
- "bstr",
- "log",
- "regex-automata",
- "regex-syntax",
-]
 
 [[package]]
 name = "gobject-sys"
@@ -1957,22 +1925,6 @@ checksum = "3acae9609540aa318d1bc588455225fb2085b9ed0c4f6bd0d9d5bcd86f1a0344"
 dependencies = [
  "icu_normalizer",
  "icu_properties",
-]
-
-[[package]]
-name = "ignore"
-version = "0.4.30"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b009b6744c1445efd7244084e25e498636412effb6760b55067553baa925cc7"
-dependencies = [
- "crossbeam-deque",
- "globset",
- "log",
- "memchr",
- "regex-automata",
- "same-file",
- "walkdir",
- "winapi-util",
 ]
 
 [[package]]
@@ -3842,45 +3794,178 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
-name = "swarm-runner"
-version = "0.2.2"
+name = "swarm-app"
+version = "2.0.0-alpha.1"
 dependencies = [
  "axum",
  "chrono",
- "clap",
- "ignore",
+ "futures-util",
+ "getrandom 0.2.17",
  "reqwest 0.12.28",
- "rusqlite",
  "serde",
  "serde_json",
+ "swarm-checks",
+ "swarm-core",
+ "swarm-drivers",
+ "swarm-engine",
+ "swarm-git",
+ "swarm-github",
+ "swarm-sandbox",
+ "swarm-store",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "swarm-checks"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "swarm-core",
+ "swarm-git",
+ "swarm-sandbox",
  "thiserror 2.0.21",
  "tokio",
  "toml 0.8.2",
- "tower",
+ "tracing",
+]
+
+[[package]]
+name = "swarm-cli"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "clap",
+ "serde",
+ "serde_json",
+ "swarm-app",
+ "swarm-checks",
+ "swarm-core",
+ "swarm-engine",
+ "swarm-git",
+ "swarm-sandbox",
+ "swarm-store",
+ "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "swarm-core"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "swarm-drivers"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "serde",
+ "serde_json",
+ "swarm-core",
+ "swarm-sandbox",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "swarm-engine"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "chrono",
+ "fs4",
+ "serde",
+ "serde_json",
+ "swarm-checks",
+ "swarm-core",
+ "swarm-drivers",
+ "swarm-git",
+ "swarm-sandbox",
+ "swarm-store",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
  "uuid",
- "win32job",
+]
+
+[[package]]
+name = "swarm-git"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "serde",
+ "swarm-core",
+ "swarm-sandbox",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "swarm-github"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "swarm-core",
+ "swarm-drivers",
+ "swarm-git",
+ "swarm-sandbox",
+ "swarm-store",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
 name = "swarm-runner-desktop"
-version = "0.2.2"
+version = "2.0.0-alpha.1"
 dependencies = [
  "axum",
  "futures-util",
- "reqwest 0.12.28",
- "serde",
  "serde_json",
- "swarm-runner",
+ "swarm-app",
+ "swarm-cli",
+ "swarm-core",
+ "swarm-engine",
+ "swarm-store",
  "tauri",
  "tauri-build",
  "tauri-plugin-dialog",
  "tauri-plugin-notification",
+ "tempfile",
  "tokio",
  "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "swarm-sandbox"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "swarm-core",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "win32job",
+]
+
+[[package]]
+name = "swarm-store"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "chrono",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "swarm-core",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

@@ -1,0 +1,292 @@
+//! `RunBaselineCheck` and `RunFinalChecks`: full check, locked spec tests and required
+//! project checks on `run-root` through the one check definition. Final checks run every
+//! unsatisfied check in one pass and deliver all outcomes as one `FinalChecksCompleted`
+//! batch so `@coordinator` sees every failure at once with no post-send snapshot race.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use swarm_checks::{CheckContext, verify_spec_integrity};
+
+use swarm_core::gates::{
+    ProofKind, gate_for, has_approved_gate_override, latest_proof_passed, latest_proof_satisfied,
+};
+use swarm_core::ids::{CommitSha, TreeOid};
+use swarm_core::ports::{CheckOutcome, CheckStatus};
+use swarm_core::scheduler::{FinalCheckOutcome, RunSnapshot, SchedulerEvent};
+use swarm_core::spec::{SpecRecord, SpecState};
+use swarm_git::tree::hash_spec_files;
+
+use crate::context::{RunCtx, hub_actor};
+use crate::error::EngineError;
+use crate::merge::locked_spec_paths;
+use crate::time::now_utc;
+
+fn check_satisfied(snap: &RunSnapshot, tree: &TreeOid, kind: &ProofKind) -> bool {
+    let passed = if *kind == ProofKind::FullCheck && snap.baseline.is_proceeded() {
+        latest_proof_satisfied(&snap.proofs, |p| {
+            p.kind == *kind && p.code_tree_oid == *tree
+        })
+    } else {
+        latest_proof_passed(&snap.proofs, |p| {
+            p.kind == *kind && p.code_tree_oid == *tree
+        })
+    };
+    passed
+        || gate_for(kind).is_some_and(|gate| {
+            has_approved_gate_override(&snap.decisions, &snap.run_id, tree, &gate)
+        })
+}
+
+/// Runs `work` inside a throwaway detached check worktree at `commit`, always cleaning it up
+/// afterwards (logging and leaving for end-of-run cleanup on error).
+pub(crate) async fn in_check_worktree<T, F, Fut>(
+    ctx: &RunCtx,
+    label: &str,
+    commit: &CommitSha,
+    work: F,
+) -> Result<T, EngineError>
+where
+    F: FnOnce(PathBuf) -> Fut,
+    Fut: Future<Output = Result<T, EngineError>>,
+{
+    let check_wt = ctx.workspaces.create_check_worktree(label, commit).await?;
+    let result = work(check_wt.path().to_path_buf()).await;
+    if let Err(err) = check_wt.cleanup().await {
+        tracing::warn!(
+            run = %ctx.run_id,
+            label,
+            %err,
+            "cannot clean up check worktree; leaving for end-of-run cleanup"
+        );
+    }
+    result
+}
+
+/// `RunBaselineCheck`: runs the repo's full check on the untouched base commit (reusing the
+/// tree-keyed check cache unless `uncached` is requested by an explicit re-run) before any
+/// agent turn is spent.
+pub(crate) async fn run_baseline(
+    ctx: &Arc<RunCtx>,
+    head: &CommitSha,
+    tree: &TreeOid,
+    uncached: bool,
+) -> Result<(), EngineError> {
+    let outcome = in_check_worktree(ctx, "baseline", head, |worktree| async move {
+        let check = ctx.check_ctx(&worktree, head).await?;
+        if &check.code_tree_oid != tree {
+            tracing::debug!(run = %ctx.run_id, "run-root moved before baseline check");
+            return Ok(None);
+        }
+        if uncached {
+            ctx.checks.cache().invalidate(tree, &ProofKind::FullCheck);
+        }
+        Ok(Some(ctx.checks.run_full_check(&check).await?))
+    })
+    .await?;
+    let Some(outcome) = outcome else {
+        return Ok(());
+    };
+    ctx.send(SchedulerEvent::BaselineChecked {
+        commit_sha: outcome.commit_sha,
+        code_tree_oid: outcome.code_tree_oid,
+        actor: hub_actor()?,
+        status: outcome.status,
+        summary: outcome.summary,
+        output: outcome.output_excerpt,
+        duration_ms: outcome.duration_ms,
+        env_keys: outcome.env_keys,
+        failure_signature: outcome.failure_signature,
+        timestamp_utc: now_utc(),
+    });
+    Ok(())
+}
+
+pub(crate) async fn run(
+    ctx: &Arc<RunCtx>,
+    head: &CommitSha,
+    tree: &TreeOid,
+    required_project_checks: &[String],
+    force_kind: Option<&ProofKind>,
+) -> Result<(), EngineError> {
+    let results = in_check_worktree(ctx, "final", head, |worktree| async move {
+        let check = ctx.check_ctx(&worktree, head).await?;
+        if &check.code_tree_oid != tree {
+            tracing::debug!(run = %ctx.run_id, "run-root moved; a newer final check pass follows");
+            return Ok(None);
+        }
+        if let Some(kind) = force_kind {
+            ctx.checks.cache().invalidate(tree, kind);
+        }
+        // `check.changed_files` is the run's whole diff (`base..head`).
+        let triggered = ctx.shared.project_checks.triggered_checks(&check).await?;
+        let added: Vec<String> = triggered
+            .into_iter()
+            .filter(|id| !required_project_checks.contains(id))
+            .collect();
+        if !added.is_empty() {
+            // Applied before the batch below (same channel), so completion waits for them.
+            ctx.send(SchedulerEvent::RequiredChecksUpdated {
+                check_ids: added.clone(),
+            });
+        }
+        let snap = ctx.snap();
+        let forced = |kind: &ProofKind| force_kind == Some(kind);
+        let mut results = Vec::new();
+        if forced(&ProofKind::FullCheck) || !check_satisfied(&snap, tree, &ProofKind::FullCheck) {
+            results.push(into_result(ctx.checks.run_full_check(&check).await?)?);
+        }
+        if snap.rigour.requires_spec()
+            && (forced(&ProofKind::SpecTests)
+                || !check_satisfied(&snap, tree, &ProofKind::SpecTests))
+        {
+            let specs: Vec<SpecRecord> = snap
+                .specs
+                .iter()
+                .filter(|s| s.state == SpecState::Locked)
+                .cloned()
+                .collect();
+            let paths = locked_spec_paths(&snap);
+            let hashes: BTreeMap<String, String> =
+                hash_spec_files(ctx.repo_path(), head.as_str(), &paths)
+                    .await?
+                    .into_iter()
+                    .map(|(path, oid)| (path, String::from(oid)))
+                    .collect();
+            let outcome = spec_tests(ctx, &check, &worktree, &specs, &hashes).await?;
+            results.push(into_result(outcome)?);
+        }
+        for id in required_project_checks.iter().chain(&added) {
+            let kind = ProofKind::ProjectCheck(id.clone());
+            if !forced(&kind) && check_satisfied(&snap, tree, &kind) {
+                continue;
+            }
+            results.push(into_result(
+                ctx.checks.run_project_check(&check, id).await?,
+            )?);
+        }
+        Ok(Some(results))
+    })
+    .await?;
+    let Some(results) = results else {
+        return Ok(());
+    };
+    ctx.send(SchedulerEvent::FinalChecksCompleted { results });
+    Ok(())
+}
+
+/// Locked spec tests, one run per test command the specs' files need (cargo for `.rs`,
+/// `swift test` for `.swift`, …), folded into one `SpecTests` outcome. Integrity is checked
+/// across every locked spec before anything runs.
+async fn spec_tests(
+    ctx: &RunCtx,
+    check: &CheckContext,
+    worktree: &Path,
+    specs: &[SpecRecord],
+    hashes: &BTreeMap<String, String>,
+) -> Result<CheckOutcome, EngineError> {
+    let mut groups: Vec<(Vec<String>, Vec<SpecRecord>)> = Vec::new();
+    for spec in specs {
+        let cmds = ctx.spec_test_commands(worktree, &spec.test_paths)?;
+        let single = cmds.len() == 1;
+        for cmd in cmds {
+            // A red test ran its command's whole suite, so the largest is a safe floor. A
+            // multi-language spec's red total spans several commands, so it sets no floor.
+            // ponytail: per-command red totals would let it set one.
+            let mut floored = spec.clone();
+            if !single {
+                floored.red_test = None;
+            }
+            match groups.iter_mut().find(|(c, _)| *c == cmd) {
+                Some((_, group)) => group.push(floored),
+                None => groups.push((cmd, vec![floored])),
+            }
+        }
+    }
+    if groups.is_empty() || verify_spec_integrity(specs, hashes).is_err() {
+        // No specs (min 0), or a violation `run_spec_tests` reports before running anything.
+        let cmd = ctx.spec_test_command()?;
+        return Ok(ctx
+            .checks
+            .run_spec_tests(check, specs, hashes, cmd, 0)
+            .await?);
+    }
+    let mut outcomes = Vec::with_capacity(groups.len());
+    for (cmd, group) in &groups {
+        let min_tests = group
+            .iter()
+            .filter_map(|s| s.red_test.as_ref().map(|r| r.total_tests))
+            .max()
+            .unwrap_or(0);
+        let min_tests = usize::try_from(min_tests).unwrap_or(usize::MAX);
+        let outcome = ctx
+            .checks
+            .run_spec_tests(check, group, hashes, cmd, min_tests)
+            .await?;
+        outcomes.push(outcome);
+    }
+    Ok(combine_outcomes(
+        check,
+        ProofKind::SpecTests,
+        &outcomes,
+        None,
+    ))
+}
+
+/// Folds per-command outcomes into one: worst status wins unless `status_override` is given;
+/// summaries and excerpts are joined, durations summed.
+pub(crate) fn combine_outcomes(
+    check: &CheckContext,
+    kind: ProofKind,
+    outcomes: &[CheckOutcome],
+    status_override: Option<CheckStatus>,
+) -> CheckOutcome {
+    if status_override.is_none()
+        && let [only] = outcomes
+    {
+        return only.clone();
+    }
+    let status = status_override.unwrap_or_else(|| {
+        outcomes
+            .iter()
+            .fold(CheckStatus::Passed, |acc, o| acc.worst(o.status))
+    });
+    let summaries: Vec<&str> = outcomes.iter().map(|o| o.summary.as_str()).collect();
+    let excerpts: Vec<&str> = outcomes
+        .iter()
+        .filter_map(|o| o.output_excerpt.as_deref())
+        .collect();
+    CheckOutcome {
+        kind,
+        commit_sha: check.commit_sha.clone(),
+        code_tree_oid: check.code_tree_oid.clone(),
+        status,
+        summary: summaries.join("; "),
+        output_excerpt: (!excerpts.is_empty()).then(|| excerpts.join("\n")),
+        duration_ms: outcomes.iter().map(|o| o.duration_ms).sum(),
+        env_keys: outcomes
+            .first()
+            .map(|o| o.env_keys.clone())
+            .unwrap_or_default(),
+        artifact_commit: None,
+        failure_signature: None,
+    }
+}
+
+fn into_result(outcome: CheckOutcome) -> Result<FinalCheckOutcome, EngineError> {
+    Ok(FinalCheckOutcome {
+        kind: outcome.kind,
+        commit_sha: outcome.commit_sha,
+        new_run_root_head: outcome.artifact_commit,
+        code_tree_oid: outcome.code_tree_oid,
+        actor: hub_actor()?,
+        status: outcome.status,
+        summary: outcome.summary,
+        output: outcome.output_excerpt,
+        duration_ms: outcome.duration_ms,
+        env_keys: outcome.env_keys,
+        failure_signature: outcome.failure_signature,
+        timestamp_utc: now_utc(),
+    })
+}

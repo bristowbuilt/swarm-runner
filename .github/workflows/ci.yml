@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - v2
   pull_request:
 
 concurrency:
@@ -21,17 +22,16 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: Windows
-            platform: windows-latest
           - label: macOS
             platform: macos-latest
+          - label: Linux
+            platform: ubuntu-latest
+          - label: Windows
+            platform: windows-latest
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
-
-      - name: Verify Node.js is available for UI syntax checks
-        run: node --version
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -42,28 +42,48 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: |
-            .
-            desktop
+            . -> target
+            desktop -> desktop/target
 
-      - name: Check formatting (root)
-        run: cargo fmt --check
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build web UI (embedded by swarm-app)
+        working-directory: ui
+        run: npm ci && npm run typecheck && npm run build
+
+      - name: Enforce v2 anti-bloat and purity limits
+        run: python -B scripts/check_v2_limits.py
+
+      - name: Verify eval fixtures and graders
+        run: python -B evals/run_eval.py --verify-fixtures --json
+
+      - name: Check formatting (workspace)
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test (workspace)
+        run: cargo test --workspace
 
       - name: Check formatting (desktop)
-        run: cargo fmt --manifest-path desktop/Cargo.toml --check
-
-      # Every test target runs on both OSes. A suite that truly needs Unix opens with
-      # `#![cfg(unix)]` and compiles to an empty binary on Windows.
-      # ponytail: tests/it, integration_supervisor and pdd_universal_harnesses are gated that
-      # way because they fake agent CLIs with `#!/bin/sh` scripts; a cross-platform fake-agent
-      # binary would let them run here too.
-      - name: Clippy (root)
-        run: cargo clippy --all-targets -- -D warnings
-
-      - name: Test (root)
-        run: cargo test
+        if: matrix.platform == 'macos-latest'
+        run: cargo fmt --manifest-path desktop/Cargo.toml -- --check
 
       - name: Clippy (desktop)
+        if: matrix.platform == 'macos-latest'
         run: cargo clippy --manifest-path desktop/Cargo.toml --all-targets -- -D warnings
 
       - name: Test (desktop)
+        if: matrix.platform == 'macos-latest'
         run: cargo test --manifest-path desktop/Cargo.toml

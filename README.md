@@ -1,475 +1,373 @@
 # swarm-runner
 
-swarm-runner runs a team of AI coding agents on one of your git repositories. A coordinator
-agent splits the work, worker agents build, review and test it on a shared message board, and
-the tool merges only work that an independent reviewer approved and that passes your checks.
-It is for developers who already use command-line coding agents and want several of them to
-work on one task with checks between them.
+swarm-runner runs a team of AI coding agents on one of your git repositories and only hands
+back work that passed its gates. You give it a goal and a rigour level. A coordinator agent
+splits the goal into a ticket DAG, builders work in isolated worktrees, independent verifiers
+audit plans, diffs or blind code exports, and every merge is checked before it lands on the
+run's branch. Nothing touches your checkout until you `apply` the finished run or open a PR
+from it.
 
-## What you need
+This is **v2** (`2.0.0-alpha.1`), built around a single linear rigour dial and Batch Council
+verification. It is alpha: the command line and Hub API may still change.
 
-- To build from source: Rust 1.85 or newer (the crate uses edition 2024), with `cargo`. The
-  macOS app needs no Rust.
-- `git` 2.38 or newer, and a POSIX shell (`sh`). The built-in checks are shell scripts.
-- At least one agent command-line tool from the table below, installed and signed in. Every
-  agent turn spends your own subscription usage or API credit with that tool. A run starts
-  several agents and swarm-runner sets no spending limit.
-- Optional: Node.js, Playwright and Chromium, for screenshot checks of web apps
-  (`npm install -D playwright && npx playwright install chromium`).
+## How a run works
 
-| Provider | Program it runs | Signed in when |
+- **Isolated workspaces.** Each run gets its own `run-root` worktree and branch under
+  `~/.swarm-runner/workspaces/`. Each builder gets its own ticket worktree, and every check
+  (baseline, red-test, fast check, final checks) runs in a throwaway detached check worktree
+  under `<run_dir>/checks` with its own per-worktree target directory so checks never dirty `run-root`
+  or a builder tree. Your working copy is read only at launch, to fix the base commit.
+- **Cross-family plan gate.** At `standard` and `formal`, a read-only `plan_review` verifier
+  from a distinct model family performs a fast, single-turn structural audit of `@coordinator`'s
+  proposed Diamond DAG — checking goal coverage, disjoint parallel slices, no overloaded
+  monolith, a final integration seam for `[planning].integration_paths` and project/codegen
+  manifests, and concrete `acceptance_scenarios` — with at most one bounded revision pass.
+- **Sequential speculative merge train.** A finished ticket is first merged into a detached
+  `merge-tmp` worktree while the run's merge lock is held. The fast check (language jigs plus
+  repo `[checks].fast`) runs on that candidate. Only a candidate that passes advances
+  `run-root`, so `run-root` only ever holds checked merges. The full check (language jigs plus
+  repo `[checks].full`) then runs on the final `run-root` head.
+- **Split OS sandboxing (`sandbox.mode` vs `sandbox.verify`).** Agent turns run under macOS
+  Seatbelt (`sandbox-exec`) or Linux Bubblewrap (`bwrap`) with `sandbox.mode = "enforced"` by
+  default. A worker may write only to its own worktree and named caches; `<hub-home>/hub.db`,
+  `hub.token`, `runs/`, MCP configs, other runs' workspaces, and your credentials (`~/.ssh`,
+  `~/.config/gh`, `~/.aws`, `~/.gnupg` and similar) are unreadable during **agent turns**
+  (`sandbox.mode = "enforced"`). Repo verification checks (`jigs` and `[checks]`) default to
+  `sandbox.verify = "off"`, running local build/test commands with user privileges so host
+  toolchains (`cargo`, `swift`, `xcodebuild`, SDK caches and `.git` base diffs) run without
+  gate-override pauses; set `sandbox.verify = "enforced"` or pass `--verify-sandbox enforced`
+  to confine verification checks too. Windows has no supported OS sandbox: set
+  `sandbox.mode = "off"` in `~/.swarm-runner/config.toml` to run unsandboxed there. With
+  `sandbox.mode = "enforced"`, a missing sandbox stops the run rather than falling back
+  silently.
+- **Baseline check before any agent turn.** Every run first executes the repo's full check on
+  the untouched base commit using the same check definition as `swarm-runner check` and
+  `doctor --baseline`. If a tool is missing or cannot start (`gate_id = "baseline_fault"`),
+  or the base commit is already red (`gate_id = "baseline_red"`), the run pauses before
+  spending tokens so you can fix the machine and re-run (`Fix & Re-run Baseline`), proceed
+  with recorded known failures (`Proceed with Known Failures`, `baseline_red` only), or
+  cancel. Built-in jigs write structured failure reports (with exact test-count parsing) into a
+  per-check directory outside the worktree (`SWARM_CHECK_REPORT_DIR`, unset before running project
+  code); a final failure is marked `inherited_from_baseline` only when its built-in jig report
+  matches the baseline report exactly, while custom `[checks]` commands, missing/malformed reports,
+  and truncated or `unparsed` stages fail closed as new. A check that deliberately hunts for and
+  rewrites the report file can mislabel its own failure as inherited; the owner still sees the
+  failure listed, and the blind council still reviews the change.
+- **Cross-family blind council with file coverage.** At `standard` and `formal`, up to three
+  blind judges from distinct healthy model families (3 judges when `>= 3` families are healthy,
+  2 when `2` are healthy, or 1 fresh blind judge recorded as degraded when only `1` family is
+  healthy) review a `.git`-free export of the finished tree against the goal, ticket
+  `acceptance_scenarios`, passing check summaries, and unclipped per-file diffs in batches
+  (generated/vendored files are named in the manifest, not pasted). Whole-diff reviewers
+  (`blind_judge`, `diff_review`, `spec_review`) report `reviewed_files`; coverage counts only
+  files from delivered batches (unshown claims are recorded in `ignored_unshown_claims` and
+  do not count), missing files receive bounded follow-up turns, and an incomplete review never
+  passes (`trace_audit` checks only the cited blocking findings and fails safe to `confirmed`
+  if any finding is omitted).
+- **Stage-2 forensic trace audit.** Every P0/P1 finding goes to an independent `trace_audit`
+  verifier, which marks it `confirmed`, `false_positive` or `out_of_scope` (pre-existing on the
+  baseline). Confirmed findings trigger up to 3 bounded council fix rounds
+  (`max_council_fix_rounds = 3` by default, configurable by the owner in
+  `~/.swarm-runner/config.toml`). Findings that survive go to you as a decision card.
+- **Decision cards.** When a run needs you (a spec dispute, a budget cap, a gate override, or
+  findings that survived the council), it pauses with a decision card. Approve or reject it in
+  the Hub or with `swarm-runner decisions`.
+
+## Rigour dial
+
+Rigour is one setting (`swarm_core::types::Rigour`) scaling from a single-builder tweak up to
+Batch Council and formal verification:
+
+| Rigour | Use it for | Guarantees |
 | --- | --- | --- |
-| Claude Code | `claude` | `ANTHROPIC_API_KEY` is set, or a credentials file exists in `~/.claude` |
-| Codex | `codex exec` (`codex-acp` is also detected) | `OPENAI_API_KEY` is set, or `~/.codex/auth.json` exists |
-| Pi | `pi --mode rpc` | a provider API key is set, or `~/.pi/agent/auth.json` exists |
-| Oh My Pi | `omp acp` | `omp` lists models or accounts |
-| OpenCode | `opencode acp` | a provider API key is set, or OpenCode's own config exists |
-| Antigravity | `agy acp` (see below) | `swarm-runner auth antigravity` has signed in |
-| Any other ACP agent | the `command` you set in `models.toml` | not checked |
+| `tweak` | small fixes | One builder in the isolated `run-root`. At most 8 changed files. Full jigs and repo `[checks].full` must pass. No per-ticket review, no council. |
+| `fast` | well-defined features and bugfixes | Ticket DAG with a `diff_review` verifier on every ticket. Fast checks run on each merge candidate and full checks on the final `HEAD`. No plan gate, no locked specs, no council. |
+| `standard` (default) | production work (**Batch Council**) | Diamond DAG + fast, single-turn cross-family Plan Gate (`plan_review`) -> Parallel Builders -> Merge Train (`fast` jigs + `[checks].fast`) -> Repo Checks (`full` jigs + `[checks].full`) -> up to 3-family Blind Council + Stage-2 `trace_audit` with up to 3 fix rounds. |
+| `formal` | high-stakes changes | `standard`, plus Locked-Spec PDD (`@spec-author` writes failing red tests, `spec_review` approves and hash-locks them), per-ticket `diff_review`, and mandatory TLA+/TLC model checking of `.swarm/formal/**/*.tla`. |
 
-When swarm-runner looks for installed tools, and when it runs as a macOS login service, it
-searches your `PATH`, then `~/.bun/bin`, `~/.cargo/bin`, `~/.local/bin`, `/opt/homebrew/bin`,
-`/opt/homebrew/sbin`, `/usr/local/bin`, `/usr/bin` and `/bin`. An app opened from Finder is
-given a bare `PATH`, so the macOS app first asks your login shell for the `PATH` your terminal
-has (it runs `$SHELL -ilc`, so your shell's startup files run once). When you start it from a
-terminal, `claude`, `codex` and `pi` are run from your `PATH` unless you set `command` in
-`models.toml`. Antigravity is the exception: `agy` must be on your `PATH`, or a copy installed
-by the T3 Code app under `~/.t3/tools/antigravity-acp/` is used. swarm-runner keeps its own
-Antigravity sign-in under the hub home: `swarm-runner auth antigravity` signs in, and with
-`--import-from-t3` it copies an existing sign-in from the T3 Code app's folder instead (only
-when you run that command; it never changes that folder). API keys can also be saved in the
-Hub's settings; they are stored in the hub home folder.
+## Roles
 
-## Install and first run
+There are four roles. Their prompts live in [`packs/roles/`](packs/roles).
 
-**The macOS app.** Download `Swarm-Runner-<version>-arm64.dmg` (Apple Silicon) or
-`Swarm-Runner-<version>-x86_64.dmg` (Intel) from the
-[latest release](https://github.com/bristowbuilt/swarm-runner/releases/latest), open it, and
-drag Swarm Runner into Applications. It needs macOS 11 or newer. It is signed with a Developer
-ID and notarized by Apple.
+| Role | Job |
+| --- | --- |
+| `coordinator` | Splits the goal into 1–16 tickets with `owned_paths`, `depends_on` and `acceptance_scenarios`. Wakes again only for a bounded plan revision or an exception. The Rust `WorkflowScheduler`, not the coordinator, drives every routine step. |
+| `spec_author` | Writes one ticket's failing red tests (`formal` only). |
+| `builder` | Implements one ticket (or council fix round) in its own worktree, inside its `owned_paths`, without editing locked tests. |
+| `verifier` | Read-only reviewer with one lens: `plan_review` (audits the proposed Diamond DAG), `spec_review` (are the red tests right?), `diff_review` (is the ticket's diff right?), `blind_judge` (council judge on the exported tree) or `trace_audit` (Stage-2 check of judge findings). |
 
-The app shows the Hub in its own window. **Setup & Settings** lists the agent tools it found,
-and opens by itself while none is ready. Once one is, add a repository with **+ Add**. Settings
-also shows when a newer release is out. The program inside the app is the command-line tool
-too: where this guide says `swarm-runner`, run
-`"/Applications/Swarm Runner.app/Contents/MacOS/swarm-runner-desktop"`.
+Agents run through the Claude Code CLI, the Codex CLI, Pi (RPC mode) or any ACP agent.
+`swarm-runner doctor` shows which ones are installed and healthy.
 
-**With Homebrew.** This installs the same app and puts `swarm-runner` on your `PATH`:
+## Install and build
 
-```sh
-brew tap bristowbuilt/swarm-runner https://github.com/bristowbuilt/swarm-runner
-brew trust bristowbuilt/swarm-runner
-brew install --cask swarm-runner
-```
+You need:
 
-**From source.**
+- Rust 1.88+ (edition 2024)
+- `git` 2.38+ (the merge train uses `git merge-tree --write-tree`)
+- at least one agent CLI, signed in. Every agent turn uses your own subscription or API
+  credit.
+- Node 22+, to build the web UI in `ui/`. A release build embeds `ui/dist` and fails without
+  it (set `SWARM_ALLOW_EMPTY_UI=1` to ship only the built-in status page).
+- Python 3.12+, only for `scripts/check_v2_limits.py` and `evals/run_eval.py`
 
 ```sh
 git clone https://github.com/bristowbuilt/swarm-runner.git
 cd swarm-runner
-cargo build --release
-./target/release/swarm-runner doctor --target /path/to/your/repo
-./target/release/swarm-runner ui --repo /path/to/your/repo
+npm --prefix ui ci && npm --prefix ui run build
+cargo build --release -p swarm-cli        # builds ./target/release/swarm-runner
+./target/release/swarm-runner doctor --repo /path/to/your/repo
 ```
 
-`doctor` checks the programs the built-in checks need, plus Claude Code and Antigravity. Add
-`--json` to also see the model setting it will use. `ui` starts the Hub and prints its address.
-Open `http://127.0.0.1:7742` in a browser. The binary is self-contained: the Hub page and the
-built-in prompts and checks are compiled into it.
+## CLI and loopback Hub
 
-To start one run from the terminal without the Hub:
+The Hub is the long-running service that owns runs. It listens only on loopback, by default
+`http://127.0.0.1:7742`.
 
 ```sh
-./target/release/swarm-runner run "Fix the off-by-one in the pager" --target /path/to/your/repo --proof-tier none
+swarm-runner hub                                   # serve the Hub on 127.0.0.1:7742 (--port to change)
+swarm-runner run --repo . --goal "Add CSV export to the report page" --rigour standard --wait
+swarm-runner check --repo . --mode full --verify-sandbox off
+swarm-runner status                                # all runs; --run <id> for one run's snapshot
+swarm-runner decisions list --run <id>
+swarm-runner decisions approve <run> <card> [--choice ..] [--note ..] [--max-cost-usd N] [--max-turns N]
+swarm-runner steps <run> [<step>]                  # every step record, or one (proof-N, turn-N) in full
+swarm-runner apply <run>                           # put the finished run onto its base branch
 ```
 
-Without `--proof-tier none` a terminal run uses the default tier, which has the team write and
-lock a spec before building.
+Most commands talk to a running Hub at `--hub-url` (default `http://127.0.0.1:7742`) that
+has the same Hub home open. If no such Hub answers, the command opens the Hub home
+(`--hub-home`, default `~/.swarm-runner`) in-process, runs, and shuts it down cleanly. An
+explicit `--hub-url` that does not answer is an error, never a silent in-process fallback.
 
-Commands (each has `--help`):
+In-process, a run's loop lives only as long as the command. So read-only commands (`status`,
+`decisions list`, `doctor` and the like) never resume unfinished runs, and `run`, `resume`,
+`ticket retry|cancel` and `decisions approve|reject` wait until the run pauses or finishes.
+`run --allow-override-reason <reason>` and `run --verify-sandbox <enforced|off>` always run
+in-process and are rejected over `--hub-url`. Only one process can hold a Hub home: it takes
+an OS lock on `hub.lock`. `swarm-runner hub` exits cleanly with status 0 when a Hub already
+serves its home on that port, and stops cleanly on Ctrl-C or `SIGTERM`. Add `--json` to any
+command for compact JSON output.
+
+While a Hub home is open, the Hub keeps a random bearer token in `<hub-home>/hub.token`
+(mode `0600`). Every `/api/*` call and the `/ws` event stream need it. The CLI and desktop
+app read it themselves. `swarm-runner hub` prints a sign-in link,
+`http://127.0.0.1:7742/auth?token=…`, which sets an `HttpOnly` session cookie for the web UI.
+The UI also asks for the token if the cookie is missing.
 
 | Command | What it does |
 | --- | --- |
-| `ui` | Start the Hub (default port 7742) |
-| `stop` | Ask a running local Hub to shut down cleanly (default port 7742) |
-| `run` | Start one run from the terminal (with optional `--open-pr` and PR babysitting) |
-| `pr-babysit` | Monitor an open PR (CI checks, review threads, rebases, bounded fix rounds) |
-| `hub-mcp` | Start the local Hub stdio MCP server (`2024-11-05`) for external agents |
-| `resume` | Resume an interrupted run from its run folder |
-| `status` | Show a run's board, members and checks |
-| `doctor` | Check the programs it needs; with `--json`, also the model setting in use |
-| `check` | Run the project checks the agents run |
-| `gc` | Report leftover `swarm/*` branches, worktrees and run folders (changes nothing) |
-| `auth` | Sign in to Antigravity for swarm-runner's own profile |
-| `pair` | Make a one-time link for phone or LAN access |
-| `service` | Install or manage the Hub as a macOS login service |
-| `visual-qa`, `impact`, `render-prompt`, `board`, `mcp-serve` | Tools the agents use; also usable by hand |
+| `run --repo <path\|id> --goal <text>` | Launches a run. Options: `--title`, `--rigour tweak\|fast\|standard\|formal`, `--max-cost-usd`, `--benchmark`, `--visual`, `--verify-sandbox enforced\|off`, `--allow-override-reason <reason>`, `--wait`. A new repo path is registered on first use. |
+| `status [--run <id>] [--repo <id>]` | Lists runs, or shows one run's snapshot. |
+| `pause <run>` / `resume <run>` / `cancel <run>` | Controls a run. |
+| `apply <run>` | Applies a completed run onto its base branch. |
+| `steer <run> [--channel all] <message>` | Posts an owner message to the run's board. |
+| `ticket retry\|cancel <run> <ticket>` | Retries or cancels one ticket. |
+| `decisions list\|approve\|reject` | Resolves decision cards. Environment-fault cards also accept `--choice waive` (per-check gates `project_check:<id>`, `full_check_on_head`, `locked_spec_tests`), `--choice reassign --provider P --model M [--override-family-rule]`, or `--choice proceed_without_judge [--drop-judge J]`; halt cards open as `environment_fault` (`gate_id = "run_halted"`, `Approve & Resume`) with no re-runs. Incomplete-coverage `council_escalation` cards accept `Re-run Judge`, `Reassign & Re-run`, `Proceed Without Judge`, or `Waive Blind Council`; surviving-findings `council_escalation` cards accept `Grant One More Fix Round` (up to the owner cap of 10), `Re-run Judges`, or `Waive Blind Council`. Baseline cards (`baseline_red` / `baseline_fault`) accept re-running or cancel, and `baseline_red` also accepts `Proceed with Known Failures` (never `waive`/`reassign`/`proceed_without_judge`). Approving with `Cancel Run` is rejected (use `reject`). |
+| `steps <run> [<step>]` | Lists a run's step records (check runs `proof-N`, agent turns `turn-N`) and active models/adjustments without bulky text, or shows one step in full (including `env_keys`, `inherited_from_baseline`, `error_message` and `review_coverage` with `ignored_unshown_claims`). A decision card names the step it is about. |
+| `rerun <run> <step>` | Re-runs one recorded step (`proof-N` or `turn-N`, including baseline and per-kind final checks) using the same scheduler gate as environment-fault cards. Refused while any decision card is open, when conflicting work is in flight, or when state has moved on. |
+| `reassign <run> (--role <role>\|--member <name>) --provider <p> --model <m>` | Reassigns a role or named member's model for the rest of the run (survives Hub restart). Enforces cross-family rules unless `--override-family-rule` (owner-only) is passed. |
+| `hub [--port 7742]` | Serves the Hub on `127.0.0.1` and prints the `/auth?token=` sign-in link. Set `SWARM_UI_DIST_DIR` to serve a built `ui/dist` instead of the embedded UI. |
+| `hub-mcp` | Serves the Hub as MCP tools on stdio, for an agent to drive. |
+| `mcp-bridge` | Internal. The stdio MCP bridge that agent CLIs launch during a run. |
+| `pr-land <run> [--draft]` | Pushes a completed run and opens its PR. |
+| `pr-babysit list\|start\|step\|stop\|restart` | Watches a PR's CI and review threads and pushes bounded fix rounds. Never merges. |
+| `gc [--prune] [--repo <id>] [--older-than-days N]` | Removes workspaces of finished runs. Without `--prune` it only lists what it would remove. |
+| `doctor [--repo <path\|id>] [--baseline]` | Checks git, the agent CLIs, the sandbox, the declared `PATH`, the repo's jigs, and (with `--baseline`) runs the repo's baseline full check on committed `HEAD` in a clean detached worktree under the declared environment. |
+| `service install\|uninstall\|restart\|status` | Manages the Hub as a macOS `launchd` login service. |
+| `check --repo <path> [--mode fast\|full] [--base <ref>] [--head <ref>] [--verify-sandbox enforced\|off]` | Runs the repo's jigs and configured `[checks]` using the exact Hub check definition (against `HEAD` or an explicit `--base`..`--head` range). |
+| `eval <args>` | Runs `python3 -B evals/run_eval.py <args>`. |
 
-## The Hub
+### Repo configuration (`.swarm.toml`)
 
-`swarm-runner ui` serves a web page on `127.0.0.1`, port 7742 unless you pass `--port`.
-`--hub-home <dir>` picks the folder it keeps its data in (default `~/.swarm-runner`).
-
-### Hub quickstart
-
-1. **Start the Hub.** Open **Swarm Runner.app** or run `swarm-runner ui` (on macOS you can keep it
-   running across logins with `swarm-runner service install`).
-2. **Connect providers and models.** Open **Setup & Settings** (`http://127.0.0.1:7742`):
-   - Check which CLI providers (`claude`, `codex`, `agy`, `pi`, `omp`, `opencode`) are installed
-     and signed in, sign in to any missing ones, and run a smoke test.
-   - Assign role models and click **Save** (writes `~/.swarm-runner/models.toml`). Connecting at
-     least two distinct flagship model families unlocks cross-family review and the 2-judge blind
-     council on multi-ticket batches.
-   - **Recommended:** add an `OPENROUTER_API_KEY` under **Settings → Secrets** to enable
-     TypeSafe Jev (`typesafe/jev-1.14`) for fast (~300 ms, ~$0.0003/run) brief routing,
-     verification-lever selection, PDD fault-matrix checks, and PR-comment triage. It fails open
-     cleanly to deterministic Rust rules if omitted or unreachable.
-3. **Add a repository.** Click **+ Add** and point to a local git checkout.
-4. **Plan and launch.** Talk to the repository's **Advisor** to propose briefs, then launch a
-   single brief or a multi-ticket batch (2 to 16 tickets with optional dependency order).
-   For a small change (at most eight files) the Advisor can send a **Mechanic** instead of a full
-   run; it works in its own worktree, runs checks, merges, and can be undone from the Hub.
-5. **Monitor, review, and ship.**
-   - Watch each run's live board, diff, activity, **Council Scorecard**, and **Jev Routing
-     Receipts** cards in the verification panel.
-   - Answer decision cards when a run escalates, steer active runs, or stop/resume them.
-   - When GitHub integration is enabled for a repo (`pr_per_swarm`), swarm-opened PRs default to
-     built-in PR babysitting (`UntilReady` with `babysit_auto_merge: false` — never silent
-     auto-merge). Control active babysitters (`status`, `stop`, `resume`, `merge_now`) directly
-     from the Hub's GitHub tab.
-
-Stopping the Hub cleanly (`swarm-runner stop`, `Ctrl-C`, `SIGTERM`, or tray **Quit** in the
-desktop app) shuts down active swarms and marks those runs as interrupted; their worktrees are
-kept and the runs can be resumed. On Windows, the Hub runs inside a kill-on-close Job Object so
-descendant agent processes exit automatically if the Hub is forcibly terminated, and
-`swarm-runner stop` requests a clean shutdown over loopback HTTP. On macOS, `launchd` only
-restarts the installed `service` after a crash, so a clean `swarm-runner stop` will stay stopped
-until you run `swarm-runner service restart`.
-
-## CLI guide
-
-Every feature in the Hub can also be driven from the terminal (or scripts).
-
-### Launch a run
-
-```sh
-# Standard PDD run (locks spec before building)
-swarm-runner run --target /path/to/repo --proof-tier standard "Add pagination cursor persistence"
-
-# Fast run (skip PDD spec authoring for small, well-defined changes)
-swarm-runner run --target /path/to/repo --proof-tier fast "Fix typo in CLI help text"
-
-# Explicit verification & review overrides (always override Jev classification)
-swarm-runner run --target /path/to/repo --proof-tier formal --benchmark --council "Harden lock ordering"
-swarm-runner run --target /path/to/repo --no-council --no-jev "Quick refactor"
-
-# Open a PR on completion and babysit CI + review threads automatically (never auto-merges)
-swarm-runner run --target /path/to/repo --open-pr --pr-base main "Implement feature X"
-
-# Open a PR without babysitting, or customize max autonomous fix rounds (default 3, max 20)
-swarm-runner run --target /path/to/repo --open-pr --no-babysit-pr "Draft PR only"
-swarm-runner run --target /path/to/repo --open-pr --babysit-max-fix-rounds 5 "Feature Y"
-```
-
-Explicit CLI flags (`--proof-tier`, `--benchmark`, `--council`, `--no-council`, `--no-jev`) and
-deterministic diff triggers (`.swarm/formal/**`, `.swarm/bench/**`) always win over Jev
-classification in both directions.
-
-### Babysit an existing pull request
-
-```sh
-swarm-runner pr-babysit --target /path/to/repo --pr 42
-swarm-runner pr-babysit --target /path/to/repo --pr 42 --max-fix-rounds 3 --json
-swarm-runner pr-babysit --target /path/to/repo --pr 42 --no-jev
-```
-
-`pr-babysit` monitors CI checks, review threads (using Jev `pr_comment_disposition` with
-deterministic fallback), and base-branch drift (`behindBy == 0`), runs bounded isolated-worktree
-fix/rebase rounds, and reports ready-to-merge or escalates cleanly on blockers.
-
-### Day-to-day CLI checks
-
-```sh
-swarm-runner doctor --target /path/to/repo --json       # verify toolchain, providers, and models.toml
-swarm-runner check --target /path/to/repo               # run native static checks + configured jigs
-swarm-runner status --run-dir /path/to/repo/.swarm/runs/<id>
-swarm-runner resume --run-dir /path/to/repo/.swarm/runs/<id>
-swarm-runner gc --target /path/to/repo                  # inspect leftover worktrees/branches
-```
-
-## MCP guide (`swarm-runner hub-mcp`)
-
-`swarm-runner hub-mcp` exposes your running local Hub as a standard, model-agnostic **MCP
-`2024-11-05` JSON-RPC 2.0 server over stdio**. It is strictly additive: an external orchestrator
-(Hermes, Claude Code, Codex, Cursor, or any MCP-capable agent) keeps full autonomy over its own
-shell, files, and multi-repo workflow while orchestrating `swarm-runner` directly without UI click
-gates.
-
-### 1. Make sure the local Hub is running
-
-```sh
-swarm-runner ui            # or open Swarm Runner.app / `swarm-runner service install`
-```
-
-By default `hub-mcp` connects to `SWARM_HUB_URL` or `http://127.0.0.1:7742`.
-
-### 2. Add `swarm-runner` to your agent's MCP config
-
-```json
-{
-  "mcpServers": {
-    "swarm-runner": {
-      "command": "swarm-runner",
-      "args": ["hub-mcp"]
-    }
-  }
-}
-```
-
-Optional flags:
-
-- `--hub-url http://127.0.0.1:7742` — override the local Hub address
-- `--repo /path/to/your/repo` — pin a default repository (any tool call can still pass `repo_id`
-  or `repo_path` for multi-repo orchestration)
-
-If you installed the macOS app without Homebrew, set `"command"` to
-`"/Applications/Swarm Runner.app/Contents/MacOS/swarm-runner-desktop"`.
-
-### 3. Run the interactive onboarding playbook
-
-`hub-mcp` ships a built-in MCP prompt called **`setup_playbook`** (`prompts/list` & `prompts/get`).
-Ask your agent to run `setup_playbook` (or say *"set up swarm-runner"*):
-
-1. It calls `hub_providers(action: "doctor")` silently first and skips anything already configured.
-2. For any missing CLI/OAuth provider, it runs `hub_providers(action: "login")`, waits for you to
-   approve in the browser, and verifies with `test`.
-3. If `OPENROUTER_API_KEY` is not configured, it recommends enabling **TypeSafe Jev**
-   (`typesafe/jev-1.14` via OpenRouter) for ~300 ms verification-lever selection, brief/team
-   routing, PDD fault-matrix checks, and PR-comment triage, and imports the key safely via
-   `hub_providers(action: "import_secret")` using a local `env_var` name or `file_path` (so raw
-   secret bytes never enter your agent's prompt or transcript) or gives you the Hub Settings URL.
-4. It applies role and 2-judge council model assignments (`set_models`) and registers your
-   repository (`hub_repos(action: "register")`).
-
-### Available MCP tools (8 compact, flat-schema tools)
-
-All 8 tools use flat JSON schemas (no `$ref`, `oneOf`, `anyOf`, or `allOf`) so every model family
-and MCP client parses them reliably:
-
-| Tool | Actions |
-| --- | --- |
-| `hub_repos` | `list`, `register`, `remove`, `state`, `diff` |
-| `hub_providers` | `doctor`, `discover`, `login`, `test`, `get_models`, `set_models`, `list_secrets`, `import_secret` |
-| `hub_launch` | `launch_swarm`, `launch_batch`, `create_brief`, `revise_brief` (supports `proof_tier`, `council`, `no_council`, `no_jev`, `benchmark`, `workflow_mode`) |
-| `hub_swarm` | `status`, `board`, `steer`, `stop`, `council_summary`, `jev_receipts` |
-| `hub_escalations` | `list`, `resolve` |
-| `hub_pr_babysit` | `status`, `stop`, `resume`, `merge_now` |
-| `hub_impact` | `scan` |
-| `hub_memory` | `get`, `put` |
-
-Every swarm launched through `hub-mcp` appears live in the Hub and Desktop UI, honors `run-root`
-isolation, runs Jev `t=0` classification (with explicit caller overrides winning), triggers the
-2-judge blind council when configured, and uses the repository's PR babysit settings.
-
-## How a run works
-
-A run starts with a coordinator agent working in your repository's main checkout. It adds
-workers. Each worker is an agent with a role. Agents coordinate through the run's board.
-
-Every run has one of three modes. The tool refuses roles the mode does not allow.
-
-| Mode | Roles allowed | Extra checks before the run can finish |
-| --- | --- | --- |
-| `standard` | scout, spec-author, spec-challenger, builder, tester, reviewer, seam-reviewer, challenger, visual-critic, qa, helper | locked specs and recorded verification, when the proof tier needs them |
-| `quick_fix` | builder, reviewer, qa | none beyond the common ones |
-| `design_iteration` | builder, visual-critic, reviewer, qa | a passing screenshot check, always |
-
-Runs from the terminal use `standard`. In the Hub the brief sets the mode.
-
-- **Scouts** (`standard` only) answer one question each about code nobody has mapped. They are
-  read-only, work in the main checkout, and get no worktree or branch. By default they use
-  the reviewers' model, not the builders'.
-- **Builders** each get their own git worktree and branch, and a list of paths they own.
-- **Tickets.** A batch has one ticket per brief; any other run has one ticket. Each builder
-  and each reviewer can be put on a ticket. A reviewer on a ticket may sign off only that
-  ticket's builders. A reviewer on no ticket may sign off anyone, or the whole run.
-- **A sign-off is of one commit.** An approval is refused if the builder's worktree has
-  uncommitted changes. The tool then runs the full check on that commit; if it fails, the
-  approval is refused. A new commit needs a new sign-off.
-- **The merge queue** merges an approved commit into the branch your main checkout had when
-  the run started, one merge at a time, after any tickets it depends on. It stops if you
-  switched branches or are in the middle of a merge. On a conflict it tells the builder to
-  rebase and be signed off again. It does not push.
-- **The finish gate.** The coordinator's final `[done]` post is refused until: the full check
-  passed on the final `HEAD`; every live builder's current commit is approved and merged, or a
-  reviewer approved the whole run at `HEAD` (a batch always needs that approval of the whole
-  run, from a reviewer on no ticket); no commit since the start lacks an approval; and
-  the mode's extra checks above pass. In a project whose setting lists
-  `domains = ["frontend-ui"]`, a screenshot check is also needed when the front end changed.
-  The coordinator can override a gate with a written reason, which you see.
-
-The proof tier (`none`, `contract`, `stateful` (default), `formal`) decides how much spec work
-`standard` runs need. Set it in the project file below or with `run --proof-tier`.
-
-## Configuration
-
-swarm-runner reads these files. None is required.
-
-**Model setting.** The first one found wins as a whole file; files are not merged:
-`<repo>/.swarm/models.toml`, then `<repo>/models.toml`, then `<hub home>/models.toml` (the Hub Settings window
-**Save** button writes this one). With none, it picks models from the tools it finds
-installed and signed in. If it finds none, the first agent fails to start and posts an error on
-the board.
-
-```toml
-[defaults]
-driver = "claude"      # claude, codex, pi or acp
-provider = "claude"
-model = "sonnet"
-
-[roles.reviewer]       # one table per role that differs from the defaults
-driver = "codex"
-provider = "codex"
-model = "gpt-5.4"
-
-[failover]
-chain = ["sonnet", "opus"]   # models to switch to when one runs out of quota
-
-[council]
-enabled = true               # 2-judge blind council on multi-ticket / hardened / --council runs
-max_judges = 2               # capped at 2 distinct flagship model families
-max_fix_rounds = 1           # bounded remediation rounds before escalating
-# rubric_path = ".swarm/council-rubric.md"
-```
-
-For an ACP agent add `command`, for example `command = ["omp", "acp"]`.
-`models.example.toml` in this repository is a fuller example.
-
-**Project setting.** `<repo>/.swarm.toml`, else `<repo>/.swarm/project.toml`:
+Owner defaults live in `~/.swarm-runner/config.toml`, and a repository can commit a
+`.swarm.toml` read from the run's immutable base commit (`<base_sha>:.swarm.toml`):
 
 ```toml
 [project]
 name = "my-app"
-proof_tier = "contract"
-jigs = ["typescript"]   # rust, typescript, python; detected from your files when left out
+rigour = "standard"
+# jigs = ["rust", "swift"]   # auto-detected from repo markers (including ios/) when omitted
+
+[planning]
+integration_paths = ["ios/App/**", "ios/*.xcodeproj/**"]
+notes = "Split Rust and Swift feature slices across parallel builders; reserve ios/App/** and Xcode project regeneration for the final integration seam ticket."
+
+[checks]
+fast = [["python3", "-B", "scripts/verify_contract.py", "--base", "{base_sha}"]]
+full = [["python3", "-B", "scripts/verify_contract.py", "--base", "{base_sha}"]]
+
+[sandbox]
+mode = "enforced"            # agent turns (default: "enforced")
+# verify = "enforced"        # verification checks (default: "off"; overridable via --verify-sandbox)
+
+[budget]
+max_cost_usd = 15.0
+max_turns_per_worker = 40
+max_concurrent_agent_turns = 8
+max_concurrent_build_jobs = 4
+
+[ratchet]
+exclude_dirs = ["target", ".git"]
+max_file_lines = 500
+
+[models.roles.builder]
+driver = "claude_cli"
+provider = "anthropic"
+model = "claude-sonnet-4-5"
 ```
 
-**Hub home** (`~/.swarm-runner`, or `--hub-home`, or the `SWARM_HUB_HOME` variable) holds
-`repos.json`, `models.toml`, `secrets.json` (saved API keys), `user.md` (global memory, which
-you can edit in the Hub), `remote.json` (remote access, mode 0600), attachments, `hub.log` and the
-`antigravity/` sign-in profile.
+| Section | Keys & behavior |
+| --- | --- |
+| `[project]` | `name`, `rigour` (`tweak` \| `fast` \| `standard` \| `formal`), `jigs` (overrides marker auto-detection). |
+| `[planning]` | `integration_paths` (glob list injected into `@coordinator` kickoff and `plan_review` as guidance for reserving paths to the final integration seam ticket, not a hard path fence) and `notes` (injected alongside it into `@coordinator` kickoff and `plan_review`). |
+| `[checks]` | `fast` and `full` argv arrays (`Vec<Vec<String>>`), spawned directly without a shell after language jigs. Exact `"{base_sha}"` tokens are replaced with the run's base commit SHA. |
+| `[sandbox]` | `mode` for agent turns (default `"enforced"`) and `verify` for mechanical checks (default `"off"`). `extra_writable_caches` is owner-only (`~/.swarm-runner/config.toml`). |
+| `[budget]` | `max_cost_usd`, `max_turns_per_worker`, `max_concurrent_agent_turns`, `max_concurrent_build_jobs`, plus owner-only `max_council_fix_rounds` (`<= 10`; defaults to `3` at `standard`/`formal`) and owner-only turn limits in minutes: `turn_timeout_minutes` (default 45, starts after the concurrency limiter grants a slot), `judge_turn_timeout_minutes` (default 15) and `turn_inactivity_minutes` (default 15, `0` turns it off). Agent output, Hub MCP calls, and in-flight tool calls all count as activity. A turn the machine or provider broke does not count against `max_turns_per_worker`. |
+| `[env]` | Owner-only (`~/.swarm-runner/config.toml`). Every sandboxed process starts with `env_clear()` plus a narrow base allowlist and explicit `PATH`; `[env].path` prepends extra directories and `[env].passthrough` forwards named host variables into checks and agent turns. Check step records store variable names (`env_keys`), never values. |
+| `[review]` | Owner-only (`~/.swarm-runner/config.toml`). `generated_patterns` (glob list, unioned with built-in lockfile/snapshot/codegen patterns and base-commit `.gitattributes` `linguist-generated`) marking generated or vendored files that appear in the review manifest without line-by-line diff pasting or `reviewed_files` enforcement. Config files that govern the run (`.swarm.toml`, `.gitattributes`, `.swarm/**`) are always hand-written. |
+| `[ratchet]` | `exclude_dirs` (unioned across layers) and `max_file_lines` (default `500`). |
+| `[models]` | `default` and `roles.<coordinator\|spec_author\|builder\|verifier>` (`driver`, `provider`, `model`; custom `command` argv is owner-only). `auto_failover = true` (owner-only, default off) lets a member move to another configured model when its model hits quota or cannot start; off, the run pauses on a card. |
 
-Each repository can override the built-in role prompts and checks with files under
-`<repo>/.swarm/roles/`, `<repo>/.swarm/profiles/` and `<repo>/.swarm/jigs/`. A file there
-replaces the built-in one whole, so start from a copy of the one in `packs/`: the coordinator's
-role file, for example, holds the working rules for every mode.
+Built-in jigs (`rust`, `typescript`, `python`, `swift`, `openapi`, `sql-migrations`) live in
+[`packs/jigs/`](packs/jigs) and are compiled into the binary. A repo can add or override jigs
+in `.swarm/jigs/<id>/check`. Repo jigs (`.swarm/jigs/`), `.swarm/rules/*.md` and `.swarm.toml`
+are always read from `<base_sha>`, script files directly referenced in `[checks]` argv at
+`<base_sha>` are fenced against builder edits, and project source, test and manifest files
+executed in the worktree are audited by the Blind Council.
 
-## What it does to your repository
+## Security and trust boundaries
 
-- It writes under `<repo>/.swarm/`: `advisor.db` and `advisor.md` (the Advisor's records and
-  notes), one folder per run under `.swarm/runs/<run-id>/`, and a temporary worktree per
-  Mechanic change under `.swarm/mechanics/`. Add `.swarm/runs/`, `.swarm/mechanics/` and
-  `.swarm/advisor.db*` to your `.gitignore`; it does not do this for you.
-- A run folder holds the board database (`run.db`), the plan, notes, and the builders'
-  worktrees under `worktrees/<worker>/`.
-- Each builder gets a branch named `swarm/<worker>-<8 hex characters>`.
-- Approved work is merged into the branch your main checkout was on. A merge is refused,
-  and nothing is changed, if it would replace a file of yours that git does not track (ignored
-  files included) or change a file you have edited and not committed. The coordinator works in your
-  main checkout.
-- When a run completes or is stopped: a worker's uncommitted changes are saved as one commit on
-  its branch, then its worktree is removed (never with `--force`). A `swarm/` branch is deleted
-  only if all its commits are on your current branch. Other branches are kept. A Mechanic's
-  temporary worktree is removed with `--force` when it finishes.
-- Interrupted runs keep their worktrees so they can be resumed. Run folders are kept.
-  `swarm-runner gc` reports what is left and why; removing it is up to you.
-- If you turn on the GitHub integration for a repository, a run can push a branch and open a
-  pull request. It is off unless you turn it on.
+- **The repo config can only tighten.** `.swarm.toml` ships with the code under review, so
+  it is untrusted. It cannot set `sandbox.mode = "off"`, weaken an owner's
+  `sandbox.verify = "enforced"` to `"off"`, add `sandbox.extra_writable_caches`, set `[env]`
+  (`env.path` or `env.passthrough`), set `review.generated_patterns`, set
+  `budget.max_council_fix_rounds` or a turn time limit,
+  set `models.*.command` argv or `models.auto_failover`, lower `project.rigour`, or
+  raise any budget or ratchet cap above defaults + `~/.swarm-runner/config.toml`. Unknown
+  fields are rejected (`deny_unknown_fields`).
+- **`swarm-core` is pure.** The domain model, scheduler, gates and council state machine
+  depend only on `serde` and `thiserror`. They import no `std::fs`, `process`, `net`, `env`,
+  `thread`, `io`, `os` or `time`. `scripts/check_v2_limits.py` enforces this.
+- **The Hub is loopback only and needs its token.** It binds `127.0.0.1` and returns 403 to
+  any request whose `Host` is not loopback or whose `Origin` is not exactly the Hub's own
+  `http://` origin. This blocks DNS rebinding, other local ports, and cross-site forms and
+  WebSockets. `/api/*` and `/ws` also return 401 without the `hub.token` bearer token or
+  session cookie, and UI pages refuse to be framed.
+- **Agents cannot resolve owner cards, reject any card, bypass owner pauses, or mutate state outside a live run.** Through `hub-mcp` and HTTP
+  requests carrying `X-Swarm-Actor: agent` (matched case-insensitively; only `owner` and `agent`
+  are accepted — unknown values, including internal actors such as `coordinator`, return 400;
+  missing defaults to `owner` for the UI and CLI; self-declared body actors are ignored), every
+  mutating control event carries its actor and is authorised atomically inside the scheduler, and
+  every operation outside a live run is guarded by one app-layer rule (`AppService`). An open
+  decision card is the owner's to answer: an agent can **never reject any card** (cancelling the
+  run), can never approve a `gate_override`, `council_escalation`, `environment_fault` (including
+  `run_halted`, `baseline_fault`, and `baseline_red`), cost-cap `budget_pause` (`gate_id: "budget_cost_cap"` or legacy
+  untagged), or a turn-cap card that has reached the agent turn ceiling or has no recorded
+  initial turn cap, and can never raise `max_cost_usd`, launch a run with a `max_cost_usd` above
+  (or removing) the owner's configured ceiling, waive a check, override a cross-family model rule,
+  proceed without a blind judge, proceed past a red baseline, lift an explicit owner pause
+  (`resume_run`), discard council findings or an active council round via `rerun_step`, or call
+  `pause_run`, `steer_run`, `rerun_step`, `reassign_model`, `retry_ticket`, `cancel_ticket`, or
+  `cancel_run` while any decision card or owner pause is active. An agent may pause only an
+  unpaused run (recorded as `agent_requested`, which either the agent or owner may lift, never
+  overwriting a card or recording an `owner_requested` pause), and agent `steer_run` messages are
+  stamped `@agent:` rather than `@owner:`. The single exception for cards is **approving** (never
+  rejecting) a per-worker turn-cap `budget_pause` (`gate_id: "budget_turn_cap"`, when the run has
+  a recorded initial cap, `max_cost_usd` has not also tripped, and no explicit owner pause is
+  active) up to a hard ceiling of `3x` the run's initial `max_turns_per_worker` (repeated raises
+  cannot ratchet the base; at the ceiling the card becomes owner-only). If a budget card carries
+  both causes, the cost-cap rule wins (owner-only) and approving must lift both tripped caps.
+  Approving any card that offers more than one approve choice requires naming the choice
+  explicitly, and entering a terminal run state (`completed` or `cancelled`) supersedes any
+  remaining pending cards. Work from the Hub's own in-run roles already in flight when a pause
+  begins (including `@coordinator`'s exception `retry_ticket` / `cancel_ticket` replies, tagged
+  internally by the engine) is kept and its follow-up actions are held until resume.
 
-## Safety
+  | Hub operation (`hub-mcp` / HTTP) | Agent (`hub-mcp` / `X-Swarm-Actor: agent`) | Owner (UI / local CLI) | Enforced in |
+  | --- | --- | --- | --- |
+  | Read-only (`list_repos`, `list_runs`, `run_snapshot`, `inspect_steps`, `list_decisions`, `list_pr_babysitters`, `/health`, `/ws`) and `doctor` | Allowed | Allowed | Read-only / diagnostic |
+  | `launch_run` (`POST /api/runs`) | Allowed (inherits owner `max_cost_usd`; may only tighten) | Allowed | `EngineManager::launch_run_as_actor` |
+  | In-run controls (`pause_run`, `resume_run`, `cancel_run`, `steer_run`, `rerun_step`, `reassign_model`, `retry_ticket`, `cancel_ticket`) | Allowed only while no card or owner pause is active (`resume_run` only lifts `agent_requested`; `rerun_step` cannot discard council findings/rounds; `reassign_model` cannot override cross-family rules) | Allowed | `WorkflowScheduler::advance` |
+  | `resolve_decision` (`POST /api/runs/{id}/decisions/{card_id}/resolve`) | **Approve only** on `budget_turn_cap` below `3x` recorded initial cap (no cost trip, no owner pause); **never reject**; all other cards refused | Allowed (multi-choice cards require explicit `choice`) | `WorkflowScheduler::advance` |
+  | Outside-live-run mutations (`register_repo`, `PATCH`/`DELETE /api/repos/{id}`, `apply_run`, `land_pr`, `start`/`step`/`stop`/`restart_pr_babysitter`, `gc_workspaces`) | **Refused (owner-only)** | Allowed | `AppService` (`require_owner_outside_live_run`) |
 
-- Agents run as you, with your shell, your files and your credentials. Claude Code is started
-  with `--permission-mode bypassPermissions`, Codex with `--sandbox workspace-write` and
-  `approval_policy="never"`, Pi with all its tools, and ACP agents have their permission
-  requests approved. Run it only on code and machines where that is acceptable.
-- Scouts get tools that read and search, and no shell (under Codex, its read-only sandbox).
-- The Advisor and the model tests in the Hub's settings are told to read only, and that is
-  enforced less strictly than for scouts. Under Claude Code the file-editing tools are switched
-  off but the shell stays fully open, so a shell command can still change files. Under ACP
-  agents a shell command is refused only when it contains a word from a list of known
-  file-changing commands, which is a best effort. Codex runs in its read-only sandbox. Pi gets
-  its read tools, plus any tools your own Pi extensions add.
-- Each agent gets its own token for the run's board, and the tool checks roles and owned paths
-  against that token. This keeps honest agents apart. It does not stop an agent that sets out
-  to hide files from the tool's own checks, for example with an ignored symlink or
-  `git update-index --assume-unchanged`. The independent reviewer reading the diff is the
-  defence against that.
-- The Hub listens on `127.0.0.1` only. With `ui --remote` (or a non-loopback `--bind`) it
-  listens on other addresses too. Then every request from another machine needs a session
-  cookie or bearer token signed with a secret in `remote.json`. You get one by opening a
-  one-time pairing link from `swarm-runner pair` or the Hub's Remote Access settings (valid 10
-  minutes by default). Only `/`, `/health` and the pairing routes are open without it. Requests
-  from the machine itself are not checked. So do not put a proxy on the same machine in front
-  of the Hub (`tailscale serve`, Caddy, ngrok): every request would then arrive from the
-  machine itself and skip the check. Traffic is plain HTTP; use it on a network you trust,
-  such as a VPN.
+  **Trust boundary note:** the Hub uses one bearer token (`hub.token`), so an unsandboxed process
+  running as your OS user (which can read `hub.token` or run the CLI directly) is the owner as
+  far as the Hub can tell; the agent authority rule binds agents that reach the Hub through
+  `hub-mcp`, which is how in-run and handler agents are connected. Answer owner cards in the Hub
+  UI or with the local `swarm-runner decisions approve|reject`.
+- **Local-CLI overrides never cross HTTP.** `run --allow-override-reason <reason>` (audited in
+  `run.db` as `cli_override_reason`) and `run --verify-sandbox <enforced|off>` always run
+  in-process. The HTTP API, `hub-mcp` and agents cannot set them.
+- **Budgets fail closed and report coverage honestly.** `max_cost_usd` has no default; when
+  unset, launch output (`cost_ceiling_note`) and `run_snapshot` / `status` (`budget_notice`)
+  state plainly that no dollar ceiling is in force. Both `max_cost_usd` and
+  `max_turns_per_worker` follow one rule: crossing either cap at any time — paused or not, and
+  before any held work is released — opens (or refreshes/upgrades) a `budget_pause` card before
+  any further turn is dispatched, and a non-finite measured spend under a cost cap never counts
+  as under budget. Because some subscription/ACP/Codex drivers report tokens without dollar cost
+  (`cost_usd: null`), `run_snapshot` (`unreported_cost_turns` and `budget_notice`) and cost-cap
+  cards state how many turns reported no cost so you know the dollar figure is a floor, not total
+  spend; agent turn-cap autonomy is bounded independently by the `3x` initial-turn-cap ceiling
+  (and legacy runs with no recorded initial cap fail closed to owner-only).
 
-## Status and known limits
+## Architecture
 
-- Version 0.2.2. It is young.
-- It is developed on macOS and tested in CI on macOS and Windows. `service` uses macOS
-  `launchd` and works only there. Releases carry signed and notarized macOS builds, unsigned
-  Windows installers (`.msi` and `.exe`), and experimental Linux builds (`.AppImage` and `.deb`).
-- The merge queue does not run checks on the merged result. The finish gate's full check on the
-  final `HEAD` is what catches two changes that pass alone and fail together.
-- Merges from all runs in one Hub wait on one lock.
-- There are no published measurements of speed or quality.
+| Path | Contents |
+| --- | --- |
+| `crates/swarm-core` | Pure domain model: rigour, roles, tickets, specs, gates, `WorkflowScheduler`, blind council state machine, config merge. |
+| `crates/swarm-store` | SQLite WAL persistence: `hub.db` (repos, runs, decision cards, PR babysitters) and `runs/<id>/run.db` (the run's truth). Pre-release run databases are not upgraded across schema versions; delete an older run's directory if `RunStore::open` reports a schema mismatch. |
+| `crates/swarm-sandbox` | Seatbelt and Bubblewrap sandboxing and process management. |
+| `crates/swarm-git` | Run-root and ticket worktrees, the speculative merge train, blind exports, tree-OID hashing and landing. |
+| `crates/swarm-drivers` | Sandboxed agent drivers (Claude CLI, Codex CLI, Pi RPC, ACP), warm worker pools, session cost deduplication and turn limits. |
+| `crates/swarm-checks` | Jigs run from the base commit, configured `[checks]` argv runner with `{base_sha}` substitution, cached checks, red-test and locked-spec runners, and project checks. |
+| `crates/swarm-engine` | Run runtime: drives the scheduler, cross-family `plan_review` gate, agent turns, merges and councils. |
+| `crates/swarm-github` | PR landing and the bounded PR babysitter. |
+| `crates/swarm-app` | `AppService` facade, loopback HTTP/WebSocket Hub, Hub client, `hub-mcp` server, `launchd` service. |
+| `crates/swarm-cli` | The `swarm-runner` binary. |
+| `ui/` | React + Vite single-page app for the Hub. |
+| `desktop/` | Tauri v2 desktop shell for the Hub (a separate Cargo workspace). |
+| `packs/roles/` | The four role prompts. |
+| `packs/jigs/` | Per-language check scripts. |
+| `evals/` | Golden eval suite and multi-language live smoke runner (see below). |
 
-## Developing
+## Development
 
-Run these three before sending a change:
+Run these before sending a change:
 
 ```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test --workspace --no-fail-fast
+python3 -B scripts/check_v2_limits.py                 # 500-line file cap, swarm-core purity, test-name hygiene
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+(cd desktop && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test)
+(cd ui && npm ci && npm run build)                    # type-check and build the SPA
+python3 -B evals/run_eval.py --verify-fixtures --json # $0 eval & live-smoke fixture check
 ```
 
-Unit tests sit next to the code in `src/`. Integration tests are files in `tests/it/`, declared
-in `tests/it/main.rs` and built as one binary; a file that is not declared there is not
-compiled. `tests/pdd_universal_harnesses.rs` and `tests/integration_supervisor.rs` are separate
-binaries; `tests/it/main.rs` says why.
+## Evaluations
 
-The tests use temporary folders and stand-in agents. They do not need any agent tool installed
-or signed in, and they do not read or write your hub home. Tests that look for installed tools
-rerun themselves with an empty home folder and stand-in programs (`tests/it/isolated.rs`).
-Some tests run the Hub's JavaScript and a Playwright stand-in, so they need Node.js on `PATH`.
+[`evals/`](evals/README.md) holds four pinned golden benchmark cases plus the multi-language
+live Batch Council smoke fixture. Each case is graded by an external hidden grader that is
+never copied into the agent's workspace:
 
-## Releasing
+| Case | Tests |
+| --- | --- |
+| `e1` | A spec-authority trap. |
+| `c1` | Blind-council recall on a seeded diff. |
+| `f1` | A two-file Rust token-bucket feature. |
+| `f2` | A Python job-queue concurrency bugfix. |
+| `s1` | Multi-language (Rust + SwiftPM + XcodeGen + `.swarm.toml` `[planning]`/`[checks]`) live Batch Council smoke fixture (`evals/cases/s1-live-smoke-multilang/`). |
 
-1. Set the new version in `Cargo.toml`, `desktop/Cargo.toml` and `desktop/tauri.conf.json`,
-   and refresh both lock files (`cargo check` at the root and in `desktop/`).
-2. Optionally rehearse: `gh workflow run release.yml --ref main` builds everything and
-   publishes nothing.
-3. Push a tag `v<version>`. `.github/workflows/release.yml` builds, signs and notarizes the
-   macOS app, and publishes the release. Every installed app then offers the update.
-4. Update the Homebrew cask by hand: in `Casks/swarm-runner.rb`, set `version` and the two
-   `sha256` values to the `.dmg` lines of the release's `SHA256SUMS.txt`. Check it before
-   pushing, from a temporary tap of your checkout:
-
-   ```sh
-   brew tap local/swarm-runner "$PWD"
-   brew trust local/swarm-runner
-   brew audit --cask --online --strict local/swarm-runner/swarm-runner
-   brew untap local/swarm-runner
-   ```
-
-   Until this is pushed, `brew install` keeps installing the previous release.
-
-Signing uses six repository secrets: `APPLE_SIGNING_IDENTITY`, `APPLE_CERTIFICATE_P12`,
-`APPLE_CERTIFICATE_PASSWORD`, `APPLE_ID`, `APPLE_TEAM_ID` and `APPLE_APP_PASSWORD`. If any is
-missing, the release still builds, with an unsigned macOS app, and its notes say so. The
-Developer ID certificate expires on 2028-01-05.
+- `python3 -B evals/run_eval.py --verify-fixtures --json` is a deterministic `$0` check that
+  makes no LLM calls and verifies every fixture, control, XcodeGen `project.pbxproj` jig check
+  and SQLite telemetry reader.
+- `python3 -B evals/run_eval.py --smoke-live --json` runs an end-to-end live `standard` Batch
+  Council smoke test on `s1-live-smoke-multilang` and verifies `plan_review`, zero decision
+  cards, blind council pass, Claude session cost deduplication, untouched `main`, and hidden
+  Rust + Swift grading.
+- Live benchmark trials remain opt-in via `--case e1|f1|f2|s1|all --binary <swarm-runner>`.
 
 ## Licence
 

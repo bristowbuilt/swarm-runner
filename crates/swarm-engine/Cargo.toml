@@ -1,0 +1,30 @@
+[package]
+name = "swarm-engine"
+description = "Run runtime for swarm-runner v2: drives WorkflowScheduler, supervises agent turns, merges, blind councils, and exposes the engine control surface."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+swarm-core = { path = "../swarm-core" }
+swarm-store = { path = "../swarm-store" }
+swarm-sandbox = { path = "../swarm-sandbox" }
+swarm-git = { path = "../swarm-git" }
+swarm-drivers = { path = "../swarm-drivers" }
+swarm-checks = { path = "../swarm-checks" }
+tokio = { version = "1.44", features = ["full"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.16", features = ["v4"] }
+fs4 = "0.13"
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3.19"
+
+[lints]
+workspace = true

@@ -1,0 +1,23 @@
+[package]
+name = "swarm-sandbox"
+description = "OS write/read-deny sandboxing (Seatbelt, Bubblewrap) and cross-platform process management for swarm-runner v2."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+swarm-core = { path = "../swarm-core" }
+thiserror.workspace = true
+tokio = { version = "1.44", features = ["process", "io-util", "time", "sync", "rt", "macros", "rt-multi-thread"] }
+tracing = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+win32job = "2.1"
+
+[dev-dependencies]
+tempfile = "3.19"
+
+[lints]
+workspace = true

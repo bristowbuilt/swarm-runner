@@ -1,0 +1,276 @@
+//! Shared batched diff-review loop for all whole-diff reviewers (`DiffReview`, `SpecReview`,
+//! and `BlindJudge`): carries covered files on `turn.step` across initial batches and bounded
+//! coverage follow-ups, persists post-batch progress before each next batch starts, and records
+//! `ReviewCoverage` on each completed turn's step record. Every batch turn gets the role's full
+//! turn time limit; the pass is bounded by its batch count and `max_followups`.
+
+use std::collections::BTreeSet;
+
+use serde::de::DeserializeOwned;
+use swarm_core::scheduler::{DiffReviewFollowup, SchedulerAction, SchedulerEvent};
+
+use crate::context::RunCtx;
+use crate::error::EngineError;
+use crate::review_input::{
+    DiffBatch, MAX_REVIEW_BATCH_BYTES, ReviewPacket, batch_coverage, initial_batches,
+    record_turn_coverage, set_verifier_followup, unreviewed_from,
+};
+use crate::supervisor::TurnSpec;
+
+/// Human-readable batch suffix for initial and follow-up review prompts.
+pub(crate) fn batch_note(idx: usize, total: usize, followup: bool) -> String {
+    match (followup, total > 1) {
+        (false, true) => format!(" (batch {idx} of {total})"),
+        (false, false) => String::new(),
+        (true, true) => format!(" (follow-up batch {idx} of {total})"),
+        (true, false) => " (follow-up for unreviewed files)".to_owned(),
+    }
+}
+
+/// Outcome of a batched verifier pass after initial batches and bounded coverage follow-ups.
+pub(crate) struct BatchReviewOutcome<T> {
+    pub last_reply: Option<T>,
+    pub unreviewed: Vec<String>,
+}
+
+/// Configuration for one batched review pass (initial batches + bounded coverage follow-ups).
+pub(crate) struct ReviewLoopConfig {
+    pub covered: BTreeSet<String>,
+    pub ignored_unshown: BTreeSet<String>,
+    pub followup_round: u32,
+    pub has_prior_followup: bool,
+    pub max_followups: usize,
+    pub always_persist: bool,
+}
+
+/// Accumulated delivery and coverage state returned when a batched review completes.
+pub(crate) struct ReviewLoopState {
+    pub files: Vec<String>,
+    pub generated: Vec<String>,
+    pub covered: BTreeSet<String>,
+    pub delivered: BTreeSet<String>,
+    pub shown: BTreeSet<String>,
+    pub ignored_unshown: BTreeSet<String>,
+}
+
+/// Runs initial unclipped diff batches plus up to `cfg.max_followups` targeted follow-up rounds
+/// for any hand-written files left unreviewed. Returns `Ok(None)` if a turn faulted or timed out.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared batched-review driver for verifiers and blind judges"
+)]
+pub(crate) async fn run_review_batches<T, S, FFormat, FStep, FReply>(
+    ctx: &RunCtx,
+    turn: &mut TurnSpec,
+    packet: &ReviewPacket,
+    cfg: ReviewLoopConfig,
+    ext: &mut S,
+    mut format_batch: FFormat,
+    mut update_step: FStep,
+    mut on_reply: FReply,
+) -> Result<Option<ReviewLoopState>, EngineError>
+where
+    T: DeserializeOwned,
+    FFormat: FnMut(&DiffBatch, usize, usize, Option<&[String]>) -> String,
+    FStep: FnMut(&mut SchedulerAction, &ReviewLoopState, &S, usize),
+    FReply: FnMut(&mut S, T) -> (Vec<String>, bool),
+{
+    let mut state = ReviewLoopState {
+        files: packet.review_paths(),
+        generated: packet.generated_paths(),
+        delivered: cfg.covered.clone(),
+        shown: cfg.covered.clone(),
+        covered: cfg.covered,
+        ignored_unshown: cfg.ignored_unshown,
+    };
+    let mut followups = usize::try_from(cfg.followup_round)
+        .unwrap_or(0)
+        .saturating_sub(1);
+
+    if cfg.followup_round == 0 {
+        let batches = initial_batches(
+            packet,
+            &state.files,
+            &state.covered,
+            cfg.has_prior_followup,
+            MAX_REVIEW_BATCH_BYTES,
+        );
+        let Some(cont) = run_pass(
+            ctx,
+            turn,
+            &mut state,
+            ext,
+            &batches,
+            (
+                0,
+                cfg.max_followups,
+                cfg.has_prior_followup,
+                cfg.always_persist,
+            ),
+            None,
+            &mut format_batch,
+            &mut update_step,
+            &mut on_reply,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        if !cont {
+            return Ok(Some(state));
+        }
+    }
+
+    loop {
+        let missing = unreviewed_from(&state.files, &state.covered);
+        if missing.is_empty() || followups >= cfg.max_followups {
+            return Ok(Some(state));
+        }
+        followups += 1;
+        let follow_batches = packet.batches_for_paths(&missing, MAX_REVIEW_BATCH_BYTES);
+        let Some(cont) = run_pass(
+            ctx,
+            turn,
+            &mut state,
+            ext,
+            &follow_batches,
+            (followups, cfg.max_followups, true, cfg.always_persist),
+            Some(&missing),
+            &mut format_batch,
+            &mut update_step,
+            &mut on_reply,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        if !cont {
+            return Ok(Some(state));
+        }
+    }
+}
+
+/// Convenience wrapper for `DiffReview` and `SpecReview` verifiers.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared verifier wrapper over run_review_batches"
+)]
+pub(crate) async fn run_verifier_batches<T, FInit, FFollow, FExtract>(
+    ctx: &RunCtx,
+    turn: &mut TurnSpec,
+    packet: &ReviewPacket,
+    followup: Option<DiffReviewFollowup>,
+    max_followups: usize,
+    mut format_initial: FInit,
+    mut format_followup: FFollow,
+    mut extract: FExtract,
+) -> Result<Option<BatchReviewOutcome<T>>, EngineError>
+where
+    T: DeserializeOwned,
+    FInit: FnMut(&DiffBatch, usize, usize) -> String,
+    FFollow: FnMut(&DiffBatch, usize, usize, &[String]) -> String,
+    FExtract: FnMut(&T) -> (&[String], bool),
+{
+    let cfg = ReviewLoopConfig {
+        covered: followup
+            .as_ref()
+            .map(|f| f.covered_files.iter().cloned().collect())
+            .unwrap_or_default(),
+        ignored_unshown: BTreeSet::new(),
+        followup_round: followup.as_ref().map_or(0, |f| f.followup_round),
+        has_prior_followup: followup.is_some(),
+        max_followups,
+        always_persist: false,
+    };
+    let mut last_reply: Option<T> = None;
+    let Some(state) = run_review_batches(
+        ctx,
+        turn,
+        packet,
+        cfg,
+        &mut last_reply,
+        |batch, idx, total, missing| match missing {
+            Some(m) => format_followup(batch, idx, total, m),
+            None => format_initial(batch, idx, total),
+        },
+        |step, st, _, round| set_verifier_followup(step, &st.covered, round),
+        |slot: &mut Option<T>, value: T| {
+            let (claimed, cont) = extract(&value);
+            let claimed = claimed.to_vec();
+            *slot = Some(value);
+            (claimed, cont)
+        },
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let unreviewed = unreviewed_from(&state.files, &state.covered);
+    Ok(Some(BatchReviewOutcome {
+        last_reply,
+        unreviewed,
+    }))
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal pass loop shared by initial batches and coverage follow-ups"
+)]
+async fn run_pass<T, S, FFormat, FStep, FReply>(
+    ctx: &RunCtx,
+    turn: &mut TurnSpec,
+    state: &mut ReviewLoopState,
+    ext: &mut S,
+    batches: &[DiffBatch],
+    (round, max_followups, has_prior_followup, always_persist): (usize, usize, bool, bool),
+    missing: Option<&[String]>,
+    format_batch: &mut FFormat,
+    update_step: &mut FStep,
+    on_reply: &mut FReply,
+) -> Result<Option<bool>, EngineError>
+where
+    T: DeserializeOwned,
+    FFormat: FnMut(&DiffBatch, usize, usize, Option<&[String]>) -> String,
+    FStep: FnMut(&mut SchedulerAction, &ReviewLoopState, &S, usize),
+    FReply: FnMut(&mut S, T) -> (Vec<String>, bool),
+{
+    for (idx, batch) in batches.iter().enumerate() {
+        if idx > 0 || has_prior_followup {
+            update_step(&mut turn.step, state, ext, round);
+        }
+        state.shown.extend(batch.shown_paths());
+        state.delivered.extend(batch.completed_paths());
+        turn.brief = format_batch(batch, idx + 1, batches.len(), missing);
+        let Some(parsed) = ctx.run_turn_parsed_reply::<T>(turn).await? else {
+            return Ok(None);
+        };
+        let (claimed, cont) = on_reply(ext, parsed.value);
+        let cov = batch_coverage(
+            &state.files,
+            &state.delivered,
+            &state.shown,
+            &state.generated,
+            &claimed,
+        );
+        record_turn_coverage(ctx, &parsed.step, &cov).await?;
+        state.covered.extend(cov.reviewed_files);
+        state.ignored_unshown.extend(cov.ignored_unshown_claims);
+        if !cont {
+            return Ok(Some(false));
+        }
+        let more_batches = idx + 1 < batches.len();
+        let needs_followup =
+            !unreviewed_from(&state.files, &state.covered).is_empty() && round < max_followups;
+        if always_persist || more_batches || needs_followup {
+            let next_round = round + usize::from(!more_batches);
+            update_step(&mut turn.step, state, ext, next_round);
+            let _ = ctx
+                .submit(SchedulerEvent::StepRecorded {
+                    step: parsed.step,
+                    action: turn.step.clone(),
+                })
+                .await;
+        }
+    }
+    Ok(Some(true))
+}

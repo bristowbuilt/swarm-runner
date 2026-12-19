@@ -1,0 +1,240 @@
+//! Bounded council fix round: one builder fixes confirmed findings in a fresh worktree off
+//! the round's head, subject to the path fence, and lands through the speculative merge train.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use swarm_core::council::{CouncilFinding, CouncilRound};
+use swarm_core::ids::{CommitSha, MemberName, TicketId};
+use swarm_core::paths::{verify_builder_paths, verify_protected_check_paths};
+use swarm_core::scheduler::{SchedulerAction, SchedulerEvent};
+use swarm_core::spec::SpecState;
+use swarm_core::types::RoleId;
+use swarm_git::tree::{changed_files_between, hash_spec_files};
+
+use crate::context::{RunCtx, lock};
+use crate::council::{active_round, describe};
+use crate::error::EngineError;
+use crate::merge::{Landing, land, locked_spec_paths};
+use crate::prompts::{BuildReply, SUBMIT_BUILD, parse_reply, reply_contract};
+use crate::supervisor::TurnSpec;
+use crate::time::scoped_name;
+
+/// `StartCouncilFixRound`: one builder fixes the confirmed findings in a fresh worktree off
+/// the round's head; the fix must pass the path fence (no locked spec file touched, no swarm
+/// config) and lands through the speculative merge train like any ticket. With `head` (a fix
+/// already made, whose landing check could not run) only the landing runs again. A bounce
+/// or error leaves no fix head or worktree behind.
+pub(crate) async fn fix(
+    ctx: &Arc<RunCtx>,
+    round_id: &str,
+    confirmed: &[u64],
+    head: Option<&CommitSha>,
+    bounce_feedback: Option<&str>,
+) -> Result<(), EngineError> {
+    let Some(round) = active_round(ctx, round_id) else {
+        return Ok(());
+    };
+    let fix_id = TicketId::parse(&scoped_name("fix", round_id))?;
+    let mut fix_head = head.cloned();
+    let landed = if let Some(head) = head {
+        land_fix(ctx, head).await.map(Some)
+    } else {
+        if ctx.workspaces.builders_dir().join(fix_id.as_str()).exists() {
+            ctx.workspaces.remove_ticket_worktree(&fix_id).await?;
+        }
+        fix_round(
+            ctx,
+            &round,
+            confirmed,
+            &fix_id,
+            bounce_feedback,
+            &mut fix_head,
+        )
+        .await
+    };
+    let (event, succeeded, err) = match landed {
+        Ok(Some(Landing::Landed(run_root, check))) => (
+            Some(SchedulerEvent::CouncilFixMerged {
+                round_id: round_id.to_owned(),
+                run_root,
+                check,
+            }),
+            true,
+            None,
+        ),
+        Ok(Some(Landing::Bounced(detail, check))) => (
+            Some(SchedulerEvent::CouncilFixBounced {
+                round_id: round_id.to_owned(),
+                detail,
+                head: fix_head.clone(),
+                check,
+            }),
+            false,
+            None,
+        ),
+        Ok(None) => (None, false, None),
+        Err(err) => (None, false, Some(err)),
+    };
+    if !succeeded && let Some(head) = &fix_head {
+        lock(&ctx.fix_heads).retain(|h| h != head);
+    }
+    // Remove the fix worktree before emitting the landing event so `git worktree prune` does
+    // not overlap the `RunFinalChecks` worktree creation and `fix:<round>` leaves `inflight`
+    // right behind the event.
+    if head.is_none()
+        && let Err(cleanup_err) = ctx.workspaces.remove_ticket_worktree(&fix_id).await
+    {
+        tracing::debug!(err = %cleanup_err, "fix worktree cleanup failed");
+    }
+    if let Some(event) = event {
+        ctx.send(event);
+    }
+    err.map_or(Ok(()), Err)
+}
+
+/// Lands a fix head through the merge train. It counts as reviewed from the moment it lands:
+/// the next blind council round reviews it, and must pass before the run completes.
+async fn land_fix(ctx: &RunCtx, head: &CommitSha) -> Result<Landing, EngineError> {
+    lock(&ctx.fix_heads).push(head.clone());
+    land(ctx, head, None).await
+}
+
+/// The fix turn, fence and landing; `None` when the turn produced nothing to land.
+async fn fix_round(
+    ctx: &RunCtx,
+    round: &CouncilRound,
+    confirmed: &[u64],
+    fix_id: &TicketId,
+    bounce_feedback: Option<&str>,
+    fix_head: &mut Option<CommitSha>,
+) -> Result<Option<Landing>, EngineError> {
+    let findings: Vec<&CouncilFinding> = round
+        .findings
+        .iter()
+        .filter(|f| confirmed.contains(&f.id))
+        .collect();
+    let worktree = ctx.ticket_worktree(fix_id, Some(&round.head_sha)).await?;
+    let member = MemberName::parse(fix_id.as_str())?;
+    let step = SchedulerAction::StartCouncilFixRound {
+        round_id: round.id.clone(),
+        confirmed_finding_ids: confirmed.to_vec(),
+        head: None,
+        bounce_feedback: bounce_feedback.map(ToOwned::to_owned),
+    };
+    let mut turn = TurnSpec::new(member.clone(), RoleId::Builder, worktree.clone(), step);
+    turn.brief = format_fix_brief(&findings, bounce_feedback);
+    turn.contract = reply_contract(SUBMIT_BUILD, r#"{"summary": "what was fixed"}"#);
+    let Some(reply) = ctx.run_turn(&turn).await? else {
+        return Ok(None);
+    };
+    let summary = parse_reply::<BuildReply>(reply.submission.as_ref(), &reply.text)
+        .map(|r| r.summary)
+        .unwrap_or_default();
+    let message = format!(
+        "council fix({}): {}",
+        round.id,
+        summary.lines().next().unwrap_or("")
+    );
+    let head = ctx.commit_or_head(&worktree, &member, &message).await?;
+    if head == round.head_sha {
+        let detail = "the fix changed nothing".to_owned();
+        return Ok(Some(Landing::Bounced(detail, None)));
+    }
+    let violations = fix_violations(ctx, &round.head_sha, &head).await?;
+    if !violations.is_empty() {
+        let detail = format!("the fix broke the path fence: {}", violations.join("; "));
+        return Ok(Some(Landing::Bounced(detail, None)));
+    }
+    *fix_head = Some(head.clone());
+    land_fix(ctx, &head).await.map(Some)
+}
+
+fn format_fix_brief(findings: &[&CouncilFinding], bounce_feedback: Option<&str>) -> String {
+    let mut brief = format!(
+        "Fix each confirmed defect below with the smallest correct change, and sweep sibling \
+         modules/screens for other instances of the same bug class so the next blind council \
+         round converges cleanly. Stay within the path fence (do not edit locked spec test files \
+         or protected swarm config) and keep every touched file within the project's line \
+         limits:\n{}",
+        describe(findings)
+    );
+    if let Some(feedback) = bounce_feedback {
+        let _ = write!(
+            brief,
+            "\n\nYour previous fix attempt did not land: {feedback}\nAddress this failure in \
+             this attempt."
+        );
+    }
+    brief
+}
+
+/// Locked spec files changed or deleted, or swarm config touched, by `from..head`.
+async fn fix_violations(
+    ctx: &RunCtx,
+    from: &CommitSha,
+    head: &CommitSha,
+) -> Result<Vec<String>, EngineError> {
+    let repo = ctx.repo_path();
+    let changed = changed_files_between(repo, from.as_str(), head.as_str()).await?;
+    let snap = ctx.snap();
+    let locked = locked_spec_paths(&snap);
+    let mut violations: Vec<String> = verify_builder_paths(&changed, &["**".to_owned()], &locked)
+        .err()
+        .unwrap_or_default()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    if let Err(errs) = verify_protected_check_paths(&changed, &ctx.protected_check_paths) {
+        violations.extend(errs.iter().map(ToString::to_string));
+    }
+    let hashes: BTreeMap<String, String> = hash_spec_files(repo, head.as_str(), &locked)
+        .await?
+        .into_iter()
+        .map(|(path, oid)| (path, String::from(oid)))
+        .collect();
+    for spec in snap.specs.iter().filter(|s| s.state == SpecState::Locked) {
+        if let Err(broken) = spec.verify_locked_hashes(&hashes) {
+            violations.extend(broken.into_iter().map(|p| format!("locked spec file {p}")));
+        }
+    }
+    Ok(violations)
+}
+
+#[cfg(test)]
+mod tests {
+    use swarm_core::council::{AuditVerdict, CouncilFinding, FindingSeverity};
+    use swarm_core::ids::MemberName;
+    use swarm_core::types::ModelFamily;
+
+    use super::format_fix_brief;
+
+    #[test]
+    fn fix_brief_requests_bug_class_sweep_respects_fences_and_includes_audit_notes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let f = CouncilFinding {
+            id: 4,
+            judge_member: MemberName::parse("judge-1-1")?,
+            judge_family: ModelFamily::OpenAi,
+            severity: FindingSeverity::P1,
+            file_path: "src/screen_a.rs".to_owned(),
+            summary: "missing empty-state guard".to_owned(),
+            auditor: None,
+            audit_verdict: Some(AuditVerdict::Confirmed),
+            audit_note: Some("panics on empty slice".to_owned()),
+        };
+        let brief = format_fix_brief(&[&f], None);
+        assert!(brief.contains("sibling modules/screens"));
+        assert!(brief.contains("same bug class"));
+        assert!(brief.contains("path fence"));
+        assert!(brief.contains("locked spec test files"));
+        assert!(brief.contains("line limits"));
+        assert!(brief.contains("panics on empty slice"));
+        assert!(!brief.contains("previous fix attempt"));
+
+        let bounced = format_fix_brief(&[&f], Some("clippy failed"));
+        assert!(bounced.contains("previous fix attempt did not land: clippy failed"));
+        Ok(())
+    }
+}

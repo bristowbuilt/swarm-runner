@@ -1,46 +1,30 @@
-# Project-local swarm-runner configuration (dogfooded on swarm-runner itself).
+# Project-local swarm-runner v2 configuration.
 [project]
 name = "swarm-runner"
-posture = "greenfield"
-proof_tier = "standard"
-domains = ["cli-devtools"]
-architecture = "cli-library"
+rigour = "standard"
 jigs = ["rust"]
 
-[boundaries]
-# Enforce pure core isolation: core has zero I/O or adapter/cli imports.
-layers = [
-  { name = "core", paths = ["src/core/**"], pure = true },
-  { name = "adapters", paths = ["src/adapters/**"], pure = false },
-  { name = "cli", paths = ["src/cli/**", "src/main.rs"], pure = false },
-]
-allowed_edges = [
-  ["adapters", "core"],
-  ["cli", "adapters"],
-  ["cli", "core"],
-]
-forbidden_edges = [
-  ["core", "adapters"],
-  ["core", "cli"],
-  ["adapters", "cli"],
-]
-forbidden_core_imports = [
-  "std::fs",
-  "std::process",
-  "std::net",
-  "tokio",
-  "axum",
-  "rusqlite",
-]
+[sandbox]
+mode = "enforced"
+
+[budget]
+max_turns_per_worker = 40
+max_concurrent_agent_turns = 8
+max_concurrent_build_jobs = 4
 
 [ratchet]
 exclude_dirs = ["target", "desktop/target", "desktop/gen", ".git", "packs"]
-
-[blast_radius]
-# Advisory only: files over this size that grow are reported, never failed.
 max_file_lines = 500
-max_files_per_worker = 20
 
-[oracle]
-# Optional read-only hook into protected cqswarm repo (never mutated by swarm-runner).
-# cqswarm_home = "/path/to/teamwork_code_quality_swarm"
+[checks]
+fast = [
+  ["python3", "-B", "scripts/check_v2_limits.py"],
+]
+full = [
+  ["python3", "-B", "scripts/check_v2_limits.py"],
+  ["python3", "-B", "evals/run_eval.py", "--verify-fixtures", "--json"],
+]
+
+[planning]
+integration_paths = ["Cargo.toml", "Cargo.lock"]
+notes = "Every .rs/.ts/.tsx under crates/ and ui/src/ must stay <= 500 LOC. Keep crates/swarm-core pure (only serde + thiserror, no std I/O/runtime modules). Split independent fixes into disjoint module/crate slices and extract helper modules rather than growing near-500-LOC files."

@@ -1,0 +1,168 @@
+//! Owner decision cards and bounce handling for the blind council: surviving findings,
+//! exhausted fix-bounce retries, and the silent single-family auto-pass block.
+
+use crate::controls::DecisionChoice;
+use crate::council::{CouncilOutcome, CouncilStatus};
+use crate::error::CoreError;
+use crate::gates::DecisionKind;
+use crate::scheduler_messages::SchedulerAction;
+use crate::scheduler_pause::open_pause_decision;
+use crate::scheduler_types::{PauseReason, RunSnapshot};
+use crate::types::{MAX_COUNCIL_FIX_ROUNDS_LIMIT, RoleId};
+
+/// Opens the surviving-findings escalation card. `bounce` carries the detail of a fix that
+/// failed to land when the escalation follows an exhausted bounce-retry budget.
+pub(crate) fn open_surviving_findings_card(
+    snapshot: &mut RunSnapshot,
+    surviving_finding_ids: &[u64],
+    bounce: Option<&str>,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    let can_grant_fix = snapshot
+        .council
+        .as_ref()
+        .is_some_and(|r| r.fix_round.max(r.max_fix_rounds) < MAX_COUNCIL_FIX_ROUNDS_LIMIT);
+    let intro = if can_grant_fix {
+        format!(
+            "Choose `Grant One More Fix Round` to raise the council fix-round limit by 1 \
+             (up to the owner cap of {MAX_COUNCIL_FIX_ROUNDS_LIMIT}) and run another fix round, \
+             `Re-run Judges`"
+        )
+    } else {
+        format!(
+            "The council fix-round limit has reached the maximum of \
+             {MAX_COUNCIL_FIX_ROUNDS_LIMIT}. Choose `Re-run Judges`"
+        )
+    };
+    let bounce_note = bounce.map_or_else(String::new, |detail| {
+        format!("Last council fix bounced: {detail}\n\n")
+    });
+    let body = format!(
+        "Surviving confirmed P0/P1 council findings: {surviving_finding_ids:?}\n\n\
+         {bounce_note}\
+         {intro} to run a fresh blind council on this tree, `Waive Blind Council` to waive the \
+         `blind_council_passed` gate on this tree, or reject (`Cancel Run`) to cancel the run."
+    );
+    let title = if bounce.is_some() {
+        "Blind council fix could not land: surviving P0/P1 findings"
+    } else {
+        "Blind council escalated surviving P0/P1 findings"
+    };
+    let actions = open_pause_decision(
+        snapshot,
+        DecisionKind::CouncilEscalation,
+        PauseReason::CouncilEscalated,
+        Some("blind_council_passed".to_owned()),
+        title,
+        body,
+    )?;
+    if let Some(card) = snapshot.decisions.last_mut() {
+        let mut options = Vec::new();
+        if can_grant_fix {
+            options.push("Grant One More Fix Round".to_owned());
+        }
+        options.push("Re-run Judges".to_owned());
+        options.push("Waive Blind Council".to_owned());
+        options.push(DecisionChoice::OPTION_CANCEL.to_owned());
+        card.options = options;
+    }
+    Ok(actions)
+}
+
+/// A non-environment bounce of the council fix: retries with the failure as feedback while
+/// fix rounds remain, otherwise escalates to the owner with the surviving findings.
+pub(crate) fn bounce_without_environment_fault(
+    snapshot: &mut RunSnapshot,
+    confirmed: Vec<u64>,
+    detail: String,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    let Some(round) = snapshot.council.as_mut() else {
+        return Err(CoreError::CorruptState("missing CouncilRound".to_owned()));
+    };
+    if round.fix_round < round.max_fix_rounds {
+        round.fix_round += 1;
+        return Ok(vec![SchedulerAction::StartCouncilFixRound {
+            round_id: round.id.clone(),
+            confirmed_finding_ids: confirmed,
+            head: None,
+            bounce_feedback: Some(detail),
+        }]);
+    }
+    round.status = CouncilStatus::Escalated;
+    let surviving = match round.evaluate() {
+        CouncilOutcome::EscalateToOwner {
+            surviving_finding_ids,
+        } => surviving_finding_ids,
+        _ => confirmed,
+    };
+    open_surviving_findings_card(snapshot, &surviving, Some(&detail))
+}
+
+/// Pauses a blind council that passed with only one model family instead of auto-completing.
+pub(crate) fn open_single_family_card(
+    snapshot: &mut RunSnapshot,
+) -> Result<Vec<SchedulerAction>, CoreError> {
+    let Some(round) = snapshot.council.as_mut() else {
+        return Err(CoreError::CorruptState("missing CouncilRound".to_owned()));
+    };
+    round.status = CouncilStatus::Escalated;
+    let judge_families: Vec<String> = round
+        .expected_judges
+        .iter()
+        .map(|(m, f)| format!("{m} ({f:?})"))
+        .collect();
+    let sole = round.expected_judges.first().map(|(_, f)| f.clone());
+    let reduced = round.is_reduced();
+    let builder_families: Vec<_> = snapshot
+        .ticket_builders
+        .values()
+        .filter_map(|m| snapshot.active_model_reassignment(m, RoleId::Builder))
+        .map(|r| r.family.clone())
+        .collect();
+    let match_note = match sole {
+        Some(sole) if !builder_families.is_empty() => {
+            if builder_families.iter().all(|f| *f == sole) {
+                "The sole judge is the same model family as the builders, so the review is not \
+                 independent."
+            } else if builder_families.contains(&sole) {
+                "The sole judge shares a model family with some of the builders."
+            } else {
+                "The sole judge is a different model family than the builders."
+            }
+        }
+        Some(sole) if snapshot.healthy_families.iter().all(|f| *f == sole) => {
+            "The sole judge is the same model family as the builders (only one family is healthy), \
+             so the review is not independent."
+        }
+        _ => "Builder model families are not recorded; the review may not be independent.",
+    };
+    let how = if reduced {
+        "The council was reduced to a single family"
+    } else {
+        "Only one healthy model family was available"
+    };
+    let body = format!(
+        "The blind council found no confirmed P0/P1 findings with full coverage, but only one \
+         model family reviewed the code: {}. {how}. {match_note}\n\n\
+         Choose `Re-run Judges` to run a fresh council (it passes without owner approval only \
+         with at least two distinct families), `Waive Blind Council` to accept the \
+         single-family review and waive the `blind_council_passed` gate on this tree, or reject \
+         (`Cancel Run`) to cancel the run.",
+        judge_families.join(", ")
+    );
+    let actions = open_pause_decision(
+        snapshot,
+        DecisionKind::CouncilEscalation,
+        PauseReason::CouncilEscalated,
+        Some("blind_council_passed".to_owned()),
+        "Blind council passed with a single model family",
+        body,
+    )?;
+    if let Some(card) = snapshot.decisions.last_mut() {
+        card.options = vec![
+            "Re-run Judges".to_owned(),
+            "Waive Blind Council".to_owned(),
+            DecisionChoice::OPTION_CANCEL.to_owned(),
+        ];
+    }
+    Ok(actions)
+}

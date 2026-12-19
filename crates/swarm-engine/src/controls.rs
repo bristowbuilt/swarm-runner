@@ -1,0 +1,346 @@
+//! Engine-side handler controls: step re-runs, runtime model reassignment validation &
+//! application, and actor-authenticated scheduler event submission.
+
+use swarm_core::controls::{Actor, ModelReassignment, ModelReassignmentInput, ModelTarget};
+use swarm_core::gates::DecisionStatus;
+use swarm_core::ids::{DecisionCardId, MemberName, RunId, TicketId};
+use swarm_core::ports::{DomainEvent, DriverKind};
+use swarm_core::scheduler::{
+    RunSnapshot, SchedulerAction, SchedulerEvent, WorkflowScheduler,
+    check_decision_resolution_authority,
+};
+use swarm_core::types::RoleId;
+
+use crate::error::EngineError;
+use crate::manager::{DecisionResolution, EngineManager};
+use crate::model_controls::validate_reassignment;
+use crate::model_router::resolve_model_choice;
+use crate::time::now_utc;
+
+/// Validated input to [`EngineManager::reassign_model`].
+#[derive(Debug, Clone)]
+pub struct ReassignModelSpec {
+    pub target: ModelTarget,
+    pub driver: Option<DriverKind>,
+    pub provider: String,
+    pub model: String,
+    pub override_family_rule: bool,
+    pub reason: Option<String>,
+    pub actor: Actor,
+}
+
+macro_rules! forward_event {
+    ($($fn_name:ident => $method:ident($($arg:ident: $arg_ty:ty),*) => |$actor:ident| $ev:expr;)*) => {
+        $(
+            pub async fn $fn_name(&self, run_id: &RunId, $($arg: $arg_ty,)* actor: Actor) -> Result<(), EngineError> {
+                let $actor = actor.external();
+                self.$method(run_id, $ev).await
+            }
+        )*
+    };
+}
+
+impl EngineManager {
+    /// Applies `event` directly to a stored (non-live) run snapshot, reconciles `hub.db`,
+    /// and appends resulting domain events.
+    pub(crate) async fn advance_stored(
+        &self,
+        run_id: &RunId,
+        event: SchedulerEvent,
+    ) -> Result<(), EngineError> {
+        let store = self.run_store(run_id).await?;
+        let mut snap = store
+            .load_snapshot()
+            .await?
+            .ok_or_else(|| EngineError::NotFound(format!("snapshot of '{run_id}'")))?;
+        if snap.state.is_terminal() {
+            return Err(EngineError::Conflict(format!(
+                "run '{run_id}' is already {}",
+                snap.state.as_str()
+            )));
+        }
+        let prev = snap.clone();
+        WorkflowScheduler::advance(&mut snap, event.clone())?;
+        store.save_snapshot(&snap).await?;
+        crate::sync::reconcile(&self.shared.hub, &snap).await?;
+        if let SchedulerEvent::RunSteered {
+            channel,
+            message,
+            actor,
+        } = &event
+        {
+            store
+                .post_message(channel, actor.as_str(), message, &now_utc())
+                .await?;
+        }
+        let mut emit = Vec::new();
+        if prev.state != snap.state {
+            emit.push(DomainEvent::RunStateChanged {
+                run_id: run_id.clone(),
+                state: snap.state,
+            });
+        }
+        for r in snap
+            .model_reassignments
+            .iter()
+            .skip(prev.model_reassignments.len())
+        {
+            emit.push(DomainEvent::ModelReassigned {
+                run_id: run_id.clone(),
+                reassignment: r.clone(),
+            });
+        }
+        for ev in emit {
+            store.append_event(&ev, &now_utc()).await?;
+            let _no_subscribers = self.shared.events.send(ev);
+        }
+        Ok(())
+    }
+
+    /// Explicitly re-runs a previous step (`proof-N` or `turn-N`) using the same re-run record
+    /// and scheduler preparation as environment-fault cards.
+    pub async fn rerun_step(
+        &self,
+        run_id: &RunId,
+        step_id: &str,
+        actor: Actor,
+    ) -> Result<(), EngineError> {
+        let step = step_id.trim();
+        if step.is_empty() {
+            return Err(EngineError::InvalidInput("step_id is required".to_owned()));
+        }
+        let event = SchedulerEvent::StepRerunRequested {
+            step_id: step.to_owned(),
+            actor: actor.external(),
+            inflight: Vec::new(),
+        };
+        self.submit(run_id, event).await
+    }
+
+    forward_event! {
+        pause_run => advance() => |actor| SchedulerEvent::OwnerPaused { actor };
+        resume_run => submit() => |actor| SchedulerEvent::OwnerResumed { actor };
+        cancel_run => advance() => |actor| SchedulerEvent::OwnerCancelled { actor };
+        retry_ticket => submit(ticket: &TicketId) => |actor| SchedulerEvent::TicketRetried {
+            ticket_id: ticket.clone(),
+            actor,
+        };
+        cancel_ticket => submit(ticket: &TicketId) => |actor| SchedulerEvent::TicketCancelled {
+            ticket_id: ticket.clone(),
+            actor,
+        };
+        steer => advance(channel: &str, message: &str) => |actor| SchedulerEvent::RunSteered {
+            channel: channel.to_owned(),
+            message: message.to_owned(),
+            actor,
+        };
+    }
+
+    /// Resolves a decision card under an authenticated `actor`.
+    /// Authority is enforced by the scheduler (`check_decision_resolution_authority`).
+    pub async fn resolve_decision(
+        &self,
+        run_id: &RunId,
+        card_id: &DecisionCardId,
+        resolution: DecisionResolution,
+        actor: Actor,
+    ) -> Result<(), EngineError> {
+        let actor = actor.external();
+        let status = if resolution.approved {
+            DecisionStatus::Approved
+        } else {
+            DecisionStatus::Rejected
+        };
+        if !actor.is_owner() && resolution.approved && resolution.reassign.is_some() {
+            let snap = self.snapshot(run_id).await?;
+            if let Some(card) = snap.decisions.iter().find(|c| &c.id == card_id) {
+                check_decision_resolution_authority(
+                    &snap,
+                    card,
+                    status,
+                    resolution.new_max_cost_usd,
+                    resolution.new_max_turns_per_worker,
+                    actor,
+                )?;
+            }
+        }
+        let reassignment = match resolution.reassign {
+            Some(input) if resolution.approved => Some(
+                self.prepare_decision_reassignment(run_id, card_id, input, actor)
+                    .await?,
+            ),
+            _ => None,
+        };
+        let event = SchedulerEvent::DecisionResolved {
+            card_id: card_id.clone(),
+            status,
+            choice: resolution.choice,
+            note: resolution.note,
+            new_max_cost_usd: resolution.new_max_cost_usd,
+            new_max_turns_per_worker: resolution.new_max_turns_per_worker,
+            reassignment,
+            drop_judge: resolution.drop_judge,
+            actor,
+        };
+        self.submit(run_id, event).await
+    }
+
+    /// Reassigns a role or named member to another model for the rest of the run, enforcing
+    /// cross-family separation rules unless `spec.override_family_rule` is set (owner-only).
+    pub async fn reassign_model(
+        &self,
+        run_id: &RunId,
+        spec: ReassignModelSpec,
+    ) -> Result<ModelReassignment, EngineError> {
+        let snap = self.snapshot(run_id).await?;
+        if snap.state.is_terminal() {
+            return Err(EngineError::Conflict(format!(
+                "run '{run_id}' is already {}",
+                snap.state.as_str()
+            )));
+        }
+        let actor = spec.actor.external();
+        if !actor.is_owner() && spec.override_family_rule {
+            return Err(EngineError::Conflict(
+                "overriding cross-family model rules is owner-only; the owner must approve \
+                 it in the Hub UI or local CLI, never through MCP"
+                    .to_owned(),
+            ));
+        }
+        let reassignment = self.build_reassignment(run_id, &snap, spec).await?;
+        self.advance(
+            run_id,
+            SchedulerEvent::ModelReassigned {
+                reassignment: reassignment.clone(),
+                inflight: Vec::new(),
+            },
+        )
+        .await?;
+        Ok(reassignment)
+    }
+
+    /// Resolves and validates a model reassignment attached to a `ResolveDecision` call on an
+    /// environment-fault card.
+    pub(crate) async fn prepare_decision_reassignment(
+        &self,
+        run_id: &RunId,
+        card_id: &DecisionCardId,
+        input: ModelReassignmentInput,
+        actor: Actor,
+    ) -> Result<ModelReassignment, EngineError> {
+        let snap = self.snapshot(run_id).await?;
+        let target = match input.target {
+            Some(t) => t,
+            None => self.infer_card_turn_target(run_id, &snap, card_id).await?,
+        };
+        let spec = ReassignModelSpec {
+            target,
+            driver: input.driver,
+            provider: input.provider,
+            model: input.model,
+            override_family_rule: input.override_family_rule,
+            reason: input.reason,
+            actor,
+        };
+        self.build_reassignment(run_id, &snap, spec).await
+    }
+
+    async fn build_reassignment(
+        &self,
+        run_id: &RunId,
+        snap: &RunSnapshot,
+        spec: ReassignModelSpec,
+    ) -> Result<ModelReassignment, EngineError> {
+        let (config, available) = self.effective_config_and_drivers(run_id).await?;
+        let members = self.list_members(run_id).await?;
+        let blinded = is_blind_target(snap, &members, &spec.target);
+        let choice = resolve_model_choice(
+            &config,
+            &available,
+            spec.driver,
+            &spec.provider,
+            &spec.model,
+            blinded,
+        )?;
+        let family_rule_override = validate_reassignment(
+            &config,
+            &available,
+            snap,
+            &members,
+            &spec.target,
+            &choice,
+            spec.override_family_rule,
+        )?;
+        Ok(ModelReassignment {
+            target: spec.target,
+            driver: choice.driver,
+            provider: choice.provider,
+            model: choice.model,
+            family: choice.family,
+            family_rule_override,
+            actor: spec.actor.external(),
+            reason: spec.reason,
+            created_at_utc: now_utc(),
+        })
+    }
+
+    async fn infer_card_turn_target(
+        &self,
+        run_id: &RunId,
+        snap: &RunSnapshot,
+        card_id: &DecisionCardId,
+    ) -> Result<ModelTarget, EngineError> {
+        let card = snap
+            .decisions
+            .iter()
+            .find(|c| &c.id == card_id)
+            .ok_or_else(|| EngineError::NotFound(format!("decision card '{card_id}'")))?;
+        let mut members: Vec<MemberName> = Vec::new();
+        for rerun in &card.reruns {
+            if let SchedulerAction::StartBlindCouncil { judges, .. } = &rerun.action {
+                for (j, _) in judges {
+                    if !members.contains(j) {
+                        members.push(j.clone());
+                    }
+                }
+                continue;
+            }
+            if let Some(id) = rerun
+                .step
+                .strip_prefix("turn-")
+                .and_then(|n| n.parse::<i64>().ok())
+                && let Some(row) = self.get_turn_usage(run_id, id).await?
+                && !members.contains(&row.member)
+            {
+                members.push(row.member);
+            }
+        }
+        match members.as_slice() {
+            [only] => Ok(ModelTarget::Member(only.clone())),
+            [] => Err(EngineError::InvalidInput(format!(
+                "decision card '{card_id}' has no agent turn to reassign"
+            ))),
+            _ => Err(EngineError::InvalidInput(format!(
+                "decision card '{card_id}' covers multiple members ({members:?}); pass target explicitly"
+            ))),
+        }
+    }
+}
+
+fn is_blind_target(
+    snap: &RunSnapshot,
+    members: &[swarm_core::types::MemberRecord],
+    target: &ModelTarget,
+) -> bool {
+    match target {
+        ModelTarget::Role(RoleId::Verifier) => snap.rigour.requires_blind_council(),
+        ModelTarget::Role(_) => false,
+        ModelTarget::Member(member) => {
+            snap.council
+                .as_ref()
+                .is_some_and(|c| c.expected_judges.iter().any(|(m, _)| m == member))
+                || members.iter().any(|m| &m.name == member && m.blinded)
+                || member.as_str().starts_with("judge-")
+        }
+    }
+}

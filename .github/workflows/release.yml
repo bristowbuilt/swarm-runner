@@ -45,6 +45,16 @@ jobs:
         with:
           workspaces: desktop
 
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build web UI (embedded by swarm-app)
+        run: npm --prefix ui ci && npm --prefix ui run build
+
       - name: Import Apple Developer signing certificate (when configured)
         id: import-cert
         if: env.HAS_APPLE_SIGNING == 'true'
@@ -136,6 +146,16 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: desktop
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Build web UI (embedded by swarm-app)
+        run: npm --prefix ui ci && npm --prefix ui run build
 
       - name: Build Tauri desktop installers (bundles only)
         uses: tauri-apps/tauri-action@v0

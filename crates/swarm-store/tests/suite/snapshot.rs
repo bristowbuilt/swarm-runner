@@ -1,0 +1,232 @@
+//! Lossless `RunSnapshot` round-trips and member-row preservation.
+
+use swarm_core::ids::RunId;
+use swarm_core::types::{MemberRecord, MemberState, RoleId, SandboxMode, VerifierLens};
+use swarm_store::{MemberSessionRow, RunStore, StoreError};
+
+use crate::common::{TestResult, council, member, populated_snapshot, run_store, tid};
+
+fn member_row(
+    name: &str,
+    ticket: Option<&str>,
+    token: &str,
+) -> crate::common::Res<MemberSessionRow> {
+    Ok(MemberSessionRow {
+        record: MemberRecord {
+            name: member(name)?,
+            role: RoleId::Verifier,
+            lens: Some(VerifierLens::TraceAudit),
+            blinded: true,
+            ticket_id: ticket.map(tid).transpose()?,
+            provider: "anthropic".to_owned(),
+            model: "claude-opus-5-5".to_owned(),
+            worktree_path: Some("/tmp/wt".to_owned()),
+            state: MemberState::Working,
+            session_id: Some(format!("session-{name}")),
+            turns_used: 4,
+        },
+        auth_token: token.to_owned(),
+        session_cost_usd: 1.25,
+    })
+}
+
+#[tokio::test]
+async fn empty_run_db_has_no_snapshot() -> TestResult {
+    let (_dir, _path, store) = run_store().await?;
+    assert_eq!(store.load_snapshot().await?, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn populated_snapshot_round_trips_exactly() -> TestResult {
+    let (_dir, path, store) = run_store().await?;
+    let snap = populated_snapshot()?;
+    store.save_snapshot(&snap).await?;
+    assert_eq!(store.load_snapshot().await?.as_ref(), Some(&snap));
+
+    // Survives closing and reopening the file.
+    drop(store);
+    let reopened = RunStore::open(&path).await?;
+    assert_eq!(reopened.load_snapshot().await?, Some(snap));
+    Ok(())
+}
+
+#[tokio::test]
+async fn resave_replaces_state_and_keeps_council_history() -> TestResult {
+    let (_dir, _path, store) = run_store().await?;
+    let mut snap = populated_snapshot()?;
+    store.save_snapshot(&snap).await?;
+
+    // Drop a ticket (and everything hanging off it), reorder, and move to a new round.
+    snap.tickets.retain(|t| t.id.as_str() != "beta");
+    snap.tickets.reverse();
+    snap.specs.truncate(1);
+    let appended = snap.proofs[0].clone();
+    snap.proofs.push(appended);
+    snap.decisions.pop();
+    snap.council = Some(council("council-2", 2)?);
+    snap.cli_override_reason = None;
+    snap.verify_sandbox_override = Some(SandboxMode::Off);
+    snap.paused_from = None;
+    snap.pause_reason = None;
+    store.save_snapshot(&snap).await?;
+    assert_eq!(store.load_snapshot().await?.as_ref(), Some(&snap));
+
+    let rounds = store.list_council_rounds().await?;
+    let ids: Vec<&str> = rounds.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, ["council-1", "council-2"]);
+    assert_eq!(rounds[0], council("council-1", 1)?);
+
+    // Clearing the active council and verify_sandbox_override keeps history and loads `None`.
+    snap.council = None;
+    snap.verify_sandbox_override = None;
+    store.save_snapshot(&snap).await?;
+    assert_eq!(store.load_snapshot().await?, Some(snap));
+    assert_eq!(store.list_council_rounds().await?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn resave_never_wipes_member_sessions_or_tokens() -> TestResult {
+    let (_dir, _path, store) = run_store().await?;
+    let mut snap = populated_snapshot()?;
+    store.save_snapshot(&snap).await?;
+    let on_alpha = member_row("auditor", Some("alpha"), "tok-auditor")?;
+    let on_beta = member_row("builder-9", Some("beta"), "tok-builder")?;
+    store.upsert_member(&on_alpha).await?;
+    store.upsert_member(&on_beta).await?;
+
+    snap.unreviewed_commits = 9;
+    store.save_snapshot(&snap).await?;
+    assert_eq!(
+        store.list_members().await?,
+        vec![on_alpha.clone(), on_beta.clone()]
+    );
+
+    // Removing `beta` only unlinks its member; session and token survive.
+    snap.tickets.retain(|t| t.id.as_str() != "beta");
+    store.save_snapshot(&snap).await?;
+    let mut expected_beta = on_beta;
+    expected_beta.record.ticket_id = None;
+    assert_eq!(store.list_members().await?, vec![on_alpha, expected_beta]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn refuses_snapshot_of_a_different_run() -> TestResult {
+    let (_dir, _path, store) = run_store().await?;
+    let mut snap = populated_snapshot()?;
+    store.save_snapshot(&snap).await?;
+    snap.run_id = RunId::parse("other-run")?;
+    let err = store
+        .save_snapshot(&snap)
+        .await
+        .err()
+        .ok_or("expected error")?;
+    assert!(matches!(err, StoreError::ConstraintViolation(_)), "{err:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn refuses_non_finite_cost_instead_of_storing_null() -> TestResult {
+    let (_dir, _path, store) = run_store().await?;
+    let mut snap = populated_snapshot()?;
+    snap.usage.cost_usd = Some(f64::NAN);
+    let err = store
+        .save_snapshot(&snap)
+        .await
+        .err()
+        .ok_or("expected error")?;
+    assert!(matches!(err, StoreError::ConstraintViolation(_)), "{err:?}");
+    assert_eq!(
+        store.load_snapshot().await?,
+        None,
+        "failed save must roll back"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn spec_for_unknown_ticket_is_a_constraint_violation() -> TestResult {
+    let (_dir, _path, store) = run_store().await?;
+    let mut snap = populated_snapshot()?;
+    snap.specs[0].ticket_id = tid("ghost")?;
+    let err = store
+        .save_snapshot(&snap)
+        .await
+        .err()
+        .ok_or("expected error")?;
+    assert!(matches!(err, StoreError::ConstraintViolation(_)), "{err:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn proofs_are_appended_not_rewritten() -> TestResult {
+    let (_dir, path, store) = run_store().await?;
+    let mut snap = populated_snapshot()?;
+    store.save_snapshot(&snap).await?;
+    let rows = |conn: &rusqlite::Connection| -> crate::common::Res<Vec<(i64, String)>> {
+        let mut stmt = conn.prepare("SELECT id, summary FROM proofs ORDER BY id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    };
+    let before = rows(&crate::common::raw(&path)?)?;
+
+    let mut added = snap.proofs[0].clone();
+    added.summary = "appended".to_owned();
+    snap.proofs.push(added);
+    store.save_snapshot(&snap).await?;
+    let after = rows(&crate::common::raw(&path)?)?;
+    assert_eq!(
+        after[..before.len()],
+        before[..],
+        "stored rows keep id and content"
+    );
+    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(store.load_snapshot().await?, Some(snap.clone()));
+
+    snap.proofs.pop();
+    let err = store
+        .save_snapshot(&snap)
+        .await
+        .err()
+        .ok_or("expected error")?;
+    assert!(matches!(err, StoreError::ConstraintViolation(_)), "{err:?}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn proof_output_stays_in_run_db_and_tickets_with_proofs_are_never_dropped() -> TestResult {
+    let (_dir, _path, store) = run_store().await?;
+    let mut snap = populated_snapshot()?;
+    let ticket = snap
+        .proofs
+        .iter()
+        .find_map(|p| p.ticket_id.clone())
+        .ok_or("no ticket proof")?;
+    let mut passed = snap.proofs[0].clone();
+    (passed.passed, passed.status) = (true, swarm_core::ports::CheckStatus::Passed);
+    passed.output = Some("x".repeat(20_000));
+    snap.proofs.push(passed);
+    store.save_snapshot(&snap).await?;
+
+    let loaded = store.load_snapshot().await?.ok_or("missing snapshot")?;
+    assert_eq!(loaded.proofs.last().and_then(|p| p.output.clone()), None);
+    let id = i64::try_from(snap.proofs.len())?;
+    let full = store.get_proof(id).await?.ok_or("missing proof")?;
+    assert_eq!(full.output.map(|o| o.len()), Some(20_000));
+    let listed = store.list_proofs(false).await?;
+    assert_eq!(listed.len(), snap.proofs.len());
+    assert!(listed.iter().all(|(_, p)| p.output.is_none()));
+
+    snap.tickets.retain(|t| t.id != ticket);
+    snap.specs.retain(|s| s.ticket_id != ticket);
+    let err = store
+        .save_snapshot(&snap)
+        .await
+        .err()
+        .ok_or("expected refusal")?;
+    assert!(matches!(err, StoreError::ConstraintViolation(_)), "{err:?}");
+    assert_eq!(store.list_proofs(false).await?.len(), snap.proofs.len());
+    Ok(())
+}

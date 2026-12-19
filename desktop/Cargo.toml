@@ -2,9 +2,9 @@
 
 [package]
 name = "swarm-runner-desktop"
-version = "0.2.2"
+version = "2.0.0-alpha.1"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 description = "Native Tauri v2 desktop shell for swarm-runner Hub"
 license = "MIT"
 
@@ -20,12 +20,14 @@ path = "src/main.rs"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-axum = { version = "0.8", features = ["ws", "json"] }
+axum = "0.8"
 futures-util = "0.3"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
-serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-swarm-runner = { path = ".." }
+swarm-app = { path = "../crates/swarm-app" }
+swarm-cli = { path = "../crates/swarm-cli" }
+swarm-core = { path = "../crates/swarm-core" }
+swarm-engine = { path = "../crates/swarm-engine" }
+swarm-store = { path = "../crates/swarm-store" }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
@@ -33,6 +35,9 @@ tokio = { version = "1.44", features = ["full"] }
 tokio-tungstenite = "0.29"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [profile.dev]
 debug = "line-tables-only"

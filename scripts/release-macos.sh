@@ -253,6 +253,10 @@ command -v hdiutil >/dev/null 2>&1 || die 2 "hdiutil not found in PATH"
 
 if [ "$SKIP_BUILD" -eq 0 ]; then
   command -v cargo >/dev/null 2>&1 || die 2 "cargo not found in PATH; install Rust from https://rustup.rs"
+  command -v npm >/dev/null 2>&1 || die 2 "npm not found in PATH; install Node.js 22 to build the web UI"
+  printf '==> Building the web UI (ui/dist)...\n' >&2
+  (cd "$REPO_ROOT/ui" && npm ci && npm run build)
+  [ -f "$REPO_ROOT/ui/dist/index.html" ] || die 1 "web UI build produced no ui/dist/index.html"
   printf '==> Building %s v%s (%s)...\n' "$BINARY_NAME" "$VERSION" "$RUST_TARGET" >&2
   if [ "$USE_EXPLICIT_TARGET" -eq 1 ]; then
     cargo build --manifest-path "$MANIFEST_PATH" --release --target "$RUST_TARGET"

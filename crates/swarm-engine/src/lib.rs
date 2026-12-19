@@ -1,0 +1,57 @@
+//! swarm-runner v2 run runtime.
+//!
+//! One `EngineManager` per Hub home. Each run is a single-writer event loop over the pure
+//! `swarm_core::scheduler::WorkflowScheduler`; agent turns, checks, the merge train and the
+//! blind council run as tasks whose results come back as scheduler events. `run.db` is the
+//! source of truth; `hub.db` mirrors it and is reconciled on restart.
+#![forbid(unsafe_code)]
+
+mod actions;
+mod check_ctx;
+mod context;
+mod controls;
+mod coordinator;
+mod council;
+mod council_brief;
+mod council_fix;
+mod env_driver;
+mod error;
+mod final_checks;
+mod flow_build;
+mod flow_spec;
+mod gitx;
+mod hub_lock;
+mod launch;
+mod manager;
+mod manager_read;
+mod mcp_http;
+mod mcp_schema;
+mod mcp_server;
+#[cfg(test)]
+mod mcp_tests;
+mod merge;
+mod model_controls;
+mod model_router;
+mod options;
+mod plan_gate;
+mod prompts;
+mod recover;
+mod review_batches;
+mod review_generated;
+mod review_input;
+mod runtime;
+#[cfg(test)]
+mod runtime_tests;
+mod supervisor;
+mod sync;
+mod time;
+mod turn_attempt;
+
+pub use controls::ReassignModelSpec;
+pub use error::EngineError;
+pub use launch::LaunchSpec;
+pub use manager::{DecisionResolution, EngineManager};
+pub use manager_read::DoctorReport;
+pub use mcp_http::run_stdio_bridge_from_env;
+pub use model_router::default_model_for;
+pub use options::EngineOptions;

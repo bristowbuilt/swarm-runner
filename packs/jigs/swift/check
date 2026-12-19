@@ -3,6 +3,9 @@
 # Exit codes: 0 = pass, 1 = build/test failure, 2 = missing tool or invalid args.
 set -u
 
+report_dir="${SWARM_CHECK_REPORT_DIR:-}"
+unset SWARM_CHECK_REPORT_DIR
+
 base=""
 mode="${SWARM_CHECK_MODE:-full}"
 while [ "$#" -gt 0 ]; do
@@ -58,7 +61,7 @@ if [ ! -d "$dir" ]; then
   echo "swift jig: target directory '$dir' does not exist"
   exit 2
 fi
-dir=$(cd "$dir" && pwd)
+dir=$(cd "$dir" && pwd -P)
 
 if [ -n "$base" ]; then
   if ! git -C "$dir" rev-parse --verify "${base}^{commit}" >/dev/null 2>&1; then
@@ -83,6 +86,184 @@ else
 fi
 
 failed=""
+report=""
+report_nl="
+"
+
+append_report() {
+  if [ -n "$1" ]; then
+    report="${report}${1}${report_nl}"
+  fi
+}
+
+write_report() {
+  if [ -n "$report_dir" ]; then
+    printf '%s' "$report" > "$report_dir/report"
+  fi
+}
+
+record_stage_details() {
+  stage="$1"
+  body="$2"
+  append_report "stage:${stage}"
+  parsed=$(printf '%s\n' "$body" | awk -v root1="$pkg_dir/" -v root2="$dir/" '
+    /^Building for / || /^Build complete!/ || /^\[[0-9]+\/[0-9]+\] / { next }
+    {
+      l = $0
+      if (root1 != "/") {
+        while ((pos = index(l, root1)) > 0) {
+          l = substr(l, 1, pos - 1) substr(l, pos + length(root1))
+        }
+      }
+      if (root2 != "/" && root2 != root1) {
+        while ((pos = index(l, root2)) > 0) {
+          l = substr(l, 1, pos - 1) substr(l, pos + length(root2))
+        }
+      }
+      sub(/^[[:space:]]+/, "", l)
+      sub(/[[:space:]]+$/, "", l)
+      if (l == "") next
+      if (!seen[l]++) {
+        if (n < 200) { print "detail:" l; n++ }
+        else trunc = 1
+      }
+    }
+    END { if (trunc) print "truncated:1" }
+  ')
+  append_report "$parsed"
+}
+
+record_swift_test() {
+  parsed=$(printf '%s\n' "$1" | awk -v root1="$pkg_dir/" -v root2="$dir/" '
+    /^Build complete!/ {
+      build_complete = 1
+      next
+    }
+    /^Test Suite \047All tests\047 started / {
+      xc_started = 1
+      next
+    }
+    /^Test Suite \047All tests\047 (passed|failed) / {
+      xc_started = 1
+      xc_finished = 1
+      in_all_tests = 1
+      next
+    }
+    in_all_tests && /Executed [0-9]+ tests?, with [0-9]+ failures?/ {
+      in_all_tests = 0
+      if (match($0, /with [0-9]+ failures?/)) {
+        s = substr($0, RSTART, RLENGTH)
+        sub(/^with /, "", s)
+        sub(/ failures?$/, "", s)
+        xc_reported = s + 0
+      }
+      next
+    }
+    /^Test Case \047/ && /\047 failed / {
+      xc_started = 1
+      line = $0
+      sub(/^Test Case \047/, "", line)
+      sub(/\047 failed .*$/, "", line)
+      if (line != "") {
+        q = "xctest:" line
+        if (seen_xc[q]++) xc_dup = 1
+        else { xc_n++; tests[++t_n] = q }
+      }
+      next
+    }
+    build_complete && /: error: [-+]\[[^]]+\] : / {
+      xc_assertions++
+      next
+    }
+    /^◇ Test run started\./ {
+      st_started = 1
+      next
+    }
+    /^✔ Test run .* passed / {
+      st_started = 1
+      st_finished = 1
+      next
+    }
+    /^✘ Test run .* failed after .* with [0-9]+ issues?\./ {
+      st_started = 1
+      st_finished = 1
+      if (match($0, /with [0-9]+ issues?/)) {
+        s = substr($0, RSTART, RLENGTH)
+        sub(/^with /, "", s)
+        sub(/ issues?$/, "", s)
+        st_reported_issues = s + 0
+      }
+      next
+    }
+    /^✘ Test .* failed after .* with [0-9]+ issues?\./ {
+      st_started = 1
+      line = $0
+      sub(/^✘ Test /, "", line)
+      idx = index(line, " failed after ")
+      if (idx > 0) {
+        name = substr(line, 1, idx - 1)
+        sub(/^[[:space:]]+/, "", name)
+        sub(/[[:space:]]+$/, "", name)
+        issues = 0
+        if (match($0, /with [0-9]+ issues?/)) {
+          s = substr($0, RSTART, RLENGTH)
+          sub(/^with /, "", s)
+          sub(/ issues?$/, "", s)
+          issues = s + 0
+        }
+        if (name != "" && issues > 0) {
+          q = "swift-testing:" name
+          if (seen_st[q]++) st_dup = 1
+          else {
+            st_n++
+            st_issues += issues
+            tests[++t_n] = q
+          }
+        }
+      }
+      next
+    }
+    !build_complete && (/: error: / || /^error: /) {
+      has_compile = 1
+    }
+    !build_complete && !(/^Building for / || /^\[[0-9]+\/[0-9]+\] /) {
+      l = $0
+      if (root1 != "/") {
+        while ((pos = index(l, root1)) > 0) {
+          l = substr(l, 1, pos - 1) substr(l, pos + length(root1))
+        }
+      }
+      if (root2 != "/" && root2 != root1) {
+        while ((pos = index(l, root2)) > 0) {
+          l = substr(l, 1, pos - 1) substr(l, pos + length(root2))
+        }
+      }
+      sub(/^[[:space:]]+/, "", l)
+      sub(/[[:space:]]+$/, "", l)
+      if (l != "" && !seen_d[l]++) {
+        if (d_n < 200) details[++d_n] = l
+        else d_trunc = 1
+      }
+    }
+    END {
+      if (!build_complete && !xc_started && !st_started) has_compile = 1
+      xc_ok = (!xc_started) || (xc_finished && !xc_dup && (xc_reported == 0 || (xc_n > 0 && (xc_n == xc_reported || xc_assertions == xc_reported))))
+      st_ok = (!st_started) || (st_finished && !st_dup && (st_reported_issues == 0 || (st_n > 0 && st_issues == st_reported_issues)))
+      if (has_compile == 0 && (xc_started || st_started) && xc_ok && st_ok && (xc_reported > 0 || st_reported_issues > 0) && t_n > 0) {
+        print "stage:swift:test"
+        for (i = 1; i <= t_n; i++) print "test:" tests[i]
+      } else if (has_compile) {
+        print "stage:swift:test_compile"
+        for (i = 1; i <= d_n; i++) print "detail:" details[i]
+        if (d_trunc) print "truncated:1"
+      } else {
+        print "stage:swift:test_unparsed"
+        print "unparsed:1"
+      }
+    }
+  ')
+  append_report "$parsed"
+}
 
 # Files under <dir> changed since --base: committed, uncommitted or untracked, deletions left
 # out; one path per line, relative to <dir>.
@@ -100,7 +281,7 @@ if [ "$mode" = "fast" ] && [ -n "$base" ]; then
   manifest_changed=""
   while IFS= read -r f; do
     case "$f" in
-      Package.swift|*/Package.swift|Package.resolved|*/Package.resolved) manifest_changed=1 ;;
+      Package.swift|*/Package.swift|Package.resolved|*/Package.resolved|project.yml|*/project.yml|*.pbxproj) manifest_changed=1 ;;
       *.swift) if [ -f "$dir/$f" ]; then set -- "$@" "./$f"; fi ;;
     esac
   done <<EOF
@@ -112,39 +293,113 @@ EOF
   fi
 fi
 
-# SwiftLint runs when it is installed and <dir> configures it; in fast mode with --base, on the
-# .swift files changed since the base only.
-if command -v swiftlint >/dev/null 2>&1 && { [ -f "$dir/.swiftlint.yml" ] || [ -f "$dir/.swiftlint.yaml" ]; }; then
+# When XcodeGen (`project.yml`) and at least one `*.xcodeproj/project.pbxproj` exist under
+# `$pkg_dir`, every `.swift` file outside `Sources/`, `Tests/` and `.build/` must be registered.
+if [ -f "$pkg_dir/project.yml" ]; then
+  if ! xg_out=$(
+    set --
+    for pbx in "$pkg_dir"/*.xcodeproj/project.pbxproj; do
+      [ -f "$pbx" ] && set -- "$@" "$pbx"
+    done
+    [ "$#" -eq 0 ] && exit 0
+    first_proj="${1%/project.pbxproj}"
+    first_proj="${first_proj#"$dir"/}"
+    missing=""
+    while IFS= read -r rel; do
+      [ -n "$rel" ] || continue
+      rel="${rel#./}"
+      fname="${rel##*/}"
+      if ! awk -v f="$fname" '
+        {
+          s = $0; n = length(f)
+          while ((i = index(s, f)) > 0) {
+            pre = (i == 1) ? "" : substr(s, i - 1, 1)
+            post = substr(s, i + n, 1)
+            if (pre !~ /[A-Za-z0-9_-]/ && post !~ /[A-Za-z0-9_-]/) { found = 1; exit 0 }
+            s = substr(s, i + 1)
+          }
+        }
+        END { exit(found ? 0 : 1) }
+      ' "$@"; then
+        if [ "$pkg_dir" = "$dir" ]; then
+          relpath="$rel"
+        else
+          relpath="${pkg_dir#"$dir"/}/$rel"
+        fi
+        echo "swift jig: '$relpath' is not registered in $first_proj/project.pbxproj — run 'xcodegen generate'"
+        missing=1
+      fi
+    done <<EOF
+$(cd "$pkg_dir" && find . \( -path './Sources' -o -path './Tests' -o -path './.*' -o -name '*.xcodeproj' -o -name '*.xcworkspace' \) -prune -o -type f -name '*.swift' ! -name 'Package.swift' -print | LC_ALL=C sort)
+EOF
+    [ -z "$missing" ]
+  ); then
+    printf '%s\n' "$xg_out"
+    record_stage_details "swift:xcodegen" "$xg_out"
+    write_report
+    exit 1
+  fi
+fi
+
+# SwiftLint runs when <dir> configures it (MissingTool if config is present but swiftlint is
+# absent); in fast mode with --base, on the .swift files changed since the base only.
+if [ -f "$dir/.swiftlint.yml" ] || [ -f "$dir/.swiftlint.yaml" ]; then
   lint=1
   if [ "$mode" = "fast" ] && [ -n "$base" ] && [ "$#" -eq 0 ]; then
     echo "swift jig: no .swift file changed since $base; skipping swiftlint"
     lint=""
   fi
   if [ -n "$lint" ]; then
+    if ! command -v swiftlint >/dev/null 2>&1; then
+      echo "swift jig: swiftlint config present but swiftlint is not installed"
+      exit 2
+    fi
     echo "+ swiftlint lint"
     if ! out=$(cd "$dir" && swiftlint lint "$@" 2>&1 </dev/null); then
       echo "swift jig: swiftlint lint failed in '$dir':"
       printf '%s\n' "$out" | tail -n 40
+      record_stage_details "swift:swiftlint" "$out"
       failed=1
     fi
   fi
 fi
 
+# Isolate SwiftPM scratch/config/security state outside the package directory.
+scratch_cleanup=""
+if [ -n "${SWARM_SWIFT_SCRATCH_DIR:-}" ]; then
+  scratch_dir="$SWARM_SWIFT_SCRATCH_DIR"
+  if ! mkdir -p "$scratch_dir"; then
+    echo "swift jig: cannot create SWARM_SWIFT_SCRATCH_DIR '$scratch_dir'"
+    exit 2
+  fi
+else
+  scratch_dir=$(mktemp -d "${TMPDIR:-/tmp}/swarm-swift-scratch.XXXXXX") || {
+    echo "swift jig: cannot create temporary scratch directory under '${TMPDIR:-/tmp}'"
+    exit 2
+  }
+  scratch_cleanup="$scratch_dir"
+  trap 'rm -rf "$scratch_cleanup"' EXIT
+  trap 'exit 1' HUP INT TERM
+fi
+
 if [ "$mode" = "fast" ]; then
-  if ! out=$(cd "$pkg_dir" && swift build 2>&1 </dev/null); then
+  if ! out=$(cd "$pkg_dir" && swift build --disable-sandbox --scratch-path "$scratch_dir" --config-path "$scratch_dir/swiftpm-config" --security-path "$scratch_dir/swiftpm-security" 2>&1 </dev/null); then
     echo "swift jig: swift build failed in '$pkg_dir':"
     printf '%s\n' "$out" | tail -n 40
+    record_stage_details "swift:build" "$out"
     failed=1
   fi
 else
-  if ! out=$(cd "$pkg_dir" && swift test 2>&1 </dev/null); then
+  if ! out=$(cd "$pkg_dir" && swift test --disable-sandbox --scratch-path "$scratch_dir" --config-path "$scratch_dir/swiftpm-config" --security-path "$scratch_dir/swiftpm-security" 2>&1 </dev/null); then
     echo "swift jig: swift test failed in '$pkg_dir':"
     printf '%s\n' "$out" | tail -n 40
+    record_swift_test "$out"
     failed=1
   fi
 fi
 
 if [ -n "$failed" ]; then
+  write_report
   exit 1
 fi
 exit 0

@@ -1,0 +1,24 @@
+[package]
+name = "swarm-store"
+description = "SQLite WAL persistence (hub.db + run.db) for swarm-runner v2."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+swarm-core = { path = "../swarm-core" }
+rusqlite = { version = "0.34", features = ["bundled"] }
+tokio = { version = "1.44", features = ["rt", "rt-multi-thread", "sync", "macros"] }
+serde.workspace = true
+# `float_roundtrip` keeps f64 values (budgets, costs) bit-exact through JSON columns.
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+thiserror.workspace = true
+chrono = { version = "0.4", features = ["serde"] }
+
+[dev-dependencies]
+tempfile = "3.19"
+
+[lints]
+workspace = true

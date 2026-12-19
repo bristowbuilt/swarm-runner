@@ -25,14 +25,14 @@ usage() {
   cat <<'EOF'
 Usage: scripts/install-local.sh [OPTIONS]
 
-Build and install the local `swarm-runner` CLI binary (`cargo install --path . --force`),
+Build and install the local `swarm-runner` CLI binary (`cargo install --path crates/swarm-cli --force`),
 sign it on macOS with an auto-detected Apple signing identity and stable identifier
 (`dev.swarm-runner.cli`) so macOS TCC grants survive rebuilds, optionally update
 /Applications/Swarm Runner.app, and restart the launchd Hub service if installed.
 
 Options:
-  --skip-build          Skip `cargo install --path . --force`; sign the already-installed
-                        binary and run any post-install steps.
+  --skip-build          Skip building the web UI and running `cargo install --path crates/swarm-cli --force`;
+                        sign the already-installed binary and run any post-install steps.
   --with-app            Also build and install /Applications/Swarm Runner.app via
                         scripts/install-app.sh --no-service-refresh.
   --no-restart          Do not restart the launchd Hub daemon after installing.
@@ -121,8 +121,12 @@ INSTALLED_BIN="$(resolve_installed_bin)"
 
 if [[ "$SKIP_BUILD" -eq 0 ]]; then
   command -v cargo >/dev/null 2>&1 || die 2 "cargo not found in PATH; install Rust from https://rustup.rs"
-  printf '==> Installing swarm-runner CLI from %s...\n' "$REPO_ROOT" >&2
-  cargo install --path "$REPO_ROOT" --force
+  command -v npm >/dev/null 2>&1 || die 2 "npm not found in PATH; install Node.js 22 to build the web UI"
+  printf '==> Building the web UI (ui/dist)...\n' >&2
+  (cd "$REPO_ROOT/ui" && npm ci && npm run build)
+  [[ -f "$REPO_ROOT/ui/dist/index.html" ]] || die 1 "web UI build produced no ui/dist/index.html"
+  printf '==> Installing swarm-runner CLI from %s/crates/swarm-cli...\n' "$REPO_ROOT" >&2
+  cargo install --path "$REPO_ROOT/crates/swarm-cli" --force
 fi
 
 [[ -f "$INSTALLED_BIN" ]] || die 1 "expected installed CLI binary not found at $INSTALLED_BIN"
@@ -146,10 +150,20 @@ if [[ "$WITH_APP" -eq 1 ]]; then
   "$SCRIPT_DIR/install-app.sh" --no-service-refresh
 fi
 
-LAUNCH_AGENT_PLIST="${HOME:-}/Library/LaunchAgents/dev.swarm-runner.hub.plist"
-if [[ "$NO_RESTART" -eq 0 && "$(uname -s)" == "Darwin" && -n "${HOME:-}" && -f "$LAUNCH_AGENT_PLIST" ]]; then
-  printf '==> Restarting launchd daemon (%s)...\n' "$LAUNCH_AGENT_PLIST" >&2
-  "$INSTALLED_BIN" service restart >&2 || printf 'warning: could not restart launchd daemon; continuing.\n' >&2
+LAUNCH_AGENT_PLIST="${HOME:-}/Library/LaunchAgents/com.swarmrunner.hub.plist"
+LEGACY_LAUNCH_AGENT_PLIST="${HOME:-}/Library/LaunchAgents/dev.swarm-runner.hub.plist"
+MIGRATED_LEGACY=0
+if [[ "$NO_RESTART" -eq 0 && "$(uname -s)" == "Darwin" && -n "${HOME:-}" && -f "$LEGACY_LAUNCH_AGENT_PLIST" ]]; then
+  printf '==> Unloading the legacy launchd daemon (%s)...\n' "$LEGACY_LAUNCH_AGENT_PLIST" >&2
+  launchctl bootout "gui/$(id -u)" "$LEGACY_LAUNCH_AGENT_PLIST" >/dev/null 2>&1 || true
+  rm -f "$LEGACY_LAUNCH_AGENT_PLIST"
+  MIGRATED_LEGACY=1
+fi
+if [[ "$NO_RESTART" -eq 0 && "$(uname -s)" == "Darwin" && -n "${HOME:-}" && ( -f "$LAUNCH_AGENT_PLIST" || "$MIGRATED_LEGACY" -eq 1 ) ]]; then
+  printf '==> Refreshing launchd daemon (%s)...\n' "$LAUNCH_AGENT_PLIST" >&2
+  if ! "$INSTALLED_BIN" service install >&2; then
+    "$INSTALLED_BIN" service restart >&2 || printf 'warning: could not refresh launchd daemon; continuing.\n' >&2
+  fi
 fi
 
 printf 'Installed %s\n' "$INSTALLED_BIN"

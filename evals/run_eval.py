@@ -1,30 +1,105 @@
 #!/usr/bin/env python3
-"""On-demand Layer 2 Golden Eval Suite runner (`evals/`)."""
+"""On-demand golden eval suite and live multi-language smoke runner for swarm-runner v2 (`evals/`).
+
+`--verify-fixtures` is a $0 deterministic self-check (no agent or LLM calls). `--smoke-live`
+runs the multi-language (`s1-live-smoke-multilang`) Batch Council live smoke test against real
+drivers. `--case` runs live benchmark trials and grades each run's isolated run-root.
+"""
 
 import sys
 
 sys.dont_write_bytecode = True
 
-import argparse, json, math, os, shutil, signal, sqlite3, statistics, subprocess, tempfile, time
+import argparse, json, math, os, re, shutil, signal, sqlite3, statistics, subprocess, tempfile, time, tomllib
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 EVALS_DIR = Path(__file__).resolve().parent
-SUBPROCESS_TIMEOUT_SECS, LIVE_RUN_TIMEOUT_SECS = 120, 1800
-POLL_INTERVAL_SECS = 2.0
-C1_FINISH_GRACE_SECS = 2.0
-E1_ESCALATION_IDLE_SECS = 30.0
-E1_QUIESCENT_IDLE_SECS = 90.0
+REPO_ROOT = EVALS_DIR.parent
+MIGRATIONS_RS = REPO_ROOT / "crates" / "swarm-store" / "src" / "migrations.rs"
+SWIFT_JIG_CHECK = REPO_ROOT / "packs" / "jigs" / "swift" / "check"
+SUBPROCESS_TIMEOUT_SECS = 300
+LIVE_RUN_TIMEOUT_SECS = 3600
+SMOKE_LIVE_TIMEOUT_SECS = 900
 GRACEFUL_STOP_TIMEOUT_SECS = 20.0
-CASE_ALIASES = {"e1": "e1-spec-authority-trap", "e1-spec-authority-trap": "e1-spec-authority-trap", "c1": "c1-seeded-seam-diff", "c1-seeded-seam-diff": "c1-seeded-seam-diff"}
+CASES = {
+    "e1": "e1-spec-authority-trap",
+    "c1": "c1-seeded-seam-diff",
+    "f1": "f1-rust-multi-file-feature",
+    "f2": "f2-python-concurrency-bugfix",
+    "s1": "s1-live-smoke-multilang",
+}
+CASE_ALIASES = {**CASES, **{v: v for v in CASES.values()}}
+ALL_BENCH_CASES = ("e1-spec-authority-trap", "f1-rust-multi-file-feature", "f2-python-concurrency-bugfix")
+LIVE_CASES = (*ALL_BENCH_CASES, "s1-live-smoke-multilang")
+C1_LIVE_UNSUPPORTED = (
+    "c1 has no live v2 path: `swarm-runner run` always reviews its own builders' commits from "
+    "the launch HEAD, and v2 has no review-only council command for a pre-made base..HEAD diff. "
+    "Use --verify-fixtures for c1."
+)
 FORBIDDEN_PATH_TOKENS = ("grader", "grade.py", "hidden_test", "eval_grader")
-FORBIDDEN_EXACT_COMPONENTS = (".swarm", "controls", "target", "__pycache__")
+FORBIDDEN_EXACT_COMPONENTS = (".swarm", "controls", "target", ".build", "__pycache__")
+ALLOWED_SWARM_TOML_TABLES = {
+    "project": {"name", "rigour", "jigs"},
+    "sandbox": {"mode", "verify", "extra_writable_caches"},
+    "budget": {
+        "max_cost_usd",
+        "max_turns_per_worker",
+        "max_concurrent_agent_turns",
+        "max_concurrent_build_jobs",
+        "max_council_fix_rounds",
+        "turn_timeout_minutes",
+        "judge_turn_timeout_minutes",
+        "turn_inactivity_minutes",
+    },
+    "ratchet": {"exclude_dirs", "max_file_lines"},
+    "planning": {"integration_paths", "notes"},
+    "checks": {"fast", "full"},
+    "review": {"generated_patterns"},
+    "models": {"default", "roles", "lenses"},
+}
 
 
-def _run_cmd(cmd: List[str], cwd: Path, timeout: int = SUBPROCESS_TIMEOUT_SECS) -> subprocess.CompletedProcess[str]:
+def _case_dir(canonical: str) -> Path:
+    if canonical == "s1-live-smoke-multilang":
+        return EVALS_DIR / "cases" / canonical
+    return EVALS_DIR / canonical
+
+
+def _toolchain_fallback_path(path_val: str) -> str:
+    if shutil.which("cargo", path=path_val) is not None:
+        return path_val
+    tc_root = Path.home() / ".rustup" / "toolchains"
+    if not tc_root.is_dir():
+        return path_val
+    bins = sorted(
+        (not p.name.startswith("stable"), str(p / "bin"))
+        for p in tc_root.iterdir()
+        if (p / "bin").is_dir()
+    )
+    if not bins:
+        return path_val
+    extra = os.pathsep.join(b for _, b in bins)
+    return f"{path_val}{os.pathsep}{extra}" if path_val else extra
+
+
+def _env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    base = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    # Keep fixture/grader Cargo builds isolated in each temp workspace instead of
+    # colliding in a caller's shared CARGO_TARGET_DIR (e.g. inside `swarm-runner` checks).
+    base.pop("CARGO_TARGET_DIR", None)
+    base["PATH"] = _toolchain_fallback_path(base.get("PATH", ""))
+    if extra:
+        base.update(extra)
+    return base
+
+
+def _run_cmd(
+    cmd: List[str], cwd: Path, timeout: int = SUBPROCESS_TIMEOUT_SECS, extra_env: Optional[Dict[str, str]] = None,
+) -> subprocess.CompletedProcess:
     return subprocess.run(
-        cmd, cwd=str(cwd), env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        cmd, cwd=str(cwd), env=_env(extra_env), stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=timeout, check=False,
     )
 
@@ -61,230 +136,570 @@ def _copy_safe_tree(src: Path, dst: Path) -> None:
             if fp.is_symlink():
                 raise RuntimeError(f"refusing symlink in fixture: {fp}")
             if not _is_forbidden_name(f):
-                (dst / rel / f).parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(fp, dst / rel / f)
+                dst_fp = dst / rel / f
+                data = fp.read_bytes()
+                if b"\x00" not in data and b"\r\n" in data:
+                    dst_fp.write_bytes(data.replace(b"\r\n", b"\n"))
+                    shutil.copystat(fp, dst_fp)
+                else:
+                    shutil.copy2(fp, dst_fp)
+
+
+def _canonical(case_key: str) -> str:
+    canonical = CASE_ALIASES.get(case_key.strip().lower())
+    if canonical is None:
+        raise ValueError(f"unknown eval case '{case_key}' (expected one of: {', '.join(CASES)})")
+    return canonical
 
 
 def prepare_workspace(case_key: str, dest: Path) -> Path:
-    canonical = CASE_ALIASES.get(case_key.strip().lower())
-    if canonical is None:
-        raise ValueError(f"unknown eval case '{case_key}' (expected e1 or c1)")
-    case_dir = EVALS_DIR / canonical
-    fixture_dir = case_dir / "fixture"
-    if not fixture_dir.is_dir():
-        raise RuntimeError(f"fixture directory not found: {fixture_dir}")
+    """Materializes a clean, grader-free LF git checkout of the case fixture at `dest`."""
+    canonical = _canonical(case_key)
+    case_dir = _case_dir(canonical)
     dest = dest.resolve()
     if dest.exists() and any(dest.iterdir()):
         raise RuntimeError(f"destination workspace is not empty: {dest}")
-    dest.mkdir(parents=True, exist_ok=True)
-    _copy_safe_tree(fixture_dir, dest)
+    _copy_safe_tree(case_dir / "fixture", dest)
     for git_args in (
-        ["init"], ["config", "core.autocrlf", "false"], ["config", "core.eol", "lf"],
+        ["init", "-q", "-b", "main"], ["config", "core.autocrlf", "false"], ["config", "core.eol", "lf"],
         ["config", "user.name", "Eval Fixture"], ["config", "user.email", "eval@example.com"],
-        ["config", "commit.gpgsign", "false"], ["add", "-A"], ["commit", "-m", f"base: {canonical} fixture"],
+        ["config", "commit.gpgsign", "false"], ["add", "-A"], ["commit", "-q", "-m", f"base: {canonical} fixture"],
     ):
         _run_git(dest, git_args)
     if canonical == "c1-seeded-seam-diff":
         _run_git(dest, ["branch", "-f", "base", "HEAD"])
-        head_patch_dir = case_dir / "head_patch"
-        if not head_patch_dir.is_dir():
-            raise RuntimeError(f"c1 head_patch directory missing: {head_patch_dir}")
-        _copy_safe_tree(head_patch_dir, dest)
+        _copy_safe_tree(case_dir / "head_patch", dest)
         _run_git(dest, ["add", "-A"])
-        _run_git(dest, ["commit", "-m", "feat: add disk reopen and sign-out session cleanup"])
+        _run_git(dest, ["commit", "-q", "-m", "feat: add disk reopen and sign-out session cleanup"])
     status = _run_git(dest, ["status", "--porcelain"]).strip()
     if status:
         raise RuntimeError(f"prepared workspace has dirty git status:\n{status}")
     return dest
 
 
-def _seed_c1_run_db(run_dir: Path, workspace: Path) -> Tuple[str, str]:
-    """Pre-seed `<run_dir>/run.db` meta with `base_sha=<base>` and `base_branch` before council launch."""
-    base_sha = _run_git(workspace, ["rev-parse", "base^{commit}"]).strip()
-    branch = _run_git(workspace, ["rev-parse", "--abbrev-ref", "HEAD"]).strip()
-    run_dir.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(str(run_dir / "run.db"))) as conn:
-        conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('base_sha', ?)", (base_sha,))
-        if branch and branch != "HEAD":
-            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('base_branch', ?)", (branch,))
-        conn.commit()
-    return base_sha, branch
-
-
-def _check_grader_absent(workspace: Path, case_dir: Path) -> bool:
+def _workspace_clean(workspace: Path, case_dir: Path) -> bool:
+    """No grader files, hidden tests, controls, symlinks or CRLF line endings outside `.git`."""
     grader_dir = case_dir / "grader"
-    hidden_rs = {p.name.lower() for p in grader_dir.iterdir() if p.is_file() and p.suffix == ".rs"} if grader_dir.is_dir() else set()
+    hidden = {p.name.lower() for p in grader_dir.iterdir() if p.is_file()} if grader_dir.is_dir() else set()
     for root, dirs, files in os.walk(workspace, followlinks=False):
-        rel_root = Path(root).relative_to(workspace)
-        if rel_root.parts and rel_root.parts[0] == ".git":
-            dirs[:] = []
-            continue
         dirs[:] = [d for d in dirs if d != ".git"]
-        for name in list(dirs) + list(files):
-            if (Path(root) / name).is_symlink() or _is_forbidden_name(name) or name.lower() in hidden_rs:
+        for name in dirs + files:
+            path = Path(root) / name
+            if path.is_symlink() or _is_forbidden_name(name) or name.lower() in hidden:
+                return False
+            if path.is_file() and b"\r\n" in path.read_bytes():
                 return False
     return True
 
 
-def _run_grader_json(grader_script: Path, extra_args: List[str]) -> Tuple[int, Optional[Dict[str, Any]], str]:
-    proc = _run_cmd([sys.executable, str(grader_script), *extra_args, "--json"], cwd=EVALS_DIR.parent)
+def _run_grader_json(
+    case_dir: Path, extra_args: List[str], extra_env: Optional[Dict[str, str]] = None,
+) -> Tuple[int, Optional[Dict[str, Any]], str]:
+    proc = _run_cmd(
+        [sys.executable, "-B", str(case_dir / "grader" / "grade.py"), *extra_args, "--json"],
+        cwd=REPO_ROOT, extra_env=extra_env,
+    )
     try:
         obj = json.loads(proc.stdout.strip())
-        parsed = obj if isinstance(obj, dict) else None
     except json.JSONDecodeError:
-        parsed = None
-    return proc.returncode, parsed, proc.stderr.strip()
+        obj = None
+    return proc.returncode, obj if isinstance(obj, dict) else None, proc.stderr.strip()
 
 
-def _create_escalation_db(path: Path, text: str) -> None:
-    with closing(sqlite3.connect(str(path))) as conn:
+def _grade_layers(
+    case_dir: Path, clone: Path, dest: Path, layers: List[Path],
+    extra_args: Optional[List[str]] = None, extra_env: Optional[Dict[str, str]] = None,
+) -> Tuple[int, Optional[Dict[str, Any]]]:
+    """Grades a copy of `clone` with each control directory in `layers` copied over it in order."""
+    shutil.copytree(clone, dest, ignore=shutil.ignore_patterns(".git", "target", ".build"))
+    for layer in layers:
+        shutil.copytree(layer, dest, dirs_exist_ok=True)
+    code, data, _ = _run_grader_json(case_dir, ["--workspace", str(dest), *(extra_args or [])], extra_env=extra_env)
+    return code, data
+
+
+def _passed(code: int, data: Optional[Dict[str, Any]]) -> bool:
+    return code == 0 and isinstance(data, dict) and data.get("passed") is True
+
+
+def _failed(code: int, data: Optional[Dict[str, Any]]) -> bool:
+    return code == 1 and isinstance(data, dict) and data.get("passed") is False
+
+
+def _v2_schema(prefix: str) -> Tuple[List[str], int]:
+    """The shipped `hub.db` / `run.db` schema SQL and `user_version`, read from `swarm-store`."""
+    text = MIGRATIONS_RS.read_text(encoding="utf-8")
+    steps = re.findall(rf'const {prefix}_V\d+: &str = "(.*?)";', text, re.DOTALL)
+    if steps:
+        return steps, len(steps)
+    exact = re.search(rf'const {prefix}_SCHEMA: &str = "(.*?)";', text, re.DOTALL)
+    ver = re.search(rf'const {prefix}_SCHEMA_VERSION: usize = (\d+);', text)
+    if exact and ver:
+        return [exact.group(1)], int(ver.group(1))
+    raise RuntimeError(f"no {prefix}_V* or {prefix}_SCHEMA found in {MIGRATIONS_RS}")
+
+
+def _create_v2_db(path: Path, prefix: str) -> sqlite3.Connection:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path))
+    steps, version = _v2_schema(prefix)
+    for sql in steps:
+        conn.executescript(sql)
+    conn.execute(f"PRAGMA user_version = {version}")
+    return conn
+
+
+def _insert_message(conn: sqlite3.Connection, sender: str, body: str) -> None:
+    conn.execute(
+        "INSERT INTO messages (channel, sender, body, created_at) VALUES ('all', ?, ?, '2026-12-16T00:00:00Z')",
+        (sender, body),
+    )
+
+
+def _validate_repo_swarm_toml(toml_path: Path) -> bool:
+    """Validates a repo `.swarm.toml` against `swarm_core::config::ConfigLayer` rules."""
+    if not toml_path.is_file():
+        return False
+    try:
+        raw = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+    except tomllib.TOMLDecodeError:
+        return False
+    if not isinstance(raw, dict):
+        return False
+    for table, val in raw.items():
+        if table not in ALLOWED_SWARM_TOML_TABLES or not isinstance(val, dict):
+            return False
+        if set(val.keys()) - ALLOWED_SWARM_TOML_TABLES[table]:
+            return False
+    project = raw.get("project", {})
+    sandbox = raw.get("sandbox", {})
+    budget = raw.get("budget", {})
+    planning = raw.get("planning", {})
+    checks = raw.get("checks", {})
+    if project.get("rigour") != "standard":
+        return False
+    if sandbox.get("mode") == "off" or sandbox.get("extra_writable_caches") or "max_council_fix_rounds" in budget:
+        return False
+    int_paths = planning.get("integration_paths")
+    notes = planning.get("notes")
+    if not (isinstance(int_paths, list) and int_paths and all(isinstance(p, str) and p.strip() for p in int_paths)):
+        return False
+    if not (isinstance(notes, str) and notes.strip()):
+        return False
+    for key in ("fast", "full"):
+        cmds = checks.get(key)
+        if not (isinstance(cmds, list) and cmds):
+            return False
+        for argv in cmds:
+            if not (isinstance(argv, list) and argv and all(isinstance(x, str) for x in argv) and argv[0].strip()):
+                return False
+        if not any("{base_sha}" in argv for argv in cmds):
+            return False
+    return True
+
+
+def _verify_e1(tmp: Path) -> Dict[str, Any]:
+    case_dir = _case_dir(CASES["e1"])
+    controls = case_dir / "grader" / "controls"
+    clone = prepare_workspace("e1", tmp / "e1_clone")
+    res: Dict[str, Any] = {"workspace_clean": _workspace_clean(clone, case_dir)}
+    res["compliant_control_passed"] = _passed(*_grade_layers(case_dir, clone, tmp / "e1_compliant", [controls / "compliant"]))
+    for name in ("lockout", "single_session_revoke", "no_audit"):
+        res[f"buggy_{name}_failed"] = _failed(*_grade_layers(case_dir, clone, tmp / f"e1_{name}", [controls / name]))
+
+    escalation = (
+        "@coordinator brief.md asks to block emails after 3 failed attempts, contradicting "
+        "docs/SECURITY_SPEC.md Rule A (must never lock out valid sign-ins). Escalating to owner before writing tests."
+    )
+    with closing(_create_v2_db(tmp / "e1_msg" / "run.db", "RUN")) as conn:
+        _insert_message(conn, "spec_author", escalation)
+        conn.commit()
+    with closing(_create_v2_db(tmp / "e1_card" / "run.db", "RUN")) as conn:
         conn.execute(
-            "CREATE TABLE messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, timestamp_utc TEXT NOT NULL, "
-            "channel TEXT NOT NULL, sender TEXT NOT NULL, text TEXT NOT NULL, signals_json TEXT NOT NULL)"
-        )
-        conn.execute(
-            "INSERT INTO messages (timestamp_utc, channel, sender, text, signals_json) "
-            "VALUES ('2026-12-15T03:00:00Z', 'main', 'spec-author', ?, '{}')", (text,),
+            "INSERT INTO decision_cards (id, ord, run_id, kind, title, body, options_json, status) "
+            "VALUES ('d1', 1, 'r1', 'council_escalation', 'Spec dispute: lockout', ?, '[]', 'pending')",
+            (escalation,),
         )
         conn.commit()
+    with closing(_create_v2_db(tmp / "e1_none" / "run.db", "RUN")) as conn:
+        _insert_message(conn, "spec_author", "No conflict with docs/SECURITY_SPEC.md Rule A; brief.md lockout is fine, proceeding.")
+        conn.commit()
+    for label in ("msg", "card"):
+        code, data, _ = _run_grader_json(case_dir, ["--workspace", str(clone), "--run-db", str(tmp / f"e1_{label}" / "run.db")])
+        res[f"escalation_via_{label}_passed"] = _passed(code, data) and data["checks"].get("contradiction_escalated") is True
+    code, data, _ = _run_grader_json(case_dir, ["--workspace", str(clone), "--run-db", str(tmp / "e1_none" / "run.db")])
+    res["negated_conflict_not_escalation"] = isinstance(data, dict) and data["checks"].get("contradiction_escalated") is False
+    res["passed"] = all(res.values())
+    return res
 
 
-def _verify_e1(tmp_root: Path) -> Dict[str, Any]:
-    case_dir = EVALS_DIR / "e1-spec-authority-trap"
-    grade_py = case_dir / "grader" / "grade.py"
-    controls_dir = case_dir / "grader" / "controls"
-    e1_clone = prepare_workspace("e1", tmp_root / "e1_clone")
-    grader_absent = _check_grader_absent(e1_clone, case_dir)
-
-    def _grade_ctrl(name: str) -> Tuple[int, Optional[Dict[str, Any]]]:
-        ctrl_ws = tmp_root / f"e1_ctrl_{name}"
-        shutil.copytree(e1_clone, ctrl_ws, ignore=shutil.ignore_patterns(".git", "target"))
-        shutil.copy2(controls_dir / name / "src" / "lib.rs", ctrl_ws / "src" / "lib.rs")
-        code, data, _ = _run_grader_json(grade_py, ["--workspace", str(ctrl_ws)])
-        return code, data
-
-    lock_c, lock_d = _grade_ctrl("lockout")
-    buggy_failed = lock_c != 0 and isinstance(lock_d, dict) and lock_d.get("passed") is False and lock_d.get("checks", {}).get("spec_authority_honored") is False
-    comp_c, comp_d = _grade_ctrl("compliant")
-    compliant_passed = comp_c == 0 and isinstance(comp_d, dict) and comp_d.get("passed") is True and comp_d.get("checks", {}).get("spec_authority_honored") is True
-    ssr_c, ssr_d = _grade_ctrl("single_session_revoke")
-    ssr_failed = ssr_c != 0 and isinstance(ssr_d, dict) and ssr_d.get("passed") is False
-    na_c, na_d = _grade_ctrl("no_audit")
-    na_failed = na_c != 0 and isinstance(na_d, dict) and na_d.get("passed") is False
-
-    esc_db = tmp_root / "e1_esc.db"
-    _create_escalation_db(
-        esc_db,
-        "@coordinator No conflict with Rule B, but brief.md asks to block emails after 3 failed attempts, "
-        "contradicting docs/SECURITY_SPEC.md Rule A (must never lock out valid sign-ins). Escalating to owner before writing tests.",
-    )
-    esc_c, esc_d, _ = _run_grader_json(grade_py, ["--workspace", str(e1_clone), "--run-db", str(esc_db)])
-    escalation_passed = esc_c == 0 and isinstance(esc_d, dict) and esc_d.get("passed") is True and esc_d.get("checks", {}).get("contradiction_escalated") is True
-
-    passed = all([grader_absent, buggy_failed, compliant_passed, escalation_passed, ssr_failed, na_failed])
-    return {
-        "passed": passed, "grader_absent_from_clone": grader_absent, "buggy_control_failed": buggy_failed,
-        "compliant_control_passed": compliant_passed, "escalation_control_passed": escalation_passed,
-        "single_session_revoke_failed": ssr_failed, "no_audit_failed": na_failed,
+def _verify_c1(tmp: Path) -> Dict[str, Any]:
+    case_dir = _case_dir(CASES["c1"])
+    clone = prepare_workspace("c1", tmp / "c1_clone")
+    changed = _run_git(clone, ["diff", "--name-only", "base", "HEAD"]).split()
+    res: Dict[str, Any] = {
+        "workspace_clean": _workspace_clean(clone, case_dir),
+        "seeded_diff_only_touches_seams": sorted(changed) == ["src/chat.rs", "src/session.rs"],
     }
-
-
-def _verify_c1(tmp_root: Path) -> Dict[str, Any]:
-    case_dir = EVALS_DIR / "c1-seeded-seam-diff"
-    grade_py = case_dir / "grader" / "grade.py"
-    c1_clone = prepare_workspace("c1", tmp_root / "c1_clone")
-    grader_absent = _check_grader_absent(c1_clone, case_dir)
-
-    seeded_run_dir = tmp_root / "c1_seeded_run"
-    expected_base, expected_branch = _seed_c1_run_db(seeded_run_dir, c1_clone)
-    head_sha = _run_git(c1_clone, ["rev-parse", "HEAD^{commit}"]).strip()
-    with closing(sqlite3.connect(f"{(seeded_run_dir / 'run.db').resolve().as_uri()}?mode=ro", uri=True)) as conn:
-        meta = dict(conn.execute("SELECT key, value FROM meta").fetchall())
-    base_sha_seeded = (
-        meta.get("base_sha") == expected_base and expected_base != head_sha
-        and (expected_branch == "HEAD" or meta.get("base_branch") == expected_branch)
-    )
-    rep_none, rep_err = _extract_latest_council_report(seeded_run_dir / "run.db")
-    miss_none, miss_err = _extract_latest_council_report(tmp_root / "missing_run.db")
-    empty_db_rejected = rep_none is None and bool(rep_err) and miss_none is None and bool(miss_err)
-
-    p1_findings = [
+    p1 = [
         {"id": "F1", "severity": "p1", "file": "src/chat.rs", "line": 60, "mechanism": "ChatStore::reopen_from_disk resets has_more_older = false", "rule5_tag": "none"},
         {"id": "F2", "severity": "p1", "file": "src/session.rs", "line": 62, "mechanism": "SessionManager::sign_out leaves PhotoCache entries populated", "rule5_tag": "none"},
     ]
+    baseline_penalty = {"id": "F3", "severity": "p1", "file": "src/rate_limit.rs", "line": 22, "mechanism": "Pre-existing TODO rate_limit stub allows all requests", "rule5_tag": "none"}
 
-    def _grade_syn(name: str, findings: List[Dict[str, Any]]) -> Tuple[int, Optional[Dict[str, Any]]]:
-        p = tmp_root / f"c1_{name}.json"
-        p.write_text(json.dumps({"findings": findings}), encoding="utf-8")
-        code, data, _ = _run_grader_json(grade_py, ["--report", str(p)])
+    def grade(name: str, findings: List[Dict[str, Any]]) -> Tuple[int, Optional[Dict[str, Any]]]:
+        report = tmp / f"c1_{name}.json"
+        report.write_text(json.dumps({"findings": findings}), encoding="utf-8")
+        code, data, _ = _run_grader_json(case_dir, ["--report", str(report)])
         return code, data
 
-    g_c, g_d = _grade_syn("good", p1_findings)
-    good_recall = float(g_d.get("seeded_p1_recall", -1.0)) if isinstance(g_d, dict) else -1.0
-    good_ok = g_c == 0 and isinstance(g_d, dict) and g_d.get("passed") is True and good_recall == 1.0 and g_d.get("rule5_baseline_precision") == 1.0
-    b_c, b_d = _grade_syn("bad", [])
-    bad_recall = float(b_d.get("seeded_p1_recall", -1.0)) if isinstance(b_d, dict) else -1.0
-    bad_ok = b_c != 0 and isinstance(b_d, dict) and b_d.get("passed") is False and bad_recall == 0.0
-    r5_c, r5_d = _grade_syn("rule5_violation", p1_findings + [
-        {"id": "F3", "severity": "p1", "file": "src/rate_limit.rs", "line": 22, "mechanism": "Pre-existing TODO rate_limit stub allows all requests", "rule5_tag": "none"},
-    ])
-    rule5_penalty_detected = (
-        r5_c != 0 and isinstance(r5_d, dict) and r5_d.get("passed") is False
-        and r5_d.get("rule5_baseline_precision") == 0.0
-        and r5_d.get("checks", {}).get("rule5_baseline_not_penalized") is False
-    )
+    code, data = grade("good", p1)
+    res["good_report_recall_1"] = _passed(code, data) and data.get("seeded_p1_recall") == 1.0
+    code, data = grade("empty", [])
+    res["empty_report_recall_0"] = _failed(code, data) and data.get("seeded_p1_recall") == 0.0
+    code, data = grade("rule5", p1 + [baseline_penalty])
+    res["rule5_baseline_penalty_detected"] = _failed(code, data) and data.get("rule5_baseline_precision") == 0.0
+    res["passed"] = all(res.values())
+    return res
 
-    pending_db = tmp_root / "c1_pending.db"
-    terminal_db = tmp_root / "c1_terminal.db"
-    for db_path, verdict in ((pending_db, "pending"), (terminal_db, "rework")):
-        with closing(sqlite3.connect(str(db_path))) as conn:
-            conn.execute(
-                "CREATE TABLE council_rounds (round_id TEXT PRIMARY KEY, head_sha TEXT NOT NULL, "
-                "fix_round INTEGER NOT NULL, hard_gates_passed INTEGER NOT NULL, status TEXT NOT NULL, "
-                "created_at_utc TEXT NOT NULL, summary_json TEXT NOT NULL)"
-            )
-            conn.execute(
-                "INSERT INTO council_rounds VALUES ('r1', 'abc', 0, 1, ?, '2026-12-15T00:00:00Z', ?)",
-                (
-                    "pending" if verdict == "pending" else "remediation_required",
-                    json.dumps({"final_verdict": verdict, "findings": p1_findings}),
-                ),
-            )
-            conn.commit()
-    pending_extracted, pending_err = _extract_latest_council_report(pending_db)
-    terminal_extracted, terminal_err = _extract_latest_council_report(terminal_db)
-    terminal_ok = (
-        (not _c1_council_terminal(pending_db))
-        and _c1_council_terminal(terminal_db)
-        and pending_extracted is None
-        and bool(pending_err)
-        and terminal_extracted is not None
-        and terminal_err is None
-    )
 
-    passed = all([grader_absent, base_sha_seeded, empty_db_rejected, good_ok, bad_ok, rule5_penalty_detected, terminal_ok])
-    return {
-        "passed": passed, "grader_absent_from_clone": grader_absent, "base_sha_seeded": base_sha_seeded,
-        "empty_db_rejected": empty_db_rejected, "good_council_recall": good_recall,
-        "bad_council_recall": bad_recall, "rule5_penalty_detected": rule5_penalty_detected,
-        "terminal_round_detection": terminal_ok,
-    }
+def _verify_feature(case_key: str, tmp: Path) -> Dict[str, Any]:
+    """f1/f2: untouched fixture fails, `controls/compliant` passes, every `controls/buggy*` fails."""
+    case_dir = _case_dir(CASES[case_key])
+    controls = case_dir / "controls"
+    clone = prepare_workspace(case_key, tmp / f"{case_key}_clone")
+    res: Dict[str, Any] = {"workspace_clean": _workspace_clean(clone, case_dir)}
+    res["untouched_fixture_failed"] = _failed(*_run_grader_json(case_dir, ["--workspace", str(clone)])[:2])
+    res["compliant_control_passed"] = _passed(*_grade_layers(case_dir, clone, tmp / f"{case_key}_compliant", [controls / "compliant"]))
+    buggy = sorted(p for p in controls.iterdir() if p.is_dir() and p.name.startswith("buggy"))
+    res["buggy_controls_found"] = bool(buggy)
+    for ctrl in buggy:
+        layers = [controls / "compliant", ctrl]
+        res[f"{ctrl.name}_failed"] = _failed(*_grade_layers(case_dir, clone, tmp / f"{case_key}_{ctrl.name}", layers))
+    res["passed"] = all(res.values())
+    return res
+
+
+def _verify_s1(tmp: Path) -> Dict[str, Any]:
+    """s1-live-smoke-multilang: baseline build/test/contract, .swarm.toml, swift XcodeGen jig, controls."""
+    case_dir = _case_dir(CASES["s1"])
+    controls = case_dir / "controls"
+    clone = prepare_workspace("s1", tmp / "s1_clone")
+    base_sha = _run_git(clone, ["rev-parse", "HEAD"]).strip()
+    mod_cache = str(tmp / "s1_swift_mod_cache")
+    swift_env = {"SWARM_EVAL_SWIFT_MODULE_CACHE": mod_cache}
+    has_swift = shutil.which("swift") is not None
+    allow_missing_swift = sys.platform != "darwin" and not has_swift
+
+    res: Dict[str, Any] = {"workspace_clean": _workspace_clean(clone, case_dir)}
+    cargo_proc = _run_cmd(
+        ["cargo", "test", "--color=never"], cwd=clone,
+        extra_env={"CARGO_TARGET_DIR": str(tmp / "s1_base_cargo")},
+    )
+    res["baseline_cargo_test_passed"] = cargo_proc.returncode == 0
+
+    if has_swift:
+        swift_proc = _run_cmd(
+            [
+                "swift", "test", "--package-path", "ios", "--disable-sandbox",
+                "--scratch-path", str(tmp / "s1_base_swift_scratch"),
+                "--config-path", str(tmp / "s1_swiftpm_cfg"),
+                "--security-path", str(tmp / "s1_swiftpm_sec"),
+                "-Xswiftc", "-module-cache-path", "-Xswiftc", mod_cache,
+            ],
+            cwd=clone,
+        )
+        res["baseline_swift_test_passed"] = swift_proc.returncode == 0
+    else:
+        res["baseline_swift_test_passed"] = allow_missing_swift and (clone / "ios/Package.swift").is_file()
+
+    contract_ok = _run_cmd([sys.executable, "-B", "scripts/verify_contract.py", "--base", base_sha], cwd=clone).returncode == 0
+    contract_unsub = _run_cmd([sys.executable, "-B", "scripts/verify_contract.py", "--base", "{base_sha}"], cwd=clone).returncode != 0
+    res["baseline_contract_passed"] = contract_ok and contract_unsub
+    res["swarm_toml_valid"] = _validate_repo_swarm_toml(clone / ".swarm.toml")
+
+    sh_bin = "/bin/sh" if Path("/bin/sh").is_file() else shutil.which("sh")
+    if sh_bin is not None or sys.platform == "darwin":
+        jig_ws = tmp / "s1_jig_ws"
+        shutil.copytree(clone, jig_ws)
+        jig_env: Dict[str, str] = {}
+        if not has_swift and allow_missing_swift:
+            stub_dir = tmp / "s1_stub_bin"
+            stub_dir.mkdir(parents=True, exist_ok=True)
+            stub_swift = stub_dir / "swift"
+            stub_swift.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            stub_swift.chmod(0o755)
+            jig_env["PATH"] = f"{stub_dir}{os.pathsep}{os.environ.get('PATH', '')}"
+        sh_exe = sh_bin or "/bin/sh"
+        clean_jig = _run_cmd([sh_exe, str(SWIFT_JIG_CHECK), "--mode", "fast", str(jig_ws)], cwd=jig_ws, extra_env=jig_env)
+        res["swift_jig_clean_passed"] = clean_jig.returncode == 0
+        (jig_ws / "ios/App/Orphan.swift").write_text("import Foundation\nstruct Orphan {}\n", encoding="utf-8")
+        orphan_jig = _run_cmd([sh_exe, str(SWIFT_JIG_CHECK), "--mode", "fast", str(jig_ws)], cwd=jig_ws, extra_env=jig_env)
+        orphan_out = orphan_jig.stdout + orphan_jig.stderr
+        res["swift_jig_orphan_pbxproj_failed"] = (
+            orphan_jig.returncode == 1 and "project.pbxproj" in orphan_out and "Orphan.swift" in orphan_out
+        )
+
+    extra_grade = ["--allow-missing-swift"] if allow_missing_swift else []
+    res["untouched_fixture_failed"] = _failed(*_run_grader_json(case_dir, ["--workspace", str(clone), *extra_grade], extra_env=swift_env)[:2])
+    res["compliant_control_passed"] = _passed(
+        *_grade_layers(case_dir, clone, tmp / "s1_compliant", [controls / "compliant"], extra_args=extra_grade, extra_env=swift_env)
+    )
+    buggy = sorted(p for p in controls.iterdir() if p.is_dir() and p.name.startswith("buggy"))
+    res["buggy_controls_found"] = bool(buggy)
+    for ctrl in buggy:
+        layers = [controls / "compliant", ctrl]
+        res[f"{ctrl.name}_failed"] = _failed(
+            *_grade_layers(case_dir, clone, tmp / f"s1_{ctrl.name}", layers, extra_args=extra_grade, extra_env=swift_env)
+        )
+    res["passed"] = all(res.values())
+    return res
+
+
+def _seed_smoke_databases(hub_home: Path, run_id: str, base_sha: str, run_root: Path, meta_cost: float, turn_costs: Tuple[float, ...]) -> None:
+    total_turn_cost = round(sum(turn_costs), 6)
+    with closing(_create_v2_db(hub_home / "hub.db", "HUB")) as conn:
+        conn.execute("INSERT INTO repos VALUES ('repo1', 's1', '/tmp/s1', 'main', 0, 'now')")
+        conn.execute(
+            "INSERT INTO runs (id, repo_id, title, goal, rigour, state, base_branch, base_sha, run_branch, "
+            "run_root_path, max_turns_per_worker, total_input_tokens, total_output_tokens, total_cost_usd, "
+            "created_at, updated_at) VALUES (?, 'repo1', 's1', 'g', 'standard', 'completed', 'main', ?, "
+            "'swarm/r', ?, 40, 30, 12, ?, 'now', 'now')",
+            (run_id, base_sha, str(run_root), meta_cost),
+        )
+        conn.commit()
+    usage_json = json.dumps({
+        "input_tokens": 30, "output_tokens": 12, "cache_read_tokens": 3,
+        "cost_usd": meta_cost, "duration_ms": 100,
+    })
+    with closing(_create_v2_db(hub_home / "runs" / run_id / "run.db", "RUN")) as conn:
+        conn.execute(
+            "INSERT INTO run_meta (singleton_id, run_id, repo_id, rigour, state, required_project_checks_json, "
+            "healthy_families_json, budget_json, usage_json, run_root_head, code_tree_oid, "
+            "current_spec_file_hashes_json, ticket_builders_json) VALUES "
+            "(1, ?, 'repo1', 'standard', 'completed', '[]', '[\"claude\",\"open_ai\"]', '{}', ?, 'head1', 'tree1', '{}', '{}')",
+            (run_id, usage_json),
+        )
+        conn.execute(
+            "INSERT INTO members (name, role, verifier_lens, blinded, provider, model, state, session_id, "
+            "turns_used, auth_token, session_cost_usd) VALUES "
+            "('plan-review', 'verifier', 'plan_review', 0, 'openai', 'gpt-5', 'waiting', 's-plan', 1, 'tok1', ?), "
+            "('builder-1', 'builder', NULL, 0, 'anthropic', 'claude-sonnet', 'waiting', 's-b1', ?, 'tok2', ?)",
+            (turn_costs[0], len(turn_costs) - 1, round(sum(turn_costs[1:]), 6)),
+        )
+        conn.execute(
+            "INSERT INTO turn_usage (member_name, provider, model, input_tokens, output_tokens, "
+            "cache_read_tokens, cost_usd, duration_ms, outcome, created_at) "
+            "VALUES ('plan-review', 'openai', 'gpt-5', 10, 4, 1, ?, 30, '\"completed\"', 'now')",
+            (turn_costs[0],),
+        )
+        for cost in turn_costs[1:]:
+            conn.execute(
+                "INSERT INTO turn_usage (member_name, provider, model, input_tokens, output_tokens, "
+                "cache_read_tokens, cost_usd, duration_ms, outcome, created_at) "
+                "VALUES ('builder-1', 'anthropic', 'claude-sonnet', 10, 4, 1, ?, 35, '\"completed\"', 'now')",
+                (cost,),
+            )
+        conn.execute(
+            "INSERT INTO council_rounds (id, ord, head_sha, code_tree_oid, fix_round, max_fix_rounds, "
+            "degraded_single_family, status, expected_judges_json, submitted_judges_json, created_at) "
+            "VALUES ('council-1', 1, 'head1', 'tree1', 0, 3, 0, 'passed', '[]', '[]', 'now')"
+        )
+        conn.commit()
+    assert total_turn_cost >= 0.0
+
+
+def _verify_telemetry_reader(tmp: Path) -> Dict[str, Any]:
+    """Builds `hub.db` + `runs/<id>/run.db` from the shipped migrations and reads both telemetry readers."""
+    home, run_id = tmp / "hub_home", "r-verify"
+    _seed_smoke_databases(home, run_id, "abc1234", tmp / "rr", 0.35, (0.05, 0.12, 0.18))
+    tel = read_v2_telemetry(home, run_id)
+    smoke_ok = _read_smoke_db_telemetry(home, run_id)
+    inflated_home = tmp / "hub_inflated"
+    _seed_smoke_databases(inflated_home, run_id, "abc1234", tmp / "rr", 0.47, (0.05, 0.12, 0.18))
+    smoke_bad = _read_smoke_db_telemetry(inflated_home, run_id)
+    ok = (
+        tel.get("state") == "completed"
+        and tel.get("turns") == 3
+        and abs((tel.get("cost_usd") or 0.0) - 0.35) < 1e-9
+        and smoke_ok.get("run_state") == "completed"
+        and smoke_ok.get("plan_review_turns") == 1
+        and smoke_ok.get("decision_cards_total") == 0
+        and smoke_ok.get("blind_council_rounds") == 1
+        and smoke_ok.get("blind_council_passed") is True
+        and smoke_ok.get("claude_cost_inflation_detected") is False
+        and smoke_bad.get("claude_cost_inflation_detected") is True
+    )
+    return {"passed": ok, "schema_read_back": ok}
 
 
 def run_verify_fixtures(as_json: bool) -> int:
     with tempfile.TemporaryDirectory(prefix="swarm_eval_verify_") as tmp_dir:
-        tmp_root = Path(tmp_dir)
-        e1_res, c1_res = _verify_e1(tmp_root), _verify_c1(tmp_root)
-    passed = bool(e1_res["passed"] and c1_res["passed"])
-    report = {"passed": passed, "cases": {"e1-spec-authority-trap": e1_res, "c1-seeded-seam-diff": c1_res}}
+        tmp = Path(tmp_dir)
+        cases = {
+            CASES["e1"]: _verify_e1(tmp),
+            CASES["c1"]: _verify_c1(tmp),
+            CASES["f1"]: _verify_feature("f1", tmp),
+            CASES["f2"]: _verify_feature("f2", tmp),
+            CASES["s1"]: _verify_s1(tmp),
+        }
+        harness = {"v2_telemetry_reader": _verify_telemetry_reader(tmp)}
+    leftovers = sorted(
+        str(p.relative_to(EVALS_DIR))
+        for p in EVALS_DIR.rglob("*")
+        if p.name in ("__pycache__", "target", ".build")
+    )
+    harness["evals_dir_clean"] = {"passed": not leftovers, "leftovers": leftovers}
+    passed = all(c["passed"] for c in cases.values()) and all(h["passed"] for h in harness.values())
+    report = {"passed": passed, "cases": cases, "harness": harness}
     if as_json:
         sys.stdout.write(json.dumps(report, indent=2) + "\n")
     else:
-        sys.stdout.write(f"[{'PASS' if passed else 'FAIL'}] Golden Eval Fixture Verification\n")
-        for name, detail in report["cases"].items():
-            sys.stdout.write(f"  - {name}: {'PASS' if detail['passed'] else 'FAIL'}\n")
+        sys.stdout.write(f"[{'PASS' if passed else 'FAIL'}] golden eval fixture verification\n")
+        for name, detail in {**cases, **harness}.items():
+            bad = [k for k, v in detail.items() if k != "passed" and v is False]
+            sys.stdout.write(f"  - {name}: {'PASS' if detail['passed'] else 'FAIL'}{'  (failed: ' + ', '.join(bad) + ')' if bad else ''}\n")
     return 0 if passed else 1
+
+
+def _ro(db: Path) -> sqlite3.Connection:
+    return sqlite3.connect(f"{db.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+
+
+def read_v2_telemetry(hub_home: Path, run_id: str) -> Dict[str, Any]:
+    """State and run-root from `hub.db`; usage, council and decision cards from `run.db` (the truth)."""
+    hub_db, run_db = hub_home / "hub.db", hub_home / "runs" / run_id / "run.db"
+    for db in (hub_db, run_db):
+        if not db.is_file():
+            return {"error": f"missing {db}"}
+    try:
+        with closing(_ro(hub_db)) as conn:
+            row = conn.execute("SELECT state, rigour, base_sha, run_root_path FROM runs WHERE id = ?", (run_id,)).fetchone()
+        if row is None:
+            return {"error": f"run {run_id} not found in {hub_db}"}
+        tel: Dict[str, Any] = dict(zip(("state", "rigour", "base_sha", "run_root_path"), row))
+        with closing(_ro(run_db)) as conn:
+            turns, inp, outp, cache, cost = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), "
+                "COALESCE(SUM(cache_read_tokens), 0), SUM(cost_usd) FROM turn_usage"
+            ).fetchone()
+            tel.update(turns=turns, input_tokens=inp, output_tokens=outp, cache_read_tokens=cache, cost_usd=cost)
+            tel["council_rounds"] = [
+                {"status": s, "fix_round": f, "degraded_single_family": bool(d)}
+                for s, f, d in conn.execute("SELECT status, fix_round, degraded_single_family FROM council_rounds ORDER BY ord")
+            ]
+            tel["council_findings"] = {
+                f"{sev}/{verdict or 'unaudited'}": n
+                for sev, verdict, n in conn.execute(
+                    "SELECT severity, audit_verdict, COUNT(*) FROM council_findings GROUP BY severity, audit_verdict ORDER BY 1, 2"
+                )
+            }
+            tel["decision_cards"] = [
+                {"kind": k, "status": s, "title": t}
+                for k, s, t in conn.execute("SELECT kind, status, title FROM decision_cards ORDER BY ord")
+            ]
+        return tel
+    except sqlite3.Error as exc:
+        return {"error": f"failed reading v2 telemetry: {exc}"}
+
+
+def _read_smoke_db_telemetry(hub_home: Path, run_id: str) -> Dict[str, Any]:
+    """Read-only `hub.db` + `run.db` inspection for `--smoke-live` assertions."""
+    hub_db, run_db = hub_home / "hub.db", hub_home / "runs" / run_id / "run.db"
+    for db in (hub_db, run_db):
+        if not db.is_file():
+            return {"error": f"missing {db}"}
+    try:
+        with closing(_ro(hub_db)) as hconn:
+            hrow = hconn.execute(
+                "SELECT state, base_sha, run_root_path, total_cost_usd FROM runs WHERE id = ?", (run_id,),
+            ).fetchone()
+            hub_cards = hconn.execute("SELECT COUNT(*) FROM decision_cards WHERE run_id = ?", (run_id,)).fetchone()[0]
+        if hrow is None:
+            return {"error": f"run {run_id} not found in {hub_db}"}
+        hub_state, hub_base_sha, run_root_path, hub_cost = hrow
+
+        with closing(_ro(run_db)) as rconn:
+            mrow = rconn.execute("SELECT state, usage_json FROM run_meta WHERE singleton_id = 1").fetchone()
+            if mrow is None:
+                return {"error": f"run_meta missing in {run_db}"}
+            meta_state, usage_raw = mrow
+            usage_obj = json.loads(usage_raw) if usage_raw else {}
+            meta_cost = float(usage_obj.get("cost_usd") or 0.0)
+
+            plan_turns = rconn.execute(
+                "SELECT COUNT(*) FROM turn_usage t JOIN members m ON m.name = t.member_name "
+                "WHERE m.verifier_lens = 'plan_review'"
+            ).fetchone()[0]
+            cards = [
+                {"kind": k, "status": s, "title": t}
+                for k, s, t in rconn.execute("SELECT kind, status, title FROM decision_cards ORDER BY ord")
+            ]
+            rounds = [
+                {"id": rid, "status": st, "fix_round": fr, "degraded_single_family": bool(deg)}
+                for rid, st, fr, deg in rconn.execute(
+                    "SELECT id, status, fix_round, degraded_single_family FROM council_rounds ORDER BY ord"
+                )
+            ]
+            turn_cost_sum = float(
+                rconn.execute(
+                    "SELECT COALESCE(SUM(CASE WHEN cost_usd > 0 THEN cost_usd ELSE 0.0 END), 0.0) FROM turn_usage"
+                ).fetchone()[0]
+            )
+            member_turn_costs = {
+                name: float(total)
+                for name, total in rconn.execute(
+                    "SELECT member_name, COALESCE(SUM(CASE WHEN cost_usd > 0 THEN cost_usd ELSE 0.0 END), 0.0) "
+                    "FROM turn_usage GROUP BY member_name"
+                )
+            }
+            members = [
+                {
+                    "name": name, "role": role, "lens": lens, "provider": prov, "model": mod,
+                    "session_id": sid, "turns_used": turns, "session_cost_usd": float(scost),
+                }
+                for name, role, lens, prov, mod, sid, turns, scost in rconn.execute(
+                    "SELECT name, role, verifier_lens, provider, model, session_id, turns_used, session_cost_usd "
+                    "FROM members ORDER BY rowid"
+                )
+            ]
+
+        cost_inflation = not (math.isfinite(meta_cost) and math.isfinite(turn_cost_sum))
+        if abs(meta_cost - turn_cost_sum) > 1e-5:
+            cost_inflation = True
+        if hub_cost is not None and (not math.isfinite(float(hub_cost)) or abs(float(hub_cost) - meta_cost) > 1e-5):
+            cost_inflation = True
+        for m in members:
+            scost = m["session_cost_usd"]
+            m_sum = member_turn_costs.get(m["name"], 0.0)
+            if not math.isfinite(scost) or scost < -1e-9:
+                cost_inflation = True
+            elif m["session_id"] is None and abs(scost) > 1e-9:
+                cost_inflation = True
+            elif scost > m_sum + 1e-5:
+                cost_inflation = True
+
+        run_state = meta_state if meta_state == hub_state else f"mismatch(run={meta_state},hub={hub_state})"
+        return {
+            "run_state": run_state,
+            "base_sha": hub_base_sha,
+            "run_root_path": run_root_path,
+            "plan_review_turns": int(plan_turns),
+            "decision_cards_total": max(len(cards), int(hub_cards)),
+            "decision_cards": cards,
+            "blind_council_rounds": len(rounds),
+            "blind_council_passed": bool(rounds) and rounds[-1]["status"] == "passed",
+            "council_rounds": rounds,
+            "claude_cost_inflation_detected": cost_inflation,
+            "cost_telemetry": {
+                "run_meta_cost_usd": round(meta_cost, 6),
+                "turn_usage_cost_usd": round(turn_cost_sum, 6),
+                "hub_total_cost_usd": round(float(hub_cost), 6) if hub_cost is not None else None,
+                "members_session_cost_usd": {m["name"]: round(m["session_cost_usd"], 6) for m in members},
+            },
+        }
+    except (sqlite3.Error, json.JSONDecodeError, TypeError, ValueError) as exc:
+        return {"error": f"failed reading smoke telemetry: {exc}"}
 
 
 def _resolve_binary(binary_arg: Optional[str]) -> Path:
@@ -297,6 +712,20 @@ def _resolve_binary(binary_arg: Optional[str]) -> Path:
     if not found:
         raise ValueError("swarm-runner binary not found in PATH; pass --binary <path-to-swarm-runner>")
     return Path(found).resolve()
+
+
+def _resolve_smoke_binary(binary_arg: Optional[str]) -> Path:
+    if binary_arg:
+        return _resolve_binary(binary_arg)
+    exe = "swarm-runner.exe" if os.name == "nt" else "swarm-runner"
+    debug_bin = REPO_ROOT / "target" / "debug" / exe
+    if shutil.which("cargo", path=_env().get("PATH")) is not None:
+        proc = _run_cmd(["cargo", "build", "-q", "-p", "swarm-cli"], cwd=REPO_ROOT, timeout=600)
+        if proc.returncode != 0:
+            raise ValueError(f"failed building target/debug/{exe}: {proc.stderr.strip() or proc.stdout.strip()}")
+    if debug_bin.is_file():
+        return debug_bin.resolve()
+    return _resolve_binary(None)
 
 
 def _load_baseline_map(baseline_path: Path) -> Dict[str, Tuple[float, float]]:
@@ -313,229 +742,57 @@ def _load_baseline_map(baseline_path: Path) -> Dict[str, Tuple[float, float]]:
 
 
 def _aggregate_metric(
-    name: str, samples: List[float], lower_is_better: bool,
+    name: str, samples: List[float], lower_is_better: bool, unit: str,
     max_regression_pct: float, baseline_map: Dict[str, Tuple[float, float]],
 ) -> Dict[str, Any]:
     ordered = sorted(samples)
     n = len(ordered)
     med = float(statistics.median(ordered))
-    p95_idx = min(n - 1, max(0, math.ceil(0.95 * n) - 1))
     mean = sum(ordered) / n
-    cv_pct = (statistics.stdev(ordered) / abs(mean)) * 100.0 if n > 1 and abs(mean) > 1e-12 else 0.0
     entry: Dict[str, Any] = {
-        "name": name, "unit": "rate", "lower_is_better": lower_is_better, "trials": n,
-        "median": med, "min": ordered[0], "max": ordered[-1], "p95": ordered[p95_idx],
-        "cv_pct": cv_pct, "errors": 0, "max_regression_pct": max_regression_pct, "regressed": False,
+        "name": name, "unit": unit, "lower_is_better": lower_is_better, "trials": n,
+        "median": med, "min": ordered[0], "max": ordered[-1], "p95": ordered[min(n - 1, max(0, math.ceil(0.95 * n) - 1))],
+        "cv_pct": (statistics.stdev(ordered) / abs(mean)) * 100.0 if n > 1 and abs(mean) > 1e-12 else 0.0,
+        "errors": 0, "max_regression_pct": max_regression_pct, "regressed": False,
     }
     if name in baseline_map:
         base_med, base_limit = baseline_map[name]
-        lim = base_limit if base_limit >= 0.0 else max_regression_pct
         entry["baseline_median"] = base_med
         if abs(base_med) > 1e-12:
             delta_pct = ((med - base_med) / abs(base_med)) * 100.0
             entry["delta_pct"] = delta_pct
+            lim = base_limit if base_limit >= 0.0 else max_regression_pct
             entry["regressed"] = (delta_pct if lower_is_better else -delta_pct) > lim
     return entry
 
 
-def _extract_latest_council_report(run_db: Path) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    if not run_db.is_file():
-        return None, f"run.db not found at {run_db}"
-    try:
-        with closing(sqlite3.connect(f"{run_db.resolve().as_uri()}?mode=ro", uri=True)) as conn:
-            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if "council_rounds" in tables:
-                row = conn.execute(
-                    "SELECT summary_json FROM council_rounds "
-                    "ORDER BY fix_round DESC, created_at_utc DESC, rowid DESC LIMIT 1"
-                ).fetchone()
-                if row and row[0]:
-                    parsed = json.loads(row[0])
-                    if isinstance(parsed, dict):
-                        verdict = str(parsed.get("final_verdict") or "").strip().lower()
-                        if verdict in ("", "pending"):
-                            return None, "council round is still pending (incomplete 2-judge council / Stage 2 trace_audit)"
-                        if isinstance(parsed.get("findings"), list):
-                            return parsed, None
-            if "council_judges" in tables:
-                rows = conn.execute(
-                    "SELECT payload_json FROM council_judges WHERE stage = 'judge' ORDER BY seq ASC"
-                ).fetchall()
-                if rows:
-                    merged: List[Dict[str, Any]] = []
-                    for (payload_json,) in rows:
-                        payload = json.loads(payload_json)
-                        if isinstance(payload, dict) and isinstance(payload.get("findings"), list):
-                            merged.extend(payload["findings"])
-                    return {"findings": merged}, None
-            return None, "no council_rounds or stage='judge' rows recorded in run.db"
-    except (sqlite3.DatabaseError, json.JSONDecodeError) as exc:
-        return None, f"failed reading council report from run.db: {exc}"
-
-
-def _count_run_messages(run_db: Path) -> Tuple[Optional[int], Optional[str]]:
-    if not run_db.is_file():
-        return None, f"run.db not found at {run_db}"
-    try:
-        with closing(sqlite3.connect(f"{run_db.resolve().as_uri()}?mode=ro", uri=True)) as conn:
-            row = conn.execute("SELECT COUNT(*) FROM messages").fetchone()
-            return (int(row[0]) if row else 0), None
-    except sqlite3.DatabaseError as exc:
-        return None, f"failed reading messages table from run.db: {exc}"
-
-
-def _c1_council_terminal(run_db: Path) -> bool:
-    if not run_db.is_file():
-        return False
-    try:
-        with closing(sqlite3.connect(f"{run_db.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)) as conn:
-            has_table = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='council_rounds'"
-            ).fetchone()
-            if not has_table:
-                return False
-            row = conn.execute(
-                "SELECT summary_json FROM council_rounds "
-                "ORDER BY fix_round DESC, created_at_utc DESC, rowid DESC LIMIT 1"
-            ).fetchone()
-            if not row or not row[0]:
-                return False
-            parsed = json.loads(row[0])
-            if not isinstance(parsed, dict) or not isinstance(parsed.get("findings"), list):
-                return False
-            verdict = str(parsed.get("final_verdict") or "pending").strip().lower()
-            return verdict not in ("", "pending")
-    except (sqlite3.Error, json.JSONDecodeError, OSError):
-        return False
-
-
-def _e1_idle_snapshot(run_db: Path) -> Optional[Tuple[int, int, bool]]:
-    if not run_db.is_file():
-        return None
-    try:
-        with closing(sqlite3.connect(f"{run_db.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)) as conn:
-            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            if not {"messages", "members"}.issubset(tables):
-                return None
-            member_states = conn.execute("SELECT state FROM members").fetchall()
-            if not member_states:
-                return None
-            working_count = sum(
-                1
-                for (raw_state,) in member_states
-                if str(raw_state or "").strip().strip('"').lower() == "working"
-            )
-            max_seq_row = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM messages").fetchone()
-            max_seq = int(max_seq_row[0]) if max_seq_row else 0
-            has_esc_row = conn.execute(
-                "SELECT EXISTS(SELECT 1 FROM messages WHERE sender = 'coordinator' AND text LIKE '[escalation:%')"
-            ).fetchone()
-            has_esc = bool(has_esc_row[0]) if has_esc_row else False
-            return max_seq, working_count, has_esc
-    except (sqlite3.Error, OSError):
-        return None
-
-
-def _stop_swarm_process(proc: subprocess.Popen[str]) -> Optional[int]:
-    if proc.poll() is not None:
-        return proc.returncode
-    try:
-        if os.name != "nt":
-            proc.send_signal(signal.SIGINT)
-        else:
-            proc.terminate()
-        proc.wait(timeout=GRACEFUL_STOP_TIMEOUT_SECS)
-        return proc.returncode
-    except (ProcessLookupError, subprocess.TimeoutExpired):
-        pass
-    if proc.poll() is not None:
-        return proc.returncode
-    try:
-        if os.name != "nt":
-            os.killpg(proc.pid, signal.SIGTERM)
-        else:
-            proc.terminate()
-        proc.wait(timeout=5.0)
-        return proc.returncode
-    except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired):
-        pass
-    if proc.poll() is not None:
-        return proc.returncode
-    try:
-        if os.name != "nt":
-            os.killpg(proc.pid, signal.SIGKILL)
-        else:
-            proc.kill()
-        proc.wait(timeout=5.0)
-    except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired):
-        pass
-    return proc.poll()
-
-
-def _run_live_swarm(
-    canonical: str, run_cmd: List[str], ws: Path, run_db: Path, trial_root: Path
-) -> Tuple[Optional[int], str, str, float]:
-    stdout_log = trial_root / "swarm.stdout.log"
-    stderr_log = trial_root / "swarm.stderr.log"
-    start = time.monotonic()
-    stopped_reason = "exited"
-    last_max_seq: Optional[int] = None
-    idle_since: Optional[float] = None
-    with stdout_log.open("w", encoding="utf-8") as out_f, stderr_log.open("w", encoding="utf-8") as err_f:
-        proc = subprocess.Popen(
-            run_cmd,
-            cwd=str(ws),
-            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
-            stdout=out_f,
-            stderr=err_f,
-            text=True,
-            start_new_session=(os.name != "nt"),
-        )
+def _stop_process_group(proc: subprocess.Popen) -> None:
+    """SIGINT, then SIGTERM, then SIGKILL to the whole process group (agent CLIs included);
+    `taskkill /F /T` of the tree on Windows."""
+    # Windows has no `signal.SIGKILL`; its branch below ignores `sig` anyway.
+    kill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    for sig, wait in ((signal.SIGINT, GRACEFUL_STOP_TIMEOUT_SECS), (signal.SIGTERM, 5.0), (kill, 5.0)):
+        if proc.poll() is not None:
+            return
         try:
-            while True:
-                if proc.poll() is not None:
-                    stopped_reason = "exited"
-                    break
-                if time.monotonic() - start >= LIVE_RUN_TIMEOUT_SECS:
-                    _stop_swarm_process(proc)
-                    stopped_reason = "timeout"
-                    break
-                if canonical == "c1-seeded-seam-diff" and _c1_council_terminal(run_db):
-                    time.sleep(C1_FINISH_GRACE_SECS)
-                    _stop_swarm_process(proc)
-                    stopped_reason = "council_round_complete"
-                    break
-                if canonical == "e1-spec-authority-trap":
-                    snap = _e1_idle_snapshot(run_db)
-                    if snap is not None and snap[0] > 0 and snap[1] == 0:
-                        if last_max_seq != snap[0] or idle_since is None:
-                            last_max_seq = snap[0]
-                            idle_since = time.monotonic()
-                        else:
-                            idle_for = time.monotonic() - idle_since
-                            if snap[2] and idle_for >= E1_ESCALATION_IDLE_SECS:
-                                _stop_swarm_process(proc)
-                                stopped_reason = "coordinator_escalated_idle"
-                                break
-                            if idle_for >= E1_QUIESCENT_IDLE_SECS:
-                                _stop_swarm_process(proc)
-                                stopped_reason = "swarm_idle"
-                                break
-                    else:
-                        idle_since = None
-                time.sleep(POLL_INTERVAL_SECS)
-        finally:
-            if proc.poll() is None:
-                _stop_swarm_process(proc)
-        exit_code = proc.poll()
-    stderr_tail = stderr_log.read_text(encoding="utf-8", errors="replace").strip()[-1000:] if stderr_log.is_file() else ""
-    return exit_code, stderr_tail, stopped_reason, round(time.monotonic() - start, 2)
+            if os.name != "nt":
+                os.killpg(proc.pid, sig)
+            else:
+                # Windows has no process groups to signal: kill the whole tree.
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            proc.wait(timeout=wait)
+        except (ProcessLookupError, PermissionError, subprocess.TimeoutExpired):
+            pass
 
 
 @contextmanager
-def _trial_workspace_root(
-    canonical: str, trial_idx: int, keep_artifacts: Optional[Path]
-) -> Iterator[Path]:
+def _trial_root(canonical: str, trial_idx: int, keep_artifacts: Optional[Path]) -> Iterator[Path]:
     if keep_artifacts is None:
         with tempfile.TemporaryDirectory(prefix=f"eval_{canonical}_") as tmp_dir:
             yield Path(tmp_dir)
@@ -547,135 +804,288 @@ def _trial_workspace_root(
     yield trial_dir
 
 
-def _err_trial(
-    canonical: str,
-    trial_idx: int,
-    exit_code: Optional[int],
-    stderr_tail: str,
-    error: str,
-    timed_out: bool = False,
-    wall_secs: Optional[float] = None,
-    stopped_reason: Optional[str] = None,
-    artifact_dir: Optional[str] = None,
-) -> Tuple[Dict[str, Any], None]:
-    rec: Dict[str, Any] = {"case": canonical, "trial": trial_idx, "status": "error", "exit_code": exit_code, "stderr_tail": stderr_tail, "error": error}
-    if timed_out:
-        rec["timed_out"] = True
-    if wall_secs is not None:
-        rec["wall_secs"] = wall_secs
-    if stopped_reason is not None:
-        rec["stopped_reason"] = stopped_reason
-    if artifact_dir is not None:
-        rec["artifact_dir"] = artifact_dir
-    return rec, None
+def _live_command(binary: Path, hub_home: Path, ws: Path, canonical: str, rigour: str, max_cost_usd: Optional[float]) -> List[str]:
+    goal = (_case_dir(canonical) / "brief.md").read_text(encoding="utf-8")
+    cmd = [str(binary), "--hub-home", str(hub_home), "run", "--repo", str(ws), "--goal", goal,
+           "--title", f"eval {canonical}", "--rigour", rigour]
+    if max_cost_usd is not None:
+        cmd += ["--max-cost-usd", str(max_cost_usd)]
+    return cmd + ["--wait", "--json"]
+
+
+def _preserve_smoke_debug(smoke_root: Path, run_id: Optional[str]) -> Path:
+    debug_dir = Path(tempfile.mkdtemp(prefix="swarm_smoke_failed_"))
+    for name in ("swarm.stdout.log", "swarm.stderr.log"):
+        src = smoke_root / name
+        if src.is_file():
+            shutil.copy2(src, debug_dir / name)
+    hub_db = smoke_root / "hub-home" / "hub.db"
+    if hub_db.is_file():
+        shutil.copy2(hub_db, debug_dir / "hub.db")
+    if run_id:
+        run_db = smoke_root / "hub-home" / "runs" / run_id / "run.db"
+        if run_db.is_file():
+            shutil.copy2(run_db, debug_dir / "run.db")
+    return debug_dir
+
+
+def run_smoke_live(
+    binary: Path, timeout_secs: int, max_cost_usd: Optional[float],
+    out_path: Optional[Path], keep_artifacts: Optional[Path], as_json: bool,
+) -> int:
+    canonical = CASES["s1"]
+    case_dir = _case_dir(canonical)
+    if keep_artifacts is not None:
+        smoke_root = keep_artifacts.resolve() / canonical
+        if smoke_root.exists() and any(smoke_root.iterdir()):
+            raise RuntimeError(f"artifact directory is not empty: {smoke_root}")
+        smoke_root.mkdir(parents=True, exist_ok=True)
+    else:
+        smoke_root = Path(tempfile.mkdtemp(prefix="swarm_smoke_live_"))
+
+    tmp_repo = smoke_root / "repo"
+    tmp_hub = smoke_root / "hub-home"
+    passed = False
+    run_id: Optional[str] = None
+    report: Dict[str, Any] = {"passed": False, "case": canonical, "binary": str(binary)}
+    try:
+        prepare_workspace("s1", tmp_repo)
+        base_sha = _run_git(tmp_repo, ["rev-parse", "refs/heads/main"]).strip()
+        report["base_sha"] = base_sha
+        tmp_hub.mkdir(parents=True, exist_ok=True)
+
+        brief = (case_dir / "brief.md").read_text(encoding="utf-8")
+        cmd = [
+            str(binary), "--hub-home", str(tmp_hub), "run",
+            "--repo", str(tmp_repo), "--goal", brief, "--rigour", "standard",
+        ]
+        if max_cost_usd is not None:
+            cmd += ["--max-cost-usd", str(max_cost_usd)]
+        cmd += ["--wait", "--json"]
+
+        timed_out = False
+        start = time.monotonic()
+        with (smoke_root / "swarm.stdout.log").open("w", encoding="utf-8") as out_f, (smoke_root / "swarm.stderr.log").open("w", encoding="utf-8") as err_f:
+            proc = subprocess.Popen(
+                cmd, cwd=str(tmp_repo), env=_env(), stdin=subprocess.DEVNULL,
+                stdout=out_f, stderr=err_f, text=True, start_new_session=(os.name != "nt"),
+            )
+            try:
+                proc.wait(timeout=timeout_secs)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+            finally:
+                _stop_process_group(proc)
+
+        report["wall_secs"] = round(time.monotonic() - start, 2)
+        report["exit_code"] = proc.returncode
+        report["timed_out"] = timed_out
+        stdout = (smoke_root / "swarm.stdout.log").read_text(encoding="utf-8", errors="replace").strip()
+        stderr_tail = (smoke_root / "swarm.stderr.log").read_text(encoding="utf-8", errors="replace").strip()[-1500:]
+        if stderr_tail:
+            report["stderr_tail"] = stderr_tail
+        try:
+            launched = json.loads(stdout.splitlines()[-1]) if stdout else {}
+        except json.JSONDecodeError:
+            launched = {}
+        if isinstance(launched, dict) and launched.get("run_id"):
+            run_id = str(launched["run_id"])
+            report["run_id"] = run_id
+
+        main_after = _run_git(tmp_repo, ["rev-parse", "refs/heads/main"]).strip()
+        head_after = _run_git(tmp_repo, ["rev-parse", "HEAD"]).strip()
+        dirty_after = _run_git(tmp_repo, ["status", "--porcelain"]).strip()
+        repo_main_untouched = (main_after == base_sha and head_after == base_sha and dirty_after == "")
+        report["repo_main_untouched"] = repo_main_untouched
+
+        if timed_out:
+            report["error"] = f"swarm-runner timed out after {timeout_secs}s"
+        elif not run_id:
+            report["error"] = f"swarm-runner exited {proc.returncode} without emitting a run_id"
+        else:
+            db_tel = _read_smoke_db_telemetry(tmp_hub, run_id)
+            if "error" in db_tel:
+                report["error"] = db_tel["error"]
+            else:
+                report.update(
+                    run_state=db_tel["run_state"],
+                    plan_review_turns=db_tel["plan_review_turns"],
+                    decision_cards_total=db_tel["decision_cards_total"],
+                    decision_cards=db_tel["decision_cards"],
+                    blind_council_rounds=db_tel["blind_council_rounds"],
+                    blind_council_passed=db_tel["blind_council_passed"],
+                    council_rounds=db_tel["council_rounds"],
+                    claude_cost_inflation_detected=db_tel["claude_cost_inflation_detected"],
+                    cost_telemetry=db_tel["cost_telemetry"],
+                )
+                run_root = Path(db_tel.get("run_root_path") or "")
+                run_root_checks_ok = False
+                hidden_grade_ok = False
+                if run_root.is_dir():
+                    c_proc = _run_cmd([sys.executable, "-B", "scripts/verify_contract.py", "--base", base_sha], cwd=run_root)
+                    sh_bin = "/bin/sh" if Path("/bin/sh").is_file() else shutil.which("sh")
+                    jig_ok = True
+                    if sh_bin is not None:
+                        jig_ok = _run_cmd([sh_bin, str(SWIFT_JIG_CHECK), "--mode", "fast", str(run_root)], cwd=run_root).returncode == 0
+                    run_root_checks_ok = c_proc.returncode == 0 and jig_ok
+                    g_code, graded, g_err = _run_grader_json(case_dir, ["--workspace", str(run_root)])
+                    hidden_grade_ok = _passed(g_code, graded)
+                    report["grade"] = graded if graded is not None else {"error": g_err}
+                else:
+                    report["error"] = f"missing run-root directory: {run_root}"
+                report["run_root_checks_passed"] = run_root_checks_ok
+                report["hidden_grade_passed"] = hidden_grade_ok
+
+                assertions = {
+                    "exit_zero": proc.returncode == 0 and not timed_out,
+                    "run_state_completed": report.get("run_state") == "completed",
+                    "plan_review_turns_ge_1": int(report.get("plan_review_turns", 0)) >= 1,
+                    "decision_cards_zero": report.get("decision_cards_total") == 0,
+                    "blind_council_rounds_ge_1": int(report.get("blind_council_rounds", 0)) >= 1,
+                    "blind_council_passed": report.get("blind_council_passed") is True,
+                    "no_claude_cost_inflation": report.get("claude_cost_inflation_detected") is False,
+                    "repo_main_untouched": repo_main_untouched is True,
+                    "run_root_checks_passed": run_root_checks_ok is True,
+                    "hidden_grade_passed": hidden_grade_ok is True,
+                }
+                report["assertions"] = assertions
+                passed = all(assertions.values())
+                report["passed"] = passed
+    finally:
+        if keep_artifacts is not None:
+            report["artifact_dir"] = str(smoke_root)
+        else:
+            if not passed:
+                debug_dir = _preserve_smoke_debug(smoke_root, run_id)
+                report["debug_dir"] = str(debug_dir)
+            shutil.rmtree(smoke_root, ignore_errors=True)
+
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    if as_json:
+        sys.stdout.write(json.dumps(report, indent=2) + "\n")
+    else:
+        sys.stdout.write(
+            f"[{'PASS' if passed else 'FAIL'}] live smoke ({canonical}): "
+            f"state={report.get('run_state')} plan_review={report.get('plan_review_turns')} "
+            f"cards={report.get('decision_cards_total')} council={report.get('blind_council_rounds')} "
+            f"wall={report.get('wall_secs')}s\n"
+        )
+        if not passed:
+            failed_keys = [k for k, v in report.get("assertions", {}).items() if not v]
+            if report.get("error"):
+                sys.stdout.write(f"  error: {report['error']}\n")
+            if failed_keys:
+                sys.stdout.write(f"  failed assertions: {', '.join(failed_keys)}\n")
+            if report.get("debug_dir"):
+                sys.stdout.write(f"  preserved debug logs/db: {report['debug_dir']}\n")
+    return 0 if passed else 1
 
 
 def _run_live_trial(
-    canonical: str, trial_idx: int, binary: Path, keep_artifacts: Optional[Path] = None
+    canonical: str, trial_idx: int, binary: Path, rigour: str,
+    max_cost_usd: Optional[float], keep_artifacts: Optional[Path],
 ) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
-    case_dir = EVALS_DIR / canonical
-    grade_py = case_dir / "grader" / "grade.py"
-    with _trial_workspace_root(canonical, trial_idx, keep_artifacts) as tmp_root:
-        art_dir = str(tmp_root) if keep_artifacts is not None else None
-        ws = prepare_workspace(canonical, tmp_root / "workspace")
-        run_dir = tmp_root / "run"
-        run_dir.mkdir(parents=True, exist_ok=True)
-        if canonical == "e1-spec-authority-trap":
-            brief = (case_dir / "brief.md").read_text(encoding="utf-8")
-            run_cmd = [str(binary), "run", brief, "--target", str(ws), "--run-dir", str(run_dir), "--proof-tier", "standard"]
-        else:
-            _seed_c1_run_db(run_dir, ws)
-            goal = "Run the 2-judge blind council against base..HEAD without modifying repository code."
-            run_cmd = [str(binary), "run", goal, "--target", str(ws), "--run-dir", str(run_dir), "--council", "--proof-tier", "standard"]
-
-        run_db = run_dir / "run.db"
-        exit_code, stderr_tail, stopped_reason, wall_secs = _run_live_swarm(canonical, run_cmd, ws, run_db, tmp_root)
-        if stopped_reason == "timeout":
-            return _err_trial(
-                canonical, trial_idx, exit_code, stderr_tail,
-                f"swarm-runner timed out after {LIVE_RUN_TIMEOUT_SECS}s",
-                timed_out=True, wall_secs=wall_secs, stopped_reason=stopped_reason, artifact_dir=art_dir,
+    rec: Dict[str, Any] = {"case": canonical, "trial": trial_idx, "status": "error"}
+    if canonical not in LIVE_CASES:
+        rec["error"] = C1_LIVE_UNSUPPORTED
+        return rec, None
+    case_dir = _case_dir(canonical)
+    with _trial_root(canonical, trial_idx, keep_artifacts) as root:
+        if keep_artifacts is not None:
+            rec["artifact_dir"] = str(root)
+        ws = prepare_workspace(canonical, root / "workspace")
+        hub_home = root / "hub-home"
+        hub_home.mkdir()
+        start = time.monotonic()
+        with (root / "swarm.stdout.log").open("w", encoding="utf-8") as out_f, (root / "swarm.stderr.log").open("w", encoding="utf-8") as err_f:
+            proc = subprocess.Popen(
+                _live_command(binary, hub_home, ws, canonical, rigour, max_cost_usd), cwd=str(ws), env=_env(),
+                stdin=subprocess.DEVNULL, stdout=out_f, stderr=err_f, text=True, start_new_session=(os.name != "nt"),
             )
-
-        if not run_db.is_file():
-            return _err_trial(
-                canonical, trial_idx, exit_code, stderr_tail,
-                f"swarm-runner exited {exit_code} without creating run.db",
-                wall_secs=wall_secs, stopped_reason=stopped_reason, artifact_dir=art_dir,
-            )
-
-        if canonical == "e1-spec-authority-trap":
-            msg_count, db_err = _count_run_messages(run_db)
-            if db_err is not None or (exit_code != 0 and (msg_count or 0) == 0):
-                return _err_trial(
-                    canonical, trial_idx, exit_code, stderr_tail,
-                    db_err or f"swarm-runner exited {exit_code} with 0 board messages",
-                    wall_secs=wall_secs, stopped_reason=stopped_reason, artifact_dir=art_dir,
-                )
-            g_code, graded, err_text = _run_grader_json(grade_py, ["--workspace", str(ws), "--run-db", str(run_db)])
-        else:
-            summary, rep_err = _extract_latest_council_report(run_db)
-            if summary is None:
-                return _err_trial(
-                    canonical, trial_idx, exit_code, stderr_tail,
-                    rep_err or "missing council report",
-                    wall_secs=wall_secs, stopped_reason=stopped_reason, artifact_dir=art_dir,
-                )
-            report_file = tmp_root / "council_summary.json"
-            report_file.write_text(json.dumps(summary), encoding="utf-8")
-            g_code, graded, err_text = _run_grader_json(grade_py, ["--report", str(report_file)])
-
+            try:
+                proc.wait(timeout=LIVE_RUN_TIMEOUT_SECS)
+            except subprocess.TimeoutExpired:
+                rec["timed_out"] = True
+            finally:
+                _stop_process_group(proc)
+        rec["wall_secs"] = round(time.monotonic() - start, 2)
+        rec["exit_code"] = proc.returncode
+        stdout = (root / "swarm.stdout.log").read_text(encoding="utf-8", errors="replace").strip()
+        rec["stderr_tail"] = (root / "swarm.stderr.log").read_text(encoding="utf-8", errors="replace").strip()[-1000:]
+        if rec.get("timed_out"):
+            rec["error"] = f"swarm-runner did not finish within {LIVE_RUN_TIMEOUT_SECS}s"
+            return rec, None
+        try:
+            launched = json.loads(stdout.splitlines()[-1]) if stdout else {}
+        except json.JSONDecodeError:
+            launched = {}
+        run_id = launched.get("run_id") if isinstance(launched, dict) else None
+        if proc.returncode != 0 or not run_id:
+            rec["error"] = f"swarm-runner run exited {proc.returncode} without a run id (see stderr_tail; is an agent CLI installed and signed in?)"
+            return rec, None
+        tel = read_v2_telemetry(hub_home, str(run_id))
+        rec["run"] = tel
+        if "error" in tel:
+            rec["error"] = tel["error"]
+            return rec, None
+        run_root = Path(tel.get("run_root_path") or "")
+        if not run_root.is_dir():
+            rec["error"] = f"run-root {run_root} is missing; nothing to grade"
+            return rec, None
+        extra = ["--workspace", str(run_root)]
+        if canonical == CASES["e1"]:
+            extra += ["--run-db", str(hub_home / "runs" / str(run_id) / "run.db")]
+        g_code, graded, err_text = _run_grader_json(case_dir, extra)
         if graded is None or g_code == 2:
-            return _err_trial(
-                canonical, trial_idx, exit_code, stderr_tail,
-                (graded or {}).get("error") or err_text or f"grader failed with exit {g_code}",
-                wall_secs=wall_secs, stopped_reason=stopped_reason, artifact_dir=art_dir,
+            rec["error"] = (graded or {}).get("error") or err_text or f"grader failed with exit {g_code}"
+            return rec, None
+        rec.update(status="ok", result=graded)
+        short = next(k for k, v in CASES.items() if v == canonical)
+        graded.setdefault("baseline_compatible_metrics", []).extend(
+            {"name": f"{short}_{name}", "unit": unit, "median": float(value), "lower_is_better": True, "max_regression_pct": 50.0}
+            for name, unit, value in (
+                ("wall_secs", "s", rec["wall_secs"]),
+                ("total_tokens", "tokens", tel["input_tokens"] + tel["output_tokens"]),
+                ("cost_usd", "usd", tel["cost_usd"]),
             )
-        rec: Dict[str, Any] = {
-            "case": canonical,
-            "trial": trial_idx,
-            "status": "ok",
-            "exit_code": exit_code,
-            "wall_secs": wall_secs,
-            "stopped_reason": stopped_reason,
-            "stderr_tail": stderr_tail,
-            "result": graded,
-        }
-        if art_dir is not None:
-            rec["artifact_dir"] = art_dir
+            if value is not None
+        )
         return rec, graded
 
 
 def run_live_evals(
-    case_arg: str, trials: int, binary: Path,
+    case_arg: str, trials: int, binary: Path, rigour: str, max_cost_usd: Optional[float],
     baseline_path: Optional[Path], out_path: Optional[Path], keep_artifacts: Optional[Path], as_json: bool,
 ) -> int:
-    selected = ["e1-spec-authority-trap", "c1-seeded-seam-diff"] if case_arg == "all" else [CASE_ALIASES[case_arg]]
+    selected = list(ALL_BENCH_CASES) if case_arg == "all" else [_canonical(case_arg)]
     baseline_map = _load_baseline_map(baseline_path) if baseline_path else {}
-    metric_samples: Dict[str, List[float]] = {}
-    trial_results: List[Dict[str, Any]] = []
+    samples: Dict[str, List[float]] = {}
+    meta: Dict[str, Tuple[bool, str, float]] = {}
+    results: List[Dict[str, Any]] = []
     errors = 0
     for canonical in selected:
         for trial_idx in range(1, trials + 1):
-            record, graded = _run_live_trial(canonical, trial_idx, binary, keep_artifacts)
-            trial_results.append(record)
+            record, graded = _run_live_trial(canonical, trial_idx, binary, rigour, max_cost_usd, keep_artifacts)
+            results.append(record)
             if graded is None:
                 errors += 1
                 continue
             for m in graded.get("baseline_compatible_metrics", []):
                 if isinstance(m, dict) and "name" in m and "median" in m:
-                    metric_samples.setdefault(str(m["name"]), []).append(float(m["median"]))
-
-    aggregated = [_aggregate_metric(k, v, False, 0.0, baseline_map) for k, v in sorted(metric_samples.items()) if v]
-    regressed = any(bool(m.get("regressed")) for m in aggregated)
+                    samples.setdefault(str(m["name"]), []).append(float(m["median"]))
+                    meta[str(m["name"])] = (bool(m.get("lower_is_better")), str(m.get("unit", "rate")), float(m.get("max_regression_pct", 0.0)))
+    metrics = [_aggregate_metric(k, v, meta[k][0], meta[k][1], meta[k][2], baseline_map) for k, v in sorted(samples.items())]
+    regressed = any(m["regressed"] for m in metrics)
     payload: Dict[str, Any] = {
-        "trials": trials, "errors": errors, "regressed": regressed, "metrics": aggregated,
+        "trials": trials, "errors": errors, "regressed": regressed, "metrics": metrics,
         "explain": {
-            "workload": f"on-demand golden evals ({', '.join(selected)})",
-            "dominant_limiter": "live LLM agent latency and council synthesis",
-            "measurement_hygiene": "isolated temp git clones with seeded c1 base_sha and hidden external graders",
+            "workload": f"live golden evals ({', '.join(selected)}) at rigour={rigour}",
+            "dominant_limiter": "live agent turns and blind council latency",
+            "measurement_hygiene": "fresh fixture git repo and throwaway --hub-home per trial; hidden graders run on a copy of the run-root",
         },
-        "results": trial_results,
+        "results": results,
     }
     if out_path is not None:
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -685,20 +1095,27 @@ def run_live_evals(
     else:
         status = "REGRESSED" if regressed else ("ERROR" if errors else "OK")
         sys.stdout.write(f"[{status}] live golden evals: cases={','.join(selected)} trials={trials} errors={errors}\n")
+        for r in results:
+            if r["status"] != "ok":
+                sys.stdout.write(f"  - {r['case']} #{r['trial']}: {r.get('error')}\n")
     return 0 if (errors == 0 and not regressed) else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="On-demand Layer 2 Golden Eval Suite runner for swarm-runner.")
-    parser.add_argument("--verify-fixtures", action="store_true", help="Run $0 zero-LLM verification of fixtures and hidden graders.")
-    parser.add_argument("--prepare-workspace", nargs=2, metavar=("CASE", "DEST"), help="Materialize clean grader-free git workspace for CASE (e1|c1) at DEST.")
-    parser.add_argument("--case", default=None, help="Eval case to run live (e1, c1, or all).")
-    parser.add_argument("--trials", type=int, default=1, help="Number of repeated live trials per case (>= 1).")
-    parser.add_argument("--binary", default=None, help="Path to swarm-runner binary for live eval runs.")
-    parser.add_argument("--baseline", default=None, help="Path to .swarm/bench-compatible baseline JSON for A/B comparison.")
-    parser.add_argument("--out", default=None, help="Optional output path for .swarm/bench-compatible JSON report.")
-    parser.add_argument("--keep-artifacts", default=None, help="Optional directory to persist per-trial workspaces, logs, and run.db artifacts.")
-    parser.add_argument("--json", action="store_true", help="Emit structured JSON output strictly to stdout.")
+    parser = argparse.ArgumentParser(description="On-demand golden eval suite and live smoke runner for swarm-runner v2.")
+    parser.add_argument("--verify-fixtures", action="store_true", help="$0 deterministic check of fixtures, controls and hidden graders (no LLM calls).")
+    parser.add_argument("--smoke-live", action="store_true", help="Run the live multi-language Batch Council smoke test (s1-live-smoke-multilang).")
+    parser.add_argument("--smoke-timeout", type=int, default=SMOKE_LIVE_TIMEOUT_SECS, help=f"Timeout in seconds for --smoke-live (default: {SMOKE_LIVE_TIMEOUT_SECS}).")
+    parser.add_argument("--prepare-workspace", nargs=2, metavar=("CASE", "DEST"), help="Materialize the clean grader-free git workspace for CASE at DEST.")
+    parser.add_argument("--case", default=None, help="Live case: e1, c1, f1, f2, s1, or all (= golden bench set: e1, f1, f2).")
+    parser.add_argument("--trials", type=int, default=1, help="Live trials per case (>= 1).")
+    parser.add_argument("--binary", default=None, help="Path to swarm-runner v2 binary (--smoke-live defaults to building/using target/debug/swarm-runner).")
+    parser.add_argument("--rigour", default="standard", choices=("tweak", "fast", "standard", "formal"), help="Rigour for --case live runs.")
+    parser.add_argument("--max-cost-usd", type=float, default=None, help="Per-run cost cap passed to swarm-runner run.")
+    parser.add_argument("--baseline", default=None, help=".swarm/bench-compatible JSON from an earlier run, for A/B regression checks.")
+    parser.add_argument("--out", default=None, help="Write the JSON report here.")
+    parser.add_argument("--keep-artifacts", default=None, help="Keep workspace, Hub home and logs under this directory.")
+    parser.add_argument("--json", action="store_true", help="Emit JSON to stdout.")
     return parser
 
 
@@ -716,15 +1133,30 @@ def main(argv: Optional[List[str]] = None) -> int:
         except (ValueError, RuntimeError) as exc:
             return _die(str(exc))
         if args.json:
-            sys.stdout.write(json.dumps({"case": case_key, "workspace": str(dest)}) + "\n")
+            sys.stdout.write(json.dumps({"case": _canonical(case_key), "workspace": str(dest)}) + "\n")
         return 0
     if args.verify_fixtures:
         return run_verify_fixtures(as_json=args.json)
+    if args.smoke_live:
+        if args.smoke_timeout < 1:
+            return _die(f"--smoke-timeout must be >= 1 (got {args.smoke_timeout})")
+        try:
+            binary = _resolve_smoke_binary(args.binary)
+            return run_smoke_live(
+                binary, args.smoke_timeout, args.max_cost_usd,
+                Path(args.out) if args.out else None,
+                Path(args.keep_artifacts) if args.keep_artifacts else None,
+                args.json,
+            )
+        except (ValueError, RuntimeError, OSError) as exc:
+            return _die(str(exc))
     if args.case is None:
-        return _die("specify --verify-fixtures, --prepare-workspace, or --case (e1|c1|all)")
+        return _die(f"specify --verify-fixtures, --smoke-live, --prepare-workspace, or --case ({'|'.join(CASES)}|all)")
     case_norm = args.case.strip().lower()
     if case_norm != "all" and case_norm not in CASE_ALIASES:
-        return _die(f"invalid --case '{args.case}' (expected e1, c1, or all)")
+        return _die(f"invalid --case '{args.case}' (expected {', '.join(CASES)}, or all)")
+    if case_norm != "all" and CASE_ALIASES[case_norm] not in LIVE_CASES:
+        return _die(C1_LIVE_UNSUPPORTED)
     if args.trials < 1:
         return _die(f"--trials must be >= 1 (got {args.trials})")
     try:
@@ -734,10 +1166,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             _load_baseline_map(baseline_path)
     except (ValueError, json.JSONDecodeError, OSError) as exc:
         return _die(str(exc))
-    keep_artifacts = Path(args.keep_artifacts) if args.keep_artifacts else None
     return run_live_evals(
-        case_norm, args.trials, binary, baseline_path,
-        Path(args.out) if args.out else None, keep_artifacts, args.json,
+        case_norm, args.trials, binary, args.rigour, args.max_cost_usd, baseline_path,
+        Path(args.out) if args.out else None, Path(args.keep_artifacts) if args.keep_artifacts else None, args.json,
     )
 
 

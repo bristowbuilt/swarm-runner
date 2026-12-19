@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use swarm_runner::core::desktop::{DesktopLaunchMode, classify_desktop_launch};
+use swarm_app::desktop_support::{DesktopLaunchMode, classify_desktop_launch};
 
 fn classify_os_args<I>(args: I) -> DesktopLaunchMode
 where
@@ -122,9 +122,31 @@ fn restart_with_login_shell_path() {
     eprintln!("swarm-runner-desktop: could not restart with the login shell PATH: {err}");
 }
 
+/// Runs `swarm-runner <args>` (the same CLI as the `swarm-runner` binary) without a window.
+fn run_headless_cli() -> ExitCode {
+    // Logs go to stderr: `hub-mcp` and `mcp-bridge` own stdout.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_writer(std::io::stderr)
+        .try_init();
+    let result = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime.block_on(swarm_cli::run_cli(std::env::args_os())),
+        Err(err) => Err(format!("cannot start the async runtime: {err}")),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("swarm-runner: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     match classify_os_args(std::env::args_os().skip(1)) {
-        DesktopLaunchMode::HeadlessCli => swarm_runner::cli::run_cli_from_env(),
+        DesktopLaunchMode::HeadlessCli => run_headless_cli(),
         DesktopLaunchMode::Gui => {
             #[cfg(unix)]
             restart_with_login_shell_path();
@@ -143,7 +165,7 @@ fn main() -> ExitCode {
 mod tests {
     use std::ffi::OsString;
 
-    use swarm_runner::core::desktop::DesktopLaunchMode;
+    use swarm_app::desktop_support::DesktopLaunchMode;
 
     use super::classify_os_args;
 
@@ -304,6 +326,35 @@ mod tests {
             classify_os_args(os_args(&["-AppleLanguages", "(en)"])),
             DesktopLaunchMode::Gui
         );
+        // v1's `ui` command is gone; it opens the app rather than failing as a CLI.
+        assert_eq!(
+            classify_os_args(os_args(&["ui", "--port", "7742"])),
+            DesktopLaunchMode::Gui
+        );
+    }
+
+    #[tokio::test]
+    async fn the_headless_cli_is_the_v2_swarm_runner_cli() -> Result<(), String> {
+        let run = |args: &[&str]| {
+            let argv: Vec<OsString> = std::iter::once("swarm-runner")
+                .chain(args.iter().copied())
+                .map(OsString::from)
+                .collect();
+            swarm_cli::run_cli_output(argv)
+        };
+        let version = run(&["--version"]).await?.unwrap_or_default();
+        assert!(version.contains("2.0.0-alpha.1"), "{version}");
+        let help = run(&["--help"]).await?.unwrap_or_default();
+        for command in ["hub", "mcp-bridge", "doctor", "service", "check"] {
+            assert!(help.contains(command), "{command} missing from:\n{help}");
+        }
+        let check = run(&["check", "--help"]).await?.unwrap_or_default();
+        assert!(check.contains("Usage"), "{check}");
+        let service = run(&["service", "install", "--help"])
+            .await?
+            .unwrap_or_default();
+        assert!(service.contains("Usage"), "{service}");
+        Ok(())
     }
 
     #[test]
@@ -314,22 +365,16 @@ mod tests {
             &["--help"][..],
             &["-h"][..],
             &["check", "--help"][..],
-            &["ui", "--port", "7742", "--hub-home", "/tmp/hub"][..],
-            &[
-                "ui",
-                "--port",
-                "7742",
-                "--hub-home",
-                r"C:\Users\dev\.swarm-runner",
-            ][..],
-            &[
-                "mcp-stdio",
-                "--url",
-                "http://127.0.0.1:7742/mcp",
-                "--token",
-                "tok_123",
-            ][..],
+            &["hub"][..],
+            &["hub", "--port", "7742"][..],
+            &["--hub-home", "/tmp/hub", "hub"][..],
+            &["--hub-home", r"C:\Users\dev\.swarm-runner", "doctor"][..],
+            &["--json", "--hub-url=http://127.0.0.1:7742", "status"][..],
+            &["mcp-bridge"][..],
+            &["hub-mcp"][..],
+            &["doctor"][..],
             &["service", "install"][..],
+            &["service", "status"][..],
         ] {
             assert_eq!(
                 classify_os_args(os_args(args)),

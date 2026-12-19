@@ -1,0 +1,286 @@
+//! Shared helpers for engine integration drills (cards, quota faults, jigs, review batches,
+//! and restart fixtures).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use swarm_core::controls::Actor;
+use swarm_core::gates::{DecisionCard, DecisionKind};
+use swarm_core::ids::RunId;
+use swarm_core::ports::{TurnOutcome, TurnRequest, TurnStatus};
+use swarm_core::scheduler::RunState;
+use swarm_core::types::{RoleId, UsageMetrics, VerifierLens};
+use swarm_drivers::{DriverError, DriverExecutor, MockDriverExecutor};
+use swarm_engine::{DecisionResolution, EngineManager};
+use tokio::sync::{Notify, watch};
+
+use crate::common::{Harness, Res, commit_all, git, write};
+
+pub(crate) const QUOTA: &str = "Individual quota reached. Resets in 6h.";
+
+pub(crate) struct ReleaseOnDrop {
+    flag: Arc<AtomicBool>,
+    release_value: bool,
+}
+
+impl ReleaseOnDrop {
+    pub(crate) fn set_true(flag: Arc<AtomicBool>) -> Self {
+        Self {
+            flag,
+            release_value: true,
+        }
+    }
+
+    pub(crate) fn set_false(flag: Arc<AtomicBool>) -> Self {
+        Self {
+            flag,
+            release_value: false,
+        }
+    }
+}
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.flag.store(self.release_value, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn io_err(e: impl std::fmt::Display) -> DriverError {
+    DriverError::Protocol(format!("test fs: {e}"))
+}
+
+pub(crate) fn ok_json(session: &str, val: &serde_json::Value) -> TurnOutcome {
+    MockDriverExecutor::completed(session, &val.to_string(), UsageMetrics::default())
+}
+
+pub(crate) fn quota(req: &TurnRequest) -> TurnOutcome {
+    TurnOutcome {
+        session_id: Some(format!("sess-{}", req.member)),
+        final_text: QUOTA.to_owned(),
+        status: TurnStatus::QuotaExhausted,
+        usage: UsageMetrics::default(),
+        error: Some(QUOTA.to_owned()),
+    }
+}
+
+pub(crate) fn quota_msg(msg: &str) -> TurnOutcome {
+    TurnOutcome {
+        session_id: None,
+        final_text: String::new(),
+        status: TurnStatus::QuotaExhausted,
+        usage: UsageMetrics::default(),
+        error: Some(msg.to_owned()),
+    }
+}
+
+pub(crate) fn jig(h: &Harness, dir: &Path, body: &str) -> Res<()> {
+    let full = format!(
+        "#!/bin/sh\nDRILL='{}'\n{body}",
+        dir.to_string_lossy().replace('\\', "/")
+    );
+    write(&h.repo, ".swarm/jigs/sh/check", &full)?;
+    commit_all(&h.repo, "drill jig")
+}
+
+pub(crate) async fn wait_env_card(h: &Harness, run: &RunId) -> Res<DecisionCard> {
+    let snap = h
+        .wait_until(run, |s| {
+            s.state == RunState::Completed
+                || s.pending_card()
+                    .is_some_and(|c| c.kind == DecisionKind::EnvironmentFault)
+        })
+        .await?;
+    assert_eq!(snap.state, RunState::Paused);
+    Ok(snap.pending_card().ok_or("no env card")?.clone())
+}
+
+pub(crate) async fn approve_card(
+    engine: &EngineManager,
+    run: &RunId,
+    card: &DecisionCard,
+    choice: Option<&str>,
+) -> Res<()> {
+    engine
+        .resolve_decision(
+            run,
+            &card.id,
+            DecisionResolution {
+                approved: true,
+                choice: choice.map(ToOwned::to_owned),
+                ..DecisionResolution::default()
+            },
+            Actor::Owner,
+        )
+        .await?;
+    Ok(())
+}
+
+pub(crate) async fn wait_rerun_ok(engine: &EngineManager, run: &RunId, step: &str) -> Res<()> {
+    for _ in 0..50 {
+        match engine.rerun_step(run, step, Actor::Owner).await {
+            Ok(()) => return Ok(()),
+            Err(e) if e.to_string().contains("in flight") => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(format!("rerun_step({step}) remained blocked as in flight").into())
+}
+
+pub(crate) fn batch_diff_files(prompt: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in prompt.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git a/")
+            && let Some((path, _)) = rest.split_once(" b/")
+            && !out.iter().any(|p| p == path)
+        {
+            out.push(path.to_owned());
+        }
+    }
+    out
+}
+
+pub(crate) fn clean_judge_reply(req: &TurnRequest) -> TurnOutcome {
+    ok_json(
+        "sess-j2",
+        &serde_json::json!({
+            "findings": [],
+            "reviewed_files": batch_diff_files(&req.prompt),
+        }),
+    )
+}
+
+pub(crate) fn two_file_plan(id: &str) -> TurnOutcome {
+    ok_json(
+        "sess-plan",
+        &serde_json::json!({
+            "tickets": [{
+                "id": id,
+                "title": "Two files",
+                "goal": "write files",
+                "owned_paths": ["src/**"],
+            }]
+        }),
+    )
+}
+
+pub(crate) fn write_files_builder(
+    req: &TurnRequest,
+    files: &[(&str, &str)],
+) -> Result<TurnOutcome, DriverError> {
+    let ws = Path::new(&req.workspace_path);
+    for (rel, body) in files {
+        write(ws, rel, body).map_err(io_err)?;
+    }
+    Ok(MockDriverExecutor::completed(
+        "sess-build",
+        r#"{"summary":"wrote files"}"#,
+        UsageMetrics::default(),
+    ))
+}
+
+pub(crate) fn plan_or_build_large_files(
+    req: &TurnRequest,
+    ticket_id: &str,
+    count: usize,
+) -> Option<Result<TurnOutcome, DriverError>> {
+    match req.role {
+        RoleId::Coordinator => Some(Ok(two_file_plan(ticket_id))),
+        RoleId::Builder if !req.member.as_str().starts_with("fix-") => {
+            let ws = Path::new(&req.workspace_path);
+            for idx in 1..=count {
+                let body = format!(
+                    "{}// PART-{idx}\n",
+                    format!("// pad-{idx}-padding\n").repeat(6500)
+                );
+                if let Err(e) = write(ws, &format!("src/part{idx}.rs"), &body) {
+                    return Some(Err(io_err(e)));
+                }
+            }
+            Some(Ok(MockDriverExecutor::completed(
+                "sess-build",
+                r#"{"summary":"wrote large files"}"#,
+                UsageMetrics::default(),
+            )))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn init_fixture(
+    base: &Path,
+    swarm_toml: Option<&str>,
+) -> Res<(PathBuf, PathBuf, PathBuf)> {
+    let repo = base.join("repo");
+    std::fs::create_dir_all(&repo)?;
+    git(&repo, &["init", "-q", "-b", "main"])?;
+    for (k, v) in [
+        ("user.name", "Owner"),
+        ("user.email", "owner@example.com"),
+        ("commit.gpgsign", "false"),
+        ("core.autocrlf", "false"),
+    ] {
+        git(&repo, &["config", k, v])?;
+    }
+    write(
+        &repo,
+        ".swarm.toml",
+        swarm_toml.unwrap_or("[project]\njigs = [\"sh\"]\n"),
+    )?;
+    write(&repo, ".swarm/jigs/sh/check", "#!/bin/sh\nexit 0\n")?;
+    write(&repo, "src/base.txt", "base\n")?;
+    commit_all(&repo, "initial")?;
+    let home = base.join("home");
+    std::fs::create_dir_all(&home)?;
+    let cfg = home.join("owner-config.toml");
+    write(
+        &home,
+        "owner-config.toml",
+        "[sandbox]\nmode = \"off\"\n\n\
+         [models.default]\ndriver = \"claude_cli\"\nprovider = \"anthropic\"\nmodel = \"claude-sonnet\"\n\n\
+         [models.roles.verifier]\ndriver = \"claude_cli\"\nprovider = \"antigravity\"\nmodel = \"gemini-pro\"\n",
+    )?;
+    Ok((repo, home, cfg))
+}
+
+/// Custom driver that parks a selected verifier/judge call until Hub shutdown.
+pub(crate) struct ParkingDriver {
+    pub inner: Arc<MockDriverExecutor>,
+    pub park_lens: VerifierLens,
+    pub park_on_call: usize,
+    pub seen: AtomicUsize,
+    pub parked: Arc<Notify>,
+    pub was_parked: AtomicBool,
+}
+
+impl DriverExecutor for ParkingDriver {
+    fn execute_turn<'a>(
+        &'a self,
+        request: &'a TurnRequest,
+        timeout: Duration,
+        mut cancel: watch::Receiver<bool>,
+    ) -> swarm_drivers::BoxFuture<'a, Result<TurnOutcome, DriverError>> {
+        Box::pin(async move {
+            if request.lens == Some(self.park_lens)
+                && (self.park_lens != VerifierLens::BlindJudge
+                    || request.member.as_str() == "judge-1-1")
+                && self.seen.fetch_add(1, Ordering::SeqCst) == self.park_on_call
+            {
+                self.was_parked.store(true, Ordering::SeqCst);
+                self.parked.notify_waiters();
+                let _ = cancel.wait_for(|c| *c).await;
+                return Ok(TurnOutcome {
+                    session_id: None,
+                    final_text: String::new(),
+                    status: TurnStatus::Cancelled,
+                    usage: UsageMetrics::default(),
+                    error: Some("cancelled on shutdown".to_owned()),
+                });
+            }
+            self.inner.execute_turn(request, timeout, cancel).await
+        })
+    }
+}

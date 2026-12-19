@@ -1,0 +1,6 @@
+"$schema" = "../gen/schemas/acl-manifests.json"
+
+[[permission]]
+identifier = "allow-pick-repo-folder"
+description = "Lets the Hub web UI open the native folder picker (`pick_repo_folder`)."
+commands.allow = ["pick_repo_folder"]

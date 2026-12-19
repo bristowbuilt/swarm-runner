@@ -1,0 +1,17 @@
+//! Single integration-test target for `swarm-core`; modules live alongside this file.
+
+mod baseline;
+mod budget_authority;
+mod config_v2;
+mod controls;
+mod council_flows;
+mod council_integrity;
+mod decisions;
+mod final_verification;
+mod gates;
+mod paths_config;
+mod pause_rules;
+mod respec;
+mod scheduler_flows;
+mod support;
+mod ticket_lifecycle;

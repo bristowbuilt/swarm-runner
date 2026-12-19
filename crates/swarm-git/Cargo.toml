@@ -1,0 +1,23 @@
+[package]
+name = "swarm-git"
+description = "Isolated run-root worktrees, per-run merge train, blind exports, tree-OID hashing and landing for swarm-runner v2."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+swarm-core = { path = "../swarm-core" }
+swarm-sandbox = { path = "../swarm-sandbox" }
+tokio = { version = "1.44", features = ["process", "io-util", "sync", "fs", "time", "rt", "macros", "rt-multi-thread"] }
+serde.workspace = true
+thiserror.workspace = true
+tracing = "0.1"
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3.19"
+
+[lints]
+workspace = true

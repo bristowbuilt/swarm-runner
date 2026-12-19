@@ -1,0 +1,492 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+
+use crate::controls::{DroppedJudge, ReducedCouncilRecord};
+use crate::error::CoreError;
+use crate::ids::{CommitSha, MemberName, TreeOid};
+use crate::types::ModelFamily;
+
+pub use crate::council_coverage::ReviewCoverage;
+
+/// Severity of a finding raised by a blind council judge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum FindingSeverity {
+    P0,
+    P1,
+    P2,
+}
+
+impl FindingSeverity {
+    pub const fn is_blocking(self) -> bool {
+        matches!(self, Self::P0 | Self::P1)
+    }
+}
+
+/// Stage-2 forensic trace audit disposition for a blind judge finding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditVerdict {
+    Confirmed,
+    FalsePositive,
+    OutOfScope,
+}
+
+/// Input finding submitted by a blind judge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JudgeFindingInput {
+    pub severity: FindingSeverity,
+    pub file_path: String,
+    pub summary: String,
+}
+
+/// A single defect or observation recorded during a blind council round.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CouncilFinding {
+    pub id: u64,
+    pub judge_member: MemberName,
+    pub judge_family: ModelFamily,
+    pub severity: FindingSeverity,
+    pub file_path: String,
+    pub summary: String,
+    pub auditor: Option<MemberName>,
+    pub audit_verdict: Option<AuditVerdict>,
+    pub audit_note: Option<String>,
+}
+
+/// Judge topology derived from currently healthy provider model families.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CouncilPlan {
+    ThreeJudgeCrossFamily(ModelFamily, ModelFamily, ModelFamily),
+    TwoJudgeCrossFamily(ModelFamily, ModelFamily),
+    SingleFamilyBlind(ModelFamily),
+}
+
+impl CouncilPlan {
+    /// Builds a 3-judge cross-family plan when `>= 3` distinct families are healthy,
+    /// a 2-judge cross-family plan when `2` are healthy, or degrades cleanly to a single
+    /// fresh blinded judge when only `1` family is healthy.
+    pub fn from_healthy_families(families: &[ModelFamily]) -> Result<Self, CoreError> {
+        let mut unique = Vec::new();
+        for family in families {
+            if !unique.contains(family) {
+                unique.push(family.clone());
+            }
+        }
+        match unique.as_slice() {
+            [] => Err(CoreError::InvalidConfig(
+                "cannot plan blind council with zero healthy model families".to_owned(),
+            )),
+            [only] => Ok(Self::SingleFamilyBlind(only.clone())),
+            [first, second] => Ok(Self::TwoJudgeCrossFamily(first.clone(), second.clone())),
+            [first, second, third, ..] => Ok(Self::ThreeJudgeCrossFamily(
+                first.clone(),
+                second.clone(),
+                third.clone(),
+            )),
+        }
+    }
+
+    pub const fn is_degraded_single_family(&self) -> bool {
+        matches!(self, Self::SingleFamilyBlind(_))
+    }
+
+    pub const fn judge_count(&self) -> usize {
+        match self {
+            Self::ThreeJudgeCrossFamily(_, _, _) => 3,
+            Self::TwoJudgeCrossFamily(_, _) => 2,
+            Self::SingleFamilyBlind(_) => 1,
+        }
+    }
+
+    pub fn families(&self) -> Vec<ModelFamily> {
+        match self {
+            Self::ThreeJudgeCrossFamily(a, b, c) => vec![a.clone(), b.clone(), c.clone()],
+            Self::TwoJudgeCrossFamily(a, b) => vec![a.clone(), b.clone()],
+            Self::SingleFamilyBlind(a) => vec![a.clone()],
+        }
+    }
+}
+
+/// Lifecycle state of one blind council round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CouncilStatus {
+    Judging,
+    Auditing,
+    Fixing,
+    Passed,
+    Escalated,
+}
+
+/// Deterministic evaluation outcome for a `CouncilRound`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CouncilOutcome {
+    WaitingForJudges,
+    NeedsTraceAudit,
+    TriggerFixRound {
+        confirmed_finding_ids: Vec<u64>,
+    },
+    Passed {
+        degraded_single_family: bool,
+        #[serde(default)]
+        reduced_council: bool,
+    },
+    EscalateToOwner {
+        surviving_finding_ids: Vec<u64>,
+    },
+    IncompleteCoverage {
+        unreviewed_by_judge: BTreeMap<MemberName, Vec<String>>,
+    },
+}
+
+/// State machine for one blind council evaluation + Stage-2 trace audit round.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CouncilRound {
+    pub id: String,
+    pub head_sha: CommitSha,
+    pub code_tree_oid: TreeOid,
+    pub fix_round: u32,
+    pub max_fix_rounds: u32,
+    pub expected_judges: Vec<(MemberName, ModelFamily)>,
+    pub submitted_judges: BTreeSet<MemberName>,
+    pub degraded_single_family: bool,
+    pub status: CouncilStatus,
+    pub findings: Vec<CouncilFinding>,
+    /// Judges explicitly removed from this round by the owner ("proceed without this judge").
+    #[serde(default)]
+    pub dropped_judges: Vec<DroppedJudge>,
+    /// Per-judge file review coverage for this round.
+    #[serde(default)]
+    pub judge_coverage: BTreeMap<MemberName, ReviewCoverage>,
+}
+
+impl CouncilRound {
+    pub fn new(
+        id: String,
+        head_sha: CommitSha,
+        code_tree_oid: TreeOid,
+        fix_round: u32,
+        max_fix_rounds: u32,
+        expected_judges: Vec<(MemberName, ModelFamily)>,
+        degraded_single_family: bool,
+    ) -> Result<Self, CoreError> {
+        if id.trim().is_empty() || expected_judges.is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "council round requires a non-empty id and at least one judge".to_owned(),
+            ));
+        }
+        let mut names = BTreeSet::new();
+        let mut families = Vec::new();
+        for (member, family) in &expected_judges {
+            if !names.insert(member.clone()) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "duplicate council judge '{member}' in round '{id}'"
+                )));
+            }
+            if !families.contains(family) {
+                families.push(family.clone());
+            }
+        }
+        if degraded_single_family && expected_judges.len() != 1 {
+            return Err(CoreError::InvalidConfig(format!(
+                "degraded single-family round '{id}' must have exactly 1 judge"
+            )));
+        }
+        if !degraded_single_family
+            && (expected_judges.len() < 2 || families.len() != expected_judges.len())
+        {
+            return Err(CoreError::InvalidConfig(format!(
+                "non-degraded council round '{id}' requires >= 2 judges each from a distinct model family"
+            )));
+        }
+        Ok(Self {
+            id,
+            head_sha,
+            code_tree_oid,
+            fix_round,
+            max_fix_rounds,
+            expected_judges,
+            submitted_judges: BTreeSet::new(),
+            degraded_single_family,
+            status: CouncilStatus::Judging,
+            findings: Vec::new(),
+            dropped_judges: Vec::new(),
+            judge_coverage: BTreeMap::new(),
+        })
+    }
+
+    /// Number of judges this round started with before any owner drop.
+    pub fn configured_judge_count(&self) -> usize {
+        self.expected_judges.len() + self.dropped_judges.len()
+    }
+
+    /// `true` when the owner explicitly proceeded without one or more configured judges.
+    pub fn is_reduced(&self) -> bool {
+        !self.dropped_judges.is_empty()
+    }
+
+    /// Summary of a reduced round (`None` when all configured judges remain).
+    pub fn reduced_record(&self) -> Option<ReducedCouncilRecord> {
+        self.is_reduced().then(|| ReducedCouncilRecord {
+            round_id: self.id.clone(),
+            configured_judges: self.configured_judge_count(),
+            active_judges: self.expected_judges.len(),
+            dropped_judges: self.dropped_judges.clone(),
+            degraded_single_family: self.degraded_single_family,
+        })
+    }
+
+    pub fn record_judge_submission(
+        &mut self,
+        judge: &MemberName,
+        judge_family: &ModelFamily,
+        findings: Vec<JudgeFindingInput>,
+        coverage: Option<ReviewCoverage>,
+    ) -> Result<CouncilOutcome, CoreError> {
+        if self.status != CouncilStatus::Judging {
+            return Err(CoreError::invalid_transition(
+                format!("{:?}", self.status),
+                "record_judge_submission",
+                "judge submissions are only accepted while Judging",
+            ));
+        }
+        let Some((_, expected_family)) = self.expected_judges.iter().find(|(m, _)| m == judge)
+        else {
+            return Err(CoreError::invalid_transition(
+                format!("{:?}", self.status),
+                "record_judge_submission",
+                format!(
+                    "member '{judge}' is not an expected judge for '{}'",
+                    self.id
+                ),
+            ));
+        };
+        if expected_family != judge_family {
+            return Err(CoreError::RoleConflict {
+                member: judge.as_str().to_owned(),
+                existing: format!("{expected_family:?}"),
+                attempted: format!("{judge_family:?}"),
+            });
+        }
+        if !self.submitted_judges.insert(judge.clone()) {
+            return Err(CoreError::invalid_transition(
+                format!("{:?}", self.status),
+                "record_judge_submission",
+                format!("judge '{judge}' already submitted for round '{}'", self.id),
+            ));
+        }
+
+        let start_id = self.findings.iter().map(|f| f.id).max().unwrap_or(0) + 1;
+        for (id, item) in (start_id..).zip(findings) {
+            self.findings.push(CouncilFinding {
+                id,
+                judge_member: judge.clone(),
+                judge_family: judge_family.clone(),
+                severity: item.severity,
+                file_path: item.file_path,
+                summary: item.summary,
+                auditor: None,
+                audit_verdict: None,
+                audit_note: None,
+            });
+        }
+
+        if let Some(cov) = coverage {
+            self.judge_coverage.insert(judge.clone(), cov);
+        }
+
+        let outcome = self.evaluate();
+        self.sync_status(&outcome);
+        Ok(outcome)
+    }
+
+    pub fn record_audit_verdict(
+        &mut self,
+        finding_id: u64,
+        auditor: &MemberName,
+        disallowed_auditors: &[MemberName],
+        verdict: AuditVerdict,
+        note: Option<String>,
+    ) -> Result<CouncilOutcome, CoreError> {
+        if self.status != CouncilStatus::Auditing {
+            return Err(CoreError::invalid_transition(
+                format!("{:?}", self.status),
+                "record_audit_verdict",
+                "audit verdicts are only accepted while Auditing",
+            ));
+        }
+        if self.expected_judges.iter().any(|(m, _)| m == auditor) {
+            return Err(CoreError::RoleConflict {
+                member: auditor.as_str().to_owned(),
+                existing: "blind_judge".to_owned(),
+                attempted: "trace_audit".to_owned(),
+            });
+        }
+        if auditor.is_coordinator() || disallowed_auditors.contains(auditor) {
+            return Err(CoreError::RoleConflict {
+                member: auditor.as_str().to_owned(),
+                existing: "author_or_builder_or_coordinator".to_owned(),
+                attempted: "trace_audit".to_owned(),
+            });
+        }
+        let Some(finding) = self.findings.iter_mut().find(|f| f.id == finding_id) else {
+            return Err(CoreError::InvalidConfig(format!(
+                "unknown council finding id {finding_id} in round '{}'",
+                self.id
+            )));
+        };
+        if finding.audit_verdict.is_some() {
+            return Err(CoreError::invalid_transition(
+                format!("{:?}", self.status),
+                "record_audit_verdict",
+                format!("finding {finding_id} already has an audit verdict"),
+            ));
+        }
+        finding.auditor = Some(auditor.clone());
+        finding.audit_verdict = Some(verdict);
+        finding.audit_note = note;
+
+        let outcome = self.evaluate();
+        self.sync_status(&outcome);
+        Ok(outcome)
+    }
+
+    pub fn evaluate(&self) -> CouncilOutcome {
+        if self.submitted_judges.len() < self.expected_judges.len() {
+            return CouncilOutcome::WaitingForJudges;
+        }
+
+        let has_unaudited_blocking = self
+            .findings
+            .iter()
+            .any(|f| f.severity.is_blocking() && f.audit_verdict.is_none());
+        if has_unaudited_blocking {
+            return CouncilOutcome::NeedsTraceAudit;
+        }
+
+        let confirmed_ids: Vec<u64> = self
+            .findings
+            .iter()
+            .filter(|f| {
+                f.severity.is_blocking() && f.audit_verdict == Some(AuditVerdict::Confirmed)
+            })
+            .map(|f| f.id)
+            .collect();
+
+        if confirmed_ids.is_empty() {
+            let unreviewed_by_judge: BTreeMap<MemberName, Vec<String>> = self
+                .expected_judges
+                .iter()
+                .filter_map(|(judge, _)| match self.judge_coverage.get(judge) {
+                    Some(cov) => {
+                        let missing = cov.unreviewed_files();
+                        (!missing.is_empty()).then(|| (judge.clone(), missing))
+                    }
+                    None => Some((
+                        judge.clone(),
+                        vec!["(no review coverage recorded)".to_owned()],
+                    )),
+                })
+                .collect();
+            if !unreviewed_by_judge.is_empty() {
+                return CouncilOutcome::IncompleteCoverage {
+                    unreviewed_by_judge,
+                };
+            }
+            return CouncilOutcome::Passed {
+                degraded_single_family: self.degraded_single_family,
+                reduced_council: self.is_reduced(),
+            };
+        }
+
+        if self.fix_round < self.max_fix_rounds {
+            CouncilOutcome::TriggerFixRound {
+                confirmed_finding_ids: confirmed_ids,
+            }
+        } else {
+            CouncilOutcome::EscalateToOwner {
+                surviving_finding_ids: confirmed_ids,
+            }
+        }
+    }
+
+    /// Plain-words per-judge coverage summary for cards and reports.
+    pub fn coverage_summary(&self) -> String {
+        if self.judge_coverage.is_empty()
+            && self.dropped_judges.is_empty()
+            && self.submitted_judges.is_empty()
+        {
+            return String::new();
+        }
+        let mut lines = Vec::with_capacity(self.expected_judges.len() + 1);
+        if !self.dropped_judges.is_empty() {
+            let dropped: Vec<&str> = self
+                .dropped_judges
+                .iter()
+                .map(|d| d.member.as_str())
+                .collect();
+            lines.push(format!(
+                "- Reduced council: proceeded without {} ({} of {} configured judge(s) active)",
+                dropped.join(", "),
+                self.expected_judges.len(),
+                self.configured_judge_count()
+            ));
+        }
+        for (judge, _) in &self.expected_judges {
+            let Some(cov) = self.judge_coverage.get(judge) else {
+                if self.submitted_judges.contains(judge) {
+                    lines.push(format!("- @{judge}: no review coverage recorded"));
+                }
+                continue;
+            };
+            let gen_note = if cov.generated_files.is_empty() {
+                String::new()
+            } else {
+                format!("; {} generated excluded", cov.generated_files.len())
+            };
+            let ignored_note = if cov.ignored_unshown_claims.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "; ignored unshown claim(s): {}",
+                    cov.ignored_unshown_claims.join(", ")
+                )
+            };
+            let missing = cov.unreviewed_files();
+            if missing.is_empty() {
+                lines.push(format!(
+                    "- @{judge}: reviewed {}/{} hand-written file(s) (complete{gen_note}{ignored_note})",
+                    cov.reviewed_files.len(),
+                    cov.files_to_review.len()
+                ));
+            } else {
+                lines.push(format!(
+                    "- @{judge}: reviewed {}/{} hand-written file(s){gen_note}{ignored_note}; unreviewed: {}",
+                    cov.reviewed_files.len(),
+                    cov.files_to_review.len(),
+                    missing.join(", ")
+                ));
+            }
+        }
+        lines.join("\n")
+    }
+
+    pub(crate) fn sync_status(&mut self, outcome: &CouncilOutcome) {
+        self.status = match outcome {
+            CouncilOutcome::WaitingForJudges => CouncilStatus::Judging,
+            CouncilOutcome::NeedsTraceAudit => CouncilStatus::Auditing,
+            CouncilOutcome::TriggerFixRound { .. } => CouncilStatus::Fixing,
+            CouncilOutcome::Passed {
+                degraded_single_family: true,
+                ..
+            }
+            | CouncilOutcome::EscalateToOwner { .. }
+            | CouncilOutcome::IncompleteCoverage { .. } => CouncilStatus::Escalated,
+            CouncilOutcome::Passed { .. } => CouncilStatus::Passed,
+        };
+    }
+}

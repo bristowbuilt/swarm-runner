@@ -3,6 +3,9 @@
 # Exit codes: 0 = pass, 1 = code/lint/type/test failure, 2 = missing tool or invalid args.
 set -u
 
+report_dir="${SWARM_CHECK_REPORT_DIR:-}"
+unset SWARM_CHECK_REPORT_DIR
+
 base=""
 mode="${SWARM_CHECK_MODE:-full}"
 while [ "$#" -gt 0 ]; do
@@ -70,7 +73,7 @@ if [ ! -d "$dir" ]; then
   echo "python jig: target directory '$dir' does not exist"
   exit 2
 fi
-dir=$(cd "$dir" && pwd)
+dir=$(cd "$dir" && pwd -P)
 
 if [ -n "$base" ]; then
   if ! git -C "$dir" rev-parse --verify "${base}^{commit}" >/dev/null 2>&1; then
@@ -135,6 +138,105 @@ fi
 
 failed=""
 ran_any=""
+report=""
+report_nl="
+"
+
+append_report() {
+  if [ -n "$1" ]; then
+    report="${report}${1}${report_nl}"
+  fi
+}
+
+write_report() {
+  if [ -n "$report_dir" ]; then
+    printf '%s' "$report" > "$report_dir/report"
+  fi
+}
+
+record_stage_details() {
+  stage="$1"
+  body="$2"
+  append_report "stage:${stage}"
+  parsed=$(printf '%s\n' "$body" | awk -v root="$dir/" '
+    {
+      l = $0
+      sub(/\r$/, "", l)
+      if (root != "/") {
+        while ((pos = index(l, root)) > 0) {
+          l = substr(l, 1, pos - 1) substr(l, pos + length(root))
+        }
+      }
+      sub(/^[[:space:]]+/, "", l)
+      sub(/[[:space:]]+$/, "", l)
+      if (l == "") next
+      if (!seen[l]++) {
+        if (n < 200) { print "detail:" l; n++ }
+        else trunc = 1
+      }
+    }
+    END { if (trunc) print "truncated:1" }
+  ')
+  append_report "$parsed"
+}
+
+record_pytest() {
+  parsed=$(printf '%s\n' "$1" | awk '
+    function parse_node(rest,    i, ch, depth, len, cut, node) {
+      depth = 0
+      len = length(rest)
+      cut = len
+      for (i = 1; i <= len; i++) {
+        ch = substr(rest, i, 1)
+        if (ch == "[") depth++
+        else if (ch == "]" && depth > 0) depth--
+        else if (depth == 0 && substr(rest, i, 3) == " - ") {
+          cut = i - 1
+          break
+        }
+      }
+      node = substr(rest, 1, cut)
+      sub(/^[[:space:]]+/, "", node)
+      sub(/[[:space:]]+$/, "", node)
+      return node
+    }
+    { sub(/\r$/, "") }
+    /^FAILED / {
+      rest = $0
+      sub(/^FAILED /, "", rest)
+      node = parse_node(rest)
+      if (node != "" && substr(node, 1, 1) != "(") {
+        if (seen_t[node]++) dup_t = 1
+        else tests[++t_n] = node
+      }
+      next
+    }
+    /^ERROR / { has_error = 1 }
+    / in [0-9.]+s/ {
+      line = $0
+      sub(/^=+/, "", line)
+      sub(/=+$/, "", line)
+      sub(/^[[:space:]]+/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      if (line ~ /[0-9]+ errors?/ && !(line ~ /0 errors?/)) has_error = 1
+      if (match(line, /[0-9]+ failed/)) {
+        s = substr(line, RSTART, RLENGTH)
+        sub(/ failed$/, "", s)
+        sum_failed = s + 0
+      }
+    }
+    END {
+      if (has_error == 0 && dup_t == 0 && sum_failed > 0 && t_n == sum_failed) {
+        print "stage:python:pytest"
+        for (i = 1; i <= t_n; i++) print "test:" tests[i]
+      } else {
+        print "stage:python:test_unparsed"
+        print "unparsed:1"
+      }
+    }
+  ')
+  append_report "$parsed"
+}
 
 # Runs a python tool from .venv/bin, PATH, `python -m <tool>`, or `uv run --offline --no-sync`.
 # Returns 127 when the tool is not available.
@@ -181,10 +283,44 @@ run_py_tool() {
     return 0
   fi
 
+  if [ -n "${raw_log:-}" ]; then
+    printf '%s\n' "$out" >>"$raw_log"
+  fi
   echo "python jig: ${tool} failed (exit ${rc}):"
   printf '%s\n' "$out" | tail -n 40
+  if [ "$tool" = "pytest" ]; then
+    record_pytest "$out"
+  fi
   failed=1
   return 1
+}
+
+pyproject_has() {
+  [ -f "$dir/pyproject.toml" ] && grep -Eq "$1" "$dir/pyproject.toml"
+}
+
+has_pytest_dep() {
+  [ -f "$dir/pyproject.toml" ] && grep -Eiq '(^|[[:space:]\[,])["'\'']pytest([[:space:]<>=!~;\[,"'\'']|$)|^[[:space:]]*pytest[[:space:]]*=' "$dir/pyproject.toml" && return 0
+  for req in "$dir"/requirements*.txt; do
+    [ -f "$req" ] && grep -Eiq '^[[:space:]]*pytest([[:space:]<>=!~;\[]|$)' "$req" && return 0
+  done
+  return 1
+}
+
+# ponytail: naive heuristic for pytest vs stdlib unittest; projects can always define [checks].
+has_pytest_suite() {
+  { [ -f "$dir/pytest.ini" ] || [ -f "$dir/.pytest.ini" ] || [ -f "$dir/conftest.py" ] \
+    || pyproject_has '\[tool\.pytest' || has_pytest_dep \
+    || { [ -f "$dir/setup.cfg" ] && grep -Eq '^\[(tool:)?pytest\]' "$dir/setup.cfg"; } \
+    || { [ -f "$dir/tox.ini" ] && grep -Eq '^\[(tool:)?pytest\]' "$dir/tox.ini"; }; } && return 0
+  t_files=$(cd "$dir" && find . \( -name '.git' -o -name '.venv' -o -name 'venv' -o -name '__pycache__' -o -name 'node_modules' -o -name 'target' \) -prune \
+    -o -type f \( -name 'conftest.py' -o -name 'test_*.py' -o -name '*_test.py' \) -print 2>/dev/null)
+  [ -n "$t_files" ] || return 1
+  printf '%s\n' "$t_files" | grep -Eq '(^|/)conftest\.py$' && return 0
+  (cd "$dir" && printf '%s\n' "$t_files" | { has_ut=0; while IFS= read -r tf; do
+    grep -Eq '^[[:space:]]*(import[[:space:]]+([^#]*,[[:space:]]*)?pytest([[:space:],;#]|$)|from[[:space:]]+pytest([[:space:].]|$))' "$tf" && exit 0
+    grep -Fq 'unittest.TestCase' "$tf" && has_ut=1
+  done; [ "$has_ut" -eq 0 ]; })
 }
 
 # 1 + 2. Run independent lint (ruff) and static typecheck (mypy/pyright) in parallel.
@@ -193,71 +329,66 @@ trap 'rm -rf "$tmp_dir"' EXIT
 
 (
   cmd_log="$tmp_dir/ruff.cmd"
+  raw_log="$tmp_dir/ruff.raw"
   run_py_tool "ruff" "0" check "$@" >"$tmp_dir/ruff.out" 2>&1
-  rc=$?
-  echo "$rc" >"$tmp_dir/ruff.rc"
+  echo "$?" >"$tmp_dir/ruff.rc"
 ) &
 ruff_pid=$!
 
 (
   cmd_log="$tmp_dir/type.cmd"
-  has_mypy_cfg=""
-  if [ -f "$dir/mypy.ini" ] || [ -f "$dir/.mypy.ini" ] || { [ -f "$dir/pyproject.toml" ] && grep -Eq '\[tool\.mypy' "$dir/pyproject.toml"; }; then
-    has_mypy_cfg="1"
-  fi
-  has_pyright_cfg=""
-  if [ -f "$dir/pyrightconfig.json" ] || { [ -f "$dir/pyproject.toml" ] && grep -Eq '\[tool\.pyright' "$dir/pyproject.toml"; }; then
-    has_pyright_cfg="1"
-  fi
+  raw_log="$tmp_dir/type.raw"
   type_ran=""
   type_fail=""
   type_missing=""
-  run_py_tool "mypy" "0" "$@" >"$tmp_dir/type.out" 2>&1
-  rc_mypy=$?
-  if [ "$rc_mypy" -eq 127 ] && [ -n "$has_mypy_cfg" ]; then
-    echo "python jig: mypy config present but mypy is not installed" >>"$tmp_dir/type.out"
-    type_missing=1
-  elif [ "$rc_mypy" -ne 127 ]; then
-    type_ran=1
-    if [ "$rc_mypy" -ne 0 ]; then type_fail=1; fi
+  run_type_tool() {
+    t_name="$1"; t_req="$2"; shift 2
+    run_py_tool "$t_name" "0" "$@" >>"$tmp_dir/type.out" 2>&1
+    t_rc=$?
+    if [ "$t_rc" -eq 127 ] && [ -n "$t_req" ]; then
+      echo "python jig: ${t_name} config present but ${t_name} is not installed" >>"$tmp_dir/type.out"
+      type_missing=1
+    elif [ "$t_rc" -ne 127 ]; then
+      type_ran=1
+      if [ "$t_rc" -ne 0 ]; then type_fail=1; fi
+    fi
+    return "$t_rc"
+  }
+  has_mypy_cfg=""
+  if [ -f "$dir/mypy.ini" ] || [ -f "$dir/.mypy.ini" ] || pyproject_has '\[tool\.mypy' \
+    || { [ -f "$dir/setup.cfg" ] && grep -Eq '^\[mypy' "$dir/setup.cfg"; }; then
+    has_mypy_cfg="1"
   fi
+  has_pyright_cfg=""
+  { [ -f "$dir/pyrightconfig.json" ] || pyproject_has '\[tool\.pyright'; } && has_pyright_cfg="1"
+  run_type_tool "mypy" "$has_mypy_cfg" "$@"
+  rc_mypy=$?
   if [ -z "$type_missing" ] && { [ -n "$has_pyright_cfg" ] || [ "$rc_mypy" -eq 127 ]; }; then
     if [ -n "$scoped" ]; then
-      run_py_tool "pyright" "0" "$@" >>"$tmp_dir/type.out" 2>&1
+      run_type_tool "pyright" "$has_pyright_cfg" "$@"
     else
-      run_py_tool "pyright" "0" >>"$tmp_dir/type.out" 2>&1
-    fi
-    rc_pyright=$?
-    if [ "$rc_pyright" -eq 127 ] && [ -n "$has_pyright_cfg" ]; then
-      echo "python jig: pyright config present but pyright is not installed" >>"$tmp_dir/type.out"
-      type_missing=1
-    elif [ "$rc_pyright" -ne 127 ]; then
-      type_ran=1
-      if [ "$rc_pyright" -ne 0 ]; then type_fail=1; fi
+      run_type_tool "pyright" "$has_pyright_cfg"
     fi
   fi
   echo "${type_ran:-0}:${type_fail:-0}:${type_missing:-0}" >"$tmp_dir/type.state"
 ) &
 type_pid=$!
 
-wait "$ruff_pid"
-wait "$type_pid"
+wait "$ruff_pid" "$type_pid"
 
-if [ -s "$tmp_dir/ruff.cmd" ]; then
-  cat "$tmp_dir/ruff.cmd"
-fi
-if [ -s "$tmp_dir/type.cmd" ]; then
-  cat "$tmp_dir/type.cmd"
-fi
+[ -s "$tmp_dir/ruff.cmd" ] && cat "$tmp_dir/ruff.cmd"
+[ -s "$tmp_dir/type.cmd" ] && cat "$tmp_dir/type.cmd"
 
 rc_ruff=$(cat "$tmp_dir/ruff.rc" 2>/dev/null || echo 127)
-if [ "$rc_ruff" -eq 127 ] && { [ -f "$dir/ruff.toml" ] || [ -f "$dir/.ruff.toml" ]; }; then
+if [ "$rc_ruff" -eq 127 ] && { [ -f "$dir/ruff.toml" ] || [ -f "$dir/.ruff.toml" ] || pyproject_has '\[tool\.ruff'; }; then
   echo "python jig: ruff config present but ruff is not installed"
   exit 2
 elif [ "$rc_ruff" -ne 127 ]; then
   ran_any=1
   if [ "$rc_ruff" -ne 0 ]; then
     cat "$tmp_dir/ruff.out"
+    ruff_raw=$(cat "$tmp_dir/ruff.raw" 2>/dev/null || cat "$tmp_dir/ruff.out")
+    record_stage_details "python:ruff" "$ruff_raw"
     failed=1
   fi
 fi
@@ -274,26 +405,35 @@ if [ "$type_ran" = "1" ]; then
   ran_any=1
   if [ "$type_fail" = "1" ]; then
     cat "$tmp_dir/type.out"
+    type_raw=$(cat "$tmp_dir/type.raw" 2>/dev/null || cat "$tmp_dir/type.out")
+    record_stage_details "python:typecheck" "$type_raw"
     failed=1
   fi
 fi
 
-# 3. Tests with pytest in full mode when available
+# 3. Tests with pytest in full mode; positive pytest declaration without pytest is MissingTool (exit 2).
 if [ "$mode" = "full" ]; then
   run_py_tool "pytest" "1" -q
+  rc_pytest=$?
+  if [ "$rc_pytest" -eq 127 ] && has_pytest_suite; then
+    echo "python jig: pytest declared but pytest is not installed"
+    exit 2
+  fi
 fi
 
 # 4. Fallback syntax check via stdlib compileall if no higher-level tool ran
 if [ -z "$ran_any" ] && [ -n "$py_bin" ]; then
   echo "+ python -m compileall -q ."
-  if ! out=$(cd "$dir" && "$py_bin" -m compileall -q -x '(^|/)(\.venv|venv|\.git|__pycache__)(/|$)' . 2>&1 </dev/null); then
+  if ! out=$(cd "$dir" && "$py_bin" -I -m compileall -q -x '(^|/)(\.venv|venv|\.git|__pycache__)(/|$)' . 2>&1 </dev/null); then
     echo "python jig: python compileall syntax check failed:"
     printf '%s\n' "$out" | tail -n 40
+    record_stage_details "python:compileall" "$out"
     failed=1
   fi
 fi
 
 if [ -n "$failed" ]; then
+  write_report
   exit 1
 fi
 exit 0
