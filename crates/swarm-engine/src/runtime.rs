@@ -185,6 +185,12 @@ impl RunLoop {
                 self.commit(&prev, next).await?;
                 self.stall_rederived = false;
                 match &event {
+                    SchedulerEvent::TurnFailed { rerun, .. } => {
+                        // The turn has already ended and opened its fault card; clear its in-flight
+                        // slot now so an immediate reassignment or re-run does not race post-turn
+                        // cleanup (e.g. blind export removal) before `Msg::Done` arrives.
+                        self.inflight.remove(&action_key(rerun));
+                    }
                     SchedulerEvent::TicketRetried { ticket_id, .. } => {
                         let busy = self.ticket_busy(ticket_id);
                         reset_ticket_worktree(&self.ctx, ticket_id, busy).await;
