@@ -58,6 +58,7 @@ pub(crate) async fn launch_request(
     let models = a
         .models_json
         .as_deref()
+        .filter(|raw| !raw.trim().is_empty())
         .map(|raw| {
             serde_json::from_str::<RunModelsConfig>(raw)
                 .map_err(|e| AppError::InvalidInput(format!("invalid --models-json: {e}")))

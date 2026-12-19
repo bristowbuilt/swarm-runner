@@ -271,6 +271,7 @@ fn gc_request(a: &Args<'_>) -> Result<GcRequest, AppError> {
 fn launch_request(a: &Args<'_>) -> Result<LaunchRunRequest, AppError> {
     let models = a
         .opt_str("models")?
+        .filter(|raw| !raw.trim().is_empty())
         .map(|raw| {
             serde_json::from_str::<RunModelsConfig>(&raw)
                 .map_err(|e| AppError::InvalidInput(format!("invalid 'models' JSON: {e}")))

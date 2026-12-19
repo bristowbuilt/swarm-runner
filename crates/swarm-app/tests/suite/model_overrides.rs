@@ -324,6 +324,31 @@ async fn http_and_mcp_per_run_models_and_custom_command_authority() -> Res<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_launch_treats_whitespace_models_as_none() -> Res<()> {
+    let h = ModelHub::new().await?;
+    let blank_run = mcp_call(
+        &h.mcp,
+        "launch_run",
+        json!({ "repo_id": h.repo_id, "goal": "mcp blank", "rigour": "tweak", "models": "   " }),
+    )
+    .await?["run_id"]
+        .as_str()
+        .ok_or("no blank run_id")?
+        .to_owned();
+    let blank_snap = wait_snapshot(&h.service, &RunId::parse(&blank_run)?, |s| {
+        s.state.is_terminal()
+    })
+    .await?;
+    assert!(blank_snap.snapshot.models_override.is_none());
+    assert_eq!(
+        blank_snap.controls.role_models[&RoleId::Builder].model,
+        "claude-builder"
+    );
+    h.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lens_cross_family_enforcement_and_mcp_exclusivity() -> Res<()> {
     let h = ModelHub::new().await?;
     h.hold.store(true, Ordering::SeqCst);
