@@ -9,8 +9,8 @@ use swarm_core::ids::CommitSha;
 use crate::cmd::{git_bool, remove_path};
 use crate::error::GitError;
 
-/// A temporary detached worktree under the system temp dir (used by `swarm check` and
-/// `doctor --baseline`) that cleans itself up on [`Self::cleanup`].
+/// A temporary detached worktree (used by `swarm check` and `doctor --baseline`) that cleans
+/// itself up on [`Self::cleanup`].
 #[derive(Debug)]
 pub struct DetachedTempWorktree {
     repo: PathBuf,
@@ -19,9 +19,22 @@ pub struct DetachedTempWorktree {
 }
 
 impl DetachedTempWorktree {
-    /// Creates a detached worktree at `head`, warms caches, and returns a guard.
+    /// Creates a detached worktree at `head` under the system temp dir, warms caches, and
+    /// returns a guard.
     pub async fn create(repo: &Path, head: &CommitSha, tag: &str) -> Result<Self, GitError> {
-        let dir = swarm_sandbox::platform::create_private_dir(&std::env::temp_dir(), tag)?;
+        Self::create_in(&std::env::temp_dir(), repo, head, tag).await
+    }
+
+    /// Creates a detached worktree at `head` under `parent` (creating `parent` as needed),
+    /// warms caches, and returns a guard.
+    pub async fn create_in(
+        parent: &Path,
+        repo: &Path,
+        head: &CommitSha,
+        tag: &str,
+    ) -> Result<Self, GitError> {
+        tokio::fs::create_dir_all(parent).await?;
+        let dir = swarm_sandbox::platform::create_private_dir(parent, tag)?;
         let add = swarm_sandbox::platform::command_with_path("git")
             .current_dir(repo)
             .args(["worktree", "add", "--detach"])

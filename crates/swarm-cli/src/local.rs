@@ -184,8 +184,14 @@ pub(crate) async fn check(
         Some(rev) => swarm_git::tree::rev_parse(&repo, rev).await?,
         None => head_sha.clone(),
     };
-    let wt = swarm_git::cache::DetachedTempWorktree::create(&repo, &head_sha, "swarm-cli-check-wt")
-        .await?;
+    let check_root = opts.hub_home.join("check-worktrees");
+    let wt = swarm_git::cache::DetachedTempWorktree::create_in(
+        &check_root,
+        &repo,
+        &head_sha,
+        "swarm-cli-check-wt",
+    )
+    .await?;
     let global = opts
         .global_config_path
         .clone()

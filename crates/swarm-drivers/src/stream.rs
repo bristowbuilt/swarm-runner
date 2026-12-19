@@ -2,7 +2,7 @@
 //! with timeout, inactivity watchdog, and cancellation.
 
 use std::collections::VecDeque;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -95,14 +95,32 @@ fn session_stores(driver: DriverKind) -> &'static [&'static str] {
 /// withLock`), and `models-store.json` whenever a provider catalog is read (`FileModelsStore`
 /// locks every read). Without them a pi turn dies with EPERM. Never created up front, since an
 /// existing lock dir reads as held.
-// ponytail: bwrap binds only existing dirs, so Linux pi turns still lack these; bind ~/.pi/agent
-// read-write minus auth.json if that bites.
-const PI_LOCK_DIRS: [&str; 4] = [
-    ".pi/agent/auth.json.lock",
-    ".pi/agent/trust.json.lock",
-    ".pi/agent/settings.json.lock",
-    ".pi/agent/models-store.json.lock",
+// ponytail: bwrap binds only existing dirs, so Linux pi turns still lack these; bind the pi agent
+// dir read-write minus auth.json if that bites.
+const PI_LOCK_FILES: [&str; 4] = [
+    "auth.json.lock",
+    "trust.json.lock",
+    "settings.json.lock",
+    "models-store.json.lock",
 ];
+
+/// Resolves pi's config dir: `PI_CODING_AGENT_DIR` from `req.env` (when present, even if blank)
+/// or the process environment, falling back to `$HOME/.pi/agent` when unset or blank.
+fn pi_agent_dir(req: &TurnRequest, home: &Path) -> PathBuf {
+    if let Some(val) = req.env.get("PI_CODING_AGENT_DIR") {
+        let trimmed = val.trim();
+        return if trimmed.is_empty() {
+            home.join(".pi/agent")
+        } else {
+            PathBuf::from(trimmed)
+        };
+    }
+    std::env::var("PI_CODING_AGENT_DIR")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| home.join(".pi/agent"), PathBuf::from)
+}
 
 /// The request's sandbox policy plus agent session stores: a blind turn is denied every agent's
 /// transcripts; any other turn may write its own driver's session and log dirs, even when
@@ -115,9 +133,12 @@ pub fn turn_policy(req: &TurnRequest) -> SandboxPolicy {
     };
     let path = |rel: &str| home.join(rel).to_str().map(str::to_owned);
     if req.driver == DriverKind::PiRpc {
-        policy
-            .writable_session_dirs
-            .extend(PI_LOCK_DIRS.iter().filter_map(|rel| path(rel)));
+        let agent_dir = pi_agent_dir(req, &home);
+        policy.writable_session_dirs.extend(
+            PI_LOCK_FILES
+                .iter()
+                .filter_map(|name| agent_dir.join(name).to_str().map(str::to_owned)),
+        );
     }
     if req.blinded {
         let denied = TRANSCRIPT_STORES.iter().filter_map(|rel| path(rel));
