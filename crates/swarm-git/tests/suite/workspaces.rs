@@ -201,3 +201,68 @@ async fn check_worktree_cleanup_removes_swift_scratch() -> TestResult {
     assert!(!scratch.exists());
     Ok(())
 }
+
+#[tokio::test]
+async fn detached_temp_worktree_create_in_uses_parent_and_create_uses_temp_dir() -> TestResult {
+    let fx = Fixture::new()?;
+    let base = head(&fx.repo)?;
+    let parent = fx.ws_root.join("nested/check-worktrees");
+    assert!(!parent.exists());
+
+    let wt =
+        swarm_git::cache::DetachedTempWorktree::create_in(&parent, &fx.repo, &base, "chk").await?;
+    let canon_parent = std::fs::canonicalize(&parent)?;
+    assert!(
+        wt.path().starts_with(&canon_parent),
+        "{} not under {}",
+        wt.path().display(),
+        canon_parent.display()
+    );
+    assert!(wt.path().join("src/lib.rs").is_file());
+    assert!(wt.path().join(".git").is_file());
+    let wt_path = wt.path().to_path_buf();
+    wt.cleanup().await;
+    assert!(!wt_path.exists());
+    assert!(parent.is_dir());
+
+    let tmp_wt = swarm_git::cache::DetachedTempWorktree::create(&fx.repo, &base, "chk-tmp").await?;
+    let canon_tmp = std::fs::canonicalize(std::env::temp_dir())?;
+    assert!(
+        tmp_wt.path().starts_with(&canon_tmp),
+        "{} not under {}",
+        tmp_wt.path().display(),
+        canon_tmp.display()
+    );
+    let tmp_path = tmp_wt.path().to_path_buf();
+    tmp_wt.cleanup().await;
+    assert!(!tmp_path.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn retarget_ticket_worktree_ignores_untracked_swift_build_dir() -> TestResult {
+    let fx = Fixture::new()?;
+    let base = head(&fx.repo)?;
+    let ws = fx.run("run-retarget").await?;
+    let ticket = tid("t1")?;
+    let wt = ws.create_ticket_worktree(&ticket, &base, false).await?;
+
+    crate::common::write(ws.run_root_path(), "src/upstream.rs", "pub fn u() {}\n")?;
+    let new_base = crate::common::commit_all(ws.run_root_path(), "advance run root")?;
+
+    // `.gitignore` covers only `target/`, so these `.build/` dirs are genuinely untracked.
+    crate::common::write(&wt, ".build/debug/a.o", "obj")?;
+    crate::common::write(&wt, "ios/.build/debug/b.o", "obj")?;
+
+    crate::common::write(&wt, "src/untracked.rs", "pub fn d() {}\n")?;
+    let err = ws.retarget_ticket_worktree(&ticket, &new_base).await;
+    assert!(matches!(err, Err(swarm_git::GitError::DirtyWorktree(_))));
+    std::fs::remove_file(wt.join("src/untracked.rs"))?;
+
+    let retargeted = ws.retarget_ticket_worktree(&ticket, &new_base).await?;
+    assert_eq!(retargeted, wt);
+    assert!(wt.join("src/upstream.rs").is_file());
+    assert!(wt.join(".build/debug/a.o").is_file());
+    assert!(wt.join("ios/.build/debug/b.o").is_file());
+    Ok(())
+}

@@ -146,6 +146,73 @@ fn pi_turns_blind_or_not_may_write_pis_config_lock_dirs_only() -> R {
 }
 
 #[test]
+fn pi_lock_dirs_resolve_pi_coding_agent_dir_with_home_fallback() -> R {
+    let Some(home) = swarm_sandbox::platform::user_home_dir() else {
+        return Ok(());
+    };
+    let scene = Scene::new()?;
+    let custom = scene.base.join("custom-pi-agent");
+    let custom_str = crate::support::path_str(&custom)?;
+    let lock_files = [
+        "auth.json.lock",
+        "trust.json.lock",
+        "settings.json.lock",
+        "models-store.json.lock",
+    ];
+    let default_dir = home.join(".pi/agent");
+
+    for blinded in [false, true] {
+        let mut req = scene.request(DriverKind::PiRpc, "pi", PROMPT)?;
+        req.blinded = blinded;
+        req.env.insert(
+            "PI_CODING_AGENT_DIR".to_owned(),
+            format!("  {custom_str}  "),
+        );
+        let policy = turn_policy(&req);
+        for name in lock_files {
+            let expected = custom.join(name).to_string_lossy().into_owned();
+            let default_lock = default_dir.join(name).to_string_lossy().into_owned();
+            assert!(
+                policy.writable_session_dirs.contains(&expected),
+                "blinded={blinded}: missing {expected} in {policy:?}"
+            );
+            assert!(
+                !policy.writable_session_dirs.contains(&default_lock),
+                "blinded={blinded}: unexpected {default_lock} in {policy:?}"
+            );
+        }
+        assert!(
+            !policy.writable_session_dirs.contains(&custom_str),
+            "blinded={blinded}: agent dir itself must stay unwritable: {policy:?}"
+        );
+    }
+
+    for blank in ["", "   "] {
+        let mut req = scene.request(DriverKind::PiRpc, "pi", PROMPT)?;
+        req.blinded = true;
+        req.env
+            .insert("PI_CODING_AGENT_DIR".to_owned(), blank.to_owned());
+        let policy = turn_policy(&req);
+        for name in lock_files {
+            let expected = default_dir.join(name).to_string_lossy().into_owned();
+            assert!(
+                policy.writable_session_dirs.contains(&expected),
+                "blank={blank:?}: missing {expected} in {policy:?}"
+            );
+        }
+        assert_eq!(policy.writable_session_dirs.len(), lock_files.len());
+    }
+
+    let mut claude_req = scene.request(DriverKind::ClaudeCli, "claude", PROMPT)?;
+    claude_req.blinded = true;
+    claude_req
+        .env
+        .insert("PI_CODING_AGENT_DIR".to_owned(), custom_str);
+    assert!(turn_policy(&claude_req).writable_session_dirs.is_empty());
+    Ok(())
+}
+
+#[test]
 fn acp_turns_write_their_session_stores_and_blind_turns_read_none() -> R {
     let Some(home) = swarm_sandbox::platform::user_home_dir() else {
         return Ok(());
