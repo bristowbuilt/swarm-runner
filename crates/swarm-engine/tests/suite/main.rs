@@ -9,6 +9,7 @@ mod controls_drills;
 mod council;
 mod final_exceptions;
 mod halts;
+mod lens_controls;
 #[cfg(unix)]
 mod mcp_activity;
 mod merge_train;

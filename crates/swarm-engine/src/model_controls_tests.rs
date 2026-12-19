@@ -1,0 +1,328 @@
+//! Unit tests for lens/role/member reassignment conflict rules and effective model reporting.
+
+use swarm_core::config::{EffectiveConfig, RoleModelOverride};
+use swarm_core::controls::{Actor, ModelReassignment, ModelTarget};
+use swarm_core::ids::{CommitSha, MemberName, RepoId, RunId, TreeOid};
+use swarm_core::ports::DriverKind;
+use swarm_core::scheduler::RunSnapshot;
+use swarm_core::types::{
+    BudgetConfig, MemberRecord, MemberState, ModelFamily, Rigour, RoleId, VerifierLens,
+    classify_model_family,
+};
+
+use super::{
+    ALL_VERIFIER_LENSES, effective_lens_models, effective_member_models, find_family_rule_conflict,
+    validate_reassignment,
+};
+use crate::error::EngineError;
+use crate::model_router::ModelChoice;
+
+type R = Result<(), Box<dyn std::error::Error>>;
+
+fn choice(driver: DriverKind, provider: &str, model: &str) -> ModelChoice {
+    ModelChoice {
+        driver,
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        command: None,
+        family: classify_model_family(provider, model),
+    }
+}
+
+fn ov(driver: DriverKind, provider: &str, model: &str) -> RoleModelOverride {
+    RoleModelOverride {
+        driver,
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        command: None,
+    }
+}
+
+fn pin(target: ModelTarget, c: &ModelChoice) -> ModelReassignment {
+    ModelReassignment {
+        target,
+        driver: c.driver,
+        provider: c.provider.clone(),
+        model: c.model.clone(),
+        family: c.family.clone(),
+        family_rule_override: None,
+        actor: Actor::Owner,
+        reason: None,
+        created_at_utc: "2026-01-01T00:00:00Z".to_owned(),
+    }
+}
+
+fn snap(
+    rigour: Rigour,
+    families: Vec<ModelFamily>,
+) -> Result<RunSnapshot, Box<dyn std::error::Error>> {
+    Ok(RunSnapshot::new(
+        RepoId::parse("repo")?,
+        RunId::parse("run-1")?,
+        rigour,
+        CommitSha::parse(&"a".repeat(40))?,
+        TreeOid::parse(&"b".repeat(40))?,
+        families,
+        Vec::new(),
+        BudgetConfig::default(),
+    )?)
+}
+
+fn member_row(
+    name: &str,
+    role: RoleId,
+    lens: Option<VerifierLens>,
+    provider: &str,
+    model: &str,
+) -> Result<MemberRecord, Box<dyn std::error::Error>> {
+    Ok(MemberRecord {
+        name: MemberName::parse(name)?,
+        role,
+        lens,
+        blinded: lens == Some(VerifierLens::BlindJudge),
+        ticket_id: None,
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        worktree_path: None,
+        state: MemberState::Waiting,
+        session_id: None,
+        turns_used: 0,
+    })
+}
+
+fn multi_cfg() -> EffectiveConfig {
+    let mut cfg = EffectiveConfig {
+        default_model: Some(ov(DriverKind::ClaudeCli, "anthropic", "claude-default")),
+        ..EffectiveConfig::default()
+    };
+    cfg.role_models.insert(
+        RoleId::Verifier,
+        ov(DriverKind::Acp, "antigravity", "gemini-verifier"),
+    );
+    cfg
+}
+
+fn three_fams() -> Vec<ModelFamily> {
+    vec![
+        ModelFamily::Claude,
+        ModelFamily::Gemini,
+        ModelFamily::OpenAi,
+    ]
+}
+
+const DRIVERS: [DriverKind; 3] = [DriverKind::ClaudeCli, DriverKind::Acp, DriverKind::CodexCli];
+
+#[test]
+fn lens_conflicts_respect_rigour_and_allow_trace_audit() -> R {
+    let cfg = multi_cfg();
+    let claude = choice(DriverKind::ClaudeCli, "anthropic", "sonnet");
+    let gemini = choice(DriverKind::Acp, "antigravity", "gemini-4-neon-medium");
+    let conflict =
+        |rigour, lens, c: &ModelChoice| -> Result<Option<String>, Box<dyn std::error::Error>> {
+            let s = snap(rigour, three_fams())?;
+            Ok(find_family_rule_conflict(
+                &cfg,
+                &DRIVERS,
+                &s,
+                &[],
+                &ModelTarget::Lens(lens),
+                c,
+            ))
+        };
+
+    for (rigour, plan, spec, diff) in [
+        (Rigour::Tweak, false, false, false),
+        (Rigour::Fast, false, false, true),
+        (Rigour::Standard, true, false, true),
+        (Rigour::Formal, true, true, true),
+    ] {
+        assert_eq!(
+            conflict(rigour, VerifierLens::PlanReview, &claude)?.is_some(),
+            plan
+        );
+        assert_eq!(
+            conflict(rigour, VerifierLens::SpecReview, &claude)?.is_some(),
+            spec
+        );
+        assert_eq!(
+            conflict(rigour, VerifierLens::DiffReview, &claude)?.is_some(),
+            diff
+        );
+        assert!(conflict(rigour, VerifierLens::DiffReview, &gemini)?.is_none());
+        assert!(conflict(rigour, VerifierLens::TraceAudit, &claude)?.is_none());
+        assert!(conflict(rigour, VerifierLens::TraceAudit, &gemini)?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn blind_judge_lens_and_member_pin_conflicts() -> R {
+    let cfg = multi_cfg();
+    let claude = choice(DriverKind::ClaudeCli, "anthropic", "sonnet");
+    let openai = choice(DriverKind::CodexCli, "openai", "gpt-5.4");
+    let s = snap(
+        Rigour::Standard,
+        vec![ModelFamily::Claude, ModelFamily::Gemini],
+    )?;
+    let judge = ModelTarget::Lens(VerifierLens::BlindJudge);
+
+    let err = validate_reassignment(&cfg, &DRIVERS, &s, &[], &judge, &claude, false).err();
+    assert!(matches!(err, Some(EngineError::Conflict(ref m)) if m.contains("council judge")));
+    assert!(validate_reassignment(&cfg, &DRIVERS, &s, &[], &judge, &claude, true)?.is_some());
+
+    let mut formal = snap(Rigour::Formal, three_fams())?;
+    for name in ["coordinator", "spec-t1", "build-t1"] {
+        formal
+            .model_reassignments
+            .push(pin(ModelTarget::Member(MemberName::parse(name)?), &openai));
+    }
+    for lens in [
+        VerifierLens::PlanReview,
+        VerifierLens::SpecReview,
+        VerifierLens::DiffReview,
+    ] {
+        let got = find_family_rule_conflict(
+            &cfg,
+            &DRIVERS,
+            &formal,
+            &[],
+            &ModelTarget::Lens(lens),
+            &openai,
+        );
+        assert!(got.is_some(), "expected conflict for {lens}");
+    }
+    Ok(())
+}
+
+#[test]
+fn author_roles_and_members_check_lens_pins_before_role_verifier() -> R {
+    let cfg = multi_cfg();
+    let claude = choice(DriverKind::ClaudeCli, "anthropic", "sonnet");
+    let gemini = choice(DriverKind::Acp, "antigravity", "gemini-4-neon-medium");
+    let openai = choice(DriverKind::CodexCli, "openai", "gpt-5.4");
+
+    let mut s = snap(Rigour::Formal, three_fams())?;
+    s.model_reassignments
+        .push(pin(ModelTarget::Role(RoleId::Verifier), &gemini));
+    s.model_reassignments
+        .push(pin(ModelTarget::Lens(VerifierLens::DiffReview), &openai));
+
+    for (target, expected_label) in [
+        (ModelTarget::Role(RoleId::Builder), "lens 'diff_review'"),
+        (
+            ModelTarget::Member(MemberName::parse("build-t1")?),
+            "diff reviewer 'review-t1'",
+        ),
+    ] {
+        assert!(find_family_rule_conflict(&cfg, &DRIVERS, &s, &[], &target, &gemini).is_none());
+        let msg = find_family_rule_conflict(&cfg, &DRIVERS, &s, &[], &target, &openai);
+        assert!(
+            msg.as_deref().is_some_and(|m| m.contains(expected_label)),
+            "{msg:?}"
+        );
+    }
+
+    // Standard rigour enforces build-t1 vs DiffReview and review-t1 vs Builder.
+    let mut std_s = snap(Rigour::Standard, three_fams())?;
+    std_s
+        .model_reassignments
+        .push(pin(ModelTarget::Lens(VerifierLens::DiffReview), &openai));
+    let b1 = ModelTarget::Member(MemberName::parse("build-t1")?);
+    let r1 = ModelTarget::Member(MemberName::parse("review-t1")?);
+    let b_msg = find_family_rule_conflict(&cfg, &DRIVERS, &std_s, &[], &b1, &openai);
+    assert!(
+        b_msg
+            .as_deref()
+            .is_some_and(|m| m.contains("diff reviewer 'review-t1'")),
+        "{b_msg:?}"
+    );
+    assert!(find_family_rule_conflict(&cfg, &DRIVERS, &std_s, &[], &r1, &claude).is_some());
+
+    // Config-level lens_models is consulted before config-level Role(Verifier).
+    let mut lens_cfg = multi_cfg();
+    lens_cfg.lens_models.insert(
+        VerifierLens::PlanReview,
+        ov(DriverKind::CodexCli, "openai", "gpt-5.4"),
+    );
+    let clean = snap(Rigour::Standard, three_fams())?;
+    let coord = ModelTarget::Role(RoleId::Coordinator);
+    assert!(find_family_rule_conflict(&lens_cfg, &DRIVERS, &clean, &[], &coord, &gemini).is_none());
+    let p_msg = find_family_rule_conflict(&lens_cfg, &DRIVERS, &clean, &[], &coord, &openai);
+    assert!(
+        p_msg
+            .as_deref()
+            .is_some_and(|m| m.contains("lens 'plan_review'")),
+        "{p_msg:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn effective_lens_and_member_models_honor_member_over_lens_over_role() -> R {
+    let mut cfg = EffectiveConfig {
+        default_model: Some(ov(DriverKind::CodexCli, "openai", "gpt-5.4")),
+        ..EffectiveConfig::default()
+    };
+    cfg.lens_models.insert(
+        VerifierLens::PlanReview,
+        ov(DriverKind::Acp, "antigravity", "gemini-plan"),
+    );
+    let claude = choice(DriverKind::ClaudeCli, "anthropic", "claude-role");
+    let gemini = choice(DriverKind::Acp, "antigravity", "gemini-lens");
+    let openai = choice(DriverKind::CodexCli, "openai", "gpt-member");
+
+    let base = effective_lens_models(&cfg, &DRIVERS, &[]);
+    assert_eq!(base.len(), ALL_VERIFIER_LENSES.len());
+    assert_eq!(base[&VerifierLens::PlanReview].model, "gemini-plan");
+    assert_eq!(base[&VerifierLens::DiffReview].model, "gpt-5.4");
+    assert_eq!(base[&VerifierLens::BlindJudge].driver, DriverKind::Acp);
+
+    // Order in reassignments does not weaken Member > Lens > Role precedence.
+    let pins = vec![
+        pin(
+            ModelTarget::Member(MemberName::parse("judge-1-1")?),
+            &openai,
+        ),
+        pin(ModelTarget::Lens(VerifierLens::BlindJudge), &gemini),
+        pin(ModelTarget::Role(RoleId::Verifier), &claude),
+    ];
+    let pinned = effective_lens_models(&cfg, &DRIVERS, &pins);
+    assert_eq!(pinned.len(), ALL_VERIFIER_LENSES.len());
+    assert_eq!(pinned[&VerifierLens::BlindJudge].model, "gemini-lens");
+    assert_eq!(pinned[&VerifierLens::DiffReview].model, "claude-role");
+    assert_eq!(pinned[&VerifierLens::PlanReview].model, "claude-role");
+    assert!(pinned.values().all(|e| e.reassigned));
+
+    let members = vec![
+        member_row(
+            "judge-1-1",
+            RoleId::Verifier,
+            Some(VerifierLens::BlindJudge),
+            "anthropic",
+            "old",
+        )?,
+        member_row(
+            "judge-1-2",
+            RoleId::Verifier,
+            Some(VerifierLens::BlindJudge),
+            "anthropic",
+            "old",
+        )?,
+        member_row(
+            "review-t1",
+            RoleId::Verifier,
+            Some(VerifierLens::DiffReview),
+            "anthropic",
+            "old",
+        )?,
+        member_row("build-t1", RoleId::Builder, None, "openai", "gpt-5.4")?,
+    ];
+    let eff = effective_member_models(&cfg, &DRIVERS, &members, &pins);
+    assert_eq!(eff[&MemberName::parse("judge-1-1")?].model, "gpt-member");
+    assert_eq!(eff[&MemberName::parse("judge-1-2")?].model, "gemini-lens");
+    assert_eq!(eff[&MemberName::parse("review-t1")?].model, "claude-role");
+    let builder = &eff[&MemberName::parse("build-t1")?];
+    assert_eq!(builder.model, "gpt-5.4");
+    assert!(!builder.reassigned);
+    Ok(())
+}
