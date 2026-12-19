@@ -181,6 +181,7 @@ export interface ReducedCouncilRecord {
 
 export type ModelTarget =
   | { kind: "role"; name: "coordinator" | "spec_author" | "builder" | "verifier" }
+  | { kind: "lens"; name: "plan_review" | "spec_review" | "diff_review" | "blind_judge" | "trace_audit" }
   | { kind: "member"; name: string };
 
 export interface ModelReassignmentInput {
@@ -221,6 +222,7 @@ export interface WaivedCheckSummary {
 
 export interface RunControlsView {
   role_models: Record<string, EffectiveModelEntry>;
+  lens_models?: Record<string, EffectiveModelEntry>;
   member_models: Record<string, EffectiveModelEntry>;
   model_reassignments: ModelReassignment[];
   waived_checks: WaivedCheckSummary[];
