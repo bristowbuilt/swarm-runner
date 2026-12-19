@@ -215,10 +215,14 @@ mod tests {
         let keep = [r.join("repo/run-a"), r.join("pr-babysit/x")];
         let keep: Vec<&std::path::Path> = keep.iter().map(std::path::PathBuf::as_path).collect();
         let got = sibling_workspace_dirs(r, &keep);
-        let want: Vec<String> = ["other", "pr-babysit/y", "repo/run-b"]
-            .iter()
-            .map(|d| r.join(d).to_string_lossy().into_owned())
-            .collect();
+        let want: Vec<String> = [
+            r.join("other"),
+            r.join("pr-babysit").join("y"),
+            r.join("repo").join("run-b"),
+        ]
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
         assert_eq!(got, want);
         assert_eq!(
             sibling_workspace_dirs(&r.join("missing"), &keep),

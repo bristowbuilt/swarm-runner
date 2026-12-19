@@ -211,7 +211,7 @@ async fn detached_temp_worktree_create_in_uses_parent_and_create_uses_temp_dir()
 
     let wt =
         swarm_git::cache::DetachedTempWorktree::create_in(&parent, &fx.repo, &base, "chk").await?;
-    let canon_parent = std::fs::canonicalize(&parent)?;
+    let canon_parent = swarm_sandbox::win::canonicalize(&parent)?;
     assert!(
         wt.path().starts_with(&canon_parent),
         "{} not under {}",
@@ -226,7 +226,7 @@ async fn detached_temp_worktree_create_in_uses_parent_and_create_uses_temp_dir()
     assert!(parent.is_dir());
 
     let tmp_wt = swarm_git::cache::DetachedTempWorktree::create(&fx.repo, &base, "chk-tmp").await?;
-    let canon_tmp = std::fs::canonicalize(std::env::temp_dir())?;
+    let canon_tmp = swarm_sandbox::win::canonicalize(&std::env::temp_dir())?;
     assert!(
         tmp_wt.path().starts_with(&canon_tmp),
         "{} not under {}",
