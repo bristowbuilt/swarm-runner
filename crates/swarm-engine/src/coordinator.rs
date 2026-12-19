@@ -220,8 +220,7 @@ pub(crate) async fn kickoff(
             draft: revised.clone(),
             feedback: Some(format!("{RECHECK_FEEDBACK_PREFIX}{prior_feedback}")),
         };
-        let Some(recheck) =
-            review_plan(ctx, &revised, Some(&prior_feedback), recheck_step).await?
+        let Some(recheck) = review_plan(ctx, &revised, Some(&prior_feedback), recheck_step).await?
         else {
             return Ok(());
         };
