@@ -1,7 +1,7 @@
 //! Blind-council fix recovery (bounces, escalation, append rejection) and the single-family
 //! auto-pass block.
 
-use swarm_core::council::{AuditVerdict, CouncilStatus, FindingSeverity};
+use swarm_core::council::{AuditVerdict, CouncilOutcome, CouncilStatus, FindingSeverity};
 use swarm_core::gates::{DecisionKind, ProofKind, ProofRecord};
 use swarm_core::ports::CheckStatus;
 use swarm_core::scheduler::{
@@ -296,6 +296,53 @@ fn reduced_three_to_one_council_pauses_instead_of_passing() -> R {
             .body
             .contains("single family"),
     );
+    Ok(())
+}
+
+#[test]
+fn reduced_three_to_two_distinct_family_council_auto_completes() -> R {
+    let distinct = [
+        ModelFamily::Claude,
+        ModelFamily::Gemini,
+        ModelFamily::OpenAi,
+    ];
+    let mut snap = council_with(&distinct)?;
+    let round = snap.council.as_mut().ok_or("no council")?;
+    let dropped = round
+        .expected_judges
+        .get(2)
+        .ok_or("no third judge")?
+        .0
+        .clone();
+    let after_drop = round.drop_judge(&dropped, Some("quota".to_owned()))?;
+    assert_eq!(after_drop, CouncilOutcome::WaitingForJudges);
+    assert_eq!(round.expected_judges.len(), 2);
+    assert!(round.is_reduced());
+    assert!(!round.degraded_single_family);
+
+    let first = judge(&mut snap, 0, vec![])?;
+    assert!(first.is_empty(), "{first:?}");
+    let done = judge(&mut snap, 1, vec![])?;
+    assert!(
+        !done
+            .iter()
+            .any(|a| matches!(a, SchedulerAction::OpenDecisionCard { .. })),
+        "3->2 distinct-family council must not pause: {done:?}"
+    );
+    assert!(
+        done.iter().any(|a| matches!(
+            a,
+            SchedulerAction::CompleteRun { waived_gates } if waived_gates.is_empty()
+        )),
+        "expected unwaived CompleteRun, got {done:?}"
+    );
+    assert_eq!(snap.state, RunState::Completed);
+    assert_eq!(snap.pause_reason, None);
+    assert!(snap.pending_card().is_none());
+    let round = snap.council.as_ref().ok_or("no council")?;
+    assert_eq!(round.status, CouncilStatus::Passed);
+    assert!(round.is_reduced());
+    assert!(!round.degraded_single_family);
     Ok(())
 }
 

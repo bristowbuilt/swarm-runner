@@ -124,18 +124,7 @@ async fn fix_round(
         bounce_feedback: bounce_feedback.map(ToOwned::to_owned),
     };
     let mut turn = TurnSpec::new(member.clone(), RoleId::Builder, worktree.clone(), step);
-    turn.brief = format!(
-        "Fix these confirmed defects with the smallest correct change (do not edit locked spec \
-         test files):\n{}",
-        describe(&findings)
-    );
-    if let Some(feedback) = bounce_feedback {
-        let _ = write!(
-            turn.brief,
-            "\n\nYour previous fix attempt did not land: {feedback}\nAddress this failure in \
-             this attempt."
-        );
-    }
+    turn.brief = format_fix_brief(&findings, bounce_feedback);
     turn.contract = reply_contract(SUBMIT_BUILD, r#"{"summary": "what was fixed"}"#);
     let Some(reply) = ctx.run_turn(&turn).await? else {
         return Ok(None);
@@ -160,6 +149,25 @@ async fn fix_round(
     }
     *fix_head = Some(head.clone());
     land_fix(ctx, &head).await.map(Some)
+}
+
+fn format_fix_brief(findings: &[&CouncilFinding], bounce_feedback: Option<&str>) -> String {
+    let mut brief = format!(
+        "Fix each confirmed defect below with the smallest correct change, and sweep sibling \
+         modules/screens for other instances of the same bug class so the next blind council \
+         round converges cleanly. Stay within the path fence (do not edit locked spec test files \
+         or protected swarm config) and keep every touched file within the project's line \
+         limits:\n{}",
+        describe(findings)
+    );
+    if let Some(feedback) = bounce_feedback {
+        let _ = write!(
+            brief,
+            "\n\nYour previous fix attempt did not land: {feedback}\nAddress this failure in \
+             this attempt."
+        );
+    }
+    brief
 }
 
 /// Locked spec files changed or deleted, or swarm config touched, by `from..head`.
@@ -192,4 +200,41 @@ async fn fix_violations(
         }
     }
     Ok(violations)
+}
+
+#[cfg(test)]
+mod tests {
+    use swarm_core::council::{AuditVerdict, CouncilFinding, FindingSeverity};
+    use swarm_core::ids::MemberName;
+    use swarm_core::types::ModelFamily;
+
+    use super::format_fix_brief;
+
+    #[test]
+    fn fix_brief_requests_bug_class_sweep_respects_fences_and_includes_audit_notes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let f = CouncilFinding {
+            id: 4,
+            judge_member: MemberName::parse("judge-1-1")?,
+            judge_family: ModelFamily::OpenAi,
+            severity: FindingSeverity::P1,
+            file_path: "src/screen_a.rs".to_owned(),
+            summary: "missing empty-state guard".to_owned(),
+            auditor: None,
+            audit_verdict: Some(AuditVerdict::Confirmed),
+            audit_note: Some("panics on empty slice".to_owned()),
+        };
+        let brief = format_fix_brief(&[&f], None);
+        assert!(brief.contains("sibling modules/screens"));
+        assert!(brief.contains("same bug class"));
+        assert!(brief.contains("path fence"));
+        assert!(brief.contains("locked spec test files"));
+        assert!(brief.contains("line limits"));
+        assert!(brief.contains("panics on empty slice"));
+        assert!(!brief.contains("previous fix attempt"));
+
+        let bounced = format_fix_brief(&[&f], Some("clippy failed"));
+        assert!(bounced.contains("previous fix attempt did not land: clippy failed"));
+        Ok(())
+    }
 }

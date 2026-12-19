@@ -39,6 +39,8 @@ const GENERATED_PATTERNS: &[&str] = &[
     "**/*.snap.new",
     "__snapshots__/**",
     "**/__snapshots__/**",
+    "Generated/**",
+    "**/Generated/**",
     "*.min.js",
     "**/*.min.js",
     "*.min.css",
@@ -108,4 +110,50 @@ fn is_always_hand_written(norm: &str) -> bool {
         || basename.eq_ignore_ascii_case(".swarm.toml")
         || norm == ".swarm"
         || norm.starts_with(".swarm/")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::classify_generated;
+
+    #[test]
+    fn classifies_generated_directories_and_keeps_project_pbxproj_hand_written() {
+        let linguist = BTreeSet::new();
+        assert_eq!(
+            classify_generated("Generated/Types.swift", &linguist, &[]).as_deref(),
+            Some("pattern `Generated/**`")
+        );
+        assert_eq!(
+            classify_generated(
+                "ios/Sources/VortaClient/Generated/Types.swift",
+                &linguist,
+                &[]
+            )
+            .as_deref(),
+            Some("pattern `**/Generated/**`")
+        );
+        assert_eq!(
+            classify_generated(
+                "ios/Sources/VortaClient/Generated/Nested/Client.swift",
+                &linguist,
+                &[]
+            )
+            .as_deref(),
+            Some("pattern `**/Generated/**`")
+        );
+        assert_eq!(
+            classify_generated("ios/Vorta.xcodeproj/project.pbxproj", &linguist, &[]),
+            None
+        );
+        assert_eq!(
+            classify_generated(
+                "ios/Sources/VortaClient/GeneratedHelper.swift",
+                &linguist,
+                &[]
+            ),
+            None
+        );
+    }
 }
