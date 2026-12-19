@@ -126,12 +126,12 @@ async fn open_with_github(
     git(&repo, &["add", "-A"])?;
     git(&repo, &["commit", "-q", "-m", "initial"])?;
     git(&repo, &["push", "-q", "-u", "origin", "main"])?;
+    let custom_bin_toml = serde_json::to_string(&custom_bin.to_string_lossy())?;
     write(
         &home,
         "owner-config.toml",
         &format!(
-            "[sandbox]\nmode = \"off\"\n\n[env]\npath = [\"{}\"]\npassthrough = [\"CARGO_MANIFEST_DIR\"]\n",
-            custom_bin.display()
+            "[sandbox]\nmode = \"off\"\n\n[env]\npath = [{custom_bin_toml}]\npassthrough = [\"CARGO_MANIFEST_DIR\"]\n"
         ),
     )?;
     let opts = base_engine_opts(&home, vec![DriverKind::ClaudeCli, DriverKind::CodexCli]);

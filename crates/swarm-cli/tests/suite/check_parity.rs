@@ -111,7 +111,7 @@ fn setup_freeze_repo(
            exit 1\n\
          fi\n\
          exit 0\n",
-        env_dump.display()
+        env_dump.to_string_lossy().replace('\\', "/")
     );
     write(
         repo,
@@ -291,13 +291,11 @@ fn doctor_baseline_reports_declared_path_red_on_base_and_cannot_run() -> Res<()>
     let home = tmp.path().join("hub");
     let extra_bin = tmp.path().join("extra-bin");
     std::fs::create_dir_all(&extra_bin)?;
+    let extra_bin_toml = serde_json::to_string(&extra_bin.to_string_lossy())?;
     write(
         &home,
         "config.toml",
-        &format!(
-            "[sandbox]\nmode = \"off\"\n\n[env]\npath = [\"{}\"]\n",
-            extra_bin.display()
-        ),
+        &format!("[sandbox]\nmode = \"off\"\n\n[env]\npath = [{extra_bin_toml}]\n"),
     )?;
     let home_s = home.to_str().ok_or("utf8")?;
 
@@ -402,14 +400,16 @@ fn doctor_baseline_and_cli_check_produce_structured_rust_jig_report_under_declar
         "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn legacy_broken() {\n        assert_eq!(add(1, 1), 2);\n    }\n}\n",
     )?;
 
-    let cargo_bin = std::env::var("HOME")
-        .map(|h| format!("{h}/.cargo/bin"))
+    let user_home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let cargo_bin = std::env::var_os("CARGO_HOME")
+        .map(|c| Path::new(&c).join("bin"))
+        .or_else(|| user_home.map(|h| Path::new(&h).join(".cargo/bin")))
         .unwrap_or_default();
-    write(
-        &home,
-        "config.toml",
-        &format!("[sandbox]\nmode = \"off\"\n\n[env]\npath = [\"{cargo_bin}\"]\n"),
-    )?;
+    let cfg = format!(
+        "[sandbox]\nmode = \"off\"\n\n[env]\npath = [{}]\n",
+        serde_json::to_string(&cargo_bin.to_string_lossy())?
+    );
+    write(&home, "config.toml", &cfg)?;
     let home_s = home.to_str().ok_or("utf8")?;
     let repo_s = repo.to_str().ok_or("utf8")?;
 

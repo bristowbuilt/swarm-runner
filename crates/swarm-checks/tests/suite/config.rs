@@ -136,7 +136,7 @@ async fn configured_repo_checks_run_with_base_sha_substitution_and_cache_separat
             "[project]\njigs = [\"pass\"]\n\n[checks]\n\
              fast = [[\"sh\", \"-c\", \"printf 'fast:%s:%s\\\\n' \\\"$1\\\" \\\"$2\\\" >> '{}'\", \"_\", \"{{base_sha}}\", \"literal={{base_sha}}\"]]\n\
              full = [[\"sh\", \"-c\", \"echo 'repo check boom' >&2; exit 2\"]]\n",
-            log.display()
+            log.to_string_lossy().replace('\\', "/")
         ),
     )?;
     let base = repo.commit("configured checks")?;
