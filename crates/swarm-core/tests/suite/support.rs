@@ -13,7 +13,7 @@ use swarm_core::ids::{
 use swarm_core::ports::{CheckStatus, RunRootState};
 use swarm_core::scheduler::{RunSnapshot, SchedulerAction, SchedulerEvent, WorkflowScheduler};
 use swarm_core::spec::{CriterionVerdict, RedTestEvidence, SpecState, SpecVerdict};
-use swarm_core::ticket::{Ticket, TicketState};
+use swarm_core::ticket::{Ticket, TicketState, ticket_requires_diff_review};
 use swarm_core::types::{BudgetConfig, ModelFamily, Rigour, UsageMetrics};
 
 pub(crate) type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -308,7 +308,7 @@ pub(crate) fn finish_ticket(
     }
     commit(snap, ticket_id, seed)?;
     fast_check(snap, ticket_id, seed, CheckStatus::Passed)?;
-    if snap.rigour.requires_ticket_review() {
+    if ticket_requires_diff_review(snap.rigour, &tid(ticket_id)?, &snap.tickets) {
         signoff(snap, ticket_id, seed, true)?;
     }
     let hashes = locked_hashes(snap);

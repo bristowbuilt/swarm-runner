@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::ids::{CommitSha, TicketId};
 use crate::paths::{normalize_repo_path, paths_overlap};
+use crate::types::Rigour;
 
 /// Maximum active (not `Merged` / `Cancelled`) tickets allowed in a run's DAG at once.
 pub const MAX_BATCH_TICKETS: usize = 16;
@@ -148,6 +149,20 @@ pub fn ready_ticket_ids(tickets: &[Ticket]) -> Vec<TicketId> {
         .filter(|t| t.depends_on.iter().all(|dep| merged.contains(dep)))
         .map(|t| t.id.clone())
         .collect()
+}
+
+/// Returns `true` when `ticket_id` requires per-ticket `DiffReview` / `DiffSignoff` under
+/// `rigour` (`Fast`/`Formal` always, `Standard` for non-leaf tickets, `Tweak` never).
+pub fn ticket_requires_diff_review(
+    rigour: Rigour,
+    ticket_id: &TicketId,
+    tickets: &[Ticket],
+) -> bool {
+    rigour.requires_ticket_review()
+        || (rigour == Rigour::Standard
+            && tickets
+                .iter()
+                .any(|t| t.state != TicketState::Cancelled && t.depends_on.contains(ticket_id)))
 }
 
 /// Builds a strictly ticket-scoped prompt containing only this ticket's details

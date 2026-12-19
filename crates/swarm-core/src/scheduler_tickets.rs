@@ -8,7 +8,9 @@ use crate::scheduler_messages::{DiffSignoffPayload, FastCheckPayload, SchedulerA
 use crate::scheduler_pause::check_environment_fault;
 use crate::scheduler_types::{CoordinatorException, RunSnapshot};
 use crate::spec::{RedTestEvidence, SpecRecord, SpecState, SpecVerdict};
-use crate::ticket::{MAX_REVISION_ROUNDS, Ticket, TicketState, ready_ticket_ids};
+use crate::ticket::{
+    MAX_REVISION_ROUNDS, Ticket, TicketState, ready_ticket_ids, ticket_requires_diff_review,
+};
 use crate::types::{RoleId, VerifierLens};
 
 pub(crate) fn schedule_ready_tickets(
@@ -235,7 +237,8 @@ pub(crate) fn handle_fast_check_completed(
         &payload.commit_sha,
         "FastCheckCompleted",
     )?;
-    let requires_review = snapshot.rigour.requires_ticket_review();
+    let requires_review =
+        ticket_requires_diff_review(snapshot.rigour, &payload.ticket_id, &snapshot.tickets);
     snapshot.proofs.push(ProofRecord {
         ticket_id: Some(payload.ticket_id.clone()),
         kind: ProofKind::FastCheck,
