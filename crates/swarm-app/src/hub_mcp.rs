@@ -5,11 +5,12 @@
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
+use swarm_core::config::RunModelsConfig;
 use swarm_core::controls::{Actor, ModelTarget};
 use swarm_core::error::CoreError;
 use swarm_core::ids::{DecisionCardId, MemberName, RepoId, RunId, TicketId};
 use swarm_core::ports::DriverKind;
-use swarm_core::types::{Rigour, RoleId};
+use swarm_core::types::{Rigour, RoleId, VerifierLens};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::dto::{
@@ -229,17 +230,22 @@ async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, A
 }
 
 fn reassign_request(a: &Args<'_>) -> Result<ReassignModelRequest, AppError> {
-    let target = match (a.opt_enum::<RoleId>("role")?, a.opt_str("member")?) {
-        (Some(role), None) => ModelTarget::Role(role),
-        (None, Some(raw)) => ModelTarget::Member(MemberName::parse(&raw)?),
-        (Some(_), Some(_)) => {
+    let target = match (
+        a.opt_enum::<RoleId>("role")?,
+        a.opt_enum::<VerifierLens>("lens")?,
+        a.opt_str("member")?,
+    ) {
+        (Some(role), None, None) => ModelTarget::Role(role),
+        (None, Some(lens), None) => ModelTarget::Lens(lens),
+        (None, None, Some(raw)) => ModelTarget::Member(MemberName::parse(&raw)?),
+        (None, None, None) => {
             return Err(AppError::InvalidInput(
-                "pass either 'role' or 'member', not both".to_owned(),
+                "one of 'role', 'lens', or 'member' is required".to_owned(),
             ));
         }
-        (None, None) => {
+        _ => {
             return Err(AppError::InvalidInput(
-                "either 'role' or 'member' is required".to_owned(),
+                "pass only one of 'role', 'lens', or 'member'".to_owned(),
             ));
         }
     };
@@ -263,6 +269,13 @@ fn gc_request(a: &Args<'_>) -> Result<GcRequest, AppError> {
 }
 
 fn launch_request(a: &Args<'_>) -> Result<LaunchRunRequest, AppError> {
+    let models = a
+        .opt_str("models")?
+        .map(|raw| {
+            serde_json::from_str::<RunModelsConfig>(&raw)
+                .map_err(|e| AppError::InvalidInput(format!("invalid 'models' JSON: {e}")))
+        })
+        .transpose()?;
     Ok(LaunchRunRequest {
         repo_id: a.id("repo_id", RepoId::parse)?,
         title: a.opt_str("title")?.unwrap_or_default(),
@@ -277,6 +290,7 @@ fn launch_request(a: &Args<'_>) -> Result<LaunchRunRequest, AppError> {
             .filter(|f| !f.is_empty())
             .map(str::to_owned)
             .collect(),
+        models,
     })
 }
 

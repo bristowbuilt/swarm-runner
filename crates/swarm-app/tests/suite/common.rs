@@ -178,6 +178,7 @@ pub(crate) async fn register_and_launch(
                 rigour,
                 max_cost_usd,
                 opt_in_flags: BTreeSet::new(),
+                models: None,
             },
             Actor::Owner,
         )

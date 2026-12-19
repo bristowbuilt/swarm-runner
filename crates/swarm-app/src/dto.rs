@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use swarm_core::baseline::FailureSignature;
+use swarm_core::config::RunModelsConfig;
 use swarm_core::controls::{ModelReassignmentInput, ModelTarget, RunControlsView};
 use swarm_core::council::CouncilRound;
 use swarm_core::gates::ProofRecord;
@@ -73,6 +74,9 @@ pub struct LaunchRunRequest {
     /// Opt-in project check flags (`benchmark`, `visual`, ...).
     #[serde(default)]
     pub opt_in_flags: BTreeSet<String>,
+    /// Optional per-run model overrides (`default`, `roles`, `lenses`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models: Option<RunModelsConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
