@@ -447,9 +447,7 @@ mod tests {
             ..EffectiveConfig::default()
         };
         config.role_models.insert(RoleId::Verifier, verifier_o);
-        config
-            .lens_models
-            .insert(VerifierLens::BlindJudge, judge_o);
+        config.lens_models.insert(VerifierLens::BlindJudge, judge_o);
 
         let drivers = [DriverKind::ClaudeCli, DriverKind::Acp];
         let pool = configured_models(&config, &drivers);
