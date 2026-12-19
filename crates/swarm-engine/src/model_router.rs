@@ -59,8 +59,8 @@ pub(crate) struct RouteRequest<'a> {
 /// The model a zero-config Hub uses for an installed agent CLI.
 pub fn default_model_for(driver: DriverKind) -> RoleModelOverride {
     let (provider, model) = match driver {
-        DriverKind::CodexCli => ("openai", "gpt-5-codex"),
-        DriverKind::Acp => ("antigravity", "gemini-3-pro"),
+        DriverKind::CodexCli => ("openai", "gpt-5.4"),
+        DriverKind::Acp => ("antigravity", "gemini-4-neon-medium"),
         DriverKind::ClaudeCli | DriverKind::PiRpc => ("anthropic", "sonnet"),
     };
     RoleModelOverride {
@@ -360,7 +360,7 @@ mod tests {
             pairs,
             [
                 (DriverKind::ClaudeCli, "sonnet"),
-                (DriverKind::Acp, "gemini-3-pro")
+                (DriverKind::Acp, "gemini-4-neon-medium")
             ]
         );
         let req = RouteRequest {
@@ -374,7 +374,12 @@ mod tests {
             override_family_rule: false,
         };
         let picked = route(&config, &[DriverKind::CodexCli], &req)?;
-        assert_eq!(picked.model, "gpt-5-codex");
+        assert_eq!(picked.model, "gpt-5.4");
+        let pi = default_model_for(DriverKind::PiRpc);
+        assert_eq!(
+            (pi.provider.as_str(), pi.model.as_str()),
+            ("anthropic", "sonnet")
+        );
         Ok(())
     }
 
