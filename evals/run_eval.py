@@ -136,7 +136,13 @@ def _copy_safe_tree(src: Path, dst: Path) -> None:
             if fp.is_symlink():
                 raise RuntimeError(f"refusing symlink in fixture: {fp}")
             if not _is_forbidden_name(f):
-                shutil.copy2(fp, dst / rel / f)
+                dst_fp = dst / rel / f
+                data = fp.read_bytes()
+                if b"\x00" not in data and b"\r\n" in data:
+                    dst_fp.write_bytes(data.replace(b"\r\n", b"\n"))
+                    shutil.copystat(fp, dst_fp)
+                else:
+                    shutil.copy2(fp, dst_fp)
 
 
 def _canonical(case_key: str) -> str:
