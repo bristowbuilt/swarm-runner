@@ -104,19 +104,38 @@ fn protected_check_paths_fences_base_scripts_but_not_manifests_or_dirs() {
         fast: vec![
             w("python3 -B ./scripts/verify_contract.py --base {base_sha}"),
             w("cargo test --manifest-path Cargo.toml"),
+            w("cargo test --test contract_and_ios_acceptance -- --test arg"),
         ],
         full: vec![
             w("sh scripts/verify_contract.py"),
             w("sh tools/gate.sh Package.swift ios/Package.swift Makefile"),
             w("xcodebuild -project ios/App.xcodeproj/project.pbxproj tests"),
+            w("cargo nextest run --test=my_harness"),
+            w("cargo +nightly test --test=root_suite"),
+            w("cargo nextest run --test nested_h"),
+            w("cargo clippy --test unguarded"),
         ],
     };
-    let base = w(
-        "Cargo.toml Package.swift ios/Package.swift Makefile ios/App.xcodeproj/project.pbxproj scripts/verify_contract.py tools/gate.sh tests/smoke.rs",
-    );
+    let base = w(concat!(
+        "Cargo.toml Package.swift ios/Package.swift Makefile ios/App.xcodeproj/project.pbxproj ",
+        "scripts/verify_contract.py tools/gate.sh tests/smoke.rs ",
+        "crates/api/tests/contract_and_ios_acceptance.rs crates/b/tests/nested_h.rs ",
+        "tests/my_harness.rs tests/root_suite.rs tests/arg.rs tests/unguarded.rs",
+    ));
     let protected = protected_check_paths(&checks, &base);
-    assert_eq!(protected, w("scripts/verify_contract.py tools/gate.sh"));
-    assert!(verify_protected_check_paths(&w("src/lib.rs Cargo.toml"), &protected).is_ok());
+    let expected = w(concat!(
+        "crates/api/tests/contract_and_ios_acceptance.rs crates/b/tests/nested_h.rs ",
+        "scripts/verify_contract.py tests/my_harness.rs tests/root_suite.rs tools/gate.sh",
+    ));
+    assert_eq!(protected, expected);
+    assert!(
+        verify_protected_check_paths(
+            &w("src/lib.rs Cargo.toml tests/arg.rs tests/unguarded.rs"),
+            &protected,
+        )
+        .is_ok()
+    );
+    assert!(verify_protected_check_paths(&w("tests/my_harness.rs"), &protected).is_err());
     let errs = verify_protected_check_paths(&w("./Scripts/VERIFY_CONTRACT.py"), &protected)
         .err()
         .unwrap_or_default();

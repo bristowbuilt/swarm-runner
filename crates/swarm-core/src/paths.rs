@@ -323,8 +323,57 @@ fn is_editable_project_manifest(norm_path: &str) -> bool {
             .any(|seg| seg.ends_with(".xcodeproj") || seg.ends_with(".xcworkspace"))
 }
 
+fn cargo_test_args_start(cmd: &[String]) -> Option<usize> {
+    let bin = cmd.first()?.rsplit(['/', '\\']).next()?;
+    if bin != "cargo" && bin != "cargo.exe" {
+        return None;
+    }
+    let mut i = 1;
+    while cmd.get(i).is_some_and(|arg| arg.starts_with('+')) {
+        i += 1;
+    }
+    match (cmd.get(i).map(String::as_str), cmd.get(i + 1).map(String::as_str)) {
+        (Some("test"), _) => Some(i + 1),
+        (Some("nextest"), Some("run")) => Some(i + 2),
+        _ => None,
+    }
+}
+
+fn is_valid_test_target(target: &str) -> bool {
+    !target.is_empty()
+        && !target.starts_with('-')
+        && !target.contains(['/', '\\', '\0'])
+        && target != "."
+        && target != ".."
+}
+
+fn collect_cargo_test_targets<'a>(cmd: &'a [String], targets: &mut BTreeSet<&'a str>) {
+    let Some(mut i) = cargo_test_args_start(cmd) else {
+        return;
+    };
+    while let Some(arg) = cmd.get(i) {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--test"
+            && let Some(target) = cmd.get(i + 1).map(String::as_str)
+            && is_valid_test_target(target)
+        {
+            targets.insert(target);
+            i += 2;
+            continue;
+        }
+        if let Some(t) = arg.strip_prefix("--test=").filter(|s| is_valid_test_target(s)) {
+            targets.insert(t);
+        }
+        i += 1;
+    }
+}
+
 /// Sorted, deduplicated normalized repo-relative files referenced in `checks.fast` or
 /// `checks.full` argv tokens that exist in `base_files`, excluding standard editable manifests.
+/// Also protects committed `tests/<target>.rs` and `**/tests/<target>.rs` files referenced
+/// via `cargo test` or `cargo nextest run` `--test <target>` / `--test=<target>`.
 pub fn protected_check_paths(checks: &ChecksConfig, base_files: &[String]) -> Vec<String> {
     let base_set: BTreeSet<String> = base_files
         .iter()
@@ -334,12 +383,31 @@ pub fn protected_check_paths(checks: &ChecksConfig, base_files: &[String]) -> Ve
         return Vec::new();
     }
     let mut protected = BTreeSet::new();
-    for arg in checks.fast.iter().chain(&checks.full).flatten() {
-        if let Some(norm) = normalize_repo_path(arg)
-            && base_set.contains(&norm)
-            && !is_editable_project_manifest(&norm)
-        {
-            protected.insert(norm);
+    let mut test_targets = BTreeSet::new();
+    for cmd in checks.fast.iter().chain(&checks.full) {
+        for arg in cmd {
+            if let Some(norm) = normalize_repo_path(arg)
+                && base_set.contains(&norm)
+                && !is_editable_project_manifest(&norm)
+            {
+                protected.insert(norm);
+            }
+        }
+        collect_cargo_test_targets(cmd, &mut test_targets);
+    }
+    if !test_targets.is_empty() {
+        let patterns: Vec<(String, String)> = test_targets
+            .into_iter()
+            .map(|t| (format!("tests/{t}.rs"), format!("/tests/{t}.rs")))
+            .collect();
+        for file in &base_set {
+            if !is_editable_project_manifest(file)
+                && patterns
+                    .iter()
+                    .any(|(exact, suffix)| file == exact || file.ends_with(suffix))
+            {
+                protected.insert(file.clone());
+            }
         }
     }
     protected.into_iter().collect()
