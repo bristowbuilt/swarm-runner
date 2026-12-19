@@ -15,3 +15,16 @@ max_concurrent_build_jobs = 4
 [ratchet]
 exclude_dirs = ["target", "desktop/target", "desktop/gen", ".git", "packs"]
 max_file_lines = 500
+
+[checks]
+fast = [
+  ["python3", "-B", "scripts/check_v2_limits.py"],
+]
+full = [
+  ["python3", "-B", "scripts/check_v2_limits.py"],
+  ["python3", "-B", "evals/run_eval.py", "--verify-fixtures", "--json"],
+]
+
+[planning]
+integration_paths = ["Cargo.toml", "Cargo.lock"]
+notes = "Every .rs/.ts/.tsx under crates/ and ui/src/ must stay <= 500 LOC. Keep crates/swarm-core pure (only serde + thiserror, no std I/O/runtime modules). Split independent fixes into disjoint module/crate slices and extract helper modules rather than growing near-500-LOC files."
