@@ -18,7 +18,7 @@ pub(crate) enum SchemaSpec {
 pub(crate) const HUB_MIGRATIONS: &[&str] = &[HUB_V1, HUB_V2];
 
 /// Current `run.db` schema version.
-pub(crate) const RUN_SCHEMA_VERSION: usize = 12;
+pub(crate) const RUN_SCHEMA_VERSION: usize = 13;
 
 /// Single folded schema spec for `run.db`.
 pub(crate) const RUN_SCHEMA_SPEC: SchemaSpec = SchemaSpec::Exact {
@@ -121,6 +121,7 @@ CREATE TABLE run_meta (
     held_json TEXT NOT NULL DEFAULT '[]',
     step_reruns_json TEXT NOT NULL DEFAULT '{}',
     model_reassignments_json TEXT NOT NULL DEFAULT '[]',
+    models_override_json TEXT,
     reduced_councils_json TEXT NOT NULL DEFAULT '[]',
     baseline_json TEXT NOT NULL DEFAULT '{\"status\":\"pending\"}',
     pre_split_tickets_json TEXT,

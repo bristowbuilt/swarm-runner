@@ -136,6 +136,16 @@ const SNAPSHOT_CASES: &[(&str, &str, &str)] = &[
         "run_meta",
         "verify_sandbox_override",
     ),
+    (
+        "UPDATE run_meta SET models_override_json = '{bad'",
+        "run_meta",
+        "models_override_json",
+    ),
+    (
+        "UPDATE run_meta SET models_override_json = '{\"unknown\":1}'",
+        "run_meta",
+        "models_override_json",
+    ),
 ];
 
 #[tokio::test]

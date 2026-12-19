@@ -24,9 +24,9 @@ const META_COLS: &str = "run_id, repo_id, rigour, state, paused_from, pause_reas
     run_root_head, code_tree_oid, unreviewed_commits, changed_file_count, cli_override_reason, \
     verify_sandbox_override, current_spec_file_hashes_json, ticket_builders_json, \
     completed_council_fix_rounds, next_decision_seq, next_council_seq, active_council_id, \
-    held_json, step_reruns_json, model_reassignments_json, reduced_councils_json, \
-    baseline_json, pre_split_tickets_json, initial_max_turns_per_worker, peak_member_turns, \
-    unreported_cost_turns";
+    held_json, step_reruns_json, model_reassignments_json, models_override_json, \
+    reduced_councils_json, baseline_json, pre_split_tickets_json, initial_max_turns_per_worker, \
+    peak_member_turns, unreported_cost_turns";
 const TICKET_COLS: &str = "id, ord, title, goal, state, owned_paths, depends_on, \
     acceptance_scenarios_json, base_sha, head_sha, merged_sha, revision_count, updated_at";
 const SPEC_COLS: &str = "id, ord, ticket_id, version, author, commit_sha, test_paths, \
@@ -291,7 +291,7 @@ fn save_meta(tx: &Transaction<'_>, s: &RunSnapshot) -> Result<(), StoreError> {
         &format!(
             "INSERT OR REPLACE INTO run_meta (singleton_id, {META_COLS}) VALUES (1, ?1, ?2, ?3, \
              ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, \
-             ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31)"
+             ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)"
         ),
         params![
             s.run_id.as_str(),
@@ -323,6 +323,7 @@ fn save_meta(tx: &Transaction<'_>, s: &RunSnapshot) -> Result<(), StoreError> {
             json(&s.held)?,
             json(&s.step_reruns)?,
             json(&s.model_reassignments)?,
+            s.models_override.as_ref().map(json).transpose()?,
             json(&s.reduced_councils)?,
             json(&s.baseline)?,
             s.pre_split_tickets.as_ref().map(json).transpose()?,
@@ -366,7 +367,7 @@ fn meta_from_row(row: &Row<'_>) -> Result<(RunSnapshot, Option<String>), StoreEr
         held: c.json("held_json")?,
         step_reruns: c.json("step_reruns_json")?,
         model_reassignments: c.json("model_reassignments_json")?,
-        models_override: None,
+        models_override: c.opt_json("models_override_json")?,
         reduced_councils: c.json("reduced_councils_json")?,
         baseline: c.json("baseline_json")?,
         pre_split_tickets: c.opt_json("pre_split_tickets_json")?,

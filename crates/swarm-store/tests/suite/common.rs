@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use swarm_core::config::{ResolvedRunModels, RoleModelOverride};
 use swarm_core::council::{
     AuditVerdict, CouncilFinding, CouncilRound, CouncilStatus, FindingSeverity,
 };
@@ -10,11 +11,13 @@ use swarm_core::gates::{DecisionCard, DecisionKind, DecisionStatus, ProofKind, P
 use swarm_core::ids::{
     CommitSha, DecisionCardId, MemberName, RepoId, RunId, SpecId, TicketId, TreeOid,
 };
-use swarm_core::ports::CheckStatus;
+use swarm_core::ports::{CheckStatus, DriverKind};
 use swarm_core::scheduler::{PauseReason, RunSnapshot, RunState};
 use swarm_core::spec::{CriterionVerdict, RedTestEvidence, SpecRecord, SpecState, SpecVerdict};
 use swarm_core::ticket::{Ticket, TicketState};
-use swarm_core::types::{BudgetConfig, ModelFamily, Rigour, SandboxMode, UsageMetrics};
+use swarm_core::types::{
+    BudgetConfig, ModelFamily, Rigour, RoleId, SandboxMode, UsageMetrics, VerifierLens,
+};
 use swarm_store::{HubStore, RunStore};
 use tempfile::TempDir;
 
@@ -242,6 +245,35 @@ pub(crate) fn council(round_id: &str, fix_round: u32) -> Res<CouncilRound> {
     })
 }
 
+fn models_override() -> ResolvedRunModels {
+    ResolvedRunModels {
+        default: Some(RoleModelOverride {
+            driver: DriverKind::ClaudeCli,
+            provider: "anthropic".to_owned(),
+            model: "claude-sonnet-4-5".to_owned(),
+            command: None,
+        }),
+        roles: BTreeMap::from([(
+            RoleId::Builder,
+            RoleModelOverride {
+                driver: DriverKind::CodexCli,
+                provider: "openai".to_owned(),
+                model: "gpt-5.4".to_owned(),
+                command: Some(vec!["/opt/codex".to_owned(), "--profile".to_owned()]),
+            },
+        )]),
+        lenses: BTreeMap::from([(
+            VerifierLens::BlindJudge,
+            RoleModelOverride {
+                driver: DriverKind::Acp,
+                provider: "google".to_owned(),
+                model: "gemini-2.5-pro".to_owned(),
+                command: None,
+            },
+        )]),
+    }
+}
+
 /// A snapshot exercising every `RunSnapshot` field, lifecycle state, and ordering edge.
 pub(crate) fn populated_snapshot() -> Res<RunSnapshot> {
     let mut snap = RunSnapshot::new(
@@ -334,6 +366,7 @@ pub(crate) fn populated_snapshot() -> Res<RunSnapshot> {
     snap.completed_council_fix_rounds = 1;
     snap.cli_override_reason = Some("owner said so".to_owned());
     snap.verify_sandbox_override = Some(SandboxMode::Enforced);
+    snap.models_override = Some(models_override());
     snap.next_decision_seq = 4;
     snap.next_council_seq = 2;
     Ok(snap)
