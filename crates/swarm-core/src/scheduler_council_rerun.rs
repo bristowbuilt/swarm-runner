@@ -271,6 +271,7 @@ pub(crate) fn prepare_council_rerun(
             round_id,
             confirmed_finding_ids,
             head,
+            bounce_feedback,
         } => {
             let status = active_round_mut(snapshot, &round_id)?.status;
             if status != CouncilStatus::Fixing {
@@ -282,6 +283,7 @@ pub(crate) fn prepare_council_rerun(
                 round_id,
                 confirmed_finding_ids,
                 head,
+                bounce_feedback,
             })
         }
         other => Err(refuse(format!(

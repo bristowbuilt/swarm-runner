@@ -298,6 +298,7 @@ impl WorkflowScheduler {
                         round_id: round_id.clone(),
                         confirmed_finding_ids: Vec::new(),
                         head: None,
+                        bounce_feedback: None,
                     });
                 }
                 handle_council_fix_merged(snapshot, &round_id, run_root)

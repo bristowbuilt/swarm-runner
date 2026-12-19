@@ -228,6 +228,7 @@ fn council_actions(snapshot: &RunSnapshot) -> Vec<SchedulerAction> {
                 .map(|f| f.id)
                 .collect(),
             head: None,
+            bounce_feedback: None,
         }],
         CouncilStatus::Passed | CouncilStatus::Escalated => Vec::new(),
     }

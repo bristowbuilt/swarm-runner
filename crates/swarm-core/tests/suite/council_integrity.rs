@@ -1,0 +1,300 @@
+//! Blind-council fix recovery (bounces, escalation, append rejection) and the single-family
+//! auto-pass block.
+
+use swarm_core::council::{AuditVerdict, CouncilStatus, FindingSeverity};
+use swarm_core::gates::{DecisionKind, ProofKind, ProofRecord};
+use swarm_core::ports::CheckStatus;
+use swarm_core::scheduler::{
+    CoordinatorException, PauseReason, RunSnapshot, RunState, SchedulerAction, SchedulerEvent,
+};
+use swarm_core::types::{ModelFamily, Rigour};
+
+use crate::controls::approve_choice;
+use crate::support::{
+    R, TS, adv, audit, finding, finish_ticket, judge, launch, member, no_coordinator_wake,
+    opened_card, pass_final_checks, sha, snapshot, three_families, ticket, tree, two_families,
+};
+
+/// A council with one confirmed P1 finding, awaiting its fix (`Fixing`).
+fn fixing(families: &[ModelFamily], max_fix_rounds: u32) -> R<RunSnapshot> {
+    let mut snap = snapshot(Rigour::Standard, families, &[])?;
+    snap.budget.max_council_fix_rounds = Some(max_fix_rounds);
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    finish_ticket(&mut snap, "t1", "unused", '1')?;
+    pass_final_checks(&mut snap)?;
+    judge(&mut snap, 0, vec![finding(FindingSeverity::P1, "src/a.rs")])?;
+    let n = snap
+        .council
+        .as_ref()
+        .ok_or("no council")?
+        .expected_judges
+        .len();
+    for idx in 1..n {
+        judge(&mut snap, idx, vec![])?;
+    }
+    audit(&mut snap, 1, "auditor-1", AuditVerdict::Confirmed)?;
+    assert_eq!(
+        snap.council.as_ref().map(|c| c.status),
+        Some(CouncilStatus::Fixing)
+    );
+    Ok(snap)
+}
+
+fn bounce(
+    snap: &mut RunSnapshot,
+    detail: &str,
+    check: Option<ProofRecord>,
+) -> R<Vec<SchedulerAction>> {
+    let round_id = snap.council.as_ref().ok_or("no council")?.id.clone();
+    Ok(adv(
+        snap,
+        SchedulerEvent::CouncilFixBounced {
+            round_id,
+            detail: detail.to_owned(),
+            head: None,
+            check,
+        },
+    )?)
+}
+
+fn proof(status: CheckStatus) -> R<ProofRecord> {
+    Ok(ProofRecord {
+        ticket_id: None,
+        kind: ProofKind::FullCheck,
+        commit_sha: sha('9')?,
+        code_tree_oid: tree('9')?,
+        actor: member("broker")?,
+        passed: false,
+        status,
+        summary: "fix check".to_owned(),
+        output: None,
+        duration_ms: 0,
+        env_keys: Vec::new(),
+        inherited_from_baseline: false,
+        created_at_utc: TS.to_owned(),
+    })
+}
+
+#[test]
+fn non_environment_bounces_retry_with_feedback_without_waking_the_coordinator() -> R {
+    for check in [None, Some(proof(CheckStatus::Failed)?)] {
+        let mut snap = fixing(&three_families(), 2)?;
+        let actions = bounce(&mut snap, "the fix broke the path fence: x", check)?;
+        assert!(no_coordinator_wake(&actions), "{actions:?}");
+        assert!(matches!(
+            actions.as_slice(),
+            [SchedulerAction::StartCouncilFixRound {
+                confirmed_finding_ids, head: None, bounce_feedback: Some(fb), ..
+            }] if confirmed_finding_ids == &[1] && fb.contains("path fence")
+        ));
+        let round = snap.council.as_ref().ok_or("no council")?;
+        assert_eq!((round.fix_round, round.status), (1, CouncilStatus::Fixing));
+        assert_eq!(snap.state, RunState::BlindCouncil);
+    }
+    Ok(())
+}
+
+#[test]
+fn exhausted_bounces_escalate_with_card_and_grant_restarts_the_fix() -> R {
+    let mut snap = fixing(&three_families(), 1)?;
+    bounce(&mut snap, "merge conflict", None)?;
+    let actions = bounce(&mut snap, "the fix changed nothing", None)?;
+    assert!(no_coordinator_wake(&actions), "{actions:?}");
+    let card_id = opened_card(&actions)?;
+    assert_eq!(
+        snap.council.as_ref().map(|c| c.status),
+        Some(CouncilStatus::Escalated)
+    );
+    assert_eq!(snap.pause_reason, Some(PauseReason::CouncilEscalated));
+    let card = snap.pending_card().ok_or("no card")?.clone();
+    assert_eq!(card.kind, DecisionKind::CouncilEscalation);
+    assert!(card.body.contains("[1]") && card.body.contains("the fix changed nothing"));
+    assert_eq!(
+        card.options,
+        vec![
+            "Grant One More Fix Round",
+            "Re-run Judges",
+            "Waive Blind Council",
+            "Cancel Run"
+        ]
+    );
+    let granted = approve_choice(&mut snap, &card_id, "Grant One More Fix Round")?;
+    assert!(granted.iter().any(|a| matches!(
+        a,
+        SchedulerAction::StartCouncilFixRound { confirmed_finding_ids, .. }
+            if confirmed_finding_ids == &[1]
+    )));
+    assert_eq!(
+        snap.council.as_ref().map(|c| c.status),
+        Some(CouncilStatus::Fixing)
+    );
+    Ok(())
+}
+
+#[test]
+fn environment_bounce_pauses_and_relands_same_head_unchanged() -> R {
+    let mut snap = fixing(&three_families(), 2)?;
+    let round_id = snap.council.as_ref().ok_or("no council")?.id.clone();
+    let head = Some(sha('8')?);
+    let actions = adv(
+        &mut snap,
+        SchedulerEvent::CouncilFixBounced {
+            round_id: round_id.clone(),
+            detail: "env".to_owned(),
+            head: head.clone(),
+            check: Some(proof(CheckStatus::EnvironmentFailure)?),
+        },
+    )?;
+    assert!(no_coordinator_wake(&actions), "{actions:?}");
+    opened_card(&actions)?;
+    assert_eq!(snap.pause_reason, Some(PauseReason::EnvironmentFault));
+    assert_eq!(snap.council.as_ref().map(|c| c.fix_round), Some(0));
+    let reruns: Vec<_> = snap
+        .decisions
+        .iter()
+        .flat_map(|c| c.reruns.iter().map(|r| r.action.clone()))
+        .collect();
+    assert!(reruns.contains(&SchedulerAction::StartCouncilFixRound {
+        round_id,
+        confirmed_finding_ids: vec![1],
+        head,
+        bounce_feedback: None,
+    }));
+    assert!(!actions.iter().any(|a| matches!(
+        a,
+        SchedulerAction::WakeCoordinatorException(CoordinatorException::FinalCheckFailed { .. })
+    )));
+    Ok(())
+}
+
+#[test]
+fn tickets_appended_is_rejected_while_fixing_and_keeps_findings() -> R {
+    let mut snap = fixing(&three_families(), 2)?;
+    let append = SchedulerEvent::TicketsAppended {
+        tickets: vec![ticket("t2", &["src/b.rs"], &[])?],
+    };
+    assert!(adv(&mut snap, append).is_err());
+    let round = snap.council.as_ref().ok_or("council wiped")?;
+    assert_eq!(round.status, CouncilStatus::Fixing);
+    assert_eq!(round.findings.len(), 1);
+    assert_eq!(snap.state, RunState::BlindCouncil);
+    Ok(())
+}
+
+fn council_with(families: &[ModelFamily]) -> R<RunSnapshot> {
+    let mut snap = snapshot(Rigour::Standard, families, &[])?;
+    launch(&mut snap, vec![ticket("t1", &["src/a.rs"], &[])?])?;
+    finish_ticket(&mut snap, "t1", "unused", '1')?;
+    pass_final_checks(&mut snap)?;
+    Ok(snap)
+}
+
+#[test]
+fn multi_family_councils_auto_complete_without_findings() -> R {
+    let distinct = [
+        ModelFamily::Claude,
+        ModelFamily::Gemini,
+        ModelFamily::OpenAi,
+    ];
+    for families in [two_families(), three_families(), distinct.to_vec()] {
+        let mut snap = council_with(&families)?;
+        let n = snap
+            .council
+            .as_ref()
+            .ok_or("no council")?
+            .expected_judges
+            .len();
+        assert!(n >= 2);
+        let mut last = Vec::new();
+        for idx in 0..n {
+            last = judge(&mut snap, idx, vec![])?;
+        }
+        assert!(
+            last.iter()
+                .any(|a| matches!(a, SchedulerAction::CompleteRun { .. })),
+            "{last:?}"
+        );
+        assert_eq!(snap.state, RunState::Completed);
+    }
+    Ok(())
+}
+
+#[test]
+fn single_family_council_pauses_on_card_until_waived_or_rerun() -> R {
+    let mut snap = council_with(&[ModelFamily::Gemini])?;
+    let done = judge(&mut snap, 0, vec![])?;
+    let card_id = opened_card(&done)?;
+    assert!(
+        !done
+            .iter()
+            .any(|a| matches!(a, SchedulerAction::CompleteRun { .. }))
+    );
+    assert_eq!(snap.state, RunState::Paused);
+    assert_eq!(snap.pause_reason, Some(PauseReason::CouncilEscalated));
+    let card = snap.pending_card().ok_or("no card")?.clone();
+    assert_eq!(card.gate_id.as_deref(), Some("blind_council_passed"));
+    assert!(
+        card.body.contains("same model family as the builders"),
+        "{}",
+        card.body
+    );
+    assert_eq!(
+        card.options,
+        vec!["Re-run Judges", "Waive Blind Council", "Cancel Run"]
+    );
+
+    // Re-run with a still-single-family pool starts a fresh round and pauses again.
+    let mut rerun = snap.clone();
+    let started = approve_choice(&mut rerun, &card_id, "Re-run Judges")?;
+    assert!(
+        started
+            .iter()
+            .any(|a| matches!(a, SchedulerAction::StartBlindCouncil { .. }))
+    );
+    assert_eq!(
+        rerun.council.as_ref().map(|c| c.id.as_str()),
+        Some("council-2")
+    );
+    let again = judge(&mut rerun, 0, vec![])?;
+    opened_card(&again)?;
+
+    let waived = approve_choice(&mut snap, &card_id, "Waive Blind Council")?;
+    assert!(waived.iter().any(|a| matches!(
+        a,
+        SchedulerAction::CompleteRun { waived_gates } if waived_gates.iter().any(|g| g == "blind_council_passed")
+    )));
+    assert_eq!(snap.state, RunState::Completed);
+    Ok(())
+}
+
+#[test]
+fn reduced_three_to_one_council_pauses_instead_of_passing() -> R {
+    let distinct = [
+        ModelFamily::Claude,
+        ModelFamily::Gemini,
+        ModelFamily::OpenAi,
+    ];
+    let mut snap = council_with(&distinct)?;
+    let round = snap.council.as_mut().ok_or("no council")?;
+    // Owner dropped two judges: only one active judge and family remain.
+    round.expected_judges.truncate(1);
+    round.submitted_judges.clear();
+    round.degraded_single_family = true;
+    round
+        .dropped_judges
+        .push(swarm_core::controls::DroppedJudge {
+            member: member("judge-1-2")?,
+            family: ModelFamily::Gemini,
+            reason: Some("quota".to_owned()),
+        });
+    let done = judge(&mut snap, 0, vec![])?;
+    opened_card(&done)?;
+    assert_eq!(snap.state, RunState::Paused);
+    assert!(
+        snap.pending_card()
+            .ok_or("no card")?
+            .body
+            .contains("single family"),
+    );
+    Ok(())
+}

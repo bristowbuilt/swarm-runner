@@ -389,6 +389,9 @@ pub enum SchedulerAction {
         /// A fix commit already made: land it again instead of asking for a new fix.
         #[serde(default)]
         head: Option<CommitSha>,
+        /// Why the previous fix attempt failed to land; shown to the builder in its brief.
+        #[serde(default)]
+        bounce_feedback: Option<String>,
     },
     OpenDecisionCard {
         card_id: DecisionCardId,

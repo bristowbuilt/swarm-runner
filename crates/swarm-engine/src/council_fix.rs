@@ -2,6 +2,7 @@
 //! the round's head, subject to the path fence, and lands through the speculative merge train.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use swarm_core::council::{CouncilFinding, CouncilRound};
@@ -30,6 +31,7 @@ pub(crate) async fn fix(
     round_id: &str,
     confirmed: &[u64],
     head: Option<&CommitSha>,
+    bounce_feedback: Option<&str>,
 ) -> Result<(), EngineError> {
     let Some(round) = active_round(ctx, round_id) else {
         return Ok(());
@@ -42,7 +44,15 @@ pub(crate) async fn fix(
         if ctx.workspaces.builders_dir().join(fix_id.as_str()).exists() {
             ctx.workspaces.remove_ticket_worktree(&fix_id).await?;
         }
-        fix_round(ctx, &round, confirmed, &fix_id, &mut fix_head).await
+        fix_round(
+            ctx,
+            &round,
+            confirmed,
+            &fix_id,
+            bounce_feedback,
+            &mut fix_head,
+        )
+        .await
     };
     let (event, succeeded, err) = match landed {
         Ok(Some(Landing::Landed(run_root, check))) => (
@@ -97,6 +107,7 @@ async fn fix_round(
     round: &CouncilRound,
     confirmed: &[u64],
     fix_id: &TicketId,
+    bounce_feedback: Option<&str>,
     fix_head: &mut Option<CommitSha>,
 ) -> Result<Option<Landing>, EngineError> {
     let findings: Vec<&CouncilFinding> = round
@@ -110,6 +121,7 @@ async fn fix_round(
         round_id: round.id.clone(),
         confirmed_finding_ids: confirmed.to_vec(),
         head: None,
+        bounce_feedback: bounce_feedback.map(ToOwned::to_owned),
     };
     let mut turn = TurnSpec::new(member.clone(), RoleId::Builder, worktree.clone(), step);
     turn.brief = format!(
@@ -117,6 +129,13 @@ async fn fix_round(
          test files):\n{}",
         describe(&findings)
     );
+    if let Some(feedback) = bounce_feedback {
+        let _ = write!(
+            turn.brief,
+            "\n\nYour previous fix attempt did not land: {feedback}\nAddress this failure in \
+             this attempt."
+        );
+    }
     turn.contract = reply_contract(SUBMIT_BUILD, r#"{"summary": "what was fixed"}"#);
     let Some(reply) = ctx.run_turn(&turn).await? else {
         return Ok(None);

@@ -480,10 +480,13 @@ impl CouncilRound {
             CouncilOutcome::WaitingForJudges => CouncilStatus::Judging,
             CouncilOutcome::NeedsTraceAudit => CouncilStatus::Auditing,
             CouncilOutcome::TriggerFixRound { .. } => CouncilStatus::Fixing,
-            CouncilOutcome::Passed { .. } => CouncilStatus::Passed,
-            CouncilOutcome::EscalateToOwner { .. } | CouncilOutcome::IncompleteCoverage { .. } => {
-                CouncilStatus::Escalated
+            CouncilOutcome::Passed {
+                degraded_single_family: true,
+                ..
             }
+            | CouncilOutcome::EscalateToOwner { .. }
+            | CouncilOutcome::IncompleteCoverage { .. } => CouncilStatus::Escalated,
+            CouncilOutcome::Passed { .. } => CouncilStatus::Passed,
         };
     }
 }
