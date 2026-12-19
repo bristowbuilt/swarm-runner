@@ -35,14 +35,17 @@ impl DetachedTempWorktree {
     ) -> Result<Self, GitError> {
         tokio::fs::create_dir_all(parent).await?;
         let dir = swarm_sandbox::platform::create_private_dir(parent, tag)?;
-        let add = swarm_sandbox::platform::command_with_path("git")
-            .current_dir(repo)
-            .args(["worktree", "add", "--detach"])
-            .arg(&dir)
-            .arg(head.as_str())
-            .stdin(Stdio::null())
-            .output()
-            .await?;
+        let add = {
+            let _guard = crate::workspaces::lock_worktrees().await;
+            swarm_sandbox::platform::command_with_path("git")
+                .current_dir(repo)
+                .args(["worktree", "add", "--detach"])
+                .arg(&dir)
+                .arg(head.as_str())
+                .stdin(Stdio::null())
+                .output()
+                .await?
+        };
         if !add.status.success() {
             let _ = tokio::fs::remove_dir_all(&dir).await;
             return Err(GitError::InvalidPath(format!(
@@ -66,6 +69,7 @@ impl DetachedTempWorktree {
     }
 
     pub async fn cleanup(self) {
+        let guard = crate::workspaces::lock_worktrees().await;
         let _ = swarm_sandbox::platform::command_with_path("git")
             .current_dir(&self.repo)
             .args(["worktree", "remove", "--force"])
@@ -75,6 +79,7 @@ impl DetachedTempWorktree {
             .stderr(Stdio::null())
             .status()
             .await;
+        drop(guard);
         let _ = tokio::fs::remove_dir_all(&self.dir).await;
     }
 }

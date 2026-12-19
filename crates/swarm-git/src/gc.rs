@@ -108,6 +108,7 @@ pub async fn prune_workspaces(
         ..GcReport::default()
     };
     let mut removed = Vec::new();
+    let worktree_guard = crate::workspaces::lock_worktrees().await;
     for entry in entries {
         if active_runs.contains(&entry.run_id) || cutoff.is_some_and(|c| entry.modified > c) {
             continue;
@@ -150,6 +151,7 @@ pub async fn prune_workspaces(
             report.deleted_branches.push(branch);
         }
     }
+    drop(worktree_guard);
     Ok(report)
 }
 

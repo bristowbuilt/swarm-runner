@@ -140,6 +140,7 @@ async fn builder_cannot_modify_base_checks_script_even_inside_owned_paths() -> R
         ("user.name", "Owner"),
         ("user.email", "owner@example.com"),
         ("commit.gpgsign", "false"),
+        ("core.autocrlf", "false"),
     ] {
         git(&repo, &["config", k, v])?;
     }

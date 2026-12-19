@@ -436,6 +436,11 @@ impl Drop for CheckWorktree {
 // ponytail: one global lock; key it by repo if worktree creation ever becomes a bottleneck.
 static WORKTREE_ADD: Mutex<()> = Mutex::const_new(());
 
+/// Serializes `.git/worktrees` mutations and listings (`add`, `remove`, `prune`, `list`).
+pub(crate) async fn lock_worktrees() -> tokio::sync::MutexGuard<'static, ()> {
+    WORKTREE_ADD.lock().await
+}
+
 /// `git worktree add --detach <path> <commit>`.
 pub(crate) async fn add_detached_worktree(
     repo: &Path,

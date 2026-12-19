@@ -221,6 +221,7 @@ pub(crate) fn init_fixture(
         ("user.name", "Owner"),
         ("user.email", "owner@example.com"),
         ("commit.gpgsign", "false"),
+        ("core.autocrlf", "false"),
     ] {
         git(&repo, &["config", k, v])?;
     }
