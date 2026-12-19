@@ -332,7 +332,10 @@ fn cargo_test_args_start(cmd: &[String]) -> Option<usize> {
     while cmd.get(i).is_some_and(|arg| arg.starts_with('+')) {
         i += 1;
     }
-    match (cmd.get(i).map(String::as_str), cmd.get(i + 1).map(String::as_str)) {
+    match (
+        cmd.get(i).map(String::as_str),
+        cmd.get(i + 1).map(String::as_str),
+    ) {
         (Some("test"), _) => Some(i + 1),
         (Some("nextest"), Some("run")) => Some(i + 2),
         _ => None,
@@ -363,7 +366,10 @@ fn collect_cargo_test_targets<'a>(cmd: &'a [String], targets: &mut BTreeSet<&'a 
             i += 2;
             continue;
         }
-        if let Some(t) = arg.strip_prefix("--test=").filter(|s| is_valid_test_target(s)) {
+        if let Some(t) = arg
+            .strip_prefix("--test=")
+            .filter(|s| is_valid_test_target(s))
+        {
             targets.insert(t);
         }
         i += 1;
