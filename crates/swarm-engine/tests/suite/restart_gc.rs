@@ -218,6 +218,9 @@ fn init_unconfigured_verify_repo(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn verify_sandbox_override_persists_across_pause_and_reopen() -> Res<()> {
+    if !kernel_sandbox_usable() {
+        return Ok(());
+    }
     let tmp = tempfile::tempdir()?;
     let (repo, home, config) = init_unconfigured_verify_repo(tmp.path())?;
 
@@ -300,9 +303,7 @@ async fn verify_sandbox_override_persists_across_pause_and_reopen() -> Res<()> {
             .all(|&(sbx, cfg)| sbx == SandboxMode::Enforced && cfg == SandboxMode::Enforced),
         "resumed CheckContext must enforce verify sandbox: {seen:?}"
     );
-    if kernel_sandbox_usable() {
-        assert_eq!(final_state, RunState::Completed);
-    }
+    assert_eq!(final_state, RunState::Completed);
     engine2.shutdown().await;
     Ok(())
 }

@@ -45,28 +45,54 @@ const CORE_OS_VARS: &[&str] = &[
     "XDG_CACHE_HOME",
     "XDG_STATE_HOME",
     "XDG_RUNTIME_DIR",
-    #[cfg(windows)]
+];
+
+/// Windows OS and system-layout variables needed by builds, COM/registry lookups, and shells.
+#[cfg(windows)]
+const WINDOWS_OS_VARS: &[&str] = &[
     "USERPROFILE",
-    #[cfg(windows)]
+    "USERNAME",
+    "USERDOMAIN",
     "HOMEDRIVE",
-    #[cfg(windows)]
     "HOMEPATH",
-    #[cfg(windows)]
+    "PUBLIC",
     "APPDATA",
-    #[cfg(windows)]
     "LOCALAPPDATA",
-    #[cfg(windows)]
     "SYSTEMROOT",
-    #[cfg(windows)]
-    "COMSPEC",
-    #[cfg(windows)]
-    "PATHEXT",
-    #[cfg(windows)]
+    "SYSTEMDRIVE",
     "WINDIR",
-    #[cfg(windows)]
+    "COMSPEC",
+    "PATHEXT",
+    "OS",
+    "PROGRAMDATA",
+    "ALLUSERSPROFILE",
     "PROGRAMFILES",
-    #[cfg(windows)]
     "PROGRAMFILES(X86)",
+    "PROGRAMW6432",
+    "COMMONPROGRAMFILES",
+    "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432",
+    "PROCESSOR_ARCHITECTURE",
+    "PROCESSOR_ARCHITEW6432",
+    "NUMBER_OF_PROCESSORS",
+];
+
+/// Windows MSVC / Visual Studio Developer Prompt variables.
+#[cfg(windows)]
+const WINDOWS_TOOLCHAIN_VARS: &[&str] = &[
+    "VCINSTALLDIR",
+    "VSINSTALLDIR",
+    "VCToolsInstallDir",
+    "VCToolsVersion",
+    "VSCMD_ARG_TGT_ARCH",
+    "VSCMD_ARG_HOST_ARCH",
+    "WindowsSdkDir",
+    "WindowsSDKVersion",
+    "UCRTVersion",
+    "LIB",
+    "INCLUDE",
+    "LINK",
+    "CL",
 ];
 
 /// Toolchain, build, TLS certificate and proxy variables needed by builds and checks.
@@ -200,6 +226,10 @@ where
         allow(var);
     }
     for &var in TOOLCHAIN_VARS {
+        allow(var);
+    }
+    #[cfg(windows)]
+    for &var in WINDOWS_OS_VARS.iter().chain(WINDOWS_TOOLCHAIN_VARS) {
         allow(var);
     }
     if kind == ChildEnvKind::Agent {

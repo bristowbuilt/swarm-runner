@@ -76,7 +76,10 @@ pub(crate) fn quota_msg(msg: &str) -> TurnOutcome {
 }
 
 pub(crate) fn jig(h: &Harness, dir: &Path, body: &str) -> Res<()> {
-    let full = format!("#!/bin/sh\nDRILL='{}'\n{body}", dir.display());
+    let full = format!(
+        "#!/bin/sh\nDRILL='{}'\n{body}",
+        dir.to_string_lossy().replace('\\', "/")
+    );
     write(&h.repo, ".swarm/jigs/sh/check", &full)?;
     commit_all(&h.repo, "drill jig")
 }

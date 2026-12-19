@@ -41,14 +41,13 @@ async fn conflict_bounces_then_retargeted_builder_lands() -> Res<()> {
         )
         .await?;
     let c1 = TicketId::parse("c1")?;
-    let snap = h
-        .wait_until(&run, |s| {
-            s.tickets
-                .iter()
-                .any(|t| t.id == c1 && t.state == TicketState::Merged)
-        })
-        .await?;
+    assert_eq!(
+        h.engine.wait_for_run(&run, WAIT).await?,
+        RunState::Completed
+    );
+    let snap = h.engine.snapshot(&run).await?;
     let ticket = snap.tickets.iter().find(|t| t.id == c1).ok_or("no c1")?;
+    assert_eq!(ticket.state, TicketState::Merged);
     assert_eq!(ticket.revision_count, 1, "exactly one bounce");
     let turns = builder_turns(&h, "build-c1");
     assert_eq!(turns.len(), 2, "first build, then the retargeted fix");
@@ -77,8 +76,6 @@ async fn conflict_bounces_then_retargeted_builder_lands() -> Res<()> {
         }
     }
     assert!(saw_bounce);
-    h.engine.cancel_run(&run, Actor::Owner).await?;
-    assert_eq!(h.engine.snapshot(&run).await?.state, RunState::Cancelled);
     h.engine.shutdown().await;
     Ok(())
 }

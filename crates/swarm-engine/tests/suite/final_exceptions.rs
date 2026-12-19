@@ -124,16 +124,15 @@ async fn concurrent_final_check_failures_wake_coordinator_once() -> Res<()> {
 async fn fast_check_missing_tool_pauses_and_reruns_the_check_on_approval() -> Res<()> {
     let tmp = tempfile::tempdir()?;
     let marker = tmp.path().join("fast-check-once");
+    let marker_s = marker.to_string_lossy().replace('\\', "/");
     let jig = format!(
         "#!/bin/sh\n\
-         if [ \"$SWARM_CHECK_MODE\" = \"fast\" ] && [ ! -f '{}' ]; then\n\
-           touch '{}'\n\
+         if [ \"$SWARM_CHECK_MODE\" = \"fast\" ] && [ ! -f '{marker_s}' ]; then\n\
+           touch '{marker_s}'\n\
            echo 'missing tool xyz'\n\
            exit 2\n\
          fi\n\
-         exit 0\n",
-        marker.display(),
-        marker.display()
+         exit 0\n"
     );
     let (repo, home, cfg) = init_custom_jig_repo(tmp.path(), &jig)?;
     let script = Script::default();
@@ -207,7 +206,7 @@ async fn full_check_failure_runs_all_final_checks_then_gate_override_starts_coun
            exit 1\n\
          fi\n\
          exit 0\n",
-        full_log.display()
+        full_log.to_string_lossy().replace('\\', "/")
     );
     let (repo, home, cfg) = init_custom_jig_repo(tmp.path(), &jig)?;
     let script = Script::default();
@@ -227,7 +226,7 @@ async fn full_check_failure_runs_all_final_checks_then_gate_override_starts_coun
         "echo run >> '{}'; n=0; for f in tests/*.sh; do [ -f \"$f\" ] && n=$((n+1)); done; \
          echo \"1..$n\"; i=0; rc=0; for f in tests/*.sh; do [ -f \"$f\" ] || continue; i=$((i+1)); \
          if sh \"$f\" >/dev/null 2>&1; then echo \"ok $i\"; else echo \"not ok $i\"; rc=1; fi; done; exit $rc",
-        spec_log.display()
+        spec_log.to_string_lossy().replace('\\', "/")
     );
     opts.spec_test_command = Some(vec!["sh".to_owned(), "-c".to_owned(), test_cmd]);
     let mut checks = ProjectCheckRegistry::new();

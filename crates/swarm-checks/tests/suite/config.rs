@@ -134,7 +134,7 @@ async fn configured_repo_checks_run_with_base_sha_substitution_and_cache_separat
         ".swarm.toml",
         &format!(
             "[project]\njigs = [\"pass\"]\n\n[checks]\n\
-             fast = [[\"sh\", \"-c\", \"printf 'fast:%s:%s\\\\n' \\\"$1\\\" \\\"$2\\\" >> '{}'\", \"_\", \"{{base_sha}}\", \"literal={{base_sha}}\"]]\n\
+             fast = [[\"sh\", \"-c\", \"printf 'fast:%s:%s\\\\n' \\\"$1\\\" \\\"$2\\\" >> '{}'\", \"_\", \"{{base_sha}}\", \"literal {{base_sha}}\"]]\n\
              full = [[\"sh\", \"-c\", \"echo 'repo check boom' >&2; exit 2\"]]\n",
             log.to_string_lossy().replace('\\', "/")
         ),
@@ -158,7 +158,7 @@ async fn configured_repo_checks_run_with_base_sha_substitution_and_cache_separat
     let recorded = std::fs::read_to_string(&log)?;
     assert_eq!(
         recorded,
-        format!("fast:{base}:literal={{base_sha}}\n"),
+        format!("fast:{base}:literal {{base_sha}}\n"),
         "exact {{base_sha}} token substituted without shell or substring interpolation"
     );
 

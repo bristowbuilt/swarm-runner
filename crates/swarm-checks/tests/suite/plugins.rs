@@ -1,17 +1,24 @@
 //! `ProjectCheckRegistry` triggers and the `formal`, `verify`, `benchmark`, `visual` plugins.
 
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(unix)]
+use swarm_checks::VisualQaCheck;
 use swarm_checks::{
     BenchmarkCheck, BuildJobLimiter, CheckCache, CheckContext, CheckError, FormalCheck,
-    FormalToolchain, ProjectCheckRegistry, VisualQaCheck, trigger_matches,
+    FormalToolchain, ProjectCheckRegistry, trigger_matches,
 };
 use swarm_core::gates::ProofKind;
 use swarm_core::ports::{CheckOutcome, CheckStatus, ProjectCheckTrigger};
 use swarm_core::types::Rigour;
 
-use crate::common::{Repo, Res, TestResult, script};
+#[cfg(unix)]
+use crate::common::script;
+#[cfg(windows)]
+use crate::common::write;
+use crate::common::{Repo, Res, TestResult};
 
 async fn run(registry: &ProjectCheckRegistry, id: &str, ctx: &CheckContext) -> Res<CheckOutcome> {
     let limiter = BuildJobLimiter::new(1)?;
@@ -94,11 +101,18 @@ async fn formal_reports_missing_tlc_missing_specs_and_tlc_results() -> TestResul
     assert_eq!(out.kind, ProofKind::ProjectCheck("formal".to_owned()));
 
     for (code, want) in [(0, CheckStatus::Passed), (12, CheckStatus::Failed)] {
+        #[cfg(not(windows))]
         let tlc = script(
             repo.scratch(),
             &format!("tlc{code}"),
             &format!("exit {code}"),
         )?;
+        #[cfg(windows)]
+        let tlc = {
+            let name = format!("tlc{code}.cmd");
+            write(repo.scratch(), &name, &format!("@exit /b {code}\r\n"))?;
+            repo.scratch().join(name)
+        };
         let toolchain = FormalToolchain {
             tlc: Some(tlc),
             ..FormalToolchain::default()
@@ -174,6 +188,7 @@ async fn benchmark_needs_a_base_commit_script() -> TestResult {
 }
 
 /// A fake `node` that writes `result` to the runner config's `result_path`.
+#[cfg(unix)]
 fn fake_node(repo: &Repo, name: &str, result: &str) -> Res<PathBuf> {
     let body = format!(
         "out=$(sed -n 's/.*\"result_path\":\"\\([^\"]*\\)\".*/\\1/p' \"$2\")\nprintf '%s' '{result}' > \"$out\""
@@ -181,6 +196,7 @@ fn fake_node(repo: &Repo, name: &str, result: &str) -> Res<PathBuf> {
     script(repo.scratch(), name, &body)
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn visual_maps_missing_node_playwright_and_results() -> TestResult {
     let repo = Repo::new()?;

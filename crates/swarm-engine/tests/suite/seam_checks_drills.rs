@@ -264,10 +264,18 @@ async fn inherited_baseline_failure_flows_through_brief_and_keeps_inheritance_on
         hold_round_one_judge_turn(req, &script, &entered_c, &hold_c, "src/s4.txt")
     };
     let h = Harness::with_handler(true, ProjectCheckRegistry::new(), handler, |_| {}).await?;
-    write(&h.repo, ".swarm.toml", "[project]\njigs = [\"python\"]\n")?;
-    write(&h.repo, "pyproject.toml", "[project]\nname = \"demo\"\n")?;
-    write(&h.repo, "legacy.py", "import os\n")?;
-    commit_all(&h.repo, "add python ruff red baseline")?;
+    write(&h.repo, ".swarm.toml", "[project]\njigs = [\"rust\"]\n")?;
+    write(
+        &h.repo,
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+    )?;
+    write(
+        &h.repo,
+        "src/lib.rs",
+        "pub fn ok() -> i32 {\n    1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn legacy_broken() {\n        assert_eq!(super::ok(), 2);\n    }\n}\n",
+    )?;
+    commit_all(&h.repo, "add rust red baseline")?;
 
     let run = h
         .engine

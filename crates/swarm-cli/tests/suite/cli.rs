@@ -292,7 +292,7 @@ async fn check_runs_configured_repo_checks_and_honors_verify_sandbox_flag() -> R
     }
     std::fs::write(
         repo.join(".swarm.toml"),
-        "[checks]\nfast = [[\"/bin/echo\", \"fast-head={base_sha}\"]]\n",
+        "[checks]\nfast = [[\"git\", \"rev-parse\", \"{base_sha}\"]]\n",
     )?;
     assert!(
         std::process::Command::new("git")

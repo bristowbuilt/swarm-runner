@@ -47,10 +47,14 @@ impl ProjectCheck for OverlapCheck {
 
     fn run<'a>(&'a self, ctx: &'a CheckContext) -> BoxFuture<'a, Result<CheckOutcome, CheckError>> {
         Box::pin(async move {
-            let status = tokio::process::Command::new(&self.script)
-                .stdin(std::process::Stdio::null())
-                .status()
-                .await?;
+            let mut cmd = if cfg!(windows) {
+                let mut c = swarm_sandbox::platform::command_with_path("sh");
+                c.arg(&self.script);
+                c
+            } else {
+                tokio::process::Command::new(&self.script)
+            };
+            let status = cmd.stdin(std::process::Stdio::null()).status().await?;
             let st = if status.success() {
                 CheckStatus::Passed
             } else {
@@ -77,9 +81,9 @@ async fn limiter_caps_concurrent_check_scripts() -> TestResult {
     );
     std::fs::create_dir_all(&running)?;
     let body = format!(
-        "m='{r}'/$$; : > \"$m\"; ls '{r}' | wc -l >> '{log}'; sleep 0.3; rm -f \"$m\"",
-        r = running.display(),
-        log = log.display()
+        "m='{r}'/$$; : > \"$m\"; ls '{r}' | wc -l >> '{log}'; sleep 0.5; rm -f \"$m\"",
+        r = running.to_string_lossy().replace('\\', "/"),
+        log = log.to_string_lossy().replace('\\', "/")
     );
     let script = crate::common::script(repo.scratch(), "overlap.sh", &body)?;
     let mut registry = ProjectCheckRegistry::new();
