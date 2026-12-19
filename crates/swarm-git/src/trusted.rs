@@ -106,9 +106,18 @@ impl WorktreeGit {
         CommitSha::parse(sha.trim()).map_err(|e| GitError::InvalidRef(e.to_string()))
     }
 
-    /// Paths `git status` reports as changed or untracked.
+    /// Whether `git status` reports changes, ignoring `SwiftPM` `.build` directories
+    /// (which `commit_worktree` never stages).
     pub(crate) async fn dirty(&self) -> Result<bool, GitError> {
-        let args = ["status", "--porcelain=v1", "-z", "--untracked-files=all"];
+        let mut args = vec![
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--",
+            ".",
+        ];
+        args.extend(crate::workspace_cleanup::BUILD_DIR_EXCLUDES);
         Ok(!self.run(&args, &[]).await?.is_empty())
     }
 }
