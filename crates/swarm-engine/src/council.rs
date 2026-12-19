@@ -422,7 +422,10 @@ mod tests {
         ]);
         let prior = BTreeSet::from([10]);
         let res = resolve_audit_verdicts(&[1, 2, 3, 4, 5, 6, 7], &prior, &verdicts);
-        let got: Vec<_> = res.iter().map(|(id, v, n)| (*id, *v, n.as_deref())).collect();
+        let got: Vec<_> = res
+            .iter()
+            .map(|(id, v, n)| (*id, *v, n.as_deref()))
+            .collect();
         assert_eq!(
             got,
             vec![
@@ -482,7 +485,9 @@ mod tests {
                 audit_note: note.map(ToOwned::to_owned),
             })
         };
-        let (f1, f2, f3) = (mk(1, Some("  line 42  "))?, mk(2, Some("   "))?, mk(3, None)?);
+        let f1 = mk(1, Some("  line 42  "))?;
+        let f2 = mk(2, Some("   "))?;
+        let f3 = mk(3, None)?;
         let text = describe(&[&f1, &f2, &f3]);
         assert!(text.contains("- finding 1 [P1] `src/a.rs`: bad state (audit note: line 42)\n"));
         assert!(text.contains("- finding 2 [P1] `src/a.rs`: bad state\n"));

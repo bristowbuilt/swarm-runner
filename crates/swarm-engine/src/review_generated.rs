@@ -148,7 +148,11 @@ mod tests {
             None
         );
         assert_eq!(
-            classify_generated("ios/Sources/VortaClient/GeneratedHelper.swift", &linguist, &[]),
+            classify_generated(
+                "ios/Sources/VortaClient/GeneratedHelper.swift",
+                &linguist,
+                &[]
+            ),
             None
         );
     }
