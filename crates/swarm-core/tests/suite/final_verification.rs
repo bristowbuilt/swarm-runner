@@ -209,37 +209,57 @@ fn terminal_usage_paused_exception_non_finite_spend_and_atomic_decision_validati
 
 fn assert_council_fix_bounce_recovery(snap: &RunSnapshot) -> R {
     let mut bounced = snap.clone();
-    let bounce = SchedulerEvent::CouncilFixBounced {
-        round_id: "council-1".to_owned(),
-        detail: "path fence".to_owned(),
-        head: None,
-        check: None,
-    };
+    let max = bounced.council.as_ref().ok_or("no council")?.max_fix_rounds;
+    let mut retries = 0;
+    loop {
+        let bounce = SchedulerEvent::CouncilFixBounced {
+            round_id: "council-1".to_owned(),
+            detail: "path fence".to_owned(),
+            head: None,
+            check: None,
+        };
+        let actions = adv(&mut bounced, bounce)?;
+        let [
+            SchedulerAction::StartCouncilFixRound {
+                confirmed_finding_ids,
+                bounce_feedback,
+                ..
+            },
+        ] = actions.as_slice()
+        else {
+            break;
+        };
+        // P0-1: retry with bounce feedback, preserving confirmed findings.
+        assert_eq!(bounce_feedback.as_deref(), Some("path fence"));
+        assert_eq!(confirmed_finding_ids.len(), 1);
+        retries += 1;
+        assert!(retries <= max, "retries must stop at max_fix_rounds");
+        // TicketsAppended is rejected while Fixing.
+        let append = SchedulerEvent::TicketsAppended {
+            tickets: vec![ticket("fix1", &["src/a.rs"], &[])?],
+        };
+        assert!(adv(&mut bounced.clone(), append).is_err());
+        assert_eq!(
+            bounced.council.as_ref().map(|c| c.status),
+            Some(swarm_core::council::CouncilStatus::Fixing)
+        );
+    }
+    assert!(retries >= 1);
+    // Exhausted: the CouncilEscalation card opens and its waiver completes the run.
+    let card = bounced.decisions.last().ok_or("no escalation card")?;
+    assert_eq!(
+        card.kind,
+        swarm_core::gates::DecisionKind::CouncilEscalation
+    );
+    assert_eq!(card.gate_id.as_deref(), Some("blind_council_passed"));
+    let card = card.clone();
+    let done = crate::controls::approve_choice(&mut bounced, &card.id, "Waive Blind Council")?;
     assert!(matches!(
-        adv(&mut bounced, bounce)?.as_slice(),
-        [SchedulerAction::WakeCoordinatorException(
-            CoordinatorException::FinalCheckFailed { check_id, .. }
-        )] if check_id == "council_fix"
+        done.as_slice(),
+        [SchedulerAction::CompleteRun { waived_gates }]
+            if waived_gates == &vec!["blind_council_passed".to_owned()]
     ));
-    let mut ov = bounced.clone();
-    assert_eq!(
-        request_and_approve_override(&mut ov, "blind_council_passed")?,
-        vec![SchedulerAction::CompleteRun {
-            waived_gates: vec!["blind_council_passed".to_owned()]
-        }]
-    );
-    assert_eq!(ov.state, RunState::Completed);
-    let append = SchedulerEvent::TicketsAppended {
-        tickets: vec![ticket("fix1", &["src/a.rs"], &[])?],
-    };
-    assert!(adv(&mut bounced, append)?.iter().any(|a| matches!(
-        a,
-        SchedulerAction::DispatchSpecAuthor { ticket_id } if ticket_id.as_str() == "fix1"
-    )));
-    assert_eq!(
-        (bounced.state, bounced.council.is_none()),
-        (RunState::Running, true)
-    );
+    assert_eq!(bounced.state, RunState::Completed);
     Ok(())
 }
 

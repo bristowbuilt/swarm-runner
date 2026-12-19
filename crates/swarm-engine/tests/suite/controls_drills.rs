@@ -1,6 +1,5 @@
-//! Runtime control drills on the real engine path (real git, checks, scheduler, SQLite stores
-//! and Hub restart): re-running passed judges & failed checks, same-family and overridden
-//! model reassignment across restart, and `ModelTarget::Role(Verifier)` updating active judges.
+//! Runtime control drills on the real engine path (real git, checks, scheduler, SQLite, Hub
+//! restart): judge/check re-runs, same-family and overridden reassignment, verifier-role updates.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -10,8 +9,8 @@ use swarm_checks::ProjectCheckRegistry;
 use swarm_core::controls::Actor::Owner;
 use swarm_core::controls::{ModelReassignmentInput, ModelTarget};
 use swarm_core::council::CouncilStatus;
-use swarm_core::gates::ProofKind;
-use swarm_core::ids::MemberName;
+use swarm_core::gates::{DecisionKind, ProofKind};
+use swarm_core::ids::{MemberName, RunId};
 use swarm_core::ports::{DomainEvent, DriverKind, TurnOutcome, TurnRequest, TurnStatus};
 use swarm_core::scheduler::RunState;
 use swarm_core::types::{Rigour, RoleId, UsageMetrics, VerifierLens};
@@ -19,6 +18,23 @@ use swarm_engine::{DecisionResolution, ReassignModelSpec};
 
 use crate::common::{Harness, Res, Script, WAIT, open_engine, respond, spec};
 use crate::support::{ReleaseOnDrop, approve_card, jig, quota, wait_env_card, wait_rerun_ok};
+
+/// P0-4: a degraded council pass pauses on the owner card; waive it.
+async fn waive_degraded_council_card(h: &Harness, run: &RunId) -> Res<()> {
+    let snap = h
+        .wait_until(run, |s| {
+            s.state == RunState::Completed
+                || s.pending_card()
+                    .is_some_and(|c| c.kind == DecisionKind::CouncilEscalation)
+        })
+        .await?;
+    assert_eq!(snap.state, RunState::Paused);
+    let round = snap.council.as_ref().ok_or("no council")?;
+    assert!(round.degraded_single_family);
+    let card = snap.pending_card().ok_or("no council card")?.clone();
+    assert_eq!(card.gate_id.as_deref(), Some("blind_council_passed"));
+    approve_card(&h.engine, run, &card, Some("Waive Blind Council")).await
+}
 
 fn owner_reassign(
     target: ModelTarget,
@@ -382,6 +398,7 @@ async fn duplicate_judge_family_is_refused_then_accepted_with_owner_override_in_
             Owner,
         )
         .await?;
+    waive_degraded_council_card(&h, &run).await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
         RunState::Completed
@@ -465,6 +482,7 @@ async fn verifier_role_reassignment_with_override_updates_expected_judges_and_co
         Some("claude-sonnet")
     );
     approve_card(&h.engine, &run, &card, Some("Approve & Re-run")).await?;
+    waive_degraded_council_card(&h, &run).await?;
     assert_eq!(
         h.engine.wait_for_run(&run, WAIT).await?,
         RunState::Completed
