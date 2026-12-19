@@ -15,7 +15,7 @@ use crate::error::EngineError;
 pub(crate) struct HubLock {
     path: PathBuf,
     /// Holds the OS lock for as long as it is open.
-    _file: Option<File>,
+    file: Option<File>,
 }
 
 impl HubLock {
@@ -41,7 +41,7 @@ impl HubLock {
             write!(file, "{}", std::process::id())?;
             return Ok(Self {
                 path,
-                _file: Some(file),
+                file: Some(file),
             });
         }
         Err(busy(home))
@@ -53,10 +53,12 @@ impl Drop for HubLock {
     /// unlinked, so close it first).
     fn drop(&mut self) {
         #[cfg(windows)]
-        self._file.take();
+        let _ = self.file.take();
         if let Err(err) = std::fs::remove_file(&self.path) {
             tracing::debug!(%err, "hub lock already gone");
         }
+        #[cfg(not(windows))]
+        let _ = self.file.take();
     }
 }
 
