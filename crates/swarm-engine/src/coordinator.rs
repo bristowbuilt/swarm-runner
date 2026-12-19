@@ -182,37 +182,35 @@ pub(crate) async fn kickoff(
         TicketDag::new(draft)?.into_tickets()
     };
     let final_tickets = if ctx.snap().rigour.requires_plan_review() {
-        let (revised, prior_feedback) = match feedback {
-            Some(fb) => match fb.strip_prefix(RECHECK_FEEDBACK_PREFIX) {
-                Some(prior) => (draft, prior.to_owned()),
-                None => {
-                    let Some(revised) = revise_draft(ctx, &draft, &fb).await? else {
-                        return Ok(());
-                    };
-                    (revised, fb)
-                }
-            },
-            None => {
-                let step = SchedulerAction::WakeCoordinatorKickoff {
-                    draft: draft.clone(),
-                    feedback: None,
-                };
-                let Some(review) = review_plan(ctx, &draft, None, step).await? else {
+        let (revised, prior_feedback) = if let Some(fb) = feedback {
+            if let Some(prior) = fb.strip_prefix(RECHECK_FEEDBACK_PREFIX) {
+                (draft, prior.to_owned())
+            } else {
+                let Some(revised) = revise_draft(ctx, &draft, &fb).await? else {
                     return Ok(());
                 };
-                match review.verdict {
-                    PlanReviewVerdict::Approve => {
-                        return ctx
-                            .submit(SchedulerEvent::PlanSubmitted { tickets: draft })
-                            .await;
-                    }
-                    PlanReviewVerdict::Revise => {
-                        let prior = normalize_review_feedback(review.feedback.as_deref());
-                        let Some(revised) = revise_draft(ctx, &draft, &prior).await? else {
-                            return Ok(());
-                        };
-                        (revised, prior)
-                    }
+                (revised, fb)
+            }
+        } else {
+            let step = SchedulerAction::WakeCoordinatorKickoff {
+                draft: draft.clone(),
+                feedback: None,
+            };
+            let Some(review) = review_plan(ctx, &draft, None, step).await? else {
+                return Ok(());
+            };
+            match review.verdict {
+                PlanReviewVerdict::Approve => {
+                    return ctx
+                        .submit(SchedulerEvent::PlanSubmitted { tickets: draft })
+                        .await;
+                }
+                PlanReviewVerdict::Revise => {
+                    let prior = normalize_review_feedback(review.feedback.as_deref());
+                    let Some(revised) = revise_draft(ctx, &draft, &prior).await? else {
+                        return Ok(());
+                    };
+                    (revised, prior)
                 }
             }
         };

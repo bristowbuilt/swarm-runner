@@ -208,7 +208,10 @@ fn pi_lock_dirs_resolve_pi_coding_agent_dir_with_home_fallback() -> R {
     claude_req
         .env
         .insert("PI_CODING_AGENT_DIR".to_owned(), custom_str);
-    assert!(turn_policy(&claude_req).writable_session_dirs.is_empty());
+    assert_eq!(
+        turn_policy(&claude_req).writable_session_dirs,
+        Vec::<String>::new()
+    );
     Ok(())
 }
 
