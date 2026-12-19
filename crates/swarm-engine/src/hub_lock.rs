@@ -99,8 +99,11 @@ mod tests {
         assert!(!tmp.path().join("hub.lock").exists());
         // A leftover file without an OS lock (a crashed engine, a recycled PID) is stale.
         std::fs::write(tmp.path().join("hub.lock"), "1")?;
-        let taken = HubLock::acquire(tmp.path())?;
-        let pid = std::fs::read_to_string(tmp.path().join("hub.lock"))?;
+        let mut taken = HubLock::acquire(tmp.path())?;
+        let file = taken.file.as_mut().ok_or("lock file missing")?;
+        std::io::Seek::rewind(file)?;
+        let mut pid = String::new();
+        std::io::Read::read_to_string(file, &mut pid)?;
         assert_eq!(pid, std::process::id().to_string());
         drop(taken);
         Ok(())
