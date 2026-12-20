@@ -18,6 +18,7 @@ use crate::dto::{
     RegisterRepoRequest, ResolveDecisionRequest, StartBabysitterRequest, SteerRequest,
 };
 use crate::error::AppError;
+use crate::hub_mcp_compact::{compact_runs, compact_snapshot};
 use crate::hub_mcp_schema::TOOLS;
 use crate::hub_target::HubMcpTarget;
 
@@ -154,9 +155,23 @@ async fn dispatch(t: &HubMcpTarget, name: &str, a: &Args<'_>) -> Result<Value, A
             };
             out(t.register_repo(req, Actor::Agent).await?)
         }
-        "list_runs" => out(t.list_runs(repo_opt()?.as_ref()).await?),
+        "list_runs" => {
+            let runs = t.list_runs(repo_opt()?.as_ref()).await?;
+            if a.opt_bool("compact")?.unwrap_or(false) {
+                out(compact_runs(&runs))
+            } else {
+                out(runs)
+            }
+        }
         "launch_run" => out(t.launch_run(launch_request(a)?, Actor::Agent).await?),
-        "run_snapshot" => out(t.run_snapshot(&run()?).await?),
+        "run_snapshot" => {
+            let snap = t.run_snapshot(&run()?).await?;
+            if a.opt_bool("compact")?.unwrap_or(false) {
+                out(compact_snapshot(&snap))
+            } else {
+                out(snap)
+            }
+        }
         "inspect_steps" => out(t
             .inspect_steps(&run()?, a.opt_str("step_id")?.as_deref())
             .await?),
