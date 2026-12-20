@@ -105,6 +105,18 @@ pub(crate) async fn wait_launched(
     Ok(Some(val))
 }
 
+/// Waits for `id` to pause or finish and emits `{ run_id, state, max_cost_usd }`.
+async fn wait_cmd(t: &HubMcpTarget, id: &str) -> Result<Option<Value>, AppError> {
+    let run_id = run(id)?;
+    let state = wait_for(t, &run_id).await?;
+    let max_cost_usd = t.run_snapshot(&run_id).await?.run.max_cost_usd;
+    out(json!({
+        "run_id": run_id,
+        "state": state,
+        "max_cost_usd": max_cost_usd,
+    }))
+}
+
 /// `{ ok, run_id, state }` once an in-process run settles; plain `result` over HTTP.
 async fn settle(
     t: &HubMcpTarget,
@@ -140,6 +152,7 @@ pub(crate) async fn execute(
         Command::Status { run: None, repo } => {
             out(t.list_runs(repo_opt(repo.as_ref())?.as_ref()).await?)
         }
+        Command::Wait { run: id } => wait_cmd(t, id).await,
         Command::Steps { run: id, step } => {
             out(t.inspect_steps(&run(id)?, step.as_deref()).await?)
         }
