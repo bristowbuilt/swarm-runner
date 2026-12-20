@@ -198,6 +198,19 @@ impl RunLoop {
                         self.inflight
                             .remove(&action_key(&SchedulerAction::kickoff()));
                     }
+                    SchedulerEvent::CouncilFixBounced { round_id, .. } => {
+                        // `council_fix::fix` already cleaned up its worktree/session and fix head
+                        // before emitting `CouncilFixBounced`; clear `fix:<round_id>` now so the
+                        // retry carrying `bounce_feedback` is not dropped as in-flight and lost to
+                        // `recover.rs` with `bounce_feedback: None`.
+                        self.inflight
+                            .remove(&action_key(&SchedulerAction::StartCouncilFixRound {
+                                round_id: round_id.clone(),
+                                confirmed_finding_ids: Vec::new(),
+                                head: None,
+                                bounce_feedback: None,
+                            }));
+                    }
                     SchedulerEvent::TicketRetried { ticket_id, .. } => {
                         let busy = self.ticket_busy(ticket_id);
                         reset_ticket_worktree(&self.ctx, ticket_id, busy).await;

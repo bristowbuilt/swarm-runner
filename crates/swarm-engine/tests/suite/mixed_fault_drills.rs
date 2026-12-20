@@ -68,6 +68,11 @@ async fn council_fix_mixed_timeout_and_compile_failure_bounces_back_to_fix_build
          exit 0\n"
     );
     let (repo, home, cfg) = init_custom_jig_repo(tmp.path(), &jig)?;
+    // Explicitly allow a 2nd fix attempt so this drill stays independent of Rigour::Standard's
+    // default `max_council_fix_rounds = 1`.
+    let mut owner_cfg = std::fs::read_to_string(&cfg)?;
+    owner_cfg.push_str("\n[budget]\nmax_council_fix_rounds = 2\n");
+    std::fs::write(&cfg, owner_cfg)?;
     let fast_cmd = format!(
         "if [ -f src/fix.txt ] && [ ! -f '{marker_s}' ]; then \
            touch '{marker_s}'; \
@@ -136,14 +141,21 @@ async fn council_fix_mixed_timeout_and_compile_failure_bounces_back_to_fix_build
         out.ends_with("error: type 'OfflineWorkoutStore' has no member 'loadCachedRoster'"),
         "real code error must sit at the tail of output: {out:?}"
     );
-    let fix_turns = mock
+    let fix_turns: Vec<_> = mock
         .requests()
         .into_iter()
         .filter(|r| r.member.as_str().starts_with("fix-"))
-        .count();
+        .collect();
     assert!(
-        fix_turns >= 2,
-        "fix-council builder should automatically bounce and retry (got {fix_turns} turn(s))"
+        fix_turns.len() >= 2,
+        "fix-council builder should automatically bounce and retry (got {} turn(s))",
+        fix_turns.len()
+    );
+    assert!(
+        fix_turns[1].prompt.contains("OfflineWorkoutStore")
+            && fix_turns[1].prompt.contains("loadCachedRoster"),
+        "attempt 2 must receive the compile error in bounce_feedback: {}",
+        fix_turns[1].prompt
     );
     engine.shutdown().await;
     Ok(())
