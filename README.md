@@ -37,7 +37,9 @@ verification. It is alpha: the command line and Hub API may still change.
 - **Bounded handoffs and consumer-aware `diff_review`.** When a builder finishes
   (`submit_build`), its `summary` is persisted as `handoff_summary` (truncated to `<= 500`
   chars) and rendered alongside `wiring` (also `<= 500` chars) in direct downstream
-  dependents' prompts. On per-ticket `diff_review`, the prompt includes run-level invariants,
+  dependents' prompts. At `standard`, non-leaf tickets (tickets with non-cancelled downstream
+  dependents) run a cross-family `diff_review` (`fast` and `formal` run it on every ticket;
+  `tweak` skips it). On per-ticket `diff_review`, the prompt includes run-level invariants,
   `non_goals`, and — for non-leaf tickets — direct downstream consumers' `owned_paths`,
   `must_haves`, and `wiring` contracts (or run-level wiring contracts for leaf tickets), so
   public producer APIs whose callers live in downstream tickets are not rejected as dead code.
@@ -116,8 +118,8 @@ Batch Council and formal verification:
 | --- | --- | --- |
 | `tweak` | small fixes | One builder in the isolated `run-root`. At most 8 changed files. Full jigs and repo `[checks].full` must pass. No per-ticket review, no council. |
 | `fast` | well-defined features and bugfixes | Ticket DAG with a `diff_review` verifier on every ticket. Fast checks run on each merge candidate and full checks on the final `HEAD`. No plan gate, no locked specs, no council. |
-| `standard` (default) | production work (**Batch Council**) | 2-stage grounded kickoff (`<= 16 KB` `RunSpecBrief` + enriched Diamond DAG) + mechanical `plan_gate` + cross-family `plan_review` (owner escalation card on a 2nd blocking revise) -> Parallel Builders (`handoff_summary`, zero-token `scenario_tests` / `wiring_check` gates) -> Merge Train (`fast` jigs + `[checks].fast`) -> Repo Checks (`full` jigs + `[checks].full`) -> up to 3-family Blind Council (including state-trap/reversibility check) + Stage-2 `trace_audit` (with `duplicate_of` deduplication) with up to 3 fix rounds. |
-| `formal` | high-stakes changes | `standard`, plus Locked-Spec PDD (`@spec-author` writes failing red tests, `spec_review` approves and hash-locks them), per-ticket `diff_review`, and mandatory TLA+/TLC model checking of `.swarm/formal/**/*.tla`. |
+| `standard` (default) | production work (**Batch Council**) | 2-stage grounded kickoff (`<= 16 KB` `RunSpecBrief` + enriched Diamond DAG) + mechanical `plan_gate` + cross-family `plan_review` (owner escalation card on a 2nd blocking revise) -> Parallel Builders (`handoff_summary`, zero-token `scenario_tests` / `wiring_check` gates, consumer-aware cross-family `diff_review` on non-leaf tickets) -> Merge Train (`fast` jigs + `[checks].fast`) -> Repo Checks (`full` jigs + `[checks].full`) -> up to 3-family Blind Council (including state-trap/reversibility check) + Stage-2 `trace_audit` (with `duplicate_of` deduplication) with up to 3 fix rounds. |
+| `formal` | high-stakes changes | `standard`, plus Locked-Spec PDD (`@spec-author` writes failing red tests, `spec_review` approves and hash-locks them), per-ticket `diff_review` on every ticket, and mandatory TLA+/TLC model checking of `.swarm/formal/**/*.tla`. |
 
 ## Roles
 
