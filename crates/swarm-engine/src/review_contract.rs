@@ -188,7 +188,7 @@ mod tests {
         wiring: &'a [&'a str],
     }
 
-    fn ticket(spec: TicketSpec<'_>) -> R<Ticket> {
+    fn ticket(spec: &TicketSpec<'_>) -> R<Ticket> {
         Ok(Ticket {
             id: TicketId::parse(spec.id)?,
             title: spec.title.to_owned(),
@@ -198,7 +198,7 @@ mod tests {
             depends_on: spec
                 .depends_on
                 .iter()
-                .map(|s| TicketId::parse(*s))
+                .map(|s| TicketId::parse(s))
                 .collect::<Result<Vec<_>, _>>()?,
             acceptance_scenarios: vec!["happy".to_owned(), "err".to_owned(), "edge".to_owned()],
             covers_requirements: vec!["R1".to_owned()],
@@ -230,7 +230,7 @@ mod tests {
             existing_patterns: vec![],
             non_goals: vec!["Do not touch health.rs".to_owned()],
         });
-        let foundation = ticket(TicketSpec {
+        let foundation = ticket(&TicketSpec {
             id: "foundation",
             title: "Foundation API",
             goal: "Add backend endpoint",
@@ -240,7 +240,7 @@ mod tests {
             must_haves: &["emit X-Command-Id"],
             wiring: &["POST /x -> X-Command-Id"],
         })?;
-        let slice_a = ticket(TicketSpec {
+        let slice_a = ticket(&TicketSpec {
             id: "slice-a",
             title: "Client A",
             goal: "SECRET_SLICE_A_GOAL",
@@ -250,7 +250,7 @@ mod tests {
             must_haves: &["parses X-Command-Id"],
             wiring: &["client_a -> POST /x"],
         })?;
-        let cancelled = ticket(TicketSpec {
+        let cancelled = ticket(&TicketSpec {
             id: "slice-old",
             title: "Cancelled Consumer",
             goal: "SECRET_CANCELLED_GOAL",
@@ -260,7 +260,7 @@ mod tests {
             must_haves: &["must-not-appear"],
             wiring: &["old -> POST /x"],
         })?;
-        let integration = ticket(TicketSpec {
+        let integration = ticket(&TicketSpec {
             id: "integration",
             title: "Integration Seam",
             goal: "SECRET_INTEGRATION_GOAL",
@@ -294,7 +294,7 @@ mod tests {
     #[test]
     fn leaf_context_emits_run_wiring_only_when_entries_exist_and_omits_empty_sections() -> R {
         let mut snap = base_snap()?;
-        let t1 = ticket(TicketSpec {
+        let t1 = ticket(&TicketSpec {
             id: "t1",
             title: "Producer",
             goal: "Build producer",
@@ -304,7 +304,7 @@ mod tests {
             must_haves: &["m1"],
             wiring: &["a -> b"],
         })?;
-        let leaf = ticket(TicketSpec {
+        let leaf = ticket(&TicketSpec {
             id: "leaf",
             title: "Leaf",
             goal: "Build leaf",
@@ -314,7 +314,7 @@ mod tests {
             must_haves: &["m2"],
             wiring: &[],
         })?;
-        let cancelled = ticket(TicketSpec {
+        let cancelled = ticket(&TicketSpec {
             id: "gone",
             title: "Gone",
             goal: "Cancelled",
@@ -345,7 +345,7 @@ mod tests {
             existing_patterns: vec![],
             non_goals: vec![],
         });
-        let bare = ticket(TicketSpec {
+        let bare = ticket(&TicketSpec {
             id: "bare",
             title: "Bare",
             goal: "Same goal",

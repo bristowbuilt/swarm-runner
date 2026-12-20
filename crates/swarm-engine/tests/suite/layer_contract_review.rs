@@ -89,8 +89,9 @@ fn diamond_plan() -> serde_json::Value {
 fn write_ticket_file(req: &TurnRequest, summary: &str) -> Result<TurnOutcome, DriverError> {
     let ws = Path::new(&req.workspace_path);
     let id = req.member.as_str().trim_start_matches("build-");
-    let rel = format!("src/{id}.rs");
-    write(ws, &rel, &format!("pub fn {id}() {{}}\n")).map_err(io_err)?;
+    let file_stem = id.replace('-', "_");
+    let rel = format!("src/{file_stem}.rs");
+    write(ws, &rel, &format!("pub fn {file_stem}() {{}}\n")).map_err(io_err)?;
     Ok(MockDriverExecutor::completed(
         &format!("sess-{}", req.member),
         &json!({ "summary": summary }).to_string(),
@@ -203,13 +204,18 @@ async fn diamond_dag_diff_review_context_and_handoff_survives_reopen() -> Res<()
         .into_iter()
         .filter(|r| r.lens == Some(VerifierLens::DiffReview))
         .collect();
+    let mut review_members: Vec<&str> = reviews.iter().map(|r| r.member.as_str()).collect();
+    review_members.sort_unstable();
     assert_eq!(
-        reviews.len(),
-        1,
-        "Standard rigour runs exactly one DiffReview turn on non-leaf foundation"
+        review_members,
+        vec!["review-foundation", "review-slice-a", "review-slice-b"],
+        "Standard rigour runs DiffReview on non-leaf tickets only (not leaf integration)"
     );
-    assert_eq!(reviews[0].member.as_str(), "review-foundation");
-    assert_foundation_review_prompt(&reviews[0].prompt);
+    let foundation_review = reviews
+        .iter()
+        .find(|r| r.member.as_str() == "review-foundation")
+        .ok_or("missing DiffReview on foundation")?;
+    assert_foundation_review_prompt(&foundation_review.prompt);
 
     for consumer in ["build-slice-a", "build-slice-b"] {
         let req = h
@@ -274,7 +280,7 @@ async fn formal_leaf_diff_review_emits_run_level_wiring_contracts() -> Res<()> {
                 let ws = Path::new(&req.workspace_path);
                 let id = req.member.as_str().trim_start_matches("spec-");
                 let spec_rel = format!("tests/{id}.sh");
-                let body = format!("test -f src/{id}.rs\n");
+                let body = format!("check() {{ test -f \"$1\"; }}\ncheck src/{id}.rs\n");
                 write(ws, &spec_rel, &body).map_err(io_err)?;
                 Ok(ok_json("sess-spec", &json!({ "test_paths": [spec_rel] })))
             }
