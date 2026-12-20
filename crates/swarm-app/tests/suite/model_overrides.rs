@@ -34,8 +34,11 @@ const MULTI_CONFIG: &str = "[sandbox]\nmode = \"off\"\n\n\
 
 fn respond_standard(req: &TurnRequest) -> Result<TurnOutcome, DriverError> {
     let text = match (req.role, req.lens) {
+        (RoleId::Coordinator, _) if req.prompt.contains("tool `submit_spec_brief`") => {
+            r#"{"requirements":[{"id":"R1","summary":"Deliver task","source":"goal"}],"invariants":[{"id":"I1","rule":"Keep clean","source":"goal"}],"existing_patterns":[],"non_goals":[]}"#
+        }
         (RoleId::Coordinator, _) => {
-            r#"{"tickets":[{"id":"t1","title":"Ticket t1","goal":"build t1","owned_paths":["src/t1.*"]}]}"#
+            r#"{"tickets":[{"id":"t1","title":"Ticket t1","goal":"build t1","owned_paths":["src/t1.*"],"covers_requirements":["R1"],"must_haves":["m1","m2"],"acceptance_scenarios":["s1","s2","s3"]}]}"#
         }
         (RoleId::Builder, _) => {
             let file = Path::new(&req.workspace_path).join("src/t1.txt");

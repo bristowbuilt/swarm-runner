@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use serde_json::{Value, json};
 use swarm_core::ids::{MemberName, RunId};
-use swarm_core::types::{MemberRecord, RoleId, VerifierLens};
+use swarm_core::types::MemberRecord;
 use swarm_drivers::DriverExecutor;
 use swarm_store::{MemberSessionRow, RunStore};
 use tokio::net::{TcpListener, TcpStream};
@@ -22,123 +22,14 @@ use tokio::task::JoinHandle;
 
 use crate::error::EngineError;
 use crate::mcp_http::{MCP_TOKEN_ENV, MCP_URL_ENV, read_request, write_response};
-use crate::mcp_schema::{format_validation_error, tool_input_schema};
-use crate::prompts::{
-    AuditReply, BuildReply, DiffReviewReply, ExceptionReply, JudgeReply, PlanReply,
-    PlanReviewReply, SUBMIT_AUDIT_VERDICTS, SUBMIT_BLIND_FINDINGS, SUBMIT_BUILD,
-    SUBMIT_DIFF_SIGNOFF, SUBMIT_PLAN, SUBMIT_PLAN_REVIEW, SUBMIT_SPEC, SUBMIT_SPEC_VERDICT,
-    SpecReply, SpecVerdictReply, parse_reply,
+use crate::mcp_schema::format_validation_error;
+#[cfg(test)]
+pub(crate) use crate::mcp_tools::allowed_tools;
+use crate::mcp_tools::{
+    COORDINATOR_ACTIONS, POST_MESSAGE, READ_MESSAGES, allowed_tools as role_allowed_tools,
+    list_tools, tool_doc, validate_submission,
 };
 use crate::time::now_utc;
-
-const POST_MESSAGE: &str = "post_message";
-const READ_MESSAGES: &str = "read_messages";
-/// Coordinator exception tools; a call is submitted as `{"action": <tool>, ...arguments}`.
-const COORDINATOR_ACTIONS: [&str; 6] = [
-    "retry_ticket",
-    "respec_ticket",
-    "cancel_ticket",
-    "append_tickets",
-    "request_gate_override",
-    "escalate",
-];
-
-/// `(tool, description)` of every tool the endpoint knows.
-const TOOL_DOCS: [(&str, &str); 16] = [
-    (POST_MESSAGE, "Post {channel, body} to the run board."),
-    (
-        READ_MESSAGES,
-        "Read board messages: {channel?, after_seq?}.",
-    ),
-    (
-        SUBMIT_PLAN,
-        "Submit the ticket DAG: {tickets: [{id, title, goal, owned_paths, depends_on, acceptance_scenarios}]}.",
-    ),
-    (
-        SUBMIT_PLAN_REVIEW,
-        "Audit the proposed ticket DAG: {verdict: \"approve\"|\"revise\", feedback?: \"...\"}.",
-    ),
-    (
-        "retry_ticket",
-        "Restart an in-progress ticket: {ticket_id}.",
-    ),
-    (
-        "respec_ticket",
-        "Supersede a defective/unsatisfiable spec and return the ticket to @spec-author: {ticket_id, reason}.",
-    ),
-    (
-        "cancel_ticket",
-        "Cancel a ticket and its dependents: {ticket_id}.",
-    ),
-    (
-        "append_tickets",
-        "Append follow-up tickets: {tickets: [...]}.",
-    ),
-    (
-        "request_gate_override",
-        "Ask the OWNER to decide on a gate: {gate_id, reason}.",
-    ),
-    ("escalate", "Hand an exception to the owner: {reason}."),
-    (
-        SUBMIT_SPEC,
-        "Submit the spec: {test_paths: [...], non_goals: [...]}.",
-    ),
-    (SUBMIT_BUILD, "Finish the build: {summary}."),
-    (
-        SUBMIT_SPEC_VERDICT,
-        "3-point verdict: {correctness, simplicity, scope_fit, reviewed_files: [...]}; each axis \"pass\" or {\"revise\": \"...\"}.",
-    ),
-    (
-        SUBMIT_DIFF_SIGNOFF,
-        "Sign off the pinned commit: {approved, summary, reviewed_files: [...]}.",
-    ),
-    (
-        SUBMIT_BLIND_FINDINGS,
-        "Blind findings: {findings: [{severity: P0|P1|P2, file_path, summary}], reviewed_files: [...]}.",
-    ),
-    (
-        SUBMIT_AUDIT_VERDICTS,
-        "Audit: {verdicts: [{finding_id, verdict: confirmed|false_positive|out_of_scope, note}]}.",
-    ),
-];
-
-/// Tools `record` may list and call.
-pub(crate) fn allowed_tools(record: &MemberRecord) -> Vec<&'static str> {
-    if record.blinded || record.lens == Some(VerifierLens::BlindJudge) {
-        return vec![SUBMIT_BLIND_FINDINGS];
-    }
-    let mut tools = vec![POST_MESSAGE, READ_MESSAGES];
-    match (record.role, record.lens) {
-        (RoleId::Coordinator, _) => {
-            tools.push(SUBMIT_PLAN);
-            tools.extend(COORDINATOR_ACTIONS);
-        }
-        (RoleId::SpecAuthor, _) => tools.push(SUBMIT_SPEC),
-        (RoleId::Builder, _) => tools.push(SUBMIT_BUILD),
-        (RoleId::Verifier, Some(VerifierLens::PlanReview)) => tools.push(SUBMIT_PLAN_REVIEW),
-        (RoleId::Verifier, Some(VerifierLens::SpecReview)) => tools.push(SUBMIT_SPEC_VERDICT),
-        (RoleId::Verifier, Some(VerifierLens::DiffReview)) => tools.push(SUBMIT_DIFF_SIGNOFF),
-        (RoleId::Verifier, Some(VerifierLens::TraceAudit)) => tools.push(SUBMIT_AUDIT_VERDICTS),
-        (RoleId::Verifier, _) => {}
-    }
-    tools
-}
-
-/// Checks a submission against its typed contract so the agent gets the error immediately.
-fn validate_submission(tool: &str, value: &Value) -> Result<(), EngineError> {
-    let v = Some(value);
-    match tool {
-        SUBMIT_PLAN => parse_reply::<PlanReply>(v, "").map(drop),
-        SUBMIT_PLAN_REVIEW => parse_reply::<PlanReviewReply>(v, "").map(drop),
-        SUBMIT_SPEC => parse_reply::<SpecReply>(v, "").map(drop),
-        SUBMIT_BUILD => parse_reply::<BuildReply>(v, "").map(drop),
-        SUBMIT_SPEC_VERDICT => parse_reply::<SpecVerdictReply>(v, "").map(drop),
-        SUBMIT_DIFF_SIGNOFF => parse_reply::<DiffReviewReply>(v, "").map(drop),
-        SUBMIT_BLIND_FINDINGS => parse_reply::<JudgeReply>(v, "").map(drop),
-        SUBMIT_AUDIT_VERDICTS => parse_reply::<AuditReply>(v, "").map(drop),
-        _ => parse_reply::<ExceptionReply>(v, "").map(drop),
-    }
-}
 
 struct McpState {
     run_id: RunId,
@@ -369,29 +260,6 @@ fn rpc_error(id: &Value, code: i64, message: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
-fn list_tools(record: &MemberRecord) -> Value {
-    let allowed = allowed_tools(record);
-    let tools: Vec<Value> = TOOL_DOCS
-        .iter()
-        .filter(|(name, _)| allowed.contains(name))
-        .map(|(name, doc)| {
-            json!({
-                "name": name,
-                "description": doc,
-                "inputSchema": tool_input_schema(name),
-            })
-        })
-        .collect();
-    json!({ "tools": tools })
-}
-
-fn tool_doc(name: &str) -> &'static str {
-    TOOL_DOCS
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map_or("", |(_, doc)| *doc)
-}
-
 fn text_result(text: impl Into<String>) -> Value {
     json!({"content": [{"type": "text", "text": text.into()}]})
 }
@@ -405,7 +273,7 @@ async fn call_tool(
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if !allowed_tools(record).contains(&name) {
+    if !role_allowed_tools(record).contains(&name) {
         return Err((
             -32601,
             format!("tool '{name}' is not available to @{}", record.name),

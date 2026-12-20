@@ -375,6 +375,9 @@ async fn split_large_file_listed_before_final_part_not_flagged_in_ignored_unshow
     let script = Script::default();
     let handler = move |req: &TurnRequest| -> Result<TurnOutcome, DriverError> {
         match (req.role, req.lens) {
+            (RoleId::Coordinator, _) if crate::support::is_spec_brief_turn(req) => {
+                Ok(crate::support::spec_brief_reply())
+            }
             (RoleId::Coordinator, _) => Ok(two_file_plan("big")),
             (RoleId::Builder, _) => {
                 let body = "// huge-file-line-padding\n".repeat(9000);

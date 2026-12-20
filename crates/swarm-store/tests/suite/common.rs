@@ -14,6 +14,7 @@ use swarm_core::ids::{
 use swarm_core::ports::{CheckStatus, DriverKind};
 use swarm_core::scheduler::{PauseReason, RunSnapshot, RunState};
 use swarm_core::spec::{CriterionVerdict, RedTestEvidence, SpecRecord, SpecState, SpecVerdict};
+use swarm_core::spec_brief::{RunSpecBrief, SpecInvariant, SpecPattern, SpecRequirement};
 use swarm_core::ticket::{Ticket, TicketState};
 use swarm_core::types::{
     BudgetConfig, ModelFamily, Rigour, RoleId, SandboxMode, UsageMetrics, VerifierLens,
@@ -87,6 +88,11 @@ fn ticket(id: &str, state: TicketState, deps: &[&str], path: &str) -> Res<Ticket
             format!("happy path for {id}"),
             format!("offline reload for {id}"),
         ],
+        covers_requirements: vec!["R1".to_owned()],
+        must_haves: vec![format!("keep {id} pure"), format!("validate {id} errors")],
+        reference_files: vec![format!("{path}/lib.rs")],
+        wiring: vec![format!("wire {id} entry point")],
+        handoff_summary: (state != TicketState::WaitingDeps).then(|| format!("handed off {id}")),
         base_sha: Some(sha(1)?),
         head_sha: (state != TicketState::WaitingDeps)
             .then(|| sha(2))
@@ -274,6 +280,26 @@ fn models_override() -> ResolvedRunModels {
     }
 }
 
+fn sample_spec_brief() -> RunSpecBrief {
+    RunSpecBrief {
+        requirements: vec![SpecRequirement {
+            id: "R1".to_owned(),
+            summary: "Persist spec brief and enriched tickets".to_owned(),
+            source: "goal:1".to_owned(),
+        }],
+        invariants: vec![SpecInvariant {
+            id: "INV1".to_owned(),
+            rule: "swarm-core has no std I/O".to_owned(),
+            source: "rules/repo.md".to_owned(),
+        }],
+        existing_patterns: vec![SpecPattern {
+            existing_path: "crates/swarm-store/src/run_snapshot.rs".to_owned(),
+            pattern: "transactional save/load".to_owned(),
+        }],
+        non_goals: vec!["no schema downgrade".to_owned()],
+    }
+}
+
 /// A snapshot exercising every `RunSnapshot` field, lifecycle state, and ordering edge.
 pub(crate) fn populated_snapshot() -> Res<RunSnapshot> {
     let mut snap = RunSnapshot::new(
@@ -367,6 +393,7 @@ pub(crate) fn populated_snapshot() -> Res<RunSnapshot> {
     snap.cli_override_reason = Some("owner said so".to_owned());
     snap.verify_sandbox_override = Some(SandboxMode::Enforced);
     snap.models_override = Some(models_override());
+    snap.spec_brief = Some(sample_spec_brief());
     snap.next_decision_seq = 4;
     snap.next_council_seq = 2;
     Ok(snap)

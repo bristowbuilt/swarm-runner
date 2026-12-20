@@ -65,6 +65,11 @@ pub(crate) fn tweak_tickets(goal: &str) -> Result<Vec<Ticket>, EngineError> {
         owned_paths: vec!["**".to_owned()],
         depends_on: Vec::new(),
         acceptance_scenarios: Vec::new(),
+        covers_requirements: Vec::new(),
+        must_haves: Vec::new(),
+        reference_files: Vec::new(),
+        wiring: Vec::new(),
+        handoff_summary: None,
     };
     Ok(vec![ticket.into_ticket()])
 }

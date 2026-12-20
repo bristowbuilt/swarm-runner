@@ -72,7 +72,7 @@ fn setup_planning_repo(repo: &Path, home: &Path) -> Res<PathBuf> {
 }
 
 async fn run_plan_review_case(
-    second_revise: Option<&'static str>,
+    second_revise: Option<(&'static str, Option<bool>)>,
 ) -> Res<(
     Vec<swarm_core::ports::TurnRequest>,
     swarm_core::scheduler::RunSnapshot,
@@ -88,13 +88,16 @@ async fn run_plan_review_case(
     let mock = Arc::new(MockDriverExecutor::with_handler(move |req| {
         let script = if req.lens == Some(VerifierLens::PlanReview) {
             let n = calls.fetch_add(1, Ordering::SeqCst);
-            let feedback = if n == 0 {
-                Some(FIRST_REVISE_FEEDBACK)
+            let (feedback, blocking) = if n == 0 {
+                (Some(FIRST_REVISE_FEEDBACK), None)
+            } else if let Some((fb, blk)) = second_revise {
+                (Some(fb), blk)
             } else {
-                second_revise
+                (None, None)
             };
             Script {
                 revise_plan_feedback: feedback,
+                revise_plan_blocking: blocking,
                 ..Script::default()
             }
         } else {
@@ -118,7 +121,13 @@ async fn run_plan_review_case(
             Actor::Owner,
         )
         .await?;
-    assert_eq!(engine.wait_for_run(&run, WAIT).await?, RunState::Completed);
+    let expect_pause = matches!(second_revise, Some((_, None | Some(true))));
+    let expected_state = if expect_pause {
+        RunState::Paused
+    } else {
+        RunState::Completed
+    };
+    assert_eq!(engine.wait_for_run(&run, WAIT).await?, expected_state);
 
     let reqs = mock.requests();
     let snap = engine.snapshot(&run).await?;
@@ -130,6 +139,7 @@ async fn run_plan_review_case(
 fn assert_bounded_two_turn_review(
     reqs: &[swarm_core::ports::TurnRequest],
     snap: &swarm_core::scheduler::RunSnapshot,
+    expect_merged: bool,
 ) {
     let coord_turns: Vec<_> = reqs
         .iter()
@@ -137,16 +147,18 @@ fn assert_bounded_two_turn_review(
         .collect();
     assert_eq!(
         coord_turns.len(),
-        2,
-        "initial plan + at most 1 bounded revision pass"
+        3,
+        "Stage 1 spec brief + initial plan + at most 1 bounded revision pass"
     );
-    assert!(coord_turns[0].prompt.contains("src/app_shell.txt"));
+    assert!(coord_turns[0].prompt.contains("tool `submit_spec_brief`"));
+    assert!(coord_turns[1].prompt.contains("src/app_shell.txt"));
     assert!(
-        coord_turns[0]
+        coord_turns[1]
             .prompt
             .contains("Assign AppShell and project.yml to the final seam ticket.")
     );
-    assert!(coord_turns[1].prompt.contains(FIRST_REVISE_FEEDBACK));
+    assert!(coord_turns[1].prompt.contains("Locked Run Spec Brief"));
+    assert!(coord_turns[2].prompt.contains(FIRST_REVISE_FEEDBACK));
 
     let plan_reviews: Vec<_> = reqs
         .iter()
@@ -167,6 +179,7 @@ fn assert_bounded_two_turn_review(
         assert!(review.prompt.contains("UI section"));
         assert!(review.prompt.contains(".swarm/rules/*.md"));
         assert!(review.prompt.contains("acceptance_scenarios"));
+        assert!(review.prompt.contains("Locked Run Spec Brief"));
     }
     assert!(plan_reviews[0].prompt.contains("mono1"));
     assert!(plan_reviews[0].prompt.contains("src/app_shell.txt"));
@@ -176,20 +189,22 @@ fn assert_bounded_two_turn_review(
     assert!(plan_reviews[1].prompt.contains("slice2"));
     assert!(plan_reviews[1].prompt.contains("seam"));
 
-    let ids: Vec<&str> = snap.tickets.iter().map(|t| t.id.as_str()).collect();
-    assert_eq!(ids, vec!["slice1", "slice2", "seam"]);
-    assert!(snap.tickets.iter().all(|t| t.state == TicketState::Merged));
-    assert!(
-        snap.tickets
-            .iter()
-            .all(|t| t.acceptance_scenarios.len() == 3)
-    );
+    if expect_merged {
+        let ids: Vec<&str> = snap.tickets.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["slice1", "slice2", "seam"]);
+        assert!(snap.tickets.iter().all(|t| t.state == TicketState::Merged));
+        assert!(
+            snap.tickets
+                .iter()
+                .all(|t| t.acceptance_scenarios.len() == 3)
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn plan_gate_revise_then_approve_runs_two_review_turns() -> Res<()> {
     let (reqs, snap, owner_msgs) = run_plan_review_case(None).await?;
-    assert_bounded_two_turn_review(&reqs, &snap);
+    assert_bounded_two_turn_review(&reqs, &snap, true);
     assert!(
         owner_msgs
             .iter()
@@ -200,17 +215,40 @@ async fn plan_gate_revise_then_approve_runs_two_review_turns() -> Res<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn plan_gate_revise_then_revise_posts_board_feedback_and_submits_revised_dag() -> Res<()> {
-    let (reqs, snap, owner_msgs) = run_plan_review_case(Some(SECOND_REVISE_FEEDBACK)).await?;
-    assert_bounded_two_turn_review(&reqs, &snap);
+async fn plan_gate_revise_then_non_blocking_revise_posts_board_feedback_and_proceeds() -> Res<()> {
+    let (reqs, snap, owner_msgs) =
+        run_plan_review_case(Some((SECOND_REVISE_FEEDBACK, Some(false)))).await?;
+    assert_bounded_two_turn_review(&reqs, &snap, true);
     assert!(
         owner_msgs.iter().any(|m| {
             m.sender == "hub"
                 && m.body.contains(SECOND_REVISE_FEEDBACK)
                 && m.body.contains("revised DAG")
         }),
-        "remaining plan_review feedback posted to owner board after second Revise"
+        "remaining non-blocking plan_review feedback posted to owner board after second Revise"
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plan_gate_revise_then_blocking_revise_pauses_with_plan_review_card() -> Res<()> {
+    let (reqs, snap, _owner_msgs) =
+        run_plan_review_case(Some((SECOND_REVISE_FEEDBACK, None))).await?;
+    assert_bounded_two_turn_review(&reqs, &snap, false);
+    assert_eq!(snap.state, RunState::Paused);
+    assert_eq!(
+        snap.pause_reason,
+        Some(swarm_core::scheduler::PauseReason::PlanReviewPending)
+    );
+    let card = snap
+        .pending_card()
+        .ok_or("expected pending plan_review card")?;
+    assert_eq!(card.kind, swarm_core::gates::DecisionKind::PlanReview);
+    assert_eq!(
+        card.options,
+        vec!["Approve & Proceed", "Revise Plan", "Cancel Run"]
+    );
+    assert!(card.body.contains(SECOND_REVISE_FEEDBACK));
     Ok(())
 }
 

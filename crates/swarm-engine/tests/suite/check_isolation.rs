@@ -24,6 +24,7 @@ use tokio::sync::watch;
 #[cfg(unix)]
 use crate::common::Harness;
 use crate::common::{Res, Script, WAIT, commit_all, engine_options, git, respond, spec, write};
+use crate::support::{is_spec_brief_turn, ok_json, spec_brief_json, spec_brief_reply};
 
 /// A Rust repository with NO committed `Cargo.lock` (and `Cargo.lock` not gitignored):
 /// 1. Baseline `full_check` runs `cargo` and creates `Cargo.lock` inside its detached check
@@ -78,18 +79,12 @@ async fn checks_leave_run_root_and_builder_worktrees_clean_when_cargo_generates_
         move |req: &TurnRequest| -> Result<TurnOutcome, DriverError> {
             let ws = Path::new(&req.workspace_path);
             match (req.role, req.lens) {
-                (RoleId::Coordinator, _) => Ok(MockDriverExecutor::completed(
+                (RoleId::Coordinator, _) if is_spec_brief_turn(req) => Ok(spec_brief_reply()),
+                (RoleId::Coordinator, _) => Ok(ok_json(
                     "sess-coord",
                     &serde_json::json!({
-                        "tickets": [{
-                            "id": "sub",
-                            "title": "Add sub and lockfile",
-                            "goal": "add sub() and commit Cargo.lock",
-                            "owned_paths": ["src/**", "Cargo.lock"]
-                        }]
-                    })
-                    .to_string(),
-                    UsageMetrics::default(),
+                        "tickets": [{ "id": "sub", "title": "Add sub and lockfile", "goal": "add sub() and commit Cargo.lock", "owned_paths": ["src/**", "Cargo.lock"], "covers_requirements": ["R1"], "must_haves": ["add sub()", "commit Cargo.lock"], "acceptance_scenarios": ["s1", "s2", "s3"] }]
+                    }),
                 )),
                 (RoleId::Builder, _) => {
                     write(
@@ -263,19 +258,18 @@ impl DriverExecutor for McpRescueDriver {
             match (request.role, request.lens) {
                 (RoleId::Coordinator, _) => {
                     self.coord_calls.fetch_add(1, Ordering::SeqCst);
-                    call_mcp_from_config(
-                        mcp,
-                        "submit_plan",
-                        serde_json::json!({
-                            "tickets": [{
-                                "id": "r1",
-                                "title": "Rescue drill",
-                                "goal": "write src/r1.txt",
-                                "owned_paths": ["src/**"]
-                            }]
-                        }),
-                    )
-                    .await?;
+                    if is_spec_brief_turn(request) {
+                        let brief = serde_json::from_str(&spec_brief_json()).unwrap_or_default();
+                        call_mcp_from_config(mcp, "submit_spec_brief", brief).await?;
+                        return Ok(MockDriverExecutor::completed(
+                            "sess-brief",
+                            "",
+                            UsageMetrics::default(),
+                        ));
+                    }
+                    call_mcp_from_config(mcp, "submit_plan", serde_json::json!({
+                        "tickets": [{ "id": "r1", "title": "Rescue drill", "goal": "write src/r1.txt", "owned_paths": ["src/**"], "covers_requirements": ["R1"], "must_haves": ["write src/r1.txt", "clean diff"], "acceptance_scenarios": ["s1", "s2", "s3"] }]
+                    })).await?;
                     tokio::time::sleep(Duration::from_millis(45)).await;
                     // Return Ok with driver-reported tokens & cost (and duration_ms = 0).
                     Ok(TurnOutcome {

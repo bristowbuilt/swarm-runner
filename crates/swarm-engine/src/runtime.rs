@@ -191,6 +191,13 @@ impl RunLoop {
                         // cleanup (e.g. blind export removal) before `Msg::Done` arrives.
                         self.inflight.remove(&action_key(rerun));
                     }
+                    SchedulerEvent::PlanReviewEscalated { .. } => {
+                        // Kickoff has handed off to the owner card; clear `"kickoff"` now so an
+                        // immediate `Revise Plan` resolution does not collide with the exiting task
+                        // and lose its draft/feedback to stall recovery.
+                        self.inflight
+                            .remove(&action_key(&SchedulerAction::kickoff()));
+                    }
                     SchedulerEvent::TicketRetried { ticket_id, .. } => {
                         let busy = self.ticket_busy(ticket_id);
                         reset_ticket_worktree(&self.ctx, ticket_id, busy).await;

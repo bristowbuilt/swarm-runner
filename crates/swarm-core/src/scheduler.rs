@@ -21,6 +21,7 @@ use crate::scheduler_final_override::{
 use crate::scheduler_merge::{handle_merge_completed, handle_merge_conflict};
 use crate::scheduler_messages::{DiffSignoffPayload, FastCheckPayload};
 use crate::scheduler_pause::{handle_run_halted, handle_turn_failed, open_pause_decision, settle};
+use crate::scheduler_plan_review::{handle_plan_review_escalated, handle_spec_brief_submitted};
 use crate::scheduler_ticket_ops::{
     handle_plan_submitted, handle_ticket_cancelled, handle_ticket_respecced, handle_ticket_retried,
     handle_tickets_appended,
@@ -123,6 +124,12 @@ impl WorkflowScheduler {
                     timestamp_utc,
                 },
             ),
+            SchedulerEvent::SpecBriefSubmitted { brief } => {
+                handle_spec_brief_submitted(snapshot, brief)
+            }
+            SchedulerEvent::PlanReviewEscalated { draft, feedback } => {
+                handle_plan_review_escalated(snapshot, draft, &feedback)
+            }
             SchedulerEvent::PlanSubmitted { tickets } => handle_plan_submitted(snapshot, tickets),
             SchedulerEvent::TicketsAppended { tickets } => {
                 handle_tickets_appended(snapshot, tickets)

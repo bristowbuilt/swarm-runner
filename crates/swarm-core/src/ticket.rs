@@ -17,6 +17,9 @@ pub const MAX_TOTAL_TICKETS: usize = 64;
 /// Maximum review/fix revision rounds before waking `@coordinator`.
 pub const MAX_REVISION_ROUNDS: u32 = 3;
 
+/// Maximum characters rendered for a direct dependency's `handoff_summary` or `wiring`.
+pub const MAX_DEP_SUMMARY_CHARS: usize = 500;
+
 /// Lifecycle phase of an individual ticket inside `WorkflowScheduler`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -57,6 +60,16 @@ pub struct Ticket {
     pub depends_on: Vec<TicketId>,
     #[serde(default)]
     pub acceptance_scenarios: Vec<String>,
+    #[serde(default)]
+    pub covers_requirements: Vec<String>,
+    #[serde(default)]
+    pub must_haves: Vec<String>,
+    #[serde(default)]
+    pub reference_files: Vec<String>,
+    #[serde(default)]
+    pub wiring: Vec<String>,
+    #[serde(default)]
+    pub handoff_summary: Option<String>,
     pub base_sha: Option<CommitSha>,
     pub head_sha: Option<CommitSha>,
     pub merged_sha: Option<CommitSha>,
@@ -95,12 +108,16 @@ impl TicketDag {
                 )));
             }
             normalize_ticket_owned_paths(ticket)?;
-            ticket.acceptance_scenarios = ticket
-                .acceptance_scenarios
-                .iter()
+            ticket.acceptance_scenarios = clean_lines(&ticket.acceptance_scenarios);
+            ticket.covers_requirements = clean_lines(&ticket.covers_requirements);
+            ticket.must_haves = clean_lines(&ticket.must_haves);
+            ticket.reference_files = clean_lines(&ticket.reference_files);
+            ticket.wiring = clean_lines(&ticket.wiring);
+            ticket.handoff_summary = ticket
+                .handoff_summary
+                .take()
                 .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .collect();
+                .filter(|s| !s.is_empty());
         }
 
         for ticket in tickets.iter().filter(|t| t.state != TicketState::Cancelled) {
@@ -181,6 +198,24 @@ pub fn compose_ticket_prompt(ticket: &Ticket, all_tickets: &[Ticket]) -> String 
             let _ = writeln!(out, "- {}", scenario.trim());
         }
     }
+    if !ticket.must_haves.is_empty() {
+        let _ = writeln!(out, "\n## Must-Haves & Prohibitions");
+        for item in &ticket.must_haves {
+            let _ = writeln!(out, "- {}", item.trim());
+        }
+    }
+    if !ticket.reference_files.is_empty() {
+        let _ = writeln!(out, "\n## Reference Files (Read First)");
+        for file in &ticket.reference_files {
+            let _ = writeln!(out, "- `{}`", file.trim());
+        }
+    }
+    if !ticket.wiring.is_empty() {
+        let _ = writeln!(out, "\n## Wiring Contracts");
+        for contract in &ticket.wiring {
+            let _ = writeln!(out, "- {}", contract.trim());
+        }
+    }
     if !ticket.depends_on.is_empty() {
         let _ = writeln!(out, "\n## Direct Dependencies");
         for dep_id in &ticket.depends_on {
@@ -192,8 +227,53 @@ pub fn compose_ticket_prompt(ticket: &Ticket, all_tickets: &[Ticket]) -> String 
                     dep.title.trim(),
                     dep.state.as_str()
                 );
+                if let Some(summary) = dep
+                    .handoff_summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let _ = writeln!(
+                        out,
+                        "  - Handoff: {}",
+                        truncate_chars(summary, MAX_DEP_SUMMARY_CHARS)
+                    );
+                }
+                let dep_wiring = clean_lines(&dep.wiring);
+                if !dep_wiring.is_empty() {
+                    let _ = writeln!(
+                        out,
+                        "  - Wiring: {}",
+                        truncate_chars(&dep_wiring.join("; "), MAX_DEP_SUMMARY_CHARS)
+                    );
+                }
             }
         }
+    }
+    out
+}
+
+fn clean_lines(items: &[String]) -> Vec<String> {
+    items
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_owned();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let end = trimmed
+        .char_indices()
+        .nth(keep)
+        .map_or(trimmed.len(), |(idx, _)| idx);
+    let mut out = trimmed[..end].to_owned();
+    if max_chars >= 3 {
+        out.push_str("...");
     }
     out
 }

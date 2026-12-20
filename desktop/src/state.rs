@@ -354,4 +354,53 @@ mod tests {
         assert!(script.contains("#desktop?repo=a%27b&run=r1"));
         Ok(())
     }
+
+    #[test]
+    fn plan_review_pending_card_notifies_and_targets_the_run() -> Res<()> {
+        let mut state =
+            DesktopRuntimeState::new(DaemonMode::Attached, "http://127.0.0.1:7742".to_owned());
+        let repos = [repo("alpha")?];
+        let planning = [run("r-plan", "alpha", RunState::Planning)?];
+        assert_eq!(state.apply_poll(&repos, &planning, &[]).notifications, []);
+
+        let paused = [run("r-plan", "alpha", RunState::Paused)?];
+        let card = HubDecisionEntry {
+            card: DecisionCard {
+                id: DecisionCardId::parse("dc-plan")?,
+                run_id: RunId::parse("r-plan")?,
+                kind: DecisionKind::PlanReview,
+                gate_id: Some("plan_review".to_owned()),
+                code_tree_oid: None,
+                title: "Plan review requires owner decision".to_owned(),
+                body: "Review escalated".to_owned(),
+                options: vec![
+                    "Approve & Proceed".to_owned(),
+                    "Revise Plan".to_owned(),
+                    "Cancel Run".to_owned(),
+                ],
+                status: DecisionStatus::Pending,
+                resolution_choice: None,
+                resolution_note: None,
+                reruns: Vec::new(),
+            },
+            created_at_utc: "2026-12-19T00:00:00Z".to_owned(),
+            resolved_at_utc: None,
+        };
+        let update = state.apply_poll(&repos, &paused, &[card]);
+        assert_eq!(update.notifications.len(), 1);
+        assert_eq!(
+            update.notifications[0].kind,
+            NotificationKind::NeedsDecision
+        );
+        assert_eq!(update.notifications[0].run_id.as_deref(), Some("r-plan"));
+        assert_eq!(format_macos_tray_title(&update.summary), "● 1 needs you");
+        assert_eq!(
+            state.take_pending_alert_target(),
+            Some(DeepLinkTarget {
+                repo_id: "alpha".to_owned(),
+                run_id: Some("r-plan".to_owned()),
+            })
+        );
+        Ok(())
+    }
 }

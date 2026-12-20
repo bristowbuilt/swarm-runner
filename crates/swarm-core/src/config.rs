@@ -71,6 +71,7 @@ pub struct RatchetConfigLayer {
 #[serde(default, deny_unknown_fields)]
 pub struct PlanningConfig {
     pub integration_paths: Vec<String>,
+    pub frozen_paths: Vec<String>,
     pub notes: Option<String>,
 }
 
@@ -299,6 +300,12 @@ fn apply_layer(target: &mut EffectiveConfig, layer: &ConfigLayer) {
         let trimmed = raw.trim().to_owned();
         if !trimmed.is_empty() && !target.planning.integration_paths.contains(&trimmed) {
             target.planning.integration_paths.push(trimmed);
+        }
+    }
+    for raw in &layer.planning.frozen_paths {
+        let trimmed = raw.trim().to_owned();
+        if !trimmed.is_empty() && !target.planning.frozen_paths.contains(&trimmed) {
+            target.planning.frozen_paths.push(trimmed);
         }
     }
     if let Some(trimmed) = layer

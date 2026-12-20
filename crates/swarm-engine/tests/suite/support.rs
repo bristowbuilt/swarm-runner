@@ -153,6 +153,46 @@ pub(crate) fn clean_judge_reply(req: &TurnRequest) -> TurnOutcome {
     )
 }
 
+/// Extracts the hand-written file paths listed in a reviewer prompt's manifest section.
+pub(crate) fn manifest_review_files(prompt: &str) -> Vec<String> {
+    prompt
+        .split_once("### Hand-written files to review")
+        .into_iter()
+        .flat_map(|(_, r)| {
+            r.lines()
+                .skip(1)
+                .take_while(|l| !l.starts_with('#') && !l.trim().is_empty())
+        })
+        .filter_map(|l| Some(l.strip_prefix("- `")?.split_once('`')?.0.to_owned()))
+        .collect()
+}
+
+pub(crate) fn is_spec_brief_turn(req: &TurnRequest) -> bool {
+    req.prompt.contains("tool `submit_spec_brief`")
+}
+
+pub(crate) fn spec_brief_json() -> String {
+    serde_json::json!({
+        "requirements": [{"id": "R1", "summary": "Deliver requested change", "source": "goal"}],
+        "invariants": [{"id": "I1", "rule": "Follow repository rules", "source": "goal"}],
+        "existing_patterns": [{"existing_path": "src/base.txt", "pattern": "Existing base file"}],
+        "non_goals": []
+    })
+    .to_string()
+}
+
+pub(crate) fn spec_brief_reply() -> TurnOutcome {
+    MockDriverExecutor::completed("sess-brief", &spec_brief_json(), UsageMetrics::default())
+}
+
+pub(crate) fn coord_plan_or_brief(req: &TurnRequest, id: &str) -> TurnOutcome {
+    if is_spec_brief_turn(req) {
+        spec_brief_reply()
+    } else {
+        two_file_plan(id)
+    }
+}
+
 pub(crate) fn two_file_plan(id: &str) -> TurnOutcome {
     ok_json(
         "sess-plan",
@@ -162,6 +202,9 @@ pub(crate) fn two_file_plan(id: &str) -> TurnOutcome {
                 "title": "Two files",
                 "goal": "write files",
                 "owned_paths": ["src/**"],
+                "covers_requirements": ["R1"],
+                "must_haves": ["writes files", "keeps base intact"],
+                "acceptance_scenarios": ["happy", "edge", "error"],
             }]
         }),
     )
@@ -188,6 +231,7 @@ pub(crate) fn plan_or_build_large_files(
     count: usize,
 ) -> Option<Result<TurnOutcome, DriverError>> {
     match req.role {
+        RoleId::Coordinator if is_spec_brief_turn(req) => Some(Ok(spec_brief_reply())),
         RoleId::Coordinator => Some(Ok(two_file_plan(ticket_id))),
         RoleId::Builder if !req.member.as_str().starts_with("fix-") => {
             let ws = Path::new(&req.workspace_path);

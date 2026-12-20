@@ -14,5 +14,6 @@ mod paths_config;
 mod pause_rules;
 mod respec;
 mod scheduler_flows;
+mod spec_brief;
 mod support;
 mod ticket_lifecycle;

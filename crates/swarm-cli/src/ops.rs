@@ -244,42 +244,20 @@ async fn decisions(
             override_family_rule,
             drop_judge,
         } => {
-            let reassign = match (provider, model) {
-                (Some(provider), Some(model)) => {
-                    let target = match (target_role, target_lens, target_member) {
-                        (Some(role), None, None) => Some(ModelTarget::Role((*role).into())),
-                        (None, Some(lens), None) => Some(ModelTarget::Lens((*lens).into())),
-                        (None, None, Some(member)) => {
-                            Some(ModelTarget::Member(MemberName::parse(member)?))
-                        }
-                        _ => None,
-                    };
-                    Some(ModelReassignmentInput {
-                        target,
-                        driver: driver.map(Into::into),
-                        provider: provider.clone(),
-                        model: model.clone(),
-                        override_family_rule: *override_family_rule,
-                        reason: note.clone(),
-                    })
-                }
-                (None, None) => None,
-                _ => {
-                    return Err(AppError::InvalidInput(
-                        "pass both --provider and --model to reassign from a card".to_owned(),
-                    ));
-                }
-            };
-            let drop_judge = drop_judge.as_deref().map(MemberName::parse).transpose()?;
-            let req = ResolveDecisionRequest {
-                approved: true,
-                choice: choice.clone(),
-                note: note.clone(),
-                new_max_cost_usd: *max_cost_usd,
-                new_max_turns_per_worker: *max_turns,
-                reassign,
-                drop_judge,
-            };
+            let req = approve_request(
+                choice.as_deref(),
+                note.as_deref(),
+                *max_cost_usd,
+                *max_turns,
+                provider.as_deref(),
+                model.as_deref(),
+                driver.map(Into::into),
+                target_role.map(Into::into),
+                target_lens.map(Into::into),
+                target_member.as_deref(),
+                *override_family_rule,
+                drop_judge.as_deref(),
+            )?;
             let (run_id, card) = (run(id)?, DecisionCardId::parse(card)?);
             let done = t
                 .resolve_decision(&run_id, &card, req, Actor::Owner)
@@ -303,6 +281,60 @@ async fn decisions(
             settle(t, &run_id, done, in_process).await
         }
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "maps CLI DecisionsCommand::Approve flags directly to ResolveDecisionRequest"
+)]
+fn approve_request(
+    choice: Option<&str>,
+    note: Option<&str>,
+    new_max_cost_usd: Option<f64>,
+    new_max_turns_per_worker: Option<u32>,
+    provider: Option<&str>,
+    model: Option<&str>,
+    driver: Option<swarm_core::ports::DriverKind>,
+    target_role: Option<swarm_core::types::RoleId>,
+    target_lens: Option<swarm_core::types::VerifierLens>,
+    target_member: Option<&str>,
+    override_family_rule: bool,
+    drop_judge: Option<&str>,
+) -> Result<ResolveDecisionRequest, AppError> {
+    let reassign = match (provider, model) {
+        (Some(provider), Some(model)) => {
+            let target = match (target_role, target_lens, target_member) {
+                (Some(role), None, None) => Some(ModelTarget::Role(role)),
+                (None, Some(lens), None) => Some(ModelTarget::Lens(lens)),
+                (None, None, Some(member)) => Some(ModelTarget::Member(MemberName::parse(member)?)),
+                _ => None,
+            };
+            Some(ModelReassignmentInput {
+                target,
+                driver,
+                provider: provider.to_owned(),
+                model: model.to_owned(),
+                override_family_rule,
+                reason: note.map(str::to_owned),
+            })
+        }
+        (None, None) => None,
+        _ => {
+            return Err(AppError::InvalidInput(
+                "pass both --provider and --model to reassign from a card".to_owned(),
+            ));
+        }
+    };
+    let drop_judge = drop_judge.map(MemberName::parse).transpose()?;
+    Ok(ResolveDecisionRequest {
+        approved: true,
+        choice: choice.map(str::to_owned),
+        note: note.map(str::to_owned),
+        new_max_cost_usd,
+        new_max_turns_per_worker,
+        reassign,
+        drop_judge,
+    })
 }
 
 async fn reassign(t: &HubMcpTarget, a: &ReassignArgs) -> Result<Option<Value>, AppError> {
@@ -350,5 +382,78 @@ async fn babysit(t: &HubMcpTarget, cmd: &BabysitCommand) -> Result<Option<Value>
         BabysitCommand::Step { id } => out(t.step_pr_babysitter(id, Actor::Owner).await?),
         BabysitCommand::Stop { id } => out(t.stop_pr_babysitter(id, Actor::Owner).await?),
         BabysitCommand::Restart { id } => out(t.restart_pr_babysitter(id, Actor::Owner).await?),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use crate::args::{Cli, Command, DecisionsCommand};
+
+    use super::approve_request;
+
+    type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+    #[test]
+    fn plan_review_approve_flags_build_clean_request() -> Res<()> {
+        for (choice, note) in [
+            ("Approve & Proceed", None),
+            ("Revise Plan", Some("split UI and CLI")),
+        ] {
+            let mut argv = vec![
+                "swarm-runner",
+                "decisions",
+                "approve",
+                "r1",
+                "dc-1",
+                "--choice",
+                choice,
+            ];
+            if let Some(n) = note {
+                argv.extend(["--note", n]);
+            }
+            let cli = Cli::try_parse_from(argv)?;
+            let Command::Decisions(DecisionsCommand::Approve {
+                choice: parsed_choice,
+                note: parsed_note,
+                max_cost_usd,
+                max_turns,
+                provider,
+                model,
+                driver,
+                target_role,
+                target_lens,
+                target_member,
+                override_family_rule,
+                drop_judge,
+                ..
+            }) = cli.command
+            else {
+                return Err("expected DecisionsCommand::Approve".into());
+            };
+            let req = approve_request(
+                parsed_choice.as_deref(),
+                parsed_note.as_deref(),
+                max_cost_usd,
+                max_turns,
+                provider.as_deref(),
+                model.as_deref(),
+                driver.map(Into::into),
+                target_role.map(Into::into),
+                target_lens.map(Into::into),
+                target_member.as_deref(),
+                override_family_rule,
+                drop_judge.as_deref(),
+            )?;
+            assert!(req.approved);
+            assert_eq!(req.choice.as_deref(), Some(choice));
+            assert_eq!(req.note.as_deref(), note);
+            assert!(req.new_max_cost_usd.is_none());
+            assert!(req.new_max_turns_per_worker.is_none());
+            assert!(req.reassign.is_none());
+            assert!(req.drop_judge.is_none());
+        }
+        Ok(())
     }
 }

@@ -170,8 +170,11 @@ async fn builder_cannot_modify_base_checks_script_even_inside_owned_paths() -> R
             RoleId::Coordinator if req.prompt.contains("# Exception") => {
                 r#"{"action":"escalate","reason":"builder tampered with checks script"}"#.to_owned()
             }
+            RoleId::Coordinator if crate::support::is_spec_brief_turn(req) => {
+                crate::support::spec_brief_json()
+            }
             RoleId::Coordinator => {
-                r#"{"tickets":[{"id":"t1","title":"T1","goal":"build t1","owned_paths":["src/**","scripts/**"],"acceptance_scenarios":["s1"]}]}"#.to_owned()
+                r#"{"tickets":[{"id":"t1","title":"T1","goal":"build t1","owned_paths":["src/**","scripts/**"],"covers_requirements":["R1"],"must_haves":["m1","m2"],"acceptance_scenarios":["s1","s2","s3"]}]}"#.to_owned()
             }
             RoleId::Builder => {
                 std::fs::write(ws.join("src/t1.txt"), "done\n").map_err(map_io)?;

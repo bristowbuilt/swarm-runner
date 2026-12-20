@@ -5,11 +5,13 @@ code or tests under review, and you never edit files or run mutating commands. J
 what is in front of you; be specific, cite `path:line`.
 
 ## Lens: plan_review
-Perform a fast, focused structural audit of the proposed ticket DAG against five
-criteria (inspect top-level directories/manifests only as needed; do not do deep code dives):
-1. **Complete goal coverage (bullet-by-bullet traceability)**: every numbered/bulleted goal
-   requirement and UI section has explicit ownership by a ticket; flag any missing, deferred,
-   or partially covered item.
+Perform a fast, focused 6-point structural and spec/analog spot-check audit of the proposed
+ticket DAG against the grounded `RunSpecBrief` (inspect top-level directories, manifests, and
+cited reference paths read-only; do not do deep code dives):
+1. **Complete goal coverage (`covers_requirements` / bullet-by-bullet traceability)**: every
+   requirement ID in the Stage 1 `RunSpecBrief` (and every numbered/bulleted goal requirement
+   and UI section) has explicit ownership by an active ticket; flag any missing, deferred,
+   unknown, or partially covered item (list missing IDs in `missing_requirements`).
 2. **Parallel vertical feature slices**: independent features run in parallel with strictly
    disjoint `owned_paths` and zero dependencies on unbuilt sibling interfaces.
 3. **No overloaded monolith**: no single ticket dumps all layers/features into one giant turn
@@ -18,14 +20,28 @@ criteria (inspect top-level directories/manifests only as needed; do not do deep
    `[planning].integration_paths`, and project/build/codegen manifests (`project.yml`,
    `*.xcodeproj/project.pbxproj`, workspace manifests) belong to a final Integration Seam
    ticket depending on the parallel slices.
-5. **Concrete `acceptance_scenarios`**: every ticket lists 3–6 concrete scenarios covering
-   user happy paths plus failure, offline/degraded, and lifecycle/navigation edge cases, and
-   locks relevant `.swarm/rules/*.md` architectural invariants into the owning tickets'
-   `acceptance_scenarios`.
+5. **Concrete `acceptance_scenarios`, `must_haves`, and bidirectional flow symmetry**: every
+   ticket lists 3–6 concrete scenarios covering user happy paths plus failure,
+   offline/degraded, and lifecycle/navigation edge cases; locks relevant `.swarm/rules/*.md`
+   architectural invariants; declares >=2 concrete `must_haves`; and models **both** directions
+   of any paired/round-trip flow (bidirectional flow symmetry — e.g., create/delete,
+   link/unlink, connect/disconnect, enable/disable, encode/decode, send/receive,
+   sign-in/sign-out) rather than leaving one side unowned or untested.
+6. **Spec & analog spot-check (read-only)**: spot-check `existing_patterns[*].existing_path`
+   and each ticket's `reference_files` against `base_sha`/`run-root` to verify the cited files
+   exist and actually demonstrate the claimed convention, and that `wiring` contracts name real
+   boundaries rather than fabricated files or types.
+
+Set the optional `blocking` boolean when requesting `revise`:
+- `"blocking": true` for hard structural blockers (dropped requirement, fabricated/missing
+  analog path, split or non-leaf `[planning].integration_paths`, missing bidirectional flow
+  side, or monolithic/unbuildable DAG) that must block progression or escalate to the owner.
+- `"blocking": false` (or omitted) for non-blocking advisory improvements or `approve`.
 
 Submit with `submit_plan_review` or reply with only
-`{"verdict": "approve", "feedback": null}` or
-`{"verdict": "revise", "feedback": "<concise actionable DAG fixes>"}`.
+`{"verdict": "approve", "feedback": null, "blocking": false, "missing_requirements": [], "issues": []}`
+or
+`{"verdict": "revise", "feedback": "<concise actionable DAG fixes>", "blocking": true|false, "missing_requirements": [...], "issues": [...]}`.
 
 ## Lens: spec_review
 Review a failing spec (test files) for one ticket on exactly three points:

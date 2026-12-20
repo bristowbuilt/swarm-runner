@@ -50,23 +50,28 @@ function DecisionCardView(props: { entry: HubDecisionEntry; onDone: () => void; 
   const [busy, error, run] = useAction();
   const pending = card.status === "pending";
   const effectiveChoice = approveOptions.includes(choice) ? choice : (approveOptions[0] ?? "");
+  const isPlanReview = card.kind === "plan_review";
   const isBudget = card.kind === "budget_pause";
-  const isReassign = effectiveChoice === "Reassign & Re-run";
-  const isDropJudge = effectiveChoice === "Proceed Without Judge";
+  const isReassign = !isPlanReview && effectiveChoice === "Reassign & Re-run";
+  const isDropJudge = !isPlanReview && effectiveChoice === "Proceed Without Judge";
   const costN = optNum(cost);
   const turnsN = optNum(turns);
   const invalid =
-    (costN !== null && (!Number.isFinite(costN) || costN <= 0)) ||
-    (turnsN !== null && (!Number.isInteger(turnsN) || turnsN <= 0));
+    isBudget &&
+    ((costN !== null && (!Number.isFinite(costN) || costN <= 0)) ||
+      (turnsN !== null && (!Number.isInteger(turnsN) || turnsN <= 0)));
   // The Hub refuses a budget approval that raises nothing (it would only pause again).
   const noRaise = isBudget && costN === null && turnsN === null;
   const missingReassign = isReassign && (provider.trim() === "" || model.trim() === "");
 
-  const resolve = (approved: boolean) =>
-    run(() =>
+  const resolve = (approved: boolean, chosen?: string) => {
+    const resolvedChoice = approved
+      ? (chosen ?? (approveOptions.length ? effectiveChoice : null))
+      : (chosen ?? "Cancel Run");
+    return run(() =>
       api.resolveDecision(card.run_id, card.id, {
         approved,
-        choice: approved ? (approveOptions.length ? effectiveChoice : null) : "Cancel Run",
+        choice: resolvedChoice,
         note: note.trim() || null,
         ...(isBudget && approved ? { new_max_cost_usd: costN, new_max_turns_per_worker: turnsN } : {}),
         ...(isReassign && approved
@@ -84,13 +89,14 @@ function DecisionCardView(props: { entry: HubDecisionEntry; onDone: () => void; 
         ...(isDropJudge && approved && dropJudge.trim() ? { drop_judge: dropJudge.trim() } : {}),
       }),
     ).then((ok) => ok && props.onDone());
+  };
 
   return (
     <div className={`card ${pending ? "pending" : ""}`}>
       <div className="row">
         <StateBadge state={card.status} />
         <Badge tone="violet">{label(card.kind)}</Badge>
-        {card.gate_id && <Badge>{card.gate_id}</Badge>}
+        {card.gate_id && card.gate_id !== card.kind && <Badge>{card.gate_id}</Badge>}
         <strong>{card.title}</strong>
         <span className="muted">{when(created_at_utc)}</span>
         <button className="link" onClick={() => props.onOpenRun(card.run_id)}>
@@ -107,7 +113,7 @@ function DecisionCardView(props: { entry: HubDecisionEntry; onDone: () => void; 
       )}
       {pending && (
         <div className="decide">
-          {approveOptions.length > 0 && (
+          {!isPlanReview && approveOptions.length > 0 && (
             <label>
               Choice
               <select value={effectiveChoice} onChange={(e) => setChoice(e.target.value)}>
@@ -167,7 +173,16 @@ function DecisionCardView(props: { entry: HubDecisionEntry; onDone: () => void; 
           )}
           <label>
             Note (optional)
-            <input value={note} onChange={(e) => setNote(e.target.value)} />
+            {isPlanReview ? (
+              <textarea
+                rows={2}
+                placeholder="Optional feedback for @coordinator when choosing Revise Plan"
+                value={note}
+                onChange={(e) => setNote(e.target.value)}
+              />
+            ) : (
+              <input value={note} onChange={(e) => setNote(e.target.value)} />
+            )}
           </label>
           {invalid && <div className="error">Limits must be positive numbers (turns: whole number).</div>}
           {noRaise && !invalid && (
@@ -176,14 +191,28 @@ function DecisionCardView(props: { entry: HubDecisionEntry; onDone: () => void; 
           {missingReassign && (
             <p className="muted">Enter provider and model to reassign &amp; re-run.</p>
           )}
-          <div className="row">
-            <button className="primary" disabled={busy || invalid || noRaise || missingReassign} onClick={() => resolve(true)}>
-              Approve
-            </button>
-            <button className="danger" disabled={busy} onClick={() => resolve(false)}>
-              Reject (Cancel Run)
-            </button>
-          </div>
+          {isPlanReview ? (
+            <div className="row">
+              <button className="primary" disabled={busy} onClick={() => resolve(true, "Approve & Proceed")}>
+                Approve &amp; Proceed
+              </button>
+              <button disabled={busy} onClick={() => resolve(true, "Revise Plan")}>
+                Revise Plan
+              </button>
+              <button className="danger" disabled={busy} onClick={() => resolve(false, "Cancel Run")}>
+                Cancel Run
+              </button>
+            </div>
+          ) : (
+            <div className="row">
+              <button className="primary" disabled={busy || invalid || noRaise || missingReassign} onClick={() => resolve(true)}>
+                Approve
+              </button>
+              <button className="danger" disabled={busy} onClick={() => resolve(false)}>
+                Reject (Cancel Run)
+              </button>
+            </div>
+          )}
           <ErrorLine error={error} />
         </div>
       )}

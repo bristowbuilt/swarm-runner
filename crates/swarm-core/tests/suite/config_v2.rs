@@ -73,6 +73,7 @@ fn planning_and_checks_tables_merge_and_validate_cleanly() -> R {
 
         [planning]
         integration_paths = ["ios/App/AppShell.swift"]
+        frozen_paths = ["crates/legacy/**"]
         notes = "Keep global navigation isolated."
 
         [checks]
@@ -83,6 +84,7 @@ fn planning_and_checks_tables_merge_and_validate_cleanly() -> R {
         r#"
         [planning]
         integration_paths = ["ios/App/AppShell.swift", "ios/project.yml"]
+        frozen_paths = ["crates/legacy/**", "vendor/frozen.rs"]
         notes = "Run xcodegen in the seam ticket."
 
         [checks]
@@ -97,6 +99,10 @@ fn planning_and_checks_tables_merge_and_validate_cleanly() -> R {
         vec!["ios/App/AppShell.swift", "ios/project.yml"]
     );
     assert_eq!(
+        merged.planning.frozen_paths,
+        vec!["crates/legacy/**", "vendor/frozen.rs"]
+    );
+    assert_eq!(
         merged.planning.notes.as_deref(),
         Some("Keep global navigation isolated.\nRun xcodegen in the seam ticket.")
     );
@@ -108,6 +114,9 @@ fn planning_and_checks_tables_merge_and_validate_cleanly() -> R {
 
     for bad in [
         "[planning]\nintegration_paths = [\"   \"]\n",
+        "[planning]\nfrozen_paths = [\"   \"]\n",
+        "[planning]\nfrozen_paths = [\"/etc/passwd\"]\n",
+        "[planning]\nfrozen_paths = [\"../escape.rs\"]\n",
         "[checks]\nfast = [[]]\n",
         "[checks]\nfull = [[\"   \", \"test\"]]\n",
         "[budget]\nmax_council_fix_rounds = 2\n",

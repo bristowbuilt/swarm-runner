@@ -179,8 +179,10 @@ def mcp_call(name, args):
     conn.close()
 if "acting through the `plan_review` lens" in prompt:
     reply = json.dumps({"verdict": "approve"})
+elif "tool `submit_spec_brief`" in prompt:
+    reply = json.dumps({"requirements": [{"id": "R1", "summary": "Deliver task", "source": "goal"}], "invariants": [{"id": "I1", "rule": "Keep clean", "source": "goal"}], "existing_patterns": [{"existing_path": "src/base.txt", "pattern": "base"}], "non_goals": []})
 elif "# Kickoff" in prompt:
-    reply = json.dumps({"tickets": [{"id": "m1", "title": "M1", "goal": "build m1", "owned_paths": ["src/**"]}]})
+    reply = json.dumps({"tickets": [{"id": "m1", "title": "M1", "goal": "build m1", "owned_paths": ["src/**"], "covers_requirements": ["R1"], "must_haves": ["m1", "m2"], "acceptance_scenarios": ["s1", "s2", "s3"]}]})
 elif "acting through the `diff_review` lens" in prompt:
     mcp_call("submit_diff_signoff", {"approved": True, "summary": "ok via mcp", "reviewed_files": ["src/m1.txt"]})
     sys.stderr.write("crash after accepted diff signoff\n")
@@ -347,8 +349,10 @@ def call(tool, arguments):
         assert resp.status == 200
 if "acting through the `plan_review` lens" in prompt:
     reply = json.dumps({{"verdict":"approve"}})
+elif "tool `submit_spec_brief`" in prompt:
+    reply = json.dumps({{"requirements":[{{"id":"R1","summary":"Deliver task","source":"goal"}}],"invariants":[{{"id":"I1","rule":"Keep clean","source":"goal"}}],"existing_patterns":[{{"existing_path":"src/base.txt","pattern":"base"}}],"non_goals":[]}})
 elif "# Kickoff" in prompt:
-    reply = json.dumps({{"tickets":[{{"id":"m1","title":"M1","goal":"g","owned_paths":["src/**"]}}]}})
+    reply = json.dumps({{"tickets":[{{"id":"m1","title":"M1","goal":"g","owned_paths":["src/**"],"covers_requirements":["R1"],"must_haves":["m1","m2"],"acceptance_scenarios":["s1","s2","s3"]}}]}})
 elif "acting through the `diff_review` lens" in prompt:
     reply = json.dumps({{"approved":True,"summary":"ok","findings":[],"reviewed_files":["src/m1.txt"]}})
 elif "acting through the `blind_judge` lens" in prompt:

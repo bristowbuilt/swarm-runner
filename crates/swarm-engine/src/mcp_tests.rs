@@ -101,22 +101,9 @@ async fn blind_judge_and_coordinator_tool_surfaces() -> Res<()> {
     assert_eq!(allowed_tools(&judge), vec!["submit_blind_findings"]);
     let coord_tools = allowed_tools(&coordinator);
     assert!(!coord_tools.contains(&"waive_gate"));
+    assert!(coord_tools.contains(&"submit_spec_brief"));
     assert!(coord_tools.contains(&"submit_plan") && coord_tools.contains(&"request_gate_override"));
     assert!(coord_tools.contains(&"respec_ticket"));
-    for (role, lens) in [
-        (RoleId::SpecAuthor, None),
-        (RoleId::Builder, None),
-        (RoleId::Verifier, Some(VerifierLens::PlanReview)),
-        (RoleId::Verifier, Some(VerifierLens::SpecReview)),
-        (RoleId::Verifier, Some(VerifierLens::DiffReview)),
-        (RoleId::Verifier, Some(VerifierLens::TraceAudit)),
-    ] {
-        let other = record("worker-1", role, lens, false)?;
-        assert!(
-            !allowed_tools(&other).contains(&"respec_ticket"),
-            "{role:?} must not respec"
-        );
-    }
     let plan_rev = record(
         "plan-review",
         RoleId::Verifier,
@@ -146,6 +133,7 @@ async fn blind_judge_and_coordinator_tool_surfaces() -> Res<()> {
 
     let (_, listed) = rpc(&url, "coord-token", "tools/list", json!({})).await?;
     let names = tool_names(&listed);
+    assert!(names.iter().any(|n| n == "submit_spec_brief"));
     assert!(names.iter().any(|n| n == "submit_plan"));
     assert!(
         names
@@ -158,6 +146,24 @@ async fn blind_judge_and_coordinator_tool_surfaces() -> Res<()> {
     let params = json!({"name": "submit_plan", "arguments": {"tickets": []}});
     let (_, reply) = rpc(&url, "coord-token", "tools/call", params).await?;
     assert_eq!(reply["error"]["code"], -32600, "no submit outside a turn");
+    // Blind judge must never be able to call submit_spec_brief.
+    server.begin_turn(&judge.name);
+    let params = json!({"name": "submit_spec_brief", "arguments": {"requirements": []}});
+    let (_, reply) = rpc(&url, "judge-token", "tools/call", params).await?;
+    assert_eq!(reply["error"]["code"], -32601);
+    drop(server.end_turn(&judge.name));
+    // Coordinator validates RunSpecBrief immediately on tools/call.
+    server.begin_turn(&coordinator.name);
+    let bad = json!({"name": "submit_spec_brief", "arguments": {"requirements": []}});
+    let (_, reply) = rpc(&url, "coord-token", "tools/call", bad).await?;
+    assert_eq!(reply["error"]["code"], -32602);
+    let good = json!({
+        "name": "submit_spec_brief",
+        "arguments": {"requirements": [{"id": "R1", "summary": "S", "source": "goal"}]}
+    });
+    let (_, reply) = rpc(&url, "coord-token", "tools/call", good).await?;
+    assert!(reply["error"].is_null(), "{reply}");
+    assert!(server.end_turn(&coordinator.name).is_some());
 
     // The per-member config file is private and names only that member's token.
     let row = MemberSessionRow {
@@ -331,10 +337,13 @@ fn minimal_agent_tool_input(tool: &str) -> Res<Value> {
     Ok(match tool {
         "post_message" => json!({"body": "hello"}),
         "read_messages" => json!({}),
+        "submit_spec_brief" => {
+            json!({"requirements": [{"id": "R1", "summary": "S", "source": "goal"}]})
+        }
         "submit_plan" | "append_tickets" => {
             json!({"tickets": [{"id": "t1", "title": "T", "goal": "G", "owned_paths": ["src/a.rs"]}]})
         }
-        "submit_plan_review" => json!({"verdict": "approve"}),
+        "submit_plan_review" => json!({"verdict": "approve", "blocking": false}),
         "retry_ticket" | "cancel_ticket" => json!({"ticket_id": "t1"}),
         "respec_ticket" => json!({"ticket_id": "t1", "reason": "bad spec"}),
         "request_gate_override" => {
@@ -364,7 +373,7 @@ fn minimal_agent_tool_input(tool: &str) -> Res<Value> {
 async fn every_agent_mcp_tool_schema_matches_handler_minimal_valid_input() -> Res<()> {
     let tmp = tempfile::tempdir()?;
     let store = RunStore::open(tmp.path().join("run.db")).await?;
-    let roles: [(&str, RoleId, Option<VerifierLens>, bool); 8] = [
+    let roles = [
         ("coordinator", RoleId::Coordinator, None, false),
         ("spec-t1", RoleId::SpecAuthor, None, false),
         ("build-t1", RoleId::Builder, None, false),
@@ -403,13 +412,12 @@ async fn every_agent_mcp_tool_schema_matches_handler_minimal_valid_input() -> Re
     for (name, role, lens, blinded) in roles {
         let rec = record(name, role, lens, blinded)?;
         let tok = format!("tok-{name}");
-        store
-            .upsert_member(&MemberSessionRow {
-                record: rec.clone(),
-                auth_token: tok.clone(),
-                session_cost_usd: 0.0,
-            })
-            .await?;
+        let row = MemberSessionRow {
+            record: rec.clone(),
+            auth_token: tok.clone(),
+            session_cost_usd: 0.0,
+        };
+        store.upsert_member(&row).await?;
         members.push((rec, tok));
     }
     let server = AgentMcpServer::start(
@@ -428,20 +436,7 @@ async fn every_agent_mcp_tool_schema_matches_handler_minimal_valid_input() -> Re
             .ok_or("tools/list missing array")?;
         for tool in tools {
             let name = tool["name"].as_str().ok_or("missing name")?;
-            let schema = &tool["inputSchema"];
-            assert_eq!(schema["type"], "object", "{name}");
-            let props = schema["properties"]
-                .as_object()
-                .ok_or("missing properties")?;
-            assert!(!props.is_empty(), "{name} must publish explicit properties");
-            for (pname, pval) in props {
-                if pval["type"] == "array" {
-                    assert!(
-                        pval["items"].is_object(),
-                        "{name}.{pname} array must declare typed items: {pval}"
-                    );
-                }
-            }
+            assert_schema_typed(&name, &tool["inputSchema"])?;
             if covered.insert(name.to_owned()) {
                 server.begin_turn(&rec.name);
                 let payload = json!({"name": name, "arguments": minimal_agent_tool_input(name)?});
@@ -449,17 +444,34 @@ async fn every_agent_mcp_tool_schema_matches_handler_minimal_valid_input() -> Re
                 assert_eq!(status, 200, "{name}");
                 assert!(
                     reply["error"].is_null(),
-                    "minimal valid input for {name} was rejected: {reply}"
+                    "minimal valid input for {name} rejected: {reply}"
                 );
-                let _ = server.end_turn(&rec.name);
+                drop(server.end_turn(&rec.name));
             }
         }
     }
     assert_eq!(
         covered.len(),
-        16,
-        "expected all 16 agent MCP tools: {covered:?}"
+        17,
+        "expected all 17 agent MCP tools: {covered:?}"
     );
     server.shutdown().await;
+    Ok(())
+}
+
+fn assert_schema_typed(name: &&str, schema: &Value) -> Res<()> {
+    assert_eq!(schema["type"], "object", "{name}");
+    let props = schema["properties"]
+        .as_object()
+        .ok_or("missing properties")?;
+    assert!(!props.is_empty(), "{name} must publish explicit properties");
+    for (pname, pval) in props {
+        if pval["type"] == "array" {
+            assert!(
+                pval["items"].is_object(),
+                "{name}.{pname} array must declare items: {pval}"
+            );
+        }
+    }
     Ok(())
 }

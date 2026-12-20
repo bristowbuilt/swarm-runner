@@ -4,6 +4,7 @@
 use crate::config::{ConfigLayer, EffectiveConfig};
 use crate::config_env::{reject_repo_env, validate_env_layer};
 use crate::error::CoreError;
+use crate::paths::normalize_repo_path;
 use crate::types::{MAX_COUNCIL_FIX_ROUNDS_LIMIT, SandboxMode};
 
 pub(crate) fn validate_layer(layer: &ConfigLayer) -> Result<(), CoreError> {
@@ -15,6 +16,16 @@ pub(crate) fn validate_layer(layer: &ConfigLayer) -> Result<(), CoreError> {
     {
         return Err(CoreError::InvalidConfig(
             "planning.integration_paths entries must not be blank".to_owned(),
+        ));
+    }
+    if layer
+        .planning
+        .frozen_paths
+        .iter()
+        .any(|p| normalize_repo_path(p).is_none())
+    {
+        return Err(CoreError::InvalidConfig(
+            "planning.frozen_paths entries must be non-blank repo-relative paths".to_owned(),
         ));
     }
     for (field, cmds) in [
