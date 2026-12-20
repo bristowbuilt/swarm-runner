@@ -1,0 +1,288 @@
+use swarm_core::config::{EffectiveConfig, RoleModelOverride};
+use swarm_core::ports::DriverKind;
+use swarm_core::types::{ModelFamily, RoleId, VerifierLens};
+
+use super::{
+    ModelChoice, RouteRequest, configured_models, default_model_for, healthy_families, route,
+};
+
+fn req<'a>(
+    role: RoleId,
+    lens: Option<VerifierLens>,
+    blinded: bool,
+    avoid_family: Option<&'a ModelFamily>,
+    want_family: Option<&'a ModelFamily>,
+) -> RouteRequest<'a> {
+    RouteRequest {
+        role,
+        lens,
+        blinded,
+        avoid_family,
+        want_family,
+        exclude: &[],
+        override_choice: None,
+        override_family_rule: false,
+    }
+}
+
+fn assert_default_lineup(config: &EffectiveConfig) -> Result<(), crate::EngineError> {
+    let drivers = [DriverKind::Acp, DriverKind::PiRpc, DriverKind::ClaudeCli];
+    let pick = |role, lens, blinded, avoid, want| {
+        route(config, &drivers, &req(role, lens, blinded, avoid, want)).map(|c| c.model)
+    };
+    assert_eq!(
+        pick(RoleId::Coordinator, None, false, None, None)?,
+        "gemini-4-neon-medium"
+    );
+    assert_eq!(
+        pick(RoleId::Builder, None, false, None, None)?,
+        "gemini-4-neon-medium"
+    );
+    assert_eq!(
+        pick(
+            RoleId::Verifier,
+            Some(VerifierLens::DiffReview),
+            false,
+            Some(&ModelFamily::Gemini),
+            None
+        )?,
+        "deepseek/deepseek-flash"
+    );
+    assert_eq!(
+        pick(
+            RoleId::Verifier,
+            Some(VerifierLens::PlanReview),
+            false,
+            Some(&ModelFamily::Gemini),
+            None
+        )?,
+        "deepseek/deepseek-flash"
+    );
+    assert_eq!(
+        pick(
+            RoleId::Verifier,
+            Some(VerifierLens::BlindJudge),
+            true,
+            None,
+            Some(&ModelFamily::Claude)
+        )?,
+        "opus"
+    );
+    assert_eq!(
+        pick(
+            RoleId::Verifier,
+            Some(VerifierLens::BlindJudge),
+            true,
+            None,
+            Some(&ModelFamily::Gemini)
+        )?,
+        "gemini-4-carbon-high"
+    );
+    assert_eq!(
+        pick(
+            RoleId::Verifier,
+            Some(VerifierLens::BlindJudge),
+            true,
+            None,
+            Some(&ModelFamily::DeepSeek)
+        )?,
+        "deepseek/deepseek-flash"
+    );
+    assert_eq!(
+        pick(
+            RoleId::Verifier,
+            Some(VerifierLens::TraceAudit),
+            false,
+            None,
+            None
+        )?,
+        "opus"
+    );
+    Ok(())
+}
+
+#[test]
+fn zero_config_synthesizes_one_model_per_installed_cli() -> Result<(), crate::EngineError> {
+    let config = EffectiveConfig::default();
+    assert_eq!(configured_models(&config, &[]).len(), 0);
+    let found = configured_models(
+        &config,
+        &[DriverKind::Acp, DriverKind::PiRpc, DriverKind::ClaudeCli],
+    );
+    let pairs: Vec<_> = found.iter().map(|c| (c.driver, c.model.as_str())).collect();
+    assert_eq!(
+        pairs,
+        [
+            (DriverKind::Acp, "gemini-4-neon-medium"),
+            (DriverKind::PiRpc, "deepseek/deepseek-flash"),
+            (DriverKind::ClaudeCli, "opus"),
+        ]
+    );
+    let picked = route(
+        &config,
+        &[DriverKind::CodexCli],
+        &req(RoleId::Builder, None, false, None, None),
+    )?;
+    assert_eq!(picked.model, "gpt-5.4");
+    let pi = default_model_for(DriverKind::PiRpc);
+    assert_eq!(
+        (pi.provider.as_str(), pi.model.as_str()),
+        ("deepseek", "deepseek/deepseek-flash")
+    );
+    let claude = default_model_for(DriverKind::ClaudeCli);
+    assert_eq!(
+        (claude.provider.as_str(), claude.model.as_str()),
+        ("anthropic", "opus")
+    );
+    Ok(())
+}
+
+#[test]
+fn zero_config_routes_neon_default_flash_verifier_and_opus_carbon_flash_council()
+-> Result<(), crate::EngineError> {
+    assert_default_lineup(&EffectiveConfig::default())
+}
+
+#[test]
+fn explicit_default_profile_matches_zero_config_routing() -> Result<(), crate::EngineError> {
+    let make = |driver, provider: &str, model: &str| RoleModelOverride {
+        driver,
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        command: None,
+    };
+    let mut config = EffectiveConfig {
+        default_model: Some(make(DriverKind::Acp, "antigravity", "gemini-4-neon-medium")),
+        ..EffectiveConfig::default()
+    };
+    config.role_models.insert(
+        RoleId::Verifier,
+        make(DriverKind::PiRpc, "deepseek", "deepseek/deepseek-flash"),
+    );
+    config.lens_models.insert(
+        VerifierLens::BlindJudge,
+        make(DriverKind::Acp, "antigravity", "gemini-4-carbon-high"),
+    );
+    config.lens_models.insert(
+        VerifierLens::TraceAudit,
+        make(DriverKind::ClaudeCli, "anthropic", "opus"),
+    );
+    assert_default_lineup(&config)
+}
+
+#[test]
+fn explicit_models_stay_authoritative() {
+    let config = EffectiveConfig {
+        default_model: Some(default_model_for(DriverKind::CodexCli)),
+        ..EffectiveConfig::default()
+    };
+    let found = configured_models(&config, &[DriverKind::ClaudeCli, DriverKind::CodexCli]);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].driver, DriverKind::CodexCli);
+}
+
+#[test]
+fn route_refuses_unfitting_reassignment_instead_of_silently_ignoring_it()
+-> Result<(), crate::EngineError> {
+    let config = EffectiveConfig::default();
+    let drivers = [DriverKind::ClaudeCli, DriverKind::Acp];
+    let claude = ModelChoice::from_override(&default_model_for(DriverKind::ClaudeCli));
+    let mut r = req(
+        RoleId::Verifier,
+        Some(VerifierLens::BlindJudge),
+        true,
+        None,
+        Some(&ModelFamily::Gemini),
+    );
+    r.override_choice = Some(&claude);
+    assert!(route(&config, &drivers, &r).is_err());
+    r.override_family_rule = true;
+    assert_eq!(route(&config, &drivers, &r)?.model, claude.model);
+    let mut author_collision = req(
+        RoleId::Verifier,
+        Some(VerifierLens::DiffReview),
+        false,
+        Some(&ModelFamily::Claude),
+        None,
+    );
+    author_collision.override_choice = Some(&claude);
+    assert!(route(&config, &drivers, &author_collision).is_err());
+    Ok(())
+}
+
+#[test]
+fn lens_models_join_pool_and_route_with_lens_then_role_then_default_precedence()
+-> Result<(), crate::EngineError> {
+    let make = |driver, provider: &str, model: &str| RoleModelOverride {
+        driver,
+        provider: provider.to_owned(),
+        model: model.to_owned(),
+        command: None,
+    };
+    let default_o = make(DriverKind::ClaudeCli, "anthropic", "claude-default");
+    let verifier_o = make(DriverKind::ClaudeCli, "anthropic", "claude-verifier");
+    let judge_o = make(DriverKind::Acp, "antigravity", "helium-pro");
+
+    let mut config = EffectiveConfig {
+        default_model: Some(default_o.clone()),
+        ..EffectiveConfig::default()
+    };
+    config.role_models.insert(RoleId::Verifier, verifier_o);
+    config.lens_models.insert(VerifierLens::BlindJudge, judge_o);
+
+    let drivers = [DriverKind::ClaudeCli, DriverKind::Acp];
+    let pool = configured_models(&config, &drivers);
+    assert!(pool.iter().any(|c| c.model == "helium-pro"));
+    let families = healthy_families(&config, &drivers);
+    assert!(families.contains(&ModelFamily::Claude));
+    assert!(families.contains(&ModelFamily::Gemini));
+
+    assert_eq!(
+        route(
+            &config,
+            &drivers,
+            &req(
+                RoleId::Verifier,
+                Some(VerifierLens::BlindJudge),
+                false,
+                None,
+                None
+            )
+        )?
+        .model,
+        "helium-pro"
+    );
+    assert_eq!(
+        route(
+            &config,
+            &drivers,
+            &req(
+                RoleId::Verifier,
+                Some(VerifierLens::PlanReview),
+                false,
+                None,
+                None
+            )
+        )?
+        .model,
+        "claude-verifier"
+    );
+
+    config.role_models.remove(&RoleId::Verifier);
+    assert_eq!(
+        route(
+            &config,
+            &drivers,
+            &req(
+                RoleId::Verifier,
+                Some(VerifierLens::PlanReview),
+                false,
+                None,
+                None
+            )
+        )?
+        .model,
+        default_o.model
+    );
+    Ok(())
+}

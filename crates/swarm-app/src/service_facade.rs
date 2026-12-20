@@ -384,9 +384,14 @@ async fn fallback_model(
         })
         .unwrap_or_default()
     };
-    let driver = [DriverKind::ClaudeCli, DriverKind::CodexCli, DriverKind::Acp]
-        .into_iter()
-        .find(|d| available.contains(d))
-        .unwrap_or(DriverKind::ClaudeCli);
+    let driver = [
+        DriverKind::Acp,
+        DriverKind::ClaudeCli,
+        DriverKind::CodexCli,
+        DriverKind::PiRpc,
+    ]
+    .into_iter()
+    .find(|d| available.contains(d))
+    .unwrap_or(DriverKind::Acp);
     swarm_engine::default_model_for(driver)
 }

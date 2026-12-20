@@ -272,19 +272,20 @@ model = "claude-sonnet-4-5"
 See [`models.example.toml`](models.example.toml) for a ready-to-copy `~/.swarm-runner/config.toml`
 profile that keeps reviewing lenses independent of authoring:
 
-- `claude_cli` / `anthropic`: `opus` for `coordinator` and `trace_audit`; `sonnet` for `default` and `builder`.
-- `codex_cli` / `openai`: `gpt-5.4` for `plan_review` and `diff_review`.
-- `acp` / `antigravity`: `gemini-4-neon-medium` for `verifier` and `blind_judge`.
+- `acp` / `antigravity`: `gemini-4-neon-medium` for `default` (`coordinator`, `spec_author`, `builder`) and `gemini-4-carbon-high` for the Gemini `blind_judge` council slot.
+- `pi_rpc` / `deepseek`: `deepseek/deepseek-flash` for `verifier` (`plan_review`, `spec_review`, `diff_review`) and the DeepSeek `blind_judge` council slot.
+- `claude_cli` / `anthropic`: `opus` for `trace_audit` and the Claude `blind_judge` council slot.
 
 `codex_cli` has no shell-free tool mode, so it cannot run `blind_judge` turns and does not count
 toward blind-council healthy families; use `claude_cli`, `acp`, or `pi_rpc` for blind judges
-(three healthy blind-capable families unlock all three judge slots).
+(with three blind-capable families healthy, the council runs `opus`, `gemini-4-carbon-high`, and
+`deepseek/deepseek-flash`).
 
 Equivalent per-run `--models-json` override (matches `RunModelsConfig`: `default`, `roles`, `lenses`):
 
 ```sh
 swarm-runner run --repo . --goal "..." --rigour standard \
-  --models-json '{"default":{"driver":"claude_cli","provider":"anthropic","model":"sonnet"},"roles":{"coordinator":{"driver":"claude_cli","provider":"anthropic","model":"opus"},"builder":{"driver":"claude_cli","provider":"anthropic","model":"sonnet"},"verifier":{"driver":"acp","provider":"antigravity","model":"gemini-4-neon-medium"}},"lenses":{"plan_review":{"driver":"codex_cli","provider":"openai","model":"gpt-5.4"},"diff_review":{"driver":"codex_cli","provider":"openai","model":"gpt-5.4"},"blind_judge":{"driver":"acp","provider":"antigravity","model":"gemini-4-neon-medium"},"trace_audit":{"driver":"claude_cli","provider":"anthropic","model":"opus"}}}'
+  --models-json '{"default":{"driver":"acp","provider":"antigravity","model":"gemini-4-neon-medium"},"roles":{"verifier":{"driver":"pi_rpc","provider":"deepseek","model":"deepseek/deepseek-flash"}},"lenses":{"blind_judge":{"driver":"acp","provider":"antigravity","model":"gemini-4-carbon-high"},"trace_audit":{"driver":"claude_cli","provider":"anthropic","model":"opus"}}}'
 ```
 
 Built-in jigs (`rust`, `typescript`, `python`, `swift`, `openapi`, `sql-migrations`) live in
