@@ -32,6 +32,9 @@ pub struct PiSession {
     session_id: Option<String>,
     next_id: u64,
     used: bool,
+    /// Set when a turn finishes without a clean `agent_end` boundary (e.g. post-reply grace
+    /// timeout, stdout EOF, or mid-stream error); tells the pool to close instead of parking.
+    tainted: bool,
 }
 
 impl PiSession {
@@ -188,6 +191,7 @@ async fn run_prompt_with_grace(
                     member = %req.member,
                     "pi rpc closed stdout after completed assistant reply; keeping captured output"
                 );
+                session.tainted = true;
                 acc.done = true;
                 break;
             }
@@ -195,12 +199,9 @@ async fn run_prompt_with_grace(
             None => {
                 tracing::warn!(
                     member = %req.member,
-                    "pi rpc hung after completed assistant reply without agent_end; keeping captured output"
+                    "pi rpc hung after completed assistant reply without agent_end; keeping captured output and evicting worker"
                 );
-                if !req.blinded {
-                    let abort_id = session.next_id("abort");
-                    let _ = io.send(&json!({ "id": abort_id, "type": "abort" })).await;
-                }
+                session.tainted = true;
                 acc.done = true;
                 break;
             }
@@ -211,6 +212,13 @@ async fn run_prompt_with_grace(
             apply_event(acc, &event);
             io.set_tools_in_flight(acc.tools_in_flight());
             if acc.done {
+                let clean_end = matches!(
+                    event.get("type").and_then(Value::as_str),
+                    Some("agent_end" | "response")
+                );
+                if !clean_end {
+                    session.tainted = true;
+                }
                 break;
             }
             if is_completed_reply_event(&event, acc) {
@@ -265,6 +273,10 @@ impl WireProtocol for PiProtocol {
     fn session_id(session: &PiSession) -> Option<String> {
         session.session_id.clone()
     }
+
+    fn reusable(&self, session: &PiSession) -> bool {
+        !session.tainted
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -314,6 +326,10 @@ mod tests {
 
         fn session_id(session: &PiSession) -> Option<String> {
             PiProtocol::session_id(session)
+        }
+
+        fn reusable(&self, session: &PiSession) -> bool {
+            PiProtocol.reusable(session)
         }
     }
 
@@ -368,6 +384,88 @@ done
             r#"{"findings":[],"reviewed_files":["src/a.rs"]}"#
         );
         assert_eq!((out.usage.input_tokens, out.usage.output_tokens), (10, 5));
+        pool.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn non_blinded_post_reply_hang_evicts_worker_and_next_turn_gets_fresh_reply()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("fake-pi-non-blind-hang");
+        std::fs::write(
+            &script,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"sessionId":"pi-hang-sess"}}\n' "$id" ;;
+    *'"type":"prompt"'*)
+      printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id"
+      case "$line" in
+        *turn-1*)
+          printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"reply-1 pid=%s"}],"usage":{"input":10,"output":5}}}\n' "$$"
+          printf '{"type":"turn_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"reply-1 pid=%s"}]}}\n' "$$"
+          sleep 0.15
+          printf '{"type":"agent_end","messages":[{"role":"assistant","content":[{"type":"text","text":"reply-1 pid=%s"}]}]}\n' "$$" ;;
+        *turn-2*)
+          printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"reply-2 pid=%s"}],"usage":{"input":3,"output":2}}}\n' "$$"
+          printf '{"type":"turn_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"reply-2 pid=%s"}]}}\n' "$$"
+          printf '{"type":"agent_end","messages":[]}\n' ;;
+      esac ;;
+  esac
+done
+"#,
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+        let ws = dir.path().to_string_lossy().into_owned();
+        let mut req = TurnRequest {
+            run_id: RunId::parse("run-pi-non-blind-hang")?,
+            member: MemberName::parse("builder-1")?,
+            role: RoleId::Builder,
+            lens: None,
+            blinded: false,
+            driver: DriverKind::PiRpc,
+            provider: "pi".to_owned(),
+            model: "test".to_owned(),
+            workspace_path: ws.clone(),
+            command: Some(vec![script.to_string_lossy().into_owned()]),
+            env: BTreeMap::new(),
+            prompt: "turn-1".to_owned(),
+            session_id: None,
+            prior_session_cost_micros: None,
+            sandbox: SandboxPolicy::off(ws),
+            inactivity_timeout: Some(Duration::from_secs(5)),
+        };
+        let pool = StdioRpcPool::new(FastPi(Duration::from_millis(60)), 1);
+        let (_tx, cancel) = watch::channel(false);
+
+        let out1 = pool
+            .run_turn(&req, Duration::from_secs(10), cancel.clone())
+            .await?;
+        assert_eq!(out1.status, TurnStatus::Completed, "{out1:?}");
+        assert!(out1.final_text.starts_with("reply-1 pid="), "{out1:?}");
+        assert_eq!(out1.session_id.as_deref(), Some("pi-hang-sess"));
+        assert_eq!(
+            pool.warm_count().await,
+            0,
+            "hung non-blinded worker must be evicted instead of parked"
+        );
+
+        req.prompt = "turn-2".to_owned();
+        req.session_id = out1.session_id.clone();
+        let out2 = pool.run_turn(&req, Duration::from_secs(10), cancel).await?;
+        assert_eq!(out2.status, TurnStatus::Completed, "{out2:?}");
+        assert!(out2.final_text.starts_with("reply-2 pid="), "{out2:?}");
+        let pid1 = out1.final_text.split("pid=").nth(1);
+        let pid2 = out2.final_text.split("pid=").nth(1);
+        assert_ne!(pid1, pid2, "next turn must run on a freshly spawned worker");
+        assert_eq!(
+            pool.warm_count().await,
+            1,
+            "clean second turn parks its fresh worker"
+        );
         pool.shutdown().await;
         Ok(())
     }

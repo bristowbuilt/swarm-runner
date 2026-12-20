@@ -427,7 +427,7 @@ async fn v2_hub_migrates_to_v3_preserving_rows_with_false_toggles() -> TestResul
     let hub = HubStore::open(&path).await?;
     let ver: i64 =
         crate::common::raw(&path)?.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    assert_eq!(ver, 3);
+    assert_eq!(ver, 4);
     assert_eq!(ver, i64::try_from(swarm_store::HUB_SCHEMA_VERSION)?);
 
     let repos = hub.list_repos().await?;
@@ -451,6 +451,14 @@ async fn v2_hub_migrates_to_v3_preserving_rows_with_false_toggles() -> TestResul
         ),
         ("run-v2", "Existing run", 0)
     );
+    assert_eq!(hub.count_active_runs().await?, 1);
+    hub.update_run_unreported_cost_turns(&runs[0].id, 3, "2026-12-01T00:01:00Z")
+        .await?;
+    let updated = hub.get_run(&runs[0].id).await?.ok_or("missing run")?;
+    assert_eq!(updated.unreported_cost_turns, 3);
+    hub.update_run_state(&runs[0].id, RunState::Completed, "2026-12-01T00:02:00Z")
+        .await?;
+    assert_eq!(hub.count_active_runs().await?, 0);
     let mut legacy_run = serde_json::to_value(&runs[0])?;
     legacy_run
         .as_object_mut()

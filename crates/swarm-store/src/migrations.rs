@@ -15,7 +15,7 @@ pub(crate) enum SchemaSpec {
 }
 
 /// `hub.db` migrations (current version = `HUB_MIGRATIONS.len()`).
-pub(crate) const HUB_MIGRATIONS: &[&str] = &[HUB_V1, HUB_V2, HUB_V3];
+pub(crate) const HUB_MIGRATIONS: &[&str] = &[HUB_V1, HUB_V2, HUB_V3, HUB_V4];
 
 /// Current `run.db` schema version.
 pub(crate) const RUN_SCHEMA_VERSION: usize = 14;
@@ -97,6 +97,11 @@ ALTER TABLE decision_cards ADD COLUMN reruns_json TEXT NOT NULL DEFAULT '[]';
 const HUB_V3: &str = "
 ALTER TABLE repos ADD COLUMN auto_land_pr INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE repos ADD COLUMN auto_babysit_pr INTEGER NOT NULL DEFAULT 0;
+";
+
+/// Cumulative turns with unreported provider cost (`HubRunEntry::unreported_cost_turns`).
+const HUB_V4: &str = "
+ALTER TABLE runs ADD COLUMN unreported_cost_turns INTEGER NOT NULL DEFAULT 0;
 ";
 
 const RUN_SCHEMA: &str = "

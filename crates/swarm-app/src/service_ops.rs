@@ -27,7 +27,7 @@ const MAX_DERIVED_TITLE: usize = 72;
 
 impl AppService {
     pub async fn health(&self) -> Result<HealthResponse, AppError> {
-        let runs = self.engine.list_runs(None).await?;
+        let active_runs = self.engine.active_run_count().await?;
         Ok(HealthResponse {
             ok: true,
             service: HUB_SERVICE.to_owned(),
@@ -38,7 +38,7 @@ impl AppService {
                 .hub_home
                 .to_string_lossy()
                 .into_owned(),
-            active_runs: runs.iter().filter(|r| !r.state.is_terminal()).count(),
+            active_runs,
         })
     }
 
