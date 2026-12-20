@@ -36,10 +36,10 @@ pub fn verify_scenario_mapping(
     let mut covered: Vec<bool> = vec![false; acceptance_scenarios.len()];
 
     for (ref_pos, item) in refs.iter().enumerate() {
-        let norm_scenario = normalize_text(&item.scenario);
+        let candidate_scenario = normalize_text(&item.scenario);
         let norm_test = normalize_text(&item.test);
 
-        let matched_idx = if norm_scenario.is_empty() {
+        let matched_idx = if candidate_scenario.is_empty() {
             errors.push(format!(
                 "scenario_trace[{ref_pos}].scenario must not be blank"
             ));
@@ -48,7 +48,7 @@ pub fn verify_scenario_mapping(
             match match_scenario(
                 &norm_scenarios,
                 item.scenario.trim(),
-                &norm_scenario,
+                &candidate_scenario,
                 ref_pos,
             ) {
                 Ok(idx) => Some(idx),
