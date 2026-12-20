@@ -24,6 +24,7 @@ use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
 use crate::auth::{generate_token, remove_hub_token, write_hub_token};
+use crate::dto::DEFAULT_AUTO_BABYSIT_FIX_ROUNDS;
 use crate::error::AppError;
 
 /// The application service of one Hub home.
@@ -70,6 +71,7 @@ impl AppService {
         let lander = tokio::spawn(land_completed_runs(
             Arc::clone(&engine),
             landing.clone(),
+            babysitter.clone(),
             events,
             shutdown_rx.clone(),
         ));
@@ -234,10 +236,13 @@ pub(crate) async fn pr_summary(
     Ok(summary)
 }
 
-/// Lands every `RunCompleted` run whose repo has GitHub enabled; failures only log.
+/// Lands every `RunCompleted` run whose repo enables both GitHub and `auto_land_pr`, and starts
+/// a watching PR babysitter when `auto_babysit_pr` is also enabled (never auto-merging); failures
+/// only log so the lander loop keeps running.
 async fn land_completed_runs(
     engine: Arc<EngineManager>,
     landing: PrLandingService,
+    babysitter: PrBabysitterService,
     mut events: broadcast::Receiver<DomainEvent>,
     mut shutdown: watch::Receiver<bool>,
 ) {
@@ -255,9 +260,26 @@ async fn land_completed_runs(
             }
             Err(RecvError::Closed) => return,
         };
-        let DomainEvent::RunCompleted { run_id, .. } = &event else {
+        let DomainEvent::RunCompleted {
+            run_id, repo_id, ..
+        } = &event
+        else {
             continue;
         };
+        let repo = match engine.hub().get_repo(repo_id).await {
+            Ok(Some(repo)) => repo,
+            Ok(None) => {
+                tracing::warn!(run = %run_id, repo = %repo_id, "unknown repo for PR landing");
+                continue;
+            }
+            Err(err) => {
+                tracing::warn!(run = %run_id, repo = %repo_id, %err, "could not read repo for PR landing");
+                continue;
+            }
+        };
+        if !(repo.github_enabled && repo.auto_land_pr) {
+            continue;
+        }
         let landed = match pr_summary(&engine, run_id).await {
             Ok(summary) => landing
                 .handle_domain_event(&event, &summary, false)
@@ -266,7 +288,34 @@ async fn land_completed_runs(
             Err(err) => Err(err),
         };
         match landed {
-            Ok(Some(pr)) => tracing::info!(run = %run_id, url = %pr.url, "run landed as PR"),
+            Ok(Some(pr)) => {
+                tracing::info!(run = %run_id, url = %pr.url, "run landed as PR");
+                if repo.auto_babysit_pr {
+                    match babysitter
+                        .start_watching(
+                            &repo.id,
+                            Some(run_id),
+                            pr.number,
+                            DEFAULT_AUTO_BABYSIT_FIX_ROUNDS,
+                        )
+                        .await
+                    {
+                        Ok(rec) => tracing::info!(
+                            run = %run_id,
+                            id = %rec.id,
+                            pr = pr.number,
+                            "started auto PR babysitter"
+                        ),
+                        Err(err) => tracing::warn!(
+                            run = %run_id,
+                            repo = %repo.id,
+                            pr = pr.number,
+                            %err,
+                            "could not start auto PR babysitter"
+                        ),
+                    }
+                }
+            }
             Ok(None) => {}
             Err(err) => tracing::warn!(run = %run_id, %err, "could not land run as PR"),
         }
