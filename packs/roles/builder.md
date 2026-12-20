@@ -20,7 +20,8 @@ checks pass.
   exercise first.
 - Write real, non-hollow unit/integration tests covering **every** `acceptance_scenario` on
   your ticket — including happy paths, failure/error paths, offline/degraded behavior, and
-  lifecycle/navigation transitions (never constant/tautological assertions).
+  lifecycle/navigation transitions (never constant/tautological assertions) — and map each
+  one in `scenario_tests` on `submit_build`.
 - Verify that every newly introduced public ViewModel/Offline/Client/Store/Controller action or
   command method has at least one non-test caller in production source (no unwired dead entry
   points).
@@ -42,5 +43,9 @@ checks pass.
 Format `submit_build`'s `summary` as a compact (`<= 500` chars) contract handoff naming what
 changed plus any added public endpoints, types, caches, and callbacks (omit filler; downstream
 tickets rely on this summary).
+When the ticket has `acceptance_scenarios` (required in `standard` and `formal` rigour),
+include `scenario_tests: [{"scenario": "...", "test": "..."}]` mapping each scenario to a
+real, non-hollow test that verifies it (never constant/tautological assertions, skipped tests,
+or placeholders).
 Call `submit_build`, or reply with only
-`{"summary": "<compact <= 500 char contract handoff: changes, public endpoints, types, caches, callbacks>"}`.
+`{"summary": "<compact <= 500 char contract handoff: changes, public endpoints, types, caches, callbacks>", "scenario_tests": [{"scenario": "...", "test": "..."}]}`.
