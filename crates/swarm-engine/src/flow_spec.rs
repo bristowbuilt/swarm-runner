@@ -14,7 +14,7 @@ use swarm_core::scheduler::{
 };
 use swarm_core::spec::{CriterionVerdict, RedTestEvidence, SpecRecord, SpecState, SpecVerdict};
 use swarm_core::ticket::compose_ticket_prompt;
-use swarm_core::types::{RoleId, VerifierLens};
+use swarm_core::types::{Rigour, RoleId, VerifierLens};
 use swarm_git::tree::{changed_files_between, hash_spec_files};
 
 use crate::context::{RunCtx, proof_record};
@@ -24,9 +24,12 @@ use crate::prompts::{
 };
 use crate::review_batches::run_verifier_batches;
 use crate::review_input::ReviewPacket;
+use crate::scenario_check::verify_ticket_scenario_tests;
 use crate::supervisor::TurnSpec;
 use crate::time::{now_utc, scoped_name, short_uuid};
 
+/// Corrective spec-author turns after a scenario traceability rejection before @coordinator is woken.
+const MAX_SPEC_TRACE_RETRIES: usize = 2;
 /// Bounded follow-up turns for a spec reviewer that left hand-written files unreviewed.
 const MAX_SPEC_COVERAGE_FOLLOWUPS: usize = 2;
 
@@ -50,40 +53,77 @@ pub(crate) async fn author(ctx: &Arc<RunCtx>, ticket_id: &TicketId) -> Result<()
     let step = SchedulerAction::DispatchSpecAuthor {
         ticket_id: ticket_id.clone(),
     };
+    let base_brief = compose_ticket_prompt(&ticket, &snap.tickets);
+    let contract_example = if ticket.acceptance_scenarios.is_empty() {
+        r#"{"test_paths": ["tests/feature_test.rs"], "non_goals": []}"#
+    } else {
+        r#"{"test_paths": ["tests/feature_test.rs"], "non_goals": [], "scenario_tests": [{"scenario": "<exact scenario>", "test": "<test symbol>"}]}"#
+    };
+    let enforce_scenarios =
+        snap.rigour == Rigour::Formal && !ticket.acceptance_scenarios.is_empty();
     let mut spec = TurnSpec::new(member.clone(), RoleId::SpecAuthor, worktree.clone(), step);
     spec.ticket_id = Some(ticket_id.clone());
-    spec.brief = compose_ticket_prompt(&ticket, &snap.tickets);
-    spec.contract = reply_contract(
-        SUBMIT_SPEC,
-        r#"{"test_paths": ["tests/feature_test.rs"], "non_goals": []}"#,
-    );
-    let Some(parsed) = ctx.run_turn_parsed::<SpecReply>(&spec).await? else {
-        return Ok(());
-    };
-    let message = format!("spec({ticket_id}): failing tests");
-    let commit = ctx.commit_or_head(&worktree, &member, &message).await?;
-    let changed = changed_files_between(ctx.repo_path(), base.as_str(), commit.as_str()).await?;
-    let problems = spec_fence(&changed, &parsed.test_paths, &ticket.owned_paths);
-    if !problems.is_empty() {
-        let detail = problems.join("; ");
-        ctx.feedback(member.as_str(), &format!("spec rejected: {detail}"))
-            .await;
-        ctx.send(SchedulerEvent::CoordinatorExceptionRaised(
-            CoordinatorException::SpecDispute {
-                ticket_id: ticket_id.clone(),
-                evidence: detail,
-            },
-        ));
+    spec.contract = reply_contract(SUBMIT_SPEC, contract_example);
+    let mut trace_errors = Vec::new();
+    for round in 0..=MAX_SPEC_TRACE_RETRIES {
+        spec.brief.clone_from(&base_brief);
+        if round > 0 && !trace_errors.is_empty() {
+            let _ = write!(
+                spec.brief,
+                "\n## Scenario test traceability rejected your last submission\n\
+                 Map every acceptance scenario to a real, non-hollow test in `test_paths`:\n- {}\n",
+                trace_errors.join("\n- ")
+            );
+        }
+        let Some(parsed) = ctx.run_turn_parsed::<SpecReply>(&spec).await? else {
+            return Ok(());
+        };
+        let message = format!("spec({ticket_id}): failing tests");
+        let commit = ctx.commit_or_head(&worktree, &member, &message).await?;
+        let changed =
+            changed_files_between(ctx.repo_path(), base.as_str(), commit.as_str()).await?;
+        let problems = spec_fence(&changed, &parsed.test_paths, &ticket.owned_paths);
+        if !problems.is_empty() {
+            let detail = problems.join("; ");
+            ctx.feedback(member.as_str(), &format!("spec rejected: {detail}"))
+                .await;
+            ctx.send(SchedulerEvent::CoordinatorExceptionRaised(
+                CoordinatorException::SpecDispute {
+                    ticket_id: ticket_id.clone(),
+                    evidence: detail,
+                },
+            ));
+            return Ok(());
+        }
+        if enforce_scenarios
+            && let Err(errs) = verify_ticket_scenario_tests(
+                &worktree,
+                &parsed.test_paths,
+                &ticket.acceptance_scenarios,
+                &parsed.scenario_tests,
+            )
+        {
+            trace_errors = errs;
+            let body = format!("scenario traceability: {}", trace_errors.join("; "));
+            ctx.feedback(member.as_str(), &body).await;
+            continue;
+        }
+        ctx.send(SchedulerEvent::SpecSubmitted {
+            ticket_id: ticket_id.clone(),
+            spec_id: SpecId::parse(&format!("spec-{}", short_uuid(12)))?,
+            author: member,
+            commit_sha: commit,
+            test_paths: parsed.test_paths,
+            non_goals: parsed.non_goals,
+        });
         return Ok(());
     }
-    ctx.send(SchedulerEvent::SpecSubmitted {
-        ticket_id: ticket_id.clone(),
-        spec_id: SpecId::parse(&format!("spec-{}", short_uuid(12)))?,
-        author: member,
-        commit_sha: commit,
-        test_paths: parsed.test_paths,
-        non_goals: parsed.non_goals,
-    });
+    ctx.send(SchedulerEvent::CoordinatorExceptionRaised(
+        CoordinatorException::SpecDispute {
+            ticket_id: ticket_id.clone(),
+            evidence: format!("scenario traceability: {}", trace_errors.join("; ")),
+        },
+    ));
     Ok(())
 }
 

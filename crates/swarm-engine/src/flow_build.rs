@@ -13,8 +13,8 @@ use swarm_core::scheduler::{
     CoordinatorException, DiffReviewFollowup, SchedulerAction, SchedulerEvent,
 };
 use swarm_core::spec::{SpecRecord, SpecState};
-use swarm_core::ticket::{Ticket, compose_ticket_prompt};
-use swarm_core::types::{RoleId, VerifierLens};
+use swarm_core::ticket::{Ticket, TicketState, compose_ticket_prompt};
+use swarm_core::types::{Rigour, RoleId, VerifierLens};
 
 use swarm_git::tree::{changed_files_between, compute_code_tree_oid, hash_spec_files};
 
@@ -26,8 +26,10 @@ use crate::prompts::{
 use crate::review_batches::run_verifier_batches;
 use crate::review_contract;
 use crate::review_input::ReviewPacket;
+use crate::scenario_check::verify_ticket_scenario_tests;
 use crate::supervisor::TurnSpec;
 use crate::time::{now_utc, scoped_name};
+use crate::wiring_check::{format_wiring_audit, scan_unwired_public_symbols};
 
 /// Corrective builder turns after a path-fence rejection before @coordinator is woken.
 const MAX_FENCE_RETRIES: usize = 2;
@@ -66,53 +68,121 @@ pub(crate) async fn build(ctx: &Arc<RunCtx>, ticket_id: &TicketId) -> Result<(),
             spec.test_paths.join("\n- ")
         );
     }
+    let enforce_scenarios = matches!(snap.rigour, Rigour::Standard | Rigour::Formal)
+        && !ticket.acceptance_scenarios.is_empty();
     let step = SchedulerAction::DispatchBuilder {
         ticket_id: ticket_id.clone(),
     };
     let mut turn = TurnSpec::new(member.clone(), RoleId::Builder, worktree.clone(), step);
     turn.ticket_id = Some(ticket_id.clone());
-    turn.contract = reply_contract(SUBMIT_BUILD, r#"{"summary": "what changed and why"}"#);
+    let contract_example = if enforce_scenarios {
+        r#"{"summary": "what changed and why", "scenario_tests": [{"scenario": "<exact scenario>", "test": "<test symbol>"}]}"#
+    } else {
+        r#"{"summary": "what changed and why"}"#
+    };
+    turn.contract = reply_contract(SUBMIT_BUILD, contract_example);
     let mut violations = Vec::new();
+    let mut scenario_errors = Vec::new();
     for round in 0..=MAX_FENCE_RETRIES {
         turn.brief.clone_from(&brief);
         if round > 0 {
-            let _ = write!(
-                turn.brief,
-                "\n## Path fence rejected your last commit\nRevert these changes:\n- {}\n",
-                violations.join("\n- ")
-            );
+            append_build_feedback(&mut turn.brief, &violations, &scenario_errors);
         }
         let Some(reply) = ctx.run_turn(&turn).await? else {
             return Ok(());
         };
-        let summary = parse_reply::<BuildReply>(reply.submission.as_ref(), &reply.text)
-            .map(|r| r.summary)
-            .unwrap_or_default();
+        let parsed =
+            parse_reply::<BuildReply>(reply.submission.as_ref(), &reply.text).unwrap_or_default();
+        let summary = parsed.summary;
         let message = format!(
             "build({ticket_id}): {}",
             summary.lines().next().unwrap_or("")
         );
         let head = ctx.commit_or_head(&worktree, &member, &message).await?;
         violations = fence(ctx, &ticket, locked.as_ref(), &head).await?;
-        if violations.is_empty() {
-            ctx.send(SchedulerEvent::BuilderCommitted {
-                ticket_id: ticket_id.clone(),
-                builder: member,
-                commit_sha: head,
-                handoff_summary: non_empty_summary(&summary),
-            });
-            return Ok(());
+        if !violations.is_empty() {
+            scenario_errors.clear();
+            let body = format!("path fence: {}", violations.join("; "));
+            ctx.feedback(member.as_str(), &body).await;
+            continue;
         }
-        let body = format!("path fence: {}", violations.join("; "));
-        ctx.feedback(member.as_str(), &body).await;
+        if enforce_scenarios
+            && let Err(errs) = check_build_scenarios(
+                ctx,
+                &ticket,
+                locked.as_ref(),
+                &worktree,
+                &head,
+                &parsed.scenario_tests,
+            )
+            .await?
+        {
+            scenario_errors = errs;
+            let body = format!("scenario traceability: {}", scenario_errors.join("; "));
+            ctx.feedback(member.as_str(), &body).await;
+            continue;
+        }
+        ctx.send(SchedulerEvent::BuilderCommitted {
+            ticket_id: ticket_id.clone(),
+            builder: member,
+            commit_sha: head,
+            handoff_summary: non_empty_summary(&summary),
+        });
+        return Ok(());
     }
-    ctx.send(SchedulerEvent::CoordinatorExceptionRaised(
+    let exception = if violations.is_empty() {
+        CoordinatorException::SpecDispute {
+            ticket_id: ticket_id.clone(),
+            evidence: format!("scenario traceability: {}", scenario_errors.join("; ")),
+        }
+    } else {
         CoordinatorException::FenceExpansionRequested {
             ticket_id: ticket_id.clone(),
             requested_paths: violations,
-        },
-    ));
+        }
+    };
+    ctx.send(SchedulerEvent::CoordinatorExceptionRaised(exception));
     Ok(())
+}
+
+fn append_build_feedback(brief: &mut String, violations: &[String], scenario_errors: &[String]) {
+    if !violations.is_empty() {
+        let _ = write!(
+            brief,
+            "\n## Path fence rejected your last commit\nRevert these changes:\n- {}\n",
+            violations.join("\n- ")
+        );
+    }
+    if !scenario_errors.is_empty() {
+        let _ = write!(
+            brief,
+            "\n## Scenario test traceability rejected your last submission\n\
+             Map every acceptance scenario to a real, non-hollow test on disk:\n- {}\n",
+            scenario_errors.join("\n- ")
+        );
+    }
+}
+
+async fn check_build_scenarios(
+    ctx: &RunCtx,
+    ticket: &Ticket,
+    locked: Option<&SpecRecord>,
+    worktree: &Path,
+    head: &CommitSha,
+    refs: &[swarm_core::scenario_trace::ScenarioTestRef],
+) -> Result<Result<(), Vec<String>>, EngineError> {
+    let from = ticket_diff_base(ctx, ticket, head).await?;
+    let mut candidates =
+        changed_files_between(ctx.repo_path(), from.as_str(), head.as_str()).await?;
+    if let Some(spec) = locked {
+        candidates.extend(spec.test_paths.iter().cloned());
+    }
+    Ok(verify_ticket_scenario_tests(
+        worktree,
+        &candidates,
+        &ticket.acceptance_scenarios,
+        refs,
+    ))
 }
 
 fn non_empty_summary(summary: &str) -> Option<String> {
@@ -287,7 +357,24 @@ pub(crate) async fn diff_review(
         SUBMIT_DIFF_SIGNOFF,
         r#"{"approved": true, "summary": "why", "reviewed_files": ["src/x.rs"]}"#,
     );
-    let ticket_prompt = review_contract::compose_diff_review_context(&ctx.goal, &snap, &ticket);
+    let mut ticket_prompt = review_contract::compose_diff_review_context(&ctx.goal, &snap, &ticket);
+    let is_leaf = !snap
+        .tickets
+        .iter()
+        .any(|t| t.state != TicketState::Cancelled && t.depends_on.contains(&ticket.id));
+    let has_wiring = ticket.wiring.iter().any(|w| !w.trim().is_empty());
+    if is_leaf || has_wiring {
+        let findings = scan_unwired_public_symbols(
+            repo,
+            from.as_str(),
+            commit.as_str(),
+            &ctx.config.review.generated_patterns,
+        )
+        .await;
+        if let Some(audit) = format_wiring_audit(&findings, 30) {
+            let _ = write!(ticket_prompt, "\n{audit}");
+        }
+    }
     let Some((approved, summary)) =
         run_diff_review_batches(ctx, &mut turn, &ticket_prompt, commit, &packet, followup).await?
     else {
@@ -378,73 +465,5 @@ async fn run_diff_review_batches(
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::Path;
-    use std::process::{Command, Stdio};
-
-    use swarm_core::ids::CommitSha;
-
-    use super::{diff_base, non_empty_summary};
-
-    type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-    fn git(dir: &Path, args: &[&str]) -> R<String> {
-        let out = Command::new("git")
-            .current_dir(dir)
-            .args([
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "-c",
-                "commit.gpgsign=false",
-            ])
-            .args(args)
-            .stdin(Stdio::null())
-            .output()?;
-        if !out.status.success() {
-            return Err(String::from_utf8_lossy(&out.stderr).into_owned().into());
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    }
-
-    fn commit(dir: &Path, file: &str, msg: &str) -> R<CommitSha> {
-        std::fs::write(dir.join(file), msg)?;
-        git(dir, &["add", "-A"])?;
-        git(dir, &["commit", "-q", "-m", msg])?;
-        Ok(CommitSha::parse(&git(dir, &["rev-parse", "HEAD"])?)?)
-    }
-
-    /// The ticket merged run-root once (conflict retarget), then a sibling landed: the
-    /// ticket's own changes start at the run-root it merged, not at its original base.
-    #[tokio::test]
-    async fn diff_base_after_a_sibling_merge_is_the_merge_base() -> R {
-        let tmp = tempfile::tempdir()?;
-        let repo = tmp.path();
-        git(repo, &["init", "-q", "-b", "run"])?;
-        let base = commit(repo, "base.txt", "base")?;
-        let first_sibling = commit(repo, "a.txt", "sibling a")?;
-        git(repo, &["checkout", "-q", "-b", "ticket", base.as_str()])?;
-        commit(repo, "t.txt", "ticket work")?;
-        git(repo, &["merge", "-q", "--no-edit", "run"])?;
-        let head = commit(repo, "t.txt", "ticket fix")?;
-        git(repo, &["checkout", "-q", "run"])?;
-        let run_head = commit(repo, "b.txt", "sibling b")?;
-        let from = diff_base(repo, &head, Some(&run_head), base.clone()).await?;
-        assert_eq!(from, first_sibling);
-        let changed = git(repo, &["diff", "--name-only", from.as_str(), head.as_str()])?;
-        assert_eq!(changed, "t.txt", "sibling files are not the ticket's");
-        assert_eq!(diff_base(repo, &head, None, base.clone()).await?, base);
-        Ok(())
-    }
-
-    #[test]
-    fn non_empty_summary_trims_and_maps_blank_to_none() {
-        assert_eq!(
-            non_empty_summary("  Added POST /x with X-Command-Id  "),
-            Some("Added POST /x with X-Command-Id".to_owned())
-        );
-        assert_eq!(non_empty_summary(""), None);
-        assert_eq!(non_empty_summary("   \t\n  "), None);
-    }
-}
+#[path = "flow_build_tests.rs"]
+mod tests;

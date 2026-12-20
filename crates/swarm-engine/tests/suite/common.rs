@@ -367,6 +367,7 @@ fn build(req: &TurnRequest, id: &str) -> Result<(), DriverError> {
         }
         return std::fs::write(file, format!("done-{id}\n")).map_err(io);
     }
+    crate::support::maybe_write_scenario_test(req, ws, id)?;
     std::fs::write(src.join(format!("{id}.txt")), format!("done-{id}\n")).map_err(io)
 }
 
@@ -383,10 +384,8 @@ fn spec_author_reply(ws: &Path, member: &str, script: &Script) -> Result<String,
         .unwrap_or_else(PoisonError::into_inner);
     views.push(view);
     let version = if views.len() > 1 { "# v2\n" } else { "" };
-    let body =
-        format!("{version}check() {{ grep -q \"$2\" \"$1\"; }}\ncheck src/{id}.txt done-{id}\n");
-    write(ws, &spec, &body).map_err(io)?;
-    Ok(format!(r#"{{"test_paths":["{spec}"]}}"#))
+    write(ws, &spec, &crate::support::scenario_test_body(id, version)).map_err(io)?;
+    Ok(serde_json::json!({"test_paths":[spec],"scenario_tests":crate::support::scenario_tests_json(id)}).to_string())
 }
 
 /// Plays every role.
@@ -434,8 +433,9 @@ pub(crate) fn respond(req: &TurnRequest, script: &Script) -> Result<TurnOutcome,
             r#"{"summary":"fixed the P1"}"#.to_owned()
         }
         (RoleId::Builder, _) => {
-            build(req, member.trim_start_matches("build-"))?;
-            r#"{"summary":"built"}"#.to_owned()
+            let id = member.trim_start_matches("build-");
+            build(req, id)?;
+            serde_json::json!({"summary":"built","scenario_tests":crate::support::scenario_tests_json(id)}).to_string()
         }
         (RoleId::Verifier, Some(VerifierLens::PlanReview)) => match script.revise_plan_feedback {
             Some(feedback) => {

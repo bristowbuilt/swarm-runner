@@ -130,11 +130,11 @@ async fn stage1_and_stage2_retry_and_complete_on_valid_grounding() -> Res<()> {
                         "id": "t1",
                         "title": "Good",
                         "goal": "build t1",
-                        "owned_paths": ["src/t1.*"],
+                        "owned_paths": ["src/t1.*", "tests/t1.sh"],
                         "covers_requirements": ["R1"],
                         "must_haves": ["m1", "m2"],
                         "reference_files": ["src/base.txt"],
-                        "acceptance_scenarios": ["s1", "s2", "s3"]
+                        "acceptance_scenarios": ["scenario-t1-happy", "scenario-t1-offline", "scenario-t1-nav"]
                     }]
                 }),
             ));

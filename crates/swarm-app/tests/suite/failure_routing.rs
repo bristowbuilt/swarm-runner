@@ -49,7 +49,7 @@ while IFS= read -r line; do
         *'tool `submit_spec_brief`'*) kind=spec_brief; reply='{{\"requirements\":[{{\"id\":\"R1\",\"summary\":\"Deliver task\",\"source\":\"goal\"}}],\"invariants\":[{{\"id\":\"I1\",\"rule\":\"Keep clean\",\"source\":\"goal\"}}],\"existing_patterns\":[],\"non_goals\":[]}}' ;;
         *'tool `submit_plan_review`'*) kind=plan_review; reply='{{\"verdict\":\"approve\"}}' ;;
         *'tool `submit_plan`'*) kind=plan; reply='{{\"tickets\":[{{\"id\":\"t1\",\"title\":\"T1\",\"goal\":\"build t1\",\"owned_paths\":[\"src/*\"],\"covers_requirements\":[\"R1\"],\"must_haves\":[\"m1\",\"m2\"],\"acceptance_scenarios\":[\"s1\",\"s2\",\"s3\"]}}]}}' ;;
-        *'tool `submit_build`'*) kind=build; f="src/drill-$$-$n.txt"; echo "built $n" > "$f"; printf '%s' "$f" > "$drill/built_file"; reply='{{\"summary\":\"built\"}}' ;;
+        *'tool `submit_build`'*) kind=build; f="src/drill-$$-$n.txt"; printf 'built %s\ncheck() {{ grep -q "$2" "$1"; }}\ntest_s1() {{ check src/base.txt base; }}\ntest_s2() {{ check src/base.txt base; }}\ntest_s3() {{ check src/base.txt base; }}\n' "$n" > "$f"; printf '%s' "$f" > "$drill/built_file"; reply='{{\"summary\":\"built\",\"scenario_tests\":[{{\"scenario\":\"s1\",\"test\":\"test_s1\"}},{{\"scenario\":\"s2\",\"test\":\"test_s2\"}},{{\"scenario\":\"s3\",\"test\":\"test_s3\"}}]}}' ;;
         *'tool `submit_diff_signoff`'*) kind=signoff; f=$(cat "$drill/built_file" 2>/dev/null); reply="{{\\\"approved\\\":true,\\\"summary\\\":\\\"ok\\\",\\\"reviewed_files\\\":[\\\"$f\\\"]}}" ;;
         *'tool `submit_blind_findings`'*) kind=judge; f=$(cat "$drill/built_file" 2>/dev/null); reply="{{\\\"findings\\\":[],\\\"reviewed_files\\\":[\\\"$f\\\"]}}" ;;
         *) kind=other; reply='{{}}' ;;

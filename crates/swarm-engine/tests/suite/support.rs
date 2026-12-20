@@ -1,6 +1,7 @@
 //! Shared helpers for engine integration drills (cards, quota faults, jigs, review batches,
 //! and restart fixtures).
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -210,17 +211,140 @@ pub(crate) fn two_file_plan(id: &str) -> TurnOutcome {
     )
 }
 
+pub(crate) fn contract_requires_scenario_tests(prompt: &str) -> bool {
+    prompt
+        .split_once("\n# Reply\n")
+        .is_some_and(|(_, reply)| reply.contains("scenario_tests"))
+}
+
+pub(crate) fn prompt_scenarios(prompt: &str) -> Vec<String> {
+    prompt
+        .split_once("## Acceptance Scenarios\n")
+        .into_iter()
+        .flat_map(|(_, rest)| rest.lines().take_while(|l| l.starts_with("- ")))
+        .filter_map(|l| l.strip_prefix("- ").map(|s| s.trim().to_owned()))
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub(crate) fn rust_scenario_tests(scenarios: &[String]) -> (String, serde_json::Value) {
+    let mut code = String::from("\n#[cfg(test)]\nmod scenario_mod {\n");
+    let mut refs = Vec::with_capacity(scenarios.len());
+    for (i, s) in scenarios.iter().enumerate() {
+        let name = format!("test_scenario_{i}");
+        let _ = writeln!(
+            code,
+            "    #[test]\n    fn {name}() {{ let got = {i} + 1; assert_eq!(got, {}); }}",
+            i + 1
+        );
+        refs.push(serde_json::json!({"scenario": s, "test": name}));
+    }
+    code.push_str("}\n");
+    (code, serde_json::Value::Array(refs))
+}
+
+pub(crate) fn maybe_write_scenario_test(
+    req: &TurnRequest,
+    ws: &Path,
+    id: &str,
+) -> Result<(), DriverError> {
+    if contract_requires_scenario_tests(&req.prompt)
+        && !req.prompt.contains("MODE:delspec")
+        && !ws.join("tests").join(format!("{id}.sh")).exists()
+    {
+        let body = scenario_test_body(id, "");
+        write(ws, &format!("tests/{id}.sh"), &body).map_err(io_err)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn scenario_test_body(id: &str, version_comment: &str) -> String {
+    let fn_id = id.replace('-', "_");
+    format!(
+        "{version_comment}check() {{ grep -q \"$2\" \"$1\"; }}\n\
+         test_{fn_id}_happy() {{ check src/{id}.txt done-{id}; }}\n\
+         test_{fn_id}_offline() {{ check src/{id}.txt done-{id}; }}\n\
+         test_{fn_id}_nav() {{ check src/{id}.txt done-{id}; }}\n\
+         test_{fn_id}_happy\n"
+    )
+}
+
+pub(crate) fn scenario_tests_json(id: &str) -> serde_json::Value {
+    let fn_id = id.replace('-', "_");
+    serde_json::json!([
+        {"scenario": format!("scenario-{id}-happy"), "test": format!("test_{fn_id}_happy")},
+        {"scenario": format!("scenario-{id}-offline"), "test": format!("test_{fn_id}_offline")},
+        {"scenario": format!("scenario-{id}-nav"), "test": format!("test_{fn_id}_nav")},
+    ])
+}
+
+pub(crate) fn run_judge_turn(
+    req: &TurnRequest,
+    session_id: String,
+    findings: &serde_json::Value,
+) -> TurnOutcome {
+    let rf = manifest_review_files(&req.prompt);
+    TurnOutcome {
+        session_id: Some(session_id),
+        final_text: serde_json::json!({"findings": findings, "reviewed_files": rf}).to_string(),
+        status: TurnStatus::Completed,
+        usage: UsageMetrics::default(),
+        error: None,
+    }
+}
+
+pub(crate) fn traced_spec_author_reply(req: &TurnRequest) -> Result<TurnOutcome, DriverError> {
+    let ws = Path::new(&req.workspace_path);
+    let id = req.member.as_str().trim_start_matches("spec-");
+    let (stem, spec_rel) = (id.replace('-', "_"), format!("tests/{id}.sh"));
+    let mut body = String::from("check() { test -f \"$1\"; }\n");
+    let refs: Vec<_> = prompt_scenarios(&req.prompt)
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let f = format!("test_{stem}_{i}");
+            let _ = writeln!(body, "{f}() {{ check src/{id}.rs; }}");
+            serde_json::json!({"scenario": s, "test": f})
+        })
+        .collect();
+    write(ws, &spec_rel, &format!("{body}check src/{id}.rs\n")).map_err(io_err)?;
+    Ok(ok_json(
+        "sess-spec",
+        &serde_json::json!({ "test_paths": [spec_rel], "scenario_tests": refs }),
+    ))
+}
+
 pub(crate) fn write_files_builder(
     req: &TurnRequest,
     files: &[(&str, &str)],
 ) -> Result<TurnOutcome, DriverError> {
     let ws = Path::new(&req.workspace_path);
-    for (rel, body) in files {
-        write(ws, rel, body).map_err(io_err)?;
+    let scenarios = if contract_requires_scenario_tests(&req.prompt) {
+        prompt_scenarios(&req.prompt)
+    } else {
+        Vec::new()
+    };
+    let (test_code, refs) = if scenarios.is_empty() {
+        (String::new(), serde_json::json!([]))
+    } else {
+        rust_scenario_tests(&scenarios)
+    };
+    let test_idx = files.iter().rposition(|(rel, _)| {
+        Path::new(rel)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
+    });
+    for (idx, (rel, body)) in files.iter().enumerate() {
+        if !test_code.is_empty() && Some(idx) == test_idx {
+            write(ws, rel, &format!("{body}{test_code}")).map_err(io_err)?;
+        } else {
+            write(ws, rel, body).map_err(io_err)?;
+        }
     }
+    let reply = serde_json::json!({"summary": "wrote files", "scenario_tests": refs}).to_string();
     Ok(MockDriverExecutor::completed(
         "sess-build",
-        r#"{"summary":"wrote files"}"#,
+        &reply,
         UsageMetrics::default(),
     ))
 }
@@ -235,18 +359,31 @@ pub(crate) fn plan_or_build_large_files(
         RoleId::Coordinator => Some(Ok(two_file_plan(ticket_id))),
         RoleId::Builder if !req.member.as_str().starts_with("fix-") => {
             let ws = Path::new(&req.workspace_path);
+            let scenarios = if contract_requires_scenario_tests(&req.prompt) {
+                prompt_scenarios(&req.prompt)
+            } else {
+                Vec::new()
+            };
+            let (test_code, refs) = if scenarios.is_empty() {
+                (String::new(), serde_json::json!([]))
+            } else {
+                rust_scenario_tests(&scenarios)
+            };
             for idx in 1..=count {
+                let extra = if idx == 1 { test_code.as_str() } else { "" };
                 let body = format!(
-                    "{}// PART-{idx}\n",
+                    "{}// PART-{idx}\n{extra}",
                     format!("// pad-{idx}-padding\n").repeat(6500)
                 );
                 if let Err(e) = write(ws, &format!("src/part{idx}.rs"), &body) {
                     return Some(Err(io_err(e)));
                 }
             }
+            let reply = serde_json::json!({"summary": "wrote large files", "scenario_tests": refs})
+                .to_string();
             Some(Ok(MockDriverExecutor::completed(
                 "sess-build",
-                r#"{"summary":"wrote large files"}"#,
+                &reply,
                 UsageMetrics::default(),
             )))
         }

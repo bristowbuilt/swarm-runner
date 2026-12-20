@@ -44,11 +44,14 @@ fn hold_round_one_judge_turn(
             }
         });
         if req.member.as_str() == "judge-1-1" {
+            let rf = crate::support::manifest_review_files(&req.prompt);
             return Ok(TurnOutcome {
                 session_id: Some("s-j1-r1".to_owned()),
-                final_text: format!(
-                    r#"{{"findings":[{{"severity":"P1","file_path":"{file}","summary":"hold round 1"}}],"reviewed_files":["{file}"]}}"#
-                ),
+                final_text: serde_json::json!({
+                    "findings": [{"severity":"P1","file_path":file,"summary":"hold round 1"}],
+                    "reviewed_files": rf,
+                })
+                .to_string(),
                 status: TurnStatus::Completed,
                 usage: UsageMetrics::default(),
                 error: None,

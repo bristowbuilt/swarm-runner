@@ -85,18 +85,16 @@ async fn rerun_passed_judge_replaces_its_verdict_while_keeping_siblings() -> Res
     let handler = move |req: &TurnRequest| {
         if req.member.as_str() == "judge-1-1" {
             let n = j1_c.fetch_add(1, Ordering::SeqCst);
-            let text = if n == 0 {
-                r#"{"findings":[],"reviewed_files":["src/j1.txt"]}"#
+            let findings = if n == 0 {
+                serde_json::json!([])
             } else {
-                r#"{"findings":[{"severity":"P1","file_path":"src/j1.txt","summary":"j1 rerun defect"}],"reviewed_files":["src/j1.txt"]}"#
+                serde_json::json!([{"severity":"P1","file_path":"src/j1.txt","summary":"j1 rerun defect"}])
             };
-            return Ok(TurnOutcome {
-                session_id: Some(format!("s-j1-{n}")),
-                final_text: text.to_owned(),
-                status: TurnStatus::Completed,
-                usage: UsageMetrics::default(),
-                error: None,
-            });
+            return Ok(crate::support::run_judge_turn(
+                req,
+                format!("s-j1-{n}"),
+                &findings,
+            ));
         }
         if req.member.as_str() == "judge-1-2" {
             j2_ent_c.store(true, Ordering::SeqCst);
@@ -105,14 +103,12 @@ async fn rerun_passed_judge_replaces_its_verdict_while_keeping_siblings() -> Res
                     std::thread::sleep(Duration::from_millis(20));
                 }
             });
-            return Ok(TurnOutcome {
-                session_id: Some("s-j2".to_owned()),
-                final_text: r#"{"findings":[{"severity":"P1","file_path":"src/j1.txt","summary":"j2 kept defect"}],"reviewed_files":["src/j1.txt"]}"#
-                    .to_owned(),
-                status: TurnStatus::Completed,
-                usage: UsageMetrics::default(),
-                error: None,
-            });
+            let findings = serde_json::json!([{"severity":"P1","file_path":"src/j1.txt","summary":"j2 kept defect"}]);
+            return Ok(crate::support::run_judge_turn(
+                req,
+                "s-j2".to_owned(),
+                &findings,
+            ));
         }
         if req.lens == Some(VerifierLens::TraceAudit) {
             let verdicts: Vec<serde_json::Value> = req

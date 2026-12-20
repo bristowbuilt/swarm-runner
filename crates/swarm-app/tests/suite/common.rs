@@ -202,10 +202,42 @@ fn respond(req: &TurnRequest, hold: &AtomicBool) -> Result<TurnOutcome, DriverEr
                 std::thread::sleep(Duration::from_millis(20));
             }
             let id = req.member.as_str().trim_start_matches("build-");
-            let file = Path::new(&req.workspace_path).join(format!("src/{id}.txt"));
+            let ws = Path::new(&req.workspace_path);
+            let file = ws.join(format!("src/{id}.txt"));
             std::fs::create_dir_all(file.parent().unwrap_or(Path::new(".")))
                 .and_then(|()| std::fs::write(&file, format!("done-{id}\n")))
                 .map_err(|e| DriverError::Protocol(format!("mock fs: {e}")))?;
+            if req.prompt
+                .split_once("\n# Reply\n")
+                .is_some_and(|(_, reply)| reply.contains("scenario_tests"))
+            {
+                let test_body = format!(
+                    "#[test]\nfn test_{id}_s1() {{ assert_eq!(done_{id}(), \"ok\"); }}\n\
+                     #[test]\nfn test_{id}_s2() {{ assert_eq!(done_{id}(), \"ok\"); }}\n\
+                     #[test]\nfn test_{id}_s3() {{ assert_eq!(done_{id}(), \"ok\"); }}\n"
+                );
+                let test_file = ws.join(format!("src/{id}.rs"));
+                std::fs::write(&test_file, test_body)
+                    .map_err(|e| DriverError::Protocol(format!("mock fs: {e}")))?;
+                return Ok(MockDriverExecutor::completed(
+                    &format!("sess-{}", req.member),
+                    &serde_json::json!({
+                        "summary": "built",
+                        "scenario_tests": [
+                            {"scenario": "s1", "test": format!("test_{id}_s1")},
+                            {"scenario": "s2", "test": format!("test_{id}_s2")},
+                            {"scenario": "s3", "test": format!("test_{id}_s3")},
+                        ]
+                    })
+                    .to_string(),
+                    UsageMetrics {
+                        input_tokens: 100,
+                        output_tokens: 10,
+                        cost_usd: Some(1.0),
+                        ..UsageMetrics::default()
+                    },
+                ));
+            }
             r#"{"summary":"built"}"#.to_owned()
         }
         RoleId::SpecAuthor | RoleId::Verifier => {

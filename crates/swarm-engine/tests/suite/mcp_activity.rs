@@ -68,8 +68,8 @@ elif "Commit under review" in prompt:
     reply = json.dumps({"approved": True, "summary": "ok", "reviewed_files": ["src/m1.txt"]})
 else:
     os.makedirs("src", exist_ok=True)
-    open("src/m1.txt", "w").write("done\n")
-    reply = json.dumps({"summary": "built"})
+    open("src/m1.txt", "w").write("done\ncheck() { grep -q base src/base.txt; }\ntest_s1() { check; }\ntest_s2() { check; }\ntest_s3() { check; }\n")
+    reply = json.dumps({"summary": "built", "scenario_tests": [{"scenario": "s1", "test": "test_s1"}, {"scenario": "s2", "test": "test_s2"}, {"scenario": "s3", "test": "test_s3"}]})
 print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": reply, "session_id": "mcp-s1"}), flush=True)
 '
 "##,
@@ -194,8 +194,8 @@ elif "acting through the `blind_judge` lens" in prompt:
     sys.exit(0)
 else:
     os.makedirs("src", exist_ok=True)
-    open("src/m1.txt", "w").write("done\n")
-    reply = json.dumps({"summary": "built"})
+    open("src/m1.txt", "w").write("done\ncheck() { grep -q base src/base.txt; }\ntest_s1() { check; }\ntest_s2() { check; }\ntest_s3() { check; }\n")
+    reply = json.dumps({"summary": "built", "scenario_tests": [{"scenario": "s1", "test": "test_s1"}, {"scenario": "s2", "test": "test_s2"}, {"scenario": "s3", "test": "test_s3"}]})
 print(json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": reply, "session_id": "mcp-s2"}), flush=True)
 '
 "##,
@@ -367,8 +367,8 @@ elif "acting through the `blind_judge` lens" in prompt:
     reply = "done"
 else:
     os.makedirs("src", exist_ok=True)
-    open("src/m1.txt", "w").write("built\n")
-    reply = json.dumps({{"summary": "built"}})
+    open("src/m1.txt", "w").write("built\ncheck() {{ grep -q base src/base.txt; }}\ntest_s1() {{ check; }}\ntest_s2() {{ check; }}\ntest_s3() {{ check; }}\n")
+    reply = json.dumps({{"summary": "built", "scenario_tests": [{{"scenario": "s1", "test": "test_s1"}}, {{"scenario": "s2", "test": "test_s2"}}, {{"scenario": "s3", "test": "test_s3"}}]}})
 print(json.dumps({{"type":"result","subtype":"success","is_error":False,"result":reply,"session_id":"mcp-s5"}}), flush=True)
 '
 "##
