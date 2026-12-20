@@ -45,11 +45,12 @@ while IFS= read -r line; do
           kind=exception
           printf '%s\n' "$line" >> "$drill/exception-prompts.txt"
           reply='{{\"action\":\"append_tickets\",\"summary\":\"fix new regression\",\"tickets\":[{{\"id\":\"fix1\",\"title\":\"Fix regression\",\"goal\":\"remove new bug\",\"owned_paths\":[\"src/*\"]}}]}}' ;;
+        *'tool `submit_spec_brief`'*) kind=spec_brief; reply='{{\"requirements\":[{{\"id\":\"R1\",\"summary\":\"Deliver task\",\"source\":\"goal\"}}],\"invariants\":[{{\"id\":\"I1\",\"rule\":\"Keep clean\",\"source\":\"goal\"}}],\"existing_patterns\":[],\"non_goals\":[]}}' ;;
         *'tool `submit_plan_review`'*) kind=plan_review; reply='{{\"verdict\":\"approve\"}}' ;;
         *'tool `submit_plan`'*)
           kind=plan
           printf '%s\n' "$line" >> "$drill/plan-prompts.txt"
-          reply='{{\"tickets\":[{{\"id\":\"t1\",\"title\":\"T1\",\"goal\":\"build t1\",\"owned_paths\":[\"src/*\"]}}]}}' ;;
+          reply='{{\"tickets\":[{{\"id\":\"t1\",\"title\":\"T1\",\"goal\":\"build t1\",\"owned_paths\":[\"src/*\"],\"covers_requirements\":[\"R1\"],\"must_haves\":[\"m1\",\"m2\"],\"acceptance_scenarios\":[\"s1\",\"s2\",\"s3\"]}}]}}' ;;
         *'tool `submit_build`'*)
           kind=build
           if [ -f "$drill/inject_bug_once" ]; then

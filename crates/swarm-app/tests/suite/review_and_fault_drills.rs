@@ -57,11 +57,17 @@ fn two_file_mock(with_sqlx: bool, incomplete_j1: bool) -> Arc<MockDriverExecutor
         move |req: &TurnRequest| {
             let ws = Path::new(&req.workspace_path);
             let text = match (req.role, req.lens) {
+            (RoleId::Coordinator, _) if req.prompt.contains("tool `submit_spec_brief`") => {
+                r#"{"requirements":[{"id":"R1","summary":"Deliver task","source":"goal"}],"invariants":[{"id":"I1","rule":"Keep clean","source":"goal"}],"existing_patterns":[],"non_goals":[]}"#
+                    .to_owned()
+            }
             (RoleId::Coordinator, _) => serde_json::json!({
                 "tickets": [{
                     "id": "t1", "title": "Two files", "goal": "write files",
                     "owned_paths": if with_sqlx { vec!["src/**", ".sqlx/**"] } else { vec!["src/**"] },
-                    "acceptance_scenarios": ["works"],
+                    "covers_requirements": ["R1"],
+                    "must_haves": ["m1", "m2"],
+                    "acceptance_scenarios": ["works", "edge", "err"],
                 }]
             })
             .to_string(),

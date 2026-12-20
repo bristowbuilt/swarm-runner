@@ -23,6 +23,7 @@ mod review_coverage;
 mod review_resume;
 mod seam_checks_drills;
 mod seam_council_drills;
+mod spec_grounding;
 mod support;
 mod surface;
 mod swarms;

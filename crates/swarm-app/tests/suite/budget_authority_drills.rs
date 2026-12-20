@@ -244,8 +244,12 @@ fn unreported_cost_driver(review_attempts: Arc<AtomicU32>) -> Arc<MockDriverExec
     Arc::new(MockDriverExecutor::with_handler(
         move |req: &TurnRequest| {
             let text = match req.role {
+            RoleId::Coordinator if req.prompt.contains("tool `submit_spec_brief`") => {
+                r#"{"requirements":[{"id":"R1","summary":"Deliver task","source":"goal"}],"invariants":[{"id":"I1","rule":"Keep clean","source":"goal"}],"existing_patterns":[],"non_goals":[]}"#
+                    .to_owned()
+            }
             RoleId::Coordinator => {
-                r#"{"tickets":[{"id":"t1","title":"T1","goal":"build","owned_paths":["src/t1.*"]}]}"#
+                r#"{"tickets":[{"id":"t1","title":"T1","goal":"build","owned_paths":["src/t1.*"],"covers_requirements":["R1"],"must_haves":["m1","m2"],"acceptance_scenarios":["s1","s2","s3"]}]}"#
                     .to_owned()
             }
             RoleId::Builder => {

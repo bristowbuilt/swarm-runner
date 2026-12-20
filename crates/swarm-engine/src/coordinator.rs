@@ -7,11 +7,15 @@ use std::sync::Arc;
 
 use crate::context::RunCtx;
 use crate::error::EngineError;
-use crate::plan_gate::{format_planning_guidance, review_plan, validate_proposed_tickets};
-use crate::prompts::{
-    ExceptionReply, PlanReply, PlanReviewVerdict, PlanTicket, SUBMIT_PLAN, parse_reply,
-    reply_contract,
+use crate::plan_gate::{
+    format_planning_guidance, format_spec_brief_section, review_plan,
+    validate_plan_brief_and_paths, validate_proposed_tickets,
 };
+use crate::prompts::{
+    ExceptionReply, PlanReply, PlanReviewReply, PlanReviewVerdict, PlanTicket, SUBMIT_PLAN,
+    parse_reply, reply_contract,
+};
+use crate::spec_grounding::ground_spec_brief;
 use crate::supervisor::TurnSpec;
 use swarm_core::ids::MemberName;
 use swarm_core::scheduler::{
@@ -71,24 +75,46 @@ fn format_known_baseline_failures(failures: &[swarm_core::baseline::BaselineFail
     out
 }
 
-/// Asks `@coordinator` for a valid `TicketDag` (retrying once on malformed JSON or DAG errors).
+const GROUNDED_PLAN_EXAMPLE: &str = r#"{"tickets": [{"id": "t1", "title": "...", "goal": "...", "owned_paths": ["src/x.rs"], "depends_on": [], "covers_requirements": ["R1"], "must_haves": ["...", "..."], "reference_files": ["src/x.rs"], "wiring": ["..."], "acceptance_scenarios": ["...", "...", "..."]}]}"#;
+const BASIC_PLAN_EXAMPLE: &str = r#"{"tickets": [{"id": "t1", "title": "...", "goal": "...", "owned_paths": ["src/x.rs"], "depends_on": [], "acceptance_scenarios": ["...", "...", "..."]}]}"#;
+
+/// Asks `@coordinator` for a valid `TicketDag` (retrying once on malformed JSON, DAG errors,
+/// or Stage 2 brief/path validation errors).
 async fn propose_valid_dag(
     ctx: &RunCtx,
     revision: Option<(&[Ticket], &str)>,
     step: SchedulerAction,
 ) -> Result<Option<TicketDag>, EngineError> {
+    let snap = ctx.snap();
+    let enforce_brief = snap.rigour.requires_plan_review() && snap.spec_brief.is_some();
     let mut spec = turn(ctx, step);
     spec.contract = reply_contract(
         SUBMIT_PLAN,
-        r#"{"tickets": [{"id": "t1", "title": "...", "goal": "...", "owned_paths": ["src/x.rs"], "depends_on": [], "acceptance_scenarios": ["...", "...", "..."]}]}"#,
+        if enforce_brief {
+            GROUNDED_PLAN_EXAMPLE
+        } else {
+            BASIC_PLAN_EXAMPLE
+        },
     );
     let guidance = format_planning_guidance(&ctx.config.planning);
-    let baseline_notes = format_known_baseline_failures(ctx.snap().known_baseline_failures());
+    let brief_section = format_spec_brief_section(snap.spec_brief.as_ref())?;
+    let baseline_notes = format_known_baseline_failures(snap.known_baseline_failures());
     let mut problem = String::new();
     for _ in 0..PLAN_ATTEMPTS {
         let mut brief = format!("# Kickoff\n\nRun goal:\n{}\n", ctx.goal.trim());
         brief.push_str(&guidance);
+        brief.push_str(&brief_section);
         brief.push_str(&baseline_notes);
+        if enforce_brief {
+            brief.push_str(
+                "\nStage 2 requirements: cover every `RunSpecBrief.requirements` ID via \
+                 `covers_requirements`, supply `>= 3` concrete `acceptance_scenarios` and `>= 2` \
+                 `must_haves` per ticket, cite only real `reference_files` (or outputs owned by \
+                 upstream `depends_on` tickets), declare `wiring` contracts, keep \
+                 `[planning].integration_paths` on a final leaf ticket, and never overlap \
+                 `[planning].frozen_paths` or protected check paths.\n",
+            );
+        }
         if let Some((prev_tickets, feedback)) = revision {
             let _ = write!(
                 brief,
@@ -105,11 +131,21 @@ async fn propose_valid_dag(
         let Some(reply) = ctx.run_turn(&spec).await? else {
             return Ok(None);
         };
-        let validated = parse_reply::<PlanReply>(reply.submission.as_ref(), &reply.text)
-            .and_then(|plan| validate_proposed_tickets(ctx, plan.tickets));
+        let validated = match parse_reply::<PlanReply>(reply.submission.as_ref(), &reply.text)
+            .and_then(|plan| validate_proposed_tickets(ctx, plan.tickets))
+        {
+            Ok(dag) if enforce_brief => match validate_plan_brief_and_paths(ctx, &dag).await {
+                Ok(()) => Ok(dag),
+                Err(err) => Err(err),
+            },
+            other => other,
+        };
         match validated {
             Ok(dag) => return Ok(Some(dag)),
-            Err(err) => problem = err.to_string(),
+            Err(err @ (EngineError::InvalidInput(_) | EngineError::Core(_))) => {
+                problem = err.to_string();
+            }
+            Err(err) => return Err(err),
         }
     }
     Err(EngineError::InvalidInput(format!(
@@ -125,8 +161,40 @@ fn normalize_review_feedback(feedback: Option<&str>) -> String {
     feedback
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("Revise the ticket DAG to satisfy all 5 plan_review criteria.")
+        .unwrap_or("Revise the ticket DAG to satisfy all 6 plan_review criteria.")
         .to_owned()
+}
+
+fn format_plan_review_feedback(reply: &PlanReviewReply) -> String {
+    let mut parts = Vec::new();
+    if let Some(fb) = reply.feedback.as_deref().map(str::trim)
+        && !fb.is_empty()
+    {
+        parts.push(fb.to_owned());
+    }
+    let missing: Vec<&str> = reply
+        .missing_requirements
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !missing.is_empty() {
+        parts.push(format!("Missing requirements: {}", missing.join(", ")));
+    }
+    let issues: Vec<&str> = reply
+        .issues
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !issues.is_empty() {
+        parts.push(format!("Issues: {}", issues.join("; ")));
+    }
+    if parts.is_empty() {
+        normalize_review_feedback(None)
+    } else {
+        parts.join("\n")
+    }
 }
 
 async fn revise_draft(
@@ -144,10 +212,9 @@ async fn revise_draft(
     Ok(Some(revised.into_tickets()))
 }
 
-async fn post_remaining_review_feedback(ctx: &RunCtx, feedback: Option<&str>) {
-    let remaining = normalize_review_feedback(feedback);
+async fn post_remaining_review_feedback(ctx: &RunCtx, remaining: &str) {
     let note = format!(
-        "Plan review still requested revisions after 1 bounded revision pass; \
+        "Plan review still requested non-blocking revisions after 1 bounded revision pass; \
          proceeding with the revised DAG.\nRemaining feedback:\n{remaining}"
     );
     if let Err(err) = ctx
@@ -163,15 +230,25 @@ async fn post_remaining_review_feedback(ctx: &RunCtx, feedback: Option<&str>) {
     }
 }
 
-/// `WakeCoordinatorKickoff`: plan the DAG, run the cross-family `plan_review` gate when the
-/// rigour requires it (at most 1 bounded revision pass + 1 bounded follow-up review pass),
-/// and submit `PlanSubmitted`. A `draft` (and the review's `feedback`) skips the steps already
-/// done, so re-running a failed review, revision, or re-check turn runs exactly that turn again.
+/// `WakeCoordinatorKickoff`: in `Standard`/`Formal`, run Stage 1 `RunSpecBrief` grounding
+/// (unless already locked on `snapshot.spec_brief`), propose & mechanically validate the DAG
+/// (Stage 2), run the cross-family `plan_review` gate (at most 1 bounded revision pass + 1
+/// bounded follow-up review pass), escalate blocking 2nd `Revise` replies via
+/// `PlanReviewEscalated`, and otherwise submit `PlanSubmitted`. `Tweak`/`Fast` skip Stage 1,
+/// brief validation, and `plan_review` entirely.
 pub(crate) async fn kickoff(
     ctx: &Arc<RunCtx>,
     draft: Vec<Ticket>,
     feedback: Option<String>,
 ) -> Result<(), EngineError> {
+    let requires_review = ctx.snap().rigour.requires_plan_review();
+    if requires_review && draft.is_empty() && ctx.snap().spec_brief.is_none() {
+        let Some(brief) = ground_spec_brief(ctx, SchedulerAction::kickoff()).await? else {
+            return Ok(());
+        };
+        ctx.submit(SchedulerEvent::SpecBriefSubmitted { brief })
+            .await?;
+    }
     let draft = if draft.is_empty() {
         let step = SchedulerAction::kickoff();
         let Some(dag) = propose_valid_dag(ctx, None, step).await? else {
@@ -181,7 +258,7 @@ pub(crate) async fn kickoff(
     } else {
         TicketDag::new(draft)?.into_tickets()
     };
-    let final_tickets = if ctx.snap().rigour.requires_plan_review() {
+    let final_tickets = if requires_review {
         let (revised, prior_feedback) = if let Some(fb) = feedback {
             if let Some(prior) = fb.strip_prefix(RECHECK_FEEDBACK_PREFIX) {
                 (draft, prior.to_owned())
@@ -206,7 +283,7 @@ pub(crate) async fn kickoff(
                         .await;
                 }
                 PlanReviewVerdict::Revise => {
-                    let prior = normalize_review_feedback(review.feedback.as_deref());
+                    let prior = format_plan_review_feedback(&review);
                     let Some(revised) = revise_draft(ctx, &draft, &prior).await? else {
                         return Ok(());
                     };
@@ -223,7 +300,16 @@ pub(crate) async fn kickoff(
             return Ok(());
         };
         if recheck.verdict == PlanReviewVerdict::Revise {
-            post_remaining_review_feedback(ctx, recheck.feedback.as_deref()).await;
+            let remaining = format_plan_review_feedback(&recheck);
+            if recheck.blocking.unwrap_or(true) {
+                return ctx
+                    .submit(SchedulerEvent::PlanReviewEscalated {
+                        draft: revised,
+                        feedback: remaining,
+                    })
+                    .await;
+            }
+            post_remaining_review_feedback(ctx, &remaining).await;
         }
         revised
     } else {

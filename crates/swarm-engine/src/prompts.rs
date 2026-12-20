@@ -79,10 +79,6 @@ pub(crate) fn compose_prompt(input: &PromptInput<'_>) -> String {
     out
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired by the spec-brief planning stage")
-)]
 pub(crate) const SUBMIT_SPEC_BRIEF: &str = "submit_spec_brief";
 pub(crate) const SUBMIT_PLAN: &str = "submit_plan";
 pub(crate) const SUBMIT_PLAN_REVIEW: &str = "submit_plan_review";
@@ -167,16 +163,10 @@ pub(crate) struct PlanReviewReply {
     pub verdict: PlanReviewVerdict,
     #[serde(default)]
     pub feedback: Option<String>,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired by the spec-brief plan review stage")
-    )]
+    #[serde(default)]
+    pub blocking: Option<bool>,
     #[serde(default)]
     pub missing_requirements: Vec<String>,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "wired by the spec-brief plan review stage")
-    )]
     #[serde(default)]
     pub issues: Vec<String>,
 }

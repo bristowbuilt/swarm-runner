@@ -22,7 +22,7 @@ use swarm_engine::{DecisionResolution, ReassignModelSpec};
 
 use crate::common::{Harness, Res, Script, WAIT, respond, spec};
 use crate::support::{
-    approve_card, quota, quota_msg, two_file_plan, wait_env_card, write_files_builder,
+    approve_card, coord_plan_or_brief, quota, quota_msg, wait_env_card, write_files_builder,
 };
 
 const AB_FILES: &[(&str, &str)] = &[
@@ -38,7 +38,7 @@ async fn coverage_meets_proceed_without_judge_and_reassign_rerun() -> Res<()> {
     let script = Script::default();
     let handler = move |req: &TurnRequest| -> Result<TurnOutcome, DriverError> {
         match (req.role, req.lens) {
-            (RoleId::Coordinator, _) => Ok(two_file_plan("t1")),
+            (RoleId::Coordinator, _) => Ok(coord_plan_or_brief(req, "t1")),
             (RoleId::Builder, _) => write_files_builder(req, AB_FILES),
             (RoleId::Verifier, Some(VerifierLens::BlindJudge))
                 if req.member.as_str() == "judge-1-2" =>
@@ -109,7 +109,7 @@ async fn coverage_meets_proceed_without_judge_and_reassign_rerun() -> Res<()> {
     let script_b = Script::default();
     let handler_b = move |req: &TurnRequest| -> Result<TurnOutcome, DriverError> {
         match (req.role, req.lens) {
-            (RoleId::Coordinator, _) => Ok(two_file_plan("t1")),
+            (RoleId::Coordinator, _) => Ok(coord_plan_or_brief(req, "t1")),
             (RoleId::Builder, _) => write_files_builder(req, AB_FILES),
             (RoleId::Verifier, Some(VerifierLens::BlindJudge))
                 if req.member.as_str() == "judge-1-2" =>
@@ -215,7 +215,7 @@ async fn incomplete_coverage_card_reassign_updates_expected_judges_and_completes
         true,
         ProjectCheckRegistry::new(),
         move |req| match (req.role, req.lens) {
-            (RoleId::Coordinator, _) => Ok(two_file_plan("t1")),
+            (RoleId::Coordinator, _) => Ok(coord_plan_or_brief(req, "t1")),
             (RoleId::Builder, _) => write_files_builder(req, AB_FILES),
             (RoleId::Verifier, Some(VerifierLens::BlindJudge))
                 if req.member.as_str() == "judge-1-2" =>
@@ -322,7 +322,7 @@ async fn coverage_followup_fault_reruns_only_followup_without_session_id() -> Re
     let script = Script::default();
     let handler = move |req: &TurnRequest| -> Result<TurnOutcome, DriverError> {
         match (req.role, req.lens) {
-            (RoleId::Coordinator, _) => Ok(two_file_plan("t1")),
+            (RoleId::Coordinator, _) => Ok(coord_plan_or_brief(req, "t1")),
             (RoleId::Builder, _) => write_files_builder(req, AB_FILES),
             (RoleId::Verifier, Some(VerifierLens::DiffReview)) => {
                 match diff_c.fetch_add(1, Ordering::SeqCst) {

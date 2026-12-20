@@ -188,8 +188,12 @@ pub(crate) async fn register_and_launch(
 /// Plays every role instantly; builders block while `hold` is set (so a run stays live).
 fn respond(req: &TurnRequest, hold: &AtomicBool) -> Result<TurnOutcome, DriverError> {
     let text = match req.role {
+        RoleId::Coordinator if req.prompt.contains("tool `submit_spec_brief`") => {
+            r#"{"requirements":[{"id":"R1","summary":"Deliver task","source":"goal"}],"invariants":[{"id":"I1","rule":"Keep clean","source":"goal"}],"existing_patterns":[],"non_goals":[]}"#
+                .to_owned()
+        }
         RoleId::Coordinator => {
-            r#"{"tickets":[{"id":"t1","title":"Ticket t1","goal":"build t1","owned_paths":["src/t1.*"]}]}"#
+            r#"{"tickets":[{"id":"t1","title":"Ticket t1","goal":"build t1","owned_paths":["src/t1.*"],"covers_requirements":["R1"],"must_haves":["m1","m2"],"acceptance_scenarios":["s1","s2","s3"]}]}"#
                 .to_owned()
         }
         RoleId::Builder => {

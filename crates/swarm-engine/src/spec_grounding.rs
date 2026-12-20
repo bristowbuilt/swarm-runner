@@ -18,16 +18,11 @@ use swarm_git::tree::list_files_at_commit;
 
 use crate::context::RunCtx;
 use crate::error::EngineError;
-use crate::mcp_tools::SUBMIT_SPEC_BRIEF;
 use crate::plan_gate::format_planning_guidance;
-use crate::prompts::{parse_reply, reply_contract};
+use crate::prompts::{SUBMIT_SPEC_BRIEF, parse_reply, reply_contract};
 use crate::supervisor::{TurnReply, TurnSpec};
 
 /// Bounded Stage 1 grounding attempts (1 initial + 2 retries with actionable feedback).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired by the coordinator kickoff stage")
-)]
 pub(crate) const SPEC_BRIEF_ATTEMPTS: usize = 3;
 
 /// Verifies that every path in `paths` is a valid repo-relative path (normalized with forward
@@ -36,10 +31,6 @@ pub(crate) const SPEC_BRIEF_ATTEMPTS: usize = 3;
 ///
 /// Returns the deduplicated normalized paths when every entry exists, or an actionable
 /// `EngineError::InvalidInput` listing every invalid or missing path.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired by the coordinator kickoff stage")
-)]
 pub(crate) async fn verify_paths_exist_on_base(
     run_root: &Path,
     base_sha: &CommitSha,
@@ -107,10 +98,6 @@ fn dir_exists(tracked: &BTreeSet<String>, dir: &str) -> bool {
 /// Validates and normalizes `brief` via [`normalize_spec_brief`] (which enforces
 /// [`swarm_core::spec_brief::validate_spec_brief`]) and verifies every cited
 /// `existing_patterns[*].existing_path` exists on `base_sha` in `run_root`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired by the coordinator kickoff stage")
-)]
 pub(crate) async fn verify_spec_brief_on_base(
     run_root: &Path,
     base_sha: &CommitSha,
@@ -126,10 +113,6 @@ pub(crate) async fn verify_spec_brief_on_base(
     Ok(normalized)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired by the coordinator kickoff stage")
-)]
 fn compose_stage1_brief(
     goal: &str,
     guidance: &str,
@@ -158,10 +141,6 @@ fn compose_stage1_brief(
     brief
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired by the coordinator kickoff stage")
-)]
 async fn ground_spec_brief_with<F, Fut>(
     run_root: &Path,
     base_sha: &CommitSha,
@@ -202,7 +181,6 @@ where
 /// against `validate_spec_brief` and [`verify_paths_exist_on_base`], and retries up to
 /// [`SPEC_BRIEF_ATTEMPTS`] times with actionable feedback on malformed payloads, validation
 /// failures, or fabricated paths.
-#[expect(dead_code, reason = "wired by the coordinator kickoff stage")]
 pub(crate) async fn ground_spec_brief(
     ctx: &RunCtx,
     step: SchedulerAction,

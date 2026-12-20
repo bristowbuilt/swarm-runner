@@ -110,6 +110,8 @@ pub(crate) struct Script {
     pub final_fix: Option<&'static str>,
     /// `VerifierLens::PlanReview` returns `Revise` with this feedback once.
     pub revise_plan_feedback: Option<&'static str>,
+    /// Optional `blocking` field emitted with `revise_plan_feedback`.
+    pub revise_plan_blocking: Option<bool>,
 }
 
 /// The MCP token in the config file a turn was handed.
@@ -285,6 +287,9 @@ fn plan(prompt: &str) -> String {
     if prompt.contains("kickoff: refuse") {
         return "I would rather not plan this.".to_owned();
     }
+    if prompt.contains("tool `submit_spec_brief`") {
+        return crate::support::spec_brief_json();
+    }
     let find = |p: &str| prompt.lines().find_map(|l| l.trim().strip_prefix(p));
     let revised = prompt.contains("Cross-family plan review requested 1 revision");
     let line = revised
@@ -302,7 +307,7 @@ fn plan(prompt: &str) -> String {
                 ""
             };
             format!(
-                r#"{{"id":"{id}","title":"Ticket {id}","goal":"MODE:{mode} build {id}","owned_paths":["src/{id}.*","tests/{id}.sh"{bench}],"acceptance_scenarios":["scenario-{id}-happy","scenario-{id}-offline","scenario-{id}-nav"]}}"#
+                r#"{{"id":"{id}","title":"Ticket {id}","goal":"MODE:{mode} build {id}","owned_paths":["src/{id}.*","tests/{id}.sh"{bench}],"covers_requirements":["R1"],"must_haves":["must-{id}-1","must-{id}-2"],"acceptance_scenarios":["scenario-{id}-happy","scenario-{id}-offline","scenario-{id}-nav"]}}"#
             )
         })
         .collect();
@@ -434,7 +439,11 @@ pub(crate) fn respond(req: &TurnRequest, script: &Script) -> Result<TurnOutcome,
         }
         (RoleId::Verifier, Some(VerifierLens::PlanReview)) => match script.revise_plan_feedback {
             Some(feedback) => {
-                serde_json::json!({ "verdict": "revise", "feedback": feedback }).to_string()
+                let mut v = serde_json::json!({ "verdict": "revise", "feedback": feedback });
+                if let Some(b) = script.revise_plan_blocking {
+                    v["blocking"] = serde_json::json!(b);
+                }
+                v.to_string()
             }
             None => r#"{"verdict":"approve"}"#.to_owned(),
         },
@@ -483,16 +492,4 @@ pub(crate) fn respond(req: &TurnRequest, script: &Script) -> Result<TurnOutcome,
     Ok(reply(req, script, &text))
 }
 
-/// Extracts the hand-written file paths listed in a reviewer prompt's manifest section.
-pub(crate) fn manifest_review_files(prompt: &str) -> Vec<String> {
-    prompt
-        .split_once("### Hand-written files to review")
-        .into_iter()
-        .flat_map(|(_, r)| {
-            r.lines()
-                .skip(1)
-                .take_while(|l| !l.starts_with('#') && !l.trim().is_empty())
-        })
-        .filter_map(|l| Some(l.strip_prefix("- `")?.split_once('`')?.0.to_owned()))
-        .collect()
-}
+pub(crate) use crate::support::manifest_review_files;

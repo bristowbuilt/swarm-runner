@@ -14,9 +14,7 @@ use crate::prompts::{
     SpecReply, SpecVerdictReply, parse_reply,
 };
 
-/// Local alias while `prompts.rs` (outside this ticket's owned paths) retains its
-/// `#[cfg_attr(not(test), expect(dead_code))]` on `prompts::SUBMIT_SPEC_BRIEF`.
-pub(crate) const SUBMIT_SPEC_BRIEF: &str = "submit_spec_brief";
+pub(crate) use crate::prompts::SUBMIT_SPEC_BRIEF;
 
 pub(crate) const POST_MESSAGE: &str = "post_message";
 pub(crate) const READ_MESSAGES: &str = "read_messages";

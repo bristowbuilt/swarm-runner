@@ -19,7 +19,10 @@ use swarm_drivers::{DriverError, MockDriverExecutor};
 use crate::common::{
     Harness, Res, Script, WAIT, commit_all, manifest_review_files, respond, spec, write,
 };
-use crate::support::{batch_diff_files, io_err, ok_json, two_file_plan, write_files_builder};
+use crate::support::{
+    batch_diff_files, io_err, is_spec_brief_turn, ok_json, spec_brief_reply, two_file_plan,
+    write_files_builder,
+};
 
 const TWO_RS: &[(&str, &str)] = &[
     ("src/one.rs", "pub fn one() -> u8 { 1 }\n"),
@@ -33,14 +36,10 @@ async fn large_change_with_generated_files_first_delivers_all_code_and_records_c
     let handler = move |req: &TurnRequest| -> Result<TurnOutcome, DriverError> {
         let ws = Path::new(&req.workspace_path);
         match (req.role, req.lens) {
+            (RoleId::Coordinator, _) if is_spec_brief_turn(req) => Ok(spec_brief_reply()),
             (RoleId::Coordinator, _) => Ok(ok_json(
                 "sess-coord",
-                &serde_json::json!({
-                    "tickets": [{
-                        "id": "g1", "title": "Code + generated", "goal": "write files",
-                        "owned_paths": [".sqlx/**", "Cargo.lock", "gen/**", "custom_gen/**", "src/**"],
-                    }]
-                }),
+                &serde_json::json!({ "tickets": [{ "id": "g1", "title": "Code + generated", "goal": "write files", "owned_paths": [".sqlx/**", "Cargo.lock", "gen/**", "custom_gen/**", "src/**"], "covers_requirements": ["R1"], "must_haves": ["m1", "m2"], "acceptance_scenarios": ["s1", "s2", "s3"] }] }),
             )),
             (RoleId::Builder, _) => {
                 let big_sqlx = format!("{{\"query\":\"{}\"}}\n", "Q".repeat(230 * 1024));
@@ -177,15 +176,10 @@ async fn large_hand_written_diff_over_200kb_is_not_clipped_for_diff_review_or_ju
     let handler = move |req: &TurnRequest| -> Result<TurnOutcome, DriverError> {
         let ws = Path::new(&req.workspace_path);
         match (req.role, req.lens) {
+            (RoleId::Coordinator, _) if is_spec_brief_turn(req) => Ok(spec_brief_reply()),
             (RoleId::Coordinator, _) => Ok(ok_json(
                 "sess-coord",
-                &serde_json::json!({
-                    "tickets": [{
-                        "id": "big", "title": "Large change", "goal": "write >200KB",
-                        "owned_paths": ["src/**", "tests/big.sh"],
-                        "acceptance_scenarios": ["big-1"],
-                    }]
-                }),
+                &serde_json::json!({ "tickets": [{ "id": "big", "title": "Large change", "goal": "write >200KB", "owned_paths": ["src/**", "tests/big.sh"], "covers_requirements": ["R1"], "must_haves": ["m1", "m2"], "acceptance_scenarios": ["big-1", "big-2", "big-3"] }] }),
             )),
             (RoleId::Builder, _) => {
                 let f1 = format!(
@@ -266,6 +260,7 @@ async fn partial_judge_coverage_gets_followup_and_persistent_omission_escalates(
     let script = Script::default();
     let handler = move |req: &TurnRequest| -> Result<TurnOutcome, DriverError> {
         match (req.role, req.lens) {
+            (RoleId::Coordinator, _) if is_spec_brief_turn(req) => Ok(spec_brief_reply()),
             (RoleId::Coordinator, _) => Ok(two_file_plan("f1")),
             (RoleId::Builder, _) => write_files_builder(req, TWO_RS),
             (RoleId::Verifier, Some(VerifierLens::BlindJudge)) => {
@@ -333,6 +328,7 @@ async fn partial_judge_coverage_gets_followup_and_persistent_omission_escalates(
     let script_b = Script::default();
     let handler_b = move |req: &TurnRequest| -> Result<TurnOutcome, DriverError> {
         match (req.role, req.lens) {
+            (RoleId::Coordinator, _) if is_spec_brief_turn(req) => Ok(spec_brief_reply()),
             (RoleId::Coordinator, _) => Ok(two_file_plan("i1")),
             (RoleId::Builder, _) => write_files_builder(req, TWO_RS),
             (RoleId::Verifier, Some(VerifierLens::BlindJudge)) => {
@@ -396,14 +392,10 @@ async fn builder_cannot_hide_diffs_via_gitattributes_and_config_files_stay_hand_
     let script = Script::default();
     let handler = move |req: &TurnRequest| -> Result<TurnOutcome, DriverError> {
         match (req.role, req.lens) {
+            (RoleId::Coordinator, _) if is_spec_brief_turn(req) => Ok(spec_brief_reply()),
             (RoleId::Coordinator, _) => Ok(ok_json(
                 "sess-coord",
-                &serde_json::json!({
-                    "tickets": [{
-                        "id": "gattr", "title": "Attrs", "goal": "edit attrs",
-                        "owned_paths": [".gitattributes", "src/**"],
-                    }]
-                }),
+                &serde_json::json!({ "tickets": [{ "id": "gattr", "title": "Attrs", "goal": "edit attrs", "owned_paths": [".gitattributes", "src/**"], "covers_requirements": ["R1"], "must_haves": ["m1", "m2"], "acceptance_scenarios": ["s1", "s2", "s3"] }] }),
             )),
             (RoleId::Builder, _) => write_files_builder(
                 req,
