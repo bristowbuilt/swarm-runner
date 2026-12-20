@@ -15,7 +15,7 @@ export type RunState =
   | "paused"
   | "completed"
   | "cancelled";
-export type PauseReason = "budget_exceeded" | "gate_override_pending" | "council_escalated" | "owner_requested" | "agent_requested" | "environment_fault";
+export type PauseReason = "budget_exceeded" | "gate_override_pending" | "council_escalated" | "owner_requested" | "agent_requested" | "environment_fault" | "plan_review_pending";
 export type TicketState =
   | "waiting_deps"
   | "spec_authoring"
@@ -244,7 +244,7 @@ export interface CouncilRound {
   judge_coverage?: Record<string, ReviewCoverage>;
 }
 
-export type DecisionKind = "gate_override" | "budget_pause" | "council_escalation" | "environment_fault";
+export type DecisionKind = "gate_override" | "budget_pause" | "council_escalation" | "environment_fault" | "plan_review";
 export type DecisionStatus = "pending" | "approved" | "rejected";
 
 export interface DecisionCard {
@@ -269,6 +269,16 @@ export interface Usage {
   cache_read_tokens: number;
   cost_usd: number | null;
   duration_ms: number;
+}
+
+export interface SpecRequirement { id: string; summary: string; source: string; }
+export interface SpecInvariant { id: string; rule: string; source: string; }
+export interface SpecPattern { existing_path: string; pattern: string; }
+export interface RunSpecBrief {
+  requirements: SpecRequirement[];
+  invariants: SpecInvariant[];
+  existing_patterns: SpecPattern[];
+  non_goals: string[];
 }
 
 export interface RunSnapshot {
@@ -309,6 +319,7 @@ export interface RunSnapshot {
   initial_max_turns_per_worker?: number | null;
   peak_member_turns?: number;
   unreported_cost_turns?: number;
+  spec_brief?: RunSpecBrief | null;
 }
 
 export interface MemberRecord {

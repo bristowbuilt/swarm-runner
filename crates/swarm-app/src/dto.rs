@@ -369,3 +369,108 @@ pub struct StepFilter {
     #[serde(default)]
     pub step_id: Option<String>,
 }
+
+#[cfg(test)]
+mod tests {
+    use swarm_core::controls::DecisionChoice;
+    use swarm_core::gates::{DecisionCard, DecisionKind, DecisionStatus};
+    use swarm_core::ids::{CommitSha, DecisionCardId, RepoId, RunId, TreeOid};
+    use swarm_core::scheduler::{PauseReason, RunSnapshot, RunState};
+    use swarm_core::spec_brief::{RunSpecBrief, SpecInvariant, SpecPattern, SpecRequirement};
+    use swarm_core::types::{BudgetConfig, ModelFamily, Rigour};
+    use swarm_store::HubDecisionEntry;
+
+    use super::{DecisionsResponse, ResolveDecisionRequest};
+
+    type Res<T> = Result<T, Box<dyn std::error::Error>>;
+
+    #[test]
+    fn plan_review_and_spec_brief_wire_shapes_round_trip() -> Res<()> {
+        let run_id = RunId::parse("r-plan")?;
+        let mut snap = RunSnapshot::new(
+            RepoId::parse("repo-1")?,
+            run_id.clone(),
+            Rigour::Standard,
+            CommitSha::parse(&"a".repeat(40))?,
+            TreeOid::parse(&"b".repeat(40))?,
+            vec![ModelFamily::Claude, ModelFamily::Gemini],
+            Vec::new(),
+            BudgetConfig::default(),
+        )?;
+        snap.state = RunState::Paused;
+        snap.pause_reason = Some(PauseReason::PlanReviewPending);
+        snap.paused_from = Some(RunState::Planning);
+        snap.spec_brief = Some(RunSpecBrief {
+            requirements: vec![SpecRequirement {
+                id: "R1".to_owned(),
+                summary: "Render plan review card".to_owned(),
+                source: "goal".to_owned(),
+            }],
+            invariants: vec![SpecInvariant {
+                id: "I1".to_owned(),
+                rule: "Keep files <= 500 LOC".to_owned(),
+                source: ".swarm/rules/repo.md".to_owned(),
+            }],
+            existing_patterns: vec![SpecPattern {
+                existing_path: "ui/src/Decisions.tsx".to_owned(),
+                pattern: "DecisionCardView".to_owned(),
+            }],
+            non_goals: vec!["No redesign".to_owned()],
+        });
+
+        let snap_json = serde_json::to_value(&snap)?;
+        assert_eq!(snap_json["pause_reason"], "plan_review_pending");
+        assert_eq!(snap_json["spec_brief"]["requirements"][0]["id"], "R1");
+        assert_eq!(
+            snap_json["spec_brief"]["existing_patterns"][0]["existing_path"],
+            "ui/src/Decisions.tsx"
+        );
+        let decoded: RunSnapshot = serde_json::from_value(snap_json)?;
+        assert_eq!(decoded.pause_reason, Some(PauseReason::PlanReviewPending));
+        assert_eq!(decoded.spec_brief, snap.spec_brief);
+
+        let resp = DecisionsResponse {
+            decisions: vec![HubDecisionEntry {
+                card: DecisionCard {
+                    id: DecisionCardId::parse("dc-1")?,
+                    run_id,
+                    kind: DecisionKind::PlanReview,
+                    gate_id: Some("plan_review".to_owned()),
+                    code_tree_oid: None,
+                    title: "Plan review requires owner decision".to_owned(),
+                    body: "feedback".to_owned(),
+                    options: vec![
+                        DecisionChoice::OPTION_APPROVE_PROCEED.to_owned(),
+                        DecisionChoice::OPTION_REVISE_PLAN.to_owned(),
+                        DecisionChoice::OPTION_CANCEL.to_owned(),
+                    ],
+                    status: DecisionStatus::Pending,
+                    resolution_choice: None,
+                    resolution_note: None,
+                    reruns: Vec::new(),
+                },
+                created_at_utc: "2026-12-19T00:00:00Z".to_owned(),
+                resolved_at_utc: None,
+            }],
+        };
+        let resp_json = serde_json::to_value(&resp)?;
+        assert_eq!(resp_json["decisions"][0]["card"]["kind"], "plan_review");
+        assert_eq!(
+            serde_json::from_value::<DecisionsResponse>(resp_json)?,
+            resp
+        );
+
+        let revise = ResolveDecisionRequest {
+            approved: true,
+            choice: Some(DecisionChoice::OPTION_REVISE_PLAN.to_owned()),
+            note: Some("Split UI and CLI".to_owned()),
+            ..ResolveDecisionRequest::default()
+        };
+        let revise_json = serde_json::to_value(&revise)?;
+        assert_eq!(
+            serde_json::from_value::<ResolveDecisionRequest>(revise_json)?,
+            revise
+        );
+        Ok(())
+    }
+}

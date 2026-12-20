@@ -241,8 +241,10 @@ pub enum DecisionsCommand {
     Approve {
         run: String,
         card: String,
+        /// Resolution choice (e.g. `Approve & Proceed` or `Revise Plan` for `plan_review` cards).
         #[arg(long)]
         choice: Option<String>,
+        /// Optional resolution note (forwarded to `@coordinator` on `Revise Plan`).
         #[arg(long)]
         note: Option<String>,
         /// Budget pauses: the raised cost cap.
