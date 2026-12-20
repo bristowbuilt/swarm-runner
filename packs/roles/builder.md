@@ -39,4 +39,8 @@ checks pass.
   authorized by the ticket goal.
 
 ## Finish
-Call `submit_build`, or reply with only `{"summary": "<what changed and why, 1-3 lines>"}`.
+Format `submit_build`'s `summary` as a compact (`<= 500` chars) contract handoff naming what
+changed plus any added public endpoints, types, caches, and callbacks (omit filler; downstream
+tickets rely on this summary).
+Call `submit_build`, or reply with only
+`{"summary": "<compact <= 500 char contract handoff: changes, public endpoints, types, caches, callbacks>"}`.

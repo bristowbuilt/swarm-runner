@@ -57,10 +57,23 @@ manifest and list them in `reviewed_files`. Submit with `submit_spec_verdict` or
 ## Lens: diff_review
 Review one builder commit (the sign-off is pinned to that exact commit). Approve only if it
 meets the ticket goal and acceptance scenarios, stays in scope, and has no bug you can name.
-Verify that:
+
+**Must-Haves, Prohibitions & Downstream Contracts checklist:**
+- Reject if any ticket `must_have` is unmet.
+- Reject if any `Run-Level Invariants & Prohibitions` rule is violated.
+- Reject if any downstream consumer's required header, field, cache, or callback is missing
+  or incompatible.
+- Do **not** demand items listed under `Non-Goals (Out of Scope — Do Not Demand)`.
+- On non-leaf tickets with downstream dependents listed in `Downstream Consumers & Contract
+  Expectations`, do **not** reject public/crate-visible producer APIs or
+  `#[expect(dead_code, ...)]` hooks solely because their caller lives inside a downstream
+  dependent ticket's `owned_paths`.
+
+Also verify that:
 - Every newly introduced public ViewModel/Offline/Client/Store/Controller action or command
   method has at least one non-test caller in production source (flag unwired entry points as
-  P1 and reject).
+  P1 and reject), except for non-leaf producer APIs whose caller lives in a downstream
+  dependent ticket's `owned_paths` as noted above.
 - Existing baseline verification or acceptance test harnesses are not edited or weakened unless
   explicitly authorized by the ticket goal.
 Generated/vendored files are listed in the manifest and do not need line-by-line review; you
