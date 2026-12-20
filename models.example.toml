@@ -12,8 +12,6 @@
 # Multi-family independence:
 # - swarm-runner classifies each (provider, model) pair into a model family
 #   (e.g. Claude, OpenAI, Gemini, DeepSeek) to keep review independent of authoring.
-# - Use frontier reasoning models on `coordinator`, `plan_review`, `diff_review`,
-#   `blind_judge`, and `trace_audit`, and a fast high-throughput model on `builder`.
 # - Reviewing lenses (`plan_review`, `spec_review`, `diff_review`, `blind_judge`)
 #   avoid sharing a family with the work they review whenever another healthy
 #   family is configured.
@@ -27,56 +25,32 @@
 # - Pass `--models-json` to `swarm-runner run` to override `default`, `roles`,
 #   or `lenses` for a single run without editing config files:
 #   swarm-runner run --repo . --goal "..." --rigour standard \
-#     --models-json '{"roles":{"builder":{"driver":"claude_cli","provider":"anthropic","model":"sonnet"}},"lenses":{"plan_review":{"driver":"codex_cli","provider":"openai","model":"gpt-5.4"},"blind_judge":{"driver":"acp","provider":"antigravity","model":"gemini-4-neon-medium"}}}'
+#     --models-json '{"default":{"driver":"acp","provider":"antigravity","model":"gemini-4-neon-medium"},"roles":{"verifier":{"driver":"pi_rpc","provider":"deepseek","model":"deepseek/deepseek-flash"}},"lenses":{"blind_judge":{"driver":"acp","provider":"antigravity","model":"gemini-4-carbon-high"},"trace_audit":{"driver":"claude_cli","provider":"anthropic","model":"opus"}}}'
 # - Inside `--models-json`, `driver` is optional when it can be inferred from
 #   configured models or available host drivers.
 
-# Fallback for any role or verifier lens without an explicit override.
+# Default model for coordinator, spec_author, and builder (Gemini family).
 [models.default]
-driver = "claude_cli"
-provider = "anthropic"
-model = "sonnet"
-
-# Frontier reasoning model for DAG planning and rare exception handling (Claude family).
-[models.roles.coordinator]
-driver = "claude_cli"
-provider = "anthropic"
-model = "opus"
-
-# Fast, high-throughput model for parallel ticket implementation (Claude family).
-[models.roles.builder]
-driver = "claude_cli"
-provider = "anthropic"
-model = "sonnet"
-
-# Default read-only verifier fallback across lenses (Gemini family, blind-capable).
-[models.roles.verifier]
 driver = "acp"
 provider = "antigravity"
 model = "gemini-4-neon-medium"
 
-# Cross-family frontier reasoning plan gate (OpenAI family, distinct from coordinator's Claude).
-[models.lenses.plan_review]
-driver = "codex_cli"
-provider = "openai"
-model = "gpt-5.4"
+# Cross-family verifier default for plan_review, spec_review, and diff_review (DeepSeek family).
+[models.roles.verifier]
+driver = "pi_rpc"
+provider = "deepseek"
+model = "deepseek/deepseek-flash"
 
-# Cross-family frontier reasoning diff review (OpenAI family, distinct from builder's Claude).
-[models.lenses.diff_review]
-driver = "codex_cli"
-provider = "openai"
-model = "gpt-5.4"
-
-# Blind council judge (Gemini family via shell-free ACP, distinct from builder's Claude).
-# Do not set driver = "codex_cli" here; use claude_cli, acp, or pi_rpc for blind turns.
-# With both Claude and Gemini healthy, the council runs 2 distinct-family blind judges;
-# configure a third blind-capable family (for example via `pi_rpc`) to enable 3 judges.
+# Blind council judge (Gemini family via shell-free ACP).
+# Setting `blind_judge` to Carbon prioritizes `gemini-4-carbon-high` ahead of `gemini-4-neon-medium`
+# for the Gemini council slot; together with `trace_audit` (Claude `opus`) and `verifier`
+# (DeepSeek `deepseek/deepseek-flash`), the 3-family blind council runs opus, carbon, and flash.
 [models.lenses.blind_judge]
 driver = "acp"
 provider = "antigravity"
-model = "gemini-4-neon-medium"
+model = "gemini-4-carbon-high"
 
-# Stage-2 forensic trace audit of blocking council findings (Claude frontier reasoning).
+# Stage-2 forensic trace audit and Claude blind-council slot.
 [models.lenses.trace_audit]
 driver = "claude_cli"
 provider = "anthropic"
