@@ -197,3 +197,29 @@ fn build_sandboxed_command_with_env_strips_unreachable_sccache_in_enforced_mode(
     );
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn unix_socket_probe_accepts_live_listener_and_rejects_missing_or_regular_file() -> R {
+    use std::os::unix::net::UnixListener;
+    use swarm_sandbox::sccache::probe_sccache_endpoint;
+
+    let dir = tempfile::tempdir()?;
+    let sock_path = dir.path().join("sccache.sock");
+    let listener = UnixListener::bind(&sock_path)?;
+    assert!(probe_sccache_endpoint(&SccacheEndpoint::UnixSocket(
+        sock_path.clone()
+    )));
+    drop(listener);
+    let _ = std::fs::remove_file(&sock_path);
+    assert!(!probe_sccache_endpoint(&SccacheEndpoint::UnixSocket(
+        sock_path
+    )));
+
+    let regular = dir.path().join("not-a-socket");
+    std::fs::write(&regular, b"hello")?;
+    assert!(!probe_sccache_endpoint(&SccacheEndpoint::UnixSocket(
+        regular
+    )));
+    Ok(())
+}

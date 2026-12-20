@@ -25,7 +25,7 @@ export const RIGOURS: { id: Rigour; name: string; summary: string; gates: string
       "Diamond DAG audited by a fast cross-family plan gate",
       "Parallel builders write tests & code, verified by fast checks and merge train",
       "Full project & repo checks on the integrated HEAD",
-      "Multi-family blind council (up to 3 families) with trace audit & up to 3 fix rounds",
+      "Multi-family blind council (up to 3 families) with trace audit & up to 1 fix round",
     ],
   },
   {
@@ -33,7 +33,7 @@ export const RIGOURS: { id: Rigour; name: string; summary: string; gates: string
     name: "Formal",
     summary: "High-stakes changes with locked specs and formal proofs.",
     gates: [
-      "Everything in Standard (Plan Gate + Full Checks + Multi-Family Blind Council)",
+      "Everything in Standard (Plan Gate + Full Checks + Multi-Family Blind Council, up to 3 fix rounds)",
       "Failing PDD spec tests locked before building + per-ticket cross-family diff review",
       "Mandatory formal model check (TLA+/TLC)",
     ],

@@ -13,7 +13,7 @@ use swarm_sandbox::platform::{
 };
 
 use crate::error::CheckError;
-use crate::exec::{ScratchDir, command_status, describe, excerpt, run_process};
+use crate::exec::{ScratchDir, command_status, describe, kept_output, run_process};
 use crate::plugins::run_base_scripts;
 use crate::project_check::{BoxFuture, CheckContext, ProjectCheck};
 
@@ -142,7 +142,7 @@ impl FormalCheck {
                 .to_string();
             lines.push(format!("{name}: {}", describe(one, &res.exit)));
             if one != CheckStatus::Passed {
-                logs.push(format!("== {name} ==\n{}", res.output.trim()));
+                logs.push((one, format!("== {name} ==\n{}", res.output.trim())));
             }
             ms = ms.saturating_add(res.duration_ms);
             status = status.worst(one);
@@ -152,7 +152,7 @@ impl FormalCheck {
             kind,
             status,
             summary,
-            excerpt(&logs.join("\n")),
+            kept_output(&logs),
             ms,
             swarm_sandbox::env_var_names(&env),
         ))
@@ -213,5 +213,28 @@ impl ProjectCheck for FormalCheck {
 
     fn cache_by_code_tree(&self) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tlc_logs_place_env_failure_before_code_failure() -> Result<(), Box<dyn std::error::Error>> {
+        let out = kept_output(&[
+            (
+                CheckStatus::Failed,
+                "== a.tla ==\ninvariant violated".to_owned(),
+            ),
+            (
+                CheckStatus::EnvironmentFailure,
+                "== b.tla ==\ntimed out".to_owned(),
+            ),
+        ])
+        .ok_or("expected kept output")?;
+        assert!(out.starts_with("== b.tla =="));
+        assert!(out.ends_with("invariant violated"));
+        Ok(())
     }
 }

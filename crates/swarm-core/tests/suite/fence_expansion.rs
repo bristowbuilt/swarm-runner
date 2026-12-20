@@ -168,6 +168,10 @@ fn fence_expansion_rejects_invalid_paths_wildcards_swarm_and_gitattributes() -> 
         "sub/.gitattributes",
         ".GitAttributes",
         ".*",
+        "src/*.gitattributes",
+        "src/.gitattributes*",
+        "src/**",
+        "src/*",
     ];
     for bad in rejected {
         let res = expand(&mut snap, "t1", &[bad], "needed", &[], &[]);
@@ -177,6 +181,7 @@ fn fence_expansion_rejects_invalid_paths_wildcards_swarm_and_gitattributes() -> 
         );
     }
     assert_eq!(snap.tickets[0].owned_paths, vec!["src/t1.rs"]);
+    assert!(expand(&mut snap, "t1", &["src/*.rs"], "safe glob", &[], &[]).is_ok());
     Ok(())
 }
 
@@ -256,9 +261,13 @@ fn fence_expansion_rejects_duplicates_and_active_overlaps_but_allows_finished_ti
         },
     )?;
 
-    // Duplicate of existing owned path or within add_paths.
+    // Duplicate of existing owned path or within add_paths (including ASCII case-insensitive).
     assert!(matches!(
         expand(&mut snap, "t1", &["./src/t1.rs"], "dup", &[], &[]),
+        Err(CoreError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        expand(&mut snap, "t1", &["src/T1.rs"], "dup case", &[], &[]),
         Err(CoreError::InvalidConfig(_))
     ));
     assert!(matches!(
@@ -272,10 +281,25 @@ fn fence_expansion_rejects_duplicates_and_active_overlaps_but_allows_finished_ti
         ),
         Err(CoreError::InvalidConfig(_))
     ));
+    assert!(matches!(
+        expand(
+            &mut snap,
+            "t1",
+            &["src/Foo.rs", "src/foo.rs"],
+            "dup batch case",
+            &[],
+            &[]
+        ),
+        Err(CoreError::InvalidConfig(_))
+    ));
 
-    // Overlaps Building sibling (`t2`) and WaitingDeps integration seam (`seam`).
+    // Overlaps Building sibling (`t2`, incl. case-insensitive) and WaitingDeps seam (`seam`).
     assert!(matches!(
         expand(&mut snap, "t1", &["src/t2.rs"], "sibling", &[], &[]),
+        Err(CoreError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        expand(&mut snap, "t1", &["src/T2.rs"], "sibling case", &[], &[]),
         Err(CoreError::InvalidConfig(_))
     ));
     assert!(matches!(

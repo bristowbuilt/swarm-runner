@@ -253,17 +253,30 @@ pub(crate) fn combine_outcomes(
             .fold(CheckStatus::Passed, |acc, o| acc.worst(o.status))
     });
     let summaries: Vec<&str> = outcomes.iter().map(|o| o.summary.as_str()).collect();
-    let excerpts: Vec<&str> = outcomes
-        .iter()
-        .filter_map(|o| o.output_excerpt.as_deref())
-        .collect();
+    let any_failed = outcomes.iter().any(|o| o.status != CheckStatus::Passed);
+    let mut env_excerpts: Vec<&str> = Vec::new();
+    let mut other_excerpts: Vec<&str> = Vec::new();
+    for o in outcomes {
+        if any_failed && o.status == CheckStatus::Passed {
+            continue;
+        }
+        let Some(text) = o.output_excerpt.as_deref() else {
+            continue;
+        };
+        if any_failed && o.status == CheckStatus::EnvironmentFailure {
+            env_excerpts.push(text);
+        } else {
+            other_excerpts.push(text);
+        }
+    }
+    env_excerpts.extend(other_excerpts);
     CheckOutcome {
         kind,
         commit_sha: check.commit_sha.clone(),
         code_tree_oid: check.code_tree_oid.clone(),
         status,
         summary: summaries.join("; "),
-        output_excerpt: (!excerpts.is_empty()).then(|| excerpts.join("\n")),
+        output_excerpt: (!env_excerpts.is_empty()).then(|| env_excerpts.join("\n")),
         duration_ms: outcomes.iter().map(|o| o.duration_ms).sum(),
         env_keys: outcomes
             .first()
@@ -289,4 +302,58 @@ fn into_result(outcome: CheckOutcome) -> Result<FinalCheckOutcome, EngineError> 
         failure_signature: outcome.failure_signature,
         timestamp_utc: now_utc(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combine_outcomes_places_env_failure_before_code_failure_and_drops_passed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let sha = CommitSha::parse(&"a".repeat(40))?;
+        let tree = TreeOid::parse(&"b".repeat(40))?;
+        let ctx = CheckContext {
+            repo_path: PathBuf::from("."),
+            worktree_path: PathBuf::from("."),
+            base_sha: sha.clone(),
+            commit_sha: sha.clone(),
+            code_tree_oid: tree.clone(),
+            rigour: swarm_core::types::Rigour::Standard,
+            effective_config: swarm_core::config::EffectiveConfig::default(),
+            changed_files: Vec::new(),
+            opt_in_flags: std::collections::BTreeSet::new(),
+            sandbox: swarm_core::types::SandboxPolicy::off("."),
+            env: BTreeMap::new(),
+            timeout: std::time::Duration::ZERO,
+        };
+        let mk = |status, summary: &str, excerpt: &str| CheckOutcome {
+            kind: ProofKind::SpecTests,
+            commit_sha: sha.clone(),
+            code_tree_oid: tree.clone(),
+            status,
+            summary: summary.to_owned(),
+            output_excerpt: Some(excerpt.to_owned()),
+            duration_ms: 10,
+            env_keys: Vec::new(),
+            artifact_commit: None,
+            failure_signature: None,
+        };
+        let out = combine_outcomes(
+            &ctx,
+            ProofKind::SpecTests,
+            &[
+                mk(CheckStatus::Failed, "spec", "compile boom"),
+                mk(CheckStatus::Passed, "ok", "passed noise"),
+                mk(CheckStatus::EnvironmentFailure, "env", "timeout noise"),
+            ],
+            None,
+        );
+        assert_eq!(out.status, CheckStatus::Failed);
+        let text = out.output_excerpt.ok_or("missing output excerpt")?;
+        assert!(!text.contains("passed noise"));
+        assert!(text.starts_with("timeout noise"));
+        assert!(text.ends_with("compile boom"));
+        Ok(())
+    }
 }

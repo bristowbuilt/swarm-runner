@@ -4,7 +4,9 @@ use std::collections::BTreeSet;
 
 use crate::error::CoreError;
 use crate::ids::TicketId;
-use crate::paths::{is_protected_swarm_config, normalize_repo_path, paths_overlap};
+use crate::paths::{
+    is_protected_swarm_config, matches_owned_path, normalize_repo_path, paths_overlap,
+};
 use crate::scheduler::require_state;
 use crate::scheduler_control_rules::prune_moot_card_reruns;
 use crate::scheduler_messages::SchedulerAction;
@@ -37,13 +39,22 @@ fn is_root_wildcard(norm: &str) -> bool {
     matches!(norm.split('/').next(), Some("*" | "**"))
 }
 
+fn can_match_gitattributes(norm_lower: &str) -> bool {
+    if norm_lower.split('/').any(|seg| seg == ".gitattributes") {
+        return true;
+    }
+    norm_lower.contains('*')
+        && norm_lower
+            .rsplit('/')
+            .next()
+            .is_some_and(|last| matches_owned_path(".gitattributes", last))
+}
+
 fn is_protected_config_or_gitattributes(norm: &str, norm_lower: &str) -> bool {
     is_protected_swarm_config(norm)
         || paths_overlap(norm_lower, ".swarm/**")
         || paths_overlap(norm_lower, ".swarm.toml")
-        || norm_lower == ".gitattributes"
-        || norm_lower.ends_with("/.gitattributes")
-        || paths_overlap(norm_lower, ".gitattributes")
+        || can_match_gitattributes(norm_lower)
 }
 
 fn overlaps_any(norm: &str, norm_lower: &str, guarded: &[(String, String)]) -> Option<String> {
@@ -58,7 +69,7 @@ struct FenceGuards {
     frozen: Vec<(String, String)>,
     protected_checks: Vec<(String, String)>,
     locked_specs: Vec<(String, String)>,
-    other_active: Vec<(TicketId, Vec<String>)>,
+    other_active: Vec<(TicketId, Vec<(String, String)>)>,
 }
 
 fn validate_single_path(
@@ -95,13 +106,13 @@ fn validate_single_path(
             "fence expansion path '{norm}' overlaps locked spec test path '{hit}'"
         )));
     }
-    if guards.existing_owned.contains(&norm) || seen_new.contains(&norm) {
+    if guards.existing_owned.contains(&norm_lower) || seen_new.contains(&norm_lower) {
         return Err(reject(format!(
             "duplicate fence expansion path '{norm}' for ticket '{ticket_id}'"
         )));
     }
     for (other_id, other_paths) in &guards.other_active {
-        if let Some(other_pat) = other_paths.iter().find(|pat| paths_overlap(&norm, pat)) {
+        if let Some(other_pat) = overlaps_any(&norm, &norm_lower, other_paths) {
             return Err(reject(format!(
                 "fence expansion path '{norm}' overlaps active ticket '{other_id}' owned path '{other_pat}'"
             )));
@@ -146,6 +157,7 @@ pub(crate) fn handle_ticket_fence_expanded(
         existing_owned: current_owned
             .iter()
             .filter_map(|p| normalize_repo_path(p))
+            .map(|p| p.to_ascii_lowercase())
             .collect(),
         frozen: normalized_pairs(frozen_paths),
         protected_checks: normalized_pairs(protected_check_paths),
@@ -162,7 +174,7 @@ pub(crate) fn handle_ticket_fence_expanded(
                 &t.id != ticket_id
                     && !matches!(t.state, TicketState::Merged | TicketState::Cancelled)
             })
-            .map(|t| (t.id.clone(), t.owned_paths.clone()))
+            .map(|t| (t.id.clone(), normalized_pairs(&t.owned_paths)))
             .collect(),
     };
 
@@ -170,7 +182,7 @@ pub(crate) fn handle_ticket_fence_expanded(
     let mut normalized_new = Vec::with_capacity(add_paths.len());
     for raw in add_paths {
         let norm = validate_single_path(raw, ticket_id, &seen_new, &guards)?;
-        seen_new.insert(norm.clone());
+        seen_new.insert(norm.to_ascii_lowercase());
         normalized_new.push(norm);
     }
 

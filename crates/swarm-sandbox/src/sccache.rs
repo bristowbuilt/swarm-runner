@@ -103,7 +103,27 @@ pub fn probe_sccache_endpoint(endpoint: &SccacheEndpoint) -> bool {
             TcpStream::connect_timeout(&addr, PROBE_TIMEOUT).is_ok()
         }
         #[cfg(unix)]
-        SccacheEndpoint::UnixSocket(path) => std::os::unix::net::UnixStream::connect(path).is_ok(),
+        SccacheEndpoint::UnixSocket(path) => {
+            use std::os::unix::fs::FileTypeExt;
+            let is_socket =
+                std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket());
+            if !is_socket {
+                return false;
+            }
+            let path = path.clone();
+            let (tx, rx) = std::sync::mpsc::sync_channel(1);
+            if std::thread::Builder::new()
+                .name("sccache-uds-probe".to_owned())
+                .spawn(move || {
+                    let ok = std::os::unix::net::UnixStream::connect(&path).is_ok();
+                    let _ = tx.send(ok);
+                })
+                .is_err()
+            {
+                return false;
+            }
+            rx.recv_timeout(PROBE_TIMEOUT).unwrap_or(false)
+        }
     }
 }
 
