@@ -65,6 +65,9 @@ impl AppService {
         Ok(self.engine.register_repo(path, req.name.as_deref()).await?)
     }
 
+    /// Updates repository settings. Omitted fields are preserved, except when `github_enabled`
+    /// is false (explicitly or already), in which case `auto_land_pr` and `auto_babysit_pr` are
+    /// kept inactive (`false`) and are not silently re-enabled when GitHub is turned back on.
     pub async fn update_repo(
         &self,
         id: &RepoId,
@@ -78,8 +81,17 @@ impl AppService {
             None => repo.default_base_branch,
         };
         let github = req.github_enabled.unwrap_or(repo.github_enabled);
+        let (auto_land_pr, auto_babysit_pr) = if github {
+            (
+                req.auto_land_pr.unwrap_or(repo.auto_land_pr),
+                req.auto_babysit_pr.unwrap_or(repo.auto_babysit_pr),
+            )
+        } else {
+            (false, false)
+        };
         let hub = self.engine.hub();
-        hub.update_repo_settings(id, &branch, github).await?;
+        hub.update_repo(id, &branch, github, auto_land_pr, auto_babysit_pr)
+            .await?;
         self.repo(id).await
     }
 

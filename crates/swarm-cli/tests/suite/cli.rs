@@ -276,11 +276,17 @@ async fn check_runs_configured_repo_checks_and_honors_verify_sandbox_flag() -> R
     let home = tmp.path().join("hub");
     let repo = tmp.path().join("repo");
     std::fs::create_dir_all(&repo)?;
+    std::fs::write(
+        repo.join(".swarm.toml"),
+        "[checks]\nfast = [[\"git\", \"rev-parse\", \"{base_sha}\"]]\n",
+    )?;
     for args in [
         &["init", "-q", "-b", "main"][..],
         &["config", "user.name", "Owner"],
         &["config", "user.email", "owner@example.com"],
         &["config", "commit.gpgsign", "false"],
+        &["add", "-A"],
+        &["commit", "-q", "-m", "init"],
     ] {
         assert!(
             std::process::Command::new("git")
@@ -290,24 +296,6 @@ async fn check_runs_configured_repo_checks_and_honors_verify_sandbox_flag() -> R
                 .success()
         );
     }
-    std::fs::write(
-        repo.join(".swarm.toml"),
-        "[checks]\nfast = [[\"git\", \"rev-parse\", \"{base_sha}\"]]\n",
-    )?;
-    assert!(
-        std::process::Command::new("git")
-            .args(["add", "-A"])
-            .current_dir(&repo)
-            .status()?
-            .success()
-    );
-    assert!(
-        std::process::Command::new("git")
-            .args(["commit", "-q", "-m", "init"])
-            .current_dir(&repo)
-            .status()?
-            .success()
-    );
     let (h, r) = (home_arg(&home)?, home_arg(&repo)?);
     let res = json(&[
         "--hub-home",
@@ -373,7 +361,10 @@ async fn seed_stale_running_run(home: &Path) -> Res<()> {
     use swarm_core::types::{BudgetConfig, Rigour};
     use swarm_store::{HubRepoEntry, HubRunEntry, HubStore, RunStore};
     let (repo, run) = (RepoId::parse("repo-1")?, RunId::parse("run-1")?);
-    let sha = CommitSha::parse(&"a".repeat(40))?;
+    let (sha, tree) = (
+        CommitSha::parse(&"a".repeat(40))?,
+        TreeOid::parse(&"b".repeat(40))?,
+    );
     let at = "2026-01-01T00:00:00Z".to_owned();
     let hub = HubStore::open(home.join("hub.db")).await?;
     hub.register_repo(&HubRepoEntry {
@@ -382,6 +373,8 @@ async fn seed_stale_running_run(home: &Path) -> Res<()> {
         path: home.join("repo").to_string_lossy().into_owned(),
         default_base_branch: "main".to_owned(),
         github_enabled: false,
+        auto_land_pr: false,
+        auto_babysit_pr: false,
         created_at_utc: at.clone(),
     })
     .await?;
@@ -409,7 +402,6 @@ async fn seed_stale_running_run(home: &Path) -> Res<()> {
     .await?;
     let dir = home.join("runs").join("run-1");
     std::fs::create_dir_all(&dir)?;
-    let tree = TreeOid::parse(&"b".repeat(40))?;
     let mut snap = RunSnapshot::new(
         repo,
         run,

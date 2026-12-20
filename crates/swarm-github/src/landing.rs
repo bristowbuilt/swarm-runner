@@ -1,6 +1,7 @@
 //! Lands a completed run as a GitHub pull request: push `swarm/<run-id>` and open or refresh
 //! the PR. Opening a PR does not stamp the run applied: that happens on a local apply or merge.
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -103,6 +104,18 @@ impl RunPrSummary {
     }
 }
 
+const MAX_PR_GOAL_CHARS: usize = 1_500;
+const GOAL_TRUNCATION_MARKER: &str = "\n\n… [truncated]";
+
+fn truncate_goal(trimmed: &str) -> Cow<'_, str> {
+    match trimmed.char_indices().nth(MAX_PR_GOAL_CHARS) {
+        Some((byte_idx, _)) => {
+            Cow::Owned(format!("{}{GOAL_TRUNCATION_MARKER}", &trimmed[..byte_idx]))
+        }
+        None => Cow::Borrowed(trimmed),
+    }
+}
+
 /// The PR description: a short Markdown report of the run.
 pub fn render_pr_body(summary: &RunPrSummary) -> String {
     let mut out = String::from("## swarm-runner run\n\n");
@@ -129,7 +142,7 @@ pub fn render_pr_body(summary: &RunPrSummary) -> String {
              were not reviewed by every judge.\n\n",
         );
     }
-    let goal = summary.goal.trim();
+    let goal = truncate_goal(summary.goal.trim());
     let _ = writeln!(out, "**Goal:** {goal}\n");
     let cost = summary
         .cost_usd

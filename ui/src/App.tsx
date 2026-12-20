@@ -172,6 +172,15 @@ function RepoList(props: {
   reload: () => void;
 }) {
   const [busy, error, run] = useAction();
+  const patchRepo = (
+    id: string,
+    body: {
+      github_enabled?: boolean;
+      auto_land_pr?: boolean;
+      auto_babysit_pr?: boolean;
+      default_base_branch?: string;
+    },
+  ) => run(() => api.patchRepo(id, body)).then((ok) => ok && props.reload());
   return (
     <div className="repos">
       <ErrorLine error={error} />
@@ -187,7 +196,14 @@ function RepoList(props: {
                 type="checkbox"
                 checked={r.github_enabled}
                 disabled={busy}
-                onChange={(e) => run(() => api.patchRepo(r.id, { github_enabled: e.target.checked })).then(props.reload)}
+                onChange={(e) =>
+                  patchRepo(
+                    r.id,
+                    e.target.checked
+                      ? { github_enabled: true }
+                      : { github_enabled: false, auto_land_pr: false, auto_babysit_pr: false },
+                  )
+                }
               />
               GitHub PRs
             </label>
@@ -209,6 +225,40 @@ function RepoList(props: {
               Remove
             </button>
           </div>
+          {r.github_enabled && (
+            <div className="repo-actions">
+              <label title="Automatically open a GitHub pull request when a run completes">
+                <input
+                  type="checkbox"
+                  checked={r.auto_land_pr}
+                  disabled={busy}
+                  onChange={(e) =>
+                    patchRepo(
+                      r.id,
+                      e.target.checked
+                        ? { auto_land_pr: true, auto_babysit_pr: false }
+                        : { auto_land_pr: false, auto_babysit_pr: false },
+                    )
+                  }
+                />
+                Auto-land
+              </label>
+              <label title="Automatically start a PR babysitter after auto-landing">
+                <input
+                  type="checkbox"
+                  checked={r.auto_land_pr && r.auto_babysit_pr}
+                  disabled={busy || !r.auto_land_pr}
+                  onChange={(e) =>
+                    patchRepo(r.id, {
+                      auto_land_pr: r.auto_land_pr,
+                      auto_babysit_pr: e.target.checked,
+                    })
+                  }
+                />
+                Auto-babysit
+              </label>
+            </div>
+          )}
         </div>
       ))}
     </div>

@@ -17,6 +17,42 @@ fn run_id(v: &Value) -> Res<String> {
     Ok(v["run_id"].as_str().ok_or("no run_id")?.to_owned())
 }
 
+async fn check_repo_toggles(h: &Hub, uri: &str, updated: &Value) -> Res<()> {
+    let flags = |v: &Value| json!([v["github_enabled"], v["auto_land_pr"], v["auto_babysit_pr"]]);
+    assert_eq!(flags(updated), json!([true, false, false]));
+    let agent = [("x-swarm-actor", "agent")];
+    let body = Some(json!({ "auto_land_pr": true }));
+    let (status, err) = h.call_with(Method::PATCH, uri, body, &agent).await?;
+    assert_eq!(
+        (status, err["code"].clone()),
+        (StatusCode::CONFLICT, json!("conflict"))
+    );
+    for (body, want) in [
+        (json!({ "auto_land_pr": true }), json!([true, true, false])),
+        (
+            json!({ "auto_babysit_pr": true }),
+            json!([true, true, true]),
+        ),
+        (json!({ "auto_land_pr": false }), json!([true, false, true])),
+        (
+            json!({ "github_enabled": false, "auto_land_pr": true, "auto_babysit_pr": true }),
+            json!([false, false, false]),
+        ),
+        (
+            json!({ "auto_land_pr": true }),
+            json!([false, false, false]),
+        ),
+        (
+            json!({ "github_enabled": true }),
+            json!([true, false, false]),
+        ),
+    ] {
+        let (_, u) = h.call(Method::PATCH, uri, Some(body)).await?;
+        assert_eq!(flags(&u), want);
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn repos_crud_live_run_controls_and_delete_conflict() -> Res<()> {
     let h = Hub::new().await?;
@@ -33,6 +69,7 @@ async fn repos_crud_live_run_controls_and_delete_conflict() -> Res<()> {
     let (status, updated) = h.call(Method::PATCH, &uri, Some(patch)).await?;
     assert_eq!(status, StatusCode::OK, "{updated}");
     assert_eq!(updated["github_enabled"], true);
+    check_repo_toggles(&h, &uri, &updated).await?;
     let bad = json!({ "default_base_branch": "-delete" });
     let (status, err) = h.call(Method::PATCH, &uri, Some(bad)).await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);

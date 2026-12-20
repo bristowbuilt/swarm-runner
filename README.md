@@ -195,6 +195,7 @@ The UI also asks for the token if the cookie is missing.
 | --- | --- |
 | `run --repo <path\|id> --goal <text>` | Launches a run. Options: `--title`, `--rigour tweak\|fast\|standard\|formal`, `--max-cost-usd`, `--models-json <JSON>` (`default`, `roles`, `lenses`), `--benchmark`, `--visual`, `--verify-sandbox enforced\|off`, `--allow-override-reason <reason>`, `--wait`. A new repo path is registered on first use. |
 | `status [--run <id>] [--repo <id>]` | Lists runs, or shows one run's snapshot. |
+| `wait <run>` | Waits for an existing run to settle (paused or finished) and prints `{ run_id, state, max_cost_usd }`. |
 | `pause <run>` / `resume <run>` / `cancel <run>` | Controls a run. |
 | `apply <run>` | Applies a completed run onto its base branch. |
 | `steer <run> [--channel all] <message>` | Posts an owner message to the run's board. |
@@ -206,7 +207,7 @@ The UI also asks for the token if the cookie is missing.
 | `hub [--port 7742]` | Serves the Hub on `127.0.0.1` and prints the `/auth?token=` sign-in link. Set `SWARM_UI_DIST_DIR` to serve a built `ui/dist` instead of the embedded UI. |
 | `hub-mcp` | Serves the Hub as MCP tools on stdio, for an agent to drive. |
 | `mcp-bridge` | Internal. The stdio MCP bridge that agent CLIs launch during a run. |
-| `pr-land <run> [--draft]` | Pushes a completed run and opens its PR. |
+| `pr-land <run> [--draft]` | Pushes a completed run and opens its PR (run goal body bounded to 1,500 chars). When GitHub PRs are enabled for a repo, automatic landing (`auto_land_pr`) and automatic babysitting (`auto_babysit_pr`) are independent opt-in per-repo toggles (both default `false`). |
 | `pr-babysit list\|start\|step\|stop\|restart` | Watches a PR's CI and review threads and pushes bounded fix rounds. Never merges. |
 | `gc [--prune] [--repo <id>] [--older-than-days N]` | Removes workspaces of finished runs. Without `--prune` it only lists what it would remove. |
 | `doctor [--repo <path\|id>] [--baseline]` | Checks git, the agent CLIs, the sandbox, the declared `PATH`, the repo's jigs, and (with `--baseline`) runs the repo's baseline full check on committed `HEAD` in a clean detached worktree under the declared environment. |

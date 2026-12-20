@@ -459,7 +459,10 @@ def _verify_s1(tmp: Path) -> Dict[str, Any]:
 def _seed_smoke_databases(hub_home: Path, run_id: str, base_sha: str, run_root: Path, meta_cost: float, turn_costs: Tuple[float, ...]) -> None:
     total_turn_cost = round(sum(turn_costs), 6)
     with closing(_create_v2_db(hub_home / "hub.db", "HUB")) as conn:
-        conn.execute("INSERT INTO repos VALUES ('repo1', 's1', '/tmp/s1', 'main', 0, 'now')")
+        conn.execute(
+            "INSERT INTO repos (id, name, path, default_base_branch, github_enabled, created_at) "
+            "VALUES ('repo1', 's1', '/tmp/s1', 'main', 0, 'now')"
+        )
         conn.execute(
             "INSERT INTO runs (id, repo_id, title, goal, rigour, state, base_branch, base_sha, run_branch, "
             "run_root_path, max_turns_per_worker, total_input_tokens, total_output_tokens, total_cost_usd, "

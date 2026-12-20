@@ -52,6 +52,10 @@ pub struct UpdateRepoRequest {
     pub github_enabled: Option<bool>,
     #[serde(default)]
     pub default_base_branch: Option<String>,
+    #[serde(default)]
+    pub auto_land_pr: Option<bool>,
+    #[serde(default)]
+    pub auto_babysit_pr: Option<bool>,
 }
 
 /// `GET /api/runs`.
@@ -184,6 +188,9 @@ pub struct StartBabysitterRequest {
 
 /// Fix rounds a babysitter may spend unless told otherwise.
 pub const DEFAULT_MAX_FIX_ROUNDS: u32 = 3;
+
+/// Fix rounds granted when auto-starting a PR babysitter after auto-landing.
+pub const DEFAULT_AUTO_BABYSIT_FIX_ROUNDS: u32 = DEFAULT_MAX_FIX_ROUNDS;
 
 const fn default_fix_rounds() -> u32 {
     DEFAULT_MAX_FIX_ROUNDS
