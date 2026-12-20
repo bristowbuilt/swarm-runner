@@ -1,0 +1,7 @@
+[package]
+name = "command_dispatch"
+version = "0.1.0"
+edition = "2021"
+description = "Backend command submission, downstream client acknowledgement, and health check utilities."
+
+[dependencies]
