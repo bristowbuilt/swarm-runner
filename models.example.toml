@@ -1,0 +1,83 @@
+# Example swarm-runner v2 model-routing profile for ~/.swarm-runner/config.toml.
+#
+# Copy the [models.*] tables below into ~/.swarm-runner/config.toml and adjust
+# model names for the agent CLIs installed on your host (`swarm-runner doctor`).
+#
+# Valid `driver` values: "claude_cli", "codex_cli", "pi_rpc", "acp".
+# Only `driver`, `provider`, and `model` are shown here. Owner-only settings
+# such as `models.*.command` and `models.auto_failover` may ONLY be configured
+# in ~/.swarm-runner/config.toml; repo `.swarm.toml` is untrusted and is
+# rejected if it sets either one.
+#
+# Multi-family independence:
+# - swarm-runner classifies each (provider, model) pair into a model family
+#   (e.g. Claude, OpenAI, Gemini, DeepSeek) to keep review independent of authoring.
+# - Use frontier reasoning models on `coordinator`, `plan_review`, `diff_review`,
+#   `blind_judge`, and `trace_audit`, and a fast high-throughput model on `builder`.
+# - Reviewing lenses (`plan_review`, `spec_review`, `diff_review`, `blind_judge`)
+#   avoid sharing a family with the work they review whenever another healthy
+#   family is configured.
+# - `codex_cli` has no shell-free tool mode, so it cannot serve `blind_judge`
+#   turns and does not count toward blind-council healthy families. Use
+#   `claude_cli`, `acp`, or `pi_rpc` (which accepts "provider/model" in `model`)
+#   for blind turns; having three blind-capable families healthy unlocks all
+#   three blind-judge council slots.
+#
+# Per-run overrides via `--models-json`:
+# - Pass `--models-json` to `swarm-runner run` to override `default`, `roles`,
+#   or `lenses` for a single run without editing config files:
+#   swarm-runner run --repo . --goal "..." --rigour standard \
+#     --models-json '{"roles":{"builder":{"driver":"claude_cli","provider":"anthropic","model":"sonnet"}},"lenses":{"plan_review":{"driver":"codex_cli","provider":"openai","model":"gpt-5.4"},"blind_judge":{"driver":"acp","provider":"antigravity","model":"gemini-4-neon-medium"}}}'
+# - Inside `--models-json`, `driver` is optional when it can be inferred from
+#   configured models or available host drivers.
+
+# Fallback for any role or verifier lens without an explicit override.
+[models.default]
+driver = "claude_cli"
+provider = "anthropic"
+model = "sonnet"
+
+# Frontier reasoning model for DAG planning and rare exception handling (Claude family).
+[models.roles.coordinator]
+driver = "claude_cli"
+provider = "anthropic"
+model = "opus"
+
+# Fast, high-throughput model for parallel ticket implementation (Claude family).
+[models.roles.builder]
+driver = "claude_cli"
+provider = "anthropic"
+model = "sonnet"
+
+# Default read-only verifier fallback across lenses (Gemini family, blind-capable).
+[models.roles.verifier]
+driver = "acp"
+provider = "antigravity"
+model = "gemini-4-neon-medium"
+
+# Cross-family frontier reasoning plan gate (OpenAI family, distinct from coordinator's Claude).
+[models.lenses.plan_review]
+driver = "codex_cli"
+provider = "openai"
+model = "gpt-5.4"
+
+# Cross-family frontier reasoning diff review (OpenAI family, distinct from builder's Claude).
+[models.lenses.diff_review]
+driver = "codex_cli"
+provider = "openai"
+model = "gpt-5.4"
+
+# Blind council judge (Gemini family via shell-free ACP, distinct from builder's Claude).
+# Do not set driver = "codex_cli" here; use claude_cli, acp, or pi_rpc for blind turns.
+# With both Claude and Gemini healthy, the council runs 2 distinct-family blind judges;
+# configure a third blind-capable family (for example via `pi_rpc`) to enable 3 judges.
+[models.lenses.blind_judge]
+driver = "acp"
+provider = "antigravity"
+model = "gemini-4-neon-medium"
+
+# Stage-2 forensic trace audit of blocking council findings (Claude frontier reasoning).
+[models.lenses.trace_audit]
+driver = "claude_cli"
+provider = "anthropic"
+model = "opus"
