@@ -9,7 +9,8 @@ use crate::scheduler_pause::check_environment_fault;
 use crate::scheduler_types::{CoordinatorException, RunSnapshot};
 use crate::spec::{RedTestEvidence, SpecRecord, SpecState, SpecVerdict};
 use crate::ticket::{
-    MAX_REVISION_ROUNDS, Ticket, TicketState, ready_ticket_ids, ticket_requires_diff_review,
+    MAX_REVISION_ROUNDS, Ticket, TicketState, normalize_handoff_summary, ready_ticket_ids,
+    ticket_requires_diff_review,
 };
 use crate::types::{RoleId, VerifierLens};
 
@@ -201,6 +202,7 @@ pub(crate) fn handle_builder_committed(
     ticket_id: &TicketId,
     builder: MemberName,
     commit_sha: CommitSha,
+    handoff_summary: Option<String>,
 ) -> Result<Vec<SchedulerAction>, CoreError> {
     expect_ticket(
         snapshot,
@@ -214,6 +216,7 @@ pub(crate) fn handle_builder_committed(
     snapshot.ticket_builders.insert(ticket_id.clone(), builder);
     let ticket = find_ticket_mut(&mut snapshot.tickets, ticket_id)?;
     ticket.head_sha = Some(commit_sha.clone());
+    ticket.handoff_summary = normalize_handoff_summary(handoff_summary);
     Ok(vec![SchedulerAction::RunFastCheck {
         ticket_id: ticket_id.clone(),
         commit_sha,

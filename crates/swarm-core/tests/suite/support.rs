@@ -206,6 +206,7 @@ pub(crate) fn commit(
             ticket_id: tid(ticket_id)?,
             builder: member(BUILDER)?,
             commit_sha: sha(seed)?,
+            handoff_summary: None,
         },
     )
 }
