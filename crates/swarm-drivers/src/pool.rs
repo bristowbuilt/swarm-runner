@@ -223,19 +223,7 @@ impl<P: WireProtocol> StdioRpcPool<P> {
             TurnAccumulator::resuming(session.as_deref().or(req.session_id.as_deref()))
                 .into_outcome(status)
         };
-        let parked = self.idle.lock().await.remove(&key);
-        let reusable = match parked {
-            Some(mut w) => {
-                if w.alive() {
-                    Some(w)
-                } else {
-                    w.close().await;
-                    None
-                }
-            }
-            None => None,
-        };
-        let mut worker = if let Some(w) = reusable {
+        let mut worker = if let Some(w) = self.take_reusable(req, &key).await {
             w
         } else {
             // The handshake runs under the turn's deadline, cancellation and watchdog; an
@@ -279,7 +267,11 @@ impl<P: WireProtocol> StdioRpcPool<P> {
         };
         match result {
             Ok(Ok(outcome)) => {
-                self.park_or_close(key, worker).await;
+                if req.blinded {
+                    worker.close().await;
+                } else {
+                    self.park_or_close(key, worker).await;
+                }
                 Ok(outcome)
             }
             // A turn that could not start (bad MCP config, sandbox) stays an error, like a failed
@@ -308,13 +300,27 @@ impl<P: WireProtocol> StdioRpcPool<P> {
                 if let Some(session) = P::session_id(&worker.session) {
                     acc.session_id = Some(session);
                 }
-                if settled {
+                if settled && !req.blinded {
                     self.park_or_close(key, worker).await;
                 } else {
                     worker.close().await;
                 }
                 Ok(acc.into_outcome(status))
             }
+        }
+    }
+
+    /// Checks out a living warm worker for `key` on non-blind turns, closing any dead entry.
+    async fn take_reusable(&self, req: &TurnRequest, key: &PoolKey) -> Option<Worker<P::Session>> {
+        if req.blinded {
+            return None;
+        }
+        let mut worker = self.idle.lock().await.remove(key)?;
+        if worker.alive() {
+            Some(worker)
+        } else {
+            worker.close().await;
+            None
         }
     }
 
@@ -383,6 +389,12 @@ impl<P: WireProtocol> StdioRpcPool<P> {
     /// Closes the idle worker for `key`, if any.
     pub async fn release(&self, key: &PoolKey) {
         self.close_matching(|k| k != key).await;
+    }
+
+    /// Closes every idle worker of `(run_id, member)`.
+    pub async fn release_member(&self, run_id: &RunId, member: &MemberName) {
+        self.close_matching(|k| &k.run_id != run_id || &k.member != member)
+            .await;
     }
 
     /// Closes every idle worker of `run_id`.

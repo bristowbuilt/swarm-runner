@@ -3,7 +3,6 @@
 use serde_json::{Value, json};
 use swarm_core::ports::{TurnOutcome, TurnRequest, TurnStatus};
 
-use crate::claude_cli::is_shell_denied;
 use crate::mcp::McpServer;
 use crate::stream::TurnAccumulator;
 
@@ -107,20 +106,40 @@ pub fn finish_prompt(mut acc: TurnAccumulator, response: &Value, stderr: &str) -
     }
 }
 
-/// Whether a turn may run a tool the agent asks permission for. Reads, searches and MCP tools
-/// always pass; a blind member gets nothing else; a read-only turn keeps its shell but
-/// no edits (the OS sandbox still blocks writes).
+/// Whether a lowercased, trimmed tool title refers to a swarm / blind-findings MCP tool.
+fn is_blind_mcp_tool(title: &str) -> bool {
+    if let Some(rest) = title.strip_prefix("mcp tool ") {
+        let rest = rest.trim_start();
+        return rest.starts_with("swarm/")
+            || rest.starts_with("swarm:")
+            || rest.starts_with("swarm__")
+            || rest == "submit_blind_findings"
+            || rest.starts_with("submit_blind_findings ");
+    }
+    if let Some(rest) = title.strip_prefix("mcp__") {
+        return rest.starts_with("swarm__") || rest == "submit_blind_findings";
+    }
+    title.starts_with("mcp_swarm_")
+        || title == "submit_blind_findings"
+        || title == "swarm/submit_blind_findings"
+}
+
+/// Whether a turn may run a tool the agent asks permission for. Blind turns may only run
+/// `read`, `search`, `think`, and `swarm`/`submit_blind_findings` MCP tools (never `fetch`,
+/// shell, edits, or unrelated MCP tools). Non-blind turns keep `read`, `search`, `think`,
+/// `fetch`, and all MCP tools; a read-only turn keeps its shell but no edits (the OS sandbox
+/// still blocks writes).
 pub fn tool_allowed(req: &TurnRequest, kind: Option<&str>, title: Option<&str>) -> bool {
     let kind = kind.unwrap_or("").trim().to_ascii_lowercase();
     let title = title.unwrap_or("").trim().to_ascii_lowercase();
+    if req.blinded {
+        return matches!(kind.as_str(), "read" | "search" | "think") || is_blind_mcp_tool(&title);
+    }
     if matches!(kind.as_str(), "read" | "search" | "think" | "fetch")
         || title.starts_with("mcp tool ")
         || title.starts_with("mcp__")
     {
         return true;
-    }
-    if is_shell_denied(req) {
-        return false;
     }
     !(req.sandbox.read_only && matches!(kind.as_str(), "edit" | "delete" | "move"))
 }

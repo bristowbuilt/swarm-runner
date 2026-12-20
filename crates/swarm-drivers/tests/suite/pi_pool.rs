@@ -211,3 +211,112 @@ async fn a_pi_worker_dying_with_a_quota_message_is_quota_exhausted() -> R {
     assert_eq!(exec.pi_pool().warm_count().await, 0, "dead worker evicted");
     Ok(())
 }
+
+#[tokio::test]
+async fn pi_blind_turns_never_park_workers_and_release_member_evicts_selectively() -> R {
+    let scene = Scene::new()?;
+    let fake = scene.script("pi", FAKE_PI)?;
+    let exec = LiveDriverExecutor::default();
+
+    let mut blind = scene.request(DriverKind::PiRpc, &fake, "blind-1")?;
+    blind.blinded = true;
+    let b1 = exec.execute_turn(&blind, TURN, idle()).await?;
+    assert_eq!(b1.status, TurnStatus::Completed, "{b1:?}");
+    assert_eq!(
+        exec.pi_pool().warm_count().await,
+        0,
+        "blind pi worker must not park"
+    );
+    let blind_pid1 = pid(&b1.final_text).ok_or("no pid")?.to_owned();
+    let b2 = exec.execute_turn(&blind, TURN, idle()).await?;
+    assert_eq!(b2.status, TurnStatus::Completed, "{b2:?}");
+    assert_ne!(
+        pid(&b2.final_text),
+        Some(blind_pid1.as_str()),
+        "second blind pi turn must spawn a fresh worker"
+    );
+    assert_eq!(exec.pi_pool().warm_count().await, 0);
+
+    // Non-blind workers stay warm until selectively evicted via release_member.
+    let alpha_req = scene.request(DriverKind::PiRpc, &fake, "a1")?;
+    let mut beta_req = scene.request(DriverKind::PiRpc, &fake, "b1")?;
+    beta_req.member = swarm_core::ids::MemberName::parse("builder-2")?;
+    let alpha_first = exec.execute_turn(&alpha_req, TURN, idle()).await?;
+    let beta_first = exec.execute_turn(&beta_req, TURN, idle()).await?;
+    let alpha_pid = pid(&alpha_first.final_text).ok_or("no pid")?.to_owned();
+    let beta_pid = pid(&beta_first.final_text).ok_or("no pid")?.to_owned();
+    assert_eq!(exec.pi_pool().warm_count().await, 2);
+
+    exec.release_member(&alpha_req.run_id, &alpha_req.member)
+        .await;
+    assert_eq!(exec.pi_pool().warm_count().await, 1);
+
+    let mut beta_again = beta_req.clone();
+    beta_again.session_id.clone_from(&beta_first.session_id);
+    let beta_second = exec.execute_turn(&beta_again, TURN, idle()).await?;
+    assert_eq!(pid(&beta_second.final_text), Some(beta_pid.as_str()));
+
+    let alpha_second = exec.execute_turn(&alpha_req, TURN, idle()).await?;
+    assert_ne!(pid(&alpha_second.final_text), Some(alpha_pid.as_str()));
+    exec.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pi_align_session_failure_aborts_unrequested_and_blind_turns() -> R {
+    let scene = Scene::new()?;
+    let fake = scene.script(
+        "pi-align-fail",
+        r#"
+sid="pi-sess-$$"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '{"type":"response","id":"%s","command":"get_state","success":true,"data":{"sessionId":"%s"}}\n' "$id" "$sid" ;;
+    *'"type":"new_session"'*|*'"type":"switch_session"'*)
+      printf '{"type":"response","id":"%s","success":false,"error":"cannot switch"}\n' "$id" ;;
+    *'"type":"prompt"'*)
+      printf '{"type":"response","id":"%s","command":"prompt","success":true}\n' "$id"
+      printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"ran"}],"usage":{"input":1,"output":1}}}\n'
+      printf '{"type":"agent_end","messages":[]}\n' ;;
+  esac
+done
+"#,
+    )?;
+    let exec = LiveDriverExecutor::default();
+
+    // Turn 1 warms the worker.
+    let req = scene.request(DriverKind::PiRpc, &fake, "first")?;
+    let first = exec.execute_turn(&req, TURN, idle()).await?;
+    assert_eq!(first.status, TurnStatus::Completed, "{first:?}");
+    assert_eq!(exec.pi_pool().warm_count().await, 1);
+
+    // Turn 2 has session_id = None (unrequested session) on a used worker -> `new_session`
+    // fails -> must return Failed and evict the worker instead of continuing in prior session.
+    let second = exec.execute_turn(&req, TURN, idle()).await?;
+    assert!(
+        matches!(second.status, TurnStatus::Failed(ref msg) if msg.contains("align session")),
+        "expected align_session failure, got {second:?}"
+    );
+    assert_eq!(exec.pi_pool().warm_count().await, 0);
+
+    // Blinded turn with a mismatched session_id -> `switch_session` fails -> must also fail.
+    let mut blind_switch = scene.request(DriverKind::PiRpc, &fake, "blind-switch")?;
+    blind_switch.blinded = true;
+    blind_switch.session_id = Some("other-session".to_owned());
+    let third = exec.execute_turn(&blind_switch, TURN, idle()).await?;
+    assert!(
+        matches!(third.status, TurnStatus::Failed(ref msg) if msg.contains("align session")),
+        "expected blind align_session failure, got {third:?}"
+    );
+    assert_eq!(exec.pi_pool().warm_count().await, 0);
+
+    // Non-blind turn with an explicit session_id still warns and continues.
+    let mut non_blind_switch = scene.request(DriverKind::PiRpc, &fake, "open-switch")?;
+    non_blind_switch.session_id = Some("other-session".to_owned());
+    let fourth = exec.execute_turn(&non_blind_switch, TURN, idle()).await?;
+    assert_eq!(fourth.status, TurnStatus::Completed, "{fourth:?}");
+    exec.shutdown().await;
+    Ok(())
+}

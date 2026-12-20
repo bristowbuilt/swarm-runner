@@ -235,6 +235,18 @@ impl DriverExecutor for LiveDriverExecutor {
         })
     }
 
+    /// Closes the warm Pi/ACP workers of one member within a run.
+    fn release_member<'a>(
+        &'a self,
+        run_id: &'a RunId,
+        member: &'a MemberName,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.pi.release_member(run_id, member).await;
+            self.acp.release_member(run_id, member).await;
+        })
+    }
+
     /// Closes every warm worker.
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async move {
