@@ -6,17 +6,16 @@ use std::time::Duration;
 use serde::Serialize;
 use serde_json::{Value, json};
 use swarm_app::{
-    AppError, GcRequest, HubMcpTarget, LaunchRunRequest, PrLandRequest, ReassignModelRequest,
-    RegisterRepoRequest, ResolveDecisionRequest, StartBabysitterRequest, SteerRequest,
+    AppError, GcRequest, HubMcpTarget, PrLandRequest, ReassignModelRequest, RegisterRepoRequest,
+    ResolveDecisionRequest, StartBabysitterRequest, SteerRequest,
 };
-use swarm_core::config::RunModelsConfig;
 use swarm_core::controls::{Actor, ModelReassignmentInput, ModelTarget};
 use swarm_core::ids::{DecisionCardId, MemberName, RepoId, RunId, TicketId};
 use swarm_core::scheduler::RunState;
 
-use crate::args::{
-    BabysitCommand, Command, DecisionsCommand, ReassignArgs, RunArgs, TicketCommand,
-};
+use crate::args::{BabysitCommand, Command, DecisionsCommand, ReassignArgs, TicketCommand};
+
+pub(crate) use crate::ops_run::launch_request;
 
 /// How often `--wait` polls the run.
 const WAIT_POLL: Duration = Duration::from_secs(2);
@@ -49,35 +48,6 @@ pub(crate) async fn resolve_repo(t: &HubMcpTarget, raw: &str) -> Result<RepoId, 
         name: None,
     };
     Ok(t.register_repo(req, Actor::Owner).await?.id)
-}
-
-pub(crate) async fn launch_request(
-    t: &HubMcpTarget,
-    a: &RunArgs,
-) -> Result<LaunchRunRequest, AppError> {
-    let models = a
-        .models_json
-        .as_deref()
-        .filter(|raw| !raw.trim().is_empty())
-        .map(|raw| {
-            serde_json::from_str::<RunModelsConfig>(raw)
-                .map_err(|e| AppError::InvalidInput(format!("invalid --models-json: {e}")))
-        })
-        .transpose()?;
-    let flags = [("benchmark", a.benchmark), ("visual", a.visual)];
-    Ok(LaunchRunRequest {
-        repo_id: resolve_repo(t, &a.repo).await?,
-        title: a.title.clone().unwrap_or_default(),
-        goal: a.goal.clone(),
-        rigour: a.rigour.into(),
-        max_cost_usd: a.max_cost_usd,
-        opt_in_flags: flags
-            .into_iter()
-            .filter(|(_, on)| *on)
-            .map(|(flag, _)| flag.to_owned())
-            .collect(),
-        models,
-    })
 }
 
 /// Polls until the run pauses or finishes.
@@ -148,10 +118,15 @@ pub(crate) async fn execute(
             }
             wait_launched(t, &launched).await
         }
-        Command::Status { run: Some(id), .. } => out(t.run_snapshot(&run(id)?).await?),
-        Command::Status { run: None, repo } => {
-            out(t.list_runs(repo_opt(repo.as_ref())?.as_ref()).await?)
+        Command::Status {
+            run_id: Some(id), ..
         }
+        | Command::Status { run: Some(id), .. } => out(t.run_snapshot(&run(id)?).await?),
+        Command::Status {
+            run_id: None,
+            run: None,
+            repo,
+        } => out(t.list_runs(repo_opt(repo.as_ref())?.as_ref()).await?),
         Command::Wait { run: id } => wait_cmd(t, id).await,
         Command::Steps { run: id, step } => {
             out(t.inspect_steps(&run(id)?, step.as_deref()).await?)
