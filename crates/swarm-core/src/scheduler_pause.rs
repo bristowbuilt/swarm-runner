@@ -14,6 +14,10 @@ use crate::ids::MemberName;
 use crate::ports::{DETAIL_OUTPUT_BYTES, Fault, TurnStatus, check_failure_detail, tail};
 use crate::scheduler_budget::enforce_budget_caps;
 use crate::scheduler_messages::{SchedulerAction, StepRerun};
+use crate::scheduler_pause_classify::{
+    REPEAT_STALL_NOTE_MARKER, STALL_TITLE_MARKER, StallKey, action_lens, has_prior_stall,
+    is_billing_or_quota_turn_fault, rerun_code_tree_oid, should_prefer_reassign,
+};
 use crate::scheduler_rerun::waivable_gate_for_step;
 use crate::scheduler_types::{PauseReason, RunSnapshot, RunState};
 
@@ -141,14 +145,47 @@ pub(crate) fn handle_turn_failed(
             "TurnFailed needs an unfinished turn status, got {status:?}"
         )));
     }
-    let what = match status {
-        TurnStatus::QuotaExhausted => "hit its provider's usage quota".to_owned(),
-        TurnStatus::TimedOut => "ran past its time limit".to_owned(),
-        TurnStatus::Stalled => "went silent past its inactivity limit".to_owned(),
-        _ => "stopped with an error (crash, broken connection or failed start)".to_owned(),
+    let is_quota = is_billing_or_quota_turn_fault(status, error);
+    let is_repeat_stall = !is_quota
+        && matches!(status, TurnStatus::Stalled)
+        && has_prior_stall(
+            snapshot,
+            &StallKey {
+                member: member.as_str(),
+                lens: action_lens(&rerun),
+                code_tree_oid: rerun_code_tree_oid(&rerun, snapshot.code_tree_oid.as_ref()),
+            },
+            step,
+        );
+    let what = if is_quota {
+        "hit its provider's billing/quota limit"
+    } else {
+        match status {
+            TurnStatus::TimedOut => "ran past its time limit",
+            TurnStatus::Stalled => STALL_TITLE_MARKER,
+            _ => "stopped with an error (crash, broken connection or failed start)",
+        }
     };
     let title = format!("Agent @{member} on {model} {what} ({step})");
-    let detail = tail(error.trim(), DETAIL_OUTPUT_BYTES).to_owned();
+    let raw_error = match (error.trim(), status) {
+        ("", TurnStatus::Failed(msg)) => msg.trim(),
+        (trimmed, _) => trimmed,
+    };
+    let base_detail = tail(raw_error, DETAIL_OUTPUT_BYTES);
+    let detail = if is_repeat_stall {
+        let note = format!(
+            "{REPEAT_STALL_NOTE_MARKER} @{member} stalled again on this same task/code tree. \
+             Consider choosing `{}` to switch models.",
+            DecisionChoice::OPTION_REASSIGN,
+        );
+        if base_detail.is_empty() {
+            note
+        } else {
+            format!("{note}\n{base_detail}")
+        }
+    } else {
+        base_detail.to_owned()
+    };
     environment_fault(snapshot, title, step, &detail, rerun)
 }
 
@@ -278,11 +315,19 @@ pub(crate) fn environment_fault_options(
     } else {
         DecisionChoice::OPTION_RERUN
     };
-    let mut opts = vec![primary.to_owned()];
     let has_waivable_check = reruns
         .iter()
         .any(|r| waivable_gate_for_step(snapshot, r).is_some());
     let has_turn = reruns.iter().any(|r| r.step.starts_with("turn-"));
+    let prefer_reassign = has_turn && should_prefer_reassign(snapshot, reruns);
+    let mut opts = if prefer_reassign {
+        vec![
+            DecisionChoice::OPTION_REASSIGN.to_owned(),
+            primary.to_owned(),
+        ]
+    } else {
+        vec![primary.to_owned()]
+    };
     let mut faulted_judges: Vec<&MemberName> = Vec::new();
     for r in reruns {
         if let SchedulerAction::StartBlindCouncil { judges, .. } = &r.action {
@@ -301,7 +346,7 @@ pub(crate) fn environment_fault_options(
     if has_waivable_check {
         opts.push(DecisionChoice::OPTION_WAIVE.to_owned());
     }
-    if has_turn {
+    if has_turn && !prefer_reassign {
         opts.push(DecisionChoice::OPTION_REASSIGN.to_owned());
     }
     if has_droppable_judge {
