@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use swarm_core::council::{AuditVerdict, JudgeFindingInput};
 use swarm_core::ids::TicketId;
+use swarm_core::scenario_trace::ScenarioTestRef;
 use swarm_core::spec::CriterionVerdict;
 use swarm_core::ticket::{Ticket, TicketState};
 use swarm_core::types::{RoleId, VerifierLens};
@@ -189,6 +190,12 @@ pub(crate) struct SpecReply {
     pub test_paths: Vec<String>,
     #[serde(default)]
     pub non_goals: Vec<String>,
+    #[allow(
+        dead_code,
+        reason = "read by downstream scenario traceability wiring in flow_spec"
+    )]
+    #[serde(default)]
+    pub scenario_tests: Vec<ScenarioTestRef>,
 }
 
 /// `submit_build`.
@@ -196,6 +203,12 @@ pub(crate) struct SpecReply {
 pub(crate) struct BuildReply {
     #[serde(default)]
     pub summary: String,
+    #[allow(
+        dead_code,
+        reason = "read by downstream scenario traceability wiring in flow_build"
+    )]
+    #[serde(default)]
+    pub scenario_tests: Vec<ScenarioTestRef>,
 }
 
 /// `submit_spec_verdict`: `"pass"` or `{"revise": "..."}` per axis, plus `reviewed_files`.
@@ -313,163 +326,5 @@ fn excerpt(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use serde_json::json;
-
-    use super::{
-        AuditReply, BuildReply, DiffReviewReply, ExceptionReply, JudgeReply, PlanReviewReply,
-        PlanReviewVerdict, PlanTicket, PromptInput, SUBMIT_SPEC_BRIEF, compose_prompt, parse_reply,
-    };
-    use swarm_core::council::AuditVerdict;
-    use swarm_core::types::{RoleId, VerifierLens};
-
-    type R = Result<(), Box<dyn std::error::Error>>;
-
-    #[test]
-    fn prose_with_an_empty_object_is_never_a_clean_pass() {
-        for text in [
-            "Looks fine to me {}",
-            "I checked {} and everything else.",
-            "{}",
-            "```json\n{}\n```",
-            "No findings: {\"ok\": true}",
-        ] {
-            assert!(
-                parse_reply::<JudgeReply>(None, text).is_err(),
-                "{text:?} must not parse as zero findings"
-            );
-        }
-    }
-
-    #[test]
-    fn the_last_object_matching_the_contract_wins() -> R {
-        let text = "Plan: {\"findings\": [{\"severity\": \"P1\", \"file_path\": \"a.rs\", \
-                    \"summary\": \"old\"}]}\nFinal answer:\n{\"findings\": [{\"severity\": \
-                    \"P0\", \"file_path\": \"b.rs\", \"summary\": \"new\"}]} (see {} above)";
-        let parsed: JudgeReply = parse_reply(None, text)?;
-        assert_eq!(parsed.findings.len(), 1);
-        assert_eq!(parsed.findings[0].file_path, "b.rs");
-        let clean: JudgeReply = parse_reply(None, "Done.\n{\"findings\": []}")?;
-        assert_eq!(clean.findings.len(), 0);
-        let review: DiffReviewReply = parse_reply(
-            None,
-            "```json\n{\"approved\": false, \"summary\": \"no\"}\n```",
-        )?;
-        assert!(!review.approved);
-        let action: ExceptionReply = parse_reply(
-            Some(&json!({"action": "escalate", "reason": "stuck"})),
-            "ignored",
-        )?;
-        assert!(matches!(action, ExceptionReply::Escalate { .. }));
-        Ok(())
-    }
-
-    #[test]
-    fn errors_say_whether_json_was_missing_or_off_contract() {
-        let missing = parse_reply::<BuildReply>(None, "no json here").err();
-        assert!(missing.is_some_and(|e| e.to_string().contains("no JSON object")));
-        let off = parse_reply::<DiffReviewReply>(None, "{\"summary\": \"x\"}").err();
-        assert!(off.is_some_and(|e| e.to_string().contains("does not match the contract")));
-    }
-
-    #[test]
-    fn prompt_has_each_part_once() {
-        let rules = vec![("rules/style.md".to_owned(), "Rule-q7.".to_owned())];
-        let hints = vec!["Hint-q7.".to_owned(), "  ".to_owned()];
-        let prompt = compose_prompt(&PromptInput {
-            role: RoleId::Verifier,
-            lens: Some(VerifierLens::DiffReview),
-            rules: &rules,
-            jig_hints: &hints,
-            brief: "Brief-q7.",
-            contract: "Contract-q7.",
-        });
-        let lens = "acting through the `diff_review` lens";
-        for part in [lens, "Rule-q7.", "Hint-q7.", "Brief-q7.", "Contract-q7."] {
-            assert_eq!(prompt.matches(part).count(), 1, "{part}");
-        }
-    }
-
-    #[test]
-    fn audit_item_accepts_optional_duplicate_of() -> R {
-        let parsed: AuditReply = parse_reply(
-            Some(&json!({
-                "verdicts": [
-                    {"finding_id": 1, "verdict": "confirmed"},
-                    {"finding_id": 2, "verdict": "false_positive", "duplicate_of": null},
-                    {"finding_id": 3, "verdict": "confirmed", "duplicate_of": 1, "note": "dup"}
-                ]
-            })),
-            "",
-        )?;
-        assert_eq!(parsed.verdicts.len(), 3);
-        assert_eq!(parsed.verdicts[0].duplicate_of, None);
-        assert_eq!(parsed.verdicts[1].duplicate_of, None);
-        assert_eq!(parsed.verdicts[2].duplicate_of, Some(1));
-        assert_eq!(parsed.verdicts[2].verdict, AuditVerdict::Confirmed);
-        assert_eq!(parsed.verdicts[2].note.as_deref(), Some("dup"));
-        Ok(())
-    }
-
-    #[test]
-    fn spec_brief_plan_ticket_and_plan_review_reply_keep_defaults() -> R {
-        assert_eq!(SUBMIT_SPEC_BRIEF, "submit_spec_brief");
-        let legacy_ticket: PlanTicket = parse_reply(
-            Some(&json!({
-                "id": "t1",
-                "title": "Slice 1",
-                "goal": "Build slice 1",
-                "owned_paths": ["src/a.rs"]
-            })),
-            "",
-        )?;
-        let ticket = legacy_ticket.into_ticket();
-        assert_eq!(ticket.covers_requirements, Vec::<String>::new());
-        assert_eq!(ticket.must_haves, Vec::<String>::new());
-        assert_eq!(ticket.reference_files, Vec::<String>::new());
-        assert_eq!(ticket.wiring, Vec::<String>::new());
-        assert_eq!(ticket.handoff_summary, None);
-
-        let enriched_ticket: PlanTicket = parse_reply(
-            Some(&json!({
-                "id": "t2",
-                "title": "Slice 2",
-                "goal": "Build slice 2",
-                "owned_paths": ["src/b.rs"],
-                "covers_requirements": ["R1"],
-                "must_haves": ["M1", "M2"],
-                "reference_files": ["src/lib.rs"],
-                "wiring": ["call init()"],
-                "handoff_summary": "wired entry point"
-            })),
-            "",
-        )?;
-        let enriched = enriched_ticket.into_ticket();
-        assert_eq!(enriched.covers_requirements, vec!["R1"]);
-        assert_eq!(enriched.must_haves, vec!["M1", "M2"]);
-        assert_eq!(enriched.reference_files, vec!["src/lib.rs"]);
-        assert_eq!(enriched.wiring, vec!["call init()"]);
-        assert_eq!(
-            enriched.handoff_summary.as_deref(),
-            Some("wired entry point")
-        );
-
-        let legacy_review: PlanReviewReply = parse_reply(Some(&json!({"verdict": "approve"})), "")?;
-        assert_eq!(legacy_review.verdict, PlanReviewVerdict::Approve);
-        assert_eq!(legacy_review.missing_requirements, Vec::<String>::new());
-        assert_eq!(legacy_review.issues, Vec::<String>::new());
-        let rich_review: PlanReviewReply = parse_reply(
-            Some(&json!({
-                "verdict": "revise",
-                "feedback": "cover R2",
-                "missing_requirements": ["R2"],
-                "issues": ["split integration_paths"]
-            })),
-            "",
-        )?;
-        assert_eq!(rich_review.verdict, PlanReviewVerdict::Revise);
-        assert_eq!(rich_review.missing_requirements, vec!["R2"]);
-        assert_eq!(rich_review.issues, vec!["split integration_paths"]);
-        Ok(())
-    }
-}
+#[path = "prompts_tests.rs"]
+mod tests;

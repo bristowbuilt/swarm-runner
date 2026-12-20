@@ -71,9 +71,12 @@ pub(crate) const TOOL_DOCS: [(&str, &str); 17] = [
     ("escalate", "Hand an exception to the owner: {reason}."),
     (
         SUBMIT_SPEC,
-        "Submit the spec: {test_paths: [...], non_goals: [...]}.",
+        "Submit the spec: {test_paths: [...], non_goals: [...], scenario_tests?: [{scenario, test}]}.",
     ),
-    (SUBMIT_BUILD, "Finish the build: {summary}."),
+    (
+        SUBMIT_BUILD,
+        "Finish the build: {summary, scenario_tests?: [{scenario, test}]}.",
+    ),
     (
         SUBMIT_SPEC_VERDICT,
         "3-point verdict: {correctness, simplicity, scope_fit, reviewed_files: [...]}; each axis \"pass\" or {\"revise\": \"...\"}.",
@@ -173,8 +176,8 @@ mod tests {
     use swarm_core::ids::MemberName;
     use swarm_core::types::{MemberRecord, MemberState, RoleId, VerifierLens};
 
-    use super::{SUBMIT_SPEC_BRIEF, allowed_tools, list_tools, validate_submission};
-    use crate::prompts::{SUBMIT_PLAN, SUBMIT_PLAN_REVIEW};
+    use super::{SUBMIT_SPEC_BRIEF, allowed_tools, list_tools, tool_doc, validate_submission};
+    use crate::prompts::{SUBMIT_BUILD, SUBMIT_PLAN, SUBMIT_PLAN_REVIEW, SUBMIT_SPEC};
 
     type Res<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -264,5 +267,65 @@ mod tests {
             "{bad_blocking}"
         );
         Ok(())
+    }
+
+    #[test]
+    fn submit_build_and_submit_spec_validate_optional_scenario_tests() {
+        assert!(tool_doc(SUBMIT_BUILD).contains("scenario_tests?"));
+        assert!(tool_doc(SUBMIT_SPEC).contains("scenario_tests?"));
+
+        // Legacy callers without scenario_tests remain valid.
+        assert!(validate_submission(SUBMIT_BUILD, &json!({"summary": "done"})).is_ok());
+        assert!(validate_submission(SUBMIT_SPEC, &json!({"test_paths": ["tests/a.rs"]})).is_ok());
+
+        // Enriched callers with valid scenario_tests pass.
+        let refs = json!([{"scenario": "happy path", "test": "suite::happy"}]);
+        assert!(
+            validate_submission(
+                SUBMIT_BUILD,
+                &json!({"summary": "done", "scenario_tests": refs})
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_submission(
+                SUBMIT_SPEC,
+                &json!({"test_paths": ["tests/a.rs"], "scenario_tests": refs})
+            )
+            .is_ok()
+        );
+
+        // Malformed scenario_tests are rejected.
+        assert!(
+            validate_submission(
+                SUBMIT_BUILD,
+                &json!({"summary": "done", "scenario_tests": "[]"})
+            )
+            .is_err()
+        );
+        assert!(
+            validate_submission(
+                SUBMIT_BUILD,
+                &json!({"summary": "done", "scenario_tests": [{"scenario": "only"}]})
+            )
+            .is_err()
+        );
+        assert!(
+            validate_submission(
+                SUBMIT_SPEC,
+                &json!({"test_paths": ["tests/a.rs"], "scenario_tests": [{"test": "only"}]})
+            )
+            .is_err()
+        );
+        let bad_type = crate::mcp_schema::format_validation_error(
+            SUBMIT_BUILD,
+            tool_doc(SUBMIT_BUILD),
+            &json!({"summary": "done", "scenario_tests": "[]"}),
+            &crate::error::EngineError::InvalidInput("bad type".to_owned()),
+        );
+        assert!(
+            bad_type.contains("scenario_tests") && bad_type.contains("JSON array"),
+            "{bad_type}"
+        );
     }
 }
