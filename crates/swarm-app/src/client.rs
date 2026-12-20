@@ -4,7 +4,8 @@
 //! token (`<hub_home>/hub.token`) as a bearer header, never follow redirects and time out
 //! after 30s (repair steps and PR landing get longer).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use reqwest::Method;
@@ -27,6 +28,9 @@ use crate::dto::{
 use crate::error::AppError;
 use crate::http_guards::{AGENT_ACTOR_HEADER, is_loopback_authority};
 
+#[path = "client_reload.rs"]
+mod reload;
+
 /// How long `connect` waits for `GET /health`.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Default per-request timeout.
@@ -39,15 +43,17 @@ const LONG_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 pub struct HubHttpClient {
     base: String,
     http: reqwest::Client,
-    token: Option<String>,
+    token: Arc<RwLock<Option<String>>>,
+    hub_home: Option<PathBuf>,
     actor: Actor,
 }
 
 impl std::fmt::Debug for HubHttpClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let has_token = reload::read_token(&self.token).is_some();
         f.debug_struct("HubHttpClient")
             .field("base", &self.base)
-            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("token", &has_token.then_some("<redacted>"))
             .finish_non_exhaustive()
     }
 }
@@ -73,7 +79,8 @@ impl HubHttpClient {
         Ok(Self {
             base: base.to_owned(),
             http,
-            token: None,
+            token: Arc::new(RwLock::new(None)),
+            hub_home: None,
             actor: Actor::Owner,
         })
     }
@@ -81,7 +88,7 @@ impl HubHttpClient {
     /// The same client sending `token` as `Authorization: Bearer`.
     #[must_use]
     pub fn with_token(mut self, token: Option<String>) -> Self {
-        self.token = token;
+        self.token = Arc::new(RwLock::new(token));
         self
     }
 
@@ -118,9 +125,10 @@ impl HubHttpClient {
         base_url: &str,
         hub_home: &Path,
     ) -> Result<Option<Self>, AppError> {
-        let client = Self::new(base_url)?;
+        let mut client = Self::new(base_url)?;
         match client.probe_health(PROBE_TIMEOUT).await {
             Ok(health) if same_hub_home(&health.hub_home, hub_home) => {
+                client.hub_home = Some(hub_home.to_path_buf());
                 Ok(Some(client.with_token(read_hub_token(hub_home)?)))
             }
             _ => Ok(None),
@@ -149,13 +157,14 @@ impl HubHttpClient {
         Ok(health)
     }
 
-    async fn call<T: DeserializeOwned>(
+    async fn send_once(
         &self,
         method: Method,
         path: &str,
         query: &[(&str, &str)],
         body: Option<&(impl Serialize + Sync)>,
-    ) -> Result<T, AppError> {
+        token: Option<&str>,
+    ) -> Result<reqwest::Response, AppError> {
         let long = path.ends_with("/pr-land")
             || path.ends_with("/step")
             || (path == "/api/doctor"
@@ -167,7 +176,7 @@ impl HubHttpClient {
         if long {
             req = req.timeout(LONG_TIMEOUT);
         }
-        if let Some(token) = &self.token {
+        if let Some(token) = token {
             req = req.bearer_auth(token);
         }
         if !self.actor.is_owner() {
@@ -176,7 +185,32 @@ impl HubHttpClient {
         if let Some(body) = body {
             req = req.json(body);
         }
-        decode(req.send().await?).await
+        Ok(req.send().await?)
+    }
+
+    async fn call<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        query: &[(&str, &str)],
+        body: Option<&(impl Serialize + Sync)>,
+    ) -> Result<T, AppError> {
+        let sent_token = reload::read_token(&self.token);
+        let resp = self
+            .send_once(method.clone(), path, query, body, sent_token.as_deref())
+            .await?;
+        let resp = if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
+            match self.try_reload_token(sent_token.as_deref()).await {
+                Some(new_token) => {
+                    self.send_once(method, path, query, body, Some(new_token.as_str()))
+                        .await?
+                }
+                None => resp,
+            }
+        } else {
+            resp
+        };
+        decode(resp).await
     }
 
     async fn get<T: DeserializeOwned>(

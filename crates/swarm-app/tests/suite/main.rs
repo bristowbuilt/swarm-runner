@@ -3,6 +3,7 @@
 #[cfg(unix)]
 mod baseline_checks;
 mod budget_authority_drills;
+mod client_token_reload;
 mod common;
 mod controls_authority_drills;
 mod env_and_landing;
