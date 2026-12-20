@@ -11,6 +11,7 @@ use crate::gates::{DecisionCard, DecisionKind, DecisionStatus, GateInput, ProofR
 use crate::ids::{CommitSha, DecisionCardId, MemberName, RepoId, RunId, TicketId, TreeOid};
 use crate::scheduler_messages::SchedulerAction;
 use crate::spec::SpecRecord;
+use crate::spec_brief::RunSpecBrief;
 use crate::ticket::{Ticket, TicketState};
 use crate::types::{
     AGENT_MAX_TURN_CAP_MULTIPLIER, BudgetConfig, ModelFamily, Rigour, SandboxMode, UsageMetrics,
@@ -57,6 +58,7 @@ pub enum PauseReason {
     OwnerRequested,
     AgentRequested,
     EnvironmentFault,
+    PlanReviewPending,
 }
 
 impl PauseReason {
@@ -67,6 +69,7 @@ impl PauseReason {
             DecisionKind::BudgetPause => Self::BudgetExceeded,
             DecisionKind::CouncilEscalation => Self::CouncilEscalated,
             DecisionKind::EnvironmentFault => Self::EnvironmentFault,
+            DecisionKind::PlanReview => Self::PlanReviewPending,
         }
     }
 }
@@ -168,6 +171,9 @@ pub struct RunSnapshot {
     /// Turns counted so far that reported no dollar cost (`usage.cost_usd` is a floor).
     #[serde(default)]
     pub unreported_cost_turns: u32,
+    /// Structured planning brief submitted by `@coordinator` prior to ticket decomposition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_brief: Option<RunSpecBrief>,
 }
 
 impl RunSnapshot {
@@ -229,6 +235,7 @@ impl RunSnapshot {
             initial_max_turns_per_worker,
             peak_member_turns: 0,
             unreported_cost_turns: 0,
+            spec_brief: None,
         })
     }
 

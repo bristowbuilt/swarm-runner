@@ -172,12 +172,15 @@ pub enum DecisionChoice {
     ProceedWithoutJudge,
     ProceedWithKnownFailures,
     GrantFixRound,
+    RevisePlan,
     Cancel,
 }
 
 impl DecisionChoice {
     pub const OPTION_RERUN: &'static str = "Approve & Re-run";
     pub const OPTION_RESUME: &'static str = "Approve & Resume";
+    pub const OPTION_APPROVE_PROCEED: &'static str = "Approve & Proceed";
+    pub const OPTION_REVISE_PLAN: &'static str = "Revise Plan";
     pub const OPTION_CANCEL: &'static str = "Cancel Run";
     pub const OPTION_WAIVE: &'static str = "Waive Check";
     pub const OPTION_REASSIGN: &'static str = "Reassign & Re-run";
@@ -187,7 +190,13 @@ impl DecisionChoice {
         let norm = raw.trim().to_ascii_lowercase();
         match norm.as_str() {
             "cancel" | "cancel run" | "cancel_run" => Some(Self::Cancel),
-            "approve" | "approve & resume" | "resume" => Some(Self::Approve),
+            "approve"
+            | "approve & resume"
+            | "approve & proceed"
+            | "approve_and_proceed"
+            | "approve and proceed"
+            | "resume" => Some(Self::Approve),
+            "revise" | "revise plan" | "revise_plan" => Some(Self::RevisePlan),
             "rerun"
             | "re-run"
             | "approve & re-run"

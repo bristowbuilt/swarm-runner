@@ -18,6 +18,7 @@ use crate::scheduler_council::{
 };
 use crate::scheduler_final::{is_final_check_waived, try_complete_run};
 use crate::scheduler_messages::SchedulerAction;
+use crate::scheduler_plan_review::{resolve_plan_review, validate_plan_review_choice};
 use crate::scheduler_types::{PauseReason, RunSnapshot, RunState};
 
 pub(crate) fn handle_owner_paused(
@@ -206,6 +207,12 @@ pub(crate) fn handle_decision_resolved(
             reassignment,
             drop_judge,
         ),
+        DecisionKind::PlanReview => resolve_plan_review(
+            snapshot,
+            council_choice.unwrap_or(DecisionChoice::Approve),
+            &reruns,
+            note,
+        ),
     }
 }
 
@@ -282,6 +289,13 @@ fn validate_card_approval(
             Ok(None)
         }
         DecisionKind::GateOverride | DecisionKind::EnvironmentFault => Ok(None),
+        DecisionKind::PlanReview => {
+            let has_other_payload = has_reassignment
+                || has_drop_judge
+                || new_max_cost_usd.is_some()
+                || new_max_turns_per_worker.is_some();
+            validate_plan_review_choice(choice, has_other_payload).map(Some)
+        }
         DecisionKind::CouncilEscalation => {
             let parsed = validate_council_escalation_choice(
                 choice,

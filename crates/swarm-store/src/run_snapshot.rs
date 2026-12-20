@@ -6,18 +6,16 @@
 //! `members`, `turn_usage`, `messages`, and `events` are not part of the
 //! snapshot and are never touched here.
 
-use std::collections::BTreeSet;
-
 use rusqlite::{Connection, Row, Transaction, params};
 use swarm_core::gates::{DecisionCard, ProofRecord};
 use swarm_core::ports::DETAIL_OUTPUT_BYTES;
 use swarm_core::scheduler::RunSnapshot;
 use swarm_core::spec::{SpecRecord, SpecVerdict};
-use swarm_core::ticket::Ticket;
 
 use crate::codec::{Cols, enc, enc_opt, int, json, query_all, query_opt};
 use crate::error::StoreError;
 use crate::run_council::{load_round, save_round};
+use crate::run_snapshot_tickets::{TICKET_COLS, save_tickets, ticket_from_row};
 
 const META_COLS: &str = "run_id, repo_id, rigour, state, paused_from, pause_reason, \
     required_project_checks_json, healthy_families_json, budget_json, usage_json, \
@@ -26,9 +24,7 @@ const META_COLS: &str = "run_id, repo_id, rigour, state, paused_from, pause_reas
     completed_council_fix_rounds, next_decision_seq, next_council_seq, active_council_id, \
     held_json, step_reruns_json, model_reassignments_json, models_override_json, \
     reduced_councils_json, baseline_json, pre_split_tickets_json, initial_max_turns_per_worker, \
-    peak_member_turns, unreported_cost_turns";
-const TICKET_COLS: &str = "id, ord, title, goal, state, owned_paths, depends_on, \
-    acceptance_scenarios_json, base_sha, head_sha, merged_sha, revision_count, updated_at";
+    peak_member_turns, unreported_cost_turns, spec_brief_json";
 const SPEC_COLS: &str = "id, ord, ticket_id, version, author, commit_sha, test_paths, \
     non_goals, red_test_json, locked_hashes, state, correctness, simplicity, scope_fit, \
     reviewer, reviewed_at, updated_at";
@@ -137,62 +133,6 @@ pub(crate) fn list_proofs(
     })
 }
 
-/// Upserts tickets in order (keeping `members.ticket_id` links intact) and drops
-/// tickets no longer in the snapshot.
-fn save_tickets(tx: &Transaction<'_>, tickets: &[Ticket], now: &str) -> Result<(), StoreError> {
-    let sql = format!(
-        "INSERT INTO tickets ({TICKET_COLS}) VALUES \
-         (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13) \
-         ON CONFLICT(id) DO UPDATE SET ord = excluded.ord, title = excluded.title, \
-         goal = excluded.goal, state = excluded.state, owned_paths = excluded.owned_paths, \
-         depends_on = excluded.depends_on, \
-         acceptance_scenarios_json = excluded.acceptance_scenarios_json, \
-         base_sha = excluded.base_sha, \
-         head_sha = excluded.head_sha, merged_sha = excluded.merged_sha, \
-         revision_count = excluded.revision_count, updated_at = excluded.updated_at"
-    );
-    let mut stmt = tx.prepare(&sql)?;
-    for (ord, t) in tickets.iter().enumerate() {
-        stmt.execute(params![
-            t.id.as_str(),
-            int(ord, "ticket ord")?,
-            t.title,
-            t.goal,
-            enc(&t.state)?,
-            json(&t.owned_paths)?,
-            json(&t.depends_on)?,
-            json(&t.acceptance_scenarios)?,
-            t.base_sha.as_ref().map(swarm_core::ids::CommitSha::as_str),
-            t.head_sha.as_ref().map(swarm_core::ids::CommitSha::as_str),
-            t.merged_sha
-                .as_ref()
-                .map(swarm_core::ids::CommitSha::as_str),
-            t.revision_count,
-            now,
-        ])?;
-    }
-    let keep: BTreeSet<&str> = tickets.iter().map(|t| t.id.as_str()).collect();
-    let stored: Vec<String> = query_all(tx, "SELECT id FROM tickets", [], |row| {
-        Cols::new(row, "tickets").text("id")
-    })?;
-    for id in stored.iter().filter(|id| !keep.contains(id.as_str())) {
-        // Proofs are append-only and cascade with their ticket: dropping one that has
-        // proofs would silently lose step records.
-        let proofs: i64 = tx.query_row(
-            "SELECT COUNT(*) FROM proofs WHERE ticket_id = ?1",
-            [id],
-            |row| row.get(0),
-        )?;
-        if proofs > 0 {
-            return Err(StoreError::ConstraintViolation(format!(
-                "refusing to drop ticket '{id}': it has {proofs} proof(s), which are append-only"
-            )));
-        }
-        tx.execute("DELETE FROM tickets WHERE id = ?1", [id])?;
-    }
-    Ok(())
-}
-
 fn insert_spec(
     tx: &Transaction<'_>,
     ord: i64,
@@ -291,7 +231,7 @@ fn save_meta(tx: &Transaction<'_>, s: &RunSnapshot) -> Result<(), StoreError> {
         &format!(
             "INSERT OR REPLACE INTO run_meta (singleton_id, {META_COLS}) VALUES (1, ?1, ?2, ?3, \
              ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, \
-             ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32)"
+             ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33)"
         ),
         params![
             s.run_id.as_str(),
@@ -330,6 +270,7 @@ fn save_meta(tx: &Transaction<'_>, s: &RunSnapshot) -> Result<(), StoreError> {
             s.initial_max_turns_per_worker,
             s.peak_member_turns,
             s.unreported_cost_turns,
+            s.spec_brief.as_ref().map(json).transpose()?,
         ],
     )?;
     Ok(())
@@ -374,25 +315,9 @@ fn meta_from_row(row: &Row<'_>) -> Result<(RunSnapshot, Option<String>), StoreEr
         initial_max_turns_per_worker: c.opt_uint("initial_max_turns_per_worker")?,
         peak_member_turns: c.uint("peak_member_turns")?,
         unreported_cost_turns: c.uint("unreported_cost_turns")?,
+        spec_brief: c.opt_json("spec_brief_json")?,
     };
     Ok((snap, c.opt_text("active_council_id")?))
-}
-
-fn ticket_from_row(row: &Row<'_>) -> Result<Ticket, StoreError> {
-    let c = Cols::new(row, "tickets");
-    Ok(Ticket {
-        id: c.id("id")?,
-        title: c.text("title")?,
-        goal: c.text("goal")?,
-        state: c.en("state")?,
-        owned_paths: c.json("owned_paths")?,
-        depends_on: c.json("depends_on")?,
-        acceptance_scenarios: c.json("acceptance_scenarios_json")?,
-        base_sha: c.opt_id("base_sha")?,
-        head_sha: c.opt_id("head_sha")?,
-        merged_sha: c.opt_id("merged_sha")?,
-        revision_count: c.uint("revision_count")?,
-    })
 }
 
 fn spec_from_row(row: &Row<'_>) -> Result<SpecRecord, StoreError> {

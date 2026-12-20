@@ -18,7 +18,7 @@ pub(crate) enum SchemaSpec {
 pub(crate) const HUB_MIGRATIONS: &[&str] = &[HUB_V1, HUB_V2];
 
 /// Current `run.db` schema version.
-pub(crate) const RUN_SCHEMA_VERSION: usize = 13;
+pub(crate) const RUN_SCHEMA_VERSION: usize = 14;
 
 /// Single folded schema spec for `run.db`.
 pub(crate) const RUN_SCHEMA_SPEC: SchemaSpec = SchemaSpec::Exact {
@@ -127,7 +127,8 @@ CREATE TABLE run_meta (
     pre_split_tickets_json TEXT,
     initial_max_turns_per_worker INTEGER,
     peak_member_turns INTEGER NOT NULL DEFAULT 0,
-    unreported_cost_turns INTEGER NOT NULL DEFAULT 0
+    unreported_cost_turns INTEGER NOT NULL DEFAULT 0,
+    spec_brief_json TEXT
 );
 CREATE TABLE tickets (
     id TEXT PRIMARY KEY,
@@ -138,6 +139,11 @@ CREATE TABLE tickets (
     owned_paths TEXT NOT NULL,
     depends_on TEXT NOT NULL,
     acceptance_scenarios_json TEXT NOT NULL DEFAULT '[]',
+    covers_requirements_json TEXT NOT NULL DEFAULT '[]',
+    must_haves_json TEXT NOT NULL DEFAULT '[]',
+    reference_files_json TEXT NOT NULL DEFAULT '[]',
+    wiring_json TEXT NOT NULL DEFAULT '[]',
+    handoff_summary TEXT,
     base_sha TEXT,
     head_sha TEXT,
     merged_sha TEXT,

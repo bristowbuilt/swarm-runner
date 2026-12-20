@@ -2,7 +2,7 @@
 
 use swarm_core::ids::RunId;
 use swarm_core::types::{MemberRecord, MemberState, RoleId, SandboxMode, VerifierLens};
-use swarm_store::{MemberSessionRow, RunStore, StoreError};
+use swarm_store::{MemberSessionRow, RUN_SCHEMA_VERSION, RunStore, StoreError};
 
 use crate::common::{TestResult, council, member, populated_snapshot, run_store, tid};
 
@@ -77,14 +77,53 @@ async fn resave_replaces_state_and_keeps_council_history() -> TestResult {
     assert_eq!(ids, ["council-1", "council-2"]);
     assert_eq!(rounds[0], council("council-1", 1)?);
 
-    // Clearing the active council, verify_sandbox_override, and models_override keeps history
-    // and loads `None`.
+    // Clearing the active council, verify_sandbox_override, models_override, and spec_brief keeps
+    // history and loads `None`.
     snap.council = None;
     snap.verify_sandbox_override = None;
     snap.models_override = None;
+    snap.spec_brief = None;
     store.save_snapshot(&snap).await?;
     assert_eq!(store.load_snapshot().await?, Some(snap));
     assert_eq!(store.list_council_rounds().await?.len(), 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn schema_v14_persists_spec_brief_models_override_and_ticket_fields() -> TestResult {
+    assert_eq!(RUN_SCHEMA_VERSION, 14);
+    let (_dir, path, store) = run_store().await?;
+    let snap = populated_snapshot()?;
+    assert!(snap.models_override.is_some());
+    assert!(snap.spec_brief.is_some());
+    store.save_snapshot(&snap).await?;
+
+    let conn = crate::common::raw(&path)?;
+    let meta_cols: Vec<String> = conn
+        .prepare("PRAGMA table_info(run_meta)")?
+        .query_map([], |r| r.get(1))?
+        .collect::<Result<_, _>>()?;
+    assert!(meta_cols.iter().any(|c| c == "models_override_json"));
+    assert!(meta_cols.iter().any(|c| c == "spec_brief_json"));
+
+    let ticket_cols: Vec<String> = conn
+        .prepare("PRAGMA table_info(tickets)")?
+        .query_map([], |r| r.get(1))?
+        .collect::<Result<_, _>>()?;
+    for col in [
+        "covers_requirements_json",
+        "must_haves_json",
+        "reference_files_json",
+        "wiring_json",
+        "handoff_summary",
+    ] {
+        assert!(ticket_cols.iter().any(|c| c == col), "missing {col}");
+    }
+
+    let loaded = store.load_snapshot().await?.ok_or("missing snapshot")?;
+    assert_eq!(loaded.models_override, snap.models_override);
+    assert_eq!(loaded.spec_brief, snap.spec_brief);
+    assert_eq!(loaded.tickets, snap.tickets);
     Ok(())
 }
 

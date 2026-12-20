@@ -19,6 +19,7 @@ mod run;
 mod run_council;
 mod run_ops;
 mod run_snapshot;
+mod run_snapshot_tickets;
 
 pub use db::DEFAULT_READ_POOL_SIZE;
 pub use error::StoreError;

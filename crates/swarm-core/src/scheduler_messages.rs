@@ -13,6 +13,7 @@ use crate::ids::{CommitSha, DecisionCardId, MemberName, SpecId, TicketId, TreeOi
 use crate::ports::{CheckStatus, RunRootState, TurnStatus};
 use crate::scheduler_types::{CoordinatorException, PauseReason};
 use crate::spec::{RedTestEvidence, SpecVerdict};
+use crate::spec_brief::RunSpecBrief;
 use crate::ticket::Ticket;
 use crate::types::{ModelFamily, UsageMetrics, VerifierLens};
 
@@ -86,6 +87,15 @@ pub enum SchedulerEvent {
         #[serde(default)]
         failure_signature: Option<FailureSignature>,
         timestamp_utc: String,
+    },
+    /// Structured planning brief submitted by `@coordinator` before ticket decomposition.
+    SpecBriefSubmitted {
+        brief: RunSpecBrief,
+    },
+    /// Cross-family plan review escalated after revision cap; pauses for owner decision.
+    PlanReviewEscalated {
+        draft: Vec<Ticket>,
+        feedback: String,
     },
     PlanSubmitted {
         tickets: Vec<Ticket>,

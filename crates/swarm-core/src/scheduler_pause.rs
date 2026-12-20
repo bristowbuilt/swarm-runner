@@ -37,6 +37,7 @@ pub(crate) fn open_pause_decision(
         DecisionKind::BudgetPause => "Raise Limit & Resume",
         DecisionKind::CouncilEscalation => "Waive Blind Council",
         DecisionKind::EnvironmentFault => "Approve & Resume",
+        DecisionKind::PlanReview => "Approve & Proceed",
     };
     snapshot.decisions.push(DecisionCard {
         id: card_id.clone(),

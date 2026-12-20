@@ -79,6 +79,8 @@ pub enum DecisionKind {
     CouncilEscalation,
     /// The machine or provider failed a step; approving re-runs it.
     EnvironmentFault,
+    /// Cross-family plan review escalated; owner approves the draft, requests revision, or cancels.
+    PlanReview,
 }
 
 /// Resolution lifecycle of a `DecisionCard`.
@@ -251,7 +253,9 @@ fn approved_gate_card_id(input: &GateInput<'_>, gate_code: &str) -> Option<Decis
             let kind_ok = match d.kind {
                 DecisionKind::GateOverride => true,
                 DecisionKind::CouncilEscalation => gate_code == "blind_council_passed",
-                DecisionKind::BudgetPause | DecisionKind::EnvironmentFault => false,
+                DecisionKind::BudgetPause
+                | DecisionKind::EnvironmentFault
+                | DecisionKind::PlanReview => false,
             };
             kind_ok
                 && d.run_id == *input.run_id

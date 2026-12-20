@@ -79,6 +79,11 @@ pub(crate) fn compose_prompt(input: &PromptInput<'_>) -> String {
     out
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "wired by the spec-brief planning stage")
+)]
+pub(crate) const SUBMIT_SPEC_BRIEF: &str = "submit_spec_brief";
 pub(crate) const SUBMIT_PLAN: &str = "submit_plan";
 pub(crate) const SUBMIT_PLAN_REVIEW: &str = "submit_plan_review";
 pub(crate) const SUBMIT_SPEC: &str = "submit_spec";
@@ -107,6 +112,16 @@ pub(crate) struct PlanTicket {
     pub depends_on: Vec<TicketId>,
     #[serde(default)]
     pub acceptance_scenarios: Vec<String>,
+    #[serde(default)]
+    pub covers_requirements: Vec<String>,
+    #[serde(default)]
+    pub must_haves: Vec<String>,
+    #[serde(default)]
+    pub reference_files: Vec<String>,
+    #[serde(default)]
+    pub wiring: Vec<String>,
+    #[serde(default)]
+    pub handoff_summary: Option<String>,
 }
 
 impl PlanTicket {
@@ -119,6 +134,11 @@ impl PlanTicket {
             owned_paths: self.owned_paths,
             depends_on: self.depends_on,
             acceptance_scenarios: self.acceptance_scenarios,
+            covers_requirements: self.covers_requirements,
+            must_haves: self.must_haves,
+            reference_files: self.reference_files,
+            wiring: self.wiring,
+            handoff_summary: self.handoff_summary,
             base_sha: None,
             head_sha: None,
             merged_sha: None,
@@ -147,6 +167,18 @@ pub(crate) struct PlanReviewReply {
     pub verdict: PlanReviewVerdict,
     #[serde(default)]
     pub feedback: Option<String>,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired by the spec-brief plan review stage")
+    )]
+    #[serde(default)]
+    pub missing_requirements: Vec<String>,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "wired by the spec-brief plan review stage")
+    )]
+    #[serde(default)]
+    pub issues: Vec<String>,
 }
 
 /// `@coordinator`'s answer to one exception.
@@ -295,8 +327,8 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        AuditReply, BuildReply, DiffReviewReply, ExceptionReply, JudgeReply, PromptInput,
-        compose_prompt, parse_reply,
+        AuditReply, BuildReply, DiffReviewReply, ExceptionReply, JudgeReply, PlanReviewReply,
+        PlanReviewVerdict, PlanTicket, PromptInput, SUBMIT_SPEC_BRIEF, compose_prompt, parse_reply,
     };
     use swarm_core::council::AuditVerdict;
     use swarm_core::types::{RoleId, VerifierLens};
@@ -386,6 +418,68 @@ mod tests {
         assert_eq!(parsed.verdicts[2].duplicate_of, Some(1));
         assert_eq!(parsed.verdicts[2].verdict, AuditVerdict::Confirmed);
         assert_eq!(parsed.verdicts[2].note.as_deref(), Some("dup"));
+        Ok(())
+    }
+
+    #[test]
+    fn spec_brief_plan_ticket_and_plan_review_reply_keep_defaults() -> R {
+        assert_eq!(SUBMIT_SPEC_BRIEF, "submit_spec_brief");
+        let legacy_ticket: PlanTicket = parse_reply(
+            Some(&json!({
+                "id": "t1",
+                "title": "Slice 1",
+                "goal": "Build slice 1",
+                "owned_paths": ["src/a.rs"]
+            })),
+            "",
+        )?;
+        let ticket = legacy_ticket.into_ticket();
+        assert_eq!(ticket.covers_requirements, Vec::<String>::new());
+        assert_eq!(ticket.must_haves, Vec::<String>::new());
+        assert_eq!(ticket.reference_files, Vec::<String>::new());
+        assert_eq!(ticket.wiring, Vec::<String>::new());
+        assert_eq!(ticket.handoff_summary, None);
+
+        let enriched_ticket: PlanTicket = parse_reply(
+            Some(&json!({
+                "id": "t2",
+                "title": "Slice 2",
+                "goal": "Build slice 2",
+                "owned_paths": ["src/b.rs"],
+                "covers_requirements": ["R1"],
+                "must_haves": ["M1", "M2"],
+                "reference_files": ["src/lib.rs"],
+                "wiring": ["call init()"],
+                "handoff_summary": "wired entry point"
+            })),
+            "",
+        )?;
+        let enriched = enriched_ticket.into_ticket();
+        assert_eq!(enriched.covers_requirements, vec!["R1"]);
+        assert_eq!(enriched.must_haves, vec!["M1", "M2"]);
+        assert_eq!(enriched.reference_files, vec!["src/lib.rs"]);
+        assert_eq!(enriched.wiring, vec!["call init()"]);
+        assert_eq!(
+            enriched.handoff_summary.as_deref(),
+            Some("wired entry point")
+        );
+
+        let legacy_review: PlanReviewReply = parse_reply(Some(&json!({"verdict": "approve"})), "")?;
+        assert_eq!(legacy_review.verdict, PlanReviewVerdict::Approve);
+        assert_eq!(legacy_review.missing_requirements, Vec::<String>::new());
+        assert_eq!(legacy_review.issues, Vec::<String>::new());
+        let rich_review: PlanReviewReply = parse_reply(
+            Some(&json!({
+                "verdict": "revise",
+                "feedback": "cover R2",
+                "missing_requirements": ["R2"],
+                "issues": ["split integration_paths"]
+            })),
+            "",
+        )?;
+        assert_eq!(rich_review.verdict, PlanReviewVerdict::Revise);
+        assert_eq!(rich_review.missing_requirements, vec!["R2"]);
+        assert_eq!(rich_review.issues, vec!["split integration_paths"]);
         Ok(())
     }
 }
