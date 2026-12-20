@@ -96,15 +96,17 @@ fn non_environment_bounces_retry_with_feedback_without_waking_the_coordinator() 
 
 #[test]
 fn exhausted_bounces_escalate_with_card_and_grant_restarts_the_fix() -> R {
+    let state = |s: &RunSnapshot| {
+        s.council
+            .as_ref()
+            .map(|c| (c.fix_round, c.max_fix_rounds, c.status))
+    };
+    // max_fix_rounds = 1: initial fix attempt is #1, so the first bounce exhausts the cap.
     let mut snap = fixing(&three_families(), 1)?;
-    bounce(&mut snap, "merge conflict", None)?;
     let actions = bounce(&mut snap, "the fix changed nothing", None)?;
     assert!(no_coordinator_wake(&actions), "{actions:?}");
     let card_id = opened_card(&actions)?;
-    assert_eq!(
-        snap.council.as_ref().map(|c| c.status),
-        Some(CouncilStatus::Escalated)
-    );
+    assert_eq!(state(&snap), Some((1, 1, CouncilStatus::Escalated)));
     assert_eq!(snap.pause_reason, Some(PauseReason::CouncilEscalated));
     let card = snap.pending_card().ok_or("no card")?.clone();
     assert_eq!(card.kind, DecisionKind::CouncilEscalation);
@@ -124,10 +126,23 @@ fn exhausted_bounces_escalate_with_card_and_grant_restarts_the_fix() -> R {
         SchedulerAction::StartCouncilFixRound { confirmed_finding_ids, .. }
             if confirmed_finding_ids == &[1]
     )));
-    assert_eq!(
-        snap.council.as_ref().map(|c| c.status),
-        Some(CouncilStatus::Fixing)
-    );
+    assert_eq!(state(&snap), Some((1, 2, CouncilStatus::Fixing)));
+    // Bouncing the granted attempt hits the new cap of 2 and escalates again.
+    opened_card(&bounce(&mut snap, "still broken", None)?)?;
+    assert_eq!(state(&snap), Some((2, 2, CouncilStatus::Escalated)));
+
+    // max_fix_rounds = 2: first bounce retries with feedback, second bounce escalates (2 total).
+    let mut two_snap = fixing(&three_families(), 2)?;
+    let retry = bounce(&mut two_snap, "merge conflict", None)?;
+    assert!(matches!(
+        retry.as_slice(),
+        [SchedulerAction::StartCouncilFixRound {
+            confirmed_finding_ids, head: None, bounce_feedback: Some(fb), ..
+        }] if confirmed_finding_ids == &[1] && fb == "merge conflict"
+    ));
+    assert_eq!(state(&two_snap), Some((1, 2, CouncilStatus::Fixing)));
+    opened_card(&bounce(&mut two_snap, "second failure", None)?)?;
+    assert_eq!(state(&two_snap), Some((2, 2, CouncilStatus::Escalated)));
     Ok(())
 }
 
@@ -417,5 +432,64 @@ fn appended_ticket_strips_already_merged_deps_under_standard() -> R {
             .any(|a| matches!(a, SchedulerAction::CompleteRun { .. }))
     );
     assert_eq!(snap.state, RunState::Completed);
+    Ok(())
+}
+
+#[test]
+fn reset_judge_from_auditing_clears_stale_audit_verdicts_and_reaudits() -> R {
+    let mut snap = council_with(&two_families())?;
+    let round = snap.council.as_ref().ok_or("no council")?;
+    let (rid, j0, (j1, j1_fam)) = (
+        round.id.clone(),
+        round.expected_judges[0].0.clone(),
+        round.expected_judges[1].clone(),
+    );
+    let step_act = SchedulerAction::StartBlindCouncil {
+        round_id: rid.clone(),
+        plan: swarm_core::council::CouncilPlan::TwoJudgeCrossFamily(
+            ModelFamily::Claude,
+            ModelFamily::Gemini,
+        ),
+        judges: vec![(j1.clone(), j1_fam)],
+        head_sha: snap.run_root_head.clone().ok_or("head")?,
+        code_tree_oid: snap.code_tree_oid.clone().ok_or("tree")?,
+        followup: None,
+    };
+    snap.step_reruns.insert("turn-j1".to_owned(), step_act);
+    judge(&mut snap, 0, vec![finding(FindingSeverity::P1, "src/a.rs")])?;
+    judge(&mut snap, 1, vec![finding(FindingSeverity::P1, "src/b.rs")])?;
+    for ev in [
+        SchedulerEvent::CouncilAuditSubmitted {
+            round_id: rid.clone(),
+            finding_id: 1,
+            auditor: member("auditor-1")?,
+            verdict: AuditVerdict::FalsePositive,
+            note: Some("duplicate_of: 2".to_owned()),
+        },
+        SchedulerEvent::StepRerunRequested {
+            step_id: "turn-j1".to_owned(),
+            actor: swarm_core::controls::Actor::Owner,
+            inflight: Vec::new(),
+        },
+    ] {
+        adv(&mut snap, ev)?;
+    }
+    let round = snap.council.as_ref().ok_or("no council")?;
+    assert_eq!(round.status, CouncilStatus::Judging);
+    assert!(round.submitted_judges.contains(&j0) && !round.submitted_judges.contains(&j1));
+    let [f1] = round.findings.as_slice() else {
+        return Err("expected 1 surviving finding".into());
+    };
+    assert_eq!(
+        (f1.id, &f1.auditor, f1.audit_verdict, &f1.audit_note),
+        (1, &None, None, &None)
+    );
+    assert_eq!(
+        judge(&mut snap, 1, vec![])?,
+        vec![SchedulerAction::StartTraceAudit {
+            round_id: rid,
+            finding_ids: vec![1]
+        }]
+    );
     Ok(())
 }
