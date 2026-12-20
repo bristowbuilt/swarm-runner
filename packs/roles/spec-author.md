@@ -27,6 +27,9 @@ builds the code, so the tests are the whole contract.
   referenced spec explicitly requires offline queuing, async buffering, or retry behavior.
 
 ## Submit
+When the ticket has `acceptance_scenarios` (required in `standard` and `formal` rigour),
+include `scenario_tests: [{"scenario": "...", "test": "..."}]` mapping each scenario to a
+real, non-hollow test you wrote in `test_paths`.
 Call `submit_spec`, or reply with only:
-`{"test_paths": ["tests/foo_test.rs"], "non_goals": ["..."]}`
+`{"test_paths": ["tests/foo_test.rs"], "non_goals": ["..."], "scenario_tests": [{"scenario": "...", "test": "..."}]}`
 `test_paths` lists every test file you wrote or changed (repo-relative).

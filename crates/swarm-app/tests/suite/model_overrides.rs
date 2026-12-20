@@ -43,9 +43,17 @@ fn respond_standard(req: &TurnRequest) -> Result<TurnOutcome, DriverError> {
         (RoleId::Builder, _) => {
             let file = Path::new(&req.workspace_path).join("src/t1.txt");
             std::fs::create_dir_all(file.parent().unwrap_or(Path::new(".")))
-                .and_then(|()| std::fs::write(&file, "done\n"))
+                .and_then(|()| {
+                    std::fs::write(
+                        &file,
+                        "done\ncheck() { grep -q \"$2\" \"$1\"; }\n\
+                         test_s1() { check src/base.txt base; }\n\
+                         test_s2() { check src/base.txt base; }\n\
+                         test_s3() { check src/base.txt base; }\n",
+                    )
+                })
                 .map_err(|e| DriverError::Protocol(format!("mock fs: {e}")))?;
-            r#"{"summary":"built"}"#
+            r#"{"summary":"built","scenario_tests":[{"scenario":"s1","test":"test_s1"},{"scenario":"s2","test":"test_s2"},{"scenario":"s3","test":"test_s3"}]}"#
         }
         (RoleId::Verifier, Some(VerifierLens::PlanReview)) => r#"{"verdict":"approve"}"#,
         (RoleId::Verifier, Some(VerifierLens::BlindJudge)) => {

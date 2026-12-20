@@ -45,11 +45,13 @@ mod review_input;
 mod runtime;
 #[cfg(test)]
 mod runtime_tests;
+mod scenario_check;
 mod spec_grounding;
 mod supervisor;
 mod sync;
 mod time;
 mod turn_attempt;
+mod wiring_check;
 
 pub use controls::ReassignModelSpec;
 pub use error::EngineError;

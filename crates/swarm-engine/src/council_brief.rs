@@ -23,6 +23,7 @@ pub(crate) struct JudgeBriefFacts {
     pub baseline_failures: Vec<String>,
     pub family_rule_overrides: usize,
     pub reduced_council: Option<(usize, usize)>,
+    pub wiring_audit: Option<String>,
 }
 
 /// Extracts strictly blind run facts from `snap` / `round`: pre-existing baseline failures,
@@ -50,6 +51,7 @@ pub(crate) fn extract_run_facts(
         baseline_failures,
         family_rule_overrides,
         reduced_council,
+        wiring_audit: None,
     }
 }
 
@@ -91,9 +93,11 @@ pub(crate) fn compose_blind_judge_brief(
     batch_index: usize,
     batch_total: usize,
     missing_followup: Option<&[String]>,
+    wiring_audit: Option<&str>,
 ) -> String {
     let snap = ctx.snap();
-    let facts = extract_run_facts(&snap, snap.council.as_ref());
+    let mut facts = extract_run_facts(&snap, snap.council.as_ref());
+    facts.wiring_audit = wiring_audit.map(ToOwned::to_owned);
     compose_blind_judge_brief_with_facts(
         &ctx.goal,
         &snap,
@@ -151,6 +155,15 @@ pub(crate) fn compose_blind_judge_brief_with_facts(
         for line in fact_lines {
             let _ = writeln!(out, "- {line}");
         }
+    }
+
+    if let Some(a) = facts
+        .wiring_audit
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = write!(out, "\n{a}\n");
     }
 
     out.push('\n');
@@ -308,173 +321,5 @@ fn final_check_lines(snap: &RunSnapshot) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use swarm_core::ids::{CommitSha, RepoId, RunId, TreeOid};
-    use swarm_core::scheduler::RunSnapshot;
-    use swarm_core::types::{BudgetConfig, ModelFamily, Rigour};
-
-    use super::{
-        JudgeBriefFacts, OVERRIDE_REASON_BYTES, compose_blind_judge_brief_with_facts,
-        final_check_lines, run_fact_lines,
-    };
-    use crate::review_input::{ReviewFile, ReviewPacket};
-
-    #[test]
-    fn override_reason_is_bounded_in_the_judge_brief() -> Result<(), Box<dyn std::error::Error>> {
-        let mut snap = RunSnapshot::new(
-            RepoId::parse("repo")?,
-            RunId::parse("run-1")?,
-            Rigour::Fast,
-            CommitSha::parse(&"a".repeat(40))?,
-            TreeOid::parse(&"b".repeat(40))?,
-            vec![ModelFamily::Claude, ModelFamily::OpenAi],
-            Vec::new(),
-            BudgetConfig::default(),
-        )?;
-        snap.cli_override_reason = Some("x".repeat(10 * OVERRIDE_REASON_BYTES));
-        let lines = final_check_lines(&snap);
-        let line = lines.last().ok_or("no override line")?;
-        assert!(
-            line.len() < 2 * OVERRIDE_REASON_BYTES,
-            "{} bytes",
-            line.len()
-        );
-        assert!(line.ends_with("[truncated]"));
-        Ok(())
-    }
-
-    #[test]
-    fn run_facts_print_only_when_present_and_stay_blind() -> Result<(), Box<dyn std::error::Error>>
-    {
-        assert_eq!(
-            run_fact_lines(&JudgeBriefFacts::default()),
-            Vec::<String>::new()
-        );
-        let facts = JudgeBriefFacts {
-            baseline_failures: vec!["cargo test: 2 existing tests failing".to_owned()],
-            family_rule_overrides: 1,
-            reduced_council: Some((2, 3)),
-        };
-        let lines = run_fact_lines(&facts);
-        assert_eq!(lines.len(), 3);
-        assert!(lines[0].contains("baseline check failure"));
-        assert!(lines[1].contains("overridden by owner for 1 reassignment"));
-        assert!(lines[2].contains("2 of 3 configured judge"));
-        let snap = RunSnapshot::new(
-            RepoId::parse("repo")?,
-            RunId::parse("run-2")?,
-            Rigour::Fast,
-            CommitSha::parse(&"a".repeat(40))?,
-            TreeOid::parse(&"b".repeat(40))?,
-            vec![ModelFamily::Claude, ModelFamily::OpenAi],
-            Vec::new(),
-            BudgetConfig::default(),
-        )?;
-        let packet = ReviewPacket {
-            hand_written: vec![ReviewFile {
-                path: "src/lib.rs".to_owned(),
-                added_lines: Some(1),
-                deleted_lines: Some(0),
-                is_binary: false,
-                diff: "diff --git a/src/lib.rs b/src/lib.rs\n+pub fn x() {}\n".to_owned(),
-            }],
-            generated: Vec::new(),
-        };
-        let batches = packet.batches(1024);
-        let brief = compose_blind_judge_brief_with_facts(
-            "Ship feature",
-            &snap,
-            &facts,
-            &packet,
-            &batches[0],
-            1,
-            1,
-            None,
-        );
-        assert!(brief.contains("## Run facts"));
-        for forbidden in [
-            "claude",
-            "codex",
-            "gemini",
-            "anthropic",
-            "openai",
-            "judge-1-1",
-        ] {
-            assert!(
-                !brief.to_ascii_lowercase().contains(forbidden),
-                "brief leaked {forbidden}"
-            );
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn full_later_round_ignores_prior_reduced_councils_and_followup_brief_names_subset()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use swarm_core::controls::ReducedCouncilRecord;
-        use swarm_core::council::CouncilRound;
-        use swarm_core::ids::MemberName;
-
-        let mut snap = RunSnapshot::new(
-            RepoId::parse("repo")?,
-            RunId::parse("run-3")?,
-            Rigour::Standard,
-            CommitSha::parse(&"a".repeat(40))?,
-            TreeOid::parse(&"b".repeat(40))?,
-            vec![ModelFamily::Claude, ModelFamily::OpenAi],
-            Vec::new(),
-            BudgetConfig::default(),
-        )?;
-        snap.reduced_councils.push(ReducedCouncilRecord {
-            round_id: "council-1".to_owned(),
-            configured_judges: 2,
-            active_judges: 1,
-            dropped_judges: Vec::new(),
-            degraded_single_family: true,
-        });
-        let full_round = CouncilRound::new(
-            "council-2".to_owned(),
-            CommitSha::parse(&"c".repeat(40))?,
-            TreeOid::parse(&"d".repeat(40))?,
-            1,
-            3,
-            vec![
-                (MemberName::parse("judge-2-1")?, ModelFamily::Claude),
-                (MemberName::parse("judge-2-2")?, ModelFamily::OpenAi),
-            ],
-            false,
-        )?;
-        let facts = super::extract_run_facts(&snap, Some(&full_round));
-        assert_eq!(facts.reduced_council, None);
-
-        let packet = ReviewPacket {
-            hand_written: ["src/one.rs", "src/two.rs"]
-                .into_iter()
-                .map(|p| ReviewFile {
-                    path: p.to_owned(),
-                    added_lines: Some(1),
-                    deleted_lines: Some(0),
-                    is_binary: false,
-                    diff: format!("diff --git a/{p} b/{p}\n+pub fn x() {{}}\n"),
-                })
-                .collect(),
-            generated: Vec::new(),
-        };
-        let missing = vec!["src/two.rs".to_owned()];
-        let batches = packet.batches_for_paths(&missing, 1024);
-        assert_eq!(batches.len(), 1);
-        let brief = compose_blind_judge_brief_with_facts(
-            "Ship feature",
-            &snap,
-            &facts,
-            &packet,
-            &batches[0],
-            1,
-            1,
-            Some(&missing),
-        );
-        assert!(!brief.contains("Every hand-written changed file's complete diff"));
-        assert!(brief.contains("remaining hand-written file(s) (`src/two.rs`)"));
-        Ok(())
-    }
-}
+#[path = "council_brief_tests.rs"]
+mod tests;

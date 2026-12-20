@@ -29,4 +29,5 @@ mod support;
 mod surface;
 mod swarms;
 mod tweak_mcp;
+mod wiring_check;
 mod worktree_cleanup;

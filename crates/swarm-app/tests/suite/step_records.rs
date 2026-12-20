@@ -35,9 +35,15 @@ fn respond(req: &TurnRequest) -> Result<TurnOutcome, DriverError> {
             r#"{"tickets":[{"id":"t1","title":"Ticket t1","goal":"build t1","owned_paths":["src/t1.*"],"covers_requirements":["R1"],"must_haves":["m1","m2"],"acceptance_scenarios":["s1","s2","s3"]}]}"#
         }
         (RoleId::Builder, _) => {
-            std::fs::write(Path::new(&req.workspace_path).join("src/t1.txt"), "done\n")
-                .map_err(|e| DriverError::Protocol(e.to_string()))?;
-            r#"{"summary":"built"}"#
+            std::fs::write(
+                Path::new(&req.workspace_path).join("src/t1.txt"),
+                "done\ncheck() { grep -q \"$2\" \"$1\"; }\n\
+                 test_s1() { check src/base.txt base; }\n\
+                 test_s2() { check src/base.txt base; }\n\
+                 test_s3() { check src/base.txt base; }\n",
+            )
+            .map_err(|e| DriverError::Protocol(e.to_string()))?;
+            r#"{"summary":"built","scenario_tests":[{"scenario":"s1","test":"test_s1"},{"scenario":"s2","test":"test_s2"},{"scenario":"s3","test":"test_s3"}]}"#
         }
         (RoleId::Verifier, Some(VerifierLens::PlanReview)) => r#"{"verdict":"approve"}"#,
         (RoleId::Verifier, Some(VerifierLens::BlindJudge)) => {

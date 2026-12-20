@@ -89,12 +89,29 @@ fn diamond_plan() -> serde_json::Value {
 fn write_ticket_file(req: &TurnRequest, summary: &str) -> Result<TurnOutcome, DriverError> {
     let ws = Path::new(&req.workspace_path);
     let id = req.member.as_str().trim_start_matches("build-");
-    let file_stem = id.replace('-', "_");
-    let rel = format!("src/{file_stem}.rs");
-    write(ws, &rel, &format!("pub fn {file_stem}() {{}}\n")).map_err(io_err)?;
+    let stem = id.replace('-', "_");
+    let scenarios = crate::support::prompt_scenarios(&req.prompt);
+    let (test_code, refs) = if ws.join(format!("tests/{id}.sh")).exists() {
+        let r = scenarios
+            .iter()
+            .enumerate()
+            .map(|(i, s)| json!({"scenario": s, "test": format!("test_{stem}_{i}")}))
+            .collect();
+        (String::new(), serde_json::Value::Array(r))
+    } else if scenarios.is_empty() {
+        (String::new(), json!([]))
+    } else {
+        crate::support::rust_scenario_tests(&scenarios)
+    };
+    write(
+        ws,
+        &format!("src/{stem}.rs"),
+        &format!("pub fn {stem}() {{}}\n{test_code}"),
+    )
+    .map_err(io_err)?;
     Ok(MockDriverExecutor::completed(
         &format!("sess-{}", req.member),
-        &json!({ "summary": summary }).to_string(),
+        &json!({ "summary": summary, "scenario_tests": refs }).to_string(),
         UsageMetrics::default(),
     ))
 }
@@ -276,14 +293,7 @@ async fn formal_leaf_diff_review_emits_run_level_wiring_contracts() -> Res<()> {
                     ]
                 }),
             )),
-            (RoleId::SpecAuthor, _) => {
-                let ws = Path::new(&req.workspace_path);
-                let id = req.member.as_str().trim_start_matches("spec-");
-                let spec_rel = format!("tests/{id}.sh");
-                let body = format!("check() {{ test -f \"$1\"; }}\ncheck src/{id}.rs\n");
-                write(ws, &spec_rel, &body).map_err(io_err)?;
-                Ok(ok_json("sess-spec", &json!({ "test_paths": [spec_rel] })))
-            }
+            (RoleId::SpecAuthor, _) => crate::support::traced_spec_author_reply(req),
             (RoleId::Builder, _) => write_ticket_file(req, "built"),
             _ => respond(req, &script),
         }

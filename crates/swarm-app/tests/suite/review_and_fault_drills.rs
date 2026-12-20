@@ -76,11 +76,28 @@ fn two_file_mock(with_sqlx: bool, incomplete_j1: bool) -> Arc<MockDriverExecutor
                     write(ws, ".sqlx/query-1.json", "{\"query\":\"select 1\"}\n")
                         .map_err(|e| DriverError::Protocol(e.to_string()))?;
                 }
-                write(ws, "src/a.rs", "pub fn a() -> u8 { 1 }\n")
-                    .map_err(|e| DriverError::Protocol(e.to_string()))?;
+                write(
+                    ws,
+                    "src/a.rs",
+                    "pub fn a() -> u8 { 1 }\n\
+                     #[cfg(test)]\nmod tests {\n\
+                     #[test] fn test_works() { assert_eq!(super::a(), 1); }\n\
+                     #[test] fn test_edge() { assert_eq!(super::a(), 1); }\n\
+                     #[test] fn test_err() { assert_ne!(super::a(), 0); }\n\
+                     }\n",
+                )
+                .map_err(|e| DriverError::Protocol(e.to_string()))?;
                 write(ws, "src/b.rs", "pub fn b() -> u8 { 2 }\n")
                     .map_err(|e| DriverError::Protocol(e.to_string()))?;
-                r#"{"summary":"done"}"#.to_owned()
+                serde_json::json!({
+                    "summary": "done",
+                    "scenario_tests": [
+                        {"scenario": "works", "test": "test_works"},
+                        {"scenario": "edge", "test": "test_edge"},
+                        {"scenario": "err", "test": "test_err"},
+                    ]
+                })
+                .to_string()
             }
             (RoleId::Verifier, Some(VerifierLens::PlanReview)) => {
                 r#"{"verdict":"approve"}"#.to_owned()

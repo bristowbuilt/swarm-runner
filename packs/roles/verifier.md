@@ -70,10 +70,16 @@ meets the ticket goal and acceptance scenarios, stays in scope, and has no bug y
   dependent ticket's `owned_paths`.
 
 Also verify that:
+- Check every symbol listed under `## Mechanical Wiring Audit` against
+  `Non-Goals (Out of Scope — Do Not Demand)` (`RunSpecBrief.non_goals`) or, on non-leaf
+  tickets, downstream dependent `owned_paths` in
+  `Downstream Consumers & Contract Expectations`. Reject and flag any remaining unwired
+  symbol as `P1`.
 - Every newly introduced public ViewModel/Offline/Client/Store/Controller action or command
   method has at least one non-test caller in production source (flag unwired entry points as
   P1 and reject), except for non-leaf producer APIs whose caller lives in a downstream
-  dependent ticket's `owned_paths` as noted above.
+  dependent ticket's `owned_paths` as noted above or that are excluded by
+  `RunSpecBrief.non_goals`.
 - Existing baseline verification or acceptance test harnesses are not edited or weakened unless
   explicitly authorized by the ticket goal.
 Generated/vendored files are listed in the manifest and do not need line-by-line review; you
@@ -102,9 +108,15 @@ Audit every ticket's `acceptance_scenarios` and run this **App-Wiring & Lifecycl
 - **Project & build manifest registration**: every new source/resource/migration file is wired
   into the real app shell (router, DI, entry point) and registered in project/build/codegen
   manifests (`project.pbxproj`, `project.yml`, `Cargo.toml`), not dead code tested in isolation.
-- **Wired public entry points (no dead actions)**: every newly introduced public
-  ViewModel/Offline/Client/Store/Controller action or command method has at least one non-test
-  caller in production source; flag unwired entry points as P1.
+- **Wired public entry points (no dead actions)**: check every symbol listed under
+  `## Mechanical Wiring Audit` against `Non-Goals (Out of Scope — Do Not Demand)`
+  (`RunSpecBrief.non_goals`). Every newly introduced public
+  ViewModel/Offline/Client/Store/Controller action or command method must have at least one
+  non-test caller in production source; file any unwired symbol not excluded by
+  `RunSpecBrief.non_goals` as `P1`.
+- **State-trap / reversibility**: verify that a user cannot enter any non-terminal open,
+  pending, or requested state with no reachable UI action to cancel, withdraw, or replace it
+  (including dual-flag interactions such as `is_self_coached` + open ask).
 - **Baseline harness integrity**: existing baseline verification or acceptance test harnesses
   must not be edited or weakened unless explicitly authorized by the ticket goal.
 

@@ -13,8 +13,8 @@ use swarm_core::gates::DecisionKind;
 use swarm_core::ids::MemberName;
 use swarm_core::ports::{TurnOutcome, TurnRequest};
 use swarm_core::scheduler::{PauseReason, RunState};
-use swarm_core::types::{Rigour, RoleId, UsageMetrics, VerifierLens};
-use swarm_drivers::{DriverError, MockDriverExecutor};
+use swarm_core::types::{Rigour, RoleId, VerifierLens};
+use swarm_drivers::DriverError;
 
 use crate::common::{
     Harness, Res, Script, WAIT, commit_all, manifest_review_files, respond, spec, write,
@@ -48,10 +48,15 @@ async fn large_change_with_generated_files_first_delivers_all_code_and_records_c
                 write(ws, "gen/attr.txt", &"ATTR_GEN_BODY\n".repeat(200)).map_err(io_err)?;
                 write(ws, "custom_gen/out.dat", &"CUSTOM_GEN_BODY\n".repeat(200))
                     .map_err(io_err)?;
+                let (tests, refs) = crate::support::rust_scenario_tests(&[
+                    "s1".to_owned(),
+                    "s2".to_owned(),
+                    "s3".to_owned(),
+                ]);
                 write(
                     ws,
                     "src/alpha.rs",
-                    "pub const ALPHA: &str = \"ALPHA_SENTINEL_123\";\n",
+                    &format!("pub const ALPHA: &str = \"ALPHA_SENTINEL_123\";\n{tests}"),
                 )
                 .map_err(io_err)?;
                 write(
@@ -60,10 +65,9 @@ async fn large_change_with_generated_files_first_delivers_all_code_and_records_c
                     "pub const ZETA: &str = \"ZETA_SENTINEL_456\";\n",
                 )
                 .map_err(io_err)?;
-                Ok(MockDriverExecutor::completed(
+                Ok(ok_json(
                     "sess-build",
-                    r#"{"summary":"wrote generated and source files"}"#,
-                    UsageMetrics::default(),
+                    &serde_json::json!({"summary":"wrote generated and source files","scenario_tests":refs}),
                 ))
             }
             _ => respond(req, &script),
@@ -179,7 +183,7 @@ async fn large_hand_written_diff_over_200kb_is_not_clipped_for_diff_review_or_ju
             (RoleId::Coordinator, _) if is_spec_brief_turn(req) => Ok(spec_brief_reply()),
             (RoleId::Coordinator, _) => Ok(ok_json(
                 "sess-coord",
-                &serde_json::json!({ "tickets": [{ "id": "big", "title": "Large change", "goal": "write >200KB", "owned_paths": ["src/**", "tests/big.sh"], "covers_requirements": ["R1"], "must_haves": ["m1", "m2"], "acceptance_scenarios": ["big-1", "big-2", "big-3"] }] }),
+                &serde_json::json!({ "tickets": [{ "id": "big", "title": "Large change", "goal": "write >200KB", "owned_paths": ["src/**", "tests/big.sh"], "covers_requirements": ["R1"], "must_haves": ["m1", "m2"], "acceptance_scenarios": ["scenario-big-happy", "scenario-big-offline", "scenario-big-nav"] }] }),
             )),
             (RoleId::Builder, _) => {
                 let f1 = format!(
@@ -193,10 +197,9 @@ async fn large_hand_written_diff_over_200kb_is_not_clipped_for_diff_review_or_ju
                 write(ws, "src/big.txt", "done-big\n").map_err(io_err)?;
                 write(ws, "src/part1.rs", &f1).map_err(io_err)?;
                 write(ws, "src/part2.rs", &f2).map_err(io_err)?;
-                Ok(MockDriverExecutor::completed(
+                Ok(ok_json(
                     "sess-build",
-                    r#"{"summary":"wrote 230KB"}"#,
-                    UsageMetrics::default(),
+                    &serde_json::json!({"summary":"wrote 230KB","scenario_tests":crate::support::scenario_tests_json("big")}),
                 ))
             }
             (RoleId::Verifier, Some(VerifierLens::DiffReview)) => Ok(ok_json(

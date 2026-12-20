@@ -95,6 +95,13 @@ fn ticket_schema() -> Value {
     )
 }
 
+fn scenario_tests_schema() -> Value {
+    arr(&obj(
+        &[("scenario", ty("string")), ("test", ty("string"))],
+        &["scenario", "test"],
+    ))
+}
+
 fn criterion_verdict_schema() -> Value {
     json!({
         "oneOf": [
@@ -143,10 +150,20 @@ pub(crate) fn tool_input_schema(tool: &str) -> Value {
         ),
         "escalate" => obj(&[("reason", ty("string"))], &["reason"]),
         SUBMIT_SPEC => obj(
-            &[("test_paths", str_arr()), ("non_goals", str_arr())],
+            &[
+                ("test_paths", str_arr()),
+                ("non_goals", str_arr()),
+                ("scenario_tests", scenario_tests_schema()),
+            ],
             &["test_paths"],
         ),
-        SUBMIT_BUILD => obj(&[("summary", ty("string"))], &["summary"]),
+        SUBMIT_BUILD => obj(
+            &[
+                ("summary", ty("string")),
+                ("scenario_tests", scenario_tests_schema()),
+            ],
+            &["summary"],
+        ),
         SUBMIT_SPEC_VERDICT => obj(
             &[
                 ("correctness", criterion_verdict_schema()),
@@ -291,7 +308,9 @@ mod tests {
 
     use super::tool_input_schema;
     use crate::mcp_tools::SUBMIT_SPEC_BRIEF;
-    use crate::prompts::{SUBMIT_AUDIT_VERDICTS, SUBMIT_PLAN, SUBMIT_PLAN_REVIEW};
+    use crate::prompts::{
+        SUBMIT_AUDIT_VERDICTS, SUBMIT_BUILD, SUBMIT_PLAN, SUBMIT_PLAN_REVIEW, SUBMIT_SPEC,
+    };
 
     #[test]
     fn submit_audit_verdicts_schema_exposes_optional_duplicate_of() {
@@ -340,5 +359,26 @@ mod tests {
             "array"
         );
         assert_eq!(review["properties"]["issues"]["type"], "array");
+    }
+
+    #[test]
+    fn submit_build_and_submit_spec_expose_optional_scenario_tests() {
+        for (tool, required) in [
+            (SUBMIT_BUILD, json!(["summary"])),
+            (SUBMIT_SPEC, json!(["test_paths"])),
+        ] {
+            let schema = tool_input_schema(tool);
+            assert_eq!(schema["required"], required, "{tool}");
+            let st = &schema["properties"]["scenario_tests"];
+            assert_eq!(st["type"], "array", "{tool}");
+            assert_eq!(st["items"]["type"], "object", "{tool}");
+            assert_eq!(
+                st["items"]["required"],
+                json!(["scenario", "test"]),
+                "{tool}"
+            );
+            assert_eq!(st["items"]["properties"]["scenario"]["type"], "string");
+            assert_eq!(st["items"]["properties"]["test"]["type"], "string");
+        }
     }
 }
