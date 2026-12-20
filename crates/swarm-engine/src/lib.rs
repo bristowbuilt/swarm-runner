@@ -45,6 +45,8 @@ mod review_input;
 mod runtime;
 #[cfg(test)]
 mod runtime_tests;
+#[allow(dead_code, reason = "wired by downstream engine-integration-seam")]
+mod scenario_check;
 mod spec_grounding;
 mod supervisor;
 mod sync;
