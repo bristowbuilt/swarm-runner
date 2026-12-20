@@ -71,8 +71,15 @@ export const api = {
 
   listRepos: () => req<{ repos: HubRepoEntry[] }>("GET", "/api/repos"),
   addRepo: (path: string, name?: string | null) => req<HubRepoEntry>("POST", "/api/repos", { path, name: name ?? null }),
-  patchRepo: (id: string, body: { github_enabled?: boolean; default_base_branch?: string }) =>
-    req<HubRepoEntry>("PATCH", `/api/repos/${enc(id)}`, body),
+  patchRepo: (
+    id: string,
+    body: {
+      github_enabled?: boolean;
+      auto_land_pr?: boolean;
+      auto_babysit_pr?: boolean;
+      default_base_branch?: string;
+    },
+  ) => req<HubRepoEntry>("PATCH", `/api/repos/${enc(id)}`, body),
   deleteRepo: (id: string) => req<{ deleted: true }>("DELETE", `/api/repos/${enc(id)}`),
 
   listRuns: (repo_id?: string) => req<{ runs: HubRunEntry[] }>("GET", `/api/runs${q({ repo_id })}`),
