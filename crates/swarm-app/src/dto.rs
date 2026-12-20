@@ -10,7 +10,7 @@ use swarm_core::council::CouncilRound;
 use swarm_core::gates::ProofRecord;
 use swarm_core::ids::{CommitSha, MemberName, RepoId, RunId, TreeOid};
 use swarm_core::ports::{CheckStatus, DriverKind};
-use swarm_core::scheduler::RunSnapshot;
+use swarm_core::scheduler::{RunSnapshot, RunState};
 use swarm_core::types::{MemberRecord, Rigour};
 use swarm_drivers::providers::ProviderHealth;
 use swarm_github::PrAction;
@@ -333,6 +333,8 @@ pub struct StepsResponse {
     pub steps: Vec<StepRecord>,
     #[serde(default)]
     pub controls: RunControlsView,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_state: Option<RunState>,
 }
 
 /// One step of a run. Ids are positional (`proof-<n>`, `turn-<n>`, from 1): both tables only

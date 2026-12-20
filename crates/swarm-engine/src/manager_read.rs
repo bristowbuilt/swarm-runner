@@ -101,11 +101,23 @@ impl EngineManager {
         repo_id: Option<&RepoId>,
     ) -> Result<Vec<HubRunEntry>, EngineError> {
         self.reap().await;
-        Ok(self.shared.hub.list_runs(repo_id).await?)
+        let mut runs = self.shared.hub.list_runs(repo_id).await?;
+        for run in &mut runs {
+            self.hydrate_run_entry(run).await;
+        }
+        Ok(runs)
     }
 
     pub async fn get_run(&self, run_id: &RunId) -> Result<HubRunEntry, EngineError> {
-        self.run_entry(run_id).await
+        let mut entry = self.run_entry(run_id).await?;
+        self.hydrate_run_entry(&mut entry).await;
+        Ok(entry)
+    }
+
+    async fn hydrate_run_entry(&self, entry: &mut HubRunEntry) {
+        if let Ok(snap) = self.snapshot(&entry.id).await {
+            entry.unreported_cost_turns = snap.unreported_cost_turns;
+        }
     }
 
     pub async fn list_decisions(
@@ -117,8 +129,18 @@ impl EngineManager {
 
     /// The run's members (never their MCP tokens).
     pub async fn list_members(&self, run_id: &RunId) -> Result<Vec<MemberRecord>, EngineError> {
-        let rows = self.run_store(run_id).await?.list_members().await?;
-        Ok(rows.into_iter().map(|row| row.record).collect())
+        let store = self.run_store(run_id).await?;
+        let rows = store.list_members().await?;
+        let mut members: Vec<MemberRecord> = rows.into_iter().map(|row| row.record).collect();
+        if let Ok(ctx) = self.live(run_id).await {
+            ctx.member_activity.overlay(&mut members);
+        }
+        if members.iter().any(|m| m.last_activity_at.is_none())
+            && let Ok(turns) = store.list_turn_usage(false).await
+        {
+            crate::member_activity::overlay_turn_usage(&mut members, &turns);
+        }
+        Ok(members)
     }
 
     run_store_read! {

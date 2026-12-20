@@ -342,6 +342,7 @@ fn run_from_row(row: &Row<'_>) -> Result<HubRunEntry, StoreError> {
         total_input_tokens: c.uint("total_input_tokens")?,
         total_output_tokens: c.uint("total_output_tokens")?,
         total_cost_usd: c.opt_real("total_cost_usd")?,
+        unreported_cost_turns: 0,
         created_at_utc: c.text("created_at")?,
         updated_at_utc: c.text("updated_at")?,
         finished_at_utc: c.opt_text("finished_at")?,

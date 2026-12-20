@@ -18,6 +18,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use crate::env_driver::RunEnvMap;
 use crate::error::EngineError;
 use crate::mcp_server::AgentMcpServer;
+use crate::member_activity::MemberActivityTracker;
 use crate::model_router::ModelChoice;
 use crate::options::{EngineOptions, spec_test_commands_for_paths};
 use crate::runtime::RunRuntime;
@@ -136,6 +137,7 @@ pub(crate) fn start_run(
         cancel: watch::channel(false).0,
         state: watch::channel(state).0,
         member_locks: Mutex::new(HashMap::new()),
+        member_activity: MemberActivityTracker::new(),
         failover_excluded: Mutex::new(HashMap::new()),
         fix_heads: Mutex::new(Vec::new()),
         exc_lock: tokio::sync::Mutex::new(()),
@@ -222,6 +224,7 @@ pub(crate) struct RunCtx {
     pub cancel: watch::Sender<bool>,
     pub state: watch::Sender<RunState>,
     pub member_locks: Mutex<HashMap<MemberName, Arc<tokio::sync::Mutex<()>>>>,
+    pub member_activity: MemberActivityTracker,
     /// Per-member models excluded by in-run `auto_failover` so parking across a pause preserves
     /// a pending failover choice when the held action re-spawns on resume.
     pub failover_excluded: Mutex<HashMap<MemberName, Vec<ModelChoice>>>,

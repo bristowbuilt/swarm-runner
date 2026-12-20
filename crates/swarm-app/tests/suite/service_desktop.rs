@@ -233,6 +233,7 @@ fn run(id: &str, repo: &str, state: RunState) -> Res<HubRunEntry> {
         total_input_tokens: 0,
         total_output_tokens: 0,
         total_cost_usd: None,
+        unreported_cost_turns: 0,
         created_at_utc: "2026-01-01T00:00:00Z".to_owned(),
         updated_at_utc: "2026-01-01T00:00:00Z".to_owned(),
         finished_at_utc: None,
@@ -339,5 +340,155 @@ fn tray_summary_and_notifications_fire_once_per_transition() -> Res<()> {
         run_id: None,
     };
     assert_eq!(format_deep_link_fragment(&target), "#desktop?repo=a%20b");
+    Ok(())
+}
+
+async fn nocost_service(
+    repo: &Path,
+    home: &Path,
+    hold: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Res<swarm_app::AppService> {
+    use std::sync::{Arc, atomic::Ordering};
+    use swarm_core::{ports::DriverKind, types::UsageMetrics};
+
+    crate::common::init_git_repo(repo, None)?;
+    crate::common::write(repo, ".swarm.toml", "[project]\njigs = [\"sh\"]\n")?;
+    crate::common::write(repo, ".swarm/jigs/sh/check", "#!/bin/sh\nexit 0\n")?;
+    crate::common::write(repo, "src/base.txt", "base\n")?;
+    crate::common::git(repo, &["add", "-A"])?;
+    crate::common::git(repo, &["commit", "-q", "-m", "initial"])?;
+    crate::common::write(
+        home,
+        "owner-config.toml",
+        "[sandbox]\nmode = \"off\"\n[models.default]\ndriver = \"claude_cli\"\nprovider = \"anthropic\"\nmodel = \"claude-sonnet\"\n",
+    )?;
+    let opts = crate::common::base_engine_opts(home, vec![DriverKind::ClaudeCli]);
+    let driver = swarm_drivers::MockDriverExecutor::with_handler(move |req| {
+        let start = std::time::Instant::now();
+        while hold.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::fs::write(Path::new(&req.workspace_path).join("src/tweak.txt"), "ok\n")
+            .map_err(|e| swarm_drivers::DriverError::Protocol(e.to_string()))?;
+        Ok(swarm_drivers::MockDriverExecutor::completed(
+            "sess-nocost",
+            r#"{"summary":"built without cost"}"#,
+            UsageMetrics {
+                input_tokens: 42,
+                output_tokens: 7,
+                cost_usd: None,
+                ..UsageMetrics::default()
+            },
+        ))
+    });
+    Ok(swarm_app::AppService::open(
+        opts,
+        Arc::new(driver),
+        swarm_checks::ProjectCheckRegistry::new(),
+        Arc::new(swarm_github::MockGithubClient::new()) as Arc<dyn swarm_github::GithubClient>,
+    )
+    .await?)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_activity_unreported_cost_and_steps_run_state() -> Res<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use swarm_core::types::{MemberRecord, MemberState};
+
+    let tmp = tempfile::tempdir()?;
+    let (repo, home) = (tmp.path().join("repo"), tmp.path().join("hub"));
+    let hold = Arc::new(AtomicBool::new(true));
+    let service = nocost_service(&repo, &home, Arc::clone(&hold)).await?;
+    let launched =
+        crate::common::register_and_launch(&service, &repo, false, "Obs", Rigour::Tweak, None)
+            .await?;
+
+    let start = std::time::Instant::now();
+    let working = loop {
+        let snap = service.run_snapshot(&launched.run_id).await?;
+        if let Some(m) = snap
+            .members
+            .iter()
+            .find(|m| m.state == MemberState::Working)
+        {
+            break m.clone();
+        }
+        assert!(start.elapsed() < Duration::from_secs(30), "no working");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert!(
+        working
+            .current_turn_started_at
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+            && working
+                .last_activity_at
+                .as_deref()
+                .is_some_and(|s| !s.is_empty())
+    );
+    assert_eq!(
+        service
+            .inspect_steps(&launched.run_id, None)
+            .await?
+            .run_state,
+        Some(RunState::Running)
+    );
+
+    hold.store(false, Ordering::SeqCst);
+    let done = crate::common::wait_snapshot(&service, &launched.run_id, |s| {
+        s.state == RunState::Completed
+    })
+    .await?;
+    let finished = done
+        .members
+        .iter()
+        .find(|m| m.name == working.name)
+        .ok_or("missing member")?;
+    assert_eq!(
+        (finished.state, &finished.current_turn_started_at),
+        (MemberState::Waiting, &None)
+    );
+    assert!(
+        finished
+            .last_activity_at
+            .as_deref()
+            .is_some_and(|s| !s.is_empty())
+    );
+    let unc = done.snapshot.unreported_cost_turns;
+    assert!(unc >= 1 && done.run.unreported_cost_turns == unc);
+    let listed = service.list_runs(None).await?;
+    let found = listed
+        .runs
+        .iter()
+        .find(|r| r.id == launched.run_id)
+        .ok_or("missing")?;
+    assert_eq!(found.unreported_cost_turns, unc);
+
+    let all_steps = service.inspect_steps(&launched.run_id, None).await?;
+    assert_eq!(all_steps.run_state, Some(RunState::Completed));
+    let first_id = all_steps.steps.first().ok_or("no steps")?.id().to_owned();
+    let one = service
+        .inspect_steps(&launched.run_id, Some(&first_id))
+        .await?;
+    assert_eq!(
+        (one.run_state, one.steps.len()),
+        (Some(RunState::Completed), 1)
+    );
+
+    let legacy_member: MemberRecord = serde_json::from_value(serde_json::json!({
+        "name": "b1", "role": "builder", "lens": null, "blinded": false, "ticket_id": null,
+        "provider": "anthropic", "model": "claude", "worktree_path": null, "state": "waiting",
+        "session_id": null, "turns_used": 1
+    }))?;
+    assert!(
+        legacy_member.current_turn_started_at.is_none() && legacy_member.last_activity_at.is_none()
+    );
+    let legacy_steps: swarm_app::StepsResponse =
+        serde_json::from_value(serde_json::json!({"steps": []}))?;
+    assert_eq!(legacy_steps.run_state, None);
+    service.shutdown().await;
     Ok(())
 }

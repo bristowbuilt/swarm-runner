@@ -120,7 +120,10 @@ impl RunCtx {
                 .sync_routed_member(spec, &excluded, &mut active)
                 .await?;
             let attempt_start = Instant::now();
+            let activity_guard = self.member_activity.start_turn(&spec.member);
             let mut result = self.attempt(spec, cur_record, cur_choice).await;
+            drop(activity_guard);
+            self.member_activity.apply_to_record(cur_record);
             let elapsed_ms = u64::try_from(attempt_start.elapsed().as_millis()).unwrap_or(u64::MAX);
             let mcp_submission = self.mcp.end_turn(&spec.member);
             if mcp_submission.is_some() {
@@ -288,6 +291,8 @@ impl RunCtx {
             state: MemberState::Waiting,
             session_id: None,
             turns_used: 0,
+            current_turn_started_at: None,
+            last_activity_at: None,
         });
         if spec.blinded || record.provider != choice.provider || record.model != choice.model {
             record.session_id = None;
@@ -309,6 +314,7 @@ impl RunCtx {
         choice: &ModelChoice,
     ) -> Result<TurnRequest, EngineError> {
         record.state = MemberState::Working;
+        self.member_activity.apply_to_record(record);
         // Stable per member: warm ACP/Pi workers keep the MCP config they were started with.
         let existing = self.store.get_member(&spec.member).await?;
         let session_cost_usd = match (&record.session_id, &existing) {

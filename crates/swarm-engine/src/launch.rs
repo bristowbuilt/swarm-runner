@@ -226,6 +226,7 @@ async fn record_run(
         total_input_tokens: 0,
         total_output_tokens: 0,
         total_cost_usd: None,
+        unreported_cost_turns: snapshot.unreported_cost_turns,
         created_at_utc: now.clone(),
         updated_at_utc: now,
         finished_at_utc: None,

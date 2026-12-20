@@ -32,6 +32,7 @@ mod mcp_server;
 #[cfg(test)]
 mod mcp_tests;
 mod mcp_tools;
+mod member_activity;
 mod merge;
 mod model_controls;
 mod model_router;
