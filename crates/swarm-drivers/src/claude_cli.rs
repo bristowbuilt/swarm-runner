@@ -44,7 +44,8 @@ pub fn build_args(req: &TurnRequest) -> Vec<String> {
     if !model.is_empty() {
         args.extend(["--model".to_owned(), model.to_owned()]);
     }
-    if let Some(session) = req.session_id.as_deref().map(str::trim)
+    if !req.blinded
+        && let Some(session) = req.session_id.as_deref().map(str::trim)
         && !session.is_empty()
     {
         args.extend(["--resume".to_owned(), session.to_owned()]);

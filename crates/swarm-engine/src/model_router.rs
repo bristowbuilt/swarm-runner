@@ -380,12 +380,7 @@ fn zero_config_lens_choice(
             if req.want_family == Some(&ModelFamily::Gemini)
                 && available.contains(&DriverKind::Acp) =>
         {
-            ModelChoice::from_override(&RoleModelOverride {
-                driver: DriverKind::Acp,
-                provider: "antigravity".to_owned(),
-                model: "gemini-4-carbon-high".to_owned(),
-                command: None,
-            })
+            ModelChoice::from_override(&default_model_for(DriverKind::Acp))
         }
         Some(VerifierLens::TraceAudit) if available.contains(&DriverKind::ClaudeCli) => {
             ModelChoice::from_override(&default_model_for(DriverKind::ClaudeCli))

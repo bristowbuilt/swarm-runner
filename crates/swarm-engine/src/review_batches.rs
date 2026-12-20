@@ -57,6 +57,22 @@ pub(crate) fn multi_batch_reply_reminder(batch: &DiffBatch, idx: usize, total: u
     )
 }
 
+/// Concise fresh-context reminder appended to multi-batch blind judge turns so each isolated
+/// batch only claims findings and `reviewed_files` for the diff shown in this turn.
+pub(crate) fn stateless_blind_batch_note(idx: usize, total: usize) -> String {
+    let scope = if total > 1 {
+        format!("batch {idx} of {total}")
+    } else {
+        "this partial diff batch".to_owned()
+    };
+    format!(
+        "\nNOTE (stateless {scope}): Each diff batch runs in a fresh, isolated review \
+         context with no conversation memory of earlier batches. Report findings and \
+         `reviewed_files` ONLY for the files shown in this batch (you may still read any \
+         file in the export directory on disk to check cross-file callers).\n"
+    )
+}
+
 /// Formats one `DiffReview` batch prompt (initial or coverage follow-up), appending
 /// [`multi_batch_reply_reminder`] whenever `total > 1` or a split chunk has `part < total`.
 pub(crate) fn format_diff_review_batch_prompt(
@@ -136,6 +152,9 @@ where
     FStep: FnMut(&mut SchedulerAction, &ReviewLoopState, &S, usize),
     FReply: FnMut(&mut S, T) -> (Vec<String>, bool),
 {
+    if turn.blinded {
+        turn.fresh_session = true;
+    }
     let mut state = ReviewLoopState {
         files: packet.review_paths(),
         generated: packet.generated_paths(),
@@ -298,10 +317,20 @@ where
     for (idx, batch) in batches.iter().enumerate() {
         if idx > 0 || has_prior_followup {
             update_step(&mut turn.step, state, ext, round);
+            if turn.is_stateless() {
+                ctx.shared
+                    .driver
+                    .release_member(&ctx.run_id, &turn.member)
+                    .await;
+            }
         }
         state.shown.extend(batch.shown_paths());
         state.delivered.extend(batch.completed_paths());
         turn.brief = format_batch(batch, idx + 1, batches.len(), missing);
+        if turn.blinded && is_multi_batch_turn(batch, batches.len()) {
+            turn.brief
+                .push_str(&stateless_blind_batch_note(idx + 1, batches.len()));
+        }
         let Some(parsed) = ctx.run_turn_parsed_reply::<T>(turn).await? else {
             return Ok(None);
         };
@@ -334,4 +363,24 @@ where
         }
     }
     Ok(Some(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stateless_blind_batch_note;
+
+    #[test]
+    fn stateless_blind_batch_note_formats_multi_and_partial_scopes() {
+        let multi = stateless_blind_batch_note(2, 4);
+        assert!(multi.contains("NOTE (stateless batch 2 of 4):"), "{multi}");
+        assert!(multi.contains("fresh, isolated review context"), "{multi}");
+        assert!(multi.contains("`reviewed_files` ONLY"), "{multi}");
+
+        let partial = stateless_blind_batch_note(1, 1);
+        assert!(
+            partial.contains("NOTE (stateless this partial diff batch):"),
+            "{partial}"
+        );
+        assert!(partial.contains("export directory on disk"), "{partial}");
+    }
 }

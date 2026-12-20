@@ -301,15 +301,13 @@ done
     );
     assert_eq!(exec.pi_pool().warm_count().await, 0);
 
-    // Blinded turn with a mismatched session_id -> `switch_session` fails -> must also fail.
+    // Blinded turn with a leaked session_id ignores it: never calls `switch_session` and completes.
     let mut blind_switch = scene.request(DriverKind::PiRpc, &fake, "blind-switch")?;
     blind_switch.blinded = true;
     blind_switch.session_id = Some("other-session".to_owned());
     let third = exec.execute_turn(&blind_switch, TURN, idle()).await?;
-    assert!(
-        matches!(third.status, TurnStatus::Failed(ref msg) if msg.contains("align session")),
-        "expected blind align_session failure, got {third:?}"
-    );
+    assert_eq!(third.status, TurnStatus::Completed, "{third:?}");
+    assert_ne!(third.session_id.as_deref(), Some("other-session"));
     assert_eq!(exec.pi_pool().warm_count().await, 0);
 
     // Non-blind turn with an explicit session_id still warns and continues.
@@ -317,6 +315,57 @@ done
     non_blind_switch.session_id = Some("other-session".to_owned());
     let fourth = exec.execute_turn(&non_blind_switch, TURN, idle()).await?;
     assert_eq!(fourth.status, TurnStatus::Completed, "{fourth:?}");
+    exec.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn pi_blind_turn_ignores_leaked_session_id_and_never_calls_switch_session() -> R {
+    let scene = Scene::new()?;
+    let switch_marker = scene.base.join("switch-called");
+    let script = format!(
+        r#"
+sid="pi-sess-$$"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '{{"type":"response","id":"%s","command":"get_state","success":true,"data":{{"sessionId":"%s"}}}}\n' "$id" "$sid" ;;
+    *'"type":"switch_session"'*)
+      touch '{}'
+      printf '{{"type":"response","id":"%s","success":false,"error":"switch forbidden"}}\n' "$id" ;;
+    *'"type":"prompt"'*)
+      printf '{{"type":"response","id":"%s","command":"prompt","success":true}}\n' "$id"
+      printf '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"pid=%s"}}],"usage":{{"input":1,"output":1}}}}}}\n' "$$"
+      printf '{{"type":"agent_end","messages":[]}}\n' ;;
+  esac
+done
+"#,
+        switch_marker.display()
+    );
+    let fake = scene.script("pi-no-switch", &script)?;
+    let exec = LiveDriverExecutor::default();
+
+    let mut req = scene.request(DriverKind::PiRpc, &fake, "batch-1")?;
+    req.blinded = true;
+    req.session_id = Some("leaked-sess".to_owned());
+    let first = exec.execute_turn(&req, TURN, idle()).await?;
+    assert_eq!(first.status, TurnStatus::Completed, "{first:?}");
+    let pid1 = pid(&first.final_text).ok_or("no pid")?.to_owned();
+    assert_ne!(first.session_id.as_deref(), Some("leaked-sess"));
+    assert_eq!(exec.pi_pool().warm_count().await, 0);
+
+    req.prompt = "batch-2".to_owned();
+    let second = exec.execute_turn(&req, TURN, idle()).await?;
+    assert_eq!(second.status, TurnStatus::Completed, "{second:?}");
+    let pid2 = pid(&second.final_text).ok_or("no pid")?.to_owned();
+    assert_ne!(pid1, pid2, "second blind batch must spawn a fresh process");
+    assert_ne!(second.session_id.as_deref(), Some("leaked-sess"));
+    assert!(
+        !switch_marker.exists(),
+        "switch_session must never run on blind turn"
+    );
+    assert_eq!(exec.pi_pool().warm_count().await, 0);
     exec.shutdown().await;
     Ok(())
 }

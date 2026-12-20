@@ -374,3 +374,32 @@ async fn acp_release_member_evicts_only_the_target_member() -> R {
     exec.shutdown().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn acp_blind_turn_ignores_leaked_session_id_and_never_calls_session_load() -> R {
+    let scene = Scene::new()?;
+    let fake = scene.script("agy", FAKE_ACP)?;
+    let exec = LiveDriverExecutor::default();
+
+    let mut req = scene.request(DriverKind::Acp, &fake, "batch-1")?;
+    req.blinded = true;
+    req.session_id = Some("leaked-sess".to_owned());
+    let first = exec.execute_turn(&req, TURN, idle()).await?;
+    assert_eq!(first.status, TurnStatus::Completed, "{first:?}");
+    let pid1 = field(&first.final_text, "pid").ok_or("no pid")?.to_owned();
+    assert_eq!(field(&first.final_text, "loaded"), Some("no"));
+    assert_ne!(first.session_id.as_deref(), Some("leaked-sess"));
+    assert_eq!(exec.acp_pool().warm_count().await, 0);
+
+    req.prompt = "batch-2".to_owned();
+    let second = exec.execute_turn(&req, TURN, idle()).await?;
+    assert_eq!(second.status, TurnStatus::Completed, "{second:?}");
+    let pid2 = field(&second.final_text, "pid").ok_or("no pid")?.to_owned();
+    assert_ne!(pid1, pid2, "second blind batch must spawn a fresh process");
+    assert_eq!(field(&second.final_text, "loaded"), Some("no"));
+    assert_ne!(second.session_id.as_deref(), Some("leaked-sess"));
+    assert_ne!(second.session_id, first.session_id);
+    assert_eq!(exec.acp_pool().warm_count().await, 0);
+    exec.shutdown().await;
+    Ok(())
+}

@@ -153,11 +153,14 @@ async fn align_session(
     session: &mut AcpSession,
     req: &TurnRequest,
 ) -> Result<String, DriverError> {
-    let wanted = req
-        .session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let wanted = (!req.blinded)
+        .then(|| {
+            req.session_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .flatten();
     if let Some(current) = session.session_id.clone()
         && (wanted == Some(current.as_str()) || (wanted.is_none() && !session.used))
     {

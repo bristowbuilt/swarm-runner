@@ -25,7 +25,7 @@
 # - Pass `--models-json` to `swarm-runner run` to override `default`, `roles`,
 #   or `lenses` for a single run without editing config files:
 #   swarm-runner run --repo . --goal "..." --rigour standard \
-#     --models-json '{"default":{"driver":"acp","provider":"antigravity","model":"gemini-4-neon-medium"},"roles":{"verifier":{"driver":"pi_rpc","provider":"deepseek","model":"deepseek/deepseek-flash"}},"lenses":{"blind_judge":{"driver":"acp","provider":"antigravity","model":"gemini-4-carbon-high"},"trace_audit":{"driver":"claude_cli","provider":"anthropic","model":"opus"}}}'
+#     --models-json '{"default":{"driver":"acp","provider":"antigravity","model":"gemini-4-neon-medium"},"roles":{"verifier":{"driver":"pi_rpc","provider":"deepseek","model":"deepseek/deepseek-flash"}},"lenses":{"blind_judge":{"driver":"acp","provider":"antigravity","model":"gemini-4-neon-medium"},"trace_audit":{"driver":"claude_cli","provider":"anthropic","model":"opus"}}}'
 # - Inside `--models-json`, `driver` is optional when it can be inferred from
 #   configured models or available host drivers.
 
@@ -42,13 +42,13 @@ provider = "deepseek"
 model = "deepseek/deepseek-flash"
 
 # Blind council judge (Gemini family via shell-free ACP).
-# Setting `blind_judge` to Carbon prioritizes `gemini-4-carbon-high` ahead of `gemini-4-neon-medium`
-# for the Gemini council slot; together with `trace_audit` (Claude `opus`) and `verifier`
-# (DeepSeek `deepseek/deepseek-flash`), the 3-family blind council runs opus, carbon, and flash.
+# Default Gemini blind judge uses `gemini-4-neon-medium`; together with `trace_audit`
+# (Claude `opus`) and `verifier` (DeepSeek `deepseek/deepseek-flash`), the 3-family blind
+# council runs opus, gemini-4-neon-medium, and deepseek/deepseek-flash.
 [models.lenses.blind_judge]
 driver = "acp"
 provider = "antigravity"
-model = "gemini-4-carbon-high"
+model = "gemini-4-neon-medium"
 
 # Stage-2 forensic trace audit and Claude blind-council slot.
 [models.lenses.trace_audit]
